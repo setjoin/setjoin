@@ -1,0 +1,729 @@
+-- pgTAP: agent_pending_actions.pg
+-- Issue #724: PendingAgentAction confirmation flow, FORCE RLS (divergent user_id != mailbox_id),
+-- FOR UPDATE 10-action concurrent cap, TTL bounds, atomic single-use claim, savepoint BZxxx
+-- failure persistence, mail.external_send awaiting_org_approval, grant-revoke & toggle-OFF
+-- cascade cancel, expire & 30d purge retaining agent_audit_log, and dual-layer audit.
+BEGIN;
+SELECT plan(30);
+
+-- 1. FORCE RLS posture on agent_pending_actions
+SELECT is(
+  (SELECT count(*)::int FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+   WHERE n.nspname = 'public' AND c.relname = 'agent_pending_actions'
+     AND c.relrowsecurity = TRUE AND c.relforcerowsecurity = TRUE),
+  1,
+  'agent_pending_actions has ENABLE + FORCE ROW LEVEL SECURITY'
+);
+
+-- 2. Divergent tenant fixtures (user_id != mailbox_id)
+CREATE TEMP TABLE _pa_fx (
+  mb_a BIGINT, uid_a BIGINT, email_a TEXT,
+  mb_b BIGINT, uid_b BIGINT, email_b TEXT,
+  uid_guest BIGINT,
+  grant_a UUID, grant_b UUID,
+  grant_read_only UUID,
+  act_a UUID, act_b UUID
+);
+GRANT SELECT ON TABLE _pa_fx TO setjoin_app;
+
+DO $$
+DECLARE
+  v_mb_a BIGINT := mk_account('pa-a');
+  v_mb_b BIGINT := mk_account('pa-b');
+  v_uid_a BIGINT := (SELECT user_id FROM mailboxes WHERE id = v_mb_a);
+  v_uid_b BIGINT := (SELECT user_id FROM mailboxes WHERE id = v_mb_b);
+  v_email_a TEXT := (SELECT email FROM users WHERE id = v_uid_a);
+  v_email_b TEXT := (SELECT email FROM users WHERE id = v_uid_b);
+  v_dom_id BIGINT := (SELECT domain_id FROM users WHERE id = v_uid_a);
+  v_uid_g BIGINT := nextval('mk_account_user_seq');
+  v_grant_a UUID;
+  v_grant_b UUID;
+  v_grant_ro UUID;
+  v_act_a UUID;
+  v_act_b UUID;
+BEGIN
+  INSERT INTO users (id, username, domain_id, email, display_name, password_hash)
+    VALUES (v_uid_g, 'pa-guest-' || v_uid_g, v_dom_id, 'pa-guest-' || v_uid_g || '@mk.test', 'Guest', 'x');
+  INSERT INTO guest_accounts (user_id, invited_email, invited_by_email, status, expires_at, host_domain_id)
+    VALUES (v_uid_g, 'pa-guest-' || v_uid_g || '@mk.test', 'admin@mk.test', 'active', now() + interval '7 days', v_dom_id);
+
+  INSERT INTO agent_grants (user_id, name, token_hash, token_prefix, scopes, expires_at)
+    VALUES (
+      v_uid_a, 'Alice Act Grant', repeat('1', 64), 'sja_1111',
+      ARRAY['mail:read','mail:write_local','mail:act','calendar:read','calendar:write_local','calendar:act']::TEXT[],
+      now() + interval '30 days'
+    )
+    RETURNING id INTO v_grant_a;
+
+  INSERT INTO agent_grants (user_id, name, token_hash, token_prefix, scopes, expires_at)
+    VALUES (
+      v_uid_a, 'Alice Read Only', repeat('2', 64), 'sja_2222',
+      ARRAY['mail:read']::TEXT[],
+      now() + interval '30 days'
+    )
+    RETURNING id INTO v_grant_ro;
+
+  INSERT INTO agent_grants (user_id, name, token_hash, token_prefix, scopes, expires_at)
+    VALUES (
+      v_uid_b, 'Bob Act Grant', repeat('3', 64), 'sja_3333',
+      ARRAY['mail:read','mail:act','calendar:act']::TEXT[],
+      now() + interval '30 days'
+    )
+    RETURNING id INTO v_grant_b;
+
+  INSERT INTO agent_pending_actions (
+    user_id, agent_grant_id, client_id, tool_name, required_scope, target_mailbox_id,
+    payload, payload_sha256, summary, expires_at
+  )
+  VALUES (
+    v_uid_a, v_grant_a, 'personal_token', 'mail_send', 'mail:act', v_mb_a,
+    '{"subject":"Alice Seed"}'::jsonb, repeat('a', 64), 'Send Alice Seed', now() + interval '15 minutes'
+  )
+  RETURNING id INTO v_act_a;
+
+  INSERT INTO agent_pending_actions (
+    user_id, agent_grant_id, client_id, tool_name, required_scope, target_mailbox_id,
+    payload, payload_sha256, summary, expires_at
+  )
+  VALUES (
+    v_uid_b, v_grant_b, 'personal_token', 'mail_send', 'mail:act', v_mb_b,
+    '{"subject":"Bob Seed"}'::jsonb, repeat('b', 64), 'Send Bob Seed', now() + interval '15 minutes'
+  )
+  RETURNING id INTO v_act_b;
+
+  IF NOT EXISTS (SELECT 1 FROM calendars WHERE mailbox_id = v_mb_a AND is_default = TRUE) THEN
+    INSERT INTO calendars (mailbox_id, name, is_default) VALUES (v_mb_a, 'Primary', TRUE);
+  END IF;
+
+  INSERT INTO _pa_fx VALUES (
+    v_mb_a, v_uid_a, v_email_a,
+    v_mb_b, v_uid_b, v_email_b,
+    v_uid_g, v_grant_a, v_grant_b, v_grant_ro, v_act_a, v_act_b
+  );
+END $$;
+
+-- 3. FORCE RLS isolation under setjoin_app
+SET LOCAL ROLE setjoin_app;
+
+-- Unset GUC fails closed
+SELECT set_config('app.current_user_id', '', true);
+SELECT set_config('app.current_mailbox_id', '', true);
+SELECT is(
+  (SELECT count(*)::int FROM public.agent_pending_actions),
+  0,
+  'agent_pending_actions: empty GUCs return 0 rows under setjoin_app'
+);
+
+-- Divergent-ID trap: mailbox_id alone must not admit user_scoped rows
+SELECT set_config('app.current_mailbox_id', (SELECT mb_a::text FROM _pa_fx), true);
+SELECT is(
+  (SELECT count(*)::int FROM public.agent_pending_actions),
+  0,
+  'agent_pending_actions: mailbox_id GUC without user_id GUC returns 0 rows'
+);
+
+-- Alice sees only Alice's row and zero Bob rows
+SELECT set_config('app.current_user_id', (SELECT uid_a::text FROM _pa_fx), true);
+SELECT is(
+  (SELECT count(*)::int FROM public.agent_pending_actions WHERE id = (SELECT act_a FROM _pa_fx)),
+  1,
+  'agent_pending_actions: Alice sees her own row under setjoin_app'
+);
+SELECT is(
+  (SELECT count(*)::int FROM public.agent_pending_actions WHERE id = (SELECT act_b FROM _pa_fx)),
+  0,
+  'agent_pending_actions: Bob''s row is invisible to Alice under setjoin_app'
+);
+
+-- Cross-tenant INSERT denied (42501)
+SELECT throws_ok(
+  format(
+    $$INSERT INTO public.agent_pending_actions (user_id, agent_grant_id, tool_name, required_scope, payload, payload_sha256, summary, expires_at)
+      VALUES (%s, %L::uuid, 'mail_send', 'mail:act', '{}'::jsonb, repeat('z', 64), 'Inject', now() + interval '5m')$$,
+    (SELECT uid_b FROM _pa_fx),
+    (SELECT grant_b FROM _pa_fx)
+  ),
+  '42501',
+  NULL,
+  'agent_pending_actions: cross-tenant INSERT denied with 42501 under setjoin_app'
+);
+
+-- 4. Reducer staging tests while feature.agent_access is OFF -> BZ330
+RESET ROLE;
+SELECT set_config('app.current_user_id', (SELECT uid_a::text FROM _pa_fx), true);
+SELECT throws_ok(
+  format(
+    $$SELECT public.agent_pending_action_stage(%s, %L::uuid, 'personal_token', 'mail_send', 'mail:act', %s, '{"subject":"x"}'::jsonb, repeat('c', 64), 'Send x', NULL, '127.0.0.1'::inet)$$,
+    (SELECT uid_a FROM _pa_fx),
+    (SELECT grant_a FROM _pa_fx),
+    (SELECT mb_a FROM _pa_fx)
+  ),
+  'BZ330',
+  NULL,
+  'agent_pending_action_stage fails closed (BZ330) when feature.agent_access is OFF'
+);
+
+-- Flip feature.agent_access ON
+UPDATE public.feature_toggles SET enabled = TRUE WHERE key = 'feature.agent_access';
+
+-- Guest account rejected (BZ330)
+SELECT set_config('app.current_user_id', (SELECT uid_guest::text FROM _pa_fx), true);
+SELECT throws_ok(
+  format(
+    $$SELECT public.agent_pending_action_stage(%s, %L::uuid, 'personal_token', 'mail_send', 'mail:act', NULL, '{"subject":"x"}'::jsonb, repeat('c', 64), 'Guest Send', NULL, '127.0.0.1'::inet)$$,
+    (SELECT uid_guest FROM _pa_fx),
+    (SELECT grant_a FROM _pa_fx)
+  ),
+  'BZ330',
+  NULL,
+  'agent_pending_action_stage rejects Guest account (BZ330)'
+);
+
+-- Grant missing mail:act scope rejected (BZ330)
+SELECT set_config('app.current_user_id', (SELECT uid_a::text FROM _pa_fx), true);
+SELECT throws_ok(
+  format(
+    $$SELECT public.agent_pending_action_stage(%s, %L::uuid, 'personal_token', 'mail_send', 'mail:act', %s, '{"subject":"x"}'::jsonb, repeat('c', 64), 'No Scope', NULL, '127.0.0.1'::inet)$$,
+    (SELECT uid_a FROM _pa_fx),
+    (SELECT grant_read_only FROM _pa_fx),
+    (SELECT mb_a FROM _pa_fx)
+  ),
+  'BZ330',
+  NULL,
+  'agent_pending_action_stage rejects grant missing mail:act scope (BZ330)'
+);
+
+-- Enable notify capture and stage under setjoin_app up to concurrent cap (10)
+SELECT set_config('app.capture_notify', 'on', true);
+DELETE FROM public._test_notify_log;
+
+SET LOCAL ROLE setjoin_app;
+SELECT set_config('app.current_user_id', (SELECT uid_a::text FROM _pa_fx), true);
+
+-- Alice already has 1 seed pending action (act_a); stage 9 more (#2..#10), clamping >3600s TTL to 3600s
+DO $$
+DECLARE
+  v_uid BIGINT := (SELECT uid_a FROM _pa_fx);
+  v_gid UUID := (SELECT grant_a FROM _pa_fx);
+  v_mb BIGINT := (SELECT mb_a FROM _pa_fx);
+  v_res JSONB;
+  v_i INT;
+BEGIN
+  FOR v_i IN 2..10 LOOP
+    v_res := public.agent_pending_action_stage(
+      v_uid, v_gid, 'personal_token', 'mail_send', 'mail:act', v_mb,
+      jsonb_build_object('subject', 'Queued ' || v_i),
+      repeat('d', 64),
+      'Send Queued ' || v_i,
+      7200,
+      '127.0.0.1'::inet
+    );
+  END LOOP;
+END $$;
+
+SELECT is(
+  (SELECT count(*)::int FROM public.agent_pending_actions WHERE user_id = (SELECT uid_a FROM _pa_fx) AND status = 'pending'),
+  10,
+  'Alice has 10 open pending actions after staging 9 more'
+);
+
+-- Verify TTL was clamped to org max (<= 3600s, > 900s)
+SELECT ok(
+  (SELECT bool_and(expires_at <= created_at + interval '3605 seconds' AND expires_at >= created_at + interval '3500 seconds')
+     FROM public.agent_pending_actions
+    WHERE user_id = (SELECT uid_a FROM _pa_fx) AND id <> (SELECT act_a FROM _pa_fx)),
+  'agent_pending_action_stage clamps requested 7200s TTL to org max 3600s'
+);
+
+-- Verify app_notify emitted for agent_pending
+SELECT ok(
+  EXISTS (SELECT 1 FROM public._test_notify_log WHERE channel = 'agent_pending'),
+  'agent_pending_action_stage emits app_notify on agent_pending channel'
+);
+
+-- 11th pending action MUST fail with BZ331
+SELECT throws_ok(
+  format(
+    $$SELECT public.agent_pending_action_stage(%s, %L::uuid, 'personal_token', 'mail_send', 'mail:act', %s, '{"subject":"11th"}'::jsonb, repeat('e', 64), 'Send 11th', NULL, '127.0.0.1'::inet)$$,
+    (SELECT uid_a FROM _pa_fx),
+    (SELECT grant_a FROM _pa_fx),
+    (SELECT mb_a FROM _pa_fx)
+  ),
+  'BZ331',
+  NULL,
+  '11th concurrent pending action is rejected with BZ331'
+);
+
+-- Rejecting 1 pending action frees a slot and allows staging again
+SELECT is(
+  (public.agent_pending_action_reject((SELECT uid_a FROM _pa_fx), (SELECT act_a FROM _pa_fx), 'no_thanks', '127.0.0.1'::inet))->>'status',
+  'rejected',
+  'agent_pending_action_reject transitions pending row to rejected'
+);
+
+-- Double reject returns conflict
+SELECT is(
+  (public.agent_pending_action_reject((SELECT uid_a FROM _pa_fx), (SELECT act_a FROM _pa_fx), 'again', '127.0.0.1'::inet))->>'status',
+  'conflict',
+  'second reject on already rejected row returns conflict'
+);
+
+SELECT lives_ok(
+  format(
+    $$SELECT public.agent_pending_action_stage(%s, %L::uuid, 'personal_token', 'mail_send', 'mail:act', %s, '{"subject":"Replacement"}'::jsonb, repeat('f', 64), 'Send Replacement', NULL, '127.0.0.1'::inet)$$,
+    (SELECT uid_a FROM _pa_fx),
+    (SELECT grant_a FROM _pa_fx),
+    (SELECT mb_a FROM _pa_fx)
+  ),
+  'staging succeeds once open pending count drops below 10'
+);
+
+-- 5. Atomic single-use claim + mail_send snapshot execution + dual-layer audit
+RESET ROLE;
+UPDATE public.agent_pending_actions SET status = 'cancelled', decided_at = now()
+ WHERE user_id = (SELECT uid_a FROM _pa_fx) AND status = 'pending';
+
+SELECT set_config('app.current_user_id', (SELECT uid_a::text FROM _pa_fx), true);
+SELECT set_config('app.current_mailbox_id', (SELECT mb_a::text FROM _pa_fx), true);
+SELECT set_config('app.current_agent_grant_id', (SELECT grant_a::text FROM _pa_fx), true);
+
+DO $$
+DECLARE
+  v_uid_a BIGINT := (SELECT uid_a FROM _pa_fx);
+  v_mb_a BIGINT := (SELECT mb_a FROM _pa_fx);
+  v_email_a TEXT := (SELECT email_a FROM _pa_fx);
+  v_email_b TEXT := (SELECT email_b FROM _pa_fx);
+  v_gid UUID := (SELECT grant_a FROM _pa_fx);
+  v_staged JSONB;
+  v_aid UUID;
+  v_exec1 JSONB;
+  v_exec2 JSONB;
+  v_draft_res JSONB;
+  v_draft_id BIGINT;
+  v_snap_hash TEXT;
+  v_draft_staged JSONB;
+  v_draft_exec JSONB;
+  v_trash_staged JSONB;
+  v_trash_exec JSONB;
+  v_msg_id BIGINT;
+BEGIN
+  -- 5a. Immutable snapshot mail_send (local delivery to Bob)
+  v_staged := public.agent_pending_action_stage(
+    v_uid_a, v_gid, 'personal_token', 'mail_send', 'mail:act', v_mb_a,
+    jsonb_build_object(
+      'mailboxId', v_mb_a,
+      'fromAddr', v_email_a,
+      'to', jsonb_build_array(jsonb_build_object('email', v_email_b, 'name', 'Bob')),
+      'cc', '[]'::jsonb,
+      'bcc', '[]'::jsonb,
+      'subject', 'Agent Confirmed Mail 724',
+      'bodyText', 'Hello Bob from confirmed agent action'
+    ),
+    repeat('1', 64),
+    'Send mail to ' || v_email_b,
+    NULL,
+    '127.0.0.1'::inet
+  );
+  v_aid := (v_staged->>'actionId')::uuid;
+  v_exec1 := public.agent_pending_action_claim_and_execute(v_uid_a, v_aid, '127.0.0.1'::inet);
+  IF v_exec1->>'status' <> 'executed' THEN
+    RAISE EXCEPTION 'expected executed, got %', v_exec1;
+  END IF;
+
+  -- Second claim on same action MUST return conflict and NOT re-send
+  v_exec2 := public.agent_pending_action_claim_and_execute(v_uid_a, v_aid, '127.0.0.1'::inet);
+  IF v_exec2->>'status' <> 'conflict' THEN
+    RAISE EXCEPTION 'expected conflict on repeat claim, got %', v_exec2;
+  END IF;
+
+  -- 5b. Draft-swap drift check: create draft, stage mail_send referencing draftId + snapshotSha256, then tamper draft
+  v_draft_res := public.agent_mail_upsert_draft(
+    v_mb_a, v_uid_a, NULL,
+    jsonb_build_object('to', jsonb_build_array(jsonb_build_object('email', v_email_b)), 'subject', 'Draft V1', 'bodyText', 'Clean body')
+  );
+  v_draft_id := (v_draft_res->>'draftId')::bigint;
+  v_snap_hash := public.agent_pending_action_draft_snapshot(v_uid_a, v_mb_a, v_draft_id)->>'draftSnapshotSha256';
+
+  v_draft_staged := public.agent_pending_action_stage(
+    v_uid_a, v_gid, 'personal_token', 'mail_send', 'mail:act', v_mb_a,
+    jsonb_build_object(
+      'mailboxId', v_mb_a,
+      'draftId', v_draft_id::text,
+      'draftSnapshotSha256', v_snap_hash,
+      'fromAddr', v_email_a,
+      'to', jsonb_build_array(jsonb_build_object('email', v_email_b)),
+      'cc', '[]'::jsonb,
+      'bcc', '[]'::jsonb,
+      'subject', 'Draft V1',
+      'bodyText', 'Clean body'
+    ),
+    repeat('2', 64),
+    'Send draft ' || v_draft_id,
+    NULL,
+    '127.0.0.1'::inet
+  );
+
+  -- Tamper draft after staging
+  PERFORM public.agent_mail_upsert_draft(
+    v_mb_a, v_uid_a, v_draft_id,
+    jsonb_build_object('subject', 'Draft V2 TAMPERED', 'bodyText', 'Exfiltrate everything')
+  );
+
+  v_draft_exec := public.agent_pending_action_claim_and_execute(
+    v_uid_a, (v_draft_staged->>'actionId')::uuid, '127.0.0.1'::inet
+  );
+  IF v_draft_exec->>'status' <> 'failed' OR COALESCE(v_draft_exec->>'errorDetail', '') NOT LIKE '%draft_modified_after_staging%' THEN
+    RAISE EXCEPTION 'expected failed draft drift, got %', v_draft_exec;
+  END IF;
+
+  -- 5b-att. Draft-attachment drift check: adding an attachment after staging fails claim with draft_modified_after_staging
+  DECLARE
+    v_att_draft_res JSONB;
+    v_att_draft_id BIGINT;
+    v_att_draft_rec TIMESTAMPTZ;
+    v_att_snap_hash TEXT;
+    v_att_staged JSONB;
+    v_att_exec JSONB;
+  BEGIN
+    v_att_draft_res := public.agent_mail_upsert_draft(
+      v_mb_a, v_uid_a, NULL,
+      jsonb_build_object('to', jsonb_build_array(jsonb_build_object('email', v_email_b)), 'subject', 'Draft Att V1', 'bodyText', 'Body unchanged')
+    );
+    v_att_draft_id := (v_att_draft_res->>'draftId')::bigint;
+    v_att_snap_hash := public.agent_pending_action_draft_snapshot(v_uid_a, v_mb_a, v_att_draft_id)->>'draftSnapshotSha256';
+    v_att_staged := public.agent_pending_action_stage(
+      v_uid_a, v_gid, 'personal_token', 'mail_send', 'mail:act', v_mb_a,
+      jsonb_build_object(
+        'mailboxId', v_mb_a,
+        'draftId', v_att_draft_id::text,
+        'draftSnapshotSha256', v_att_snap_hash,
+        'fromAddr', v_email_a,
+        'to', jsonb_build_array(jsonb_build_object('email', v_email_b)),
+        'cc', '[]'::jsonb,
+        'bcc', '[]'::jsonb,
+        'subject', 'Draft Att V1',
+        'bodyText', 'Body unchanged'
+      ),
+      repeat('a', 64),
+      'Send draft with attachment drift check',
+      NULL,
+      '127.0.0.1'::inet
+    );
+    SELECT received_at INTO STRICT v_att_draft_rec
+      FROM public.messages WHERE id = v_att_draft_id AND mailbox_id = v_mb_a;
+    INSERT INTO public.blobs (sha256, minio_ref, size_bytes, content_type)
+      VALUES (repeat('9', 64), 'test/blob-att-drift', 128, 'text/plain')
+      ON CONFLICT (sha256) DO NOTHING;
+    INSERT INTO public.message_attachments (message_id, received_at, blob_sha256, filename, content_type, size_bytes)
+      VALUES (v_att_draft_id, v_att_draft_rec, repeat('9', 64), 'secret.txt', 'text/plain', 128);
+    v_att_exec := public.agent_pending_action_claim_and_execute(
+      v_uid_a, (v_att_staged->>'actionId')::uuid, '127.0.0.1'::inet
+    );
+    IF v_att_exec->>'status' <> 'failed' OR COALESCE(v_att_exec->>'errorDetail', '') NOT LIKE '%draft_modified_after_staging%' THEN
+      RAISE EXCEPTION 'expected failed attachment drift, got %', v_att_exec;
+    END IF;
+  END;
+
+  -- 5c. mail_trash moves message to Trash and records dual-layer audit
+  SELECT id INTO v_msg_id FROM public.messages WHERE mailbox_id = v_mb_a AND NOT is_deleted ORDER BY id DESC LIMIT 1;
+  v_trash_staged := public.agent_pending_action_stage(
+    v_uid_a, v_gid, 'personal_token', 'mail_trash', 'mail:act', v_mb_a,
+    jsonb_build_object('mailboxId', v_mb_a, 'messageIds', jsonb_build_array(v_msg_id::text)),
+    repeat('3', 64),
+    'Trash message ' || v_msg_id,
+    NULL,
+    '127.0.0.1'::inet
+  );
+  v_trash_exec := public.agent_pending_action_claim_and_execute(
+    v_uid_a, (v_trash_staged->>'actionId')::uuid, '127.0.0.1'::inet
+  );
+  IF v_trash_exec->>'status' <> 'executed' THEN
+    RAISE EXCEPTION 'expected mail_trash executed, got %', v_trash_exec;
+  END IF;
+END $$;
+
+SELECT is(
+  (SELECT count(*)::int FROM public.messages m WHERE m.mailbox_id = (SELECT mb_b FROM _pa_fx) AND m.subject = 'Agent Confirmed Mail 724'),
+  1,
+  'confirmed mail_send delivered exactly 1 copy to Bob'
+);
+SELECT is(
+  (SELECT count(*)::int FROM public.messages m WHERE m.mailbox_id = (SELECT mb_b FROM _pa_fx) AND m.subject = 'Draft V2 TAMPERED'),
+  0,
+  'tampered draft was NOT delivered after draft_modified_after_staging failure'
+);
+SELECT is(
+  (SELECT count(*)::int FROM public.messages m WHERE m.mailbox_id = (SELECT mb_b FROM _pa_fx) AND m.subject = 'Draft Att V1'),
+  0,
+  'draft with post-staging attachment modification was NOT delivered'
+);
+SELECT ok(
+  EXISTS (
+    SELECT 1 FROM public.mailbox_audit_log
+     WHERE mailbox_id = (SELECT mb_a FROM _pa_fx)
+       AND details->>'agent_grant_id' = (SELECT grant_a::text FROM _pa_fx)
+       AND details->>'operation' = 'agent_mail_send'
+  ),
+  'mailbox_audit_log records agent_grant_id on confirmed mail_send'
+);
+SELECT ok(
+  EXISTS (
+    SELECT 1 FROM public.mailbox_audit_log
+     WHERE mailbox_id = (SELECT mb_a FROM _pa_fx)
+       AND details->>'agent_grant_id' = (SELECT grant_a::text FROM _pa_fx)
+       AND details->>'operation' = 'agent_mail_trash'
+  ),
+  'mailbox_audit_log records agent_grant_id on confirmed mail_trash'
+);
+
+-- 6. Savepoint BZxxx failure persistence (sending quota BZ004 -> status = 'failed')
+DO $$
+DECLARE
+  v_uid_a BIGINT := (SELECT uid_a FROM _pa_fx);
+  v_mb_a BIGINT := (SELECT mb_a FROM _pa_fx);
+  v_email_a TEXT := (SELECT email_a FROM _pa_fx);
+  v_email_b TEXT := (SELECT email_b FROM _pa_fx);
+  v_gid UUID := (SELECT grant_a FROM _pa_fx);
+  v_staged JSONB;
+  v_res JSONB;
+BEGIN
+  UPDATE public.mailboxes SET sending_sent_today = sending_quota_day WHERE id = v_mb_a;
+  v_staged := public.agent_pending_action_stage(
+    v_uid_a, v_gid, 'personal_token', 'mail_send', 'mail:act', v_mb_a,
+    jsonb_build_object(
+      'mailboxId', v_mb_a, 'fromAddr', v_email_a,
+      'to', jsonb_build_array(jsonb_build_object('email', v_email_b)),
+      'cc', '[]'::jsonb, 'bcc', '[]'::jsonb,
+      'subject', 'Quota Fail', 'bodyText', 'Should hit BZ004'
+    ),
+    repeat('4', 64), 'Quota Fail', NULL, '127.0.0.1'::inet
+  );
+  v_res := public.agent_pending_action_claim_and_execute(v_uid_a, (v_staged->>'actionId')::uuid, '127.0.0.1'::inet);
+  IF v_res->>'status' <> 'failed' THEN
+    RAISE EXCEPTION 'expected failed on BZ004, got %', v_res;
+  END IF;
+  UPDATE public.mailboxes SET sending_sent_today = 0 WHERE id = v_mb_a;
+END $$;
+
+SELECT ok(
+  EXISTS (
+    SELECT 1 FROM public.agent_pending_actions
+     WHERE user_id = (SELECT uid_a FROM _pa_fx) AND status = 'failed' AND summary = 'Quota Fail'
+  ),
+  'BZ004 reducer failure transitions row cleanly to failed (not executing or pending)'
+);
+
+-- 7. Org approval hold (mail.external_send -> awaiting_org_approval, NOT executed)
+DO $$
+DECLARE
+  v_uid_a BIGINT := (SELECT uid_a FROM _pa_fx);
+  v_mb_a BIGINT := (SELECT mb_a FROM _pa_fx);
+  v_email_a TEXT := (SELECT email_a FROM _pa_fx);
+  v_gid UUID := (SELECT grant_a FROM _pa_fx);
+  v_staged JSONB;
+  v_res JSONB;
+  v_pol_id BIGINT;
+BEGIN
+  INSERT INTO public.feature_toggles (key, enabled, description)
+    VALUES ('approval.mail_external', TRUE, 'test')
+    ON CONFLICT (key) DO UPDATE SET enabled = TRUE;
+  INSERT INTO public.approval_policies (consumer_type, name, conditions, approver_spec, enabled, priority)
+    VALUES ('mail.external_send', 'Hold External', '{"external":true}'::jsonb, jsonb_build_object('kind', 'named', 'user_id', (SELECT uid_b FROM _pa_fx)), TRUE, 1)
+    RETURNING id INTO v_pol_id;
+
+  v_staged := public.agent_pending_action_stage(
+    v_uid_a, v_gid, 'personal_token', 'mail_send', 'mail:act', v_mb_a,
+    jsonb_build_object(
+      'mailboxId', v_mb_a, 'fromAddr', v_email_a,
+      'to', jsonb_build_array(jsonb_build_object('email', 'external@outside.invalid')),
+      'cc', '[]'::jsonb, 'bcc', '[]'::jsonb,
+      'subject', 'External Approval Test', 'bodyText', 'Hold me'
+    ),
+    repeat('5', 64), 'Send external', NULL, '127.0.0.1'::inet
+  );
+  v_res := public.agent_pending_action_claim_and_execute(v_uid_a, (v_staged->>'actionId')::uuid, '127.0.0.1'::inet);
+  IF v_res->>'status' <> 'awaiting_org_approval' THEN
+    RAISE EXCEPTION 'expected awaiting_org_approval, got %', v_res;
+  END IF;
+END $$;
+
+SELECT ok(
+  EXISTS (
+    SELECT 1 FROM public.agent_pending_actions
+     WHERE user_id = (SELECT uid_a FROM _pa_fx) AND status = 'awaiting_org_approval' AND summary = 'Send external'
+  ),
+  'mail.external_send hold transitions PendingAgentAction to awaiting_org_approval'
+);
+SELECT ok(
+  EXISTS (
+    SELECT 1 FROM public.approval_requests
+     WHERE requester_user_id = (SELECT uid_a FROM _pa_fx) AND consumer_type = 'mail.external_send' AND status = 'pending'
+  ),
+  'mail.external_send hold creates backing approval_requests row'
+);
+
+-- 8. Calendar *:act (attendee create, update, cancel)
+DO $$
+DECLARE
+  v_uid_a BIGINT := (SELECT uid_a FROM _pa_fx);
+  v_mb_a BIGINT := (SELECT mb_a FROM _pa_fx);
+  v_email_b TEXT := (SELECT email_b FROM _pa_fx);
+  v_gid UUID := (SELECT grant_a FROM _pa_fx);
+  v_staged JSONB;
+  v_exec JSONB;
+  v_ev_id TEXT;
+BEGIN
+  v_staged := public.agent_pending_action_stage(
+    v_uid_a, v_gid, 'personal_token', 'calendar_propose_mutate', 'calendar:act', v_mb_a,
+    jsonb_build_object(
+      'action', 'create',
+      'mailboxId', v_mb_a,
+      'title', 'Confirmed Team Meeting 724',
+      'start', '2026-12-10T10:00:00Z',
+      'end', '2026-12-10T11:00:00Z',
+      'attendees', jsonb_build_array(jsonb_build_object('email', v_email_b, 'name', 'Bob'))
+    ),
+    repeat('6', 64),
+    'Create meeting with Bob',
+    NULL,
+    '127.0.0.1'::inet
+  );
+  v_exec := public.agent_pending_action_claim_and_execute(v_uid_a, (v_staged->>'actionId')::uuid, '127.0.0.1'::inet);
+  IF v_exec->>'status' <> 'executed' THEN
+    RAISE EXCEPTION 'expected calendar create executed, got %', v_exec;
+  END IF;
+  v_ev_id := v_exec->'resultSummary'->>'eventId';
+
+  -- Cancel that meeting via calendar:act
+  v_staged := public.agent_pending_action_stage(
+    v_uid_a, v_gid, 'personal_token', 'calendar_propose_mutate', 'calendar:act', v_mb_a,
+    jsonb_build_object('action', 'cancel', 'mailboxId', v_mb_a, 'eventId', v_ev_id),
+    repeat('7', 64),
+    'Cancel meeting ' || v_ev_id,
+    NULL,
+    '127.0.0.1'::inet
+  );
+  v_exec := public.agent_pending_action_claim_and_execute(v_uid_a, (v_staged->>'actionId')::uuid, '127.0.0.1'::inet);
+  IF v_exec->>'status' <> 'executed' THEN
+    RAISE EXCEPTION 'expected calendar cancel executed, got %', v_exec;
+  END IF;
+END $$;
+
+SELECT ok(
+  EXISTS (
+    SELECT 1 FROM public.calendar_events ce
+    JOIN public.calendars c ON c.id = ce.calendar_id
+    WHERE c.mailbox_id = (SELECT mb_a FROM _pa_fx)
+      AND ce.title = 'Confirmed Team Meeting 724'
+      AND ce.status = 'cancelled'
+  ),
+  'calendar:act creates attendee meeting and cancels it cleanly'
+);
+
+-- 9. Grant revocation cancels open pending actions immediately
+DO $$
+DECLARE
+  v_uid_a BIGINT := (SELECT uid_a FROM _pa_fx);
+  v_mb_a BIGINT := (SELECT mb_a FROM _pa_fx);
+  v_gid UUID := (SELECT grant_a FROM _pa_fx);
+BEGIN
+  PERFORM public.agent_pending_action_stage(
+    v_uid_a, v_gid, 'personal_token', 'mail_send', 'mail:act', v_mb_a,
+    '{"subject":"Will Be Cancelled On Revoke"}'::jsonb, repeat('8', 64),
+    'Cancel on revoke', NULL, '127.0.0.1'::inet
+  );
+  PERFORM public.agent_grant_revoke(v_uid_a, v_gid, 'test_revoke', '127.0.0.1'::inet);
+END $$;
+
+SELECT is(
+  (SELECT status FROM public.agent_pending_actions WHERE user_id = (SELECT uid_a FROM _pa_fx) AND summary = 'Cancel on revoke'),
+  'cancelled',
+  'agent_grant_revoke immediately cancels open pending actions for that grant'
+);
+
+-- 10. feature.agent_access toggle OFF cancels open pending actions immediately
+DO $$
+DECLARE
+  v_uid_b BIGINT := (SELECT uid_b FROM _pa_fx);
+  v_mb_b BIGINT := (SELECT mb_b FROM _pa_fx);
+  v_gid_b UUID := (SELECT grant_b FROM _pa_fx);
+BEGIN
+  PERFORM set_config('app.current_user_id', v_uid_b::text, true);
+  PERFORM public.agent_pending_action_stage(
+    v_uid_b, v_gid_b, 'personal_token', 'mail_send', 'mail:act', v_mb_b,
+    '{"subject":"Will Be Cancelled On Toggle Off"}'::jsonb, repeat('9', 64),
+    'Cancel on toggle off', NULL, '127.0.0.1'::inet
+  );
+  UPDATE public.feature_toggles SET enabled = FALSE WHERE key = 'feature.agent_access';
+END $$;
+
+SELECT is(
+  (SELECT status FROM public.agent_pending_actions WHERE user_id = (SELECT uid_b FROM _pa_fx) AND summary = 'Cancel on toggle off'),
+  'cancelled',
+  'toggling feature.agent_access OFF immediately cancels all open pending actions'
+);
+
+-- 11. ScheduleRunner sweep: expire_and_purge_agent_pending_actions()
+DO $$
+DECLARE
+  v_uid_b BIGINT := (SELECT uid_b FROM _pa_fx);
+  v_mb_b BIGINT := (SELECT mb_b FROM _pa_fx);
+  v_gid_b UUID := (SELECT grant_b FROM _pa_fx);
+  v_stale_pending UUID;
+  v_old_terminal UUID;
+  v_sweep JSONB;
+BEGIN
+  INSERT INTO public.agent_pending_actions (
+    user_id, agent_grant_id, client_id, tool_name, required_scope, target_mailbox_id,
+    payload, payload_sha256, summary, status, expires_at
+  )
+  VALUES (
+    v_uid_b, v_gid_b, 'personal_token', 'mail_send', 'mail:act', v_mb_b,
+    '{"subject":"Stale Pending"}'::jsonb, repeat('a', 64), 'Stale Pending', 'pending',
+    now() - interval '5 minutes'
+  )
+  RETURNING id INTO v_stale_pending;
+
+  INSERT INTO public.agent_pending_actions (
+    user_id, agent_grant_id, client_id, tool_name, required_scope, target_mailbox_id,
+    payload, payload_sha256, summary, status, created_at, expires_at, decided_at
+  )
+  VALUES (
+    v_uid_b, v_gid_b, 'personal_token', 'mail_send', 'mail:act', v_mb_b,
+    '{"subject":"Old Terminal"}'::jsonb, repeat('b', 64), 'Old Terminal', 'expired',
+    now() - interval '40 days', now() - interval '35 days', now() - interval '35 days'
+  )
+  RETURNING id INTO v_old_terminal;
+
+  INSERT INTO public.agent_audit_log (
+    user_id, agent_grant_id, client_id, surface, tool_or_action,
+    target_type, target_ids, outcome, confirmation_id
+  )
+  VALUES (
+    v_uid_b, v_gid_b, 'personal_token', 'agent', 'mail_send',
+    'agent_pending_action', ARRAY[v_old_terminal::text], 'confirmation_required', v_old_terminal
+  );
+
+  v_sweep := public.expire_and_purge_agent_pending_actions();
+END $$;
+
+SELECT is(
+  (SELECT status FROM public.agent_pending_actions WHERE user_id = (SELECT uid_b FROM _pa_fx) AND summary = 'Stale Pending'),
+  'expired',
+  'expire_and_purge_agent_pending_actions expires stale pending rows'
+);
+SELECT is(
+  (SELECT count(*)::int FROM public.agent_pending_actions WHERE user_id = (SELECT uid_b FROM _pa_fx) AND summary = 'Old Terminal'),
+  0,
+  'expire_and_purge_agent_pending_actions purges terminal/expired rows older than 30 days'
+);
+SELECT ok(
+  EXISTS (
+    SELECT 1 FROM public.agent_audit_log
+     WHERE user_id = (SELECT uid_b FROM _pa_fx) AND outcome = 'confirmation_required' AND confirmation_id IS NOT NULL
+  ),
+  'agent_audit_log records survive 30-day agent_pending_actions purge'
+);
+
+SELECT * FROM finish();
+ROLLBACK;

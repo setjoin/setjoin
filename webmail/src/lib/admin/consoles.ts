@@ -312,6 +312,19 @@ export const CONSOLES: ConsoleDef[] = [
         icon: "Globe",
         perm: "federation.manage",
       },
+      {
+        label: "admin.sidebar.agent_access",
+        path: "/admin/agent-access",
+        icon: "ShieldCheck",
+        perm: [
+          "roles.manage",
+          "system.config",
+          "access.policy_read",
+          "access.policy_write",
+          "audit.read",
+          "audit.export",
+        ],
+      },
     ],
   },
 ];

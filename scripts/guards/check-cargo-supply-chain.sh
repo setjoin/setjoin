@@ -285,7 +285,7 @@ case "${1:-}" in
     selftest
     ;;
   "")
-    real_check "$ROOT" "$(mktemp -t committed-lock)"
+    real_check "$ROOT" "$(mktemp "${TMPDIR:-/tmp}/committed-lock.XXXXXX")"
     ;;
   *)
     echo "usage: $0 [--self-test]" >&2

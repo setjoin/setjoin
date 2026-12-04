@@ -17,6 +17,7 @@
 		userName: string;
 		userEmail: string;
 		appBadges?: Partial<Record<AppId, number>>;
+		settingsBadge?: number;
 		guest?: boolean;
 		onNavigate: (path: string) => void;
 		onToggleTheme?: () => void;
@@ -31,6 +32,7 @@
 		userName,
 		userEmail,
 		appBadges,
+		settingsBadge = 0,
 		guest = false,
 		onNavigate,
 		onToggleTheme,
@@ -134,7 +136,16 @@
 				aria-current={activeApp === 'settings' ? 'page' : undefined}
 				onclick={() => onNavigate('/settings')}
 			>
-				<Icon name="Settings" size={18} strokeWidth={1.75} />
+				<span class="sj-rail-app-icon">
+					<Icon name="Settings" size={18} strokeWidth={1.75} />
+					{#if settingsBadge > 0}
+						<span
+							class="sj-rail-badge"
+							data-testid="settings-rail-badge"
+							aria-label="{settingsBadge} pending"
+						>{settingsBadge > 99 ? '99+' : settingsBadge}</span>
+					{/if}
+				</span>
 			</button>
 		</Tooltip>
 	{/if}

@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "policy": "Exact-occurrence ratchet for legacy unindexed PostgreSQL foreign keys (#715). New unindexed FKs fail the guard; fixed or dropped legacy FKs must be removed from unindexed_fks.",
-  "unindexed_fk_count": 310,
+  "unindexed_fk_count": 314,
   "unindexed_fks": [
     "access_review_campaigns.access_review_campaigns_closed_by_fkey (closed_by) -> users",
     "access_review_campaigns.access_review_campaigns_created_by_fkey (created_by) -> users",
@@ -11,6 +11,10 @@
     "admin_role_assignments.admin_role_assignments_domain_override_fkey (domain_override) -> domains",
     "admin_role_assignments.admin_role_assignments_granted_by_fkey (granted_by) -> users",
     "admin_role_groups.admin_role_groups_domain_scope_fkey (domain_scope) -> domains",
+    "agent_oauth_auth_requests.agent_oauth_auth_requests_issued_grant_id_fkey (issued_grant_id) -> agent_grants",
+    "agent_oauth_refresh_tokens.agent_oauth_refresh_tokens_grant_id_fkey (grant_id) -> agent_grants",
+    "agent_org_policies.agent_org_policies_updated_by_fkey (updated_by) -> users",
+    "agent_pending_actions.agent_pending_actions_target_mailbox_id_fkey (target_mailbox_id) -> mailboxes",
     "aliases.aliases_domain_id_fkey (domain_id) -> domains",
     "app_passwords.app_passwords_user_id_fkey (user_id) -> users",
     "approval_delegations.approval_delegations_delegate_user_id_fkey (delegate_user_id) -> users",

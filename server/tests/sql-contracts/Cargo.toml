@@ -24,6 +24,7 @@ setjoin-directory-sync = { path = "../../crates/domains/directory-sync" }
 setjoin-drive = { path = "../../crates/domains/drive" }
 setjoin-guests = { path = "../../crates/domains/guests" }
 setjoin-identity = { path = "../../crates/domains/identity" }
+setjoin-agent = { path = "../../crates/domains/agent" }
 setjoin-jmap = { path = "../../crates/domains/jmap" }
 setjoin-mail-security = { path = "../../crates/domains/mail-security" }
 setjoin-mailboxes = { path = "../../crates/domains/mailboxes" }

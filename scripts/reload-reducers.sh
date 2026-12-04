@@ -53,9 +53,13 @@ DB_HOST="${DB_HOST:-127.0.0.1}"
 DB_PORT="${DB_PORT:-5432}"
 DB_USER="${DB_USER:-mail}"
 
+export PGCONNECT_TIMEOUT="${PGCONNECT_TIMEOUT:-15}"
+PG_NO_PROMPT=""
+[ "${PG_ALLOW_PROMPT:-0}" = "1" ] || PG_NO_PROMPT="-w"
+
 # ON_ERROR_STOP=1 is load-bearing: it makes a SQL error in a -f file exit 3 (vs a
 # silent 0), which the classification below depends on. Do not remove it.
-PG_OPTS="-h $DB_HOST -p $DB_PORT -U $DB_USER -d $DB -v ON_ERROR_STOP=1"
+PG_OPTS="-h $DB_HOST -p $DB_PORT -U $DB_USER${PG_NO_PROMPT:+ $PG_NO_PROMPT} -d $DB -v ON_ERROR_STOP=1"
 
 # Retry tuning for the connection-blip (exit 2) path under parallel-build contention.
 RETRY_MAX="${REDUCER_RETRY_MAX:-3}"        # attempts beyond the first for a conn blip

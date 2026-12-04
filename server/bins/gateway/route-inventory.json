@@ -17244,6 +17244,788 @@
       "oracle_mutators": [
         ""
       ]
+    },
+    {
+      "listener": "gateway",
+      "method": "GET",
+      "path": "/mcp",
+      "family": "F22",
+      "slice": "agent",
+      "upstream": "local-rust",
+      "state": "ON",
+      "sources": [
+        "server/bins/gateway/src/agent.rs"
+      ],
+      "oracle_commands": [
+        ""
+      ],
+      "oracle_mutators": [],
+      "origin": "rust-native"
+    },
+    {
+      "listener": "gateway",
+      "method": "POST",
+      "path": "/mcp",
+      "family": "F22",
+      "slice": "agent",
+      "upstream": "local-rust",
+      "state": "ON",
+      "sources": [
+        "server/bins/gateway/src/agent.rs"
+      ],
+      "oracle_commands": [
+        ""
+      ],
+      "oracle_mutators": [],
+      "origin": "rust-native"
+    },
+    {
+      "listener": "gateway",
+      "method": "GET",
+      "path": "/v1/agent/grants",
+      "family": "F22",
+      "slice": "agent",
+      "upstream": "local-rust",
+      "state": "ON",
+      "sources": [
+        "server/bins/gateway/src/agent.rs"
+      ],
+      "oracle_commands": [
+        ""
+      ],
+      "oracle_mutators": [],
+      "origin": "rust-native"
+    },
+    {
+      "listener": "gateway",
+      "method": "POST",
+      "path": "/v1/agent/grants",
+      "family": "F22",
+      "slice": "agent",
+      "upstream": "local-rust",
+      "state": "ON",
+      "sources": [
+        "server/bins/gateway/src/agent.rs"
+      ],
+      "oracle_commands": [
+        ""
+      ],
+      "oracle_mutators": [],
+      "origin": "rust-native"
+    },
+    {
+      "listener": "gateway",
+      "method": "PATCH",
+      "path": "/v1/agent/grants/{grantId}",
+      "family": "F22",
+      "slice": "agent",
+      "upstream": "local-rust",
+      "state": "ON",
+      "sources": [
+        "server/bins/gateway/src/agent.rs"
+      ],
+      "oracle_commands": [
+        ""
+      ],
+      "oracle_mutators": [],
+      "origin": "rust-native"
+    },
+    {
+      "listener": "gateway",
+      "method": "DELETE",
+      "path": "/v1/agent/grants/{grantId}",
+      "family": "F22",
+      "slice": "agent",
+      "upstream": "local-rust",
+      "state": "ON",
+      "sources": [
+        "server/bins/gateway/src/agent.rs"
+      ],
+      "oracle_commands": [
+        ""
+      ],
+      "oracle_mutators": [],
+      "origin": "rust-native"
+    },
+    {
+      "listener": "gateway",
+      "method": "GET",
+      "path": "/v1/agent/audit",
+      "family": "F22",
+      "slice": "agent",
+      "upstream": "local-rust",
+      "state": "ON",
+      "sources": [
+        "server/bins/gateway/src/agent.rs"
+      ],
+      "oracle_commands": [
+        ""
+      ],
+      "oracle_mutators": [],
+      "origin": "rust-native"
+    },
+    {
+      "listener": "gateway",
+      "method": "GET",
+      "path": "/v1/agent/me",
+      "family": "F22",
+      "slice": "agent",
+      "upstream": "local-rust",
+      "state": "ON",
+      "sources": [
+        "server/bins/gateway/src/agent.rs"
+      ],
+      "oracle_commands": [
+        ""
+      ],
+      "oracle_mutators": [],
+      "origin": "rust-native"
+    },
+    {
+      "listener": "gateway",
+      "method": "GET",
+      "path": "/.well-known/oauth-protected-resource",
+      "family": "F22",
+      "slice": "agent",
+      "upstream": "local-rust",
+      "state": "ON",
+      "sources": [
+        "server/bins/gateway/src/agent.rs"
+      ],
+      "oracle_commands": [
+        ""
+      ],
+      "oracle_mutators": [],
+      "origin": "rust-native"
+    },
+    {
+      "listener": "gateway",
+      "method": "GET",
+      "path": "/.well-known/oauth-protected-resource/mcp",
+      "family": "F22",
+      "slice": "agent",
+      "upstream": "local-rust",
+      "state": "ON",
+      "sources": [
+        "server/bins/gateway/src/agent.rs"
+      ],
+      "oracle_commands": [
+        ""
+      ],
+      "oracle_mutators": [],
+      "origin": "rust-native"
+    },
+    {
+      "listener": "gateway",
+      "method": "GET",
+      "path": "/.well-known/oauth-authorization-server/api/v1/agent/oauth",
+      "family": "F22",
+      "slice": "agent",
+      "upstream": "local-rust",
+      "state": "ON",
+      "sources": [
+        "server/bins/gateway/src/agent.rs"
+      ],
+      "oracle_commands": [
+        ""
+      ],
+      "oracle_mutators": [],
+      "origin": "rust-native"
+    },
+    {
+      "listener": "gateway",
+      "method": "GET",
+      "path": "/v1/agent/oauth/authorize",
+      "family": "F22",
+      "slice": "agent",
+      "upstream": "local-rust",
+      "state": "ON",
+      "sources": [
+        "server/bins/gateway/src/agent.rs"
+      ],
+      "oracle_commands": [
+        ""
+      ],
+      "oracle_mutators": [],
+      "origin": "rust-native"
+    },
+    {
+      "listener": "gateway",
+      "method": "POST",
+      "path": "/v1/agent/oauth/authorize",
+      "family": "F22",
+      "slice": "agent",
+      "upstream": "local-rust",
+      "state": "ON",
+      "sources": [
+        "server/bins/gateway/src/agent.rs"
+      ],
+      "oracle_commands": [
+        ""
+      ],
+      "oracle_mutators": [],
+      "origin": "rust-native"
+    },
+    {
+      "listener": "gateway",
+      "method": "POST",
+      "path": "/v1/agent/oauth/token",
+      "family": "F22",
+      "slice": "agent",
+      "upstream": "local-rust",
+      "state": "ON",
+      "sources": [
+        "server/bins/gateway/src/agent.rs"
+      ],
+      "oracle_commands": [
+        ""
+      ],
+      "oracle_mutators": [],
+      "origin": "rust-native"
+    },
+    {
+      "listener": "gateway",
+      "method": "POST",
+      "path": "/v1/agent/oauth/register",
+      "family": "F22",
+      "slice": "agent",
+      "upstream": "local-rust",
+      "state": "ON",
+      "sources": [
+        "server/bins/gateway/src/agent.rs"
+      ],
+      "oracle_commands": [
+        ""
+      ],
+      "oracle_mutators": [],
+      "origin": "rust-native"
+    },
+    {
+      "listener": "gateway",
+      "method": "POST",
+      "path": "/v1/agent/mail/search",
+      "family": "F22",
+      "slice": "agent",
+      "upstream": "local-rust",
+      "state": "ON",
+      "sources": [
+        "server/bins/gateway/src/agent.rs"
+      ],
+      "oracle_commands": [
+        ""
+      ],
+      "oracle_mutators": [],
+      "origin": "rust-native"
+    },
+    {
+      "listener": "gateway",
+      "method": "POST",
+      "path": "/v1/agent/mail/drafts",
+      "family": "F22",
+      "slice": "agent",
+      "upstream": "local-rust",
+      "state": "ON",
+      "sources": [
+        "server/bins/gateway/src/agent.rs"
+      ],
+      "oracle_commands": [
+        ""
+      ],
+      "oracle_mutators": [],
+      "origin": "rust-native"
+    },
+    {
+      "listener": "gateway",
+      "method": "POST",
+      "path": "/v1/agent/mail/organize",
+      "family": "F22",
+      "slice": "agent",
+      "upstream": "local-rust",
+      "state": "ON",
+      "sources": [
+        "server/bins/gateway/src/agent.rs"
+      ],
+      "oracle_commands": [
+        ""
+      ],
+      "oracle_mutators": [],
+      "origin": "rust-native"
+    },
+    {
+      "listener": "gateway",
+      "method": "POST",
+      "path": "/v1/agent/mail/send",
+      "family": "F22",
+      "slice": "agent",
+      "upstream": "local-rust",
+      "state": "ON",
+      "sources": [
+        "server/bins/gateway/src/agent.rs"
+      ],
+      "oracle_commands": [
+        ""
+      ],
+      "oracle_mutators": [],
+      "origin": "rust-native"
+    },
+    {
+      "listener": "gateway",
+      "method": "POST",
+      "path": "/v1/agent/mail/trash",
+      "family": "F22",
+      "slice": "agent",
+      "upstream": "local-rust",
+      "state": "ON",
+      "sources": [
+        "server/bins/gateway/src/agent.rs"
+      ],
+      "oracle_commands": [
+        ""
+      ],
+      "oracle_mutators": [],
+      "origin": "rust-native"
+    },
+    {
+      "listener": "gateway",
+      "method": "GET",
+      "path": "/v1/agent/actions",
+      "family": "F22",
+      "slice": "agent",
+      "upstream": "local-rust",
+      "state": "ON",
+      "sources": [
+        "server/bins/gateway/src/agent.rs"
+      ],
+      "oracle_commands": [
+        ""
+      ],
+      "oracle_mutators": [],
+      "origin": "rust-native"
+    },
+    {
+      "listener": "gateway",
+      "method": "GET",
+      "path": "/v1/agent/actions/{actionId}",
+      "family": "F22",
+      "slice": "agent",
+      "upstream": "local-rust",
+      "state": "ON",
+      "sources": [
+        "server/bins/gateway/src/agent.rs"
+      ],
+      "oracle_commands": [
+        ""
+      ],
+      "oracle_mutators": [],
+      "origin": "rust-native"
+    },
+    {
+      "listener": "gateway",
+      "method": "GET",
+      "path": "/v1/agent/confirm/{actionId}",
+      "family": "F22",
+      "slice": "agent",
+      "upstream": "local-rust",
+      "state": "ON",
+      "sources": [
+        "server/bins/gateway/src/agent.rs"
+      ],
+      "oracle_commands": [
+        ""
+      ],
+      "oracle_mutators": [],
+      "origin": "rust-native"
+    },
+    {
+      "listener": "gateway",
+      "method": "POST",
+      "path": "/v1/agent/confirm/{actionId}",
+      "family": "F22",
+      "slice": "agent",
+      "upstream": "local-rust",
+      "state": "ON",
+      "sources": [
+        "server/bins/gateway/src/agent.rs"
+      ],
+      "oracle_commands": [
+        ""
+      ],
+      "oracle_mutators": [],
+      "origin": "rust-native"
+    },
+    {
+      "listener": "gateway",
+      "method": "GET",
+      "path": "/v1/agent/mail/threads/{threadId}",
+      "family": "F22",
+      "slice": "agent",
+      "upstream": "local-rust",
+      "state": "ON",
+      "sources": [
+        "server/bins/gateway/src/agent.rs"
+      ],
+      "oracle_commands": [
+        ""
+      ],
+      "oracle_mutators": [],
+      "origin": "rust-native"
+    },
+    {
+      "listener": "gateway",
+      "method": "GET",
+      "path": "/v1/agent/calendar/list",
+      "family": "F22",
+      "slice": "agent",
+      "upstream": "local-rust",
+      "state": "ON",
+      "sources": [
+        "server/bins/gateway/src/agent.rs"
+      ],
+      "oracle_commands": [
+        ""
+      ],
+      "oracle_mutators": [],
+      "origin": "rust-native"
+    },
+    {
+      "listener": "gateway",
+      "method": "POST",
+      "path": "/v1/agent/calendar/events",
+      "family": "F22",
+      "slice": "agent",
+      "upstream": "local-rust",
+      "state": "ON",
+      "sources": [
+        "server/bins/gateway/src/agent.rs"
+      ],
+      "oracle_commands": [
+        ""
+      ],
+      "oracle_mutators": [],
+      "origin": "rust-native"
+    },
+    {
+      "listener": "gateway",
+      "method": "GET",
+      "path": "/v1/agent/calendar/events/{eventId}",
+      "family": "F22",
+      "slice": "agent",
+      "upstream": "local-rust",
+      "state": "ON",
+      "sources": [
+        "server/bins/gateway/src/agent.rs"
+      ],
+      "oracle_commands": [
+        ""
+      ],
+      "oracle_mutators": [],
+      "origin": "rust-native"
+    },
+    {
+      "listener": "gateway",
+      "method": "POST",
+      "path": "/v1/agent/calendar/freebusy",
+      "family": "F22",
+      "slice": "agent",
+      "upstream": "local-rust",
+      "state": "ON",
+      "sources": [
+        "server/bins/gateway/src/agent.rs"
+      ],
+      "oracle_commands": [
+        ""
+      ],
+      "oracle_mutators": [],
+      "origin": "rust-native"
+    },
+    {
+      "listener": "gateway",
+      "method": "POST",
+      "path": "/v1/agent/drive/search",
+      "family": "F22",
+      "slice": "agent",
+      "upstream": "local-rust",
+      "state": "ON",
+      "sources": [
+        "server/bins/gateway/src/agent.rs"
+      ],
+      "oracle_commands": [
+        ""
+      ],
+      "oracle_mutators": [],
+      "origin": "rust-native"
+    },
+    {
+      "listener": "gateway",
+      "method": "POST",
+      "path": "/v1/agent/drive/drafts",
+      "family": "F22",
+      "slice": "agent",
+      "upstream": "local-rust",
+      "state": "ON",
+      "sources": [
+        "server/bins/gateway/src/agent.rs"
+      ],
+      "oracle_commands": [
+        ""
+      ],
+      "oracle_mutators": [],
+      "origin": "rust-native"
+    },
+    {
+      "listener": "gateway",
+      "method": "POST",
+      "path": "/v1/agent/drive/share",
+      "family": "F22",
+      "slice": "agent",
+      "upstream": "local-rust",
+      "state": "ON",
+      "sources": [
+        "server/bins/gateway/src/agent.rs"
+      ],
+      "oracle_commands": [
+        ""
+      ],
+      "oracle_mutators": [],
+      "origin": "rust-native"
+    },
+    {
+      "listener": "gateway",
+      "method": "POST",
+      "path": "/v1/agent/drive/delete",
+      "family": "F22",
+      "slice": "agent",
+      "upstream": "local-rust",
+      "state": "ON",
+      "sources": [
+        "server/bins/gateway/src/agent.rs"
+      ],
+      "oracle_commands": [
+        ""
+      ],
+      "oracle_mutators": [],
+      "origin": "rust-native"
+    },
+    {
+      "listener": "gateway",
+      "method": "GET",
+      "path": "/v1/agent/drive/files/{nodeId}/text",
+      "family": "F22",
+      "slice": "agent",
+      "upstream": "local-rust",
+      "state": "ON",
+      "sources": [
+        "server/bins/gateway/src/agent.rs"
+      ],
+      "oracle_commands": [
+        ""
+      ],
+      "oracle_mutators": [],
+      "origin": "rust-native"
+    },
+    {
+      "listener": "gateway",
+      "method": "GET",
+      "path": "/v1/agent/chat/channels",
+      "family": "F22",
+      "slice": "agent",
+      "upstream": "local-rust",
+      "state": "ON",
+      "sources": [
+        "server/bins/gateway/src/agent.rs"
+      ],
+      "oracle_commands": [
+        ""
+      ],
+      "oracle_mutators": [],
+      "origin": "rust-native"
+    },
+    {
+      "listener": "gateway",
+      "method": "POST",
+      "path": "/v1/agent/chat/messages",
+      "family": "F22",
+      "slice": "agent",
+      "upstream": "local-rust",
+      "state": "ON",
+      "sources": [
+        "server/bins/gateway/src/agent.rs"
+      ],
+      "oracle_commands": [
+        ""
+      ],
+      "oracle_mutators": [],
+      "origin": "rust-native"
+    },
+    {
+      "listener": "gateway",
+      "method": "GET",
+      "path": "/v1/agent/chat/channels/{channelId}/messages",
+      "family": "F22",
+      "slice": "agent",
+      "upstream": "local-rust",
+      "state": "ON",
+      "sources": [
+        "server/bins/gateway/src/agent.rs"
+      ],
+      "oracle_commands": [
+        ""
+      ],
+      "oracle_mutators": [],
+      "origin": "rust-native"
+    },
+    {
+      "listener": "gateway",
+      "method": "GET",
+      "path": "/admin/agent/overview",
+      "family": "F22",
+      "slice": "agent-admin",
+      "upstream": "local-rust",
+      "state": "ON",
+      "sources": [
+        "server/bins/gateway/src/admin_agent.rs"
+      ],
+      "oracle_commands": [
+        ""
+      ],
+      "oracle_mutators": [],
+      "origin": "rust-native"
+    },
+    {
+      "listener": "gateway",
+      "method": "PUT",
+      "path": "/admin/agent/feature",
+      "family": "F22",
+      "slice": "agent-admin",
+      "upstream": "local-rust",
+      "state": "ON",
+      "sources": [
+        "server/bins/gateway/src/admin_agent.rs"
+      ],
+      "oracle_commands": [
+        ""
+      ],
+      "oracle_mutators": [],
+      "origin": "rust-native"
+    },
+    {
+      "listener": "gateway",
+      "method": "PUT",
+      "path": "/admin/agent/policy",
+      "family": "F22",
+      "slice": "agent-admin",
+      "upstream": "local-rust",
+      "state": "ON",
+      "sources": [
+        "server/bins/gateway/src/admin_agent.rs"
+      ],
+      "oracle_commands": [
+        ""
+      ],
+      "oracle_mutators": [],
+      "origin": "rust-native"
+    },
+    {
+      "listener": "gateway",
+      "method": "POST",
+      "path": "/admin/agent/clients",
+      "family": "F22",
+      "slice": "agent-admin",
+      "upstream": "local-rust",
+      "state": "ON",
+      "sources": [
+        "server/bins/gateway/src/admin_agent.rs"
+      ],
+      "oracle_commands": [
+        ""
+      ],
+      "oracle_mutators": [],
+      "origin": "rust-native"
+    },
+    {
+      "listener": "gateway",
+      "method": "POST",
+      "path": "/admin/agent/clients/revoke",
+      "family": "F22",
+      "slice": "agent-admin",
+      "upstream": "local-rust",
+      "state": "ON",
+      "sources": [
+        "server/bins/gateway/src/admin_agent.rs"
+      ],
+      "oracle_commands": [
+        ""
+      ],
+      "oracle_mutators": [],
+      "origin": "rust-native"
+    },
+    {
+      "listener": "gateway",
+      "method": "GET",
+      "path": "/admin/agent/grants",
+      "family": "F22",
+      "slice": "agent-admin",
+      "upstream": "local-rust",
+      "state": "ON",
+      "sources": [
+        "server/bins/gateway/src/admin_agent.rs"
+      ],
+      "oracle_commands": [
+        ""
+      ],
+      "oracle_mutators": [],
+      "origin": "rust-native"
+    },
+    {
+      "listener": "gateway",
+      "method": "POST",
+      "path": "/admin/agent/grants/{grantId}/revoke",
+      "family": "F22",
+      "slice": "agent-admin",
+      "upstream": "local-rust",
+      "state": "ON",
+      "sources": [
+        "server/bins/gateway/src/admin_agent.rs"
+      ],
+      "oracle_commands": [
+        ""
+      ],
+      "oracle_mutators": [],
+      "origin": "rust-native"
+    },
+    {
+      "listener": "gateway",
+      "method": "GET",
+      "path": "/admin/agent/audit",
+      "family": "F22",
+      "slice": "agent-admin",
+      "upstream": "local-rust",
+      "state": "ON",
+      "sources": [
+        "server/bins/gateway/src/admin_agent.rs"
+      ],
+      "oracle_commands": [
+        ""
+      ],
+      "oracle_mutators": [],
+      "origin": "rust-native"
+    },
+    {
+      "listener": "gateway",
+      "method": "GET",
+      "path": "/admin/agent/audit/export",
+      "family": "F22",
+      "slice": "agent-admin",
+      "upstream": "local-rust",
+      "state": "ON",
+      "sources": [
+        "server/bins/gateway/src/admin_agent.rs"
+      ],
+      "oracle_commands": [
+        ""
+      ],
+      "oracle_mutators": [],
+      "origin": "rust-native"
     }
   ]
 }

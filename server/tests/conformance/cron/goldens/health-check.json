@@ -31,6 +31,8 @@
               "security_event_outbox_pending_age_minutes:ok",
               "database_size_gb:ok",
               "auth_failure_rate:ok",
+              "partition:agent_audit_log_YYYY_MM:ok",
+              "partition:agent_audit_log_YYYY_MM:ok",
               "partition:audit_log_YYYY_MM:ok",
               "partition:audit_log_YYYY_MM:ok",
               "partition:auth_attempts_YYYY_MM:ok",

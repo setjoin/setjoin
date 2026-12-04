@@ -276,7 +276,10 @@ impl Inventory {
                     && (matches!(
                         route.family,
                         1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 19 | 20
-                    ) || (route.family == 22 && route.path == "/telemetry")
+                    ) || (route.family == 22
+                        && (route.path == "/telemetry"
+                            || route.path.starts_with("/v1/agent/")
+                            || route.path.starts_with("/admin/agent/")))
                         || (route.family == 18 && (route.path == "/mail/attachment-transfer-token" || route.path.starts_with("/messages/"))))
                     // Go pins the public link-protect click at the root. The
                     // LocalRust fallback below must not remount it under /api.
@@ -289,6 +292,7 @@ impl Inventory {
                     && !route.path.starts_with("/scim/")
                     && !route.path.starts_with("/mail-attachment/")
                     && !route.path.starts_with("/approvals/email/")
+                    && route.path != "/mcp"
                     && (route.family == 1
                         || route.family == 2
                         // F03: every Conditional access console route mounts at /api.
@@ -314,6 +318,8 @@ impl Inventory {
                         || route.family == 10
                         || route.family == 20
                         || route.path == "/telemetry"
+                        || route.path.starts_with("/v1/agent/")
+                        || route.path.starts_with("/admin/agent/")
                         || (route.family == 18 && route.path == "/mail/attachment-transfer-token")
                         || route.family == 11
                         || route.family == 12

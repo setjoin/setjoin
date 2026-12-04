@@ -68,6 +68,7 @@ export interface EffectiveCapabilitiesPayload {
     shared_mail_notifications?: boolean;
     shared_mail_analytics?: boolean;
     shared_mail_integrations?: boolean;
+    agent_access?: boolean;
   };
   /** Optional guest-only runtime policy. Absence is deliberately deny-by-default. */
   guest?: {
@@ -94,6 +95,7 @@ export interface EffectiveCapabilities {
   sharedMailNotifications: boolean;
   sharedMailAnalytics: boolean;
   sharedMailIntegrations: boolean;
+  agentAccess: boolean;
   allowMeetCreate: boolean;
   allowMeetHost: boolean;
   allowDownload: boolean;

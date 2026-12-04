@@ -180,13 +180,16 @@ impl<K: KeySource> JmapCommands<K> {
         };
         let default_effective = || {
             json!({"apps":{"mail":false,"calendar":false,"contacts":false,"tasks":false,"approvals":false,"drive":false,"chat":false,"meet":false},
-            "features":{"assist":false,"bundles":false,"external_labels":false,"guest_accounts":false,"guest_invite":false,"mail_search_builder":false,"sender_control_center":false,"shared_mail_work":false,"shared_mail_comments":false},
+            "features":{"assist":false,"bundles":false,"external_labels":false,"guest_accounts":false,"guest_invite":false,"mail_search_builder":false,"sender_control_center":false,"shared_mail_work":false,"shared_mail_comments":false,"agent_access":false},
             "offline":{"allowed":false,"approvalState":"pending","maxOfflineDays":0,"wipeOnLogout":"admin_default","requireApproval":true,"biometricUnlock":false,"windowsSsoUnlock":false}})
         };
         let mut effective: Value = match caps {
             Ok(raw) => serde_json::from_str(&raw).unwrap_or_else(|_| default_effective()),
             Err(_) => default_effective(),
         };
+        if let Some(features) = effective.get_mut("features").and_then(Value::as_object_mut) {
+            features.insert("agent_access".into(), json!(enabled("feature.agent_access")));
+        }
         if let Some(offline) = effective.get_mut("offline").and_then(Value::as_object_mut) {
             offline.insert(
                 "biometricUnlock".into(),
@@ -435,7 +438,7 @@ async fn guest_session(
     }
     let value = json!({"accounts":{},"capabilities":{},"isGuest":true,"effectiveCapabilities":{
         "apps":{"mail":false,"calendar":false,"contacts":false,"tasks":false,"approvals":false,"drive":false,"chat":chat,"meet":meet},
-        "features":{"assist":false,"bundles":false,"external_labels":false,"guest_accounts":false,"guest_invite":false,"mail_search_builder":false,"sender_control_center":false,"shared_mail_work":false,"shared_mail_comments":false},
+        "features":{"assist":false,"bundles":false,"external_labels":false,"guest_accounts":false,"guest_invite":false,"mail_search_builder":false,"sender_control_center":false,"shared_mail_work":false,"shared_mail_comments":false,"agent_access":false},
         "guest":{"allowMeetCreate":create,"allowMeetHost":host,"allowDownload":download},
         "offline":{"allowed":false,"approvalState":"pending","maxOfflineDays":0,"wipeOnLogout":"admin_default","requireApproval":true,"biometricUnlock":false,"windowsSsoUnlock":false}}});
     let mut response = reply::response(value.to_string() + "\n", ctx.identity.proto, id);

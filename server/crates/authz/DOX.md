@@ -474,3 +474,21 @@ SM2 verification without `JWT_SECRET` or an SM2 private key.
   via `PolicyGate::with_tx_factory` and banned in `crates/domains/*`).
 - `GroupResolver::subscribe_listen_hub` subscribes to `group_membership_changed` over
   `#543a`'s single-backend `ListenHub` (subscribe-before-refresh + `ResyncRequired` invalidation).
+
+## Agent Access Door `ProtocolSurface::Agent` & `AgentPrincipal` (#719)
+
+- `ProtocolSurface` spans 12 exhaustive variants (`ProtocolSurface::ALL`), adding
+  `ProtocolSurface::Agent` (`allows_guest() == false`, `allows_step_up() == false`,
+  `allows_device_bound_session() == false`, `enforces_http_csrf_or_origin() == true`).
+- `GateCredential::AgentToken(&str)` (`sja_...` SHA-256 hashed) and
+  `GateCredential::AgentOAuthJwt { token, expected_resource }` (strict `ES256`, `typ = "agent_access"`,
+  RFC 8707 `aud`, RFC 8693 `act: { grant_id, client_id }`, max 900s lifetime, live `oauth_client` grant)
+  authenticate exclusively on `ProtocolSurface::Agent`, enforcing Stage-0 strict `Origin` /
+  `Sec-Fetch-Site: cross-site` checks before DB work, failing closed on `feature.agent_access = FALSE`,
+  rejecting disabled or guest users and revoked/expired/14d-idle grants, and intersecting live
+  `user_permissions ∩ grant_scopes ∩ org_policy` (plus token `scope`).
+- `sja_...` tokens and `agent_access` ES256 JWTs are refused on all 11 non-Agent surfaces; first-party
+  JWTs are refused on `ProtocolSurface::Agent`; `GateAdmission::mint_admin` is unreachable on `ProtocolSurface::Agent`.
+- `AuthAuthority::mint_agent_token` signs 15-min ES256 agent access JWTs via `KeySet::sign`;
+  `TxFactory::resolve_agent_oauth_code_user` / `resolve_agent_oauth_refresh_user` map OAuth credentials
+  to owning `(user_id, email)` via private `AdminWorkerPool` `PreAuthReadTx`.

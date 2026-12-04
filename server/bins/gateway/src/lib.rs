@@ -13,7 +13,9 @@
 
 pub mod acme;
 pub mod activation;
+pub mod admin_agent;
 mod admission;
+pub mod agent;
 pub mod attachment;
 pub mod auth_admin;
 mod blob_content;
@@ -898,6 +900,7 @@ fn is_internal_only_auth_path(raw: &str) -> bool {
         collapsed.pop();
     }
     collapsed.eq_ignore_ascii_case("/auth/scim/disable")
+        || collapsed.eq_ignore_ascii_case("/auth/agent/token")
         || collapsed.eq_ignore_ascii_case("/admin/reload")
 }
 

@@ -16,6 +16,7 @@
   import RiskRemediation from '$lib/components/RiskRemediation.svelte';
   import { effectiveCaps, firstEnabledApp, jmapSession, sessionResolved } from '$lib/stores/session';
   import { approvalsCount } from '$lib/stores/approvals.svelte';
+  import { agentPendingStore } from '$lib/stores/agentPending.svelte';
   import { scheduleRailBadgeHydration } from '$lib/nav/railBadges';
   import type { ApprovalsResponse } from '$lib/types/approvals';
   import { chatStore } from '$lib/chat/store.svelte';
@@ -48,6 +49,7 @@
   import { composeOfflineCoordinatorForSession } from '$lib/offline/boot';
   import { getWebmailSyncCoordinator } from '$lib/sync/webmail/runtime.svelte';
   import { createOfflineMailSyncAdapter } from '$lib/sync/webmail/adapters/offlineMail';
+  import { createAgentPendingSyncAdapter } from '$lib/sync/webmail/adapters/agentPending';
   import { installPushActionHandler } from '$lib/native/pushAction.svelte';
   import { installServiceWorkerGenerationCoordinator, type ServiceWorkerGenerationCoordinator } from '$lib/native/sw-coordinator';
   import { markProductInteractive, markProductReady } from '$lib/performance/marks';
@@ -193,6 +195,20 @@
     };
   });
 
+  // Live SyncCoordinator adapter for personal Agent pending-action wakeups.
+  // Never mounted for guest sessions or when feature.agent_access is OFF.
+  $effect(() => {
+    if (!showAuthenticatedShell || publicRoute || guestSession || !$effectiveCaps.agentAccess) {
+      agentPendingStore.reset();
+      return;
+    }
+    const coord = getWebmailSyncCoordinator('member');
+    const offAgentPending = coord.register(createAgentPendingSyncAdapter());
+    return () => {
+      offAgentPending();
+    };
+  });
+
   // Active app detection from current route
   let activeApp = $derived.by((): string => {
     const p = page.url.pathname;
@@ -235,10 +251,11 @@
     if ($authenticated && !$authInitializing) markProductReady('shell-visible');
   });
 
-  // Lazily hydrate Approvals & Chat rail unread badges after shell interactive/idle.
+  // Lazily hydrate Approvals, Chat, and Agent pending rail badges after shell interactive/idle.
   let badgeHydrationIdentity: string | null = null;
   let badgeHydratedApprovals = false;
   let badgeHydratedChat = false;
+  let badgeHydratedAgentPending = false;
 
   $effect(() => {
     const activeIdentity =
@@ -249,32 +266,43 @@
       badgeHydrationIdentity = null;
       badgeHydratedApprovals = false;
       badgeHydratedChat = false;
+      badgeHydratedAgentPending = false;
       return;
     }
     if (badgeHydrationIdentity !== activeIdentity) {
       badgeHydrationIdentity = activeIdentity;
       badgeHydratedApprovals = false;
       badgeHydratedChat = false;
+      badgeHydratedAgentPending = false;
+    }
+    if (!$effectiveCaps.agentAccess) {
+      badgeHydratedAgentPending = false;
     }
     const wantApprovals = !guestSession && shellEnabledApps.includes('approvals') && !badgeHydratedApprovals;
     const wantChat = shellEnabledApps.includes('chat') && !badgeHydratedChat;
-    if (!wantApprovals && !wantChat) return;
+    const wantAgentPending = !guestSession && $effectiveCaps.agentAccess && !badgeHydratedAgentPending;
+    if (!wantApprovals && !wantChat && !wantAgentPending) return;
 
     const approvalGen = approvalsCount.generation;
     const userEmail = $user?.email ?? '';
     return scheduleRailBadgeHydration({
       approvalsEnabled: wantApprovals,
       chatEnabled: wantChat,
+      agentPendingEnabled: wantAgentPending,
       guestSession,
       userEmail,
       fetchApprovals: (signal) =>
         typedFetch<ApprovalsResponse>('/api/me/approvals', { signal, loginRedirect: null }),
       fetchChat: (signal) => chatStore.loadConversations({ signal, loginRedirect: null }),
+      fetchAgentPending: (signal) => agentPendingStore.refresh({ signal }),
       onApprovalsStarted: () => {
         badgeHydratedApprovals = true;
       },
       onChatStarted: () => {
         badgeHydratedChat = true;
+      },
+      onAgentPendingStarted: () => {
+        badgeHydratedAgentPending = true;
       },
       onApprovalsCount: (count) => {
         approvalsCount.setForGeneration(approvalGen, count);
@@ -591,6 +619,7 @@
       userName={$user?.email ?? ''}
       userEmail={$user?.email ?? ''}
       appBadges={{ approvals: approvalsCount.count, chat: chatStore.railBadge.count }}
+      settingsBadge={!guestSession && $effectiveCaps.agentAccess ? agentPendingStore.pendingCount : 0}
       guest={guestSession}
       onNavigate={(path) => goto(path)}
       onToggleTheme={toggleTheme}
@@ -605,6 +634,7 @@
       theme={theme}
       userName={$user?.email ?? ''}
       userEmail={$user?.email ?? ''}
+      settingsBadge={!guestSession && $effectiveCaps.agentAccess ? agentPendingStore.pendingCount : 0}
       guest={guestSession}
       onNavigate={(path) => goto(path)}
       onToggleTheme={toggleTheme}

@@ -1057,6 +1057,16 @@ fn send_invite_from_payload(cx: &Cx<'_>, payload: &str) {
     }
 }
 
+pub(crate) fn build_invite_imip(payload: &str) -> Option<Imip> {
+    let built = build_invite_mime(payload).ok()??;
+    Some(Imip {
+        message_id: built.uid,
+        from: built.from,
+        recipients: built.recipients,
+        mime: built.mime,
+    })
+}
+
 fn send_counter_from_payload(cx: &Cx<'_>, payload: &str) {
     if let Ok(built) = build_counter_mime(payload) {
         send_imip(

@@ -24,11 +24,13 @@ CREATE OR REPLACE FUNCTION drive_access_audit(
 ) RETURNS BIGINT
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public AS $$
 DECLARE
-  v_id   BIGINT;
-  v_now  TIMESTAMPTZ := now();
-  v_prev TEXT;
-  v_sum  TEXT;
-  v_v3   BOOLEAN := coalesce(current_setting('app.audit_hmac_key', TRUE), '') <> '';
+  v_id             BIGINT;
+  v_now            TIMESTAMPTZ := now();
+  v_prev           TEXT;
+  v_sum            TEXT;
+  v_v3             BOOLEAN := coalesce(current_setting('app.audit_hmac_key', TRUE), '') <> '';
+  v_agent_grant_id TEXT := NULLIF(current_setting('app.current_agent_grant_id', TRUE), '');
+  v_after          JSONB;
 BEGIN
   -- Closed event catalog (§9.3): validated against drive_audit_actions(), the
   -- single-source-of-truth catalog (Task 6) — no inline copy of the action
@@ -43,14 +45,19 @@ BEGIN
   SELECT after_state->>'_checksum' INTO v_prev
     FROM drive_audit_log WHERE space_id = p_space_id AND id = v_id - 1;
 
+  v_after := COALESCE(p_after, '{}'::jsonb);
+  IF v_agent_grant_id IS NOT NULL THEN
+    v_after := v_after || jsonb_build_object('agent_grant_id', v_agent_grant_id);
+  END IF;
+
   v_sum := audit_row_hash_v(v_v3, v_id, v_now, p_user_id, p_ip,
                             p_action, p_target_type, p_target_id,
-                            p_before, p_after, p_notes, v_prev);
+                            p_before, v_after, p_notes, v_prev);
   INSERT INTO drive_audit_log (space_id, id, occurred_at, user_id, ip, action,
                                target_type, target_id, before_state, after_state, notes)
   VALUES (p_space_id, v_id, v_now, p_user_id, p_ip, p_action,
           p_target_type, p_target_id, p_before,
-          COALESCE(p_after, '{}'::jsonb) || jsonb_build_object('_checksum', v_sum), p_notes);
+          v_after || jsonb_build_object('_checksum', v_sum), p_notes);
   RETURN v_id;
 END;
 $$;

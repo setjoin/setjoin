@@ -104,6 +104,20 @@
 //!     AdminPermissionProof { }
 //! }
 //! ```
+//!
+//! ## Domain crates cannot forge `AgentPrincipal` or construct via `Default`
+//! ```compile_fail
+//! use setjoin_authz::principals::AgentPrincipal;
+//! fn forge_agent() -> AgentPrincipal {
+//!     AgentPrincipal { }
+//! }
+//! ```
+//! ```compile_fail
+//! use setjoin_authz::principals::AgentPrincipal;
+//! fn forge_agent_default() -> AgentPrincipal {
+//!     AgentPrincipal::default()
+//! }
+//! ```
 
 use crate::groups::{GroupMembership, GroupResolveError, GroupResolver};
 use setjoin_contracts::{
@@ -445,6 +459,7 @@ pub struct MailboxPrincipal {
     groups: Arc<GroupMembership>,
     impersonator: Option<ActorId>,
     audit_meta: AuditMeta,
+    agent_grant_id: Option<String>,
 }
 
 impl MailboxPrincipal {
@@ -457,6 +472,7 @@ impl MailboxPrincipal {
         groups: Arc<GroupMembership>,
         impersonator: Option<ActorId>,
         audit_meta: AuditMeta,
+        agent_grant_id: Option<String>,
     ) -> Self {
         Self {
             actor,
@@ -466,6 +482,7 @@ impl MailboxPrincipal {
             groups,
             impersonator,
             audit_meta,
+            agent_grant_id,
         }
     }
 
@@ -497,8 +514,20 @@ impl MailboxPrincipal {
         &self.audit_meta
     }
 
+    pub fn agent_grant_id(&self) -> Option<&str> {
+        self.agent_grant_id.as_deref()
+    }
+
     fn verified_mailbox(&self) -> VerifiedMailbox {
-        setjoin_pg::mint::mailbox(self.actor, self.mailbox, self.generation)
+        match &self.agent_grant_id {
+            Some(grant_id) => setjoin_pg::mint::agent_mailbox(
+                self.actor,
+                self.mailbox,
+                self.generation,
+                grant_id.clone(),
+            ),
+            None => setjoin_pg::mint::mailbox(self.actor, self.mailbox, self.generation),
+        }
     }
 
     /// `Gate::Personal`: requires `Owner` only.
@@ -592,6 +621,7 @@ pub struct UserPrincipal {
     generation: Generation,
     impersonator: Option<ActorId>,
     audit_meta: AuditMeta,
+    agent_grant_id: Option<String>,
 }
 
 impl UserPrincipal {
@@ -615,7 +645,17 @@ impl UserPrincipal {
             generation,
             impersonator,
             audit_meta,
+            agent_grant_id: None,
         }
+    }
+
+    pub(crate) fn with_agent_grant_id(mut self, agent_grant_id: Option<String>) -> Self {
+        self.agent_grant_id = agent_grant_id;
+        self
+    }
+
+    pub fn agent_grant_id(&self) -> Option<&str> {
+        self.agent_grant_id.as_deref()
     }
 
     pub const fn user(&self) -> ActorId {
@@ -655,7 +695,119 @@ impl UserPrincipal {
     }
 
     pub(crate) fn verified_user(&self) -> VerifiedUser {
-        setjoin_pg::mint::user(self.user, self.generation)
+        match self.agent_grant_id.as_deref() {
+            Some(gid) => setjoin_pg::mint::agent_user(self.user, self.generation, gid.to_owned()),
+            None => setjoin_pg::mint::user(self.user, self.generation),
+        }
+    }
+}
+
+/// Verified personal or OAuth agent principal minted exclusively from [`GateAdmission`]
+/// on `ProtocolSurface::Agent`.
+///
+/// Security invariants:
+/// - Guests are always refused before minting.
+/// - `scopes` holds ONLY the live intersection `user_permissions ∩ grant_scopes ∩ org_policy`.
+/// - Cannot mint [`AdminPrincipal`], [`AdminPermissionProof`], `AdminReadTx`, or `AdminWriteTx`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentPrincipal {
+    user: ActorId,
+    grant_id: String,
+    client_id: String,
+    token_kind: String,
+    scopes: BTreeSet<String>,
+    allow_delegated_mailboxes: bool,
+    domain_id: Option<i64>,
+    groups: Arc<GroupMembership>,
+    entitlements: BTreeSet<String>,
+    generation: Generation,
+    audit_meta: AuditMeta,
+}
+
+impl AgentPrincipal {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        user: ActorId,
+        grant_id: String,
+        client_id: String,
+        token_kind: String,
+        scopes: BTreeSet<String>,
+        allow_delegated_mailboxes: bool,
+        domain_id: Option<i64>,
+        groups: Arc<GroupMembership>,
+        entitlements: BTreeSet<String>,
+        generation: Generation,
+        audit_meta: AuditMeta,
+    ) -> Self {
+        Self {
+            user,
+            grant_id,
+            client_id,
+            token_kind,
+            scopes,
+            allow_delegated_mailboxes,
+            domain_id,
+            groups,
+            entitlements,
+            generation,
+            audit_meta,
+        }
+    }
+
+    pub const fn user(&self) -> ActorId {
+        self.user
+    }
+
+    pub fn grant_id(&self) -> &str {
+        &self.grant_id
+    }
+
+    pub fn client_id(&self) -> &str {
+        &self.client_id
+    }
+
+    pub fn token_kind(&self) -> &str {
+        &self.token_kind
+    }
+
+    pub fn scopes(&self) -> &BTreeSet<String> {
+        &self.scopes
+    }
+
+    pub fn has_scope(&self, scope: &str) -> bool {
+        self.scopes.contains(scope)
+    }
+
+    pub const fn allow_delegated_mailboxes(&self) -> bool {
+        self.allow_delegated_mailboxes
+    }
+
+    pub const fn domain_id(&self) -> Option<i64> {
+        self.domain_id
+    }
+
+    pub fn groups(&self) -> &GroupMembership {
+        &self.groups
+    }
+
+    pub fn entitlements(&self) -> &BTreeSet<String> {
+        &self.entitlements
+    }
+
+    pub fn has_entitlement(&self, app: &str) -> bool {
+        self.entitlements.contains(app)
+    }
+
+    pub const fn generation(&self) -> Generation {
+        self.generation
+    }
+
+    pub fn audit_meta(&self) -> &AuditMeta {
+        &self.audit_meta
+    }
+
+    pub(crate) fn verified_user(&self) -> VerifiedUser {
+        setjoin_pg::mint::agent_user(self.user, self.generation, self.grant_id.clone())
     }
 }
 
@@ -1086,6 +1238,7 @@ impl TxFactory {
             Generation(1),
             impersonator,
             AuditMeta::new(ctx.email(), client_ip),
+            None,
         )
         .await
     }
@@ -1159,6 +1312,7 @@ impl TxFactory {
             Generation(1),
             None,
             AuditMeta::new(email, client_ip),
+            None,
         )
         .await
     }
@@ -1180,6 +1334,7 @@ impl TxFactory {
             Generation(1),
             None,
             AuditMeta::new(email, client_ip),
+            None,
         )
         .await
     }
@@ -1203,6 +1358,7 @@ impl TxFactory {
         generation: Generation,
         impersonator: Option<ActorId>,
         audit_meta: AuditMeta,
+        agent_grant_id: Option<String>,
     ) -> Result<MailboxPrincipal, PrincipalError> {
         if is_guest {
             return Err(PrincipalError::GuestRefused);
@@ -1272,6 +1428,7 @@ impl TxFactory {
             groups,
             impersonator,
             audit_meta,
+            agent_grant_id,
         ))
     }
 
@@ -1307,6 +1464,55 @@ impl TxFactory {
             entitlements,
             generation,
             impersonator,
+            audit_meta,
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn mint_agent_principal(
+        &self,
+        actor: ActorId,
+        is_guest: bool,
+        grant_id: String,
+        client_id: String,
+        token_kind: String,
+        scopes: BTreeSet<String>,
+        allow_delegated_mailboxes: bool,
+        generation: Generation,
+        entitlements: BTreeSet<String>,
+        audit_meta: AuditMeta,
+    ) -> Result<AgentPrincipal, PrincipalError> {
+        if is_guest {
+            return Err(PrincipalError::GuestRefused);
+        }
+        let verified_user = setjoin_pg::mint::user(actor, generation);
+        let actor_id = actor.get();
+        let rows = self
+            .pool
+            .run_user_read_pipelined(
+                &verified_user,
+                "SELECT domain_id FROM users WHERE id = $1 AND enabled = TRUE",
+                &[(&actor_id, Type::INT8)],
+            )
+            .await?;
+        let Some(row) = rows.first() else {
+            return Err(PrincipalError::Forbidden(
+                "user account disabled or missing",
+            ));
+        };
+        let domain_id: Option<i64> = row.try_get::<_, Option<i64>>(0).ok().flatten();
+        let groups = self.groups.resolve(actor_id).await?;
+        Ok(AgentPrincipal::new(
+            actor,
+            grant_id,
+            client_id,
+            token_kind,
+            scopes,
+            allow_delegated_mailboxes,
+            domain_id,
+            groups,
+            entitlements,
+            generation,
             audit_meta,
         ))
     }
@@ -1932,6 +2138,53 @@ SELECT ra.role_group_id, \
             .await
     }
 
+    // ---- Scoped Agent transactions (user_scoped only, never admin) ----
+
+    pub async fn begin_agent_read(
+        &self,
+        principal: &AgentPrincipal,
+    ) -> Result<UserTx<ReadOnly>, StatementFailure> {
+        self.pool.begin_user_read(&principal.verified_user()).await
+    }
+
+    pub async fn run_agent_read_contract(
+        &self,
+        principal: &AgentPrincipal,
+        contract: &'static SqlContract,
+        values: &[&(dyn ToSql + Sync)],
+    ) -> Result<Vec<Row>, StatementFailure> {
+        self.pool
+            .run_user_read_contract(&principal.verified_user(), contract, values)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_agent_write_contract_pipelined<C, T, P>(
+        &self,
+        principal: &AgentPrincipal,
+        envelope: &CommandEnvelope<C>,
+        deadline: Instant,
+        contract: &'static SqlContract,
+        values: &[&(dyn ToSql + Sync)],
+        receipt: Option<ReceiptCommand>,
+        project: P,
+    ) -> CommandOutcome<T, StatementFailure>
+    where
+        P: FnOnce(Vec<Row>) -> Result<T, StatementFailure>,
+    {
+        self.pool
+            .run_user_write_contract_pipelined(
+                envelope,
+                &principal.verified_user(),
+                deadline,
+                contract,
+                values,
+                receipt,
+                project,
+            )
+            .await
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub async fn run_user_write_contract_pipelined<C, T, P>(
         &self,
@@ -2254,6 +2507,56 @@ SELECT ra.role_group_id, \
             .run_pre_auth_read_contract(contract, values)
             .await
     }
+
+    /// Resolve the owning `(user_id, email)` for an OAuth 2.1 authorization code
+    /// hash before entering `UserTx` `FORCE RLS` (#720).
+    ///
+    /// Does not filter `consumed_at IS NULL` so replay attempts also resolve the
+    /// owner and audit/burn cleanly inside the `FORCE RLS` reducer.
+    pub async fn resolve_agent_oauth_code_user(
+        &self,
+        code_hash: &str,
+    ) -> Result<Option<(i64, String)>, StatementFailure> {
+        const SQL: &str = "\
+            SELECT r.user_id, u.email \
+              FROM public.agent_oauth_auth_requests r \
+              JOIN public.users u ON u.id = r.user_id \
+             WHERE r.code_hash = $1 \
+             LIMIT 1";
+        let pool = self.require_admin_pool()?;
+        let rows = pool
+            .run_pre_auth_read_pipelined(SQL, &[(&code_hash, setjoin_pg::Type::TEXT)])
+            .await?;
+        let Some(row) = rows.first() else {
+            return Ok(None);
+        };
+        Ok(Some((row.get(0), row.get(1))))
+    }
+
+    /// Resolve the owning `(user_id, email)` for an OAuth 2.1 refresh token
+    /// hash before entering `UserTx` `FORCE RLS` (#720).
+    ///
+    /// Includes spent or revoked rows so reuse detection runs under the owning
+    /// `UserTx` and immediately revokes the full refresh family and grant.
+    pub async fn resolve_agent_oauth_refresh_user(
+        &self,
+        token_hash: &str,
+    ) -> Result<Option<(i64, String)>, StatementFailure> {
+        const SQL: &str = "\
+            SELECT rt.user_id, u.email \
+              FROM public.agent_oauth_refresh_tokens rt \
+              JOIN public.users u ON u.id = rt.user_id \
+             WHERE rt.token_hash = $1 \
+             LIMIT 1";
+        let pool = self.require_admin_pool()?;
+        let rows = pool
+            .run_pre_auth_read_pipelined(SQL, &[(&token_hash, setjoin_pg::Type::TEXT)])
+            .await?;
+        let Some(row) = rows.first() else {
+            return Ok(None);
+        };
+        Ok(Some((row.get(0), row.get(1))))
+    }
 }
 
 #[cfg(test)]
@@ -2269,7 +2572,46 @@ mod tests {
             Arc::new(GroupMembership::default()),
             None,
             AuditMeta::new("alice@example.test", "127.0.0.1"),
+            None,
         )
+    }
+
+    #[test]
+    fn mailbox_and_agent_principals_propagate_agent_grant_id_guc_only_when_agent_backed() {
+        let non_agent = principal_with(MailboxAuthority::Owner);
+        assert_eq!(non_agent.agent_grant_id(), None);
+        assert_eq!(non_agent.verified_mailbox().agent_grant_id(), None);
+
+        let agent_mb = MailboxPrincipal::new(
+            ActorId::new(10).unwrap(),
+            MailboxId::new(20).unwrap(),
+            MailboxAuthority::Owner,
+            Generation(1),
+            Arc::new(GroupMembership::default()),
+            None,
+            AuditMeta::new("alice@example.test", "127.0.0.1"),
+            Some("grant-123".into()),
+        );
+        assert_eq!(agent_mb.agent_grant_id(), Some("grant-123"));
+        assert_eq!(
+            agent_mb.verified_mailbox().agent_grant_id(),
+            Some("grant-123")
+        );
+
+        let agent = AgentPrincipal::new(
+            ActorId::new(10).unwrap(),
+            "grant-123".into(),
+            "personal_token".into(),
+            "personal_token".into(),
+            BTreeSet::new(),
+            false,
+            None,
+            Arc::new(GroupMembership::default()),
+            BTreeSet::new(),
+            Generation(1),
+            AuditMeta::new("alice@example.test", "127.0.0.1"),
+        );
+        assert_eq!(agent.verified_user().agent_grant_id(), Some("grant-123"));
     }
 
     #[test]

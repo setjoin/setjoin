@@ -139,6 +139,350 @@ pub enum AccessReviewWriteDecision {
     Revoke,
 }
 
+/// Metadata-only org-wide agent audit entry within admin reach.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AdminAgentAuditEntry {
+    pub id: i64,
+    #[serde(rename = "occurredAt")]
+    pub occurred_at: String,
+    #[serde(rename = "userId", deserialize_with = "deserialize_required_nullable")]
+    pub user_id: Option<i64>,
+    #[serde(rename = "userEmail")]
+    pub user_email: String,
+    #[serde(
+        rename = "agentGrantId",
+        deserialize_with = "deserialize_required_nullable"
+    )]
+    pub agent_grant_id: Option<String>,
+    #[serde(rename = "clientId")]
+    pub client_id: String,
+    pub surface: String,
+    #[serde(rename = "toolOrAction")]
+    pub tool_or_action: String,
+    #[serde(
+        rename = "targetType",
+        deserialize_with = "deserialize_required_nullable"
+    )]
+    pub target_type: Option<String>,
+    #[serde(rename = "targetIds")]
+    pub target_ids: Vec<String>,
+    pub outcome: String,
+    #[serde(
+        rename = "confirmationId",
+        deserialize_with = "deserialize_required_nullable"
+    )]
+    pub confirmation_id: Option<String>,
+    pub metadata: BTreeMap<String, serde_json::Value>,
+}
+
+/// Audit policy posture governing agent audit export reason prompts and retention.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminAgentAuditPolicy {
+    pub level: String,
+    #[serde(rename = "reasonRequiredAreas")]
+    pub reason_required_areas: Vec<String>,
+    #[serde(rename = "agentAuditRetentionDays")]
+    pub agent_audit_retention_days: i32,
+}
+
+/// Paginated org-wide agent audit query response.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AdminAgentAuditResponse {
+    pub entries: Vec<AdminAgentAuditEntry>,
+    pub total: i64,
+    #[serde(rename = "hasMore")]
+    pub has_more: bool,
+    #[serde(rename = "auditPolicy")]
+    pub audit_policy: AdminAgentAuditPolicy,
+}
+
+/// Request to enable or disable feature.agent_access organization-wide.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminAgentFeatureSetRequest {
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Result of toggling feature.agent_access organization-wide.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminAgentFeatureSetResponse {
+    #[serde(rename = "featureEnabled")]
+    pub feature_enabled: bool,
+    #[serde(rename = "cancelledPendingActions")]
+    pub cancelled_pending_actions: i32,
+}
+
+/// Admin inspection projection of a user AgentGrant within admin reach.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminAgentGrantItem {
+    pub id: String,
+    #[serde(rename = "userId")]
+    pub user_id: i64,
+    #[serde(rename = "userEmail")]
+    pub user_email: String,
+    #[serde(rename = "userDisplayName")]
+    pub user_display_name: String,
+    pub name: String,
+    #[serde(rename = "clientId")]
+    pub client_id: String,
+    #[serde(rename = "tokenKind")]
+    pub token_kind: String,
+    #[serde(
+        rename = "tokenPrefix",
+        deserialize_with = "deserialize_required_nullable"
+    )]
+    pub token_prefix: Option<String>,
+    pub scopes: Vec<String>,
+    #[serde(rename = "allowDelegatedMailboxes")]
+    pub allow_delegated_mailboxes: bool,
+    #[serde(rename = "pendingActionCount")]
+    pub pending_action_count: i32,
+    #[serde(rename = "createdAt")]
+    pub created_at: String,
+    #[serde(rename = "lastUsedAt")]
+    pub last_used_at: String,
+    #[serde(rename = "expiresAt")]
+    pub expires_at: String,
+    #[serde(
+        rename = "revokedAt",
+        deserialize_with = "deserialize_required_nullable"
+    )]
+    pub revoked_at: Option<String>,
+    #[serde(
+        rename = "revokedReason",
+        deserialize_with = "deserialize_required_nullable"
+    )]
+    pub revoked_reason: Option<String>,
+}
+
+/// Optional justification for admin emergency revocation of a user AgentGrant.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminAgentGrantRevokeRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Result of admin emergency revocation of a user AgentGrant.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminAgentGrantRevokeResponse {
+    pub revoked: bool,
+    #[serde(rename = "grantId")]
+    pub grant_id: String,
+    #[serde(rename = "userId")]
+    pub user_id: i64,
+    #[serde(rename = "cancelledPendingActions")]
+    pub cancelled_pending_actions: i32,
+}
+
+/// Paginated list of user AgentGrants within admin reach.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminAgentGrantsResponse {
+    pub grants: Vec<AdminAgentGrantItem>,
+    pub total: i64,
+    #[serde(rename = "hasMore")]
+    pub has_more: bool,
+}
+
+/// OAuth 2.1 client entry (admin allowlist or cached CIMD metadata).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminAgentOAuthClient {
+    #[serde(rename = "clientId")]
+    pub client_id: String,
+    #[serde(rename = "clientName")]
+    pub client_name: String,
+    #[serde(rename = "sourceKind")]
+    pub source_kind: String,
+    #[serde(rename = "redirectUris")]
+    pub redirect_uris: Vec<String>,
+    #[serde(rename = "allowedScopes")]
+    pub allowed_scopes: Vec<String>,
+    #[serde(
+        rename = "fetchedAt",
+        deserialize_with = "deserialize_required_nullable"
+    )]
+    pub fetched_at: Option<String>,
+    #[serde(
+        rename = "expiresAt",
+        deserialize_with = "deserialize_required_nullable"
+    )]
+    pub expires_at: Option<String>,
+    #[serde(
+        rename = "revokedAt",
+        deserialize_with = "deserialize_required_nullable"
+    )]
+    pub revoked_at: Option<String>,
+    #[serde(rename = "createdAt")]
+    pub created_at: String,
+    #[serde(rename = "updatedAt")]
+    pub updated_at: String,
+}
+
+/// Response containing the updated admin-allowlisted OAuth client.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminAgentOAuthClientResponse {
+    pub client: AdminAgentOAuthClient,
+}
+
+/// Request to revoke an OAuth 2.1 client and optionally cascade-revoke its active grants.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminAgentOAuthClientRevokeRequest {
+    #[serde(rename = "clientId")]
+    pub client_id: String,
+    #[serde(
+        rename = "revokeActiveGrants",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub revoke_active_grants: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Response summarizing revoked grants and cancelled pending actions for an OAuth client.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminAgentOAuthClientRevokeResponse {
+    #[serde(rename = "clientId")]
+    pub client_id: String,
+    #[serde(rename = "revokedGrants")]
+    pub revoked_grants: i32,
+    #[serde(rename = "cancelledPendingActions")]
+    pub cancelled_pending_actions: i32,
+}
+
+/// Request to add or update an admin-allowlisted OAuth 2.1 client.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminAgentOAuthClientUpsertRequest {
+    #[serde(rename = "clientId")]
+    pub client_id: String,
+    #[serde(rename = "clientName")]
+    pub client_name: String,
+    #[serde(rename = "redirectUris")]
+    pub redirect_uris: Vec<String>,
+    #[serde(
+        rename = "allowedScopes",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub allowed_scopes: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Org-wide Agent Access governance policy including CIMD, TTL caps, and audit retention (#727).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminAgentOrgPolicy {
+    #[serde(rename = "maxScopes")]
+    pub max_scopes: Vec<String>,
+    #[serde(rename = "allowedClientIds")]
+    pub allowed_client_ids: Vec<String>,
+    #[serde(rename = "cimdEnabled")]
+    pub cimd_enabled: bool,
+    #[serde(rename = "cimdAllowedDomains")]
+    pub cimd_allowed_domains: Vec<String>,
+    #[serde(rename = "grantDefaultTtlSeconds")]
+    pub grant_default_ttl_seconds: i32,
+    #[serde(rename = "grantMaxTtlSeconds")]
+    pub grant_max_ttl_seconds: i32,
+    #[serde(rename = "grantIdleTtlSeconds")]
+    pub grant_idle_ttl_seconds: i32,
+    #[serde(rename = "pendingActionDefaultTtlSeconds")]
+    pub pending_action_default_ttl_seconds: i32,
+    #[serde(rename = "pendingActionMaxTtlSeconds")]
+    pub pending_action_max_ttl_seconds: i32,
+    #[serde(rename = "auditRetentionDays")]
+    pub audit_retention_days: i32,
+    #[serde(rename = "updatedAt")]
+    pub updated_at: String,
+    #[serde(
+        rename = "updatedBy",
+        deserialize_with = "deserialize_required_nullable"
+    )]
+    pub updated_by: Option<i64>,
+}
+
+/// Overview of organization Agent Access configuration, OAuth clients, and audit posture.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminAgentOverviewResponse {
+    #[serde(rename = "featureEnabled")]
+    pub feature_enabled: bool,
+    pub policy: AdminAgentOrgPolicy,
+    pub clients: Vec<AdminAgentOAuthClient>,
+    #[serde(rename = "auditPolicy")]
+    pub audit_policy: AdminAgentAuditPolicy,
+}
+
+/// Request to update org-wide Agent Access scopes, CIMD policy, TTL caps, and retention.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminAgentPolicySetRequest {
+    #[serde(rename = "maxScopes")]
+    pub max_scopes: Vec<String>,
+    #[serde(
+        rename = "allowedClientIds",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub allowed_client_ids: Option<Vec<String>>,
+    #[serde(
+        rename = "cimdEnabled",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub cimd_enabled: Option<bool>,
+    #[serde(
+        rename = "cimdAllowedDomains",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub cimd_allowed_domains: Option<Vec<String>>,
+    #[serde(
+        rename = "grantDefaultTtlSeconds",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub grant_default_ttl_seconds: Option<i32>,
+    #[serde(
+        rename = "grantMaxTtlSeconds",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub grant_max_ttl_seconds: Option<i32>,
+    #[serde(
+        rename = "grantIdleTtlSeconds",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub grant_idle_ttl_seconds: Option<i32>,
+    #[serde(
+        rename = "pendingActionDefaultTtlSeconds",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub pending_action_default_ttl_seconds: Option<i32>,
+    #[serde(
+        rename = "pendingActionMaxTtlSeconds",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub pending_action_max_ttl_seconds: Option<i32>,
+    #[serde(
+        rename = "auditRetentionDays",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub audit_retention_days: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Result of updating org-wide Agent Access policy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminAgentPolicySetResponse {
+    pub policy: AdminAgentOrgPolicy,
+    #[serde(rename = "cancelledPendingActions")]
+    pub cancelled_pending_actions: i32,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AdminCreatedIdResponse {
     pub id: i64,
@@ -247,6 +591,1152 @@ pub struct AdminRoleUpdateRequest {
         deserialize_with = "deserialize_optional_nullable"
     )]
     pub domain_scope: Option<Option<i64>>,
+}
+
+/// Metadata-only Agent Access audit entry (zero message/file body content).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentAuditEntry {
+    pub id: i64,
+    #[serde(rename = "occurredAt")]
+    pub occurred_at: String,
+    #[serde(
+        rename = "agentGrantId",
+        deserialize_with = "deserialize_required_nullable"
+    )]
+    pub agent_grant_id: Option<String>,
+    #[serde(rename = "clientId")]
+    pub client_id: String,
+    pub surface: String,
+    #[serde(rename = "toolOrAction")]
+    pub tool_or_action: String,
+    #[serde(
+        rename = "targetType",
+        deserialize_with = "deserialize_required_nullable"
+    )]
+    pub target_type: Option<String>,
+    #[serde(rename = "targetIds")]
+    pub target_ids: Vec<String>,
+    pub outcome: String,
+    #[serde(
+        rename = "confirmationId",
+        deserialize_with = "deserialize_required_nullable"
+    )]
+    pub confirmation_id: Option<String>,
+}
+
+/// List of recent metadata-only agent audit entries for the authenticated user.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentAuditListResponse {
+    pub entries: Vec<AgentAuditEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentCalendarAttendee {
+    #[serde(deserialize_with = "deserialize_required_nullable")]
+    pub name: Option<String>,
+    pub email: String,
+    #[serde(deserialize_with = "deserialize_required_nullable")]
+    pub role: Option<String>,
+    #[serde(
+        rename = "participationStatus",
+        deserialize_with = "deserialize_required_nullable"
+    )]
+    pub participation_status: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentCalendarAttendeeInput {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub email: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentCalendarBusyInterval {
+    pub start: String,
+    pub end: String,
+    pub status: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentCalendarEventResponse {
+    pub id: String,
+    #[serde(rename = "calendarId")]
+    pub calendar_id: String,
+    #[serde(deserialize_with = "deserialize_required_nullable")]
+    pub uid: Option<String>,
+    pub title: String,
+    #[serde(deserialize_with = "deserialize_required_nullable")]
+    pub location: Option<String>,
+    #[serde(deserialize_with = "deserialize_required_nullable")]
+    pub start: Option<String>,
+    #[serde(deserialize_with = "deserialize_required_nullable")]
+    pub end: Option<String>,
+    #[serde(rename = "allDay")]
+    pub all_day: bool,
+    #[serde(deserialize_with = "deserialize_required_nullable")]
+    pub timezone: Option<String>,
+    pub status: String,
+    #[serde(rename = "freeBusyStatus")]
+    pub free_busy_status: String,
+    pub privacy: String,
+    #[serde(
+        rename = "recurrenceRule",
+        deserialize_with = "deserialize_required_nullable"
+    )]
+    pub recurrence_rule: Option<String>,
+    #[serde(rename = "isMeeting")]
+    pub is_meeting: bool,
+    #[serde(
+        rename = "meetingUrl",
+        deserialize_with = "deserialize_required_nullable"
+    )]
+    pub meeting_url: Option<String>,
+    #[serde(rename = "isReadOnly")]
+    pub is_read_only: bool,
+    pub redacted: bool,
+    #[serde(deserialize_with = "deserialize_required_nullable")]
+    pub organizer: Option<AgentMailAddress>,
+    pub attendees: Vec<AgentCalendarAttendee>,
+    #[serde(deserialize_with = "deserialize_required_nullable")]
+    pub body: Option<AgentUntrustedContent>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentCalendarEventSummary {
+    pub id: String,
+    #[serde(rename = "calendarId")]
+    pub calendar_id: String,
+    #[serde(deserialize_with = "deserialize_required_nullable")]
+    pub uid: Option<String>,
+    pub title: String,
+    #[serde(deserialize_with = "deserialize_required_nullable")]
+    pub start: Option<String>,
+    #[serde(deserialize_with = "deserialize_required_nullable")]
+    pub end: Option<String>,
+    #[serde(rename = "allDay")]
+    pub all_day: bool,
+    #[serde(deserialize_with = "deserialize_required_nullable")]
+    pub timezone: Option<String>,
+    pub status: String,
+    #[serde(rename = "freeBusyStatus")]
+    pub free_busy_status: String,
+    pub privacy: String,
+    #[serde(rename = "isMeeting")]
+    pub is_meeting: bool,
+    #[serde(rename = "isReadOnly")]
+    pub is_read_only: bool,
+    pub redacted: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentCalendarFreeBusyEntry {
+    #[serde(rename = "targetType")]
+    pub target_type: String,
+    #[serde(rename = "targetId")]
+    pub target_id: String,
+    #[serde(deserialize_with = "deserialize_required_nullable")]
+    pub email: Option<String>,
+    pub intervals: Vec<AgentCalendarBusyInterval>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentCalendarFreeBusyRequest {
+    pub start: String,
+    pub end: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emails: Option<Vec<String>>,
+    #[serde(
+        rename = "calendarIds",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub calendar_ids: Option<Vec<i64>>,
+    #[serde(rename = "mailboxId", default, skip_serializing_if = "Option::is_none")]
+    pub mailbox_id: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentCalendarFreeBusyResponse {
+    pub start: String,
+    pub end: String,
+    pub entries: Vec<AgentCalendarFreeBusyEntry>,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentCalendarListResponse {
+    pub calendars: Vec<AgentCalendarSummary>,
+    pub events: Vec<AgentCalendarEventSummary>,
+    #[serde(rename = "hasMore")]
+    pub has_more: bool,
+    pub truncated: bool,
+}
+
+/// Create, update, or stage a calendar mutation (calendar:write_local for own non-attendee edits; calendar:act stages attendee/shared/delete/cancel mutations for human confirmation).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentCalendarMutateRequest {
+    pub action: String,
+    #[serde(rename = "eventId", default, skip_serializing_if = "Option::is_none")]
+    pub event_id: Option<String>,
+    #[serde(
+        rename = "calendarId",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub calendar_id: Option<String>,
+    #[serde(rename = "mailboxId", default, skip_serializing_if = "Option::is_none")]
+    pub mailbox_id: Option<i64>,
+    #[serde(
+        rename = "delegatedFrom",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub delegated_from: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end: Option<String>,
+    #[serde(rename = "allDay", default, skip_serializing_if = "Option::is_none")]
+    pub all_day: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timezone: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(
+        rename = "freeBusyStatus",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub free_busy_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub privacy: Option<String>,
+    #[serde(
+        rename = "recurrenceRule",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub recurrence_rule: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attendees: Option<Vec<AgentCalendarAttendeeInput>>,
+    #[serde(
+        rename = "ttlSeconds",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub ttl_seconds: Option<i32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentCalendarMutateResponse {
+    pub action: String,
+    #[serde(rename = "eventId")]
+    pub event_id: String,
+    #[serde(rename = "calendarId")]
+    pub calendar_id: String,
+    pub state: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentCalendarSummary {
+    pub id: String,
+    pub name: String,
+    #[serde(deserialize_with = "deserialize_required_nullable")]
+    pub description: Option<String>,
+    pub timezone: String,
+    #[serde(rename = "isDefault")]
+    pub is_default: bool,
+    #[serde(rename = "isShared")]
+    pub is_shared: bool,
+    #[serde(rename = "isReadOnly")]
+    pub is_read_only: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentChatAttachmentMeta {
+    pub id: String,
+    #[serde(rename = "fileNodeId")]
+    pub file_node_id: String,
+    pub filename: String,
+    #[serde(rename = "contentType")]
+    pub content_type: String,
+    #[serde(rename = "sizeBytes")]
+    pub size_bytes: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentChatChannelListResponse {
+    pub channels: Vec<AgentChatChannelSummary>,
+    #[serde(rename = "hasMore")]
+    pub has_more: bool,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentChatChannelSummary {
+    pub id: String,
+    pub kind: String,
+    #[serde(deserialize_with = "deserialize_required_nullable")]
+    pub name: Option<String>,
+    #[serde(deserialize_with = "deserialize_required_nullable")]
+    pub topic: Option<String>,
+    pub classification: String,
+    #[serde(rename = "unreadCount")]
+    pub unread_count: i32,
+    #[serde(rename = "hasMention")]
+    pub has_mention: bool,
+    #[serde(rename = "hasExternalMembers")]
+    pub has_external_members: bool,
+    pub federated: bool,
+    #[serde(
+        rename = "federatedKind",
+        deserialize_with = "deserialize_required_nullable"
+    )]
+    pub federated_kind: Option<String>,
+    #[serde(
+        rename = "federatedPeerDomain",
+        deserialize_with = "deserialize_required_nullable"
+    )]
+    pub federated_peer_domain: Option<String>,
+    #[serde(
+        rename = "federatedRemoteId",
+        deserialize_with = "deserialize_required_nullable"
+    )]
+    pub federated_remote_id: Option<String>,
+    #[serde(
+        rename = "federatedRoomId",
+        deserialize_with = "deserialize_required_nullable"
+    )]
+    pub federated_room_id: Option<String>,
+    #[serde(rename = "isFederatedRoomHub")]
+    pub is_federated_room_hub: bool,
+    #[serde(rename = "federatedRoomRemoved")]
+    pub federated_room_removed: bool,
+    #[serde(deserialize_with = "deserialize_required_nullable")]
+    pub provenance: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentChatMessageItem {
+    pub id: String,
+    #[serde(rename = "channelId")]
+    pub channel_id: String,
+    pub seq: i64,
+    #[serde(
+        rename = "authorId",
+        deserialize_with = "deserialize_required_nullable"
+    )]
+    pub author_id: Option<i64>,
+    #[serde(rename = "authorExternal")]
+    pub author_external: bool,
+    #[serde(rename = "authorRemoved")]
+    pub author_removed: bool,
+    pub federated: bool,
+    #[serde(
+        rename = "federatedSenderAddr",
+        deserialize_with = "deserialize_required_nullable"
+    )]
+    pub federated_sender_addr: Option<String>,
+    #[serde(
+        rename = "federatedOriginDomain",
+        deserialize_with = "deserialize_required_nullable"
+    )]
+    pub federated_origin_domain: Option<String>,
+    #[serde(deserialize_with = "deserialize_required_nullable")]
+    pub provenance: Option<String>,
+    #[serde(
+        rename = "parentMessageId",
+        deserialize_with = "deserialize_required_nullable"
+    )]
+    pub parent_message_id: Option<String>,
+    #[serde(rename = "msgType")]
+    pub msg_type: String,
+    #[serde(rename = "replyCount")]
+    pub reply_count: i64,
+    #[serde(rename = "createdAt")]
+    pub created_at: String,
+    #[serde(
+        rename = "editedAt",
+        deserialize_with = "deserialize_required_nullable"
+    )]
+    pub edited_at: Option<String>,
+    pub deleted: bool,
+    pub attachments: Vec<AgentChatAttachmentMeta>,
+    pub body: AgentUntrustedContent,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentChatMessagesResponse {
+    #[serde(rename = "channelId")]
+    pub channel_id: String,
+    pub kind: String,
+    #[serde(deserialize_with = "deserialize_required_nullable")]
+    pub name: Option<String>,
+    pub federated: bool,
+    #[serde(
+        rename = "federatedKind",
+        deserialize_with = "deserialize_required_nullable"
+    )]
+    pub federated_kind: Option<String>,
+    #[serde(
+        rename = "federatedPeerDomain",
+        deserialize_with = "deserialize_required_nullable"
+    )]
+    pub federated_peer_domain: Option<String>,
+    #[serde(
+        rename = "federatedRoomId",
+        deserialize_with = "deserialize_required_nullable"
+    )]
+    pub federated_room_id: Option<String>,
+    #[serde(deserialize_with = "deserialize_required_nullable")]
+    pub provenance: Option<String>,
+    pub messages: Vec<AgentChatMessageItem>,
+    #[serde(rename = "hasMore")]
+    pub has_more: bool,
+    pub truncated: bool,
+}
+
+/// Stage posting, editing, or deleting a Chat message (including Federated DMs and Federated rooms) for out-of-band human confirmation (requires chat:act).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentChatPostMessageRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<String>,
+    #[serde(rename = "channelId", default, skip_serializing_if = "Option::is_none")]
+    pub channel_id: Option<String>,
+    #[serde(rename = "messageId", default, skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<String>,
+    #[serde(
+        rename = "parentMessageId",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub parent_message_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+    #[serde(
+        rename = "ttlSeconds",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub ttl_seconds: Option<i32>,
+}
+
+/// Human confirmation decision on a PendingAgentAction (approve or reject).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentConfirmDecisionRequest {
+    pub decision: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Outcome of a human confirmation decision on a PendingAgentAction.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AgentConfirmDecisionResponse {
+    #[serde(rename = "actionId")]
+    pub action_id: String,
+    pub status: String,
+    #[serde(rename = "decidedAt")]
+    pub decided_at: String,
+    #[serde(
+        rename = "resultSummary",
+        deserialize_with = "deserialize_required_nullable"
+    )]
+    pub result_summary: Option<BTreeMap<String, serde_json::Value>>,
+    #[serde(
+        rename = "errorDetail",
+        deserialize_with = "deserialize_required_nullable"
+    )]
+    pub error_detail: Option<String>,
+}
+
+/// Out-of-band confirmation ticket returned when an agent calls a side-effecting *:act tool.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentConfirmationRequiredPayload {
+    pub status: String,
+    #[serde(rename = "actionId")]
+    pub action_id: String,
+    #[serde(rename = "toolName")]
+    pub tool_name: String,
+    #[serde(rename = "requiredScope")]
+    pub required_scope: String,
+    pub summary: String,
+    #[serde(rename = "payloadSha256")]
+    pub payload_sha256: String,
+    #[serde(rename = "expiresAt")]
+    pub expires_at: String,
+    #[serde(rename = "confirmUrl")]
+    pub confirm_url: String,
+}
+
+/// Stage moving a file/folder in a regular unbound Drive space to Trash (or permanently destroying an already-trashed node) for out-of-band human confirmation (requires drive:act; hard-excludes secure, gxp, chat-bound, and meeting-bound spaces).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentDriveDeleteRequest {
+    #[serde(rename = "nodeId")]
+    pub node_id: String,
+    #[serde(rename = "spaceId", default, skip_serializing_if = "Option::is_none")]
+    pub space_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permanent: Option<bool>,
+    #[serde(
+        rename = "ttlSeconds",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub ttl_seconds: Option<i32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentDriveReadTextResponse {
+    #[serde(rename = "nodeId")]
+    pub node_id: String,
+    #[serde(rename = "spaceId")]
+    pub space_id: i64,
+    #[serde(rename = "spaceName")]
+    pub space_name: String,
+    #[serde(rename = "versionId")]
+    pub version_id: String,
+    pub name: String,
+    #[serde(rename = "contentType")]
+    pub content_type: String,
+    #[serde(rename = "sizeBytes")]
+    pub size_bytes: i64,
+    pub body: AgentUntrustedContent,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentDriveSearchItem {
+    pub id: String,
+    #[serde(rename = "spaceId")]
+    pub space_id: i64,
+    #[serde(rename = "spaceName")]
+    pub space_name: String,
+    #[serde(
+        rename = "parentId",
+        deserialize_with = "deserialize_required_nullable"
+    )]
+    pub parent_id: Option<String>,
+    pub kind: String,
+    pub name: String,
+    #[serde(
+        rename = "contentType",
+        deserialize_with = "deserialize_required_nullable"
+    )]
+    pub content_type: Option<String>,
+    #[serde(
+        rename = "sizeBytes",
+        deserialize_with = "deserialize_required_nullable"
+    )]
+    pub size_bytes: Option<i64>,
+    #[serde(
+        rename = "headVersionId",
+        deserialize_with = "deserialize_required_nullable"
+    )]
+    pub head_version_id: Option<String>,
+    #[serde(rename = "createdAt")]
+    pub created_at: String,
+}
+
+/// Metadata-first Drive search request (excludes secure, gxp, chat-bound, and meeting-bound spaces; max 25 items).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentDriveSearchRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query: Option<String>,
+    #[serde(rename = "spaceId", default, skip_serializing_if = "Option::is_none")]
+    pub space_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<i32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentDriveSearchResponse {
+    pub items: Vec<AgentDriveSearchItem>,
+    #[serde(rename = "hasMore")]
+    pub has_more: bool,
+    pub truncated: bool,
+}
+
+/// Stage granting or updating Drive space or folder membership in a regular unbound space for out-of-band human confirmation (requires drive:act; hard-excludes secure, gxp, chat-bound, and meeting-bound spaces).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentDriveShareRequest {
+    #[serde(rename = "spaceId")]
+    pub space_id: i64,
+    #[serde(
+        rename = "folderNodeId",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub folder_node_id: Option<String>,
+    #[serde(
+        rename = "granteeEmail",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub grantee_email: Option<String>,
+    #[serde(
+        rename = "granteeUserId",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub grantee_user_id: Option<i64>,
+    pub role: String,
+    #[serde(
+        rename = "ttlSeconds",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub ttl_seconds: Option<i32>,
+}
+
+/// Create or update a plain-text draft file in a regular Drive space (requires drive:write_local; excludes secure, gxp, chat-bound, and meeting-bound spaces).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentDriveWriteDraftRequest {
+    #[serde(rename = "spaceId", default, skip_serializing_if = "Option::is_none")]
+    pub space_id: Option<i64>,
+    #[serde(rename = "parentId", default, skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<i64>,
+    #[serde(rename = "nodeId", default, skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(
+        rename = "contentType",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub content_type: Option<String>,
+    pub content: String,
+    #[serde(
+        rename = "baseVersionId",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub base_version_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentDriveWriteDraftResponse {
+    #[serde(rename = "nodeId")]
+    pub node_id: String,
+    #[serde(rename = "spaceId")]
+    pub space_id: i64,
+    #[serde(rename = "versionId")]
+    pub version_id: String,
+    #[serde(rename = "headVersionId")]
+    pub head_version_id: String,
+    #[serde(rename = "branchId")]
+    pub branch_id: String,
+    pub created: bool,
+    pub conflict: bool,
+    #[serde(rename = "sizeBytes")]
+    pub size_bytes: i64,
+    #[serde(rename = "contentType")]
+    pub content_type: String,
+}
+
+/// Summary of a personal or OAuth AgentGrant (token hash is never exposed).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentGrantSummary {
+    pub id: String,
+    pub name: String,
+    #[serde(rename = "clientId")]
+    pub client_id: String,
+    #[serde(rename = "tokenKind")]
+    pub token_kind: String,
+    #[serde(
+        rename = "tokenPrefix",
+        deserialize_with = "deserialize_required_nullable"
+    )]
+    pub token_prefix: Option<String>,
+    pub scopes: Vec<String>,
+    #[serde(rename = "allowDelegatedMailboxes")]
+    pub allow_delegated_mailboxes: bool,
+    #[serde(rename = "createdAt")]
+    pub created_at: String,
+    #[serde(rename = "lastUsedAt")]
+    pub last_used_at: String,
+    #[serde(rename = "expiresAt")]
+    pub expires_at: String,
+    #[serde(
+        rename = "revokedAt",
+        deserialize_with = "deserialize_required_nullable"
+    )]
+    pub revoked_at: Option<String>,
+    #[serde(
+        rename = "revokedReason",
+        deserialize_with = "deserialize_required_nullable"
+    )]
+    pub revoked_reason: Option<String>,
+}
+
+/// List of owned AgentGrants plus active org policy bounds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentGrantsListResponse {
+    pub grants: Vec<AgentGrantSummary>,
+    pub policy: AgentPolicySummary,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentMailAddress {
+    #[serde(deserialize_with = "deserialize_required_nullable")]
+    pub name: Option<String>,
+    pub email: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentMailAddressInput {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub email: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentMailAttachmentMeta {
+    #[serde(deserialize_with = "deserialize_required_nullable")]
+    pub filename: Option<String>,
+    #[serde(rename = "contentType")]
+    pub content_type: String,
+    pub disposition: String,
+    #[serde(rename = "sizeBytes")]
+    pub size_bytes: i64,
+}
+
+/// Organize messages via read/flag toggles, non-sensitive folders/tags, archive, or snooze (requires mail:write_local; rejects Trash, Spam, and Quarantined).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentMailOrganizeRequest {
+    #[serde(rename = "messageIds")]
+    pub message_ids: Vec<String>,
+    #[serde(rename = "mailboxId", default, skip_serializing_if = "Option::is_none")]
+    pub mailbox_id: Option<i64>,
+    #[serde(rename = "markRead", default, skip_serializing_if = "Option::is_none")]
+    pub mark_read: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flagged: Option<bool>,
+    #[serde(rename = "addTags", default, skip_serializing_if = "Option::is_none")]
+    pub add_tags: Option<Vec<String>>,
+    #[serde(
+        rename = "removeTags",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub remove_tags: Option<Vec<String>>,
+    #[serde(
+        rename = "moveToFolder",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub move_to_folder: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive: Option<bool>,
+    #[serde(
+        rename = "snoozeUntil",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub snooze_until: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentMailOrganizeResponse {
+    #[serde(rename = "mailboxId")]
+    pub mailbox_id: i64,
+    #[serde(rename = "updatedIds")]
+    pub updated_ids: Vec<String>,
+    pub state: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentMailSearchItem {
+    pub id: String,
+    #[serde(rename = "threadId")]
+    pub thread_id: String,
+    #[serde(rename = "mailboxId")]
+    pub mailbox_id: i64,
+    pub subject: String,
+    pub from: AgentMailAddress,
+    pub to: Vec<AgentMailAddress>,
+    #[serde(rename = "receivedAt")]
+    pub received_at: String,
+    #[serde(rename = "isRead")]
+    pub is_read: bool,
+    #[serde(rename = "isFlagged")]
+    pub is_flagged: bool,
+    #[serde(rename = "isDraft")]
+    pub is_draft: bool,
+    #[serde(rename = "hasAttachment")]
+    pub has_attachment: bool,
+    #[serde(rename = "smimeEncrypted")]
+    pub smime_encrypted: bool,
+    #[serde(rename = "sizeBytes")]
+    pub size_bytes: i64,
+    pub tags: Vec<String>,
+}
+
+/// Metadata-first mail search request (list capped at 25 items; Spam and Quarantined always excluded).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentMailSearchRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
+    #[serde(
+        rename = "unreadOnly",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub unread_only: Option<bool>,
+    #[serde(
+        rename = "hasAttachment",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub has_attachment: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<String>,
+    #[serde(rename = "mailboxId", default, skip_serializing_if = "Option::is_none")]
+    pub mailbox_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<i32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentMailSearchResponse {
+    #[serde(rename = "mailboxId")]
+    pub mailbox_id: i64,
+    pub items: Vec<AgentMailSearchItem>,
+    #[serde(rename = "hasMore")]
+    pub has_more: bool,
+    pub truncated: bool,
+}
+
+/// Stage sending an email from an existing draft or immutable inline snapshot for out-of-band human confirmation (requires mail:act; honors allowDelegatedMailboxes).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentMailSendRequest {
+    #[serde(rename = "draftId", default, skip_serializing_if = "Option::is_none")]
+    pub draft_id: Option<String>,
+    #[serde(rename = "mailboxId", default, skip_serializing_if = "Option::is_none")]
+    pub mailbox_id: Option<i64>,
+    #[serde(rename = "fromEmail", default, skip_serializing_if = "Option::is_none")]
+    pub from_email: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<Vec<AgentMailAddressInput>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cc: Option<Vec<AgentMailAddressInput>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bcc: Option<Vec<AgentMailAddressInput>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String>,
+    #[serde(rename = "bodyText", default, skip_serializing_if = "Option::is_none")]
+    pub body_text: Option<String>,
+    #[serde(rename = "inReplyTo", default, skip_serializing_if = "Option::is_none")]
+    pub in_reply_to: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub references: Option<String>,
+    #[serde(
+        rename = "ttlSeconds",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub ttl_seconds: Option<i32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentMailThreadMessage {
+    pub id: String,
+    #[serde(rename = "threadId")]
+    pub thread_id: String,
+    #[serde(rename = "mailboxId")]
+    pub mailbox_id: i64,
+    pub subject: String,
+    pub from: AgentMailAddress,
+    pub to: Vec<AgentMailAddress>,
+    pub cc: Vec<AgentMailAddress>,
+    #[serde(rename = "receivedAt")]
+    pub received_at: String,
+    #[serde(rename = "isRead")]
+    pub is_read: bool,
+    #[serde(rename = "isFlagged")]
+    pub is_flagged: bool,
+    #[serde(rename = "isDraft")]
+    pub is_draft: bool,
+    #[serde(rename = "smimeEncrypted")]
+    pub smime_encrypted: bool,
+    pub attachments: Vec<AgentMailAttachmentMeta>,
+    pub body: AgentUntrustedContent,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentMailThreadResponse {
+    #[serde(rename = "threadId")]
+    pub thread_id: String,
+    #[serde(rename = "mailboxId")]
+    pub mailbox_id: i64,
+    pub messages: Vec<AgentMailThreadMessage>,
+    #[serde(rename = "hasMore")]
+    pub has_more: bool,
+    pub truncated: bool,
+}
+
+/// Stage moving one or more non-Spam/non-Quarantined messages to Trash for out-of-band human confirmation (requires mail:act; honors allowDelegatedMailboxes).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentMailTrashRequest {
+    #[serde(rename = "messageIds")]
+    pub message_ids: Vec<String>,
+    #[serde(rename = "mailboxId", default, skip_serializing_if = "Option::is_none")]
+    pub mailbox_id: Option<i64>,
+    #[serde(
+        rename = "ttlSeconds",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub ttl_seconds: Option<i32>,
+}
+
+/// Create or update a local mail draft (requires mail:write_local; honors grant.allowDelegatedMailboxes for shared mailboxes).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentMailUpsertDraftRequest {
+    #[serde(rename = "draftId", default, skip_serializing_if = "Option::is_none")]
+    pub draft_id: Option<String>,
+    #[serde(rename = "mailboxId", default, skip_serializing_if = "Option::is_none")]
+    pub mailbox_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<Vec<AgentMailAddressInput>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cc: Option<Vec<AgentMailAddressInput>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bcc: Option<Vec<AgentMailAddressInput>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String>,
+    #[serde(rename = "bodyText", default, skip_serializing_if = "Option::is_none")]
+    pub body_text: Option<String>,
+    #[serde(rename = "inReplyTo", default, skip_serializing_if = "Option::is_none")]
+    pub in_reply_to: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub references: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentMailUpsertDraftResponse {
+    #[serde(rename = "draftId")]
+    pub draft_id: String,
+    #[serde(rename = "threadId")]
+    pub thread_id: String,
+    #[serde(rename = "mailboxId")]
+    pub mailbox_id: i64,
+    pub subject: String,
+    pub created: bool,
+    pub state: String,
+}
+
+/// Authenticated AgentGrant identity and live intersected scopes returned on ProtocolSurface::Agent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentMeResponse {
+    #[serde(rename = "userId")]
+    pub user_id: i64,
+    #[serde(rename = "grantId")]
+    pub grant_id: String,
+    #[serde(rename = "clientId")]
+    pub client_id: String,
+    #[serde(rename = "tokenKind")]
+    pub token_kind: String,
+    pub scopes: Vec<String>,
+    #[serde(rename = "allowDelegatedMailboxes")]
+    pub allow_delegated_mailboxes: bool,
+}
+
+/// Issued OAuth 2.1 authorization code response (JSON mode).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentOAuthAuthorizeIssuedResponse {
+    pub code: String,
+    #[serde(rename = "redirectUri")]
+    pub redirect_uri: String,
+    #[serde(rename = "redirectTo")]
+    pub redirect_to: String,
+    #[serde(deserialize_with = "deserialize_required_nullable")]
+    pub state: Option<String>,
+    pub scopes: Vec<String>,
+}
+
+/// OAuth 2.1 authorization request consent preview returned on GET /api/v1/agent/oauth/authorize.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentOAuthAuthorizePreviewResponse {
+    #[serde(rename = "clientId")]
+    pub client_id: String,
+    #[serde(rename = "clientName")]
+    pub client_name: String,
+    #[serde(rename = "redirectUri")]
+    pub redirect_uri: String,
+    pub resource: String,
+    pub scopes: Vec<String>,
+    #[serde(deserialize_with = "deserialize_required_nullable")]
+    pub state: Option<String>,
+    #[serde(rename = "codeChallengeMethod")]
+    pub code_challenge_method: String,
+}
+
+/// Request body to approve an OAuth 2.1 + PKCE authorization request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentOAuthAuthorizeRequest {
+    #[serde(rename = "clientId")]
+    pub client_id: String,
+    #[serde(rename = "redirectUri")]
+    pub redirect_uri: String,
+    #[serde(rename = "responseType")]
+    pub response_type: String,
+    pub resource: String,
+    #[serde(rename = "codeChallenge")]
+    pub code_challenge: String,
+    #[serde(rename = "codeChallengeMethod")]
+    pub code_challenge_method: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    #[serde(
+        rename = "allowDelegatedMailboxes",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub allow_delegated_mailboxes: Option<bool>,
+}
+
+/// RFC 6749 OAuth error body.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentOAuthErrorResponse {
+    pub error: String,
+    pub error_description: String,
+}
+
+/// OAuth 2.1 authorization_code or refresh_token exchange request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentOAuthTokenRequest {
+    pub grant_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redirect_uri: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code_verifier: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+}
+
+/// OAuth 2.1 token response (15-min ES256 access JWT + rotating refresh token).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentOAuthTokenResponse {
+    pub access_token: String,
+    pub token_type: String,
+    pub expires_in: i64,
+    pub refresh_token: String,
+    pub scope: String,
+}
+
+/// PendingAgentAction status and immutable snapshot projection for polling and human confirmation preview.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AgentPendingActionResponse {
+    #[serde(rename = "actionId")]
+    pub action_id: String,
+    #[serde(rename = "agentGrantId")]
+    pub agent_grant_id: String,
+    #[serde(rename = "grantName")]
+    pub grant_name: String,
+    #[serde(rename = "grantRevoked")]
+    pub grant_revoked: bool,
+    #[serde(rename = "clientId")]
+    pub client_id: String,
+    #[serde(rename = "toolName")]
+    pub tool_name: String,
+    #[serde(rename = "requiredScope")]
+    pub required_scope: String,
+    pub summary: String,
+    pub status: String,
+    pub payload: BTreeMap<String, serde_json::Value>,
+    #[serde(rename = "payloadSha256")]
+    pub payload_sha256: String,
+    #[serde(rename = "expiresAt")]
+    pub expires_at: String,
+    #[serde(rename = "createdAt")]
+    pub created_at: String,
+    #[serde(
+        rename = "decidedAt",
+        deserialize_with = "deserialize_required_nullable"
+    )]
+    pub decided_at: Option<String>,
+    #[serde(
+        rename = "resultSummary",
+        deserialize_with = "deserialize_required_nullable"
+    )]
+    pub result_summary: Option<BTreeMap<String, serde_json::Value>>,
+    #[serde(
+        rename = "errorDetail",
+        deserialize_with = "deserialize_required_nullable"
+    )]
+    pub error_detail: Option<String>,
+    #[serde(
+        rename = "agentAccessEnabled",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub agent_access_enabled: Option<bool>,
+}
+
+/// List of owned PendingAgentActions and live open pending count for the authenticated user.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AgentPendingActionsListResponse {
+    pub actions: Vec<AgentPendingActionResponse>,
+    #[serde(rename = "pendingCount")]
+    pub pending_count: i32,
+}
+
+/// Org-wide Agent Access policy bounds exposed to grant management.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentPolicySummary {
+    #[serde(rename = "maxScopes")]
+    pub max_scopes: Vec<String>,
+    #[serde(rename = "grantDefaultTtlSeconds")]
+    pub grant_default_ttl_seconds: i32,
+    #[serde(rename = "grantMaxTtlSeconds")]
+    pub grant_max_ttl_seconds: i32,
+    #[serde(rename = "grantIdleTtlSeconds")]
+    pub grant_idle_ttl_seconds: i32,
+    #[serde(rename = "pendingActionDefaultTtlSeconds")]
+    pub pending_action_default_ttl_seconds: i32,
+    #[serde(rename = "pendingActionMaxTtlSeconds")]
+    pub pending_action_max_ttl_seconds: i32,
+}
+
+/// Untrusted-content framing envelope wrapping sanitized plain-text body/description content.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentUntrustedContent {
+    pub untrusted_content: bool,
+    pub source: String,
+    pub truncated: bool,
+    pub content: String,
 }
 
 /// Execution status of a retroactive rule sweep job.
@@ -452,6 +1942,39 @@ pub struct ChangePasswordRequest {
     pub old_password: String,
     #[serde(rename = "newPassword")]
     pub new_password: String,
+}
+
+/// Request to mint a new personal AgentGrant (defaults to read-only scopes; requires fresh interactive step-up).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateAgentGrantRequest {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scopes: Option<Vec<String>>,
+    #[serde(
+        rename = "allowDelegatedMailboxes",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub allow_delegated_mailboxes: Option<bool>,
+    #[serde(
+        rename = "ttlSeconds",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub ttl_seconds: Option<i32>,
+    #[serde(
+        rename = "reauthToken",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub reauth_token: Option<String>,
+}
+
+/// Created AgentGrant response returning the raw sja_... secret token exactly once.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateAgentGrantResponse {
+    pub grant: AgentGrantSummary,
+    pub token: String,
 }
 
 /// Identifier of a newly created rule.
@@ -2448,6 +3971,10 @@ pub enum MfaReauthOperation {
     DeviceRegisterNative,
     #[serde(rename = "bootstrap.totp.enroll")]
     BootstrapTotpEnroll,
+    #[serde(rename = "agent.grant.create")]
+    AgentGrantCreate,
+    #[serde(rename = "agent.grant.widen")]
+    AgentGrantWiden,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2800,6 +4327,14 @@ pub enum RetroWindowInput {
     All,
     #[serde(rename = "")]
     Empty,
+}
+
+/// Agent grant revocation confirmation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RevokeAgentGrantResponse {
+    pub revoked: bool,
+    #[serde(rename = "grantId")]
+    pub grant_id: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -3172,6 +4707,27 @@ pub struct TraceHop {
     pub raw_line: Option<String>,
 }
 
+/// Request to update/widen an AgentGrant (widening scopes or enabling delegated mailboxes requires fresh step-up).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateAgentGrantRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scopes: Option<Vec<String>>,
+    #[serde(
+        rename = "allowDelegatedMailboxes",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub allow_delegated_mailboxes: Option<bool>,
+    #[serde(
+        rename = "reauthToken",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub reauth_token: Option<String>,
+}
+
 /// A user-owned personal mail rule.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UserRule {
@@ -3343,6 +4899,15 @@ pub const CONTRACTED_OPERATIONS: &[(&str, &str)] = &[
     ("POST", "/api/admin/access-reviews/{id}/close"),
     ("PUT", "/api/admin/access-reviews/{id}/items"),
     ("PUT", "/api/admin/access-reviews/{id}/items/{itemId}"),
+    ("GET", "/api/admin/agent/audit"),
+    ("GET", "/api/admin/agent/audit/export"),
+    ("POST", "/api/admin/agent/clients"),
+    ("POST", "/api/admin/agent/clients/revoke"),
+    ("PUT", "/api/admin/agent/feature"),
+    ("GET", "/api/admin/agent/grants"),
+    ("POST", "/api/admin/agent/grants/{grantId}/revoke"),
+    ("GET", "/api/admin/agent/overview"),
+    ("PUT", "/api/admin/agent/policy"),
     ("GET", "/api/admin/dengbao/sod-mode"),
     ("PUT", "/api/admin/dengbao/sod-mode"),
     ("GET", "/api/admin/guest-profile-domains"),
@@ -3450,6 +5015,38 @@ pub const CONTRACTED_OPERATIONS: &[(&str, &str)] = &[
     ("GET", "/api/settings/view"),
     ("PUT", "/api/settings/view"),
     ("GET", "/api/user/quota"),
+    ("GET", "/api/v1/agent/actions"),
+    ("GET", "/api/v1/agent/actions/{actionId}"),
+    ("GET", "/api/v1/agent/audit"),
+    ("POST", "/api/v1/agent/calendar/events"),
+    ("GET", "/api/v1/agent/calendar/events/{eventId}"),
+    ("POST", "/api/v1/agent/calendar/freebusy"),
+    ("GET", "/api/v1/agent/calendar/list"),
+    ("GET", "/api/v1/agent/chat/channels"),
+    ("GET", "/api/v1/agent/chat/channels/{channelId}/messages"),
+    ("POST", "/api/v1/agent/chat/messages"),
+    ("GET", "/api/v1/agent/confirm/{actionId}"),
+    ("POST", "/api/v1/agent/confirm/{actionId}"),
+    ("POST", "/api/v1/agent/drive/delete"),
+    ("POST", "/api/v1/agent/drive/drafts"),
+    ("GET", "/api/v1/agent/drive/files/{nodeId}/text"),
+    ("POST", "/api/v1/agent/drive/search"),
+    ("POST", "/api/v1/agent/drive/share"),
+    ("GET", "/api/v1/agent/grants"),
+    ("POST", "/api/v1/agent/grants"),
+    ("DELETE", "/api/v1/agent/grants/{grantId}"),
+    ("PATCH", "/api/v1/agent/grants/{grantId}"),
+    ("POST", "/api/v1/agent/mail/drafts"),
+    ("POST", "/api/v1/agent/mail/organize"),
+    ("POST", "/api/v1/agent/mail/search"),
+    ("POST", "/api/v1/agent/mail/send"),
+    ("GET", "/api/v1/agent/mail/threads/{threadId}"),
+    ("POST", "/api/v1/agent/mail/trash"),
+    ("GET", "/api/v1/agent/me"),
+    ("GET", "/api/v1/agent/oauth/authorize"),
+    ("POST", "/api/v1/agent/oauth/authorize"),
+    ("POST", "/api/v1/agent/oauth/register"),
+    ("POST", "/api/v1/agent/oauth/token"),
     ("POST", "/auth/admin/users/{id}/impersonate"),
     ("POST", "/auth/backup-codes/generate"),
     ("POST", "/auth/change-password"),

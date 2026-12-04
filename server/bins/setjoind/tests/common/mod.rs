@@ -281,6 +281,10 @@ pub async fn seed_test_user(dsn: &str, email: &str, password: &str) -> i64 {
     user_id
 }
 
+/// Shared process-local mutex serializing tests that mutate global `feature.agent_access`
+/// and `agent_org_policies` rows on the shared disposable test database.
+pub static AGENT_E2E_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// Wait until a loopback TCP endpoint answers an HTTP GET on `path`.
 pub async fn wait_http_ready(addr: SocketAddr, path: &str, timeout: Duration) {
     let client = reqwest::Client::builder()

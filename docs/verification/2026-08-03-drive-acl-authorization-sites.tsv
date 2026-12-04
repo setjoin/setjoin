@@ -1,6 +1,9 @@
 # path	class	member_role	space_members	recursive	phase
 mailserver/internal/drive/members.go	roster_projection	0	1	0	A6
 mailserver/internal/guestgate/allowlist.go	outer_cap	2	0	0	A2
+sql/reducers/agent_drive_act.sql	outer_cap	1	0	0	A2
+sql/reducers/agent_drive_read.sql	outer_cap	1	0	0	A2
+sql/reducers/agent_drive_write.sql	outer_cap	1	0	0	A2
 sql/reducers/chat_ediscovery_read.sql	outer_cap	1	0	0	A2
 sql/reducers/chat_message.sql	outer_cap	1	1	0	A2
 sql/reducers/chat_space_ensure.sql	bound_source	0	2	0	A2

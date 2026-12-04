@@ -467,6 +467,31 @@ BEGIN
   END IF;
 END $$;
 
+-- V307 (#719): agent_audit_log is append-only (SELECT + INSERT only on parent
+-- for setjoin_app, zero direct-leaf access on partitions) and agent_org_policies
+-- is org_global read-only for setjoin_app. Restate after the blanket GRANT above.
+DO $$
+DECLARE
+  v_part regclass;
+BEGIN
+  IF to_regclass('public.agent_audit_log') IS NOT NULL THEN
+    REVOKE UPDATE, DELETE, TRUNCATE ON TABLE public.agent_audit_log FROM PUBLIC, setjoin_app;
+    FOR v_part IN
+      SELECT inhrelid::regclass
+        FROM pg_inherits
+       WHERE inhparent = 'public.agent_audit_log'::regclass
+    LOOP
+      EXECUTE format('REVOKE ALL ON TABLE %s FROM setjoin_app', v_part);
+    END LOOP;
+  END IF;
+  IF to_regclass('public.agent_org_policies') IS NOT NULL THEN
+    REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON TABLE public.agent_org_policies FROM PUBLIC, setjoin_app;
+  END IF;
+  IF to_regclass('public.agent_oauth_clients') IS NOT NULL THEN
+    REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON TABLE public.agent_oauth_clients FROM PUBLIC, setjoin_app;
+  END IF;
+END $$;
+
 -- Durable WorkQueue tables and notify_intents (V290, #548) and worker_schedules (V291, #549)
 -- are FORCE-RLS deny-all to setjoin_app and reachable only by setjoin_worker (BYPASSRLS) and
 -- operators (app writes flow through narrow worker-owned SECURITY DEFINER seams). Restate

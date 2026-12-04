@@ -1,0 +1,2178 @@
+//! Agent Access Door gateway transport adapter (`#719`, `#720`, ARCH-039).
+//!
+//! - `/mcp` and `/api/v1/agent/me` authenticate exclusively through
+//!   [`PolicyGate`] on [`ProtocolSurface::Agent`] (`sja_...` personal tokens or
+//!   15-min ES256 `agent_access` JWTs; strict `Origin` / `Sec-Fetch-Site: cross-site`
+//!   validation -> `403`; zero permissive CORS headers; `AdminPrincipal` unreachable).
+//!   Unauthorized `/mcp` responses emit RFC 9728 `WWW-Authenticate` challenges when
+//!   `feature.agent_access` is enabled.
+//! - `/.well-known/oauth-protected-resource*` and
+//!   `/.well-known/oauth-authorization-server/api/v1/agent/oauth` advertise RFC 9728 /
+//!   RFC 8414 + CIMD metadata when `feature.agent_access = TRUE` (fail closed `403`
+//!   when disabled).
+//! - `/api/v1/agent/oauth/authorize` (`GET`/`POST`) authenticates exclusively via
+//!   interactive [`ProtocolSurface::Http`] non-guest member sessions; `/oauth/token`
+//!   handles PKCE `S256` code exchange & rotating refresh tokens; `/oauth/register`
+//!   rejects open Dynamic Client Registration (`403`).
+//! - `/api/v1/agent/grants*` and `/api/v1/agent/audit` authenticate exclusively
+//!   through interactive [`ProtocolSurface::Http`] member sessions (`sja_...` and
+//!   agent OAuth JWTs rejected; step-up proof required for grant creation/widening).
+
+use crate::{Body, BoxFuture, Intercept, RequestContext};
+use http_body_util::{BodyExt, Full};
+use hyper::header::{
+    HeaderValue, ACCEPT, AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, LOCATION, WWW_AUTHENTICATE,
+};
+use hyper::{Method, Request, Response, StatusCode};
+use serde_json::{json, Value};
+use setjoin_agent::cimd::CimdClient;
+use setjoin_agent::oauth::{
+    canonical_mcp_resource, check_no_token_passthrough, exchange_code, redirect_uri_matches,
+    rotate_refresh_token, validate_resource_indicator, AuthorizeError, AuthorizeParams, OAuthError,
+    ALL_SUPPORTED_SCOPES,
+};
+use setjoin_agent::{
+    calendar::{AgentCalendarMutateOutcome, CalendarListQuery},
+    chat::{ChatChannelListQuery, ChatReadMessagesQuery},
+    drive::{DriveBlobReader, DriveBlobWriter},
+    AgentCalendarFreeBusyRequest, AgentCalendarMutateRequest, AgentChatPostMessageRequest,
+    AgentConfirmDecisionRequest, AgentDriveDeleteRequest, AgentDriveSearchRequest,
+    AgentDriveShareRequest, AgentDriveWriteDraftRequest, AgentError, AgentMailOrganizeRequest,
+    AgentMailSearchRequest, AgentMailSendRequest, AgentMailTrashRequest,
+    AgentMailUpsertDraftRequest, CreateAgentGrantRequest, UpdateAgentGrantRequest,
+};
+use setjoin_authz::{
+    auth_authority::AuthAuthority,
+    policy_gate::{
+        DenylistView, GateCredential, GateDenial, GateRequest, PolicyGate, ProtocolSurface,
+    },
+    token::KeySource,
+};
+use setjoin_contracts::ids::ActorId;
+use setjoin_pg::ScopedExecutor;
+use std::sync::{Arc, OnceLock};
+
+const MAX_BODY_BYTES: usize = 1 << 20;
+
+static CIMD_CLIENT: OnceLock<Arc<CimdClient>> = OnceLock::new();
+
+fn shared_cimd_client() -> Result<Arc<CimdClient>, String> {
+    if let Some(c) = CIMD_CLIENT.get() {
+        return Ok(c.clone());
+    }
+    let client = Arc::new(CimdClient::new()?);
+    Ok(CIMD_CLIENT.get_or_init(|| client).clone())
+}
+
+pub struct AgentRoute<K: KeySource + 'static> {
+    pub exec: ScopedExecutor,
+    pub worker: ScopedExecutor,
+    pub keys: Arc<K>,
+    pub issuer: String,
+    pub production: bool,
+    pub denylist: Option<Arc<crate::workers::SessionDenylist>>,
+    pub auth_authority: Option<Arc<dyn AuthAuthority>>,
+    pub drive_store: Option<Arc<crate::recovery_worker::S3Store>>,
+}
+
+struct GatewayDriveBlobReader(Arc<crate::recovery_worker::S3Store>);
+
+impl DriveBlobReader for GatewayDriveBlobReader {
+    fn open_chunk_stream<'a>(
+        &'a self,
+        storage_ref: &'a str,
+        size_bytes: u64,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<
+                        tokio::sync::mpsc::Receiver<Result<Vec<u8>, String>>,
+                        AgentError,
+                    >,
+                > + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async move {
+            let mut body = self
+                .0
+                .stream_blob(storage_ref, size_bytes, None)
+                .await
+                .map_err(|_| AgentError::Unavailable("drive blob storage read failed".into()))?;
+            let (tx, rx) = tokio::sync::mpsc::channel(4);
+            tokio::spawn(async move {
+                while let Some(frame) = body.frame().await {
+                    match frame {
+                        Ok(f) => {
+                            if let Some(data) = f.data_ref() {
+                                if !data.is_empty() && tx.send(Ok(data.to_vec())).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            let _ = tx.send(Err(e.to_string())).await;
+                            break;
+                        }
+                    }
+                }
+            });
+            Ok(rx)
+        })
+    }
+}
+
+impl DriveBlobWriter for GatewayDriveBlobReader {
+    fn put_chunk<'a>(
+        &'a self,
+        storage_ref: &'a str,
+        bytes: &'a [u8],
+        content_type: &'a str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), AgentError>> + Send + 'a>>
+    {
+        use crate::recovery_worker::ObjectStore as _;
+        Box::pin(async move {
+            self.0
+                .put(storage_ref, bytes, content_type)
+                .await
+                .map_err(|_| AgentError::Unavailable("drive blob storage write failed".into()))
+        })
+    }
+}
+
+struct AgentDenylistBridge(Arc<crate::workers::SessionDenylist>);
+
+impl DenylistView for AgentDenylistBridge {
+    fn loaded(&self) -> bool {
+        self.0.loaded()
+    }
+    fn is_revoked(&self, user_id: i64, jti: &str, family: &str, issued_at: i64) -> bool {
+        self.0.is_revoked(
+            user_id,
+            jti,
+            family,
+            jiff::Timestamp::from_second(issued_at).unwrap_or(jiff::Timestamp::UNIX_EPOCH),
+        )
+    }
+}
+
+fn is_agent_surface_path(path: &str) -> bool {
+    path == "/mcp"
+        || path == "/api/v1/agent/me"
+        || path.starts_with("/api/v1/agent/actions/")
+        || path.starts_with("/api/v1/agent/mail/")
+        || path.starts_with("/api/v1/agent/calendar/")
+        || path.starts_with("/api/v1/agent/drive/")
+        || path.starts_with("/api/v1/agent/chat/")
+}
+
+fn is_public_oauth_or_discovery_path(path: &str) -> bool {
+    matches!(
+        path,
+        "/.well-known/oauth-protected-resource"
+            | "/.well-known/oauth-protected-resource/mcp"
+            | "/.well-known/oauth-authorization-server/api/v1/agent/oauth"
+            | "/api/v1/agent/oauth/token"
+            | "/api/v1/agent/oauth/register"
+    )
+}
+
+impl<K: KeySource + 'static> Intercept for AgentRoute<K> {
+    fn skips_outer_guest_belt(&self, req: &Request<Body>) -> bool {
+        let p = req.uri().path();
+        is_agent_surface_path(p) || is_public_oauth_or_discovery_path(p)
+    }
+
+    fn requires_session(&self, req: &Request<Body>) -> bool {
+        let p = req.uri().path();
+        !is_agent_surface_path(p) && !is_public_oauth_or_discovery_path(p)
+    }
+
+    fn matches(&self, req: &Request<Body>) -> bool {
+        let method = if *req.method() == Method::HEAD {
+            "GET"
+        } else {
+            req.method().as_str()
+        };
+        let path = req.uri().path();
+        [
+            ("GET", "/mcp"),
+            ("POST", "/mcp"),
+            ("GET", "/api/v1/agent/me"),
+            ("POST", "/api/v1/agent/mail/search"),
+            ("POST", "/api/v1/agent/mail/drafts"),
+            ("POST", "/api/v1/agent/mail/organize"),
+            ("POST", "/api/v1/agent/mail/send"),
+            ("POST", "/api/v1/agent/mail/trash"),
+            ("GET", "/api/v1/agent/mail/threads/{threadId}"),
+            ("GET", "/api/v1/agent/actions"),
+            ("GET", "/api/v1/agent/actions/{actionId}"),
+            ("GET", "/api/v1/agent/confirm/{actionId}"),
+            ("POST", "/api/v1/agent/confirm/{actionId}"),
+            ("GET", "/api/v1/agent/calendar/list"),
+            ("POST", "/api/v1/agent/calendar/events"),
+            ("GET", "/api/v1/agent/calendar/events/{eventId}"),
+            ("POST", "/api/v1/agent/calendar/freebusy"),
+            ("POST", "/api/v1/agent/drive/search"),
+            ("POST", "/api/v1/agent/drive/drafts"),
+            ("POST", "/api/v1/agent/drive/share"),
+            ("POST", "/api/v1/agent/drive/delete"),
+            ("GET", "/api/v1/agent/drive/files/{nodeId}/text"),
+            ("GET", "/api/v1/agent/chat/channels"),
+            ("POST", "/api/v1/agent/chat/messages"),
+            ("GET", "/api/v1/agent/chat/channels/{channelId}/messages"),
+            ("GET", "/api/v1/agent/grants"),
+            ("POST", "/api/v1/agent/grants"),
+            ("PATCH", "/api/v1/agent/grants/{grantId}"),
+            ("DELETE", "/api/v1/agent/grants/{grantId}"),
+            ("GET", "/api/v1/agent/audit"),
+            ("GET", "/.well-known/oauth-protected-resource"),
+            ("GET", "/.well-known/oauth-protected-resource/mcp"),
+            (
+                "GET",
+                "/.well-known/oauth-authorization-server/api/v1/agent/oauth",
+            ),
+            ("GET", "/api/v1/agent/oauth/authorize"),
+            ("POST", "/api/v1/agent/oauth/authorize"),
+            ("POST", "/api/v1/agent/oauth/token"),
+            ("POST", "/api/v1/agent/oauth/register"),
+        ]
+        .iter()
+        .any(|(m, p)| method == *m && crate::inventory::path_score(p, path).is_some())
+    }
+
+    fn admits_member(&self, headers: hyper::HeaderMap, scheme: &'static str) -> BoxFuture<bool> {
+        let (exec, keys, issuer) = (self.exec.clone(), self.keys.clone(), self.issuer.clone());
+        Box::pin(async move {
+            setjoin_authz::authorize_request(&exec, &keys, &issuer, &headers, scheme)
+                .await
+                .is_some()
+        })
+    }
+
+    fn handle(&self, mut req: Request<Body>, ctx: RequestContext) -> BoxFuture<Response<Body>> {
+        let exec = self.exec.clone();
+        let worker = self.worker.clone();
+        let keys = self.keys.clone();
+        let issuer = self.issuer.clone();
+        let production = self.production;
+        let denylist = self.denylist.clone();
+        let auth_authority = self.auth_authority.clone();
+        let drive_store = self.drive_store.clone();
+
+        Box::pin(async move {
+            let path = req.uri().path().to_owned();
+            let method = req.method().clone();
+            let client_ip = ctx.identity.client_ip.to_string();
+            let origin = request_origin(req.headers(), ctx.identity.proto);
+
+            if is_agent_surface_path(&path) {
+                return handle_agent_surface(
+                    exec,
+                    worker,
+                    keys,
+                    issuer,
+                    production,
+                    denylist,
+                    drive_store,
+                    req,
+                    ctx,
+                    &path,
+                    &method,
+                    &client_ip,
+                    &origin,
+                )
+                .await;
+            }
+
+            if matches!(
+                path.as_str(),
+                "/.well-known/oauth-protected-resource"
+                    | "/.well-known/oauth-protected-resource/mcp"
+                    | "/.well-known/oauth-authorization-server/api/v1/agent/oauth"
+            ) && matches!(method, Method::GET | Method::HEAD)
+            {
+                return handle_oauth_discovery(
+                    &exec,
+                    &worker,
+                    &path,
+                    &method,
+                    &origin,
+                    ctx.identity.proto,
+                )
+                .await;
+            }
+
+            if path == "/api/v1/agent/oauth/register" && method == Method::POST {
+                return oauth_error_response(
+                    OAuthError::access_denied(
+                        403,
+                        "Dynamic client registration is disabled; use an admin-allowlisted client_id or verified HTTPS CIMD metadata URL",
+                    ),
+                    ctx.identity.proto,
+                );
+            }
+
+            if path == "/api/v1/agent/oauth/token" && method == Method::POST {
+                return handle_oauth_token(
+                    exec,
+                    worker,
+                    auth_authority,
+                    req,
+                    ctx,
+                    &client_ip,
+                    &origin,
+                )
+                .await;
+            }
+
+            // Human management & OAuth authorize endpoints MUST authenticate
+            // exclusively via ProtocolSurface::Http member sessions.
+            let auth =
+                match crate::deny::admit(&exec, &keys, &issuer, &req, crate::deny::Scope::Member)
+                    .await
+                {
+                    Ok(auth) => auth,
+                    Err(refusal) => return crate::deny::answer(refusal, req, &ctx).await,
+                };
+            if auth.context().is_guest() {
+                return json_error(
+                    403,
+                    "guest_refused",
+                    "Guests cannot manage agent grants",
+                    &path,
+                    ctx.identity.proto,
+                );
+            }
+            let Some(tx) =
+                crate::policy_composition::tx_factory_from_executors(&exec, Some(&worker))
+            else {
+                return json_error(
+                    503,
+                    "unavailable",
+                    "Database unavailable",
+                    &path,
+                    ctx.identity.proto,
+                );
+            };
+            let Ok(user) = tx.mint_user_from_authorized(&auth, &client_ip).await else {
+                return json_error(
+                    500,
+                    "database_error",
+                    "Failed to bind user scope",
+                    &path,
+                    ctx.identity.proto,
+                );
+            };
+
+            let session_claims = json!({
+                "jti": auth.token_id(),
+                "fam": auth.token_family(),
+            })
+            .to_string();
+            let reauth_header = req
+                .headers()
+                .get("x-reauth-token")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
+
+            if path == "/api/v1/agent/oauth/authorize" {
+                return handle_oauth_authorize(
+                    &tx,
+                    &user,
+                    &session_claims,
+                    reauth_header,
+                    req,
+                    &method,
+                    &client_ip,
+                    &origin,
+                    ctx.identity.proto,
+                )
+                .await;
+            }
+
+            if path == "/api/v1/agent/grants" && matches!(method, Method::GET | Method::HEAD) {
+                return match setjoin_agent::grants::list_grants(&tx, &user).await {
+                    Ok(resp) => json_ok(200, &resp, ctx.identity.proto),
+                    Err(e) => map_agent_error(e, &path, ctx.identity.proto),
+                };
+            }
+            if path == "/api/v1/agent/grants" && method == Method::POST {
+                let Some(body_bytes) = read_body_bounded(&mut req).await else {
+                    return json_error(
+                        400,
+                        "invalid_request",
+                        "Request body too large or unreadable",
+                        &path,
+                        ctx.identity.proto,
+                    );
+                };
+                let Ok(payload) = serde_json::from_slice::<CreateAgentGrantRequest>(&body_bytes)
+                else {
+                    return json_error(
+                        400,
+                        "invalid_json",
+                        "Invalid JSON payload",
+                        &path,
+                        ctx.identity.proto,
+                    );
+                };
+                let reauth = reauth_header.or_else(|| payload.reauth_token.clone());
+                return match setjoin_agent::grants::create_grant(
+                    &tx,
+                    &user,
+                    &session_claims,
+                    reauth.as_deref(),
+                    &client_ip,
+                    payload,
+                )
+                .await
+                {
+                    Ok(resp) => json_ok(201, &resp, ctx.identity.proto),
+                    Err(e) => map_agent_error(e, &path, ctx.identity.proto),
+                };
+            }
+            if let Some(grant_id) = path.strip_prefix("/api/v1/agent/grants/") {
+                if !grant_id.is_empty() && !grant_id.contains('/') {
+                    let grant_id = grant_id.to_owned();
+                    if method == Method::PATCH {
+                        let Some(body_bytes) = read_body_bounded(&mut req).await else {
+                            return json_error(
+                                400,
+                                "invalid_request",
+                                "Request body too large or unreadable",
+                                &path,
+                                ctx.identity.proto,
+                            );
+                        };
+                        let Ok(payload) =
+                            serde_json::from_slice::<UpdateAgentGrantRequest>(&body_bytes)
+                        else {
+                            return json_error(
+                                400,
+                                "invalid_json",
+                                "Invalid JSON payload",
+                                &path,
+                                ctx.identity.proto,
+                            );
+                        };
+                        let reauth = reauth_header.or_else(|| payload.reauth_token.clone());
+                        return match setjoin_agent::grants::update_grant(
+                            &tx,
+                            &user,
+                            &session_claims,
+                            reauth.as_deref(),
+                            &client_ip,
+                            &grant_id,
+                            payload,
+                        )
+                        .await
+                        {
+                            Ok(resp) => json_ok(200, &resp, ctx.identity.proto),
+                            Err(e) => map_agent_error(e, &path, ctx.identity.proto),
+                        };
+                    }
+                    if method == Method::DELETE {
+                        return match setjoin_agent::grants::revoke_grant(
+                            &tx, &user, &client_ip, &grant_id,
+                        )
+                        .await
+                        {
+                            Ok(resp) => json_ok(200, &resp, ctx.identity.proto),
+                            Err(e) => map_agent_error(e, &path, ctx.identity.proto),
+                        };
+                    }
+                }
+            }
+            if path == "/api/v1/agent/audit" && matches!(method, Method::GET | Method::HEAD) {
+                let limit = req.uri().query().and_then(|q| {
+                    q.split('&')
+                        .find_map(|kv| kv.strip_prefix("limit="))
+                        .and_then(|v| v.parse::<i64>().ok())
+                });
+                return match setjoin_agent::grants::list_audit(&tx, &user, limit).await {
+                    Ok(resp) => json_ok(200, &resp, ctx.identity.proto),
+                    Err(e) => map_agent_error(e, &path, ctx.identity.proto),
+                };
+            }
+            if path == "/api/v1/agent/actions" && matches!(method, Method::GET | Method::HEAD) {
+                let status_filter = query_param_str(req.uri().query(), "status");
+                let limit = query_param_i64(req.uri().query(), "limit");
+                return match setjoin_agent::actions::list_user_pending_actions(
+                    &tx,
+                    &user,
+                    status_filter.as_deref(),
+                    limit,
+                )
+                .await
+                {
+                    Ok(resp) => json_ok(200, &resp, ctx.identity.proto),
+                    Err(e) => map_agent_error(e, &path, ctx.identity.proto),
+                };
+            }
+
+            if let Some(action_id) = path.strip_prefix("/api/v1/agent/confirm/") {
+                if !action_id.is_empty() && !action_id.contains('/') {
+                    let from_cookie = !req.headers().contains_key(AUTHORIZATION);
+                    let Some(raw_token) = setjoin_authz::token::extract(req.headers()) else {
+                        return json_error(
+                            401,
+                            "unauthorized",
+                            "Human session required",
+                            &path,
+                            ctx.identity.proto,
+                        );
+                    };
+                    let mut gate = PolicyGate::new(exec.clone(), keys.clone(), issuer.clone())
+                        .with_tx_factory(tx.clone());
+                    if let Some(dl) = denylist.clone() {
+                        gate = gate.with_denylist(Arc::new(AgentDenylistBridge(dl)));
+                    }
+                    let allowed_host = req
+                        .headers()
+                        .get(hyper::header::HOST)
+                        .and_then(|v| v.to_str().ok())
+                        .map(|h| h.split(':').next().unwrap_or(h).trim())
+                        .unwrap_or("");
+                    let ua = req
+                        .headers()
+                        .get(hyper::header::USER_AGENT)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    let gate_req = GateRequest {
+                        surface: ProtocolSurface::Http,
+                        credential: GateCredential::Jwt {
+                            token: &raw_token,
+                            from_cookie,
+                        },
+                        client_ip: ctx.identity.client_ip,
+                        user_agent: ua,
+                        scheme: ctx.identity.proto,
+                        method: method.as_str(),
+                        path: &path,
+                        headers: Some(req.headers()),
+                        body: b"",
+                        tls_active: ctx.identity.proto == "https" || !production,
+                        require_tls: production,
+                        production,
+                        allowed_origin_host: allowed_host,
+                        required_app: None,
+                        drive_path: false,
+                        now_secs: None,
+                    };
+                    let admission = match gate.admit(&gate_req).await {
+                        Ok(adm) => adm,
+                        Err(denial) => {
+                            return map_gate_denial(
+                                denial,
+                                &path,
+                                ctx.identity.proto,
+                                &origin,
+                                false,
+                            );
+                        }
+                    };
+                    if matches!(method, Method::GET | Method::HEAD) {
+                        return match setjoin_agent::actions::confirm_preview(
+                            &tx, &gate, &admission, action_id,
+                        )
+                        .await
+                        {
+                            Ok(resp) => json_ok(200, &resp, ctx.identity.proto),
+                            Err(e) => map_agent_error(e, &path, ctx.identity.proto),
+                        };
+                    }
+                    if method == Method::POST {
+                        let payload: AgentConfirmDecisionRequest =
+                            match read_agent_json(&mut req, &path, ctx.identity.proto).await {
+                                Ok(p) => p,
+                                Err(resp) => return resp,
+                            };
+                        let outcome = match setjoin_agent::actions::confirm_decide(
+                            &tx,
+                            &gate,
+                            &admission,
+                            action_id,
+                            &payload.decision,
+                            payload.reason.as_deref(),
+                            &client_ip,
+                        )
+                        .await
+                        {
+                            Ok(setjoin_agent::actions::ConfirmExecution::Done(outcome)) => {
+                                Ok(outcome)
+                            }
+                            Ok(
+                                setjoin_agent::actions::ConfirmExecution::ExecuteMailSendWorker {
+                                    action_id: clean_id,
+                                    submit_cap,
+                                },
+                            ) => {
+                                worker_claim_and_execute_mail_send(
+                                    &worker,
+                                    &submit_cap,
+                                    &clean_id,
+                                    &client_ip,
+                                )
+                                .await
+                            }
+                            Err(e) => Err(e),
+                        };
+                        return match outcome {
+                            Ok(outcome) => {
+                                if let (Some(imip_val), Some(store)) =
+                                    (outcome.imip_payload.as_ref(), drive_store.clone())
+                                {
+                                    if let Ok(imip_str) = serde_json::to_string(imip_val) {
+                                        if let Some(imip) =
+                                            crate::jmap::family::calendar_event::build_invite_imip(
+                                                &imip_str,
+                                            )
+                                        {
+                                            crate::jmap::imip::spawn(
+                                                exec.clone(),
+                                                store,
+                                                admission.actor(),
+                                                admission.user_id(),
+                                                "CalendarEvent/set",
+                                                imip,
+                                            );
+                                        }
+                                    }
+                                }
+                                json_ok(200, &outcome.response, ctx.identity.proto)
+                            }
+                            Err(e) => map_agent_error(e, &path, ctx.identity.proto),
+                        };
+                    }
+                    return json_error(
+                        405,
+                        "method_not_allowed",
+                        "Method not allowed",
+                        &path,
+                        ctx.identity.proto,
+                    );
+                }
+            }
+
+            json_error(404, "not_found", "Not found", &path, ctx.identity.proto)
+        })
+    }
+}
+
+async fn worker_claim_and_execute_mail_send(
+    worker: &ScopedExecutor,
+    submit_cap: &setjoin_authz::principals::SubmitCapability,
+    action_id: &str,
+    client_ip: &str,
+) -> Result<setjoin_agent::actions::ConfirmDecisionOutcome, AgentError> {
+    let Some(pool) = worker.try_worker_pool() else {
+        return Err(AgentError::Unavailable(
+            "worker database unavailable".into(),
+        ));
+    };
+    let mut wtx = pool
+        .begin_read_write()
+        .await
+        .map_err(AgentError::from_failure)?;
+    let uid = submit_cap.actor().get();
+    let rows = match wtx
+        .query_contract(
+            &setjoin_agent::sql::PENDING_ACTION_CLAIM_AND_EXECUTE_WORKER,
+            &[&uid, &action_id, &client_ip],
+        )
+        .await
+    {
+        Ok(rows) => rows,
+        Err(failure) => {
+            let _ = wtx.rollback().await;
+            return Err(AgentError::from_failure(failure));
+        }
+    };
+    let res = match setjoin_agent::parse_reducer_json_owned(rows) {
+        Ok(v) => v,
+        Err(failure) => {
+            let _ = wtx.rollback().await;
+            return Err(AgentError::from_failure(failure));
+        }
+    };
+    wtx.commit().await.map_err(AgentError::from_failure)?;
+    setjoin_agent::actions::map_decide_reducer_result(&res)
+}
+
+async fn handle_oauth_discovery(
+    exec: &ScopedExecutor,
+    worker: &ScopedExecutor,
+    path: &str,
+    method: &Method,
+    origin: &str,
+    proto: &'static str,
+) -> Response<Body> {
+    let Some(tx) = crate::policy_composition::tx_factory_from_executors(exec, Some(worker)) else {
+        return json_error(503, "unavailable", "Database unavailable", path, proto);
+    };
+    match setjoin_agent::is_feature_enabled(&tx).await {
+        Ok(true) => {}
+        Ok(false) => {
+            return json_error(
+                403,
+                "agent_access_disabled",
+                "Agent access is disabled",
+                path,
+                proto,
+            );
+        }
+        Err(e) => return map_agent_error(e, path, proto),
+    }
+
+    let doc = if path == "/.well-known/oauth-authorization-server/api/v1/agent/oauth" {
+        json!({
+            "issuer": format!("{origin}/api/v1/agent/oauth"),
+            "authorization_endpoint": format!("{origin}/agent/oauth/authorize"),
+            "token_endpoint": format!("{origin}/api/v1/agent/oauth/token"),
+            "jwks_uri": format!("{origin}/.well-known/jwks.json"),
+            "scopes_supported": ALL_SUPPORTED_SCOPES,
+            "response_types_supported": ["code"],
+            "grant_types_supported": ["authorization_code", "refresh_token"],
+            "token_endpoint_auth_methods_supported": ["none"],
+            "code_challenge_methods_supported": ["S256"],
+            "client_id_metadata_document_supported": true,
+        })
+    } else {
+        json!({
+            "resource": canonical_mcp_resource(origin),
+            "authorization_servers": [format!("{origin}/api/v1/agent/oauth")],
+            "scopes_supported": ALL_SUPPORTED_SCOPES,
+            "bearer_methods_supported": ["header"],
+            "resource_name": "Setjoin MCP Server",
+        })
+    };
+
+    let mut res = json_ok(200, &doc, proto);
+    if *method == Method::HEAD {
+        *res.body_mut() = full_body(Vec::new());
+    }
+    res
+}
+
+async fn handle_oauth_authorize(
+    tx: &setjoin_authz::principals::TxFactory,
+    user: &setjoin_authz::principals::UserPrincipal,
+    session_claims: &str,
+    reauth_header: Option<String>,
+    mut req: Request<Body>,
+    method: &Method,
+    client_ip: &str,
+    origin: &str,
+    proto: &'static str,
+) -> Response<Body> {
+    let Ok(cimd) = shared_cimd_client() else {
+        return oauth_error_response(
+            OAuthError::server_error("CIMD client initialization failed"),
+            proto,
+        );
+    };
+    let expected_resource = canonical_mcp_resource(origin);
+
+    if matches!(*method, Method::GET | Method::HEAD) {
+        let query = req.uri().query().unwrap_or("");
+        let pairs: Vec<(String, String)> = url::form_urlencoded::parse(query.as_bytes())
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        let get = |name: &str| -> String {
+            pairs
+                .iter()
+                .find(|(k, _)| k == name)
+                .map(|(_, v)| v.clone())
+                .unwrap_or_default()
+        };
+        let get_opt = |name: &str| -> Option<String> {
+            pairs
+                .iter()
+                .find(|(k, _)| k == name)
+                .map(|(_, v)| v.clone())
+                .filter(|s| !s.trim().is_empty())
+        };
+
+        let response_type = get("response_type");
+        let code_challenge_method = get("code_challenge_method");
+        let code_challenge = get("code_challenge");
+        let resource = get("resource");
+        let client_id = get("client_id");
+        let redirect_uri = get("redirect_uri");
+        if response_type != "code" {
+            return oauth_error_response(
+                OAuthError::invalid_request("response_type must be 'code'"),
+                proto,
+            );
+        }
+        if code_challenge_method != "S256"
+            || !setjoin_agent::oauth::is_valid_pkce_challenge_s256(&code_challenge)
+        {
+            return oauth_error_response(
+                OAuthError::invalid_request("PKCE S256 code_challenge is required"),
+                proto,
+            );
+        }
+        if let Err(err) = validate_resource_indicator(&resource, &expected_resource) {
+            return oauth_error_response(err, proto);
+        }
+        let client =
+            match setjoin_agent::oauth::resolve_oauth_client(tx, &cimd, Some(user), &client_id)
+                .await
+            {
+                Ok(c) => c,
+                Err(err) => return oauth_error_response(err, proto),
+            };
+        if !client
+            .redirect_uris
+            .iter()
+            .any(|u| redirect_uri_matches(u, &redirect_uri))
+        {
+            return oauth_error_response(
+                OAuthError::invalid_request("redirect_uri is not allowed for this client"),
+                proto,
+            );
+        }
+        let preview_scopes: Vec<String> = match get_opt("scope") {
+            Some(s) => s.split_whitespace().map(str::to_owned).collect(),
+            None => client.allowed_scopes.clone(),
+        };
+        let mut res = json_ok(
+            200,
+            &json!({
+                "clientId": client.client_id,
+                "clientName": client.client_name,
+                "redirectUri": redirect_uri,
+                "resource": resource,
+                "scopes": preview_scopes,
+                "state": get_opt("state"),
+                "codeChallengeMethod": "S256",
+            }),
+            proto,
+        );
+        if *method == Method::HEAD {
+            *res.body_mut() = full_body(Vec::new());
+        }
+        return res;
+    }
+
+    if *method != Method::POST {
+        return json_error(
+            405,
+            "method_not_allowed",
+            "Method not allowed",
+            "/api/v1/agent/oauth/authorize",
+            proto,
+        );
+    }
+
+    let content_type = req
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let wants_json = req
+        .headers()
+        .get(ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|a| a.contains("application/json"))
+        || content_type.starts_with("application/json");
+
+    let Some(body_bytes) = read_body_bounded(&mut req).await else {
+        return oauth_error_response(
+            OAuthError::invalid_request("request body too large or unreadable"),
+            proto,
+        );
+    };
+
+    let mut params = match parse_authorize_post_params(&content_type, &body_bytes) {
+        Ok(p) => p,
+        Err(err) => return oauth_error_response(err, proto),
+    };
+    params.reauth_token = reauth_header.or(params.reauth_token);
+
+    let issued = match setjoin_agent::oauth::authorize_issue(
+        tx,
+        &cimd,
+        user,
+        session_claims,
+        client_ip,
+        &expected_resource,
+        params,
+    )
+    .await
+    {
+        Ok(i) => i,
+        Err(AuthorizeError::StepUpRequired {
+            reason,
+            required_factors,
+        }) => {
+            return map_agent_error(
+                AgentError::StepUpRequired {
+                    reason,
+                    required_factors,
+                },
+                "/api/v1/agent/oauth/authorize",
+                proto,
+            );
+        }
+        Err(AuthorizeError::OAuth(err)) => return oauth_error_response(err, proto),
+    };
+
+    let mut parsed_redir = match url::Url::parse(&issued.redirect_uri) {
+        Ok(u) => u,
+        Err(_) => {
+            return oauth_error_response(
+                OAuthError::invalid_request("invalid redirect_uri"),
+                proto,
+            );
+        }
+    };
+    {
+        let mut qp = parsed_redir.query_pairs_mut();
+        qp.append_pair("code", &issued.code);
+        if let Some(st) = &issued.state {
+            qp.append_pair("state", st);
+        }
+    }
+    let redirect_to = parsed_redir.to_string();
+
+    if wants_json {
+        return json_ok(
+            200,
+            &json!({
+                "code": issued.code,
+                "redirectUri": issued.redirect_uri,
+                "redirectTo": redirect_to,
+                "state": issued.state,
+                "scopes": issued.scopes,
+            }),
+            proto,
+        );
+    }
+
+    let mut res = Response::new(full_body(Vec::new()));
+    *res.status_mut() = StatusCode::FOUND;
+    if let Ok(val) = HeaderValue::from_str(&redirect_to) {
+        res.headers_mut().insert(LOCATION, val);
+    }
+    res.headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    crate::jmap::reply::security_headers(res.headers_mut(), proto);
+    res
+}
+
+fn parse_authorize_post_params(
+    content_type: &str,
+    body_bytes: &[u8],
+) -> Result<AuthorizeParams, OAuthError> {
+    if content_type.starts_with("application/x-www-form-urlencoded") {
+        let pairs: Vec<(String, String)> = url::form_urlencoded::parse(body_bytes)
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        let get = |k: &str| -> String {
+            pairs
+                .iter()
+                .find(|(key, _)| key == k)
+                .map(|(_, v)| v.clone())
+                .unwrap_or_default()
+        };
+        let get_opt = |k: &str| -> Option<String> {
+            pairs
+                .iter()
+                .find(|(key, _)| key == k)
+                .map(|(_, v)| v.clone())
+                .filter(|s| !s.trim().is_empty())
+        };
+        let allow_delegated = matches!(
+            get("allow_delegated_mailboxes").as_str(),
+            "true" | "1" | "on"
+        );
+        return Ok(AuthorizeParams {
+            client_id: get("client_id"),
+            redirect_uri: get("redirect_uri"),
+            response_type: get("response_type"),
+            resource: get("resource"),
+            code_challenge: get("code_challenge"),
+            code_challenge_method: get("code_challenge_method"),
+            scope: get_opt("scope"),
+            state: get_opt("state"),
+            allow_delegated_mailboxes: allow_delegated,
+            reauth_token: get_opt("reauth_token").or_else(|| get_opt("reauthToken")),
+        });
+    }
+
+    let v: Value = serde_json::from_slice(body_bytes)
+        .map_err(|_| OAuthError::invalid_request("invalid JSON authorization request"))?;
+    let str_either = |snake: &str, camel: &str| -> String {
+        v.get(snake)
+            .or_else(|| v.get(camel))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let opt_either = |snake: &str, camel: &str| -> Option<String> {
+        v.get(snake)
+            .or_else(|| v.get(camel))
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .filter(|s| !s.trim().is_empty())
+    };
+    let allow_delegated = v
+        .get("allow_delegated_mailboxes")
+        .or_else(|| v.get("allowDelegatedMailboxes"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    Ok(AuthorizeParams {
+        client_id: str_either("client_id", "clientId"),
+        redirect_uri: str_either("redirect_uri", "redirectUri"),
+        response_type: str_either("response_type", "responseType"),
+        resource: str_either("resource", "resource"),
+        code_challenge: str_either("code_challenge", "codeChallenge"),
+        code_challenge_method: str_either("code_challenge_method", "codeChallengeMethod"),
+        scope: opt_either("scope", "scope"),
+        state: opt_either("state", "state"),
+        allow_delegated_mailboxes: allow_delegated,
+        reauth_token: opt_either("reauth_token", "reauthToken"),
+    })
+}
+
+async fn handle_oauth_token(
+    exec: ScopedExecutor,
+    worker: ScopedExecutor,
+    auth_authority: Option<Arc<dyn AuthAuthority>>,
+    mut req: Request<Body>,
+    ctx: RequestContext,
+    client_ip: &str,
+    origin: &str,
+) -> Response<Body> {
+    let proto = ctx.identity.proto;
+    let Some(tx) = crate::policy_composition::tx_factory_from_executors(&exec, Some(&worker))
+    else {
+        return oauth_error_response(OAuthError::server_error("Database unavailable"), proto);
+    };
+    let Some(authority) = auth_authority else {
+        return oauth_error_response(
+            OAuthError::server_error("auth authority unavailable for agent token issuance"),
+            proto,
+        );
+    };
+
+    match setjoin_agent::is_feature_enabled(&tx).await {
+        Ok(true) => {}
+        Ok(false) => {
+            return oauth_error_response(
+                OAuthError::access_denied(403, "agent access is disabled"),
+                proto,
+            );
+        }
+        Err(_) => {
+            return oauth_error_response(
+                OAuthError::server_error("feature toggle check failed"),
+                proto,
+            );
+        }
+    }
+
+    let content_type = req
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let Some(body_bytes) = read_body_bounded(&mut req).await else {
+        return oauth_error_response(
+            OAuthError::invalid_request("request body too large or unreadable"),
+            proto,
+        );
+    };
+
+    let pairs = match parse_token_pairs(&content_type, &body_bytes) {
+        Ok(p) => p,
+        Err(err) => return oauth_error_response(err, proto),
+    };
+    if let Err(err) = check_no_token_passthrough(&pairs) {
+        return oauth_error_response(err, proto);
+    }
+
+    let get = |key: &str| -> String {
+        pairs
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.clone())
+            .unwrap_or_default()
+    };
+    let get_opt = |key: &str| -> Option<String> {
+        pairs
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.clone())
+            .filter(|s| !s.trim().is_empty())
+    };
+
+    let expected_resource = canonical_mcp_resource(origin);
+    let grant_type = get("grant_type");
+
+    match grant_type.as_str() {
+        "authorization_code" => {
+            let code = get("code");
+            let redirect_uri = get("redirect_uri");
+            let client_id = get("client_id");
+            let resource = get("resource");
+            let code_verifier = get("code_verifier");
+            if code.is_empty()
+                || redirect_uri.is_empty()
+                || client_id.is_empty()
+                || code_verifier.is_empty()
+            {
+                return oauth_error_response(
+                    OAuthError::invalid_request(
+                        "code, redirect_uri, client_id, resource, and code_verifier are required",
+                    ),
+                    proto,
+                );
+            }
+            if let Err(err) = validate_resource_indicator(&resource, &expected_resource) {
+                return oauth_error_response(err, proto);
+            }
+            let code_hash = setjoin_agent::sha256_hex(code.as_bytes());
+            let (uid, email) = match tx.resolve_agent_oauth_code_user(&code_hash).await {
+                Ok(Some(pair)) => pair,
+                Ok(None) => {
+                    return oauth_error_response(
+                        OAuthError::invalid_grant("invalid authorization code"),
+                        proto,
+                    );
+                }
+                Err(_) => {
+                    return oauth_error_response(
+                        OAuthError::server_error("code lookup failed"),
+                        proto,
+                    );
+                }
+            };
+            let Ok(actor) = ActorId::new(uid) else {
+                return oauth_error_response(
+                    OAuthError::invalid_grant("invalid authorization code user"),
+                    proto,
+                );
+            };
+            let Ok(user) = tx.mint_capability_user(actor, &email, client_ip).await else {
+                return oauth_error_response(
+                    OAuthError::server_error("failed to bind user capability scope"),
+                    proto,
+                );
+            };
+
+            match exchange_code(
+                &tx,
+                authority.as_ref(),
+                &user,
+                &email,
+                client_ip,
+                &expected_resource,
+                &code,
+                &client_id,
+                &redirect_uri,
+                &resource,
+                &code_verifier,
+            )
+            .await
+            {
+                Ok(tok) => raw_json_response(200, tok.to_json_string(), proto),
+                Err(err) => oauth_error_response(err, proto),
+            }
+        }
+        "refresh_token" => {
+            let refresh_token = get("refresh_token");
+            let client_id = get("client_id");
+            let resource = get_opt("resource");
+            let scope = get_opt("scope");
+            if refresh_token.is_empty() || client_id.is_empty() {
+                return oauth_error_response(
+                    OAuthError::invalid_request("refresh_token and client_id are required"),
+                    proto,
+                );
+            }
+            let tok_hash = setjoin_agent::sha256_hex(refresh_token.as_bytes());
+            let (uid, email) = match tx.resolve_agent_oauth_refresh_user(&tok_hash).await {
+                Ok(Some(pair)) => pair,
+                Ok(None) => {
+                    return oauth_error_response(
+                        OAuthError::invalid_grant("invalid refresh_token"),
+                        proto,
+                    );
+                }
+                Err(_) => {
+                    return oauth_error_response(
+                        OAuthError::server_error("refresh token lookup failed"),
+                        proto,
+                    );
+                }
+            };
+            let Ok(actor) = ActorId::new(uid) else {
+                return oauth_error_response(
+                    OAuthError::invalid_grant("invalid refresh token user"),
+                    proto,
+                );
+            };
+            let Ok(user) = tx.mint_capability_user(actor, &email, client_ip).await else {
+                return oauth_error_response(
+                    OAuthError::server_error("failed to bind user capability scope"),
+                    proto,
+                );
+            };
+
+            match rotate_refresh_token(
+                &tx,
+                authority.as_ref(),
+                &user,
+                &email,
+                client_ip,
+                &expected_resource,
+                &refresh_token,
+                &client_id,
+                resource.as_deref(),
+                scope.as_deref(),
+            )
+            .await
+            {
+                Ok(tok) => raw_json_response(200, tok.to_json_string(), proto),
+                Err(err) => oauth_error_response(err, proto),
+            }
+        }
+        _ => oauth_error_response(
+            OAuthError::unsupported_grant_type(
+                "supported grant_type values are authorization_code and refresh_token",
+            ),
+            proto,
+        ),
+    }
+}
+
+fn parse_token_pairs(
+    content_type: &str,
+    body_bytes: &[u8],
+) -> Result<Vec<(String, String)>, OAuthError> {
+    if content_type.starts_with("application/json") {
+        let obj = serde_json::from_slice::<Value>(body_bytes)
+            .ok()
+            .and_then(|v| v.as_object().cloned())
+            .ok_or_else(|| OAuthError::invalid_request("invalid JSON token request"))?;
+        let mut pairs = Vec::with_capacity(obj.len());
+        for (k, v) in obj {
+            let s = v
+                .as_str()
+                .ok_or_else(|| OAuthError::invalid_request("token parameters must be strings"))?;
+            pairs.push((k, s.to_owned()));
+        }
+        return Ok(pairs);
+    }
+
+    Ok(url::form_urlencoded::parse(body_bytes)
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_agent_surface<K: KeySource + 'static>(
+    exec: ScopedExecutor,
+    worker: ScopedExecutor,
+    keys: Arc<K>,
+    issuer: String,
+    production: bool,
+    denylist: Option<Arc<crate::workers::SessionDenylist>>,
+    drive_store: Option<Arc<crate::recovery_worker::S3Store>>,
+    mut req: Request<Body>,
+    ctx: RequestContext,
+    path: &str,
+    method: &Method,
+    client_ip: &str,
+    origin: &str,
+) -> Response<Body> {
+    let Some(tx) = crate::policy_composition::tx_factory_from_executors(&exec, Some(&worker))
+    else {
+        return json_error(
+            503,
+            "unavailable",
+            "Database unavailable",
+            path,
+            ctx.identity.proto,
+        );
+    };
+    let mut gate = PolicyGate::new(exec, keys, issuer).with_tx_factory(tx.clone());
+    if let Some(dl) = denylist {
+        gate = gate.with_denylist(Arc::new(AgentDenylistBridge(dl)));
+    }
+
+    let raw_token = extract_bearer_token(req.headers()).unwrap_or("");
+    let expected_resource = canonical_mcp_resource(origin);
+    let credential = if raw_token.is_empty() || raw_token.starts_with("sja_") {
+        GateCredential::AgentToken(raw_token)
+    } else {
+        GateCredential::AgentOAuthJwt {
+            token: raw_token,
+            expected_resource: &expected_resource,
+        }
+    };
+
+    let ua = req
+        .headers()
+        .get(hyper::header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+
+    let gate_req = GateRequest {
+        surface: ProtocolSurface::Agent,
+        credential,
+        client_ip: ctx.identity.client_ip,
+        user_agent: ua,
+        scheme: ctx.identity.proto,
+        method: method.as_str(),
+        path,
+        headers: Some(req.headers()),
+        body: b"",
+        tls_active: ctx.identity.proto == "https" || !production,
+        require_tls: production,
+        production,
+        allowed_origin_host: "",
+        required_app: None,
+        drive_path: false,
+        now_secs: None,
+    };
+
+    let admission = match gate.admit(&gate_req).await {
+        Ok(adm) => adm,
+        Err(denial) => {
+            return map_gate_denial(
+                denial,
+                path,
+                ctx.identity.proto,
+                origin,
+                raw_token.is_empty(),
+            )
+        }
+    };
+    let agent = match admission.mint_agent(&tx).await {
+        Ok(agent) => agent,
+        Err(_) => {
+            return json_error(
+                403,
+                "forbidden",
+                "Agent principal denied",
+                path,
+                ctx.identity.proto,
+            )
+        }
+    };
+
+    let wants_sse = req
+        .headers()
+        .get(ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|s| s.contains("text/event-stream"));
+
+    if path == "/api/v1/agent/me" {
+        let me = setjoin_agent::mcp::agent_me(&agent);
+        return json_ok(200, &me, ctx.identity.proto);
+    }
+
+    if path == "/api/v1/agent/mail/search" && *method == Method::POST {
+        let Some(body_bytes) = read_body_bounded(&mut req).await else {
+            return json_error(
+                400,
+                "invalid_request",
+                "Request body too large or unreadable",
+                path,
+                ctx.identity.proto,
+            );
+        };
+        let Ok(payload) = serde_json::from_slice::<AgentMailSearchRequest>(&body_bytes) else {
+            return json_error(
+                400,
+                "invalid_json",
+                "Invalid JSON payload",
+                path,
+                ctx.identity.proto,
+            );
+        };
+        return match setjoin_agent::mail::mail_search(
+            &tx, &admission, &agent, client_ip, "rest", payload,
+        )
+        .await
+        {
+            Ok(resp) => json_ok(200, &resp, ctx.identity.proto),
+            Err(e) => map_agent_error(e, path, ctx.identity.proto),
+        };
+    }
+
+    if let Some(thread_id) = path.strip_prefix("/api/v1/agent/mail/threads/") {
+        if !thread_id.is_empty()
+            && !thread_id.contains('/')
+            && matches!(*method, Method::GET | Method::HEAD)
+        {
+            let mailbox_id = query_param_i64(req.uri().query(), "mailboxId");
+            let decoded = percent_encoding::percent_decode_str(thread_id)
+                .decode_utf8_lossy()
+                .into_owned();
+            return match setjoin_agent::mail::mail_get_thread(
+                &tx, &admission, &agent, client_ip, "rest", &decoded, mailbox_id,
+            )
+            .await
+            {
+                Ok(resp) => json_ok(200, &resp, ctx.identity.proto),
+                Err(e) => map_agent_error(e, path, ctx.identity.proto),
+            };
+        }
+    }
+
+    if path == "/api/v1/agent/mail/drafts" && *method == Method::POST {
+        let payload: AgentMailUpsertDraftRequest =
+            match read_agent_json(&mut req, path, ctx.identity.proto).await {
+                Ok(p) => p,
+                Err(resp) => return resp,
+            };
+        return match setjoin_agent::mail::mail_upsert_draft(
+            &tx, &admission, &agent, client_ip, "rest", payload,
+        )
+        .await
+        {
+            Ok(resp) => json_ok(200, &resp, ctx.identity.proto),
+            Err(e) => map_agent_error(e, path, ctx.identity.proto),
+        };
+    }
+
+    if path == "/api/v1/agent/mail/organize" && *method == Method::POST {
+        let payload: AgentMailOrganizeRequest =
+            match read_agent_json(&mut req, path, ctx.identity.proto).await {
+                Ok(p) => p,
+                Err(resp) => return resp,
+            };
+        return match setjoin_agent::mail::mail_organize(
+            &tx, &admission, &agent, client_ip, "rest", payload,
+        )
+        .await
+        {
+            Ok(resp) => json_ok(200, &resp, ctx.identity.proto),
+            Err(e) => map_agent_error(e, path, ctx.identity.proto),
+        };
+    }
+
+    if path == "/api/v1/agent/mail/send" && *method == Method::POST {
+        let payload: AgentMailSendRequest =
+            match read_agent_json(&mut req, path, ctx.identity.proto).await {
+                Ok(p) => p,
+                Err(resp) => return resp,
+            };
+        return match setjoin_agent::mail::mail_send(
+            &tx, &admission, &agent, client_ip, "rest", origin, payload,
+        )
+        .await
+        {
+            Ok(ticket) => json_ok(202, &ticket, ctx.identity.proto),
+            Err(e) => map_agent_error(e, path, ctx.identity.proto),
+        };
+    }
+
+    if path == "/api/v1/agent/mail/trash" && *method == Method::POST {
+        let payload: AgentMailTrashRequest =
+            match read_agent_json(&mut req, path, ctx.identity.proto).await {
+                Ok(p) => p,
+                Err(resp) => return resp,
+            };
+        return match setjoin_agent::mail::mail_trash(
+            &tx, &admission, &agent, client_ip, "rest", origin, payload,
+        )
+        .await
+        {
+            Ok(ticket) => json_ok(202, &ticket, ctx.identity.proto),
+            Err(e) => map_agent_error(e, path, ctx.identity.proto),
+        };
+    }
+
+    if let Some(action_id) = path.strip_prefix("/api/v1/agent/actions/") {
+        if !action_id.is_empty()
+            && !action_id.contains('/')
+            && matches!(*method, Method::GET | Method::HEAD)
+        {
+            return match setjoin_agent::actions::get_agent_action_status(&tx, &agent, action_id)
+                .await
+            {
+                Ok(resp) => json_ok(200, &resp, ctx.identity.proto),
+                Err(e) => map_agent_error(e, path, ctx.identity.proto),
+            };
+        }
+    }
+
+    if path == "/api/v1/agent/calendar/list" && matches!(*method, Method::GET | Method::HEAD) {
+        let q = req.uri().query();
+        let params = CalendarListQuery {
+            calendar_id: query_param_i64(q, "calendarId"),
+            owner_email: query_param_str(q, "ownerEmail"),
+            mailbox_id: query_param_i64(q, "mailboxId"),
+            after: query_param_str(q, "after"),
+            before: query_param_str(q, "before"),
+            query: query_param_str(q, "query"),
+            limit: query_param_i64(q, "limit").and_then(|v| i32::try_from(v).ok()),
+            offset: query_param_i64(q, "offset").and_then(|v| i32::try_from(v).ok()),
+        };
+        return match setjoin_agent::calendar::calendar_list(
+            &tx, &admission, &agent, client_ip, "rest", params,
+        )
+        .await
+        {
+            Ok(resp) => json_ok(200, &resp, ctx.identity.proto),
+            Err(e) => map_agent_error(e, path, ctx.identity.proto),
+        };
+    }
+
+    if path == "/api/v1/agent/calendar/events" && *method == Method::POST {
+        let payload: AgentCalendarMutateRequest =
+            match read_agent_json(&mut req, path, ctx.identity.proto).await {
+                Ok(p) => p,
+                Err(resp) => return resp,
+            };
+        return match setjoin_agent::calendar::calendar_propose_mutate(
+            &tx, &admission, &agent, client_ip, "rest", origin, payload,
+        )
+        .await
+        {
+            Ok(AgentCalendarMutateOutcome::Executed(resp)) => {
+                json_ok(200, &resp, ctx.identity.proto)
+            }
+            Ok(AgentCalendarMutateOutcome::ConfirmationRequired(ticket)) => {
+                json_ok(202, &ticket, ctx.identity.proto)
+            }
+            Err(e) => map_agent_error(e, path, ctx.identity.proto),
+        };
+    }
+
+    if let Some(event_id) = path.strip_prefix("/api/v1/agent/calendar/events/") {
+        if !event_id.is_empty()
+            && !event_id.contains('/')
+            && matches!(*method, Method::GET | Method::HEAD)
+        {
+            let q = req.uri().query();
+            let owner_email = query_param_str(q, "ownerEmail");
+            let mailbox_id = query_param_i64(q, "mailboxId");
+            return match setjoin_agent::calendar::calendar_get(
+                &tx,
+                &admission,
+                &agent,
+                client_ip,
+                "rest",
+                event_id,
+                owner_email.as_deref(),
+                mailbox_id,
+            )
+            .await
+            {
+                Ok(resp) => json_ok(200, &resp, ctx.identity.proto),
+                Err(e) => map_agent_error(e, path, ctx.identity.proto),
+            };
+        }
+    }
+
+    if path == "/api/v1/agent/calendar/freebusy" && *method == Method::POST {
+        let Some(body_bytes) = read_body_bounded(&mut req).await else {
+            return json_error(
+                400,
+                "invalid_request",
+                "Request body too large or unreadable",
+                path,
+                ctx.identity.proto,
+            );
+        };
+        let Ok(payload) = serde_json::from_slice::<AgentCalendarFreeBusyRequest>(&body_bytes)
+        else {
+            return json_error(
+                400,
+                "invalid_json",
+                "Invalid JSON payload",
+                path,
+                ctx.identity.proto,
+            );
+        };
+        return match setjoin_agent::calendar::calendar_freebusy(
+            &tx, &admission, &agent, client_ip, "rest", payload,
+        )
+        .await
+        {
+            Ok(resp) => json_ok(200, &resp, ctx.identity.proto),
+            Err(e) => map_agent_error(e, path, ctx.identity.proto),
+        };
+    }
+
+    let drive_reader: Option<GatewayDriveBlobReader> = drive_store.map(GatewayDriveBlobReader);
+    let drive_blobs: Option<&dyn DriveBlobReader> =
+        drive_reader.as_ref().map(|r| r as &dyn DriveBlobReader);
+    let drive_writer: Option<&dyn DriveBlobWriter> =
+        drive_reader.as_ref().map(|r| r as &dyn DriveBlobWriter);
+
+    if path == "/api/v1/agent/drive/drafts" && *method == Method::POST {
+        let payload: AgentDriveWriteDraftRequest =
+            match read_agent_json(&mut req, path, ctx.identity.proto).await {
+                Ok(p) => p,
+                Err(resp) => return resp,
+            };
+        return match setjoin_agent::drive::drive_write_draft(
+            &tx,
+            drive_writer,
+            &agent,
+            client_ip,
+            "rest",
+            payload,
+        )
+        .await
+        {
+            Ok(resp) => json_ok(200, &resp, ctx.identity.proto),
+            Err(e) => map_agent_error(e, path, ctx.identity.proto),
+        };
+    }
+
+    if path == "/api/v1/agent/drive/share" && *method == Method::POST {
+        let payload: AgentDriveShareRequest =
+            match read_agent_json(&mut req, path, ctx.identity.proto).await {
+                Ok(p) => p,
+                Err(resp) => return resp,
+            };
+        return match setjoin_agent::drive::drive_share(
+            &tx, &agent, client_ip, "rest", origin, payload,
+        )
+        .await
+        {
+            Ok(ticket) => json_ok(202, &ticket, ctx.identity.proto),
+            Err(e) => map_agent_error(e, path, ctx.identity.proto),
+        };
+    }
+
+    if path == "/api/v1/agent/drive/delete" && *method == Method::POST {
+        let payload: AgentDriveDeleteRequest =
+            match read_agent_json(&mut req, path, ctx.identity.proto).await {
+                Ok(p) => p,
+                Err(resp) => return resp,
+            };
+        return match setjoin_agent::drive::drive_delete(
+            &tx, &agent, client_ip, "rest", origin, payload,
+        )
+        .await
+        {
+            Ok(ticket) => json_ok(202, &ticket, ctx.identity.proto),
+            Err(e) => map_agent_error(e, path, ctx.identity.proto),
+        };
+    }
+
+    if path == "/api/v1/agent/drive/search" && *method == Method::POST {
+        let Some(body_bytes) = read_body_bounded(&mut req).await else {
+            return json_error(
+                400,
+                "invalid_request",
+                "Request body too large or unreadable",
+                path,
+                ctx.identity.proto,
+            );
+        };
+        let Ok(payload) = serde_json::from_slice::<AgentDriveSearchRequest>(&body_bytes) else {
+            return json_error(
+                400,
+                "invalid_json",
+                "Invalid JSON payload",
+                path,
+                ctx.identity.proto,
+            );
+        };
+        return match setjoin_agent::drive::drive_search(&tx, &agent, client_ip, "rest", payload)
+            .await
+        {
+            Ok(resp) => json_ok(200, &resp, ctx.identity.proto),
+            Err(e) => map_agent_error(e, path, ctx.identity.proto),
+        };
+    }
+
+    if let Some(rest_path) = path.strip_prefix("/api/v1/agent/drive/files/") {
+        if let Some(raw_node_id) = rest_path.strip_suffix("/text") {
+            if !raw_node_id.is_empty()
+                && !raw_node_id.contains('/')
+                && matches!(*method, Method::GET | Method::HEAD)
+            {
+                let Ok(node_id) = raw_node_id.parse::<i64>() else {
+                    return json_error(
+                        400,
+                        "invalid_arguments",
+                        "nodeId must be a valid integer",
+                        path,
+                        ctx.identity.proto,
+                    );
+                };
+                let version_id = query_param_i64(req.uri().query(), "versionId");
+                return match setjoin_agent::drive::drive_read_text(
+                    &tx,
+                    &agent,
+                    drive_blobs,
+                    client_ip,
+                    "rest",
+                    node_id,
+                    version_id,
+                )
+                .await
+                {
+                    Ok(resp) => json_ok(200, &resp, ctx.identity.proto),
+                    Err(e) => map_agent_error(e, path, ctx.identity.proto),
+                };
+            }
+        }
+    }
+
+    if path == "/api/v1/agent/chat/channels" && matches!(*method, Method::GET | Method::HEAD) {
+        let q = req.uri().query();
+        let params = ChatChannelListQuery {
+            query: query_param_str(q, "query"),
+            limit: query_param_i64(q, "limit").and_then(|v| i32::try_from(v).ok()),
+            offset: query_param_i64(q, "offset").and_then(|v| i32::try_from(v).ok()),
+        };
+        return match setjoin_agent::chat::chat_list_channels(&tx, &agent, client_ip, "rest", params)
+            .await
+        {
+            Ok(resp) => json_ok(200, &resp, ctx.identity.proto),
+            Err(e) => map_agent_error(e, path, ctx.identity.proto),
+        };
+    }
+
+    if path == "/api/v1/agent/chat/messages" && *method == Method::POST {
+        let payload: AgentChatPostMessageRequest =
+            match read_agent_json(&mut req, path, ctx.identity.proto).await {
+                Ok(p) => p,
+                Err(resp) => return resp,
+            };
+        return match setjoin_agent::chat::chat_post_message(
+            &tx, &agent, client_ip, "rest", origin, payload,
+        )
+        .await
+        {
+            Ok(ticket) => json_ok(202, &ticket, ctx.identity.proto),
+            Err(e) => map_agent_error(e, path, ctx.identity.proto),
+        };
+    }
+
+    if let Some(rest_path) = path.strip_prefix("/api/v1/agent/chat/channels/") {
+        if let Some(raw_channel_id) = rest_path.strip_suffix("/messages") {
+            if !raw_channel_id.is_empty()
+                && !raw_channel_id.contains('/')
+                && matches!(*method, Method::GET | Method::HEAD)
+            {
+                let Ok(channel_id) = raw_channel_id.parse::<i64>() else {
+                    return json_error(
+                        400,
+                        "invalid_arguments",
+                        "channelId must be a valid integer",
+                        path,
+                        ctx.identity.proto,
+                    );
+                };
+                let q = req.uri().query();
+                let params = ChatReadMessagesQuery {
+                    channel_id,
+                    before_seq: query_param_i64(q, "beforeSeq"),
+                    around_seq: query_param_i64(q, "aroundSeq"),
+                    limit: query_param_i64(q, "limit").and_then(|v| i32::try_from(v).ok()),
+                };
+                return match setjoin_agent::chat::chat_read_messages(
+                    &tx, &agent, client_ip, "rest", params,
+                )
+                .await
+                {
+                    Ok(resp) => json_ok(200, &resp, ctx.identity.proto),
+                    Err(e) => map_agent_error(e, path, ctx.identity.proto),
+                };
+            }
+        }
+    }
+
+    if path == "/mcp" && matches!(*method, Method::GET | Method::HEAD) {
+        if wants_sse {
+            return sse_response(": connected\n\n".into(), ctx.identity.proto);
+        }
+        return json_ok(
+            200,
+            &json!({
+                "transport": "streamable-http",
+                "protocolVersion": setjoin_agent::mcp::MCP_PROTOCOL_VERSION,
+                "stateless": true,
+            }),
+            ctx.identity.proto,
+        );
+    }
+
+    if path == "/mcp" && *method == Method::POST {
+        let Some(body_bytes) = read_body_bounded(&mut req).await else {
+            return json_error(
+                400,
+                "invalid_request",
+                "Request body too large or unreadable",
+                path,
+                ctx.identity.proto,
+            );
+        };
+        match setjoin_agent::mcp::handle_jsonrpc(
+            &tx,
+            &admission,
+            &agent,
+            drive_blobs,
+            drive_writer,
+            client_ip,
+            origin,
+            &body_bytes,
+        )
+        .await
+        {
+            setjoin_agent::mcp::McpDispatch::Accepted => {
+                let mut res = Response::new(full_body(Vec::new()));
+                *res.status_mut() = StatusCode::ACCEPTED;
+                res.headers_mut()
+                    .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+                crate::jmap::reply::security_headers(res.headers_mut(), ctx.identity.proto);
+                return res;
+            }
+            setjoin_agent::mcp::McpDispatch::JsonResponse(val) => {
+                if wants_sse {
+                    return sse_response(
+                        setjoin_agent::mcp::format_sse_message(&val),
+                        ctx.identity.proto,
+                    );
+                }
+                return json_ok(200, &val, ctx.identity.proto);
+            }
+        }
+    }
+
+    json_error(
+        405,
+        "method_not_allowed",
+        "Method not allowed",
+        path,
+        ctx.identity.proto,
+    )
+}
+
+fn request_origin(headers: &hyper::HeaderMap, proto: &'static str) -> String {
+    let raw_host = headers
+        .get(hyper::header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|h| {
+            !h.is_empty()
+                && !h
+                    .bytes()
+                    .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+        })
+        .unwrap_or("localhost");
+    format!("{proto}://{raw_host}")
+}
+
+fn query_param_str(query: Option<&str>, key: &str) -> Option<String> {
+    let q = query?;
+    url::form_urlencoded::parse(q.as_bytes())
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v.into_owned())
+}
+
+fn query_param_i64(query: Option<&str>, key: &str) -> Option<i64> {
+    query_param_str(query, key).and_then(|v| v.trim().parse::<i64>().ok())
+}
+
+fn extract_bearer_token(headers: &hyper::HeaderMap) -> Option<&str> {
+    let mut auth = headers.get_all(AUTHORIZATION).iter();
+    match (auth.next(), auth.next()) {
+        (Some(v), None) => v.to_str().ok()?.strip_prefix("Bearer ").map(str::trim),
+        _ => None,
+    }
+}
+
+async fn read_body_bounded(req: &mut Request<Body>) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    while let Some(frame) = req.body_mut().frame().await {
+        match frame {
+            Ok(f) => {
+                if let Some(data) = f.data_ref() {
+                    if out.len().saturating_add(data.len()) > MAX_BODY_BYTES {
+                        return None;
+                    }
+                    out.extend_from_slice(data);
+                }
+            }
+            Err(_) => return None,
+        }
+    }
+    Some(out)
+}
+
+async fn read_agent_json<T: serde::de::DeserializeOwned>(
+    req: &mut Request<Body>,
+    instance: &str,
+    proto: &'static str,
+) -> Result<T, Response<Body>> {
+    let Some(body_bytes) = read_body_bounded(req).await else {
+        return Err(json_error(
+            400,
+            "invalid_request",
+            "Request body too large or unreadable",
+            instance,
+            proto,
+        ));
+    };
+    serde_json::from_slice::<T>(&body_bytes)
+        .map_err(|_| json_error(400, "invalid_json", "Invalid JSON payload", instance, proto))
+}
+
+fn full_body(bytes: Vec<u8>) -> Body {
+    Full::new(bytes::Bytes::from(bytes))
+        .map_err(|never| match never {})
+        .boxed()
+}
+
+fn raw_json_response(status: u16, json_body: String, proto: &'static str) -> Response<Body> {
+    let mut res = Response::new(full_body(json_body.into_bytes()));
+    *res.status_mut() = StatusCode::from_u16(status).unwrap_or(StatusCode::OK);
+    res.headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    res.headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    crate::jmap::reply::security_headers(res.headers_mut(), proto);
+    res
+}
+
+fn oauth_error_response(err: OAuthError, proto: &'static str) -> Response<Body> {
+    let (status, body) = err.into_json();
+    raw_json_response(status, body, proto)
+}
+
+fn sse_response(payload: String, proto: &'static str) -> Response<Body> {
+    let mut res = Response::new(full_body(payload.into_bytes()));
+    *res.status_mut() = StatusCode::OK;
+    res.headers_mut().insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("text/event-stream; charset=utf-8"),
+    );
+    res.headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    crate::jmap::reply::security_headers(res.headers_mut(), proto);
+    res
+}
+
+fn json_ok<T: serde::Serialize>(status: u16, body: &T, proto: &'static str) -> Response<Body> {
+    let bytes = serde_json::to_vec(body).unwrap_or_else(|_| b"{}".to_vec());
+    let mut res = Response::new(full_body(bytes));
+    *res.status_mut() = StatusCode::from_u16(status).unwrap_or(StatusCode::OK);
+    res.headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    res.headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    crate::jmap::reply::security_headers(res.headers_mut(), proto);
+    res
+}
+
+fn json_error(
+    status: u16,
+    code: &str,
+    detail: &str,
+    instance: &str,
+    proto: &'static str,
+) -> Response<Body> {
+    let bytes = serde_json::to_vec(&json!({
+        "type": code,
+        "title": crate::problem::title(status),
+        "status": status,
+        "detail": detail,
+        "code": code,
+        "instance": instance,
+    }))
+    .unwrap_or_else(|_| b"{}".to_vec());
+    let mut res = Response::new(full_body(bytes));
+    *res.status_mut() = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    res.headers_mut().insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("application/problem+json"),
+    );
+    res.headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    crate::jmap::reply::security_headers(res.headers_mut(), proto);
+    res
+}
+
+fn map_agent_error(
+    err: setjoin_agent::AgentError,
+    instance: &str,
+    proto: &'static str,
+) -> Response<Body> {
+    use setjoin_agent::AgentError;
+    match err {
+        AgentError::FeatureDisabled => json_error(
+            403,
+            "agent_access_disabled",
+            "Agent access is disabled",
+            instance,
+            proto,
+        ),
+        AgentError::StepUpRequired {
+            reason,
+            required_factors,
+        } => {
+            let body = setjoin_agent::step_up_problem_json(&reason, &required_factors, instance)
+                .into_bytes();
+            let mut res = Response::new(full_body(body));
+            *res.status_mut() = StatusCode::FORBIDDEN;
+            res.headers_mut().insert(
+                CONTENT_TYPE,
+                HeaderValue::from_static("application/problem+json"),
+            );
+            res.headers_mut()
+                .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            crate::jmap::reply::security_headers(res.headers_mut(), proto);
+            res
+        }
+        AgentError::InvalidArgument(msg) => {
+            json_error(400, "invalid_arguments", &msg, instance, proto)
+        }
+        AgentError::Forbidden(msg) => json_error(403, "forbidden", &msg, instance, proto),
+        AgentError::NotFound(msg) => json_error(404, "not_found", &msg, instance, proto),
+        AgentError::Conflict(msg) => json_error(409, "conflict", &msg, instance, proto),
+        AgentError::Unavailable(msg) => json_error(503, "unavailable", &msg, instance, proto),
+    }
+}
+
+fn map_gate_denial(
+    denial: GateDenial,
+    instance: &str,
+    proto: &'static str,
+    origin: &str,
+    missing_token: bool,
+) -> Response<Body> {
+    let resource_meta = format!("{origin}/.well-known/oauth-protected-resource/mcp");
+    match denial {
+        GateDenial::CsrfOrOriginRejected => json_error(
+            403,
+            "origin_rejected",
+            "Origin or Sec-Fetch-Site validation failed",
+            instance,
+            proto,
+        ),
+        GateDenial::AgentAccessDisabled => json_error(
+            403,
+            "agent_access_disabled",
+            "Agent access is disabled",
+            instance,
+            proto,
+        ),
+        GateDenial::EdgeRateLimited | GateDenial::ThreatRateLimited => {
+            json_error(429, "rate_limited", "Rate limit exceeded", instance, proto)
+        }
+        GateDenial::GuestRefused | GateDenial::GuestInactive | GateDenial::GuestNotFound => {
+            json_error(
+                403,
+                "guest_refused",
+                "Guest accounts cannot access agent endpoints",
+                instance,
+                proto,
+            )
+        }
+        GateDenial::EntitlementDenied(app) => {
+            let mut res = json_error(
+                403,
+                "entitlement_denied",
+                &format!("Missing entitlement or scope: {app}"),
+                instance,
+                proto,
+            );
+            let hdr = format!(
+                "Bearer error=\"insufficient_scope\", resource_metadata=\"{resource_meta}\""
+            );
+            if let Ok(v) = HeaderValue::from_str(&hdr) {
+                res.headers_mut().insert(WWW_AUTHENTICATE, v);
+            }
+            res
+        }
+        GateDenial::PolicyBlocked { reason, .. } => {
+            json_error(403, "policy_blocked", &reason, instance, proto)
+        }
+        GateDenial::InvalidCredential | GateDenial::SessionRevoked => {
+            let mut res = json_error(
+                401,
+                "unauthorized",
+                "Invalid or revoked agent token",
+                instance,
+                proto,
+            );
+            let hdr = if missing_token {
+                format!("Bearer resource_metadata=\"{resource_meta}\"")
+            } else {
+                format!("Bearer error=\"invalid_token\", resource_metadata=\"{resource_meta}\"")
+            };
+            if let Ok(v) = HeaderValue::from_str(&hdr) {
+                res.headers_mut().insert(WWW_AUTHENTICATE, v);
+            }
+            res
+        }
+        GateDenial::Unavailable(msg) => json_error(503, "unavailable", &msg, instance, proto),
+        other => json_error(403, "forbidden", &format!("{other}"), instance, proto),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn non_oauth_errors_emit_rfc7807_problem_json() {
+        let resp = json_error(
+            409,
+            "conflict",
+            "already decided",
+            "/api/v1/agent/confirm/abc",
+            "https",
+        );
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            resp.headers()
+                .get(CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/problem+json")
+        );
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let v: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(v["type"], "conflict");
+        assert_eq!(v["title"], "Conflict");
+        assert_eq!(v["status"], 409);
+        assert_eq!(v["detail"], "already decided");
+        assert_eq!(v["instance"], "/api/v1/agent/confirm/abc");
+
+        let step_up = map_agent_error(
+            AgentError::StepUpRequired {
+                reason: "step_up_required".into(),
+                required_factors: json!(["password"]),
+            },
+            "/api/v1/agent/grants",
+            "https",
+        );
+        assert_eq!(step_up.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            step_up
+                .headers()
+                .get(CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/problem+json")
+        );
+        let bytes = step_up.into_body().collect().await.unwrap().to_bytes();
+        let v: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(v["type"], "reauth_required");
+        assert_eq!(
+            v["title"],
+            "Fresh interactive step-up verification required"
+        );
+        assert_eq!(v["status"], 403);
+        assert_eq!(v["detail"], "step_up_required");
+        assert_eq!(v["instance"], "/api/v1/agent/grants");
+    }
+}

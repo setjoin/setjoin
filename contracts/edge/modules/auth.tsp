@@ -196,6 +196,8 @@ enum MfaReauthOperation {
   recoveryRegenerate: "recovery.regenerate",
   deviceRegisterNative: "device.register.native",
   bootstrapTotpEnroll: "bootstrap.totp.enroll",
+  agentGrantCreate: "agent.grant.create",
+  agentGrantWiden: "agent.grant.widen",
 }
 
 model MfaReauthRequest {

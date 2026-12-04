@@ -30,6 +30,7 @@ FIRST_PARTY=(
   "$ROOT/clients/rust/desktop-native/Cargo.toml"
   "$ROOT/clients/rust/ohos-native/Cargo.toml"
   "$ROOT/clients/rust/native-shared/Cargo.toml"
+  "$ROOT/clients/rust/setjoin-agent/Cargo.toml"
   "$ROOT/clients/desktop/src-tauri/Cargo.toml"
 )
 

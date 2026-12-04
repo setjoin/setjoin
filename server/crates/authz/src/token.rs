@@ -152,6 +152,49 @@ pub(crate) async fn verify_detailed(
 }
 
 /// Signature-checked claims with `exp`/`nbf`/`iat` decoded exactly as Go's
+/// Strict ES256 signature verification (never falls back to legacy HS256/SM2)
+/// returning normalized claims (#720).
+pub(crate) async fn decoded_es256_claims(
+    token: &str,
+    keys: &impl KeySource,
+) -> Option<Map<String, Value>> {
+    let mut claims = es256_signed_claims(token, keys).await?;
+    crate::numeric_date::normalize_token_claims(token, &mut claims)?;
+    Some(claims)
+}
+
+async fn es256_signed_claims(token: &str, keys: &impl KeySource) -> Option<Map<String, Value>> {
+    let mut parts = token.split('.');
+    let (h, p, s) = (parts.next()?, parts.next()?, parts.next()?);
+    if parts.next().is_some() {
+        return None;
+    }
+    let header: Value = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(h).ok()?).ok()?;
+    let header = header.as_object()?;
+    if header.get("alg")?.as_str()? != "ES256" {
+        return None;
+    }
+    let kid = header.get("kid")?.as_str()?;
+    if kid.is_empty() {
+        return None;
+    }
+    let signature = URL_SAFE_NO_PAD.decode(s).ok()?;
+    if signature.len() != crate::es256::SIGNATURE_LEN {
+        return None;
+    }
+    let key = keys.key(kid).await?;
+    let signed = &token[..h.len() + 1 + p.len()];
+    if !key.verify(signed.as_bytes(), &signature) {
+        return None;
+    }
+
+    let claims: Value = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(p).ok()?).ok()?;
+    match claims {
+        Value::Object(claims) => Some(claims),
+        _ => None,
+    }
+}
+
 /// `jwt.NumericDate` decodes them ([`crate::numeric_date`]); `None` = Go rejects.
 pub(crate) async fn decoded_claims(
     token: &str,
@@ -320,7 +363,7 @@ pub(crate) async fn signed_claims(
     keys: &impl KeySource,
 ) -> Option<Map<String, Value>> {
     let mut parts = token.split('.');
-    let (h, p, s) = (parts.next()?, parts.next()?, parts.next()?);
+    let (h, _p, _s) = (parts.next()?, parts.next()?, parts.next()?);
     if parts.next().is_some() {
         return None;
     }
@@ -329,25 +372,7 @@ pub(crate) async fn signed_claims(
     if header.get("alg")?.as_str()? != "ES256" {
         return keys.legacy_keys()?.verify_signature(token);
     }
-    let kid = header.get("kid")?.as_str()?;
-    if kid.is_empty() {
-        return None;
-    }
-    let signature = URL_SAFE_NO_PAD.decode(s).ok()?;
-    if signature.len() != crate::es256::SIGNATURE_LEN {
-        return None;
-    }
-    let key = keys.key(kid).await?;
-    let signed = &token[..h.len() + 1 + p.len()];
-    if !key.verify(signed.as_bytes(), &signature) {
-        return None;
-    }
-
-    let claims: Value = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(p).ok()?).ok()?;
-    match claims {
-        Value::Object(claims) => Some(claims),
-        _ => None,
-    }
+    es256_signed_claims(token, keys).await
 }
 
 fn str_claim<'a>(claims: &'a Map<String, Value>, key: &str) -> &'a str {

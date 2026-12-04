@@ -353,7 +353,7 @@ pub async fn seed(
             undo.push(format!("DELETE FROM feature_toggle_registry_state; INSERT INTO feature_toggle_registry_state SELECT * FROM plat1b_save_{tag}_feature_toggle_registry_state; DROP TABLE plat1b_save_{tag}_feature_toggle_registry_state"));
             owner
                 .batch_execute(&format!(
-                    "DELETE FROM feature_toggles WHERE key LIKE 'plat1b.%'; \
+                    "DELETE FROM feature_toggles WHERE key LIKE 'plat1b.%' OR key = 'feature.agent_access'; \
                      INSERT INTO feature_toggles(key,enabled,description) VALUES('{LEGACY}',true,'legacy <row>')"
                 ))
                 .await?;

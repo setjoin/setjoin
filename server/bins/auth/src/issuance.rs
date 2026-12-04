@@ -341,6 +341,65 @@ impl AuthServer {
             _ => Self::failure(500, "session revocation failed", &path),
         }
     }
+
+    pub(super) async fn agent_token_mint(&self, req: Request<Body>) -> Response<Body> {
+        let path = req.uri().path().to_owned();
+        if let Err(r) = self.internal(req.headers()) {
+            return r;
+        }
+        let raw = match Limited::new(req.into_body(), body_cap()).collect().await {
+            Ok(b) => b.to_bytes(),
+            Err(_) => return Self::failure(400, "invalid agent token mint body", &path),
+        };
+        let Ok(v) = serde_json::from_slice::<Value>(&raw) else {
+            return Self::failure(400, "invalid json body", &path);
+        };
+        let Some(user_id) = v.get("user_id").and_then(Value::as_i64) else {
+            return Self::failure(400, "user_id is required", &path);
+        };
+        let str_field = |k: &str| {
+            v.get(k)
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned()
+        };
+        let scopes: Vec<String> = v
+            .get("scopes")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mint_req = setjoin_authz::auth_authority::AgentTokenMintRequest {
+            user_id,
+            email: str_field("email"),
+            grant_id: str_field("grant_id"),
+            client_id: str_field("client_id"),
+            resource: str_field("resource"),
+            scopes,
+            jti: str_field("jti"),
+        };
+        match self.mint_agent_access_token(&mint_req) {
+            Ok(resp) => Self::wire_json(
+                200,
+                serde_json::json!({
+                    "access_token": resp.access_token,
+                    "expires_in": resp.expires_in,
+                })
+                .to_string(),
+            ),
+            Err(setjoin_authz::auth_authority::AuthAuthorityError::Unauthorized(msg)) => {
+                Self::failure(400, &msg, &path)
+            }
+            Err(setjoin_authz::auth_authority::AuthAuthorityError::Unavailable(msg)) => {
+                Self::failure(503, &msg, &path)
+            }
+            Err(err) => Self::failure(500, &err.to_string(), &path),
+        }
+    }
 }
 impl AuthServer {
     /// One live internal-key generation is shared by every gate. Signing keys,

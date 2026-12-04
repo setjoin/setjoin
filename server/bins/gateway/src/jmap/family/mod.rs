@@ -21,7 +21,7 @@ pub(crate) mod seam;
 mod address_book;
 mod calendar;
 mod calendar_delegate;
-mod calendar_event;
+pub(crate) mod calendar_event;
 mod contact_card;
 mod continuity;
 mod mail_draft;

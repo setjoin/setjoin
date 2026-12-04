@@ -14,6 +14,8 @@ tags:
   - name: Auth
   - name: Drive
   - name: Sharing
+  - name: Agent
+  - name: AdminAgent
 paths:
   /_gateway/healthz:
     get:
@@ -384,6 +386,671 @@ paths:
           application/json:
             schema:
               $ref: '#/components/schemas/Admin.AccessReviewItemDecideRequest'
+  /api/admin/agent/audit:
+    get:
+      operationId: AdminAgentOperations_queryAdminAgentAudit
+      summary: Query org-wide agent_audit_log entries within admin reach and audit_policy retention posture
+      parameters:
+        - name: userId
+          in: query
+          required: false
+          schema:
+            type: integer
+            format: int64
+          explode: false
+        - name: grantId
+          in: query
+          required: false
+          schema:
+            type: string
+          explode: false
+        - name: clientId
+          in: query
+          required: false
+          schema:
+            type: string
+          explode: false
+        - name: tool
+          in: query
+          required: false
+          schema:
+            type: string
+          explode: false
+        - name: outcome
+          in: query
+          required: false
+          schema:
+            type: string
+          explode: false
+        - name: from
+          in: query
+          required: false
+          schema:
+            type: string
+          explode: false
+        - name: to
+          in: query
+          required: false
+          schema:
+            type: string
+          explode: false
+        - name: q
+          in: query
+          required: false
+          schema:
+            type: string
+          explode: false
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            format: int32
+          explode: false
+        - name: offset
+          in: query
+          required: false
+          schema:
+            type: integer
+            format: int32
+          explode: false
+      responses:
+        '200':
+          description: The request has succeeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Agent.AdminAgentAuditResponse'
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - AdminAgent
+  /api/admin/agent/audit/export:
+    get:
+      operationId: AdminAgentOperations_exportAdminAgentAudit
+      summary: Export org-wide agent_audit_log records as JSON or CSV within admin reach and audit_policy posture
+      parameters:
+        - name: userId
+          in: query
+          required: false
+          schema:
+            type: integer
+            format: int64
+          explode: false
+        - name: grantId
+          in: query
+          required: false
+          schema:
+            type: string
+          explode: false
+        - name: clientId
+          in: query
+          required: false
+          schema:
+            type: string
+          explode: false
+        - name: tool
+          in: query
+          required: false
+          schema:
+            type: string
+          explode: false
+        - name: outcome
+          in: query
+          required: false
+          schema:
+            type: string
+          explode: false
+        - name: from
+          in: query
+          required: false
+          schema:
+            type: string
+          explode: false
+        - name: to
+          in: query
+          required: false
+          schema:
+            type: string
+          explode: false
+        - name: q
+          in: query
+          required: false
+          schema:
+            type: string
+          explode: false
+        - name: format
+          in: query
+          required: false
+          schema:
+            type: string
+          explode: false
+        - name: reason
+          in: query
+          required: false
+          schema:
+            type: string
+          explode: false
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            format: int32
+          explode: false
+        - name: offset
+          in: query
+          required: false
+          schema:
+            type: integer
+            format: int32
+          explode: false
+      responses:
+        '200':
+          description: The request has succeeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Agent.AdminAgentAuditResponse'
+            text/csv:
+              schema:
+                type: string
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - AdminAgent
+  /api/admin/agent/clients:
+    post:
+      operationId: AdminAgentOperations_upsertAdminAgentOAuthClient
+      summary: Add or update an admin-allowlisted OAuth 2.1 client for Agent Access
+      parameters: []
+      responses:
+        '200':
+          description: The request has succeeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Agent.AdminAgentOAuthClientResponse'
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - AdminAgent
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Agent.AdminAgentOAuthClientUpsertRequest'
+  /api/admin/agent/clients/revoke:
+    post:
+      operationId: AdminAgentOperations_revokeAdminAgentOAuthClient
+      summary: Revoke an OAuth 2.1 client and optionally revoke all active grants bound to it
+      parameters: []
+      responses:
+        '200':
+          description: The request has succeeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Agent.AdminAgentOAuthClientRevokeResponse'
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '404':
+          description: The server cannot find the requested resource.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - AdminAgent
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Agent.AdminAgentOAuthClientRevokeRequest'
+  /api/admin/agent/feature:
+    put:
+      operationId: AdminAgentOperations_setAdminAgentFeature
+      summary: Toggle feature.agent_access organization-wide; turning OFF immediately cancels open PendingAgentActions
+      parameters: []
+      responses:
+        '200':
+          description: The request has succeeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Agent.AdminAgentFeatureSetResponse'
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - AdminAgent
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Agent.AdminAgentFeatureSetRequest'
+  /api/admin/agent/grants:
+    get:
+      operationId: AdminAgentOperations_listAdminAgentGrants
+      summary: List user AgentGrants within the caller's admin reach
+      parameters:
+        - name: q
+          in: query
+          required: false
+          schema:
+            type: string
+          explode: false
+        - name: status
+          in: query
+          required: false
+          schema:
+            type: string
+          explode: false
+        - name: userId
+          in: query
+          required: false
+          schema:
+            type: integer
+            format: int64
+          explode: false
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            format: int32
+          explode: false
+        - name: offset
+          in: query
+          required: false
+          schema:
+            type: integer
+            format: int32
+          explode: false
+      responses:
+        '200':
+          description: The request has succeeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Agent.AdminAgentGrantsResponse'
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - AdminAgent
+  /api/admin/agent/grants/{grantId}/revoke:
+    post:
+      operationId: AdminAgentOperations_revokeAdminAgentGrant
+      summary: Emergency-revoke any user's AgentGrant within admin reach (fails closed immediately and cancels open PendingAgentActions)
+      parameters:
+        - name: grantId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: The request has succeeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Agent.AdminAgentGrantRevokeResponse'
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '404':
+          description: The server cannot find the requested resource.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - AdminAgent
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Agent.AdminAgentGrantRevokeRequest'
+  /api/admin/agent/overview:
+    get:
+      operationId: AdminAgentOperations_getAdminAgentOverview
+      summary: Inspect org-wide Agent Access configuration, OAuth client allowlist, and audit retention posture (Http Admin only)
+      parameters: []
+      responses:
+        '200':
+          description: The request has succeeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Agent.AdminAgentOverviewResponse'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - AdminAgent
+  /api/admin/agent/policy:
+    put:
+      operationId: AdminAgentOperations_setAdminAgentPolicy
+      summary: Update org-wide Agent Access max scopes, CIMD policy, TTL caps, and audit retention; tightening cancels disallowed PendingAgentActions
+      parameters: []
+      responses:
+        '200':
+          description: The request has succeeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Agent.AdminAgentPolicySetResponse'
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - AdminAgent
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Agent.AdminAgentPolicySetRequest'
   /api/admin/dengbao/sod-mode:
     get:
       operationId: AdminRolesApi_getSodMode
@@ -6896,6 +7563,2043 @@ paths:
                 $ref: '#/components/schemas/Common.ProblemDetails'
       tags:
         - Offline
+  /api/v1/agent/actions:
+    get:
+      operationId: AgentOperations_listAgentActions
+      summary: List PendingAgentActions owned by the authenticated user (ProtocolSurface::Http ONLY)
+      parameters:
+        - name: status
+          in: query
+          required: false
+          schema:
+            type: string
+          explode: false
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            format: int32
+          explode: false
+      responses:
+        '200':
+          description: The request has succeeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Agent.AgentPendingActionsListResponse'
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - Agent
+  /api/v1/agent/actions/{actionId}:
+    get:
+      operationId: AgentOperations_getAgentActionStatus
+      summary: Poll status of an owned PendingAgentAction (ProtocolSurface::Agent)
+      parameters:
+        - name: actionId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: The request has succeeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Agent.AgentPendingActionResponse'
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '404':
+          description: The server cannot find the requested resource.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - Agent
+  /api/v1/agent/audit:
+    get:
+      operationId: AgentOperations_listAgentAudit
+      summary: List metadata-only agent audit events for the authenticated user
+      parameters:
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            format: int32
+          explode: false
+      responses:
+        '200':
+          description: The request has succeeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Agent.AgentAuditListResponse'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - Agent
+  /api/v1/agent/calendar/events:
+    post:
+      operationId: AgentOperations_mutateAgentCalendarEvent
+      summary: Create, update, or stage a calendar mutation (200 for local calendar:write_local, 202 confirmation_required for calendar:act, ProtocolSurface::Agent)
+      parameters: []
+      responses:
+        '200':
+          description: The request has succeeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Agent.AgentCalendarMutateResponse'
+        '202':
+          description: The request has been accepted for processing, but processing has not yet completed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Agent.AgentConfirmationRequiredPayload'
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '404':
+          description: The server cannot find the requested resource.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '409':
+          description: The request conflicts with the current state of the server.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - Agent
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Agent.AgentCalendarMutateRequest'
+  /api/v1/agent/calendar/events/{eventId}:
+    get:
+      operationId: AgentOperations_getAgentCalendarEvent
+      summary: Get a calendar event with ACL redaction and untrusted-content framing (ProtocolSurface::Agent)
+      parameters:
+        - name: eventId
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: ownerEmail
+          in: query
+          required: false
+          schema:
+            type: string
+          explode: false
+        - name: mailboxId
+          in: query
+          required: false
+          schema:
+            type: integer
+            format: int64
+          explode: false
+      responses:
+        '200':
+          description: The request has succeeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Agent.AgentCalendarEventResponse'
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '404':
+          description: The server cannot find the requested resource.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - Agent
+  /api/v1/agent/calendar/freebusy:
+    post:
+      operationId: AgentOperations_queryAgentCalendarFreeBusy
+      summary: Query free/busy intervals honoring calendar_effective_acl (ProtocolSurface::Agent)
+      parameters: []
+      responses:
+        '200':
+          description: The request has succeeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Agent.AgentCalendarFreeBusyResponse'
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - Agent
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Agent.AgentCalendarFreeBusyRequest'
+  /api/v1/agent/calendar/list:
+    get:
+      operationId: AgentOperations_listAgentCalendar
+      summary: List calendars and metadata-first events (max 25 items, ProtocolSurface::Agent)
+      parameters:
+        - name: calendarId
+          in: query
+          required: false
+          schema:
+            type: integer
+            format: int64
+          explode: false
+        - name: ownerEmail
+          in: query
+          required: false
+          schema:
+            type: string
+          explode: false
+        - name: mailboxId
+          in: query
+          required: false
+          schema:
+            type: integer
+            format: int64
+          explode: false
+        - name: after
+          in: query
+          required: false
+          schema:
+            type: string
+          explode: false
+        - name: before
+          in: query
+          required: false
+          schema:
+            type: string
+          explode: false
+        - name: query
+          in: query
+          required: false
+          schema:
+            type: string
+          explode: false
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            format: int32
+          explode: false
+        - name: offset
+          in: query
+          required: false
+          schema:
+            type: integer
+            format: int32
+          explode: false
+      responses:
+        '200':
+          description: The request has succeeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Agent.AgentCalendarListResponse'
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '404':
+          description: The server cannot find the requested resource.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - Agent
+  /api/v1/agent/chat/channels:
+    get:
+      operationId: AgentOperations_listAgentChatChannels
+      summary: List joined Chat channels metadata-first (max 25 items, federated provenance flags, ProtocolSurface::Agent)
+      parameters:
+        - name: query
+          in: query
+          required: false
+          schema:
+            type: string
+          explode: false
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            format: int32
+          explode: false
+        - name: offset
+          in: query
+          required: false
+          schema:
+            type: integer
+            format: int32
+          explode: false
+      responses:
+        '200':
+          description: The request has succeeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Agent.AgentChatChannelListResponse'
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - Agent
+  /api/v1/agent/chat/channels/{channelId}/messages:
+    get:
+      operationId: AgentOperations_readAgentChatMessages
+      summary: Read framed Chat channel messages with [EXTERNAL FEDERATED] provenance markers (max 25 items, ProtocolSurface::Agent)
+      parameters:
+        - name: channelId
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: beforeSeq
+          in: query
+          required: false
+          schema:
+            type: integer
+            format: int64
+          explode: false
+        - name: aroundSeq
+          in: query
+          required: false
+          schema:
+            type: integer
+            format: int64
+          explode: false
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            format: int32
+          explode: false
+      responses:
+        '200':
+          description: The request has succeeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Agent.AgentChatMessagesResponse'
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '404':
+          description: The server cannot find the requested resource.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - Agent
+  /api/v1/agent/chat/messages:
+    post:
+      operationId: AgentOperations_stageAgentChatMessage
+      summary: Stage posting, editing, or deleting a Chat message (including Federated DM/room) for human confirmation (requires chat:act, ProtocolSurface::Agent)
+      parameters: []
+      responses:
+        '202':
+          description: The request has been accepted for processing, but processing has not yet completed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Agent.AgentConfirmationRequiredPayload'
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '404':
+          description: The server cannot find the requested resource.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '409':
+          description: The request conflicts with the current state of the server.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - Agent
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Agent.AgentChatPostMessageRequest'
+  /api/v1/agent/confirm/{actionId}:
+    get:
+      operationId: AgentOperations_previewAgentConfirmAction
+      summary: Preview a PendingAgentAction for human out-of-band confirmation (ProtocolSurface::Http ONLY)
+      parameters:
+        - name: actionId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: The request has succeeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Agent.AgentPendingActionResponse'
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '404':
+          description: The server cannot find the requested resource.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - Agent
+    post:
+      operationId: AgentOperations_decideAgentConfirmAction
+      summary: Approve or reject a PendingAgentAction for human out-of-band confirmation (ProtocolSurface::Http ONLY)
+      parameters:
+        - name: actionId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: The request has succeeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Agent.AgentConfirmDecisionResponse'
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '404':
+          description: The server cannot find the requested resource.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '409':
+          description: The request conflicts with the current state of the server.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - Agent
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Agent.AgentConfirmDecisionRequest'
+  /api/v1/agent/drive/delete:
+    post:
+      operationId: AgentOperations_stageAgentDriveDelete
+      summary: Stage moving a node to Trash or permanently destroying an already-trashed node in a regular unbound Drive space for human confirmation (requires drive:act, excludes secure/gxp/chat-bound/meeting-bound, ProtocolSurface::Agent)
+      parameters: []
+      responses:
+        '202':
+          description: The request has been accepted for processing, but processing has not yet completed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Agent.AgentConfirmationRequiredPayload'
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '404':
+          description: The server cannot find the requested resource.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '409':
+          description: The request conflicts with the current state of the server.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - Agent
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Agent.AgentDriveDeleteRequest'
+  /api/v1/agent/drive/drafts:
+    post:
+      operationId: AgentOperations_writeAgentDriveDraft
+      summary: Create or update a plain-text draft file in a regular Drive space (requires drive:write_local; excludes secure/gxp/chat-bound/meeting-bound spaces, ProtocolSurface::Agent)
+      parameters: []
+      responses:
+        '200':
+          description: The request has succeeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Agent.AgentDriveWriteDraftResponse'
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '404':
+          description: The server cannot find the requested resource.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - Agent
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Agent.AgentDriveWriteDraftRequest'
+  /api/v1/agent/drive/files/{nodeId}/text:
+    get:
+      operationId: AgentOperations_readAgentDriveText
+      summary: Stream and frame plain-text Drive file content (text MIME allowlist, 64 KiB cap, excludes secure/gxp/chat-bound/meeting-bound, ProtocolSurface::Agent)
+      parameters:
+        - name: nodeId
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: versionId
+          in: query
+          required: false
+          schema:
+            type: integer
+            format: int64
+          explode: false
+      responses:
+        '200':
+          description: The request has succeeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Agent.AgentDriveReadTextResponse'
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '404':
+          description: The server cannot find the requested resource.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - Agent
+  /api/v1/agent/drive/search:
+    post:
+      operationId: AgentOperations_searchAgentDrive
+      summary: Search regular unbound Drive nodes metadata-first (max 25 items; excludes secure/gxp/chat-bound/meeting-bound, ProtocolSurface::Agent)
+      parameters: []
+      responses:
+        '200':
+          description: The request has succeeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Agent.AgentDriveSearchResponse'
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '404':
+          description: The server cannot find the requested resource.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - Agent
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Agent.AgentDriveSearchRequest'
+  /api/v1/agent/drive/share:
+    post:
+      operationId: AgentOperations_stageAgentDriveShare
+      summary: Stage granting or updating Drive space or folder membership in a regular unbound space for human confirmation (requires drive:act, excludes secure/gxp/chat-bound/meeting-bound, ProtocolSurface::Agent)
+      parameters: []
+      responses:
+        '202':
+          description: The request has been accepted for processing, but processing has not yet completed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Agent.AgentConfirmationRequiredPayload'
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '404':
+          description: The server cannot find the requested resource.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '409':
+          description: The request conflicts with the current state of the server.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - Agent
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Agent.AgentDriveShareRequest'
+  /api/v1/agent/grants:
+    get:
+      operationId: AgentOperations_listAgentGrants
+      summary: List AgentGrants owned by the authenticated user
+      parameters: []
+      responses:
+        '200':
+          description: The request has succeeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Agent.AgentGrantsListResponse'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - Agent
+    post:
+      operationId: AgentOperations_createAgentGrant
+      summary: Mint a new personal AgentGrant (step-up gated, read-only default)
+      parameters:
+        - name: X-Reauth-Token
+          in: header
+          required: false
+          schema:
+            type: string
+      responses:
+        '201':
+          description: The request has succeeded and a new resource has been created as a result.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Agent.CreateAgentGrantResponse'
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - Agent
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Agent.CreateAgentGrantRequest'
+  /api/v1/agent/grants/{grantId}:
+    patch:
+      operationId: AgentOperations_updateAgentGrant
+      summary: Update or widen an owned AgentGrant (widening requires step-up)
+      parameters:
+        - name: grantId
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: X-Reauth-Token
+          in: header
+          required: false
+          schema:
+            type: string
+      responses:
+        '200':
+          description: The request has succeeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Agent.AgentGrantSummary'
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '404':
+          description: The server cannot find the requested resource.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - Agent
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Agent.UpdateAgentGrantRequest'
+    delete:
+      operationId: AgentOperations_revokeAgentGrant
+      summary: Revoke an owned AgentGrant immediately
+      parameters:
+        - name: grantId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: The request has succeeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Agent.RevokeAgentGrantResponse'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '404':
+          description: The server cannot find the requested resource.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - Agent
+  /api/v1/agent/mail/drafts:
+    post:
+      operationId: AgentOperations_upsertAgentMailDraft
+      summary: Create or update a local mail draft (requires mail:write_local; honors allowDelegatedMailboxes, ProtocolSurface::Agent)
+      parameters: []
+      responses:
+        '200':
+          description: The request has succeeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Agent.AgentMailUpsertDraftResponse'
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '404':
+          description: The server cannot find the requested resource.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - Agent
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Agent.AgentMailUpsertDraftRequest'
+  /api/v1/agent/mail/organize:
+    post:
+      operationId: AgentOperations_organizeAgentMail
+      summary: Organize messages via read/flag toggles, non-sensitive folders/tags, archive, or snooze (requires mail:write_local; rejects Trash/Spam/Quarantined, ProtocolSurface::Agent)
+      parameters: []
+      responses:
+        '200':
+          description: The request has succeeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Agent.AgentMailOrganizeResponse'
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '404':
+          description: The server cannot find the requested resource.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - Agent
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Agent.AgentMailOrganizeRequest'
+  /api/v1/agent/mail/search:
+    post:
+      operationId: AgentOperations_searchAgentMail
+      summary: Search mail metadata (Spam/Quarantined excluded, max 25 items, ProtocolSurface::Agent)
+      parameters: []
+      responses:
+        '200':
+          description: The request has succeeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Agent.AgentMailSearchResponse'
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - Agent
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Agent.AgentMailSearchRequest'
+  /api/v1/agent/mail/send:
+    post:
+      operationId: AgentOperations_stageAgentMailSend
+      summary: Stage sending an email from a draft or immutable snapshot for human confirmation (requires mail:act, ProtocolSurface::Agent)
+      parameters: []
+      responses:
+        '202':
+          description: The request has been accepted for processing, but processing has not yet completed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Agent.AgentConfirmationRequiredPayload'
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '404':
+          description: The server cannot find the requested resource.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '409':
+          description: The request conflicts with the current state of the server.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - Agent
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Agent.AgentMailSendRequest'
+  /api/v1/agent/mail/threads/{threadId}:
+    get:
+      operationId: AgentOperations_getAgentMailThread
+      summary: Read a mail thread with untrusted-content framing (ProtocolSurface::Agent)
+      parameters:
+        - name: threadId
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: mailboxId
+          in: query
+          required: false
+          schema:
+            type: integer
+            format: int64
+          explode: false
+      responses:
+        '200':
+          description: The request has succeeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Agent.AgentMailThreadResponse'
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '404':
+          description: The server cannot find the requested resource.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - Agent
+  /api/v1/agent/mail/trash:
+    post:
+      operationId: AgentOperations_stageAgentMailTrash
+      summary: Stage moving messages to Trash for human confirmation (requires mail:act, ProtocolSurface::Agent)
+      parameters: []
+      responses:
+        '202':
+          description: The request has been accepted for processing, but processing has not yet completed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Agent.AgentConfirmationRequiredPayload'
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '404':
+          description: The server cannot find the requested resource.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '409':
+          description: The request conflicts with the current state of the server.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - Agent
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Agent.AgentMailTrashRequest'
+  /api/v1/agent/me:
+    get:
+      operationId: AgentOperations_getAgentMe
+      summary: Inspect authenticated AgentGrant identity and live intersected scopes (ProtocolSurface::Agent)
+      parameters: []
+      responses:
+        '200':
+          description: The request has succeeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Agent.AgentMeResponse'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - Agent
+  /api/v1/agent/oauth/authorize:
+    get:
+      operationId: AgentOperations_previewAgentOAuthAuthorize
+      summary: Validate OAuth 2.1 + PKCE + RFC 8707 authorization parameters and preview client consent
+      parameters:
+        - name: client_id
+          in: query
+          required: true
+          schema:
+            type: string
+          explode: false
+        - name: redirect_uri
+          in: query
+          required: true
+          schema:
+            type: string
+          explode: false
+        - name: response_type
+          in: query
+          required: true
+          schema:
+            type: string
+          explode: false
+        - name: resource
+          in: query
+          required: true
+          schema:
+            type: string
+          explode: false
+        - name: code_challenge
+          in: query
+          required: true
+          schema:
+            type: string
+          explode: false
+        - name: code_challenge_method
+          in: query
+          required: true
+          schema:
+            type: string
+          explode: false
+        - name: scope
+          in: query
+          required: false
+          schema:
+            type: string
+          explode: false
+        - name: state
+          in: query
+          required: false
+          schema:
+            type: string
+          explode: false
+      responses:
+        '200':
+          description: The request has succeeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Agent.AgentOAuthAuthorizePreviewResponse'
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Agent.AgentOAuthErrorResponse'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Agent.AgentOAuthErrorResponse'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - Agent
+    post:
+      operationId: AgentOperations_approveAgentOAuthAuthorize
+      summary: Approve an OAuth 2.1 + PKCE S256 + RFC 8707 authorization request for an authenticated member
+      parameters: []
+      responses:
+        '200':
+          description: The request has succeeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Agent.AgentOAuthAuthorizeIssuedResponse'
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Agent.AgentOAuthErrorResponse'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Agent.AgentOAuthErrorResponse'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - Agent
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Agent.AgentOAuthAuthorizeRequest'
+  /api/v1/agent/oauth/register:
+    post:
+      operationId: AgentOperations_rejectAgentOAuthRegister
+      summary: Reject open Dynamic Client Registration (DCR forbidden; use allowlist or CIMD)
+      parameters: []
+      responses:
+        '403':
+          description: Access is forbidden.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Agent.AgentOAuthErrorResponse'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - Agent
+  /api/v1/agent/oauth/token:
+    post:
+      operationId: AgentOperations_exchangeAgentOAuthToken
+      summary: Exchange an OAuth 2.1 PKCE authorization_code or rotate a grant-bound refresh_token
+      parameters: []
+      responses:
+        '200':
+          description: The request has succeeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Agent.AgentOAuthTokenResponse'
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Agent.AgentOAuthErrorResponse'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Agent.AgentOAuthErrorResponse'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Agent.AgentOAuthErrorResponse'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - Agent
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Agent.AgentOAuthTokenRequest'
   /auth/admin/users/{id}/impersonate:
     post:
       operationId: AuthApi_impersonateUser
@@ -9140,6 +11844,2143 @@ components:
           type: string
         detail:
           type: string
+    Agent.AdminAgentAuditEntry:
+      type: object
+      required:
+        - id
+        - occurredAt
+        - userId
+        - userEmail
+        - agentGrantId
+        - clientId
+        - surface
+        - toolOrAction
+        - targetType
+        - targetIds
+        - outcome
+        - confirmationId
+        - metadata
+      properties:
+        id:
+          type: integer
+          format: int64
+        occurredAt:
+          type: string
+        userId:
+          anyOf:
+            - type: integer
+              format: int64
+            - type: 'null'
+        userEmail:
+          type: string
+        agentGrantId:
+          anyOf:
+            - type: string
+            - type: 'null'
+        clientId:
+          type: string
+        surface:
+          type: string
+        toolOrAction:
+          type: string
+        targetType:
+          anyOf:
+            - type: string
+            - type: 'null'
+        targetIds:
+          type: array
+          items:
+            type: string
+        outcome:
+          type: string
+        confirmationId:
+          anyOf:
+            - type: string
+            - type: 'null'
+        metadata:
+          type: object
+          additionalProperties: {}
+      description: Metadata-only org-wide agent audit entry within admin reach.
+    Agent.AdminAgentAuditPolicy:
+      type: object
+      required:
+        - level
+        - reasonRequiredAreas
+        - agentAuditRetentionDays
+      properties:
+        level:
+          type: string
+        reasonRequiredAreas:
+          type: array
+          items:
+            type: string
+        agentAuditRetentionDays:
+          type: integer
+          format: int32
+      description: Audit policy posture governing agent audit export reason prompts and retention.
+    Agent.AdminAgentAuditResponse:
+      type: object
+      required:
+        - entries
+        - total
+        - hasMore
+        - auditPolicy
+      properties:
+        entries:
+          type: array
+          items:
+            $ref: '#/components/schemas/Agent.AdminAgentAuditEntry'
+        total:
+          type: integer
+          format: int64
+        hasMore:
+          type: boolean
+        auditPolicy:
+          $ref: '#/components/schemas/Agent.AdminAgentAuditPolicy'
+      description: Paginated org-wide agent audit query response.
+    Agent.AdminAgentFeatureSetRequest:
+      type: object
+      required:
+        - enabled
+      properties:
+        enabled:
+          type: boolean
+        reason:
+          type: string
+      description: Request to enable or disable feature.agent_access organization-wide.
+    Agent.AdminAgentFeatureSetResponse:
+      type: object
+      required:
+        - featureEnabled
+        - cancelledPendingActions
+      properties:
+        featureEnabled:
+          type: boolean
+        cancelledPendingActions:
+          type: integer
+          format: int32
+      description: Result of toggling feature.agent_access organization-wide.
+    Agent.AdminAgentGrantItem:
+      type: object
+      required:
+        - id
+        - userId
+        - userEmail
+        - userDisplayName
+        - name
+        - clientId
+        - tokenKind
+        - tokenPrefix
+        - scopes
+        - allowDelegatedMailboxes
+        - pendingActionCount
+        - createdAt
+        - lastUsedAt
+        - expiresAt
+        - revokedAt
+        - revokedReason
+      properties:
+        id:
+          type: string
+        userId:
+          type: integer
+          format: int64
+        userEmail:
+          type: string
+        userDisplayName:
+          type: string
+        name:
+          type: string
+        clientId:
+          type: string
+        tokenKind:
+          type: string
+        tokenPrefix:
+          anyOf:
+            - type: string
+            - type: 'null'
+        scopes:
+          type: array
+          items:
+            type: string
+        allowDelegatedMailboxes:
+          type: boolean
+        pendingActionCount:
+          type: integer
+          format: int32
+        createdAt:
+          type: string
+        lastUsedAt:
+          type: string
+        expiresAt:
+          type: string
+        revokedAt:
+          anyOf:
+            - type: string
+            - type: 'null'
+        revokedReason:
+          anyOf:
+            - type: string
+            - type: 'null'
+      description: Admin inspection projection of a user AgentGrant within admin reach.
+    Agent.AdminAgentGrantRevokeRequest:
+      type: object
+      properties:
+        reason:
+          type: string
+      description: Optional justification for admin emergency revocation of a user AgentGrant.
+    Agent.AdminAgentGrantRevokeResponse:
+      type: object
+      required:
+        - revoked
+        - grantId
+        - userId
+        - cancelledPendingActions
+      properties:
+        revoked:
+          type: boolean
+        grantId:
+          type: string
+        userId:
+          type: integer
+          format: int64
+        cancelledPendingActions:
+          type: integer
+          format: int32
+      description: Result of admin emergency revocation of a user AgentGrant.
+    Agent.AdminAgentGrantsResponse:
+      type: object
+      required:
+        - grants
+        - total
+        - hasMore
+      properties:
+        grants:
+          type: array
+          items:
+            $ref: '#/components/schemas/Agent.AdminAgentGrantItem'
+        total:
+          type: integer
+          format: int64
+        hasMore:
+          type: boolean
+      description: Paginated list of user AgentGrants within admin reach.
+    Agent.AdminAgentOAuthClient:
+      type: object
+      required:
+        - clientId
+        - clientName
+        - sourceKind
+        - redirectUris
+        - allowedScopes
+        - fetchedAt
+        - expiresAt
+        - revokedAt
+        - createdAt
+        - updatedAt
+      properties:
+        clientId:
+          type: string
+        clientName:
+          type: string
+        sourceKind:
+          type: string
+        redirectUris:
+          type: array
+          items:
+            type: string
+        allowedScopes:
+          type: array
+          items:
+            type: string
+        fetchedAt:
+          anyOf:
+            - type: string
+            - type: 'null'
+        expiresAt:
+          anyOf:
+            - type: string
+            - type: 'null'
+        revokedAt:
+          anyOf:
+            - type: string
+            - type: 'null'
+        createdAt:
+          type: string
+        updatedAt:
+          type: string
+      description: OAuth 2.1 client entry (admin allowlist or cached CIMD metadata).
+    Agent.AdminAgentOAuthClientResponse:
+      type: object
+      required:
+        - client
+      properties:
+        client:
+          $ref: '#/components/schemas/Agent.AdminAgentOAuthClient'
+      description: Response containing the updated admin-allowlisted OAuth client.
+    Agent.AdminAgentOAuthClientRevokeRequest:
+      type: object
+      required:
+        - clientId
+      properties:
+        clientId:
+          type: string
+        revokeActiveGrants:
+          type: boolean
+        reason:
+          type: string
+      description: Request to revoke an OAuth 2.1 client and optionally cascade-revoke its active grants.
+    Agent.AdminAgentOAuthClientRevokeResponse:
+      type: object
+      required:
+        - clientId
+        - revokedGrants
+        - cancelledPendingActions
+      properties:
+        clientId:
+          type: string
+        revokedGrants:
+          type: integer
+          format: int32
+        cancelledPendingActions:
+          type: integer
+          format: int32
+      description: Response summarizing revoked grants and cancelled pending actions for an OAuth client.
+    Agent.AdminAgentOAuthClientUpsertRequest:
+      type: object
+      required:
+        - clientId
+        - clientName
+        - redirectUris
+      properties:
+        clientId:
+          type: string
+        clientName:
+          type: string
+        redirectUris:
+          type: array
+          items:
+            type: string
+        allowedScopes:
+          type: array
+          items:
+            type: string
+        reason:
+          type: string
+      description: Request to add or update an admin-allowlisted OAuth 2.1 client.
+    Agent.AdminAgentOrgPolicy:
+      type: object
+      required:
+        - maxScopes
+        - allowedClientIds
+        - cimdEnabled
+        - cimdAllowedDomains
+        - grantDefaultTtlSeconds
+        - grantMaxTtlSeconds
+        - grantIdleTtlSeconds
+        - pendingActionDefaultTtlSeconds
+        - pendingActionMaxTtlSeconds
+        - auditRetentionDays
+        - updatedAt
+        - updatedBy
+      properties:
+        maxScopes:
+          type: array
+          items:
+            type: string
+        allowedClientIds:
+          type: array
+          items:
+            type: string
+        cimdEnabled:
+          type: boolean
+        cimdAllowedDomains:
+          type: array
+          items:
+            type: string
+        grantDefaultTtlSeconds:
+          type: integer
+          format: int32
+        grantMaxTtlSeconds:
+          type: integer
+          format: int32
+        grantIdleTtlSeconds:
+          type: integer
+          format: int32
+        pendingActionDefaultTtlSeconds:
+          type: integer
+          format: int32
+        pendingActionMaxTtlSeconds:
+          type: integer
+          format: int32
+        auditRetentionDays:
+          type: integer
+          format: int32
+        updatedAt:
+          type: string
+        updatedBy:
+          anyOf:
+            - type: integer
+              format: int64
+            - type: 'null'
+      description: Org-wide Agent Access governance policy including CIMD, TTL caps, and audit retention (#727).
+    Agent.AdminAgentOverviewResponse:
+      type: object
+      required:
+        - featureEnabled
+        - policy
+        - clients
+        - auditPolicy
+      properties:
+        featureEnabled:
+          type: boolean
+        policy:
+          $ref: '#/components/schemas/Agent.AdminAgentOrgPolicy'
+        clients:
+          type: array
+          items:
+            $ref: '#/components/schemas/Agent.AdminAgentOAuthClient'
+        auditPolicy:
+          $ref: '#/components/schemas/Agent.AdminAgentAuditPolicy'
+      description: Overview of organization Agent Access configuration, OAuth clients, and audit posture.
+    Agent.AdminAgentPolicySetRequest:
+      type: object
+      required:
+        - maxScopes
+      properties:
+        maxScopes:
+          type: array
+          items:
+            type: string
+        allowedClientIds:
+          type: array
+          items:
+            type: string
+        cimdEnabled:
+          type: boolean
+        cimdAllowedDomains:
+          type: array
+          items:
+            type: string
+        grantDefaultTtlSeconds:
+          type: integer
+          format: int32
+        grantMaxTtlSeconds:
+          type: integer
+          format: int32
+        grantIdleTtlSeconds:
+          type: integer
+          format: int32
+        pendingActionDefaultTtlSeconds:
+          type: integer
+          format: int32
+        pendingActionMaxTtlSeconds:
+          type: integer
+          format: int32
+        auditRetentionDays:
+          type: integer
+          format: int32
+        reason:
+          type: string
+      description: Request to update org-wide Agent Access scopes, CIMD policy, TTL caps, and retention.
+    Agent.AdminAgentPolicySetResponse:
+      type: object
+      required:
+        - policy
+        - cancelledPendingActions
+      properties:
+        policy:
+          $ref: '#/components/schemas/Agent.AdminAgentOrgPolicy'
+        cancelledPendingActions:
+          type: integer
+          format: int32
+      description: Result of updating org-wide Agent Access policy.
+    Agent.AgentAuditEntry:
+      type: object
+      required:
+        - id
+        - occurredAt
+        - agentGrantId
+        - clientId
+        - surface
+        - toolOrAction
+        - targetType
+        - targetIds
+        - outcome
+        - confirmationId
+      properties:
+        id:
+          type: integer
+          format: int64
+        occurredAt:
+          type: string
+        agentGrantId:
+          anyOf:
+            - type: string
+            - type: 'null'
+        clientId:
+          type: string
+        surface:
+          type: string
+        toolOrAction:
+          type: string
+        targetType:
+          anyOf:
+            - type: string
+            - type: 'null'
+        targetIds:
+          type: array
+          items:
+            type: string
+        outcome:
+          type: string
+        confirmationId:
+          anyOf:
+            - type: string
+            - type: 'null'
+      description: Metadata-only Agent Access audit entry (zero message/file body content).
+    Agent.AgentAuditListResponse:
+      type: object
+      required:
+        - entries
+      properties:
+        entries:
+          type: array
+          items:
+            $ref: '#/components/schemas/Agent.AgentAuditEntry'
+      description: List of recent metadata-only agent audit entries for the authenticated user.
+    Agent.AgentCalendarAttendee:
+      type: object
+      required:
+        - name
+        - email
+        - role
+        - participationStatus
+      properties:
+        name:
+          anyOf:
+            - type: string
+            - type: 'null'
+        email:
+          type: string
+        role:
+          anyOf:
+            - type: string
+            - type: 'null'
+        participationStatus:
+          anyOf:
+            - type: string
+            - type: 'null'
+    Agent.AgentCalendarAttendeeInput:
+      type: object
+      required:
+        - email
+      properties:
+        name:
+          type: string
+        email:
+          type: string
+        role:
+          type: string
+    Agent.AgentCalendarBusyInterval:
+      type: object
+      required:
+        - start
+        - end
+        - status
+      properties:
+        start:
+          type: string
+        end:
+          type: string
+        status:
+          type: string
+    Agent.AgentCalendarEventResponse:
+      type: object
+      required:
+        - id
+        - calendarId
+        - uid
+        - title
+        - location
+        - start
+        - end
+        - allDay
+        - timezone
+        - status
+        - freeBusyStatus
+        - privacy
+        - recurrenceRule
+        - isMeeting
+        - meetingUrl
+        - isReadOnly
+        - redacted
+        - organizer
+        - attendees
+        - body
+      properties:
+        id:
+          type: string
+        calendarId:
+          type: string
+        uid:
+          anyOf:
+            - type: string
+            - type: 'null'
+        title:
+          type: string
+        location:
+          anyOf:
+            - type: string
+            - type: 'null'
+        start:
+          anyOf:
+            - type: string
+            - type: 'null'
+        end:
+          anyOf:
+            - type: string
+            - type: 'null'
+        allDay:
+          type: boolean
+        timezone:
+          anyOf:
+            - type: string
+            - type: 'null'
+        status:
+          type: string
+        freeBusyStatus:
+          type: string
+        privacy:
+          type: string
+        recurrenceRule:
+          anyOf:
+            - type: string
+            - type: 'null'
+        isMeeting:
+          type: boolean
+        meetingUrl:
+          anyOf:
+            - type: string
+            - type: 'null'
+        isReadOnly:
+          type: boolean
+        redacted:
+          type: boolean
+        organizer:
+          anyOf:
+            - $ref: '#/components/schemas/Agent.AgentMailAddress'
+            - type: 'null'
+        attendees:
+          type: array
+          items:
+            $ref: '#/components/schemas/Agent.AgentCalendarAttendee'
+        body:
+          anyOf:
+            - $ref: '#/components/schemas/Agent.AgentUntrustedContent'
+            - type: 'null'
+    Agent.AgentCalendarEventSummary:
+      type: object
+      required:
+        - id
+        - calendarId
+        - uid
+        - title
+        - start
+        - end
+        - allDay
+        - timezone
+        - status
+        - freeBusyStatus
+        - privacy
+        - isMeeting
+        - isReadOnly
+        - redacted
+      properties:
+        id:
+          type: string
+        calendarId:
+          type: string
+        uid:
+          anyOf:
+            - type: string
+            - type: 'null'
+        title:
+          type: string
+        start:
+          anyOf:
+            - type: string
+            - type: 'null'
+        end:
+          anyOf:
+            - type: string
+            - type: 'null'
+        allDay:
+          type: boolean
+        timezone:
+          anyOf:
+            - type: string
+            - type: 'null'
+        status:
+          type: string
+        freeBusyStatus:
+          type: string
+        privacy:
+          type: string
+        isMeeting:
+          type: boolean
+        isReadOnly:
+          type: boolean
+        redacted:
+          type: boolean
+    Agent.AgentCalendarFreeBusyEntry:
+      type: object
+      required:
+        - targetType
+        - targetId
+        - email
+        - intervals
+      properties:
+        targetType:
+          type: string
+        targetId:
+          type: string
+        email:
+          anyOf:
+            - type: string
+            - type: 'null'
+        intervals:
+          type: array
+          items:
+            $ref: '#/components/schemas/Agent.AgentCalendarBusyInterval'
+    Agent.AgentCalendarFreeBusyRequest:
+      type: object
+      required:
+        - start
+        - end
+      properties:
+        start:
+          type: string
+        end:
+          type: string
+        emails:
+          type: array
+          items:
+            type: string
+        calendarIds:
+          type: array
+          items:
+            type: integer
+            format: int64
+        mailboxId:
+          type: integer
+          format: int64
+    Agent.AgentCalendarFreeBusyResponse:
+      type: object
+      required:
+        - start
+        - end
+        - entries
+        - truncated
+      properties:
+        start:
+          type: string
+        end:
+          type: string
+        entries:
+          type: array
+          items:
+            $ref: '#/components/schemas/Agent.AgentCalendarFreeBusyEntry'
+        truncated:
+          type: boolean
+    Agent.AgentCalendarListResponse:
+      type: object
+      required:
+        - calendars
+        - events
+        - hasMore
+        - truncated
+      properties:
+        calendars:
+          type: array
+          items:
+            $ref: '#/components/schemas/Agent.AgentCalendarSummary'
+        events:
+          type: array
+          items:
+            $ref: '#/components/schemas/Agent.AgentCalendarEventSummary'
+        hasMore:
+          type: boolean
+        truncated:
+          type: boolean
+    Agent.AgentCalendarMutateRequest:
+      type: object
+      required:
+        - action
+      properties:
+        action:
+          type: string
+        eventId:
+          type: string
+        calendarId:
+          type: string
+        mailboxId:
+          type: integer
+          format: int64
+        delegatedFrom:
+          type: string
+        title:
+          type: string
+        description:
+          type: string
+        location:
+          type: string
+        start:
+          type: string
+        end:
+          type: string
+        allDay:
+          type: boolean
+        timezone:
+          type: string
+        status:
+          type: string
+        freeBusyStatus:
+          type: string
+        privacy:
+          type: string
+        recurrenceRule:
+          type: string
+        attendees:
+          type: array
+          items:
+            $ref: '#/components/schemas/Agent.AgentCalendarAttendeeInput'
+        ttlSeconds:
+          type: integer
+          format: int32
+      description: Create, update, or stage a calendar mutation (calendar:write_local for own non-attendee edits; calendar:act stages attendee/shared/delete/cancel mutations for human confirmation).
+    Agent.AgentCalendarMutateResponse:
+      type: object
+      required:
+        - action
+        - eventId
+        - calendarId
+        - state
+      properties:
+        action:
+          type: string
+        eventId:
+          type: string
+        calendarId:
+          type: string
+        state:
+          type: string
+    Agent.AgentCalendarSummary:
+      type: object
+      required:
+        - id
+        - name
+        - description
+        - timezone
+        - isDefault
+        - isShared
+        - isReadOnly
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+        description:
+          anyOf:
+            - type: string
+            - type: 'null'
+        timezone:
+          type: string
+        isDefault:
+          type: boolean
+        isShared:
+          type: boolean
+        isReadOnly:
+          type: boolean
+    Agent.AgentChatAttachmentMeta:
+      type: object
+      required:
+        - id
+        - fileNodeId
+        - filename
+        - contentType
+        - sizeBytes
+      properties:
+        id:
+          type: string
+        fileNodeId:
+          type: string
+        filename:
+          type: string
+        contentType:
+          type: string
+        sizeBytes:
+          type: integer
+          format: int64
+    Agent.AgentChatChannelListResponse:
+      type: object
+      required:
+        - channels
+        - hasMore
+        - truncated
+      properties:
+        channels:
+          type: array
+          items:
+            $ref: '#/components/schemas/Agent.AgentChatChannelSummary'
+        hasMore:
+          type: boolean
+        truncated:
+          type: boolean
+    Agent.AgentChatChannelSummary:
+      type: object
+      required:
+        - id
+        - kind
+        - name
+        - topic
+        - classification
+        - unreadCount
+        - hasMention
+        - hasExternalMembers
+        - federated
+        - federatedKind
+        - federatedPeerDomain
+        - federatedRemoteId
+        - federatedRoomId
+        - isFederatedRoomHub
+        - federatedRoomRemoved
+        - provenance
+      properties:
+        id:
+          type: string
+        kind:
+          type: string
+        name:
+          anyOf:
+            - type: string
+            - type: 'null'
+        topic:
+          anyOf:
+            - type: string
+            - type: 'null'
+        classification:
+          type: string
+        unreadCount:
+          type: integer
+          format: int32
+        hasMention:
+          type: boolean
+        hasExternalMembers:
+          type: boolean
+        federated:
+          type: boolean
+        federatedKind:
+          anyOf:
+            - type: string
+            - type: 'null'
+        federatedPeerDomain:
+          anyOf:
+            - type: string
+            - type: 'null'
+        federatedRemoteId:
+          anyOf:
+            - type: string
+            - type: 'null'
+        federatedRoomId:
+          anyOf:
+            - type: string
+            - type: 'null'
+        isFederatedRoomHub:
+          type: boolean
+        federatedRoomRemoved:
+          type: boolean
+        provenance:
+          anyOf:
+            - type: string
+            - type: 'null'
+    Agent.AgentChatMessageItem:
+      type: object
+      required:
+        - id
+        - channelId
+        - seq
+        - authorId
+        - authorExternal
+        - authorRemoved
+        - federated
+        - federatedSenderAddr
+        - federatedOriginDomain
+        - provenance
+        - parentMessageId
+        - msgType
+        - replyCount
+        - createdAt
+        - editedAt
+        - deleted
+        - attachments
+        - body
+      properties:
+        id:
+          type: string
+        channelId:
+          type: string
+        seq:
+          type: integer
+          format: int64
+        authorId:
+          anyOf:
+            - type: integer
+              format: int64
+            - type: 'null'
+        authorExternal:
+          type: boolean
+        authorRemoved:
+          type: boolean
+        federated:
+          type: boolean
+        federatedSenderAddr:
+          anyOf:
+            - type: string
+            - type: 'null'
+        federatedOriginDomain:
+          anyOf:
+            - type: string
+            - type: 'null'
+        provenance:
+          anyOf:
+            - type: string
+            - type: 'null'
+        parentMessageId:
+          anyOf:
+            - type: string
+            - type: 'null'
+        msgType:
+          type: string
+        replyCount:
+          type: integer
+          format: int64
+        createdAt:
+          type: string
+        editedAt:
+          anyOf:
+            - type: string
+            - type: 'null'
+        deleted:
+          type: boolean
+        attachments:
+          type: array
+          items:
+            $ref: '#/components/schemas/Agent.AgentChatAttachmentMeta'
+        body:
+          $ref: '#/components/schemas/Agent.AgentUntrustedContent'
+    Agent.AgentChatMessagesResponse:
+      type: object
+      required:
+        - channelId
+        - kind
+        - name
+        - federated
+        - federatedKind
+        - federatedPeerDomain
+        - federatedRoomId
+        - provenance
+        - messages
+        - hasMore
+        - truncated
+      properties:
+        channelId:
+          type: string
+        kind:
+          type: string
+        name:
+          anyOf:
+            - type: string
+            - type: 'null'
+        federated:
+          type: boolean
+        federatedKind:
+          anyOf:
+            - type: string
+            - type: 'null'
+        federatedPeerDomain:
+          anyOf:
+            - type: string
+            - type: 'null'
+        federatedRoomId:
+          anyOf:
+            - type: string
+            - type: 'null'
+        provenance:
+          anyOf:
+            - type: string
+            - type: 'null'
+        messages:
+          type: array
+          items:
+            $ref: '#/components/schemas/Agent.AgentChatMessageItem'
+        hasMore:
+          type: boolean
+        truncated:
+          type: boolean
+    Agent.AgentChatPostMessageRequest:
+      type: object
+      properties:
+        action:
+          type: string
+        channelId:
+          type: string
+        messageId:
+          type: string
+        parentMessageId:
+          type: string
+        body:
+          type: string
+        ttlSeconds:
+          type: integer
+          format: int32
+      description: Stage posting, editing, or deleting a Chat message (including Federated DMs and Federated rooms) for out-of-band human confirmation (requires chat:act).
+    Agent.AgentConfirmDecisionRequest:
+      type: object
+      required:
+        - decision
+      properties:
+        decision:
+          type: string
+          enum:
+            - approve
+            - reject
+        reason:
+          type: string
+      description: Human confirmation decision on a PendingAgentAction (approve or reject).
+    Agent.AgentConfirmDecisionResponse:
+      type: object
+      required:
+        - actionId
+        - status
+        - decidedAt
+        - resultSummary
+        - errorDetail
+      properties:
+        actionId:
+          type: string
+        status:
+          type: string
+        decidedAt:
+          type: string
+        resultSummary:
+          anyOf:
+            - type: object
+              additionalProperties: {}
+            - type: 'null'
+        errorDetail:
+          anyOf:
+            - type: string
+            - type: 'null'
+      description: Outcome of a human confirmation decision on a PendingAgentAction.
+    Agent.AgentConfirmationRequiredPayload:
+      type: object
+      required:
+        - status
+        - actionId
+        - toolName
+        - requiredScope
+        - summary
+        - payloadSha256
+        - expiresAt
+        - confirmUrl
+      properties:
+        status:
+          type: string
+          enum:
+            - confirmation_required
+        actionId:
+          type: string
+        toolName:
+          type: string
+        requiredScope:
+          type: string
+        summary:
+          type: string
+        payloadSha256:
+          type: string
+        expiresAt:
+          type: string
+        confirmUrl:
+          type: string
+      description: Out-of-band confirmation ticket returned when an agent calls a side-effecting *:act tool.
+    Agent.AgentDriveDeleteRequest:
+      type: object
+      required:
+        - nodeId
+      properties:
+        nodeId:
+          type: string
+        spaceId:
+          type: integer
+          format: int64
+        permanent:
+          type: boolean
+        ttlSeconds:
+          type: integer
+          format: int32
+      description: Stage moving a file/folder in a regular unbound Drive space to Trash (or permanently destroying an already-trashed node) for out-of-band human confirmation (requires drive:act; hard-excludes secure, gxp, chat-bound, and meeting-bound spaces).
+    Agent.AgentDriveReadTextResponse:
+      type: object
+      required:
+        - nodeId
+        - spaceId
+        - spaceName
+        - versionId
+        - name
+        - contentType
+        - sizeBytes
+        - body
+      properties:
+        nodeId:
+          type: string
+        spaceId:
+          type: integer
+          format: int64
+        spaceName:
+          type: string
+        versionId:
+          type: string
+        name:
+          type: string
+        contentType:
+          type: string
+        sizeBytes:
+          type: integer
+          format: int64
+        body:
+          $ref: '#/components/schemas/Agent.AgentUntrustedContent'
+    Agent.AgentDriveSearchItem:
+      type: object
+      required:
+        - id
+        - spaceId
+        - spaceName
+        - parentId
+        - kind
+        - name
+        - contentType
+        - sizeBytes
+        - headVersionId
+        - createdAt
+      properties:
+        id:
+          type: string
+        spaceId:
+          type: integer
+          format: int64
+        spaceName:
+          type: string
+        parentId:
+          anyOf:
+            - type: string
+            - type: 'null'
+        kind:
+          type: string
+        name:
+          type: string
+        contentType:
+          anyOf:
+            - type: string
+            - type: 'null'
+        sizeBytes:
+          anyOf:
+            - type: integer
+              format: int64
+            - type: 'null'
+        headVersionId:
+          anyOf:
+            - type: string
+            - type: 'null'
+        createdAt:
+          type: string
+    Agent.AgentDriveSearchRequest:
+      type: object
+      properties:
+        query:
+          type: string
+        spaceId:
+          type: integer
+          format: int64
+        limit:
+          type: integer
+          format: int32
+        offset:
+          type: integer
+          format: int32
+      description: Metadata-first Drive search request (excludes secure, gxp, chat-bound, and meeting-bound spaces; max 25 items).
+    Agent.AgentDriveSearchResponse:
+      type: object
+      required:
+        - items
+        - hasMore
+        - truncated
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Agent.AgentDriveSearchItem'
+        hasMore:
+          type: boolean
+        truncated:
+          type: boolean
+    Agent.AgentDriveShareRequest:
+      type: object
+      required:
+        - spaceId
+        - role
+      properties:
+        spaceId:
+          type: integer
+          format: int64
+        folderNodeId:
+          type: string
+        granteeEmail:
+          type: string
+        granteeUserId:
+          type: integer
+          format: int64
+        role:
+          type: string
+        ttlSeconds:
+          type: integer
+          format: int32
+      description: Stage granting or updating Drive space or folder membership in a regular unbound space for out-of-band human confirmation (requires drive:act; hard-excludes secure, gxp, chat-bound, and meeting-bound spaces).
+    Agent.AgentDriveWriteDraftRequest:
+      type: object
+      required:
+        - content
+      properties:
+        spaceId:
+          type: integer
+          format: int64
+        parentId:
+          type: integer
+          format: int64
+        nodeId:
+          type: string
+        name:
+          type: string
+        contentType:
+          type: string
+        content:
+          type: string
+        baseVersionId:
+          type: string
+        note:
+          type: string
+      description: Create or update a plain-text draft file in a regular Drive space (requires drive:write_local; excludes secure, gxp, chat-bound, and meeting-bound spaces).
+    Agent.AgentDriveWriteDraftResponse:
+      type: object
+      required:
+        - nodeId
+        - spaceId
+        - versionId
+        - headVersionId
+        - branchId
+        - created
+        - conflict
+        - sizeBytes
+        - contentType
+      properties:
+        nodeId:
+          type: string
+        spaceId:
+          type: integer
+          format: int64
+        versionId:
+          type: string
+        headVersionId:
+          type: string
+        branchId:
+          type: string
+        created:
+          type: boolean
+        conflict:
+          type: boolean
+        sizeBytes:
+          type: integer
+          format: int64
+        contentType:
+          type: string
+    Agent.AgentGrantSummary:
+      type: object
+      required:
+        - id
+        - name
+        - clientId
+        - tokenKind
+        - tokenPrefix
+        - scopes
+        - allowDelegatedMailboxes
+        - createdAt
+        - lastUsedAt
+        - expiresAt
+        - revokedAt
+        - revokedReason
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+        clientId:
+          type: string
+        tokenKind:
+          type: string
+        tokenPrefix:
+          anyOf:
+            - type: string
+            - type: 'null'
+        scopes:
+          type: array
+          items:
+            type: string
+        allowDelegatedMailboxes:
+          type: boolean
+        createdAt:
+          type: string
+        lastUsedAt:
+          type: string
+        expiresAt:
+          type: string
+        revokedAt:
+          anyOf:
+            - type: string
+            - type: 'null'
+        revokedReason:
+          anyOf:
+            - type: string
+            - type: 'null'
+      description: Summary of a personal or OAuth AgentGrant (token hash is never exposed).
+    Agent.AgentGrantsListResponse:
+      type: object
+      required:
+        - grants
+        - policy
+      properties:
+        grants:
+          type: array
+          items:
+            $ref: '#/components/schemas/Agent.AgentGrantSummary'
+        policy:
+          $ref: '#/components/schemas/Agent.AgentPolicySummary'
+      description: List of owned AgentGrants plus active org policy bounds.
+    Agent.AgentMailAddress:
+      type: object
+      required:
+        - name
+        - email
+      properties:
+        name:
+          anyOf:
+            - type: string
+            - type: 'null'
+        email:
+          type: string
+    Agent.AgentMailAddressInput:
+      type: object
+      required:
+        - email
+      properties:
+        name:
+          type: string
+        email:
+          type: string
+    Agent.AgentMailAttachmentMeta:
+      type: object
+      required:
+        - filename
+        - contentType
+        - disposition
+        - sizeBytes
+      properties:
+        filename:
+          anyOf:
+            - type: string
+            - type: 'null'
+        contentType:
+          type: string
+        disposition:
+          type: string
+        sizeBytes:
+          type: integer
+          format: int64
+    Agent.AgentMailOrganizeRequest:
+      type: object
+      required:
+        - messageIds
+      properties:
+        messageIds:
+          type: array
+          items:
+            type: string
+        mailboxId:
+          type: integer
+          format: int64
+        markRead:
+          type: boolean
+        flagged:
+          type: boolean
+        addTags:
+          type: array
+          items:
+            type: string
+        removeTags:
+          type: array
+          items:
+            type: string
+        moveToFolder:
+          type: string
+        archive:
+          type: boolean
+        snoozeUntil:
+          type: string
+      description: Organize messages via read/flag toggles, non-sensitive folders/tags, archive, or snooze (requires mail:write_local; rejects Trash, Spam, and Quarantined).
+    Agent.AgentMailOrganizeResponse:
+      type: object
+      required:
+        - mailboxId
+        - updatedIds
+        - state
+      properties:
+        mailboxId:
+          type: integer
+          format: int64
+        updatedIds:
+          type: array
+          items:
+            type: string
+        state:
+          type: string
+    Agent.AgentMailSearchItem:
+      type: object
+      required:
+        - id
+        - threadId
+        - mailboxId
+        - subject
+        - from
+        - to
+        - receivedAt
+        - isRead
+        - isFlagged
+        - isDraft
+        - hasAttachment
+        - smimeEncrypted
+        - sizeBytes
+        - tags
+      properties:
+        id:
+          type: string
+        threadId:
+          type: string
+        mailboxId:
+          type: integer
+          format: int64
+        subject:
+          type: string
+        from:
+          $ref: '#/components/schemas/Agent.AgentMailAddress'
+        to:
+          type: array
+          items:
+            $ref: '#/components/schemas/Agent.AgentMailAddress'
+        receivedAt:
+          type: string
+        isRead:
+          type: boolean
+        isFlagged:
+          type: boolean
+        isDraft:
+          type: boolean
+        hasAttachment:
+          type: boolean
+        smimeEncrypted:
+          type: boolean
+        sizeBytes:
+          type: integer
+          format: int64
+        tags:
+          type: array
+          items:
+            type: string
+    Agent.AgentMailSearchRequest:
+      type: object
+      properties:
+        query:
+          type: string
+        from:
+          type: string
+        subject:
+          type: string
+        folder:
+          type: string
+        unreadOnly:
+          type: boolean
+        hasAttachment:
+          type: boolean
+        after:
+          type: string
+        before:
+          type: string
+        mailboxId:
+          type: integer
+          format: int64
+        limit:
+          type: integer
+          format: int32
+        offset:
+          type: integer
+          format: int32
+      description: Metadata-first mail search request (list capped at 25 items; Spam and Quarantined always excluded).
+    Agent.AgentMailSearchResponse:
+      type: object
+      required:
+        - mailboxId
+        - items
+        - hasMore
+        - truncated
+      properties:
+        mailboxId:
+          type: integer
+          format: int64
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Agent.AgentMailSearchItem'
+        hasMore:
+          type: boolean
+        truncated:
+          type: boolean
+    Agent.AgentMailSendRequest:
+      type: object
+      properties:
+        draftId:
+          type: string
+        mailboxId:
+          type: integer
+          format: int64
+        fromEmail:
+          type: string
+        to:
+          type: array
+          items:
+            $ref: '#/components/schemas/Agent.AgentMailAddressInput'
+        cc:
+          type: array
+          items:
+            $ref: '#/components/schemas/Agent.AgentMailAddressInput'
+        bcc:
+          type: array
+          items:
+            $ref: '#/components/schemas/Agent.AgentMailAddressInput'
+        subject:
+          type: string
+        bodyText:
+          type: string
+        inReplyTo:
+          type: string
+        references:
+          type: string
+        ttlSeconds:
+          type: integer
+          format: int32
+      description: Stage sending an email from an existing draft or immutable inline snapshot for out-of-band human confirmation (requires mail:act; honors allowDelegatedMailboxes).
+    Agent.AgentMailThreadMessage:
+      type: object
+      required:
+        - id
+        - threadId
+        - mailboxId
+        - subject
+        - from
+        - to
+        - cc
+        - receivedAt
+        - isRead
+        - isFlagged
+        - isDraft
+        - smimeEncrypted
+        - attachments
+        - body
+      properties:
+        id:
+          type: string
+        threadId:
+          type: string
+        mailboxId:
+          type: integer
+          format: int64
+        subject:
+          type: string
+        from:
+          $ref: '#/components/schemas/Agent.AgentMailAddress'
+        to:
+          type: array
+          items:
+            $ref: '#/components/schemas/Agent.AgentMailAddress'
+        cc:
+          type: array
+          items:
+            $ref: '#/components/schemas/Agent.AgentMailAddress'
+        receivedAt:
+          type: string
+        isRead:
+          type: boolean
+        isFlagged:
+          type: boolean
+        isDraft:
+          type: boolean
+        smimeEncrypted:
+          type: boolean
+        attachments:
+          type: array
+          items:
+            $ref: '#/components/schemas/Agent.AgentMailAttachmentMeta'
+        body:
+          $ref: '#/components/schemas/Agent.AgentUntrustedContent'
+    Agent.AgentMailThreadResponse:
+      type: object
+      required:
+        - threadId
+        - mailboxId
+        - messages
+        - hasMore
+        - truncated
+      properties:
+        threadId:
+          type: string
+        mailboxId:
+          type: integer
+          format: int64
+        messages:
+          type: array
+          items:
+            $ref: '#/components/schemas/Agent.AgentMailThreadMessage'
+        hasMore:
+          type: boolean
+        truncated:
+          type: boolean
+    Agent.AgentMailTrashRequest:
+      type: object
+      required:
+        - messageIds
+      properties:
+        messageIds:
+          type: array
+          items:
+            type: string
+        mailboxId:
+          type: integer
+          format: int64
+        ttlSeconds:
+          type: integer
+          format: int32
+      description: Stage moving one or more non-Spam/non-Quarantined messages to Trash for out-of-band human confirmation (requires mail:act; honors allowDelegatedMailboxes).
+    Agent.AgentMailUpsertDraftRequest:
+      type: object
+      properties:
+        draftId:
+          type: string
+        mailboxId:
+          type: integer
+          format: int64
+        to:
+          type: array
+          items:
+            $ref: '#/components/schemas/Agent.AgentMailAddressInput'
+        cc:
+          type: array
+          items:
+            $ref: '#/components/schemas/Agent.AgentMailAddressInput'
+        bcc:
+          type: array
+          items:
+            $ref: '#/components/schemas/Agent.AgentMailAddressInput'
+        subject:
+          type: string
+        bodyText:
+          type: string
+        inReplyTo:
+          type: string
+        references:
+          type: string
+      description: Create or update a local mail draft (requires mail:write_local; honors grant.allowDelegatedMailboxes for shared mailboxes).
+    Agent.AgentMailUpsertDraftResponse:
+      type: object
+      required:
+        - draftId
+        - threadId
+        - mailboxId
+        - subject
+        - created
+        - state
+      properties:
+        draftId:
+          type: string
+        threadId:
+          type: string
+        mailboxId:
+          type: integer
+          format: int64
+        subject:
+          type: string
+        created:
+          type: boolean
+        state:
+          type: string
+    Agent.AgentMeResponse:
+      type: object
+      required:
+        - userId
+        - grantId
+        - clientId
+        - tokenKind
+        - scopes
+        - allowDelegatedMailboxes
+      properties:
+        userId:
+          type: integer
+          format: int64
+        grantId:
+          type: string
+        clientId:
+          type: string
+        tokenKind:
+          type: string
+        scopes:
+          type: array
+          items:
+            type: string
+        allowDelegatedMailboxes:
+          type: boolean
+      description: Authenticated AgentGrant identity and live intersected scopes returned on ProtocolSurface::Agent.
+    Agent.AgentOAuthAuthorizeIssuedResponse:
+      type: object
+      required:
+        - code
+        - redirectUri
+        - redirectTo
+        - state
+        - scopes
+      properties:
+        code:
+          type: string
+        redirectUri:
+          type: string
+        redirectTo:
+          type: string
+        state:
+          anyOf:
+            - type: string
+            - type: 'null'
+        scopes:
+          type: array
+          items:
+            type: string
+      description: Issued OAuth 2.1 authorization code response (JSON mode).
+    Agent.AgentOAuthAuthorizePreviewResponse:
+      type: object
+      required:
+        - clientId
+        - clientName
+        - redirectUri
+        - resource
+        - scopes
+        - state
+        - codeChallengeMethod
+      properties:
+        clientId:
+          type: string
+        clientName:
+          type: string
+        redirectUri:
+          type: string
+        resource:
+          type: string
+        scopes:
+          type: array
+          items:
+            type: string
+        state:
+          anyOf:
+            - type: string
+            - type: 'null'
+        codeChallengeMethod:
+          type: string
+      description: OAuth 2.1 authorization request consent preview returned on GET /api/v1/agent/oauth/authorize.
+    Agent.AgentOAuthAuthorizeRequest:
+      type: object
+      required:
+        - clientId
+        - redirectUri
+        - responseType
+        - resource
+        - codeChallenge
+        - codeChallengeMethod
+      properties:
+        clientId:
+          type: string
+        redirectUri:
+          type: string
+        responseType:
+          type: string
+        resource:
+          type: string
+        codeChallenge:
+          type: string
+        codeChallengeMethod:
+          type: string
+        scope:
+          type: string
+        state:
+          type: string
+        allowDelegatedMailboxes:
+          type: boolean
+      description: Request body to approve an OAuth 2.1 + PKCE authorization request.
+    Agent.AgentOAuthErrorResponse:
+      type: object
+      required:
+        - error
+        - error_description
+      properties:
+        error:
+          type: string
+        error_description:
+          type: string
+      description: RFC 6749 OAuth error body.
+    Agent.AgentOAuthTokenRequest:
+      type: object
+      required:
+        - grant_type
+      properties:
+        grant_type:
+          type: string
+        code:
+          type: string
+        redirect_uri:
+          type: string
+        client_id:
+          type: string
+        resource:
+          type: string
+        code_verifier:
+          type: string
+        refresh_token:
+          type: string
+        scope:
+          type: string
+      description: OAuth 2.1 authorization_code or refresh_token exchange request.
+    Agent.AgentOAuthTokenResponse:
+      type: object
+      required:
+        - access_token
+        - token_type
+        - expires_in
+        - refresh_token
+        - scope
+      properties:
+        access_token:
+          type: string
+        token_type:
+          type: string
+        expires_in:
+          type: integer
+          format: int64
+        refresh_token:
+          type: string
+        scope:
+          type: string
+      description: OAuth 2.1 token response (15-min ES256 access JWT + rotating refresh token).
+    Agent.AgentPendingActionResponse:
+      type: object
+      required:
+        - actionId
+        - agentGrantId
+        - grantName
+        - grantRevoked
+        - clientId
+        - toolName
+        - requiredScope
+        - summary
+        - status
+        - payload
+        - payloadSha256
+        - expiresAt
+        - createdAt
+        - decidedAt
+        - resultSummary
+        - errorDetail
+      properties:
+        actionId:
+          type: string
+        agentGrantId:
+          type: string
+        grantName:
+          type: string
+        grantRevoked:
+          type: boolean
+        clientId:
+          type: string
+        toolName:
+          type: string
+        requiredScope:
+          type: string
+        summary:
+          type: string
+        status:
+          type: string
+        payload:
+          type: object
+          additionalProperties: {}
+        payloadSha256:
+          type: string
+        expiresAt:
+          type: string
+        createdAt:
+          type: string
+        decidedAt:
+          anyOf:
+            - type: string
+            - type: 'null'
+        resultSummary:
+          anyOf:
+            - type: object
+              additionalProperties: {}
+            - type: 'null'
+        errorDetail:
+          anyOf:
+            - type: string
+            - type: 'null'
+        agentAccessEnabled:
+          type: boolean
+      description: PendingAgentAction status and immutable snapshot projection for polling and human confirmation preview.
+    Agent.AgentPendingActionsListResponse:
+      type: object
+      required:
+        - actions
+        - pendingCount
+      properties:
+        actions:
+          type: array
+          items:
+            $ref: '#/components/schemas/Agent.AgentPendingActionResponse'
+        pendingCount:
+          type: integer
+          format: int32
+      description: List of owned PendingAgentActions and live open pending count for the authenticated user.
+    Agent.AgentPolicySummary:
+      type: object
+      required:
+        - maxScopes
+        - grantDefaultTtlSeconds
+        - grantMaxTtlSeconds
+        - grantIdleTtlSeconds
+        - pendingActionDefaultTtlSeconds
+        - pendingActionMaxTtlSeconds
+      properties:
+        maxScopes:
+          type: array
+          items:
+            type: string
+        grantDefaultTtlSeconds:
+          type: integer
+          format: int32
+        grantMaxTtlSeconds:
+          type: integer
+          format: int32
+        grantIdleTtlSeconds:
+          type: integer
+          format: int32
+        pendingActionDefaultTtlSeconds:
+          type: integer
+          format: int32
+        pendingActionMaxTtlSeconds:
+          type: integer
+          format: int32
+      description: Org-wide Agent Access policy bounds exposed to grant management.
+    Agent.AgentUntrustedContent:
+      type: object
+      required:
+        - untrusted_content
+        - source
+        - truncated
+        - content
+      properties:
+        untrusted_content:
+          type: boolean
+        source:
+          type: string
+        truncated:
+          type: boolean
+        content:
+          type: string
+      description: Untrusted-content framing envelope wrapping sanitized plain-text body/description content.
+    Agent.CreateAgentGrantRequest:
+      type: object
+      required:
+        - name
+      properties:
+        name:
+          type: string
+        scopes:
+          type: array
+          items:
+            type: string
+        allowDelegatedMailboxes:
+          type: boolean
+        ttlSeconds:
+          type: integer
+          format: int32
+        reauthToken:
+          type: string
+      description: Request to mint a new personal AgentGrant (defaults to read-only scopes; requires fresh interactive step-up).
+    Agent.CreateAgentGrantResponse:
+      type: object
+      required:
+        - grant
+        - token
+      properties:
+        grant:
+          $ref: '#/components/schemas/Agent.AgentGrantSummary'
+        token:
+          type: string
+      description: Created AgentGrant response returning the raw sja_... secret token exactly once.
+    Agent.RevokeAgentGrantResponse:
+      type: object
+      required:
+        - revoked
+        - grantId
+      properties:
+        revoked:
+          type: boolean
+        grantId:
+          type: string
+      description: Agent grant revocation confirmation.
+    Agent.UpdateAgentGrantRequest:
+      type: object
+      properties:
+        name:
+          type: string
+        scopes:
+          type: array
+          items:
+            type: string
+        allowDelegatedMailboxes:
+          type: boolean
+        reauthToken:
+          type: string
+      description: Request to update/widen an AgentGrant (widening scopes or enabling delegated mailboxes requires fresh step-up).
     Auth.AuthAccountType:
       type: string
       enum:
@@ -9430,6 +14271,8 @@ components:
         - recovery.regenerate
         - device.register.native
         - bootstrap.totp.enroll
+        - agent.grant.create
+        - agent.grant.widen
     Auth.MfaReauthRequest:
       type: object
       properties:

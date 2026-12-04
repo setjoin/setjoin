@@ -577,6 +577,8 @@ impl AuthServer {
                 | "webauthn.revoke"
                 | "recovery.regenerate"
                 | "device.register.native"
+                | "agent.grant.create"
+                | "agent.grant.widen"
         ) {
             return Err(Self::push_problem(
                 400,

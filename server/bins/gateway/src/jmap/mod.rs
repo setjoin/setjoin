@@ -25,7 +25,7 @@ pub mod get;
 pub mod http;
 pub mod hub;
 mod identity;
-mod imip;
+pub(crate) mod imip;
 pub mod limit;
 pub mod list;
 pub mod mailbox_set;

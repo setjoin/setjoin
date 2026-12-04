@@ -92,6 +92,25 @@ pub struct DriveTokenResponse {
     pub raw_json: String,
 }
 
+/// Verified caller inputs for minting a 15-minute ES256 Agent OAuth 2.1 access JWT (#720).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentTokenMintRequest {
+    pub user_id: i64,
+    pub email: String,
+    pub grant_id: String,
+    pub client_id: String,
+    pub resource: String,
+    pub scopes: Vec<String>,
+    pub jti: String,
+}
+
+/// Minted 15-minute ES256 Agent OAuth 2.1 access JWT response (#720).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentTokenMintResponse {
+    pub access_token: String,
+    pub expires_in: i64,
+}
+
 /// Errors returned by [`AuthAuthority`] control-plane operations.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AuthAuthorityError {
@@ -171,6 +190,12 @@ pub trait AuthAuthority: Send + Sync {
         &'a self,
         req: DriveTokenRequest,
     ) -> AuthFuture<'a, Result<DriveTokenResponse, AuthAuthorityError>>;
+
+    /// Mint a 15-minute ES256 agent access JWT with `sub` and RFC 8693 `act` claims (#720).
+    fn mint_agent_token<'a>(
+        &'a self,
+        req: AgentTokenMintRequest,
+    ) -> AuthFuture<'a, Result<AgentTokenMintResponse, AuthAuthorityError>>;
 
     /// Trigger a live configuration/key reload of the auth authority.
     fn reload<'a>(&'a self) -> AuthFuture<'a, Result<(), AuthAuthorityError>>;
@@ -561,6 +586,65 @@ impl AuthAuthority for RemoteAuthAuthority {
         })
     }
 
+    fn mint_agent_token<'a>(
+        &'a self,
+        req: AgentTokenMintRequest,
+    ) -> AuthFuture<'a, Result<AgentTokenMintResponse, AuthAuthorityError>> {
+        Box::pin(async move {
+            let key = self.require_internal_key()?;
+            let body = serde_json::json!({
+                "user_id": req.user_id,
+                "email": req.email,
+                "grant_id": req.grant_id,
+                "client_id": req.client_id,
+                "resource": req.resource,
+                "scopes": req.scopes,
+                "jti": req.jti,
+            });
+            let resp = self
+                .client
+                .post(format!("{}/auth/agent/token", self.base_url))
+                .header("authorization", format!("Bearer {key}"))
+                .header("content-type", "application/json")
+                .body(body.to_string())
+                .send()
+                .await
+                .map_err(|e| AuthAuthorityError::Unavailable(e.to_string()))?;
+            match resp.status().as_u16() {
+                200 => {
+                    let bytes = read_bounded(resp).await?;
+                    let v: Value = serde_json::from_slice(&bytes)
+                        .map_err(|e| AuthAuthorityError::Internal(e.to_string()))?;
+                    let access_token = v
+                        .get("access_token")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            AuthAuthorityError::Internal(
+                                "missing access_token in auth reply".into(),
+                            )
+                        })?
+                        .to_owned();
+                    let expires_in = v.get("expires_in").and_then(Value::as_i64).unwrap_or(900);
+                    Ok(AgentTokenMintResponse {
+                        access_token,
+                        expires_in,
+                    })
+                }
+                401 | 403 => Err(AuthAuthorityError::Unauthorized(format!(
+                    "agent token mint refused ({})",
+                    resp.status()
+                ))),
+                503 => Err(AuthAuthorityError::Unavailable(
+                    "agent token signing unavailable".into(),
+                )),
+                code => Err(AuthAuthorityError::Internal(format!(
+                    "agent token mint unexpected status {code}"
+                ))),
+            }
+        })
+    }
+
     fn reload<'a>(&'a self) -> AuthFuture<'a, Result<(), AuthAuthorityError>> {
         Box::pin(async move {
             let key = self.require_internal_key()?;
@@ -659,6 +743,18 @@ mod tests {
                     token: "tok".into(),
                     expires_at: "2099-01-01T00:00:00Z".into(),
                     raw_json: "{\"token\":\"tok\",\"expiresAt\":\"2099-01-01T00:00:00Z\"}\n".into(),
+                })
+            })
+        }
+
+        fn mint_agent_token<'a>(
+            &'a self,
+            _req: AgentTokenMintRequest,
+        ) -> AuthFuture<'a, Result<AgentTokenMintResponse, AuthAuthorityError>> {
+            Box::pin(async {
+                Ok(AgentTokenMintResponse {
+                    access_token: "agent.jwt.stub".into(),
+                    expires_in: 900,
                 })
             })
         }

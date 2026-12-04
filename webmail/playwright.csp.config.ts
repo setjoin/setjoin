@@ -25,6 +25,8 @@ if (
 	throw new Error('E2E_CSP_BASE_URL must be an exact loopback origin whose port matches E2E_CSP_PORT');
 }
 
+const PYTHON = process.env.PYTHON ?? (process.platform === 'win32' ? 'python' : 'python3');
+
 // Self-contained CSP confirmation config: serves the static build and runs only
 // e2e/csp.spec.ts. No backend/auth required — the <meta> CSP lives in the
 // prerendered HTML, so the inline-script enforcement is fully exercised against
@@ -49,7 +51,7 @@ export default defineConfig({
 	},
 	projects: [{ name: 'chromium', use: { ...devices['Desktop Chrome'] } }],
 	webServer: {
-		command: `python3 -m http.server ${CSP_PORT} --bind 127.0.0.1 --directory build`,
+		command: `${PYTHON} -m http.server ${CSP_PORT} --bind 127.0.0.1 --directory build`,
 		url: `${BASE_URL}/`,
 		// A pre-existing process may serve an older build. Failing on a bound port
 		// keeps this static CSP lane source/build-bound instead of silently reusing it.

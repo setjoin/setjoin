@@ -4,6 +4,8 @@
 	import { onMount } from 'svelte';
 	import { goto } from '$app/navigation';
 	import { user, checkAuth, authIdentity, authGeneration } from '$lib/stores/auth';
+	import { effectiveCaps } from '$lib/stores/session';
+	import { agentPendingStore } from '$lib/stores/agentPending.svelte';
 	import { formatBytes } from '$lib/utils/display';
 	import { fetchPasskeyCredentials, setupTOTP, confirmTOTP, beginTOTPRemoval, removeTOTP, enrollPasskey, ReauthRequiredError, type PasskeyCredential, type MFAReauthOperation } from '$lib/stores/auth';
 	import MfaReauthHandoff, { type ReauthProofMethod } from '$lib/components/MfaReauthHandoff.svelte';
@@ -820,6 +822,27 @@
 					</Button>
 				{/if}
 			</div>
+
+			{#if $effectiveCaps.agentAccess}
+				<div class="sj-security-actions">
+					<Button
+						variant="secondary"
+						size="sm"
+						data-testid="settings-connected-agents-link"
+						onclick={() => goto('/settings/connected-agents')}
+					>
+						{t('agent.settings.title')}
+					</Button>
+					{#if agentPendingStore.pendingCount > 0}
+						<span data-testid="settings-connected-agents-badge">
+							<Badge
+								variant="info"
+								label={t('agent.settings.pending_badge', { count: String(agentPendingStore.pendingCount) })}
+							/>
+						</span>
+					{/if}
+				</div>
+			{/if}
 
 			<!-- MFA de-enrollment step-up form -->
 			{#if totpRemoveOpen}
