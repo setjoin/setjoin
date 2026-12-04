@@ -34,7 +34,7 @@ setjoin-pg = { path = "../../crates/pg", features = ["mint", "worker-pool"] }
 setjoin-schema = { path = "../../crates/schema" }
 setjoin-threat = { path = "../../crates/threat" }
 tokio = { version = "=1.54.1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
-tokio-rustls = { version = "=0.26.6", default-features = false, features = ["ring", "tls12"] }
+tokio-rustls = { version = "=0.26.6", default-features = false, features = ["aws_lc_rs", "tls12"] }
 tokio-util = { version = "=0.7.20", default-features = false }
 serde_json = "=1.0.145"
 

@@ -12,10 +12,10 @@ setjoin-tls = { path = "../../tls", default-features = false }
 bytes = "=1.12.1"
 tokio = { version = "=1.54.1", features = ["net", "io-util", "rt", "sync", "time", "macros"] }
 tokio-util = { version = "=0.7.20", default-features = false }
-tokio-rustls = { version = "=0.26.6", default-features = false, features = ["ring"] }
+tokio-rustls = { version = "=0.26.6", default-features = false, features = ["aws_lc_rs"] }
 tokio-postgres = "0.7.18"
 rustls-pki-types = "=1.15.1"
-webpki = { package = "rustls-webpki", version = "=0.103.16", default-features = false, features = ["ring", "std"] }
+webpki = { package = "rustls-webpki", version = "=0.103.16", default-features = false, features = ["aws-lc-rs", "std"] }
 x509-parser = "=0.18.1"
 base64 = "=0.22.1"
 regex = "=1.13.1"

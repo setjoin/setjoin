@@ -920,7 +920,9 @@ fn tls_connector() -> tokio_rustls::TlsConnector {
         let _ = roots.add(cert);
     }
     tokio_rustls::TlsConnector::from(std::sync::Arc::new(
-        rustls::ClientConfig::builder()
+        rustls::ClientConfig::builder_with_provider(setjoin_tls::client_provider())
+            .with_safe_default_protocol_versions()
+            .expect("TLS protocol versions")
             .with_root_certificates(roots)
             .with_no_client_auth(),
     ))
@@ -985,5 +987,10 @@ mod tests {
         };
         assert_eq!(items.len(), 6);
         assert_eq!(items[5], Token::Literal(b"Subject: x\r\n\r\nhi".to_vec()));
+    }
+
+    #[test]
+    fn tls_connector_builds_with_explicit_provider() {
+        let _ = tls_connector();
     }
 }

@@ -45,9 +45,11 @@ pub async fn start_with_document(doc: &[u8]) -> Result<Provider, BoxError> {
     let key = PrivateKeyDer::from_pem_slice(include_bytes!(
         "../../../../tests/conformance/office/provider/key.pem"
     ))?;
-    let config = rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(certs, key)?;
+    let config =
+        rustls::ServerConfig::builder_with_provider(setjoin_tls::standard_server_provider())
+            .with_safe_default_protocol_versions()?
+            .with_no_client_auth()
+            .with_single_cert(certs, key)?;
     let acceptor = TlsAcceptor::from(Arc::new(config));
     let document = Arc::new(Mutex::new(doc.to_vec()));
     let served = document.clone();

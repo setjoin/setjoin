@@ -1,7 +1,7 @@
 //! Native HTTPS policy client: real TLS peer, status, compression and body bounds.
+use crate::common;
 use crate::common::boot::Child;
 use crate::common::boot::CommandBootExt;
-use crate::common;
 use setjoin_gateway::smtp_outbound::HttpPolicyFetch;
 use setjoin_smtp::outbound::PolicyFetch;
 use std::sync::Arc;
@@ -23,7 +23,9 @@ async fn policy_https_client_preserves_status_and_limits_decoded_body() {
     ))
     .unwrap();
     let tls = Arc::new(
-        ServerConfig::builder()
+        ServerConfig::builder_with_provider(setjoin_tls::standard_server_provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
             .with_no_client_auth()
             .with_single_cert(cert, key)
             .unwrap(),

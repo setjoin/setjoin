@@ -19,7 +19,9 @@ pub fn tls_server() -> Arc<ServerConfig> {
     ))
     .unwrap();
     Arc::new(
-        ServerConfig::builder()
+        ServerConfig::builder_with_provider(setjoin_tls::standard_server_provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
             .with_no_client_auth()
             .with_single_cert(cert, key)
             .unwrap(),
@@ -33,7 +35,9 @@ pub async fn tls_client(socket: TcpStream) -> tokio_rustls::client::TlsStream<Tc
     .unwrap();
     let mut roots = RootCertStore::empty();
     roots.add(ca).unwrap();
-    let config = ClientConfig::builder()
+    let config = ClientConfig::builder_with_provider(setjoin_tls::client_provider())
+        .with_safe_default_protocol_versions()
+        .unwrap()
         .with_root_certificates(roots)
         .with_no_client_auth();
     tokio_rustls::TlsConnector::from(Arc::new(config))

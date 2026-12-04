@@ -231,12 +231,10 @@ async fn receiver() -> Result<Receiver, BoxError> {
     };
     let cert = tokio_rustls::rustls::pki_types::CertificateDer::from(der(CERT)?);
     let key = PrivateKeyDer::try_from(der(KEY)?).map_err(|e| e.to_string())?;
-    let mut config = ServerConfig::builder_with_provider(Arc::new(
-        tokio_rustls::rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()?
-    .with_no_client_auth()
-    .with_single_cert(vec![cert], key)?;
+    let mut config = ServerConfig::builder_with_provider(setjoin_tls::standard_server_provider())
+        .with_safe_default_protocol_versions()?
+        .with_no_client_auth()
+        .with_single_cert(vec![cert], key)?;
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;

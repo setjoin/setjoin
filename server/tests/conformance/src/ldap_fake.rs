@@ -140,14 +140,12 @@ fn acceptor() -> TlsAcceptor {
             .collect::<Result<_, _>>()
             .expect("fixture certificate");
     let key = PrivateKeyDer::from_pem_slice(SERVER_KEY.as_bytes()).expect("fixture key");
-    let config = ServerConfig::builder_with_provider(Arc::new(
-        tokio_rustls::rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .expect("protocol versions")
-    .with_no_client_auth()
-    .with_single_cert(certs, key)
-    .expect("fixture identity");
+    let config = ServerConfig::builder_with_provider(setjoin_tls::standard_server_provider())
+        .with_safe_default_protocol_versions()
+        .expect("protocol versions")
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .expect("fixture identity");
     TlsAcceptor::from(Arc::new(config))
 }
 

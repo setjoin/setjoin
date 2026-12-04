@@ -13,6 +13,7 @@ mod tls;
 pub use delivery::{DeliveryEvents, DeliveryFeatures, RawBlobs};
 use std::{io, sync::Arc, time::Duration};
 pub use submission::Submission;
+pub use tls::{server_config as production_tls, server_config_with_pqc as production_tls_with_pqc};
 use tokio::{
     io::{AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
