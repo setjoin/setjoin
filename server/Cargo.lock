@@ -6011,6 +6011,7 @@ dependencies = [
  "setjoin-pg",
  "setjoin-push",
  "setjoin-sql-catalog",
+ "setjoin-tls",
  "sha2 0.10.9",
  "subtle",
  "tokio",
@@ -6249,6 +6250,7 @@ dependencies = [
  "reqwest",
  "ring",
  "serde_json",
+ "setjoin-tls",
  "tokio",
  "url",
 ]
@@ -6449,6 +6451,7 @@ dependencies = [
  "setjoin-config-secret",
  "setjoin-pg",
  "setjoin-sql-catalog",
+ "setjoin-tls",
  "sha2 0.10.9",
  "tokio",
 ]
