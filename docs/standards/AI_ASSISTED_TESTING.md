@@ -46,10 +46,10 @@ with an installation instruction, never a successful skip.
 The default merge evidence is:
 
 - structural guards and their planted-violation self-tests;
-- Go unit/integration tests with DB-backed tests forced to execute;
 - complete pgTAP reducer suites against a freshly loaded disposable database;
 - Webmail type checking and Vitest coverage thresholds;
-- host-runnable Rust and client tests in their owning lanes;
+- host-runnable Rust workspace unit, integration, and recorded-oracle tests
+  (`REQUIRE_DB=1`) plus client tests in their owning lanes;
 - dependency and vulnerability checks according to the existing gate contract.
 
 ### Release-blocking
@@ -82,22 +82,28 @@ data, and production mutation are not implied by this standard.
 - Critical decision code targets 90–100% of the structural measure the language
   actually provides, plus explicit adversarial tests for important branches.
 
-The 90% changed-code threshold is merge-blocking for both Webmail and Go, with
-95% required for configured critical paths. Both reporters use
+The 90% changed-code threshold applies to both Webmail and the Rust server
+(`server/crates/`, `server/bins/`), with 95% required for configured critical
+paths. Both reporters (`scripts/ci/report-changed-coverage.mjs` for Webmail;
+`scripts/ci/report-rust-changed-coverage.py` for Rust) use
 `git diff --find-renames`, count executable changed lines rather than whole-file
 age, ignore deleted lines, compare `HEAD` with the merge-base of the configured
 base revision, include untracked production source as wholly new code, and fail
-when source maps, coverprofile blocks, or file attribution are missing. Webmail
-maps V8 statement spans back through source maps; Go expands native
-statement/block spans across their executable source lines and synthesizes
-new-file hunks for untracked `.go` files before attribution. Generated output
-and platform-gated code require narrow, documented mechanical exclusions
-applied before the denominator is computed.
+closed when source maps, `llvm-cov` segments/profiles, or file attribution are
+missing. Webmail maps V8 statement spans back through source maps; Rust maps
+merged `llvm-cov export --format=text` segment or LCOV line hits against changed
+production lines (excluding `#[cfg(test)]` blocks) and evaluates untracked
+`.rs` files in scope. Generated output (`server/crates/edge-contract/src/generated.rs`),
+explicit process-exec compatibility shims (`server/bins/setjoind/src/shim_exec.rs`,
+`server/bins/setjoind/src/bin/setjoin-*-shim.rs`), and test/mutant harnesses
+require narrow, documented mechanical exclusions (`config/rust-coverage-exclusions.json`,
+`docs/verification/changed-coverage-exclusions.json`) applied before the
+denominator is computed.
 
-Do not call Go's `-covermode=atomic` branch coverage. Go's native profile is
-statement/block coverage; `atomic` changes counter synchronization. Critical Go
-branches therefore require named behavioral cases even when statement coverage
-is high.
+LLVM source-based coverage (`-C instrument-coverage` / `llvm-cov`) measures
+executed lines and regions rather than full branch combinations in all builds.
+Critical Rust branches therefore require named behavioral and recorded-oracle
+cases even when changed-line coverage is high.
 
 PL/pgSQL coverage currently means reducer/requirement/error-path pgTAP evidence,
 not an invented line percentage. Line-level SQL coverage may become a separate
@@ -115,22 +121,22 @@ supported Node patch-level rounding without hiding a material regression.
 Raising a threshold requires a fresh measured baseline; lowering one requires
 an explicit review and rationale.
 
-Go coverage uses `-coverpkg=./...` inside each module, so packages without tests
-remain in the module denominator. Test files, generated protobufs, package
-documentation, the updater's explicitly test-only release-fixture generator,
-and the Linux-only immutable-file adapter are mechanically excluded from the
-changed-line denominator; ordinary product code is not. The fixture generator
-is exercised as test infrastructure, while the exact Linux adapter is covered
-by the Ubuntu deployment lane and its Linux-build-tagged tests because a Darwin
-profile cannot attribute it. The dated report is retained in
-`test-results/coverage/go-summary.json`; the enforced floors live in
-`docs/verification/go-coverage-thresholds.json`. On 2026-07-23 the honest
-whole-module measurement was 47.85% aggregate statement/block coverage, with
-module floors of 40% for authserver, 46% for mailserver, 67% for shared, 21%
-for mailctl, and 49% for asrbot. The same run covered 35/35 changed Go product
-lines and 27/27 configured critical changed lines. These floors and changed-line
-gates are structural ratchets, not a substitute for exact named behavioral
-evidence at critical boundaries.
+### Rust changed-line coverage posture (post-Go, ARCH-031)
+
+After Go server deletion ([ARCH-031](../adr/ARCH-031-go-is-deleted.md)), the
+retired Go coverage floors and per-module rules are replaced by the Rust
+changed-line coverage gate (`scripts/ci/report-rust-changed-coverage.py` and
+`config/rust-coverage-exclusions.json`), targeting 90% standard and 95%
+critical-path (`server/crates/authz/**`, `server/crates/pg/**`,
+`server/crates/threat/**`, `server/crates/domains/identity/**`,
+`server/bins/auth/**`) changed-line coverage over merged per-shard `llvm-cov`
+exports (`scripts/ci/export-rust-shard-coverage.py` in
+`.github/workflows/server-rust-lane.yml`). Non-`merge_group` runs (`schedule`,
+`workflow_dispatch`) run in calibrated `report` mode and retain
+`results/rust-changed-coverage.json`, while `merge_group` runs enforce the
+90%/95% thresholds (`--mode enforce --fail-missing`). These structural gates
+are a ratchet and not a substitute for exact named behavioral evidence at
+critical boundaries.
 
 ## Test effectiveness
 
@@ -176,14 +182,16 @@ a structural guard that:
 It may also claim an exact result-bound test when a self-tested adapter matches
 the registry's suite and test id against a retained machine report and fails on
 missing, ambiguous, skipped, failed, malformed, absent, or flaky-after-retry
-results. Live result bindings cover Vitest JSON, Go JSON, verbose pgTAP/TAP,
-and Playwright JSON. Each binding names its `merge` or `release` gate class;
-Go and pgTAP reports are retained by CI for 14 days, while the explicit browser
+results. Live result bindings cover Vitest JSON, verbose pgTAP/TAP,
+and Playwright JSON (alongside JUnit, `adequacy-receipt.json`, and
+`rust-coverage.json` in the sharded Rust lane). Each binding names its `merge`
+or `release` gate class; Rust shard artifacts and pgTAP reports are retained by
+CI for 14 days (30 days for merged lane results), while the explicit browser
 lane retains the mutable suite's explicit origin separately from the isolated
 static-CSP origin, JSON verdicts, failure traces/screenshots, and Guest
 terminal-state screenshots under `webmail/test-results/`.
 
-This restriction is deliberate: merely pointing at a Go, Vitest, pgTAP, or
+This restriction is deliberate: merely pointing at a Rust, Vitest, pgTAP, or
 Playwright file does not prove that a named case executed or was not skipped.
 Only exact result-bound cases may be `enforced`; broader file-only claims remain
 `planned` until a machine report and owning lane prove their outcomes.
@@ -217,11 +225,14 @@ configuration with a durable rationale; they are not renewable exception rows.
 
 ## Rollout
 
-1. **Enforced now:** global Webmail and per-module Go floors, plus independent
-   Webmail and Go gates for 90% changed-line coverage and 95% changed-line
-   coverage on configured critical paths. Structural wiring and the contract
+1. **Enforced now:** global Webmail floors (`vite.config.js`), Webmail 90%/95%
+   changed-line coverage enforcement (`report-changed-coverage.mjs`), and Rust
+   90%/95% changed-line coverage over sharded `llvm-cov` exports
+   (`report-rust-changed-coverage.py`: calibrated `report` mode on manual/nightly
+   runs, `enforce` mode on `merge_group`). Structural wiring and the contract
    registry fail closed locally and in remote CI.
-2. **Exact evidence now:** Vitest, Go, pgTAP, and Playwright emit retained machine
+2. **Exact evidence now:** Vitest, Rust nextest/adequacy, pgTAP, and Playwright
+   emit retained machine
    results and exact registry bindings are enforced in their owning merge or
    release lanes. Adapter self-tests plant skipped, missing, malformed, ambiguous,
    and flaky failures. Changed-code self-tests cover rename/new-path attribution,
