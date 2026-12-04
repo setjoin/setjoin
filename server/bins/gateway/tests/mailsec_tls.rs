@@ -565,12 +565,18 @@ async fn outbound_tls_policy_pqc_toggle_roundtrip_validation_and_preserve(
 
     // 3. PUT omitting pqc_enabled preserves false.
     assert_eq!(
-        put_policy(r#"{"enforce_domains":["b.test"],"skip_domains":[],"global_mode":"opportunistic"}"#).await,
+        put_policy(
+            r#"{"enforce_domains":["b.test"],"skip_domains":[],"global_mode":"opportunistic"}"#
+        )
+        .await,
         204
     );
     let after_omit = get_policy().await;
     assert_eq!(after_omit["pqc_enabled"], serde_json::json!(false));
-    assert_eq!(after_omit["global_mode"], serde_json::json!("opportunistic"));
+    assert_eq!(
+        after_omit["global_mode"],
+        serde_json::json!("opportunistic")
+    );
 
     // 4. PUT pqc_enabled: null preserves false.
     assert_eq!(
@@ -592,7 +598,10 @@ async fn outbound_tls_policy_pqc_toggle_roundtrip_validation_and_preserve(
 
     // 6. PUT pqc_enabled: true -> GET returns pqc_enabled: true.
     assert_eq!(
-        put_policy(r#"{"enforce_domains":[],"skip_domains":[],"global_mode":"enforce","pqc_enabled":true}"#).await,
+        put_policy(
+            r#"{"enforce_domains":[],"skip_domains":[],"global_mode":"enforce","pqc_enabled":true}"#
+        )
+        .await,
         204
     );
     assert_eq!(get_policy().await["pqc_enabled"], serde_json::json!(true));
