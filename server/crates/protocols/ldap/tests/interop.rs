@@ -43,7 +43,9 @@ async fn test_ldap_container_clients() {
         "../../../../tests/conformance/directory-sync/ldap-fixture/server.p8"
     ))
     .unwrap();
-    let tls = ServerConfig::builder()
+    let tls = ServerConfig::builder_with_provider(setjoin_tls::standard_server_provider())
+        .with_safe_default_protocol_versions()
+        .unwrap()
         .with_no_client_auth()
         .with_single_cert(cert, key)
         .unwrap();
