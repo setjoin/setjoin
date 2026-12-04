@@ -461,7 +461,8 @@ jobs:
           set -euo pipefail
           PLAN_DIR="$LANE_BUILD/shard-plan"
           PROF_DIR="$LANE_BUILD/coverage-profiles"
-          mkdir -p "$PLAN_DIR" "$PROF_DIR"
+          SHARD_COV_DIR="$LANE_BUILD/shard-coverage-profiles"
+          mkdir -p "$PLAN_DIR" "$PROF_DIR" "$SHARD_COV_DIR"
           python3 scripts/ci/lane-binaries.py "$RUNNER_TEMP/list/lane-list.json" >"$LANE_ARTIFACT_DIR/binaries.json"
           python3 scripts/ci/lane-shard-plan.py --root "$PWD" \
             --lane-list "$RUNNER_TEMP/list/lane-list.json" \
@@ -473,6 +474,7 @@ jobs:
           LANE_ADEQUACY_BINARIES="$LANE_ARTIFACT_DIR/binaries.json" \
           LANE_COVERAGE_MAP="$PLAN_DIR/coverage-cases.tsv" \
           LANE_COVERAGE_PROF_DIR="$PROF_DIR" \
+          LANE_SHARD_COVERAGE_PROF_DIR="$SHARD_COV_DIR" \
           LANE_COVERAGE_SHARD_ENTRIES="$PLAN_DIR/shard-coverage-entries.json" \
             bash scripts/ci/lane-container.sh bash scripts/ci/server-rust-parallel-lane.sh
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
@@ -495,6 +497,8 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
       - name: Job results (scripts/ci/lane-job-gate.py; its tests run first)
         env:
           NEEDS: ${{ toJSON(needs) }}
@@ -534,7 +538,23 @@ jobs:
         run: |
           set -o pipefail
           python3 scripts/ci/merge-lane-shards.py --list results/lane-list/lane-list.json --results results \
-            --shards "$SHARDS" --coverage-shards 0 | tee -a "$GITHUB_STEP_SUMMARY"
+            --shards "$SHARDS" --coverage-shards 0 --verify-rust-coverage | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Rust changed-line coverage gate (90% standard, 95% critical)
+        if: always() && needs.plan.outputs.debug == 'false' && needs.plan.outputs.mode == 'full' && needs.build.result == 'success' && needs.shard.result == 'success'
+        env:
+          COVERAGE_BASE: ${{ github.event.merge_group.base_sha || github.event.before || 'origin/main' }}
+          RUST_COVERAGE_MODE: ${{ github.event_name == 'merge_group' && 'enforce' || 'report' }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          cov_files=(results/lane-result-shard-*/rust-coverage.json)
+          python3 scripts/ci/report-rust-changed-coverage.py \
+            --root "$PWD" \
+            --base "$COVERAGE_BASE" \
+            --mode "$RUST_COVERAGE_MODE" \
+            --fail-missing \
+            --output results/rust-changed-coverage.json \
+            --coverage "${cov_files[@]}" | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         if: always() && needs.plan.outputs.debug == 'false' && needs.plan.outputs.mode == 'full'
         with:
@@ -542,4 +562,5 @@ jobs:
           path: |
             results/lane-result-*/
             results/lane-list/
+            results/rust-changed-coverage.json
           retention-days: 30
