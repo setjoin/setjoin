@@ -1,4 +1,5 @@
 -- Revoke an owned AgentGrant, cancel open pending actions, and write a metadata-only agent_audit_log entry.
+-- audit: EXEMPT agent access lifecycle reducer records metadata-only audit directly in agent_audit_log (#719)
 CREATE OR REPLACE FUNCTION agent_grant_revoke(
   p_user_id BIGINT,
   p_grant_id UUID,

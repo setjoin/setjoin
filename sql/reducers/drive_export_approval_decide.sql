@@ -14,6 +14,7 @@
 -- caller-supplied id beyond p_request_id/p_actor, both bound by approval_decide.
 -- G2: expires_at = now() (DECIDE time) + payload ttl_minutes — a request aged
 -- past its original TTL still yields a live grant on approval.
+-- audit: EXEMPT ACL mutation on owned Drive objects; carries drive_access_audit trail
 CREATE OR REPLACE FUNCTION drive_export_approval_decide(
   p_request_id bigint,
   p_actor      bigint,

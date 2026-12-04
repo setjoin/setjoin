@@ -1,3 +1,4 @@
+-- audit: EXEMPT IdP-sync/JIT machine flow keyed to external provider events
 CREATE OR REPLACE FUNCTION identity_source_provider_bind(
     p_kind TEXT,
     p_provider TEXT,

@@ -244,6 +244,7 @@ $$;
 SELECT apply_worker_ownership(
   'drive_access_request(bigint,bigint,text,bigint,text[],text,integer,integer,boolean,text,text,text)'::regprocedure);
 
+-- audit: EXEMPT ACL mutation on owned Drive objects; carries drive_access_audit trail
 CREATE OR REPLACE FUNCTION drive_access_approval_decide(
   p_request_id bigint,p_actor_user_id bigint,p_decision text,p_comment text,
   p_applied_capabilities text[],p_applied_propagation text,

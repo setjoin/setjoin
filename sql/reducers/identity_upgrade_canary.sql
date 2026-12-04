@@ -1,3 +1,4 @@
+-- audit: EXEMPT IdP-sync/JIT machine flow keyed to external provider events
 CREATE OR REPLACE FUNCTION identity_upgrade_canary(
  p_actor BIGINT,p_source_key TEXT,p_expected_generation BIGINT,
  p_enable BOOLEAN,p_user_ids BIGINT[],p_reason TEXT

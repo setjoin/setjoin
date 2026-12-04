@@ -34,11 +34,6 @@ EXCLUDE_PATHS=(
 # Forbidden patterns, case-insensitive, searched in every text file of the
 # exported tree. Format: "<fixed|regex>@@<pattern>@@<space-separated exempt paths>".
 # Exemptions (tree-relative) and why:
-#  - scripts/ci/security-program.mjs, scripts/ci/verify-security-program.test.sh keep two
-#    historical host-class labels: the retained DX benchmark
-#    (docs/verification/security-coverage-dx-benchmark-2026-10-29.json,
-#    sourceBinding.controlSourceSha256) binds the sha256 of security-program.mjs and
-#    the test asserts the same labels. Changing them needs a new frozen epoch.
 #  - scripts/guards/check-workflow-log-hygiene.sh holds self-hosted labels as self-test
 #    fixtures; it is the guard that bans them from workflows.
 # "self-hosted" alone is a product term (self-hosted mail server); it is only
@@ -46,11 +41,11 @@ EXCLUDE_PATHS=(
 FORBIDDEN_RULES=(
   "fixed@@/Users/cat@@"
   "fixed@@/home/cat@@"
-  "fixed@@ubuntu-ci@@scripts/ci/security-program.mjs scripts/ci/verify-security-program.test.sh"
+  "fixed@@ubuntu-ci@@"
   "fixed@@bubbleofmoon@@"
   "fixed@@guardian@@"
-  "fixed@@m920x@@scripts/ci/security-program.mjs scripts/ci/verify-security-program.test.sh"
-  "fixed@@mac-ci-m@@scripts/ci/security-program.mjs scripts/ci/verify-security-program.test.sh"
+  "fixed@@m920x@@"
+  "fixed@@mac-ci-m@@"
   "fixed@@imap-mac-ci@@"
   "fixed@@Mac M5@@"
   "fixed@@NEXT/command-line-tools@@"
@@ -73,11 +68,20 @@ SHA="" OUT="" GITLEAKS="" DRY_RUN=0 FORCE=0
 FAILS=()
 TMP_DIR=""
 
-die() { printf 'error: %s\n' "$*" >&2; exit 2; }
-fail() { FAILS+=("$1"); printf 'FAIL: %s\n' "$1"; }
+die() {
+  printf 'error: %s\n' "$*" >&2
+  exit 2
+}
+fail() {
+  FAILS+=("$1")
+  printf 'FAIL: %s\n' "$1"
+}
 ok() { printf 'ok:   %s\n' "$1"; }
 
-cleanup() { [[ -n "$TMP_DIR" && -d "$TMP_DIR" ]] && rm -rf -- "$TMP_DIR"; return 0; }
+cleanup() {
+  [[ -n "$TMP_DIR" && -d "$TMP_DIR" ]] && rm -rf -- "$TMP_DIR"
+  return 0
+}
 trap cleanup EXIT
 
 usage() {
@@ -87,12 +91,27 @@ usage() {
 
 while (($#)); do
   case "$1" in
-    --sha) SHA="${2:?--sha needs a value}"; shift 2 ;;
-    --out) OUT="${2:?--out needs a value}"; shift 2 ;;
-    --gitleaks) GITLEAKS="${2:?--gitleaks needs a value}"; shift 2 ;;
-    --dry-run) DRY_RUN=1; shift ;;
-    --force) FORCE=1; shift ;;
-    -h|--help) usage ;;
+    --sha)
+      SHA="${2:?--sha needs a value}"
+      shift 2
+      ;;
+    --out)
+      OUT="${2:?--out needs a value}"
+      shift 2
+      ;;
+    --gitleaks)
+      GITLEAKS="${2:?--gitleaks needs a value}"
+      shift 2
+      ;;
+    --dry-run)
+      DRY_RUN=1
+      shift
+      ;;
+    --force)
+      FORCE=1
+      shift
+      ;;
+    -h | --help) usage ;;
     *) die "unknown argument: $1" ;;
   esac
 done
@@ -103,8 +122,8 @@ command -v jq >/dev/null || die "jq is required"
 command -v file >/dev/null || die "file is required"
 GITLEAKS="$(cd "$(dirname "$GITLEAKS")" && pwd)/$(basename "$GITLEAKS")"
 
-git -C "$REPO_ROOT" rev-parse --verify --quiet "$SHA^{commit}" >/dev/null \
-  || die "not a commit: $SHA"
+git -C "$REPO_ROOT" rev-parse --verify --quiet "$SHA^{commit}" >/dev/null ||
+  die "not a commit: $SHA"
 FULL_SHA="$(git -C "$REPO_ROOT" rev-parse "$SHA^{commit}")"
 
 # --out safety: resolve physical paths first, refuse before anything is created
@@ -112,11 +131,26 @@ FULL_SHA="$(git -C "$REPO_ROOT" rev-parse "$SHA^{commit}")"
 # of the checkout, or anything inside the checkout.
 unsafe_out_reason() { # out repo-root home -> prints reason, returns 0 when unsafe
   local o="$1" r="$2" h="$3"
-  [[ "$o" == "/" ]] && { echo "is the filesystem root"; return 0; }
-  [[ -n "$h" && "$o" == "$h" ]] && { echo "is \$HOME"; return 0; }
-  [[ "$o" == "$r" ]] && { echo "is the repository root"; return 0; }
-  [[ "$r" == "$o"/* ]] && { echo "is an ancestor of the repository root"; return 0; }
-  [[ "$o" == "$r"/* ]] && { echo "is inside the repository checkout"; return 0; }
+  [[ "$o" == "/" ]] && {
+    echo "is the filesystem root"
+    return 0
+  }
+  [[ -n "$h" && "$o" == "$h" ]] && {
+    echo "is \$HOME"
+    return 0
+  }
+  [[ "$o" == "$r" ]] && {
+    echo "is the repository root"
+    return 0
+  }
+  [[ "$r" == "$o"/* ]] && {
+    echo "is an ancestor of the repository root"
+    return 0
+  }
+  [[ "$o" == "$r"/* ]] && {
+    echo "is inside the repository checkout"
+    return 0
+  }
   return 1
 }
 REPO_REAL="$(realpath -m -- "$REPO_ROOT")"
@@ -125,7 +159,10 @@ OUT_REAL="$(realpath -m -- "$OUT")"
 if reason="$(unsafe_out_reason "$OUT_REAL" "$REPO_REAL" "$HOME_REAL")"; then
   die "refusing --out $OUT ($OUT_REAL): $reason"
 fi
-if [[ -n "${PUBLIC_EXPORT_CHECK_OUT_ONLY:-}" ]]; then echo "out path accepted: $OUT_REAL"; exit 0; fi
+if [[ -n "${PUBLIC_EXPORT_CHECK_OUT_ONLY:-}" ]]; then
+  echo "out path accepted: $OUT_REAL"
+  exit 0
+fi
 
 mkdir -p -- "$OUT_REAL"
 OUT="$(cd "$OUT_REAL" && pwd -P)"
@@ -189,7 +226,8 @@ else
     globs=()
     while IFS= read -r line || [[ -n "$line" ]]; do
       line="${line%%#*}"
-      line="${line#"${line%%[![:space:]]*}"}"; line="${line%"${line##*[![:space:]]}"}"
+      line="${line#"${line%%[![:space:]]*}"}"
+      line="${line%"${line##*[![:space:]]}"}"
       [[ -n "$line" ]] && globs+=("$line")
     done <"$ALLOW_FILE"
     : >"$TMP_DIR/unallowed.tsv"
@@ -198,7 +236,11 @@ else
       hit=0
       for g in "${globs[@]+"${globs[@]}"}"; do
         # shellcheck disable=SC2254
-        case "$path" in $g) hit=1; break ;; esac
+        case "$path" in $g)
+          hit=1
+          break
+          ;;
+        esac
       done
       if ((hit)); then allowed=$((allowed + 1)); else printf '%s\t%s\n' "$rule" "$path" >>"$TMP_DIR/unallowed.tsv"; fi
     done <"$TMP_DIR/findings.tsv"
@@ -222,10 +264,10 @@ check_pattern() { # mode pattern exempt-paths
   local mode="$1" pat="$2" exempt="$3" flag out count files
   [[ "$mode" == fixed ]] && flag="-F" || flag="-E"
   out="$TMP_DIR/hits.txt"
-  (cd "$OUT" && grep -rIi $flag -c --exclude-dir=.git -e "$pat" -- . 2>/dev/null) \
-    | awk -F: '{n=$NF; if (n>0) {sub(/:[0-9]+$/,""); sub(/^\.\//,""); print n "\t" $0}}' \
-    | awk -F'\t' -v self="$SELF_REL" -v ex="$exempt" \
-        'BEGIN{k=split(ex,a," "); for(i=1;i<=k;i++) skip[a[i]]=1; skip[self]=1} !($2 in skip)' >"$out"
+  (cd "$OUT" && grep -rIi $flag -c --exclude-dir=.git -e "$pat" -- . 2>/dev/null) |
+    awk -F: '{n=$NF; if (n>0) {sub(/:[0-9]+$/,""); sub(/^\.\//,""); print n "\t" $0}}' |
+    awk -F'\t' -v self="$SELF_REL" -v ex="$exempt" \
+      'BEGIN{k=split(ex,a," "); for(i=1;i<=k;i++) skip[a[i]]=1; skip[self]=1} !($2 in skip)' >"$out"
   count="$(awk -F'\t' '{s+=$1} END{print s+0}' "$out")"
   if ((count > 0)); then
     forbidden_total=$((forbidden_total + count))
@@ -235,13 +277,14 @@ check_pattern() { # mode pattern exempt-paths
   fi
 }
 for rule in "${FORBIDDEN_RULES[@]}"; do
-  r_mode="${rule%%@@*}"; r_rest="${rule#*@@}"
+  r_mode="${rule%%@@*}"
+  r_rest="${rule#*@@}"
   check_pattern "$r_mode" "${r_rest%%@@*}" "${r_rest#*@@}"
 done
 # Workflows: no non-comment "self-hosted" at all (labels, lists, JSON strings).
 if [[ -d "$OUT/.github/workflows" ]]; then
-  wf_hits="$(cd "$OUT" && grep -rniI --include='*.yml' --include='*.yaml' -e 'self-hosted' -- .github/workflows 2>/dev/null \
-    | grep -vE '^[^:]+:[0-9]+:[[:space:]]*#' || true)"
+  wf_hits="$(cd "$OUT" && grep -rniI --include='*.yml' --include='*.yaml' -e 'self-hosted' -- .github/workflows 2>/dev/null |
+    grep -vE '^[^:]+:[0-9]+:[[:space:]]*#' || true)"
   if [[ -n "$wf_hits" ]]; then
     wf_n="$(printf '%s\n' "$wf_hits" | wc -l | tr -d ' ')"
     forbidden_total=$((forbidden_total + wf_n))
@@ -254,9 +297,9 @@ fi
 # (c) binaries
 echo "-- (c) executable binaries (ELF / Mach-O / PE)"
 SEP='::SEP::'
-(cd "$OUT" && find . -path ./.git -prune -o -type f -print0 \
-  | xargs -0 -r file --no-pad -F "$SEP" 2>/dev/null) \
-  | grep -E "${SEP}[[:space:]]*(ELF |Mach-O|PE32|PE32\+|MS-DOS executable)" >"$TMP_DIR/bins.txt" || true
+(cd "$OUT" && find . -path ./.git -prune -o -type f -print0 |
+  xargs -0 -r file --no-pad -F "$SEP" 2>/dev/null) |
+  grep -E "${SEP}[[:space:]]*(ELF |Mach-O|PE32|PE32\+|MS-DOS executable)" >"$TMP_DIR/bins.txt" || true
 nbin="$(wc -l <"$TMP_DIR/bins.txt" | tr -d ' ')"
 if ((nbin > 0)); then
   fail "binaries: $nbin ELF/Mach-O/PE file(s)"
@@ -269,7 +312,8 @@ fi
 echo "-- (d) LICENSE"
 if [[ -f "$OUT/LICENSE" ]]; then
   first="$(head -n 1 "$OUT/LICENSE")"
-  if [[ "$first" == "# PolyForm"* ]]; then ok "LICENSE starts with '# PolyForm'"
+  if [[ "$first" == "# PolyForm"* ]]; then
+    ok "LICENSE starts with '# PolyForm'"
   else fail "LICENSE first line is not '# PolyForm...' (got: ${first:0:60})"; fi
 else
   fail "LICENSE is missing"
@@ -280,9 +324,10 @@ echo "-- (e) tree size"
 size_kb="$(du -sk --exclude=.git "$OUT" | cut -f1)"
 size_mb=$((size_kb / 1024))
 echo "   tree size: ${size_mb} MB (limit ${MAX_TREE_MB} MB); 20 largest files:"
-(cd "$OUT" && find . -path ./.git -prune -o -type f -printf '%s\t%p\n' | sort -rn | head -20 \
-  | awk -F'\t' '{printf "     %10.1f MB  %s\n", $1/1048576, $2}') || true
-if ((size_mb >= MAX_TREE_MB)); then fail "tree is ${size_mb} MB, limit ${MAX_TREE_MB} MB"
+(cd "$OUT" && find . -path ./.git -prune -o -type f -printf '%s\t%p\n' | sort -rn | head -20 |
+  awk -F'\t' '{printf "     %10.1f MB  %s\n", $1/1048576, $2}') || true
+if ((size_mb >= MAX_TREE_MB)); then
+  fail "tree is ${size_mb} MB, limit ${MAX_TREE_MB} MB"
 else ok "tree under ${MAX_TREE_MB} MB"; fi
 
 # (f) README placeholders

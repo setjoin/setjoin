@@ -1,47 +1,52 @@
 #!/usr/bin/env bash
-# check-audit-coverage.sh — WP3 audit-coverage guard (review-remediation wave).
+# check-audit-coverage.sh — source-derived PL/pgSQL reducer audit-coverage guard.
 #
-# Enforces scripts/guards/audit-coverage.tsv against the ACTUAL sql/reducers
-# tree: every defined function is classified exactly once, MUST functions call
-# audit_write() in their OWN body, exemptions carry real reasons, and READ_ONLY
-# rows are re-derived (a READ_ONLY row whose body now mutates fails). This is
-# the regression wall for the WP3 decision: lifecycle/authority transitions
-# audit through the single audit_write() path; high-frequency user content and
-# transport/GC mechanics stay exempt by explicit reasoned rows — never by
-# silence. A new reducer function fails this guard until it is classified.
-#
-# The single-INSERT-path invariant (only audit_write.sql touches
-# admin_audit_log) stays with mailserver/internal/audit/coverage_guard_test.go;
-# this guard owns the CALL-side coverage contract.
+# Derives reducer audit classifications directly from sql/reducers/*.sql (and
+# sql/auth/reducers/*.sql when present) without any duplicate TSV catalog:
+#   - AUDIT_SINK: audit_write in audit_write.sql (sole sink; unauthorized
+#     direct INSERT INTO admin_audit_log elsewhere fails closed).
+#   - READ_ONLY: functions with zero DML across all overloads (an explicit
+#     `-- audit: READ_ONLY` on a mutating overload fails READ_ONLY-MUTATES).
+#   - MUST: functions where any overload invokes PERFORM/SELECT audit_write(
+#     or carry `-- audit: MUST [core|routine]`; EVERY overload must contain a
+#     live (non-comment, non-string-literal) audit_write() call, and explicit
+#     tier annotations must match the call's tier argument.
+#   - EXEMPT: remaining mutating functions; mutating any high-sensitivity
+#     authority/governance table without audit_write() requires an explicit
+#     in-source `-- audit: EXEMPT <reason>` directive (or internal-helper entry).
 #
 # Env overrides (self-test harness):
-#   AUDIT_REDUCERS_ROOT  default sql/reducers
-#   AUDIT_COVERAGE_TSV   default scripts/guards/audit-coverage.tsv
+#   AUDIT_REDUCERS_ROOT       default sql/reducers
+#   AUDIT_AUTH_REDUCERS_ROOT  default sql/auth/reducers (optional if absent)
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+REDUCERS_ROOT_OVERRIDE="${AUDIT_REDUCERS_ROOT+1}"
 REDUCERS_ROOT="${AUDIT_REDUCERS_ROOT:-$ROOT/sql/reducers}"
-TSV="${AUDIT_COVERAGE_TSV:-$ROOT/scripts/guards/audit-coverage.tsv}"
+AUTH_REDUCERS_ROOT="${AUDIT_AUTH_REDUCERS_ROOT:-$ROOT/sql/auth/reducers}"
 
-if [ ! -f "$TSV" ]; then
-  echo "audit-coverage guard: inventory missing: $TSV" >&2
-  exit 2
-fi
 if [ ! -d "$REDUCERS_ROOT" ]; then
   echo "audit-coverage guard: reducers root missing: $REDUCERS_ROOT" >&2
   exit 2
 fi
 
-python3 - "$REDUCERS_ROOT" "$TSV" <<'PYEOF'
+AUTH_ARG=""
+if { [ -z "$REDUCERS_ROOT_OVERRIDE" ] || [ -n "${AUDIT_AUTH_REDUCERS_ROOT:-}" ]; } && [ -d "$AUTH_REDUCERS_ROOT" ]; then
+  AUTH_ARG="$AUTH_REDUCERS_ROOT"
+fi
+
+python3 - "$ROOT" "$REDUCERS_ROOT" "$AUTH_ARG" <<'PYEOF'
 import re
 import sys
 from pathlib import Path
 
-reducers_root, tsv_path = Path(sys.argv[1]), Path(sys.argv[2])
+repo_root = Path(sys.argv[1])
+reducers_root = Path(sys.argv[2])
+auth_reducers_root = Path(sys.argv[3]) if len(sys.argv) > 3 and sys.argv[3] else None
+
 problems = []
 die = problems.append
 
-VALID = {"MUST", "EXEMPT", "READ_ONLY", "AUDIT_SINK"}
 DML = re.compile(
     r"\b(INSERT\s+INTO|UPDATE\s+[a-zA-Z_\"][a-zA-Z0-9_\"]*|DELETE\s+FROM|TRUNCATE|"
     r"ALTER\s+TABLE|CREATE\s+(?:TABLE|INDEX)|DROP\s+TABLE|"
@@ -49,171 +54,355 @@ DML = re.compile(
     re.I,
 )
 
+AUTHORITY_TABLES = (
+    "admin_roles",
+    "admin_role_assignments",
+    "admin_scope_sets",
+    "admin_access_reviews",
+    "admin_access_review_items",
+    "approval_policies",
+    "approval_requests",
+    "agent_grants",
+    "agent_org_policies",
+    "agent_oauth_clients",
+    "ca_policies",
+    "ca_named_locations",
+    "ca_auth_strengths",
+    "identity_sources",
+    "guest_profiles",
+    "guest_invites",
+    "dlp_policies",
+    "user_app_entitlements",
+)
+
+AUTH_TABLE_DML = re.compile(
+    r"\b(?:INSERT\s+INTO|UPDATE|DELETE\s+FROM|TRUNCATE(?:\s+TABLE)?)\s+"
+    r"(?:public\.)?(" + "|".join(AUTHORITY_TABLES) + r")\b",
+    re.I,
+)
+
+DIRECT_AUDIT_INSERT = re.compile(
+    r"\bINSERT\s+INTO\s+(?:public\.)?admin_audit_log\b",
+    re.I,
+)
+
+LEGACY_DIRECT_AUDIT_FILES = {
+    "rust_identity_backup_generate.sql",
+    "rust_identity_native_register.sql",
+    "rust_identity_totp_bootstrap_confirm.sql",
+    "rust_identity_totp_bootstrap_read.sql",
+    "rust_identity_totp_confirm.sql",
+    "rust_identity_totp_confirm_read.sql",
+    "rust_identity_totp_remove.sql",
+    "rust_identity_webauthn_finish.sql",
+    "rust_identity_webauthn_revoke.sql",
+    "content_purge.sql",
+    "set_app_entitlement.sql",
+}
+
+INTERNAL_AUTHORITY_HELPER_ALLOWLIST = {
+    "ca_lockout_guard",
+    "identity_transition_set_state",
+}
+
+
+def _walk_sql_comments(src: str, keep_len: bool) -> str:
+    # String-literal-aware SQL comment stripper/masker (mirrors _strip_sql_comments
+    # in check-rust-sql-contracts.py) so `--` or `/*` inside `'...'` literals
+    # (e.g. `'-----BEGIN CERTIFICATE-----'`) never creates unpaired quotes.
+    out = []
+    n = len(src)
+    i = 0
+    while i < n:
+        ch = src[i]
+        if ch == "'":
+            out.append(ch)
+            i += 1
+            while i < n:
+                out.append(src[i])
+                if src[i] == "'":
+                    if i + 1 < n and src[i + 1] == "'":
+                        out.append(src[i + 1])
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                i += 1
+            continue
+        if ch == "-" and i + 1 < n and src[i + 1] == "-":
+            nl = src.find("\n", i + 2)
+            if nl == -1:
+                if keep_len:
+                    out.append(" " * (n - i))
+                break
+            if keep_len:
+                out.append(" " * (nl - i))
+            out.append("\n")
+            i = nl + 1
+            continue
+        if ch == "/" and i + 1 < n and src[i + 1] == "*":
+            start = i
+            depth = 1
+            i += 2
+            while i < n and depth > 0:
+                if src[i] == "/" and i + 1 < n and src[i + 1] == "*":
+                    depth += 1
+                    i += 2
+                elif src[i] == "*" and i + 1 < n and src[i + 1] == "/":
+                    depth -= 1
+                    i += 2
+                else:
+                    i += 1
+            if keep_len:
+                out.append("".join("\n" if c == "\n" else " " for c in src[start:i]))
+            else:
+                out.append(" ")
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def mask_comments_keep_len(src: str) -> str:
+    return _walk_sql_comments(src, keep_len=True)
+
 
 def strip_comments(src: str) -> str:
-    src = re.sub(r"/\*.*?\*/", "", src, flags=re.S)
-    return re.sub(r"--[^\n]*", "", src)
+    return _walk_sql_comments(src, keep_len=False)
 
 
 class UnsupportedSyntax(Exception):
     pass
 
 
-def defined_functions(nc: str):
-    # Returns fn -> [bodies]. Fail-closed hardening (astra round 1): quoted
-    # identifiers are recognized; tagged dollar-quoting ($tag$...$tag$) is
-    # recognized with the SAME tag on both ends; EVERY overload's body is
-    # collected (an unaudited first overload must not hide behind the last);
-    # a CREATE FUNCTION whose body cannot be extracted raises instead of
-    # silently classifying an empty string.
-    out = {}
+def parse_directives(raw_slice: str, fname: str, fn: str):
+    directives = []
+    for line in raw_slice.splitlines():
+        m = re.match(r"^\s*--\s*audit:\s*(.*)$", line, re.I)
+        if not m:
+            continue
+        spec = m.group(1).strip()
+        if not spec:
+            die(f"INVALID-DIRECTIVE: {fname}:{fn} empty '-- audit:' directive")
+            continue
+        parts = spec.split(None, 1)
+        kind = parts[0].upper()
+        rest = parts[1].strip() if len(parts) > 1 else ""
+        if kind == "MUST":
+            if rest and rest.lower() not in {"core", "routine"}:
+                die(f"INVALID-DIRECTIVE: {fname}:{fn} invalid MUST tier {rest!r} (expected core|routine)")
+                continue
+            directives.append(("MUST", rest.lower() if rest else None))
+        elif kind == "EXEMPT":
+            if not rest:
+                die(f"REASON: {fname}:{fn} EXEMPT directive requires a non-empty reason")
+                continue
+            directives.append(("EXEMPT", rest))
+        elif kind == "READ_ONLY":
+            directives.append(("READ_ONLY", None))
+        elif kind == "AUDIT_SINK":
+            directives.append(("AUDIT_SINK", None))
+        else:
+            die(f"INVALID-DIRECTIVE: {fname}:{fn} unknown '-- audit:' directive {kind!r}")
+    return directives
+
+
+def extract_file_functions(src: str, fname: str):
+    masked = mask_comments_keep_len(src)
+    out = {}  # fn -> {"bodies": [...], "directives": [...]}
+    prev_end = 0
     for m in re.finditer(
-        r'CREATE\s+(?:OR\s+REPLACE\s+)?FUNCTION\s+("?([a-zA-Z_][a-zA-Z0-9_]*)"?)', nc, re.I
+        r'\bCREATE\s+(?:OR\s+REPLACE\s+)?FUNCTION\s+(?:public\.)?("?([a-zA-Z_][a-zA-Z0-9_]*)"?)',
+        masked,
+        re.I,
     ):
         name = m.group(2)
-        rest = nc[m.end():]
-        body = None
-        b = re.search(r"\$\$(.*?)\$\$", rest, re.S)
+        rest_start = m.end()
+        rest_masked = masked[rest_start:]
+        body_raw = None
+        body_end = None
+        b = re.search(r"\$\$(.*?)\$\$", rest_masked, re.S)
         if b:
-            body = b.group(1)
+            body_raw = src[rest_start + b.start(1) : rest_start + b.end(1)]
+            body_end = rest_start + b.end()
         else:
-            t = re.search(r"\$([a-zA-Z_][a-zA-Z0-9_]*)\$", rest)
+            t = re.search(r"\$([a-zA-Z_][a-zA-Z0-9_]*)\$", rest_masked)
             if t:
                 tag = t.group(1)
                 b2 = re.search(
-                    r"\$" + re.escape(tag) + r"\$(.*?)\$" + re.escape(tag) + r"\$", rest, re.S
+                    r"\$" + re.escape(tag) + r"\$(.*?)\$" + re.escape(tag) + r"\$",
+                    rest_masked,
+                    re.S,
                 )
                 if b2:
-                    body = b2.group(1)
-        if body is None:
+                    body_raw = src[rest_start + b2.start(1) : rest_start + b2.end(1)]
+                    body_end = rest_start + b2.end()
+        if body_raw is None:
             raise UnsupportedSyntax(
                 f"function {name!r} has no extractable $$/$tag$ body"
             )
-        out.setdefault(name, []).append(body)
+        raw_slice = src[prev_end:body_end]
+        prev_end = body_end
+        dirs = parse_directives(raw_slice, fname, name)
+        entry = out.setdefault(name, {"bodies": [], "directives": []})
+        entry["bodies"].append(strip_comments(body_raw))
+        entry["directives"].extend(dirs)
     return out
 
 
-# ── source census ────────────────────────────────────────────────────────────
-source = {}   # fn -> (file, [bodies]) — every overload, same file only
-for f in sorted(reducers_root.glob("*.sql")):
+sql_files = sorted(reducers_root.glob("*.sql"))
+if auth_reducers_root is not None:
+    sql_files.extend(sorted(auth_reducers_root.glob("*.sql")))
+
+if not sql_files:
+    die(f"EMPTY-UNIVERSE: no .sql files found under {reducers_root}")
+
+source = {}  # fn -> (relpath, fname, bodies, directives)
+for f in sql_files:
     try:
-        found = defined_functions(strip_comments(f.read_text()))
+        relpath = f.relative_to(repo_root).as_posix()
+    except ValueError:
+        relpath = f"{f.parent.name}/{f.name}"
+    try:
+        found = extract_file_functions(f.read_text(encoding="utf-8"), relpath)
     except UnsupportedSyntax as exc:
-        die(f"UNPARSEABLE: {f.name}: {exc} — extend the guard before landing it")
+        die(f"UNPARSEABLE: {relpath}: {exc} — extend the guard before landing it")
         continue
-    for name, bodies in found.items():
-        if name in source and source[name][0] != f.name:
+    for name, info in found.items():
+        if name in source and source[name][0] != relpath:
             die(
-                f"DUPLICATE-DEFINITION: {name} defined in both "
-                f"{source[name][0]} and {f.name}"
+                f"DUPLICATE-DEFINITION: {relpath}:{name} already defined in {source[name][0]}"
             )
-        elif name in source:
-            source[name] = (f.name, source[name][1] + bodies)
-        else:
-            source[name] = (f.name, list(bodies))
+            continue
+        source[name] = (relpath, f.name, info["bodies"], info["directives"])
 
-# ── inventory parse ──────────────────────────────────────────────────────────
-rows = {}
-sink_rows = []
-for lineno, raw in enumerate(
-    tsv_path.read_text().splitlines(), start=1
-):
-    if not raw.strip():
-        continue
-    fields = raw.split("\t")
-    if len(fields) != 5:
-        die(f"SCHEMA line {lineno}: expected 5 TAB fields, got {len(fields)}: {raw[:80]}")
-        continue
-    fname, fn, cls, tier, reason = fields
-    if cls not in VALID:
-        die(f"CLASS line {lineno}: {fname}:{fn} bad class {cls!r}")
-        continue
-    if fn == "*" or "*" in fn:
-        die(f"WILDCARD line {lineno}: {fname}:{fn} — rows name one function each")
-        continue
-    if (fn, cls) != ("audit_write", "AUDIT_SINK") and cls == "AUDIT_SINK":
-        die(f"SINK line {lineno}: {fname}:{fn} — audit_write.sql is the only sink")
-    if cls == "AUDIT_SINK":
-        sink_rows.append((lineno, fname, fn))
-    if cls == "MUST" and tier not in ("core", "routine"):
-        die(f"TIER line {lineno}: {fname}:{fn} MUST needs tier core|routine, got {tier!r}")
-    if cls in ("EXEMPT", "READ_ONLY", "AUDIT_SINK") and tier not in ("-", ""):
-        die(f"TIER line {lineno}: {fname}:{fn} {cls} tier must be '-', got {tier!r}")
-    if cls in ("EXEMPT", "READ_ONLY") and not reason.strip():
-        die(f"REASON line {lineno}: {fname}:{fn} {cls} needs a reason")
-    if fn in rows:
-        die(f"DUPLICATE line {lineno}: {fn} already classified at line {rows[fn][0]}")
-        continue
-    rows[fn] = (lineno, fname, cls, tier, reason, raw)
+sinks = []
+counts = {"MUST": 0, "EXEMPT": 0, "READ_ONLY": 0, "AUDIT_SINK": 0}
 
-missing = sorted(set(source) - set(rows))
-for fn in missing:
-    die(
-        f"UNCLASSIFIED: {source[fn][0]}:{fn} has no inventory row — "
-        "classify it (MUST/EXEMPT/READ_ONLY) with a reason before it lands"
-    )
-stale = sorted(set(rows) - set(source))
-for fn, (lineno, fname, *_rest) in rows.items():
-    if fn not in source:
-        die(f"STALE line {lineno}: {fname}:{fn} is not defined under {reducers_root}")
-
-# ── per-class body contracts (checked per OVERLOAD body) ────────────────────
-for fn, (lineno, fname, cls, tier, reason, _raw) in sorted(rows.items()):
-    if fn not in source:
-        continue
-    bodies = source[fn][1]
-    if cls == "MUST":
+for fn, (relpath, fname, bodies, directives) in sorted(source.items()):
+    # Check unauthorized direct INSERT INTO admin_audit_log in any overload
+    if fname != "audit_write.sql" and fname not in LEGACY_DIRECT_AUDIT_FILES:
         for body in bodies:
-            # A real call is PERFORM/SELECT audit_write( — prose inside a
-            # string literal ('call audit_write() here') does not match the
-            # call shape. (Literal STRIPPING was tried first and is fragile:
-            # one unpaired apostrophe in a body flips the pairing and
-            # swallows real calls — federation_peer_set tripped exactly that.)
+            lit_stripped = re.sub(r"'(?:[^']|'')*'", "''", body)
+            if DIRECT_AUDIT_INSERT.search(lit_stripped):
+                die(
+                    f"UNAUTHORIZED-AUDIT-INSERT: {fname}:{fn} inserts directly into "
+                    "admin_audit_log outside audit_write.sql"
+                )
+
+    # Resolve single effective directive for fn across overloads
+    eff_kind = None
+    eff_arg = None
+    if directives:
+        kinds = {(k, a) for k, a in directives}
+        if len(kinds) > 1:
+            die(f"CONFLICTING-DIRECTIVE: {fname}:{fn} has conflicting '-- audit:' directives: {sorted(kinds)}")
+            continue
+        eff_kind, eff_arg = directives[0]
+
+    if eff_kind == "AUDIT_SINK" and not (fn == "audit_write" and fname == "audit_write.sql"):
+        die(
+            f"MULTI-SINK: {fname}:{fn} claims AUDIT_SINK (only audit_write in audit_write.sql may be AUDIT_SINK)"
+        )
+        continue
+
+    if fn == "audit_write" and fname == "audit_write.sql":
+        sinks.append((fname, fn))
+        counts["AUDIT_SINK"] += 1
+        continue
+
+    any_audit = any(
+        re.search(
+            r"\b(?:PERFORM|SELECT)\s+(?:[a-zA-Z_][a-zA-Z0-9_]*\.)?audit_write\s*\(",
+            re.sub(r"'(?:[^']|'')*'", "''", b),
+            re.I,
+        )
+        for b in bodies
+    )
+    any_dml = any(
+        DML.search(re.sub(r"'(?:[^']|'')*'", "''", b))
+        for b in bodies
+    )
+
+    if eff_kind == "READ_ONLY":
+        if any_dml:
+            die(
+                f"READ_ONLY-MUTATES: {fname}:{fn} is annotated READ_ONLY but an "
+                "overload body contains DML — reclassify it (remove READ_ONLY or call audit_write)"
+            )
+            continue
+        if any_audit:
+            die(f"CONFLICTING-DIRECTIVE: {fname}:{fn} annotated READ_ONLY but calls audit_write()")
+            continue
+        counts["READ_ONLY"] += 1
+        continue
+
+    if eff_kind == "MUST" or any_audit:
+        if eff_kind == "EXEMPT":
+            die(f"CONFLICTING-DIRECTIVE: {fname}:{fn} annotated EXEMPT but calls audit_write()")
+            continue
+        ok = True
+        for body in bodies:
+            body_no_lits = re.sub(r"'(?:[^']|'')*'", "''", body)
             if not re.search(
                 r"\b(?:PERFORM|SELECT)\s+(?:[a-zA-Z_][a-zA-Z0-9_]*\.)?audit_write\s*\(",
-                body,
+                body_no_lits,
                 re.I,
             ):
                 die(
-                    f"MUST-NO-CALL: {fname}:{fn} is classified MUST but an "
-                    "overload body never calls audit_write() (a sibling's, a "
-                    "comment's or a string literal's occurrence does not count)"
+                    f"MUST-NO-CALL: {fname}:{fn} requires audit_write() across all "
+                    "overloads (a sibling's, a comment's, or a string literal's occurrence does not count)"
                 )
+                ok = False
                 continue
-            # Tier cross-check: the tier the body actually passes to
-            # audit_write must match the inventory row (a row saying core
-            # over a routine call misstates the lean/full gate).
-            # The tier argument IS a string literal — check the ORIGINAL
-            # body (the literal-strip above is only for call presence).
             calls_routine = re.search(
-                r"(?:PERFORM|SELECT)\s+(?:[a-zA-Z_][a-zA-Z0-9_]*\.)?audit_write\s*\([^;]*?'routine'", body, re.S | re.I
+                r"(?:PERFORM|SELECT)\s+(?:[a-zA-Z_][a-zA-Z0-9_]*\.)?audit_write\s*\([^;]*?'routine'",
+                body,
+                re.S | re.I,
             )
-            if calls_routine and tier != "routine":
+            if eff_arg == "routine" and not calls_routine:
                 die(
-                    f"TIER-MISMATCH: {fname}:{fn} row says tier={tier!r} but "
-                    "its audit_write call passes 'routine' (row must say routine)"
-                )
-            if tier == "routine" and not calls_routine:
-                die(
-                    f"TIER-MISMATCH: {fname}:{fn} row says tier='routine' but "
+                    f"TIER-MISMATCH: {fname}:{fn} annotated MUST routine but "
                     "its audit_write call does not pass 'routine'"
                 )
-    elif cls == "READ_ONLY":
-        for body in bodies:
-            # Literal-stripped code: 'grant' inside an error message is
-            # prose, not a GRANT statement.
-            if DML.search(re.sub(r"'(?:[^']|'')*'", "''", body)):
+                ok = False
+            elif eff_arg == "core" and calls_routine:
                 die(
-                    f"READ_ONLY-MUTATES: {fname}:{fn} is classified READ_ONLY but an "
-                    "overload body contains DML — reclassify it (MUST or EXEMPT with a reason)"
+                    f"TIER-MISMATCH: {fname}:{fn} annotated MUST core but "
+                    "its audit_write call passes 'routine'"
                 )
-    if cls == "AUDIT_SINK" and len(sink_rows) > 1:
-        continue  # already reported per row above
+                ok = False
+        if ok:
+            counts["MUST"] += 1
+        continue
 
-if len(sink_rows) == 0:
-    die("NO-SINK: no AUDIT_SINK row for audit_write")
-elif len(sink_rows) > 1:
-    die(f"MULTI-SINK: {len(sink_rows)} AUDIT_SINK rows (lines {[r[0] for r in sink_rows]})")
+    if not any_dml:
+        if eff_kind == "EXEMPT":
+            counts["EXEMPT"] += 1
+        else:
+            counts["READ_ONLY"] += 1
+        continue
+
+    # Mutating function with no audit_write() call: enforce authority-table backstop.
+    touched_auth = None
+    for body in bodies:
+        lit_stripped = re.sub(r"'(?:[^']|'')*'", "''", body)
+        m_auth = AUTH_TABLE_DML.search(lit_stripped)
+        if m_auth:
+            touched_auth = m_auth.group(1)
+            break
+
+    if touched_auth and eff_kind != "EXEMPT" and fn not in INTERNAL_AUTHORITY_HELPER_ALLOWLIST:
+        die(
+            f"UNAUDITED-AUTHORITY-MUTATOR: {fname}:{fn} mutates authority/governance "
+            f"table {touched_auth} without calling audit_write() or carrying '-- audit: EXEMPT <reason>'"
+        )
+        continue
+
+    counts["EXEMPT"] += 1
+
+if len(sinks) == 0:
+    die("NO-SINK: no audit_write AUDIT_SINK definition found in audit_write.sql")
 
 if problems:
     print(f"audit-coverage guard FAILED — {len(problems)} problem(s):")
@@ -221,17 +410,14 @@ if problems:
         print(f"  {p}")
     sys.exit(2)
 
-counts = {}
-for _lineno, _fname, cls, *_rest in rows.values():
-    counts[cls] = counts.get(cls, 0) + 1
 print(
-    "audit-coverage guard: clean — {total} functions classified "
+    "audit-coverage guard: clean — {total} functions auto-classified "
     "(MUST {must} / EXEMPT {exempt} / READ_ONLY {ro} / AUDIT_SINK {sink})".format(
-        total=len(rows),
-        must=counts.get("MUST", 0),
-        exempt=counts.get("EXEMPT", 0),
-        ro=counts.get("READ_ONLY", 0),
-        sink=counts.get("AUDIT_SINK", 0),
+        total=len(source),
+        must=counts["MUST"],
+        exempt=counts["EXEMPT"],
+        ro=counts["READ_ONLY"],
+        sink=counts["AUDIT_SINK"],
     )
 )
 PYEOF

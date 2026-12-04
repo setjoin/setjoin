@@ -1,6 +1,7 @@
 -- Identity source catalog authority. The HTTP layer supplies RBAC; this
 -- reducer owns capability validation, generation CAS, audit evidence, and the
 -- immutable source-key contract.
+-- audit: EXEMPT IdP-sync/JIT machine flow keyed to external provider events
 CREATE OR REPLACE FUNCTION identity_source_upsert(
     p_actor BIGINT,
     p_id BIGINT,

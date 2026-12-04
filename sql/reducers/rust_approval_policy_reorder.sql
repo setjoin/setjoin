@@ -1,4 +1,5 @@
 -- Go's two-pass reorder, scoped by consumer and current governed authority.
+-- audit: EXEMPT caller-audited at tier core in Rust gateway (approvals.rs)
 CREATE OR REPLACE FUNCTION rust_approval_policy_reorder(p_actor bigint,p_body jsonb)
 RETURNS bigint LANGUAGE plpgsql VOLATILE SECURITY INVOKER AS $$
 DECLARE v_id bigint; v_ord bigint;

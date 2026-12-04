@@ -1,4 +1,5 @@
 -- Frozen-Go policy UPDATE data transaction; audit is separately best effort.
+-- audit: EXEMPT caller-audited at tier core in Rust gateway (approvals.rs)
 CREATE OR REPLACE FUNCTION rust_approval_policy_update(p_actor bigint,p_id bigint,p_body jsonb)
 RETURNS bigint LANGUAGE plpgsql VOLATILE SECURITY INVOKER AS $$
 DECLARE v_count bigint;
