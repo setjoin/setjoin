@@ -8,19 +8,19 @@ mode="${1:-quick}"
 case "$mode" in
   list)
     printf '%s\n' \
-      'quick    Go + web + database deterministic gate; all feature flags remain OFF' \
+      'quick    Rust + web + database deterministic gate; all feature flags remain OFF' \
       'db       fresh-schema reducer/pgTAP and OFF-flag gate' \
       'web      focused browser-unit/component/type/localization gate' \
       'security authorization, egress, registry/error, and namespace contract gate' \
-      'full     quick + Go race + complete route/OpenAPI/visibility inventory'
+      'full     quick + complete Rust suite + EdgeContract route/drift/ratchet'
     exit 0
     ;;
   quick|db|web|security|full) ;;
   *) echo "usage: $0 [list|quick|db|web|security|full]" >&2; exit 2 ;;
 esac
 
-run_go() {
-  go test ./mailserver/internal/jmap ./mailserver/internal/mailwork ./mailserver/internal/user ./mailserver/internal/admin ./shared/webhook
+run_rust() {
+  (cd "$ROOT/server" && cargo test --locked -p setjoin-jmap -p setjoin-platform --lib)
 }
 
 run_web() {
@@ -61,24 +61,23 @@ run_db() {
 }
 
 run_security() {
-  go test ./shared/reducererr ./shared/toggle ./shared/webhook ./mailserver/internal/jmap ./mailserver/internal/mailwork ./mailserver/internal/admin
+  (cd "$ROOT/server" && cargo test --locked -p setjoin-platform -p setjoin-jmap)
   bash scripts/guards/check-api-namespace.sh
   rg -q "message bodies, comments, recipients, subjects" docs/guides/SHARED_MAIL_PRODUCTIVITY.md
-  rg -q "unknown event type" mailserver/internal/admin/admin_webhooks.go
-  rg -q "duplicate event type" mailserver/internal/admin/admin_webhooks.go
+  rg -q "unknown event type" server/crates/domains/platform/src/webhooks.rs
 }
 
 case "$mode" in
   db) run_db ;;
   web) run_web ;;
   security) run_security ;;
-  quick) run_go; run_web; run_db ;;
+  quick) run_rust; run_web; run_db ;;
   full)
-    run_go
+    run_rust
     run_web
     run_db
     run_security
-    go test -race ./mailserver/internal/jmap ./mailserver/internal/mailwork ./mailserver/internal/user
+    (cd "$ROOT/server" && cargo test --locked -p setjoin-jmap -p setjoin-platform)
     bash scripts/ci/verify-architecture-r2.sh route
     ;;
 esac

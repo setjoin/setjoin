@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # post-upgrade-smoke.sh — fast (<5 min warm) environment-compatibility smoke
-# for after a toolchain upgrade (brew upgrade, apt dist-upgrade, Node/Go/PG
+# for after a toolchain upgrade (brew upgrade, apt dist-upgrade, Node/Rust/PG
 # bumps). NOT a substitute for the full gate (scripts/test.sh): this checks
 # that the ENVIRONMENT still works — the full gate checks that the CODE
 # still works. Proposed by the 2026-07-18 test-suite review; exercises the
 # exact surfaces a package upgrade breaks: binary presence/versions, the
 # OpenSSL features install.sh uses, npm install/typecheck/production build,
-# Go compile + vet + linter startup, a fresh PG schema load (pgtap,
+# Rust production build + check, a fresh PG schema load (pgtap,
 # pgcrypto, RLS), and a core-reducer pgTAP sample.
 #
 # Usage: bash scripts/deploy/post-upgrade-smoke.sh
@@ -30,11 +30,10 @@ say() { printf '\n\033[1m== %s ==\033[0m\n' "$*"; }
 
 say "1/5 toolchain presence + versions"
 bash "$ROOT/scripts/deploy/preflight.sh" --tools
-for tool in golangci-lint pg_dump perl openssl flock pg_prove; do
+for tool in cargo rustc pg_dump perl openssl flock pg_prove; do
   command -v "$tool" >/dev/null || { echo "MISSING: $tool"; exit 1; }
 done
-go version; node --version; npm --version
-golangci-lint version | head -1
+rustc --version; cargo --version; node --version; npm --version
 openssl version
 psql -h "$PG_HOST" -p "$PG_PORT" -U "$PG_USER" -d postgres -Atc 'SHOW server_version'
 
@@ -59,12 +58,11 @@ say "3/5 webmail: typecheck + PRODUCTION build + one vitest smoke (Node-major ca
 )
 echo "webmail OK"
 
-say "4/5 Go: production build + compile-only test sweep + linter startup"
+say "4/5 Rust: production build + workspace compile-only check"
 bash "$ROOT/scripts/ci/build.sh" >/dev/null
-(cd "$ROOT/mailserver" && go test -run '^$' ./internal/imap ./internal/jmap ./internal/smtp >/dev/null)
-(cd "$ROOT/authserver" && go test -run '^$' ./internal/... >/dev/null 2>&1 || true)
-(cd "$ROOT/mailserver" && golangci-lint run ./cmd/mailserverd >/dev/null)
-echo "go toolchain OK"
+(cd "$ROOT/server" && cargo test --locked --no-run -p setjoin-gateway -p setjoin-auth >/dev/null)
+(cd "$ROOT/server" && cargo check --locked --workspace >/dev/null)
+echo "rust toolchain OK"
 
 say "5/5 fresh PG schema load (pgtap/pgcrypto/RLS) + core-reducer pgTAP sample"
 DB_NAME="$SMOKE_DB" DB_HOST="$PG_HOST" DB_PORT="$PG_PORT" DB_USER="$PG_USER" \

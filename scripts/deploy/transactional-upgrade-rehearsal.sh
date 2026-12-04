@@ -40,9 +40,8 @@ run_phase() {
     "$name" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >"$checkpoint"
 }
 
-go_continuity() {
-  (cd "$ROOT/shared" && go test ./continuity/...)
-  (cd "$ROOT/mailserver" && go test ./internal/continuity/... ./internal/mailrecovery/... ./internal/jmap/... ./cmd/mailserverd/... ./api/...)
+rust_continuity() {
+  (cd "$ROOT/server" && cargo test --locked -p setjoin-updater && cargo test --locked -p setjoin-gateway --test suite_recovery)
 }
 
 database_continuity() {
@@ -75,7 +74,7 @@ contracts() {
 
 deterministic() {
   install -d -m 0700 "$EVIDENCE"
-  run_phase go-continuity go_continuity
+  run_phase rust-continuity rust_continuity
   run_phase database-continuity database_continuity
   run_phase native-continuity native_continuity
   run_phase web-continuity web_continuity

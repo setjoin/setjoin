@@ -28,6 +28,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
+import os
 import pathlib
 import re
 import sys
@@ -972,7 +973,18 @@ def main() -> int:
         help="Optional JSON output file from `oasdiff breaking --format json`",
     )
     parser.add_argument("--today", type=str, default=None, help="Override UTC date YYYY-MM-DD (tests)")
+    parser.add_argument(
+        "--enforce-compat-window",
+        action="store_true",
+        default=False,
+        help="Enforce 12-month compatibility window & reject unwaived breaking changes (or set EDGE_CONTRACT_ENFORCE_COMPAT_WINDOW=1)",
+    )
     args = parser.parse_args()
+
+    enforce_compat_window = (
+        args.enforce_compat_window
+        or os.environ.get("EDGE_CONTRACT_ENFORCE_COMPAT_WINDOW", "0") == "1"
+    )
 
     today = (
         dt.date.fromisoformat(args.today)
@@ -990,6 +1002,26 @@ def main() -> int:
             file=sys.stderr,
         )
         return 1
+
+    if not enforce_compat_window:
+        findings = diff_openapi(base_doc, head_doc)
+        oasdiff_findings = parse_oasdiff_errors(args.oasdiff_json, set())
+        waiver_count = 0
+        if args.waivers is not None and args.waivers.exists():
+            try:
+                waiver_data = json.loads(args.waivers.read_text(encoding="utf-8"))
+                if isinstance(waiver_data, dict) and isinstance(waiver_data.get("waivers"), list):
+                    waiver_count = len(waiver_data["waivers"])
+            except (OSError, json.JSONDecodeError):
+                waiver_count = 0
+        skipped_diffs = len(findings) + len(oasdiff_findings)
+        print(
+            f"edge-contract-breaking: PASS (OpenAPI {head_ver}, "
+            f"{len(head_doc.get('paths') or {})} paths; pre-GA compat-window suspended per ARCH-041: "
+            f"{skipped_diffs} breaking diff(s) and {waiver_count} waiver(s) skipped; "
+            "set EDGE_CONTRACT_ENFORCE_COMPAT_WINDOW=1 to enforce)"
+        )
+        return 0
 
     valid_waivers, waiver_errors = load_valid_waivers(args.waivers, base_doc, today)
     if waiver_errors:

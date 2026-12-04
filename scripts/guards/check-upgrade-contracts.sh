@@ -224,7 +224,7 @@ routes=(
   "/recovery/uploads"
 )
 for route in "${routes[@]}"; do
-  grep -Fq "/api$route:" "$ROOT/api/openapi.yaml" || {
+  grep -Fq "/api$route:" "$ROOT/server/crates/domains/static/assets/openapi.full.yaml" || {
     echo "[upgrade-contract] OpenAPI missing /api$route" >&2; exit 1;
   }
 done

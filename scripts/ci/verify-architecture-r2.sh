@@ -196,12 +196,12 @@ run_with_evidence() {
 }
 
 route_verdict() {
-  bash "$ROOT/scripts/guards/check-openapi-coverage.sh"
-  bash "$ROOT/scripts/guards/check-openapi-visibility.sh"
+  bash "$ROOT/scripts/guards/check-edge-contract-drift.sh"
+  bash "$ROOT/scripts/guards/check-edge-contract-ratchet.sh"
 }
 route_self_test() {
-  bash "$ROOT/scripts/guards/check-openapi-coverage.sh" --self-test
-  bash "$ROOT/scripts/guards/check-openapi-visibility.sh" --self-test
+  bash "$ROOT/scripts/guards/check-edge-contract-drift-selftest.sh"
+  bash "$ROOT/scripts/guards/check-edge-contract-ratchet-selftest.sh"
 }
 
 app_verdict() { bash "$ROOT/scripts/guards/check-app-catalog.sh"; }
@@ -262,8 +262,7 @@ run_registry_db() {
   ARCH_R2_TEST_MODE=1 DB_NAME="$db" bash "$ROOT/scripts/ci/run-pgtap-evidence.sh" \
     test-results/pgtap/feature-toggle-registry.tap -d "$db" \
     "$ROOT/sql/tests/feature_toggle_registry.pg"
-  (cd "$ROOT/shared" && DB_DSN="$dsn" go test ./toggle -run 'TestRegistryLegacyWriteAndCutoverSerialize')
-  (cd "$ROOT/mailserver" && DB_OWNER_DSN="$dsn" go test ./internal/updater -run 'Test(PGFeatureRegistryStateReadsInstalledV183|FeatureRegistryContractPreflightPostCommitAndRollback|U2PreflightRefusesIncompatibleEnforceBeforeHostAction)')
+  (cd "$ROOT/server" && DB_DSN="$dsn" DB_OWNER_DSN="$dsn" cargo test --locked -p setjoin-platform -p setjoin-updater)
   evidence_dir="$ROOT/test-results/toggle-registry"
   mkdir -p "$evidence_dir"
   evidence_tmp="$(mktemp "$evidence_dir/.compatibility.XXXXXX")"

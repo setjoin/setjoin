@@ -73,10 +73,13 @@ openssl req -x509 -newkey rsa:2048 \
 echo "  TLS cert: OK"
 
 # ── 3. Build binaries ───────────────────────────────────────────────────
-echo "  Building authserver..."
-(cd "$ROOT/authserver" && go build -o "$TEST_DIR/authserverd" ./cmd/authserverd) 2>&1 | tail -1
-echo "  Building mailserver gateway..."
-(cd "$ROOT/mailserver" && go build -o "$TEST_DIR/mailserverd" ./cmd/mailserverd) 2>&1 | tail -1
+echo "  Building setjoin-auth..."
+(cd "$ROOT/server" && cargo build --locked -p setjoin-auth) 2>&1 | tail -1
+echo "  Building setjoin-server (setjoin-gateway)..."
+(cd "$ROOT/server" && cargo build --locked -p setjoin-gateway) 2>&1 | tail -1
+rust_target="${CARGO_TARGET_DIR:-$ROOT/server/target}"
+cp -f "$rust_target/debug/setjoin-auth" "$TEST_DIR/setjoin-auth"
+cp -f "$rust_target/debug/setjoin-server" "$TEST_DIR/setjoin-server"
 
 # ── 4. Fresh database ───────────────────────────────────────────────────
 echo "  Dropping old test database (if exists)..."
@@ -231,12 +234,12 @@ if ! kill -0 $WEED_FILER_PID 2>/dev/null; then
 fi
 echo "  SeaweedFS filer: OK (pid $WEED_FILER_PID)"
 
-# ── 9. Start authserver ─────────────────────────────────────────────────
+# ── 9. Start setjoin-auth ─────────────────────────────────────────────────
 echo ""
-echo "  Starting authserver (127.0.0.1:8443, internal only)..."
+echo "  Starting setjoin-auth (127.0.0.1:8443, internal only)..."
 LISTEN_ADDR="127.0.0.1:8443" \
-SETJOINT_CONFIG="$TEST_DIR/config.yaml" \
-  "$TEST_DIR/authserverd" \
+SETJOIN_CONFIG="$TEST_DIR/config.yaml" \
+  "$TEST_DIR/setjoin-auth" \
   >"$TEST_DIR/authserver.log" 2>&1 &
 AUTH_PID=$!
 sleep 2
@@ -252,8 +255,8 @@ echo "  Authserver: OK (pid $AUTH_PID)"
 
 # ── 10. Start gateway ────────────────────────────────────────────────────
 echo "  Starting gateway (h2c on :8443)..."
-SETJOINT_CONFIG="$TEST_DIR/config.yaml" \
-  "$TEST_DIR/mailserverd" \
+SETJOIN_CONFIG="$TEST_DIR/config.yaml" \
+  "$TEST_DIR/setjoin-server" \
   >"$TEST_DIR/gateway.log" 2>&1 &
 GW_PID=$!
 sleep 3

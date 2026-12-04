@@ -54,8 +54,8 @@ if(result.mode!=='self-test'||result.verdict!=='pass') process.exit(1);
 NODE
 done
 
-# DB-backed auth completion must fail before Go when the disposable PostgreSQL
-# prerequisite is unavailable; it may never degrade into testsupport t.Skip.
+# DB-backed auth completion must fail before Cargo when the disposable PostgreSQL
+# prerequisite is unavailable; it may never degrade into a skipped test.
 mkdir -p "$tmp/nodb-bin"
 printf '%s\n' '#!/usr/bin/env bash' 'exit 1' >"$tmp/nodb-bin/pg_isready"
 chmod +x "$tmp/nodb-bin/pg_isready"
@@ -66,7 +66,7 @@ set -e
 [[ "$status" -eq 1 ]] || fail "auth missing-DB exit=$status, want 1"
 grep -q '^E_ARCH_R3_PREREQUISITE problem=' "$tmp/auth-nodb.err" || fail "auth missing-DB lacks fail-closed diagnostic"
 grep -q 'REQUIRE_DB=1' "$VERIFY" || fail "auth lane does not force DB-backed fixtures"
-grep -q "Action === 'skip'" "$VERIFY" || fail "auth lane does not reject skipped required tests"
+grep -q -- '-SKIP' "$VERIFY" || fail "auth lane does not reject skipped required tests"
 
 for code in E_ARCH_R3_AAL2 E_ARCH_R3_AUTH_ORDER E_ARCH_R3_CHECKPOINT_AHEAD \
   E_ARCH_R3_WEBHOOK_AUDIENCE E_ARCH_R3_MAM_PARITY E_ARCH_R3_CHAT_STALE \
@@ -92,10 +92,10 @@ find "$tmp/results" -name '*.tmp' -o -name '.latest.json.*' | grep -q . && fail 
 mkdir -p "$tmp/bin" "$tmp/failure-results"
 printf '%s\n' \
   '#!/usr/bin/env bash' \
-  'if [[ "${1:-}" == "version" || "${1:-}" == "--version" ]]; then echo "go version planted"; exit 0; fi' \
-  'echo "planted Go test failure" >&2' \
-  'exit 9' >"$tmp/bin/go"
-chmod +x "$tmp/bin/go"
+  'if [[ "${1:-}" == "version" || "${1:-}" == "--version" ]]; then echo "cargo planted"; exit 0; fi' \
+  'echo "planted Cargo test failure" >&2' \
+  'exit 9' >"$tmp/bin/cargo"
+chmod +x "$tmp/bin/cargo"
 set +e
 PATH="$tmp/bin:$PATH" ARCH_R3_RESULTS_ROOT="$tmp/failure-results" bash "$VERIFY" aal2 >"$tmp/failure.out" 2>"$tmp/failure.err"
 status=$?
@@ -110,7 +110,7 @@ const fs = require('node:fs');
 const m = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
 const log = fs.readFileSync(process.argv[2].replace(/manifest\.json$/, 'output.log'), 'utf8');
 if (m.verdict !== 'failed' || m.diagnosticCode !== 'E_ARCH_R3_AAL2') process.exit(1);
-if (!log.includes('planted Go test failure') || !log.includes('E_ARCH_R3_AAL2')) process.exit(1);
+if (!log.includes('planted Cargo test failure') || !log.includes('E_ARCH_R3_AAL2')) process.exit(1);
 NODE
 
 set +e

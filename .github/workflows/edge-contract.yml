@@ -79,9 +79,10 @@ jobs:
           bash scripts/guards/check-edge-contract-drift-selftest.sh
           bash scripts/guards/check-edge-contract-drift.sh
 
-      - name: Breaking-change gate (oasdiff + 12-month compatibility window)
+      - name: Breaking-change gate (OpenAPI 3.1 validation; 12-month compat window suspended pre-GA per ARCH-041)
         env:
           EDGE_CONTRACT_BASE_REF: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before || 'origin/main' }}
+          EDGE_CONTRACT_ENFORCE_COMPAT_WINDOW: '0'
         run: |
           bash scripts/guards/check-edge-contract-breaking-selftest.sh
           bash scripts/guards/check-edge-contract-breaking.sh

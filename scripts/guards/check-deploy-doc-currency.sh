@@ -144,7 +144,6 @@ declare -A NON_KOANF_ALLOW=(
 declare -A DOCUMENTED_SYMBOL_SOURCE=(
   [REWIND_ATTEMPT]="$ROOT/scripts/deploy/transactional-upgrade-rehearsal.sh"
   [RUN_PREFIX]="$ROOT/scripts/deploy/unified-deployment-readiness.sh"
-  [E_ROUTE_UNDOCUMENTED]="$ROOT/scripts/guards/check-openapi-coverage.sh"
   [RAIL_APPS]="$ROOT/webmail/src/lib/nav/navConfig.ts"
   [E_ARCH_R2_METRICS]="$ROOT/scripts/guards/check-architecture-r2-dx-metrics.sh"
   # TRUSTED_PROXY_IP (TRUSTED_PROXY_DEPLOYMENT.md): exact peer trust boundary read

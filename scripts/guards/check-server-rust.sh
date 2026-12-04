@@ -16,17 +16,14 @@
 #      Includes shared auth runtime/protocol admission in crates/threat (#420).
 #      Includes the CI-only setjoin-release and shared release-format crate (#357),
 #      and the standalone setjoin-updater process/installer oracles (#358).
-#   2. server/pilot/                  — Seen-intent pilot (own package + lockfile, sha2 =0.11.1)
-#   3. server/tools/schema-simulation — independent tooling workspace (Rust 1.99, resolver 3)
-#   4. server/tools/bench-mark-read   — #217 Rust-vs-Go mark-read harness (own package, std only)
+#   2. server/tools/bench-mark-read   — #217 Rust-vs-Go mark-read harness (own package, std only)
 # The workspace runs `--no-fail-fast`, so one red binary no longer skips every later suite
 # (the lane is still red; the full list of failing targets is reported once, #421).
 # A failing, ignored, or non-compiling test, a stale lockfile, or a root that
-# runs zero tests is red. schema-simulation and bench-mark-read have no external
-# dependencies and always run --offline. The workspace (setjoin-pg: tokio-postgres + deadpool-postgres;
-# setjoin-gateway: hyper + hyper-util + tokio) and
-# the pilot run --offline when their locked dependencies are already in the
-# cargo cache; otherwise each fetches the exact locked versions once
+# runs zero tests is red. bench-mark-read has no external
+# dependencies and always runs --offline. The workspace (setjoin-pg: tokio-postgres + deadpool-postgres;
+# setjoin-gateway: hyper + hyper-util + tokio) runs --offline when its locked dependencies are already in the
+# cargo cache; otherwise it fetches the exact locked versions once
 # (`cargo fetch --locked`) and then tests --offline. setjoin-pg's DB-backed
 # tests read TEST_DB_DSN/DB_DSN (+ DB_APP_DSN): absent → each prints
 # `SETJOIN-PG-DB-SKIP (reason=no-dsn)`; REQUIRE_DB=1 turns that into a failure.
@@ -67,7 +64,7 @@ source "$(dirname "$0")/../_base.sh"
 CARGO="${SERVER_RUST_CARGO:-cargo}"
 
 # leak_guard on|off: on the parallel lane every test owns a cloned database and the base
-# database is only for the serial stages (doc tests, pilot, schema-simulation). While the
+# database is only for the serial stages (doc tests, bench-mark-read). While the
 # nextest run and the adequacy gate are going the base refuses connections, so a test whose
 # connection the wrapper did not re-point (a DSN assembled from parts, a scrubbed child env)
 # fails with "not currently accepting connections" instead of silently sharing the base.
@@ -324,7 +321,7 @@ check_tree() {
   # only LANE_ADEQUACY_ENTRIES, and skip the workspace test run. Never a lane result.
   local subset="${LANE_ADEQUACY_ONLY:-}"
   # SERVER_RUST_STAGES (hosted CI spreads the lane over jobs): static (guards, cargo-deny, guard
-  # tests), workspace (nextest), roots (pilot, schema-simulation, bench-mark-read, plus the doc
+  # tests), workspace (nextest), roots (bench-mark-read, plus the doc
   # tests when the workspace stage runs elsewhere), adequacy. Default: every stage.
   local stages=",${SERVER_RUST_STAGES:-static,workspace,roots,adequacy},"
   if [[ -z "$subset" ]]; then
@@ -350,8 +347,6 @@ check_tree() {
       if [[ "$stages" != *,workspace,* ]]; then
         run_root "$base" "workspace-doc" auto || rc=1
       fi
-      run_root "$base/pilot" "pilot" auto || rc=1
-      run_root "$base/tools/schema-simulation" "schema-simulation" offline || rc=1
       run_root "$base/tools/bench-mark-read" "bench-mark-read" offline || rc=1
       if [[ "${REQUIRE_DB:-}" == 1 ]]; then
         echo "== server-rust: SAML ACS mutant rejections (#328)"
@@ -370,8 +365,8 @@ check_tree() {
   fi
   if [[ -n "${TEST_DB_DSN:-${DB_DSN:-}}" || "${REQUIRE_DB:-}" == 1 ]]; then
     # The gate runs every replay and mutant in its own process. On the parallel lane each one gets its own
-    # cloned database, like the nextest run, instead of the shared base that the doc tests,
-    # pilot and schema-simulation have already written to (a leftover audit row broke the
+    # cloned database, like the nextest run, instead of the shared base that the doc tests
+    # have already written to (a leftover audit row broke the
     # chain check of `saml_oracle::unlink_floor_cross_tenant` there). `cargo test` hands the
     # test binary to the runner, and the runner is the same wrapper nextest uses.
     local keep_going=() coverage=(--coverage)

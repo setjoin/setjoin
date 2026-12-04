@@ -52,7 +52,7 @@ echo "Gateway: $GATEWAY"
 if [ -z "$TOKEN" ]; then
     echo ""
     echo "No SCIM token provided. Create one with:"
-    echo "  DB_DSN=\"\$DB_DSN\" go run ./cmd/mailctl scim create-token --name test-scim-integration"
+    echo "  (cd server && DB_DSN=\"\$DB_DSN\" cargo run --locked -p setjoin-mailctl -- scim create-token --name test-scim-integration)"
     echo ""
     echo "Then pass it as the second argument:"
     echo "  bash scripts/dev/test-scim.sh http://localhost:80 <token>"

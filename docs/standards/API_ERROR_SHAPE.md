@@ -28,9 +28,9 @@ clients — anything served under `/api` or a pinned JSON prefix, see
 ## The published contract
 
 The wire shape is documented once, formally, at
-`api/openapi.yaml` → `#/components/schemas/Problem`. That schema
+`contracts/edge/openapi/edge.v1.yaml` (RFC 9457 `ProblemDetails`) and in the legacy full surface at `server/crates/domains/static/assets/openapi.full.yaml` → `#/components/schemas/Problem`. That schema
 is what clients (and this doc) should treat as canonical; this file explains
-the Go-side plumbing that produces it.
+the legacy plumbing that produced it.
 
 ## Carve-outs (legitimate non-`Problem` responses)
 
