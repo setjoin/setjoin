@@ -813,7 +813,7 @@ async fn agent_admin_governance_and_audit_export_end_to_end() {
         .get(0);
     make_user_admin(&owner, mix_admin_id, dom_a_role_id, None, org_admin_id).await;
     make_user_admin(&owner, mix_admin_id, mix_global_role_id, None, org_admin_id).await;
-    let mix_admin_jwt = login_bearer(&client, &base, mix_admin_email, password).await;
+    let mix_admin_jwt = login(&client, &base, mix_admin_email, password).await;
     let mix_revoke_b = client
         .post(format!("{base}/api/admin/agent/grants/{grant_b_id}/revoke"))
         .header("authorization", format!("Bearer {mix_admin_jwt}"))
