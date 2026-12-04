@@ -196,6 +196,19 @@ for JUNIT in "$ROOT/server/target/nextest/lane/junit.xml" "${CARGO_TARGET_DIR:-/
   [[ -f "$JUNIT" ]] && { cp "$JUNIT" "$ART/junit.xml"; break; }
 done
 
+if [[ "$rc" -eq 0 && -n "${LANE_SHARD_COVERAGE_PROF_DIR:-}" && -f "$ART/binaries.json" ]]; then
+  stamp "export-rust-shard-coverage.py"
+  extract_root="${SERVER_RUST_NEXTEST_EXTRACT_TO:-$ROOT/server}"
+  if ! python3 "$ROOT/scripts/ci/export-rust-shard-coverage.py" \
+    --prof-dir "$LANE_SHARD_COVERAGE_PROF_DIR" \
+    --binaries "$ART/binaries.json" \
+    --extract-root "$extract_root" \
+    --clean \
+    --output "$ART/rust-coverage.json" 2>&1 | tee -a "$ART/lane.log"; then
+    rc=1
+  fi
+fi
+
 # ── leak sweep: only this lane's clones and pool slots ───────────────────────────────
 cleanup_lane_pool
 trap - EXIT

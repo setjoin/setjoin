@@ -99,6 +99,7 @@ def main():
     parser.add_argument("--results", type=Path, required=True)
     parser.add_argument("--shards", type=int, required=True)
     parser.add_argument("--coverage-shards", type=int, default=0)
+    parser.add_argument("--verify-rust-coverage", action="store_true")
     args = parser.parse_args()
     shards = [f"lane-result-shard-{k}" for k in range(1, args.shards + 1)]
     coverage = [f"lane-result-coverage-{k}" for k in range(1, args.coverage_shards + 1)]
@@ -160,6 +161,15 @@ def main():
                                       r"^coverage summary: (\d+) entries measured()$")
         if found != args.shards or measured != entries:
             problems.append(f"coverage: {found}/{args.shards} shard summaries, {measured} measured, manifest {entries}")
+    if args.verify_rust_coverage:
+        for name in shards:
+            cov_file = args.results / name / "rust-coverage.json"
+            try:
+                cov_doc = json.loads(cov_file.read_text())
+                if not isinstance(cov_doc.get("data"), list) or not cov_doc["data"]:
+                    problems.append(f"{name}: rust-coverage.json has empty or invalid data")
+            except (OSError, ValueError, AttributeError):
+                problems.append(f"{name}: missing or unreadable rust-coverage.json")
     print(f"### server-rust lane: {len(seen)} tests over {args.shards} shards, {replays} replays"
           + (f", {entries} coverage entries over {args.coverage_shards} shards"
              if coverage else f", {entries} coverage entries (single-pass)"))
