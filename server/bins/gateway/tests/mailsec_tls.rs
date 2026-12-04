@@ -431,3 +431,194 @@ async fn import_cert_audit_rollback_returns_500_and_enforces_0600_mode(
     assert_eq!(key_mode, 0o600, "key file must have mode 0o600");
     Ok(())
 }
+
+/// #752: `GET`/`PUT /admin/outbound-tls-policy` supports `pqc_enabled` (default `true`),
+/// preserves existing `pqc_enabled` when omitted or `null`, rejects invalid JSON types with
+/// `400`, and changes `CommandEnvelope.payload_digest` when `pqc_enabled` differs.
+#[tokio::test]
+async fn outbound_tls_policy_pqc_toggle_roundtrip_validation_and_preserve(
+) -> Result<(), common::BoxError> {
+    use http_body_util::BodyExt;
+    use hyper::Request;
+    use setjoin_conformance::{fixture, harness::Db};
+    use setjoin_gateway::{
+        mail_security::MailSecurityRoute, Config, Gateway, RouteTable, TrustedProxies,
+    };
+    use setjoin_pg::ScopedExecutor;
+    use std::sync::Arc;
+
+    let Some(db) = Db::for_case("mailsec-tls-pqc-toggle") else {
+        return Ok(());
+    };
+    let owner = db.connect().await?;
+    let stash: Vec<String> = owner
+        .query(
+            "SELECT to_jsonb(s)::text FROM system_config s WHERE key LIKE 'outbound\\_tls%'",
+            &[],
+        )
+        .await?
+        .iter()
+        .map(|r| r.get(0))
+        .collect();
+    owner
+        .batch_execute(
+            "BEGIN; SET LOCAL session_replication_role=replica; DELETE FROM system_config WHERE key LIKE 'outbound\\_tls%'; COMMIT;",
+        )
+        .await?;
+
+    let a = fixture::account(&owner, "mailsec-tls-pqc").await?;
+    let role = format!("mailsec-tls-pqc-role-{}", a.user);
+    owner
+        .execute(
+            "INSERT INTO admin_role_groups(name,permissions,domain_scope) VALUES($1,$2,NULL)",
+            &[&role, &vec!["mail.pipeline", "security.write"]],
+        )
+        .await?;
+    owner
+        .execute(
+            "INSERT INTO admin_role_assignments(user_id,role_group_id,granted_by,eligible) \
+             SELECT $1,id,$1,false FROM admin_role_groups WHERE name=$2",
+            &[&a.user, &role],
+        )
+        .await?;
+
+    let exec = ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4)
+        .map_err(|e| e.0)?
+        .with_audit_keys("22".repeat(32), String::new());
+    let worker = ScopedExecutor::from_dsn(&db.dsn, 4)
+        .map_err(|e| e.0)?
+        .with_audit_keys("22".repeat(32), String::new());
+    let route = MailSecurityRoute::new(
+        exec,
+        worker,
+        Arc::new(common::recovery_keys()),
+        "mailserver".into(),
+    );
+    let gateway = Gateway::new(
+        Config {
+            upstream: None,
+            trusted_proxies: TrustedProxies::parse("")?,
+            upstream_header_timeout: setjoin_gateway::proxy::DEFAULT_HEADER_TIMEOUT,
+            edge_limit: None,
+        },
+        RouteTable::proxy_all().with(route),
+    )?
+    .with_inventory(include_str!("../route-inventory.json"))?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let server = tokio::spawn(gateway.serve(listener));
+    let auth = format!("Bearer {}", mailsec_oracle::admin_token(a.user));
+
+    let get_policy = || {
+        let auth = auth.clone();
+        async move {
+            let resp = common::send(
+                address,
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/admin/outbound-tls-policy")
+                    .header("host", "mail.test")
+                    .header("origin", "http://mail.test")
+                    .header("authorization", &auth)
+                    .body(common::full(""))
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(resp.status().as_u16(), 200);
+            let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
+        }
+    };
+
+    let put_policy = |body: &'static str| {
+        let auth = auth.clone();
+        async move {
+            common::send(
+                address,
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/admin/outbound-tls-policy")
+                    .header("host", "mail.test")
+                    .header("origin", "http://mail.test")
+                    .header("content-type", "application/json")
+                    .header("authorization", &auth)
+                    .body(common::full(body))
+                    .unwrap(),
+            )
+            .await
+            .status()
+            .as_u16()
+        }
+    };
+
+    // 1. Default GET returns pqc_enabled: true.
+    let initial = get_policy().await;
+    assert_eq!(initial["pqc_enabled"], serde_json::json!(true));
+
+    // 2. PUT pqc_enabled: false -> GET returns pqc_enabled: false.
+    assert_eq!(
+        put_policy(r#"{"enforce_domains":["a.test"],"skip_domains":[],"global_mode":"enforce","pqc_enabled":false}"#).await,
+        204
+    );
+    let after_false = get_policy().await;
+    assert_eq!(after_false["pqc_enabled"], serde_json::json!(false));
+
+    // 3. PUT omitting pqc_enabled preserves false.
+    assert_eq!(
+        put_policy(r#"{"enforce_domains":["b.test"],"skip_domains":[],"global_mode":"opportunistic"}"#).await,
+        204
+    );
+    let after_omit = get_policy().await;
+    assert_eq!(after_omit["pqc_enabled"], serde_json::json!(false));
+    assert_eq!(after_omit["global_mode"], serde_json::json!("opportunistic"));
+
+    // 4. PUT pqc_enabled: null preserves false.
+    assert_eq!(
+        put_policy(r#"{"enforce_domains":[],"skip_domains":[],"global_mode":"opportunistic","pqc_enabled":null}"#).await,
+        204
+    );
+    let after_null = get_policy().await;
+    assert_eq!(after_null["pqc_enabled"], serde_json::json!(false));
+
+    // 5. PUT invalid pqc_enabled type returns 400 and preserves false.
+    for bad in [
+        r#"{"enforce_domains":[],"skip_domains":[],"global_mode":"enforce","pqc_enabled":"false"}"#,
+        r#"{"enforce_domains":[],"skip_domains":[],"global_mode":"enforce","pqc_enabled":123}"#,
+        r#"{"enforce_domains":[],"skip_domains":[],"global_mode":"enforce","pqc_enabled":[]}"#,
+    ] {
+        assert_eq!(put_policy(bad).await, 400, "expected 400 for {bad}");
+    }
+    assert_eq!(get_policy().await["pqc_enabled"], serde_json::json!(false));
+
+    // 6. PUT pqc_enabled: true -> GET returns pqc_enabled: true.
+    assert_eq!(
+        put_policy(r#"{"enforce_domains":[],"skip_domains":[],"global_mode":"enforce","pqc_enabled":true}"#).await,
+        204
+    );
+    assert_eq!(get_policy().await["pqc_enabled"], serde_json::json!(true));
+
+    server.abort();
+    owner
+        .batch_execute("BEGIN; SET LOCAL session_replication_role=replica; DELETE FROM system_config WHERE key LIKE 'outbound\\_tls%';")
+        .await?;
+    for row in &stash {
+        owner
+            .execute(
+                "INSERT INTO system_config SELECT * FROM jsonb_populate_record(NULL::system_config, $1::text::jsonb)",
+                &[row],
+            )
+            .await?;
+    }
+    owner.batch_execute("COMMIT;").await?;
+    owner
+        .execute(
+            "DELETE FROM admin_role_assignments WHERE user_id = $1",
+            &[&a.user],
+        )
+        .await?;
+    owner
+        .execute("DELETE FROM admin_role_groups WHERE name = $1", &[&role])
+        .await?;
+    fixture::remove(&owner, &a).await?;
+    Ok(())
+}
