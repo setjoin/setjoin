@@ -65,7 +65,9 @@ impl PqcNegativeCache {
             self.entries.remove(&key);
             return;
         }
-        let expires_at = now.checked_add(self.ttl).unwrap_or_else(|| now + DEFAULT_TTL);
+        let expires_at = now
+            .checked_add(self.ttl)
+            .unwrap_or_else(|| now + DEFAULT_TTL);
         let seq = self.next_seq;
         self.next_seq = self.next_seq.wrapping_add(1);
 

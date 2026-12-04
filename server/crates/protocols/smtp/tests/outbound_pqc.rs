@@ -108,7 +108,10 @@ async fn read_client_hello(stream: &mut TcpStream) -> std::io::Result<(Vec<u8>, 
 }
 
 fn parse_client_hello(handshake: &[u8], record_len: usize) -> ClientHelloInfo {
-    assert!(handshake.len() >= 4 && handshake[0] == 0x01, "expected ClientHello");
+    assert!(
+        handshake.len() >= 4 && handshake[0] == 0x01,
+        "expected ClientHello"
+    );
     let mut pos = 4; // handshake type (1) + length (3)
     pos += 2; // legacy_version
     pos += 32; // random
@@ -241,7 +244,15 @@ impl MockMx {
         let _ = self.task.await;
     }
 
-    fn snapshot(&self) -> (usize, Vec<ClientHelloInfo>, Vec<NamedGroup>, Vec<Vec<String>>, usize) {
+    fn snapshot(
+        &self,
+    ) -> (
+        usize,
+        Vec<ClientHelloInfo>,
+        Vec<NamedGroup>,
+        Vec<Vec<String>>,
+        usize,
+    ) {
         let g = self.obs.lock().unwrap();
         (
             g.accepts,
@@ -288,7 +299,11 @@ async fn serve_mock_conn(
                 let _ = io.write_all(b"454 4.7.0 TLS not available\r\n").await;
                 return;
             }
-            if io.write_all(b"220 2.0.0 Ready to start TLS\r\n").await.is_err() {
+            if io
+                .write_all(b"220 2.0.0 Ready to start TLS\r\n")
+                .await
+                .is_err()
+            {
                 return;
             }
             let mut raw_sock = io.into_inner();
@@ -337,7 +352,10 @@ async fn serve_mock_conn(
                 prefix: Cursor::new(ch_bytes),
                 inner: raw_sock,
             };
-            let Ok(tls) = tokio_rustls::TlsAcceptor::from(tls_cfg).accept(prefixed).await else {
+            let Ok(tls) = tokio_rustls::TlsAcceptor::from(tls_cfg)
+                .accept(prefixed)
+                .await
+            else {
                 return;
             };
             if let Some(kx) = tls.get_ref().1.negotiated_key_exchange_group() {
@@ -440,12 +458,14 @@ impl TestCert {
 
     fn server_config(&self, pqc: bool) -> Arc<ServerConfig> {
         Arc::new(
-            ServerConfig::builder_with_provider(setjoin_tls::standard_server_provider_with_pqc(pqc))
-                .with_safe_default_protocol_versions()
-                .unwrap()
-                .with_no_client_auth()
-                .with_single_cert(vec![self.der.clone()], self.key.clone_key())
-                .unwrap(),
+            ServerConfig::builder_with_provider(setjoin_tls::standard_server_provider_with_pqc(
+                pqc,
+            ))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![self.der.clone()], self.key.clone_key())
+            .unwrap(),
         )
     }
 
@@ -639,8 +659,14 @@ async fn hybrid_pqc_mx_negotiates_x25519mlkem768_on_single_connection_without_ca
     assert_eq!(hellos.len(), 2);
     assert!(hellos[0].offered_pqc());
     assert!(hellos[1].offered_pqc());
-    assert_eq!(groups, vec![NamedGroup::X25519MLKEM768, NamedGroup::X25519MLKEM768]);
-    assert_eq!(fetch_tlsrpt_rows(&owner).await, vec![("success".into(), 2, "".into())]);
+    assert_eq!(
+        groups,
+        vec![NamedGroup::X25519MLKEM768, NamedGroup::X25519MLKEM768]
+    );
+    assert_eq!(
+        fetch_tlsrpt_rows(&owner).await,
+        vec![("success".into(), 2, "".into())]
+    );
     assert_eq!(
         fetch_attempt_tls(&owner).await,
         vec![("accepted".into(), true), ("accepted".into(), true)]
@@ -690,7 +716,10 @@ async fn classical_only_mx_negotiates_x25519_on_single_connection_without_fallba
     assert_eq!(delivered, 1);
     assert!(hellos[0].offered_pqc());
     assert_eq!(groups, vec![NamedGroup::X25519]);
-    assert_eq!(fetch_tlsrpt_rows(&owner).await, vec![("success".into(), 1, "".into())]);
+    assert_eq!(
+        fetch_tlsrpt_rows(&owner).await,
+        vec![("success".into(), 1, "".into())]
+    );
 
     cleanup_db(&owner).await;
 }
@@ -753,7 +782,10 @@ async fn middlebox_stall_aborts_at_pqc_handshake_retries_classical_and_caches() 
     assert!(hellos[0].offered_pqc());
     assert!(!hellos[1].offered_pqc());
     assert!(!hellos[2].offered_pqc());
-    assert_eq!(fetch_tlsrpt_rows(&owner).await, vec![("success".into(), 2, "".into())]);
+    assert_eq!(
+        fetch_tlsrpt_rows(&owner).await,
+        vec![("success".into(), 2, "".into())]
+    );
     assert_eq!(
         fetch_attempt_tls(&owner).await,
         vec![("accepted".into(), true), ("accepted".into(), true)]
@@ -812,10 +844,22 @@ async fn middlebox_eof_reset_and_allowlisted_alerts_fallback_and_cache() {
         assert_eq!(accepts, 2, "case {idx}: expected 1 fallback retry");
         assert_eq!(delivered, 1, "case {idx}: expected delivery");
         assert!(hellos[0].offered_pqc(), "case {idx}: attempt 1 must be PQC");
-        assert!(hellos[0].record_len > 1000, "case {idx}: PQC ClientHello must be large");
-        assert!(!hellos[1].offered_pqc(), "case {idx}: attempt 2 must be classical");
-        assert_eq!(fetch_tlsrpt_rows(&owner).await, vec![("success".into(), 1, "".into())]);
-        assert_eq!(fetch_attempt_tls(&owner).await, vec![("accepted".into(), true)]);
+        assert!(
+            hellos[0].record_len > 1000,
+            "case {idx}: PQC ClientHello must be large"
+        );
+        assert!(
+            !hellos[1].offered_pqc(),
+            "case {idx}: attempt 2 must be classical"
+        );
+        assert_eq!(
+            fetch_tlsrpt_rows(&owner).await,
+            vec![("success".into(), 1, "".into())]
+        );
+        assert_eq!(
+            fetch_attempt_tls(&owner).await,
+            vec![("accepted".into(), true)]
+        );
 
         cleanup_db(&owner).await;
     }
@@ -1012,8 +1056,8 @@ async fn fail_closed_dane_mismatch_and_pkix_errors_never_retry() {
 
     // 2. PKIX untrusted, expired, and wrong-hostname certs -> 1 accept each, NO retry
     for (idx, (cert_host, expired, trust_cert)) in [
-        ("mx1.dest.test", false, false), // untrusted
-        ("mx1.dest.test", true, true),   // expired
+        ("mx1.dest.test", false, false),  // untrusted
+        ("mx1.dest.test", true, true),    // expired
         ("wrong.dest.test", false, true), // wrong hostname
     ]
     .into_iter()
@@ -1081,7 +1125,9 @@ async fn fail_closed_starttls_454_post_tls_550_and_non_allowlisted_alerts_never_
                     let cmd = line.trim_end_matches(['\r', '\n']).to_owned();
                     line.clear();
                     if cmd.starts_with("EHLO ") {
-                        let _ = io.write_all(b"250-ready\r\n250 STARTTLS\r\n").await;
+                        let _ = io
+                            .write_all(b"250-ready\r\n250-STARTTLS\r\n250 PIPELINING\r\n")
+                            .await;
                     } else if cmd == "STARTTLS" {
                         let _ = io.write_all(b"454 4.7.0 TLS not available\r\n").await;
                         break;
@@ -1137,8 +1183,14 @@ async fn fail_closed_starttls_454_post_tls_550_and_non_allowlisted_alerts_never_
         mx.shutdown().await;
         assert_eq!(accepts, 1);
         assert_eq!(delivered, 0);
-        assert_eq!(fetch_attempt_tls(&owner).await, vec![("rejected".into(), true)]);
-        assert_eq!(fetch_tlsrpt_rows(&owner).await, vec![("success".into(), 1, "".into())]);
+        assert_eq!(
+            fetch_attempt_tls(&owner).await,
+            vec![("rejected".into(), true)]
+        );
+        assert_eq!(
+            fetch_tlsrpt_rows(&owner).await,
+            vec![("success".into(), 1, "".into())]
+        );
         cleanup_db(&owner).await;
     }
 
@@ -1168,78 +1220,92 @@ async fn fail_closed_starttls_454_post_tls_550_and_non_allowlisted_alerts_never_
         worker.close().await;
         let (accepts, _, _, _, _) = mx.snapshot();
         mx.shutdown().await;
-        assert_eq!(accepts, 1, "non-allowlisted alert 0x{alert:02x} must not retry");
+        assert_eq!(
+            accepts, 1,
+            "non-allowlisted alert 0x{alert:02x} must not retry"
+        );
         cleanup_db(&owner).await;
     }
 }
 
 #[tokio::test]
-async fn mitm_stripping_starttls_on_retry_fails_closed_even_in_opportunistic_mode() {
+async fn mitm_stripping_starttls_or_454_on_retry_fails_closed_even_in_opportunistic_mode() {
     let _serial = support::SERIAL.lock().await;
     let Some(db) = setjoin_conformance::harness::Db::for_case("smtp3-pqc-mitm-strip") else {
         return;
     };
     let owner = db.connect().await.unwrap();
-    setup_db(&owner).await;
 
-    let mx = MockMx::start(MockMxBehavior {
-        on_pqc: MiddleboxOnPqc::TcpEof,
-        on_classical: ClassicalAction::DropStarttls,
-        rcpt_reply: "250 ok",
-    })
-    .await;
+    for (idx, (action, expected_rpt)) in [
+        (ClassicalAction::DropStarttls, "starttls-not-supported"),
+        (ClassicalAction::RejectStarttls454, "starttls-not-supported"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        setup_db(&owner).await;
+        let mx = MockMx::start(MockMxBehavior {
+            on_pqc: MiddleboxOnPqc::TcpEof,
+            on_classical: action,
+            rcpt_reply: "250 ok",
+        })
+        .await;
 
-    // No DANE, no MTA-STS enforce, no admin enforce -> opportunistic mode (`require_tls == false`).
-    let worker = OutboundWorker::new(
-        WorkerDatabase::new(&db.dsn).unwrap(),
-        Arc::new(NoRaw),
-        Arc::new(StaticMxNet {
-            mx_host: "mx1.dest.test.".into(),
-            addr: mx.addr,
-        }),
-        "fixture.local".into(),
-    )
-    .with_transport_security(tlsrpt_security(&db.dsn, None))
-    .with_pqc_enabled(true);
-
-    enqueue_item(&owner, 9350160, "a@dest.test").await;
-    worker.tick().await.unwrap();
-    worker.close().await;
-
-    // Retry next tick must still probe PQC (strip failure must NOT cache host).
-    owner
-        .execute(
-            "UPDATE outbound_queue SET next_attempt_at = now() WHERE id = 9350160",
-            &[],
+        // No DANE, no MTA-STS enforce, no admin enforce -> opportunistic mode (`require_tls == false`).
+        let worker = OutboundWorker::new(
+            WorkerDatabase::new(&db.dsn).unwrap(),
+            Arc::new(NoRaw),
+            Arc::new(StaticMxNet {
+                mx_host: "mx1.dest.test.".into(),
+                addr: mx.addr,
+            }),
+            "fixture.local".into(),
         )
-        .await
-        .unwrap();
-    worker.tick().await.unwrap();
-    worker.close().await;
+        .with_transport_security(tlsrpt_security(&db.dsn, None))
+        .with_pqc_enabled(true);
 
-    let (accepts, hellos, _, commands, delivered) = mx.snapshot();
-    mx.shutdown().await;
-    assert_eq!(accepts, 4);
-    assert_eq!(delivered, 0);
-    assert_eq!(hellos.len(), 2);
-    assert!(hellos[0].offered_pqc());
-    assert!(hellos[1].offered_pqc());
-    for conn_cmds in &commands {
-        assert!(
-            !conn_cmds.iter().any(|c| c.starts_with("MAIL FROM:") || c == "DATA"),
-            "cleartext MAIL FROM/DATA must NEVER be sent on fallback retry: {conn_cmds:?}"
+        let qid = 9350160 + idx as i64;
+        enqueue_item(&owner, qid, "a@dest.test").await;
+        worker.tick().await.unwrap();
+        worker.close().await;
+
+        // Retry next tick must still probe PQC (fallback failure must NOT cache host).
+        owner
+            .execute(
+                "UPDATE outbound_queue SET next_attempt_at = now() WHERE id = $1",
+                &[&qid],
+            )
+            .await
+            .unwrap();
+        worker.tick().await.unwrap();
+        worker.close().await;
+
+        let (accepts, hellos, _, commands, delivered) = mx.snapshot();
+        mx.shutdown().await;
+        assert_eq!(accepts, 4);
+        assert_eq!(delivered, 0);
+        assert_eq!(hellos.len(), 2);
+        assert!(hellos[0].offered_pqc());
+        assert!(hellos[1].offered_pqc());
+        for conn_cmds in &commands {
+            assert!(
+                !conn_cmds
+                    .iter()
+                    .any(|c| c.starts_with("MAIL FROM:") || c == "DATA"),
+                "cleartext MAIL FROM/DATA must NEVER be sent on fallback retry: {conn_cmds:?}"
+            );
+        }
+        let rows = fetch_tlsrpt_rows(&owner).await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0, expected_rpt);
+        assert_eq!(rows[0].1, 2);
+        assert_eq!(
+            fetch_attempt_tls(&owner).await,
+            vec![("error".into(), false), ("error".into(), false)]
         );
-    }
-    let rows = fetch_tlsrpt_rows(&owner).await;
-    assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].0, "starttls-not-supported");
-    assert_eq!(rows[0].1, 2);
-    assert_eq!(
-        fetch_attempt_tls(&owner).await,
-        vec![("error".into(), false), ("error".into(), false)]
-    );
 
-    cleanup_db(&owner).await;
+        cleanup_db(&owner).await;
+    }
 }
 
 #[tokio::test]
@@ -1325,7 +1391,8 @@ async fn dane_and_mta_sts_enforce_are_preserved_across_classical_retry() {
             "txt:_smtp._tls.dest.test": ["v=TLSRPTv1; rua=https://reports.dest.test"],
             "txt:_mta-sts.dest.test": ["v=STSv1; id=20261204"]
         })));
-        let mta_body = "version: STSv1\nmode: enforce\nmx: mx1.dest.test\nmax_age: 86400\n".to_owned();
+        let mta_body =
+            "version: STSv1\nmode: enforce\nmx: mx1.dest.test\nmax_age: 86400\n".to_owned();
         let security = Arc::new(
             TransportSecurity::new(Arc::new(StaticTlsa(tlsa)))
                 .with_dane(true)
@@ -1359,7 +1426,10 @@ async fn dane_and_mta_sts_enforce_are_preserved_across_classical_retry() {
         assert_eq!(delivered, 1);
         assert!(hellos[0].offered_pqc());
         assert!(!hellos[1].offered_pqc());
-        assert_eq!(fetch_tlsrpt_rows(&owner).await, vec![("success".into(), 1, "".into())]);
+        assert_eq!(
+            fetch_tlsrpt_rows(&owner).await,
+            vec![("success".into(), 1, "".into())]
+        );
         cleanup_db(&owner).await;
     }
 }

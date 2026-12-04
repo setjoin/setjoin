@@ -551,8 +551,7 @@ impl OutboundWorker {
         if !failed.is_empty() {
             let remaining: Vec<String> = failed.iter().map(|r| r.address.clone()).collect();
             if let Some(first) = accepted.iter().find(|r| !r.address.is_empty()) {
-                let details =
-                    json!({"delivered":accepted.len(),"total":results.len()}).to_string();
+                let details = json!({"delivered":accepted.len(),"total":results.len()}).to_string();
                 let _ = connection
                     .execute(
                         "INSERT INTO message_trace(message_id,event,from_addr,rcpt_addr,remote_host,details) VALUES($1,'delivered',$2,$3,$4,$5::jsonb)",

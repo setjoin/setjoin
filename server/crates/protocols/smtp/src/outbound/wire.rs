@@ -208,10 +208,9 @@ impl Session {
         self.write_command("STARTTLS")
             .await
             .map_err(|e| UpgradeError::StarttlsRejected(format!("starttls: {e}").into()))?;
-        let line = self
-            .line()
-            .await
-            .map_err(|e| UpgradeError::StarttlsRejected(format!("starttls response: {e}").into()))?;
+        let line = self.line().await.map_err(|e| {
+            UpgradeError::StarttlsRejected(format!("starttls response: {e}").into())
+        })?;
         if !line.starts_with("220") {
             return Err(UpgradeError::StarttlsRejected(
                 format!("starttls rejected: {line}").into(),
@@ -223,8 +222,11 @@ impl Session {
                 fallback_eligible: false,
             }
         })?;
-        let hs_deadline =
-            clamp_handshake_deadline(self.deadline, handshake_timeout, tokio::time::Instant::now());
+        let hs_deadline = clamp_handshake_deadline(
+            self.deadline,
+            handshake_timeout,
+            tokio::time::Instant::now(),
+        );
         let addresses = self.addresses.clone();
         let outcome = Arc::new(std::sync::Mutex::new(dane::Outcome::default()));
         let config = Arc::new(
@@ -362,7 +364,10 @@ fn is_fallback_eligible_error(error: &std::io::Error, outcome: &dane::Outcome) -
     if outcome.cert_seen || outcome.mismatch {
         return false;
     }
-    if let Some(rustls_err) = error.get_ref().and_then(|e| e.downcast_ref::<RustlsError>()) {
+    if let Some(rustls_err) = error
+        .get_ref()
+        .and_then(|e| e.downcast_ref::<RustlsError>())
+    {
         return match rustls_err {
             RustlsError::AlertReceived(alert) => matches!(
                 alert,
@@ -467,8 +472,9 @@ mod tests {
         ));
         assert!(!is_fallback_eligible_error(&invalid_cert, &clean));
 
-        let invalid_msg =
-            std::io::Error::other(RustlsError::InvalidMessage(InvalidMessage::InvalidContentType));
+        let invalid_msg = std::io::Error::other(RustlsError::InvalidMessage(
+            InvalidMessage::InvalidContentType,
+        ));
         assert!(!is_fallback_eligible_error(&invalid_msg, &clean));
 
         for kind in [
