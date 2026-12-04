@@ -176,7 +176,9 @@ async fn both_kill_switches_return_every_route_to_go() -> Result<(), BoxError> {
         // The `/` and `/api/` catch-alls belong to the catch-all slice (#416), which
         // owns their kill-switch coverage in `catchall_startup`.
         let catch_all = row["path"] == "/" || row["path"] == "/api/";
-        if on && ours && !catch_all {
+        // Post-Go rust-native routes have no Go predecessor to roll back to.
+        let rust_native = row.get("origin").and_then(Value::as_str) == Some("rust-native");
+        if on && ours && !catch_all && !rust_native {
             slice.push(row.clone());
         }
     }
