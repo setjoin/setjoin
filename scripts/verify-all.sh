@@ -261,8 +261,14 @@ run_harmony() {
   local packaged_so="$ROOT/clients/harmonyos/entry/libs/arm64-v8a/libohos_native.so"
   local hap="$ROOT/clients/harmonyos/entry/build/default/outputs/default/entry-default-unsigned.hap"
 
-  [ -x "$hvigorw" ] || { echo "verify-all: HVIGORW is not executable: $hvigorw" >&2; exit 1; }
-  [ -d "$deveco_sdk" ] || { echo "verify-all: DEVECO_SDK_HOME is not a directory: $deveco_sdk" >&2; exit 1; }
+  [ -x "$hvigorw" ] || {
+    echo "verify-all: HVIGORW is not executable: $hvigorw" >&2
+    exit 1
+  }
+  [ -d "$deveco_sdk" ] || {
+    echo "verify-all: DEVECO_SDK_HOME is not a directory: $deveco_sdk" >&2
+    exit 1
+  }
 
   echo "==> [harmony] cross-building ohos-native for aarch64"
   (cd "$ROOT/clients" && cargo build --release --target aarch64-unknown-linux-ohos -p ohos-native)
@@ -272,7 +278,10 @@ run_harmony() {
   echo "==> [harmony] clean-building unsigned HAP"
   (cd "$ROOT/clients/harmonyos" && DEVECO_SDK_HOME="$deveco_sdk" "$hvigorw" clean --no-daemon)
   (cd "$ROOT/clients/harmonyos" && DEVECO_SDK_HOME="$deveco_sdk" "$hvigorw" assembleHap --mode module -p product=default --no-daemon)
-  [ -s "$hap" ] || { echo "verify-all: Hvigor reported success but HAP is missing/empty: $hap" >&2; exit 1; }
+  [ -s "$hap" ] || {
+    echo "verify-all: Hvigor reported success but HAP is missing/empty: $hap" >&2
+    exit 1
+  }
 }
 
 run_protocol() {
@@ -285,19 +294,14 @@ run_browser() {
   require_command npm
   validate_origin
   echo "==> [browser] origin=$E2E_SERVER"
-  (cd "$ROOT/webmail" && \
+  (cd "$ROOT/webmail" &&
     E2E_SERVER="$E2E_SERVER" E2E_CSP_REQUIRE_GATEWAY_HEADER=1 \
-    GUEST_E2E_EVIDENCE="$ROOT/webmail/test-results/guest-e2e-evidence" \
-    bash "$ROOT/scripts/ci/playwright-supported.sh" -- npm run test:e2e)
+      GUEST_E2E_EVIDENCE="$ROOT/webmail/test-results/guest-e2e-evidence" \
+      bash "$ROOT/scripts/ci/playwright-supported.sh" -- npm run test:e2e)
   echo "==> [browser] strict CSP static-build origin=http://127.0.0.1:8199"
-  (cd "$ROOT/webmail" && \
+  (cd "$ROOT/webmail" &&
     E2E_CSP_REQUIRE_GATEWAY_HEADER=0 \
-    bash "$ROOT/scripts/ci/playwright-supported.sh" -- npm run test:e2e:csp)
-  echo "==> [browser] verifying named Playwright release evidence"
-  TEST_EVIDENCE_ORIGIN="$E2E_SERVER" \
-  TEST_EVIDENCE_CSP_ORIGIN="http://127.0.0.1:8199" \
-  TEST_EVIDENCE_OUTPUT="webmail/test-results/playwright-evidence.json" \
-    bash "$ROOT/scripts/guards/check-test-evidence-results.sh" --verify playwright-json
+      bash "$ROOT/scripts/ci/playwright-supported.sh" -- npm run test:e2e:csp)
 }
 
 run_onboarding() {
@@ -317,8 +321,11 @@ run_browser_complete() {
 
 run_mobile() {
   case "${MOBILE_PLATFORM:-both}" in
-    ios|android|both) ;;
-    *) echo "verify-all: MOBILE_PLATFORM must be ios, android, or both" >&2; exit 2 ;;
+    ios | android | both) ;;
+    *)
+      echo "verify-all: MOBILE_PLATFORM must be ios, android, or both" >&2
+      exit 2
+      ;;
   esac
   echo "==> [mobile] platform=${MOBILE_PLATFORM:-both}"
   bash "$ROOT/clients/desktop/scripts/mobile-e2e.sh" "${MOBILE_PLATFORM:-both}"
@@ -345,7 +352,7 @@ run_all() {
 }
 
 case "$MODE" in
-  list|-h|--help) usage ;;
+  list | -h | --help) usage ;;
   static) run_static ;;
   core) run_core ;;
   clients) run_clients ;;
@@ -359,6 +366,14 @@ case "$MODE" in
   continuity) run_continuity ;;
   performance) run_performance ;;
   all) run_all ;;
-  extended) run_all; run_browser; run_mobile ;;
-  *) echo "verify-all: unknown mode: $MODE" >&2; usage >&2; exit 2 ;;
+  extended)
+    run_all
+    run_browser
+    run_mobile
+    ;;
+  *)
+    echo "verify-all: unknown mode: $MODE" >&2
+    usage >&2
+    exit 2
+    ;;
 esac

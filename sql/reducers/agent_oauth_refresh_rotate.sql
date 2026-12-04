@@ -2,6 +2,7 @@
 -- Presenting an already-used or revoked refresh token revokes the ENTIRE
 -- refresh family AND the bound AgentGrant, committing that revocation and
 -- returning status = 'reused' without raising an exception.
+-- audit: EXEMPT OAuth 2.1 refresh token rotation logs metadata-only oauth.refresh* to agent_audit_log (#720)
 CREATE OR REPLACE FUNCTION agent_oauth_refresh_rotate(
   p_user_id BIGINT,
   p_token_hash TEXT,

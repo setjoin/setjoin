@@ -284,16 +284,9 @@ rejects the key so the separation-of-duty invariant cannot be bypassed.
   AND gated on every scenario's actual verdict (`gateVerdictOnScenarios` over
   `getCurrentTest()` results) — a failing scenario can never hide behind a
   PASS receipt. Receipts land where the case validator resolves them
-  (`<repo-root>/test-results/connectivity-aware-sync/<run-id>/e4i/`, carrying
-  the manifest's repo-root-relative fixture identity), so an honestly
-  generated receipt validates unchanged. Test-build-only
-  harness + case auditors: `src/lib/native/testing/backgroundWorkHarness.ts`
-  (imports from production code are forbidden and guarded). Binding suites:
-  `src/lib/offline/e4i.*.test.ts` for `CAS-E4I-TRIGGER-STEP-BOUNDS`,
-  `CAS-E4I-PERSISTENCE-RECOVERY`, `CAS-E4I-TRANSFER-LIFECYCLE`,
-  `CAS-E4I-CONSUMER-PARITY` (manifest:
-  `docs/verification/connectivity-aware-sync-cases.json`; checkpoint:
-  `retired-docs:verification/2026-09-17-connectivity-aware-sync-e4i.md`).
+  (test-build-only harness + case auditors:
+  `src/lib/native/testing/backgroundWorkHarness.ts`; imports from production
+  code are forbidden and guarded; offline suites in `src/lib/offline/*.test.ts`).
 - **Connectivity E4-I production boot composition (E4-I, 2026-09-21):**
   `src/lib/offline/boot.ts` is the ONLY production `createCoordinator` caller,
   wired from `routes/+layout.svelte` by one session-scoped `$effect` (cleanup
@@ -1113,7 +1106,7 @@ gateway.
 
 **Offline mail store (`src/lib/offline/`)** (offline #1a Task 8):
 
-- `work-contract.ts` — E0 compile-time contract for connectivity-aware optional work: exact `off|observe|execute` rollout order, bounded sync-step/checkpoint shapes, scheduler limits, Critical reserved-capacity constants, and the version-1 privacy-safe native capability snapshot. It is contract-only: no scheduler, bridge registration, route, feature key, or background execution is enabled. Unknown bridge versions/enums fail closed. The colocated test is part of `scripts/ci/verify-connectivity-aware-sync.sh quick`.
+- `work-contract.ts` — E0 compile-time contract for connectivity-aware optional work: exact `off|observe|execute` rollout order, bounded sync-step/checkpoint shapes, scheduler limits, Critical reserved-capacity constants, and the version-1 privacy-safe native capability snapshot. It is contract-only: no scheduler, bridge registration, route, feature key, or background execution is enabled. Unknown bridge versions/enums fail closed. Covered by Vitest (`npm test`).
 - `mailPagePersistence.ts` — CQ-DP1 mail page/checkpoint composition for the optional coordinator. Native message/tag/FTS/body effects and the matching checkpoint use one existing `transactionBatch`; every write repeats a stable account/job/generation/lease/state predicate, with lease time sampled once before the batch. Dirty fields, watermarks and pending local edits are rechecked at the SQL write. The final checkpoint always contributes one matched row on admission, so aggregate changes cannot mistake a page write for a stale checkpoint. No native API, schema or mail engine is added. `steps.ts` reserves the resumable checkpoint and stages only prefixes fitting the unchanged 64-statement/1 MiB SQL-plus-JSON-parameter budget; the 64-record/2 MiB/5-second work ceiling stays unchanged. Tags use bounded 256-parameter chunks and FTS reads the current row; a single unadmittable record fails finitely with a nonretryable storage result. Window prefixes follow query order even if Email/get returns a different order. The memory/legacy adapter retains `stagedPage.ts` compensation, batch-less refusal and undo retention; real SQLite tests in `mailPagePersistence.test.ts` do not claim native shell or physical-device durability. Flags and rollout admission are unchanged.
 - `store.ts` — `OfflineStore` interface; `isOfflineAvailable()` (true iff `window.setjoinNative?.db` exists); `getStore()` (returns the native store singleton, or null on plain browser); `StoredMessage`/`SyncIssue` types; `MAIL_APP_KEY='mail'`. The `OfflineStore` interface exposes `init`/`upsertMessage`/`getMessage`/`listByReceivedDesc`/`deleteOutOfWindow`/`deleteMessage`/`mergeServerDelta` (F1+F4 column-level LWW merge)/`restoreFieldsIfUnchanged` (E4-I r11 atomic per-field conditional restore: compare current values to staged expectations and write the restore values only where equal, in ONE synchronous store operation; used by the staged-page rollback)/`getVersion`/`bumpLocalVersion`/`clearDirty`/`enqueueOptimisticEdit` (F5 transactional outbox)/`searchBody`/`getMeta`/`setMeta`/`recordSyncIssue`/`listSyncIssues`/`clearSyncIssue`/`wipe`.
 - `store-native.ts` — `makeNativeStore(db: OfflineDbBridge): OfflineStore` — native impl over the generic bridge. `init()` opens the `'mail'` appKey store then applies the E4-I versioned TS migrations (`migrations.ts`) through authorized paths only: native `migrateStore` when advertised, else the authorized one-shot `execSchemaInit` seam with the same composed statements (idempotent; U6 dev-store replay rides the same batch); DDL never rides `transactionBatch` (frozen N66 contract) and an already-current store re-opens without consuming the one-shot seam. Schema tables: `messages`, `message_tags`, `bodies`, `mailboxes`, `sync_issues`, `meta_mail`, `action_queue`, `messages_fts` (FTS5), plus E4-I `optional_jobs`/`attachment_transfers`. `mergeServerDelta` does per-column targeted UPDATE (never whole-row overwrite) respecting per-field dirty sets (F1). `enqueueOptimisticEdit` wraps the edit + op in ONE transaction — `transactionBatch` when the shell advertises it, else the legacy BEGIN/COMMIT exec path until the native flip (F5 atomicity). Version watermark tracked in `messages.version`; dirty fields in `messages.dirty_fields` (JSON array).
@@ -1250,10 +1243,8 @@ timing modes reject `--prior-artifact`). Full recipes and the boundary
 between local timing evidence and deployment rehearsal are in
 `docs/guides/WEBMAIL_PERFORMANCE_VERIFICATION.md`.
 
-The coverage command also writes `test-results/vitest.json`. The repository
-evidence gate matches exact registry suite/test ids into
-`test-results/test-evidence.json`; missing, ambiguous, skipped, or failed named
-cases fail. `scripts/ci/report-changed-coverage.mjs` writes the enforced
+The coverage command also writes `test-results/vitest.json`, and
+`scripts/ci/report-changed-coverage.mjs` writes the enforced
 changed-line result to `test-results/changed-coverage.json`; the repository gate
 enforces 90% for normal paths and 95% for configured critical paths. The
 2026-07-23 measured Webmail baseline is 83.20% statements, 70.00% branches,

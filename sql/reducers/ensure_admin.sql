@@ -1,3 +1,4 @@
+-- audit: EXEMPT bootstrap/seed helper outside WP3 MUST classes
 CREATE OR REPLACE FUNCTION ensure_default_admin(p_email TEXT, p_password_hash TEXT) RETURNS JSONB AS $$
 DECLARE
   v_domain_name TEXT;

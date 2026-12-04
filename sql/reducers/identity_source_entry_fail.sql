@@ -1,6 +1,7 @@
 -- Record a retryable application failure in a separate transaction after the
 -- failed reducer call has rolled back. Stale generations are themselves fenced:
 -- an old worker cannot rewrite the current source's health evidence.
+-- audit: EXEMPT IdP-sync/JIT machine flow keyed to external provider events
 CREATE OR REPLACE FUNCTION identity_source_entry_fail(
     p_source_id BIGINT,
     p_expected_generation BIGINT,

@@ -1,6 +1,7 @@
 -- Persist a gateway-produced encrypted configuration envelope.  Rotation
 -- retains one prior ciphertext for at most 24 hours; plaintext never enters
 -- PostgreSQL, audit metadata, NOTIFY, or the result.
+-- audit: EXEMPT IdP-sync/JIT machine flow keyed to external provider events
 CREATE OR REPLACE FUNCTION identity_source_secret_set(
     p_actor BIGINT,
     p_source_key TEXT,

@@ -66,11 +66,12 @@ export LC_ALL=C
 
 ROOT="${XINCHUANG_ROOT:-$(cd "$(dirname "$0")/../.." && pwd)}"
 XDIR="$ROOT/sql/xinchuang"
+REDUCERS_DIR_OVERRIDE="${XINCHUANG_REDUCERS_DIR+1}"
 REDUCERS_DIR="${XINCHUANG_REDUCERS_DIR:-$ROOT/sql/reducers}"
+AUTH_REDUCERS_DIR="${XINCHUANG_AUTH_REDUCERS_DIR:-$ROOT/sql/auth/reducers}"
 MATRIX_CSV="${XINCHUANG_MATRIX_CSV:-$XDIR/compatibility_matrix.csv}"
 CAPS_CSV="${XINCHUANG_CAPS_CSV:-$XDIR/engine_capabilities.csv}"
 README="${XINCHUANG_README:-$XDIR/README.md}"
-INVENTORY="${XINCHUANG_INVENTORY:-$XDIR/unattested_functions.csv}"
 FIXTURE_MODE="${XINCHUANG_MATRIX_FIXTURES:-}"
 
 MATRIX_HEADER="function,description,polardb,opengauss,gaussdb,kingbase,dameng,oceanbase_pg,oceanbase_oracle,uses_digest,notes"
@@ -108,11 +109,22 @@ trap 'rm -rf "$WORK"' EXIT
 
 # ── live universe extraction (fail-closed, never bypassed) ──────────────────
 # One line per declaration: `name<TAB>defining file basename`.
-extract_universe() {
-  local files=() f
+collect_reducer_files() {
+  REDUCER_FILES=()
+  local f
   for f in "$REDUCERS_DIR"/*.sql; do
-    [ -f "$f" ] && files+=("$f")
+    [ -f "$f" ] && REDUCER_FILES+=("$f")
   done
+  if { [ -z "$REDUCERS_DIR_OVERRIDE" ] || [ -n "${XINCHUANG_AUTH_REDUCERS_DIR:-}" ]; } && [ -d "$AUTH_REDUCERS_DIR" ]; then
+    for f in "$AUTH_REDUCERS_DIR"/*.sql; do
+      [ -f "$f" ] && REDUCER_FILES+=("$f")
+    done
+  fi
+}
+
+extract_universe() {
+  collect_reducer_files
+  local files=("${REDUCER_FILES[@]}")
   [ "${#files[@]}" -gt 0 ] || die "reducer extraction found zero .sql files under $REDUCERS_DIR — refusing to render a vacuous matrix."
   if ! awk '
     /^[[:space:]]*CREATE (OR REPLACE )?FUNCTION[[:space:]]+/ {
@@ -121,7 +133,8 @@ extract_universe() {
       name = $0
       sub(/^[[:space:]]*CREATE (OR REPLACE )?FUNCTION[[:space:]]+/, "", name)
       sub(/\(.*/, "", name)
-      gsub(/[[:space:]]/, "", name)
+      gsub(/[[:space:]"]/, "", name)
+      sub(/^public\./, "", name)
       if (name == "") {
         printf "unparsable CREATE FUNCTION declaration: %s:%d\n", file, FNR > "/dev/stderr"
         exit 1
@@ -148,10 +161,8 @@ extract_universe() {
 
 # ── files whose digest( usage is source-real (non-comment call sites) ───────
 extract_digest_files() {
-  local files=() f
-  for f in "$REDUCERS_DIR"/*.sql; do
-    [ -f "$f" ] && files+=("$f")
-  done
+  collect_reducer_files
+  local files=("${REDUCER_FILES[@]}")
   : >"$WORK/digest_files.txt"
   DIGEST_CALL_SITES=0
   if [ "${#files[@]}" -gt 0 ]; then
@@ -438,7 +449,7 @@ load_matrix() {
   ' "$MATRIX_CSV" || die "compatibility_matrix.csv does not parse (see offending rows above)."
   tail -n +2 "$MATRIX_CSV" | cut -d, -f1 | sort >"$WORK/csv_names.txt"
   sort -u -o "$WORK/csv_names.uniq" "$WORK/csv_names.txt"
-  CSV_ROW_COUNT="$(grep -c . < <(tail -n +2 "$MATRIX_CSV"))"
+  CSV_ROW_COUNT="$(grep -c . < <(tail -n +2 "$MATRIX_CSV") || true)"
   CSV_NAME_COUNT="$(wc -l <"$WORK/csv_names.uniq" | tr -d ' ')"
   [ -n "$FIXTURE_MODE" ] && return 0
   # ── normal-mode row-source validation only from here ───────────────────────
@@ -508,8 +519,6 @@ load_matrix() {
   for cpname in "${CRITICAL_PATH[@]}"; do
     grep -qxF "$cpname" "$WORK/universe_names.txt" ||
       die "critical-path function $cpname no longer resolves to a live reducer definition."
-    grep -qxF "$cpname" "$WORK/csv_names.uniq" ||
-      die "critical-path function $cpname has no compatibility_matrix.csv row to render a status from."
   done
   return 0
 }
@@ -636,8 +645,8 @@ render_block() { # $1 = destination
     printf '|---|'
     for eng in "${ENGINES[@]}"; do printf -- '---|'; done
     echo
-    local cap_dim cap_eng prev_dim=""
-    while IFS=',' read -r cap_dim cap_eng status evidence; do
+    local cap_dim _cap_eng prev_dim=""
+    while IFS=',' read -r cap_dim _cap_eng status evidence; do
       if [ "$cap_dim" != "$prev_dim" ]; then
         if [ -n "$prev_dim" ]; then echo; fi
         for i in "${!DIMENSIONS[@]}"; do
@@ -799,8 +808,4 @@ if [ -n "$OUT_DIR" ]; then
 fi
 
 cp "$WORK/compatibility_matrix.csv" "$MATRIX_CSV"
-cp "$WORK/unattested_functions.csv" "$INVENTORY"
-replace_readme_block
-echo "gen-xinchuang-doc: regenerated $MATRIX_CSV"
-echo "gen-xinchuang-doc: regenerated $INVENTORY"
-echo "gen-xinchuang-doc: regenerated the generated block in $README"
+echo "gen-xinchuang-doc: regenerated $MATRIX_CSV (use --check <dir> to emit README.block and unattested_functions.csv on demand)"

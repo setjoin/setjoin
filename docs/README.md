@@ -57,14 +57,12 @@ Organized by domain in [design/](design/).
 
 ## Retired material
 
-Internal planning and review material was removed from this repository (#555):
-`retired-docs:superpowers/`, most of `docs/verification/`, the agent-context archive, and
-several local agent scratch trees. Citations of the form `retired-docs:<path>` in
-code comments and documents name one of those removed documents; they are historical
-labels and do not resolve. `docs/verification/` keeps only the files that guards and
-tests read. Those files are hash-bound or frozen records, so they keep their
-original citations byte-for-byte, as do the scripts they fingerprint.
-
-Retired with that removal: `scripts/check-deep-security-remediation.sh` no longer
-runs the ledger `--check`/`--self-test` path, which read the removed sealed triage
-handoff. The transition-grammar tests still run.
+Internal planning, review, and migration-era verification ledgers were removed from
+this repository (#555, #774 / `ARCH-042`): `retired-docs:superpowers/`, historical
+JSON verification/coverage/shard ledgers under `docs/verification/`, the agent-context
+archive, and custom ledger-parsing scripts/harnesses. Citations of the form
+`retired-docs:<path>` in code comments and documents are historical labels and do
+not resolve. `docs/verification/` keeps only active guard/qualification inputs
+(`changed-coverage-exclusions.json`, `meet-m0-corpus.json`,
+`2026-09-20-meet-renderer-qualification.md`, `2026-08-03-drive-acl-authorization-sites.tsv`,
+and `2026-08-01`/`2026-08-02` upgrade docs).
