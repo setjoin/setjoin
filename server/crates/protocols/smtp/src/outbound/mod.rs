@@ -53,10 +53,14 @@ impl Statements {
         params: &[setjoin_pg::Param<'_>],
     ) -> Result<Vec<setjoin_pg::Row>, String> {
         let mut cached = self.connection.lock().await;
-        if cached.is_none() {
-            *cached = Some(self.db.connect_session().await.map_err(|e| e.to_string())?)
-        }
-        let result = cached.as_ref().unwrap().query(sql, params).await;
+        let conn = match cached.as_ref() {
+            Some(conn) => conn,
+            None => {
+                let connected = self.db.connect_session().await.map_err(|e| e.to_string())?;
+                cached.insert(connected)
+            }
+        };
+        let result = conn.query(sql, params).await;
         if result.is_err() {
             *cached = None
         };
@@ -467,8 +471,7 @@ impl OutboundWorker {
         if !failed.is_empty() {
             let remaining: Vec<String> = failed.iter().map(|r| r.address.clone()).collect();
             if let Some(first) = accepted.iter().find(|r| !r.address.is_empty()) {
-                let details =
-                    json!({"delivered":accepted.len(),"total":results.len()}).to_string();
+                let details = json!({"delivered":accepted.len(),"total":results.len()}).to_string();
                 let _ = connection
                     .execute(
                         "INSERT INTO message_trace(message_id,event,from_addr,rcpt_addr,remote_host,details) VALUES($1,'delivered',$2,$3,$4,$5::jsonb)",
@@ -591,7 +594,7 @@ impl OutboundWorker {
             let require_tls = require_tls || mta_enforce;
             for host in hosts {
                 final_host = host;
-                if mta_enforce && !mta_policy.as_ref().unwrap().matches(&final_host) {
+                if mta_enforce && mta_policy.as_ref().is_some_and(|p| !p.matches(&final_host)) {
                     last_error =
                         format!("MTA-STS enforce: MX {final_host} not in policy for {domain}");
                     final_result = Err(last_error.clone().into());

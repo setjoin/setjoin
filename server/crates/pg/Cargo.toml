@@ -37,3 +37,6 @@ tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "time", "ne
 [[test]]
 name = "suite_misc"
 path = "tests/suite_misc.rs"
+
+[lints]
+workspace = true

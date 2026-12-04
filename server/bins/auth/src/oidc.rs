@@ -91,12 +91,14 @@ impl AuthServer {
         } else {
             String::new()
         };
-        r.body(body(if req.method() == Method::HEAD {
-            String::new()
-        } else {
-            text
-        }))
-        .unwrap()
+        finish_response(
+            r,
+            body(if req.method() == Method::HEAD {
+                String::new()
+            } else {
+                text
+            }),
+        )
     }
     /// RFC 6749 §5.1 (owner-approved security fix 2026-11-05, #523): token
     /// responses, errors included, must never be cached.
@@ -104,12 +106,14 @@ impl AuthServer {
         if req.uri().path() == "/oauth/token"
             && !setjoin_identity::mutants::on("oidc-token-cacheable")
         {
-            reply
-                .headers_mut()
-                .insert("cache-control", "no-store".parse().unwrap());
-            reply
-                .headers_mut()
-                .insert("pragma", "no-cache".parse().unwrap());
+            reply.headers_mut().insert(
+                "cache-control",
+                hyper::header::HeaderValue::from_static("no-store"),
+            );
+            reply.headers_mut().insert(
+                "pragma",
+                hyper::header::HeaderValue::from_static("no-cache"),
+            );
         }
         self.oidc_cors(req, reply)
     }
@@ -120,7 +124,7 @@ impl AuthServer {
         if let Some(operation) = error.operation {
             reply = reply.header("x-operation-id", setjoin_pg::operation_hex(operation));
         }
-        reply.body(body(error.wire())).unwrap()
+        finish_response(reply, body(error.wire()))
     }
     pub(super) async fn oidc_oauth(&self, req: Request<Body>) -> Response<Body> {
         if !self.config.oidc_enabled {
@@ -241,9 +245,16 @@ impl AuthServer {
                 return self.oidc_finish(&req, reply);
             }
         };
-        let cipher = self.oidc_cipher.as_ref().expect("enabled OP cipher");
+        let (Some(cipher), Some(key)) = (self.oidc_cipher.as_ref(), self.oidc_key.as_ref()) else {
+            return self.oidc_cors(
+                &req,
+                Self::oidc_error(oidc::OAuthError::new(
+                    "server_error",
+                    "OIDC signing configuration unavailable",
+                )),
+            );
+        };
         let issuer = format!("https://{}", self.config.oidc_hostname);
-        let key = self.oidc_key.as_ref().expect("enabled OP key");
         let reply = if req.uri().path() == "/oauth/introspect" {
             if let Some((id, password)) = credentials.as_ref() {
                 if oidc::authenticate(&self.app_db, id, password).await {
@@ -253,12 +264,10 @@ impl AuthServer {
                         &issuer,
                         fields.get("token").map(String::as_str).unwrap_or(""),
                     );
-                    Response::builder()
-                        .header("content-type", "application/json")
-                        .body(body(
-                            oidc::introspect(&self.app_db, access.as_ref(), id).await,
-                        ))
-                        .unwrap()
+                    finish_response(
+                        Response::builder().header("content-type", "application/json"),
+                        body(oidc::introspect(&self.app_db, access.as_ref(), id).await),
+                    )
                 } else {
                     Self::oidc_plain(
                         401,
@@ -285,15 +294,16 @@ impl AuthServer {
             match oidc::access(key, cipher, &issuer, token) {
                 None => Self::oidc_plain(401, "access token invalid"),
                 Some(access) => match oidc::userinfo(&self.app_db, &access).await {
-                    Some(info) => Response::builder()
-                        .header("content-type", "application/json")
-                        .body(body(info))
-                        .unwrap(),
-                    None => Response::builder()
-                        .status(403)
-                        .header("content-type", "application/json")
-                        .body(body("{}\n"))
-                        .unwrap(),
+                    Some(info) => finish_response(
+                        Response::builder().header("content-type", "application/json"),
+                        body(info),
+                    ),
+                    None => finish_response(
+                        Response::builder()
+                            .status(403)
+                            .header("content-type", "application/json"),
+                        body("{}\n"),
+                    ),
                 },
             }
         } else if req.uri().path() == "/revoke" {
@@ -307,10 +317,10 @@ impl AuthServer {
             )
             .await
             {
-                Ok(()) => Response::builder()
-                    .header("content-type", "application/json")
-                    .body(body(""))
-                    .unwrap(),
+                Ok(()) => finish_response(
+                    Response::builder().header("content-type", "application/json"),
+                    body(""),
+                ),
                 Err(e) => Self::oidc_error(e),
             }
         } else if req.uri().path() == "/end_session" {
@@ -342,33 +352,51 @@ impl AuthServer {
             }
             let grant = dispatch_grant.as_deref().unwrap_or("");
             if grant == "authorization_code" {
+                let Some(key) = self.oidc_key.as_ref() else {
+                    return self.oidc_cors(
+                        &req,
+                        Self::oidc_error(oidc::OAuthError::new(
+                            "server_error",
+                            "OIDC signing configuration unavailable",
+                        )),
+                    );
+                };
                 match oidc::code_exchange(
                     &self.auth_db,
-                    self.oidc_key.as_ref().expect("enabled OP key"),
+                    key,
                     &format!("https://{}", self.config.oidc_hostname),
                     &fields,
                 )
                 .await
                 {
-                    Ok(tokens) => Response::builder()
-                        .header("content-type", "application/json")
-                        .body(body(tokens.wire()))
-                        .unwrap(),
+                    Ok(tokens) => finish_response(
+                        Response::builder().header("content-type", "application/json"),
+                        body(tokens.wire()),
+                    ),
                     Err(error) => Self::oidc_error(error),
                 }
             } else if grant == "refresh_token" {
+                let Some(key) = self.oidc_key.as_ref() else {
+                    return self.oidc_cors(
+                        &req,
+                        Self::oidc_error(oidc::OAuthError::new(
+                            "server_error",
+                            "OIDC signing configuration unavailable",
+                        )),
+                    );
+                };
                 match oidc::refresh_exchange(
                     &self.app_db,
-                    self.oidc_key.as_ref().expect("enabled OP key"),
+                    key,
                     &format!("https://{}", self.config.oidc_hostname),
                     &fields,
                 )
                 .await
                 {
-                    Ok(tokens) => Response::builder()
-                        .header("content-type", "application/json")
-                        .body(body(tokens.wire()))
-                        .unwrap(),
+                    Ok(tokens) => finish_response(
+                        Response::builder().header("content-type", "application/json"),
+                        body(tokens.wire()),
+                    ),
                     Err(error) => Self::oidc_error(error),
                 }
             } else {
@@ -456,12 +484,30 @@ impl AuthServer {
             if let Some(session)=&session{if request.user()!=Some(session.user()){return Self::oidc_plain(400,"auth request not found: no rows in result set");}}
             if !request.done(){return Self::oidc_callback_error(req.method(),&request,"interaction_required","Unfortunately, the user may be not logged in and/or additional interaction is required.");}
             if let Err(error)=oidc::client(&self.auth_db,request.client()).await{return Self::oidc_callback_error(req.method(),&request,"server_error",&error);}
-            let code=match self.oidc_cipher.as_ref().expect("enabled OP cipher").encrypt(request.id()){Ok(code)=>code,Err(error)=>return Self::oidc_callback_error(req.method(),&request,"server_error",&error)};
+            let Some(cipher) = self.oidc_cipher.as_ref() else {
+                return Self::oidc_callback_error(
+                    req.method(),
+                    &request,
+                    "server_error",
+                    "OIDC code cipher unavailable",
+                );
+            };
+            let code = match cipher.encrypt(request.id()) {
+                Ok(code) => code,
+                Err(error) => {
+                    return Self::oidc_callback_error(
+                        req.method(),
+                        &request,
+                        "server_error",
+                        &error,
+                    )
+                }
+            };
             let operation=setjoin_contracts::ids::OperationId(*uuid::Uuid::new_v4().as_bytes());
             match oidc::bind_code(&self.auth_db,&request,&code,operation).await {
                 setjoin_pg::CommandOutcome::Committed(true)=>Self::oidc_redirect(req.method(),&oidc::query_response(request.redirect(),&[("code",&code),("state",request.state())],false)),
                 setjoin_pg::CommandOutcome::Unknown{operation}=>{
-                    let mut reply=Self::oidc_callback_error(req.method(),&request,"server_error","authorization code binding outcome unknown");reply.headers_mut().insert("x-operation-id",setjoin_pg::operation_hex(operation).parse().unwrap());reply
+                    let mut reply=Self::oidc_callback_error(req.method(),&request,"server_error","authorization code binding outcome unknown");set_header(reply.headers_mut(), "x-operation-id", &(setjoin_pg::operation_hex(operation)));reply
                 },
                 _=>Self::oidc_callback_error(req.method(),&request,"server_error","authorization request is missing, expired, incomplete, or already has a code"),
             }
@@ -479,8 +525,10 @@ impl AuthServer {
         let method = req.method().clone();
         if !matches!(method, Method::GET | Method::HEAD | Method::POST) {
             let mut r = Self::oidc_plain(405, "Method Not Allowed");
-            r.headers_mut()
-                .insert("allow", "GET, HEAD, POST".parse().unwrap());
+            r.headers_mut().insert(
+                "allow",
+                hyper::header::HeaderValue::from_static("GET, HEAD, POST"),
+            );
             return r;
         }
         let browse = matches!(method, Method::GET | Method::HEAD);
@@ -524,7 +572,9 @@ impl AuthServer {
         if session.user() <= 0 {
             return Self::failure(401, "Unauthorized", "");
         }
-        let cipher = self.oidc_cipher.as_ref().expect("enabled OP cipher");
+        let Some(cipher) = self.oidc_cipher.as_ref() else {
+            return Self::failure(500, "OIDC cipher unavailable", "");
+        };
         // The session family (stable across refreshes) or, failing that, the jti.
         let binding = |id: &str| {
             let anchor = if session.text("fam").is_empty() {
@@ -558,35 +608,37 @@ impl AuthServer {
                 html_escape(id),
                 cipher.csrf_token(&binding(id)),
             );
-            return Response::builder()
-                .status(200)
-                .header("content-type", "text/html; charset=utf-8")
-                .header("cache-control", "no-store")
-                .header("x-frame-options", "DENY")
-                .header(
-                    "content-security-policy",
-                    "frame-ancestors 'none'; form-action 'self'",
-                )
-                .header("x-content-type-options", "nosniff")
-                .body(body(if method == Method::HEAD {
+            return finish_response(
+                Response::builder()
+                    .status(200)
+                    .header("content-type", "text/html; charset=utf-8")
+                    .header("cache-control", "no-store")
+                    .header("x-frame-options", "DENY")
+                    .header(
+                        "content-security-policy",
+                        "frame-ancestors 'none'; form-action 'self'",
+                    )
+                    .header("x-content-type-options", "nosniff"),
+                body(if method == Method::HEAD {
                     String::new()
                 } else {
                     page
-                }))
-                .unwrap();
+                }),
+            );
         }
         let skip = setjoin_identity::mutants::on("oidc-complete-no-csrf");
         let (headers, scheme) = Self::csrf_context(&req);
         if !skip && !setjoin_authz::csrf::allows(&headers, scheme) {
-            return Response::builder()
-                .status(403)
-                .header("content-type", "application/problem+json")
-                .body(body(problem::middleware(
+            return finish_response(
+                Response::builder()
+                    .status(403)
+                    .header("content-type", "application/problem+json"),
+                body(problem::middleware(
                     403,
                     "csrf_failed",
                     "CSRF validation failed",
-                )))
-                .unwrap();
+                )),
+            );
         }
         let raw = match http_body_util::Limited::new(req.into_body(), 8192)
             .collect()
@@ -602,15 +654,16 @@ impl AuthServer {
         }
         let token = form.get("csrf").map(String::as_str).unwrap_or("");
         if !skip && !cipher.csrf_valid(&binding(id), token) {
-            return Response::builder()
-                .status(403)
-                .header("content-type", "application/problem+json")
-                .body(body(problem::middleware(
+            return finish_response(
+                Response::builder()
+                    .status(403)
+                    .header("content-type", "application/problem+json"),
+                body(problem::middleware(
                     403,
                     "csrf_failed",
                     "CSRF validation failed",
-                )))
-                .unwrap();
+                )),
+            );
         }
         let pending = match oidc::request(&self.auth_db, id).await {
             Ok(Some(r)) if r.user().is_none() && !r.done() => r,
@@ -671,9 +724,10 @@ impl AuthServer {
             ),
             setjoin_pg::CommandOutcome::Unknown { operation } => {
                 let mut r = Self::failure(400, "Invalid authorization request", "");
-                r.headers_mut().insert(
+                set_header(
+                    r.headers_mut(),
                     "x-operation-id",
-                    setjoin_pg::operation_hex(operation).parse().unwrap(),
+                    &(setjoin_pg::operation_hex(operation)),
                 );
                 r
             }
@@ -681,12 +735,13 @@ impl AuthServer {
         }
     }
     fn oidc_plain(status: u16, text: &str) -> Response<Body> {
-        Response::builder()
-            .status(status)
-            .header("content-type", "text/plain; charset=utf-8")
-            .header("x-content-type-options", "nosniff")
-            .body(body(format!("{text}\n")))
-            .unwrap()
+        finish_response(
+            Response::builder()
+                .status(status)
+                .header("content-type", "text/plain; charset=utf-8")
+                .header("x-content-type-options", "nosniff"),
+            body(format!("{text}\n")),
+        )
     }
     fn oidc_redirect(method: &Method, location: &str) -> Response<Body> {
         let mut reply = Response::builder().status(302).header("location", location);
@@ -702,13 +757,14 @@ impl AuthServer {
         } else {
             String::new()
         };
-        reply
-            .body(body(if method == Method::HEAD {
+        finish_response(
+            reply,
+            body(if method == Method::HEAD {
                 String::new()
             } else {
                 text
-            }))
-            .unwrap()
+            }),
+        )
     }
     pub(super) async fn oidc_authorize(&self, req: Request<Body>) -> Response<Body> {
         if !self.config.oidc_enabled {
@@ -792,7 +848,7 @@ impl AuthServer {
             }
             // OAuth 2.1 (#523): a confidential client without a PKCE challenge would only get an unredeemable code.
             if !client.public&&get("code_challenge").is_empty()&&!setjoin_identity::mutants::on("oidc-confidential-authorize-no-pkce"){return fail("invalid_request","code_challenge is required: PKCE must be used by every client");}
-            if !get("id_token_hint").is_empty()&&!self.oidc_key.as_ref().unwrap().verify(get("id_token_hint")).is_some_and(|c|c["iss"]==format!("https://{}",self.config.oidc_hostname)){return fail("login_required","The id_token_hint is invalid. If you have any questions, you may contact the administrator of the application.");}
+            if !get("id_token_hint").is_empty()&&!self.oidc_key.as_ref().and_then(|k|k.verify(get("id_token_hint"))).is_some_and(|c|c["iss"]==format!("https://{}",self.config.oidc_hostname)){return fail("login_required","The id_token_hint is invalid. If you have any questions, you may contact the administrator of the application.");}
             if !get("request").is_empty(){return fail("request_not_supported","");}
             // #306: prompt=none must never redirect to an interactive login/consent handoff.
             if get("prompt").split(' ').any(|p|p=="none") {
@@ -811,7 +867,7 @@ impl AuthServer {
             }
             match oidc::create_request(&self.auth_db,&client,get("redirect_uri"),get("state"),get("nonce"),get("code_challenge"),get("code_challenge_method"),&scopes,get("prompt"),max_age,setjoin_contracts::ids::OperationId(*uuid::Uuid::new_v4().as_bytes())).await {
                 setjoin_pg::CommandOutcome::Committed(id)=>Self::oidc_redirect(&method,&format!("/auth/oidc/op/complete?id={id}")),
-                setjoin_pg::CommandOutcome::Unknown{operation}=>{let mut r=Self::oidc_plain(500,"unable to save auth request");r.headers_mut().insert("x-operation-id",setjoin_pg::operation_hex(operation).parse().unwrap());r},
+                setjoin_pg::CommandOutcome::Unknown{operation}=>{let mut r=Self::oidc_plain(500,"unable to save auth request");set_header(r.headers_mut(), "x-operation-id", &(setjoin_pg::operation_hex(operation)));r},
                 _=>Self::oidc_plain(500,"unable to save auth request"),
             }
         }.await;

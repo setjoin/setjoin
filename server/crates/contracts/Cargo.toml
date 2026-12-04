@@ -17,3 +17,6 @@ oracle-mutants = []
 
 [dependencies]
 uuid = { version = "=1.29.0", default-features = false, features = ["std"] }
+
+[lints]
+workspace = true

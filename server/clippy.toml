@@ -1,3 +1,4 @@
 disallowed-methods = [
   { path = "jiff::fmt::temporal::DateTimeParser::parse_pieces", reason = "Temporal parser accepts non-RFC3339 forms (annotations, space, missing seconds, sub-minute offsets); use setjoin_contracts::rfc3339::parse_strict instead." },
+  { path = "std::thread::sleep", reason = "Blocking std::thread::sleep stalls Tokio worker threads; use tokio::time::sleep in async code or add a narrow #[allow(clippy::disallowed_methods)] with reason on explicit synchronous CLI/test harness sites." },
 ]

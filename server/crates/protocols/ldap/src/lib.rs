@@ -338,9 +338,7 @@ impl Server {
     }
     async fn credential(&self, email: &str, password: String) -> Option<(i64, bool)> {
         let auth_db = self.auth_db.as_ref().or(self.db.as_ref())?;
-        let policy = setjoin_authz::policy_gate::ProtocolSurface::Ldap
-            .basic_policy()
-            .expect("ldap basic policy");
+        let policy = setjoin_authz::policy_gate::ProtocolSurface::Ldap.basic_policy()?;
         match setjoin_authz::basic::verify(auth_db, &self.passwords, email, &password, policy).await
         {
             setjoin_authz::basic::Verdict::AppPassword(verified) => Some((verified.user_id, true)),
@@ -402,7 +400,9 @@ impl Server {
                     } => return Ok(()),
                     _=tx.closed()=>return Err(io::Error::new(io::ErrorKind::BrokenPipe,"LDAP writer closed")),
                     permit=slots.clone().acquire_owned(),if !binding && held.as_ref().is_some_and(|m| !matches!(m.op,LdapOp::BindRequest(_)) || pending.is_empty())=>{
-                        let message=held.take().expect("held frame");let permit=permit.expect("connection admission open");
+                        let (Some(message), Ok(permit)) = (held.take(), permit) else {
+                            return Ok(());
+                        };
                         if matches!(message.op,LdapOp::BindRequest(_)) && !cfg!(feature = "oracle-mutants") {
                             // Bind is exclusive, but keep polling the transport so
                             // disconnect/Unbind drops its future and admission permits.
@@ -458,7 +458,9 @@ impl Server {
                                 }
                             }
                         }
-                        tx.send(responses.expect("nonempty operations")).await.map_err(|_|io::Error::new(io::ErrorKind::BrokenPipe,"LDAP writer closed"))?;
+                        if let Some(batch) = responses {
+                            tx.send(batch).await.map_err(|_|io::Error::new(io::ErrorKind::BrokenPipe,"LDAP writer closed"))?;
+                        }
                     }
                 }
             }

@@ -1,6 +1,6 @@
 //! Original frozen-Go presence floors, now replayed natively with Go unset (#418).
 use crate::common;
-static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 use common::BoxError;
 use http_body_util::BodyExt;
 use hyper::{Request, Response};
@@ -20,9 +20,7 @@ async fn presence_invalid_is_native() -> Result<(), BoxError> {
     run("presence", "invalid").await
 }
 async fn run(route: &str, case: &str) -> Result<(), BoxError> {
-    let _serial = SERIAL
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _serial = SERIAL.lock().await;
     let Some(db) = Db::for_case("chat3-deferred") else {
         return Ok(());
     };

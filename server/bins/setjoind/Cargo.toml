@@ -60,3 +60,6 @@ tokio-postgres = "=0.7.18"
 [[test]]
 name = "suite_misc"
 path = "tests/suite_misc.rs"
+
+[lints]
+workspace = true

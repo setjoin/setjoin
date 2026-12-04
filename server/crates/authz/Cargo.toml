@@ -51,3 +51,6 @@ tempfile = "=3.27.0"
 [[test]]
 name = "suite_misc"
 path = "tests/suite_misc.rs"
+
+[lints]
+workspace = true

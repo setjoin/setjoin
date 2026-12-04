@@ -111,16 +111,19 @@ impl<K: KeySource + 'static> Intercept for GuestsRoute<K> {
             let canonical = canonical_path(r.uri().path());
             if canonical != r.uri().path() {
                 let mut parts = r.uri().clone().into_parts();
-                parts.path_and_query = Some(
-                    format!(
-                        "{}{}",
-                        canonical,
-                        r.uri().query().map(|q| format!("?{q}")).unwrap_or_default()
-                    )
-                    .parse()
-                    .expect("escaped path"),
-                );
-                *r.uri_mut() = hyper::Uri::from_parts(parts).expect("original URI parts");
+                let Ok(pq) = format!(
+                    "{}{}",
+                    canonical,
+                    r.uri().query().map(|q| format!("?{q}")).unwrap_or_default()
+                )
+                .parse() else {
+                    return problem(400, "invalid URI", r.uri().path(), &c, id, None);
+                };
+                parts.path_and_query = Some(pq);
+                let Ok(uri) = hyper::Uri::from_parts(parts) else {
+                    return problem(400, "invalid URI", r.uri().path(), &c, id, None);
+                };
+                *r.uri_mut() = uri;
             }
             let Some(factory) =
                 crate::policy_composition::tx_factory_from_executors(&exec, Some(&worker))
@@ -365,7 +368,14 @@ impl<K: KeySource + 'static> Intercept for GuestsRoute<K> {
                     {
                         let detail = "invited domain is not in the guest invite allowlist";
                         let mut response = problem(403, detail, r.uri().path(), &c, id, None);
-                        let body=format!("{{\"type\":\"BZ218\",\"title\":\"Forbidden\",\"status\":403,\"detail\":{},\"instance\":{}}}\n",serde_json::to_string(detail).unwrap(),serde_json::to_string(r.uri().path().strip_prefix("/api").unwrap_or(r.uri().path())).unwrap());
+                        let json_str = |s: &str| {
+                            serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_owned())
+                        };
+                        let body = format!(
+                            "{{\"type\":\"BZ218\",\"title\":\"Forbidden\",\"status\":403,\"detail\":{},\"instance\":{}}}\n",
+                            json_str(detail),
+                            json_str(r.uri().path().strip_prefix("/api").unwrap_or(r.uri().path()))
+                        );
                         use http_body_util::BodyExt;
                         *response.body_mut() = http_body_util::Full::new(bytes::Bytes::from(body))
                             .map_err(|n| match n {})
@@ -989,36 +999,35 @@ fn problem(
 ) -> Response<Body> {
     let decoded = crate::guests_input::go_utf8(&crate::inventory::unescape(path));
     let path = decoded.as_str();
-    let code = hyper::StatusCode::from_u16(status).expect("status");
+    let json_str = |s: &str| serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_owned());
+    let problem_type = classified
+        .map(|(s, _)| {
+            format!(
+                "https://setjoin.com/problems/reducer/{}",
+                s.to_ascii_lowercase()
+            )
+        })
+        .unwrap_or_else(|| "about:blank".into());
     let mut body = format!(
         "{{\"type\":{},\"title\":{},\"status\":{status},\"detail\":{},\"instance\":{}",
-        serde_json::to_string(
-            &classified
-                .map(|(s, _)| format!(
-                    "https://setjoin.com/problems/reducer/{}",
-                    s.to_ascii_lowercase()
-                ))
-                .unwrap_or_else(|| "about:blank".into())
-        )
-        .unwrap(),
-        serde_json::to_string(crate::problem::title(status)).unwrap(),
-        serde_json::to_string(detail).unwrap(),
-        serde_json::to_string(path.strip_prefix("/api").unwrap_or(path)).unwrap()
+        json_str(&problem_type),
+        json_str(crate::problem::title(status)),
+        json_str(detail),
+        json_str(path.strip_prefix("/api").unwrap_or(path))
     );
     if let Some((code, remediation)) = classified {
         body.push_str(&format!(
             ",\"remediation\":{},\"code\":{},\"retryable\":false",
-            serde_json::to_string(remediation).unwrap(),
-            serde_json::to_string(code).unwrap()
+            json_str(remediation),
+            json_str(code)
         ));
     }
     body.push('}');
-    let mut response = crate::jmap::reply::response(
-        crate::jmap::reply::go_compact(&body).unwrap() + "\n",
-        c.identity.proto,
-        id,
-    );
-    *response.status_mut() = code;
+    let compact = crate::jmap::reply::go_compact(&body).unwrap_or(body);
+    let mut response = crate::jmap::reply::response(compact + "\n", c.identity.proto, id);
+    if let Ok(code) = hyper::StatusCode::from_u16(status) {
+        *response.status_mut() = code;
+    }
     response.headers_mut().insert(
         "content-type",
         hyper::header::HeaderValue::from_static("application/problem+json"),
@@ -1112,16 +1121,17 @@ fn unknown(
     id: String,
 ) -> Response<Body> {
     let mut response = problem(503, "commit outcome unknown", path, c, id, None);
-    response.headers_mut().insert(
-        "x-operation-id",
-        hyper::header::HeaderValue::from_str(&crate::jmap::reply::hex(&operation.0)).expect("hex"),
-    );
+    if let Ok(v) = hyper::header::HeaderValue::from_str(&crate::jmap::reply::hex(&operation.0)) {
+        response.headers_mut().insert("x-operation-id", v);
+    }
     response
 }
 
 fn empty(status: u16, c: &RequestContext, id: String) -> Response<Body> {
     let mut response = crate::jmap::reply::response(String::new(), c.identity.proto, id);
-    *response.status_mut() = hyper::StatusCode::from_u16(status).expect("status");
+    if let Ok(code) = hyper::StatusCode::from_u16(status) {
+        *response.status_mut() = code;
+    }
     response.headers_mut().remove("content-type");
     response
 }

@@ -55,7 +55,10 @@ impl TokenBucket {
         }
     }
     pub fn allow(&self) -> bool {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let now = Instant::now();
         g.0 += now.duration_since(g.1).as_secs_f64() * self.refill;
         if g.0 > self.max {
@@ -125,7 +128,10 @@ impl Sender {
     }
 
     pub fn set_relay_ephemeral(&self, hook: RelayEphemeral) {
-        *self.relay_ephemeral.lock().unwrap() = Some(hook);
+        *self
+            .relay_ephemeral
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(hook);
     }
 
     /// Non-blocking, coalescing: "check the cursor".
@@ -198,7 +204,10 @@ impl Sender {
             .ok_or("no rows")?
             .try_get(0)
             .map_err(|e| e.to_string())?;
-        let mut c = self.cursors.lock().unwrap();
+        let mut c = self
+            .cursors
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         c.sent = acked;
         c.acked = acked;
         Ok(())
@@ -216,7 +225,10 @@ impl Sender {
     async fn drain(&self) -> Result<(), FedError> {
         loop {
             let (low, limit) = {
-                let c = self.cursors.lock().unwrap();
+                let c = self
+                    .cursors
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 (c.sent, self.window - (c.sent - c.acked))
             };
             if limit <= 0 {
@@ -276,7 +288,10 @@ impl Sender {
         };
         let f = Frame::new(KIND_MSG, stanza, Some(env.encode()));
         let prev_sent = {
-            let mut c = self.cursors.lock().unwrap();
+            let mut c = self
+                .cursors
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if c.sent < *expected_sent {
                 return Ok(false);
             }
@@ -287,7 +302,10 @@ impl Sender {
             prev
         };
         if let Err(e) = self.send(&f).await {
-            let mut c = self.cursors.lock().unwrap();
+            let mut c = self
+                .cursors
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if c.sent == seq {
                 c.sent = prev_sent.max(c.acked);
             }
@@ -349,7 +367,11 @@ impl Sender {
     /// next reconnect, so it is a protocol violation that halts the peer; the
     /// guard runs before the database is touched.
     async fn apply_ack(&self, peer_seq: i64) -> Result<(), FedError> {
-        let sent = self.cursors.lock().unwrap().sent;
+        let sent = self
+            .cursors
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .sent;
         if peer_seq < 0 || peer_seq > sent {
             return Err(FedError::other(format!(
                 "federation: forged ack {peer_seq} from {}: beyond highest sent seq {sent} — stream halted",
@@ -365,7 +387,10 @@ impl Sender {
             .map_err(|e| {
                 FedError::other(format!("federation: ack {peer_seq} for {}: {e}", self.peer))
             })?;
-        let mut c = self.cursors.lock().unwrap();
+        let mut c = self
+            .cursors
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if peer_seq > c.acked {
             c.acked = peer_seq;
         }
@@ -377,7 +402,11 @@ impl Sender {
     /// rewind behind the durable ack is clamped; honoured rewinds are
     /// rate-capped so replay cannot amplify the retained outbox.
     pub fn apply_replay_req(&self, peer_seq: i64) -> Result<bool, FedError> {
-        let sent = self.cursors.lock().unwrap().sent;
+        let sent = self
+            .cursors
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .sent;
         if peer_seq < 0 || peer_seq - 1 > sent {
             return Err(FedError::other(format!(
                 "federation: forged replay_req {peer_seq} from {}: beyond highest sent seq {sent} — stream halted",
@@ -393,7 +422,10 @@ impl Sender {
         }
         let mut rewound = false;
         {
-            let mut c = self.cursors.lock().unwrap();
+            let mut c = self
+                .cursors
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let mut resume = peer_seq - 1;
             if resume < c.acked {
                 resume = c.acked;
@@ -493,7 +525,11 @@ impl Sender {
         if !ok {
             return; // untrusted/unresolvable: silently dropped
         }
-        let hook = self.relay_ephemeral.lock().unwrap().clone();
+        let hook = self
+            .relay_ephemeral
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         if relay {
             if let Some(h) = hook {
                 // Rebuilt from the validated roomId only, never forwarded verbatim.
@@ -681,7 +717,14 @@ mod tests {
             .apply_ack(1)
             .await
             .expect("prompt valid receipt must not be rejected as forged");
-        assert_eq!(sender.cursors.lock().unwrap().acked, 1);
+        assert_eq!(
+            sender
+                .cursors
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .acked,
+            1
+        );
         // A forged future ack (seq 2 > sent 1) MUST still be rejected.
         let forged = sender.apply_ack(2).await.unwrap_err();
         assert!(forged.to_string().contains("forged ack 2"), "{forged}");

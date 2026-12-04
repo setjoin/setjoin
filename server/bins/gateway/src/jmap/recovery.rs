@@ -308,20 +308,24 @@ impl<K: KeySource> JmapCommands<K> {
         let Some(enabled) = gates::toggle_state(&self.exec, batch::RECEIPTS_FLAG).await else {
             return ("error".into(), ws_request::server_fail());
         };
-        let signer_and_boot = self.services.as_ref().and_then(|s| {
+        let Some((services, signer, boot)) = self.services.as_ref().and_then(|s| {
             Some((
                 s,
                 s.continuity_signer.as_deref()?,
                 s.continuity_boot.as_deref()?,
             ))
-        });
-        if !enabled || signer_and_boot.is_none() {
+        }) else {
+            return (
+                "error".into(),
+                reply::jmap_error_json("forbidden", 500, "client recovery receipts are disabled"),
+            );
+        };
+        if !enabled {
             return (
                 "error".into(),
                 reply::jmap_error_json("forbidden", 500, "client recovery receipts are disabled"),
             );
         }
-        let (services, signer, boot) = signer_and_boot.unwrap();
 
         let args = match decode_recovery_receipt_args(raw_args) {
             Ok(a) if !a.ids.is_empty() && a.ids.len() <= MAX_RECOVERY_RECEIPT_IDS => a,
@@ -544,8 +548,11 @@ impl<K: KeySource> JmapCommands<K> {
         authorized: &setjoin_authz::Authorized,
         id: &str,
     ) -> Response<Body> {
-        let services = self.services.as_ref().unwrap();
-        let Some(boot) = services.continuity_boot.as_deref() else {
+        let Some((services, boot)) = self
+            .services
+            .as_ref()
+            .and_then(|s| Some((s, s.continuity_boot.as_deref()?)))
+        else {
             return problem(
                 404,
                 "notFound",
@@ -565,13 +572,22 @@ impl<K: KeySource> JmapCommands<K> {
                 id,
             );
         }
-        let parts = req.uri().path()[19..]
+        let denied = || problem(403, "forbidden", "recovery account access denied", ctx, id);
+        let Some(rest) = req.uri().path().get(19..) else {
+            return denied();
+        };
+        let parts = rest
             .split('/')
             .map(|s| String::from_utf8_lossy(&crate::inventory::unescape(s)).into_owned())
             .collect::<Vec<_>>();
-        let account = parts[0].parse::<i64>().ok().filter(|n| *n > 0);
-        let message = parts[1].parse::<i64>().ok().filter(|n| *n > 0);
-        let denied = || problem(403, "forbidden", "recovery account access denied", ctx, id);
+        let account = parts
+            .first()
+            .and_then(|s| s.parse::<i64>().ok())
+            .filter(|n| *n > 0);
+        let message = parts
+            .get(1)
+            .and_then(|s| s.parse::<i64>().ok())
+            .filter(|n| *n > 0);
         let (Some(account), Some(message)) = (account, message) else {
             return denied();
         };
@@ -590,11 +606,10 @@ impl<K: KeySource> JmapCommands<K> {
         let Ok(read_cap) = mb.require_read() else {
             return denied();
         };
-        let target = MailboxAuthContext::from_authenticated_session(
-            ActorId::new(auth.actor().get()).unwrap(),
-            mb_id,
-            Generation(1),
-        );
+        let Ok(actor_id) = ActorId::new(auth.actor().get()) else {
+            return denied();
+        };
+        let target = MailboxAuthContext::from_authenticated_session(actor_id, mb_id, Generation(1));
         let Ok(operation) = super::random_bytes() else {
             return problem(500, "serverFail", "recovery context unavailable", ctx, id);
         };
@@ -625,10 +640,9 @@ impl<K: KeySource> JmapCommands<K> {
                         ctx,
                         id,
                     );
-                    r.headers_mut().insert(
-                        "x-operation-id",
-                        setjoin_pg::operation_hex(operation).parse().unwrap(),
-                    );
+                    if let Ok(v) = setjoin_pg::operation_hex(operation).parse() {
+                        r.headers_mut().insert("x-operation-id", v);
+                    }
                     return r;
                 }
                 _ => return missing(),
@@ -664,17 +678,19 @@ impl<K: KeySource> JmapCommands<K> {
             .map_err(|n| match n {})
             .boxed();
         let h = r.headers_mut();
-        h.insert("content-type", "message/rfc822".parse().unwrap());
-        h.insert("content-length", len.to_string().parse().unwrap());
         h.insert(
-            "content-disposition",
-            format!("attachment; filename=\"recovery-{message}.eml\"")
-                .parse()
-                .unwrap(),
+            "content-type",
+            hyper::header::HeaderValue::from_static("message/rfc822"),
         );
+        if let Ok(v) = len.to_string().parse() {
+            h.insert("content-length", v);
+        }
+        if let Ok(v) = format!("attachment; filename=\"recovery-{message}.eml\"").parse() {
+            h.insert("content-disposition", v);
+        }
         h.insert(
             "content-security-policy",
-            "default-src 'none'; sandbox".parse().unwrap(),
+            hyper::header::HeaderValue::from_static("default-src 'none'; sandbox"),
         );
         r
     }

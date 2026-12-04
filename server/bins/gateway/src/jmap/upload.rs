@@ -19,9 +19,13 @@ impl<K: KeySource> JmapCommands<K> {
         authorized: &setjoin_authz::Authorized,
         id: &str,
     ) -> Response<Body> {
-        let services = self.services.as_ref().unwrap();
         let fail = |s, k, d| problem(s, k, d, ctx, id);
-        let raw = &req.uri().path()[13..];
+        let Some(services) = self.services.as_ref() else {
+            return fail(500, "serverFail", "upload failed");
+        };
+        let Some(raw) = req.uri().path().get(13..) else {
+            return fail(400, "accountNotFound", "invalid accountId");
+        };
         let account = String::from_utf8(crate::inventory::unescape(raw)).unwrap_or_default();
         let Some(account_id) = account.parse::<i64>().ok().filter(|n| *n > 0) else {
             return fail(400, "accountNotFound", "invalid accountId");
@@ -150,11 +154,11 @@ impl<K: KeySource> JmapCommands<K> {
             return fail(500, "serverFail", "upload failed");
         }
         let cancelled_recover = match promote_work_item_id {
-            Some(wid) => setjoin_blobs::complete_promote_recover(
-                &tx, &user, wid, &hash, &temp, operation,
-            )
-            .await
-            .unwrap_or(false),
+            Some(wid) => {
+                setjoin_blobs::complete_promote_recover(&tx, &user, wid, &hash, &temp, operation)
+                    .await
+                    .unwrap_or(false)
+            }
             None => true,
         };
         if verify_work_item_id.is_none() && cancelled_recover {
@@ -162,12 +166,9 @@ impl<K: KeySource> JmapCommands<K> {
                 .delete_blob_checked(&temp, crate::blob_gc::DEFAULT_S3_HTTP_TIMEOUT)
                 .await;
         }
-        let body = reply::go_compact(
-            &serde_json::json!({"accountId":account,"blobId":hash,"size":size,"type":ct})
-                .to_string(),
-        )
-        .unwrap()
-            + "\n";
+        let raw_json = serde_json::json!({"accountId":account,"blobId":hash,"size":size,"type":ct})
+            .to_string();
+        let body = reply::go_compact(&raw_json).unwrap_or(raw_json) + "\n";
         let mut r = reply::response(body, ctx.identity.proto, id.into());
         *r.status_mut() = hyper::StatusCode::CREATED;
         r

@@ -46,6 +46,10 @@ impl Drop for Owned {
                 if self.0.try_wait().ok().flatten().is_some() {
                     return;
                 }
+                #[allow(
+                    clippy::disallowed_methods,
+                    reason = "synchronous test harness polling/teardown"
+                )]
                 std::thread::sleep(Duration::from_millis(100));
             }
             let _ = self.0.kill();

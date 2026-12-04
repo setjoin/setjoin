@@ -361,7 +361,7 @@ impl AuthServer {
         secure: bool,
         persist: &str,
         stay_signed_in: bool,
-    ) -> hyper::header::HeaderValue {
+    ) -> Result<hyper::header::HeaderValue, hyper::header::InvalidHeaderValue> {
         let max_age = match persist {
             "never" => String::new(),
             "user_choice" if !stay_signed_in => String::new(),
@@ -372,7 +372,6 @@ impl AuthServer {
             if secure { " Secure;" } else { "" }
         )
         .parse()
-        .unwrap()
     }
 }
 
@@ -502,12 +501,14 @@ mod tests {
         );
         let always = server
             .access_cookie_header("tok", false, "always", false)
+            .unwrap()
             .to_str()
             .unwrap()
             .to_owned();
         assert!(always.contains("Max-Age=3600;"));
         let never = server
             .access_cookie_header("tok", true, "never", true)
+            .unwrap()
             .to_str()
             .unwrap()
             .to_owned();
@@ -515,15 +516,20 @@ mod tests {
         assert!(never.contains("Secure;"));
         let uc_false = server
             .access_cookie_header("tok", false, "user_choice", false)
+            .unwrap()
             .to_str()
             .unwrap()
             .to_owned();
         assert!(!uc_false.contains("Max-Age"));
         let uc_true = server
             .access_cookie_header("tok", false, "user_choice", true)
+            .unwrap()
             .to_str()
             .unwrap()
             .to_owned();
         assert!(uc_true.contains("Max-Age=3600;"));
+        assert!(server
+            .access_cookie_header("bad\r\nvalue", false, "always", false)
+            .is_err());
     }
 }

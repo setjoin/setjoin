@@ -281,7 +281,13 @@ fn sign_helper(path: &str, id: &str, payload: &[u8]) -> Result<Vec<u8>> {
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break Ok(status),
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+            Ok(None) if Instant::now() < deadline => {
+                #[allow(
+                    clippy::disallowed_methods,
+                    reason = "synchronous CLI helper polling non-Tokio child process"
+                )]
+                std::thread::sleep(Duration::from_millis(10));
+            }
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();

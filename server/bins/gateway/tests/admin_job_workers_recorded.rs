@@ -25,7 +25,7 @@ const HMAC: &str = "gofree-admin-jobs-oracle-hmac-key";
 const LK_KEY: &str = "oracle-key";
 const LK_SECRET: &str = "oracle-secret-oracle-secret-oracle";
 const CHANNELS: [&str; 3] = ["identity_transition", "session_revoke", "config_changed"];
-static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Lk {
@@ -609,9 +609,7 @@ async fn drop_person(owner: &Client, user: i64) -> Result<(), BoxError> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn admin_job_workers_seed_plus_one_tick() -> Result<(), BoxError> {
-    let _serial = SERIAL
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _serial = SERIAL.lock().await;
     let Some(db) = Db::for_case("admin-job-workers-tick") else {
         return Ok(());
     };
@@ -1152,9 +1150,7 @@ fn record_go_tick(db: &Db, case: &Case, lk_url: Option<&str>) -> Result<(), BoxE
 /// before it passes) gives two calls, then the target is acknowledged.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn livekit_eviction_waits_for_the_horizon() -> Result<(), BoxError> {
-    let _serial = SERIAL
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _serial = SERIAL.lock().await;
     let Some(db) = Db::for_case("admin-job-workers-horizon") else {
         return Ok(());
     };
@@ -1217,9 +1213,7 @@ async fn livekit_eviction_waits_for_the_horizon() -> Result<(), BoxError> {
 /// matching Go's `applyFailureIsCancellation`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bulk_role_jobs_57014_cancellation_leaves_job_queued() -> Result<(), BoxError> {
-    let _serial = SERIAL
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _serial = SERIAL.lock().await;
     let Some(db) = Db::for_case("admin-job-workers-bulk-57014") else {
         return Ok(());
     };

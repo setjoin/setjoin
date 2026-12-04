@@ -217,7 +217,7 @@ fn distance(a: &str, b: &str) -> usize {
                 .min(current[i] + 1)
                 .min(previous[i] + usize::from(a != b));
         }
-        if *current.iter().min().unwrap() > 2 {
+        if current.iter().copied().min().unwrap_or(0) > 2 {
             return 3;
         }
         previous = current;

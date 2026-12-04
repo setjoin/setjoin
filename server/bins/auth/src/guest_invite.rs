@@ -17,13 +17,14 @@ impl AuthServer {
         if req.method() == Method::POST {
             return self.guest_invite_post(req).await;
         }
-        Response::builder()
-            .status(405)
-            .header("allow", "GET, HEAD, POST")
-            .header("content-type", "text/plain; charset=utf-8")
-            .header("x-content-type-options", "nosniff")
-            .body(body("Method Not Allowed\n"))
-            .unwrap()
+        finish_response(
+            Response::builder()
+                .status(405)
+                .header("allow", "GET, HEAD, POST")
+                .header("content-type", "text/plain; charset=utf-8")
+                .header("x-content-type-options", "nosniff"),
+            body("Method Not Allowed\n"),
+        )
     }
 
     async fn guest_reject() -> Response<Body> {
@@ -48,12 +49,10 @@ impl AuthServer {
         }
         let mut reply = Self::json_no_store(500, json!({ "error": "internal error" }));
         if let Some(op_id) = operation {
-            reply.headers_mut().insert(
+            set_header(
+                reply.headers_mut(),
                 "x-operation-id",
-                uuid::Uuid::from_bytes(op_id.0)
-                    .to_string()
-                    .parse()
-                    .unwrap(),
+                &uuid::Uuid::from_bytes(op_id.0).to_string(),
             );
         }
         reply
@@ -109,9 +108,11 @@ impl AuthServer {
         };
         if head {
             if let Some(length) = response.body().size_hint().exact().filter(|n| *n > 0) {
-                response
-                    .headers_mut()
-                    .insert("content-length", length.to_string().parse().unwrap());
+                set_header(
+                    response.headers_mut(),
+                    "content-length",
+                    &length.to_string(),
+                );
             }
             *response.body_mut() = body("");
         }
@@ -129,12 +130,13 @@ impl AuthServer {
                 } else {
                     (400, "invalid request body\n")
                 };
-                return Response::builder()
-                    .status(status)
-                    .header("content-type", "text/plain; charset=utf-8")
-                    .header("x-content-type-options", "nosniff")
-                    .body(body(text))
-                    .unwrap();
+                return finish_response(
+                    Response::builder()
+                        .status(status)
+                        .header("content-type", "text/plain; charset=utf-8")
+                        .header("x-content-type-options", "nosniff"),
+                    body(text),
+                );
             }
         };
         let req = Request::from_parts(parts, body(raw.clone()));

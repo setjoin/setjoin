@@ -8,24 +8,23 @@ impl AuthServer {
             Err(r) => return r,
         };
         let mut response = match webauthn::list(&self.auth_db, &session).await {
-            Ok(raw) => Response::builder()
-                .status(200)
-                .header("content-type", "application/json")
-                .body(body(
+            Ok(raw) => finish_response(
+                Response::builder()
+                    .status(200)
+                    .header("content-type", "application/json"),
+                body(
                     raw.replace('&', "\\u0026")
                         .replace('<', "\\u003c")
                         .replace('>', "\\u003e")
                         .replace('\u{2028}', "\\u2028")
                         .replace('\u{2029}', "\\u2029"),
-                ))
-                .unwrap(),
+                ),
+            ),
             Err(_) => Self::failure(500, "database error", req.uri().path()),
         };
         if req.method() == Method::HEAD {
             if let Some(n) = response.body().size_hint().exact() {
-                response
-                    .headers_mut()
-                    .insert("content-length", n.to_string().parse().unwrap());
+                set_header(response.headers_mut(), "content-length", &(n.to_string()));
             }
             *response.body_mut() = body("");
         }
@@ -41,15 +40,16 @@ impl AuthServer {
         let path = req.uri().path().to_owned();
         let (headers, scheme) = Self::csrf_context(&req);
         if !setjoin_authz::csrf::allows(&headers, scheme) {
-            return Response::builder()
-                .status(403)
-                .header("content-type", "application/problem+json")
-                .body(body(problem::middleware(
+            return finish_response(
+                Response::builder()
+                    .status(403)
+                    .header("content-type", "application/problem+json"),
+                body(problem::middleware(
                     403,
                     "csrf_failed",
                     "CSRF validation failed",
-                )))
-                .unwrap();
+                )),
+            );
         }
         let Some(fields) = req
             .into_body()
@@ -76,7 +76,7 @@ impl AuthServer {
         }
         match webauthn::name(&self.auth_db, &session, &id, name).await {
             setjoin_pg::CommandOutcome::Committed(()) => {
-                Response::builder().status(200).body(body("")).unwrap()
+                finish_response(Response::builder().status(200), body(""))
             }
             setjoin_pg::CommandOutcome::Unknown { operation } => {
                 let mut r = Self::failure(
@@ -84,12 +84,10 @@ impl AuthServer {
                     "Credential naming outcome unavailable. Inspect the operation before retrying.",
                     &path,
                 );
-                r.headers_mut().insert(
+                set_header(
+                    r.headers_mut(),
                     "x-operation-id",
-                    uuid::Uuid::from_bytes(operation.0)
-                        .to_string()
-                        .parse()
-                        .unwrap(),
+                    &(uuid::Uuid::from_bytes(operation.0).to_string()),
                 );
                 r
             }
@@ -119,31 +117,29 @@ impl AuthServer {
         ) else {
             return Self::failure(500, "internal error", req.uri().path());
         };
-        let mut response = Response::builder()
-            .status(200)
-            .header("content-type", "application/json")
-            .body(body(begin.options))
-            .unwrap();
+        let mut response = finish_response(
+            Response::builder()
+                .status(200)
+                .header("content-type", "application/json"),
+            body(begin.options),
+        );
         for (name, value) in [("wa_login_sess", session), ("wa_login_uid", uid)] {
-            response.headers_mut().append(
+            append_header(
+                response.headers_mut(),
                 "set-cookie",
-                format!(
+                &format!(
                     "{name}={value}; Max-Age=300; HttpOnly;{} SameSite=Strict",
                     if self.totp_secure(&req) {
                         " Secure;"
                     } else {
                         ""
                     }
-                )
-                .parse()
-                .unwrap(),
+                ),
             );
         }
         if req.method() == Method::HEAD {
             if let Some(n) = response.body().size_hint().exact() {
-                response
-                    .headers_mut()
-                    .insert("content-length", n.to_string().parse().unwrap());
+                set_header(response.headers_mut(), "content-length", &(n.to_string()));
             }
             *response.body_mut() = body("");
         }
@@ -278,7 +274,9 @@ impl AuthServer {
                 None,
                 &[],
             );
-            claims.as_object_mut().unwrap().remove("fam");
+            if let Some(obj) = claims.as_object_mut() {
+                obj.remove("fam");
+            }
             claims["amr"] = json!(["hwk"]);
             let token = match self.sign(&claims) {
                 Ok(t) => t,
@@ -316,7 +314,7 @@ impl AuthServer {
         };
         let guest = match user.admission(&self.auth_db).await {
             Ok((true, guest)) => guest,
-            Ok((false, _)) => return Response::builder().status(409).header("content-type","application/problem+json").header("cache-control","no-store").body(body(problem::Problem::new(409,"Sign-in is temporarily fenced while identity transition security effects converge.").kind("https://setjoin.com/errors/conflict").instance(&path).body())).unwrap(),
+            Ok((false, _)) => return finish_response(Response::builder().status(409).header("content-type","application/problem+json").header("cache-control","no-store"), body(problem::Problem::new(409,"Sign-in is temporarily fenced while identity transition security effects converge.").kind("https://setjoin.com/errors/conflict").instance(&path).body())),
             Err(login::AdmissionFailure::AccountType(_)) => {
                 return Self::failure(500, "account type resolution failed", &path)
             }
@@ -410,10 +408,9 @@ impl AuthServer {
             200,
             json!({"access_token":access,"refresh_token":refresh,"expires_in":self.config.access_seconds}),
         );
-        response.headers_mut().insert(
-            "set-cookie",
-            self.access_cookie_header(&access, secure, "always", false),
-        );
+        if let Ok(cookie) = self.access_cookie_header(&access, secure, "always", false) {
+            response.headers_mut().insert("set-cookie", cookie);
+        }
         response
     }
     fn webauthn_unknown(
@@ -426,12 +423,10 @@ impl AuthServer {
             &format!("{action} outcome unavailable. Inspect the operation before retrying."),
             path,
         );
-        r.headers_mut().insert(
+        set_header(
+            r.headers_mut(),
             "x-operation-id",
-            uuid::Uuid::from_bytes(operation.0)
-                .to_string()
-                .parse()
-                .unwrap(),
+            &(uuid::Uuid::from_bytes(operation.0).to_string()),
         );
         r
     }
@@ -500,24 +495,25 @@ impl AuthServer {
                         Ok(s) => s,
                         Err(_) => return Self::failure(500, "internal error", &path),
                     };
-                    Response::builder()
-                        .status(200)
-                        .header("content-type", "application/json")
-                        .header(
-                            "set-cookie",
-                            format!(
-                                "wa_reg_sess={enc}; Max-Age=300; HttpOnly;{} SameSite=Strict",
-                                if secure { " Secure;" } else { "" }
+                    finish_response(
+                        Response::builder()
+                            .status(200)
+                            .header("content-type", "application/json")
+                            .header(
+                                "set-cookie",
+                                format!(
+                                    "wa_reg_sess={enc}; Max-Age=300; HttpOnly;{} SameSite=Strict",
+                                    if secure { " Secure;" } else { "" }
+                                ),
                             ),
-                        )
-                        .body(body(
+                        body(
                             v.options
                                 .unwrap_or_default()
                                 .replace('&', "\\u0026")
                                 .replace('<', "\\u003c")
                                 .replace('>', "\\u003e"),
-                        ))
-                        .unwrap()
+                        ),
+                    )
                 }
                 Some("bound") => Self::json(200, json!({"status":"bound"})),
                 Some("bound_dead") => Self::webauthn_problem(
@@ -555,9 +551,7 @@ impl AuthServer {
         };
         if head {
             if let Some(n) = response.body().size_hint().exact() {
-                response
-                    .headers_mut()
-                    .insert("content-length", n.to_string().parse().unwrap());
+                set_header(response.headers_mut(), "content-length", &(n.to_string()));
             }
             *response.body_mut() = body("");
         }
@@ -573,12 +567,13 @@ impl AuthServer {
         if let Some(code) = code {
             p = p.code(code);
         }
-        Response::builder()
-            .status(status)
-            .header("content-type", "application/problem+json")
-            .header("cache-control", "no-store")
-            .body(body(p.body()))
-            .unwrap()
+        finish_response(
+            Response::builder()
+                .status(status)
+                .header("content-type", "application/problem+json")
+                .header("cache-control", "no-store"),
+            body(p.body()),
+        )
     }
     fn webauthn_impersonated(&self, path: &str) -> Response<Body> {
         Self::webauthn_problem(
@@ -613,15 +608,16 @@ impl AuthServer {
         let path = req.uri().path().to_owned();
         let (headers, scheme) = Self::csrf_context(&req);
         if !setjoin_authz::csrf::allows(&headers, scheme) {
-            return Response::builder()
-                .status(403)
-                .header("content-type", "application/problem+json")
-                .body(body(problem::middleware(
+            return finish_response(
+                Response::builder()
+                    .status(403)
+                    .header("content-type", "application/problem+json"),
+                body(problem::middleware(
                     403,
                     "csrf_failed",
                     "CSRF validation failed",
-                )))
-                .unwrap();
+                )),
+            );
         }
         if session.claims().get("act").is_some_and(|v| !v.is_null()) {
             return self.webauthn_impersonated(&path);
@@ -656,7 +652,7 @@ impl AuthServer {
             .await
         {
             setjoin_pg::CommandOutcome::Committed(v) => match v["status"].as_str() {
-                Some("registered") => Response::builder().status(201).body(body("")).unwrap(),
+                Some("registered") => finish_response(Response::builder().status(201), body("")),
                 Some("invalid_cookie") => Self::failure(400, "invalid session cookie", &path),
                 Some("revoked" | "reauth_ceremony") => Self::totp_reauth(&path),
                 Some("reauth_gate" | "proving_factor") => {
@@ -714,15 +710,16 @@ impl AuthServer {
         let path = req.uri().path().to_owned();
         let (headers, scheme) = Self::csrf_context(&req);
         if !setjoin_authz::csrf::allows(&headers, scheme) {
-            return Response::builder()
-                .status(403)
-                .header("content-type", "application/problem+json")
-                .body(body(problem::middleware(
+            return finish_response(
+                Response::builder()
+                    .status(403)
+                    .header("content-type", "application/problem+json"),
+                body(problem::middleware(
                     403,
                     "csrf_failed",
                     "CSRF validation failed",
-                )))
-                .unwrap();
+                )),
+            );
         }
         if session.claims().get("act").is_some_and(|v| !v.is_null()) {
             return self.webauthn_impersonated(&path);
@@ -758,7 +755,7 @@ impl AuthServer {
         match webauthn::revoke(&self.auth_db, &session, &id, &token, &ip).await {
             setjoin_pg::CommandOutcome::Committed(v) => match v["status"].as_str() {
                 Some("revoked_credential") => {
-                    Response::builder().status(204).body(body("")).unwrap()
+                    finish_response(Response::builder().status(204), body(""))
                 }
                 Some("missing") => {
                     Self::failure(400, "credential not found or already revoked", &path)
@@ -812,12 +809,13 @@ impl AuthServer {
                 } else {
                     (400, "invalid request body\n")
                 };
-                Err(Response::builder()
-                    .status(status)
-                    .header("content-type", "text/plain; charset=utf-8")
-                    .header("x-content-type-options", "nosniff")
-                    .body(body(text))
-                    .unwrap())
+                Err(finish_response(
+                    Response::builder()
+                        .status(status)
+                        .header("content-type", "text/plain; charset=utf-8")
+                        .header("x-content-type-options", "nosniff"),
+                    body(text),
+                ))
             }
         }
     }
@@ -858,12 +856,13 @@ impl AuthServer {
         if req.method() == Method::HEAD {
             reply = reply.header("content-length", text.len());
         }
-        reply
-            .body(body(if req.method() == Method::HEAD {
+        finish_response(
+            reply,
+            body(if req.method() == Method::HEAD {
                 ""
             } else {
                 text
-            }))
-            .unwrap()
+            }),
+        )
     }
 }

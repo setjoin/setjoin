@@ -20,3 +20,6 @@ sha2 = "=0.10.9"
 [dev-dependencies]
 tokio = { version = "1.54", features = ["rt", "rt-multi-thread", "macros", "time", "sync"] }
 tokio-postgres = "0.7.18"
+
+[lints]
+workspace = true

@@ -282,3 +282,6 @@ path = "tests/suite_static_misc.rs"
 [[test]]
 name = "user_risk_worker"
 path = "tests/user_risk_worker.rs"
+
+[lints]
+workspace = true

@@ -35,6 +35,10 @@ impl PushPeer {
                     .ok_or("peer port")? as u16;
                 return Ok(peer);
             }
+            #[allow(
+                clippy::disallowed_methods,
+                reason = "synchronous test harness polling/teardown"
+            )]
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
         Err("push peer did not start".into())

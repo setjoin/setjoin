@@ -33,3 +33,6 @@ path = "tests/suite_misc.rs"
 [[test]]
 name = "reducer_concurrency"
 path = "tests/reducer_concurrency.rs"
+
+[lints]
+workspace = true

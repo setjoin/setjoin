@@ -21,7 +21,7 @@ use std::{
 };
 use tokio_postgres::{Client, SimpleQueryMessage};
 
-static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[derive(Default)]
 struct Case {
@@ -214,9 +214,7 @@ impl Sink for TestSink {
 
 #[tokio::test]
 async fn secevents_seed_plus_one_tick() -> Result<(), BoxError> {
-    let _serial = SERIAL
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _serial = SERIAL.lock().await;
     let Some(db) = Db::for_case("secevents-tick") else {
         return Ok(());
     };

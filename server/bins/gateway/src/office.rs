@@ -127,9 +127,9 @@ impl Intercept for OfficeRoute {
                             }
                             reply.headers_mut().insert(
                                 "x-wopi-lockfailurereason",
-                                "The file is locked by another editor session"
-                                    .parse()
-                                    .unwrap(),
+                                hyper::header::HeaderValue::from_static(
+                                    "The file is locked by another editor session",
+                                ),
                             );
                         }
                         reply
@@ -149,10 +149,9 @@ impl Intercept for OfficeRoute {
                     setjoin_pg::CommandOutcome::Unknown { operation } => {
                         let mut reply =
                             problem(503, "commit outcome unknown", &c, request_id.clone());
-                        reply.headers_mut().insert(
-                            "x-operation-id",
-                            crate::jmap::reply::hex(&operation.0).parse().unwrap(),
-                        );
+                        if let Ok(v) = crate::jmap::reply::hex(&operation.0).parse() {
+                            reply.headers_mut().insert("x-operation-id", v);
+                        }
                         reply
                     }
                 };
@@ -225,17 +224,17 @@ impl Intercept for OfficeRoute {
                         "content-type",
                         p["contentType"]
                             .as_str()
-                            .unwrap_or("application/octet-stream")
-                            .parse()
-                            .unwrap_or_else(|_| "application/octet-stream".parse().unwrap()),
+                            .and_then(|s| s.parse().ok())
+                            .unwrap_or_else(|| {
+                                hyper::header::HeaderValue::from_static("application/octet-stream")
+                            }),
                     );
-                    reply
-                        .headers_mut()
-                        .insert("content-length", size.to_string().parse().unwrap());
-                    reply.headers_mut().insert(
-                        "x-wopi-itemversion",
-                        p["versionId"].to_string().parse().unwrap(),
-                    );
+                    if let Ok(v) = size.to_string().parse() {
+                        reply.headers_mut().insert("content-length", v);
+                    }
+                    if let Ok(v) = p["versionId"].to_string().parse() {
+                        reply.headers_mut().insert("x-wopi-itemversion", v);
+                    }
                     return reply;
                 }
                 let body = futures_util::stream::unfold(
@@ -284,17 +283,17 @@ impl Intercept for OfficeRoute {
                     "content-type",
                     p["contentType"]
                         .as_str()
-                        .unwrap_or("application/octet-stream")
-                        .parse()
-                        .unwrap_or_else(|_| "application/octet-stream".parse().unwrap()),
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or_else(|| {
+                            hyper::header::HeaderValue::from_static("application/octet-stream")
+                        }),
                 );
-                response
-                    .headers_mut()
-                    .insert("content-length", size.to_string().parse().unwrap());
-                response.headers_mut().insert(
-                    "x-wopi-itemversion",
-                    p["versionId"].to_string().parse().unwrap(),
-                );
+                if let Ok(v) = size.to_string().parse() {
+                    response.headers_mut().insert("content-length", v);
+                }
+                if let Ok(v) = p["versionId"].to_string().parse() {
+                    response.headers_mut().insert("x-wopi-itemversion", v);
+                }
                 return response;
             }
             let value = serde_json::json!({"BaseFileName":p["name"],"OwnerId":p["spaceId"].to_string(),"Size":p["size"],"UserId":p["actorUserId"].to_string(),"UserFriendlyName":"Setjoin user","Version":p["versionId"].to_string(),"SupportsLocks":true,"SupportsUpdate":true,"UserCanWrite":p["canWrite"],"ReadOnly":p["canWrite"]==false});
@@ -309,12 +308,20 @@ impl Intercept for OfficeRoute {
 
 fn problem(status: u16, detail: &str, c: &RequestContext, request_id: String) -> Response<Body> {
     let title = crate::problem::title(status);
-    let body=format!("{{\"type\":\"about:blank\",\"title\":{},\"status\":{status},\"detail\":{},\"instance\":\"\"}}\n",serde_json::to_string(title).unwrap(),serde_json::to_string(detail).unwrap());
+    let json_str = |s: &str| serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_owned());
+    let body = format!(
+        "{{\"type\":\"about:blank\",\"title\":{},\"status\":{status},\"detail\":{},\"instance\":\"\"}}\n",
+        json_str(title),
+        json_str(detail)
+    );
     let mut response = crate::jmap::reply::response(body, c.identity.proto, request_id);
-    *response.status_mut() = hyper::StatusCode::from_u16(status).unwrap();
-    response
-        .headers_mut()
-        .insert("content-type", "application/problem+json".parse().unwrap());
+    if let Ok(code) = hyper::StatusCode::from_u16(status) {
+        *response.status_mut() = code;
+    }
+    response.headers_mut().insert(
+        "content-type",
+        hyper::header::HeaderValue::from_static("application/problem+json"),
+    );
     response
 }
 
@@ -361,32 +368,29 @@ pub(crate) fn reducer_problem(
     } else {
         format!("https://setjoin.com/problems/office/{slug}")
     };
+    let json_str = |s: &str| serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_owned());
     let code = if slug.is_empty() {
         String::new()
+    } else if let Some(sqlstate) = e.sqlstate.as_deref() {
+        format!(",\"code\":{}", json_str(sqlstate))
     } else {
-        format!(
-            ",\"code\":{}",
-            serde_json::to_string(e.sqlstate.as_ref().unwrap()).unwrap()
-        )
+        String::new()
     };
+    let decoded = decoded_path(path);
     let body = format!(
         "{{\"type\":{},\"title\":{},\"status\":{status},\"detail\":{},\"instance\":{}{code}}}\n",
-        serde_json::to_string(&kind).unwrap(),
-        serde_json::to_string(title).unwrap(),
-        serde_json::to_string(detail).unwrap(),
-        serde_json::to_string(
-            decoded_path(path)
-                .strip_prefix("/api")
-                .unwrap_or(&decoded_path(path))
-        )
-        .unwrap()
+        json_str(&kind),
+        json_str(title),
+        json_str(detail),
+        json_str(decoded.strip_prefix("/api").unwrap_or(&decoded))
     );
     *response.body_mut() = http_body_util::Full::new(bytes::Bytes::from(body))
         .map_err(|never| match never {})
         .boxed();
-    response
-        .headers_mut()
-        .insert("content-language", "en".parse().unwrap());
+    response.headers_mut().insert(
+        "content-language",
+        hyper::header::HeaderValue::from_static("en"),
+    );
     response
 }
 
@@ -411,7 +415,7 @@ impl hyper::body::Body for ChunkBody {
         self.get_mut()
             .0
             .get_mut()
-            .expect("body mutex")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_mut()
             .poll_next(cx)
     }
@@ -444,10 +448,9 @@ pub(crate) fn command_result<T>(
         }
         setjoin_pg::CommandOutcome::Unknown { operation } => {
             let mut reply = problem(503, "commit outcome unknown", c, request_id.into());
-            reply.headers_mut().insert(
-                "x-operation-id",
-                crate::jmap::reply::hex(&operation.0).parse().unwrap(),
-            );
+            if let Ok(v) = crate::jmap::reply::hex(&operation.0).parse() {
+                reply.headers_mut().insert("x-operation-id", v);
+            }
             Err(reply)
         }
     }
@@ -552,7 +555,9 @@ async fn put_file(
         .get("x-wopi-lock")
         .filter(|v| !v.is_empty())
         .map(|v| setjoin_office::token_hash_bytes(v.as_bytes()));
-    let manifest = serde_json::to_string(&manifest).unwrap();
+    let Ok(manifest) = serde_json::to_string(&manifest) else {
+        return problem(500, "Office save result invalid", &c, request_id.clone());
+    };
     let Some(operation) = crate::jmap::random() else {
         return problem(500, "Office save result invalid", &c, request_id.clone());
     };
@@ -578,10 +583,11 @@ async fn put_file(
                 c.identity.proto,
                 request_id.clone(),
             );
-            if let Some(v) = value.get("versionId") {
-                reply
-                    .headers_mut()
-                    .insert("x-wopi-itemversion", v.to_string().parse().unwrap());
+            if let Some(v) = value
+                .get("versionId")
+                .and_then(|v| v.to_string().parse().ok())
+            {
+                reply.headers_mut().insert("x-wopi-itemversion", v);
             }
             reply
         }
@@ -864,14 +870,21 @@ impl<K: setjoin_authz::token::KeySource + 'static> Intercept for OfficeAdminRout
                 let Some(operation) = crate::jmap::random() else {
                     return problem(500, "request failed", &c, request_id.clone());
                 };
+                let (Some(provider_id_val), Some(target_gen), Some(config_sha)) = (
+                    target["providerId"].as_str(),
+                    target["generation"].as_i64(),
+                    target["configSha256"].as_str(),
+                ) else {
+                    return problem(500, "request failed", &c, request_id.clone());
+                };
                 let out = setjoin_office::qualify(
                     &factory,
                     &proof,
                     setjoin_office::Qualification {
-                        provider: target["providerId"].as_str().unwrap(),
-                        generation: target["generation"].as_i64().unwrap(),
+                        provider: provider_id_val,
+                        generation: target_gen,
                         profile: target["profile"].as_str().unwrap_or(""),
-                        config_sha: target["configSha256"].as_str().unwrap(),
+                        config_sha,
                         checks: &checks,
                         fingerprint: &fingerprint,
                         build,
@@ -918,9 +931,11 @@ impl<K: setjoin_authz::token::KeySource + 'static> Intercept for OfficeAdminRout
                         request_id.clone(),
                     );
                 };
-                let scope =
+                let Ok(scope) =
                     serde_json::to_string(body.get("scope").unwrap_or(&serde_json::json!({})))
-                        .unwrap();
+                else {
+                    return problem(400, "invalid scope", &c, request_id.clone());
+                };
                 let generation = body
                     .get("expectedgeneration")
                     .and_then(|v| v.as_i64())
@@ -975,7 +990,9 @@ impl<K: setjoin_authz::token::KeySource + 'static> Intercept for OfficeAdminRout
                 let Some(operation) = crate::jmap::random() else {
                     return problem(500, "request failed", &c, request_id.clone());
                 };
-                let config = serde_json::to_string(config).unwrap();
+                let Ok(config) = serde_json::to_string(config) else {
+                    return problem(400, "invalid config", &c, request_id.clone());
+                };
                 let out = setjoin_office::configure(
                     &factory,
                     &proof,
@@ -999,7 +1016,8 @@ impl<K: setjoin_authz::token::KeySource + 'static> Intercept for OfficeAdminRout
                 .await;
                 return match command_result(out, &path, &c, &request_id) {
                     Ok(value) => crate::jmap::reply::response(
-                        crate::jmap::reply::go_compact(&value.to_string()).unwrap(),
+                        crate::jmap::reply::go_compact(&value.to_string())
+                            .unwrap_or_else(|| value.to_string()),
                         c.identity.proto,
                         request_id.clone(),
                     ),
