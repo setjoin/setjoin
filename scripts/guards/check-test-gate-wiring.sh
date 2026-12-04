@@ -88,7 +88,6 @@ run_check() {
   require_literal "$RUN_GUARDS" 'for g in "$ROOT"/scripts/guards/check-*.sh' 'run-guards filesystem manifest' || failed=1
   require_literal "$ARCHITECTURE_R2" 'check-native-contract-conformance.sh' 'Architecture R2 native static gate' || failed=1
   require_literal "$ARCHITECTURE_R2" 'native-contract-conformance.test.ts' 'Architecture R2 Electron recorder gate' || failed=1
-  require_literal "$ARCHITECTURE_R2" 'cargo test --manifest-path clients/desktop/src-tauri/Cargo.toml bridge' 'Architecture R2 Tauri projection gate' || failed=1
   require_literal "$ARCHITECTURE_R2" 'local classification=warm samples=20 warmups=2' 'Architecture R2 scheduled p95 defaults' || failed=1
   require_literal "$ARCHITECTURE_R2" 'node "$METRICS" validate "$final_dir/aggregate.json"' 'Architecture R2 shared metrics validator' || failed=1
   require_literal "$ARCHITECTURE_R2" "src/routes/admin/(system)/features/features.test.ts" 'Architecture R2 registry UI reconciliation gate' || failed=1

@@ -33,9 +33,7 @@ Status column:
 | Noto Sans SC 2.004 (4 source files, 36 generated shards) | `webmail/assets/fonts/source/`, `webmail/static/fonts/noto-sans-sc-*.woff2` | OFL-1.1 | in tree (`webmail/assets/fonts/source/NOTICE.md`) | https://github.com/notofonts/noto-cjk |
 | Redoc 2.5.3 standalone bundle | `api/redoc.standalone.js` | MIT (bundled components listed in the license file) | in tree (`api/redoc.standalone.js.LICENSE.txt`) | https://github.com/Redocly/redoc |
 | IETF RFCs (58 unmodified texts) | `docs/ref/rfc/*.txt`, `docs/ref/rfcs/*.txt` | LicenseRef-IETF-Trust-Legal-Provisions | in tree (each file carries its notice) | https://www.rfc-editor.org/ |
-| OpenHarmony docs, curated English security-kit subset at upstream commit `ea48936`, images removed | `clients/harmonyos/refs/openharmony-docs/` | CC-BY-4.0 (expected) | to verify | https://gitcode.com/openharmony/docs |
 | rust-security-framework at `df2c535` (reference copy) | `clients/rust/refs/ios-security-framework/` | MIT OR Apache-2.0 | in tree (`Cargo.toml`) | https://github.com/kornelski/rust-security-framework |
-| tauri-plugin-biometric 2.3.2 (reference copy) | `clients/rust/refs/tauri-plugin-biometric/` | MIT OR Apache-2.0 (expected) | to verify | https://github.com/tauri-apps/plugins-workspace/tree/v2/plugins/biometric |
 | python-dateutil RRULE test vectors (translated) | `sql/tests/calendar_rrule_vectors.pg` | Apache-2.0 AND BSD-3-Clause | in tree (`sql/tests/THIRD_PARTY-calendar_rrule_vectors.md`) | https://github.com/dateutil/dateutil/blob/261e29139618/tests/test_rrule.py |
 | rrule.js RRULE test vectors (adapted) | `webmail/src/lib/calendar/rrule.test.ts` | BSD-3-Clause | in tree (`sql/tests/THIRD_PARTY-calendar_rrule_vectors.md`) | https://github.com/jkbrzt/rrule/blob/9f2061febeeb/test/rrule.test.ts |
 
@@ -55,15 +53,12 @@ Status column:
 - Noto Sans SC: Copyright (c) 2014-2021 Adobe (http://www.adobe.com/), with Reserved Font Name 'Source'
 - Redoc and its bundled components: see `api/redoc.standalone.js.LICENSE.txt`
 - IETF RFCs: Copyright (c) IETF Trust and the persons identified as the document authors (older RFCs: Copyright (C) The Internet Society)
-- OpenHarmony docs: Copyright (c) OpenHarmony contributors
 - rust-security-framework: Copyright (c) Steven Fackler and contributors (to verify)
-- tauri-plugin-biometric: Copyright (c) Tauri Programme within The Commons Conservancy (to verify)
 
 ## MIT License
 
 Applies, each with its copyright notice above, to Excalidraw, Comic Shanns,
-and the two Rust reference copies (MIT option of their MIT OR Apache-2.0
-dual license).
+and the Rust reference copy (MIT option of its MIT OR Apache-2.0 dual license).
 
 ```
 MIT License
@@ -110,15 +105,6 @@ Both `cacert.pem` copies are unmodified Source Code Form files:
 The RFC texts are reproduced in full and unmodified, under the IETF Trust
 Legal Provisions (https://trustee.ietf.org/license-info). Each file keeps its
 original copyright notice.
-
-## OpenHarmony documentation (CC-BY-4.0)
-
-`clients/harmonyos/refs/openharmony-docs/` contains excerpts from the
-OpenHarmony documentation (https://gitcode.com/openharmony/docs, commit
-`ea48936`), licensed under the Creative Commons Attribution 4.0 International
-License (https://creativecommons.org/licenses/by/4.0/). Changes: only the
-English `application-dev` security kits and their API references are kept,
-and all images were removed.
 
 ## Dependencies fetched at build time (not vendored)
 

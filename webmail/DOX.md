@@ -160,7 +160,7 @@ rejects the key so the separation-of-duty invariant cannot be bypassed.
 
 ### Native bridge (C0)
 
-`src/lib/native/` is the **only** place native-platform APIs are reached. One web build runs identically in a plain browser, the Tauri desktop shell, and a future mobile shell.
+`src/lib/native/` is the **only** place native-platform APIs are reached. One web build runs identically in a plain browser and the Electron desktop shell.
 
 - **Rule:** call the facade (`getNative()`, `isNative()`, `hasCapability()` from `$lib/native`) — **never** touch `window.setjoinNative` directly. The facade feature-detects the shell-injected `window.setjoinNative` bridge and delegates to it when present, falling back to web-platform equivalents (`localStorage`-backed `secureStore`, Web Share / clipboard, `Notification`, `<input type=file>`, `window.open`) when absent.
 - **Capability-gate** every native-only feature with `hasCapability('push' | 'biometric' | 'vault' | …)` before use — the web fallbacks advertise only the subset the browser can actually do (`secureStore`, `share`, `notify`, `pickFile`, `openExternal`); `push`/`biometric`/`vault` are native-only.

@@ -1,7 +1,7 @@
 # App Store / Play Store viability — mobile shell submission notes
 
 **Date:** 2026-07-04
-**Status:** C2 Task 4. Written against the Tauri 2 Mobile shells (`clients/desktop/src-tauri/`, mobile cfg) built C2 Tasks 1–3, 5–6.
+**Status:** Historical C2 Task 4 note — Tauri 2 Mobile (`clients/desktop/src-tauri/`) was retired from the monorepo pre-GA under [ARCH-042](../../adr/ARCH-042-pre-ga-scope-packaging-and-runtime-simplification.md) / `#336`. Retained as post-GA app-store submission reference only.
 
 ## The risk this addresses
 

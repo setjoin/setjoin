@@ -31,8 +31,7 @@ RUN install -d /usr/share/postgresql-common/pgdg \
   && rm -rf /var/lib/apt/lists/*
 ENV PATH="/usr/lib/postgresql/17/bin:${PATH}"
 
-# Rust stable (tauri-bridge cargo test, R2 native lane, server-rust via
-# scripts/check-server-rust.sh). rustup installs the image-architecture
+# Rust stable (R2 native lane, server-rust via scripts/check-server-rust.sh). rustup installs the image-architecture
 # toolchain (amd64 and arm64). Floor: the server-rust workspace and
 # bench-mark-read share rust-version 1.97.1 under one uniform toolchain policy,
 # so the build fails here rather than in the guard if stable is ever older.
@@ -54,7 +53,7 @@ RUN have="$(rustc --version | awk '{print $2}')" \
 RUN cargo install cargo-deny --locked --version 0.19.0
 
 # Native-lane system libraries the bare-metal Linux runner is provisioned with:
-# Tauri/GTK/WebKit for the R2 native lane (glib-sys et al.).
+# system GLib/OpenSSL headers for native desktop builds.
 RUN apt-get update \
   && apt-get install -y --no-install-recommends \
        libglib2.0-dev libgtk-3-dev libwebkit2gtk-4.1-dev libsoup-3.0-dev \

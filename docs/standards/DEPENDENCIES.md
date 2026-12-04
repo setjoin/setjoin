@@ -81,10 +81,10 @@ The webmail was migrated to full TypeScript (all `.js` → `.ts`, all `.svelte` 
 
 ## Native client package managers
 
-The active native manifests are the Rust workspaces, Tauri/npm manifests, and
-HarmonyOS `oh-package.json5` files. There is no checked-in standalone Gradle or
-SwiftPM dependency graph; generated platform projects must not be treated as a
-second dependency authority.
+The active native manifests are the Rust workspace (`clients/Cargo.toml`),
+Electron (`clients/desktop/electron/package.json`), and `desktop-native`
+(`clients/rust/desktop-native/package.json`). There is no checked-in standalone
+Gradle or SwiftPM dependency graph.
 
 Electron uses `@biomejs/biome` 2.5.10 as its TypeScript AST linter. Electron's
 TypeScript 7 baseline is intentionally not forced through the webmail's
@@ -118,13 +118,12 @@ not automatic version churn.
 | Crate | Current | Latest | Notes |
 |---|---|---|---|
 | `rusqlite` | 0.40.1 | 0.40.1 | Bundled SQLite/SQLCipher; used by guard-core and offline-core. |
-| `uniffi` | 0.32.0 | 0.32.0 | Mozilla UniFFI for generated Kotlin/Swift bindings. |
 | `napi` / `napi-derive` | 3.12.0 / 3.6.2 | same | Electron native bridge; N-API 4 remains the minimum ABI feature. |
 | `p256` / `aes-gcm` | 0.14.0 / 0.11.0 | same | Guard cryptography; API migration is covered by round-trip tests. |
 | `rand` | 0.10.2 | 0.10.2 | CSPRNG call sites use the current `rand::rng()` API. |
 | `ureq` | 2.12.1 | 3.3.0 | Intentional latest-compatible hold: v3 removes the custom rustls config seam and resolves an older platform verifier, which would weaken the OS/private-CA trust contract. |
 
-**Note:** `rusqlite` bundles its own SQLite via `libsqlite3-sys` with the `bundled` feature. The brew-installed SQLite 3.53.2 is independent — `rusqlite` does not link against it. To use system SQLite, remove `bundled` and add `libsqlite3-sys` with the system feature, but this is not recommended for mobile targets (Android/iOS must cross-compile).
+**Note:** `rusqlite` bundles its own SQLite via `libsqlite3-sys` with the `bundled` feature. The brew-installed SQLite 3.53.2 is independent — `rusqlite` does not link against it. To use system SQLite, remove `bundled` and add `libsqlite3-sys` with the system feature.
 
 ---
 

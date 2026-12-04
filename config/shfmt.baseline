@@ -1,6 +1,5 @@
 # Pre-existing shfmt debt. Delete a path when it is formatted; the ratchet
 # rejects any newly non-conforming tracked shell file.
-clients/desktop/scripts/mobile-e2e.sh
 deploy/docker/test-imap/setup-maildir.sh
 deploy/docker/test-ldap/start.sh
 deploy/docker/test-smtp/setup.sh

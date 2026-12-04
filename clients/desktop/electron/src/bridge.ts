@@ -1,5 +1,4 @@
-//! The `window.setjoinNative` provider shape — the Electron equivalent of Tauri
-//! `bridge_js.rs`'s init-script template. Kept electron-free (takes an `invoke`
+//! The `window.setjoinNative` provider shape. Kept electron-free (takes an `invoke`
 //! function) so the contract shape is unit-testable without a renderer.
 //!
 //! Implements the FULL current `SetjoinNativeBridge` from
@@ -14,8 +13,7 @@ export const VAULT_VERSION = 2;
 
 /**
  * Capabilities the desktop shell advertises — a subset of C0's
- * NATIVE_CAPABILITIES (no mobile push/biometric on desktop). Matches Tauri's
- * DESKTOP_CAPABILITIES.
+ * NATIVE_CAPABILITIES (no mobile push/biometric on desktop).
  */
 export const DESKTOP_CAPABILITIES = [
   "secureStore",

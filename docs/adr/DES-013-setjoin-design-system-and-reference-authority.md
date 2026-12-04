@@ -2,7 +2,7 @@
 
 **Status:** Accepted
 **Date:** 2026-12-03
-**Scope:** `webmail/` (the single shared UI across web, Electron desktop, Tauri mobile, and HarmonyOS ArkWeb)
+**Scope:** `webmail/` (the single shared UI across web and Electron desktop; native mobile shells deferred pre-GA per ARCH-042 / #336)
 
 ## Context
 

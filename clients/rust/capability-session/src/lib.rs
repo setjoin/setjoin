@@ -1,4 +1,4 @@
-//! Native capability session authority shared by desktop and Harmony adapters.
+//! Native capability session authority for the Electron desktop adapter.
 //!
 //! The session owns the security guard and the lazily-created offline engine.
 //! Runtime adapters supply paths and marshal errors; keys never cross this API.

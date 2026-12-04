@@ -16,8 +16,7 @@ use std::sync::{Mutex, OnceLock};
 use thiserror::Error;
 use zeroize::Zeroize;
 
-#[derive(Debug, Error, uniffi::Error)]
-#[uniffi(flat_error)]
+#[derive(Debug, Error)]
 pub enum OfflineError {
     #[error("database: {0}")]
     Database(String),
@@ -70,7 +69,7 @@ impl From<rusqlite::Error> for OfflineError {
 
 // ── Statement allowlist ───────────────────────────────────────────────────────
 //
-// First-keyword allowlist, enforced here (not only at the TS/ArkTS bridge
+// First-keyword allowlist, enforced here (not only at the TS bridge
 // layer) so every caller of the safe Rust API is covered too — not just
 // platforms that route through a bridge check. PRAGMA / ATTACH / DETACH /
 // VACUUM are deliberately absent: a lone PRAGMA/ATTACH/DETACH/VACUUM statement
@@ -118,10 +117,10 @@ fn first_keyword(sql: &str) -> String {
 }
 
 /// Authoritative first-keyword allowlist gate. Single source of truth for which
-/// leading SQL keyword the offline store accepts. The per-shell bridges (e.g.
-/// src-tauri `bridge.rs`) delegate to this instead of keeping their own copy, so
-/// a shell can never widen the gate. The dependency points one way only
-/// (shell → store); store.rs never imports a shell's list.
+/// leading SQL keyword the offline store accepts. The Electron bridge
+/// delegates to this instead of keeping its own copy, so a shell can never
+/// widen the gate. The dependency points one way only (shell → store);
+/// store.rs never imports a shell's list.
 pub fn stmt_is_allowed(sql: &str) -> bool {
     STMT_ALLOWED_KWS.contains(&first_keyword(sql).as_str())
 }

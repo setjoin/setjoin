@@ -151,7 +151,6 @@ run_fast() {
   bash "$ROOT/scripts/ci/lint.sh"
   echo "==> Rust formatting"
   (cd "$ROOT/clients" && cargo fmt --all -- --check)
-  cargo fmt --manifest-path "$ROOT/clients/desktop/src-tauri/Cargo.toml" --all -- --check
   echo "==> Electron TypeScript and Biome"
   (cd "$ROOT/clients/desktop/electron" && npm run typecheck && npm run lint)
   echo "==> Shell syntax and ShellCheck"
@@ -169,9 +168,7 @@ run_full() {
   echo "==> Database ownership/RLS/reducer static guards"
   run_database_static_guards
   echo "==> Rust Clippy"
-  (cd "$ROOT/clients" && cargo clippy --workspace --all-targets --exclude ohos-native -- -D warnings)
-  (cd "$ROOT/clients" && cargo clippy -p ohos-native --lib -- -D warnings)
-  cargo clippy --manifest-path "$ROOT/clients/desktop/src-tauri/Cargo.toml" --all-targets -- -D warnings
+  (cd "$ROOT/clients" && cargo clippy --workspace --all-targets -- -D warnings)
 
   if has_psscriptanalyzer; then
     pwsh -NoProfile -File "$ROOT/scripts/ci/quality-powershell.ps1"

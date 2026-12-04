@@ -163,14 +163,12 @@ fn map_ureq(e: ureq::Error) -> OfflineError {
 }
 
 // ── Native confinement floor (deep-scan package desktop-drive-bridge-────────
-// unconfined). The shell layers (Electron `handlers/drive.ts`, HarmonyOS
-// `BridgeProxy.ets`) own the ORIGIN policy: import-root membership for
-// `drive_import_file` and an approved-origin allowlist for chunk fetch/push.
-// THIS layer owns a transport/path floor AND the trusted mirror-index policy
-// that every native consumer inherits — desktop-native and ohos-native via
-// `include!`, and the UniFFI mobile bindings — so the credentialed
-// file/network sinks stay bounded even if a shell layer is ever bypassed or
-// mis-wired:
+// unconfined). The Electron shell layer (`handlers/drive.ts`) owns the ORIGIN
+// policy: import-root membership for `drive_import_file` and an approved-origin
+// allowlist for chunk fetch/push. THIS layer owns a transport/path floor AND
+// the trusted mirror-index policy that `desktop-native` inherits via
+// `include!`, so the credentialed file/network sinks stay bounded even if a
+// shell layer is ever bypassed or mis-wired:
 //   - a chunk URL must be an absolute http(s) URL, and cleartext http is
 //     loopback-only (the drive bearer must never leave the box unencrypted);
 //     its parsed origin must additionally be in the TRUSTED approved-origin
@@ -226,7 +224,6 @@ fn drive_confinement_slot() -> &'static Mutex<DriveConfinement> {
 /// OfflineCore, and a static keeps this delta inside drive.rs (the struct's
 /// fields live in lib.rs). Call it from the composition root — never from
 /// anything renderer-reachable.
-#[uniffi::export]
 pub fn drive_set_confinement(import_roots: Vec<String>, approved_origins: Vec<String>) {
     let mut policy = drive_confinement_slot()
         .lock()
@@ -471,7 +468,6 @@ fn trusted_import_rel_path(canonical: &std::path::Path) -> Result<String, Offlin
     )))
 }
 
-#[uniffi::export]
 impl OfflineCore {
     /// Native GET → SHA-256/size verify → single-txn insert. Idempotent
     /// (existing row = Ok, no network). Hash/size mismatch ⇒ Integrity, nothing stored.
@@ -544,7 +540,6 @@ impl OfflineCore {
     }
 }
 
-#[uniffi::export]
 impl OfflineCore {
     /// Import a local plaintext file: stream-read, split at 4 MiB, per-chunk
     /// SHA-256, INSERT OR IGNORE. Returns the manifest JSON (§3.6). Plaintext
@@ -637,8 +632,8 @@ impl OfflineCore {
     /// in-place rewrite between the hash and read passes is caught here — the
     /// chunks this call inserted are removed again before failing.
     ///
-    /// Deliberately NOT `#[uniffi::export]`ed (a `File` parameter cannot cross
-    /// the UniFFI/JS boundary): this is `pub` for the offline-core integration
+    /// Deliberately NOT exported over the N-API bridge (a `File` parameter cannot cross
+    /// the JS boundary): this is `pub` for the offline-core integration
     /// tests that pin the TOCTOU verification, not a binding surface.
     pub fn drive_import_verified_from_handle(
         &self,
@@ -872,7 +867,6 @@ fn respond(
     let _ = req.respond(resp);
 }
 
-#[uniffi::export]
 impl OfflineCore {
     /// Bind 127.0.0.1 on an ephemeral port; one blocking thread (a viewer serves
     /// one user — ADR-017). Returns `{"port":N}`. Idempotent per app_key.

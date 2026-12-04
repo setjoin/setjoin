@@ -33,7 +33,7 @@ Security divergences (`divergences.json`, owner-reviewed under the Go-free
 security bug policy, hash-pinned, applied only on replay):
 - `checkin-event-flood`: at most 100 events; 101 → 400 `too many events`
   before the proof, nonce claim and any effect. Real clients send 0
-  (`clients/desktop/src-tauri/src/mam_lifecycle.rs:17-20`); Go tests send ≤1.
+  (`clients/desktop/electron/src/mamLifecycle.ts`); Go tests send ≤1.
   `checkin-event-cap` records that exactly 100 events still work.
 - `checkin-legacy-secret`: the inherited #513 re-seal
   (`crates/authz/src/device.rs:126-140`), before HMAC and idempotent.

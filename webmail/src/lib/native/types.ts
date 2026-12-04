@@ -334,12 +334,10 @@ export interface SetjoinNativeBridge {
   /** Present only on native shells that ship encrypted, resumable recovery bytes. */
   recoveryBlob?: RecoveryBlobBridge;
   /** Drive P2's FolderMirror control surface — advertised ONLY by the
-   *  Electron desktop shell (honest-subset rule; Tauri-mobile/HarmonyOS do
-   *  not define this optional subshape, so their conformance guards need no
-   *  change). See `DriveMirrorBridge`'s doc comment for the auth story. */
+   *  Electron desktop shell. See `DriveMirrorBridge`'s doc comment for the auth story. */
   driveMirror?: DriveMirrorBridge;
   /** Drive P3's secure-vault byte plane — advertised by shells that ship the
-   *  offline-core vault (Electron/Tauri-mobile/HarmonyOS); plain browser has
+   *  offline-core vault (Electron desktop); plain browser has
    *  neither, same optionality as `db`. */
   drive?: DriveBridge;
   /**

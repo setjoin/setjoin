@@ -26,8 +26,5 @@ lists every item with its license, its source and the license texts:
     api/redoc.standalone.js
 - IETF RFC texts (IETF Trust Legal Provisions)
     docs/ref/rfc/*.txt, docs/ref/rfcs/*.txt
-- OpenHarmony documentation excerpts (CC-BY-4.0, to verify)
-    clients/harmonyos/refs/openharmony-docs/
 - Rust reference sources (MIT OR Apache-2.0)
     clients/rust/refs/ios-security-framework/
-    clients/rust/refs/tauri-plugin-biometric/

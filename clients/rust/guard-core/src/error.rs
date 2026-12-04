@@ -1,7 +1,6 @@
 use thiserror::Error;
 
-#[derive(Debug, Error, uniffi::Error)]
-#[uniffi(flat_error)]
+#[derive(Debug, Error)]
 pub enum GuardError {
     #[error("invalid uri: {0}")]
     InvalidUri(String),

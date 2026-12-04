@@ -18,8 +18,8 @@
 #      the reviewable artifact — such worktree drift prints an explicit
 #      WORKTREE-DIFF note instead of failing. Outside git (fixture drills) it
 #      reads the file directly.
-#   4. The OHOS SDK toolchain binaries referenced by clients/.cargo/config.toml
-#      ([env] OHOS_NDK_HOME/CC_*/CXX_*, [target.*] linker/ar) match the
+#   4. Any SDK toolchain binaries referenced by clients/.cargo/config.toml
+#      ([env] <SDK_ROOT_ENV>/CC_*/CXX_*, [target.*] linker/ar) match the
 #      basename+sha256 pins in cargo-lock-pins.json's sdk section, keyed by
 #      path relative to the SDK root so machine-specific prefixes don't churn.
 #      A machine with the SDK hash-verifies every pinned binary (hashing only
@@ -46,8 +46,8 @@
 # escaped-spelling config — proving the decoded-value rebase still bites when
 # root paths carry \uXXXX escapes — tampered binary → DRIFT, absent SDK →
 # explicit SDK-SKIP) and the refresh re-arm path. Every SDK
-# drill runs against the fixture, so the self-test never depends on the real
-# OHOS SDK being installed. The real tree is never mutated.
+# drill runs against the fixture, so the self-test never depends on a real
+# cross-SDK being installed. The real tree is never mutated.
 set -euo pipefail
 # shellcheck disable=SC1091
 source "$(dirname "$0")/../_base.sh"

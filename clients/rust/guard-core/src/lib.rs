@@ -3,9 +3,7 @@
 //
 // This crate owns secure values, not the device-auth lifecycle. Device
 // checkin / token refresh / registration is HTTP that the platform bridge
-// owns (desktop `bridge.rs`, the C2 `mam.rs`), not guard-core.
-
-uniffi::setup_scaffolding!();
+// owns (Electron `mam.ts`), not guard-core.
 
 pub mod db;
 pub mod ecdh;
@@ -31,7 +29,7 @@ use zeroize::Zeroizing;
 
 /// In-memory device/MAM state, not persisted to the vault SQLite DB.
 ///
-/// Held for the C2 `mam.rs` lifecycle (device id + cached policy); the
+/// Held for the MAM lifecycle (device id + cached policy); the
 /// vault-wipe flag latches the secure store closed after a remote wipe.
 struct DeviceState {
     device_id: Option<String>,
@@ -40,16 +38,14 @@ struct DeviceState {
     took_device_fallback: bool,
 }
 
-#[derive(uniffi::Object)]
 pub struct GuardCore {
     conn: Mutex<Connection>,
     key: Zeroizing<[u8; 32]>,
     state: Mutex<DeviceState>,
 }
 
-// ── UniFFI-exported methods (TOTP + ECDH) ──────────────────────────────
+// ── Bridge-exported methods (TOTP + ECDH + SecureStore) ─────────────────
 
-#[uniffi::export]
 impl GuardCore {
     pub fn add_totp_account(&self, uri: String) -> Result<String, GuardError> {
         let parsed = totp::parser::parse_otpauth_uri(&uri)?;
@@ -224,11 +220,11 @@ impl GuardCore {
     }
 }
 
-// ── Device / MAM state + vault wipe (non-UniFFI) ────────────────────────
+// ── Device / MAM state + vault wipe ────────────────────────────────────
 //
-// In-memory state for the C2 `mam.rs` lifecycle. guard-core only caches
-// these values; the device checkin / policy fetch that produces them is
-// HTTP owned by the platform bridge, not this crate.
+// In-memory state for the MAM lifecycle. guard-core only caches these values;
+// the device checkin / policy fetch that produces them is HTTP owned by the
+// platform bridge, not this crate.
 
 impl GuardCore {
     /// Provision a per-store SQLCipher key for `app_key` ('mail', 'drive', …),
@@ -236,12 +232,10 @@ impl GuardCore {
     /// 32 bytes are consumed IN-PROCESS by offline-core's PRAGMA key and NEVER
     /// returned to JS or over the bridge.
     ///
-    /// ponytail: not in the #[uniffi::export] block — intentional; key must not
-    /// cross the bridge as a UniFFI return value. offline-core calls this in-process.
+    /// Intentional: key must not cross the bridge. offline-core calls this in-process.
     pub fn provision_store_key(&self, app_key: &str) -> Result<[u8; 32], GuardError> {
-        // self.key is the vault key derived from passphrase (Argon2id) or
-        // unwrapped from the platform secure element (Secure Enclave / StrongBox
-        // / HUKS / freedesktop Secret Service) under a biometric gate.
+        // self.key is the vault key unwrapped from the platform secure element
+        // (Secure Enclave / DPAPI / freedesktop Secret Service).
         // Derive a per-appKey subkey via HKDF-SHA256 so 'mail' and 'drive' are
         // independently keyed and neither reveals the vault root.
         Ok(derive_subkey(&self.key, app_key.as_bytes()))
@@ -271,7 +265,7 @@ impl GuardCore {
     }
 
     /// Construct with a key obtained OUT-OF-BAND (keystore unwrap), skipping the
-    /// passphrase KDF. Refuses on the wipe latch. NOT #[uniffi::export].
+    /// passphrase KDF. Refuses on the wipe latch.
     pub fn new_with_key(db_path: String, key: [u8; 32]) -> Result<Arc<Self>, GuardError> {
         let conn = Connection::open(&db_path)?;
         db::schema::apply_migrations(&conn)?;
@@ -306,7 +300,6 @@ impl GuardCore {
     /// (`kek_wrapped`, ALWAYS the recovery root) + tier tag + RAW encrypted sentinel.
     /// Reopen: try the active tier's wrap; on biometric Invalidated/Unavailable fall
     /// back to `kek_wrapped`, drop the dead bio wrap, record tier=device, flag it.
-    /// NOT #[uniffi::export].
     pub fn new_with_keystore(
         db_path: String,
         store: &dyn SecureStore,
@@ -595,7 +588,7 @@ impl GuardCore {
 
     /// Recovery for a wiped or domain-orphaned vault: clear the latch, drop stale
     /// wraps, generate a fresh random key, wrap device-unlock. Caller re-syncs the
-    /// (now empty) offline cache + re-enrols server-side secrets. NOT #[uniffi::export].
+    /// (now empty) offline cache + re-enrols server-side secrets.
     pub fn reprovision(db_path: String, store: &dyn SecureStore) -> Result<Arc<Self>, GuardError> {
         {
             let conn = Connection::open(&db_path)?;

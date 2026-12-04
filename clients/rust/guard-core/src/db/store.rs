@@ -183,10 +183,9 @@ mod namespace_tests {
     /// renderer-influenced secure-store key can neither read nor overwrite the
     /// internal meta rows guard-core itself owns (`kdf_params`, `ecdh_sk_enc`,
     /// `metadata_enc`, `wiped`). This namespace isolation is what the shell
-    /// layers' `mam:` renderer denial (Electron `handlers/securestore.ts`,
-    /// HarmonyOS `BridgeProxy.ets`) is built on: the MAM enrolment secrets are
-    /// plain keys in this same namespace, writable only through the trusted
-    /// host layer (`mam.ts` / Tauri `mam.rs` / ArkTS `Mam.ets`).
+    /// layers' `mam:` renderer denial (Electron `handlers/securestore.ts`) is
+    /// built on: the MAM enrolment secrets are plain keys in this same
+    /// namespace, writable only through the trusted host layer (`mam.ts`).
     #[test]
     fn secure_store_keys_cannot_reach_internal_meta_keys() {
         let conn = test_conn();

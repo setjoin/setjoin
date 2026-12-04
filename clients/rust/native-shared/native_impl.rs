@@ -1,21 +1,11 @@
-// SHARED NATIVE-SHIM IMPLEMENTATION — included verbatim by BOTH
-// `desktop-native` (napi-rs / Electron) and `ohos-native` (napi-ohos / HarmonyOS).
+// NATIVE-SHIM IMPLEMENTATION — included verbatim by `desktop-native`
+// (napi-rs / Electron) and `native-shared` (host test lane).
 //
 // This file is `include!`d, NOT a crate: napi-rs `#[napi]` registration must live
-// in the final cdylib, so a shared dependency crate would not export. Each crate
-// root brings the right runtime into scope as `napi` (desktop: the real `napi`
-// crate; ohos: `use napi_ohos as napi;`) and the right derive macro (`use
-// napi_derive::napi;` / `use napi_derive_ohos::napi;`), then includes this file.
-// Everything below is runtime-agnostic: it references only `napi::` + `#[napi]`.
-//
-// A THIRD consumer compiles this file WITHOUT linking it into any cdylib: the
-// `native-shared` test crate (same directory) include!s it against the
-// host-linkable desktop runtime purely to execute the cfg(test) bodies on the
-// build host — the executed test lane for this security surface, since
-// `ohos-native` cannot host-link its napi-ohos registration
-// (D-CLIENTS-RUST-OHOS-NATIVE-002). It adds no code to the contract below.
-//
-// Edit the native contract HERE, once — both shells stay in lock-step.
+// in the final cdylib, so a shared dependency crate would not export.
+// `desktop-native` and `native-shared` compile this file against the
+// host-linkable desktop runtime so `cargo test -p native-shared` exercises the
+// exact same implementation.
 
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -41,7 +31,7 @@ fn locked() -> napi::Error {
 }
 
 /// The unlocked vault, or a "vault locked" JS error. Used by every path that
-/// requires an unlocked vault (mirrors `bridge.rs`'s `.ok_or("vault locked")`).
+/// requires an unlocked vault.
 fn session_guard() -> napi::Result<Arc<GuardCore>> {
     session_slot()
         .lock()
@@ -78,9 +68,6 @@ fn vault_open_with_store(
 /// with `DeviceUnlock` custody — no passphrase.
 #[napi]
 pub fn vault_open(db_path: String) -> napi::Result<bool> {
-    #[cfg(target_env = "ohos")]
-    let store: &dyn guard_core::SecureStore = &crate::huks::HuksSecureStore::new();
-    #[cfg(not(target_env = "ohos"))]
     let store: &dyn guard_core::SecureStore =
         guard_core::securestore::platform_secure_store();
     vault_open_with_store(db_path, store)
@@ -189,7 +176,7 @@ pub fn secure_store_remove(key: String) -> napi::Result<()> {
 // med-offcore-sqlguard-001 r2/r3) natively enforces a first-keyword allowlist,
 // refuses multi-statement payloads in `exec`/`query` unconditionally, and admits
 // batches ONLY through the authorized one-shot `db_exec_schema_init` seam below.
-// The TS/ArkTS layers stack their own (redundant) checks on top of that floor.
+// The TS layer stacks its own (redundant) checks on top of that floor.
 // This crate only transports open/exec/query/wipe plus the schema-init seam;
 // `db_path` is caller-supplied (each shell resolves its own private storage
 // directory) and no path authorization happens in this crate.
@@ -561,10 +548,9 @@ pub fn mam_clear_wiped() -> napi::Result<()> {
 // bounded INSIDE offline-core (`drive.rs`) — src_path must be an absolute,
 // traversal-free, regular, non-symlink file, and chunk URLs must be absolute
 // http(s) with cleartext http loopback-only. Because this file `include!`s the
-// same implementation, BOTH shells (desktop-native AND ohos-native) inherit
-// that floor byte-identically; the approved-origin / import-root POLICY on top
-// of it lives in each shell's trusted layer (Electron `handlers/drive.ts`,
-// HarmonyOS `BridgeProxy.ets`), enforced before these exports are reached.
+// `desktop-native` inherits that floor directly; the approved-origin /
+// import-root POLICY on top of it lives in Electron `handlers/drive.ts`,
+// enforced before these exports are reached.
 use napi::bindgen_prelude::AsyncTask;
 use napi::{Env, Task};
 
@@ -573,14 +559,11 @@ use napi::{Env, Task};
 /// src_paths may resolve inside (empty = deny ALL imports), and
 /// `approved_origins` (exact http(s) origins) are the only origins chunk
 /// fetch/push URLs may belong to (empty = deny all chunk network I/O).
-/// Fail-closed default. Astra desktop-drive-bridge-unconfined r2 item 1:
-/// this export lives in the SHARED implementation — both napi twins
-/// (`desktop-native` for Electron, `ohos-native` for HarmonyOS) expose it, so
-/// each shell's composition root (main.ts / BridgeProxy.ets via
-/// NativeBinding.ets) can install its trusted policy natively through a
-/// REQUIRED binding member, not an optional projection. Renderer content
-/// cannot reach this export: it is not on any bridge method list; only the
-/// trusted shell layers call it.
+/// Fail-closed default. This export lives in `desktop-native`, so Electron's
+/// composition root (`main.ts`) can install its trusted policy natively
+/// through a REQUIRED binding member, not an optional projection. Renderer
+/// content cannot reach this export: it is not on any bridge method list;
+/// only the trusted shell layers call it.
 #[napi]
 pub fn drive_set_confinement(import_roots: Vec<String>, approved_origins: Vec<String>) {
     offline_core::drive::drive_set_confinement(import_roots, approved_origins);
