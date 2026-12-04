@@ -41,6 +41,10 @@
       "reason": "Unit-test-only module compiled exclusively under #[cfg(test)]"
     },
     {
+      "pattern": "server/**/src/**/*_test.rs",
+      "reason": "Unit-test-only module compiled exclusively under #[cfg(test)]"
+    },
+    {
       "pattern": "server/**/src/tests/**",
       "reason": "Unit-test-only module directory compiled exclusively under #[cfg(test)]"
     },

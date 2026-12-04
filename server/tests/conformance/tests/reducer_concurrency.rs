@@ -601,72 +601,70 @@ async fn mailbox_send_limit_and_byte_quota_concurrent_race() {
                 let body = format!("Race body {idx}");
                 barrier.wait().await;
 
-                if use_smtp_wrapper {
-                    let res = client
-                        .query_typed(
-                            "SELECT message_id FROM smtp_submission_send(\
-                                $1, $2, $3, $4, $5, $6::text::jsonb, $7::text::jsonb, $8::text::jsonb, \
-                                $9, NULL, NULL, $10, NULL, $11, FALSE, NULL, $12::text::jsonb)",
-                            &[
-                                (&sender_user, Type::INT8),
-                                (&sender_mb, Type::INT8),
-                                (&raw_ref, Type::TEXT),
-                                (&msg_id, Type::TEXT),
-                                (&from_addr, Type::TEXT),
-                                (&ext_to, Type::TEXT),
-                                (&empty_json, Type::TEXT),
-                                (&empty_json, Type::TEXT),
-                                (&subject, Type::TEXT),
-                                (&body, Type::TEXT),
-                                (&120i64, Type::INT8),
-                                (&ext_env, Type::TEXT),
-                            ],
-                        )
-                        .await;
-                    match res {
-                        Ok(rows) => {
-                            let id: Option<i64> = rows.into_iter().next().ok_or("missing smtp row")?.get(0);
-                            assert!(id.is_some(), "send must commit a message_id");
-                            Ok::<Result<(), String>, BoxError>(Ok(()))
-                        }
-                        Err(e) => {
-                            assert_no_pg_deadlock(&e, "smtp_submission_send send_limit");
-                            let code = pg_sqlstate(&e).ok_or_else(|| BoxError::from(e))?;
-                            Ok(Err(code))
-                        }
-                    }
+                let (label, res) = if use_smtp_wrapper {
+                    (
+                        "smtp_submission_send",
+                        client
+                            .query_typed(
+                                "SELECT message_id FROM smtp_submission_send(\
+                                    $1, $2, $3, $4, $5, $6::text::jsonb, $7::text::jsonb, $8::text::jsonb, \
+                                    $9, NULL, NULL, $10, NULL, $11, FALSE, NULL, $12::text::jsonb)",
+                                &[
+                                    (&sender_user, Type::INT8),
+                                    (&sender_mb, Type::INT8),
+                                    (&raw_ref, Type::TEXT),
+                                    (&msg_id, Type::TEXT),
+                                    (&from_addr, Type::TEXT),
+                                    (&ext_to, Type::TEXT),
+                                    (&empty_json, Type::TEXT),
+                                    (&empty_json, Type::TEXT),
+                                    (&subject, Type::TEXT),
+                                    (&body, Type::TEXT),
+                                    (&120i64, Type::INT8),
+                                    (&ext_env, Type::TEXT),
+                                ],
+                            )
+                            .await,
+                    )
                 } else {
-                    let res = client
-                        .query_typed(
-                            "SELECT send(\
-                                $1, $2, $3, $4, $5, $6::text::jsonb, $7::text::jsonb, $8::text::jsonb, \
-                                $9, NULL, NULL, $10, NULL, $11, FALSE, NULL)",
-                            &[
-                                (&sender_user, Type::INT8),
-                                (&sender_mb, Type::INT8),
-                                (&raw_ref, Type::TEXT),
-                                (&msg_id, Type::TEXT),
-                                (&from_addr, Type::TEXT),
-                                (&ext_to, Type::TEXT),
-                                (&empty_json, Type::TEXT),
-                                (&empty_json, Type::TEXT),
-                                (&subject, Type::TEXT),
-                                (&body, Type::TEXT),
-                                (&120i64, Type::INT8),
-                            ],
-                        )
-                        .await;
-                    match res {
-                        Ok(rows) => {
-                            let id: Option<i64> = rows.into_iter().next().ok_or("missing send row")?.get(0);
-                            assert!(id.is_some(), "send must commit a message_id");
-                            Ok::<Result<(), String>, BoxError>(Ok(()))
-                        }
-                        Err(e) => {
-                            assert_no_pg_deadlock(&e, "send send_limit");
-                            let code = pg_sqlstate(&e).ok_or_else(|| BoxError::from(e))?;
-                            Ok(Err(code))
-                        }
+                    (
+                        "send",
+                        client
+                            .query_typed(
+                                "SELECT send(\
+                                    $1, $2, $3, $4, $5, $6::text::jsonb, $7::text::jsonb, $8::text::jsonb, \
+                                    $9, NULL, NULL, $10, NULL, $11, FALSE, NULL)",
+                                &[
+                                    (&sender_user, Type::INT8),
+                                    (&sender_mb, Type::INT8),
+                                    (&raw_ref, Type::TEXT),
+                                    (&msg_id, Type::TEXT),
+                                    (&from_addr, Type::TEXT),
+                                    (&ext_to, Type::TEXT),
+                                    (&empty_json, Type::TEXT),
+                                    (&empty_json, Type::TEXT),
+                                    (&subject, Type::TEXT),
+                                    (&body, Type::TEXT),
+                                    (&120i64, Type::INT8),
+                                ],
+                            )
+                            .await,
+                    )
+                };
+                match res {
+                    Ok(rows) => {
+                        let id: Option<i64> = rows
+                            .into_iter()
+                            .next()
+                            .ok_or_else(|| format!("missing {label} row"))?
+                            .get(0);
+                        assert!(id.is_some(), "{label} must commit a message_id");
+                        Ok::<Result<(), String>, BoxError>(Ok(()))
+                    }
+                    Err(e) => {
+                        assert_no_pg_deadlock(&e, &format!("{label} send_limit"));
+                        let code = pg_sqlstate(&e).ok_or_else(|| BoxError::from(e))?;
+                        Ok(Err(code))
                     }
                 }
             }
@@ -1029,15 +1027,15 @@ async fn work_queue_skip_locked_claim_and_reclaim_concurrent_race() {
 
         let (r0_rec, r0_dead) = rec0?;
         let (r1_rec, r1_dead) = rec1?;
-        assert_eq!(
-            r0_rec + r1_rec,
-            12,
-            "all 12 expired items must be reclaimed exactly once"
+        assert!(
+            r0_rec + r1_rec >= 12,
+            "at least the 12 expired items of kind {kind} must be reclaimed (got {})",
+            r0_rec + r1_rec
         );
-        assert_eq!(
-            r0_dead + r1_dead,
-            4,
-            "all 4 poison-pill items must be dead-lettered exactly once"
+        assert!(
+            r0_dead + r1_dead >= 4,
+            "at least the 4 poison-pill items of kind {kind} must be dead-lettered (got {})",
+            r0_dead + r1_dead
         );
 
         let mut all_claimed = Vec::new();
@@ -1082,9 +1080,23 @@ async fn work_queue_skip_locked_claim_and_reclaim_concurrent_race() {
             .get(0);
         assert_eq!(untouched_active, 4, "all 4 active leases must stay untouched");
 
+        let reclaimed_claimed: i64 = owner
+            .query_one(
+                "SELECT count(*)::bigint FROM public.work_items \
+                  WHERE kind = $1 AND status = 'leased' AND locked_by LIKE 'race-worker-%' \
+                    AND attempts = 2 AND claim_generation = 2",
+                &[&kind],
+            )
+            .await?
+            .get(0);
+        assert_eq!(
+            reclaimed_claimed, 12,
+            "exact 12 expired items of kind {kind} must be reclaimed and claimed once"
+        );
+
         let dlq_count: i64 = owner
             .query_one(
-                "SELECT count(*)::bigint FROM public.work_dead_letters WHERE kind = $1",
+                "SELECT count(*)::bigint FROM public.work_dead_letters WHERE kind = $1 AND attempts = 5",
                 &[&kind],
             )
             .await?

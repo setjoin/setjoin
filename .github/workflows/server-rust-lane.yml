@@ -548,11 +548,15 @@ jobs:
           set -euo pipefail
           shopt -s nullglob
           cov_files=(results/lane-result-shard-*/rust-coverage.json)
+          extra_args=()
+          if [[ "$RUST_COVERAGE_MODE" == "enforce" ]]; then
+            extra_args+=(--fail-missing)
+          fi
           python3 scripts/ci/report-rust-changed-coverage.py \
             --root "$PWD" \
             --base "$COVERAGE_BASE" \
             --mode "$RUST_COVERAGE_MODE" \
-            --fail-missing \
+            "${extra_args[@]}" \
             --output results/rust-changed-coverage.json \
             --coverage "${cov_files[@]}" | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7

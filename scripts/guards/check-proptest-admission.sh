@@ -77,8 +77,8 @@ run_planted_violation_selftest() {
   # 2. Planted-violation property self-test in a throwaway crate (never mutating committed files).
   local cargo_bin="${SERVER_RUST_CARGO:-cargo}"
   if ! command -v "$cargo_bin" >/dev/null 2>&1; then
-    echo "PROPTEST-SELFTEST-SKIP (reason=cargo-not-found)"
-    return 0
+    echo "proptest-admission self-test FAILED: $cargo_bin not found in PATH" >&2
+    return 1
   fi
 
   local proptest_ver
@@ -187,4 +187,4 @@ if [[ "${1:-}" == "--self-test" ]]; then
 fi
 
 check_admission
-echo "proptest-admission: PASS (catalog, lockfile, and 6 parser boundaries verified)"
+echo "proptest-admission: PASS (catalog, lockfile, and 6 parser boundaries across 8 crates verified)"

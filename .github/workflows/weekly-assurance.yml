@@ -344,11 +344,24 @@ jobs:
             exit 1
           fi
 
+          login_resp="$(curl -fsS -X POST "http://127.0.0.1:${GW_PORT}/auth/login" \
+            -H "Content-Type: application/json" \
+            -d '{"email":"alice@test.local","password":"TestPass123!"}')"
+          ST_ACCESS_TOKEN="$(python3 -c 'import json, sys; d = json.load(sys.stdin); tok = d.get("access_token") or d.get("accessToken") or ""; assert isinstance(tok, str) and tok, f"missing access token in /auth/login response: {sorted(d.keys())}"; print(tok)' <<< "$login_resp")"
+          unset login_resp
+          if [[ -z "$ST_ACCESS_TOKEN" ]]; then
+            echo "ERROR: failed to obtain access token from /auth/login" >&2
+            exit 1
+          fi
+          echo "::add-mask::$ST_ACCESS_TOKEN"
+
           set +e
           "${{ runner.temp }}/st-venv/bin/schemathesis" run \
             contracts/edge/openapi/edge.v1.yaml \
             --url "http://127.0.0.1:${GW_PORT}" \
             --experimental=openapi-3.1 \
+            --stateful=links \
+            -H "Authorization: Bearer ${ST_ACCESS_TOKEN}" \
             --checks not_a_server_error,status_code_conformance,content_type_conformance,response_schema_conformance \
             --hypothesis-max-examples="$ST_EXAMPLES" \
             --workers=2 \

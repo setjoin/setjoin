@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Self-test suite for scripts/ci/report-rust-changed-coverage.py."""
+
 import json
 import subprocess
 import sys
@@ -34,8 +35,14 @@ def llvm_file(filename, segments):
 
 def init_git_repo(repo: Path):
     subprocess.run(["git", "-C", str(repo), "init", "-q", "-b", "main"], check=True)
-    subprocess.run(["git", "-C", str(repo), "config", "user.email", "test@example.invalid"], check=True)
-    subprocess.run(["git", "-C", str(repo), "config", "user.name", "Rust Cov Self-Test"], check=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "config", "user.email", "test@example.invalid"],
+        check=True,
+    )
+    subprocess.run(
+        ["git", "-C", str(repo), "config", "user.name", "Rust Cov Self-Test"],
+        check=True,
+    )
 
 
 class RustChangedCoverageTests(unittest.TestCase):
@@ -43,13 +50,17 @@ class RustChangedCoverageTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="rust-cov-s1-") as d:
             tmp = Path(d)
             cfg = tmp / "config.json"
-            cfg.write_text(json.dumps({
-                "schemaVersion": 1,
-                "scope": ["server/crates/"],
-                "extensions": [".rs"],
-                "exclude": [],
-                "critical": [],
-            }))
+            cfg.write_text(
+                json.dumps(
+                    {
+                        "schemaVersion": 1,
+                        "scope": ["server/crates/"],
+                        "extensions": [".rs"],
+                        "exclude": [],
+                        "critical": [],
+                    }
+                )
+            )
             diff = tmp / "diff.patch"
             diff.write_text(
                 "diff --git a/server/crates/foo/src/lib.rs b/server/crates/foo/src/lib.rs\n"
@@ -60,27 +71,43 @@ class RustChangedCoverageTests(unittest.TestCase):
                 "+pub fn b() -> i32 { 2 }\n"
             )
             half_cov = tmp / "half.json"
-            half_cov.write_text(json.dumps(llvm_cov_doc([
-                llvm_file(
-                    str(tmp / "server/crates/foo/src/lib.rs"),
-                    [
-                        [1, 1, 1, True, True, False],
-                        [1, 24, 0, False, False, False],
-                        [2, 1, 0, True, True, False],
-                        [2, 24, 0, False, False, False],
-                    ],
+            half_cov.write_text(
+                json.dumps(
+                    llvm_cov_doc(
+                        [
+                            llvm_file(
+                                str(tmp / "server/crates/foo/src/lib.rs"),
+                                [
+                                    [1, 1, 1, True, True, False],
+                                    [1, 24, 0, False, False, False],
+                                    [2, 1, 0, True, True, False],
+                                    [2, 24, 0, False, False, False],
+                                ],
+                            )
+                        ]
+                    )
                 )
-            ])))
+            )
             out_report = tmp / "report.json"
-            res_report = run_reporter([
-                "--root", str(tmp),
-                "--diff-file", str(diff),
-                "--coverage", str(half_cov),
-                "--config", str(cfg),
-                "--mode", "report",
-                "--output", str(out_report),
-            ])
-            self.assertEqual(res_report.returncode, 0, res_report.stdout + res_report.stderr)
+            res_report = run_reporter(
+                [
+                    "--root",
+                    str(tmp),
+                    "--diff-file",
+                    str(diff),
+                    "--coverage",
+                    str(half_cov),
+                    "--config",
+                    str(cfg),
+                    "--mode",
+                    "report",
+                    "--output",
+                    str(out_report),
+                ]
+            )
+            self.assertEqual(
+                res_report.returncode, 0, res_report.stdout + res_report.stderr
+            )
             doc = json.loads(out_report.read_text())
             self.assertEqual(doc["status"], "below-threshold")
             self.assertEqual(doc["executableLines"], 2)
@@ -88,37 +115,59 @@ class RustChangedCoverageTests(unittest.TestCase):
             self.assertEqual(doc["percent"], 50.0)
 
             out_enforce = tmp / "enforce.json"
-            res_enforce = run_reporter([
-                "--root", str(tmp),
-                "--diff-file", str(diff),
-                "--coverage", str(half_cov),
-                "--config", str(cfg),
-                "--mode", "enforce",
-                "--output", str(out_enforce),
-            ])
+            res_enforce = run_reporter(
+                [
+                    "--root",
+                    str(tmp),
+                    "--diff-file",
+                    str(diff),
+                    "--coverage",
+                    str(half_cov),
+                    "--config",
+                    str(cfg),
+                    "--mode",
+                    "enforce",
+                    "--output",
+                    str(out_enforce),
+                ]
+            )
             self.assertNotEqual(res_enforce.returncode, 0)
 
             full_cov = tmp / "full.json"
-            full_cov.write_text(json.dumps(llvm_cov_doc([
-                llvm_file(
-                    str(tmp / "server/crates/foo/src/lib.rs"),
-                    [
-                        [1, 1, 1, True, True, False],
-                        [1, 24, 0, False, False, False],
-                        [2, 1, 3, True, True, False],
-                        [2, 24, 0, False, False, False],
-                    ],
+            full_cov.write_text(
+                json.dumps(
+                    llvm_cov_doc(
+                        [
+                            llvm_file(
+                                str(tmp / "server/crates/foo/src/lib.rs"),
+                                [
+                                    [1, 1, 1, True, True, False],
+                                    [1, 24, 0, False, False, False],
+                                    [2, 1, 3, True, True, False],
+                                    [2, 24, 0, False, False, False],
+                                ],
+                            )
+                        ]
+                    )
                 )
-            ])))
+            )
             out_pass = tmp / "pass.json"
-            res_pass = run_reporter([
-                "--root", str(tmp),
-                "--diff-file", str(diff),
-                "--coverage", str(full_cov),
-                "--config", str(cfg),
-                "--mode", "enforce",
-                "--output", str(out_pass),
-            ])
+            res_pass = run_reporter(
+                [
+                    "--root",
+                    str(tmp),
+                    "--diff-file",
+                    str(diff),
+                    "--coverage",
+                    str(full_cov),
+                    "--config",
+                    str(cfg),
+                    "--mode",
+                    "enforce",
+                    "--output",
+                    str(out_pass),
+                ]
+            )
             self.assertEqual(res_pass.returncode, 0, res_pass.stdout + res_pass.stderr)
             self.assertEqual(json.loads(out_pass.read_text())["status"], "pass")
 
@@ -128,59 +177,96 @@ class RustChangedCoverageTests(unittest.TestCase):
             (repo / "server/crates/foo/src").mkdir(parents=True)
             init_git_repo(repo)
             old_rs = repo / "server/crates/foo/src/old.rs"
-            old_rs.write_text("pub fn a() -> i32 {\n    1\n}\npub fn b() -> i32 {\n    2\n}\n")
+            old_rs.write_text(
+                "pub fn a() -> i32 {\n    1\n}\npub fn b() -> i32 {\n    2\n}\n"
+            )
             cfg = repo / "config.json"
-            cfg.write_text(json.dumps({
-                "schemaVersion": 1,
-                "scope": ["server/crates/"],
-                "extensions": [".rs"],
-                "exclude": [],
-                "critical": [],
-            }))
+            cfg.write_text(
+                json.dumps(
+                    {
+                        "schemaVersion": 1,
+                        "scope": ["server/crates/"],
+                        "extensions": [".rs"],
+                        "exclude": [],
+                        "critical": [],
+                    }
+                )
+            )
             subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
-            subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "base"], check=True)
-            merge_base = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+            subprocess.run(
+                ["git", "-C", str(repo), "commit", "-q", "-m", "base"], check=True
+            )
+            merge_base = subprocess.check_output(
+                ["git", "-C", str(repo), "rev-parse", "HEAD"], text=True
+            ).strip()
 
-            subprocess.run(["git", "-C", str(repo), "switch", "-q", "-c", "feature"], check=True)
+            subprocess.run(
+                ["git", "-C", str(repo), "switch", "-q", "-c", "feature"], check=True
+            )
             new_rs = repo / "server/crates/foo/src/new.rs"
             old_rs.rename(new_rs)
-            new_rs.write_text("pub fn a() -> i32 {\n    1\n}\npub fn b() -> i32 {\n    2\n}\npub fn c() -> i32 {\n    3\n}\n")
+            new_rs.write_text(
+                "pub fn a() -> i32 {\n    1\n}\npub fn b() -> i32 {\n    2\n}\npub fn c() -> i32 {\n    3\n}\n"
+            )
             subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
-            subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "rename+edit"], check=True)
+            subprocess.run(
+                ["git", "-C", str(repo), "commit", "-q", "-m", "rename+edit"],
+                check=True,
+            )
 
             # Advance main independently to prove merge-base is used, not main tip.
             subprocess.run(["git", "-C", str(repo), "switch", "-q", "main"], check=True)
             (repo / "server/crates/foo/src/main_only.rs").write_text("pub fn m() {}\n")
             subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
-            subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "main-only"], check=True)
-            subprocess.run(["git", "-C", str(repo), "switch", "-q", "feature"], check=True)
+            subprocess.run(
+                ["git", "-C", str(repo), "commit", "-q", "-m", "main-only"], check=True
+            )
+            subprocess.run(
+                ["git", "-C", str(repo), "switch", "-q", "feature"], check=True
+            )
 
             cov = repo / "cov.json"
-            cov.write_text(json.dumps(llvm_cov_doc([
-                llvm_file(
-                    str(new_rs),
-                    [
-                        [7, 1, 1, True, True, False],
-                        [8, 5, 1, True, True, False],
-                        [9, 1, 1, True, True, False],
-                        [9, 2, 0, False, False, False],
-                    ],
+            cov.write_text(
+                json.dumps(
+                    llvm_cov_doc(
+                        [
+                            llvm_file(
+                                str(new_rs),
+                                [
+                                    [7, 1, 1, True, True, False],
+                                    [8, 5, 1, True, True, False],
+                                    [9, 1, 1, True, True, False],
+                                    [9, 2, 0, False, False, False],
+                                ],
+                            )
+                        ]
+                    )
                 )
-            ])))
+            )
             out = repo / "out.json"
-            res = run_reporter([
-                "--root", str(repo),
-                "--base", "main",
-                "--coverage", str(cov),
-                "--config", str(cfg),
-                "--mode", "enforce",
-                "--output", str(out),
-            ])
+            res = run_reporter(
+                [
+                    "--root",
+                    str(repo),
+                    "--base",
+                    "main",
+                    "--coverage",
+                    str(cov),
+                    "--config",
+                    str(cfg),
+                    "--mode",
+                    "enforce",
+                    "--output",
+                    str(out),
+                ]
+            )
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
             doc = json.loads(out.read_text())
             self.assertEqual(doc["base"], merge_base)
             self.assertEqual(doc["status"], "pass")
-            self.assertEqual([f["file"] for f in doc["files"]], ["server/crates/foo/src/new.rs"])
+            self.assertEqual(
+                [f["file"] for f in doc["files"]], ["server/crates/foo/src/new.rs"]
+            )
             self.assertEqual(doc["executableLines"], 3)
             self.assertEqual(doc["coveredLines"], 3)
 
@@ -188,13 +274,17 @@ class RustChangedCoverageTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="rust-cov-s2-del-") as d:
             tmp = Path(d)
             cfg = tmp / "config.json"
-            cfg.write_text(json.dumps({
-                "schemaVersion": 1,
-                "scope": ["server/crates/"],
-                "extensions": [".rs"],
-                "exclude": [],
-                "critical": [],
-            }))
+            cfg.write_text(
+                json.dumps(
+                    {
+                        "schemaVersion": 1,
+                        "scope": ["server/crates/"],
+                        "extensions": [".rs"],
+                        "exclude": [],
+                        "critical": [],
+                    }
+                )
+            )
             diff = tmp / "deleted.patch"
             diff.write_text(
                 "diff --git a/server/crates/foo/src/old.rs b/server/crates/foo/src/old.rs\n"
@@ -214,14 +304,22 @@ class RustChangedCoverageTests(unittest.TestCase):
             cov = tmp / "cov.json"
             cov.write_text(json.dumps(llvm_cov_doc([])))
             out = tmp / "out.json"
-            res = run_reporter([
-                "--root", str(tmp),
-                "--diff-file", str(diff),
-                "--coverage", str(cov),
-                "--config", str(cfg),
-                "--mode", "enforce",
-                "--output", str(out),
-            ])
+            res = run_reporter(
+                [
+                    "--root",
+                    str(tmp),
+                    "--diff-file",
+                    str(diff),
+                    "--coverage",
+                    str(cov),
+                    "--config",
+                    str(cfg),
+                    "--mode",
+                    "enforce",
+                    "--output",
+                    str(out),
+                ]
+            )
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
             doc = json.loads(out.read_text())
             self.assertEqual(doc["status"], "pass")
@@ -229,23 +327,30 @@ class RustChangedCoverageTests(unittest.TestCase):
             self.assertEqual(doc["percent"], 100.0)
             self.assertEqual(doc["executableLines"], 0)
 
-
     def test_untracked_rs_file_included_and_missing_profile_fails_closed(self):
         with tempfile.TemporaryDirectory(prefix="rust-cov-s3-") as d:
             repo = Path(d)
             (repo / "server/crates/foo/src").mkdir(parents=True)
             init_git_repo(repo)
-            (repo / "server/crates/foo/src/lib.rs").write_text("pub fn base() -> i32 { 1 }\n")
+            (repo / "server/crates/foo/src/lib.rs").write_text(
+                "pub fn base() -> i32 { 1 }\n"
+            )
             cfg = repo / "config.json"
-            cfg.write_text(json.dumps({
-                "schemaVersion": 1,
-                "scope": ["server/crates/", "server/bins/"],
-                "extensions": [".rs"],
-                "exclude": [],
-                "critical": [],
-            }))
+            cfg.write_text(
+                json.dumps(
+                    {
+                        "schemaVersion": 1,
+                        "scope": ["server/crates/", "server/bins/"],
+                        "extensions": [".rs"],
+                        "exclude": [],
+                        "critical": [],
+                    }
+                )
+            )
             subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
-            subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "base"], check=True)
+            subprocess.run(
+                ["git", "-C", str(repo), "commit", "-q", "-m", "base"], check=True
+            )
 
             untracked = repo / "server/crates/foo/src/untracked_mod.rs"
             untracked.write_text("pub fn fresh(x: i32) -> i32 {\n    x + 1\n}\n")
@@ -253,56 +358,139 @@ class RustChangedCoverageTests(unittest.TestCase):
             empty_cov = repo / "empty.json"
             empty_cov.write_text(json.dumps(llvm_cov_doc([])))
             out_rep = repo / "rep.json"
-            res_rep = run_reporter([
-                "--root", str(repo), "--base", "main", "--coverage", str(empty_cov),
-                "--config", str(cfg), "--mode", "report", "--output", str(out_rep),
-            ])
+            res_rep = run_reporter(
+                [
+                    "--root",
+                    str(repo),
+                    "--base",
+                    "main",
+                    "--coverage",
+                    str(empty_cov),
+                    "--config",
+                    str(cfg),
+                    "--mode",
+                    "report",
+                    "--output",
+                    str(out_rep),
+                ]
+            )
             self.assertEqual(res_rep.returncode, 0, res_rep.stdout + res_rep.stderr)
             doc = json.loads(out_rep.read_text())
             self.assertEqual(doc["status"], "not-ready")
-            self.assertEqual(doc["unattributedFiles"], ["server/crates/foo/src/untracked_mod.rs"])
+            self.assertEqual(
+                doc["unattributedFiles"], ["server/crates/foo/src/untracked_mod.rs"]
+            )
 
-            res_fail_missing = run_reporter([
-                "--root", str(repo), "--base", "main", "--coverage", str(empty_cov),
-                "--config", str(cfg), "--mode", "report", "--fail-missing", "--output", str(out_rep),
-            ])
+            res_fail_missing = run_reporter(
+                [
+                    "--root",
+                    str(repo),
+                    "--base",
+                    "main",
+                    "--coverage",
+                    str(empty_cov),
+                    "--config",
+                    str(cfg),
+                    "--mode",
+                    "report",
+                    "--fail-missing",
+                    "--output",
+                    str(out_rep),
+                ]
+            )
             self.assertNotEqual(res_fail_missing.returncode, 0)
 
-            res_enforce_missing = run_reporter([
-                "--root", str(repo), "--base", "main", "--coverage", str(empty_cov),
-                "--config", str(cfg), "--mode", "enforce", "--output", str(out_rep),
-            ])
+            res_enforce_missing = run_reporter(
+                [
+                    "--root",
+                    str(repo),
+                    "--base",
+                    "main",
+                    "--coverage",
+                    str(empty_cov),
+                    "--config",
+                    str(cfg),
+                    "--mode",
+                    "enforce",
+                    "--output",
+                    str(out_rep),
+                ]
+            )
             self.assertNotEqual(res_enforce_missing.returncode, 0)
 
             part_cov = repo / "part.json"
-            part_cov.write_text(json.dumps(llvm_cov_doc([
-                llvm_file(str(untracked), [
-                    [1, 1, 1, True, True, False],
-                    [1, 28, 0, False, False, False],
-                    [2, 5, 0, True, True, False],
-                    [3, 1, 0, False, False, False],
-                ])
-            ])))
-            res_part = run_reporter([
-                "--root", str(repo), "--base", "main", "--coverage", str(part_cov),
-                "--config", str(cfg), "--mode", "enforce", "--output", str(out_rep),
-            ])
+            part_cov.write_text(
+                json.dumps(
+                    llvm_cov_doc(
+                        [
+                            llvm_file(
+                                str(untracked),
+                                [
+                                    [1, 1, 1, True, True, False],
+                                    [1, 28, 0, False, False, False],
+                                    [2, 5, 0, True, True, False],
+                                    [3, 1, 0, False, False, False],
+                                ],
+                            )
+                        ]
+                    )
+                )
+            )
+            res_part = run_reporter(
+                [
+                    "--root",
+                    str(repo),
+                    "--base",
+                    "main",
+                    "--coverage",
+                    str(part_cov),
+                    "--config",
+                    str(cfg),
+                    "--mode",
+                    "enforce",
+                    "--output",
+                    str(out_rep),
+                ]
+            )
             self.assertNotEqual(res_part.returncode, 0)
-            self.assertEqual(json.loads(out_rep.read_text())["status"], "below-threshold")
+            self.assertEqual(
+                json.loads(out_rep.read_text())["status"], "below-threshold"
+            )
 
             full_cov = repo / "full.json"
-            full_cov.write_text(json.dumps(llvm_cov_doc([
-                llvm_file(str(untracked), [
-                    [1, 1, 1, True, True, False],
-                    [1, 28, 0, False, False, False],
-                    [2, 5, 1, True, True, False],
-                    [3, 1, 0, False, False, False],
-                ])
-            ])))
-            res_full = run_reporter([
-                "--root", str(repo), "--base", "main", "--coverage", str(full_cov),
-                "--config", str(cfg), "--mode", "enforce", "--output", str(out_rep),
-            ])
+            full_cov.write_text(
+                json.dumps(
+                    llvm_cov_doc(
+                        [
+                            llvm_file(
+                                str(untracked),
+                                [
+                                    [1, 1, 1, True, True, False],
+                                    [1, 28, 0, False, False, False],
+                                    [2, 5, 1, True, True, False],
+                                    [3, 1, 0, False, False, False],
+                                ],
+                            )
+                        ]
+                    )
+                )
+            )
+            res_full = run_reporter(
+                [
+                    "--root",
+                    str(repo),
+                    "--base",
+                    "main",
+                    "--coverage",
+                    str(full_cov),
+                    "--config",
+                    str(cfg),
+                    "--mode",
+                    "enforce",
+                    "--output",
+                    str(out_rep),
+                ]
+            )
             self.assertEqual(res_full.returncode, 0, res_full.stdout + res_full.stderr)
             self.assertEqual(json.loads(out_rep.read_text())["coveredLines"], 2)
 
@@ -310,31 +498,84 @@ class RustChangedCoverageTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="rust-cov-s3-bad-") as d:
             tmp = Path(d)
             cfg = tmp / "config.json"
-            cfg.write_text(json.dumps({
-                "schemaVersion": 1, "scope": ["server/crates/"], "extensions": [".rs"], "exclude": [], "critical": [],
-            }))
+            cfg.write_text(
+                json.dumps(
+                    {
+                        "schemaVersion": 1,
+                        "scope": ["server/crates/"],
+                        "extensions": [".rs"],
+                        "exclude": [],
+                        "critical": [],
+                    }
+                )
+            )
             diff = tmp / "diff.patch"
             diff.write_text("")
             bad = tmp / "bad.json"
             bad.write_text("{not json")
             out = tmp / "out.json"
 
-            self.assertEqual(run_reporter([
-                "--root", str(tmp), "--diff-file", str(diff), "--coverage", str(bad),
-                "--config", str(cfg), "--mode", "report", "--output", str(out),
-            ]).returncode, 0)
+            self.assertEqual(
+                run_reporter(
+                    [
+                        "--root",
+                        str(tmp),
+                        "--diff-file",
+                        str(diff),
+                        "--coverage",
+                        str(bad),
+                        "--config",
+                        str(cfg),
+                        "--mode",
+                        "report",
+                        "--output",
+                        str(out),
+                    ]
+                ).returncode,
+                0,
+            )
             self.assertEqual(json.loads(out.read_text())["status"], "not-ready")
 
-            self.assertNotEqual(run_reporter([
-                "--root", str(tmp), "--diff-file", str(diff), "--coverage", str(bad),
-                "--config", str(cfg), "--mode", "report", "--fail-missing", "--output", str(out),
-            ]).returncode, 0)
+            self.assertNotEqual(
+                run_reporter(
+                    [
+                        "--root",
+                        str(tmp),
+                        "--diff-file",
+                        str(diff),
+                        "--coverage",
+                        str(bad),
+                        "--config",
+                        str(cfg),
+                        "--mode",
+                        "report",
+                        "--fail-missing",
+                        "--output",
+                        str(out),
+                    ]
+                ).returncode,
+                0,
+            )
 
-            self.assertNotEqual(run_reporter([
-                "--root", str(tmp), "--diff-file", str(diff), "--coverage", str(tmp / "missing.json"),
-                "--config", str(cfg), "--mode", "enforce", "--output", str(out),
-            ]).returncode, 0)
-
+            self.assertNotEqual(
+                run_reporter(
+                    [
+                        "--root",
+                        str(tmp),
+                        "--diff-file",
+                        str(diff),
+                        "--coverage",
+                        str(tmp / "missing.json"),
+                        "--config",
+                        str(cfg),
+                        "--mode",
+                        "enforce",
+                        "--output",
+                        str(out),
+                    ]
+                ).returncode,
+                0,
+            )
 
     def test_mechanical_exclusions_applied_before_denominator(self):
         with tempfile.TemporaryDirectory(prefix="rust-cov-s4-exc-") as d:
@@ -375,29 +616,95 @@ class RustChangedCoverageTests(unittest.TestCase):
                 "+pub fn parse() -> i32 { 1 }\n"
             )
             cov = tmp / "cov.json"
-            cov.write_text(json.dumps(llvm_cov_doc([
-                # Excluded file has 0% coverage (and others are absent from coverage entirely);
-                # neither may fail or pollute the denominator.
-                llvm_file(str(tmp / "server/crates/edge-contract/src/generated.rs"), [
-                    [1, 1, 0, True, True, False],
-                    [1, 30, 0, False, False, False],
-                ]),
-                llvm_file(str(tmp / "server/crates/mime/src/lib.rs"), [
-                    [1, 1, 1, True, True, False],
-                    [1, 28, 0, False, False, False],
-                ]),
-            ])))
+            cov.write_text(
+                json.dumps(
+                    llvm_cov_doc(
+                        [
+                            # Excluded file has 0% coverage (and others are absent from coverage entirely);
+                            # neither may fail or pollute the denominator.
+                            llvm_file(
+                                str(
+                                    tmp / "server/crates/edge-contract/src/generated.rs"
+                                ),
+                                [
+                                    [1, 1, 0, True, True, False],
+                                    [1, 30, 0, False, False, False],
+                                ],
+                            ),
+                            llvm_file(
+                                str(tmp / "server/crates/mime/src/lib.rs"),
+                                [
+                                    [1, 1, 1, True, True, False],
+                                    [1, 28, 0, False, False, False],
+                                ],
+                            ),
+                        ]
+                    )
+                )
+            )
             out = tmp / "out.json"
-            res = run_reporter([
-                "--root", str(tmp), "--diff-file", str(diff), "--coverage", str(cov),
-                "--config", str(real_cfg), "--mode", "enforce", "--output", str(out),
-            ])
+            res = run_reporter(
+                [
+                    "--root",
+                    str(tmp),
+                    "--diff-file",
+                    str(diff),
+                    "--coverage",
+                    str(cov),
+                    "--config",
+                    str(real_cfg),
+                    "--mode",
+                    "enforce",
+                    "--output",
+                    str(out),
+                ]
+            )
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
             doc = json.loads(out.read_text())
             self.assertEqual(doc["status"], "pass")
             self.assertEqual(doc["executableLines"], 1)
             self.assertEqual(doc["coveredLines"], 1)
             self.assertEqual(len(doc["excludedFiles"]), 5)
+
+    def test_singular_test_suffix_module_mechanically_excluded(self):
+        with tempfile.TemporaryDirectory(prefix="rust-cov-s4-test-suffix-") as d:
+            tmp = Path(d)
+            real_cfg = ROOT / "config/rust-coverage-exclusions.json"
+            diff = tmp / "diff.patch"
+            diff.write_text(
+                "diff --git a/server/crates/mime/src/proptest_test.rs b/server/crates/mime/src/proptest_test.rs\n"
+                "--- a/server/crates/mime/src/proptest_test.rs\n"
+                "+++ b/server/crates/mime/src/proptest_test.rs\n"
+                "@@ -1,0 +1,2 @@\n"
+                "+#[test]\n"
+                "+fn prop_boundary() {}\n"
+            )
+            cov = tmp / "cov.json"
+            cov.write_text(json.dumps(llvm_cov_doc([])))
+            out = tmp / "out.json"
+            res = run_reporter(
+                [
+                    "--root",
+                    str(tmp),
+                    "--diff-file",
+                    str(diff),
+                    "--coverage",
+                    str(cov),
+                    "--config",
+                    str(real_cfg),
+                    "--mode",
+                    "enforce",
+                    "--output",
+                    str(out),
+                ]
+            )
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            doc = json.loads(out.read_text())
+            self.assertEqual(doc["status"], "pass")
+            self.assertEqual(doc["executableLines"], 0)
+            self.assertEqual(
+                doc["excludedFiles"], ["server/crates/mime/src/proptest_test.rs"]
+            )
 
     def test_critical_path_95_percent_enforced(self):
         with tempfile.TemporaryDirectory(prefix="rust-cov-s4-crit-") as d:
@@ -422,15 +729,36 @@ class RustChangedCoverageTests(unittest.TestCase):
                 segs_90 = []
                 for ln in range(1, 21):
                     cnt = 1 if ln <= 18 else 0
-                    segs_90.extend([[ln, 1, cnt, True, True, False], [ln, 12, 0, False, False, False]])
+                    segs_90.extend(
+                        [
+                            [ln, 1, cnt, True, True, False],
+                            [ln, 12, 0, False, False, False],
+                        ]
+                    )
                 cov_90 = tmp / "cov90.json"
-                cov_90.write_text(json.dumps(llvm_cov_doc([llvm_file(str(tmp / crit_path), segs_90)])))
+                cov_90.write_text(
+                    json.dumps(llvm_cov_doc([llvm_file(str(tmp / crit_path), segs_90)]))
+                )
                 out = tmp / "out.json"
-                res = run_reporter([
-                    "--root", str(tmp), "--diff-file", str(diff), "--coverage", str(cov_90),
-                    "--config", str(real_cfg), "--mode", "enforce", "--output", str(out),
-                ])
-                self.assertNotEqual(res.returncode, 0, f"{crit_path} at 90% must fail 95% critical gate")
+                res = run_reporter(
+                    [
+                        "--root",
+                        str(tmp),
+                        "--diff-file",
+                        str(diff),
+                        "--coverage",
+                        str(cov_90),
+                        "--config",
+                        str(real_cfg),
+                        "--mode",
+                        "enforce",
+                        "--output",
+                        str(out),
+                    ]
+                )
+                self.assertNotEqual(
+                    res.returncode, 0, f"{crit_path} at 90% must fail 95% critical gate"
+                )
                 doc = json.loads(out.read_text())
                 self.assertEqual(doc["status"], "critical-below-threshold")
                 self.assertEqual(doc["criticalPercent"], 90.0)
@@ -438,13 +766,32 @@ class RustChangedCoverageTests(unittest.TestCase):
                 segs_95 = []
                 for ln in range(1, 21):
                     cnt = 1 if ln <= 19 else 0
-                    segs_95.extend([[ln, 1, cnt, True, True, False], [ln, 12, 0, False, False, False]])
+                    segs_95.extend(
+                        [
+                            [ln, 1, cnt, True, True, False],
+                            [ln, 12, 0, False, False, False],
+                        ]
+                    )
                 cov_95 = tmp / "cov95.json"
-                cov_95.write_text(json.dumps(llvm_cov_doc([llvm_file(str(tmp / crit_path), segs_95)])))
-                res_ok = run_reporter([
-                    "--root", str(tmp), "--diff-file", str(diff), "--coverage", str(cov_95),
-                    "--config", str(real_cfg), "--mode", "enforce", "--output", str(out),
-                ])
+                cov_95.write_text(
+                    json.dumps(llvm_cov_doc([llvm_file(str(tmp / crit_path), segs_95)]))
+                )
+                res_ok = run_reporter(
+                    [
+                        "--root",
+                        str(tmp),
+                        "--diff-file",
+                        str(diff),
+                        "--coverage",
+                        str(cov_95),
+                        "--config",
+                        str(real_cfg),
+                        "--mode",
+                        "enforce",
+                        "--output",
+                        str(out),
+                    ]
+                )
                 self.assertEqual(res_ok.returncode, 0, res_ok.stdout + res_ok.stderr)
                 self.assertEqual(json.loads(out.read_text())["status"], "pass")
 
@@ -462,25 +809,59 @@ class RustChangedCoverageTests(unittest.TestCase):
                 "+pub fn b() -> i32 { 2 }\n"
             )
             shard1 = tmp / "s1.json"
-            shard1.write_text(json.dumps(llvm_cov_doc([
-                llvm_file(str(tmp / "server/crates/mime/src/lib.rs"), [
-                    [1, 1, 1, True, True, False], [1, 24, 0, False, False, False],
-                    [2, 1, 0, True, True, False], [2, 24, 0, False, False, False],
-                ])
-            ])))
+            shard1.write_text(
+                json.dumps(
+                    llvm_cov_doc(
+                        [
+                            llvm_file(
+                                str(tmp / "server/crates/mime/src/lib.rs"),
+                                [
+                                    [1, 1, 1, True, True, False],
+                                    [1, 24, 0, False, False, False],
+                                    [2, 1, 0, True, True, False],
+                                    [2, 24, 0, False, False, False],
+                                ],
+                            )
+                        ]
+                    )
+                )
+            )
             shard2 = tmp / "s2.json"
-            shard2.write_text(json.dumps(llvm_cov_doc([
-                llvm_file(str(tmp / "server/crates/mime/src/lib.rs"), [
-                    [1, 1, 0, True, True, False], [1, 24, 0, False, False, False],
-                    [2, 1, 2, True, True, False], [2, 24, 0, False, False, False],
-                ])
-            ])))
+            shard2.write_text(
+                json.dumps(
+                    llvm_cov_doc(
+                        [
+                            llvm_file(
+                                str(tmp / "server/crates/mime/src/lib.rs"),
+                                [
+                                    [1, 1, 0, True, True, False],
+                                    [1, 24, 0, False, False, False],
+                                    [2, 1, 2, True, True, False],
+                                    [2, 24, 0, False, False, False],
+                                ],
+                            )
+                        ]
+                    )
+                )
+            )
             out = tmp / "out.json"
-            res = run_reporter([
-                "--root", str(tmp), "--diff-file", str(diff),
-                "--coverage", str(shard1), str(shard2),
-                "--config", str(real_cfg), "--mode", "enforce", "--output", str(out),
-            ])
+            res = run_reporter(
+                [
+                    "--root",
+                    str(tmp),
+                    "--diff-file",
+                    str(diff),
+                    "--coverage",
+                    str(shard1),
+                    str(shard2),
+                    "--config",
+                    str(real_cfg),
+                    "--mode",
+                    "enforce",
+                    "--output",
+                    str(out),
+                ]
+            )
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
             doc = json.loads(out.read_text())
             self.assertEqual(doc["coveredLines"], 2)
@@ -493,11 +874,22 @@ class RustChangedCoverageTests(unittest.TestCase):
                 "DA:2,0\n"
                 "end_of_record\n"
             )
-            res_lcov = run_reporter([
-                "--root", str(tmp), "--diff-file", str(diff),
-                "--coverage", str(lcov),
-                "--config", str(real_cfg), "--mode", "enforce", "--output", str(out),
-            ])
+            res_lcov = run_reporter(
+                [
+                    "--root",
+                    str(tmp),
+                    "--diff-file",
+                    str(diff),
+                    "--coverage",
+                    str(lcov),
+                    "--config",
+                    str(real_cfg),
+                    "--mode",
+                    "enforce",
+                    "--output",
+                    str(out),
+                ]
+            )
             self.assertNotEqual(res_lcov.returncode, 0)
             self.assertEqual(json.loads(out.read_text())["percent"], 50.0)
 
@@ -515,7 +907,7 @@ class RustChangedCoverageTests(unittest.TestCase):
                 "mod tests {\n"
                 "    #[test]\n"
                 "    fn test_something() {\n"
-                "        let s = \"not a brace }\";\n"
+                '        let s = "not a brace }";\n'
                 "        assert_eq!(s.len(), 13);\n"
                 "    }\n"
                 "}\n"
@@ -533,7 +925,7 @@ class RustChangedCoverageTests(unittest.TestCase):
                 "+mod tests {\n"
                 "+    #[test]\n"
                 "+    fn test_something() {\n"
-                "+        let s = \"not a brace }\";\n"
+                '+        let s = "not a brace }";\n'
                 "+        assert_eq!(s.len(), 13);\n"
                 "+    }\n"
                 "+}\n"
@@ -541,17 +933,40 @@ class RustChangedCoverageTests(unittest.TestCase):
             # Production lines 1-3 are uncovered (0), while #[cfg(test)] lines 6-11 are covered (1).
             # Must NOT let covered test lines dilute uncovered production code!
             cov = tmp / "cov.json"
-            cov.write_text(json.dumps(llvm_cov_doc([
-                llvm_file(str(src_file), [
-                    [1, 1, 0, True, True, False], [3, 2, 0, False, False, False],
-                    [7, 5, 1, True, True, False], [10, 6, 0, False, False, False],
-                ])
-            ])))
+            cov.write_text(
+                json.dumps(
+                    llvm_cov_doc(
+                        [
+                            llvm_file(
+                                str(src_file),
+                                [
+                                    [1, 1, 0, True, True, False],
+                                    [3, 2, 0, False, False, False],
+                                    [7, 5, 1, True, True, False],
+                                    [10, 6, 0, False, False, False],
+                                ],
+                            )
+                        ]
+                    )
+                )
+            )
             out = tmp / "out.json"
-            res = run_reporter([
-                "--root", str(tmp), "--diff-file", str(diff), "--coverage", str(cov),
-                "--config", str(real_cfg), "--mode", "enforce", "--output", str(out),
-            ])
+            res = run_reporter(
+                [
+                    "--root",
+                    str(tmp),
+                    "--diff-file",
+                    str(diff),
+                    "--coverage",
+                    str(cov),
+                    "--config",
+                    str(real_cfg),
+                    "--mode",
+                    "enforce",
+                    "--output",
+                    str(out),
+                ]
+            )
             self.assertNotEqual(res.returncode, 0)
             doc = json.loads(out.read_text())
             self.assertEqual(doc["executableLines"], 3)
@@ -560,7 +975,10 @@ class RustChangedCoverageTests(unittest.TestCase):
 
     def test_end_to_end_real_rustc_llvm_cov_json_multiline(self):
         import os
-        sysroot = subprocess.check_output(["rustc", "--print", "sysroot"], text=True).strip()
+
+        sysroot = subprocess.check_output(
+            ["rustc", "--print", "sysroot"], text=True
+        ).strip()
         host = next(
             l.split(": ", 1)[1]
             for l in subprocess.check_output(["rustc", "-vV"], text=True).splitlines()
@@ -578,7 +996,9 @@ class RustChangedCoverageTests(unittest.TestCase):
             src = repo / "server/crates/mime/src/lib.rs"
             src.write_text("pub fn keep() -> i32 { 1 }\n")
             subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
-            subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "base"], check=True)
+            subprocess.run(
+                ["git", "-C", str(repo), "commit", "-q", "-m", "base"], check=True
+            )
             src.write_text(
                 "fn add(a: i32, b: i32) -> i32 {\n"
                 "    a + b\n"
@@ -603,77 +1023,181 @@ class RustChangedCoverageTests(unittest.TestCase):
                 "}\n"
             )
             binp = repo / "testbin"
-            subprocess.run(["rustc", "--test", "-C", "instrument-coverage", str(src), "-o", str(binp)], check=True)
-            subprocess.run([str(binp)], env=dict(os.environ, LLVM_PROFILE_FILE=str(repo / "t.profraw")), check=True, capture_output=True)
-            subprocess.run([str(profdata), "merge", "-sparse", str(repo / "t.profraw"), "-o", str(repo / "t.profdata")], check=True)
+            subprocess.run(
+                [
+                    "rustc",
+                    "--test",
+                    "-C",
+                    "instrument-coverage",
+                    str(src),
+                    "-o",
+                    str(binp),
+                ],
+                check=True,
+            )
+            subprocess.run(
+                [str(binp)],
+                env=dict(os.environ, LLVM_PROFILE_FILE=str(repo / "t.profraw")),
+                check=True,
+                capture_output=True,
+            )
+            subprocess.run(
+                [
+                    str(profdata),
+                    "merge",
+                    "-sparse",
+                    str(repo / "t.profraw"),
+                    "-o",
+                    str(repo / "t.profdata"),
+                ],
+                check=True,
+            )
             cov_json = repo / "llvm-cov.json"
-            raw_json = subprocess.check_output([
-                str(cov_bin), "export", "--format=text", "--skip-functions", "--skip-expansions",
-                f"--instr-profile={repo / 't.profdata'}", str(binp),
-            ], text=True)
+            raw_json = subprocess.check_output(
+                [
+                    str(cov_bin),
+                    "export",
+                    "--format=text",
+                    "--skip-functions",
+                    "--skip-expansions",
+                    f"--instr-profile={repo / 't.profdata'}",
+                    str(binp),
+                ],
+                text=True,
+            )
             cov_json.write_text(raw_json)
             out = repo / "out.json"
-            res = run_reporter([
-                "--root", str(repo), "--base", "main", "--coverage", str(cov_json),
-                "--config", str(ROOT / "config/rust-coverage-exclusions.json"),
-                "--mode", "enforce", "--output", str(out),
-            ])
+            res = run_reporter(
+                [
+                    "--root",
+                    str(repo),
+                    "--base",
+                    "main",
+                    "--coverage",
+                    str(cov_json),
+                    "--config",
+                    str(ROOT / "config/rust-coverage-exclusions.json"),
+                    "--mode",
+                    "enforce",
+                    "--output",
+                    str(out),
+                ]
+            )
             self.assertNotEqual(res.returncode, 0)
             doc = json.loads(out.read_text())
             self.assertEqual(doc["status"], "below-threshold")
             # Lines 11-14 (the uncovered else branch) must be missed!
-            self.assertTrue(all(ln in doc["files"][0]["missedLines"] for ln in (11, 12, 13, 14)), doc)
-
+            self.assertTrue(
+                all(ln in doc["files"][0]["missedLines"] for ln in (11, 12, 13, 14)),
+                doc,
+            )
 
     def test_export_rust_shard_coverage_end_to_end(self):
         import os
+
         exporter = ROOT / "scripts/ci/export-rust-shard-coverage.py"
-        sysroot = subprocess.check_output(["rustc", "--print", "sysroot"], text=True).strip()
+        sysroot = subprocess.check_output(
+            ["rustc", "--print", "sysroot"], text=True
+        ).strip()
         host = next(
             l.split(": ", 1)[1]
             for l in subprocess.check_output(["rustc", "-vV"], text=True).splitlines()
             if l.startswith("host: ")
         )
         tools = Path(sysroot) / "lib/rustlib" / host / "bin"
-        if not (tools / "llvm-profdata").is_file() or not (tools / "llvm-cov").is_file():
+        if (
+            not (tools / "llvm-profdata").is_file()
+            or not (tools / "llvm-cov").is_file()
+        ):
             self.skipTest("llvm-tools not installed")
         with tempfile.TemporaryDirectory(prefix="rust-cov-exp-") as d:
             tmp = Path(d)
             src = tmp / "server/crates/mime/src/lib.rs"
             src.parent.mkdir(parents=True)
-            src.write_text("pub fn mul(a: i32, b: i32) -> i32 {\n    a * b\n}\n#[test] fn t() { assert_eq!(mul(2, 3), 6); }\n")
+            src.write_text(
+                "pub fn mul(a: i32, b: i32) -> i32 {\n    a * b\n}\n#[test] fn t() { assert_eq!(mul(2, 3), 6); }\n"
+            )
             binp = tmp / "target/debug/deps/mime_test"
             binp.parent.mkdir(parents=True)
-            subprocess.run(["rustc", "--test", "-C", "instrument-coverage", str(src), "-o", str(binp)], check=True)
+            subprocess.run(
+                [
+                    "rustc",
+                    "--test",
+                    "-C",
+                    "instrument-coverage",
+                    str(src),
+                    "-o",
+                    str(binp),
+                ],
+                check=True,
+            )
             raw = tmp / "t.profraw"
-            subprocess.run([str(binp)], env=dict(os.environ, LLVM_PROFILE_FILE=str(raw)), check=True, capture_output=True)
+            subprocess.run(
+                [str(binp)],
+                env=dict(os.environ, LLVM_PROFILE_FILE=str(raw)),
+                check=True,
+                capture_output=True,
+            )
             prof_dir = tmp / "shard-profs"
             prof_dir.mkdir()
-            subprocess.run([str(tools / "llvm-profdata"), "merge", "-sparse", str(raw), "-o", str(prof_dir / "c1.profdata")], check=True)
+            subprocess.run(
+                [
+                    str(tools / "llvm-profdata"),
+                    "merge",
+                    "-sparse",
+                    str(raw),
+                    "-o",
+                    str(prof_dir / "c1.profdata"),
+                ],
+                check=True,
+            )
             binaries_json = tmp / "binaries.json"
             binaries_json.write_text(json.dumps({"setjoin-mime::lib": str(binp)}))
             out_json = tmp / "rust-coverage.json"
-            res = subprocess.run([
-                sys.executable, str(exporter),
-                "--prof-dir", str(prof_dir),
-                "--binaries", str(binaries_json),
-                "--output", str(out_json),
-            ], capture_output=True, text=True, check=False)
+            res = subprocess.run(
+                [
+                    sys.executable,
+                    str(exporter),
+                    "--prof-dir",
+                    str(prof_dir),
+                    "--binaries",
+                    str(binaries_json),
+                    "--output",
+                    str(out_json),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
             doc = json.loads(out_json.read_text())
             self.assertEqual(len(doc["data"][0]["files"]), 1)
-            self.assertTrue(doc["data"][0]["files"][0]["filename"].endswith("server/crates/mime/src/lib.rs"))
+            self.assertTrue(
+                doc["data"][0]["files"][0]["filename"].endswith(
+                    "server/crates/mime/src/lib.rs"
+                )
+            )
 
             # Fail closed when prof-dir has no .profdata files.
             empty_dir = tmp / "empty-profs"
             empty_dir.mkdir()
-            res_empty = subprocess.run([
-                sys.executable, str(exporter),
-                "--prof-dir", str(empty_dir),
-                "--binaries", str(binaries_json),
-                "--output", str(tmp / "fail.json"),
-            ], capture_output=True, text=True, check=False)
+            res_empty = subprocess.run(
+                [
+                    sys.executable,
+                    str(exporter),
+                    "--prof-dir",
+                    str(empty_dir),
+                    "--binaries",
+                    str(binaries_json),
+                    "--output",
+                    str(tmp / "fail.json"),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
             self.assertNotEqual(res_empty.returncode, 0)
 
 
-if __name__ == "__main__":    unittest.main()
+if __name__ == "__main__":
+    unittest.main()
