@@ -9,13 +9,9 @@ use crate::{
     auth::{AuditKeys, MailboxAuthContext},
     outcome::{commit_failure_observation, CommandOutcome, Rejection, StatementFailure},
     pipeline::{build_begin_sql, pre_encode_params, PreEncodedParam, Preamble},
-    pool::{
-        quarantine_legacy_object, ManagedLease, PlanCacheHint, PreparedStatementMode, SetjoinPool,
-        CANCEL_SEMAPHORE_PERMITS,
-    },
+    pool::{ManagedLease, PlanCacheHint, PreparedStatementMode, SetjoinPool},
     statement::{admit, admit_select},
 };
-use deadpool_postgres::{Object, Pool};
 use futures_util::TryStreamExt;
 use setjoin_contracts::{
     command::{CommandEnvelope, CommitObservation},
@@ -166,114 +162,6 @@ fn statement_timeout_sql(d: Duration) -> String {
     )
 }
 
-#[derive(Clone)]
-enum PoolBackend {
-    Fast(SetjoinPool),
-    Legacy {
-        pool: Pool,
-        runtime_handle: Option<tokio::runtime::Handle>,
-        cancel_sem: Arc<Semaphore>,
-    },
-}
-
-impl PoolBackend {
-    async fn get(&self) -> Result<PoolLease, ()> {
-        match self {
-            Self::Fast(pool) => pool
-                .get()
-                .await
-                .map(|l| PoolLease::Fast(Some(l)))
-                .map_err(|_| ()),
-            Self::Legacy {
-                pool,
-                runtime_handle,
-                cancel_sem,
-            } => pool
-                .get()
-                .await
-                .map(|obj| PoolLease::Legacy {
-                    object: Some(obj),
-                    runtime_handle: runtime_handle.clone(),
-                    cancel_sem: Arc::clone(cancel_sem),
-                })
-                .map_err(|_| ()),
-        }
-    }
-}
-
-enum PoolLease {
-    Fast(Option<ManagedLease>),
-    Legacy {
-        object: Option<Object>,
-        runtime_handle: Option<tokio::runtime::Handle>,
-        cancel_sem: Arc<Semaphore>,
-    },
-}
-
-impl PoolLease {
-    fn client(&self) -> &Client {
-        match self {
-            Self::Fast(l) => l.as_ref().expect("lease held").client(),
-            Self::Legacy { object, .. } => object.as_ref().expect("lease held"),
-        }
-    }
-
-    fn is_closed(&self) -> bool {
-        match self {
-            Self::Fast(l) => l.as_ref().is_none_or(|m| m.is_closed()),
-            Self::Legacy { object, .. } => object.as_ref().is_none_or(|o| o.is_closed()),
-        }
-    }
-
-    fn keep(mut self) {
-        match &mut self {
-            Self::Fast(l) => {
-                if let Some(m) = l.take() {
-                    m.keep();
-                }
-            }
-            Self::Legacy { object, .. } => {
-                drop(object.take());
-            }
-        }
-    }
-
-    fn quarantine(mut self) {
-        match &mut self {
-            Self::Fast(l) => {
-                if let Some(m) = l.take() {
-                    m.quarantine();
-                }
-            }
-            Self::Legacy {
-                object,
-                runtime_handle,
-                cancel_sem,
-            } => {
-                if let Some(obj) = object.take() {
-                    quarantine_legacy_object(obj, runtime_handle.as_ref(), cancel_sem);
-                }
-            }
-        }
-    }
-}
-
-impl Drop for PoolLease {
-    fn drop(&mut self) {
-        if let Self::Legacy {
-            object,
-            runtime_handle,
-            cancel_sem,
-        } = self
-        {
-            if let Some(obj) = object.take() {
-                quarantine_legacy_object(obj, runtime_handle.as_ref(), cancel_sem);
-            }
-        }
-        // Self::Fast(ManagedLease) drops via ManagedLease::drop -> quarantine_managed_object.
-    }
-}
-
 /// Runs each command in its own scoped transaction over one credential's pool.
 ///
 /// The pool's credential is the privilege boundary: build the request
@@ -282,7 +170,8 @@ impl Drop for PoolLease {
 /// `SET ROLE` and refuses any statement that would.
 #[derive(Clone)]
 pub struct ScopedExecutor {
-    pool: PoolBackend,
+    pool: SetjoinPool,
+    #[cfg_attr(not(feature = "worker-pool"), allow(dead_code))]
     dsn: Option<Arc<str>>,
     timeouts: Timeouts,
     audit_keys: Option<Arc<AuditKeys>>,
@@ -291,22 +180,6 @@ pub struct ScopedExecutor {
 }
 
 impl ScopedExecutor {
-    /// Wrap an existing `deadpool_postgres::Pool`.
-    pub fn new(pool: Pool) -> Self {
-        Self {
-            pool: PoolBackend::Legacy {
-                pool,
-                runtime_handle: tokio::runtime::Handle::try_current().ok(),
-                cancel_sem: Arc::new(Semaphore::new(CANCEL_SEMAPHORE_PERMITS)),
-            },
-            dsn: None,
-            timeouts: Timeouts::resolved(),
-            audit_keys: None,
-            user_receipt: None,
-            effect_sem: Arc::new(Semaphore::new(crate::DEFAULT_EFFECT_CONCURRENCY)),
-        }
-    }
-
     /// Build a plaintext (`NoTls`) pool of `max_size` connections from a
     /// libpq-style DSN with [`Timeouts::resolved`], `RecyclingMethod::Fast`,
     /// and TCP keepalives.
@@ -328,7 +201,7 @@ impl ScopedExecutor {
             PlanCacheHint::Auto,
         )?;
         Ok(Self {
-            pool: PoolBackend::Fast(pool),
+            pool,
             dsn: Some(Arc::from(dsn)),
             timeouts,
             audit_keys: None,
@@ -362,28 +235,22 @@ impl ScopedExecutor {
     /// Derive a capability-gated [`crate::AppPool`] sharing this executor's
     /// underlying [`SetjoinPool`] and deployment audit keys (zero extra connections).
     pub fn try_app_pool(&self) -> Option<crate::AppPool> {
-        match &self.pool {
-            PoolBackend::Fast(pool) => Some(crate::AppPool::from_parts(
-                pool.clone(),
-                self.audit_keys.clone(),
-                self.effect_sem.clone(),
-            )),
-            PoolBackend::Legacy { .. } => None,
-        }
+        Some(crate::AppPool::from_parts(
+            self.pool.clone(),
+            self.audit_keys.clone(),
+            self.effect_sem.clone(),
+        ))
     }
 
     /// Derive a cross-tenant [`crate::WorkerPool`] sharing this executor's
     /// underlying [`SetjoinPool`] and deployment audit keys (composition-root only).
     #[cfg(feature = "worker-pool")]
     pub fn try_worker_pool(&self) -> Option<crate::WorkerPool> {
-        match &self.pool {
-            PoolBackend::Fast(pool) => Some(crate::WorkerPool::from_parts(
-                pool.clone(),
-                self.dsn.clone(),
-                self.audit_keys.clone(),
-            )),
-            PoolBackend::Legacy { .. } => None,
-        }
+        Some(crate::WorkerPool::from_parts(
+            self.pool.clone(),
+            self.dsn.clone(),
+            self.audit_keys.clone(),
+        ))
     }
 
     fn transaction_auth(&self, auth: &MailboxAuthContext) -> MailboxAuthContext {
@@ -1410,7 +1277,7 @@ impl ScopedReadTx {
 /// A read's pooled connection: quarantined with a PgBouncer-safe bounded
 /// `CancelRequest` on drop unless [`ReadLease::keep`] returns it after a clean
 /// answer.
-struct ReadLease(Option<PoolLease>);
+struct ReadLease(Option<ManagedLease>);
 
 impl ReadLease {
     fn keep(mut self) {
@@ -1446,7 +1313,7 @@ enum Failure {
 
 /// Pooled connection that is quarantined with a PgBouncer-safe bounded
 /// `CancelRequest` on drop unless marked reusable.
-struct Lease(Option<PoolLease>);
+struct Lease(Option<ManagedLease>);
 
 impl Lease {
     fn client(&self) -> &Client {

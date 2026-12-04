@@ -833,7 +833,7 @@ untouched A4a chain writer — writers only, no catalog migration. Tests:
 - `scim_disable_user` — KEEP-not-fold (conservative): preserves `scim_*`-family contract symmetry and is the shared disable seam for DELETE-soft + PATCH `active=false`. The dead `pg_notify('user_disabled'/'user_deleted')` in both reducers was removed (no subscriber — revocation is Go-HTTP).
 - **`scim_token_create()`** (`reducers/scim_token_create.sql`) — the only supported token-creation seam: accepts a bcrypt verifier (never plaintext), validates the exact source key is `kind=scim,state=active`, and stores its source FK atomically.
 - **`scim_token_list()`** (`reducers/scim_token_list.sql`) — worker-owned operator inventory used by mailctl; returns source key/state plus only a masked verifier prefix, and keeps legacy unbound rows visible without granting the app role direct source-table access.
-- **`scim_list_active_tokens()` / `scim_record_token_usage()`** (`reducers/scim_validate_token.sql`) — token auth for SCIM bearer auth middleware: the gateway lists only active, unexpired, source-bound tokens whose SCIM source is active, bcrypt-compares in Go, then records usage. (The dead `scim_validate_token()` plaintext-equality function was removed — it bypassed the bcrypt seam.)
+- **`scim_record_token_usage()`** (`reducers/scim_validate_token.sql`) — updates `last_used_at` for SCIM bearer auth middleware after `scim_token_lookup()` + bcrypt verification (`#758` retired `scim_list_active_tokens()` unindexed scan fallback; the dead `scim_validate_token()` plaintext-equality function was also previously removed).
 - **SCIM tokens** (`migrations/V023__sso_group_provisioning.sql`, source FK added by V156) — `scim_tokens` table with bcrypt hash, expiry, deletion policy, attribute mapping, and normalized source binding.
 
 ### Mailbox role model
@@ -2336,8 +2336,8 @@ uses `COALESCE(domain_override, group domain_scope)`. `rust_device_enroll_transi
 mutating statement from the stored device owner, and answer an out-of-reach device like a missing one
 (old arities dropped). `rust_offline_devices_pending(actor)` is the reach-filtered approval queue.
 `rust_mailsec_quarantine_release|reject` apply `admin_can_reach_perm(security.write)` in the UPDATE's
-WHERE when `p_admin`. `rust_device_secret_reseal` is the worker-owned lazy re-seal of a legacy plaintext
-device secret (keyed on id and the exact plaintext; works under app RLS). Tests: the existing
+WHERE when `p_admin`. Lazy plaintext device secret resealing (`rust_device_secret_reseal`) was
+retired in `#758`; device HMAC verification requires a sealed `hmac_secret_enc` envelope. Tests: the existing
 `rust_device_enroll_transition.pg` / `rust_offline_command.pg` (refusal cases added) and gateway
 `secfix5.rs`.
 
@@ -2356,11 +2356,9 @@ same transaction, including original identity_link NOTIFY and link events.
 Opaque receipts support uncertain commit inspection without publishing secrets.
 `rust_identity_rp.pg` verifies successful consumption and failed-mapping rollback.
 
-Startup resealing locks the original provider rows while the shared EK01 codec
-validates/creates envelopes; `rust_identity_rp_reseal` applies every prepared
-change in one transaction, preserving other members. Wrong-key/type failure
-writes nothing. It runs even when OIDC is disabled, before listeners/serving.
-The native `rp_secrets` target replays the frozen public Go startup seam.
+Startup RP client-secret lazy resealing (`rust_identity_rp_reseal`) was retired in `#758`;
+unsealed plaintext RP `client_secret` values fail closed read-only in `setjoin_identity::rp::Registry`
+(tested in `rp_secrets`).
 
 ### Rust Microsoft migration projection (#446)
 

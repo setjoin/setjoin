@@ -1,6 +1,6 @@
 //! Established-session proof and profile. Identity comes only from a verified JWT.
 use serde_json::{json, Map, Value};
-use setjoin_authz::{legacy_jwt::LegacyKeys, signing_keys::KeySet};
+use setjoin_authz::{profile_jwt::ProfileKeys, signing_keys::KeySet};
 use setjoin_pg::{AuthDb, Type};
 
 pub struct Session {
@@ -11,7 +11,7 @@ impl Session {
     pub fn verify(
         token: &str,
         keys: Option<&KeySet>,
-        legacy: &LegacyKeys,
+        profile: Option<&ProfileKeys>,
         issuer: &str,
     ) -> Option<Self> {
         let now = std::time::SystemTime::now()
@@ -20,7 +20,9 @@ impl Session {
             .as_secs_f64();
         let claims = keys
             .and_then(|k| k.validate(token, issuer, now))
-            .or_else(|| legacy.validate(token, issuer, "mailserver-gateway", now))?;
+            .or_else(|| {
+                profile.and_then(|p| p.validate(token, issuer, "mailserver-gateway", now, false))
+            })?;
         for key in ["uid", "act", "domain"] {
             if claims
                 .get(key)

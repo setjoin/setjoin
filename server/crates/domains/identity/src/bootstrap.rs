@@ -20,7 +20,7 @@ impl Proof {
             .duration_since(std::time::UNIX_EPOCH)
             .map_err(|_| Invalid::Token)?
             .as_secs_f64();
-        let c = setjoin_authz::token::validate_first_party(token, issuer, now, keys)
+        let c = setjoin_authz::token::validate_first_party(token, issuer, now, keys, false)
             .await
             .ok_or(Invalid::Token)?;
         if c.get("typ").and_then(Value::as_str) != Some("access") {

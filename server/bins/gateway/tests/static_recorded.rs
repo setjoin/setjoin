@@ -1020,6 +1020,17 @@ async fn observe_and_compare(
         }
         return Ok(());
     }
+    if case.name == "telemetry_proof_legacy_valid" && !record {
+        assert_eq!(observation["response"]["status"], 401);
+        assert_eq!(observation["effects"]["credential"]["plaintext"], true);
+        assert_eq!(observation["effects"]["credential"]["sealed"], false);
+        assert!(observation["effects"]["reports"].as_array().unwrap().is_empty());
+        assert!(observation["effects"]["nonces"].as_array().unwrap().is_empty());
+        if !forwarded.is_empty() {
+            return Err(format!("served natively but forwarded: {forwarded:?}").into());
+        }
+        return Ok(());
+    }
     let mut expected = expected.unwrap();
     // A golden pinned in static1/divergences.json (owner-approved security fix 2026-11-05) is
     // compared with its reviewed expectation under security/ instead of the Go recording.

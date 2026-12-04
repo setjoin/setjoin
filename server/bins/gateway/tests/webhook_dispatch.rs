@@ -32,10 +32,15 @@ async fn subscribe(
     scope: &str,
     user: Option<i64>,
 ) -> Result<i64, BoxError> {
+    let sealed = setjoin_config_secret::seal_column(
+        SECRET.as_bytes(),
+        b"gofree-dispatch-master",
+        CryptoProfile::Standard,
+    )?;
     Ok(owner
         .query_one(
-            "INSERT INTO webhook_subscriptions(url,secret,event_types,scope,user_id) VALUES($1,$2,'[\"user.updated\",\"mail.received\"]'::jsonb,$3,$4) RETURNING id",
-            &[&url, &SECRET, &scope, &user],
+            "INSERT INTO webhook_subscriptions(url,secret,secret_enc,secret_key_id,event_types,scope,user_id) VALUES($1,NULL,$2,'v1','[\"user.updated\",\"mail.received\"]'::jsonb,$3,$4) RETURNING id",
+            &[&url, &sealed, &scope, &user],
         )
         .await?
         .get(0))

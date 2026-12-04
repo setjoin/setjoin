@@ -14,7 +14,6 @@ use hyper::{HeaderMap, Request, Response};
 use serde_json::{json, Value};
 use setjoin_auth::{body, AuthServer, Config};
 use setjoin_authz::device::{DeviceRequest, DeviceResolver};
-use setjoin_authz::legacy_jwt::sign_hs256;
 use setjoin_config_secret::{open_column, seal_column, CryptoProfile};
 use setjoin_conformance::{fixture, harness::Db};
 use sha2::{Digest, Sha256};
@@ -751,7 +750,7 @@ async fn mfa_completions_and_webpush_device_proof_parity() -> Result<(), Err> {
             "exp": now + 3600,
             "jti": "dev350-pending-jti"
         });
-        let pending_token = sign_hs256(secret.as_bytes(), &pending_claims.to_string());
+        let pending_token = common::sign_es256_fixture(&pending_claims.to_string());
 
         // 1. POST /auth/totp/verify: invalid code must NOT burn nonce; valid code consumes nonce.
         let totp_code = setjoin_identity::totp::code(TOTP_SECRET, now as i64).unwrap();
@@ -999,7 +998,7 @@ async fn mfa_completions_and_webpush_device_proof_parity() -> Result<(), Err> {
             "exp": now + 3600,
             "jti": "dev350-access-jti"
         });
-        let bearer = format!("Bearer {}", sign_hs256(secret.as_bytes(), &access_claims.to_string()));
+        let bearer = format!("Bearer {}", common::sign_es256_fixture(&access_claims.to_string()));
         let webpush_body = json!({
             "provider": "webpush",
             "push_token": json!({"endpoint": "https://push.example.com/sub/350"}).to_string(),

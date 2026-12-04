@@ -24,13 +24,7 @@ async fn proof(
         setjoin_config_secret::CryptoProfile::Standard,
     )
     .await?;
-    let legacy = setjoin_authz::legacy_jwt::LegacyKeys::from_pem(
-        secret.as_bytes(),
-        &["authserver-hmac-1"],
-        None,
-    )
-    .map_err(str::to_owned)?;
-    setjoin_identity::session::Session::verify(raw, Some(&keys), &legacy, "mailserver")
+    setjoin_identity::session::Session::verify(raw, Some(&keys), None, "mailserver")
         .ok_or("fresh signature verification failed".into())
 }
 async fn lost(unlink: bool, cut: wire::CommitCut) -> Result<(), Err> {

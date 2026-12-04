@@ -101,7 +101,6 @@ scim_upsert_user,Create or update SCIM user,untested,untested,untested,untested,
 scim_upsert_group,Create or update SCIM group,untested,untested,untested,untested,untested,untested,untested,no,Uses ON CONFLICT
 scim_delete_user,Delete SCIM user,untested,untested,untested,untested,untested,untested,untested,no,Standard DELETE
 scim_disable_user,Disable SCIM user,untested,untested,untested,untested,untested,untested,untested,no,Standard UPDATE
-scim_list_active_tokens,List active SCIM tokens,untested,untested,untested,untested,untested,untested,untested,no,Standard SELECT
 scim_record_token_usage,Record SCIM token usage,untested,untested,untested,untested,untested,untested,untested,no,Standard INSERT
 scim_apply_group_members,Apply SCIM group memberships,untested,untested,untested,untested,untested,untested,untested,no,Standard INSERT+DELETE
 send_read_receipt,Send read receipt,untested,untested,untested,untested,untested,untested,untested,no,Standard INSERT

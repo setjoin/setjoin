@@ -73,10 +73,8 @@ fn access_jwt_full(
     if let Some(at) = auth_time {
         claims["auth_time"] = json!(at);
     }
-    setjoin_authz::legacy_jwt::sign_hs256(
-        keys["secret"].as_str().unwrap().as_bytes(),
-        &claims.to_string(),
-    )
+    let _ = keys;
+    common::sign_es256_fixture(&claims.to_string())
 }
 
 fn access_jwt(uid: i64, email: &str, auth_time: i64, acr: &str, amr: &[&str]) -> String {

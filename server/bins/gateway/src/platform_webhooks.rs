@@ -377,7 +377,6 @@ impl<K: KeySource + 'static> Intercept for PlatformWebhooksRoute<K> {
                                 &sealed_prev,
                                 &key_id,
                                 &sealed_new,
-                                &current.legacy,
                                 &current.stored,
                                 &current.key,
                             ],

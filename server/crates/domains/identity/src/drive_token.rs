@@ -132,14 +132,9 @@ mod tests {
         let body = issuer.issue(&source, now).expect("basic drive mint");
         let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
         let token = parsed["token"].as_str().unwrap();
-        let verifier = setjoin_authz::legacy_jwt::LegacyKeys::new(
-            secret,
-            &["mailserver-drive-native-1"],
-            None,
-        )
-        .unwrap();
+        let verifier = setjoin_authz::profile_jwt::ProfileKeys::drive_native(secret);
         let claims = verifier
-            .validate(token, "mailserver", "mailserver-gateway", now as f64)
+            .validate(token, "mailserver", "mailserver-gateway", now as f64, true)
             .unwrap();
         assert_eq!(claims["uid"], 42);
         assert_eq!(claims["email"], "alice@example.test");

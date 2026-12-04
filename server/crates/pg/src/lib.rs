@@ -72,9 +72,8 @@ pub use capability::{
 #[cfg(feature = "worker-pool")]
 pub use capability::{WorkerPool, WorkerTx};
 pub use command::{
-    lookup_command, lookup_operation, operation_hex, run_command, run_locked_tx,
-    run_receipted_command, run_receipted_command_capped, run_receipted_effect, OperationLookup,
-    ReceiptCommand,
+    lookup_command, lookup_operation, operation_hex, run_receipted_command, run_receipted_effect,
+    OperationLookup, ReceiptCommand,
 };
 pub use executor::{
     ConfigError, Param, ProvenStatement, ScopedExecutor, ScopedReadTx, ScopedTx, Timeouts,

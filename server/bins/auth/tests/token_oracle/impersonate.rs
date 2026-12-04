@@ -72,7 +72,7 @@ impl Seed {
     pub(super) fn impersonation_cookie(
         &self,
         headers: &mut Value,
-        keys: &Value,
+        _keys: &Value,
     ) -> Result<Value, Err> {
         let cookie = headers["set-cookie"]
             .as_str()
@@ -83,17 +83,13 @@ impl Seed {
             .unwrap()
             .strip_prefix("access_token=")
             .ok_or("wrong cookie name")?;
-        let verify = setjoin_authz::legacy_jwt::LegacyKeys::new(
-            keys["secret"].as_str().unwrap().as_bytes(),
-            &["authserver-hmac-1"],
-            None,
-        )?;
+        let verify = crate::common::fixture_keyset();
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
             .as_secs() as i64;
         let mut claims = Value::Object(
             verify
-                .validate(token, "mailserver", "mailserver-gateway", now as f64)
+                .validate(token, "mailserver", now as f64)
                 .ok_or("Go/Rust impersonation signature failed")?,
         );
         if claims["uid"] != self.b.user

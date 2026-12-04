@@ -609,8 +609,8 @@ the TRUSTED_PROXY_IP match. Fail-closed reasons come from `setjoin-threat` (#367
 `AuthServer::device_resolver` (`setjoin_authz::device::DeviceResolver`, built from `config.secret`
 and `config.profile` in both `AuthServer::load_with_rp_http` and `AuthServer::new`, with an empty
 key failing closed) resolves `X-Device-*` proofs natively via `AuthServer::resolve_device`
-(`DeviceResolver::resolve_for_user`, preserving `#499` user-ownership check before nonce claim and
-`rust_device_secret_reseal` for legacy plaintext secrets under app RLS). It runs once per
+(`DeviceResolver::resolve_for_user`, enforcing `#499` user-ownership check before nonce claim and
+requiring sealed `hmac_secret_enc`; `#758` retired lazy plaintext re-seal). It runs once per
 authenticated principal on all eight Go-parity auth/completion paths (`POST /auth/login`,
 `POST /auth/totp/verify`, `POST /auth/totp/enroll/confirm`, `POST /auth/backup-codes/verify`,
 `POST /auth/push/status` after approval harvest, `POST /auth/webauthn/login/finish` after

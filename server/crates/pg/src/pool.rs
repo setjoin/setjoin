@@ -479,34 +479,3 @@ pub(crate) fn quarantine_managed_object(
         drop(permit);
     });
 }
-
-/// Same PgBouncer-safe `CancelRequest` quarantine helper for legacy
-/// `deadpool_postgres::Object` pools wrapped via `ScopedExecutor::new`.
-pub(crate) fn quarantine_legacy_object(
-    object: deadpool_postgres::Object,
-    captured_handle: Option<&tokio::runtime::Handle>,
-    cancel_sem: &Arc<Semaphore>,
-) {
-    let wrapper = deadpool_postgres::Object::take(object);
-    if wrapper.is_closed() {
-        drop(wrapper);
-        return;
-    }
-    let handle = tokio::runtime::Handle::try_current()
-        .ok()
-        .or_else(|| captured_handle.cloned());
-    let Some(handle) = handle else {
-        drop(wrapper);
-        return;
-    };
-    let Ok(permit) = Arc::clone(cancel_sem).try_acquire_owned() else {
-        drop(wrapper);
-        return;
-    };
-    let cancel_token = wrapper.cancel_token();
-    handle.spawn(async move {
-        let _ = tokio::time::timeout(CANCEL_TIMEOUT, cancel_token.cancel_query(NoTls)).await;
-        drop(wrapper);
-        drop(permit);
-    });
-}

@@ -151,6 +151,6 @@ under each family's `security/`, mutants in `scripts/dev/test-secfix5-mutants.py
   computed in the mutating statement from the owner stored on the `user_devices` row. The pending
   queue calls `rust_offline_devices_pending(actor)` (reach over `mam.read`). Ack is unchanged
   (own device only, by mailbox).
-- #513 item 1 lives in `setjoin-authz` (`device.rs`): the lazy re-seal of a legacy plaintext device
-  secret runs through `rust_device_secret_reseal` (worker-owned, keyed on id and the exact plaintext
-  just proved), so it works under app RLS where Go's no-GUC UPDATE matched nothing.
+- `#513` item 1 (`#758` update): `setjoin-authz` (`device.rs`) requires sealed `hmac_secret_enc`
+  (`hmac_secret_key_id = "v1"`); lazy plaintext re-seal (`rust_device_secret_reseal`) was
+  retired in `#758` so unsealed plaintext device rows fail closed read-only.

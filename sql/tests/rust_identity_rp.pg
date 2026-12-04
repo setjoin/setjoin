@@ -1,6 +1,6 @@
 -- #340: public SSO settlement/mint effect seams, no HTTP-owned principal.
 BEGIN;
-SELECT plan(24);
+SELECT plan(19);
 INSERT INTO domains(name,is_local) VALUES('rust-idfed2-pgtap.test',true) RETURNING id AS dom \gset
 INSERT INTO users(username,email,domain_id,display_name,password_hash,enabled) VALUES('rp-actor','rp-actor@rust-idfed2-pgtap.test',:dom,'rp test','x',true) RETURNING id AS actor \gset
 INSERT INTO users(username,email,domain_id,display_name,password_hash,enabled) VALUES('rp-other','rp-other@rust-idfed2-pgtap.test',:dom,'rp test','x',true) RETURNING id AS other \gset
@@ -34,11 +34,5 @@ SELECT set_config('app.rust_operation_id','34000000-0000-4000-8000-000000000104'
 SELECT is(rust_identity_rp_link_finish(:actor,'https://failure.pgtap-idfed2.test','failed','oidc:pgtap-failure','34000000-0000-4000-8000-000000000202',digest('rp-session','sha256'),'["engineering"]','[{"idp_group":"engineering","department_id":-1}]',false)->>'status','mapping_failed','mapping failure aborts authorized linking');
 SELECT is((SELECT count(*) FROM user_identity_links WHERE user_id=:actor AND external_subject='failed'),0::bigint,'failed mapping leaves no durable link');
 SELECT ok((SELECT consumed_at IS NULL FROM identity_auth_link_elevations WHERE flow_id='34000000-0000-4000-8000-000000000202' AND user_id=:actor),'failed mapping preserves elevation');
-INSERT INTO system_config(key,value,encrypted) VALUES('oidc_provider_idfed2_pgtap_config','{"client_secret":"plain","extra":true}',false);
-SELECT is(rust_identity_rp_reseal('[{"key":"oidc_provider_idfed2_pgtap_config","before":{"client_secret":"plain","extra":true},"encrypted":false,"sealed":"sealed"}]'),1,'startup apply changes one locked provider');
-SELECT is((SELECT value FROM system_config WHERE key='oidc_provider_idfed2_pgtap_config'),'{"client_secret":"sealed","extra":true}'::jsonb,'startup preserves unrelated members');
-SELECT ok((SELECT encrypted FROM system_config WHERE key='oidc_provider_idfed2_pgtap_config'),'startup marks sealed row encrypted');
-SELECT throws_ok($q$SELECT rust_identity_rp_reseal('[{"key":"oidc_provider_idfed2_pgtap_config","before":{"client_secret":"plain","extra":true},"encrypted":false,"sealed":"bad"}]')$q$,'BZ228','OIDC startup configuration changed during reseal','changed snapshot refuses apply');
-SELECT is((SELECT value->>'client_secret' FROM system_config WHERE key='oidc_provider_idfed2_pgtap_config'),'sealed','refused startup apply changes nothing');
 SELECT * FROM finish();
 ROLLBACK;

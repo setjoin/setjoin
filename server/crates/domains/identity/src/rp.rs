@@ -1,8 +1,6 @@
 //! OIDC relying party. External HTTP supplies no user/database authority.
 mod outcome;
 pub use outcome::{lookup_assertion, lookup_session, Operation};
-mod secret;
-pub use secret::reseal;
 mod link;
 pub use link::LinkFlow;
 mod listener;

@@ -16,8 +16,7 @@ Canonical Rust server workspace for Setjoin (Go-free spec `#25` completed; Go se
     contracts (`SetMessageSeen`, `CommandSheet`, `CommandEnvelope::validate`,
     `OperationResult`, `EffectRequirement`, `SavepointPolicy`). No SQL, I/O or
     credentials.
-  - `crates/db` (`setjoin-db`) — pure transaction-lifecycle model
-    (`recover(CommitObservation)`). No database driver is linked here.
+  - `crates/db` (`setjoin-db`) — pure transaction-lifecycle model (`recover(CommitObservation)`), no DB driver.
   - `crates/domains/blobs` (`setjoin-blobs`, #265) — F16 qualified adapters and cleanup worker; read [DOX.md](crates/domains/blobs/DOX.md).
   - `crates/domains/jmap` (`setjoin-jmap`, #214/#316) — F18 mail and mailbox methods on `setjoin-pg`; [contract](crates/domains/jmap/DOX.md).
   - `crates/domains/static` (`setjoin-static`, #271) — F20/F22 public surface and Assist; read [DOX.md](crates/domains/static/DOX.md).
@@ -43,10 +42,9 @@ Canonical Rust server workspace for Setjoin (Go-free spec `#25` completed; Go se
 - Time (`jiff`): use `setjoin_contracts::rfc3339::parse_strict` (not `DateTimeParser::parse_pieces`, banned by `server/clippy.toml`), `checked_add`/`checked_sub` on dynamic offsets, and handle pre-1970 negative `subsec_nanosecond()`.
 - Workspace lints & panic ratchet: `server/Cargo.toml` `[workspace.lints.clippy]` denies `await_holding_lock`, `await_holding_refcell_ref`, `todo`, `unimplemented`, `dbg_macro`; `server/clippy.toml` bans `std::thread::sleep`; `scripts/guards/check-rust-unwrap-ratchet.sh` + `config/rust-unwrap-ratchet-baseline.json` ratchet non-test `.unwrap()`/`.expect()`/`panic!()`.
 
-- Root rails apply unchanged: reducers own business authority until a command
-  is switched; database rules R1–R4; never `SET ROLE` on a shared pool.
-- Driver (owner decision): `tokio-postgres` + `deadpool-postgres` with unnamed
-  or simple statements, because `DB_DSN` is a PgBouncer transaction pool.
+- Reducers own business authority until switched; database rules R1–R4; never `SET ROLE` on a shared pool.
+- Driver (owner decision): `tokio-postgres` + `SetjoinPool` (`deadpool`) with unnamed/simple
+  statements, because `DB_DSN` is a PgBouncer transaction pool (`deadpool-postgres` retired `#758`).
 - An unknown commit outcome never reports success; it returns the operation ID
   for lookup.
 - Commit dependency lockfiles; all guards use `--locked`. Keep `target/` untracked.

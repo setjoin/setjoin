@@ -921,7 +921,6 @@ scheduled_actions_dispatch.sql	run_scheduled_action	READ_ONLY	-	pure read path (
 rust_device_checkin.sql	rust_device_checkin	EXEMPT	-	device telemetry and heartbeat; frozen Go writes no admin audit or notification
 rust_device_enroll_transition.sql	rust_device_enroll_transition	EXEMPT	-	delegates to device_enroll_transition (MUST/core), which writes the lifecycle audit and notifies on revocation
 rust_device_enroll_transition.sql	rust_device_enroll_transition_admin	EXEMPT	-	callee-backed admin wrapper delegating to rust_device_enroll_transition -> device_enroll_transition (MUST/core)
-rust_device_secret_reseal.sql	rust_device_secret_reseal	EXEMPT	-	credential storage maintenance; re-seals the same device secret without a lifecycle transition or notification
 rust_admin_app_password_revoke.sql	rust_admin_app_password_revoke	MUST	core	lifecycle/authority transition (WP3 core class)
 rust_admin_department_assign_user.sql	rust_admin_department_assign_user	EXEMPT	-	admin directory/department assignment; outside the frozen WP3 MUST classes (frozen Go parity)
 rust_admin_department_create.sql	rust_admin_department_create	EXEMPT	-	admin directory/department CRUD; outside the frozen WP3 MUST classes (frozen Go parity)
@@ -1020,7 +1019,6 @@ rust_identity_rp_link_hold.sql	rust_identity_rp_link_hold	EXEMPT	-	IdP-sync ephe
 rust_identity_rp_link_take.sql	rust_identity_rp_link_take	EXEMPT	-	IdP-sync ephemeral OIDC link completion consume mechanics
 rust_identity_rp_map.sql	rust_identity_rp_map	EXEMPT	-	IdP-sync/JIT machine flow keyed to external provider claims; high-frequency, provider holds the identity authority
 rust_identity_rp_mint.sql	rust_identity_rp_mint	EXEMPT	-	auth/session federated refresh-token minting mechanics
-rust_identity_rp_reseal.sql	rust_identity_rp_reseal	EXEMPT	-	startup OIDC client_secret resealing mechanics in system_config
 rust_identity_rp_settle.sql	rust_identity_rp_settle	EXEMPT	-	IdP-sync/JIT wrapper delegating to rust_identity_rp_map and identity_entitlements_reconcile_sso (EXEMPT)
 rust_identity_saml_consume.sql	rust_identity_saml_consume	EXEMPT	-	SAML single-use assertion/request replay-cache consumption mechanics
 rust_identity_saml_link_begin.sql	rust_identity_saml_link_begin	EXEMPT	-	IdP-sync/federated link wrapper delegating to identity_auth_link_elevation_begin (EXEMPT)
@@ -1103,7 +1101,6 @@ scim_apply_group_members.sql	scim_apply_group_members	EXEMPT	-	IdP-driven direct
 scim_delete_group.sql	scim_delete_group	EXEMPT	-	IdP-driven directory sync; high-frequency provider-driven flow
 scim_delete_user.sql	scim_delete_user	MUST	core	account deletion (hard) — terminal lifecycle transition; the soft arm audits in scim_disable_user (astra P2-5)
 scim_disable_user.sql	scim_disable_user	MUST	core	account security-disable transition; IdP-driven but material (actor NULL, system origin in notes) (astra P2-5)
-scim_validate_token.sql	scim_list_active_tokens	READ_ONLY	-	pure read path (guard re-derives no DML)
 scim_validate_token.sql	scim_record_token_usage	EXEMPT	-	IdP-driven directory sync; high-frequency provider-driven flow
 scim_remove_group_members.sql	scim_remove_group_members	EXEMPT	-	IdP-driven directory sync; high-frequency provider-driven flow
 scim_token_create.sql	scim_token_create	EXEMPT	-	IdP-driven directory sync; high-frequency provider-driven flow

@@ -189,14 +189,10 @@ fn observe(
     let mut header = None;
     if let Ok(v) = serde_json::from_str::<Value>(&raw) {
         if let Some(token) = v["token"].as_str() {
-            let verifier = setjoin_authz::legacy_jwt::LegacyKeys::new(
-                secret.as_bytes(),
-                &["mailserver-drive-native-1"],
-                None,
-            )?;
+            let verifier = setjoin_authz::profile_jwt::ProfileKeys::drive_native(secret.as_bytes());
             let mut c = Value::Object(
                 verifier
-                    .validate(token, "mailserver", "mailserver-gateway", now as f64)
+                    .validate(token, "mailserver", "mailserver-gateway", now as f64, true)
                     .ok_or("invalid scoped token signature")?,
             );
             let h: Value =
@@ -319,11 +315,9 @@ async fn run(kind: &str, mutant: bool) -> Result<(), BoxError> {
     .await;
     let keys = Arc::new(
         setjoin_authz::jwks::Jwks::new(format!("http://{jwks}/.well-known/jwks.json").parse()?)?
-            .with_legacy_keys(setjoin_authz::legacy_jwt::LegacyKeys::new(
+            .with_profile_keys(setjoin_authz::profile_jwt::ProfileKeys::drive_native(
                 secret.as_bytes(),
-                &["authserver-hmac-1", "mailserver-drive-native-1"],
-                None,
-            )?),
+            )),
     );
     let exec = common::patient_exec(db.app.as_deref().unwrap_or(&db.dsn), 4)?;
     let server = start(
@@ -361,7 +355,8 @@ async fn run(kind: &str, mutant: bool) -> Result<(), BoxError> {
         "other-scope" => claims["scp"] = json!("mail-attachment"),
         _ => {}
     }
-    let mut token = setjoin_authz::legacy_jwt::sign_hs256(secret.as_bytes(), &claims.to_string());
+    let _ = secret;
+    let mut token = common::sign_test_es256(&claims);
     if kind == "invalid-token" {
         token = "not-a-token".into();
     }
@@ -729,11 +724,9 @@ mod basic_tests {
             setjoin_authz::jwks::Jwks::new(
                 format!("http://{jwks}/.well-known/jwks.json").parse()?,
             )?
-            .with_legacy_keys(setjoin_authz::legacy_jwt::LegacyKeys::new(
+            .with_profile_keys(setjoin_authz::profile_jwt::ProfileKeys::drive_native(
                 secret.as_bytes(),
-                &["authserver-hmac-1", "mailserver-drive-native-1"],
-                None,
-            )?),
+            )),
         );
         let exec = common::patient_exec(db.app.as_deref().unwrap_or(&db.dsn), 4)?;
         let res = std::panic::AssertUnwindSafe(f(
@@ -823,13 +816,9 @@ mod basic_tests {
             assert_eq!(status, 200, "body: {body}");
             let v: Value = serde_json::from_str(&body)?;
             let minted = v["token"].as_str().ok_or("missing token")?;
-            let verifier = setjoin_authz::legacy_jwt::LegacyKeys::new(
-                secret.as_bytes(),
-                &["mailserver-drive-native-1"],
-                None,
-            )?;
+            let verifier = setjoin_authz::profile_jwt::ProfileKeys::drive_native(secret.as_bytes());
             let claims = verifier
-                .validate(minted, "mailserver", "mailserver-gateway", now as f64)
+                .validate(minted, "mailserver", "mailserver-gateway", now as f64, true)
                 .ok_or("invalid minted token")?;
             assert_eq!(claims["uid"], a.user);
             assert_eq!(claims["email"], email);

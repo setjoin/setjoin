@@ -1,6 +1,6 @@
 //! Frozen authserver DB-backed ES256 snapshot. No rotation at cutover (#331).
 //! PKCS#8 is opened with the existing EK01 codec; ring signs JWS r||s.
-use super::{es256::VerifyingKey, legacy_jwt::registered};
+use super::{es256::VerifyingKey, profile_jwt::registered};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use p256::pkcs8::{DecodePrivateKey, DecodePublicKey, EncodePublicKey};
 use ring::{
@@ -60,6 +60,45 @@ impl KeySet {
         }
         Ok(keys)
     }
+    pub fn from_sealed(kid: &str, enc: &[u8], secret: &[u8]) -> Result<Self, String> {
+        let key = Self::decode_key("ES256".into(), enc, secret)?;
+        let mut keys = BTreeMap::new();
+        keys.insert(kid.to_owned(), key);
+        Ok(Self {
+            active: kid.to_owned(),
+            keys,
+        })
+    }
+    fn decode_key(alg: String, enc: &[u8], secret: &[u8]) -> Result<Key, String> {
+        let der =
+            zeroize::Zeroizing::new(open_column(enc, secret).map_err(|_| "open signing key")?);
+        // Go x509 emits PKCS#8 v1. Decode with RustCrypto then give ring
+        // the private scalar and the matching public point, both validated.
+        let private =
+            p256::SecretKey::from_pkcs8_der(&der).map_err(|_| "parse signing PKCS8")?;
+        let public_der = private
+            .public_key()
+            .to_public_key_der()
+            .map_err(|_| "marshal signing public key")?;
+        let public_key = p256::PublicKey::from_public_key_der(public_der.as_bytes())
+            .map_err(|_| "parse signing public key")?;
+        use p256::elliptic_curve::sec1::ToSec1Point;
+        let point = public_key.to_sec1_point(false);
+        let public =
+            VerifyingKey::from_sec1(point.as_bytes()).ok_or("invalid signing public point")?;
+        let signer = EcdsaKeyPair::from_private_key_and_public_key(
+            &ECDSA_P256_SHA256_FIXED_SIGNING,
+            private.to_bytes().as_slice(),
+            public.sec1(),
+            &SystemRandom::new(),
+        )
+        .map_err(|_| "invalid ES256 signer")?;
+        Ok(Key {
+            alg,
+            signer,
+            public,
+        })
+    }
     async fn read(exec: &ScopedExecutor, secret: &[u8]) -> Result<Self, String> {
         let rows=exec.read("SELECT kid,alg,private_key_enc,status FROM signing_keys WHERE status IN ('active','retiring')",&[]).await.map_err(|_| "read signing keys")?;
         let mut keys = BTreeMap::new();
@@ -69,40 +108,11 @@ impl KeySet {
             let alg: String = row.get(1);
             let enc: Vec<u8> = row.get(2);
             let status: String = row.get(3);
-            let der =
-                zeroize::Zeroizing::new(open_column(&enc, secret).map_err(|_| "open signing key")?);
-            // Go x509 emits PKCS#8 v1. Decode with RustCrypto then give ring
-            // the private scalar and the matching public point, both validated.
-            let private =
-                p256::SecretKey::from_pkcs8_der(&der).map_err(|_| "parse signing PKCS8")?;
-            let public_der = private
-                .public_key()
-                .to_public_key_der()
-                .map_err(|_| "marshal signing public key")?;
-            let public_key = p256::PublicKey::from_public_key_der(public_der.as_bytes())
-                .map_err(|_| "parse signing public key")?;
-            use p256::elliptic_curve::sec1::ToSec1Point;
-            let point = public_key.to_sec1_point(false);
-            let public =
-                VerifyingKey::from_sec1(point.as_bytes()).ok_or("invalid signing public point")?;
-            let signer = EcdsaKeyPair::from_private_key_and_public_key(
-                &ECDSA_P256_SHA256_FIXED_SIGNING,
-                private.to_bytes().as_slice(),
-                public.sec1(),
-                &SystemRandom::new(),
-            )
-            .map_err(|_| "invalid ES256 signer")?;
+            let key = Self::decode_key(alg, &enc, secret)?;
             if status == "active" {
                 active = kid.clone();
             }
-            keys.insert(
-                kid,
-                Key {
-                    alg,
-                    signer,
-                    public,
-                },
-            );
+            keys.insert(kid, key);
         }
         Ok(Self { active, keys })
     }

@@ -15,7 +15,6 @@ use http_body_util::BodyExt;
 use hyper::{Method, Request, Response};
 use serde_json::{json, Value};
 use setjoin_authz::jwks::Jwks;
-use setjoin_authz::legacy_jwt::{sign_hs256, LegacyKeys};
 use setjoin_conformance::{fixture, harness::Db};
 use setjoin_gateway::calendar::CalendarRoute;
 use setjoin_gateway::drive::DriveRoute;
@@ -36,12 +35,7 @@ const ISSUER: &str = "mailserver";
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn keys() -> Arc<Jwks> {
-    Arc::new(
-        Jwks::with_fetch(Box::new(|| {
-            Box::pin(async { Err::<Vec<u8>, String>("HS256 must not fetch JWKS".into()) })
-        }))
-        .with_legacy_keys(LegacyKeys::new(SECRET, &["authserver-hmac-1"], None).unwrap()),
-    )
+    Arc::new(common::recovery_keys())
 }
 
 fn now() -> i64 {
@@ -68,7 +62,14 @@ fn token(uid: i64, extra: Value) -> String {
             dst.insert(k.clone(), v.clone());
         }
     }
-    sign_hs256(SECRET, &c.to_string())
+    let _ = SECRET;
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+    use p256::ecdsa::{signature::Signer, SigningKey};
+    let header = URL_SAFE_NO_PAD.encode(r#"{"alg":"ES256","kid":"test-es256-1","typ":"JWT"}"#);
+    let claims = URL_SAFE_NO_PAD.encode(c.to_string());
+    let key = SigningKey::from_slice(&[0x11; 32]).unwrap();
+    let sig: p256::ecdsa::Signature = key.sign(format!("{header}.{claims}").as_bytes());
+    format!("{header}.{claims}.{}", URL_SAFE_NO_PAD.encode(sig.to_bytes()))
 }
 
 fn req_ctx() -> RequestContext {

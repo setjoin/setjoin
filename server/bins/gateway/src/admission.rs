@@ -108,9 +108,14 @@ async fn valid_claims(
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0.0, |d| d.as_secs_f64());
     let token = setjoin_authz::token::presented(headers)?;
-    let claims = setjoin_authz::token::validate_first_party(&token, issuer, now, keys).await?;
-    let scope = claims.get("scp").and_then(|v| v.as_str()).unwrap_or("");
     let decoded = String::from_utf8_lossy(&crate::inventory::unescape(path)).into_owned();
+    let is_drive = decoded == "/drive"
+        || decoded.starts_with("/drive/")
+        || decoded == "/api/drive"
+        || decoded.starts_with("/api/drive/");
+    let claims =
+        setjoin_authz::token::validate_first_party(&token, issuer, now, keys, is_drive).await?;
+    let scope = claims.get("scp").and_then(|v| v.as_str()).unwrap_or("");
     let ok = claims.get("typ").and_then(|v| v.as_str()) == Some("access")
         && (scope.is_empty()
             || decoded == format!("/{scope}")

@@ -107,7 +107,7 @@ async fn run(empty: bool) {
             .env("DB_DSN", db.app_dsn())
             .env("DB_WORKER_DSN", db.worker_dsn())
             .env("JWT_SECRET", f["secret"].as_str().unwrap())
-            .env("JWT_SIGNING_ALG", "HS256")
+            .env("JWT_SIGNING_ALG", "ES256")
             .env("SETJOIN_CONFIG", &file.0)
             .env("LISTEN_ADDR", addr.to_string())
             .env("CRYPTO_ALGORITHM_PROFILE", "standard")
@@ -191,4 +191,33 @@ async fn run(empty: bool) {
     drop(child);
     drop(file);
     assert!(result.is_ok(), "{result:?}");
+}
+#[tokio::test]
+async fn startup_refuses_explicit_hs256_signing_alg() {
+    let Some(db) = setjoin_conformance::harness::Db::for_case("IDFED-hs256-refusal") else {
+        return;
+    };
+    let f: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../tests/conformance/identity-login/keys.json"
+    ))
+    .unwrap();
+    let addr = setjoin_conformance::ports::address();
+    let out = Command::new(env!("CARGO_BIN_EXE_setjoin-auth"))
+        .arg0("setjoin-auth-hs256-refusal")
+        .env("DB_DSN", db.app_dsn())
+        .env("DB_WORKER_DSN", db.worker_dsn())
+        .env("JWT_SECRET", f["secret"].as_str().unwrap())
+        .env("JWT_SIGNING_ALG", "HS256")
+        .env("CRYPTO_ALGORITHM_PROFILE", "standard")
+        .env("LISTEN_ADDR", addr.to_string())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "HS256 must fail startup");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("HS256") || stderr.contains("retired") || stderr.contains("ES256"),
+        "unexpected stderr: {stderr}"
+    );
 }

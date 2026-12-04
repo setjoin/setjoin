@@ -1550,28 +1550,6 @@ pub const RP_LINK_L98: SqlContract = SqlContract {
     audit: SqlAuditPosture::Standard,
 };
 
-pub const RP_SECRET_L15: SqlContract = SqlContract {
-    id: "identity.rp_secret_l15",
-    domain: "identity",
-    sql: "SELECT key,value::text,encrypted FROM system_config WHERE key LIKE 'oidc_provider_%_config' ORDER BY key FOR UPDATE",
-    params: &[],
-    columns: &[ColumnSpec::unnamed(Type::TEXT), ColumnSpec::unnamed(Type::TEXT), ColumnSpec::unnamed(Type::BOOL)],
-    scope: SqlScope::WorkerBypass,
-    rls_check: RlsCheck::PrepareAndExplain,
-    audit: SqlAuditPosture::Standard,
-};
-
-pub const RP_SECRET_L36: SqlContract = SqlContract {
-    id: "identity.rp_secret_l36",
-    domain: "identity",
-    sql: "SELECT rust_identity_rp_reseal($1::text::jsonb)",
-    params: &[Type::TEXT],
-    columns: &[ColumnSpec::unnamed(Type::INT4)],
-    scope: SqlScope::WorkerBypass,
-    rls_check: RlsCheck::PrepareAndExplain,
-    audit: SqlAuditPosture::Standard,
-};
-
 pub const SAML_L164: SqlContract = SqlContract {
     id: "identity.saml_l164",
     domain: "identity",
@@ -2601,8 +2579,6 @@ pub const CONTRACTS: &[SqlContract] = &[
     RP_LINK_L266,
     RP_LINK_L268,
     RP_LINK_L98,
-    RP_SECRET_L15,
-    RP_SECRET_L36,
     SAML_L164,
     SAML_FLOW_L108,
     SAML_FLOW_L133,

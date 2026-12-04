@@ -1,7 +1,9 @@
 //! The frozen shared/jwtutil recordings are the oracle, including SM2's raw
-//! SM3 prehash (NOT the usual SM2 ZA-prefixed message signature).
+//! SM3 prehash (NOT the usual SM2 ZA-prefixed message signature), plus #758
+//! enforcement: user-session HS256 (`authserver-hmac-1`) is retired while SM2
+//! and Drive-native (`mailserver-drive-native-1` with `scp: "drive"`) stay intact.
 use serde_json::Value;
-use setjoin_authz::legacy_jwt::LegacyKeys;
+use setjoin_authz::profile_jwt::ProfileKeys;
 
 fn hex(s: &str) -> Vec<u8> {
     (0..s.len())
@@ -10,8 +12,16 @@ fn hex(s: &str) -> Vec<u8> {
         .collect()
 }
 
+fn sign_hmac_with_kid(secret: &[u8], kid: &str, claims_json: &str) -> String {
+    hmac_with(
+        secret,
+        &format!(r#"{{"alg":"HS256","kid":"{kid}","typ":"JWT"}}"#),
+        claims_json,
+    )
+}
+
 #[test]
-fn frozen_go_hs256_and_sm2_signature_vectors() {
+fn frozen_go_sm2_vectors_verify_and_hs256_user_vectors_are_rejected() {
     let doc: Value = serde_json::from_str(include_str!(
         "../../../tests/conformance/shared-vectors/goldens/jwtutil.json"
     ))
@@ -33,10 +43,9 @@ fn frozen_go_hs256_and_sm2_signature_vectors() {
         let mut point = vec![4];
         point.extend(hex(input["sm2_public_x"].as_str().unwrap()));
         point.extend(hex(input["sm2_public_y"].as_str().unwrap()));
-        let keys = LegacyKeys::new(
-            input["secret"].as_str().unwrap().as_bytes(),
-            &[input["kid"].as_str().unwrap()],
+        let keys = ProfileKeys::from_sm2_point(
             Some(&point),
+            Some(input["secret"].as_str().unwrap().as_bytes()),
         )
         .unwrap();
         let valid = keys
@@ -45,33 +54,80 @@ fn frozen_go_hs256_and_sm2_signature_vectors() {
                 input["issuer"].as_str().unwrap(),
                 input["audience"].as_str().unwrap(),
                 1_800_000_000.0,
+                true,
             )
             .is_some();
-        assert_eq!(
-            valid,
-            case["output"]["valid"].as_bool().unwrap(),
-            "{}",
-            case["name"]
-        );
+        if header["alg"] == "HS256" {
+            assert!(
+                !valid,
+                "HS256 user vector {} must be rejected in #758",
+                case["name"]
+            );
+        } else {
+            assert_eq!(
+                valid,
+                case["output"]["valid"].as_bool().unwrap(),
+                "{}",
+                case["name"]
+            );
+        }
     }
 }
 
 #[tokio::test]
-async fn shared_access_admission_verifies_hs256_without_jwks_io() {
-    let secret = b"idlogin1-fixture-secret-at-least-32-bytes";
+async fn shared_access_admission_verifies_sm2_and_scoped_drive_native_while_rejecting_hs256() {
+    let f = fixture_keys();
+    let secret = f["secret"].as_str().unwrap().as_bytes();
+    let pem = f["sm2_pem"].as_str().unwrap();
     let keys = setjoin_authz::jwks::Jwks::with_fetch(Box::new(|| {
-        Box::pin(async { panic!("HS256 must not fetch a JWKS") })
+        Box::pin(async { panic!("SM2/Drive-native must not fetch a JWKS") })
     }))
-    .with_legacy_keys(LegacyKeys::new(secret, &["authserver-hmac-1"], None).unwrap());
-    let token = setjoin_authz::legacy_jwt::sign_hs256(
-        secret,
-        r#"{"uid":42,"email":"fixture@example.test","typ":"access","iat":1700000000,"exp":4102444800,"iss":"mailserver","aud":["mailserver-gateway"]}"#,
+    .with_profile_keys(ProfileKeys::from_pem(Some(pem), Some(secret)).unwrap());
+
+    // User-session HS256 (authserver-hmac-1) MUST be rejected both off-Drive and on-Drive.
+    let hs256_user = sign_hmac_with_kid(secret, "authserver-hmac-1", PUSH_CLAIMS);
+    assert!(
+        setjoin_authz::token::verify(&hs256_user, "mailserver", 1_800_000_000.0, &keys)
+            .await
+            .is_none()
     );
     assert!(
-        setjoin_authz::token::verify(&token, "mailserver", 1_800_000_000.0, &keys)
+        setjoin_authz::token::verify_drive(&hs256_user, "mailserver", 1_800_000_000.0, &keys)
+            .await
+            .is_none()
+    );
+
+    // SM2 user JWT verifies without JWKS I/O.
+    let sm2_tok = setjoin_authz::profile_jwt::sign_sm2(pem, PUSH_CLAIMS).unwrap();
+    assert!(
+        setjoin_authz::token::verify(&sm2_tok, "mailserver", 1_800_000_000.0, &keys)
             .await
             .is_some()
     );
+
+    // Drive-native with scp: "drive" succeeds on verify_drive, fails off-Drive.
+    let drive_scoped = sign_hmac_with_kid(secret, "mailserver-drive-native-1", DRIVE_CLAIMS);
+    assert!(
+        setjoin_authz::token::verify_drive(&drive_scoped, "mailserver", 1_800_000_000.0, &keys)
+            .await
+            .is_some()
+    );
+    assert!(
+        setjoin_authz::token::verify(&drive_scoped, "mailserver", 1_800_000_000.0, &keys)
+            .await
+            .is_none()
+    );
+
+    // Drive-native WITHOUT scp: "drive" fails even on verify_drive.
+    let drive_unscoped = sign_hmac_with_kid(secret, "mailserver-drive-native-1", PUSH_CLAIMS);
+    assert!(setjoin_authz::token::verify_drive(
+        &drive_unscoped,
+        "mailserver",
+        1_800_000_000.0,
+        &keys
+    )
+    .await
+    .is_none());
 }
 
 #[test]
@@ -80,23 +136,23 @@ fn postgres_key_recording_sm2_pem_and_rust_issuance() {
         "../../../tests/conformance/identity-login/keys.json"
     ))
     .unwrap();
-    let keys = LegacyKeys::from_pem(
-        f["secret"].as_str().unwrap().as_bytes(),
-        &["authserver-hmac-1"],
-        Some(f["sm2_pem"].as_str().unwrap()),
-    )
-    .unwrap();
+    let keys = ProfileKeys::from_pem(Some(f["sm2_pem"].as_str().unwrap()), None).unwrap();
     assert!(keys
         .validate(
             f["tokens"]["SM2"].as_str().unwrap(),
             "mailserver",
             "mailserver-gateway",
-            f["clock"].as_f64().unwrap()
+            f["clock"].as_f64().unwrap(),
+            false,
         )
         .is_some());
-    let signed=setjoin_authz::legacy_jwt::sign_sm2(f["sm2_pem"].as_str().unwrap(),r#"{"uid":42,"email":"fixture@example.test","typ":"access","exp":4102444800,"iss":"mailserver","aud":["mailserver-gateway"]}"#).unwrap();
+    let signed = setjoin_authz::profile_jwt::sign_sm2(
+        f["sm2_pem"].as_str().unwrap(),
+        r#"{"uid":42,"email":"fixture@example.test","typ":"access","exp":4102444800,"iss":"mailserver","aud":["mailserver-gateway"]}"#,
+    )
+    .unwrap();
     assert!(keys
-        .validate(&signed, "mailserver", "mailserver-gateway", 1_800_000_000.0)
+        .validate(&signed, "mailserver", "mailserver-gateway", 1_800_000_000.0, false)
         .is_some());
     if let Ok(path) = std::env::var("GOFREE_RUST_SM2_TOKEN") {
         std::fs::write(path, signed).unwrap();
@@ -104,6 +160,7 @@ fn postgres_key_recording_sm2_pem_and_rust_issuance() {
 }
 
 const PUSH_CLAIMS: &str = r#"{"uid":42,"typ":"access","iat":1700000000,"exp":4102444800,"iss":"mailserver","aud":["mailserver-gateway"]}"#;
+const DRIVE_CLAIMS: &str = r#"{"uid":42,"typ":"access","scp":"drive","iat":1700000000,"exp":4102444800,"iss":"mailserver","aud":["mailserver-gateway"]}"#;
 
 fn fixture_keys() -> Value {
     serde_json::from_str(include_str!(
@@ -112,12 +169,12 @@ fn fixture_keys() -> Value {
     .unwrap()
 }
 
-fn hmac_with(key: &[u8], header: &str) -> String {
+fn hmac_with(key: &[u8], header: &str, claims: &str) -> String {
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
     let signed = format!(
         "{}.{}",
         URL_SAFE_NO_PAD.encode(header),
-        URL_SAFE_NO_PAD.encode(PUSH_CLAIMS)
+        URL_SAFE_NO_PAD.encode(claims)
     );
     let tag = ring::hmac::sign(
         &ring::hmac::Key::new(ring::hmac::HMAC_SHA256, key),
@@ -164,93 +221,116 @@ fn foreign_sm2_pem() -> String {
     )
 }
 
-/// #356a F2/F4: the push seams trust this verifier for HS256/SM2 instead of
-/// forwarding by header shape. Confusion and fail-closed cases.
+/// #356a F2/F4 + #758: profile signature verification fails closed on
+/// confusion, retired HS256 kids, unscoped Drive-native tokens, and empty keys.
 #[test]
-fn legacy_signature_layer_fails_closed_on_confusion_and_empty_keys() {
+fn profile_signature_layer_fails_closed_on_confusion_and_empty_keys() {
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
     let f = fixture_keys();
     let secret = f["secret"].as_str().unwrap().as_bytes();
     let pem = f["sm2_pem"].as_str().unwrap();
-    let keys = LegacyKeys::from_pem(
+    let keys = ProfileKeys::from_pem(Some(pem), Some(secret)).unwrap();
+
+    // Positive controls: Drive-native with scp=drive (only when allow_drive_native=true) and SM2.
+    let drive_tok = hmac_with(
         secret,
-        &["authserver-hmac-1", "mailserver-drive-native-1"],
-        Some(pem),
-    )
-    .unwrap();
-    // Positive controls: Go's two HMAC kids and the SM2 kid.
-    assert!(keys
-        .verify_signature(&setjoin_authz::legacy_jwt::sign_hs256(secret, PUSH_CLAIMS))
-        .is_some());
-    assert!(keys
-        .verify_signature(&hmac_with(
-            secret,
-            r#"{"alg":"HS256","kid":"mailserver-drive-native-1"}"#
-        ))
-        .is_some());
-    let sm2 = setjoin_authz::legacy_jwt::sign_sm2(pem, PUSH_CLAIMS).unwrap();
-    assert!(keys.verify_signature(&sm2).is_some());
-    // Kids outside the configured list.
+        r#"{"alg":"HS256","kid":"mailserver-drive-native-1"}"#,
+        DRIVE_CLAIMS,
+    );
+    assert!(keys.verify_signature(&drive_tok, true).is_some());
+    assert!(keys.verify_signature(&drive_tok, false).is_none());
+
+    // Drive-native without scp="drive" MUST fail even when allow_drive_native=true.
+    let drive_unscoped = hmac_with(
+        secret,
+        r#"{"alg":"HS256","kid":"mailserver-drive-native-1"}"#,
+        PUSH_CLAIMS,
+    );
+    assert!(keys.verify_signature(&drive_unscoped, true).is_none());
+
+    let sm2 = setjoin_authz::profile_jwt::sign_sm2(pem, PUSH_CLAIMS).unwrap();
+    assert!(keys.verify_signature(&sm2, false).is_some());
+    assert!(keys.verify_signature(&sm2, true).is_some());
+
+    // Retired/other kids including authserver-hmac-1 are rejected even with allow_drive_native=true.
     for kid in [
+        "authserver-hmac-1",
         "mailserver-hmac-1",
         "mailserver-mail-attachment-1",
         "authserver-sm2-1",
         "test-es256-1",
         "",
     ] {
-        let token = hmac_with(secret, &format!(r#"{{"alg":"HS256","kid":"{kid}"}}"#));
-        assert!(keys.verify_signature(&token).is_none(), "kid {kid:?}");
+        let token = hmac_with(
+            secret,
+            &format!(r#"{{"alg":"HS256","kid":"{kid}"}}"#),
+            DRIVE_CLAIMS,
+        );
+        assert!(keys.verify_signature(&token, true).is_none(), "kid {kid:?}");
     }
+
     // Missing, non-string, lowercase and none algorithms; missing kid.
     for header in [
-        r#"{"kid":"authserver-hmac-1"}"#,
-        r#"{"alg":5,"kid":"authserver-hmac-1"}"#,
-        r#"{"alg":"hs256","kid":"authserver-hmac-1"}"#,
+        r#"{"kid":"mailserver-drive-native-1"}"#,
+        r#"{"alg":5,"kid":"mailserver-drive-native-1"}"#,
+        r#"{"alg":"hs256","kid":"mailserver-drive-native-1"}"#,
         r#"{"alg":"HS256"}"#,
     ] {
         assert!(
-            keys.verify_signature(&hmac_with(secret, header)).is_none(),
+            keys.verify_signature(&hmac_with(secret, header, DRIVE_CLAIMS), true)
+                .is_none(),
             "{header}"
         );
     }
     let none = format!(
         "{}.{}.",
-        URL_SAFE_NO_PAD.encode(r#"{"alg":"none","kid":"authserver-hmac-1"}"#),
-        URL_SAFE_NO_PAD.encode(PUSH_CLAIMS)
+        URL_SAFE_NO_PAD.encode(r#"{"alg":"none","kid":"mailserver-drive-native-1"}"#),
+        URL_SAFE_NO_PAD.encode(DRIVE_CLAIMS)
     );
-    assert!(keys.verify_signature(&none).is_none());
+    assert!(keys.verify_signature(&none, true).is_none());
+
     // Duplicated alg member: last member wins, as Go's encoding/json does.
     assert!(keys
-        .verify_signature(&hmac_with(
-            secret,
-            r#"{"alg":"ES256","alg":"HS256","kid":"authserver-hmac-1"}"#
-        ))
+        .verify_signature(
+            &hmac_with(
+                secret,
+                r#"{"alg":"ES256","alg":"HS256","kid":"mailserver-drive-native-1"}"#,
+                DRIVE_CLAIMS
+            ),
+            true
+        )
         .is_some());
     assert!(keys
-        .verify_signature(&hmac_with(
-            secret,
-            r#"{"alg":"HS256","alg":"SM2","kid":"authserver-hmac-1"}"#
-        ))
+        .verify_signature(
+            &hmac_with(
+                secret,
+                r#"{"alg":"HS256","alg":"SM2","kid":"mailserver-drive-native-1"}"#,
+                DRIVE_CLAIMS
+            ),
+            true
+        )
         .is_none());
+
     // An HMAC tag presented as SM2; an SM2 signature under an HMAC kid.
     assert!(keys
-        .verify_signature(&hmac_with(
-            secret,
-            r#"{"alg":"SM2","kid":"authserver-sm2-1"}"#
-        ))
+        .verify_signature(
+            &hmac_with(secret, r#"{"alg":"SM2","kid":"authserver-sm2-1"}"#, PUSH_CLAIMS),
+            true
+        )
         .is_none());
     assert!(keys
-        .verify_signature(&sm2_with_header(
-            pem,
-            r#"{"alg":"SM2","kid":"authserver-hmac-1"}"#
-        ))
+        .verify_signature(
+            &sm2_with_header(pem, r#"{"alg":"SM2","kid":"mailserver-drive-native-1"}"#),
+            true
+        )
         .is_none());
     assert!(keys
-        .verify_signature(&sm2_with_header(
-            pem,
-            r#"{"alg":"HS256","kid":"authserver-hmac-1"}"#
-        ))
+        .verify_signature(
+            &sm2_with_header(pem, r#"{"alg":"HS256","kid":"mailserver-drive-native-1"}"#),
+            true
+        )
         .is_none());
+
     // HMAC keyed with public key material is never accepted.
     let sm2_point: Vec<u8> = {
         let s = f["sm2_point"].as_str().unwrap();
@@ -272,51 +352,73 @@ fn legacy_signature_layer_fails_closed_on_confusion_and_empty_keys() {
         );
     }
     for key in [&sm2_point, &es256_point] {
-        for kid in ["authserver-hmac-1", "authserver-sm2-1", "test-es256-1"] {
-            let token = hmac_with(key, &format!(r#"{{"alg":"HS256","kid":"{kid}"}}"#));
-            assert!(keys.verify_signature(&token).is_none(), "{kid}");
+        for kid in [
+            "authserver-hmac-1",
+            "mailserver-drive-native-1",
+            "authserver-sm2-1",
+            "test-es256-1",
+        ] {
+            let token = hmac_with(
+                key,
+                &format!(r#"{{"alg":"HS256","kid":"{kid}"}}"#),
+                DRIVE_CLAIMS,
+            );
+            assert!(keys.verify_signature(&token, true).is_none(), "{kid}");
         }
     }
+
     // An SM2 token from a different SM2 key is refused; the same token verifies
     // under that key's own material (proves the foreign key is well formed).
     let foreign = foreign_sm2_pem();
-    let foreign_token = setjoin_authz::legacy_jwt::sign_sm2(&foreign, PUSH_CLAIMS).unwrap();
-    assert!(keys.verify_signature(&foreign_token).is_none());
-    let foreign_keys =
-        LegacyKeys::from_pem(secret, &["authserver-hmac-1"], Some(&foreign)).unwrap();
-    assert!(foreign_keys.verify_signature(&foreign_token).is_some());
+    let foreign_token = setjoin_authz::profile_jwt::sign_sm2(&foreign, PUSH_CLAIMS).unwrap();
+    assert!(keys.verify_signature(&foreign_token, false).is_none());
+    let foreign_keys = ProfileKeys::from_pem(Some(&foreign), None).unwrap();
+    assert!(foreign_keys.verify_signature(&foreign_token, false).is_some());
+
     // Wrong secret and an extra segment.
     assert!(keys
-        .verify_signature(&setjoin_authz::legacy_jwt::sign_hs256(
-            b"another-secret-of-at-least-32-bytes!",
-            PUSH_CLAIMS
-        ))
+        .verify_signature(
+            &sign_hmac_with_kid(
+                b"another-secret-of-at-least-32-bytes!",
+                "mailserver-drive-native-1",
+                DRIVE_CLAIMS
+            ),
+            true
+        )
         .is_none());
-    let valid = setjoin_authz::legacy_jwt::sign_hs256(secret, PUSH_CLAIMS);
-    assert!(keys.verify_signature(&format!("{valid}.x")).is_none());
+    assert!(keys
+        .verify_signature(&format!("{drive_tok}.x"), true)
+        .is_none());
+
     // SM2 without configured SM2 material (standard profile).
-    let standard = LegacyKeys::new(secret, &["authserver-hmac-1"], None).unwrap();
-    assert!(standard.verify_signature(&sm2).is_none());
+    let standard = ProfileKeys::drive_native(secret);
+    assert!(standard.verify_signature(&sm2, false).is_none());
+
     // An empty HMAC key never verifies, even a token signed with that empty key.
-    let empty = LegacyKeys::new(b"", &["authserver-hmac-1"], None).unwrap();
+    let empty = ProfileKeys::drive_native(b"");
     assert!(empty
-        .verify_signature(&setjoin_authz::legacy_jwt::sign_hs256(b"", PUSH_CLAIMS))
+        .verify_signature(
+            &sign_hmac_with_kid(b"", "mailserver-drive-native-1", DRIVE_CLAIMS),
+            true
+        )
         .is_none());
 }
 
-/// #356a F4: an ES256 header resolves only through the JWKS kid. (The HMAC tag
-/// also fails the ES256 length check; the key-material cases above carry the
-/// confusion proof.)
+/// #356a F4: an ES256 header resolves only through the JWKS kid.
 #[tokio::test]
 async fn es256_header_never_falls_back_to_the_hmac_secret() {
     let secret = b"idlogin1-fixture-secret-at-least-32-bytes";
     let keys = setjoin_authz::jwks::Jwks::with_fetch(Box::new(|| {
         Box::pin(async { Ok(br#"{"keys":[]}"#.to_vec()) })
     }))
-    .with_legacy_keys(LegacyKeys::new(secret, &["authserver-hmac-1"], None).unwrap());
-    let token = hmac_with(secret, r#"{"alg":"ES256","kid":"authserver-hmac-1"}"#);
+    .with_profile_keys(ProfileKeys::drive_native(secret));
+    let token = hmac_with(
+        secret,
+        r#"{"alg":"ES256","kid":"mailserver-drive-native-1"}"#,
+        DRIVE_CLAIMS,
+    );
     assert!(
-        setjoin_authz::token::verify(&token, "mailserver", 1_800_000_000.0, &keys)
+        setjoin_authz::token::verify_drive(&token, "mailserver", 1_800_000_000.0, &keys)
             .await
             .is_none()
     );
@@ -338,65 +440,54 @@ fn public_only_sm2_verifies_without_private_key_or_hmac_secret() {
         .unwrap();
 
     // Reject private key PEM passed to from_sm2_public_pem.
-    assert!(LegacyKeys::from_sm2_public_pem(b"", &[], Some(private_pem)).is_err());
+    assert!(ProfileKeys::from_sm2_public_pem(Some(private_pem), None).is_err());
 
-    // Public-only SM2 with empty HMAC secret & non-empty hmac_kids:
-    // SM2 MUST verify; HS256 (even signed with empty secret) MUST be refused.
-    let pub_only =
-        LegacyKeys::from_sm2_public_pem(b"", &["authserver-hmac-1"], Some(&public_pem)).unwrap();
-    let sm2_tok = setjoin_authz::legacy_jwt::sign_sm2(private_pem, PUSH_CLAIMS).unwrap();
-    assert!(pub_only.verify_signature(&sm2_tok).is_some());
+    // Public-only SM2 without any HMAC secret: SM2 verifies; HS256 is refused.
+    let pub_only = ProfileKeys::from_sm2_public_pem(Some(&public_pem), None).unwrap();
+    let sm2_tok = setjoin_authz::profile_jwt::sign_sm2(private_pem, PUSH_CLAIMS).unwrap();
+    assert!(pub_only.verify_signature(&sm2_tok, false).is_some());
     assert!(pub_only
         .validate(
             &sm2_tok,
             "mailserver",
             "mailserver-gateway",
-            1_800_000_000.0
+            1_800_000_000.0,
+            false
         )
         .is_some());
 
-    let empty_hs256 = setjoin_authz::legacy_jwt::sign_hs256(b"", PUSH_CLAIMS);
-    assert!(pub_only.verify_signature(&empty_hs256).is_none());
-    let non_empty_hs256 = setjoin_authz::legacy_jwt::sign_hs256(
+    let empty_hs256 = sign_hmac_with_kid(b"", "mailserver-drive-native-1", DRIVE_CLAIMS);
+    assert!(pub_only.verify_signature(&empty_hs256, true).is_none());
+    let non_empty_hs256 = sign_hmac_with_kid(
         f["secret"].as_str().unwrap().as_bytes(),
+        "authserver-hmac-1",
         PUSH_CLAIMS,
     );
-    assert!(pub_only.verify_signature(&non_empty_hs256).is_none());
+    assert!(pub_only.verify_signature(&non_empty_hs256, true).is_none());
 }
 
 #[test]
-fn per_kid_hmac_verifies_distinct_jwt_and_drive_native_secrets_without_cross_verification() {
+fn drive_native_secret_isolation_and_empty_rejection() {
     let jwt_secret = b"co-located-jwt-secret-32-bytes-minimum!!";
     let drive_secret = b"distinct-drive-native-secret-32-bytes!!!";
 
-    let keys = LegacyKeys::new(
-        jwt_secret,
-        &["authserver-hmac-1", "mailserver-drive-native-1"],
-        None,
-    )
-    .unwrap()
-    .with_hmac_kid("mailserver-drive-native-1", drive_secret);
+    let keys = ProfileKeys::drive_native(drive_secret);
 
-    let auth_tok = setjoin_authz::legacy_jwt::sign_hs256(jwt_secret, PUSH_CLAIMS);
-    let drive_tok = hmac_with(
-        drive_secret,
-        r#"{"alg":"HS256","kid":"mailserver-drive-native-1"}"#,
-    );
-    assert!(keys.verify_signature(&auth_tok).is_some());
-    assert!(keys.verify_signature(&drive_tok).is_some());
+    let auth_tok = sign_hmac_with_kid(jwt_secret, "authserver-hmac-1", PUSH_CLAIMS);
+    let drive_tok = sign_hmac_with_kid(drive_secret, "mailserver-drive-native-1", DRIVE_CLAIMS);
+    assert!(keys.verify_signature(&auth_tok, true).is_none());
+    assert!(keys.verify_signature(&drive_tok, true).is_some());
+    assert!(keys.verify_signature(&drive_tok, false).is_none());
 
-    // Cross-verification MUST fail in both directions.
-    let wrong_auth = setjoin_authz::legacy_jwt::sign_hs256(drive_secret, PUSH_CLAIMS);
-    let wrong_drive = hmac_with(
-        jwt_secret,
-        r#"{"alg":"HS256","kid":"mailserver-drive-native-1"}"#,
-    );
-    assert!(keys.verify_signature(&wrong_auth).is_none());
-    assert!(keys.verify_signature(&wrong_drive).is_none());
+    // Cross-secret verification MUST fail.
+    let wrong_auth = sign_hmac_with_kid(drive_secret, "authserver-hmac-1", DRIVE_CLAIMS);
+    let wrong_drive = sign_hmac_with_kid(jwt_secret, "mailserver-drive-native-1", DRIVE_CLAIMS);
+    assert!(keys.verify_signature(&wrong_auth, true).is_none());
+    assert!(keys.verify_signature(&wrong_drive, true).is_none());
 
     // Empty override is ignored and never allows verifying with empty secret.
-    let keys_after_empty = keys.with_hmac_kid("mailserver-drive-native-1", b"");
-    let empty_drive = hmac_with(b"", r#"{"alg":"HS256","kid":"mailserver-drive-native-1"}"#);
-    assert!(keys_after_empty.verify_signature(&empty_drive).is_none());
-    assert!(keys_after_empty.verify_signature(&drive_tok).is_some());
+    let keys_after_empty = keys.with_drive_native(b"");
+    let empty_drive = sign_hmac_with_kid(b"", "mailserver-drive-native-1", DRIVE_CLAIMS);
+    assert!(keys_after_empty.verify_signature(&empty_drive, true).is_none());
+    assert!(keys_after_empty.verify_signature(&drive_tok, true).is_some());
 }

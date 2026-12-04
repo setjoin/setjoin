@@ -1,78 +1,91 @@
-//! First-party HS256/SM2 signature and registered-claim verification (#331).
-//! Keys come from deployment configuration only; alg/kid never choose an
-//! embedded key or turn an EC key into an HMAC secret. Guest admission is #406.
+//! Profile-scoped SM2 (GuoMi `smx`/`hybrid`) and Drive-native (`mailserver-drive-native-1`)
+//! token verification (`ARCH-005`, `ARCH-041`, `#758`).
+//!
+//! User session `HS256` (`authserver-hmac-1`) is retired; keys come strictly from
+//! deployment configuration and never fall back from `ES256` JWKS headers.
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use ring::hmac;
 use serde_json::{Map, Value};
 use sm2::dsa::{signature::hazmat::PrehashVerifier, Signature, VerifyingKey};
 use sm3::{Digest, Sm3};
 
-pub struct LegacyKeys {
-    hmac_by_kid: Vec<(String, hmac::Key)>,
+pub const DRIVE_NATIVE_KID: &str = "mailserver-drive-native-1";
+pub const SM2_KID: &str = "authserver-sm2-1";
+
+pub struct ProfileKeys {
+    drive_native_hmac: Option<hmac::Key>,
     sm2: Option<VerifyingKey>,
     configured: bool,
 }
-impl LegacyKeys {
-    pub fn from_pem(secret: &[u8], kids: &[&str], pem: Option<&str>) -> Result<Self, &'static str> {
-        let signer = pem.map(sm2_signer).transpose()?;
-        let point = signer.as_ref().map(|s| s.verifying_key().to_sec1_bytes());
-        Self::new(secret, kids, point.as_deref())
+
+impl ProfileKeys {
+    pub fn empty() -> Self {
+        Self {
+            drive_native_hmac: None,
+            sm2: None,
+            configured: false,
+        }
     }
 
-    /// Construct legacy verification material from an optional SPKI public SM2
-    /// PEM (never a private key) and optional HMAC secret. Passing an empty
-    /// `secret` with a valid SM2 public PEM enables public-only SM2
-    /// verification without ever verifying HS256 tokens.
+    pub fn drive_native(secret: &[u8]) -> Self {
+        Self::empty().with_drive_native(secret)
+    }
+
+    pub fn from_pem(
+        sm2_pem: Option<&str>,
+        drive_secret: Option<&[u8]>,
+    ) -> Result<Self, &'static str> {
+        let signer = sm2_pem.map(sm2_signer).transpose()?;
+        let point = signer.as_ref().map(|s| s.verifying_key().to_sec1_bytes());
+        Self::from_sm2_point(point.as_deref(), drive_secret)
+    }
+
+    /// Construct verification material from an optional SPKI public SM2 PEM
+    /// (never a private key) and optional Drive-native HMAC secret.
     pub fn from_sm2_public_pem(
-        secret: &[u8],
-        kids: &[&str],
         public_pem: Option<&str>,
+        drive_secret: Option<&[u8]>,
     ) -> Result<Self, &'static str> {
         let point = public_pem.map(sm2_public_point).transpose()?;
-        Self::new(secret, kids, point.as_deref())
+        Self::from_sm2_point(point.as_deref(), drive_secret)
     }
 
-    pub fn new(
-        secret: &[u8],
-        kids: &[&str],
+    pub fn from_sm2_point(
         sm2_point: Option<&[u8]>,
+        drive_secret: Option<&[u8]>,
     ) -> Result<Self, &'static str> {
-        let hmac_by_kid = if secret.is_empty() {
-            Vec::new()
-        } else {
-            kids.iter()
-                .filter(|k| !k.is_empty())
-                .map(|k| ((*k).to_owned(), hmac::Key::new(hmac::HMAC_SHA256, secret)))
-                .collect()
-        };
+        let drive_native_hmac = drive_secret
+            .filter(|s| !s.is_empty())
+            .map(|s| hmac::Key::new(hmac::HMAC_SHA256, s));
         // The distinguishing id is unused by verify_prehash: Go signs
         // SM3(JWS signing input) directly, with no ZA prefix.
         let sm2 = sm2_point
             .map(|p| VerifyingKey::from_sec1_bytes("1234567812345678", p))
             .transpose()
             .map_err(|_| "invalid SM2 point")?;
-        let configured = !hmac_by_kid.is_empty() || sm2.is_some();
+        let configured = drive_native_hmac.is_some() || sm2.is_some();
         Ok(Self {
-            hmac_by_kid,
+            drive_native_hmac,
             sm2,
             configured,
         })
     }
 
-    /// Bind an explicit HMAC secret to a single `kid` (replacing any prior
-    /// binding for that `kid`). Empty `kid` or empty `secret` is ignored so an
-    /// empty secret can never verify HS256.
-    pub fn with_hmac_kid(mut self, kid: &str, secret: &[u8]) -> Self {
-        if !kid.is_empty() && !secret.is_empty() {
-            self.hmac_by_kid.retain(|(k, _)| k != kid);
-            self.hmac_by_kid
-                .push((kid.to_owned(), hmac::Key::new(hmac::HMAC_SHA256, secret)));
+    /// Bind an explicit HMAC secret strictly to `mailserver-drive-native-1`.
+    /// Empty secrets are ignored so an empty secret can never verify HS256.
+    pub fn with_drive_native(mut self, secret: &[u8]) -> Self {
+        if !secret.is_empty() {
+            self.drive_native_hmac = Some(hmac::Key::new(hmac::HMAC_SHA256, secret));
             self.configured = true;
         }
         self
     }
 
-    pub fn verify_signature(&self, token: &str) -> Option<Map<String, Value>> {
+    pub fn verify_signature(
+        &self,
+        token: &str,
+        allow_drive_native: bool,
+    ) -> Option<Map<String, Value>> {
         if !self.configured {
             return None;
         }
@@ -85,42 +98,52 @@ impl LegacyKeys {
         let kid = header["kid"].as_str()?;
         let sig = decode(s)?;
         let signed = &token[..h.len() + 1 + p.len()];
-        match header["alg"].as_str()? {
-            "HS256" => {
-                let (_, hmac_key) = self.hmac_by_kid.iter().find(|(k, _)| k == kid)?;
-                hmac::verify(hmac_key, signed.as_bytes(), &sig).ok()?
+        let is_drive_native = match header["alg"].as_str()? {
+            "HS256" if allow_drive_native && kid == DRIVE_NATIVE_KID => {
+                let hmac_key = self.drive_native_hmac.as_ref()?;
+                hmac::verify(hmac_key, signed.as_bytes(), &sig).ok()?;
+                true
             }
-            "SM2" if kid == "authserver-sm2-1" => {
+            "SM2" if kid == SM2_KID => {
                 let sig = Signature::from_der(&sig).ok()?;
                 self.sm2
                     .as_ref()?
                     .verify_prehash(&Sm3::digest(signed.as_bytes()), &sig)
                     .ok()?;
+                false
             }
             _ => return None,
-        }
-        serde_json::from_slice::<Value>(&decode(p)?)
+        };
+        let claims = serde_json::from_slice::<Value>(&decode(p)?)
             .ok()?
             .as_object()
-            .cloned()
+            .cloned()?;
+        if is_drive_native && claims.get("scp").and_then(Value::as_str) != Some("drive") {
+            return None;
+        }
+        Some(claims)
     }
+
     pub fn validate(
         &self,
         token: &str,
         issuer: &str,
         audience: &str,
         now: f64,
+        allow_drive_native: bool,
     ) -> Option<Map<String, Value>> {
-        let mut claims = self.verify_signature(token)?;
+        let mut claims = self.verify_signature(token, allow_drive_native)?;
         crate::numeric_date::normalize_token_claims(token, &mut claims)?;
         registered(&claims, issuer, audience, now).then_some(claims)
     }
 }
+
 /// Go `base64.RawURLEncoding` as jwt/v5 decodes a segment; also the payload source for
 /// [`crate::numeric_date::normalize_token_claims`].
 pub(crate) fn decode_segment(s: &str) -> Option<Vec<u8>> {
     decode(s)
 }
+
 fn decode(s: &str) -> Option<Vec<u8>> {
     // Go RawURLEncoding ignores CR/LF and noncanonical trailing pad bits.
     use base64::{
@@ -135,6 +158,7 @@ fn decode(s: &str) -> Option<Vec<u8>> {
     );
     engine.decode(s.replace(['\r', '\n'], "")).ok()
 }
+
 pub fn registered(c: &Map<String, Value>, issuer: &str, audience: &str, now: f64) -> bool {
     if issuer.is_empty()
         || audience.is_empty()
@@ -159,17 +183,6 @@ pub fn registered(c: &Map<String, Value>, issuer: &str, audience: &str, now: f64
             .filter(|v| !v.is_null())
             .is_none_or(|v| claim_seconds(v).is_some_and(|n| !not_yet_valid(now, n)))
 }
-/// Standard-profile issuance. The caller owns the typed claims and lifetime.
-pub fn sign_hs256(secret: &[u8], claims_json: &str) -> String {
-    let header =
-        URL_SAFE_NO_PAD.encode(br#"{"alg":"HS256","kid":"authserver-hmac-1","typ":"JWT"}"#);
-    let signed = format!("{header}.{}", URL_SAFE_NO_PAD.encode(claims_json));
-    let key = hmac::Key::new(hmac::HMAC_SHA256, secret);
-    format!(
-        "{signed}.{}",
-        URL_SAFE_NO_PAD.encode(hmac::sign(&key, signed.as_bytes()).as_ref())
-    )
-}
 
 fn sm2_public_point(pem: &str) -> Result<Box<[u8]>, &'static str> {
     use sm2::elliptic_curve::sec1::ToSec1Point;
@@ -191,6 +204,7 @@ fn sm2_signer(pem: &str) -> Result<sm2::dsa::SigningKey, &'static str> {
     };
     sm2::dsa::SigningKey::new("1234567812345678", &key).map_err(|_| "invalid SM2 signing key")
 }
+
 pub fn sign_sm2(pem: &str, claims_json: &str) -> Result<String, &'static str> {
     use sm2::dsa::signature::hazmat::PrehashSigner;
     let key = sm2_signer(pem)?;

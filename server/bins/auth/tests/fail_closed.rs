@@ -8,7 +8,6 @@ use http_body_util::BodyExt;
 use hyper::Request;
 use serde_json::{json, Value};
 use setjoin_auth::{body, AuthServer, Config};
-use setjoin_authz::legacy_jwt::sign_hs256;
 use setjoin_conformance::{fixture, harness::Db};
 use sha2::{Digest, Sha256};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -93,7 +92,7 @@ fn now() -> i64 {
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
 }
-fn token(secret: &str, mut claims: Value) -> String {
+fn token(_secret: &str, mut claims: Value) -> String {
     let n = now();
     claims["typ"] = json!("access");
     claims["iss"] = json!("mailserver");
@@ -101,7 +100,7 @@ fn token(secret: &str, mut claims: Value) -> String {
     claims["iat"] = json!(n - 5);
     claims["nbf"] = json!(n - 5);
     claims["exp"] = json!(n + 600);
-    sign_hs256(secret.as_bytes(), &claims.to_string())
+    common::sign_es256_fixture(&claims.to_string())
 }
 fn sf(f: setjoin_pg::StatementFailure) -> Err {
     format!("{f:?}").into()
@@ -312,9 +311,9 @@ async fn risk_lookup_errors_fail_closed_in_every_issuer() {
             return Err("STOP: the owner DSN is neither superuser nor BYPASSRLS; user_risk (FORCE RLS) cannot be seeded".into());
         }
         set_flag(&e.c, "feature.user_risk", true).await?;
-        let legacy = setjoin_authz::legacy_jwt::LegacyKeys::new(e.secret.as_bytes(), &["authserver-hmac-1"], None)?;
+        let keys = common::fixture_keyset();
         let t = token(&e.secret, json!({"uid":a.user,"email":email,"jti":"failclosed-risk-domain-jti"}));
-        let session = setjoin_identity::session::Session::verify(&t, None, &legacy, "mailserver").ok_or("HS256 session did not verify")?;
+        let session = setjoin_identity::session::Session::verify(&t, Some(&keys), None, "mailserver").ok_or("ES256 session did not verify")?;
         let worker_dsn = std::env::var("DB_WORKER_DSN").unwrap_or_else(|_| e.db.dsn.clone());
         let worker_exec = setjoin_pg::ScopedExecutor::from_dsn(&worker_dsn, 2).unwrap();
         let auth_db = setjoin_pg::AuthDb::from_executors(e.exec.clone(), worker_exec);

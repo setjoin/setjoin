@@ -49,24 +49,24 @@ Engines: polardb = PolarDB for PostgreSQL · opengauss = openGauss · gaussdb = 
 
 Counting unit: the function NAME. Live universe extracted from `sql/reducers/*.sql`:
 
-- Reducer files: 853 · declarations: 1328 · unique names: 1325
-- Represented in `compatibility_matrix.csv`: 106 names (106 rows) — representation is not attestation
+- Reducer files: 851 · declarations: 1325 · unique names: 1322
+- Represented in `compatibility_matrix.csv`: 105 names (105 rows) — representation is not attestation
 - Names with any evidence-bearing cell (attested anywhere): 0
-- Canonical complement (no CSV row): 1219 → `unattested_functions.csv`
+- Canonical complement (no CSV row): 1217 → `unattested_functions.csv`
 
-Per-engine attestation against the full 1325-name universe (a name is attested-for-engine iff its cell is non-`untested`):
+Per-engine attestation against the full 1322-name universe (a name is attested-for-engine iff its cell is non-`untested`):
 
 | Engine | Attested | Not attested |
 |---|---|---|
-| polardb | 0 | 1325 |
-| opengauss | 0 | 1325 |
-| gaussdb | 0 | 1325 |
-| kingbase | 0 | 1325 |
-| dameng | 0 | 1325 |
-| oceanbase_pg | 0 | 1325 |
-| oceanbase_oracle | 0 | 1325 |
+| polardb | 0 | 1322 |
+| opengauss | 0 | 1322 |
+| gaussdb | 0 | 1322 |
+| kingbase | 0 | 1322 |
+| dameng | 0 | 1322 |
+| oceanbase_pg | 0 | 1322 |
+| oceanbase_oracle | 0 | 1322 |
 
-`uses_digest` is SOURCE-DERIVED USAGE — a non-comment `digest(` call exists in the defining file (73 files / 142 call sites repo-wide). It is never a parity attestation; pgcrypto parity is attested (or not) per engine via `pgcrypto_digest_parity` above. Covered rows with `uses_digest`: 17 of 106.
+`uses_digest` is SOURCE-DERIVED USAGE — a non-comment `digest(` call exists in the defining file (73 files / 142 call sites repo-wide). It is never a parity attestation; pgcrypto parity is attested (or not) per engine via `pgcrypto_digest_parity` above. Covered rows with `uses_digest`: 17 of 105.
 
 Overloaded names (coverage is name-level and never attests every overload):
 
@@ -180,7 +180,7 @@ The reducers below are the certification critical path for the primary combinati
 | revoke | 1 |
 | rule | 5 |
 | rules | 1 |
-| rust | 204 |
+| rust | 202 |
 | saved | 3 |
 | scheduled | 13 |
 | scim | 5 |
@@ -205,7 +205,7 @@ The reducers below are the certification critical path for the primary combinati
 | webhook | 10 |
 | work | 21 |
 | worker | 5 |
-| Total | 1219 across 106 families |
+| Total | 1217 across 106 families |
 
 <!-- END GENERATED -->
 

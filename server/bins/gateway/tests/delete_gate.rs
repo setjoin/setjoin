@@ -229,7 +229,7 @@ fn token(user: i64, email: &str, guest: bool) -> String {
     if guest {
         c["acct"] = json!("guest");
     }
-    setjoin_authz::legacy_jwt::sign_hs256(SECRET.as_bytes(), &c.to_string())
+    common::sign_test_es256(&c)
 }
 fn expected() -> BTreeMap<(&'static str, &'static str), Outcome> {
     let mut out = BTreeMap::new();

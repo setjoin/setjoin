@@ -40,9 +40,7 @@ conditions against up to 20 recent messages from the last 7 days under a 5 s
 On live authority-resolution failure frozen Go retained the verified JWT's signed
 grants; owner-approved security fix 2026-11-05 (#484) drops them (`authority::lookup_failed`,
 fail closed). Personal-rule and sweep caps (100 / 3) are enforced in the database:
-`setjoin_pg::run_receipted_command_capped` locks the mailbox row FOR UPDATE, then counts and
-writes as separate statements of one transaction (Go counted unlocked, so concurrent requests
-exceeded the caps); `personal_create`/`apply` answer `Committed("cap")` when full. Tests: gateway `secfix3_rules`; mutants via `scripts/dev/test-secfix3-mutants.py`.
+exceed the caps (#484/#758): a mailbox-scoped locked write (`TxFactory::run_mailbox_locked_tx`) locks the mailbox row `FOR UPDATE`, counts and writes as separate statements of one transaction, and `personal_create`/`apply` answer `Committed("cap")` when full. Tests: gateway `secfix3_rules`; mutants via `scripts/dev/test-secfix3-mutants.py`.
 
 Both template tables (`rule_templates` and `rule_template_visibility`, with
 expression unique index and `FORCE RLS` on `rule_template_visibility`) are part

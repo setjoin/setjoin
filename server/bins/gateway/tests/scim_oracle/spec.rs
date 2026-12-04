@@ -132,7 +132,7 @@ fn build(action: &str, label: &str, w: &World) -> Case {
         ("sp", "invalid") => none_auth(mk("GET", SP, SP.into(), "", "", Tok::A, 401, 0, 0)),
         ("sp", "bad-token") => raw_auth(mk("GET", SP, SP.into(), "", "", Tok::A, 401, 0, 0), "Bearer not-a-token"),
         ("sp", "expired") => mk("GET", SP, SP.into(), "", "", Tok::Expired, 401, 0, 0),
-        ("sp", "legacy") => mk("GET", SP, SP.into(), "", "", Tok::Legacy, 200, 0, 0),
+        ("sp", "legacy") => mk("GET", SP, SP.into(), "", "", Tok::Legacy, 401, 0, 0),
         ("sp", "empty-bearer") => raw_auth(mk("GET", SP, SP.into(), "", "", Tok::A, 401, 0, 0), "Bearer "),
         ("sp", "wrong-scheme") => raw_auth(mk("GET", SP, SP.into(), "", "", Tok::A, 401, 0, 0), "Basic abc"),
         // Users list
@@ -155,7 +155,7 @@ fn build(action: &str, label: &str, w: &World) -> Case {
         ("users-list", "sync") => mk("GET", USERS, USERS.into(), &format!("syncToken={}", sync_token(w.src_a, "2026-10-01T12:00:02Z")), "", Tok::A, 200, 0, 0),
         ("users-list", "sync-bad") => mk("GET", USERS, USERS.into(), "syncToken=%25%25", "", Tok::A, 500, 0, 0),
         ("users-list", "sync-foreign") => mk("GET", USERS, USERS.into(), &format!("syncToken={}", sync_token(w.src_b, "2026-10-01T12:00:00Z")), "", Tok::A, 500, 0, 0),
-        ("users-list", "legacy") => mk("GET", USERS, USERS.into(), "", "", Tok::Legacy, 200, 0, 0),
+        ("users-list", "legacy") => mk("GET", USERS, USERS.into(), "", "", Tok::Legacy, 401, 0, 0),
         // Users create
         ("users-create", "success") => mk("POST", USERS, USERS.into(), "", &new_user("new-one"), Tok::A, 201, 1, 0),
         ("users-create", "foreign") => mk("POST", USERS, USERS.into(), "", &format!("{{\"externalId\":\"new-x\",\"userName\":\"alice-{}@{}\",\"displayName\":\"Hijack\"}}", w.unique, w.domain), Tok::B, 500, 0, 0),

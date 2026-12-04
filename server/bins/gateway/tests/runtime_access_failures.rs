@@ -298,11 +298,16 @@ async fn lockdown_preserves_bound_device_for_conditional_access_and_verifies_ext
     owner
         .execute("DELETE FROM devices WHERE id=$1", &[&device_id])
         .await?;
+    let sealed_secret = setjoin_config_secret::seal_column(
+        b"lockdown-ca-secret",
+        b"blobs1-test-jwt-secret-for-recording",
+        setjoin_config_secret::CryptoProfile::Standard,
+    )?;
     owner
         .execute(
-            "INSERT INTO devices(id, user_id, fingerprint, enroll_state, credential_kind, hmac_secret) \
-             VALUES($1, $2, 'lockdown-ca-fp', 'approved', 'hmac', 'lockdown-ca-secret')",
-            &[&device_id, &account.user],
+            "INSERT INTO devices(id, user_id, fingerprint, enroll_state, credential_kind, hmac_secret, hmac_secret_enc, hmac_secret_key_id) \
+             VALUES($1, $2, 'lockdown-ca-fp', 'approved', 'hmac', NULL, $3, 'v1')",
+            &[&device_id, &account.user, &sealed_secret],
         )
         .await?;
     owner

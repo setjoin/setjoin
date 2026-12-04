@@ -18,10 +18,9 @@
 //!    and transparently degrading to Tier-1 PG when leader stops.
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use hmac::{Hmac, Mac};
 use jiff::Timestamp;
+use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_FIXED_SIGNING};
 use setjoin_authz::groups::GroupResolver;
-use setjoin_authz::legacy_jwt::LegacyKeys;
 use setjoin_authz::policy_gate::{GateCredential, GateRequest, PolicyGate, ProtocolSurface};
 use setjoin_authz::principals::TxFactory;
 use setjoin_authz::token::KeySource;
@@ -89,9 +88,8 @@ fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(h.finalize())
 }
 
-fn mint_hs256_jwt(secret: &[u8], user_id: i64, email: &str) -> String {
-    type HmacSha256 = Hmac<Sha256>;
-    let header = URL_SAFE_NO_PAD.encode(r#"{"alg":"HS256","typ":"JWT","kid":"authserver-hmac-1"}"#);
+fn mint_es256_jwt(kp: &EcdsaKeyPair, user_id: i64, email: &str) -> String {
+    let header = URL_SAFE_NO_PAD.encode(r#"{"alg":"ES256","typ":"JWT","kid":"es256-wave33"}"#);
     let now_s = Timestamp::now().as_second();
     let payload = URL_SAFE_NO_PAD.encode(
         serde_json::json!({
@@ -106,10 +104,9 @@ fn mint_hs256_jwt(secret: &[u8], user_id: i64, email: &str) -> String {
         .to_string(),
     );
     let input = format!("{header}.{payload}");
-    let mut mac = HmacSha256::new_from_slice(secret).expect("hmac");
-    mac.update(input.as_bytes());
-    let sig = URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes());
-    format!("{input}.{sig}")
+    let rng = ring::rand::SystemRandom::new();
+    let sig = kp.sign(&rng, input.as_bytes()).expect("sign");
+    format!("{input}.{}", URL_SAFE_NO_PAD.encode(sig.as_ref()))
 }
 
 fn count_needle_in_dir(root: &std::path::Path, needle: &[u8]) -> usize {
@@ -136,16 +133,12 @@ fn count_needle_in_dir(root: &std::path::Path, needle: &[u8]) -> usize {
 }
 
 struct TestKeys {
-    legacy: LegacyKeys,
+    vk: setjoin_authz::es256::VerifyingKey,
 }
 
 impl KeySource for TestKeys {
-    async fn key(&self, _kid: &str) -> Option<setjoin_authz::es256::VerifyingKey> {
-        None
-    }
-
-    fn legacy_keys(&self) -> Option<&LegacyKeys> {
-        Some(&self.legacy)
+    async fn key(&self, kid: &str) -> Option<setjoin_authz::es256::VerifyingKey> {
+        (kid == "es256-wave33").then_some(self.vk)
     }
 }
 
@@ -251,10 +244,12 @@ async fn wave33_reauth_admin_ediscovery_purge_compaction_and_ha_leader_rpc() {
     // =========================================================================
     // 1. User AppPool (setjoin_app, NOBYPASSRLS) + AdminReadTx<Standard> Re-auth
     // =========================================================================
-    let jwt_secret = b"wave33-test-jwt-secret-32-bytes!";
-    let keys = Arc::new(TestKeys {
-        legacy: LegacyKeys::new(jwt_secret, &["authserver-hmac-1"], None).expect("legacy"),
-    });
+    let rng = ring::rand::SystemRandom::new();
+    let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).expect("pkcs8");
+    let kp = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref(), &rng)
+        .expect("kp");
+    let vk = setjoin_authz::es256::VerifyingKey::from_sec1(kp.public_key().as_ref()).expect("vk");
+    let keys = Arc::new(TestKeys { vk });
     let app_exec = ScopedExecutor::from_dsn(&app_dsn, 4).expect("app exec");
     let app_pool = AppPool::from_dsn(&app_dsn, 4).expect("app pool");
     let admin_pool = AdminWorkerPool::from_dsn(&worker_dsn, 4).expect("admin pool");
@@ -392,8 +387,8 @@ async fn wave33_reauth_admin_ediscovery_purge_compaction_and_ha_leader_rpc() {
         .expect("dn");
 
     // Authenticate user_a (admin) and user_b (guest with history_floor_seq=1) via real PolicyGate!
-    let tok_a = mint_hs256_jwt(jwt_secret, user_a, &email_a);
-    let tok_b = mint_hs256_jwt(jwt_secret, user_b, &email_b);
+    let tok_a = mint_es256_jwt(&kp, user_a, &email_a);
+    let tok_b = mint_es256_jwt(&kp, user_b, &email_b);
     fn make_req(tok: &str) -> GateRequest<'_> {
         GateRequest {
             surface: ProtocolSurface::Http,

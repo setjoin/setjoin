@@ -49,8 +49,7 @@ async fn token_and_session_routes_share_the_process_revocation_snapshot() {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs();
-    let token = setjoin_authz::legacy_jwt::sign_hs256(
-        secret.as_bytes(),
+    let token = common::sign_es256_fixture(
         &json!({"iss":"mailserver","aud":"mailserver-gateway","uid":a.user,
             "typ":"access","jti":"idlogin3-cache","iat":now,"exp":now+3600})
         .to_string(),

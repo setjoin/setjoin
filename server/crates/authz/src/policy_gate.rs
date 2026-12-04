@@ -1305,9 +1305,10 @@ impl<K: KeySource + 'static> PolicyGate<K> {
                 if req.surface == ProtocolSurface::WebSocket && !*from_cookie {
                     return Err(GateDenial::InvalidCredential);
                 }
+                let drive_allowed = req.drive_path || req.surface.allows_drive_scope();
                 let claims = tokio::time::timeout(
                     crate::precheck_timeout(),
-                    token::decoded_claims(token, &*self.keys),
+                    token::decoded_claims(token, &*self.keys, drive_allowed),
                 )
                 .await
                 .map_err(|_| GateDenial::Unavailable("jwks verification timed out".into()))?
@@ -1344,7 +1345,6 @@ impl<K: KeySource + 'static> PolicyGate<K> {
                     }
                 }
                 let scope = str_claim("scp");
-                let drive_allowed = req.drive_path || req.surface.allows_drive_scope();
                 if !scope.is_empty() && !(drive_allowed && scope == "drive") {
                     return Err(GateDenial::InvalidCredential);
                 }

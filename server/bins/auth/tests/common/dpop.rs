@@ -61,16 +61,15 @@ pub fn proof(
     proof_custom(key, "dpop+jwt", htm, htu, access, jti, now())
 }
 
-pub fn bound_access_jwt(secret: &str, uid: i64, email: &str, jti: &str, jkt: &str) -> String {
-    bound_access_jwt_inner(secret, uid, email, jti, jkt, false)
+pub fn bound_access_jwt(_secret: &str, uid: i64, email: &str, jti: &str, jkt: &str) -> String {
+    bound_access_jwt_inner(uid, email, jti, jkt, false)
 }
 
-pub fn bound_admin_access_jwt(secret: &str, uid: i64, email: &str, jti: &str, jkt: &str) -> String {
-    bound_access_jwt_inner(secret, uid, email, jti, jkt, true)
+pub fn bound_admin_access_jwt(_secret: &str, uid: i64, email: &str, jti: &str, jkt: &str) -> String {
+    bound_access_jwt_inner(uid, email, jti, jkt, true)
 }
 
 fn bound_access_jwt_inner(
-    secret: &str,
     uid: i64,
     email: &str,
     jti: &str,
@@ -93,10 +92,10 @@ fn bound_access_jwt_inner(
     if admin {
         claims["admin"] = json!(true);
     }
-    setjoin_authz::legacy_jwt::sign_hs256(secret.as_bytes(), &claims.to_string())
+    super::sign_es256_fixture(&claims.to_string())
 }
 
-pub fn unbound_access_jwt(secret: &str, uid: i64, email: &str, jti: &str) -> String {
+pub fn unbound_access_jwt(_secret: &str, uid: i64, email: &str, jti: &str) -> String {
     let n = now();
     let claims = json!({
         "uid": uid,
@@ -109,10 +108,10 @@ pub fn unbound_access_jwt(secret: &str, uid: i64, email: &str, jti: &str) -> Str
         "nbf": n - 5,
         "exp": n + 600,
     });
-    setjoin_authz::legacy_jwt::sign_hs256(secret.as_bytes(), &claims.to_string())
+    super::sign_es256_fixture(&claims.to_string())
 }
 
-pub fn mfa_pending_jwt(secret: &str, uid: i64, email: &str, jti: &str) -> String {
+pub fn mfa_pending_jwt(_secret: &str, uid: i64, email: &str, jti: &str) -> String {
     let n = now();
     let claims = json!({
         "uid": uid,
@@ -127,7 +126,7 @@ pub fn mfa_pending_jwt(secret: &str, uid: i64, email: &str, jti: &str) -> String
         "nbf": n - 5,
         "exp": n + 300,
     });
-    setjoin_authz::legacy_jwt::sign_hs256(secret.as_bytes(), &claims.to_string())
+    super::sign_es256_fixture(&claims.to_string())
 }
 
 pub fn cnf_jkt(jwt: &str) -> Option<String> {

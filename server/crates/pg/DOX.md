@@ -32,8 +32,8 @@ an operator command. Driver tasks are aborted when a connection is dropped.
 
 ## Existing executor and worker contract
 
-  - `crates/pg` (`setjoin-pg`, #213) — scoped PostgreSQL executor
-    (`tokio-postgres` 0.7.18 + `deadpool-postgres` 0.14.2): one transaction
+  - `crates/pg` (`setjoin-pg`, #213, updated `#758`) — scoped PostgreSQL executor
+    (`tokio-postgres` 0.7.18 + `SetjoinPool`/`deadpool`; `deadpool-postgres` retired in `#758`): one transaction
     per command; `set_config('app.current_mailbox_id', $1, true)` from
     `MailboxAuthContext` only (mirrors Go `dbscope.RunScoped`); unnamed
     statements (`query_typed_raw`) and simple-protocol BEGIN/COMMIT/ROLLBACK;
@@ -49,13 +49,10 @@ an operator command. Driver tasks are aborted when a connection is dropped.
     harness does with 30 s so a starved host cannot forward an oracle request
     to Go, #421); a read dropped mid-flight is
     discarded, never pooled. Crate docs (`src/lib.rs`) are the contract. The
-    only runtime crate that links a database driver. `run_command` binds the
-    authenticated mailbox, actor and operation ID as `$1`–`$3` and executes
-    one statement; the family supplies atomic audit/notify effects in that
-    statement or its reducer. `run_locked_tx` (#356 Wave 2a) runs a multi-statement
-    mailbox-scoped closure under `operation_lock` without inserting into
-    `rust_operation_receipts` when a domain audit row (`mailbox_audit_log`
-    `details.operation`) is the operation-lookup receipt. `lookup_operation` reads the family receipt
+    only runtime crate that links a database driver. `exec.run` / `run_receipted_command`
+    execute scoped statements/commands, with atomic audit/notify/receipt effects in
+    the transaction (`run_command`, `run_receipted_command_capped`, `run_locked_tx`, and
+    `PoolBackend` were retired in `#758`). `lookup_operation` reads the family receipt
     under current scope; the receipt must commit with the command. Lookup waits
     for the operation lock, then reads at READ COMMITTED; timeout is an error.
     Operation IDs must be unique per command attempt.
@@ -437,8 +434,8 @@ metadata` feature rules (including renamed `setjoin-pg` dependency forwarding)
 and hard bans across all `crates/domains/*/{src,tests}` on `setjoin_pg::mint`,
 `capability::mint`, `::mint`, `AppPool`, `AdminWorkerPool`, `PreAuthReadTx`,
 `WorkerPool`, `WorkerTx`, `WorkerDatabase`, `ScopedExecutor`,
-`from_authenticated_session`, `from_authenticated_user`, and
-`deadpool_postgres` (`WAVE_1_8_LEGACY_ALLOWLIST == {}` as of Phase `546e`).
+`from_authenticated_session`, `from_authenticated_user`, and raw pool /
+retired `deadpool_postgres` (`#758`) imports (`WAVE_1_8_LEGACY_ALLOWLIST == {}` as of Phase `546e`).
 
 ### 1-RTT vs 2-RTT decoder boundary & pipeline truth table
 

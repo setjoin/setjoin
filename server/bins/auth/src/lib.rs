@@ -192,7 +192,7 @@ pub struct AuthServer {
     pre_auth_pool: Option<setjoin_pg::AdminWorkerPool>,
     device_resolver: setjoin_authz::device::DeviceResolver,
     keys: Option<Arc<setjoin_authz::signing_keys::KeySet>>,
-    legacy: Option<setjoin_authz::legacy_jwt::LegacyKeys>,
+    legacy: Option<setjoin_authz::profile_jwt::ProfileKeys>,
     config: Config,
     revocations: revocations::Revocations,
     dpop_replay: setjoin_authz::dpop::ReplayCache,
@@ -400,12 +400,14 @@ impl AuthServer {
         } else {
             None
         };
-        let legacy = setjoin_authz::legacy_jwt::LegacyKeys::from_pem(
-            config.secret.as_bytes(),
-            &["authserver-hmac-1"],
-            pem,
-        )
-        .map_err(str::to_owned)?;
+        let legacy = if let Some(pem) = pem {
+            Some(
+                setjoin_authz::profile_jwt::ProfileKeys::from_pem(Some(pem), None)
+                    .map_err(str::to_owned)?,
+            )
+        } else {
+            None
+        };
         let keys = setjoin_authz::signing_keys::KeySet::load(
             &exec,
             config.secret.as_bytes(),
@@ -603,7 +605,7 @@ impl AuthServer {
             pre_auth_pool,
             device_resolver,
             keys: Some(Arc::new(keys)),
-            legacy: Some(legacy),
+            legacy,
             config,
             unified,
         })
@@ -1340,27 +1342,16 @@ impl AuthServer {
                 json!({"error":"email, reset_token, and new_password are required"}),
             );
         }
-        let legacy = setjoin_authz::legacy_jwt::LegacyKeys::from_pem(
-            self.config.secret.as_bytes(),
-            &["authserver-hmac-1"],
-            self.config.sm2_pem.as_deref(),
+        let Some(proof) = setjoin_identity::session::Session::verify(
+            token,
+            self.keys.as_deref(),
+            self.legacy.as_ref(),
+            &self.config.issuer,
         )
-        .ok();
-        let Some(proof) = legacy
-            .as_ref()
-            .and_then(|k| {
-                setjoin_identity::session::Session::verify(
-                    token,
-                    self.keys.as_deref(),
-                    k,
-                    &self.config.issuer,
-                )
-            })
-            .filter(|s| {
-                s.text("typ") == "password_reset"
-                    && setjoin_authz::address::equal_fold(s.text("email"), email)
-            })
-        else {
+        .filter(|s| {
+            s.text("typ") == "password_reset"
+                && setjoin_authz::address::equal_fold(s.text("email"), email)
+        }) else {
             return Self::json_no_store(401, json!({"error":"invalid or expired reset token"}));
         };
         let op = uuid::Uuid::new_v4();
@@ -1418,24 +1409,13 @@ impl AuthServer {
             Err(_) => return Self::failure(400, "invalid JSON", &path),
         };
         let token = input.get("refresh_token").map_or("", String::as_str);
-        let legacy = setjoin_authz::legacy_jwt::LegacyKeys::from_pem(
-            self.config.secret.as_bytes(),
-            &["authserver-hmac-1"],
-            self.config.sm2_pem.as_deref(),
+        let Some(session) = setjoin_identity::session::Session::verify(
+            token,
+            self.keys.as_deref(),
+            self.legacy.as_ref(),
+            &self.config.issuer,
         )
-        .ok();
-        let Some(session) = legacy
-            .as_ref()
-            .and_then(|legacy| {
-                setjoin_identity::session::Session::verify(
-                    token,
-                    self.keys.as_deref(),
-                    legacy,
-                    &self.config.issuer,
-                )
-            })
-            .filter(|s| s.text("typ") == "refresh")
-        else {
+        .filter(|s| s.text("typ") == "refresh") else {
             return Self::failure(401, "invalid or revoked refresh token", &path);
         };
         let hash = Sha256::digest(token.as_bytes()).to_vec();
@@ -1809,26 +1789,16 @@ impl AuthServer {
     }
     fn sign(&self, claims: &Value) -> Result<String, String> {
         let text = claims.to_string();
-        if self.config.signing_alg == "ES256" {
-            return self
-                .keys
-                .as_ref()
-                .ok_or("signing keys unavailable")?
-                .sign(&text);
-        }
-        if matches!(
-            self.config.profile,
-            setjoin_config_secret::CryptoProfile::Smx
-                | setjoin_config_secret::CryptoProfile::Hybrid
-        ) {
+        if self.config.effective_signing_alg() == "SM2" {
             if let Some(pem) = &self.config.sm2_pem {
-                return setjoin_authz::legacy_jwt::sign_sm2(pem, &text).map_err(str::to_owned);
+                return setjoin_authz::profile_jwt::sign_sm2(pem, &text).map_err(str::to_owned);
             }
+            return Err("SM2 signing requested without SM2_PRIVATE_KEY_FILE".into());
         }
-        Ok(setjoin_authz::legacy_jwt::sign_hs256(
-            self.config.secret.as_bytes(),
-            &text,
-        ))
+        self.keys
+            .as_ref()
+            .ok_or("signing keys unavailable")?
+            .sign(&text)
     }
     // shared/middleware/csrf.go: malformed proxy values fall back to the
     // actual connection/Host, including a direct TLS deployment.
@@ -2424,50 +2394,47 @@ mod unit_tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_secs_f64();
-        let sm2_keys = setjoin_authz::legacy_jwt::LegacyKeys::from_pem(
-            secret.as_bytes(),
-            &["authserver-hmac-1"],
-            Some(&pem),
-        )
-        .expect("sm2 keys");
+        let sm2_keys = setjoin_authz::profile_jwt::ProfileKeys::from_pem(Some(&pem), None)
+            .expect("sm2 keys");
         let claims = sm2_keys
-            .validate(&token, "mailserver", "mailserver-gateway", now)
+            .validate(&token, "mailserver", "mailserver-gateway", now, false)
             .expect("SM2 token verifies");
         assert_eq!(claims["uid"], 7);
 
-        let hmac_only = setjoin_authz::legacy_jwt::LegacyKeys::from_pem(
-            secret.as_bytes(),
-            &["authserver-hmac-1"],
-            None,
-        )
-        .expect("hmac keys");
+        let no_sm2 =
+            setjoin_authz::profile_jwt::ProfileKeys::from_pem(None, Some(secret.as_bytes()))
+                .expect("drive-only keys");
         assert!(
-            hmac_only
-                .validate(&token, "mailserver", "mailserver-gateway", now)
+            no_sm2
+                .validate(&token, "mailserver", "mailserver-gateway", now, true)
                 .is_none(),
-            "Hybrid+SM2 token must not be HS256"
+            "Hybrid+SM2 token must not verify without SM2 key"
         );
     }
 
     #[test]
-    fn hybrid_without_sm2_and_standard_sign_hs256() {
+    fn hybrid_without_sm2_and_standard_report_es256_and_reject_missing_keys() {
         let secret = "unit-test-secret-at-least-32-bytes!";
         let pem = fixture_sm2_pem();
 
         let mut hybrid_no_sm2 = Config::for_secret(secret.into());
         hybrid_no_sm2.profile = CryptoProfile::Hybrid;
         let server = test_server(hybrid_no_sm2);
-        assert_eq!(server.signing_alg(), "HS256");
-        let token = server.sign(&sample_claims()).expect("hybrid HS256 sign");
-        assert_eq!(jwt_header(&token)["alg"], "HS256");
+        assert_eq!(server.signing_alg(), "ES256");
+        assert_eq!(
+            server.sign(&sample_claims()).unwrap_err(),
+            "signing keys unavailable"
+        );
 
         let mut standard_with_pem = Config::for_secret(secret.into());
         standard_with_pem.profile = CryptoProfile::Standard;
         standard_with_pem.sm2_pem = Some(pem);
         let server = test_server(standard_with_pem);
-        assert_eq!(server.signing_alg(), "HS256");
-        let token = server.sign(&sample_claims()).expect("standard HS256 sign");
-        assert_eq!(jwt_header(&token)["alg"], "HS256");
+        assert_eq!(server.signing_alg(), "ES256");
+        assert_eq!(
+            server.sign(&sample_claims()).unwrap_err(),
+            "signing keys unavailable"
+        );
     }
 
     #[test]

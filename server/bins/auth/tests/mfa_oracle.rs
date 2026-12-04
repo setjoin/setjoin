@@ -344,7 +344,8 @@ async fn run_security(route: &str, kind: &str, mutant: bool, bug: bool) -> Resul
   if kind=="malformed-fence"{claims["identity_fence"]=json!(42);}
   if kind=="identity-stale"{claims["identity_fence"]=json!({"source_id":999999,"source_generation":1,"link_id":999999,"link_generation":1});}
   let mut actor_claims=claims.clone();actor_claims["uid"]=json!(a.user);actor_claims["jti"]=json!("idmfa1-actor");
-  let actor_token=setjoin_authz::legacy_jwt::sign_hs256(keys["secret"].as_str().unwrap().as_bytes(),&actor_claims.to_string());
+  let token_str=crate::common::sign_es256_fixture(&claims.to_string());
+  let actor_token=if actor_claims==claims {token_str.clone()} else {crate::common::sign_es256_fixture(&actor_claims.to_string())};
   if route.starts_with("bootstrap-") {
     let token_hash=format!("{:x}",Sha256::digest(actor_token.as_bytes()));
     c.execute("INSERT INTO mfa_reauth_step_ups(token_hash,user_id,session_jti,operation,proof_method,bound_factor_generation,token_scope,expires_at) VALUES($1,$2,'idmfa1-actor','bootstrap.totp.enroll','password',2,'mfa_pending',now()+interval '5 minutes')",&[&token_hash,&a.user]).await?;
@@ -353,7 +354,7 @@ async fn run_security(route: &str, kind: &str, mutant: bool, bug: bool) -> Resul
     c.execute("INSERT INTO totp_pending_enrollments(id,user_id,secret_enc,staged_by_jti,staged_via,expires_at) VALUES($1::text::uuid,$2,pgp_sym_encrypt($3,$4),'idmfa1-actor','enroll_setup',now()+interval '15 minutes')",&[&ENROLLMENT,&a.user,&STAGED,&ENC]).await?;
     c.execute("UPDATE mfa_reauth_step_ups SET target_ref=$2 WHERE user_id=$1",&[&a.user,&ENROLLMENT]).await?;
   }
-  let bearer=format!("Bearer {}",setjoin_authz::legacy_jwt::sign_hs256(keys["secret"].as_str().unwrap().as_bytes(),&claims.to_string()));
+  let bearer=format!("Bearer {token_str}");
   let mut foreign_seed=None;
   if route=="verify"&&kind=="cross-tenant" {
     let code=setjoin_identity::totp::code(SECRET,now as i64).unwrap();let mut secret=STAGED.to_owned();
@@ -639,11 +640,6 @@ async fn issued(
     use sha2::{Digest, Sha256};
     let v: Value = serde_json::from_str(raw)?;
     assert_eq!(v["expires_in"], 3600);
-    let legacy = setjoin_authz::legacy_jwt::LegacyKeys::new(
-        fixture["secret"].as_str().unwrap().as_bytes(),
-        &["authserver-hmac-1"],
-        None,
-    )?;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_secs_f64();
@@ -659,7 +655,7 @@ async fn issued(
     ] {
         let token = v[field].as_str().ok_or("missing token")?;
         let proof =
-            setjoin_identity::session::Session::verify(token, Some(keys), &legacy, "mailserver")
+            setjoin_identity::session::Session::verify(token, Some(keys), None, "mailserver")
                 .ok_or("invalid issued signature/claims")?;
         assert_eq!(proof.user(), a.user);
         assert_eq!(proof.text("email"), email);
@@ -922,13 +918,8 @@ async fn challenge(
     use sha2::{Digest, Sha256};
     let v: Value = serde_json::from_str(raw)?;
     let token = v["mfa_token"].as_str().ok_or("missing challenge")?;
-    let legacy = setjoin_authz::legacy_jwt::LegacyKeys::new(
-        fixture["secret"].as_str().unwrap().as_bytes(),
-        &["authserver-hmac-1"],
-        None,
-    )?;
     let proof =
-        setjoin_identity::session::Session::verify(token, Some(keys), &legacy, "mailserver")
+        setjoin_identity::session::Session::verify(token, Some(keys), None, "mailserver")
             .ok_or("invalid challenge signature")?;
     assert_eq!(proof.user(), a.user);
     assert_eq!(proof.text("typ"), "mfa_pending");

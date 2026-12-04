@@ -87,7 +87,7 @@ async fn verified_claims(
 ) -> Option<Map<String, Value>> {
     // Signature + Go jwt/v5 NumericDate decoding (fractional, string numbers,
     // case-folded keys, and amd64 wrap semantics, #354).
-    let claims = token::decoded_claims(token, keys).await?;
+    let claims = token::decoded_claims(token, keys, drive_scope).await?;
     token::claims_shape_ok(&claims)?;
     let text = |key: &str| claims.get(key).and_then(Value::as_str).unwrap_or("");
     let now = std::time::SystemTime::now()
