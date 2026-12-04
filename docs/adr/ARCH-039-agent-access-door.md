@@ -1,6 +1,6 @@
 # ADR: ARCH-039 — Agent Access Door (MCP, CLI, `AgentGrant`, `PendingAgentAction`, and Dual-Layer Audit)
 
-- **Status:** Accepted (Design / ADR-first gate for `#148`; implementation pending; feature default-OFF behind `feature.agent_access`)
+- **Status:** Accepted (Design / ADR-first gate for `#148`; implementation pending; governed by default-ON Admin Protocol Switch `feature.agent_access` per `ARCH-041`)
 - **Date:** 2026-12-01
 - **Authority:** [setjoin/setjoin#148](https://github.com/setjoin/setjoin/issues/148); builds on [ARCH-005](ARCH-005-asymmetric-jwt-jwks.md), [ARCH-011](ARCH-011-repository-layout.md), [ARCH-035](ARCH-035-edge-tls-delegation-and-openapi-contract-strategy.md), [ARCH-037](ARCH-037-setjoind-modular-monolith-topology.md), [ARCH-038](ARCH-038-unconditional-force-rls-capability-tx-two-layer-authz.md), and [DES-009](DES-009-chat-bound-drive-space-governance.md).
 
@@ -8,14 +8,14 @@
 
 Users increasingly connect AI assistants to their mail, calendar, drive, and chat. Without a governed access door inside Setjoin, users either paste sensitive content into external assistants or hand over raw account credentials and session cookies. At the same time, inbound email, calendar invites (`.ics`), shared Drive files/comments, and chat messages are untrusted external input that can carry indirect prompt-injection payloads. Giving an agent simultaneous access to private data, untrusted content, and autonomous external egress ("the Lethal Trifecta") turns ordinary message ingestion into an exfiltration and destructive-mutation risk.
 
-With the Go-free rewrite (`ARCH-031`), `setjoind` modular monolith (`ARCH-037`), and `PolicyGate` + `ScopedTx` + unconditional `FORCE RLS` (`ARCH-038`) in place, Setjoin needs a clean-room, reducer-governed, default-OFF agent access architecture before any implementation begins.
+With the Go-free rewrite (`ARCH-031`), `setjoind` modular monolith (`ARCH-037`), and `PolicyGate` + `ScopedTx` + unconditional `FORCE RLS` (`ARCH-038`) in place, Setjoin needs a clean-room, reducer-governed agent access architecture before any implementation begins.
 
 ## Decision
 
 1. **Topology & Transports (`setjoind` `http` subsystem + cross-platform `setjoin-agent` CLI + `SKILL.md`):**
    - Implement one server-side agent task service in `server/crates/domains/agent` inside `setjoind`, mounted under the existing `http` subsystem as `ProtocolSurface::Agent` (no fifth subsystem) behind `PolicyGate` and `ScopedTx`.
    - Expose **Streamable HTTP MCP** at `/mcp` (stateless JSON-RPC `POST` with optional request-scoped SSE, strict `Origin` header validation returning `403` to prevent DNS rebinding, and `/.well-known/oauth-protected-resource` discovery per RFC 9728) and **OpenAPI 3.1 `EdgeContract` JSON endpoints** at `/api/v1/agent/*` (`ARCH-035`).
-   - Ship a standalone, cross-platform thin end-user CLI binary **`setjoin-agent`** (separate from operator/DB-admin `mailctl`) in `clients/rust/` (`clients/Cargo.toml`) supporting `setjoin-agent <domain> <cmd> --json`, `setjoin-agent login`, and `setjoin-agent mcp-stdio` (a local `stdio` bridge to Streamable HTTP), packaged alongside a lean bundled `SKILL.md` (<500 lines with 1-level `references/`).
+   - Ship a standalone, cross-platform thin end-user CLI binary **`setjoin-agent`** (separate from operator/DB-admin `mailctl`) in `clients/rust/` (`clients/Cargo.toml`) supporting `setjoin-agent <domain> <cmd> --json`, `setjoin-agent login`, and `setjoin-agent mcp-stdio` (a local `stdio` bridge to Streamable HTTP), and read-only `setjoin-agent skill export`, embedding a frozen skill bundle under `clients/rust/setjoin-agent/skill/` (`SKILL.md` ≤200 lines + 1-level `references/{mail,calendar,drive,chat}.md`, `<500` lines total across the bundle, via `include_str!`).
 
 2. **Delegated Identity & `AgentGrant` (no impersonation, no open DCR):**
    - Every agent call executes under a first-class, single-user, revocable **`AgentGrant`** representing explicit **delegation** (`sub` = human user, `act` = `{ grant_id, client_id }` per RFC 8693), evaluated **live** via `PolicyGate` on every request. Effective rights are strictly bounded by `user_permissions ∩ grant_scopes ∩ org_policy`.
@@ -33,9 +33,9 @@ With the Go-free rewrite (`ARCH-031`), `setjoind` modular monolith (`ARCH-037`),
    - Org policy sets maximum grantable scope ceilings (e.g., disabling `*:act` org-wide); new grants default to **`read`-only**.
    - **Hard exclusions in v1:** Drive spaces with `classification IN ('secure', 'gxp')`, Spam/Quarantined mail, and Drive-side access to `Chat-bound space`s ([DES-009](DES-009-chat-bound-drive-space-governance.md)). Delegated/shared mailboxes (`mailbox_delegates`) are **off by default** (opt-in per `AgentGrant`). `Federated DM` / `Federated room` reads carry explicit `[EXTERNAL FEDERATED]` provenance framing (posting remains confirmation-gated); `CONFIDENTIAL` calendar events follow existing owner/viewer ACLs.
 
-4. **Coarse Metadata-First Tool Set (~18–19 tools) & Untrusted-Input Containment:**
+4. **Coarse Metadata-First Tool Set (~21–22 tools) & Untrusted-Input Containment:**
    - Avoid CRUD sprawl and upfront prompt bloat by exposing a coarse, task-oriented tool set backed by the shared `agent` domain service:
-     - **Mail:** search, get thread, upsert draft, organize (tags/archive/snooze), send, trash.
+     - **Mail & Rules:** search, get thread, upsert draft, organize (tags/archive/snooze), send, trash, `rules_list`, `rules_preview` (read-only 90-day Inbox Replay + `HURT` collision report under `mail:read`), and `rules_propose` (`mail:act` staging a `PendingAgentAction` with the replay + `HURT` diff).
      - **Calendar:** list, get, freebusy, propose/mutate.
      - **Drive:** search, read text, write draft, share, delete.
      - **Chat:** list channels, read messages, post message.
@@ -53,9 +53,14 @@ With the Go-free rewrite (`ARCH-031`), `setjoind` modular monolith (`ARCH-037`),
    - **Layer 2 (Domain Audit Attribution):** Mutating transactions propagate `SET LOCAL app.current_agent_grant_id` via `ScopedTx` so `mailbox_audit_log.details`, `drive_audit_log.after_state`, and `chat_audit_log.after_state` record acting `agent_grant_id` in the same transaction while preserving tamper-evident audit chain checksums.
    - **`agent_grants`** and **`agent_pending_actions`** are `user_scoped` (`FORCE RLS` on `app.current_user_id`). A `ScheduleRunner` sweep expires stale pending actions and purges expired rows after 30 days (audit records retained).
 
-7. **Double Opt-In & UI Surfaces:**
-   - Gate the entire feature behind a default-OFF `feature.agent_access` toggle in `feature_toggles` plus explicit per-user `AgentGrant` creation.
-   - When enabled, Webmail and Admin Portal expose: `/agent/confirm/:actionId` (immutable preview + countdown + Approve/Reject), Webmail Settings → Connected Agents (step-up grant creation/revocation, open pending actions with live `SyncCoordinator` badge, personal audit log), and Admin Portal → Agent Access (toggle, max-scope ceiling, allowed OAuth client IDs / CIMD policy, TTL caps, emergency grant revocation, org audit viewer/export).
+7. **Admin Protocol Switch, Grant Right-Sizing & UI Surfaces (`ARCH-041`):**
+   - Govern `/mcp` and `/api/v1/agent/*` via a **default-ON** `agent_access` Admin Protocol Switch (administrators in regulated/air-gapped deployments may disable it org-wide as a kill-switch), paired with mandatory per-user MFA step-up `AgentGrant` creation so no agent acts without explicit user delegation.
+   - Webmail and Admin Portal expose: `/agent/confirm/:actionId` (immutable preview + replay/`HURT` summary + countdown + Approve/Reject), Webmail Settings → Connected Agents (step-up grant creation/revocation, 1-click least-privilege scope narrowing from `agent_audit_log` unused-scope and rejection history, open pending actions with live `SyncCoordinator` badge, personal audit log), and Admin Portal → Agent Access (protocol switch, max-scope ceiling, allowed OAuth client IDs / CIMD policy, TTL caps, unused/high-regret grant advisor, emergency revocation, org audit viewer/export).
+
+8. **Runtime Skill Immutability, Zero Agent Memory & Two-Tier Replay Verification:**
+   - `ProtocolSurface::Agent` is permanently **zero-free-form-memory**: Setjoin stores no agent-writable memory scratchpads, preferences, or unconfirmed standing instructions server-side; agents may propose deterministic Mail Rules only via `rules_propose` (`PendingAgentAction` approved by a human on `ProtocolSurface::Http`), after which PL/pgSQL `apply_rules()` executes deterministically with zero LLM involvement.
+   - Slice S3's bundled `SKILL.md` is frozen at runtime, explicitly instructs client harnesses never to distill `untrusted_content: true` envelopes or `[EXTERNAL FEDERATED]` reads into persistent client memory or skills, and enforces its `≤200` / `<500` line caps, 1-level `references/` layout, mandatory safety clauses, and `skill export` byte-equality inside `cargo test -p setjoin-agent`.
+   - Verification splits cleanly across `AI_ASSISTED_TESTING.md` gate classes: **merge-blocking CI** runs deterministic, zero-LLM Rust replay fixtures over `mcp::handle_jsonrpc` and `framing.rs` (bound as `enforced` in `feature-test-contracts.json` and pinned in `required-test-evidence.json`), while **release-blocking qualification** (`docs/verification/`) requires a ≥2-model-family directional-regret receipt with a 0%-tolerance hard `HURT` block on any prompt-injection tool trigger, `untrusted_content: true` persistence attempt, or `-32042`/`BZ330` retry loop (plus non-regression on benign domain flows and an A/B check of `with SKILL.md` vs. bare MCP `tools/list` / `--help` so the skill bundle is pruned or dropped if it does not measurably improve accuracy or cut turns/tokens) before admitting `feature.agent_access` for rollout or shipping material rewrites to `SKILL.md`.
 
 ## Considered options
 
@@ -64,11 +69,12 @@ With the Go-free rewrite (`ARCH-031`), `setjoind` modular monolith (`ARCH-037`),
 - **Open Dynamic Client Registration (DCR):** Rejected. Deprecated in modern MCP security guidance due to Confused Deputy attacks against consent flows.
 - **Cross-user service accounts or silent user impersonation:** Rejected. Breaks R1–R4 tenant isolation and hides agent vs. human attribution in compliance/eDiscovery audits.
 - **Exposing Org Admin or 50+ granular CRUD tools in v1:** Rejected. Expands blast radius unnecessarily and degrades agent reasoning via context-window bloat.
+- **Server-stored agent memory scratchpads or self-updating runtime skills:** Rejected. Inbound mail, `.ics` invites, shared Drive files, and federated chat are untrusted external inputs; persisting agent-distilled instructions or memory turns indirect prompt injection into durable cross-session memory pollution.
 
 ## Consequences
 
 - Agents never hold raw passwords or cookies, never bypass PL/pgSQL reducers or `FORCE RLS`, and cannot autonomously trigger outbound egress or destructive mutations without out-of-band human confirmation.
-- Implementation proceeds in three incremental slices under `#148`, all remaining dark behind `feature.agent_access` (default OFF) until rollout approval:
+- Implementation proceeds in three incremental slices under `#148`, governed by the default-ON `agent_access` Admin Protocol Switch (`ARCH-041`) once `#148` slices complete:
   - **S1:** SQL schema + RLS + `AgentGrant` + `PolicyGate` (`ProtocolSurface::Agent`) + read-only `/mcp` & `/api/v1/agent/*`.
   - **S2:** `PendingAgentAction` + `/agent/confirm/:actionId` + Connected Agents UI + `write_local` / `act` tools + dual-layer audit + `ScheduleRunner` expiry.
   - **S3:** Cross-platform `setjoin-agent` CLI + `SKILL.md` in `clients/rust/` + Admin Portal → Agent Access.

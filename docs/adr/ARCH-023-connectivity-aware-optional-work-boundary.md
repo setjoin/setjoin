@@ -1,7 +1,6 @@
 # ADR: ARCH-023 — Connectivity-aware optional work boundary
 
-**Status:** Accepted for E0 contract implementation; execution remains absent and
-all future behavior defaults OFF
+**Status:** Superseded by [ARCH-032](ARCH-032-unified-monotonic-delta-sync-and-client-coordinator.md) and [ARCH-042](ARCH-042-pre-ga-scope-packaging-and-runtime-simplification.md) (`SyncCoordinator` is the sole always-on client sync scheduler; `off`/`observe`/`execute` rollout modes, `8/4/1` deficit-quanta scheduling, `rollout`/`saturation` harnesses, and `connectivity-*.json` ledgers are retired; plain `background_sync_allowed` and `attachment_prefetch_max` MDM policy fields remain)
 
 **Date:** 2026-08-11
 

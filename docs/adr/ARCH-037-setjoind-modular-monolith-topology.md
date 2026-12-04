@@ -1,6 +1,6 @@
 # ADR: ARCH-037 — Post-Go modular monolith topology (`setjoind` subsystems, `AuthAuthority` seam, and separate `asrbotd`)
 
-- **Status:** Accepted & Implemented (post-Go target architecture; landed in Wave 1, PR `#613`; compatibility shims remain until Release N+1)
+- **Status:** Accepted & Implemented (post-Go target architecture; landed in Wave 1, PR `#613`; under [ARCH-041](ARCH-041-pre-ga-zero-legacy-and-admin-surface-switches.md) and [ARCH-042](ARCH-042-pre-ga-scope-packaging-and-runtime-simplification.md), `setjoin-updater`, `release`, and Release-N `setjoin-server`/`setjoin-auth` shims are retired pre-GA, leaving `setjoind`, `mailctl`, and optional `asrbotd`)
 - **Date:** 2026-11-22
 - **Authority:** Wayfinder map [setjoin/setjoin#520](https://github.com/setjoin/setjoin/issues/520), resolved in [setjoin/setjoin#525](https://github.com/setjoin/setjoin/issues/525)
 - **Numbering note:** Originally drafted as `ARCH-030` in `#525`; renumbered to `ARCH-037` because `ARCH-030` is reserved for `#317` ([server/tests/conformance/jmap/README.md](../../server/tests/conformance/jmap/README.md)).
@@ -13,7 +13,7 @@ During the Go-free rewrite, `server/` (then `server-rust/`) split runtime servin
 
 1. **Unify `gateway` and `auth` into one thin composition-root binary (`bins/setjoind`).**
    - `bins/setjoind` owns zero domain business logic; it wires `crates/domains/*` and `crates/protocols/*` behind narrow interfaces in `crates/contracts`.
-   - **`asrbotd`** remains a separate credential-free peripheral binary (`setjoin-asr-bot.service`), keeping `webrtc` and `unsafe-libopus` out of the process that holds Postgres and JWT signing credentials. **`updater`** (`ARCH-019`), **`mailctl`**, and **`release`** also remain separate binaries.
+   - **`asrbotd`** remains a separate credential-free peripheral binary (`setjoin-asr-bot.service`), keeping `webrtc` and `unsafe-libopus` out of the process that holds Postgres and JWT signing credentials. **`mailctl`** remains a separate operator/schema/backup CLI binary (`setjoin-updater`, `release`, and standalone `setjoin-server`/`setjoin-auth` shims are retired pre-GA under [ARCH-041](ARCH-041-pre-ga-zero-legacy-and-admin-surface-switches.md) and [ARCH-042](ARCH-042-pre-ga-scope-packaging-and-runtime-simplification.md)).
 2. **Expose four coarse runtime `subsystems` (`--subsystems=...`, default `all`).**
    - Canonical domain term: **Subsystem** (never "role", avoiding collision with RBAC roles; see `CONTEXT.md`).
    - Values: `http`, `auth`, `protocols` (SMTP, IMAP, LDAP, Federation), and `workers` (cron, outbox, drains). Systemd socket activation remains the mechanism for binding privileged ports unprivileged.
@@ -27,9 +27,8 @@ During the Go-free rewrite, `server/` (then `server-rust/`) split runtime servin
 5. **Enforce domain isolation inside the monolith without splitting Postgres schemas.**
    - Keep one Postgres schema and one app pool to preserve cross-domain atomic transactions and avoid multiplying PgBouncer pools.
    - Retain `scripts/guards/check-rust-family-isolation.py` (zero direct Cargo dependencies between domain crates) and add a deterministic **static table-ownership CI guard** so each table declares one owning domain and cross-domain SQL fails CI unless backed by an explicit read contract.
-6. **Two-release expand–contract upgrade path via `setjoin-updater`.**
-   - Release N ships `setjoind` with compatibility shims/symlinks (`setjoin-gateway` / `setjoin-server` → `setjoind --subsystems=http,protocols,workers`; `setjoin-auth` → `setjoind --subsystems=auth`) so existing units and rollback stay intact.
-   - Release N+1 migrates single-box installs onto a single `setjoind.service` (`--subsystems=all`) and retires the split `authserver.service` unit.
+6. **Direct pre-GA cutover to `setjoind.service` + `setjoind.socket` ([ARCH-041](ARCH-041-pre-ga-zero-legacy-and-admin-surface-switches.md), [ARCH-042](ARCH-042-pre-ga-scope-packaging-and-runtime-simplification.md)).**
+   - Because zero production deployments exist pre-GA, Setjoin jumps directly to `setjoind.service` (`--subsystems=all`) with `systemd` socket activation (`setjoind.socket`) for zero-`Connection-refused` package/OCI restarts and retires the standalone `setjoin-server`/`setjoin-auth` compatibility shims and `authserver.service` split pre-GA.
 
 ## Considered options
 
