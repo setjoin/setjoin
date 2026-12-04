@@ -365,7 +365,29 @@ async fn serve_mock_conn(
             }
             serve_smtp_over_tls(tls, conn_idx, &behavior, &obs).await;
             return;
-        } else if cmd.starts_with("MAIL FROM:") || cmd.starts_with("RCPT TO:") || cmd == "DATA" {
+        } else if cmd == "DATA" {
+            if io.write_all(b"354 send body\r\n").await.is_err() {
+                return;
+            }
+            let mut body = Vec::new();
+            loop {
+                let mut part = Vec::new();
+                if !matches!(io.read_until(b'\n', &mut part).await, Ok(n) if n > 0) {
+                    return;
+                }
+                body.extend_from_slice(&part);
+                if part == b".\r\n" {
+                    break;
+                }
+            }
+            obs.lock()
+                .unwrap()
+                .delivered_bodies
+                .push(String::from_utf8_lossy(&body).into_owned());
+            if io.write_all(b"250 2.0.0 queued\r\n").await.is_err() {
+                return;
+            }
+        } else if cmd.starts_with("MAIL FROM:") || cmd.starts_with("RCPT TO:") {
             let _ = io.write_all(b"250 ok\r\n").await;
         } else if cmd == "QUIT" {
             let _ = io.write_all(b"221 bye\r\n").await;
