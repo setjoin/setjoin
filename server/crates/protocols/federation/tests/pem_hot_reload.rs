@@ -230,3 +230,167 @@ async fn federation_active_peer_stream_survives_and_new_inbound_outbound_mtls_ro
         "outbound federation mTLS must present rotated client leaf"
     );
 }
+
+#[tokio::test]
+async fn federation_mtls_negotiates_x25519mlkem768_enforces_tls13_and_disables_resumption() {
+    use tokio_rustls::rustls::{
+        self,
+        crypto::aws_lc_rs,
+        HandshakeKind, NamedGroup, ProtocolVersion,
+    };
+
+    let dir = TempDir::new("pqc-kx");
+    let (ca_alpha, ca_alpha_params, ca_alpha_key) = gen_ca("Alpha PQC CA");
+    let (ca_beta, ca_beta_params, ca_beta_key) = gen_ca("Beta PQC CA");
+    let alpha_anchor = Anchor::from_pem(&ca_alpha.pem()).unwrap();
+    let beta_anchor = Anchor::from_pem(&ca_beta.pem()).unwrap();
+
+    let (alpha_c, alpha_k, _) =
+        gen_leaf(&ca_alpha_params, &ca_alpha_key, "alpha.test", "alpha-pqc");
+    let (beta_c, beta_k, _) = gen_leaf(&ca_beta_params, &ca_beta_key, "beta.test", "beta-pqc");
+
+    let alpha_cert = dir.0.join("alpha.crt");
+    let alpha_key = dir.0.join("alpha.key");
+    let beta_cert = dir.0.join("beta.crt");
+    let beta_key = dir.0.join("beta.key");
+    std::fs::write(&alpha_cert, &alpha_c).unwrap();
+    std::fs::write(&alpha_key, &alpha_k).unwrap();
+    std::fs::write(&beta_cert, &beta_c).unwrap();
+    std::fs::write(&beta_key, &beta_k).unwrap();
+
+    let alpha_id = Identity::load(alpha_cert.to_str().unwrap(), alpha_key.to_str().unwrap()).unwrap();
+    let beta_id = Identity::load(beta_cert.to_str().unwrap(), beta_key.to_str().unwrap()).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_cfg = beta_id.server_config().unwrap();
+    let client_cfg = alpha_id.client_config(beta_anchor.clone(), "beta.test").unwrap();
+
+    // Two consecutive handshakes: both must negotiate TLS 1.3 + X25519MLKEM768 with Full (no resumption).
+    let srv_cfg = server_cfg.clone();
+    let accept_task = tokio::spawn(async move {
+        for _ in 0..2 {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let _ = tokio_rustls::TlsAcceptor::from(srv_cfg.clone())
+                .accept(tcp)
+                .await
+                .unwrap();
+        }
+    });
+    for _ in 0..2 {
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let tls = tokio_rustls::TlsConnector::from(client_cfg.clone())
+            .connect(
+                rustls_pki_types::ServerName::try_from("beta.test").unwrap(),
+                tcp,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            tls.get_ref().1.protocol_version(),
+            Some(ProtocolVersion::TLSv1_3)
+        );
+        assert_eq!(
+            tls.get_ref()
+                .1
+                .negotiated_key_exchange_group()
+                .map(|g| g.name()),
+            Some(NamedGroup::X25519MLKEM768)
+        );
+        assert_eq!(tls.get_ref().1.handshake_kind(), Some(HandshakeKind::Full));
+    }
+    accept_task.await.unwrap();
+
+    // Classical client falls back to X25519 against PQC Federation server.
+    let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr2 = listener2.local_addr().unwrap();
+    let srv_cfg2 = server_cfg.clone();
+    let accept_classical = tokio::spawn(async move {
+        let (tcp, _) = listener2.accept().await.unwrap();
+        tokio_rustls::TlsAcceptor::from(srv_cfg2).accept(tcp).await
+    });
+    let classical_cfg = rustls::ClientConfig::builder_with_provider(
+        setjoin_tls::federation_provider_with_pqc(false),
+    )
+    .with_protocol_versions(&[&rustls::version::TLS13])
+    .unwrap()
+    .dangerous()
+    .with_custom_certificate_verifier(Arc::new(
+        setjoin_federation::trust::AnchorServerVerifier::new(beta_anchor.clone(), "beta.test"),
+    ))
+    .with_client_cert_resolver(alpha_id.client_cert_resolver());
+    let tcp = tokio::net::TcpStream::connect(addr2).await.unwrap();
+    let tls = tokio_rustls::TlsConnector::from(Arc::new(classical_cfg))
+        .connect(
+            rustls_pki_types::ServerName::try_from("beta.test").unwrap(),
+            tcp,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        tls.get_ref()
+            .1
+            .negotiated_key_exchange_group()
+            .map(|g| g.name()),
+        Some(NamedGroup::X25519)
+    );
+    let _ = accept_classical.await.unwrap().unwrap();
+
+    // P-384-only client is refused by Federation server.
+    let listener3 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr3 = listener3.local_addr().unwrap();
+    let srv_cfg3 = server_cfg.clone();
+    let accept_p384 = tokio::spawn(async move {
+        let (tcp, _) = listener3.accept().await.unwrap();
+        tokio_rustls::TlsAcceptor::from(srv_cfg3).accept(tcp).await
+    });
+    let mut p384_provider = aws_lc_rs::default_provider();
+    p384_provider.kx_groups = vec![aws_lc_rs::kx_group::SECP384R1];
+    let p384_cfg = rustls::ClientConfig::builder_with_provider(Arc::new(p384_provider))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(
+            setjoin_federation::trust::AnchorServerVerifier::new(beta_anchor.clone(), "beta.test"),
+        ))
+        .with_client_cert_resolver(alpha_id.client_cert_resolver());
+    let tcp = tokio::net::TcpStream::connect(addr3).await.unwrap();
+    let p384_res = tokio_rustls::TlsConnector::from(Arc::new(p384_cfg))
+        .connect(
+            rustls_pki_types::ServerName::try_from("beta.test").unwrap(),
+            tcp,
+        )
+        .await;
+    assert!(p384_res.is_err(), "Federation must refuse P-384");
+    assert!(accept_p384.await.unwrap().is_err());
+
+    // TLS 1.2 client is refused by Federation server.
+    let listener4 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr4 = listener4.local_addr().unwrap();
+    let accept_tls12 = tokio::spawn(async move {
+        let (tcp, _) = listener4.accept().await.unwrap();
+        tokio_rustls::TlsAcceptor::from(server_cfg).accept(tcp).await
+    });
+    let tls12_cfg =
+        rustls::ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+            .with_protocol_versions(&[&rustls::version::TLS12])
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(
+                setjoin_federation::trust::AnchorServerVerifier::new(
+                    beta_anchor,
+                    "beta.test",
+                ),
+            ))
+            .with_client_cert_resolver(alpha_id.client_cert_resolver());
+    let tcp = tokio::net::TcpStream::connect(addr4).await.unwrap();
+    let tls12_res = tokio_rustls::TlsConnector::from(Arc::new(tls12_cfg))
+        .connect(
+            rustls_pki_types::ServerName::try_from("beta.test").unwrap(),
+            tcp,
+        )
+        .await;
+    assert!(tls12_res.is_err(), "Federation must refuse TLS 1.2");
+    assert!(accept_tls12.await.unwrap().is_err());
+    let _ = alpha_anchor;
+}
