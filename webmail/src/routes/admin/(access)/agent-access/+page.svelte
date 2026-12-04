@@ -345,10 +345,10 @@
 			{
 				clientId: [
 					required(),
-					maxLength(255),
+					maxLength(512),
 					...(cleanId.includes('://') ? [isURL()] : []),
 				],
-				clientName: [required(), maxLength(255)],
+				clientName: [required(), maxLength(128)],
 				redirectUris: [required(), maxLength(4096)],
 				reason: [maxLength(512)],
 			},
@@ -1012,14 +1012,14 @@
 		<Input
 			required
 			mono
-			maxlength={255}
+			maxlength={512}
 			label={t('admin.agent_access.clients.client_id')}
 			bind:value={clientFormId}
 			error={clientFormFieldErrors.clientId}
 		/>
 		<Input
 			required
-			maxlength={255}
+			maxlength={128}
 			label={t('admin.agent_access.clients.client_name')}
 			bind:value={clientFormName}
 			error={clientFormFieldErrors.clientName}

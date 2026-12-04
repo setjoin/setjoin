@@ -539,12 +539,28 @@ async fn agent_admin_governance_and_audit_export_end_to_end() {
     )
     .await;
 
+    let reauth_oauth = client
+        .post(format!("{base}/auth/mfa/reauth"))
+        .header("authorization", format!("Bearer {org_admin_jwt}"))
+        .header("content-type", "application/json")
+        .header("sec-fetch-site", "same-origin")
+        .body(json!({ "password": password, "operation": "agent.grant.create" }).to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reauth_oauth.status(), 200);
+    let stepup_oauth = reauth_oauth.json::<Value>().await.unwrap()["reauth_token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
     let pkce_verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
     let pkce_challenge = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
     let resource = format!("{base}/mcp");
     let authz_v: Value = client
         .post(format!("{base}/api/v1/agent/oauth/authorize"))
         .header("authorization", format!("Bearer {org_admin_jwt}"))
+        .header("x-reauth-token", stepup_oauth)
         .header("content-type", "application/json")
         .header("sec-fetch-site", "same-origin")
         .body(
@@ -778,6 +794,40 @@ async fn agent_admin_governance_and_audit_export_end_to_end() {
         .await
         .unwrap();
     assert_eq!(dom_revoke_b.status(), 403);
+
+    // Permission-reach intersection check: a domain-scoped admin carrying an unrelated
+    // global role (`users.create` org-wide + `users.suspend` scoped to Domain A ONLY)
+    // MUST NOT escalate `users.suspend` reach to Domain B!
+    let mix_admin_email = "mixadmin727@doma727.test";
+    let mix_admin_id = common::seed_test_user(&owner_dsn, mix_admin_email, password).await;
+    let mix_global_role_id: i64 = owner
+        .query_one(
+            "INSERT INTO admin_role_groups (name, description, permissions, domain_scope)
+             VALUES ('Agent 727 Mix Global Create', 'org-wide users.create only', ARRAY['users.create'], NULL)
+             ON CONFLICT (name) DO UPDATE SET permissions = EXCLUDED.permissions, domain_scope = NULL
+             RETURNING id",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    make_user_admin(&owner, mix_admin_id, dom_a_role_id, None, org_admin_id).await;
+    make_user_admin(&owner, mix_admin_id, mix_global_role_id, None, org_admin_id).await;
+    let mix_admin_jwt = login_bearer(&client, &base, mix_admin_email, password).await;
+    let mix_revoke_b = client
+        .post(format!("{base}/api/admin/agent/grants/{grant_b_id}/revoke"))
+        .header("authorization", format!("Bearer {mix_admin_jwt}"))
+        .header("content-type", "application/json")
+        .header("sec-fetch-site", "same-origin")
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        mix_revoke_b.status(),
+        403,
+        "unrelated global permission must not escalate domain-scoped users.suspend into Domain B"
+    );
 
     // 7. OU-scoped auditor reach check on /api/admin/agent/audit & /audit/export + core audit-before-read
     let ou_audit_resp = client

@@ -30,6 +30,28 @@ fn decode_jwt_part(part: &str) -> Value {
     serde_json::from_slice(&bytes).expect("parse JWT JSON")
 }
 
+async fn mint_oauth_stepup(
+    client: &reqwest::Client,
+    base: &str,
+    human_jwt: &str,
+    password: &str,
+) -> String {
+    let reauth = client
+        .post(format!("{base}/auth/mfa/reauth"))
+        .header("authorization", format!("Bearer {human_jwt}"))
+        .header("content-type", "application/json")
+        .header("sec-fetch-site", "same-origin")
+        .body(json!({ "password": password, "operation": "agent.grant.create" }).to_string())
+        .send()
+        .await
+        .expect("mfa reauth");
+    assert_eq!(reauth.status(), 200);
+    reauth.json::<Value>().await.unwrap()["reauth_token"]
+        .as_str()
+        .expect("reauth_token")
+        .to_owned()
+}
+
 #[tokio::test]
 async fn agent_oauth21_end_to_end() {
     let _agent_guard = common::AGENT_E2E_LOCK.lock().await;
@@ -170,6 +192,10 @@ async fn agent_oauth21_end_to_end() {
     assert_eq!(as_meta.status(), 200);
     let as_json: Value = as_meta.json().await.unwrap();
     assert_eq!(as_json["issuer"], format!("{base}/api/v1/agent/oauth"));
+    assert_eq!(
+        as_json["authorization_endpoint"],
+        format!("{base}/agent/oauth/authorize")
+    );
     assert_eq!(as_json["code_challenge_methods_supported"], json!(["S256"]));
     assert_eq!(
         as_json["client_id_metadata_document_supported"],
@@ -335,10 +361,35 @@ async fn agent_oauth21_end_to_end() {
         .unwrap();
     assert_eq!(token_exchange.status(), 400);
 
+    // Valid OAuth /authorize POST WITHOUT X-Reauth-Token MUST return 403 reauth_required!
+    let no_stepup = client
+        .post(format!("{base}/api/v1/agent/oauth/authorize"))
+        .header("authorization", format!("Bearer {human_jwt}"))
+        .header("content-type", "application/json")
+        .body(
+            json!({
+                "client_id": "test-mcp-cli",
+                "redirect_uri": "http://127.0.0.1:4199/callback",
+                "response_type": "code",
+                "resource": resource,
+                "code_challenge": PKCE_CHALLENGE,
+                "code_challenge_method": "S256",
+            })
+            .to_string(),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(no_stepup.status(), 403);
+    let no_stepup_json: Value = no_stepup.json().await.unwrap();
+    assert_eq!(no_stepup_json["type"], "reauth_required");
+
     // 5. Form-POST /authorize issues 302 redirect; wrong PKCE verifier burns the code
+    let stepup_1 = mint_oauth_stepup(&client, &base, &human_jwt, password).await;
     let form_authz = client
         .post(format!("{base}/api/v1/agent/oauth/authorize"))
         .header("authorization", format!("Bearer {human_jwt}"))
+        .header("x-reauth-token", stepup_1)
         .header("origin", &base)
         .form(&[
             ("client_id", "test-mcp-cli"),
@@ -402,10 +453,10 @@ async fn agent_oauth21_end_to_end() {
         .unwrap();
     assert_eq!(replay_burned.status(), 400);
 
-    // 6. Full happy flow: GET preview -> POST /authorize JSON -> POST /token -> ES256 JWT + act + MCP + isolation
+    // 6. Full happy flow: GET preview (including ephemeral loopback port) -> POST /authorize JSON (with step-up) -> POST /token -> ES256 JWT + act + MCP + isolation
     let preview = client
         .get(format!(
-            "{base}/api/v1/agent/oauth/authorize?client_id=test-mcp-cli&redirect_uri=http://127.0.0.1:4199/callback&response_type=code&resource={resource}&code_challenge={PKCE_CHALLENGE}&code_challenge_method=S256&scope=mail:read+drive:read&state=st-ok"
+            "{base}/api/v1/agent/oauth/authorize?client_id=test-mcp-cli&redirect_uri=http://127.0.0.1:4299/callback&response_type=code&resource={resource}&code_challenge={PKCE_CHALLENGE}&code_challenge_method=S256&scope=mail:read+drive:read&state=st-ok"
         ))
         .header("authorization", format!("Bearer {human_jwt}"))
         .send()
@@ -413,14 +464,16 @@ async fn agent_oauth21_end_to_end() {
         .unwrap();
     assert_eq!(preview.status(), 200);
 
+    let stepup_2 = mint_oauth_stepup(&client, &base, &human_jwt, password).await;
     let authz_json: Value = client
         .post(format!("{base}/api/v1/agent/oauth/authorize"))
         .header("authorization", format!("Bearer {human_jwt}"))
+        .header("x-reauth-token", stepup_2)
         .header("content-type", "application/json")
         .body(
             json!({
                 "client_id": "test-mcp-cli",
-                "redirect_uri": "http://127.0.0.1:4199/callback",
+                "redirect_uri": "http://127.0.0.1:4299/callback",
                 "response_type": "code",
                 "resource": resource,
                 "code_challenge": PKCE_CHALLENGE,
@@ -443,7 +496,7 @@ async fn agent_oauth21_end_to_end() {
         .form(&[
             ("grant_type", "authorization_code"),
             ("code", code.as_str()),
-            ("redirect_uri", "http://127.0.0.1:4199/callback"),
+            ("redirect_uri", "http://127.0.0.1:4299/callback"),
             ("client_id", "test-mcp-cli"),
             ("resource", resource.as_str()),
             ("code_verifier", PKCE_VERIFIER),
@@ -569,9 +622,11 @@ async fn agent_oauth21_end_to_end() {
 
     // 7b. Revoking a live OAuth grant via DELETE /api/v1/agent/grants/{grantId} immediately
     //     invalidates both its ES256 access JWT and its active refresh token.
+    let stepup_3 = mint_oauth_stepup(&client, &base, &human_jwt, password).await;
     let authz_3: Value = client
         .post(format!("{base}/api/v1/agent/oauth/authorize"))
         .header("authorization", format!("Bearer {human_jwt}"))
+        .header("x-reauth-token", stepup_3)
         .header("content-type", "application/json")
         .body(
             json!({
@@ -643,6 +698,87 @@ async fn agent_oauth21_end_to_end() {
         .await
         .unwrap();
     assert_eq!(after_del_refresh.status(), 400);
+
+    // 7c. Replaying an already-exchanged authorization code MUST revoke the grant and refresh tokens it minted.
+    let stepup_4 = mint_oauth_stepup(&client, &base, &human_jwt, password).await;
+    let authz_4: Value = client
+        .post(format!("{base}/api/v1/agent/oauth/authorize"))
+        .header("authorization", format!("Bearer {human_jwt}"))
+        .header("x-reauth-token", stepup_4)
+        .header("content-type", "application/json")
+        .body(
+            json!({
+                "client_id": "test-mcp-cli",
+                "redirect_uri": "http://127.0.0.1:4199/callback",
+                "response_type": "code",
+                "resource": resource,
+                "code_challenge": PKCE_CHALLENGE,
+                "code_challenge_method": "S256",
+            })
+            .to_string(),
+        )
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let code_4 = authz_4["code"].as_str().unwrap().to_owned();
+    let tok_4: Value = client
+        .post(format!("{base}/api/v1/agent/oauth/token"))
+        .form(&[
+            ("grant_type", "authorization_code"),
+            ("code", code_4.as_str()),
+            ("redirect_uri", "http://127.0.0.1:4199/callback"),
+            ("client_id", "test-mcp-cli"),
+            ("resource", resource.as_str()),
+            ("code_verifier", PKCE_VERIFIER),
+        ])
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let jwt_4 = tok_4["access_token"].as_str().unwrap().to_owned();
+    let refresh_4 = tok_4["refresh_token"].as_str().unwrap().to_owned();
+
+    let code_4_replay = client
+        .post(format!("{base}/api/v1/agent/oauth/token"))
+        .form(&[
+            ("grant_type", "authorization_code"),
+            ("code", code_4.as_str()),
+            ("redirect_uri", "http://127.0.0.1:4199/callback"),
+            ("client_id", "test-mcp-cli"),
+            ("resource", resource.as_str()),
+            ("code_verifier", PKCE_VERIFIER),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(code_4_replay.status(), 400);
+
+    let after_replay_mcp = client
+        .post(format!("{base}/mcp"))
+        .header("authorization", format!("Bearer {jwt_4}"))
+        .header("content-type", "application/json")
+        .body(r#"{"jsonrpc":"2.0","id":4,"method":"ping"}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(after_replay_mcp.status(), 401);
+
+    let after_replay_refresh = client
+        .post(format!("{base}/api/v1/agent/oauth/token"))
+        .form(&[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", refresh_4.as_str()),
+            ("client_id", "test-mcp-cli"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(after_replay_refresh.status(), 400);
 
     // 8. CIMD SSRF literal / loopback blocking even when cimd_enabled = TRUE
     owner

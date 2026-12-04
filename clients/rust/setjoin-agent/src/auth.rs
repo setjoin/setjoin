@@ -477,19 +477,38 @@ fn wait_for_oauth_callback(server: &Server, expected_state: &str) -> Result<Stri
     ))
 }
 
-fn open_browser(url: &str) -> std::io::Result<()> {
+fn validate_browser_url(raw: &str) -> Result<String, CliError> {
+    if raw.chars().any(|c| c.is_control()) {
+        return Err(CliError::Auth(
+            "authorization URL contains control characters".into(),
+        ));
+    }
+    let parsed = url::Url::parse(raw)
+        .map_err(|e| CliError::Auth(format!("invalid authorization URL: {e}")))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(CliError::Auth(
+            "refusing to open non-http(s) authorization URL".into(),
+        ));
+    }
+    Ok(parsed.to_string())
+}
+
+fn open_browser(url: &str) -> Result<(), CliError> {
+    let validated = validate_browser_url(url)?;
     #[cfg(target_os = "macos")]
     {
-        std::process::Command::new("open").arg(url).spawn()?;
+        std::process::Command::new("open").arg(&validated).spawn()?;
     }
     #[cfg(target_os = "linux")]
     {
-        std::process::Command::new("xdg-open").arg(url).spawn()?;
+        std::process::Command::new("xdg-open")
+            .arg(&validated)
+            .spawn()?;
     }
     #[cfg(target_os = "windows")]
     {
-        std::process::Command::new("cmd")
-            .args(["/C", "start", "", url])
+        std::process::Command::new("rundll32.exe")
+            .args(["url.dll,FileProtocolHandler", &validated])
             .spawn()?;
     }
     Ok(())
@@ -505,4 +524,22 @@ fn extract_scopes(me: &Value) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_browser_url;
+
+    #[test]
+    fn validate_browser_url_preserves_oauth_query_ampersands_and_blocks_unsafe_schemes() {
+        let ok_url = "https://mail.example/agent/oauth/authorize?client_id=cli&redirect_uri=http%3A%2F%2F127.0.0.1%3A4100%2Fcallback&state=abc&code_challenge=xyz";
+        let validated = validate_browser_url(ok_url).expect("valid https url");
+        assert!(validated.contains("&redirect_uri="));
+        assert!(validated.contains("&state=abc"));
+
+        assert!(validate_browser_url("file:///C:/Windows/System32/calc.exe").is_err());
+        assert!(validate_browser_url("javascript:alert(1)").is_err());
+        assert!(validate_browser_url("ms-msdt:/id").is_err());
+        assert!(validate_browser_url("https://mail.example/a\r\n&calc").is_err());
+    }
 }

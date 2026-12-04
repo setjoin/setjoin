@@ -4,7 +4,7 @@
 -- failure persistence, mail.external_send awaiting_org_approval, grant-revoke & toggle-OFF
 -- cascade cancel, expire & 30d purge retaining agent_audit_log, and dual-layer audit.
 BEGIN;
-SELECT plan(29);
+SELECT plan(30);
 
 -- 1. FORCE RLS posture on agent_pending_actions
 SELECT is(
@@ -342,17 +342,7 @@ BEGIN
     jsonb_build_object('to', jsonb_build_array(jsonb_build_object('email', v_email_b)), 'subject', 'Draft V1', 'bodyText', 'Clean body')
   );
   v_draft_id := (v_draft_res->>'draftId')::bigint;
-  v_snap_hash := encode(sha256(convert_to(
-    public.audit_canon(jsonb_build_object(
-      'fromAddr', v_email_a,
-      'to', (SELECT to_addrs FROM public.messages WHERE id = v_draft_id AND mailbox_id = v_mb_a),
-      'cc', (SELECT cc_addrs FROM public.messages WHERE id = v_draft_id AND mailbox_id = v_mb_a),
-      'bcc', (SELECT bcc_addrs FROM public.messages WHERE id = v_draft_id AND mailbox_id = v_mb_a),
-      'subject', 'Draft V1',
-      'bodyText', 'Clean body'
-    )),
-    'UTF8'
-  )), 'hex');
+  v_snap_hash := public.agent_pending_action_draft_snapshot(v_uid_a, v_mb_a, v_draft_id)->>'draftSnapshotSha256';
 
   v_draft_staged := public.agent_pending_action_stage(
     v_uid_a, v_gid, 'personal_token', 'mail_send', 'mail:act', v_mb_a,
@@ -386,6 +376,54 @@ BEGIN
     RAISE EXCEPTION 'expected failed draft drift, got %', v_draft_exec;
   END IF;
 
+  -- 5b-att. Draft-attachment drift check: adding an attachment after staging fails claim with draft_modified_after_staging
+  DECLARE
+    v_att_draft_res JSONB;
+    v_att_draft_id BIGINT;
+    v_att_draft_rec TIMESTAMPTZ;
+    v_att_snap_hash TEXT;
+    v_att_staged JSONB;
+    v_att_exec JSONB;
+  BEGIN
+    v_att_draft_res := public.agent_mail_upsert_draft(
+      v_mb_a, v_uid_a, NULL,
+      jsonb_build_object('to', jsonb_build_array(jsonb_build_object('email', v_email_b)), 'subject', 'Draft Att V1', 'bodyText', 'Body unchanged')
+    );
+    v_att_draft_id := (v_att_draft_res->>'draftId')::bigint;
+    v_att_snap_hash := public.agent_pending_action_draft_snapshot(v_uid_a, v_mb_a, v_att_draft_id)->>'draftSnapshotSha256';
+    v_att_staged := public.agent_pending_action_stage(
+      v_uid_a, v_gid, 'personal_token', 'mail_send', 'mail:act', v_mb_a,
+      jsonb_build_object(
+        'mailboxId', v_mb_a,
+        'draftId', v_att_draft_id::text,
+        'draftSnapshotSha256', v_att_snap_hash,
+        'fromAddr', v_email_a,
+        'to', jsonb_build_array(jsonb_build_object('email', v_email_b)),
+        'cc', '[]'::jsonb,
+        'bcc', '[]'::jsonb,
+        'subject', 'Draft Att V1',
+        'bodyText', 'Body unchanged'
+      ),
+      repeat('a', 64),
+      'Send draft with attachment drift check',
+      NULL,
+      '127.0.0.1'::inet
+    );
+    SELECT received_at INTO STRICT v_att_draft_rec
+      FROM public.messages WHERE id = v_att_draft_id AND mailbox_id = v_mb_a;
+    INSERT INTO public.blobs (sha256, minio_ref, size_bytes, content_type)
+      VALUES (repeat('9', 64), 'test/blob-att-drift', 128, 'text/plain')
+      ON CONFLICT (sha256) DO NOTHING;
+    INSERT INTO public.message_attachments (message_id, received_at, blob_sha256, filename, content_type, size_bytes)
+      VALUES (v_att_draft_id, v_att_draft_rec, repeat('9', 64), 'secret.txt', 'text/plain', 128);
+    v_att_exec := public.agent_pending_action_claim_and_execute(
+      v_uid_a, (v_att_staged->>'actionId')::uuid, '127.0.0.1'::inet
+    );
+    IF v_att_exec->>'status' <> 'failed' OR COALESCE(v_att_exec->>'errorDetail', '') NOT LIKE '%draft_modified_after_staging%' THEN
+      RAISE EXCEPTION 'expected failed attachment drift, got %', v_att_exec;
+    END IF;
+  END;
+
   -- 5c. mail_trash moves message to Trash and records dual-layer audit
   SELECT id INTO v_msg_id FROM public.messages WHERE mailbox_id = v_mb_a AND NOT is_deleted ORDER BY id DESC LIMIT 1;
   v_trash_staged := public.agent_pending_action_stage(
@@ -413,6 +451,11 @@ SELECT is(
   (SELECT count(*)::int FROM public.messages m WHERE m.mailbox_id = (SELECT mb_b FROM _pa_fx) AND m.subject = 'Draft V2 TAMPERED'),
   0,
   'tampered draft was NOT delivered after draft_modified_after_staging failure'
+);
+SELECT is(
+  (SELECT count(*)::int FROM public.messages m WHERE m.mailbox_id = (SELECT mb_b FROM _pa_fx) AND m.subject = 'Draft Att V1'),
+  0,
+  'draft with post-staging attachment modification was NOT delivered'
 );
 SELECT ok(
   EXISTS (

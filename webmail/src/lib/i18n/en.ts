@@ -6604,6 +6604,7 @@ const en: Record<string, string> = {
   "agent.confirm.field.bcc": "Bcc",
   "agent.confirm.field.subject": "Subject",
   "agent.confirm.field.body": "Body",
+  "agent.confirm.field.attachments": "Attachments",
   "agent.confirm.field.messages": "Messages",
   "agent.confirm.field.calendar_action": "Calendar action",
   "agent.confirm.field.event_id": "Event ID",
@@ -6654,6 +6655,31 @@ const en: Record<string, string> = {
   "agent.confirm.status.executing": "Executing",
   "agent.confirm.result_title": "Execution Result",
   "agent.confirm.error_title": "Error Details",
+
+  // ── OAuth 2.1 Browser Consent (/agent/oauth/authorize) ──
+  "agent.oauth.title": "Authorize AI Agent Access",
+  "agent.oauth.subtitle":
+    "Review the requested permissions before granting an OAuth 2.1 delegated grant for this client.",
+  "agent.oauth.client_name": "Client",
+  "agent.oauth.client_id": "Client ID",
+  "agent.oauth.resource": "Resource",
+  "agent.oauth.redirect_uri": "Redirect URI",
+  "agent.oauth.pkce_method": "PKCE",
+  "agent.oauth.scopes_label": "Requested scopes",
+  "agent.oauth.delegated_label": "Allow access to delegated mailboxes I can open",
+  "agent.oauth.stepup_hint": "Interactive step-up verification is required before issuing this grant.",
+  "agent.oauth.approve": "Approve & Continue",
+  "agent.oauth.approving": "Authorizing…",
+  "agent.oauth.deny": "Deny",
+  "agent.oauth.denying": "Denying…",
+  "agent.oauth.auth_required": "Please sign in to authorize this AI agent connection.",
+  "agent.oauth.disabled_title": "Agent Access is disabled",
+  "agent.oauth.disabled_body":
+    "OAuth 2.1 agent authorization is unavailable because your administrator has disabled this feature.",
+  "agent.oauth.invalid_title": "Invalid Authorization Request",
+  "agent.oauth.invalid_body": "Missing or invalid OAuth 2.1 authorization parameters.",
+  "agent.oauth.load_error": "Unable to validate OAuth authorization request.",
+  "agent.oauth.approve_error": "Unable to complete OAuth authorization.",
 
   // ── Connected Agents Settings (#726) ──
   "agent.settings.title": "Connected Agents",

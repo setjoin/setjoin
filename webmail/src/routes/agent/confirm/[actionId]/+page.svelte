@@ -125,6 +125,20 @@
 			.filter((m) => m.id.length > 0);
 	}
 
+	function formatMailAttachments(
+		raw: unknown
+	): Array<{ filename: string; contentType: string; sizeBytes: number; blobSha256: string }> {
+		if (!Array.isArray(raw)) return [];
+		return raw
+			.filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+			.map((obj) => ({
+				filename: typeof obj.filename === 'string' && obj.filename ? obj.filename : 'attachment',
+				contentType: typeof obj.contentType === 'string' ? obj.contentType : '',
+				sizeBytes: typeof obj.sizeBytes === 'number' ? obj.sizeBytes : 0,
+				blobSha256: typeof obj.blobSha256 === 'string' ? obj.blobSha256 : '',
+			}));
+	}
+
 	async function loadPreview(id: string) {
 		loading = true;
 		errorState = 'none';
@@ -418,6 +432,23 @@
 							<div class="confirm-body-block">
 								<span class="confirm-body-label">{t('agent.confirm.field.body')}</span>
 								<pre class="confirm-body-pre" data-testid="agent-confirm-mail-body">{String(preview.payload.bodyText)}</pre>
+							</div>
+						{/if}
+						{#if formatMailAttachments(preview.payload.attachments).length > 0}
+							<div class="confirm-body-block" data-testid="agent-confirm-mail-attachments">
+								<span class="confirm-body-label">{t('agent.confirm.field.attachments')}</span>
+								<ul class="confirm-list">
+									{#each formatMailAttachments(preview.payload.attachments) as att (att.blobSha256 || att.filename)}
+										<li>
+											<span>{att.filename}</span>
+											{#if att.contentType}
+												<span class="mono">({att.contentType}, {att.sizeBytes} B)</span>
+											{:else if att.sizeBytes > 0}
+												<span class="mono">({att.sizeBytes} B)</span>
+											{/if}
+										</li>
+									{/each}
+								</ul>
 							</div>
 						{/if}
 					{:else if preview.toolName === 'mail_trash'}

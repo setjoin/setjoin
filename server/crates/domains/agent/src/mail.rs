@@ -1236,6 +1236,9 @@ pub async fn mail_send(
         if let Some(refs) = snap.get("references").filter(|v| !v.is_null()) {
             obj.insert("references".into(), refs.clone());
         }
+        if let Some(atts) = snap.get("attachments").filter(|v| v.is_array()) {
+            obj.insert("attachments".into(), atts.clone());
+        }
         (Value::Object(obj), summary)
     } else {
         let to_val = encode_address_inputs(req.to.as_deref().unwrap_or(&[]), "to")?;

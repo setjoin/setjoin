@@ -32,7 +32,7 @@ Canonical operating contract for orchestrating, delegating, planning, reviewing,
 - **CI-first:** run builds and tests on GitHub-hosted runners (`pr-precheck.yml` `aggregate` on PRs; `server-rust lane` on merge queue; manual `gh workflow run quick-check.yml -R setjoin/setjoin --ref <branch>` without a PR).
 - **Local Rust:** compile and run targeted tests locally when a Linux/WSL2 toolchain + PG17 is provisioned (prefer `-p <crate>` / `--lib`; see [TASK_EXECUTION_AND_CLEANUP.md](../guides/TASK_EXECUTION_AND_CLEANUP.md#windows--wsl2-hosts)); otherwise fall back to `rustfmt` + CI precheck. Format only added/touched files (`bash scripts/ci/fmt-added.sh`); never run workspace-wide `cargo fmt`.
 - **Standalone guards:** PR pre-check omits merge-queue `guards`, so run relevant no-cargo/no-DB guards before opening a PR:
-  - Reducers/callers: `bash scripts/guards/check-audit-coverage.sh`, `bash scripts/guards/check-app-notify.sh`
+  - Reducers/callers: `bash scripts/guards/check-audit-coverage.sh`, `bash scripts/guards/check-app-notify.sh`, `bash scripts/guards/check-reducer-error-codes.sh`
   - New SQL functions: `bash scripts/guards/check-xinchuang-matrix.sh`
   - Oracle/catalog changes: `python3 scripts/guards/check-gofree-oracle-adequacy.py --preflight-only`
   - AGENTS/DOX edits: `bash scripts/guards/check-agent-context-budget.sh`, `bash scripts/guards/check-agent-docs.sh`, `bash scripts/guards/check-dox-deleted-crates.sh`

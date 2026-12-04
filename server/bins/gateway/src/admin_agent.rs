@@ -104,14 +104,9 @@ fn header_reason(req: &Request<Body>) -> Option<String> {
 
 fn query_param(query: Option<&str>, key: &str) -> Option<String> {
     let q = query?;
-    for kv in q.split('&') {
-        if let Some((k, v)) = kv.split_once('=') {
-            if k == key {
-                return Some(percent_decode(v));
-            }
-        }
-    }
-    None
+    url::form_urlencoded::parse(q.as_bytes())
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v.into_owned())
 }
 
 fn query_param_i64(query: Option<&str>, key: &str) -> Option<i64> {
@@ -120,37 +115,6 @@ fn query_param_i64(query: Option<&str>, key: &str) -> Option<i64> {
 
 fn query_param_i32(query: Option<&str>, key: &str) -> Option<i32> {
     query_param(query, key).and_then(|v| v.trim().parse::<i32>().ok())
-}
-
-fn percent_decode(raw: &str) -> String {
-    let bytes = raw.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2])) {
-                out.push((hi << 4) | lo);
-                i += 3;
-                continue;
-            }
-        } else if bytes[i] == b'+' {
-            out.push(b' ');
-            i += 1;
-            continue;
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-fn hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
 }
 
 fn build_audit_filter(query: Option<&str>) -> AuditQueryFilter {
@@ -362,8 +326,12 @@ impl<K: KeySource + 'static> Intercept for AdminAgentRoute<K> {
                 return crate::compliance::problem(403, "Forbidden", &c, &id);
             };
 
-            let granted_perms: Vec<String> =
-                admin_principal.permissions().iter().cloned().collect();
+            let granted_perms: Vec<String> = wanted
+                .iter()
+                .copied()
+                .filter(|p| admin_principal.has_permission(p))
+                .map(str::to_owned)
+                .collect();
             let hdr_reason = header_reason(&r);
             let query = r.uri().query().map(str::to_owned);
 

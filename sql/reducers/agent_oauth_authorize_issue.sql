@@ -13,7 +13,9 @@ CREATE OR REPLACE FUNCTION agent_oauth_authorize_issue(
   p_allow_delegated_mailboxes BOOLEAN,
   p_state TEXT,
   p_ttl_seconds INTEGER,
-  p_ip INET
+  p_ip INET,
+  p_claims JSONB DEFAULT '{}'::JSONB,
+  p_step_up_hash TEXT DEFAULT ''
 ) RETURNS JSONB
 LANGUAGE plpgsql
 VOLATILE
@@ -32,6 +34,7 @@ DECLARE
   v_default_scopes TEXT[] := ARRAY['mail:read', 'calendar:read', 'drive:read', 'chat:read']::TEXT[];
   v_scopes TEXT[];
   v_ttl INTEGER := GREATEST(30, LEAST(COALESCE(p_ttl_seconds, 300), 600));
+  v_gate JSONB;
   v_req public.agent_oauth_auth_requests%ROWTYPE;
 BEGIN
   IF p_user_id IS NULL OR p_user_id <= 0 THEN
@@ -107,6 +110,13 @@ BEGIN
   IF v_scopes IS NULL OR cardinality(v_scopes) = 0 THEN
     RAISE EXCEPTION 'no permitted agent scopes remain'
       USING ERRCODE = 'BZ331', HINT = '{"type":"agent_invalid_arguments","field":"scope"}';
+  END IF;
+
+  v_gate := public.rust_identity_possession_consume(
+    p_user_id, p_claims, p_step_up_hash, 'agent.grant.create', FALSE, NULL
+  );
+  IF v_gate->>'status' IS DISTINCT FROM 'ready' THEN
+    RETURN COALESCE(v_gate, jsonb_build_object('status', 'internal'));
   END IF;
 
   INSERT INTO public.agent_oauth_auth_requests (

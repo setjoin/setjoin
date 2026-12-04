@@ -47,14 +47,32 @@ BEGIN
   END IF;
 
   IF v_req.consumed_at IS NOT NULL THEN
+    IF v_req.issued_grant_id IS NOT NULL THEN
+      UPDATE public.agent_grants
+         SET revoked_at = COALESCE(revoked_at, now()),
+             revoked_reason = COALESCE(revoked_reason, 'auth_code_replay')
+       WHERE id = v_req.issued_grant_id
+         AND user_id = p_user_id;
+
+      UPDATE public.agent_oauth_refresh_tokens
+         SET revoked_at = COALESCE(revoked_at, now()),
+             revoked_reason = COALESCE(revoked_reason, 'auth_code_replay')
+       WHERE grant_id = v_req.issued_grant_id
+         AND user_id = p_user_id;
+    END IF;
+
     INSERT INTO public.agent_audit_log (
-      user_id, client_id, surface, tool_or_action,
+      user_id, agent_grant_id, client_id, surface, tool_or_action,
       target_type, target_ids, outcome, metadata, client_ip
     )
     VALUES (
-      p_user_id, v_req.client_id, 'agent', 'oauth.token.code_replay',
+      p_user_id, v_req.issued_grant_id, v_req.client_id, 'agent', 'oauth.token.code_replay',
       'agent_oauth_auth_request', ARRAY[v_req.id::TEXT], 'denied',
-      jsonb_build_object('reason', 'code_already_consumed'), p_ip
+      jsonb_strip_nulls(jsonb_build_object(
+        'reason', 'code_already_consumed',
+        'revoked_grant_id', v_req.issued_grant_id::TEXT
+      )),
+      p_ip
     );
     RETURN jsonb_build_object('status', 'invalid_grant', 'reason', 'code_already_consumed');
   END IF;
@@ -146,6 +164,11 @@ BEGIN
     now() + make_interval(secs => v_policy.grant_default_ttl_seconds)
   )
   RETURNING * INTO STRICT v_grant;
+
+  UPDATE public.agent_oauth_auth_requests
+     SET issued_grant_id = v_grant.id
+   WHERE id = v_req.id
+     AND user_id = p_user_id;
 
   v_refresh_expires := LEAST(
     now() + make_interval(secs => v_policy.grant_idle_ttl_seconds),

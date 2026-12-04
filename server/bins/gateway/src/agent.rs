@@ -27,8 +27,9 @@ use hyper::{Method, Request, Response, StatusCode};
 use serde_json::{json, Value};
 use setjoin_agent::cimd::CimdClient;
 use setjoin_agent::oauth::{
-    canonical_mcp_resource, check_no_token_passthrough, exchange_code, rotate_refresh_token,
-    validate_resource_indicator, AuthorizeParams, OAuthError, ALL_SUPPORTED_SCOPES,
+    canonical_mcp_resource, check_no_token_passthrough, exchange_code, redirect_uri_matches,
+    rotate_refresh_token, validate_resource_indicator, AuthorizeError, AuthorizeParams, OAuthError,
+    ALL_SUPPORTED_SCOPES,
 };
 use setjoin_agent::{
     calendar::{AgentCalendarMutateOutcome, CalendarListQuery},
@@ -364,19 +365,6 @@ impl<K: KeySource + 'static> Intercept for AgentRoute<K> {
                 );
             };
 
-            if path == "/api/v1/agent/oauth/authorize" {
-                return handle_oauth_authorize(
-                    &tx,
-                    &user,
-                    req,
-                    &method,
-                    &client_ip,
-                    &origin,
-                    ctx.identity.proto,
-                )
-                .await;
-            }
-
             let session_claims = json!({
                 "jti": auth.token_id(),
                 "fam": auth.token_family(),
@@ -387,6 +375,21 @@ impl<K: KeySource + 'static> Intercept for AgentRoute<K> {
                 .get("x-reauth-token")
                 .and_then(|v| v.to_str().ok())
                 .map(str::to_owned);
+
+            if path == "/api/v1/agent/oauth/authorize" {
+                return handle_oauth_authorize(
+                    &tx,
+                    &user,
+                    &session_claims,
+                    reauth_header,
+                    req,
+                    &method,
+                    &client_ip,
+                    &origin,
+                    ctx.identity.proto,
+                )
+                .await;
+            }
 
             if path == "/api/v1/agent/grants" && matches!(method, Method::GET | Method::HEAD) {
                 return match setjoin_agent::grants::list_grants(&tx, &user).await {
@@ -493,15 +496,8 @@ impl<K: KeySource + 'static> Intercept for AgentRoute<K> {
                 };
             }
             if path == "/api/v1/agent/actions" && matches!(method, Method::GET | Method::HEAD) {
-                let query = req.uri().query().unwrap_or("");
-                let status_filter = query
-                    .split('&')
-                    .find_map(|kv| kv.strip_prefix("status="))
-                    .map(percent_decode);
-                let limit = query
-                    .split('&')
-                    .find_map(|kv| kv.strip_prefix("limit="))
-                    .and_then(|v| v.parse::<i64>().ok());
+                let status_filter = query_param_str(req.uri().query(), "status");
+                let limit = query_param_i64(req.uri().query(), "limit");
                 return match setjoin_agent::actions::list_user_pending_actions(
                     &tx,
                     &user,
@@ -628,13 +624,20 @@ impl<K: KeySource + 'static> Intercept for AgentRoute<K> {
                                     (outcome.imip_payload.as_ref(), drive_store.clone())
                                 {
                                     if let Ok(imip_str) = serde_json::to_string(imip_val) {
-                                        crate::jmap::family::calendar_event::spawn_invite_from_payload(
-                                            exec.clone(),
-                                            store,
-                                            admission.actor(),
-                                            admission.user_id(),
-                                            &imip_str,
-                                        );
+                                        if let Some(imip) =
+                                            crate::jmap::family::calendar_event::build_invite_imip(
+                                                &imip_str,
+                                            )
+                                        {
+                                            crate::jmap::imip::spawn(
+                                                exec.clone(),
+                                                store,
+                                                admission.actor(),
+                                                admission.user_id(),
+                                                "CalendarEvent/set",
+                                                imip,
+                                            );
+                                        }
                                     }
                                 }
                                 json_ok(200, &outcome.response, ctx.identity.proto)
@@ -725,7 +728,7 @@ async fn handle_oauth_discovery(
     let doc = if path == "/.well-known/oauth-authorization-server/api/v1/agent/oauth" {
         json!({
             "issuer": format!("{origin}/api/v1/agent/oauth"),
-            "authorization_endpoint": format!("{origin}/api/v1/agent/oauth/authorize"),
+            "authorization_endpoint": format!("{origin}/agent/oauth/authorize"),
             "token_endpoint": format!("{origin}/api/v1/agent/oauth/token"),
             "jwks_uri": format!("{origin}/.well-known/jwks.json"),
             "scopes_supported": ALL_SUPPORTED_SCOPES,
@@ -755,6 +758,8 @@ async fn handle_oauth_discovery(
 async fn handle_oauth_authorize(
     tx: &setjoin_authz::principals::TxFactory,
     user: &setjoin_authz::principals::UserPrincipal,
+    session_claims: &str,
+    reauth_header: Option<String>,
     mut req: Request<Body>,
     method: &Method,
     client_ip: &str,
@@ -819,7 +824,11 @@ async fn handle_oauth_authorize(
                 Ok(c) => c,
                 Err(err) => return oauth_error_response(err, proto),
             };
-        if !client.redirect_uris.iter().any(|u| u == &redirect_uri) {
+        if !client
+            .redirect_uris
+            .iter()
+            .any(|u| redirect_uri_matches(u, &redirect_uri))
+        {
             return oauth_error_response(
                 OAuthError::invalid_request("redirect_uri is not allowed for this client"),
                 proto,
@@ -878,15 +887,17 @@ async fn handle_oauth_authorize(
         );
     };
 
-    let params = match parse_authorize_post_params(&content_type, &body_bytes) {
+    let mut params = match parse_authorize_post_params(&content_type, &body_bytes) {
         Ok(p) => p,
         Err(err) => return oauth_error_response(err, proto),
     };
+    params.reauth_token = reauth_header.or(params.reauth_token);
 
     let issued = match setjoin_agent::oauth::authorize_issue(
         tx,
         &cimd,
         user,
+        session_claims,
         client_ip,
         &expected_resource,
         params,
@@ -894,7 +905,20 @@ async fn handle_oauth_authorize(
     .await
     {
         Ok(i) => i,
-        Err(err) => return oauth_error_response(err, proto),
+        Err(AuthorizeError::StepUpRequired {
+            reason,
+            required_factors,
+        }) => {
+            return map_agent_error(
+                AgentError::StepUpRequired {
+                    reason,
+                    required_factors,
+                },
+                "/api/v1/agent/oauth/authorize",
+                proto,
+            );
+        }
+        Err(AuthorizeError::OAuth(err)) => return oauth_error_response(err, proto),
     };
 
     let mut parsed_redir = match url::Url::parse(&issued.redirect_uri) {
@@ -976,6 +1000,7 @@ fn parse_authorize_post_params(
             scope: get_opt("scope"),
             state: get_opt("state"),
             allow_delegated_mailboxes: allow_delegated,
+            reauth_token: get_opt("reauth_token").or_else(|| get_opt("reauthToken")),
         });
     }
 
@@ -1011,6 +1036,7 @@ fn parse_authorize_post_params(
         scope: opt_either("scope", "scope"),
         state: opt_either("state", "state"),
         allow_delegated_mailboxes: allow_delegated,
+        reauth_token: opt_either("reauth_token", "reauthToken"),
     })
 }
 
@@ -1389,7 +1415,9 @@ async fn handle_agent_surface<K: KeySource + 'static>(
             && matches!(*method, Method::GET | Method::HEAD)
         {
             let mailbox_id = query_param_i64(req.uri().query(), "mailboxId");
-            let decoded = percent_decode(thread_id);
+            let decoded = percent_encoding::percent_decode_str(thread_id)
+                .decode_utf8_lossy()
+                .into_owned();
             return match setjoin_agent::mail::mail_get_thread(
                 &tx, &admission, &agent, client_ip, "rest", &decoded, mailbox_id,
             )
@@ -1846,49 +1874,13 @@ fn request_origin(headers: &hyper::HeaderMap, proto: &'static str) -> String {
 
 fn query_param_str(query: Option<&str>, key: &str) -> Option<String> {
     let q = query?;
-    for kv in q.split('&') {
-        if let Some((k, v)) = kv.split_once('=') {
-            if k == key {
-                return Some(percent_decode(v));
-            }
-        }
-    }
-    None
+    url::form_urlencoded::parse(q.as_bytes())
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v.into_owned())
 }
 
 fn query_param_i64(query: Option<&str>, key: &str) -> Option<i64> {
     query_param_str(query, key).and_then(|v| v.trim().parse::<i64>().ok())
-}
-
-fn percent_decode(raw: &str) -> String {
-    let bytes = raw.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2])) {
-                out.push((hi << 4) | lo);
-                i += 3;
-                continue;
-            }
-        } else if bytes[i] == b'+' {
-            out.push(b' ');
-            i += 1;
-            continue;
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-fn hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
 }
 
 fn extract_bearer_token(headers: &hyper::HeaderMap) -> Option<&str> {

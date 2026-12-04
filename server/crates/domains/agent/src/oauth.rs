@@ -153,6 +153,59 @@ impl OAuthError {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AuthorizeError {
+    OAuth(OAuthError),
+    StepUpRequired {
+        reason: String,
+        required_factors: Value,
+    },
+}
+
+impl From<OAuthError> for AuthorizeError {
+    fn from(err: OAuthError) -> Self {
+        Self::OAuth(err)
+    }
+}
+
+pub fn redirect_uri_matches(registered: &str, requested: &str) -> bool {
+    if registered == requested {
+        return true;
+    }
+    let (Ok(reg), Ok(req)) = (url::Url::parse(registered), url::Url::parse(requested)) else {
+        return false;
+    };
+    if reg.scheme() != "http" || req.scheme() != "http" {
+        return false;
+    }
+    if !reg.username().is_empty()
+        || !req.username().is_empty()
+        || reg.password().is_some()
+        || req.password().is_some()
+        || reg.fragment().is_some()
+        || req.fragment().is_some()
+    {
+        return false;
+    }
+    let is_loopback_ip = matches!(
+        (reg.host(), req.host()),
+        (
+            Some(url::Host::Ipv4(a)),
+            Some(url::Host::Ipv4(b))
+        ) if a == std::net::Ipv4Addr::LOCALHOST && b == std::net::Ipv4Addr::LOCALHOST
+    ) || matches!(
+        (reg.host(), req.host()),
+        (
+            Some(url::Host::Ipv6(a)),
+            Some(url::Host::Ipv6(b))
+        ) if a == std::net::Ipv6Addr::LOCALHOST && b == std::net::Ipv6Addr::LOCALHOST
+    );
+    if !is_loopback_ip {
+        return false;
+    }
+    reg.path() == req.path() && reg.query() == req.query() && req.port().is_none_or(|p| p >= 1)
+}
+
 #[derive(Clone, Debug)]
 pub struct OAuthPolicy {
     pub max_scopes: Vec<String>,
@@ -181,6 +234,7 @@ pub struct AuthorizeParams {
     pub scope: Option<String>,
     pub state: Option<String>,
     pub allow_delegated_mailboxes: bool,
+    pub reauth_token: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -458,32 +512,39 @@ pub async fn authorize_issue(
     tx: &TxFactory,
     cimd: &CimdClient,
     user: &UserPrincipal,
+    session_claims_json: &str,
     client_ip: &str,
     expected_mcp_resource: &str,
     req: AuthorizeParams,
-) -> Result<AuthorizeIssued, OAuthError> {
+) -> Result<AuthorizeIssued, AuthorizeError> {
     if req.response_type != "code" {
-        return Err(OAuthError::invalid_request("response_type must be 'code'"));
+        return Err(OAuthError::invalid_request("response_type must be 'code'").into());
     }
     if req.code_challenge_method != "S256" {
-        return Err(OAuthError::invalid_request(
-            "PKCE code_challenge_method must be 'S256'",
-        ));
+        return Err(
+            OAuthError::invalid_request("PKCE code_challenge_method must be 'S256'").into(),
+        );
     }
     if !is_valid_pkce_challenge_s256(&req.code_challenge) {
         return Err(OAuthError::invalid_request(
             "PKCE code_challenge must be a valid 43-char base64url S256 digest",
-        ));
+        )
+        .into());
     }
     validate_resource_indicator(&req.resource, expected_mcp_resource)?;
 
     let client = resolve_oauth_client(tx, cimd, Some(user), &req.client_id).await?;
     let redirect_uri =
         validate_redirect_uri(&req.redirect_uri).map_err(OAuthError::from_cimd_error)?;
-    if !client.redirect_uris.iter().any(|u| u == &redirect_uri) {
+    if !client
+        .redirect_uris
+        .iter()
+        .any(|u| redirect_uri_matches(u, &redirect_uri))
+    {
         return Err(OAuthError::invalid_request(
             "redirect_uri does not match registered or CIMD client redirect_uris",
-        ));
+        )
+        .into());
     }
 
     let policy = load_oauth_policy(tx).await?;
@@ -505,12 +566,13 @@ pub async fn authorize_issue(
                 {
                     return Err(OAuthError::invalid_scope(format!(
                         "scope '{s}' is unsupported or exceeds client/organization ceiling"
-                    )));
+                    ))
+                    .into());
                 }
                 parsed.insert(s.to_owned());
             }
             if parsed.is_empty() {
-                return Err(OAuthError::invalid_scope("scope must not be empty"));
+                return Err(OAuthError::invalid_scope("scope must not be empty").into());
             }
             parsed.into_iter().collect()
         }
@@ -524,7 +586,8 @@ pub async fn authorize_issue(
             if defaults.is_empty() {
                 return Err(OAuthError::invalid_scope(
                     "no default read scopes remain after client/organization policy intersection",
-                ));
+                )
+                .into());
             }
             defaults
         }
@@ -532,6 +595,13 @@ pub async fn authorize_issue(
 
     let raw_code = generate_prefixed_token("sjc_")?;
     let code_hash = sha256_hex(raw_code.as_bytes());
+    let step_up_hash = req
+        .reauth_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| sha256_hex(s.as_bytes()))
+        .unwrap_or_default();
     let uid = user.user().get();
     let ttl_secs: i32 = 300;
     let env = user_envelope(
@@ -559,12 +629,36 @@ pub async fn authorize_issue(
                 &req.state,
                 &ttl_secs,
                 &client_ip,
+                &session_claims_json,
+                &step_up_hash,
             ],
             None,
             |rows| parse_reducer_json(&rows),
         )
         .await;
     let json = unwrap_user_outcome(outcome).map_err(OAuthError::from_agent_error)?;
+    if json.get("status").and_then(Value::as_str) == Some("reauth") {
+        let reason = json
+            .get("reason")
+            .and_then(Value::as_str)
+            .unwrap_or("step_up_required")
+            .to_owned();
+        let required_factors = json.get("factors").cloned().unwrap_or_else(|| json!([]));
+        return Err(AuthorizeError::StepUpRequired {
+            reason,
+            required_factors,
+        });
+    }
+    if json.get("status").and_then(Value::as_str) != Some("issued") {
+        let reason = json
+            .get("reason")
+            .and_then(Value::as_str)
+            .unwrap_or("authorize_issue_failed");
+        return Err(OAuthError::server_error(format!(
+            "unexpected authorize_issue status: {reason}"
+        ))
+        .into());
+    }
     let issued_scopes: Vec<String> = json
         .get("scopes")
         .and_then(Value::as_array)
@@ -848,5 +942,37 @@ mod tests {
             "authorization_code".to_owned()
         )])
         .is_ok());
+    }
+
+    #[test]
+    fn redirect_uri_matches_allows_loopback_ephemeral_ports_and_rejects_mismatches() {
+        assert!(redirect_uri_matches(
+            "http://127.0.0.1/callback",
+            "http://127.0.0.1:54321/callback"
+        ));
+        assert!(redirect_uri_matches(
+            "http://127.0.0.1:4100/callback",
+            "http://127.0.0.1:49152/callback"
+        ));
+        assert!(redirect_uri_matches(
+            "http://[::1]:4100/callback",
+            "http://[::1]:55555/callback"
+        ));
+        assert!(!redirect_uri_matches(
+            "http://127.0.0.1:4100/callback",
+            "http://127.0.0.1:49152/other"
+        ));
+        assert!(!redirect_uri_matches(
+            "http://127.0.0.1:4100/callback",
+            "http://localhost:4100/callback"
+        ));
+        assert!(!redirect_uri_matches(
+            "https://app.example/callback",
+            "https://app.example:8443/callback"
+        ));
+        assert!(!redirect_uri_matches(
+            "http://127.0.0.1:4100/callback",
+            "https://127.0.0.1:4100/callback"
+        ));
     }
 }

@@ -234,7 +234,7 @@ pub const UPSERT_CIMD_CLIENT: SqlContract = SqlContract {
 pub const OAUTH_AUTHORIZE_ISSUE: SqlContract = SqlContract {
     id: "agent.oauth_authorize_issue",
     domain: "agent",
-    sql: "SELECT public.agent_oauth_authorize_issue($1, $2, $3, $4, $5, $6, $7, $8, $9::text[], $10, $11, $12, $13::text::inet)::text",
+    sql: "SELECT public.agent_oauth_authorize_issue($1, $2, $3, $4, $5, $6, $7, $8, $9::text[], $10, $11, $12, $13::text::inet, $14::text::jsonb, $15)::text",
     params: &[
         Type::INT8,
         Type::TEXT,
@@ -248,6 +248,8 @@ pub const OAUTH_AUTHORIZE_ISSUE: SqlContract = SqlContract {
         Type::BOOL,
         Type::TEXT,
         Type::INT4,
+        Type::TEXT,
+        Type::TEXT,
         Type::TEXT,
     ],
     columns: &[ColumnSpec::unnamed(Type::TEXT)],

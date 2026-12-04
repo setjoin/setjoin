@@ -53,8 +53,8 @@ export default defineConfig({
 	projects: [
 		{
 			name: 'chromium',
-			testMatch: ['guest-invite-accept-ui.spec.ts', 'a11y.spec.ts', 'agent-confirm.spec.ts', 'connected-agents.spec.ts'],
-			grep: /Guest invitation|Accessibility basics \(login page\)|Agent Access confirmation|Connected Agents Settings/,
+			testMatch: ['guest-invite-accept-ui.spec.ts', 'a11y.spec.ts', 'agent-confirm.spec.ts', 'agent-oauth-authorize.spec.ts', 'connected-agents.spec.ts'],
+			grep: /Guest invitation|Accessibility basics \(login page\)|Agent Access confirmation|Agent OAuth 2\.1|Connected Agents Settings/,
 			use: { ...devices['Desktop Chrome'] },
 		},
 		{

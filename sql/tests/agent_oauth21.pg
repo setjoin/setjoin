@@ -4,7 +4,7 @@
 -- CIMD cache upsert, PKCE S256 single-use code exchange & burn, refresh rotation,
 -- reuse family/grant revocation, and grant revocation cascade.
 BEGIN;
-SELECT plan(36);
+SELECT plan(41);
 
 -- 1. FORCE RLS posture on user-scoped OAuth 2.1 tables
 SELECT is(
@@ -70,6 +70,15 @@ BEGIN
      repeat('3', 64), ARRAY['mail:read']::TEXT[], now() + interval '1 day', now() + interval '30 days'),
     (gen_random_uuid(), v_grant_b, v_uid_b, 'allowlisted-cli', 'https://mail.test/mcp',
      repeat('4', 64), ARRAY['mail:read']::TEXT[], now() + interval '1 day', now() + interval '30 days');
+
+  INSERT INTO mfa_reauth_step_ups (
+    token_hash, user_id, session_jti, operation, target_ref,
+    proof_method, proving_factor_id, bound_factor_generation, token_scope, refresh_family_id, expires_at
+  )
+  VALUES
+    ('oauth-step-1', v_uid_a, 'j-ao', 'agent.grant.create', NULL, 'password', NULL, 0, 'session', 'f-ao', now() + interval '5 minutes'),
+    ('oauth-step-2', v_uid_a, 'j-ao', 'agent.grant.create', NULL, 'password', NULL, 0, 'session', 'f-ao', now() + interval '5 minutes'),
+    ('oauth-step-3', v_uid_a, 'j-ao', 'agent.grant.create', NULL, 'password', NULL, 0, 'session', 'f-ao', now() + interval '5 minutes');
 
   INSERT INTO _ao_fx VALUES (v_mb_a, v_uid_a, v_mb_b, v_uid_b, v_uid_g, v_grant_a, v_grant_b);
 END $$;
@@ -196,7 +205,29 @@ SELECT throws_ok(
   'agent_oauth_authorize_issue rejects plain PKCE method (BZ331)'
 );
 
--- 9. ALLOW flow: agent_oauth_authorize_issue + code exchange PKCE burn + success + refresh rotation + reuse revocation
+-- 9. ALLOW flow: missing step-up refused, then agent_oauth_authorize_issue + code exchange PKCE burn + success + refresh rotation + reuse revocation
+SELECT is(
+  (SELECT (agent_oauth_authorize_issue(
+    (SELECT uid_a FROM _ao_fx),
+    'https://cimd.example/c.json',
+    'CIMD App',
+    'http://127.0.0.1:4100/callback',
+    'https://mail.test/mcp',
+    repeat('k', 43),
+    'S256',
+    repeat('9', 64),
+    ARRAY['mail:read', 'calendar:read']::TEXT[],
+    FALSE,
+    'state-no-stepup',
+    300,
+    '127.0.0.1'::inet,
+    '{"jti":"j-ao","fam":"f-ao"}'::jsonb,
+    'missing-step-up'
+  ))->>'status'),
+  'reauth',
+  'agent_oauth_authorize_issue refuses missing step-up proof'
+);
+
 SELECT is(
   (SELECT (agent_oauth_authorize_issue(
     (SELECT uid_a FROM _ao_fx),
@@ -211,7 +242,9 @@ SELECT is(
     FALSE,
     'state-1',
     300,
-    '127.0.0.1'::inet
+    '127.0.0.1'::inet,
+    '{"jti":"j-ao","fam":"f-ao"}'::jsonb,
+    'oauth-step-1'
   ))->>'status'),
   'issued',
   'agent_oauth_authorize_issue succeeds as setjoin_app under FORCE RLS'
@@ -269,7 +302,9 @@ SELECT ok(
     FALSE,
     'state-2',
     300,
-    '127.0.0.1'::inet
+    '127.0.0.1'::inet,
+    '{"jti":"j-ao","fam":"f-ao"}'::jsonb,
+    'oauth-step-2'
   ))->>'status' = 'issued',
   'issue second code for exchange'
 );
@@ -386,6 +421,76 @@ SELECT is(
       AND user_id = (SELECT uid_a FROM _ao_fx)),
   'user_revoked_test',
   'agent_grant_revoke cascades revocation to active refresh tokens on that grant'
+);
+
+-- 11. Replaying a previously-exchanged authorization code revokes the minted AgentGrant and refresh tokens
+SELECT is(
+  (SELECT (agent_oauth_authorize_issue(
+    (SELECT uid_a FROM _ao_fx),
+    'https://cimd.example/c.json',
+    'CIMD App',
+    'http://127.0.0.1:4100/callback',
+    'https://mail.test/mcp',
+    repeat('k', 43),
+    'S256',
+    repeat('0', 64),
+    ARRAY['mail:read']::TEXT[],
+    FALSE,
+    'state-3',
+    300,
+    '127.0.0.1'::inet,
+    '{"jti":"j-ao","fam":"f-ao"}'::jsonb,
+    'oauth-step-3'
+  ))->>'status'),
+  'issued',
+  'issue code #3 for replay revocation check'
+);
+
+SELECT is(
+  (SELECT (agent_oauth_code_exchange(
+    (SELECT uid_a FROM _ao_fx),
+    repeat('0', 64),
+    'https://cimd.example/c.json',
+    'http://127.0.0.1:4100/callback',
+    'https://mail.test/mcp',
+    repeat('k', 43),
+    repeat('1', 64),
+    'Replay Victim',
+    '127.0.0.1'::inet
+  ))->>'status'),
+  'ok',
+  'exchange code #3 creates grant and refresh token'
+);
+
+SELECT is(
+  (SELECT (agent_oauth_code_exchange(
+    (SELECT uid_a FROM _ao_fx),
+    repeat('0', 64),
+    'https://cimd.example/c.json',
+    'http://127.0.0.1:4100/callback',
+    'https://mail.test/mcp',
+    repeat('k', 43),
+    repeat('2', 64),
+    'Replay Victim',
+    '127.0.0.1'::inet
+  ))->>'reason'),
+  'code_already_consumed',
+  'replaying already-exchanged code #3 returns code_already_consumed'
+);
+
+SELECT ok(
+  EXISTS (
+    SELECT 1 FROM agent_grants
+     WHERE id = (SELECT issued_grant_id FROM agent_oauth_auth_requests WHERE code_hash = repeat('0', 64))
+       AND revoked_at IS NOT NULL
+       AND revoked_reason = 'auth_code_replay'
+  ) AND EXISTS (
+    SELECT 1 FROM agent_oauth_refresh_tokens
+     WHERE grant_id = (SELECT issued_grant_id FROM agent_oauth_auth_requests WHERE code_hash = repeat('0', 64))
+       AND revoked_at IS NOT NULL
+       AND revoked_reason = 'auth_code_replay'
+  ),
+  'replaying already-exchanged code #3 revokes issued AgentGrant and refresh tokens'
 );
 
 SELECT * FROM finish();

@@ -6800,6 +6800,7 @@ const de: Record<string, string> = {
   "agent.confirm.field.bcc": "Bcc",
   "agent.confirm.field.subject": "Betreff",
   "agent.confirm.field.body": "Nachrichtentext",
+  "agent.confirm.field.attachments": "Anhänge",
   "agent.confirm.field.messages": "Nachrichten",
   "agent.confirm.field.calendar_action": "Kalenderaktion",
   "agent.confirm.field.event_id": "Termin-ID",
@@ -6851,6 +6852,33 @@ const de: Record<string, string> = {
   "agent.confirm.status.executing": "Wird ausgeführt",
   "agent.confirm.result_title": "Ausführungsergebnis",
   "agent.confirm.error_title": "Fehlerdetails",
+
+  // ── OAuth 2.1 Browser-Einwilligung (/agent/oauth/authorize) ──
+  "agent.oauth.title": "KI-Agentenzugriff autorisieren",
+  "agent.oauth.subtitle":
+    "Prüfen Sie die angeforderten Berechtigungen, bevor Sie diesem Client eine delegierte OAuth-2.1-Berechtigung erteilen.",
+  "agent.oauth.client_name": "Client",
+  "agent.oauth.client_id": "Client-ID",
+  "agent.oauth.resource": "Ressource",
+  "agent.oauth.redirect_uri": "Weiterleitungs-URI",
+  "agent.oauth.pkce_method": "PKCE",
+  "agent.oauth.scopes_label": "Angeforderte Bereiche",
+  "agent.oauth.delegated_label": "Zugriff auf delegierte Postfächer erlauben, die ich öffnen darf",
+  "agent.oauth.stepup_hint":
+    "Vor Erteilung dieser Berechtigung ist eine interaktive erneute Bestätigung erforderlich.",
+  "agent.oauth.approve": "Genehmigen & fortfahren",
+  "agent.oauth.approving": "Wird autorisiert…",
+  "agent.oauth.deny": "Ablehnen",
+  "agent.oauth.denying": "Wird abgelehnt…",
+  "agent.oauth.auth_required":
+    "Bitte melden Sie sich an, um diese KI-Agentenverbindung zu autorisieren.",
+  "agent.oauth.disabled_title": "Agentenzugriff ist deaktiviert",
+  "agent.oauth.disabled_body":
+    "Die OAuth-2.1-Agentenautorisierung ist nicht verfügbar, da Ihr Administrator diese Funktion deaktiviert hat.",
+  "agent.oauth.invalid_title": "Ungültige Autorisierungsanfrage",
+  "agent.oauth.invalid_body": "Fehlende oder ungültige OAuth-2.1-Autorisierungsparameter.",
+  "agent.oauth.load_error": "OAuth-Autorisierungsanfrage konnte nicht geprüft werden.",
+  "agent.oauth.approve_error": "OAuth-Autorisierung konnte nicht abgeschlossen werden.",
 
   // ── Verbundene Agenten (#726) ──
   "agent.settings.title": "Verbundene Agenten",

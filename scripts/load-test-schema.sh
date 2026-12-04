@@ -136,7 +136,10 @@ architecture_r2_validate_test_db || exit $?
 # DROP/CREATE with zero database side effects.
 archive_preflight
 
-PG_OPTS="-h $DB_HOST -p $DB_PORT -U $DB_USER"
+export PGCONNECT_TIMEOUT="${PGCONNECT_TIMEOUT:-15}"
+PG_NO_PROMPT=""
+[ "${PG_ALLOW_PROMPT:-0}" = "1" ] || PG_NO_PROMPT="-w"
+PG_OPTS="-h $DB_HOST -p $DB_PORT -U $DB_USER${PG_NO_PROMPT:+ $PG_NO_PROMPT}"
 PG="psql $PG_OPTS -d $DB_NAME -v ON_ERROR_STOP=1 -q"
 
 fail=0
@@ -173,10 +176,14 @@ echo "==> Recreating database: $DB_NAME"
 # (:"db_name" / :'db_name') — the repository rule forbids concatenating input
 # into SQL, and the shell-side name guard (where a lane wires one) is defense
 # in depth, not the rule's satisfaction.
-psql $PG_OPTS -d postgres -v ON_ERROR_STOP=1 -v db_name="$DB_NAME" -v db_user="$DB_USER" <<'SQL' >/dev/null
+if ! psql $PG_OPTS -d postgres -v ON_ERROR_STOP=1 -v db_name="$DB_NAME" -v db_user="$DB_USER" </dev/null <<'SQL' >/dev/null
 DROP DATABASE IF EXISTS :"db_name" WITH (FORCE);
 CREATE DATABASE :"db_name" OWNER :"db_user" TEMPLATE template0;
 SQL
+then
+  echo "    FAIL (postgres connection/recreate failed; verify DB_USER=$DB_USER and PGPASSWORD — pass PG_ALLOW_PROMPT=1 for interactive auth)" >&2
+  exit 1
+fi
 # L2-C9 WP-2 disposable marker: the e2e DB-target guard
 # (scripts/ci/e2e-test-db-guard.sh) refuses to reuse an existing database that
 # lacks this comment, so stamp it on every fresh create. Comment metadata

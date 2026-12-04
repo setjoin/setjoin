@@ -64,9 +64,9 @@ describe('AccessPreview', () => {
 		vi.unstubAllGlobals();
 	});
 
-	it('audit-only user: every capability mark is ✗ and has an aria-label', async () => {
-		// An Auditor has audit.read but NOT any catalogued write permission.
-		// audit.read is not itself a catalogued mutation, so every mark is denied.
+	it('audit-only user: only catalogued audit.read is ✓, all other marks are ✗, and every mark has an aria-label', async () => {
+		// An Auditor has audit.read (catalogued because admin UI gates audit panels on it),
+		// and none of the write/policy capabilities.
 		vi.stubGlobal(
 			'fetch',
 			mockFetch({
@@ -83,8 +83,8 @@ describe('AccessPreview', () => {
 		// Every catalogued capability must render a mark; do not duplicate the
 		// generated catalog cardinality in this test.
 		expect(marks.length).toBe(CAPABILITIES.length);
-		// Every mark must be the ✗ glyph (audit.read is not in the catalog)
-		expect(marks.every((m) => m.textContent?.trim() === '✗')).toBe(true);
+		expect(marks.filter((m) => m.textContent?.trim() === '✓')).toHaveLength(1);
+		expect(marks.filter((m) => m.textContent?.trim() === '✗')).toHaveLength(CAPABILITIES.length - 1);
 		// a11y: never color-alone — each mark has a non-empty aria-label
 		expect(marks.every((m) => (m.getAttribute('aria-label') ?? '').length > 0)).toBe(true);
 		vi.unstubAllGlobals();

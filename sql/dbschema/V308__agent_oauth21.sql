@@ -93,6 +93,7 @@ CREATE TABLE public.agent_oauth_auth_requests (
   state TEXT,
   expires_at TIMESTAMPTZ NOT NULL,
   consumed_at TIMESTAMPTZ,
+  issued_grant_id UUID REFERENCES public.agent_grants (id) ON DELETE SET NULL,
   created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
   CONSTRAINT agent_oauth_auth_requests_scopes_valid CHECK (
     cardinality(scopes) > 0
