@@ -285,3 +285,146 @@ fn a_bad_pair_is_refused_at_start_and_names_only_the_file() {
             .is_err()
     );
 }
+
+fn client_with_provider(
+    provider: Arc<CryptoProvider>,
+    versions: &[&'static tokio_rustls::rustls::SupportedProtocolVersion],
+) -> tokio_rustls::TlsConnector {
+    let mut roots = RootCertStore::empty();
+    roots
+        .add(CertificateDer::from_pem_slice(CA).unwrap())
+        .unwrap();
+    let config = ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(versions)
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    tokio_rustls::TlsConnector::from(Arc::new(config))
+}
+
+async fn inspect_implicit_handshake(
+    connector: tokio_rustls::TlsConnector,
+    addr: std::net::SocketAddr,
+) -> Result<(tokio_rustls::rustls::ProtocolVersion, tokio_rustls::rustls::NamedGroup), std::io::Error>
+{
+    let socket = TcpStream::connect(addr).await?;
+    let mut tls = connector
+        .connect(ServerName::try_from("localhost").unwrap(), socket)
+        .await?;
+    let version = tls.get_ref().1.protocol_version().unwrap();
+    let kx = tls
+        .get_ref()
+        .1
+        .negotiated_key_exchange_group()
+        .expect("negotiated key exchange group")
+        .name();
+    let mut buf = [0u8; 256];
+    let n = tls.read(&mut buf).await?;
+    assert!(String::from_utf8_lossy(&buf[..n]).starts_with("* OK"));
+    Ok((version, kx))
+}
+
+async fn inspect_starttls_handshake(
+    connector: tokio_rustls::TlsConnector,
+    addr: std::net::SocketAddr,
+) -> Result<(tokio_rustls::rustls::ProtocolVersion, tokio_rustls::rustls::NamedGroup), std::io::Error>
+{
+    let mut socket = TcpStream::connect(addr).await?;
+    let mut buf = [0u8; 512];
+    let _ = socket.read(&mut buf).await?;
+    socket.write_all(b"a1 STARTTLS\r\n").await?;
+    let n = socket.read(&mut buf).await?;
+    assert!(String::from_utf8_lossy(&buf[..n]).starts_with("a1 OK Begin TLS"));
+    let tls = connector
+        .connect(ServerName::try_from("localhost").unwrap(), socket)
+        .await?;
+    let version = tls.get_ref().1.protocol_version().unwrap();
+    let kx = tls
+        .get_ref()
+        .1
+        .negotiated_key_exchange_group()
+        .expect("negotiated key exchange group")
+        .name();
+    Ok((version, kx))
+}
+
+#[tokio::test]
+async fn imaps_and_starttls_negotiate_x25519mlkem768_and_fall_back_cleanly() {
+    use tokio_rustls::rustls::{crypto::aws_lc_rs, NamedGroup, ProtocolVersion};
+
+    let dir = Dir::new("pqc-kx");
+    let (cert, key) = dir.install();
+    let (imaps_addr, imaps_stop) = serve_implicit(cert.clone(), key.clone()).await;
+
+    let starttls_server = Server::new(executor(), ThreatPolicy::Unwired, WebhookPolicy::Unwired)
+        .with_starttls_files(cert.clone(), key.clone())
+        .unwrap();
+    let starttls_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let starttls_addr = starttls_listener.local_addr().unwrap();
+    let (starttls_stop, starttls_rx) = watch::channel(false);
+    tokio::spawn(Arc::new(starttls_server).serve(starttls_listener, starttls_rx));
+
+    let hybrid = client_with_provider(setjoin_tls::hybrid_client_provider(), &[&TLS13]);
+    let classical = client_with_provider(setjoin_tls::classical_client_provider(), &[&TLS13]);
+
+    let mut p256_only = aws_lc_rs::default_provider();
+    p256_only.kx_groups = vec![aws_lc_rs::kx_group::SECP256R1];
+    let p256 = client_with_provider(Arc::new(p256_only), &[&TLS13]);
+
+    let mut p384_only = aws_lc_rs::default_provider();
+    p384_only.kx_groups = vec![aws_lc_rs::kx_group::SECP384R1];
+    let p384 = client_with_provider(Arc::new(p384_only), &[&TLS13]);
+
+    assert_eq!(
+        inspect_implicit_handshake(hybrid.clone(), imaps_addr)
+            .await
+            .unwrap(),
+        (ProtocolVersion::TLSv1_3, NamedGroup::X25519MLKEM768)
+    );
+    assert_eq!(
+        inspect_implicit_handshake(classical.clone(), imaps_addr)
+            .await
+            .unwrap(),
+        (ProtocolVersion::TLSv1_3, NamedGroup::X25519)
+    );
+    assert_eq!(
+        inspect_implicit_handshake(p256.clone(), imaps_addr)
+            .await
+            .unwrap(),
+        (ProtocolVersion::TLSv1_3, NamedGroup::secp256r1)
+    );
+    assert!(
+        inspect_implicit_handshake(p384.clone(), imaps_addr)
+            .await
+            .is_err(),
+        "IMAPS must refuse P-384"
+    );
+
+    assert_eq!(
+        inspect_starttls_handshake(hybrid, starttls_addr)
+            .await
+            .unwrap(),
+        (ProtocolVersion::TLSv1_3, NamedGroup::X25519MLKEM768)
+    );
+    assert_eq!(
+        inspect_starttls_handshake(classical, starttls_addr)
+            .await
+            .unwrap(),
+        (ProtocolVersion::TLSv1_3, NamedGroup::X25519)
+    );
+    assert_eq!(
+        inspect_starttls_handshake(p256, starttls_addr)
+            .await
+            .unwrap(),
+        (ProtocolVersion::TLSv1_3, NamedGroup::secp256r1)
+    );
+    assert!(
+        inspect_starttls_handshake(p384, starttls_addr)
+            .await
+            .is_err(),
+        "IMAP STARTTLS must refuse P-384"
+    );
+
+    imaps_stop.send(true).unwrap();
+    starttls_stop.send(true).unwrap();
+}
