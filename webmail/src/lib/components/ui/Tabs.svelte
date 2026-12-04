@@ -42,17 +42,17 @@
 <style>
 	.tabs {
 		display: flex;
-		gap: 2px;
+		gap: var(--space-0-5);
 		border-bottom: 1px solid var(--border-default);
 		font-family: var(--font-sans);
 	}
 	.tab {
 		position: relative;
-		height: 36px;
-		padding: 0 12px;
+		height: var(--tab-height);
+		padding: 0 var(--space-3);
 		display: inline-flex;
 		align-items: center;
-		gap: 6px;
+		gap: calc(var(--space-1) + var(--space-0-5));
 		background: transparent;
 		border: none;
 		cursor: pointer;
@@ -94,7 +94,7 @@
 		left: 0;
 		right: 0;
 		bottom: -1px; /* overlaps the tablist hairline */
-		height: 2px;
+		height: var(--space-0-5);
 		background: var(--accent);
 	}
 	.tab__count {
@@ -103,7 +103,7 @@
 		color: var(--text-caption);
 		background: var(--surface-sunken);
 		border-radius: var(--radius-full); /* 999px */
-		padding: 1px 6px;
+		padding: 0 calc(var(--space-1) + var(--space-0-5));
 	}
 	.tab--active .tab__count {
 		color: var(--accent-fg-on-subtle);

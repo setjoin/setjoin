@@ -159,9 +159,9 @@
 	.menu-trigger {
 		display: inline-flex;
 		align-items: center;
-		gap: 6px;
-		height: 32px; /* kit default control height */
-		padding: 0 10px;
+		gap: calc(var(--space-1) + var(--space-0-5));
+		height: var(--control-height); /* kit default control height */
+		padding: 0 calc(var(--space-2) + var(--space-0-5));
 		background: transparent;
 		border: none;
 		border-radius: var(--radius-sm); /* 4px */
@@ -183,13 +183,13 @@
 	}
 	.menu {
 		position: absolute;
-		top: calc(100% + 4px);
+		top: calc(100% + var(--space-1));
 		left: 0;
 		z-index: 50;
-		min-width: 160px;
+		min-width: var(--menu-min-width);
 		display: flex;
 		flex-direction: column;
-		padding: 4px;
+		padding: var(--space-1);
 		background: var(--surface-raised);
 		border: 1px solid var(--border-default);
 		border-radius: var(--radius-md); /* 6px */
@@ -202,10 +202,10 @@
 	.menu__item {
 		display: flex;
 		align-items: center;
-		gap: 8px;
+		gap: var(--space-2);
 		width: 100%;
-		height: 30px; /* fixed 30px row */
-		padding: 0 8px;
+		height: var(--sidebar-item-height); /* fixed 30px row */
+		padding: 0 var(--space-2);
 		background: transparent;
 		border: none;
 		cursor: pointer;

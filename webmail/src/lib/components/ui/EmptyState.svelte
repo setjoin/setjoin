@@ -46,7 +46,7 @@
 		flex-direction: column;
 		align-items: center;
 		justify-content: center;
-		gap: 10px;
+		gap: calc(var(--space-2) + var(--space-0-5));
 		padding: var(--space-8) var(--space-4);
 		text-align: center;
 		font-family: var(--font-sans);

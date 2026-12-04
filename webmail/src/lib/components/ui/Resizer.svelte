@@ -104,7 +104,7 @@
 		/* 6px hit area centered on the 1px hairline */
 		content: '';
 		position: absolute;
-		inset: 0 -3px;
+		inset: 0 var(--resizer-hit-inset);
 		cursor: col-resize;
 		z-index: 1;
 	}

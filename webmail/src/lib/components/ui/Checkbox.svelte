@@ -81,7 +81,7 @@
 	.sj-check {
 		display: inline-flex;
 		align-items: center;
-		gap: 8px;
+		gap: var(--space-2);
 		cursor: pointer;
 		font-family: var(--font-sans);
 		font-size: var(--text-sm);
@@ -93,8 +93,8 @@
 		cursor: not-allowed;
 	}
 	.sj-check__box {
-		width: 16px;
-		height: 16px;
+		width: var(--space-4);
+		height: var(--space-4);
 		flex: none;
 		border-radius: var(--radius-xs);
 		border: 1.5px solid var(--border-strong);

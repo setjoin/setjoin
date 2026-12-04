@@ -61,7 +61,7 @@
 	.sj-slider {
 		display: flex;
 		flex-direction: column;
-		gap: var(--space-2, 6px);
+		gap: var(--space-2);
 	}
 	.sj-slider input[type='range'] {
 		width: 100%;
@@ -122,7 +122,7 @@
 	/* ponytail: native input[type=range] handles all keyboard (arrows/home/end/pageup) for free */
 	@media (pointer: coarse) {
 		.sj-slider input[type='range'] {
-			height: 44px; /* ≥44px thumb hit target; visual thumb stays ~20px */
+			height: var(--touch-target-min); /* ≥44px thumb hit target; visual thumb stays ~20px */
 		}
 	}
 

@@ -59,10 +59,10 @@
 	.sbitem {
 		display: flex;
 		align-items: center;
-		gap: 8px;
+		gap: var(--space-2);
 		width: 100%;
 		height: var(--sidebar-item-height);
-		padding: 0 8px;
+		padding: 0 var(--space-2);
 		border: none;
 		background: transparent;
 		cursor: pointer;
@@ -103,7 +103,7 @@
 	.sbitem__icon {
 		display: inline-flex;
 		flex: none;
-		width: 16px;
+		width: var(--space-4);
 		justify-content: center;
 	}
 	.sbitem__label {
@@ -122,8 +122,8 @@
 		font-weight: var(--weight-semibold); /* 600 */
 	}
 	.sbitem__dot {
-		width: 8px;
-		height: 8px;
+		width: var(--space-2);
+		height: var(--space-2);
 		border-radius: var(--radius-full); /* 999px */
 		flex: none;
 	}

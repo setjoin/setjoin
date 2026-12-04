@@ -76,7 +76,7 @@
 	.sj-field {
 		display: flex;
 		flex-direction: column;
-		gap: 5px;
+		gap: var(--space-1);
 		font-family: var(--font-sans);
 	}
 	.sj-field__label {
@@ -95,7 +95,7 @@
 	}
 	.sj-input {
 		height: var(--control-height);
-		padding: 0 10px;
+		padding: 0 calc(var(--space-2) + var(--space-0-5));
 		font-family: var(--font-sans);
 		font-size: var(--text-sm);
 		color: var(--text-primary);
@@ -133,7 +133,7 @@
 	.sj-input--lg {
 		height: var(--control-height-lg);
 		font-size: var(--text-md);
-		padding: 0 12px;
+		padding: 0 var(--space-3);
 	}
 	.sj-input--mono {
 		font-family: var(--font-mono);

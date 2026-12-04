@@ -104,6 +104,94 @@ export function diffMultisetOccurrences(actualFingerprints, expectedFingerprints
 	return { unexpectedIndices, missing };
 }
 
+const RATCHET_RULE_SCHEMA = [
+	{
+		type: 'object',
+		properties: {
+			baseline: {
+				type: 'object',
+				additionalProperties: {
+					type: 'object',
+					properties: {
+						occurrences: { type: 'array', items: { type: 'string', minLength: 1 }, minItems: 1 },
+						reason: { type: 'string' },
+					},
+					required: ['occurrences', 'reason'],
+					additionalProperties: false,
+				},
+			},
+		},
+		additionalProperties: false,
+	},
+];
+
+const RATCHET_RULE_MESSAGES = {
+	noBaseline: '{{label}} in {{file}} has no baseline entry ([{{fingerprint}}]). {{guidance}}',
+	unknownOccurrence:
+		'{{label}} occurrence [{{fingerprint}}] in {{file}} is not in the frozen baseline multiset — replacing an old occurrence at an unchanged count fails this ratchet. {{guidance}} Baseline reason: {{reason}}',
+	staleBaseline:
+		'{{label}} baseline for {{file}} has stale occurrence(s) [{{missing}}] that no longer exist — shrink or remove the baseline entry in the same change. Baseline reason: {{reason}}',
+};
+
+function resolveWebmailSrcRelPath(context) {
+	const filename = String(context.filename ?? '').replace(/\\/g, '/');
+	const cwd = String(context.cwd ?? '').replace(/\\/g, '/').replace(/\/+$/, '');
+	const cwdPrefix = cwd ? `${cwd}/` : '';
+	if (cwdPrefix && filename.startsWith(cwdPrefix)) {
+		const candidate = filename.slice(cwdPrefix.length);
+		if (candidate.startsWith('src/')) return candidate;
+	}
+	const lastIdx = filename.lastIndexOf('/src/');
+	if (lastIdx !== -1) return filename.slice(lastIdx + 1);
+	if (filename.startsWith('src/')) return filename;
+	return null;
+}
+
+function reportRatchetedOccurrences(context, { captured, activeBaseline, relPath, messageNoun, fixGuidance, fallbackLoc }) {
+	const entry = activeBaseline[relPath];
+	if (!entry) {
+		for (const item of captured) {
+			context.report({
+				...(item.node ? { node: item.node } : { loc: item.loc ?? fallbackLoc }),
+				messageId: 'noBaseline',
+				data: { label: messageNoun, file: relPath, fingerprint: item.fp, guidance: fixGuidance },
+			});
+		}
+		return;
+	}
+
+	const { unexpectedIndices, missing } = diffMultisetOccurrences(
+		captured.map((item) => item.fp),
+		entry.occurrences,
+	);
+	for (const idx of unexpectedIndices) {
+		const item = captured[idx];
+		context.report({
+			...(item.node ? { node: item.node } : { loc: item.loc ?? fallbackLoc }),
+			messageId: 'unknownOccurrence',
+			data: {
+				label: messageNoun,
+				file: relPath,
+				fingerprint: item.fp,
+				guidance: fixGuidance,
+				reason: entry.reason,
+			},
+		});
+	}
+	if (missing.length > 0) {
+		context.report({
+			node: captured[0]?.node ?? context.sourceCode.ast,
+			messageId: 'staleBaseline',
+			data: {
+				label: messageNoun,
+				file: relPath,
+				missing: missing.join(' | '),
+				reason: entry.reason,
+			},
+		});
+	}
+}
+
 /**
  * Wrap an eslint-plugin-svelte rule with an exact-occurrence multiset ratchet.
  */
@@ -119,49 +207,11 @@ export function createRatchetedSvelteRule({
 		meta: {
 			type: upstreamRule.meta?.type ?? 'problem',
 			docs: { description: docsDescription },
-			schema: [
-				{
-					type: 'object',
-					properties: {
-						baseline: {
-							type: 'object',
-							additionalProperties: {
-								type: 'object',
-								properties: {
-									occurrences: { type: 'array', items: { type: 'string', minLength: 1 }, minItems: 1 },
-									reason: { type: 'string' },
-								},
-								required: ['occurrences', 'reason'],
-								additionalProperties: false,
-							},
-						},
-					},
-					additionalProperties: false,
-				},
-			],
-			messages: {
-				noBaseline:
-					'{{label}} in {{file}} has no baseline entry ([{{fingerprint}}]). {{guidance}}',
-				unknownOccurrence:
-					'{{label}} occurrence [{{fingerprint}}] in {{file}} is not in the frozen baseline multiset — replacing an old occurrence at an unchanged count fails this ratchet. {{guidance}} Baseline reason: {{reason}}',
-				staleBaseline:
-					'{{label}} baseline for {{file}} has stale occurrence(s) [{{missing}}] that no longer exist — shrink or remove the baseline entry in the same change. Baseline reason: {{reason}}',
-			},
+			schema: RATCHET_RULE_SCHEMA,
+			messages: RATCHET_RULE_MESSAGES,
 		},
 		create(context) {
-			const filename = String(context.filename ?? '').replace(/\\/g, '/');
-			const cwd = String(context.cwd ?? '').replace(/\\/g, '/').replace(/\/+$/, '');
-			const cwdPrefix = cwd ? `${cwd}/` : '';
-			let relPath = null;
-			if (cwdPrefix && filename.startsWith(cwdPrefix)) {
-				const candidate = filename.slice(cwdPrefix.length);
-				if (candidate.startsWith('src/')) relPath = candidate;
-			}
-			if (!relPath) {
-				const lastIdx = filename.lastIndexOf('/src/');
-				if (lastIdx !== -1) relPath = filename.slice(lastIdx + 1);
-				else if (filename.startsWith('src/')) relPath = filename;
-			}
+			const relPath = resolveWebmailSrcRelPath(context);
 			if (!relPath) return {};
 			const options = context.options[0] ?? {};
 			const activeBaseline = options.baseline ?? baseline;
@@ -174,7 +224,7 @@ export function createRatchetedSvelteRule({
 						const fp = descriptor.node
 							? fingerprint(context.sourceCode, descriptor.node)
 							: String(descriptor.messageId ?? 'occurrence');
-						captured.push({ descriptor, fp });
+						captured.push({ node: descriptor.node, loc: descriptor.loc, fp });
 					},
 				},
 			});
@@ -185,52 +235,14 @@ export function createRatchetedSvelteRule({
 				...listeners,
 				'Program:exit'(node) {
 					if (origExit) origExit.call(this, node);
-					const entry = activeBaseline[relPath];
-					if (!entry) {
-						for (const item of captured) {
-							context.report({
-								...(item.descriptor.node
-									? { node: item.descriptor.node }
-									: { loc: item.descriptor.loc ?? node.loc }),
-								messageId: 'noBaseline',
-								data: { label: messageNoun, file: relPath, fingerprint: item.fp, guidance: fixGuidance },
-							});
-						}
-						return;
-					}
-
-					const { unexpectedIndices, missing } = diffMultisetOccurrences(
-						captured.map((item) => item.fp),
-						entry.occurrences,
-					);
-					for (const idx of unexpectedIndices) {
-						const item = captured[idx];
-						context.report({
-							...(item.descriptor.node
-								? { node: item.descriptor.node }
-								: { loc: item.descriptor.loc ?? node.loc }),
-							messageId: 'unknownOccurrence',
-							data: {
-								label: messageNoun,
-								file: relPath,
-								fingerprint: item.fp,
-								guidance: fixGuidance,
-								reason: entry.reason,
-							},
-						});
-					}
-					if (missing.length > 0) {
-						context.report({
-							node: captured[0]?.descriptor.node ?? context.sourceCode.ast,
-							messageId: 'staleBaseline',
-							data: {
-								label: messageNoun,
-								file: relPath,
-								missing: missing.join(' | '),
-								reason: entry.reason,
-							},
-						});
-					}
+					reportRatchetedOccurrences(context, {
+						captured,
+						activeBaseline,
+						relPath,
+						messageNoun,
+						fixGuidance,
+						fallbackLoc: node.loc,
+					});
 				},
 			};
 		},
@@ -1024,9 +1036,344 @@ export const ratchetedPreferSvelteReactivityRule = createRatchetedSvelteRule({
 	fixGuidance: 'Use svelte/reactivity primitives (or untrack if intentionally non-reactive).',
 });
 
+// ── Frozen raw HTML title attribute baseline (40 files / 55 legacy sites) ──
+const HTML_ATTR_FORWARDING_COMPONENTS = new Set([
+	'Button',
+	'IconButton',
+	'Input',
+	'Select',
+	'Textarea',
+	'Checkbox',
+	'Switch',
+	'Radio',
+]);
+
+export const RAW_TITLE_ATTR_BASELINE = {
+	"src/lib/admin/offline/DeviceApprovalQueue.svelte": {
+		"occurrences": [
+			"<span title={device.device_name}>",
+			"<span title={device.user_email}>"
+		],
+		"reason": "Legacy raw HTML title attribute frozen by #710 C3; replace with accessible <Tooltip> or visible label when modifying."
+	},
+	"src/lib/admin/offline/OfflinePolicyEditor.svelte": {
+		"occurrences": [
+			"<span title={basePol.name}>",
+			"<span title={pol.name}>"
+		],
+		"reason": "Legacy raw HTML title attribute frozen by #710 C3; replace with accessible <Tooltip> or visible label when modifying."
+	},
+	"src/lib/components/AvailabilityGrid.svelte": {
+		"occurrences": [
+			"<td title={cellTitle(row.label, bucket)}>"
+		],
+		"reason": "Legacy raw HTML title attribute frozen by #710 C3; replace with accessible <Tooltip> or visible label when modifying."
+	},
+	"src/lib/components/ComposeDock.svelte": {
+		"occurrences": [
+			"<button title={label(s)}>",
+			"<span title={t('compose.draftSaveErrorBadge')}>"
+		],
+		"reason": "Legacy raw HTML title attribute frozen by #710 C3; replace with accessible <Tooltip> or visible label when modifying."
+	},
+	"src/lib/components/DirectoryMemberList.svelte": {
+		"occurrences": [
+			"<span title={t('directory.members.manager')}>"
+		],
+		"reason": "Legacy raw HTML title attribute frozen by #710 C3; replace with accessible <Tooltip> or visible label when modifying."
+	},
+	"src/lib/components/InviteGuestButton.svelte": {
+		"occurrences": [
+			"<Button title={disabledReason || undefined}>"
+		],
+		"reason": "Legacy raw HTML title attribute frozen by #710 C3; replace with accessible <Tooltip> or visible label when modifying."
+	},
+	"src/lib/components/NewsletterBundle.svelte": {
+		"occurrences": [
+			"<button title=\"Unsubscribe from {sender.fromName}\">"
+		],
+		"reason": "Legacy raw HTML title attribute frozen by #710 C3; replace with accessible <Tooltip> or visible label when modifying."
+	},
+	"src/lib/components/SyncIssuesInspector.svelte": {
+		"occurrences": [
+			"<span title={subject}>"
+		],
+		"reason": "Legacy raw HTML title attribute frozen by #710 C3; replace with accessible <Tooltip> or visible label when modifying."
+	},
+	"src/lib/components/TasksApp.svelte": {
+		"occurrences": [
+			"<span title={priorityLabel(task.priority)}>"
+		],
+		"reason": "Legacy raw HTML title attribute frozen by #710 C3; replace with accessible <Tooltip> or visible label when modifying."
+	},
+	"src/lib/components/admin/BreakGlassBanner.svelte": {
+		"occurrences": [
+			"<span title={a.display_name || a.email}>"
+		],
+		"reason": "Legacy raw HTML title attribute frozen by #710 C3; replace with accessible <Tooltip> or visible label when modifying."
+	},
+	"src/lib/components/admin/PrincipalPicker.svelte": {
+		"occurrences": [
+			"<span title={chip.label}>",
+			"<span title={chip.label}>"
+		],
+		"reason": "Legacy raw HTML title attribute frozen by #710 C3; replace with accessible <Tooltip> or visible label when modifying."
+	},
+	"src/lib/components/admin/SignInTrace.svelte": {
+		"occurrences": [
+			"<span title={ev.name}>",
+			"<span title={ev.name}>"
+		],
+		"reason": "Legacy raw HTML title attribute frozen by #710 C3; replace with accessible <Tooltip> or visible label when modifying."
+	},
+	"src/lib/components/ca/PolicyTraceRow.svelte": {
+		"occurrences": [
+			"<a title={row.policy_name}>",
+			"<span title={row.policy_name}>"
+		],
+		"reason": "Legacy raw HTML title attribute frozen by #710 C3; replace with accessible <Tooltip> or visible label when modifying."
+	},
+	"src/lib/components/ca/PromoteDialog.svelte": {
+		"occurrences": [
+			"<span title={user.address}>",
+			"<span title={user.address}>"
+		],
+		"reason": "Legacy raw HTML title attribute frozen by #710 C3; replace with accessible <Tooltip> or visible label when modifying."
+	},
+	"src/lib/components/chat/ChannelSettingsSheet.svelte": {
+		"occurrences": [
+			"<Button title={archiveDisabledReason ?? undefined}>"
+		],
+		"reason": "Legacy raw HTML title attribute frozen by #710 C3; replace with accessible <Tooltip> or visible label when modifying."
+	},
+	"src/lib/components/chat/FederationRosterSheet.svelte": {
+		"occurrences": [
+			"<span title={t('chat.federation.roster.depthWarn')}>"
+		],
+		"reason": "Legacy raw HTML title attribute frozen by #710 C3; replace with accessible <Tooltip> or visible label when modifying."
+	},
+	"src/lib/components/chat/MessageRow.svelte": {
+		"occurrences": [
+			"<span title={t('chat.header.federatedBadge', { domain: federatedDomain })}>",
+			"<span title={t('chat.row.delivered')}>"
+		],
+		"reason": "Legacy raw HTML title attribute frozen by #710 C3; replace with accessible <Tooltip> or visible label when modifying."
+	},
+	"src/lib/components/drive/CompareView.svelte": {
+		"occurrences": [
+			"<embed title={fileName}>",
+			"<embed title={fileName}>"
+		],
+		"reason": "Legacy raw HTML title attribute frozen by #710 C3; replace with accessible <Tooltip> or visible label when modifying."
+	},
+	"src/lib/components/drive/SecureViewer.svelte": {
+		"occurrences": [
+			"<embed title={version.name}>"
+		],
+		"reason": "Legacy raw HTML title attribute frozen by #710 C3; replace with accessible <Tooltip> or visible label when modifying."
+	},
+	"src/lib/components/mail/MailRow.svelte": {
+		"occurrences": [
+			"<span title={t('inbox.smime_verified')}>"
+		],
+		"reason": "Legacy raw HTML title attribute frozen by #710 C3; replace with accessible <Tooltip> or visible label when modifying."
+	},
+	"src/lib/components/mail/MessageCard.svelte": {
+		"occurrences": [
+			"<span title={t('inbox.encrypted_indicator')}>",
+			"<span title={t('inbox.smime_verified_qualifier')}>"
+		],
+		"reason": "Legacy raw HTML title attribute frozen by #710 C3; replace with accessible <Tooltip> or visible label when modifying."
+	},
+	"src/lib/components/mail/SenderCard.svelte": {
+		"occurrences": [
+			"<button title={isVip ? t('inbox.unmark_vip') : t('inbox.mark_vip')}>"
+		],
+		"reason": "Legacy raw HTML title attribute frozen by #710 C3; replace with accessible <Tooltip> or visible label when modifying."
+	},
+	"src/lib/components/meet/RecordingsList.svelte": {
+		"occurrences": [
+			"<p title={r.error ?? ''}>"
+		],
+		"reason": "Legacy raw HTML title attribute frozen by #710 C3; replace with accessible <Tooltip> or visible label when modifying."
+	},
+	"src/lib/components/ui/Avatar.svelte": {
+		"occurrences": [
+			"<span title={name}>"
+		],
+		"reason": "Legacy raw HTML title attribute frozen by #710 C3; replace with accessible <Tooltip> or visible label when modifying."
+	},
+	"src/lib/components/ui/Dialog.svelte": {
+		"occurrences": [
+			"<span title={titleHtmlAttr}>"
+		],
+		"reason": "Legacy raw HTML title attribute frozen by #710 C3; replace with accessible <Tooltip> or visible label when modifying."
+	},
+	"src/routes/admin/(access)/user-risk/+page.svelte": {
+		"occurrences": [
+			"<span title={r.email}>"
+		],
+		"reason": "Legacy raw HTML title attribute frozen by #710 C3; replace with accessible <Tooltip> or visible label when modifying."
+	},
+	"src/routes/admin/(identity)/conditional-access/auth-strengths/+page.svelte": {
+		"occurrences": [
+			"<span title={s.name}>"
+		],
+		"reason": "Legacy raw HTML title attribute frozen by #710 C3; replace with accessible <Tooltip> or visible label when modifying."
+	},
+	"src/routes/admin/(identity)/conditional-access/coverage/+page.svelte": {
+		"occurrences": [
+			"<a title={s.policy_name}>",
+			"<a title={s.shadowed_by_name}>"
+		],
+		"reason": "Legacy raw HTML title attribute frozen by #710 C3; replace with accessible <Tooltip> or visible label when modifying."
+	},
+	"src/routes/admin/(identity)/conditional-access/named-locations/+page.svelte": {
+		"occurrences": [
+			"<span title={loc.name}>"
+		],
+		"reason": "Legacy raw HTML title attribute frozen by #710 C3; replace with accessible <Tooltip> or visible label when modifying."
+	},
+	"src/routes/admin/(identity)/device-lockdown/+page.svelte": {
+		"occurrences": [
+			"<button title={dr.user_display_name ?? dr.user_email}>",
+			"<span title={dr.requested_at}>"
+		],
+		"reason": "Legacy raw HTML title attribute frozen by #710 C3; replace with accessible <Tooltip> or visible label when modifying."
+	},
+	"src/routes/admin/(identity)/terms-of-use/+page.svelte": {
+		"occurrences": [
+			"<span title={d.name}>"
+		],
+		"reason": "Legacy raw HTML title attribute frozen by #710 C3; replace with accessible <Tooltip> or visible label when modifying."
+	},
+	"src/routes/admin/(logs)/threats/+page.svelte": {
+		"occurrences": [
+			"<div title={f.risk}>"
+		],
+		"reason": "Legacy raw HTML title attribute frozen by #710 C3; replace with accessible <Tooltip> or visible label when modifying."
+	},
+	"src/routes/admin/(mail)/background-jobs/+page.svelte": {
+		"occurrences": [
+			"<span title={item.label || ''}>",
+			"<span title={item.lastError || ''}>"
+		],
+		"reason": "Legacy raw HTML title attribute frozen by #710 C3; replace with accessible <Tooltip> or visible label when modifying."
+	},
+	"src/routes/admin/(mail)/dmarc/+page.svelte": {
+		"occurrences": [
+			"<div title={d.date + ': Pass ' + d.pass + ', Fail ' + d.fail + ', None ' + d.none}>"
+		],
+		"reason": "Legacy raw HTML title attribute frozen by #710 C3; replace with accessible <Tooltip> or visible label when modifying."
+	},
+	"src/routes/admin/(mail)/reports/+page.svelte": {
+		"occurrences": [
+			"<div title={d.date}>"
+		],
+		"reason": "Legacy raw HTML title attribute frozen by #710 C3; replace with accessible <Tooltip> or visible label when modifying."
+	},
+	"src/routes/admin/(mail)/trace/+page.svelte": {
+		"occurrences": [
+			"<button title={r.messageId}>"
+		],
+		"reason": "Legacy raw HTML title attribute frozen by #710 C3; replace with accessible <Tooltip> or visible label when modifying."
+	},
+	"src/routes/admin/(system)/welcome-email/+page.svelte": {
+		"occurrences": [
+			"<Button title={isMac ? '⌘S' : 'Ctrl+S'}>",
+			"<Button title={t('admin.welcome_email.test_hint', { lang: langLabel(active), email: adminEmail })}>"
+		],
+		"reason": "Legacy raw HTML title attribute frozen by #710 C3; replace with accessible <Tooltip> or visible label when modifying."
+	},
+	"src/routes/admin/+layout.svelte": {
+		"occurrences": [
+			"<button title={consoleLabel(c.id)}>",
+			"<button title={t('admin.assist.title')}>"
+		],
+		"reason": "Legacy raw HTML title attribute frozen by #710 C3; replace with accessible <Tooltip> or visible label when modifying."
+	},
+	"src/routes/admin/+page.svelte": {
+		"occurrences": [
+			"<span title={r.details ?? ''}>"
+		],
+		"reason": "Legacy raw HTML title attribute frozen by #710 C3; replace with accessible <Tooltip> or visible label when modifying."
+	},
+	"src/routes/recover/+page.svelte": {
+		"occurrences": [
+			"<span title=\"Protected by litigation hold\">"
+		],
+		"reason": "Legacy raw HTML title attribute frozen by #710 C3; replace with accessible <Tooltip> or visible label when modifying."
+	}
+};
+
+assertRatchetBaselineWellFormed(RAW_TITLE_ATTR_BASELINE, 'no-raw-title-attr');
+assertRatchetBaselineFilesExist(RAW_TITLE_ATTR_BASELINE, webmailRootDir, 'no-raw-title-attr');
+
+/**
+ * Exact-occurrence ratchet over legacy raw HTML `title` attributes in Svelte
+ * templates. Allows WCAG-required `<iframe title=...>` and semantic component
+ * `title` props (`Dialog`, `Card`, `EmptyState`, etc.) while blocking new raw
+ * native tooltips on HTML/SVG/Math elements, `<svelte:element>`, and HTML-attr
+ * forwarding UI primitives.
+ */
+export const ratchetedNoRawTitleAttrRule = {
+	meta: {
+		type: 'problem',
+		docs: {
+			description:
+				'Block new raw HTML title attributes in Svelte templates (exact-occurrence ratchet over legacy sites; use accessible <Tooltip> or visible labels instead).',
+		},
+		schema: RATCHET_RULE_SCHEMA,
+		messages: RATCHET_RULE_MESSAGES,
+	},
+	create(context) {
+		const relPath = resolveWebmailSrcRelPath(context);
+		if (!relPath) return {};
+		if (/\.(test|spec)\.(svelte|[cm]?[jt]s)$/.test(relPath) || relPath.includes('/__tests__/')) {
+			return {};
+		}
+		const options = context.options[0] ?? {};
+		const activeBaseline = options.baseline ?? RAW_TITLE_ATTR_BASELINE;
+		const captured = [];
+
+		return {
+			SvelteElement(node) {
+				const tag = context.sourceCode.getText(node.name);
+				const kind = node.kind;
+				const isTarget =
+					((kind === 'html' || kind === 'svg' || kind === 'math') && tag.toLowerCase() !== 'iframe') ||
+					(kind === 'special' && tag === 'svelte:element') ||
+					(kind === 'component' && HTML_ATTR_FORWARDING_COMPONENTS.has(tag));
+				if (!isTarget) return;
+
+				for (const attr of node.startTag?.attributes ?? []) {
+					const isTitle =
+						(attr.type === 'SvelteAttribute' && attr.key?.name?.toLowerCase() === 'title') ||
+						(attr.type === 'SvelteShorthandAttribute' && attr.key?.name === 'title');
+					if (!isTitle) continue;
+					const attrText = context.sourceCode.getText(attr).replace(/\s+/g, ' ').trim();
+					captured.push({ node: attr, loc: attr.loc, fp: `<${tag} ${attrText}>` });
+				}
+			},
+			'Program:exit'(node) {
+				reportRatchetedOccurrences(context, {
+					captured,
+					activeBaseline,
+					relPath,
+					messageNoun: 'Raw HTML title attribute',
+					fixGuidance:
+						'Replace with an accessible <Tooltip> (WCAG 1.4.13) or visible/aria-label text instead of native title tooltips.',
+					fallbackLoc: node.loc,
+				});
+			},
+		};
+	},
+};
+
 export const setjoinRatchetPlugin = {
 	rules: {
 		'require-each-key': ratchetedRequireEachKeyRule,
 		'prefer-svelte-reactivity': ratchetedPreferSvelteReactivityRule,
+		'no-raw-title-attr': ratchetedNoRawTitleAttrRule,
 	},
 };

@@ -72,7 +72,7 @@
 		display: flex;
 		align-items: flex-start;
 		justify-content: center;
-		padding: 9vh 16px 16px;
+		padding: 9vh var(--space-4) var(--space-4);
 		animation: sj-fade-in var(--duration-fast) var(--ease-out);
 	}
 	.sj-dialog {
@@ -80,7 +80,7 @@
 		border-radius: var(--radius-lg);
 		box-shadow: var(--shadow-lg);
 		width: 100%;
-		max-width: 440px;
+		max-width: var(--dialog-width);
 		font-family: var(--font-sans);
 		overflow: hidden;
 		outline: none;
@@ -95,13 +95,13 @@
 		max-height: 82vh;
 	}
 	.sj-dialog--wide {
-		max-width: 640px;
+		max-width: var(--dialog-width-wide);
 	}
 	.sj-dialog__head {
 		display: flex;
 		align-items: center;
 		justify-content: space-between;
-		padding: 14px 20px 0;
+		padding: calc(var(--space-3) + var(--space-0-5)) var(--space-5) 0;
 	}
 	.sj-dialog__title {
 		font-size: var(--text-lg);
@@ -114,8 +114,8 @@
 		background: transparent;
 		cursor: pointer;
 		color: var(--text-tertiary);
-		width: 28px;
-		height: 28px;
+		width: calc(var(--space-6) + var(--space-1));
+		height: calc(var(--space-6) + var(--space-1));
 		border-radius: var(--radius-sm);
 		display: flex;
 		align-items: center;
@@ -130,7 +130,7 @@
 		box-shadow: var(--focus-ring);
 	}
 	.sj-dialog__body {
-		padding: 12px 20px 20px;
+		padding: var(--space-3) var(--space-5) var(--space-5);
 		font-size: var(--text-sm);
 		color: var(--text-secondary);
 		line-height: var(--leading-normal);
@@ -143,8 +143,8 @@
 	.sj-dialog__footer {
 		display: flex;
 		justify-content: flex-end;
-		gap: 8px;
-		padding: 12px 20px;
+		gap: var(--space-2);
+		padding: var(--space-3) var(--space-5);
 		border-top: 1px solid var(--border-subtle);
 		background: var(--gray-25);
 		flex: 0 0 auto;
