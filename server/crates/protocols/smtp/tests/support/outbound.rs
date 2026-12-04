@@ -53,7 +53,9 @@ fn tls_server(case: &Value) -> Arc<tokio_rustls::rustls::ServerConfig> {
         .unwrap();
     let key = PrivateKeyDer::from_pem_slice(key).unwrap();
     Arc::new(
-        ServerConfig::builder()
+        ServerConfig::builder_with_provider(setjoin_tls::standard_server_provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
             .with_no_client_auth()
             .with_single_cert(cert, key)
             .unwrap(),

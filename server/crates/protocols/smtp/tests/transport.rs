@@ -896,7 +896,9 @@ async fn tls_rpt_post_tls_smtp_550_is_not_classified_as_tls_failure() {
     ))
     .unwrap();
     let tls_cfg = Arc::new(
-        ServerConfig::builder()
+        ServerConfig::builder_with_provider(setjoin_tls::standard_server_provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
             .with_no_client_auth()
             .with_single_cert(cert, key)
             .unwrap(),
