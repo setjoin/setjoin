@@ -203,7 +203,7 @@ impl OutboundWorker {
     /// Override the per-MX PQC negative-cache TTL (default 24h).
     pub fn with_pqc_cache_ttl(mut self, ttl: Duration) -> Self {
         self.pqc_cache
-            .lock()
+            .get_mut()
             .unwrap_or_else(|e| e.into_inner())
             .set_ttl(ttl);
         self
