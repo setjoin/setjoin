@@ -2,6 +2,7 @@
 -- oauth_client AgentGrant and rotating refresh token family (#720).
 -- Never raises on validation/PKCE failures once a request row is locked, so
 -- burning consumed_at and recording the audit row always commits.
+-- audit: EXEMPT OAuth 2.1 authorization code exchanger logs metadata-only oauth.token.code to agent_audit_log (#720)
 CREATE OR REPLACE FUNCTION agent_oauth_code_exchange(
   p_user_id BIGINT,
   p_code_hash TEXT,

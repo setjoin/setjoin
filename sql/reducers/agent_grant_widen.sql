@@ -1,6 +1,7 @@
 -- Update or widen an owned active AgentGrant.
 -- Adding any scope or enabling allow_delegated_mailboxes requires consuming a
 -- fresh single-use 'agent.grant.widen' step-up token from mfa_reauth_step_ups.
+-- audit: EXEMPT agent access lifecycle reducer records metadata-only audit directly in agent_audit_log (#719)
 CREATE OR REPLACE FUNCTION agent_grant_widen(
   p_user_id BIGINT,
   p_claims JSONB,

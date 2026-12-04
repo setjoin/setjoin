@@ -47,6 +47,6 @@ Endpoint outages do not roll back the accepted business mutation.
 Verify locally with:
 
 ```bash
-bash scripts/ci/verify-architecture-r3.sh --doctor
-bash scripts/ci/verify-architecture-r3.sh webhook-outbox
+(cd server && cargo test --locked -p setjoin-platform)
+pg_prove -d mailserver_test sql/tests/webhook*.pg
 ```

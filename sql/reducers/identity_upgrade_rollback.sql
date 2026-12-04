@@ -1,3 +1,4 @@
+-- audit: EXEMPT IdP-sync/JIT machine flow keyed to external provider events
 CREATE OR REPLACE FUNCTION identity_upgrade_rollback(
  p_actor BIGINT,p_reason TEXT
 ) RETURNS JSONB
