@@ -1323,6 +1323,68 @@ class RustChangedCoverageTests(unittest.TestCase):
         big_lines = scanner.find_cfg_test_lines(big)
         self.assertEqual(big_lines, {10001, 10002})
 
+    def test_declaration_only_cfg_test_addition_is_not_unattributed(self):
+        real_cfg = ROOT / "config/rust-coverage-exclusions.json"
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            lib = tmp / "server/crates/contracts/src/lib.rs"
+            lib.parent.mkdir(parents=True)
+            lib.write_text(
+                "pub mod ids;\n\n// trailing comment\n#[cfg(test)]\nmod proptest_test;\n",
+                encoding="utf-8",
+            )
+            diff = tmp / "changes.diff"
+            diff.write_text(
+                "+++ b/server/crates/contracts/src/lib.rs\n@@ -1,0 +2,4 @@\n",
+                encoding="utf-8",
+            )
+            cov = tmp / "cov.json"
+            cov.write_text(
+                json.dumps(
+                    {
+                        "data": [
+                            {
+                                "files": [
+                                    {
+                                        "filename": "server/crates/contracts/src/ids.rs",
+                                        "segments": [[1, 1, 1, True, True, False]],
+                                    }
+                                ]
+                            }
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            out = tmp / "out.json"
+            res = subprocess.run(
+                [
+                    sys.executable,
+                    str(REPORTER),
+                    "--root",
+                    str(tmp),
+                    "--diff-file",
+                    str(diff),
+                    "--coverage",
+                    str(cov),
+                    "--config",
+                    str(real_cfg),
+                    "--mode",
+                    "enforce",
+                    "--output",
+                    str(out),
+                ],
+                cwd=str(tmp),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            doc = json.loads(out.read_text())
+            self.assertEqual(doc["status"], "pass")
+            self.assertEqual(doc["unattributedFiles"], [])
+            self.assertTrue(doc["noExecutableChanges"])
+
 
 if __name__ == "__main__":
     unittest.main()

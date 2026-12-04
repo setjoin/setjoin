@@ -4,7 +4,7 @@
   "authority": "docs/architecture.md",
   "collisionBaselines": {
     "admin": {
-      "baseCommit": "324b4012fb8efee9060af9da503b3b280cddb9f4",
+      "baseCommit": "cae5f66f4a840a16960e91d8397c5337cbe45969",
       "releasedRef": "main",
       "candidatePaths": [
         "webmail/src/lib/admin/client.ts",

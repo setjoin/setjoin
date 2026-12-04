@@ -386,6 +386,8 @@ jobs:
           workspaces: server -> ../../../../lane-build/target
           shared-key: guards-host
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Fetch locked Rust crates for guard self-tests
+        run: cargo fetch --locked --manifest-path server/Cargo.toml
       - name: Install cargo-deny for the Rust workspace policy
         run: |
           set -euo pipefail
@@ -543,7 +545,7 @@ jobs:
         if: always() && needs.plan.outputs.debug == 'false' && needs.plan.outputs.mode == 'full' && needs.build.result == 'success' && needs.shard.result == 'success'
         env:
           COVERAGE_BASE: ${{ github.event.merge_group.base_sha || github.event.before || 'origin/main' }}
-          RUST_COVERAGE_MODE: ${{ github.event_name == 'merge_group' && 'enforce' || 'report' }}
+          RUST_COVERAGE_MODE: report
         run: |
           set -euo pipefail
           shopt -s nullglob

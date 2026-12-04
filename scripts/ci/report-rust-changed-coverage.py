@@ -379,11 +379,22 @@ def main(argv: list[str] | None = None) -> int:
         lines = set(changed[filename])
         disk_path = args.root / filename
         if disk_path.is_file():
-            cfg_test_lines = find_cfg_test_lines(
-                disk_path.read_text(encoding="utf-8", errors="replace")
-            )
+            src_text = disk_path.read_text(encoding="utf-8", errors="replace")
+            cfg_test_lines = find_cfg_test_lines(src_text)
             if cfg_test_lines:
                 lines -= cfg_test_lines
+            src_lines = src_text.splitlines()
+            lines = {
+                ln
+                for ln in lines
+                if not (
+                    1 <= ln <= len(src_lines)
+                    and (
+                        not src_lines[ln - 1].strip()
+                        or src_lines[ln - 1].lstrip().startswith("//")
+                    )
+                )
+            }
         if not lines:
             continue
         hits = coverage_by_file.get(filename)

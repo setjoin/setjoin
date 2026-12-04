@@ -15,12 +15,13 @@ if [[ "${1:-}" == "--self-test" ]]; then
   tmp="$(mktemp -d)"
   trap 'rm -rf "$tmp"' EXIT
   printf '{"schemaVersion":1,"scope":["server/crates/"],"extensions":[".rs"],"exclude":[123],"critical":[]}\n' >"$tmp/bad-config.json"
-  if python3 - "$tmp/bad-config.json" >/dev/null 2>&1 <<'PY'
+  rc=0
+  python3 - "$tmp/bad-config.json" >/dev/null 2>&1 <<'PY' || rc=$?
 import json, sys
 c = json.load(open(sys.argv[1]))
 assert all(isinstance(e, dict) and e.get("pattern") and e.get("reason") for e in c["exclude"])
 PY
-  then
+  if [[ "$rc" -eq 0 ]]; then
     echo "rust-changed-coverage self-test: undocumented exclusion entry was accepted" >&2
     exit 1
   fi
