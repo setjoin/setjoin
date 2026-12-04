@@ -6,9 +6,10 @@ impl AuthServer {
         let deny = |status, detail| {
             let mut r = Self::failure(status, detail, "");
             if status == 401 {
-                r.headers_mut().insert(
+                set_header(
+                    r.headers_mut(),
                     "www-authenticate",
-                    "Bearer realm=\"authserver\"".parse().unwrap(),
+                    &("Bearer realm=\"authserver\""),
                 );
             }
             r
@@ -30,15 +31,16 @@ impl AuthServer {
         let path = req.uri().path().to_owned();
         let (headers, scheme) = Self::csrf_context(&req);
         if !setjoin_authz::csrf::allows(&headers, scheme) {
-            return Response::builder()
-                .status(403)
-                .header("content-type", "application/problem+json")
-                .body(body(problem::middleware(
+            return finish_response(
+                Response::builder()
+                    .status(403)
+                    .header("content-type", "application/problem+json"),
+                body(problem::middleware(
                     403,
                     "csrf_failed",
                     "CSRF validation failed",
-                )))
-                .unwrap();
+                )),
+            );
         }
         if session.claims().get("act").is_some_and(|v| !v.is_null()) {
             return Self::totp_problem(
@@ -83,7 +85,7 @@ impl AuthServer {
         };
         match result {
             setjoin_pg::CommandOutcome::Committed(s) if s == "removed" => {
-                Response::builder().status(204).body(body("")).unwrap()
+                finish_response(Response::builder().status(204), body(""))
             }
             setjoin_pg::CommandOutcome::Committed(s) => {
                 let (status, detail, notes) = if s == "not_enabled" {
@@ -104,12 +106,10 @@ impl AuthServer {
                     "TOTP removal outcome unavailable. Inspect the operation before retrying.",
                     &path,
                 );
-                r.headers_mut().insert(
+                set_header(
+                    r.headers_mut(),
                     "x-operation-id",
-                    uuid::Uuid::from_bytes(operation.0)
-                        .to_string()
-                        .parse()
-                        .unwrap(),
+                    &(uuid::Uuid::from_bytes(operation.0).to_string()),
                 );
                 r
             }
@@ -121,12 +121,13 @@ impl AuthServer {
         if let Some(c) = code {
             p = p.code(c);
         }
-        Response::builder()
-            .status(status)
-            .header("content-type", "application/problem+json")
-            .header("cache-control", "no-store")
-            .body(body(p.body()))
-            .unwrap()
+        finish_response(
+            Response::builder()
+                .status(status)
+                .header("content-type", "application/problem+json")
+                .header("cache-control", "no-store"),
+            body(p.body()),
+        )
     }
 }
 
@@ -140,15 +141,16 @@ impl AuthServer {
         let ip = self.client_ip(&req).to_string();
         let (headers, scheme) = Self::csrf_context(&req);
         if !setjoin_authz::csrf::allows(&headers, scheme) {
-            return Response::builder()
-                .status(403)
-                .header("content-type", "application/problem+json")
-                .body(body(problem::middleware(
+            return finish_response(
+                Response::builder()
+                    .status(403)
+                    .header("content-type", "application/problem+json"),
+                body(problem::middleware(
                     403,
                     "csrf_failed",
                     "CSRF validation failed",
-                )))
-                .unwrap();
+                )),
+            );
         }
         if session.claims().get("act").is_some_and(|v| !v.is_null()) {
             return Self::totp_problem(
@@ -217,12 +219,10 @@ impl AuthServer {
                     "TOTP step-up outcome unavailable. Inspect the operation before retrying.",
                     &path,
                 );
-                r.headers_mut().insert(
+                set_header(
+                    r.headers_mut(),
                     "x-operation-id",
-                    uuid::Uuid::from_bytes(operation.0)
-                        .to_string()
-                        .parse()
-                        .unwrap(),
+                    &(uuid::Uuid::from_bytes(operation.0).to_string()),
                 );
                 r
             }
@@ -232,9 +232,8 @@ impl AuthServer {
 
 impl AuthServer {
     pub(super) fn totp_reauth(path: &str) -> Response<Body> {
-        Response::builder().status(403).header("content-type","application/problem+json").header("cache-control","no-store")
-            .body(body(problem::Problem::new(403,"prove possession at /auth/mfa/reauth (or the possession endpoints for C1 accounts) and retry with the issued reauth_token")
-                .kind("https://setjoin.com/errors/reauth-required").title("Re-authentication required").instance(path).remediation("reauth").code("reauth_required").body())).unwrap()
+        finish_response(Response::builder().status(403).header("content-type","application/problem+json").header("cache-control","no-store"), body(problem::Problem::new(403,"prove possession at /auth/mfa/reauth (or the possession endpoints for C1 accounts) and retry with the issued reauth_token")
+                .kind("https://setjoin.com/errors/reauth-required").title("Re-authentication required").instance(path).remediation("reauth").code("reauth_required").body()))
     }
     pub(super) async fn totp_setup(&self, req: Request<Body>) -> Response<Body> {
         let staged = match self.threat_stage(req, http_threat::Route::Anonymous).await {
@@ -316,12 +315,10 @@ impl AuthServer {
                     "TOTP setup outcome unavailable. Inspect the operation before retrying.",
                     &path,
                 );
-                r.headers_mut().insert(
+                set_header(
+                    r.headers_mut(),
                     "x-operation-id",
-                    uuid::Uuid::from_bytes(operation.0)
-                        .to_string()
-                        .parse()
-                        .unwrap(),
+                    &(uuid::Uuid::from_bytes(operation.0).to_string()),
                 );
                 r
             }
@@ -329,9 +326,7 @@ impl AuthServer {
         };
         if head {
             if let Some(n) = response.body().size_hint().exact().filter(|n| *n > 0) {
-                response
-                    .headers_mut()
-                    .insert("content-length", n.to_string().parse().unwrap());
+                set_header(response.headers_mut(), "content-length", &(n.to_string()));
             }
             *response.body_mut() = body("");
         }
@@ -361,15 +356,16 @@ impl AuthServer {
         let ip = self.client_ip(&req).to_string();
         let (headers, scheme) = Self::csrf_context(&req);
         if !setjoin_authz::csrf::allows(&headers, scheme) {
-            return Response::builder()
-                .status(403)
-                .header("content-type", "application/problem+json")
-                .body(body(problem::middleware(
+            return finish_response(
+                Response::builder()
+                    .status(403)
+                    .header("content-type", "application/problem+json"),
+                body(problem::middleware(
                     403,
                     "csrf_failed",
                     "CSRF validation failed",
-                )))
-                .unwrap();
+                )),
+            );
         }
         if session.claims().get("act").is_some_and(|v| !v.is_null()) {
             return Self::totp_problem(
@@ -407,7 +403,7 @@ impl AuthServer {
         };
         match totp::confirm(&self.auth_db, &session, token, id, code, &ip).await {
             setjoin_pg::CommandOutcome::Committed(v) => match v["status"].as_str() {
-                Some("confirmed") => Response::builder().status(204).body(body("")).unwrap(),
+                Some("confirmed") => finish_response(Response::builder().status(204), body("")),
                 Some("invalid_code") => Self::failure(401, "invalid code", &path),
                 Some("reauth_gate") => {
                     totp::audit(
@@ -444,12 +440,10 @@ impl AuthServer {
                     "TOTP confirmation outcome unavailable. Inspect the operation before retrying.",
                     &path,
                 );
-                r.headers_mut().insert(
+                set_header(
+                    r.headers_mut(),
                     "x-operation-id",
-                    uuid::Uuid::from_bytes(operation.0)
-                        .to_string()
-                        .parse()
-                        .unwrap(),
+                    &(uuid::Uuid::from_bytes(operation.0).to_string()),
                 );
                 r
             }
@@ -509,11 +503,12 @@ impl AuthServer {
                 .as_str()
                 .filter(|s| !s.is_empty())
                 .unwrap_or("Refresh current state, resolve the conflict, and retry.");
-            Response::builder()
-                .status(409)
-                .header("content-type", "application/problem+json")
-                .header("cache-control", "no-store")
-                .body(body(
+            finish_response(
+                Response::builder()
+                    .status(409)
+                    .header("content-type", "application/problem+json")
+                    .header("cache-control", "no-store"),
+                body(
                     problem::Problem::new(409, "conflict")
                         .kind("https://setjoin.com/problems/reducer/bz235")
                         .instance(path)
@@ -521,8 +516,8 @@ impl AuthServer {
                         .code("BZ235")
                         .retryable(false)
                         .body(),
-                ))
-                .unwrap()
+                ),
+            )
         } else {
             Self::failure(409, detail, path)
         }
@@ -575,7 +570,7 @@ impl AuthServer {
                 Some("bound")=>Self::totp_problem(409,"this proof already authorized a different enrollment; sign in again for a fresh proof",Some("proof_already_bound"),&path),
                 _=>Self::failure(500,"totp setup failed",&path)
             },
-            setjoin_pg::CommandOutcome::Unknown{operation}=>{let mut r=Self::failure(503,"TOTP setup outcome unavailable. Inspect the operation before retrying.",&path);r.headers_mut().insert("x-operation-id",uuid::Uuid::from_bytes(operation.0).to_string().parse().unwrap());r},
+            setjoin_pg::CommandOutcome::Unknown{operation}=>{let mut r=Self::failure(503,"TOTP setup outcome unavailable. Inspect the operation before retrying.",&path);set_header(r.headers_mut(), "x-operation-id", &(uuid::Uuid::from_bytes(operation.0).to_string()));r},
             setjoin_pg::CommandOutcome::RolledBack(setjoin_pg::Rejection::Unavailable)=>Self::failure(503,"identity mint fence unavailable",&path),
             _=>Self::failure(500,"totp setup failed",&path)
         }
@@ -746,7 +741,7 @@ impl AuthServer {
             Ok((true, true)) => {
                 return Err(Self::failure(503, "conditional access context unavailable", path))
             }
-            Ok((false, _)) => return Err(Response::builder().status(409).header("content-type","application/problem+json").header("cache-control","no-store").body(body(problem::Problem::new(409,"Sign-in is temporarily fenced while identity transition security effects converge.").kind("https://setjoin.com/errors/conflict").instance(path).body())).unwrap()),
+            Ok((false, _)) => return Err(finish_response(Response::builder().status(409).header("content-type","application/problem+json").header("cache-control","no-store"), body(problem::Problem::new(409,"Sign-in is temporarily fenced while identity transition security effects converge.").kind("https://setjoin.com/errors/conflict").instance(path).body()))),
             Err(login::AdmissionFailure::AccountType(_)) => {
                 return Err(Self::failure(500, "account type resolution failed", path))
             }
@@ -843,10 +838,11 @@ impl AuthServer {
             200,
             json!({"access_token":tokens.access,"refresh_token":tokens.refresh,"expires_in":self.config.access_seconds}),
         );
-        r.headers_mut().insert(
-            "set-cookie",
-            self.access_cookie_header(&tokens.access, secure, &tokens.persist, false),
-        );
+        if let Ok(cookie) =
+            self.access_cookie_header(&tokens.access, secure, &tokens.persist, false)
+        {
+            r.headers_mut().insert("set-cookie", cookie);
+        }
         r
     }
     pub(super) async fn totp_verify(&self, req: Request<Body>) -> Response<Body> {
@@ -930,12 +926,10 @@ impl AuthServer {
                     "TOTP verification outcome unavailable. Inspect the operation before retrying.",
                     &path,
                 );
-                r.headers_mut().insert(
+                set_header(
+                    r.headers_mut(),
                     "x-operation-id",
-                    uuid::Uuid::from_bytes(operation.0)
-                        .to_string()
-                        .parse()
-                        .unwrap(),
+                    &(uuid::Uuid::from_bytes(operation.0).to_string()),
                 );
                 return r;
             }
@@ -1017,12 +1011,10 @@ impl AuthServer {
                     "Token issuance outcome unavailable. Look up the operation before retrying.",
                     &path,
                 );
-                r.headers_mut().insert(
+                set_header(
+                    r.headers_mut(),
                     "x-operation-id",
-                    uuid::Uuid::from_bytes(operation.0)
-                        .to_string()
-                        .parse()
-                        .unwrap(),
+                    &(uuid::Uuid::from_bytes(operation.0).to_string()),
                 );
                 return r;
             }
@@ -1161,12 +1153,16 @@ impl AuthServer {
                             match totp::CompletionUser::load(&self.auth_db, pending_ref).await {
                                 Ok(Some(u)) => u,
                                 Err(_) => {
-                                    *failure.lock().unwrap() =
+                                    *failure
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner) =
                                         Some(Self::failure(500, "internal error", path_ref));
                                     return Err(json!({"status":"completion_reply"}));
                                 }
                                 _ => {
-                                    *failure.lock().unwrap() =
+                                    *failure
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner) =
                                         Some(Self::failure(401, "user not found", path_ref));
                                     return Err(json!({"status":"completion_reply"}));
                                 }
@@ -1198,7 +1194,9 @@ impl AuthServer {
                     {
                         Ok(t) => t,
                         Err(r) => {
-                            *failure.lock().unwrap() = Some(r);
+                            *failure
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(r);
                             return Err(json!({"status":"completion_reply"}));
                         }
                     };
@@ -1206,13 +1204,18 @@ impl AuthServer {
                         refresh: tokens.refresh.clone(),
                         lifetime: self.config.refresh_seconds,
                     };
-                    *output.lock().unwrap() = Some((user, tokens));
+                    *output
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((user, tokens));
                     Ok(anchor)
                 },
                 |result| {
                     let minted = result["status"] == "minted";
                     let prepared = if minted {
-                        prepared.lock().unwrap().clone()
+                        prepared
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .clone()
                     } else {
                         None
                     };
@@ -1239,11 +1242,24 @@ impl AuthServer {
         match result {
             setjoin_pg::CommandOutcome::Committed(v) => match v["status"].as_str() {
                 Some("minted") => {
-                    let (user, tokens) = prepared.lock().unwrap().take().expect("minted proposal");
+                    let Some((user, tokens)) = prepared
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .take()
+                    else {
+                        return Self::failure(500, "internal error", &path);
+                    };
                     Self::threat_user(self.mfa_response(tokens, secure), user.user())
                 }
                 Some("completion_reply") => {
-                    failed.lock().unwrap().take().expect("completion refusal")
+                    let Some(reply) = failed
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .take()
+                    else {
+                        return Self::failure(500, "internal error", &path);
+                    };
+                    reply
                 }
                 Some("identity_changed") => Self::totp_identity_changed(
                     &v,
@@ -1274,12 +1290,10 @@ impl AuthServer {
                     "TOTP enrollment outcome unavailable. Inspect the operation before retrying.",
                     &path,
                 );
-                r.headers_mut().insert(
+                set_header(
+                    r.headers_mut(),
                     "x-operation-id",
-                    uuid::Uuid::from_bytes(operation.0)
-                        .to_string()
-                        .parse()
-                        .unwrap(),
+                    &(uuid::Uuid::from_bytes(operation.0).to_string()),
                 );
                 r
             }
@@ -1311,12 +1325,10 @@ impl AuthServer {
                         "MFA challenge outcome unavailable. Inspect the operation before retrying.",
                         path,
                     );
-                    r.headers_mut().insert(
+                    set_header(
+                        r.headers_mut(),
                         "x-operation-id",
-                        uuid::Uuid::from_bytes(operation.0)
-                            .to_string()
-                            .parse()
-                            .unwrap(),
+                        &(uuid::Uuid::from_bytes(operation.0).to_string()),
                     );
                     return r;
                 }
@@ -1415,12 +1427,10 @@ impl AuthServer {
             }
             setjoin_pg::CommandOutcome::Unknown { operation } => {
                 let mut r=Self::failure(503,"Backup-code verification outcome unavailable. Inspect the operation before retrying.",&path);
-                r.headers_mut().insert(
+                set_header(
+                    r.headers_mut(),
                     "x-operation-id",
-                    uuid::Uuid::from_bytes(operation.0)
-                        .to_string()
-                        .parse()
-                        .unwrap(),
+                    &(uuid::Uuid::from_bytes(operation.0).to_string()),
                 );
                 return r;
             }
@@ -1528,12 +1538,10 @@ impl AuthServer {
                     "Token issuance outcome unavailable. Look up the operation before retrying.",
                     &path,
                 );
-                r.headers_mut().insert(
+                set_header(
+                    r.headers_mut(),
                     "x-operation-id",
-                    uuid::Uuid::from_bytes(operation.0)
-                        .to_string()
-                        .parse()
-                        .unwrap(),
+                    &(uuid::Uuid::from_bytes(operation.0).to_string()),
                 );
                 return r;
             }

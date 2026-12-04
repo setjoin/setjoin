@@ -1153,7 +1153,16 @@ async fn callback(
         ""
     };
     let finish = |mut response: Response<Body>| {
-        response.headers_mut().append("set-cookie",format!("m365_oauth_state=; Path=/admin/migration/m365; Max-Age=0; HttpOnly{secure}; SameSite=Lax").parse().unwrap());
+        let cookie = if secure.is_empty() {
+            hyper::header::HeaderValue::from_static(
+                "m365_oauth_state=; Path=/admin/migration/m365; Max-Age=0; HttpOnly; SameSite=Lax",
+            )
+        } else {
+            hyper::header::HeaderValue::from_static(
+                "m365_oauth_state=; Path=/admin/migration/m365; Max-Age=0; HttpOnly; Secure; SameSite=Lax",
+            )
+        };
+        response.headers_mut().append("set-cookie", cookie);
         response
     };
     let error = |status, message: &str| finish(text_error(status, message, c, id));
@@ -1235,10 +1244,11 @@ async fn callback(
     *response.status_mut() = hyper::StatusCode::FOUND;
     response.headers_mut().insert(
         "location",
-        "/admin/migration?m365_connected=true".parse().unwrap(),
+        hyper::header::HeaderValue::from_static("/admin/migration?m365_connected=true"),
     );
-    response
-        .headers_mut()
-        .insert("content-type", "text/html; charset=utf-8".parse().unwrap());
+    response.headers_mut().insert(
+        "content-type",
+        hyper::header::HeaderValue::from_static("text/html; charset=utf-8"),
+    );
     finish(response)
 }

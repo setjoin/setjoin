@@ -23,15 +23,16 @@ impl AuthServer {
         let ip = self.client_ip(&req).to_string();
         let (headers, scheme) = Self::csrf_context(&req);
         if !setjoin_authz::csrf::allows(&headers, scheme) {
-            return Response::builder()
-                .status(403)
-                .header("content-type", "application/problem+json")
-                .body(body(problem::middleware(
+            return finish_response(
+                Response::builder()
+                    .status(403)
+                    .header("content-type", "application/problem+json"),
+                body(problem::middleware(
                     403,
                     "csrf_failed",
                     "CSRF validation failed",
-                )))
-                .unwrap();
+                )),
+            );
         }
         let ct = req
             .headers()
@@ -43,11 +44,12 @@ impl AuthServer {
             .unwrap_or("")
             .trim();
         if !ct.eq_ignore_ascii_case("application/json") {
-            return Response::builder()
-                .status(415)
-                .header("content-type", "application/problem+json")
-                .header("cache-control", "no-store")
-                .body(body(
+            return finish_response(
+                Response::builder()
+                    .status(415)
+                    .header("content-type", "application/problem+json")
+                    .header("cache-control", "no-store"),
+                body(
                     problem::Problem::new(
                         415,
                         "this endpoint requires Content-Type: application/json",
@@ -57,8 +59,8 @@ impl AuthServer {
                     .code("unsupported_media_type")
                     .instance(&path)
                     .body(),
-                ))
-                .unwrap();
+                ),
+            );
         }
         if session.claims().get("act").is_some_and(|v| !v.is_null()) {
             totp::audit(
@@ -162,7 +164,7 @@ impl AuthServer {
                         "possession-capable account presented a password proof",
                     )
                     .await;
-                    Response::builder().status(403).header("content-type","application/problem+json").header("cache-control","no-store").body(body(problem::Problem::new(403,"this account proves possession with a TOTP code at POST /auth/mfa/possession/totp or a user-verified passkey assertion via POST /auth/mfa/possession/webauthn/begin + finish").kind("https://setjoin.com/errors/possession-proof-required").title("Possession proof required").code("possession_proof_required").remediation("possession").instance(&path).body())).unwrap()
+                    finish_response(Response::builder().status(403).header("content-type","application/problem+json").header("cache-control","no-store"), body(problem::Problem::new(403,"this account proves possession with a TOTP code at POST /auth/mfa/possession/totp or a user-verified passkey assertion via POST /auth/mfa/possession/webauthn/begin + finish").kind("https://setjoin.com/errors/possession-proof-required").title("Possession proof required").code("possession_proof_required").remediation("possession").instance(&path).body()))
                 }
                 Some("locked") => Self::failure(
                     429,
@@ -177,12 +179,10 @@ impl AuthServer {
                     "Re-authentication outcome unavailable. Inspect the operation before retrying.",
                     &path,
                 );
-                r.headers_mut().insert(
+                set_header(
+                    r.headers_mut(),
                     "x-operation-id",
-                    uuid::Uuid::from_bytes(operation.0)
-                        .to_string()
-                        .parse()
-                        .unwrap(),
+                    &(uuid::Uuid::from_bytes(operation.0).to_string()),
                 );
                 r
             }
@@ -222,15 +222,16 @@ impl AuthServer {
         let path = req.uri().path().to_owned();
         let (headers, scheme) = Self::csrf_context(&req);
         if !setjoin_authz::csrf::allows(&headers, scheme) {
-            return Response::builder()
-                .status(403)
-                .header("content-type", "application/problem+json")
-                .body(body(problem::middleware(
+            return finish_response(
+                Response::builder()
+                    .status(403)
+                    .header("content-type", "application/problem+json"),
+                body(problem::middleware(
                     403,
                     "csrf_failed",
                     "CSRF validation failed",
-                )))
-                .unwrap();
+                )),
+            );
         }
         let ct = req
             .headers()
@@ -242,11 +243,12 @@ impl AuthServer {
             .unwrap_or("")
             .trim();
         if !ct.eq_ignore_ascii_case("application/json") {
-            return Response::builder()
-                .status(415)
-                .header("content-type", "application/problem+json")
-                .header("cache-control", "no-store")
-                .body(body(
+            return finish_response(
+                Response::builder()
+                    .status(415)
+                    .header("content-type", "application/problem+json")
+                    .header("cache-control", "no-store"),
+                body(
                     problem::Problem::new(
                         415,
                         "this endpoint requires Content-Type: application/json",
@@ -256,8 +258,8 @@ impl AuthServer {
                     .code("unsupported_media_type")
                     .instance(&path)
                     .body(),
-                ))
-                .unwrap();
+                ),
+            );
         }
         if session.claims().get("act").is_some_and(|v| !v.is_null()) {
             return Self::push_problem(
@@ -316,12 +318,10 @@ impl AuthServer {
                     "TOTP possession outcome unavailable. Inspect the operation before retrying.",
                     &path,
                 );
-                r.headers_mut().insert(
+                set_header(
+                    r.headers_mut(),
                     "x-operation-id",
-                    uuid::Uuid::from_bytes(operation.0)
-                        .to_string()
-                        .parse()
-                        .unwrap(),
+                    &(uuid::Uuid::from_bytes(operation.0).to_string()),
                 );
                 r
             }
@@ -354,15 +354,16 @@ impl AuthServer {
         let ip = self.client_ip(&req).to_string();
         let (headers, scheme) = Self::csrf_context(&req);
         if !setjoin_authz::csrf::allows(&headers, scheme) {
-            return Response::builder()
-                .status(403)
-                .header("content-type", "application/problem+json")
-                .body(body(problem::middleware(
+            return finish_response(
+                Response::builder()
+                    .status(403)
+                    .header("content-type", "application/problem+json"),
+                body(problem::middleware(
                     403,
                     "csrf_failed",
                     "CSRF validation failed",
-                )))
-                .unwrap();
+                )),
+            );
         }
         if session.claims().get("act").is_some_and(|v| !v.is_null()) {
             return Self::push_problem(
@@ -416,12 +417,10 @@ impl AuthServer {
                     "Recovery-code outcome unavailable. Inspect the operation before retrying.",
                     &path,
                 );
-                r.headers_mut().insert(
+                set_header(
+                    r.headers_mut(),
                     "x-operation-id",
-                    uuid::Uuid::from_bytes(operation.0)
-                        .to_string()
-                        .parse()
-                        .unwrap(),
+                    &(uuid::Uuid::from_bytes(operation.0).to_string()),
                 );
                 r
             }
@@ -473,18 +472,16 @@ impl AuthServer {
         .await
         {
             setjoin_pg::CommandOutcome::Committed(v) => match v["status"].as_str() {
-                Some("registered") => Response::builder().status(204).body(body("")).unwrap(),
+                Some("registered") => finish_response(Response::builder().status(204), body("")),
                 Some("reauth" | "revoked") => Self::totp_reauth(path),
                 _ => Self::failure(500, "internal error", path),
             },
             setjoin_pg::CommandOutcome::Unknown { operation } => {
                 let mut r=Self::failure(503,"Native device registration outcome unavailable. Inspect the operation before retrying.",path);
-                r.headers_mut().insert(
+                set_header(
+                    r.headers_mut(),
                     "x-operation-id",
-                    uuid::Uuid::from_bytes(operation.0)
-                        .to_string()
-                        .parse()
-                        .unwrap(),
+                    &(uuid::Uuid::from_bytes(operation.0).to_string()),
                 );
                 r
             }
@@ -534,17 +531,18 @@ impl AuthServer {
         kind: &str,
         path: &str,
     ) -> Response<Body> {
-        Response::builder()
-            .status(status)
-            .header("content-type", "application/problem+json")
-            .header("cache-control", "no-store")
-            .body(body(
+        finish_response(
+            Response::builder()
+                .status(status)
+                .header("content-type", "application/problem+json")
+                .header("cache-control", "no-store"),
+            body(
                 problem::Problem::new(status, detail)
                     .kind(&format!("https://setjoin.com/errors/{kind}"))
                     .instance(path)
                     .body(),
-            ))
-            .unwrap()
+            ),
+        )
     }
     pub(super) fn push_problem(
         status: u16,
@@ -558,12 +556,13 @@ impl AuthServer {
         } else {
             p
         };
-        Response::builder()
-            .status(status)
-            .header("content-type", "application/problem+json")
-            .header("cache-control", "no-store")
-            .body(body(p.body()))
-            .unwrap()
+        finish_response(
+            Response::builder()
+                .status(status)
+                .header("content-type", "application/problem+json")
+                .header("cache-control", "no-store"),
+            body(p.body()),
+        )
     }
     pub(super) fn possession_target(
         operation: &str,
@@ -683,12 +682,10 @@ impl AuthServer {
                     "Push harvest outcome unavailable. Inspect the operation before retrying.",
                     &path,
                 );
-                r.headers_mut().insert(
+                set_header(
+                    r.headers_mut(),
                     "x-operation-id",
-                    uuid::Uuid::from_bytes(operation.0)
-                        .to_string()
-                        .parse()
-                        .unwrap(),
+                    &(uuid::Uuid::from_bytes(operation.0).to_string()),
                 );
                 return r;
             }
@@ -786,7 +783,7 @@ impl AuthServer {
         }
         match push::approve(&self.auth_db, &assertion).await {
             setjoin_pg::CommandOutcome::Committed(v) if v == "accepted" => {
-                Response::builder().status(204).body(body("")).unwrap()
+                finish_response(Response::builder().status(204), body(""))
             }
             setjoin_pg::CommandOutcome::Committed(_) => {
                 Self::failure(400, "invalid or expired challenge", &path)
@@ -797,12 +794,10 @@ impl AuthServer {
                     "Push approval outcome unavailable. Inspect the operation before retrying.",
                     &path,
                 );
-                r.headers_mut().insert(
+                set_header(
+                    r.headers_mut(),
                     "x-operation-id",
-                    uuid::Uuid::from_bytes(operation.0)
-                        .to_string()
-                        .parse()
-                        .unwrap(),
+                    &(uuid::Uuid::from_bytes(operation.0).to_string()),
                 );
                 r
             }
@@ -868,12 +863,10 @@ impl AuthServer {
                     "Push challenge outcome unavailable. Inspect the operation before retrying.",
                     &path,
                 );
-                r.headers_mut().insert(
+                set_header(
+                    r.headers_mut(),
                     "x-operation-id",
-                    uuid::Uuid::from_bytes(operation.0)
-                        .to_string()
-                        .parse()
-                        .unwrap(),
+                    &(uuid::Uuid::from_bytes(operation.0).to_string()),
                 );
                 r
             }
@@ -925,12 +918,10 @@ impl AuthServer {
                     }
                     setjoin_pg::CommandOutcome::Unknown { operation } => {
                         let mut reply=Self::failure(503,"Push challenge outcome unavailable. Inspect the operation before retrying.",path);
-                        reply.headers_mut().insert(
+                        set_header(
+                            reply.headers_mut(),
                             "x-operation-id",
-                            uuid::Uuid::from_bytes(operation.0)
-                                .to_string()
-                                .parse()
-                                .unwrap(),
+                            &(uuid::Uuid::from_bytes(operation.0).to_string()),
                         );
                         return reply;
                     }
@@ -970,12 +961,13 @@ impl AuthServer {
         if req.method() == Method::HEAD {
             reply = reply.header("content-length", text.len());
         }
-        reply
-            .body(body(if req.method() == Method::HEAD {
+        finish_response(
+            reply,
+            body(if req.method() == Method::HEAD {
                 ""
             } else {
                 text
-            }))
-            .unwrap()
+            }),
+        )
     }
 }

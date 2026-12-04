@@ -61,9 +61,9 @@
 	.sj-dtp {
 		display: flex;
 		flex-direction: column;
-		gap: 8px;
-		min-width: 220px;
-		padding: 12px;
+		gap: var(--space-2);
+		min-width: var(--datetime-picker-min-width);
+		padding: var(--space-3);
 		background: var(--surface-raised);
 		border: 1px solid var(--border-default);
 		border-radius: var(--radius-md);
@@ -73,7 +73,7 @@
 	.sj-dtp__field {
 		display: flex;
 		flex-direction: column;
-		gap: 5px;
+		gap: var(--field-stack-gap);
 	}
 	.sj-dtp__label {
 		font-size: var(--text-xs);
@@ -83,7 +83,7 @@
 	.sj-dtp__input,
 	.sj-dtp__select {
 		height: var(--control-height);
-		padding: 0 10px;
+		padding: 0 calc(var(--space-2) + var(--space-0-5));
 		width: 100%;
 		font-family: var(--font-mono);
 		font-size: var(--text-sm);
@@ -117,7 +117,7 @@
 		align-items: center;
 		justify-content: center;
 		height: var(--control-height-sm);
-		padding: 0 8px;
+		padding: 0 var(--space-2);
 		font-family: var(--font-sans);
 		font-size: var(--text-xs);
 		font-weight: var(--weight-medium);

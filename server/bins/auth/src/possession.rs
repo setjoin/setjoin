@@ -36,15 +36,16 @@ impl AuthServer {
     fn possession_media(req: &Request<Body>) -> Result<(), Response<Body>> {
         let (headers, scheme) = Self::csrf_context(req);
         if !setjoin_authz::csrf::allows(&headers, scheme) {
-            return Err(Response::builder()
-                .status(403)
-                .header("content-type", "application/problem+json")
-                .body(body(problem::middleware(
+            return Err(finish_response(
+                Response::builder()
+                    .status(403)
+                    .header("content-type", "application/problem+json"),
+                body(problem::middleware(
                     403,
                     "csrf_failed",
                     "CSRF validation failed",
-                )))
-                .unwrap());
+                )),
+            ));
         }
         let content = req
             .headers()
@@ -56,11 +57,12 @@ impl AuthServer {
             .unwrap_or("")
             .trim();
         if !content.eq_ignore_ascii_case("application/json") {
-            return Err(Response::builder()
-                .status(415)
-                .header("content-type", "application/problem+json")
-                .header("cache-control", "no-store")
-                .body(body(
+            return Err(finish_response(
+                Response::builder()
+                    .status(415)
+                    .header("content-type", "application/problem+json")
+                    .header("cache-control", "no-store"),
+                body(
                     problem::Problem::new(
                         415,
                         "this endpoint requires Content-Type: application/json",
@@ -70,8 +72,8 @@ impl AuthServer {
                     .code("unsupported_media_type")
                     .instance(req.uri().path())
                     .body(),
-                ))
-                .unwrap());
+                ),
+            ));
         }
         Ok(())
     }
@@ -164,17 +166,24 @@ impl AuthServer {
         };
         match possession::begin(&self.auth_db, &session, rp, get("operation"), target).await {
             setjoin_pg::CommandOutcome::Committed(value) => match value["status"].as_str() {
-                Some("created") => Response::builder()
-                    .status(200)
-                    .header("content-type", "application/json")
-                    .body(body(value["options"].as_str().unwrap().to_owned()))
-                    .unwrap(),
+                Some("created") => {
+                    let Some(options) = value["options"].as_str() else {
+                        return Self::failure(500, "internal error", &path);
+                    };
+                    finish_response(
+                        Response::builder()
+                            .status(200)
+                            .header("content-type", "application/json"),
+                        body(options.to_owned()),
+                    )
+                }
                 Some("revoked") => Self::totp_reauth(&path),
-                Some("cohort") => Response::builder()
-                    .status(403)
-                    .header("content-type", "application/problem+json")
-                    .header("cache-control", "no-store")
-                    .body(body(
+                Some("cohort") => finish_response(
+                    Response::builder()
+                        .status(403)
+                        .header("content-type", "application/problem+json")
+                        .header("cache-control", "no-store"),
+                    body(
                         problem::Problem::new(
                             403,
                             "no user-verified passkey is enrolled on this account",
@@ -185,8 +194,8 @@ impl AuthServer {
                         .remediation("possession")
                         .instance(&path)
                         .body(),
-                    ))
-                    .unwrap(),
+                    ),
+                ),
                 Some("locked") => Self::failure(
                     429,
                     "account locked due to too many failed proof attempts",
@@ -199,12 +208,10 @@ impl AuthServer {
             },
             setjoin_pg::CommandOutcome::Unknown { operation } => {
                 let mut reply=Self::failure(503,"Management ceremony outcome unavailable. Inspect the operation before retrying.",&path);
-                reply.headers_mut().insert(
+                set_header(
+                    reply.headers_mut(),
                     "x-operation-id",
-                    uuid::Uuid::from_bytes(operation.0)
-                        .to_string()
-                        .parse()
-                        .unwrap(),
+                    &(uuid::Uuid::from_bytes(operation.0).to_string()),
                 );
                 reply
             }
@@ -215,7 +222,7 @@ impl AuthServer {
 
 impl AuthServer {
     fn possession_ceremony_required(path: &str) -> Response<Body> {
-        Response::builder().status(403).header("content-type","application/problem+json").header("cache-control","no-store").body(body(problem::Problem::new(403,"no live management-assertion ceremony for this session — begin one at POST /auth/mfa/possession/webauthn/begin").kind("https://setjoin.com/errors/reauth-required").title("Re-authentication required").code("reauth_required").remediation("reauth").instance(path).body())).unwrap()
+        finish_response(Response::builder().status(403).header("content-type","application/problem+json").header("cache-control","no-store"), body(problem::Problem::new(403,"no live management-assertion ceremony for this session — begin one at POST /auth/mfa/possession/webauthn/begin").kind("https://setjoin.com/errors/reauth-required").title("Re-authentication required").code("reauth_required").remediation("reauth").instance(path).body()))
     }
     pub(super) async fn possession_webauthn_finish(&self, req: Request<Body>) -> Response<Body> {
         let staged = match self.threat_stage(req, http_threat::Route::Anonymous).await {
@@ -317,12 +324,10 @@ impl AuthServer {
                     "Management proof outcome unavailable. Inspect the operation before retrying.",
                     &path,
                 );
-                reply.headers_mut().insert(
+                set_header(
+                    reply.headers_mut(),
                     "x-operation-id",
-                    uuid::Uuid::from_bytes(operation.0)
-                        .to_string()
-                        .parse()
-                        .unwrap(),
+                    &(uuid::Uuid::from_bytes(operation.0).to_string()),
                 );
                 reply
             }

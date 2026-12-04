@@ -21,13 +21,14 @@ impl AuthServer {
         if req.method() == Method::HEAD {
             reply = reply.header("content-length", text.len());
         }
-        reply
-            .body(body(if req.method() == Method::HEAD {
+        finish_response(
+            reply,
+            body(if req.method() == Method::HEAD {
                 String::new()
             } else {
                 text
-            }))
-            .unwrap()
+            }),
+        )
     }
     pub(super) async fn rp_login(&self, req: Request<Body>) -> Response<Body> {
         // Lax (#548): the IdP's redirect to the callback is a cross-site top-level GET, which a
@@ -107,13 +108,14 @@ impl AuthServer {
                 format!("oidc_return_to=; Max-Age=0; HttpOnly{secure}; SameSite={site}"),
             );
         }
-        reply
-            .body(body(if req.method() != Method::GET {
+        finish_response(
+            reply,
+            body(if req.method() != Method::GET {
                 String::new()
             } else {
                 text
-            }))
-            .unwrap()
+            }),
+        )
     }
 }
 
@@ -243,18 +245,17 @@ impl AuthServer {
             }
             let mut reply =
                 boxed(|| self.rp_link_callback(&req, &assertion, &provider, &flow)).await;
-            reply.headers_mut().append(
+            append_header(
+                reply.headers_mut(),
                 "set-cookie",
-                format!(
+                &format!(
                     "identity_link_flow=; Path=/; Max-Age=0; HttpOnly{}; SameSite=Strict",
                     if self.totp_secure(&req) {
                         "; Secure"
                     } else {
                         ""
                     }
-                )
-                .parse()
-                .unwrap(),
+                ),
             );
             return self.rp_clear(reply, &req, true);
         }
@@ -328,12 +329,13 @@ impl AuthServer {
                 })
                 .and_then(|decoded| setjoin_identity::rp::safe_return_to(&decoded))
                 .unwrap_or_else(|| "/apps".to_owned());
-            let mut redirect = Response::builder()
-                .status(303)
-                .header("location", target)
-                .header("cache-control", "no-store")
-                .body(body(""))
-                .unwrap();
+            let mut redirect = finish_response(
+                Response::builder()
+                    .status(303)
+                    .header("location", target)
+                    .header("cache-control", "no-store"),
+                body(""),
+            );
             for value in response.headers().get_all("set-cookie") {
                 redirect.headers_mut().append("set-cookie", value.clone());
             }
@@ -384,19 +386,17 @@ impl AuthServer {
             ""
         };
         for name in names {
-            reply.headers_mut().append(
+            append_header(
+                reply.headers_mut(),
                 "set-cookie",
-                format!("{name}=; Max-Age=0; HttpOnly{secure}; SameSite={site}")
-                    .parse()
-                    .unwrap(),
+                &format!("{name}=; Max-Age=0; HttpOnly{secure}; SameSite={site}"),
             );
         }
         if cookie_value(req.headers(), "oidc_return_to").is_some() {
-            reply.headers_mut().append(
+            append_header(
+                reply.headers_mut(),
                 "set-cookie",
-                format!("oidc_return_to=; Max-Age=0; HttpOnly{secure}; SameSite={site}")
-                    .parse()
-                    .unwrap(),
+                &format!("oidc_return_to=; Max-Age=0; HttpOnly{secure}; SameSite={site}"),
             );
         }
         for value in existing {
@@ -443,9 +443,7 @@ impl AuthServer {
                 );
                 if error.message == "SSO entitlement commit failed" {
                     if let Some(op) = error.hint {
-                        reply
-                            .headers_mut()
-                            .insert("x-operation-id", op.parse().unwrap());
+                        set_header(reply.headers_mut(), "x-operation-id", &(op));
                     }
                 }
                 return reply;
@@ -538,18 +536,27 @@ impl AuthServer {
                         {
                             Ok(tokens) => {
                                 let result = (tokens.refresh.clone(), self.config.refresh_seconds);
-                                *prepared.lock().unwrap() = Some(tokens);
+                                *prepared
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                                    Some(tokens);
                                 Ok(result)
                             }
                             Err(reply) => {
-                                *refusal.lock().unwrap() = Some(reply);
+                                *refusal
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                                    Some(reply);
                                 Err(json!({"status":"prepare_failed"}))
                             }
                         }
                     },
                     |value| {
                         let tokens = if value["status"] == "minted" {
-                            prepared.lock().unwrap().clone()
+                            prepared
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .clone()
                         } else {
                             None
                         };
@@ -602,10 +609,16 @@ impl AuthServer {
                     &tokens.family,
                 )
                 .await;
-            *prepared.lock().unwrap() = Some(tokens);
+            *prepared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(tokens);
             result
         };
-        if let Some(reply) = refusal.lock().unwrap().take() {
+        if let Some(reply) = refusal
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
             return reply;
         }
         match outcome {
@@ -628,22 +641,22 @@ impl AuthServer {
             }
             setjoin_pg::CommandOutcome::Unknown { operation } => {
                 let mut reply = Self::failure(503, "identity token commit failed", path);
-                reply.headers_mut().insert(
+                set_header(
+                    reply.headers_mut(),
                     "x-operation-id",
-                    uuid::Uuid::from_bytes(operation.0)
-                        .to_string()
-                        .parse()
-                        .unwrap(),
+                    &(uuid::Uuid::from_bytes(operation.0).to_string()),
                 );
                 return reply;
             }
             _ => return Self::failure(500, "An internal error occurred. Please try again.", path),
         }
-        let tokens = prepared
+        let Some(tokens) = prepared
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take()
-            .expect("committed mint prepared credentials");
+        else {
+            return Self::failure(500, "An internal error occurred. Please try again.", path);
+        };
         if !resolution.normalized() {
             user.record(
                 &self.auth_db,
@@ -697,15 +710,16 @@ impl AuthServer {
         };
         let (headers, scheme) = Self::csrf_context(&req);
         if !setjoin_authz::csrf::allows(&headers, scheme) {
-            return Response::builder()
-                .status(403)
-                .header("content-type", "application/problem+json")
-                .body(body(problem::middleware(
+            return finish_response(
+                Response::builder()
+                    .status(403)
+                    .header("content-type", "application/problem+json"),
+                body(problem::middleware(
                     403,
                     "csrf_failed",
                     "CSRF validation failed",
-                )))
-                .unwrap();
+                )),
+            );
         }
         match login::enabled(&self.auth_db, "feature.identity_model_v2").await {
             Ok(true) => {}
@@ -732,12 +746,10 @@ impl AuthServer {
             setjoin_pg::CommandOutcome::Unknown { operation } => {
                 let mut reply =
                     Self::failure(503, "identity link authorization could not start", "");
-                reply.headers_mut().insert(
+                set_header(
+                    reply.headers_mut(),
                     "x-operation-id",
-                    uuid::Uuid::from_bytes(operation.0)
-                        .to_string()
-                        .parse()
-                        .unwrap(),
+                    &(uuid::Uuid::from_bytes(operation.0).to_string()),
                 );
                 return reply;
             }
@@ -768,9 +780,7 @@ impl AuthServer {
             .cloned()
             .collect::<Vec<_>>();
         reply.headers_mut().remove("set-cookie");
-        reply
-            .headers_mut()
-            .append("set-cookie", value.parse().unwrap());
+        append_header(reply.headers_mut(), "set-cookie", &(value));
         for value in rest {
             reply.headers_mut().append("set-cookie", value);
         }
@@ -801,13 +811,14 @@ impl AuthServer {
         if req.method() == Method::HEAD {
             reply = reply.header("content-length", text.len());
         }
-        reply
-            .body(body(if req.method() == Method::HEAD {
+        finish_response(
+            reply,
+            body(if req.method() == Method::HEAD {
                 ""
             } else {
                 text
-            }))
-            .unwrap()
+            }),
+        )
     }
 }
 
@@ -877,14 +888,13 @@ impl AuthServer {
     ) -> Response<Body> {
         match outcome {
             setjoin_pg::CommandOutcome::Committed(value) => match value["status"].as_str() {
-                Some("linked") => Response::builder()
-                    .status(303)
-                    .header("location", "/settings?identity=linked")
-                    .header("content-type", "text/html; charset=utf-8")
-                    .body(body(
-                        "<a href=\"/settings?identity=linked\">See Other</a>.\n\n",
-                    ))
-                    .unwrap(),
+                Some("linked") => finish_response(
+                    Response::builder()
+                        .status(303)
+                        .header("location", "/settings?identity=linked")
+                        .header("content-type", "text/html; charset=utf-8"),
+                    body("<a href=\"/settings?identity=linked\">See Other</a>.\n\n"),
+                ),
                 Some("mapping_failed") => {
                     Self::failure(409, "identity link entitlement reconciliation failed", "")
                 }
@@ -895,12 +905,10 @@ impl AuthServer {
             },
             setjoin_pg::CommandOutcome::Unknown { operation } => {
                 let mut reply = Self::failure(503, "identity link commit failed", "");
-                reply.headers_mut().insert(
+                set_header(
+                    reply.headers_mut(),
                     "x-operation-id",
-                    uuid::Uuid::from_bytes(operation.0)
-                        .to_string()
-                        .parse()
-                        .unwrap(),
+                    &(uuid::Uuid::from_bytes(operation.0).to_string()),
                 );
                 reply
             }
@@ -948,11 +956,12 @@ impl AuthServer {
             "https://setjoin.com/problems/reducer/{}",
             code.to_ascii_lowercase()
         );
-        Response::builder()
-            .status(status)
-            .header("content-type", "application/problem+json")
-            .header("cache-control", "no-store")
-            .body(body(
+        finish_response(
+            Response::builder()
+                .status(status)
+                .header("content-type", "application/problem+json")
+                .header("cache-control", "no-store"),
+            body(
                 problem::Problem::new(status, detail)
                     .kind(&kind)
                     .instance(path)
@@ -960,8 +969,8 @@ impl AuthServer {
                     .code(code)
                     .retryable(false)
                     .body(),
-            ))
-            .unwrap()
+            ),
+        )
     }
 }
 
@@ -1003,14 +1012,15 @@ impl AuthServer {
         let page = format!(
             "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><meta http-equiv=\"refresh\" content=\"0;url={next}\"></head><body><a href=\"{next}\">Continue</a></body></html>"
         );
-        Response::builder()
-            .status(200)
-            .header("content-type", "text/html; charset=utf-8")
-            .header("cache-control", "no-store")
-            .header("referrer-policy", "no-referrer")
-            .header("content-security-policy", "default-src 'none'")
-            .body(body(page))
-            .unwrap()
+        finish_response(
+            Response::builder()
+                .status(200)
+                .header("content-type", "text/html; charset=utf-8")
+                .header("cache-control", "no-store")
+                .header("referrer-policy", "no-referrer")
+                .header("content-security-policy", "default-src 'none'"),
+            body(page),
+        )
     }
 
     /// `GET /auth/oidc/link/complete?provider=..&token=..`: the same-site request that carries the
@@ -1038,22 +1048,22 @@ impl AuthServer {
         }
         let mut reply =
             boxed(|| self.rp_link_finish_held(&req, &provider, &raw_flow, &token)).await;
-        reply.headers_mut().append(
+        append_header(
+            reply.headers_mut(),
             "set-cookie",
-            format!(
+            &format!(
                 "identity_link_flow=; Path=/; Max-Age=0; HttpOnly{}; SameSite=Strict",
                 if self.totp_secure(&req) {
                     "; Secure"
                 } else {
                     ""
                 }
-            )
-            .parse()
-            .unwrap(),
+            ),
         );
-        reply
-            .headers_mut()
-            .insert("cache-control", "no-store".parse().unwrap());
+        reply.headers_mut().insert(
+            "cache-control",
+            hyper::header::HeaderValue::from_static("no-store"),
+        );
         reply
     }
 

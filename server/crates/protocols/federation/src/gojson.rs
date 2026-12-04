@@ -344,7 +344,9 @@ pub fn decode_string(quoted: &[u8]) -> String {
                         }
                         Err(e) => {
                             let (good, rest) = run.split_at(e.valid_up_to());
-                            out.push_str(std::str::from_utf8(good).unwrap());
+                            if let Ok(prefix) = std::str::from_utf8(good) {
+                                out.push_str(prefix);
+                            }
                             out.push('\u{FFFD}');
                             run = &rest[1..];
                         }

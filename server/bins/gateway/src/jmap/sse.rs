@@ -581,7 +581,9 @@ impl<K: KeySource + 'static> Intercept for EventSourceRoute<K> {
                 ("connection", "keep-alive"),
                 ("x-accel-buffering", "no"),
             ] {
-                response.headers_mut().insert(key, value.parse().unwrap());
+                response
+                    .headers_mut()
+                    .insert(key, hyper::header::HeaderValue::from_static(value));
             }
             response
         })

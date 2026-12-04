@@ -152,9 +152,15 @@ nextest_tests() {
     [[ -n "${SERVER_RUST_NEXTEST_PARTITION:-}" ]] && partition=(--partition "$SERVER_RUST_NEXTEST_PARTITION")
     [[ -n "${SERVER_RUST_NEXTEST_FILTER:-}" ]] && filter=(-E "$SERVER_RUST_NEXTEST_FILTER")
     [[ -n "${SERVER_RUST_NEXTEST_FILTER_FILE:-}" ]] && filter_cfg=(--tool-config-file "shard:$SERVER_RUST_NEXTEST_FILTER_FILE")
-    if [[ -n "${LANE_COVERAGE_MAP:-}" && -n "${LANE_COVERAGE_PROF_DIR:-}" ]]; then
-      mkdir -p "$LANE_COVERAGE_PROF_DIR"
-      rm -rf "${LANE_COVERAGE_PROF_DIR:?}"/*
+    if [[ -n "${LANE_SHARD_COVERAGE_PROF_DIR:-}" ]]; then
+      mkdir -p "$LANE_SHARD_COVERAGE_PROF_DIR"
+      rm -rf "${LANE_SHARD_COVERAGE_PROF_DIR:?}"/*
+    fi
+    if [[ ( -n "${LANE_COVERAGE_MAP:-}" && -n "${LANE_COVERAGE_PROF_DIR:-}" ) || -n "${LANE_SHARD_COVERAGE_PROF_DIR:-}" ]]; then
+      if [[ -n "${LANE_COVERAGE_PROF_DIR:-}" ]]; then
+        mkdir -p "$LANE_COVERAGE_PROF_DIR"
+        rm -rf "${LANE_COVERAGE_PROF_DIR:?}"/*
+      fi
       if [[ -z "${LANE_LLVM_PROFDATA:-}" ]]; then
         local host_triple sysroot cand_profdata
         host_triple="$(rustc -vV 2>/dev/null | sed -n 's/^host: //p')"

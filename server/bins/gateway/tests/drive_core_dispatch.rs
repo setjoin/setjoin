@@ -1,7 +1,7 @@
 //! #274 real executable, all 19 registrations, native and rollback paths.
-use crate::common::boot::CommandBootExt;
-use crate::common::boot::Child;
 use crate::common;
+use crate::common::boot::Child;
+use crate::common::boot::CommandBootExt;
 use crate::storage_wire;
 use common::BoxError;
 use futures_util::FutureExt;
@@ -43,6 +43,10 @@ impl Drop for Owned {
                 if self.0.try_wait().ok().flatten().is_some() {
                     return;
                 }
+                #[allow(
+                    clippy::disallowed_methods,
+                    reason = "synchronous test harness polling/teardown"
+                )]
                 std::thread::sleep(Duration::from_millis(100));
             }
             let _ = self.0.kill();
@@ -81,8 +85,10 @@ async fn run(kill: bool, rollback: bool) -> Result<(), BoxError> {
         )
         .await?
         .get(0);
-    let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join(format!("../../../test-results/{}",std::env::var("GOFREE_RESOURCE_PREFIX").unwrap_or_else(|_|"gofree-drive2".into())));
+    let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
+        "../../../test-results/{}",
+        std::env::var("GOFREE_RESOURCE_PREFIX").unwrap_or_else(|_| "gofree-drive2".into())
+    ));
     std::fs::create_dir_all(&directory)?;
     let inventory_file = directory.join(format!(
         "gofree-drive2-inventory-{}-{kill}-{rollback}.json",

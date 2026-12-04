@@ -111,11 +111,11 @@
 	.sj-toast {
 		display: inline-flex;
 		align-items: center;
-		gap: 14px;
+		gap: calc(var(--space-3) + var(--space-0-5));
 		min-height: var(--control-height-lg);
 		max-width: 100%;
 		box-sizing: border-box;
-		padding: var(--space-2) var(--space-2) var(--space-2) 14px;
+		padding: var(--space-2) var(--space-2) var(--space-2) calc(var(--space-3) + var(--space-0-5));
 		background: var(--surface-inverse);
 		color: var(--text-inverse);
 		border-radius: var(--radius-md);

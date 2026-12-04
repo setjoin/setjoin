@@ -22,16 +22,16 @@
 		animation: sj-spin 0.8s linear infinite;
 	}
 	.sj-spinner--16 {
-		width: 16px;
-		height: 16px;
+		width: var(--space-4);
+		height: var(--space-4);
 	}
 	.sj-spinner--20 {
-		width: 20px;
-		height: 20px;
+		width: var(--space-5);
+		height: var(--space-5);
 	}
 	.sj-spinner--28 {
-		width: 28px;
-		height: 28px;
+		width: calc(var(--space-6) + var(--space-1));
+		height: calc(var(--space-6) + var(--space-1));
 	}
 
 	@keyframes sj-spin {

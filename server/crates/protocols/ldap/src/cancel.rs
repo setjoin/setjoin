@@ -53,7 +53,11 @@ pub struct Registration {
 }
 impl Drop for Registration {
     fn drop(&mut self) {
-        self.registry.0.lock().unwrap().remove(&self.id);
+        self.registry
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.id);
     }
 }
 impl Registry {
@@ -68,7 +72,7 @@ impl Registry {
         let (sender, receiver) = tokio::sync::watch::channel(false);
         self.0
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(message.msgid, (noncancelable, sender));
         (
             Registration {
@@ -82,7 +86,10 @@ impl Registry {
         let Ok(id) = i32::try_from(id) else {
             return LdapResultCode::NoSuchOperation;
         };
-        let entries = self.0.lock().unwrap();
+        let entries = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let Some((noncancelable, sender)) = entries.get(&id) else {
             return LdapResultCode::NoSuchOperation;
         };

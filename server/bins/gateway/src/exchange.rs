@@ -616,21 +616,19 @@ fn refusal(
             )
         }
     };
-    let kind = format!(
-        "https://setjoin.com/problems/reducer/{}",
-        code.unwrap().to_lowercase()
-    );
-    crate::mailboxes::render(
-        crate::problem::Problem::new(status, detail)
-            .instance(path)
-            .kind(&kind)
-            .code(code.unwrap())
-            .retryable(false)
-            .remediation(remediation),
-        Some(lang),
-        c,
-        id,
-    )
+    let mut p = crate::problem::Problem::new(status, detail)
+        .instance(path)
+        .retryable(false)
+        .remediation(remediation);
+    let kind;
+    if let Some(code) = code {
+        kind = format!(
+            "https://setjoin.com/problems/reducer/{}",
+            code.to_lowercase()
+        );
+        p = p.kind(&kind).code(code);
+    }
+    crate::mailboxes::render(p, Some(lang), c, id)
 }
 
 fn fresh_aal2(auth: &setjoin_authz::Authorized) -> bool {

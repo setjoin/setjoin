@@ -148,6 +148,14 @@ pub async fn serve(
 
 type Resp = Response<Full<Bytes>>;
 
+fn finish_resp(builder: hyper::http::response::Builder, body: Full<Bytes>) -> Resp {
+    builder.body(body).unwrap_or_else(|_| {
+        let mut fallback = Response::new(Full::new(Bytes::from_static(b"internal server error\n")));
+        *fallback.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
+        fallback
+    })
+}
+
 fn text(status: StatusCode, body: &'static str, allow: Option<&'static str>) -> Resp {
     let mut b = Response::builder()
         .status(status)
@@ -155,37 +163,42 @@ fn text(status: StatusCode, body: &'static str, allow: Option<&'static str>) -> 
     if let Some(allow) = allow {
         b = b.header(header::ALLOW, allow);
     }
-    b.header("x-content-type-options", "nosniff")
-        .body(Full::new(Bytes::from(body)))
-        .unwrap()
+    finish_resp(
+        b.header("x-content-type-options", "nosniff"),
+        Full::new(Bytes::from(body)),
+    )
 }
 
 /// Go's `httputil.WriteProblemStatus`.
 fn problem(status: u16, detail: &str) -> Resp {
-    Response::builder()
-        .status(status)
-        .header(header::CACHE_CONTROL, "no-store")
-        .header(header::CONTENT_TYPE, "application/problem+json")
-        .body(Full::new(Bytes::from(
+    finish_resp(
+        Response::builder()
+            .status(status)
+            .header(header::CACHE_CONTROL, "no-store")
+            .header(header::CONTENT_TYPE, "application/problem+json"),
+        Full::new(Bytes::from(
             crate::problem::Problem::new(status, detail).body(),
-        )))
-        .unwrap()
+        )),
+    )
 }
 
 /// Go's `httputil.WriteJSON` (encoder newline, HTML escaping).
 fn json_response(status: u16, value: &Value) -> Resp {
-    let body = serde_json::to_string(value)
-        .unwrap()
+    let Ok(raw) = serde_json::to_string(value) else {
+        return problem(500, "internal server error");
+    };
+    let body = raw
         .replace('<', "\\u003c")
         .replace('>', "\\u003e")
         .replace('&', "\\u0026")
         + "\n";
-    Response::builder()
-        .status(status)
-        .header(header::CACHE_CONTROL, "no-store")
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Full::new(Bytes::from(body)))
-        .unwrap()
+    finish_resp(
+        Response::builder()
+            .status(status)
+            .header(header::CACHE_CONTROL, "no-store")
+            .header(header::CONTENT_TYPE, "application/json"),
+        Full::new(Bytes::from(body)),
+    )
 }
 
 struct RestoreRequest {

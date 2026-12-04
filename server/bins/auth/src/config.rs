@@ -269,8 +269,10 @@ impl Config {
             .filter(|u| matches!(u.scheme_str(), Some("http" | "https")) && u.host().is_some());
         c.listen = get("LISTEN_ADDR", "listen.addr")
             .or_else(|| {
-                uri.as_ref()
-                    .map(|u| format!("{}:{}", u.host().unwrap(), u.port_u16().unwrap_or(8443)))
+                uri.as_ref().and_then(|u| {
+                    u.host()
+                        .map(|h| format!("{h}:{}", u.port_u16().unwrap_or(8443)))
+                })
             })
             .unwrap_or("127.0.0.1:8443".into());
         let loopback = c

@@ -180,7 +180,8 @@ impl Ctx<'_> {
     }
     fn status(&self, status: u16, body: String) -> Response<Body> {
         let mut r = self.raw(body);
-        *r.status_mut() = hyper::StatusCode::from_u16(status).unwrap();
+        *r.status_mut() =
+            hyper::StatusCode::from_u16(status).unwrap_or(hyper::StatusCode::INTERNAL_SERVER_ERROR);
         r
     }
     fn no_content(&self) -> Response<Body> {
@@ -815,7 +816,8 @@ async fn throttle(
         CommandOutcome::Committed(Some(v)) if v == "true" => None,
         CommandOutcome::Committed(_) => {
             let mut r = ctx.problem(429, "too many permission changes; retry later");
-            r.headers_mut().insert("retry-after", "60".parse().unwrap());
+            r.headers_mut()
+                .insert("retry-after", hyper::header::HeaderValue::from_static("60"));
             Some(r)
         }
         other => Some(ctx.outcome(other, Reply::Raw)),
@@ -1179,7 +1181,7 @@ fn rfc3339(raw: &str) -> Option<String> {
 // ---- Go-compatible response encoding ------------------------------------
 
 fn go_string(value: &str) -> String {
-    let encoded = serde_json::to_string(value).unwrap();
+    let encoded = serde_json::to_string(value).unwrap_or_else(|_| "\"\"".to_owned());
     go_escape(&encoded)
 }
 fn go_escape(text: &str) -> String {

@@ -1179,7 +1179,8 @@ impl<K: KeySource + 'static> Intercept for PlatformRoute<K> {
                     ),
                 };
                 let mut response = crate::jmap::reply::response(body, c.identity.proto, id);
-                *response.status_mut() = hyper::StatusCode::from_u16(status).unwrap();
+                *response.status_mut() = hyper::StatusCode::from_u16(status)
+                    .unwrap_or(hyper::StatusCode::INTERNAL_SERVER_ERROR);
                 return response;
             }
             if let Some((area, perm)) = reason_area(what) {

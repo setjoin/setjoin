@@ -24,3 +24,6 @@ zeroize = "=1.9.1"
 setjoin-config-secret = { path = "../config-secret" }
 tokio = { version = "=1.54.1", features = ["rt-multi-thread", "macros", "sync"] }
 quick-xml = { version = "=0.41.0", features = ["serialize"] }
+
+[lints]
+workspace = true

@@ -704,6 +704,10 @@ fn upgrade(api: &Api, o: &Options, action: &str, args: &[String]) -> Result<(), 
                     format!("upgrade watch timed out after {}", duration_text(timeout)).into(),
                 );
             }
+            #[allow(
+                clippy::disallowed_methods,
+                reason = "synchronous mailctl CLI upgrade watch polling loop"
+            )]
             std::thread::sleep(interval);
         }
     }

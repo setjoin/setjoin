@@ -32,3 +32,6 @@ setjoin-pg = { path = "../pg", features = ["worker-pool"] }
 setjoin-workqueue = { path = ".", features = ["worker", "operator"] }
 tokio = { version = "=1.54.1", features = ["macros", "rt-multi-thread", "time"] }
 tokio-postgres = "0.7.18"
+
+[lints]
+workspace = true

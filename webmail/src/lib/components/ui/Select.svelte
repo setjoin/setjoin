@@ -64,7 +64,7 @@
 		position: relative;
 		display: flex;
 		flex-direction: column;
-		gap: 5px;
+		gap: var(--field-stack-gap);
 		font-family: var(--font-sans);
 	}
 	.sj-select-wrap__label {
@@ -75,7 +75,7 @@
 	.sj-select {
 		appearance: none;
 		height: var(--control-height);
-		padding: 0 28px 0 10px;
+		padding: 0 calc(var(--space-6) + var(--space-1)) 0 calc(var(--space-2) + var(--space-0-5));
 		font-family: var(--font-sans);
 		font-size: var(--text-sm);
 		color: var(--text-primary);
@@ -103,8 +103,8 @@
 	}
 	.sj-select-caret {
 		position: absolute;
-		right: 9px;
-		bottom: 9px;
+		right: var(--select-chevron-offset);
+		bottom: var(--select-chevron-offset);
 		pointer-events: none;
 		color: var(--text-tertiary);
 	}

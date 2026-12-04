@@ -247,20 +247,20 @@ impl<K: KeySource + 'static> Intercept for RetentionAuditRoute<K> {
             if r.uri().path() == "/api/admin/audit/csv" {
                 let body = setjoin_compliance::audit::csv(&factory, &admin).await;
                 let mut response = crate::compliance::json_response(200, body, &c, id);
-                response
-                    .headers_mut()
-                    .insert("content-type", "text/csv".parse().unwrap());
                 response.headers_mut().insert(
-                    "content-disposition",
-                    format!(
-                        "attachment; filename=audit-log-{}.csv",
-                        jiff::Timestamp::now()
-                            .to_zoned(jiff::tz::TimeZone::system())
-                            .strftime("%Y%m%d")
-                    )
-                    .parse()
-                    .unwrap(),
+                    "content-type",
+                    hyper::header::HeaderValue::from_static("text/csv"),
                 );
+                if let Ok(value) = format!(
+                    "attachment; filename=audit-log-{}.csv",
+                    jiff::Timestamp::now()
+                        .to_zoned(jiff::tz::TimeZone::system())
+                        .strftime("%Y%m%d")
+                )
+                .parse()
+                {
+                    response.headers_mut().insert("content-disposition", value);
+                }
                 return response;
             }
             if r.uri().path() == "/api/admin/audit" {
@@ -668,12 +668,14 @@ fn request_problem(
         c,
         id.into(),
     );
-    response
-        .headers_mut()
-        .insert("content-type", "application/problem+json".parse().unwrap());
-    response
-        .headers_mut()
-        .insert("content-language", "en".parse().unwrap());
+    response.headers_mut().insert(
+        "content-type",
+        hyper::header::HeaderValue::from_static("application/problem+json"),
+    );
+    response.headers_mut().insert(
+        "content-language",
+        hyper::header::HeaderValue::from_static("en"),
+    );
     response
 }
 

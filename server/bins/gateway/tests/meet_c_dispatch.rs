@@ -1,8 +1,8 @@
 //! Executable F13 sub-router-c registration: the local-capture, semantic-read
 //! and admin registry routes answer natively with Go out of the path, and both
 //! rollback switches return the unchanged request to Go.
-use crate::common::boot::CommandBootExt;
 use crate::common::boot::Child;
+use crate::common::boot::CommandBootExt;
 mod common;
 #[path = "common/meet_fixture.rs"]
 mod meet_fixture;
@@ -49,6 +49,10 @@ impl Drop for Owned {
                 if self.0.try_wait().ok().flatten().is_some() {
                     return;
                 }
+                #[allow(
+                    clippy::disallowed_methods,
+                    reason = "synchronous test harness polling/teardown"
+                )]
                 std::thread::sleep(Duration::from_millis(100));
             }
             let _ = self.0.kill();

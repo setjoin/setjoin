@@ -43,6 +43,7 @@ form_urlencoded = "=1.2.3"
 ring = "=0.17.14"
 
 [dev-dependencies]
+proptest.workspace = true
 openssl = { version = "=0.10.82", features = ["vendored"] }
 bergshamra-c14n = "=0.11.1"
 bergshamra-xml = "=0.11.1"
@@ -82,3 +83,6 @@ path = "tests/suite_serial_auth_2.rs"
 [[test]]
 name = "suite_serial_auth_3"
 path = "tests/suite_serial_auth_3.rs"
+
+[lints]
+workspace = true

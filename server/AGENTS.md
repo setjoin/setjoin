@@ -32,6 +32,7 @@ Canonical Rust server workspace for Setjoin (Go-free spec `#25` completed; Go se
   - `tests/sql-contracts` (`setjoin-sql-contracts`, #541) — disposable-Postgres SQL verifier (`scripts/guards/check-rust-sql-contracts*.sh`); [contract](crates/sql-catalog/DOX.md).
 - `pilot/` — separate pilot workspace; [contract](DOX.md#pilot-workspace-contract).
 - `tools/schema-simulation/` — separate tooling workspace; [contract](DOX.md#schema-simulation-workspace).
+- `fuzz/` — standalone libFuzzer parser harness (excluded from main workspace); see [fuzz/README.md](fuzz/README.md).
 
 - `tools/bench-mark-read/` — see [benchmark details](DOX.md#benchmark-details).
 
@@ -40,6 +41,7 @@ Canonical Rust server workspace for Setjoin (Go-free spec `#25` completed; Go se
 - A write is one Rust statement only when the entire transaction is that single statement, with no other write, audit, state bump or notify; otherwise call a reducer owning the transaction. When in doubt use a reducer (ARCH-028, ARCH-031, #243).
 - Family isolation and licence policy: [dependency guards](DOX.md#family-dependency-guards).
 - Time (`jiff`): use `setjoin_contracts::rfc3339::parse_strict` (not `DateTimeParser::parse_pieces`, banned by `server/clippy.toml`), `checked_add`/`checked_sub` on dynamic offsets, and handle pre-1970 negative `subsec_nanosecond()`.
+- Workspace lints & panic ratchet: `server/Cargo.toml` `[workspace.lints.clippy]` denies `await_holding_lock`, `await_holding_refcell_ref`, `todo`, `unimplemented`, `dbg_macro`; `server/clippy.toml` bans `std::thread::sleep`; `scripts/guards/check-rust-unwrap-ratchet.sh` + `config/rust-unwrap-ratchet-baseline.json` ratchet non-test `.unwrap()`/`.expect()`/`panic!()`.
 
 - Root rails apply unchanged: reducers own business authority until a command
   is switched; database rules R1–R4; never `SET ROLE` on a shared pool.

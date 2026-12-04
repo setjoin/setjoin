@@ -559,18 +559,17 @@ fn reply(
     *response.status_mut() = hyper::StatusCode::from_u16(status).expect("runtime status");
     response.headers_mut().insert(
         "content-type",
-        if json {
+        hyper::header::HeaderValue::from_static(if json {
             "application/json"
         } else {
             "application/problem+json"
-        }
-        .parse()
-        .unwrap(),
+        }),
     );
     if reauth {
-        response
-            .headers_mut()
-            .insert("www-authenticate", "reauth".parse().unwrap());
+        response.headers_mut().insert(
+            "www-authenticate",
+            hyper::header::HeaderValue::from_static("reauth"),
+        );
     }
     response
 }

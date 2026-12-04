@@ -165,8 +165,10 @@ pub(super) fn reducer_problem(
         let kind = format!("https://setjoin.com/problems/drive/{slug}");
         let mut p = crate::problem::Problem::new(status, detail)
             .kind(&kind)
-            .instance(path)
-            .code(e.sqlstate.as_deref().unwrap());
+            .instance(path);
+        if let Some(code) = e.sqlstate.as_deref() {
+            p = p.code(code);
+        }
         if e.sqlstate.as_deref() == Some("BZ149") {
             if let Some(holder) = e
                 .hint
@@ -291,7 +293,8 @@ pub(super) fn command_response(
                 return empty(204, c, id);
             }
             let mut r = crate::jmap::reply::response(v.to_string() + "\n", c.identity.proto, id);
-            *r.status_mut() = hyper::StatusCode::from_u16(status).unwrap();
+            *r.status_mut() = hyper::StatusCode::from_u16(status)
+                .unwrap_or(hyper::StatusCode::INTERNAL_SERVER_ERROR);
             r
         }
         setjoin_pg::CommandOutcome::Unknown { operation } => unknown(operation, c, id),
@@ -550,7 +553,9 @@ async fn simple(
     c: &RequestContext,
     id: String,
 ) -> Response<Body> {
-    let spec = simple_spec(&r).unwrap();
+    let Some(spec) = simple_spec(&r) else {
+        return problem(404, "not found", None, c, id);
+    };
     let gate = match spec.name {
         "history" => Some(("feature.drive_history", None)),
         "office_choices" => Some(("feature.office_editing", Some("feature.office_local_open"))),
@@ -693,8 +698,10 @@ async fn simple(
                     id,
                 );
             };
-            for (k, v) in cursor.as_object().unwrap() {
-                body[k] = v.clone();
+            if let Some(obj) = cursor.as_object() {
+                for (k, v) in obj {
+                    body[k] = v.clone();
+                }
             }
         }
     }
@@ -779,8 +786,7 @@ async fn simple(
                 if spec.name == "history" {
                     let next = v
                         .as_object_mut()
-                        .unwrap()
-                        .remove("next")
+                        .and_then(|o| o.remove("next"))
                         .unwrap_or(Value::Null);
                     v["nextCursor"] = if v["hasMore"] == true && !next.is_null() {
                         json!(sign_history_cursor(&next))
@@ -835,7 +841,9 @@ async fn simple(
                 };
                 v["editorUrl"] = json!(editor);
                 v["wopiSrc"] = json!(wopi);
-                v.as_object_mut().unwrap().remove("wopiPublicBaseUrl");
+                if let Some(obj) = v.as_object_mut() {
+                    obj.remove("wopiPublicBaseUrl");
+                }
             } else {
                 v["token"] = json!(token);
             }
@@ -1117,7 +1125,7 @@ fn sign_history_cursor(next: &Value) -> String {
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B, Engine};
     let payload = format!(
         "{{\"occurredAt\":{},\"sourceRank\":{},\"sourceId\":{}}}",
-        serde_json::to_string(&next["occurredAt"]).unwrap(),
+        serde_json::to_string(&next["occurredAt"]).unwrap_or_else(|_| "null".to_owned()),
         next["sourceRank"],
         next["sourceId"]
     );
@@ -1141,23 +1149,25 @@ fn audit_csv(
     c: &RequestContext,
     id: String,
 ) -> Response<Body> {
-    let space = body["space"].as_i64().unwrap();
+    let Some(space) = body["space"].as_i64() else {
+        return problem(400, "invalid space", None, c, id);
+    };
     body["max"] = json!(1000);
     let mut response = crate::jmap::reply::response(String::new(), c.identity.proto, id);
-    response
-        .headers_mut()
-        .insert("content-type", "text/csv; charset=utf-8".parse().unwrap());
     response.headers_mut().insert(
-        "content-disposition",
-        format!(
-            "attachment; filename=drive-audit-{space}-{}.csv",
-            jiff::Timestamp::now()
-                .to_zoned(jiff::tz::TimeZone::UTC)
-                .strftime("%Y%m%d")
-        )
-        .parse()
-        .unwrap(),
+        "content-type",
+        hyper::header::HeaderValue::from_static("text/csv; charset=utf-8"),
     );
+    if let Ok(cd) = format!(
+        "attachment; filename=drive-audit-{space}-{}.csv",
+        jiff::Timestamp::now()
+            .to_zoned(jiff::tz::TimeZone::UTC)
+            .strftime("%Y%m%d")
+    )
+    .parse()
+    {
+        response.headers_mut().insert("content-disposition", cd);
+    }
     let pages = futures_util::stream::unfold(
         (factory, user, body, 0usize, false, false),
         |mut state| async move {

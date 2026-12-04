@@ -81,9 +81,9 @@ impl<K: KeySource> JmapCommands<K> {
             } else {
                 "no-store"
             };
-            response
-                .headers_mut()
-                .insert("cache-control", cache.parse().unwrap());
+            if let Ok(v) = cache.parse() {
+                response.headers_mut().insert("cache-control", v);
+            }
             return response;
         }
         if actor.mailbox_id() == 0 {
@@ -274,9 +274,12 @@ pub(super) fn problem(
         ctx.identity.proto,
         id.into(),
     );
-    *r.status_mut() = hyper::StatusCode::from_u16(status).unwrap();
-    r.headers_mut()
-        .insert("content-type", "application/problem+json".parse().unwrap());
+    *r.status_mut() =
+        hyper::StatusCode::from_u16(status).unwrap_or(hyper::StatusCode::INTERNAL_SERVER_ERROR);
+    r.headers_mut().insert(
+        "content-type",
+        hyper::header::HeaderValue::from_static("application/problem+json"),
+    );
     r
 }
 pub(super) fn envelope(

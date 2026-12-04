@@ -23,3 +23,6 @@ setjoin-sql-catalog = { path = "../../sql-catalog" }
 setjoin-conformance = { path = "../../../tests/conformance" }
 tokio = { version = "1.54", features = ["rt", "macros", "time", "sync", "net", "io-util"] }
 tokio-postgres = "0.7.18"
+
+[lints]
+workspace = true

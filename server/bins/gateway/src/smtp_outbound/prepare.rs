@@ -6,14 +6,14 @@ use setjoin_mime as mime;
 use std::sync::LazyLock;
 
 pub struct ForwardPreparation(pub TokenKeys);
-static PROTECTED: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?:https?://[^ \t\n\r\x0c<>"'\]]*?)?/link-protect\?token=([A-Za-z0-9_\-=]+\.[A-Za-z0-9_\-=]+)"#).unwrap()
+static PROTECTED: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(r#"(?:https?://[^ \t\n\r\x0c<>"'\]]*?)?/link-protect\?token=([A-Za-z0-9_\-=]+\.[A-Za-z0-9_\-=]+)"#).ok()
 });
-static CSS_URL: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)url\([ \t\n\r\x0c]*['"]?(?:https?://[^ \t\n\r\x0c()'"]*?)?/link-protect\?token=([A-Za-z0-9_\-=]+\.[A-Za-z0-9_\-=]+)['"]?[ \t\n\r\x0c]*\)"#).unwrap()
+static CSS_URL: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(r#"(?i)url\([ \t\n\r\x0c]*['"]?(?:https?://[^ \t\n\r\x0c()'"]*?)?/link-protect\?token=([A-Za-z0-9_\-=]+\.[A-Za-z0-9_\-=]+)['"]?[ \t\n\r\x0c]*\)"#).ok()
 });
-static CSS_IMPORT: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)@import[ \t\n\r\x0c]+["'](?:https?://[^ \t\n\r\x0c'"]*?)?/link-protect\?token=([A-Za-z0-9_\-=]+\.[A-Za-z0-9_\-=]+)["']"#).unwrap()
+static CSS_IMPORT: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(r#"(?i)@import[ \t\n\r\x0c]+["'](?:https?://[^ \t\n\r\x0c'"]*?)?/link-protect\?token=([A-Za-z0-9_\-=]+\.[A-Za-z0-9_\-=]+)["']"#).ok()
 });
 impl ForwardPreparation {
     fn destination(&self, token: &str) -> Option<String> {
@@ -21,11 +21,14 @@ impl ForwardPreparation {
         (!claim.url.is_empty() && !claim.url.contains(['\r', '\n', '\0'])).then_some(claim.url)
     }
     fn plain(&self, data: &[u8], inert: bool) -> (Vec<u8>, usize) {
-        static BYTES: LazyLock<regex::bytes::Regex> = LazyLock::new(|| {
-            regex::bytes::Regex::new(r#"(?-u:(?:https?://[^ \t\n\r\x0c<>"'\]]*?)?/link-protect\?token=([A-Za-z0-9_\-=]+\.[A-Za-z0-9_\-=]+))"#).unwrap()
+        static BYTES: LazyLock<Option<regex::bytes::Regex>> = LazyLock::new(|| {
+            regex::bytes::Regex::new(r#"(?-u:(?:https?://[^ \t\n\r\x0c<>"'\]]*?)?/link-protect\?token=([A-Za-z0-9_\-=]+\.[A-Za-z0-9_\-=]+))"#).ok()
         });
+        let Some(bytes_re) = BYTES.as_ref() else {
+            return (data.to_vec(), 0);
+        };
         let mut count = 0;
-        let output = BYTES.replace_all(data, |captures: &regex::bytes::Captures<'_>| {
+        let output = bytes_re.replace_all(data, |captures: &regex::bytes::Captures<'_>| {
             let Some(destination) = std::str::from_utf8(&captures[1])
                 .ok()
                 .and_then(|token| self.destination(token))
@@ -45,15 +48,18 @@ impl ForwardPreparation {
         (output.into_owned(), count)
     }
     fn full(&self, value: &str) -> Option<String> {
-        let captures = PROTECTED.captures(value)?;
+        let captures = PROTECTED.as_ref()?.captures(value)?;
         if captures.get(0)?.as_str() != value {
             return None;
         }
         self.destination(&captures[1])
     }
     fn text(&self, text: &str, inert: bool) -> (String, usize) {
+        let Some(protected) = PROTECTED.as_ref() else {
+            return (text.to_owned(), 0);
+        };
         let mut count = 0;
-        let output = PROTECTED.replace_all(text, |captures: &Captures<'_>| {
+        let output = protected.replace_all(text, |captures: &Captures<'_>| {
             let Some(destination) = self.destination(&captures[1]) else {
                 return captures[0].into();
             };
@@ -73,9 +79,12 @@ impl ForwardPreparation {
         let mut count = 0;
         let mut output = text.to_owned();
         for (regex, prefix, suffix) in [
-            (&*CSS_URL, "url(\"", "\")"),
-            (&*CSS_IMPORT, "@import \"", "\""),
+            (CSS_URL.as_ref(), "url(\"", "\")"),
+            (CSS_IMPORT.as_ref(), "@import \"", "\""),
         ] {
+            let Some(regex) = regex else {
+                continue;
+            };
             output = regex
                 .replace_all(&output, |captures: &Captures<'_>| {
                     let Some(destination) = self.destination(&captures[1]) else {
@@ -337,16 +346,12 @@ impl ForwardPreparation {
             return Ok(None);
         }
         Ok(Some(match cte.as_str() {
-            "base64" => {
-                let encoded = base64_engine().encode(output);
-                encoded
-                    .as_bytes()
-                    .chunks(76)
-                    .map(|chunk| std::str::from_utf8(chunk).unwrap())
-                    .collect::<Vec<_>>()
-                    .join("\r\n")
-                    .into_bytes()
-            }
+            "base64" => base64_engine()
+                .encode(output)
+                .as_bytes()
+                .chunks(76)
+                .collect::<Vec<_>>()
+                .join(&b"\r\n"[..]),
             "quoted-printable" => quoted_printable::encode(output),
             _ => output,
         }))
@@ -399,7 +404,8 @@ impl ForwardPreparation {
         }
         match self.leaf(headers, body, &ct)? {
             Some(body) => {
-                let (end, sep) = rebuild_end(raw).unwrap();
+                let (end, sep) =
+                    rebuild_end(raw).ok_or_else(|| "invalid header separator".to_owned())?;
                 let mut output = raw[..end + sep].to_vec();
                 output.extend(body);
                 Ok(output)

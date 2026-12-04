@@ -17,3 +17,6 @@ tempfile = "=3.27.0"
 [dev-dependencies]
 ring = "=0.17.14"
 base64 = "=0.22.1"
+
+[lints]
+workspace = true

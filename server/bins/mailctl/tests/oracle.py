@@ -91,6 +91,8 @@ def observe(binary, case):
                         if not path.is_symlink() and str(path) != executable:
                             os.chown(path, 65532, 65532)
                     process_options = {"user":65532, "group":65532, "extra_groups":[]}
+                    if "LLVM_PROFILE_FILE" in env:
+                        env["LLVM_PROFILE_FILE"] = "/dev/null"
                 if "umask" in case:
                     process_options["umask"] = case["umask"]
                 if case.get("pty_login"):

@@ -48,6 +48,10 @@ fn executable_rejects_unqualified_routes_in_a_custom_inventory() {
         if std::time::Instant::now() >= deadline {
             break None;
         }
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "synchronous test harness polling/teardown"
+        )]
         std::thread::sleep(std::time::Duration::from_millis(10));
     };
     assert!(
@@ -376,8 +380,8 @@ async fn executable_starts_the_transferred_worker_using_its_direct_connection() 
     let dsn = std::env::var("TEST_DB_DSN").expect("disposable test database");
     let request = std::env::var("DB_APP_DSN").expect("restricted request credential");
     let direct = std::env::var("DB_DIRECT_DSN").expect("direct connection");
-    let prefix=std::env::var("GOFREE_RESOURCE_PREFIX").unwrap_or_else(|_|"gofree-t9".into());
-    let listener_name=format!("{prefix}-gateway-listener-{}",std::process::id());
+    let prefix = std::env::var("GOFREE_RESOURCE_PREFIX").unwrap_or_else(|_| "gofree-t9".into());
+    let listener_name = format!("{prefix}-gateway-listener-{}", std::process::id());
     let separator = if direct.contains('?') { '&' } else { '?' };
     let direct = format!("{direct}{separator}application_name={listener_name}");
     let reserved = setjoin_conformance::ports::listener().await;
@@ -410,7 +414,7 @@ async fn executable_starts_the_transferred_worker_using_its_direct_connection() 
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
     }).await;
-    if observed.is_err(){
+    if observed.is_err() {
         let rows=observer.query("SELECT application_name,state,query,coalesce(wait_event,'') FROM pg_stat_activity WHERE datname=current_database() AND application_name=$1",&[&listener_name]).await.unwrap();
         panic!("gateway did not open the direct LISTEN connection: {rows:?}");
     }
@@ -615,6 +619,10 @@ async fn activation_for_another_pid_does_not_replace_configured_listener() {
         );
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
-    let response = send(addr, Request::get("/_gateway/healthz").body(full("")).unwrap()).await;
+    let response = send(
+        addr,
+        Request::get("/_gateway/healthz").body(full("")).unwrap(),
+    )
+    .await;
     assert_eq!(body_bytes(response).await, "ok\n");
 }

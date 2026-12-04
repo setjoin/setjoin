@@ -151,14 +151,12 @@ impl Discovery {
                     if sum > 0 {
                         let choice = rand::random_range(0..sum);
                         let mut cumulative = 0;
-                        let selected = records[first..end]
-                            .iter()
-                            .position(|r| {
-                                cumulative += u64::from(r.weight);
-                                cumulative > choice
-                            })
-                            .unwrap();
-                        records.swap(first, first + selected);
+                        if let Some(selected) = records[first..end].iter().position(|r| {
+                            cumulative += u64::from(r.weight);
+                            cumulative > choice
+                        }) {
+                            records.swap(first, first + selected);
+                        }
                     }
                 }
                 at = end;

@@ -145,10 +145,9 @@ impl<K: KeySource + 'static> Intercept for DriveRoute<K> {
                 if crate::inventory::path_score("/api/admin/sharing/users/{id}", r.uri().path())
                     .is_some()
                 {
-                    let path = String::from_utf8_lossy(&crate::inventory::unescape(r.uri().path()))
-                        .strip_prefix("/api")
-                        .unwrap()
-                        .to_owned();
+                    let unescaped = crate::inventory::unescape(r.uri().path());
+                    let decoded = String::from_utf8_lossy(&unescaped);
+                    let path = decoded.strip_prefix("/api").unwrap_or(&decoded).to_owned();
                     let Some(proof) = sharing_admin_proof(&factory, &auth, &client_ip, false).await
                     else {
                         setjoin_drive::denied(&factory, &user_principal, &path, false, random)
@@ -177,10 +176,9 @@ impl<K: KeySource + 'static> Intercept for DriveRoute<K> {
                     )
                     .is_some()
                 {
-                    let path = String::from_utf8_lossy(&crate::inventory::unescape(r.uri().path()))
-                        .strip_prefix("/api")
-                        .unwrap()
-                        .to_owned();
+                    let unescaped = crate::inventory::unescape(r.uri().path());
+                    let decoded = String::from_utf8_lossy(&unescaped);
+                    let path = decoded.strip_prefix("/api").unwrap_or(&decoded).to_owned();
                     let Some(proof) = sharing_admin_proof(&factory, &auth, &client_ip, true).await
                     else {
                         setjoin_drive::denied(&factory, &user_principal, &path, true, random).await;
@@ -753,7 +751,8 @@ async fn sharing_admin_proof(
 
 fn empty(status: u16, c: &RequestContext, id: String) -> Response<Body> {
     let mut r = crate::jmap::reply::response(String::new(), c.identity.proto, id);
-    *r.status_mut() = hyper::StatusCode::from_u16(status).unwrap();
+    *r.status_mut() =
+        hyper::StatusCode::from_u16(status).unwrap_or(hyper::StatusCode::INTERNAL_SERVER_ERROR);
     r.headers_mut().remove("content-type");
     r
 }
@@ -764,7 +763,8 @@ fn problem(
     c: &RequestContext,
     id: String,
 ) -> Response<Body> {
-    let status = hyper::StatusCode::from_u16(status).unwrap();
+    let status =
+        hyper::StatusCode::from_u16(status).unwrap_or(hyper::StatusCode::INTERNAL_SERVER_ERROR);
     let text = crate::problem::Problem::new(status.as_u16(), detail)
         .instance(path.unwrap_or(""))
         .body();
@@ -794,8 +794,8 @@ fn rejected(
     };
     let (status, detail) = match f.and_then(|f| f.sqlstate.as_deref()) {
         Some("BZ114") => (404, "notFound"),
-        Some("BZ115" | "BZ117") => (400, f.unwrap().message.as_str()),
-        Some("BZ116") => (403, f.unwrap().message.as_str()),
+        Some("BZ115" | "BZ117") => (400, f.map_or("invalid request", |f| f.message.as_str())),
+        Some("BZ116") => (403, f.map_or("forbidden", |f| f.message.as_str())),
         _ => (500, "request failed"),
     };
     let mut r = problem(status, detail, path, c, id);

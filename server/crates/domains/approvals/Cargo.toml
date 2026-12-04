@@ -19,3 +19,6 @@ base64 = "=0.22.1"
 hmac = "=0.12.1"
 tokio = { version = "=1.54.1", features = ["rt", "time", "macros"] }
 tokio-postgres = "0.7.18"
+
+[lints]
+workspace = true

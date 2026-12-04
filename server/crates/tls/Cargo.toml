@@ -23,3 +23,6 @@ path = "tests/pem_hot_reload.rs"
 [[test]]
 name = "suite_serial_tls"
 path = "tests/suite_serial_tls.rs"
+
+[lints]
+workspace = true

@@ -5,9 +5,10 @@ pub(crate) fn plain(status: u16, detail: &str, c: &RequestContext, id: &str) -> 
     let mut response =
         crate::jmap::reply::response(format!("{detail}\n"), c.identity.proto, id.to_owned());
     *response.status_mut() = hyper::StatusCode::from_u16(status).expect("fixed airgap status");
-    response
-        .headers_mut()
-        .insert("content-type", "text/plain; charset=utf-8".parse().unwrap());
+    response.headers_mut().insert(
+        "content-type",
+        hyper::header::HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
     response
 }
 
@@ -40,9 +41,10 @@ pub(crate) async fn file(
         return plain(404, "404 page not found", c, id);
     };
     let mut reply = crate::jmap::reply::response(String::new(), c.identity.proto, id.to_owned());
-    reply
-        .headers_mut()
-        .insert("content-type", "application/octet-stream".parse().unwrap());
+    reply.headers_mut().insert(
+        "content-type",
+        hyper::header::HeaderValue::from_static("application/octet-stream"),
+    );
     let disposition = format!(
         "attachment; filename={}",
         setjoin_contracts::go_quote::quote(filename.as_bytes())
@@ -52,7 +54,7 @@ pub(crate) async fn file(
     }
     reply.headers_mut().insert(
         "content-security-policy",
-        "default-src 'none'; sandbox".parse().unwrap(),
+        hyper::header::HeaderValue::from_static("default-src 'none'; sandbox"),
     );
     if r.uri().path().ends_with("/index.html") {
         *reply.status_mut() = StatusCode::MOVED_PERMANENTLY;
@@ -61,9 +63,9 @@ pub(crate) async fn file(
             .query()
             .map(|q| format!("./?{q}"))
             .unwrap_or_else(|| "./".into());
-        reply
-            .headers_mut()
-            .insert("location", location.parse().unwrap());
+        if let Ok(value) = location.parse() {
+            reply.headers_mut().insert("location", value);
+        }
         return reply;
     }
     let file = match tokio::fs::File::open(path).await {
@@ -76,10 +78,9 @@ pub(crate) async fn file(
     };
     if let Ok(modified) = meta.modified() {
         if modified != UNIX_EPOCH {
-            reply.headers_mut().insert(
-                "last-modified",
-                httpdate::fmt_http_date(modified).parse().unwrap(),
-            );
+            if let Ok(value) = httpdate::fmt_http_date(modified).parse() {
+                reply.headers_mut().insert("last-modified", value);
+            }
         }
     }
     let Some(range) = crate::blob_content::preconditions(r, &mut reply) else {
@@ -91,9 +92,9 @@ pub(crate) async fn file(
         Err(true) if total == 0 => vec![],
         Err(overlap) => {
             if overlap {
-                reply
-                    .headers_mut()
-                    .insert("content-range", format!("bytes */{total}").parse().unwrap());
+                if let Ok(value) = format!("bytes */{total}").parse() {
+                    reply.headers_mut().insert("content-range", value);
+                }
             }
             return error(
                 reply,
@@ -118,12 +119,11 @@ pub(crate) async fn file(
         1 => {
             let (start, len) = ranges[0];
             *reply.status_mut() = StatusCode::PARTIAL_CONTENT;
-            reply.headers_mut().insert(
-                "content-range",
-                format!("bytes {start}-{}/{total}", start as i128 + len as i128 - 1)
-                    .parse()
-                    .unwrap(),
-            );
+            if let Ok(value) =
+                format!("bytes {start}-{}/{total}", start as i128 + len as i128 - 1).parse()
+            {
+                reply.headers_mut().insert("content-range", value);
+            }
             pieces.push_back(Piece::Range(start, len));
             len
         }
@@ -143,12 +143,9 @@ pub(crate) async fn file(
                 .unwrap_or("application/octet-stream")
                 .to_owned();
             *reply.status_mut() = StatusCode::PARTIAL_CONTENT;
-            reply.headers_mut().insert(
-                "content-type",
-                format!("multipart/byteranges; boundary={boundary}")
-                    .parse()
-                    .unwrap(),
-            );
+            if let Ok(value) = format!("multipart/byteranges; boundary={boundary}").parse() {
+                reply.headers_mut().insert("content-type", value);
+            }
             let mut size = 0;
             for (start, len) in ranges {
                 let head=format!("--{boundary}\r\nContent-Range: bytes {start}-{}/{total}\r\nContent-Type: {mime}\r\n\r\n",start as i128+len as i128-1);
@@ -163,12 +160,13 @@ pub(crate) async fn file(
             size
         }
     };
+    reply.headers_mut().insert(
+        "accept-ranges",
+        hyper::header::HeaderValue::from_static("bytes"),
+    );
     reply
         .headers_mut()
-        .insert("accept-ranges", "bytes".parse().unwrap());
-    reply
-        .headers_mut()
-        .insert("content-length", length.to_string().parse().unwrap());
+        .insert("content-length", hyper::header::HeaderValue::from(length));
     if r.method() == Method::HEAD {
         return reply;
     }
@@ -218,7 +216,7 @@ enum Piece {
 }
 
 fn error(mut reply: Response<Body>, status: u16, text: &str) -> Response<Body> {
-    *reply.status_mut() = StatusCode::from_u16(status).unwrap();
+    *reply.status_mut() = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     for name in [
         "etag",
         "last-modified",
@@ -227,12 +225,14 @@ fn error(mut reply: Response<Body>, status: u16, text: &str) -> Response<Body> {
     ] {
         reply.headers_mut().remove(name);
     }
-    reply
-        .headers_mut()
-        .insert("cache-control", "no-store".parse().unwrap());
-    reply
-        .headers_mut()
-        .insert("content-type", "text/plain; charset=utf-8".parse().unwrap());
+    reply.headers_mut().insert(
+        "cache-control",
+        hyper::header::HeaderValue::from_static("no-store"),
+    );
+    reply.headers_mut().insert(
+        "content-type",
+        hyper::header::HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
     crate::problem::set_body(&mut reply, text.into());
     reply
 }

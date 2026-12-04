@@ -66,21 +66,20 @@ impl AttachmentCommands {
                 c.identity.proto,
                 request_id.clone(),
             );
-            *res.status_mut() = hyper::StatusCode::from_u16(status).unwrap();
+            *res.status_mut() = hyper::StatusCode::from_u16(status)
+                .unwrap_or(hyper::StatusCode::INTERNAL_SERVER_ERROR);
             res.headers_mut().insert(
                 "content-type",
                 hyper::header::HeaderValue::from_static("application/problem+json"),
             );
             res
         };
-        let hash = String::from_utf8(crate::inventory::unescape(target)).ok();
-        if hash
-            .as_deref()
-            .is_none_or(|h| Some(h) != claim["sha256"].as_str())
-        {
+        let Some(hash) = String::from_utf8(crate::inventory::unescape(target))
+            .ok()
+            .filter(|h| Some(h.as_str()) == claim["sha256"].as_str())
+        else {
             return problem(401, "invalid attachment transfer token");
-        }
-        let hash = hash.unwrap();
+        };
         let valid_hash = hash.len() == 64
             && hash
                 .bytes()

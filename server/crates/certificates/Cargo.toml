@@ -22,5 +22,8 @@ x509-parser = "=0.18.1"
 base64 = "=0.22.1"
 sha2 = "=0.10.9"
 
-[lints.rust]
-unsafe_code = "forbid"
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

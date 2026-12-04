@@ -90,7 +90,7 @@ impl<K: KeySource + 'static> Admission for SessionAdmission<K> {
             let mut response = problem(&headers, &identity, 401, "Unauthorized");
             response.headers_mut().insert(
                 "www-authenticate",
-                "Negotiate, Bearer realm=\"mailserver\"".parse().unwrap(),
+                hyper::header::HeaderValue::from_static("Negotiate, Bearer realm=\"mailserver\""),
             );
             Some(response)
         })
@@ -204,19 +204,22 @@ pub(crate) fn problem(
         identity.proto,
         id,
     );
-    *response.status_mut() = hyper::StatusCode::from_u16(status).unwrap();
-    response
-        .headers_mut()
-        .insert("content-type", "application/problem+json".parse().unwrap());
+    *response.status_mut() =
+        hyper::StatusCode::from_u16(status).unwrap_or(hyper::StatusCode::INTERNAL_SERVER_ERROR);
+    response.headers_mut().insert(
+        "content-type",
+        hyper::header::HeaderValue::from_static("application/problem+json"),
+    );
     response
 }
 
 pub(crate) fn not_found(headers: &HeaderMap, identity: &ClientIdentity) -> Response<Body> {
     let mut response = problem(headers, identity, 404, "not found");
     crate::problem::set_body(&mut response, "404 page not found\n".into());
-    response
-        .headers_mut()
-        .insert("content-type", "text/plain; charset=utf-8".parse().unwrap());
+    response.headers_mut().insert(
+        "content-type",
+        hyper::header::HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
     response
 }
 
@@ -261,7 +264,7 @@ fn guest_allowed(method: &Method, path: &str) -> bool {
             "exact" => p == r.pattern,
             "prefix" => p.starts_with(r.pattern),
             "root-prefix" => decoded.starts_with(r.pattern),
-            "regex" => r.regex.as_ref().unwrap().is_match(p),
+            "regex" => r.regex.as_ref().is_some_and(|re| re.is_match(p)),
             _ => false,
         }
     })

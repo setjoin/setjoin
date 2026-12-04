@@ -19,3 +19,6 @@ url = "=2.5.9"
 [features]
 # Enabled only by mailctl's dev dependency for process-oracle loopback peers.
 oracle-loopback = []
+
+[lints]
+workspace = true

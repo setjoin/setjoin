@@ -76,7 +76,7 @@ assertions; tertiary asserted *below* AA to document why caption exists).
 ## 4. Spacing — the 4px grid, token-only
 
 All spacing derives from a **4px base grid** via `--space-1 … --space-16`
-(`spacing.css`). Radii (`--radius-xs/sm/md/lg/full`), control heights
+(plus the `--space-0-5` 2px half-step in `spacing.css`). Radii (`--radius-xs/sm/md/lg/full`), control heights
 (`--control-height*`), and row height (`--row-height`, 36px → 30px compact) are
 likewise tokens.
 
@@ -132,7 +132,10 @@ irreversible admin actions with concrete consequence copy.
   `position: fixed` viewport-clamped geometry (`tooltipPosition.ts`) so rail and
   `overflow: hidden` triggers never clip; 500ms hover delay / immediate
   focusin; 150ms hover-bridge grace timer over the tooltip itself; immediate
-  Escape/blur dismiss; `aria-describedby` attached only while open.
+  Escape/blur dismiss; `aria-describedby` attached only while open. New raw HTML
+  `title` attributes in Svelte templates (outside WCAG-required `<iframe
+  title=...>`) are blocked by the `setjoin-ratchet/no-raw-title-attr` ESLint
+  ratchet (`eslint-ratchets.mjs`).
 
 ## 7. Token-only contract + enforcement
 
@@ -156,16 +159,12 @@ properties. No hardcoded hex or semantic px in component `<style>` blocks.
 - **Colour:** `var(--token, #literal)` fallbacks are banned (a fallback means the
   token is missing and the surface is off-design) — grep guard in AGENTS.md §6;
   `tokens.test.ts` guards the theme-token set + the no-glass/no-blur invariants.
-- **Spacing (NEW):** `spacing-lint.test.ts` scans the UI primitives
-  (`src/lib/components/ui/*.svelte`) for bare raw-px `gap`/`padding`/`margin`/
-  `height`/`min-height`/`width` numerics in `<style>` blocks and fails on new
-  raw-px spacing, allowing the documented exceptions (`1px` hairlines, the
-  backdrop overlay, structural constants). New primitives (such as
-  `ListSkeleton.svelte`) start at a `0` raw-px baseline. It is intentionally
-  scoped to the primitives first (the design-system floor); widening it to all
-  of `src/**` is the recorded follow-up TODO in that test. The primitives are the
-  contract surface — they must be raw-px-free so every higher surface inherits
-  clean spacing.
+- **Spacing:** `spacing-lint.test.ts` enforces **zero** non-hairline raw-px
+  spacing across all UI primitives (`src/lib/components/ui/*.svelte`) and an
+  exact-occurrence multiset ratchet (`spacing-lint-baseline.json`) across all
+  other `src/**/*.svelte` components, failing on new or changed raw-px/rem/em
+  spacing while allowing documented exceptions (`±1px` hairlines, token-only
+  `var(--token)`/`calc(...)`, media/container preludes, and non-px units).
 
 ---
 

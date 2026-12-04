@@ -126,25 +126,26 @@ pub(super) async fn serve(
     );
     if consuming {
         let name = setjoin_drive::part_b::export_name(&factory, &user, version).await;
+        if let Ok(v) = format!(
+            "attachment; filename={}",
+            serde_json::to_string(&name).unwrap_or_else(|_| "\"\"".to_owned())
+        )
+        .parse()
+        {
+            response.headers_mut().insert("content-disposition", v);
+        }
+    } else {
         response.headers_mut().insert(
             "content-disposition",
-            format!(
-                "attachment; filename={}",
-                serde_json::to_string(&name).unwrap()
-            )
-            .parse()
-            .unwrap(),
+            hyper::header::HeaderValue::from_static("inline"),
         );
-    } else {
-        response
-            .headers_mut()
-            .insert("content-disposition", "inline".parse().unwrap());
-        response
-            .headers_mut()
-            .insert("accept-ranges", "bytes".parse().unwrap());
+        response.headers_mut().insert(
+            "accept-ranges",
+            hyper::header::HeaderValue::from_static("bytes"),
+        );
         response.headers_mut().insert(
             "content-security-policy",
-            "default-src 'none'; sandbox".parse().unwrap(),
+            hyper::header::HeaderValue::from_static("default-src 'none'; sandbox"),
         );
     }
     let range = if consuming {
@@ -159,10 +160,9 @@ pub(super) async fn serve(
         match single_range(range, size) {
             Some((start, end)) => {
                 *response.status_mut() = hyper::StatusCode::PARTIAL_CONTENT;
-                response.headers_mut().insert(
-                    "content-range",
-                    format!("bytes {start}-{end}/{size}").parse().unwrap(),
-                );
+                if let Ok(v) = format!("bytes {start}-{end}/{size}").parse() {
+                    response.headers_mut().insert("content-range", v);
+                }
                 (start, end, true)
             }
             None => {
@@ -172,9 +172,9 @@ pub(super) async fn serve(
                     "accept-ranges",
                     "content-security-policy",
                 ] {
-                    error
-                        .headers_mut()
-                        .insert(key, response.headers()[key].clone());
+                    if let Some(value) = response.headers().get(key).cloned() {
+                        error.headers_mut().insert(key, value);
+                    }
                 }
                 let value = crate::problem::Problem::new(416, "invalid or multipart Range").body();
                 crate::problem::set_body(&mut error, value);
@@ -185,9 +185,9 @@ pub(super) async fn serve(
         (0, size - 1, false)
     };
     let length = if ranged { end - start + 1 } else { size };
-    response
-        .headers_mut()
-        .insert("content-length", length.to_string().parse().unwrap());
+    if let Ok(v) = length.to_string().parse() {
+        response.headers_mut().insert("content-length", v);
+    }
     let mut body = stream(store, &vm["manifest"], start, end, ranged);
     if r.method() == hyper::Method::HEAD {
         while let Some(frame) = body.frame().await {

@@ -7,12 +7,7 @@ impl AuthServer {
         Self::wire_json(status, value.to_string() + "\n")
     }
     fn recovery_absent() -> Response<Body> {
-        Response::builder()
-            .status(404)
-            .header("content-type", "text/plain; charset=utf-8")
-            .header("x-content-type-options", "nosniff")
-            .body(body("404 page not found\n"))
-            .unwrap()
+        Self::not_found()
     }
     async fn recovery_floor(start: std::time::Instant) {
         let floor = std::time::Duration::from_millis(100);
@@ -197,12 +192,10 @@ impl AuthServer {
             }
             CommandOutcome::Unknown { operation } => {
                 let mut reply = Self::recovery_json(503, json!({"error":"internal error"}));
-                reply.headers_mut().insert(
+                set_header(
+                    reply.headers_mut(),
                     "x-operation-id",
-                    uuid::Uuid::from_bytes(operation.0)
-                        .to_string()
-                        .parse()
-                        .unwrap(),
+                    &uuid::Uuid::from_bytes(operation.0).to_string(),
                 );
                 reply
             }

@@ -48,13 +48,18 @@ PG_USER="${PG_USER:-postgres}"
 PG_PASS="${PG_PASS:-setjoin_local_dev}"
 PG_ADMIN="postgres://${PG_USER}:${PG_PASS}@${PG_HOST}:${PG_PORT}"
 
+if ! pg_isready -h "$PG_HOST" -p "$PG_PORT" -U "$PG_USER" -q; then
+  echo "PostgreSQL is not ready on ${PG_HOST}:${PG_PORT}; start it with: sudo -n service postgresql start" >&2
+  exit 1
+fi
+
 case "$cmd" in
   create)
     # Run DROP and CREATE in separate invocations (PG forbids DROP/CREATE DATABASE inside a txn block).
-    psql "$PG_ADMIN/postgres?sslmode=disable" -v ON_ERROR_STOP=1 -c "DROP DATABASE IF EXISTS \"$db_name\" WITH (FORCE);" >/dev/null
-    psql "$PG_ADMIN/postgres?sslmode=disable" -v ON_ERROR_STOP=1 -c "CREATE DATABASE \"$db_name\" TEMPLATE \"$template_db\";" >/dev/null
+    psql -w "$PG_ADMIN/postgres?sslmode=disable" -v ON_ERROR_STOP=1 -c "DROP DATABASE IF EXISTS \"$db_name\" WITH (FORCE);" >/dev/null
+    psql -w "$PG_ADMIN/postgres?sslmode=disable" -v ON_ERROR_STOP=1 -c "CREATE DATABASE \"$db_name\" TEMPLATE \"$template_db\";" >/dev/null
     # Clear any stale key-specific encrypted connector row inherited from template runs if present.
-    psql "$PG_ADMIN/$db_name?sslmode=disable" -v ON_ERROR_STOP=1 -c "DO \$\$ BEGIN IF to_regclass('public.system_config') IS NOT NULL THEN DELETE FROM system_config WHERE key = 'ad_sync_password_enc'; END IF; END \$\$;" >/dev/null
+    psql -w "$PG_ADMIN/$db_name?sslmode=disable" -v ON_ERROR_STOP=1 -c "DO \$\$ BEGIN IF to_regclass('public.system_config') IS NOT NULL THEN DELETE FROM system_config WHERE key = 'ad_sync_password_enc'; END IF; END \$\$;" >/dev/null
     cat <<EOF
 export REQUIRE_DB=1
 export TEST_DB_DSN="${PG_ADMIN}/${db_name}?sslmode=disable"
@@ -64,7 +69,7 @@ export DB_WORKER_DSN="postgres://setjoin_worker:${PG_PASS}@${PG_HOST}:${PG_PORT}
 EOF
     ;;
   drop)
-    psql "$PG_ADMIN/postgres?sslmode=disable" -v ON_ERROR_STOP=0 -c "DROP DATABASE IF EXISTS \"$db_name\" WITH (FORCE);" >/dev/null
+    psql -w "$PG_ADMIN/postgres?sslmode=disable" -v ON_ERROR_STOP=0 -c "DROP DATABASE IF EXISTS \"$db_name\" WITH (FORCE);" >/dev/null
     ;;
   *)
     usage >&2

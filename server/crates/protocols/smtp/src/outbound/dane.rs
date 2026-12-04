@@ -223,7 +223,10 @@ impl ServerCertVerifier for Verifier {
             server_name,
             now,
         );
-        let mut outcome = self.outcome.lock().expect("dane outcome");
+        let mut outcome = self
+            .outcome
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         match result {
             Ok(matched) => {
                 outcome.matched = matched;

@@ -596,14 +596,17 @@ impl S3Store {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             while cache.bytes + bytes.len() > 512 << 20 && !cache.entries.is_empty() {
-                let oldest = cache
+                let Some(oldest) = cache
                     .entries
                     .iter()
                     .min_by_key(|(_, blob)| blob.expires)
                     .map(|(key, _)| key.clone())
-                    .unwrap();
-                let removed = cache.entries.remove(&oldest).unwrap();
-                cache.bytes -= removed.bytes.len();
+                else {
+                    break;
+                };
+                if let Some(removed) = cache.entries.remove(&oldest) {
+                    cache.bytes -= removed.bytes.len();
+                }
             }
             cache.entries.insert(
                 key.into(),
@@ -954,7 +957,7 @@ impl S3Store {
         };
         bucket
             .extra_headers
-            .insert("content-md5", md5.parse().unwrap());
+            .insert("content-md5", hyper::header::HeaderValue::from_static(md5));
         let request = ReqwestRequest::new(
             &bucket,
             key,
@@ -1142,7 +1145,9 @@ impl S3Store {
             request::{tokio_backend::ReqwestRequest, Request},
         };
         let mut cached = self.region.lock().await;
-        if cached.is_none() {
+        let region = if let Some(region) = cached.as_ref() {
+            region.clone()
+        } else {
             let (status, body, headers) = if let Some(client) = &self.unsigned {
                 let mut url = self.object_url("")?;
                 url.query_pairs_mut().append_pair("location", "");
@@ -1268,9 +1273,10 @@ impl S3Store {
                     _ => return Err(format!("S3 bucket location failed: {}", parsed.code)),
                 }
             };
-            *cached = Some(normalize_s3_region(&region));
-        }
-        let region = cached.as_ref().unwrap().clone();
+            let normalized = normalize_s3_region(&region);
+            *cached = Some(normalized.clone());
+            normalized
+        };
         let endpoint = regional_s3_endpoint(&self.endpoint, &region);
         let mut bucket = (*self.bucket).clone();
         bucket.region = s3::Region::Custom { region, endpoint };

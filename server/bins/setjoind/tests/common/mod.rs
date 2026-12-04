@@ -52,6 +52,10 @@ impl OwnedChild {
             if Instant::now() >= deadline {
                 return None;
             }
+            #[allow(
+                clippy::disallowed_methods,
+                reason = "synchronous test harness polling/teardown"
+            )]
             std::thread::sleep(Duration::from_millis(20));
         }
     }
@@ -180,6 +184,10 @@ pub fn wait_notify(
             let stderr = proc.read_stderr();
             panic!("timed out waiting for {expected:?}; seen={seen:?}\nstderr:\n{stderr}");
         }
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "synchronous test harness polling/teardown"
+        )]
         std::thread::sleep(Duration::from_millis(15));
     }
 }

@@ -316,7 +316,8 @@ export default tseslint.config(
 			'svelte/require-each-key': 'off',
 			'svelte/valid-prop-names-in-kit-pages': 'off',
 			'setjoin-ratchet/require-each-key': 'error',
-			'setjoin-ratchet/prefer-svelte-reactivity': 'error'
+			'setjoin-ratchet/prefer-svelte-reactivity': 'error',
+			'setjoin-ratchet/no-raw-title-attr': 'error'
 		}
 	},
 	{

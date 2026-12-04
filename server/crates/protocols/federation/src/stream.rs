@@ -137,7 +137,10 @@ impl PeerStream {
     /// Close the transport; a blocked reader wakes with an error.
     pub fn close(&self) {
         self.closed.cancel();
-        self.slot.lock().unwrap().take();
+        self.slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
         if let Ok(mut w) = self.writer.try_lock() {
             let w: &mut Writer = &mut w;
             // Best effort: flush a TLS close_notify if the write side is idle.
@@ -150,7 +153,10 @@ impl PeerStream {
     }
 
     fn attach_slot(&self, p: OwnedSemaphorePermit) {
-        *self.slot.lock().unwrap() = Some(p);
+        *self
+            .slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(p);
     }
 }
 

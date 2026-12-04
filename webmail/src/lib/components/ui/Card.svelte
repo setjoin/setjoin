@@ -35,8 +35,8 @@
 		display: flex;
 		align-items: center;
 		justify-content: space-between;
-		gap: 12px;
-		padding: 12px 16px;
+		gap: var(--space-3);
+		padding: var(--space-3) var(--space-4);
 		border-bottom: 1px solid var(--border-subtle);
 	}
 	.card__title {
@@ -46,10 +46,10 @@
 	}
 	.card__actions {
 		display: flex;
-		gap: 8px;
+		gap: var(--space-2);
 	}
 	.card__body {
-		padding: 16px;
+		padding: var(--space-4);
 	}
 	.card__body--flush {
 		padding: 0;
