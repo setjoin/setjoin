@@ -17,3 +17,6 @@ reqwest = { version = "=0.12.28", default-features = false, features = ["rustls-
 tokio = { version = "1.54", features = ["rt", "macros", "fs", "io-util", "sync", "time"] }
 tokio-util = { version = "0.7", features = ["io"] }
 url = "=2.5.9"
+
+[dev-dependencies]
+setjoin-tls = { path = "../tls", default-features = false }

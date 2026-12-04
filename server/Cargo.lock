@@ -5339,6 +5339,7 @@ dependencies = [
  "setjoin-edge-contract",
  "setjoin-pg",
  "setjoin-sql-catalog",
+ "setjoin-tls",
  "sha2 0.10.9",
  "subtle",
  "tokio",

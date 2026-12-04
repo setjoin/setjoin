@@ -153,6 +153,7 @@ impl Resolve for PublicOnly {
 
 /// Go's `ssrf.SafeHTTPClient(timeout)`: public addresses only, no proxy, redirects not followed.
 pub(crate) fn safe_http_client(timeout: Duration) -> reqwest::Client {
+    setjoin_tls::install_default_provider();
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
@@ -466,6 +467,7 @@ impl Dispatcher {
 
     /// Test seam: the client may dial loopback receivers (the oracle's fakes).
     pub fn unguarded_for_tests(db: WorkerDatabase, codec: Option<SecretCodec>) -> Self {
+        setjoin_tls::install_default_provider();
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()

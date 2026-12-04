@@ -1006,6 +1006,7 @@ mod tests {
 
     #[tokio::test]
     async fn safe_browsing_maps_matches_and_failures() {
+        setjoin_tls::install_default_provider();
         let url = "https://x.test/";
         let malicious = serve_once("200 OK", "{\"matches\":[{\"threatType\":\"MALWARE\"}]}").await;
         assert_eq!(
@@ -1036,6 +1037,7 @@ mod tests {
 
     #[tokio::test]
     async fn pipeline_follows_the_scanner_contract() {
+        setjoin_tls::install_default_provider();
         let with = |dns: Fixed, key: &str, endpoint: String| Scanners {
             safe_browsing_key: key.into(),
             safe_browsing_endpoint: endpoint,

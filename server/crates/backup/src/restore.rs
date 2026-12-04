@@ -370,6 +370,7 @@ mod tests {
 
     #[tokio::test]
     async fn restore_round_trip_preserves_bare_and_prefixed_key_layouts() {
+        setjoin_tls::install_default_provider();
         let tmp = std::env::temp_dir().join(format!(
             "setjoin-restore-layout-test-{}",
             std::process::id()
