@@ -240,6 +240,7 @@ async fn ews_basic_auth_fallback_succeeds_over_https() -> Result<(), common::Box
             }
         });
 
+        setjoin_tls::install_default_provider();
         let client = reqwest::Client::builder()
             .no_proxy()
             .http1_only()

@@ -211,6 +211,7 @@ impl setjoin_identity::rp::Http for PinnedHttp {
     }
 }
 pub(super) fn http() -> Result<Arc<dyn setjoin_identity::rp::Http>, Err> {
+    setjoin_tls::install_default_provider();
     let ca = reqwest::Certificate::from_pem(&std::fs::read(corpus().join("ca-cert.pem"))?)?;
     Ok(Arc::new(PinnedHttp {
         fixture: reqwest::Client::builder()

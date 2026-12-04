@@ -84,6 +84,7 @@ async fn policy_https_client_preserves_status_and_limits_decoded_body() {
             "../../../tests/conformance/directory-sync/ldap-fixture/ca.pem"
         ))
         .unwrap();
+        setjoin_tls::install_default_provider();
         let client = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())

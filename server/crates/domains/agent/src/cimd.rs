@@ -604,6 +604,7 @@ mod tests {
 
     #[tokio::test]
     async fn cimd_fetcher_refuses_redirects_html_and_oversized_responses() {
+        setjoin_tls::install_default_provider();
         let client = CimdClient::new().unwrap();
 
         // 1. 302 redirect is never followed and fails closed.

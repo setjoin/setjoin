@@ -103,6 +103,7 @@ pub async fn start_with_document(doc: &[u8]) -> Result<Provider, BoxError> {
     })
 }
 pub fn client(provider: &Provider) -> Result<reqwest::Client, BoxError> {
+    setjoin_tls::install_default_provider();
     let url = reqwest::Url::parse(&provider.origin)?;
     Ok(reqwest::Client::builder()
         .no_proxy()
