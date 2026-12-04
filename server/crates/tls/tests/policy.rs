@@ -1,6 +1,6 @@
 //! Frozen-Go TLS negotiation policy, including rejection alerts and cipher changes on resumption.
 use rustls::{
-    crypto::ring::{cipher_suite as cs, kx_group as kx},
+    crypto::aws_lc_rs::{cipher_suite as cs, kx_group as kx},
     pki_types::{pem::PemObject, CertificateDer, ServerName},
     ClientConfig, SupportedCipherSuite,
 };
@@ -115,7 +115,7 @@ fn config(
     verifier: Arc<dyn rustls::client::danger::ServerCertVerifier>,
     auth: Arc<NoClientCert>,
 ) -> ClientConfig {
-    let mut provider = rustls::crypto::ring::default_provider();
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
     provider.cipher_suites = c.ciphers.clone();
     provider.kx_groups = if c.p384 {
         vec![kx::SECP384R1]
@@ -239,7 +239,7 @@ async fn negotiations_and_resumption_match_go_policy() {
         .unwrap();
     let verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(
         Arc::new(roots),
-        Arc::new(rustls::crypto::ring::default_provider()),
+        Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
     )
     .build()
     .unwrap();
@@ -312,4 +312,34 @@ async fn negotiations_and_resumption_match_go_policy() {
 
     let _ = stop.send(());
     task.await.unwrap();
+}
+
+#[test]
+fn pqc_enabled_from_parses_kill_switch_values() {
+    let get = |val: Option<&str>| -> bool {
+        setjoin_tls::pqc_enabled_from(&|k| {
+            if k == "TLS_PQC" {
+                val.map(str::to_owned)
+            } else {
+                None
+            }
+        })
+    };
+    assert!(get(None), "unset TLS_PQC must default to enabled");
+    assert!(get(Some("")), "empty TLS_PQC must default to enabled");
+    assert!(get(Some("   ")), "whitespace TLS_PQC must default to enabled");
+    assert!(get(Some("1")));
+    assert!(get(Some("true")));
+    assert!(get(Some("TRUE")));
+    assert!(get(Some(" True ")));
+    assert!(!get(Some("0")));
+    assert!(!get(Some(" 0 ")));
+    assert!(!get(Some("false")));
+    assert!(!get(Some("FALSE")));
+    assert!(!get(Some("False")));
+    assert!(!get(Some(" false ")));
+    assert!(
+        get(Some("bogus")),
+        "unrecognized non-empty TLS_PQC must fail-open to enabled with stderr warning"
+    );
 }

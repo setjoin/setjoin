@@ -1,7 +1,7 @@
 //! Frozen tlsutil's TLS 1.2 suite/curve floor and crypto/tls' TLS 1.3 ordering.
 use rustls::{
     crypto::{
-        ring::{cipher_suite as cs, kx_group as kx},
+        aws_lc_rs::{cipher_suite as cs, kx_group as kx},
         CryptoProvider,
     },
     CipherSuite,
@@ -22,8 +22,39 @@ pub fn aes_gcm_hardware() -> bool {
         false
     }
 }
+
+/// Evaluate whether hybrid post-quantum TLS key exchange is enabled from an
+/// environment lookup closure (`TLS_PQC`). Defaults to `true`; `"0"` or
+/// `"false"` (case-insensitive after trimming) disables PQC; `""`, `"1"`, and
+/// `"true"` enable it; unrecognized non-empty values log a warning to stderr
+/// and default to enabled.
+pub fn pqc_enabled_from(get: &dyn Fn(&str) -> Option<String>) -> bool {
+    let Some(raw) = get("TLS_PQC") else {
+        return true;
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "0" | "false" => false,
+        "1" | "true" => true,
+        _ => {
+            eprintln!(
+                "setjoin-tls: unrecognized TLS_PQC value {trimmed:?}; defaulting to enabled (set 0 or false to disable)"
+            );
+            true
+        }
+    }
+}
+
+/// Evaluate whether hybrid post-quantum TLS key exchange is enabled from
+/// process environment variable `TLS_PQC` (defaults to `true`).
+pub fn pqc_enabled() -> bool {
+    pqc_enabled_from(&|key| std::env::var(key).ok())
+}
 pub(crate) fn provider(chacha: bool) -> CryptoProvider {
-    let mut provider = rustls::crypto::ring::default_provider();
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
     provider.kx_groups = vec![kx::X25519, kx::SECP256R1];
     provider.cipher_suites = if chacha {
         vec![

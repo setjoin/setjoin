@@ -2,12 +2,12 @@
 //!
 //! Dedicated to atomic PEM hot-reloading ([`ReloadingPem`]), direct HTTPS
 //! termination with optional mTLS [`PeerCertificate`] extraction ([`Frontend`]),
-//! and rustls-native session resumption (built-in ring `Ticketer`).
+//! and rustls-native session resumption (built-in aws-lc-rs `Ticketer`).
 mod certificates;
 mod policy;
 mod reloading_pem;
 
-pub use policy::aes_gcm_hardware;
+pub use policy::{aes_gcm_hardware, pqc_enabled, pqc_enabled_from};
 pub use reloading_pem::{
     validate_pem_pair, ReloadingPem, DEFAULT_CHECK_INTERVAL, DEFAULT_FAILURE_COOLDOWN,
 };
@@ -64,7 +64,7 @@ impl Frontend {
         let Some(certificates) = certificates::Certificates::from_env(get)? else {
             return Ok(None);
         };
-        let ticketer = rustls::crypto::ring::Ticketer::new().map_err(|e| e.to_string())?;
+        let ticketer = rustls::crypto::aws_lc_rs::Ticketer::new().map_err(|e| e.to_string())?;
         let build = |prefer_chacha| -> Result<Arc<rustls::ServerConfig>, String> {
             let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(
                 policy::provider(prefer_chacha),

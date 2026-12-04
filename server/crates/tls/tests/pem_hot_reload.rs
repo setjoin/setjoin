@@ -74,8 +74,9 @@ fn client_connector(
     for root in roots {
         store.add(root.clone()).unwrap();
     }
-    let mut cfg =
-        ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+    let mut cfg = ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
             .with_safe_default_protocol_versions()
             .unwrap()
             .with_root_certificates(store)
@@ -258,7 +259,9 @@ async fn concurrent_handshakes_corrupt_cooldown_and_immediate_recovery() {
 
     // Now run concurrent TLS handshakes while rotating and injecting faults.
     let server_cfg = Arc::new(
-        ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
             .with_safe_default_protocol_versions()
             .unwrap()
             .with_no_client_auth()
@@ -434,7 +437,7 @@ async fn frontend_direct_https_and_mtls_peer_certificate_survive_atomic_pem_swap
     client_roots.add(ca_cert.der().clone()).unwrap();
     let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
         Arc::new(client_roots),
-        Arc::new(rustls::crypto::ring::default_provider()),
+        Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
     )
     .allow_unauthenticated()
     .build()
@@ -500,8 +503,9 @@ async fn frontend_direct_https_and_mtls_peer_certificate_survive_atomic_pem_swap
         let mut roots = RootCertStore::empty();
         roots.add(server_root).unwrap();
         let key = PrivateKeyDer::from_pem_slice(c_key_pem.as_bytes()).unwrap();
-        let mut cfg =
-            ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        let mut cfg = ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
                 .with_safe_default_protocol_versions()
                 .unwrap()
                 .with_root_certificates(roots)

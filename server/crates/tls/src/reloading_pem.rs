@@ -129,7 +129,7 @@ fn read_bounded_pem(path: &Path, label: &str) -> Result<Vec<u8>, String> {
 
 /// Validate a PEM certificate chain and private key pair in memory (#322):
 /// requires at least one parseable certificate, a parseable private key, and
-/// matching public/private keys under rustls's ring provider.
+/// matching public/private keys under rustls's aws-lc-rs provider.
 pub fn validate_pem_pair(cert_pem: &[u8], key_pem: &[u8]) -> Result<Arc<CertifiedKey>, String> {
     let chain: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(cert_pem)
         .collect::<Result<Vec<_>, _>>()
@@ -139,8 +139,12 @@ pub fn validate_pem_pair(cert_pem: &[u8], key_pem: &[u8]) -> Result<Arc<Certifie
     }
     let key = PrivateKeyDer::from_pem_slice(key_pem)
         .map_err(|e| format!("invalid private key PEM: {e}"))?;
-    let certified = CertifiedKey::from_der(chain, key, &rustls::crypto::ring::default_provider())
-        .map_err(|e| format!("invalid certificate/key pair: {e}"))?;
+    let certified = CertifiedKey::from_der(
+        chain,
+        key,
+        &rustls::crypto::aws_lc_rs::default_provider(),
+    )
+    .map_err(|e| format!("invalid certificate/key pair: {e}"))?;
     certified
         .keys_match()
         .map_err(|e| format!("certificate and private key do not match: {e}"))?;
@@ -161,8 +165,12 @@ fn load_pair(cert_path: &Path, key_path: &Path) -> Result<Arc<CertifiedKey>, Str
     let key_bytes = read_bounded_pem(key_path, "TLS key")?;
     let key = PrivateKeyDer::from_pem_slice(&key_bytes)
         .map_err(|e| format!("TLS key {}: {e}", key_path.display()))?;
-    let certified = CertifiedKey::from_der(chain, key, &rustls::crypto::ring::default_provider())
-        .map_err(|e| format!("TLS certificate/key pair: {e}"))?;
+    let certified = CertifiedKey::from_der(
+        chain,
+        key,
+        &rustls::crypto::aws_lc_rs::default_provider(),
+    )
+    .map_err(|e| format!("TLS certificate/key pair: {e}"))?;
     certified
         .keys_match()
         .map_err(|e| format!("TLS certificate/key pair: {e}"))?;
