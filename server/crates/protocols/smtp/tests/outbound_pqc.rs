@@ -276,7 +276,7 @@ async fn serve_mock_conn(
     }
     let mut line = String::new();
     let advertise_starttls =
-        !(conn_idx > 0 && matches!(behavior.on_classical, ClassicalAction::DropStarttls));
+        !(conn_idx % 2 == 1 && matches!(behavior.on_classical, ClassicalAction::DropStarttls));
     loop {
         line.clear();
         if !matches!(io.read_line(&mut line).await, Ok(n) if n > 0) {
@@ -295,7 +295,9 @@ async fn serve_mock_conn(
                 return;
             }
         } else if cmd == "STARTTLS" {
-            if conn_idx > 0 && matches!(behavior.on_classical, ClassicalAction::RejectStarttls454) {
+            if conn_idx % 2 == 1
+                && matches!(behavior.on_classical, ClassicalAction::RejectStarttls454)
+            {
                 let _ = io.write_all(b"454 4.7.0 TLS not available\r\n").await;
                 return;
             }
@@ -913,7 +915,7 @@ async fn negative_cache_normalizes_case_and_trailing_dot_and_reprobes_after_ttl(
     )
     .with_tls_roots(vec![cert.der])
     .with_pqc_enabled(true)
-    .with_pqc_cache_ttl(Duration::from_millis(80));
+    .with_pqc_cache_ttl(Duration::from_millis(800));
 
     // Tick 1: mixed-case + trailing dot fails PQC -> classical fallback -> caches normalized key.
     enqueue_item(&owner, 9350120, "a@dest.test").await;
@@ -926,7 +928,7 @@ async fn negative_cache_normalizes_case_and_trailing_dot_and_reprobes_after_ttl(
     worker.close().await;
 
     // Wait past TTL -> Tick 3 re-probes PQC!
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    tokio::time::sleep(Duration::from_millis(900)).await;
     enqueue_item(&owner, 9350122, "c@dest.test").await;
     worker.tick().await.unwrap();
     worker.close().await;
