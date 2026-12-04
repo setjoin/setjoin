@@ -330,7 +330,6 @@ mod tests {
 
     #[test]
     fn jmap_base_derives_from_listen_addr_with_clean_fallback() {
-        setjoin_tls::install_default_provider();
         assert_eq!(jmap_base_from_listen_addr(":80"), DEFAULT_JMAP_BASE);
         assert_eq!(jmap_base_from_listen_addr("0.0.0.0:80"), DEFAULT_JMAP_BASE);
         assert_eq!(jmap_base_from_listen_addr("[::]:80"), DEFAULT_JMAP_BASE);
