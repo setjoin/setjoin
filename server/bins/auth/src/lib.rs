@@ -2458,4 +2458,193 @@ mod unit_tests {
         assert!(err.is_err());
         assert!(loaded.is_none());
     }
+
+    fn gen_ec_cert_pair(cn: &str) -> (String, String, tokio_rustls::rustls::pki_types::CertificateDer<'static>) {
+        use openssl::{
+            asn1::Asn1Time,
+            ec::{EcGroup, EcKey},
+            hash::MessageDigest,
+            nid::Nid,
+            pkey::PKey,
+            x509::{extension::SubjectAlternativeName, X509NameBuilder, X509},
+        };
+        let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap();
+        let ec_key = EcKey::generate(&group).unwrap();
+        let pkey = PKey::from_ec_key(ec_key).unwrap();
+        let mut name = X509NameBuilder::new().unwrap();
+        name.append_entry_by_text("CN", cn).unwrap();
+        let name = name.build();
+        let mut builder = X509::builder().unwrap();
+        builder.set_version(2).unwrap();
+        builder.set_subject_name(&name).unwrap();
+        builder.set_issuer_name(&name).unwrap();
+        builder.set_pubkey(&pkey).unwrap();
+        builder.set_not_before(&Asn1Time::days_from_now(0).unwrap()).unwrap();
+        builder.set_not_after(&Asn1Time::days_from_now(365).unwrap()).unwrap();
+        let san = SubjectAlternativeName::new()
+            .dns("localhost")
+            .build(&builder.x509v3_context(None, None))
+            .unwrap();
+        builder.append_extension(san).unwrap();
+        builder.sign(&pkey, MessageDigest::sha256()).unwrap();
+        let cert = builder.build();
+        let cert_pem = String::from_utf8(cert.to_pem().unwrap()).unwrap();
+        let key_pem = String::from_utf8(pkey.private_key_to_pem_pkcs8().unwrap()).unwrap();
+        let cert_der = tokio_rustls::rustls::pki_types::CertificateDer::from(cert.to_der().unwrap());
+        (cert_pem, key_pem, cert_der)
+    }
+
+    #[tokio::test]
+    async fn reloading_tls_negotiates_x25519mlkem768_and_preserves_policy_and_hot_reload() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio_rustls::rustls::{
+            self,
+            crypto::aws_lc_rs,
+            pki_types::{CertificateDer, ServerName},
+            version::{TLS12, TLS13},
+            CipherSuite, NamedGroup, ProtocolVersion,
+        };
+
+        let dir = std::env::temp_dir().join(format!("setjoin-auth-tls-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cert_path = dir.join("cert.pem");
+        let key_path = dir.join("key.pem");
+        let (c1, k1, der1) = gen_ec_cert_pair("auth1.localhost");
+        std::fs::write(&cert_path, &c1).unwrap();
+        std::fs::write(&key_path, &k1).unwrap();
+
+        let acceptor =
+            load_reloading_tls_config(cert_path.to_str().unwrap(), key_path.to_str().unwrap())
+                .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
+        let srv = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = stop_rx.changed() => break,
+                    res = listener.accept() => {
+                        let Ok((tcp, _)) = res else { break };
+                        let acc = acceptor.clone();
+                        tokio::spawn(async move {
+                            if let Ok(mut tls) = acc.accept(tcp).await {
+                                let mut buf = [0u8; 4];
+                                if tls.read_exact(&mut buf).await.is_ok() {
+                                    let _ = tls.write_all(b"pong").await;
+                                }
+                            }
+                        });
+                    }
+                }
+            }
+        });
+
+        const TLS13_ONLY: &[&rustls::SupportedProtocolVersion] = &[&TLS13];
+        const TLS12_ONLY: &[&rustls::SupportedProtocolVersion] = &[&TLS12];
+
+        let connect = |root: CertificateDer<'static>,
+                       provider: Arc<rustls::crypto::CryptoProvider>,
+                       versions: &'static [&'static rustls::SupportedProtocolVersion],
+                       alpn: &[u8]| {
+            let mut roots = rustls::RootCertStore::empty();
+            roots.add(root).unwrap();
+            let mut cfg = rustls::ClientConfig::builder_with_provider(provider)
+                .with_protocol_versions(versions)
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+            cfg.alpn_protocols = vec![alpn.to_vec()];
+            async move {
+                let tcp = tokio::net::TcpStream::connect(addr).await?;
+                let tls = tokio_rustls::TlsConnector::from(Arc::new(cfg))
+                    .connect(ServerName::try_from("localhost").unwrap(), tcp)
+                    .await?;
+                let ver = tls.get_ref().1.protocol_version().unwrap();
+                let kx = tls
+                    .get_ref()
+                    .1
+                    .negotiated_key_exchange_group()
+                    .expect("kx group")
+                    .name();
+                let negotiated_alpn = tls.get_ref().1.alpn_protocol().map(|b| b.to_vec());
+                let leaf = tls.get_ref().1.peer_certificates().unwrap()[0].clone();
+                Ok::<_, std::io::Error>((ver, kx, negotiated_alpn, leaf, tls))
+            }
+        };
+
+        let (ver, kx, alpn, leaf, mut active) = connect(
+            der1.clone(),
+            setjoin_tls::hybrid_client_provider(),
+            TLS13_ONLY,
+            b"h2",
+        )
+        .await
+        .unwrap();
+        assert_eq!(ver, ProtocolVersion::TLSv1_3);
+        assert_eq!(kx, NamedGroup::X25519MLKEM768);
+        assert_eq!(alpn.as_deref(), Some(b"h2".as_slice()));
+        assert_eq!(leaf, der1);
+
+        let (ver, kx, alpn, _, _) = connect(
+            der1.clone(),
+            setjoin_tls::classical_client_provider(),
+            TLS13_ONLY,
+            b"http/1.1",
+        )
+        .await
+        .unwrap();
+        assert_eq!(ver, ProtocolVersion::TLSv1_3);
+        assert_eq!(kx, NamedGroup::X25519);
+        assert_eq!(alpn.as_deref(), Some(b"http/1.1".as_slice()));
+
+        let mut p384 = aws_lc_rs::default_provider();
+        p384.kx_groups = vec![aws_lc_rs::kx_group::SECP384R1];
+        assert!(
+            connect(der1.clone(), Arc::new(p384), TLS13_ONLY, b"h2")
+                .await
+                .is_err(),
+            "setjoin-auth must refuse P-384"
+        );
+
+        let mut tls12_chacha = aws_lc_rs::default_provider();
+        tls12_chacha
+            .cipher_suites
+            .retain(|s| s.suite() == CipherSuite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256);
+        assert!(
+            connect(der1, Arc::new(tls12_chacha), TLS12_ONLY, b"http/1.1")
+                .await
+                .is_err(),
+            "setjoin-auth must refuse TLS 1.2 ChaCha20"
+        );
+
+        // Atomic PEM rotation preserves active connection and serves new leaf to new handshakes.
+        let (c2, k2, der2) = gen_ec_cert_pair("auth2.localhost");
+        let tmp_c = dir.join("cert.pem.new");
+        let tmp_k = dir.join("key.pem.new");
+        std::fs::write(&tmp_c, &c2).unwrap();
+        std::fs::write(&tmp_k, &k2).unwrap();
+        std::fs::rename(&tmp_k, &key_path).unwrap();
+        std::fs::rename(&tmp_c, &cert_path).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+
+        active.write_all(b"ping").await.unwrap();
+        let mut resp = [0u8; 4];
+        active.read_exact(&mut resp).await.unwrap();
+        assert_eq!(&resp, b"pong");
+
+        let (_, _, _, leaf2, _) = connect(
+            der2.clone(),
+            setjoin_tls::hybrid_client_provider(),
+            TLS13_ONLY,
+            b"h2",
+        )
+        .await
+        .unwrap();
+        assert_eq!(leaf2, der2);
+
+        let _ = stop_tx.send(true);
+        let _ = srv.await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
