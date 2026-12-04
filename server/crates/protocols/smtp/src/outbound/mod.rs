@@ -28,12 +28,13 @@ pub mod dane;
 mod mtasts;
 pub use mtasts::PolicyFetch;
 mod network;
+mod pqc_cache;
 mod tlsrpt;
 pub mod transport;
 pub use network::SystemNetwork;
 mod wire;
 pub use wire::Timeouts;
-use wire::{Failure, Reply, Session};
+use wire::{Failure, Reply, Session, UpgradeError};
 // A failed statement is never retried. Subsequent independent statements may
 // reconnect, as pgxpool does after discarding a failed session in frozen Go.
 struct Statements {
@@ -141,6 +142,8 @@ pub struct OutboundWorker {
     pool: Mutex<HashMap<String, Vec<Session>>>,
     trust: Arc<dane::Trust>,
     timeouts: Timeouts,
+    pqc_enabled: bool,
+    pqc_cache: std::sync::Mutex<pqc_cache::PqcNegativeCache>,
     policy: Mutex<(Instant, TlsPolicy)>,
     permits: Arc<tokio::sync::Semaphore>,
 }
@@ -157,6 +160,10 @@ impl OutboundWorker {
             transform: None,
             trust,
             timeouts: Timeouts::default(),
+            pqc_enabled: setjoin_tls::pqc_enabled(),
+            pqc_cache: std::sync::Mutex::new(pqc_cache::PqcNegativeCache::new(
+                pqc_cache::DEFAULT_TTL,
+            )),
             policy: Mutex::new((Instant::now(), TlsPolicy::default())),
             permits: Arc::new(tokio::sync::Semaphore::new(20)),
             db,
@@ -188,6 +195,31 @@ impl OutboundWorker {
         self.timeouts = timeouts;
         self
     }
+    /// Override process-wide `TLS_PQC` for outbound `STARTTLS` sessions.
+    pub fn with_pqc_enabled(mut self, enabled: bool) -> Self {
+        self.pqc_enabled = enabled;
+        self
+    }
+    /// Override the per-MX PQC negative-cache TTL (default 24h).
+    pub fn with_pqc_cache_ttl(mut self, ttl: Duration) -> Self {
+        self.pqc_cache
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .set_ttl(ttl);
+        self
+    }
+    fn is_pqc_skipped(&self, host: &str) -> bool {
+        self.pqc_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_skipped(host)
+    }
+    fn record_pqc_skip(&self, host: &str) {
+        self.pqc_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record(host);
+    }
     pub fn with_forward_transform(mut self, transform: Arc<dyn ForwardTransform>) -> Self {
         self.transform = Some(transform);
         self
@@ -210,6 +242,24 @@ impl OutboundWorker {
         if sessions.len() < 5 {
             sessions.push(session)
         }
+    }
+    async fn connect_and_ehlo(&self, host: &str) -> Result<(Session, bool), Failure> {
+        let socket = tokio::time::timeout(self.timeouts.connect, self.network.connect(host))
+            .await
+            .map_err(|_| {
+                format!(
+                    "connect: dial tcp {}:25: i/o timeout",
+                    host.trim_end_matches('.')
+                )
+            })?
+            .map_err(|e| format!("connect: {e}"))?;
+        let mut session = Session::new(socket, self.timeouts);
+        let line = session.line().await.map_err(|e| format!("greeting: {e}"))?;
+        if !line.starts_with("220") {
+            return Err(format!("unexpected greeting: {line}").into());
+        }
+        let has_tls = session.ehlo(&self.hostname).await?;
+        Ok((session, has_tls))
     }
     async fn deliver(
         &self,
@@ -258,25 +308,59 @@ impl OutboundWorker {
             }
             self.pool.lock().await.remove(host);
         }
-        let socket = tokio::time::timeout(self.timeouts.connect, self.network.connect(host))
-            .await
-            .map_err(|_| {
-                format!(
-                    "connect: dial tcp {}:25: i/o timeout",
-                    host.trim_end_matches('.')
-                )
-            })?
-            .map_err(|e| format!("connect: {e}"))?;
-        let mut session = Session::new(socket, self.timeouts);
-        let line = session.line().await.map_err(|e| format!("greeting: {e}"))?;
-        if !line.starts_with("220") {
-            return Err(format!("unexpected greeting: {line}").into());
-        }
-        let has_tls = session.ehlo(&self.hostname).await?;
+        let (mut session, has_tls) = self.connect_and_ehlo(host).await?;
         if has_tls && (!skip_tls || dane_required) {
-            session = session
-                .upgrade(host, &self.hostname, self.trust.clone(), policy)
-                .await?;
+            let use_pqc = self.pqc_enabled && !self.is_pqc_skipped(host);
+            let (provider, hs_timeout) = if use_pqc {
+                (
+                    setjoin_tls::hybrid_client_provider(),
+                    Some(self.timeouts.pqc_handshake),
+                )
+            } else {
+                (setjoin_tls::classical_client_provider(), None)
+            };
+            match session
+                .upgrade(
+                    host,
+                    &self.hostname,
+                    self.trust.clone(),
+                    policy.clone(),
+                    provider,
+                    hs_timeout,
+                )
+                .await
+            {
+                Ok(upgraded) => session = upgraded,
+                Err(UpgradeError::Handshake {
+                    fallback_eligible: true,
+                    ..
+                }) if use_pqc => {
+                    // Connection #1 was dropped on upgrade failure. Retry at most
+                    // once on a fresh TCP connection with classical-only KX; TLS
+                    // is unconditionally mandatory on this retry regardless of
+                    // `require_tls`.
+                    let (retry_session, retry_has_tls) = self.connect_and_ehlo(host).await?;
+                    if !retry_has_tls {
+                        return Err(format!(
+                            "TLS required but not offered by {host} (classical fallback)"
+                        )
+                        .into());
+                    }
+                    session = retry_session
+                        .upgrade(
+                            host,
+                            &self.hostname,
+                            self.trust.clone(),
+                            policy,
+                            setjoin_tls::classical_client_provider(),
+                            None,
+                        )
+                        .await
+                        .map_err(UpgradeError::into_failure)?;
+                    self.record_pqc_skip(host);
+                }
+                Err(err) => return Err(err.into_failure()),
+            }
         } else if require_tls {
             return Err(format!(
                 "TLS required but not offered by {host} (MTA-STS enforce or DANE policy)"
@@ -467,8 +551,7 @@ impl OutboundWorker {
         if !failed.is_empty() {
             let remaining: Vec<String> = failed.iter().map(|r| r.address.clone()).collect();
             if let Some(first) = accepted.iter().find(|r| !r.address.is_empty()) {
-                let details =
-                    json!({"delivered":accepted.len(),"total":results.len()}).to_string();
+                let details = json!({"delivered":accepted.len(),"total":results.len()}).to_string();
                 let _ = connection
                     .execute(
                         "INSERT INTO message_trace(message_id,event,from_addr,rcpt_addr,remote_host,details) VALUES($1,'delivered',$2,$3,$4,$5::jsonb)",
