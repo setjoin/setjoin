@@ -186,6 +186,7 @@ pub async fn complete(config: &Config, req: &Request) -> Result<String, Upstream
         serde_json::to_string(&config.model).map_err(|_| UpstreamError)?,
         serde_json::to_string(&messages).map_err(|_| UpstreamError)?
     );
+    setjoin_tls::install_default_provider();
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
         .build()

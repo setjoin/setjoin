@@ -273,6 +273,7 @@ impl RemoteAuthAuthority {
             .parse()
             .map_err(|e| format!("invalid JWKS URL {jwks_str:?}: {e}"))?;
         let jwks = Jwks::new(jwks_uri)?;
+        setjoin_tls::install_default_provider();
         let client = reqwest::Client::builder()
             .timeout(REMOTE_CALL_TIMEOUT)
             .redirect(reqwest::redirect::Policy::none())

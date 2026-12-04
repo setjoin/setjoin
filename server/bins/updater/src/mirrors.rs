@@ -272,6 +272,7 @@ impl ReleaseFetcher {
     /// (`read_timeout`, default 30s) so stalled mirrors fail fast while steady large-artifact
     /// downloads succeed without hitting a short total-request wall-clock cap.
     pub fn new(mirrors: MirrorList, read_timeout: Duration) -> Result<Self> {
+        setjoin_tls::install_default_provider();
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()

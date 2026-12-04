@@ -454,6 +454,7 @@ fn uuid_v4() -> String {
 impl Dispatcher {
     /// Production dispatcher: SSRF-safe client, no proxy, no redirects.
     pub fn new(db: WorkerDatabase, codec: Option<SecretCodec>) -> Self {
+        setjoin_tls::install_default_provider();
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()

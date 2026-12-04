@@ -113,6 +113,7 @@ impl LiveKit {
         egress_enabled: bool,
         captions_configured: bool,
     ) -> Self {
+        setjoin_tls::install_default_provider();
         Self {
             key: key.into(),
             secret: secret.into(),

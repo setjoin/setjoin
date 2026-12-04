@@ -347,6 +347,7 @@ async fn safe_browsing(endpoint: &str, key: &str, url: &str) -> Result<Verdict, 
         "{{\"client\":{{\"clientId\":\"mailserver\",\"clientVersion\":\"1.0.0\"}},\"threatInfo\":{{\"threatTypes\":[\"MALWARE\",\"SOCIAL_ENGINEERING\",\"UNWANTED_SOFTWARE\",\"POTENTIALLY_HARMFUL_APPLICATION\"],\"platformTypes\":[\"ANY_PLATFORM\"],\"threatEntryTypes\":[\"URL\"],\"threatEntries\":[{{\"url\":{}}}]}}}}",
         crate::problem::go_string(url)
     );
+    setjoin_tls::install_default_provider();
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(3))
         .build()

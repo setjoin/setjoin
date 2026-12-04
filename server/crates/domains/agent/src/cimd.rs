@@ -105,6 +105,7 @@ pub struct CimdClient {
 
 impl CimdClient {
     pub fn new() -> Result<Self, String> {
+        setjoin_tls::install_default_provider();
         let client = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
@@ -130,6 +131,7 @@ impl CimdClient {
     ) -> Result<VerifiedCimdMetadata, CimdError> {
         let parsed =
             Url::parse(url).map_err(|e| CimdError::InvalidClientId(format!("parse error: {e}")))?;
+        setjoin_tls::install_default_provider();
         let client = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())

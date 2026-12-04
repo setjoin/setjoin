@@ -77,6 +77,7 @@ impl Jwks {
             ));
         }
         let url_str = url.to_string();
+        setjoin_tls::install_default_provider();
         let client = reqwest::Client::builder()
             .timeout(FETCH_TIMEOUT)
             .redirect(reqwest::redirect::Policy::none())

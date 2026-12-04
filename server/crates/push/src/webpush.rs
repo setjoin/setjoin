@@ -138,6 +138,7 @@ pub(crate) async fn send(
     if addresses.is_empty() || (!allow_loopback && addresses.iter().any(|a| blocked(a.ip()))) {
         return Err(denied());
     }
+    setjoin_tls::install_default_provider();
     let client = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())

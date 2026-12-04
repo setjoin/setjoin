@@ -18,6 +18,7 @@ impl Store {
     where
         F: Fn(&str) -> Option<String>,
     {
+        setjoin_tls::install_default_provider();
         let get = |name: &str| lookup(name).filter(|s| !s.is_empty());
         let mut endpoint = lookup("S3_ENDPOINT").unwrap_or_else(|| "127.0.0.1:9000".into());
         if endpoint == "127.0.0.1:9000" {

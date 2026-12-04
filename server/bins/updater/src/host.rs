@@ -127,6 +127,7 @@ impl Probe {
         Ok(p)
     }
     async fn login(&self) -> Result<()> {
+        setjoin_tls::install_default_provider();
         let client = reqwest::Client::builder()
             .danger_accept_invalid_certs(true)
             .no_proxy()
@@ -3266,6 +3267,7 @@ pub async fn start() -> Result<()> {
     fixed("systemctl", &args).await
 }
 async fn probe_unified_once(ready_url: &str, jwks_url: &str) -> Result<()> {
+    setjoin_tls::install_default_provider();
     let client = reqwest::Client::builder()
         .danger_accept_invalid_certs(true)
         .no_proxy()

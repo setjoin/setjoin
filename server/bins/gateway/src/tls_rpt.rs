@@ -219,6 +219,7 @@ impl TlsRptReport {
 
     /// Test seam: the client may dial loopback receivers (the oracle's fakes).
     pub fn unguarded_for_tests(db: WorkerDatabase, hostname: String) -> Self {
+        setjoin_tls::install_default_provider();
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()

@@ -153,6 +153,7 @@ async fn fetch(raw: &str, method: reqwest::Method, policy: &Policy) -> Result<Ve
         if addresses.is_empty() || addresses.iter().any(|a| !policy.allows(host, a.ip())) {
             return Err(UNSAFE.into());
         }
+        setjoin_tls::install_default_provider();
         let client = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
