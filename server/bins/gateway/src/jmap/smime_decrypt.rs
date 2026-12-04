@@ -136,15 +136,17 @@ async fn decrypt_one_email(
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_owned();
-    let msg_id = email
+    let Some(msg_id) = email
         .get("id")
         .and_then(Value::as_str)
         .and_then(|s| s.parse::<i64>().ok())
-        .filter(|id| *id > 0);
-    if blob_id.is_empty() || msg_id.is_none() {
+        .filter(|id| *id > 0)
+    else {
+        return smime::DECRYPT_STATE_ERROR;
+    };
+    if blob_id.is_empty() {
         return smime::DECRYPT_STATE_ERROR;
     }
-    let msg_id = msg_id.unwrap();
 
     let Ok(raw) = store.read(&blob_id, MAX_DECRYPT_BLOB_BYTES).await else {
         return smime::DECRYPT_STATE_ERROR;

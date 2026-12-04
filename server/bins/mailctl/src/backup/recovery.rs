@@ -554,6 +554,10 @@ pub(super) fn run(
         if start.elapsed() >= opts.timeout {
             return Err("wait for gateway backup: context deadline exceeded".into());
         }
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "synchronous mailctl CLI backup poll loop"
+        )]
         std::thread::sleep(
             Duration::from_secs(1).min(opts.timeout.saturating_sub(start.elapsed())),
         );

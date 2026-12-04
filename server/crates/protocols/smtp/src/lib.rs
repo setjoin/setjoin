@@ -1,4 +1,5 @@
 //! Inbound SMTP session. Whole-listener activation belongs to #351.
+#![forbid(unsafe_code)]
 mod admission;
 mod delivery;
 mod framing;
@@ -622,16 +623,18 @@ async fn recipient_exists(
     connection: &mut Option<setjoin_pg::workers::WorkerConnection>,
     addr: &str,
 ) -> Lookup {
-    if connection.is_none() {
-        let Some(db) = &server.db else {
-            return Lookup::Missing;
-        };
-        let Ok(db) = db.connect().await else {
-            return Lookup::Failed;
-        };
-        *connection = Some(db);
-    }
-    let db = connection.as_ref().unwrap();
+    let db = match connection.as_ref() {
+        Some(db) => db,
+        None => {
+            let Some(db) = &server.db else {
+                return Lookup::Missing;
+            };
+            let Ok(db) = db.connect().await else {
+                return Lookup::Failed;
+            };
+            connection.insert(db)
+        }
+    };
     let Ok(rows)=db.query("SELECT EXISTS( \
         SELECT 1 FROM aliases a JOIN mailboxes m ON m.id=a.mailbox_id \
         WHERE a.email=lower($1) AND mailbox_lifecycle_delivery_mode(m.id)<>'rejecting' \
@@ -722,3 +725,6 @@ async fn greylisted(
         }
     }
 }
+
+#[cfg(test)]
+mod proptest_test;

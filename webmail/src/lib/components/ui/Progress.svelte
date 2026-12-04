@@ -36,7 +36,7 @@
 <style>
 	.sj-progress {
 		width: 100%;
-		height: 4px;
+		height: var(--space-1);
 		border-radius: var(--radius-full);
 		background: var(--gray-100);
 		overflow: hidden;

@@ -1,4 +1,5 @@
 //! Shared Go certificate/PEM profile; parsing grants no trust.
+#![forbid(unsafe_code)]
 pub mod certificate;
 pub mod trust;
 use base64::Engine as _;
@@ -172,16 +173,27 @@ pub fn fingerprint(der: &[u8]) -> String {
 pub fn first_certificate_dates(text: &[u8]) -> Option<(i64, i64)> {
     let (block, _) = pem_decode(text)?;
     let cert = crate::certificate::parse(&block.bytes).ok()?;
-    Some((cert.validity().not_before.timestamp(), cert.validity().not_after.timestamp()))
+    Some((
+        cert.validity().not_before.timestamp(),
+        cert.validity().not_after.timestamp(),
+    ))
 }
 
 /// Frozen-Go recipient eligibility: RSA and keyEncipherment, or zero usage.
 /// This parses metadata only; validity and email admission belong to the caller.
 pub fn first_certificate_encrypt_capable(text: &[u8]) -> bool {
-    let Some((block, _)) = pem_decode(text) else { return false; };
-    let Ok(cert) = crate::certificate::parse(&block.bytes) else { return false; };
+    let Some((block, _)) = pem_decode(text) else {
+        return false;
+    };
+    let Ok(cert) = crate::certificate::parse(&block.bytes) else {
+        return false;
+    };
     cert.public_key().algorithm.algorithm.to_id_string() == "1.2.840.113549.1.1.1"
-        && cert.key_usage().ok().flatten().is_none_or(|usage| usage.value.flags == 0 || usage.value.key_encipherment())
+        && cert
+            .key_usage()
+            .ok()
+            .flatten()
+            .is_none_or(|usage| usage.value.flags == 0 || usage.value.key_encipherment())
 }
 
 /// First nonblank SAN rfc822Name, normalized as Go's certFirstEmail.
@@ -189,10 +201,16 @@ pub fn first_certificate_email(text: &[u8]) -> Option<String> {
     let (block, _) = pem_decode(text)?;
     let cert = crate::certificate::parse(&block.bytes).ok()?;
     let names = cert.subject_alternative_name().ok().flatten()?;
-    names.value.general_names.iter().find_map(|name| match name {
-        x509_parser::extensions::GeneralName::RFC822Name(value) if !value.trim().is_empty() => Some(value.trim().to_lowercase()),
-        _ => None,
-    })
+    names
+        .value
+        .general_names
+        .iter()
+        .find_map(|name| match name {
+            x509_parser::extensions::GeneralName::RFC822Name(value) if !value.trim().is_empty() => {
+                Some(value.trim().to_lowercase())
+            }
+            _ => None,
+        })
 }
 
 /// The same encoding/pem boundary for the independent user private-key parser.
@@ -235,3 +253,6 @@ pub fn validate_chain(text: &[u8], now: i64) -> Result<Vec<ParsedCert>, ChainErr
     }
     Ok(certs)
 }
+
+#[cfg(test)]
+mod proptest_test;

@@ -5,6 +5,7 @@
 //! including its quirks (see the crate DOX). The mailbox import route uses it
 //! now; the migration runner's `importMailItem` uses the same calls.
 // Go's errors carry no text any caller reads: `Err(())` is the whole answer.
+#![forbid(unsafe_code)]
 #![allow(clippy::result_unit_err)]
 mod addr;
 mod date;
@@ -118,7 +119,7 @@ pub fn go_lossy(b: &[u8]) -> String {
 }
 
 fn format_address(name: &[u8], email: &[u8]) -> String {
-    let json = |b: &[u8]| serde_json::to_string(&go_lossy(b)).expect("string");
+    let json = |b: &[u8]| serde_json::to_string(&go_lossy(b)).unwrap_or_else(|_| "\"\"".to_owned());
     if name.is_empty() {
         format!("{{\"email\":{}}}", json(email))
     } else {
@@ -376,3 +377,6 @@ mod tests {
         assert_eq!(extract_body_text(&raw_latin1), "Café!".as_bytes());
     }
 }
+
+#[cfg(test)]
+mod proptest_test;

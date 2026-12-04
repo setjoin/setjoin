@@ -54,7 +54,7 @@
 		display: inline-flex;
 		align-items: center;
 		justify-content: center;
-		gap: 6px;
+		gap: calc(var(--space-1) + var(--space-0-5));
 		font-family: var(--font-sans);
 		font-weight: var(--weight-medium);
 		white-space: nowrap;
@@ -78,17 +78,17 @@
 	}
 	.sj-btn--md {
 		height: var(--control-height);
-		padding: 0 12px;
+		padding: 0 var(--space-3);
 		font-size: var(--text-sm);
 	}
 	.sj-btn--sm {
 		height: var(--control-height-sm);
-		padding: 0 8px;
+		padding: 0 var(--space-2);
 		font-size: var(--text-xs);
 	}
 	.sj-btn--lg {
 		height: var(--control-height-lg);
-		padding: 0 16px;
+		padding: 0 var(--space-4);
 		font-size: var(--text-md);
 	}
 	.sj-btn--primary {

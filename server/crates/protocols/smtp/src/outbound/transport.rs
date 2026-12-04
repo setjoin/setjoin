@@ -54,7 +54,10 @@ impl TransportSecurity {
         }
     }
     pub fn with_dane(mut self, enabled: bool) -> Self {
-        self.features.get_mut().unwrap().dane = enabled;
+        self.features
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .dane = enabled;
         self
     }
     pub fn with_live_features(mut self, db: setjoin_pg::workers::WorkerDatabase) -> Self {
@@ -78,14 +81,20 @@ impl TransportSecurity {
         }.await;
         match loaded {
             Ok(features) => {
-                *self.features.write().unwrap() = features;
+                *self
+                    .features
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = features;
                 Ok(())
             }
             Err(error) => {
                 eprintln!("SMTP transport feature reload: {error}");
                 // Frozen toggle.Reload's conservative failure map: positive
                 // DNSSEC/DANE stay on; MTA-STS/report product gates go off.
-                *self.features.write().unwrap() = Features {
+                *self
+                    .features
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Features {
                     dane: true,
                     dnssec: true,
                     mta: false,
@@ -123,7 +132,12 @@ impl TransportSecurity {
         self
     }
     pub(super) async fn report_uri(&self, domain: &str) -> String {
-        if !self.features.read().unwrap().report {
+        if !self
+            .features
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .report
+        {
             return String::new();
         }
         match &self.reporter {
@@ -138,7 +152,12 @@ impl TransportSecurity {
         uri: &str,
         error: Option<&str>,
     ) {
-        if !self.features.read().unwrap().report {
+        if !self
+            .features
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .report
+        {
             return;
         }
         if let Some(r) = &self.reporter {
@@ -146,11 +165,19 @@ impl TransportSecurity {
         }
     }
     pub(super) fn dane_enabled(&self) -> bool {
-        let features = self.features.read().unwrap();
+        let features = self
+            .features
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         features.dane && features.dnssec
     }
     pub(super) async fn mta_policy(&self, domain: &str) -> Option<super::mtasts::Policy> {
-        if !self.features.read().unwrap().mta {
+        if !self
+            .features
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .mta
+        {
             return None;
         }
         match &self.mta {

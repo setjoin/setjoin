@@ -1,7 +1,7 @@
 //! Named worker handover checked through the actual gateway process.
+use crate::common;
 use crate::common::boot::Child;
 use crate::common::boot::CommandBootExt;
-use crate::common;
 use std::os::unix::process::CommandExt;
 use std::{
     process::{Command, Stdio},
@@ -35,6 +35,10 @@ fn outbound_worker_starts_without_go_workers_off_guard() {
         if Instant::now() >= deadline {
             break None;
         }
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "synchronous test harness polling/teardown"
+        )]
         std::thread::sleep(Duration::from_millis(10));
     };
     if status.is_none() {

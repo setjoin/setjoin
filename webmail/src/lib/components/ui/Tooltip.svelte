@@ -177,7 +177,7 @@
 		align-items: center;
 		gap: var(--space-2);
 		width: max-content;
-		max-width: min(240px, calc(100vw - var(--space-4)));
+		max-width: min(var(--tooltip-max-width), calc(100vw - var(--space-4)));
 		padding: var(--space-1) var(--space-2);
 		background: var(--surface-inverse);
 		color: var(--text-inverse);

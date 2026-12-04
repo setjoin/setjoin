@@ -1,6 +1,7 @@
 /* setjoin spacing, radii, shadows, motion. 4px base grid. */
 :root {
   /* Spacing */
+  --space-0-5: 2px;
   --space-1: 4px;
   --space-2: 8px;
   --space-3: 12px;
@@ -53,4 +54,24 @@
   --drawer-width-compact: 360px;
   --drawer-width-wide: 480px;
   --topbar-height: 52px;
+  --touch-target-min: 44px;
+  --tab-height: 36px;
+  --menu-min-width: 160px;
+  --datetime-picker-min-width: 220px;
+  --dialog-width: 440px;
+  --dialog-width-wide: 640px;
+  --tooltip-max-width: 240px;
+  --badge-dot-size: 6px;
+  --tag-height: 22px;
+  --tag-height-sm: 18px;
+  --tag-dot-size: 7px;
+  --resizer-hit-inset: -3px;
+  --field-stack-gap: 5px;
+  --badge-gap: 5px;
+  --badge-padding-x: 7px;
+  --badge-count-min-width: 18px;
+  --badge-count-padding-x: 5px;
+  --select-chevron-offset: 9px;
+  --tag-compact-gap: 5px;
+  --tag-remove-margin-right: -3px;
 }

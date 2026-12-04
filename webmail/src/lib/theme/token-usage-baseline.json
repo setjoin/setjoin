@@ -240,7 +240,6 @@
 		"lib/components/admin/ScopeSetMemberControl.svelte": 2,
 		"lib/components/admin/SignInTrace.svelte": 5,
 		"lib/components/mail/MailRow.svelte": 2,
-		"lib/components/ui/Slider.svelte": 1,
 		"routes/admin/(access)/chat-compliance/RetentionPolicyEditor.svelte": 1,
 		"routes/admin/(access)/my-roles/+page.svelte": 1,
 		"routes/admin/(access)/scope-sets/+page.svelte": 1,

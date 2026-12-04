@@ -43,7 +43,7 @@ function repoRelative(root, value) {
 }
 
 function loadBindings(manifest, requestedFormat) {
-	const supported = new Set(['go-json', 'vitest-json', 'tap', 'playwright-json']);
+	const supported = new Set(['vitest-json', 'tap', 'playwright-json']);
 	const bindings = [];
 	for (const contract of manifest.contracts ?? []) {
 		for (const requirement of contract.requirements ?? []) {
@@ -84,18 +84,6 @@ function parseVitest(root, contents) {
 		}
 	}
 	return cases;
-}
-
-function parseGoJSON(contents) {
-	const terminal = new Map();
-	for (const [index, line] of contents.split(/\r?\n/).entries()) {
-		if (!line.trim()) continue;
-		let event;
-		try { event = JSON.parse(line); } catch (error) { throw new Error(`invalid go-json line ${index + 1}: ${error.message}`); }
-		if (!event.Test || !['pass', 'fail', 'skip'].includes(event.Action)) continue;
-		terminal.set(`${event.Package}\u0000${event.Test}`, { suite: event.Package, testId: event.Test, status: event.Action === 'skip' ? 'skipped' : `${event.Action}ed` });
-	}
-	return [...terminal.values()];
 }
 
 function parseTAP(root, contents) {
@@ -153,7 +141,6 @@ function parsePlaywright(root, contents) {
 function parseReport(format, root, contents) {
 	switch (format) {
 		case 'vitest-json': return parseVitest(root, contents);
-		case 'go-json': return parseGoJSON(contents);
 		case 'tap': return parseTAP(root, contents);
 		case 'playwright-json': return parsePlaywright(root, contents);
 		default: throw new Error(`unsupported format ${format}`);

@@ -32,7 +32,7 @@
 		position: relative;
 		display: inline-flex;
 		align-items: center;
-		gap: 8px;
+		gap: var(--space-2);
 		cursor: pointer;
 		font-family: var(--font-sans);
 		font-size: var(--text-sm);
@@ -44,8 +44,8 @@
 		cursor: not-allowed;
 	}
 	.radio__circle {
-		width: 16px;
-		height: 16px;
+		width: var(--space-4);
+		height: var(--space-4);
 		flex: none;
 		border-radius: var(--radius-full);
 		border: 1.5px solid var(--border-strong);
@@ -72,8 +72,8 @@
 	}
 	.radio__circle--on::after {
 		content: '';
-		width: 6px;
-		height: 6px;
+		width: var(--badge-dot-size);
+		height: var(--badge-dot-size);
 		border-radius: var(--radius-full);
 		background: var(--text-inverse);
 	}

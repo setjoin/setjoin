@@ -1,0 +1,61 @@
+[package]
+name = "setjoin-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+setjoin-calendar-format = { path = "../crates/calendar-format" }
+setjoin-certificates = { path = "../crates/certificates" }
+setjoin-contracts = { path = "../crates/contracts" }
+setjoin-identity = { path = "../crates/domains/identity" }
+setjoin-mime = { path = "../crates/mime" }
+setjoin-smtp = { path = "../crates/protocols/smtp" }
+
+[[bin]]
+name = "mime_parsers"
+path = "fuzz_targets/mime_parsers.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "certificates_pem"
+path = "fuzz_targets/certificates_pem.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "calendar_ics_rrule"
+path = "fuzz_targets/calendar_ics_rrule.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "contracts_wire"
+path = "fuzz_targets/contracts_wire.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "smtp_smime"
+path = "fuzz_targets/smtp_smime.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "saml_acs"
+path = "fuzz_targets/saml_acs.rs"
+test = false
+doc = false
+bench = false

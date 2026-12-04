@@ -9,3 +9,6 @@ publish.workspace = true
 regex = "=1.13.1"
 setjoin-mime = { path = "../mime" }
 setjoin-pg = { path = "../pg" }
+
+[lints]
+workspace = true

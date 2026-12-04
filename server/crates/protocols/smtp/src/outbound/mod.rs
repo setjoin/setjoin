@@ -29,7 +29,7 @@ mod mtasts;
 pub use mtasts::PolicyFetch;
 mod network;
 mod pqc_cache;
-mod tlsrpt;
+pub(crate) mod tlsrpt;
 pub mod transport;
 pub use network::SystemNetwork;
 mod wire;
@@ -54,10 +54,14 @@ impl Statements {
         params: &[setjoin_pg::Param<'_>],
     ) -> Result<Vec<setjoin_pg::Row>, String> {
         let mut cached = self.connection.lock().await;
-        if cached.is_none() {
-            *cached = Some(self.db.connect_session().await.map_err(|e| e.to_string())?)
-        }
-        let result = cached.as_ref().unwrap().query(sql, params).await;
+        let conn = match cached.as_ref() {
+            Some(conn) => conn,
+            None => {
+                let connected = self.db.connect_session().await.map_err(|e| e.to_string())?;
+                cached.insert(connected)
+            }
+        };
+        let result = conn.query(sql, params).await;
         if result.is_err() {
             *cached = None
         };
@@ -710,7 +714,7 @@ impl OutboundWorker {
             let require_tls = require_tls || mta_enforce;
             for host in hosts {
                 final_host = host;
-                if mta_enforce && !mta_policy.as_ref().unwrap().matches(&final_host) {
+                if mta_enforce && mta_policy.as_ref().is_some_and(|p| !p.matches(&final_host)) {
                     last_error =
                         format!("MTA-STS enforce: MX {final_host} not in policy for {domain}");
                     final_result = Err(last_error.clone().into());

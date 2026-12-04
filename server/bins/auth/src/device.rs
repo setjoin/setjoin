@@ -1,7 +1,7 @@
 //! #341 native device trust accept side: `GET /device/policy` and
 //! `POST /device/checkin` (frozen authserver/internal/device auth.go
 //! RequireDeviceHMAC + checkin.go). Contract: DOX.md.
-use super::{body, ingress, AuthServer, Body};
+use super::{body, finish_response, ingress, status_no_body, AuthServer, Body};
 use http_body_util::BodyExt;
 use hyper::body::Body as _;
 use hyper::{HeaderMap, Method, Request, Response};
@@ -37,7 +37,7 @@ impl AuthServer {
         if head {
             reply = reply.header("content-length", text.len());
         }
-        reply.body(body(if head { "" } else { text })).unwrap()
+        finish_response(reply, body(if head { "" } else { text }))
     }
 
     async fn device_policy(&self, req: Request<Body>, head: bool) -> Response<Body> {
@@ -80,7 +80,7 @@ impl AuthServer {
         };
         let version = policy.version();
         if not_modified(&parts.headers, version) {
-            return Response::builder().status(304).body(body("")).unwrap();
+            return status_no_body(304);
         }
         // map[string]any: encoding/json sorts the keys.
         let text = format!(
@@ -127,7 +127,7 @@ impl AuthServer {
         let version = policy.version();
         // 304 only after the effects (D-AUTHSERVER-INTERNAL-DEVICE-007).
         if not_modified(&parts.headers, version) {
-            return Response::builder().status(304).body(body("")).unwrap();
+            return status_no_body(304);
         }
         let mut fields = vec![
             ("policy_version", json!(version)),
@@ -376,18 +376,17 @@ fn failure(status: u16, message: &str, head: bool) -> Response<Body> {
     if head {
         reply = reply.header("content-length", text.len());
     }
-    reply
-        .body(body(if head { String::new() } else { text }))
-        .unwrap()
+    finish_response(reply, body(if head { String::new() } else { text }))
 }
 
 fn cached(text: String, version: i64) -> Response<Body> {
-    Response::builder()
-        .header("cache-control", "private, max-age=300")
-        .header("content-type", "application/json")
-        .header("etag", version.to_string())
-        .body(body(text))
-        .unwrap()
+    finish_response(
+        Response::builder()
+            .header("cache-control", "private, max-age=300")
+            .header("content-type", "application/json")
+            .header("etag", version.to_string()),
+        body(text),
+    )
 }
 
 /// encoding/json's HTML-safe escaping (only string content can contain these).

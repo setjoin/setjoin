@@ -167,21 +167,29 @@ pub(crate) async fn response(
             *r.body_mut() = http_body_util::Full::new(Bytes::from(bytes))
                 .map_err(|never| match never {})
                 .boxed();
-            r.headers_mut()
-                .insert("content-type", "application/mbox".parse().unwrap());
-            r.headers_mut()
-                .insert("content-disposition", disposition.parse().unwrap());
+            r.headers_mut().insert(
+                "content-type",
+                hyper::header::HeaderValue::from_static("application/mbox"),
+            );
+            if let Ok(value) = disposition.parse() {
+                r.headers_mut().insert("content-disposition", value);
+            }
             r
         }
         Ok(Ready::Stream) => {
             let mut r = crate::jmap::reply::response(String::new(), c.identity.proto, request_id);
             *r.body_mut() = Stream(chunks).boxed();
-            r.headers_mut()
-                .insert("transfer-encoding", "chunked".parse().unwrap());
-            r.headers_mut()
-                .insert("content-type", "application/mbox".parse().unwrap());
-            r.headers_mut()
-                .insert("content-disposition", disposition.parse().unwrap());
+            r.headers_mut().insert(
+                "transfer-encoding",
+                hyper::header::HeaderValue::from_static("chunked"),
+            );
+            r.headers_mut().insert(
+                "content-type",
+                hyper::header::HeaderValue::from_static("application/mbox"),
+            );
+            if let Ok(value) = disposition.parse() {
+                r.headers_mut().insert("content-disposition", value);
+            }
             r
         }
         Ok(Ready::Error(err)) => {
@@ -272,14 +280,19 @@ where
         }
         Ok(Ready::Stream) => {
             *r.body_mut() = Stream(chunks).boxed();
-            r.headers_mut()
-                .insert("transfer-encoding", "chunked".parse().unwrap());
+            r.headers_mut().insert(
+                "transfer-encoding",
+                hyper::header::HeaderValue::from_static("chunked"),
+            );
         }
         Ok(Ready::Error(_)) | Err(_) => {}
     }
-    r.headers_mut()
-        .insert("content-type", kind.parse().unwrap());
-    r.headers_mut()
-        .insert("content-disposition", disposition.parse().unwrap());
+    r.headers_mut().insert(
+        "content-type",
+        hyper::header::HeaderValue::from_static(kind),
+    );
+    if let Ok(value) = disposition.parse() {
+        r.headers_mut().insert("content-disposition", value);
+    }
     r
 }

@@ -1,6 +1,6 @@
 //! #268: Part B HTTP parity, constrained app credential and real committed effects.
 use crate::common;
-static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 use crate::image_s3;
 use common::BoxError;
 use hyper::{Request, Response};
@@ -393,9 +393,7 @@ async fn run(route: &str, case: &str) -> Result<(), BoxError> {
 }
 
 async fn run_inner(route: &str, case: &str, mutant: bool) -> Result<(), BoxError> {
-    let _serial = SERIAL
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _serial = SERIAL.lock().await;
     if mutant && std::env::var_os("GOFREE_RECORD_GO_BINARY").is_some() {
         return Err("mutants never record".into());
     }

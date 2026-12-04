@@ -5,14 +5,15 @@ cd ~/setjoin
 git pull origin main
 
 echo "=== BUILD ==="
-cd authserver && GOPROXY=https://goproxy.cn,direct go build -o /tmp/authd ./cmd/authserverd && echo "auth: OK"
-cd ../mailserver && GOPROXY=https://goproxy.cn,direct go build -o /tmp/gwd ./cmd/mailserverd && echo "gw: OK"
-cd webmail && npm run build 2>&1 | tail -1 && echo "web: OK"
-cd ../../mailctl && GOPROXY=https://goproxy.cn,direct go build -o /tmp/mailctl . && echo "mailctl: OK"
-cd ..
+(cd server && cargo build --locked -p setjoin-auth -p setjoin-gateway -p setjoin-mailctl)
+rust_target="${CARGO_TARGET_DIR:-server/target}"
+cp -f "$rust_target/debug/setjoin-auth" /tmp/authd && echo "auth: OK"
+cp -f "$rust_target/debug/setjoin-server" /tmp/gwd && echo "gw: OK"
+(cd webmail && npm run build 2>&1 | tail -1) && echo "web: OK"
+cp -f "$rust_target/debug/mailctl" /tmp/mailctl && echo "mailctl: OK"
 
 echo "=== KILL ==="
-sudo kill -9 $(pgrep -f authserverd) $(pgrep -f mailserverd) 2>/dev/null; sleep 2; echo "killed"
+sudo kill -9 $(pgrep -f 'setjoin-auth|setjoin-server') 2>/dev/null; sleep 2; echo "killed"
 
 echo "=== DB RESET ==="
 PGPASSWORD=mail psql -h 127.0.0.1 -U mail -d mailserver_test << 'SQL'

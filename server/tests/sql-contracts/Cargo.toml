@@ -38,3 +38,6 @@ setjoin-static = { path = "../../crates/domains/static" }
 setjoin-user-settings = { path = "../../crates/domains/user-settings" }
 tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "time"] }
 tokio-postgres = "0.7.18"
+
+[lints]
+workspace = true

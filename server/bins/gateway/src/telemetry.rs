@@ -17,9 +17,10 @@ fn reply(status: u16, detail: Option<&str>, c: &RequestContext, id: String) -> R
     let mut response = crate::jmap::reply::response(String::new(), c.identity.proto, id);
     *response.status_mut() = StatusCode::from_u16(status).expect("telemetry status");
     if let Some(detail) = detail {
-        response
-            .headers_mut()
-            .insert("content-type", "application/problem+json".parse().unwrap());
+        response.headers_mut().insert(
+            "content-type",
+            hyper::header::HeaderValue::from_static("application/problem+json"),
+        );
         *response.body_mut() = Full::new(Bytes::from(
             crate::problem::Problem::new(status, detail).body(),
         ))

@@ -1238,6 +1238,10 @@ fn transition(api: &Api, o: &Options, args: &[String]) -> Result<(), Failure> {
             if std::time::Instant::now() + interval > deadline {
                 return Err(Failure::from("identity transition watch timed out").exit(4));
             }
+            #[allow(
+                clippy::disallowed_methods,
+                reason = "synchronous mailctl CLI polling loop"
+            )]
             std::thread::sleep(interval);
         }
     }
@@ -1699,6 +1703,10 @@ fn wait_job(
                 text(v, "nextAction")
             );
         }
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "synchronous mailctl CLI polling loop"
+        )]
         std::thread::sleep(delay);
         delay = (delay * 2).min(std::time::Duration::from_secs(10));
     }

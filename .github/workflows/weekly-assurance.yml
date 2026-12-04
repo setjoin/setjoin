@@ -1,0 +1,472 @@
+# Non-blocking weekly assurance campaigns (#716, Quality C9).
+# Runs on GitHub-hosted ubuntu-24.04 runners only (see .github/CI-RUNNERS.md).
+name: Weekly Assurance
+
+on:
+  schedule:
+    - cron: '15 3 * * 0'
+  workflow_dispatch:
+    inputs:
+      fuzz_seconds:
+        description: Max seconds per cargo-fuzz parser target
+        default: '30'
+      mutants_timeout:
+        description: Per-mutant test timeout in seconds
+        default: '90'
+      schemathesis_examples:
+        description: Max Hypothesis examples per OpenAPI endpoint
+        default: '15'
+      explain_rows:
+        description: Synthetic rows per partitioned table for EXPLAIN audit
+        default: '5000'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: weekly-assurance-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_INCREMENTAL: '0'
+  CARGO_TERM_COLOR: never
+  CARGO_NET_RETRY: '5'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+
+jobs:
+  cargo-fuzz:
+    name: Parser Fuzzing (cargo-fuzz)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      FUZZ_SECONDS: ${{ inputs.fuzz_seconds || '30' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
+        with:
+          toolchain: nightly
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: server/fuzz -> target
+          shared-key: weekly-fuzz
+      - name: Install cargo-fuzz
+        run: |
+          set -euo pipefail
+          rustc --version
+          cargo --version
+          cargo fuzz --version >/dev/null 2>&1 || cargo install --locked cargo-fuzz --version 0.12.0
+          cargo fuzz --version
+      - name: Run bounded parser fuzzing campaigns
+        run: |
+          set -euo pipefail
+          REPORT_DIR="${{ runner.temp }}/fuzz-reports"
+          ART_DIR="$REPORT_DIR/artifacts"
+          mkdir -p "$ART_DIR"
+          export CARGO_BUILD_JOBS=4
+
+          (cd server/fuzz && cargo check)
+
+          targets=(
+            mime_parsers
+            certificates_pem
+            calendar_ics_rrule
+            contracts_wire
+            smtp_smime
+            saml_acs
+          )
+
+          overall_rc=0
+          {
+            echo "### Parser Fuzzing (cargo-fuzz)"
+            echo ""
+            echo "- **Budget per target:** ${FUZZ_SECONDS}s"
+            echo "- **Crash-promotion workflow:** \`cargo +nightly fuzz tmin <target> <artifact>\` -> add deterministic \`#[test]\` in owning crate \`src/proptest_test.rs\` (\`mod fuzz_regressions\`) per \`server/fuzz/README.md\`."
+            echo ""
+            echo "| Target | Status | Crashes Found |"
+            echo "| --- | --- | --- |"
+          } > "$REPORT_DIR/summary.md"
+
+          for tgt in "${targets[@]}"; do
+            mkdir -p "$ART_DIR/$tgt"
+            set +e
+            (
+              cd server/fuzz
+              cargo +nightly fuzz run "$tgt" "corpus/$tgt" -- \
+                -max_total_time="$FUZZ_SECONDS" \
+                -timeout=10 \
+                -artifact_prefix="$ART_DIR/$tgt/"
+            ) > "$REPORT_DIR/${tgt}.log" 2>&1
+            rc=$?
+            set -e
+            crashes="$(find "$ART_DIR/$tgt" -maxdepth 1 -type f | wc -l | tr -d ' ')"
+            if [[ "$rc" -eq 0 && "$crashes" -eq 0 ]]; then
+              status="PASS"
+            else
+              status="FINDING (rc=$rc)"
+              overall_rc=1
+            fi
+            echo "| \`$tgt\` | $status | $crashes |" >> "$REPORT_DIR/summary.md"
+          done
+
+          exit "$overall_rc"
+      - name: Write step summary
+        if: always()
+        run: |
+          cat "${{ runner.temp }}/fuzz-reports/summary.md" >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || \
+            echo "### Parser Fuzzing (cargo-fuzz): setup or build failed before summary." >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload fuzz reports and crash artifacts
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: weekly-assurance-fuzz-reports
+          path: ${{ runner.temp }}/fuzz-reports
+          retention-days: 14
+
+  cargo-mutants:
+    name: Mutation Testing (cargo-mutants)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    env:
+      MUTANTS_TIMEOUT: ${{ inputs.mutants_timeout || '90' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: server -> target
+          shared-key: weekly-mutants
+      - name: Install cargo-mutants
+        run: |
+          set -euo pipefail
+          rustc --version
+          cargo --version
+          cargo mutants --version >/dev/null 2>&1 || cargo install --locked cargo-mutants --version 25.3.1
+          cargo mutants --version
+      - name: Run bounded cargo-mutants campaign (authz, contracts, db)
+        run: |
+          set -euo pipefail
+          REPORT_DIR="${{ runner.temp }}/mutants-reports"
+          mkdir -p "$REPORT_DIR"
+          export CARGO_BUILD_JOBS=4
+
+          set +e
+          (
+            cd server
+            cargo mutants --locked \
+              -p setjoin-authz \
+              -p setjoin-contracts \
+              -p setjoin-db \
+              --no-shuffle \
+              --timeout "$MUTANTS_TIMEOUT" \
+              --minimum-test-timeout 20 \
+              --jobs 2 \
+              --output "$REPORT_DIR" \
+              -- --lib
+          ) > "$REPORT_DIR/cargo-mutants.log" 2>&1
+          rc=$?
+          set -e
+
+          out_dir="$REPORT_DIR/mutants.out"
+          caught=0
+          missed=0
+          timeout_cnt=0
+          unviable=0
+          [[ -f "$out_dir/caught.txt" ]] && caught="$(wc -l < "$out_dir/caught.txt" | tr -d ' ')"
+          [[ -f "$out_dir/missed.txt" ]] && missed="$(wc -l < "$out_dir/missed.txt" | tr -d ' ')"
+          [[ -f "$out_dir/timeout.txt" ]] && timeout_cnt="$(wc -l < "$out_dir/timeout.txt" | tr -d ' ')"
+          [[ -f "$out_dir/unviable.txt" ]] && unviable="$(wc -l < "$out_dir/unviable.txt" | tr -d ' ')"
+
+          {
+            echo "### Mutation Testing (cargo-mutants)"
+            echo ""
+            echo "- **Scope:** \`setjoin-authz\`, \`setjoin-contracts\`, \`setjoin-db\` (\`--lib\`)"
+            echo "- **Exit code:** \`$rc\`"
+            echo ""
+            echo "| Caught | Missed | Timeout | Unviable |"
+            echo "| ---: | ---: | ---: | ---: |"
+            echo "| $caught | $missed | $timeout_cnt | $unviable |"
+          } > "$REPORT_DIR/summary.md"
+
+          exit "$rc"
+      - name: Write step summary
+        if: always()
+        run: |
+          cat "${{ runner.temp }}/mutants-reports/summary.md" >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || \
+            echo "### Mutation Testing (cargo-mutants): setup or build failed before summary." >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload cargo-mutants reports
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: weekly-assurance-mutants-reports
+          path: ${{ runner.temp }}/mutants-reports
+          retention-days: 14
+
+  schemathesis:
+    name: OpenAPI Fuzzing (Schemathesis)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    env:
+      ST_EXAMPLES: ${{ inputs.schemathesis_examples || '15' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: server -> target
+          shared-key: weekly-schemathesis
+      - name: Install PostgreSQL client and Schemathesis
+        run: |
+          set -euo pipefail
+          python3 --version
+          command -v psql >/dev/null || {
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq postgresql-client
+          }
+          python3 -m venv "${{ runner.temp }}/st-venv"
+          "${{ runner.temp }}/st-venv/bin/pip" install --quiet --upgrade pip
+          "${{ runner.temp }}/st-venv/bin/pip" install --quiet schemathesis==4.34.4
+          "${{ runner.temp }}/st-venv/bin/schemathesis" --version
+      - name: Build disposable auth and gateway binaries
+        run: |
+          set -euo pipefail
+          export CARGO_BUILD_JOBS=4
+          (cd server && cargo build --locked -p setjoin-auth -p setjoin-gateway)
+      - name: Run Schemathesis against EdgeContract OpenAPI 3.1
+        run: |
+          set -euo pipefail
+          REPORT_DIR="${{ runner.temp }}/schemathesis-reports"
+          mkdir -p "$REPORT_DIR"
+          PG_PORT=25432
+          AUTH_PORT=18443
+          GW_PORT=18080
+          PG_CONT="setjoin-weekly-st-pg-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          PG_PW="$(openssl rand -hex 24)"
+          echo "::add-mask::$PG_PW"
+
+          AUTH_PID=""
+          GW_PID=""
+          trap 'for pid in "$GW_PID" "$AUTH_PID"; do [ -z "$pid" ] || kill "$pid" 2>/dev/null || true; done; for pid in "$GW_PID" "$AUTH_PID"; do [ -z "$pid" ] || wait "$pid" 2>/dev/null || true; done; docker rm -f "$PG_CONT" >/dev/null 2>&1 || true' EXIT
+
+          export POSTGRES_PASSWORD="$PG_PW"
+          docker run -d --name "$PG_CONT" \
+            -e POSTGRES_USER=postgres \
+            -e POSTGRES_PASSWORD \
+            -e POSTGRES_HOST_AUTH_METHOD=scram-sha-256 \
+            -e POSTGRES_INITDB_ARGS='--auth-host=scram-sha-256' \
+            -p "127.0.0.1:${PG_PORT}:5432" \
+            postgres:17 \
+            -c fsync=off -c synchronous_commit=off -c full_page_writes=off >/dev/null
+
+          for _ in $(seq 1 30); do
+            docker exec "$PG_CONT" pg_isready -h 127.0.0.1 -U postgres >/dev/null 2>&1 && break
+            sleep 1
+          done
+
+          export PGPASSWORD="$PG_PW"
+          export DB_HOST=127.0.0.1
+          export DB_PORT="$PG_PORT"
+          export DB_USER=postgres
+          export DB_NAME=mailserver_e2e
+          bash scripts/load-test-schema.sh > "$REPORT_DIR/dbload.log" 2>&1
+
+          ADMIN_URL="postgres://postgres@127.0.0.1:${PG_PORT}/mailserver_e2e?sslmode=disable"
+          psql "$ADMIN_URL" -X -v ON_ERROR_STOP=1 -q -c 'SELECT create_monthly_partitions(1)'
+          psql "$ADMIN_URL" -X -v ON_ERROR_STOP=1 -q <<'SQL'
+          ALTER ROLE setjoin_app WITH LOGIN PASSWORD 'e2e-app';
+          ALTER ROLE setjoin_worker WITH LOGIN PASSWORD 'e2e-worker';
+          SQL
+          psql "$ADMIN_URL" -X -v ON_ERROR_STOP=1 -v E2E_SEED_CONFIRM=1 -f webmail/e2e/fixtures/seed.sql >/dev/null
+
+          APP_DSN="postgres://setjoin_app:e2e-app@127.0.0.1:${PG_PORT}/mailserver_e2e?sslmode=disable"
+          WORKER_DSN="postgres://setjoin_worker:e2e-worker@127.0.0.1:${PG_PORT}/mailserver_e2e?sslmode=disable"
+          ENC_KEY="e2e-encryption-key-32-characters"
+          WEB_ROOT="${{ runner.temp }}/st-web"
+          mkdir -p "$WEB_ROOT"
+          printf '<!doctype html><html><body>ok</body></html>\n' > "$WEB_ROOT/index.html"
+
+          DB_DSN="$APP_DSN" \
+          DB_WORKER_DSN="$WORKER_DSN" \
+          JWT_SECRET="test-e2e-secret-key-at-least-32-chars!!" \
+          DB_ENCRYPTION_KEY="$ENC_KEY" \
+          AUDIT_HMAC_KEY="e2e-audit-hmac-key-32-bytes-fixed" \
+          HOSTNAME="localhost" \
+          LISTEN_ADDR="127.0.0.1:${AUTH_PORT}" \
+          TRUSTED_PROXY_IP="127.0.0.1" \
+          THREAT_RATE_LIMIT_PER_MIN="100000" \
+          THREAT_CAPTCHA_THRESHOLD="100000" \
+          THREAT_TARPIT_THRESHOLD="100000" \
+          server/target/debug/setjoin-auth > "$REPORT_DIR/auth.log" 2>&1 &
+          AUTH_PID=$!
+
+          DB_DSN="$APP_DSN" \
+          DB_DIRECT_DSN="$APP_DSN" \
+          DB_WORKER_DSN="$WORKER_DSN" \
+          JWT_SECRET="test-e2e-secret-key-at-least-32-chars!!" \
+          DB_ENCRYPTION_KEY="$ENC_KEY" \
+          AUDIT_HMAC_KEY="e2e-audit-hmac-key-32-bytes-fixed" \
+          HOSTNAME="localhost" \
+          GATEWAY_ENABLED="true" \
+          GATEWAY_LISTEN="127.0.0.1:${GW_PORT}" \
+          GATEWAY_RUST_AUTH_UPSTREAM="http://127.0.0.1:${AUTH_PORT}" \
+          GATEWAY_TRUSTED_PROXIES="127.0.0.1" \
+          LISTEN_ADDR=":${GW_PORT}" \
+          SMTP_INBOUND_ADDR="127.0.0.1:11025" \
+          SMTP_SUBMISSION_ADDR="127.0.0.1:11587" \
+          IMAP_ADDR="127.0.0.1:11143" \
+          AUTHSERVER_URL="http://127.0.0.1:${AUTH_PORT}" \
+          WEBSITE_DIR="$WEB_ROOT" \
+          server/target/debug/setjoin-server > "$REPORT_DIR/gateway.log" 2>&1 &
+          GW_PID=$!
+
+          ready=0
+          for _ in $(seq 1 45); do
+            if curl -fsS "http://127.0.0.1:${AUTH_PORT}/health" >/dev/null 2>&1 && \
+               curl -fsS "http://127.0.0.1:${GW_PORT}/_gateway/healthz" >/dev/null 2>&1; then
+              ready=1
+              break
+            fi
+            sleep 1
+          done
+          if [[ "$ready" -ne 1 ]]; then
+            echo "ERROR: disposable stack failed to become ready" >&2
+            exit 1
+          fi
+
+          login_resp="$(curl -fsS -X POST "http://127.0.0.1:${GW_PORT}/auth/login" \
+            -H "Content-Type: application/json" \
+            -d '{"email":"admin@test.local","password":"AdminPass123!"}')"
+          ST_ACCESS_TOKEN="$(python3 -c 'import json, sys; d = json.load(sys.stdin); tok = d.get("access_token") or d.get("accessToken") or ""; assert isinstance(tok, str) and tok, f"missing access token in /auth/login response: {sorted(d.keys())}"; print(tok)' <<< "$login_resp")"
+          unset login_resp
+          if [[ -z "$ST_ACCESS_TOKEN" ]]; then
+            echo "ERROR: failed to obtain access token from /auth/login" >&2
+            exit 1
+          fi
+          echo "::add-mask::$ST_ACCESS_TOKEN"
+
+          set +e
+          "${{ runner.temp }}/st-venv/bin/schemathesis" run \
+            contracts/edge/openapi/edge.v1.yaml \
+            --url "http://127.0.0.1:${GW_PORT}" \
+            --phases=examples,coverage,fuzzing,stateful \
+            -H "Authorization: Bearer ${ST_ACCESS_TOKEN}" \
+            --checks=not_a_server_error,status_code_conformance,content_type_conformance,response_schema_conformance \
+            --max-examples="$ST_EXAMPLES" \
+            --workers=2 \
+            --request-timeout=5 \
+            --report=junit,vcr \
+            --report-dir="$REPORT_DIR" \
+            > "$REPORT_DIR/schemathesis.log" 2>&1
+          rc=$?
+          set -e
+
+          {
+            echo "### OpenAPI Contract Fuzzing (Schemathesis)"
+            echo ""
+            echo "- **Contract:** \`contracts/edge/openapi/edge.v1.yaml\`"
+            echo "- **Max examples per endpoint:** \`$ST_EXAMPLES\`"
+            echo "- **Exit code:** \`$rc\`"
+            echo ""
+            tail -n 30 "$REPORT_DIR/schemathesis.log" 2>/dev/null || true
+          } > "$REPORT_DIR/summary.md"
+
+          exit "$rc"
+      - name: Write step summary
+        if: always()
+        run: |
+          cat "${{ runner.temp }}/schemathesis-reports/summary.md" >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || \
+            echo "### OpenAPI Contract Fuzzing (Schemathesis): setup failed before summary." >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload Schemathesis reports
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: weekly-assurance-schemathesis-reports
+          path: ${{ runner.temp }}/schemathesis-reports
+          retention-days: 14
+
+  postgres-explain-audit:
+    name: Postgres EXPLAIN Audit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    env:
+      EXPLAIN_ROWS: ${{ inputs.explain_rows || '5000' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Install PostgreSQL client and run EXPLAIN audit self-test
+        run: |
+          set -euo pipefail
+          python3 --version
+          command -v psql >/dev/null || {
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq postgresql-client
+          }
+          python3 scripts/ci/explain-audit.py --self-test
+      - name: Run synthetic-volume PostgreSQL EXPLAIN audit
+        run: |
+          set -euo pipefail
+          REPORT_DIR="${{ runner.temp }}/explain-reports"
+          mkdir -p "$REPORT_DIR"
+          PG_PORT=25433
+          PG_CONT="setjoin-weekly-explain-pg-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          PG_PW="$(openssl rand -hex 24)"
+          echo "::add-mask::$PG_PW"
+
+          cleanup() {
+            docker rm -f "$PG_CONT" >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+
+          export POSTGRES_PASSWORD="$PG_PW"
+          docker run -d --name "$PG_CONT" \
+            -e POSTGRES_USER=postgres \
+            -e POSTGRES_PASSWORD \
+            -e POSTGRES_HOST_AUTH_METHOD=scram-sha-256 \
+            -e POSTGRES_INITDB_ARGS='--auth-host=scram-sha-256' \
+            -p "127.0.0.1:${PG_PORT}:5432" \
+            postgres:17 \
+            -c fsync=off -c synchronous_commit=off -c full_page_writes=off >/dev/null
+
+          for _ in $(seq 1 30); do
+            docker exec "$PG_CONT" pg_isready -h 127.0.0.1 -U postgres >/dev/null 2>&1 && break
+            sleep 1
+          done
+
+          export PGPASSWORD="$PG_PW"
+          export DB_HOST=127.0.0.1
+          export DB_PORT="$PG_PORT"
+          export DB_USER=postgres
+          export DB_NAME=mailserver_e2e_explain_audit
+          bash scripts/load-test-schema.sh > "$REPORT_DIR/dbload.log" 2>&1
+
+          AUDIT_DSN="postgres://postgres:${PG_PW}@127.0.0.1:${PG_PORT}/mailserver_e2e_explain_audit?sslmode=disable"
+          python3 scripts/ci/explain-audit.py \
+            --dsn "$AUDIT_DSN" \
+            --rows-per-table "$EXPLAIN_ROWS" \
+            --json-out "$REPORT_DIR/explain-audit.json" \
+            --summary-out "$REPORT_DIR/explain-audit.md"
+      - name: Write step summary
+        if: always()
+        run: |
+          cat "${{ runner.temp }}/explain-reports/explain-audit.md" >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || \
+            echo "### Synthetic-Volume PostgreSQL EXPLAIN Audit: setup failed before summary." >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload EXPLAIN audit reports
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: weekly-assurance-explain-reports
+          path: ${{ runner.temp }}/explain-reports
+          retention-days: 14

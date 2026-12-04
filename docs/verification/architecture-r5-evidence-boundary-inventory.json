@@ -20,7 +20,7 @@
     },
     {
       "path": "scripts/ci/verify-architecture-r3.sh",
-      "sha256": "1e0fe4ef1ff1994418858d40efdb26116dbf45f8d9d287ef996d8b7a34ee28c8"
+      "sha256": "f984a44a68a2d50198397a94ddf7835d5dbe29e9226774dba50af7536cf5fdab"
     },
     {
       "path": "docs/verification/architecture-r4-cases.json",
@@ -28,7 +28,7 @@
     },
     {
       "path": "scripts/ci/verify-architecture-r4.sh",
-      "sha256": "80a6fe67cefcc92636fe7756a2af9be74db167b118019f52232b38c7e426177d"
+      "sha256": "3fc8fc327d3b0fdbbe106a5e0803f8f3f63deb491438a3e68571cc521dd229b9"
     },
     {
       "path": "docs/verification/connectivity-aware-sync-cases.json",
@@ -44,7 +44,7 @@
     },
     {
       "path": "scripts/ci/verify-office-foundation.sh",
-      "sha256": "529ec949b4a23115306ab29d3cbc1cc7cf8b18a9dc4129f1255817db65ed069d"
+      "sha256": "c57d47478526ce5fc05adc3d2dda52da57a8be06c3c2e8f96412c30821c890a1"
     }
   ],
   "programs": [

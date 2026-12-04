@@ -95,10 +95,8 @@ impl<K: KeySource + 'static> Intercept for CoreRoute<K> {
             let Ok(user_principal) = factory.mint_user_from_authorized(&auth, &client_ip).await else {
                 return problem(500, "database error", None, &c, id);
             };
-            let path = go_utf8(&crate::inventory::unescape(r.uri().path()))
-                .strip_prefix("/api")
-                .unwrap()
-                .to_owned();
+            let decoded = go_utf8(&crate::inventory::unescape(r.uri().path()));
+            let path = decoded.strip_prefix("/api").unwrap_or(&decoded).to_owned();
             if path.starts_with("/drive/versions/") {
                 let Some(version) = segment(&r,3).and_then(|s|s.parse::<i64>().ok())
                 else {
@@ -146,7 +144,9 @@ impl<K: KeySource + 'static> Intercept for CoreRoute<K> {
                 };
                 if p["classification"]!="regular" || p["auditReads"]==true {
                     let Some(audit)=crate::jmap::random() else{return problem(500,"database error",None,&c,id)};
-                    let space=p["spaceId"].as_i64().unwrap();
+                    let Some(space) = p["spaceId"].as_i64() else {
+                        return problem(500, "database error", None, &c, id);
+                    };
                     match setjoin_drive::core::preview_audit(&factory,&user_principal,space,version,audit).await {setjoin_pg::CommandOutcome::Committed(_)=>{},out=>return result(out,200,false,&path,&c,id)}
                 }
                 return preview_response(&r, &p, store, &c, id);
@@ -583,13 +583,16 @@ impl<K: KeySource + 'static> Intercept for CoreRoute<K> {
                         Ok(v) if v["userId"].as_i64().is_some_and(|v| v > 0) => v,
                         _ => return problem(400, "invalid JSON", Some(&path), &c, id),
                     };
-                    match optional_folder(&r) {Ok(Some(folder))=>return result(setjoin_drive::core::folder_grant(&factory,&user_principal,target,folder,fields["userId"].as_i64().unwrap(),fields["role"].as_str().unwrap_or(""),operation).await,200,true,&path,&c,id),Err(())=>return problem(400,"invalid folder",Some(&path),&c,id),_=>{}}
+                    let Some(target_user_id) = fields["userId"].as_i64() else {
+                        return problem(400, "invalid JSON", Some(&path), &c, id);
+                    };
+                    match optional_folder(&r) {Ok(Some(folder))=>return result(setjoin_drive::core::folder_grant(&factory,&user_principal,target,folder,target_user_id,fields["role"].as_str().unwrap_or(""),operation).await,200,true,&path,&c,id),Err(())=>return problem(400,"invalid folder",Some(&path),&c,id),_=>{}}
                     return result(
                         setjoin_drive::core::grant_member(
                             &factory,
                             &user_principal,
                             target,
-                            fields["userId"].as_i64().unwrap(),
+                            target_user_id,
                             fields["role"].as_str().unwrap_or(""),
                             operation,
                         )
@@ -787,7 +790,8 @@ fn result(
             } else {
                 empty(status, c, id)
             };
-            *r.status_mut() = hyper::StatusCode::from_u16(status).unwrap();
+            *r.status_mut() = hyper::StatusCode::from_u16(status)
+                .unwrap_or(hyper::StatusCode::INTERNAL_SERVER_ERROR);
             r
         }
         setjoin_pg::CommandOutcome::Unknown { operation } => unknown(operation, c, id),
@@ -962,7 +966,8 @@ async fn name_rate(
                 c,
                 id.into(),
             );
-            r.headers_mut().insert("retry-after", "60".parse().unwrap());
+            r.headers_mut()
+                .insert("retry-after", hyper::header::HeaderValue::from_static("60"));
             Err(r)
         }
         out => Err(result(out, 500, true, path, c, id.into())),
@@ -1006,11 +1011,16 @@ fn preview_response(
     c: &RequestContext,
     id: String,
 ) -> Response<Body> {
-    let chunks = p["manifest"].as_array().unwrap();
-    let size = chunks
-        .iter()
-        .map(|c| c["size"].as_u64().unwrap())
-        .sum::<u64>();
+    let Some(chunks) = p["manifest"].as_array() else {
+        return problem(500, "invalid preview manifest", None, c, id);
+    };
+    let mut size = 0u64;
+    for chunk in chunks {
+        let Some(chunk_size) = chunk["size"].as_u64() else {
+            return problem(500, "invalid preview manifest", None, c, id);
+        };
+        size = size.saturating_add(chunk_size);
+    }
     let range = r
         .headers()
         .get("range")
@@ -1021,10 +1031,14 @@ fn preview_response(
             Some(v) => v,
             None => {
                 let mut out = problem(416, "invalid or multipart Range", None, c, id);
-                out.headers_mut()
-                    .insert("content-disposition", "inline".parse().unwrap());
-                out.headers_mut()
-                    .insert("accept-ranges", "bytes".parse().unwrap());
+                out.headers_mut().insert(
+                    "content-disposition",
+                    hyper::header::HeaderValue::from_static("inline"),
+                );
+                out.headers_mut().insert(
+                    "accept-ranges",
+                    hyper::header::HeaderValue::from_static("bytes"),
+                );
                 return out;
             }
         }
@@ -1040,6 +1054,12 @@ fn preview_response(
             if index < first || index > last {
                 continue;
             }
+            let Some(chunk_size) = chunk["size"].as_u64().filter(|n| *n > 0) else {
+                return problem(500, "invalid preview manifest", None, c, id);
+            };
+            let Some(storage_ref) = chunk["storageRef"].as_str() else {
+                return problem(500, "invalid preview manifest", None, c, id);
+            };
             let lo = if index == first {
                 bounds.0 % (4 * 1024 * 1024)
             } else {
@@ -1048,18 +1068,14 @@ fn preview_response(
             let hi = if index == last {
                 bounds.1 - index * 4 * 1024 * 1024
             } else {
-                chunk["size"].as_u64().unwrap() - 1
+                chunk_size - 1
             };
             let fetched = if range.is_some() {
                 hi - lo + 1
             } else {
-                chunk["size"].as_u64().unwrap()
+                chunk_size
             };
-            requests.push((
-                chunk["storageRef"].as_str().unwrap().to_owned(),
-                fetched,
-                range.map(|_| (lo, hi)),
-            ));
+            requests.push((storage_ref.to_owned(), fetched, range.map(|_| (lo, hi))));
         }
     }
     let stream = futures_util::stream::try_unfold(
@@ -1093,26 +1109,30 @@ fn preview_response(
     );
     let mut out = crate::jmap::reply::response(String::new(), c.identity.proto, id);
     *out.body_mut() = PreviewStream(std::sync::Mutex::new(Box::pin(stream))).boxed();
-    out.headers_mut()
-        .insert("content-type", "application/pdf".parse().unwrap());
-    out.headers_mut()
-        .insert("content-disposition", "inline".parse().unwrap());
-    out.headers_mut()
-        .insert("accept-ranges", "bytes".parse().unwrap());
+    out.headers_mut().insert(
+        "content-type",
+        hyper::header::HeaderValue::from_static("application/pdf"),
+    );
+    out.headers_mut().insert(
+        "content-disposition",
+        hyper::header::HeaderValue::from_static("inline"),
+    );
+    out.headers_mut().insert(
+        "accept-ranges",
+        hyper::header::HeaderValue::from_static("bytes"),
+    );
     let length = if range.is_some() {
         *out.status_mut() = hyper::StatusCode::PARTIAL_CONTENT;
-        out.headers_mut().insert(
-            "content-range",
-            format!("bytes {}-{}/{size}", bounds.0, bounds.1)
-                .parse()
-                .unwrap(),
-        );
+        if let Ok(value) = format!("bytes {}-{}/{size}", bounds.0, bounds.1).parse() {
+            out.headers_mut().insert("content-range", value);
+        }
         bounds.1 - bounds.0 + 1
     } else {
         size
     };
-    out.headers_mut()
-        .insert("content-length", length.to_string().parse().unwrap());
+    if let Ok(value) = length.to_string().parse() {
+        out.headers_mut().insert("content-length", value);
+    }
     out
 }
 fn single_range(raw: &str, size: u64) -> Option<(u64, u64)> {
@@ -1153,7 +1173,7 @@ impl hyper::body::Body for PreviewStream {
         self.get_mut()
             .0
             .get_mut()
-            .expect("owned preview stream")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_mut()
             .poll_next(cx)
     }

@@ -1,3 +1,0 @@
-[workspace]
-members = ["assessor", "adapter"]
-resolver = "3"

@@ -213,11 +213,10 @@ async fn report(db: &WorkerDatabase, domain: &str, result: &str, rec: &Record) {
     // intentionally not rolled back when policy rejects or storage later fails.
     let now = jiff::Timestamp::now();
     let start_date = now.to_zoned(jiff::tz::TimeZone::UTC).date();
-    let start = start_date
-        .at(0, 0, 0, 0)
-        .to_zoned(jiff::tz::TimeZone::UTC)
-        .unwrap()
-        .timestamp();
+    let Ok(start_zoned) = start_date.at(0, 0, 0, 0).to_zoned(jiff::tz::TimeZone::UTC) else {
+        return;
+    };
+    let start = start_zoned.timestamp();
     let end = start + jiff::SignedDuration::from_hours(24);
     let fmt = |ts: jiff::Timestamp| {
         ts.to_zoned(jiff::tz::TimeZone::UTC)

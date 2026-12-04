@@ -64,8 +64,8 @@
 	.sj-pagination {
 		display: flex;
 		align-items: center;
-		gap: 8px;
-		padding: 8px 12px;
+		gap: var(--space-2);
+		padding: var(--space-2) var(--space-3);
 		font-family: var(--font-sans);
 		font-size: var(--text-xs);
 		color: var(--text-secondary);
@@ -80,7 +80,7 @@
 	}
 	.sj-pagination__select {
 		height: var(--control-height-sm);
-		padding: 0 6px;
+		padding: 0 calc(var(--space-1) + var(--space-0-5));
 		font-family: var(--font-sans);
 		font-size: var(--text-xs);
 		color: var(--text-primary);

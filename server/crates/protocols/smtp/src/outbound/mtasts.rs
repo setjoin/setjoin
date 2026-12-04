@@ -215,8 +215,7 @@ impl MtaSts {
             let cache = self.cache.lock().await;
             cache
                 .as_ref()
-                .unwrap()
-                .get(domain)
+                .and_then(|c| c.get(domain))
                 .filter(|p| p.valid() && p.is_well_formed())
                 .cloned()
         };
@@ -241,12 +240,9 @@ impl MtaSts {
             if !version_changed {
                 if policy.id.is_none() && discovered_id.is_some() {
                     policy.id = discovered_id;
-                    self.cache
-                        .lock()
-                        .await
-                        .as_mut()
-                        .unwrap()
-                        .insert(domain.into(), policy.clone());
+                    if let Some(cache) = self.cache.lock().await.as_mut() {
+                        cache.insert(domain.into(), policy.clone());
+                    }
                 }
                 return Some(policy);
             }
@@ -270,7 +266,9 @@ impl MtaSts {
             return fallback;
         };
         if policy.mode == "none" {
-            self.cache.lock().await.as_mut().unwrap().remove(domain);
+            if let Some(cache) = self.cache.lock().await.as_mut() {
+                cache.remove(domain);
+            }
             if let Ok(connection) = self.db.connect_session().await {
                 let _ = connection
                     .execute(
@@ -281,12 +279,9 @@ impl MtaSts {
             }
             return None;
         }
-        self.cache
-            .lock()
-            .await
-            .as_mut()
-            .unwrap()
-            .insert(domain.into(), policy.clone());
+        if let Some(cache) = self.cache.lock().await.as_mut() {
+            cache.insert(domain.into(), policy.clone());
+        }
         let timestamp = at.to_string();
         let raw=serde_json::json!({"Version":policy.version,"Mode":policy.mode,"MX":policy.mx,"MaxAge":policy.max_age,"CachedAt":timestamp}).to_string();
         if let Ok(connection) = self.db.connect_session().await {

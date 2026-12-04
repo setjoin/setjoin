@@ -2,8 +2,8 @@
 //! answer natively with Go out of the path, and both rollback switches return
 //! the unchanged request to Go. LiveKit is configured but unreachable: the
 //! native `join` answers Go's 502, which only the Rust handler can produce.
-use crate::common::boot::CommandBootExt;
 use crate::common::boot::Child;
+use crate::common::boot::CommandBootExt;
 mod common;
 #[path = "common/meet_fixture.rs"]
 mod meet_fixture;
@@ -50,6 +50,10 @@ impl Drop for Owned {
                 if self.0.try_wait().ok().flatten().is_some() {
                     return;
                 }
+                #[allow(
+                    clippy::disallowed_methods,
+                    reason = "synchronous test harness polling/teardown"
+                )]
                 std::thread::sleep(Duration::from_millis(100));
             }
             let _ = self.0.kill();

@@ -49,3 +49,6 @@ path = "tests/control_oracle.rs"
 [[test]]
 name = "suite_misc"
 path = "tests/suite_misc.rs"
+
+[lints]
+workspace = true

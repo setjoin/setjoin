@@ -37,3 +37,6 @@ openssl = { version = "=0.10.82", features = ["vendored"] }
 tokio = { version = "=1.54.1", features = ["rt-multi-thread", "sync", "time", "net", "macros"] }
 tokio-util = { version = "=0.7.20", features = ["rt"] }
 regex = "=1.13.1"
+
+[lints]
+workspace = true

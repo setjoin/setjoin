@@ -15,3 +15,6 @@ setjoin-db = { path = "../../db" }
 sha2 = "=0.10.9"
 tokio = { version = "=1.54.1", features = ["rt", "time", "macros", "sync"] }
 tokio-postgres = "0.7.18"
+
+[lints]
+workspace = true

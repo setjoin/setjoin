@@ -252,7 +252,9 @@ impl Session {
         let upgraded = match handshake {
             Ok(Ok(upgraded)) => upgraded,
             Ok(Err(error)) => {
-                let outcome = outcome.lock().unwrap_or_else(|e| e.into_inner());
+                let outcome = outcome
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if outcome.mismatch {
                     return Err(UpgradeError::Handshake {
                         failure: format!("DANE: certificate does not match the authenticated TLSA records for {host} — delivery rejected per RFC 7672 §2.2").into(),
@@ -274,7 +276,9 @@ impl Session {
             }
         };
         {
-            let outcome = outcome.lock().unwrap_or_else(|e| e.into_inner());
+            let outcome = outcome
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             self.dane = outcome.matched || crate::mutants::on("dane-pool-trusts-label");
             self.peer = outcome.chain.clone();
         }

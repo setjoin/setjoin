@@ -289,10 +289,9 @@ impl<K: KeySource + 'static> Intercept for BeginRoute<K> {
                     "body idempotencyKey must exactly match Idempotency-Key",
                 );
             }
-            let idem = setjoin_blobs::recovery_uuid(&offer.idempotency_key);
-            if idem.is_none() {
+            let Some(idem) = setjoin_blobs::recovery_uuid(&offer.idempotency_key) else {
                 return fail(400, "invalid recovery idempotency key");
-            }
+            };
             let (Some(session), Some(incident), Some(device), Some(mailbox)) = (
                 setjoin_blobs::recovery_uuid(&offer.session_id),
                 setjoin_blobs::recovery_uuid(&offer.incident_id),
@@ -354,7 +353,7 @@ impl<K: KeySource + 'static> Intercept for BeginRoute<K> {
                     receipt: &receipt,
                     inventory: &items,
                     consented: consented.to_string(),
-                    idempotency: idem.as_deref().unwrap(),
+                    idempotency: &idem,
                 },
                 operation,
             )

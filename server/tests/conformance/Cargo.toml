@@ -30,3 +30,10 @@ setjoin-pg = { path = "../../crates/pg" }
 [[test]]
 name = "suite_misc"
 path = "tests/suite_misc.rs"
+
+[[test]]
+name = "reducer_concurrency"
+path = "tests/reducer_concurrency.rs"
+
+[lints]
+workspace = true

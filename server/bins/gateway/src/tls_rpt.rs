@@ -86,10 +86,9 @@ fn is_valid_email(email: &str) -> bool {
 /// Parse RFC 7489 / RFC 8460 `!size` suffix (`k`/`m`/`g`/`t` case-insensitive, or bare bytes).
 /// Rejects empty strings, `0`, unknown units, and arithmetic overflow (B3).
 fn parse_size_limit(spec: &str) -> Result<usize, String> {
-    if spec.is_empty() {
+    let Some(&last) = spec.as_bytes().last() else {
         return Err("empty mailto size limit".into());
-    }
-    let last = *spec.as_bytes().last().unwrap();
+    };
     let (digits, mult): (&str, u64) = if last.is_ascii_alphabetic() {
         let factor = match last.to_ascii_lowercase() {
             b'k' => 1024u64,

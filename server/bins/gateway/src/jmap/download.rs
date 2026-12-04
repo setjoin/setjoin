@@ -13,8 +13,10 @@ impl<K: KeySource> JmapCommands<K> {
         authorized: &setjoin_authz::Authorized,
         id: &str,
     ) -> Response<Body> {
-        let services = self.services.as_ref().unwrap();
         let fail = || problem(404, "blobNotFound", "blob not found", ctx, id);
+        let Some(services) = self.services.as_ref() else {
+            return fail();
+        };
         let Some(tx) = self.tx_factory() else {
             return fail();
         };
@@ -25,7 +27,13 @@ impl<K: KeySource> JmapCommands<K> {
             return fail();
         };
         let primary_mailbox = auth.mailbox_optional().map(|m| m.get());
-        let segments = req.uri().path()[15..].split('/').collect::<Vec<_>>();
+        let Some(rest) = req.uri().path().get(15..) else {
+            return fail();
+        };
+        let segments = rest.split('/').collect::<Vec<_>>();
+        if segments.len() < 3 {
+            return fail();
+        }
         let account =
             String::from_utf8_lossy(&crate::inventory::unescape(segments[0])).into_owned();
         let hash = String::from_utf8_lossy(&crate::inventory::unescape(segments[1])).into_owned();
@@ -100,21 +108,28 @@ impl<K: KeySource> JmapCommands<K> {
                 hyper::header::HeaderValue::from_static("application/octet-stream")
             }),
         );
-        h.insert("content-length", size.to_string().parse().unwrap());
+        if let Ok(v) = size.to_string().parse() {
+            h.insert("content-length", v);
+        }
         if let Ok(value) = hyper::header::HeaderValue::from_bytes(&disposition) {
             h.insert("content-disposition", value);
         }
-        h.insert("etag", format!("\"{hash}\"").parse().unwrap());
-        h.insert("accept-ranges", "bytes".parse().unwrap());
+        if let Ok(v) = format!("\"{hash}\"").parse() {
+            h.insert("etag", v);
+        }
+        h.insert(
+            "accept-ranges",
+            hyper::header::HeaderValue::from_static("bytes"),
+        );
         h.insert(
             "content-security-policy",
-            "default-src 'none'; sandbox".parse().unwrap(),
+            hyper::header::HeaderValue::from_static("default-src 'none'; sandbox"),
         );
         h.insert(
             "cache-control",
-            "private, max-age=31536000, immutable, no-transform"
-                .parse()
-                .unwrap(),
+            hyper::header::HeaderValue::from_static(
+                "private, max-age=31536000, immutable, no-transform",
+            ),
         );
         let header = |name: &str| {
             req.headers()
@@ -125,9 +140,10 @@ impl<K: KeySource> JmapCommands<K> {
         let etag = format!("\"{hash}\"");
         if !header("if-match").is_empty() && !etag_matches(header("if-match"), &etag, false) {
             *response.status_mut() = hyper::StatusCode::PRECONDITION_FAILED;
-            response
-                .headers_mut()
-                .insert("cache-control", "no-store".parse().unwrap());
+            response.headers_mut().insert(
+                "cache-control",
+                hyper::header::HeaderValue::from_static("no-store"),
+            );
             response.headers_mut().remove("content-length");
             *response.body_mut() = full(String::new());
             return response;
@@ -152,9 +168,9 @@ impl<K: KeySource> JmapCommands<K> {
             Err(true) if total == 0 => Vec::new(),
             Err(overlap) => {
                 if overlap {
-                    response
-                        .headers_mut()
-                        .insert("content-range", format!("bytes */{total}").parse().unwrap());
+                    if let Ok(v) = format!("bytes */{total}").parse() {
+                        response.headers_mut().insert("content-range", v);
+                    }
                 }
                 return range_error(
                     response,
@@ -183,12 +199,11 @@ impl<K: KeySource> JmapCommands<K> {
             }
             1 => {
                 let (start, len) = ranges[0];
-                response.headers_mut().insert(
-                    "content-range",
-                    format!("bytes {start}-{}/{total}", start as i128 + len as i128 - 1)
-                        .parse()
-                        .unwrap(),
-                );
+                if let Ok(v) =
+                    format!("bytes {start}-{}/{total}", start as i128 + len as i128 - 1).parse()
+                {
+                    response.headers_mut().insert("content-range", v);
+                }
                 if !head && len > 0 {
                     match store
                         .stream_blob(&hash, len, Some((start, start + len - 1)))
@@ -208,12 +223,9 @@ impl<K: KeySource> JmapCommands<K> {
                     return fail();
                 };
                 let boundary = format!("{}{}", reply::hex(&a), &reply::hex(&b)[..28]);
-                response.headers_mut().insert(
-                    "content-type",
-                    format!("multipart/byteranges; boundary={boundary}")
-                        .parse()
-                        .unwrap(),
-                );
+                if let Ok(v) = format!("multipart/byteranges; boundary={boundary}").parse() {
+                    response.headers_mut().insert("content-type", v);
+                }
                 let mut length = 0u64;
                 for (index, (start, len)) in ranges.iter().copied().enumerate() {
                     let prelude = format!(
@@ -243,10 +255,11 @@ impl<K: KeySource> JmapCommands<K> {
                 (length, 206)
             }
         };
-        *response.status_mut() = hyper::StatusCode::from_u16(status).unwrap();
-        response
-            .headers_mut()
-            .insert("content-length", length.to_string().parse().unwrap());
+        *response.status_mut() =
+            hyper::StatusCode::from_u16(status).unwrap_or(hyper::StatusCode::INTERNAL_SERVER_ERROR);
+        if let Ok(v) = length.to_string().parse() {
+            response.headers_mut().insert("content-length", v);
+        }
         use futures_util::{StreamExt, TryStreamExt};
         let stream = futures_util::stream::iter(pieces.into_iter().map(BodyExt::into_data_stream))
             .flatten()
@@ -277,10 +290,14 @@ fn range_error(mut r: Response<Body>, text: &str) -> Response<Body> {
     ] {
         r.headers_mut().remove(name);
     }
-    r.headers_mut()
-        .insert("cache-control", "no-store".parse().unwrap());
-    r.headers_mut()
-        .insert("content-type", "text/plain; charset=utf-8".parse().unwrap());
+    r.headers_mut().insert(
+        "cache-control",
+        hyper::header::HeaderValue::from_static("no-store"),
+    );
+    r.headers_mut().insert(
+        "content-type",
+        hyper::header::HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
     *r.body_mut() = full(text.into());
     r
 }

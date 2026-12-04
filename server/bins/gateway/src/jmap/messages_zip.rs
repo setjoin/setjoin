@@ -118,9 +118,10 @@ pub(super) async fn response(
         },
     )
     .await;
-    response
-        .headers_mut()
-        .insert("x-content-type-options", "nosniff".parse().unwrap());
+    response.headers_mut().insert(
+        "x-content-type-options",
+        hyper::header::HeaderValue::from_static("nosniff"),
+    );
     response
 }
 

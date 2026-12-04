@@ -1,15 +1,13 @@
 //! #268: actual frozen-Go one-tick worker effects, replayed without Go.
 use crate::common;
-static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 use common::BoxError;
 use serde_json::{json, Value};
 use setjoin_conformance::harness::Db;
 
 #[tokio::test]
 async fn unfurl_reap_tick() -> Result<(), BoxError> {
-    let _serial = SERIAL
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _serial = SERIAL.lock().await;
     let Some(db) = Db::for_case("chat3-unfurl-reap") else {
         return Ok(());
     };
@@ -255,9 +253,7 @@ async fn unfurl_pending_and_error_hits_are_inert() -> Result<(), BoxError> {
 }
 
 async fn run_unfurl(case: &str) -> Result<(), BoxError> {
-    let _serial = SERIAL
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _serial = SERIAL.lock().await;
     let Some(db) = Db::for_case("chat3-unfurl") else {
         return Ok(());
     };
@@ -637,9 +633,7 @@ async fn record_unfurl(
 
 #[tokio::test]
 async fn unfurl_reaper_waits_for_hourly_tick() -> Result<(), BoxError> {
-    let _serial = SERIAL
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _serial = SERIAL.lock().await;
     if std::env::var_os("GOFREE_RECORD_CHAT_WORKER").is_some() {
         return Err("cadence contract never records".into());
     }

@@ -25,7 +25,7 @@ impl ResolverCache<Box<str>, Txt> for TxtCache {
         Some(
             self.0
                 .lock()
-                .expect("txt cache")
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .get(name)
                 .cloned()
                 .unwrap_or_else(|| Txt::Error(Error::DnsError("name was not prefetched".into()))),
@@ -36,17 +36,28 @@ impl ResolverCache<Box<str>, Txt> for TxtCache {
         Box<str>: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
     {
-        self.0.lock().expect("txt cache").remove(name)
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(name)
     }
     fn insert(&self, key: Box<str>, value: Txt, _: std::time::Instant) {
-        self.0.lock().expect("txt cache").insert(key, value);
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(key, value);
     }
 }
 
 impl TxtCache {
     /// Resolve a DKIM/ARC key record (`selector._domainkey.domain.`) through `dns`.
     pub(crate) async fn fetch_key(&self, dns: &dyn Dns, fqdn: &str) {
-        if self.0.lock().expect("txt cache").contains_key(fqdn) {
+        if self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(fqdn)
+        {
             return;
         }
         let name = fqdn.trim_end_matches('.');

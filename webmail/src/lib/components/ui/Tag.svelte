@@ -57,9 +57,9 @@
 	.tag {
 		display: inline-flex;
 		align-items: center;
-		gap: 6px;
-		height: 22px;
-		padding: 0 8px;
+		gap: calc(var(--space-1) + var(--space-0-5));
+		height: var(--tag-height);
+		padding: 0 var(--space-2);
 		border-radius: var(--radius-sm);
 		font-family: var(--font-sans);
 		font-size: var(--text-xs);
@@ -68,25 +68,25 @@
 		border: none;
 	}
 	.tag--sm {
-		height: 18px;
-		padding: 0 6px;
+		height: var(--tag-height-sm);
+		padding: 0 calc(var(--space-1) + var(--space-0-5));
 		font-size: var(--text-2xs);
-		gap: 5px;
+		gap: var(--tag-compact-gap);
 	}
 	.tag__dot {
-		width: 7px;
-		height: 7px;
+		width: var(--tag-dot-size);
+		height: var(--tag-dot-size);
 		border-radius: var(--radius-full);
 		flex: none;
 	}
 	.tag--sm .tag__dot {
-		width: 6px;
-		height: 6px;
+		width: var(--badge-dot-size);
+		height: var(--badge-dot-size);
 	}
 	.tag__body {
 		display: inline-flex;
 		align-items: center;
-		gap: 6px;
+		gap: calc(var(--space-1) + var(--space-0-5));
 		border: none;
 		background: transparent;
 		color: inherit;
@@ -95,19 +95,19 @@
 		cursor: pointer;
 	}
 	.tag--sm .tag__body {
-		gap: 5px;
+		gap: var(--tag-compact-gap);
 	}
 	.tag__sep {
 		opacity: 0.5;
-		margin: 0 2px;
+		margin: 0 var(--space-0-5);
 	}
 	.tag__x {
 		display: inline-flex;
 		align-items: center;
 		justify-content: center;
-		width: 14px;
-		height: 14px;
-		margin-right: -3px;
+		width: calc(var(--space-3) + var(--space-0-5));
+		height: calc(var(--space-3) + var(--space-0-5));
+		margin-right: var(--tag-remove-margin-right);
 		border: none;
 		background: transparent;
 		color: inherit;

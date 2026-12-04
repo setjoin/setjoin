@@ -36,9 +36,9 @@
 	.badge {
 		display: inline-flex;
 		align-items: center;
-		gap: 5px;
-		height: 20px;
-		padding: 0 7px;
+		gap: var(--badge-gap);
+		height: var(--space-5);
+		padding: 0 var(--badge-padding-x);
 		border-radius: var(--radius-full);
 		font-family: var(--font-sans);
 		font-size: var(--text-2xs);
@@ -47,17 +47,17 @@
 		white-space: nowrap;
 	}
 	.badge__dot {
-		width: 6px;
-		height: 6px;
+		width: var(--badge-dot-size);
+		height: var(--badge-dot-size);
 		border-radius: var(--radius-full);
 		flex: none;
 	}
 	.badge--count {
 		background: var(--accent);
 		color: var(--text-inverse);
-		min-width: 18px;
+		min-width: var(--badge-count-min-width);
 		justify-content: center;
-		padding: 0 5px;
+		padding: 0 var(--badge-count-padding-x);
 		font-family: var(--font-mono);
 	}
 

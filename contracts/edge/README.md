@@ -41,9 +41,11 @@ Verify zero drift against committed artifacts:
 bash scripts/guards/check-edge-contract-drift.sh
 ```
 
-## 12-Month Compatibility Window Policy
+## 12-Month Compatibility Window Policy (Suspended Pre-GA per ARCH-041)
 
-All contracted HTTP edge APIs follow a **12-month compatibility window**:
+Pre-GA breaking-change and 365-day sunset window enforcement (`EDGE_CONTRACT_ENFORCE_COMPAT_WINDOW=1`) is **suspended until first GA** per `ARCH-041` (`#757`), while OpenAPI `3.1.x` header validation, drift (`check-edge-contract-drift.sh`), OpenAPI proc-macro ban (`check-openapi-proc-macro-ban.sh`), and route coverage ratchet (`check-edge-contract-ratchet.sh`) remain strictly enforced.
+
+Once first GA activates `EDGE_CONTRACT_ENFORCE_COMPAT_WINDOW=1`, all contracted HTTP edge APIs follow a **12-month compatibility window**:
 
 - **Additive changes** (new endpoints, new optional request fields, new optional response fields, widened unions) are non-breaking and allowed at any time.
 - **Breaking changes** (removed paths/methods, removed response properties, newly required request properties, narrowed enums, incompatible property types) are **blocked in CI** by `scripts/guards/check-edge-contract-breaking.sh` (`oasdiff breaking` + deterministic OpenAPI 3.1 diff checker).

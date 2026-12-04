@@ -23,7 +23,7 @@
         },
         {
           "path": "scripts/ci/verify-architecture-r3.sh",
-          "sha256": "1e0fe4ef1ff1994418858d40efdb26116dbf45f8d9d287ef996d8b7a34ee28c8"
+          "sha256": "f984a44a68a2d50198397a94ddf7835d5dbe29e9226774dba50af7536cf5fdab"
         },
         {
           "path": "webmail/src/lib/chat/store.svelte.ts",
@@ -147,7 +147,7 @@
         },
         {
           "path": "scripts/ci/verify-architecture-r3.sh",
-          "sha256": "1e0fe4ef1ff1994418858d40efdb26116dbf45f8d9d287ef996d8b7a34ee28c8"
+          "sha256": "f984a44a68a2d50198397a94ddf7835d5dbe29e9226774dba50af7536cf5fdab"
         },
         {
           "path": "webmail/src/lib/stores/composeStore.svelte.ts",

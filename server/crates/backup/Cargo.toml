@@ -20,3 +20,6 @@ url = "=2.5.9"
 
 [dev-dependencies]
 setjoin-tls = { path = "../tls", default-features = false }
+
+[lints]
+workspace = true

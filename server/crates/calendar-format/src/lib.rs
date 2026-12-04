@@ -5,6 +5,7 @@
 //! legacy file imports. Matching order, case rules and parse failures follow Go
 //! (a prefix compares upper-cased while the strip is case-sensitive, a value that
 //! fails its layout leaves the field unset).
+#![forbid(unsafe_code)]
 use jiff::{civil::Date, tz::Offset, Timestamp};
 
 const ZERO_UNIX: i64 = -62_135_596_800;
@@ -862,3 +863,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod proptest_test;

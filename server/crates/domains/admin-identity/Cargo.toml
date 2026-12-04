@@ -18,3 +18,6 @@ serde = "=1.0.229"
 base64 = "=0.22.1"
 unicode-properties = { version = "=0.1.4", default-features = false, features = ["general-category"] }
 mailparse = "=0.16.1"
+
+[lints]
+workspace = true

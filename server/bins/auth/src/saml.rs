@@ -19,13 +19,14 @@ impl AuthServer {
             } else {
                 matches!(req.method(), &Method::GET | &Method::HEAD)
             }) {
-                return Response::builder()
-                    .status(405)
-                    .header("allow", allow)
-                    .header("content-type", "text/plain; charset=utf-8")
-                    .header("x-content-type-options", "nosniff")
-                    .body(body("Method Not Allowed\n"))
-                    .unwrap();
+                return finish_response(
+                    Response::builder()
+                        .status(405)
+                        .header("allow", allow)
+                        .header("content-type", "text/plain; charset=utf-8")
+                        .header("x-content-type-options", "nosniff"),
+                    body("Method Not Allowed\n"),
+                );
             }
         }
         let idp = parts
@@ -40,13 +41,14 @@ impl AuthServer {
         // no SameSite=Strict cookie, this request does).
         if parts.len() == 6 && parts[4] == "link" && parts[5] == "complete" {
             if req.method() != Method::GET {
-                return Response::builder()
-                    .status(405)
-                    .header("allow", "GET")
-                    .header("content-type", "text/plain; charset=utf-8")
-                    .header("x-content-type-options", "nosniff")
-                    .body(body("Method Not Allowed\n"))
-                    .unwrap();
+                return finish_response(
+                    Response::builder()
+                        .status(405)
+                        .header("allow", "GET")
+                        .header("content-type", "text/plain; charset=utf-8")
+                        .header("x-content-type-options", "nosniff"),
+                    body("Method Not Allowed\n"),
+                );
             }
             let Some(reg) = self.saml.as_ref().and_then(|r| r.registration(&idp)) else {
                 return Self::not_found();
@@ -73,13 +75,14 @@ impl AuthServer {
             if req.method() == Method::HEAD {
                 reply = reply.header("content-length", xml.len());
             }
-            return reply
-                .body(body(if req.method() == Method::HEAD {
+            return finish_response(
+                reply,
+                body(if req.method() == Method::HEAD {
                     String::new()
                 } else {
                     xml
-                }))
-                .unwrap();
+                }),
+            );
         }
         if parts[4] == "login" {
             self.saml_login_reply(&req, &reg, "login", None)
@@ -104,18 +107,19 @@ impl AuthServer {
             if req.method() == Method::HEAD {
                 reply = reply.header("content-length", text.len());
             }
-            return reply
-                .body(body(if req.method() == Method::GET {
+            return finish_response(
+                reply,
+                body(if req.method() == Method::GET {
                     text
                 } else {
                     ""
-                }))
-                .unwrap();
+                }),
+            );
         }
         match reg.authorization(req.uri().path_and_query().map_or("/",|v|v.as_str()), purpose, flow) {
             Ok(flow)=>match flow.post {
-                Some(html)=>Response::builder().status(200).header("content-type","text/html").header("content-security-policy","default-src; script-src 'sha256-AjPdJSbZmeWHnEc5ykvJFay8FTWeTeRbs9dutfZ0HqE='; reflected-xss block; referrer no-referrer;").header("set-cookie",flow.cookie).body(body(if req.method()==Method::HEAD{String::new()}else{html})).unwrap(),
-                None=>Response::builder().status(302).header("location",flow.location).header("set-cookie",flow.cookie).body(body("")).unwrap(),
+                Some(html)=>finish_response(Response::builder().status(200).header("content-type","text/html").header("content-security-policy","default-src; script-src 'sha256-AjPdJSbZmeWHnEc5ykvJFay8FTWeTeRbs9dutfZ0HqE='; reflected-xss block; referrer no-referrer;").header("set-cookie",flow.cookie), body(if req.method()==Method::HEAD{String::new()}else{html})),
+                None=>finish_response(Response::builder().status(302).header("location",flow.location).header("set-cookie",flow.cookie), body("")),
             },
             Err(_)=>Self::failure(500,"SAML authentication failed",req.uri().path())
         }
@@ -149,15 +153,16 @@ impl AuthServer {
         };
         let (headers, scheme) = Self::csrf_context(&req);
         if !setjoin_authz::csrf::allows(&headers, scheme) {
-            return Response::builder()
-                .status(403)
-                .header("content-type", "application/problem+json")
-                .body(body(problem::middleware(
+            return finish_response(
+                Response::builder()
+                    .status(403)
+                    .header("content-type", "application/problem+json"),
+                body(problem::middleware(
                     403,
                     "csrf_failed",
                     "CSRF validation failed",
-                )))
-                .unwrap();
+                )),
+            );
         }
         match login::enabled(&self.auth_db, "feature.identity_model_v2").await {
             Ok(true) => {}
@@ -187,12 +192,10 @@ impl AuthServer {
             setjoin_pg::CommandOutcome::Unknown { operation } => {
                 let mut reply =
                     Self::failure(503, "identity link authorization could not start", "");
-                reply.headers_mut().insert(
+                set_header(
+                    reply.headers_mut(),
                     "x-operation-id",
-                    uuid::Uuid::from_bytes(operation.0)
-                        .to_string()
-                        .parse()
-                        .unwrap(),
+                    &(uuid::Uuid::from_bytes(operation.0).to_string()),
                 );
                 return reply;
             }
@@ -218,9 +221,7 @@ impl AuthServer {
             .cloned()
             .collect::<Vec<_>>();
         reply.headers_mut().remove("set-cookie");
-        reply
-            .headers_mut()
-            .append("set-cookie", cookie.parse().unwrap());
+        append_header(reply.headers_mut(), "set-cookie", &(cookie));
         for value in later {
             reply.headers_mut().append("set-cookie", value);
         }
@@ -236,15 +237,16 @@ impl AuthServer {
         };
         let (headers, scheme) = Self::csrf_context(&req);
         if !setjoin_authz::csrf::allows(&headers, scheme) {
-            return Response::builder()
-                .status(403)
-                .header("content-type", "application/problem+json")
-                .body(body(problem::middleware(
+            return finish_response(
+                Response::builder()
+                    .status(403)
+                    .header("content-type", "application/problem+json"),
+                body(problem::middleware(
                     403,
                     "csrf_failed",
                     "CSRF validation failed",
-                )))
-                .unwrap();
+                )),
+            );
         }
         match login::enabled(&self.auth_db, "feature.identity_model_v2").await {
             Ok(true) => {}
@@ -300,19 +302,18 @@ impl AuthServer {
                 self.config.audit_hmac_key.clone(),
             );
         match setjoin_identity::identity_links::unlink(&worker, &session, link, &reason).await {
-            setjoin_pg::CommandOutcome::Committed(raw) => Response::builder()
-                .status(200)
-                .header("content-type", "application/json")
-                .body(body(raw))
-                .unwrap(),
+            setjoin_pg::CommandOutcome::Committed(raw) => finish_response(
+                Response::builder()
+                    .status(200)
+                    .header("content-type", "application/json"),
+                body(raw),
+            ),
             setjoin_pg::CommandOutcome::Unknown { operation } => {
                 let mut reply = Self::failure(503, "identity unlink commit failed", "");
-                reply.headers_mut().insert(
+                set_header(
+                    reply.headers_mut(),
                     "x-operation-id",
-                    uuid::Uuid::from_bytes(operation.0)
-                        .to_string()
-                        .parse()
-                        .unwrap(),
+                    &(uuid::Uuid::from_bytes(operation.0).to_string()),
                 );
                 reply
             }
@@ -396,13 +397,12 @@ impl AuthServer {
             },
             path,
         );
-        reply
-            .headers_mut()
-            .insert("cache-control", "no-store".parse().unwrap());
+        reply.headers_mut().insert(
+            "cache-control",
+            hyper::header::HeaderValue::from_static("no-store"),
+        );
         if let Some(cookie) = clear {
-            reply
-                .headers_mut()
-                .append("set-cookie", cookie.parse().unwrap());
+            append_header(reply.headers_mut(), "set-cookie", &(cookie));
         }
         reply
     }
@@ -605,18 +605,17 @@ impl AuthServer {
             let page = format!(
                 "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><meta http-equiv=\"refresh\" content=\"0;url={next}\"></head><body><a href=\"{next}\">Continue</a></body></html>"
             );
-            let mut reply = Response::builder()
-                .status(200)
-                .header("content-type", "text/html; charset=utf-8")
-                .header("cache-control", "no-store")
-                .header("referrer-policy", "no-referrer")
-                .header("content-security-policy", "default-src 'none'")
-                .body(body(page))
-                .unwrap();
+            let mut reply = finish_response(
+                Response::builder()
+                    .status(200)
+                    .header("content-type", "text/html; charset=utf-8")
+                    .header("cache-control", "no-store")
+                    .header("referrer-policy", "no-referrer")
+                    .header("content-security-policy", "default-src 'none'"),
+                body(page),
+            );
             if let Some(cookie) = clear {
-                reply
-                    .headers_mut()
-                    .append("set-cookie", cookie.parse().unwrap());
+                append_header(reply.headers_mut(), "set-cookie", &(cookie));
             }
             return reply;
         }
@@ -626,14 +625,13 @@ impl AuthServer {
         let (mut reply, actor) = if let (true, Some(flow)) = (linking, link_flow) {
             let (mut reply, actor) =
                 boxed(|| self.saml_link_callback(&req, Some(&assertion), None, &reg, &flow)).await;
-            reply.headers_mut().append(
+            append_header(
+                reply.headers_mut(),
                 "set-cookie",
-                format!(
+                &format!(
                     "identity_link_flow=; Path=/; Max-Age=0; HttpOnly{}; SameSite=Strict",
                     if secure { "; Secure" } else { "" }
-                )
-                .parse()
-                .unwrap(),
+                ),
             );
             (reply, actor)
         } else {
@@ -661,13 +659,12 @@ impl AuthServer {
             .await;
         }
         if let Some(cookie) = clear {
-            reply
-                .headers_mut()
-                .append("set-cookie", cookie.parse().unwrap());
+            append_header(reply.headers_mut(), "set-cookie", &(cookie));
         }
-        reply
-            .headers_mut()
-            .insert("cache-control", "no-store".parse().unwrap());
+        reply.headers_mut().insert(
+            "cache-control",
+            hyper::header::HeaderValue::from_static("no-store"),
+        );
         reply
     }
 }
@@ -784,7 +781,7 @@ impl AuthServer {
         for cookie in reply.headers().get_all("set-cookie") {
             redirect = redirect.header("set-cookie", cookie);
         }
-        (redirect.body(body("")).unwrap(), Some(actor))
+        (finish_response(redirect, body("")), Some(actor))
     }
 
     /// Complete a link the user's own session began (`begin_saml`): the sealed flow,
@@ -883,14 +880,13 @@ impl AuthServer {
             setjoin_pg::CommandOutcome::Committed(value) => match value["status"].as_str() {
                 Some("linked") => {
                     return (
-                        Response::builder()
-                            .status(303)
-                            .header("location", "/settings?identity=linked")
-                            .header("content-type", "text/html; charset=utf-8")
-                            .body(body(
-                                "<a href=\"/settings?identity=linked\">See Other</a>.\n\n",
-                            ))
-                            .unwrap(),
+                        finish_response(
+                            Response::builder()
+                                .status(303)
+                                .header("location", "/settings?identity=linked")
+                                .header("content-type", "text/html; charset=utf-8"),
+                            body("<a href=\"/settings?identity=linked\">See Other</a>.\n\n"),
+                        ),
                         Some(user),
                     )
                 }
@@ -901,12 +897,10 @@ impl AuthServer {
             },
             setjoin_pg::CommandOutcome::Unknown { operation } => {
                 let mut reply = Self::failure(503, "identity link commit failed", "");
-                reply.headers_mut().insert(
+                set_header(
+                    reply.headers_mut(),
                     "x-operation-id",
-                    uuid::Uuid::from_bytes(operation.0)
-                        .to_string()
-                        .parse()
-                        .unwrap(),
+                    &(uuid::Uuid::from_bytes(operation.0).to_string()),
                 );
                 reply
             }
@@ -938,14 +932,13 @@ impl AuthServer {
         }
         let (mut reply, actor) =
             boxed(|| self.saml_link_callback(&req, None, Some(&token), &reg, &flow)).await;
-        reply.headers_mut().append(
+        append_header(
+            reply.headers_mut(),
             "set-cookie",
-            format!(
+            &format!(
                 "identity_link_flow=; Path=/; Max-Age=0; HttpOnly{}; SameSite=Strict",
                 if secure { "; Secure" } else { "" }
-            )
-            .parse()
-            .unwrap(),
+            ),
         );
         if reply.status().is_redirection() {
             setjoin_identity::saml::audit(&self.auth_db, reg.id(), "success", actor, &ip, "link")
@@ -961,9 +954,10 @@ impl AuthServer {
             )
             .await;
         }
-        reply
-            .headers_mut()
-            .insert("cache-control", "no-store".parse().unwrap());
+        reply.headers_mut().insert(
+            "cache-control",
+            hyper::header::HeaderValue::from_static("no-store"),
+        );
         reply
     }
 }

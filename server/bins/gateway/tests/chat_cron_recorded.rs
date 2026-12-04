@@ -9,7 +9,7 @@ use setjoin_pg::workers::WorkerDatabase;
 
 const HMAC: &str = "gofree-chat-cron-oracle-hmac-key";
 const GO_OFF: &str = "cron:chat-chain-anchor,cron:chat-purge-expired";
-static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// (phase, local wall-clock time of the Go tick, GO_WORKERS_OFF, native action)
 #[derive(Clone, Copy)]
@@ -28,9 +28,7 @@ const PHASES: [(&str, &str, &str, Native); 4] = [
 
 #[tokio::test]
 async fn chat_cron_seed_plus_one_tick() -> Result<(), BoxError> {
-    let _serial = SERIAL
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _serial = SERIAL.lock().await;
     let Some(db) = Db::for_case("chat-cron-tick") else {
         return Ok(());
     };

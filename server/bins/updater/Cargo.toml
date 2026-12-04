@@ -47,3 +47,6 @@ path = "tests/suite_misc.rs"
 [[test]]
 name = "suite_serial_updater"
 path = "tests/suite_serial_updater.rs"
+
+[lints]
+workspace = true

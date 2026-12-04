@@ -66,7 +66,7 @@ impl Typing {
     pub fn debounced(&self, channel: i64) -> bool {
         self.stamps
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .debounced_at(channel, Instant::now())
     }
     pub fn send(

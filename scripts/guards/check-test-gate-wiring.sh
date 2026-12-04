@@ -20,6 +20,8 @@ ARCHITECTURE_R2="${TEST_GATE_ARCHITECTURE_R2:-$ROOT/scripts/ci/verify-architectu
 ARCHITECTURE_R2_METRICS="${TEST_GATE_ARCHITECTURE_R2_METRICS:-$ROOT/scripts/guards/check-architecture-r2-dx-metrics.sh}"
 LANE_WORKFLOW="${TEST_GATE_LANE_WORKFLOW:-$ROOT/.github/workflows/server-rust-lane.yml}"
 RUN_GUARDS="${TEST_GATE_RUN_GUARDS:-$ROOT/scripts/run-guards.sh}"
+CI_TEST_DIR="${TEST_GATE_CI_TEST_DIR:-$ROOT/scripts/ci}"
+GUARDS_DIR="${TEST_GATE_GUARDS_DIR:-$ROOT/scripts/guards}"
 
 require_literal() {
   local file="$1" literal="$2" label="$3"
@@ -48,6 +50,35 @@ require_job_literal() {
     echo "test-gate-wiring: $label is missing required wiring in job $job: $literal" >&2
     return 1
   fi
+}
+
+forbid_unittest_skip_in_dir() {
+  local dir="$1" label="$2" f bad=0
+  for f in "$dir"/test-*.py; do
+    [[ -f "$f" ]] || continue
+    if grep -nE '^[[:space:]]*[^#].*(self\.skipTest\(|@unittest\.skip)' "$f" >&2; then
+      echo "test-gate-wiring: forbidden unittest skip in $label ($f)" >&2
+      bad=1
+    fi
+  done
+  return "$bad"
+}
+
+forbid_silent_selftest_skip() {
+  local dir="$1" f bad=0
+  for f in "$dir"/check-*.sh; do
+    [[ -f "$f" ]] || continue
+    if awk '
+      /^[[:space:]]*#/ { next }
+      /SELFTEST[-]SKIP/ { seen = NR }
+      seen && (NR - seen) <= 10 && /(^|[[:space:];])return[[:space:]]+0([[:space:];]|$)/ { found = 1; exit }
+      END { exit(found ? 0 : 1) }
+    ' "$f"; then
+      echo "test-gate-wiring: forbidden silent SELFTEST""-SKIP + return 0 in $f" >&2
+      bad=1
+    fi
+  done
+  return "$bad"
 }
 
 run_check() {
@@ -92,6 +123,11 @@ run_check() {
   require_job_literal "$LANE_WORKFLOW" 'plan' 'needs: queue' 'server-rust lane plan waits for the queue decision' || failed=1
   require_job_literal "$LANE_WORKFLOW" 'build' "needs.plan.outputs.mode != 'gone'" 'server-rust lane build does not run for a queue entry that left the queue' || failed=1
   require_job_literal "$LANE_WORKFLOW" 'shard' 'scripts/ci/lane-shard-plan.py' 'server-rust lane shard job runs route-aligned single-pass shard planner' || failed=1
+  require_job_literal "$LANE_WORKFLOW" 'shard' 'LANE_SHARD_COVERAGE_PROF_DIR=' 'server-rust lane shard job captures shard-wide coverage profiles' || failed=1
+  require_job_literal "$LANE_WORKFLOW" 'aggregate' 'fetch-depth: 0' 'server-rust lane aggregate merge-base checkout history' || failed=1
+  require_literal "$LANE_WORKFLOW" '--verify-rust-coverage' 'server-rust lane aggregate verifies shard Rust coverage exports' || failed=1
+  require_job_literal "$LANE_WORKFLOW" 'aggregate' 'report-rust-changed-coverage.py' 'server-rust lane aggregate runs Rust changed-line coverage gate' || failed=1
+  require_job_literal "$LANE_WORKFLOW" 'aggregate' "RUST_COVERAGE_MODE: \${{ github.event_name == 'merge_group' && 'enforce' || 'report' }}" 'server-rust lane aggregate enforces Rust changed-line coverage on merge_group' || failed=1
   require_literal "$ROOT/scripts/ci/lane-job-gate.py" '"roots", "pgtap", "guards", "shard"' 'server-rust lane aggregate requires the guards job' || failed=1
   require_literal "$LANE_WORKFLOW" 'python3 scripts/ci/lane-job-gate.py verdict' 'server-rust lane aggregate runs the gate verdict' || failed=1
   require_literal "$LANE_WORKFLOW" 'python3 scripts/ci/test-lane-job-gate.py' 'server-rust lane aggregate runs the gate tests first' || failed=1
@@ -115,6 +151,9 @@ run_check() {
   require_literal "$E2E_STACK" 'IMAP_ADDR="127.0.0.1:${IMAP_PORT}"' 'E2E loopback IMAP listener' || failed=1
   require_literal "$E2E_STACK" 'if ! kill -0 "$AUTH_PID"' 'E2E child-exit readiness fence' || failed=1
   require_literal "$E2E_STACK" 'if [ "$ready" -ne 1 ]' 'E2E readiness timeout fence' || failed=1
+  forbid_unittest_skip_in_dir "$CI_TEST_DIR" 'scripts/ci/test-*.py' || failed=1
+  forbid_unittest_skip_in_dir "$GUARDS_DIR" 'scripts/guards/test-*.py' || failed=1
+  forbid_silent_selftest_skip "$GUARDS_DIR" || failed=1
   [[ "$failed" -eq 0 ]]
 }
 
@@ -122,7 +161,7 @@ if [[ "${1:-}" == "--self-test" ]]; then
   run_check >/dev/null
   tmp="$(mktemp -d)"
   trap 'rm -rf "$tmp"' EXIT
-  printf '#!/usr/bin/env bash\nnpm test\n' > "$tmp/test.sh"
+  printf '#!/usr/bin/env bash\nnpm test\n' >"$tmp/test.sh"
   original_test_sh="$TEST_SH"
   TEST_SH="$tmp/test.sh"
   if run_check >/dev/null 2>&1; then
@@ -130,7 +169,7 @@ if [[ "${1:-}" == "--self-test" ]]; then
     exit 1
   fi
   TEST_SH="$original_test_sh"
-  printf 'name: fixture\nrun: npm test\n' > "$tmp/workflow.yml"
+  printf 'name: fixture\nrun: npm test\n' >"$tmp/workflow.yml"
   original_workflow="$WORKFLOW"
   WORKFLOW="$tmp/workflow.yml"
   if run_check >/dev/null 2>&1; then
@@ -142,7 +181,7 @@ if [[ "${1:-}" == "--self-test" ]]; then
     $0 == "  webmail-tests:" { in_job = 1 }
     in_job && !removed && /fetch-depth: 0/ { removed = 1; next }
     { print }
-  ' "$original_workflow" > "$tmp/workflow-shallow-webmail.yml"
+  ' "$original_workflow" >"$tmp/workflow-shallow-webmail.yml"
   WORKFLOW="$tmp/workflow-shallow-webmail.yml"
   if run_check >/dev/null 2>&1; then
     echo "test-gate-wiring self-test: shallow webmail checkout was accepted" >&2
@@ -150,32 +189,46 @@ if [[ "${1:-}" == "--self-test" ]]; then
   fi
   WORKFLOW="$original_workflow"
   original_lane="$LANE_WORKFLOW"
-  sed 's/pgtap, guards,/pgtap,/; s/"pgtap", "guards"/"pgtap"/' "$original_lane" > "$tmp/lane-no-guards-gate.yml"
+  sed 's/pgtap, guards,/pgtap,/; s/"pgtap", "guards"/"pgtap"/' "$original_lane" >"$tmp/lane-no-guards-gate.yml"
   LANE_WORKFLOW="$tmp/lane-no-guards-gate.yml"
   if run_check >/dev/null 2>&1; then
     echo "test-gate-wiring self-test: lane aggregate without the guards job was accepted" >&2
     exit 1
   fi
-  sed 's#bash scripts/run-guards.sh --known-red#true --known-red#' "$original_lane" > "$tmp/lane-no-guards-run.yml"
+  sed 's#bash scripts/run-guards.sh --known-red#true --known-red#' "$original_lane" >"$tmp/lane-no-guards-run.yml"
   LANE_WORKFLOW="$tmp/lane-no-guards-run.yml"
   if run_check >/dev/null 2>&1; then
     echo "test-gate-wiring self-test: lane guards job that does not run run-guards.sh was accepted" >&2
     exit 1
   fi
-  sed 's#bash scripts/ci/run-pgtap-lane.sh#true#' "$original_lane" > "$tmp/lane-no-pgtap-run.yml"
+  sed 's#bash scripts/ci/run-pgtap-lane.sh#true#' "$original_lane" >"$tmp/lane-no-pgtap-run.yml"
   LANE_WORKFLOW="$tmp/lane-no-pgtap-run.yml"
   if run_check >/dev/null 2>&1; then
     echo "test-gate-wiring self-test: lane pgtap job that does not run run-pgtap-lane.sh was accepted" >&2
     exit 1
   fi
-  sed '/^      actions: read$/d' "$original_lane" > "$tmp/lane-queue-no-actions-read.yml"
+  sed '/^      actions: read$/d' "$original_lane" >"$tmp/lane-queue-no-actions-read.yml"
   LANE_WORKFLOW="$tmp/lane-queue-no-actions-read.yml"
   if run_check >/dev/null 2>&1; then
     echo "test-gate-wiring self-test: lane queue job without actions: read was accepted" >&2
     exit 1
   fi
   LANE_WORKFLOW="$original_lane"
-  printf 'export default {}\n' > "$tmp/playwright.config.ts"
+  sed '/report-rust-changed-coverage.py/d' "$original_lane" >"$tmp/lane-no-rust-changed-cov.yml"
+  LANE_WORKFLOW="$tmp/lane-no-rust-changed-cov.yml"
+  if run_check >/dev/null 2>&1; then
+    echo "test-gate-wiring self-test: lane aggregate without Rust changed-line coverage was accepted" >&2
+    exit 1
+  fi
+  LANE_WORKFLOW="$original_lane"
+  sed 's/RUST_COVERAGE_MODE:.*/RUST_COVERAGE_MODE: report/' "$original_lane" >"$tmp/lane-rust-cov-report-only.yml"
+  LANE_WORKFLOW="$tmp/lane-rust-cov-report-only.yml"
+  if run_check >/dev/null 2>&1; then
+    echo "test-gate-wiring self-test: lane aggregate with report-only Rust coverage was accepted" >&2
+    exit 1
+  fi
+  LANE_WORKFLOW="$original_lane"
+  printf 'export default {}\n' >"$tmp/playwright.config.ts"
   original_playwright_config="$PLAYWRIGHT_CONFIG"
   PLAYWRIGHT_CONFIG="$tmp/playwright.config.ts"
   if run_check >/dev/null 2>&1; then
@@ -183,7 +236,7 @@ if [[ "${1:-}" == "--self-test" ]]; then
     exit 1
   fi
   PLAYWRIGHT_CONFIG="$original_playwright_config"
-  sed "/?? '\.\/test-results\/playwright-csp.json'/d" "$CSP_CONFIG" > "$tmp/playwright.csp.config.ts"
+  sed "/?? '\.\/test-results\/playwright-csp.json'/d" "$CSP_CONFIG" >"$tmp/playwright.csp.config.ts"
   original_csp_config="$CSP_CONFIG"
   CSP_CONFIG="$tmp/playwright.csp.config.ts"
   if run_check >/dev/null 2>&1; then
@@ -191,7 +244,7 @@ if [[ "${1:-}" == "--self-test" ]]; then
     exit 1
   fi
   CSP_CONFIG="$original_csp_config"
-  sed '/playwright-supported.sh.*npm run test:e2e/d' "$VERIFY_ALL" > "$tmp/verify-all-host-browser.sh"
+  sed '/playwright-supported.sh.*npm run test:e2e/d' "$VERIFY_ALL" >"$tmp/verify-all-host-browser.sh"
   original_verify_all="$VERIFY_ALL"
   VERIFY_ALL="$tmp/verify-all-host-browser.sh"
   if run_check >/dev/null 2>&1; then
@@ -199,7 +252,7 @@ if [[ "${1:-}" == "--self-test" ]]; then
     exit 1
   fi
   VERIFY_ALL="$original_verify_all"
-  sed '/IMAP_ADDR="127.0.0.1:${IMAP_PORT}"/d' "$E2E_STACK" > "$tmp/e2e-stack-exposed-imap.sh"
+  sed '/IMAP_ADDR="127.0.0.1:${IMAP_PORT}"/d' "$E2E_STACK" >"$tmp/e2e-stack-exposed-imap.sh"
   original_e2e_stack="$E2E_STACK"
   E2E_STACK="$tmp/e2e-stack-exposed-imap.sh"
   if run_check >/dev/null 2>&1; then
@@ -207,6 +260,35 @@ if [[ "${1:-}" == "--self-test" ]]; then
     exit 1
   fi
   E2E_STACK="$original_e2e_stack"
+
+  mkdir -p "$tmp/ci-skip"
+  printf 'import unittest\nclass T(unittest.TestCase):\n    def test_x(self):\n        self.%s("no")\n' 'skipTest' >"$tmp/ci-skip/test-demo.py"
+  original_ci_test_dir="$CI_TEST_DIR"
+  CI_TEST_DIR="$tmp/ci-skip"
+  if run_check >/dev/null 2>&1; then
+    echo "test-gate-wiring self-test: unittest skipTest in scripts/ci/test-*.py was accepted" >&2
+    exit 1
+  fi
+  CI_TEST_DIR="$original_ci_test_dir"
+
+  mkdir -p "$tmp/guards-skip"
+  printf 'import unittest\nclass T(unittest.TestCase):\n    @unittest.%s("no")\n    def test_x(self):\n        pass\n' 'skip' >"$tmp/guards-skip/test-demo.py"
+  original_guards_dir="$GUARDS_DIR"
+  GUARDS_DIR="$tmp/guards-skip"
+  if run_check >/dev/null 2>&1; then
+    echo "test-gate-wiring self-test: @unittest.skip in scripts/guards/test-*.py was accepted" >&2
+    exit 1
+  fi
+
+  mkdir -p "$tmp/guards-selftest-skip"
+  printf '#!/usr/bin/env bash\necho "SELFTEST-%s (reason=missing)"\nreturn %s\n' 'SKIP' '0' >"$tmp/guards-selftest-skip/check-demo.sh"
+  GUARDS_DIR="$tmp/guards-selftest-skip"
+  if run_check >/dev/null 2>&1; then
+    echo "test-gate-wiring self-test: silent SELFTEST""-SKIP + return 0 in check-*.sh was accepted" >&2
+    exit 1
+  fi
+  GUARDS_DIR="$original_guards_dir"
+
   echo "test-gate-wiring self-test: PASS"
   exit 0
 fi

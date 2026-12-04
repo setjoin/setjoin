@@ -22,7 +22,11 @@ impl AuthServer {
             .and_then(|v| v.to_str().ok())
             .unwrap_or("")
             .to_owned();
-        let key = self.internal_key.read().unwrap().clone();
+        let key = self
+            .internal_key
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         let internal = ClientProof::internal(&header, &key);
         if json && internal.is_none() {
             return Err(Self::failure(401, "unauthorized", &path));
@@ -48,13 +52,16 @@ impl AuthServer {
                 .map_err(|_| Self::failure(400, "invalid request body", &path))?
         };
         if json {
+            let Some(internal) = internal else {
+                return Err(Self::failure(401, "unauthorized", &path));
+            };
             let fields = ingress::typed_fields(&raw, &[("token", ingress::Field::Text)])
                 .map_err(|_| Self::failure(400, "token is required", &path))?;
             let token = fields.get("token").and_then(Value::as_str).unwrap_or("");
             if token.is_empty() {
                 return Err(Self::failure(400, "token is required", &path));
             }
-            return Ok((internal.unwrap(), token.into()));
+            return Ok((internal, token.into()));
         }
         issuance::form(query.as_bytes())
             .map_err(|_| Self::failure(400, "invalid request body", &path))?;
@@ -118,12 +125,10 @@ impl AuthServer {
                     "Revocation outcome unavailable. Look up the operation before retrying.",
                     &path,
                 );
-                r.headers_mut().insert(
+                set_header(
+                    r.headers_mut(),
                     "x-operation-id",
-                    uuid::Uuid::from_bytes(operation.0)
-                        .to_string()
-                        .parse()
-                        .unwrap(),
+                    &(uuid::Uuid::from_bytes(operation.0).to_string()),
                 );
                 r
             }
@@ -179,13 +184,12 @@ impl AuthServer {
         match proof.pending(&self.auth_db).await {
             Ok(raw) => {
                 let len = raw.len();
-                let mut r = Response::builder()
-                    .header("content-type", "application/json")
-                    .body(body(raw))
-                    .unwrap();
+                let mut r = finish_response(
+                    Response::builder().header("content-type", "application/json"),
+                    body(raw),
+                );
                 if req.method() == Method::HEAD {
-                    r.headers_mut()
-                        .insert("content-length", len.to_string().parse().unwrap());
+                    set_header(r.headers_mut(), "content-length", &(len.to_string()));
                     *r.body_mut() = body("");
                 }
                 r
@@ -203,17 +207,8 @@ impl AuthServer {
             if meta.csrf_verified {
                 return None;
             }
-            return (!setjoin_authz::csrf::allows(req.headers(), meta.proto)).then(|| {
-                Response::builder()
-                    .status(403)
-                    .header("content-type", "application/problem+json")
-                    .body(body(problem::middleware(
-                        403,
-                        "csrf_failed",
-                        "CSRF validation failed",
-                    )))
-                    .unwrap()
-            });
+            return (!setjoin_authz::csrf::allows(req.headers(), meta.proto))
+                .then(crate::csrf_forbidden);
         }
         let mut headers = req.headers().clone();
         if let Some(host) = req.headers().get("x-forwarded-host") {
@@ -225,17 +220,7 @@ impl AuthServer {
             .and_then(|v| v.to_str().ok())
             .filter(|v| v.eq_ignore_ascii_case("https"))
             .map_or("http", |_| "https");
-        (!setjoin_authz::csrf::allows(&headers, scheme)).then(|| {
-            Response::builder()
-                .status(403)
-                .header("content-type", "application/problem+json")
-                .body(body(problem::middleware(
-                    403,
-                    "csrf_failed",
-                    "CSRF validation failed",
-                )))
-                .unwrap()
-        })
+        (!setjoin_authz::csrf::allows(&headers, scheme)).then(crate::csrf_forbidden)
     }
     pub(super) async fn accept(&self, req: Request<Body>) -> Response<Body> {
         let path = req.uri().path().to_owned();
@@ -268,7 +253,7 @@ impl AuthServer {
         }
         match proof.accept(&self.auth_db, tou, version, &ip).await {
             setjoin_pg::CommandOutcome::Committed(()) => {
-                Response::builder().status(204).body(body("")).unwrap()
+                finish_response(Response::builder().status(204), body(""))
             }
             setjoin_pg::CommandOutcome::Unknown { operation } => {
                 let mut r = Self::failure(
@@ -276,12 +261,10 @@ impl AuthServer {
                     "Acceptance outcome unavailable. Look up the operation before retrying.",
                     &path,
                 );
-                r.headers_mut().insert(
+                set_header(
+                    r.headers_mut(),
                     "x-operation-id",
-                    uuid::Uuid::from_bytes(operation.0)
-                        .to_string()
-                        .parse()
-                        .unwrap(),
+                    &(uuid::Uuid::from_bytes(operation.0).to_string()),
                 );
                 r
             }
@@ -296,7 +279,11 @@ impl AuthServer {
 }
 impl AuthServer {
     fn internal(&self, headers: &hyper::HeaderMap) -> Result<ClientProof, Response<Body>> {
-        let key = self.internal_key.read().unwrap().clone();
+        let key = self
+            .internal_key
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         if key.is_empty() {
             return Err(Self::failure(500, "internal API key not configured", ""));
         }
@@ -344,12 +331,10 @@ impl AuthServer {
             ),
             setjoin_pg::CommandOutcome::Unknown { operation } => {
                 let mut r=Self::failure(503,"Session revocation outcome unavailable. Look up the operation before retrying.",&path);
-                r.headers_mut().insert(
+                set_header(
+                    r.headers_mut(),
                     "x-operation-id",
-                    uuid::Uuid::from_bytes(operation.0)
-                        .to_string()
-                        .parse()
-                        .unwrap(),
+                    &(uuid::Uuid::from_bytes(operation.0).to_string()),
                 );
                 r
             }
@@ -435,11 +420,12 @@ impl AuthServer {
             Ok(())=>(200,"{\"rearmed\":[\"internal_api_key\"],\"restart_required\":[\"threat_settings\",\"jwt_secret_derived_material\",\"sso_and_authn_boot_options\"]}".into()),
             Err(error)=>(500,format!("{{\"error\":\"config reload failed: {error}\"}}")),
         };
-        Response::builder()
-            .status(status)
-            .header("content-type", "application/json")
-            .body(body(raw))
-            .unwrap()
+        finish_response(
+            Response::builder()
+                .status(status)
+                .header("content-type", "application/json"),
+            body(raw),
+        )
     }
 }
 
@@ -472,7 +458,7 @@ impl AuthServer {
         };
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
+            .unwrap_or_default()
             .as_secs() as i64;
         let token = match self.sign(&target.claims(&proof, &self.config.issuer, now, &jti)) {
             Ok(t) => t,
@@ -500,25 +486,24 @@ impl AuthServer {
                         .get("x-forwarded-proto")
                         .is_some_and(|v| v == "https"))
         };
-        let mut response = Response::builder()
-            .header("content-type", "application/json")
-            .body(body(format!(
+        let mut response = finish_response(
+            Response::builder().header("content-type", "application/json"),
+            body(format!(
                 "{}\n",
                 issuance::object(&[
                     ("expires_in", json!(900)),
                     ("impersonating", json!(true)),
                     ("target_email", json!(target.email()))
                 ])
-            )))
-            .unwrap();
-        response.headers_mut().insert(
+            )),
+        );
+        set_header(
+            response.headers_mut(),
             "set-cookie",
-            format!(
+            &format!(
                 "access_token={token}; Path=/; Max-Age=900; HttpOnly;{} SameSite=Strict",
                 if secure { " Secure;" } else { "" }
-            )
-            .parse()
-            .unwrap(),
+            ),
         );
         response
     }
@@ -527,9 +512,10 @@ impl AuthServer {
 impl AuthServer {
     fn unauthorized_bearer() -> Response<Body> {
         let mut r = Self::failure(401, "Unauthorized", "");
-        r.headers_mut().insert(
+        set_header(
+            r.headers_mut(),
             "www-authenticate",
-            "Bearer realm=\"authserver\"".parse().unwrap(),
+            &("Bearer realm=\"authserver\""),
         );
         r
     }
@@ -542,9 +528,10 @@ impl AuthServer {
             .and_then(|s| s.strip_prefix("Bearer "));
         let Some(token) = token else {
             let mut r = Self::failure(401, "Unauthorized", "");
-            r.headers_mut().insert(
+            set_header(
+                r.headers_mut(),
                 "www-authenticate",
-                "Bearer realm=\"authserver\"".parse().unwrap(),
+                &("Bearer realm=\"authserver\""),
             );
             return r;
         };
@@ -657,11 +644,12 @@ impl AuthServer {
         {
             setjoin_pg::CommandOutcome::Committed((id, created)) => {
                 let timestamp = setjoin_identity::issuance::now_rfc3339();
-                Response::builder()
-                    .status(201)
-                    .header("cache-control", "no-store")
-                    .header("content-type", "application/json")
-                    .body(body(format!(
+                finish_response(
+                    Response::builder()
+                        .status(201)
+                        .header("cache-control", "no-store")
+                        .header("content-type", "application/json"),
+                    body(format!(
                         "{}\n",
                         issuance::object(&[
                             ("device_id", json!(id)),
@@ -671,17 +659,15 @@ impl AuthServer {
                             ),
                             ("registered_at", json!(timestamp))
                         ])
-                    )))
-                    .unwrap()
+                    )),
+                )
             }
             setjoin_pg::CommandOutcome::Unknown { operation } => {
                 let mut r=Self::failure(503,"Device registration outcome unavailable. Look up the operation before retrying.",&path);
-                r.headers_mut().insert(
+                set_header(
+                    r.headers_mut(),
                     "x-operation-id",
-                    uuid::Uuid::from_bytes(operation.0)
-                        .to_string()
-                        .parse()
-                        .unwrap(),
+                    &(uuid::Uuid::from_bytes(operation.0).to_string()),
                 );
                 r
             }
@@ -701,12 +687,13 @@ impl AuthServer {
                 } else {
                     (400, "invalid request body\n")
                 };
-                return Response::builder()
-                    .status(status)
-                    .header("content-type", "text/plain; charset=utf-8")
-                    .header("x-content-type-options", "nosniff")
-                    .body(super::body(detail))
-                    .unwrap();
+                return finish_response(
+                    Response::builder()
+                        .status(status)
+                        .header("content-type", "text/plain; charset=utf-8")
+                        .header("x-content-type-options", "nosniff"),
+                    super::body(detail),
+                );
             }
         };
         let req = Request::from_parts(parts, super::body(raw.clone()));
@@ -797,18 +784,15 @@ impl AuthServer {
             .register_webpush(&self.auth_db, subscription, get("device_name"))
             .await
         {
-            setjoin_pg::CommandOutcome::Committed(()) => Response::builder()
-                .status(204)
-                .body(super::body(""))
-                .unwrap(),
+            setjoin_pg::CommandOutcome::Committed(()) => {
+                finish_response(Response::builder().status(204), super::body(""))
+            }
             setjoin_pg::CommandOutcome::Unknown { operation } => {
                 let mut r=Self::failure(503,"Device registration outcome unavailable. Look up the operation before retrying.",&path);
-                r.headers_mut().insert(
+                set_header(
+                    r.headers_mut(),
                     "x-operation-id",
-                    uuid::Uuid::from_bytes(operation.0)
-                        .to_string()
-                        .parse()
-                        .unwrap(),
+                    &(uuid::Uuid::from_bytes(operation.0).to_string()),
                 );
                 r
             }

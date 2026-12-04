@@ -1,0 +1,63 @@
+{
+  "schemaVersion": 1,
+  "scope": [
+    "server/crates/",
+    "server/bins/"
+  ],
+  "extensions": [
+    ".rs"
+  ],
+  "exclude": [
+    {
+      "pattern": "server/crates/edge-contract/src/generated.rs",
+      "reason": "Machine-generated EdgeContract serde DTOs emitted by contracts/edge/scripts/gen-rust-dtos.mjs from contracts/edge/openapi/edge.v1.yaml"
+    },
+    {
+      "pattern": "server/bins/setjoind/src/shim_exec.rs",
+      "reason": "Release N compatibility execveat/process-replacement shim invoked only as standalone binaries and verified by bins/setjoind/tests/shims.rs"
+    },
+    {
+      "pattern": "server/bins/setjoind/src/bin/setjoin-*-shim.rs",
+      "reason": "Thin process-exec entrypoints delegating directly to shim_exec::run_shim for Release N compatibility"
+    },
+    {
+      "pattern": "server/**/tests/**",
+      "reason": "Integration test targets and shared test harnesses"
+    },
+    {
+      "pattern": "server/**/benches/**",
+      "reason": "Benchmark targets"
+    },
+    {
+      "pattern": "server/**/examples/**",
+      "reason": "Example binaries"
+    },
+    {
+      "pattern": "server/**/src/tests.rs",
+      "reason": "Unit-test-only module compiled exclusively under #[cfg(test)]"
+    },
+    {
+      "pattern": "server/**/src/**/*_tests.rs",
+      "reason": "Unit-test-only module compiled exclusively under #[cfg(test)]"
+    },
+    {
+      "pattern": "server/**/src/**/*_test.rs",
+      "reason": "Unit-test-only module compiled exclusively under #[cfg(test)]"
+    },
+    {
+      "pattern": "server/**/src/tests/**",
+      "reason": "Unit-test-only module directory compiled exclusively under #[cfg(test)]"
+    },
+    {
+      "pattern": "server/**/src/mutants.rs",
+      "reason": "Test-only oracle-mutants fault-injection switches (inlined false in normal builds)"
+    }
+  ],
+  "critical": [
+    "server/crates/authz/**",
+    "server/crates/pg/**",
+    "server/crates/threat/**",
+    "server/crates/domains/identity/**",
+    "server/bins/auth/**"
+  ]
+}

@@ -355,16 +355,18 @@ impl<K: KeySource + 'static> Intercept for WebSocketRoute<K> {
                 let mut response = plain(
                     &request,
                     &context,
-                    StatusCode::from_u16(status).unwrap(),
+                    StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_REQUEST),
                     body,
                 );
-                response
-                    .headers_mut()
-                    .insert("sec-websocket-version", "13".parse().unwrap());
+                response.headers_mut().insert(
+                    "sec-websocket-version",
+                    hyper::header::HeaderValue::from_static("13"),
+                );
                 if status == 426 {
-                    response
-                        .headers_mut()
-                        .insert("upgrade", "websocket".parse().unwrap());
+                    response.headers_mut().insert(
+                        "upgrade",
+                        hyper::header::HeaderValue::from_static("websocket"),
+                    );
                 }
                 return response;
             }
@@ -415,9 +417,10 @@ impl<K: KeySource + 'static> Intercept for WebSocketRoute<K> {
                 .body(())
                 .expect("request head");
             *handshake.headers_mut() = request.headers().clone();
-            handshake
-                .headers_mut()
-                .insert("sec-websocket-version", "13".parse().unwrap());
+            handshake.headers_mut().insert(
+                "sec-websocket-version",
+                hyper::header::HeaderValue::from_static("13"),
+            );
             let Ok(response) = tungstenite::handshake::server::create_response(&handshake) else {
                 return plain(&request, &context, StatusCode::BAD_REQUEST, "Bad Request\n");
             };
@@ -989,9 +992,10 @@ pub(super) fn plain(
     let id = super::reply::request_id(request.headers().get("x-request-id"), nonce);
     let mut response = super::reply::response(body.into(), context.identity.proto, id);
     *response.status_mut() = status;
-    response
-        .headers_mut()
-        .insert("content-type", "text/plain; charset=utf-8".parse().unwrap());
+    response.headers_mut().insert(
+        "content-type",
+        hyper::header::HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
     response
 }
 
@@ -1060,10 +1064,12 @@ pub(super) fn problem_response(
         .instance(instance)
         .body();
     let mut response = super::reply::response(body, context.identity.proto, id);
-    *response.status_mut() = hyper::StatusCode::from_u16(status).expect("fixed status");
-    response
-        .headers_mut()
-        .insert("content-type", "application/problem+json".parse().unwrap());
+    *response.status_mut() =
+        hyper::StatusCode::from_u16(status).unwrap_or(hyper::StatusCode::INTERNAL_SERVER_ERROR);
+    response.headers_mut().insert(
+        "content-type",
+        hyper::header::HeaderValue::from_static("application/problem+json"),
+    );
     response
 }
 

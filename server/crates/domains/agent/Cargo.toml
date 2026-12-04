@@ -26,3 +26,6 @@ url = "=2.5.9"
 [dev-dependencies]
 setjoin-tls = { path = "../../tls", default-features = false }
 tokio = { version = "=1.54.1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+
+[lints]
+workspace = true

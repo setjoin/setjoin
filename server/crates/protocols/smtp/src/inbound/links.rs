@@ -69,7 +69,7 @@ impl Rewrite<'_> {
         }
         let quote = |value: &str| {
             serde_json::to_string(value)
-                .expect("JSON string")
+                .unwrap_or_else(|_| "\"\"".to_owned())
                 .replace('<', "\\u003c")
                 .replace('>', "\\u003e")
                 .replace('&', "\\u0026")
@@ -380,10 +380,8 @@ impl Rewrite<'_> {
                 .encode(output)
                 .as_bytes()
                 .chunks(76)
-                .map(|c| std::str::from_utf8(c).unwrap())
                 .collect::<Vec<_>>()
-                .join("\r\n")
-                .into_bytes(),
+                .join(&b"\r\n"[..]),
             "quoted-printable" => quoted_printable::encode(output),
             _ => output,
         };
@@ -432,7 +430,7 @@ impl Rewrite<'_> {
         }
         match self.leaf(headers, body, &ct)? {
             (Some(body), n) => {
-                let (end, sep) = rebuild_end(raw).unwrap();
+                let (end, sep) = rebuild_end(raw).ok_or("invalid header separator")?;
                 let mut out = raw[..end + sep].to_vec();
                 out.extend(body);
                 Ok((out, n))

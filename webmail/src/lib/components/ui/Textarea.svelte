@@ -67,7 +67,7 @@
 	.sj-field {
 		display: flex;
 		flex-direction: column;
-		gap: 5px; /* canonical field-stack gap (deliberately off the 4px grid); matches Input */
+		gap: var(--field-stack-gap);
 		font-family: var(--font-sans);
 	}
 	.sj-field__label {
@@ -84,7 +84,7 @@
 		color: var(--danger-fg);
 	}
 	.textarea {
-		min-height: 64px;
+		min-height: var(--space-16);
 		padding: var(--space-2) var(--space-3);
 		font-family: var(--font-sans);
 		font-size: var(--text-sm);

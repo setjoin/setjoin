@@ -373,14 +373,17 @@ impl SecurityEventDelivery {
         let due = self
             .last_retention
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .is_none_or(|at| at.elapsed() >= self.retention_interval);
         if !due {
             return false;
         }
         match conn.query(PRUNE, &[]).await {
             Ok(rows) => {
-                *self.last_retention.lock().unwrap() = Some(Instant::now());
+                *self
+                    .last_retention
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Instant::now());
                 let pruned: i64 = rows.first().map_or(0, |r| r.get(0));
                 if pruned > 0 {
                     eprintln!("secevents: retention pruned delivered outbox rows rows={pruned}");

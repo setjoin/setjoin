@@ -78,7 +78,11 @@ fn response(status: u16, raw: String, problem: bool) -> Response<Body> {
         .header("cache-control", "no-store")
         .header("x-content-type-options", "nosniff")
         .body(full(raw))
-        .unwrap()
+        .unwrap_or_else(|_| {
+            let mut fallback = Response::new(full("internal server error\n".into()));
+            *fallback.status_mut() = hyper::StatusCode::INTERNAL_SERVER_ERROR;
+            fallback
+        })
 }
 fn denied() -> Response<Body> {
     let mut r = response(
@@ -88,7 +92,7 @@ fn denied() -> Response<Body> {
     );
     r.headers_mut().insert(
         "www-authenticate",
-        "Negotiate, Bearer realm=\"mailserver\"".parse().unwrap(),
+        hyper::header::HeaderValue::from_static("Negotiate, Bearer realm=\"mailserver\""),
     );
     r
 }
@@ -175,8 +179,7 @@ impl<K: KeySource + 'static> Intercept for NativeTokenRoute<K> {
             if let Some(signer) = signer {
                 let now = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_secs() as i64;
+                    .map_or(0, |d| d.as_secs() as i64);
                 return match signer.issue(&source, now) {
                     Ok(raw) => response(200, raw, false),
                     Err(setjoin_identity::drive_token::Refused::DeviceBound) => response(

@@ -8,7 +8,7 @@ set -euo pipefail
 RESULTS_ROOT="${ARCH_R4_RESULTS_ROOT:-$ROOT/test-results/architecture-r4}"
 REGISTRY="$ROOT/docs/verification/architecture-r4-cases.json"
 LANES=(ldap config native webdav jmap toggle asr units gomods tasks sw cron features)
-NODE_BIN="${ARCH_R4_NODE_BIN:-$(command -v node)}"
+NODE_BIN="${ARCH_R4_NODE_BIN:-$(command -v node || true)}"
 VERBOSE=0
 
 usage() {
@@ -86,11 +86,10 @@ NODE
 
 lane_tools() {
   case "$1" in
-    native) echo "node cargo" ;;
     tasks|sw) echo "node npm" ;;
-    units|gomods) echo "node go bash" ;;
-    asr) echo "node go pkg-config" ;;
-    *) echo "node go" ;;
+    units|gomods) echo "node bash" ;;
+    asr) echo "node cargo pkg-config" ;;
+    *) echo "node cargo" ;;
   esac
 }
 
@@ -121,13 +120,11 @@ run_lane_command() {
   local lane="$1"
   case "$lane" in
     ldap)
-      (cd "$ROOT/mailserver" && go test -race ./internal/ldap -count=1)
-      bash "$ROOT/scripts/check-ldap-bound-state.sh"
+      (cd "$ROOT/server" && cargo test --locked -p setjoin-ldap)
       ;;
     config)
-      (cd "$ROOT/shared" && go test -race ./config -count=1)
-      (cd "$ROOT/authserver" && go test -race ./internal/config -count=1)
-      (cd "$ROOT/mailserver" && go test -race ./internal/config -count=1)
+      (cd "$ROOT/server" && cargo test --locked -p setjoin-gateway --test suite_static_misc -- gateway_config_runtime)
+      (cd "$ROOT/server" && cargo test --locked -p setjoin-auth -p setjoin-platform)
       ;;
     native)
       cargo test --manifest-path "$ROOT/clients/Cargo.toml" -p capability-session
@@ -135,26 +132,22 @@ run_lane_command() {
       cargo check --manifest-path "$ROOT/clients/Cargo.toml" -p ohos-native --lib
       cargo test --manifest-path "$ROOT/clients/desktop/src-tauri/Cargo.toml" --lib
       ;;
-    webdav) (cd "$ROOT/mailserver" && go test -race ./internal/webdav ./internal/caldav ./internal/carddav -count=1) ;;
-    jmap) (cd "$ROOT/mailserver" && go test -race ./internal/jmap ./internal/ws -count=1) ;;
+    webdav) (cd "$ROOT/server" && cargo test --locked -p setjoin-calendar) ;;
+    jmap) (cd "$ROOT/server" && cargo test --locked -p setjoin-jmap) ;;
     toggle)
-      (cd "$ROOT/shared" && go test -race ./toggle -count=1)
-      (cd "$ROOT/authserver" && go test ./cmd/authserverd -count=1)
-      (cd "$ROOT/mailserver" && go test ./cmd/mailserverd -count=1)
+      (cd "$ROOT/server" && cargo test --locked -p setjoin-platform -p setjoin-auth -p setjoin-gateway --lib)
       ;;
-    asr) (cd "$ROOT/asrbot" && GOWORK=off go test -race -tags nolibopusfile ./internal/bot -count=1) ;;
-    units) bash "$ROOT/scripts/check-deploy-unit-catalog.sh" --self-test ;;
-    gomods) bash "$ROOT/scripts/check-go-module-catalog.sh" && bash "$ROOT/scripts/check-go-module-catalog.sh" --self-test ;;
+    asr) (cd "$ROOT/server" && cargo test --locked -p setjoin-asrbot) ;;
+    units) "${ARCH_R4_GUARD_RUNNER:-bash}" "$ROOT/scripts/guards/check-unified-deployment-contracts.sh" ;;
+    gomods) "${ARCH_R4_GUARD_RUNNER:-bash}" "$ROOT/scripts/guards/check-server-rust.sh" --self-test ;;
     tasks)
       (cd "$ROOT/webmail" && npm exec vitest run src/lib/tasks/actionCoordinator.test.ts src/lib/components/TasksApp.behavior.test.ts src/lib/components/ui/Toast.test.ts)
       (cd "$ROOT/webmail" && npm run check)
       ;;
     sw) (cd "$ROOT/webmail" && npm exec vitest run src/lib/push/notificationCommand.test.ts src/service-worker.test.ts) ;;
-    cron) (cd "$ROOT/mailserver" && go test -race ./internal/cron -count=20) ;;
+    cron) (cd "$ROOT/server" && cargo test --locked -p setjoin-workqueue) ;;
     features)
-      (cd "$ROOT/shared" && go test -race ./toggle -count=1)
-      (cd "$ROOT/mailserver" && go test ./internal/admin -run 'Feature' -count=1)
-      (cd "$ROOT/mailctl" && go test ./... -run 'Feature' -count=1)
+      (cd "$ROOT/server" && cargo test --locked -p setjoin-platform -p setjoin-mailctl)
       (cd "$ROOT/webmail" && npm exec vitest run src/lib/admin/featureHelpers.test.ts)
       ;;
     *) return 2 ;;
@@ -231,23 +224,34 @@ run_lane() {
 self_test() {
   local lane="$1" tmp fake_tool result latest run_id manifest
   tmp="$(mktemp -d)"
-  case "$lane" in
-    native) fake_tool=cargo ;;
-    tasks|sw) fake_tool=npm ;;
-    gomods) fake_tool=node ;;
-    *) fake_tool=go ;;
-  esac
-  cat >"$tmp/$fake_tool" <<EOF
+  if [[ "$lane" == units || "$lane" == gomods ]]; then
+    cat >"$tmp/planted-guard" <<EOF
+#!/usr/bin/env bash
+echo R4_PLANTED_${lane^^} >&2
+exit 97
+EOF
+    chmod +x "$tmp/planted-guard"
+    set +e
+    ARCH_R4_GUARD_RUNNER="$tmp/planted-guard" ARCH_R4_NODE_BIN="$NODE_BIN" ARCH_R4_RESULTS_ROOT="$tmp/results" bash "$ROOT/scripts/ci/verify-architecture-r4.sh" "$lane" >/dev/null 2>&1
+    result=$?
+    set -e
+  else
+    case "$lane" in
+      tasks|sw) fake_tool=npm ;;
+      *) fake_tool=cargo ;;
+    esac
+    cat >"$tmp/$fake_tool" <<EOF
 #!/usr/bin/env bash
 case "\${1:-}" in version|--version) echo planted-$fake_tool; exit 0;; esac
 echo R4_PLANTED_${lane^^} >&2
 exit 97
 EOF
-  chmod +x "$tmp/$fake_tool"
-  set +e
-  PATH="$tmp:$PATH" ARCH_R4_NODE_BIN="$NODE_BIN" ARCH_R4_RESULTS_ROOT="$tmp/results" bash "$ROOT/scripts/ci/verify-architecture-r4.sh" "$lane" >/dev/null 2>&1
-  result=$?
-  set -e
+    chmod +x "$tmp/$fake_tool"
+    set +e
+    PATH="$tmp:$PATH" ARCH_R4_NODE_BIN="$NODE_BIN" ARCH_R4_RESULTS_ROOT="$tmp/results" bash "$ROOT/scripts/ci/verify-architecture-r4.sh" "$lane" >/dev/null 2>&1
+    result=$?
+    set -e
+  fi
   [[ "$result" -ne 0 ]] || { echo "E_ARCH_R4_${lane^^}_SELFTEST planted failure passed" >&2; return 1; }
   latest="$tmp/results/latest.json"
   [[ -f "$latest" ]] || { echo "E_ARCH_R4_${lane^^}_SELFTEST no manifest" >&2; return 1; }
@@ -376,6 +380,15 @@ case "$command" in
     bash "$ROOT/scripts/test.sh"
     ;;
   evidence) evidence "$@" ;;
+  --self-test)
+    parse_verbose_only "$@" || {
+      diagnostic E_ARCH_R4_CLI_USAGE "self-test arguments are invalid" "expected only --verbose" "scripts/ci/verify-architecture-r4.sh" "none" "remove unsupported arguments" "bash scripts/ci/verify-architecture-r4.sh --self-test"
+      exit 2
+    }
+    for lane in "${LANES[@]}"; do
+      self_test "$lane"
+    done
+    ;;
   *)
     contains_lane "$command" || {
       diagnostic E_ARCH_R4_CLI_UNKNOWN "unknown Architecture R4 lane or command" "command=$command" "scripts/ci/verify-architecture-r4.sh" "none" "choose one of the 13 names printed by list" "bash scripts/ci/verify-architecture-r4.sh list"

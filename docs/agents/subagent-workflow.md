@@ -14,38 +14,51 @@ Canonical operating contract for orchestrating, delegating, planning, reviewing,
 - **Execution & cleanup:** execution hosts, mandatory CI, evidence reuse, dirty-worktree preservation, DOX closeout, and root-owned resource cleanup follow [TASK_EXECUTION_AND_CLEANUP.md](../guides/TASK_EXECUTION_AND_CLEANUP.md). Record task-specific temporary paths, processes, containers, images, and volumes before launch; clean only owned resources and retain evidence/caches with a recorded reason.
 - **External project isolation:** external project addresses, accounts, credentials, deployment details, and release-state facts do not authorize Setjoin access.
 
+## Preconditions by touched path
+
+Apply every matching precondition before coding and before reporting ready:
+
+- **When touching `auth/tokens`, `tenant isolation/ACL`, `crypto/keys/signing`, `user-data delete/move`, `migrations`, `data egress`, `production`, or concurrency/protocol design:** write a short `PLAN.md` (threats, invariant, failure cases—full quota, old/large data, mid-run restart, concurrency—abusable inputs, upgrade path, and required tests; keep `PLAN.md` out of commits) and pass a **fresh read-only plan review** before coding. Reviewer cases become required tests.
+- **When touching `server/`:** run Rust toolchain, clippy, family-isolation, and unwrap-ratchet checks (`bash scripts/guards/check-server-rust.sh`, `bash scripts/guards/check-rust-unwrap-ratchet.sh`); format only added/touched Rust files via `bash scripts/ci/fmt-added.sh` (never run workspace-wide `cargo fmt`).
+- **When touching `sql/`:** run reducer, caller, schema, and xinchuang guards (`bash scripts/guards/check-audit-coverage.sh`, `bash scripts/guards/check-app-notify.sh`, `bash scripts/guards/check-reducer-error-codes.sh`, `bash scripts/guards/check-account-scope.sh`, `bash scripts/guards/check-xinchuang-matrix.sh`).
+- **When touching `contracts/edge/` or `server/crates/edge-contract/`:** run `bash scripts/guards/check-edge-contract-drift.sh`, `bash scripts/guards/check-edge-contract-ratchet.sh`, and `bash scripts/guards/check-openapi-proc-macro-ban.sh`.
+- **When touching `**/AGENTS.md` or `docs/agents/*.md`:** run `bash scripts/guards/check-agent-context-budget.sh`, `bash scripts/guards/check-agent-docs.sh`, and `bash scripts/guards/check-dox-deleted-crates.sh`.
+- **When touching oracle/catalog files:** run `python3 scripts/guards/check-gofree-oracle-adequacy.py --preflight-only`.
+
 ## Risk areas & stop rule
 
-- **Risk-area plan review:** changes touching **auth/tokens, tenant isolation/ACL, crypto/keys/signing, user-data delete/move, migrations, data egress, production**, or concurrency/protocol design must write a short `PLAN.md` (threats, invariant, failure cases—full quota, old/large data, mid-run restart, concurrency—abusable inputs, upgrade path, and required tests; keep `PLAN.md` out of commits) and pass a **fresh read-only plan review** before coding. Reviewer cases become required tests.
 - **Record & `HOLD` rule:** repo files are the system of record for durable decisions and evidence, not chat transcripts. Missing, malformed, or truncated required checks or reviews remain `HOLD` and are never converted into a pass.
 - **Stop rule:** after at most **two correction cycles per stage**, reassess remaining findings: continue safe authorized corrections or isolate the next bounded unit; escalate material user decisions or unavailable irreplaceable evidence as a named `HOLD`. Never repeat an unchanged review to seek a better score.
 - **Investigation & stalls:** investigate unknown causes read-only first. Cap stalled runs (~30 min) by writing `PROGRESS.md` and escalating.
 
-## Pre-report checklist
-
-- Treat "bounded" or "unlikely" caveats as findings: fix them or file a follow-up.
-- Check callers before any "delete X" ticket; verify export/copy/squash file lists match `git ls-tree -r` of the source commit.
-- Check diffs for: cleanup leaks, stale docs, pinned counts, weakened assertions, Go-only checks skipped by native routes, transaction error paths, wrong-scope code, and merge-resolution loss.
-
 ## Builds, guards & tests
 
 - **CI-first:** run builds and tests on GitHub-hosted runners (`pr-precheck.yml` `aggregate` on PRs; `server-rust lane` on merge queue; manual `gh workflow run quick-check.yml -R setjoin/setjoin --ref <branch>` without a PR).
-- **Local Rust:** compile and run targeted tests locally when a Linux/WSL2 toolchain + PG17 is provisioned (prefer `-p <crate>` / `--lib`; see [TASK_EXECUTION_AND_CLEANUP.md](../guides/TASK_EXECUTION_AND_CLEANUP.md#windows--wsl2-hosts)); otherwise fall back to `rustfmt` + CI precheck. Format only added/touched files (`bash scripts/ci/fmt-added.sh`); never run workspace-wide `cargo fmt`.
-- **Standalone guards:** PR pre-check omits merge-queue `guards`, so run relevant no-cargo/no-DB guards before opening a PR:
-  - Reducers/callers: `bash scripts/guards/check-audit-coverage.sh`, `bash scripts/guards/check-app-notify.sh`, `bash scripts/guards/check-reducer-error-codes.sh`
-  - New SQL functions: `bash scripts/guards/check-xinchuang-matrix.sh`
-  - Oracle/catalog changes: `python3 scripts/guards/check-gofree-oracle-adequacy.py --preflight-only`
-  - AGENTS/DOX edits: `bash scripts/guards/check-agent-context-budget.sh`, `bash scripts/guards/check-agent-docs.sh`, `bash scripts/guards/check-dox-deleted-crates.sh`
+- **Local Rust:** compile and run targeted tests locally when a Linux/WSL2 toolchain + PG17 is provisioned (prefer `-p <crate>` / `--lib`; see [TASK_EXECUTION_AND_CLEANUP.md](../guides/TASK_EXECUTION_AND_CLEANUP.md#windows--wsl2-hosts)); otherwise fall back to `rustfmt` + CI precheck.
+- **Standalone guards:** PR pre-check omits merge-queue `guards`, so run `bash scripts/run-guards.sh --no-db` and the path-matched guards above before opening a PR.
 - Search open issues and branches before fixing a failing test.
 - **Flake rule:** rerun a failing test alone (passes = flake, file + re-gate once; fails twice = real failure).
 
-## Review gate
+## Pre-report checklist & review gate
 
-- Run a fresh read-only review per PR (never the authoring session) with explicit diff range, files/callers, and pre-run greps. Small PRs queuing together may share one call (one verdict per PR).
-- Skip LLM review for pure docs-only changes, deleting unreferenced files (after grepping callers), and Dependabot version bumps (CI is gate); keep review for CI, guards, `deny.toml`, and code.
-- Verify findings in code and label each `INTRODUCED` or `PRE-EXISTING`, plus `IN-SCOPE` or `OUT-OF-SCOPE`. Only `INTRODUCED` or `IN-SCOPE` defects block; file follow-ups for non-blocking findings.
-- Bundle all open blocking findings into one fix round; fix rounds get a delta review of fix commits only. Max 3 rounds normal (4th triggers re-plan); 1 full + 1 delta for risk areas (escalate unresolved disputes to owner).
-- Apply `docs/standards/AI_ASSISTED_TESTING.md` to test diffs; gate the integration tip after several merges.
+Separate mechanically verified checks from semantic reviewer judgment:
+
+- **Execution-verifiable predicates** (must be proven by commands/CI, never assumed):
+  - Pinned counts, affected guards (`scripts/run-guards.sh --no-db` / path guards), and targeted tests (`cargo test`, `pgTAP`, `vitest`) ran and passed with zero skips.
+  - Zero cleanup leaks verified (no temp files, stray background processes, or untracked artifacts left behind).
+  - Zero weakened assertions or unratcheted unwrap/expect/panic regressions (`check-rust-unwrap-ratchet.sh`).
+  - Export/copy/squash file lists match `git ls-tree -r` of the source commit.
+- **Semantic diff predicates** (require fresh human/LLM reviewer judgment; not proven by guards alone):
+  - Transaction error paths and rollback behavior remain fail-closed with no partial success.
+  - Scope/ownership logic uses authenticated authority (`R1`–`R4`) with zero wrong-scope reads or writes.
+  - Caller audit completed via `git grep` before any deletion or rename; no merge-resolution loss.
+  - Prose and DOX contracts reflect actual runtime behavior; any `"bounded"` or `"unlikely"` caveats are treated as defects (fixed or filed).
+- **Review protocol:**
+  - Run a fresh read-only review per PR (never the authoring session) with explicit diff range, files/callers, and pre-run greps. Small PRs queuing together may share one call (one verdict per PR).
+  - Skip LLM review for pure docs-only changes, deleting unreferenced files (after grepping callers), and Dependabot version bumps (CI is gate); keep review for CI, guards, `deny.toml`, and code.
+  - Verify findings in code and label each `INTRODUCED` or `PRE-EXISTING`, plus `IN-SCOPE` or `OUT-OF-SCOPE`. Only `INTRODUCED` or `IN-SCOPE` defects block; file follow-ups for non-blocking findings.
+  - Bundle all open blocking findings into one fix round; fix rounds get a delta review of fix commits only. Max 3 rounds normal (4th triggers re-plan); 1 full + 1 delta for risk areas (escalate unresolved disputes to owner).
+  - Apply [AI_ASSISTED_TESTING.md](../standards/AI_ASSISTED_TESTING.md) to test diffs; gate the integration tip after several merges.
 
 ## Merge queue & GitHub API
 
@@ -58,3 +71,4 @@ Canonical operating contract for orchestrating, delegating, planning, reviewing,
 - **Local skills:** skills live per developer machine in each harness's plugin/skill directory; this repo ships no agent skills, hooks, or harness config. Keep skill entrypoints short and conditional—do not preload full planning workflows for routine edits or doc moves.
 - **Project design authority:** pick the smallest suitable design workflow with no overlapping audits. Project authority overrides skill defaults: keep Svelte 5, existing components, semantic design tokens, approved fonts/icons, localization, accessibility, and CSP—never add React/Next.js, Tailwind, animation libraries, remote fonts, or placeholder assets because a skill suggests them. Dense dashboards, tables, multi-step workflows, native mobile, and real-time collaboration keep their existing UI owners and approved plans. `audit`/`critique` requests are read-only unless corrections are requested.
 - **DOX & context-budget maintenance:** budgets are root ≤10,000 bytes, child ≤16,000, ancestor chain ≤32,000 (`bash scripts/guards/check-agent-context-budget.sh`; `bash scripts/guards/check-agent-docs.sh` adds link/anchor checks). When a hot rail grows, keep the invariant, owner, and link in the rail and move detail/history to the owning guide, plan, or archive—never delete a durable decision just to shorten a file. The dynamic guard covers new/untracked first-party rails, excludes generated/dependency dirs and directory symlinks, and requires instruction-file symlinks to resolve within the repo; never exploit exclusions to hide oversized rules. Preserve anchors with same-heading redirects, keep mechanical preservation separate from reviewed procedural corrections in receipts, and resolve historical domain contradictions via the current standard/ADR rather than invented policy.
+- **Cold prompt-heuristic tracking:** unguarded workflow rules and graduated/retired guard history live forward-only in the cold [Harness ledger](harness-ledger.md) (excluded from hot `AGENTS.md` context budgets).

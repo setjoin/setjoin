@@ -5,9 +5,9 @@
 //! auth + #355b Kerberos/Negotiate forwarding).
 //! Member bearer controls prove each route is served natively. A mismatch is a finding:
 //! never copy observed output into EXPECT. The guard pins the Hop cells.
+use crate::common;
 use crate::common::boot::Child;
 use crate::common::boot::CommandBootExt;
-use crate::common;
 use base64::Engine;
 use common::{body_bytes, full, send, BoxError};
 use hyper::Request;
@@ -107,6 +107,10 @@ impl Drop for Process {
                 if self.child.try_wait().ok().flatten().is_some() {
                     break;
                 }
+                #[allow(
+                    clippy::disallowed_methods,
+                    reason = "synchronous test harness polling/teardown"
+                )]
                 std::thread::sleep(Duration::from_millis(20));
             }
             if self.child.try_wait().ok().flatten().is_none() {

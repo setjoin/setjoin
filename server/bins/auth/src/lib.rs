@@ -83,6 +83,92 @@ pub fn load_reloading_tls_config_with_pqc(
     Ok(tokio_rustls::TlsAcceptor::from(Arc::new(tls)))
 }
 
+pub(crate) fn finish_response(
+    builder: hyper::http::response::Builder,
+    payload: Body,
+) -> Response<Body> {
+    builder.body(payload).unwrap_or_else(|_| {
+        let mut fallback = Response::new(body("internal server error\n"));
+        *fallback.status_mut() = hyper::StatusCode::INTERNAL_SERVER_ERROR;
+        fallback
+    })
+}
+
+pub(crate) fn status_no_body(status: u16) -> Response<Body> {
+    let mut response = Response::new(body(""));
+    *response.status_mut() =
+        hyper::StatusCode::from_u16(status).unwrap_or(hyper::StatusCode::INTERNAL_SERVER_ERROR);
+    response
+}
+
+pub(crate) fn set_header(headers: &mut hyper::HeaderMap, name: &'static str, value: &str) -> bool {
+    let Ok(header_name) = hyper::header::HeaderName::from_bytes(name.as_bytes()) else {
+        return false;
+    };
+    let Ok(header_value) = hyper::header::HeaderValue::from_str(value) else {
+        return false;
+    };
+    headers.insert(header_name, header_value);
+    true
+}
+
+pub(crate) fn append_header(
+    headers: &mut hyper::HeaderMap,
+    name: &'static str,
+    value: &str,
+) -> bool {
+    let Ok(header_name) = hyper::header::HeaderName::from_bytes(name.as_bytes()) else {
+        return false;
+    };
+    let Ok(header_value) = hyper::header::HeaderValue::from_str(value) else {
+        return false;
+    };
+    headers.append(header_name, header_value);
+    true
+}
+
+pub(crate) fn set_content_length_head(response: &mut Response<Body>) {
+    if let Some(length) = response.body().size_hint().exact() {
+        set_header(
+            response.headers_mut(),
+            "content-length",
+            &length.to_string(),
+        );
+    }
+    *response.body_mut() = body("");
+}
+
+pub(crate) fn csrf_forbidden() -> Response<Body> {
+    finish_response(
+        Response::builder()
+            .status(403)
+            .header("content-type", "application/problem+json"),
+        body(problem::middleware(
+            403,
+            "csrf_failed",
+            "CSRF validation failed",
+        )),
+    )
+}
+
+pub(crate) fn transition_conflict(path: &str) -> Response<Body> {
+    finish_response(
+        Response::builder()
+            .status(409)
+            .header("content-type", "application/problem+json")
+            .header("cache-control", "no-store"),
+        body(
+            problem::Problem::new(
+                409,
+                "Sign-in is temporarily fenced while identity transition security effects converge.",
+            )
+            .kind("https://setjoin.com/errors/conflict")
+            .instance(path)
+            .body(),
+        ),
+    )
+}
+
 /// Build a pure-rustls TLS acceptor backed by [`setjoin_tls::ReloadingPem`] so
 /// certificate renewals take effect on new handshakes without restarting
 /// `setjoin-auth` or `setjoind` (#559, #750).
@@ -164,14 +250,13 @@ impl AuthServer {
                 .get("access-control-request-method")
                 .is_some_and(|h| !h.is_empty());
         if preflight {
-            reply = Response::builder()
-                .status(204)
-                .header(
+            reply = finish_response(
+                Response::builder().status(204).header(
                     "vary",
                     "Origin, Access-Control-Request-Method, Access-Control-Request-Headers",
-                )
-                .body(body(""))
-                .unwrap();
+                ),
+                body(""),
+            );
             let method = req.headers()["access-control-request-method"]
                 .to_str()
                 .unwrap_or("");
@@ -214,7 +299,7 @@ impl AuthServer {
         } else {
             reply
                 .headers_mut()
-                .insert("vary", "Origin".parse().unwrap());
+                .insert("vary", hyper::header::HeaderValue::from_static("Origin"));
             if allowed && matches!(req.method(), &Method::GET | &Method::HEAD | &Method::POST) {
                 reply.headers_mut().insert(
                     "access-control-allow-origin",
@@ -222,7 +307,7 @@ impl AuthServer {
                 );
                 reply.headers_mut().insert(
                     "access-control-expose-headers",
-                    "Location, Content-Length".parse().unwrap(),
+                    hyper::header::HeaderValue::from_static("Location, Content-Length"),
                 );
             }
         }
@@ -615,14 +700,13 @@ impl AuthServer {
         self
     }
     fn failure(status: u16, detail: &str, path: &str) -> Response<Body> {
-        Response::builder()
-            .status(status)
-            .header("content-type", "application/problem+json")
-            .header("cache-control", "no-store")
-            .body(body(
-                problem::Problem::new(status, detail).instance(path).body(),
-            ))
-            .unwrap()
+        finish_response(
+            Response::builder()
+                .status(status)
+                .header("content-type", "application/problem+json")
+                .header("cache-control", "no-store"),
+            body(problem::Problem::new(status, detail).instance(path).body()),
+        )
     }
     fn json(status: u16, v: Value) -> Response<Body> {
         let text = v
@@ -633,19 +717,21 @@ impl AuthServer {
             .replace('\u{2028}', "\\u2028")
             .replace('\u{2029}', "\\u2029")
             + "\n";
-        Response::builder()
-            .status(status)
-            .header("content-type", "application/json")
-            .body(body(text))
-            .unwrap()
+        finish_response(
+            Response::builder()
+                .status(status)
+                .header("content-type", "application/json"),
+            body(text),
+        )
     }
     fn wire_json(status: u16, text: String) -> Response<Body> {
-        Response::builder()
-            .status(status)
-            .header("content-type", "application/json")
-            .header("cache-control", "no-store")
-            .body(body(text))
-            .unwrap()
+        finish_response(
+            Response::builder()
+                .status(status)
+                .header("content-type", "application/json")
+                .header("cache-control", "no-store"),
+            body(text),
+        )
     }
     fn client_ip(&self, req: &Request<Body>) -> std::net::IpAddr {
         if let Some(meta) = req
@@ -685,13 +771,14 @@ impl AuthServer {
         if req.method() == Method::HEAD {
             reply = reply.header("content-length", text.len());
         }
-        reply
-            .body(body(if req.method() == Method::HEAD {
+        finish_response(
+            reply,
+            body(if req.method() == Method::HEAD {
                 ""
             } else {
                 text
-            }))
-            .unwrap()
+            }),
+        )
     }
     fn mux_fallback(&self, req: Request<Body>) -> Response<Body> {
         let path = req.uri().path();
@@ -828,10 +915,10 @@ impl AuthServer {
             return match &self.oidc_key {
                 Some(key) => self.oidc_cors(
                     &req,
-                    Response::builder()
-                        .header("content-type", "application/json")
-                        .body(body(key.jwks()))
-                        .unwrap(),
+                    finish_response(
+                        Response::builder().header("content-type", "application/json"),
+                        body(key.jwks()),
+                    ),
                 ),
                 None => Self::not_found(),
             };
@@ -849,13 +936,14 @@ impl AuthServer {
                 }
                 self.oidc_cors(
                     &req,
-                    reply
-                        .body(body(if req.method() == Method::HEAD {
+                    finish_response(
+                        reply,
+                        body(if req.method() == Method::HEAD {
                             String::new()
                         } else {
                             text
-                        }))
-                        .unwrap(),
+                        }),
+                    ),
                 )
             } else {
                 Self::not_found()
@@ -931,12 +1019,7 @@ impl AuthServer {
                     ),
                 };
             if req.method() == Method::HEAD {
-                if let Some(n) = reply.body().size_hint().exact() {
-                    reply
-                        .headers_mut()
-                        .insert("content-length", n.to_string().parse().unwrap());
-                }
-                *reply.body_mut() = body("");
+                set_content_length_head(&mut reply);
             }
             return reply;
         }
@@ -1151,11 +1234,12 @@ impl AuthServer {
                     r
                 }
                 "/.well-known/jwks.json" => match &self.keys {
-                    Some(keys) => Response::builder()
-                        .header("content-type", "application/json")
-                        .header("cache-control", "public, max-age=300")
-                        .body(body(keys.jwks_json()))
-                        .unwrap(),
+                    Some(keys) => finish_response(
+                        Response::builder()
+                            .header("content-type", "application/json")
+                            .header("cache-control", "public, max-age=300"),
+                        body(keys.jwks_json()),
+                    ),
                     None => Self::failure(503, "signing keys unavailable", &path),
                 },
                 "/auth/password-policy" if head => Self::failure(405, "Method not allowed", &path),
@@ -1182,28 +1266,32 @@ impl AuthServer {
                         .as_deref()
                         .map_or("ok", |p| p.public_status());
                     let status = if overall == "error" { 503 } else { 200 };
-                    Response::builder()
-                        .status(status)
-                        .header("content-type", "application/json")
-                        .body(body(format!(r#"{{"status":"{overall}"}}"#)))
-                        .unwrap()
+                    finish_response(
+                        Response::builder()
+                            .status(status)
+                            .header("content-type", "application/json"),
+                        body(format!(r#"{{"status":"{overall}"}}"#)),
+                    )
                 }
                 "/ready" => match self.exec.read("SELECT 1", &[]).await {
                     Ok(_) => Response::new(body("")),
-                    Err(_) => Response::builder()
-                        .status(503)
-                        .header("content-type", "text/plain; charset=utf-8")
-                        .header("x-content-type-options", "nosniff")
-                        .body(body("not ready\n"))
-                        .unwrap(),
+                    Err(_) => finish_response(
+                        Response::builder()
+                            .status(503)
+                            .header("content-type", "text/plain; charset=utf-8")
+                            .header("x-content-type-options", "nosniff"),
+                        body("not ready\n"),
+                    ),
                 },
                 _ => return self.mux_fallback(req),
             };
             if head {
                 if let Some(length) = response.body().size_hint().exact().filter(|n| *n > 0) {
-                    response
-                        .headers_mut()
-                        .insert("content-length", length.to_string().parse().unwrap());
+                    set_header(
+                        response.headers_mut(),
+                        "content-length",
+                        &length.to_string(),
+                    );
                 }
                 *response.body_mut() = body("");
             }
@@ -1212,12 +1300,13 @@ impl AuthServer {
         self.mux_fallback(req)
     }
     fn not_found() -> Response<Body> {
-        Response::builder()
-            .status(404)
-            .header("content-type", "text/plain; charset=utf-8")
-            .header("x-content-type-options", "nosniff")
-            .body(body("404 page not found\n"))
-            .unwrap()
+        finish_response(
+            Response::builder()
+                .status(404)
+                .header("content-type", "text/plain; charset=utf-8")
+                .header("x-content-type-options", "nosniff"),
+            body("404 page not found\n"),
+        )
     }
     fn json_no_store(status: u16, value: Value) -> Response<Body> {
         let mut r = Self::json(status, value);
@@ -1248,15 +1337,7 @@ impl AuthServer {
     async fn reset_admitted(&self, req: Request<Body>) -> Response<Body> {
         let (headers, scheme) = Self::csrf_context(&req);
         if !setjoin_authz::csrf::allows(&headers, scheme) {
-            return Response::builder()
-                .status(403)
-                .header("content-type", "application/problem+json")
-                .body(body(problem::middleware(
-                    403,
-                    "csrf_failed",
-                    "CSRF validation failed",
-                )))
-                .unwrap();
+            return csrf_forbidden();
         }
         let raw = match Limited::new(req.into_body(), body_cap()).collect().await {
             Ok(b) => b.to_bytes(),
@@ -1317,8 +1398,7 @@ impl AuthServer {
             }
             Err(setjoin_identity::password::Failure::Unknown(_)) => {
                 let mut r = Self::json_no_store(500, json!({"error":"internal error"}));
-                r.headers_mut()
-                    .insert("x-operation-id", op.to_string().parse().unwrap());
+                set_header(r.headers_mut(), "x-operation-id", &op.to_string());
                 r
             }
         }
@@ -1343,15 +1423,7 @@ impl AuthServer {
         let path = req.uri().path().to_owned();
         let (headers, scheme) = Self::csrf_context(&req);
         if !setjoin_authz::csrf::allows(&headers, scheme) {
-            return Response::builder()
-                .status(403)
-                .header("content-type", "application/problem+json")
-                .body(body(problem::middleware(
-                    403,
-                    "csrf_failed",
-                    "CSRF validation failed",
-                )))
-                .unwrap();
+            return csrf_forbidden();
         }
         let raw = match Limited::new(req.into_body(), body_cap()).collect().await {
             Ok(b) => b.to_bytes(),
@@ -1406,8 +1478,7 @@ impl AuthServer {
                 CommandOutcome::Committed(c) if c["status"] == "mint" => c,
                 CommandOutcome::Unknown { .. } => {
                     let mut r = Self::failure(401, "invalid or revoked refresh token", &path);
-                    r.headers_mut()
-                        .insert("x-operation-id", operation.to_string().parse().unwrap());
+                    set_header(r.headers_mut(), "x-operation-id", &operation.to_string());
                     return r;
                 }
                 _ => return Self::failure(401, "invalid or revoked refresh token", &path),
@@ -1421,7 +1492,8 @@ impl AuthServer {
                             "Token refresh temporarily unavailable. Please try again.",
                             &path,
                         );
-                        r.headers_mut().insert("retry-after", "5".parse().unwrap());
+                        r.headers_mut()
+                            .insert("retry-after", hyper::header::HeaderValue::from_static("5"));
                         return r;
                     }
                 }
@@ -1490,8 +1562,7 @@ impl AuthServer {
                 }
                 CommandOutcome::Unknown { .. } => {
                     let mut r = Self::failure(401, "invalid or revoked refresh token", &path);
-                    r.headers_mut()
-                        .insert("x-operation-id", operation.to_string().parse().unwrap());
+                    set_header(r.headers_mut(), "x-operation-id", &operation.to_string());
                     return r;
                 }
                 _ => return Self::failure(401, "invalid or revoked refresh token", &path),
@@ -1578,15 +1649,7 @@ impl AuthServer {
         if req.method() == Method::PUT && path == "/auth/password" {
             let (headers, scheme) = Self::csrf_context(&req);
             if !setjoin_authz::csrf::allows(&headers, scheme) {
-                return Response::builder()
-                    .status(403)
-                    .header("content-type", "application/problem+json")
-                    .body(body(problem::middleware(
-                        403,
-                        "csrf_failed",
-                        "CSRF validation failed",
-                    )))
-                    .unwrap();
+                return csrf_forbidden();
             }
             // #301: local credential/history/revocation transaction commits first;
             // when AD write-back is enabled, best-effort post-commit write-back runs
@@ -1653,15 +1716,14 @@ impl AuthServer {
                             }
                         }
                     }
-                    Response::builder().status(204).body(body("")).unwrap()
+                    status_no_body(204)
                 }
                 Err(setjoin_identity::password::Failure::Reply(status, detail)) => {
                     Self::failure(status, &detail, &path)
                 }
                 Err(setjoin_identity::password::Failure::Unknown(_)) => {
                     let mut r = Self::failure(500, "internal error", &path);
-                    r.headers_mut()
-                        .insert("x-operation-id", op.to_string().parse().unwrap());
+                    set_header(r.headers_mut(), "x-operation-id", &op.to_string());
                     r
                 }
             };
@@ -1669,15 +1731,7 @@ impl AuthServer {
         if req.method() == Method::POST && path == "/auth/logout" {
             let (headers, scheme) = Self::csrf_context(&req);
             if !setjoin_authz::csrf::allows(&headers, scheme) {
-                return Response::builder()
-                    .status(403)
-                    .header("content-type", "application/problem+json")
-                    .body(body(problem::middleware(
-                        403,
-                        "csrf_failed",
-                        "CSRF validation failed",
-                    )))
-                    .unwrap();
+                return csrf_forbidden();
             }
             let op = uuid::Uuid::new_v4();
             let result = session
@@ -1687,20 +1741,17 @@ impl AuthServer {
                 )
                 .await;
             return match result {
-                setjoin_pg::CommandOutcome::Committed(_) => {
-                    Response::builder().status(204).body(body("")).unwrap()
-                }
+                setjoin_pg::CommandOutcome::Committed(_) => status_no_body(204),
                 setjoin_pg::CommandOutcome::Unknown { .. } => {
                     let mut r = Self::failure(503, "session revocation failed", path);
-                    r.headers_mut()
-                        .insert("x-operation-id", op.to_string().parse().unwrap());
+                    set_header(r.headers_mut(), "x-operation-id", &op.to_string());
                     r
                 }
                 _ => Self::failure(503, "session revocation failed", path),
             };
         }
-        let mut response = if recovery {
-            Self::json(200, json!({"access_token":presented.unwrap()}))
+        let mut response = if let (true, Some(token)) = (recovery, presented) {
+            Self::json(200, json!({"access_token": token}))
         } else {
             match session.me(&self.auth_db).await {
                 Ok(v) => Self::json(200, v),
@@ -1708,11 +1759,7 @@ impl AuthServer {
             }
         };
         if req.method() == Method::HEAD {
-            let length = response.body().size_hint().exact().unwrap_or(0);
-            response
-                .headers_mut()
-                .insert("content-length", length.to_string().parse().unwrap());
-            *response.body_mut() = body("");
+            set_content_length_head(&mut response);
         }
         response
     }
@@ -1887,15 +1934,7 @@ impl AuthServer {
         let path = req.uri().path().to_owned();
         let (csrf_headers, scheme) = Self::csrf_context(&req);
         if !setjoin_authz::csrf::allows(&csrf_headers, scheme) {
-            return Response::builder()
-                .status(403)
-                .header("content-type", "application/problem+json")
-                .body(body(problem::middleware(
-                    403,
-                    "csrf_failed",
-                    "CSRF validation failed",
-                )))
-                .unwrap();
+            return csrf_forbidden();
         }
         let meta = req.extensions().get::<ConnectionMeta>();
         let trusted = meta.is_some_and(|m| {
@@ -2050,12 +2089,16 @@ impl AuthServer {
         };
         let guest = match login::admission(&self.auth_db, &proof).await {
             Ok((true, guest)) => guest,
-            Ok((false, _)) => return Response::builder().status(409).header("cache-control","no-store").header("content-type","application/problem+json").body(body(problem::Problem::new(409,"Sign-in is temporarily fenced while identity transition security effects converge.").kind("https://setjoin.com/errors/conflict").instance(&path).body())).unwrap(),
+            Ok((false, _)) => return transition_conflict(&path),
             Err(login::AdmissionFailure::AccountType(_)) => {
                 return Self::failure(500, "account type resolution failed", &path)
             }
             Err(_) => {
-                return Self::failure(500, "identity transition admission resolution failed", &path)
+                return Self::failure(
+                    500,
+                    "identity transition admission resolution failed",
+                    &path,
+                )
             }
         };
         let dpop_jkt = match self.resolve_dpop_cnf(Some(&input.dpop), &path).await {
@@ -2144,11 +2187,12 @@ impl AuthServer {
                     .as_str()
                     .filter(|s| !s.is_empty())
                     .unwrap_or("Refresh current state, resolve the conflict, and retry.");
-                return Response::builder()
-                    .status(409)
-                    .header("content-type", "application/problem+json")
-                    .header("cache-control", "no-store")
-                    .body(body(
+                return finish_response(
+                    Response::builder()
+                        .status(409)
+                        .header("content-type", "application/problem+json")
+                        .header("cache-control", "no-store"),
+                    body(
                         problem::Problem::new(409, "conflict")
                             .kind("https://setjoin.com/problems/reducer/bz235")
                             .instance(&path)
@@ -2156,8 +2200,8 @@ impl AuthServer {
                             .code("BZ235")
                             .retryable(false)
                             .body(),
-                    ))
-                    .unwrap();
+                    ),
+                );
             }
             setjoin_pg::CommandOutcome::RolledBack(setjoin_pg::Rejection::Unavailable) => {
                 return Self::failure(503, "identity mint fence unavailable", &path)
@@ -2171,9 +2215,7 @@ impl AuthServer {
                     "Token issuance outcome unavailable. Look up the operation before retrying.",
                     &path,
                 );
-                response
-                    .headers_mut()
-                    .insert("x-operation-id", family.parse().unwrap());
+                set_header(response.headers_mut(), "x-operation-id", &family);
                 return response;
             }
         }
@@ -2191,10 +2233,9 @@ impl AuthServer {
             200,
             json!({"access_token":access,"refresh_token":refresh,"expires_in":self.config.access_seconds}),
         );
-        response.headers_mut().insert(
-            "set-cookie",
-            self.access_cookie_header(&access, secure, &persist, input.stay),
-        );
+        if let Ok(cookie) = self.access_cookie_header(&access, secure, &persist, input.stay) {
+            response.headers_mut().insert("set-cookie", cookie);
+        }
         Self::threat_user(response, proof.user())
     }
 }
@@ -2718,4 +2759,28 @@ mod unit_tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn response_and_header_helpers_fail_closed_without_panicking() {
+        let resp = finish_response(
+            Response::builder()
+                .status(200)
+                .header("location", "bad\r\nheader"),
+            body("ok"),
+        );
+        assert_eq!(resp.status().as_u16(), 500);
+
+        let mut headers = hyper::HeaderMap::new();
+        assert!(!set_header(&mut headers, "set-cookie", "bad\r\nvalue"));
+        assert!(!append_header(&mut headers, "set-cookie", "bad\nvalue"));
+        assert!(headers.is_empty());
+        assert!(set_header(&mut headers, "set-cookie", "ok=1; Path=/"));
+        assert_eq!(headers.get("set-cookie").unwrap(), "ok=1; Path=/");
+        assert_eq!(status_no_body(204).status().as_u16(), 204);
+        assert_eq!(status_no_body(0).status().as_u16(), 500);
+        assert_eq!(status_no_body(1000).status().as_u16(), 500);
+    }
 }
+
+#[cfg(test)]
+mod proptest_test;
