@@ -1,5 +1,5 @@
 //! Live PEM hot-reload tests for SMTPS (:465) and Submission STARTTLS (:587) (#559).
-use setjoin_smtp::{Server, Submission};
+use setjoin_smtp::{production_tls_with_pqc, Server, Submission};
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
@@ -11,7 +11,6 @@ use tokio::{
     sync::watch,
 };
 use tokio_rustls::rustls::{
-    crypto::ring,
     pki_types::{CertificateDer, ServerName},
     version::{TLS12, TLS13},
     ClientConfig, RootCertStore,
@@ -56,14 +55,7 @@ fn atomic_write(path: &Path, data: &str) {
 }
 
 fn connector(root: CertificateDer<'static>) -> tokio_rustls::TlsConnector {
-    let mut roots = RootCertStore::empty();
-    roots.add(root).unwrap();
-    let cfg = ClientConfig::builder_with_provider(Arc::new(ring::default_provider()))
-        .with_protocol_versions(&[&TLS13, &TLS12])
-        .unwrap()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    tokio_rustls::TlsConnector::from(Arc::new(cfg))
+    connector_with_provider(root, setjoin_tls::client_provider(), &[&TLS13, &TLS12])
 }
 
 #[tokio::test]
@@ -207,8 +199,13 @@ fn connector_with_provider(
 async fn inspect_smtps(
     connector: tokio_rustls::TlsConnector,
     addr: std::net::SocketAddr,
-) -> Result<(tokio_rustls::rustls::ProtocolVersion, tokio_rustls::rustls::NamedGroup), std::io::Error>
-{
+) -> Result<
+    (
+        tokio_rustls::rustls::ProtocolVersion,
+        tokio_rustls::rustls::NamedGroup,
+    ),
+    std::io::Error,
+> {
     let mut tls = connector
         .connect(
             ServerName::try_from("localhost").unwrap(),
@@ -231,8 +228,13 @@ async fn inspect_smtps(
 async fn inspect_smtp_starttls(
     connector: tokio_rustls::TlsConnector,
     addr: std::net::SocketAddr,
-) -> Result<(tokio_rustls::rustls::ProtocolVersion, tokio_rustls::rustls::NamedGroup), std::io::Error>
-{
+) -> Result<
+    (
+        tokio_rustls::rustls::ProtocolVersion,
+        tokio_rustls::rustls::NamedGroup,
+    ),
+    std::io::Error,
+> {
     let mut sock = TcpStream::connect(addr).await?;
     let mut buf = [0u8; 256];
     let n = sock.read(&mut buf).await?;
@@ -288,8 +290,8 @@ async fn inbound_smtps_starttls_and_submission_negotiate_x25519mlkem768_and_fall
         setjoin_pg::workers::WorkerDatabase::from_dsns("postgres://nobody@127.0.0.1:9/none", None)
             .unwrap();
     let sub = Arc::new(
-        Submission::new(db)
-            .with_starttls_files(cert_path, key_path)
+        Submission::new(db.clone())
+            .with_starttls_files(cert_path.clone(), key_path.clone())
             .unwrap(),
     );
     let sub_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -297,8 +299,11 @@ async fn inbound_smtps_starttls_and_submission_negotiate_x25519mlkem768_and_fall
     let (sub_stop, sub_rx) = watch::channel(false);
     tokio::spawn(sub.serve(sub_l, sub_rx));
 
-    let hybrid =
-        connector_with_provider(der1.clone(), setjoin_tls::hybrid_client_provider(), &[&TLS13]);
+    let hybrid = connector_with_provider(
+        der1.clone(),
+        setjoin_tls::hybrid_client_provider(),
+        &[&TLS13],
+    );
     let classical = connector_with_provider(
         der1.clone(),
         setjoin_tls::classical_client_provider(),
@@ -316,7 +321,7 @@ async fn inbound_smtps_starttls_and_submission_negotiate_x25519mlkem768_and_fall
     tls12_chacha
         .cipher_suites
         .retain(|s| s.suite() == CipherSuite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256);
-    let chacha12 = connector_with_provider(der1, Arc::new(tls12_chacha), &[&TLS12]);
+    let chacha12 = connector_with_provider(der1.clone(), Arc::new(tls12_chacha), &[&TLS12]);
 
     assert_eq!(
         inspect_smtps(hybrid.clone(), smtps_addr).await.unwrap(),
@@ -353,7 +358,9 @@ async fn inbound_smtps_starttls_and_submission_negotiate_x25519mlkem768_and_fall
         .is_err());
 
     assert_eq!(
-        inspect_smtp_starttls(hybrid, sub_addr).await.unwrap(),
+        inspect_smtp_starttls(hybrid.clone(), sub_addr)
+            .await
+            .unwrap(),
         (ProtocolVersion::TLSv1_3, NamedGroup::X25519MLKEM768)
     );
     assert_eq!(
@@ -366,4 +373,42 @@ async fn inbound_smtps_starttls_and_submission_negotiate_x25519mlkem768_and_fall
     smtps_stop.send(true).unwrap();
     starttls_stop.send(true).unwrap();
     sub_stop.send(true).unwrap();
+
+    // TLS_PQC=0 suppresses X25519MLKEM768 across SMTPS, inbound STARTTLS, and Submission.
+    let no_pqc = production_tls_with_pqc(&cert_path, &key_path, false).unwrap();
+
+    let smtps_np = Arc::new(Server::new().with_tls(no_pqc.clone()));
+    let smtps_np_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let smtps_np_addr = smtps_np_l.local_addr().unwrap();
+    let (s1, r1) = watch::channel(false);
+    tokio::spawn(smtps_np.serve(smtps_np_l, r1));
+    assert_eq!(
+        inspect_smtps(hybrid.clone(), smtps_np_addr).await.unwrap(),
+        (ProtocolVersion::TLSv1_3, NamedGroup::X25519)
+    );
+    s1.send(true).unwrap();
+
+    let starttls_np = Arc::new(Server::new().with_starttls(no_pqc.clone()));
+    let starttls_np_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let starttls_np_addr = starttls_np_l.local_addr().unwrap();
+    let (s2, r2) = watch::channel(false);
+    tokio::spawn(starttls_np.serve(starttls_np_l, r2));
+    assert_eq!(
+        inspect_smtp_starttls(hybrid.clone(), starttls_np_addr)
+            .await
+            .unwrap(),
+        (ProtocolVersion::TLSv1_3, NamedGroup::X25519)
+    );
+    s2.send(true).unwrap();
+
+    let sub_np = Arc::new(Submission::new(db).with_starttls(no_pqc));
+    let sub_np_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let sub_np_addr = sub_np_l.local_addr().unwrap();
+    let (s3, r3) = watch::channel(false);
+    tokio::spawn(sub_np.serve(sub_np_l, r3));
+    assert_eq!(
+        inspect_smtp_starttls(hybrid, sub_np_addr).await.unwrap(),
+        (ProtocolVersion::TLSv1_3, NamedGroup::X25519)
+    );
+    s3.send(true).unwrap();
 }
