@@ -1534,3 +1534,142 @@ async fn command_timeout_smaller_than_pqc_handshake_clamps_primary_handshake() {
 
     cleanup_db(&owner).await;
 }
+
+async fn cleanup_pqc_policy_db(owner: &tokio_postgres::Client) {
+    owner
+        .execute(
+            "DELETE FROM system_config WHERE key = 'outbound_tls_pqc_enabled'",
+            &[],
+        )
+        .await
+        .unwrap();
+    cleanup_db(owner).await;
+}
+
+#[tokio::test]
+async fn policy_pqc_matrix_and_native_jsonb_arrays_control_outbound_pqc() {
+    let _serial = support::SERIAL.lock().await;
+    let Some(db) = setjoin_conformance::harness::Db::for_case("smtp3-pqc-policy-matrix") else {
+        return;
+    };
+    let owner = db.connect().await.unwrap();
+
+    // (env_pqc, db_pqc, expected_offer_pqc, expected_group)
+    for (idx, (env_pqc, db_pqc, expected_offer_pqc, expected_group)) in [
+        (true, true, true, NamedGroup::X25519MLKEM768),
+        (true, false, false, NamedGroup::X25519),
+        (false, true, false, NamedGroup::X25519),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        cleanup_pqc_policy_db(&owner).await;
+        setup_db(&owner).await;
+        owner
+            .execute(
+                "INSERT INTO system_config(key, value) VALUES \
+                 ('outbound_tls_pqc_enabled', $1::text::jsonb), \
+                 ('outbound_tls_enforce_domains', '[\"dest.test\"]'::jsonb), \
+                 ('outbound_tls_skip_domains', '[\"dest.test\"]'::jsonb), \
+                 ('outbound_tls_global_mode', '\"opportunistic\"'::jsonb) \
+                 ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+                &[&if db_pqc { "true" } else { "false" }],
+            )
+            .await
+            .unwrap();
+
+        let cert = TestCert::self_signed("mx1.dest.test", false);
+        let srv_cfg = cert.server_config(true);
+        let mx = MockMx::start(MockMxBehavior {
+            on_pqc: MiddleboxOnPqc::Accept(srv_cfg.clone()),
+            on_classical: ClassicalAction::Accept(srv_cfg),
+            rcpt_reply: "250 ok",
+        })
+        .await;
+
+        let worker = OutboundWorker::new(
+            WorkerDatabase::new(&db.dsn).unwrap(),
+            Arc::new(NoRaw),
+            Arc::new(StaticMxNet {
+                mx_host: "mx1.dest.test.".into(),
+                addr: mx.addr,
+            }),
+            "fixture.local".into(),
+        )
+        .with_tls_roots(vec![cert.der])
+        .with_pqc_enabled(env_pqc);
+
+        enqueue_item(&owner, 9350200 + idx as i64, "a@dest.test").await;
+        worker.tick().await.unwrap();
+        worker.close().await;
+
+        let (accepts, hellos, groups, _, delivered) = mx.snapshot();
+        mx.shutdown().await;
+        assert_eq!(accepts, 1, "case {idx}");
+        assert_eq!(delivered, 1, "case {idx}");
+        assert_eq!(
+            hellos[0].offered_pqc(),
+            expected_offer_pqc,
+            "case {idx}: env={env_pqc}, db={db_pqc}"
+        );
+        assert_eq!(groups, vec![expected_group], "case {idx}");
+
+        cleanup_pqc_policy_db(&owner).await;
+    }
+
+    // Native JSONB skip array (`["dest.test"]` without double-encoding) skips STARTTLS.
+    {
+        cleanup_pqc_policy_db(&owner).await;
+        setup_db(&owner).await;
+        owner
+            .execute(
+                "INSERT INTO system_config(key, value) VALUES \
+                 ('outbound_tls_enforce_domains', '[]'::jsonb), \
+                 ('outbound_tls_skip_domains', '[\"dest.test\"]'::jsonb), \
+                 ('outbound_tls_global_mode', '\"opportunistic\"'::jsonb) \
+                 ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+                &[],
+            )
+            .await
+            .unwrap();
+
+        let cert = TestCert::self_signed("mx1.dest.test", false);
+        let srv_cfg = cert.server_config(true);
+        let mx = MockMx::start(MockMxBehavior {
+            on_pqc: MiddleboxOnPqc::Accept(srv_cfg.clone()),
+            on_classical: ClassicalAction::Accept(srv_cfg),
+            rcpt_reply: "250 ok",
+        })
+        .await;
+
+        let worker = OutboundWorker::new(
+            WorkerDatabase::new(&db.dsn).unwrap(),
+            Arc::new(NoRaw),
+            Arc::new(StaticMxNet {
+                mx_host: "mx1.dest.test.".into(),
+                addr: mx.addr,
+            }),
+            "fixture.local".into(),
+        )
+        .with_tls_roots(vec![cert.der])
+        .with_pqc_enabled(true);
+
+        enqueue_item(&owner, 9350210, "a@dest.test").await;
+        worker.tick().await.unwrap();
+        worker.close().await;
+
+        let (accepts, hellos, _, _, _) = mx.snapshot();
+        mx.shutdown().await;
+        assert_eq!(accepts, 1);
+        assert!(
+            hellos.is_empty(),
+            "native JSONB skip_domains array must bypass STARTTLS, saw {hellos:?}"
+        );
+        assert_eq!(
+            fetch_attempt_tls(&owner).await,
+            vec![("accepted".into(), false)]
+        );
+
+        cleanup_pqc_policy_db(&owner).await;
+    }
+}
