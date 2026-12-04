@@ -28,7 +28,7 @@ pub mod dane;
 mod mtasts;
 pub use mtasts::PolicyFetch;
 mod network;
-mod tlsrpt;
+pub(crate) mod tlsrpt;
 pub mod transport;
 pub use network::SystemNetwork;
 mod wire;

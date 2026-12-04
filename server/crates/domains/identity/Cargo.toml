@@ -74,5 +74,8 @@ path = "tests/saml_acs.rs"
 name = "suite_misc"
 path = "tests/suite_misc.rs"
 
+[dev-dependencies]
+proptest.workspace = true
+
 [lints]
 workspace = true

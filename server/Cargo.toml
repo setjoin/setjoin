@@ -15,3 +15,6 @@ await_holding_refcell_ref = "deny"
 todo = "deny"
 unimplemented = "deny"
 dbg_macro = "deny"
+
+[workspace.dependencies]
+proptest = "=1.12.0"
