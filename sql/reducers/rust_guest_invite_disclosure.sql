@@ -1,6 +1,7 @@
 -- #342: frozen Go GuestInviteAcceptGet (authserver/internal/handlers/guest_invite.go:122).
 -- 'reject' is Go's uniform terminal verdict; the caller rolls it back (no stamp)
 -- before its constant delay. Token possession is the authority.
+-- audit: EXEMPT guest invite disclosure version stamp during acceptance preflight
 CREATE OR REPLACE FUNCTION rust_guest_invite_disclosure(p_guest_user_id bigint, p_token_hash text)
 RETURNS jsonb LANGUAGE plpgsql VOLATILE SECURITY INVOKER AS $$
 DECLARE

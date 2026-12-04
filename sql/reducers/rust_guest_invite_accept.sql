@@ -5,6 +5,7 @@
 -- the accepted credential in history in the same transaction.
 DROP FUNCTION IF EXISTS rust_guest_invite_accept_read(bigint, text, text, boolean);
 DROP FUNCTION IF EXISTS rust_guest_invite_accept_read(bigint, text, text, boolean, boolean);
+-- audit: EXEMPT guest invite expiry bookkeeping during acceptance preflight; acceptance audits in rust_guest_invite_accept_finish
 CREATE OR REPLACE FUNCTION rust_guest_invite_accept_read(
   p_guest_user_id bigint, p_token_hash text, p_new_password text,
   p_password_too_long boolean, p_password_invalid_text boolean, p_common_password_digest bytea

@@ -33,9 +33,6 @@ scripts/guards/check-app-notify-selftest.sh
 scripts/guards/check-app-notify.sh
 scripts/guards/check-architecture-r2-dx-metrics.sh
 scripts/guards/check-architecture-r2-evidence.sh
-scripts/guards/check-architecture-r3-evidence.sh
-scripts/guards/check-architecture-r5-collisions.sh
-scripts/guards/check-architecture-r5-collisions.test.sh
 scripts/guards/check-audit-chain-parity-selftest.sh
 scripts/guards/check-audit-chain-parity.sh
 scripts/guards/check-bz-code-coverage.sh
@@ -65,7 +62,6 @@ scripts/guards/check-no-duplicate-version.sh
 scripts/guards/check-queue-contract-selftest.sh
 scripts/guards/check-queue-contract.sh
 scripts/guards/check-reducer-error-codes.sh
-scripts/guards/check-required-test-evidence.sh
 scripts/guards/check-rls-allow-selftest.sh
 scripts/guards/check-rls-allow.sh
 scripts/guards/check-rls-denial-selftest.sh
@@ -73,7 +69,6 @@ scripts/guards/check-rls-denial.sh
 scripts/guards/check-schema-determinism.sh
 scripts/guards/check-server-release-build.sh
 scripts/guards/check-server-rust.sh
-scripts/guards/check-test-evidence-results.sh
 scripts/guards/check-test-gate-wiring.sh
 scripts/guards/check-unified-deployment-contracts-selftest.sh
 scripts/guards/check-unified-deployment-contracts.sh
@@ -128,12 +123,6 @@ scripts/deploy/unified-deployment-d6.sh
 scripts/deploy/unified-deployment-readiness.sh
 scripts/verify-all.sh
 scripts/ci/verify-architecture-r2.sh
-scripts/ci/verify-architecture-r3.sh
-scripts/ci/verify-architecture-r3.test.sh
-scripts/ci/verify-architecture-r4.sh
-scripts/ci/verify-architecture-r5.sh
-scripts/ci/verify-architecture-r5.test.sh
-scripts/ci/verify-connectivity-aware-sync.sh
 scripts/ci/verify-exchange-assessment.sh
 scripts/ci/verify-mail-interoperability.sh
 scripts/ci/verify-mailbox-lifecycle.sh

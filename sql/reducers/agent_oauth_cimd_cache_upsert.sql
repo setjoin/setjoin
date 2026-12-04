@@ -1,6 +1,7 @@
 -- Worker-owned SECURITY DEFINER cache upsert for verified SSRF-checked
 -- Client ID Metadata Documents (CIMD, #720). Never overwrites admin
 -- allowlist entries or un-revokes revoked clients.
+-- audit: EXEMPT SSRF-checked CIMD metadata cache upsert into org_global agent_oauth_clients (#720)
 CREATE OR REPLACE FUNCTION agent_oauth_cimd_cache_upsert(
   p_client_id TEXT,
   p_client_name TEXT,

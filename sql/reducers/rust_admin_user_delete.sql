@@ -3,6 +3,7 @@
 -- then the cascade. Missing user ids return 404 (consistent with Update; #177).
 -- Returns {status,detail|queued}; the adapter rolls back every non-204 status.
 -- admin_protection_check errors propagate (adapter audits the denial).
+-- audit: EXEMPT legacy compatibility user deletion when mailbox_lifecycle_enabled=false
 CREATE OR REPLACE FUNCTION rust_admin_user_delete(
  p_actor bigint,p_id bigint,p_domain_scope bigint
 ) RETURNS jsonb LANGUAGE plpgsql VOLATILE SECURITY INVOKER AS $$

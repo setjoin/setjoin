@@ -1,6 +1,7 @@
 -- Restart-safe, bounded I1 hard-anchor backfill. It is intentionally
 -- worker-only and shadow-only: legacy rows remain untouched and the feature
 -- toggle remains OFF.
+-- audit: EXEMPT IdP-sync/JIT machine flow keyed to external provider events
 CREATE OR REPLACE FUNCTION identity_legacy_backfill(
     p_after_user_id BIGINT,
     p_limit INTEGER

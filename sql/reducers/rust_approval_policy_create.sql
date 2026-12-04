@@ -2,6 +2,7 @@
 -- Frozen Go writes the policy audit separately, best effort, after commit.
 -- Policies are global; a live authenticated approvals.manage grant is the
 -- same-statement ownership/authority fence even on an owner credential.
+-- audit: EXEMPT caller-audited at tier core in Rust gateway (approvals.rs)
 CREATE OR REPLACE FUNCTION rust_approval_policy_create(p_actor bigint, p_body jsonb)
 RETURNS bigint LANGUAGE plpgsql VOLATILE SECURITY INVOKER AS $$
 DECLARE

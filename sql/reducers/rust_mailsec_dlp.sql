@@ -3,6 +3,7 @@
 -- each) in one transaction. Go distinguishes the two failures in its 500 detail, so each is
 -- re-raised with its own message. Authority (mail.security, org-wide admin) is checked by the
 -- gateway before the call; dlp_policies has no tenant column.
+-- audit: EXEMPT mail-security DLP pattern configuration outside WP3 MUST classes
 CREATE OR REPLACE FUNCTION rust_mailsec_dlp_patterns_replace(
   p_names text[], p_enabled boolean[], p_actions text[], p_regex text[])
 RETURNS boolean LANGUAGE plpgsql VOLATILE SECURITY INVOKER AS $$

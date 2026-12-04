@@ -1,4 +1,5 @@
 -- Persist one bounded remote page before the connector acknowledges it.
+-- audit: EXEMPT IdP-sync/JIT machine flow keyed to external provider events
 CREATE OR REPLACE FUNCTION identity_source_batch_begin(
     p_source_id BIGINT,
     p_expected_generation BIGINT,

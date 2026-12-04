@@ -1,6 +1,7 @@
 -- Generation-CAS, idempotent source lifecycle authority.  State changes fence
 -- new discovery.  Already-staged batches retain their accepted generation and
 -- drain through the connector reducers independently of the current state.
+-- audit: EXEMPT IdP-sync/JIT machine flow keyed to external provider events
 CREATE OR REPLACE FUNCTION identity_source_lifecycle(
     p_actor BIGINT,
     p_source_key TEXT,

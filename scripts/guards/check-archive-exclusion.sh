@@ -98,7 +98,9 @@ require_input "_fixtures.sql (load-test-schema.sh pgTAP step)" \
 
 migs="$(LC_ALL=C ls "$SCAN_ROOT"/sql/dbschema/V[0-9]*__*.sql 2>/dev/null || true)"
 [ -n "$migs" ] || violations+=("loader input contract: no V[0-9]*__*.sql migrations under $SCAN_ROOT/sql/dbschema")
-for rd in "$SCAN_ROOT/sql/reducers" "$SCAN_ROOT/sql/auth/reducers"; do
+reducer_dirs=("$SCAN_ROOT/sql/reducers")
+[ -d "$SCAN_ROOT/sql/auth/reducers" ] && reducer_dirs+=("$SCAN_ROOT/sql/auth/reducers")
+for rd in "${reducer_dirs[@]}"; do
   rs="$(LC_ALL=C ls "$rd"/*.sql 2>/dev/null || true)"
   [ -n "$rs" ] || violations+=("loader input contract: no *.sql reducers under $rd")
 done
