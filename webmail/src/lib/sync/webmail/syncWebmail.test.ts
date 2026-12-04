@@ -136,7 +136,6 @@ describe('Webmail SyncCoordinator integration (#555)', () => {
 		try {
 			const hub = createWebSocketHub({
 				backoff: { baseDelayMs: 100, random: () => 1 },
-				scopeAttachSupported: true,
 			});
 			const transport = new WebmailWakeupTransport({ mode: 'member', wsHub: hub });
 			const coord = new SyncCoordinator({ transport });
@@ -700,33 +699,29 @@ describe('Webmail SyncCoordinator integration (#555)', () => {
 		convSpy.mockRestore();
 	});
 
-	it('mixed-version WS hub suppresses ScopeAttach by default and silently latches off on unknownType (Finding #12)', () => {
-		const hubDefault = createWebSocketHub();
-		const unsub1 = hubDefault.subscribe(['Email'], () => {});
-		const sock1 = FakeWebSocket.instances[0];
-		sock1.open();
-		hubDefault.setAttachedScopes([{ kind: 'mailbox', id: 'primary' }]);
-		expect(sock1.sent.map((s) => JSON.parse(s)).filter((f) => f['@type'] === 'ScopeAttach')).toHaveLength(0);
-		unsub1();
-		hubDefault.disconnect();
+	it('WS hub emits ScopeAttach unconditionally and WebmailWakeupTransport ignores legacy StateChange/ChatEvent/DriveWatch bridges', async () => {
+		const hub = createWebSocketHub();
+		const transport = new WebmailWakeupTransport({ mode: 'member', wsHub: hub });
+		const wakeups: unknown[] = [];
+		const offWakeup = transport.onWakeup((w) => wakeups.push(w));
 
-		// When enabled and server replies unknownType, latches off silently without erroring or closing.
-		const hubOptIn = createWebSocketHub({ scopeAttachSupported: true });
-		const unsub2 = hubOptIn.subscribe(['Email'], () => {});
-		const sock2 = FakeWebSocket.instances[1];
-		sock2.open();
-		hubOptIn.setAttachedScopes([{ kind: 'mailbox', id: 'primary' }]);
-		expect(sock2.sent.map((s) => JSON.parse(s)).filter((f) => f['@type'] === 'ScopeAttach')).toHaveLength(1);
-		hubOptIn.handleRawMessage(JSON.stringify({ '@type': 'RequestError', type: 'urn:ietf:params:jmap:error:unknownType' }));
-		hubOptIn.setAttachedScopes([
-			{ kind: 'mailbox', id: 'primary' },
-			{ kind: 'channel', id: '9' },
-		]);
-		// No second ScopeAttach frame emitted after unknownType latched off.
-		expect(sock2.sent.map((s) => JSON.parse(s)).filter((f) => f['@type'] === 'ScopeAttach')).toHaveLength(1);
-		expect(sock2.readyState).toBe(FakeWebSocket.OPEN);
-		unsub2();
-		hubOptIn.disconnect();
+		const sock = FakeWebSocket.instances[0];
+		sock.open();
+		hub.setAttachedScopes([{ kind: 'mailbox', id: 'primary' }]);
+		expect(sock.sent.map((s) => JSON.parse(s)).filter((f) => f['@type'] === 'ScopeAttach')).toHaveLength(1);
+
+		// Legacy push frames no longer bridge into SyncWakeup.
+		hub.handleRawMessage(JSON.stringify({ '@type': 'StateChange', changed: { u1: { Email: '9' } } }));
+		hub.handleRawMessage(JSON.stringify({ '@type': 'ChatEvent', event: { channelId: 12, seq: 3, event: 'message_created' } }));
+		hub.handleRawMessage(JSON.stringify({ '@type': 'DriveWatch', event: { spaceId: 5, op: 'update' } }));
+		expect(wakeups).toHaveLength(0);
+
+		// Canonical SyncWakeup frames still dispatch cleanly.
+		hub.handleRawMessage(JSON.stringify({ '@type': 'SyncWakeup', event: { scopeKind: 'mailbox', scopeId: 'primary', seq: 1 } }));
+		expect(wakeups).toEqual([{ scopeKind: 'mailbox', scopeId: 'primary', seq: 1 }]);
+
+		offWakeup();
+		transport.disconnect();
 	});
 
 	it('Chat incremental replay & replaceChannelSnapshot preserve optimistic rows and NEVER advance cursor to MAX_SAFE_INTEGER (Finding #8)', async () => {

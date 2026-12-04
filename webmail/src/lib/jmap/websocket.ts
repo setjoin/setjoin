@@ -39,12 +39,6 @@ export interface SubscribeOptions {
 /** Configuration for a WebSocket push hub instance (used by tests to inject RNG/clock). */
 export interface WebSocketHubOptions {
 	backoff?: ReconnectBackoffOptions;
-	/**
-	 * Whether the connected gateway accepts Wave 2.5 `ScopeAttach`/`ScopeDetach`
-	 * client frames (default `false` until Wave 2.5 `#552` advertises support so
-	 * mixed-version gateways do not receive `unknownType` errors).
-	 */
-	scopeAttachSupported?: boolean;
 }
 
 export interface WebSocketHub {
@@ -55,7 +49,6 @@ export interface WebSocketHub {
 	subscribeReconnect(handler: () => void): () => void;
 	subscribeConnectionState(handler: (connected: boolean) => void): () => void;
 	isConnected(): boolean;
-	setScopeAttachSupported(supported: boolean): void;
 	setAttachedScopes(scopes: readonly ScopeKey[]): void;
 	handleRawMessage(raw: string): void;
 	disconnect(): void;
@@ -96,8 +89,13 @@ export function createWebSocketHub(options: WebSocketHubOptions = {}): WebSocket
 	const reconnectListeners = new Set<() => void>();
 	const connectionStateListeners = new Set<(connected: boolean) => void>();
 	const attachedScopes = new Map<string, ScopeKey>();
-	let scopeAttachSupported = options.scopeAttachSupported ?? false;
 	let connected = false;
+
+	function ensureOpen(): void {
+		if (browser && !ws && reconnectTimer === null) {
+			open();
+		}
+	}
 
 	function notifyConnectionState(next: boolean): void {
 		if (connected === next) return;
@@ -113,6 +111,7 @@ export function createWebSocketHub(options: WebSocketHubOptions = {}): WebSocket
 
 	function subscribeReconnect(handler: () => void): () => void {
 		reconnectListeners.add(handler);
+		ensureOpen();
 		return () => reconnectListeners.delete(handler);
 	}
 
@@ -130,16 +129,8 @@ export function createWebSocketHub(options: WebSocketHubOptions = {}): WebSocket
 		return connected;
 	}
 
-	function setScopeAttachSupported(supported: boolean): void {
-		const prev = scopeAttachSupported;
-		scopeAttachSupported = supported;
-		if (!prev && supported && attachedScopes.size > 0) {
-			sendScopeFrame('ScopeAttach', [...attachedScopes.values()]);
-		}
-	}
-
 	function sendScopeFrame(atType: 'ScopeAttach' | 'ScopeDetach', scopes: readonly ScopeKey[]): void {
-		if (!scopeAttachSupported || scopes.length === 0 || !ws || ws.readyState !== WebSocket.OPEN) return;
+		if (scopes.length === 0 || !ws || ws.readyState !== WebSocket.OPEN) return;
 		ws.send(
 			JSON.stringify({
 				'@type': atType,
@@ -177,6 +168,7 @@ export function createWebSocketHub(options: WebSocketHubOptions = {}): WebSocket
 			controlHandlers.set(type, set);
 		}
 		set.add(handler);
+		ensureOpen();
 		return () => set!.delete(handler);
 	}
 
@@ -187,6 +179,7 @@ export function createWebSocketHub(options: WebSocketHubOptions = {}): WebSocket
 			atTypeHandlers.set(atType, set);
 		}
 		set.add(handler);
+		ensureOpen();
 		return () => set!.delete(handler);
 	}
 
@@ -253,14 +246,6 @@ export function createWebSocketHub(options: WebSocketHubOptions = {}): WebSocket
 			msg = JSON.parse(raw);
 		} catch (e) {
 			console.error('WebSocket parse error', e);
-			return;
-		}
-		if (typeof msg.type === 'string' && msg.type === 'urn:ietf:params:jmap:error:unknownType') {
-			// Mixed-version gateway compatibility (#555): pre-#552 gateways answer
-			// unrecognized @type frames (such as ScopeAttach/ScopeDetach) with an
-			// RFC 8887 unknownType error. Latch scopeAttachSupported off silently
-			// without logging errors or reconnecting.
-			scopeAttachSupported = false;
 			return;
 		}
 		if (typeof msg.type === 'string' && controlHandlers.has(msg.type)) {
@@ -332,7 +317,7 @@ export function createWebSocketHub(options: WebSocketHubOptions = {}): WebSocket
 			// here on every (re)connect from the live registry).
 			sendPushEnable();
 			// Re-attach the live scope union on initial connect and every reconnect (#555).
-			if (scopeAttachSupported && attachedScopes.size > 0) {
+			if (attachedScopes.size > 0) {
 				sendScopeFrame('ScopeAttach', [...attachedScopes.values()]);
 			}
 			// #222: pushes sent while the socket was down are gone — tell every
@@ -435,7 +420,6 @@ export function createWebSocketHub(options: WebSocketHubOptions = {}): WebSocket
 		subscribeReconnect,
 		subscribeConnectionState,
 		isConnected,
-		setScopeAttachSupported,
 		setAttachedScopes,
 		handleRawMessage,
 		disconnect,
@@ -466,10 +450,6 @@ export function subscribeConnectionState(handler: (connected: boolean) => void):
 
 export function isConnected(): boolean {
 	return defaultHub.isConnected();
-}
-
-export function setScopeAttachSupported(supported: boolean): void {
-	defaultHub.setScopeAttachSupported(supported);
 }
 
 export function setAttachedScopes(scopes: readonly ScopeKey[]): void {

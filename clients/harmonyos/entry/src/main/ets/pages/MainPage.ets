@@ -25,7 +25,7 @@ const DOMAIN: number = 0x0001;
 const PROXY_NAME: string = 'ohosNative';
 const PROXY_METHODS: Array<string> = [
   'ping',
-  'vaultUnlock', 'vaultIsUnlocked', 'vaultListTotp', 'vaultGenerateTotp',
+  'vaultOpen', 'vaultIsUnlocked', 'vaultListTotp', 'vaultGenerateTotp',
   'secureStoreGet', 'secureStoreSet', 'secureStoreRemove',
   'dbOpen', 'dbIsOpen', 'dbExec', 'dbQuery', 'dbWipe',
   'mamGetPolicy', 'mamIsWiped', 'deviceProof',

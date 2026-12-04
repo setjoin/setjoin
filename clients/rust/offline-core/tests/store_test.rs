@@ -3,8 +3,10 @@ use offline_core::OfflineCore;
 use std::sync::Arc;
 
 fn core(dir: &tempfile::TempDir, pass: &str) -> Arc<OfflineCore> {
+    use sha2::{Digest, Sha256};
     let vault = dir.path().join("guard.db").to_string_lossy().to_string();
-    let guard = GuardCore::new(vault, pass.to_string()).expect("vault open");
+    let key: [u8; 32] = Sha256::digest(pass.as_bytes()).into();
+    let guard = GuardCore::new_with_key(vault, key).expect("vault open");
     OfflineCore::new(guard)
 }
 
@@ -426,14 +428,14 @@ const MIGRATIONS_TS: &str =
 /// manifest's statement lists without re-parsing TS.
 fn real_schema_statements() -> Vec<String> {
     const START: &str = "export const MAIL_MIGRATION_MANIFEST";
-    const END: &str = "export const MAIL_U6_ELIGIBILITY_REPLAY";
+    const END: &str = "/** Stable, deterministic JSON";
     let start = MIGRATIONS_TS
         .find(START)
         .expect("migrations.ts must declare `export const MAIL_MIGRATION_MANIFEST`")
         + START.len();
     let end = MIGRATIONS_TS[start..]
         .find(END)
-        .expect("migrations.ts must declare `export const MAIL_U6_ELIGIBILITY_REPLAY` after the manifest")
+        .expect("migrations.ts must declare `stableManifestJson` after the manifest")
         + start;
     let block = &MIGRATIONS_TS[start..end];
     let mut out = Vec::new();
@@ -467,27 +469,6 @@ fn real_mail_schema() -> String {
     batch
 }
 
-/// Extract the legacy eligibility-upgrade ALTER statement from the TS source,
-/// verbatim (same compile-time coupling as `real_mail_schema`): the exact
-/// statement the TS planner (`MAIL_U6_ELIGIBILITY_REPLAY`) appends to the
-/// authorized batch for pre-versioning dev stores.
-fn real_u6_eligibility_upgrade() -> String {
-    const MARKER: &str = "export const MAIL_U6_ELIGIBILITY_REPLAY";
-    let start = MIGRATIONS_TS
-        .find(MARKER)
-        .expect("migrations.ts must declare `export const MAIL_U6_ELIGIBILITY_REPLAY`")
-        + MARKER.len();
-    let rest = &MIGRATIONS_TS[start..];
-    let open = rest
-        .find('"')
-        .expect("U6 replay constant must be a double-quoted string");
-    let rest = &rest[open + 1..];
-    let end = rest
-        .find("\";")
-        .expect("U6 replay constant must close with a quote-semicolon");
-    rest[..end].to_string()
-}
-
 /// Extract the init detection's sqlite_master probe SQL from the TS source,
 /// verbatim: the E4-I detection (migrations.ts `detectMailSchemaVersion`) is a
 /// plain allowlisted SELECT over the store's own schema metadata — reading the
@@ -507,26 +488,6 @@ fn real_init_probe_sql() -> String {
         .find('"')
         .expect("probe string must close with a double quote");
     rest[..end].to_string()
-}
-
-/// Mirror of the TS init detection (migrations.ts `detectMailSchemaVersion`):
-/// given the raw `query()` JSON result of the sqlite_master probe over
-/// recovery_artifacts/optional_jobs/attachment_transfers, decide whether the
-/// legacy eligibility replay must be appended to the authorized batch. `[]`
-/// (fresh store) and recovery_artifacts DDL already naming `eligibility`
-/// (current store) both mean "no upgrade" — only a recovery_artifacts row
-/// whose stored DDL lacks the column is a pre-versioning dev store. The row
-/// is matched by NAME, not position: the probe returns up to three rows.
-fn needs_u6_upgrade(probe_json: &str) -> bool {
-    let rows: Vec<serde_json::Value> =
-        serde_json::from_str(probe_json).expect("probe result must be a JSON row array");
-    let ddl = rows
-        .iter()
-        .filter(|r| r.get("name").and_then(|v| v.as_str()) == Some("recovery_artifacts"))
-        .find_map(|r| r.get("sql"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-    !ddl.is_empty() && !ddl.contains("eligibility")
 }
 
 #[test]
@@ -661,19 +622,14 @@ fn real_init_full_sequence_fresh_store_and_reopen() {
             "[]",
             "fresh store: no recovery_artifacts row yet: {probe_rows}"
         );
-        assert!(!needs_u6_upgrade(&probe_rows), "fresh store: no upgrade");
 
         c.exec_schema_init("mail".into(), schema.clone())
             .expect("REAL mail schema applies through the authorized init path");
 
-        // After init the probe reads the stored DDL — current shape, no upgrade.
+        // After init the probe reads the stored DDL — current shape.
         let probe_rows = c
             .query("mail".into(), probe.clone(), "[]".into())
             .expect("post-init probe");
-        assert!(
-            !needs_u6_upgrade(&probe_rows),
-            "fresh-applied schema is current-shape: {probe_rows}"
-        );
         assert!(
             probe_rows.contains("eligibility"),
             "stored DDL names eligibility: {probe_rows}"
@@ -700,8 +656,8 @@ fn real_init_full_sequence_fresh_store_and_reopen() {
         .query("mail".into(), probe, "[]".into())
         .expect("probe on reopen");
     assert!(
-        !needs_u6_upgrade(&probe_rows),
-        "current-shape store must not be upgraded: {probe_rows}"
+        probe_rows.contains("eligibility"),
+        "stored DDL keeps eligibility: {probe_rows}"
     );
     c.exec_schema_init("mail".into(), schema)
         .expect("idempotent re-init through the authorized path on the fresh connection");
@@ -715,117 +671,6 @@ fn real_init_full_sequence_fresh_store_and_reopen() {
     assert!(
         rows.contains("\"n\":1"),
         "reopened store keeps its data across the real init sequence: {rows}"
-    );
-}
-
-/// r4: the FULL initialization sequence on a PRE-U6 development store — the
-/// first recovery_artifacts shape (no `eligibility` column, plus a pre-existing
-/// row). The probe detects the old shape and the authorized batch applies the
-/// schema + U6 ALTER upgrade IN PLACE: the old row survives with the column
-/// default. The upgrade consumes the connection's one batch (one-shot gate).
-#[test]
-fn real_init_full_sequence_upgrades_pre_u6_store_in_place() {
-    let schema = real_mail_schema();
-    let upgrade = real_u6_eligibility_upgrade();
-    let probe = real_init_probe_sql();
-    assert!(
-        upgrade.starts_with("ALTER TABLE recovery_artifacts ADD COLUMN eligibility"),
-        "extraction must yield the real U6 upgrade statement: {upgrade}"
-    );
-
-    let dir = tempfile::tempdir().unwrap();
-    let c = core(&dir, "pre-u6");
-    let path = dir.path().join("pre-u6.db").to_string_lossy().to_string();
-    c.open_store("mail".into(), path, "standard".into())
-        .expect("open mail store");
-    c.__reset_schema_init_gate_for_tests("mail");
-
-    // Simulate the pre-release U6 store: the first recovery table shape was
-    // created by an EARLIER app version's authorized init. Recreate it through
-    // ordinary single-statement exec (allowlisted CREATE — the ordinary-caller
-    // contract), which — like that earlier session — leaves the one-shot gate
-    // unconsumed for THIS session's init.
-    c.exec(
-        "mail".into(),
-        "CREATE TABLE IF NOT EXISTS recovery_artifacts (\
-         artifact_identity TEXT PRIMARY KEY, message_id TEXT NOT NULL, \
-         account_id TEXT NOT NULL, mailbox_id TEXT NOT NULL, \
-         installation_id TEXT NOT NULL, raw_sha256 TEXT NOT NULL, \
-         raw_size INTEGER NOT NULL, received_at INTEGER NOT NULL, \
-         timeline_generation TEXT NOT NULL, boot_epoch TEXT NOT NULL, \
-         state_watermark TEXT NOT NULL, receipt TEXT NOT NULL, \
-         verified_at INTEGER NOT NULL, retained_until INTEGER, \
-         status TEXT NOT NULL DEFAULT 'covered')"
-            .into(),
-        "[]".into(),
-    )
-    .expect("old-shape table via ordinary exec");
-    c.exec(
-        "mail".into(),
-        "CREATE UNIQUE INDEX IF NOT EXISTS idx_recovery_artifacts_message \
-         ON recovery_artifacts(account_id, message_id, raw_sha256)"
-            .into(),
-        "[]".into(),
-    )
-    .expect("old-shape index via ordinary exec");
-    c.exec(
-        "mail".into(),
-        "INSERT INTO recovery_artifacts (artifact_identity, message_id, account_id, \
-         mailbox_id, installation_id, raw_sha256, raw_size, received_at, \
-         timeline_generation, boot_epoch, state_watermark, receipt, verified_at) \
-         VALUES ('a1', 'm1', 'acc', 'mb', 'inst', 'sha', 5, 100, 'tg', 'be', 'sw', 'rc', 200)"
-            .into(),
-        "[]".into(),
-    )
-    .expect("pre-upgrade row in the old-shape table");
-
-    // FULL init sequence, exactly as the TS layer runs it: probe → detect →
-    // authorized batch (schema + U6 upgrade appended).
-    let probe_rows = c
-        .query("mail".into(), probe, "[]".into())
-        .expect("sqlite_master probe");
-    assert!(
-        needs_u6_upgrade(&probe_rows),
-        "pre-U6 DDL must be detected: {probe_rows}"
-    );
-    c.exec_schema_init("mail".into(), format!("{schema}{upgrade}"))
-        .expect("authorized batch must accept the real schema + U6 ALTER upgrade");
-
-    // The upgrade applied in place: the pre-existing row survives and reads
-    // back the column default.
-    let rows = c
-        .query(
-            "mail".into(),
-            "SELECT eligibility, message_id FROM recovery_artifacts \
-             WHERE artifact_identity = 'a1'"
-                .into(),
-            "[]".into(),
-        )
-        .unwrap();
-    assert!(
-        rows.contains("\"m1\"") && rows.contains("received"),
-        "pre-U6 row survives with the default eligibility: {rows}"
-    );
-    // The store now reads as current-shape (and the batch is consumed).
-    let probe_rows = c
-        .query(
-            "mail".into(),
-            "SELECT sql FROM sqlite_master WHERE type = 'table' \
-             AND name = 'recovery_artifacts'"
-                .into(),
-            "[]".into(),
-        )
-        .unwrap();
-    assert!(
-        !needs_u6_upgrade(&probe_rows),
-        "upgraded store reads as current-shape: {probe_rows}"
-    );
-    let err = c
-        .exec_schema_init("mail".into(), schema)
-        .expect_err("the upgrade consumed this connection's one authorized batch");
-    assert!(
-        err.to_string().contains("one-shot"),
-        "re-init on the SAME connection must hit the one-shot gate: {err}"
     );
 }
 

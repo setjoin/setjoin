@@ -310,8 +310,8 @@ export class BridgeProxy {
   }
 
   // ── Vault ────────────────────────────────────────────────────────────────
-  vaultUnlock(passphrase: string): boolean {
-    return NativeBinding.vaultUnlock(this.vaultDbPath, passphrase);
+  vaultOpen(): boolean {
+    return NativeBinding.vaultOpen(this.vaultDbPath);
   }
   vaultIsUnlocked(): boolean {
     return NativeBinding.vaultIsUnlocked();

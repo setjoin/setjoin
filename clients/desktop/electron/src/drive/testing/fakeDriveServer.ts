@@ -162,7 +162,7 @@ export class FakeDriveServer {
 		const p = url.pathname;
 
 		if (p === '/spaces' && method === 'GET') {
-			return json([...this.spaces.values()].map((s) => ({ ...s, aclMode: 'legacy', aclEpoch: 0 })));
+			return json([...this.spaces.values()].map((s) => ({ ...s, aclMode: 'acl', aclEpoch: 0 })));
 		}
 
 		if (p === '/access-invalidations' && method === 'GET') {

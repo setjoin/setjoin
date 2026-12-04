@@ -36,10 +36,6 @@ pub struct MailMigrationStep {
     pub statements: &'static [&'static str],
 }
 
-/// The pre-versioning dev-store eligibility upgrade (historical U6 replay).
-pub const MAIL_U6_ELIGIBILITY_REPLAY: &str =
-    "ALTER TABLE recovery_artifacts ADD COLUMN eligibility TEXT NOT NULL DEFAULT 'received'";
-
 /// The bundled mail manifest steps (v1 base, v2 optional work) — the SQL
 /// transcription of `MAIL_MIGRATION_MANIFEST` in `$lib/offline/migrations.ts`.
 pub const MAIL_MANIFEST_STEPS: &[MailMigrationStep] = &[
@@ -201,54 +197,34 @@ pub const MAIL_MANIFEST_STEPS: &[MailMigrationStep] = &[
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DetectedSchema {
     pub version: i64,
-    /// True for pre-versioning dev stores whose DDL lacks `eligibility`.
-    pub needs_legacy_eligibility_replay: bool,
-}
-
-fn word_tokens(ddl: &str) -> impl Iterator<Item = &str> {
-    ddl.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
 }
 
 /// Detect the schema generation from the store's own `sqlite_master` DDL — the
 /// exact algorithm of TS `detectMailSchemaVersion`:
 /// - v2 is reported ONLY when BOTH optional-work tables exist (a partially
-///   migrated store must recover by replaying the v2 step);
-/// - v2 is never reported as current while `recovery_artifacts` still lacks
-///   its `eligibility` column (an interrupted legacy init reports the replay).
+///   migrated store must recover by replaying the v2 step).
 pub fn detect_schema_version(conn: &Connection) -> Result<DetectedSchema, OfflineError> {
     let mut stmt = conn.prepare(
-        "SELECT name, sql FROM sqlite_master WHERE type IN ('table') \
+        "SELECT name FROM sqlite_master WHERE type IN ('table') \
          AND name IN ('recovery_artifacts','optional_jobs','attachment_transfers')",
     )?;
     let mut names: Vec<String> = Vec::new();
-    let mut recovery_ddl = String::new();
     let mut rows = stmt.query([])?;
     while let Some(row) = rows.next()? {
-        let name: String = row.get(0)?;
-        let sql: String = row.get::<_, Option<String>>(1)?.unwrap_or_default();
-        if name == "recovery_artifacts" {
-            recovery_ddl = sql;
-        }
-        names.push(name);
+        names.push(row.get(0)?);
     }
     let has = |n: &str| names.iter().any(|x| x == n);
-    let legacy_eligibility_missing =
-        has("recovery_artifacts") && !word_tokens(&recovery_ddl).any(|t| t == "eligibility");
     if has("optional_jobs") && has("attachment_transfers") {
         return Ok(DetectedSchema {
             version: MAIL_SCHEMA_VERSION,
-            needs_legacy_eligibility_replay: legacy_eligibility_missing,
         });
     }
     if has("recovery_artifacts") {
-        if legacy_eligibility_missing {
-            return Ok(DetectedSchema { version: 0, needs_legacy_eligibility_replay: true });
-        }
         // A store at v1 (or an interrupted v2 with one optional table) replays
         // the v2 step; every statement is idempotent IF NOT EXISTS.
-        return Ok(DetectedSchema { version: 1, needs_legacy_eligibility_replay: false });
+        return Ok(DetectedSchema { version: 1 });
     }
-    Ok(DetectedSchema { version: 0, needs_legacy_eligibility_replay: false })
+    Ok(DetectedSchema { version: 0 })
 }
 
 /// Admission refusal causes (mirror of the TS `MigrationRefusalReason`; the
@@ -274,12 +250,10 @@ impl std::fmt::Display for MigrationRefusal {
     }
 }
 
-/// The admitted migration plan: ordered steps plus the legacy replay, with the
-/// version the store ends at.
+/// The admitted migration plan: ordered steps with the version the store ends at.
 #[derive(Debug, PartialEq, Eq)]
 pub struct MigrationPlan {
     pub steps: Vec<&'static MailMigrationStep>,
-    pub legacy_replays: &'static [&'static str],
     pub resulting_version: i64,
 }
 
@@ -314,19 +288,11 @@ pub fn plan_migration(
     if detected.version < 2 && target_version >= 2 {
         steps.push(&MAIL_MANIFEST_STEPS[1]);
     }
-    // The replay rides whenever the store actually lacks the eligibility
-    // column — including an interrupted legacy init that already created the
-    // optional tables ("at v2" never implies "replay done").
-    let legacy_replays: &'static [&'static str] = if detected.needs_legacy_eligibility_replay {
-        &[MAIL_U6_ELIGIBILITY_REPLAY]
-    } else {
-        &[]
-    };
     let resulting_version = steps
         .last()
         .map(|s| s.target_version)
         .unwrap_or(detected.version.max(target_version));
-    Ok(MigrationPlan { steps, legacy_replays, resulting_version })
+    Ok(MigrationPlan { steps, resulting_version })
 }
 
 /// Commit ONE transaction: the given statements plus the version row.
@@ -375,9 +341,6 @@ pub fn apply_migrations(
     for step in &plan.steps {
         commit_step(conn, step.statements, Some(step.target_version))?;
     }
-    if !plan.legacy_replays.is_empty() {
-        commit_step(conn, plan.legacy_replays, Some(plan.resulting_version))?;
-    }
     Ok(plan.resulting_version)
 }
 
@@ -404,41 +367,28 @@ mod tests {
 
     #[test]
     fn planner_refuses_unknown_ahead_downgrade_and_foreign_apps() {
-        let fresh = DetectedSchema { version: 0, needs_legacy_eligibility_replay: false };
+        let fresh = DetectedSchema { version: 0 };
         assert_eq!(plan_migration("drive", &fresh, 2), Err(MigrationRefusal::ForeignApp));
         assert_eq!(plan_migration("mail", &fresh, 0), Err(MigrationRefusal::UnknownVersion));
         assert_eq!(plan_migration("mail", &fresh, 3), Err(MigrationRefusal::AheadVersion));
-        let current = DetectedSchema { version: 2, needs_legacy_eligibility_replay: false };
+        let current = DetectedSchema { version: 2 };
         assert_eq!(plan_migration("mail", &current, 1), Err(MigrationRefusal::Downgrade));
     }
 
     #[test]
-    fn planner_plans_fresh_v1_and_current_stores_with_legacy_replay() {
-        let fresh = DetectedSchema { version: 0, needs_legacy_eligibility_replay: false };
+    fn planner_plans_fresh_v1_and_current_stores() {
+        let fresh = DetectedSchema { version: 0 };
         let plan = plan_migration("mail", &fresh, 2).expect("fresh plan");
         assert_eq!(plan.steps.iter().map(|s| s.target_version).collect::<Vec<_>>(), vec![1, 2]);
-        assert!(plan.legacy_replays.is_empty());
         assert_eq!(plan.resulting_version, 2);
 
-        let v1 = DetectedSchema { version: 1, needs_legacy_eligibility_replay: false };
+        let v1 = DetectedSchema { version: 1 };
         let plan = plan_migration("mail", &v1, 2).expect("v1 plan");
         assert_eq!(plan.steps.iter().map(|s| s.target_version).collect::<Vec<_>>(), vec![2]);
 
-        let current = DetectedSchema { version: 2, needs_legacy_eligibility_replay: false };
+        let current = DetectedSchema { version: 2 };
         let plan = plan_migration("mail", &current, 2).expect("current plan");
         assert!(plan.steps.is_empty());
-        assert_eq!(plan.resulting_version, 2);
-
-        // Legacy dev store: replay rides from version 0 AND from an "at v2"
-        // store whose eligibility column never landed (interrupted legacy init).
-        let legacy = DetectedSchema { version: 0, needs_legacy_eligibility_replay: true };
-        let plan = plan_migration("mail", &legacy, 2).expect("legacy plan");
-        assert_eq!(plan.legacy_replays.len(), 1);
-        assert!(plan.legacy_replays[0].contains("ALTER TABLE recovery_artifacts"));
-        let at_v2 = DetectedSchema { version: 2, needs_legacy_eligibility_replay: true };
-        let plan = plan_migration("mail", &at_v2, 2).expect("v2+replay plan");
-        assert!(plan.steps.is_empty());
-        assert_eq!(plan.legacy_replays.len(), 1);
         assert_eq!(plan.resulting_version, 2);
     }
 
@@ -512,47 +462,6 @@ mod tests {
         assert_eq!(v, 2);
         let detected = detect_schema_version(&c).expect("detect");
         assert_eq!(detected.version, 2);
-    }
-
-    #[test]
-    fn legacy_dev_store_gains_the_eligibility_column_through_the_public_path() {
-        let dir = tempfile::tempdir().expect("tmpdir");
-        let c = Connection::open(dir.path().join("m.db")).expect("open");
-        // Legacy-era table WITHOUT the eligibility column: the historical U6
-        // DDL shape — otherwise identical to the v1 manifest statement (the
-        // indexes over account/message/sha/received columns already existed).
-        let v1_recovery = MAIL_MANIFEST_STEPS[0]
-            .statements
-            .iter()
-            .find(|s| s.contains("CREATE TABLE IF NOT EXISTS recovery_artifacts"))
-            .expect("v1 recovery DDL");
-        let legacy_ddl: String = v1_recovery
-            .lines()
-            .filter(|line| !line.contains("eligibility"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        c.execute_batch(&legacy_ddl).expect("legacy table");
-        let detected = detect_schema_version(&c).expect("detect");
-        assert_eq!(detected.version, 0);
-        assert!(detected.needs_legacy_eligibility_replay);
-        let v = apply_migrations(&c, "mail", 2).expect("apply over legacy");
-        assert_eq!(v, 2);
-        // The eligibility column now exists in the live DDL (the same source
-        // detection reads) and no longer reports a needed replay.
-        let ddl: String = c
-            .query_row(
-                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'recovery_artifacts'",
-                [],
-                |r| r.get(0),
-            )
-            .expect("live DDL");
-        assert!(
-            word_tokens(&ddl).any(|t| t == "eligibility"),
-            "replay added the eligibility column: {ddl}"
-        );
-        let detected = detect_schema_version(&c).expect("detect");
-        assert_eq!(detected.version, 2);
-        assert!(!detected.needs_legacy_eligibility_replay);
     }
 
     #[test]

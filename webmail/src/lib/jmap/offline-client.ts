@@ -15,12 +15,9 @@
 // Native: offline writes route through the SQLCipher transactional outbox
 // (store-native.ts enqueueOptimisticEdit) — one atomic tx per op (BEGIN +
 // optional cache UPDATE + action_queue INSERT + COMMIT; rolls back on failure).
-// Browser: online-only by design; $lib/db/offline is kept for isOnline /
-// onNetworkChange only — the IndexedDB action_queue is dead for this path.
-// ponytail: SyncIssuesInspector still calls queueAction (IndexedDB) for retry;
-// fix that to use the store's enqueueOptimisticEdit when native pre-#2b.
+// Browser: online-only by design; connectivity checks live in $lib/offline/network.
 
-import { isOnline, onNetworkChange } from '$lib/db/offline';
+import { isOnline, onNetworkChange } from '$lib/offline/network';
 import {
 	emailSet as onlineEmailSet,
 	emailSubmissionSet as onlineEmailSubmissionSet,

@@ -60,12 +60,11 @@ export function buildBridgeShimScript(): string {
     },
 
     vault: {
-      version: 1,
-      unlock: function (passphrase) { return ok(native.vaultUnlock(passphrase)); },
+      version: 2,
+      open: function () { return ok(native.vaultOpen()); },
       isUnlocked: function () { return ok(native.vaultIsUnlocked()); },
       listTotp: function () { return ok(JSON.parse(native.vaultListTotp())); },
       generateTotp: function (id) { return ok(native.vaultGenerateTotp(id)); },
-      unlockPassphrase: function (passphrase) { return ok(native.vaultUnlock(passphrase)); },
       unlockBiometric: function () { return ok(false); },
       isEnrolled: function () { return ok(false); },
     },

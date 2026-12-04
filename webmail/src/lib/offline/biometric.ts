@@ -31,15 +31,18 @@ export async function isBiometricEnrolled(): Promise<boolean> {
 }
 
 /**
- * Prompt the OS biometric sheet, then open the mail store (runs the schema
- * migration). Returns 'ok' | 'failed' | 'cancelled'. On 'ok' announces
- * offline.live.unlocked so screen-readers hear the result.
+ * Unlock the vault via biometric prompt (when enrolled) or OS-keystore DeviceUnlock
+ * custody (`vault.open()`), then open the mail store (runs the schema migration).
+ * Returns 'ok' | 'failed' | 'cancelled'. On 'ok' announces offline.live.unlocked
+ * so screen-readers hear the result.
  */
 export async function unlockMail(): Promise<'ok' | 'failed' | 'cancelled'> {
 	if (!isOfflineAvailable()) return 'cancelled';
 	try {
-		const v = vault()!;
-		const success = await v.unlockBiometric();
+		const v = vault();
+		if (!v) return 'failed';
+		const enrolled = await isBiometricEnrolled();
+		const success = enrolled ? await v.unlockBiometric() : await v.open();
 		if (!success) return 'failed';
 		// Open (+ migrate schema) through the store's init() so the schema
 		// migration runs atomically with the db.open call.
@@ -52,27 +55,6 @@ export async function unlockMail(): Promise<'ok' | 'failed' | 'cancelled'> {
 		console.debug('[biometric] unlockMail error', e);
 		offline.announce('offline.live.unlock_failed');
 		return 'failed';
-	}
-}
-
-/**
- * Verify a passphrase against the mail store key.
- * Returns 'ok' | 'wrong'. Never throws raw errors to the UI.
- */
-export async function unlockWithPassphrase(passphrase: string): Promise<'ok' | 'wrong'> {
-	if (!isOfflineAvailable()) return 'wrong';
-	try {
-		const v = vault()!;
-		const success = await v.unlockPassphrase(passphrase);
-		if (!success) return 'wrong';
-		const store = getStore();
-		if (store) await store.init();
-		offline.setLockState('unlocked');
-		offline.announce('offline.live.unlocked');
-		return 'ok';
-	} catch (e) {
-		console.debug('[biometric] unlockWithPassphrase error', e);
-		return 'wrong';
 	}
 }
 

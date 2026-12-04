@@ -61,18 +61,29 @@ fn session_offline() -> napi::Result<Arc<OfflineCore>> {
 
 // ── Vault (guard-core) ──────────────────────────────────────────────────────
 
-/// Open or create the vault with `passphrase`. Returns `false` (not an error) on
-/// a wrong passphrase / open failure — mirrors `bridge.rs::vault_unlock`.
-///
-/// Zeroization (NATIVE-SECRET-NOT-ZEROIZED): this boundary's copy of the
-/// passphrase is scrubbed on drop on every path. The clone handed to
-/// capability-session is that crate's boundary; the JS-side string is
-/// GC-managed and inherently unscrubbable from Rust (documented residual).
-#[napi]
-pub fn vault_unlock(db_path: String, passphrase: String) -> napi::Result<bool> {
-    let passphrase = Zeroizing::new(passphrase);
+/// Open or provision the Guard vault using an injected `SecureStore` (for tests
+/// and platform wrappers). Returns `true` on success.
+#[cfg_attr(not(test), allow(dead_code))]
+fn vault_open_with_store(
+    db_path: String,
+    store: &dyn guard_core::SecureStore,
+) -> napi::Result<bool> {
     let mut session = session_slot().lock().map_err(|_| poisoned())?;
-    Ok(session.unlock(db_path, (*passphrase).clone()))
+    session
+        .open_keystore(db_path, store, "Unlock Setjoin")
+        .map_err(|e| napi::Error::from_reason(e.to_string()))
+}
+
+/// Open or provision the Guard vault via the platform OS keystore (Model M)
+/// with `DeviceUnlock` custody — no passphrase.
+#[napi]
+pub fn vault_open(db_path: String) -> napi::Result<bool> {
+    #[cfg(target_env = "ohos")]
+    let store: &dyn guard_core::SecureStore = &crate::huks::HuksSecureStore::new();
+    #[cfg(not(target_env = "ohos"))]
+    let store: &dyn guard_core::SecureStore =
+        guard_core::securestore::platform_secure_store();
+    vault_open_with_store(db_path, store)
 }
 
 /// Whether the vault is currently unlocked this session.

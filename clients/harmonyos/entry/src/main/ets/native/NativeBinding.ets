@@ -15,7 +15,7 @@
 import ohosNative from 'libohos_native.so';
 
 interface OhosNativeModule {
-  vaultUnlock(dbPath: string, passphrase: string): boolean;
+  vaultOpen(dbPath: string): boolean;
   vaultIsUnlocked(): boolean;
   vaultListTotp(): Array<TotpEntryNative>;
   vaultGenerateTotp(id: string): string;
@@ -69,8 +69,8 @@ const native = ohosNative as OhosNativeModule;
 
 export class NativeBinding {
   // ── Vault (guard-core) ─────────────────────────────────────────────────
-  static vaultUnlock(dbPath: string, passphrase: string): boolean {
-    return native.vaultUnlock(dbPath, passphrase);
+  static vaultOpen(dbPath: string): boolean {
+    return native.vaultOpen(dbPath);
   }
   static vaultIsUnlocked(): boolean {
     return native.vaultIsUnlocked();

@@ -26,7 +26,10 @@ describe('PersonCard', () => {
 		expect(screen.getByRole('dialog')).toHaveTextContent('Engineer·R&D');
 		expect(await screen.findByText('Direct Manager')).toBeInTheDocument();
 		expect(screen.getByRole('link', { name: 'View profile' })).toHaveAttribute('href', '/directory');
-		expect(fetch).toHaveBeenCalledWith('/auth/me/org-chart?userId=u%2F7', { credentials: 'include' });
+		expect(fetch).toHaveBeenCalledWith(
+			'/auth/me/org-chart?userId=u%2F7',
+			expect.objectContaining({ credentials: 'include' }),
+		);
 	});
 
 	it.each([

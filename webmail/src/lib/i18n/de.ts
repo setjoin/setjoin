@@ -894,9 +894,6 @@ const de: Record<string, string> = {
   "settings.undo_10s": "10 Sekunden",
   "settings.undo_30s": "30 Sekunden",
   "settings.snooze_morning": "„Morgen früh“-Erinnerungszeit",
-  "settings.bundle_newsletters": "Newsletter bündeln",
-  "settings.bundle_newsletters_desc":
-    "Nachrichten mit Newsletters-Tag in einer täglichen Zeile gruppieren",
   "settings.keyboard_shortcuts": "Tastaturkürzel",
   "settings.keyboard_shortcuts_desc":
     "e Archivieren · s Erinnern · c Verfassen · / Suche",
@@ -3252,11 +3249,6 @@ const de: Record<string, string> = {
     "Überprüfung fehlgeschlagen. Bitte erneut versuchen.",
   "offline.unlock.cancelled": "Entsperren abgebrochen.",
   "offline.unlock.retry": "Erneut versuchen",
-  "offline.unlock.use_passphrase": "Stattdessen Passphrase verwenden",
-  "offline.unlock.passphrase_label": "Passphrase",
-  "offline.unlock.passphrase_cta": "Entsperren",
-  "offline.unlock.passphrase_wrong":
-    "Passphrase stimmt nicht überein. Ihre E-Mails sind sicher — bitte erneut versuchen.",
   "offline.unlock.locked_inbox": "Ihre Offline-Mail ist gesperrt",
   "offline.unlock.locked_hint":
     "Entsperren Sie, um heruntergeladene E-Mails zu lesen, zu suchen und zu sortieren.",

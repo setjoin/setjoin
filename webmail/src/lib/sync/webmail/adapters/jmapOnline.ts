@@ -5,8 +5,7 @@
 // - CalendarApp, ContactsApp, TasksApp (`debounceMs: 0`) & RemindersWindow
 //   (`debounceMs: 500`) — all gain reconnect catch-up via SyncCoordinator.
 
-import type { InboxStore } from '$lib/stores/inboxStore.svelte';
-import type { PushChanges } from '$lib/stores/pushHandler.svelte';
+import type { InboxStore, PushChanges } from '$lib/stores/inboxStore.svelte';
 import type { ScopeRevokedEvent, StepOutcome, SyncScopeAdapter, SyncStepContext } from '../../core/types.js';
 
 export const INBOX_DEBOUNCE_MS = 300;

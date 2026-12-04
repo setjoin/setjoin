@@ -210,10 +210,6 @@ export const MAIL_MIGRATION_MANIFEST: MailMigrationManifest = {
 	],
 };
 
-/** The pre-versioning dev-store eligibility upgrade (historical U6 replay). */
-export const MAIL_U6_ELIGIBILITY_REPLAY =
-	"ALTER TABLE recovery_artifacts ADD COLUMN eligibility TEXT NOT NULL DEFAULT 'received';";
-
 /** Stable, deterministic JSON for digest binding (sorted keys, no whitespace). */
 export function stableManifestJson(value: unknown): string {
 	return JSON.stringify(value, (_key, val) => {
@@ -243,8 +239,6 @@ export const BUNDLED_MANIFEST_DIGEST = migrationManifestDigest(MAIL_MIGRATION_MA
 /** Detection of the current on-disk schema generation. */
 export interface DetectedSchema {
 	version: number;
-	/** True for pre-versioning dev stores whose DDL lacks `eligibility`. */
-	needsLegacyEligibilityReplay: boolean;
 }
 
 export type MigrationRefusalReason =
@@ -255,7 +249,7 @@ export type MigrationRefusalReason =
 	| 'foreign-app';
 
 export type MigrationPlan =
-	| { kind: 'ok'; steps: readonly MailMigrationStep[]; legacyReplays: readonly string[] }
+	| { kind: 'ok'; steps: readonly MailMigrationStep[] }
 	| { kind: 'refused'; reason: MigrationRefusalReason };
 
 /**
@@ -294,14 +288,7 @@ export function planMigration(
 		if (!v2) return { kind: 'refused', reason: 'unknown-version' };
 		steps.push(v2);
 	}
-	// The replay rides whenever the store actually lacks the eligibility
-	// column — including an interrupted legacy init that already created the
-	// optional tables (E4-I Astra correction: the replay is composed after
-	// both optional tables, so "at v2" never implies "replay done").
-	const legacyReplays = current.needsLegacyEligibilityReplay
-		? [MAIL_U6_ELIGIBILITY_REPLAY]
-		: [];
-	return { kind: 'ok', steps, legacyReplays };
+	return { kind: 'ok', steps };
 }
 
 /**
@@ -310,16 +297,10 @@ export function planMigration(
  * rejected by shell gates. Fresh stores have no rows; versioned stores are
  * recognized by their newest migration's artifacts.
  *
- * E4-I Astra corrections: v2 is reported ONLY when BOTH optional-work tables
+ * E4-I Astra correction: v2 is reported ONLY when BOTH optional-work tables
  * exist. Detecting v2 from either table alone hid partially-migrated stores
  * (an interrupted v2 step) from recovery — the migration then replays and
- * completes instead of missing a table forever. AND v2 is never reported as
- * fully current while `recovery_artifacts` still lacks its `eligibility`
- * column: the legacy eligibility replay is composed AFTER both optional
- * tables, so an interrupted legacy init can leave optional tables present
- * with the replay still missing — that store reports
- * `needsLegacyEligibilityReplay` and the replay is applied on open instead
- * of being mistaken for a current store.
+ * completes instead of missing a table forever.
  */
 export async function detectMailSchemaVersion(db: OfflineDbBridge): Promise<DetectedSchema> {
 	const rows = await db.query<{ name: string; sql: string | null }>(
@@ -327,23 +308,15 @@ export async function detectMailSchemaVersion(db: OfflineDbBridge): Promise<Dete
 		"SELECT name, sql FROM sqlite_master WHERE type IN ('table') AND name IN ('recovery_artifacts','optional_jobs','attachment_transfers')",
 	);
 	const names = new Set(rows.map((row) => row.name));
-	const legacyEligibilityMissing = ((): boolean => {
-		if (!names.has('recovery_artifacts')) return false;
-		const ddl = rows.find((row) => row.name === 'recovery_artifacts')?.sql ?? '';
-		return !/\beligibility\b/.test(ddl);
-	})();
 	if (names.has('optional_jobs') && names.has('attachment_transfers')) {
-		return { version: MAIL_SCHEMA_VERSION, needsLegacyEligibilityReplay: legacyEligibilityMissing };
+		return { version: MAIL_SCHEMA_VERSION };
 	}
 	if (names.has('recovery_artifacts')) {
-		if (legacyEligibilityMissing) {
-			return { version: 0, needsLegacyEligibilityReplay: true };
-		}
 		// A store at v1 (or an interrupted v2 with one optional table) replays
 		// the v2 step; every statement is idempotent IF NOT EXISTS.
-		return { version: 1, needsLegacyEligibilityReplay: false };
+		return { version: 1 };
 	}
-	return { version: 0, needsLegacyEligibilityReplay: false };
+	return { version: 0 };
 }
 
 /**
@@ -359,7 +332,6 @@ export function legacySchemaInitSql(detected: DetectedSchema): string {
 	}
 	const statements: string[] = [];
 	for (const step of plan.steps) statements.push(...step.statements);
-	statements.push(...plan.legacyReplays);
 	return statements.map((statement) => `${statement};`).join('\n');
 }
 
@@ -389,7 +361,7 @@ export async function applyMailMigrations(db: OfflineDbBridge): Promise<Migratio
 		const result = await db.migrateStore('mail', MAIL_SCHEMA_VERSION);
 		return { version: result.version, via: 'migrateStore' };
 	}
-	if (detected.version >= MAIL_SCHEMA_VERSION && !detected.needsLegacyEligibilityReplay) {
+	if (detected.version >= MAIL_SCHEMA_VERSION) {
 		// E4-I Astra correction: an already-current store re-opens cleanly.
 		// Issuing the empty composed batch consumed the one-shot seam (and is
 		// rejected by the native entry), breaking every later reopen.

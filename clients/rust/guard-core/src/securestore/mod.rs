@@ -5,7 +5,7 @@
 //! Android Keystore / HUKS) land in P1–P4; `FakeSecureStore` (fake.rs) backs
 //! the P0 core tests.
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-utils"))]
 pub mod fake;
 
 /// Secure Enclave backend (F10 iOS spike + F13/P2 macOS, consolidated F18).
@@ -22,6 +22,49 @@ pub mod apple;
 #[cfg(any(target_os = "ios", target_os = "macos"))]
 #[allow(unused_imports)] // public API surface, consumed when wired in P1
 pub use apple::AppleSecureStore;
+
+#[cfg(target_os = "windows")]
+pub mod windows;
+#[cfg(target_os = "windows")]
+pub use windows::WindowsSecureStore;
+
+#[cfg(target_os = "linux")]
+pub mod linux;
+#[cfg(target_os = "linux")]
+pub use linux::LinuxSecureStore;
+
+#[cfg(target_os = "android")]
+pub mod android;
+#[cfg(target_os = "android")]
+pub use android::AndroidSecureStore;
+
+/// Returns the platform's hardware/OS `SecureStore` implementation for Model M
+/// vault key custody.
+///
+/// Note: HarmonyOS (`target_env = "ohos"`) uses `ohos_native::huks::HuksSecureStore`
+/// directly in `native-shared`.
+pub fn platform_secure_store() -> &'static dyn SecureStore {
+    #[cfg(any(target_os = "ios", target_os = "macos"))]
+    {
+        static STORE: AppleSecureStore = AppleSecureStore;
+        &STORE
+    }
+    #[cfg(target_os = "windows")]
+    {
+        static STORE: WindowsSecureStore = WindowsSecureStore::new();
+        &STORE
+    }
+    #[cfg(target_os = "linux")]
+    {
+        static STORE: LinuxSecureStore = LinuxSecureStore::new();
+        &STORE
+    }
+    #[cfg(target_os = "android")]
+    {
+        static STORE: AndroidSecureStore = AndroidSecureStore::new();
+        &STORE
+    }
+}
 
 /// How the OS keystore gates release of the wrapped vault key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

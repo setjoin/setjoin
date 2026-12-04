@@ -11,8 +11,6 @@ pub enum GuardError {
     Crypto(String),
     #[error("not found")]
     NotFound,
-    #[error("wrong passphrase")]
-    WrongPassphrase,
     /// Secure-store KEK invalidated (biometric enrolment changed) — open fell back to device-unlock; UI should offer re-enrol.
     #[error("secure store invalidated")]
     BiometricInvalidated,

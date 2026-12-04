@@ -3,10 +3,15 @@
 // with a `run()` entry point annotated `tauri::mobile_entry_point`. `main.rs`
 // stays a thin binary wrapper so desktop builds are unaffected. See
 // `Cargo.toml`'s `[lib]` block (crate-type = staticlib/cdylib/rlib).
+#[cfg_attr(not(any(target_os = "ios", target_os = "android")), allow(dead_code))]
 mod bridge;
+#[cfg_attr(not(any(target_os = "ios", target_os = "android")), allow(dead_code))]
 mod bridge_js;
+#[cfg_attr(not(any(target_os = "ios", target_os = "android")), allow(dead_code))]
 mod mam;
+#[cfg_attr(not(any(target_os = "ios", target_os = "android")), allow(dead_code))]
 mod mam_lifecycle;
+#[cfg_attr(not(any(target_os = "ios", target_os = "android")), allow(dead_code))]
 mod mam_lifecycle_owner;
 
 // C2 cfg(mobile) — target-checked post-init: platform screenshot-block glue,
@@ -19,8 +24,10 @@ mod mam_ios;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod push;
 
+#[cfg(any(target_os = "ios", target_os = "android"))]
 use std::sync::Arc;
 
+#[cfg(any(target_os = "ios", target_os = "android"))]
 use tauri::{generate_handler, Manager, RunEvent, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 
 // One shell-owned command list expands both the production Tauri dispatcher
@@ -29,7 +36,7 @@ use tauri::{generate_handler, Manager, RunEvent, WebviewUrl, WebviewWindowBuilde
 macro_rules! with_native_commands {
     ($consumer:ident) => {
         $consumer![
-            bridge::vault_unlock,
+            bridge::vault_open,
             bridge::vault_is_unlocked,
             bridge::vault_list_totp,
             bridge::vault_generate_totp,
@@ -88,6 +95,7 @@ macro_rules! project_command_names {
 #[cfg(test)]
 pub(crate) const REGISTERED_NATIVE_COMMANDS: &[&str] = with_native_commands!(project_command_names);
 
+#[cfg(any(target_os = "ios", target_os = "android"))]
 #[cfg_attr(
     any(target_os = "ios", target_os = "android"),
     tauri::mobile_entry_point

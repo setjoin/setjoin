@@ -41,6 +41,7 @@
 // store carries no editor lifecycle.
 
 import { get } from 'svelte/store';
+import { typedFetch } from '$lib/http';
 import { sanitizeOutboundHTML } from '$lib/sanitize';
 import { galSearch, sha256Hex, putBlob, loadSession, emailGet } from '$lib/jmap/client';
 import { emailSet, emailSubmissionSet } from '$lib/jmap/offline-client';
@@ -648,11 +649,11 @@ export class ComposeStore {
 		params.set('recipients', allRecipients);
 		if (this.fromEmail) params.set('from', this.fromEmail);
 		try {
-			const res = await fetch(`/auth/me/mailtips?${params.toString()}`);
-			if (res.ok) {
-				const data = await res.json();
-				this.mailtipsWarnings = data.warnings ?? [];
-			}
+			const data = await typedFetch<{ warnings?: any[] }>(
+				`/auth/me/mailtips?${params.toString()}`,
+				{ loginRedirect: null },
+			);
+			this.mailtipsWarnings = data.warnings ?? [];
 		} catch {
 			this.mailtipsWarnings = [];
 		}
@@ -680,7 +681,13 @@ export class ComposeStore {
 			.map((s) => s.trim())
 			.filter(Boolean);
 		try {
-			const res = await fetch('/auth/me/dlp-check', {
+			const tip = await typedFetch<{
+				violated: boolean;
+				policyId?: number;
+				policyName?: string;
+				action?: string;
+				reasonKind?: string;
+			}>('/auth/me/dlp-check', {
 				method: 'POST',
 				headers: { 'Content-Type': 'application/json' },
 				body: JSON.stringify({
@@ -688,9 +695,10 @@ export class ComposeStore {
 					subject: this.subject,
 					bodyText: this.bodyText,
 					bodyHtml: this.bodyHtml
-				})
+				}),
+				loginRedirect: null,
 			});
-			if (res.ok && seq === this.#dlpSeq) this.dlpTip = await res.json();
+			if (seq === this.#dlpSeq) this.dlpTip = tip;
 		} catch {
 			/* advisory: keep the last known tip */
 		}

@@ -1,4 +1,5 @@
 import { getNative, isNative, hasCapability } from '$lib/native';
+import { httpRequest, typedFetch } from '$lib/http';
 
 // Web Push subscribe flow (QoL #9). H5 binding: this module NEVER calls
 // Notification.requestPermission() on its own initiative — every exported
@@ -54,9 +55,10 @@ export async function enablePushNotifications(): Promise<PushPermissionState> {
 	}
 	if (permission !== 'granted') return permission === 'denied' ? 'denied' : 'not-asked';
 
-	const keyRes = await fetch('/auth/push/vapid-key', { credentials: 'include' });
-	if (!keyRes.ok) throw new Error('push not configured on this server');
-	const { vapid_public_key: vapidKey } = await keyRes.json();
+	const { vapid_public_key: vapidKey } = await typedFetch<{ vapid_public_key: string }>(
+		'/auth/push/vapid-key',
+		{ onError: () => 'push not configured on this server' },
+	);
 
 	const registration = await navigator.serviceWorker.ready;
 	let subscription = await registration.pushManager.getSubscription();
@@ -70,17 +72,16 @@ export async function enablePushNotifications(): Promise<PushPermissionState> {
 		});
 	}
 
-	const res = await fetch('/auth/device/register', {
+	await httpRequest('/auth/device/register', {
 		method: 'POST',
-		credentials: 'include',
 		headers: { 'Content-Type': 'application/json' },
 		body: JSON.stringify({
 			provider: 'webpush',
 			push_token: JSON.stringify(subscription),
 			device_name: navigator.userAgent.slice(0, 120),
 		}),
+		onError: () => 'failed to register push subscription',
 	});
-	if (!res.ok) throw new Error('failed to register push subscription');
 
 	return 'granted';
 }
@@ -123,16 +124,20 @@ export async function registerNativePush(): Promise<boolean> {
 	const devicePublicKey = await native.pushDevicePublicKey();
 	if (!devicePublicKey) return false; // vault locked — no key to register
 
-	const res = await fetch('/auth/device/register', {
-		method: 'POST',
-		credentials: 'include',
-		headers: { 'Content-Type': 'application/json' },
-		body: JSON.stringify({
-			provider,
-			push_token: pushToken,
-			device_public_key: devicePublicKey,
-			device_name: navigator.userAgent.slice(0, 120),
-		}),
-	});
-	return res.ok;
+	try {
+		await httpRequest('/auth/device/register', {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({
+				provider,
+				push_token: pushToken,
+				device_public_key: devicePublicKey,
+				device_name: navigator.userAgent.slice(0, 120),
+			}),
+			loginRedirect: null,
+		});
+		return true;
+	} catch {
+		return false;
+	}
 }

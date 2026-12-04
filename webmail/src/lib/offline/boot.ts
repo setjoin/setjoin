@@ -88,8 +88,7 @@ import { emailChanges, emailGetWithState, emailQuery, JmapMethodError } from '$l
 import { normalizeBridgeCapabilitySnapshot, type RolloutMode } from './work-contract';
 import type { AutomaticNetworkPolicy } from './eligibility';
 import type { E5AttachmentPrefetchPref as AttachmentPrefetchPolicy } from './e5Settings';
-import type { AuthUser } from '$lib/stores/auth';
-import { accountIdentity } from '$lib/db/offline';
+import { authIdentity, type AuthUser } from '$lib/stores/auth';
 
 /**
  * The Electron-facing saturation surface: the composed webmail installs this
@@ -821,7 +820,7 @@ export function composeOfflineCoordinatorForSession(
 	user: AuthUser | null,
 	deps?: OfflineCoordinatorDeps,
 ): (() => void) | undefined {
-	const accountId = accountIdentity(user);
+	const accountId = user ? authIdentity(user) : null;
 	if (accountId === null) return undefined;
 	const parsed = readSessionOfflineGrant(session);
 	if (parsed !== null && parsed.syncQos.mode === 'off') state.lastInertReason = 'inert-mode-off';

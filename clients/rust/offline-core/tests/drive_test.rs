@@ -17,7 +17,7 @@ fn policy_guard() -> MutexGuard<'static, ()> {
 
 fn core(dir: &tempfile::TempDir) -> Arc<OfflineCore> {
     let vault = dir.path().join("guard.db").to_string_lossy().to_string();
-    let guard = GuardCore::new(vault, "pw".into()).expect("vault");
+    let guard = GuardCore::new_with_key(vault, [0x42u8; 32]).expect("vault");
     let c = OfflineCore::new(guard);
     let db = dir
         .path()

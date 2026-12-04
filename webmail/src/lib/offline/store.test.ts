@@ -339,28 +339,6 @@ describe('offline store interface', () => {
 		}
 	});
 
-	it('init() upgrades a pre-U6 recovery_artifacts store through the authorized batch (r4)', async () => {
-		const fake = fakeDb();
-		// Pre-release U6 shape: the first recovery table (no `eligibility` column)
-		// — the stored DDL the probe reads back from sqlite_master.
-		fake.setRecoveryDdl(
-			"CREATE TABLE recovery_artifacts (artifact_identity TEXT PRIMARY KEY, message_id TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'covered')",
-		);
-		(window as never as { setjoinNative: { db: ReturnType<typeof fakeDb> } }).setjoinNative = { db: fake };
-		const { getStore: gs } = await import('./store');
-		await gs()!.init();
-		// The upgrade rides the ONE authorized batch (ALTER is batch-valid)…
-		const initCalls = fake.execSchemaInit.mock.calls as unknown[][];
-		expect(initCalls).toHaveLength(1);
-		expect(String(initCalls[0][1])).toContain(
-			'ALTER TABLE recovery_artifacts ADD COLUMN eligibility',
-		);
-		// …never through ordinary exec, and never via PRAGMA.
-		for (const [sql] of fake.exec.mock.calls as unknown[][]) {
-			expect(String(sql)).not.toMatch(/ALTER|PRAGMA/i);
-		}
-	});
-
 	it('fake db rejects unmatched queries instead of masking them (r4)', async () => {
 		const fake = fakeDb();
 		await expect(

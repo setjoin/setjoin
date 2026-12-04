@@ -22,8 +22,6 @@ vi.mock('$lib/offline/reconcile', () => ({
 vi.mock('$lib/offline/leader', () => ({ withSyncOwnership: vi.fn() }));
 // Stub jmap/client.
 vi.mock('$lib/jmap/client', () => ({ emailQuery: vi.fn(), emailGet: vi.fn() }));
-// Stub db/offline.
-vi.mock('$lib/db/offline', () => ({ getPendingActions: vi.fn().mockResolvedValue([]) }));
 
 import OfflineStatus from './OfflineStatus.svelte';
 import { offline } from '$lib/offline/state.svelte';

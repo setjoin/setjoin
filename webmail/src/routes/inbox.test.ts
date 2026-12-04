@@ -22,7 +22,7 @@ vi.mock('$lib/sanitize', () => ({
 }));
 
 // Mock offline helpers
-vi.mock('$lib/db/offline', () => ({
+vi.mock('$lib/offline/network', () => ({
 	isOnline: () => true,
 	onNetworkChange: vi.fn(),
 }));

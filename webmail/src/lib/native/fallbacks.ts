@@ -36,7 +36,7 @@ const secureStore: SecureStore = {
 // remains the path; this fallback reports "locked / empty" so callers degrade gracefully.
 const vault: VaultBridge = {
 	version: VAULT_VERSION,
-	async unlock() {
+	async open() {
 		return false;
 	},
 	async isUnlocked() {
@@ -48,9 +48,8 @@ const vault: VaultBridge = {
 	async generateTotp() {
 		throw new Error('vault unavailable on web');
 	},
-	// Mail biometric/passphrase unlock — inert on plain browser (isOfflineAvailable() gates callers).
+	// Mail unlock — inert on plain browser (isOfflineAvailable() gates callers).
 	async unlockBiometric() { return false; },
-	async unlockPassphrase() { return false; },
 	async isEnrolled() { return false; },
 };
 

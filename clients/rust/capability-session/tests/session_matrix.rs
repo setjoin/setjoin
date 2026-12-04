@@ -1,7 +1,6 @@
 use capability_session::{normalize_profile, CapabilitySession, SessionError};
+use guard_core::securestore::fake::FakeSecureStore;
 use sha2::{Digest, Sha256};
-
-const PASSPHRASE: &str = "correct horse battery staple";
 
 fn paths(dir: &tempfile::TempDir) -> (String, String) {
     (
@@ -14,12 +13,18 @@ fn paths(dir: &tempfile::TempDir) -> (String, String) {
 fn unlock_matrix_is_fail_closed_and_replaces_derived_engine() {
     let dir = tempfile::tempdir().unwrap();
     let (guard_path, mail_path) = paths(&dir);
+    let store = FakeSecureStore::new();
+    let wrong_store = FakeSecureStore::new();
     let mut initialized = CapabilitySession::default();
-    assert!(initialized.unlock(guard_path.clone(), PASSPHRASE.into()));
+    assert!(initialized
+        .open_keystore(guard_path.clone(), &store, "open")
+        .unwrap());
     drop(initialized);
     let mut session = CapabilitySession::default();
 
-    assert!(!session.unlock(guard_path.clone(), "wrong".into()));
+    assert!(session
+        .open_keystore(guard_path.clone(), &wrong_store, "open")
+        .is_err());
     assert!(!session.is_unlocked());
     assert_eq!(session.secure_get("missing".into()).unwrap(), None);
     assert!(matches!(
@@ -27,14 +32,20 @@ fn unlock_matrix_is_fail_closed_and_replaces_derived_engine() {
         Err(SessionError::Locked)
     ));
 
-    assert!(session.unlock(guard_path.clone(), PASSPHRASE.into()));
+    assert!(session
+        .open_keystore(guard_path.clone(), &store, "open")
+        .unwrap());
     session.open_store("mail".into(), mail_path, None).unwrap();
     let first = session.offline_core().unwrap();
-    assert!(session.unlock(guard_path.clone(), PASSPHRASE.into()));
+    assert!(session
+        .open_keystore(guard_path.clone(), &store, "open")
+        .unwrap());
     let second = session.offline_core().unwrap();
     assert!(!std::sync::Arc::ptr_eq(&first, &second));
     assert!(!session.is_store_open("mail".into()).unwrap());
-    assert!(!session.unlock(guard_path, "wrong".into()));
+    assert!(session
+        .open_keystore(guard_path, &wrong_store, "open")
+        .is_err());
     assert!(!session.is_unlocked());
     assert_eq!(session.secure_get("missing".into()).unwrap(), None);
 }
@@ -43,6 +54,7 @@ fn unlock_matrix_is_fail_closed_and_replaces_derived_engine() {
 fn secure_kv_preserves_locked_null_and_error_semantics() {
     let dir = tempfile::tempdir().unwrap();
     let (guard_path, _) = paths(&dir);
+    let store = FakeSecureStore::new();
     let mut session = CapabilitySession::default();
 
     assert_eq!(session.secure_get("k".into()).unwrap(), None);
@@ -50,7 +62,7 @@ fn secure_kv_preserves_locked_null_and_error_semantics() {
         session.secure_remove("k".into()),
         Err(SessionError::Locked)
     ));
-    assert!(session.unlock(guard_path, PASSPHRASE.into()));
+    assert!(session.open_keystore(guard_path, &store, "open").unwrap());
     assert_eq!(session.secure_get("k".into()).unwrap(), None);
     session.secure_set("k".into(), "v".into()).unwrap();
     assert_eq!(session.secure_get("k".into()).unwrap(), Some("v".into()));
@@ -130,8 +142,9 @@ fn profile_open_query_and_wipe_are_session_owned() {
 
     let dir = tempfile::tempdir().unwrap();
     let (guard_path, mail_path) = paths(&dir);
+    let store = FakeSecureStore::new();
     let mut session = CapabilitySession::default();
-    assert!(session.unlock(guard_path, PASSPHRASE.into()));
+    assert!(session.open_keystore(guard_path, &store, "open").unwrap());
     session
         .open_store("mail".into(), mail_path.clone(), None)
         .unwrap();
@@ -170,8 +183,9 @@ fn profile_open_query_and_wipe_are_session_owned() {
 fn recovery_streaming_delegates_without_exposing_keys() {
     let dir = tempfile::tempdir().unwrap();
     let (guard_path, mail_path) = paths(&dir);
+    let store = FakeSecureStore::new();
     let mut session = CapabilitySession::default();
-    assert!(session.unlock(guard_path, PASSPHRASE.into()));
+    assert!(session.open_keystore(guard_path, &store, "open").unwrap());
     session
         .open_store("mail".into(), mail_path, Some("standard"))
         .unwrap();

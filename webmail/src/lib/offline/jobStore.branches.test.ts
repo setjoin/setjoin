@@ -77,7 +77,7 @@ function createSqliteBridge(options: { withSchemaInit?: boolean } = {}): Offline
 	if (options.withSchemaInit) {
 		// Strip the FTS5 virtual table (job/transfer oracles never touch it and
 		// node builds may omit the module).
-		const sql = legacySchemaInitSql({ version: 0, needsLegacyEligibilityReplay: false });
+		const sql = legacySchemaInitSql({ version: 0 });
 		db.exec(sql.split(';\n').filter((statement) => !statement.includes('USING fts5')).join(';\n'));
 	}
 	const bridge = {

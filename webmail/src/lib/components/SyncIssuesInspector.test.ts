@@ -7,7 +7,8 @@ vi.mock('$lib/offline/reconcile', () => ({
 	clearSyncIssue: vi.fn(async () => {})
 }));
 import { listSyncIssues, clearSyncIssue } from '$lib/offline/reconcile';
-import { queueAction } from '$lib/db/offline';
+import { getStore } from '$lib/offline/store';
+import { showToast } from '$lib/components/ui/toasts.svelte';
 
 // Stub the offline ecosystem so SyncIssuesInspector can import without side-effects.
 // state.svelte.ts uses $state/$derived in class fields (Svelte runes compiled at
@@ -17,13 +18,12 @@ vi.mock('$lib/offline/state.svelte', () => ({
 }));
 vi.mock('$lib/offline/store', () => ({
 	isOfflineAvailable: vi.fn().mockReturnValue(true),
-	getStore: vi.fn().mockReturnValue(null),
+	getStore: vi.fn(),
 	MAIL_APP_KEY: 'mail',
 }));
 vi.mock('$lib/offline/sync', () => ({ requestSync: vi.fn() }));
 vi.mock('$lib/offline/leader', () => ({ withSyncOwnership: vi.fn() }));
 vi.mock('$lib/jmap/client', () => ({ emailQuery: vi.fn(), emailGet: vi.fn() }));
-vi.mock('$lib/db/offline', () => ({ getPendingActions: vi.fn().mockResolvedValue([]), queueAction: vi.fn(async () => 1) }));
 vi.mock('$lib/components/ui/toasts.svelte', () => ({ showToast: vi.fn() }));
 
 // ponytail: import Inspector once at top level (not per-test vi.resetModules()) —
@@ -32,12 +32,18 @@ vi.mock('$lib/components/ui/toasts.svelte', () => ({ showToast: vi.fn() }));
 // per test, which is what the brief's beforeEach was actually solving.
 import Inspector from './SyncIssuesInspector.svelte';
 
+const mockEnqueueOptimisticEdit = vi.fn(async () => {});
+
 beforeEach(() => {
 	vi.mocked(listSyncIssues).mockReset();
 	vi.mocked(clearSyncIssue).mockReset();
 	vi.mocked(clearSyncIssue).mockResolvedValue(undefined);
-	vi.mocked(queueAction).mockReset();
-	vi.mocked(queueAction).mockResolvedValue(1);
+	vi.mocked(showToast).mockReset();
+	mockEnqueueOptimisticEdit.mockReset();
+	mockEnqueueOptimisticEdit.mockResolvedValue(undefined);
+	vi.mocked(getStore).mockReturnValue({
+		enqueueOptimisticEdit: mockEnqueueOptimisticEdit,
+	} as never);
 });
 
 describe('SyncIssuesInspector', () => {
@@ -72,7 +78,7 @@ describe('SyncIssuesInspector', () => {
 		expect(clearSyncIssue).toHaveBeenCalledWith(7);
 	});
 
-	it('retry re-enqueues the action then clears the issue (not a silent drop)', async () => {
+	it('retry re-enqueues the action via SQLCipher store then clears the issue (not a silent drop)', async () => {
 		const payload = { id: 'srv-1', subject: 'Budget' };
 		vi.mocked(listSyncIssues).mockResolvedValue([
 			{ id: 9, kind: 'stale', actionType: 'emailSetUpdate', payload, error: 'stateMismatch', at: 1 }
@@ -84,11 +90,51 @@ describe('SyncIssuesInspector', () => {
 		// The retry button may not have a testid — find by text instead
 		const buttons = document.querySelectorAll('button');
 		const retryButton = Array.from(buttons).find(b => /retry/i.test(b.textContent ?? ''));
-		if (retryButton) await fireEvent.click(retryButton);
-		// queueAction must be called with the original actionType + payload
-		expect(queueAction).toHaveBeenCalledWith('emailSetUpdate', payload);
-		// clearSyncIssue also called (removes the issue marker)
+		expect(retryButton).toBeTruthy();
+		await fireEvent.click(retryButton!);
+		// enqueueOptimisticEdit must be called before clearSyncIssue
+		expect(mockEnqueueOptimisticEdit).toHaveBeenCalledWith('srv-1', {}, { type: 'emailSetUpdate', payload });
 		expect(clearSyncIssue).toHaveBeenCalledWith(9);
+		expect(mockEnqueueOptimisticEdit.mock.invocationCallOrder[0]).toBeLessThan(
+			vi.mocked(clearSyncIssue).mock.invocationCallOrder[0]
+		);
+	});
+
+	it('fails closed when getStore() returns null (never clears issue or toasts synced)', async () => {
+		vi.mocked(getStore).mockReturnValue(null);
+		const payload = { id: 'srv-1', subject: 'Budget' };
+		vi.mocked(listSyncIssues).mockResolvedValue([
+			{ id: 9, kind: 'stale', actionType: 'emailSetUpdate', payload, error: 'stateMismatch', at: 1 }
+		] as never);
+		const { findByRole, findByText } = render(Inspector, { open: true });
+		await findByRole('list');
+		const retryButton = Array.from(document.querySelectorAll('button')).find(b => /retry/i.test(b.textContent ?? ''));
+		expect(retryButton).toBeTruthy();
+		await fireEvent.click(retryButton!);
+		expect(clearSyncIssue).not.toHaveBeenCalled();
+		expect(await findByText('Budget')).toBeTruthy();
+		expect(await findByRole('alert')).toBeTruthy();
+		expect(showToast).not.toHaveBeenCalledWith('Offline mail is up to date.');
+	});
+
+	it('fails closed when enqueueOptimisticEdit rejects (never clears issue and resets busy state)', async () => {
+		mockEnqueueOptimisticEdit.mockRejectedValueOnce(new Error('sqlcipher locked'));
+		const payload = { id: 'srv-1', subject: 'Budget' };
+		vi.mocked(listSyncIssues).mockResolvedValue([
+			{ id: 9, kind: 'stale', actionType: 'emailSetUpdate', payload, error: 'stateMismatch', at: 1 }
+		] as never);
+		const { findByRole, findByText } = render(Inspector, { open: true });
+		await findByRole('list');
+		const retryButton = Array.from(document.querySelectorAll('button')).find(b => /retry/i.test(b.textContent ?? ''));
+		expect(retryButton).toBeTruthy();
+		await fireEvent.click(retryButton!);
+		expect(clearSyncIssue).not.toHaveBeenCalled();
+		expect(await findByText('Budget')).toBeTruthy();
+		expect(await findByRole('alert')).toBeTruthy();
+		expect(showToast).not.toHaveBeenCalledWith('Offline mail is up to date.');
+		const retryAfter = Array.from(document.querySelectorAll('button')).find(b => /retry/i.test(b.textContent ?? ''));
+		expect(retryAfter).toBeTruthy();
+		expect((retryAfter as HTMLButtonElement).disabled).toBe(false);
 	});
 
 	it('shows an error state with a retry when listing fails', async () => {

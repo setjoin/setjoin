@@ -21,7 +21,6 @@ const h = vi.hoisted(() => {
 		loadLists: vi.fn(), setActiveView: vi.fn(), createTaskList: vi.fn(), renameTaskList: vi.fn(), deleteTaskList: vi.fn(),
 		createListTask: vi.fn(), updateListTask: vi.fn(), deleteListTask: vi.fn(), refreshListTaskTarget: vi.fn(),
 		setAssignedStatus: vi.fn(), onTaskListPush: vi.fn(),
-		pushRegister: vi.fn(), pushTeardown: vi.fn(),
 	};
 });
 
@@ -49,7 +48,6 @@ vi.mock('$lib/jmap/client', () => ({
 	loadSession: h.loadSession, galSearch: h.galSearch, taskActivityList: h.taskActivityList, taskCommentCreate: h.taskCommentCreate,
 }));
 vi.mock('$app/navigation', () => ({ goto: h.goto }));
-vi.mock('$lib/stores/pushHandler.svelte', () => ({ PushHandlerStore: class { register = h.pushRegister; teardown = h.pushTeardown; } }));
 vi.mock('$lib/components/ui', async () => ({ ...(await vi.importActual<typeof import('$lib/components/ui')>('$lib/components/ui')), showToast: h.showToast }));
 
 const parent = {
