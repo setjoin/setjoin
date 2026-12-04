@@ -45,11 +45,21 @@ with an installation instruction, never a successful skip.
 
 The default merge evidence is:
 
-- structural guards and their planted-violation self-tests;
+- structural guards and their planted-violation self-tests (including
+  `scripts/guards/check-rust-unwrap-ratchet.sh`,
+  `scripts/guards/check-proptest-admission.sh`, and
+  `scripts/guards/check-sql-fk-partition-hygiene.sh`);
 - complete pgTAP reducer suites against a freshly loaded disposable database;
-- Webmail type checking and Vitest coverage thresholds;
-- host-runnable Rust workspace unit, integration, and recorded-oracle tests
-  (`REQUIRE_DB=1`) plus client tests in their owning lanes;
+- Webmail type checking, ESLint ratchets (`webmail/eslint-ratchets.mjs`,
+  `eslint-plugin-playwright`, zero-baseline `route-raw-fetch`), and Vitest
+  token/spacing/coverage thresholds (`spacing-lint.test.ts`);
+- deterministic `proptest` parser suites and promoted `mod fuzz_regressions`
+  cases across untrusted-input parser boundaries (`server/crates/*/src/proptest_test.rs`,
+  `server/bins/auth/src/proptest_test.rs`);
+- host-runnable Rust workspace unit, integration, multi-connection `tokio::join!`
+  reducer concurrency tests (`server/tests/conformance/tests/reducer_concurrency.rs`),
+  and recorded-oracle tests (`REQUIRE_DB=1`) plus client tests in their owning
+  lanes;
 - dependency and vulnerability checks according to the existing gate contract.
 
 ### Release-blocking
@@ -237,8 +247,38 @@ configuration with a durable rationale; they are not renewable exception rows.
    release lanes. Adapter self-tests plant skipped, missing, malformed, ambiguous,
    and flaky failures. Changed-code self-tests cover rename/new-path attribution,
    source-map/file absence, exclusions, thresholds, and deleted-only diffs.
-3. **Scheduled assurance:** mutation/fault campaigns, browser/native/recovery,
-   performance, and security release evidence.
+3. **Scheduled assurance:** non-blocking weekly bug-hunting campaigns in
+   `.github/workflows/weekly-assurance.yml` (`cargo-fuzz`, `cargo-mutants`,
+   Schemathesis, and synthetic-volume Postgres `EXPLAIN` audits), alongside
+   browser/native/recovery, performance, and security release evidence.
+
+### Scheduled assurance campaigns (non-blocking)
+
+`.github/workflows/weekly-assurance.yml` runs on a weekly `schedule` (`cron`) and
+`workflow_dispatch` on GitHub-hosted `ubuntu-24.04` runners, retains structured
+reports/artifacts for 14 days, and posts concise tables to `$GITHUB_STEP_SUMMARY`
+without blocking pull requests or `merge_group`:
+
+1. **Parser fuzzing (`cargo-fuzz`):** bounded runs over the standalone
+   `server/fuzz/` workspace (`mime_parsers`, `certificates_pem`,
+   `calendar_ics_rrule`, `contracts_wire`, `smtp_smime`, `saml_acs`) seeded from
+   `server/fuzz/corpus/<target>/`. Any crash artifact is minimized via
+   `cargo +nightly fuzz tmin`, promoted into a permanent deterministic `#[test]`
+   under `mod fuzz_regressions` in the owning crate's `src/proptest_test.rs`
+   (see `server/fuzz/README.md`), and fixed fail-closed.
+2. **Mutation testing (`cargo-mutants`):** bounded mutation audit over
+   `setjoin-authz`, `setjoin-contracts`, and `setjoin-db` (`--lib`) summarizing
+   caught, missed, timeout, and unviable mutants.
+3. **Stateful OpenAPI fuzzing (`schemathesis`):** bounded runs against
+   `contracts/edge/openapi/edge.v1.yaml` on a disposable `postgres:17` +
+   `setjoin-auth` + `setjoin-server` stack verifying status-code, content-type,
+   5xx-freedom, and response-schema conformance.
+4. **Synthetic-volume PostgreSQL `EXPLAIN` audit (`scripts/ci/explain-audit.py`):**
+   seeds synthetic rows (`ANALYZE`) into a disposable PostgreSQL 17 database and
+   verifies partition pruning and index usage (zero unexpected `Seq Scan`) across
+   all 7 partitioned tables (`messages`, `audit_log`, `auth_attempts`,
+   `mailbox_audit_log`, `message_tags`, `message_trace`, `login_events`), backed
+   by deterministic unit tests in `scripts/ci/test-explain-audit.py`.
 
 Repository files can define and exercise checks, but required-check settings on
 the hosting platform are an external administrative action and must be verified

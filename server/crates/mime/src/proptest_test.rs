@@ -127,3 +127,13 @@ proptest! {
         );
     }
 }
+mod fuzz_regressions {
+    use super::*;
+
+    #[test]
+    fn empty_and_nul_inputs_fail_closed_without_panic() {
+        assert!(parse_address(b"").is_err());
+        assert!(parse_address(b"\x00").is_err());
+        assert!(parse_media_type(b"").is_err());
+    }
+}

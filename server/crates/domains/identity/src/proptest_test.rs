@@ -106,3 +106,19 @@ proptest! {
         prop_assert_eq!(cipher.decrypt(&tampered), None);
     }
 }
+mod fuzz_regressions {
+    use super::*;
+
+    #[test]
+    fn saml_doctype_and_empty_keys_fail_closed() {
+        let expect = Expect {
+            idp_entity_id: "https://idp.example/saml",
+            audiences: &["https://sp.example/saml".to_owned()],
+            acs_url: "https://sp.example/auth/saml/acs",
+            in_response_to: None,
+            now: 1_700_000_000,
+        };
+        assert!(xml::parse("<!DOCTYPE foo><foo/>").is_err());
+        assert!(process(b"<Response/>", &[], &expect).is_err());
+    }
+}
