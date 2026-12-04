@@ -1,6 +1,8 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent, waitFor, within } from '@testing-library/svelte/svelte5';
 import { beforeNavigate, goto } from '$app/navigation';
+import { jmapSession } from '$lib/stores/session';
+import { agentPendingStore } from '$lib/stores/agentPending.svelte';
 
 describe('Settings Page — Task 6 four-card layout', () => {
 	let SettingsPage: any;
@@ -158,5 +160,66 @@ describe('Settings Page — profile save error handling', () => {
 		const dialog = await screen.findByRole('dialog');
 		await fireEvent.click(within(dialog).getByRole('button', { name: 'Discard changes' }));
 		await waitFor(() => expect(goto).toHaveBeenCalledWith('/inbox'));
+	});
+});
+
+describe('Settings Page — Connected Agents link & live badge gating', () => {
+	let SettingsPage: any;
+
+	beforeEach(async () => {
+		jmapSession.set(null);
+		agentPendingStore.reset();
+		vi.stubGlobal(
+			'fetch',
+			vi.fn(async () => ({ ok: true, status: 200, json: async () => ({}), text: async () => '' }))
+		);
+		Object.defineProperty(window, 'location', { value: { hostname: 'mail.acme.com', origin: 'http://localhost' }, writable: true });
+		vi.stubGlobal('localStorage', {
+			getItem: vi.fn().mockReturnValue(null),
+			setItem: vi.fn(),
+			removeItem: vi.fn(),
+		});
+		if (!SettingsPage) {
+			SettingsPage = (await import('./+page.svelte')).default;
+		}
+	}, 30_000);
+
+	afterEach(() => {
+		jmapSession.set(null);
+		agentPendingStore.reset();
+		vi.unstubAllGlobals();
+	});
+
+	it('hides Connected Agents link and badge when agentAccess is false or guest', () => {
+		render(SettingsPage);
+		expect(screen.queryByTestId('settings-connected-agents-link')).toBeNull();
+		expect(screen.queryByTestId('settings-connected-agents-badge')).toBeNull();
+
+		jmapSession.set({
+			isGuest: true,
+			effectiveCapabilities: {
+				apps: {},
+				features: { assist: false, bundles: false, agent_access: true },
+			},
+		} as never);
+		expect(screen.queryByTestId('settings-connected-agents-link')).toBeNull();
+	});
+
+	it('shows Connected Agents link and live pending count badge when agentAccess is enabled', async () => {
+		jmapSession.set({
+			effectiveCapabilities: {
+				apps: {},
+				features: { assist: false, bundles: false, agent_access: true },
+			},
+		} as never);
+		agentPendingStore.pendingCount = 3;
+
+		render(SettingsPage);
+		const linkBtn = screen.getByTestId('settings-connected-agents-link');
+		expect(linkBtn).toBeTruthy();
+		expect(screen.getByTestId('settings-connected-agents-badge').textContent).toContain('3');
+
+		await fireEvent.click(linkBtn);
+		expect(goto).toHaveBeenCalledWith('/settings/connected-agents');
 	});
 });

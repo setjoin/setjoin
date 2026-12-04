@@ -86,12 +86,16 @@ DELETE /settings/rules/{id}	requireAuth
 DELETE /settings/signatures/{id}	requireAuth
 DELETE /settings/trusted-senders/{sender}	requireAuth
 DELETE /user/sessions/{id}	requireAuth
+DELETE /v1/agent/grants/{grantId}	requireAuth
 GET /.well-known/autoconfig/mail/config-v1.1.xml	(none)
 GET /.well-known/caldav	(none)
 GET /.well-known/carddav	(none)
 GET /.well-known/jmap	requireAuth
 GET /.well-known/jwks.json	(none)
 GET /.well-known/oauth-authorization-server	(none)
+GET /.well-known/oauth-authorization-server/api/v1/agent/oauth	(none)
+GET /.well-known/oauth-protected-resource	(none)
+GET /.well-known/oauth-protected-resource/mcp	(none)
 GET /.well-known/openid-configuration	(none)
 GET /.well-known/setjoin	(none)
 GET /admin/access-reviews	adminLimit > requireAuth > requireRolesManage
@@ -101,6 +105,10 @@ GET /admin/ad/conflicts	adminLimit > requireAuth > requireAuthPerm
 GET /admin/ad/field-policy	adminLimit > requireAuth > requireAuthPerm
 GET /admin/ad/health	adminLimit > requireAuth > requireAuthPerm
 GET /admin/ad/sync-log	adminLimit > requireAuth > requireAuthPerm
+GET /admin/agent/audit	adminLimit > requireAuth > requireLogsPerm
+GET /admin/agent/audit/export	adminLimit > requireAuth > requireAuditExport
+GET /admin/agent/grants	adminLimit > requireAuth > requireRolesManage
+GET /admin/agent/overview	adminLimit > requireAuth > requireRolesManage
 GET /admin/alerts	adminLimit > requireAuth > requireLogsPerm
 GET /admin/alerts/config	adminLimit > requireAuth > requireLogsPerm
 GET /admin/anti-phish	adminLimit > requireAuth > requireMailPerm
@@ -343,6 +351,7 @@ GET /jmap/ws	(none)
 GET /keys	(none)
 GET /link-protect	linkProtectLimit
 GET /mail-attachment/{sha256}	requireAuth
+GET /mcp	(none)
 GET /me/approvals	requireAuth
 GET /me/sharing	requireAuth
 GET /messages/{emailId}/download	requireAuth
@@ -385,6 +394,20 @@ GET /user/quota	requireAuth
 GET /user/security-score	requireAuth
 GET /user/sessions	requireAuth
 GET /user/vip-senders	requireAuth
+GET /v1/agent/actions	requireAuth
+GET /v1/agent/actions/{actionId}	(none)
+GET /v1/agent/audit	requireAuth
+GET /v1/agent/calendar/events/{eventId}	(none)
+GET /v1/agent/calendar/list	(none)
+GET /v1/agent/chat/channels	(none)
+GET /v1/agent/chat/channels/{channelId}/messages	(none)
+GET /v1/agent/confirm/{actionId}	requireAuth
+GET /v1/agent/drive/files/{nodeId}/text	(none)
+GET /v1/agent/grants	requireAuth
+GET /v1/agent/mail/threads/{threadId}	(none)
+GET /v1/agent/me	(none)
+GET /v1/agent/oauth/authorize	requireAuth
+PATCH /v1/agent/grants/{grantId}	requireAuth
 POST /admin/access-reviews	adminLimit > requireAuth > requireRolesManage
 POST /admin/access-reviews/{id}/close	adminLimit > requireAuth > requireRolesManage
 POST /admin/ad/conflicts/resolve-all	adminLimit > requireAuth > requireIdentityWrite
@@ -392,6 +415,9 @@ POST /admin/ad/conflicts/{id}/resolve	adminLimit > requireAuth > requireIdentity
 POST /admin/ad/principal	adminLimit > requireAuth > requireIdentityWrite
 POST /admin/ad/sync	adminLimit > requireAuth > requireIdentityWrite
 POST /admin/ad/test-connection	adminLimit > requireAuth > requireIdentityWrite
+POST /admin/agent/clients	adminLimit > requireAuth > requireRolesManage
+POST /admin/agent/clients/revoke	adminLimit > requireAuth > requireRolesManage
+POST /admin/agent/grants/{grantId}/revoke	adminLimit > requireAuth > requireRolesManage
 POST /admin/alerts/ack	adminLimit > requireAuth > requireSecurityWrite
 POST /admin/alerts/unsuppress	adminLimit > requireAuth > requireSecurityWrite
 POST /admin/approval-policies	adminLimit > requireAuth > requireApprovalsManage
@@ -593,6 +619,7 @@ POST /calendar/subscriptions	requireAuth > requireCalendarSubCap
 POST /jmap	requireAuth
 POST /jmap/upload/{accountId}	requireAuth
 POST /mail/attachment-transfer-token	authLimit > requireAuth
+POST /mcp	(none)
 POST /me/approvals/hr	requireAuth
 POST /me/approvals/{id}/cancel	requireAuth
 POST /me/approvals/{id}/decide	requireAuth
@@ -627,10 +654,29 @@ POST /terms/accept	authLimit
 POST /user/profile	requireAuth
 POST /user/sessions/revoke-all	requireAuth
 POST /user/sign-ins/secure-account	requireAuth
+POST /v1/agent/calendar/events	(none)
+POST /v1/agent/calendar/freebusy	(none)
+POST /v1/agent/chat/messages	(none)
+POST /v1/agent/confirm/{actionId}	requireAuth
+POST /v1/agent/drive/delete	(none)
+POST /v1/agent/drive/drafts	(none)
+POST /v1/agent/drive/search	(none)
+POST /v1/agent/drive/share	(none)
+POST /v1/agent/grants	requireAuth
+POST /v1/agent/mail/drafts	(none)
+POST /v1/agent/mail/organize	(none)
+POST /v1/agent/mail/search	(none)
+POST /v1/agent/mail/send	(none)
+POST /v1/agent/mail/trash	(none)
+POST /v1/agent/oauth/authorize	requireAuth
+POST /v1/agent/oauth/register	(none)
+POST /v1/agent/oauth/token	(none)
 PUT /admin/access-reviews/{id}/items	adminLimit > requireAuth > requireRolesManage
 PUT /admin/access-reviews/{id}/items/{itemId}	adminLimit > requireAuth > requireRolesManage
 PUT /admin/ad/config	adminLimit > requireAuth > requireIdentityWrite
 PUT /admin/ad/field-policy	adminLimit > requireAuth > requireIdentityWrite
+PUT /admin/agent/feature	adminLimit > requireAuth > requireSystemConfig
+PUT /admin/agent/policy	adminLimit > requireAuth > requireRolesManage
 PUT /admin/alerts/config	adminLimit > requireAuth > requireSecurityWrite
 PUT /admin/anti-phish	adminLimit > requireAuth > requireSecurityWrite
 PUT /admin/approval-policies/{id}	adminLimit > requireAuth > requireApprovalsManage

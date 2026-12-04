@@ -151,7 +151,7 @@ impl EncodedStep {
         })
     }
 
-    fn types(&self) -> Vec<Type> {
+    pub(crate) fn types(&self) -> Vec<Type> {
         self.params.iter().map(|p| p.ty().clone()).collect()
     }
 
@@ -241,44 +241,52 @@ pub(crate) async fn prepare_steps_before_begin(
 // ---------------------------------------------------------------------------
 
 const PREAMBLE_BASE: &str = "SELECT set_config('app.current_mailbox_id', $1, true), \
-            set_config('app.current_user_id', $2, true)";
+            set_config('app.current_user_id', $2, true), \
+            set_config('app.current_agent_grant_id', $3, true)";
 
 const PREAMBLE_LOCK: &str = "SELECT set_config('app.current_mailbox_id', $1, true), \
             set_config('app.current_user_id', $2, true), \
-            pg_advisory_xact_lock(hashtextextended($3::text, 0))";
+            set_config('app.current_agent_grant_id', $3, true), \
+            pg_advisory_xact_lock(hashtextextended($4::text, 0))";
 
 const PREAMBLE_KEYS: &str = "SELECT set_config('app.current_mailbox_id', $1, true), \
             set_config('app.current_user_id', $2, true), \
-            set_config('app.encryption_key', $3, true), \
-            set_config('app.audit_hmac_key', $4, true)";
-
-const PREAMBLE_KEYS_LOCK: &str = "SELECT set_config('app.current_mailbox_id', $1, true), \
-            set_config('app.current_user_id', $2, true), \
-            set_config('app.encryption_key', $3, true), \
-            set_config('app.audit_hmac_key', $4, true), \
-            pg_advisory_xact_lock(hashtextextended($5::text, 0))";
-
-const PREAMBLE_OP: &str = "SELECT set_config('app.current_mailbox_id', $1, true), \
-            set_config('app.current_user_id', $2, true), \
-            set_config('app.rust_operation_id', $3, true)";
-
-const PREAMBLE_OP_LOCK: &str = "SELECT set_config('app.current_mailbox_id', $1, true), \
-            set_config('app.current_user_id', $2, true), \
-            set_config('app.rust_operation_id', $3, true), \
-            pg_advisory_xact_lock(hashtextextended($4::text, 0))";
-
-const PREAMBLE_OP_KEYS: &str = "SELECT set_config('app.current_mailbox_id', $1, true), \
-            set_config('app.current_user_id', $2, true), \
-            set_config('app.rust_operation_id', $3, true), \
+            set_config('app.current_agent_grant_id', $3, true), \
             set_config('app.encryption_key', $4, true), \
             set_config('app.audit_hmac_key', $5, true)";
 
-const PREAMBLE_OP_KEYS_LOCK: &str = "SELECT set_config('app.current_mailbox_id', $1, true), \
+const PREAMBLE_KEYS_LOCK: &str = "SELECT set_config('app.current_mailbox_id', $1, true), \
             set_config('app.current_user_id', $2, true), \
-            set_config('app.rust_operation_id', $3, true), \
+            set_config('app.current_agent_grant_id', $3, true), \
             set_config('app.encryption_key', $4, true), \
             set_config('app.audit_hmac_key', $5, true), \
             pg_advisory_xact_lock(hashtextextended($6::text, 0))";
+
+const PREAMBLE_OP: &str = "SELECT set_config('app.current_mailbox_id', $1, true), \
+            set_config('app.current_user_id', $2, true), \
+            set_config('app.current_agent_grant_id', $3, true), \
+            set_config('app.rust_operation_id', $4, true)";
+
+const PREAMBLE_OP_LOCK: &str = "SELECT set_config('app.current_mailbox_id', $1, true), \
+            set_config('app.current_user_id', $2, true), \
+            set_config('app.current_agent_grant_id', $3, true), \
+            set_config('app.rust_operation_id', $4, true), \
+            pg_advisory_xact_lock(hashtextextended($5::text, 0))";
+
+const PREAMBLE_OP_KEYS: &str = "SELECT set_config('app.current_mailbox_id', $1, true), \
+            set_config('app.current_user_id', $2, true), \
+            set_config('app.current_agent_grant_id', $3, true), \
+            set_config('app.rust_operation_id', $4, true), \
+            set_config('app.encryption_key', $5, true), \
+            set_config('app.audit_hmac_key', $6, true)";
+
+const PREAMBLE_OP_KEYS_LOCK: &str = "SELECT set_config('app.current_mailbox_id', $1, true), \
+            set_config('app.current_user_id', $2, true), \
+            set_config('app.current_agent_grant_id', $3, true), \
+            set_config('app.rust_operation_id', $4, true), \
+            set_config('app.encryption_key', $5, true), \
+            set_config('app.audit_hmac_key', $6, true), \
+            pg_advisory_xact_lock(hashtextextended($7::text, 0))";
 
 /// Transaction-scoped GUC/lock preamble installed as a separate statement
 /// immediately after `BEGIN` (never folded into an RLS CTE).
@@ -286,6 +294,7 @@ const PREAMBLE_OP_KEYS_LOCK: &str = "SELECT set_config('app.current_mailbox_id',
 pub(crate) struct Preamble {
     pub(crate) mailbox: String,
     pub(crate) actor: String,
+    pub(crate) agent_grant_id: String,
     pub(crate) operation_id: Option<String>,
     pub(crate) audit_keys: Option<Arc<AuditKeys>>,
     pub(crate) lock_key: Option<String>,
@@ -297,13 +306,18 @@ impl Preamble {
             match (&self.operation_id, &self.audit_keys, &self.lock_key) {
                 (None, None, None) => (
                     PREAMBLE_BASE,
-                    vec![(&self.mailbox, Type::TEXT), (&self.actor, Type::TEXT)],
+                    vec![
+                        (&self.mailbox, Type::TEXT),
+                        (&self.actor, Type::TEXT),
+                        (&self.agent_grant_id, Type::TEXT),
+                    ],
                 ),
                 (None, None, Some(lock)) => (
                     PREAMBLE_LOCK,
                     vec![
                         (&self.mailbox, Type::TEXT),
                         (&self.actor, Type::TEXT),
+                        (&self.agent_grant_id, Type::TEXT),
                         (lock, Type::TEXT),
                     ],
                 ),
@@ -312,6 +326,7 @@ impl Preamble {
                     vec![
                         (&self.mailbox, Type::TEXT),
                         (&self.actor, Type::TEXT),
+                        (&self.agent_grant_id, Type::TEXT),
                         (&keys.encryption, Type::TEXT),
                         (&keys.audit_hmac, Type::TEXT),
                     ],
@@ -321,6 +336,7 @@ impl Preamble {
                     vec![
                         (&self.mailbox, Type::TEXT),
                         (&self.actor, Type::TEXT),
+                        (&self.agent_grant_id, Type::TEXT),
                         (&keys.encryption, Type::TEXT),
                         (&keys.audit_hmac, Type::TEXT),
                         (lock, Type::TEXT),
@@ -331,6 +347,7 @@ impl Preamble {
                     vec![
                         (&self.mailbox, Type::TEXT),
                         (&self.actor, Type::TEXT),
+                        (&self.agent_grant_id, Type::TEXT),
                         (op, Type::TEXT),
                     ],
                 ),
@@ -339,6 +356,7 @@ impl Preamble {
                     vec![
                         (&self.mailbox, Type::TEXT),
                         (&self.actor, Type::TEXT),
+                        (&self.agent_grant_id, Type::TEXT),
                         (op, Type::TEXT),
                         (lock, Type::TEXT),
                     ],
@@ -348,6 +366,7 @@ impl Preamble {
                     vec![
                         (&self.mailbox, Type::TEXT),
                         (&self.actor, Type::TEXT),
+                        (&self.agent_grant_id, Type::TEXT),
                         (op, Type::TEXT),
                         (&keys.encryption, Type::TEXT),
                         (&keys.audit_hmac, Type::TEXT),
@@ -358,6 +377,7 @@ impl Preamble {
                     vec![
                         (&self.mailbox, Type::TEXT),
                         (&self.actor, Type::TEXT),
+                        (&self.agent_grant_id, Type::TEXT),
                         (op, Type::TEXT),
                         (&keys.encryption, Type::TEXT),
                         (&keys.audit_hmac, Type::TEXT),

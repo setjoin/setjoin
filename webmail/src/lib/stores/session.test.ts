@@ -13,6 +13,7 @@ import {
 
 vi.mock('$lib/http', () => ({ httpRequest: vi.fn() }));
 import { httpRequest } from '$lib/http';
+import * as wsModule from '$lib/jmap/websocket';
 import type { AppId } from '$lib/types/jmap';
 
 const ALL_APPS = ['mail', 'calendar', 'contacts', 'tasks', 'approvals', 'drive', 'chat', 'meet'];
@@ -32,6 +33,34 @@ describe('effectiveCaps', () => {
 		expect(caps.assist).toBe(false);
 		expect(caps.bundling).toBe(false);
 		expect(caps.externalLabels).toBe(false);
+		expect(caps.agentAccess).toBe(false);
+	});
+
+	it('derives agentAccess only for non-guest sessions with explicit features.agent_access === true', () => {
+		jmapSession.set({
+			effectiveCapabilities: {
+				apps: {},
+				features: { assist: false, bundles: false, agent_access: true },
+			},
+		} as never);
+		expect(get(effectiveCaps).agentAccess).toBe(true);
+
+		jmapSession.set({
+			isGuest: true,
+			effectiveCapabilities: {
+				apps: {},
+				features: { assist: false, bundles: false, agent_access: true },
+			},
+		} as never);
+		expect(get(effectiveCaps).agentAccess).toBe(false);
+
+		jmapSession.set({
+			effectiveCapabilities: {
+				apps: {},
+				features: { assist: false, bundles: false, agent_access: false },
+			},
+		} as never);
+		expect(get(effectiveCaps).agentAccess).toBe(false);
 	});
 
 	it('derives external labels only from an explicit true capability', () => {
@@ -328,6 +357,17 @@ describe('loadSessionStore binds the rollout posture to its wire source (r2 Find
 		expect(get(appsCapsStrict)).toBe(true);
 		expect(get(jmapSession)).toBe(null);
 		expect(get(sessionResolved)).toBe(true);
+	});
+
+	it('enables WebSocket ScopeAttach when /.well-known/jmap advertises x-setjoin-sync-wakeup: 1', async () => {
+		const spy = vi.spyOn(wsModule, 'setScopeAttachSupported');
+		vi.mocked(httpRequest).mockResolvedValue({
+			headers: new Headers({ 'x-setjoin-sync-wakeup': '1' }),
+			json: async () => advertisedSession,
+		} as unknown as Response);
+		await loadSessionStore();
+		expect(spy).toHaveBeenCalledWith(true);
+		spy.mockRestore();
 	});
 });
 

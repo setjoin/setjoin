@@ -12,8 +12,8 @@
       "path": "/api/openapi.full.yaml"
     },
     "response": {
-      "body_length": 526396,
-      "body_sha256": "e983a51736852a60359d98bea36ea52f0bcd1a657cff70766958fd6160c59341",
+      "body_length": 553470,
+      "body_sha256": "85afd33d94d9f7e8c848e1b9ad5bd01d5102c8709c44343e612095b4cad7e4e7",
       "headers": {
         "cache-control": "no-store",
         "content-security-policy": "default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self'; connect-src 'self' wss: https: http:; media-src 'self' blob: http://127.0.0.1:*; object-src 'self' blob:; base-uri 'self'; form-action 'self'; frame-src 'self'; frame-ancestors 'none';",

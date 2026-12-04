@@ -30,23 +30,28 @@ export function scheduleIdle(fn: () => void, fallbackDelayMs = DEFAULT_FALLBACK_
 export interface RailBadgeHydrationParams {
 	approvalsEnabled: boolean;
 	chatEnabled: boolean;
+	agentPendingEnabled?: boolean;
 	guestSession: boolean;
 	userEmail: string;
 	fetchApprovals?: (signal: AbortSignal) => Promise<ApprovalsResponse>;
 	fetchChat?: (signal: AbortSignal) => Promise<void>;
+	fetchAgentPending?: (signal: AbortSignal) => Promise<void>;
 	onApprovalsStarted?: () => void;
 	onChatStarted?: () => void;
+	onAgentPendingStarted?: () => void;
 	onApprovalsCount?: (count: number) => void;
 }
 
 /**
- * Lazily hydrate Approvals and Chat unread rail badges after idle.
+ * Lazily hydrate Approvals, Chat, and Agent pending-action rail badges after idle.
  * Strictly gated on session capabilities and guest rules; swallows probe errors.
  */
 export function scheduleRailBadgeHydration(params: RailBadgeHydrationParams): () => void {
 	const shouldProbeApprovals = !params.guestSession && params.approvalsEnabled && Boolean(params.fetchApprovals);
 	const shouldProbeChat = params.chatEnabled && Boolean(params.fetchChat);
-	if (!shouldProbeApprovals && !shouldProbeChat) {
+	const shouldProbeAgentPending =
+		!params.guestSession && Boolean(params.agentPendingEnabled) && Boolean(params.fetchAgentPending);
+	if (!shouldProbeApprovals && !shouldProbeChat && !shouldProbeAgentPending) {
 		return () => {};
 	}
 
@@ -73,6 +78,13 @@ export function scheduleRailBadgeHydration(params: RailBadgeHydrationParams): ()
 		if (shouldProbeChat && params.fetchChat) {
 			params.onChatStarted?.();
 			void params.fetchChat(controller.signal).catch(() => {
+				// Background rail badge probes never surface user-facing errors.
+			});
+		}
+
+		if (shouldProbeAgentPending && params.fetchAgentPending) {
+			params.onAgentPendingStarted?.();
+			void params.fetchAgentPending(controller.signal).catch(() => {
 				// Background rail badge probes never surface user-facing errors.
 			});
 		}

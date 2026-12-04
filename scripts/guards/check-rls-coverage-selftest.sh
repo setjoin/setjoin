@@ -229,7 +229,7 @@ if [ "$rc_real" -ne 0 ]; then
 else
   v254_missing=""
   for t in device_events device_policy device_policy_groups device_registry device_telemetry managed_devices mdm_device_state mdm_policies; do
-    printf '%s\n' "$REAL_SET" | grep -qx "$t" || v254_missing="$v254_missing $t"
+    grep -qx "$t" <<<"$REAL_SET" || v254_missing="$v254_missing $t"
   done
   if [ -z "$v254_missing" ]; then
     ok "(K) real tree: all eight V254 tables are in the derived FORCE'd set"
@@ -238,7 +238,7 @@ else
   fi
   w6_missing=""
   for t in messages message_tags mailbox_delegates delivery_attempts approval_requests approval_policies held_inbound_messages; do
-    printf '%s\n' "$REAL_SET" | grep -qx "$t" || w6_missing="$w6_missing $t"
+    grep -qx "$t" <<<"$REAL_SET" || w6_missing="$w6_missing $t"
   done
   if [ -z "$w6_missing" ]; then
     ok "(K) real tree: the original W6 FORCE'd set is still present"

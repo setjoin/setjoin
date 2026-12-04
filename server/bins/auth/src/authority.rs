@@ -10,8 +10,9 @@ use http_body_util::{BodyExt, Limited};
 use hyper::{Request, Response};
 use serde_json::Value;
 use setjoin_authz::auth_authority::{
-    AuthAuthority, AuthAuthorityError, AuthBody, AuthBoxError, AuthFuture, AuthRequestMeta,
-    DisableOutcome, DisableTarget, DriveTokenRequest, DriveTokenResponse,
+    AgentTokenMintRequest, AgentTokenMintResponse, AuthAuthority, AuthAuthorityError, AuthBody,
+    AuthBoxError, AuthFuture, AuthRequestMeta, DisableOutcome, DisableTarget, DriveTokenRequest,
+    DriveTokenResponse,
 };
 use setjoin_authz::es256::VerifyingKey;
 use setjoin_authz::legacy_jwt::LegacyKeys;
@@ -23,7 +24,7 @@ use crate::{AuthServer, Body, ConnectionMeta};
 
 /// Paths owned by `AuthServer` that are strictly internal (`INTERNAL_API_KEY`)
 /// and must NEVER be exposed on the public unified HTTP listener.
-const INTERNAL_ONLY_PATHS: [&str; 2] = ["/auth/scim/disable", "/admin/reload"];
+const INTERNAL_ONLY_PATHS: [&str; 3] = ["/auth/scim/disable", "/auth/agent/token", "/admin/reload"];
 
 /// Default in-process request body cap (1 MiB), matching auth's per-route cap.
 const DEFAULT_BODY_CAP: usize = 1 << 20;
@@ -304,6 +305,13 @@ impl AuthAuthority for InProcessAuthAuthority {
         })
     }
 
+    fn mint_agent_token<'a>(
+        &'a self,
+        req: AgentTokenMintRequest,
+    ) -> AuthFuture<'a, Result<AgentTokenMintResponse, AuthAuthorityError>> {
+        Box::pin(async move { self.server.mint_agent_access_token(&req) })
+    }
+
     fn reload<'a>(&'a self) -> AuthFuture<'a, Result<(), AuthAuthorityError>> {
         Box::pin(async move { self.server.reload().map_err(AuthAuthorityError::Internal) })
     }
@@ -428,6 +436,9 @@ mod tests {
             "/auth/scim/%64isable",
             "//auth/scim/disable",
             "/auth/scim/disable/",
+            "/auth/agent/token",
+            "/auth/agent/%74oken",
+            "//auth/agent/token/",
             "/admin/reload",
             "/admin/reload/",
             "//admin/%72eload/",

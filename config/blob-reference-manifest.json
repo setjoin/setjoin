@@ -213,6 +213,11 @@
   ],
   "non_blob_digest": [
     {
+      "table": "agent_pending_actions",
+      "column": "payload_sha256",
+      "reason": "Canonical JSON payload integrity digest for human confirmation drift detection, not an S3 blob."
+    },
+    {
       "table": "continuity_client_witnesses",
       "column": "token_sha256",
       "reason": "32-byte witness token digest; authentication token hash, not an S3 blob."

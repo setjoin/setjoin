@@ -237,4 +237,34 @@ export const CAPABILITIES: CapabilityCap[] = [
     console: "access",
     page: "Federation",
   },
+  {
+    perm: "users.read",
+    label: "View users, profiles & agent grants",
+    console: "auth",
+    page: "Users",
+  },
+  {
+    perm: "access.policy_read",
+    label: "View conditional access & agent access policies",
+    console: "auth",
+    page: "Conditional access",
+  },
+  {
+    perm: "access.policy_write",
+    label: "Manage conditional access & agent access policies",
+    console: "auth",
+    page: "Conditional access",
+  },
+  {
+    perm: "audit.read",
+    label: "View audit logs & agent activity",
+    console: "logs",
+    page: "Audit",
+  },
+  {
+    perm: "audit.export",
+    label: "Export audit logs & manage audit policy",
+    console: "logs",
+    page: "Audit",
+  },
 ];

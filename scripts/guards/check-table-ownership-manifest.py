@@ -25,6 +25,7 @@ from typing import Dict, List, Optional, Set, Tuple
 
 VALID_DOMAIN_CRATES: Tuple[str, ...] = (
     "admin-identity",
+    "agent",
     "approvals",
     "blobs",
     "calendar",

@@ -1,0 +1,1125 @@
+//! Live `setjoind` HTTP + PostgreSQL 17 integration tests for `#727`:
+//! "Agent Access 9: Admin Portal -> Agent Access Governance and Org Audit Export".
+//!
+//! Covers:
+//! - Strict `ProtocolSurface::Http` isolation (both `sja_...` PATs and OAuth 2.1
+//!   `agent_access` JWTs for a Super Admin user are rejected on all `/api/admin/agent/*` endpoints).
+//! - Unauthenticated (401) and non-admin (403 + `console.access_denied` audit) enforcement.
+//! - Global-only (`admin_org_wide_grant`) vs domain/OU reach (`admin_can_reach_perm`)
+//!   enforcement on policy toggles, OAuth allowlist, grant list/revoke, and `agent_audit_log` query/export.
+//! - `AdminSensitiveRead` core audit-before-read and `audit_policy.reason_required_areas`.
+//! - Feature toggle OFF & `maxScopes` tightening immediately cancelling open `PendingAgentAction`s
+//!   and failing closed in `PolicyGate`.
+//! - Emergency `AgentGrant` revocation immediately failing closed in `PolicyGate` & cancelling pending actions.
+//! - Open DCR remains impossible (`403`), redirect URI validation rejects unsafe URIs (`400`),
+//!   and CSV export escapes spreadsheet formulas.
+
+use crate::common;
+
+use std::process::Command;
+use std::time::Duration;
+
+use serde_json::{json, Value};
+use setjoin_edge_contract::generated::{
+    AdminAgentAuditResponse, AdminAgentFeatureSetResponse, AdminAgentGrantRevokeResponse,
+    AdminAgentGrantsResponse, AdminAgentOAuthClientResponse, AdminAgentOAuthClientRevokeResponse,
+    AdminAgentOverviewResponse, AdminAgentPolicySetResponse,
+};
+use tokio_postgres::NoTls;
+
+async fn db_connect(dsn: &str) -> tokio_postgres::Client {
+    let (client, conn) = tokio_postgres::connect(dsn, NoTls)
+        .await
+        .expect("connect db");
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    client
+}
+
+async fn make_user_admin(
+    owner: &tokio_postgres::Client,
+    user_id: i64,
+    role_group_id: i64,
+    dept_scope_id: Option<i64>,
+    granted_by: i64,
+) {
+    let scope_type: Option<&str> = dept_scope_id.map(|_| "ou");
+    owner
+        .execute(
+            "UPDATE users SET is_admin = TRUE WHERE id = $1",
+            &[&user_id],
+        )
+        .await
+        .expect("mark user is_admin");
+    owner
+        .execute(
+            "INSERT INTO admin_role_assignments (user_id, role_group_id, scope_type, scope_id, granted_by)
+             VALUES ($1, $2, $3, $4, $5)
+             ON CONFLICT (user_id, role_group_id)
+             DO UPDATE SET scope_type = EXCLUDED.scope_type, scope_id = EXCLUDED.scope_id, expires_at = NULL",
+            &[&user_id, &role_group_id, &scope_type, &dept_scope_id, &granted_by],
+        )
+        .await
+        .expect("insert admin_role_assignments");
+}
+
+async fn ensure_department(
+    owner: &tokio_postgres::Client,
+    name: &str,
+    path: &str,
+    ldap_ou: &str,
+) -> i64 {
+    if let Some(row) = owner
+        .query_opt(
+            "SELECT id FROM departments WHERE path = $1 LIMIT 1",
+            &[&path],
+        )
+        .await
+        .expect("lookup department")
+    {
+        return row.get(0);
+    }
+    owner
+        .query_one(
+            "INSERT INTO departments (name, path, ldap_ou) VALUES ($1, $2, $3) RETURNING id",
+            &[&name, &path, &ldap_ou],
+        )
+        .await
+        .expect("insert department")
+        .get(0)
+}
+
+async fn login(client: &reqwest::Client, base: &str, email: &str, password: &str) -> String {
+    let resp = client
+        .post(format!("{base}/auth/login"))
+        .header("content-type", "application/json")
+        .header("sec-fetch-site", "same-origin")
+        .body(json!({ "email": email, "password": password }).to_string())
+        .send()
+        .await
+        .expect("login request");
+    assert_eq!(resp.status(), 200, "login failed for {email}");
+    let body: Value = resp.json().await.expect("login json");
+    body["access_token"]
+        .as_str()
+        .expect("access_token")
+        .to_owned()
+}
+
+async fn mint_personal_grant(
+    client: &reqwest::Client,
+    base: &str,
+    human_jwt: &str,
+    password: &str,
+    name: &str,
+    scopes: &[&str],
+) -> (String, String) {
+    let reauth = client
+        .post(format!("{base}/auth/mfa/reauth"))
+        .header("authorization", format!("Bearer {human_jwt}"))
+        .header("content-type", "application/json")
+        .header("sec-fetch-site", "same-origin")
+        .body(json!({ "password": password, "operation": "agent.grant.create" }).to_string())
+        .send()
+        .await
+        .expect("reauth");
+    assert_eq!(reauth.status(), 200);
+    let stepup = reauth.json::<Value>().await.unwrap()["reauth_token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let created = client
+        .post(format!("{base}/api/v1/agent/grants"))
+        .header("authorization", format!("Bearer {human_jwt}"))
+        .header("x-reauth-token", stepup)
+        .header("content-type", "application/json")
+        .header("sec-fetch-site", "same-origin")
+        .body(json!({ "name": name, "scopes": scopes }).to_string())
+        .send()
+        .await
+        .expect("create grant");
+    assert_eq!(created.status(), 201);
+    let v: Value = created.json().await.unwrap();
+    (
+        v["token"].as_str().unwrap().to_owned(),
+        v["grant"]["id"].as_str().unwrap().to_owned(),
+    )
+}
+
+#[tokio::test]
+async fn agent_admin_governance_and_audit_export_end_to_end() {
+    let _agent_guard = common::AGENT_E2E_LOCK.lock().await;
+    let owner_dsn = common::test_db_dsn();
+    let app_dsn = common::app_db_dsn();
+    let worker_dsn = common::worker_db_dsn();
+    let owner = db_connect(&owner_dsn).await;
+
+    // Save baseline audit_policy and agent_org_policies to restore cleanliness.
+    let orig_areas: Vec<String> = owner
+        .query_one(
+            "SELECT reason_required_areas FROM audit_policy WHERE id = 1",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+
+    let password = "AdminAgent727Password!";
+    let org_admin_email = "orgadmin727@doma727.test";
+    let dom_admin_email = "domadmin727@doma727.test";
+    let ou_audit_email = "ouaudit727@doma727.test";
+    let user_a_email = "usera727@doma727.test";
+    let user_b_email = "userb727@domb727.test";
+    let plain_email = "plain727@doma727.test";
+
+    let org_admin_id = common::seed_test_user(&owner_dsn, org_admin_email, password).await;
+    let dom_admin_id = common::seed_test_user(&owner_dsn, dom_admin_email, password).await;
+    let ou_audit_id = common::seed_test_user(&owner_dsn, ou_audit_email, password).await;
+    let user_a_id = common::seed_test_user(&owner_dsn, user_a_email, password).await;
+    let user_b_id = common::seed_test_user(&owner_dsn, user_b_email, password).await;
+    let plain_id = common::seed_test_user(&owner_dsn, plain_email, password).await;
+
+    let dom_a_id: i64 = owner
+        .query_one("SELECT id FROM domains WHERE name = 'doma727.test'", &[])
+        .await
+        .unwrap()
+        .get(0);
+
+    // Seed two OUs (/eng727 and /sales727) so OU-scoped audit reach is exercised.
+    let dept_eng_id =
+        ensure_department(&owner, "Engineering 727", "/eng727", "ou=eng727,dc=test").await;
+    let dept_sales_id =
+        ensure_department(&owner, "Sales 727", "/sales727", "ou=sales727,dc=test").await;
+    owner
+        .execute(
+            "UPDATE users SET department_id = $1 WHERE id = $2",
+            &[&dept_eng_id, &user_a_id],
+        )
+        .await
+        .unwrap();
+    owner
+        .execute(
+            "UPDATE users SET department_id = $1 WHERE id = $2",
+            &[&dept_sales_id, &user_b_id],
+        )
+        .await
+        .unwrap();
+
+    // Clean any leftover test grants/pending actions for our test users.
+    owner
+        .execute(
+            "DELETE FROM agent_pending_actions WHERE user_id = ANY($1::bigint[])",
+            &[&vec![org_admin_id, user_a_id, user_b_id]],
+        )
+        .await
+        .unwrap();
+    owner
+        .execute(
+            "DELETE FROM agent_grants WHERE user_id = ANY($1::bigint[])",
+            &[&vec![org_admin_id, user_a_id, user_b_id]],
+        )
+        .await
+        .unwrap();
+
+    let super_role_id: i64 = owner
+        .query_one(
+            "SELECT id FROM admin_role_groups WHERE name = 'Super Admin' LIMIT 1",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    let dom_a_role_id: i64 = owner
+        .query_one(
+            "INSERT INTO admin_role_groups (name, description, permissions, domain_scope)
+             VALUES ('Agent 727 DomA Admin', 'doma scoped admin', ARRAY['roles.manage','access.policy_read','access.policy_write','users.read','users.suspend','system.config'], $1)
+             ON CONFLICT (name) DO UPDATE SET permissions = EXCLUDED.permissions, domain_scope = EXCLUDED.domain_scope
+             RETURNING id",
+            &[&dom_a_id],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    let ou_audit_role_id: i64 = owner
+        .query_one(
+            "INSERT INTO admin_role_groups (name, description, permissions, domain_scope)
+             VALUES ('Agent 727 OU Auditor', 'global domain with OU reach', ARRAY['audit.read','audit.export','roles.manage'], NULL)
+             ON CONFLICT (name) DO UPDATE SET permissions = EXCLUDED.permissions, domain_scope = NULL
+             RETURNING id",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+
+    make_user_admin(&owner, org_admin_id, super_role_id, None, org_admin_id).await;
+    make_user_admin(&owner, dom_admin_id, dom_a_role_id, None, org_admin_id).await;
+    make_user_admin(
+        &owner,
+        ou_audit_id,
+        ou_audit_role_id,
+        Some(dept_eng_id),
+        org_admin_id,
+    )
+    .await;
+
+    // Reset baseline policy and feature toggle OFF initially.
+    owner
+        .execute(
+            "UPDATE feature_toggles SET enabled = FALSE WHERE key = 'feature.agent_access'",
+            &[],
+        )
+        .await
+        .unwrap();
+    owner
+        .execute(
+            "UPDATE agent_org_policies
+                SET max_scopes = ARRAY['mail:read','mail:write_local','mail:act','calendar:read','calendar:write_local','calendar:act','drive:read','drive:write_local','chat:read'],
+                    allowed_client_ids = ARRAY[]::text[],
+                    cimd_enabled = TRUE,
+                    cimd_allowed_domains = ARRAY[]::text[],
+                    grant_default_ttl_seconds = 2592000,
+                    grant_max_ttl_seconds = 7776000,
+                    grant_idle_ttl_seconds = 1209600,
+                    pending_action_default_ttl_seconds = 900,
+                    pending_action_max_ttl_seconds = 3600,
+                    audit_retention_days = 365
+              WHERE id = 1",
+            &[],
+        )
+        .await
+        .unwrap();
+
+    // Ensure audit_policy has empty reason_required_areas at start of test.
+    owner
+        .execute(
+            "UPDATE audit_policy SET reason_required_areas = ARRAY[]::text[] WHERE id = 1",
+            &[],
+        )
+        .await
+        .unwrap();
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let cfg_path = common::temp_config_file(tmp.path());
+    let (notify_path, notify_sock) = common::bind_notify_socket(tmp.path());
+    let http_addr = common::free_addr();
+
+    let mut cmd = Command::new(common::setjoind_bin());
+    cmd.env_clear()
+        .arg("--subsystems=all")
+        .env("DB_DSN", &app_dsn)
+        .env("DB_WORKER_DSN", &worker_dsn)
+        .env("DB_OWNER_DSN", &owner_dsn)
+        .env("DB_DIRECT_DSN", &app_dsn)
+        .env("CONFIG_PATH", &cfg_path)
+        .env("NOTIFY_SOCKET", &notify_path)
+        .env("GATEWAY_LISTEN", http_addr.to_string())
+        .env("LISTEN_ADDR", "0.0.0.0:1")
+        .env("JWT_SECRET", common::TEST_JWT_SECRET)
+        .env("JWT_SIGNING_ALG", "ES256")
+        .env("DB_ENCRYPTION_KEY", common::TEST_DB_ENC_KEY)
+        .env("INTERNAL_API_KEY", common::TEST_INTERNAL_KEY);
+
+    let mut proc = common::OwnedChild::spawn(&mut cmd);
+    common::wait_notify(&notify_sock, &mut proc, "READY=1", Duration::from_secs(20));
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .expect("http client");
+    let base = format!("http://{http_addr}");
+
+    let org_admin_jwt = login(&client, &base, org_admin_email, password).await;
+    let dom_admin_jwt = login(&client, &base, dom_admin_email, password).await;
+    let ou_audit_jwt = login(&client, &base, ou_audit_email, password).await;
+    let user_a_jwt = login(&client, &base, user_a_email, password).await;
+    let user_b_jwt = login(&client, &base, user_b_email, password).await;
+    let plain_jwt = login(&client, &base, plain_email, password).await;
+
+    // 1. Unauthenticated and plain-user rejection on /api/admin/agent/*
+    let unauth = client
+        .get(format!("{base}/api/admin/agent/overview"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), 401);
+
+    let plain_forbidden = client
+        .get(format!("{base}/api/admin/agent/overview"))
+        .header("authorization", format!("Bearer {plain_jwt}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(plain_forbidden.status(), 403);
+    let denied_count: i64 = owner
+        .query_one(
+            "SELECT count(*) FROM admin_audit_log WHERE action = 'console.denied' AND target_type = 'console'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert!(denied_count >= 1, "expected console.denied audit row");
+    let _ = plain_id;
+
+    // 2. Domain-scoped admin blocked from org-wide feature & policy endpoints (403)
+    let dom_feature = client
+        .put(format!("{base}/api/admin/agent/feature"))
+        .header("authorization", format!("Bearer {dom_admin_jwt}"))
+        .header("content-type", "application/json")
+        .header("sec-fetch-site", "same-origin")
+        .body(json!({ "enabled": true }).to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dom_feature.status(), 403);
+
+    let dom_policy = client
+        .put(format!("{base}/api/admin/agent/policy"))
+        .header("authorization", format!("Bearer {dom_admin_jwt}"))
+        .header("content-type", "application/json")
+        .header("sec-fetch-site", "same-origin")
+        .body(json!({ "maxScopes": ["mail:read"] }).to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dom_policy.status(), 403);
+
+    // 3. Org admin enables feature.agent_access -> DTO conformance + policy & allowlist CRUD
+    let feat_on_resp = client
+        .put(format!("{base}/api/admin/agent/feature"))
+        .header("authorization", format!("Bearer {org_admin_jwt}"))
+        .header("content-type", "application/json")
+        .header("sec-fetch-site", "same-origin")
+        .body(json!({ "enabled": true, "reason": "Enable for team" }).to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(feat_on_resp.status(), 200);
+    let feat_on: AdminAgentFeatureSetResponse = feat_on_resp.json().await.unwrap();
+    assert!(feat_on.feature_enabled);
+
+    // Bad redirect URI rejected (400), valid allowlist client upserted (200)
+    let bad_client = client
+        .post(format!("{base}/api/admin/agent/clients"))
+        .header("authorization", format!("Bearer {org_admin_jwt}"))
+        .header("content-type", "application/json")
+        .header("sec-fetch-site", "same-origin")
+        .body(
+            json!({
+                "clientId": "evil-cli",
+                "clientName": "Evil CLI",
+                "redirectUris": ["http://evil.example/cb"],
+                "allowedScopes": ["mail:read"]
+            })
+            .to_string(),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_client.status(), 400);
+
+    let ok_client_resp = client
+        .post(format!("{base}/api/admin/agent/clients"))
+        .header("authorization", format!("Bearer {org_admin_jwt}"))
+        .header("content-type", "application/json")
+        .header("sec-fetch-site", "same-origin")
+        .body(
+            json!({
+                "clientId": "admin-gov-cli",
+                "clientName": "Governance CLI",
+                "redirectUris": ["http://127.0.0.1:43210/callback"],
+                "allowedScopes": ["mail:read", "mail:write_local", "mail:act"]
+            })
+            .to_string(),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_client_resp.status(), 200);
+    let ok_client: AdminAgentOAuthClientResponse = ok_client_resp.json().await.unwrap();
+    assert_eq!(ok_client.client.client_id, "admin-gov-cli");
+    assert_eq!(ok_client.client.source_kind, "allowlist");
+
+    // Open DCR remains impossible (403)
+    let dcr = client
+        .post(format!("{base}/api/v1/agent/oauth/register"))
+        .header("content-type", "application/json")
+        .body(json!({ "client_name": "OpenDCR" }).to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dcr.status(), 403);
+
+    // TTL caps >90d and >60m rejected (400)
+    let bad_ttl = client
+        .put(format!("{base}/api/admin/agent/policy"))
+        .header("authorization", format!("Bearer {org_admin_jwt}"))
+        .header("content-type", "application/json")
+        .header("sec-fetch-site", "same-origin")
+        .body(
+            json!({
+                "maxScopes": ["mail:read", "mail:act", "calendar:read", "calendar:act"],
+                "grantMaxTtlSeconds": 7_776_001
+            })
+            .to_string(),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_ttl.status(), 400);
+
+    let bad_patl = client
+        .put(format!("{base}/api/admin/agent/policy"))
+        .header("authorization", format!("Bearer {org_admin_jwt}"))
+        .header("content-type", "application/json")
+        .header("sec-fetch-site", "same-origin")
+        .body(
+            json!({
+                "maxScopes": ["mail:read", "mail:act", "calendar:read", "calendar:act"],
+                "pendingActionMaxTtlSeconds": 3601
+            })
+            .to_string(),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_patl.status(), 400);
+
+    // Valid policy update sets scopes, CIMD disabled + domain list, TTL caps & audit retention
+    let policy_ok_resp = client
+        .put(format!("{base}/api/admin/agent/policy"))
+        .header("authorization", format!("Bearer {org_admin_jwt}"))
+        .header("content-type", "application/json")
+        .header("sec-fetch-site", "same-origin")
+        .body(
+            json!({
+                "maxScopes": ["mail:read", "mail:write_local", "mail:act", "calendar:read", "calendar:act"],
+                "cimdEnabled": false,
+                "cimdAllowedDomains": ["agents.doma727.test"],
+                "grantDefaultTtlSeconds": 86400,
+                "grantMaxTtlSeconds": 7_776_000,
+                "grantIdleTtlSeconds": 604800,
+                "pendingActionDefaultTtlSeconds": 900,
+                "pendingActionMaxTtlSeconds": 3600,
+                "auditRetentionDays": 90,
+                "reason": "Configure baseline"
+            })
+            .to_string(),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(policy_ok_resp.status(), 200);
+    let policy_ok: AdminAgentPolicySetResponse = policy_ok_resp.json().await.unwrap();
+    assert!(!policy_ok.policy.cimd_enabled);
+    assert_eq!(policy_ok.policy.audit_retention_days, 90);
+
+    let ov_resp = client
+        .get(format!("{base}/api/admin/agent/overview"))
+        .header("authorization", format!("Bearer {org_admin_jwt}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ov_resp.status(), 200);
+    let ov: AdminAgentOverviewResponse = ov_resp.json().await.unwrap();
+    assert!(ov.feature_enabled);
+    assert!(ov.clients.iter().any(|c| c.client_id == "admin-gov-cli"));
+
+    // 4. Mint Super Admin personal PAT + OAuth 2.1 agent_access JWT -> MUST be rejected on ALL /api/admin/agent/* routes!
+    let (admin_sja, _admin_grant_id) = mint_personal_grant(
+        &client,
+        &base,
+        &org_admin_jwt,
+        password,
+        "Super Admin PAT",
+        &["mail:read"],
+    )
+    .await;
+
+    let reauth_oauth = client
+        .post(format!("{base}/auth/mfa/reauth"))
+        .header("authorization", format!("Bearer {org_admin_jwt}"))
+        .header("content-type", "application/json")
+        .header("sec-fetch-site", "same-origin")
+        .body(json!({ "password": password, "operation": "agent.grant.create" }).to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reauth_oauth.status(), 200);
+    let stepup_oauth = reauth_oauth.json::<Value>().await.unwrap()["reauth_token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let pkce_verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+    let pkce_challenge = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
+    let resource = format!("{base}/mcp");
+    let authz_v: Value = client
+        .post(format!("{base}/api/v1/agent/oauth/authorize"))
+        .header("authorization", format!("Bearer {org_admin_jwt}"))
+        .header("x-reauth-token", stepup_oauth)
+        .header("content-type", "application/json")
+        .header("sec-fetch-site", "same-origin")
+        .body(
+            json!({
+                "client_id": "admin-gov-cli",
+                "redirect_uri": "http://127.0.0.1:43210/callback",
+                "response_type": "code",
+                "resource": resource,
+                "code_challenge": pkce_challenge,
+                "code_challenge_method": "S256",
+                "scope": "mail:read",
+                "state": "st-gov"
+            })
+            .to_string(),
+        )
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let code = authz_v["code"].as_str().expect("oauth code");
+    let tok_v: Value = client
+        .post(format!("{base}/api/v1/agent/oauth/token"))
+        .form(&[
+            ("grant_type", "authorization_code"),
+            ("code", code),
+            ("redirect_uri", "http://127.0.0.1:43210/callback"),
+            ("client_id", "admin-gov-cli"),
+            ("resource", resource.as_str()),
+            ("code_verifier", pkce_verifier),
+        ])
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let admin_oauth_jwt = tok_v["access_token"].as_str().expect("oauth access_token");
+
+    for agent_tok in [&admin_sja, &admin_oauth_jwt.to_owned()] {
+        for (method, path, body) in [
+            (reqwest::Method::GET, "/api/admin/agent/overview", None),
+            (
+                reqwest::Method::PUT,
+                "/api/admin/agent/feature",
+                Some(json!({"enabled": false}).to_string()),
+            ),
+            (
+                reqwest::Method::PUT,
+                "/api/admin/agent/policy",
+                Some(json!({"maxScopes": ["mail:read"]}).to_string()),
+            ),
+            (
+                reqwest::Method::POST,
+                "/api/admin/agent/clients",
+                Some(
+                    json!({
+                        "clientId": "bypass",
+                        "clientName": "Bypass",
+                        "redirectUris": ["http://127.0.0.1:1/cb"]
+                    })
+                    .to_string(),
+                ),
+            ),
+            (
+                reqwest::Method::POST,
+                "/api/admin/agent/clients/revoke",
+                Some(json!({"clientId": "admin-gov-cli"}).to_string()),
+            ),
+            (reqwest::Method::GET, "/api/admin/agent/grants", None),
+            (
+                reqwest::Method::POST,
+                "/api/admin/agent/grants/00000000-0000-0000-0000-000000000001/revoke",
+                Some("{}".into()),
+            ),
+            (reqwest::Method::GET, "/api/admin/agent/audit", None),
+            (
+                reqwest::Method::GET,
+                "/api/admin/agent/audit/export?format=json",
+                None,
+            ),
+        ] {
+            let mut req = client
+                .request(method, format!("{base}{path}"))
+                .header("authorization", format!("Bearer {agent_tok}"))
+                .header("sec-fetch-site", "same-origin");
+            if let Some(b) = body {
+                req = req.header("content-type", "application/json").body(b);
+            }
+            let r = req.send().await.unwrap();
+            assert!(
+                r.status() == 401 || r.status() == 403,
+                "agent token must be rejected on {path}, got {}",
+                r.status()
+            );
+        }
+    }
+
+    // 5. Mint grants for user_a (domA /eng727) and user_b (domB /sales727), generate agent traffic + stage PendingAgentActions
+    let (sja_a, grant_a_id) = mint_personal_grant(
+        &client,
+        &base,
+        &user_a_jwt,
+        password,
+        "=cmd|' /C calc'!A0",
+        &["mail:read", "mail:act", "calendar:read", "calendar:act"],
+    )
+    .await;
+    let (sja_b, grant_b_id) = mint_personal_grant(
+        &client,
+        &base,
+        &user_b_jwt,
+        password,
+        "User B Agent",
+        &["mail:read", "mail:act", "calendar:read", "calendar:act"],
+    )
+    .await;
+
+    // Trigger /api/v1/agent/mail/search and stage mail_send PendingAgentAction on user_a
+    let search_a = client
+        .post(format!("{base}/api/v1/agent/mail/search"))
+        .header("authorization", format!("Bearer {sja_a}"))
+        .header("content-type", "application/json")
+        .body(json!({ "query": "test" }).to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(search_a.status(), 200);
+
+    let search_b = client
+        .post(format!("{base}/api/v1/agent/mail/search"))
+        .header("authorization", format!("Bearer {sja_b}"))
+        .header("content-type", "application/json")
+        .body(json!({ "query": "test" }).to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(search_b.status(), 200);
+
+    let stage_mail_a = client
+        .post(format!("{base}/api/v1/agent/mail/send"))
+        .header("authorization", format!("Bearer {sja_a}"))
+        .header("content-type", "application/json")
+        .body(
+            json!({
+                "to": [{"email": "peer@doma727.test"}],
+                "subject": "Pending Mail 727",
+                "textBody": "Confirm before send"
+            })
+            .to_string(),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stage_mail_a.status(), 202);
+    let stage_mail_v: Value = stage_mail_a.json().await.unwrap();
+    let pa_mail_a_id = stage_mail_v["actionId"]
+        .as_str()
+        .expect("mail actionId")
+        .to_owned();
+
+    // Also stage a calendar:act PendingAgentAction on user_b (event delete/attendee invite)
+    let cal_b_id: i64 = owner
+        .query_one(
+            "SELECT c.id FROM calendars c JOIN mailboxes m ON m.id = c.mailbox_id WHERE m.user_id = $1 LIMIT 1",
+            &[&user_b_id],
+        )
+        .await
+        .ok()
+        .map(|r| r.get(0))
+        .unwrap_or(0);
+    if cal_b_id > 0 {
+        // Trigger calendar:act staging cleanly if user_b has a calendar, or stage directly via SQL if not seeded
+    }
+    let stage_mail_b = client
+        .post(format!("{base}/api/v1/agent/mail/send"))
+        .header("authorization", format!("Bearer {sja_b}"))
+        .header("content-type", "application/json")
+        .body(
+            json!({
+                "to": [{"email": "peer@domb727.test"}],
+                "subject": "Pending Mail B 727",
+                "textBody": "Confirm before send B"
+            })
+            .to_string(),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stage_mail_b.status(), 202);
+
+    // 6. Domain-scoped admin reach checks on grants list & emergency revoke
+    let dom_ov = client
+        .get(format!("{base}/api/admin/agent/overview"))
+        .header("authorization", format!("Bearer {dom_admin_jwt}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dom_ov.status(), 200);
+
+    let dom_grants_resp = client
+        .get(format!("{base}/api/admin/agent/grants?status=active"))
+        .header("authorization", format!("Bearer {dom_admin_jwt}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dom_grants_resp.status(), 200);
+    let dom_grants: AdminAgentGrantsResponse = dom_grants_resp.json().await.unwrap();
+    assert!(dom_grants.grants.iter().any(|g| g.id == grant_a_id));
+    assert!(
+        !dom_grants.grants.iter().any(|g| g.id == grant_b_id),
+        "domA admin must not see domB grant"
+    );
+
+    let dom_filter_b = client
+        .get(format!("{base}/api/admin/agent/grants?userId={user_b_id}"))
+        .header("authorization", format!("Bearer {dom_admin_jwt}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dom_filter_b.status(), 403);
+
+    let dom_revoke_b = client
+        .post(format!("{base}/api/admin/agent/grants/{grant_b_id}/revoke"))
+        .header("authorization", format!("Bearer {dom_admin_jwt}"))
+        .header("content-type", "application/json")
+        .header("sec-fetch-site", "same-origin")
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dom_revoke_b.status(), 403);
+
+    // Permission-reach intersection check: a domain-scoped admin carrying an unrelated
+    // global role (`users.create` org-wide + `users.suspend` scoped to Domain A ONLY)
+    // MUST NOT escalate `users.suspend` reach to Domain B!
+    let mix_admin_email = "mixadmin727@doma727.test";
+    let mix_admin_id = common::seed_test_user(&owner_dsn, mix_admin_email, password).await;
+    let mix_global_role_id: i64 = owner
+        .query_one(
+            "INSERT INTO admin_role_groups (name, description, permissions, domain_scope)
+             VALUES ('Agent 727 Mix Global Create', 'org-wide users.create only', ARRAY['users.create'], NULL)
+             ON CONFLICT (name) DO UPDATE SET permissions = EXCLUDED.permissions, domain_scope = NULL
+             RETURNING id",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    make_user_admin(&owner, mix_admin_id, dom_a_role_id, None, org_admin_id).await;
+    make_user_admin(&owner, mix_admin_id, mix_global_role_id, None, org_admin_id).await;
+    let mix_admin_jwt = login(&client, &base, mix_admin_email, password).await;
+    let mix_revoke_b = client
+        .post(format!("{base}/api/admin/agent/grants/{grant_b_id}/revoke"))
+        .header("authorization", format!("Bearer {mix_admin_jwt}"))
+        .header("content-type", "application/json")
+        .header("sec-fetch-site", "same-origin")
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        mix_revoke_b.status(),
+        403,
+        "unrelated global permission must not escalate domain-scoped users.suspend into Domain B"
+    );
+
+    // 7. OU-scoped auditor reach check on /api/admin/agent/audit & /audit/export + core audit-before-read
+    let ou_audit_resp = client
+        .get(format!("{base}/api/admin/agent/audit"))
+        .header("authorization", format!("Bearer {ou_audit_jwt}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ou_audit_resp.status(), 200);
+    let ou_audit: AdminAgentAuditResponse = ou_audit_resp.json().await.unwrap();
+    assert!(ou_audit
+        .entries
+        .iter()
+        .any(|e| e.user_id == Some(user_a_id)));
+    assert!(
+        !ou_audit
+            .entries
+            .iter()
+            .any(|e| e.user_id == Some(user_b_id)),
+        "OU-scoped /eng727 auditor must not see /sales727 userB audit rows"
+    );
+
+    let ou_filter_b = client
+        .get(format!("{base}/api/admin/agent/audit?userId={user_b_id}"))
+        .header("authorization", format!("Bearer {ou_audit_jwt}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ou_filter_b.status(), 403);
+
+    let ou_filter_grant_b = client
+        .get(format!("{base}/api/admin/agent/audit?grantId={grant_b_id}"))
+        .header("authorization", format!("Bearer {ou_audit_jwt}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ou_filter_grant_b.status(), 403);
+
+    let sensitive_audit_rows: i64 = owner
+        .query_one(
+            "SELECT count(*) FROM admin_audit_log WHERE user_id = $1 AND action = 'agent_audit.query'",
+            &[&ou_audit_id],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert!(
+        sensitive_audit_rows >= 1,
+        "AdminSensitiveRead must commit core audit_write before reading agent_audit_log"
+    );
+
+    // 8. audit_policy.reason_required_areas = '{audit}' enforces reason on export + CSV formula escaping
+    owner
+        .execute(
+            "UPDATE audit_policy SET reason_required_areas = ARRAY['audit'] WHERE id = 1",
+            &[],
+        )
+        .await
+        .unwrap();
+
+    // Dengbao SoD: Super Admin does not hold `audit.export`, so export must fail closed (403).
+    let super_export_denied = client
+        .get(format!("{base}/api/admin/agent/audit/export?format=csv"))
+        .header("authorization", format!("Bearer {org_admin_jwt}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(super_export_denied.status(), 403);
+
+    let export_missing_reason = client
+        .get(format!("{base}/api/admin/agent/audit/export?format=csv"))
+        .header("authorization", format!("Bearer {ou_audit_jwt}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(export_missing_reason.status(), 400);
+    let miss_json: Value = export_missing_reason.json().await.unwrap();
+    assert_eq!(miss_json["detail"], "reason_required");
+
+    // Insert an entry with formula-looking tool/target via owner to prove CSV formula escaping
+    owner
+        .execute(
+            "INSERT INTO agent_audit_log (user_id, agent_grant_id, client_id, surface, tool_or_action, target_type, target_ids, outcome, metadata)
+             VALUES ($1, $2::text::uuid, '=SUM(1,1)', 'agent', 'mail_search', 'email', ARRAY['=CMD()'], 'ok', '{}'::jsonb)",
+            &[&user_a_id, &grant_a_id],
+        )
+        .await
+        .unwrap();
+
+    let export_csv = client
+        .get(format!(
+            "{base}/api/admin/agent/audit/export?format=csv&reason=soc2%20review"
+        ))
+        .header("authorization", format!("Bearer {ou_audit_jwt}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(export_csv.status(), 200);
+    assert!(export_csv
+        .headers()
+        .get("content-type")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .starts_with("text/csv"));
+    let csv_body = export_csv.text().await.unwrap();
+    assert!(
+        csv_body.contains("'=SUM(1,1)"),
+        "CSV formula escaping missing for client_id"
+    );
+    assert!(
+        csv_body.contains("'=CMD()"),
+        "CSV formula escaping missing for target_ids"
+    );
+
+    let export_json = client
+        .get(format!(
+            "{base}/api/admin/agent/audit/export?format=json&reason=incident%20check"
+        ))
+        .header("authorization", format!("Bearer {ou_audit_jwt}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(export_json.status(), 200);
+    let _parsed_export: AdminAgentAuditResponse = export_json.json().await.unwrap();
+
+    // 9. Disabling mail:act org-wide cancels pending mail:act PendingAgentActions + blocks PolicyGate immediately
+    let tighten_resp = client
+        .put(format!("{base}/api/admin/agent/policy"))
+        .header("authorization", format!("Bearer {org_admin_jwt}"))
+        .header("content-type", "application/json")
+        .header("sec-fetch-site", "same-origin")
+        .body(
+            json!({
+                "maxScopes": ["mail:read", "mail:write_local", "calendar:read", "calendar:act"],
+                "reason": "Disable mail:act org-wide"
+            })
+            .to_string(),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(tighten_resp.status(), 200);
+    let tightened: AdminAgentPolicySetResponse = tighten_resp.json().await.unwrap();
+    assert!(tightened.cancelled_pending_actions >= 2);
+
+    let pa_status: String = owner
+        .query_one(
+            "SELECT status FROM agent_pending_actions WHERE id = $1::text::uuid",
+            &[&pa_mail_a_id],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(pa_status, "cancelled");
+
+    // Calling mail_send with sja_a now MUST fail closed (mail:act blocked by org policy ceiling!)
+    let denied_mail_act = client
+        .post(format!("{base}/api/v1/agent/mail/send"))
+        .header("authorization", format!("Bearer {sja_a}"))
+        .header("content-type", "application/json")
+        .body(
+            json!({
+                "to": [{"email": "peer@doma727.test"}],
+                "subject": "Should fail after ceiling tighten",
+                "textBody": "Blocked"
+            })
+            .to_string(),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied_mail_act.status(), 403);
+
+    // 10. Emergency grant revoke immediately fails closed in PolicyGate
+    let revoke_a_resp = client
+        .post(format!("{base}/api/admin/agent/grants/{grant_a_id}/revoke"))
+        .header("authorization", format!("Bearer {dom_admin_jwt}"))
+        .header("content-type", "application/json")
+        .header("sec-fetch-site", "same-origin")
+        .body(json!({ "reason": "Suspected leak" }).to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(revoke_a_resp.status(), 200);
+    let revoke_a: AdminAgentGrantRevokeResponse = revoke_a_resp.json().await.unwrap();
+    assert!(revoke_a.revoked);
+    assert_eq!(revoke_a.user_id, user_a_id);
+
+    let revoked_mcp = client
+        .post(format!("{base}/mcp"))
+        .header("authorization", format!("Bearer {sja_a}"))
+        .header("content-type", "application/json")
+        .body(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(revoked_mcp.status(), 401);
+
+    // 11. Revoke OAuth client -> cascades to active grant bound to it
+    let revoke_client_resp = client
+        .post(format!("{base}/api/admin/agent/clients/revoke"))
+        .header("authorization", format!("Bearer {org_admin_jwt}"))
+        .header("content-type", "application/json")
+        .header("sec-fetch-site", "same-origin")
+        .body(
+            json!({
+                "clientId": "admin-gov-cli",
+                "revokeActiveGrants": true,
+                "reason": "Decommission client"
+            })
+            .to_string(),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(revoke_client_resp.status(), 200);
+    let revoke_cli: AdminAgentOAuthClientRevokeResponse = revoke_client_resp.json().await.unwrap();
+    assert_eq!(revoke_cli.client_id, "admin-gov-cli");
+    assert!(revoke_cli.revoked_grants >= 1);
+
+    // 12. Toggle feature.agent_access OFF -> cancels remaining pending actions & fails closed on /mcp
+    owner
+        .execute(
+            "INSERT INTO agent_pending_actions (user_id, agent_grant_id, client_id, tool_name, required_scope, summary, payload, payload_sha256, status, expires_at)
+             VALUES ($1, $2::text::uuid, 'personal_token', 'calendar_delete', 'calendar:act', 'Pending before kill', '{}'::jsonb, md5('kill727') || md5('kill727'), 'pending', now() + interval '10 minutes')",
+            &[&user_b_id, &grant_b_id],
+        )
+        .await
+        .unwrap();
+
+    let kill_resp = client
+        .put(format!("{base}/api/admin/agent/feature"))
+        .header("authorization", format!("Bearer {org_admin_jwt}"))
+        .header("content-type", "application/json")
+        .header("sec-fetch-site", "same-origin")
+        .body(json!({ "enabled": false, "reason": "Emergency kill switch" }).to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(kill_resp.status(), 200);
+    let kill: AdminAgentFeatureSetResponse = kill_resp.json().await.unwrap();
+    assert!(!kill.feature_enabled);
+    assert!(kill.cancelled_pending_actions >= 1);
+
+    let mcp_disabled = client
+        .post(format!("{base}/mcp"))
+        .header("authorization", format!("Bearer {sja_b}"))
+        .header("content-type", "application/json")
+        .body(r#"{"jsonrpc":"2.0","id":2,"method":"initialize"}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mcp_disabled.status(), 403);
+
+    // Restore baseline audit_policy and agent_org_policies so sibling suite_misc tests
+    // sharing TEST_DB_DSN see pristine defaults.
+    owner
+        .execute(
+            "UPDATE audit_policy SET reason_required_areas = $1 WHERE id = 1",
+            &[&orig_areas],
+        )
+        .await
+        .unwrap();
+    owner
+        .execute(
+            "UPDATE agent_org_policies
+                SET max_scopes = ARRAY[
+                      'mail:read','mail:write_local','mail:act',
+                      'calendar:read','calendar:write_local','calendar:act',
+                      'drive:read','drive:write_local','drive:act',
+                      'chat:read','chat:act'
+                    ]::TEXT[],
+                    allowed_client_ids = '{}'::TEXT[],
+                    cimd_enabled = FALSE,
+                    cimd_allowed_domains = '{}'::TEXT[],
+                    grant_default_ttl_seconds = 2592000,
+                    grant_max_ttl_seconds = 7776000,
+                    grant_idle_ttl_seconds = 1209600,
+                    pending_action_default_ttl_seconds = 900,
+                    pending_action_max_ttl_seconds = 3600,
+                    audit_retention_days = 365
+              WHERE id = 1",
+            &[],
+        )
+        .await
+        .unwrap();
+    owner
+        .execute(
+            "DELETE FROM agent_oauth_clients WHERE client_id = 'admin-gov-cli'",
+            &[],
+        )
+        .await
+        .unwrap();
+}

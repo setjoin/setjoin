@@ -1,0 +1,10 @@
+//! Cross-platform Setjoin Agent Access CLI and `mcp-stdio` bridge (`#728`, ARCH-039).
+
+pub mod auth;
+pub mod cli;
+pub mod config;
+pub mod domains;
+pub mod error;
+pub mod http;
+pub mod mcp_stdio;
+pub mod skill;

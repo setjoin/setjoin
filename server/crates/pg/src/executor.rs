@@ -66,7 +66,8 @@ impl ProvenStatement {
 pub(crate) const AUDIT_SCOPE: &str = "SELECT set_config('app.encryption_key', $1, true), \
     set_config('app.audit_hmac_key', $2, true)";
 
-const USER_SCOPE: &str = "SELECT set_config('app.current_user_id', $1, true)";
+const USER_SCOPE: &str = "SELECT set_config('app.current_user_id', $1, true), \
+    set_config('app.current_agent_grant_id', '', true)";
 
 /// Error building a pool from a DSN.
 #[derive(Debug)]
@@ -898,6 +899,7 @@ impl ScopedExecutor {
                 .map(|m| m.decimal())
                 .unwrap_or_default(),
             actor: auth.actor().decimal(),
+            agent_grant_id: String::new(),
             operation_id: None,
             audit_keys: auth.audit_keys.clone(),
             lock_key: None,
@@ -1182,6 +1184,7 @@ impl ScopedExecutor {
                 .map(|m| m.decimal())
                 .unwrap_or_default(),
             actor: auth.actor().decimal(),
+            agent_grant_id: String::new(),
             operation_id: None,
             audit_keys: auth.audit_keys.clone(),
             lock_key: operation_lock.map(str::to_owned),
@@ -1290,6 +1293,7 @@ impl ScopedExecutor {
                 .map(|m| m.decimal())
                 .unwrap_or_default(),
             actor: tx_auth.actor().decimal(),
+            agent_grant_id: String::new(),
             operation_id: None,
             audit_keys: tx_auth.audit_keys.clone(),
             lock_key: operation_lock.map(str::to_owned),
@@ -1886,6 +1890,7 @@ impl ScopedExecutor {
                     .client()
                     .query_typed(
                         "SELECT set_config('app.current_user_id',$1,true),\
+                         set_config('app.current_agent_grant_id','',true),\
                          pg_advisory_xact_lock(hashtextextended($2,0)),\
                          set_config('app.rust_operation_id',$3,true),\
                          set_config('app.encryption_key',$4,true),\
@@ -1905,6 +1910,7 @@ impl ScopedExecutor {
                     .client()
                     .query_typed(
                         "SELECT set_config('app.current_user_id',$1,true),\
+                         set_config('app.current_agent_grant_id','',true),\
                          pg_advisory_xact_lock(hashtextextended($2,0)),\
                          set_config('app.rust_operation_id',$3,true)",
                         &[(&user, Type::TEXT), (&lock, Type::TEXT), (&op, Type::TEXT)],
@@ -2090,6 +2096,7 @@ impl ScopedExecutor {
                 .query_typed(
                     "SELECT set_config('app.current_user_id','',true),\
                      set_config('app.current_mailbox_id','',true),\
+                     set_config('app.current_agent_grant_id','',true),\
                      pg_advisory_xact_lock(hashtextextended($1,0))",
                     &[(&lock, Type::TEXT)],
                 )
@@ -2220,7 +2227,7 @@ impl ScopedExecutor {
             object
                 .client()
                 .query_typed(
-                    "SELECT set_config('app.current_user_id','',true),set_config('app.current_mailbox_id','',true)",
+                    "SELECT set_config('app.current_user_id','',true),set_config('app.current_mailbox_id','',true),set_config('app.current_agent_grant_id','',true)",
                     &[],
                 )
                 .await

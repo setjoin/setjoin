@@ -1,0 +1,479 @@
+-- pgTAP: agent_admin_governance.pg (#727, V310, ARCH-039)
+-- Tests schema migration V310, org-wide vs domain-scoped admin authority boundaries,
+-- feature toggle pending-action cancellation, max_scopes tightening cancellation,
+-- TTL ceiling validation, OAuth client allowlist/revocation, emergency grant
+-- revocation cascading to refresh tokens and pending actions, and audit retention.
+
+BEGIN;
+SELECT plan(33);
+
+-- 1-3: V310 schema & indexes
+SELECT has_column(
+  'public', 'agent_org_policies', 'audit_retention_days',
+  'agent_org_policies has audit_retention_days column'
+);
+SELECT has_index(
+  'public', 'agent_audit_log', 'agent_audit_log_occurred_id_idx',
+  'agent_audit_log has admin query index agent_audit_log_occurred_id_idx'
+);
+SELECT has_index(
+  'public', 'agent_grants', 'agent_grants_active_created_idx',
+  'agent_grants has partial index agent_grants_active_created_idx'
+);
+
+-- Seed domains 95705 (domA) and 95709 (domB)
+INSERT INTO public.domains (id, name, is_local) OVERRIDING SYSTEM VALUE VALUES
+  (95705, 'doma-727.test', TRUE),
+  (95709, 'domb-727.test', TRUE);
+
+-- Divergent accounts via mk_account()
+CREATE TEMP TABLE _acc AS
+SELECT
+  mk_account('orgadmin727') AS org_admin_mb,
+  mk_account('domadmin727') AS dom_admin_mb,
+  mk_account('usera727')    AS user_a_mb,
+  mk_account('userb727')    AS user_b_mb,
+  mk_account('plain727')    AS plain_mb;
+
+CREATE TEMP TABLE _ids AS
+SELECT
+  (SELECT user_id FROM public.mailboxes WHERE id = org_admin_mb) AS org_admin_id,
+  (SELECT user_id FROM public.mailboxes WHERE id = dom_admin_mb) AS dom_admin_id,
+  (SELECT user_id FROM public.mailboxes WHERE id = user_a_mb)    AS user_a_id,
+  (SELECT user_id FROM public.mailboxes WHERE id = user_b_mb)    AS user_b_id,
+  (SELECT user_id FROM public.mailboxes WHERE id = plain_mb)     AS plain_id,
+  org_admin_mb, dom_admin_mb, user_a_mb, user_b_mb, plain_mb
+FROM _acc;
+
+UPDATE public.users SET domain_id = 95705 WHERE id IN (
+  (SELECT org_admin_id FROM _ids),
+  (SELECT dom_admin_id FROM _ids),
+  (SELECT user_a_id FROM _ids),
+  (SELECT plain_id FROM _ids)
+);
+UPDATE public.users SET domain_id = 95709 WHERE id = (SELECT user_b_id FROM _ids);
+
+INSERT INTO public.admin_role_groups (id, name, permissions, domain_scope)
+  OVERRIDING SYSTEM VALUE VALUES
+  (95701, 'agent727-org-admin', ARRAY[
+    'system.config', 'roles.manage', 'access.policy_read', 'access.policy_write',
+    'users.read', 'users.suspend', 'audit.read', 'audit.export'
+  ], NULL),
+  (95702, 'agent727-doma-admin', ARRAY[
+    'system.config', 'roles.manage', 'access.policy_read', 'access.policy_write',
+    'users.read', 'users.suspend', 'audit.read', 'audit.export'
+  ], 95705);
+
+INSERT INTO public.admin_role_assignments (user_id, role_group_id, granted_by)
+VALUES
+  ((SELECT org_admin_id FROM _ids), 95701, (SELECT org_admin_id FROM _ids)),
+  ((SELECT dom_admin_id FROM _ids), 95702, (SELECT org_admin_id FROM _ids));
+
+-- 4-6: Org-wide admin gates reject plain user & domain-scoped admin (BZ330)
+SELECT throws_ok(
+  format(
+    $q$SELECT agent_admin_feature_set(%s, TRUE, 'unauth', '127.0.0.1'::inet)$q$,
+    (SELECT plain_id FROM _ids)
+  ),
+  'BZ330',
+  NULL,
+  'plain user cannot toggle feature.agent_access'
+);
+
+SELECT throws_ok(
+  format(
+    $q$SELECT agent_admin_feature_set(%s, TRUE, 'dom-scoped', '127.0.0.1'::inet)$q$,
+    (SELECT dom_admin_id FROM _ids)
+  ),
+  'BZ330',
+  NULL,
+  'domain-scoped admin cannot toggle org-wide feature.agent_access'
+);
+
+SELECT throws_ok(
+  format(
+    $q$SELECT agent_admin_policy_set(%s, ARRAY['mail:read'], NULL, FALSE, NULL, 3600, 7200, 3600, 300, 600, 365, 'dom-scoped', '127.0.0.1'::inet)$q$,
+    (SELECT dom_admin_id FROM _ids)
+  ),
+  'BZ330',
+  NULL,
+  'domain-scoped admin cannot mutate org-wide agent_org_policies'
+);
+
+-- 7-10: Org-wide admin enables feature + sets policy + validation bounds
+SELECT is(
+  (SELECT (agent_admin_feature_set((SELECT org_admin_id FROM _ids), TRUE, 'enable test', '127.0.0.1'::inet)->>'featureEnabled')::boolean),
+  TRUE,
+  'org admin can enable feature.agent_access'
+);
+
+SELECT throws_ok(
+  format(
+    $q$SELECT agent_admin_policy_set(%s, ARRAY['mail:read','bad:scope'], NULL, FALSE, NULL, 3600, 7200, 3600, 300, 600, 365, 'bad-scope', '127.0.0.1'::inet)$q$,
+    (SELECT org_admin_id FROM _ids)
+  ),
+  'BZ331',
+  NULL,
+  'policy update rejects unknown agent scope'
+);
+
+SELECT throws_ok(
+  format(
+    $q$SELECT agent_admin_policy_set(%s, ARRAY['mail:read'], NULL, FALSE, NULL, 3600, 7776001, 3600, 300, 600, 365, 'bad-ttl', '127.0.0.1'::inet)$q$,
+    (SELECT org_admin_id FROM _ids)
+  ),
+  'BZ331',
+  NULL,
+  'policy update rejects grant_max_ttl_seconds > 90 days (7776000s)'
+);
+
+SELECT throws_ok(
+  format(
+    $q$SELECT agent_admin_policy_set(%s, ARRAY['mail:read'], NULL, FALSE, NULL, 3600, 7200, 3600, 300, 3601, 365, 'bad-patl', '127.0.0.1'::inet)$q$,
+    (SELECT org_admin_id FROM _ids)
+  ),
+  'BZ331',
+  NULL,
+  'policy update rejects pending_action_max_ttl_seconds > 60 minutes (3600s)'
+);
+
+SELECT is(
+  (SELECT (agent_admin_policy_set(
+    (SELECT org_admin_id FROM _ids),
+    ARRAY['mail:read','mail:write_local','mail:act','calendar:read','calendar:act'],
+    ARRAY['cli-test-client'],
+    TRUE,
+    ARRAY['agents.doma-727.test'],
+    86400,
+    7776000,
+    604800,
+    900,
+    3600,
+    90,
+    'baseline org policy',
+    '127.0.0.1'::inet
+  )->'policy'->>'auditRetentionDays')::int),
+  90,
+  'org admin policy update sets max_scopes, CIMD domains, TTL caps, and audit_retention_days'
+);
+
+SELECT is(
+  (SELECT cimd_enabled FROM public.agent_org_policies WHERE id = 1),
+  TRUE,
+  'cimd_enabled updated to TRUE on agent_org_policies'
+);
+
+-- Seed grants & pending actions & refresh tokens & audit rows for userA (domA) and userB (domB)
+CREATE TEMP TABLE _seeded (
+  grant_a UUID,
+  grant_b UUID,
+  pa_mail_act_a UUID,
+  pa_cal_act_a UUID,
+  pa_mail_act_b UUID
+);
+
+DO $$
+DECLARE
+  v_ua BIGINT := (SELECT user_id FROM public.mailboxes WHERE id = (SELECT user_a_mb FROM _acc));
+  v_ub BIGINT := (SELECT user_id FROM public.mailboxes WHERE id = (SELECT user_b_mb FROM _acc));
+  v_ga UUID := gen_random_uuid();
+  v_gb UUID := gen_random_uuid();
+  v_pa1 UUID := gen_random_uuid();
+  v_pa2 UUID := gen_random_uuid();
+  v_pa3 UUID := gen_random_uuid();
+  v_fam UUID := gen_random_uuid();
+BEGIN
+  PERFORM set_config('app.current_user_id', v_ua::TEXT, TRUE);
+  INSERT INTO public.agent_grants (
+    id, user_id, name, client_id, token_kind, token_hash, token_prefix, scopes, expires_at
+  ) VALUES (
+    v_ga, v_ua, 'User A Grant', 'cli-test-client', 'personal_token',
+    md5('pat-a-727') || md5('pat-a-727'), 'sja_aaaa',
+    ARRAY['mail:read','mail:act','calendar:read','calendar:act'],
+    now() + interval '30 days'
+  );
+  INSERT INTO public.agent_oauth_refresh_tokens (
+    grant_id, user_id, family_id, client_id, resource, scopes, token_hash, expires_at, family_expires_at
+  ) VALUES (
+    v_ga, v_ua, v_fam, 'cli-test-client', 'https://mail.doma-727.test/mcp', ARRAY['mail:read','mail:act'],
+    md5('rt-a-727') || md5('rt-a-727'), now() + interval '30 days', now() + interval '30 days'
+  );
+  INSERT INTO public.agent_pending_actions (
+    id, user_id, agent_grant_id, client_id, tool_name, required_scope,
+    summary, payload, payload_sha256, status, expires_at
+  ) VALUES
+  (
+    v_pa1, v_ua, v_ga, 'cli-test-client', 'mail_send', 'mail:act',
+    'Send draft', '{"draftId":"d1"}'::jsonb, md5('p1') || md5('p1'),
+    'pending', now() + interval '15 minutes'
+  ),
+  (
+    v_pa2, v_ua, v_ga, 'cli-test-client', 'calendar_send_invite', 'calendar:act',
+    'Send invite', '{"eventId":"e1"}'::jsonb, md5('p2') || md5('p2'),
+    'pending', now() + interval '15 minutes'
+  );
+  INSERT INTO public.agent_audit_log (
+    user_id, agent_grant_id, client_id, surface, tool_or_action, target_type,
+    target_ids, outcome, metadata, occurred_at
+  ) VALUES
+  (v_ua, v_ga, 'cli-test-client', 'agent', 'mail_search', 'email', ARRAY['m1'], 'ok', '{}'::jsonb, now() - interval '5 minutes'),
+  (v_ua, v_ga, 'cli-test-client', 'agent', 'mail_search', 'email', ARRAY['m0'], 'ok', '{}'::jsonb, now() - interval '120 days');
+
+  PERFORM set_config('app.current_user_id', v_ub::TEXT, TRUE);
+  INSERT INTO public.agent_oauth_clients (
+    client_id, client_name, source_kind, redirect_uris, allowed_scopes
+  ) VALUES (
+    'cli-test-client', 'Test Client', 'allowlist', ARRAY['http://127.0.0.1:9999/cb'], ARRAY['mail:read','mail:act']
+  ) ON CONFLICT (client_id) DO NOTHING;
+  INSERT INTO public.agent_grants (
+    id, user_id, name, client_id, token_kind, token_hash, token_prefix, scopes, expires_at
+  ) VALUES (
+    v_gb, v_ub, 'User B Grant', 'cli-test-client', 'oauth_client',
+    NULL, NULL,
+    ARRAY['mail:read','mail:act'],
+    now() + interval '30 days'
+  );
+  INSERT INTO public.agent_pending_actions (
+    id, user_id, agent_grant_id, client_id, tool_name, required_scope,
+    summary, payload, payload_sha256, status, expires_at
+  ) VALUES (
+    v_pa3, v_ub, v_gb, 'cli-test-client', 'mail_send', 'mail:act',
+    'Send draft B', '{"draftId":"d2"}'::jsonb, md5('p3') || md5('p3'),
+    'pending', now() + interval '15 minutes'
+  );
+  INSERT INTO public.agent_audit_log (
+    user_id, agent_grant_id, client_id, surface, tool_or_action, target_type,
+    target_ids, outcome, metadata, occurred_at
+  ) VALUES (
+    v_ub, v_gb, 'cli-test-client', 'agent', 'mail_search', 'email', ARRAY['m2'], 'ok', '{}'::jsonb, now() - interval '2 minutes'
+  );
+
+  INSERT INTO _seeded VALUES (v_ga, v_gb, v_pa1, v_pa2, v_pa3);
+END;
+$$;
+
+-- 11-14: Reach checks on agent_admin_grants_list & agent_admin_audit_query
+SELECT is(
+  (SELECT jsonb_array_length(
+    agent_admin_grants_list((SELECT dom_admin_id FROM _ids), ARRAY['roles.manage'], NULL, 'active', NULL, 50, 0)->'grants'
+  )),
+  1,
+  'domain-scoped admin sees only userA grant within domain 95705'
+);
+
+SELECT throws_ok(
+  format(
+    $q$SELECT agent_admin_grants_list(%s, ARRAY['roles.manage'], NULL, 'active', %s, 50, 0)$q$,
+    (SELECT dom_admin_id FROM _ids),
+    (SELECT user_b_id FROM _ids)
+  ),
+  'BZ330',
+  NULL,
+  'domain-scoped admin cannot list grants filtering on out-of-scope userB'
+);
+
+SELECT is(
+  (SELECT jsonb_array_length(
+    agent_admin_audit_query((SELECT dom_admin_id FROM _ids), ARRAY['audit.read'], NULL, NULL, 'cli-test-client', NULL, NULL, NULL, NULL, NULL, 50, 0)->'entries'
+  )),
+  1,
+  'domain-scoped admin sees only in-retention in-reach userA audit entry (excludes userB and >90d expired row)'
+);
+
+SELECT throws_ok(
+  format(
+    $q$SELECT agent_admin_audit_query(%s, ARRAY['audit.read'], %s, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 50, 0)$q$,
+    (SELECT dom_admin_id FROM _ids),
+    (SELECT user_b_id FROM _ids)
+  ),
+  'BZ330',
+  NULL,
+  'domain-scoped admin cannot query audit entries for out-of-scope userB'
+);
+
+SELECT throws_ok(
+  format(
+    $q$SELECT agent_admin_audit_query(%s, ARRAY['audit.read'], NULL, %L::uuid, NULL, NULL, NULL, NULL, NULL, NULL, 50, 0)$q$,
+    (SELECT dom_admin_id FROM _ids),
+    (SELECT grant_b FROM _seeded)
+  ),
+  'BZ330',
+  NULL,
+  'domain-scoped admin cannot filter audit entries by out-of-scope grantB'
+);
+
+-- 16-18: Tightening max_scopes removes mail:act -> cancels mail:act PendingAgentActions immediately, keeps calendar:act pending
+SELECT cmp_ok(
+  (SELECT (agent_admin_policy_set(
+    (SELECT org_admin_id FROM _ids),
+    ARRAY['mail:read','mail:write_local','calendar:read','calendar:act'],
+    ARRAY['cli-test-client'],
+    TRUE,
+    ARRAY['agents.doma-727.test'],
+    86400,
+    7776000,
+    604800,
+    900,
+    3600,
+    90,
+    'disable mail:act org-wide',
+    '127.0.0.1'::inet
+  )->>'cancelledPendingActions')::int),
+  '>=',
+  2,
+  'disabling mail:act org-wide cancels open mail:act PendingAgentActions'
+);
+
+SELECT is(
+  (SELECT status FROM public.agent_pending_actions WHERE id = (SELECT pa_mail_act_a FROM _seeded)),
+  'cancelled',
+  'userA mail:act PendingAgentAction transitioned to cancelled on policy tightening'
+);
+
+SELECT is(
+  (SELECT status FROM public.agent_pending_actions WHERE id = (SELECT pa_cal_act_a FROM _seeded)),
+  'pending',
+  'userA calendar:act PendingAgentAction stays pending when calendar:act stays allowed'
+);
+
+-- 19-23: Emergency grant revoke reach check + cascading revocation of grant, refresh token, pending action, and core audit
+SELECT throws_ok(
+  format(
+    $q$SELECT agent_admin_grant_revoke(%s, ARRAY['roles.manage'], %L::uuid, 'cross-domain test', '127.0.0.1'::inet)$q$,
+    (SELECT dom_admin_id FROM _ids),
+    (SELECT grant_b FROM _seeded)
+  ),
+  'BZ330',
+  NULL,
+  'domain-scoped admin cannot emergency-revoke out-of-scope userB grant'
+);
+
+SELECT is(
+  (SELECT (agent_admin_grant_revoke(
+    (SELECT dom_admin_id FROM _ids),
+    ARRAY['roles.manage'],
+    (SELECT grant_a FROM _seeded),
+    'compromised key',
+    '127.0.0.1'::inet
+  )->>'cancelledPendingActions')::int),
+  1,
+  'domain-scoped admin emergency-revokes in-reach userA grant and cancels open calendar:act pending action'
+);
+
+SELECT ok(
+  (SELECT revoked_at IS NOT NULL FROM public.agent_grants WHERE id = (SELECT grant_a FROM _seeded)),
+  'userA grant revoked_at is set immediately'
+);
+
+SELECT ok(
+  (SELECT count(*) = 0 FROM public.agent_oauth_refresh_tokens WHERE grant_id = (SELECT grant_a FROM _seeded) AND revoked_at IS NULL),
+  'userA refresh tokens are revoked on emergency grant revoke'
+);
+
+SELECT is(
+  (SELECT status FROM public.agent_pending_actions WHERE id = (SELECT pa_cal_act_a FROM _seeded)),
+  'cancelled',
+  'userA remaining pending action is cancelled on emergency grant revoke'
+);
+
+SELECT cmp_ok(
+  (SELECT count(*)::int FROM public.admin_audit_log WHERE action = 'agent_grant.emergency_revoke' AND target_type = 'agent_grant'),
+  '>=',
+  1,
+  'emergency grant revoke wrote core admin_audit_log row'
+);
+
+-- 25-29: OAuth client allowlist upsert + revoke + validation
+SELECT throws_ok(
+  format(
+    $q$SELECT agent_admin_oauth_client_upsert(%s, 'bad-uri-client', 'Bad', ARRAY['http://evil.example/cb'], ARRAY['mail:read'], 'bad uri', '127.0.0.1'::inet)$q$,
+    (SELECT org_admin_id FROM _ids)
+  ),
+  'BZ331',
+  NULL,
+  'OAuth client upsert rejects non-loopback http:// redirect URI'
+);
+
+SELECT is(
+  (SELECT agent_admin_oauth_client_upsert(
+    (SELECT org_admin_id FROM _ids),
+    'cli-allow-727',
+    'Allowlisted CLI',
+    ARRAY['http://127.0.0.1:4321/cb'],
+    ARRAY['mail:read'],
+    'approve cli',
+    '127.0.0.1'::inet
+  )->'client'->>'sourceKind'),
+  'allowlist',
+  'OAuth client upsert creates allowlist entry'
+);
+
+SELECT ok(
+  (SELECT 'cli-allow-727' = ANY(allowed_client_ids) FROM public.agent_org_policies WHERE id = 1),
+  'OAuth client upsert adds client_id to agent_org_policies.allowed_client_ids'
+);
+
+SELECT throws_ok(
+  format(
+    $q$SELECT agent_admin_oauth_client_revoke(%s, 'does-not-exist', TRUE, 'missing', '127.0.0.1'::inet)$q$,
+    (SELECT org_admin_id FROM _ids)
+  ),
+  'BZ332',
+  NULL,
+  'OAuth client revoke raises BZ332 for missing client_id'
+);
+
+SELECT is(
+  (SELECT (agent_admin_oauth_client_revoke(
+    (SELECT org_admin_id FROM _ids),
+    'cli-test-client',
+    TRUE,
+    'decommission test client',
+    '127.0.0.1'::inet
+  )->>'revokedGrants')::int),
+  1,
+  'revoking cli-test-client revokes userB active grant bound to cli-test-client'
+);
+
+-- 30-31: Toggling feature OFF cancels remaining open pending action (userB pa_mail_act_b -> re-stage first or test on newly inserted)
+DO $$
+DECLARE
+  v_ub BIGINT := (SELECT user_id FROM public.mailboxes WHERE id = (SELECT user_b_mb FROM _acc));
+  v_gb2 UUID := gen_random_uuid();
+  v_pa_off UUID := gen_random_uuid();
+BEGIN
+  PERFORM set_config('app.current_user_id', v_ub::TEXT, TRUE);
+  INSERT INTO public.agent_grants (
+    id, user_id, name, client_id, token_kind, token_hash, token_prefix, scopes, expires_at
+  ) VALUES (
+    v_gb2, v_ub, 'User B Grant 2', 'cli-allow-727', 'personal_token',
+    md5('pat-b2-727') || md5('pat-b2-727'), 'sja_bbc2',
+    ARRAY['calendar:read','calendar:act'],
+    now() + interval '7 days'
+  );
+  INSERT INTO public.agent_pending_actions (
+    id, user_id, agent_grant_id, client_id, tool_name, required_scope,
+    summary, payload, payload_sha256, status, expires_at
+  ) VALUES (
+    v_pa_off, v_ub, v_gb2, 'cli-allow-727', 'calendar_send_invite', 'calendar:act',
+    'Pending before toggle off', '{"eventId":"e2"}'::jsonb, md5('p_off') || md5('p_off'),
+    'pending', now() + interval '15 minutes'
+  );
+END;
+$$;
+
+SELECT cmp_ok(
+  (SELECT (agent_admin_feature_set((SELECT org_admin_id FROM _ids), FALSE, 'kill switch', '127.0.0.1'::inet)->>'cancelledPendingActions')::int),
+  '>=',
+  1,
+  'toggling feature.agent_access OFF immediately cancels open pending actions'
+);
+
+SELECT is(
+  (SELECT (agent_admin_overview_get()->>'featureEnabled')::boolean),
+  FALSE,
+  'agent_admin_overview_get reflects featureEnabled = FALSE after toggle OFF'
+);
+
+SELECT * FROM finish();
+ROLLBACK;

@@ -48,6 +48,8 @@ tags:
     description: Approval engine — policy management and audit read (admin)
   - name: drive
     description: Setjoin Drive spaces, members, nodes, content, collaboration, and compliance
+  - name: agent
+    description: Agent Access Door — Streamable HTTP MCP endpoint and personal AgentGrant management
 
 security:
   - bearerAuth: []
@@ -354,6 +356,48 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/OidcProviderMetadata" }
+
+  /.well-known/oauth-authorization-server/api/v1/agent/oauth:
+    x-visibility: public
+    get:
+      tags: [agent]
+      summary: Agent MCP OAuth 2.1 Authorization Server metadata (RFC 8414 + CIMD)
+      security: []
+      responses:
+        "200":
+          description: Agent OAuth 2.1 Authorization Server metadata
+          content:
+            application/json:
+              schema: { type: object, additionalProperties: true }
+        "403": { $ref: "#/components/responses/Forbidden" }
+
+  /.well-known/oauth-protected-resource:
+    x-visibility: public
+    get:
+      tags: [agent]
+      summary: RFC 9728 OAuth Protected Resource metadata for Setjoin MCP
+      security: []
+      responses:
+        "200":
+          description: RFC 9728 Protected Resource metadata
+          content:
+            application/json:
+              schema: { type: object, additionalProperties: true }
+        "403": { $ref: "#/components/responses/Forbidden" }
+
+  /.well-known/oauth-protected-resource/mcp:
+    x-visibility: public
+    get:
+      tags: [agent]
+      summary: RFC 9728 OAuth Protected Resource metadata for /mcp
+      security: []
+      responses:
+        "200":
+          description: RFC 9728 Protected Resource metadata
+          content:
+            application/json:
+              schema: { type: object, additionalProperties: true }
+        "403": { $ref: "#/components/responses/Forbidden" }
 
   /.well-known/jwks.json:
     x-visibility: public
@@ -2104,6 +2148,108 @@ paths:
       summary: "Update admin access reviews id items itemId"
       responses:
         "200": { description: OK }
+        "401": { description: Not authenticated }
+        "403": { $ref: "#/components/responses/Forbidden" }
+
+  /api/admin/agent/overview:
+    x-visibility: admin
+    get:
+      tags: [admin-agent]
+      summary: "Get org-wide Agent Access governance overview"
+      responses:
+        "200": { description: OK }
+        "401": { description: Not authenticated }
+        "403": { $ref: "#/components/responses/Forbidden" }
+
+  /api/admin/agent/feature:
+    x-visibility: admin
+    put:
+      tags: [admin-agent]
+      summary: "Toggle feature.agent_access organization-wide"
+      responses:
+        "200": { description: OK }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { description: Not authenticated }
+        "403": { $ref: "#/components/responses/Forbidden" }
+
+  /api/admin/agent/policy:
+    x-visibility: admin
+    put:
+      tags: [admin-agent]
+      summary: "Update org-wide Agent Access scopes, CIMD policy, TTL caps, and audit retention"
+      responses:
+        "200": { description: OK }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { description: Not authenticated }
+        "403": { $ref: "#/components/responses/Forbidden" }
+
+  /api/admin/agent/clients:
+    x-visibility: admin
+    post:
+      tags: [admin-agent]
+      summary: "Upsert admin-allowlisted Agent Access OAuth 2.1 client"
+      responses:
+        "200": { description: OK }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { description: Not authenticated }
+        "403": { $ref: "#/components/responses/Forbidden" }
+
+  /api/admin/agent/clients/revoke:
+    x-visibility: admin
+    post:
+      tags: [admin-agent]
+      summary: "Revoke an Agent Access OAuth 2.1 client"
+      responses:
+        "200": { description: OK }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { description: Not authenticated }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /api/admin/agent/grants:
+    x-visibility: admin
+    get:
+      tags: [admin-agent]
+      summary: "List user AgentGrants within admin reach"
+      responses:
+        "200": { description: OK }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { description: Not authenticated }
+        "403": { $ref: "#/components/responses/Forbidden" }
+
+  /api/admin/agent/grants/{grantId}/revoke:
+    x-visibility: admin
+    parameters:
+      - { name: grantId, in: path, required: true, schema: { type: string } }
+    post:
+      tags: [admin-agent]
+      summary: "Emergency-revoke a user AgentGrant within admin reach"
+      responses:
+        "200": { description: OK }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { description: Not authenticated }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /api/admin/agent/audit:
+    x-visibility: admin
+    get:
+      tags: [admin-agent]
+      summary: "Query org-wide agent_audit_log within admin reach and audit_policy retention"
+      responses:
+        "200": { description: OK }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { description: Not authenticated }
+        "403": { $ref: "#/components/responses/Forbidden" }
+
+  /api/admin/agent/audit/export:
+    x-visibility: admin
+    get:
+      tags: [admin-agent]
+      summary: "Export org-wide agent_audit_log as JSON or CSV within admin reach"
+      responses:
+        "200": { description: OK }
+        "400": { $ref: "#/components/responses/BadRequest" }
         "401": { description: Not authenticated }
         "403": { $ref: "#/components/responses/Forbidden" }
 
@@ -10158,6 +10304,484 @@ paths:
         "400": { $ref: "#/components/responses/BadRequest" }
         "403": { $ref: "#/components/responses/Forbidden" }
 
+  /mcp:
+    x-visibility: public
+    get:
+      tags: [agent]
+      summary: Streamable HTTP MCP probe/stream endpoint (ProtocolSurface::Agent)
+      responses:
+        "200": { description: MCP stream/health response, content: { application/json: { schema: { type: object, additionalProperties: true } } } }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+    post:
+      tags: [agent]
+      summary: Streamable HTTP MCP JSON-RPC endpoint (ProtocolSurface::Agent)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, additionalProperties: true }
+      responses:
+        "200": { description: MCP JSON-RPC or SSE response, content: { application/json: { schema: { type: object, additionalProperties: true } } } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+
+  /api/v1/agent/grants:
+    x-visibility: public
+    get:
+      tags: [agent]
+      summary: List personal AgentGrants for the authenticated user
+      responses:
+        "200": { description: Owned AgentGrants, content: { application/json: { schema: { type: object, additionalProperties: true } } } }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+    post:
+      tags: [agent]
+      summary: Mint a personal AgentGrant (step-up gated, read-only default)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, additionalProperties: true }
+      responses:
+        "201": { description: AgentGrant created (secret token shown once), content: { application/json: { schema: { type: object, additionalProperties: true } } } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+
+  /api/v1/agent/grants/{grantId}:
+    x-visibility: public
+    parameters:
+      - { name: grantId, in: path, required: true, schema: { type: string, format: uuid } }
+    patch:
+      tags: [agent]
+      summary: Update or widen an owned AgentGrant (widening requires step-up)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, additionalProperties: true }
+      responses:
+        "200": { description: Updated AgentGrant, content: { application/json: { schema: { type: object, additionalProperties: true } } } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+    delete:
+      tags: [agent]
+      summary: Revoke an owned AgentGrant immediately
+      responses:
+        "200": { description: Revoked AgentGrant, content: { application/json: { schema: { type: object, additionalProperties: true } } } }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /api/v1/agent/audit:
+    x-visibility: public
+    get:
+      tags: [agent]
+      summary: List metadata-only agent audit events for the authenticated user
+      responses:
+        "200": { description: Agent audit log entries, content: { application/json: { schema: { type: object, additionalProperties: true } } } }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+
+  /api/v1/agent/me:
+    x-visibility: public
+    get:
+      tags: [agent]
+      summary: Inspect authenticated AgentGrant identity and live intersected scopes
+      responses:
+        "200": { description: Agent identity and live scopes, content: { application/json: { schema: { type: object, additionalProperties: true } } } }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+
+  /api/v1/agent/oauth/authorize:
+    x-visibility: public
+    get:
+      tags: [agent]
+      summary: Validate OAuth 2.1 + PKCE S256 + RFC 8707 parameters and preview client consent
+      responses:
+        "200": { description: Authorization preview metadata, content: { application/json: { schema: { type: object, additionalProperties: true } } } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+    post:
+      tags: [agent]
+      summary: Approve an OAuth 2.1 + PKCE S256 + RFC 8707 authorization request
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, additionalProperties: true }
+      responses:
+        "200": { description: Issued authorization code (JSON mode), content: { application/json: { schema: { type: object, additionalProperties: true } } } }
+        "302": { description: Redirect with single-use authorization code }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+
+  /api/v1/agent/oauth/token:
+    x-visibility: public
+    post:
+      tags: [agent]
+      summary: Exchange an OAuth 2.1 PKCE authorization code or rotate a grant-bound refresh token
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/x-www-form-urlencoded:
+            schema: { type: object, additionalProperties: true }
+      responses:
+        "200": { description: OAuth 2.1 ES256 access token and rotating refresh token, content: { application/json: { schema: { type: object, additionalProperties: true } } } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+
+  /api/v1/agent/oauth/register:
+    x-visibility: public
+    post:
+      tags: [agent]
+      summary: Reject open Dynamic Client Registration (use allowlist or CIMD)
+      security: []
+      responses:
+        "403": { $ref: "#/components/responses/Forbidden" }
+
+  /api/v1/agent/mail/search:
+    x-visibility: public
+    post:
+      tags: [agent]
+      summary: Search mail metadata (Spam/Quarantined excluded, max 25 items)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, additionalProperties: true }
+      responses:
+        "200": { description: Metadata-first mail search results, content: { application/json: { schema: { type: object, additionalProperties: true } } } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+
+  /api/v1/agent/mail/threads/{threadId}:
+    x-visibility: public
+    parameters:
+      - { name: threadId, in: path, required: true, schema: { type: string } }
+    get:
+      tags: [agent]
+      summary: Read a mail thread with untrusted-content framing
+      responses:
+        "200": { description: Framed mail thread messages, content: { application/json: { schema: { type: object, additionalProperties: true } } } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /api/v1/agent/mail/drafts:
+    x-visibility: public
+    post:
+      tags: [agent]
+      summary: Create or update a local mail draft (mail:write_local)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, additionalProperties: true }
+      responses:
+        "200": { description: Upserted mail draft summary, content: { application/json: { schema: { type: object, additionalProperties: true } } } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /api/v1/agent/mail/organize:
+    x-visibility: public
+    post:
+      tags: [agent]
+      summary: Organize messages via read/flag/tags/archive/snooze (mail:write_local, rejects Trash/Spam/Quarantined)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, additionalProperties: true }
+      responses:
+        "200": { description: Mail organization result, content: { application/json: { schema: { type: object, additionalProperties: true } } } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /api/v1/agent/mail/send:
+    x-visibility: public
+    post:
+      tags: [agent]
+      summary: Stage sending an email from draft or immutable snapshot for human confirmation (mail:act)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, additionalProperties: true }
+      responses:
+        "202": { description: Pending confirmation required, content: { application/json: { schema: { type: object, additionalProperties: true } } } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /api/v1/agent/mail/trash:
+    x-visibility: public
+    post:
+      tags: [agent]
+      summary: Stage moving messages to Trash for human confirmation (mail:act)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, additionalProperties: true }
+      responses:
+        "202": { description: Pending confirmation required, content: { application/json: { schema: { type: object, additionalProperties: true } } } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /api/v1/agent/actions:
+    x-visibility: public
+    get:
+      tags: [agent]
+      summary: List PendingAgentActions owned by the authenticated user (ProtocolSurface::Http only)
+      responses:
+        "200": { description: PendingAgentAction list and open pending count, content: { application/json: { schema: { type: object, additionalProperties: true } } } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+
+  /api/v1/agent/actions/{actionId}:
+    x-visibility: public
+    parameters:
+      - { name: actionId, in: path, required: true, schema: { type: string } }
+    get:
+      tags: [agent]
+      summary: Poll PendingAgentAction status (ProtocolSurface::Agent)
+      responses:
+        "200": { description: PendingAgentAction status projection, content: { application/json: { schema: { type: object, additionalProperties: true } } } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /api/v1/agent/confirm/{actionId}:
+    x-visibility: public
+    parameters:
+      - { name: actionId, in: path, required: true, schema: { type: string } }
+    get:
+      tags: [agent]
+      summary: Preview PendingAgentAction for human confirmation (ProtocolSurface::Http only)
+      responses:
+        "200": { description: PendingAgentAction confirmation preview, content: { application/json: { schema: { type: object, additionalProperties: true } } } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+    post:
+      tags: [agent]
+      summary: Approve or reject PendingAgentAction (ProtocolSurface::Http only)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, additionalProperties: true }
+      responses:
+        "200": { description: PendingAgentAction confirmation decision result, content: { application/json: { schema: { type: object, additionalProperties: true } } } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /api/v1/agent/calendar/list:
+    x-visibility: public
+    get:
+      tags: [agent]
+      summary: List calendars and metadata-first events (max 25 items)
+      responses:
+        "200": { description: Calendar and event summaries, content: { application/json: { schema: { type: object, additionalProperties: true } } } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /api/v1/agent/calendar/events:
+    x-visibility: public
+    post:
+      tags: [agent]
+      summary: Create, update, or stage a calendar mutation (calendar:write_local or calendar:act)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, additionalProperties: true }
+      responses:
+        "200": { description: Mutated calendar event summary, content: { application/json: { schema: { type: object, additionalProperties: true } } } }
+        "202": { description: Pending confirmation required for calendar:act, content: { application/json: { schema: { type: object, additionalProperties: true } } } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /api/v1/agent/calendar/events/{eventId}:
+    x-visibility: public
+    parameters:
+      - { name: eventId, in: path, required: true, schema: { type: string } }
+    get:
+      tags: [agent]
+      summary: Get a calendar event with ACL redaction and untrusted-content framing
+      responses:
+        "200": { description: Framed calendar event details, content: { application/json: { schema: { type: object, additionalProperties: true } } } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /api/v1/agent/calendar/freebusy:
+    x-visibility: public
+    post:
+      tags: [agent]
+      summary: Query free/busy intervals honoring calendar_effective_acl
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, additionalProperties: true }
+      responses:
+        "200": { description: Free/busy intervals, content: { application/json: { schema: { type: object, additionalProperties: true } } } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+
+  /api/v1/agent/drive/search:
+    x-visibility: public
+    post:
+      tags: [agent]
+      summary: Search regular unbound Drive nodes metadata-first (max 25 items)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, additionalProperties: true }
+      responses:
+        "200": { description: Metadata-first Drive search results, content: { application/json: { schema: { type: object, additionalProperties: true } } } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /api/v1/agent/drive/drafts:
+    x-visibility: public
+    post:
+      tags: [agent]
+      summary: Write plain-text draft in regular unbound Drive space (drive:write_local)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, additionalProperties: true }
+      responses:
+        "200": { description: Written Drive text draft metadata, content: { application/json: { schema: { type: object, additionalProperties: true } } } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /api/v1/agent/drive/share:
+    x-visibility: public
+    post:
+      tags: [agent]
+      summary: Stage granting or updating Drive space/folder membership for human confirmation (drive:act)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, additionalProperties: true }
+      responses:
+        "202": { description: Pending confirmation required, content: { application/json: { schema: { type: object, additionalProperties: true } } } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /api/v1/agent/drive/delete:
+    x-visibility: public
+    post:
+      tags: [agent]
+      summary: Stage trashing or permanently destroying a Drive node in a regular unbound space for human confirmation (drive:act)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, additionalProperties: true }
+      responses:
+        "202": { description: Pending confirmation required, content: { application/json: { schema: { type: object, additionalProperties: true } } } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /api/v1/agent/drive/files/{nodeId}/text:
+    x-visibility: public
+    parameters:
+      - { name: nodeId, in: path, required: true, schema: { type: string } }
+    get:
+      tags: [agent]
+      summary: Stream and frame plain-text Drive file content
+      responses:
+        "200": { description: Framed plain-text Drive file content, content: { application/json: { schema: { type: object, additionalProperties: true } } } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /api/v1/agent/chat/channels:
+    x-visibility: public
+    get:
+      tags: [agent]
+      summary: List joined Chat channels metadata-first (max 25 items)
+      responses:
+        "200": { description: Metadata-first Chat channel list, content: { application/json: { schema: { type: object, additionalProperties: true } } } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+
+  /api/v1/agent/chat/messages:
+    x-visibility: public
+    post:
+      tags: [agent]
+      summary: Stage posting, editing, or deleting a Chat message (including Federated DM/room) for human confirmation (chat:act)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, additionalProperties: true }
+      responses:
+        "202": { description: Pending confirmation required, content: { application/json: { schema: { type: object, additionalProperties: true } } } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /api/v1/agent/chat/channels/{channelId}/messages:
+    x-visibility: public
+    parameters:
+      - { name: channelId, in: path, required: true, schema: { type: string } }
+    get:
+      tags: [agent]
+      summary: Read framed Chat channel messages with [EXTERNAL FEDERATED] provenance
+      responses:
+        "200": { description: Framed Chat channel messages, content: { application/json: { schema: { type: object, additionalProperties: true } } } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
 components:
   securitySchemes:
     bearerAuth:

@@ -4987,6 +4987,8 @@ export async function adminExchangePublish(
   );
   return await res.json();
 }
+export * from './agentAccess';
+
 export async function adminExchangeDelete(
   projectId: number,
   input: {

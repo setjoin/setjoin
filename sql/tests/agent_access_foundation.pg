@@ -1,0 +1,367 @@
+-- pgTAP: agent_access_foundation.pg
+-- Issue #719: feature.agent_access, agent_org_policies, agent_grants, agent_audit_log,
+-- FORCE RLS isolation (divergent user_id != mailbox_id), partition direct-leaf denial,
+-- append-only enforcement, and agent_grant_* / agent_audit_record reducers.
+BEGIN;
+SELECT plan(38);
+
+-- 1. Feature toggle & registry classification
+SELECT is(
+  (SELECT enabled FROM feature_toggles WHERE key = 'feature.agent_access'),
+  FALSE,
+  'feature.agent_access is seeded default OFF'
+);
+SELECT is(
+  feature_registry_classify('feature.agent_access'),
+  'known',
+  'feature.agent_access is classified known in feature_registry_classify'
+);
+
+-- 2. Default org policy row
+SELECT is(
+  (SELECT grant_default_ttl_seconds FROM agent_org_policies WHERE id = 1),
+  2592000,
+  'agent_org_policies defaults grant_default_ttl_seconds to 30d'
+);
+SELECT is(
+  (SELECT grant_max_ttl_seconds FROM agent_org_policies WHERE id = 1),
+  7776000,
+  'agent_org_policies defaults grant_max_ttl_seconds to 90d'
+);
+SELECT is(
+  (SELECT grant_idle_ttl_seconds FROM agent_org_policies WHERE id = 1),
+  1209600,
+  'agent_org_policies defaults grant_idle_ttl_seconds to 14d'
+);
+SELECT is(
+  (SELECT pending_action_default_ttl_seconds FROM agent_org_policies WHERE id = 1),
+  900,
+  'agent_org_policies defaults pending_action_default_ttl_seconds to 15m'
+);
+SELECT is(
+  (SELECT pending_action_max_ttl_seconds FROM agent_org_policies WHERE id = 1),
+  3600,
+  'agent_org_policies defaults pending_action_max_ttl_seconds to 60m'
+);
+
+-- 3. FORCE RLS posture on agent_grants and agent_audit_log
+SELECT is(
+  (SELECT count(*)::int FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+   WHERE n.nspname = 'public' AND c.relname IN ('agent_grants', 'agent_audit_log')
+     AND c.relrowsecurity = TRUE AND c.relforcerowsecurity = TRUE),
+  2,
+  'agent_grants and agent_audit_log both have ENABLE + FORCE ROW LEVEL SECURITY'
+);
+
+-- 4. Partition rollover: ensure current + next month partitions exist and revoke direct-leaf access
+SELECT lives_ok($$SELECT create_monthly_partitions(1)$$, 'create_monthly_partitions(1) succeeds with agent_audit_log');
+
+-- 5. Divergent tenant fixtures (user_id != mailbox_id)
+CREATE TEMP TABLE _ag_fx (
+  mb_a BIGINT, uid_a BIGINT,
+  mb_b BIGINT, uid_b BIGINT,
+  uid_guest BIGINT,
+  grant_a UUID, grant_b UUID,
+  part_name TEXT
+);
+GRANT SELECT ON TABLE _ag_fx TO setjoin_app;
+
+DO $$
+DECLARE
+  v_mb_a BIGINT := mk_account('ag-a');
+  v_mb_b BIGINT := mk_account('ag-b');
+  v_uid_a BIGINT := (SELECT user_id FROM mailboxes WHERE id = v_mb_a);
+  v_uid_b BIGINT := (SELECT user_id FROM mailboxes WHERE id = v_mb_b);
+  v_dom_id BIGINT := (SELECT domain_id FROM users WHERE id = v_uid_a);
+  v_uid_g BIGINT := nextval('mk_account_user_seq');
+  v_grant_a UUID;
+  v_grant_b UUID;
+  v_part TEXT := 'agent_audit_log_' || to_char(date_trunc('month', now()), 'YYYY_MM');
+BEGIN
+  INSERT INTO users (id, username, domain_id, email, display_name, password_hash)
+    VALUES (v_uid_g, 'ag-guest-' || v_uid_g, v_dom_id, 'ag-guest-' || v_uid_g || '@mk.test', 'Guest', 'x');
+  INSERT INTO guest_accounts (user_id, invited_email, invited_by_email, status, expires_at, host_domain_id)
+    VALUES (v_uid_g, 'ag-guest-' || v_uid_g || '@mk.test', 'admin@mk.test', 'active', now() + interval '7 days', v_dom_id);
+
+  INSERT INTO agent_grants (user_id, name, token_hash, token_prefix, expires_at)
+    VALUES (v_uid_a, 'Alice Grant', repeat('a', 64), 'sja_aaaa', now() + interval '30 days')
+    RETURNING id INTO v_grant_a;
+  INSERT INTO agent_grants (user_id, name, token_hash, token_prefix, expires_at)
+    VALUES (v_uid_b, 'Bob Grant', repeat('b', 64), 'sja_bbbb', now() + interval '30 days')
+    RETURNING id INTO v_grant_b;
+
+  INSERT INTO agent_audit_log (user_id, agent_grant_id, client_id, surface, tool_or_action, outcome)
+    VALUES
+      (v_uid_a, v_grant_a, 'personal_token', 'agent', 'mcp.initialize', 'ok'),
+      (v_uid_b, v_grant_b, 'personal_token', 'agent', 'mcp.initialize', 'ok');
+
+  INSERT INTO _ag_fx VALUES (v_mb_a, v_uid_a, v_mb_b, v_uid_b, v_uid_g, v_grant_a, v_grant_b, v_part);
+END $$;
+
+-- 6. Check BZ330 when feature.agent_access is OFF
+SELECT throws_ok(
+  format($$SELECT agent_grant_create(%s, '{"jti":"j1"}'::jsonb, 'h1', 'My Agent', NULL, FALSE, NULL, repeat('c', 64), 'sja_cccc', '127.0.0.1'::inet)$$,
+    (SELECT uid_a FROM _ag_fx)),
+  'BZ330',
+  NULL,
+  'agent_grant_create rejects when feature.agent_access is OFF (BZ330)'
+);
+
+-- Flip feature.agent_access ON for remaining reducer tests (inside rolled-back txn)
+UPDATE feature_toggles SET enabled = TRUE WHERE key = 'feature.agent_access';
+
+-- Guest account rejected (BZ330)
+SELECT throws_ok(
+  format($$SELECT agent_grant_create(%s, '{"jti":"jg"}'::jsonb, 'hg', 'Guest Agent', NULL, FALSE, NULL, repeat('d', 64), 'sja_dddd', '127.0.0.1'::inet)$$,
+    (SELECT uid_guest FROM _ag_fx)),
+  'BZ330',
+  NULL,
+  'agent_grant_create rejects Guest account (BZ330)'
+);
+
+-- Out-of-bounds TTL (> 90d) rejected (BZ331)
+SELECT throws_ok(
+  format($$SELECT agent_grant_create(%s, '{"jti":"j1"}'::jsonb, 'h1', 'Bad TTL', NULL, FALSE, 8000000, repeat('e', 64), 'sja_eeee', '127.0.0.1'::inet)$$,
+    (SELECT uid_a FROM _ag_fx)),
+  'BZ331',
+  NULL,
+  'agent_grant_create rejects TTL exceeding 90d org max (BZ331)'
+);
+
+-- Step-up missing returns reauth without creating grant
+SELECT is(
+  (SELECT (agent_grant_create(
+    (SELECT uid_a FROM _ag_fx),
+    '{"jti":"j-step","fam":"f-step"}'::jsonb,
+    'missing-hash',
+    'StepUp Test',
+    NULL,
+    FALSE,
+    NULL,
+    repeat('f', 64),
+    'sja_ffff',
+    '127.0.0.1'::inet
+  ))->>'status'),
+  'reauth',
+  'agent_grant_create refuses missing step-up token'
+);
+
+-- 7. Seed valid step-up grants for Alice and switch to constrained role setjoin_app
+INSERT INTO mfa_reauth_step_ups (
+  token_hash, user_id, session_jti, operation, target_ref,
+  proof_method, proving_factor_id, bound_factor_generation, token_scope, refresh_family_id, expires_at
+)
+SELECT
+  'step-create-hash', uid_a, 'j-step', 'agent.grant.create', NULL,
+  'password', NULL, 0, 'session', 'f-step', now() + interval '5 minutes'
+FROM _ag_fx;
+
+INSERT INTO mfa_reauth_step_ups (
+  token_hash, user_id, session_jti, operation, target_ref,
+  proof_method, proving_factor_id, bound_factor_generation, token_scope, refresh_family_id, expires_at
+)
+SELECT
+  'step-widen-hash', uid_a, 'j-step', 'agent.grant.widen', NULL,
+  'password', NULL, 0, 'session', 'f-step', now() + interval '5 minutes'
+FROM _ag_fx;
+
+SET LOCAL ROLE setjoin_app;
+
+-- Unset GUC fails closed
+SELECT set_config('app.current_user_id', '', TRUE);
+SELECT is((SELECT count(*)::int FROM agent_grants), 0, 'agent_grants empty GUC returns 0 rows');
+SELECT is((SELECT count(*)::int FROM agent_audit_log), 0, 'agent_audit_log empty GUC returns 0 rows');
+
+-- Divergent-ID trap: setting app.current_user_id = mailbox_id returns 0 rows
+SELECT set_config('app.current_user_id', (SELECT mb_a::text FROM _ag_fx), TRUE);
+SELECT is((SELECT count(*)::int FROM agent_grants), 0, 'agent_grants divergent mailbox_id GUC sees 0 rows');
+SELECT is((SELECT count(*)::int FROM agent_audit_log), 0, 'agent_audit_log divergent mailbox_id GUC sees 0 rows');
+
+-- GUC = Alice: sees only Alice's rows, never Bob's
+SELECT set_config('app.current_user_id', (SELECT uid_a::text FROM _ag_fx), TRUE);
+SELECT is((SELECT count(*)::int FROM agent_grants), 1, 'Alice sees only her own agent_grants row');
+SELECT is(
+  (SELECT count(*)::int FROM agent_grants WHERE id = (SELECT grant_b FROM _ag_fx)),
+  0,
+  'agent_grants: Bob''s row is invisible to Alice under setjoin_app'
+);
+SELECT is((SELECT count(*)::int FROM agent_audit_log), 1, 'Alice sees only her own agent_audit_log row');
+SELECT is(
+  (SELECT count(*)::int FROM agent_audit_log WHERE agent_grant_id = (SELECT grant_b FROM _ag_fx)),
+  0,
+  'agent_audit_log: Bob''s row is invisible to Alice under setjoin_app'
+);
+
+-- Cross-tenant INSERT denied with 42501
+SELECT throws_ok(
+  format($$INSERT INTO agent_grants (user_id, name, token_hash, token_prefix, expires_at) VALUES (%s, 'Evil', repeat('1', 64), 'sja_1111', now() + interval '1 day')$$,
+    (SELECT uid_b FROM _ag_fx)),
+  '42501',
+  NULL,
+  'setjoin_app cross-tenant INSERT into agent_grants denied (42501)'
+);
+SELECT throws_ok(
+  format($$INSERT INTO agent_audit_log (user_id, client_id, surface, tool_or_action, outcome) VALUES (%s, 'x', 'agent', 'mcp.initialize', 'ok')$$,
+    (SELECT uid_b FROM _ag_fx)),
+  '42501',
+  NULL,
+  'setjoin_app cross-tenant INSERT into agent_audit_log denied (42501)'
+);
+
+-- Direct-leaf access to agent_audit_log_default AND monthly leaf partition denied (42501)
+SELECT throws_ok(
+  $$SELECT count(*) FROM agent_audit_log_default$$,
+  '42501',
+  NULL,
+  'setjoin_app direct SELECT on agent_audit_log_default denied (42501)'
+);
+SELECT throws_ok(
+  format($$INSERT INTO agent_audit_log_default (user_id, client_id, surface, tool_or_action, outcome) VALUES (%s, 'x', 'agent', 'mcp.initialize', 'ok')$$,
+    (SELECT uid_a FROM _ag_fx)),
+  '42501',
+  NULL,
+  'setjoin_app direct INSERT on agent_audit_log_default denied (42501)'
+);
+SELECT throws_ok(
+  format($$SELECT count(*) FROM %I$$, (SELECT part_name FROM _ag_fx)),
+  '42501',
+  NULL,
+  'setjoin_app direct SELECT on newly rolled monthly agent_audit_log partition denied (42501)'
+);
+SELECT throws_ok(
+  format($$INSERT INTO %I (user_id, client_id, surface, tool_or_action, outcome) VALUES (%s, 'x', 'agent', 'mcp.initialize', 'ok')$$,
+    (SELECT part_name FROM _ag_fx), (SELECT uid_a FROM _ag_fx)),
+  '42501',
+  NULL,
+  'setjoin_app direct INSERT on newly rolled monthly agent_audit_log partition denied (42501)'
+);
+
+-- setjoin_app cannot UPDATE or DELETE agent_audit_log (42501)
+SELECT throws_ok(
+  $$UPDATE agent_audit_log SET outcome = 'error'$$,
+  '42501',
+  NULL,
+  'setjoin_app UPDATE on agent_audit_log denied (42501)'
+);
+SELECT throws_ok(
+  $$DELETE FROM agent_audit_log$$,
+  '42501',
+  NULL,
+  'setjoin_app DELETE on agent_audit_log denied (42501)'
+);
+
+-- Legitimate as-setjoin_app ALLOW-flow: agent_grant_create defaults to read-only and logs audit
+SELECT is(
+  (SELECT (agent_grant_create(
+    (SELECT uid_a FROM _ag_fx),
+    '{"jti":"j-step","fam":"f-step"}'::jsonb,
+    'step-create-hash',
+    'Alice CLI',
+    NULL,
+    FALSE,
+    NULL,
+    repeat('c', 64),
+    'sja_cccc',
+    '127.0.0.1'::inet
+  ))->>'status'),
+  'created',
+  'agent_grant_create succeeds as setjoin_app under FORCE RLS'
+);
+
+SELECT is(
+  (SELECT scopes FROM agent_grants WHERE token_hash = repeat('c', 64)),
+  ARRAY['mail:read','calendar:read','drive:read','chat:read']::TEXT[],
+  'agent_grant_create defaults scopes to read-only'
+);
+
+-- Step-up token was single-use (replay returns reauth)
+SELECT is(
+  (SELECT (agent_grant_create(
+    (SELECT uid_a FROM _ag_fx),
+    '{"jti":"j-step","fam":"f-step"}'::jsonb,
+    'step-create-hash',
+    'Replay CLI',
+    NULL,
+    FALSE,
+    NULL,
+    repeat('9', 64),
+    'sja_9999',
+    '127.0.0.1'::inet
+  ))->>'status'),
+  'reauth',
+  'consumed step-up token cannot be replayed'
+);
+
+-- agent_grant_widen succeeds with valid step-up
+SELECT is(
+  (SELECT (agent_grant_widen(
+    (SELECT uid_a FROM _ag_fx),
+    '{"jti":"j-step","fam":"f-step"}'::jsonb,
+    'step-widen-hash',
+    (SELECT id FROM agent_grants WHERE token_hash = repeat('c', 64)),
+    NULL,
+    ARRAY['mail:read','mail:write_local','calendar:read']::TEXT[],
+    FALSE,
+    '127.0.0.1'::inet
+  ))->>'status'),
+  'updated',
+  'agent_grant_widen succeeds with valid step-up under setjoin_app'
+);
+
+-- Foreign grant revoke raises BZ332
+SELECT throws_ok(
+  format($$SELECT agent_grant_revoke(%s, %L::uuid, 'theft', '127.0.0.1'::inet)$$,
+    (SELECT uid_a FROM _ag_fx), (SELECT grant_b FROM _ag_fx)),
+  'BZ332',
+  NULL,
+  'agent_grant_revoke rejects foreign grant with BZ332'
+);
+
+-- Own grant revoke + agent_audit_record
+SELECT is(
+  (SELECT (agent_grant_revoke(
+    (SELECT uid_a FROM _ag_fx),
+    (SELECT id FROM agent_grants WHERE token_hash = repeat('c', 64)),
+    'done',
+    '127.0.0.1'::inet
+  ))->>'status'),
+  'revoked',
+  'agent_grant_revoke soft-revokes owned grant'
+);
+
+SELECT ok(
+  agent_audit_record(
+    (SELECT uid_a FROM _ag_fx),
+    (SELECT grant_a FROM _ag_fx),
+    'personal_token',
+    'agent',
+    'tools/list',
+    NULL,
+    '{}'::TEXT[],
+    'ok',
+    NULL,
+    '{"count":1}'::jsonb,
+    '127.0.0.1'::inet
+  ) > 0,
+  'agent_audit_record inserts metadata row as setjoin_app under FORCE RLS'
+);
+
+RESET ROLE;
+
+-- Owner DELETE/UPDATE on agent_audit_log blocked by trg_audit_append_only (BZ017)
+SELECT throws_ok(
+  $$DELETE FROM agent_audit_log$$,
+  'BZ017',
+  NULL,
+  'agent_audit_log append-only trigger blocks owner DELETE (BZ017)'
+);
+
+-- Deleting agent_grants row does NOT delete or block agent_audit_log rows
+DELETE FROM agent_grants WHERE id = (SELECT grant_a FROM _ag_fx);
+SELECT ok(
+  (SELECT count(*) >= 2 FROM agent_audit_log WHERE agent_grant_id = (SELECT grant_a FROM _ag_fx)),
+  'agent_audit_log rows survive agent_grants deletion (no cascade/restrict FK)'
+);
+
+SELECT * FROM finish();
+ROLLBACK;

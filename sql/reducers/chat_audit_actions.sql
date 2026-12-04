@@ -6,7 +6,7 @@
 CREATE OR REPLACE FUNCTION chat_audit_actions() RETURNS JSONB
 LANGUAGE sql IMMUTABLE AS $$ SELECT jsonb_build_array(
   -- A4a writers:
-  'message.edit', 'message.delete', 'pin.add', 'pin.remove',
+  'message.send', 'message.edit', 'message.delete', 'pin.add', 'pin.remove',
   'member.add', 'member.remove', 'member.join', 'member.leave',
   'hold.set', 'hold.release', 'classification.change', 'retention.change',
   'purge.execute', 'chain.anchor', 'translate.egress',
