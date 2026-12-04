@@ -17,6 +17,7 @@ sha2 = "=0.10.9"
 futures-util = "=0.3.34"
 
 [dev-dependencies]
+setjoin-tls = { path = "../tls", default-features = false }
 tokio-postgres = "=0.7.18"
 
 [[test]]
