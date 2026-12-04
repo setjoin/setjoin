@@ -138,7 +138,7 @@ export function mockSessionLoad() {
 			}
 			// Endpoints that return objects with array properties
 			if (url.includes('/admin/outbound-tls-policy')) {
-				return { ok: true, status: 200, json: async () => ({ enforce_domains: [], skip_domains: [], global_mode: 'off' }), text: async () => '' };
+				return { ok: true, status: 200, json: async () => ({ enforce_domains: [], skip_domains: [], global_mode: 'off', pqc_enabled: true }), text: async () => '' };
 			}
 			return { ok: true, status: 200, json: async () => ({}), text: async () => '' };
 		}
