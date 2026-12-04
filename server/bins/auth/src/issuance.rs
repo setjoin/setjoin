@@ -207,18 +207,8 @@ impl AuthServer {
             if meta.csrf_verified {
                 return None;
             }
-            return (!setjoin_authz::csrf::allows(req.headers(), meta.proto)).then(|| {
-                finish_response(
-                    Response::builder()
-                        .status(403)
-                        .header("content-type", "application/problem+json"),
-                    body(problem::middleware(
-                        403,
-                        "csrf_failed",
-                        "CSRF validation failed",
-                    )),
-                )
-            });
+            return (!setjoin_authz::csrf::allows(req.headers(), meta.proto))
+                .then(crate::csrf_forbidden);
         }
         let mut headers = req.headers().clone();
         if let Some(host) = req.headers().get("x-forwarded-host") {
@@ -230,18 +220,7 @@ impl AuthServer {
             .and_then(|v| v.to_str().ok())
             .filter(|v| v.eq_ignore_ascii_case("https"))
             .map_or("http", |_| "https");
-        (!setjoin_authz::csrf::allows(&headers, scheme)).then(|| {
-            finish_response(
-                Response::builder()
-                    .status(403)
-                    .header("content-type", "application/problem+json"),
-                body(problem::middleware(
-                    403,
-                    "csrf_failed",
-                    "CSRF validation failed",
-                )),
-            )
-        })
+        (!setjoin_authz::csrf::allows(&headers, scheme)).then(crate::csrf_forbidden)
     }
     pub(super) async fn accept(&self, req: Request<Body>) -> Response<Body> {
         let path = req.uri().path().to_owned();

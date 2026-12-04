@@ -9,7 +9,10 @@ use setjoin_mime::{
 };
 
 fuzz_target!(|data: &[u8]| {
-    let split = data.iter().position(|&b| b == 0).unwrap_or(data.len().min(64));
+    let split = data
+        .iter()
+        .position(|&b| b == 0)
+        .unwrap_or(data.len().min(64));
     let (head, body) = data.split_at(split);
 
     let _ = unfold_headers(data);

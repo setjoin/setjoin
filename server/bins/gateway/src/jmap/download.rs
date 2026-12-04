@@ -255,9 +255,8 @@ impl<K: KeySource> JmapCommands<K> {
                 (length, 206)
             }
         };
-        if let Ok(code) = hyper::StatusCode::from_u16(status) {
-            *response.status_mut() = code;
-        }
+        *response.status_mut() =
+            hyper::StatusCode::from_u16(status).unwrap_or(hyper::StatusCode::INTERNAL_SERVER_ERROR);
         if let Ok(v) = length.to_string().parse() {
             response.headers_mut().insert("content-length", v);
         }

@@ -223,6 +223,10 @@ def evaluate_probe(
             findings.append(
                 f"UNPRUNED_PARTITION: expected={expected_partition} scanned={rel}"
             )
+        if expected_partition not in summary["scanned_relations"]:
+            findings.append(
+                f"MISSING_EXPECTED_PARTITION: expected={expected_partition} nodes={summary['node_types']}"
+            )
 
     if (
         not summary["index_scans"]

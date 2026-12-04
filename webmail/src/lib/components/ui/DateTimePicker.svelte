@@ -73,7 +73,7 @@
 	.sj-dtp__field {
 		display: flex;
 		flex-direction: column;
-		gap: var(--space-1);
+		gap: var(--field-stack-gap);
 	}
 	.sj-dtp__label {
 		font-size: var(--text-xs);

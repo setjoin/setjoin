@@ -6,6 +6,7 @@ Maps merged `llvm-cov export --format=text` JSON (or LCOV `lcov.info`) against
 narrow mechanical exclusions (`config/rust-coverage-exclusions.json`), and enforces
 90% standard / 95% critical-path changed-line coverage.
 """
+
 from __future__ import annotations
 
 import argparse
@@ -13,15 +14,21 @@ import json
 import os
 import re
 import subprocess
+import sys
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
+
+_CI_DIR = str(Path(__file__).resolve().parent)
+if _CI_DIR not in sys.path:
+    sys.path.insert(0, _CI_DIR)
+
+from rust_source_scanner import find_cfg_test_lines
 
 DEFAULT_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_CONFIG = "config/rust-coverage-exclusions.json"
 DEFAULT_OUTPUT = "test-results/rust-changed-coverage.json"
 HUNK_RE = re.compile(r"\+(\d+)(?:,(\d+))?")
 ZERO_SHA_RE = re.compile(r"^0+$")
-CFG_TEST_RE = re.compile(r"^\s*#\[\s*cfg\s*\(\s*test\s*\)\s*\]")
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -29,7 +36,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--root", type=Path, default=DEFAULT_ROOT)
     parser.add_argument("--base", default=os.environ.get("COVERAGE_BASE", ""))
     parser.add_argument("--diff-file", type=Path, default=None)
-    parser.add_argument("--coverage", action="extend", nargs="+", default=[], metavar="FILE")
+    parser.add_argument(
+        "--coverage", action="extend", nargs="+", default=[], metavar="FILE"
+    )
     parser.add_argument("--config", type=Path, default=Path(DEFAULT_CONFIG))
     parser.add_argument("--threshold", type=float, default=90.0)
     parser.add_argument("--critical-threshold", type=float, default=95.0)
@@ -67,15 +76,23 @@ def resolve_base(root: Path, requested: str) -> str:
         res = run_git(root, "merge-base", req, "HEAD")
         if res.returncode == 0 and res.stdout.strip():
             return res.stdout.strip()
-        raise ValueError(f"cannot determine merge-base for requested coverage base {req}")
-    for args in (("merge-base", "origin/main", "HEAD"), ("merge-base", "main", "HEAD"), ("rev-parse", "HEAD^")):
+        raise ValueError(
+            f"cannot determine merge-base for requested coverage base {req}"
+        )
+    for args in (
+        ("merge-base", "origin/main", "HEAD"),
+        ("merge-base", "main", "HEAD"),
+        ("rev-parse", "HEAD^"),
+    ):
         res = run_git(root, *args)
         if res.returncode == 0 and res.stdout.strip():
             return res.stdout.strip()
     raise ValueError("cannot determine coverage base; pass --base REF")
 
 
-def load_diff(root: Path, diff_file: Path | None, requested_base: str, scopes: list[str]) -> tuple[str, str | None]:
+def load_diff(
+    root: Path, diff_file: Path | None, requested_base: str, scopes: list[str]
+) -> tuple[str, str | None]:
     if diff_file is not None:
         if not diff_file.is_file():
             raise ValueError(f"diff file does not exist: {diff_file}")
@@ -88,14 +105,28 @@ def load_diff(root: Path, diff_file: Path | None, requested_base: str, scopes: l
     return res.stdout, base
 
 
-def list_untracked_files(root: Path, scopes: list[str], extensions: list[str]) -> dict[str, set[int]]:
+def list_untracked_files(
+    root: Path, scopes: list[str], extensions: list[str]
+) -> dict[str, set[int]]:
     res = subprocess.run(
-        ["git", "-C", str(root), "ls-files", "--others", "--exclude-standard", "-z", "--", *scopes],
+        [
+            "git",
+            "-C",
+            str(root),
+            "ls-files",
+            "--others",
+            "--exclude-standard",
+            "-z",
+            "--",
+            *scopes,
+        ],
         capture_output=True,
         check=False,
     )
     if res.returncode != 0:
-        raise ValueError(f"git ls-files failed: {res.stderr.decode('utf-8', errors='replace').strip()}")
+        raise ValueError(
+            f"git ls-files failed: {res.stderr.decode('utf-8', errors='replace').strip()}"
+        )
     untracked: dict[str, set[int]] = {}
     for raw_entry in res.stdout.split(b"\x00"):
         if not raw_entry:
@@ -106,7 +137,9 @@ def list_untracked_files(root: Path, scopes: list[str], extensions: list[str]) -
         path = root / rel
         if not path.is_file():
             continue
-        line_count = len(path.read_text(encoding="utf-8", errors="replace").splitlines())
+        line_count = len(
+            path.read_text(encoding="utf-8", errors="replace").splitlines()
+        )
         if line_count > 0:
             untracked[rel] = set(range(1, line_count + 1))
     return untracked
@@ -192,131 +225,6 @@ def parse_changed_lines(diff_text: str) -> dict[str, set[int]]:
     return files
 
 
-def find_cfg_test_lines(source_text: str) -> set[int]:
-    """Return 1-based line numbers belonging to #[cfg(test)] items in a Rust source file."""
-    lines = source_text.splitlines()
-    if not any("#" in line and "cfg" in line and "test" in line for line in lines):
-        return set()
-
-    excluded: set[int] = set()
-    n = len(source_text)
-    line_starts = [0]
-    for idx, ch in enumerate(source_text):
-        if ch == "\n":
-            line_starts.append(idx + 1)
-
-    def line_of(pos: int) -> int:
-        lo, hi = 0, len(line_starts) - 1
-        while lo <= hi:
-            mid = (lo + hi) // 2
-            if line_starts[mid] <= pos:
-                lo = mid + 1
-            else:
-                hi = mid - 1
-        return hi + 1
-
-    i = 0
-    block_comment_depth = 0
-    in_line_comment = False
-    in_cfg_test = False
-    cfg_start_line = 0
-    brace_depth = 0
-    saw_open_brace = False
-    bracket_depth = 0
-
-    while i < n:
-        ch = source_text[i]
-        if in_line_comment:
-            if ch == "\n":
-                in_line_comment = False
-            i += 1
-            continue
-        if block_comment_depth > 0:
-            if source_text.startswith("/*", i):
-                block_comment_depth += 1
-                i += 2
-                continue
-            if source_text.startswith("*/", i):
-                block_comment_depth -= 1
-                i += 2
-                continue
-            i += 1
-            continue
-        if source_text.startswith("//", i):
-            in_line_comment = True
-            i += 2
-            continue
-        if source_text.startswith("/*", i):
-            block_comment_depth = 1
-            i += 2
-            continue
-        # Raw string literal: r"..." / r#"..."# / br#"..."#
-        raw_match = re.match(r"b?r(#*)\"", source_text[i:])
-        if raw_match:
-            hashes = raw_match.group(1)
-            i += len(raw_match.group(0))
-            end_tok = '"' + hashes
-            end_pos = source_text.find(end_tok, i)
-            i = n if end_pos == -1 else end_pos + len(end_tok)
-            continue
-        # Normal / byte string literal
-        if ch == '"' or (ch == "b" and i + 1 < n and source_text[i + 1] == '"'):
-            i += 2 if ch == "b" else 1
-            while i < n:
-                if source_text[i] == "\\":
-                    i += 2
-                    continue
-                if source_text[i] == '"':
-                    i += 1
-                    break
-                i += 1
-            continue
-        # Char literal (distinguished from lifetimes like 'a or 'static)
-        if ch == "'" or (ch == "b" and i + 1 < n and source_text[i + 1] == "'"):
-            start_q = i + 1 if ch == "b" else i
-            if start_q + 2 < n and source_text[start_q + 1] == "\\":
-                end_q = source_text.find("'", start_q + 2)
-                if end_q != -1 and end_q - start_q <= 10 and "\n" not in source_text[start_q:end_q]:
-                    i = end_q + 1
-                    continue
-            elif start_q + 2 < n and source_text[start_q + 2] == "'" and source_text[start_q + 1] != "\n":
-                i = start_q + 3
-                continue
-
-        if not in_cfg_test and (i == 0 or source_text[i - 1] == "\n"):
-            line_end = source_text.find("\n", i)
-            cur_line = source_text[i:] if line_end == -1 else source_text[i:line_end]
-            if CFG_TEST_RE.match(cur_line):
-                in_cfg_test = True
-                cfg_start_line = line_of(i)
-                brace_depth = 0
-                saw_open_brace = False
-                bracket_depth = 0
-
-        if in_cfg_test:
-            if ch == "[":
-                bracket_depth += 1
-            elif ch == "]":
-                bracket_depth = max(0, bracket_depth - 1)
-            elif ch == "{":
-                brace_depth += 1
-                saw_open_brace = True
-            elif ch == "}":
-                if brace_depth > 0:
-                    brace_depth -= 1
-                    if saw_open_brace and brace_depth == 0:
-                        end_line = line_of(i)
-                        excluded.update(range(cfg_start_line, end_line + 1))
-                        in_cfg_test = False
-            elif ch == ";" and not saw_open_brace and bracket_depth == 0:
-                end_line = line_of(i)
-                excluded.update(range(cfg_start_line, end_line + 1))
-                in_cfg_test = False
-        i += 1
-
-    return excluded
-
-
 def llvm_segments_to_line_hits(segments: list) -> dict[int, int]:
     hits: dict[int, int] = {}
     if not segments:
@@ -339,7 +247,9 @@ def llvm_segments_to_line_hits(segments: list) -> dict[int, int]:
     return hits
 
 
-def parse_llvm_cov_json(doc: dict, root: Path, scopes: list[str], out: dict[str, dict[int, int]]) -> None:
+def parse_llvm_cov_json(
+    doc: dict, root: Path, scopes: list[str], out: dict[str, dict[int, int]]
+) -> None:
     data = doc.get("data")
     if not isinstance(data, list) or not data:
         raise ValueError("invalid llvm-cov JSON: missing data array")
@@ -352,7 +262,9 @@ def parse_llvm_cov_json(doc: dict, root: Path, scopes: list[str], out: dict[str,
             if not isinstance(filename, str):
                 raise TypeError("invalid llvm-cov JSON: file missing filename")
             if "segments" not in rec:
-                raise ValueError(f"llvm-cov JSON missing segments for {filename} (export without --summary-only)")
+                raise ValueError(
+                    f"llvm-cov JSON missing segments for {filename} (export without --summary-only)"
+                )
             rel = normalize_repo_path(root, filename, scopes)
             line_hits = llvm_segments_to_line_hits(rec["segments"])
             target = out.setdefault(rel, {})
@@ -360,7 +272,9 @@ def parse_llvm_cov_json(doc: dict, root: Path, scopes: list[str], out: dict[str,
                 target[ln] = max(target.get(ln, 0), count)
 
 
-def parse_lcov(raw: str, root: Path, scopes: list[str], out: dict[str, dict[int, int]]) -> None:
+def parse_lcov(
+    raw: str, root: Path, scopes: list[str], out: dict[str, dict[int, int]]
+) -> None:
     current: str | None = None
     saw_record = False
     for line in raw.splitlines():
@@ -382,7 +296,9 @@ def parse_lcov(raw: str, root: Path, scopes: list[str], out: dict[str, dict[int,
         raise ValueError("invalid LCOV file: no SF records found")
 
 
-def load_coverage_files(paths: list[Path], root: Path, scopes: list[str]) -> dict[str, dict[int, int]]:
+def load_coverage_files(
+    paths: list[Path], root: Path, scopes: list[str]
+) -> dict[str, dict[int, int]]:
     if not paths:
         raise ValueError("no coverage input file supplied (--coverage)")
     merged: dict[str, dict[int, int]] = {}
@@ -415,13 +331,20 @@ def main(argv: list[str] | None = None) -> int:
         config = load_config(args.config)
         scopes = config["scope"]
         extensions = config["extensions"]
-        exclusions = [glob_regex(e["pattern"] if isinstance(e, dict) else e) for e in config["exclude"]]
+        exclusions = [
+            glob_regex(e["pattern"] if isinstance(e, dict) else e)
+            for e in config["exclude"]
+        ]
         critical_patterns = [glob_regex(p) for p in config["critical"]]
         coverage_by_file = load_coverage_files(args.coverage, args.root, scopes)
-        diff_text, resolved_base = load_diff(args.root, args.diff_file, args.base, scopes)
+        diff_text, resolved_base = load_diff(
+            args.root, args.diff_file, args.base, scopes
+        )
         changed = parse_changed_lines(diff_text)
         if args.diff_file is None and not args.no_include_untracked:
-            for ufile, ulines in list_untracked_files(args.root, scopes, extensions).items():
+            for ufile, ulines in list_untracked_files(
+                args.root, scopes, extensions
+            ).items():
                 changed.setdefault(ufile, set()).update(ulines)
     except (OSError, ValueError, json.JSONDecodeError, KeyError, TypeError) as err:
         report = {
@@ -445,7 +368,10 @@ def main(argv: list[str] | None = None) -> int:
     crit_cov = 0
 
     for filename in sorted(changed):
-        if not (any(filename.startswith(s) for s in scopes) and any(filename.endswith(e) for e in extensions)):
+        if not (
+            any(filename.startswith(s) for s in scopes)
+            and any(filename.endswith(e) for e in extensions)
+        ):
             continue
         if any(rx.match(filename) for rx in exclusions):
             excluded_files.append(filename)
@@ -453,7 +379,9 @@ def main(argv: list[str] | None = None) -> int:
         lines = set(changed[filename])
         disk_path = args.root / filename
         if disk_path.is_file():
-            cfg_test_lines = find_cfg_test_lines(disk_path.read_text(encoding="utf-8", errors="replace"))
+            cfg_test_lines = find_cfg_test_lines(
+                disk_path.read_text(encoding="utf-8", errors="replace")
+            )
             if cfg_test_lines:
                 lines -= cfg_test_lines
         if not lines:
@@ -471,14 +399,16 @@ def main(argv: list[str] | None = None) -> int:
         if is_crit:
             crit_exec += len(executable)
             crit_cov += len(covered)
-        file_results.append({
-            "file": filename,
-            "critical": is_crit,
-            "changedLines": len(lines),
-            "executableLines": len(executable),
-            "coveredLines": len(covered),
-            "missedLines": missed,
-        })
+        file_results.append(
+            {
+                "file": filename,
+                "critical": is_crit,
+                "changedLines": len(lines),
+                "executableLines": len(executable),
+                "coveredLines": len(covered),
+                "missedLines": missed,
+            }
+        )
 
     percent = 100.0 if exec_lines == 0 else round((cov_lines / exec_lines) * 100.0, 2)
     crit_percent = None if crit_exec == 0 else round((crit_cov / crit_exec) * 100.0, 2)
@@ -529,9 +459,13 @@ def main(argv: list[str] | None = None) -> int:
                     f"({entry['coveredLines']}/{entry['executableLines']}, lines: {missed_s})"
                 )
     if excluded_files:
-        print(f"rust-changed-coverage: excluded {len(excluded_files)} mechanically classified file(s)")
+        print(
+            f"rust-changed-coverage: excluded {len(excluded_files)} mechanically classified file(s)"
+        )
     if unattributed_files:
-        print(f"rust-changed-coverage: unattributed coverage: {', '.join(unattributed_files)}")
+        print(
+            f"rust-changed-coverage: unattributed coverage: {', '.join(unattributed_files)}"
+        )
     if args.mode == "enforce" and status != "pass":
         return 1
     if args.fail_missing and status == "not-ready":

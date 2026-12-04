@@ -36,9 +36,9 @@
 	.badge {
 		display: inline-flex;
 		align-items: center;
-		gap: var(--space-1);
+		gap: var(--badge-gap);
 		height: var(--space-5);
-		padding: 0 var(--space-2);
+		padding: 0 var(--badge-padding-x);
 		border-radius: var(--radius-full);
 		font-family: var(--font-sans);
 		font-size: var(--text-2xs);
@@ -55,9 +55,9 @@
 	.badge--count {
 		background: var(--accent);
 		color: var(--text-inverse);
-		min-width: var(--space-5);
+		min-width: var(--badge-count-min-width);
 		justify-content: center;
-		padding: 0 var(--space-1);
+		padding: 0 var(--badge-count-padding-x);
 		font-family: var(--font-mono);
 	}
 

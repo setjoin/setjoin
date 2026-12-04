@@ -103,7 +103,7 @@
 		color: var(--text-caption);
 		background: var(--surface-sunken);
 		border-radius: var(--radius-full); /* 999px */
-		padding: 0 calc(var(--space-1) + var(--space-0-5));
+		padding: 1px calc(var(--space-1) + var(--space-0-5));
 	}
 	.tab--active .tab__count {
 		color: var(--accent-fg-on-subtle);

@@ -173,7 +173,10 @@ fn cards(data: &str) -> (Vec<crate::contacts_vcard::VCard>, Vec<String>) {
 }
 fn card_json(c: &crate::contacts_vcard::VCard) -> Value {
     use crate::contacts_vcard as v;
-    let mut out = json!({"uid":c.uid,"displayName":c.fn_,"firstName":v::first_name(&c.n),"lastName":v::last_name(&c.n),"company":c.org,"jobTitle":c.title,"emails":serde_json::from_str::<Value>(&v::values_json(&c.emails,"address")).unwrap(),"phones":serde_json::from_str::<Value>(&v::values_json(&c.phones,"number")).unwrap(),"urls":serde_json::from_str::<Value>(&v::values_json(&c.urls,"url")).unwrap(),"instantMessengers":serde_json::from_str::<Value>(&v::values_json(&c.impps,"value")).unwrap(),"addresses":serde_json::from_str::<Value>(&v::addresses_json(&c.addresses)).unwrap(),"notes":c.note});
+    let parse_arr = |raw: String| {
+        serde_json::from_str::<Value>(&raw).unwrap_or_else(|_| Value::Array(Vec::new()))
+    };
+    let mut out = json!({"uid":c.uid,"displayName":c.fn_,"firstName":v::first_name(&c.n),"lastName":v::last_name(&c.n),"company":c.org,"jobTitle":c.title,"emails":parse_arr(v::values_json(&c.emails,"address")),"phones":parse_arr(v::values_json(&c.phones,"number")),"urls":parse_arr(v::values_json(&c.urls,"url")),"instantMessengers":parse_arr(v::values_json(&c.impps,"value")),"addresses":parse_arr(v::addresses_json(&c.addresses)),"notes":c.note});
     if let Some(value) = &c.birthday {
         out["birthday"] = json!(value);
     }
@@ -269,7 +272,7 @@ impl Inner {
         let op = operation_id(id, item);
         let kind = item.kind.as_str();
         let change = item.change.as_str();
-        let rows=db.query("SELECT rust_migration_apply_aux_object($1,$2::text::uuid,$3,$4,$5,$6,$7,$8,$9::text::jsonb,$10)::text",&[(&id,Type::INT8),(&op,Type::TEXT),(&kind,Type::TEXT),(&item.object_id,Type::TEXT),(&item.version,Type::TEXT),(&item.folder_id,Type::TEXT),(&change,Type::TEXT),(&hash,Type::TEXT),(&objects,Type::TEXT),(&parse_error,Type::TEXT)]).await.map_err(|e|if parse_error.as_ref().is_some_and(|p|e.contains(p)){parse_error.clone().unwrap()}else if e.contains("projection reducer did not create an object"){ "projection reducer did not create an object".into() }else{e})?;
+        let rows=db.query("SELECT rust_migration_apply_aux_object($1,$2::text::uuid,$3,$4,$5,$6,$7,$8,$9::text::jsonb,$10)::text",&[(&id,Type::INT8),(&op,Type::TEXT),(&kind,Type::TEXT),(&item.object_id,Type::TEXT),(&item.version,Type::TEXT),(&item.folder_id,Type::TEXT),(&change,Type::TEXT),(&hash,Type::TEXT),(&objects,Type::TEXT),(&parse_error,Type::TEXT)]).await.map_err(|e|if let Some(p)=parse_error.as_ref().filter(|p|e.contains(p.as_str())){p.clone()}else if e.contains("projection reducer did not create an object"){ "projection reducer did not create an object".into() }else{e})?;
         let value: Value =
             serde_json::from_str(&rows[0].get::<_, String>(0)).map_err(|e| e.to_string())?;
         Ok(value["outcome"].as_str().unwrap_or_default().into())
@@ -306,9 +309,12 @@ impl Inner {
                 errors.push(e);
                 continue;
             }
-            let mut value: Value =
-                serde_json::from_str(&crate::ics::events_to_json(std::slice::from_ref(event)))
-                    .unwrap();
+            let Ok(mut value) = serde_json::from_str::<Value>(&crate::ics::events_to_json(
+                std::slice::from_ref(event),
+            )) else {
+                errors.push("invalid event json".into());
+                continue;
+            };
             let mut obj = value[0].take();
             if let Some(map) = obj.as_object_mut() {
                 map.extend(event.migration.clone());

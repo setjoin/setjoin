@@ -790,9 +790,8 @@ fn result(
             } else {
                 empty(status, c, id)
             };
-            if let Ok(code) = hyper::StatusCode::from_u16(status) {
-                *r.status_mut() = code;
-            }
+            *r.status_mut() = hyper::StatusCode::from_u16(status)
+                .unwrap_or(hyper::StatusCode::INTERNAL_SERVER_ERROR);
             r
         }
         setjoin_pg::CommandOutcome::Unknown { operation } => unknown(operation, c, id),
@@ -967,7 +966,8 @@ async fn name_rate(
                 c,
                 id.into(),
             );
-            r.headers_mut().insert("retry-after", "60".parse().unwrap());
+            r.headers_mut()
+                .insert("retry-after", hyper::header::HeaderValue::from_static("60"));
             Err(r)
         }
         out => Err(result(out, 500, true, path, c, id.into())),

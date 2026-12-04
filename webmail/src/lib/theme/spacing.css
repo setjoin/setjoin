@@ -66,4 +66,12 @@
   --tag-height-sm: 18px;
   --tag-dot-size: 7px;
   --resizer-hit-inset: -3px;
+  --field-stack-gap: 5px;
+  --badge-gap: 5px;
+  --badge-padding-x: 7px;
+  --badge-count-min-width: 18px;
+  --badge-count-padding-x: 5px;
+  --select-chevron-offset: 9px;
+  --tag-compact-gap: 5px;
+  --tag-remove-margin-right: -3px;
 }

@@ -293,9 +293,8 @@ pub(super) fn command_response(
                 return empty(204, c, id);
             }
             let mut r = crate::jmap::reply::response(v.to_string() + "\n", c.identity.proto, id);
-            if let Ok(code) = hyper::StatusCode::from_u16(status) {
-                *r.status_mut() = code;
-            }
+            *r.status_mut() = hyper::StatusCode::from_u16(status)
+                .unwrap_or(hyper::StatusCode::INTERNAL_SERVER_ERROR);
             r
         }
         setjoin_pg::CommandOutcome::Unknown { operation } => unknown(operation, c, id),
@@ -1126,7 +1125,7 @@ fn sign_history_cursor(next: &Value) -> String {
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B, Engine};
     let payload = format!(
         "{{\"occurredAt\":{},\"sourceRank\":{},\"sourceId\":{}}}",
-        serde_json::to_string(&next["occurredAt"]).unwrap(),
+        serde_json::to_string(&next["occurredAt"]).unwrap_or_else(|_| "null".to_owned()),
         next["sourceRank"],
         next["sourceId"]
     );

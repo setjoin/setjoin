@@ -751,9 +751,8 @@ async fn sharing_admin_proof(
 
 fn empty(status: u16, c: &RequestContext, id: String) -> Response<Body> {
     let mut r = crate::jmap::reply::response(String::new(), c.identity.proto, id);
-    if let Ok(code) = hyper::StatusCode::from_u16(status) {
-        *r.status_mut() = code;
-    }
+    *r.status_mut() =
+        hyper::StatusCode::from_u16(status).unwrap_or(hyper::StatusCode::INTERNAL_SERVER_ERROR);
     r.headers_mut().remove("content-type");
     r
 }

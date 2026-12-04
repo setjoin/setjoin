@@ -367,9 +367,8 @@ fn problem(status: u16, detail: &str, ctx: &RequestContext, id: &str) -> Respons
         ctx.identity.proto,
         id.into(),
     );
-    if let Ok(code) = hyper::StatusCode::from_u16(status) {
-        *r.status_mut() = code;
-    }
+    *r.status_mut() =
+        hyper::StatusCode::from_u16(status).unwrap_or(hyper::StatusCode::INTERNAL_SERVER_ERROR);
     r.headers_mut().insert(
         "content-type",
         hyper::header::HeaderValue::from_static("application/problem+json"),

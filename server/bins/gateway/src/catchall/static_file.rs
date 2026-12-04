@@ -40,14 +40,15 @@ pub(super) async fn serve(site: &Website, r: &Request<Body>, c: &RequestContext)
         return reply;
     };
     let mut reply = plain(r, c, 200, "");
-    reply
-        .headers_mut()
-        .insert("vary", "Accept-Encoding".parse().unwrap());
+    reply.headers_mut().insert(
+        "vary",
+        hyper::header::HeaderValue::from_static("Accept-Encoding"),
+    );
     reply.headers_mut().remove("content-type");
     if selected.coding != "identity" {
-        reply
-            .headers_mut()
-            .insert("content-encoding", selected.coding.parse().unwrap());
+        if let Ok(value) = selected.coding.parse() {
+            reply.headers_mut().insert("content-encoding", value);
+        }
     }
     let etag = if selected.hash.is_empty() {
         String::new()
@@ -280,9 +281,7 @@ enum Piece {
 }
 
 fn error(mut reply: Response<Body>, status: u16, text: &str) -> Response<Body> {
-    if let Ok(code) = StatusCode::from_u16(status) {
-        *reply.status_mut() = code;
-    }
+    *reply.status_mut() = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     for name in [
         "etag",
         "last-modified",

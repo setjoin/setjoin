@@ -138,16 +138,11 @@ pub(super) async fn handle(
     if !put && carddav::book(tx, user, book).await.ok().flatten().is_none() {
         return empty(404, id);
     }
-    let (kind, key, contact) = if !put {
-        (
-            Operation::Delete,
-            existing.as_ref().unwrap().id.to_string(),
-            existing.as_ref().unwrap().id,
-        )
-    } else if let Some(e) = &existing {
-        (Operation::Update, e.id.to_string(), e.id)
-    } else {
-        (Operation::Create, "k1".into(), 0)
+    let (kind, key, contact) = match (put, &existing) {
+        (false, Some(e)) => (Operation::Delete, e.id.to_string(), e.id),
+        (false, None) => return empty(404, id),
+        (true, Some(e)) => (Operation::Update, e.id.to_string(), e.id),
+        (true, None) => (Operation::Create, "k1".into(), 0),
     };
     let payload = vc
         .as_ref()

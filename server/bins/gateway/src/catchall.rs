@@ -345,9 +345,10 @@ fn credential(r: &Request<Body>) -> bool {
 
 fn problem(r: &Request<Body>, c: &RequestContext, status: u16, detail: &str) -> Response<Body> {
     let mut reply = plain(r, c, status, "");
-    reply
-        .headers_mut()
-        .insert("content-type", "application/problem+json".parse().unwrap());
+    reply.headers_mut().insert(
+        "content-type",
+        hyper::header::HeaderValue::from_static("application/problem+json"),
+    );
     crate::problem::set_body(
         &mut reply,
         crate::problem::Problem::new(status, detail).body(),
@@ -403,9 +404,9 @@ fn mux_error(
         plain(r, c, 404, "404 page not found\n")
     } else {
         let mut reply = plain(r, c, 405, "Method Not Allowed\n");
-        reply
-            .headers_mut()
-            .insert("allow", allowed.parse().unwrap());
+        if let Ok(value) = allowed.parse() {
+            reply.headers_mut().insert("allow", value);
+        }
         reply
     }
 }
@@ -519,9 +520,10 @@ pub(crate) fn redirect(
     let mut reply = plain(r, c, status, "");
     reply.headers_mut().remove("content-type");
     if matches!(*r.method(), Method::GET | Method::HEAD) {
-        reply
-            .headers_mut()
-            .insert("content-type", "text/html; charset=utf-8".parse().unwrap());
+        reply.headers_mut().insert(
+            "content-type",
+            hyper::header::HeaderValue::from_static("text/html; charset=utf-8"),
+        );
         if *r.method() == Method::GET {
             crate::problem::set_body(
                 &mut reply,
@@ -546,9 +548,10 @@ fn plain(r: &Request<Body>, c: &RequestContext, status: u16, body: &str) -> Resp
     );
     let mut response = crate::jmap::reply::response(body.into(), c.identity.proto, id);
     *response.status_mut() = StatusCode::from_u16(status).expect("HTTP status");
-    response
-        .headers_mut()
-        .insert("content-type", "text/plain; charset=utf-8".parse().unwrap());
+    response.headers_mut().insert(
+        "content-type",
+        hyper::header::HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
     response
 }
 

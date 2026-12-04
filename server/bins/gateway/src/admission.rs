@@ -204,9 +204,8 @@ pub(crate) fn problem(
         identity.proto,
         id,
     );
-    if let Ok(code) = hyper::StatusCode::from_u16(status) {
-        *response.status_mut() = code;
-    }
+    *response.status_mut() =
+        hyper::StatusCode::from_u16(status).unwrap_or(hyper::StatusCode::INTERNAL_SERVER_ERROR);
     response.headers_mut().insert(
         "content-type",
         hyper::header::HeaderValue::from_static("application/problem+json"),
@@ -265,7 +264,7 @@ fn guest_allowed(method: &Method, path: &str) -> bool {
             "exact" => p == r.pattern,
             "prefix" => p.starts_with(r.pattern),
             "root-prefix" => decoded.starts_with(r.pattern),
-            "regex" => r.regex.as_ref().unwrap().is_match(p),
+            "regex" => r.regex.as_ref().is_some_and(|re| re.is_match(p)),
             _ => false,
         }
     })

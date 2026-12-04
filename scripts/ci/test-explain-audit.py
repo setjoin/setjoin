@@ -214,6 +214,34 @@ class ExplainAuditUnitTests(unittest.TestCase):
             parsed = json.loads(out_path.read_text(encoding="utf-8"))
             self.assertEqual(parsed["status"], "FAIL")
 
+    def test_rejects_vacuous_result_only_plan_when_partition_expected(self) -> None:
+        plan_doc = [
+            {
+                "Plan": {
+                    "Node Type": "Limit",
+                    "Plans": [
+                        {
+                            "Node Type": "Result",
+                        }
+                    ],
+                }
+            }
+        ]
+        result = self.mod.evaluate_probe(
+            "messages_mailbox_folder_recent",
+            "messages",
+            "messages_2026_12",
+            plan_doc,
+        )
+        self.assertEqual(result["status"], "FAIL")
+        self.assertTrue(
+            any(
+                "MISSING_EXPECTED_PARTITION" in f and "messages_2026_12" in f
+                for f in result["findings"]
+            ),
+            f"expected MISSING_EXPECTED_PARTITION finding, got {result['findings']!r}",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

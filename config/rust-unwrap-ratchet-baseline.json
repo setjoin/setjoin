@@ -77,7 +77,7 @@
       "panic": 0
     },
     "server/bins/gateway/src/admission.rs": {
-      "unwrap": 1,
+      "unwrap": 0,
       "expect": 1,
       "panic": 0
     },
@@ -87,7 +87,7 @@
       "panic": 0
     },
     "server/bins/gateway/src/blobs.rs": {
-      "unwrap": 1,
+      "unwrap": 0,
       "expect": 1,
       "panic": 0
     },
@@ -112,22 +112,17 @@
       "panic": 0
     },
     "server/bins/gateway/src/carddav/write.rs": {
-      "unwrap": 2,
+      "unwrap": 0,
       "expect": 1,
       "panic": 0
     },
     "server/bins/gateway/src/catchall.rs": {
-      "unwrap": 4,
+      "unwrap": 0,
       "expect": 3,
       "panic": 0
     },
-    "server/bins/gateway/src/catchall/static_file.rs": {
-      "unwrap": 2,
-      "expect": 0,
-      "panic": 0
-    },
     "server/bins/gateway/src/chat.rs": {
-      "unwrap": 1,
+      "unwrap": 0,
       "expect": 6,
       "panic": 0
     },
@@ -154,11 +149,6 @@
     "server/bins/gateway/src/compliance.rs": {
       "unwrap": 0,
       "expect": 4,
-      "panic": 0
-    },
-    "server/bins/gateway/src/compliance_export.rs": {
-      "unwrap": 8,
-      "expect": 0,
       "panic": 0
     },
     "server/bins/gateway/src/conditional_access.rs": {
@@ -197,7 +187,7 @@
       "panic": 0
     },
     "server/bins/gateway/src/discovery.rs": {
-      "unwrap": 1,
+      "unwrap": 0,
       "expect": 2,
       "panic": 0
     },
@@ -212,12 +202,12 @@
       "panic": 0
     },
     "server/bins/gateway/src/drive/acl.rs": {
-      "unwrap": 3,
+      "unwrap": 0,
       "expect": 1,
       "panic": 0
     },
     "server/bins/gateway/src/drive/b.rs": {
-      "unwrap": 1,
+      "unwrap": 0,
       "expect": 1,
       "panic": 0
     },
@@ -227,13 +217,8 @@
       "panic": 0
     },
     "server/bins/gateway/src/drive_core.rs": {
-      "unwrap": 1,
+      "unwrap": 0,
       "expect": 1,
-      "panic": 0
-    },
-    "server/bins/gateway/src/drive_native.rs": {
-      "unwrap": 3,
-      "expect": 0,
       "panic": 0
     },
     "server/bins/gateway/src/exchange.rs": {
@@ -242,13 +227,8 @@
       "panic": 0
     },
     "server/bins/gateway/src/exchange_input.rs": {
-      "unwrap": 2,
+      "unwrap": 0,
       "expect": 2,
-      "panic": 0
-    },
-    "server/bins/gateway/src/federation_typing.rs": {
-      "unwrap": 1,
-      "expect": 0,
       "panic": 0
     },
     "server/bins/gateway/src/guests_input.rs": {
@@ -291,19 +271,9 @@
       "expect": 1,
       "panic": 0
     },
-    "server/bins/gateway/src/jmap/messages_zip.rs": {
-      "unwrap": 1,
-      "expect": 0,
-      "panic": 0
-    },
     "server/bins/gateway/src/jmap/mod.rs": {
       "unwrap": 0,
       "expect": 1,
-      "panic": 0
-    },
-    "server/bins/gateway/src/jmap/presence.rs": {
-      "unwrap": 2,
-      "expect": 0,
       "panic": 0
     },
     "server/bins/gateway/src/jmap/push.rs": {
@@ -327,7 +297,7 @@
       "panic": 0
     },
     "server/bins/gateway/src/lib.rs": {
-      "unwrap": 1,
+      "unwrap": 0,
       "expect": 6,
       "panic": 0
     },
@@ -402,13 +372,8 @@
       "panic": 0
     },
     "server/bins/gateway/src/migration.rs": {
-      "unwrap": 3,
+      "unwrap": 0,
       "expect": 2,
-      "panic": 0
-    },
-    "server/bins/gateway/src/migration_runner/auxiliary.rs": {
-      "unwrap": 7,
-      "expect": 0,
       "panic": 0
     },
     "server/bins/gateway/src/migration_runner/imap.rs": {
@@ -422,7 +387,7 @@
       "panic": 0
     },
     "server/bins/gateway/src/office_provider.rs": {
-      "unwrap": 2,
+      "unwrap": 0,
       "expect": 1,
       "panic": 0
     },
@@ -431,18 +396,13 @@
       "expect": 8,
       "panic": 0
     },
-    "server/bins/gateway/src/oidc_namespace.rs": {
-      "unwrap": 2,
-      "expect": 0,
-      "panic": 0
-    },
     "server/bins/gateway/src/platform.rs": {
-      "unwrap": 1,
+      "unwrap": 0,
       "expect": 6,
       "panic": 0
     },
     "server/bins/gateway/src/platform_airgap.rs": {
-      "unwrap": 13,
+      "unwrap": 0,
       "expect": 1,
       "panic": 0
     },
@@ -452,7 +412,7 @@
       "panic": 0
     },
     "server/bins/gateway/src/platform_recovery_admin.rs": {
-      "unwrap": 1,
+      "unwrap": 0,
       "expect": 5,
       "panic": 0
     },
@@ -497,7 +457,7 @@
       "panic": 0
     },
     "server/bins/gateway/src/recovery_begin.rs": {
-      "unwrap": 1,
+      "unwrap": 0,
       "expect": 4,
       "panic": 0
     },
@@ -507,13 +467,8 @@
       "panic": 0
     },
     "server/bins/gateway/src/recovery_worker.rs": {
-      "unwrap": 4,
+      "unwrap": 0,
       "expect": 1,
-      "panic": 0
-    },
-    "server/bins/gateway/src/retention_audit.rs": {
-      "unwrap": 4,
-      "expect": 0,
       "panic": 0
     },
     "server/bins/gateway/src/rules.rs": {
@@ -532,7 +487,7 @@
       "panic": 0
     },
     "server/bins/gateway/src/runtime_access.rs": {
-      "unwrap": 2,
+      "unwrap": 0,
       "expect": 1,
       "panic": 0
     },
@@ -542,18 +497,8 @@
       "panic": 0
     },
     "server/bins/gateway/src/secevents.rs": {
-      "unwrap": 2,
+      "unwrap": 0,
       "expect": 2,
-      "panic": 0
-    },
-    "server/bins/gateway/src/setup_control.rs": {
-      "unwrap": 4,
-      "expect": 0,
-      "panic": 0
-    },
-    "server/bins/gateway/src/smtp_outbound/prepare.rs": {
-      "unwrap": 4,
-      "expect": 0,
       "panic": 0
     },
     "server/bins/gateway/src/smtp_runtime.rs": {
@@ -572,17 +517,17 @@
       "panic": 0
     },
     "server/bins/gateway/src/surface.rs": {
-      "unwrap": 1,
+      "unwrap": 0,
       "expect": 3,
       "panic": 0
     },
     "server/bins/gateway/src/telemetry.rs": {
-      "unwrap": 1,
+      "unwrap": 0,
       "expect": 2,
       "panic": 0
     },
     "server/bins/gateway/src/tls_rpt.rs": {
-      "unwrap": 1,
+      "unwrap": 0,
       "expect": 2,
       "panic": 0
     },
@@ -1024,11 +969,6 @@
     "server/crates/domains/platform/src/webhook_secret.rs": {
       "unwrap": 0,
       "expect": 1,
-      "panic": 0
-    },
-    "server/crates/domains/recording/src/accepted_drain_adapter_tests.rs": {
-      "unwrap": 11,
-      "expect": 0,
       "panic": 0
     },
     "server/crates/domains/rules/src/lib.rs": {

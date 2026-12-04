@@ -66,9 +66,8 @@ impl AttachmentCommands {
                 c.identity.proto,
                 request_id.clone(),
             );
-            if let Ok(code) = hyper::StatusCode::from_u16(status) {
-                *res.status_mut() = code;
-            }
+            *res.status_mut() = hyper::StatusCode::from_u16(status)
+                .unwrap_or(hyper::StatusCode::INTERNAL_SERVER_ERROR);
             res.headers_mut().insert(
                 "content-type",
                 hyper::header::HeaderValue::from_static("application/problem+json"),

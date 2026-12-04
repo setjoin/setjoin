@@ -988,7 +988,9 @@ class RustChangedCoverageTests(unittest.TestCase):
         profdata = tools / "llvm-profdata"
         cov_bin = tools / "llvm-cov"
         if not profdata.is_file() or not cov_bin.is_file():
-            self.skipTest("llvm-tools not installed")
+            self.fail(
+                "llvm-tools-preview not installed (run: rustup component add llvm-tools-preview)"
+            )
         with tempfile.TemporaryDirectory(prefix="rust-cov-e2e-") as d:
             repo = Path(d)
             (repo / "server/crates/mime/src").mkdir(parents=True)
@@ -1109,7 +1111,9 @@ class RustChangedCoverageTests(unittest.TestCase):
             not (tools / "llvm-profdata").is_file()
             or not (tools / "llvm-cov").is_file()
         ):
-            self.skipTest("llvm-tools not installed")
+            self.fail(
+                "llvm-tools-preview not installed (run: rustup component add llvm-tools-preview)"
+            )
         with tempfile.TemporaryDirectory(prefix="rust-cov-exp-") as d:
             tmp = Path(d)
             src = tmp / "server/crates/mime/src/lib.rs"
@@ -1197,6 +1201,127 @@ class RustChangedCoverageTests(unittest.TestCase):
                 check=False,
             )
             self.assertNotEqual(res_empty.returncode, 0)
+
+    def test_cfg_test_else_chain_all_test_and_comma_field_excluded(self):
+        with tempfile.TemporaryDirectory(prefix="rust-cov-s5-cfg-edge-") as d:
+            tmp = Path(d)
+            real_cfg = ROOT / "config/rust-coverage-exclusions.json"
+            src_file = tmp / "server/crates/mime/src/lib.rs"
+            src_file.parent.mkdir(parents=True)
+            lines = [
+                "pub struct Demo {",
+                "    pub keep: i32,",
+                "    #[cfg(test)]",
+                "    pub test_field: i32,",
+                "}",
+                "pub fn prod(flag: bool) -> i32 {",
+                "    #[cfg(test)]",
+                "    if flag {",
+                "        return 1;",
+                "    } else if !flag {",
+                "        return 2;",
+                "    } else {",
+                "        return 3;",
+                "    }",
+                "    #[cfg(all(unix, test))]",
+                "    let _x = 9;",
+                "    42",
+                "}",
+            ]
+            src_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            diff = tmp / "diff.patch"
+            diff_lines = [
+                "diff --git a/server/crates/mime/src/lib.rs b/server/crates/mime/src/lib.rs",
+                "--- a/server/crates/mime/src/lib.rs",
+                "+++ b/server/crates/mime/src/lib.rs",
+                f"@@ -1,0 +1,{len(lines)} @@",
+                *[f"+{line}" for line in lines],
+            ]
+            diff.write_text("\n".join(diff_lines) + "\n", encoding="utf-8")
+            cov = tmp / "cov.json"
+            # Mark production line 17 uncovered (0), and test lines 9,11,13,16 covered (1).
+            # If any test line leaks into production denominator, coveredLines > 0.
+            cov.write_text(
+                json.dumps(
+                    llvm_cov_doc(
+                        [
+                            llvm_file(
+                                str(src_file),
+                                [
+                                    [9, 1, 1, True, True, False],
+                                    [10, 1, 0, False, False, False],
+                                    [11, 1, 1, True, True, False],
+                                    [12, 1, 0, False, False, False],
+                                    [13, 1, 1, True, True, False],
+                                    [14, 1, 0, False, False, False],
+                                    [16, 1, 1, True, True, False],
+                                    [17, 1, 0, True, True, False],
+                                    [18, 1, 0, False, False, False],
+                                ],
+                            )
+                        ]
+                    )
+                )
+            )
+            out = tmp / "out.json"
+            res = subprocess.run(
+                [
+                    sys.executable,
+                    str(REPORTER),
+                    "--root",
+                    str(tmp),
+                    "--diff-file",
+                    str(diff),
+                    "--coverage",
+                    str(cov),
+                    "--config",
+                    str(real_cfg),
+                    "--mode",
+                    "enforce",
+                    "--output",
+                    str(out),
+                ],
+                cwd=str(tmp),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(res.returncode, 0)
+            doc = json.loads(out.read_text())
+            self.assertEqual(doc["executableLines"], 1)
+            self.assertEqual(doc["coveredLines"], 0)
+            self.assertEqual(doc["files"][0]["missedLines"], [17])
+
+    def test_shared_rust_source_scanner_behaviors(self):
+        ci_dir = str(ROOT / "scripts/ci")
+        if ci_dir not in sys.path:
+            sys.path.insert(0, ci_dir)
+        import rust_source_scanner as scanner
+
+        sample = (
+            "pub struct S {\n"
+            "    pub a: i32,\n"
+            "    #[cfg(test)]\n"
+            "    pub b: i32,\n"
+            "}\n"
+            "#[cfg(all(not(test), unix))]\n"
+            "pub fn prod_only() -> i32 { 1 }\n"
+            "#[cfg(all(unix, test))]\n"
+            "pub fn test_only() {\n"
+            "    if true { 1; } else { 2; }\n"
+            "}\n"
+        )
+        cfg_lines = scanner.find_cfg_test_lines(sample)
+        self.assertEqual(cfg_lines, {3, 4, 8, 9, 10, 11})
+        stripped = scanner.strip_cfg_test(scanner.strip_comments_and_literals(sample))
+        self.assertIn("prod_only", stripped)
+        self.assertNotIn("test_only", stripped)
+        self.assertNotIn("pub b", stripped)
+
+        # Large file linear-time sanity check (no O(n^2) source_text[i:] slicing).
+        big = ('let s = r#"hello"#;\n' * 10000) + "#[cfg(test)]\nfn t() {}\n"
+        big_lines = scanner.find_cfg_test_lines(big)
+        self.assertEqual(big_lines, {10001, 10002})
 
 
 if __name__ == "__main__":

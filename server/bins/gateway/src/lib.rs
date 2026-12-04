@@ -917,9 +917,10 @@ fn csrf_denial(req: &Request<Body>, identity: &ClientIdentity) -> Option<Respons
         id,
     );
     *response.status_mut() = StatusCode::FORBIDDEN;
-    response
-        .headers_mut()
-        .insert("content-type", "application/problem+json".parse().unwrap());
+    response.headers_mut().insert(
+        "content-type",
+        hyper::header::HeaderValue::from_static("application/problem+json"),
+    );
     Some(response)
 }
 

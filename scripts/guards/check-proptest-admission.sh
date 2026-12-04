@@ -88,6 +88,7 @@ run_planted_violation_selftest() {
   fi
 
   mkdir -p "$tmp/planted/src"
+  cp "$ROOT/server/Cargo.lock" "$tmp/planted/Cargo.lock"
   cat >"$tmp/planted/Cargo.toml" <<EOF
 [package]
 name = "setjoin-proptest-planted-selftest"

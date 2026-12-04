@@ -87,9 +87,10 @@ pub(crate) fn problem(status: u16, detail: &str, c: &RequestContext, id: &str) -
         id.to_owned(),
     );
     *response.status_mut() = hyper::StatusCode::from_u16(status).expect("fixed status");
-    response
-        .headers_mut()
-        .insert("content-type", "application/problem+json".parse().unwrap());
+    response.headers_mut().insert(
+        "content-type",
+        hyper::header::HeaderValue::from_static("application/problem+json"),
+    );
     response
 }
 

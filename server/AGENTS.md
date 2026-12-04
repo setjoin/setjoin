@@ -32,6 +32,7 @@ Canonical Rust server workspace for Setjoin (Go-free spec `#25` completed; Go se
   - `tests/sql-contracts` (`setjoin-sql-contracts`, #541) — disposable-Postgres SQL verifier (`scripts/guards/check-rust-sql-contracts*.sh`); [contract](crates/sql-catalog/DOX.md).
 - `pilot/` — separate pilot workspace; [contract](DOX.md#pilot-workspace-contract).
 - `tools/schema-simulation/` — separate tooling workspace; [contract](DOX.md#schema-simulation-workspace).
+- `fuzz/` — standalone libFuzzer parser harness (excluded from main workspace); see [fuzz/README.md](fuzz/README.md).
 
 - `tools/bench-mark-read/` — see [benchmark details](DOX.md#benchmark-details).
 

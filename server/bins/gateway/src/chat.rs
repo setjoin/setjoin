@@ -492,7 +492,7 @@ pub(crate) fn problem(
     c: &RequestContext,
     request_id: String,
 ) -> Response<Body> {
-    let status = StatusCode::from_u16(status).unwrap();
+    let status = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     let raw = go_problem_json(
         "about:blank",
         crate::problem::title(status.as_u16()),

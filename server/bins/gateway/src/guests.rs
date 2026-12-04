@@ -1025,9 +1025,8 @@ fn problem(
     body.push('}');
     let compact = crate::jmap::reply::go_compact(&body).unwrap_or(body);
     let mut response = crate::jmap::reply::response(compact + "\n", c.identity.proto, id);
-    if let Ok(code) = hyper::StatusCode::from_u16(status) {
-        *response.status_mut() = code;
-    }
+    *response.status_mut() =
+        hyper::StatusCode::from_u16(status).unwrap_or(hyper::StatusCode::INTERNAL_SERVER_ERROR);
     response.headers_mut().insert(
         "content-type",
         hyper::header::HeaderValue::from_static("application/problem+json"),
@@ -1129,9 +1128,8 @@ fn unknown(
 
 fn empty(status: u16, c: &RequestContext, id: String) -> Response<Body> {
     let mut response = crate::jmap::reply::response(String::new(), c.identity.proto, id);
-    if let Ok(code) = hyper::StatusCode::from_u16(status) {
-        *response.status_mut() = code;
-    }
+    *response.status_mut() =
+        hyper::StatusCode::from_u16(status).unwrap_or(hyper::StatusCode::INTERNAL_SERVER_ERROR);
     response.headers_mut().remove("content-type");
     response
 }

@@ -763,9 +763,10 @@ pub(crate) fn unregistered(r: &Request<Body>, proto: &'static str) -> Response<B
     );
     let mut response = crate::jmap::reply::response("404 page not found\n".into(), proto, id);
     *response.status_mut() = StatusCode::NOT_FOUND;
-    response
-        .headers_mut()
-        .insert("content-type", "text/plain; charset=utf-8".parse().unwrap());
+    response.headers_mut().insert(
+        "content-type",
+        hyper::header::HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
     response
 }
 
@@ -793,11 +794,9 @@ mod tests {
         assert_eq!(cfg.setjoin.login_field, "upn");
         assert_eq!(cfg.setjoin.login_domain_hint, "corp.test");
 
-        let explicit_mode = crate::configuration::Settings::parse(
-            "network:\n  mode: airgap\n",
-            &BTreeMap::new(),
-        )
-        .unwrap();
+        let explicit_mode =
+            crate::configuration::Settings::parse("network:\n  mode: airgap\n", &BTreeMap::new())
+                .unwrap();
         cfg.apply_settings(&explicit_mode);
         assert_eq!(
             cfg.network_mode, "airgap",

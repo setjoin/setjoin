@@ -574,14 +574,16 @@ async fn proof_fetch(raw: &str, pinned: Option<SocketAddr>) -> Result<Vec<u8>, S
 fn simple_uppercase(c: char) -> char {
     match c as u32 {
         0x1f80..=0x1f87 | 0x1f90..=0x1f97 | 0x1fa0..=0x1fa7 => {
-            char::from_u32(c as u32 + 8).unwrap()
+            char::from_u32(c as u32 + 8).unwrap_or(c)
         }
         0x1fb3 => 'ᾼ',
         0x1fc3 => 'ῌ',
         0x1ff3 => 'ῼ',
         _ => {
             let mut upper = c.to_uppercase();
-            let first = upper.next().unwrap();
+            let Some(first) = upper.next() else {
+                return c;
+            };
             if upper.next().is_some() {
                 c
             } else {

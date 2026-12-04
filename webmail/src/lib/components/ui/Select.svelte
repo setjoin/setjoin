@@ -64,7 +64,7 @@
 		position: relative;
 		display: flex;
 		flex-direction: column;
-		gap: var(--space-1);
+		gap: var(--field-stack-gap);
 		font-family: var(--font-sans);
 	}
 	.sj-select-wrap__label {
@@ -103,8 +103,8 @@
 	}
 	.sj-select-caret {
 		position: absolute;
-		right: var(--space-2);
-		bottom: var(--space-2);
+		right: var(--select-chevron-offset);
+		bottom: var(--select-chevron-offset);
 		pointer-events: none;
 		color: var(--text-tertiary);
 	}

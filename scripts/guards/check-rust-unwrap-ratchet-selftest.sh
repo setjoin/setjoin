@@ -2,7 +2,7 @@
 # Self-test for scripts/guards/check-rust-unwrap-ratchet.sh (#711).
 # Operates strictly on temp fixtures and proves:
 #   1. Comments, strings, raw strings, lifetimes, unwrap_or*, #[cfg(test)] items/mods,
-#      tests/, benches/, examples/, *_test.rs, and tests.rs are excluded.
+#      tests/, benches/, examples/, *_test.rs, *_tests.rs, and tests.rs are excluded.
 #   2. Matching baseline passes cleanly.
 #   3. Adding .unwrap(), .expect(), or panic!() in production code fails red.
 #   4. Stale baseline (lowered actual count or deleted/excluded file) fails red.
@@ -29,6 +29,8 @@ pub struct S<'a> {
     pub r: &'a str,
     #[cfg(test)]
     pub inject: Option<String>,
+    #[cfg(all(unix, test))]
+    pub unix_inject: Option<String>,
 }
 
 pub fn clean_prod(opt: Option<i32>) -> i32 {
@@ -42,9 +44,13 @@ pub fn clean_prod(opt: Option<i32>) -> i32 {
     #[cfg(test)]
     if true {
         let _u = opt.expect("test-only");
+    } else if false {
+        let _v = opt.unwrap();
     } else {
         panic!("test-only");
     }
+    #[cfg(all(unix, test))]
+    let _ut = opt.unwrap();
     opt.unwrap_or(0)
 }
 
@@ -64,6 +70,9 @@ RS
 
   cat >"$dir/server/crates/demo/src/foo_test.rs" <<'RS'
 pub fn helper() { Some(1).unwrap(); panic!("test file"); }
+RS
+  cat >"$dir/server/crates/demo/src/foo_tests.rs" <<'RS'
+pub fn helper_tests() { Some(1).unwrap(); Some(2).expect("tests file"); panic!("tests file"); }
 RS
   cat >"$dir/server/crates/demo/src/tests.rs" <<'RS'
 pub fn helper() { Some(1).expect("test file"); }
@@ -182,6 +191,25 @@ RS
 cp "$tmp/seeded/baseline.json" "$tmp/swap/baseline.json"
 if bash "$GUARD" --root "$tmp/swap" --baseline "$tmp/swap/baseline.json" >/dev/null 2>&1; then
   echo "SELF-TEST FAIL: multiset swap (unwrap -> expect) was NOT caught" >&2
+  exit 1
+fi
+
+# 9. Stale baseline entry for excluded *_tests.rs file must FAIL
+cp -r "$tmp/clean" "$tmp/stale_tests_suffix"
+cat >"$tmp/stale_tests_suffix/baseline.json" <<'JSON'
+{
+  "schemaVersion": 1,
+  "files": {
+    "server/crates/demo/src/foo_tests.rs": {
+      "unwrap": 1,
+      "expect": 1,
+      "panic": 1
+    }
+  }
+}
+JSON
+if bash "$GUARD" --root "$tmp/stale_tests_suffix" --baseline "$tmp/stale_tests_suffix/baseline.json" >/dev/null 2>&1; then
+  echo "SELF-TEST FAIL: stale baseline for *_tests.rs file was NOT caught" >&2
   exit 1
 fi
 

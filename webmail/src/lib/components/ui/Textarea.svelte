@@ -67,7 +67,7 @@
 	.sj-field {
 		display: flex;
 		flex-direction: column;
-		gap: var(--space-1);
+		gap: var(--field-stack-gap);
 		font-family: var(--font-sans);
 	}
 	.sj-field__label {

@@ -573,6 +573,10 @@ async fn mailbox_send_limit_and_byte_quota_concurrent_race() {
 
         // Part 1: Tight daily sending_quota_day = 3 across 8 concurrent callers
         // (4 via send(), 4 via smtp_submission_send()).
+        let seeded_utc_date: String = owner
+            .query_one("SELECT CURRENT_DATE::text", &[])
+            .await?
+            .get(0);
         owner
             .execute(
                 "UPDATE mailboxes \
@@ -689,13 +693,18 @@ async fn mailbox_send_limit_and_byte_quota_concurrent_race() {
         assert_eq!(send_ok, 3, "exactly 3 sends must succeed under quota=3: {send_results:?}");
         assert_eq!(send_bz004, 5, "all 5 losers must fail with BZ004: {send_results:?}");
 
-        let sent_today: i32 = owner
+        let sender_after_send = owner
             .query_one(
-                "SELECT sending_sent_today FROM mailboxes WHERE id = $1",
+                "SELECT sending_sent_today, sending_quota_reset_at::text FROM mailboxes WHERE id = $1",
                 &[&sender.mailbox],
             )
-            .await?
-            .get(0);
+            .await?;
+        let sent_today: i32 = sender_after_send.get(0);
+        let reset_at_after_send: String = sender_after_send.get(1);
+        assert_eq!(
+            reset_at_after_send, seeded_utc_date,
+            "sending_quota_reset_at must stay on the seeded UTC date (avoiding midnight-rollover skew)"
+        );
         assert_eq!(sent_today, 3, "sending_sent_today must equal exact committed count (zero lost updates)");
 
         let sent_msgs: i64 = owner
@@ -721,6 +730,10 @@ async fn mailbox_send_limit_and_byte_quota_concurrent_race() {
 
         // Part 2: Tight byte quota_bytes = 2500 on local recipient across 6 concurrent
         // 1000-byte deliveries via send() -> deliver() -> check_quota() + used_bytes update.
+        let seeded_part2_utc_date: String = owner
+            .query_one("SELECT CURRENT_DATE::text", &[])
+            .await?
+            .get(0);
         owner
             .execute(
                 "UPDATE mailboxes \
@@ -811,13 +824,18 @@ async fn mailbox_send_limit_and_byte_quota_concurrent_race() {
         assert_eq!(used_bytes, 2000, "used_bytes must equal exact committed bytes (2 * 1000)");
         assert!(used_bytes <= quota_bytes, "used_bytes must never exceed quota_bytes");
 
-        let sender_sent_after_bytes: i32 = owner
+        let sender_after_bytes = owner
             .query_one(
-                "SELECT sending_sent_today FROM mailboxes WHERE id = $1",
+                "SELECT sending_sent_today, sending_quota_reset_at::text FROM mailboxes WHERE id = $1",
                 &[&sender.mailbox],
             )
-            .await?
-            .get(0);
+            .await?;
+        let sender_sent_after_bytes: i32 = sender_after_bytes.get(0);
+        let reset_at_after_bytes: String = sender_after_bytes.get(1);
+        assert_eq!(
+            reset_at_after_bytes, seeded_part2_utc_date,
+            "sending_quota_reset_at must stay on the seeded UTC date in Part 2 (avoiding midnight-rollover skew)"
+        );
         assert_eq!(
             sender_sent_after_bytes, 2,
             "rolled-back BZ001 deliveries must not increment sending_sent_today"

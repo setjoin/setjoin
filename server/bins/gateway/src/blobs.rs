@@ -213,7 +213,8 @@ impl<K: KeySource> BlobCommands<K> {
         let reply = |status: u16, body: &str| {
             let mut response =
                 crate::jmap::reply::response(body.into(), ctx.identity.proto, request_id.clone());
-            *response.status_mut() = hyper::StatusCode::from_u16(status).unwrap();
+            *response.status_mut() = hyper::StatusCode::from_u16(status)
+                .unwrap_or(hyper::StatusCode::INTERNAL_SERVER_ERROR);
             response.headers_mut().remove("content-type");
             if !body.is_empty() {
                 response.headers_mut().insert(

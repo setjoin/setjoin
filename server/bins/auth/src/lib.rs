@@ -76,9 +76,8 @@ pub(crate) fn finish_response(
 
 pub(crate) fn status_no_body(status: u16) -> Response<Body> {
     let mut response = Response::new(body(""));
-    if let Ok(code) = hyper::StatusCode::from_u16(status) {
-        *response.status_mut() = code;
-    }
+    *response.status_mut() =
+        hyper::StatusCode::from_u16(status).unwrap_or(hyper::StatusCode::INTERNAL_SERVER_ERROR);
     response
 }
 
@@ -2453,6 +2452,9 @@ mod unit_tests {
         assert!(headers.is_empty());
         assert!(set_header(&mut headers, "set-cookie", "ok=1; Path=/"));
         assert_eq!(headers.get("set-cookie").unwrap(), "ok=1; Path=/");
+        assert_eq!(status_no_body(204).status().as_u16(), 204);
+        assert_eq!(status_no_body(0).status().as_u16(), 500);
+        assert_eq!(status_no_body(1000).status().as_u16(), 500);
     }
 }
 

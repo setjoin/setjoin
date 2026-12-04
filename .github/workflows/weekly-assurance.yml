@@ -234,7 +234,7 @@ jobs:
           }
           python3 -m venv "${{ runner.temp }}/st-venv"
           "${{ runner.temp }}/st-venv/bin/pip" install --quiet --upgrade pip
-          "${{ runner.temp }}/st-venv/bin/pip" install --quiet schemathesis==3.39.14
+          "${{ runner.temp }}/st-venv/bin/pip" install --quiet schemathesis==4.34.4
           "${{ runner.temp }}/st-venv/bin/schemathesis" --version
       - name: Build disposable auth and gateway binaries
         run: |
@@ -281,7 +281,7 @@ jobs:
 
           ADMIN_URL="postgres://postgres@127.0.0.1:${PG_PORT}/mailserver_e2e?sslmode=disable"
           psql "$ADMIN_URL" -X -v ON_ERROR_STOP=1 -q -c 'SELECT create_monthly_partitions(1)'
-          psql "$ADMIN_URL" -X -q <<'SQL'
+          psql "$ADMIN_URL" -X -v ON_ERROR_STOP=1 -q <<'SQL'
           ALTER ROLE setjoin_app WITH LOGIN PASSWORD 'e2e-app';
           ALTER ROLE setjoin_worker WITH LOGIN PASSWORD 'e2e-worker';
           SQL
@@ -289,7 +289,6 @@ jobs:
 
           APP_DSN="postgres://setjoin_app:e2e-app@127.0.0.1:${PG_PORT}/mailserver_e2e?sslmode=disable"
           WORKER_DSN="postgres://setjoin_worker:e2e-worker@127.0.0.1:${PG_PORT}/mailserver_e2e?sslmode=disable"
-          OWNER_DSN="postgres://postgres:${PG_PW}@127.0.0.1:${PG_PORT}/mailserver_e2e?sslmode=disable"
           ENC_KEY="e2e-encryption-key-32-characters"
           WEB_ROOT="${{ runner.temp }}/st-web"
           mkdir -p "$WEB_ROOT"
@@ -312,7 +311,6 @@ jobs:
           DB_DSN="$APP_DSN" \
           DB_DIRECT_DSN="$APP_DSN" \
           DB_WORKER_DSN="$WORKER_DSN" \
-          DB_OWNER_DSN="$OWNER_DSN" \
           JWT_SECRET="test-e2e-secret-key-at-least-32-chars!!" \
           DB_ENCRYPTION_KEY="$ENC_KEY" \
           AUDIT_HMAC_KEY="e2e-audit-hmac-key-32-bytes-fixed" \
@@ -346,7 +344,7 @@ jobs:
 
           login_resp="$(curl -fsS -X POST "http://127.0.0.1:${GW_PORT}/auth/login" \
             -H "Content-Type: application/json" \
-            -d '{"email":"alice@test.local","password":"TestPass123!"}')"
+            -d '{"email":"admin@test.local","password":"AdminPass123!"}')"
           ST_ACCESS_TOKEN="$(python3 -c 'import json, sys; d = json.load(sys.stdin); tok = d.get("access_token") or d.get("accessToken") or ""; assert isinstance(tok, str) and tok, f"missing access token in /auth/login response: {sorted(d.keys())}"; print(tok)' <<< "$login_resp")"
           unset login_resp
           if [[ -z "$ST_ACCESS_TOKEN" ]]; then
@@ -359,15 +357,14 @@ jobs:
           "${{ runner.temp }}/st-venv/bin/schemathesis" run \
             contracts/edge/openapi/edge.v1.yaml \
             --url "http://127.0.0.1:${GW_PORT}" \
-            --experimental=openapi-3.1 \
-            --stateful=links \
+            --phases=examples,coverage,fuzzing,stateful \
             -H "Authorization: Bearer ${ST_ACCESS_TOKEN}" \
-            --checks not_a_server_error,status_code_conformance,content_type_conformance,response_schema_conformance \
-            --hypothesis-max-examples="$ST_EXAMPLES" \
+            --checks=not_a_server_error,status_code_conformance,content_type_conformance,response_schema_conformance \
+            --max-examples="$ST_EXAMPLES" \
             --workers=2 \
             --request-timeout=5 \
-            --junit-xml="$REPORT_DIR/schemathesis-junit.xml" \
-            --cassette-path="$REPORT_DIR/schemathesis-cassette.yaml" \
+            --report=junit,vcr \
+            --report-dir="$REPORT_DIR" \
             > "$REPORT_DIR/schemathesis.log" 2>&1
           rc=$?
           set -e
@@ -452,10 +449,10 @@ jobs:
           export DB_HOST=127.0.0.1
           export DB_PORT="$PG_PORT"
           export DB_USER=postgres
-          export DB_NAME=mailserver_explain_audit
+          export DB_NAME=mailserver_e2e_explain_audit
           bash scripts/load-test-schema.sh > "$REPORT_DIR/dbload.log" 2>&1
 
-          AUDIT_DSN="postgres://postgres:${PG_PW}@127.0.0.1:${PG_PORT}/mailserver_explain_audit?sslmode=disable"
+          AUDIT_DSN="postgres://postgres:${PG_PW}@127.0.0.1:${PG_PORT}/mailserver_e2e_explain_audit?sslmode=disable"
           python3 scripts/ci/explain-audit.py \
             --dsn "$AUDIT_DSN" \
             --rows-per-table "$EXPLAIN_ROWS" \

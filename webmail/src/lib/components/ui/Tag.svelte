@@ -71,7 +71,7 @@
 		height: var(--tag-height-sm);
 		padding: 0 calc(var(--space-1) + var(--space-0-5));
 		font-size: var(--text-2xs);
-		gap: var(--space-1);
+		gap: var(--tag-compact-gap);
 	}
 	.tag__dot {
 		width: var(--tag-dot-size);
@@ -95,7 +95,7 @@
 		cursor: pointer;
 	}
 	.tag--sm .tag__body {
-		gap: var(--space-1);
+		gap: var(--tag-compact-gap);
 	}
 	.tag__sep {
 		opacity: 0.5;
@@ -107,7 +107,7 @@
 		justify-content: center;
 		width: calc(var(--space-3) + var(--space-0-5));
 		height: calc(var(--space-3) + var(--space-0-5));
-		margin-right: calc(var(--space-0-5) * -1);
+		margin-right: var(--tag-remove-margin-right);
 		border: none;
 		background: transparent;
 		color: inherit;

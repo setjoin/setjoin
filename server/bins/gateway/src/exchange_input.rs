@@ -41,7 +41,13 @@ impl Fields {
         let fields: Vec<_> = self
             .order
             .iter()
-            .map(|k| format!("{}:{}", serde_json::to_string(k).unwrap(), self.values[*k]))
+            .map(|k| {
+                format!(
+                    "{}:{}",
+                    serde_json::to_string(k).unwrap_or_else(|_| "\"\"".to_owned()),
+                    self.values[*k]
+                )
+            })
             .collect();
         setjoin_mailboxes::go_escape(&format!("{{{}}}", fields.join(",")))
     }
@@ -127,7 +133,7 @@ pub async fn read(
         else {
             return Err(format!(
                 "json: unknown field {}",
-                serde_json::to_string(&key).unwrap()
+                serde_json::to_string(&key).unwrap_or_else(|_| format!("{key:?}"))
             ));
         };
         let v: Value = serde_json::from_str(raw.get()).map_err(|_| "invalid JSON")?;

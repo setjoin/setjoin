@@ -19,10 +19,14 @@ impl Intercept for Namespace {
                     "404 page not found\n"
                 },
             );
-            r.headers_mut()
-                .insert("x-content-type-options", "nosniff".parse().unwrap());
-            r.headers_mut()
-                .insert("cache-control", "no-store".parse().unwrap());
+            r.headers_mut().insert(
+                "x-content-type-options",
+                hyper::header::HeaderValue::from_static("nosniff"),
+            );
+            r.headers_mut().insert(
+                "cache-control",
+                hyper::header::HeaderValue::from_static("no-store"),
+            );
             r
         })
     }

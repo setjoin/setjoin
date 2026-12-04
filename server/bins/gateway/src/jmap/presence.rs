@@ -83,12 +83,13 @@ impl<K: KeySource + 'static> Intercept for PresenceRoute<K> {
                 .body();
                 let mut response = super::reply::response(body, c.identity.proto, id);
                 *response.status_mut() = StatusCode::FORBIDDEN;
-                response
-                    .headers_mut()
-                    .insert("content-type", "application/problem+json".parse().unwrap());
-                response
-                    .headers_mut()
-                    .insert("content-language", language.parse().unwrap());
+                response.headers_mut().insert(
+                    "content-type",
+                    hyper::header::HeaderValue::from_static("application/problem+json"),
+                );
+                if let Ok(value) = language.parse() {
+                    response.headers_mut().insert("content-language", value);
+                }
                 return response;
             }
             let raw = query(r.uri().query().unwrap_or(""));
