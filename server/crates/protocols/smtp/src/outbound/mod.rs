@@ -136,6 +136,13 @@ fn recipient(address: &str, host: &str, result: Result<Reply, Failure>) -> Recip
         tls,
     }
 }
+#[derive(Clone, Copy)]
+struct DeliveryTlsPolicy {
+    require_tls: bool,
+    skip_tls: bool,
+    pqc_enabled: bool,
+}
+
 pub struct OutboundWorker {
     transport: Option<Arc<transport::TransportSecurity>>,
     transform: Option<Arc<dyn ForwardTransform>>,
@@ -271,9 +278,7 @@ impl OutboundWorker {
         from: &str,
         to: &str,
         raw: &[u8],
-        require_tls: bool,
-        skip_tls: bool,
-        policy_pqc_enabled: bool,
+        tls_policy: DeliveryTlsPolicy,
     ) -> Result<Reply, Failure> {
         let policy = if let Some(security) = &self.transport {
             security.dane_policy(host).await?
@@ -281,7 +286,7 @@ impl OutboundWorker {
             None
         };
         let dane_required = policy.is_some();
-        let require_tls = require_tls || dane_required;
+        let require_tls = tls_policy.require_tls || dane_required;
         let pooled = self
             .pool
             .lock()
@@ -314,8 +319,8 @@ impl OutboundWorker {
             self.pool.lock().await.remove(host);
         }
         let (mut session, has_tls) = self.connect_and_ehlo(host).await?;
-        if has_tls && (!skip_tls || dane_required) {
-            let use_pqc = self.pqc_enabled && policy_pqc_enabled && !self.is_pqc_skipped(host);
+        if has_tls && (!tls_policy.skip_tls || dane_required) {
+            let use_pqc = self.pqc_enabled && tls_policy.pqc_enabled && !self.is_pqc_skipped(host);
             let (provider, hs_timeout) = if use_pqc {
                 (
                     setjoin_tls::hybrid_client_provider(),
@@ -711,7 +716,11 @@ impl OutboundWorker {
                 String::new()
             };
             let mta_enforce = mta_policy.as_ref().is_some_and(|p| p.mode == "enforce");
-            let require_tls = require_tls || mta_enforce;
+            let delivery_policy = DeliveryTlsPolicy {
+                require_tls: require_tls || mta_enforce,
+                skip_tls,
+                pqc_enabled: policy_pqc_enabled,
+            };
             for host in hosts {
                 final_host = host;
                 if mta_enforce && mta_policy.as_ref().is_some_and(|p| !p.matches(&final_host)) {
@@ -721,15 +730,7 @@ impl OutboundWorker {
                     continue;
                 }
                 final_result = self
-                    .deliver(
-                        &final_host,
-                        &item.from,
-                        address,
-                        raw,
-                        require_tls,
-                        skip_tls,
-                        policy_pqc_enabled,
-                    )
+                    .deliver(&final_host, &item.from, address, raw, delivery_policy)
                     .await;
                 if let Some(security) = &self.transport {
                     // An SMTP 4xx/5xx refusal after a successful TLS handshake is a

@@ -208,7 +208,7 @@
 					<Checkbox
 						id="outbound-tls-pqc"
 						checked={tlsPolicy.pqc_enabled ?? true}
-						label="Post-Quantum Hybrid TLS (X25519MLKEM768)"
+						label="Post-quantum hybrid TLS (X25519MLKEM768)"
 						onchange={(e) => setPqcEnabled(e.currentTarget.checked)}
 					/>
 					<p class="sj-pqc-hint">

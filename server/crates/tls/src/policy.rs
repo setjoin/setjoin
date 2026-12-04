@@ -5,9 +5,13 @@ use rustls::{
         aws_lc_rs::{cipher_suite as cs, kx_group as kx},
         CryptoProvider, SupportedKxGroup, WebPkiSupportedAlgorithms,
     },
-    CipherSuite, SupportedCipherSuite,
+    version::{TLS12, TLS13},
+    CipherSuite, ServerConfig, SupportedCipherSuite,
 };
-use std::sync::{Arc, Once};
+use std::{
+    path::Path,
+    sync::{Arc, Once},
+};
 /// Go's AES-GCM hardware predicate for the three release architectures.
 pub fn aes_gcm_hardware() -> bool {
     #[cfg(target_arch = "x86_64")]
@@ -79,8 +83,12 @@ fn tls13_suites(chacha: bool) -> Vec<SupportedCipherSuite> {
     }
 }
 
+pub(crate) fn base_provider() -> CryptoProvider {
+    rustls::crypto::aws_lc_rs::default_provider()
+}
+
 fn client_provider_raw(pqc: bool) -> CryptoProvider {
-    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    let mut provider = base_provider();
     provider.kx_groups = kx_groups(pqc);
     provider
 }
@@ -158,10 +166,32 @@ pub fn client_provider() -> Arc<CryptoProvider> {
     client_provider_with_pqc(pqc_enabled())
 }
 
+/// Build a hot-reloading `ServerConfig` backed by [`crate::ReloadingPem`]
+/// and Setjoin's centralized standard listener policy with explicit PQC toggle.
+pub fn reloading_server_config_with_pqc(
+    cert: &Path,
+    key: &Path,
+    pqc: bool,
+) -> Result<Arc<ServerConfig>, String> {
+    let resolver = Arc::new(crate::ReloadingPem::load(cert, key)?);
+    let config = ServerConfig::builder_with_provider(standard_server_provider_with_pqc(pqc))
+        .with_protocol_versions(&[&TLS12, &TLS13])
+        .map_err(|e| format!("TLS protocol versions: {e}"))?
+        .with_no_client_auth()
+        .with_cert_resolver(resolver);
+    Ok(Arc::new(config))
+}
+
+/// Build a hot-reloading `ServerConfig` backed by [`crate::ReloadingPem`]
+/// and Setjoin's centralized standard listener policy honoring `TLS_PQC`.
+pub fn reloading_server_config(cert: &Path, key: &Path) -> Result<Arc<ServerConfig>, String> {
+    reloading_server_config_with_pqc(cert, key, pqc_enabled())
+}
+
 /// Supported WebPKI certificate signature verification algorithms from
 /// `aws-lc-rs`.
 pub fn signature_verification_algorithms() -> WebPkiSupportedAlgorithms {
-    rustls::crypto::aws_lc_rs::default_provider().signature_verification_algorithms
+    base_provider().signature_verification_algorithms
 }
 
 /// Idempotently install the centralized `aws-lc-rs` `CryptoProvider` as the

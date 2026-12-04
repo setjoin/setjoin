@@ -40,7 +40,7 @@ Never enable the feature in a shipped build.
 - #505 `secure_dir` creates missing directories (and parents) with `DirBuilder::mode`
   plus an exact-mode chmod to undo the umask.
 - #505 `dbtls.rs` honours `sslmode` (disable, allow/prefer default, require,
-  verify-ca, verify-full) and `sslrootcert` via rustls/ring and
+  verify-ca, verify-full) and `sslrootcert` via `setjoin-tls` (`aws-lc-rs`) and
   `tokio-postgres-rustls`; `require` encrypts without verifying, as pgx does.
 - #505 `verify --allow-test-roots` and `--now` exist only when `debug_assertions` is
   on; a release binary rejects them as unknown flags.

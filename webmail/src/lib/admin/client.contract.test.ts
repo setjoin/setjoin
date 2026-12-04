@@ -165,6 +165,60 @@ describe('admin REST helper endpoint contracts', () => {
 		if (url.startsWith('/api/admin')) expect(options.cache).toBe('no-store');
 	});
 
+	it('adminGetTLSPolicy and adminPutTLSPolicy preserve pqc_enabled and omitted pqc_enabled via edge client', async () => {
+		fetchMock.mockResolvedValueOnce({
+			ok: true,
+			status: 200,
+			headers: new Headers({ 'content-type': 'application/json' }),
+			json: async () => ({
+				enforce_domains: ['secure.example'],
+				skip_domains: [],
+				global_mode: 'opportunistic',
+				pqc_enabled: false,
+			}),
+			text: async () =>
+				JSON.stringify({
+					enforce_domains: ['secure.example'],
+					skip_domains: [],
+					global_mode: 'opportunistic',
+					pqc_enabled: false,
+				}),
+		});
+		const policy = await admin.adminGetTLSPolicy();
+		expect(policy).toEqual({
+			enforce_domains: ['secure.example'],
+			skip_domains: [],
+			global_mode: 'opportunistic',
+			pqc_enabled: false,
+		});
+
+		await admin.adminPutTLSPolicy({
+			enforce_domains: ['secure.example'],
+			skip_domains: [],
+			global_mode: 'enforce',
+			pqc_enabled: false,
+		});
+		const [, putOpts] = fetchMock.mock.calls[1] as [string, RequestInit];
+		expect(JSON.parse(String(putOpts.body))).toEqual({
+			enforce_domains: ['secure.example'],
+			skip_domains: [],
+			global_mode: 'enforce',
+			pqc_enabled: false,
+		});
+
+		await admin.adminPutTLSPolicy({
+			enforce_domains: [],
+			skip_domains: [],
+			global_mode: 'opportunistic',
+		});
+		const [, omitOpts] = fetchMock.mock.calls[2] as [string, RequestInit];
+		expect(JSON.parse(String(omitOpts.body))).toEqual({
+			enforce_domains: [],
+			skip_domains: [],
+			global_mode: 'opportunistic',
+		});
+	});
+
 	// Path-segment guard contract (S19-URL-CONSTRUCTION hardening): a hostile
 	// segment must never reach the wire as a request-retargeting primitive —
 	// it is either percent-encoded into a single segment or the helper throws.

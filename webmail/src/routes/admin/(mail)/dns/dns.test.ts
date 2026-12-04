@@ -89,7 +89,7 @@ describe('DNS and outbound TLS policy page', () => {
 		});
 		render(DNSPage);
 		const pqcCheckbox = await screen.findByRole('checkbox', {
-			name: /Post-Quantum Hybrid TLS \(X25519MLKEM768\)/i,
+			name: 'Post-quantum hybrid TLS (X25519MLKEM768)',
 		});
 		expect(pqcCheckbox).toBeChecked();
 

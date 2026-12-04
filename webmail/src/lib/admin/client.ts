@@ -1027,8 +1027,6 @@ export async function adminDNSVerify(domain: string): Promise<DNSHealth> {
 
 // ── TLS Policy ──
 
-export type TLSGlobalMode = components["schemas"]["Admin.OutboundTlsGlobalMode"];
-
 export type TLSPolicy = components["schemas"]["Admin.OutboundTlsPolicy"];
 
 const adminTlsEdge = createEdgeClient({

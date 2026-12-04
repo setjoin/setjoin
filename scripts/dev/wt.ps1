@@ -77,6 +77,15 @@ switch ($Action) {
 				throw "Failed to create node_modules junction at $wtNm"
 			}
 		}
+		$rootEdgeNm = Join-Path $repoRoot 'contracts\edge\node_modules'
+		$wtEdge = Join-Path $wtPath 'contracts\edge'
+		$wtEdgeNm = Join-Path $wtEdge 'node_modules'
+		if ((Test-Path -LiteralPath $rootEdgeNm) -and (Test-Path -LiteralPath $wtEdge) -and -not (Test-Path -LiteralPath $wtEdgeNm)) {
+			cmd /c mklink /J "$wtEdgeNm" "$rootEdgeNm" | Out-Null
+			if ($LASTEXITCODE -ne 0) {
+				throw "Failed to create node_modules junction at $wtEdgeNm"
+			}
+		}
 		Write-Output "Created worktree $wtPath ($Branch)"
 	}
 	'remove' {
@@ -84,6 +93,7 @@ switch ($Action) {
 		$wtPath = Join-Path $Root $Name
 		if (Test-Path -LiteralPath $wtPath) {
 			Remove-JunctionSafe (Join-Path $wtPath 'webmail\node_modules')
+			Remove-JunctionSafe (Join-Path $wtPath 'contracts\edge\node_modules')
 			Invoke-Git @('worktree', 'remove', $wtPath)
 		}
 		if ($DeleteBranch -and $Branch) {
