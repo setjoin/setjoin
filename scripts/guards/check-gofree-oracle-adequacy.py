@@ -171,6 +171,40 @@ def merge_fragments(root, inventory, catalog):
             raise ValueError(f"{name}: needs exactly one no-tenant-filter family mutant")
 
 
+def check_rust_native_route(root, route, catalog_keys):
+    """Post-Go routes written natively in Rust have no frozen-Go predecessor corpus,
+    but must prove non-empty Rust handler sources under server/ defining real functions
+    and never spoof Go-parity routes or Go files."""
+    key = route_key(route)
+    origin = route.get("origin")
+    if origin != "rust-native":
+        raise ValueError(f"{key}: unsupported route origin {origin!r}")
+    if route.get("state") != "ON" or route.get("upstream") not in ("local-rust", "rust-auth"):
+        raise ValueError(f"{key}: rust-native route must have state='ON' and Rust upstream")
+    if key in catalog_keys:
+        raise ValueError(f"{key}: route with oracle catalog entries cannot be marked rust-native")
+    sources = route.get("sources")
+    if not isinstance(sources, list) or not sources:
+        raise ValueError(f"{key}: rust-native route must declare non-empty Rust handler sources")
+    resolved_root = root.resolve()
+    for source in sources:
+        if not isinstance(source, str) or not source:
+            raise ValueError(f"{key}: invalid handler source {source!r}")
+        norm = source.replace("\\", "/")
+        if (
+            norm.startswith(("mailserver/", "authserver/"))
+            or "/testdata/" in norm
+            or not norm.startswith("server/")
+            or not norm.endswith(".rs")
+        ):
+            raise ValueError(f"{key}: rust-native source must be under server/ ending in .rs: {source}")
+        path = (resolved_root / norm).resolve()
+        if not path.is_relative_to(resolved_root) or not path.is_file():
+            raise ValueError(f"{key}: missing rust-native handler source: {source}")
+        if not FN_ITEM.search(path.read_text(errors="replace")):
+            raise ValueError(f"{key}: rust-native handler source defines no fn: {source}")
+
+
 def check(root, inventory, catalog):
     if inventory.get("version") != 1 or catalog.get("version") != 1:
         raise ValueError("unsupported inventory or oracle catalog version")
@@ -188,6 +222,7 @@ def check(root, inventory, catalog):
     family_mutants = {}
     fragment_tenant_filters = set()  # families whose no-tenant-filter comes from a JMAP fragment
     family_effects = {}
+    rust_native_count = 0
     for route in inventory["routes"]:
         if route["state"] not in ("ON", "OFF"):
             raise ValueError(f"invalid route state for {route_key(route)}")
@@ -196,6 +231,10 @@ def check(root, inventory, catalog):
             continue
         if route["listener"] in PLATFORM_LISTENER_FLOOR:
             check_platform_listener_route(root, route, executable)
+            continue
+        if "origin" in route:
+            check_rust_native_route(root, route, suites.keys())
+            rust_native_count += 1
             continue
         on = route["state"] == "ON"
         key = route_key(route)
@@ -267,7 +306,14 @@ def check(root, inventory, catalog):
             raise ValueError(f"{key}: missing command inventory")
         if on and "oracle_mutators" not in route:
             raise ValueError(f"{key}: missing mutator inventory")
-    enabled_families = {route["family"] for route in inventory["routes"] if route["state"] == "ON"}
+    enabled_families = {
+        route["family"]
+        for route in inventory["routes"]
+        if route["state"] == "ON"
+        and route["listener"] != "asrbot"
+        and route["listener"] not in PLATFORM_LISTENER_FLOOR
+        and "origin" not in route
+    }
     for family in sorted(enabled_families):
         mutants = family_mutants.get(family, {})
         required = set(FAMILY_MUTANTS)
@@ -296,6 +342,8 @@ def check(root, inventory, catalog):
             raise ValueError(f"{family}: duplicate family mutant selector")
         for name, mutant, route_name in entries:
             executable.append((mutant, f"MUTANT-REJECTED: {route_name} :: {name}"))
+    if rust_native_count:
+        print(f"rust-native routes verified (no Go predecessor): {rust_native_count}")
     return executable, coverage_suites
 
 

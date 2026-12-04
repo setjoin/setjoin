@@ -1959,5 +1959,82 @@ class VerifyCoverageProfiles(unittest.TestCase):
             self.assertIn("missing or empty coverage profdata", res.stderr)
 
 
+class RustNativeRouteOriginGate(unittest.TestCase):
+    def _run_preflight(self, root, route):
+        (root / "inventory.json").write_text(json.dumps({"version": 1, "routes": [route]}))
+        (root / "catalog.json").write_text(json.dumps({"version": 1, "routes": []}))
+        return subprocess.run(
+            [
+                sys.executable,
+                str(GUARD),
+                "--preflight-only",
+                "--root",
+                str(root),
+                "--inventory",
+                str(root / "inventory.json"),
+                "--catalog",
+                str(root / "catalog.json"),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    def test_valid_rust_native_route_passes_preflight_without_go_goldens(self):
+        with tempfile.TemporaryDirectory(prefix="gofree-rust-native-ok-") as d:
+            root = Path(d)
+            handler = root / "server/bins/gateway/src/agent.rs"
+            handler.parent.mkdir(parents=True)
+            handler.write_text("pub fn handle_agent() {}\n")
+            res = self._run_preflight(
+                root,
+                {
+                    "listener": "gateway",
+                    "method": "GET",
+                    "path": "/mcp",
+                    "family": "F22",
+                    "slice": "agent",
+                    "upstream": "local-rust",
+                    "state": "ON",
+                    "origin": "rust-native",
+                    "sources": ["server/bins/gateway/src/agent.rs"],
+                    "oracle_commands": [""],
+                    "oracle_mutators": [],
+                },
+            )
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertIn("rust-native routes verified (no Go predecessor): 1", res.stdout)
+
+    def test_rust_native_rejects_go_source_missing_file_and_unknown_origin(self):
+        with tempfile.TemporaryDirectory(prefix="gofree-rust-native-bad-") as d:
+            root = Path(d)
+            (root / "server/bins/gateway/src").mkdir(parents=True)
+            (root / "server/bins/gateway/src/agent.rs").write_text("pub fn ok() {}\n")
+            base = {
+                "listener": "gateway",
+                "method": "GET",
+                "path": "/mcp",
+                "family": "F22",
+                "slice": "agent",
+                "upstream": "local-rust",
+                "state": "ON",
+                "origin": "rust-native",
+                "sources": ["server/bins/gateway/src/agent.rs"],
+                "oracle_commands": [""],
+                "oracle_mutators": [],
+            }
+            bad_go = {**base, "sources": ["mailserver/internal/foo.go"]}
+            res_go = self._run_preflight(root, bad_go)
+            self.assertNotEqual(res_go.returncode, 0)
+
+            bad_missing = {**base, "sources": ["server/bins/gateway/src/missing.rs"]}
+            res_missing = self._run_preflight(root, bad_missing)
+            self.assertNotEqual(res_missing.returncode, 0)
+
+            bad_origin = {**base, "origin": "spoofed"}
+            res_origin = self._run_preflight(root, bad_origin)
+            self.assertNotEqual(res_origin.returncode, 0)
+
+
 if __name__ == "__main__":
     unittest.main()
