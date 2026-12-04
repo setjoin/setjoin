@@ -9,7 +9,7 @@ FROM ubuntu:24.04
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update \
   && apt-get install -y --no-install-recommends \
-       ca-certificates curl git build-essential pkg-config jq xz-utils \
+       ca-certificates curl git build-essential pkg-config cmake jq xz-utils \
        sudo gnupg python3 python3-pip iproute2 ripgrep \
   && rm -rf /var/lib/apt/lists/*
 

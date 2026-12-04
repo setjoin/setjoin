@@ -1,6 +1,6 @@
 //! Frozen-Go TLS negotiation policy, including rejection alerts and cipher changes on resumption.
 use rustls::{
-    crypto::ring::{cipher_suite as cs, kx_group as kx},
+    crypto::aws_lc_rs::{cipher_suite as cs, kx_group as kx},
     pki_types::{pem::PemObject, CertificateDer, ServerName},
     ClientConfig, SupportedCipherSuite,
 };
@@ -115,7 +115,7 @@ fn config(
     verifier: Arc<dyn rustls::client::danger::ServerCertVerifier>,
     auth: Arc<NoClientCert>,
 ) -> ClientConfig {
-    let mut provider = rustls::crypto::ring::default_provider();
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
     provider.cipher_suites = c.ciphers.clone();
     provider.kx_groups = if c.p384 {
         vec![kx::SECP384R1]
@@ -219,8 +219,7 @@ async fn negotiations_and_resumption_match_go_policy() {
     );
     std::fs::create_dir_all(work.0.join("cache")).unwrap();
     let fixture: Value = serde_json::from_slice(
-        &std::fs::read(root.join("server/tests/conformance/tlsfront/tls13-resumed.json"))
-            .unwrap(),
+        &std::fs::read(root.join("server/tests/conformance/tlsfront/tls13-resumed.json")).unwrap(),
     )
     .unwrap();
     std::fs::write(
@@ -239,7 +238,7 @@ async fn negotiations_and_resumption_match_go_policy() {
         .unwrap();
     let verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(
         Arc::new(roots),
-        Arc::new(rustls::crypto::ring::default_provider()),
+        Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
     )
     .build()
     .unwrap();
@@ -312,4 +311,139 @@ async fn negotiations_and_resumption_match_go_policy() {
 
     let _ = stop.send(());
     task.await.unwrap();
+}
+
+#[test]
+fn pqc_enabled_from_parses_kill_switch_values() {
+    let get = |val: Option<&str>| -> bool {
+        setjoin_tls::pqc_enabled_from(&|k| {
+            if k == "TLS_PQC" {
+                val.map(str::to_owned)
+            } else {
+                None
+            }
+        })
+    };
+    assert!(get(None), "unset TLS_PQC must default to enabled");
+    assert!(get(Some("")), "empty TLS_PQC must default to enabled");
+    assert!(
+        get(Some("   ")),
+        "whitespace TLS_PQC must default to enabled"
+    );
+    assert!(get(Some("1")));
+    assert!(get(Some("true")));
+    assert!(get(Some("TRUE")));
+    assert!(get(Some(" True ")));
+    assert!(!get(Some("0")));
+    assert!(!get(Some(" 0 ")));
+    assert!(!get(Some("false")));
+    assert!(!get(Some("FALSE")));
+    assert!(!get(Some("False")));
+    assert!(!get(Some(" false ")));
+    assert!(
+        get(Some("bogus")),
+        "unrecognized non-empty TLS_PQC must fail-open to enabled with stderr warning"
+    );
+}
+
+#[test]
+fn centralized_providers_enforce_kx_groups_and_cipher_suites() {
+    use rustls::{CipherSuite as S, NamedGroup as G};
+
+    let kx_names = |p: &rustls::crypto::CryptoProvider| -> Vec<G> {
+        p.kx_groups.iter().map(|g| g.name()).collect()
+    };
+    let suite_ids = |p: &rustls::crypto::CryptoProvider| -> Vec<S> {
+        p.cipher_suites.iter().map(|s| s.suite()).collect()
+    };
+
+    let pqc_groups = vec![G::X25519MLKEM768, G::X25519, G::secp256r1];
+    let classical_groups = vec![G::X25519, G::secp256r1];
+    let tls12_aes_suites = [
+        S::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+        S::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+        S::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+        S::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+    ];
+
+    let srv_aes_pqc = setjoin_tls::server_provider_with_pqc(false, true);
+    assert_eq!(kx_names(&srv_aes_pqc), pqc_groups);
+    assert_eq!(
+        suite_ids(&srv_aes_pqc),
+        vec![
+            S::TLS13_AES_128_GCM_SHA256,
+            S::TLS13_AES_256_GCM_SHA384,
+            S::TLS13_CHACHA20_POLY1305_SHA256,
+            tls12_aes_suites[0],
+            tls12_aes_suites[1],
+            tls12_aes_suites[2],
+            tls12_aes_suites[3],
+        ]
+    );
+
+    let srv_chacha_no_pqc = setjoin_tls::server_provider_with_pqc(true, false);
+    assert_eq!(kx_names(&srv_chacha_no_pqc), classical_groups);
+    assert_eq!(
+        suite_ids(&srv_chacha_no_pqc),
+        vec![
+            S::TLS13_CHACHA20_POLY1305_SHA256,
+            S::TLS13_AES_128_GCM_SHA256,
+            S::TLS13_AES_256_GCM_SHA384,
+            tls12_aes_suites[0],
+            tls12_aes_suites[1],
+            tls12_aes_suites[2],
+            tls12_aes_suites[3],
+        ]
+    );
+
+    let srv_default = setjoin_tls::server_provider(false);
+    assert_eq!(suite_ids(&srv_default), suite_ids(&srv_aes_pqc));
+    let std_pqc = setjoin_tls::standard_server_provider_with_pqc(true);
+    assert_eq!(kx_names(&std_pqc), pqc_groups);
+    assert_eq!(std_pqc.cipher_suites.len(), 7);
+    let std_default = setjoin_tls::standard_server_provider();
+    assert_eq!(std_default.cipher_suites.len(), 7);
+
+    let fed_pqc = setjoin_tls::federation_provider_with_pqc(true);
+    assert_eq!(kx_names(&fed_pqc), pqc_groups);
+    assert_eq!(fed_pqc.cipher_suites.len(), 3);
+    assert!(fed_pqc
+        .cipher_suites
+        .iter()
+        .all(|s| s.version().version == rustls::ProtocolVersion::TLSv1_3));
+    let fed_classical = setjoin_tls::federation_provider_with_pqc(false);
+    assert_eq!(kx_names(&fed_classical), classical_groups);
+    assert_eq!(fed_classical.cipher_suites.len(), 3);
+    let fed_default = setjoin_tls::federation_provider();
+    assert_eq!(fed_default.cipher_suites.len(), 3);
+
+    assert_eq!(kx_names(&setjoin_tls::hybrid_client_provider()), pqc_groups);
+    assert_eq!(
+        kx_names(&setjoin_tls::classical_client_provider()),
+        classical_groups
+    );
+    assert_eq!(
+        kx_names(&setjoin_tls::client_provider_with_pqc(true)),
+        pqc_groups
+    );
+    assert_eq!(
+        kx_names(&setjoin_tls::client_provider_with_pqc(false)),
+        classical_groups
+    );
+    assert_eq!(
+        kx_names(&setjoin_tls::client_provider()),
+        if setjoin_tls::pqc_enabled() {
+            pqc_groups
+        } else {
+            classical_groups
+        }
+    );
+
+    let sigs = setjoin_tls::signature_verification_algorithms();
+    assert!(!sigs.all.is_empty());
+    assert!(!sigs.supported_schemes().is_empty());
+
+    setjoin_tls::install_default_provider();
+    setjoin_tls::install_default_provider();
+    assert!(rustls::crypto::CryptoProvider::get_default().is_some());
 }
