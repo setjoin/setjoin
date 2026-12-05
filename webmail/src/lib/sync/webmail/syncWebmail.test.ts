@@ -403,23 +403,23 @@ describe('Webmail SyncCoordinator integration (#555)', () => {
 		const store = new ChatStore();
 		const coord = new SyncCoordinator();
 		const first = Promise.withResolvers<ChatReplay>();
-		const live = vi.spyOn(await import('$lib/chat/api'), 'sinceMessages').mockResolvedValue({
-			cursor: 3, messages: [makeChatMsg(1, 3, 'live reaction projection')],
-		});
+		const since = vi.fn<typeof import('$lib/chat/api').sinceMessages>()
+			.mockReturnValueOnce(first.promise)
+			.mockResolvedValue({ cursor: 9, messages: [makeChatMsg(1, 3, 'live reaction projection')] });
+		store.applyIncrementalReplay(50, {cursor: 9, messages: [makeChatMsg(1, 3, 'original')]});
 		try {
-			const since = vi.fn(() => first.promise);
-			coord.register(createChatChannelSyncAdapter({ store, channelId: 50, sinceMessages: since, refreshConversations: false }));
+			store.replayScopes.register(coord, 50, { sinceMessages: since, refreshConversations: false });
 			coord.handleReconnect();
 			await vi.waitFor(() => expect(since).toHaveBeenCalledOnce());
-			const reaction = store.applyEvent({ event: 'reaction_added', channelId: 50, messageId: 1, seq: 3 });
-			expect(live).not.toHaveBeenCalled();
-			first.resolve({ cursor: 3, messages: [makeChatMsg(1, 3, 'before reaction')] });
-			await Promise.all([coord.flush(), reaction]);
-			expect(live).toHaveBeenCalledOnce();
+			const reactions = Array.from({ length: 20 }, () =>
+				store.applyEvent({ event: 'reaction_added', channelId: 50, messageId: 1, seq: 3 }));
+			expect(since).toHaveBeenCalledOnce();
+			first.resolve({ cursor: 9, messages: [] });
+			await Promise.all([coord.flush(), ...reactions]);
+			expect(since.mock.calls.map(([, seq]) => seq)).toEqual([9, 2]);
 			expect(store.messagesByChannel[50].map(row => row.body)).toEqual(['live reaction projection']);
 		} finally {
 			coord.dispose();
-			live.mockRestore();
 		}
 	});
 

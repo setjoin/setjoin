@@ -13,6 +13,7 @@ import { jmapSession } from '$lib/stores/session';
 
 const listMembers = vi.fn();
 const listMessages = vi.fn();
+const sinceMessages = vi.fn();
 const listScheduled = vi.fn();
 const sendMessage = vi.fn();
 const threadMessages = vi.fn();
@@ -25,6 +26,7 @@ vi.mock('$lib/chat/api', async () => {
 		...actual,
 		listMembers: (...a: unknown[]) => listMembers(...a),
 		listMessages: (...a: unknown[]) => listMessages(...a),
+		sinceMessages: (...a: unknown[]) => sinceMessages(...a),
 		listScheduled: (...a: unknown[]) => listScheduled(...a),
 		sendMessage: (...a: unknown[]) => sendMessage(...a),
 		threadMessages: (...a: unknown[]) => threadMessages(...a),
@@ -119,6 +121,17 @@ describe('MeetChatPanel', () => {
 		expect(capturedGuestChatOpen).toBeTypeOf('function');
 		applyEvent.mockRestore();
 	});
+	it('replays an older guest Meet chat pin with the page budget and cancellation signal', async () => {
+		user.set({ email: 'guest@partner.example', isAdmin: false, hasMailbox: false, accountType: 'guest' });
+		listMessages.mockResolvedValue([fixtureMessage({ messageId: 9, seq: 9 })]);
+		sinceMessages.mockResolvedValue({ messages: [], cursor: 9 });
+		render(MeetChatPanel, { channelId: 501 });
+		await vi.waitFor(() => expect(chatStore.getReplayCursor(501)).toBe(9));
+		capturedGuestChatHandler!({ event: 'message_pinned', channelId: 501, messageId: 4, seq: 4 });
+		await vi.waitFor(() => expect(sinceMessages).toHaveBeenCalledWith(501, 3, expect.any(AbortSignal),
+			expect.objectContaining({ maxRecords: 64, maxBytes: 2 * 1024 * 1024 })));
+	});
+
 	it('mounts the chat Composer bound to the meeting channel id', async () => {
 		render(MeetChatPanel, { channelId: 501 });
 		await vi.waitFor(() => expect(listMembers).toHaveBeenCalledWith(501));

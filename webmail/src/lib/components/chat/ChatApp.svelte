@@ -16,7 +16,6 @@
 	import { subscribeEvent } from '$lib/jmap/websocket';
 	import { subscribeGuestChatEvents } from '$lib/chat/guestEventSource';
 	import { getWebmailSyncCoordinator } from '$lib/sync/webmail/runtime.svelte';
-	import { createChatChannelSyncAdapter } from '$lib/sync/webmail/adapters/chatOnline';
 	import { Button, Dialog, Input, Select, EmptyState, Spinner, IconButton, Badge, Tooltip, showToast, type LocalPresence } from '$lib/components/ui';
 	import Icon from '$lib/components/Icon.svelte';
 	import { t } from '$lib/i18n';
@@ -120,7 +119,7 @@
 		if (cid === null) return;
 		const guest = $user?.accountType === 'guest' || $isGuestSession;
 		const coord = getWebmailSyncCoordinator(guest ? 'guest' : 'member');
-		return coord.register(createChatChannelSyncAdapter({ store: chatStore, channelId: cid }));
+		return chatStore.replayScopes.register(coord, cid);
 	});
 
 	$effect(() => {

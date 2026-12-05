@@ -227,6 +227,30 @@ describe('ChatApp', () => {
 		expect(sinceMessages).toHaveBeenNthCalledWith(2, 7, 2, expect.any(AbortSignal), budget);
 	});
 
+	it.each(['guest', 'member'] as const)('routes %s live reactions through the bounded channel replay and cancels on unmount', async (accountType) => {
+		user.set({ email: 'me@example.com', isAdmin: false, hasMailbox: accountType === 'member', accountType });
+		listConversations.mockResolvedValue({ conversations: [], attachmentsEnabled: true });
+		const response = Promise.withResolvers<{ messages: []; cursor: number }>();
+		sinceMessages.mockReturnValue(response.promise);
+		chatStore.activeChannelId = 7;
+		chatStore.applyIncrementalReplay(7, { messages: [], cursor: 15 });
+		const view = render(ChatApp);
+		await waitFor(() => expect(accountType === 'guest' ? capturedGuestHandler : capturedHandler).not.toBeNull());
+		const evt = { event: 'reaction_added', channelId: 7, messageId: 3, seq: 3 };
+		const emit = () => accountType === 'guest' ? capturedGuestHandler!(evt) : capturedHandler!({ event: evt });
+		emit();
+		await waitFor(() => expect(sinceMessages).toHaveBeenCalledWith(7, 2, expect.any(AbortSignal),
+			expect.objectContaining({ maxRecords: 64, maxBytes: 2 * 1024 * 1024 })));
+		for (let i = 0; i < 12; i++) emit();
+		expect(sinceMessages).toHaveBeenCalledOnce();
+		const signal = sinceMessages.mock.calls[0][2] as AbortSignal;
+		view.unmount();
+		expect(signal.aborted).toBe(true);
+		response.resolve({ messages: [], cursor: 16 });
+		await Promise.resolve();
+		expect(chatStore.getReplayCursor(7)).toBe(15);
+	});
+
 	it('keeps member Chat push on the existing WebSocket subscribeEvent hub', async () => {
 		user.set({ email: 'member@example.com', isAdmin: false, hasMailbox: true, accountType: 'member' });
 		listConversations.mockResolvedValue({ conversations: [], attachmentsEnabled: true });
