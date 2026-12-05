@@ -346,5 +346,7 @@ $$;
 SELECT public.apply_worker_ownership('trg_agent_access_toggle_off_cancel()'::regprocedure);
 REVOKE ALL ON FUNCTION public.trg_agent_access_toggle_off_cancel() FROM PUBLIC;
 
+DROP FUNCTION IF EXISTS public.mail_recovery_feature_enabled();
+
 INSERT INTO public.schema_migrations (version, applied_at) VALUES (311, now())
   ON CONFLICT (version) DO NOTHING;

@@ -770,15 +770,14 @@ WebAuthn's verification-only RSA advisory scope (#335): [reviewed call surface](
 
 ### Gated domain rails
 
-Client-assisted recovery is an independent OFF-gated U5–U8 rail. V180 and
+Client-assisted recovery requires a configured continuity signer for receipts and explicit opt-in for native retention. V180 and
 `internal/continuity` issue/present installation-, account-, timeline-, state-,
 boot-, and digest-bound witnesses and receipts using a dedicated signing key.
 V181 and `internal/mailrecovery` translate bounded incident/upload/quarantine
 requests to reducers; Go never decides ingest authority. ClamAV is mandatory
 and fails closed. Exact raw MIME/blob hashes, current user/delegate scope,
 fresh admin authority, user consent, fork consent, state/audit/notify, and blob
-refcounts are reducer/trigger-owned. The cleanup worker drains expired chunks
-even while intake is OFF. See `docs/guides/CLIENT_ASSISTED_MAIL_RECOVERY.md`.
+lifecycle are reducer/trigger-owned. The cleanup worker drains expired chunks after an incident closes. See `docs/guides/CLIENT_ASSISTED_MAIL_RECOVERY.md`.
 
 Drive node ACL and access governance is the V184–V193 gated rail. PL/pgSQL owns
 closure, exact capabilities, grants/breaks, directory-group generations, epoch

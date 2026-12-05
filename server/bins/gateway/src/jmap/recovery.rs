@@ -638,6 +638,24 @@ impl<K: KeySource> JmapCommands<K> {
             return missing();
         };
         let unavailable = || problem(503, "serverUnavailable", "raw MIME unavailable", ctx, id);
+        let mut r = reply::response(String::new(), ctx.identity.proto, id.into());
+        let h = r.headers_mut();
+        h.insert(
+            "content-type",
+            hyper::header::HeaderValue::from_static("message/rfc822"),
+        );
+        if let Ok(v) = format!("attachment; filename=\"recovery-{message}.eml\"").parse() {
+            h.insert("content-disposition", v);
+        }
+        h.insert(
+            "content-security-policy",
+            hyper::header::HeaderValue::from_static("default-src 'none'; sandbox"),
+        );
+        if req.headers().contains_key("range") {
+            return recovery_range(req, r, reference, services.store.as_deref())
+                .await
+                .unwrap_or_else(|()| unavailable());
+        }
         let bytes = if reference.contains('\n') {
             reference.as_bytes().to_vec()
         } else {
@@ -652,28 +670,126 @@ impl<K: KeySource> JmapCommands<K> {
         if bytes.is_empty() || bytes.len() > 50 << 20 {
             return unavailable();
         }
-        let mut r = reply::response(String::new(), ctx.identity.proto, id.into());
-        let len = bytes.len();
+        r.headers_mut().insert("content-length", bytes.len().into());
         *r.body_mut() = Full::new(bytes::Bytes::from(bytes))
             .map_err(|n| match n {})
             .boxed();
-        let h = r.headers_mut();
-        h.insert(
-            "content-type",
-            hyper::header::HeaderValue::from_static("message/rfc822"),
-        );
-        if let Ok(v) = len.to_string().parse() {
-            h.insert("content-length", v);
-        }
-        if let Ok(v) = format!("attachment; filename=\"recovery-{message}.eml\"").parse() {
-            h.insert("content-disposition", v);
-        }
-        h.insert(
-            "content-security-policy",
-            hyper::header::HeaderValue::from_static("default-src 'none'; sandbox"),
-        );
         r
     }
+}
+
+/// Serve a resumable recovery chunk after the caller's live eligibility check.
+async fn recovery_range(
+    req: &Request<Body>,
+    mut response: Response<Body>,
+    reference: &str,
+    store: Option<&crate::recovery_worker::S3Store>,
+) -> Result<Response<Body>, ()> {
+    use hyper::header::{
+        HeaderValue, ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE, ETAG, IF_MATCH,
+    };
+    use hyper::StatusCode;
+    let inline = reference.contains(['\r', '\n']);
+    let mut bucket = None;
+    let (size, etag) = if inline {
+        (
+            reference.len() as u64,
+            format!("\"{:x}\"", Sha256::digest(reference.as_bytes())),
+        )
+    } else {
+        let client = store.ok_or(())?.bucket().await.map_err(|_| ())?;
+        let (head, status) = client.head_object(reference).await.map_err(|_| ())?;
+        if status != 200 {
+            return Err(());
+        }
+        let size = u64::try_from(head.content_length.ok_or(())?).map_err(|_| ())?;
+        let etag = head
+            .e_tag
+            .filter(|s| s.starts_with('"') && s.ends_with('"') && s.len() > 2)
+            .ok_or(())?;
+        bucket = Some(client);
+        (size, etag)
+    };
+    if size == 0 || size > MAX_RECOVERY_BYTES {
+        return Err(());
+    }
+    let validator = HeaderValue::from_str(&etag).map_err(|_| ())?;
+    response.headers_mut().insert(ETAG, validator.clone());
+    response
+        .headers_mut()
+        .insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    let Some(range) = crate::blob_content::preconditions(req, &mut response) else {
+        return Ok(response);
+    };
+    let ranges = crate::blob_content::parse_ranges(&range, size);
+    let Some(&(start, length)) = ranges.as_ref().ok().and_then(|r| match r.as_slice() {
+        [one] if !range.contains(',') && one.1 > 0 && one.1 <= 2 << 20 => Some(one),
+        _ => None,
+    }) else {
+        *response.status_mut() = StatusCode::RANGE_NOT_SATISFIABLE;
+        response.headers_mut().insert(
+            CONTENT_RANGE,
+            HeaderValue::from_str(&format!("bytes */{size}")).map_err(|_| ())?,
+        );
+        return Ok(response);
+    };
+    let end = start + length - 1;
+    let selected = format!("bytes {start}-{end}/{size}");
+    let bytes = if let Some(mut client) = bucket {
+        // Bind the actual S3 read to the representation selected by HEAD.
+        client.extra_headers.insert(IF_MATCH, validator);
+        use s3::{
+            command::Command,
+            request::{tokio_backend::ReqwestRequest, Request as _},
+        };
+        let request = ReqwestRequest::new(
+            &client,
+            reference,
+            Command::GetObjectRange {
+                start,
+                end: Some(end),
+            },
+        )
+        .await
+        .map_err(|_| ())?;
+        let mut part = request.response().await.map_err(|_| ())?;
+        if part.status() == StatusCode::PRECONDITION_FAILED {
+            *response.status_mut() = StatusCode::PRECONDITION_FAILED;
+            return Ok(response);
+        }
+        if part.status() != StatusCode::PARTIAL_CONTENT
+            || part
+                .headers()
+                .get(CONTENT_RANGE)
+                .and_then(|header| header.to_str().ok())
+                != Some(&selected)
+        {
+            return Err(());
+        }
+        let mut bytes = bytes::BytesMut::with_capacity(length as usize);
+        while let Some(chunk) = part.chunk().await.map_err(|_| ())? {
+            if chunk.len() > length as usize - bytes.len() {
+                return Err(());
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        if bytes.len() as u64 != length {
+            return Err(());
+        }
+        bytes.freeze()
+    } else {
+        bytes::Bytes::copy_from_slice(
+            &reference.as_bytes()[start as usize..(start + length) as usize],
+        )
+    };
+    *response.status_mut() = StatusCode::PARTIAL_CONTENT;
+    response.headers_mut().insert(
+        CONTENT_RANGE,
+        HeaderValue::from_str(&selected).map_err(|_| ())?,
+    );
+    response.headers_mut().insert(CONTENT_LENGTH, length.into());
+    *response.body_mut() = Full::new(bytes).map_err(|n| match n {}).boxed();
+    Ok(response)
 }
 
 /// Go disables this surface when loading fails; it does not generate a key.
@@ -723,6 +839,113 @@ pub(super) fn continuity_from_env() -> Option<(String, super::family::Continuity
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn recovery_range_preserves_bytes_and_rejects_stale_or_invalid_continuations() {
+        let mime = "From: x\r\n\r\nhello";
+        let get = |range: &'static str, etag: Option<String>| async move {
+            let empty = || {
+                Full::new(bytes::Bytes::new())
+                    .map_err(|n| match n {})
+                    .boxed()
+            };
+            let mut request = Request::get("/").header("range", range);
+            if let Some(etag) = etag {
+                request = request.header("if-match", etag);
+            }
+            recovery_range(
+                &request.body(empty()).unwrap(),
+                Response::new(empty()),
+                mime,
+                None,
+            )
+            .await
+            .unwrap()
+        };
+        let first = get("bytes=0-3", None).await;
+        assert_eq!(first.status(), 206);
+        assert_eq!(first.headers()["content-range"], "bytes 0-3/16");
+        let validator = first.headers()["etag"].to_str().unwrap().to_owned();
+        assert_eq!(first.collect().await.unwrap().to_bytes().as_ref(), b"From");
+        let next = get("bytes=4-7", Some(validator)).await;
+        assert_eq!(next.status(), 206);
+        assert_eq!(
+            next.collect().await.unwrap().to_bytes().as_ref(),
+            &mime.as_bytes()[4..8]
+        );
+        assert_eq!(
+            get("bytes=4-7", Some("\"stale\"".into())).await.status(),
+            412
+        );
+        assert_eq!(get("bytes=17-18", None).await.status(), 416);
+        assert_eq!(get("bytes=0-3,17-18", None).await.status(), 416);
+    }
+
+    #[tokio::test]
+    async fn recovery_range_reads_only_selected_s3_bytes_with_its_opaque_validator() {
+        use hyper::{service::service_fn, Method};
+        use hyper_util::rt::TokioIo;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            for method in [Method::HEAD, Method::GET] {
+                let (socket, _) = listener.accept().await.unwrap();
+                let service = service_fn(move |request: Request<hyper::body::Incoming>| {
+                    assert_eq!(request.method(), method);
+                    assert_eq!(request.uri().path(), "/mailblobs/recovery-object");
+                    let response = Response::builder()
+                        .header("connection", "close")
+                        .header("etag", r#""stored-v3""#);
+                    let response = if method == Method::HEAD {
+                        response
+                            .header("content-length", "16")
+                            .body(Full::new(bytes::Bytes::new()))
+                    } else {
+                        assert_eq!(request.headers()["range"], "bytes=4-7");
+                        assert_eq!(request.headers()["if-match"], r#""stored-v3""#);
+                        response
+                            .status(206)
+                            .header("content-range", "bytes 4-7/16")
+                            .body(Full::new(bytes::Bytes::from_static(b": x\r")))
+                    };
+                    std::future::ready(Ok::<_, std::convert::Infallible>(response.unwrap()))
+                });
+                hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(socket), service)
+                    .await
+                    .unwrap();
+            }
+        });
+        let store = crate::recovery_worker::S3Store::new(&origin, "mailblobs", "test", "test")
+            .unwrap()
+            .with_region("us-east-1".into());
+        let empty = || {
+            Full::new(bytes::Bytes::new())
+                .map_err(|n| match n {})
+                .boxed()
+        };
+        let request = Request::get("/")
+            .header("range", "bytes=4-7")
+            .body(empty())
+            .unwrap();
+        let response = recovery_range(
+            &request,
+            Response::new(empty()),
+            "recovery-object",
+            Some(&store),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), 206);
+        assert_eq!(response.headers()["etag"], r#""stored-v3""#);
+        assert_eq!(
+            response.collect().await.unwrap().to_bytes().as_ref(),
+            b": x\r"
+        );
+        server.await.unwrap();
+    }
 
     #[test]
     fn strict_decode_rejects_unknown_fields_and_trailing_tokens() {

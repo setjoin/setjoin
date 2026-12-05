@@ -2,6 +2,17 @@ import { expect, test } from './fixtures/test';
 import type { AdminSwitch } from '../src/lib/admin/switches';
 
 test.describe('Admin switch governance @admin', () => {
+	test('rejects an unknown key without adding a switch to the portal', async ({ page }) => {
+		const key = 'feature.unknown_w1_switch';
+		const response = await page.request.put('/api/admin/switches/' + key, {
+			headers: { 'X-Audit-Reason': 'Verify registered switch requirement' },
+			data: { enabled: true }
+		});
+		expect(response.status()).toBe(404);
+		await page.goto('/admin/features');
+		await expect(page.getByRole('switch', { name: /feature\.drive\)$/ })).toBeVisible();
+		await expect(page.getByRole('switch', { name: new RegExp(key) })).toHaveCount(0);
+	});
 	test('changing Drive updates the current Webmail rail and Drive API admission', async ({ page }) => {
 		const list = await page.request.get('/api/admin/switches');
 		await expect(list).toBeOK();
@@ -42,5 +53,18 @@ test.describe('Admin switch governance @admin', () => {
 				expect(restored.status()).toBe(204);
 			}
 		}
+	});
+});
+
+test.describe('Admin switch permissions @user', () => {
+	test('an ordinary user cannot change Drive or open its admin controls', async ({ page }) => {
+		const result = await page.request.put('/api/admin/switches/feature.drive', {
+			headers: { 'X-Audit-Reason': 'Verify ordinary user restriction' },
+			data: { enabled: false }
+		});
+		expect(result.status()).toBe(403);
+		await page.goto('/admin/features');
+		await expect(page).toHaveURL(/\/apps(?:[/?#]|$)/);
+		await expect(page.getByRole('switch', { name: /feature\.drive\)$/ })).toHaveCount(0);
 	});
 });

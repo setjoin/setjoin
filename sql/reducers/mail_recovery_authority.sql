@@ -41,11 +41,3 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,public AS $$
     )
 $$;
 SELECT apply_worker_ownership('mail_recovery_user_can_upload(bigint,bigint)'::regprocedure);
-
--- audit: READ_ONLY
-CREATE OR REPLACE FUNCTION mail_recovery_feature_enabled()
-RETURNS boolean
-LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,public AS $$
-    SELECT TRUE
-$$;
-SELECT apply_worker_ownership('mail_recovery_feature_enabled()'::regprocedure);

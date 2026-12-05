@@ -7205,7 +7205,13 @@ paths:
                 - generated
     /jmap/recovery-raw/{accountId}/{messageId}:
         get:
+            parameters:
+              - {"name": "Range", "in": "header", "schema": {"type": "string"}, "description": "One byte range, at most 2 MiB."}
+              - {"name": "If-Match", "in": "header", "schema": {"type": "string"}, "description": "Strong ETag from the previous partial response."}
             responses:
+                "206": {"description": "Exact recovery chunk. Persist its strong ETag before requesting the next range.", "headers": {"ETag": {"schema": {"type": "string"}}, "Content-Range": {"schema": {"type": "string"}}}, "content": {"message/rfc822": {"schema": {"type": "string", "format": "binary"}}}}
+                "412": {"description": "The selected representation changed."}
+                "416": {"description": "The byte range is invalid, unsatisfiable or exceeds 2 MiB."}
                 "200":
                     content:
                         message/rfc822:

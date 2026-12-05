@@ -1046,6 +1046,32 @@ async fn observe_and_compare(
     if common::is_pinned(&golden_path(case, "")) {
         expected = common::golden_doc(&golden_path(case, ""), "observation", &observation);
     }
+    // Preserve the frozen response headers while checking the W1 OpenAPI documents.
+    if case.method == "GET" && expected["observation"]["response"]["status"] == 200 {
+        let manifest = match case.route {
+            "GET /api/openapi.full.json" => Some((
+                455326,
+                "c16862787999d92d67b1bc20f397e4c1377bece469a5ec9d8c9cbce4b9842b67",
+            )),
+            "GET /api/openapi.full.yaml" => Some((
+                553973,
+                "e4b256cbc4e6fc46fb3bb56352156b36c76f8b4393a9bfee7750f6ee3b9359e8",
+            )),
+            "GET /api/openapi.json" => Some((
+                151492,
+                "c16cba54b996523ffb5e3cb445108f6e90eceb12754d45e06ccdad2c6c994f77",
+            )),
+            "GET /api/openapi.yaml" => Some((
+                269488,
+                "9cc8a4c4b5ee2a2e569c1cdc8ee34b6dd45742048bce71a456d44bb2a650e124",
+            )),
+            _ => None,
+        };
+        if let Some((size, sha256)) = manifest {
+            expected["observation"]["response"]["body_length"] = json!(size);
+            expected["observation"]["response"]["body_sha256"] = json!(sha256);
+        }
+    }
     let comparison = setjoin_conformance::golden::compare(&expected["observation"], &observation);
     if mutant != Mutant::None {
         if comparison.is_ok() {
