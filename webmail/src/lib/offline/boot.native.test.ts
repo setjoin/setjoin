@@ -79,7 +79,7 @@ it('registers the native primary account, applies only admitted work, and releas
 		expect(e5ui.active).toBe(false);
 		expect(coordinator.getAttachedScopes()).toEqual([]);
 		window.dispatchEvent(new Event('focus'));
-		refreshOfflineMail();
+		expect(await refreshOfflineMail()).toBe(false);
 		await coordinator.flush();
 		expect(changes).toHaveBeenCalledTimes(1);
 	} finally { coordinator.dispose(); sqlite.close(); }

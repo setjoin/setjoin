@@ -190,7 +190,7 @@ it('publishes verified byte references and receipt atomically, including repeate
     for (const step of MAIL_MIGRATION_MANIFEST.steps) for (const sql of step.statements) sqlite.exec(sql);
     sqlite.exec('CREATE TABLE oc_recovery_blobs(sha256 TEXT PRIMARY KEY, size INTEGER NOT NULL, ref_count INTEGER NOT NULL DEFAULT 0)');
     const bridge = {
-      transactionBatch: async (_app: string, statements: import('$lib/native/types').NativeBatchStatement[]) => {
+      transactionBatch: async (_app: string, statements: readonly import('$lib/native/types').NativeBatchStatement[]) => {
         sqlite.exec('BEGIN IMMEDIATE');
         try {
           for (const statement of statements) sqlite.prepare(statement.sql).run(...(statement.params ?? []) as import('node:sqlite').SQLInputValue[]);
@@ -198,7 +198,7 @@ it('publishes verified byte references and receipt atomically, including repeate
         } catch (error) { sqlite.exec('ROLLBACK'); throw error; }
         return statements.length;
       },
-    } as OfflineDbBridge;
+    } satisfies Pick<OfflineDbBridge, "transactionBatch">;
     const bytes = new Uint8Array([10, 20]);
     const artifact = input(bytes, bytes);
     const sources = artifact.sources.map(({ itemId, role, size, sha256 }) => ({itemId, role, size, sha256}));
