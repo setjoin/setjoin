@@ -209,6 +209,7 @@ function isCannotCalculateChanges(error: unknown): boolean {
 }
 
 export interface DeltaStepFactoryOptions {
+	retentionCutoff?: () => number;
 	/**
 	 * Monotonic clock for intra-page budget checks (defaults to monotonic
 	 * performance time — never `Date.now()`, whose wall-clock origin does not
@@ -323,6 +324,7 @@ export function createSyncDeltaStep(
 				};
 			}
 			newState = changes.newState;
+			if (!newState) throw new Error('missing Email/changes state');
 			hasMoreChanges = changes.hasMoreChanges;
 			fetchIds = [...changes.created, ...changes.updated];
 			destroyedIds = changes.destroyed;
@@ -355,6 +357,16 @@ export function createSyncDeltaStep(
 				// is never applied and the walk stops at this frontier.
 				if (bytesApplied + recordBytes > budget.maxBytes) {
 					break;
+				}
+				if (options.retentionCutoff && !(Date.parse(email.receivedAt ?? '') >= options.retentionCutoff())) {
+					try { await store.deleteMessage(email.id); } catch (error) {
+						if (error instanceof MailPageCapacityError && error.canYield) break;
+						throw error;
+					}
+					bytesApplied += recordBytes;
+					done++;
+					appliedIndex++;
+					continue;
 				}
 				if (pending.has(email.id)) {
 					bytesApplied += recordBytes;
@@ -462,6 +474,8 @@ export function createSyncDeltaStep(
 }
 
 export interface WindowStepFactoryOptions extends DeltaStepFactoryOptions {
+	/** Window rows and later Email/changes pages share the same journal watermark. */
+	anchorVersion?: number;
 	/** Window cutoff epoch ms (from `window.ts cutoffMillis`) fixed at factory time. */
 	windowCutoffMs: number | null;
 	/**
@@ -565,7 +579,7 @@ export function createSyncWindowStep(
 				break;
 			}
 			let applied;
-			try { applied = await applyRecord(store, email, pending); } catch (error) {
+			try { applied = await applyRecord(store, email, pending, options.anchorVersion); } catch (error) {
 				if (error instanceof MailPageCapacityError && error.canYield) break;
 				throw error;
 			}
@@ -590,7 +604,7 @@ export function createSyncWindowStep(
 						position: (cursor?.position ?? 0) + appliedIndex,
 					}),
 				},
-				progress: { done, chargedUnits, appliedBytes: bytesApplied },
+				progress: { done, visited: appliedIndex, chargedUnits, appliedBytes: bytesApplied },
 				outcome: 'partial',
 			};
 		}
@@ -604,7 +618,7 @@ export function createSyncWindowStep(
 		};
 		return {
 			checkpoint: committed,
-			progress: { done, chargedUnits, appliedBytes: bytesApplied },
+			progress: { done, visited: appliedIndex, chargedUnits, appliedBytes: bytesApplied },
 			outcome: ids.length < limit ? 'complete' : 'partial',
 		};
 	};

@@ -10,7 +10,7 @@ interface PrefetchOptions {
 	accountId: string;
 	vault: RecoveryBlobBridge;
 	mayPrefetch(): Promise<boolean>;
-	nextMessage(offset: number): Promise<string | null>;
+	nextMessage(offset: number, assertActive: () => void): Promise<string | null>;
 	attachments(id: string, signal: AbortSignal): Promise<Attachment[]>;
 	fetchRange(sha: string, size: number, start: number, length: number, signal: AbortSignal): Promise<Uint8Array>;
 }
@@ -32,7 +32,7 @@ export function createAttachmentPrefetchAdapter(options: PrefetchOptions): SyncS
 		async runDeltaStep(ctx) {
 			if (!await admitted(ctx)) return { kind: 'deferred' };
 			if (!pending.length) {
-				const id = await options.nextMessage(position);
+				const id = await options.nextMessage(position, ctx.fence.assertCommitAllowed);
 				ctx.fence.assertCommitAllowed();
 				if (!id) { position = 0; return { kind: 'complete' }; }
 				const parts = await options.attachments(id, ctx.signal);
@@ -43,7 +43,10 @@ export function createAttachmentPrefetchAdapter(options: PrefetchOptions): SyncS
 				if (!pending.length) return { kind: 'partial', recordsProcessed: 1 };
 			}
 			const { blobId, size } = pending[0];
-			const stored = await options.vault.readOpen(blobId).catch(() => null);
+			const stored = await options.vault.readOpen(blobId).catch(error => {
+				if (error instanceof Error && error.message.includes('blob not found')) return null;
+				throw error;
+			});
 			if (stored) {
 				await options.vault.readClose(stored.handle);
 				ctx.fence.assertCommitAllowed();

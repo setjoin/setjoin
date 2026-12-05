@@ -29,7 +29,7 @@ export function createDriveOnlineSyncAdapter(options: DriveOnlineSyncAdapterOpti
 	return {
 		consumerId: options.consumerId ?? `drive-online:${spaceId}`,
 		scope: { kind: 'space', id: String(spaceId) },
-		lane: 'foreground',
+		lane: 'background',
 		debounceMs: 0,
 
 		async runDeltaStep(ctx: SyncStepContext): Promise<StepOutcome> {

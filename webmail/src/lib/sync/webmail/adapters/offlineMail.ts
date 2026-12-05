@@ -3,7 +3,7 @@ import { readOwnDeviceId } from '$lib/native/deviceId';
 import type { NativeDbAppKey } from '$lib/native/types';
 import type { OfflineStore } from '$lib/offline/store';
 import type { JobPersistence } from '$lib/offline/jobStore';
-import { createMailPagePersistence } from '$lib/offline/mailPagePersistence';
+import { createMailPagePersistence, MailPageCapacityError } from '$lib/offline/mailPagePersistence';
 import { createSyncDeltaStep, createSyncWindowStep, type DeltaChangesClient, type WindowQueryClient } from '$lib/offline/steps';
 import type { OfflineWipeEvent, StepOutcome, SyncScopeAdapter, SyncStepContext } from '../../core/types.js';
 
@@ -13,8 +13,12 @@ export interface OfflineMailSyncAdapterOptions {
 	jobs: JobPersistence;
 	client: DeltaChangesClient & WindowQueryClient;
 	maxOfflineDays: number;
-	maySync(): boolean | Promise<boolean>;
-	onAttachmentsChanged?(): void;
+	mayMaintain?(): boolean;
+	maySync(userInitiated: boolean): boolean | Promise<boolean>;
+	onMessagesCommitted?(hasAttachments: boolean): void;
+	onSyncing?(): void;
+	onCommitted?(done: number, complete: boolean): void;
+	onFailure?(error: unknown): void;
 }
 
 /** Keep the delta anchor from BEFORE a window scan, including across desktop restarts. */
@@ -28,13 +32,16 @@ interface WindowScan {
 export function createOfflineMailSyncAdapter(options: OfflineMailSyncAdapterOptions): SyncScopeAdapter {
 	const { store, jobs, client, mailboxScopeId, maxOfflineDays } = options;
 	const jobId = 'sync-mail:' + mailboxScopeId;
-	const delta = createSyncDeltaStep(client);
+	const cutoff = () => Date.now() - maxOfflineDays * 86_400_000;
+	const delta = createSyncDeltaStep(client, { retentionCutoff: cutoff });
+	const windowPrefix = 'days:' + maxOfflineDays + ':';
 
 	async function run(ctx: SyncStepContext, resync = false): Promise<StepOutcome> {
 		ctx.fence.assertCommitAllowed();
-		if (!await options.maySync()) return { kind: 'deferred' };
+		const mayRead = await options.maySync(ctx.userInitiated === true);
+		if (!mayRead && !options.mayMaintain?.() && !await store.isOpen()) return { kind: 'deferred' };
 		ctx.fence.assertCommitAllowed();
-		await store.init();
+		await store.init(ctx.fence.assertCommitAllowed);
 		ctx.fence.assertCommitAllowed();
 		const now = Date.now();
 		await jobs.reclaimExpiredLeases(now);
@@ -56,12 +63,35 @@ export function createOfflineMailSyncAdapter(options: OfflineMailSyncAdapterOpti
 			const job = await jobs.readJob(jobId);
 			if (!job) throw new Error('mail page checkpoint unavailable');
 			ctx.fence.assertCommitAllowed();
-			if (!await options.maySync()) return { kind: 'deferred' };
-			ctx.fence.assertCommitAllowed();
 			const page = createMailPagePersistence(store, jobs, job, lease, Date.now);
 			const stepOptions = { store: page.store, signal: ctx.signal, budget: ctx.budget, accountId: mailboxScopeId };
 			let scan: WindowScan | null = null;
-			const cursor = job.checkpoint?.cursor;
+			if (!store.listExpiredMessageIds) throw new Error('mail retention query unavailable');
+			const expired = await store.listExpiredMessageIds(cutoff(), ctx.budget.maxRecords);
+			ctx.fence.assertCommitAllowed();
+			if (expired.length) {
+				let count = 0;
+				let bytes = 0;
+				for (const id of expired) {
+					const cost = new TextEncoder().encode(id).length;
+					if (cost + bytes > ctx.budget.maxBytes) break;
+					try { await page.store.deleteMessage(id); } catch (error) {
+						if (error instanceof MailPageCapacityError && error.canYield) break;
+						throw error;
+					}
+					ctx.fence.assertCommitAllowed();
+					count++;
+					bytes += cost;
+				}
+				const prior = job.checkpoint ?? { version: 1, cursor: null };
+				if ((await page.commit(prior)).kind !== 'committed') throw new Error('retention lease lost');
+				return { kind: 'partial', recordsProcessed: count, bytesProcessed: bytes, cursor: prior.cursor };
+			}
+			if (!mayRead || !await options.maySync(ctx.userInitiated === true)) return { kind: 'deferred' };
+			ctx.fence.assertCommitAllowed();
+			options.onSyncing?.();
+			const persisted = job.checkpoint?.cursor;
+			const cursor = persisted?.startsWith(windowPrefix) ? persisted.slice(windowPrefix.length) : null;
 			if (cursor?.startsWith('scan:')) scan = JSON.parse(cursor.slice(5)) as WindowScan;
 			if (!cursor || (resync && !scan) || (scan && scan.days !== maxOfflineDays)) {
 				const anchor = await client.emailGet({ ids: [], properties: [] }, { signal: ctx.signal });
@@ -70,12 +100,12 @@ export function createOfflineMailSyncAdapter(options: OfflineMailSyncAdapterOpti
 				scan = { anchor: anchor.state, cutoff: Date.now() - maxOfflineDays * 86_400_000, days: maxOfflineDays, cursor: null };
 			}
 			const result = scan
-				? await createSyncWindowStep(client, { windowCutoffMs: scan.cutoff })({
+				? await createSyncWindowStep(client, { windowCutoffMs: scan.cutoff, anchorVersion: /^\d+$/.test(scan.anchor) ? Number(scan.anchor) : undefined })({
 					...stepOptions, checkpoint: { version: 1, cursor: scan.cursor },
 				})
-				: await delta({ ...stepOptions, checkpoint: job.checkpoint });
+				: await delta({ ...stepOptions, checkpoint: { version: 1, cursor } });
 			ctx.fence.assertCommitAllowed();
-			if (!await options.maySync()) return { kind: 'deferred' };
+			if (!await options.maySync(ctx.userInitiated === true)) return { kind: 'deferred' };
 			ctx.fence.assertCommitAllowed();
 			if (result.outcome === 'blocked') return { kind: 'cannotCalculateChanges' };
 			const checkpoint = { ...result.checkpoint };
@@ -83,15 +113,21 @@ export function createOfflineMailSyncAdapter(options: OfflineMailSyncAdapterOpti
 				checkpoint.cursor = result.outcome === 'complete' ? 'delta:state:' + scan.anchor
 					: 'scan:' + JSON.stringify({ ...scan, cursor: result.checkpoint.cursor });
 			}
+			checkpoint.cursor = windowPrefix + checkpoint.cursor;
+			const hasMessages = page.store.stagedOperations.some(op => op.postImage);
 			const hasAttachments = page.store.stagedOperations.some(op => op.postImage?.hasAttachment);
 			if ((await page.commit(checkpoint)).kind !== 'committed') throw new Error('mail page lease lost');
 			ctx.fence.assertCommitAllowed();
-			if (hasAttachments) options.onAttachmentsChanged?.();
+			if (hasMessages) options.onMessagesCommitted?.(hasAttachments);
+			options.onCommitted?.(result.progress.done, !scan && result.outcome === 'complete');
 			return {
 				kind: scan && result.outcome === 'complete' ? 'deltaCatchup' : result.outcome,
-				recordsProcessed: result.progress.done, bytesProcessed: result.progress.appliedBytes,
+				recordsProcessed: result.progress.visited ?? result.progress.done, bytesProcessed: result.progress.appliedBytes,
 				cursor: checkpoint.cursor,
 			};
+		} catch (error) {
+			if (ctx.fence.isCommitAllowed()) options.onFailure?.(error);
+			throw error;
 		} finally {
 			// A revoke wipes the database. A lease release must never reopen that store.
 			if (await store.isOpen()) await jobs.releaseLease(jobId, owner);
@@ -118,8 +154,7 @@ export interface ExecuteOfflineWipeOptions {
 
 /**
  * Security-lane `offline.wipe` execution preserving fail-closed `deviceId`
- * targeting (`wipe.ts:95`) and aborting in-flight `SyncCoordinator` +
- * `offline/coordinator.ts` work BEFORE calling `db.wipe(appKey)`.
+ * targeting and aborting in-flight sync before calling `db.wipe(appKey)`.
  *
  * Returns `true` if the wipe applied to this device, `false` if no-op'd by
  * fail-closed device targeting.

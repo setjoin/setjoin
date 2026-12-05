@@ -127,7 +127,7 @@ export function installWipeHandler(deps: WipeDeps): () => void {
 		}
 
 		// Security lane: acquire wipe admission fences and abort in-flight
-		// SyncCoordinator & E4-I offline coordinator work BEFORE wiping SQLCipher
+		// SyncCoordinator work before wiping SQLCipher
 		// storage, holding fences closed across the entire clear() call so late
 		// writes or newly-admitted wakeups can never race db.wipe.
 		const releases: PreWipeRelease[] = [];

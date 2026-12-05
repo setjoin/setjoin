@@ -100,7 +100,7 @@ export function isPreemptibleLane(lane: SyncLane): boolean {
 	return lane !== 'foreground';
 }
 
-export type SyncTriggerKind = 'wakeup' | 'reconnect' | 'manual' | 'fullResync' | 'reconcile';
+export type SyncTriggerKind = 'wakeup' | 'reconnect' | 'userRefresh' | 'manual' | 'fullResync' | 'reconcile';
 
 export interface SyncStepContext {
 	readonly scope: ScopeKey;
@@ -108,6 +108,7 @@ export interface SyncStepContext {
 	readonly budget: SyncBudget;
 	readonly fence: RevocationFence;
 	readonly trigger: SyncTriggerKind;
+	readonly userInitiated?: boolean;
 	readonly wakeup?: SyncWakeup;
 }
 

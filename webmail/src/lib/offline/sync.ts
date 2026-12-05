@@ -112,9 +112,10 @@ export async function applyRecord(
   store: OfflineStore,
   e: Email,
   pending: Set<string>,
+  version = serverVersion(e),
 ): Promise<"skip" | "automerged" | "applied"> {
   if (pending.has(e.id)) return "skip"; // F2: hold behind the drained-queue checkpoint
-  const full = toStored(e);
+  const full = { ...toStored(e), version };
   // Snapshot the row's dirty set BEFORE the merge: a non-empty intersection with
   // AUTOMERGE_COLUMNS means F1 auto-reconciled a real flag/keyword/mailbox conflict
   // on this record (local edit kept, server change folded in — no inspector entry).
@@ -139,7 +140,7 @@ export async function applyRecord(
       preview: full.preview,
       cacheState: "full",
     },
-    serverVersion(e),
+    version,
   );
   if (res === "absent") {
     await store.upsertMessage(full);
@@ -225,8 +226,9 @@ export async function syncWindow(opts: {
 }
 
 // Explicit refresh uses the same coalescing, page budgets and revocation fence as push.
-export function requestSync(): void {
-  void import("./boot").then(({ refreshOfflineMail }) => refreshOfflineMail());
+export async function requestSync(): Promise<boolean> {
+  const { refreshOfflineMail } = await import("./boot");
+  return refreshOfflineMail();
 }
 
 // JmapClient shape consumed by syncDelta — matches Part B's real Email/changes endpoint.

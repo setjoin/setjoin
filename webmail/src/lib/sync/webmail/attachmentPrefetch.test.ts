@@ -8,7 +8,7 @@ it('admits attachment bytes independently and fences an authorization change dur
 	const write = vi.fn(async () => 2);
 	const commit = vi.fn(async () => hash);
 	const vault = {
-		readOpen: async () => { throw new Error('absent'); }, writeBegin: async () => ({ handle: 'h', nextOffset: 0 }),
+		readOpen: async () => { throw new Error('blob not found'); }, writeBegin: async () => ({ handle: 'h', nextOffset: 0 }),
 		writeChunk: write, writeCommit: commit,
 	} as unknown as RecoveryBlobBridge;
 	let allowed = false;

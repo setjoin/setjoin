@@ -1,7 +1,6 @@
 // Singleton Webmail SyncCoordinator runtime (Wave 2.8, #555).
 //
-// - Shares the single `CriticalActivityCounter` with `$lib/offline/boot.ts`
-//   (ARCH-023: never creates a second counter).
+// - Uses the shared critical activity counter for online and native consumers.
 // - Wired to `registerAuthSessionTeardown` (`$lib/stores/auth.ts:105`) so logout
 //   and identity switch dispose the coordinator & transport cleanly, ensuring a
 //   subsequent re-login constructs a fresh connected transport/coordinator pair.
@@ -74,7 +73,7 @@ export function subscribeMemberWsConnected(handler: (connected: boolean) => void
 
 /**
  * Returns the process-wide Webmail SyncCoordinator singleton, sharing
- * `offline/boot.ts`'s `CriticalActivityCounter`. Reconstructs cleanly after
+ * the UI's critical activity counter. Reconstructs cleanly after
  * logout/teardown so re-login always has a live transport.
  */
 export function getWebmailSyncCoordinator(mode: WebmailTransportMode = 'member'): SyncCoordinator {

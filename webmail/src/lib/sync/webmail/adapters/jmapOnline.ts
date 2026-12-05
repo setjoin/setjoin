@@ -22,7 +22,7 @@ export interface InboxSyncAdapterOptions {
 
 /**
  * SyncScopeAdapter for `InboxStore`.
- * - Foreground lane (never preempted by `CriticalActivityCounter`).
+ * - Automatic refresh yields to critical activity.
  * - Preserves `InboxStore`'s `#reflects` and `#loadGen` stale-load fencing.
  * - On shared-mailbox `scope_revoked`: evicts ONLY in-memory InboxStore state
  *   and sets `accessRevoked = true`; NEVER touches native SQLCipher `db.wipe('mail')`.
@@ -34,7 +34,7 @@ export function createInboxSyncAdapter(options: InboxSyncAdapterOptions): SyncSc
 	return {
 		consumerId: options.consumerId ?? (isShared ? `inbox:shared:${mailboxScopeId}` : 'inbox:primary'),
 		scope: { kind: 'mailbox', id: mailboxScopeId },
-		lane: 'foreground',
+		lane: 'background',
 		debounceMs: INBOX_DEBOUNCE_MS,
 
 		async runDeltaStep(ctx: SyncStepContext): Promise<StepOutcome> {
@@ -87,7 +87,7 @@ export function createJmapRefreshAdapter(options: JmapRefreshAdapterOptions): Sy
 	return {
 		consumerId: options.consumerId,
 		scope: { kind: 'mailbox', id: options.mailboxScopeId },
-		lane: 'foreground',
+		lane: 'background',
 		debounceMs: options.debounceMs ?? PIM_DEBOUNCE_MS,
 
 		async runDeltaStep(ctx: SyncStepContext): Promise<StepOutcome> {

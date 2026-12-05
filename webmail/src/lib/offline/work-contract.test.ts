@@ -20,11 +20,8 @@ import {
 	PER_ACCOUNT_OPTIONAL_CONCURRENCY,
 	PRIVACY_EXCLUDED_BRIDGE_FIELDS,
 	PROTECTED_CRITICAL_SLOT_COUNT,
-	ROLLOUT_MODES,
-	ROLLOUT_MODE_RANK,
 	SYNC_CHECKPOINT_VERSION,
 	SYNC_STEP_OUTCOMES,
-	WORK_CLASS_QUANTA,
 	YIELD_MAX_BYTES,
 	YIELD_MAX_MS,
 	isBridgeCapabilitySnapshot,
@@ -32,10 +29,8 @@ import {
 	isOptionalJobState,
 	isOptionalWorkClass,
 	isPauseReason,
-	isRolloutMode,
 	isSyncCheckpoint,
 	isSyncStepOutcome,
-	narrowRolloutMode,
 	normalizeBridgeCapabilitySnapshot,
 	validateSyncCheckpoint,
 	validateSyncStepResult,
@@ -65,9 +60,8 @@ const foregroundSnapshot: BridgeCapabilitySnapshot = {
 const validCheckpoint = { version: SYNC_CHECKPOINT_VERSION, cursor: null } as const;
 
 describe('E0 work contract enums and constants', () => {
-	it('freezes optional work classes and their quanta', () => {
+	it('freezes durable job work classes', () => {
 		expect(OPTIONAL_WORK_CLASSES).toEqual(['interactive', 'background', 'opportunistic']);
-		expect(WORK_CLASS_QUANTA).toEqual({ interactive: 8, background: 4, opportunistic: 1 });
 		for (const value of OPTIONAL_WORK_CLASSES) expect(isOptionalWorkClass(value)).toBe(true);
 		expect(isOptionalWorkClass('critical')).toBe(false);
 	});
@@ -96,16 +90,7 @@ describe('E0 work contract enums and constants', () => {
 		expect(isSyncStepOutcome('failed')).toBe(false);
 	});
 
-	it('uses the total rollout order off < observe < execute and only narrows', () => {
-		expect(ROLLOUT_MODES).toEqual(['off', 'observe', 'execute']);
-		expect(ROLLOUT_MODE_RANK).toEqual({ off: 0, observe: 1, execute: 2 });
-		for (const value of ROLLOUT_MODES) expect(isRolloutMode(value)).toBe(true);
-		expect(narrowRolloutMode('execute', 'observe')).toBe('observe');
-		expect(narrowRolloutMode('execute', 'off', 'observe')).toBe('off');
-		expect(narrowRolloutMode(['execute', 'observe'])).toBe('observe');
-		expect(narrowRolloutMode()).toBe('off');
-		expect(isRolloutMode('pilot')).toBe(false);
-	});
+
 });
 
 describe('E0 sync step and checkpoint contract', () => {

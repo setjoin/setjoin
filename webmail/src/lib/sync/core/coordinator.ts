@@ -87,6 +87,7 @@ interface ConsumerEntry {
 	budgetYieldPending: boolean;
 	budgetYieldTimer: ReturnType<typeof setTimeout> | null;
 	budgetYieldPromise: Promise<void> | null;
+	finishBudgetYield?: () => void;
 	reconnectPending: boolean;
 	storageFull: boolean;
 	storageFullDetail: string | null;
@@ -132,7 +133,7 @@ function mergeWakeups(prev: SyncWakeup | undefined, next: SyncWakeup): SyncWakeu
 }
 
 function keepPendingTrigger(entry: ConsumerEntry, trigger: SyncTriggerKind, wakeup: SyncWakeup | undefined): void {
-	if (entry.pendingTrigger !== 'reconnect') entry.pendingTrigger = trigger;
+	if (trigger === 'userRefresh' || (entry.pendingTrigger !== 'userRefresh' && entry.pendingTrigger !== 'reconnect')) entry.pendingTrigger = trigger;
 	if (wakeup) entry.pendingWakeup = entry.pendingWakeup ? mergeWakeups(wakeup, entry.pendingWakeup) : wakeup;
 }
 
@@ -325,7 +326,7 @@ export class SyncCoordinator {
 	/** Manually trigger a sync cycle for a scope (or one specific consumer). */
 	trigger(
 		scope: ScopeKey,
-		opts?: { consumerId?: string; immediate?: boolean; wakeup?: SyncWakeup; clearStorageFull?: boolean },
+		opts?: { consumerId?: string; immediate?: boolean; userInitiated?: boolean; wakeup?: SyncWakeup; clearStorageFull?: boolean },
 	): void {
 		if (this.#disposed) return;
 		const scopeKey = scopeKeyString(scope);
@@ -338,7 +339,7 @@ export class SyncCoordinator {
 				entry.storageFull = false;
 				entry.storageFullDetail = null;
 			}
-			this.#scheduleEntry(entry, 'manual', opts?.wakeup, opts?.immediate ?? true);
+			this.#scheduleEntry(entry, opts?.userInitiated ? 'userRefresh' : 'manual', opts?.wakeup, opts?.immediate ?? true);
 		}
 	}
 
@@ -595,14 +596,14 @@ export class SyncCoordinator {
 	}
 
 	/** Awaits any currently running steps, scheduled budget-yield continuations, and pending purges. */
-	async flush(scope?: ScopeKey): Promise<void> {
+	async flush(scope?: ScopeKey, consumerId?: string): Promise<void> {
 		const targetKey = scope ? scopeKeyString(scope) : null;
 		// Loop because bounded global concurrency or budget-yield continuations may
 		// start queued entries once earlier runs settle.
 		while (true) {
 			const waits: Promise<void>[] = [];
 			for (const entry of this.#entries.values()) {
-				const relevant = !targetKey || entry.scopeKey === targetKey;
+				const relevant = (!targetKey || entry.scopeKey === targetKey) && (!consumerId || entry.adapter.consumerId === consumerId);
 				if (entry.inFlight && (relevant || this.#queuedForConcurrency.size > 0)) {
 					waits.push(entry.inFlight.catch(() => {}));
 				}
@@ -620,7 +621,7 @@ export class SyncCoordinator {
 			const stillPending =
 				[...this.#entries.values()].some(
 					(e) =>
-						(!targetKey || e.scopeKey === targetKey) &&
+						(!targetKey || e.scopeKey === targetKey) && (!consumerId || e.adapter.consumerId === consumerId) &&
 						(e.inFlight !== null || e.budgetYieldPromise !== null || this.#queuedForConcurrency.has(e)),
 				) ||
 				[...this.#purgeMutexByScope.keys()].some((k) => !targetKey || k === targetKey);
@@ -702,6 +703,8 @@ export class SyncCoordinator {
 			clearTimeout(entry.budgetYieldTimer);
 			entry.budgetYieldTimer = null;
 		}
+		entry.finishBudgetYield?.();
+		entry.finishBudgetYield = undefined;
 		entry.budgetYieldPromise = null;
 		if (entry.backoffTimer !== null) {
 			clearTimeout(entry.backoffTimer);
@@ -749,7 +752,7 @@ export class SyncCoordinator {
 		if (this.#disposed || this.#wipeFenceDepth > 0 || entry.disposed || entry.detached) return;
 
 		// Preserve strongest trigger semantics (reconnect > wakeup > manual).
-		if (trigger === 'reconnect' || entry.pendingTrigger !== 'reconnect') {
+		if (trigger === 'userRefresh' || (entry.pendingTrigger !== 'userRefresh' && (trigger === 'reconnect' || entry.pendingTrigger !== 'reconnect'))) {
 			entry.pendingTrigger = trigger;
 		}
 		if (wakeup) {
@@ -773,7 +776,8 @@ export class SyncCoordinator {
 			return;
 		}
 
-		// Cancel any pending backoff timer when an explicit trigger/wakeup arrives.
+		// Coalesce incoming work during a retry delay. Only a user refresh may bypass it.
+		if (entry.backoffTimer !== null && trigger !== 'userRefresh') return;
 		if (entry.backoffTimer !== null) {
 			clearTimeout(entry.backoffTimer);
 			entry.backoffTimer = null;
@@ -813,6 +817,8 @@ export class SyncCoordinator {
 			return;
 		}
 		this.#activeRunCount += 1;
+		// A synchronous adapter can trigger another wakeup before returning its promise.
+		entry.inFlight = Promise.resolve();
 		const run = this.#executeCycle(entry).finally(() => {
 			this.#activeRunCount = Math.max(0, this.#activeRunCount - 1);
 			if (entry.inFlight === run) {
@@ -840,8 +846,10 @@ export class SyncCoordinator {
 					// Yield one turn before resuming a SyncBudget-paused multi-page resync/reconcile.
 					// Track budgetYieldPromise so flush() awaits the continuation cleanly.
 					entry.budgetYieldPromise = new Promise<void>((resolve) => {
+						entry.finishBudgetYield = resolve;
 						entry.budgetYieldTimer = setTimeout(() => {
 							entry.budgetYieldTimer = null;
+							entry.finishBudgetYield = undefined;
 							entry.budgetYieldPromise = null;
 							if (this.#disposed || this.#wipeFenceDepth > 0 || entry.disposed || entry.detached || entry.storageFull) {
 								resolve();
@@ -963,6 +971,7 @@ export class SyncCoordinator {
 					budget,
 					fence,
 					trigger: stepTrigger,
+					userInitiated: trigger === 'userRefresh',
 					wakeup,
 				};
 
