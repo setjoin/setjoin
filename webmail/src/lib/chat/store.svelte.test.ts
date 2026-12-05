@@ -1,6 +1,7 @@
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach, onTestFinished } from 'vitest';
 import { ChatStore, chatStore, chatErrorMessage, chatErrorReason, retentionNotice } from './store.svelte';
 import { ChatError } from './api';
+import { SyncCoordinator } from '$lib/sync/core/coordinator';
 import type { ChatMessage, ChatReplay, Conversation } from './api';
 
 // ChatStore only needs the teardown registration seam. Keep this unit suite
@@ -127,9 +128,15 @@ function conv(over: Partial<Conversation> = {}): Conversation {
 	};
 }
 
+function displayChannel(store: ChatStore): void {
+	const coordinator = new SyncCoordinator();
+	store.replayScopes.register(coordinator, 10);
+	onTestFinished(() => coordinator.dispose());
+}
+
 describe('ChatStore', () => {
 	beforeEach(() => {
-		listConversations.mockReset();
+		listConversations.mockReset().mockResolvedValue({ conversations: [], attachmentsEnabled: true });
 		listMessages.mockReset();
 		sinceMessages.mockReset();
 		sendMessage.mockReset();
@@ -226,18 +233,21 @@ describe('ChatStore', () => {
 	it('applyEvent(message_created) is idempotent on messageId', async () => {
 		sinceMessages.mockResolvedValue(replay([msg({ messageId: 5, seq: 5 })]));
 		const store = new ChatStore();
+		displayChannel(store);
 		store.activeChannelId = 10;
+		store.applyIncrementalReplay(10, replay([], 6));
 
 		await store.applyEvent({ event: 'message_created', channelId: 10, messageId: 5, seq: 5 });
 		await store.applyEvent({ event: 'message_created', channelId: 10, messageId: 5, seq: 5 });
 
 		expect(store.messagesByChannel[10]).toHaveLength(1);
-		expect(sinceMessages).toHaveBeenCalledWith(10, 4); // seq-1
+		expect(sinceMessages).toHaveBeenCalledWith(10, 4, expect.any(AbortSignal), expect.objectContaining({ maxRecords: 64 })); // seq-1
 	});
 
 	it('applyEvent reconciles message_edited/message_deleted/reaction_* the same way (refetch + merge)', async () => {
 		sinceMessages.mockResolvedValue(replay([msg({ messageId: 5, seq: 6, body: 'edited' })]));
 		const store = new ChatStore();
+		displayChannel(store);
 		store.messagesByChannel[10] = [{ ...msg({ messageId: 5, seq: 5 }), status: 'sent' }];
 
 		await store.applyEvent({ event: 'message_edited', channelId: 10, messageId: 5, seq: 6 });
@@ -249,6 +259,7 @@ describe('ChatStore', () => {
 	it('send() reconciles the optimistic row on success (real messageId/seq, status sent)', async () => {
 		sendMessage.mockResolvedValue({ messageId: 42, seq: 7 });
 		const store = new ChatStore();
+		displayChannel(store);
 		store.activeChannelId = 10;
 		store.selfUserId = 99;
 
@@ -329,12 +340,13 @@ describe('ChatStore', () => {
 		sinceMessages.mockResolvedValue(replay([msg({ messageId: 2, seq: 2 })]));
 		listConversations.mockResolvedValue({ conversations: [conv()], attachmentsEnabled: true });
 		const store = new ChatStore();
+		displayChannel(store);
 		store.activeChannelId = 10;
 		store.messagesByChannel[10] = [{ ...msg({ messageId: 1, seq: 1 }), status: 'sent' }];
 
 		await store.onSocketOpen();
 
-		expect(sinceMessages).toHaveBeenCalledWith(10, 1);
+		expect(sinceMessages).toHaveBeenCalledWith(10, 1, expect.any(AbortSignal), expect.objectContaining({ maxRecords: 64 }));
 		expect(store.messagesByChannel[10].map((m) => m.messageId)).toEqual([1, 2]);
 		expect(listConversations).toHaveBeenCalledTimes(1);
 	});
@@ -348,18 +360,19 @@ describe('ChatStore', () => {
 			.mockResolvedValueOnce(replay([msg({ messageId: 7, seq: 7, body: 'visible after gap' })], 7))
 			.mockResolvedValueOnce(replay([], 7));
 		const store = new ChatStore();
+		displayChannel(store);
 		store.messagesByChannel[10] = [{ ...msg({ messageId: 5, seq: 5 }), status: 'sent' }];
 
 		await store.backfillSince(10);
-		expect(sinceMessages).toHaveBeenNthCalledWith(1, 10, 5);
+		expect(sinceMessages).toHaveBeenNthCalledWith(1, 10, 5, expect.any(AbortSignal), expect.objectContaining({ maxRecords: 64 }));
 		expect(store.messagesByChannel[10].map((m) => m.messageId)).toEqual([5]);
 
 		await store.backfillSince(10);
-		expect(sinceMessages).toHaveBeenNthCalledWith(2, 10, 6);
+		expect(sinceMessages).toHaveBeenNthCalledWith(2, 10, 6, expect.any(AbortSignal), expect.objectContaining({ maxRecords: 64 }));
 		expect(store.messagesByChannel[10].filter((m) => m.messageId === 7)).toHaveLength(1);
 
 		await store.backfillSince(10);
-		expect(sinceMessages).toHaveBeenNthCalledWith(3, 10, 7);
+		expect(sinceMessages).toHaveBeenNthCalledWith(3, 10, 7, expect.any(AbortSignal), expect.objectContaining({ maxRecords: 64 }));
 		expect(store.messagesByChannel[10].filter((m) => m.messageId === 7)).toHaveLength(1);
 	});
 
@@ -405,10 +418,11 @@ describe('ChatStore', () => {
 		const oldReplay = deferred<ChatReplay>();
 		sinceMessages.mockReturnValueOnce(oldReplay.promise);
 		const store = new ChatStore();
+		displayChannel(store);
 
 		const inFlight = store.backfillSince(10);
+		await vi.waitFor(() => expect(sinceMessages).toHaveBeenCalledOnce());
 		const queued = store.backfillSince(10);
-		await Promise.resolve();
 		expect(sinceMessages).toHaveBeenCalledTimes(1);
 
 		store.reset();
@@ -417,9 +431,10 @@ describe('ChatStore', () => {
 		expect(store.messagesByChannel[10]).toBeUndefined();
 		expect(sinceMessages).toHaveBeenCalledTimes(1); // queued old request was never issued
 
+		displayChannel(store);
 		sinceMessages.mockResolvedValueOnce(replay([], 0));
 		await store.backfillSince(10);
-		expect(sinceMessages).toHaveBeenNthCalledWith(2, 10, 0);
+		expect(sinceMessages).toHaveBeenNthCalledWith(2, 10, 0, expect.any(AbortSignal), expect.objectContaining({ maxRecords: 64 }));
 	});
 
 	it('serializes overlapping backfills before issuing the second API call', async () => {
@@ -427,20 +442,20 @@ describe('ChatStore', () => {
 		const second = deferred<ChatReplay>();
 		sinceMessages.mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
 		const store = new ChatStore();
+		displayChannel(store);
 		store.messagesByChannel[10] = [{ ...msg({ messageId: 5, seq: 5, body: 'original' }), status: 'sent' }];
 
 		const editReplay = store.backfillSince(10);
+		await vi.waitFor(() => expect(sinceMessages).toHaveBeenCalledOnce());
 		const deleteReplay = store.backfillSince(10);
-		await Promise.resolve();
 		expect(sinceMessages).toHaveBeenCalledTimes(1);
 
 		first.resolve(replay([msg({ messageId: 5, seq: 6, body: 'edit' })], 6));
-		await editReplay;
-		expect(sinceMessages).toHaveBeenCalledTimes(2);
-		expect(sinceMessages).toHaveBeenNthCalledWith(2, 10, 6);
+		await vi.waitFor(() => expect(sinceMessages).toHaveBeenCalledTimes(2));
+		expect(sinceMessages).toHaveBeenNthCalledWith(2, 10, 6, expect.any(AbortSignal), expect.objectContaining({ maxRecords: 64 }));
 
 		second.resolve(replay([msg({ messageId: 5, seq: 7, body: '', deletedAt: '2026-07-20T00:01:00Z' })], 7));
-		await deleteReplay;
+		await Promise.all([editReplay, deleteReplay]);
 
 		expect(store.messagesByChannel[10][0].seq).toBe(7);
 		expect(store.messagesByChannel[10][0].deletedAt).toBe('2026-07-20T00:01:00Z');
@@ -453,20 +468,22 @@ describe('ChatStore', () => {
 		sinceMessages.mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
 		const reacted = { emoji: 'thumbsup', count: 1, mine: true };
 		const store = new ChatStore();
+		displayChannel(store);
 		store.messagesByChannel[10] = [{ ...msg({ messageId: 5, seq: 5, reactions: [] }), status: 'sent' }];
 
 		const addReplay = store.applyEvent({ event: 'reaction_added', channelId: 10, messageId: 5, seq: 5 });
+		await vi.waitFor(() => expect(sinceMessages).toHaveBeenCalledOnce());
 		const removeReplay = store.applyEvent({ event: 'reaction_removed', channelId: 10, messageId: 5, seq: 5 });
 		await Promise.resolve();
 		expect(sinceMessages).toHaveBeenCalledTimes(1);
 
 		first.resolve(replay([msg({ messageId: 5, seq: 5, reactions: [reacted] })], 5));
-		await addReplay;
+		await vi.waitFor(() => expect(sinceMessages).toHaveBeenCalledTimes(2));
 		expect(store.messagesByChannel[10][0].reactions).toEqual([reacted]);
 		expect(sinceMessages).toHaveBeenCalledTimes(2);
 
 		second.resolve(replay([msg({ messageId: 5, seq: 5, reactions: [] })], 5));
-		await removeReplay;
+		await Promise.all([addReplay, removeReplay]);
 
 		expect(store.messagesByChannel[10][0].seq).toBe(5);
 		expect(store.messagesByChannel[10][0].reactions).toEqual([]);
@@ -475,6 +492,7 @@ describe('ChatStore', () => {
 	it('onSocketOpen() with no active channel only reloads conversations', async () => {
 		listConversations.mockResolvedValue({ conversations: [conv()], attachmentsEnabled: true });
 		const store = new ChatStore();
+		displayChannel(store);
 
 		await store.onSocketOpen();
 
@@ -588,6 +606,7 @@ describe('ChatStore', () => {
 	it('setAtBottom(true) clears unseenBelow, and a background append while scrolled up increments it', async () => {
 		sinceMessages.mockResolvedValue(replay([msg({ messageId: 2, seq: 2 })]));
 		const store = new ChatStore();
+		displayChannel(store);
 		store.activeChannelId = 10;
 		store.messagesByChannel[10] = [{ ...msg({ messageId: 1, seq: 1 }), status: 'sent' }];
 		store.setAtBottom(false);
@@ -964,6 +983,7 @@ describe('ChatStore attachments', () => {
 		putChunk.mockResolvedValue(undefined);
 		sendMessage.mockRejectedValueOnce(new Error('server exploded')).mockResolvedValueOnce({ messageId: 9, seq: 2 });
 		const store = new ChatStore();
+		displayChannel(store);
 		store.activeChannelId = 10;
 		const [task] = store.addAttachments(10, null, [file('important.pdf')]);
 		await task;
@@ -1037,11 +1057,12 @@ describe('ChatStore A3 QoL', () => {
 	it('applyEvent(message_pinned) reconciles via since(seq-1), same as message_edited (chat_message_to_json carries the fresh pinned flag)', async () => {
 		sinceMessages.mockResolvedValue(replay([msg({ messageId: 5, seq: 6, pinned: true })]));
 		const store = new ChatStore();
+		displayChannel(store);
 		store.messagesByChannel[10] = [{ ...msg({ messageId: 5, seq: 5, pinned: false }), status: 'sent' }];
 
 		await store.applyEvent({ event: 'message_pinned', channelId: 10, messageId: 5, seq: 6 });
 
-		expect(sinceMessages).toHaveBeenCalledWith(10, 5); // seq-1
+		expect(sinceMessages).toHaveBeenCalledWith(10, 5, expect.any(AbortSignal), expect.objectContaining({ maxRecords: 64 })); // seq-1
 		expect(store.messagesByChannel[10][0].pinned).toBe(true);
 	});
 
@@ -1249,6 +1270,7 @@ describe('ChatStore A3 QoL Task 15 — sendVoice', () => {
 
 	it('no channel open -> sendVoice() is a no-op', async () => {
 		const store = new ChatStore();
+		displayChannel(store);
 		store.activeChannelId = null;
 		await store.sendVoice(1000);
 		expect(sendMessage).not.toHaveBeenCalled();
@@ -1352,6 +1374,7 @@ describe('ChatStore generation fences and no-op guards', () => {
 
 	it('orders replay inserts, accepts null-seq reconciliation, and swallows old-session failures', async () => {
 		const store = new ChatStore();
+		displayChannel(store);
 		store.activeChannelId = 10;
 		store.messagesByChannel[10] = [{ ...msg({ messageId: 3, seq: 3 }), status: 'sent' }];
 		sinceMessages.mockResolvedValueOnce(replay([
@@ -1364,6 +1387,7 @@ describe('ChatStore generation fences and no-op guards', () => {
 		const wait = deferred<never>();
 		sinceMessages.mockReturnValueOnce(wait.promise);
 		const backfill = store.backfillSince(10);
+		await vi.waitFor(() => expect(sinceMessages).toHaveBeenCalledTimes(2));
 		store.reset();
 		wait.resolve(Promise.reject(new Error('old')) as never);
 		await expect(backfill).resolves.toBeUndefined();
@@ -1373,6 +1397,7 @@ describe('ChatStore generation fences and no-op guards', () => {
 		const pageWait = deferred<ChatMessage[]>();
 		listMessages.mockReturnValueOnce(pageWait.promise);
 		const store = new ChatStore();
+		displayChannel(store);
 		const older = store.loadOlderMessages(10, 5);
 		store.reset();
 		pageWait.resolve([msg()]);
@@ -1381,7 +1406,9 @@ describe('ChatStore generation fences and no-op guards', () => {
 		const replayWait = deferred<ChatReplay>();
 		sinceMessages.mockReturnValueOnce(replayWait.promise);
 		store.activeChannelId = 10;
+		displayChannel(store);
 		const reconnect = store.onSocketOpen();
+		await vi.waitFor(() => expect(sinceMessages).toHaveBeenCalledOnce());
 		store.reset();
 		replayWait.resolve(replay([]));
 		await reconnect;

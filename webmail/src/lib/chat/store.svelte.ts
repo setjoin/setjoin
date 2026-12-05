@@ -17,6 +17,7 @@
 // messageId, so replaying the same event twice (or a reconcile racing an
 // already-applied optimistic-send ack) is a no-op merge, never a duplicate row.
 import * as chatApi from './api';
+import { ChatReplayScopes } from '$lib/sync/webmail/adapters/chatOnline';
 import type { HttpOptions } from '$lib/http';
 import type {
 	AttachmentPayload,
@@ -253,12 +254,7 @@ export class ChatStore {
 	 *  visible rows; deriving the cursor only from rows would poll that gap
 	 *  forever. Monotonic per channel, never rewound by a stale response. */
 	#replayCursorByChannel = new Map<number, number>();
-	/** One promise tail per channel. `since` requests must be issued serially,
-	 *  not merely applied by invocation generation: PostgreSQL snapshot order
-	 *  follows server execution, which HTTP/2 may schedule differently from
-	 *  browser invocation order. This queue makes request/snapshot/application
-	 *  order one total order, including same-seq reaction snapshots. */
-	#replayQueueByChannel = new Map<number, Promise<void>>();
+	readonly replayScopes = new ChatReplayScopes(this);
 	/** One in-flight metadata refresh plus one dirty-bit rerun per auth
 	 * generation. Per-message replay remains channel-serialized separately. */
 	#conversationReconcile: ConversationReconcileCycle | null = null;
@@ -311,7 +307,7 @@ export class ChatStore {
 		this.#uploadTasks.clear();
 		this.#spaceIdByChannel.clear();
 		this.#replayCursorByChannel.clear();
-		this.#replayQueueByChannel.clear();
+		this.replayScopes.clear();
 		this.#conversationReconcile = null;
 		this.#federationRevokedChannels.clear();
 		this.#channelRevocationEpoch.clear();
@@ -918,24 +914,6 @@ export class ChatStore {
 	}
 
 	/**
-	 * Fetches a fresh server-authoritative page and replaces the channel's timeline
-	 * non-additively (triggered on `#553` `resync` / `tombstoneFloorExceeded`).
-	 */
-	async resyncChannelSnapshot(channelId: number, limit = 50): Promise<void> {
-		const generation = this.#sessionGeneration;
-		const revEpoch = this.#channelRevocationEpoch.get(channelId) ?? 0;
-		const page = await chatApi.listMessages(channelId, { limit });
-		if (
-			generation !== this.#sessionGeneration ||
-			(this.#channelRevocationEpoch.get(channelId) ?? 0) !== revEpoch
-		) {
-			return;
-		}
-		// chat_messages_list is newest-first; reverse once to ASC without re-sorting.
-		this.replaceChannelSnapshot(channelId, page.slice().reverse());
-	}
-
-	/**
 	 * Security-lane channel revocation (`scope_revoked`, #555): synchronously bumps
 	 * the channel's revocation epoch and evicts all 7 channel-scoped slices:
 	 * `messagesByChannel`, `conversations`, `typingUsers`, `peerReadSeq`,
@@ -1026,76 +1004,14 @@ export class ChatStore {
 
 		// 7. Evict #replayCursorByChannel (plus queue/space/revocation bookkeeping).
 		this.#replayCursorByChannel.delete(channelId);
-		this.#replayQueueByChannel.delete(channelId);
+		this.replayScopes.remove(channelId);
 		this.#spaceIdByChannel.delete(channelId);
 		this.#federationRevokedChannels.delete(channelId);
 	}
 
-	#serializeReplay(channelId: number, request: () => Promise<ChatReplay>): Promise<void> {
-		const generation = this.#sessionGeneration;
-		const revEpoch = this.#channelRevocationEpoch.get(channelId) ?? 0;
-		const execute = async () => {
-			if (
-				generation !== this.#sessionGeneration ||
-				(this.#channelRevocationEpoch.get(channelId) ?? 0) !== revEpoch
-			) {
-				return;
-			}
-			let replay: ChatReplay;
-			try {
-				replay = await request();
-			} catch (err) {
-				// A late failure belongs to the identity that issued the request;
-				// after reset it must not surface in the next session either.
-				if (
-					generation !== this.#sessionGeneration ||
-					(this.#channelRevocationEpoch.get(channelId) ?? 0) !== revEpoch
-				) {
-					return;
-				}
-				throw err;
-			}
-			if (
-				generation !== this.#sessionGeneration ||
-				(this.#channelRevocationEpoch.get(channelId) ?? 0) !== revEpoch
-			) {
-				return;
-			}
-			if (replay.resync) {
-				await this.resyncChannelSnapshot(channelId);
-				return;
-			}
-			this.#applyReplay(channelId, replay);
-		};
-		return this.queueReplay(channelId, execute);
-	}
-
-	/** Serialize fetching and applying a channel snapshot with its live event reconciles. */
-	queueReplay<T>(channelId: number, execute: () => Promise<T>): Promise<T> {
-		const previous = this.#replayQueueByChannel.get(channelId);
-		const run = previous ? previous.then(execute) : execute();
-		const release = () => {
-			if (this.#replayQueueByChannel.get(channelId) === tail) {
-				this.#replayQueueByChannel.delete(channelId);
-			}
-		};
-		const tail = run.then(release, release);
-		this.#replayQueueByChannel.set(channelId, tail);
-		return run;
-	}
-
-	#reconcileSince(channelId: number, seq: number | null): Promise<void> {
-		return this.#serializeReplay(channelId, () =>
-			chatApi.sinceMessages(channelId, seq != null ? seq - 1 : this.#maxSeqFor(channelId))
-		);
-	}
-
-	/** Reconnect replay path (Design F5): pulls everything since the last
-	 *  confirmed seq this store holds for the channel. */
-	backfillSince(channelId: number): Promise<void> {
-		return this.#serializeReplay(channelId, () =>
-			chatApi.sinceMessages(channelId, this.#maxSeqFor(channelId))
-		);
+	/** A local poll echo and explicit backfill share the visible channel's bounded replay. */
+	async backfillSince(channelId: number): Promise<void> {
+		await this.replayScopes.request(channelId);
 	}
 
 	/** History-prepend page (Task 14 — MessageList's infinite-scroll-up): the
@@ -1130,10 +1046,8 @@ export class ChatStore {
 	/** Wire this to the transport's reconnect signal (Task 13) — never loses
 	 *  messages sent while this client was offline. */
 	async onSocketOpen(): Promise<void> {
-		const generation = this.#sessionGeneration;
-		if (this.activeChannelId != null) await this.backfillSince(this.activeChannelId);
-		if (generation !== this.#sessionGeneration) return;
-		await this.#reconcileConversations();
+		const work = this.activeChannelId === null ? undefined : this.replayScopes.request(this.activeChannelId);
+		await (work ?? this.#reconcileConversations());
 	}
 
 	#addTypingUser(channelId: number, userId: number | undefined): void {
@@ -1184,8 +1098,13 @@ export class ChatStore {
 			case 'message_created':
 			case 'message_edited':
 			case 'message_deleted':
-				await this.#reconcileSince(evt.channelId, evt.seq);
-				refreshConversations = true;
+				// A visible channel refreshes its rail at the end of bounded replay.
+				// An undisplayed channel only invalidates conversation metadata.
+				{
+					const work = this.replayScopes.request(evt.channelId, evt.seq);
+					if (work) await work;
+					else refreshConversations = true;
+				}
 				break;
 			case 'reaction_added':
 			case 'reaction_removed':
@@ -1195,7 +1114,7 @@ export class ChatStore {
 			// projects — no separate patch logic needed.
 			// falls through
 			case 'message_pinned':
-				await this.#reconcileSince(evt.channelId, evt.seq);
+				await this.replayScopes.request(evt.channelId, evt.seq);
 				break;
 			// A3 QoL Task 9: votes never bump change_seq (write-amplification
 			// ceiling) — refetch tallies directly instead of via the seq rail,

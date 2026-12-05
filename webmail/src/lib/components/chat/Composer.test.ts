@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent, waitFor } from '@testing-library/svelte/svelte5';
+import { SyncCoordinator } from '$lib/sync/core/coordinator';
 import Composer from './Composer.svelte';
 import { chatStore, pendingKey, type PendingAttachment } from '$lib/chat/store.svelte';
 import type { RosterMember } from '$lib/chat/api';
@@ -66,7 +67,6 @@ beforeEach(() => {
 	chatStore.loadScheduled = vi.fn().mockResolvedValue(undefined);
 	chatStore.scheduleSend = vi.fn().mockResolvedValue(undefined);
 	chatStore.cancelScheduled = vi.fn().mockResolvedValue(undefined);
-	chatStore.backfillSince = vi.fn().mockResolvedValue(undefined);
 	clearToasts();
 	vi.stubGlobal('MediaRecorder', FakeMediaRecorder as unknown as typeof MediaRecorder);
 	Object.defineProperty(navigator, 'mediaDevices', {
@@ -464,7 +464,10 @@ describe('Composer — A3 QoL Task 15: voice recording', () => {
 });
 
 describe('Composer — A3 QoL Task 15: poll creation ("+" menu)', () => {
-	it('the + menu offers Create poll; a valid submission calls chatApi.createPoll and closes the dialog', async () => {
+	it('the + menu submits the poll and requests its echo on the bounded channel consumer', async () => {
+		const coord = new SyncCoordinator();
+		const sinceMessages = vi.fn().mockResolvedValue({ messages: [], cursor: 0 });
+		const close = chatStore.replayScopes.register(coord, 1, { sinceMessages, refreshConversations: false });
 		render(Composer, { channelId: 1 });
 		await fireEvent.click(screen.getByLabelText('Add to message'));
 		await fireEvent.click(screen.getByText('Create poll'));
@@ -478,6 +481,10 @@ describe('Composer — A3 QoL Task 15: poll creation ("+" menu)', () => {
 		await fireEvent.click(screen.getByText('Create poll'));
 
 		expect(createPoll).toHaveBeenCalledWith(1, 'Lunch?', ['Pizza', 'Sushi'], false);
+		await waitFor(() => expect(sinceMessages).toHaveBeenCalledWith(1, expect.any(Number), expect.any(AbortSignal),
+			expect.objectContaining({ maxBytes: 2 * 1024 * 1024, maxRecords: 64 })));
+		close();
+		coord.dispose();
 		await waitFor(() => expect(screen.queryByText('Create a poll')).toBeNull());
 	});
 

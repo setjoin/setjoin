@@ -5,6 +5,7 @@
 // replacement (server-authoritative ordering, zero TS re-sorting per ARCH-008),
 // and `scope_revoked` eviction across all 7 ChatStore slices.
 
+import type { SyncCoordinator } from '../../core/coordinator.js';
 import * as chatApi from '$lib/chat/api';
 import type { ChatStore } from '$lib/chat/store.svelte';
 import type { ScopeRevokedEvent, StepOutcome, SyncScopeAdapter, SyncStepContext } from '../../core/types.js';
@@ -20,20 +21,30 @@ export interface ChatChannelSyncAdapterOptions {
 	refreshConversations?: boolean;
 }
 
-export function createChatChannelSyncAdapter(options: ChatChannelSyncAdapterOptions): SyncScopeAdapter {
+interface ChatChannelAdapter extends SyncScopeAdapter {
+	invalidate(seq: number): void;
+}
+
+export function createChatChannelSyncAdapter(options: ChatChannelSyncAdapterOptions): ChatChannelAdapter {
 	const { store, channelId } = options;
 	const sinceFn = options.sinceMessages ?? chatApi.sinceMessages;
 	const readSnapshot = options.readSnapshot ?? chatApi.readChatPage;
 	const refreshConversations = options.refreshConversations ?? true;
 
-	// Live ChatEvent handlers may confirm newer rows between pages.
+	// A same-seq reaction may invalidate a much older row. Retain the earliest
+	// hint across a burst, including hints received while a page is in flight.
 	let continuation: number | null = null;
-	const cursor = () => continuation ?? store.getReplayCursor(channelId);
+	let pendingFrom = Infinity;
+	const cursor = () => Math.min(continuation ?? store.getReplayCursor(channelId), pendingFrom);
 
 	async function runDeltaStep(ctx: SyncStepContext): Promise<StepOutcome> {
 		ctx.fence.assertCommitAllowed();
 		const since = cursor();
 		if (ctx.budget.maxBytes < 3) return { kind: 'partial', cursor: String(since) };
+		// Keep this position on failure or deadline. An in-flight invalidation
+		// gets a new position of its own and must survive this page's commit.
+		continuation = since;
+		pendingFrom = Infinity;
 		let replay: chatApi.ChatReplay;
 		try {
 			replay = await sinceFn(channelId, since, ctx.signal, ctx.budget);
@@ -97,23 +108,78 @@ export function createChatChannelSyncAdapter(options: ChatChannelSyncAdapterOpti
 		};
 	}
 
-	const queuedSnapshot = (ctx: SyncStepContext) => store.queueReplay(channelId, () => reconcile(ctx));
-
 	return {
+		invalidate(seq) {
+			pendingFrom = Math.min(pendingFrom, Math.max(0, seq - 1));
+		},
 		getCursor: () => String(cursor()),
 		consumerId: options.consumerId ?? `chat:channel:${channelId}`,
 		scope: { kind: 'channel', id: String(channelId) },
 		lane: 'foreground',
 		debounceMs: 0,
 
-		runDeltaStep: (ctx) => store.queueReplay(channelId, () => runDeltaStep(ctx)),
-		runFullResyncStep: queuedSnapshot,
-		reconcileScopeMembership: queuedSnapshot,
+		runDeltaStep,
+		runFullResyncStep: reconcile,
+		reconcileScopeMembership: reconcile,
 
 		purgeScopeCache(event: ScopeRevokedEvent): void {
 			if (event.scopeKind !== 'channel' || event.scopeId !== String(channelId)) return;
 			continuation = null;
+			pendingFrom = Infinity;
 			store.revokeChannelScope(channelId);
 		},
 	};
+}
+
+interface ChannelRegistration {
+	coordinator: SyncCoordinator;
+	adapter: ChatChannelAdapter;
+	unregister: () => void;
+	views: number;
+	drained?: Promise<void>;
+}
+
+/** ChatApp and a Meet panel can display the same store/channel. They share
+ * one coordinator consumer and release it when the last view closes. */
+export class ChatReplayScopes {
+	readonly #channels = new Map<number, ChannelRegistration>();
+
+	constructor(private readonly store: ChatStore) {}
+
+	register(
+		coordinator: SyncCoordinator,
+		id: number,
+		options: Omit<ChatChannelSyncAdapterOptions, 'store' | 'channelId'> = {},
+	): () => void {
+		let entry = this.#channels.get(id);
+		if (entry?.coordinator !== coordinator) {
+			entry?.unregister();
+			const adapter = createChatChannelSyncAdapter({ ...options, store: this.store, channelId: id });
+			entry = { coordinator, adapter, unregister: coordinator.register(adapter), views: 0 };
+			this.#channels.set(id, entry);
+		}
+		const registration = entry;
+		registration.views++;
+		return () => {
+			if (--registration.views === 0 && this.#channels.get(id) === registration) this.remove(id);
+		};
+	}
+
+	request(id: number, eventSeq?: number | null): Promise<void> | undefined {
+		const entry = this.#channels.get(id);
+		if (!entry) return;
+		if (eventSeq != null) entry.adapter.invalidate(eventSeq);
+		entry.coordinator.trigger(entry.adapter.scope, { consumerId: entry.adapter.consumerId });
+		entry.drained ??= entry.coordinator.flush(entry.adapter.scope).finally(() => { entry.drained = undefined; });
+		return entry.drained;
+	}
+
+	remove(id: number): void {
+		this.#channels.get(id)?.unregister();
+		this.#channels.delete(id);
+	}
+
+	clear(): void {
+		for (const id of this.#channels.keys()) this.remove(id);
+	}
 }
