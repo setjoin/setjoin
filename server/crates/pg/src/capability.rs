@@ -2123,6 +2123,14 @@ impl AppPool {
         &self.effect_sem
     }
 
+    pub(crate) fn setjoin_pool(&self) -> &SetjoinPool {
+        &self.pool
+    }
+
+    pub(crate) fn audit_keys_arc(&self) -> &Option<Arc<AuditKeys>> {
+        &self.audit_keys
+    }
+
     /// Run a 1-RTT pipelined `BEGIN READ ONLY` public/system contract query on
     /// `setjoin_app` (`NOBYPASSRLS`) with empty tenant GUCs (strictly
     /// `SqlScope::AuthPreScope`; RLS-protected user tables fail closed).
@@ -2350,6 +2358,10 @@ impl AppPool {
             audit_hmac: audit_hmac_key,
         }));
         self
+    }
+
+    pub fn has_audit_keys(&self) -> bool {
+        self.audit_keys.is_some()
     }
 
     /// Return a clone with an updated [`PlanCacheHint`].
@@ -3271,21 +3283,672 @@ async fn commit_sensitive_read_audit_on(
 }
 
 // ---------------------------------------------------------------------------
-// Encapsulated AdminWorkerPool & PreAuthReadTx (#546a, feature = "mint")
+// Encapsulated AdminWorkerPool & PreAuthReadTx (#546a, mint | worker-pool)
 // ---------------------------------------------------------------------------
+
+/// Internal worker-pool carrier shared by [`AdminWorkerPool`] and
+/// [`crate::AuthDb`] so `setjoin-pg` compiles cleanly across all feature
+/// combinations while keeping `AdminWorkerPool` and `PreAuthReadTx` strictly
+/// gated behind `mint | worker-pool`.
+#[derive(Clone)]
+pub(crate) struct WorkerAuthInner {
+    pub(crate) pool: SetjoinPool,
+    pub(crate) audit_keys: Option<Arc<AuditKeys>>,
+}
+
+impl WorkerAuthInner {
+    #[cfg_attr(not(any(feature = "mint", feature = "worker-pool")), allow(dead_code))]
+    pub(crate) fn with_audit_keys(
+        mut self,
+        encryption_key: String,
+        audit_hmac_key: String,
+    ) -> Self {
+        self.audit_keys = Some(Arc::new(AuditKeys {
+            encryption: encryption_key,
+            audit_hmac: audit_hmac_key,
+        }));
+        self
+    }
+
+    pub(crate) fn pre_auth_preamble(&self) -> Preamble {
+        Preamble {
+            mailbox: String::new(),
+            actor: String::new(),
+            agent_grant_id: String::new(),
+            operation_id: None,
+            audit_keys: self.audit_keys.clone(),
+            lock_key: None,
+        }
+    }
+
+    pub(crate) async fn run_pre_auth_read_iterated(
+        &self,
+        sql: &'static str,
+        params: &[Param<'_>],
+    ) -> Result<Vec<Row>, StatementFailure> {
+        let preamble = self.pre_auth_preamble();
+        run_pool_read_iterated(&self.pool, &preamble, sql, params).await
+    }
+
+    pub(crate) async fn run_worker_read_pipelined(
+        &self,
+        sql: &'static str,
+        params: &[Param<'_>],
+    ) -> Result<Vec<Row>, StatementFailure> {
+        let preamble = self.pre_auth_preamble();
+        execute_read_pipeline(&self.pool, &preamble, sql, params, None).await
+    }
+
+    pub(crate) async fn run_worker_user_scoped_read_pipelined(
+        &self,
+        actor: ActorId,
+        sql: &'static str,
+        params: &[Param<'_>],
+    ) -> Result<Vec<Row>, StatementFailure> {
+        let preamble = Preamble {
+            mailbox: String::new(),
+            actor: actor.decimal(),
+            agent_grant_id: String::new(),
+            operation_id: None,
+            audit_keys: self.audit_keys.clone(),
+            lock_key: None,
+        };
+        execute_read_pipeline(&self.pool, &preamble, sql, params, None).await
+    }
+
+    pub(crate) async fn run_worker_user_scoped_read_iterated(
+        &self,
+        actor: ActorId,
+        sql: &'static str,
+        params: &[Param<'_>],
+    ) -> Result<Vec<Row>, StatementFailure> {
+        let preamble = Preamble {
+            mailbox: String::new(),
+            actor: actor.decimal(),
+            agent_grant_id: String::new(),
+            operation_id: None,
+            audit_keys: self.audit_keys.clone(),
+            lock_key: None,
+        };
+        run_pool_read_iterated(&self.pool, &preamble, sql, params).await
+    }
+
+    pub(crate) async fn protocol_query(
+        &self,
+        sql: &'static str,
+        params: &[Param<'_>],
+    ) -> Result<Vec<Row>, StatementFailure> {
+        admit(sql).map_err(StatementFailure::refused)?;
+        let encoded = pre_encode_params(params)?;
+        let typed: Vec<Param<'_>> = encoded.iter().map(|p| p.as_param()).collect();
+        let lease = self
+            .pool
+            .get()
+            .await
+            .map_err(|_| StatementFailure::refused("pool unavailable"))?;
+        match tokio::time::timeout(
+            self.pool.timeouts.statement,
+            lease.client().query_typed(sql, &typed),
+        )
+        .await
+        {
+            Ok(Ok(rows)) => {
+                if !lease.is_closed() {
+                    lease.keep();
+                } else {
+                    lease.quarantine();
+                }
+                Ok(rows)
+            }
+            Ok(Err(error)) => {
+                if error.as_db_error().is_some() && !lease.is_closed() {
+                    lease.keep();
+                } else {
+                    lease.quarantine();
+                }
+                Err(StatementFailure::from_db(&error))
+            }
+            Err(_) => {
+                lease.quarantine();
+                Err(StatementFailure::refused("protocol write timed out"))
+            }
+        }
+    }
+
+    pub(crate) async fn run_protocol_command<T, D>(
+        &self,
+        scope: &str,
+        operation: OperationId,
+        command: ReceiptCommand,
+        sql: &'static str,
+        params: &[Param<'_>],
+        decode: D,
+    ) -> CommandOutcome<T, StatementFailure>
+    where
+        D: FnOnce(&[Row]) -> Result<T, StatementFailure>,
+    {
+        if let Err(e) = admit(sql).map_err(StatementFailure::refused) {
+            return CommandOutcome::RolledBack(Rejection::Statement(e));
+        }
+        let encoded = match pre_encode_params(params) {
+            Ok(p) => p,
+            Err(e) => return CommandOutcome::RolledBack(Rejection::Statement(e)),
+        };
+        let op_hex = operation_hex(operation);
+        let lock = format!("setjoin-protocol-command:{scope}:{op_hex}");
+        let preamble = Preamble {
+            mailbox: String::new(),
+            actor: String::new(),
+            agent_grant_id: String::new(),
+            operation_id: None,
+            audit_keys: self.audit_keys.clone(),
+            lock_key: Some(lock),
+        };
+        let deadline = Instant::now() + self.pool.timeouts.statement;
+        let lease = match begin_write_with_retry(&self.pool, &preamble, deadline).await {
+            Ok(l) => l,
+            Err(r) => return CommandOutcome::RolledBack(r),
+        };
+        let typed: Vec<Param<'_>> = encoded.iter().map(|p| p.as_param()).collect();
+        let body = tokio::time::timeout(self.pool.timeouts.statement, async {
+            let (rows, _) = run_interactive_statement(&lease, sql, &typed, false)
+                .await
+                .map_err(InteractiveStmtError::into_failure)?;
+            let value = decode(&rows)?;
+            lease
+                .client()
+                .query_typed(
+                    "INSERT INTO public.rust_operation_receipts(operation_id,family,command) \
+                     VALUES(substr(encode(digest($1::text || ':' || $2::text,'sha256'),'hex'),1,32)::uuid,$3,$4)",
+                    &[
+                        (&op_hex, Type::TEXT),
+                        (&scope, Type::TEXT),
+                        (&command.family, Type::TEXT),
+                        (&command.command, Type::TEXT),
+                    ],
+                )
+                .await
+                .map_err(|e| StatementFailure::from_db(&e))?;
+            Ok::<_, StatementFailure>(value)
+        })
+        .await;
+        let value = match body {
+            Ok(Ok(v)) => v,
+            Ok(Err(e)) => {
+                if !lease.is_closed()
+                    && matches!(
+                        tokio::time::timeout(
+                            self.pool.timeouts.statement,
+                            lease.client().batch_execute("ROLLBACK"),
+                        )
+                        .await,
+                        Ok(Ok(()))
+                    )
+                    && !lease.is_closed()
+                {
+                    lease.keep();
+                } else {
+                    lease.quarantine();
+                }
+                return CommandOutcome::RolledBack(Rejection::Statement(e));
+            }
+            Err(_) => {
+                lease.quarantine();
+                return CommandOutcome::RolledBack(Rejection::Statement(
+                    StatementFailure::refused("protocol command timed out"),
+                ));
+            }
+        };
+        match tokio::time::timeout(
+            self.pool.timeouts.statement,
+            lease.client().batch_execute("COMMIT"),
+        )
+        .await
+        {
+            Ok(Ok(())) => {
+                if !lease.is_closed() {
+                    lease.keep();
+                } else {
+                    lease.quarantine();
+                }
+                CommandOutcome::Committed(value)
+            }
+            Ok(Err(e))
+                if commit_failure_observation(e.as_db_error().map(|d| d.code().code()))
+                    == CommitObservation::RolledBack =>
+            {
+                let code = e
+                    .as_db_error()
+                    .map(|d| d.code().code())
+                    .unwrap_or("")
+                    .to_owned();
+                if !lease.is_closed() {
+                    lease.keep();
+                } else {
+                    lease.quarantine();
+                }
+                CommandOutcome::RolledBack(Rejection::CommitRefused(code))
+            }
+            _ => {
+                lease.quarantine();
+                CommandOutcome::Unknown { operation }
+            }
+        }
+    }
+
+    pub(crate) async fn run_protocol_tx<T, D>(
+        &self,
+        sql: &'static str,
+        params: &[Param<'_>],
+        decode: D,
+    ) -> Result<T, StatementFailure>
+    where
+        D: FnOnce(&[Row]) -> Result<T, StatementFailure>,
+    {
+        admit(sql).map_err(StatementFailure::refused)?;
+        let encoded = pre_encode_params(params)?;
+        let preamble = Preamble {
+            mailbox: String::new(),
+            actor: String::new(),
+            agent_grant_id: String::new(),
+            operation_id: None,
+            audit_keys: self.audit_keys.clone(),
+            lock_key: None,
+        };
+        let deadline = Instant::now() + self.pool.timeouts.statement;
+        let lease = begin_write_with_retry(&self.pool, &preamble, deadline)
+            .await
+            .map_err(|r| match r {
+                Rejection::Statement(f) => f,
+                Rejection::Authority(_) => StatementFailure::refused("protocol tx timed out"),
+                _ => StatementFailure::refused("pool unavailable"),
+            })?;
+        let typed: Vec<Param<'_>> = encoded.iter().map(|p| p.as_param()).collect();
+        let value = match tokio::time::timeout(self.pool.timeouts.statement, async {
+            let (rows, _) = run_interactive_statement(&lease, sql, &typed, false)
+                .await
+                .map_err(InteractiveStmtError::into_failure)?;
+            decode(&rows)
+        })
+        .await
+        {
+            Ok(Ok(v)) => v,
+            Ok(Err(e)) => {
+                if e.sqlstate.as_deref() != Some("57014")
+                    && !lease.is_closed()
+                    && matches!(
+                        tokio::time::timeout(
+                            self.pool.timeouts.statement,
+                            lease.client().batch_execute("ROLLBACK"),
+                        )
+                        .await,
+                        Ok(Ok(()))
+                    )
+                    && !lease.is_closed()
+                {
+                    lease.keep();
+                } else {
+                    lease.quarantine();
+                }
+                return Err(e);
+            }
+            Err(_) => {
+                lease.quarantine();
+                return Err(StatementFailure::refused("protocol tx timed out"));
+            }
+        };
+        match tokio::time::timeout(
+            self.pool.timeouts.statement,
+            lease.client().batch_execute("COMMIT"),
+        )
+        .await
+        {
+            Ok(Ok(())) => {
+                if !lease.is_closed() {
+                    lease.keep();
+                } else {
+                    lease.quarantine();
+                }
+                Ok(value)
+            }
+            Ok(Err(e)) => {
+                let code = e.as_db_error().map(|d| d.code().code());
+                if commit_failure_observation(code) == CommitObservation::RolledBack
+                    && !lease.is_closed()
+                {
+                    lease.keep();
+                } else {
+                    lease.quarantine();
+                }
+                Err(StatementFailure::from_db(&e))
+            }
+            Err(_) => {
+                lease.quarantine();
+                Err(StatementFailure::refused("protocol tx commit timed out"))
+            }
+        }
+    }
+
+    pub(crate) async fn lookup_protocol_operation(
+        &self,
+        scope: &str,
+        operation: OperationId,
+        command: ReceiptCommand,
+    ) -> Result<bool, StatementFailure> {
+        let op_hex = operation_hex(operation);
+        let lock = format!("setjoin-protocol-command:{scope}:{op_hex}");
+        let preamble = Preamble {
+            mailbox: String::new(),
+            actor: String::new(),
+            agent_grant_id: String::new(),
+            operation_id: None,
+            audit_keys: None,
+            lock_key: Some(lock),
+        };
+        let rows = execute_read_pipeline(
+            &self.pool,
+            &preamble,
+            "SELECT EXISTS(SELECT 1 FROM public.rust_operation_receipts \
+              WHERE operation_id = substr(encode(digest($1::text || ':' || $2::text, 'sha256'), 'hex'), 1, 32)::uuid \
+                AND family = $3 AND command = $4)",
+            &[
+                (&op_hex, Type::TEXT),
+                (&scope, Type::TEXT),
+                (&command.family, Type::TEXT),
+                (&command.command, Type::TEXT),
+            ],
+            None,
+        )
+        .await?;
+        Ok(rows.first().is_some_and(|r| r.get::<_, bool>(0)))
+    }
+}
+
+pub(crate) async fn run_pool_read_iterated(
+    pool: &SetjoinPool,
+    preamble: &Preamble,
+    sql: &'static str,
+    params: &[Param<'_>],
+) -> Result<Vec<Row>, StatementFailure> {
+    let lease = begin_read_only_with_retry(pool, preamble).await?;
+    let rows = run_interactive_iterated(&lease, sql, params).await;
+    let end = if rows.is_ok() { "COMMIT" } else { "ROLLBACK" };
+    // Preserve rows already delivered by read-only iteration. Only a confirmed
+    // transaction end makes the connection safe to return to the pool.
+    if !lease.is_closed()
+        && matches!(
+            tokio::time::timeout(pool.timeouts.statement, lease.client().batch_execute(end)).await,
+            Ok(Ok(()))
+        )
+        && !lease.is_closed()
+    {
+        lease.keep();
+    } else {
+        lease.quarantine();
+    }
+    rows
+}
+
+pub(crate) enum PoolUserCmdErr {
+    Clean(StatementFailure),
+    TransportOrTimeout(StatementFailure),
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_pool_user_command_inner<T, P, PF, D, F, Fut>(
+    pool: &SetjoinPool,
+    audit_keys: &Option<Arc<AuditKeys>>,
+    user_receipt: Option<ReceiptCommand>,
+    user: ActorId,
+    operation: OperationId,
+    sql: &'static str,
+    params: &[Param<'_>],
+    prepare: P,
+    decode: D,
+    tail: F,
+    proof_timeout: Option<Duration>,
+) -> CommandOutcome<T, StatementFailure>
+where
+    P: FnOnce(&[Row]) -> PF,
+    PF: std::future::Future<Output = Result<Option<crate::ProvenStatement>, StatementFailure>>,
+    D: FnOnce(&[Row]) -> Result<T, StatementFailure>,
+    F: FnOnce(&T) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    if let Err(e) = admit(sql).map_err(StatementFailure::refused) {
+        return CommandOutcome::RolledBack(Rejection::Statement(e));
+    }
+    let encoded = match pre_encode_params(params) {
+        Ok(p) => p,
+        Err(e) => return CommandOutcome::RolledBack(Rejection::Statement(e)),
+    };
+    let user_str = user.decimal();
+    let op_hex = operation_hex(operation);
+    let lock = format!("setjoin-auth-command:{user_str}:{op_hex}");
+    let preamble = Preamble {
+        mailbox: String::new(),
+        actor: user_str.clone(),
+        agent_grant_id: String::new(),
+        operation_id: Some(op_hex.clone()),
+        audit_keys: audit_keys.clone(),
+        lock_key: Some(lock),
+    };
+    let begin_deadline = Instant::now() + pool.timeouts.statement;
+    let lease = match begin_write_with_retry(pool, &preamble, begin_deadline).await {
+        Ok(l) => l,
+        Err(r) => return CommandOutcome::RolledBack(r),
+    };
+
+    let typed: Vec<Param<'_>> = encoded.iter().map(|p| p.as_param()).collect();
+    let phase1 = async {
+        run_interactive_statement(&lease, sql, &typed, false)
+            .await
+            .map(|(rows, _)| rows)
+            .map_err(|err| {
+                let transport = err.is_transport_loss() || lease.is_closed();
+                let f = err.into_failure();
+                if transport {
+                    PoolUserCmdErr::TransportOrTimeout(f)
+                } else {
+                    PoolUserCmdErr::Clean(f)
+                }
+            })
+    };
+    async fn finish_and_decode_user_cmd<T, D>(
+        lease: &ManagedLease,
+        op_hex: &str,
+        user_str: &str,
+        user_receipt: Option<ReceiptCommand>,
+        rows: Vec<Row>,
+        proven: Option<crate::ProvenStatement>,
+        decode: D,
+    ) -> Result<T, PoolUserCmdErr>
+    where
+        D: FnOnce(&[Row]) -> Result<T, StatementFailure>,
+    {
+        let rows = if let Some(proven) = proven {
+            let proven_params: Vec<Param<'_>> = proven
+                .params
+                .iter()
+                .map(|(v, t)| (v.as_ref() as &(dyn ToSql + Sync), t.clone()))
+                .collect();
+            run_interactive_statement(lease, proven.sql, &proven_params, false)
+                .await
+                .map(|(r, _)| r)
+                .map_err(|err| {
+                    let transport = err.is_transport_loss() || lease.is_closed();
+                    let f = err.into_failure();
+                    if transport {
+                        PoolUserCmdErr::TransportOrTimeout(f)
+                    } else {
+                        PoolUserCmdErr::Clean(f)
+                    }
+                })?
+        } else {
+            rows
+        };
+        let value = decode(&rows).map_err(PoolUserCmdErr::Clean)?;
+        if let Some(receipt) = user_receipt {
+            lease
+                .client()
+                .query_typed(
+                    "INSERT INTO public.rust_operation_receipts(operation_id,family,command) \
+                     VALUES(substr(encode(digest($1::text || ':' || $2::text,'sha256'),'hex'),1,32)::uuid,$3,$4)",
+                    &[
+                        (&op_hex, Type::TEXT),
+                        (&user_str, Type::TEXT),
+                        (&receipt.family, Type::TEXT),
+                        (&receipt.command, Type::TEXT),
+                    ],
+                )
+                .await
+                .map_err(|e| {
+                    let f = StatementFailure::from_db(&e);
+                    if e.as_db_error().is_none() || lease.is_closed() {
+                        PoolUserCmdErr::TransportOrTimeout(f)
+                    } else {
+                        PoolUserCmdErr::Clean(f)
+                    }
+                })?;
+        }
+        Ok(value)
+    }
+
+    let result = if let Some(proof_bound) = proof_timeout {
+        match tokio::time::timeout(pool.timeouts.statement, phase1).await {
+            Err(_) => Err(PoolUserCmdErr::TransportOrTimeout(
+                StatementFailure::refused("user command timed out"),
+            )),
+            Ok(Err(e)) => Err(e),
+            Ok(Ok(rows)) => {
+                let bound = proof_bound.max(pool.timeouts.statement);
+                match tokio::time::timeout(bound, prepare(&rows)).await {
+                    Err(_) => Err(PoolUserCmdErr::TransportOrTimeout(
+                        StatementFailure::refused("user command proof timed out"),
+                    )),
+                    Ok(Err(e)) => Err(PoolUserCmdErr::Clean(e)),
+                    Ok(Ok(proven)) => {
+                        match tokio::time::timeout(
+                            pool.timeouts.statement,
+                            finish_and_decode_user_cmd(
+                                &lease,
+                                &op_hex,
+                                &user_str,
+                                user_receipt,
+                                rows,
+                                proven,
+                                decode,
+                            ),
+                        )
+                        .await
+                        {
+                            Ok(r) => r,
+                            Err(_) => Err(PoolUserCmdErr::TransportOrTimeout(
+                                StatementFailure::refused("user command timed out"),
+                            )),
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        let combined = async {
+            let rows = phase1.await?;
+            let proven = prepare(&rows).await.map_err(PoolUserCmdErr::Clean)?;
+            finish_and_decode_user_cmd(
+                &lease,
+                &op_hex,
+                &user_str,
+                user_receipt,
+                rows,
+                proven,
+                decode,
+            )
+            .await
+        };
+        match tokio::time::timeout(pool.timeouts.statement, combined).await {
+            Ok(r) => r,
+            Err(_) => Err(PoolUserCmdErr::TransportOrTimeout(
+                StatementFailure::refused("user command timed out"),
+            )),
+        }
+    };
+
+    let value = match result {
+        Ok(v) => v,
+        Err(PoolUserCmdErr::Clean(e)) => {
+            if !lease.is_closed()
+                && matches!(
+                    tokio::time::timeout(
+                        pool.timeouts.statement,
+                        lease.client().batch_execute("ROLLBACK"),
+                    )
+                    .await,
+                    Ok(Ok(()))
+                )
+                && !lease.is_closed()
+            {
+                lease.keep();
+            } else {
+                lease.quarantine();
+            }
+            return CommandOutcome::RolledBack(Rejection::Statement(e));
+        }
+        Err(PoolUserCmdErr::TransportOrTimeout(e)) => {
+            lease.quarantine();
+            return CommandOutcome::RolledBack(Rejection::Statement(e));
+        }
+    };
+
+    let _ = tokio::time::timeout(pool.timeouts.statement, tail(&value)).await;
+    match tokio::time::timeout(
+        pool.timeouts.statement,
+        lease.client().batch_execute("COMMIT"),
+    )
+    .await
+    {
+        Ok(Ok(())) => {
+            if !lease.is_closed() {
+                lease.keep();
+            } else {
+                lease.quarantine();
+            }
+            CommandOutcome::Committed(value)
+        }
+        Ok(Err(e)) => {
+            let code = e.as_db_error().map(|d| d.code().code());
+            if commit_failure_observation(code) == CommitObservation::RolledBack {
+                let code = code.unwrap_or("").to_owned();
+                if !lease.is_closed() {
+                    lease.keep();
+                } else {
+                    lease.quarantine();
+                }
+                CommandOutcome::RolledBack(Rejection::CommitRefused(code))
+            } else {
+                lease.quarantine();
+                CommandOutcome::Unknown { operation }
+            }
+        }
+        Err(_) => {
+            lease.quarantine();
+            CommandOutcome::Unknown { operation }
+        }
+    }
+}
 
 /// Pre-authentication `BEGIN READ ONLY` transaction handle minted strictly via
 /// [`AdminWorkerPool`] for login/OIDC/SAML/Basic/Kerberos/WebAuthn credential
 /// proofs without exposing a `users` password-hash dump helper to `setjoin_app`.
 ///
 /// Zero mutating methods; PG enforces SQLSTATE `25006`.
-#[cfg(feature = "mint")]
+#[cfg(any(feature = "mint", feature = "worker-pool"))]
 #[must_use = "pre-auth read transactions must be finished"]
 pub struct PreAuthReadTx {
     lease: ManagedLease,
 }
 
-#[cfg(feature = "mint")]
+#[cfg(any(feature = "mint", feature = "worker-pool"))]
 impl PreAuthReadTx {
     /// Execute one admitted `SELECT` inside the `BEGIN READ ONLY` pre-auth tx.
     pub async fn query(
@@ -3314,6 +3977,22 @@ impl PreAuthReadTx {
         self.query(contract.sql, &params).await
     }
 
+    /// Execute a static [`SqlContract`] scoped strictly to [`SqlScope::AuthPreScope`]
+    /// with frozen-Go `Rows.Err`-ignored row-iteration semantics.
+    pub async fn query_iterated_contract(
+        &mut self,
+        contract: &'static SqlContract,
+        values: &[&(dyn ToSql + Sync)],
+    ) -> Result<Vec<Row>, StatementFailure> {
+        check_contract_scope(
+            contract,
+            &[SqlScope::AuthPreScope],
+            "contract scope mismatch for PreAuthReadTx::query_iterated_contract",
+        )?;
+        let params = zip_contract_params(contract, values)?;
+        run_interactive_iterated(&self.lease, contract.sql, &params).await
+    }
+
     /// Close the read-only transaction cleanly and return the connection to the pool.
     pub async fn finish(self) -> Result<(), StatementFailure> {
         match self.lease.client().batch_execute("COMMIT").await {
@@ -3337,20 +4016,34 @@ impl PreAuthReadTx {
 /// `setjoin_worker`, `BYPASSRLS`) restricted strictly to:
 /// - verified admin transactions (`AdminReadTx`, `AdminSensitiveRead`,
 ///   `AdminWriteTx<Unaudited->Audited>`) gated on [`VerifiedAdmin`], and
-/// - read-only pre-authentication credential proofs ([`PreAuthReadTx`]).
+/// - read-only pre-authentication credential proofs ([`PreAuthReadTx`]) and
+///   contract-verified `AuthDb` worker operations.
 ///
-/// Gated behind the `mint` Cargo feature (never exposed to `crates/domains/*`,
-/// and never exposes `WorkerTx`), keeping `setjoin-authz` out of
-/// `WORKER_POOL_FEATURE_ALLOWLIST` (#546a).
-#[cfg(feature = "mint")]
+/// Gated behind `mint` or `worker-pool` Cargo features (never exposed to
+/// `crates/domains/*`, and never exposes `WorkerTx`), keeping `setjoin-authz`
+/// out of `WORKER_POOL_FEATURE_ALLOWLIST` (#546a).
+#[cfg(any(feature = "mint", feature = "worker-pool"))]
 #[derive(Clone)]
 pub struct AdminWorkerPool {
     pool: SetjoinPool,
     audit_keys: Option<Arc<AuditKeys>>,
 }
 
-#[cfg(feature = "mint")]
+#[cfg(any(feature = "mint", feature = "worker-pool"))]
 impl AdminWorkerPool {
+    pub(crate) fn into_inner(self) -> WorkerAuthInner {
+        WorkerAuthInner {
+            pool: self.pool,
+            audit_keys: self.audit_keys,
+        }
+    }
+
+    pub(crate) fn as_inner(&self) -> WorkerAuthInner {
+        WorkerAuthInner {
+            pool: self.pool.clone(),
+            audit_keys: self.audit_keys.clone(),
+        }
+    }
     /// Construct an `AdminWorkerPool` from `DB_WORKER_DSN` with default timeouts.
     pub fn from_dsn(dsn: &str, max_size: usize) -> Result<Self, ConfigError> {
         Self::from_dsn_with(dsn, max_size, Timeouts::resolved())
@@ -3383,6 +4076,10 @@ impl AdminWorkerPool {
             audit_hmac: audit_hmac_key,
         }));
         self
+    }
+
+    pub fn has_audit_keys(&self) -> bool {
+        self.audit_keys.is_some()
     }
 
     fn admin_preamble(
@@ -3655,6 +4352,121 @@ impl AdminWorkerPool {
         self.run_pre_auth_read_pipelined(contract.sql, &params)
             .await
     }
+
+    /// Run a 1-RTT pipelined `BEGIN READ ONLY` [`SqlContract`] scoped strictly
+    /// to [`SqlScope::WorkerBypass`] on `setjoin_worker` (`BYPASSRLS`).
+    pub async fn run_worker_read_contract(
+        &self,
+        contract: &'static SqlContract,
+        values: &[&(dyn ToSql + Sync)],
+    ) -> Result<Vec<Row>, StatementFailure> {
+        check_contract_scope(
+            contract,
+            &[SqlScope::WorkerBypass],
+            "contract scope mismatch for AdminWorkerPool::run_worker_read_contract",
+        )?;
+        let params = zip_contract_params(contract, values)?;
+        self.as_inner()
+            .run_worker_read_pipelined(contract.sql, &params)
+            .await
+    }
+
+    /// Run a `BEGIN READ ONLY` [`SqlContract`] scoped strictly to
+    /// [`SqlScope::WorkerBypass`] with deferred row-iteration semantics.
+    pub async fn run_worker_read_iterated_contract(
+        &self,
+        contract: &'static SqlContract,
+        values: &[&(dyn ToSql + Sync)],
+    ) -> Result<Vec<Row>, StatementFailure> {
+        check_contract_scope(
+            contract,
+            &[SqlScope::WorkerBypass],
+            "contract scope mismatch for AdminWorkerPool::run_worker_read_iterated_contract",
+        )?;
+        let params = zip_contract_params(contract, values)?;
+        self.as_inner()
+            .run_pre_auth_read_iterated(contract.sql, &params)
+            .await
+    }
+
+    /// Execute a validated [`crate::ProvenContract`] scoped strictly to
+    /// [`SqlScope::WorkerBypass`] as a `BEGIN READ WRITE` user-attributed
+    /// worker transaction with optional commit receipt.
+    pub async fn run_worker_proven_contract<T, D>(
+        &self,
+        user: ActorId,
+        operation: OperationId,
+        receipt: Option<ReceiptCommand>,
+        proven: crate::ProvenContract,
+        decode: D,
+    ) -> CommandOutcome<T, StatementFailure>
+    where
+        D: FnOnce(&[Row]) -> Result<T, StatementFailure>,
+    {
+        if let Err(e) = check_contract_scope(
+            proven.contract(),
+            &[SqlScope::WorkerBypass],
+            "contract scope mismatch for AdminWorkerPool::run_worker_proven_contract",
+        ) {
+            return CommandOutcome::RolledBack(Rejection::Statement(e));
+        }
+        let stmt = match proven.into_statement(SqlScope::WorkerBypass) {
+            Ok(s) => s,
+            Err(e) => return CommandOutcome::RolledBack(Rejection::Statement(e)),
+        };
+        let params: Vec<Param<'_>> = stmt
+            .params
+            .iter()
+            .map(|(v, t)| (v.as_ref() as &(dyn ToSql + Sync), t.clone()))
+            .collect();
+        run_pool_user_command_inner(
+            &self.pool,
+            &self.audit_keys,
+            receipt,
+            user,
+            operation,
+            stmt.sql,
+            &params,
+            |_| std::future::ready(Ok(None)),
+            decode,
+            |_| std::future::ready(()),
+            None,
+        )
+        .await
+    }
+
+    /// Execute an autocommit [`SqlScope::WorkerBypass`] query contract.
+    pub async fn protocol_query_contract(
+        &self,
+        contract: &'static SqlContract,
+        values: &[&(dyn ToSql + Sync)],
+    ) -> Result<Vec<Row>, StatementFailure> {
+        check_contract_scope(
+            contract,
+            &[SqlScope::WorkerBypass],
+            "contract scope mismatch for AdminWorkerPool::protocol_query_contract",
+        )?;
+        let params = zip_contract_params(contract, values)?;
+        self.as_inner().protocol_query(contract.sql, &params).await
+    }
+
+    /// Execute an autocommit [`SqlScope::WorkerBypass`] statement contract.
+    pub async fn protocol_statement_contract(
+        &self,
+        contract: &'static SqlContract,
+        values: &[&(dyn ToSql + Sync)],
+    ) -> Result<(), StatementFailure> {
+        check_contract_scope(
+            contract,
+            &[SqlScope::WorkerBypass],
+            "contract scope mismatch for AdminWorkerPool::protocol_statement_contract",
+        )?;
+        let params = zip_contract_params(contract, values)?;
+        self.as_inner()
+            .protocol_query(contract.sql, &params)
+            .await
+            .map(|_| ())
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3723,6 +4535,10 @@ impl WorkerPool {
         self
     }
 
+    pub fn has_audit_keys(&self) -> bool {
+        self.audit_keys.is_some()
+    }
+
     /// Derive a dedicated session-capable [`crate::workers::WorkerDatabase`]
     /// inheriting this boot-verified `WorkerPool`'s DSN and audit keys (#551).
     pub fn worker_database(&self) -> Result<crate::workers::WorkerDatabase, String> {
@@ -3740,7 +4556,6 @@ impl WorkerPool {
     /// Derive a narrow, capability-gated [`AdminWorkerPool`] sharing this
     /// `WorkerPool`'s underlying connection pool and audit keys for
     /// composition-root `TxFactory` wiring (#546a).
-    #[cfg(feature = "mint")]
     pub fn admin_pool(&self) -> AdminWorkerPool {
         AdminWorkerPool {
             pool: self.pool.clone(),
@@ -3943,10 +4758,33 @@ impl WorkerPool {
         &self,
         timeout: Duration,
     ) -> Result<WorkerTx, StatementFailure> {
+        self.begin_read_write_bounded_with(timeout, None, None)
+            .await
+    }
+
+    /// Begin a `BEGIN READ WRITE` worker transaction with bounded
+    /// `SET LOCAL statement_timeout`, optional
+    /// `SET LOCAL idle_in_transaction_session_timeout`, and optional
+    /// `SET LOCAL lock_timeout` (all clamped to `1ms..=600s`).
+    pub async fn begin_read_write_bounded_with(
+        &self,
+        timeout: Duration,
+        idle_in_tx_timeout: Option<Duration>,
+        lock_timeout: Option<Duration>,
+    ) -> Result<WorkerTx, StatementFailure> {
         let clamped = timeout.clamp(Duration::from_millis(1), MAX_BOUNDED_WORKER_TIMEOUT);
+        let max_ms = MAX_BOUNDED_WORKER_TIMEOUT.as_millis();
+        let idle_ms = idle_in_tx_timeout.map(|d| d.as_millis().clamp(1, max_ms) as u32);
+        let lock_ms = lock_timeout.map(|d| d.as_millis().clamp(1, max_ms) as u32);
         let preamble = self.worker_preamble();
         let preamble_step = preamble.to_step()?;
-        let begin_sql = build_begin_sql("BEGIN READ WRITE", clamped, self.pool.plan_cache_hint);
+        let begin_sql = crate::pipeline::build_begin_sql_with_timeouts(
+            "BEGIN READ WRITE",
+            clamped,
+            idle_ms,
+            lock_ms,
+            self.pool.plan_cache_hint,
+        );
         let handshake_budget = (self.pool.timeouts.statement * 2).max(Duration::from_secs(5));
         let deadline = Instant::now() + handshake_budget;
 

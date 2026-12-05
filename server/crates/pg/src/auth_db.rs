@@ -2,17 +2,21 @@
 //!
 //! Splits post-authentication user-scoped operations (`AppPool` / `setjoin_app`,
 //! `NOBYPASSRLS` with `SET LOCAL app.current_user_id`) from pre-authentication
-//! credential proofs and cross-tenant identity transitions (`WorkerPool` /
+//! credential proofs and cross-tenant identity transitions (`AdminWorkerPool` /
 //! `setjoin_worker`, `BYPASSRLS`) strictly by [`SqlContract::scope`].
 //!
-//! Construction is gated behind the `mint` Cargo feature so domain crates
-//! (`crates/domains/*`) can hold `&AuthDb` without being able to mint or
+//! Construction is gated behind `mint | worker-pool` Cargo features so domain
+//! crates (`crates/domains/*`) can hold `&AuthDb` without being able to mint or
 //! substitute raw pools or `ScopedExecutor`s.
 #![forbid(unsafe_code)]
 
+#[cfg(any(feature = "mint", feature = "worker-pool"))]
+use crate::AdminWorkerPool;
 use crate::{
-    CommandOutcome, Param, ProvenStatement, ReceiptCommand, Rejection, Row, ScopedExecutor,
-    SqlContract, SqlScope, StatementFailure, ToSql, Type,
+    capability::{run_pool_read_iterated, run_pool_user_command_inner, WorkerAuthInner},
+    pipeline::{execute_read_pipeline, Preamble},
+    AppPool, CommandOutcome, Param, ProvenStatement, ReceiptCommand, Rejection, Row,
+    ScopedExecutor, SqlContract, SqlScope, StatementFailure, ToSql, Type,
 };
 use setjoin_contracts::ids::{ActorId, OperationId};
 use std::future::Future;
@@ -41,7 +45,15 @@ impl ProvenContract {
         self
     }
 
-    fn into_statement(self, parent_scope: SqlScope) -> Result<ProvenStatement, StatementFailure> {
+    #[cfg(any(feature = "mint", feature = "worker-pool"))]
+    pub(crate) fn contract(&self) -> &'static SqlContract {
+        self.contract
+    }
+
+    pub(crate) fn into_statement(
+        self,
+        parent_scope: SqlScope,
+    ) -> Result<ProvenStatement, StatementFailure> {
         let allowed = match parent_scope {
             SqlScope::UserScoped => self.contract.scope == SqlScope::UserScoped,
             SqlScope::WorkerBypass => {
@@ -118,6 +130,21 @@ fn validate_params(
     Ok(())
 }
 
+#[derive(Clone)]
+#[cfg_attr(not(any(feature = "mint", feature = "worker-pool")), allow(dead_code))]
+enum AuthDbBackend {
+    #[cfg_attr(not(feature = "mint"), allow(dead_code))]
+    Executors {
+        app: ScopedExecutor,
+        worker: ScopedExecutor,
+    },
+    Pools {
+        app: AppPool,
+        worker: WorkerAuthInner,
+        user_receipt: Option<ReceiptCommand>,
+    },
+}
+
 /// Dual-pool contract-gated database authority for `setjoin-identity`.
 ///
 /// - [`SqlScope::UserScoped`] runs exclusively on the `setjoin_app` pool
@@ -126,44 +153,83 @@ fn validate_params(
 ///   on the private `setjoin_worker` pool (`BYPASSRLS`).
 #[derive(Clone)]
 pub struct AuthDb {
-    app: ScopedExecutor,
-    worker: ScopedExecutor,
+    backend: AuthDbBackend,
 }
 
 impl AuthDb {
     /// Construct an [`AuthDb`] from explicit request (`setjoin_app`) and
+    /// private pre-auth/worker (`setjoin_worker`) capability pools.
+    #[cfg(any(feature = "mint", feature = "worker-pool"))]
+    pub fn from_pools(app: AppPool, worker: AdminWorkerPool) -> Self {
+        Self {
+            backend: AuthDbBackend::Pools {
+                app,
+                worker: worker.into_inner(),
+                user_receipt: None,
+            },
+        }
+    }
+
+    /// Construct an [`AuthDb`] from explicit request (`setjoin_app`) and
     /// private pre-auth/worker (`setjoin_worker`) executors.
     #[cfg(feature = "mint")]
     pub fn from_executors(app: ScopedExecutor, worker: ScopedExecutor) -> Self {
-        Self { app, worker }
+        Self {
+            backend: AuthDbBackend::Executors { app, worker },
+        }
     }
 
     /// Attach trusted deployment encryption/audit GUC keys to both pools.
-    #[cfg(feature = "mint")]
+    #[cfg(any(feature = "mint", feature = "worker-pool"))]
     pub fn with_audit_keys(self, encryption_key: String, audit_hmac_key: String) -> Self {
-        Self {
-            app: self
-                .app
-                .with_audit_keys(encryption_key.clone(), audit_hmac_key.clone()),
-            worker: self.worker.with_audit_keys(encryption_key, audit_hmac_key),
+        match self.backend {
+            AuthDbBackend::Executors { app, worker } => Self {
+                backend: AuthDbBackend::Executors {
+                    app: app.with_audit_keys(encryption_key.clone(), audit_hmac_key.clone()),
+                    worker: worker.with_audit_keys(encryption_key, audit_hmac_key),
+                },
+            },
+            AuthDbBackend::Pools {
+                app,
+                worker,
+                user_receipt,
+            } => Self {
+                backend: AuthDbBackend::Pools {
+                    app: app.with_audit_keys(encryption_key.clone(), audit_hmac_key.clone()),
+                    worker: worker.with_audit_keys(encryption_key, audit_hmac_key),
+                    user_receipt,
+                },
+            },
         }
     }
 
     /// Attach code-owned commit receipt metadata to subsequent user commands.
     pub fn with_user_receipt(&self, command: ReceiptCommand) -> Self {
-        Self {
-            app: self.app.clone().with_user_receipt(command),
-            worker: self.worker.clone().with_user_receipt(command),
+        match &self.backend {
+            AuthDbBackend::Executors { app, worker } => Self {
+                backend: AuthDbBackend::Executors {
+                    app: app.clone().with_user_receipt(command),
+                    worker: worker.clone().with_user_receipt(command),
+                },
+            },
+            AuthDbBackend::Pools { app, worker, .. } => Self {
+                backend: AuthDbBackend::Pools {
+                    app: app.clone(),
+                    worker: worker.clone(),
+                    user_receipt: Some(command),
+                },
+            },
         }
     }
 
-    fn select_user_pool(
-        &self,
+    fn select_user_executor<'a>(
+        app: &'a ScopedExecutor,
+        worker: &'a ScopedExecutor,
         contract: &'static SqlContract,
-    ) -> Result<&ScopedExecutor, StatementFailure> {
+    ) -> Result<&'a ScopedExecutor, StatementFailure> {
         match contract.scope {
-            SqlScope::UserScoped => Ok(&self.app),
-            SqlScope::WorkerBypass => Ok(&self.worker),
+            SqlScope::UserScoped => Ok(app),
+            SqlScope::WorkerBypass => Ok(worker),
             other => Err(StatementFailure::refused_owned(format!(
                 "contract '{}' scope {} is not allowed for user commands",
                 contract.id,
@@ -172,14 +238,22 @@ impl AuthDb {
         }
     }
 
-    fn select_pre_auth_pool(
-        &self,
-        contract: &'static SqlContract,
-    ) -> Result<&ScopedExecutor, StatementFailure> {
+    fn check_pre_auth_scope(contract: &'static SqlContract) -> Result<(), StatementFailure> {
         match contract.scope {
-            SqlScope::AuthPreScope | SqlScope::WorkerBypass => Ok(&self.worker),
+            SqlScope::AuthPreScope | SqlScope::WorkerBypass => Ok(()),
             other => Err(StatementFailure::refused_owned(format!(
                 "contract '{}' scope {} is not allowed for pre-auth reads",
+                contract.id,
+                other.as_str(),
+            ))),
+        }
+    }
+
+    fn check_user_scope(contract: &'static SqlContract) -> Result<(), StatementFailure> {
+        match contract.scope {
+            SqlScope::UserScoped | SqlScope::WorkerBypass => Ok(()),
+            other => Err(StatementFailure::refused_owned(format!(
+                "contract '{}' scope {} is not allowed for user commands",
                 contract.id,
                 other.as_str(),
             ))),
@@ -194,8 +268,15 @@ impl AuthDb {
         params: &[Param<'_>],
     ) -> Result<Vec<Row>, StatementFailure> {
         validate_params(contract, params)?;
-        let pool = self.select_pre_auth_pool(contract)?;
-        pool.read_tx_read_only(contract.sql, params).await
+        Self::check_pre_auth_scope(contract)?;
+        match &self.backend {
+            AuthDbBackend::Executors { worker, .. } => {
+                worker.read_tx_read_only(contract.sql, params).await
+            }
+            AuthDbBackend::Pools { worker, .. } => {
+                worker.run_worker_read_pipelined(contract.sql, params).await
+            }
+        }
     }
 
     /// Run a pre-auth or worker `BEGIN READ ONLY` `SELECT` [`SqlContract`] with
@@ -206,8 +287,19 @@ impl AuthDb {
         params: &[Param<'_>],
     ) -> Result<Vec<Row>, StatementFailure> {
         validate_params(contract, params)?;
-        let pool = self.select_pre_auth_pool(contract)?;
-        pool.read_tx_read_only_iterated(contract.sql, params).await
+        Self::check_pre_auth_scope(contract)?;
+        match &self.backend {
+            AuthDbBackend::Executors { worker, .. } => {
+                worker
+                    .read_tx_read_only_iterated(contract.sql, params)
+                    .await
+            }
+            AuthDbBackend::Pools { worker, .. } => {
+                worker
+                    .run_pre_auth_read_iterated(contract.sql, params)
+                    .await
+            }
+        }
     }
 
     /// Run an actor-scoped read-only `SELECT` [`SqlContract`] with
@@ -220,8 +312,33 @@ impl AuthDb {
         params: &[Param<'_>],
     ) -> Result<Vec<Row>, StatementFailure> {
         validate_params(contract, params)?;
-        let pool = self.select_user_pool(contract)?;
-        pool.read_user_scoped(actor, contract.sql, params).await
+        Self::check_user_scope(contract)?;
+        match &self.backend {
+            AuthDbBackend::Executors { app, worker } => {
+                let pool = Self::select_user_executor(app, worker, contract)?;
+                pool.read_user_scoped(actor, contract.sql, params).await
+            }
+            AuthDbBackend::Pools { app, worker, .. } => match contract.scope {
+                SqlScope::UserScoped => {
+                    let preamble = Preamble {
+                        mailbox: String::new(),
+                        actor: actor.decimal(),
+                        agent_grant_id: String::new(),
+                        operation_id: None,
+                        audit_keys: app.audit_keys_arc().clone(),
+                        lock_key: None,
+                    };
+                    execute_read_pipeline(app.setjoin_pool(), &preamble, contract.sql, params, None)
+                        .await
+                }
+                SqlScope::WorkerBypass => {
+                    worker
+                        .run_worker_user_scoped_read_pipelined(actor, contract.sql, params)
+                        .await
+                }
+                _ => unreachable!("checked by check_user_scope"),
+            },
+        }
     }
 
     /// Run an actor-scoped `SELECT` [`SqlContract`] with Go-compatible
@@ -233,9 +350,34 @@ impl AuthDb {
         params: &[Param<'_>],
     ) -> Result<Vec<Row>, StatementFailure> {
         validate_params(contract, params)?;
-        let pool = self.select_user_pool(contract)?;
-        pool.read_user_scoped_iterated(actor, contract.sql, params)
-            .await
+        Self::check_user_scope(contract)?;
+        match &self.backend {
+            AuthDbBackend::Executors { app, worker } => {
+                let pool = Self::select_user_executor(app, worker, contract)?;
+                pool.read_user_scoped_iterated(actor, contract.sql, params)
+                    .await
+            }
+            AuthDbBackend::Pools { app, worker, .. } => match contract.scope {
+                SqlScope::UserScoped => {
+                    let preamble = Preamble {
+                        mailbox: String::new(),
+                        actor: actor.decimal(),
+                        agent_grant_id: String::new(),
+                        operation_id: None,
+                        audit_keys: app.audit_keys_arc().clone(),
+                        lock_key: None,
+                    };
+                    run_pool_read_iterated(app.setjoin_pool(), &preamble, contract.sql, params)
+                        .await
+                }
+                SqlScope::WorkerBypass => {
+                    worker
+                        .run_worker_user_scoped_read_iterated(actor, contract.sql, params)
+                        .await
+                }
+                _ => unreachable!("checked by check_user_scope"),
+            },
+        }
     }
 
     /// Run an autocommit worker/pre-auth [`SqlContract`] returning rows.
@@ -252,7 +394,14 @@ impl AuthDb {
                 contract.scope.as_str(),
             )));
         }
-        self.worker.protocol_query(contract.sql, params).await
+        match &self.backend {
+            AuthDbBackend::Executors { worker, .. } => {
+                worker.protocol_query(contract.sql, params).await
+            }
+            AuthDbBackend::Pools { worker, .. } => {
+                worker.protocol_query(contract.sql, params).await
+            }
+        }
     }
 
     /// Run an autocommit worker/pre-auth [`SqlContract`] discarding rows.
@@ -269,7 +418,15 @@ impl AuthDb {
                 contract.scope.as_str(),
             )));
         }
-        self.worker.protocol_statement(contract.sql, params).await
+        match &self.backend {
+            AuthDbBackend::Executors { worker, .. } => {
+                worker.protocol_statement(contract.sql, params).await
+            }
+            AuthDbBackend::Pools { worker, .. } => worker
+                .protocol_query(contract.sql, params)
+                .await
+                .map(|_| ()),
+        }
     }
 
     /// Run a scoped user command [`SqlContract`] (`UserScoped` -> `setjoin_app`;
@@ -285,15 +442,10 @@ impl AuthDb {
     where
         D: FnOnce(&[Row]) -> Result<T, StatementFailure>,
     {
-        if let Err(e) = validate_params(contract, params) {
-            return CommandOutcome::RolledBack(Rejection::Statement(e));
-        }
-        let pool = match self.select_user_pool(contract) {
-            Ok(p) => p,
-            Err(e) => return CommandOutcome::RolledBack(Rejection::Statement(e)),
-        };
-        pool.run_user_command(user, operation, contract.sql, params, decode)
-            .await
+        self.run_user_command_contract_with_tail(user, operation, contract, params, decode, |_| {
+            std::future::ready(())
+        })
+        .await
     }
 
     /// Run a scoped user command [`SqlContract`] with a pre-COMMIT tail hook.
@@ -315,12 +467,44 @@ impl AuthDb {
         if let Err(e) = validate_params(contract, params) {
             return CommandOutcome::RolledBack(Rejection::Statement(e));
         }
-        let pool = match self.select_user_pool(contract) {
-            Ok(p) => p,
-            Err(e) => return CommandOutcome::RolledBack(Rejection::Statement(e)),
-        };
-        pool.run_user_command_with_tail(user, operation, contract.sql, params, decode, tail)
-            .await
+        if let Err(e) = Self::check_user_scope(contract) {
+            return CommandOutcome::RolledBack(Rejection::Statement(e));
+        }
+        match &self.backend {
+            AuthDbBackend::Executors { app, worker } => {
+                let pool = match Self::select_user_executor(app, worker, contract) {
+                    Ok(p) => p,
+                    Err(e) => return CommandOutcome::RolledBack(Rejection::Statement(e)),
+                };
+                pool.run_user_command_with_tail(user, operation, contract.sql, params, decode, tail)
+                    .await
+            }
+            AuthDbBackend::Pools {
+                app,
+                worker,
+                user_receipt,
+            } => {
+                let (pool, keys) = match contract.scope {
+                    SqlScope::UserScoped => (app.setjoin_pool(), app.audit_keys_arc()),
+                    SqlScope::WorkerBypass => (&worker.pool, &worker.audit_keys),
+                    _ => unreachable!("checked by check_user_scope"),
+                };
+                run_pool_user_command_inner(
+                    pool,
+                    keys,
+                    *user_receipt,
+                    user,
+                    operation,
+                    contract.sql,
+                    params,
+                    |_| std::future::ready(Ok(None)),
+                    decode,
+                    tail,
+                    None,
+                )
+                .await
+            }
+        }
     }
 
     /// Run a locked read-then-prove-then-write command using cataloged
@@ -342,20 +526,56 @@ impl AuthDb {
         if let Err(e) = validate_params(proof_contract, params) {
             return CommandOutcome::RolledBack(Rejection::Statement(e));
         }
-        let pool = match self.select_user_pool(proof_contract) {
-            Ok(p) => p,
-            Err(e) => return CommandOutcome::RolledBack(Rejection::Statement(e)),
-        };
+        if let Err(e) = Self::check_user_scope(proof_contract) {
+            return CommandOutcome::RolledBack(Rejection::Statement(e));
+        }
         let parent_scope = proof_contract.scope;
-        pool.run_user_proof_command(
-            user,
-            operation,
-            proof_contract.sql,
-            params,
-            |rows| prove(rows)?.into_statement(parent_scope),
-            decode,
-        )
-        .await
+        match &self.backend {
+            AuthDbBackend::Executors { app, worker } => {
+                let pool = match Self::select_user_executor(app, worker, proof_contract) {
+                    Ok(p) => p,
+                    Err(e) => return CommandOutcome::RolledBack(Rejection::Statement(e)),
+                };
+                pool.run_user_proof_command(
+                    user,
+                    operation,
+                    proof_contract.sql,
+                    params,
+                    |rows| prove(rows)?.into_statement(parent_scope),
+                    decode,
+                )
+                .await
+            }
+            AuthDbBackend::Pools {
+                app,
+                worker,
+                user_receipt,
+            } => {
+                let (pool, keys) = match parent_scope {
+                    SqlScope::UserScoped => (app.setjoin_pool(), app.audit_keys_arc()),
+                    SqlScope::WorkerBypass => (&worker.pool, &worker.audit_keys),
+                    _ => unreachable!("checked by check_user_scope"),
+                };
+                run_pool_user_command_inner(
+                    pool,
+                    keys,
+                    *user_receipt,
+                    user,
+                    operation,
+                    proof_contract.sql,
+                    params,
+                    |rows| {
+                        std::future::ready(
+                            prove(rows).and_then(|p| p.into_statement(parent_scope).map(Some)),
+                        )
+                    },
+                    decode,
+                    |_| std::future::ready(()),
+                    None,
+                )
+                .await
+            }
+        }
     }
 
     /// Run a locked async proof command with a pre-COMMIT tail hook using
@@ -381,24 +601,59 @@ impl AuthDb {
         if let Err(e) = validate_params(proof_contract, params) {
             return CommandOutcome::RolledBack(Rejection::Statement(e));
         }
-        let pool = match self.select_user_pool(proof_contract) {
-            Ok(p) => p,
-            Err(e) => return CommandOutcome::RolledBack(Rejection::Statement(e)),
-        };
+        if let Err(e) = Self::check_user_scope(proof_contract) {
+            return CommandOutcome::RolledBack(Rejection::Statement(e));
+        }
         let parent_scope = proof_contract.scope;
-        pool.run_user_async_proof_command_with_tail(
-            user,
-            operation,
-            proof_contract.sql,
-            params,
-            |rows| {
-                let fut = prove(rows);
-                async move { fut.await?.into_statement(parent_scope) }
-            },
-            decode,
-            tail,
-        )
-        .await
+        match &self.backend {
+            AuthDbBackend::Executors { app, worker } => {
+                let pool = match Self::select_user_executor(app, worker, proof_contract) {
+                    Ok(p) => p,
+                    Err(e) => return CommandOutcome::RolledBack(Rejection::Statement(e)),
+                };
+                pool.run_user_async_proof_command_with_tail(
+                    user,
+                    operation,
+                    proof_contract.sql,
+                    params,
+                    |rows| {
+                        let fut = prove(rows);
+                        async move { fut.await?.into_statement(parent_scope) }
+                    },
+                    decode,
+                    tail,
+                )
+                .await
+            }
+            AuthDbBackend::Pools {
+                app,
+                worker,
+                user_receipt,
+            } => {
+                let (pool, keys) = match parent_scope {
+                    SqlScope::UserScoped => (app.setjoin_pool(), app.audit_keys_arc()),
+                    SqlScope::WorkerBypass => (&worker.pool, &worker.audit_keys),
+                    _ => unreachable!("checked by check_user_scope"),
+                };
+                run_pool_user_command_inner(
+                    pool,
+                    keys,
+                    *user_receipt,
+                    user,
+                    operation,
+                    proof_contract.sql,
+                    params,
+                    |rows| {
+                        let fut = prove(rows);
+                        async move { fut.await?.into_statement(parent_scope).map(Some) }
+                    },
+                    decode,
+                    tail,
+                    None,
+                )
+                .await
+            }
+        }
     }
 
     /// Like [`Self::run_user_async_proof_command_contract_with_tail`], with a
@@ -433,25 +688,60 @@ impl AuthDb {
         if let Err(e) = validate_params(proof_contract, params) {
             return CommandOutcome::RolledBack(Rejection::Statement(e));
         }
-        let pool = match self.select_user_pool(proof_contract) {
-            Ok(p) => p,
-            Err(e) => return CommandOutcome::RolledBack(Rejection::Statement(e)),
-        };
+        if let Err(e) = Self::check_user_scope(proof_contract) {
+            return CommandOutcome::RolledBack(Rejection::Statement(e));
+        }
         let parent_scope = proof_contract.scope;
-        pool.run_user_async_proof_command_with_proof_timeout_and_tail(
-            user,
-            operation,
-            proof_contract.sql,
-            params,
-            proof_timeout,
-            |rows| {
-                let fut = prove(rows);
-                async move { fut.await?.into_statement(parent_scope) }
-            },
-            decode,
-            tail,
-        )
-        .await
+        match &self.backend {
+            AuthDbBackend::Executors { app, worker } => {
+                let pool = match Self::select_user_executor(app, worker, proof_contract) {
+                    Ok(p) => p,
+                    Err(e) => return CommandOutcome::RolledBack(Rejection::Statement(e)),
+                };
+                pool.run_user_async_proof_command_with_proof_timeout_and_tail(
+                    user,
+                    operation,
+                    proof_contract.sql,
+                    params,
+                    proof_timeout,
+                    |rows| {
+                        let fut = prove(rows);
+                        async move { fut.await?.into_statement(parent_scope) }
+                    },
+                    decode,
+                    tail,
+                )
+                .await
+            }
+            AuthDbBackend::Pools {
+                app,
+                worker,
+                user_receipt,
+            } => {
+                let (pool, keys) = match parent_scope {
+                    SqlScope::UserScoped => (app.setjoin_pool(), app.audit_keys_arc()),
+                    SqlScope::WorkerBypass => (&worker.pool, &worker.audit_keys),
+                    _ => unreachable!("checked by check_user_scope"),
+                };
+                run_pool_user_command_inner(
+                    pool,
+                    keys,
+                    *user_receipt,
+                    user,
+                    operation,
+                    proof_contract.sql,
+                    params,
+                    |rows| {
+                        let fut = prove(rows);
+                        async move { fut.await?.into_statement(parent_scope).map(Some) }
+                    },
+                    decode,
+                    tail,
+                    Some(proof_timeout),
+                )
+                .await
+            }
+        }
     }
 
     /// Run an acknowledged anonymous protocol command (`WorkerBypass`).
@@ -479,9 +769,18 @@ impl AuthDb {
                 )),
             ));
         }
-        self.worker
-            .run_protocol_command(scope, operation, command, contract.sql, params, decode)
-            .await
+        match &self.backend {
+            AuthDbBackend::Executors { worker, .. } => {
+                worker
+                    .run_protocol_command(scope, operation, command, contract.sql, params, decode)
+                    .await
+            }
+            AuthDbBackend::Pools { worker, .. } => {
+                worker
+                    .run_protocol_command(scope, operation, command, contract.sql, params, decode)
+                    .await
+            }
+        }
     }
 
     /// Run an acknowledged receipt-free anonymous protocol transaction (`WorkerBypass`, #473).
@@ -502,9 +801,14 @@ impl AuthDb {
                 contract.scope.as_str(),
             )));
         }
-        self.worker
-            .run_protocol_tx(contract.sql, params, decode)
-            .await
+        match &self.backend {
+            AuthDbBackend::Executors { worker, .. } => {
+                worker.run_protocol_tx(contract.sql, params, decode).await
+            }
+            AuthDbBackend::Pools { worker, .. } => {
+                worker.run_protocol_tx(contract.sql, params, decode).await
+            }
+        }
     }
 
     /// Look up an anonymous protocol operation receipt on the worker pool.
@@ -514,8 +818,17 @@ impl AuthDb {
         operation: OperationId,
         command: ReceiptCommand,
     ) -> Result<bool, StatementFailure> {
-        self.worker
-            .lookup_protocol_operation(scope, operation, command)
-            .await
+        match &self.backend {
+            AuthDbBackend::Executors { worker, .. } => {
+                worker
+                    .lookup_protocol_operation(scope, operation, command)
+                    .await
+            }
+            AuthDbBackend::Pools { worker, .. } => {
+                worker
+                    .lookup_protocol_operation(scope, operation, command)
+                    .await
+            }
+        }
     }
 }
