@@ -510,24 +510,26 @@ and root `CancellationToken` cancellation tears down cleanly without `Drop::abor
   `current_setting('app.core_audit_written', true) = '1'`: returning
   `AdminReducerOutcome::Audited` (`AdminWriteTx<Audited>`, zero double-audit) iff `'1'`,
   or rollback-only `AdminReducerOutcome::NoOp` (`AdminRollbackOnlyTx`, no `.commit()`).
-- **Encapsulated `AdminWorkerPool` & `PreAuthReadTx` (`mint` feature):** minted from
-  `WorkerPool::admin_pool()` at binary composition roots without exposing `WorkerTx` or
-  `worker-pool` to `setjoin-authz` or domain crates; serves cross-tenant `AdminReadTx`,
-  `AdminSensitiveRead`, `AdminWriteTx`, and `BEGIN READ ONLY` `SqlScope::AuthPreScope`
-  pre-auth credential proofs.
+- **Encapsulated `AdminWorkerPool` & `PreAuthReadTx` (`mint | worker-pool` features):** minted from
+  `WorkerPool::admin_pool()` (`worker-pool` feature) at binary composition roots without exposing
+  `WorkerTx` or `worker-pool` to `setjoin-authz` or domain crates; serves cross-tenant `AdminReadTx`,
+  `AdminSensitiveRead`, `AdminWriteTx`, `BEGIN READ ONLY` `SqlScope::AuthPreScope`
+  pre-auth credential proofs, and contract-verified `SqlScope::WorkerBypass` queries/commands.
 - **Effect/lock safety & iterated reads:** `AppPool::run_{mailbox,user}_effect_write`
   enforces `SET LOCAL idle_in_transaction_session_timeout = 8000`, `<= 5s` peripheral body
   timeout, bounded concurrency semaphore, preamble advisory lock, and same-tx receipt
   insert (`lookup_{mailbox,user}_command`). `MailboxTx<ReadWrite>::prelock_mailbox_hierarchy`
   enforces `#481` `users FOR KEY SHARE -> mailboxes FOR UPDATE`. All `ReadOnly` handles
   expose `query_iterated_contract` preserving frozen-Go `Rows.Err` parity.
+  `WorkerPool::begin_read_write_bounded_with` adds transaction-local `idle_in_transaction_session_timeout`
+  and `lock_timeout` bounds alongside `statement_timeout`.
 - **Wave 1.8 Phase `546d` dual-pool `AuthDb` (`auth_db.rs`):** contract-gated facade for
   `setjoin-identity` routing `SqlScope::UserScoped` statements onto `AppPool` (`setjoin_app`,
   `NOBYPASSRLS`) with `SET LOCAL app.current_user_id`, `SqlScope::AuthPreScope` reads inside
   `BEGIN READ ONLY` on the private worker read seam (`setjoin_worker`, `BYPASSRLS`), and
-  `SqlScope::WorkerBypass` statements onto private `WorkerPool` (`setjoin_worker`), with
-  constructors gated behind `#[cfg(feature = "mint")]` so domain crates cannot mint credentials
-  or obtain `WorkerTx`.
+  `SqlScope::WorkerBypass` statements onto `AdminWorkerPool` (`setjoin_worker`), with
+  `from_pools` gated behind `mint | worker-pool` and the existing `from_executors` constructor
+  gated behind `mint`. Domain crates cannot mint credentials or obtain `WorkerTx`.
 - **Wave 1.8 Phase `546e` contract lock-in & 187-table live `FORCE RLS` matrix:**
   - `ScopedExecutor` and `WorkerDatabase` are hard-banned across `crates/domains/*/{src,tests}` (`WAVE_1_8_LEGACY_ALLOWLIST == {}`).
   - Narrow `ScopedExecutor` infrastructure seams retained strictly outside domain crates:
