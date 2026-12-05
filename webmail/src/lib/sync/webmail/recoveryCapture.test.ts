@@ -1,4 +1,4 @@
-import { expect, it, vi } from 'vitest';
+import { beforeEach, expect, it, vi } from 'vitest';
 import { fetchRecoveryBytes, recoveryReceiptGet } from '$lib/jmap/client';
 import type { OfflineDbBridge, RecoveryBlobBridge } from '$lib/native/types';
 import { SyncCoordinator } from '../core/coordinator';
@@ -6,14 +6,17 @@ import { createRecoveryCaptureAdapter } from './adapters/recoveryCapture';
 
 vi.mock('$lib/jmap/client', () => ({ fetchRecoveryBytes: vi.fn(), recoveryReceiptGet: vi.fn() }));
 
+beforeEach(() => vi.resetAllMocks());
+
+const sha = 'a'.repeat(64);
+const artifactIdentity = 'b'.repeat(64);
+const receipt = { id: '12', eligibility: 'received' as const, receivedAt: new Date().toISOString(), artifactIdentity,
+	receipt: { claims: { originalMessageId: '12', installationId: 'install', accountId: '7', rawMimeSha256: sha, rawMimeSize: '4',
+		timelineGeneration: '1', stateWatermark: '31', bootEpoch: 'boot', issuedAt: '', keyId: 'key', blobs: [] }, signature: 'signed' },
+	raw: { sha256: sha, size: '4', url: '/jmap/recovery-raw/7/12' }, blobs: [],
+};
+
 it('resumes opted-in recovery from the native offset and stored raw ETag after interruption', async () => {
-	const sha = 'a'.repeat(64);
-	const artifactIdentity = 'b'.repeat(64);
-	const receipt = { id: '12', eligibility: 'received' as const, receivedAt: new Date().toISOString(), artifactIdentity,
-		receipt: { claims: { originalMessageId: '12', installationId: 'install', accountId: '7', rawMimeSha256: sha, rawMimeSize: '4',
-			timelineGeneration: '1', stateWatermark: '31', bootEpoch: 'boot', issuedAt: '', keyId: 'key', blobs: [] }, signature: 'signed' },
-		raw: { sha256: sha, size: '4', url: '/jmap/recovery-raw/7/12' }, blobs: [],
-	};
 	vi.mocked(recoveryReceiptGet).mockResolvedValue({ accountId: '7', list: [receipt], notFound: [] });
 	let optedIn = false, covered = false, complete = false;
 	let offset = 0, etag: unknown = null;
@@ -66,4 +69,41 @@ it('resumes opted-in recovery from the native offset and stored raw ETag after i
 	await run(false);
 	expect(fetchRecoveryBytes).toHaveBeenCalledTimes(2);
 	expect(covered).toBe(true);
+});
+
+it.each([
+	{ status: 412, label: 'changed raw representation', headers: {}, body: [1, 2], abort: true },
+	{ status: 416, label: 'stale native range', headers: {}, body: [1, 2], abort: true },
+	{ status: 200, label: 'unbounded response', headers: {}, body: [1, 2], abort: false },
+	{ status: 206, label: 'oversized body', headers: { ETag: '"prior"', 'Content-Range': 'bytes 2-3/4', 'Content-Length': '2' }, body: [1, 2, 3], abort: false },
+])('rejects $label before a recovery cache write', async ({status, headers, body, abort}) => {
+	vi.mocked(recoveryReceiptGet).mockResolvedValue({accountId: '7', list: [receipt], notFound: []});
+	vi.mocked(fetchRecoveryBytes).mockResolvedValue(new Response(new Uint8Array(body), {status, headers: headers as HeadersInit}));
+	const exec = vi.fn();
+	const db = {
+		query: async (_app: string, sql: string, params: unknown[]) => {
+			if (sql.includes('meta_mail')) return [{value: params[0] === 'recovery.optedIn.v1' ? 'true' : '"prior"'}];
+			return [{id: '12', has_attachment: 0}];
+		}, exec, transactionBatch: vi.fn(),
+	} as unknown as OfflineDbBridge;
+	const vault = {
+		readOpen: async () => { throw new Error('blob not found'); },
+		writeBegin: async () => ({handle: 'partial', nextOffset: 2}), writeAbort: vi.fn(),
+		writeChunk: vi.fn(), writeCommit: vi.fn(),
+	} as unknown as RecoveryBlobBridge;
+	const coordinator = new SyncCoordinator();
+	const adapter = createRecoveryCaptureAdapter({accountId: '7', db, vault, init: async () => {}, mayRun: async () => true, cutoff: () => 0});
+	coordinator.register(adapter);
+	try {
+		coordinator.handleReconnect();
+		await coordinator.flush();
+		expect(fetchRecoveryBytes).toHaveBeenCalledWith('/jmap/recovery-raw/7/12', expect.any(AbortSignal),
+			{Range: 'bytes=2-3', 'If-Match': '"prior"'});
+		expect(vault.writeChunk).not.toHaveBeenCalled();
+		expect(vault.writeCommit).not.toHaveBeenCalled();
+		expect(db.transactionBatch).not.toHaveBeenCalled();
+		expect(vault.writeAbort).toHaveBeenCalledTimes(abort ? 1 : 0);
+		expect(exec).toHaveBeenCalledTimes(abort ? 1 : 0);
+		expect(coordinator.getState(adapter.consumerId, adapter.scope)?.backoffAttempt).toBe(1);
+	} finally { coordinator.dispose(); }
 });
