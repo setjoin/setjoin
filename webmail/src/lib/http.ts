@@ -23,6 +23,9 @@ import { parseError, translateWithFallback, type TransportError } from '$lib/err
 import { touRemediation } from '$lib/stores/touRemediation';
 import { riskRemediation } from '$lib/stores/riskRemediation';
 import { peekDpopKey, peekDpopKeySync, accessTokenForProofs, recoverAccessTokenForProofs } from '$lib/auth/dpop';
+import { downloadAttachmentRange, attachmentMintPath } from '$lib/offline/attachmentRange';
+import { getNative } from '$lib/native';
+import { logger } from '$lib/logger';
 import { captureDraftSnapshotBeforeRedirect } from '$lib/stores/draftRecovery';
 
 export type { TransportError };
@@ -480,6 +483,32 @@ export async function typedFetch<T>(input: string, opts: HttpOptions = {}): Prom
 	} catch (err) {
 		// JSON parse failures are normalized to the same public transport error.
 		throw attachTransportMeta(new Error(parseError(err).message), res);
+	}
+}
+
+/** File-packaged desktop requests run in main against the enrolled gateway. */
+export async function fetchAttachmentRange(
+	accountId: string, sha: string, size: number, start: number, length: number, signal: AbortSignal,
+): Promise<Uint8Array> {
+	signal.throwIfAborted();
+	const range = { accountId, sha, size, start, length };
+	if (location.protocol !== 'file:') {
+		return downloadAttachmentRange(location.origin, range, signal,
+			(_url, init) => httpRequest(attachmentMintPath, { ...init, loginRedirect: null }), fetch);
+	}
+	const transfer = getNative().attachmentTransfer;
+	if (!transfer) throw new Error('native attachment transport unavailable');
+	const { origin, ath } = await transfer.context();
+	const key = await peekDpopKey();
+	const proof = await key?.sign('POST', origin + attachmentMintPath, { hash: ath });
+	signal.throwIfAborted();
+	const id = crypto.randomUUID();
+	const cancel = () => { void transfer.cancel(id).catch(err => logger.error('attachment transfer cancellation failed', err)); };
+	signal.addEventListener('abort', cancel, { once: true });
+	try {
+		return await transfer.read(id, origin, range, proof);
+	} finally {
+		signal.removeEventListener('abort', cancel);
 	}
 }
 

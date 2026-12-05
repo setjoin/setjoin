@@ -32,6 +32,7 @@ const GROUP_PROPERTIES = new Map([
   ["vault", "VaultBridge"],
   ["db", "OfflineDbBridge"],
   ["recoveryBlob", "RecoveryBlobBridge"],
+  ["attachmentTransfer", "AttachmentTransferBridge"],
   ["driveMirror", "DriveMirrorBridge"],
   ["drive", "DriveBridge"],
 ]);
