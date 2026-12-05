@@ -8,7 +8,7 @@ fn child(test: &str) -> Command {
             "{}-config-probe",
             std::env::var("GOFREE_RESOURCE_PREFIX").unwrap_or_else(|_| "gofree-idlogin1".into())
         ))
-        .args(["--exact", test, "--nocapture"])
+        .args(["--exact", &format!("config::{test}"), "--nocapture"])
         .env_remove("SETJOIN_CONFIG")
         .env("CRYPTO_ALGORITHM_PROFILE", "standard")
         .env("JWT_SECRET", "idlogin1-fixture-secret-at-least-32-bytes")
@@ -118,6 +118,7 @@ fn smx_profile_keeps_go_s_sixteen_byte_secret_floor() {
         std::env::temp_dir().join(format!("gofree-idlogin1-config-{}.pem", std::process::id()));
     std::fs::write(&path, fixture["sm2_pem"].as_str().unwrap()).unwrap();
     let out = child("smx_profile_keeps_go_s_sixteen_byte_secret_floor")
+        .env("IDLOGIN1_SM2_KEY_PATH", &path)
         .env("CRYPTO_ALGORITHM_PROFILE", "smx")
         .env("JWT_SECRET", "at-least-16-chars")
         .env("SM2_PRIVATE_KEY_FILE", &path)

@@ -527,4 +527,110 @@ fn drive_native_secret_isolation_and_empty_rejection() {
     assert!(keys_after_empty
         .verify_signature(&drive_tok, true)
         .is_some());
+
+    // Non-object JSON payload fails closed even with valid signature.
+    let non_object = sign_hmac_with_kid(drive_secret, "mailserver-drive-native-1", "[1,2,3]");
+    assert!(keys_after_empty.verify_signature(&non_object, true).is_none());
+}
+
+#[tokio::test]
+async fn authority_and_key_source_profile_verifier_adapters_work() {
+    use setjoin_authz::auth_authority::{
+        AgentTokenMintRequest, AgentTokenMintResponse, AuthAuthority, AuthAuthorityError,
+        AuthBody, AuthFuture, AuthKeySource, AuthRequestMeta, DisableOutcome, DisableTarget,
+        DriveTokenRequest, DriveTokenResponse, RemoteAuthAuthority,
+    };
+    use setjoin_authz::es256::VerifyingKey;
+    use setjoin_authz::token::KeySource;
+    use std::sync::Arc;
+
+    struct BareKeySource;
+    impl KeySource for BareKeySource {
+        async fn key(&self, _kid: &str) -> Option<VerifyingKey> {
+            None
+        }
+    }
+
+    struct MinimalAuthority;
+    impl AuthAuthority for MinimalAuthority {
+        fn handle_http<'a>(
+            &'a self,
+            _req: hyper::Request<AuthBody>,
+            _meta: AuthRequestMeta,
+        ) -> AuthFuture<'a, Result<hyper::Response<AuthBody>, AuthAuthorityError>> {
+            Box::pin(async { Err(AuthAuthorityError::Unavailable("stub".into())) })
+        }
+        fn verifying_key<'a>(&'a self, _kid: &'a str) -> AuthFuture<'a, Option<VerifyingKey>> {
+            Box::pin(async { None })
+        }
+        fn jwks_json<'a>(&'a self) -> AuthFuture<'a, Result<String, AuthAuthorityError>> {
+            Box::pin(async { Err(AuthAuthorityError::Unavailable("stub".into())) })
+        }
+        fn disable_user_sessions<'a>(
+            &'a self,
+            _target: DisableTarget,
+        ) -> AuthFuture<'a, Result<DisableOutcome, AuthAuthorityError>> {
+            Box::pin(async { Err(AuthAuthorityError::Unavailable("stub".into())) })
+        }
+        fn introspect_token<'a>(
+            &'a self,
+            _token: &'a str,
+        ) -> AuthFuture<'a, Result<Value, AuthAuthorityError>> {
+            Box::pin(async { Err(AuthAuthorityError::Unavailable("stub".into())) })
+        }
+        fn revoke_token<'a>(
+            &'a self,
+            _token: &'a str,
+        ) -> AuthFuture<'a, Result<(), AuthAuthorityError>> {
+            Box::pin(async { Err(AuthAuthorityError::Unavailable("stub".into())) })
+        }
+        fn mint_drive_token<'a>(
+            &'a self,
+            _req: DriveTokenRequest,
+        ) -> AuthFuture<'a, Result<DriveTokenResponse, AuthAuthorityError>> {
+            Box::pin(async { Err(AuthAuthorityError::Unavailable("stub".into())) })
+        }
+        fn mint_agent_token<'a>(
+            &'a self,
+            _req: AgentTokenMintRequest,
+        ) -> AuthFuture<'a, Result<AgentTokenMintResponse, AuthAuthorityError>> {
+            Box::pin(async { Err(AuthAuthorityError::Unavailable("stub".into())) })
+        }
+        fn reload<'a>(&'a self) -> AuthFuture<'a, Result<(), AuthAuthorityError>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn is_in_process(&self) -> bool {
+            true
+        }
+    }
+
+    let bare = BareKeySource;
+    assert!(bare.profile_keys().is_none());
+    let f = fixture_keys();
+    let sm2_tok =
+        setjoin_authz::profile_jwt::sign_sm2(f["sm2_pem"].as_str().unwrap(), PUSH_CLAIMS).unwrap();
+    assert!(
+        setjoin_authz::token::verify(&sm2_tok, "mailserver", 1_800_000_000.0, &bare)
+            .await
+            .is_none()
+    );
+
+    let minimal = Arc::new(MinimalAuthority);
+    assert!(minimal.profile_verifier().is_none());
+    let minimal_ks = AuthKeySource::new(minimal);
+    assert!(minimal_ks.profile_keys().is_none());
+
+    let profile = ProfileKeys::drive_native(b"remote-authority-drive-secret-32!");
+    let remote = Arc::new(
+        RemoteAuthAuthority::new(
+            "https://auth.example.test",
+            None,
+            "internal-api-key",
+            Some(profile),
+        )
+        .unwrap(),
+    );
+    assert!(remote.profile_verifier().is_some());
+    let remote_ks = AuthKeySource::new(remote);
+    assert!(remote_ks.profile_keys().is_some());
 }

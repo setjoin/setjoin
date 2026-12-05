@@ -448,6 +448,52 @@ async fn resolve_for_user_binds_owned_device_and_rejects_foreign_invalid_and_mis
         if replay.bound {
             return Err("replayed nonce must not bind".into());
         }
+
+        // Empty plaintext inside a valid v1 envelope must still fail closed (#758).
+        let empty_enc = seal_column(b"", MASTER_SECRET, CryptoProfile::Standard)?;
+        let empty_dev: i64 = owner
+            .query_one(
+                "INSERT INTO devices(user_id,fingerprint,hmac_secret_enc,hmac_secret_key_id,enroll_state) VALUES($1,'resolve-empty-secret',$2,'v1','approved') RETURNING id",
+                &[&a.user, &empty_enc],
+            )
+            .await?
+            .get(0);
+        let mut empty_headers = hyper::HeaderMap::new();
+        let empty_ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_secs()
+            .to_string();
+        let empty_hash = format!("{:x}", Sha256::digest(b"login-body"));
+        let empty_challenge = format!("{empty_dev}:{empty_ts}:POST:/auth/login:{empty_hash}:empty-nonce");
+        let mut empty_mac = Hmac::<Sha256>::new_from_slice(b"").unwrap();
+        empty_mac.update(empty_challenge.as_bytes());
+        let empty_sig = format!("{:x}", empty_mac.finalize().into_bytes());
+        for (k, v) in [
+            ("x-device-id", empty_dev.to_string()),
+            ("x-device-timestamp", empty_ts),
+            ("x-device-body-sha256", empty_hash),
+            ("x-device-nonce", "empty-nonce".into()),
+            ("x-device-hmac", empty_sig),
+        ] {
+            empty_headers.insert(k.parse::<hyper::header::HeaderName>()?, v.parse()?);
+        }
+        let empty_resolved = resolver
+            .resolve_for_user(
+                a.user,
+                DeviceRequest {
+                    headers: &empty_headers,
+                    method: "POST",
+                    uri: "/auth/login",
+                    body: b"login-body",
+                },
+            )
+            .await;
+        owner
+            .execute("DELETE FROM devices WHERE id=$1", &[&empty_dev])
+            .await?;
+        if empty_resolved.bound {
+            return Err("empty sealed device secret must not bind".into());
+        }
         Ok::<_, BoxError>(())
     }
     .await;

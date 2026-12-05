@@ -73,3 +73,23 @@ case!(rotate_bad_id, "rotate", "bad-id");
 case!(rotate_other_owner, "rotate", "other-owner");
 case!(rotate_denied, "rotate", "denied");
 case!(rotate_status_mutant, "rotate", "success-status-mutant");
+
+#[test]
+fn prepare_rotate_prev_rejects_stray_key_id_on_empty_secret() {
+    let codec = setjoin_platform::webhook_secret::SecretCodec::new(
+        b"platform-webhooks-test-master-key!",
+        setjoin_config_secret::CryptoProfile::Standard,
+    );
+    let err = setjoin_platform::webhooks::prepare_rotate_prev(
+        &codec,
+        &setjoin_platform::webhooks::StoredSecret {
+            stored: None,
+            key: Some("v1".into()),
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(
+        err,
+        setjoin_platform::webhooks::Failure::Stored("empty secret has stray key id")
+    ));
+}
