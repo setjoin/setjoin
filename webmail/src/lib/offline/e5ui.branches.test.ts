@@ -13,7 +13,7 @@ import { describe, it, expect, beforeEach, vi } from 'vitest';
 
 import { e5ui } from './e5ui.svelte';
 import { makeInitialSyncCheckpoint, type JobResult } from './work-contract';
-import type { ReadJobOutcome } from './coordinator';
+import type { ReadJobOutcome } from './jobStore';
 
 function pausedResult(reason: string = 'meteredNetwork'): JobResult {
 	return {
@@ -35,7 +35,7 @@ function snapshotFor(requested: {
 			backgroundAllowed: true,
 			automaticNetwork: requested.automaticNetwork,
 			attachmentPrefetch: requested.attachmentPrefetch,
-			opportunisticRequiresCharging: false,
+
 		},
 		sources: {},
 	};
@@ -171,7 +171,7 @@ describe('E5 scheduler axis (the only path scheduler activity takes)', () => {
 		expect(e5ui.networkCost).toBe('metered');
 		expect(e5ui.scheduler).toEqual({ kind: 'idle' });
 		// The projection carries the blocking reason it was given.
-		const projection = e5ui.projection('workOffline', 'observe');
+		const projection = e5ui.projection('workOffline');
 		expect(projection.blockingIssue).toBe('recoverable');
 		// A later axes update with a scheduler state lands ONLY through here.
 		e5ui.setStatusAxes({
