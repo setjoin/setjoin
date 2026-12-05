@@ -270,38 +270,6 @@ fn one_jsonb(rows: &[setjoin_pg::Row]) -> Result<String, StatementFailure> {
         .ok_or_else(invalid)
 }
 
-/// `PUT /admin/features/{key}`: `feature_toggle_set`.
-#[allow(clippy::too_many_arguments)]
-pub async fn set(
-    factory: &TxFactory,
-    user: &UserPrincipal,
-    admin: &AdminPermissionProof,
-    key: &str,
-    enabled: bool,
-    ip: &str,
-    reason: &str,
-    operation: [u8; 16],
-) -> CommandOutcome<(), StatementFailure> {
-    let actor_id = admin.actor().get();
-    let env = envelope(
-        user.user(),
-        user.generation(),
-        operation,
-        &format!("{key}:{enabled}:{reason}"),
-    );
-    factory
-        .run_user_write_contract_pipelined(
-            user,
-            &env,
-            deadline(),
-            &sql::FEATURE_TOGGLE_SET,
-            &[&key, &enabled, &actor_id, &ip, &reason],
-            Some(command("feature_toggle_set")),
-            |rows| one_jsonb(&rows).map(|_| ()),
-        )
-        .await
-}
-
 /// `DELETE /admin/features/{key}`: `feature_toggle_delete_unknown`.
 pub async fn delete_unknown(
     factory: &TxFactory,
@@ -578,11 +546,13 @@ pub async fn switches(
     serde_json::to_string(&switches).map_err(|_| invalid())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn update_switch(
     factory: &TxFactory,
     admin: &AdminPermissionProof,
     key: &str,
     enabled: bool,
+    require_registered: bool,
     ip: &str,
     reason: &str,
     operation: [u8; 16],
@@ -599,7 +569,7 @@ pub async fn update_switch(
             &env,
             deadline(),
             &sql::SWITCH_UPDATE,
-            &[&key, &enabled, &ip, &reason],
+            &[&key, &enabled, &ip, &reason, &require_registered],
             Some(command("admin_switch_update")),
             |rows, audited| {
                 if !audited && rows.is_empty() {

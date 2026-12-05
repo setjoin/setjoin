@@ -5,7 +5,7 @@
 -- revocation cascading to refresh tokens and pending actions, and audit retention.
 
 BEGIN;
-SELECT plan(34);
+SELECT plan(35);
 
 -- 1-3: V310 schema & indexes
 SELECT has_column(
@@ -481,6 +481,13 @@ SELECT is_empty(
   $$SELECT public.admin_switch_update((SELECT org_admin_id FROM _ids),
        'test.unregistered', true, '127.0.0.1', 'unknown installed switch')$$,
   'an authorized admin gets no write result for an unregistered switch in observe mode'
+);
+
+SELECT is(
+  (SELECT result->>'classification' FROM public.admin_switch_update(
+    (SELECT org_admin_id FROM _ids), 'test.observed', true, '127.0.0.1', 'observe compatibility', false
+  ) AS result), 'unknown',
+  'the legacy feature API preserves observe-mode registration for authorized admins'
 );
 
 SELECT * FROM finish();

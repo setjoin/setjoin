@@ -49,3 +49,5 @@ BEGIN
     'classification',v_classification,'registryMode',v_mode);
 END;
 $$;
+REVOKE ALL ON FUNCTION public.feature_toggle_set(text,boolean,bigint,inet,text) FROM PUBLIC, setjoin_app;
+GRANT EXECUTE ON FUNCTION public.feature_toggle_set(text,boolean,bigint,inet,text) TO setjoin_worker;

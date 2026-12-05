@@ -623,12 +623,19 @@ impl Call<'_> {
                 .code(code),
         )
     }
-    async fn update_switch(&self, key: &str, enabled: bool, reason: &str) -> Response<Body> {
+    async fn update_switch(
+        &self,
+        key: &str,
+        enabled: bool,
+        reason: &str,
+        require_registered: bool,
+    ) -> Response<Body> {
         match features::update_switch(
             self.factory,
             self.admin,
             key,
             enabled,
+            require_registered,
             self.ip,
             reason,
             self.operation,
@@ -647,7 +654,17 @@ impl Call<'_> {
                 .await;
                 self.error(403, "Forbidden")
             }
-            CommandOutcome::RolledBack(_) => self.internal(),
+            CommandOutcome::RolledBack(rejection) => match rejection {
+                setjoin_pg::Rejection::Statement(e) | setjoin_pg::Rejection::Body(e) => {
+                    match features::reducer_problem(&e) {
+                        Some(problem) => {
+                            self.feature(problem.status, &problem.kind, problem.detail)
+                        }
+                        None => self.internal(),
+                    }
+                }
+                _ => self.internal(),
+            },
             CommandOutcome::Unknown { operation } => self.unknown(operation),
         }
     }
@@ -857,7 +874,7 @@ async fn serve_b(
                 Ok(body) => body,
                 Err(detail) => return call.feature(400, "invalid_request", detail),
             };
-            call.update_switch(&key, body.enabled, &reason).await
+            call.update_switch(&key, body.enabled, &reason, true).await
         }
         Action::FeaturesList => match features::list(factory, admin, overrides).await {
             Ok(body) => call.json(body, 200),
@@ -902,23 +919,7 @@ async fn serve_b(
                     let Some(enabled) = body.enabled else {
                         return call.feature(400, "invalid_request", "enabled is required");
                     };
-                    if features::lookup(&key).is_some() {
-                        return call.update_switch(&key, enabled, &reason).await;
-                    }
-                    mapped(
-                        features::set(
-                            factory,
-                            user,
-                            admin,
-                            &key,
-                            enabled,
-                            call.ip,
-                            &reason,
-                            call.operation,
-                        )
-                        .await,
-                        |()| None,
-                    )
+                    return call.update_switch(&key, enabled, &reason, false).await;
                 }
                 Action::FeatureDelete => mapped(
                     features::delete_unknown(

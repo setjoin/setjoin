@@ -370,7 +370,8 @@ BEGIN
         ('public.rust_identity_webauthn_replays_prune(integer)'),
         -- #763: switch readiness and the audited switch writer use the admin transaction credential.
         ('public.admin_switch_readiness()'),
-        ('public.admin_switch_update(bigint,text,boolean,text,text)')
+        ('public.admin_switch_update(bigint,text,boolean,text,text,boolean)'),
+        ('public.feature_toggle_set(text,boolean,bigint,inet,text)')
       ) AS exact_worker(signature)
      WHERE to_regprocedure(signature) IS NOT NULL
   LOOP
