@@ -1,6 +1,6 @@
 // Admin REST API client
 import { httpRequest } from "$lib/http";
-import { createEdgeClient, toEdgeProblemError, type components } from "$lib/edge/client";
+import { adminEdgeClient, toEdgeProblemError, type components } from "$lib/edge/client";
 import { problemDetail } from "$lib/errors";
 import type { Recipient } from "$lib/types/delivery";
 import { adminFetch } from "./transport";
@@ -1029,14 +1029,8 @@ export async function adminDNSVerify(domain: string): Promise<DNSHealth> {
 
 export type TLSPolicy = components["schemas"]["Admin.OutboundTlsPolicy"];
 
-const adminTlsEdge = createEdgeClient({
-  cache: "no-store",
-  loginRedirect: "/login",
-  forbiddenMessage: "Admin access required",
-});
-
 export async function adminGetTLSPolicy(): Promise<TLSPolicy> {
-  const { data, error, response } = await adminTlsEdge.GET(
+  const { data, error, response } = await adminEdgeClient.GET(
     "/api/admin/outbound-tls-policy",
   );
   if (!response.ok || error !== undefined || data === undefined) {
@@ -1046,7 +1040,7 @@ export async function adminGetTLSPolicy(): Promise<TLSPolicy> {
 }
 
 export async function adminPutTLSPolicy(policy: TLSPolicy): Promise<void> {
-  const { error, response } = await adminTlsEdge.PUT(
+  const { error, response } = await adminEdgeClient.PUT(
     "/api/admin/outbound-tls-policy",
     {
       body: policy,

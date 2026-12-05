@@ -60,9 +60,8 @@
 	} from '$lib/onboarding/host';
 
 	// ── Stores ──
-	// InboxStore owns the inbox's ~23 reactive vars + the list/view/push
-	// coordination (loadEmails, selectView/selectTag, buildThreads, the
-	// Email/Mailbox WS subscription + debounce).
+	// InboxStore owns the list, view and reading-pane state. Its registered
+	// SyncCoordinator adapter handles push wakeups, reconnects and revocations.
 	// EmailActionStore owns the ~13 reading-pane / message-list JMAP mutations
 	// behind a typed dispatch()→Snapshot seam. The page keeps only the toast/undo
 	// copy + the compose hand-offs + the DOM glue.
@@ -1391,7 +1390,7 @@
 			{#if inSharedContext}
 				<!-- #13 context-guard SIGNAL 2: persistent info strip naming the
 				     mailbox AND the permission level + the manual-refresh control
-				     (no push in shared context — v1 pin). -->
+				     (shared mail changes refresh manually; revocation arrives live). -->
 				<div class="sj-inbox__shared-strip" role="status">
 					<Icon name="Users" size={14} strokeWidth={1.75} />
 					<span class="sj-inbox__shared-strip-text">

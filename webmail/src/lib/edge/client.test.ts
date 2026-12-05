@@ -10,6 +10,7 @@ const dpopMock = vi.hoisted(() => ({
 vi.mock('$lib/auth/dpop', () => dpopMock);
 
 import {
+	adminEdgeClient,
 	createEdgeClient,
 	createDpopEdgeFetch,
 	EdgeProblemError,
@@ -23,6 +24,7 @@ import {
 	applyRuleRetro,
 	getApplyStatus
 } from '$lib/api/rules';
+import { ProblemError } from '$lib/http';
 import { saveOfflineWindow } from '$lib/api/offline';
 
 describe('edge openapi-fetch client over DPoP httpRequest seam', () => {
@@ -67,6 +69,21 @@ describe('edge openapi-fetch client over DPoP httpRequest seam', () => {
 		);
 		const [, init] = fetchMock.mock.calls[0];
 		expect(new Headers(init.headers).get('DPoP')).toBe('proof-jwt-1');
+	});
+
+	it('preserves the native problem and wire metadata after a DPoP replay', async () => {
+		dpopMock.peekDpopKeySync.mockReturnValue({ sign: vi.fn().mockResolvedValue('proof') });
+		dpopMock.recoverAccessTokenForProofs.mockResolvedValue('fresh-token');
+		const problem = new ProblemError({ status: 423, code: 'locked', detail: 'Locked', extensions: { holderId: 7 } });
+		const client = createEdgeClient({ allowStatuses: [], onError: () => problem });
+		const send = vi.mocked(fetch);
+		send.mockResolvedValueOnce(Response.json({ code: 'dpop_admission' }, { status: 401 }));
+		send.mockResolvedValueOnce(Response.json({}, { status: 423, headers: { 'x-request-id': 'replay-id' } }));
+
+		await expect(client.GET('/api/user/quota')).rejects.toBe(problem);
+		expect(problem.requestId).toBe('replay-id');
+		expect(send).toHaveBeenCalledTimes(2);
+		expect(dpopMock.recoverAccessTokenForProofs).toHaveBeenCalledTimes(1);
 	});
 
 	it('recovers and replays once on 401 dpop_admission refusal', async () => {
@@ -442,5 +459,58 @@ describe('edge openapi-fetch client over DPoP httpRequest seam', () => {
 		expect(err).toBeInstanceOf(EdgeProblemError);
 		expect(err.status).toBe(503);
 		expect(err.requestId).toBe('req-edge-503');
+	});
+	it('adminEdgeClient enforces no-store cache, /login redirect on 401, and Admin access required on plain 403', async () => {
+		const redirects: string[] = [];
+		const original = window.location;
+		Object.defineProperty(window, 'location', {
+			value: {
+				host: 'localhost:5173',
+				get href() {
+					return 'http://localhost:5173/';
+				},
+				set href(v: string) {
+					redirects.push(v);
+				}
+			},
+			configurable: true
+		});
+
+		try {
+			const fetchMock = vi
+				.fn()
+				.mockResolvedValueOnce(
+					new Response(JSON.stringify([]), {
+						status: 200,
+						headers: { 'content-type': 'application/json' }
+					})
+				)
+				.mockResolvedValueOnce(
+					new Response(JSON.stringify({ detail: 'forbidden' }), {
+						status: 403,
+						headers: { 'content-type': 'application/problem+json' }
+					})
+				)
+				.mockResolvedValueOnce(
+					new Response(JSON.stringify({ detail: 'unauthorized' }), {
+						status: 401,
+						headers: { 'content-type': 'application/problem+json' }
+					})
+				);
+			vi.stubGlobal('fetch', fetchMock);
+
+			const okRes = await adminEdgeClient.GET('/api/admin/roles');
+			expect(okRes.response.status).toBe(200);
+			expect(fetchMock).toHaveBeenCalledWith(
+				'/api/admin/roles',
+				expect.objectContaining({ method: 'GET', cache: 'no-store' })
+			);
+
+			await expect(adminEdgeClient.GET('/api/admin/roles')).rejects.toThrow('Admin access required');
+			await expect(adminEdgeClient.GET('/api/admin/roles')).rejects.toThrow('Session expired');
+			expect(redirects).toEqual(['/login']);
+		} finally {
+			Object.defineProperty(window, 'location', { value: original, configurable: true });
+		}
 	});
 });

@@ -1,7 +1,7 @@
 // Drive P1 client transport — typed openapi-fetch wrappers over every /api/drive/*
 // route routed through $lib/edge/client -> $lib/http's timeout/auth/DPoP machinery.
 // Callers branch on `.code` (drive.errors.BZ* i18n keys) via DriveError (= ProblemError).
-import { ProblemError, type HttpOptions, type ProblemShape } from '$lib/http';
+import { ProblemError, problemFromResponse, problemFromPayload, type HttpOptions } from '$lib/http';
 import { createEdgeClient, EDGE_DEFAULT_ALLOW_STATUSES } from '$lib/edge/client';
 
 const BASE = '/api/drive';
@@ -10,59 +10,9 @@ const BASE = '/api/drive';
 export const DriveError = ProblemError;
 export type DriveError = ProblemError;
 
-const PROBLEM_STANDARD_FIELDS = new Set(['type', 'title', 'status', 'detail', 'instance', 'code']);
-
-function readDriveRequestId(res: Response): string | undefined {
-	const raw = res.headers?.get?.('x-request-id');
-	if (typeof raw !== 'string') return undefined;
-	const trimmed = raw.trim();
-	return trimmed.length > 0 ? trimmed : undefined;
-}
-
-function buildDriveProblemShape(payload: unknown, status: number, requestId?: string): ProblemShape {
-	const body = (payload && typeof payload === 'object' ? payload : {}) as Record<string, unknown>;
-	const extensions: Record<string, unknown> = {};
-	for (const [k, v] of Object.entries(body)) {
-		if (!PROBLEM_STANDARD_FIELDS.has(k)) extensions[k] = v;
-	}
-	const detail =
-		typeof body.detail === 'string'
-			? body.detail
-			: typeof body.title === 'string'
-				? body.title
-				: `Request failed (${status})`;
-	return {
-		status,
-		code: typeof body.code === 'string' ? body.code : '',
-		detail,
-		...(requestId ? { requestId } : {}),
-		extensions,
-	};
-}
-
-async function driveProblemOnError(res: Response): Promise<string> {
-	const body = await res.json().catch(() => ({}));
-	return JSON.stringify(buildDriveProblemShape(body, res.status, readDriveRequestId(res)));
-}
-
-function decodeEncodedProblem(err: unknown): ProblemError | null {
-	if (!(err instanceof Error)) return null;
-	try {
-		const p = JSON.parse(err.message) as Partial<ProblemShape>;
-		if (typeof p.status === 'number' && typeof p.detail === 'string') {
-			const fallbackReqId = (err as { requestId?: unknown }).requestId;
-			const requestId = p.requestId ?? (typeof fallbackReqId === 'string' && fallbackReqId.trim() ? fallbackReqId.trim() : undefined);
-			return new ProblemError({ extensions: {}, ...(requestId ? { requestId } : {}), ...p } as ProblemShape);
-		}
-	} catch {
-		/* not an encoded ProblemShape — network/timeout/auth error, pass through */
-	}
-	return null;
-}
-
 const driveEdge = createEdgeClient({
 	allowStatuses: [...EDGE_DEFAULT_ALLOW_STATUSES, 416, 423],
-	onError: driveProblemOnError,
+	onError: problemFromResponse,
 });
 
 const driveHeadEdge = createEdgeClient({
@@ -72,17 +22,9 @@ const driveHeadEdge = createEdgeClient({
 async function runDrive<T>(
 	call: () => Promise<{ data?: T; error?: unknown; response: Response }>
 ): Promise<T> {
-	let result: { data?: T; error?: unknown; response: Response };
-	try {
-		result = await call();
-	} catch (err) {
-		const problem = decodeEncodedProblem(err);
-		if (problem) throw problem;
-		throw err;
-	}
-	const { data, error, response } = result;
+	const { data, error, response } = await call();
 	if (!response.ok || error !== undefined || data === undefined) {
-		throw new ProblemError(buildDriveProblemShape(error, response.status, readDriveRequestId(response)));
+		throw problemFromPayload(error, response);
 	}
 	return data;
 }
@@ -90,17 +32,9 @@ async function runDrive<T>(
 async function runDriveVoid(
 	call: () => Promise<{ error?: unknown; response: Response }>
 ): Promise<void> {
-	let result: { error?: unknown; response: Response };
-	try {
-		result = await call();
-	} catch (err) {
-		const problem = decodeEncodedProblem(err);
-		if (problem) throw problem;
-		throw err;
-	}
-	const { error, response } = result;
+	const { error, response } = await call();
 	if (!response.ok || error !== undefined) {
-		throw new ProblemError(buildDriveProblemShape(error, response.status, readDriveRequestId(response)));
+		throw problemFromPayload(error, response);
 	}
 }
 
