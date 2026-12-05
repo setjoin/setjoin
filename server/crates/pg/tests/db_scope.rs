@@ -92,9 +92,17 @@ async fn protected_audit_gucs_are_bound_to_the_authenticated_transaction_and_do_
     with_env("protected_audit_gucs", async |env: &Env| {
         let exec = env.exec.clone().with_audit_keys("test-encryption-key".into(), "test-audit-key".into());
         let auth = env.a.auth();
-        let result = setjoin_pg::run_command(&exec, &envelope(&auth), &auth, deadline(),
-            "SELECT current_setting('app.current_mailbox_id')::bigint, current_setting('app.encryption_key'), current_setting('app.audit_hmac_key'), audit_row_hash(1, '2026-01-01T00:00:00Z'::timestamptz, $2, NULL, 'test', NULL, NULL, NULL, NULL, NULL, NULL) WHERE $1::bigint > 0 AND $3::text <> ''",
-            &[], |rows| Ok((rows[0].get::<_,i64>(0), rows[0].get::<_,String>(1), rows[0].get::<_,String>(2), rows[0].get::<_,String>(3)))).await;
+        let req = envelope(&auth);
+        let op = setjoin_pg::operation_hex(req.operation);
+        let result = exec.run(&req, &auth, deadline(), async |tx: &mut ScopedTx| {
+            let mailbox = auth.mailbox_optional().map_or(0, |m| m.get());
+            let actor = auth.actor().get();
+            let rows = tx.query(
+                "SELECT current_setting('app.current_mailbox_id')::bigint, current_setting('app.encryption_key'), current_setting('app.audit_hmac_key'), audit_row_hash(1, '2026-01-01T00:00:00Z'::timestamptz, $2, NULL, 'test', NULL, NULL, NULL, NULL, NULL, NULL) WHERE $1::bigint > 0 AND $3::text <> ''",
+                &[(&mailbox, Type::INT8), (&actor, Type::INT8), (&op, Type::TEXT)],
+            ).await?;
+            Ok::<_, setjoin_pg::StatementFailure>((rows[0].get::<_,i64>(0), rows[0].get::<_,String>(1), rows[0].get::<_,String>(2), rows[0].get::<_,String>(3)))
+        }).await;
         match result {
             CommandOutcome::Committed((mailbox, encryption, audit, checksum)) => {
                 assert_eq!(mailbox, env.a.mailbox);
@@ -147,9 +155,13 @@ async fn foundation_receipt_tracks_commit_and_decoder_rollback_without_family_me
 async fn command_helper_binds_authenticated_mailbox_actor_and_operation() {
     with_env("command_identity", async |env: &Env| {
         let auth = env.a.auth();
-        let request = envelope(&auth);
-        let outcome = setjoin_pg::run_command(
+        let mut request = envelope(&auth);
+        request.operation.0.copy_from_slice(&env.a.mailbox.to_be_bytes().repeat(2));
+        request.operation.0[0] ^= 0x01;
+        let command = setjoin_pg::ReceiptCommand { family: "F16", command: "test.command" };
+        let outcome = setjoin_pg::run_receipted_command(
             &env.exec,
+            command,
             &request,
             &auth,
             deadline(),
@@ -171,15 +183,13 @@ async fn command_helper_binds_authenticated_mailbox_actor_and_operation() {
             CommandOutcome::Committed((mailbox, actor, operation, scope)) => {
                 assert_eq!(mailbox, env.a.mailbox);
                 assert_eq!(actor, env.a.user);
-                assert_eq!(
-                    operation,
-                    format!("{:02x}", request.operation.0[0]).repeat(16)
-                );
+                assert_eq!(operation, setjoin_pg::operation_hex(request.operation));
                 assert_eq!(scope, env.a.mailbox);
                 assert_ne!(scope, env.b.mailbox);
             }
             other => panic!("authenticated command failed: {other:?}"),
         }
+        env.owner.execute("DELETE FROM rust_operation_receipts WHERE operation_id=$1::text::uuid", &[&setjoin_pg::operation_hex(request.operation)]).await.unwrap();
     })
     .await;
 }
@@ -188,9 +198,13 @@ async fn command_helper_binds_authenticated_mailbox_actor_and_operation() {
 async fn operation_lookup_is_scoped_and_distinguishes_committed_from_absent() {
     with_env("command_lookup", async |env: &Env| {
         let auth = env.a.auth();
-        let request = envelope(&auth);
-        let result = setjoin_pg::run_command(
+        let mut request = envelope(&auth);
+        request.operation.0.copy_from_slice(&env.a.mailbox.to_be_bytes().repeat(2));
+        request.operation.0[0] ^= 0x02;
+        let command = setjoin_pg::ReceiptCommand { family: "F16", command: "test.lookup" };
+        let result = setjoin_pg::run_receipted_command(
             &env.exec,
+            command,
             &request,
             &auth,
             deadline(),
@@ -216,6 +230,7 @@ async fn operation_lookup_is_scoped_and_distinguishes_committed_from_absent() {
         assert_eq!(committed.unwrap(), setjoin_pg::OperationLookup::Committed);
         assert_eq!(absent.unwrap(), setjoin_pg::OperationLookup::Absent);
         assert_eq!(foreign.unwrap(), setjoin_pg::OperationLookup::Absent);
+        env.owner.execute("DELETE FROM rust_operation_receipts WHERE operation_id=$1::text::uuid", &[&setjoin_pg::operation_hex(request.operation)]).await.unwrap();
     })
     .await;
 }
@@ -224,7 +239,9 @@ async fn operation_lookup_is_scoped_and_distinguishes_committed_from_absent() {
 async fn operation_lookup_waits_for_an_in_flight_commit_before_answering() {
     with_env("lookup_inflight", async |env: &Env| {
         let auth = env.a.auth();
-        let request = envelope(&auth);
+        let mut request = envelope(&auth);
+        request.operation.0.copy_from_slice(&env.a.mailbox.to_be_bytes().repeat(2));
+        request.operation.0[0] ^= 0x03;
         let operation = request.operation;
         let blocker = env.a.mailbox + 9_000_000_000_i64;
         // A pool may default to REPEATABLE READ. The lookup still has to take
@@ -246,9 +263,11 @@ async fn operation_lookup_waits_for_an_in_flight_commit_before_answering() {
 
         let exec = env.exec.clone();
         let task_auth = auth.clone();
+        let command = setjoin_pg::ReceiptCommand { family: "F16", command: "test.inflight" };
         let task = tokio::spawn(async move {
-            setjoin_pg::run_command(
+            setjoin_pg::run_receipted_command(
                 &exec,
+                command,
                 &request,
                 &task_auth,
                 deadline(),
@@ -296,6 +315,7 @@ async fn operation_lookup_waits_for_an_in_flight_commit_before_answering() {
         assert!(matches!(committed, CommandOutcome::Committed(1)), "{committed:?}");
         assert!(!was_early, "lookup answered before the in-flight transaction resolved");
         assert_eq!(lookup_result.unwrap(), setjoin_pg::OperationLookup::Committed);
+        env.owner.execute("DELETE FROM rust_operation_receipts WHERE operation_id=$1::text::uuid", &[&setjoin_pg::operation_hex(operation)]).await.unwrap();
     }).await;
 }
 
@@ -305,8 +325,9 @@ async fn command_helper_refuses_a_different_envelope_authority() {
         let auth = env.a.auth();
         let request = envelope(&env.b.auth());
         let message = env.a.message;
-        let outcome = setjoin_pg::run_command(
+        let outcome = setjoin_pg::run_receipted_command(
             &env.exec,
+            setjoin_pg::ReceiptCommand { family: "F16", command: "test.authority" },
             &request,
             &auth,
             deadline(),

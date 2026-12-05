@@ -254,7 +254,6 @@ pub fn format_created(id: i64, scope_name: &str, secret: &str, url: &str) -> Str
 
 /// Stored secret cells read before CAS rotation (`sql::WEBHOOKS_ROTATE_READ`).
 pub struct StoredSecret {
-    pub legacy: Option<String>,
     pub stored: Option<Vec<u8>>,
     pub key: Option<String>,
 }
@@ -274,18 +273,13 @@ pub async fn rotate_read(
     let Some(row) = rows.first() else {
         return Ok(None);
     };
-    let (Ok(legacy), Ok(stored), Ok(key)) = (
-        row.try_get::<_, Option<String>>(0),
-        row.try_get::<_, Option<Vec<u8>>>(1),
-        row.try_get::<_, Option<String>>(2),
+    let (Ok(stored), Ok(key)) = (
+        row.try_get::<_, Option<Vec<u8>>>(0),
+        row.try_get::<_, Option<String>>(1),
     ) else {
         return Err(Failure::Database);
     };
-    Ok(Some(StoredSecret {
-        legacy,
-        stored,
-        key,
-    }))
+    Ok(Some(StoredSecret { stored, key }))
 }
 
 /// Generate and seal a new secret for rotation.
@@ -304,8 +298,8 @@ pub fn prepare_rotate_prev(
     codec: &SecretCodec,
     current: &StoredSecret,
 ) -> Result<Option<Vec<u8>>, Failure> {
-    match (&current.stored, &current.key, &current.legacy) {
-        (Some(envelope), Some(key), _) => {
+    match (&current.stored, &current.key) {
+        (Some(envelope), Some(key)) => {
             let Ok(prev) = codec.open(envelope, key) else {
                 return Err(Failure::Stored("previous secret cannot be opened"));
             };
@@ -314,12 +308,9 @@ pub fn prepare_rotate_prev(
                 Err(_) => Err(Failure::Detail("secret sealing failed")),
             }
         }
-        (Some(_), None, _) => Err(Failure::Stored("stored secret has no key id")),
-        (None, _, Some(plain)) => match codec.seal(plain) {
-            Ok(bytes) => Ok(Some(bytes)),
-            Err(_) => Err(Failure::Detail("secret sealing failed")),
-        },
-        (None, _, None) => Ok(None),
+        (Some(_), None) => Err(Failure::Stored("stored secret has no key id")),
+        (None, Some(_)) => Err(Failure::Stored("empty secret has stray key id")),
+        (None, None) => Ok(None),
     }
 }
 
@@ -377,5 +368,57 @@ mod tests {
             encoded,
             "\"\\u0000\\u0008\\t\\n\\u000c\\r\\u001f\\\"\\\\\\u003c\\u003e\\u0026\\u2028\\u2029\"\n"
         );
+    }
+
+    #[test]
+    fn prepare_rotate_prev_rejects_missing_key_id_and_allows_empty() {
+        let codec = SecretCodec::new(
+            b"platform-webhooks-test-master-key!",
+            setjoin_config_secret::CryptoProfile::Standard,
+        );
+        assert_eq!(
+            prepare_rotate_prev(
+                &codec,
+                &StoredSecret {
+                    stored: None,
+                    key: None
+                }
+            )
+            .ok()
+            .unwrap(),
+            None
+        );
+        assert!(matches!(
+            prepare_rotate_prev(
+                &codec,
+                &StoredSecret {
+                    stored: Some(b"ciphertext".to_vec()),
+                    key: None
+                }
+            ),
+            Err(Failure::Stored(_))
+        ));
+        assert!(matches!(
+            prepare_rotate_prev(
+                &codec,
+                &StoredSecret {
+                    stored: None,
+                    key: Some("v1".into()),
+                }
+            ),
+            Err(Failure::Stored(_))
+        ));
+        let sealed = codec.seal("prev-secret-value").unwrap();
+        let rotated = prepare_rotate_prev(
+            &codec,
+            &StoredSecret {
+                stored: Some(sealed),
+                key: Some("v1".into()),
+            },
+        )
+        .ok()
+        .unwrap()
+        .expect("re-sealed prev");
+        assert_eq!(codec.open(&rotated, "v1").unwrap(), "prev-secret-value");
     }
 }

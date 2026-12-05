@@ -13,7 +13,7 @@
 //!   skips `jmap_email_set_destroy`; non-empty arrays pass valid `i64`s to the
 //!   reducer and fold malformed IDs into `notDestroyed`).
 //! - zero-phase (`{accountId}` / `update: {}` / `destroy: []`): still writes
-//!   one `email_set` audit row carrying `details.operation` inside `run_locked_tx`.
+//!   one `email_set` audit row carrying `details.operation` inside the capability transaction.
 use std::collections::{BTreeMap, HashSet};
 
 use serde_json::value::RawValue;
@@ -193,7 +193,7 @@ fn extract_creation_blob_ids(raw: &str) -> Option<Vec<String>> {
 }
 
 /// Screen every creation's `attachments[].blobId` via `owned_blob_set` on the
-/// BYPASSRLS worker pool before `run_locked_tx`. Fails closed on missing worker
+/// BYPASSRLS worker pool before the capability transaction. Fails closed on missing worker
 /// or DB error when any attachment blob is referenced.
 pub(super) async fn gate_attachment_blob_ownership(
     worker: Option<&ScopedExecutor>,

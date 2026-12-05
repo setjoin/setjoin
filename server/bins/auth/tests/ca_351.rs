@@ -983,7 +983,7 @@ async fn ca_351_mfa_completions_and_step_up_hard_block() -> Result<(), Err> {
             "iss": "mailserver", "aud": ["mailserver-gateway"], "iat": now, "exp": now + 300,
             "jti": "ca351-backup-jti"
         });
-        let pending_tok = setjoin_authz::legacy_jwt::sign_hs256(secret.as_bytes(), &pending_claims.to_string());
+        let pending_tok = crate::common::sign_es256_fixture(&pending_claims.to_string());
         let before_bak = ca_log_count(&c, a.user).await?;
         let (st_bak, _, raw_bak) = read_body(
             server
@@ -1025,7 +1025,7 @@ async fn ca_351_mfa_completions_and_step_up_hard_block() -> Result<(), Err> {
             .await?
             .with_threat_gate(&db.dsn)
             .await?;
-        let push_pending = setjoin_authz::legacy_jwt::sign_hs256(secret.as_bytes(), &pending_claims.to_string());
+        let push_pending = crate::common::sign_es256_fixture(&pending_claims.to_string());
         let push_nonce = "22".repeat(32);
         c.execute(
             "INSERT INTO push_mfa_challenges(user_id,challenge_code,nonce,session_id,expires_at,verified_at,approved_at) VALUES($1,'42',decode($2,'hex'),$3,now()+interval '120 seconds',now(),now())",
@@ -1061,8 +1061,7 @@ async fn ca_351_mfa_completions_and_step_up_hard_block() -> Result<(), Err> {
         device_hashes.push(insert_managed_device(&c, a.user, UA, ip, "compliant").await?);
         let enroll_jti = "ca351-enroll-jti";
         let enroll_id = "00000000-0000-4000-8000-000000000351";
-        let enroll_pending = setjoin_authz::legacy_jwt::sign_hs256(
-            secret.as_bytes(),
+        let enroll_pending = crate::common::sign_es256_fixture(
             &json!({"uid":a.user,"email":email,"typ":"mfa_pending","amr":["pwd"],"iss":"mailserver","aud":["mailserver-gateway"],"iat":now,"exp":now+300,"jti":enroll_jti}).to_string(),
         );
         let enroll_hash = format!("{:x}", Sha256::digest(enroll_pending.as_bytes()));
@@ -1124,8 +1123,7 @@ async fn ca_351_mfa_completions_and_step_up_hard_block() -> Result<(), Err> {
             .await?;
         let now_e = now_secs();
         let totp_code_2 = setjoin_identity::totp::code(STAGED_SECRET, now_e).unwrap();
-        let step_pending = setjoin_authz::legacy_jwt::sign_hs256(
-            secret.as_bytes(),
+        let step_pending = crate::common::sign_es256_fixture(
             &json!({"uid":a.user,"email":email,"typ":"mfa_pending","amr":["pwd"],"iss":"mailserver","aud":["mailserver-gateway"],"iat":now_e,"exp":now_e+300,"jti":"ca351-blk-totp"}).to_string(),
         );
         let sess_before: i64 = c.query_one("SELECT count(*) FROM sessions WHERE user_id=$1", &[&a.user]).await?.get(0);

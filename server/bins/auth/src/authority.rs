@@ -15,7 +15,7 @@ use setjoin_authz::auth_authority::{
     DriveTokenResponse,
 };
 use setjoin_authz::es256::VerifyingKey;
-use setjoin_authz::legacy_jwt::LegacyKeys;
+use setjoin_authz::profile_jwt::ProfileKeys;
 use setjoin_identity::drive_token::{Issuer as DriveTokenIssuer, Refused as DriveTokenRefused};
 use setjoin_identity::issuance::{self, ClientProof};
 use setjoin_pg::CommandOutcome;
@@ -88,7 +88,7 @@ fn body_cap_for_path(normalized_path: &str) -> usize {
 /// [`ClientProof::in_process()`].
 pub struct InProcessAuthAuthority {
     server: Arc<AuthServer>,
-    legacy: Option<LegacyKeys>,
+    profile: Option<ProfileKeys>,
     drive_issuer: Option<DriveTokenIssuer>,
     block_internal_routes: bool,
 }
@@ -106,10 +106,10 @@ impl InProcessAuthAuthority {
             .unwrap_or_else(|| server.config.secret.clone());
         let drive_issuer = (!drive_secret.is_empty())
             .then(|| DriveTokenIssuer::new(drive_secret.as_bytes(), server.config.issuer.clone()));
-        let legacy = build_combined_legacy(&server, &drive_secret);
+        let profile = build_combined_profile(&server, &drive_secret);
         Self {
             server,
-            legacy,
+            profile,
             drive_issuer,
             block_internal_routes: true,
         }
@@ -140,10 +140,7 @@ impl InProcessAuthAuthority {
     }
 }
 
-fn build_combined_legacy(server: &AuthServer, drive_secret: &str) -> Option<LegacyKeys> {
-    if server.config.secret.is_empty() {
-        return None;
-    }
+fn build_combined_profile(server: &AuthServer, drive_secret: &str) -> Option<ProfileKeys> {
     let pem = if matches!(
         server.config.profile,
         setjoin_config_secret::CryptoProfile::Smx | setjoin_config_secret::CryptoProfile::Hybrid
@@ -152,16 +149,11 @@ fn build_combined_legacy(server: &AuthServer, drive_secret: &str) -> Option<Lega
     } else {
         None
     };
-    let mut legacy = LegacyKeys::from_pem(
-        server.config.secret.as_bytes(),
-        &["authserver-hmac-1", "mailserver-drive-native-1"],
-        pem,
-    )
-    .ok()?;
-    if !drive_secret.is_empty() && drive_secret != server.config.secret {
-        legacy = legacy.with_hmac_kid("mailserver-drive-native-1", drive_secret.as_bytes());
+    let drive = (!drive_secret.is_empty()).then_some(drive_secret.as_bytes());
+    if pem.is_none() && drive.is_none() {
+        return None;
     }
-    Some(legacy)
+    ProfileKeys::from_pem(pem, drive).ok()
 }
 
 impl AuthAuthority for InProcessAuthAuthority {
@@ -214,8 +206,8 @@ impl AuthAuthority for InProcessAuthAuthority {
         })
     }
 
-    fn legacy_verifier(&self) -> Option<&LegacyKeys> {
-        self.legacy.as_ref().or(self.server.legacy.as_ref())
+    fn profile_verifier(&self) -> Option<&ProfileKeys> {
+        self.profile.as_ref().or(self.server.legacy.as_ref())
     }
 
     fn jwks_json<'a>(&'a self) -> AuthFuture<'a, Result<String, AuthAuthorityError>> {

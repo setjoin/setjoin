@@ -60,10 +60,15 @@ async fn both_workers_run_on_the_worker_credential() -> Result<(), BoxError> {
     owner.batch_execute("DELETE FROM webhook_deliveries; DELETE FROM webhook_subscriptions; DELETE FROM webhook_publications").await?;
     // The publication needs a subject user; a fresh database has none, so own one.
     let subject = setjoin_conformance::fixture::account(&owner, "webhook-startup").await?;
+    let sealed = setjoin_config_secret::seal_column(
+        b"5555555555555555555555555555555555555555555555555555555555555555",
+        b"gofree-startup-master-32-bytes-ok",
+        setjoin_config_secret::CryptoProfile::Standard,
+    )?;
     let sub: i64 = owner
         .query_one(
-            "INSERT INTO webhook_subscriptions(url,secret,event_types,scope) VALUES('http://127.0.0.1:9/hook','5555555555555555555555555555555555555555555555555555555555555555','[\"user.updated\"]'::jsonb,'organization') RETURNING id",
-            &[],
+            "INSERT INTO webhook_subscriptions(url,secret,secret_enc,secret_key_id,event_types,scope) VALUES('http://127.0.0.1:9/hook',NULL,$1,'v1','[\"user.updated\"]'::jsonb,'organization') RETURNING id",
+            &[&sealed],
         )
         .await?
         .get(0);

@@ -782,5 +782,18 @@ async fn run_case(
         dispatcher.shutdown().await;
     }
     let observation = observe(owner, &seen, &ids).await?;
+    if !recording
+        && matches!(
+            case.name,
+            "webhook-retry-legacy-secret-lazy-seal" | "webhook-retry-short-secret-exhausted"
+        )
+    {
+        assert!(observation["requests"].as_array().unwrap().is_empty());
+        assert_eq!(observation["subscriptions"][0]["legacy_secret"], true);
+        assert_eq!(observation["subscriptions"][0]["sealed"], false);
+        assert_eq!(observation["deliveries"][0]["status"], "failed");
+        assert!(observation["deliveries"][0]["error"].as_str().is_some());
+        return Ok(());
+    }
     settle(case.name, observation, recording)
 }

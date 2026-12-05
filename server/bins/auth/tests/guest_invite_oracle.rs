@@ -761,13 +761,12 @@ fn shape(method: &str, kind: &str, token: &str) -> (String, Vec<u8>) {
     (PATH.to_owned(), body.into_bytes())
 }
 
-fn bearer(secret: &str, uid: i64) -> String {
+fn bearer(_secret: &str, uid: i64) -> String {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs();
-    setjoin_authz::legacy_jwt::sign_hs256(
-        secret.as_bytes(),
+    crate::common::sign_es256_fixture(
         &json!({
             "uid": uid,
             "typ": "access",

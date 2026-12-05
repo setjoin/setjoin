@@ -217,15 +217,6 @@ impl Handler {
             self.used(candidate.id);
             return Authentication::Token(candidate);
         }
-        let Ok(legacy) = scim_legacy_tokens(&self.worker).await else {
-            return unavailable;
-        };
-        for (candidate, hash) in legacy {
-            if verify(token, hash).await {
-                self.used(candidate.id);
-                return Authentication::Token(candidate);
-            }
-        }
         invalid()
     }
 
@@ -816,13 +807,6 @@ async fn scim_token_by_hash(
     )
     .await?;
     rows.first().map(scim::candidate).transpose()
-}
-
-async fn scim_legacy_tokens(
-    exec: &ScopedExecutor,
-) -> Result<Vec<(Token, String)>, setjoin_pg::StatementFailure> {
-    let rows = worker_query(exec, &setjoin_directory_sync::sql::SCIM_LEGACY_TOKENS, &[]).await?;
-    rows.iter().map(scim::candidate).collect()
 }
 
 async fn scim_record_usage(exec: &ScopedExecutor, token_id: i64) {

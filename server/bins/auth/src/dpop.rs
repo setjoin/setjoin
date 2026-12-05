@@ -137,9 +137,13 @@ impl AuthServer {
         if token.is_empty() {
             return Err(AccessError::Unauthorized);
         }
-        let legacy = self.legacy.as_ref().ok_or(AccessError::Unauthorized)?;
-        let session = Session::verify(token, self.keys.as_deref(), legacy, &self.config.issuer)
-            .ok_or(AccessError::Unauthorized)?;
+        let session = Session::verify(
+            token,
+            self.keys.as_deref(),
+            self.legacy.as_ref(),
+            &self.config.issuer,
+        )
+        .ok_or(AccessError::Unauthorized)?;
         if session.text("typ") != "access" {
             return Err(AccessError::WrongType);
         }

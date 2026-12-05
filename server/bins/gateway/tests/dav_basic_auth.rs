@@ -331,11 +331,9 @@ async fn dav_and_drive_native_basic_auth_runtime_gates() -> Result<(), BoxError>
     let drive_secret = "dav-basic-runtime-drive-secret-32";
     let keys = Arc::new(
         setjoin_authz::jwks::Jwks::new(format!("http://{jwks}/.well-known/jwks.json").parse()?)?
-            .with_legacy_keys(setjoin_authz::legacy_jwt::LegacyKeys::new(
+            .with_profile_keys(setjoin_authz::profile_jwt::ProfileKeys::drive_native(
                 drive_secret.as_bytes(),
-                &["authserver-hmac-1", "mailserver-drive-native-1"],
-                None,
-            )?),
+            )),
     );
     let exec = common::patient_exec(db.app.as_deref().unwrap_or(&db.dsn), 4)?;
 

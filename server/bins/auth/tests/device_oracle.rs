@@ -734,6 +734,27 @@ async fn observe(
     if record.is_some() {
         std::fs::create_dir_all(corpus())?;
     }
+    if route == "checkin" && kind == "legacy-secret" && record.is_none() {
+        assert_eq!(status, 401);
+        let devices = after["devices"].as_array().ok_or("devices array")?;
+        assert_eq!(devices[0]["last_seen"], "seeded");
+        assert_eq!(devices[0]["plaintext_secret"], true);
+        assert!(devices[0]["secret_key"].is_null());
+        assert!(after["device_events"]
+            .as_array()
+            .ok_or("device_events array")?
+            .is_empty());
+        assert!(after["device_auth_nonces"]
+            .as_array()
+            .ok_or("device_auth_nonces array")?
+            .is_empty());
+        println!("GOLDEN-REPLAY: {route_name} :: {route}-{kind}");
+        let (_, _, metrics) = request(addr, "GET", "/_gateway/metrics", "", &[]).await?;
+        if !metrics.contains("setjoin_gateway_proxied_to_go_total 0") {
+            return Err(format!("unexpected Go hop: {metrics}").into());
+        }
+        return Ok(());
+    }
     if route == "checkin" {
         let effects: Vec<Value> = ["devices", "device_events", "device_auth_nonces"]
             .iter()

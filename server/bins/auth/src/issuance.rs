@@ -139,14 +139,14 @@ impl AuthServer {
 
 struct VerifyKeys<'a> {
     keys: &'a setjoin_authz::signing_keys::KeySet,
-    legacy: &'a setjoin_authz::legacy_jwt::LegacyKeys,
+    profile: Option<&'a setjoin_authz::profile_jwt::ProfileKeys>,
 }
 impl setjoin_authz::token::KeySource for VerifyKeys<'_> {
     async fn key(&self, kid: &str) -> Option<setjoin_authz::es256::VerifyingKey> {
         setjoin_authz::token::KeySource::key(self.keys, kid).await
     }
-    fn legacy_keys(&self) -> Option<&setjoin_authz::legacy_jwt::LegacyKeys> {
-        Some(self.legacy)
+    fn profile_keys(&self) -> Option<&setjoin_authz::profile_jwt::ProfileKeys> {
+        self.profile
     }
 }
 impl AuthServer {
@@ -535,11 +535,14 @@ impl AuthServer {
             );
             return r;
         };
-        let (Some(keys), Some(legacy)) = (&self.keys, &self.legacy) else {
+        let Some(keys) = &self.keys else {
             return Self::failure(401, "Unauthorized", "");
         };
         let proof = match setjoin_identity::bootstrap::Proof::authenticate(
-            &VerifyKeys { keys, legacy },
+            &VerifyKeys {
+                keys,
+                profile: self.legacy.as_ref(),
+            },
             token,
             &self.config.issuer,
         )

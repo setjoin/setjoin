@@ -76,7 +76,7 @@ cargo test --locked -p setjoin-auth --test oracle --test session_faults --test h
 cargo test --locked -p setjoin-authz --test signing_keys --test legacy_jwt -- --test-threads=1
 ```
 
-For live reverse token verification, export the current Rust ES256/HS256 and SM2
+For live reverse token verification, export the current Rust ES256 and SM2
 test tokens and use the recording-only `TestVerifyIDLoginRust` Go overlay in the
 CI image, as documented in the [oracle README](../../../tests/conformance/identity-login/README.md).
 Reseed the immutable signing key after the concurrent key-retirement test and

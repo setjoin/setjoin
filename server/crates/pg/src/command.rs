@@ -77,126 +77,6 @@ fn invalid_lookup() -> StatementFailure {
     }
 }
 
-/// Run one reducer call or single-statement command in a scoped transaction.
-///
-/// The first three SQL parameters are supplied by the helper: authenticated
-/// mailbox (`$1`), authenticated actor (`$2`), and operation ID (`$3`, text).
-/// `params` starts at `$4`. The command statement must include all required
-/// data, audit and notification effects, or call a reducer that does so; the
-/// helper never publishes notifications or writes audits after commit. The
-/// decoder runs before commit, so an invalid result rolls the whole command
-/// back. Only an acknowledged commit returns `Committed`. Operation IDs must
-/// be unique per attempt; never blindly replay an unknown command.
-pub async fn run_command<C, T, D>(
-    exec: &ScopedExecutor,
-    envelope: &CommandEnvelope<C>,
-    auth: &MailboxAuthContext,
-    deadline: Instant,
-    sql: &str,
-    params: &[Param<'_>],
-    decode: D,
-) -> CommandOutcome<T, StatementFailure>
-where
-    D: FnOnce(&[Row]) -> Result<T, StatementFailure>,
-{
-    let mailbox = auth.mailbox_optional().map_or(0, |m| m.get());
-    let actor = auth.actor().get();
-    let operation = operation_hex(envelope.operation);
-    let mut bindings: Vec<Param<'_>> = vec![
-        (&mailbox, Type::INT8),
-        (&actor, Type::INT8),
-        (&operation, Type::TEXT),
-    ];
-    bindings.extend(params.iter().map(|(value, ty)| (*value, ty.clone())));
-    let lock = operation_lock(auth, &operation);
-    exec.run_with_lock(
-        envelope,
-        auth,
-        deadline,
-        Some(&lock),
-        async move |tx: &mut ScopedTx| {
-            let rows = tx.query(sql, &bindings).await?;
-            decode(&rows)
-        },
-    )
-    .await
-}
-
-/// A receipted command whose admission depends on a row count (a per-mailbox cap).
-/// In one transaction: lock the mailbox row (`FOR UPDATE`, so competing capped
-/// commands on any replica serialize), count with `count_sql` (only `$1` = mailbox),
-/// and either report the cap (`at_cap`, nothing written) or run `sql` and decode it.
-/// Each statement takes its own snapshot, so the count sees every committed row.
-/// The receipt is written in both outcomes.
-#[allow(clippy::too_many_arguments)]
-pub async fn run_receipted_command_capped<C, T, D>(
-    exec: &ScopedExecutor,
-    command: ReceiptCommand,
-    envelope: &CommandEnvelope<C>,
-    auth: &MailboxAuthContext,
-    deadline: Instant,
-    count_sql: &str,
-    cap: i64,
-    sql: &str,
-    params: &[Param<'_>],
-    decode: D,
-    at_cap: impl FnOnce() -> T,
-) -> CommandOutcome<T, StatementFailure>
-where
-    D: FnOnce(&[Row]) -> Result<T, StatementFailure>,
-{
-    let mailbox = auth.mailbox_optional().map_or(0, |m| m.get());
-    let actor = auth.actor().get();
-    let operation = operation_hex(envelope.operation);
-    let mut bindings: Vec<Param<'_>> = vec![
-        (&mailbox, Type::INT8),
-        (&actor, Type::INT8),
-        (&operation, Type::TEXT),
-    ];
-    bindings.extend(params.iter().map(|(value, ty)| (*value, ty.clone())));
-    let lock = operation_lock(auth, &operation);
-    let operation = &operation;
-    exec.run_with_lock(
-        envelope,
-        auth,
-        deadline,
-        Some(&lock),
-        async move |tx: &mut ScopedTx| {
-            tx.query(
-                "SELECT id FROM public.mailboxes WHERE id=$1 FOR UPDATE",
-                &bindings[..1],
-            )
-            .await?;
-            let counted = tx.query(count_sql, &bindings[..1]).await?;
-            let n: i64 = counted
-                .first()
-                .and_then(|r| r.try_get(0).ok())
-                .ok_or_else(|| StatementFailure {
-                    sqlstate: None,
-                    hint: None,
-                    message: "cap count result".into(),
-                })?;
-            let value = if n >= cap {
-                at_cap()
-            } else {
-                decode(&tx.query(sql, &bindings).await?)?
-            };
-            tx.execute(
-                "INSERT INTO public.rust_operation_receipts (operation_id, family, command) \
-                 VALUES ($1::text::uuid, $2, $3)",
-                &[
-                    (operation, Type::TEXT),
-                    (&command.family, Type::TEXT),
-                    (&command.command, Type::TEXT),
-                ],
-            )
-            .await?;
-            Ok(value)
-        },
-    )
-    .await
-}
-
 /// Stable catalog names for a Rust-owned receipt. These are code constants,
 /// never request fields. The receipt holds no tenant identity or result data.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -209,7 +89,6 @@ pub struct ReceiptCommand {
 /// Family SQL and result decoding must both succeed before the receipt is
 /// inserted. Receipt failure rolls back the command; an unacknowledged COMMIT
 /// remains Unknown. Never replay an operation ID, even for a no-op command.
-/// The legacy pilot uses `run_command` with its scoped audit-row receipt.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_receipted_command<C, T, D>(
     exec: &ScopedExecutor,
@@ -282,26 +161,6 @@ pub async fn lookup_command(
         ],
     )
     .await
-}
-
-/// Run a multi-statement command body in one locked, scoped transaction
-/// without inserting into `rust_operation_receipts`. Use only when the family
-/// writes its own durable operation receipt (such as `mailbox_audit_log` with
-/// `details.operation`) inside the same transaction.
-pub async fn run_locked_tx<C, T, F>(
-    exec: &ScopedExecutor,
-    envelope: &CommandEnvelope<C>,
-    auth: &MailboxAuthContext,
-    deadline: Instant,
-    body: F,
-) -> CommandOutcome<T, StatementFailure>
-where
-    F: AsyncFnOnce(&mut ScopedTx) -> Result<T, StatementFailure>,
-{
-    let operation = operation_hex(envelope.operation);
-    let lock = operation_lock(auth, &operation);
-    exec.run_with_lock(envelope, auth, deadline, Some(&lock), body)
-        .await
 }
 
 /// Receipted transaction with a peripheral effect between authorization/lock

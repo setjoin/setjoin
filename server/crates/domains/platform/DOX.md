@@ -156,8 +156,8 @@ private, metadata, or `localhost` targets, #240).
 - **Secrets** (`webhook_secret.rs`): `SecretCodec` seals the generated 32-byte hex secret as an
   EK01 column envelope (`config-secret::seal_column`, master = `JWT_SECRET` raw bytes, key id
   `v1`); an unknown key id or empty master fails closed. The plaintext is returned once.
-  `load_subscription_secret` is Go's loader including the lazy re-seal of legacy plaintext rows
-  (both cells, one pinned UPDATE). `sign` is the `v1,t=,sig=` HMAC header (secret >= 32 bytes).
+  `load_subscription_secret` reads sealed `secret_enc`/`prev_secret_enc` (`key_id = "v1"`) and fails
+  closed on unsealed plaintext rows (`#758` retired lazy reseal). `sign` is the `v1,t=,sig=` HMAC header (secret >= 32 bytes).
 - **Rotate** keeps Go's outcomes with one fewer transaction: read the secret cells under the
   actor, open and re-seal the previous value in Rust, then ONE `UPDATE` pinned to id, user and
   the three cells read; a concurrent rotation matches nothing and the loop re-reads (5 tries,

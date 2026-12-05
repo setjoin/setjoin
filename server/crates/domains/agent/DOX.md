@@ -16,7 +16,7 @@ Domain crate owning the **Agent Access Door** business logic (`#719`, `#720`, `#
 
 ## Security Invariants
 
-1. Zero `AppPool`, `WorkerPool`, `ScopedExecutor`, `::mint`, or `deadpool_postgres` imports — all DB I/O runs through `TxFactory` with sealed `UserPrincipal` / `AgentPrincipal` / `MailboxPrincipal` (`ReadCapability` / `SubmitCapability` / `MutateCapability` / `CalendarCapability`).
+1. Zero `AppPool`, `WorkerPool`, `ScopedExecutor`, `::mint`, or raw pool imports — all DB I/O runs through `TxFactory` with sealed `UserPrincipal` / `AgentPrincipal` / `MailboxPrincipal` (`ReadCapability` / `SubmitCapability` / `MutateCapability` / `CalendarCapability`).
 2. Zero cross-domain crate dependencies.
 3. Grant minting, OAuth 2.1 authorization code issuance (`agent_oauth_authorize_issue`), and scope/delegation widening consume single-use `mfa_reauth_step_ups` proofs (`agent.grant.create` / `agent.grant.widen`) inside PL/pgSQL reducers `agent_grant_create`, `agent_oauth_authorize_issue`, and `agent_grant_widen`. Replaying a consumed OAuth auth code revokes the minted grant and refresh token family (`auth_code_replay`). Loopback IP literals (`127.0.0.1`, `[::1]`) match registered redirect URIs across ephemeral ports per RFC 8252 §7.3.
 4. Schema/serializer naming convention: EdgeContract REST `/api/v1/agent/*` payloads use camelCase (`actionId`, `confirmUrl`, `expiresAt`), whereas `/mcp` JSON-RPC responses and `setjoin-agent --json` CLI output use snake_case (`action_id`, `confirm_url`, `expires_at`).

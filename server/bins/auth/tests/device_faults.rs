@@ -269,48 +269,32 @@ async fn empty_legacy_secret_is_refused_before_reseal() {
 }
 
 #[tokio::test]
-async fn legacy_reseal_precedes_hmac_and_is_idempotent() {
+async fn unsealed_plaintext_device_is_rejected_without_reseal() {
     let _s = SERIAL.lock().await;
     let Some(case) = Case::open(true).await.unwrap() else {
         return;
     };
     let payload = format!(r#"{{"device_id":{}}}"#, case.device);
-    // Inherited #513: the re-seal runs before HMAC verification (Go's migration order).
     let refused = case
         .server
-        .handle(case.checkin(&payload, "gofree341-legacy-1", WRONG))
+        .handle(case.checkin(&payload, "gofree341-legacy-1", SECRET))
         .await;
     assert_eq!(refused.status().as_u16(), 401);
-    let row = case.c.query_one("SELECT hmac_secret IS NULL, hmac_secret_key_id, hmac_secret_enc FROM devices WHERE id=$1", &[&case.device]).await.unwrap();
-    assert!(
-        row.get::<_, bool>(0),
-        "plaintext must be gone after the re-seal"
-    );
-    assert_eq!(row.get::<_, Option<String>>(1).as_deref(), Some("v1"));
-    let sealed: Vec<u8> = row.get(2);
-    assert_eq!(
-        setjoin_config_secret::open_column(&sealed, case.master.as_bytes()).unwrap(),
-        SECRET.as_bytes()
-    );
-    assert_eq!(case.nonces().await.unwrap(), 0);
-    let ok = case
-        .server
-        .handle(case.checkin(&payload, "gofree341-legacy-2", SECRET))
-        .await;
-    assert_eq!(ok.status().as_u16(), 200);
-    let after: Vec<u8> = case
+    let row = case
         .c
         .query_one(
-            "SELECT hmac_secret_enc FROM devices WHERE id=$1",
+            "SELECT hmac_secret, hmac_secret_key_id, hmac_secret_enc IS NULL FROM devices WHERE id=$1",
             &[&case.device],
         )
         .await
-        .unwrap()
-        .get(0);
-    assert_eq!(
-        after, sealed,
-        "a sealed row is never re-sealed (idempotent)"
+        .unwrap();
+    assert_eq!(row.get::<_, Option<String>>(0).as_deref(), Some(SECRET));
+    assert_eq!(row.get::<_, Option<String>>(1), None);
+    assert!(
+        row.get::<_, bool>(2),
+        "plaintext row must remain unsealed and untouched"
     );
+    assert_eq!(case.nonces().await.unwrap(), 0);
     case.close().await.unwrap();
 }
 

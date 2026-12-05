@@ -243,7 +243,7 @@ async fn run(route: &str, kind: &str, mutant: bool) -> Result<(), Err> {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_secs();
-    let foreign=format!("Bearer {}",setjoin_authz::legacy_jwt::sign_hs256(keys["secret"].as_str().unwrap().as_bytes(), &json!({"uid":336999,"typ":"access","iss":"mailserver","aud":["mailserver-gateway"],"iat":now,"exp":now+3600}).to_string()));
+    let foreign=format!("Bearer {}",crate::common::sign_es256_fixture(&json!({"uid":336999,"typ":"access","iss":"mailserver","aud":["mailserver-gateway"],"iat":now,"exp":now+3600}).to_string()));
     let payload = if kind == "invalid-input" { "{" } else { "" };
     let headers = match kind {
         "cross-tenant" => vec![("authorization", foreign.as_str())],
@@ -395,7 +395,7 @@ async fn run_grant(kind: &str, mutant: bool) -> Result<(), Err> {
     let result=async {
   let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs();let uid=if kind=="cross-tenant"{b.user}else{a.user};
   let claims=json!({"uid":uid,"typ":"access","iss":"mailserver","aud":["mailserver-gateway"],"iat":now,"exp":now+3600,"jti":"idmfa3-actor"});
-  let bearer=format!("Bearer {}",setjoin_authz::legacy_jwt::sign_hs256(keys["secret"].as_str().unwrap().as_bytes(),&claims.to_string()));
+  let bearer=format!("Bearer {}",crate::common::sign_es256_fixture(&claims.to_string()));
   let path="/auth/mfa/reauth";
   let payload=if kind=="invalid-input"{"{}".into()}else{json!({"password":"Password1!","operation":"totp.enroll","user_id":b.user}).to_string()};
   let mut listener=db.listen("session_revoke").await?;
@@ -561,7 +561,7 @@ async fn run_totp_grant(kind: &str, mutant: bool) -> Result<(), Err> {
     let result=async {
   let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs();let uid=if kind=="cross-tenant"{b.user}else{a.user};
   let claims=json!({"uid":uid,"typ":"access","iss":"mailserver","aud":["mailserver-gateway"],"iat":now,"exp":now+3600,"jti":"idmfa3-actor"});
-  let bearer=format!("Bearer {}",setjoin_authz::legacy_jwt::sign_hs256(keys["secret"].as_str().unwrap().as_bytes(),&claims.to_string()));
+  let bearer=format!("Bearer {}",crate::common::sign_es256_fixture(&claims.to_string()));
   let path="/auth/mfa/possession/totp";
   let code=if kind=="lockout"{"invalid".into()}else{setjoin_identity::totp::code(actor_secret,now as i64).unwrap()};
   if kind=="lockout"{c.execute("UPDATE users SET totp_failed_attempts=4 WHERE id=$1",&[&a.user]).await?;}
@@ -751,7 +751,7 @@ async fn run_generate(kind: &str, mutant: bool) -> Result<(), Err> {
     let result=async {
   let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs();let uid=if kind=="cross-tenant"{b.user}else{a.user};
   let claims=json!({"uid":uid,"typ":"access","iss":"mailserver","aud":["mailserver-gateway"],"iat":now,"exp":now+3600,"jti":"idmfa3-actor"});
-  let bearer=format!("Bearer {}",setjoin_authz::legacy_jwt::sign_hs256(keys["secret"].as_str().unwrap().as_bytes(),&claims.to_string()));
+  let bearer=format!("Bearer {}",crate::common::sign_es256_fixture(&claims.to_string()));
   let path="/auth/backup-codes/generate";
   let payload=if kind=="invalid-input"{"{}".into()}else{json!({"reauth_token":"idmfa3-backup-proof","user_id":b.user}).to_string()};
   let mut listener=db.listen("session_revoke").await?;
@@ -852,11 +852,7 @@ async fn issued(
     use sha2::{Digest, Sha256};
     let v: Value = serde_json::from_str(raw)?;
     assert_eq!(v["expires_in"], 3600);
-    let legacy = setjoin_authz::legacy_jwt::LegacyKeys::new(
-        fixture["secret"].as_str().unwrap().as_bytes(),
-        &["authserver-hmac-1"],
-        None,
-    )?;
+    let _ = fixture;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_secs_f64();
@@ -882,7 +878,7 @@ async fn issued(
             "issuance must keep the existing Go key"
         );
         let proof =
-            setjoin_identity::session::Session::verify(token, Some(keys), &legacy, "mailserver")
+            setjoin_identity::session::Session::verify(token, Some(keys), None, "mailserver")
                 .ok_or("invalid issued signature/claims")?;
         assert_eq!(proof.user(), a.user);
         assert_eq!(proof.text("email"), email);
@@ -1132,7 +1128,7 @@ async fn run_backup_verify(kind: &str, mutant: bool) -> Result<(), Err> {
     let result=async {
   let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs();let uid=if kind=="cross-tenant"{b.user}else{a.user};
   let claims=json!({"uid":uid,"typ":"mfa_pending","amr":["pwd"],"iss":"mailserver","aud":["mailserver-gateway"],"iat":now,"exp":now+3600,"jti":"idmfa3-actor"});
-  let bearer=format!("Bearer {}",setjoin_authz::legacy_jwt::sign_hs256(keys["secret"].as_str().unwrap().as_bytes(),&claims.to_string()));
+  let bearer=format!("Bearer {}",crate::common::sign_es256_fixture(&claims.to_string()));
   let path="/auth/backup-codes/verify";
   let payload=if kind=="invalid-input"{"{}".into()}else{json!({"mfa_token":bearer.strip_prefix("Bearer ").unwrap(),"code":"fixture-backup","user_id":b.user}).to_string()};
   let mut listener=db.listen("session_revoke").await?;
@@ -1312,7 +1308,7 @@ async fn run_native_register(kind: &str, mutant: bool) -> Result<(), Err> {
     let result=async {
   let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs();let uid=if kind=="cross-tenant"{b.user}else{a.user};
   let claims=json!({"uid":uid,"typ":"access","iss":"mailserver","aud":["mailserver-gateway"],"iat":now,"exp":now+3600,"jti":"idmfa3-actor"});
-  let bearer=format!("Bearer {}",setjoin_authz::legacy_jwt::sign_hs256(keys["secret"].as_str().unwrap().as_bytes(),&claims.to_string()));
+  let bearer=format!("Bearer {}",crate::common::sign_es256_fixture(&claims.to_string()));
   let path="/auth/device/register";
   let payload=if kind=="invalid-input"{"{}".into()}else{json!({"provider":"fcm","push_token":"idmfa3-device-token","device_public_key":device_key_hex(),"device_name":"IDMFA3 device","reauth_token":"idmfa3-backup-proof","user_id":b.user}).to_string()};
   let mut listener=db.listen("session_revoke").await?;
@@ -1503,11 +1499,12 @@ async fn run_push_verify(kind: &str, mutant: bool) -> Result<(), Err> {
     let result=async {
   let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs();let uid=if kind=="cross-tenant"{b.user}else{a.user};
   let claims=json!({"uid":uid,"typ":"mfa_pending","amr":["pwd"],"iss":"mailserver","aud":["mailserver-gateway"],"iat":now,"exp":now+3600,"jti":"idmfa3-actor"});
-  let bearer=format!("Bearer {}",setjoin_authz::legacy_jwt::sign_hs256(keys["secret"].as_str().unwrap().as_bytes(),&claims.to_string()));
+  let token_str=crate::common::sign_es256_fixture(&claims.to_string());
+  let bearer=format!("Bearer {token_str}");
   let path="/auth/push/verify";
   let payload=if kind=="invalid-input"{"{}".into()}else{json!({"mfa_token":bearer.strip_prefix("Bearer ").unwrap(),"nonce":"11".repeat(32),"answer":"42","user_id":b.user}).to_string()};
   let mut actor_claims=claims.clone();actor_claims["uid"]=json!(a.user);
-  let actor_token=setjoin_authz::legacy_jwt::sign_hs256(keys["secret"].as_str().unwrap().as_bytes(),&actor_claims.to_string());
+  let actor_token=if actor_claims==claims {token_str} else {crate::common::sign_es256_fixture(&actor_claims.to_string())};
   c.execute("INSERT INTO push_mfa_challenges(user_id,challenge_code,nonce,session_id,expires_at) VALUES($1,'42',decode($2,'hex'),$3,now()+interval '120 seconds')",&[&a.user,&"11".repeat(32),&actor_token]).await?;
   let mut listener=db.listen("session_revoke").await?;
   let before=push_rows(&c,&a,&b).await?;
@@ -1676,11 +1673,12 @@ async fn run_push_status(kind: &str, mutant: bool) -> Result<(), Err> {
   let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs();let uid=if kind=="cross-tenant"{b.user}else{a.user};
   let claims=json!({"uid":uid,"typ":"mfa_pending","amr":["pwd"],"iss":"mailserver","aud":["mailserver-gateway"],"iat":now,"exp":now+3600,"jti":"idmfa3-actor"});
   let mut claims=claims; if kind=="legacy"{claims.as_object_mut().unwrap().remove("amr");}
-  let bearer=format!("Bearer {}",setjoin_authz::legacy_jwt::sign_hs256(keys["secret"].as_str().unwrap().as_bytes(),&claims.to_string()));
+  let token_str=crate::common::sign_es256_fixture(&claims.to_string());
+  let bearer=format!("Bearer {token_str}");
   let path="/auth/push/status";
   let payload=if kind=="invalid-input"{"{}".into()}else{json!({"mfa_token":bearer.strip_prefix("Bearer ").unwrap(),"nonce":"11".repeat(32),"user_id":b.user}).to_string()};
   let mut actor_claims=claims.clone();actor_claims["uid"]=json!(a.user);
-  let actor_token=setjoin_authz::legacy_jwt::sign_hs256(keys["secret"].as_str().unwrap().as_bytes(),&actor_claims.to_string());
+  let actor_token=if actor_claims==claims {token_str} else {crate::common::sign_es256_fixture(&actor_claims.to_string())};
   c.execute("INSERT INTO push_mfa_challenges(user_id,challenge_code,nonce,session_id,expires_at,verified_at,approved_at) VALUES($1,'42',decode($2,'hex'),$3,now()+interval '120 seconds',now(),now())",&[&a.user,&"11".repeat(32),&actor_token]).await?;
   match kind{
    "expired"=>{c.execute("UPDATE push_mfa_challenges SET expires_at=now()-interval '1 second' WHERE user_id=$1",&[&a.user]).await?;},
@@ -2149,7 +2147,7 @@ async fn run_push_send(kind: &str, mutant: bool) -> Result<(), Err> {
     let result=async {
   let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs();let uid=if kind=="cross-tenant"{b.user}else{a.user};
   let claims=json!({"uid":uid,"typ":"mfa_pending","amr":["pwd"],"iss":"mailserver","aud":["mailserver-gateway"],"iat":now,"exp":now+3600,"jti":"idmfa3-actor"});
-  let bearer=format!("Bearer {}",setjoin_authz::legacy_jwt::sign_hs256(keys["secret"].as_str().unwrap().as_bytes(),&claims.to_string()));
+  let bearer=format!("Bearer {}",crate::common::sign_es256_fixture(&claims.to_string()));
   let path="/auth/mfa/push/send";
   let payload=if kind=="invalid-input"{"{}".into()}else{json!({"mfa_token":bearer.strip_prefix("Bearer ").unwrap(),"user_id":if kind=="cross-tenant"{a.user}else{b.user}}).to_string()};
   if kind=="user-limit"{for i in 1i64..=3{c.execute("INSERT INTO push_mfa_challenges(user_id,challenge_code,nonce,session_id,expires_at) VALUES($1,'42',decode(lpad(to_hex($2::bigint),64,'0'),'hex'),'prior',now()+interval '120 seconds')",&[&a.user,&i]).await?;}}
@@ -2430,13 +2428,9 @@ async fn login_challenge(
     use sha2::{Digest, Sha256};
     let v: Value = serde_json::from_str(raw)?;
     let token = v["mfa_token"].as_str().ok_or("missing challenge")?;
-    let legacy = setjoin_authz::legacy_jwt::LegacyKeys::new(
-        fixture["secret"].as_str().unwrap().as_bytes(),
-        &["authserver-hmac-1"],
-        None,
-    )?;
+    let _ = fixture;
     let proof =
-        setjoin_identity::session::Session::verify(token, Some(keys), &legacy, "mailserver")
+        setjoin_identity::session::Session::verify(token, Some(keys), None, "mailserver")
             .ok_or("invalid challenge signature")?;
     assert_eq!(proof.user(), a.user);
     assert_eq!(proof.text("typ"), "mfa_pending");
@@ -3087,7 +3081,7 @@ async fn run_webauthn_possession(kind: &str, finish: bool, mutant: bool) -> Resu
     let result=async {
       let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs();
       let mut claims=json!({"uid":if kind=="cross-tenant"{b.user}else{a.user},"typ":if kind=="pending"{"mfa_pending"}else{"access"},"jti":"idmfa3-actor","iss":"mailserver","aud":["mailserver-gateway"],"iat":now,"exp":now+3600});
-      let sign=|v:&Value|setjoin_authz::legacy_jwt::sign_hs256(keys["secret"].as_str().unwrap().as_bytes(),&v.to_string());
+      let sign=|v:&Value|crate::common::sign_es256_fixture(&v.to_string());
       let token=sign(&claims);let bearer=format!("Bearer {token}");
       claims["typ"]=json!("mfa_pending");claims["uid"]=json!(b.user);
       let pending_token=if kind=="access-wins"{sign(&claims)}else{token.clone()};
@@ -3522,21 +3516,14 @@ async fn fault_probe(
     );
     let exec = setjoin_pg::ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 2)
         .map_err(|e| e.0)?;
-    let legacy = setjoin_authz::legacy_jwt::LegacyKeys::new(
-        keys["secret"].as_str().unwrap().as_bytes(),
-        &["authserver-hmac-1"],
-        None,
-    )?;
+    let keyset = crate::common::fixture_keyset();
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_secs();
     let proof = |uid| {
         let claims = json!({"uid":uid,"typ":"access","jti":"idmfa3-fresh-lookup","iat":now,"exp":now+3600,"iss":"mailserver","aud":["mailserver-gateway"]});
-        let token = setjoin_authz::legacy_jwt::sign_hs256(
-            keys["secret"].as_str().unwrap().as_bytes(),
-            &claims.to_string(),
-        );
-        Session::verify(&token, None, &legacy, "mailserver").unwrap()
+        let token = crate::common::sign_es256_fixture(&claims.to_string());
+        Session::verify(&token, Some(&keyset), None, "mailserver").unwrap()
     };
     let actor = proof(a.user);
     let foreign = proof(b.user);

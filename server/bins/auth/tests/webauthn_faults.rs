@@ -75,12 +75,7 @@ async fn lost_reply(kind: &str, cut: commit::CommitCut) {
         .unwrap()
         .as_secs();
     let claims = json!({"uid":a.user,"typ":"access","jti":"idmfa2-commit","iss":"mailserver","aud":["mailserver-gateway"],"iat":now,"exp":now+3600});
-    let sign = |value: &Value| {
-        setjoin_authz::legacy_jwt::sign_hs256(
-            f["secret"].as_str().unwrap().as_bytes(),
-            &value.to_string(),
-        )
-    };
+    let sign = |value: &Value| common::sign_es256_fixture(&value.to_string());
     let token = sign(&claims);
     let proof_hash = format!("{:x}", Sha256::digest(b"idmfa2-proof"));
     let challenge_hash = format!(
@@ -228,14 +223,9 @@ async fn lost_reply(kind: &str, cut: commit::CommitCut) {
     );
     let exec =
         setjoin_pg::ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 2).unwrap();
-    let legacy = setjoin_authz::legacy_jwt::LegacyKeys::new(
-        f["secret"].as_str().unwrap().as_bytes(),
-        &["authserver-hmac-1"],
-        None,
-    )
-    .unwrap();
+    let keys = common::fixture_keyset();
     let proof =
-        setjoin_identity::session::Session::verify(&token, None, &legacy, "mailserver").unwrap();
+        setjoin_identity::session::Session::verify(&token, Some(&keys), None, "mailserver").unwrap();
     let committed = cut == commit::CommitCut::AfterCommit;
     let auth_db = setjoin_pg::AuthDb::from_executors(exec.clone(), exec.clone());
     assert_eq!(
@@ -248,7 +238,7 @@ async fn lost_reply(kind: &str, cut: commit::CommitCut) {
     foreign["uid"] = json!(b.user);
     let foreign = sign(&foreign);
     let foreign =
-        setjoin_identity::session::Session::verify(&foreign, None, &legacy, "mailserver").unwrap();
+        setjoin_identity::session::Session::verify(&foreign, Some(&keys), None, "mailserver").unwrap();
     assert!(
         !setjoin_identity::webauthn::lookup_operation(&auth_db, &foreign, op, operation)
             .await

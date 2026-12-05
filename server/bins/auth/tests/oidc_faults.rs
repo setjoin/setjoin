@@ -57,10 +57,10 @@ async fn lost(kind: &str, cut: wire::CommitCut) -> Result<(), Err> {
   let clean_worker=setjoin_pg::ScopedExecutor::from_dsn(&db.dsn,2).map_err(|e|e.0)?;
   let clean=setjoin_pg::AuthDb::from_executors(clean_app,clean_worker);let committed=cut==wire::CommitCut::AfterCommit;
   if let Some(kind)=operation_kind{
-   let legacy=setjoin_authz::legacy_jwt::LegacyKeys::new(fixture["secret"].as_str().unwrap().as_bytes(),&["authserver-hmac-1"],None)?;
-   let proof=setjoin_identity::session::Session::verify(session.strip_prefix("Bearer ").unwrap(),None,&legacy,"mailserver").ok_or("fresh session verification")?;
+   let keys=common::fixture_keyset();
+   let proof=setjoin_identity::session::Session::verify(session.strip_prefix("Bearer ").unwrap(),Some(&keys),None,"mailserver").ok_or("fresh session verification")?;
    if setjoin_identity::oidc::lookup_operation(&clean,&proof,operation,kind).await.map_err(|e|e.message)?!=committed{return Err("OIDC receipt disagrees with COMMIT".into());}
-   let foreign=grants::session(&env,true).await?;let foreign=setjoin_identity::session::Session::verify(foreign.strip_prefix("Bearer ").unwrap(),None,&legacy,"mailserver").ok_or("foreign proof")?;
+   let foreign=grants::session(&env,true).await?;let foreign=setjoin_identity::session::Session::verify(foreign.strip_prefix("Bearer ").unwrap(),Some(&keys),None,"mailserver").ok_or("foreign proof")?;
    if setjoin_identity::oidc::lookup_operation(&clean,&foreign,operation,kind).await.map_err(|e|e.message)?{return Err("foreign user observed OIDC receipt".into());}
    env.c.execute("UPDATE users SET enabled=false WHERE id=$1",&[&env.a.user]).await?;
    if setjoin_identity::oidc::lookup_operation(&clean,&proof,operation,kind).await.is_ok(){return Err("disabled user retained receipt authority".into());}

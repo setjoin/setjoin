@@ -128,7 +128,7 @@ async fn native_device_completes_login_only_after_signed_approval() {
     let result=async{
   let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs() as i64;
   let claims=json!({"uid":a.user,"typ":"mfa_pending","jti":"idmfa3-delivery","amr":["pwd"],"iss":"mailserver","aud":["mailserver-gateway"],"iat":now,"exp":now+300});
-  let pending=setjoin_authz::legacy_jwt::sign_hs256(f["secret"].as_str().unwrap().as_bytes(),&claims.to_string());
+  let pending=crate::common::sign_es256_fixture(&claims.to_string());
   let reply=server.handle(Request::post("/auth/mfa/push/send").body(body(json!({"mfa_token":pending}).to_string()))?).await;
   if reply.status()!=200{return Err("challenge creation failed".into());}
   let reply:Value=serde_json::from_slice(&reply.into_body().collect().await?.to_bytes())?;assert!(reply.get("code").is_none());
@@ -151,8 +151,7 @@ async fn native_device_completes_login_only_after_signed_approval() {
   let issued=server.handle(Request::post("/auth/push/status").body(body(poll.clone()))?).await;assert_eq!(issued.status(),200);
   let issued:Value=serde_json::from_slice(&issued.into_body().collect().await?.to_bytes())?;
   let keys=setjoin_authz::signing_keys::KeySet::load(&exec,f["secret"].as_str().unwrap().as_bytes(),setjoin_config_secret::CryptoProfile::Standard).await?;
-  let legacy=setjoin_authz::legacy_jwt::LegacyKeys::new(f["secret"].as_str().unwrap().as_bytes(),&["authserver-hmac-1"],None)?;
-  for (field,typ) in [("access_token","access"),("refresh_token","refresh")]{let proof=setjoin_identity::session::Session::verify(issued[field].as_str().ok_or("no issued token")?,Some(&keys),&legacy,"mailserver").ok_or("invalid issued signature")?;assert_eq!(proof.user(),a.user);assert_eq!(proof.text("typ"),typ);}
+  for (field,typ) in [("access_token","access"),("refresh_token","refresh")]{let proof=setjoin_identity::session::Session::verify(issued[field].as_str().ok_or("no issued token")?,Some(&keys),None,"mailserver").ok_or("invalid issued signature")?;assert_eq!(proof.user(),a.user);assert_eq!(proof.text("typ"),typ);}
   let replay=server.handle(Request::post("/auth/push/status").body(body(poll))?).await;assert_eq!(replay.status(),200);assert_eq!(serde_json::from_slice::<Value>(&replay.into_body().collect().await?.to_bytes())?,json!({"approved":false}));
   Ok::<(),Error>(())
  }.await;

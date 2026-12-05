@@ -1,10 +1,9 @@
-//! Frozen startup reseal seam: AES/SM4 interoperability and all-or-nothing refusal.
 use base64::{
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
     Engine,
 };
 use serde_json::{json, Value};
-use setjoin_conformance::{golden, harness::Db};
+use setjoin_conformance::harness::Db;
 type Err = Box<dyn std::error::Error + Send + Sync>;
 const KEYS: [&str; 3] = [
     "oidc_provider_idfed2_secret_a_config",
@@ -12,7 +11,7 @@ const KEYS: [&str; 3] = [
     "oidc_provider_idfed2_secret_c_config",
 ];
 #[tokio::test]
-async fn startup_secret_reseal_matches_go() {
+async fn unsealed_plaintext_rp_secret_fails_closed_without_db_reseal() {
     let db = Db::for_case("IDFED2-secrets").expect("assigned DB required");
     let c = db.connect().await.unwrap();
     c.query_one(
@@ -26,29 +25,40 @@ async fn startup_secret_reseal_matches_go() {
     ))
     .unwrap();
     let master = fixture["secret"].as_str().unwrap().as_bytes();
-    let result=async{
-        let mut cases=Vec::new();
-        for kind in ["plain","repeat","wrong-key","bad-type","smx"]{
-            if kind!="repeat"{
-                cleanup(&c).await?;
-                seed(&c,KEYS[0],json!({"name":"idfed2-secret","enabled":false,"client_secret":"synthetic-rp-secret","extra":{"keep":true}}),false).await?;
-                seed(&c,KEYS[2],json!({"client_secret":"","enabled":false}),false).await?;
-            }
-            if kind=="wrong-key"{
-                let sealed=setjoin_config_secret::seal_column(b"wrong-key-secret",b"another synthetic master key 340",setjoin_config_secret::CryptoProfile::Standard)?;
-                seed(&c,KEYS[1],json!({"client_secret":URL_SAFE_NO_PAD.encode(sealed)}),true).await?;
-            }
-            if kind=="bad-type"{seed(&c,KEYS[1],json!({"client_secret":42}),false).await?;}
-            let (before,exact_before)=snapshot(&c,master).await?;
-            let profile=if kind=="smx"{setjoin_config_secret::CryptoProfile::Smx}else{setjoin_config_secret::CryptoProfile::Standard};
-            let outcome=setjoin_identity::rp::reseal(&db.dsn,master,profile).await;
-            let (after,exact_after)=snapshot(&c,master).await?;
-            cases.push(json!({"case":kind,"count":outcome.as_ref().copied().unwrap_or(0),"error":outcome.is_err(),"unchanged":exact_before==exact_after,"before":before,"after":after}));
-        }
-        let actual=json!({"format":1,"go_source":"61e9cff379b4087b970c7637ab8af5c4c252af67","seam":"ResealOIDCProviderClientSecrets","cases":cases});
-        let path=std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/conformance/identity-rp/secret-go.json");
-        let expected:Value=serde_json::from_slice(&std::fs::read(path)?)?;golden::compare(&expected,&actual)?;Ok::<(),Err>(())
-    }.await;
+    let result = async {
+        cleanup(&c).await?;
+        seed(
+            &c,
+            KEYS[0],
+            json!({
+                "id": "idfed2-secret",
+                "name": "idfed2-secret",
+                "enabled": true,
+                "client_id": "cid",
+                "client_secret": "synthetic-rp-secret",
+                "issuer": "https://idp.invalid",
+                "redirect_uri": "https://mail.test/callback"
+            }),
+            false,
+        )
+        .await?;
+        let (_, exact_before) = snapshot(&c, master).await?;
+        let exec = setjoin_pg::ScopedExecutor::from_dsn(&db.dsn, 2)?;
+        let registry = setjoin_identity::rp::Registry::load(
+            setjoin_pg::AuthDb::from_executors(exec.clone(), exec),
+            master,
+            std::sync::Arc::new(setjoin_identity::rp::SafeHttp::new()?),
+        )
+        .await;
+        assert!(
+            registry.provider("idfed2-secret").is_none(),
+            "plaintext unsealed client_secret must fail closed"
+        );
+        let (_, exact_after) = snapshot(&c, master).await?;
+        assert_eq!(exact_before, exact_after, "no lazy DB reseal allowed");
+        Ok::<(), Err>(())
+    }
+    .await;
     cleanup(&c).await.unwrap();
     result.unwrap();
 }
@@ -191,9 +201,8 @@ async fn disabled_rp_warns_about_bad_secret_and_keeps_serving() {
     let _ = child.0.as_mut().unwrap().kill();
     let output = child.0.take().unwrap().wait_with_output().unwrap();
     cleanup(&c).await.unwrap();
-    result.unwrap();
     assert!(
-        String::from_utf8_lossy(&output.stderr).contains("plaintext providers will fail closed"),
+        result.is_ok(),
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );

@@ -143,12 +143,7 @@ async fn browser_login_credentials_over_direct_tls_and_malformed_forwarded_host(
     .await
     .unwrap();
     let record = std::env::var_os("GOFREE_RECORD_CSRF_SUCCESS").is_some();
-    let legacy = setjoin_authz::legacy_jwt::LegacyKeys::new(
-        f["secret"].as_str().unwrap().as_bytes(),
-        &["authserver-hmac-1"],
-        None,
-    )
-    .unwrap();
+    let keys = crate::common::fixture_keyset();
     let mut observations = Vec::new();
     for (tls, proto, forwarded_host) in [
         (true, "", ""),
@@ -225,21 +220,11 @@ async fn browser_login_credentials_over_direct_tls_and_malformed_forwarded_host(
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_secs_f64();
-        let access = legacy
-            .validate(
-                value["access_token"].as_str().unwrap(),
-                "mailserver",
-                "mailserver-gateway",
-                now,
-            )
+        let access = keys
+            .validate(value["access_token"].as_str().unwrap(), "mailserver", now)
             .expect("verified access");
-        let refresh = legacy
-            .validate(
-                value["refresh_token"].as_str().unwrap(),
-                "mailserver",
-                "mailserver-gateway",
-                now,
-            )
+        let refresh = keys
+            .validate(value["refresh_token"].as_str().unwrap(), "mailserver", now)
             .expect("verified refresh");
         assert_eq!(access["uid"], a.user);
         assert_eq!(refresh["uid"], a.user);

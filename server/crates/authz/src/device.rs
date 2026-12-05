@@ -2,7 +2,7 @@
 //! maintained RustCrypto/ring-backed foundation; no primitive is implemented here.
 use crate::runtime::Proof;
 use hmac::{Hmac, Mac};
-use setjoin_config_secret::{open_column, seal_column, CryptoProfile};
+use setjoin_config_secret::{open_column, CryptoProfile};
 use setjoin_pg::{ScopedExecutor, Type};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
@@ -32,15 +32,13 @@ pub struct DeviceResolver {
     exec: ScopedExecutor,
     worker: Option<ScopedExecutor>,
     master: Zeroizing<Vec<u8>>,
-    profile: CryptoProfile,
 }
 impl DeviceResolver {
-    pub fn new(exec: ScopedExecutor, master: Vec<u8>, profile: CryptoProfile) -> Self {
+    pub fn new(exec: ScopedExecutor, master: Vec<u8>, _profile: CryptoProfile) -> Self {
         Self {
             exec,
             worker: None,
             master: Zeroizing::new(master),
-            profile,
         }
     }
     /// Attach the private worker/pre-auth executor (`DB_WORKER_DSN` /
@@ -152,7 +150,7 @@ impl DeviceResolver {
                 .exec
                 .read_user_scoped(
                     actor,
-                    "SELECT hmac_secret,hmac_secret_enc,hmac_secret_key_id FROM devices WHERE id=$1 AND revoked_at IS NULL AND enroll_state<>'revoked'",
+                    "SELECT hmac_secret_enc,hmac_secret_key_id FROM devices WHERE id=$1 AND revoked_at IS NULL AND enroll_state<>'revoked'",
                     &[(&id, Type::INT8)],
                 )
                 .await
@@ -162,57 +160,24 @@ impl DeviceResolver {
                 .as_ref()
                 .unwrap_or(&self.exec)
                 .read(
-                    "SELECT hmac_secret,hmac_secret_enc,hmac_secret_key_id FROM devices WHERE id=$1 AND revoked_at IS NULL AND enroll_state<>'revoked'",
+                    "SELECT hmac_secret_enc,hmac_secret_key_id FROM devices WHERE id=$1 AND revoked_at IS NULL AND enroll_state<>'revoked'",
                     &[(&id, Type::INT8)],
                 )
                 .await
                 .ok()?,
         };
         let row = rows.first()?;
-        let legacy: Option<String> = row.get(0);
-        let envelope: Option<Vec<u8>> = row.get(1);
-        let key_id: Option<String> = row.get(2);
-        // Owner-approved security fix (#341): an empty device secret is refused; Go keys HMAC with it
-        let secret = if let Some(envelope) = envelope {
-            if key_id.as_deref() != Some("v1") {
-                return None;
-            }
-            let secret = Zeroizing::new(open_column(&envelope, &self.master).ok()?);
-            if secret.is_empty() {
-                return None;
-            }
-            secret
-        } else {
-            let legacy = Zeroizing::new(legacy?);
-            if legacy.is_empty() {
-                return None;
-            }
-            // Go's compatibility migration is a separate best-effort autocommit,
-            // before HMAC verification; retain those transaction boundaries.
-            // Owner-approved security fix 2026-11-05 (#513 item 1): Go's UPDATE ran with no
-            // user GUC, so under app RLS (devices_self) it matched nothing and the plaintext
-            // secret outlived every successful proof. The re-seal is a credential-maintenance
-            // reducer keyed on the id AND the exact plaintext just loaded (R3); it never
-            // reads a secret back. The restored-bug mutant keeps Go's request-pool UPDATE.
-            if let Ok(sealed) = seal_column(legacy.as_bytes(), &self.master, self.profile) {
-                if setjoin_contracts::mutants::on("device-reseal-under-rls") {
-                    let _=self.exec.protocol_statement("UPDATE devices SET hmac_secret_enc=$2,hmac_secret_key_id='v1',hmac_secret=NULL WHERE id=$1 AND hmac_secret=$3 AND hmac_secret_enc IS NULL",&[(&id,Type::INT8),(&sealed,Type::BYTEA),(&legacy.as_str(),Type::TEXT)]).await;
-                } else {
-                    let _ = self
-                        .exec
-                        .protocol_statement(
-                            "SELECT rust_device_secret_reseal($1,$2,'v1',$3)",
-                            &[
-                                (&id, Type::INT8),
-                                (&sealed, Type::BYTEA),
-                                (&legacy.as_str(), Type::TEXT),
-                            ],
-                        )
-                        .await;
-                }
-            }
-            Zeroizing::new(legacy.as_bytes().to_vec())
-        };
+        let envelope: Option<Vec<u8>> = row.get(0);
+        let key_id: Option<String> = row.get(1);
+        // Fail closed on unsealed or non-v1 device secrets (#758): no plaintext fallback or lazy re-seal.
+        let envelope = envelope?;
+        if key_id.as_deref() != Some("v1") {
+            return None;
+        }
+        let secret = Zeroizing::new(open_column(&envelope, &self.master).ok()?);
+        if secret.is_empty() {
+            return None;
+        }
         let challenge = format!("{id}:{ts}:{}:{}:{hash}:{nonce}", r.method, r.uri);
         let signature: Vec<u8> = (0..provided.len())
             .step_by(2)

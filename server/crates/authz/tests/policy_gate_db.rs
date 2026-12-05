@@ -94,7 +94,7 @@ const JWT_SECRET: &[u8] = b"policy-gate-542-hs256-test-secret-key-32b!";
 const ATT_SECRET: &[u8] = b"policy-gate-542-attachment-secret-key-32b!";
 
 struct StaticKeys {
-    legacy: setjoin_authz::legacy_jwt::LegacyKeys,
+    profile: setjoin_authz::profile_jwt::ProfileKeys,
     es256_kp: Arc<ring::signature::EcdsaKeyPair>,
     es256_vk: setjoin_authz::es256::VerifyingKey,
 }
@@ -102,17 +102,25 @@ struct StaticKeys {
 impl StaticKeys {
     fn new() -> Self {
         use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_FIXED_SIGNING};
-        let rng = ring::rand::SystemRandom::new();
-        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
-        let es256_kp =
-            EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref(), &rng)
-                .unwrap();
-        let es256_vk =
-            setjoin_authz::es256::VerifyingKey::from_sec1(es256_kp.public_key().as_ref()).unwrap();
+        static KEYPAIR: std::sync::OnceLock<(Arc<EcdsaKeyPair>, setjoin_authz::es256::VerifyingKey)> =
+            std::sync::OnceLock::new();
+        let (es256_kp, es256_vk) = KEYPAIR
+            .get_or_init(|| {
+                let rng = ring::rand::SystemRandom::new();
+                let pkcs8 =
+                    EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
+                let kp =
+                    EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref(), &rng)
+                        .unwrap();
+                let vk =
+                    setjoin_authz::es256::VerifyingKey::from_sec1(kp.public_key().as_ref())
+                        .unwrap();
+                (Arc::new(kp), vk)
+            })
+            .clone();
         Self {
-            legacy: setjoin_authz::legacy_jwt::LegacyKeys::new(JWT_SECRET, &["hs256-test"], None)
-                .unwrap(),
-            es256_kp: Arc::new(es256_kp),
+            profile: setjoin_authz::profile_jwt::ProfileKeys::drive_native(JWT_SECRET),
+            es256_kp,
             es256_vk,
         }
     }
@@ -132,8 +140,8 @@ impl KeySource for StaticKeys {
     async fn key(&self, kid: &str) -> Option<setjoin_authz::es256::VerifyingKey> {
         (kid == "es256-test").then_some(self.es256_vk)
     }
-    fn legacy_keys(&self) -> Option<&setjoin_authz::legacy_jwt::LegacyKeys> {
-        Some(&self.legacy)
+    fn profile_keys(&self) -> Option<&setjoin_authz::profile_jwt::ProfileKeys> {
+        Some(&self.profile)
     }
 }
 
@@ -738,7 +746,8 @@ async fn principals_mailbox_lattice_revocation_and_admin_narrowest_scope_jit_sod
     let app_pool = AppPool::from_dsn(app_dsn, 4).unwrap();
     let app_exec = ScopedExecutor::from_dsn(app_dsn, 4).unwrap();
     let factory = TxFactory::new(app_pool);
-    let gate = PolicyGate::new(app_exec.clone(), Arc::new(StaticKeys::new()), ISSUER);
+    let static_keys = Arc::new(StaticKeys::new());
+    let gate = PolicyGate::new(app_exec.clone(), static_keys.clone(), ISSUER);
 
     let alice = fixture::account(&owner, "pr542-alice").await.unwrap();
     let bob = fixture::account(&owner, "pr542-bob").await.unwrap();
@@ -758,7 +767,7 @@ async fn principals_mailbox_lattice_revocation_and_admin_narrowest_scope_jit_sod
         if let Some(a) = act {
             c["act"] = json!(a);
         }
-        sign_hs256(&c)
+        static_keys.sign_es256(&c)
     };
 
     // 1. MailboxAuthority lattice for Owner + all 5 DelegatePermission cells
@@ -1382,17 +1391,18 @@ async fn surface_matrix_enforces_revocation_lockdown_guest_entitlement_and_lifec
     set_toggle("feature.guest_accounts", true).await;
 
     let now = now_unix();
-    let member_jwt = sign_hs256(&json!({
+    let static_keys = Arc::new(StaticKeys::new());
+    let member_jwt = static_keys.sign_es256(&json!({
         "iss": ISSUER, "aud": "mailserver-gateway", "typ": "access",
         "uid": member.user, "email": member_email, "jti": "jti-542-m", "fam": "fam-542-m",
         "iat": now - 5, "exp": now + 300
     }));
-    let drive_device_jwt = sign_hs256(&json!({
+    let drive_device_jwt = static_keys.sign_es256(&json!({
         "iss": ISSUER, "aud": "mailserver-gateway", "typ": "access", "scp": "drive",
         "uid": member.user, "email": member_email, "device": {"id": "dev-1"},
         "iat": now - 5, "exp": now + 300
     }));
-    let guest_jwt = sign_hs256(&json!({
+    let guest_jwt = static_keys.sign_es256(&json!({
         "iss": ISSUER, "aud": "mailserver-gateway", "typ": "access", "acct": "guest",
         "uid": guest.user, "email": guest_email,
         "iat": now - 5, "exp": now + 300
@@ -1408,7 +1418,7 @@ async fn surface_matrix_enforces_revocation_lockdown_guest_entitlement_and_lifec
         allow: false,
         calls: AtomicUsize::new(0),
     });
-    let gate_stage0 = PolicyGate::new(app_exec.clone(), Arc::new(StaticKeys::new()), ISSUER)
+    let gate_stage0 = PolicyGate::new(app_exec.clone(), static_keys.clone(), ISSUER)
         .with_edge_limiter(limiter.clone());
     let evil_hdrs = headers(&[("host", "mail.test"), ("origin", "https://evil.test")]);
     let mut csrf_req = base_req(
@@ -1463,7 +1473,7 @@ async fn surface_matrix_enforces_revocation_lockdown_guest_entitlement_and_lifec
 
     // DriveNativeToken rejects device-bound JWTs
     let ok_hdrs = headers(&[("host", "mail.test"), ("origin", "https://mail.test")]);
-    let gate = PolicyGate::new(app_exec.clone(), Arc::new(StaticKeys::new()), ISSUER)
+    let gate = PolicyGate::new(app_exec.clone(), static_keys, ISSUER)
         .with_tx_factory(factory.clone())
         .with_guest_allowlist(Arc::new(MockAllowlist))
         .with_attachment_secrets(vec![ATT_SECRET.to_vec()]);
@@ -2043,7 +2053,8 @@ async fn phase546a_tx_factory_pool_separation_rbac_proof_effect_helpers_and_list
 
     let factory = TxFactory::with_admin_pool(app_pool.clone(), admin_pool, groups.clone());
     assert!(factory.has_admin_worker_pool());
-    let gate = PolicyGate::new(app_exec.clone(), Arc::new(StaticKeys::new()), ISSUER)
+    let keys_546 = Arc::new(StaticKeys::new());
+    let gate = PolicyGate::new(app_exec.clone(), keys_546.clone(), ISSUER)
         .with_tx_factory(factory.clone());
 
     let alice = fixture::account(&owner, "p546a-alice").await.unwrap();
@@ -2095,7 +2106,7 @@ async fn phase546a_tx_factory_pool_separation_rbac_proof_effect_helpers_and_list
 
     let now = now_unix();
     let jwt_for = |uid: i64| {
-        sign_hs256(&json!({
+        keys_546.sign_es256(&json!({
             "iss": ISSUER,
             "aud": "mailserver-gateway",
             "typ": "access",

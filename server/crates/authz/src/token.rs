@@ -17,9 +17,10 @@ use serde_json::{Map, Value};
 pub const AUDIENCE: &str = "mailserver-gateway";
 const ACCESS_COOKIE: &str = "access_token";
 
-/// Resolves an ES256 verification key by `kid` (the JWKS client).
+/// Resolves an ES256 verification key by `kid` (the JWKS client) and optional
+/// profile-scoped SM2 / Drive-native keys.
 pub trait KeySource: Send + Sync {
-    fn legacy_keys(&self) -> Option<&crate::legacy_jwt::LegacyKeys> {
+    fn profile_keys(&self) -> Option<&crate::profile_jwt::ProfileKeys> {
         None
     }
     fn key(&self, kid: &str) -> impl std::future::Future<Output = Option<VerifyingKey>> + Send;
@@ -145,7 +146,7 @@ pub(crate) async fn verify_detailed(
     drive: bool,
     path: Option<&[u8]>,
 ) -> Result<Session, crate::Refusal> {
-    let claims = decoded_claims(token, keys)
+    let claims = decoded_claims(token, keys, drive)
         .await
         .ok_or(crate::Refusal::InvalidToken)?;
     session_detailed(&claims, issuer, now_unix, drive, path)
@@ -199,8 +200,9 @@ async fn es256_signed_claims(token: &str, keys: &impl KeySource) -> Option<Map<S
 pub(crate) async fn decoded_claims(
     token: &str,
     keys: &impl KeySource,
+    allow_drive_native: bool,
 ) -> Option<Map<String, Value>> {
-    let mut claims = signed_claims(token, keys).await?;
+    let mut claims = signed_claims(token, keys, allow_drive_native).await?;
     crate::numeric_date::normalize_token_claims(token, &mut claims)?;
     Some(claims)
 }
@@ -215,7 +217,7 @@ pub(crate) fn go_accepts(
     path: Option<&[u8]>,
 ) -> bool {
     claims_shape_ok(claims).is_some()
-        && crate::legacy_jwt::registered(claims, issuer, AUDIENCE, now_unix)
+        && crate::profile_jwt::registered(claims, issuer, AUDIENCE, now_unix)
         && str_claim(claims, "typ") == "access"
         && scope_admits(str_claim(claims, "scp"), drive, path)
 }
@@ -269,7 +271,7 @@ async fn verify_scope(
     keys: &impl KeySource,
     drive: bool,
 ) -> Option<Session> {
-    let claims = decoded_claims(token, keys).await?;
+    let claims = decoded_claims(token, keys, drive).await?;
     session_from(&claims, issuer, now_unix, drive, None)
 }
 
@@ -354,13 +356,15 @@ fn session_from(
     })
 }
 
-/// The ES256 signature layer of [`verify`]: three segments, header `alg`
-/// exactly `ES256`, a non-empty `kid` resolved only through `keys`, a valid
-/// signature over `header.payload`, and a JSON-object payload. No claim is
-/// checked here; `None` = let Go decide.
+/// The ES256 / profile-scoped signature layer of [`verify`]: three segments,
+/// header `alg` `ES256` (resolved through `keys`), `SM2` (`authserver-sm2-1`),
+/// or `HS256` (`mailserver-drive-native-1` with `scp == "drive"` when
+/// `allow_drive_native` is true). No claim other than `scp == "drive"` for
+/// Drive-native tokens is checked here.
 pub(crate) async fn signed_claims(
     token: &str,
     keys: &impl KeySource,
+    allow_drive_native: bool,
 ) -> Option<Map<String, Value>> {
     let mut parts = token.split('.');
     let (h, _p, _s) = (parts.next()?, parts.next()?, parts.next()?);
@@ -370,7 +374,9 @@ pub(crate) async fn signed_claims(
     let header: Value = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(h).ok()?).ok()?;
     let header = header.as_object()?;
     if header.get("alg")?.as_str()? != "ES256" {
-        return keys.legacy_keys()?.verify_signature(token);
+        return keys
+            .profile_keys()?
+            .verify_signature(token, allow_drive_native);
     }
     es256_signed_claims(token, keys).await
 }
@@ -619,8 +625,8 @@ pub(crate) fn attachment(
 }
 
 impl<K: KeySource> KeySource for std::sync::Arc<K> {
-    fn legacy_keys(&self) -> Option<&crate::legacy_jwt::LegacyKeys> {
-        self.as_ref().legacy_keys()
+    fn profile_keys(&self) -> Option<&crate::profile_jwt::ProfileKeys> {
+        self.as_ref().profile_keys()
     }
 
     async fn key(&self, kid: &str) -> Option<VerifyingKey> {
@@ -850,7 +856,7 @@ pub(crate) mod tests {
             let mut bad = sig.clone();
             bad.resize(len, 0);
             assert_eq!(
-                signed_claims(&with_signature(&token, &bad), &keys).await,
+                signed_claims(&with_signature(&token, &bad), &keys, false).await,
                 None
             );
         }
@@ -870,12 +876,12 @@ pub(crate) mod tests {
         ];
         for (i, bad) in cases.iter().enumerate() {
             assert_eq!(
-                signed_claims(&with_signature(&token, bad), &keys).await,
+                signed_claims(&with_signature(&token, bad), &keys, false).await,
                 None,
                 "case {i}"
             );
         }
-        assert!(signed_claims(&token, &keys).await.is_some());
+        assert!(signed_claims(&token, &keys, false).await.is_some());
     }
 
     /// The frozen-Go `jwtutil` vectors (#262): the signature layer accepts
@@ -927,7 +933,7 @@ pub(crate) mod tests {
                     rejected += 1;
                 }
             }
-            let got = signed_claims(token, &keys).await.map(Value::Object);
+            let got = signed_claims(token, &keys, false).await.map(Value::Object);
             assert_eq!(got, expected, "{}", case.name);
         }
         assert!(
@@ -945,10 +951,11 @@ pub async fn validate_first_party(
     issuer: &str,
     now: f64,
     keys: &impl KeySource,
+    allow_drive_native: bool,
 ) -> Option<Map<String, Value>> {
-    let claims = decoded_claims(token, keys).await?;
+    let claims = decoded_claims(token, keys, allow_drive_native).await?;
     claims_shape_ok(&claims)?;
-    crate::legacy_jwt::registered(&claims, issuer, AUDIENCE, now).then_some(claims)
+    crate::profile_jwt::registered(&claims, issuer, AUDIENCE, now).then_some(claims)
 }
 
 /// Authserver PresentedAccessToken: first Bearer header, then first valid named

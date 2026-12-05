@@ -152,7 +152,7 @@ pub fn normalize_token_claims(
     token: &str,
     claims: &mut serde_json::Map<String, serde_json::Value>,
 ) -> Option<()> {
-    let payload = crate::legacy_jwt::decode_segment(token.split('.').nth(1)?)?;
+    let payload = crate::profile_jwt::decode_segment(token.split('.').nth(1)?)?;
     let entries = top_level_entries(&payload)?;
     for key in ["exp", "nbf", "iat"] {
         let mut last = None;

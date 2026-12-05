@@ -415,56 +415,73 @@ async fn command_data_audit_and_notification_commit_or_roll_back_together() {
         audit AS (INSERT INTO mailbox_audit_log (mailbox_id, actor_user_id, action, details) \
         SELECT $1, $2, 'test_command', jsonb_build_object('operation', $3::text) FROM changed \
         RETURNING 1) SELECT app_notify($5::text, $3::text)::text FROM audit";
-    let params = &[
-        (
-            &message as &(dyn tokio_postgres::types::ToSql + Sync),
-            Type::INT8,
-        ),
-        (
-            &channel as &(dyn tokio_postgres::types::ToSql + Sync),
-            Type::TEXT,
-        ),
-    ];
-    let rejected = setjoin_pg::run_command(
-        &e.exec,
-        &request,
-        &auth,
-        Instant::now() + Duration::from_secs(30),
-        sql,
-        params,
-        |rows| {
-            assert_eq!(
-                rows.len(),
-                1,
-                "the command must execute before decoder failure"
-            );
-            Err::<(), _>(setjoin_pg::StatementFailure {
-                hint: None,
-                sqlstate: None,
-                message: "invalid result".into(),
-            })
-        },
-    )
-    .await;
+    let mailbox = e.a.mailbox;
+    let actor = e.a.user;
+    let op_rejected = setjoin_pg::operation_hex(request.operation);
+    let rejected = e
+        .exec
+        .run(
+            &request,
+            &auth,
+            Instant::now() + Duration::from_secs(30),
+            async |tx: &mut setjoin_pg::ScopedTx| {
+                let rows = tx
+                    .query(
+                        sql,
+                        &[
+                            (&mailbox, Type::INT8),
+                            (&actor, Type::INT8),
+                            (&op_rejected, Type::TEXT),
+                            (&message, Type::INT8),
+                            (&channel, Type::TEXT),
+                        ],
+                    )
+                    .await?;
+                assert_eq!(
+                    rows.len(),
+                    1,
+                    "the command must execute before decoder failure"
+                );
+                Err::<(), _>(setjoin_pg::StatementFailure {
+                    hint: None,
+                    sqlstate: None,
+                    message: "invalid result".into(),
+                })
+            },
+        )
+        .await;
     let after_rejected = e.snapshot().await;
     let rejected_audit = e.audit_rows().await;
     let rejected_notifications = listener.drain(&e.owner).await.unwrap();
 
     request.operation = OperationId([0xc2; 16]);
-    let accepted = setjoin_pg::run_command(
-        &e.exec,
-        &request,
-        &auth,
-        Instant::now() + Duration::from_secs(30),
-        sql,
-        params,
-        |rows| Ok(rows.len()),
-    )
-    .await;
+    let op_accepted = setjoin_pg::operation_hex(request.operation);
+    let accepted = e
+        .exec
+        .run(
+            &request,
+            &auth,
+            Instant::now() + Duration::from_secs(30),
+            async |tx: &mut setjoin_pg::ScopedTx| {
+                let rows = tx
+                    .query(
+                        sql,
+                        &[
+                            (&mailbox, Type::INT8),
+                            (&actor, Type::INT8),
+                            (&op_accepted, Type::TEXT),
+                            (&message, Type::INT8),
+                            (&channel, Type::TEXT),
+                        ],
+                    )
+                    .await?;
+                Ok::<_, setjoin_pg::StatementFailure>(rows.len())
+            },
+        )
+        .await;
     let after_accepted = e.snapshot().await;
     let accepted_audit = e.audit_rows().await;
     let accepted_notifications = listener.drain(&e.owner).await.unwrap();
-    let actor = e.a.user;
     e.close().await;
 
     assert!(

@@ -57,9 +57,6 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         rls_report,
         setjoin_pg::rls_preflight::EnforcementMode::FailClosedReleaseNPlus1,
     ));
-    if let Err(error)=setjoin_identity::rp::reseal(&config.dsn,config.secret.as_bytes(),config.profile).await{
-        eprintln!("OIDC client secret re-seal migration failed; plaintext providers will fail closed: {error}");
-    }
     let listener = tokio::net::TcpListener::bind(&config.listen).await?;
     let tls = match (&config.tls_cert, &config.tls_key) {
         (Some(cert), Some(key)) => Some(setjoin_auth::load_reloading_tls_config(cert, key)?),

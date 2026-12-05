@@ -59,7 +59,7 @@ async fn postgres_go_key_custody_and_tokens_survive_swap() {
     let signed = keys.sign(&claims).unwrap();
     assert!(keys.validate(&signed, "mailserver", now as f64).is_some());
     if let Ok(path) = std::env::var("GOFREE_RUST_TOKENS") {
-        std::fs::write(path,serde_json::json!({"ES256":signed,"HS256":setjoin_authz::legacy_jwt::sign_hs256(f["secret"].as_str().unwrap().as_bytes(),&claims)}).to_string()).unwrap();
+        std::fs::write(path, serde_json::json!({"ES256": signed}).to_string()).unwrap();
     }
     assert!(KeySet::load(
         &exec,

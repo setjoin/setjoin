@@ -15,6 +15,30 @@ pub async fn signing_key(c: &tokio_postgres::Client) {
     c.execute("INSERT INTO signing_keys(kid,alg,public_jwk,private_key_enc,status) VALUES($1,'ES256',$2::text::jsonb,$3,'active')",&[&f["kid"].as_str().unwrap(),&f["jwks"]["keys"][0].to_string(),&envelope]).await.unwrap();
 }
 
+#[allow(dead_code)]
+pub fn fixture_keyset() -> setjoin_authz::signing_keys::KeySet {
+    let f: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../tests/conformance/identity-login/keys.json"
+    ))
+    .unwrap();
+    let raw = f["envelope"].as_str().unwrap();
+    let envelope: Vec<u8> = (0..raw.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&raw[i..i + 2], 16).unwrap())
+        .collect();
+    setjoin_authz::signing_keys::KeySet::from_sealed(
+        f["kid"].as_str().unwrap(),
+        &envelope,
+        f["secret"].as_str().unwrap().as_bytes(),
+    )
+    .expect("fixture ES256 KeySet")
+}
+
+#[allow(dead_code)]
+pub fn sign_es256_fixture(claims_json: &str) -> String {
+    fixture_keyset().sign(claims_json).expect("ES256 sign")
+}
+
 pub async fn receipt_ids(c: &tokio_postgres::Client) -> Vec<String> {
     c.query(
         "SELECT operation_id::text FROM rust_operation_receipts WHERE family='F21'",

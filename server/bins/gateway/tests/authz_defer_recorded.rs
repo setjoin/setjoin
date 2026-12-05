@@ -175,8 +175,8 @@ async fn expired_token_is_rejected_by_the_native_executable() -> Result<(), BoxE
     let _serial = SERIAL.lock().await;
     let db = Db::for_case("authzdefer-expired").expect("assigned DB required");
     let process = Process::start(&db).await?;
-    let token = setjoin_authz::legacy_jwt::sign_hs256(SECRET.as_bytes(),
-        &json!({"uid":1,"typ":"access","iss":"mailserver","aud":["mailserver-gateway"],"iat":1,"exp":2}).to_string());
+    let claims = json!({"uid":1,"typ":"access","iss":"mailserver","aud":["mailserver-gateway"],"iat":1,"exp":2});
+    let token = common::sign_test_es256(&claims);
     let response = send(
         process.address,
         Request::builder()
@@ -304,8 +304,7 @@ async fn invalid_tokens_match_frozen_go_across_merged_families() -> Result<(), B
             } else {
                 claims["aud"] = json!(["other"]);
             }
-            let token =
-                setjoin_authz::legacy_jwt::sign_hs256(SECRET.as_bytes(), &claims.to_string());
+            let token = common::sign_test_es256(&claims);
             let response = send(
                 address,
                 Request::builder()
@@ -384,7 +383,7 @@ async fn guest_claim_without_satellite_matches_go_across_families() -> Result<()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_secs();
     let claims = json!({"uid":9000000000i64,"typ":"access","acct":"guest","iss":"mailserver","aud":["mailserver-gateway"],"iat":now-10,"exp":now+600});
-    let token = setjoin_authz::legacy_jwt::sign_hs256(SECRET.as_bytes(), &claims.to_string());
+    let token = common::sign_test_es256(&claims);
     let mut observed = serde_json::Map::new();
     let mut mismatches = Vec::new();
     for &(family, method, uri) in FAMILIES {
@@ -450,7 +449,7 @@ impl GuestFixture {
         if claimed {
             c["acct"] = json!("guest");
         }
-        setjoin_authz::legacy_jwt::sign_hs256(SECRET.as_bytes(), &c.to_string())
+        common::sign_test_es256(&c)
     }
 }
 
@@ -876,7 +875,7 @@ fn member_token(user: i64, admin: bool, permissions: &[&str], domain: Option<i64
     if let Some(domain) = domain {
         claims["domain"] = json!(domain);
     }
-    setjoin_authz::legacy_jwt::sign_hs256(SECRET.as_bytes(), &claims.to_string())
+    common::sign_test_es256(&claims)
 }
 
 async fn audit_rows(
@@ -1059,7 +1058,7 @@ async fn invalid_jwt_spends_route_budget_after_the_guest_belt() -> Result<(), Bo
     };
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/conformance/authz-defer/jwt-route-budget.json");
-    let token=setjoin_authz::legacy_jwt::sign_hs256(SECRET.as_bytes(),&json!({"uid":1,"typ":"access","iss":"mailserver","aud":["mailserver-gateway"],"iat":1,"exp":2}).to_string());
+    let token = common::sign_test_es256(&json!({"uid":1,"typ":"access","iss":"mailserver","aud":["mailserver-gateway"],"iat":1,"exp":2}));
     // Three requests must share Go's epoch-minute bucket even on a busy host.
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
@@ -1220,6 +1219,22 @@ fn check_corpus(
             assert_eq!(expected["cases"]["ipv6-mixed-port"]["status"], 403);
             expected["cases"]["ipv6-mixed-port"] = expected["cases"]["origin-wins"].clone();
         }
+        if name == "profiles" {
+            let unauthorized_hs256 = expected["cases"]["standard-sm2-F01"].clone();
+            let hs256_keys: Vec<String> = expected["cases"]
+                .as_object()
+                .ok_or("profiles cases map")?
+                .keys()
+                .filter(|k| k.contains("-hs256-"))
+                .cloned()
+                .collect();
+            for k in hs256_keys {
+                if k.ends_with("-member") {
+                    assert_eq!(expected["cases"][&k]["status"], 200, "frozen Go expected 200 for {k}");
+                }
+                expected["cases"][&k] = unauthorized_hs256.clone();
+            }
+        }
         assert_eq!(json!(cases), expected["cases"]);
     }
     Ok(())
@@ -1379,7 +1394,7 @@ async fn hs256_and_sm2_profiles_match_go_across_families() -> Result<(), BoxErro
             for alg in ["hs256","sm2"]{
                 let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs();
                 let mut claims=json!({"uid":9000000000i64,"acct":"guest","typ":"access","iss":"mailserver","aud":["mailserver-gateway"],"iat":now-10,"exp":now+600});
-                let sign=|claims:&serde_json::Value|->Result<String,BoxError>{Ok(if alg=="hs256"{setjoin_authz::legacy_jwt::sign_hs256(SECRET.as_bytes(),&claims.to_string())}else{setjoin_authz::legacy_jwt::sign_sm2(&pem,&claims.to_string())?})};
+                let sign=|claims:&serde_json::Value|->Result<String,BoxError>{Ok(if alg=="hs256"{use base64::{engine::general_purpose::URL_SAFE_NO_PAD,Engine};let h=URL_SAFE_NO_PAD.encode(r#"{"alg":"HS256","kid":"authserver-hmac-1","typ":"JWT"}"#);let p=URL_SAFE_NO_PAD.encode(claims.to_string());let s=format!("{h}.{p}");let k=ring::hmac::Key::new(ring::hmac::HMAC_SHA256,SECRET.as_bytes());format!("{s}.{}",URL_SAFE_NO_PAD.encode(ring::hmac::sign(&k,s.as_bytes()).as_ref()))}else{setjoin_authz::profile_jwt::sign_sm2(&pem,&claims.to_string())?})};
                 let token=sign(&claims)?;
                 for (family,method,uri) in FAMILIES{
                     cases.insert(format!("{profile}-{alg}-{family}"),observe(send(address,Request::builder().method(*method).uri(*uri)
@@ -1392,7 +1407,16 @@ async fn hs256_and_sm2_profiles_match_go_across_families() -> Result<(), BoxErro
                     .header("host","mail.test").header("authorization",format!("Bearer {token}"))
                     .header("x-request-id","authzdefer-oracle").body(full("")).unwrap()).await).await);
             }
-            if !record{assert_zero_proxy(address).await?;}
+            if !record{
+                if profile != "smx" {
+                    let es_token = common::recovery_token(actor.user);
+                    let es_resp = send(address,Request::builder().uri("/api/settings/imap")
+                        .header("host","mail.test").header("authorization",format!("Bearer {es_token}"))
+                        .header("x-request-id","authzdefer-oracle").body(full("")).unwrap()).await;
+                    assert_eq!(es_resp.status(), 200, "ES256 member must work in {profile}");
+                }
+                assert_zero_proxy(address).await?;
+            }
         }
         check_corpus("profiles",record,cases)
     }).catch_unwind().await;
@@ -1770,7 +1794,7 @@ async fn csrf_ordering_and_origin_shapes_match_go() -> Result<(), BoxError> {
         let go=common::go_oracle::start_named(&db,s3,None,"gofree-authzdefer-oracle").await?;
         let native=if record{None}else{Some(Process::start(&db).await?)};
         let address=if let Some(go)=&go{common::gateway(go.address,"",RouteTable::proxy_all()).await}else{native.as_ref().unwrap().address};
-        let expired=setjoin_authz::legacy_jwt::sign_hs256(SECRET.as_bytes(),&json!({"uid":1,"typ":"access","iss":"mailserver","aud":["mailserver-gateway"],"iat":1,"exp":2}).to_string());
+        let expired=common::sign_test_es256(&json!({"uid":1,"typ":"access","iss":"mailserver","aud":["mailserver-gateway"],"iat":1,"exp":2}));
         let mut cases=serde_json::Map::new();
         for (family,_,uri) in FAMILIES{
             cases.insert(format!("{family}-cross-origin"),observe(send(address,Request::builder().method("POST").uri(*uri)
@@ -1965,7 +1989,7 @@ async fn guest_belt_matches_go_across_auth_spa_and_redirect_boundaries() -> Resu
             let go = common::go_oracle::start_named(&db, s3, None, "gofree-authzdefer-oracle").await?;
             let native = if record {None} else {Some(Process::start(&db).await?)};
             let address = if let Some(go) = &go {oracle_gateway(go.address).await?} else {native.as_ref().unwrap().address};
-            let expired = setjoin_authz::legacy_jwt::sign_hs256(SECRET.as_bytes(), &json!({"uid":1,"typ":"access","iss":"mailserver","aud":["mailserver-gateway"],"iat":1,"exp":2}).to_string());
+            let expired = common::sign_test_es256(&json!({"uid":1,"typ":"access","iss":"mailserver","aud":["mailserver-gateway"],"iat":1,"exp":2}));
             for (name, method, uri, token) in [
                 ("api-expired", "GET", "/api/not-a-real-route", expired.clone()),
                 ("alias-expired", "POST", "/drive/spaces", expired.clone()),

@@ -8,7 +8,6 @@ use http_body_util::BodyExt;
 use hyper::Request;
 use serde_json::{json, Value};
 use setjoin_auth::{body, AuthServer, Config};
-use setjoin_authz::legacy_jwt::sign_hs256;
 use setjoin_conformance::{fixture, harness::Db};
 use sha2::{Digest, Sha256};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -93,7 +92,7 @@ fn now() -> i64 {
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
 }
-fn token(secret: &str, mut claims: Value) -> String {
+fn token(_secret: &str, mut claims: Value) -> String {
     let n = now();
     claims["typ"] = json!("access");
     claims["iss"] = json!("mailserver");
@@ -101,7 +100,7 @@ fn token(secret: &str, mut claims: Value) -> String {
     claims["iat"] = json!(n - 5);
     claims["nbf"] = json!(n - 5);
     claims["exp"] = json!(n + 600);
-    sign_hs256(secret.as_bytes(), &claims.to_string())
+    common::sign_es256_fixture(&claims.to_string())
 }
 fn sf(f: setjoin_pg::StatementFailure) -> Err {
     format!("{f:?}").into()
@@ -312,9 +311,9 @@ async fn risk_lookup_errors_fail_closed_in_every_issuer() {
             return Err("STOP: the owner DSN is neither superuser nor BYPASSRLS; user_risk (FORCE RLS) cannot be seeded".into());
         }
         set_flag(&e.c, "feature.user_risk", true).await?;
-        let legacy = setjoin_authz::legacy_jwt::LegacyKeys::new(e.secret.as_bytes(), &["authserver-hmac-1"], None)?;
+        let keys = common::fixture_keyset();
         let t = token(&e.secret, json!({"uid":a.user,"email":email,"jti":"failclosed-risk-domain-jti"}));
-        let session = setjoin_identity::session::Session::verify(&t, None, &legacy, "mailserver").ok_or("HS256 session did not verify")?;
+        let session = setjoin_identity::session::Session::verify(&t, Some(&keys), None, "mailserver").ok_or("ES256 session did not verify")?;
         let worker_dsn = std::env::var("DB_WORKER_DSN").unwrap_or_else(|_| e.db.dsn.clone());
         let worker_exec = setjoin_pg::ScopedExecutor::from_dsn(&worker_dsn, 2).unwrap();
         let auth_db = setjoin_pg::AuthDb::from_executors(e.exec.clone(), worker_exec);
@@ -1190,4 +1189,122 @@ async fn ad_password_writeback_runs_post_commit_for_ad_users_only() {
             ),
         ]
     );
+}
+
+#[test]
+fn in_process_auth_authority_without_secrets_has_no_profile_verifier() {
+    use setjoin_auth::InProcessAuthAuthority;
+    use setjoin_authz::auth_authority::AuthAuthority;
+    use std::sync::Arc;
+
+    let exec = setjoin_pg::ScopedExecutor::from_dsn("postgres://nobody@127.0.0.1:1/unused", 1)
+        .expect("lazy pool");
+    let auth = InProcessAuthAuthority::new(Arc::new(AuthServer::new(exec)));
+    assert!(auth.profile_verifier().is_none());
+}
+
+#[tokio::test]
+async fn auth_server_profile_dispatch_and_smx_without_pem_fail_closed() {
+    use base64::Engine as _;
+    use setjoin_auth::InProcessAuthAuthority;
+    use setjoin_authz::auth_authority::AuthAuthority;
+    use std::sync::Arc;
+
+    let Some(e) = env("IDLOGIN1-failclosed-profile").await else {
+        return;
+    };
+    let (a, email) = account(&e, "profile").await.unwrap();
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../../tests/conformance/identity-login/keys.json"
+    ))
+    .unwrap();
+    let sm2_pem = fixture["sm2_pem"].as_str().unwrap().to_owned();
+
+    let observed = async {
+        // 1. Hybrid + SM2 PEM: InProcessAuthAuthority builds ProfileKeys and /auth/bootstrap
+        //    verifies via VerifyKeys::profile_keys while rejecting retired HS256.
+        let mut hybrid_cfg = config(&e);
+        hybrid_cfg.profile = setjoin_config_secret::CryptoProfile::Hybrid;
+        hybrid_cfg.sm2_pem = Some(sm2_pem.clone());
+        let hybrid_srv = Arc::new(
+            AuthServer::load(e.exec.clone(), hybrid_cfg)
+                .await?
+                .with_threat_gate(&e.db.dsn)
+                .await?,
+        );
+        let authority = InProcessAuthAuthority::new(hybrid_srv.clone());
+        assert!(authority.profile_verifier().is_some());
+
+        let claims = json!({
+            "uid": a.user,
+            "email": email,
+            "typ": "access",
+            "iss": "mailserver",
+            "aud": ["mailserver-gateway"],
+            "iat": now() - 5,
+            "nbf": now() - 5,
+            "exp": now() + 600,
+            "jti": "fc-sm2-bootstrap"
+        });
+        let sm2_tok = setjoin_authz::profile_jwt::sign_sm2(&sm2_pem, &claims.to_string())
+            .map_err(|m| m.to_owned())?;
+        let req = Request::builder()
+            .method("POST")
+            .uri("/device/register")
+            .header("host", "localhost")
+            .header("origin", "http://localhost")
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {sm2_tok}"))
+            .body(body("{}"))?;
+        let boot_reply = send(&hybrid_srv, req).await?;
+        assert_eq!(boot_reply.status, 400, "{}", boot_reply.body);
+
+        let hs_header = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(r#"{"alg":"HS256","kid":"authserver-hmac-1","typ":"JWT"}"#);
+        let hs_payload =
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(claims.to_string());
+        let hs_signed = format!("{hs_header}.{hs_payload}");
+        let hs_sig = ring::hmac::sign(
+            &ring::hmac::Key::new(ring::hmac::HMAC_SHA256, e.secret.as_bytes()),
+            hs_signed.as_bytes(),
+        );
+        let hs_tok = format!(
+            "{hs_signed}.{}",
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(hs_sig.as_ref())
+        );
+        let hs_req = Request::builder()
+            .method("POST")
+            .uri("/device/register")
+            .header("host", "localhost")
+            .header("origin", "http://localhost")
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {hs_tok}"))
+            .body(body("{}"))?;
+        let hs_reply = send(&hybrid_srv, hs_req).await?;
+        assert_eq!(hs_reply.status, 401, "{}", hs_reply.body);
+
+        // 2. SMX profile without SM2 PEM: AuthServer::sign refuses to mint a token.
+        let mut smx_no_pem = config(&e);
+        smx_no_pem.profile = setjoin_config_secret::CryptoProfile::Smx;
+        smx_no_pem.sm2_pem = None;
+        let smx_srv = AuthServer::load(e.exec.clone(), smx_no_pem)
+            .await?
+            .with_threat_gate(&e.db.dsn)
+            .await?;
+        let login_req = Request::builder()
+            .method("POST")
+            .uri("/auth/login")
+            .header("content-type", "application/json")
+            .header("x-forwarded-for", fixture_ip())
+            .body(body(
+                json!({"email": email, "password": "Password1!"}).to_string(),
+            ))?;
+        let login_reply = send(&smx_srv, login_req).await?;
+        assert_eq!(login_reply.status, 500, "{}", login_reply.body);
+        Ok::<_, Err>(())
+    }
+    .await;
+
+    let cleaned = settle(login_residue(&e, a.user, &[email]).await, cleanup(&e, &a).await);
+    settle(observed, cleaned).unwrap();
 }

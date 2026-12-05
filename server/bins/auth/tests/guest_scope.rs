@@ -448,7 +448,7 @@ impl Case {
         let jti = format!("guest353-{label}");
         let pending = |uid: i64| {
             let claims = json!({"uid":uid,"email":email,"typ":"mfa_pending","amr":["pwd"],"iss":"mailserver","aud":["mailserver-gateway"],"iat":now,"exp":now+3600,"jti":jti});
-            setjoin_authz::legacy_jwt::sign_hs256(secret.as_bytes(), &claims.to_string())
+            crate::common::sign_es256_fixture(&claims.to_string())
         };
         let token = pending(a.user);
         let backup_hashes = vec![bcrypt::hash(BACKUP, 4)?];

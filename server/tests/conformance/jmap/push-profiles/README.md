@@ -4,11 +4,10 @@
 once per `CRYPTO_ALGORITHM_PROFILE` (`standard`, `hybrid`, `smx`), with the
 fixture `JWT_SECRET` and the identity-login SM2 PEM mounted read-only.
 
-Accepted cases, as Go:
-- HS256 and SM2 on `GET /jmap/ws` (status plus the reply to a `ready` frame),
+Accepted cases (post-#758):
+- ES256 (all/non-smx) and SM2 (`hybrid`/`smx`) on `GET /jmap/ws` (status plus the reply to a `ready` frame),
   `GET /jmap/eventsource?closeafter=state` and `GET /api/chat/presence?userIds=0`.
-- An unscoped token under Go's `mailserver-drive-native-1` kid.
-- A duplicated header `alg` whose last member is HS256 (last member wins in both).
+- Retired `authserver-hmac-1` HS256 and off-Drive `mailserver-drive-native-1` tokens now return `401`.
 
 Refusal cases:
 - Claim separation: drive scope, expired, refresh, mfa_pending,
