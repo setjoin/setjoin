@@ -2,12 +2,19 @@
 //!
 //! Dedicated to atomic PEM hot-reloading ([`ReloadingPem`]), direct HTTPS
 //! termination with optional mTLS [`PeerCertificate`] extraction ([`Frontend`]),
-//! and rustls-native session resumption (built-in ring `Ticketer`).
+//! and rustls-native session resumption (built-in aws-lc-rs `Ticketer`).
 mod certificates;
 mod policy;
 mod reloading_pem;
 
-pub use policy::aes_gcm_hardware;
+pub use policy::{
+    aes_gcm_hardware, classical_client_provider, client_provider, client_provider_with_pqc,
+    federation_provider, federation_provider_with_pqc, hybrid_client_provider,
+    install_default_provider, pqc_enabled, pqc_enabled_from, reloading_server_config,
+    reloading_server_config_raw, reloading_server_config_with_pqc, server_provider,
+    server_provider_with_pqc, signature_verification_algorithms, standard_server_provider,
+    standard_server_provider_with_pqc,
+};
 pub use reloading_pem::{
     validate_pem_pair, ReloadingPem, DEFAULT_CHECK_INTERVAL, DEFAULT_FAILURE_COOLDOWN,
 };
@@ -64,17 +71,19 @@ impl Frontend {
         let Some(certificates) = certificates::Certificates::from_env(get)? else {
             return Ok(None);
         };
-        let ticketer = rustls::crypto::ring::Ticketer::new().map_err(|e| e.to_string())?;
+        let pqc = policy::pqc_enabled_from(get);
+        let ticketer = rustls::crypto::aws_lc_rs::Ticketer::new().map_err(|e| e.to_string())?;
         let build = |prefer_chacha| -> Result<Arc<rustls::ServerConfig>, String> {
-            let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(
-                policy::provider(prefer_chacha),
-            ))
+            let mut config = rustls::ServerConfig::builder_with_provider(
+                policy::server_provider_with_pqc(prefer_chacha, pqc),
+            )
             .with_safe_default_protocol_versions()
             .map_err(|e| e.to_string())?
             .with_client_cert_verifier(verifier.clone())
             .with_cert_resolver(certificates.clone());
             config.ignore_client_order = true;
             config.send_tls13_tickets = 1;
+            config.max_early_data_size = 0;
             config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
             config.ticketer = ticketer.clone();
             Ok(Arc::new(config))

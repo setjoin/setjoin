@@ -24,7 +24,7 @@ use tokio_rustls::rustls::{
         danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
         WebPkiServerVerifier,
     },
-    crypto::{ring, verify_tls12_signature, verify_tls13_signature, CryptoProvider},
+    crypto::{verify_tls12_signature, verify_tls13_signature, CryptoProvider},
     pki_types::{CertificateDer, ServerName, UnixTime},
     CertificateError, DigitallySignedStruct, Error, RootCertStore, SignatureScheme,
 };
@@ -38,7 +38,7 @@ pub struct Trust {
 }
 impl Trust {
     pub fn new(anchors: Vec<CertificateDer<'static>>) -> Self {
-        let provider = Arc::new(ring::default_provider());
+        let provider = setjoin_tls::hybrid_client_provider();
         let mut roots = RootCertStore::empty();
         for certificate in &anchors {
             let _ = roots.add(certificate.clone());
@@ -195,6 +195,7 @@ impl Trust {
 pub struct Outcome {
     pub matched: bool,
     pub mismatch: bool,
+    pub cert_seen: bool,
     pub chain: Vec<CertificateDer<'static>>,
 }
 pub struct Verifier {
@@ -216,6 +217,10 @@ impl ServerCertVerifier for Verifier {
         _ocsp_response: &[u8],
         now: UnixTime,
     ) -> Result<ServerCertVerified, Error> {
+        self.outcome
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .cert_seen = true;
         let result = self.trust.verify(
             self.policy.as_deref(),
             end_entity,

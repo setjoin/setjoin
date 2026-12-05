@@ -78,7 +78,7 @@ cancels active work, closes dedicated DB sessions and lets restart reconcile.
 Fixed core unit names and stop/start order mirror Go. Only root's process PATH
 selects systemctl/curl, as Go exec does; child environments are fixed. Health,
 login, SMTP STARTTLS and IMAP TLS probes address fixed loopback endpoints only.
-Go's loopback certificate-name exception is preserved using rustls/ring; handshake
+Go's loopback certificate-name exception is preserved using `setjoin-tls` (`aws-lc-rs`); handshake
 signatures remain checked. No shell, request-selected command or URL is executed.
 Step failures before maintenance fail the intent; after maintenance they attempt
 the complete previous cohort and otherwise mark recovery_required. Failed or

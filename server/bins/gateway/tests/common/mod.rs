@@ -150,6 +150,7 @@ where
     Fut: Future<Output = Response<TestBody>> + Send + 'static,
 {
     let handler: Handler = Arc::new(move |req| Box::pin(handler(req)));
+    setjoin_tls::install_default_provider();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {

@@ -503,6 +503,7 @@ fn control(
     path: &str,
     request: &RestoreRequest,
 ) -> Result<serde_json::Value, Failure> {
+    setjoin_tls::install_default_provider();
     let client = reqwest::blocking::Client::builder()
         .no_proxy()
         .unix_socket(Path::new(&cfg.socket))

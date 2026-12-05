@@ -9,3 +9,5 @@ mod funasr_client;
 mod outbound_oracle;
 #[path = "room_session.rs"]
 mod room_session;
+#[path = "wsdial_tls.rs"]
+mod wsdial_tls;

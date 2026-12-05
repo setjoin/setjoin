@@ -1,5 +1,5 @@
 //! Outbound WebSocket dial for `ws://` and `wss://` (FunASR and the LiveKit
-//! signalling socket). TLS uses the platform roots with the ring provider.
+//! signalling socket). TLS uses the platform roots with `setjoin-tls` (`aws-lc-rs`).
 
 use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -39,11 +39,37 @@ fn fail<E: std::fmt::Display>(e: E) -> DialError {
     DialError(e.to_string())
 }
 
-/// Dial `url`, sending `bearer` as `Authorization: Bearer <token>` when given.
+fn tls_connector(pqc: bool) -> Result<tokio_rustls::TlsConnector, DialError> {
+    let mut roots = rustls_native_certs::load_native_certs().certs;
+    let mut store = tokio_rustls::rustls::RootCertStore::empty();
+    for cert in roots.drain(..) {
+        let _ = store.add(cert);
+    }
+    let config = tokio_rustls::rustls::ClientConfig::builder_with_provider(
+        setjoin_tls::client_provider_with_pqc(pqc),
+    )
+    .with_safe_default_protocol_versions()
+    .map_err(fail)?
+    .with_root_certificates(store)
+    .with_no_client_auth();
+    Ok(tokio_rustls::TlsConnector::from(Arc::new(config)))
+}
+
+/// Dial `url`, sending any extra request `headers` during the WebSocket upgrade.
 pub async fn dial(
     url: &str,
     headers: &[(&str, &str)],
     read_limit: Option<usize>,
+) -> Result<Socket, DialError> {
+    dial_with_pqc(url, headers, read_limit, setjoin_tls::pqc_enabled()).await
+}
+
+/// Dial `url` with an explicit hybrid PQC toggle (used to test `TLS_PQC=0`).
+pub async fn dial_with_pqc(
+    url: &str,
+    headers: &[(&str, &str)],
+    read_limit: Option<usize>,
+    pqc: bool,
 ) -> Result<Socket, DialError> {
     let mut request = url.into_client_request().map_err(fail)?;
     for (name, value) in headers {
@@ -70,25 +96,7 @@ pub async fn dial(
         .map_err(fail)?;
     let _ = tcp.set_nodelay(true);
     let stream: Box<dyn Io> = if tls {
-        let mut roots = rustls_native_certs::load_native_certs().certs;
-        let mut store = tokio_rustls::rustls::RootCertStore::empty();
-        for cert in roots.drain(..) {
-            let _ = store.add(cert);
-        }
-        let config = tokio_rustls::rustls::ClientConfig::builder_with_provider(Arc::new(
-            tokio_rustls::rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .map_err(fail)?
-        .with_root_certificates(store)
-        .with_no_client_auth();
-        let name =
-            tokio_rustls::rustls::pki_types::ServerName::try_from(host.clone()).map_err(fail)?;
-        let tls = tokio_rustls::TlsConnector::from(Arc::new(config))
-            .connect(name, tcp)
-            .await
-            .map_err(fail)?;
-        Box::new(tls)
+        tls_connect_with_pqc(&host, tcp, pqc).await?
     } else {
         Box::new(tcp)
     };
@@ -105,24 +113,20 @@ pub async fn dial(
     Ok(socket)
 }
 
-/// TLS over `tcp` with the platform roots and the ring provider.
+/// TLS over `tcp` with the platform roots and `setjoin-tls` (`aws-lc-rs`) policy.
 pub async fn tls_connect(host: &str, tcp: TcpStream) -> Result<Box<dyn Io>, DialError> {
-    let mut store = tokio_rustls::rustls::RootCertStore::empty();
-    for cert in rustls_native_certs::load_native_certs().certs {
-        let _ = store.add(cert);
-    }
-    let config = tokio_rustls::rustls::ClientConfig::builder_with_provider(Arc::new(
-        tokio_rustls::rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .map_err(fail)?
-    .with_root_certificates(store)
-    .with_no_client_auth();
+    tls_connect_with_pqc(host, tcp, setjoin_tls::pqc_enabled()).await
+}
+
+/// TLS over `tcp` with an explicit hybrid PQC toggle (used to test `TLS_PQC=0`).
+pub async fn tls_connect_with_pqc(
+    host: &str,
+    tcp: TcpStream,
+    pqc: bool,
+) -> Result<Box<dyn Io>, DialError> {
+    let connector = tls_connector(pqc)?;
     let name =
         tokio_rustls::rustls::pki_types::ServerName::try_from(host.to_owned()).map_err(fail)?;
-    let tls = tokio_rustls::TlsConnector::from(Arc::new(config))
-        .connect(name, tcp)
-        .await
-        .map_err(fail)?;
+    let tls = connector.connect(name, tcp).await.map_err(fail)?;
     Ok(Box::new(tls))
 }

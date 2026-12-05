@@ -51,6 +51,10 @@
     {
       "pattern": "server/**/src/mutants.rs",
       "reason": "Test-only oracle-mutants fault-injection switches (inlined false in normal builds)"
+    },
+    {
+      "pattern": "server/crates/domains/*/src/sql.rs",
+      "reason": "Declarative const SqlContract catalogs with zero runtime functions (verified by server/tests/sql-contracts); llvm-cov emits no coverage mappings for const-only files"
     }
   ],
   "critical": [

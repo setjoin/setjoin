@@ -16,6 +16,7 @@ use tokio_util::sync::CancellationToken;
 
 #[tokio::main]
 async fn main() {
+    setjoin_tls::install_default_provider();
     let cfg = Config::from_env();
     if let Err(err) = validate_loopback(&cfg.listen) {
         log::error("refusing to start", &[("err", s(err))]);

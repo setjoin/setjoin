@@ -51,6 +51,7 @@ impl reqwest::dns::Resolve for PublicDns {
 pub struct SafeHttp(reqwest::Client);
 impl SafeHttp {
     pub fn new() -> Result<Self, String> {
+        setjoin_tls::install_default_provider();
         reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())

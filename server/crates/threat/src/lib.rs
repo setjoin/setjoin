@@ -30,6 +30,7 @@ impl RuntimeTasks {
     }
     /// Go's fixed-source HTTP refresh: gzip/system roots, then one atomic swap.
     pub async fn feed_tick(&self, endpoint: &str) -> Result<(), Error> {
+        setjoin_tls::install_default_provider();
         let response = reqwest::Client::builder()
             .user_agent("Go-http-client/1.1")
             .timeout(std::time::Duration::from_secs(30))

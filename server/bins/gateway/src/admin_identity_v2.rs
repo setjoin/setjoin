@@ -48,6 +48,7 @@ pub struct SourceSecrets {
 }
 impl SourceSecrets {
     pub fn new(env: impl Fn(&str) -> Option<String> + Send + Sync + 'static) -> Self {
+        setjoin_tls::install_default_provider();
         Self {
             env: Arc::new(env),
             codec: Arc::new(tokio::sync::OnceCell::new()),

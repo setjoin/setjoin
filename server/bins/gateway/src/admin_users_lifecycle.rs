@@ -109,6 +109,7 @@ fn revoke_sessions(url: &str, key: &str, user: i64) {
     }
     let (url, key) = (format!("{url}/auth/scim/disable"), key.to_owned());
     tokio::spawn(async move {
+        setjoin_tls::install_default_provider();
         let Ok(client) = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(10))
             .build()

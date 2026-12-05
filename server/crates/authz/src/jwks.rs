@@ -77,6 +77,7 @@ impl Jwks {
             ));
         }
         let url_str = url.to_string();
+        setjoin_tls::install_default_provider();
         let client = reqwest::Client::builder()
             .timeout(FETCH_TIMEOUT)
             .redirect(reqwest::redirect::Policy::none())
@@ -403,6 +404,7 @@ mod tests {
 
     #[test]
     fn jwks_new_accepts_http_and_https_and_rejects_other_schemes() {
+        setjoin_tls::install_default_provider();
         assert!(Jwks::new(
             "http://127.0.0.1:8443/.well-known/jwks.json"
                 .parse()

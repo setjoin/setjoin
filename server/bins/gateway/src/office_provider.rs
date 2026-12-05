@@ -153,6 +153,7 @@ async fn fetch(raw: &str, method: reqwest::Method, policy: &Policy) -> Result<Ve
         if addresses.is_empty() || addresses.iter().any(|a| !policy.allows(host, a.ip())) {
             return Err(UNSAFE.into());
         }
+        setjoin_tls::install_default_provider();
         let client = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
@@ -458,7 +459,9 @@ async fn proof_fetch(raw: &str, pinned: Option<SocketAddr>) -> Result<Vec<u8>, S
             let _ = roots.add(cert);
         }
         let tls = tokio_rustls::TlsConnector::from(std::sync::Arc::new(
-            rustls::ClientConfig::builder()
+            rustls::ClientConfig::builder_with_provider(setjoin_tls::client_provider())
+                .with_safe_default_protocol_versions()
+                .map_err(|e| e.to_string())?
                 .with_root_certificates(roots)
                 .with_no_client_auth(),
         ));

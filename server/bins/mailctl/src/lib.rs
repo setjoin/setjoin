@@ -18,6 +18,7 @@ use client::{go_json_generic, go_value, Api};
 use serde_json::Value;
 
 pub fn run(args: Vec<String>) -> i32 {
+    setjoin_tls::install_default_provider();
     let Some(cmd) = args.first() else {
         eprintln!("Usage: mailctl <command> [args...]\nRun 'mailctl help' for available commands.");
         return 1;

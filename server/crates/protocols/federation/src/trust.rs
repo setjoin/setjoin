@@ -14,7 +14,7 @@ use std::sync::Arc;
 use tokio_rustls::rustls::{
     self,
     client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
-    crypto::{ring as ring_provider, CryptoProvider},
+    crypto::CryptoProvider,
     server::danger::{ClientCertVerified, ClientCertVerifier},
     DigitallySignedStruct, DistinguishedName, SignatureScheme,
 };
@@ -128,9 +128,7 @@ pub fn verify_against_anchor(
         raw[1..].iter().map(|r| CertificateDer::from(*r)).collect();
     let ca_der = CertificateDer::from(anchor.ca_der.as_slice());
     let ta = anchor_from_trusted_cert(&ca_der).map_err(|e| mismatch(format!("{e:?}")))?;
-    let algs = ring_provider::default_provider()
-        .signature_verification_algorithms
-        .all;
+    let algs = setjoin_tls::signature_verification_algorithms().all;
     ee.verify_for_usage(
         algs,
         std::slice::from_ref(&ta),
@@ -150,8 +148,12 @@ pub fn verify_against_anchor(
     Ok(names)
 }
 
+pub fn provider_with_pqc(pqc: bool) -> Arc<CryptoProvider> {
+    setjoin_tls::federation_provider_with_pqc(pqc)
+}
+
 pub fn provider() -> Arc<CryptoProvider> {
-    Arc::new(ring_provider::default_provider())
+    setjoin_tls::federation_provider()
 }
 
 /// Dial side: verifies the server leaf against the peer's pinned anchor.
@@ -309,9 +311,10 @@ impl Identity {
         self.resolver.served_chain()
     }
 
-    /// TLS 1.3 server configuration: any client certificate, no tickets.
-    pub fn server_config(&self) -> Result<Arc<rustls::ServerConfig>, String> {
-        let mut cfg = rustls::ServerConfig::builder_with_provider(provider())
+    /// TLS 1.3 server configuration with explicit PQC toggle: any client
+    /// certificate, no tickets.
+    pub fn server_config_with_pqc(&self, pqc: bool) -> Result<Arc<rustls::ServerConfig>, String> {
+        let mut cfg = rustls::ServerConfig::builder_with_provider(provider_with_pqc(pqc))
             .with_protocol_versions(&[&rustls::version::TLS13])
             .map_err(|e| e.to_string())?
             .with_client_cert_verifier(Arc::new(AnyClientCert::new()))
@@ -321,13 +324,20 @@ impl Identity {
         Ok(Arc::new(cfg))
     }
 
-    /// TLS 1.3 client configuration pinned to `anchor` for `expect_domain`.
-    pub fn client_config(
+    /// TLS 1.3 server configuration: any client certificate, no tickets.
+    pub fn server_config(&self) -> Result<Arc<rustls::ServerConfig>, String> {
+        self.server_config_with_pqc(setjoin_tls::pqc_enabled())
+    }
+
+    /// TLS 1.3 client configuration with explicit PQC toggle, pinned to
+    /// `anchor` for `expect_domain`.
+    pub fn client_config_with_pqc(
         &self,
         anchor: Anchor,
         expect_domain: &str,
+        pqc: bool,
     ) -> Result<Arc<rustls::ClientConfig>, String> {
-        let mut cfg = rustls::ClientConfig::builder_with_provider(provider())
+        let mut cfg = rustls::ClientConfig::builder_with_provider(provider_with_pqc(pqc))
             .with_protocol_versions(&[&rustls::version::TLS13])
             .map_err(|e| e.to_string())?
             .dangerous()
@@ -338,5 +348,14 @@ impl Identity {
             .with_client_cert_resolver(self.resolver.clone());
         cfg.resumption = rustls::client::Resumption::disabled();
         Ok(Arc::new(cfg))
+    }
+
+    /// TLS 1.3 client configuration pinned to `anchor` for `expect_domain`.
+    pub fn client_config(
+        &self,
+        anchor: Anchor,
+        expect_domain: &str,
+    ) -> Result<Arc<rustls::ClientConfig>, String> {
+        self.client_config_with_pqc(anchor, expect_domain, setjoin_tls::pqc_enabled())
     }
 }

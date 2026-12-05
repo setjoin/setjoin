@@ -93,6 +93,7 @@ pub fn setjoind_bin() -> &'static str {
 
 /// Required live PostgreSQL owner DSN (`TEST_DB_DSN` or `DB_DSN`).
 pub fn test_db_dsn() -> String {
+    setjoin_tls::install_default_provider();
     let dsn = std::env::var("TEST_DB_DSN")
         .ok()
         .filter(|s| !s.is_empty())
@@ -143,6 +144,7 @@ pub fn temp_config_file(dir: &Path) -> PathBuf {
 
 /// Bind a temporary Unix datagram socket for `NOTIFY_SOCKET` inspection.
 pub fn bind_notify_socket(dir: &Path) -> (PathBuf, UnixDatagram) {
+    setjoin_tls::install_default_provider();
     let path = dir.join("notify.sock");
     let sock = UnixDatagram::bind(&path).expect("bind notify socket");
     sock.set_nonblocking(true).expect("nonblocking notify sock");
@@ -287,6 +289,7 @@ pub static AGENT_E2E_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_ne
 
 /// Wait until a loopback TCP endpoint answers an HTTP GET on `path`.
 pub async fn wait_http_ready(addr: SocketAddr, path: &str, timeout: Duration) {
+    setjoin_tls::install_default_provider();
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(2))
         .build()

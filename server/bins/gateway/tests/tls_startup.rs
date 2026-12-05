@@ -171,13 +171,11 @@ async fn check_https(rust_workers_on: &str, expect_ticket_deprecation: bool) {
     roots
         .add(CertificateDer::from_pem_file(files.0.join("cert.pem")).unwrap())
         .unwrap();
-    let config = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .unwrap()
-    .with_root_certificates(roots)
-    .with_no_client_auth();
+    let config = rustls::ClientConfig::builder_with_provider(setjoin_tls::client_provider())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
     let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
     let mut connected = None;
     for _ in 0..100 {

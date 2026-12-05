@@ -606,7 +606,9 @@ async fn a_stalled_implicit_tls_refusal_cannot_stall_the_accept_loop() {
     ))
     .unwrap();
     let tls = Arc::new(
-        ServerConfig::builder()
+        ServerConfig::builder_with_provider(setjoin_tls::standard_server_provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
             .with_no_client_auth()
             .with_single_cert(cert, key)
             .unwrap(),
@@ -631,7 +633,9 @@ async fn a_stalled_implicit_tls_refusal_cannot_stall_the_accept_loop() {
             .unwrap(),
         )
         .unwrap();
-    let config = ClientConfig::builder()
+    let config = ClientConfig::builder_with_provider(setjoin_tls::client_provider())
+        .with_safe_default_protocol_versions()
+        .unwrap()
         .with_root_certificates(roots)
         .with_no_client_auth();
     let attempt = async {

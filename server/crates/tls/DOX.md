@@ -1,6 +1,6 @@
-# setjoin-tls (#413, #559, #560)
+# setjoin-tls (#413, #559, #560, #749–#753)
 
-Slim pure-`rustls` (ring) TLS transport for all Setjoin listeners. Zero database access, zero business logic, zero `openssl` / `openssl-sys` / `setjoin-acme` dependencies, and standard semver `rustls = "0.23"` / `tokio-rustls = "0.26"` (no private exact `rustls` pin).
+Slim pure-`rustls` (`aws-lc-rs`) TLS transport and centralized policy for all Setjoin listeners and outbound TLS clients ([ARCH-040](../../../docs/adr/ARCH-040-pqc-tls-aws-lc-rs-and-smtp-fallback.md)). Zero database access, zero business logic, zero `openssl` / `openssl-sys` / `setjoin-acme` dependencies, and standard semver `rustls = "0.23"` / `tokio-rustls = "0.26"` (no private exact `rustls` pin).
 
 ## Certificate Loading & Atomic PEM Hot-Reload (`ReloadingPem`)
 
@@ -23,15 +23,18 @@ Slim pure-`rustls` (ring) TLS transport for all Setjoin listeners. Zero database
 ## Handshake Policy, Resumption & Optional mTLS
 
 - Accepts TLS 1.2 and TLS 1.3 with ALPN `h2` then `http/1.1`; handshake total timeout is bounded to 30 seconds.
-- Session resumption uses `rustls`'s built-in ring `Ticketer` (shared across the AES-GCM and ChaCha20 server configs; TLS 1.3 sends 1 ticket, 0-RTT disabled). Go TLS session-ticket wire interchange (`state.rs`, `tickets.rs`, `tls-ticket-keys` DB worker) was retired in `#560`.
+- Session resumption uses `rustls`'s built-in `aws-lc-rs` `Ticketer` (shared across the AES-GCM and ChaCha20 server configs; TLS 1.3 sends 1 ticket, 0-RTT disabled via `max_early_data_size = 0`). Go TLS session-ticket wire interchange (`state.rs`, `tickets.rs`, `tls-ticket-keys` DB worker) was retired in `#560`.
 - Built-in ACME (`crates/acme`, `DirCache`, `TlsAlpnStore`, `setjoin-acme.socket`) was retired in `#560`. Operators manage ACME at the edge (Caddy or certbot) exporting PEM files; see `docs/guides/EDGE_TLS_ACME_MIGRATION.md`.
-- `Frontend::from_env_with_client_verifier` (#468) installs the gateway's optional ring-backed rustls client verifier. The gateway exposes the connection's first verified peer leaf to HTTP requests as `PeerCertificate` request extensions; forwarded certificate headers never populate `PeerCertificate`.
+- `Frontend::from_env_with_client_verifier` (#468) installs the gateway's optional `aws-lc-rs`-backed rustls client verifier. The gateway exposes the connection's first verified peer leaf to HTTP requests as `PeerCertificate` request extensions; forwarded certificate headers never populate `PeerCertificate`.
 - `Frontend::served_chain` returns the live chain from `ReloadingPem` for `CertMonitor`.
-- TLS policy (`src/policy.rs`) restricts key exchange to X25519 / P-256 and the four configured TLS 1.2 ECDHE AES-GCM suites (TLS 1.2 ChaCha and P-384 are refused). TLS 1.3 cipher preference follows host AES-GCM hardware capability (`aes_gcm_hardware()`) and client preference.
+- TLS policy (`src/policy.rs`, #749–#753) uses `aws-lc-rs` and enables hybrid post-quantum key exchange `[X25519MLKEM768, X25519, secp256r1]` by default (or classical `[X25519, secp256r1]` when `TLS_PQC=0` or `false`, case-insensitive, via `pqc_enabled_from` / `pqc_enabled`), plus the four configured TLS 1.2 ECDHE AES-GCM suites (TLS 1.2 ChaCha and P-384 are refused). TLS 1.3 cipher preference follows host AES-GCM hardware capability (`aes_gcm_hardware()`) and client preference. Centralized constructors (`server_provider*`, `standard_server_provider*`, `federation_provider*`, `hybrid_client_provider`, `classical_client_provider`, `client_provider*`, `signature_verification_algorithms`, `install_default_provider`) are re-exported at crate root.
+- Outbound clients (`#750`–`#753`):
+  - `reqwest` across all 15 `server/` crates uses `rustls-tls-native-roots-no-provider` (zero `ring` TLS edge) and installs the policy provider idempotently via `install_default_provider()` at startup in all six server binaries (`setjoin-server`, `setjoind`, `setjoin-auth`, `mailctl`, `asrbotd`, `setjoin-updater`), their library entrypoints (`Gateway::new`, `run_legacy_cli`, `run_with_options`, `setjoind::run_cli`, `AuthServer::new`/`load*`, `setjoin_mailctl::run`), `setjoin_boot::run_for_subsystems`, and every `reqwest` / `rust-s3` client constructor so standalone unit/integration test processes never hit `No provider set`.
+  - Explicit `rustls::ClientConfig` outbound clients (`crates/protocols/smtp` outbound `STARTTLS` with 10 s bounded pre-cert fallback + 24 h negative cache, `crates/domains/directory-sync` LDAPS/STARTTLS via `LdapConnSettings::set_config`, `bins/asrbot` `wsdial`, `bins/updater` `dbtls`/`host::tls`, `bins/gateway` Office proof/IMAP migration) consume `client_provider*` / `hybrid_client_provider` / `classical_client_provider` / `signature_verification_algorithms` directly, honoring `TLS_PQC=0` without `ring`.
 
 ## Verification
 
 - `cargo test --locked -p setjoin-tls`:
-  - `tests/listener.rs` — ALPN (`h2` / `http/1.1`), built-in `Ticketer` session resumption, 30s handshake timeout, `TLS_CERT`/`TLS_KEY` loading.
+  - `tests/listener.rs` — ALPN (`h2` / `http/1.1`), built-in `Ticketer` session resumption with 0-RTT disabled (`max_early_data_size == 0`), `X25519MLKEM768` default negotiation + classical fallback + `TLS_PQC=0`/`false` kill-switch, 30s handshake timeout, `TLS_CERT`/`TLS_KEY` loading.
   - `tests/pem_hot_reload.rs` — DANE-EE key-reuse & full key rotation with active h2 survival, concurrent fault tolerance & cooldown recovery, symlink rotation, size/mismatch startup refusal, and direct HTTPS + mTLS `PeerCertificate` across atomic PEM swap.
-  - `tests/policy.rs` — TLS 1.2/1.3 cipher/curve/ALPN negotiation against immutable recordings with both AES-GCM hardware predicates.
+  - `tests/policy.rs` — TLS 1.2/1.3 cipher/curve/ALPN negotiation against immutable recordings with both AES-GCM hardware predicates, `pqc_enabled_from` matrix, and centralized provider invariants.

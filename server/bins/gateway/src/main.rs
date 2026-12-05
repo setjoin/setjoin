@@ -7,5 +7,6 @@
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
+    setjoin_tls::install_default_provider();
     setjoin_gateway::runtime::run_legacy_cli()
 }

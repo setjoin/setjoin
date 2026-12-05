@@ -53,6 +53,7 @@ impl Discovery {
         peer: Option<(String, SocketAddr)>,
         ca: Option<&[u8]>,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        setjoin_tls::install_default_provider();
         let mut builder = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())

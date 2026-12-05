@@ -10,7 +10,6 @@
 use anyhow::{anyhow, bail, Context, Result};
 use rustls::{
     client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
-    crypto::ring::default_provider,
     pki_types::{CertificateDer, ServerName, UnixTime},
     DigitallySignedStruct, RootCertStore, SignatureScheme,
 };
@@ -166,7 +165,7 @@ struct ChainOnly(Arc<rustls::client::WebPkiServerVerifier>);
 #[derive(Debug)]
 struct Unverified;
 fn algs() -> rustls::crypto::WebPkiSupportedAlgorithms {
-    default_provider().signature_verification_algorithms
+    setjoin_tls::signature_verification_algorithms()
 }
 macro_rules! signatures {
     () => {
@@ -248,7 +247,12 @@ fn rustls_pemfile_certs(pem: &[u8]) -> Result<Vec<CertificateDer<'static>>> {
         .map_err(|e| anyhow!("invalid PEM in sslrootcert: {e}"))
 }
 pub fn client_config(p: &Parsed) -> Result<rustls::ClientConfig> {
-    let builder = rustls::ClientConfig::builder_with_provider(Arc::new(default_provider()))
+    client_config_with_pqc(p, setjoin_tls::pqc_enabled())
+}
+
+pub fn client_config_with_pqc(p: &Parsed, pqc: bool) -> Result<rustls::ClientConfig> {
+    let provider = setjoin_tls::client_provider_with_pqc(pqc);
+    let builder = rustls::ClientConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()?;
     let config = match p.mode {
         Mode::VerifyFull => builder
@@ -259,7 +263,7 @@ pub fn client_config(p: &Parsed) -> Result<rustls::ClientConfig> {
             .with_custom_certificate_verifier(Arc::new(ChainOnly(
                 rustls::client::WebPkiServerVerifier::builder_with_provider(
                     Arc::new(roots(&p.root_cert)?),
-                    Arc::new(default_provider()),
+                    provider,
                 )
                 .build()?,
             )))
@@ -312,5 +316,75 @@ mod tests {
             Mode::VerifyCa
         );
         assert!(parse("host=h sslmode=bogus").is_err());
+    }
+
+    #[tokio::test]
+    async fn client_config_negotiates_x25519mlkem768_and_honors_pqc_toggle() {
+        use rustls::pki_types::{pem::PemObject, PrivateKeyDer};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let key = rcgen::KeyPair::generate().unwrap();
+        let mut params = rcgen::CertificateParams::new(vec!["localhost".into()]).unwrap();
+        params.not_after = rcgen::date_time_ymd(2037, 1, 1);
+        let cert = params.self_signed(&key).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let ca_path = tmp.path().join("ca.pem");
+        std::fs::write(&ca_path, cert.pem()).unwrap();
+
+        let certs = vec![cert.der().clone()];
+        let key_der = PrivateKeyDer::from_pem_slice(key.serialize_pem().as_bytes()).unwrap();
+        let srv_cfg = rustls::ServerConfig::builder_with_provider(
+            setjoin_tls::standard_server_provider_with_pqc(true),
+        )
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(certs, key_der)
+        .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(srv_cfg));
+        let listener = Arc::new(tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap());
+        let addr = listener.local_addr().unwrap();
+
+        for (mode, pqc, expected) in [
+            ("verify-full", true, rustls::NamedGroup::X25519MLKEM768),
+            ("verify-ca", true, rustls::NamedGroup::X25519MLKEM768),
+            ("require", false, rustls::NamedGroup::X25519),
+        ] {
+            let acc = acceptor.clone();
+            let listener = listener.clone();
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let srv = tokio::spawn(async move {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let mut tls = acc.accept(tcp).await.unwrap();
+                let kx = tls
+                    .get_ref()
+                    .1
+                    .negotiated_key_exchange_group()
+                    .map(|g| g.name());
+                let mut buf = [0u8; 4];
+                tls.read_exact(&mut buf).await.unwrap();
+                tls.write_all(b"pong").await.unwrap();
+                let _ = tx.send(kx);
+            });
+
+            let parsed = parse(&format!(
+                "postgres://u@127.0.0.1/db?sslmode={mode}&sslrootcert={}",
+                ca_path.display()
+            ))
+            .unwrap();
+            let _ = client_config(&parsed).unwrap();
+            let cfg = client_config_with_pqc(&parsed, pqc).unwrap();
+            let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let mut tls = tokio_rustls::TlsConnector::from(Arc::new(cfg))
+                .connect(ServerName::try_from("localhost").unwrap(), tcp)
+                .await
+                .unwrap();
+            tls.write_all(b"ping").await.unwrap();
+            let mut reply = [0u8; 4];
+            tls.read_exact(&mut reply).await.unwrap();
+            assert_eq!(&reply, b"pong");
+            assert_eq!(rx.await.unwrap(), Some(expected));
+            srv.await.unwrap();
+        }
     }
 }

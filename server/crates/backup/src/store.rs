@@ -35,6 +35,7 @@ impl Store {
             format!("https://{endpoint}")
         };
         let endpoint = url::Url::parse(&endpoint).map_err(|e| format!("parse endpoint: {e}"))?;
+        setjoin_tls::install_default_provider();
         let client = Client::builder()
             .timeout(std::time::Duration::from_secs(1800))
             .build()

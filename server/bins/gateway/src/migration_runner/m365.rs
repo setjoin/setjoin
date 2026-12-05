@@ -42,6 +42,7 @@ fn form(s: &str) -> String {
 }
 impl M365Connector {
     pub fn new(cfg: M365Config) -> Result<Self, String> {
+        setjoin_tls::install_default_provider();
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(60))
             .build()

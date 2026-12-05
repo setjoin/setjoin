@@ -108,6 +108,7 @@ go_body!(TlsPolicy, false, {
     enforce: Option<Vec<String>> = "enforce_domains",
     skip: Option<Vec<String>> = "skip_domains",
     mode: String = "global_mode",
+    pqc_enabled: Option<bool> = "pqc_enabled",
 });
 go_body!(DlpPattern, false, {
     id: Option<i64> = "id",

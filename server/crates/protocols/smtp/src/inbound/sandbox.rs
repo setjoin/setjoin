@@ -15,6 +15,7 @@ pub(crate) struct Cape {
 }
 impl Cape {
     pub fn new(mut config: Config) -> Self {
+        setjoin_tls::install_default_provider();
         config.url = config.url.trim_end_matches('/').to_owned();
         let client = reqwest::Client::builder().timeout(config.timeout).build();
         Self { config, client }

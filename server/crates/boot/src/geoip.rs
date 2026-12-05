@@ -76,6 +76,7 @@ async fn download(path: &Path, pin: &str) -> Result<(), String> {
         .mode(0o750)
         .create(parent)
         .map_err(|e| e.to_string())?;
+    setjoin_tls::install_default_provider();
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(30))
         .redirect(reqwest::redirect::Policy::custom(|attempt| {

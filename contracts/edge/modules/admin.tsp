@@ -858,3 +858,39 @@ interface AdminGuestsApi {
     | NotFoundProblem
     | InternalServerProblem;
 }
+
+// ── Outbound TLS Policy ──────────────────────────────────────────────────
+
+enum OutboundTlsGlobalMode {
+  opportunistic: "opportunistic",
+  enforce: "enforce",
+}
+
+model OutboundTlsPolicy {
+  enforce_domains: string[];
+  skip_domains: string[];
+  global_mode: OutboundTlsGlobalMode;
+  pqc_enabled?: boolean;
+}
+
+@tag("AdminMailSecurity")
+@route("/api/admin/outbound-tls-policy")
+interface AdminOutboundTlsPolicyApi {
+  @doc("Read the global outbound SMTP TLS and hybrid PQC policy.")
+  @get
+  getOutboundTlsPolicy():
+    | OutboundTlsPolicy
+    | UnauthorizedProblem
+    | ForbiddenProblem
+    | InternalServerProblem;
+
+  @doc("Update the global outbound SMTP TLS and hybrid PQC policy.")
+  @put
+  putOutboundTlsPolicy(@body body: OutboundTlsPolicy):
+    | NoContentResponse
+    | BadRequestProblem
+    | UnauthorizedProblem
+    | ForbiddenProblem
+    | UnknownOutcomeProblem
+    | InternalServerProblem;
+}

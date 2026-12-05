@@ -453,6 +453,7 @@ impl S3Store {
     }
 
     pub fn new(endpoint: &str, bucket: &str, access: &str, secret: &str) -> Result<Self, String> {
+        setjoin_tls::install_default_provider();
         if endpoint.is_empty() || bucket.is_empty() {
             return Err("object storage endpoint and bucket are required".into());
         }

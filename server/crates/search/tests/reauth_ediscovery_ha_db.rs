@@ -151,6 +151,7 @@ impl KeySource for TestKeys {
 
 #[tokio::test]
 async fn wave33_reauth_admin_ediscovery_purge_compaction_and_ha_leader_rpc() {
+    setjoin_tls::install_default_provider();
     let _serial = TEST_LOCK.lock().await;
     let (owner_dsn, app_opt) = match resolve_db_gate(|k| std::env::var(k).ok()) {
         DbGate::Run {

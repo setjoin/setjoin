@@ -31,9 +31,13 @@ impl Files {
         cert.der().clone()
     }
     fn frontend(&self) -> Arc<Frontend> {
+        self.frontend_with_pqc(None)
+    }
+    fn frontend_with_pqc(&self, tls_pqc: Option<&str>) -> Arc<Frontend> {
         Frontend::from_env(&|name| match name {
             "TLS_CERT_FILE" => Some(self.0.join("cert.pem").display().to_string()),
             "TLS_KEY_FILE" => Some(self.0.join("key.pem").display().to_string()),
+            "TLS_PQC" => tls_pqc.map(str::to_owned),
             _ => None,
         })
         .unwrap()
@@ -64,7 +68,7 @@ async fn static_certificate_negotiates_both_http_alpns() {
         let mut roots = rustls::RootCertStore::empty();
         roots.add(certificate.clone()).unwrap();
         let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
+            rustls::crypto::aws_lc_rs::default_provider(),
         ))
         .with_safe_default_protocol_versions()
         .unwrap()
@@ -97,7 +101,7 @@ async fn session_ticket_resumes_with_builtin_rustls_ticketer() {
     roots.add(cert).unwrap();
     let config = Arc::new(
         rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
+            rustls::crypto::aws_lc_rs::default_provider(),
         ))
         .with_safe_default_protocol_versions()
         .unwrap()
@@ -174,4 +178,182 @@ fn go_tls_environment_names_select_the_configured_certificate() {
     .unwrap()
     .expect("Go's TLS_CERT/TLS_KEY must activate the native frontend");
     assert_eq!(frontend.served_chain(), vec![certificate]);
+}
+
+async fn connect_and_inspect(
+    frontend: Arc<Frontend>,
+    client_config: Arc<rustls::ClientConfig>,
+) -> (rustls::ProtocolVersion, rustls::NamedGroup) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut tls = frontend.accept(stream).await.unwrap();
+        tls.write_all(b"ok\n").await.unwrap();
+        tls.shutdown().await.unwrap();
+    });
+    let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let mut tls = tokio_rustls::TlsConnector::from(client_config)
+        .connect(ServerName::try_from("localhost").unwrap(), stream)
+        .await
+        .unwrap();
+    let version = tls.get_ref().1.protocol_version().unwrap();
+    let kx = tls
+        .get_ref()
+        .1
+        .negotiated_key_exchange_group()
+        .expect("negotiated key exchange group")
+        .name();
+    let mut body = Vec::new();
+    tls.read_to_end(&mut body).await.unwrap();
+    assert_eq!(body, b"ok\n");
+    server.await.unwrap();
+    (version, kx)
+}
+
+#[tokio::test]
+async fn frontend_negotiates_x25519mlkem768_by_default_and_falls_back_cleanly() {
+    let files = Files::new("pqc-kx");
+    let cert = files.pair("localhost");
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(cert).unwrap();
+
+    const TLS13: &[&rustls::SupportedProtocolVersion] = &[&rustls::version::TLS13];
+    const TLS12: &[&rustls::SupportedProtocolVersion] = &[&rustls::version::TLS12];
+
+    let client_with_provider =
+        |provider: Arc<rustls::crypto::CryptoProvider>,
+         versions: &'static [&'static rustls::SupportedProtocolVersion]| {
+            let mut cfg = rustls::ClientConfig::builder_with_provider(provider)
+                .with_protocol_versions(versions)
+                .unwrap()
+                .with_root_certificates(roots.clone())
+                .with_no_client_auth();
+            cfg.alpn_protocols = vec![b"h2".to_vec()];
+            Arc::new(cfg)
+        };
+
+    let pqc_frontend = files.frontend();
+    let (v, kx) = connect_and_inspect(
+        pqc_frontend.clone(),
+        client_with_provider(setjoin_tls::hybrid_client_provider(), TLS13),
+    )
+    .await;
+    assert_eq!(v, rustls::ProtocolVersion::TLSv1_3);
+    assert_eq!(kx, rustls::NamedGroup::X25519MLKEM768);
+
+    let (v, kx) = connect_and_inspect(
+        pqc_frontend.clone(),
+        client_with_provider(setjoin_tls::classical_client_provider(), TLS13),
+    )
+    .await;
+    assert_eq!(v, rustls::ProtocolVersion::TLSv1_3);
+    assert_eq!(kx, rustls::NamedGroup::X25519);
+
+    let mut p256_only = rustls::crypto::aws_lc_rs::default_provider();
+    p256_only.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::SECP256R1];
+    let (v, kx) = connect_and_inspect(
+        pqc_frontend.clone(),
+        client_with_provider(Arc::new(p256_only), TLS13),
+    )
+    .await;
+    assert_eq!(v, rustls::ProtocolVersion::TLSv1_3);
+    assert_eq!(kx, rustls::NamedGroup::secp256r1);
+
+    let (v, kx) = connect_and_inspect(
+        pqc_frontend,
+        client_with_provider(setjoin_tls::classical_client_provider(), TLS12),
+    )
+    .await;
+    assert_eq!(v, rustls::ProtocolVersion::TLSv1_2);
+    assert_eq!(kx, rustls::NamedGroup::X25519);
+
+    for disabled in ["0", "FALSE"] {
+        let disabled_frontend = files.frontend_with_pqc(Some(disabled));
+        let (v, kx) = connect_and_inspect(
+            disabled_frontend,
+            client_with_provider(setjoin_tls::hybrid_client_provider(), TLS13),
+        )
+        .await;
+        assert_eq!(v, rustls::ProtocolVersion::TLSv1_3);
+        assert_eq!(
+            kx,
+            rustls::NamedGroup::X25519,
+            "TLS_PQC={disabled} must suppress X25519MLKEM768 and fall back to X25519"
+        );
+    }
+}
+
+#[tokio::test]
+async fn frontend_disables_tls13_early_data_zero_rtt() {
+    let files = Files::new("no-0rtt");
+    let cert = files.pair("localhost");
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(cert).unwrap();
+    let mut cfg =
+        rustls::ClientConfig::builder_with_provider(setjoin_tls::hybrid_client_provider())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+    cfg.alpn_protocols = vec![b"h2".to_vec()];
+    cfg.enable_early_data = true;
+    let config = Arc::new(cfg);
+
+    let frontend = files.frontend();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        for _ in 0..2 {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut tls = frontend.accept(stream).await.unwrap();
+            tls.write_all(b"ok\n").await.unwrap();
+            tls.shutdown().await.unwrap();
+        }
+    });
+
+    // First connection collects the TLS 1.3 NewSessionTicket.
+    let stream1 = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let mut tls1 = tokio_rustls::TlsConnector::from(config.clone())
+        .connect(ServerName::try_from("localhost").unwrap(), stream1)
+        .await
+        .unwrap();
+    assert_eq!(
+        tls1.get_ref().1.handshake_kind(),
+        Some(rustls::HandshakeKind::Full)
+    );
+    let mut body = Vec::new();
+    tls1.read_to_end(&mut body).await.unwrap();
+
+    // Second connection resumes, and the server's max_early_data_size == 0
+    // forbids 0-RTT early data even though enable_early_data is true on the client.
+    let mut client2 =
+        rustls::ClientConnection::new(config, ServerName::try_from("localhost").unwrap()).unwrap();
+    assert!(
+        client2.early_data().is_none(),
+        "server max_early_data_size == 0 must disallow 0-RTT early data on resumption"
+    );
+
+    let std_stream = tokio::net::TcpStream::connect(addr)
+        .await
+        .unwrap()
+        .into_std()
+        .unwrap();
+    tokio::task::spawn_blocking(move || {
+        use std::io::Read;
+        std_stream.set_nonblocking(false).unwrap();
+        let mut std_stream = std_stream;
+        let mut tls2 = rustls::Stream::new(&mut client2, &mut std_stream);
+        let mut body = Vec::new();
+        tls2.read_to_end(&mut body).unwrap();
+        assert_eq!(body, b"ok\n");
+        assert_eq!(
+            client2.handshake_kind(),
+            Some(rustls::HandshakeKind::Resumed)
+        );
+        assert!(!client2.is_early_data_accepted());
+    })
+    .await
+    .unwrap();
+    server.await.unwrap();
 }

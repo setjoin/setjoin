@@ -1211,6 +1211,7 @@ async fn wave33_purge_consumer_ediscovery_consumer_and_ha_rpc_gateway_e2e() {
     });
 
     // Unauthenticated health probe -> 403
+    setjoin_tls::install_default_provider();
     let http = reqwest::Client::new();
     let unauth = http
         .get(format!(

@@ -88,6 +88,7 @@ pub struct SubscriptionSync {
 impl SubscriptionSync {
     /// The production worker: dial-time guard on, no proxy (Go's transport has none).
     pub fn new(db: WorkerDatabase) -> Self {
+        setjoin_tls::install_default_provider();
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
@@ -106,6 +107,7 @@ impl SubscriptionSync {
     /// Test seam matching the Go tests' unguarded-dial client (loopback fixtures):
     /// redirects are still handed back to the worker's own loop.
     pub fn unguarded_for_tests(db: WorkerDatabase) -> Self {
+        setjoin_tls::install_default_provider();
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
