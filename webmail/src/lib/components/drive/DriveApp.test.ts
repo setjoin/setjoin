@@ -78,6 +78,34 @@ describe('DriveApp', () => {
 		} finally { await view.unmount(); }
 	});
 
+	it('aborts an active listing on critical activity and discards the late folder response', async () => {
+		const { getWebmailSyncCoordinator } = await import('$lib/sync/webmail/runtime.svelte');
+		const { getSharedCriticalActivity } = await import('$lib/offline/criticalScope');
+		const view = render(DriveApp);
+		await vi.waitFor(() => expect(screen.getByText('Roadmap.docx')).toBeTruthy());
+		const late = Promise.withResolvers<{nodes: typeof file[]; head: number; hasMore: boolean; bytes: number}>();
+		h.changesPage.mockResolvedValue({changed: [{seq: 8}], newState: 8, hasMore: false, bytes: 60});
+		h.treePage.mockImplementationOnce(() => late.promise)
+			.mockResolvedValue({nodes: [{...file, name: 'resumed folder'}], head: 8, hasMore: false, bytes: 80});
+		const coord = getWebmailSyncCoordinator('member');
+		coord.handleWakeup({scopeKind: 'space', scopeId: '7', seq: 8});
+		await vi.waitFor(() => expect(h.treePage).toHaveBeenCalledOnce());
+		const signal = h.treePage.mock.calls[0][5] as AbortSignal;
+		const critical = getSharedCriticalActivity().begin();
+		try {
+			expect(signal.aborted).toBe(true);
+			late.resolve({nodes: [{...file, name: 'late result'}], head: 8, hasMore: false, bytes: 80});
+			await coord.flush();
+			expect(screen.queryByText('late result')).toBeNull();
+			expect(coord.getState('drive-online:7', {kind:'space',id:'7'})?.lastAppliedSeq).toBe(0);
+		} finally { critical.end(); }
+		try {
+			await coord.flush();
+			await vi.waitFor(() => expect(screen.getByText('resumed folder')).toBeTruthy());
+			expect(h.changes).not.toHaveBeenCalled();
+		} finally { await view.unmount(); }
+	});
+
 	it('loads a writable space and performs folder, rename, trash, and watch journeys', async () => {
 		render(DriveApp);
 		await vi.waitFor(() => expect(screen.getByText('Roadmap.docx')).toBeTruthy());
