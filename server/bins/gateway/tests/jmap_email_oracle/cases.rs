@@ -959,8 +959,8 @@ pub async fn seed(c: &Client, fx: &mut Fx, seed: Seed) -> Result<(), BoxError> {
         Seed::Transfer => {
             let id = register_native(c, fx).await?;
             seed_blobs(c, fx).await?;
-            c.query_typed("UPDATE user_devices SET offline_opt_in=true,offline_approval='approved',automatic_network_pref='any',background_sync_enabled=true WHERE id=$1 AND user_id=$2",&[(&id,Type::INT8),(&fx.a.user,Type::INT8)]).await?;
-            let rows=c.query_typed("INSERT INTO offline_policies(name,scope_type,scope_id,enabled,max_offline_days,require_approval,automatic_network_max,attachment_prefetch_max,connectivity_sync_mode,background_sync_allowed) VALUES('JMAP2 transfer policy','user',$1,true,30,true,'any','always','execute',true) RETURNING id",&[(&fx.a.user,Type::INT8)]).await?;
+            c.query_typed("UPDATE user_devices SET offline_opt_in=true,offline_approval='approved',automatic_network_pref='any',attachment_prefetch_pref='always',background_sync_enabled=true WHERE id=$1 AND user_id=$2",&[(&id,Type::INT8),(&fx.a.user,Type::INT8)]).await?;
+            let rows=c.query_typed("INSERT INTO offline_policies(name,scope_type,scope_id,enabled,max_offline_days,require_approval,automatic_network_max,attachment_prefetch_max,background_sync_allowed) VALUES('JMAP2 transfer policy','user',$1,true,30,true,'any','always',true) RETURNING id",&[(&fx.a.user,Type::INT8)]).await?;
             fx.names.insert(rows[0].get(0), "<offline-policy>".into());
             Ok(())
         }

@@ -32,8 +32,7 @@ BEGIN
                 (p_payload->>'max_offline_days')::int,(p_payload->>'require_approval')::boolean,
                 p_payload->>'wipe_on_logout',(p_payload->>'priority')::int,
                 (p_payload->>'background_sync_allowed')::boolean,p_payload->>'automatic_network_max',
-                p_payload->>'attachment_prefetch_max',(p_payload->>'opportunistic_requires_charging')::boolean,
-                p_payload->>'connectivity_sync_mode');
+                p_payload->>'attachment_prefetch_max');
         ELSE
             v_id := public.offline_policy_set(p_actor_user_id,
                 (p_payload->>'id')::bigint,p_payload->>'name',p_payload->>'scope_type',

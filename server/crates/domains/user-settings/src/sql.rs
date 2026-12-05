@@ -557,14 +557,10 @@ pub const SYNC_TOGGLES: SqlContract = SqlContract {
     id: "user_settings.sync_toggles",
     domain: "user-settings",
     sql: "SELECT \
-          TRUE, \
-          TRUE, \
           COALESCE((SELECT enabled FROM feature_toggles WHERE key='feature.biometric_unlock'), false), \
           COALESCE((SELECT enabled FROM feature_toggles WHERE key='feature.windows_sso_unlock'), false)",
     params: &[],
     columns: &[
-        ColumnSpec::unnamed(Type::BOOL),
-        ColumnSpec::unnamed(Type::BOOL),
         ColumnSpec::unnamed(Type::BOOL),
         ColumnSpec::unnamed(Type::BOOL),
     ],

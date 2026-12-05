@@ -275,7 +275,7 @@ pub fn plan(action: &str, label: &str, fx: &Fx) -> Plan {
  "case-keys"=>body=if action=="preview"{body.replace("targetUserId","TARGETUSERID").replace("deviceId","DEVICEID")}else{body.replace("enabled","ENABLED").replace("device_id","DEVICE_ID")},
  "duplicate-null"=>body=if action=="toggle"{r#"{"enabled":true,"enabled":null}"#.into()}else{body.replacen("\"enabled\":true","\"enabled\":true,\"enabled\":null",1)},
  "partial-qos"=>body=body.replacen('{',"{\"background_sync_allowed\":false,",1),
- "qos"=>body=body.replacen('{',"{\"background_sync_allowed\":false,\"automatic_network_max\":\"any\",\"attachment_prefetch_max\":\"always\",\"opportunistic_requires_charging\":false,\"connectivity_sync_mode\":\"observe\",",1),
+ "qos"=>body=body.replacen('{',"{\"background_sync_allowed\":false,\"automatic_network_max\":\"any\",\"attachment_prefetch_max\":\"always\",",1),
  "bad-scope"=>body=body.replace("\"global\"","\"bad\""),
  "no-name"=>body=body.replace("New <policy> & value",""),
  "negative-days"=>body=body.replace(":60",":-1"),"int32-overflow"=>body=body.replace(":60",":2147483648"),

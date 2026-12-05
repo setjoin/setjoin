@@ -5,26 +5,27 @@ use setjoin_authz::principals::{MutateCapability, ReadCapability, TxFactory, Use
 use setjoin_pg::{CommandOutcome, StatementFailure};
 
 pub struct SyncPut {
-    pub opt_in: bool,
-    pub window_days: i64,
+    pub opt_in: Option<bool>,
+    pub window_days: Option<i64>,
     pub background: bool,
     pub network: String,
     pub prefetch: String,
 }
 
 pub fn valid(p: &SyncPut) -> bool {
-    p.window_days >= 0
+    p.opt_in.is_some() == p.window_days.is_some()
+        && p.window_days.is_none_or(|days| days >= 0)
         && matches!(p.network.as_str(), "never" | "unmetered" | "any")
         && matches!(p.prefetch.as_str(), "never" | "unmetered" | "always")
 }
 
-pub async fn toggles(factory: &TxFactory) -> Result<[bool; 4], StatementFailure> {
+pub async fn unlock_methods(factory: &TxFactory) -> Result<[bool; 2], StatementFailure> {
     let rows = factory
         .run_public_read_contract(&crate::sql::SYNC_TOGGLES, &[])
         .await?;
     let row = rows.first().ok_or_else(invalid)?;
     let get = |i| row.try_get::<_, bool>(i).map_err(|_| invalid());
-    Ok([get(0)?, get(1)?, get(2)?, get(3)?])
+    Ok([get(0)?, get(1)?])
 }
 
 pub async fn primary_mailbox(factory: &TxFactory, user: &UserPrincipal) -> Option<i64> {
@@ -92,12 +93,6 @@ pub async fn capabilities(
     }
 }
 
-pub fn mode(capabilities: &Value) -> &str {
-    capabilities["offline"]["syncQoS"]["mode"]
-        .as_str()
-        .unwrap_or("")
-}
-
 pub async fn put(
     factory: &TxFactory,
     cap: &MutateCapability,
@@ -106,13 +101,19 @@ pub async fn put(
     operation: [u8; 16],
 ) -> CommandOutcome<(), StatementFailure> {
     let mailbox = cap.mailbox().get();
-    let window_days = p.window_days as i32;
+    let window_days = p.window_days.map(|days| days as i32);
     let env = mailbox_envelope(
         cap,
         operation,
         &format!(
             "sync.put:{device}:{}:{}:{}:{}:{}",
-            p.opt_in, p.window_days, p.background, p.network, p.prefetch
+            p.opt_in.map(|value| value.to_string()).unwrap_or_default(),
+            p.window_days
+                .map(|value| value.to_string())
+                .unwrap_or_default(),
+            p.background,
+            p.network,
+            p.prefetch
         ),
     );
     factory

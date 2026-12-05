@@ -5,6 +5,20 @@ use setjoin_pg::{ScopedExecutor, Type};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
+pub(crate) fn allows_native_prefetch(policy: &serde_json::Value) -> bool {
+    let qos = &policy["syncQoS"];
+    policy["allowed"] == true
+        && qos["backgroundAllowed"] == true
+        && matches!(
+            qos["effective"]["automaticNetwork"].as_str(),
+            Some("unmetered" | "any")
+        )
+        && matches!(
+            qos["effective"]["attachmentPrefetch"].as_str(),
+            Some("unmetered" | "always")
+        )
+}
+
 pub struct AttachmentCommands {
     pub exec: ScopedExecutor,
     pub worker_exec: ScopedExecutor,
@@ -139,14 +153,9 @@ impl AttachmentCommands {
                 Some((raw, policy))
             })
         else {
-            return problem(409, "Conflict");
+            return problem(503, "service unavailable");
         };
-        if policy["syncQoS"]["mode"] == "off" {
-            return problem(404, "Not Found");
-        }
-        if policy["allowed"] != true
-            || policy["syncQoS"]["mode"] != "execute"
-            || policy["syncQoS"]["effective"]["automaticNetwork"] == "never"
+        if !allows_native_prefetch(&policy)
             || claim["policy_generation"] != format!("{:x}", Sha256::digest(raw.as_bytes()))
         {
             return problem(409, "Conflict");

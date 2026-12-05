@@ -488,7 +488,8 @@ async fn run_inner(action: &str, kind: &str, fault: Option<&str>) -> Result<(), 
 
             let effect=&observation["effects"][0];
             if committed {
-                let success:Value=serde_json::from_slice(&std::fs::read(dir.join(format!("{action}-success.json")))?)?;
+                let mut success:Value=serde_json::from_slice(&std::fs::read(dir.join(format!("{action}-success.json")))?)?;
+                project_offline_policy_contract(&mut success["observation"]);
                 golden::compare(&success["observation"]["effects"][0]["after"],&effect["after"])?;
                 golden::compare(&success["observation"]["audit"],&observation["audit"])?;golden::compare(&success["observation"]["notify"],&observation["notify"])?;
             } else {golden::compare(&effect["before"],&effect["after"])?;golden::compare(&json!([]),&observation["audit"])?;golden::compare(&json!([]),&observation["notify"])?;}
@@ -501,6 +502,7 @@ async fn run_inner(action: &str, kind: &str, fault: Option<&str>) -> Result<(), 
             record(&row_file, &json!({"format":1,"route":route_name,"case":format!("{label}-row-effects"),"go_source":source,"effects":observation["effects"]}))?;
         } else {
             let mut expected: Value = common::golden_doc(&file, "observation", &observation);
+            project_offline_policy_contract(&mut expected["observation"]);
             normalize_wave4b_offline_expected(action, label, &mut expected["observation"]);
             let compared = golden::compare(&expected["observation"], &observation);
             if mutant {
@@ -522,6 +524,7 @@ async fn run_inner(action: &str, kind: &str, fault: Option<&str>) -> Result<(), 
             }
             compared?;
             let mut expected: Value = common::golden_doc(&row_file, "effects", &observation["effects"]);
+            project_policy_effects(&mut expected["effects"]);
             normalize_wave4b_offline_effects(action, label, &mut expected["effects"]);
             golden::compare(&expected["effects"], &observation["effects"])?;
             eprintln!("GOLDEN-REPLAY: {route_name} :: {label}");
@@ -546,6 +549,69 @@ async fn run_inner(action: &str, kind: &str, fault: Option<&str>) -> Result<(), 
         .batch_execute(&format!("BEGIN; SET LOCAL session_replication_role=replica; DELETE FROM admin_audit_log WHERE id>{audit_start}; COMMIT;"))
         .await?;
     result
+}
+
+/// ARCH-042 removes two policy columns and their corresponding wire fields.
+/// Apply only these contract changes to the immutable historical expectation.
+fn project_policy_row(row: &mut Value) {
+    if let Some(fields) = row.as_object_mut() {
+        fields.remove("connectivity_sync_mode");
+        fields.remove("opportunistic_requires_charging");
+    }
+}
+
+fn project_policy_effects(effects: &mut Value) {
+    for effect in effects.as_array_mut().into_iter().flatten() {
+        for image in ["before", "after"] {
+            if let Some(rows) = effect[image]
+                .get_mut("policies")
+                .and_then(Value::as_array_mut)
+            {
+                for row in rows {
+                    project_policy_row(row);
+                }
+            }
+        }
+    }
+}
+
+fn project_offline_policy_contract(obs: &mut Value) {
+    project_policy_effects(&mut obs["effects"]);
+    for audit in obs["audit"].as_array_mut().into_iter().flatten() {
+        if audit["target_type"] == "offline_policy" {
+            project_policy_row(&mut audit["before_state"]);
+            project_policy_row(&mut audit["after_state"]);
+        }
+    }
+
+    // PostgreSQL jsonb text order/spacing also forms part of these frozen bodies.
+    if let Some(body) = obs["response"]["body"].as_str() {
+        let revised = body
+            .replace(r#", "connectivity_sync_mode": "off""#, "")
+            .replace(r#", "opportunistic_requires_charging": true"#, "")
+            .replace(r#""mode": "off", "#, "")
+            .replace(r#", "opportunisticRequiresCharging": true"#, "");
+        let revised = if obs["request"]["path"] == "/admin/offline/policy-preview" {
+            // The preview fixture registers its device with background sync enabled.
+            revised.replace(r#""requested": {"automaticNetwork": "unmetered", "attachmentPrefetch": "never"}"#,
+                r#""requested": {"automaticNetwork": "unmetered", "attachmentPrefetch": "never", "backgroundSyncEnabled": true}"#)
+        } else {
+            revised
+        };
+        if revised != body {
+            obs["response"]["headers"]["content-length"] = json!([revised.len().to_string()]);
+            obs["response"]["body"] = json!(revised);
+        }
+    }
+    if let Some(body) = obs["request"]["body"].as_str() {
+        let revised = body.replace(
+            r#""opportunistic_requires_charging":false,"connectivity_sync_mode":"observe","#,
+            "",
+        );
+        if revised != body {
+            obs["request"]["body"] = json!(revised);
+        }
+    }
 }
 
 /// Wave 4B (#222) deterministic expectation normalization for immutable frozen-Go

@@ -428,7 +428,14 @@ async fn run_inner(
         server.abort();
         let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/conformance/user-settings/goldens");
         std::fs::create_dir_all(&dir)?;
-        let stem = format!("{slice}-{action}-{label}");
+        // The two former rollout-gate cases now perform the same authenticated
+        // preference write as success. Use its independent recorded effects.
+        let baseline_label = if !recording && action == "sync-put" && matches!(label, "mode-off" | "no-policy") {
+            "success"
+        } else {
+            label
+        };
+        let stem = format!("{slice}-{action}-{baseline_label}");
         let file = dir.join(format!("{stem}.json"));
         let row_file = dir.join(format!("{stem}-row-effects.json"));
         let route_name = format!("{method} {pattern}");
@@ -437,7 +444,10 @@ async fn run_inner(
             record(&file, &json!({"format":1,"route":route_name,"case":label,"go_source":source,"observation":observation}))?;
             record(&row_file, &json!({"format":1,"route":route_name,"case":format!("{label}-row-effects"),"go_source":source,"effects":observation["effects"]}))?;
         } else {
-            let expected: Value = common::golden_doc(&file, "observation", &observation);
+            let mut expected: Value = common::golden_doc(&file, "observation", &observation);
+            if action == "sync-put" && expected["observation"]["response"]["status"] == 200 {
+                project_offline_preferences(label, &mut expected["observation"]["response"])?;
+            }
             let compared = golden::compare(&expected["observation"], &observation);
             if mutant {
                 let error = compared.err().ok_or("planted status mutant survived")?;
@@ -502,6 +512,45 @@ fn a_route(slice: &str, action: &str) -> (&'static str, &'static str) {
 }
 
 /// Verification mode compares immutable Go observations instead of rewriting them.
+/// Project ARCH-042's supported response fields from the reviewed settings
+/// contract. Keep the request, audit, effects and remaining wire fields exact.
+fn project_offline_preferences(label: &str, response: &mut Value) -> Result<(), BoxError> {
+    let mut payload: Value =
+        serde_json::from_str(response["body"].as_str().ok_or("missing response body")?)?;
+    let offline = &mut payload["effectiveCapabilities"]["offline"];
+    let qos = offline["syncQoS"]
+        .as_object_mut()
+        .ok_or("missing sync policy")?;
+    qos.remove("mode");
+    qos.get_mut("requested")
+        .ok_or("missing requested preferences")?["backgroundSyncEnabled"] =
+        json!(matches!(label, "clamp" | "fold"));
+    qos.get_mut("effective")
+        .and_then(Value::as_object_mut)
+        .ok_or("missing effective policy")?
+        .remove("opportunisticRequiresCharging");
+    if label == "no-policy" {
+        // Only the seeded disabled global policy applies to this device.
+        qos.insert(
+            "sources".into(),
+            json!({
+                "automaticNetwork": {"scope":"global","policyId":"1"},
+                "attachmentPrefetch": {"scope":"global","policyId":"1"}
+            }),
+        );
+        qos.insert(
+            "effective".into(),
+            json!({"automaticNetwork":"never","attachmentPrefetch":"never"}),
+        );
+        offline["allowed"] = json!(false);
+        offline["requireApproval"] = json!(true);
+    }
+    let body = format!("{}\n", serde_json::to_string(&payload)?);
+    response["headers"]["content-length"] = json!([body.len().to_string()]);
+    response["body"] = json!(body);
+    Ok(())
+}
+
 fn record(path: &std::path::Path, value: &Value) -> Result<(), BoxError> {
     if std::env::var_os("GOFREE_VERIFY_GO").is_some() {
         let expected: Value = serde_json::from_slice(&std::fs::read(path)?)?;

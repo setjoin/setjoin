@@ -13,9 +13,7 @@ CREATE OR REPLACE FUNCTION offline_policy_set_v2(
     p_priority INT,
     p_background_sync_allowed BOOLEAN,
     p_automatic_network_max TEXT,
-    p_attachment_prefetch_max TEXT,
-    p_opportunistic_requires_charging BOOLEAN,
-    p_connectivity_sync_mode TEXT
+    p_attachment_prefetch_max TEXT
 ) RETURNS BIGINT AS $$
 DECLARE
     v_id BIGINT;
@@ -45,15 +43,10 @@ BEGIN
           USING ERRCODE='BZ099',
             HINT=jsonb_build_object('type','bad_attachment_prefetch','value',p_attachment_prefetch_max)::TEXT;
     END IF;
-    IF p_connectivity_sync_mode IS NULL OR p_connectivity_sync_mode NOT IN ('off','observe','execute') THEN
-        RAISE EXCEPTION 'invalid connectivity sync mode'
-          USING ERRCODE='BZ099',
-            HINT=jsonb_build_object('type','bad_connectivity_sync_mode','value',p_connectivity_sync_mode)::TEXT;
-    END IF;
     IF p_name IS NULL OR btrim(p_name)='' OR p_priority IS NULL
        OR p_max_offline_days IS NULL OR p_max_offline_days<0
        OR p_enabled IS NULL OR p_require_approval IS NULL
-       OR p_background_sync_allowed IS NULL OR p_opportunistic_requires_charging IS NULL THEN
+       OR p_background_sync_allowed IS NULL THEN
         RAISE EXCEPTION 'invalid offline policy value'
           USING ERRCODE='BZ099', HINT='{"type":"bad_policy_value"}';
     END IF;
@@ -62,11 +55,11 @@ BEGIN
         INSERT INTO offline_policies(
           name,scope_type,scope_id,enabled,max_offline_days,require_approval,
           wipe_on_logout,priority,background_sync_allowed,automatic_network_max,
-          attachment_prefetch_max,opportunistic_requires_charging,connectivity_sync_mode)
+          attachment_prefetch_max)
         VALUES(
           p_name,p_scope_type,p_scope_id,p_enabled,p_max_offline_days,p_require_approval,
           p_wipe_on_logout,p_priority,p_background_sync_allowed,p_automatic_network_max,
-          p_attachment_prefetch_max,p_opportunistic_requires_charging,p_connectivity_sync_mode)
+          p_attachment_prefetch_max)
         RETURNING id INTO v_id;
     ELSE
         SELECT to_jsonb(p) INTO v_before
@@ -82,9 +75,7 @@ BEGIN
           wipe_on_logout=p_wipe_on_logout,priority=p_priority,
           background_sync_allowed=p_background_sync_allowed,
           automatic_network_max=p_automatic_network_max,
-          attachment_prefetch_max=p_attachment_prefetch_max,
-          opportunistic_requires_charging=p_opportunistic_requires_charging,
-          connectivity_sync_mode=p_connectivity_sync_mode,updated_at=now()
+          attachment_prefetch_max=p_attachment_prefetch_max,updated_at=now()
         WHERE id=p_id RETURNING id INTO v_id;
     END IF;
 

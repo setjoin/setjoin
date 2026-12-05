@@ -93,7 +93,7 @@ Event detail JSON preserves exact 64-bit integer precision (`i64`/`u64` above
 
 `src/offline.rs` and the gateway's `src/offline.rs` implement the offline console
 and user HTTP contracts. All JSON paths mount under `/api`, including
-`/api/offline/size-estimate` and `/api/offline/wipe-ack`. Policy and toggle routes require live `mail.offline_policy`; the
+`/api/offline/size-estimate` and `/api/offline/wipe-ack`. Policy routes require live `mail.offline_policy`; the
 pending queue requires `mam.read`. Raw JSONB reads preserve PostgreSQL's bytes
 without an Encoder newline. All 36 F07 routes now default ON after their complete corpora pass.
 Recorder/replay lives in `tests/offline.rs` and `tests/offline_oracle/` in the gateway.
@@ -103,9 +103,7 @@ Writes call `rust_offline_command` to invoke the canonical offline reducers: use
 `setjoin_app` FORCE RLS, and admin `approve`/`deny`/`revoke`/`wipe` run through
 `offline::admin_command` (`AdminWriteTx`, `worker` pool) after `admin_can_reach_perm`
 validation (#222). Policy `BZ099` validation errors (`bad_scope`, `bad_policy_value`)
-map to 400 Bad Request, `not_found` to 404, and `last_global` to 409 (#222). The
-toggle branch reproduces Go's one toggle/audit/notify transaction. Notification
-errors roll the transaction back. Receipts preserve unknown COMMIT outcomes. Ack
+map to 400 Bad Request, `not_found` to 404, and `last_global` to 409 (#222). Receipts preserve unknown COMMIT outcomes. Ack
 takes the canonical `devices.id`; administrative transitions take `user_devices.id`.
 Ack's existing reducer repeats ownership in its UPDATE. Size reads use the worker
 credential with the verified user predicate across all that user's mailboxes;
@@ -127,17 +125,12 @@ Offline qualification compares 144 immutable HTTP/effect observations, 15 route
 status mutants, real audit/notify/owner/extra-state mutants and eight before/after
 COMMIT cuts. The detailed branch map is
 [`COVERAGE.md`](../../../tests/conformance/offline/COVERAGE.md). The gateway
-preserves Go's >2KiB chunking and unsized HEAD behavior, plus the distinct toggle
-read-error problem detail. SQL boundary and existing offline/QoS suites cover 65
-assertions. Scoped admin device access gaps and missing-GUC behavior remain Go
-parity facts; they are not accepted divergences.
+preserves Go's >2KiB chunking and unsized HEAD behavior.
 
-The toggle bypasses the non-equivalent `feature_toggle_set`: that reducer
-requires an audit reason, writes different before/after evidence and emits
-`config_changed`, while Go's offline endpoint audits `offline_toggle` and emits
-`caps:offline`. A post-parity authority-reconciliation follow-up is supplied in
-#312's closeout for the orchestrator to post. Preserve the recorded contract
-until that separate behavior decision.
+Offline mail is installed. The retired admin enable endpoint returns 410 on writes.
+Policy writes and previews use the same MDM ceilings and device preferences.
+Automatic native attachment transfer checks the effective background, network and
+prefetch settings when issuing the bearer and again on each continuation.
 
 ## Security fixes (#511)
 
