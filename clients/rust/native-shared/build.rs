@@ -1,12 +1,12 @@
-//! Host test-lane link setup (D-CLIENTS-RUST-OHOS-NATIVE-002).
+//! Host test-lane link setup.
 //!
 //! `native-shared` is an rlib-only crate whose purpose is executing the shared
 //! implementation's unit tests on the build host. The test executable links
 //! napi-rs runtime objects that reference Node-API symbols which exist only in
-//! the embedding runtime (Electron / ArkTS ArkWeb). The tests never CALL into
+//! the Electron embedding runtime. The tests never CALL into
 //! the JS runtime — they construct and drop plain `napi::Error`/`Buffer`
 //! values — so those symbols are never dereferenced here, exactly as the
-//! production cdylibs rely on dynamic lookup inside their host processes.
+//! production cdylib relies on dynamic lookup inside Electron.
 //! `napi_build::setup()` covers cdylib targets via `rustc-cdylib-link-arg`;
 //! the unit-test executable needs the equivalent passed for executables.
 

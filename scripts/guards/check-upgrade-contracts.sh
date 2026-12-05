@@ -9,8 +9,6 @@ RESTORE_GUIDE="${RESTORE_REHEARSAL_GUIDE:-$ROOT/docs/guides/RESTORE_REHEARSAL.md
 REHEARSAL="$ROOT/scripts/deploy/transactional-updater-rehearsal.sh"
 CONTINUITY_REHEARSAL="$ROOT/scripts/deploy/transactional-upgrade-rehearsal.sh"
 REWIND_REHEARSAL="$ROOT/scripts/deploy/transactional-continuity-rewind.sh"
-MOBILE_PROBE="$ROOT/clients/desktop/src-tauri/src/bridge_js.rs"
-MOBILE_HARNESS="$ROOT/clients/desktop/scripts/mobile-e2e.sh"
 CONTINUITY_VERIFICATION="${CONTINUITY_VERIFICATION:-$ROOT/docs/verification/2026-08-02-transactional-continuity-u5-u8.md}"
 REHEARSAL_CHARACTERIZATION="${REHEARSAL_CHARACTERIZATION:-$ROOT/docs/audit/architecture-r2-rehearsal-characterization.md}"
 
@@ -319,24 +317,6 @@ done
 grep -Fq 'find "$SNAPSHOT_DIR" -type f -delete' "$REWIND_REHEARSAL" || {
   echo "[upgrade-contract] portable rewind cleanup retains private client evidence" >&2; exit 1;
 }
-for contract in \
-  "phase: 'restart-required'" \
-  'recoveryBlob.resume:' \
-  'recoveryBlob.restart-read' \
-  "phase: 'complete'"; do
-  grep -Fq "$contract" "$MOBILE_PROBE" || {
-    echo "[upgrade-contract] mobile recovery probe is missing: $contract" >&2; exit 1;
-  }
-done
-for contract in \
-  'restart-phase.json' \
-  'simctl terminate' \
-  'am force-stop' \
-  'restart_resume: PASS'; do
-  grep -Fq "$contract" "$MOBILE_HARNESS" || {
-    echo "[upgrade-contract] mobile restart/resume harness is missing: $contract" >&2; exit 1;
-  }
-done
 masked_cleanup='bash "$ROOT/scripts/deploy/transactional-updater-rehearsal.sh" cleanup'
 masked_cleanup="$masked_cleanup || true"
 if grep -F "$masked_cleanup" "$CONTINUITY_REHEARSAL" >/dev/null; then

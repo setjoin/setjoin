@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # check-clients-licenses.sh — third-party licence policy for the clients Rust
-# workspaces (clients/Cargo.toml and clients/desktop/src-tauri/Cargo.toml).
+# workspace (clients/Cargo.toml).
 #
 # 1. Policy drift (Python 3.11+ tomllib): clients/deny.toml [licenses] allow
 #    must equal server/deny.toml's allow plus CDLA-Permissive-2.0
@@ -21,17 +21,14 @@ CLIENT_DENY="$ROOT/clients/deny.toml"
 SERVER_DENY="$ROOT/server/deny.toml"
 MANIFESTS=(
   "$ROOT/clients/Cargo.toml"
-  "$ROOT/clients/desktop/src-tauri/Cargo.toml"
 )
 FIRST_PARTY=(
   "$ROOT/clients/rust/capability-session/Cargo.toml"
   "$ROOT/clients/rust/guard-core/Cargo.toml"
   "$ROOT/clients/rust/offline-core/Cargo.toml"
   "$ROOT/clients/rust/desktop-native/Cargo.toml"
-  "$ROOT/clients/rust/ohos-native/Cargo.toml"
   "$ROOT/clients/rust/native-shared/Cargo.toml"
   "$ROOT/clients/rust/setjoin-agent/Cargo.toml"
-  "$ROOT/clients/desktop/src-tauri/Cargo.toml"
 )
 
 have_tomllib() { python3 -c 'import tomllib' >/dev/null 2>&1; }

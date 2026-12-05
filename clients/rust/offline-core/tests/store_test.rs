@@ -347,8 +347,7 @@ fn store_profile_flip_recreates() {
 /// Regression (was a C-ABI-only test against the now-deleted c_api.rs; the
 /// same first-keyword allowlist now lives in store.rs and is enforced for
 /// every caller of the safe Rust API, not just the C ABI). PRAGMA / ATTACH
-/// must be rejected via `OfflineCore::exec`/`query` regardless of which
-/// platform calls in (mobile shell links Rust directly, HarmonyOS via NAPI).
+/// must be rejected via `OfflineCore::exec`/`query`.
 #[test]
 fn test_stmt_allowlist_rejects_pragma_and_attach() {
     let dir = tempfile::tempdir().unwrap();
@@ -411,7 +410,7 @@ fn test_stmt_allowlist_rejects_pragma_and_attach() {
 //      refused by the one-shot gate;
 //   2. ordinary exec REJECTS the real multi-statement payload.
 // r3: both tests drive the APPLICATION surface — `OfflineCore::open_store` →
-// `OfflineCore::exec_schema_init`, the exact method the napi/uniffi bridge
+// `OfflineCore::exec_schema_init`, the exact method the N-API bridge
 // exports (`db_exec_schema_init`) delegates to — on a real keyed store, not
 // the inner `store::exec_schema_init` on a bare connection. Application
 // initialization therefore works verbatim against the real mail DDL on the
@@ -501,7 +500,7 @@ fn real_mail_schema_applies_verbatim_through_authorized_init_path() {
     );
 
     // Application path: open a real keyed store, then init through the SAME
-    // OfflineCore method the napi/uniffi bridge exports.
+    // OfflineCore method the N-API bridge exports.
     let dir = tempfile::tempdir().unwrap();
     let c = core(&dir, "real-schema");
     let path = dir

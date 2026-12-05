@@ -1,15 +1,10 @@
-//! Host-runnable boundary-delegation lane for the shared native shim
-//! (D-CLIENTS-RUST-OHOS-NATIVE-002, `SEC-TEST-GATE-DISABLED /
-//! SECURITY-TEST-LANE-DISABLED`).
+//! Host-runnable boundary-delegation lane for the shared native shim.
 //!
 //! This module is compiled ONLY by the `native-shared` test crate (see
-//! `lib.rs`), never by the napi twins — the `#[napi]` fns in the include!'d
+//! `lib.rs`), never by `desktop-native` — the `#[napi]` fns in the include!'d
 //! implementation are plain Rust fns at test time: calling them needs no JS
 //! runtime, only module REGISTRATION does. These tests execute the exact
-//! source `ohos-native` compiles, on the build host, with no OHOS device and
-//! no Electron build. Executing the TRUE `#[napi]`/ArkTS exports still needs a
-//! real OHOS/ArkWeb process (ohos-native's `lib.test = false`; its
-//! `tests/binding_confinement_test.rs` pins the offline-core floor level).
+//! source `desktop-native` compiles, on the build host, with no Electron build.
 //!
 //! Concurrency contract: SESSION is a process-global `OnceLock` with no
 //! re-lock, so every session-touching scenario serializes through LANE_LOCK
@@ -600,7 +595,7 @@ fn recovery_blob_plane(db_path: &str) {
     );
 }
 
-/// The drive AsyncTask bodies (`compute()` — the exact code the libuv/OHOS
+/// The drive AsyncTask bodies (`compute()` — the exact code the libuv
 /// worker thread runs) delegate to the same process-global fail-closed floor
 /// the integration tests pin at the offline-core level: deny-by-default,
 /// trusted-root containment for imports, approved-origin equality for chunk

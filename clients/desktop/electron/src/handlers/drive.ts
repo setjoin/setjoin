@@ -31,9 +31,8 @@
 //! `configureAllowedOrigins` pattern) widens it with the values it already
 //! owns (mirror base dir + configured server origin + the mirror token).
 //! offline-core (drive.rs) independently enforces a transport/path floor PLUS
-//! the same trusted mirror-index/origin policy so every native consumer
-//! (desktop-native AND ohos-native via include!) inherits a second boundary
-//! even if a shell layer is ever bypassed.
+//! the same trusted mirror-index/origin policy so `desktop-native` inherits a
+//! second boundary even if a shell layer is ever bypassed.
 //!
 //! Four of the nine native members are `AsyncTask`s on the Rust side and
 //! resolve as real Promises (`driveImportFile`/`driveFetchChunk`/

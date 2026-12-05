@@ -29,7 +29,7 @@ configuration error is an evidence failure, not a clean result.
 - Quality catalog guard: `bash scripts/guards/check-quality-tool-catalog.sh --self-test`
 - E2E: `bash scripts/dev/e2e.sh [imap|smtp|ldap]`
 - First-boot E2E: `bash scripts/verify-all.sh onboarding` (disposable uninitialized DB)
-- Complete verification matrix: `bash scripts/verify-all.sh list`; `all` runs deterministic local lanes and `extended` adds an explicitly bounded live browser origin plus iOS/Android runtime probes.
+- Complete verification matrix: `bash scripts/verify-all.sh list`; `all` runs deterministic local lanes and `extended` adds an explicitly bounded live browser origin.
 - Browser lanes route through `scripts/ci/playwright-supported.sh`: supported hosts run locally, unsupported Linux fails closed unless an explicit loopback endpoint reaches a separate supported browser host; the exact-version container is diagnostic because it still shares the host kernel.
 - Fresh test DB: `bash scripts/load-test-schema.sh`
 - Server archive staging (no publishing): `scripts/deploy/package-server-release.sh` (stages Rust `setjoin-server`, `setjoin-auth`, `mailctl`, `asrbotd`, `setjoin-updater` and webmail); contract test `python3 scripts/deploy/test-package-server-release.py`

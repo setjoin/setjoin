@@ -5,10 +5,6 @@ members = [
     "rust/guard-core",
     "rust/offline-core",
     "rust/desktop-native",
-    "rust/ohos-native",
     "rust/native-shared",
     "rust/setjoin-agent",
-]
-exclude = [
-    "desktop/src-tauri",
 ]

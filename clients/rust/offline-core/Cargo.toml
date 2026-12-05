@@ -5,7 +5,7 @@ edition = "2021"
 publish = false
 
 [lib]
-crate-type = ["cdylib", "staticlib", "rlib"]
+crate-type = ["rlib"]
 name = "offline_core"
 
 # ponytail: sm4-page-cipher gates SQLCipher SQLCIPHER_CRYPTO_CUSTOM wiring only;
@@ -22,7 +22,6 @@ serde_json = "1"
 serde      = { version = "1", features = ["derive"] }
 hex        = "0.4"
 base64     = "0.23"
-uniffi     = "0.32"
 guard-core = { path = "../guard-core" }
 thiserror  = "2"
 zeroize    = "1"
@@ -33,8 +32,7 @@ sm4    = "0.6"
 ghash  = "0.6"
 subtle = "2"
 # Drive byte plane (ARCH-017 / spec §3.6 — locked choices; no tokio, one-chunk
-# peak memory). rustls-platform-verifier pinned to 0.7 (NOT the plan's original
-# 0.3) to match clients/desktop/src-tauri/Cargo.lock:3872; its
+# peak memory). rustls-platform-verifier pinned to 0.7; its
 # with_platform_verifier() is fallible (returns Result) from 0.5 onward.
 # ureq's own rustls dep pulls in the "ring" crypto-provider feature; our rustls
 # dep intentionally installs no provider of its own (default-features off, no
@@ -52,9 +50,6 @@ tiny_http                = "0.12"
 sha2                     = "0.11"
 rand                     = "0.10"
 uuid                     = { version = "1", features = ["v4"] }
-
-[build-dependencies]
-uniffi = { version = "0.32", features = ["build"] }
 
 [dev-dependencies]
 tempfile = "3"

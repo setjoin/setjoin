@@ -1,4 +1,4 @@
-#[derive(Debug, Clone, uniffi::Record, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct TotpAccount {
     pub id: String,
     pub label: String, // "GitHub:alice@example.com"
@@ -6,7 +6,7 @@ pub struct TotpAccount {
     pub icon: String, // domain for favicon, empty if unknown
 }
 
-#[derive(Debug, Clone, uniffi::Record)]
+#[derive(Debug, Clone)]
 pub struct TotpCode {
     pub code: String,     // 6 or 8 digits
     pub valid_until: i64, // Unix timestamp when this code expires
@@ -17,7 +17,7 @@ pub struct TotpCode {
 /// Keeping the closed protocol envelope in one record prevents the exported
 /// API from growing a positional parameter list whose order can drift across
 /// generated language bindings.
-#[derive(Debug, Clone, uniffi::Record)]
+#[derive(Debug, Clone)]
 pub struct PushApprovalAssertion {
     pub nonce: String,
     pub code: String,

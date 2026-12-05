@@ -53,7 +53,6 @@ database_continuity() {
 native_continuity() {
   (cd "$ROOT/clients" && cargo test -p offline-core --test blob_test)
   (cd "$ROOT/clients" && cargo check -p desktop-native)
-  (cd "$ROOT/clients/desktop/src-tauri" && cargo test --lib)
   (cd "$ROOT/clients/desktop/electron" && npx vitest run \
     src/handlers/recoveryBlob.test.ts src/bridge.test.ts src/main.test.ts)
 }

@@ -1,5 +1,5 @@
-//! Secure store handlers (vault-backed encrypted key/value). Ported 1:1 from
-//! Tauri `bridge.rs`: secure_store_get / secure_store_set / secure_store_remove.
+//! Secure store handlers (vault-backed encrypted key/value):
+//! secure_store_get / secure_store_set / secure_store_remove.
 //! `get` returns null when locked/absent; set/remove require an unlocked vault
 //! (the native module raises when locked).
 //!
@@ -11,8 +11,8 @@
 //! main-process `mam.ts`). Reserved namespaces are therefore NATIVE-HOST
 //! only: renderer calls naming one are denied before the native invoke. The
 //! native module itself cannot enforce this (the same exports legitimately
-//! carry `mam:*` for `mam.ts`), so this handler — plus the ArkTS twin in
-//! `BridgeProxy.ets` — IS the renderer boundary. Re-enrollment does NOT rotate
+//! carry `mam:*` for `mam.ts`), so this handler IS the renderer boundary.
+//! Re-enrollment does NOT rotate
 //! the stored secret (authserver `identity.go` ON CONFLICT preserves it), so a
 //! renderer read of `mam:hmac_secret` would impersonate the device's proof
 //! indefinitely — hence the hard denial.
@@ -21,9 +21,7 @@
 //! local-capture composition (`src/meet/localCapture.ts`) keeps consent
 //! records and the capture device id there, and a renderer able to write
 //! `meet-capture:consent` could grant itself recording consent past the
-//! non-dismissible consent machine. The Meet substrate has no ArkTS carrier
-//! yet, so `BridgeProxy.ets` denies `mam:*` and `meet-capture:*` until one lands
-//! (named in the clients DOX row).
+//! non-dismissible consent machine.
 
 import type { NativeBinding } from '../native';
 import type { HandlerMap } from './db';

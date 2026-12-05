@@ -28,7 +28,6 @@ EXCLUDE_PATHS=(
   ".superpowers"
   "docs/superpowers"
   "docs/archive/agent-context"
-  "clients/harmonyos/local.properties"
 )
 
 # Forbidden patterns, case-insensitive, searched in every text file of the
@@ -48,7 +47,6 @@ FORBIDDEN_RULES=(
   "fixed@@mac-ci-m@@"
   "fixed@@imap-mac-ci@@"
   "fixed@@Mac M5@@"
-  "fixed@@NEXT/command-line-tools@@"
   "fixed@@/root/go-mod-cache@@"
   "fixed@@/root/.local/bin@@"
   "fixed@@.claude/jobs/@@"

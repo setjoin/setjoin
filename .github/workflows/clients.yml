@@ -1,7 +1,7 @@
 # clients.yml — Path-filtered host-runnable clients CI lane.
 # Restores automated PR/main CI for clients/ Rust crates, Electron shell, and
 # cross-tree native/MAM/supply-chain conformance guards after xinchuang-ci.yml
-# retirement (#142). HarmonyOS/iOS/Android SDK builds remain in scripts/verify-all.sh.
+# retirement (#142).
 name: Clients
 
 on:
@@ -69,16 +69,16 @@ jobs:
           node --version
           npm --version
       - name: Run host-runnable clients Rust tests
-        # ohos-native and native-shared embed N-API #[ctor] registration symbols
-        # that require a Node/ArkTS host symbol table on Linux ELF; desktop-native
-        # exercises the real N-API addon inside Node.js below.
-        working-directory: clients
-        run: cargo test --locked --workspace --all-targets --exclude ohos-native --exclude native-shared
-      - name: Run clients Rust clippy
+        # native-shared embeds N-API #[ctor] registration symbols that require a
+        # Node host symbol table on Linux ELF; desktop-native exercises the real
+        # N-API addon inside Node.js below.
         working-directory: clients
         run: |
-          cargo clippy --locked --workspace --all-targets --exclude ohos-native -- -D warnings
-          cargo clippy --locked -p ohos-native --lib -- -D warnings
+          cargo test --locked --workspace --all-targets --exclude native-shared
+          cargo test --locked -p native-shared --lib
+      - name: Run clients Rust clippy
+        working-directory: clients
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Build and verify desktop-native Node addon
         working-directory: clients/rust/desktop-native
         run: |

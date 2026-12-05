@@ -1,5 +1,5 @@
-//! OS-capability handlers: notify, pick_file, open_external. Ported from Tauri
-//! `bridge.rs`, including the `external_url_allowed` scheme allowlist (verbatim).
+//! OS-capability handlers: notify, pick_file, open_external, including the
+//! `external_url_allowed` scheme allowlist.
 //!
 //! The platform effects (show a notification, open a file dialog, hand a URL to
 //! the OS opener) are INJECTED so this module is electron-free and unit testable.
@@ -13,7 +13,7 @@ import type { HandlerMap } from './db';
  * Schemes the desktop shell will hand to the OS opener. Restricting to these
  * stops a caller (e.g. app code following an email-derived link) from making the
  * OS open a local `file://` path or launch a handler for an arbitrary scheme
- * (`smb:`, `ms-excel:`, `javascript:`, …). Ported from `bridge.rs`.
+ * (`smb:`, `ms-excel:`, `javascript:`, …).
  */
 const ALLOWED_EXTERNAL_SCHEMES = ['https', 'http', 'mailto'];
 

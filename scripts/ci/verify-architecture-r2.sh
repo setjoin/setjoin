@@ -223,7 +223,6 @@ registry_self_test() { echo "Go toggle-registry self-test retired with Go (#142)
 native_verdict() {
   bash "$ROOT/scripts/guards/check-native-contract-conformance.sh"
   (cd "$ROOT/clients/desktop/electron" && npx vitest run src/native-contract-conformance.test.ts src/bridge.test.ts src/ipc.test.ts)
-  (cd "$ROOT" && cargo test --manifest-path clients/desktop/src-tauri/Cargo.toml bridge)
 }
 native_self_test() { bash "$ROOT/scripts/guards/check-native-contract-conformance.sh" --self-test; }
 

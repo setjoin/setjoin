@@ -1,7 +1,3 @@
-// ponytail: uniffi scaffolding included so OfflineError derives uniffi::Error
-// correctly and the mobile/HarmonyOS bindings (Task 6) have a stable base.
-uniffi::setup_scaffolding!();
-
 pub mod blob;
 pub mod cipher;
 pub mod drive;
@@ -28,7 +24,6 @@ use zeroize::Zeroizing;
 /// authorized one-shot batch path (med-offcore-sqlguard-001). Ordinary
 /// `exec()` runs single allowlisted statements only. `wipe()` closes +
 /// deletes only the named appKey's file; other stores are unaffected.
-#[derive(uniffi::Object)]
 pub struct OfflineCore {
     guard: Arc<GuardCore>,
     // appKey -> (open connection, db_path). pub(crate): drive.rs (ARCH-017)
@@ -39,10 +34,8 @@ pub struct OfflineCore {
     pub(crate) serves: Mutex<HashMap<String, drive::ServeHandle>>,
 }
 
-#[uniffi::export]
 impl OfflineCore {
     /// Create the engine with a pre-opened GuardCore for key provisioning.
-    #[uniffi::constructor]
     pub fn new(guard: Arc<GuardCore>) -> Arc<Self> {
         Arc::new(Self {
             guard,
@@ -276,8 +269,7 @@ fn wipe_db_files(path: &str) -> Result<(), OfflineError> {
     }
 }
 
-// ── Test-only helper (deliberately OUTSIDE the #[uniffi::export] block, so it
-//    can never become a bridge method; production code never calls it) ────────
+// ── Test-only helper (not exposed via bridge; production code never calls it) ──
 impl OfflineCore {
     /// TEST-ONLY (doc-hidden): drop the one-shot schema-init marker for the
     /// named appKey's live connection. Mirrors

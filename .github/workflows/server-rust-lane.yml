@@ -350,7 +350,7 @@ jobs:
             sudo apt-get install -y -qq postgresql-client libtap-parser-sourcehandler-pgtap-perl libdbd-pg-perl ripgrep
           }
       - name: Install webmail dependencies (guards shell into webmail tooling)
-        # check-app-catalog / check-harmony-bridge / check-native-contract-conformance / route-inventory self-tests
+        # check-app-catalog / check-native-contract-conformance / route-inventory self-tests
         # invoke node_modules tooling under webmail (ERR_MODULE_NOT_FOUND without it).
         working-directory: webmail
         run: npm ci
