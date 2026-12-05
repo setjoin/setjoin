@@ -376,12 +376,13 @@ async fn sync_body(r: &mut Request<Body>) -> Option<sync::SyncPut> {
         return None;
     }
     let mut out = sync::SyncPut {
-        opt_in: false,
-        window_days: 0,
+        opt_in: None,
+        window_days: None,
         background: false,
         network: String::new(),
         prefetch: String::new(),
     };
+    let mut background_supplied = false;
     match value {
         serde_json::Value::Null => {}
         serde_json::Value::Object(map) => {
@@ -401,9 +402,12 @@ async fn sync_body(r: &mut Request<Body>) -> Option<sync::SyncPut> {
                     continue;
                 }
                 match crate::guests_input::fold(&key).as_str() {
-                    "optin" => out.opt_in = value.as_bool()?,
-                    "windowdays" => out.window_days = value.as_i64()?,
-                    "backgroundsyncenabled" => out.background = value.as_bool()?,
+                    "optin" => out.opt_in = Some(value.as_bool()?),
+                    "windowdays" => out.window_days = Some(value.as_i64()?),
+                    "backgroundsyncenabled" => {
+                        out.background = value.as_bool()?;
+                        background_supplied = true;
+                    }
                     "automaticnetwork" => out.network = value.as_str()?.to_owned(),
                     "attachmentprefetch" => out.prefetch = value.as_str()?.to_owned(),
                     _ => return None,
@@ -412,7 +416,7 @@ async fn sync_body(r: &mut Request<Body>) -> Option<sync::SyncPut> {
         }
         _ => return None,
     }
-    sync::valid(&out).then_some(out)
+    (sync::valid(&out) && (out.opt_in.is_some() || background_supplied)).then_some(out)
 }
 
 /// Go's `WriteJSON(map[string]string{"status": ...})`.
@@ -808,12 +812,6 @@ impl<K: KeySource + 'static> Intercept for UserSettingsRoute<K> {
                         );
                         response
                     };
-                    let Ok(flags) = sync::toggles(&factory).await else {
-                        return absent();
-                    };
-                    if !flags[0] || !flags[1] {
-                        return absent();
-                    }
                     let Some(mb_id) = sync::primary_mailbox(&factory, &user)
                         .await
                         .and_then(|n| setjoin_contracts::ids::MailboxId::new(n).ok())
@@ -834,15 +832,13 @@ impl<K: KeySource + 'static> Intercept for UserSettingsRoute<K> {
                     let Some(device) = sync::device(&factory, &user, auth.device_id()).await else {
                         return absent();
                     };
-                    let current =
-                        sync::capabilities(&factory, &read_cap, device, [flags[2], flags[3]]).await;
-                    if matches!(sync::mode(&current), "off" | "") {
+                    let Ok(unlock) = sync::unlock_methods(&factory).await else {
                         return absent();
-                    }
+                    };
                     let Some(request) = sync_body(&mut r).await else {
                         return bare(400, "invalid sync preferences", &c, &id);
                     };
-                    if request.window_days > i64::from(i32::MAX) {
+                    if request.window_days.is_some_and(|days| days > i64::from(i32::MAX)) {
                         return bare(500, "sync preferences update failed", &c, &id);
                     }
                     match sync::put(&factory, &mutate_cap, device, &request, operation).await {
@@ -851,7 +847,7 @@ impl<K: KeySource + 'static> Intercept for UserSettingsRoute<K> {
                                 &factory,
                                 &read_cap,
                                 device,
-                                [flags[2], flags[3]],
+                                unlock,
                             )
                             .await;
                             let wrapped = serde_json::json!({ "effectiveCapabilities": refreshed });

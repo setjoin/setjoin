@@ -83,10 +83,7 @@ outside the tree (`tmp/gofree/settings1/catalog.py`, one `SLICES` entry per slic
   `PUT /user/offline/sync-preferences` calls `offline_device_set_preferences` directly under
   `setjoin_app` (both mailbox and user GUCs are set by `run_mailbox_write_contract_pipelined`),
   returning 200 `effectiveCapabilities` and emitting `capsChanged` on `tag:<mailbox>`.
-- `sync-preferences` needs the token's signed `device.id` (`Authorized::device_id()`), both offline
-  toggles (DB rows only; Go's env overrides are not read) and a registered device
-  (`sha256(fingerprint)` on the user's oldest matching device). Closed gates answer Go's
-  `404 page not found` (text/plain, nosniff). Body: 4 KiB, one object, unknown keys rejected.
+- The sync-preference writer uses the signed device ID and verifies registration under the authenticated user. It stores preferences independently of the retired rollout mode. The effective policy returned to the client intersects administrator ceilings with the device preferences and approval. Unregistered devices receive 404.
 - No new family mutants: `no-tenant-filter` and `double-bump` stay settings-a's. Oracle labels
   live in `tests/settings_oracle/b.rs`; the `repeat` case of sync-put starts from Go's 409.
 

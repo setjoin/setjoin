@@ -1,6 +1,6 @@
--- pgTAP: V209 connectivity-aware sync authority, compatibility, and isolation.
+-- pgTAP: offline sync policy, device preferences and mailbox isolation.
 BEGIN;
-SELECT plan(25);
+SELECT plan(30);
 
 SELECT has_column('public','offline_policies','background_sync_allowed',
   'V209 adds policy background authority');
@@ -29,7 +29,7 @@ CREATE TEMP TABLE _policy AS
 SELECT offline_policy_set_v2(
   (SELECT admin_uid FROM _ids),NULL,'cas-user','user',(SELECT owner_uid FROM _ids),
   true,21,true,'admin_default',209,
-  true,'unmetered','never',true,'execute') AS id;
+  true,'unmetered','never') AS id;
 SELECT ok((SELECT id FROM _policy)>0,'canonical policy reducer creates a row');
 
 SELECT lives_ok($$SELECT offline_device_set_preferences(
@@ -45,7 +45,7 @@ SELECT is((SELECT count(*)::int FROM jsonb_object_keys(offline_effective_policy(
   'offline_effective_policy projects the 6-key shape unconditionally');
 SELECT is(offline_effective_policy(
   (SELECT owner_mb FROM _accounts),(SELECT owner_device FROM _devices))
-  #>> '{syncQoS,mode}','execute','winning rollout mode is projected');
+  #>> '{syncQoS,backgroundAllowed}','true','admin policy and device opt-in admit background sync');
 SELECT is(offline_effective_policy(
   (SELECT owner_mb FROM _accounts),(SELECT owner_device FROM _devices))
   #>> '{syncQoS,requested,automaticNetwork}','any','requested value stays visible');
@@ -75,6 +75,17 @@ SELECT is(offline_effective_policy(
   #>> '{syncQoS,sources,automaticNetwork,policyId}',
   (SELECT id::text FROM _policy),'source ID crosses JSON as a decimal string');
 
+SELECT offline_device_set_preferences(
+  (SELECT owner_mb FROM _accounts),(SELECT owner_device FROM _devices),
+  NULL,NULL,true,'any','unmetered');
+SELECT is((SELECT jsonb_build_array(offline_opt_in, offline_window_days) FROM user_devices
+  WHERE id=(SELECT owner_device FROM _devices)), '[true,14]'::jsonb,
+  'editing background and transfer preferences preserves opt-in and window');
+SELECT is(offline_effective_policy(
+  (SELECT owner_mb FROM _accounts),(SELECT owner_device FROM _devices))
+  #>> '{syncQoS,requested,backgroundSyncEnabled}','true',
+  'the authenticated device can read its stored background preference');
+
 SELECT offline_policy_set(
   (SELECT admin_uid FROM _ids),(SELECT id FROM _policy),'cas-user-renamed','user',
   (SELECT owner_uid FROM _ids),true,21,true,'admin_default',209);
@@ -102,7 +113,7 @@ SELECT is((SELECT offline_window_days FROM user_devices WHERE id=(SELECT owner_d
 
 SELECT throws_ok($$SELECT offline_policy_set_v2(
   (SELECT admin_uid FROM _ids),NULL,'bad','global',NULL,true,1,true,'never',0,
-  true,'wifi','never',true,'off')$$,
+  true,'wifi','never')$$,
   'BZ099',NULL,'invalid connectivity enum fails closed');
 SELECT throws_ok($$SELECT offline_device_set_preferences(
   (SELECT other_mb FROM _accounts),(SELECT owner_device FROM _devices),
@@ -121,8 +132,16 @@ SELECT is(feature_registry_classify('feature.connectivity_aware_sync'), 'unknown
   'feature.connectivity_aware_sync is retired in V311');
 SELECT is(offline_sync_policy_preview(
   (SELECT admin_uid FROM _ids),(SELECT owner_uid FROM _ids),
-  (SELECT owner_device FROM _devices)) #>> '{projection,syncQoS,mode}',
-  'execute','preview and JMAP projection share the winning mode');
+  (SELECT owner_device FROM _devices)) #>> '{projection,syncQoS,backgroundAllowed}',
+  'false','preview respects the device background preference');
 
+SELECT hasnt_column('public', 'offline_policies', 'connectivity_sync_mode',
+  'offline policies no longer store rollout modes');
+SELECT hasnt_column('public', 'offline_policies', 'opportunistic_requires_charging',
+  'offline policies no longer configure charging-based scheduling');
+SELECT is((SELECT jsonb_agg(k ORDER BY k) FROM jsonb_object_keys(offline_effective_policy(
+  (SELECT owner_mb FROM _accounts),(SELECT owner_device FROM _devices))->'syncQoS') AS k),
+  '["backgroundAllowed","effective","requested","schemaVersion","sources"]'::jsonb,
+  'capabilities publish the supported offline policy contract');
 SELECT * FROM finish();
 ROLLBACK;

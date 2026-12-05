@@ -225,15 +225,10 @@ pub async fn seed(
             }
         }
         if label != "no-policy" {
-            let mode = if label == "mode-off" {
-                "off"
-            } else {
-                "execute"
-            };
             let policy_id: i64 = owner
                 .query_one(
-                    "INSERT INTO offline_policies(name,scope_type,scope_id,enabled,max_offline_days,require_approval,priority,background_sync_allowed,automatic_network_max,attachment_prefetch_max,connectivity_sync_mode) VALUES('settings2-user','user',$1,TRUE,14,FALSE,5,TRUE,'any','always',$2) RETURNING id",
-                    &[&a.user, &mode],
+                    "INSERT INTO offline_policies(name,scope_type,scope_id,enabled,max_offline_days,require_approval,priority,background_sync_allowed,automatic_network_max,attachment_prefetch_max) VALUES('settings2-user','user',$1,TRUE,14,FALSE,5,TRUE,'any','always') RETURNING id",
+                    &[&a.user],
                 )
                 .await?
                 .get(0);

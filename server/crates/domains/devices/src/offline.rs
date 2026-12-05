@@ -116,26 +116,18 @@ pub fn policy_input(body: &[u8]) -> Result<serde_json::Value, String> {
         ("background_sync_allowed", Bool),
         ("automatic_network_max", Str),
         ("attachment_prefetch_max", Str),
-        ("opportunistic_requires_charging", Bool),
-        ("connectivity_sync_mode", Str),
     ];
     let mut out = decode(
         body,
         &schema,
         true,
         true,
-        &[
-            "scope_id",
-            "background_sync_allowed",
-            "opportunistic_requires_charging",
-        ],
+        &["scope_id", "background_sync_allowed"],
     )?;
     let connectivity = [
         "background_sync_allowed",
         "automatic_network_max",
         "attachment_prefetch_max",
-        "opportunistic_requires_charging",
-        "connectivity_sync_mode",
     ];
     let present = |key: &&str| {
         out.get(*key)
@@ -153,7 +145,6 @@ pub fn policy_input(body: &[u8]) -> Result<serde_json::Value, String> {
         ("wipe_on_logout", "admin_default"),
         ("automatic_network_max", "unmetered"),
         ("attachment_prefetch_max", "never"),
-        ("connectivity_sync_mode", "off"),
     ] {
         if out
             .get(k)
@@ -167,7 +158,6 @@ pub fn policy_input(body: &[u8]) -> Result<serde_json::Value, String> {
         ("enabled", false),
         ("require_approval", false),
         ("background_sync_allowed", true),
-        ("opportunistic_requires_charging", true),
     ] {
         out.entry(k).or_insert(v.into());
     }

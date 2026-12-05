@@ -2254,7 +2254,7 @@ components:
                 syncQoS:
                     allOf:
                         - $ref: '#/components/schemas/OfflineSyncQoS'
-                    description: Present only when both offline mail and connectivity-aware sync are enabled.
+                    description: Effective admin policy intersected with the registered device preferences.
                 wipeOnLogout:
                     enum:
                         - always
@@ -2283,6 +2283,9 @@ components:
             type: object
         OfflineSyncPreferencesRequest:
             additionalProperties: false
+            dependentRequired:
+                optIn: [windowDays]
+                windowDays: [optIn]
             properties:
                 attachmentPrefetch:
                     enum:
@@ -2304,8 +2307,6 @@ components:
                     minimum: 0
                     type: integer
             required:
-                - optIn
-                - windowDays
                 - backgroundSyncEnabled
                 - automaticNetwork
                 - attachmentPrefetch
@@ -2345,22 +2346,15 @@ components:
                                 - unmetered
                                 - any
                             type: string
-                        opportunisticRequiresCharging:
-                            type: boolean
                     required:
                         - automaticNetwork
                         - attachmentPrefetch
-                        - opportunisticRequiresCharging
                     type: object
-                mode:
-                    enum:
-                        - "off"
-                        - observe
-                        - execute
-                    type: string
                 requested:
                     additionalProperties: false
                     properties:
+                        backgroundSyncEnabled:
+                            type: boolean
                         attachmentPrefetch:
                             enum:
                                 - never
@@ -2376,6 +2370,7 @@ components:
                     required:
                         - automaticNetwork
                         - attachmentPrefetch
+                        - backgroundSyncEnabled
                     type: object
                 schemaVersion:
                     const: 1
@@ -2390,7 +2385,6 @@ components:
                     type: object
             required:
                 - schemaVersion
-                - mode
                 - backgroundAllowed
                 - requested
                 - effective

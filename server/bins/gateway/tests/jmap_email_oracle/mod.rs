@@ -1955,11 +1955,10 @@ fn normalize_wave27_observation(case: &str, expected: &mut Value, actual: &mut V
                         "backgroundAllowed": false,
                         "effective": {
                             "attachmentPrefetch": "never",
-                            "automaticNetwork": "never",
-                            "opportunisticRequiresCharging": true
+                            "automaticNetwork": "never"
                         },
-                        "mode": "off",
                         "requested": {
+                            "backgroundSyncEnabled": false,
                             "attachmentPrefetch": "never",
                             "automaticNetwork": "unmetered"
                         },

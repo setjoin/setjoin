@@ -54,8 +54,8 @@ async fn run_case(case: &str, mutant: bool) -> Result<(), common::BoxError> {
         )
         .await?;
     let result=async {
- let policy:i64=owner.query_one("INSERT INTO offline_policies(name,scope_type,scope_id,enabled,require_approval,connectivity_sync_mode,automatic_network_max) VALUES('blobs1-oracle','user',$1,true,false,'execute','unmetered') RETURNING id",&[&caller.user]).await?.get(0);
- let device:i64=owner.query_one("INSERT INTO user_devices(user_id,device_name,platform,fingerprint_hash,offline_opt_in,offline_approval) VALUES($1,'blobs1-device','desktop',sha256('blobs1-fingerprint'::bytea),true,'approved') RETURNING id",&[&caller.user]).await?.get(0);
+ let policy:i64=owner.query_one("INSERT INTO offline_policies(name,scope_type,scope_id,enabled,require_approval,automatic_network_max,attachment_prefetch_max) VALUES('blobs1-oracle','user',$1,true,false,'unmetered','unmetered') RETURNING id",&[&caller.user]).await?.get(0);
+ let device:i64=owner.query_one("INSERT INTO user_devices(user_id,device_name,platform,fingerprint_hash,offline_opt_in,offline_approval,attachment_prefetch_pref) VALUES($1,'blobs1-device','desktop',sha256('blobs1-fingerprint'::bytea),true,'approved','unmetered') RETURNING id",&[&caller.user]).await?.get(0);
  owner.execute("INSERT INTO blobs(sha256,minio_ref,size_bytes,content_type) VALUES($1,$1,17,'text/plain')",&[&hash]).await?;
  owner.execute("INSERT INTO message_attachments(message_id,received_at,blob_sha256,filename,content_type,disposition,size_bytes) SELECT id,received_at,$1,'x.txt','text/plain','attachment',17 FROM messages WHERE id=$2 AND mailbox_id=$3",&[&hash,&account.two_labels,&account.mailbox]).await?;
  if gated {

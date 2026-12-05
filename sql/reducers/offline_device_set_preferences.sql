@@ -12,11 +12,13 @@ CREATE OR REPLACE FUNCTION offline_device_set_preferences(
 DECLARE
     v_user_id BIGINT;
     v_cap INT;
+    v_opt_in BOOLEAN;
+    v_window_days INT;
 BEGIN
     IF p_automatic_network_pref IS NULL OR p_automatic_network_pref NOT IN ('never','unmetered','any')
        OR p_attachment_prefetch_pref IS NULL OR p_attachment_prefetch_pref NOT IN ('never','unmetered','always')
-       OR p_opt_in IS NULL OR p_background_sync_enabled IS NULL
-       OR p_window_days IS NULL OR p_window_days<0 THEN
+       OR (p_opt_in IS NULL) <> (p_window_days IS NULL) OR p_background_sync_enabled IS NULL
+       OR p_window_days<0 THEN
         RAISE EXCEPTION 'invalid offline device preferences'
           USING ERRCODE='BZ099', HINT='{"type":"bad_device_preferences"}';
     END IF;
@@ -43,12 +45,14 @@ BEGIN
     v_cap := COALESCE(v_cap,0);
 
     UPDATE user_devices SET
-      offline_opt_in=p_opt_in,
-      offline_window_days=LEAST(p_window_days,v_cap),
+      offline_opt_in=COALESCE(p_opt_in,offline_opt_in),
+      offline_window_days=CASE WHEN p_window_days IS NULL THEN offline_window_days
+                               ELSE LEAST(p_window_days,v_cap) END,
       background_sync_enabled=p_background_sync_enabled,
       automatic_network_pref=p_automatic_network_pref,
       attachment_prefetch_pref=p_attachment_prefetch_pref
-    WHERE id=p_device_id AND user_id=v_user_id;
+    WHERE id=p_device_id AND user_id=v_user_id
+    RETURNING offline_opt_in,offline_window_days INTO v_opt_in,v_window_days;
     IF NOT FOUND THEN
         RAISE EXCEPTION 'device % not found for user', p_device_id
           USING ERRCODE='BZ100',
@@ -61,8 +65,8 @@ BEGIN
     PERFORM audit_write(
         v_user_id, 'offline_device_set_preferences', 'device', p_device_id,
         NULL,
-        jsonb_build_object('offline_opt_in', p_opt_in,
-                           'offline_window_days', LEAST(p_window_days, v_cap),
+        jsonb_build_object('offline_opt_in', v_opt_in,
+                           'offline_window_days', v_window_days,
                            'background_sync_enabled', p_background_sync_enabled,
                            'automatic_network_pref', p_automatic_network_pref,
                            'attachment_prefetch_pref', p_attachment_prefetch_pref),
