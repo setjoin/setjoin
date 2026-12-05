@@ -23,7 +23,6 @@ scripts/*/*.test.sh
 scripts/*/*.test.mjs
 scripts/dev/test-scim.sh
 scripts/dev/test-secfix3-mutants.py
-scripts/dev/e6-gateway-fixture.sh
 scripts/deploy/ga-fresh-install-smoke.sh
 scripts/deploy/unified-deployment-d2.sh
 deploy/scripts/test-livekit-render.sh
@@ -33,7 +32,6 @@ deploy/scripts/lib-livekit.sh
 mailserver/internal/acme/dns01.go
 mailserver/internal/user/migration.go
 # Vendored upstream references and RFC text
-clients/harmonyos/refs/openharmony-docs/*
 clients/rust/refs/ios-security-framework/*
 docs/ref/rfc/*
 docs/ref/rfcs/*

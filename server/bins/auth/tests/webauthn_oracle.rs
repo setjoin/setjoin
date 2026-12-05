@@ -450,7 +450,7 @@ async fn run_security(route: &str, kind: &str, mutant: bool, bug: bool) -> Resul
         let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs();
         let uid=if kind=="cross-tenant" {b.user}else{a.user};
         let claims=json!({"uid":uid,"email":"actor@idmfa2.test","typ":"access","iss":"mailserver","aud":["mailserver-gateway"],"iat":now,"exp":now+3600,"jti":"idmfa2-actor"});
-        let token=setjoin_authz::legacy_jwt::sign_hs256(keys["secret"].as_str().unwrap().as_bytes(),&claims.to_string());
+        let token=common::sign_es256_fixture(&claims.to_string());
         let authorization=format!("Bearer {token}");
         let authorization=if matches!(kind,"unauthenticated"|"oversized-unauthenticated") || kind=="invalid-input" && route=="list" {"Bearer malformed"}else{&authorization};
         let actor_email:String=c.query_one("SELECT email FROM users WHERE id=$1",&[&a.user]).await?.get(0);
@@ -896,11 +896,7 @@ async fn issued(
     use sha2::{Digest, Sha256};
     let v: Value = serde_json::from_str(raw)?;
     assert_eq!(v["expires_in"], 3600);
-    let legacy = setjoin_authz::legacy_jwt::LegacyKeys::new(
-        fixture["secret"].as_str().unwrap().as_bytes(),
-        &["authserver-hmac-1"],
-        None,
-    )?;
+    let _ = fixture;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_secs_f64();
@@ -916,7 +912,7 @@ async fn issued(
     ] {
         let token = v[field].as_str().ok_or("missing token")?;
         let proof =
-            setjoin_identity::session::Session::verify(token, Some(keys), &legacy, "mailserver")
+            setjoin_identity::session::Session::verify(token, Some(keys), None, "mailserver")
                 .ok_or("invalid issued signature/claims")?;
         assert_eq!(proof.user(), a.user);
         assert_eq!(proof.text("email"), email);
@@ -1303,13 +1299,9 @@ fn issued_pending(
     );
     assert!(headers.get("set-cookie").is_none());
     let token = reply["mfa_token"].as_str().ok_or("pending token")?;
-    let legacy = setjoin_authz::legacy_jwt::LegacyKeys::new(
-        fixture["secret"].as_str().unwrap().as_bytes(),
-        &["authserver-hmac-1"],
-        None,
-    )?;
+    let _ = fixture;
     let proof =
-        setjoin_identity::session::Session::verify(token, Some(keys), &legacy, "mailserver")
+        setjoin_identity::session::Session::verify(token, Some(keys), None, "mailserver")
             .ok_or("invalid pending signature")?;
     assert_eq!(proof.user(), a.user);
     assert_eq!(proof.text("typ"), "mfa_pending");

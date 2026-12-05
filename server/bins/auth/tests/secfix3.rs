@@ -9,7 +9,6 @@ use hyper::Request;
 use p256::ecdsa::{signature::Signer, Signature, SigningKey};
 use serde_json::{json, Value};
 use setjoin_auth::{body, AuthServer, Config};
-use setjoin_authz::legacy_jwt::sign_hs256;
 use setjoin_conformance::{fixture, harness::Db};
 use sha2::{Digest, Sha256};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -48,7 +47,7 @@ fn now() -> i64 {
         .unwrap()
         .as_secs() as i64
 }
-fn token(secret: &str, mut claims: Value) -> String {
+fn token(_secret: &str, mut claims: Value) -> String {
     let n = now();
     claims["typ"] = json!("access");
     claims["iss"] = json!("mailserver");
@@ -56,7 +55,7 @@ fn token(secret: &str, mut claims: Value) -> String {
     claims["iat"] = json!(n - 5);
     claims["nbf"] = json!(n - 5);
     claims["exp"] = json!(n + 600);
-    sign_hs256(secret.as_bytes(), &claims.to_string())
+    common::sign_es256_fixture(&claims.to_string())
 }
 async fn send(server: &AuthServer, req: Request<setjoin_auth::Body>) -> (u16, String) {
     let r = server.handle(req).await;
@@ -487,16 +486,15 @@ async fn drive_native_token_keeps_act_provenance() {
         return;
     };
     let a = fixture::account(&e.c, "secfix3-drive").await.unwrap();
-    let keys =
-        setjoin_authz::jwks::Jwks::with_fetch(Box::new(|| Box::pin(async { panic!("no JWKS") })))
-            .with_legacy_keys(
-                setjoin_authz::legacy_jwt::LegacyKeys::new(
-                    e.secret.as_bytes(),
-                    &["authserver-hmac-1"],
-                    None,
-                )
-                .unwrap(),
-            );
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../../tests/conformance/identity-login/keys.json"
+    ))
+    .unwrap();
+    let jwks = serde_json::to_vec(&fixture["jwks"]).unwrap();
+    let keys = setjoin_authz::jwks::Jwks::with_fetch(Box::new(move || {
+        let jwks = jwks.clone();
+        Box::pin(async move { Ok(jwks) })
+    }));
     let t = token(
         &e.secret,
         json!({"uid":a.user,"email":"x@y","jti":"secfix3-drive-jti","act":4242}),

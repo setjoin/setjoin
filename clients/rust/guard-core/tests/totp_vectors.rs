@@ -39,7 +39,7 @@ fn rfc6238_sha1_vectors() {
 fn add_and_generate_via_guardcore() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("g.db").to_string_lossy().to_string();
-    let core = guard_core::GuardCore::new(path, "passphrase".to_string()).unwrap();
+    let core = guard_core::GuardCore::new_with_key(path, [0x42u8; 32]).unwrap();
 
     // The base32 secret must be >= 128 bits. Use a 256-bit base32 secret.
     // GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ is the RFC 6238 SHA-256 test secret.

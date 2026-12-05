@@ -1,15 +1,10 @@
-//! Host-runnable boundary-delegation lane for the shared native shim
-//! (D-CLIENTS-RUST-OHOS-NATIVE-002, `SEC-TEST-GATE-DISABLED /
-//! SECURITY-TEST-LANE-DISABLED`).
+//! Host-runnable boundary-delegation lane for the shared native shim.
 //!
 //! This module is compiled ONLY by the `native-shared` test crate (see
-//! `lib.rs`), never by the napi twins — the `#[napi]` fns in the include!'d
+//! `lib.rs`), never by `desktop-native` — the `#[napi]` fns in the include!'d
 //! implementation are plain Rust fns at test time: calling them needs no JS
 //! runtime, only module REGISTRATION does. These tests execute the exact
-//! source `ohos-native` compiles, on the build host, with no OHOS device and
-//! no Electron build. Executing the TRUE `#[napi]`/ArkTS exports still needs a
-//! real OHOS/ArkWeb process (ohos-native's `lib.test = false`; its
-//! `tests/binding_confinement_test.rs` pins the offline-core floor level).
+//! source `desktop-native` compiles, on the build host, with no Electron build.
 //!
 //! Concurrency contract: SESSION is a process-global `OnceLock` with no
 //! re-lock, so every session-touching scenario serializes through LANE_LOCK
@@ -192,28 +187,29 @@ fn locked_session_fails_closed() {
     );
 }
 
-/// `CapabilitySession::unlock` replaces the whole capability generation (its
-/// doc: a failed attempt is fail-closed and cannot leave an older unlocked
-/// core reachable). A wrong passphrase on an EXISTING vault returns `false` —
-/// never an error — and leaves NOTHING unlocked; a first open on a fresh path
-/// creates the vault under that passphrase.
+/// `CapabilitySession::open_keystore` replaces the whole capability generation
+/// (its doc: a failed attempt is fail-closed and cannot leave an older unlocked
+/// core reachable). Opening an existing vault with the wrong keystore key fails
+/// closed and leaves NOTHING unlocked.
 fn unlock_is_fail_closed_replacing(vault_path: &str) {
+    let store = guard_core::securestore::fake::FakeSecureStore::new();
+    let wrong_store = guard_core::securestore::fake::FakeSecureStore::new();
     assert!(
-        vault_unlock(vault_path.to_string(), "lane-passphrase".into()).unwrap(),
-        "first open on a fresh path must create + unlock"
+        vault_open_with_store(vault_path.to_string(), &store).unwrap(),
+        "first open on a fresh path must provision + unlock"
     );
     assert!(vault_is_unlocked().unwrap());
 
     assert!(
-        !vault_unlock(vault_path.to_string(), "wrong-passphrase".into()).unwrap(),
-        "wrong passphrase on an existing vault must return false"
+        vault_open_with_store(vault_path.to_string(), &wrong_store).is_err(),
+        "mismatched keystore key on an existing vault must fail closed"
     );
     assert!(
         !vault_is_unlocked().unwrap(),
-        "a failed unlock must not leave the old core reachable"
+        "a failed open must not leave the old core reachable"
     );
 
-    assert!(vault_unlock(vault_path.to_string(), "lane-passphrase".into()).unwrap());
+    assert!(vault_open_with_store(vault_path.to_string(), &store).unwrap());
     assert!(vault_is_unlocked().unwrap());
 }
 
@@ -599,7 +595,7 @@ fn recovery_blob_plane(db_path: &str) {
     );
 }
 
-/// The drive AsyncTask bodies (`compute()` — the exact code the libuv/OHOS
+/// The drive AsyncTask bodies (`compute()` — the exact code the libuv
 /// worker thread runs) delegate to the same process-global fail-closed floor
 /// the integration tests pin at the offline-core level: deny-by-default,
 /// trusted-root containment for imports, approved-origin equality for chunk

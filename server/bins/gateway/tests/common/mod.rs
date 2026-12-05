@@ -159,6 +159,7 @@ where
     Fut: Future<Output = Response<TestBody>> + Send + 'static,
 {
     let handler: Handler = Arc::new(move |req| Box::pin(handler(req)));
+    setjoin_tls::install_default_provider();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -288,6 +289,19 @@ pub fn recovery_keys() -> setjoin_gateway::jmap::jwks::Jwks {
 
 pub fn recovery_token(user: i64) -> String {
     recovery_token_with(user, serde_json::json!({}))
+}
+
+pub fn sign_test_es256(claims: &serde_json::Value) -> String {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+    use p256::ecdsa::{signature::Signer, SigningKey};
+    let header = URL_SAFE_NO_PAD.encode(r#"{"alg":"ES256","kid":"test-es256-1","typ":"JWT"}"#);
+    let claims = URL_SAFE_NO_PAD.encode(claims.to_string());
+    let key = SigningKey::from_slice(&[0x11; 32]).unwrap();
+    let signature: p256::ecdsa::Signature = key.sign(format!("{header}.{claims}").as_bytes());
+    format!(
+        "{header}.{claims}.{}",
+        URL_SAFE_NO_PAD.encode(signature.to_bytes())
+    )
 }
 
 /// A recovery access token whose claims also carry the members of `extra` (e.g. `device`).

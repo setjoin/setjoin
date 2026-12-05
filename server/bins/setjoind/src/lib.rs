@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use setjoin_auth::{AuthServer, InProcessAuthAuthority};
 use setjoin_authz::auth_authority::{AuthAuthority, RemoteAuthAuthority};
-use setjoin_authz::legacy_jwt::LegacyKeys;
+use setjoin_authz::profile_jwt::ProfileKeys;
 use setjoin_boot::Subsystems;
 use setjoin_gateway::activation::{Activated, SdNotify};
 use setjoin_gateway::configuration::{Runtime as ConfigRuntime, Settings};
@@ -133,6 +133,7 @@ pub fn default_subsystems_for_argv0(argv0: &str) -> Subsystems {
 
 /// Main process entry point called by `bins/setjoind/src/main.rs`.
 pub fn run_cli() -> ExitCode {
+    setjoin_tls::install_default_provider();
     let args: Vec<String> = std::env::args().collect();
     let env_subsystems = std::env::var("SETJOIND_SUBSYSTEMS").ok();
     let subsystems = match parse_cli(&args, env_subsystems.as_deref()) {
@@ -262,7 +263,7 @@ pub fn run_cli() -> ExitCode {
 ///
 /// Never reads `JWT_SECRET` or `SM2_PRIVATE_KEY_FILE`: only public JWKS,
 /// optional `DRIVE_NATIVE_TOKEN_SECRET`, and optional public-only
-/// `SM2_PUBLIC_KEY_FILE` (`LegacyKeys::from_sm2_public_pem`).
+/// `SM2_PUBLIC_KEY_FILE` (`ProfileKeys::from_sm2_public_pem`).
 fn build_remote_auth_authority() -> Result<Option<Arc<dyn AuthAuthority>>, String> {
     let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
     let base_url = env("GATEWAY_RUST_AUTH_UPSTREAM")
@@ -289,21 +290,16 @@ fn build_remote_auth_authority() -> Result<Option<Arc<dyn AuthAuthority>>, Strin
     } else {
         None
     };
-    let legacy = if !drive_secret.is_empty() || sm2_pub_pem.is_some() {
-        let kids: &[&str] = if drive_secret.is_empty() {
-            &[]
-        } else {
-            &["mailserver-drive-native-1"]
-        };
-        Some(LegacyKeys::from_sm2_public_pem(
-            drive_secret.as_bytes(),
-            kids,
+    let profile_keys = if !drive_secret.is_empty() || sm2_pub_pem.is_some() {
+        Some(ProfileKeys::from_sm2_public_pem(
             sm2_pub_pem.as_deref(),
+            (!drive_secret.is_empty()).then_some(drive_secret.as_bytes()),
         )?)
     } else {
         None
     };
-    let remote = RemoteAuthAuthority::new(&base_url, jwks_url.as_deref(), internal_key, legacy)?;
+    let remote =
+        RemoteAuthAuthority::new(&base_url, jwks_url.as_deref(), internal_key, profile_keys)?;
     Ok(Some(Arc::new(remote)))
 }
 
@@ -342,14 +338,6 @@ async fn init_in_process_auth(
         .unwrap_or(&config.dsn);
     let worker_exec = ScopedExecutor::from_dsn(worker_dsn, 8)
         .map_err(|e| format!("open auth worker pool: {}", e.0))?;
-
-    if let Err(error) =
-        setjoin_identity::rp::reseal(&config.dsn, config.secret.as_bytes(), config.profile).await
-    {
-        eprintln!(
-            "OIDC client secret re-seal migration failed; plaintext providers will fail closed: {error}"
-        );
-    }
 
     let worker_pools =
         setjoin_threat::WorkerPools::from_dsns(&config.dsn, config.worker_dsn.as_deref())

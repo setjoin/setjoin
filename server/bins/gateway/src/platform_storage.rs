@@ -20,6 +20,7 @@ impl Runtime {
             bucket: store.bucket_name(),
             ..MigrationConfig::default()
         };
+        setjoin_tls::install_default_provider();
         Ok(Self {
             store,
             migration,
@@ -132,10 +133,13 @@ impl Runtime {
         }
         let buckets = match self.store.bucket().await {
             Ok(bucket) => match bucket.credentials().await {
-                Ok(credentials) => s3::Bucket::list_buckets(bucket.region(), credentials)
-                    .await
-                    .map(|b| b.buckets.bucket.len())
-                    .unwrap_or(0),
+                Ok(credentials) => {
+                    setjoin_tls::install_default_provider();
+                    s3::Bucket::list_buckets(bucket.region(), credentials)
+                        .await
+                        .map(|b| b.buckets.bucket.len())
+                        .unwrap_or(0)
+                }
                 Err(_) => 0,
             },
             Err(_) => 0,

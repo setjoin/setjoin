@@ -15,10 +15,12 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
 use futures_util::FutureExt;
 use hyper::header::{HeaderMap, HeaderValue, AUTHORIZATION, COOKIE};
 use serde_json::{json, Value};
+use p256::ecdsa::{signature::Signer, Signature, SigningKey};
 use setjoin_authz::{
     admit,
+    es256::VerifyingKey,
     jwks::Jwks,
-    legacy_jwt::{sign_hs256, LegacyKeys},
+    token::KeySource,
     Authorized, Refusal, Scope,
 };
 use setjoin_conformance::{
@@ -407,11 +409,20 @@ where
     }
 }
 
-fn keys() -> Jwks {
-    Jwks::with_fetch(Box::new(|| {
-        Box::pin(async { Err::<Vec<u8>, String>("HS256 must not fetch JWKS".into()) })
-    }))
-    .with_legacy_keys(LegacyKeys::new(SECRET, &["authserver-hmac-1"], None).unwrap())
+struct TestKeys(VerifyingKey);
+impl KeySource for TestKeys {
+    async fn key(&self, kid: &str) -> Option<VerifyingKey> {
+        (kid == "es256-admit-db").then_some(self.0)
+    }
+}
+
+fn es256_signing_key() -> SigningKey {
+    SigningKey::from_slice(&[3u8; 32]).unwrap()
+}
+
+fn keys() -> TestKeys {
+    let sk = es256_signing_key();
+    TestKeys(VerifyingKey::from_sec1(sk.verifying_key().to_sec1_point(false).as_bytes()).unwrap())
 }
 
 fn now() -> i64 {
@@ -451,7 +462,10 @@ fn with(mut claims: Value, key: &str, value: Value) -> Value {
 }
 
 fn sign(claims: &Value) -> String {
-    sign_hs256(SECRET, &claims.to_string())
+    let h = B64.encode(r#"{"alg":"ES256","kid":"es256-admit-db","typ":"JWT"}"#);
+    let p = B64.encode(claims.to_string());
+    let sig: Signature = es256_signing_key().sign(format!("{h}.{p}").as_bytes());
+    format!("{h}.{p}.{}", B64.encode(sig.to_bytes()))
 }
 
 fn bearer(claims: &Value) -> HeaderMap {
@@ -469,7 +483,7 @@ fn bearer_token(token: &str) -> HeaderMap {
 
 async fn run(
     ctx: &Ctx,
-    keys: &Jwks,
+    keys: &impl KeySource,
     headers: &HeaderMap,
     path: &str,
     scope: Scope,
@@ -1405,6 +1419,83 @@ async fn unknown_kid_inside_the_cooldown_answers_at_once_without_fetching() {
             1,
             "the cooldown must not fetch"
         );
+        Ok::<(), BoxError>(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn drive_native_token_admitted_only_on_drive_with_drive_scope() {
+    scenario("drive-native-scope", |ctx| async move {
+        let m = ctx.member().await?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_secs();
+        let secret = b"admit-db-drive-native-secret-32b";
+        let keys = Jwks::with_fetch(Box::new(|| {
+            Box::pin(async { Ok(br#"{"keys":[]}"#.to_vec()) })
+        }))
+        .with_profile_keys(setjoin_authz::profile_jwt::ProfileKeys::drive_native(secret));
+        let hs_sign = |kid: &str, mut c: Value| {
+            c["iss"] = json!(ISSUER);
+            c["aud"] = json!(["mailserver-gateway"]);
+            c["iat"] = json!(now - 5);
+            c["exp"] = json!(now + 600);
+            let h = B64.encode(json!({"alg": "HS256", "kid": kid, "typ": "JWT"}).to_string());
+            let p = B64.encode(c.to_string());
+            let s = format!("{h}.{p}");
+            let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, secret);
+            format!("{s}.{}", B64.encode(ring::hmac::sign(&key, s.as_bytes()).as_ref()))
+        };
+        let drive_tok = hs_sign(
+            "mailserver-drive-native-1",
+            json!({
+                "uid": m.user,
+                "email": "admitdb@example.test",
+                "typ": "access",
+                "scp": "drive",
+                "jti": "dn-ok",
+                "fam": family(m.user)
+            }),
+        );
+        let unscoped_tok = hs_sign(
+            "mailserver-drive-native-1",
+            json!({
+                "uid": m.user,
+                "email": "admitdb@example.test",
+                "typ": "access",
+                "jti": "dn-unscoped",
+                "fam": family(m.user)
+            }),
+        );
+        let auth_hmac_tok = hs_sign(
+            "authserver-hmac-1",
+            json!({
+                "uid": m.user,
+                "email": "admitdb@example.test",
+                "typ": "access",
+                "jti": "hmac-retired",
+                "fam": family(m.user)
+            }),
+        );
+        let ok = admitted(
+            run(&ctx, &keys, &bearer_token(&drive_tok), DRIVE, Scope::Drive).await,
+            "drive-native with scp=drive on /drive",
+        );
+        assert_eq!(ok.context().user_id(), m.user);
+        for (tok, path, scope, what) in [
+            (&drive_tok, PLAIN, Scope::Member, "drive-native off-drive"),
+            (&drive_tok, DRIVE, Scope::Member, "drive-native on /drive with Member scope"),
+            (&unscoped_tok, DRIVE, Scope::Drive, "drive-native without scp=drive on /drive"),
+            (&auth_hmac_tok, DRIVE, Scope::Drive, "retired authserver-hmac-1 on /drive"),
+            (&auth_hmac_tok, PLAIN, Scope::Member, "retired authserver-hmac-1 on /jmap"),
+        ] {
+            refused(
+                run(&ctx, &keys, &bearer_token(tok), path, scope).await,
+                Refusal::InvalidToken,
+                what,
+            );
+        }
         Ok::<(), BoxError>(())
     })
     .await;

@@ -169,7 +169,7 @@ sessions and credential writes are included by the integration merge; MFA and
 federation retain their named owners.
 ## Established sessions (#332)
 
-`session::Session` is sealed by shared ES256/HS256/SM2 verification; request
+`session::Session` is sealed by shared ES256/SM2 verification (Drive-native HS256 scoped separately, `#758`); request
 identity fields cannot construct it. `/auth/me` uses its principal for profile,
 primary-mailbox aliases and direct send-as delegates, deriving admin/guest state
 from PostgreSQL. `/auth/session/token` reveals the presented string without mint

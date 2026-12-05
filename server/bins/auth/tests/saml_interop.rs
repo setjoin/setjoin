@@ -61,6 +61,7 @@ struct Browser {
 }
 impl Browser {
     fn new() -> Self {
+        setjoin_tls::install_default_provider();
         Self {
             http: reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())

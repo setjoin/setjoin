@@ -127,6 +127,7 @@ impl TraceConfig {
         }
     }
     pub fn new(identity: Option<Identity>) -> Self {
+        setjoin_tls::install_default_provider();
         Self {
             identity,
             jmap_base: DEFAULT_JMAP_BASE.to_owned(),

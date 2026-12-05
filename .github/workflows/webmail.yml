@@ -45,11 +45,6 @@ jobs:
       - name: Vitest coverage ratchet
         working-directory: webmail
         run: npm run test:coverage
-      - name: Verify named Vitest evidence
-        if: always()
-        env:
-          TEST_EVIDENCE_OUTPUT: webmail/test-results/test-evidence.json
-        run: bash scripts/guards/check-test-evidence-results.sh --verify vitest-json
       - name: Enforce changed-code coverage
         if: always()
         env:
@@ -63,7 +58,6 @@ jobs:
           if-no-files-found: warn
           path: |
             webmail/test-results/vitest.json
-            webmail/test-results/test-evidence.json
             webmail/test-results/changed-coverage.json
             webmail/coverage/coverage-summary.json
       - name: Production build

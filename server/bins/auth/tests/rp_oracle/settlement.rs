@@ -124,8 +124,7 @@ pub async fn run_variant(kind: &str, mutant: bool) -> Result<(), Err> {
                 .to_owned();
             let exec=setjoin_pg::ScopedExecutor::from_dsn(&std::env::var("DB_APP_DSN")?,4).unwrap();
             let keys=setjoin_authz::signing_keys::KeySet::load(&exec,fixture()["secret"].as_str().unwrap().as_bytes(),setjoin_config_secret::CryptoProfile::Standard).await?;
-            let legacy=setjoin_authz::legacy_jwt::LegacyKeys::from_pem(fixture()["secret"].as_str().unwrap().as_bytes(),&["authserver-hmac-1"],None).map_err(|e|e.to_owned())?;
-            let verified=setjoin_identity::session::Session::verify(&access,Some(&keys),&legacy,"mailserver").ok_or("first-party signature/profile failed")?;
+            let verified=setjoin_identity::session::Session::verify(&access,Some(&keys),None,"mailserver").ok_or("first-party signature/profile failed")?;
             let header:Value=serde_json::from_slice(&B64.decode(access.split('.').next().unwrap())?)?;
             if header["alg"]!="ES256"||header["kid"]!=fixture()["kid"]||verified.user()!=actor||verified.text("typ")!="access"{return Err("first-party principal/profile differs".into());}
             let mut access_claims = Value::Object(verified.claims().clone());

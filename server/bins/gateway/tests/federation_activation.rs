@@ -668,6 +668,7 @@ async fn initial_notification_outage_serves_http_and_starts_dormant_federation_w
 }
 
 async fn assert_http_healthy(process: &mut Process, address: std::net::SocketAddr) {
+    setjoin_tls::install_default_provider();
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             assert_running(process, "gateway exited before health probe");

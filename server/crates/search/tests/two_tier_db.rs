@@ -13,9 +13,8 @@
 //!    and zero Tantivy index files/paths).
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use hmac::{Hmac, Mac};
 use jiff::{SignedDuration, Timestamp};
-use setjoin_authz::legacy_jwt::LegacyKeys;
+use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_FIXED_SIGNING};
 use setjoin_authz::policy_gate::{GateCredential, GateRequest, PolicyGate, ProtocolSurface};
 use setjoin_authz::principals::TxFactory;
 use setjoin_authz::token::KeySource;
@@ -28,7 +27,6 @@ use setjoin_search::{
     IndexDocument, MailReauthFilter, NormalizedQuery, ScopeHint, SearchConfig, SearchError,
     SearchTier, SearchVisibility, TantivySearchEngine,
 };
-use sha2::Sha256;
 use std::net::{IpAddr, Ipv4Addr};
 use std::process::Command;
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -591,26 +589,25 @@ async fn live_db_two_tier_security_isolation_xinchuang_and_pg_dump_exclusion() {
         .expect("id");
 
     // 4. Open AppPool as setjoin_app (NOBYPASSRLS) via PolicyGate + TxFactory and mint Tenant A principals.
-    struct TestKeys(LegacyKeys);
+    struct TestKeys(setjoin_authz::es256::VerifyingKey);
     impl KeySource for TestKeys {
-        async fn key(&self, _kid: &str) -> Option<setjoin_authz::es256::VerifyingKey> {
-            None
-        }
-        fn legacy_keys(&self) -> Option<&LegacyKeys> {
-            Some(&self.0)
+        async fn key(&self, kid: &str) -> Option<setjoin_authz::es256::VerifyingKey> {
+            (kid == "es256-test").then_some(self.0)
         }
     }
-    const JWT_SECRET: &[u8] = b"search-two-tier-test-hs256-key-32b!";
     const ISSUER: &str = "https://auth.search556.test";
+    let rng = ring::rand::SystemRandom::new();
+    let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).expect("pkcs8");
+    let kp = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref(), &rng)
+        .expect("kp");
+    let vk = setjoin_authz::es256::VerifyingKey::from_sec1(kp.public_key().as_ref()).expect("vk");
     let app_pool = AppPool::from_dsn(&app_dsn, 4).expect("AppPool as setjoin_app");
     let app_exec = ScopedExecutor::from_dsn(&app_dsn, 4).expect("ScopedExecutor as setjoin_app");
     let factory = TxFactory::new(app_pool);
-    let keys = Arc::new(TestKeys(
-        LegacyKeys::new(JWT_SECRET, &["hs256-test"], None).expect("legacy keys"),
-    ));
+    let keys = Arc::new(TestKeys(vk));
     let gate = PolicyGate::new(app_exec, keys, ISSUER).with_tx_factory(factory.clone());
     let now_s = Timestamp::now().as_second();
-    let header = URL_SAFE_NO_PAD.encode(r#"{"alg":"HS256","typ":"JWT","kid":"hs256-test"}"#);
+    let header = URL_SAFE_NO_PAD.encode(r#"{"alg":"ES256","typ":"JWT","kid":"es256-test"}"#);
     let payload = URL_SAFE_NO_PAD.encode(
         serde_json::json!({
             "iss": ISSUER,
@@ -624,10 +621,8 @@ async fn live_db_two_tier_security_isolation_xinchuang_and_pg_dump_exclusion() {
         .to_string(),
     );
     let signing_input = format!("{header}.{payload}");
-    let mut mac = Hmac::<Sha256>::new_from_slice(JWT_SECRET).expect("hmac");
-    mac.update(signing_input.as_bytes());
-    let sig = URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes());
-    let jwt_a = format!("{signing_input}.{sig}");
+    let sig = kp.sign(&rng, signing_input.as_bytes()).expect("sign");
+    let jwt_a = format!("{signing_input}.{}", URL_SAFE_NO_PAD.encode(sig.as_ref()));
     let adm_a = gate
         .admit(&GateRequest {
             surface: ProtocolSurface::Http,

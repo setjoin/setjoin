@@ -40,7 +40,9 @@ async fn test_smtp_container_clients() {
     ))
     .unwrap();
     let tls = Arc::new(
-        ServerConfig::builder()
+        ServerConfig::builder_with_provider(setjoin_tls::standard_server_provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
             .with_no_client_auth()
             .with_single_cert(cert, key)
             .unwrap(),

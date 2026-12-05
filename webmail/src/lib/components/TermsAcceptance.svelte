@@ -5,6 +5,7 @@
 	import { t } from '$lib/i18n';
 	import { goto } from '$app/navigation';
 	import { createEdgeClient } from '$lib/edge/client';
+	import { httpRequest } from '$lib/http';
 
 	interface Tou {
 		id: number;
@@ -85,10 +86,12 @@
 		submitting = true;
 		error = '';
 		try {
-			const res = await fetch('/terms/accept', {
+			const res = await httpRequest('/terms/accept', {
 				method: 'POST',
 				headers: { 'Content-Type': 'application/json' },
-				body: JSON.stringify({ tou_id: tou.id, version: tou.version })
+				body: JSON.stringify({ tou_id: tou.id, version: tou.version }),
+				loginRedirect: null,
+				allowStatuses: [409],
 			});
 			if (!res.ok) {
 				error = t('tou.error_stale');

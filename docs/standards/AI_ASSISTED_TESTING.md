@@ -170,46 +170,19 @@ Critical tests record their authority in the nearest test contract, test
 comment, or owning DOX. Human or independent model review remains a process
 control and does not replace executable evidence.
 
-## Feature/test contracts
+## Executable verification gates
 
-The machine-readable registry is
-`docs/verification/feature-test-contracts.json`. Its validator is
-`scripts/check-feature-test-contracts.sh`.
+Contracts and security invariants are enforced directly by executable test suites
+and self-tested structural guards rather than static JSON evidence ledgers
+(retired under `#774` / `ARCH-042`):
 
-`docs/verification/required-test-evidence.json` separately pins the required
-requirement and evidence IDs. `scripts/guards/check-required-test-evidence.sh` rejects
-silent deletion, renaming, or duplication of those IDs, so shrinking the
-feature registry cannot make an obligation disappear unnoticed.
-
-The registry is enforced. An `enforced` entry may claim
-a structural guard that:
-
-- is auto-discovered by `scripts/run-guards.sh`;
-- has a planted-violation self-test;
-- contains the referenced selector;
-- fails closed in local and remote CI.
-
-It may also claim an exact result-bound test when a self-tested adapter matches
-the registry's suite and test id against a retained machine report and fails on
-missing, ambiguous, skipped, failed, malformed, absent, or flaky-after-retry
-results. Live result bindings cover Vitest JSON, verbose pgTAP/TAP,
-and Playwright JSON (alongside JUnit, `adequacy-receipt.json`, and
-`rust-coverage.json` in the sharded Rust lane). Each binding names its `merge`
-or `release` gate class; Rust shard artifacts and pgTAP reports are retained by
-CI for 14 days (30 days for merged lane results), while the explicit browser
-lane retains the mutable suite's explicit origin separately from the isolated
-static-CSP origin, JSON verdicts, failure traces/screenshots, and Guest
-terminal-state screenshots under `webmail/test-results/`.
-
-This restriction is deliberate: merely pointing at a Rust, Vitest, pgTAP, or
-Playwright file does not prove that a named case executed or was not skipped.
-Only exact result-bound cases may be `enforced`; broader file-only claims remain
-`planned` until a machine report and owning lane prove their outcomes.
-
-Each enforced requirement declares obligations and evidence that covers every
-obligation, or a governed exception. Duplicate ids, missing files/selectors,
-uncovered obligations, stale/expired exceptions, absolute/out-of-root paths,
-and unknown schema fields fail the guard.
+- Structural guards are auto-discovered by `scripts/run-guards.sh` (each with a
+  planted-violation `--self-test` or `*-selftest.sh` companion).
+- Executable suites (`cargo nextest`, `setjoin-sql-contracts`, `pgTAP` via
+  `scripts/ci/run-pgtap-lane.sh`, `rls_full_matrix`, `Vitest` coverage ratchet,
+  and `Playwright` via `scripts/ci/playwright-supported.sh` /
+  `scripts/dev/e2e-browser-complete.sh`) fail on missing, skipped, failed, or
+  flaky-after-retry tests and enforce changed-line coverage directly.
 
 ## Time windows and normalisation
 
@@ -239,14 +212,12 @@ configuration with a durable rationale; they are not renewable exception rows.
    changed-line coverage enforcement (`report-changed-coverage.mjs`), and Rust
    90%/95% changed-line coverage over sharded `llvm-cov` exports
    (`report-rust-changed-coverage.py`: calibrated `report` mode on manual/nightly
-   runs, `enforce` mode on `merge_group`). Structural wiring and the contract
-   registry fail closed locally and in remote CI.
-2. **Exact evidence now:** Vitest, Rust nextest/adequacy, pgTAP, and Playwright
-   emit retained machine
-   results and exact registry bindings are enforced in their owning merge or
-   release lanes. Adapter self-tests plant skipped, missing, malformed, ambiguous,
-   and flaky failures. Changed-code self-tests cover rename/new-path attribution,
-   source-map/file absence, exclusions, thresholds, and deleted-only diffs.
+   runs, `enforce` mode on `merge_group`). Structural wiring and executable suite
+   gates fail closed locally and in remote CI.
+2. **Retained suite outputs:** Vitest, Rust nextest/adequacy, pgTAP, and Playwright
+   emit retained machine reports in CI. Changed-code self-tests cover
+   rename/new-path attribution, source-map/file absence, exclusions, thresholds,
+   and deleted-only diffs.
 3. **Scheduled assurance:** non-blocking weekly bug-hunting campaigns in
    `.github/workflows/weekly-assurance.yml` (`cargo-fuzz`, `cargo-mutants`,
    Schemathesis, and synthetic-volume Postgres `EXPLAIN` audits), alongside

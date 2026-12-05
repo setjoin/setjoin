@@ -875,9 +875,24 @@ async fn run_inner(
         else{json!({"grants":[{"type":"block"}],"reason":"authzgates block"})};
         owner.execute("UPDATE conditional_access_policies SET scope_type='user',scope_target=$2,actions=$3::text::jsonb WHERE id=$1",&[&POL_D,&a.user.to_string(),&actions.to_string()]).await?;
         if label.starts_with("lockdown-"){
+            let replay_sealed = shared.is_none()
+                && std::env::var_os("GOFREE_RECORD_UPSTREAM").is_none()
+                && matches!(
+                    label,
+                    "lockdown-allow" | "lockdown-external" | "lockdown-invalid" | "lockdown-unapproved"
+                );
             for (id,user,fp) in [(946010i64,a.user,"authzgates-own"),(946011,b.user,"authzgates-other")] {
                 let state=if id==946010&&label=="lockdown-unapproved"{"enrolled"}else{"approved"};
-                owner.execute("INSERT INTO devices(id,user_id,fingerprint,hmac_secret,enroll_state,created_at,updated_at) VALUES($1,$2,$3,'authzgates-device-secret',$4,'2026-10-01T12:00:00Z','2026-10-01T12:00:00Z')",&[&id,&user,&fp,&state]).await?;
+                if id == 946010 && replay_sealed {
+                    let sealed = setjoin_config_secret::seal_column(
+                        b"authzgates-device-secret",
+                        b"blobs1-test-jwt-secret-for-recording",
+                        setjoin_config_secret::CryptoProfile::Standard,
+                    )?;
+                    owner.execute("INSERT INTO devices(id,user_id,fingerprint,hmac_secret,hmac_secret_enc,hmac_secret_key_id,enroll_state,created_at,updated_at) VALUES($1,$2,$3,NULL,$4,'v1',$5,'2026-10-01T12:00:00Z','2026-10-01T12:00:00Z')",&[&id,&user,&fp,&sealed,&state]).await?;
+                } else {
+                    owner.execute("INSERT INTO devices(id,user_id,fingerprint,hmac_secret,enroll_state,created_at,updated_at) VALUES($1,$2,$3,'authzgates-device-secret',$4,'2026-10-01T12:00:00Z','2026-10-01T12:00:00Z')",&[&id,&user,&fp,&state]).await?;
+                }
             }
             if label=="lockdown-revoked"{owner.execute("UPDATE devices SET revoked_at='2026-10-01T12:00:00Z',enroll_state='revoked' WHERE id=946010",&[]).await?;}
         }
@@ -1263,6 +1278,26 @@ async fn run_inner(
                 }
             };
             normalize_lockdown_pol_d(&mut expected["observation"]["effects"]);
+            if action == "gate"
+                && matches!(
+                    label,
+                    "lockdown-allow" | "lockdown-external" | "lockdown-invalid" | "lockdown-unapproved"
+                )
+            {
+                if let Some(devices) = observation["effects"]
+                    .as_array_mut()
+                    .and_then(|tables| tables.iter_mut().find(|t| t["table"] == "devices"))
+                {
+                    if let Some(dev0) = devices["before"].as_array_mut().and_then(|rows| rows.get_mut(0)) {
+                        assert!(dev0["hmac_secret"].is_null());
+                        assert_eq!(dev0["hmac_secret_enc"], "<sealed>");
+                        assert_eq!(dev0["hmac_secret_key_id"], "v1");
+                        dev0["hmac_secret"] = json!("authzgates-device-secret");
+                        dev0["hmac_secret_enc"] = Value::Null;
+                        dev0["hmac_secret_key_id"] = Value::Null;
+                    }
+                }
+            }
             if action == "gate" && label == "lockdown-external" && !mutant {
                 // #281 item 7: external /api-prefixed HMAC proofs now succeed and record the nonce
                 // instead of being rejected by a stripped-path mismatch. Assert the fixed outcome

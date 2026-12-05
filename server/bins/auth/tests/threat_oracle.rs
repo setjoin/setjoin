@@ -3886,7 +3886,7 @@ async fn native_349b_with_user_id_and_unwrapped_rate_limit_parity() {
         let now = unix_now() as u64;
         let pending = |jti: &str| {
             let claims = json!({"uid":n.fx.a.user,"email":n.fx.email,"typ":"mfa_pending","amr":["pwd"],"iss":"mailserver","aud":["mailserver-gateway"],"iat":now,"exp":now+3600,"jti":jti});
-            setjoin_authz::legacy_jwt::sign_hs256(secret.as_bytes(), &claims.to_string())
+            crate::common::sign_es256_fixture(&claims.to_string())
         };
 
         // 1. POST /auth/totp/enroll/confirm (while totp_enabled=false) stamps WithUserID -> records device_registry + success.
@@ -4112,8 +4112,7 @@ async fn native_349b_with_user_id_and_unwrapped_rate_limit_parity() {
         )
         .await?;
         let access_claims = json!({"uid":n.fx.a.user,"email":n.fx.email,"typ":"access","iss":"mailserver","aud":["mailserver-gateway"],"iat":now,"exp":now+3600,"jti":"349b-setup"});
-        let access =
-            setjoin_authz::legacy_jwt::sign_hs256(secret.as_bytes(), &access_claims.to_string());
+        let access = crate::common::sign_es256_fixture(&access_claims.to_string());
         let mut setup_headers = origin();
         setup_headers.push(("authorization".into(), format!("Bearer {access}")));
         setup_headers.push(("x-mfa-reauth".into(), "349b-reauth".into()));
@@ -4229,11 +4228,10 @@ async fn native_349b_ip_block_rate_limit_and_preflight_forward_on_new_routes() {
 
         // C. Native device headers on completions do not forward; CA preflight forwards run BEFORE
         // threat_admit (Go sees raw request; zero attempts/rate counters written).
-        let secret = fixture_secret();
+        let _secret = fixture_secret();
         let now = unix_now() as u64;
         let bound_claims = json!({"uid":n.fx.a.user,"email":n.fx.email,"typ":"access","cnf":{"jkt":"bound-thumbprint"},"iss":"mailserver","aud":["mailserver-gateway"],"iat":now,"exp":now+3600,"jti":"349b-bound"});
-        let bound_access =
-            setjoin_authz::legacy_jwt::sign_hs256(secret.as_bytes(), &bound_claims.to_string());
+        let bound_access = crate::common::sign_es256_fixture(&bound_claims.to_string());
         for (label, octet, path, payload_bytes) in [
             (
                 "x-device on totp/verify",

@@ -865,7 +865,9 @@ fn tls_server() -> Arc<tokio_rustls::rustls::ServerConfig> {
     ))
     .unwrap();
     Arc::new(
-        ServerConfig::builder()
+        ServerConfig::builder_with_provider(setjoin_tls::standard_server_provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
             .with_no_client_auth()
             .with_single_cert(cert, key)
             .unwrap(),
@@ -882,7 +884,9 @@ async fn upgrade(socket: BoxStream) -> BoxStream {
     .unwrap();
     let mut roots = RootCertStore::empty();
     roots.add(ca).unwrap();
-    let cfg = ClientConfig::builder()
+    let cfg = ClientConfig::builder_with_provider(setjoin_tls::client_provider())
+        .with_safe_default_protocol_versions()
+        .unwrap()
         .with_root_certificates(roots)
         .with_no_client_auth();
     Box::new(

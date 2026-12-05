@@ -20,7 +20,7 @@ vi.mock('$lib/logger', () => ({
 	logger: { log: vi.fn(), error: vi.fn() },
 }));
 
-vi.mock('$lib/db/offline', () => ({
+vi.mock('$lib/offline/network', () => ({
 	isOnline: () => true,
 	onNetworkChange: vi.fn(),
 }));

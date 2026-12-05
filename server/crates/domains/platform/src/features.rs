@@ -17,7 +17,7 @@ pub const SOD_MODE_KEY: &str = "dengbao.sod_mode";
 
 /// The compiled default of a registered key (Go's `toggle.Lookup`).
 pub fn lookup(key: &str) -> Option<bool> {
-    DEFINITIONS.iter().find(|(k, _)| *k == key).map(|(_, d)| *d)
+    crate::registry_data::lookup(key)
 }
 
 /// Go's `toggle.RegistryDigest`: SHA-256 of `json.Marshal(definitions)`.

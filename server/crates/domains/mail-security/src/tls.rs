@@ -126,6 +126,13 @@ async fn stored(factory: &TxFactory, admin: &AdminPermissionProof, key: &str) ->
     rows.first()?.try_get::<_, String>(0).ok()
 }
 
+fn parse_pqc_enabled(raw: Option<String>) -> bool {
+    match raw.as_deref().map(serde_json::from_str::<Value>) {
+        Some(Ok(Value::Bool(enabled))) => enabled,
+        _ => true,
+    }
+}
+
 /// `GET /admin/outbound-tls-policy`: every failed key read falls back to the default.
 pub async fn policy_get(factory: &TxFactory, admin: &AdminPermissionProof) -> String {
     let enforce = match stored(factory, admin, "outbound_tls_enforce_domains").await {
@@ -150,44 +157,71 @@ pub async fn policy_get(factory: &TxFactory, admin: &AdminPermissionProof) -> St
     } else {
         mode
     };
+    let pqc_enabled = parse_pqc_enabled(stored(factory, admin, "outbound_tls_pqc_enabled").await);
     let list = |items: &[String]| items.iter().map(|d| s(d)).collect::<Vec<_>>().join(",");
     done(format!(
-        "{{\"enforce_domains\":[{}],\"skip_domains\":[{}],\"global_mode\":{}}}",
+        "{{\"enforce_domains\":[{}],\"skip_domains\":[{}],\"global_mode\":{},\"pqc_enabled\":{}}}",
         list(&enforce),
         list(&skip),
-        s(&mode)
+        s(&mode),
+        pqc_enabled
     ))
 }
 
-/// `PUT /admin/outbound-tls-policy` after validation: the three upserts and the notification.
-pub async fn policy_put(
-    factory: &TxFactory,
-    user: &UserPrincipal,
+fn encode_policy_inputs(
     enforce: &[String],
     skip: &[String],
     mode: &str,
-    operation: [u8; 16],
-) -> CommandOutcome<(), StatementFailure> {
+    pqc_enabled: Option<bool>,
+) -> (String, String, String, Option<String>, String) {
     let list = |items: &[String]| {
         format!(
             "[{}]",
             items.iter().map(|d| s(d)).collect::<Vec<_>>().join(",")
         )
     };
-    let (enforce_json, skip_json, mode_json) = (list(enforce), list(skip), s(mode));
-    let env = envelope(
-        user.user(),
-        user.generation(),
-        operation,
-        &format!("tls.policy.put:{enforce_json}:{skip_json}:{mode_json}"),
-    );
+    let enforce_json = list(enforce);
+    let skip_json = list(skip);
+    let mode_json = s(mode);
+    let (pqc_json, pqc_marker) = match pqc_enabled {
+        Some(true) => (Some("true".to_owned()), "true"),
+        Some(false) => (Some("false".to_owned()), "false"),
+        None => (None, "omit"),
+    };
+    let fingerprint = format!("tls.policy.put:{enforce_json}:{skip_json}:{mode_json}:{pqc_marker}");
+    (enforce_json, skip_json, mode_json, pqc_json, fingerprint)
+}
+
+/// Build the idempotency fingerprint for `PUT /admin/outbound-tls-policy`.
+pub fn policy_put_fingerprint(
+    enforce: &[String],
+    skip: &[String],
+    mode: &str,
+    pqc_enabled: Option<bool>,
+) -> String {
+    encode_policy_inputs(enforce, skip, mode, pqc_enabled).4
+}
+
+/// `PUT /admin/outbound-tls-policy` after validation: the upserts and the notification.
+pub async fn policy_put(
+    factory: &TxFactory,
+    user: &UserPrincipal,
+    enforce: &[String],
+    skip: &[String],
+    mode: &str,
+    pqc_enabled: Option<bool>,
+    operation: [u8; 16],
+) -> CommandOutcome<(), StatementFailure> {
+    let (enforce_json, skip_json, mode_json, pqc_json, fingerprint) =
+        encode_policy_inputs(enforce, skip, mode, pqc_enabled);
+    let env = envelope(user.user(), user.generation(), operation, &fingerprint);
     factory
         .run_user_write_contract_pipelined(
             user,
             &env,
             deadline(),
             &sql::TLS_POLICY_SET,
-            &[&enforce_json, &skip_json, &mode_json],
+            &[&enforce_json, &skip_json, &mode_json, &pqc_json],
             Some(command("tls.policy.put")),
             |rows| {
                 if rows.len() == 1 {
@@ -649,5 +683,59 @@ mod tests {
             validate_cert_pem(b"-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----")
                 .is_err()
         );
+    }
+
+    #[test]
+    fn parse_pqc_enabled_defaults_true_except_explicit_false() {
+        assert!(parse_pqc_enabled(None));
+        assert!(parse_pqc_enabled(Some("true".into())));
+        assert!(!parse_pqc_enabled(Some("false".into())));
+        assert!(parse_pqc_enabled(Some("null".into())));
+        assert!(parse_pqc_enabled(Some("\"false\"".into())));
+        assert!(parse_pqc_enabled(Some("123".into())));
+    }
+
+    #[test]
+    fn policy_put_fingerprint_distinguishes_pqc_omit_true_and_false_for_idempotency() {
+        use setjoin_contracts::{
+            authority::{AuthorityKey, ResourceScope},
+            command::{OperationRecord, OperationResult},
+            error::ContractError,
+            ids::{ActorId, Digest, Generation, OperationId},
+        };
+
+        let fp_omit = policy_put_fingerprint(&["a.test".into()], &[], "enforce", None);
+        let fp_true = policy_put_fingerprint(&["a.test".into()], &[], "enforce", Some(true));
+        let fp_false = policy_put_fingerprint(&["a.test".into()], &[], "enforce", Some(false));
+        assert_ne!(fp_omit, fp_true);
+        assert_ne!(fp_omit, fp_false);
+        assert_ne!(fp_true, fp_false);
+
+        let actor = ActorId::new(42).unwrap();
+        let auth = AuthorityKey {
+            actor,
+            scope: ResourceScope::User(actor),
+            generation: Generation(1),
+        };
+        let op = [7u8; 16];
+        let env_false = envelope(actor, Generation(1), op, &fp_false);
+        let record = OperationRecord {
+            operation: OperationId(op),
+            authority: auth,
+            payload_digest: env_false.payload_digest,
+            result: OperationResult::Accepted(()),
+        };
+        let binding = setjoin_db::lifecycle::accepted_contract();
+        assert!(record.lookup(&env_false, auth, binding).is_ok());
+
+        for conflicting in [fp_omit, fp_true] {
+            let env_other = envelope(actor, Generation(1), op, &conflicting);
+            assert_eq!(
+                record.lookup(&env_other, auth, binding),
+                Err(ContractError::ConflictingReplay),
+                "replaying same operation with different pqc_enabled must conflict"
+            );
+            let _: Digest = env_other.payload_digest;
+        }
     }
 }

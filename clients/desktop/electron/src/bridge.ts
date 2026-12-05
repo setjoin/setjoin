@@ -1,22 +1,19 @@
-//! The `window.setjoinNative` provider shape — the Electron equivalent of Tauri
-//! `bridge_js.rs`'s init-script template. Kept electron-free (takes an `invoke`
+//! The `window.setjoinNative` provider shape. Kept electron-free (takes an `invoke`
 //! function) so the contract shape is unit-testable without a renderer.
 //!
 //! Implements the FULL current `SetjoinNativeBridge` from
-//! `webmail/src/lib/native/types.ts` — including the drift the Tauri
-//! shell never implemented: vault.unlockPassphrase (aliases unlock),
-//! vault.unlockBiometric → honest false, vault.isEnrolled → honest false.
+//! `webmail/src/lib/native/types.ts` — including Model M OS-keystore open
+//! (`vault.open()`), `vault.unlockBiometric → honest false`, `vault.isEnrolled → honest false`.
 
 export const BRIDGE_VERSION = 1;
 
-/** Version of the `vault.*` sub-shape, independent of BRIDGE_VERSION (C2 Task 2 Step 3b —
- *  mirrors `webmail/src/lib/native/types.ts` VAULT_VERSION). */
-export const VAULT_VERSION = 1;
+/** Version of the `vault.*` sub-shape, independent of BRIDGE_VERSION (Model M
+ *  OS-keystore custody; mirrors `webmail/src/lib/native/types.ts` VAULT_VERSION). */
+export const VAULT_VERSION = 2;
 
 /**
  * Capabilities the desktop shell advertises — a subset of C0's
- * NATIVE_CAPABILITIES (no mobile push/biometric on desktop). Matches Tauri's
- * DESKTOP_CAPABILITIES.
+ * NATIVE_CAPABILITIES (no mobile push/biometric on desktop).
  */
 export const DESKTOP_CAPABILITIES = [
   "secureStore",
@@ -84,8 +81,7 @@ export function buildBridge(invoke: Invoke) {
 
     vault: {
       version: VAULT_VERSION,
-      unlock: (passphrase: string) =>
-        invoke("vault_unlock", passphrase) as Promise<boolean>,
+      open: () => invoke("vault_open") as Promise<boolean>,
       isUnlocked: () => invoke("vault_is_unlocked") as Promise<boolean>,
       listTotp: () =>
         invoke("vault_list_totp") as Promise<
@@ -93,9 +89,6 @@ export function buildBridge(invoke: Invoke) {
         >,
       generateTotp: (id: string) =>
         invoke("vault_generate_totp", id) as Promise<string>,
-      // Drift closure (Tauri never implemented these):
-      unlockPassphrase: (passphrase: string) =>
-        invoke("vault_unlock", passphrase) as Promise<boolean>, // alias of unlock
       unlockBiometric: async (): Promise<boolean> => false, // no desktop biometric API
       isEnrolled: async (): Promise<boolean> => false, // no desktop biometric enrolment
     },

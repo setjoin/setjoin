@@ -19,12 +19,12 @@ pub mod gates;
 pub mod groups;
 pub mod jwks;
 pub mod kerberos;
-pub mod legacy_jwt;
 pub mod mailbox;
 pub mod numeric_date;
 pub mod password;
 pub mod policy_gate;
 pub mod principals;
+pub mod profile_jwt;
 pub mod push;
 pub mod signing_keys;
 pub mod token;
@@ -422,12 +422,16 @@ async fn admit_inner(
         .as_secs_f64();
     // Signature + claim rules, bounded: a JWKS fetch stuck in flight is 503; an
     // unknown kid inside the refresh cooldown returns at once and is 401.
-    let claims =
-        match tokio::time::timeout(precheck_timeout(), token::decoded_claims(&token, keys)).await {
-            Err(_) => return Err(Refusal::Unavailable),
-            Ok(None) => return Err(remap(headers, Refusal::InvalidToken)),
-            Ok(Some(claims)) => claims,
-        };
+    let claims = match tokio::time::timeout(
+        precheck_timeout(),
+        token::decoded_claims(&token, keys, drive),
+    )
+    .await
+    {
+        Err(_) => return Err(Refusal::Unavailable),
+        Ok(None) => return Err(remap(headers, Refusal::InvalidToken)),
+        Ok(Some(claims)) => claims,
+    };
     if matches!(scope, Scope::User | Scope::DriveUser) {
         // The user scopes accept exactly the tokens Go's chain accepts (scoped on its
         // path, any NumericDate Go decodes), then read the guest status like the push seam.

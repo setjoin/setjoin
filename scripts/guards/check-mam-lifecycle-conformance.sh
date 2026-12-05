@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
-# Cross-shell MAM golden-corpus gate for the TypeScript, Rust and ArkTS pure
-# lifecycle modules plus Harmony adapter/composition static wiring. ArkTS runtime
-# execution remains device-gated; a passing static/build lane is not device proof.
+# Cross-shell MAM golden-corpus gate for the Electron TypeScript pure
+# lifecycle module and composition wiring.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"

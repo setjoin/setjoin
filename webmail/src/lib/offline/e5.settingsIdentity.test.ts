@@ -44,7 +44,6 @@ vi.mock('$lib/jmap/client', async (importOriginal) => {
 	const actual = await importOriginal<Record<string, unknown>>();
 	return { ...actual, emailQuery: vi.fn(), emailGet: vi.fn() };
 });
-vi.mock('$lib/db/offline', () => ({ getPendingActions: vi.fn().mockResolvedValue([]) }));
 
 import SettingsPage from '../../routes/settings/+page.svelte';
 import { user } from '$lib/stores/auth';

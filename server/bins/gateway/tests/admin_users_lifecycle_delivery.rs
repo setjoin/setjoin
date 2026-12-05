@@ -120,10 +120,16 @@ async fn lifecycle_events_are_delivered_by_rust_to_matching_subscriptions() -> R
         let owner = &owner;
         let url = format!("http://{hook}{path}");
         async move {
+            let sealed = setjoin_config_secret::seal_column(
+                SECRET.as_bytes(),
+                b"gofree-delivery-master",
+                setjoin_config_secret::CryptoProfile::Standard,
+            )
+            .expect("seal webhook secret");
             owner
                 .execute(
-                    "INSERT INTO webhook_subscriptions(url,secret,event_types,scope,is_active,user_id) VALUES($1,$2,jsonb_build_array($3::text),$4,$5,$6)",
-                    &[&url, &SECRET, &event, &scope, &active, &user],
+                    "INSERT INTO webhook_subscriptions(url,secret,secret_enc,secret_key_id,event_types,scope,is_active,user_id) VALUES($1,NULL,$2,'v1',jsonb_build_array($3::text),$4,$5,$6)",
+                    &[&url, &sealed, &event, &scope, &active, &user],
                 )
                 .await
         }

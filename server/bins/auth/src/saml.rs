@@ -783,14 +783,12 @@ impl AuthServer {
         else {
             return (Self::failure(401, "linking session expired", ""), None);
         };
-        let Some(session) = self.legacy.as_ref().and_then(|legacy| {
-            setjoin_identity::session::Session::verify(
-                &raw,
-                self.keys.as_deref(),
-                legacy,
-                &self.config.issuer,
-            )
-        }) else {
+        let Some(session) = setjoin_identity::session::Session::verify(
+            &raw,
+            self.keys.as_deref(),
+            self.legacy.as_ref(),
+            &self.config.issuer,
+        ) else {
             return (Self::failure(403, "linking session changed", ""), None);
         };
         let flow = match flow.authorize(&session, &raw, &self.auth_db).await {

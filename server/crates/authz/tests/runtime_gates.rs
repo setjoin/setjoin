@@ -1,25 +1,48 @@
 use serde_json::{json, Value};
 use setjoin_authz::{
-    jwks::Jwks,
-    legacy_jwt::{sign_hs256, LegacyKeys},
+    es256::VerifyingKey,
+    profile_jwt::ProfileKeys,
     runtime::Proof,
+    token::KeySource,
 };
-fn keys() -> Jwks {
-    Jwks::with_fetch(Box::new(|| {
-        Box::pin(async { panic!("HS256 must not fetch JWKS") })
-    }))
-    .with_legacy_keys(
-        LegacyKeys::new(
-            b"authzgates-test-secret-32-bytes-long",
-            &["authserver-hmac-1"],
-            None,
-        )
-        .unwrap(),
-    )
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use p256::ecdsa::{signature::Signer, Signature, SigningKey};
+
+const TEST_KID: &str = "es256-runtime-gates";
+const DRIVE_SECRET: &[u8] = b"authzgates-drive-secret-32-bytes-long";
+
+struct TestKeys {
+    vk: VerifyingKey,
+    profile: ProfileKeys,
+}
+impl KeySource for TestKeys {
+    fn profile_keys(&self) -> Option<&ProfileKeys> {
+        Some(&self.profile)
+    }
+    async fn key(&self, kid: &str) -> Option<VerifyingKey> {
+        (kid == TEST_KID).then_some(self.vk)
+    }
+}
+fn test_signing_key() -> SigningKey {
+    SigningKey::from_slice(&[7u8; 32]).unwrap()
+}
+fn keys() -> TestKeys {
+    let sk = test_signing_key();
+    let vk = VerifyingKey::from_sec1(sk.verifying_key().to_sec1_point(false).as_bytes()).unwrap();
+    TestKeys {
+        vk,
+        profile: ProfileKeys::drive_native(DRIVE_SECRET),
+    }
+}
+fn sign_es256(claims: &Value) -> String {
+    let h = URL_SAFE_NO_PAD.encode(format!(r#"{{"alg":"ES256","kid":"{TEST_KID}","typ":"JWT"}}"#));
+    let p = URL_SAFE_NO_PAD.encode(claims.to_string());
+    let sig: Signature = test_signing_key().sign(format!("{h}.{p}").as_bytes());
+    format!("{h}.{p}.{}", URL_SAFE_NO_PAD.encode(sig.to_bytes()))
 }
 async fn proof(device: Value) -> Proof {
     let claims = json!({"uid":42,"typ":"access","iat":1700000000,"exp":4102444800i64,"iss":"mailserver","aud":["mailserver-gateway"],"device":device});
-    let token = sign_hs256(b"authzgates-test-secret-32-bytes-long", &claims.to_string());
+    let token = sign_es256(&claims);
     Proof::verify(&token, "mailserver", 1_800_000_000.0, &keys(), false)
         .await
         .unwrap()
@@ -37,7 +60,7 @@ async fn device_compliance_requires_a_claim_and_denies_wipe_or_quarantine() {
 #[tokio::test]
 async fn malformed_signed_device_claim_does_not_gain_runtime_admission() {
     let claims = json!({"uid":42,"typ":"access","iat":1700000000,"exp":4102444800i64,"iss":"mailserver","aud":["mailserver-gateway"],"device":{"trust_tier":"compliant","wipe_requested":"false"}});
-    let token = sign_hs256(b"authzgates-test-secret-32-bytes-long", &claims.to_string());
+    let token = sign_es256(&claims);
     assert!(
         Proof::verify(&token, "mailserver", 1_800_000_000.0, &keys(), false)
             .await
@@ -48,6 +71,27 @@ async fn malformed_signed_device_claim_does_not_gain_runtime_admission() {
             .await
             .is_none()
     );
+}
+
+#[tokio::test]
+async fn proof_verify_isolates_drive_native_token_to_drive_surface_with_drive_scope() {
+    use ring::hmac;
+    let sign_drive = |scp: Option<&str>| {
+        let h = URL_SAFE_NO_PAD.encode(r#"{"alg":"HS256","kid":"mailserver-drive-native-1","typ":"JWT"}"#);
+        let mut claims = json!({"uid":42,"typ":"access","iat":1700000000,"exp":4102444800i64,"iss":"mailserver","aud":["mailserver-gateway"]});
+        if let Some(s) = scp {
+            claims["scp"] = json!(s);
+        }
+        let p = URL_SAFE_NO_PAD.encode(claims.to_string());
+        let signed = format!("{h}.{p}");
+        let sig = hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, DRIVE_SECRET), signed.as_bytes());
+        format!("{signed}.{}", URL_SAFE_NO_PAD.encode(sig.as_ref()))
+    };
+    let scoped = sign_drive(Some("drive"));
+    let unscoped = sign_drive(None);
+    assert!(Proof::verify(&scoped, "mailserver", 1_800_000_000.0, &keys(), true).await.is_some());
+    assert!(Proof::verify(&scoped, "mailserver", 1_800_000_000.0, &keys(), false).await.is_none());
+    assert!(Proof::verify(&unscoped, "mailserver", 1_800_000_000.0, &keys(), true).await.is_none());
 }
 
 /// Owner-approved security fix 2026-11-05 (#499): the runtime verifier binds the

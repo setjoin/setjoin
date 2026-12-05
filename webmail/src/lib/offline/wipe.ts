@@ -1,4 +1,5 @@
 import { subscribeControl } from '../jmap/websocket';
+import { httpRequest } from '../http';
 import { getNative, isNative, hasCapability } from '../native';
 import { NATIVE_DB_APP_KEYS, type NativeDbAppKey } from '../native/types';
 import { readOwnDeviceId } from '../native/deviceId';
@@ -96,12 +97,12 @@ export function installWipeHandler(deps: WipeDeps): () => void {
 	const ack =
 		deps.postAck ??
 		((deviceId: number) =>
-			fetch('/api/offline/wipe-ack', {
+			httpRequest('/api/offline/wipe-ack', {
 				method: 'POST',
-				credentials: 'include',
 				keepalive: true,
 				headers: { 'Content-Type': 'application/json' },
 				body: JSON.stringify({ device_id: deviceId }),
+				loginRedirect: null,
 			}).then(() => {}));
 
 	async function handleWipe(payload: Record<string, unknown>): Promise<void> {
@@ -206,7 +207,13 @@ export function installCapsHandler(deps?: {
 	// unit tests without fabricating a window.setjoinNative bridge.
 	if (!(deps?.available ?? isOfflineAvailable)()) return () => {};
 
-	const doFetch = deps?.fetch ?? ((...a: Parameters<typeof fetch>) => fetch(...a));
+	const doFetch: typeof globalThis.fetch =
+		deps?.fetch ??
+		((input, init) =>
+			httpRequest(
+				typeof input === 'string' ? input : input instanceof Request ? input.url : input.toString(),
+				{ ...init, loginRedirect: null },
+			));
 
 	async function applyCaps(): Promise<void> {
 		try {

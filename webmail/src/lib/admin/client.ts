@@ -1,5 +1,6 @@
 // Admin REST API client
 import { httpRequest } from "$lib/http";
+import { createEdgeClient, toEdgeProblemError, type components } from "$lib/edge/client";
 import { problemDetail } from "$lib/errors";
 import type { Recipient } from "$lib/types/delivery";
 import { adminFetch } from "./transport";
@@ -1026,22 +1027,34 @@ export async function adminDNSVerify(domain: string): Promise<DNSHealth> {
 
 // ── TLS Policy ──
 
-export interface TLSPolicy {
-  enforce_domains: string[];
-  skip_domains: string[];
-  global_mode: string;
-}
+export type TLSPolicy = components["schemas"]["Admin.OutboundTlsPolicy"];
+
+const adminTlsEdge = createEdgeClient({
+  cache: "no-store",
+  loginRedirect: "/login",
+  forbiddenMessage: "Admin access required",
+});
 
 export async function adminGetTLSPolicy(): Promise<TLSPolicy> {
-  const res = await adminFetch("/admin/outbound-tls-policy");
-  return (await res.json()) as TLSPolicy;
+  const { data, error, response } = await adminTlsEdge.GET(
+    "/api/admin/outbound-tls-policy",
+  );
+  if (!response.ok || error !== undefined || data === undefined) {
+    throw toEdgeProblemError(error, response);
+  }
+  return data;
 }
 
 export async function adminPutTLSPolicy(policy: TLSPolicy): Promise<void> {
-  await adminFetch("/admin/outbound-tls-policy", {
-    method: "PUT",
-    body: JSON.stringify(policy),
-  });
+  const { error, response } = await adminTlsEdge.PUT(
+    "/api/admin/outbound-tls-policy",
+    {
+      body: policy,
+    },
+  );
+  if (!response.ok || error !== undefined) {
+    throw toEdgeProblemError(error, response);
+  }
 }
 
 // ── Alerts ──

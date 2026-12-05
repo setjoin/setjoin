@@ -43,10 +43,7 @@ async fn removal(cut: commit::CommitCut) {
         .unwrap()
         .as_secs();
     let claims = json!({"uid":a.user,"typ":"access","jti":"idmfa1-commit","iss":"mailserver","aud":["mailserver-gateway"],"iat":now,"exp":now+3600});
-    let token = setjoin_authz::legacy_jwt::sign_hs256(
-        f["secret"].as_str().unwrap().as_bytes(),
-        &claims.to_string(),
-    );
+    let token = crate::common::sign_es256_fixture(&claims.to_string());
     let (dsn, task) = commit::commit_cut_proxy(db.app.as_deref().unwrap_or(&db.dsn), cut).await;
     let mut wire = Wire(task);
     let server = AuthServer::load(
@@ -81,14 +78,9 @@ async fn removal(cut: commit::CommitCut) {
         .unwrap();
     let lookup_exec =
         setjoin_pg::ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 2).unwrap();
-    let legacy = setjoin_authz::legacy_jwt::LegacyKeys::new(
-        f["secret"].as_str().unwrap().as_bytes(),
-        &["authserver-hmac-1"],
-        None,
-    )
-    .unwrap();
-    let proof =
-        setjoin_identity::session::Session::verify(&token, None, &legacy, "mailserver").unwrap();
+    let keys = crate::common::fixture_keyset();
+    let proof = setjoin_identity::session::Session::verify(&token, Some(&keys), None, "mailserver")
+        .unwrap();
     let op = setjoin_contracts::ids::OperationId(
         *uuid::Uuid::parse_str(operation.as_deref().unwrap())
             .unwrap()
@@ -105,12 +97,10 @@ async fn removal(cut: commit::CommitCut) {
     .unwrap();
     let mut foreign_claims = claims.clone();
     foreign_claims["uid"] = json!(b.user);
-    let foreign = setjoin_authz::legacy_jwt::sign_hs256(
-        f["secret"].as_str().unwrap().as_bytes(),
-        &foreign_claims.to_string(),
-    );
+    let foreign = crate::common::sign_es256_fixture(&foreign_claims.to_string());
     let foreign =
-        setjoin_identity::session::Session::verify(&foreign, None, &legacy, "mailserver").unwrap();
+        setjoin_identity::session::Session::verify(&foreign, Some(&keys), None, "mailserver")
+            .unwrap();
     assert!(!setjoin_identity::totp::lookup_operation(
         &lookup_db,
         &foreign,

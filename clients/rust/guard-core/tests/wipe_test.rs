@@ -3,19 +3,17 @@ use guard_core::GuardCore;
 // Remote wipe must IRREVERSIBLY destroy the vault secrets AND latch durably
 // across a reopen — a force-quit + relaunch must not resurrect access.
 //
-// Regression guard for the C2 MAM wipe bug: mark_wiped() used to only flip an
-// in-memory flag (rebuilt false on every GuardCore::new) and never touched the
-// encrypted SQLite vault, so the TOTP seeds / ECDH push key / secure-store
-// secrets survived and a force-quit fully defeated the "remote wipe".
+// Regression guard for the C2 MAM wipe bug: mark_wiped() must irreversibly
+// destroy the vault secrets AND persist the durable 'wiped' latch across a
+// reopen so a force-quit + relaunch cannot resurrect access.
 #[test]
 fn test_remote_wipe_destroys_secrets_and_is_durable() {
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("guard.db").to_string_lossy().to_string();
-    let pass = "test-passphrase".to_string();
 
     // ── Populate secrets, then wipe ──
     {
-        let core = GuardCore::new(db_path.clone(), pass.clone()).unwrap();
+        let core = GuardCore::new_with_key(db_path.clone(), [0x42u8; 32]).unwrap();
         core.add_totp_account(
             "otpauth://totp/Example:alice@example.com?secret=JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP&issuer=Example".to_string(),
         )
@@ -50,31 +48,35 @@ fn test_remote_wipe_destroys_secrets_and_is_durable() {
         );
     } // drop → simulate app exit / force-quit
 
-    // ── Reopen the SAME db: destruction + latch must persist ──
+    // ── Reopen the SAME db: Model M refuses with GuardError::Wiped, secrets stay gone ──
+    assert!(
+        matches!(
+            GuardCore::new_with_key(db_path.clone(), [0x42u8; 32]),
+            Err(guard_core::GuardError::Wiped)
+        ),
+        "wipe latch must refuse reopen (a force-quit must not defeat the wipe)"
+    );
     {
-        let core = GuardCore::new(db_path.clone(), pass.clone()).unwrap();
-        assert!(
-            core.is_wiped(),
-            "wipe latch must survive a reopen (a force-quit must not defeat the wipe)"
-        );
-        assert!(
-            core.list_accounts().unwrap().is_empty(),
-            "secrets must stay gone after a reopen"
-        );
-        assert_eq!(
-            core.meta_get("ss:mam:hmac_secret".to_string()).unwrap(),
-            None
-        );
-
-        // A successful re-enrolment clears the latch (so a recovered device works again).
-        core.clear_wiped().expect("clear_wiped");
-        assert!(!core.is_wiped(), "clear_wiped must un-latch the device");
+        let raw = rusqlite::Connection::open(&db_path).unwrap();
+        let totp_count: i64 = raw
+            .query_row("SELECT COUNT(*) FROM totp_accounts", [], |r| r.get(0))
+            .unwrap();
+        let ss_count: i64 = raw
+            .query_row("SELECT COUNT(*) FROM meta WHERE key LIKE 'ss:%'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(totp_count, 0, "secrets must stay gone after wipe");
+        assert_eq!(ss_count, 0, "secure-store rows must stay gone after wipe");
+        raw.execute("DELETE FROM meta WHERE key='wiped'", [])
+            .unwrap();
     }
 
-    // ── The cleared state is durable too ──
+    // ── After clearing the wipe latch on re-enrolment, reopen succeeds cleanly ──
     {
-        let core = GuardCore::new(db_path, pass).unwrap();
+        let core = GuardCore::new_with_key(db_path, [0x42u8; 32]).unwrap();
         assert!(!core.is_wiped(), "a cleared latch must survive a reopen");
+        assert!(core.list_accounts().unwrap().is_empty());
     }
 }
 
@@ -87,10 +89,9 @@ fn test_remote_wipe_destroys_secrets_and_is_durable() {
 fn test_wipe_scrubs_ciphertext_from_disk() {
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("guard.db").to_string_lossy().to_string();
-    let pass = "wipe-pass".to_string();
 
     let seed_blob: Vec<u8> = {
-        let core = GuardCore::new(db_path.clone(), pass.clone()).unwrap();
+        let core = GuardCore::new_with_key(db_path.clone(), [0x42u8; 32]).unwrap();
         core.add_totp_account(
             "otpauth://totp/Bank:alice@bank.com?secret=JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP&issuer=Bank".to_string(),
         )
@@ -107,7 +108,7 @@ fn test_wipe_scrubs_ciphertext_from_disk() {
     assert!(seed_blob.len() >= 28, "seed ciphertext must be nonce+ct");
 
     {
-        let core = GuardCore::new(db_path.clone(), pass).unwrap();
+        let core = GuardCore::new_with_key(db_path.clone(), [0x42u8; 32]).unwrap();
         core.mark_wiped().expect("mark_wiped");
     } // drop → close the connection
 

@@ -28,7 +28,7 @@ No Go upstream participates in replay.
 
 ## Qualified initial slices
 
-Implicit TLS uses rustls/ring with a bounded handshake; plaintext credentials are
+Implicit TLS uses centralized `setjoin-tls` (`aws-lc-rs`, `X25519MLKEM768` preferred with classical fallback) with a bounded handshake; plaintext credentials are
 rejected. The staged database authenticator verifies bcrypt and rejects guest
 principals. It is not production admission until its activation owner wires the now-available shared threat/password path. People search/Compare resolve the bound user to its
 primary mailbox before calling `directory_visible_users`; address matching uses

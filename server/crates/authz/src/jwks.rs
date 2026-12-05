@@ -38,7 +38,7 @@ struct Cache {
 }
 
 pub struct Jwks {
-    legacy: Option<crate::legacy_jwt::LegacyKeys>,
+    profile: Option<crate::profile_jwt::ProfileKeys>,
     fetch: Fetch,
     cache: Mutex<Cache>,
     /// Single flight: a lookup that needs a fetch holds this while fetching,
@@ -77,6 +77,7 @@ impl Jwks {
             ));
         }
         let url_str = url.to_string();
+        setjoin_tls::install_default_provider();
         let client = reqwest::Client::builder()
             .timeout(FETCH_TIMEOUT)
             .redirect(reqwest::redirect::Policy::none())
@@ -118,16 +119,16 @@ impl Jwks {
     /// Test seam: any document source.
     pub fn with_fetch(fetch: Fetch) -> Self {
         Self {
-            legacy: None,
+            profile: None,
             fetch,
             cache: Mutex::new(Cache::default()),
             refresh: tokio::sync::Mutex::new(()),
         }
     }
 
-    /// Attach deployment-owned legacy verification material (never JWKS input).
-    pub fn with_legacy_keys(mut self, keys: crate::legacy_jwt::LegacyKeys) -> Self {
-        self.legacy = Some(keys);
+    /// Attach deployment-owned profile/Drive-native verification material (never JWKS input).
+    pub fn with_profile_keys(mut self, keys: crate::profile_jwt::ProfileKeys) -> Self {
+        self.profile = Some(keys);
         self
     }
 
@@ -180,8 +181,8 @@ impl Jwks {
 }
 
 impl KeySource for Jwks {
-    fn legacy_keys(&self) -> Option<&crate::legacy_jwt::LegacyKeys> {
-        self.legacy.as_ref()
+    fn profile_keys(&self) -> Option<&crate::profile_jwt::ProfileKeys> {
+        self.profile.as_ref()
     }
     async fn key(&self, kid: &str) -> Option<VerifyingKey> {
         self.lookup(kid, Instant::now()).await
@@ -403,6 +404,7 @@ mod tests {
 
     #[test]
     fn jwks_new_accepts_http_and_https_and_rejects_other_schemes() {
+        setjoin_tls::install_default_provider();
         assert!(Jwks::new(
             "http://127.0.0.1:8443/.well-known/jwks.json"
                 .parse()

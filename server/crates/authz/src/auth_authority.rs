@@ -24,7 +24,7 @@ use zeroize::Zeroizing;
 
 use crate::es256::VerifyingKey;
 use crate::jwks::{is_loopback_uri, Jwks};
-use crate::legacy_jwt::LegacyKeys;
+use crate::profile_jwt::ProfileKeys;
 use crate::token::KeySource;
 
 /// Boxed error matching the front-door HTTP body error type.
@@ -161,8 +161,8 @@ pub trait AuthAuthority: Send + Sync {
     /// Resolve a first-party ES256 verifying key by `kid`.
     fn verifying_key<'a>(&'a self, kid: &'a str) -> AuthFuture<'a, Option<VerifyingKey>>;
 
-    /// Optional deployment-owned legacy verifier (HS256 and/or public-only SM2).
-    fn legacy_verifier(&self) -> Option<&LegacyKeys> {
+    /// Optional deployment-owned profile verifier (public-only SM2 and/or Drive-native).
+    fn profile_verifier(&self) -> Option<&ProfileKeys> {
         None
     }
 
@@ -219,8 +219,8 @@ impl AuthKeySource {
 }
 
 impl KeySource for AuthKeySource {
-    fn legacy_keys(&self) -> Option<&LegacyKeys> {
-        self.0.legacy_verifier()
+    fn profile_keys(&self) -> Option<&ProfileKeys> {
+        self.0.profile_verifier()
     }
 
     async fn key(&self, kid: &str) -> Option<VerifyingKey> {
@@ -234,7 +234,7 @@ pub struct RemoteAuthAuthority {
     base_url: String,
     jwks_url: String,
     jwks: Jwks,
-    legacy: Option<LegacyKeys>,
+    profile: Option<ProfileKeys>,
     internal_api_key: Zeroizing<String>,
     client: reqwest::Client,
 }
@@ -247,7 +247,7 @@ impl RemoteAuthAuthority {
         base_url: &str,
         jwks_url: Option<&str>,
         internal_api_key: impl Into<String>,
-        legacy: Option<LegacyKeys>,
+        profile: Option<ProfileKeys>,
     ) -> Result<Self, String> {
         let base_trimmed = base_url.trim_end_matches('/');
         let parsed_base: Uri = base_trimmed
@@ -273,6 +273,7 @@ impl RemoteAuthAuthority {
             .parse()
             .map_err(|e| format!("invalid JWKS URL {jwks_str:?}: {e}"))?;
         let jwks = Jwks::new(jwks_uri)?;
+        setjoin_tls::install_default_provider();
         let client = reqwest::Client::builder()
             .timeout(REMOTE_CALL_TIMEOUT)
             .redirect(reqwest::redirect::Policy::none())
@@ -282,7 +283,7 @@ impl RemoteAuthAuthority {
             base_url: base_trimmed.to_owned(),
             jwks_url: jwks_str,
             jwks,
-            legacy,
+            profile,
             internal_api_key: Zeroizing::new(internal_api_key.into()),
             client,
         })
@@ -453,8 +454,8 @@ impl AuthAuthority for RemoteAuthAuthority {
         Box::pin(async move { self.jwks.key(kid).await })
     }
 
-    fn legacy_verifier(&self) -> Option<&LegacyKeys> {
-        self.legacy.as_ref()
+    fn profile_verifier(&self) -> Option<&ProfileKeys> {
+        self.profile.as_ref()
     }
 
     fn jwks_json<'a>(&'a self) -> AuthFuture<'a, Result<String, AuthAuthorityError>> {
@@ -682,7 +683,7 @@ mod tests {
     struct StubAuthority {
         kid: &'static str,
         key: VerifyingKey,
-        legacy: Option<LegacyKeys>,
+        profile: Option<ProfileKeys>,
     }
 
     impl AuthAuthority for StubAuthority {
@@ -704,8 +705,8 @@ mod tests {
             Box::pin(async move { found })
         }
 
-        fn legacy_verifier(&self) -> Option<&LegacyKeys> {
-            self.legacy.as_ref()
+        fn profile_verifier(&self) -> Option<&ProfileKeys> {
+            self.profile.as_ref()
         }
 
         fn jwks_json<'a>(&'a self) -> AuthFuture<'a, Result<String, AuthAuthorityError>> {
@@ -769,15 +770,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn auth_key_source_verifies_es256_and_legacy_tokens_via_trait() {
+    async fn auth_key_source_verifies_es256_and_profile_tokens_via_trait() {
         let sk = signing_key(7);
         let pk = public_key(&sk);
+        let f: Value = serde_json::from_str(include_str!(
+            "../../../tests/conformance/identity-login/keys.json"
+        ))
+        .unwrap();
+        let sm2_pem = f["sm2_pem"].as_str().unwrap();
         let secret = b"auth-authority-test-secret-32-bytes!!";
-        let legacy = LegacyKeys::new(secret, &["authserver-hmac-1"], None).unwrap();
+        let profile = ProfileKeys::from_pem(Some(sm2_pem), Some(secret)).unwrap();
         let authority: Arc<dyn AuthAuthority> = Arc::new(StubAuthority {
             kid: "k-es256",
             key: pk,
-            legacy: Some(legacy),
+            profile: Some(profile),
         });
         assert!(authority.is_in_process());
         let source = AuthKeySource::new(authority);
@@ -803,15 +809,29 @@ mod tests {
             .expect("ES256 verified through AuthKeySource");
         assert_eq!(session.user_id, 9);
 
-        let hs_tok = crate::legacy_jwt::sign_hs256(secret, &claims.to_string());
-        let hs_session = crate::token::verify(&hs_tok, "mailserver", 1_800_000_000.0, &source)
+        let sm2_tok = crate::profile_jwt::sign_sm2(sm2_pem, &claims.to_string()).unwrap();
+        let sm2_session = crate::token::verify(&sm2_tok, "mailserver", 1_800_000_000.0, &source)
             .await
-            .expect("HS256 verified through AuthKeySource legacy_verifier");
-        assert_eq!(hs_session.user_id, 9);
+            .expect("SM2 verified through AuthKeySource profile_verifier");
+        assert_eq!(sm2_session.user_id, 9);
+
+        // User-session HS256 (even signed with secret) MUST be rejected.
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+        use ring::hmac;
+        let h = URL_SAFE_NO_PAD.encode(br#"{"alg":"HS256","kid":"authserver-hmac-1","typ":"JWT"}"#);
+        let signed = format!("{h}.{}", URL_SAFE_NO_PAD.encode(claims.to_string()));
+        let sig = hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, secret), signed.as_bytes());
+        let hs_tok = format!("{signed}.{}", URL_SAFE_NO_PAD.encode(sig.as_ref()));
+        assert!(
+            crate::token::verify(&hs_tok, "mailserver", 1_800_000_000.0, &source)
+                .await
+                .is_none()
+        );
     }
 
     #[test]
     fn remote_auth_authority_accepts_https_and_loopback_http_and_rejects_remote_http() {
+        setjoin_tls::install_default_provider();
         assert!(RemoteAuthAuthority::new("http://127.0.0.1:8443", None, "k", None).is_ok());
         assert!(RemoteAuthAuthority::new("http://[::1]:8443", None, "k", None).is_ok());
         assert!(RemoteAuthAuthority::new("http://localhost:8443", None, "k", None).is_ok());
@@ -841,6 +861,7 @@ mod tests {
     #[tokio::test]
     async fn remote_handle_http_strips_spoofed_headers_forwards_host_and_caps_body() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        setjoin_tls::install_default_provider();
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -928,6 +949,7 @@ mod tests {
     #[tokio::test]
     async fn remote_handle_http_h2_ignores_spoofed_x_forwarded_host() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        setjoin_tls::install_default_provider();
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();

@@ -1,6 +1,5 @@
 import { writable, derived } from 'svelte/store';
 import { httpRequest } from '$lib/http';
-import * as wsModule from '$lib/jmap/websocket';
 import { explicitlyEnabledApps } from '$lib/types/jmap';
 import type { AppId, EffectiveCapabilities, JmapSession } from '$lib/types/jmap';
 import { APP_PATHS } from '$lib/nav/navConfig';
@@ -71,20 +70,6 @@ export async function loadSessionStore(): Promise<void> {
 		// capability (apps/assist/bundles/deviceLockdown, admin consoles) stuck on
 		// FALLBACK_CAPS — i.e. server-side capability gating never took effect.
 		const res = await httpRequest('/.well-known/jmap', { loginRedirect: null });
-		const syncWakeupHeader =
-			typeof (res as { headers?: { get?: unknown } }).headers?.get === 'function'
-				? (res as { headers: { get: (name: string) => string | null } }).headers.get('x-setjoin-sync-wakeup')
-				: null;
-		if (syncWakeupHeader === '1') {
-			try {
-				const fn = (wsModule as Record<string, unknown>)['setScopeAttachSupported'];
-				if (typeof fn === 'function') {
-					(fn as (supported: boolean) => void)(true);
-				}
-			} catch {
-				// Partial Vitest mocks of $lib/jmap/websocket may omit setScopeAttachSupported.
-			}
-		}
 		const session: unknown = await res.json();
 		jmapSession.set(session as JmapSession);
 	} catch {

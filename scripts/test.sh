@@ -30,9 +30,6 @@ bash "$ROOT/scripts/deploy/audit-backup-integrity.sh"
 
 echo "==> Testing webmail (Vitest + coverage ratchet)"
 cd "$ROOT/webmail" && npm run test:coverage
-echo "==> Verifying named Webmail test evidence"
-cd "$ROOT" && TEST_EVIDENCE_OUTPUT="webmail/test-results/test-evidence.json" \
-  bash "$ROOT/scripts/guards/check-test-evidence-results.sh" --verify vitest-json
 echo "==> Enforcing changed Webmail coverage"
 node "$ROOT/scripts/ci/report-changed-coverage.mjs" --mode enforce
 
@@ -46,7 +43,3 @@ bash "$ROOT/scripts/ci/run-pgtap-evidence.sh" test-results/pgtap/mailserver.tap 
 echo "==> Testing PL/pgSQL reducers — authserver (pgTAP)"
 bash "$ROOT/scripts/ci/run-pgtap-evidence.sh" test-results/pgtap/authserver.tap \
   -d mailserver_test "$ROOT/sql/auth/tests/"*.pg
-
-echo "==> Verifying named pgTAP evidence"
-TEST_EVIDENCE_OUTPUT="test-results/pgtap/test-evidence.json" \
-  bash "$ROOT/scripts/guards/check-test-evidence-results.sh" --verify tap

@@ -1,18 +1,41 @@
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use hmac::{Hmac, Mac};
+use p256::ecdsa::{signature::Signer, Signature, SigningKey};
 use serde_json::json;
 use setjoin_authz::{
     device::{DeviceRequest, DeviceResolver},
-    jwks::Jwks,
-    legacy_jwt::{sign_hs256, LegacyKeys},
+    es256::VerifyingKey,
     runtime::Proof,
+    token::KeySource,
 };
-use setjoin_config_secret::CryptoProfile;
+use setjoin_config_secret::{seal_column, CryptoProfile};
 use setjoin_conformance::{
     fixture,
     harness::{BoxError, Db},
 };
 use setjoin_pg::ScopedExecutor;
 use sha2::{Digest, Sha256};
+
+const MASTER_SECRET: &[u8] = b"authzgates-test-master-secret-32";
+
+struct TestKeys(VerifyingKey);
+impl KeySource for TestKeys {
+    async fn key(&self, kid: &str) -> Option<VerifyingKey> {
+        (kid == "es256-device-test").then_some(self.0)
+    }
+}
+
+fn es256_keys_and_token(uid: i64) -> (TestKeys, String) {
+    let sk = SigningKey::from_slice(&[9u8; 32]).unwrap();
+    let vk = VerifyingKey::from_sec1(sk.verifying_key().to_sec1_point(false).as_bytes()).unwrap();
+    let h = URL_SAFE_NO_PAD.encode(r#"{"alg":"ES256","kid":"es256-device-test","typ":"JWT"}"#);
+    let p = URL_SAFE_NO_PAD.encode(
+        json!({"uid":uid,"typ":"access","iat":1700000000,"exp":4102444800i64,"iss":"mailserver","aud":["mailserver-gateway"]}).to_string(),
+    );
+    let sig: Signature = sk.sign(format!("{h}.{p}").as_bytes());
+    (TestKeys(vk), format!("{h}.{p}.{}", URL_SAFE_NO_PAD.encode(sig.to_bytes())))
+}
+
 #[tokio::test]
 async fn device_proof_binds_the_body_and_consumes_nonce_once() -> Result<(), BoxError> {
     let Some(db) = Db::for_case("authzgates-device-proof") else {
@@ -20,17 +43,15 @@ async fn device_proof_binds_the_body_and_consumes_nonce_once() -> Result<(), Box
     };
     let owner = db.connect().await?;
     let a = fixture::account(&owner, "authzgates-proof").await?;
-    let device:i64=owner.query_one("INSERT INTO devices(user_id,fingerprint,hmac_secret,enroll_state) VALUES($1,'authzgates-proof','fixture-device-secret','approved') RETURNING id",&[&a.user]).await?.get(0);
-    let keys = Jwks::with_fetch(Box::new(|| Box::pin(async { panic!("HS256 JWKS lookup") })))
-        .with_legacy_keys(
-            LegacyKeys::new(
-                b"authzgates-test-secret-32-bytes-long",
-                &["authserver-hmac-1"],
-                None,
-            )
-            .unwrap(),
-        );
-    let token=sign_hs256(b"authzgates-test-secret-32-bytes-long",&json!({"uid":a.user,"typ":"access","iat":1700000000,"exp":4102444800i64,"iss":"mailserver","aud":["mailserver-gateway"]}).to_string());
+    let enc = seal_column(b"fixture-device-secret", MASTER_SECRET, CryptoProfile::Standard)?;
+    let device: i64 = owner
+        .query_one(
+            "INSERT INTO devices(user_id,fingerprint,hmac_secret_enc,hmac_secret_key_id,enroll_state) VALUES($1,'authzgates-proof',$2,'v1','approved') RETURNING id",
+            &[&a.user, &enc],
+        )
+        .await?
+        .get(0);
+    let (keys, token) = es256_keys_and_token(a.user);
     let proof = Proof::verify(&token, "mailserver", 1_800_000_000.0, &keys, false)
         .await
         .unwrap();
@@ -129,21 +150,18 @@ async fn foreign_device_request_does_not_burn_the_owners_nonce() -> Result<(), B
     let owner = db.connect().await?;
     let a = fixture::account(&owner, "secfix3-nonce-a").await?;
     let b = fixture::account(&owner, "secfix3-nonce-b").await?;
-    let device:i64=owner.query_one("INSERT INTO devices(user_id,fingerprint,hmac_secret,enroll_state) VALUES($1,'secfix3-nonce','fixture-device-secret','approved') RETURNING id",&[&a.user]).await?.get(0);
-    let keys = Jwks::with_fetch(Box::new(|| Box::pin(async { panic!("HS256 JWKS lookup") })))
-        .with_legacy_keys(
-            LegacyKeys::new(
-                b"authzgates-test-secret-32-bytes-long",
-                &["authserver-hmac-1"],
-                None,
-            )
-            .unwrap(),
-        );
+    let enc = seal_column(b"fixture-device-secret", MASTER_SECRET, CryptoProfile::Standard)?;
+    let device: i64 = owner
+        .query_one(
+            "INSERT INTO devices(user_id,fingerprint,hmac_secret_enc,hmac_secret_key_id,enroll_state) VALUES($1,'secfix3-nonce',$2,'v1','approved') RETURNING id",
+            &[&a.user, &enc],
+        )
+        .await?
+        .get(0);
     let proof_for = |uid: i64| {
-        let token=sign_hs256(b"authzgates-test-secret-32-bytes-long",&json!({"uid":uid,"typ":"access","iat":1700000000,"exp":4102444800i64,"iss":"mailserver","aud":["mailserver-gateway"]}).to_string());
-        let keys = &keys;
+        let (keys, token) = es256_keys_and_token(uid);
         async move {
-            Proof::verify(&token, "mailserver", 1_800_000_000.0, keys, false)
+            Proof::verify(&token, "mailserver", 1_800_000_000.0, &keys, false)
                 .await
                 .unwrap()
         }
@@ -215,31 +233,26 @@ async fn foreign_device_request_does_not_burn_the_owners_nonce() -> Result<(), B
     Ok(())
 }
 
-/// Owner-approved security fix 2026-11-05 (#513 item 1): a successful proof against a legacy
-/// plaintext secret re-seals it even under app RLS (frozen Go's UPDATE ran with no user GUC,
-/// matched no row, and left the plaintext in the table).
+/// #758: unsealed device rows (plaintext `hmac_secret` only, `hmac_secret_enc IS NULL`)
+/// MUST fail closed with zero DB writes (no lazy re-seal).
 #[tokio::test]
-async fn legacy_plaintext_secret_is_resealed_under_app_rls() -> Result<(), BoxError> {
-    let Some(db) = Db::for_case("secfix5-device-reseal") else {
+async fn unsealed_plaintext_device_secret_fails_closed_without_db_writes() -> Result<(), BoxError> {
+    let Some(db) = Db::for_case("zero-legacy-device-unsealed") else {
         return Ok(());
     };
     let owner = db.connect().await?;
-    let a = fixture::account(&owner, "secfix5-reseal").await?;
-    let device:i64=owner.query_one("INSERT INTO devices(user_id,fingerprint,hmac_secret,enroll_state) VALUES($1,'secfix5-reseal','fixture-device-secret','approved') RETURNING id",&[&a.user]).await?.get(0);
-    let keys = Jwks::with_fetch(Box::new(|| Box::pin(async { panic!("HS256 JWKS lookup") })))
-        .with_legacy_keys(
-            LegacyKeys::new(
-                b"authzgates-test-secret-32-bytes-long",
-                &["authserver-hmac-1"],
-                None,
-            )
-            .unwrap(),
-        );
-    let token=sign_hs256(b"authzgates-test-secret-32-bytes-long",&json!({"uid":a.user,"typ":"access","iat":1700000000,"exp":4102444800i64,"iss":"mailserver","aud":["mailserver-gateway"]}).to_string());
+    let a = fixture::account(&owner, "zero-legacy-dev").await?;
+    let device: i64 = owner
+        .query_one(
+            "INSERT INTO devices(user_id,fingerprint,hmac_secret,enroll_state) VALUES($1,'zero-legacy-dev','fixture-device-secret','approved') RETURNING id",
+            &[&a.user],
+        )
+        .await?
+        .get(0);
+    let (keys, token) = es256_keys_and_token(a.user);
     let proof = Proof::verify(&token, "mailserver", 1_800_000_000.0, &keys, false)
         .await
         .unwrap();
-    // The request credential WITHOUT row-security bypass: the app role.
     let app = db
         .app
         .as_deref()
@@ -247,7 +260,7 @@ async fn legacy_plaintext_secret_is_resealed_under_app_rls() -> Result<(), BoxEr
     let exec = ScopedExecutor::from_dsn(app, 2).map_err(|e| e.0)?;
     let resolver = DeviceResolver::new(
         exec,
-        b"authzgates-test-master-secret-32".to_vec(),
+        MASTER_SECRET.to_vec(),
         CryptoProfile::Standard,
     );
     let timestamp = std::time::SystemTime::now()
@@ -255,7 +268,7 @@ async fn legacy_plaintext_secret_is_resealed_under_app_rls() -> Result<(), BoxEr
         .as_secs()
         .to_string();
     let hash = format!("{:x}", Sha256::digest(b"payload"));
-    let challenge = format!("{device}:{timestamp}:POST:/x?query=1:{hash}:reseal-nonce");
+    let challenge = format!("{device}:{timestamp}:POST:/x?query=1:{hash}:unsealed-nonce");
     let mut mac = Hmac::<Sha256>::new_from_slice(b"fixture-device-secret").unwrap();
     mac.update(challenge.as_bytes());
     let signature = format!("{:x}", mac.finalize().into_bytes());
@@ -264,7 +277,7 @@ async fn legacy_plaintext_secret_is_resealed_under_app_rls() -> Result<(), BoxEr
         ("x-device-id", device.to_string()),
         ("x-device-timestamp", timestamp),
         ("x-device-body-sha256", hash),
-        ("x-device-nonce", "reseal-nonce".into()),
+        ("x-device-nonce", "unsealed-nonce".into()),
         ("x-device-hmac", signature),
     ] {
         headers.insert(
@@ -276,16 +289,19 @@ async fn legacy_plaintext_secret_is_resealed_under_app_rls() -> Result<(), BoxEr
         let first = resolver
             .resolve(&proof, DeviceRequest { headers: &headers, method: "POST", uri: "/x?query=1", body: b"payload" })
             .await;
-        if !first.bound {
-            return Err(format!("valid legacy-secret proof rejected: {first:?}").into());
+        if first.bound {
+            return Err("unsealed plaintext device secret was admitted".into());
         }
-        let row = owner.query_one("SELECT hmac_secret IS NOT NULL, hmac_secret_enc IS NOT NULL, hmac_secret_key_id FROM devices WHERE id=$1", &[&device]).await?;
-        let (plain, sealed, key): (bool, bool, Option<String>) = (row.get(0), row.get(1), row.get(2));
-        if plain {
-            return Err("plaintext device secret survived a successful proof under app RLS".into());
-        }
-        if !sealed || key.as_deref() != Some("v1") {
-            return Err("device secret was not re-sealed under key v1".into());
+        let row = owner
+            .query_one(
+                "SELECT hmac_secret IS NOT NULL, hmac_secret_enc IS NOT NULL, hmac_secret_key_id FROM devices WHERE id=$1",
+                &[&device],
+            )
+            .await?;
+        let (plain, sealed, key): (bool, bool, Option<String>) =
+            (row.get(0), row.get(1), row.get(2));
+        if !plain || sealed || key.is_some() {
+            return Err("unsealed device row was mutated during read-only failure".into());
         }
         Ok::<_, BoxError>(())
     }
@@ -315,10 +331,11 @@ async fn resolve_for_user_binds_owned_device_and_rejects_foreign_invalid_and_mis
     let owner = db.connect().await?;
     let a = fixture::account(&owner, "resolve-user-a").await?;
     let b = fixture::account(&owner, "resolve-user-b").await?;
+    let enc = seal_column(b"fixture-device-secret", MASTER_SECRET, CryptoProfile::Standard)?;
     let device: i64 = owner
         .query_one(
-            "INSERT INTO devices(user_id,fingerprint,hmac_secret,enroll_state) VALUES($1,'resolve-user-fp','fixture-device-secret','approved') RETURNING id",
-            &[&a.user],
+            "INSERT INTO devices(user_id,fingerprint,hmac_secret_enc,hmac_secret_key_id,enroll_state) VALUES($1,'resolve-user-fp',$2,'v1','approved') RETURNING id",
+            &[&a.user, &enc],
         )
         .await?
         .get(0);
@@ -430,6 +447,52 @@ async fn resolve_for_user_binds_owned_device_and_rejects_foreign_invalid_and_mis
             .await;
         if replay.bound {
             return Err("replayed nonce must not bind".into());
+        }
+
+        // Empty plaintext inside a valid v1 envelope must still fail closed (#758).
+        let empty_enc = seal_column(b"", MASTER_SECRET, CryptoProfile::Standard)?;
+        let empty_dev: i64 = owner
+            .query_one(
+                "INSERT INTO devices(user_id,fingerprint,hmac_secret_enc,hmac_secret_key_id,enroll_state) VALUES($1,'resolve-empty-secret',$2,'v1','approved') RETURNING id",
+                &[&a.user, &empty_enc],
+            )
+            .await?
+            .get(0);
+        let mut empty_headers = hyper::HeaderMap::new();
+        let empty_ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_secs()
+            .to_string();
+        let empty_hash = format!("{:x}", Sha256::digest(b"login-body"));
+        let empty_challenge = format!("{empty_dev}:{empty_ts}:POST:/auth/login:{empty_hash}:empty-nonce");
+        let mut empty_mac = Hmac::<Sha256>::new_from_slice(b"").unwrap();
+        empty_mac.update(empty_challenge.as_bytes());
+        let empty_sig = format!("{:x}", empty_mac.finalize().into_bytes());
+        for (k, v) in [
+            ("x-device-id", empty_dev.to_string()),
+            ("x-device-timestamp", empty_ts),
+            ("x-device-body-sha256", empty_hash),
+            ("x-device-nonce", "empty-nonce".into()),
+            ("x-device-hmac", empty_sig),
+        ] {
+            empty_headers.insert(k.parse::<hyper::header::HeaderName>()?, v.parse()?);
+        }
+        let empty_resolved = resolver
+            .resolve_for_user(
+                a.user,
+                DeviceRequest {
+                    headers: &empty_headers,
+                    method: "POST",
+                    uri: "/auth/login",
+                    body: b"login-body",
+                },
+            )
+            .await;
+        owner
+            .execute("DELETE FROM devices WHERE id=$1", &[&empty_dev])
+            .await?;
+        if empty_resolved.bound {
+            return Err("empty sealed device secret must not bind".into());
         }
         Ok::<_, BoxError>(())
     }

@@ -867,9 +867,6 @@ const en: Record<string, string> = {
   "settings.undo_10s": "10 seconds",
   "settings.undo_30s": "30 seconds",
   "settings.snooze_morning": '"Tomorrow morning" snooze time',
-  "settings.bundle_newsletters": "Bundle newsletters",
-  "settings.bundle_newsletters_desc":
-    "Group messages tagged Newsletters into a daily row",
   "settings.keyboard_shortcuts": "Keyboard shortcuts",
   "settings.keyboard_shortcuts_desc":
     "e archive · s snooze · c compose · / search",
@@ -3205,11 +3202,6 @@ const en: Record<string, string> = {
   "offline.unlock.failed": "We couldn’t verify that. Try again.",
   "offline.unlock.cancelled": "Unlock cancelled.",
   "offline.unlock.retry": "Try again",
-  "offline.unlock.use_passphrase": "Use your passphrase instead",
-  "offline.unlock.passphrase_label": "Passphrase",
-  "offline.unlock.passphrase_cta": "Unlock",
-  "offline.unlock.passphrase_wrong":
-    "That passphrase didn’t match. Your mail is safe — try again.",
   "offline.unlock.locked_inbox": "Your offline mail is locked",
   "offline.unlock.locked_hint":
     "Unlock to read, search, and triage downloaded mail.",

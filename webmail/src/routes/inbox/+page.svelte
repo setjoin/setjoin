@@ -17,7 +17,7 @@
 	import type { ComposeOpts } from '$lib/stores/compose';
 	import { emailSet } from '$lib/jmap/offline-client';
 	import { createTask } from '$lib/stores/tasks';
-	import { isOnline, onNetworkChange } from '$lib/db/offline';
+	import { isOnline, onNetworkChange } from '$lib/offline/network';
 	import { logger } from '$lib/logger';
 	import { stripLocationTags } from '$lib/stores/tagHelpers';
 	import { selectionFromUrl, replyAllRecipients, resendPrefill } from '$lib/stores/inboxModel';
@@ -1134,10 +1134,9 @@
 			// Deep link restore on initial load
 			restoreDeepLink();
 
-			// The store owns the Email/Mailbox push subscription + 300ms debounce;
+			// SyncCoordinator drives Email/Mailbox wakeups + reconnect resync;
 			// the page wires its deep-link restore as the post-reload hook.
 			store.onAfterPushReload = restoreDeepLink;
-			store.subscribeToChanges();
 		} catch (e) {
 			store.error = parseError(e).message;
 		}

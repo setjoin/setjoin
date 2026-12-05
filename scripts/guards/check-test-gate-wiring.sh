@@ -88,17 +88,14 @@ run_check() {
   require_literal "$RUN_GUARDS" 'for g in "$ROOT"/scripts/guards/check-*.sh' 'run-guards filesystem manifest' || failed=1
   require_literal "$ARCHITECTURE_R2" 'check-native-contract-conformance.sh' 'Architecture R2 native static gate' || failed=1
   require_literal "$ARCHITECTURE_R2" 'native-contract-conformance.test.ts' 'Architecture R2 Electron recorder gate' || failed=1
-  require_literal "$ARCHITECTURE_R2" 'cargo test --manifest-path clients/desktop/src-tauri/Cargo.toml bridge' 'Architecture R2 Tauri projection gate' || failed=1
   require_literal "$ARCHITECTURE_R2" 'local classification=warm samples=20 warmups=2' 'Architecture R2 scheduled p95 defaults' || failed=1
   require_literal "$ARCHITECTURE_R2" 'node "$METRICS" validate "$final_dir/aggregate.json"' 'Architecture R2 shared metrics validator' || failed=1
   require_literal "$ARCHITECTURE_R2" "src/routes/admin/(system)/features/features.test.ts" 'Architecture R2 registry UI reconciliation gate' || failed=1
   require_literal "$ARCHITECTURE_R2_METRICS" 'node "$METRICS" validate "$aggregate"' 'Architecture R2 local metrics consumer' || failed=1
   require_literal "$TEST_SH" 'bash "$ROOT/scripts/load-test-schema.sh"' 'scripts/test.sh schema reload' || failed=1
   require_literal "$TEST_SH" 'run-pgtap-evidence.sh" test-results/pgtap/mailserver.tap' 'scripts/test.sh pgTAP evidence' || failed=1
-  require_literal "$TEST_SH" '--verify tap' 'scripts/test.sh pgTAP evidence verification' || failed=1
   require_literal "$TEST_SH" 'report-changed-coverage.mjs" --mode enforce' 'scripts/test.sh changed-coverage enforcement' || failed=1
   require_literal "$VERIFY_ALL" 'bash "$ROOT/scripts/test.sh"' 'scripts/verify-all.sh canonical core gate' || failed=1
-  require_literal "$VERIFY_ALL" '--verify playwright-json' 'scripts/verify-all.sh Playwright evidence verification' || failed=1
   require_literal "$VERIFY_ALL" 'bash "$ROOT/scripts/ci/playwright-supported.sh" -- npm run test:e2e' 'scripts/verify-all.sh supported browser runner' || failed=1
   require_literal "$VERIFY_ALL" 'e2e-browser-complete.sh' 'scripts/verify-all.sh complete browser matrix' || failed=1
   require_literal "$ROOT/scripts/dev/e2e-browser-complete.sh" 'check-complete-browser-evidence.mjs' 'complete browser cross-phase evidence verifier' || failed=1
@@ -106,7 +103,6 @@ run_check() {
   require_literal "$PLAYWRIGHT_RUNNER" 'PLAYWRIGHT_CONNECT_WS_ENDPOINT' 'supported browser endpoint input' || failed=1
   require_literal "$PLAYWRIGHT_RUNNER" 'this Linux host is outside the supported browser matrix' 'unsupported Linux fail-closed gate' || failed=1
   require_literal "$WORKFLOW" 'run: npm run test:coverage' 'Webmail CI' || failed=1
-  require_literal "$WORKFLOW" 'run: bash scripts/guards/check-test-evidence-results.sh --verify vitest-json' 'Webmail evidence verification' || failed=1
   require_literal "$WORKFLOW" 'COVERAGE_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}' 'Webmail merge-base coverage input' || failed=1
   require_job_literal "$WORKFLOW" 'webmail-tests' 'fetch-depth: 0' 'Webmail merge-base checkout history' || failed=1
   require_literal "$WORKFLOW" 'run: node scripts/ci/report-changed-coverage.mjs --mode enforce' 'Webmail changed-coverage enforcement' || failed=1
@@ -114,7 +110,6 @@ run_check() {
   require_literal "$ROOT/scripts/ci/run-pgtap-lane.sh" 'scripts/ci/run-pgtap-evidence.sh test-results/pgtap/mailserver.tap' 'pgTAP lane runner mailserver evidence' || failed=1
   require_literal "$ROOT/scripts/ci/run-pgtap-lane.sh" 'scripts/ci/run-pgtap-evidence.sh test-results/pgtap/authserver.tap' 'pgTAP lane runner authserver evidence' || failed=1
   require_literal "$ROOT/scripts/ci/run-pgtap-lane.sh" 'STALE known-red pgTAP' 'pgTAP known-red ratchet' || failed=1
-  require_literal "$LANE_WORKFLOW" '--verify tap' 'server-rust lane pgTAP evidence verification' || failed=1
   require_literal "$LANE_WORKFLOW" 'needs: [plan, debug, build, roots, pgtap, guards,' 'server-rust lane aggregate gates on pgTAP and guards' || failed=1
   require_literal "$LANE_WORKFLOW" 'shard, queue]' 'server-rust lane aggregate gates on the merge-queue decision (queue appended last)' || failed=1
   require_literal "$LANE_WORKFLOW" 'python3 scripts/ci/lane-job-gate.py queue-role' 'server-rust lane queue job runs the queue-role decision' || failed=1

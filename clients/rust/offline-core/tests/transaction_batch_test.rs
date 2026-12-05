@@ -12,8 +12,10 @@ use std::sync::Arc;
 const BUDGET: &str = r#"{"maxStatements":64,"maxParamBytes":1048576}"#;
 
 fn core(dir: &tempfile::TempDir, pass: &str) -> Arc<OfflineCore> {
+    use sha2::{Digest, Sha256};
     let vault = dir.path().join("guard.db").to_string_lossy().to_string();
-    let guard = GuardCore::new(vault, pass.to_string()).expect("vault open");
+    let key: [u8; 32] = Sha256::digest(pass.as_bytes()).into();
+    let guard = GuardCore::new_with_key(vault, key).expect("vault open");
     OfflineCore::new(guard)
 }
 
@@ -392,48 +394,21 @@ fn migrate_store_reopens_at_version_and_survives_a_new_engine() {
 }
 
 #[test]
-fn migrate_store_recovers_an_interrupted_v2_and_legacy_dev_stores() {
+fn migrate_store_recovers_an_interrupted_v2_store() {
     let dir = tempfile::tempdir().unwrap();
     let c = opened_core(&dir);
-    // Legacy dev store: v1-era DDL WITHOUT the eligibility column, applied via
-    // the ordinary authorized init seam (the historical path) — one batch,
-    // because the seam is one-shot per connection. The legacy recovery table
-    // is derived from the v1 manifest statement minus the eligibility line
-    // (the historical U6 shape).
-    let v1_recovery = offline_core::migrations::MAIL_MANIFEST_STEPS[0]
+    // Complete v1 store plus only the first v2 table (an interrupted v2
+    // migration): detection sees v1 and replays the full idempotent v2 step.
+    let v1 = offline_core::migrations::MAIL_MANIFEST_STEPS[0]
         .statements
-        .iter()
-        .find(|s| s.contains("CREATE TABLE IF NOT EXISTS recovery_artifacts"))
-        .expect("v1 recovery DDL");
-    let legacy_ddl: String = v1_recovery
-        .lines()
-        .filter(|line| !line.contains("eligibility"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    // One optional table only: an interrupted v2 (the table itself carries the
-    // full manifest DDL — the legacy non-atomic batch aborted between
-    // statements — so the v2 indexes over its columns still apply).
-    let legacy = format!(
-        "{legacy_ddl}; {};",
+        .join(";\n");
+    let partial = format!(
+        "{v1};\n{};",
         offline_core::migrations::MAIL_MANIFEST_STEPS[1].statements[0]
     );
-    c.exec_schema_init("mail".into(), legacy).expect("legacy init");
+    c.exec_schema_init("mail".into(), partial).expect("partial init");
     let version = c.migrate_store("mail".into(), 2).expect("recovery migrate");
     assert_eq!(version, 2);
-    // The eligibility column landed through the legacy replay (read from the
-    // live DDL — the same source detection uses).
-    let rows = c
-        .query(
-            "mail".into(),
-            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'recovery_artifacts'"
-                .into(),
-            "[]".into(),
-        )
-        .expect("query");
-    assert!(
-        rows.contains("eligibility"),
-        "replay added the eligibility column: {rows}"
-    );
     // The interrupted optional-work table completed.
     let rows = c
         .query(

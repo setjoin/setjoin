@@ -2,26 +2,53 @@
 //! Per-platform hardware key-custody abstraction for Model M (ARCH-016).
 //! The vault key is a random 32-byte key wrapped here under a hardware KEK at a
 //! chosen `KeyTier`. Real impls (Secure Enclave / Keychain / TPM-DPAPI /
-//! Android Keystore / HUKS) land in P1–P4; `FakeSecureStore` (fake.rs) backs
+//! Secret Service) land in P1–P4; `FakeSecureStore` (fake.rs) backs
 //! the P0 core tests.
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-utils"))]
 pub mod fake;
 
-/// Secure Enclave backend (F10 iOS spike + F13/P2 macOS, consolidated F18).
+/// Secure Enclave backend (F13/P2 macOS).
 /// Host build never sees this module on non-Apple targets — gated on the
-/// target OS, not a feature flag, so it can't leak into the desktop/Android
-/// builds by omission. iOS uses raw Core Foundation FFI for the keychain
-/// access (see module doc); macOS uses the higher-level `security-framework`
-/// builders; everything else (the `SecureStore` impl, ECIES wrap/unwrap, the
-/// `LAContext` shim, error classification) is one shared copy.
-#[cfg(any(target_os = "ios", target_os = "macos"))]
+/// target OS, not a feature flag, so it can't leak into Linux/Windows
+/// builds by omission.
+#[cfg(target_os = "macos")]
 #[allow(dead_code)]
-// consumed when AppleSecureStore is wired into the vault open path (P1 iOS / P2 macOS)
+// consumed when AppleSecureStore is wired into the vault open path (P2 macOS)
 pub mod apple;
-#[cfg(any(target_os = "ios", target_os = "macos"))]
-#[allow(unused_imports)] // public API surface, consumed when wired in P1
+#[cfg(target_os = "macos")]
+#[allow(unused_imports)] // public API surface
 pub use apple::AppleSecureStore;
+
+#[cfg(target_os = "windows")]
+pub mod windows;
+#[cfg(target_os = "windows")]
+pub use windows::WindowsSecureStore;
+
+#[cfg(target_os = "linux")]
+pub mod linux;
+#[cfg(target_os = "linux")]
+pub use linux::LinuxSecureStore;
+
+/// Returns the platform's hardware/OS `SecureStore` implementation for Model M
+/// vault key custody.
+pub fn platform_secure_store() -> &'static dyn SecureStore {
+    #[cfg(target_os = "macos")]
+    {
+        static STORE: AppleSecureStore = AppleSecureStore;
+        &STORE
+    }
+    #[cfg(target_os = "windows")]
+    {
+        static STORE: WindowsSecureStore = WindowsSecureStore::new();
+        &STORE
+    }
+    #[cfg(target_os = "linux")]
+    {
+        static STORE: LinuxSecureStore = LinuxSecureStore::new();
+        &STORE
+    }
+}
 
 /// How the OS keystore gates release of the wrapped vault key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

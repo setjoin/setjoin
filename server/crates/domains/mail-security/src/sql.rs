@@ -1352,8 +1352,8 @@ pub const TLS_STORED_VALUE: SqlContract = SqlContract {
 pub const TLS_POLICY_SET: SqlContract = SqlContract {
     id: "mail_security.tls_policy_set",
     domain: "mail-security",
-    sql: "SELECT rust_mailsec_tls_policy_set($1::text::jsonb,$2::text::jsonb,$3::text::jsonb)",
-    params: &[Type::TEXT, Type::TEXT, Type::TEXT],
+    sql: "SELECT rust_mailsec_tls_policy_set($1::text::jsonb,$2::text::jsonb,$3::text::jsonb,$4::text::jsonb)",
+    params: &[Type::TEXT, Type::TEXT, Type::TEXT, Type::TEXT],
     columns: &[ColumnSpec::unnamed(Type::BOOL)],
     scope: SqlScope::UserScoped,
     rls_check: RlsCheck::PrepareAndExplain,

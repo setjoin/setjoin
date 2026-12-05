@@ -203,24 +203,14 @@ async fn password_login_issues_a_verifiable_pair_for_the_proven_user() {
     }
     assert_eq!(status, 200, "{}", String::from_utf8_lossy(&b));
     let value: Value = serde_json::from_slice(&b).unwrap();
-    let keys = setjoin_authz::legacy_jwt::LegacyKeys::new(
-        f["secret"].as_str().unwrap().as_bytes(),
-        &["authserver-hmac-1"],
-        None,
-    )
-    .unwrap();
+    let keys = crate::common::fixture_keyset();
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs() as f64;
     for (field, typ) in [("access_token", "access"), ("refresh_token", "refresh")] {
         let claims = keys
-            .validate(
-                value[field].as_str().unwrap(),
-                "mailserver",
-                "mailserver-gateway",
-                now,
-            )
+            .validate(value[field].as_str().unwrap(), "mailserver", now)
             .unwrap();
         assert_eq!(claims["uid"], actor.user);
         assert_eq!(claims["email"], email);

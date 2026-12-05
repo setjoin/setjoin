@@ -147,16 +147,11 @@ async fn refresh(cut: wire::Cut) {
     let audit:i64=c.query_one("SELECT count(*) FROM auth_event_log WHERE user_id=$1 AND event='login' AND provider='jwt'",&[&a.user]).await.unwrap().get(0);
     if let Some(header) = &operation {
         let id = uuid::Uuid::parse_str(header.to_str().unwrap()).unwrap();
-        let legacy = setjoin_authz::legacy_jwt::LegacyKeys::new(
-            f["secret"].as_str().unwrap().as_bytes(),
-            &["authserver-hmac-1"],
-            None,
-        )
-        .unwrap();
+        let keys = common::fixture_keyset();
         let proof = setjoin_identity::session::Session::verify(
             login["refresh_token"].as_str().unwrap(),
+            Some(&keys),
             None,
-            &legacy,
             "mailserver",
         )
         .unwrap();
@@ -246,7 +241,7 @@ async fn go_server(
         .unwrap();
     let tools = root.join("server/target/gofree-idlogin2-tools");
     let envfile = tools.join(format!("fault-{cut:?}.env"));
-    std::fs::write(&envfile,format!("DB_DSN={dsn} sslmode=disable\nDB_DIRECT_DSN={owner}\nDB_WORKER_DSN={owner}\nJWT_SECRET={secret}\nJWT_ISSUER=mailserver\nJWT_SIGNING_ALG=HS256\nAUTHSERVER_URL=http://{addr}\nLISTEN_ADDR={addr}\nTHREAT_FEED_ENABLED=false\nGEO_BLOCK_ENABLED=false\nSPRAY_DETECT_ENABLED=false\nCAPTCHA_ENABLED=false\nTARPIT_ENABLED=false\nGOCOVERDIR=/src/server/target/gofree-idlogin2-tools/cover\n")).unwrap();
+    std::fs::write(&envfile,format!("DB_DSN={dsn} sslmode=disable\nDB_DIRECT_DSN={owner}\nDB_WORKER_DSN={owner}\nJWT_SECRET={secret}\nJWT_ISSUER=mailserver\nJWT_SIGNING_ALG=ES256\nAUTHSERVER_URL=http://{addr}\nLISTEN_ADDR={addr}\nTHREAT_FEED_ENABLED=false\nGEO_BLOCK_ENABLED=false\nSPRAY_DETECT_ENABLED=false\nCAPTCHA_ENABLED=false\nTARPIT_ENABLED=false\nGOCOVERDIR=/src/server/target/gofree-idlogin2-tools/cover\n")).unwrap();
     let name = format!("gofree-idlogin2-fault-{cut:?}-{}", std::process::id()).to_lowercase();
     let mount = format!("{}:/src", root.display());
     let result = std::process::Command::new("docker")
@@ -454,22 +449,21 @@ async fn session_tokens_interchange_across_the_process_swap() {
         setjoin_conformance::golden::record(&path, &value).unwrap();
     }
     let recorded: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-    let legacy = setjoin_authz::legacy_jwt::LegacyKeys::new(
+    let key = ring::hmac::Key::new(
+        ring::hmac::HMAC_SHA256,
         f["secret"].as_str().unwrap().as_bytes(),
-        &["authserver-hmac-1"],
-        None,
-    )
-    .unwrap();
+    );
     let mut family = None;
     for field in ["access_token", "refresh_token"] {
-        let claims = legacy
-            .validate(
-                recorded["tokens"][field].as_str().unwrap(),
-                "mailserver",
-                "mailserver-gateway",
-                recorded["clock"].as_f64().unwrap(),
-            )
-            .expect("frozen Go token must verify in Rust");
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+        let raw = recorded["tokens"][field].as_str().unwrap();
+        let (signed, sig) = raw.rsplit_once('.').unwrap();
+        let sig_bytes = URL_SAFE_NO_PAD.decode(sig).unwrap();
+        ring::hmac::verify(&key, signed.as_bytes(), &sig_bytes)
+            .expect("frozen Go token HMAC signature");
+        let payload = signed.split('.').nth(1).unwrap();
+        let claims: Value =
+            serde_json::from_slice(&URL_SAFE_NO_PAD.decode(payload).unwrap()).unwrap();
         assert_eq!(
             claims["typ"],
             if field == "access_token" {
@@ -550,7 +544,7 @@ async fn credential_commit(cut: wire::Cut, reset: bool) {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs();
-    let proof=setjoin_authz::legacy_jwt::sign_hs256(f["secret"].as_str().unwrap().as_bytes(),&json!({"uid":a.user,"email":email,"typ":"password_reset","jti":uuid::Uuid::new_v4().to_string(),"iss":"mailserver","sub":a.user.to_string(),"aud":["mailserver-gateway"],"iat":now,"nbf":now,"exp":now+300}).to_string());
+    let proof=common::sign_es256_fixture(&json!({"uid":a.user,"email":email,"typ":"password_reset","jti":uuid::Uuid::new_v4().to_string(),"iss":"mailserver","sub":a.user.to_string(),"aud":["mailserver-gateway"],"iat":now,"nbf":now,"exp":now+300}).to_string());
     use sha2::{Digest, Sha256};
     let proof_hash = Sha256::digest(proof.as_bytes())
         .iter()

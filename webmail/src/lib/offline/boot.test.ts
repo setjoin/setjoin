@@ -14,13 +14,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 // pattern). Every other suite either injects scripted step clients or never
 // admits a step, and the setup file's unstubbed-fetch guard fails loudly if
 // one of them ever reached the network by accident.
-// The app-identity mirror (the real module pulls the IndexedDB queue graph).
-vi.mock('$lib/db/offline', () => ({
-	accountIdentity: (u: { userId?: number | null; email?: string } | null): string | null => {
-		if (!u) return null;
-		return u.userId != null ? `user:${u.userId}` : `email:${(u.email ?? '').toLowerCase()}`;
-	},
-}));
 
 import {
 	__resetBootForTests,

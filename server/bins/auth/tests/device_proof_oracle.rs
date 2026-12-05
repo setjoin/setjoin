@@ -14,8 +14,7 @@ use hyper::{HeaderMap, Request, Response};
 use serde_json::{json, Value};
 use setjoin_auth::{body, AuthServer, Config};
 use setjoin_authz::device::{DeviceRequest, DeviceResolver};
-use setjoin_authz::legacy_jwt::sign_hs256;
-use setjoin_config_secret::{open_column, seal_column, CryptoProfile};
+use setjoin_config_secret::{seal_column, CryptoProfile};
 use setjoin_conformance::{fixture, harness::Db};
 use sha2::{Digest, Sha256};
 use std::{
@@ -657,7 +656,10 @@ async fn login_device_proof_cases_reseal_and_foreign_ownership() -> Result<(), E
             .get(0);
         check!(still_plain, "foreign attempt must not re-seal owner's legacy secret");
 
-        // Owner B now uses the exact same nonce_foreign on B's login -> succeeds and re-seals!
+        // Owner B now presents the same nonce_foreign with legacy plaintext secret:
+        // #758 retired plaintext hmac_secret fallback and lazy resealing, so the
+        // proof must fail closed (login succeeds unbound, nonce untouched, plaintext
+        // not re-sealed).
         let owner_hdrs = sign_device_headers(
             dev_b_legacy,
             legacy_secret,
@@ -671,23 +673,18 @@ async fn login_device_proof_cases_reseal_and_foreign_ownership() -> Result<(), E
             .handle(build_request("POST", path, raw_b.as_bytes().to_vec(), &[], &owner_hdrs)?)
             .await;
         check_eq!(r_owner.status().as_u16(), 200);
-        check_eq!(nonce_count(&c, dev_b_legacy, &nonce_foreign).await?, 1);
+        check_eq!(nonce_count(&c, dev_b_legacy, &nonce_foreign).await?, 0);
 
-        let resealed = c
+        let unresealed = c
             .query_one(
-                "SELECT hmac_secret IS NULL, hmac_secret_enc, hmac_secret_key_id FROM devices WHERE id=$1",
+                "SELECT hmac_secret IS NOT NULL AND hmac_secret_enc IS NULL, hmac_secret_key_id FROM devices WHERE id=$1",
                 &[&dev_b_legacy],
             )
             .await?;
-        let cleared: bool = resealed.get(0);
-        let enc: Option<Vec<u8>> = resealed.get(1);
-        let key_id: Option<String> = resealed.get(2);
-        check!(cleared, "legacy plaintext hmac_secret must be cleared after re-seal");
-        check_eq!(key_id.as_deref(), Some("v1"));
-        check_eq!(
-            open_column(&enc.ok_or("sealed envelope")?, secret.as_bytes())?,
-            legacy_secret.as_bytes()
-        );
+        let still_plaintext: bool = unresealed.get(0);
+        let key_id: Option<String> = unresealed.get(1);
+        check!(still_plaintext, "legacy plaintext hmac_secret must not be lazily re-sealed (#758)");
+        check!(key_id.is_none(), "legacy hmac_secret_key_id must stay NULL (#758)");
 
         check!(seen.try_recv().is_err(), "native device proof must never forward to Go");
         drop(server);
@@ -770,7 +767,7 @@ async fn mfa_completions_and_webpush_device_proof_parity() -> Result<(), Err> {
             "exp": now + 3600,
             "jti": "dev350-pending-jti"
         });
-        let pending_token = sign_hs256(secret.as_bytes(), &pending_claims.to_string());
+        let pending_token = common::sign_es256_fixture(&pending_claims.to_string());
 
         // 1. POST /auth/totp/verify: invalid code must NOT burn nonce; valid code consumes nonce.
         let totp_code = setjoin_identity::totp::code(TOTP_SECRET, now as i64).unwrap();
@@ -1018,7 +1015,7 @@ async fn mfa_completions_and_webpush_device_proof_parity() -> Result<(), Err> {
             "exp": now + 3600,
             "jti": "dev350-access-jti"
         });
-        let bearer = format!("Bearer {}", sign_hs256(secret.as_bytes(), &access_claims.to_string()));
+        let bearer = format!("Bearer {}", common::sign_es256_fixture(&access_claims.to_string()));
         let webpush_body = json!({
             "provider": "webpush",
             "push_token": json!({"endpoint": "https://push.example.com/sub/350"}).to_string(),

@@ -5,8 +5,9 @@ import path from "node:path";
 import process from "node:process";
 import vm from "node:vm";
 import { createRequire } from "node:module";
+import { fileURLToPath } from "node:url";
 
-const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), "../..");
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 const AUTHORITY = path.join(
   ROOT,
   "webmail/src/lib/native/types.ts",
@@ -19,22 +20,6 @@ const GENERATED = path.join(
 const ELECTRON_BRIDGE = path.join(
   ROOT,
   "clients/desktop/electron/src/bridge.ts",
-);
-const TAURI_BRIDGE = path.join(
-  ROOT,
-  "clients/desktop/src-tauri/src/bridge_js.rs",
-);
-const HARMONY_MAIN = path.join(
-  ROOT,
-  "clients/harmonyos/entry/src/main/ets/pages/MainPage.ets",
-);
-const HARMONY_PROXY = path.join(
-  ROOT,
-  "clients/harmonyos/entry/src/main/ets/native/BridgeProxy.ets",
-);
-const HARMONY_SHIM = path.join(
-  ROOT,
-  "clients/harmonyos/entry/src/main/ets/native/BridgeShim.ets",
 );
 
 const require = createRequire(import.meta.url);
@@ -74,7 +59,7 @@ function fail(message) {
 }
 
 function relative(file) {
-  return path.relative(ROOT, file);
+  return path.relative(ROOT, file).replace(/\\/g, "/");
 }
 
 function diagnosticText(diagnostic) {
@@ -288,173 +273,8 @@ function electronProjection(contract, sourceText = fs.readFileSync(ELECTRON_BRID
   return { bridge, shape, calls };
 }
 
-function extractRustTemplate(file, constantName) {
-  const source = fs.readFileSync(file, "utf8");
-  const marker = `const ${constantName}: &str = r#"`;
-  const start = source.indexOf(marker);
-  if (start < 0) fail(`${relative(file)} is missing ${constantName} raw string`);
-  const bodyStart = start + marker.length;
-  const end = source.indexOf('"#;', bodyStart);
-  if (end < 0) fail(`${relative(file)} has unsupported ${constantName} raw-string syntax`);
-  return source.slice(bodyStart, end);
-}
-
-function findAssignedObject(js, fileLabel) {
-  const source = ts.createSourceFile(fileLabel, js, ts.ScriptTarget.ES2022, true, ts.ScriptKind.JS);
-  if (source.parseDiagnostics.length > 0) {
-    fail(`${fileLabel} rendered-JS diagnostic: ${diagnosticText(source.parseDiagnostics[0])}`);
-  }
-  let found = null;
-  function visit(node) {
-    if (
-      ts.isBinaryExpression(node) &&
-      node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
-      node.left.getText(source) === "window.setjoinNative" &&
-      ts.isObjectLiteralExpression(node.right)
-    ) {
-      found = node.right;
-    }
-    ts.forEachChild(node, visit);
-  }
-  visit(source);
-  if (!found) fail(`${fileLabel} does not assign an object literal to window.setjoinNative`);
-  return { source, object: found };
-}
-
-function objectLiteralShape(parsed) {
-  const shape = new Map();
-  const root = new Set();
-  shape.set("SetjoinNativeBridge", root);
-  for (const member of parsed.object.properties) {
-    const name = propertyName(member.name);
-    root.add(name);
-    const interfaceName = GROUP_PROPERTIES.get(name);
-    if (interfaceName) {
-      if (!ts.isPropertyAssignment(member) || !ts.isObjectLiteralExpression(member.initializer)) {
-        fail(`rendered bridge group ${name} has unsupported non-object syntax`);
-      }
-      shape.set(
-        interfaceName,
-        new Set(member.initializer.properties.map((child) => propertyName(child.name))),
-      );
-    }
-  }
-  return shape;
-}
-
-function tauriProjection(contract, templateOverride) {
-  let js = templateOverride ?? extractRustTemplate(TAURI_BRIDGE, "BRIDGE_INIT_JS_TEMPLATE");
-  const replacements = new Map([
-    ["__CAPABILITIES__", "[]"],
-    ["__PUSH_REGISTER__", "async pushRegister() { return null; }"],
-    ["__BIOMETRIC_UNLOCK__", "async biometricUnlock() { return false; }"],
-    ["__SHARE__", "share: async function () {}"],
-    ["__VAULT_IS_ENROLLED__", "isEnrolled: async function () { return false; }"],
-    ["__VAULT_VERSION__", "1"],
-    // DESKTOP-007 Android-only route watcher (drives the FLAG_SECURE window
-    // flag). It is document-start side-channel injection, not a bridge method,
-    // so the shape projection renders the non-Android variant: an empty
-    // substitution, exactly what desktop/iOS builds ship.
-    ["__SURFACE_ROUTE_WATCHER__", ""],
-  ]);
-  for (const [from, to] of replacements) js = js.replaceAll(from, to);
-  const unresolved = [...js.matchAll(/__([A-Z][A-Z0-9_]*)__/g)]
-    .map((match) => match[0])
-    .filter((name) => name !== "__TAURI__");
-  if (unresolved.length > 0) {
-    fail(`${relative(TAURI_BRIDGE)} contains unsupported init placeholder ${unresolved[0]}`);
-  }
-  const parsed = findAssignedObject(js, relative(TAURI_BRIDGE));
-  const shape = objectLiteralShape(parsed);
-  const capabilities = [
-    "secureStore",
-    "vault",
-    "share",
-    "pickFile",
-    "notify",
-    "openExternal",
-    "mailDb",
-    "deviceProof",
-    "recoveryBlob",
-  ];
-  assertShellShape("Tauri rendered init JS", contract, shape, capabilities);
-  return { js, shape };
-}
-
-function extractStringArray(source, name, file) {
-  const pattern = new RegExp(`const\\s+${name}\\s*:[^=]+?=\\s*\\[([\\s\\S]*?)\\];`);
-  const match = source.match(pattern);
-  if (!match) fail(`${relative(file)} has unsupported ${name} declaration`);
-  const withoutComments = match[1].replace(/\/\/.*$/gm, "").replace(/\/\*[\s\S]*?\*\//g, "");
-  const values = [];
-  let rest = withoutComments;
-  const item = /^\s*(?:'([^']+)'|"([^"]+)")\s*,?/;
-  while (rest.trim().length > 0) {
-    const parsed = rest.match(item);
-    if (!parsed) fail(`${relative(file)} ${name} contains unsupported ArkTS syntax`);
-    values.push(parsed[1] ?? parsed[2]);
-    rest = rest.slice(parsed[0].length);
-  }
-  if (new Set(values).size !== values.length) fail(`${relative(file)} ${name} contains a duplicate method`);
-  return values;
-}
-
-function extractProxyMethods(source) {
-  const classAt = source.indexOf("export class BridgeProxy");
-  if (classAt < 0) fail(`${relative(HARMONY_PROXY)} is missing BridgeProxy`);
-  const classBody = source.slice(classAt);
-  const names = new Set();
-  const re = /^\s{2}(?:private\s+|public\s+|protected\s+)?(?:async\s+)?([A-Za-z_$][\w$]*)\s*\([^)]*\)\s*:/gm;
-  for (const match of classBody.matchAll(re)) names.add(match[1]);
-  if (names.size === 0) fail(`${relative(HARMONY_PROXY)} method syntax is unsupported or empty`);
-  return names;
-}
-
-function harmonyProjection(contract, overrides = {}) {
-  const mainSource = overrides.main ?? fs.readFileSync(HARMONY_MAIN, "utf8");
-  const proxySource = overrides.proxy ?? fs.readFileSync(HARMONY_PROXY, "utf8");
-  const shimSource = overrides.shim ?? fs.readFileSync(HARMONY_SHIM, "utf8");
-  const registered = new Set([
-    ...extractStringArray(mainSource, "PROXY_METHODS", HARMONY_MAIN),
-    ...extractStringArray(mainSource, "PROXY_ASYNC_METHODS", HARMONY_MAIN),
-  ]);
-  const proxyMethods = extractProxyMethods(proxySource);
-  for (const method of registered) {
-    if (!proxyMethods.has(method)) {
-      fail(`Harmony registration ${method} in ${relative(HARMONY_MAIN)} is absent from ${relative(HARMONY_PROXY)}`);
-    }
-  }
-
-  const capMatch = shimSource.match(/const\s+CAPABILITIES_JSON\s*=\s*JSON\.stringify\(\s*\[([\s\S]*?)\]\s*\);/);
-  if (!capMatch) fail(`${relative(HARMONY_SHIM)} has unsupported CAPABILITIES_JSON syntax`);
-  const capabilities = [];
-  for (const match of capMatch[1].matchAll(/['"]([^'"]+)['"]/g)) capabilities.push(match[1]);
-  if (capabilities.length === 0) fail(`${relative(HARMONY_SHIM)} capabilities parsed empty`);
-
-  const returnMatch = shimSource.match(/return\s+`([\s\S]*?)`;\s*\n}/);
-  if (!returnMatch) fail(`${relative(HARMONY_SHIM)} has unsupported bridge template syntax`);
-  const js = returnMatch[1].replace("${CAPABILITIES_JSON}", "[]");
-  const parsed = findAssignedObject(js, relative(HARMONY_SHIM));
-  const shape = objectLiteralShape(parsed);
-  assertShellShape("Harmony BridgeShim", contract, shape, capabilities);
-
-  const nativeCalls = new Set();
-  for (const match of js.matchAll(/native\.([A-Za-z_$][\w$]*)\s*\(/g)) nativeCalls.add(match[1]);
-  for (const method of nativeCalls) {
-    if (!registered.has(method)) {
-      fail(`Harmony shim calls ${method} but it is absent from PROXY_METHODS/PROXY_ASYNC_METHODS in ${relative(HARMONY_MAIN)}`);
-    }
-    if (!proxyMethods.has(method)) {
-      fail(`Harmony shim calls ${method} but it is absent from BridgeProxy in ${relative(HARMONY_PROXY)}`);
-    }
-  }
-  return { capabilities, registered, shape };
-}
-
 function runChecks(contract) {
   electronProjection(contract);
-  tauriProjection(contract);
-  harmonyProjection(contract);
 }
 
 function expectFailure(label, fn, includes) {
@@ -469,45 +289,27 @@ function expectFailure(label, fn, includes) {
 
 function selfTest(contract) {
   const electronSource = fs.readFileSync(ELECTRON_BRIDGE, "utf8");
-  const diagnostics = [expectFailure(
-    "Electron advertised absent group",
-    () => electronProjection(contract, electronSource.replace('"recoveryBlob",\n] as const', '"ghostCapability",\n  "recoveryBlob",\n] as const')),
-    "unsupported capability ghostCapability",
-  )];
-
-  const tauriTemplate = extractRustTemplate(TAURI_BRIDGE, "BRIDGE_INIT_JS_TEMPLATE");
-  diagnostics.push(expectFailure(
-    "Tauri missing shell method",
-    () => tauriProjection(contract, tauriTemplate.replace("isUnlocked: () => invoke('vault_is_unlocked'),", "")),
-    "VaultBridge.isUnlocked",
-  ));
-  diagnostics.push(expectFailure(
-    "Tauri unregistered init placeholder",
-    () => tauriProjection(contract, tauriTemplate.replace("__SURFACE_ROUTE_WATCHER__", "__FUTURE_PLACEHOLDER__")),
-    "unsupported init placeholder __FUTURE_PLACEHOLDER__",
-  ));
-
-  const harmonyMain = fs.readFileSync(HARMONY_MAIN, "utf8");
-  diagnostics.push(expectFailure(
-    "Harmony missing native registration",
-    () => harmonyProjection(contract, { main: harmonyMain.replace("'secureStoreGet', ", "") }),
-    "shim calls secureStoreGet",
-  ));
-
-  diagnostics.push(expectFailure(
-    "Harmony fail-closed array syntax",
-    () => harmonyProjection(contract, { main: harmonyMain.replace("'ping',", "...EXTRA_METHODS,") }),
-    "unsupported ArkTS syntax",
-  ));
+  const diagnostics = [
+    expectFailure(
+      "Electron advertised absent group",
+      () => electronProjection(contract, electronSource.replace(/"recoveryBlob",(\r?\n)\] as const/, '"ghostCapability",$1  "recoveryBlob",$1] as const')),
+      "unsupported capability ghostCapability",
+    ),
+    expectFailure(
+      "Electron missing shell method",
+      () => electronProjection(contract, electronSource.replace('isUnlocked: () => invoke("vault_is_unlocked") as Promise<boolean>,', "")),
+      "VaultBridge.isUnlocked",
+    ),
+  ];
   for (const diagnostic of diagnostics) console.error(`${diagnostic} self_test_caught=true rerun='bash scripts/guards/check-native-contract-conformance.sh'`);
 }
 
 function usage() {
   console.log(`usage: node scripts/guards/native-contract-conformance.mjs <--check|--write|--self-test|--help>
 
---check      verify the generated TypeScript projection and all three shell seams
+--check      verify the generated TypeScript projection and Electron shell seam
 --write      atomically regenerate contract-members.generated.json, then verify
---self-test  plant missing-member, advertisement, registration, and syntax drift
+--self-test  plant missing-member and advertisement drift
 --help       show this help`);
 }
 
@@ -549,7 +351,7 @@ function main() {
   if (args[0] === "--self-test") selfTest(contract);
   console.log(
     `native-contract-conformance: OK (${contract.capabilities.length} capabilities, ` +
-      `${Object.keys(contract.groups).length} groups; Electron/Tauri/Harmony seams)`,
+      `${Object.keys(contract.groups).length} groups; Electron seam)`,
   );
 }
 

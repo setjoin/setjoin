@@ -262,6 +262,15 @@ describe('websocket hub', () => {
 // messages are routed to subscribeControl handlers without touching StateChange
 // dispatch, and vice versa.
 describe('WS control-message routing', () => {
+	beforeEach(() => {
+		instances = [];
+		vi.stubGlobal('WebSocket', FakeWebSocket as unknown as typeof WebSocket);
+	});
+	afterEach(() => {
+		disconnect();
+		vi.unstubAllGlobals();
+	});
+
 	it('routes offline.wipe to a control handler', () => {
 		const seen: Record<string, unknown>[] = [];
 		const off = subscribeControl('offline.wipe', (p) => seen.push(p));
@@ -292,6 +301,15 @@ describe('WS control-message routing', () => {
 // "@type" but NOT "StateChange", so neither existing routing branch would
 // otherwise see it. subscribeType is the seam locks.svelte.ts (Task 14) uses.
 describe('WS @type-message routing (subscribeType)', () => {
+	beforeEach(() => {
+		instances = [];
+		vi.stubGlobal('WebSocket', FakeWebSocket as unknown as typeof WebSocket);
+	});
+	afterEach(() => {
+		disconnect();
+		vi.unstubAllGlobals();
+	});
+
 	it('routes a DriveWatch envelope to its @type handler', () => {
 		const seen: Record<string, unknown>[] = [];
 		const off = subscribeType('DriveWatch', (p) => seen.push(p));

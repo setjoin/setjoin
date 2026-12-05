@@ -197,7 +197,7 @@ Logic that does not need the DOM lives in `.ts` modules beside the component: `a
 - **Size vocabulary.** `sm=26px`, `md=32px` (default), `lg=40px` (hero/login forms only). Do not invent other sizes.
 - **Disabled-click guard required.** Any new interactive primitive with an `onclick` on a `<button>` must apply `onclick={disabled ? undefined : onclick}`. See Section 3.
 - **Auto-IDs.** Use `$props.id()` for all label associations. Never use module-scope counters or `Math.random()`.
-- **avatarHash is frozen.** The algorithm must produce identical output on web, desktop (Tauri/Rust), iOS (Swift), and Android (Kotlin). A change here requires simultaneous updates across all four clients.
+- **avatarHash is frozen.** The algorithm must produce identical output across web and Electron desktop. A change here requires simultaneous updates across both clients.
 - **splitMath is pure.** Keep geometry in `splitMath.ts` separate from component state. All functions are pure and must remain independently testable.
 - **Barrel hygiene.** Export every new public symbol from `index.ts` in the appropriate section comment block.
 - **No inline styles for semantic values.** `style="background: var(--tag-{color}-dot)"` is the only approved pattern for dynamic token references (required because CSS classes cannot be generated dynamically in Svelte's scoped style blocks).

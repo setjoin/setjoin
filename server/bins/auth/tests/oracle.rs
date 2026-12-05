@@ -686,16 +686,11 @@ async fn run_case(
         let v: Value = serde_json::from_str(&raw)?;
         let mut access = v["access_token"].as_str().unwrap().to_owned();
         if id == "password-legacy-email" {
-            let keys = setjoin_authz::legacy_jwt::LegacyKeys::new(
-                f["secret"].as_str().unwrap().as_bytes(),
-                &["authserver-hmac-1"],
-                None,
-            )?;
+            let keys = common::fixture_keyset();
             let mut claims = Value::Object(
                 keys.validate(
                     &access,
                     "mailserver",
-                    "mailserver-gateway",
                     std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)?
                         .as_secs_f64(),
@@ -703,10 +698,7 @@ async fn run_case(
                 .ok_or("fixture access token")?,
             );
             claims["email"] = json!(format!("\"Display\" <{}>", s.email.to_uppercase()));
-            access = setjoin_authz::legacy_jwt::sign_hs256(
-                f["secret"].as_str().unwrap().as_bytes(),
-                &claims.to_string(),
-            );
+            access = common::sign_es256_fixture(&claims.to_string());
         }
         if id.starts_with("refresh-") {
             payload = json!({"refresh_token":v["refresh_token"],"user_id":s.b.user}).to_string();
@@ -730,10 +722,7 @@ async fn run_case(
                 claims["nbf"] = json!(now - 1000);
                 claims["exp"] = json!(now - 1);
             }
-            let reset = setjoin_authz::legacy_jwt::sign_hs256(
-                f["secret"].as_str().unwrap().as_bytes(),
-                &claims.to_string(),
-            );
+            let reset = common::sign_es256_fixture(&claims.to_string());
             payload=json!({"email":s.email,"reset_token":reset,"new_password":"NewPassword2!","user_id":s.b.user}).to_string();
             presented_tokens.push(("presented_reset_token".into(), reset));
             if id == "reset-cross-tenant" {
@@ -848,27 +837,25 @@ async fn run_case(
     }
     let mut responses = Vec::new();
     let mut tokens = Vec::new();
-    let keys = setjoin_authz::legacy_jwt::LegacyKeys::from_pem(
-        f["secret"].as_str().unwrap().as_bytes(),
-        &["authserver-hmac-1"],
-        (id == "login-hybrid").then(|| f["sm2_pem"].as_str().unwrap()),
-    )?;
+    let es256_keys = common::fixture_keyset();
+    let sm2_keys = (id == "login-hybrid")
+        .then(|| setjoin_authz::profile_jwt::ProfileKeys::from_pem(Some(f["sm2_pem"].as_str().unwrap()), None))
+        .transpose()
+        .map_err(|e| -> Err { e.into() })?;
     for (field, token) in presented_tokens {
-        let claims = keys
-            .validate(
-                &token,
-                "mailserver",
-                "mailserver-gateway",
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)?
-                    .as_secs_f64()
-                    - if id == "reset-expired" && field == "presented_reset_token" {
-                        1000.0
-                    } else {
-                        0.0
-                    },
-            )
-            .ok_or("invalid fixture token")?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_secs_f64()
+            - if id == "reset-expired" && field == "presented_reset_token" {
+                1000.0
+            } else {
+                0.0
+            };
+        let claims = match sm2_keys.as_ref() {
+            Some(profile) => profile.validate(&token, "mailserver", "mailserver-gateway", now, false),
+            None => es256_keys.validate(&token, "mailserver", now),
+        }
+        .ok_or("invalid fixture token")?;
         tokens.push((field, token, Value::Object(claims)));
     }
     for index in 0..count {
@@ -999,9 +986,11 @@ async fn run_case(
                             .into());
                         }
                     }
-                    let claims = keys
-                        .validate(token, "mailserver", "mailserver-gateway", now)
-                        .ok_or("unverifiable token")?;
+                    let claims = match sm2_keys.as_ref() {
+                        Some(profile) => profile.validate(token, "mailserver", "mailserver-gateway", now, false),
+                        None => es256_keys.validate(token, "mailserver", now),
+                    }
+                    .ok_or("unverifiable token")?;
                     let expiry = claims["exp"].as_i64().ok_or("no expiry")?
                         - claims["iat"].as_i64().ok_or("no iat")?;
                     let expected = match field {

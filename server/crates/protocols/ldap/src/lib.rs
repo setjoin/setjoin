@@ -9,7 +9,7 @@ use futures_util::{SinkExt, StreamExt};
 use ldap3_proto::{proto::*, LdapCodec};
 use setjoin_authz::principals::{MailboxPrincipal, PrincipalError, TxFactory, UserPrincipal};
 use std::{io, sync::Arc};
-pub use tls::server_config as production_tls;
+pub use tls::{server_config as production_tls, server_config_with_pqc as production_tls_with_pqc};
 use tokio_util::codec::Framed;
 pub(crate) fn result(code: LdapResultCode) -> LdapResult {
     LdapResult {

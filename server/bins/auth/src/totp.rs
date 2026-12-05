@@ -457,7 +457,7 @@ impl AuthServer {
         let s = Session::verify(
             token,
             self.keys.as_deref(),
-            self.legacy.as_ref()?,
+            self.legacy.as_ref(),
             &self.config.issuer,
         )?;
         if s.text("typ") != "mfa_pending" {

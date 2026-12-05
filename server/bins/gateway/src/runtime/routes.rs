@@ -135,15 +135,14 @@ fn build_legacy_jwks(
         if env("CRYPTO_ALGORITHM_PROFILE").as_deref() == Some("smx") && sm2_pem.is_none() {
             return Err("SM2_PRIVATE_KEY_FILE is required for smx".into());
         }
-        let mut legacy = setjoin_authz::legacy_jwt::LegacyKeys::from_pem(
-            secret.as_bytes(),
-            &["authserver-hmac-1", "mailserver-drive-native-1"],
+        // Co-located / auth-capable node: JWT_SECRET serves only as fallback for
+        // DRIVE_NATIVE_TOKEN_SECRET ("mailserver-drive-native-1"), never user HS256.
+        let effective_drive_secret = drive_native_secret.as_deref().unwrap_or(&secret);
+        let profile = setjoin_authz::profile_jwt::ProfileKeys::from_pem(
             sm2_pem.as_deref(),
+            Some(effective_drive_secret.as_bytes()),
         )?;
-        if let Some(drive_secret) = drive_native_secret.as_deref() {
-            legacy = legacy.with_hmac_kid("mailserver-drive-native-1", drive_secret.as_bytes());
-        }
-        keys = keys.with_legacy_keys(legacy);
+        keys = keys.with_profile_keys(profile);
     } else {
         let drive_secret = drive_native_secret.unwrap_or_default();
         let sm2_pub_pem = if matches!(
@@ -158,19 +157,14 @@ fn build_legacy_jwks(
             None
         };
         if !drive_secret.is_empty() || sm2_pub_pem.is_some() {
-            let kids: &[&str] = if drive_secret.is_empty() {
-                &[]
-            } else {
-                &["mailserver-drive-native-1"]
-            };
-            keys =
-                keys.with_legacy_keys(setjoin_authz::legacy_jwt::LegacyKeys::from_sm2_public_pem(
-                    drive_secret.as_bytes(),
-                    kids,
+            keys = keys.with_profile_keys(
+                setjoin_authz::profile_jwt::ProfileKeys::from_sm2_public_pem(
                     sm2_pub_pem.as_deref(),
-                )?);
+                    (!drive_secret.is_empty()).then_some(drive_secret.as_bytes()),
+                )?,
+            );
         } else if allow_private_keys {
-            eprintln!("setjoin-gateway: JWT_SECRET is unset; HS256/SM2 tokens will be refused (401). Set the authserver's JWT_SECRET in config.env.");
+            eprintln!("setjoin-gateway: DRIVE_NATIVE_TOKEN_SECRET/JWT_SECRET is unset; Drive-native/SM2 tokens will be refused (401).");
         }
     }
     Ok(Arc::new(keys))
@@ -1034,8 +1028,8 @@ mod tests {
     use setjoin_authz::token::KeySource;
     use std::collections::HashMap;
 
-    #[test]
-    fn non_auth_node_never_loads_jwt_secret_or_sm2_private_key() {
+    #[tokio::test]
+    async fn non_auth_node_never_loads_jwt_secret_or_sm2_private_key() {
         let vars = HashMap::from([
             ("JWT_SECRET", "0123456789abcdef0123456789abcdef"),
             ("CRYPTO_ALGORITHM_PROFILE", "smx"),
@@ -1048,25 +1042,67 @@ mod tests {
         let non_auth = build_legacy_jwks(&env, false)
             .expect("non-auth build_legacy_jwks must succeed without reading private keys");
         assert!(
-            non_auth.legacy_keys().is_none(),
-            "non-auth node must not load JWT_SECRET into legacy_keys"
+            non_auth.profile_keys().is_none(),
+            "non-auth node must not load JWT_SECRET into profile_keys"
         );
 
-        // Legacy/auth node (`allow_private_keys = true`) reads JWT_SECRET + SM2_PRIVATE_KEY_FILE.
+        // Co-located node (`allow_private_keys = true`) reads JWT_SECRET + SM2_PRIVATE_KEY_FILE.
         let legacy_err = build_legacy_jwks(&env, true).err();
         assert_eq!(
             legacy_err.as_deref(),
             Some("SM2_PRIVATE_KEY_FILE: unreadable key"),
-            "legacy mode must still read SM2_PRIVATE_KEY_FILE when allow_private_keys = true"
+            "co-located mode must still read SM2_PRIVATE_KEY_FILE when allow_private_keys = true"
         );
 
-        // With standard profile and allow_private_keys = true, JWT_SECRET IS loaded.
-        let std_vars = HashMap::from([("JWT_SECRET", "0123456789abcdef0123456789abcdef")]);
+        // With standard profile and allow_private_keys = true, JWT_SECRET falls back for
+        // mailserver-drive-native-1 via verify_drive, while rejecting authserver-hmac-1 user JWTs.
+        let secret = "0123456789abcdef0123456789abcdef";
+        let std_vars = HashMap::from([("JWT_SECRET", secret)]);
         let std_env = |k: &str| std_vars.get(k).map(|v| (*v).to_owned());
-        let legacy_ok = build_legacy_jwks(&std_env, true).expect("legacy standard jwks");
+        let colocated_ok = build_legacy_jwks(&std_env, true).expect("co-located standard jwks");
         assert!(
-            legacy_ok.legacy_keys().is_some(),
-            "legacy mode with allow_private_keys = true must load JWT_SECRET"
+            colocated_ok.profile_keys().is_some(),
+            "co-located mode with allow_private_keys = true must load JWT_SECRET fallback for Drive-native"
+        );
+
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+        use ring::hmac;
+        let sign_hs = |header_json: &str, claims_json: &str| {
+            let h = URL_SAFE_NO_PAD.encode(header_json);
+            let p = URL_SAFE_NO_PAD.encode(claims_json);
+            let signed = format!("{h}.{p}");
+            let sig = hmac::sign(
+                &hmac::Key::new(hmac::HMAC_SHA256, secret.as_bytes()),
+                signed.as_bytes(),
+            );
+            format!("{signed}.{}", URL_SAFE_NO_PAD.encode(sig.as_ref()))
+        };
+        let drive_tok = sign_hs(
+            r#"{"alg":"HS256","kid":"mailserver-drive-native-1","typ":"JWT"}"#,
+            r#"{"uid":7,"email":"u@x.test","typ":"access","scp":"drive","iss":"mailserver","aud":["mailserver-gateway"],"iat":1700000000,"exp":4102444800}"#,
+        );
+        let auth_hmac_tok = sign_hs(
+            r#"{"alg":"HS256","kid":"authserver-hmac-1","typ":"JWT"}"#,
+            r#"{"uid":7,"email":"u@x.test","typ":"access","iss":"mailserver","aud":["mailserver-gateway"],"iat":1700000000,"exp":4102444800}"#,
+        );
+        let now = 1_800_000_000.0;
+        assert!(
+            setjoin_authz::token::verify_drive(&drive_tok, "mailserver", now, &*colocated_ok)
+                .await
+                .is_some(),
+            "co-located JWT_SECRET fallback must validate mailserver-drive-native-1 via verify_drive"
+        );
+        assert!(
+            setjoin_authz::token::verify(&drive_tok, "mailserver", now, &*colocated_ok)
+                .await
+                .is_none(),
+            "mailserver-drive-native-1 must be rejected off-Drive"
+        );
+        assert!(
+            setjoin_authz::token::verify_drive(&auth_hmac_tok, "mailserver", now, &*colocated_ok)
+                .await
+                .is_none(),
+            "authserver-hmac-1 user JWTs must be rejected even on co-located nodes"
         );
     }
 }

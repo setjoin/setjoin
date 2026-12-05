@@ -36,64 +36,50 @@ describe('E4-I mail migrations', () => {
 	});
 
 	it('plans fresh, v1 and current stores; refuses ahead, downgrade, unknown, foreign and forged manifests', () => {
-		const fresh = planMigration({ version: 0, needsLegacyEligibilityReplay: false }, 2);
+		const fresh = planMigration({ version: 0 }, 2);
 		expect(fresh.kind).toBe('ok');
-		const current = planMigration({ version: 2, needsLegacyEligibilityReplay: false }, 2);
-		expect(current).toEqual({ kind: 'ok', steps: [], legacyReplays: [] });
-		expect(planMigration({ version: 2, needsLegacyEligibilityReplay: false }, 3)).toEqual({ kind: 'refused', reason: 'ahead-version' });
-		expect(planMigration({ version: 2, needsLegacyEligibilityReplay: false }, 1)).toEqual({ kind: 'refused', reason: 'downgrade' });
-		expect(planMigration({ version: 0, needsLegacyEligibilityReplay: false }, Number.NaN)).toEqual({ kind: 'refused', reason: 'unknown-version' });
-		expect(planMigration({ version: 0, needsLegacyEligibilityReplay: false }, 2, MAIL_MIGRATION_MANIFEST, 'drive')).toEqual({ kind: 'refused', reason: 'foreign-app' });
+		const current = planMigration({ version: 2 }, 2);
+		expect(current).toEqual({ kind: 'ok', steps: [] });
+		expect(planMigration({ version: 2 }, 3)).toEqual({ kind: 'refused', reason: 'ahead-version' });
+		expect(planMigration({ version: 2 }, 1)).toEqual({ kind: 'refused', reason: 'downgrade' });
+		expect(planMigration({ version: 0 }, Number.NaN)).toEqual({ kind: 'refused', reason: 'unknown-version' });
+		expect(planMigration({ version: 0 }, 2, MAIL_MIGRATION_MANIFEST, 'drive')).toEqual({ kind: 'refused', reason: 'foreign-app' });
 		const forged = { ...MAIL_MIGRATION_MANIFEST, schemaVersion: 99 } as unknown as MailMigrationManifest;
-		expect(planMigration({ version: 0, needsLegacyEligibilityReplay: false }, 2, forged)).toEqual({ kind: 'refused', reason: 'digest-mismatch' });
+		expect(planMigration({ version: 0 }, 2, forged)).toEqual({ kind: 'refused', reason: 'digest-mismatch' });
 	});
 
-	it('legacy dev stores replay the U6 eligibility upgrade inside the plan', () => {
-		const legacy = planMigration({ version: 0, needsLegacyEligibilityReplay: true }, 2);
-		expect(legacy.kind).toBe('ok');
-		if (legacy.kind === 'ok') {
-			expect(legacy.legacyReplays).toHaveLength(1);
-			expect(legacy.legacyReplays[0]).toContain('ALTER TABLE recovery_artifacts');
-		}
-	});
-
-	it('detects fresh, legacy, v1, partial-v2 and v2 stores from sqlite_master DDL', async () => {
-		expect(await detectMailSchemaVersion(fakeDb([]))).toEqual({ version: 0, needsLegacyEligibilityReplay: false });
-		expect(await detectMailSchemaVersion(fakeDb([
-			{ name: 'recovery_artifacts', sql: 'CREATE TABLE recovery_artifacts (artifact_identity TEXT)' },
-		]))).toEqual({ version: 0, needsLegacyEligibilityReplay: true });
+	it('detects fresh, v1, partial-v2 and v2 stores from sqlite_master DDL', async () => {
+		expect(await detectMailSchemaVersion(fakeDb([]))).toEqual({ version: 0 });
 		expect(await detectMailSchemaVersion(fakeDb([
 			{ name: 'recovery_artifacts', sql: 'CREATE TABLE recovery_artifacts (artifact_identity TEXT, eligibility TEXT)' },
-		]))).toEqual({ version: 1, needsLegacyEligibilityReplay: false });
+		]))).toEqual({ version: 1 });
 		// Either optional-work table ALONE is an interrupted v2: it must recover
 		// by replaying the v2 step, so detection reports v1 (Astra finding: v2
 		// detected from either table prevented partial-migration recovery).
 		expect(await detectMailSchemaVersion(fakeDb([
 			{ name: 'recovery_artifacts', sql: 'CREATE TABLE recovery_artifacts (eligibility TEXT)' },
 			{ name: 'optional_jobs', sql: 'CREATE TABLE optional_jobs (job_id TEXT)' },
-		]))).toEqual({ version: 1, needsLegacyEligibilityReplay: false });
+		]))).toEqual({ version: 1 });
 		expect(await detectMailSchemaVersion(fakeDb([
 			{ name: 'recovery_artifacts', sql: 'CREATE TABLE recovery_artifacts (eligibility TEXT)' },
 			{ name: 'attachment_transfers', sql: 'CREATE TABLE attachment_transfers (job_id TEXT)' },
-		]))).toEqual({ version: 1, needsLegacyEligibilityReplay: false });
+		]))).toEqual({ version: 1 });
 		// v2 requires BOTH optional-work tables.
 		expect(await detectMailSchemaVersion(fakeDb([
 			{ name: 'recovery_artifacts', sql: 'CREATE TABLE recovery_artifacts (eligibility TEXT)' },
 			{ name: 'optional_jobs', sql: 'CREATE TABLE optional_jobs (job_id TEXT)' },
 			{ name: 'attachment_transfers', sql: 'CREATE TABLE attachment_transfers (job_id TEXT)' },
-		]))).toEqual({ version: 2, needsLegacyEligibilityReplay: false });
+		]))).toEqual({ version: 2 });
 	});
 
 	it('composes legacy one-shot SQL per detected generation', () => {
-		const fresh = legacySchemaInitSql({ version: 0, needsLegacyEligibilityReplay: false });
+		const fresh = legacySchemaInitSql({ version: 0 });
 		expect(fresh).toContain('CREATE TABLE IF NOT EXISTS messages');
 		expect(fresh).toContain('eligibility TEXT NOT NULL');
 		expect(fresh).toContain('CREATE TABLE IF NOT EXISTS optional_jobs');
 		expect(fresh).toContain('CREATE TABLE IF NOT EXISTS attachment_transfers');
 		expect(fresh).not.toContain('ALTER TABLE');
-		const legacyDev = legacySchemaInitSql({ version: 0, needsLegacyEligibilityReplay: true });
-		expect(legacyDev).toContain("ALTER TABLE recovery_artifacts ADD COLUMN eligibility TEXT NOT NULL DEFAULT 'received'");
-		expect(legacySchemaInitSql({ version: 2, needsLegacyEligibilityReplay: false })).toBe('');
+		expect(legacySchemaInitSql({ version: 2 })).toBe('');
 	});
 
 	it('job/transfer tables stay content-minimal (no bearer, subject, URL, or location columns)', () => {
@@ -149,10 +135,10 @@ describe('E4-I mail migrations', () => {
 			MAIL_MIGRATION_MANIFEST.steps[1].statements[0], // optional_jobs only
 		].map((statement) => `${statement};`).join('\n');
 		await bridge.execSchemaInit!('mail', partialSql);
-		expect(await detectMailSchemaVersion(bridge)).toEqual({ version: 1, needsLegacyEligibilityReplay: false });
+		expect(await detectMailSchemaVersion(bridge)).toEqual({ version: 1 });
 		const result = await applyMailMigrations(bridge);
 		expect(result.via).toBe('migrateStore');
-		expect(await detectMailSchemaVersion(bridge)).toEqual({ version: 2, needsLegacyEligibilityReplay: false });
+		expect(await detectMailSchemaVersion(bridge)).toEqual({ version: 2 });
 	});
 
 	it('migrations NEVER send DDL through transactionBatch (frozen N66 batch contract)', async () => {

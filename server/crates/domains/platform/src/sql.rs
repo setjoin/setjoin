@@ -1819,10 +1819,9 @@ pub const WEBHOOKS_DELETE: SqlContract = SqlContract {
 pub const WEBHOOKS_ROTATE_READ: SqlContract = SqlContract {
     id: "platform.webhooks_rotate_read",
     domain: "platform",
-    sql: "SELECT secret, secret_enc, secret_key_id FROM webhook_subscriptions WHERE id = $1 AND user_id = $2",
+    sql: "SELECT secret_enc, secret_key_id FROM webhook_subscriptions WHERE id = $1 AND user_id = $2",
     params: &[Type::INT8, Type::INT8],
     columns: &[
-        ColumnSpec::named("secret", Type::TEXT),
         ColumnSpec::named("secret_enc", Type::BYTEA),
         ColumnSpec::named("secret_key_id", Type::TEXT),
     ],
@@ -1838,9 +1837,8 @@ pub const WEBHOOKS_ROTATE_UPDATE: SqlContract = SqlContract {
           SET prev_secret = NULL, prev_secret_enc = $3::bytea, prev_secret_key_id = $4::text, \
               secret = NULL, secret_enc = $5::bytea, secret_key_id = $4::text \
           WHERE id = $1::bigint AND user_id = $2::bigint \
-            AND secret IS NOT DISTINCT FROM $6::text \
-            AND secret_enc IS NOT DISTINCT FROM $7::bytea \
-            AND secret_key_id IS NOT DISTINCT FROM $8::text \
+            AND secret_enc IS NOT DISTINCT FROM $6::bytea \
+            AND secret_key_id IS NOT DISTINCT FROM $7::text \
           RETURNING id",
     params: &[
         Type::INT8,
@@ -1848,7 +1846,6 @@ pub const WEBHOOKS_ROTATE_UPDATE: SqlContract = SqlContract {
         Type::BYTEA,
         Type::TEXT,
         Type::BYTEA,
-        Type::TEXT,
         Type::BYTEA,
         Type::TEXT,
     ],

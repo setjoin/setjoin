@@ -144,12 +144,14 @@ async fn ews_basic_auth_fallback_succeeds_over_https() -> Result<(), common::Box
         let rcgen::CertifiedKey { cert, signing_key } =
             rcgen::generate_simple_self_signed(vec!["ews.mbox7.test".into()])?;
         let ca = cert.pem();
-        let config = rustls::ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(
-                vec![cert.der().clone()],
-                PrivatePkcs8KeyDer::from(signing_key.serialize_der()).into(),
-            )?;
+        let config =
+            rustls::ServerConfig::builder_with_provider(setjoin_tls::standard_server_provider())
+                .with_safe_default_protocol_versions()?
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![cert.der().clone()],
+                    PrivatePkcs8KeyDer::from(signing_key.serialize_der()).into(),
+                )?;
         let acceptor = TlsAcceptor::from(Arc::new(config));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
@@ -238,6 +240,7 @@ async fn ews_basic_auth_fallback_succeeds_over_https() -> Result<(), common::Box
             }
         });
 
+        setjoin_tls::install_default_provider();
         let client = reqwest::Client::builder()
             .no_proxy()
             .http1_only()

@@ -314,7 +314,7 @@ state so an old build cannot turn a small source sync into a multi-gigabyte copy
 
 ```text
 .git node_modules target test-results .claude .svelte-kit coverage
-/build/ /clients/desktop/src-tauri/gen/ /clients/desktop/electron/release/
+/build/ /clients/desktop/electron/release/
 /webmail/build/ /gateway /authserver/authserverd /asrbot/asrbotd
 /mailctl/mailctl
 ```

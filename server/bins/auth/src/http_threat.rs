@@ -82,19 +82,6 @@ impl Staged {
     pub(super) fn method(&self) -> &Method {
         &self.parts.method
     }
-
-    /// Request headers, for preflight session/header forwarding before admission.
-    pub(super) fn headers(&self) -> &hyper::HeaderMap {
-        &self.parts.headers
-    }
-
-    /// The whole original request, for a preflight forward before any admission effect.
-    pub(super) fn into_request(self) -> Request<Body> {
-        match self.stage {
-            Stage::Pass(input) => Request::from_parts(self.parts, input),
-            Stage::Read { raw, .. } => Request::from_parts(self.parts, body(raw)),
-        }
-    }
 }
 
 impl AuthServer {
@@ -197,17 +184,10 @@ impl AuthServer {
         if token.is_empty() {
             return String::new();
         }
-        let Ok(legacy) = setjoin_authz::legacy_jwt::LegacyKeys::from_pem(
-            self.config.secret.as_bytes(),
-            &["authserver-hmac-1"],
-            self.config.sm2_pem.as_deref(),
-        ) else {
-            return String::new();
-        };
         setjoin_identity::session::Session::verify(
             &token,
             self.keys.as_deref(),
-            &legacy,
+            self.legacy.as_ref(),
             &self.config.issuer,
         )
         .filter(|s| s.text("typ") == "refresh")

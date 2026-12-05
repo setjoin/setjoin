@@ -200,13 +200,12 @@ async fn lost_link(kind: &str, cut: wire::CommitCut) -> Result<(), Err> {
         let clean_worker=setjoin_pg::ScopedExecutor::from_dsn(&db.dsn,4).map_err(|e|e.0)?;
         let clean_db=setjoin_pg::AuthDb::from_executors(clean.clone(),clean_worker);
         let keys=setjoin_authz::signing_keys::KeySet::load(&clean,fixture()["secret"].as_str().unwrap().as_bytes(),setjoin_config_secret::CryptoProfile::Standard).await?;
-        let legacy=setjoin_authz::legacy_jwt::LegacyKeys::from_pem(fixture()["secret"].as_str().unwrap().as_bytes(),&["authserver-hmac-1"],None).map_err(str::to_owned)?;
-        let proof=setjoin_identity::session::Session::verify(&env.token,Some(&keys),&legacy,"mailserver").ok_or("fresh link session verification")?;
+        let proof=setjoin_identity::session::Session::verify(&env.token,Some(&keys),None,"mailserver").ok_or("fresh link session verification")?;
         let operation_kind=if kind=="begin"{setjoin_identity::rp::Operation::LinkBegin}else{setjoin_identity::rp::Operation::LinkFinish};
         let committed=cut==wire::CommitCut::AfterCommit;
         if setjoin_identity::rp::lookup_session(&clean_db,&proof,operation,operation_kind).await.map_err(|e|e.message)?!=committed{return Err("link receipt disagrees with COMMIT".into());}
         let email:String=env.base.c.query_one("SELECT email FROM users WHERE id=$1",&[&env.b.user]).await?.get(0);let raw=settlement::session_token(env.b.user,&email,"aal2").await?;
-        let foreign=setjoin_identity::session::Session::verify(&raw,Some(&keys),&legacy,"mailserver").ok_or("foreign signature verification")?;
+        let foreign=setjoin_identity::session::Session::verify(&raw,Some(&keys),None,"mailserver").ok_or("foreign signature verification")?;
         if setjoin_identity::rp::lookup_session(&clean_db,&foreign,operation,operation_kind).await.unwrap_or(false){return Err("foreign link principal observed receipt".into());}
         let effects=env.effects().await?;
         let expected_links=if kind=="finish"&&committed{1}else{0};let expected_elevations=if kind=="finish"||committed{1}else{0};

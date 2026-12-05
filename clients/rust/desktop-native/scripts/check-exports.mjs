@@ -44,7 +44,7 @@ const expected = [
 	'vaultGenerateTotp',
 	'vaultIsUnlocked',
 	'vaultListTotp',
-	'vaultUnlock',
+	'vaultOpen',
 ].sort();
 
 const actual = Object.keys(binding).sort();

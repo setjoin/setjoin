@@ -58,7 +58,6 @@ impl OfflineCore {
     }
 }
 
-#[uniffi::export]
 impl OfflineCore {
     /// Begin or resume a write for one declared digest/size. Returns a stable
     /// handle and acknowledged offset; only bounded chunks cross the bridge.

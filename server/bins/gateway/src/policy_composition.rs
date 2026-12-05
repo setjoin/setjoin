@@ -408,7 +408,7 @@ where
 mod tests {
     use super::*;
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-    use hmac::{Hmac, Mac};
+    use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_FIXED_SIGNING};
     use serde_json::json;
     use setjoin_authz::{
         groups::CaGroupId,
@@ -421,32 +421,40 @@ mod tests {
         ids::{ActorId, Digest, Generation, MailboxId, OperationId},
     };
     use setjoin_pg::{AuditEvent, CommandOutcome};
-    use sha2::Sha256;
     use std::{
         net::{IpAddr, Ipv4Addr},
+        sync::OnceLock,
         time::{Duration, Instant, SystemTime, UNIX_EPOCH},
     };
 
     const TEST_ISSUER: &str = "https://auth.gateway-546a.test";
-    const TEST_SECRET: &[u8] = b"gateway-546a-composition-secret-key!";
+    const TEST_KID: &str = "es256-546a";
 
-    struct TestKeys(setjoin_authz::legacy_jwt::LegacyKeys);
+    fn test_keypair() -> &'static EcdsaKeyPair {
+        static KP: OnceLock<EcdsaKeyPair> = OnceLock::new();
+        KP.get_or_init(|| {
+            let rng = ring::rand::SystemRandom::new();
+            let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng)
+                .expect("pkcs8");
+            EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref(), &rng)
+                .expect("keypair")
+        })
+    }
+
+    struct TestKeys(setjoin_authz::es256::VerifyingKey);
 
     impl TestKeys {
         fn new() -> Self {
             Self(
-                setjoin_authz::legacy_jwt::LegacyKeys::new(TEST_SECRET, &["hs256-546a"], None)
-                    .unwrap(),
+                setjoin_authz::es256::VerifyingKey::from_sec1(test_keypair().public_key().as_ref())
+                    .expect("verifying key"),
             )
         }
     }
 
     impl KeySource for TestKeys {
-        async fn key(&self, _kid: &str) -> Option<setjoin_authz::es256::VerifyingKey> {
-            None
-        }
-        fn legacy_keys(&self) -> Option<&setjoin_authz::legacy_jwt::LegacyKeys> {
-            Some(&self.0)
+        async fn key(&self, kid: &str) -> Option<setjoin_authz::es256::VerifyingKey> {
+            (kid == TEST_KID).then_some(self.0)
         }
     }
 
@@ -455,7 +463,7 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_secs() as i64;
-        let header = URL_SAFE_NO_PAD.encode(r#"{"alg":"HS256","typ":"JWT","kid":"hs256-546a"}"#);
+        let header = URL_SAFE_NO_PAD.encode(r#"{"alg":"ES256","typ":"JWT","kid":"es256-546a"}"#);
         let payload = URL_SAFE_NO_PAD.encode(
             json!({
                 "iss": TEST_ISSUER,
@@ -469,10 +477,11 @@ mod tests {
             .to_string(),
         );
         let signing_input = format!("{header}.{payload}");
-        let mut mac = Hmac::<Sha256>::new_from_slice(TEST_SECRET).unwrap();
-        mac.update(signing_input.as_bytes());
-        let sig = URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes());
-        format!("{signing_input}.{sig}")
+        let rng = ring::rand::SystemRandom::new();
+        let sig = test_keypair()
+            .sign(&rng, signing_input.as_bytes())
+            .expect("sign");
+        format!("{signing_input}.{}", URL_SAFE_NO_PAD.encode(sig.as_ref()))
     }
 
     #[tokio::test]

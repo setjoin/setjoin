@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from 'vitest';
-import { render, fireEvent } from '@testing-library/svelte';
+import { render, fireEvent, waitFor } from '@testing-library/svelte';
 import TermsAcceptance from './TermsAcceptance.svelte';
 
 const tou = (over = {}) => ({ id: 1, name: 'AUP', version: 2, body_md: '# Hi', require_scroll: true, ...over });
@@ -38,7 +38,7 @@ describe('TermsAcceptance', () => {
     const fetchMock = vi.fn().mockResolvedValue({ ok: true, status: 204 });
     vi.stubGlobal('fetch', fetchMock);
     const onAllAccepted = vi.fn();
-    const { getByRole, getByText } = render(TermsAcceptance, {
+    const { getByRole, getByText, findByText } = render(TermsAcceptance, {
       props: { pending: [tou({ id: 1, require_scroll: false }), tou({ id: 9, name: 'Privacy', require_scroll: false })], onAllAccepted }
     });
     expect(getByText(/1 of 2/i)).toBeTruthy();
@@ -46,9 +46,9 @@ describe('TermsAcceptance', () => {
     expect(fetchMock).toHaveBeenCalledWith('/terms/accept', expect.objectContaining({
       method: 'POST', body: JSON.stringify({ tou_id: 1, version: 2 })
     }));
-    expect(getByText(/2 of 2/i)).toBeTruthy();
+    expect(await findByText(/2 of 2/i)).toBeTruthy();
     await fireEvent.click(getByRole('button', { name: /accept/i }));
-    expect(onAllAccepted).toHaveBeenCalled();
+    await waitFor(() => expect(onAllAccepted).toHaveBeenCalled());
   });
 
   it('shows an inline error with Reload on a stale 409', async () => {
@@ -58,6 +58,16 @@ describe('TermsAcceptance', () => {
     const alert = await findByRole('alert');
     expect(alert.textContent?.toLowerCase()).toContain('updated');
     expect(getByRole('button', { name: /reload/i })).toBeTruthy();
+  });
+
+  it('shows an inline error without redirecting to /login on 401', async () => {
+    const startHref = window.location.href;
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: false, status: 401 }));
+    const { getByRole, findByRole } = render(TermsAcceptance, { props: { pending: [tou({ require_scroll: false })] } });
+    await fireEvent.click(getByRole('button', { name: /accept/i }));
+    const alert = await findByRole('alert');
+    expect(alert.textContent?.toLowerCase()).toContain('updated');
+    expect(window.location.href).toBe(startHref);
   });
 
   it('decline opens a confirm and signs out', async () => {

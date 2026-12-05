@@ -236,6 +236,7 @@ async fn hms_send(app: &str, secret: &str, device: &str, payload: &[u8]) -> Resu
     let token = hms_oauth(app, secret).await.map_err(|e| scrub(&e))?;
     let body = serde_json::json!({"message":{"token":[device],"data":hex(payload),"android":{"urgency":"HIGH"}}});
     let endpoint = format!("https://push-api.cloud.huawei.com/v3/{app}/messages:send");
+    setjoin_tls::install_default_provider();
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(10))
         .build()
@@ -290,6 +291,7 @@ async fn fcm_send(
         "https://fcm.googleapis.com/v1/projects/{}/messages:send",
         sa["project_id"].as_str().unwrap_or_default()
     );
+    setjoin_tls::install_default_provider();
     let response = reqwest::Client::new()
         .post(endpoint)
         .bearer_auth(&token.as_ref().unwrap().value)
@@ -348,6 +350,7 @@ fn scrub(input: &str) -> String {
 }
 
 async fn hms_oauth(app: &str, secret: &str) -> Result<String, String> {
+    setjoin_tls::install_default_provider();
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(10))
         .build()
@@ -427,6 +430,7 @@ async fn fcm_oauth(sa: &serde_json::Value) -> Result<Token, String> {
     )
     .map_err(|_| "could not sign JWT")?;
     let assertion = format!("{unsigned}.{}", URL_SAFE_NO_PAD.encode(signature));
+    setjoin_tls::install_default_provider();
     let response = reqwest::Client::new()
         .post(endpoint)
         .form(&[

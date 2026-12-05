@@ -84,6 +84,7 @@ impl Api {
         self
     }
     pub fn at_server(server: &str) -> Result<Self, String> {
+        setjoin_tls::install_default_provider();
         Ok(Self {
             server: server.into(),
             token: String::new(),
@@ -109,6 +110,7 @@ impl Api {
             } else {
                 cfg.auth.token
             });
+        setjoin_tls::install_default_provider();
         Ok(Self {
             server,
             token,

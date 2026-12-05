@@ -2,7 +2,7 @@
 
 <script lang="ts">
 	import { adminDNSGenerate, adminDNSVerify, type DNSRecords, type DNSHealth, adminGetTLSPolicy, adminPutTLSPolicy, type TLSPolicy } from '$lib/admin/client';
-	import { Card, Button, Badge, Input, Radio, EmptyState, Tag } from '$lib/components/ui';
+	import { Card, Button, Badge, Input, Radio, Checkbox, EmptyState, Tag } from '$lib/components/ui';
 
 	let domain = $state('');
 	let records = $state<DNSRecords | null>(null);
@@ -47,7 +47,8 @@
 	async function loadTLSPolicy() {
 		tlsPolicyError = '';
 		try {
-			tlsPolicy = await adminGetTLSPolicy();
+			const res = await adminGetTLSPolicy();
+			tlsPolicy = { ...res, pqc_enabled: res.pqc_enabled ?? true };
 			tlsPolicyLoaded = true;
 		} catch (e) {
 			tlsPolicyError = (e as Error).message;
@@ -98,9 +99,14 @@
 		tlsPolicy = { ...tlsPolicy, skip_domains: tlsPolicy.skip_domains.filter(v => v !== d) };
 	}
 
-	function setGlobalMode(mode: string) {
+	function setGlobalMode(mode: TLSPolicy['global_mode']) {
 		if (!tlsPolicy) return;
-		tlsPolicy = { enforce_domains: tlsPolicy.enforce_domains, skip_domains: tlsPolicy.skip_domains, global_mode: mode };
+		tlsPolicy = { ...tlsPolicy, global_mode: mode };
+	}
+
+	function setPqcEnabled(enabled: boolean) {
+		if (!tlsPolicy) return;
+		tlsPolicy = { ...tlsPolicy, pqc_enabled: enabled };
 	}
 
 	$effect(() => {
@@ -196,6 +202,18 @@
 						<Radio name="tls-mode" value="opportunistic" checked={tlsPolicy.global_mode === 'opportunistic'} label="Opportunistic" onchange={() => setGlobalMode('opportunistic')} />
 						<Radio name="tls-mode" value="enforce" checked={tlsPolicy.global_mode === 'enforce'} label="Enforce" onchange={() => setGlobalMode('enforce')} />
 					</div>
+				</div>
+
+				<div class="sj-tls-section">
+					<Checkbox
+						id="outbound-tls-pqc"
+						checked={tlsPolicy.pqc_enabled ?? true}
+						label="Post-quantum hybrid TLS (X25519MLKEM768)"
+						onchange={(e) => setPqcEnabled(e.currentTarget.checked)}
+					/>
+					<p class="sj-pqc-hint">
+						Offer hybrid X25519MLKEM768 key exchange on outbound STARTTLS with automatic classical fallback when middleboxes stall or reject large ClientHello messages. Host environment variable <code>TLS_PQC=0</code> overrides this setting.
+					</p>
 				</div>
 
 				<div class="sj-tls-section">
@@ -449,5 +467,10 @@
 		font-size: var(--text-xs);
 		color: var(--text-tertiary);
 		margin: 0;
+	}
+	.sj-pqc-hint {
+		font-size: var(--text-sm);
+		color: var(--text-caption);
+		margin: var(--space-1) 0 0;
 	}
 </style>

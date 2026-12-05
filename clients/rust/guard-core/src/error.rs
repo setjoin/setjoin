@@ -1,7 +1,6 @@
 use thiserror::Error;
 
-#[derive(Debug, Error, uniffi::Error)]
-#[uniffi(flat_error)]
+#[derive(Debug, Error)]
 pub enum GuardError {
     #[error("invalid uri: {0}")]
     InvalidUri(String),
@@ -11,8 +10,6 @@ pub enum GuardError {
     Crypto(String),
     #[error("not found")]
     NotFound,
-    #[error("wrong passphrase")]
-    WrongPassphrase,
     /// Secure-store KEK invalidated (biometric enrolment changed) — open fell back to device-unlock; UI should offer re-enrol.
     #[error("secure store invalidated")]
     BiometricInvalidated,

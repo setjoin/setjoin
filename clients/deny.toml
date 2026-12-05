@@ -1,6 +1,5 @@
-# Third-party licence policy for the clients Rust workspaces (clients/Cargo.toml
-# and clients/desktop/src-tauri/Cargo.toml). Same allow-list as
-# server/deny.toml plus CDLA-Permissive-2.0, the permissive data licence of
+# Third-party licence policy for the clients Rust workspace (clients/Cargo.toml).
+# Same allow-list as server/deny.toml plus CDLA-Permissive-2.0, the permissive
 # webpki-roots / webpki-root-certs (Mozilla CA roots), which only the clients
 # graphs pull in. Setjoin's own crates are PolyForm-Noncommercial-1.0.0 (root
 # LICENSE); they set `publish = false`, so [licenses.private] skips them.

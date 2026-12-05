@@ -63,6 +63,23 @@ pub fn body(text: impl Into<Bytes>) -> Body {
         .boxed()
 }
 
+/// Build a pure-rustls TLS acceptor backed by [`setjoin_tls::ReloadingPem`]
+/// with an explicit PQC toggle so certificate renewals take effect on new
+/// handshakes without restarting `setjoin-auth` or `setjoind` (#559, #750).
+pub fn load_reloading_tls_config_with_pqc(
+    cert_path: &str,
+    key_path: &str,
+    pqc: bool,
+) -> Result<tokio_rustls::TlsAcceptor, String> {
+    let mut tls = setjoin_tls::reloading_server_config_raw(
+        std::path::Path::new(cert_path),
+        std::path::Path::new(key_path),
+        pqc,
+    )?;
+    tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    Ok(tokio_rustls::TlsAcceptor::from(Arc::new(tls)))
+}
+
 pub(crate) fn finish_response(
     builder: hyper::http::response::Builder,
     payload: Body,
@@ -151,20 +168,12 @@ pub(crate) fn transition_conflict(path: &str) -> Response<Body> {
 
 /// Build a pure-rustls TLS acceptor backed by [`setjoin_tls::ReloadingPem`] so
 /// certificate renewals take effect on new handshakes without restarting
-/// `setjoin-auth` or `setjoind` (#559).
+/// `setjoin-auth` or `setjoind` (#559, #750).
 pub fn load_reloading_tls_config(
     cert_path: &str,
     key_path: &str,
 ) -> Result<tokio_rustls::TlsAcceptor, String> {
-    let resolver = Arc::new(setjoin_tls::ReloadingPem::load(cert_path, key_path)?);
-    let provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
-    let mut tls = tokio_rustls::rustls::ServerConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(|e| format!("auth TLS protocol config: {e}"))?
-        .with_no_client_auth()
-        .with_cert_resolver(resolver);
-    tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-    Ok(tokio_rustls::TlsAcceptor::from(Arc::new(tls)))
+    load_reloading_tls_config_with_pqc(cert_path, key_path, setjoin_tls::pqc_enabled())
 }
 /// Request-body cap shared by every JSON route (the mutant restores Go's none for
 /// the owner-approved #491 fix test).
@@ -192,7 +201,7 @@ pub struct AuthServer {
     pre_auth_pool: Option<setjoin_pg::AdminWorkerPool>,
     device_resolver: setjoin_authz::device::DeviceResolver,
     keys: Option<Arc<setjoin_authz::signing_keys::KeySet>>,
-    legacy: Option<setjoin_authz::legacy_jwt::LegacyKeys>,
+    legacy: Option<setjoin_authz::profile_jwt::ProfileKeys>,
     config: Config,
     revocations: revocations::Revocations,
     dpop_replay: setjoin_authz::dpop::ReplayCache,
@@ -302,6 +311,7 @@ impl AuthServer {
         reply
     }
     pub fn new(exec: setjoin_pg::ScopedExecutor) -> Self {
+        setjoin_tls::install_default_provider();
         let auth_db = setjoin_pg::AuthDb::from_executors(exec.clone(), exec.clone());
         let app_db = auth_db.clone();
         let pre_auth_pool = exec.try_worker_pool().map(|w| w.admin_pool());
@@ -348,6 +358,7 @@ impl AuthServer {
         &self.auth_db
     }
     pub async fn load(exec: setjoin_pg::ScopedExecutor, config: Config) -> Result<Self, String> {
+        setjoin_tls::install_default_provider();
         Self::load_with_rp_http(
             exec,
             config,
@@ -371,6 +382,7 @@ impl AuthServer {
         config: Config,
         http: Arc<dyn setjoin_identity::rp::Http>,
     ) -> Result<Self, String> {
+        setjoin_tls::install_default_provider();
         boxed(|| Self::load_inner(exec, None, config, http, false)).await
     }
     async fn load_inner(
@@ -400,12 +412,14 @@ impl AuthServer {
         } else {
             None
         };
-        let legacy = setjoin_authz::legacy_jwt::LegacyKeys::from_pem(
-            config.secret.as_bytes(),
-            &["authserver-hmac-1"],
-            pem,
-        )
-        .map_err(str::to_owned)?;
+        let legacy = if let Some(pem) = pem {
+            Some(
+                setjoin_authz::profile_jwt::ProfileKeys::from_pem(Some(pem), None)
+                    .map_err(str::to_owned)?,
+            )
+        } else {
+            None
+        };
         let keys = setjoin_authz::signing_keys::KeySet::load(
             &exec,
             config.secret.as_bytes(),
@@ -603,7 +617,7 @@ impl AuthServer {
             pre_auth_pool,
             device_resolver,
             keys: Some(Arc::new(keys)),
-            legacy: Some(legacy),
+            legacy,
             config,
             unified,
         })
@@ -1340,27 +1354,16 @@ impl AuthServer {
                 json!({"error":"email, reset_token, and new_password are required"}),
             );
         }
-        let legacy = setjoin_authz::legacy_jwt::LegacyKeys::from_pem(
-            self.config.secret.as_bytes(),
-            &["authserver-hmac-1"],
-            self.config.sm2_pem.as_deref(),
+        let Some(proof) = setjoin_identity::session::Session::verify(
+            token,
+            self.keys.as_deref(),
+            self.legacy.as_ref(),
+            &self.config.issuer,
         )
-        .ok();
-        let Some(proof) = legacy
-            .as_ref()
-            .and_then(|k| {
-                setjoin_identity::session::Session::verify(
-                    token,
-                    self.keys.as_deref(),
-                    k,
-                    &self.config.issuer,
-                )
-            })
-            .filter(|s| {
-                s.text("typ") == "password_reset"
-                    && setjoin_authz::address::equal_fold(s.text("email"), email)
-            })
-        else {
+        .filter(|s| {
+            s.text("typ") == "password_reset"
+                && setjoin_authz::address::equal_fold(s.text("email"), email)
+        }) else {
             return Self::json_no_store(401, json!({"error":"invalid or expired reset token"}));
         };
         let op = uuid::Uuid::new_v4();
@@ -1418,24 +1421,13 @@ impl AuthServer {
             Err(_) => return Self::failure(400, "invalid JSON", &path),
         };
         let token = input.get("refresh_token").map_or("", String::as_str);
-        let legacy = setjoin_authz::legacy_jwt::LegacyKeys::from_pem(
-            self.config.secret.as_bytes(),
-            &["authserver-hmac-1"],
-            self.config.sm2_pem.as_deref(),
+        let Some(session) = setjoin_identity::session::Session::verify(
+            token,
+            self.keys.as_deref(),
+            self.legacy.as_ref(),
+            &self.config.issuer,
         )
-        .ok();
-        let Some(session) = legacy
-            .as_ref()
-            .and_then(|legacy| {
-                setjoin_identity::session::Session::verify(
-                    token,
-                    self.keys.as_deref(),
-                    legacy,
-                    &self.config.issuer,
-                )
-            })
-            .filter(|s| s.text("typ") == "refresh")
-        else {
+        .filter(|s| s.text("typ") == "refresh") else {
             return Self::failure(401, "invalid or revoked refresh token", &path);
         };
         let hash = Sha256::digest(token.as_bytes()).to_vec();
@@ -1809,26 +1801,16 @@ impl AuthServer {
     }
     fn sign(&self, claims: &Value) -> Result<String, String> {
         let text = claims.to_string();
-        if self.config.signing_alg == "ES256" {
-            return self
-                .keys
-                .as_ref()
-                .ok_or("signing keys unavailable")?
-                .sign(&text);
-        }
-        if matches!(
-            self.config.profile,
-            setjoin_config_secret::CryptoProfile::Smx
-                | setjoin_config_secret::CryptoProfile::Hybrid
-        ) {
+        if self.config.effective_signing_alg() == "SM2" {
             if let Some(pem) = &self.config.sm2_pem {
-                return setjoin_authz::legacy_jwt::sign_sm2(pem, &text).map_err(str::to_owned);
+                return setjoin_authz::profile_jwt::sign_sm2(pem, &text).map_err(str::to_owned);
             }
+            return Err("SM2 signing requested without SM2_PRIVATE_KEY_FILE".into());
         }
-        Ok(setjoin_authz::legacy_jwt::sign_hs256(
-            self.config.secret.as_bytes(),
-            &text,
-        ))
+        self.keys
+            .as_ref()
+            .ok_or("signing keys unavailable")?
+            .sign(&text)
     }
     // shared/middleware/csrf.go: malformed proxy values fall back to the
     // actual connection/Host, including a direct TLS deployment.
@@ -2424,50 +2406,47 @@ mod unit_tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_secs_f64();
-        let sm2_keys = setjoin_authz::legacy_jwt::LegacyKeys::from_pem(
-            secret.as_bytes(),
-            &["authserver-hmac-1"],
-            Some(&pem),
-        )
-        .expect("sm2 keys");
+        let sm2_keys = setjoin_authz::profile_jwt::ProfileKeys::from_pem(Some(&pem), None)
+            .expect("sm2 keys");
         let claims = sm2_keys
-            .validate(&token, "mailserver", "mailserver-gateway", now)
+            .validate(&token, "mailserver", "mailserver-gateway", now, false)
             .expect("SM2 token verifies");
         assert_eq!(claims["uid"], 7);
 
-        let hmac_only = setjoin_authz::legacy_jwt::LegacyKeys::from_pem(
-            secret.as_bytes(),
-            &["authserver-hmac-1"],
-            None,
-        )
-        .expect("hmac keys");
+        let no_sm2 =
+            setjoin_authz::profile_jwt::ProfileKeys::from_pem(None, Some(secret.as_bytes()))
+                .expect("drive-only keys");
         assert!(
-            hmac_only
-                .validate(&token, "mailserver", "mailserver-gateway", now)
+            no_sm2
+                .validate(&token, "mailserver", "mailserver-gateway", now, true)
                 .is_none(),
-            "Hybrid+SM2 token must not be HS256"
+            "Hybrid+SM2 token must not verify without SM2 key"
         );
     }
 
     #[test]
-    fn hybrid_without_sm2_and_standard_sign_hs256() {
+    fn hybrid_without_sm2_and_standard_report_es256_and_reject_missing_keys() {
         let secret = "unit-test-secret-at-least-32-bytes!";
         let pem = fixture_sm2_pem();
 
         let mut hybrid_no_sm2 = Config::for_secret(secret.into());
         hybrid_no_sm2.profile = CryptoProfile::Hybrid;
         let server = test_server(hybrid_no_sm2);
-        assert_eq!(server.signing_alg(), "HS256");
-        let token = server.sign(&sample_claims()).expect("hybrid HS256 sign");
-        assert_eq!(jwt_header(&token)["alg"], "HS256");
+        assert_eq!(server.signing_alg(), "ES256");
+        assert_eq!(
+            server.sign(&sample_claims()).unwrap_err(),
+            "signing keys unavailable"
+        );
 
         let mut standard_with_pem = Config::for_secret(secret.into());
         standard_with_pem.profile = CryptoProfile::Standard;
         standard_with_pem.sm2_pem = Some(pem);
         let server = test_server(standard_with_pem);
-        assert_eq!(server.signing_alg(), "HS256");
-        let token = server.sign(&sample_claims()).expect("standard HS256 sign");
-        assert_eq!(jwt_header(&token)["alg"], "HS256");
+        assert_eq!(server.signing_alg(), "ES256");
+        assert_eq!(
+            server.sign(&sample_claims()).unwrap_err(),
+            "signing keys unavailable"
+        );
     }
 
     #[test]
@@ -2498,6 +2477,256 @@ mod unit_tests {
         let _ = std::fs::remove_file(&corrupt);
         assert!(err.is_err());
         assert!(loaded.is_none());
+    }
+
+    fn gen_ec_cert_pair(
+        cn: &str,
+    ) -> (
+        String,
+        String,
+        tokio_rustls::rustls::pki_types::CertificateDer<'static>,
+    ) {
+        use openssl::{
+            asn1::Asn1Time,
+            ec::{EcGroup, EcKey},
+            hash::MessageDigest,
+            nid::Nid,
+            pkey::PKey,
+            x509::{extension::SubjectAlternativeName, X509NameBuilder, X509},
+        };
+        let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap();
+        let ec_key = EcKey::generate(&group).unwrap();
+        let pkey = PKey::from_ec_key(ec_key).unwrap();
+        let mut name = X509NameBuilder::new().unwrap();
+        name.append_entry_by_text("CN", cn).unwrap();
+        let name = name.build();
+        let mut builder = X509::builder().unwrap();
+        builder.set_version(2).unwrap();
+        builder.set_subject_name(&name).unwrap();
+        builder.set_issuer_name(&name).unwrap();
+        builder.set_pubkey(&pkey).unwrap();
+        builder
+            .set_not_before(&Asn1Time::days_from_now(0).unwrap())
+            .unwrap();
+        builder
+            .set_not_after(&Asn1Time::days_from_now(365).unwrap())
+            .unwrap();
+        let san = SubjectAlternativeName::new()
+            .dns("localhost")
+            .build(&builder.x509v3_context(None, None))
+            .unwrap();
+        builder.append_extension(san).unwrap();
+        builder.sign(&pkey, MessageDigest::sha256()).unwrap();
+        let cert = builder.build();
+        let cert_pem = String::from_utf8(cert.to_pem().unwrap()).unwrap();
+        let key_pem = String::from_utf8(pkey.private_key_to_pem_pkcs8().unwrap()).unwrap();
+        let cert_der =
+            tokio_rustls::rustls::pki_types::CertificateDer::from(cert.to_der().unwrap());
+        (cert_pem, key_pem, cert_der)
+    }
+
+    #[tokio::test]
+    async fn reloading_tls_negotiates_x25519mlkem768_and_preserves_policy_and_hot_reload() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio_rustls::rustls::{
+            self,
+            crypto::aws_lc_rs,
+            pki_types::{CertificateDer, ServerName},
+            version::{TLS12, TLS13},
+            CipherSuite, NamedGroup, ProtocolVersion,
+        };
+
+        let dir = std::env::temp_dir().join(format!("setjoin-auth-tls-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cert_path = dir.join("cert.pem");
+        let key_path = dir.join("key.pem");
+        let (c1, k1, der1) = gen_ec_cert_pair("auth1.localhost");
+        std::fs::write(&cert_path, &c1).unwrap();
+        std::fs::write(&key_path, &k1).unwrap();
+
+        let acceptor =
+            load_reloading_tls_config(cert_path.to_str().unwrap(), key_path.to_str().unwrap())
+                .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
+        let srv = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = stop_rx.changed() => break,
+                    res = listener.accept() => {
+                        let Ok((tcp, _)) = res else { break };
+                        let acc = acceptor.clone();
+                        tokio::spawn(async move {
+                            if let Ok(mut tls) = acc.accept(tcp).await {
+                                let mut buf = [0u8; 4];
+                                if tls.read_exact(&mut buf).await.is_ok() {
+                                    let _ = tls.write_all(b"pong").await;
+                                }
+                            }
+                        });
+                    }
+                }
+            }
+        });
+
+        const TLS13_ONLY: &[&rustls::SupportedProtocolVersion] = &[&TLS13];
+        const TLS12_ONLY: &[&rustls::SupportedProtocolVersion] = &[&TLS12];
+
+        let connect = |root: CertificateDer<'static>,
+                       provider: Arc<rustls::crypto::CryptoProvider>,
+                       versions: &'static [&'static rustls::SupportedProtocolVersion],
+                       alpn: &[u8]| {
+            let mut roots = rustls::RootCertStore::empty();
+            roots.add(root).unwrap();
+            let mut cfg = rustls::ClientConfig::builder_with_provider(provider)
+                .with_protocol_versions(versions)
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+            cfg.alpn_protocols = vec![alpn.to_vec()];
+            async move {
+                let tcp = tokio::net::TcpStream::connect(addr).await?;
+                let tls = tokio_rustls::TlsConnector::from(Arc::new(cfg))
+                    .connect(ServerName::try_from("localhost").unwrap(), tcp)
+                    .await?;
+                let ver = tls.get_ref().1.protocol_version().unwrap();
+                let kx = tls
+                    .get_ref()
+                    .1
+                    .negotiated_key_exchange_group()
+                    .expect("kx group")
+                    .name();
+                let negotiated_alpn = tls.get_ref().1.alpn_protocol().map(|b| b.to_vec());
+                let leaf = tls.get_ref().1.peer_certificates().unwrap()[0].clone();
+                Ok::<_, std::io::Error>((ver, kx, negotiated_alpn, leaf, tls))
+            }
+        };
+
+        let (ver, kx, alpn, leaf, mut active) = connect(
+            der1.clone(),
+            setjoin_tls::hybrid_client_provider(),
+            TLS13_ONLY,
+            b"h2",
+        )
+        .await
+        .unwrap();
+        assert_eq!(ver, ProtocolVersion::TLSv1_3);
+        assert_eq!(kx, NamedGroup::X25519MLKEM768);
+        assert_eq!(alpn.as_deref(), Some(b"h2".as_slice()));
+        assert_eq!(leaf, der1);
+
+        let (ver, kx, alpn, _, _) = connect(
+            der1.clone(),
+            setjoin_tls::classical_client_provider(),
+            TLS13_ONLY,
+            b"http/1.1",
+        )
+        .await
+        .unwrap();
+        assert_eq!(ver, ProtocolVersion::TLSv1_3);
+        assert_eq!(kx, NamedGroup::X25519);
+        assert_eq!(alpn.as_deref(), Some(b"http/1.1".as_slice()));
+
+        let mut p384 = aws_lc_rs::default_provider();
+        p384.kx_groups = vec![aws_lc_rs::kx_group::SECP384R1];
+        assert!(
+            connect(der1.clone(), Arc::new(p384), TLS13_ONLY, b"h2")
+                .await
+                .is_err(),
+            "setjoin-auth must refuse P-384"
+        );
+
+        let mut tls12_chacha = aws_lc_rs::default_provider();
+        tls12_chacha
+            .cipher_suites
+            .retain(|s| s.suite() == CipherSuite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256);
+        assert!(
+            connect(der1, Arc::new(tls12_chacha), TLS12_ONLY, b"http/1.1")
+                .await
+                .is_err(),
+            "setjoin-auth must refuse TLS 1.2 ChaCha20"
+        );
+
+        // Atomic PEM rotation preserves active connection and serves new leaf to new handshakes.
+        let (c2, k2, der2) = gen_ec_cert_pair("auth2.localhost");
+        let tmp_c = dir.join("cert.pem.new");
+        let tmp_k = dir.join("key.pem.new");
+        std::fs::write(&tmp_c, &c2).unwrap();
+        std::fs::write(&tmp_k, &k2).unwrap();
+        std::fs::rename(&tmp_k, &key_path).unwrap();
+        std::fs::rename(&tmp_c, &cert_path).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+
+        active.write_all(b"ping").await.unwrap();
+        let mut resp = [0u8; 4];
+        active.read_exact(&mut resp).await.unwrap();
+        assert_eq!(&resp, b"pong");
+
+        let (_, _, _, leaf2, _) = connect(
+            der2.clone(),
+            setjoin_tls::hybrid_client_provider(),
+            TLS13_ONLY,
+            b"h2",
+        )
+        .await
+        .unwrap();
+        assert_eq!(leaf2, der2);
+
+        let _ = stop_tx.send(true);
+        let _ = srv.await;
+
+        // TLS_PQC=0 suppresses X25519MLKEM768 and falls back to X25519.
+        let acc_no_pqc = load_reloading_tls_config_with_pqc(
+            cert_path.to_str().unwrap(),
+            key_path.to_str().unwrap(),
+            false,
+        )
+        .unwrap();
+        let l2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a2 = l2.local_addr().unwrap();
+        let (stop2, mut rx2) = tokio::sync::watch::channel(false);
+        let srv2 = tokio::spawn(async move {
+            tokio::select! {
+                _ = rx2.changed() => {}
+                res = l2.accept() => {
+                    if let Ok((tcp, _)) = res {
+                        let _ = acc_no_pqc.accept(tcp).await;
+                    }
+                }
+            }
+        });
+        let mut roots2 = rustls::RootCertStore::empty();
+        roots2.add(der2).unwrap();
+        let cfg2 =
+            rustls::ClientConfig::builder_with_provider(setjoin_tls::hybrid_client_provider())
+                .with_protocol_versions(TLS13_ONLY)
+                .unwrap()
+                .with_root_certificates(roots2)
+                .with_no_client_auth();
+        let tcp2 = tokio::net::TcpStream::connect(a2).await.unwrap();
+        let tls2 = tokio_rustls::TlsConnector::from(Arc::new(cfg2))
+            .connect(ServerName::try_from("localhost").unwrap(), tcp2)
+            .await
+            .unwrap();
+        assert_eq!(
+            tls2.get_ref()
+                .1
+                .negotiated_key_exchange_group()
+                .map(|g| g.name()),
+            Some(NamedGroup::X25519)
+        );
+        let _ = stop2.send(true);
+        let _ = srv2.await;
+
+        assert!(load_reloading_tls_config(
+            dir.join("missing.pem").to_str().unwrap(),
+            key_path.to_str().unwrap(),
+        )
+        .is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

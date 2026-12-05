@@ -1,5 +1,6 @@
 -- Record a metadata-only agent_audit_log row under user_scoped FORCE RLS
 -- and touch agent_grants.last_used_at in the same transaction on agent surface calls.
+-- audit: EXEMPT metadata-only agent_audit_log append sink under user_scoped FORCE RLS (#719)
 CREATE OR REPLACE FUNCTION agent_audit_record(
   p_user_id BIGINT,
   p_grant_id UUID,

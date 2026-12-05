@@ -795,7 +795,7 @@ async fn run_mode(route: &str, kind: &str, mutation: Option<&str>) -> Result<(),
     let foreign_token=seed.as_ref().map(|s|{
       let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
       let claims=json!({"uid":s.b.user,"email":s.foreign,"typ":"access","iss":"mailserver","aud":["mailserver-gateway"],"iat":now,"exp":now+3600,"jti":"idlogin3-foreign"});
-      format!("Bearer {}",setjoin_authz::legacy_jwt::sign_hs256(keys["secret"].as_str().unwrap().as_bytes(),&claims.to_string()))
+      format!("Bearer {}",crate::common::sign_es256_fixture(&claims.to_string()))
     });
     let actor_token=seed.as_ref().map(|s|{
       let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
@@ -804,7 +804,7 @@ async fn run_mode(route: &str, kind: &str, mutation: Option<&str>) -> Result<(),
       if route=="bootstrap" && kind=="bound"{claims["cnf"]=json!({"jkt":"unproven-device-key"});}
       if kind=="wrong-type"{claims["typ"]=json!("refresh");}
       if kind=="expired-token"{claims["exp"]=json!(now-1);}
-      format!("Bearer {}",setjoin_authz::legacy_jwt::sign_hs256(keys["secret"].as_str().unwrap().as_bytes(),&claims.to_string()))
+      format!("Bearer {}",crate::common::sign_es256_fixture(&claims.to_string()))
     });
     let cookie = actor_token.as_ref().map(|t| {
         let token = t.strip_prefix("Bearer ").unwrap();
@@ -1700,13 +1700,16 @@ async fn gateway_front_door(
     exec: setjoin_pg::ScopedExecutor,
     secret: &str,
 ) -> Server {
-    let keys = setjoin_gateway::jmap::jwks::Jwks::with_fetch(Box::new(|| {
-        Box::pin(async { Ok(br#"{"keys":[]}"#.to_vec()) })
-    }))
-    .with_legacy_keys(
-        setjoin_authz::legacy_jwt::LegacyKeys::new(secret.as_bytes(), &["authserver-hmac-1"], None)
-            .unwrap(),
-    );
+    let _ = secret;
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../../tests/conformance/identity-login/keys.json"
+    ))
+    .unwrap();
+    let jwks = serde_json::to_vec(&fixture["jwks"]).unwrap();
+    let keys = setjoin_gateway::jmap::jwks::Jwks::with_fetch(Box::new(move || {
+        let jwks = jwks.clone();
+        Box::pin(async move { Ok(jwks) })
+    }));
     let table =
         RouteTable::proxy_all().with_admission(exec, Arc::new(keys), "mailserver".into(), None);
     let gw = Gateway::new(
@@ -1745,7 +1748,7 @@ async fn gateway_front_door(
 }
 
 fn sign_member_token(
-    secret: &str,
+    _secret: &str,
     user: i64,
     email: &str,
     extra: Option<(&str, Value)>,
@@ -1771,7 +1774,7 @@ fn sign_member_token(
     }
     format!(
         "Bearer {}",
-        setjoin_authz::legacy_jwt::sign_hs256(secret.as_bytes(), &claims.to_string())
+        crate::common::sign_es256_fixture(&claims.to_string())
     )
 }
 

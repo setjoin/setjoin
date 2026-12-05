@@ -1,7 +1,7 @@
-//! Production TLS policy (#345): Go's `tlsutil` cipher/curve lists with TLS 1.2 as
-//! the floor, certificate files loaded at start (implicit) or per upgrade
-//! (STARTTLS, so a rotated pair is picked up).
-use setjoin_imap::{production_tls, Server, ThreatPolicy, WebhookPolicy};
+//! Production TLS policy (#345, #750): centralized `aws-lc-rs` cipher/curve/PQC
+//! policy with TLS 1.2 as the floor, certificate files loaded at start (implicit)
+//! or per upgrade (STARTTLS, so a rotated pair is picked up).
+use setjoin_imap::{production_tls, production_tls_with_pqc, Server, ThreatPolicy, WebhookPolicy};
 use std::{path::PathBuf, sync::Arc};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -9,7 +9,7 @@ use tokio::{
     sync::watch,
 };
 use tokio_rustls::rustls::{
-    crypto::{ring, CryptoProvider},
+    crypto::{aws_lc_rs, CryptoProvider},
     pki_types::{pem::PemObject, CertificateDer, ServerName},
     version::{TLS12, TLS13},
     ClientConfig, RootCertStore, SupportedCipherSuite,
@@ -51,26 +51,17 @@ fn client(
     suites: Vec<SupportedCipherSuite>,
     versions: &[&'static tokio_rustls::rustls::SupportedProtocolVersion],
 ) -> tokio_rustls::TlsConnector {
-    let mut provider: CryptoProvider = ring::default_provider();
+    let mut provider: CryptoProvider = aws_lc_rs::default_provider();
     provider.cipher_suites = suites;
-    let mut roots = RootCertStore::empty();
-    roots
-        .add(CertificateDer::from_pem_slice(CA).unwrap())
-        .unwrap();
-    let config = ClientConfig::builder_with_provider(Arc::new(provider))
-        .with_protocol_versions(versions)
-        .unwrap()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    tokio_rustls::TlsConnector::from(Arc::new(config))
+    client_with_provider(Arc::new(provider), versions)
 }
 
 fn suite(name: tokio_rustls::rustls::CipherSuite) -> SupportedCipherSuite {
-    ring::default_provider()
+    aws_lc_rs::default_provider()
         .cipher_suites
         .into_iter()
         .find(|s| s.suite() == name)
-        .expect("ring suite")
+        .expect("aws-lc-rs suite")
 }
 
 async fn serve_implicit(
@@ -109,7 +100,7 @@ async fn implicit_tls_follows_gos_cipher_and_version_policy() {
 
     // TLS 1.3 and the four ECDHE-GCM TLS 1.2 suites work.
     let hello = greeting(
-        client(ring::default_provider().cipher_suites, &[&TLS13]),
+        client(aws_lc_rs::default_provider().cipher_suites, &[&TLS13]),
         addr,
     )
     .await
@@ -151,7 +142,10 @@ async fn starttls_reloads_the_pair_for_every_upgrade() {
     let addr = listener.local_addr().unwrap();
     let (stop, rx) = watch::channel(false);
     tokio::spawn(Arc::new(server).serve(listener, rx));
-    let connector = client(ring::default_provider().cipher_suites, &[&TLS13, &TLS12]);
+    let connector = client(
+        aws_lc_rs::default_provider().cipher_suites,
+        &[&TLS13, &TLS12],
+    );
 
     let upgrade = |connector: tokio_rustls::TlsConnector| async move {
         let mut socket = TcpStream::connect(addr).await.unwrap();
@@ -194,7 +188,7 @@ async fn starttls_reloads_the_pair_for_every_upgrade() {
     tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
     let mut roots2 = RootCertStore::empty();
     roots2.add(cert2.der().clone()).unwrap();
-    let cfg2 = ClientConfig::builder_with_provider(Arc::new(ring::default_provider()))
+    let cfg2 = ClientConfig::builder_with_provider(setjoin_tls::client_provider())
         .with_protocol_versions(&[&TLS13, &TLS12])
         .unwrap()
         .with_root_certificates(roots2)
@@ -214,7 +208,10 @@ async fn implicit_imaps_hot_reloads_and_preserves_active_session() {
     let (addr, stop) = serve_implicit(cert.clone(), key.clone()).await;
 
     // Open an active IMAPS session before rotating the certificate.
-    let connector1 = client(ring::default_provider().cipher_suites, &[&TLS13, &TLS12]);
+    let connector1 = client(
+        aws_lc_rs::default_provider().cipher_suites,
+        &[&TLS13, &TLS12],
+    );
     let socket1 = TcpStream::connect(addr).await.unwrap();
     let mut active = connector1
         .connect(ServerName::try_from("localhost").unwrap(), socket1)
@@ -251,7 +248,7 @@ async fn implicit_imaps_hot_reloads_and_preserves_active_session() {
     // New IMAPS handshake serves the rotated leaf certificate.
     let mut roots2 = RootCertStore::empty();
     roots2.add(cert2.der().clone()).unwrap();
-    let cfg2 = ClientConfig::builder_with_provider(Arc::new(ring::default_provider()))
+    let cfg2 = ClientConfig::builder_with_provider(setjoin_tls::client_provider())
         .with_protocol_versions(&[&TLS13, &TLS12])
         .unwrap()
         .with_root_certificates(roots2)
@@ -284,4 +281,185 @@ fn a_bad_pair_is_refused_at_start_and_names_only_the_file() {
             .with_tls_files(cert, key)
             .is_err()
     );
+}
+
+fn client_with_provider(
+    provider: Arc<CryptoProvider>,
+    versions: &[&'static tokio_rustls::rustls::SupportedProtocolVersion],
+) -> tokio_rustls::TlsConnector {
+    let mut roots = RootCertStore::empty();
+    roots
+        .add(CertificateDer::from_pem_slice(CA).unwrap())
+        .unwrap();
+    let config = ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(versions)
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    tokio_rustls::TlsConnector::from(Arc::new(config))
+}
+
+async fn inspect_implicit_handshake(
+    connector: tokio_rustls::TlsConnector,
+    addr: std::net::SocketAddr,
+) -> Result<
+    (
+        tokio_rustls::rustls::ProtocolVersion,
+        tokio_rustls::rustls::NamedGroup,
+    ),
+    std::io::Error,
+> {
+    let socket = TcpStream::connect(addr).await?;
+    let mut tls = connector
+        .connect(ServerName::try_from("localhost").unwrap(), socket)
+        .await?;
+    let version = tls.get_ref().1.protocol_version().unwrap();
+    let kx = tls
+        .get_ref()
+        .1
+        .negotiated_key_exchange_group()
+        .expect("negotiated key exchange group")
+        .name();
+    let mut buf = [0u8; 256];
+    let n = tls.read(&mut buf).await?;
+    assert!(String::from_utf8_lossy(&buf[..n]).starts_with("* OK"));
+    Ok((version, kx))
+}
+
+async fn inspect_starttls_handshake(
+    connector: tokio_rustls::TlsConnector,
+    addr: std::net::SocketAddr,
+) -> Result<
+    (
+        tokio_rustls::rustls::ProtocolVersion,
+        tokio_rustls::rustls::NamedGroup,
+    ),
+    std::io::Error,
+> {
+    let mut socket = TcpStream::connect(addr).await?;
+    let mut buf = [0u8; 512];
+    let _ = socket.read(&mut buf).await?;
+    socket.write_all(b"a1 STARTTLS\r\n").await?;
+    let n = socket.read(&mut buf).await?;
+    assert!(String::from_utf8_lossy(&buf[..n]).starts_with("a1 OK Begin TLS"));
+    let tls = connector
+        .connect(ServerName::try_from("localhost").unwrap(), socket)
+        .await?;
+    let version = tls.get_ref().1.protocol_version().unwrap();
+    let kx = tls
+        .get_ref()
+        .1
+        .negotiated_key_exchange_group()
+        .expect("negotiated key exchange group")
+        .name();
+    Ok((version, kx))
+}
+
+#[tokio::test]
+async fn imaps_and_starttls_negotiate_x25519mlkem768_and_fall_back_cleanly() {
+    use tokio_rustls::rustls::{crypto::aws_lc_rs, NamedGroup, ProtocolVersion};
+
+    let dir = Dir::new("pqc-kx");
+    let (cert, key) = dir.install();
+    let (imaps_addr, imaps_stop) = serve_implicit(cert.clone(), key.clone()).await;
+
+    let starttls_server = Server::new(executor(), ThreatPolicy::Unwired, WebhookPolicy::Unwired)
+        .with_starttls_files(cert.clone(), key.clone())
+        .unwrap();
+    let starttls_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let starttls_addr = starttls_listener.local_addr().unwrap();
+    let (starttls_stop, starttls_rx) = watch::channel(false);
+    tokio::spawn(Arc::new(starttls_server).serve(starttls_listener, starttls_rx));
+
+    let hybrid = client_with_provider(setjoin_tls::hybrid_client_provider(), &[&TLS13]);
+    let classical = client_with_provider(setjoin_tls::classical_client_provider(), &[&TLS13]);
+
+    let mut p256_only = aws_lc_rs::default_provider();
+    p256_only.kx_groups = vec![aws_lc_rs::kx_group::SECP256R1];
+    let p256 = client_with_provider(Arc::new(p256_only), &[&TLS13]);
+
+    let mut p384_only = aws_lc_rs::default_provider();
+    p384_only.kx_groups = vec![aws_lc_rs::kx_group::SECP384R1];
+    let p384 = client_with_provider(Arc::new(p384_only), &[&TLS13]);
+
+    assert_eq!(
+        inspect_implicit_handshake(hybrid.clone(), imaps_addr)
+            .await
+            .unwrap(),
+        (ProtocolVersion::TLSv1_3, NamedGroup::X25519MLKEM768)
+    );
+    assert_eq!(
+        inspect_implicit_handshake(classical.clone(), imaps_addr)
+            .await
+            .unwrap(),
+        (ProtocolVersion::TLSv1_3, NamedGroup::X25519)
+    );
+    assert_eq!(
+        inspect_implicit_handshake(p256.clone(), imaps_addr)
+            .await
+            .unwrap(),
+        (ProtocolVersion::TLSv1_3, NamedGroup::secp256r1)
+    );
+    assert!(
+        inspect_implicit_handshake(p384.clone(), imaps_addr)
+            .await
+            .is_err(),
+        "IMAPS must refuse P-384"
+    );
+
+    assert_eq!(
+        inspect_starttls_handshake(hybrid, starttls_addr)
+            .await
+            .unwrap(),
+        (ProtocolVersion::TLSv1_3, NamedGroup::X25519MLKEM768)
+    );
+    assert_eq!(
+        inspect_starttls_handshake(classical, starttls_addr)
+            .await
+            .unwrap(),
+        (ProtocolVersion::TLSv1_3, NamedGroup::X25519)
+    );
+    assert_eq!(
+        inspect_starttls_handshake(p256, starttls_addr)
+            .await
+            .unwrap(),
+        (ProtocolVersion::TLSv1_3, NamedGroup::secp256r1)
+    );
+    assert!(
+        inspect_starttls_handshake(p384, starttls_addr)
+            .await
+            .is_err(),
+        "IMAP STARTTLS must refuse P-384"
+    );
+
+    imaps_stop.send(true).unwrap();
+    starttls_stop.send(true).unwrap();
+
+    // TLS_PQC=0 suppresses X25519MLKEM768 and falls back to X25519 even for a hybrid client.
+    let imaps_no_pqc = Server::new(executor(), ThreatPolicy::Unwired, WebhookPolicy::Unwired)
+        .with_tls(production_tls_with_pqc(&cert, &key, false).unwrap());
+    let l1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let a1 = l1.local_addr().unwrap();
+    let (s1, r1) = watch::channel(false);
+    tokio::spawn(Arc::new(imaps_no_pqc).serve(l1, r1));
+    let hybrid_again = client_with_provider(setjoin_tls::hybrid_client_provider(), &[&TLS13]);
+    assert_eq!(
+        inspect_implicit_handshake(hybrid_again.clone(), a1)
+            .await
+            .unwrap(),
+        (ProtocolVersion::TLSv1_3, NamedGroup::X25519)
+    );
+    s1.send(true).unwrap();
+
+    let starttls_no_pqc = Server::new(executor(), ThreatPolicy::Unwired, WebhookPolicy::Unwired)
+        .with_starttls(production_tls_with_pqc(&cert, &key, false).unwrap());
+    let l2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let a2 = l2.local_addr().unwrap();
+    let (s2, r2) = watch::channel(false);
+    tokio::spawn(Arc::new(starttls_no_pqc).serve(l2, r2));
+    assert_eq!(
+        inspect_starttls_handshake(hybrid_again, a2).await.unwrap(),
+        (ProtocolVersion::TLSv1_3, NamedGroup::X25519)
+    );
+    s2.send(true).unwrap();
 }

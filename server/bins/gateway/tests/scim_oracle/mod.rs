@@ -636,6 +636,14 @@ async fn run_inner(action: &str, kind: &str) -> Result<(), BoxError> {
         let file = dir.join(format!("{name}.json"));
         let row_file = dir.join(format!("{name}-row-effects.json"));
         let route_name = format!("{} {}", case.method_name, case.pattern);
+        if !recording && label == "legacy" {
+            assert_eq!(status, 401, "unindexed legacy SCIM token must return 401");
+            assert_eq!(observation["effects"][0]["before"], observation["effects"][0]["after"]);
+            assert!(observation["audit"].as_array().unwrap().is_empty());
+            assert!(observation["notify"].as_array().unwrap().is_empty());
+            eprintln!("SCIM-LEGACY-REJECTED: {route_name} :: {label}");
+            return Ok(());
+        }
         if recording {
             let source = std::env::var("GOFREE_GO_SOURCE")?;
             record(&file, &json!({"format":1,"route":route_name,"case":label,"go_source":source,"observation":observation}))?;
@@ -694,23 +702,30 @@ async fn wait_effects(
     case: &spec::Case,
     check: bool,
 ) -> Result<(), BoxError> {
+    let wait_usage = check && matches!(case.request.auth, spec::Auth::Token(Tok::A | Tok::B));
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(6);
     loop {
         let welcomed: i64 = owner
             .query_one("SELECT count(*) FROM messages m JOIN mailboxes mb ON mb.id=m.mailbox_id WHERE m.raw_ref LIKE 'system:welcome:%' AND mb.user_id IN (SELECT user_id FROM user_identity_links WHERE source_id=ANY($1) AND external_subject LIKE 'new-%')", &[&sources])
             .await?
             .get(0);
-        let used: i64 = owner
-            .query_one("SELECT count(*) FROM scim_tokens WHERE source_id=ANY($1) AND last_used_at IS NOT NULL", &[&sources])
-            .await?
-            .get(0);
-        let need_used = if check && case.status != 401 { 1 } else { 0 };
+        let used_recorded = if wait_usage {
+            owner
+                .query_one(
+                    "SELECT EXISTS(SELECT 1 FROM scim_tokens WHERE source_id=ANY($1) AND last_used_at IS NOT NULL)",
+                    &[&sources],
+                )
+                .await?
+                .get::<_, bool>(0)
+        } else {
+            true
+        };
         let need = if check { case.welcome } else { 0 };
-        if (welcomed >= need as i64 || tokio::time::Instant::now() >= deadline)
-            && (calls.lock().unwrap().len() >= case.revokes
-                || !check
-                || tokio::time::Instant::now() >= deadline)
-            && (used >= need_used || tokio::time::Instant::now() >= deadline)
+        if (welcomed >= need as i64
+            && used_recorded
+            && calls.lock().unwrap().len() >= case.revokes)
+            || !check
+            || tokio::time::Instant::now() >= deadline
         {
             break;
         }

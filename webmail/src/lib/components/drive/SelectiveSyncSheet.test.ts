@@ -12,7 +12,7 @@ const bridge = vi.hoisted(() => ({
 			state: 'syncing',
 			pendingUploads: 2,
 			lastSyncMs: 0 as number | null,
-			aclMode: undefined as 'legacy' | 'shadow' | 'acl' | undefined,
+			aclMode: undefined as 'acl' | undefined,
 			unmanagedAclRiskAccepted: undefined as boolean | undefined,
 		}],
 		issues: [{ code: 'name-conflict', relPath: 'Design/plan.docx' }],
@@ -46,7 +46,7 @@ describe('SelectiveSyncSheet behavior', () => {
 		const design = screen.getByRole('checkbox', { name: 'Design' });
 		await fireEvent.click(design);
 		await waitFor(() => expect(bridge.configure).toHaveBeenCalledWith([
-			{ spaceId: 1, excludes: ['Design'] },
+			{ spaceId: 1, excludes: ['Design'], acceptUnmanagedAclRisk: false },
 		]));
 
 		await fireEvent.click(screen.getByRole('button', { name: 'Open folder' }));
@@ -60,7 +60,7 @@ describe('SelectiveSyncSheet behavior', () => {
 		const archive = await screen.findByRole('checkbox', { name: 'Archive' });
 		await fireEvent.click(archive);
 		await waitFor(() => expect(apiMocks.tree).toHaveBeenCalledWith(2, { parent: null }));
-		expect(bridge.configure).toHaveBeenCalledWith(expect.arrayContaining([{ spaceId: 2, excludes: [] }]));
+		expect(bridge.configure).toHaveBeenCalledWith(expect.arrayContaining([{ spaceId: 2, excludes: [], acceptUnmanagedAclRisk: false }]));
 		await fireEvent.click(screen.getByRole('button', { name: 'Pause sync' }));
 		expect(bridge.setPaused).toHaveBeenCalledWith(true);
 	});

@@ -78,10 +78,10 @@ first: per-IP `SCIM_RATE_LIMIT`, CSRF, guest belt (`admits_member` admits only a
 that is not a verifiable session JWT). Startup YAML/environment configuration
 pins registration (#414); a disabled SCIM route uses Go's root-mux fallback (404 or the configured SPA).
 
-Authentication mirrors Go: `Bearer ` prefix (case-sensitive), SHA-256 hex lookup via
-`scim_token_lookup` then bcrypt verify; a lookup miss falls back to the bcrypt scan of
-`scim_list_active_tokens` (pre-V238 tokens); a lookup hit with a wrong secret does not
-fall back. Usage is recorded asynchronously. Order: auth, then Content-Type (non-GET/DELETE
+Authentication uses indexed lookup: `Bearer ` prefix (case-sensitive), SHA-256 hex lookup via
+`scim_token_lookup` (`token_lookup_hash`) then bcrypt verify (`#758` retired the unindexed
+`scim_list_active_tokens` full-table scan fallback); a lookup miss or wrong secret returns `401`.
+Usage is recorded asynchronously. Order: auth, then Content-Type (non-GET/DELETE
 need `application/scim+json` or `application/json`), then the handler. Source id and
 generation come only from the token row; every read filters `source_id` and every write
 passes the fence to the existing reducers (`identity_source_scim_apply`,
@@ -113,7 +113,7 @@ Oracle: [CASES.md](../../../tests/conformance/scim/CASES.md).
 
 ## LDAP runtime (#380)
 
-Module `src/ldap/`: `client` (ldap3 0.12.1, rustls/ring, platform roots so `SSL_CERT_FILE`
+Module `src/ldap/`: `client` (ldap3 0.12.1, centralized `setjoin-tls` `aws-lc-rs` client config with `X25519MLKEM768` and `TLS_PQC=0` support, platform roots so `SSL_CERT_FILE`
 works as in Go; `ldaps` or `STARTTLS`, never a bind on plain text, empty password refused
 client-side like go-ldap), `filter` (go-ldap v3.4.14 `CompileFilter` grammar, re-emitted as
 canonical hex-escaped RFC 4515 so ldap3 builds Go's BER), `engine` (legacy email path, dry

@@ -41,8 +41,9 @@ impl Proof {
         keys: &impl KeySource,
         drive: bool,
     ) -> Option<Self> {
-        let claims =
-            Value::Object(super::token::validate_first_party(token, issuer, now, keys).await?);
+        let claims = Value::Object(
+            super::token::validate_first_party(token, issuer, now, keys, drive).await?,
+        );
         if claims["typ"] != "access"
             || claims["uid"].as_i64().is_none_or(|id| id <= 0)
             || claims["acct"] == "guest"

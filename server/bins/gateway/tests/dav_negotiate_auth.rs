@@ -569,7 +569,8 @@ fn member_jwt(user_id: i64, email: &str, secret: &str) -> String {
         "amr": ["pwd"],
         "acr": "aal1",
     });
-    setjoin_authz::legacy_jwt::sign_hs256(secret.as_bytes(), &claims.to_string())
+    let _ = secret;
+    common::sign_test_es256(&claims)
 }
 
 #[tokio::test]
@@ -686,11 +687,9 @@ async fn dav_and_drive_negotiate_native_auth_threat_and_runtime_gates() -> Resul
                 Ok(include_bytes!("../../../tests/conformance/jmap/test-jwks.json").to_vec())
             })
         }))
-        .with_legacy_keys(setjoin_authz::legacy_jwt::LegacyKeys::new(
+        .with_profile_keys(setjoin_authz::profile_jwt::ProfileKeys::drive_native(
             drive_secret.as_bytes(),
-            &["authserver-hmac-1", "mailserver-drive-native-1"],
-            None,
-        )?),
+        )),
     );
 
     let res = std::panic::AssertUnwindSafe(async {

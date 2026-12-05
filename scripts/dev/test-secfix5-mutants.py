@@ -54,17 +54,12 @@ QUARANTINE_WRITE = [
     (GW, "suite_serial_mailsec_jmap", "mailsec_quarantine::admin_release_scoped"),
     (GW, "suite_serial_mailsec_jmap", "mailsec_quarantine::admin_reject_scoped"),
 ]
-RESEAL = [
-    (AZ, "suite_misc", "device_credential::legacy_plaintext_secret_is_resealed_under_app_rls"),
-    (GW, "suite_static_misc", "static_recorded::telemetry_proof_legacy_valid"),
-]
 
 # mutant id -> list of (package, target, filter); a "sql:" id reloads a bug-restored reducer.
 MUTANTS = {
     "lockdown-foreign-target": LOCKDOWN + LOCKDOWN_READ[1:],
     "offline-foreign-device": OFFLINE + OFFLINE_PENDING[1:],
     "quarantine-admin-unscoped": QUARANTINE,
-    "device-reseal-under-rls": RESEAL,
     "sql:exchange-group-scope-ignored": EXCHANGE,
     "sql:lockdown-transition-ignores-scope": LOCKDOWN,
     "sql:offline-command-ignores-reach": OFFLINE,
@@ -112,7 +107,7 @@ SQL = {
     "sql:offline-pending-unscoped": (["rust_offline_devices_pending.sql"], pending_unscoped),
     "sql:quarantine-release-any-domain": (["rust_mailsec_quarantine.sql"], quarantine_any_domain),
 }
-ALL_FILES = sorted({f for files, _ in SQL.values() for f in files} | {"rust_device_secret_reseal.sql"})
+ALL_FILES = sorted({f for files, _ in SQL.values() for f in files})
 
 
 def cargo(package, target, name, env_extra, features):

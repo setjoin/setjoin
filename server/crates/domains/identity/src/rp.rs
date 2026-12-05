@@ -1,8 +1,6 @@
 //! OIDC relying party. External HTTP supplies no user/database authority.
 mod outcome;
 pub use outcome::{lookup_assertion, lookup_session, Operation};
-mod secret;
-pub use secret::reseal;
 mod link;
 pub use link::LinkFlow;
 mod listener;
@@ -51,6 +49,7 @@ impl reqwest::dns::Resolve for PublicDns {
 pub struct SafeHttp(reqwest::Client);
 impl SafeHttp {
     pub fn new() -> Result<Self, String> {
+        setjoin_tls::install_default_provider();
         reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())

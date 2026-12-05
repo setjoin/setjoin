@@ -72,7 +72,6 @@
 	// ── Mail prefs state ──
 	let undoWindow = $state('10');
 	let snoozeMorning = $state('8:00');
-	let bundleNewsletters = $state(true);
 	let keyboardShortcuts = $state(true);
 	let desktopNotifications = $state(false);
 
@@ -254,7 +253,6 @@
 			compact = localStorage.getItem('density') === 'compact';
 			undoWindow = localStorage.getItem('sj-undo-window') || '10';
 			snoozeMorning = localStorage.getItem('sj-snooze-morning') || '8:00';
-			bundleNewsletters = localStorage.getItem('sj-bundle-newsletters') !== 'false';
 			keyboardShortcuts = localStorage.getItem('sj-keyboard-shortcuts') !== 'false';
 			desktopNotifications = localStorage.getItem('sj-desktop-notifications') === 'true';
 			// Prefer the saved display name from the server; fall back to the email local-part.
@@ -420,7 +418,6 @@
 	function saveMailPrefs() {
 		localStorage.setItem('sj-undo-window', undoWindow);
 		localStorage.setItem('sj-snooze-morning', snoozeMorning);
-		localStorage.setItem('sj-bundle-newsletters', String(bundleNewsletters));
 		localStorage.setItem('sj-keyboard-shortcuts', String(keyboardShortcuts));
 		localStorage.setItem('sj-desktop-notifications', String(desktopNotifications));
 		showToast(t('settings.saved'));
@@ -717,7 +714,6 @@
 					value={snoozeMorning}
 					onchange={(e) => { snoozeMorning = (e.target as HTMLSelectElement).value; saveMailPrefs(); }}
 				/>
-				<div class="sj-span-all"><Switch label={t('settings.bundle_newsletters')} description={t('settings.bundle_newsletters_desc')} checked={bundleNewsletters} onchange={(e) => { bundleNewsletters = e.currentTarget.checked; saveMailPrefs(); }} /></div>
 				<div class="sj-span-all"><Switch label={t('settings.keyboard_shortcuts')} description={t('settings.keyboard_shortcuts_desc')} checked={keyboardShortcuts} onchange={(e) => { keyboardShortcuts = e.currentTarget.checked; saveMailPrefs(); }} /></div>
 				<div class="sj-span-all"><Switch label={t('settings.desktop_notifications')} description={t('settings.desktop_notifications_desc')} checked={desktopNotifications} onchange={(e) => { desktopNotifications = e.currentTarget.checked; saveMailPrefs(); }} /></div>
 				<div class="sj-span-all">

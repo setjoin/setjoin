@@ -307,10 +307,18 @@ SQL
 # if the exit-code propagation from reload-reducers.sh is ever defeated (defense
 # in depth — the canary adjust_folder_counters lives in this set automatically).
 echo "==> Verifying loaded reducer manifest (expected-set ⊆ actual)"
-EXPECTED_FUNCS="$(grep -rhoE '^[[:space:]]*CREATE( OR REPLACE)? FUNCTION [a-zA-Z_][a-zA-Z0-9_]*' \
-  "$REDUCERS_ROOT/sql/reducers/"*.sql "$REDUCERS_ROOT/sql/auth/reducers/"*.sql |
-  sed -E 's/^[[:space:]]*CREATE( OR REPLACE)? FUNCTION //' | LC_ALL=C sort -u)"
-EXPECTED_COUNT="$(printf '%s\n' "$EXPECTED_FUNCS" | grep -c .)"
+REDUCER_MANIFEST_FILES=("$REDUCERS_ROOT/sql/reducers/"*.sql)
+if [[ -d "$REDUCERS_ROOT/sql/auth/reducers" ]]; then
+  REDUCER_MANIFEST_FILES+=("$REDUCERS_ROOT/sql/auth/reducers/"*.sql)
+fi
+EXPECTED_FUNCS="$(grep -rhoE '^[[:space:]]*CREATE( OR REPLACE)? FUNCTION "?(public\.)?"?[a-zA-Z_][a-zA-Z0-9_]*"?' \
+  "${REDUCER_MANIFEST_FILES[@]}" |
+  sed -E 's/^[[:space:]]*CREATE( OR REPLACE)? FUNCTION //; s/"//g; s/^public\.//' | LC_ALL=C sort -u)"
+EXPECTED_COUNT="$(printf '%s\n' "$EXPECTED_FUNCS" | grep -c . || true)"
+if [[ "$EXPECTED_COUNT" -eq 0 ]]; then
+  echo "    reducer manifest: extracted 0 expected functions — failing loudly." >&2
+  exit 1
+fi
 # ACTUAL = every proc name in the public schema after load. The set-difference is
 # done in shell (comm) — no temp table (psql autocommit would ON COMMIT DROP it
 # between statements). expected-set ⊆ actual ⟺ MISSING is empty.

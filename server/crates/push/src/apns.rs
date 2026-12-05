@@ -116,6 +116,7 @@ pub(crate) async fn send(
     if cached.is_none() {
         let certificate = reqwest::Identity::from_pem(identity)
             .map_err(|e| format!("apns2 push: {}", scrub(&e.to_string())))?;
+        setjoin_tls::install_default_provider();
         let builder = reqwest::Client::builder()
             .identity(certificate)
             .http2_prior_knowledge()

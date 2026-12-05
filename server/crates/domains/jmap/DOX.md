@@ -32,8 +32,8 @@ not served forwards to Go). Gateway handles `smime-encrypted` decrypt-on-read
 and `email_decrypt_read` auditing post-read. Contract: `src/email_get.rs`.
 
 `email_query`/`email_set`/`failure` (#315, #356 Wave 2a): `Email/query` passes filter/sort JSON to
-`jmap_email_query` in a `READ ONLY` read; `email_set` runs single-phase update/destroy in `run_command`,
-while `email_set_batch` runs present `[create, ordinary update, destroy]` in one `run_locked_tx`
+`jmap_email_query` in a `READ ONLY` read; `email_set` runs single-phase update/destroy in `exec.run`,
+while `email_set_batch` runs present `[create, ordinary update, destroy]` in one `TxFactory::run_mailbox_locked_tx`
 plus one `email_set` audit row (`details.operation`), `owned_blob_set` gates attachment `blobId`s
 on `BYPASSRLS` worker (`blob_user_charges` OR owned `message_attachments`), and `snooze_message`
 calls `message_snooze` per snooze entry; `failure::classify` is Go's `mapReducerErr` for deterministic database answers.
@@ -300,8 +300,7 @@ The catalog binds a live status mutant; native cases require bundled ON state,
 zero Go proxies and unchanged complete rows. Main-executable replay checks the
 same recorded initial frame. The public registry test verifies user/mailbox
 eviction, untargeted survival, body-drop cleanup and latched shutdown.
-Legacy HS256/SM2 verification uses the configured shared keys (#331/#333);
-stream-specific admission remains on the sealed push verifier.
+ES256 (JWKS) and configured SM2 (`smx`/`hybrid`) verification uses shared authz authority (#331/#333/#758); HS256 user JWTs are retired. Stream-specific admission remains on the sealed push verifier.
 No new kill switch or rollback test was added. F18 closure is checked on the
 integration branch: #469 (JMAP1B) owns download, attachments.zip, unsubscribe
 and focus, satisfying the closing criterion for #319 by named ownership.

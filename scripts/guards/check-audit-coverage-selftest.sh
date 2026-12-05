@@ -1,10 +1,9 @@
 #!/usr/bin/env bash
-# check-audit-coverage-selftest.sh — mutation-proof the WP3 guard.
+# check-audit-coverage-selftest.sh — mutation-proof the source-derived audit guard.
 #
-# Plants each failure class against a sandbox reducers tree + inventory and
+# Plants each failure class against a sandbox reducers tree (no TSV file) and
 # proves the guard fires with the right diagnosis; then proves a clean fixture
-# passes. Without this, a guard that silently stopped matching would pass CI
-# while nothing was enforced.
+# passes.
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -20,7 +19,7 @@ fail() {
 expect_fire() { # <label> <expected-substring>
   local label="$1" want="$2"
   local out rc
-  out=$(AUDIT_REDUCERS_ROOT="$SBX/reducers" AUDIT_COVERAGE_TSV="$SBX/audit-coverage.tsv" bash "$GUARD" 2>&1)
+  out=$(AUDIT_REDUCERS_ROOT="$SBX/reducers" bash "$GUARD" 2>&1)
   rc=$?
   if [ $rc -eq 0 ]; then fail "$label — guard passed, expected it to fire"; fi
   if ! grep -q "$want" <<<"$out"; then
@@ -31,31 +30,45 @@ expect_fire() { # <label> <expected-substring>
 expect_clean() {
   local label="$1"
   local out rc
-  out=$(AUDIT_REDUCERS_ROOT="$SBX/reducers" AUDIT_COVERAGE_TSV="$SBX/audit-coverage.tsv" bash "$GUARD" 2>&1)
+  out=$(AUDIT_REDUCERS_ROOT="$SBX/reducers" bash "$GUARD" 2>&1)
   rc=$?
   if [ $rc -ne 0 ]; then fail "$label — guard failed on the clean fixture:" $'\n'"$out"; fi
   echo "  ✓ $label"
 }
 
-reset() {
-  rm -f "$SBX/reducers"/*.sql "$SBX/audit-coverage.tsv"
-}
-sink_row() { printf 'audit_write.sql\taudit_write\tAUDIT_SINK\t-\tthe single INSERT path into admin_audit_log\n'; }
-
-# (0) clean baseline: one sink, one MUST with a real call, one exempt, one read-only.
-reset
-cat >"$SBX/reducers/audit_write.sql" <<'SQL'
+write_sink() {
+  cat >"$SBX/reducers/audit_write.sql" <<'SQL'
 CREATE OR REPLACE FUNCTION audit_write(p_actor bigint, p_action text) RETURNS void AS $$
 BEGIN
   INSERT INTO admin_audit_log (user_id, action) VALUES (p_actor, p_action);
 END;
 $$ LANGUAGE plpgsql;
 SQL
+}
+
+reset() {
+  rm -f "$SBX/reducers"/*.sql
+  write_sink
+}
+
+# (0) clean baseline: sink, MUST core, MUST routine, user-content EXEMPT,
+#     authority-table EXEMPT with reason, READ_ONLY.
+reset
 cat >"$SBX/reducers/thing_create.sql" <<'SQL'
+-- audit: MUST core
 CREATE OR REPLACE FUNCTION thing_create(p_actor bigint) RETURNS void AS $$
 BEGIN
   INSERT INTO things (id) VALUES (1);
   PERFORM audit_write(p_actor, 'thing.create', 'thing', 1, NULL, NULL, NULL, NULL, 'core');
+END;
+$$ LANGUAGE plpgsql;
+SQL
+cat >"$SBX/reducers/thing_note.sql" <<'SQL'
+-- audit: MUST routine
+CREATE OR REPLACE FUNCTION thing_note(p_actor bigint) RETURNS void AS $$
+BEGIN
+  INSERT INTO things (id) VALUES (2);
+  PERFORM audit_write(p_actor, 'thing.note', 'thing', 2, NULL, NULL, NULL, NULL, 'routine');
 END;
 $$ LANGUAGE plpgsql;
 SQL
@@ -66,278 +79,68 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql;
 SQL
+cat >"$SBX/reducers/auth_exempt.sql" <<'SQL'
+-- audit: EXEMPT caller-audited at tier core in gateway
+CREATE OR REPLACE FUNCTION auth_exempt(p_id bigint) RETURNS void AS $$
+BEGIN
+  UPDATE approval_policies SET name = 'x' WHERE id = p_id;
+END;
+$$ LANGUAGE plpgsql;
+SQL
 cat >"$SBX/reducers/thing_get.sql" <<'SQL'
+-- audit: READ_ONLY
 CREATE OR REPLACE FUNCTION thing_get(p_id bigint) RETURNS jsonb AS $$
   SELECT row_to_json(t) FROM things t WHERE id = p_id;
 $$ LANGUAGE sql;
 SQL
-{
-  sink_row
-  printf 'thing_create.sql\tthing_create\tMUST\tcore\taccount-style lifecycle creation\n'
-  printf 'thing_touch.sql\tthing_touch\tEXEMPT\t-\thigh-frequency user-content mutation, ownership-scoped\n'
-  printf 'thing_get.sql\tthing_get\tREAD_ONLY\t-\tpure read path (guard re-derives no DML)\n'
-} >"$SBX/audit-coverage.tsv"
 expect_clean "clean fixture passes"
 
-# (1) unclassified NEW function.
-reset
-cat >"$SBX/reducers/audit_write.sql" <<'SQL'
-CREATE OR REPLACE FUNCTION audit_write(p_actor bigint, p_action text) RETURNS void AS $$
-BEGIN
-  INSERT INTO admin_audit_log (user_id, action) VALUES (p_actor, p_action);
-END;
-$$ LANGUAGE plpgsql;
-SQL
-cat >"$SBX/reducers/new_mutator.sql" <<'SQL'
-CREATE OR REPLACE FUNCTION new_mutator(p_id bigint) RETURNS void AS $$
-BEGIN
-  UPDATE things SET touched = now() WHERE id = p_id;
-END;
-$$ LANGUAGE plpgsql;
-SQL
-{ sink_row; } >"$SBX/audit-coverage.tsv"
-expect_fire "unclassified function is named" "UNCLASSIFIED.*new_mutator"
+# (1) missing AUDIT_SINK
+rm -f "$SBX/reducers/audit_write.sql"
+expect_fire "missing AUDIT_SINK fails closed" "NO-SINK"
 
-# (2) stale row for a function that no longer exists.
+# (2) second AUDIT_SINK directive
 reset
-cat >"$SBX/reducers/audit_write.sql" <<'SQL'
-CREATE OR REPLACE FUNCTION audit_write(p_actor bigint, p_action text) RETURNS void AS $$
+cat >"$SBX/reducers/second_sink.sql" <<'SQL'
+-- audit: AUDIT_SINK
+CREATE OR REPLACE FUNCTION second_sink(p_actor bigint) RETURNS void AS $$
 BEGIN
-  INSERT INTO admin_audit_log (user_id, action) VALUES (p_actor, p_action);
+  PERFORM audit_write(p_actor, 'x');
 END;
 $$ LANGUAGE plpgsql;
 SQL
-{
-  sink_row
-  printf 'gone.sql\tgone_mutator\tEXEMPT\t-\treason\n'
-} >"$SBX/audit-coverage.tsv"
-expect_fire "stale row is named" "STALE.*gone_mutator"
+expect_fire "second AUDIT_SINK is caught" "MULTI-SINK.*second_sink"
 
-# (3) MUST without a call in its own body — the sibling's call does not count
-# (the exact bundled-file trap the plan calls out).
+# (3) unauthorized direct INSERT INTO admin_audit_log outside audit_write.sql
 reset
-cat >"$SBX/reducers/audit_write.sql" <<'SQL'
-CREATE OR REPLACE FUNCTION audit_write(p_actor bigint, p_action text) RETURNS void AS $$
+cat >"$SBX/reducers/rogue_audit.sql" <<'SQL'
+CREATE OR REPLACE FUNCTION rogue_audit(p_actor bigint) RETURNS void AS $$
 BEGIN
-  INSERT INTO admin_audit_log (user_id, action) VALUES (p_actor, p_action);
+  INSERT INTO admin_audit_log (user_id, action) VALUES (p_actor, 'rogue');
 END;
 $$ LANGUAGE plpgsql;
 SQL
-cat >"$SBX/reducers/bundle.sql" <<'SQL'
-CREATE OR REPLACE FUNCTION bundle_writer(p_actor bigint) RETURNS void AS $$
-BEGIN
-  INSERT INTO things (id) VALUES (1);
-END;
-$$ LANGUAGE plpgsql;
-CREATE OR REPLACE FUNCTION bundle_audited(p_actor bigint) RETURNS void AS $$
+expect_fire "unauthorized direct INSERT INTO admin_audit_log fires" "UNAUTHORIZED-AUDIT-INSERT.*rogue_audit"
+
+# (4) bundled sibling without audit_write() under -- audit: MUST
+reset
+cat >"$SBX/reducers/bundled.sql" <<'SQL'
+CREATE OR REPLACE FUNCTION audited_sibling(p_actor bigint) RETURNS void AS $$
 BEGIN
   PERFORM audit_write(p_actor, 'x', 'y', 1, NULL, NULL, NULL, NULL, 'core');
 END;
 $$ LANGUAGE plpgsql;
+-- audit: MUST core
+CREATE OR REPLACE FUNCTION unaudited_sibling(p_actor bigint) RETURNS void AS $$
+BEGIN
+  UPDATE things SET x = 1 WHERE id = p_actor;
+END;
+$$ LANGUAGE plpgsql;
 SQL
-{
-  sink_row
-  printf 'bundle.sql\tbundle_writer\tMUST\tcore\tlifecycle write\n'
-  printf 'bundle.sql\tbundle_audited\tMUST\tcore\tlifecycle write\n'
-} >"$SBX/audit-coverage.tsv"
-expect_fire "bundled MUST without its own call fires" "MUST-NO-CALL.*bundle_writer"
+expect_fire "bundled sibling MUST without call fires" "MUST-NO-CALL.*unaudited_sibling"
 
-# (4) comment-only audit_write does not satisfy a MUST row.
+# (5) unaudited first overload hidden behind audited second overload
 reset
-cat >"$SBX/reducers/audit_write.sql" <<'SQL'
-CREATE OR REPLACE FUNCTION audit_write(p_actor bigint, p_action text) RETURNS void AS $$
-BEGIN
-  INSERT INTO admin_audit_log (user_id, action) VALUES (p_actor, p_action);
-END;
-$$ LANGUAGE plpgsql;
-SQL
-cat >"$SBX/reducers/comment_only.sql" <<'SQL'
-CREATE OR REPLACE FUNCTION comment_only(p_actor bigint) RETURNS void AS $$
-BEGIN
-  -- audit_write(p_actor, 'looks.audited', ...) — TODO wire this up
-  INSERT INTO things (id) VALUES (1);
-END;
-$$ LANGUAGE plpgsql;
-SQL
-{
-  sink_row
-  printf 'comment_only.sql\tcomment_only\tMUST\tcore\tlifecycle write\n'
-} >"$SBX/audit-coverage.tsv"
-expect_fire "comment-only call fails the MUST row" "MUST-NO-CALL.*comment_only"
-
-# (5) blank exemption reason.
-reset
-cat >"$SBX/reducers/audit_write.sql" <<'SQL'
-CREATE OR REPLACE FUNCTION audit_write(p_actor bigint, p_action text) RETURNS void AS $$
-BEGIN
-  INSERT INTO admin_audit_log (user_id, action) VALUES (p_actor, p_action);
-END;
-$$ LANGUAGE plpgsql;
-SQL
-cat >"$SBX/reducers/exempt_no_reason.sql" <<'SQL'
-CREATE OR REPLACE FUNCTION exempt_no_reason(p_id bigint) RETURNS void AS $$
-BEGIN
-  UPDATE things SET touched = now() WHERE id = p_id;
-END;
-$$ LANGUAGE plpgsql;
-SQL
-{
-  sink_row
-  printf 'exempt_no_reason.sql\texempt_no_reason\tEXEMPT\t-\t\n'
-} >"$SBX/audit-coverage.tsv"
-expect_fire "blank exemption reason fires" "REASON.*exempt_no_reason"
-
-# (6) READ_ONLY row whose body now mutates (re-derivation).
-reset
-cat >"$SBX/reducers/audit_write.sql" <<'SQL'
-CREATE OR REPLACE FUNCTION audit_write(p_actor bigint, p_action text) RETURNS void AS $$
-BEGIN
-  INSERT INTO admin_audit_log (user_id, action) VALUES (p_actor, p_action);
-END;
-$$ LANGUAGE plpgsql;
-SQL
-cat >"$SBX/reducers/was_read_only.sql" <<'SQL'
-CREATE OR REPLACE FUNCTION was_read_only(p_id bigint) RETURNS void AS $$
-BEGIN
-  DELETE FROM things WHERE id = p_id;
-END;
-$$ LANGUAGE plpgsql;
-SQL
-{
-  sink_row
-  printf 'was_read_only.sql\twas_read_only\tREAD_ONLY\t-\tpure read path (guard re-derives no DML)\n'
-} >"$SBX/audit-coverage.tsv"
-expect_fire "READ_ONLY that mutates fires" "READ_ONLY-MUTATES.*was_read_only"
-
-# (7) wildcard row.
-reset
-cat >"$SBX/reducers/audit_write.sql" <<'SQL'
-CREATE OR REPLACE FUNCTION audit_write(p_actor bigint, p_action text) RETURNS void AS $$
-BEGIN
-  INSERT INTO admin_audit_log (user_id, action) VALUES (p_actor, p_action);
-END;
-$$ LANGUAGE plpgsql;
-SQL
-{
-  sink_row
-  printf 'audit_write.sql\t*\tEXEMPT\t-\teverything\n'
-} >"$SBX/audit-coverage.tsv"
-expect_fire "wildcard row is rejected" "WILDCARD"
-
-# (8) duplicate rows.
-reset
-cat >"$SBX/reducers/audit_write.sql" <<'SQL'
-CREATE OR REPLACE FUNCTION audit_write(p_actor bigint, p_action text) RETURNS void AS $$
-BEGIN
-  INSERT INTO admin_audit_log (user_id, action) VALUES (p_actor, p_action);
-END;
-$$ LANGUAGE plpgsql;
-SQL
-{
-  sink_row
-  sink_row
-} >"$SBX/audit-coverage.tsv"
-expect_fire "duplicate rows fire" "DUPLICATE.*audit_write"
-
-# (9) second AUDIT_SINK.
-reset
-cat >"$SBX/reducers/audit_write.sql" <<'SQL'
-CREATE OR REPLACE FUNCTION audit_write(p_actor bigint, p_action text) RETURNS void AS $$
-BEGIN
-  INSERT INTO admin_audit_log (user_id, action) VALUES (p_actor, p_action);
-END;
-$$ LANGUAGE plpgsql;
-SQL
-cat >"$SBX/reducers/audit_write_shadow.sql" <<'SQL'
-CREATE OR REPLACE FUNCTION audit_write_shadow(p_actor bigint, p_action text) RETURNS void AS $$
-BEGIN
-  INSERT INTO admin_audit_log (user_id, action) VALUES (p_actor, p_action);
-END;
-$$ LANGUAGE plpgsql;
-SQL
-{
-  sink_row
-  printf 'audit_write_shadow.sql\taudit_write_shadow\tAUDIT_SINK\t-\tshadow path\n'
-} >"$SBX/audit-coverage.tsv"
-expect_fire "second sink fires" "audit_write.sql is the only sink"
-
-# (10) UPDATE-only mutator misclassified READ_ONLY — the dead-regex class the
-# GLM screen caught (UPDATE arm previously matched single-char table names only).
-reset
-cat >"$SBX/reducers/audit_write.sql" <<'SQL'
-CREATE OR REPLACE FUNCTION audit_write(p_actor bigint, p_action text) RETURNS void AS $$
-BEGIN
-  INSERT INTO admin_audit_log (user_id, action) VALUES (p_actor, p_action);
-END;
-$$ LANGUAGE plpgsql;
-SQL
-cat >"$SBX/reducers/was_read_only_update.sql" <<'SQL'
-CREATE OR REPLACE FUNCTION was_read_only_update(p_id bigint) RETURNS void AS $$
-BEGIN
-  UPDATE some_real_table SET state = 'stopped' WHERE id = p_id;
-END;
-$$ LANGUAGE plpgsql;
-SQL
-{
-  sink_row
-  printf 'was_read_only_update.sql\twas_read_only_update\tREAD_ONLY\t-\tpure read path (guard re-derives no DML)\n'
-} >"$SBX/audit-coverage.tsv"
-expect_fire "UPDATE-only mutator under READ_ONLY fires" "READ_ONLY-MUTATES.*was_read_only_update"
-
-# (11) tier mismatch: row says core, body passes routine.
-reset
-cat >"$SBX/reducers/audit_write.sql" <<'SQL'
-CREATE OR REPLACE FUNCTION audit_write(p_actor bigint, p_action text) RETURNS void AS $$
-BEGIN
-  INSERT INTO admin_audit_log (user_id, action) VALUES (p_actor, p_action);
-END;
-$$ LANGUAGE plpgsql;
-SQL
-cat >"$SBX/reducers/tier_lie.sql" <<'SQL'
-CREATE OR REPLACE FUNCTION tier_lie(p_actor bigint) RETURNS void AS $$
-BEGIN
-  PERFORM audit_write(p_actor, 'x', 'y', 1, NULL, NULL, NULL, NULL, 'routine');
-END;
-$$ LANGUAGE plpgsql;
-SQL
-{
-  sink_row
-  printf 'tier_lie.sql\ttier_lie\tMUST\tcore\tlifecycle write\n'
-} >"$SBX/audit-coverage.tsv"
-expect_fire "tier mismatch between row and audit_write call fires" "TIER-MISMATCH.*tier_lie"
-
-# (12) reverse tier mismatch: row says routine, body passes core.
-reset
-cat >"$SBX/reducers/audit_write.sql" <<'SQL'
-CREATE OR REPLACE FUNCTION audit_write(p_actor bigint, p_action text) RETURNS void AS $$
-BEGIN
-  INSERT INTO admin_audit_log (user_id, action) VALUES (p_actor, p_action);
-END;
-$$ LANGUAGE plpgsql;
-SQL
-cat >"$SBX/reducers/tier_lie_reverse.sql" <<'SQL'
-CREATE OR REPLACE FUNCTION tier_lie_reverse(p_actor bigint) RETURNS void AS $$
-BEGIN
-  PERFORM audit_write(p_actor, 'x', 'y', 1, NULL, NULL, NULL, NULL, 'core');
-END;
-$$ LANGUAGE plpgsql;
-SQL
-{
-  sink_row
-  printf 'tier_lie_reverse.sql\ttier_lie_reverse\tMUST\troutine\tpreference write\n'
-} >"$SBX/audit-coverage.tsv"
-expect_fire "reverse tier mismatch (row routine over core body) fires" "TIER-MISMATCH.*tier_lie_reverse"
-
-# (13) astra probe 1: an unaudited FIRST overload hides behind an audited
-# last one under the old last-wins parser.
-reset
-cat >"$SBX/reducers/audit_write.sql" <<'SQL'
-CREATE OR REPLACE FUNCTION audit_write(p_actor bigint, p_action text) RETURNS void AS $$
-BEGIN
-  INSERT INTO admin_audit_log (user_id, action) VALUES (p_actor, p_action);
-END;
-$$ LANGUAGE plpgsql;
-SQL
 cat >"$SBX/reducers/overload_pair.sql" <<'SQL'
 CREATE OR REPLACE FUNCTION overload_pair(p_actor bigint) RETURNS void AS $$
 BEGIN
@@ -350,113 +153,174 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql;
 SQL
-{
-  sink_row
-  printf 'overload_pair.sql\toverload_pair\tMUST\tcore\tlifecycle write\n'
-} >"$SBX/audit-coverage.tsv"
 expect_fire "unaudited first overload fires" "MUST-NO-CALL.*overload_pair"
 
-# (14) astra probe 2: a quoted function name must not evade classification.
+# (6) comment-only audit_write() does not satisfy MUST
 reset
-cat >"$SBX/reducers/audit_write.sql" <<'SQL'
-CREATE OR REPLACE FUNCTION audit_write(p_actor bigint, p_action text) RETURNS void AS $$
+cat >"$SBX/reducers/comment_liar.sql" <<'SQL'
+-- audit: MUST core
+CREATE OR REPLACE FUNCTION comment_liar(p_actor bigint) RETURNS void AS $$
 BEGIN
-  INSERT INTO admin_audit_log (user_id, action) VALUES (p_actor, p_action);
+  -- PERFORM audit_write(p_actor, 'x', 'y', 1, NULL, NULL, NULL, NULL, 'core');
+  UPDATE things SET x = 1 WHERE id = p_actor;
 END;
 $$ LANGUAGE plpgsql;
 SQL
-cat >"$SBX/reducers/quoted.sql" <<'SQL'
-CREATE OR REPLACE FUNCTION "quoted_mutator"(p_id bigint) RETURNS void AS $$
-BEGIN
-  UPDATE things SET x = 1 WHERE id = p_id;
-END;
-$$ LANGUAGE plpgsql;
-SQL
-{ sink_row; } >"$SBX/audit-coverage.tsv"
-expect_fire "quoted function name is named" "UNCLASSIFIED.*quoted_mutator"
+expect_fire "commented audit_write does not satisfy MUST" "MUST-NO-CALL.*comment_liar"
 
-# (15) astra probe 3: a tagged $tag$ body carrying UPDATE under READ_ONLY.
+# (7) string-literal PERFORM/SELECT audit_write( does not satisfy MUST
 reset
-cat >"$SBX/reducers/audit_write.sql" <<'SQL'
-CREATE OR REPLACE FUNCTION audit_write(p_actor bigint, p_action text) RETURNS void AS $$
+cat >"$SBX/reducers/literal_liar.sql" <<'SQL'
+-- audit: MUST core
+CREATE OR REPLACE FUNCTION literal_liar(p_actor bigint) RETURNS void AS $$
 BEGIN
-  INSERT INTO admin_audit_log (user_id, action) VALUES (p_actor, p_action);
+  RAISE NOTICE 'PERFORM audit_write(1, ''x'')';
+  UPDATE things SET x = 1 WHERE id = p_actor;
 END;
 $$ LANGUAGE plpgsql;
 SQL
+expect_fire "string-literal PERFORM audit_write does not satisfy MUST" "MUST-NO-CALL.*literal_liar"
+
+# (7b) '--' inside single-quoted string literal (e.g. PEM header) must not unpair quotes and mask later DML
+reset
+cat >"$SBX/reducers/pem_auth.sql" <<'SQL'
+CREATE OR REPLACE FUNCTION pem_auth(p_id bigint, p_pem text) RETURNS void AS $$
+BEGIN
+  IF position('-----BEGIN CERTIFICATE-----' IN p_pem) = 0 THEN
+    RAISE EXCEPTION 'bad';
+  END IF;
+  UPDATE approval_policies SET name = 'oops' WHERE id = p_id;
+END;
+$$ LANGUAGE plpgsql;
+SQL
+expect_fire "PEM '--' inside string literal does not mask authority DML" "UNAUDITED-AUTHORITY-MUTATOR.*pem_auth"
+
+# (8) tier mismatch: MUST core calling 'routine'
+reset
+cat >"$SBX/reducers/tier_core_routine.sql" <<'SQL'
+-- audit: MUST core
+CREATE OR REPLACE FUNCTION tier_core_routine(p_actor bigint) RETURNS void AS $$
+BEGIN
+  PERFORM audit_write(p_actor, 'x', 'y', 1, NULL, NULL, NULL, NULL, 'routine');
+END;
+$$ LANGUAGE plpgsql;
+SQL
+expect_fire "MUST core calling routine fires TIER-MISMATCH" "TIER-MISMATCH.*tier_core_routine"
+
+# (9) tier mismatch: MUST routine calling 'core'
+reset
+cat >"$SBX/reducers/tier_routine_core.sql" <<'SQL'
+-- audit: MUST routine
+CREATE OR REPLACE FUNCTION tier_routine_core(p_actor bigint) RETURNS void AS $$
+BEGIN
+  PERFORM audit_write(p_actor, 'x', 'y', 1, NULL, NULL, NULL, NULL, 'core');
+END;
+$$ LANGUAGE plpgsql;
+SQL
+expect_fire "MUST routine calling core fires TIER-MISMATCH" "TIER-MISMATCH.*tier_routine_core"
+
+# (10) READ_ONLY-MUTATES (including $body$ tag and GRANT)
+reset
 cat >"$SBX/reducers/tagged.sql" <<'SQL'
+-- audit: READ_ONLY
 CREATE OR REPLACE FUNCTION tagged_mutator(p_id bigint) RETURNS void AS $body$
 BEGIN
   UPDATE things SET x = 1 WHERE id = p_id;
 END;
 $body$ LANGUAGE plpgsql;
 SQL
-{
-  sink_row
-  printf 'tagged.sql\ttagged_mutator\tREAD_ONLY\t-\tpure read path (guard re-derives no DML)\n'
-} >"$SBX/audit-coverage.tsv"
 expect_fire "tagged-body UPDATE under READ_ONLY fires" "READ_ONLY-MUTATES.*tagged_mutator"
 
-# (16) astra probe 4: GRANT is a mutation — READ_ONLY cannot hold it.
 reset
-cat >"$SBX/reducers/audit_write.sql" <<'SQL'
-CREATE OR REPLACE FUNCTION audit_write(p_actor bigint, p_action text) RETURNS void AS $$
-BEGIN
-  INSERT INTO admin_audit_log (user_id, action) VALUES (p_actor, p_action);
-END;
-$$ LANGUAGE plpgsql;
-SQL
 cat >"$SBX/reducers/granter.sql" <<'SQL'
+-- audit: READ_ONLY
 CREATE OR REPLACE FUNCTION granter() RETURNS void AS $$
 BEGIN
   GRANT SELECT ON things TO somebody;
 END;
 $$ LANGUAGE plpgsql;
 SQL
-{
-  sink_row
-  printf 'granter.sql\tgranter\tREAD_ONLY\t-\tpure read path (guard re-derives no DML)\n'
-} >"$SBX/audit-coverage.tsv"
 expect_fire "GRANT under READ_ONLY fires" "READ_ONLY-MUTATES.*granter"
 
-# (17) astra probe 5: the substring 'audit_write(' inside a string literal is
-# not a call.
+# (11) unaudited authority-table mutator without EXEMPT reason fails closed
 reset
-cat >"$SBX/reducers/audit_write.sql" <<'SQL'
-CREATE OR REPLACE FUNCTION audit_write(p_actor bigint, p_action text) RETURNS void AS $$
+cat >"$SBX/reducers/auth_rogue.sql" <<'SQL'
+CREATE OR REPLACE FUNCTION auth_rogue(p_id bigint) RETURNS void AS $$
 BEGIN
-  INSERT INTO admin_audit_log (user_id, action) VALUES (p_actor, p_action);
+  UPDATE approval_policies SET name = 'oops' WHERE id = p_id;
 END;
 $$ LANGUAGE plpgsql;
 SQL
-cat >"$SBX/reducers/literal_liar.sql" <<'SQL'
-CREATE OR REPLACE FUNCTION literal_liar(p_actor bigint) RETURNS void AS $$
-BEGIN
-  RAISE NOTICE 'call audit_write() here eventually';
-  UPDATE things SET x = 1 WHERE id = p_actor;
-END;
-$$ LANGUAGE plpgsql;
-SQL
-{
-  sink_row
-  printf 'literal_liar.sql\tliteral_liar\tMUST\tcore\tlifecycle write\n'
-} >"$SBX/audit-coverage.tsv"
-expect_fire "string-literal audit_write does not satisfy MUST" "MUST-NO-CALL.*literal_liar"
+expect_fire "unaudited authority-table mutator fires" "UNAUDITED-AUTHORITY-MUTATOR.*auth_rogue"
 
-# (18) fail-closed: unsupported body syntax refuses to classify.
+# (12) quoted function name mutating authority table cannot evade backstop
 reset
-cat >"$SBX/reducers/audit_write.sql" <<'SQL'
-CREATE OR REPLACE FUNCTION audit_write(p_actor bigint, p_action text) RETURNS void AS $$
+cat >"$SBX/reducers/quoted.sql" <<'SQL'
+CREATE OR REPLACE FUNCTION "quoted_auth_mutator"(p_id bigint) RETURNS void AS $$
 BEGIN
-  INSERT INTO admin_audit_log (user_id, action) VALUES (p_actor, p_action);
+  DELETE FROM agent_grants WHERE id = p_id;
 END;
 $$ LANGUAGE plpgsql;
 SQL
+expect_fire "quoted authority-table mutator fires" "UNAUDITED-AUTHORITY-MUTATOR.*quoted_auth_mutator"
+
+# (13) empty EXEMPT reason is rejected
+reset
+cat >"$SBX/reducers/empty_reason.sql" <<'SQL'
+-- audit: EXEMPT
+CREATE OR REPLACE FUNCTION empty_reason(p_id bigint) RETURNS void AS $$
+BEGIN
+  UPDATE approval_policies SET name = 'oops' WHERE id = p_id;
+END;
+$$ LANGUAGE plpgsql;
+SQL
+expect_fire "empty EXEMPT reason fires" "REASON.*empty_reason"
+
+# (14) cross-file duplicate definition fails closed (including same basename across dirs)
+reset
+cat >"$SBX/reducers/dup_a.sql" <<'SQL'
+CREATE OR REPLACE FUNCTION dup_fn(p_id bigint) RETURNS void AS $$
+BEGIN
+  UPDATE things SET x = 1 WHERE id = p_id;
+END;
+$$ LANGUAGE plpgsql;
+SQL
+cat >"$SBX/reducers/dup_b.sql" <<'SQL'
+CREATE OR REPLACE FUNCTION dup_fn(p_id text) RETURNS void AS $$
+BEGIN
+  UPDATE things SET x = 2 WHERE name = p_id;
+END;
+$$ LANGUAGE plpgsql;
+SQL
+expect_fire "cross-file duplicate definition fires" "DUPLICATE-DEFINITION.*dup_fn"
+
+reset
+mkdir -p "$SBX/auth_reducers"
+cat >"$SBX/reducers/same.sql" <<'SQL'
+CREATE OR REPLACE FUNCTION same_base_dup(p_id bigint) RETURNS void AS $$
+BEGIN
+  UPDATE things SET x = 1 WHERE id = p_id;
+END;
+$$ LANGUAGE plpgsql;
+SQL
+cat >"$SBX/auth_reducers/same.sql" <<'SQL'
+CREATE OR REPLACE FUNCTION same_base_dup(p_id text) RETURNS void AS $$
+BEGIN
+  UPDATE things SET x = 2 WHERE name = p_id;
+END;
+$$ LANGUAGE plpgsql;
+SQL
+out_sbd=$(AUDIT_REDUCERS_ROOT="$SBX/reducers" AUDIT_AUTH_REDUCERS_ROOT="$SBX/auth_reducers" bash "$GUARD" 2>&1) && fail "same-basename cross-dir duplicate passed"
+grep -q "DUPLICATE-DEFINITION.*same_base_dup" <<<"$out_sbd" || fail "same-basename cross-dir duplicate not named: $out_sbd"
+rm -rf "$SBX/auth_reducers"
+echo "  ✓ same-basename cross-dir duplicate definition fires"
+
+# (15) unparseable body fails closed
+reset
 cat >"$SBX/reducers/stringbody.sql" <<'SQL'
 CREATE OR REPLACE FUNCTION stringbody(p_id bigint) RETURNS void
   LANGUAGE sql AS 'UPDATE things SET x = 1 WHERE id = p_id';
 SQL
-{ sink_row; } >"$SBX/audit-coverage.tsv"
 expect_fire "unparseable body fails closed" "UNPARSEABLE.*stringbody"
 
 echo "check-audit-coverage self-test: all cases green."

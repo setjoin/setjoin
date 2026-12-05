@@ -1008,7 +1008,7 @@
     },
     "server/crates/pg/src/executor.rs": {
       "unwrap": 0,
-      "expect": 6,
+      "expect": 4,
       "panic": 0
     },
     "server/crates/pg/src/pipeline.rs": {

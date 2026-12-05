@@ -28,6 +28,8 @@ mod mail_auth;
 mod outbound;
 #[path = "outbound_lifecycle.rs"]
 mod outbound_lifecycle;
+#[path = "outbound_pqc.rs"]
+mod outbound_pqc;
 #[path = "outbound_recording.rs"]
 mod outbound_recording;
 #[path = "pem_hot_reload.rs"]

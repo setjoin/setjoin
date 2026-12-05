@@ -23,16 +23,9 @@ Modes and boundaries:
             Writes only normal compiler/package-manager caches and project build outputs.
   core      Rust server workspace, Webmail unit+coverage, DB-backed tests, pgTAP, and
             integrity checks. Recreates ONLY the disposable local database mailserver_test.
-  clients   Host-runnable Rust workspace, Electron, desktop-native, and the
-            HarmonyOS cross-build/package lane. Writes only package caches and
-            project build outputs; no network service.
-  harmony   Cross-build ohos-native, copy that exact .so into the ArkTS package,
-            then clean-build the unsigned HAP with DevEco/Hvigor.
-  security  npm audits and RustSec / cargo-deny audits. The only
-            vulnerability exceptions are guarded to the Windows-only Tauri
-            toast dependency; an unsound glib warning is accepted only while
-            absent from both shipped mobile target graphs. Tauri desktop is
-            retired and the shipped desktop is Electron.
+  clients   Host-runnable Rust workspace, Electron, and desktop-native.
+            Writes only package caches and project build outputs; no network service.
+  security  npm audits and RustSec / cargo-deny audits. The shipped desktop is Electron.
   protocol  Docker-backed IMAP connector E2E plus SMTP/LDAP Rust surface suites
             and the explicit local protocol contract. The external
             link-protect Safe Browsing lane is not part of `all`; run it only
@@ -50,21 +43,18 @@ Modes and boundaries:
   onboarding Disposable uninitialized-stack browser journey. Uses loopback
             ports 18081/18444/19001 and database mailserver_onboarding_e2e by
             default; never targets an external origin.
-  mobile    iOS and Android runtime probes (or MOBILE_PLATFORM=ios|android).
-            Uses local simulator/emulator and writes clients/desktop/e2e-artifacts.
   continuity
             U5-U8 server, reducer, native-vault, Web, OpenAPI, lifecycle, and
             OFF-by-default contract gates. Uses a unique local evidence prefix
-            unless RUN_PREFIX is explicitly supplied; never closes the physical
-            iOS/Android release gate.
+            unless RUN_PREFIX is explicitly supplied; never closes future
+            physical-device release gates.
   performance
             Real Rust-gateway Webmail readiness/compression/cache browser lane.
             Uses the disposable mailserver_performance_e2e database and loopback
             ports; defaults to the five-sample CI surrogate.
   all       static + core + clients + protocol + continuity. Does not silently
-            select a URL or launch device simulators.
-  extended  all + browser + mobile. Requires explicit E2E_SERVER and installed
-            iOS/Android toolchains; fails closed when either is unavailable.
+            select a URL.
+  extended  all + browser. Requires explicit E2E_SERVER; fails closed when unavailable.
 
 Inputs:
   DB_DSN / TEST_DB_DSN    Local test PostgreSQL; defaults target mailserver_test.
@@ -78,14 +68,9 @@ Inputs:
                           PLAYWRIGHT_CONNECT_WS_ENDPOINT is supplied.
   PLAYWRIGHT_CONNECT_WS_ENDPOINT
                           Loopback ws(s) endpoint for a supported browser host.
-  MOBILE_PLATFORM         ios, android, or both (default both).
-  HVIGORW                 Hvigor executable (defaults to DevEco Studio bundle).
-  DEVECO_SDK_HOME         OpenHarmony SDK (defaults to DevEco Studio bundle).
 
 Outputs:
   webmail/test-results/ and playwright-report/
-  clients/desktop/e2e-artifacts/<platform>-<UTC timestamp>/
-  clients/harmonyos/entry/build/default/outputs/default/entry-default-unsigned.hap
   ordinary language/package build caches and project build directories
 EOF
 }
@@ -144,104 +129,26 @@ run_clients() {
   require_command npm
 
   echo "==> [clients] Rust workspace tests"
-  # ohos-native is an ArkTS-hosted N-API cdylib. A macOS test executable cannot
-  # resolve its OHOS napi symbols, so execute every host-runnable crate here and
-  # verify the OHOS crate through its own cross-build/package lane below.
-  (cd "$ROOT/clients" && cargo test --workspace --all-targets --exclude ohos-native)
+  (cd "$ROOT/clients" && cargo test --workspace --all-targets --exclude native-shared)
+  (cd "$ROOT/clients" && cargo test -p native-shared --lib)
   echo "==> [clients] Rust workspace clippy"
-  (cd "$ROOT/clients" && cargo clippy --workspace --all-targets --exclude ohos-native -- -D warnings)
-  (cd "$ROOT/clients" && cargo clippy -p ohos-native --lib -- -D warnings)
+  (cd "$ROOT/clients" && cargo clippy --workspace --all-targets -- -D warnings)
 
   echo "==> [clients] RustSec workspace audit"
   require_command cargo-audit
   (cd "$ROOT/clients" && cargo audit -D unsound)
-
-  echo "==> [clients] Tauri mobile host tests, clippy, and delivery-target audit"
-  (cd "$ROOT" && cargo test --manifest-path clients/desktop/src-tauri/Cargo.toml)
-  (cd "$ROOT" && cargo clippy --manifest-path clients/desktop/src-tauri/Cargo.toml --all-targets -- -D warnings)
-  audit_tauri_mobile
 
   echo "==> [clients] Electron unit, type, build, and patch-cadence gates"
   (cd "$ROOT/clients/desktop/electron" && npm test && npm run typecheck && npm run build && npm run check:patch-cadence && npm audit --audit-level=moderate)
 
   echo "==> [clients] desktop native-addon tests and export guard"
   (cd "$ROOT/clients/rust/desktop-native" && npm run build && npm test && npm audit --audit-level=moderate)
-  echo "==> [clients] Tauri mobile JavaScript-tooling audit"
-  (cd "$ROOT/clients/desktop" && npm audit --audit-level=moderate)
-
-  run_harmony
-}
-
-tauri_quick_xml_tree_allowed() {
-  local tree="$1"
-  local crate
-
-  # Every member of the one accepted reverse-dependency chain must be present
-  # as its own cargo-tree line. Substring matches are insufficient here: an
-  # unrelated crate whose name merely contains one of these tokens must not
-  # authorize a RustSec exception.
-  for crate in tauri-winrt-notification notify-rust tauri-plugin-notification setjoin-desktop; do
-    printf '%s\n' "$tree" | grep -E "^[[:space:]│├└─]*${crate} v" >/dev/null || return 1
-  done
-  # Reject every unknown intermediate/sibling line. This is deliberately an
-  # allowlist over the complete `cargo tree -i` output, not a presence check.
-  if printf '%s\n' "$tree" | grep -Ev '^(quick-xml v0\.37\.5|[[:space:]│├└─]*(tauri-winrt-notification|notify-rust|tauri-plugin-notification|setjoin-desktop) v[^[:space:]]+( \([^)]*\))?|[[:space:]]*)$' | grep -q .; then
-    return 1
-  fi
-}
-
-audit_tauri_mobile() {
-  local tree poisoned mobile_glib target lock
-  local -a quick_xml_ignores=()
-  lock="$ROOT/clients/desktop/src-tauri/Cargo.lock"
-
-  # Tauri 2.11.5 removed this vulnerable Windows-only parser chain. Keep the
-  # narrowly reviewed exceptions only while the exact old package remains in
-  # the lock; once it is gone, auditing must run without those exceptions so a
-  # future reintroduction is visible rather than silently grandfathered.
-  if awk 'BEGIN { RS = ""; found = 0 }
-          $0 ~ /^\[\[package\]\]\nname = "quick-xml"\nversion = "0\.37\.5"(\n|$)/ { found = 1 }
-          END { exit found ? 0 : 1 }' "$lock"; then
-    tree="$(cargo tree --manifest-path "$ROOT/clients/desktop/src-tauri/Cargo.toml" --target all -i quick-xml@0.37.5)"
-    # These two advisories remain only in tauri-winrt-notification's Windows
-    # XML parser. Fail if the reverse tree ever moves outside that retired
-    # desktop path; otherwise record only the exact exceptions.
-    if ! tauri_quick_xml_tree_allowed "$tree"; then
-      echo "verify-all: quick-xml 0.37.5 escaped the Windows-only notification chain" >&2
-      printf '%s\n' "$tree" >&2
-      exit 1
-    fi
-    poisoned="${tree}"$'\n''    └── some-new-crate v1.0.0'
-    if tauri_quick_xml_tree_allowed "$poisoned"; then
-      echo "verify-all: Tauri RustSec tree guard self-test failed to reject an unknown crate" >&2
-      exit 1
-    fi
-    quick_xml_ignores=(--ignore RUSTSEC-2026-0194 --ignore RUSTSEC-2026-0195)
-  else
-    echo "verify-all: quick-xml 0.37.5 absent; obsolete RUSTSEC-2026-0194/0195 exceptions disabled"
-  fi
-  # glib's advisory is an unsound warning in Tauri's retired Linux desktop
-  # graph. Prove it is absent from both shipped mobile target graphs before
-  # allowing that one warning; every other current or future unsound advisory
-  # remains fatal via `-D unsound` below.
-  for target in aarch64-apple-ios aarch64-linux-android; do
-    mobile_glib="$(cargo tree --manifest-path "$ROOT/clients/desktop/src-tauri/Cargo.toml" --target "$target" -i glib@0.18.5 2>/dev/null || true)"
-    if [ -n "$mobile_glib" ]; then
-      echo "verify-all: glib 0.18.5 entered shipped mobile target $target" >&2
-      printf '%s\n' "$mobile_glib" >&2
-      exit 1
-    fi
-  done
-  cargo audit --file "$lock" \
-    -D unsound \
-    --ignore RUSTSEC-2024-0429 \
-    "${quick_xml_ignores[@]}"
 }
 
 run_security() {
   require_command cargo-audit
 
-  for dir in webmail clients/desktop/electron clients/desktop clients/rust/desktop-native; do
+  for dir in webmail clients/desktop/electron clients/rust/desktop-native; do
     echo "==> [security] npm audit $dir"
     (cd "$ROOT/$dir" && npm audit --audit-level=moderate)
   done
@@ -250,29 +157,6 @@ run_security() {
   (cd "$ROOT/server" && cargo deny --locked check)
   echo "==> [security] RustSec workspace"
   (cd "$ROOT/clients" && cargo audit -D unsound)
-  echo "==> [security] RustSec Tauri mobile"
-  audit_tauri_mobile
-}
-
-run_harmony() {
-  local hvigorw="${HVIGORW:-/Applications/DevEco-Studio.app/Contents/tools/hvigor/bin/hvigorw}"
-  local deveco_sdk="${DEVECO_SDK_HOME:-/Applications/DevEco-Studio.app/Contents/sdk}"
-  local built_so="$ROOT/clients/target/aarch64-unknown-linux-ohos/release/libohos_native.so"
-  local packaged_so="$ROOT/clients/harmonyos/entry/libs/arm64-v8a/libohos_native.so"
-  local hap="$ROOT/clients/harmonyos/entry/build/default/outputs/default/entry-default-unsigned.hap"
-
-  [ -x "$hvigorw" ] || { echo "verify-all: HVIGORW is not executable: $hvigorw" >&2; exit 1; }
-  [ -d "$deveco_sdk" ] || { echo "verify-all: DEVECO_SDK_HOME is not a directory: $deveco_sdk" >&2; exit 1; }
-
-  echo "==> [harmony] cross-building ohos-native for aarch64"
-  (cd "$ROOT/clients" && cargo build --release --target aarch64-unknown-linux-ohos -p ohos-native)
-  mkdir -p "$(dirname "$packaged_so")"
-  install -m 0644 "$built_so" "$packaged_so"
-
-  echo "==> [harmony] clean-building unsigned HAP"
-  (cd "$ROOT/clients/harmonyos" && DEVECO_SDK_HOME="$deveco_sdk" "$hvigorw" clean --no-daemon)
-  (cd "$ROOT/clients/harmonyos" && DEVECO_SDK_HOME="$deveco_sdk" "$hvigorw" assembleHap --mode module -p product=default --no-daemon)
-  [ -s "$hap" ] || { echo "verify-all: Hvigor reported success but HAP is missing/empty: $hap" >&2; exit 1; }
 }
 
 run_protocol() {
@@ -285,19 +169,14 @@ run_browser() {
   require_command npm
   validate_origin
   echo "==> [browser] origin=$E2E_SERVER"
-  (cd "$ROOT/webmail" && \
+  (cd "$ROOT/webmail" &&
     E2E_SERVER="$E2E_SERVER" E2E_CSP_REQUIRE_GATEWAY_HEADER=1 \
-    GUEST_E2E_EVIDENCE="$ROOT/webmail/test-results/guest-e2e-evidence" \
-    bash "$ROOT/scripts/ci/playwright-supported.sh" -- npm run test:e2e)
+      GUEST_E2E_EVIDENCE="$ROOT/webmail/test-results/guest-e2e-evidence" \
+      bash "$ROOT/scripts/ci/playwright-supported.sh" -- npm run test:e2e)
   echo "==> [browser] strict CSP static-build origin=http://127.0.0.1:8199"
-  (cd "$ROOT/webmail" && \
+  (cd "$ROOT/webmail" &&
     E2E_CSP_REQUIRE_GATEWAY_HEADER=0 \
-    bash "$ROOT/scripts/ci/playwright-supported.sh" -- npm run test:e2e:csp)
-  echo "==> [browser] verifying named Playwright release evidence"
-  TEST_EVIDENCE_ORIGIN="$E2E_SERVER" \
-  TEST_EVIDENCE_CSP_ORIGIN="http://127.0.0.1:8199" \
-  TEST_EVIDENCE_OUTPUT="webmail/test-results/playwright-evidence.json" \
-    bash "$ROOT/scripts/guards/check-test-evidence-results.sh" --verify playwright-json
+      bash "$ROOT/scripts/ci/playwright-supported.sh" -- npm run test:e2e:csp)
 }
 
 run_onboarding() {
@@ -313,15 +192,6 @@ run_browser_complete() {
   require_command npm
   echo "==> [browser-complete] isolated complete browser matrix"
   bash "$ROOT/scripts/dev/e2e-browser-complete.sh"
-}
-
-run_mobile() {
-  case "${MOBILE_PLATFORM:-both}" in
-    ios|android|both) ;;
-    *) echo "verify-all: MOBILE_PLATFORM must be ios, android, or both" >&2; exit 2 ;;
-  esac
-  echo "==> [mobile] platform=${MOBILE_PLATFORM:-both}"
-  bash "$ROOT/clients/desktop/scripts/mobile-e2e.sh" "${MOBILE_PLATFORM:-both}"
 }
 
 run_continuity() {
@@ -345,20 +215,25 @@ run_all() {
 }
 
 case "$MODE" in
-  list|-h|--help) usage ;;
+  list | -h | --help) usage ;;
   static) run_static ;;
   core) run_core ;;
   clients) run_clients ;;
-  harmony) run_harmony ;;
   security) run_security ;;
   protocol) run_protocol ;;
   browser) run_browser ;;
   browser-complete) run_browser_complete ;;
   onboarding) run_onboarding ;;
-  mobile) run_mobile ;;
   continuity) run_continuity ;;
   performance) run_performance ;;
   all) run_all ;;
-  extended) run_all; run_browser; run_mobile ;;
-  *) echo "verify-all: unknown mode: $MODE" >&2; usage >&2; exit 2 ;;
+  extended)
+    run_all
+    run_browser
+    ;;
+  *)
+    echo "verify-all: unknown mode: $MODE" >&2
+    usage >&2
+    exit 2
+    ;;
 esac

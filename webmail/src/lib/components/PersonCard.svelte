@@ -5,6 +5,7 @@
 	import Icon from '$lib/components/Icon.svelte';
 	import { galSearch } from '$lib/jmap/client';
 	import { composeStore } from '$lib/stores/compose';
+	import { typedFetch } from '$lib/http';
 	import { t } from '$lib/i18n';
 	import type { ContactCard } from '$lib/types/jmap';
 
@@ -88,11 +89,10 @@
 	// so the LAST entry is the direct manager. Silent-degrade on any failure.
 	async function loadManager(userId: string) {
 		try {
-			const res = await fetch(`/auth/me/org-chart?userId=${encodeURIComponent(userId)}`, {
-				credentials: 'include',
-			});
-			if (!res.ok) return;
-			const data = await res.json();
+			const data = await typedFetch<{ managers?: Array<{ displayName?: string }> }>(
+				`/auth/me/org-chart?userId=${encodeURIComponent(userId)}`,
+				{ loginRedirect: null },
+			);
 			const managers = Array.isArray(data.managers) ? data.managers : [];
 			managerName = managers.length ? (managers[managers.length - 1].displayName ?? '') : '';
 		} catch {

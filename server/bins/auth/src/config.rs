@@ -69,7 +69,7 @@ impl Config {
             client_proxy: String::new(),
             secret,
             issuer: "mailserver".into(),
-            signing_alg: "HS256".into(),
+            signing_alg: String::new(),
             profile: CryptoProfile::Standard,
             sm2_pem: None,
             access_seconds: 3600,
@@ -225,7 +225,33 @@ impl Config {
                     Some(std::fs::read_to_string(path).map_err(|_| "read SM2_PRIVATE_KEY_FILE")?);
             }
         }
-        c.signing_alg = explicit_signing_alg.unwrap_or_else(|| "HS256".into());
+        if let Some(ref alg) = explicit_signing_alg {
+            match alg.as_str() {
+                "HS256" => {
+                    return Err("JWT_SIGNING_ALG=HS256 is retired; use ES256 or SM2".into());
+                }
+                "ES256" => {
+                    if c.profile == CryptoProfile::Smx {
+                        return Err("JWT_SIGNING_ALG=ES256 is not supported for profile smx".into());
+                    }
+                }
+                "SM2" => {
+                    if c.profile == CryptoProfile::Standard {
+                        return Err(
+                            "JWT_SIGNING_ALG=SM2 requires CRYPTO_ALGORITHM_PROFILE=smx or hybrid"
+                                .into(),
+                        );
+                    }
+                    if c.profile == CryptoProfile::Hybrid && c.sm2_pem.is_none() {
+                        return Err(
+                            "JWT_SIGNING_ALG=SM2 under hybrid requires SM2_PRIVATE_KEY_FILE".into(),
+                        );
+                    }
+                }
+                _ => return Err("JWT_SIGNING_ALG must be ES256 or SM2".into()),
+            }
+        }
+        c.signing_alg = explicit_signing_alg.unwrap_or_default();
         c.signing_alg = c.effective_signing_alg().into();
         c.access_seconds = duration(&get("JWT_EXPIRY", "jwt.expiry").unwrap_or("1h".into()))?;
         c.refresh_seconds =
@@ -321,16 +347,16 @@ impl Config {
         Ok(c)
     }
 
-    /// Effective JWT signing algorithm matching `AuthServer::sign` dispatch (#268).
+    /// Effective JWT signing algorithm matching `AuthServer::sign` dispatch (#268, #758).
     pub fn effective_signing_alg(&self) -> &str {
-        if self.signing_alg == "ES256" {
-            "ES256"
-        } else if matches!(self.profile, CryptoProfile::Smx | CryptoProfile::Hybrid)
-            && self.sm2_pem.is_some()
+        if self.profile == CryptoProfile::Smx
+            || (self.profile == CryptoProfile::Hybrid
+                && self.sm2_pem.is_some()
+                && self.signing_alg != "ES256")
         {
             "SM2"
         } else {
-            "HS256"
+            "ES256"
         }
     }
 }
@@ -394,11 +420,11 @@ mod tests {
     #[test]
     fn effective_signing_alg_reflects_profile_and_sm2_key() {
         let mut cfg = Config::for_secret("test-secret-at-least-32-bytes-long".into());
-        assert_eq!(cfg.effective_signing_alg(), "HS256");
+        assert_eq!(cfg.effective_signing_alg(), "ES256");
 
         cfg.profile = CryptoProfile::Standard;
         cfg.sm2_pem = Some("dummy-pem".into());
-        assert_eq!(cfg.effective_signing_alg(), "HS256");
+        assert_eq!(cfg.effective_signing_alg(), "ES256");
 
         cfg.profile = CryptoProfile::Smx;
         assert_eq!(cfg.effective_signing_alg(), "SM2");
@@ -407,7 +433,7 @@ mod tests {
         assert_eq!(cfg.effective_signing_alg(), "SM2");
 
         cfg.sm2_pem = None;
-        assert_eq!(cfg.effective_signing_alg(), "HS256");
+        assert_eq!(cfg.effective_signing_alg(), "ES256");
 
         cfg.sm2_pem = Some("dummy-pem".into());
         cfg.signing_alg = "ES256".into();

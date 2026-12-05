@@ -333,12 +333,10 @@ pub(super) async fn session(env: &Env, foreign: bool) -> Result<String, Err> {
         .duration_since(std::time::UNIX_EPOCH)?
         .as_secs();
     let claims = json!({"uid":uid,"email":email,"typ":"access","iss":"mailserver","aud":["mailserver-gateway"],"iat":now-60,"exp":now+3600,"jti":if foreign{"foreign-session-339"}else{"actor-session-339"},"fam":"family-339","auth_time":1700000000,"acr":"aal2","amr":["pwd","user","swk"]});
+    let _ = keys;
     Ok(format!(
         "Bearer {}",
-        setjoin_authz::legacy_jwt::sign_hs256(
-            keys["secret"].as_str().unwrap().as_bytes(),
-            &claims.to_string()
-        )
+        crate::common::sign_es256_fixture(&claims.to_string())
     ))
 }
 /// Owner-approved security fix 2026-11-05 (#523): completion is GET (consent page

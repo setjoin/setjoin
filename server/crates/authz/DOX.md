@@ -150,14 +150,18 @@ uses `DAV_POLICY` (`Accept::AppPassword`, `GuestAppPasswords::Refuse`,
   submission (fixing the `std::mem::forget` `ConnTracker` re-AUTH leak), and
   LDAP. Legacy `admit`/`authorize_*` shims remain intact until Wave 1.8 (`#546`).
 
-## First-party key custody and legacy JWTs (#331)
+## First-party key custody, SM2, and Drive-native JWTs (#331, #758)
 
-`legacy_jwt::LegacyKeys` verifies configured HS256 kids with ring and the fixed
-`authserver-sm2-1` SM2 kid with RustCrypto `sm2`'s prehash API. Frozen Go signs
-SM3(JWS input) directly, without ZA; its SM2 signature is ASN.1 DER. SEC1 and
-PKCS#8 PEMs are accepted. `Jwks::with_legacy_keys` adds these deployment-owned
-keys to the existing signature seam; the gateway wires `JWT_SECRET` and optional
-`SM2_PRIVATE_KEY_FILE`. ES256 still resolves exclusively by JWKS kid, and every
+`profile_jwt::ProfileKeys` verifies the fixed `authserver-sm2-1` SM2 kid (for
+`smx`/`hybrid` profiles) with RustCrypto `sm2`'s prehash API and the Drive-native
+`mailserver-drive-native-1` HS256 kid strictly when `allow_drive_native == true`
+AND `scp == "drive"` (`#758` retired `authserver-hmac-1` and `HS256` user session
+JWTs). Go signs SM3(JWS input) directly, without ZA; its SM2 signature is ASN.1
+DER. SEC1 and PKCS#8 PEMs are accepted. `Jwks::with_profile_keys` adds these
+deployment-owned keys to the existing signature seam; the gateway wires
+optional `SM2_PRIVATE_KEY_FILE` and `DRIVE_NATIVE_TOKEN_SECRET` (falling back
+to `JWT_SECRET` when co-located with private-key access). ES256 remains the
+canonical user session format resolved exclusively by JWKS kid, and every
 existing claim, session, ownership and guest gate remains at admission. Guest
 credential verification/admission completion is owned by #406.
 
@@ -169,10 +173,7 @@ the winner. No cutover rotation. Public SPKI hashing derives Go's `es256-` kid.
 Snapshots are startup-loaded like Go. `sign` emits fixed-width JWS r||s, and the
 legacy signing helpers use audited primitives only. No secret implements Debug.
 
-Verification: `tests/legacy_jwt.rs` replays frozen shared vectors and recorded
-SM2 PEMs; `tests/signing_keys.rs` uses the assigned disposable DB and the Go
-recording in `tests/conformance/identity-login/keys.json`. It can emit Rust tokens
-for the Go overlay's `TestVerifyIDLoginRust` (see the corpus README). These are
+Verification: `tests/legacy_jwt.rs` replays SM2, Drive-native (`mailserver-drive-native-1`), and negative `HS256` rejection vectors; `tests/signing_keys.rs` uses the assigned disposable DB and the fixture keys in `tests/conformance/identity-login/keys.json`. These are
 synthetic fixture keys, never production material.
 
 `clientip` (#331) is the gateway's trusted-proxy resolver moved verbatim into
@@ -454,9 +455,10 @@ verifier access, JWKS JSON, SCIM session disable, token introspection/revocation
 Drive native-token minting, and reload; `AuthKeySource(Arc<dyn AuthAuthority>)`
 adapts it to `token::KeySource`. `jwks::Jwks::new` and `RemoteAuthAuthority::new`
 accept `https://` for any host and refuse plaintext `http://` outside loopback.
-`legacy_jwt::LegacyKeys` supports per-kid HMAC keys (`with_hmac_kid`, never
-verifying HS256 with an empty secret) and `from_sm2_public_pem` for public-only
-SM2 verification without `JWT_SECRET` or an SM2 private key.
+`profile_jwt::ProfileKeys` supports Drive-native HMAC (`with_drive_native` /
+`drive_native`, strictly requiring `mailserver-drive-native-1` + `scp == "drive"`,
+never verifying HS256 with an empty secret) and `from_sm2_public_pem` for
+public-only SM2 verification without `JWT_SECRET` or an SM2 private key.
 
 ## Wave 1.8 Phase `546a` `TxFactory`, `AdminPermissionProof`, & `ListenHub` seams (#546)
 

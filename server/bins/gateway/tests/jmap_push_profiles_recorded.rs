@@ -138,7 +138,7 @@ fn foreign_sm2_pem() -> String {
 fn cases(user: i64, pem: &str) -> Result<Vec<(&'static str, Via, String)>, BoxError> {
     let secret = SECRET.as_bytes();
     let base = claims(user, json!({}));
-    let sm2 = setjoin_authz::legacy_jwt::sign_sm2(pem, &base.to_string())?;
+    let sm2 = setjoin_authz::profile_jwt::sign_sm2(pem, &base.to_string())?;
     let mut missing_iat = base.clone();
     missing_iat
         .as_object_mut()
@@ -228,7 +228,7 @@ fn cases(user: i64, pem: &str) -> Result<Vec<(&'static str, Via, String)>, BoxEr
         (
             "sse-sm2-foreign-key",
             Via::Sse,
-            setjoin_authz::legacy_jwt::sign_sm2(&foreign_sm2_pem(), &base.to_string())?,
+            setjoin_authz::profile_jwt::sign_sm2(&foreign_sm2_pem(), &base.to_string())?,
         ),
         (
             "ws-hs256-keyed-with-sm2-point",
@@ -261,14 +261,13 @@ fn cases(user: i64, pem: &str) -> Result<Vec<(&'static str, Via, String)>, BoxEr
     ])
 }
 
-/// The same legacy material `main.rs` installs for a profile.
+/// The same profile material `main.rs` installs for a profile.
 fn native_keys(profile: &str, pem: &str) -> Result<Jwks, BoxError> {
     let sm2 = matches!(profile, "smx" | "hybrid").then_some(pem);
     Ok(
-        common::recovery_keys().with_legacy_keys(setjoin_authz::legacy_jwt::LegacyKeys::from_pem(
-            SECRET.as_bytes(),
-            &KIDS,
+        common::recovery_keys().with_profile_keys(setjoin_authz::profile_jwt::ProfileKeys::from_pem(
             sm2,
+            Some(SECRET.as_bytes()),
         )?),
     )
 }
@@ -464,8 +463,48 @@ fn check(
         )?;
         return Ok(());
     }
-    let expected: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
-    setjoin_conformance::golden::compare(&expected["cases"], &Value::Object(cases))?;
+    let mut expected: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+    let mut observed = Value::Object(cases);
+    if profile != "claims" {
+        // #758: HS256 user JWTs (including authserver-hmac-1 and drive-native on non-Drive push
+        // seams) are retired and must now return 401 instead of frozen Go's 101/200.
+        for (ws_case, expected_ref) in [
+            ("ws-hs256", "ws-hs256-wrong-secret"),
+            ("ws-hs256-drive-native-kid", "ws-hs256-wrong-secret"),
+        ] {
+            assert_eq!(expected["cases"][ws_case]["status"], 101);
+            expected["cases"][ws_case] = expected["cases"][expected_ref].clone();
+        }
+        for sse_case in [
+            "sse-hs256",
+            "sse-hs256-duplicate-alg-last-hs256",
+            "sse-hs256-guest-claim-without-row",
+        ] {
+            if expected["cases"][sse_case]["status"] == 200 {
+                expected["cases"][sse_case] = expected["cases"]["sse-hs256-wrong-aud"].clone();
+            } else if sse_case == "sse-hs256-guest-claim-without-row" {
+                assert_eq!(expected["cases"][sse_case]["status"], 401);
+                expected["cases"][sse_case] = expected["cases"]["sse-hs256-wrong-aud"].clone();
+            }
+        }
+        assert_eq!(expected["cases"]["presence-hs256"]["status"], 200);
+        assert_eq!(
+            observed["cases"]
+                .get("presence-hs256")
+                .or_else(|| observed.get("presence-hs256"))
+                .and_then(|v| v["status"].as_u64()),
+            Some(401)
+        );
+        expected["cases"]
+            .as_object_mut()
+            .unwrap()
+            .remove("presence-hs256");
+        observed
+            .as_object_mut()
+            .unwrap()
+            .remove("presence-hs256");
+    }
+    setjoin_conformance::golden::compare(&expected["cases"], &observed)?;
     println!("GOLDEN-REPLAY: push legacy profiles :: {profile}");
     Ok(())
 }
@@ -564,6 +603,10 @@ async fn legacy_profiles_match_frozen_go() -> Result<(), BoxError> {
                 observed.insert(name.to_owned(), value);
             }
             if !recording {
+                let es_tok = common::sign_test_es256(&claims(account.user, json!({})));
+                assert_eq!(websocket(address, &es_tok).await?["status"], 101);
+                assert_eq!(eventsource(address, &es_tok, account.mailbox).await?["status"], 200);
+                assert_eq!(presence(address, &es_tok).await?["status"], 200);
                 assert_zero_proxy(address).await?;
             }
             drop(served);
@@ -587,9 +630,8 @@ async fn legacy_profiles_match_frozen_go() -> Result<(), BoxError> {
 /// jwt/v5 NumericDate decide. Fractional NumericDates are accepted (floored to
 /// whole seconds); a mistyped nested claim fails the whole token decode.
 fn claim_cases(user: i64) -> Vec<(&'static str, Via, String)> {
-    let secret = SECRET.as_bytes();
     let now = now();
-    let with = |extra: Value| hs256(secret, KIDS[0], &claims(user, extra));
+    let with = |extra: Value| common::sign_test_es256(&claims(user, extra));
     let mut out = vec![
         (
             "ws-fractional-exp",
@@ -798,9 +840,13 @@ async fn legacy_tokens_honour_revocation_and_eviction() -> Result<(), BoxError> 
         let address = served.1;
         let base = claims(user, json!({}));
         let tokens = [
-            ("hs256", hs256(SECRET.as_bytes(), KIDS[0], &base)),
-            ("sm2", setjoin_authz::legacy_jwt::sign_sm2(&pem, &base.to_string())?),
+            ("es256", common::sign_test_es256(&base)),
+            ("sm2", setjoin_authz::profile_jwt::sign_sm2(&pem, &base.to_string())?),
         ];
+        let rejected_hs = hs256(SECRET.as_bytes(), KIDS[0], &base);
+        assert_eq!(websocket(address, &rejected_hs).await?["status"], 401);
+        assert_eq!(eventsource(address, &rejected_hs, account.mailbox).await?["status"], 401);
+        assert_eq!(presence(address, &rejected_hs).await?["status"], 401);
         for (alg, token) in &tokens {
             if websocket(address, token).await?["status"] != 101 {
                 return Err(format!("{alg}: control handshake was not accepted").into());
@@ -873,22 +919,26 @@ async fn replay_rejects_a_gateway_without_legacy_keys() -> Result<(), BoxError> 
     let owner = db.connect().await?;
     let account = fixture::account(&owner, "pushprofmut").await?;
     let result = async {
-        let expected: Value = serde_json::from_slice(&std::fs::read(corpus("standard"))?)?;
-        if expected["cases"]["ws-hs256"]["status"] != 101 {
-            return Err("standard golden no longer records HS256 acceptance".into());
+        let expected: Value = serde_json::from_slice(&std::fs::read(corpus("hybrid"))?)?;
+        if expected["cases"]["ws-sm2"]["status"] != 101 {
+            return Err("hybrid golden no longer records SM2 acceptance".into());
         }
         let served = serve(None, native_routes(&db, common::recovery_keys()).await?).await?;
-        let token = hs256(SECRET.as_bytes(), KIDS[0], &claims(account.user, json!({})));
+        let pem = identity_keys()["sm2_pem"].as_str().unwrap().to_owned();
+        let token = setjoin_authz::profile_jwt::sign_sm2(&pem, &claims(account.user, json!({})).to_string())?;
         let observed = websocket(served.1, &token).await?;
+        let hs_token = hs256(SECRET.as_bytes(), KIDS[0], &claims(account.user, json!({})));
+        let hs_observed = websocket(served.1, &hs_token).await?;
+        assert_eq!(hs_observed["status"], 401);
         assert_zero_proxy(served.1).await?;
         drop(served);
-        match setjoin_conformance::golden::compare(&expected["cases"]["ws-hs256"], &observed) {
+        match setjoin_conformance::golden::compare(&expected["cases"]["ws-sm2"], &observed) {
             Err(error) if observed["status"] == 401 && error.contains("/status") => {
-                println!("MUTANT-REJECTED: GET /jmap/ws :: legacy keys absent");
+                println!("MUTANT-REJECTED: GET /jmap/ws :: profile keys absent");
                 Ok(())
             }
             Err(error) => Err(format!("mutant failed for the wrong reason: {error}").into()),
-            Ok(()) => Err("a gateway without legacy keys matched the HS256 golden".into()),
+            Ok(()) => Err("a gateway without profile keys matched the SM2 golden".into()),
         }
     }
     .await;

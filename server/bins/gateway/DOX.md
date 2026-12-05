@@ -439,7 +439,7 @@ entries (RFC3339Nano parsed -> per-message `message_snooze`), ordinary `update`,
 `destroy` (folding malformed IDs into `notDestroyed`, passing empty typed array if
 all malformed), `ifInState`, and zero-phase `{accountId}` / `destroy: []` — running
 present `[create, ordinary update, destroy]` + one `email_set` audit row (`details.operation`)
-inside `run_locked_tx`. Per Wave 2a Q1, `updated` stays an array for pure ordinary or
+inside `TxFactory::run_mailbox_locked_tx` (`#758`). Per Wave 2a Q1, `updated` stays an array for pure ordinary or
 ordinary + all-failed snoozes, becomes a `{"<id>": null}` map for pure snooze, and
 merges both ordinary and snooze IDs into an RFC 8620 map when ordinary updates and
 >=1 snooze succeed. Goldens `email-set-*` with row effects; Wave 2a cases in `tests/jmap_batch_delegate.rs`.
@@ -483,9 +483,9 @@ transferred here. Production origin policy mirrors Go's `TLS_CERT_FILE` and `HTT
 second upgrader check.
 Cookie authentication, 1000-client and 10MiB bounds, ping30/pong70/revalidate300 (±20% jitter, #390),
 app admission and targeted revocation are exercised over live sockets.
-HS256/SM2 push credentials are verified natively by the shared legacy key seam
-(#356a, `tests/jmap_push_profiles_recorded.rs`); header shape never selects Go.
-Without JWT_SECRET they are refused (startup line). Shared HTTP security
+SM2 (`smx`/`hybrid`) and ES256 push credentials are verified natively by `Jwks` + `ProfileKeys`
+(#356a/#758, `tests/jmap_push_profiles_recorded.rs`); header shape never selects Go and HS256 is rejected.
+Without `SM2_PRIVATE_KEY_FILE` (or `JWKS`) they are refused. Shared HTTP security
 admission for presence remains #420. No new rollback path is added.
 The route catalog binds the recorded suite and one planted status mutant per
 route; native replays require total Go proxies zero. Deferred batches separately
@@ -552,7 +552,7 @@ multiline JSON payloads with `data: `, and cap/check `?ping=` intervals (`<= 864
 without arithmetic overflow (#264). The SSE inventory row is ON; the
 [family contract](../../crates/domains/jmap/DOX.md) and
 [recorded oracle](../../tests/conformance/jmap/sse/README.md) define lifetime,
-query, wire and native HS256/SM2 (#356a) parity (post-parity diffs pinned in
+query, wire and ES256/SM2 (#356a/#758) parity (post-parity diffs pinned in
 `tests/conformance/jmap/divergences.json`). No shared-effect worker or
 Go-off setting changes. The executable test leaves the Go mail upstream unset;
 its required auth-upstream setting is an unreachable #331 endpoint and receives
@@ -565,9 +565,9 @@ the reducer-derived mailbox/user subject. The staged listener receives it via
 frozen Go's signed HTTP requests and delivery rows, including self-subscription
 isolation; see [SMTP contract](../../crates/protocols/smtp/DOX.md).
 
-F21 legacy JWT verification (#331): the existing shared JWKS source now also
-carries configured JWT_SECRET/SM2_PRIVATE_KEY_FILE verification material.
-HS256 and SM2 use the same downstream claim/session/guest gates as ES256;
+F21 profile JWT verification (#331/#758): the existing shared JWKS source carries
+`ES256` keys and optional `SM2_PRIVATE_KEY_FILE` (`smx`/`hybrid`) + `DRIVE_NATIVE_TOKEN_SECRET`
+(`ProfileKeys`, Drive surface only); `HS256` user session JWTs are retired (`authserver-hmac-1` rejected).
 [authz contract](../../crates/authz/DOX.md#first-party-key-custody-and-legacy-jwts-331).
 The standalone auth process reuses `src/problem.rs`, including the distinct
 sorted-map CSRF response used by Go's shared middleware.
@@ -744,8 +744,8 @@ migration. Other CA/device runtime work remains owned by #405.
 Fault corpora cover a worker guest probe blocked beyond one second (503 and
 same-process recovery), unavailable JWKS (challenged 401), missing registry
 (startup refusal), and a permission-failed startup denylist (CAE cold 401).
-The crypto profile corpus exercises HS256 and SM2 signatures on every gateway
-family plus a member read: standard ignores SM2; configured hybrid/smx accept it.
+The crypto profile corpus exercises ES256, SM2, and retired-HS256 signatures on every gateway
+family plus a member read: all profiles reject `authserver-hmac-1` (`401`), standard accepts ES256/ignores SM2, and configured hybrid/smx accept SM2.
 
 `authority-error.json` originally captured frozen Go's permission-resolution bug
 (retaining signed `system.config` when the assignment SELECT fails); on live
@@ -843,11 +843,9 @@ An explicitly supplied YAML configuration runs the same validation before bind
 as HTTP/SIGHUP reload; an invalid encryption algorithm never opens a listener.
 
 
-Go's `authserver.jwks_url` is optional. With `JWT_SECRET`/SM2 configuration and
-no JWKS URL, the executable uses the existing legacy verifier plus an empty ES
-key source (no invented endpoint or outbound request); public config and
-permission-gated reload remain native. `legacy_jwt_configuration_...` proves
-this through HTTP with Go unset, including an audited-primitive HS256 token.
+`authserver.jwks_url` is optional. Without a JWKS URL (e.g. `smx` or public-only gateway), the executable
+uses configured SM2 (`ProfileKeys`) plus an empty ES key source and rejects retired `HS256` tokens (`401`); public config stays
+native (`gateway_serves_public_config_without_jwks_url_and_rejects_hs256`).
 
 ## HTTP listener resource bounds (#413)
 
@@ -936,7 +934,7 @@ F17 CalDAV HTTP method transfer (#426): [Calendar contract](../../crates/domains
 
 ## Owner-approved security fixes (SECFIX3, #509, 2026-11-05)
 
-The global CSRF gate runs before the over-budget branch (#491). Every over-budget request (core and route buckets) is answered with Go's 429; nothing defers to Go (#357). An `/auth/*` spelling no inventory row claims (matched on decoded first segment, excluding `%2F`) bypasses guest admission when unclaimed and gets the root mux's answer (decoded-segment slash redirect to an F21 subtree row, else `CatchallRoute` SPA/404) (#357, #378, src/unmatched.rs). (Persisted Go TLS ticket keys `#503` were retired alongside `tls-ticket-keys` in `#560` in favor of rustls's in-memory ring `Ticketer`.)
+The global CSRF gate runs before the over-budget branch (#491). Every over-budget request (core and route buckets) is answered with Go's 429; nothing defers to Go (#357). An `/auth/*` spelling no inventory row claims (matched on decoded first segment, excluding `%2F`) bypasses guest admission when unclaimed and gets the root mux's answer (decoded-segment slash redirect to an F21 subtree row, else `CatchallRoute` SPA/404) (#357, #378, src/unmatched.rs). (Persisted Go TLS ticket keys `#503` were retired alongside `tls-ticket-keys` in `#560` in favor of rustls's in-memory `aws-lc-rs` `Ticketer`.)
 Failed live authority lookups fail closed in rules, `system.config` and the JMAP session (#484).
 Tests: `secfix3_csrf`, `secfix3_rules`; divergences in `tests/golden/secfix3-divergences.json`.
 OIDC OP public namespace closure (#339): `oidc_namespace::Namespace` is installed
@@ -1000,7 +998,7 @@ Before opening HTTPS, `tls_runtime::client_verifier` reads operator-owned global
 `auth_methods` through the request credential and loads the first enabled certificate
 method's `ca_bundle_path`. Bad JSON, unreadable/empty bundles and unreadable/unparseable
 `crl_paths` skip the method as in Go. No user identity comes from this read. CA admission
-reuses the F06 Go certificate profile; rustls/ring verifies the TLS chain and proof of
+reuses the F06 Go certificate profile; `setjoin-tls` (`aws-lc-rs`) verifies the TLS chain and proof of
 key possession, allowing certificate-free clients. With no usable method, system roots
 and empty CA hints match Go's nil ClientCAs. With no configured or system roots,
 a rejection-only policy still permits certificate-free clients and rejects every presented

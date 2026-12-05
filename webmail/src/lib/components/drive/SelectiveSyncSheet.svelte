@@ -16,7 +16,7 @@
 		excludes: string[];
 		folders: string[];
 		foldersLoaded: boolean;
-		aclMode: 'legacy' | 'shadow' | 'acl';
+		aclMode: 'acl';
 		acceptUnmanagedAclRisk: boolean;
 	}
 
@@ -47,7 +47,7 @@
 					excludes: [],
 					folders: [],
 					foldersLoaded: false,
-					aclMode: s.aclMode ?? 'legacy',
+					aclMode: 'acl',
 					acceptUnmanagedAclRisk: current?.unmanagedAclRiskAccepted === true,
 				};
 			});
@@ -87,7 +87,7 @@
 		await mirrorBridge.configure(rows.filter((r) => r.included).map((r) => ({
 			spaceId: r.id,
 			excludes: r.excludes,
-			...(r.aclMode === 'acl' ? { acceptUnmanagedAclRisk: r.acceptUnmanagedAclRisk } : {}),
+			acceptUnmanagedAclRisk: r.acceptUnmanagedAclRisk,
 		})));
 	}
 
@@ -106,20 +106,18 @@
 				<div class="dss-space">
 					<Checkbox checked={row.included} label={row.name} onchange={() => void toggleIncluded(row)} />
 					{#if row.included}
-						{#if row.aclMode === 'acl'}
-							<div class="dss-risk" role="note">
-								<Icon name="AlertTriangle" size={16} />
-								<div>
-									<strong>{t('drive.sync.sheet.aclRiskTitle')}</strong>
-									<p>{t('drive.sync.sheet.aclRiskDetail')}</p>
-									<Checkbox
-										checked={row.acceptUnmanagedAclRisk}
-										label={t('drive.sync.sheet.acceptAclRisk')}
-										onchange={() => void toggleUnmanagedRisk(row)}
-									/>
-								</div>
+						<div class="dss-risk" role="note">
+							<Icon name="AlertTriangle" size={16} />
+							<div>
+								<strong>{t('drive.sync.sheet.aclRiskTitle')}</strong>
+								<p>{t('drive.sync.sheet.aclRiskDetail')}</p>
+								<Checkbox
+									checked={row.acceptUnmanagedAclRisk}
+									label={t('drive.sync.sheet.acceptAclRisk')}
+									onchange={() => void toggleUnmanagedRisk(row)}
+								/>
 							</div>
-						{/if}
+						</div>
 						<div class="dss-space__meta">
 							{#if st}
 								<span class="dss-space__state">{t(`drive.sync.status.${toCamel(st.state)}`)}</span>

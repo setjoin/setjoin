@@ -1016,7 +1016,7 @@ async fn disabled_scim_uses_the_configured_root_fallback() -> Result<(), BoxErro
 }
 
 #[tokio::test]
-async fn legacy_jwt_configuration_serves_config_without_a_jwks_url() -> Result<(), BoxError> {
+async fn gateway_serves_public_config_without_jwks_url_and_rejects_hs256() -> Result<(), BoxError> {
     let _serial = SERIAL.lock().await;
     let db = Db::for_case("gwconfig-legacy-only").expect("required disposable database");
     let owner = db.connect().await?;
@@ -1032,13 +1032,17 @@ async fn legacy_jwt_configuration_serves_config_without_a_jwks_url() -> Result<(
         let public = common::send(address, Request::get("/.well-known/setjoin").body(common::full(""))?).await;
         let status = public.status().as_u16();
         common::body_bytes(public).await;
-        if status != 200 { return Err::<(), BoxError>(format!("Go's optional JWKS setting prevented public config: {status}").into()); }
+        if status != 200 { return Err::<(), BoxError>(format!("missing JWKS URL prevented public config: {status}").into()); }
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs();
         let claims = json!({"uid":actor.user,"email":"x@test","typ":"access","jti":"gwconfig-legacy","fam":"gwconfig-legacy","iss":"mailserver","aud":["mailserver-gateway"],"iat":now-10,"exp":now+600,"admin":true,"perms":["system.config"]});
-        let token = setjoin_authz::legacy_jwt::sign_hs256(b"blobs1-test-jwt-secret-for-recording", &claims.to_string());
-        let response = reload_request(address, "POST", "/api/admin/reload", &token).await?;
-        let go: Value = serde_json::from_str(include_str!("../../../tests/conformance/gateway-config/reload-success.json"))?;
-        setjoin_conformance::golden::compare(&go["observation"]["response"], &response)?;
+        let header = base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, r#"{"alg":"HS256","kid":"authserver-hmac-1","typ":"JWT"}"#);
+        let payload = base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, claims.to_string());
+        let signing = format!("{header}.{payload}");
+        let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, b"blobs1-test-jwt-secret-for-recording");
+        let sig = ring::hmac::sign(&key, signing.as_bytes());
+        let hs_token = format!("{signing}.{}", base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, sig.as_ref()));
+        let rejected = reload_request(address, "POST", "/api/admin/reload", &hs_token).await?;
+        assert_eq!(rejected["status"], 401, "retired authserver-hmac-1 must be rejected: {rejected}");
         no_go(address).await
     }.await;
     drop(process);

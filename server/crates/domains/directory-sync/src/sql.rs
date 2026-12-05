@@ -394,18 +394,6 @@ pub const SCIM_TOKEN_BY_HASH: SqlContract = SqlContract {
     audit: SqlAuditPosture::Standard,
 };
 
-pub const SCIM_LEGACY_TOKENS: SqlContract = SqlContract {
-    id: "directory_sync.scim_legacy_tokens",
-    domain: "directory-sync",
-    sql: "SELECT token_id, name, token_hash, deletion_policy, attribute_mapping::text, source_id, source_generation \
-          FROM scim_list_active_tokens()",
-    params: &[],
-    columns: SCIM_TOKEN_COLS,
-    scope: SqlScope::WorkerBypass,
-    rls_check: RlsCheck::PrepareAndExplain,
-    audit: SqlAuditPosture::Standard,
-};
-
 pub const SCIM_RECORD_USAGE: SqlContract = SqlContract {
     id: "directory_sync.scim_record_usage",
     domain: "directory-sync",
@@ -885,7 +873,6 @@ pub const SQL_CONTRACTS: &[SqlContract] = &[
     PRINCIPAL_CURRENT,
     PRINCIPAL_SET,
     SCIM_TOKEN_BY_HASH,
-    SCIM_LEGACY_TOKENS,
     SCIM_RECORD_USAGE,
     SCIM_USERS_FILTER_COUNT,
     SCIM_USERS_FILTER_LIST,

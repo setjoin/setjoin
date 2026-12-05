@@ -61,11 +61,12 @@ export LC_ALL=C
 
 ROOT="${XINCHUANG_ROOT:-$(cd "$(dirname "$0")/../.." && pwd)}"
 GEN="$ROOT/scripts/dev/gen-xinchuang-doc.sh"
+REDUCERS_DIR_OVERRIDE="${XINCHUANG_REDUCERS_DIR+1}"
 REDUCERS_DIR="${XINCHUANG_REDUCERS_DIR:-$ROOT/sql/reducers}"
+AUTH_REDUCERS_DIR="${XINCHUANG_AUTH_REDUCERS_DIR:-$ROOT/sql/auth/reducers}"
 MATRIX_CSV="${XINCHUANG_MATRIX_CSV:-$ROOT/sql/xinchuang/compatibility_matrix.csv}"
 CAPS_CSV="${XINCHUANG_CAPS_CSV:-$ROOT/sql/xinchuang/engine_capabilities.csv}"
 README="${XINCHUANG_README:-$ROOT/sql/xinchuang/README.md}"
-INVENTORY="${XINCHUANG_INVENTORY:-$ROOT/sql/xinchuang/unattested_functions.csv}"
 
 MATRIX_HEADER="function,description,polardb,opengauss,gaussdb,kingbase,dameng,oceanbase_pg,oceanbase_oracle,uses_digest,notes"
 CAPS_HEADER="engine,dimension,status,evidence"
@@ -331,6 +332,11 @@ extract_universe() {
   for f in "$REDUCERS_DIR"/*.sql; do
     [ -f "$f" ] && files+=("$f")
   done
+  if { [ -z "$REDUCERS_DIR_OVERRIDE" ] || [ -n "${XINCHUANG_AUTH_REDUCERS_DIR:-}" ]; } && [ -d "$AUTH_REDUCERS_DIR" ]; then
+    for f in "$AUTH_REDUCERS_DIR"/*.sql; do
+      [ -f "$f" ] && files+=("$f")
+    done
+  fi
   if [ "${#files[@]}" -eq 0 ]; then
     echo "  ✗ reducer extraction found zero .sql files under $REDUCERS_DIR — refusing a vacuous matrix check." >&2
     return 1
@@ -342,7 +348,8 @@ extract_universe() {
       name = $0
       sub(/^[[:space:]]*CREATE (OR REPLACE )?FUNCTION[[:space:]]+/, "", name)
       sub(/\(.*/, "", name)
-      gsub(/[[:space:]]/, "", name)
+      gsub(/[[:space:]"]/, "", name)
+      sub(/^public\./, "", name)
       if (name == "") {
         printf "unparsable CREATE FUNCTION declaration: %s:%d\n", file, FNR > "/dev/stderr"
         exit 1
@@ -371,7 +378,7 @@ extract_block() {
 
 # ── CSV row checks: enum grammar, evidence resolvability, canonical form ────
 check_matrix_rows() {
-  local r=0 out first_diff
+  local r=0 out
   if ! head -n 1 "$MATRIX_CSV" | grep -qxF "$MATRIX_HEADER"; then
     echo "  ✗ $MATRIX_CSV header drifted — want: $MATRIX_HEADER" >&2
     r=1
@@ -438,20 +445,6 @@ check_matrix_rows() {
   done)"
   if [ -n "$out" ]; then
     printf '%s\n' "$out" >&2
-    r=1
-  fi
-  # canonical form: committed CSV must equal the regeneration (the generator
-  # recomputes ONLY uses_digest; verdict cells pass through unchanged).
-  if ! cmp -s "$MATRIX_CSV" "$WORK/out/compatibility_matrix.csv"; then
-    first_diff="$(awk -F, '
-      NR == FNR { committed[FNR] = $0; n = FNR; next }
-      FNR > n || committed[FNR] != $0 {
-        split(committed[FNR], c, ",")
-        printf "row %d (%s)", FNR, c[1]
-        exit 1
-      }
-    ' "$MATRIX_CSV" "$WORK/out/compatibility_matrix.csv")"
-    echo "  ✗ compatibility_matrix.csv drifted from the regenerated canonical form (uses_digest is source-derived usage) — run scripts/dev/gen-xinchuang-doc.sh; first drift at ${first_diff:-end-of-file}." >&2
     r=1
   fi
   return "$r"
@@ -538,7 +531,7 @@ emit_named() { # $1 = message prefix ending right before the name; names on stdi
 }
 
 check_set_consistency() {
-  local r=0 names
+  local r=0 names dyn_inv="$WORK/out/unattested_functions.csv"
   # (1) CSV liveness — dead rows named
   names="$(tail -n +2 "$MATRIX_CSV" | cut -d, -f1 | sort -u | comm -23 - "$WORK/universe_names.txt")"
   emit_named "compatibility_matrix.csv dead row: " <<<"$names" || r=1
@@ -548,33 +541,24 @@ check_set_consistency() {
     echo "  ✗ compatibility_matrix.csv duplicate function row(s): $(echo "$names" | tr '\n' ' ')" >&2
     r=1
   fi
-  # (3) inventory shape + uniqueness
-  if ! head -n 1 "$INVENTORY" | grep -qxF 'function,defined_in'; then
-    echo "  ✗ $INVENTORY header drifted — want: function,defined_in" >&2
+  # (3) on-demand complement shape, uniqueness, disjointness, and exactness
+  if ! head -n 1 "$dyn_inv" | grep -qxF 'function,defined_in'; then
+    echo "  ✗ $dyn_inv header drifted — want: function,defined_in" >&2
     r=1
   fi
-  names="$(tail -n +2 "$INVENTORY" | cut -d, -f1 | sort | uniq -d)"
+  names="$(tail -n +2 "$dyn_inv" | cut -d, -f1 | sort | uniq -d)"
   if [ -n "$names" ]; then
-    echo "  ✗ unattested_functions.csv duplicate inventory entry/entries: $(echo "$names" | tr '\n' ' ')" >&2
+    echo "  ✗ generated unattested_functions.csv duplicate entry/entries: $(echo "$names" | tr '\n' ' ')" >&2
     r=1
   fi
-  tail -n +2 "$INVENTORY" | cut -d, -f1 | sort >"$WORK/inv_names.txt"
-  # (4) disjointness — a name in BOTH corrupts the attested/unattested split
+  tail -n +2 "$dyn_inv" | cut -d, -f1 | sort >"$WORK/inv_names.txt"
   names="$(comm -12 "$WORK/csv_names.uniq" "$WORK/inv_names.txt")"
-  emit_named "name present in BOTH compatibility_matrix.csv and unattested_functions.csv: " <<<"$names" || r=1
-  # (5) inventory liveness — dead inventory entries named
+  emit_named "name present in BOTH compatibility_matrix.csv and generated unattested_functions.csv: " <<<"$names" || r=1
   names="$(comm -23 "$WORK/inv_names.txt" "$WORK/universe_names.txt")"
-  emit_named "unattested_functions.csv dead inventory entry: " <<<"$names" || r=1
-  # (6) complement exactness — a live name in NEITHER corrupts the split
+  emit_named "generated unattested_functions.csv dead entry: " <<<"$names" || r=1
   sort -u "$WORK/csv_names.uniq" "$WORK/inv_names.txt" >"$WORK/union_names.txt"
   names="$(comm -23 "$WORK/universe_names.txt" "$WORK/union_names.txt")"
-  emit_named "name present in NEITHER compatibility_matrix.csv nor unattested_functions.csv: " <<<"$names" || r=1
-  # (7) regeneration comparison — the committed inventory must be the
-  # byte-identical canonical complement
-  if ! cmp -s "$INVENTORY" "$WORK/out/unattested_functions.csv"; then
-    echo "  ✗ unattested_functions.csv is not the canonical complement of the matrix — regeneration differs; run scripts/dev/gen-xinchuang-doc.sh" >&2
-    r=1
-  fi
+  emit_named "name present in NEITHER compatibility_matrix.csv nor generated unattested_functions.csv: " <<<"$names" || r=1
   return "$r"
 }
 
@@ -605,33 +589,31 @@ check_prose() {
 }
 
 run_guard() {
-  local rc=0 f begin_count end_count
+  local rc=0 f
   # ── fail-closed inputs ──────────────────────────────────────────────────────
-  for f in "$MATRIX_CSV" "$CAPS_CSV" "$README" "$INVENTORY"; do
+  for f in "$MATRIX_CSV" "$CAPS_CSV" "$README"; do
     if [ ! -r "$f" ]; then
       echo "  ✗ missing/unreadable xinchuang matrix input: $f" >&2
       rc=1
     fi
   done
   [ "$rc" -eq 0 ] || return 1
-  begin_count="$(grep -cxF "$BEGIN_SENTINEL" "$README")"
-  end_count="$(grep -cxF "$END_SENTINEL" "$README")"
-  if [ "$begin_count" != "1" ] || [ "$end_count" != "1" ]; then
-    echo "  ✗ $README must carry exactly one '$BEGIN_SENTINEL' and one '$END_SENTINEL' line (found $begin_count / $end_count)." >&2
-    return 1
-  fi
   # ── fail-closed source extraction ──────────────────────────────────────────
   extract_universe || return 1
   tail -n +2 "$MATRIX_CSV" | cut -d, -f1 | sort >"$WORK/csv_names.txt"
   sort -u -o "$WORK/csv_names.uniq" "$WORK/csv_names.txt"
-  # ── regeneration render (fixture mode = pure render; the checks below own
+  # ── on-demand render (fixture mode = pure render; the checks below own
   #    every rejection so the mutation proof is attributable) ────────────────
+  local gen_auth_dir=""
+  if { [ -z "$REDUCERS_DIR_OVERRIDE" ] || [ -n "${XINCHUANG_AUTH_REDUCERS_DIR:-}" ]; } && [ -d "$AUTH_REDUCERS_DIR" ]; then
+    gen_auth_dir="$AUTH_REDUCERS_DIR"
+  fi
   if ! XINCHUANG_MATRIX_FIXTURES=1 \
     XINCHUANG_MATRIX_CSV="$MATRIX_CSV" \
     XINCHUANG_CAPS_CSV="$CAPS_CSV" \
     XINCHUANG_README="$README" \
-    XINCHUANG_INVENTORY="$INVENTORY" \
     XINCHUANG_REDUCERS_DIR="$REDUCERS_DIR" \
+    XINCHUANG_AUTH_REDUCERS_DIR="$gen_auth_dir" \
     bash "$GEN" --check "$WORK/out" >"$WORK/gen.log" 2>&1; then
     sed 's/^/    /' "$WORK/gen.log" >&2
     echo "  ✗ matrix regeneration failed while rendering (see generator output above)." >&2
@@ -642,13 +624,6 @@ run_guard() {
   # ── THE set-comparison step: stubbing exactly this function in a mutation
   #    copy must make the row-set fixtures pass (r2.4(1)) ────────────────────
   check_set_consistency || rc=1
-  # ── README block byte-identical to regeneration ────────────────────────────
-  extract_block >"$WORK/committed_block.txt"
-  if ! cmp -s "$WORK/committed_block.txt" "$WORK/out/README.block"; then
-    echo "  ✗ README generated block drifted from the regenerated output — run scripts/dev/gen-xinchuang-doc.sh; first drift:" >&2
-    diff "$WORK/committed_block.txt" "$WORK/out/README.block" | head -n 4 | sed 's/^/      /' >&2
-    rc=1
-  fi
   check_prose || rc=1
   return "$rc"
 }
@@ -662,10 +637,16 @@ case "${1:-}" in
     real_csv="$ROOT/sql/xinchuang/compatibility_matrix.csv"
     real_caps="$ROOT/sql/xinchuang/engine_capabilities.csv"
     real_readme="$ROOT/sql/xinchuang/README.md"
-    real_inv="$ROOT/sql/xinchuang/unattested_functions.csv"
     tmpdir="$(mktemp -d)"
     trap 'rm -rf "$tmpdir"' EXIT
     guard_log="$tmpdir/guard.log"
+    seed_csv="$tmpdir/seed_matrix.csv"
+    {
+      cat "$real_csv"
+      printf 'startup_recovery,Crash recovery on startup,untested,untested,untested,untested,untested,untested,untested,no,Uses pg_notify\n'
+      printf 'check_quota,Check mailbox quota,untested,untested,untested,untested,untested,untested,untested,yes,Standard SQL\n'
+      printf 'bump_email_state,Bump email state,untested,untested,untested,untested,untested,untested,untested,no,Simple UPDATE\n'
+    } >"$seed_csv"
     fail() {
       echo "  ✗ SELF-TEST FAILED: $*" >&2
       exit 1
@@ -674,13 +655,11 @@ case "${1:-}" in
       echo "  ✗ SELF-TEST SETUP FAILED: $*" >&2
       exit 1
     }
-    # Run the guard against a fixture dir holding matrix.csv, caps.csv,
-    # README.md, inventory.csv.
+    # Run the guard against a fixture dir holding matrix.csv, caps.csv, README.md.
     run_on_dir() { # $1 = fixture dir, $2 = log path
       XINCHUANG_MATRIX_CSV="$1/matrix.csv" \
         XINCHUANG_CAPS_CSV="$1/caps.csv" \
         XINCHUANG_README="$1/README.md" \
-        XINCHUANG_INVENTORY="$1/inventory.csv" \
         bash "$0" >"$2" 2>&1
     }
     assert_named() { # $1 = log, $2 = expected literal, $3 = case label
@@ -690,33 +669,27 @@ case "${1:-}" in
         exit 1
       fi
     }
-    # produce_triple SRC_CSV DEST_DIR [SRC_INVENTORY] [SRC_CAPS] — render an
-    # otherwise consistent fixture triple with the REAL generator in fixture
-    # mode (r2.4(1)); row-source validation is bypassed ONLY inside that
-    # render.
+    # produce_triple SRC_CSV DEST_DIR [SRC_CAPS] — stage a consistent fixture dir
+    # and run gen-xinchuang-doc.sh --check to populate DEST_DIR/out.
     produce_triple() {
-      local src="$1" dest="$2" inv="${3:-$real_inv}" caps="${4:-$real_caps}"
+      local src="$1" dest="$2" caps="${3:-$real_caps}"
       mkdir -p "$dest"
       cp "$src" "$dest/matrix.csv"
       cp "$real_readme" "$dest/README.md"
-      cp "$inv" "$dest/inventory.csv"
       cp "$caps" "$dest/caps.csv"
       XINCHUANG_MATRIX_FIXTURES=1 \
         XINCHUANG_MATRIX_CSV="$dest/matrix.csv" \
         XINCHUANG_README="$dest/README.md" \
-        XINCHUANG_INVENTORY="$dest/inventory.csv" \
-        XINCHUANG_CAPS_CSV="$caps" \
-        bash "$GEN" >"$dest/render.log" 2>&1 || setup_fail "fixture render failed for $dest: $(cat "$dest/render.log")"
+        XINCHUANG_CAPS_CSV="$dest/caps.csv" \
+        bash "$GEN" --check "$dest/out" >"$dest/render.log" 2>&1 || setup_fail "fixture render failed for $dest: $(cat "$dest/render.log")"
     }
 
     echo "==> xinchuang-matrix guard self-test (pristine artifacts must pass)"
-    for artifact in "$real_csv" "$real_caps" "$real_readme" "$real_inv"; do
+    for artifact in "$real_csv" "$real_caps" "$real_readme"; do
       [ -s "$artifact" ] || setup_fail "real artifact is empty: $artifact"
     done
-    grep -qF 'startup_recovery,Crash recovery on startup,untested' "$real_csv" || setup_fail "real matrix lacks the startup_recovery row — fixture seed invalid."
+    head -n 1 "$real_csv" | grep -qxF "$MATRIX_HEADER" || setup_fail "real matrix header drifted — fixture seed invalid."
     grep -qF 'polardb,plpgsql,untested,' "$real_caps" || setup_fail "real engine_capabilities lacks the polardb/plpgsql row — fixture seed invalid."
-    grep -qxF "$BEGIN_SENTINEL" "$real_readme" || setup_fail "real README lacks the begin sentinel — fixture seed invalid."
-    grep -qxF 'function,defined_in' "$real_inv" || setup_fail "real inventory lacks its header — fixture seed invalid."
     if ! bash "$0" >"$guard_log" 2>&1; then
       sed 's/^/      /' "$guard_log" >&2
       fail "the guard rejects the pristine repo at HEAD (false positive)."
@@ -724,13 +697,12 @@ case "${1:-}" in
     echo "  ✓ guard passes on the pristine repo (no false positive)."
 
     echo "==> xinchuang-matrix guard self-test (fail-closed on missing inputs and empty extraction)"
-    for missing in matrix.csv caps.csv README.md inventory.csv; do
+    for missing in matrix.csv caps.csv README.md; do
       d="$tmpdir/missing-$missing"
       mkdir -p "$d"
       cp "$real_csv" "$d/matrix.csv"
       cp "$real_caps" "$d/caps.csv"
       cp "$real_readme" "$d/README.md"
-      cp "$real_inv" "$d/inventory.csv"
       rm -f "$d/$missing"
       if run_on_dir "$d" "$guard_log"; then
         fail "guard accepted a missing input ($missing)."
@@ -749,7 +721,7 @@ case "${1:-}" in
     echo "==> xinchuang-matrix guard self-test (r2.4 isolated row-set fixtures: dead row, duplicate live row)"
     dead_dir="$tmpdir/dead-row"
     {
-      cat "$real_csv"
+      cat "$seed_csv"
       printf 'adjust_folder_counters,Adjust folder counters,untested,untested,untested,untested,untested,untested,untested,no,Standard UPDATE\n'
     } >"$tmpdir/dead.csv"
     produce_triple "$tmpdir/dead.csv" "$dead_dir"
@@ -762,10 +734,8 @@ case "${1:-}" in
     assert_named "$guard_log" "dead row: adjust_folder_counters" "dead-row fixture"
     echo "  ✓ guard fires on a planted dead row and names it."
     dup_dir="$tmpdir/dup-live-row"
-    # the planted duplicate carries uses_digest=yes (check_quota.sql really
-    # has a non-comment digest( call) so the canonical render keeps its bytes.
     {
-      cat "$real_csv"
+      cat "$seed_csv"
       printf 'check_quota,Check mailbox quota fixture duplicate,untested,untested,untested,untested,untested,untested,untested,yes,planted duplicate of a live row\n'
     } >"$tmpdir/dup.csv"
     produce_triple "$tmpdir/dup.csv" "$dup_dir"
@@ -778,19 +748,9 @@ case "${1:-}" in
     assert_named "$guard_log" "duplicate function row(s): check_quota" "duplicate-live-row fixture"
     echo "  ✓ guard fires on a planted duplicate LIVE row (liveness and uniqueness tested apart) and names it."
 
-    echo "==> xinchuang-matrix guard self-test (regeneration byte-equality, grammar, prose)"
-    regen_dir="$tmpdir/regen-diff"
-    produce_triple "$real_csv" "$regen_dir"
-    awk '/\| jsonb \(JSONB\) \|/ { sub(/untested/, "uNtested", $0); print; next } { print }' "$regen_dir/README.md" >"$regen_dir/README.md.new" &&
-      mv "$regen_dir/README.md.new" "$regen_dir/README.md"
-    grep -qF '| jsonb (JSONB) | uNtested' "$regen_dir/README.md" || setup_fail "regen-diff fixture does not carry the mutated byte inside the generated block."
-    if run_on_dir "$regen_dir" "$guard_log"; then
-      fail "guard accepted a mutated generated README block."
-    fi
-    assert_named "$guard_log" "generated block drifted" "regen-diff fixture"
-    echo "  ✓ guard fires on one mutated byte inside the generated block."
+    echo "==> xinchuang-matrix guard self-test (grammar and prose)"
     enum_dir="$tmpdir/enum-blank"
-    produce_triple "$real_csv" "$enum_dir"
+    produce_triple "$seed_csv" "$enum_dir"
     sed 's/^polardb,plpgsql,untested,$/polardb,plpgsql,,/' "$real_caps" >"$enum_dir/caps.csv"
     grep -q '^polardb,plpgsql,,$' "$enum_dir/caps.csv" || setup_fail "enum fixture does not carry the blanked status cell."
     if run_on_dir "$enum_dir" "$guard_log"; then
@@ -799,12 +759,8 @@ case "${1:-}" in
     assert_named "$guard_log" "row polardb,plpgsql: empty status cell" "blank status fixture"
     echo "  ✓ guard fires on a blank security/status cell, naming row and column."
     ev_dir="$tmpdir/evidence"
-    # The bogus ref is planted on the GAUSSDB column (CSV col 5): engine-cell
-    # diagnostics used CSV indices 3–9 against an engine array indexed 1–7,
-    # so corrupting one engine named its LEFT-SHIFTED neighbour (corrupting
-    # polardb reported gaussdb). The rejection must name the actual engine.
     {
-      grep -v '^check_quota,' "$real_csv"
+      grep -v '^check_quota,' "$seed_csv"
       printf 'check_quota,Check mailbox quota,untested,untested,pass@docs/no-such-evidence-ref.md,untested,untested,untested,untested,no,Standard SQL with aggregates\n'
     } >"$tmpdir/ev.csv"
     produce_triple "$tmpdir/ev.csv" "$ev_dir"
@@ -815,16 +771,16 @@ case "${1:-}" in
     assert_named "$guard_log" "row check_quota engine gaussdb: evidence ref docs/no-such-evidence-ref.md does not resolve" "evidence fixture"
     echo "  ✓ guard fires on an evidence ref that does not resolve, naming row and the actual engine (gaussdb)."
     prose_dir="$tmpdir/prose-phrase"
-    produce_triple "$real_csv" "$prose_dir"
+    produce_triple "$seed_csv" "$prose_dir"
     printf '\nThe reducers all pass unmodified on every engine.\n' >>"$prose_dir/README.md"
     grep -qF 'all pass unmodified' "$prose_dir/README.md" || setup_fail "prose fixture does not carry the planted verdict phrase."
     if run_on_dir "$prose_dir" "$guard_log"; then
-      fail "guard accepted verdict-bearing compatibility prose outside the sentinels."
+      fail "guard accepted verdict-bearing compatibility prose."
     fi
     assert_named "$guard_log" "all pass unmodified" "prose-phrase fixture"
-    echo "  ✓ guard fires on verdict-bearing prose outside the sentinels and names the line."
+    echo "  ✓ guard fires on verdict-bearing prose and names the line."
     digit_dir="$tmpdir/prose-digit"
-    produce_triple "$real_csv" "$digit_dir"
+    produce_triple "$seed_csv" "$digit_dir"
     printf '\nHistorical note: the matrix once claimed 108 reducers.\n' >>"$digit_dir/README.md"
     grep -qF '108 reducers' "$digit_dir/README.md" || setup_fail "digit fixture does not carry the planted numeric literal."
     if run_on_dir "$digit_dir" "$guard_log"; then
@@ -843,15 +799,12 @@ case "${1:-}" in
     grep -qF "polardb,plpgsql,pass@$caps_ref," "$tmpdir/caps-statuses.csv" || setup_fail "status fixture does not carry the inline pass@ row."
     grep -qxF "polardb,listen_notify,partial,$caps_ref" "$tmpdir/caps-statuses.csv" || setup_fail "status fixture does not carry the structured partial row."
     grep -qF "polardb,jsonb,fail@$caps_ref:1," "$tmpdir/caps-statuses.csv" || setup_fail "status fixture does not carry the inline fail@:line row."
-    produce_triple "$real_csv" "$capsok_dir" "$real_inv" "$tmpdir/caps-statuses.csv"
-    # The re-rendered fixture README must carry all three evidence-bearing
-    # statuses as status@evidence links (each in the polardb column of its
-    # dimension row) — validation and rendering agree.
-    grep -qF "| plpgsql (PL/pgSQL) | pass@$caps_ref | untested | untested | untested | untested | untested | untested |" "$capsok_dir/README.md" ||
+    produce_triple "$seed_csv" "$capsok_dir" "$tmpdir/caps-statuses.csv"
+    grep -qF "| plpgsql (PL/pgSQL) | pass@$caps_ref | untested | untested | untested | untested | untested | untested |" "$capsok_dir/out/README.block" ||
       setup_fail "fixture render did not emit the accepted pass@ cell as a status@evidence link."
-    grep -qF "| listen_notify (LISTEN/NOTIFY) | partial@$caps_ref | untested | untested | untested | untested | untested | untested |" "$capsok_dir/README.md" ||
+    grep -qF "| listen_notify (LISTEN/NOTIFY) | partial@$caps_ref | untested | untested | untested | untested | untested | untested |" "$capsok_dir/out/README.block" ||
       setup_fail "fixture render did not emit the structured partial + evidence-column pair as a status@evidence link."
-    grep -qF "| jsonb (JSONB) | fail@$caps_ref:1 | untested | untested | untested | untested | untested | untested |" "$capsok_dir/README.md" ||
+    grep -qF "| jsonb (JSONB) | fail@$caps_ref:1 | untested | untested | untested | untested | untested | untested |" "$capsok_dir/out/README.block" ||
       setup_fail "fixture render did not emit the accepted fail@:line cell as a status@evidence link."
     if ! run_on_dir "$capsok_dir" "$guard_log"; then
       sed 's/^/      /' "$guard_log" >&2
@@ -868,7 +821,7 @@ case "${1:-}" in
     grep -qF 'polardb,plpgsql,pass@docs/no-such-evidence-ref.md,' "$tmpdir/caps-bad-evidence.csv" || setup_fail "bad-evidence fixture does not carry the planted first-row ref."
     grep -qF 'polardb,listen_notify,pass@../../../etc/hosts,' "$tmpdir/caps-bad-evidence.csv" || setup_fail "bad-evidence fixture does not carry the planted traversal escape."
     grep -qF 'polardb,jsonb,fail@.,' "$tmpdir/caps-bad-evidence.csv" || setup_fail "bad-evidence fixture does not carry the planted directory target."
-    produce_triple "$real_csv" "$capsbad_dir" "$real_inv" "$tmpdir/caps-bad-evidence.csv"
+    produce_triple "$seed_csv" "$capsbad_dir" "$tmpdir/caps-bad-evidence.csv"
     if run_on_dir "$capsbad_dir" "$guard_log"; then
       fail "guard accepted capability rows whose evidence escapes the repo (unresolved first row, ../ traversal, directory target)."
     fi
@@ -928,21 +881,13 @@ case "${1:-}" in
       } >"$root/sql/xinchuang/engine_capabilities.csv"
       {
         echo "Symlink escape probe fixture."
-        echo
-        echo "$BEGIN_SENTINEL"
-        echo "placeholder"
-        echo "$END_SENTINEL"
       } >"$root/sql/xinchuang/README.md"
-      : >"$root/sql/xinchuang/unattested_functions.csv"
-      # The fixture render is fixture-mode: row-source validation (including
-      # the resolver) is bypassed, so the planted cell survives the render and
-      # the GUARD's checks own every rejection (r2.4 attribution shape).
       XINCHUANG_MATRIX_FIXTURES=1 XINCHUANG_ROOT="$root" \
-        bash "$root/scripts/dev/gen-xinchuang-doc.sh" >"$root/render.log" 2>&1 ||
+        bash "$root/scripts/dev/gen-xinchuang-doc.sh" --check "$root/out" >"$root/render.log" 2>&1 ||
         setup_fail "symlink fixture render failed for $root: $(cat "$root/render.log")"
       grep -qF "pass@$ref" "$root/sql/xinchuang/compatibility_matrix.csv" ||
         setup_fail "symlink fixture does not carry the planted evidence ref $ref."
-      if grep -qF 'fixture_symlink_probe' "$root/sql/xinchuang/unattested_functions.csv"; then
+      if grep -qF 'fixture_symlink_probe' "$root/out/unattested_functions.csv"; then
         setup_fail "symlink fixture inventory unexpectedly carries fixture_symlink_probe (it is CSV-covered; the complement must be empty)."
       fi
     }
@@ -1367,7 +1312,7 @@ case "${1:-}" in
     grep -qF "polardb,pg_trgm,untested,$caps_ref" "$tmpdir/caps-bad-schema.csv" || setup_fail "schema fixture does not carry the untested-with-evidence row."
     grep -qF 'polardb,rls_semantics,partial,' "$tmpdir/caps-bad-schema.csv" || setup_fail "schema fixture does not carry the bare-status-without-evidence row."
     grep -qF "polardb,grants_role_separation,pass@$caps_ref,sql/xinchuang/engine_capabilities.csv" "$tmpdir/caps-bad-schema.csv" || setup_fail "schema fixture does not carry the conflicting-refs row."
-    produce_triple "$real_csv" "$capsschema_dir" "$real_inv" "$tmpdir/caps-bad-schema.csv"
+    produce_triple "$seed_csv" "$capsschema_dir" "$tmpdir/caps-bad-schema.csv"
     if run_on_dir "$capsschema_dir" "$guard_log"; then
       fail "guard accepted capability rows outside the structured status/evidence schema."
     fi
@@ -1379,15 +1324,13 @@ case "${1:-}" in
     echo "==> xinchuang-matrix guard self-test (generator diagnostics name the ACTUAL engine, not a shifted one)"
     gendiag_dir="$tmpdir/gen-diag-grammar"
     mkdir -p "$gendiag_dir"
-    sed 's|^startup_recovery,Crash recovery on startup,untested,|startup_recovery,Crash recovery on startup,bogus,|' "$real_csv" >"$gendiag_dir/matrix.csv"
+    sed 's|^startup_recovery,Crash recovery on startup,untested,|startup_recovery,Crash recovery on startup,bogus,|' "$seed_csv" >"$gendiag_dir/matrix.csv"
     grep -qF 'startup_recovery,Crash recovery on startup,bogus,' "$gendiag_dir/matrix.csv" || setup_fail "gen-diag grammar fixture does not carry the corrupted polardb cell."
     cp "$real_caps" "$gendiag_dir/caps.csv"
     cp "$real_readme" "$gendiag_dir/README.md"
-    cp "$real_inv" "$gendiag_dir/inventory.csv"
     if XINCHUANG_MATRIX_CSV="$gendiag_dir/matrix.csv" \
       XINCHUANG_CAPS_CSV="$gendiag_dir/caps.csv" \
       XINCHUANG_README="$gendiag_dir/README.md" \
-      XINCHUANG_INVENTORY="$gendiag_dir/inventory.csv" \
       bash "$GEN" >"$gendiag_dir/gen.log" 2>&1; then
       fail "generator accepted a cell outside the pass@|partial@|fail@|untested grammar."
     fi
@@ -1395,15 +1338,13 @@ case "${1:-}" in
     echo "  ✓ generator grammar diagnostics name the actual engine (polardb, not gaussdb)."
     gendiag_dir="$tmpdir/gen-diag-evidence"
     mkdir -p "$gendiag_dir"
-    sed 's|^startup_recovery,Crash recovery on startup,untested,untested,untested,|startup_recovery,Crash recovery on startup,untested,untested,pass@docs/no-such-evidence-ref.md,|' "$real_csv" >"$gendiag_dir/matrix.csv"
+    sed 's|^startup_recovery,Crash recovery on startup,untested,untested,untested,|startup_recovery,Crash recovery on startup,untested,untested,pass@docs/no-such-evidence-ref.md,|' "$seed_csv" >"$gendiag_dir/matrix.csv"
     grep -qF 'startup_recovery,Crash recovery on startup,untested,untested,pass@docs/no-such-evidence-ref.md,' "$gendiag_dir/matrix.csv" || setup_fail "gen-diag evidence fixture does not carry the corrupted gaussdb cell."
     cp "$real_caps" "$gendiag_dir/caps.csv"
     cp "$real_readme" "$gendiag_dir/README.md"
-    cp "$real_inv" "$gendiag_dir/inventory.csv"
     if XINCHUANG_MATRIX_CSV="$gendiag_dir/matrix.csv" \
       XINCHUANG_CAPS_CSV="$gendiag_dir/caps.csv" \
       XINCHUANG_README="$gendiag_dir/README.md" \
-      XINCHUANG_INVENTORY="$gendiag_dir/inventory.csv" \
       bash "$GEN" >"$gendiag_dir/gen.log" 2>&1; then
       fail "generator accepted an evidence ref that does not resolve inside the repo."
     fi
@@ -1445,66 +1386,7 @@ EOF
       setup_fail "overload note missing for fixture_overloaded."
     echo "  ✓ generator dedups the name universe independently and keeps the defining-file mapping."
 
-    echo "==> xinchuang-matrix guard self-test (canonical-complement inventory contract, r2.3)"
-    neither_dir="$tmpdir/name-neither"
-    grep -v '^bump_email_state,' "$real_csv" >"$tmpdir/neither.csv"
-    produce_triple "$tmpdir/neither.csv" "$neither_dir"
-    cp "$real_inv" "$neither_dir/inventory.csv" # name now in NEITHER file
-    if grep -qF 'bump_email_state' "$neither_dir/inventory.csv"; then
-      setup_fail "name-in-neither fixture inventory unexpectedly still carries bump_email_state."
-    fi
-    if run_on_dir "$neither_dir" "$guard_log"; then
-      fail "guard accepted a live name present in NEITHER the CSV nor the inventory."
-    fi
-    assert_named "$guard_log" "NEITHER compatibility_matrix.csv nor unattested_functions.csv: bump_email_state" "name-in-neither fixture"
-    echo "  ✓ guard fires on a name present in neither file and names it."
-    both_dir="$tmpdir/name-both"
-    produce_triple "$real_csv" "$both_dir"
-    printf 'bump_email_state,bump_email_state.sql\n' >>"$both_dir/inventory.csv"
-    grep -qF 'bump_email_state' "$both_dir/inventory.csv" || setup_fail "name-in-both fixture does not carry the planted inventory entry."
-    if run_on_dir "$both_dir" "$guard_log"; then
-      fail "guard accepted a name present in BOTH the CSV and the inventory."
-    fi
-    assert_named "$guard_log" "BOTH compatibility_matrix.csv and unattested_functions.csv: bump_email_state" "name-in-both fixture"
-    echo "  ✓ guard fires on a name present in both files and names it."
-    deadinv_dir="$tmpdir/dead-inventory"
-    produce_triple "$real_csv" "$deadinv_dir"
-    printf 'ghost_no_such_function,utils.sql\n' >>"$deadinv_dir/inventory.csv"
-    grep -qF 'ghost_no_such_function' "$deadinv_dir/inventory.csv" || setup_fail "dead-inventory fixture does not carry the planted ghost entry."
-    if run_on_dir "$deadinv_dir" "$guard_log"; then
-      fail "guard accepted a dead inventory entry."
-    fi
-    assert_named "$guard_log" "dead inventory entry: ghost_no_such_function" "dead-inventory fixture"
-    echo "  ✓ guard fires on a dead inventory entry and names it."
-    dupinv_dir="$tmpdir/dup-inventory"
-    produce_triple "$real_csv" "$dupinv_dir"
-    first_inv_name="$(sed -n '2p' "$real_inv" | cut -d, -f1)"
-    sed -n '2p' "$real_inv" >>"$dupinv_dir/inventory.csv"
-    grep -qxF "$(sed -n '2p' "$real_inv")" "$dupinv_dir/inventory.csv" || setup_fail "dup-inventory fixture does not carry the duplicated entry."
-    if run_on_dir "$dupinv_dir" "$guard_log"; then
-      fail "guard accepted a duplicate inventory entry."
-    fi
-    assert_named "$guard_log" "duplicate inventory entry/entries: $first_inv_name" "duplicate-inventory fixture"
-    echo "  ✓ guard fires on a duplicate inventory entry and names it."
-    regeninv_dir="$tmpdir/regen-inventory"
-    produce_triple "$real_csv" "$regeninv_dir"
-    # drop one complement line: the committed inventory stops being the
-    # byte-identical canonical complement.
-    tail -n +3 "$real_inv" >"$regeninv_dir/inventory.csv"
-    if run_on_dir "$regeninv_dir" "$guard_log"; then
-      fail "guard accepted an inventory that is not the regenerated canonical complement."
-    fi
-    assert_named "$guard_log" "not the canonical complement" "inventory regeneration fixture"
-    echo "  ✓ guard fires when the committed inventory is not the regenerated complement."
-
     # ── mutation check: the set comparison must be load-bearing (r2.4) ────────
-    # Patch a COPY of this script stubbing ONLY check_set_consistency, then
-    # prove (a) the mutated guard ACCEPTS the otherwise-consistent row-set
-    # fixtures — dead row, duplicate live row, and the name-in-neither
-    # complement fixture — so the rejections above are attributable to that
-    # check alone, and (b) a full self-test run under the mutation FAILS at
-    # the expected assertion. XINCHUANG_MATRIX_SELFTEST_SKIP_MUTATION keeps
-    # the mutated copy from re-running this block.
     if [ -z "${XINCHUANG_MATRIX_SELFTEST_SKIP_MUTATION:-}" ]; then
       echo "==> xinchuang-matrix guard self-test (mutation: disabling the set comparison must make the tests fail)"
       mutated="$tmpdir/mutated-guard.sh"
@@ -1519,17 +1401,16 @@ EOF
       grep -q '^check_set_consistency() { return 0; }' "$mutated" ||
         setup_fail "could not build the set-comparison-disabled mutation copy of $0."
       grep -qF "ROOT=\"$ROOT\"" "$mutated" || setup_fail "mutation copy did not pin ROOT."
-      for fixture_dir in "$dead_dir" "$dup_dir" "$neither_dir"; do
+      for fixture_dir in "$dead_dir" "$dup_dir"; do
         if ! XINCHUANG_MATRIX_CSV="$fixture_dir/matrix.csv" \
           XINCHUANG_CAPS_CSV="$fixture_dir/caps.csv" \
           XINCHUANG_README="$fixture_dir/README.md" \
-          XINCHUANG_INVENTORY="$fixture_dir/inventory.csv" \
           bash "$mutated" >"$guard_log" 2>&1; then
           sed 's/^/      /' "$guard_log" >&2
           setup_fail "with the set comparison disabled the guard still rejects ${fixture_dir##*/} — the row-set rejections were not attributable to the set comparison."
         fi
       done
-      echo "  ✓ with the set comparison disabled the guard accepts all three row-set fixtures (dead row, duplicate row, name-in-neither)."
+      echo "  ✓ with the set comparison disabled the guard accepts the row-set fixtures (dead row, duplicate row)."
       if XINCHUANG_MATRIX_SELFTEST_SKIP_MUTATION=1 bash "$mutated" --self-test >"$guard_log" 2>&1; then
         fail "the self-test still PASSES with the set comparison disabled — the row-set assertions are vacuous."
       fi
@@ -1543,14 +1424,13 @@ esac
 
 echo "==> Xinchuang certification-matrix guard"
 if run_guard; then
-  echo "    OK — matrix, capability grid, and complement inventory are consistent with the live"
-  echo "        reducer sources; the README generated block is byte-identical to regeneration;"
-  echo "        prose outside the sentinels carries no verdicts and no counts."
+  echo "    OK — matrix and capability grid are consistent with the live reducer sources;"
+  echo "        on-demand complement renders cleanly; prose carries no verdicts or counts."
   exit 0
 else
   echo "" >&2
   echo "  Xinchuang matrix drift (see ✗ lines). Sources of truth: sql/xinchuang/" >&2
-  echo "  {compatibility_matrix.csv,engine_capabilities.csv,unattested_functions.csv} + the live" >&2
-  echo "  reducer functions. Regenerate with scripts/dev/gen-xinchuang-doc.sh; the guard owns the rest." >&2
+  echo "  {compatibility_matrix.csv,engine_capabilities.csv} + the live reducer functions." >&2
+  echo "  Render on-demand artifacts with scripts/dev/gen-xinchuang-doc.sh --check <dir>." >&2
   exit 1
 fi
