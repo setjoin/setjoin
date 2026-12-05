@@ -236,12 +236,13 @@ describe('FolderMirror', () => {
 			contentType: null,
 		});
 
-		const mirror = new FolderMirror({ root: dir, spaceId: SPACE, http: fakeHttp(), index, movePairMs: 300 });
+		const mirror = new FolderMirror({ root: dir, spaceId: SPACE, http: fakeHttp(), index });
 		await mirror.start();
 		try {
 			await rm(path.join(dir, 'a', 'x.bin'));
 			await writeFile(path.join(dir, 'b', 'x.bin'), data); // same content, different dir -- a move
-			await new Promise((r) => setTimeout(r, 1200)); // settle window (750ms default) + pairing check
+			await expect.poll(async () => (await index.due(Date.now() + 1, 100)).map(row => row.kind),
+				{ timeout: 4500 }).toContain('move');
 		} finally {
 			await mirror.stop();
 		}
