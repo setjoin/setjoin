@@ -216,7 +216,7 @@ jobs:
       ST_EXAMPLES: ${{ inputs.schemathesis_examples || '15' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
       - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
@@ -403,7 +403,7 @@ jobs:
       EXPLAIN_ROWS: ${{ inputs.explain_rows || '5000' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
       - name: Install PostgreSQL client and run EXPLAIN audit self-test
