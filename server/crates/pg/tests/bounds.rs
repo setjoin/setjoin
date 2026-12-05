@@ -110,7 +110,7 @@ async fn a_locked_table_fails_reads_within_the_statement_bound() {
 
     let exec = ScopedExecutor::from_dsn_with(&app, 2, LOCKED_READ).unwrap();
     let sql = "SELECT count(*)::int8 FROM feature_toggles WHERE key = $1";
-    let key = "feature.rust_mark_read".to_owned();
+    let key = "feature.imap".to_owned();
     let t = Instant::now();
     let plain = exec.read(sql, &[(&key, Type::TEXT)]).await;
     let plain_took = t.elapsed();

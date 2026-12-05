@@ -30,7 +30,7 @@ test.describe("Booking owner settings @user", () => {
     }
     createdIds.clear();
     if (adminToken) {
-      await setBookingFeature(request, false, adminToken, ownerToken).catch(
+      await setBookingFeature(request, true, adminToken, ownerToken).catch(
         () => undefined,
       );
     }
@@ -177,6 +177,10 @@ test.describe("Booking owner settings @user", () => {
       .filter({ hasText: `${title} edited` })
       .getByRole("button", { name: "Delete page", exact: true })
       .click();
+    await page
+      .getByRole("dialog")
+      .getByRole("button", { name: "Delete page", exact: true })
+      .click();
     expect((await deleteAck).status()).toBe(200);
     createdIds.delete(created.id);
     await expect(
@@ -220,7 +224,7 @@ test.describe("Booking owner settings @user", () => {
         r.request().method() === "PUT",
     );
     await save.click();
-    expect((await invalidAck).status()).toBeGreaterThanOrEqual(400);
+    expect((await invalidAck).status()).toBe(400);
     await expect(page.getByRole("alert")).toBeVisible();
     await page.getByRole("button", { name: "Cancel", exact: true }).click();
 

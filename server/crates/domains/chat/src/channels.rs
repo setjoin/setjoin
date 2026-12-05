@@ -161,6 +161,31 @@ pub async fn since(
     ))
 }
 
+/// A bounded replay after the given seq, or the latest root messages for a new snapshot.
+pub async fn message_page(
+    factory: &TxFactory,
+    user: &UserPrincipal,
+    channel: i64,
+    seq: Option<i64>,
+    limit: i64,
+    max_bytes: i64,
+) -> Result<(String, i64, bool), StatementFailure> {
+    let actor = user.user().get();
+    let rows = factory
+        .run_user_read_contract(
+            user,
+            &sql::MESSAGES_PAGE,
+            &[&actor, &channel, &seq, &limit, &max_bytes],
+        )
+        .await?;
+    let row = rows.first().ok_or_else(invalid_result)?;
+    Ok((
+        row.try_get(0).map_err(|_| invalid_result())?,
+        row.try_get(1).map_err(|_| invalid_result())?,
+        row.try_get(2).map_err(|_| invalid_result())?,
+    ))
+}
+
 async fn mutate<T, D>(
     factory: &TxFactory,
     user: &UserPrincipal,

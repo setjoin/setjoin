@@ -282,20 +282,6 @@ async fn run_inner(action: &str, kind: &str) -> Result<(), BoxError> {
         .await?
         .get(0);
     let domain = format!("scim-{unique}.test");
-    // Foreign-key order for removal: record what the case creates.
-    let toggle: bool = owner
-        .query_one(
-            "SELECT enabled FROM feature_toggles WHERE key='feature.identity_model_v2'",
-            &[],
-        )
-        .await?
-        .get(0);
-    owner
-        .execute(
-            "UPDATE feature_toggles SET enabled=TRUE WHERE key='feature.identity_model_v2'",
-            &[],
-        )
-        .await?;
     let domain_id: i64 = owner
         .query_one(
             "INSERT INTO domains(name,is_local) VALUES($1,TRUE) RETURNING id",
@@ -689,7 +675,6 @@ async fn run_inner(action: &str, kind: &str) -> Result<(), BoxError> {
         audit_start,
         &token_ids,
         domain_id,
-        toggle,
     )
     .await?;
     result
@@ -757,7 +742,6 @@ async fn cleanup(
     audit_start: i64,
     token_names: &[String],
     domain: i64,
-    toggle: bool,
 ) -> Result<(), BoxError> {
     let users: Vec<i64> = owner
         .query(
@@ -850,12 +834,6 @@ async fn cleanup(
         .await?;
     owner
         .execute("DELETE FROM domains WHERE id=$1", &[&domain])
-        .await?;
-    owner
-        .execute(
-            "UPDATE feature_toggles SET enabled=$1 WHERE key='feature.identity_model_v2'",
-            &[&toggle],
-        )
         .await?;
     let _ = world;
     Ok(())

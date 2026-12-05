@@ -108,6 +108,23 @@ describe('Drive REST helper endpoint contracts', () => {
 		direct.mockClear();
 	});
 
+	it('sends the remaining record and byte budgets, cancellation, and exact folder offset through the HTTP client', async () => {
+		const signal = new AbortController().signal;
+		const budget = {maxRecords: 3, maxBytes: 512, deadlineMonoMs: performance.now()+5000};
+		const delta = JSON.stringify({changed: [], hasMore: true, newState: '89'});
+		const tree = JSON.stringify({nodes: [{id: 12, name: '議題'}], hasMore: false, head: '90'});
+		direct.mockResolvedValueOnce(new Response(delta)).mockResolvedValueOnce(new Response(tree));
+		expect(await drive.changesPage(7, 82, budget, signal)).toEqual({changed: [], hasMore: true, newState: 89, bytes: new TextEncoder().encode(delta).byteLength});
+		expect(await drive.treePage(7, 5, true, 13, budget, signal)).toMatchObject({head: 90, hasMore: false, bytes: new TextEncoder().encode(tree).byteLength});
+		const [journal, folder] = direct.mock.calls.slice(-2);
+		expect(journal[0]).toBe('/api/drive/changes?space=7&since=82&limit=3&maxBytes=512');
+		expect(folder[0]).toBe('/api/drive/spaces/7/tree?parent=5&deleted=1&limit=3&maxBytes=512&offset=13');
+		expect(journal[1].signal).toBe(signal);
+		expect(folder[1].signal).toBe(signal);
+		direct.mockResolvedValueOnce(new Response(delta));
+		await expect(drive.changesPage(7, 0, {...budget, maxBytes: 4}, signal)).rejects.toThrow('sync budget');
+	});
+
 	it.each(contracts)('%s preserves its endpoint and HTTP method', async (name, args, path, method = 'GET') => {
 		const invoke = drive[name] as unknown as (...values: unknown[]) => Promise<unknown>;
 		await invoke(...args);

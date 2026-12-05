@@ -18,6 +18,17 @@ export interface OfflineCaps {
   watermark?: boolean;
 }
 
+// The JMAP discovery document is the authoritative read for this device.
+export function parseOfflineCaps(value: unknown): OfflineCaps | undefined {
+  if (!value || typeof value !== 'object') return;
+  const caps = value as Partial<OfflineCaps>;
+  if (typeof caps.allowed !== 'boolean' || typeof caps.requireApproval !== 'boolean' ||
+    typeof caps.maxOfflineDays !== 'number' || !Number.isSafeInteger(caps.maxOfflineDays) || caps.maxOfflineDays < 0 ||
+    !['approved', 'pending', 'denied', 'revoked'].includes(String(caps.approvalState)) ||
+    !['always', 'admin_default', 'never'].includes(String(caps.wipeOnLogout))) return;
+  return caps as OfflineCaps;
+}
+
 // offlineAllowed: true only when the server allows it AND a native storage
 // bridge is present. Absent caps block ⇒ false; no native bridge ⇒ false.
 export function offlineAllowed(

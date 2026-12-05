@@ -454,6 +454,9 @@ export interface ChatReplay {
 	 *  returned row when the intervening mutations are hidden by a guest's
 	 *  immutable history floor. */
 	cursor: number;
+	/** Present on bounded coordinator pages. */
+	hasMore?: boolean;
+	bytes?: number;
 	/** Wave 2.6 (#553) / Wave 2.8 (#555): true when the server's tombstone floor
 	 *  was exceeded and the client must replace channel state non-additively. */
 	resync?: boolean;
@@ -464,7 +467,10 @@ export interface ChatReplay {
  *  additive cursor header is lifted into this client-only envelope. Missing
  *  headers fall back to the largest safe row/request cursor for rolling
  *  compatibility and can never rewind. */
-export const sinceMessages = async (channelId: number, seq: number, signal?: AbortSignal): Promise<ChatReplay> => {
+export const sinceMessages = async (
+	channelId: number, seq: number, signal?: AbortSignal, budget?: { maxRecords: number; maxBytes: number },
+): Promise<ChatReplay> => {
+	if (budget) return readChatPage(channelId, seq, budget, signal);
 	const path = `/channels/${channelId}/messages/since?seq=${seq}`;
 	const res = signal ? await chatFetchResponse(path, { signal }) : await chatFetchResponse(path);
 	const body = (await res.json()) as ChatMessage[] | { messages?: ChatMessage[]; cursor?: number; resync?: boolean };
@@ -491,6 +497,41 @@ export const sinceMessages = async (channelId: number, seq: number, signal?: Abo
 		...(resync ? { resync: true } : {}),
 	};
 };
+
+/** A null start requests the newest-first root window used for non-additive reconciliation. */
+export async function readChatPage(
+	channelId: number, start: number | null, budget: { maxRecords: number; maxBytes: number }, signal?: AbortSignal,
+): Promise<ChatReplay> {
+	const page = `limit=${budget.maxRecords}&maxBytes=${budget.maxBytes}`;
+	const suffix = start === null ? `?${page}` : `/since?seq=${start}&${page}`;
+	const res = await chatFetchResponse(`/channels/${channelId}/messages${suffix}`, { signal });
+	const more = res.headers.get('X-Setjoin-Chat-More');
+	const cursorHeader = res.headers.get('X-Setjoin-Chat-Cursor');
+	if ((more !== '0' && more !== '1') || cursorHeader === null) {
+		await res.body?.cancel();
+		throw new Error('Chat replay pagination is unavailable');
+	}
+	const encoded = await res.arrayBuffer();
+	if (encoded.byteLength > budget.maxBytes) throw new Error('Chat replay exceeded its byte budget');
+	const messages = JSON.parse(new TextDecoder().decode(encoded)) as ChatMessage[];
+	const cursor = Number(cursorHeader);
+	if (!Array.isArray(messages) || messages.length > budget.maxRecords || !Number.isSafeInteger(cursor)) {
+		throw new Error('Invalid Chat replay page');
+	}
+	let last = start ?? Infinity;
+	for (const row of messages) {
+		if (!Number.isSafeInteger(row.seq) || (start === null ? row.seq >= last : row.seq <= last)) {
+			throw new Error('Chat replay is out of order');
+		}
+		last = row.seq;
+	}
+	const prefix = start === null ? (messages[0]?.seq ?? 0) : last;
+	if (cursor < prefix || (more === '1' && cursor !== prefix)) throw new Error('Invalid Chat replay cursor');
+	return {
+		messages, cursor, hasMore: more === '1', bytes: encoded.byteLength,
+		resync: res.headers.get('X-Setjoin-Chat-Resync') === '1',
+	};
+}
 
 /** Root + replies ascending (chat_thread_list) — ThreadPane's read path (Task 15).
  *  `parentId` is the ROOT message id; membership is resolved off the parent's

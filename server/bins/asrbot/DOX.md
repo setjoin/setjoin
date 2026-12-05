@@ -4,7 +4,9 @@
 `setjoin-asr-bot` (`ExecStart=<install>/bin/asrbotd`, env file `/etc/setjoin/asrbot.env` rendered by
 `deploy/`). The former Go `asrbot/` tree was deleted in `#142`
 ([ARCH-031](../../../docs/adr/ARCH-031-go-is-deleted.md)); the recorded goldens stay as permanent
-regression tests. Same routes, same FunASR and LiveKit interactions, same outputs.
+regression tests. The authenticated `GET /readyz` switch observation probes the configured
+`FUNASR_URL` with the same WebSocket and TLS settings as a recognition session. The bot returns
+503 on handshake failure or after two seconds. The existing `/healthz` reports process liveness.
 
 ## Layout
 

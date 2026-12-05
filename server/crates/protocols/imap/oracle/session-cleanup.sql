@@ -13,4 +13,3 @@ DELETE FROM mailboxes WHERE id BETWEEN 9345021 AND 9345029;
 DELETE FROM users WHERE id BETWEEN 9345011 AND 9345019;
 DELETE FROM domains WHERE id = 9345001;
 DELETE FROM auth_event_log WHERE email LIKE '%@imap3.test';
-UPDATE feature_toggles SET enabled = FALSE WHERE key = 'feature.imap_membership_uid';

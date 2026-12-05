@@ -735,9 +735,6 @@ async fn scim_delete_group_vs_identity_source_apply() {
     let tag = unique_tag("scim_grp");
     let (domain_id, admin_id) = seed_domain_and_admin(&setup, &tag).await;
 
-    let prior_toggle =
-        set_feature_toggle_saving_prior(&setup, "feature.identity_model_v2", true).await;
-
     for iter in 0..6 {
         let source_key = format!("scim-src-{tag}-{iter}");
         let source_id: i64 = setup
@@ -912,8 +909,6 @@ async fn scim_delete_group_vs_identity_source_apply() {
             .await
             .expect("cleanup identity_source_batches");
     }
-
-    restore_feature_toggle(&setup, "feature.identity_model_v2", prior_toggle).await;
 }
 
 /// 5. booking_cancel vs jmap_calendar_event_set_destroy (Group C).

@@ -99,7 +99,15 @@ impl<K: KeySource + 'static> Intercept for CalDavRoute<K> {
                 Err(crate::deny::Refusal::AlternativeCredential)
                     if crate::dav_auth::has_scheme(r.headers(), b"Basic ") =>
                 {
-                    let user = match basic.authenticate(&exec, &mut r, &c).await {
+                    let user = match basic
+                        .authenticate_surface(
+                            &exec,
+                            setjoin_authz::policy_gate::ProtocolSurface::CalDav,
+                            &mut r,
+                            &c,
+                        )
+                        .await
+                    {
                         Ok(user) => user,
                         Err(response) => return response,
                     };
@@ -123,6 +131,22 @@ impl<K: KeySource + 'static> Intercept for CalDavRoute<K> {
                 );
                 return reply(500, String::new(), None, c.identity.proto, id);
             };
+            if !setjoin_calendar::caldav_enabled(&tx)
+                .await
+                .unwrap_or(false)
+            {
+                let id = crate::jmap::reply::request_id(
+                    r.headers().get("x-request-id"),
+                    crate::jmap::random().unwrap_or([0; 16]),
+                );
+                return reply(
+                    404,
+                    "404 page not found\n".into(),
+                    Some("text/plain; charset=utf-8"),
+                    c.identity.proto,
+                    id,
+                );
+            }
             let client_ip = c.identity.client_ip.to_string();
             let Ok(user_principal) = tx.mint_user_from_authorized(&auth, &client_ip).await else {
                 let id = crate::jmap::reply::request_id(

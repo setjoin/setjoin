@@ -224,7 +224,7 @@
 		deletedView = false;
 		selectedFile = null;
 		accessNode = null;
-		sinceSeq = 0;
+		sinceSeq = spaces.find((space) => space.id === id)?.changeSeq ?? 0;
 		exitAsOf();
 		void loadListing();
 	}
@@ -382,38 +382,7 @@
 		await loadListing();
 	}
 
-	// ── polling (§4.2 floor) ────────────────────────────────────────────────
-	$effect(() => {
-		void loadSpaces();
-		const timer = setInterval(() => {
-			const pollSpaceId = selectedSpaceId;
-			if (pollSpaceId === null) return;
-			const revEpoch = spaceRevocationEpoch.get(pollSpaceId) ?? 0;
-			api
-				.changes(pollSpaceId, sinceSeq)
-				.then((res) => {
-					if (
-						selectedSpaceId !== pollSpaceId ||
-						(spaceRevocationEpoch.get(pollSpaceId) ?? 0) !== revEpoch
-					) {
-						return;
-					}
-					if (res.cannotCalculateChanges) {
-						sinceSeq = 0;
-						void loadListing();
-						return;
-					}
-					if (res.changed && res.changed.length > 0) {
-						sinceSeq = res.newState ?? sinceSeq;
-						void loadListing();
-					}
-				})
-				.catch(() => {
-					/* transient poll failure — next tick retries */
-				});
-		}, POLL_MS);
-		return () => clearInterval(timer);
-	});
+	$effect(() => { void loadSpaces(); });
 
 	// ── P6 Task 14: watch push toasts (WS {"@type":"DriveWatch",event:{nodeId,op,spaceId}}) ──
 	// Task 13: nodeName for the toast text now reads the shared driveWatches
@@ -442,8 +411,15 @@
 					setSinceSeq: (seq) => {
 						sinceSeq = seq;
 					},
-					fetchChanges: (sid, since) => api.changes(sid, since),
-					reloadListing: (signal, fence) => loadListing({ signal, fence }),
+					viewKey: () => JSON.stringify([currentFolderId, deletedView, listingGen]),
+					fetchChanges: api.changesPage,
+					fetchTree: (offset, budget, signal) => api.treePage(spaceId, currentFolderId, deletedView, offset, budget, signal),
+					replaceListing: (nodes: DriveNode[]) => {
+						listingGen++;
+						listingLoading = false;
+						listing = nodes;
+					},
+					requestRefresh: () => coord.trigger({ kind: 'space', id: String(spaceId) }, {consumerId: 'drive-online:' + spaceId}),
 					clearSpaceView: () => {
 						bumpSpaceRevocationEpoch(spaceId);
 						listingLoading = false;
@@ -454,6 +430,10 @@
 				}),
 			),
 		);
+
+		// Keep the offline-WebSocket polling floor as a coalesced coordinator wakeup.
+		const timer = setInterval(() => coord.trigger({ kind: 'space', id: String(spaceId) }, { consumerId: 'drive-online:' + spaceId }), POLL_MS);
+		unsubs.push(() => clearInterval(timer));
 
 		if (isNative() && hasCapability('drive')) {
 			const native = getNative();
@@ -466,7 +446,6 @@
 						createDriveVaultSyncAdapter({
 							spaceId,
 							vaultStore,
-							reconcileVisibility: () => loadListing(),
 						}),
 					),
 				);

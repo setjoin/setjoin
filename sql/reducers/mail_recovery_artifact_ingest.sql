@@ -21,8 +21,8 @@ DECLARE
     v_total_size bigint;
     v_prelock_mailbox_id bigint;
 BEGIN
-    IF NOT mail_recovery_feature_enabled() OR NOT mail_recovery_has_global_permission(p_actor_user_id) THEN
-        RAISE EXCEPTION 'global system.recovery permission and enabled intake are required'
+    IF NOT mail_recovery_has_global_permission(p_actor_user_id) THEN
+        RAISE EXCEPTION 'global system.recovery permission required'
             USING ERRCODE='BZ003',HINT='{"type":"forbidden"}';
     END IF;
     IF p_quarantine_id IS NULL OR p_resolution NOT IN ('accept','accept_fork') OR

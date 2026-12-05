@@ -18,10 +18,6 @@ DECLARE
     v_evidence text;
     v_existing mail_recovery_incidents%ROWTYPE;
 BEGIN
-    IF NOT mail_recovery_feature_enabled() THEN
-        RAISE EXCEPTION 'client recovery intake is disabled'
-            USING ERRCODE='BZ003',HINT='{"type":"forbidden","detail":"client recovery intake is disabled"}';
-    END IF;
     IF NOT mail_recovery_has_global_permission(p_actor_user_id) THEN
         RAISE EXCEPTION 'global system.recovery permission required'
             USING ERRCODE='BZ003',HINT='{"type":"forbidden"}';

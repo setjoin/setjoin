@@ -63,9 +63,8 @@
 	let modalEpoch = 0;
 	let modalActionTarget = $state<ActionTarget | null>(null);
 
-	// Shared task lists (Phase 1) — feature-gated on the session capability
-	// (h.sharedTaskListsEnabled()'s webmail mirror: no extra round trip).
-	let sharedListsEnabled = $state(false);
+	// Shared task lists (always enabled).
+	const sharedListsEnabled = true;
 	let showListDialog = $state(false);
 	let listDialogMode = $state<'create' | 'rename'>('create');
 	let listDialogListId = $state<string | null>(null);
@@ -121,12 +120,8 @@
 
 	onMount(async () => {
 		try {
-			const session = await loadSession();
-			const tasksCap = session.capabilities?.['urn:ietf:params:jmap:tasks'] as
-				| { sharedLists?: boolean }
-				| undefined;
-			sharedListsEnabled = !!tasksCap?.sharedLists;
-			if (sharedListsEnabled) await loadLists();
+			await loadSession();
+			await loadLists();
 			// Cross-tab/device reactivity via SyncCoordinator (#555): re-fetch on
 			// Task SyncWakeup, legacy StateChange, and reconnect catch-up.
 			offTasksSync = getWebmailSyncCoordinator('member').register(
@@ -137,7 +132,7 @@
 					debounceMs: PIM_DEBOUNCE_MS,
 					refresh: async () => {
 						await refreshTasks();
-						if (sharedListsEnabled) onTaskListPush(null);
+						onTaskListPush(null);
 					},
 				}),
 			);

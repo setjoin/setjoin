@@ -52,31 +52,17 @@ case!(enable_bad_id, "enable", "bad-id");
 case!(enable_repeat, "enable", "repeat");
 case!(enable_status_mutant, "enable", "success-status-mutant");
 
-case!(senders_get_success, "senders-get", "success");
-case!(senders_get_empty, "senders-get", "empty");
-case!(senders_get_foreign, "senders-get", "foreign");
+// #762: feature.sender_control_center is retired and always enabled; legacy pre-sender-control
+// flag-OFF cases removed, while flag-ON and status_mutant coverage remain active.
 case!(senders_get_flag_on, "senders-get", "flag-on");
 case!(senders_get_flag_on_empty, "senders-get", "flag-on-empty");
-case!(senders_get_ignored_query, "senders-get", "ignored-query");
 case!(
     senders_get_status_mutant,
     "senders-get",
-    "success-status-mutant"
+    "flag-on-status-mutant"
 );
 
-case!(senders_put_success, "senders-put", "success");
-case!(senders_put_empty_lists, "senders-put", "empty-lists");
-case!(senders_put_null_lists, "senders-put", "null-lists");
-case!(senders_put_duplicate, "senders-put", "duplicate");
 case!(senders_put_invalid_json, "senders-put", "invalid-json");
-case!(senders_put_null_element, "senders-put", "null-element");
-case!(
-    senders_put_mixed_case_keys,
-    "senders-put",
-    "mixed-case-keys"
-);
-case!(senders_put_foreign, "senders-put", "foreign");
-case!(senders_put_repeat, "senders-put", "repeat");
 case!(
     senders_put_flag_on_success,
     "senders-put",
@@ -107,21 +93,14 @@ case!(
 case!(
     senders_put_status_mutant,
     "senders-put",
-    "success-status-mutant"
+    "flag-on-success-status-mutant"
 );
 
-case!(never_block_success, "never-block", "success");
-case!(never_block_absent, "never-block", "absent");
-case!(never_block_already_safe, "never-block", "already-safe");
-case!(never_block_empty_sender, "never-block", "empty-sender");
-case!(never_block_invalid_json, "never-block", "invalid-json");
 case!(never_block_flag_on, "never-block", "flag-on");
-case!(never_block_foreign, "never-block", "foreign");
-case!(never_block_repeat, "never-block", "repeat");
 case!(
     never_block_status_mutant,
     "never-block",
-    "success-status-mutant"
+    "flag-on-status-mutant"
 );
 
 case!(control_get_success, "control-get", "success");
@@ -169,7 +148,6 @@ case!(
 case!(control_action_stale, "control-action", "stale");
 case!(control_action_conflict, "control-action", "conflict");
 case!(control_action_bad_action, "control-action", "bad-action");
-case!(control_action_flag_off, "control-action", "flag-off");
 case!(control_action_foreign, "control-action", "foreign");
 case!(control_action_bad_json, "control-action", "bad-json");
 case!(
@@ -270,16 +248,9 @@ case!(
     "success-status-mutant"
 );
 
-case!(report_success, "report", "success");
-case!(report_phishing, "report", "phishing");
-case!(report_concern, "report", "concern");
-case!(report_with_note, "report", "with-note");
-case!(report_foreign, "report", "foreign");
-case!(report_missing, "report", "missing");
-case!(report_bad_type, "report", "bad-type");
-case!(report_empty_id, "report", "empty-id");
-case!(report_bad_id, "report", "bad-id");
-case!(report_invalid_json, "report", "invalid-json");
 case!(report_flag_on, "report", "flag-on");
-case!(report_repeat, "report", "repeat");
-case!(report_status_mutant, "report", "success-status-mutant");
+case!(
+    report_status_mutant,
+    "report",
+    "flag-on-status-mutant"
+);

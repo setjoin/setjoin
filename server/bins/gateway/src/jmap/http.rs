@@ -120,7 +120,7 @@ impl<K: KeySource> JmapCommands<K> {
         };
         let s = setjoin_jmap::session::settings(&tx, &read_cap).await;
         let enabled = |key: &str| s.flags.get(key).copied().unwrap_or(false);
-        let tasks = json!({"sharedLists":enabled("feature.shared_task_lists")});
+        let tasks = json!({"sharedLists":true});
         let submission = json!({"maxDelayedSend":31536000,"submissionExtensions":{}});
         let vendor = "urn:setjoin:params:jmap:mail";
         let mailbox = actor.mailbox_id().to_string();
@@ -180,7 +180,7 @@ impl<K: KeySource> JmapCommands<K> {
         };
         let default_effective = || {
             json!({"apps":{"mail":false,"calendar":false,"contacts":false,"tasks":false,"approvals":false,"drive":false,"chat":false,"meet":false},
-            "features":{"assist":false,"bundles":false,"external_labels":false,"guest_accounts":false,"guest_invite":false,"mail_search_builder":false,"sender_control_center":false,"shared_mail_work":false,"shared_mail_comments":false,"agent_access":false},
+            "features":{"external_labels":false,"guest_accounts":false,"guest_invite":false,"agent_access":false},
             "offline":{"allowed":false,"approvalState":"pending","maxOfflineDays":0,"wipeOnLogout":"admin_default","requireApproval":true,"biometricUnlock":false,"windowsSsoUnlock":false}})
         };
         let mut effective: Value = match caps {
@@ -221,9 +221,7 @@ impl<K: KeySource> JmapCommands<K> {
             "urn:setjoin:params:jmap:reminders":{},"urn:ietf:params:jmap:blob":{"maxSizeBlobSet":services.max_upload,"supportedTypeNames":["application/octet-stream"]},
             (vendor):{"snoozeUntilOnEmailSet":true,"sendAtOnEmailSubmissionSet":true,"emailSubmissionGetAndQuery":true,"effectiveAccess":true,"newsletterBundles":true,"admin":{"consoles":consoles(&permissions),"permissions":permissions}},
         });
-        if s.strict {
-            capabilities[vendor]["appsStrictEntitlements"] = json!(true);
-        }
+        capabilities[vendor]["appsStrictEntitlements"] = json!(true);
         let account_caps = json!({"urn:ietf:params:jmap:mail":{},"urn:ietf:params:jmap:calendars":{},"urn:ietf:params:jmap:contacts":{},"urn:ietf:params:jmap:tasks":tasks,"urn:ietf:params:jmap:submission":submission,"urn:ietf:params:jmap:blob":{},(vendor):{}});
         let mut body = json!({
             "capabilities":capabilities,"accounts":{(mailbox.clone()):{"name":actor.email(),"isPersonal":true,"isReadOnly":false,"accountCapabilities":account_caps}},
@@ -438,7 +436,7 @@ async fn guest_session(
     }
     let value = json!({"accounts":{},"capabilities":{},"isGuest":true,"effectiveCapabilities":{
         "apps":{"mail":false,"calendar":false,"contacts":false,"tasks":false,"approvals":false,"drive":false,"chat":chat,"meet":meet},
-        "features":{"assist":false,"bundles":false,"external_labels":false,"guest_accounts":false,"guest_invite":false,"mail_search_builder":false,"sender_control_center":false,"shared_mail_work":false,"shared_mail_comments":false,"agent_access":false},
+        "features":{"external_labels":false,"guest_accounts":false,"guest_invite":false,"agent_access":false},
         "guest":{"allowMeetCreate":create,"allowMeetHost":host,"allowDownload":download},
         "offline":{"allowed":false,"approvalState":"pending","maxOfflineDays":0,"wipeOnLogout":"admin_default","requireApproval":true,"biometricUnlock":false,"windowsSsoUnlock":false}}});
     let mut response = reply::response(value.to_string() + "\n", ctx.identity.proto, id);

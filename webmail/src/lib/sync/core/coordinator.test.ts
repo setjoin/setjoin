@@ -121,6 +121,83 @@ describe('SyncCoordinator core', () => {
 		coord.dispose();
 	});
 
+	it('aborts a stalled page at five seconds and retries the highest pending wakeup', async () => {
+		const coordinator = new SyncCoordinator({ random: () => 1 });
+		const scope = { kind: 'mailbox' as const, id: '7' };
+		const signals: AbortSignal[] = [];
+		const wakeups: number[] = [];
+		coordinator.register({
+			scope, consumerId: 'mail', lane: 'offline-native',
+			async runDeltaStep(ctx) {
+				signals.push(ctx.signal);
+				wakeups.push(ctx.wakeup!.seq);
+				if (signals.length === 1) {
+					await new Promise<void>((_, reject) => ctx.signal.addEventListener('abort', () => reject(ctx.signal.reason)));
+				}
+				return { kind: 'complete' };
+			},
+		});
+		coordinator.handleWakeup({ scopeKind: 'mailbox', scopeId: '7', seq: 1 });
+		coordinator.handleWakeup({ scopeKind: 'mailbox', scopeId: '7', seq: 2 });
+		await vi.advanceTimersByTimeAsync(5_000);
+		expect(signals[0].aborted).toBe(true);
+		expect(coordinator.getState('mail', scope)?.lastAppliedSeq).toBe(0);
+		await vi.advanceTimersByTimeAsync(1_500);
+		expect(wakeups).toEqual([1, 2]);
+		expect(coordinator.getState('mail', scope)?.lastAppliedSeq).toBe(2);
+		coordinator.dispose();
+	});
+
+	it('replays the interrupted wakeup and later changes after critical activity ends', async () => {
+		const critical = createCriticalActivityCounter();
+		const coord = new SyncCoordinator({ critical });
+		const waves: number[] = [];
+		const adapter: SyncScopeAdapter = {
+			scope: { kind: 'mailbox', id: '12' }, consumerId: 'native', lane: 'offline-native',
+			async runDeltaStep(ctx) {
+				waves.push(ctx.wakeup?.seq ?? -1);
+				if (waves.length === 1) await new Promise<void>((resolve) => ctx.signal.addEventListener('abort', () => resolve()));
+				ctx.fence.assertCommitAllowed();
+				return { kind: 'complete' };
+			},
+		};
+		coord.register(adapter);
+		coord.handleWakeup({ scopeKind: 'mailbox', scopeId: '12', seq: 7 });
+		const active = critical.begin('call');
+		await coord.flush();
+		active.end();
+		await coord.flush();
+		expect(waves).toEqual([7, 7]);
+		expect(coord.getState('native', adapter.scope)?.lastAppliedSeq).toBe(7);
+		coord.dispose();
+	});
+
+	it('purges a revoked scope while its uncancellable transport still awaits a response', async () => {
+		const coordinator = new SyncCoordinator();
+		const scope = { kind: 'mailbox' as const, id: '7' };
+		const response = Promise.withResolvers<void>();
+		const writes: string[] = [];
+		coordinator.register({
+			scope, consumerId: 'mail', lane: 'offline-native',
+			async runDeltaStep(ctx) {
+				await response.promise;
+				ctx.fence.assertCommitAllowed();
+				writes.push('late row');
+				return { kind: 'complete' };
+			},
+			purgeScopeCache() { writes.push('purged'); },
+		});
+		coordinator.handleWakeup({ scopeKind: 'mailbox', scopeId: '7', seq: 1 });
+		const purge = coordinator.handleScopeRevoked({ scopeKind: 'mailbox', scopeId: '7' });
+		await vi.advanceTimersByTimeAsync(0);
+		expect(writes).toEqual(['purged']);
+		response.resolve();
+		await purge;
+		await coordinator.flush();
+		expect(writes).toEqual(['purged']);
+		coordinator.dispose();
+	});
+
 	it('neutralizes mid-flight scope_revoked commit race via synchronous revocationEpoch fence and serialized purge', async () => {
 		const coord = new SyncCoordinator();
 		const committedRows: string[] = [];

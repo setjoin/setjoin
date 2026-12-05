@@ -11,6 +11,7 @@ batch free/busy query and the webcal subscription list/delete/create; slice 2
 - Authenticated routes act for the verified token's user and primary mailbox only;
   request fields name targets (`id`, calendar ids) and never grant authority.
   Ownership sits in the same statement as every write (R3).
+- A booking page field rejected by a database CHECK constraint returns HTTP 400 through the owner write route.
 - Reducers keep the logic. Owner page writes call Go's own `booking_page_upsert` /
   `booking_page_delete` in one receipted statement (Go's whole transaction is that
   one call). The public routes call `booking_page_public_get`, `booking_slots`,

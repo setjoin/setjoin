@@ -1,3 +1,4 @@
+-- audit: EXEMPT mailbox-scoped draft collaboration reducer outside WP3 MUST classes
 CREATE OR REPLACE FUNCTION mail_draft_submission_authorize(
   p_mailbox_id bigint,p_actor_user_id bigint,p_draft_session_id uuid,
   p_expected_epoch bigint,p_expected_revision bigint,p_message_id bigint,p_received_at timestamptz
@@ -5,9 +6,6 @@ CREATE OR REPLACE FUNCTION mail_draft_submission_authorize(
 SET search_path=pg_catalog,public AS $$
 DECLARE v_draft mail_draft_collaboration%ROWTYPE;
 BEGIN
-  IF NOT COALESCE((SELECT enabled FROM feature_toggles WHERE key='feature.shared_mail_drafts'),false) THEN
-    RAISE EXCEPTION 'shared mail drafts are disabled' USING ERRCODE='BZ300';
-  END IF;
   -- Canonical #481 lock order: acquire mailboxes lock before draft/message rows.
   PERFORM 1 FROM mailboxes WHERE id = p_mailbox_id FOR UPDATE;
   SELECT * INTO v_draft FROM mail_draft_collaboration WHERE draft_session_id=p_draft_session_id

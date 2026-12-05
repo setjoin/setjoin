@@ -9,8 +9,7 @@
 
 	/**
 	 * Stale-thread / no-reply nudge banner (#13). Self-fetches the computed nudge
-	 * list on mount (empty when feature.stale_nudges is OFF — the gateway gates
-	 * it, so this renders nothing). Each finding offers a kind-specific reply/
+	 * list on mount. Each finding offers a kind-specific reply/
 	 * follow-up action plus a persistent dismiss (view_prefs->'nudgeDismissed').
 	 */
 	interface Props {

@@ -6,7 +6,7 @@
 -- chat_channel_members has no FK to users (V119); bare bigint ids suffice.
 -- Requires: chat_channel.sql, notify_chat_state.sql, chat_message.sql.
 BEGIN;
-SELECT plan(25);
+SELECT plan(34);
 
 -- Fixture: owner 801, member 802, in a fresh channel (change_seq starts 0).
 SELECT chat_channel_create(801, 'seq-cursor-test') AS ch_id \gset
@@ -83,6 +83,31 @@ SELECT is(jsonb_array_length(:'since2'::jsonb), 1,
   'since(a_seq1) returns exactly one row (the delete), not the edit again');
 SELECT is((:'since2'::jsonb -> 0 ->> 'messageId')::bigint, :b_id::bigint,
   'that one row is B''s tombstone');
+
+-- Request the same replay in two pages, preserving edit/tombstone order.
+SELECT messages AS first_page, replay_cursor AS first_cursor, has_more AS first_more
+  FROM chat_messages_page(801, :ch_id, :since_floor, 1, 2097152) \gset
+SELECT is(:'first_page'::jsonb, jsonb_build_array(:'since1'::jsonb->0), 'page one contains the earlier edit');
+SELECT ok(:'first_more' AND :first_cursor = :a_seq1, 'partial page advances only to the returned edit');
+SELECT ok((SELECT messages = jsonb_build_array(:'since1'::jsonb->1) AND NOT has_more AND replay_cursor = :b_seq1
+    FROM chat_messages_page(801, :ch_id, :first_cursor, 1, 2097152)),
+    'page two returns the later tombstone and completes');
+SELECT ok((SELECT messages = :'first_page'::jsonb AND has_more AND replay_cursor = :a_seq1
+    FROM chat_messages_page(801, :ch_id, :since_floor, 64, octet_length(:'first_page') + 1)),
+    'a byte-limited page includes the exact encoded prefix and final newline');
+SELECT ok((SELECT messages = jsonb_build_array(:'since1'::jsonb->1) AND has_more AND replay_cursor = :b_seq1
+    FROM chat_messages_page(801, :ch_id, NULL, 1, 2097152)), 'replacement snapshot starts with the latest root');
+SELECT ok((SELECT messages = jsonb_build_array(:'since1'::jsonb->1, :'since1'::jsonb->0) AND NOT has_more
+    FROM chat_messages_page(801, :ch_id, NULL, 64, 2097152)), 'snapshot returns visible roots in descending order');
+SELECT ok((SELECT messages = '[]'::jsonb AND has_more AND replay_cursor = 0
+    FROM chat_messages_page(801, :ch_id, NULL, 64, 3)), 'snapshot cannot return an oversized first row');
+UPDATE chat_messages SET body = repeat('界', 700000) WHERE id = :a_id AND channel_id = :ch_id;
+SELECT ok((SELECT messages = '[]'::jsonb AND has_more AND replay_cursor = :since_floor
+    FROM chat_messages_page(801, :ch_id, :since_floor, 64, 2097152)),
+    'single row exceeding 2 MiB stays out of the page and cannot advance the cursor');
+UPDATE chat_messages SET body = 'edited A' WHERE id = :a_id AND channel_id = :ch_id;
+SELECT throws_ok(format('SELECT * FROM chat_messages_page(99999, %s, 0, 64, 2097152)', :ch_id),
+    'BZ163', NULL, 'bounded replay requires channel membership');
 
 -- ── edit evidence: two successive edits produce two CHRONOLOGICAL revisions ──
 SELECT chat_message_edit(801, :a_id, 'edited A v2') AS a_seq2 \gset

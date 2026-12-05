@@ -169,15 +169,7 @@
             "defaultEnabled": true
           },
           {
-            "key": "chat.unfurl",
-            "defaultEnabled": false
-          },
-          {
             "key": "dengbao.sod_mode",
-            "defaultEnabled": false
-          },
-          {
-            "key": "device_telemetry",
             "defaultEnabled": false
           },
           {
@@ -186,6 +178,10 @@
           },
           {
             "key": "feature.ad_sync",
+            "defaultEnabled": true
+          },
+          {
+            "key": "feature.agent_access",
             "defaultEnabled": true
           },
           {
@@ -213,60 +209,12 @@
             "defaultEnabled": true
           },
           {
-            "key": "feature.assist",
-            "defaultEnabled": false
-          },
-          {
-            "key": "feature.auth_log_app_password",
-            "defaultEnabled": true
-          },
-          {
-            "key": "feature.auth_log_basic",
-            "defaultEnabled": false
-          },
-          {
-            "key": "feature.auth_log_bcrypt",
-            "defaultEnabled": true
-          },
-          {
-            "key": "feature.auth_log_conditional_access",
-            "defaultEnabled": true
-          },
-          {
-            "key": "feature.auth_log_jwt",
-            "defaultEnabled": true
-          },
-          {
-            "key": "feature.auth_log_kerberos",
-            "defaultEnabled": true
-          },
-          {
-            "key": "feature.auth_log_ldap",
-            "defaultEnabled": true
-          },
-          {
-            "key": "feature.auth_log_rate_limit",
-            "defaultEnabled": true
-          },
-          {
-            "key": "feature.auth_log_threat",
-            "defaultEnabled": true
-          },
-          {
-            "key": "feature.auth_log_webauthn",
-            "defaultEnabled": true
-          },
-          {
             "key": "feature.biometric_unlock",
             "defaultEnabled": false
           },
           {
             "key": "feature.booking_pages",
-            "defaultEnabled": false
-          },
-          {
-            "key": "feature.cae_runtime",
-            "defaultEnabled": false
+            "defaultEnabled": true
           },
           {
             "key": "feature.caldav",
@@ -281,19 +229,11 @@
             "defaultEnabled": true
           },
           {
-            "key": "feature.cert_rollout",
+            "key": "feature.chat",
             "defaultEnabled": true
           },
           {
-            "key": "feature.chat",
-            "defaultEnabled": false
-          },
-          {
             "key": "feature.chat_compliance",
-            "defaultEnabled": false
-          },
-          {
-            "key": "feature.chat_push",
             "defaultEnabled": false
           },
           {
@@ -301,23 +241,7 @@
             "defaultEnabled": true
           },
           {
-            "key": "feature.client_recovery_cache",
-            "defaultEnabled": false
-          },
-          {
-            "key": "feature.client_recovery_ingest",
-            "defaultEnabled": false
-          },
-          {
-            "key": "feature.client_recovery_receipts",
-            "defaultEnabled": false
-          },
-          {
             "key": "feature.conditional_access",
-            "defaultEnabled": false
-          },
-          {
-            "key": "feature.connectivity_aware_sync",
             "defaultEnabled": false
           },
           {
@@ -326,6 +250,10 @@
           },
           {
             "key": "feature.device_lockdown",
+            "defaultEnabled": false
+          },
+          {
+            "key": "feature.device_telemetry",
             "defaultEnabled": false
           },
           {
@@ -338,7 +266,7 @@
           },
           {
             "key": "feature.disable_basic_auth",
-            "defaultEnabled": true
+            "defaultEnabled": false
           },
           {
             "key": "feature.dkim",
@@ -362,7 +290,7 @@
           },
           {
             "key": "feature.drive",
-            "defaultEnabled": false
+            "defaultEnabled": true
           },
           {
             "key": "feature.drive_access_governance",
@@ -374,22 +302,6 @@
           },
           {
             "key": "feature.drive_emergency_access",
-            "defaultEnabled": false
-          },
-          {
-            "key": "feature.drive_history",
-            "defaultEnabled": false
-          },
-          {
-            "key": "feature.drive_node_acl_reads",
-            "defaultEnabled": false
-          },
-          {
-            "key": "feature.drive_node_acl_writes",
-            "defaultEnabled": false
-          },
-          {
-            "key": "feature.email_address_policy",
             "defaultEnabled": false
           },
           {
@@ -421,10 +333,6 @@
             "defaultEnabled": true
           },
           {
-            "key": "feature.full_text_search",
-            "defaultEnabled": true
-          },
-          {
             "key": "feature.gal_carddav",
             "defaultEnabled": true
           },
@@ -441,24 +349,8 @@
             "defaultEnabled": false
           },
           {
-            "key": "feature.identity_model_v2",
-            "defaultEnabled": false
-          },
-          {
-            "key": "feature.identity_normalized_reads",
-            "defaultEnabled": false
-          },
-          {
-            "key": "feature.identity_transitions",
-            "defaultEnabled": false
-          },
-          {
             "key": "feature.imap",
             "defaultEnabled": true
-          },
-          {
-            "key": "feature.imap_membership_uid",
-            "defaultEnabled": false
           },
           {
             "key": "feature.journaling",
@@ -489,28 +381,12 @@
             "defaultEnabled": true
           },
           {
-            "key": "feature.mail_migration_source_identity",
-            "defaultEnabled": false
-          },
-          {
-            "key": "feature.mail_push",
-            "defaultEnabled": false
-          },
-          {
-            "key": "feature.mail_search_builder",
-            "defaultEnabled": false
-          },
-          {
-            "key": "feature.mailbox_audit_log",
-            "defaultEnabled": true
-          },
-          {
             "key": "feature.mailbox_lifecycle_retention",
             "defaultEnabled": false
           },
           {
             "key": "feature.mdm",
-            "defaultEnabled": true
+            "defaultEnabled": false
           },
           {
             "key": "feature.meet",
@@ -549,14 +425,6 @@
             "defaultEnabled": true
           },
           {
-            "key": "feature.newsletter_bundles",
-            "defaultEnabled": true
-          },
-          {
-            "key": "feature.notify_decouple",
-            "defaultEnabled": false
-          },
-          {
             "key": "feature.office_editing",
             "defaultEnabled": false
           },
@@ -566,10 +434,6 @@
           },
           {
             "key": "feature.office_managed_delivery",
-            "defaultEnabled": false
-          },
-          {
-            "key": "feature.offline_mail",
             "defaultEnabled": false
           },
           {
@@ -589,68 +453,20 @@
             "defaultEnabled": true
           },
           {
-            "key": "feature.recall",
-            "defaultEnabled": true
-          },
-          {
             "key": "feature.require_mfa",
-            "defaultEnabled": true
+            "defaultEnabled": false
           },
           {
             "key": "feature.retention",
             "defaultEnabled": true
           },
           {
-            "key": "feature.rules_engine",
-            "defaultEnabled": true
-          },
-          {
-            "key": "feature.rust_inbox_list",
-            "defaultEnabled": false
-          },
-          {
-            "key": "feature.rust_mark_read",
-            "defaultEnabled": false
-          },
-          {
             "key": "feature.saml",
             "defaultEnabled": true
           },
           {
-            "key": "feature.sender_control_center",
-            "defaultEnabled": false
-          },
-          {
-            "key": "feature.shared_mail_analytics",
-            "defaultEnabled": false
-          },
-          {
-            "key": "feature.shared_mail_comments",
-            "defaultEnabled": false
-          },
-          {
-            "key": "feature.shared_mail_drafts",
-            "defaultEnabled": false
-          },
-          {
-            "key": "feature.shared_mail_integrations",
-            "defaultEnabled": false
-          },
-          {
-            "key": "feature.shared_mail_notifications",
-            "defaultEnabled": false
-          },
-          {
-            "key": "feature.shared_mail_work",
-            "defaultEnabled": false
-          },
-          {
-            "key": "feature.shared_task_lists",
-            "defaultEnabled": false
-          },
-          {
             "key": "feature.smime_verify",
-            "defaultEnabled": false
+            "defaultEnabled": true
           },
           {
             "key": "feature.smtp_inbound",
@@ -662,10 +478,6 @@
           },
           {
             "key": "feature.spam_ml_detectors",
-            "defaultEnabled": false
-          },
-          {
-            "key": "feature.spam_model_batch_load",
             "defaultEnabled": true
           },
           {
@@ -679,10 +491,6 @@
           {
             "key": "feature.spray_detect",
             "defaultEnabled": true
-          },
-          {
-            "key": "feature.stale_nudges",
-            "defaultEnabled": false
           },
           {
             "key": "feature.tarpit",
@@ -705,23 +513,7 @@
             "defaultEnabled": false
           },
           {
-            "key": "feature.transactional_upgrades_catalog",
-            "defaultEnabled": false
-          },
-          {
-            "key": "feature.transactional_upgrades_execution",
-            "defaultEnabled": false
-          },
-          {
             "key": "feature.user_risk",
-            "defaultEnabled": false
-          },
-          {
-            "key": "feature.vacation",
-            "defaultEnabled": true
-          },
-          {
-            "key": "feature.webhook_publication_outbox",
             "defaultEnabled": false
           },
           {
@@ -730,7 +522,7 @@
           },
           {
             "key": "meet.guest_access",
-            "defaultEnabled": true
+            "defaultEnabled": false
           },
           {
             "key": "rbac.jit",
@@ -741,7 +533,7 @@
             "defaultEnabled": false
           }
         ],
-        "sha256": "0e392648981a6af0b4fd03e17e22da995b7f87513501d87d4579dc0091617cdf"
+        "sha256": "6b67628b3dd0a5e1b4daa453bee1e0128b4c37787c7562f1f602eb18c7183858"
       }
     }
   ]

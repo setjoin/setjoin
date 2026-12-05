@@ -1,0 +1,66 @@
+BEGIN;
+SELECT plan(18);
+INSERT INTO switch_sidecar_observations(name,status,observed_at)
+VALUES ('LiveKit','ready',now()),('Egress','unavailable',now())
+ON CONFLICT(name) DO UPDATE SET status=excluded.status,observed_at=excluded.observed_at;
+INSERT INTO switch_sidecar_observations(name,status,observed_at)
+VALUES ('FunASR','ready',statement_timestamp()-interval '10 minutes')
+ON CONFLICT(name) DO UPDATE SET status=excluded.status,observed_at=excluded.observed_at;
+SELECT feature_toggle_set('feature.drive',false,1,'127.0.0.1','switch readiness test');
+SELECT is((SELECT after_state->'sidecarReadiness' FROM admin_audit_log
+  WHERE notes='switch readiness test' ORDER BY id DESC LIMIT 1),
+  '{"LiveKit":"ready","Egress":"unavailable","Valkey":"unknown","FunASR":"unknown","Collabora":"unknown"}'::jsonb,
+  'the switch audit snapshots independent current server observations');
+SELECT is((SELECT before_state->>'enabled' FROM admin_audit_log
+  WHERE notes='switch readiness test' ORDER BY id DESC LIMIT 1),'true','audit retains previous enabled value');
+SELECT is((SELECT after_state->>'enabled' FROM admin_audit_log
+  WHERE notes='switch readiness test' ORDER BY id DESC LIMIT 1),'false','audit records resulting enabled value');
+INSERT INTO office_provider_policies(provider_id,generation,route_state)
+VALUES('collabora',2,'active_for_scope') ON CONFLICT(provider_id)
+DO UPDATE SET generation=2,removed_at=NULL,route_state='active_for_scope';
+INSERT INTO office_provider_health_observations(provider_id,provider_generation,state,capacity_state,expires_at)
+VALUES('collabora',1,'healthy','available',statement_timestamp()+interval '5 minutes');
+SELECT is(admin_switch_readiness()->>'Collabora','unknown','a previous generation cannot qualify the active provider');
+INSERT INTO office_provider_health_observations(provider_id,provider_generation,state,capacity_state,observed_at,expires_at)
+VALUES('collabora',2,'healthy','available',now()-interval '10 minutes',now()-interval '2 minutes');
+SELECT is(admin_switch_readiness()->>'Collabora','unknown','expired Office observations do not imply readiness');
+INSERT INTO office_provider_health_observations(provider_id,provider_generation,state,capacity_state,expires_at)
+VALUES('collabora',2,'healthy','available',statement_timestamp()+interval '5 minutes');
+SELECT is(admin_switch_readiness()->>'Collabora','ready','current unexpired provider observation is ready');
+INSERT INTO office_provider_health_observations(provider_id,provider_generation,state,capacity_state,expires_at)
+VALUES('collabora',2,'degraded','exhausted',statement_timestamp()+interval '5 minutes');
+SELECT is(admin_switch_readiness()->>'Collabora','unavailable','current failed capacity overrides the previous success');
+SELECT ok(NOT has_table_privilege('setjoin_app','switch_sidecar_observations','INSERT'),
+  'request credential cannot write readiness evidence');
+SELECT ok(NOT has_function_privilege('setjoin_app','admin_switch_readiness()','EXECUTE'),
+  'request credential cannot read raw operational status');
+SELECT ok(has_table_privilege('setjoin_worker','switch_sidecar_observations','UPDATE'),
+  'worker credential can publish observations');
+
+SELECT ok(NOT has_function_privilege('setjoin_app','public.admin_switch_update(bigint,text,boolean,text,text,boolean)','EXECUTE'),
+  'request credential cannot run the admin switch reducer');
+SELECT ok(has_function_privilege('setjoin_worker','public.admin_switch_update(bigint,text,boolean,text,text,boolean)','EXECUTE'),
+  'the admin transaction can run the switch reducer');
+
+SELECT ok(NOT has_function_privilege('setjoin_app','public.feature_toggle_set(text,boolean,bigint,inet,text)','EXECUTE'),
+  'the request credential cannot invoke the underlying switch writer');
+SELECT ok(has_function_privilege('setjoin_worker','public.feature_toggle_set(text,boolean,bigint,inet,text)','EXECUTE'),
+  'the admin transaction can delegate to the audited writer');
+
+SELECT ok(has_table_privilege('setjoin_app','public.feature_toggles','SELECT')
+  AND NOT has_table_privilege('setjoin_app','public.feature_toggles','INSERT,UPDATE,DELETE,TRUNCATE'),
+  'runtime policy reads retain access while table writes require the admin credential');
+
+CREATE FUNCTION pg_temp.reject_switch_audit() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  IF NEW.notes='atomic switch audit test' THEN RAISE EXCEPTION 'audit sink rejected write'; END IF;
+  RETURN NEW;
+END $$;
+CREATE TRIGGER reject_switch_audit BEFORE INSERT ON admin_audit_log FOR EACH ROW
+EXECUTE FUNCTION pg_temp.reject_switch_audit();
+SELECT throws_ok($$SELECT feature_toggle_set('feature.drive',true,1,'127.0.0.1','atomic switch audit test')$$,
+  'P0001','audit sink rejected write','failed audit prevents a switch update');
+SELECT is((SELECT enabled FROM feature_toggles WHERE key='feature.drive'),false,'failed audit restores the previous switch state');
+SELECT is((SELECT count(*) FROM admin_audit_log WHERE notes='atomic switch audit test'),0::bigint,'failed audit leaves no partial receipt');
+SELECT * FROM finish();
+ROLLBACK;

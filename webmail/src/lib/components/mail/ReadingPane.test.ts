@@ -992,19 +992,7 @@ describe('ReadingPane — Recall (Task 1)', () => {
 			vi.mocked(assistComplete).mockReset();
 		});
 
-		function enableAssist() {
-			jmapSession.set({ effectiveCapabilities: { features: { assist: true } } } as never);
-		}
-
-		it('is not rendered when feature.assist is off', () => {
-			const { queryByRole } = render(ReadingPane, {
-				email: makeEmail(), mailboxes: [], currentRole: null, actions: acts(),
-			});
-			expect(queryByRole('button', { name: 'Assist' })).toBeNull();
-		});
-
 		it('offers Summarize and Translate as items of ONE menu (not sibling icons)', async () => {
-			enableAssist();
 			const { getByRole, findByRole } = render(ReadingPane, {
 				email: makeEmail(), mailboxes: [], currentRole: null, actions: acts(),
 			});
@@ -1014,7 +1002,6 @@ describe('ReadingPane — Recall (Task 1)', () => {
 		});
 
 		it('Translate renders a plain-text result with a "Show original" affordance', async () => {
-			enableAssist();
 			vi.mocked(assistComplete).mockResolvedValue('Bonjour');
 			const { getByRole, findByRole, findByText } = render(ReadingPane, {
 				email: makeEmail(), mailboxes: [], currentRole: null, actions: acts(),
@@ -1032,7 +1019,6 @@ describe('ReadingPane — Recall (Task 1)', () => {
 		});
 
 		it('Summarize still works standalone through the same menu', async () => {
-			enableAssist();
 			vi.mocked(assistComplete).mockResolvedValue('Point one. Point two.');
 			const { getByRole, findByRole, findByText, queryByRole } = render(ReadingPane, {
 				email: makeEmail(), mailboxes: [], currentRole: null, actions: acts(),
@@ -1046,7 +1032,6 @@ describe('ReadingPane — Recall (Task 1)', () => {
 		});
 
 		it('mirrors the failure copy per mode (translate vs summarize)', async () => {
-			enableAssist();
 			vi.mocked(assistComplete).mockRejectedValue(new Error('boom'));
 			const { getByRole, findByRole, findByText } = render(ReadingPane, {
 				email: makeEmail(), mailboxes: [], currentRole: null, actions: acts(),
@@ -1065,12 +1050,7 @@ describe('ReadingPane — Recall (Task 1)', () => {
 			vi.mocked(assistComplete).mockReset();
 		});
 
-		function enableAssist() {
-			jmapSession.set({ effectiveCapabilities: { features: { assist: true } } } as never);
-		}
-
 		it('renders 3 chips on reply focus and fills the textarea on click', async () => {
-			enableAssist();
 			vi.mocked(assistComplete).mockResolvedValue('Sounds good\n- Will do\n3. Thanks!');
 			const { container, findAllByRole } = render(ReadingPane, {
 				email: makeEmail(), mailboxes: [], currentRole: null, actions: acts(),
@@ -1084,7 +1064,6 @@ describe('ReadingPane — Recall (Task 1)', () => {
 		});
 
 		it('renders no chips and does not throw when assist rejects', async () => {
-			enableAssist();
 			vi.mocked(assistComplete).mockRejectedValue(new Error('boom'));
 			const { container, queryAllByRole } = render(ReadingPane, {
 				email: makeEmail(), mailboxes: [], currentRole: null, actions: acts(),

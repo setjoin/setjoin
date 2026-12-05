@@ -28,14 +28,7 @@
               "wipe_on_logout": "admin_default"
             }
           ],
-          "toggle": [
-            {
-              "description": "Native encrypted offline mail cache (SQLCipher) + windowed sync. DEFAULT OFF — enable/Work-Offline UI also gates on caps.offline.allowed (owned by #2a) AND a native shell (isOfflineAvailable), inert until then. Browser is online-only.",
-              "enabled": false,
-              "key": "feature.offline_mail",
-              "updated_at": "<timestamp>"
-            }
-          ]
+          "toggle": []
         },
         "before": {
           "devices": [],
@@ -59,14 +52,7 @@
               "wipe_on_logout": "admin_default"
             }
           ],
-          "toggle": [
-            {
-              "description": "Native encrypted offline mail cache (SQLCipher) + windowed sync. DEFAULT OFF — enable/Work-Offline UI also gates on caps.offline.allowed (owned by #2a) AND a native shell (isOfflineAvailable), inert until then. Browser is online-only.",
-              "enabled": false,
-              "key": "feature.offline_mail",
-              "updated_at": "<timestamp>"
-            }
-          ]
+          "toggle": []
         },
         "table": "offline_policies+feature_toggles+user_devices"
       }
@@ -79,13 +65,13 @@
       "query": "?window=bad&user_id=bad&limit=bad"
     },
     "response": {
-      "body": "{\"enabled\":false}\n",
+      "body": "{\"enabled\":true}\n",
       "headers": {
         "cache-control": [
           "no-store"
         ],
         "content-length": [
-          "18"
+          "17"
         ],
         "content-security-policy": [
           "default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self'; connect-src 'self' wss: https: http:; media-src 'self' blob: http://127.0.0.1:*; object-src 'self' blob:; base-uri 'self'; form-action 'self'; frame-src 'self'; frame-ancestors 'none';"

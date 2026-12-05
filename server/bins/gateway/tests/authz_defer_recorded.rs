@@ -1561,13 +1561,6 @@ async fn cold_denylist_with_cae_matches_go() -> Result<(), BoxError> {
     let db = Db::for_case("authzdefer-cold-denylist").expect("assigned DB required");
     let c = db.connect().await?;
     let actor = fixture::account(&c, "authzdefer-cold").await?;
-    let saved: bool = c
-        .query_one(
-            "SELECT enabled FROM feature_toggles WHERE key='feature.cae_runtime'",
-            &[],
-        )
-        .await?
-        .get(0);
     // Wave 1.9 (#547): DB_DSN and DB_WORKER_DSN must use distinct roles.
     // Provision a throwaway BYPASSRLS worker role lacking SELECT on
     // session_revocations (dropped unconditionally in cleanup) instead of
@@ -1590,11 +1583,6 @@ async fn cold_denylist_with_cae_matches_go() -> Result<(), BoxError> {
         tmp_worker_pw,
     )
     .map_err(|e| format!("rewrite throwaway worker dsn: {e}"))?;
-    c.execute(
-        "UPDATE feature_toggles SET enabled=true WHERE key='feature.cae_runtime'",
-        &[],
-    )
-    .await?;
     let result = std::panic::AssertUnwindSafe(async {
         let record = std::env::var_os("GOFREE_RECORD_GO_BINARY").is_some();
         let extra = vec![
@@ -1653,11 +1641,6 @@ async fn cold_denylist_with_cae_matches_go() -> Result<(), BoxError> {
          DROP ROLE IF EXISTS {tmp_worker_role};"
     ))
     .await?;
-    c.execute(
-        "UPDATE feature_toggles SET enabled=$1 WHERE key='feature.cae_runtime'",
-        &[&saved],
-    )
-    .await?;
     fixture::remove(&c, &actor).await?;
     match result {
         Ok(value) => value,
@@ -1665,8 +1648,8 @@ async fn cold_denylist_with_cae_matches_go() -> Result<(), BoxError> {
     }
 }
 
-/// #354 B0: unreadable durable revocation state fails closed natively (503, no Go hop)
-/// for a valid member token on a requires-session route, with CAE off.
+/// #354 B0 + #762 unconditional CAE: unreadable durable revocation state leaves
+/// `SessionDenylist` unloaded and fails closed natively (401, no Go hop).
 #[tokio::test]
 async fn unreadable_revocations_with_cae_off_is_503_without_go() -> Result<(), BoxError> {
     let _serial = SERIAL.lock().await;
@@ -1675,23 +1658,11 @@ async fn unreadable_revocations_with_cae_off_is_503_without_go() -> Result<(), B
     let db = Db::for_case("authzdefer-revocations-503").expect("assigned DB required");
     let c = db.connect().await?;
     let actor = fixture::account(&c, "authzdefer-rev503").await?;
-    let saved: bool = c
-        .query_one(
-            "SELECT enabled FROM feature_toggles WHERE key='feature.cae_runtime'",
-            &[],
-        )
-        .await?
-        .get(0);
     // Wave 1.9 (#547): DB_DSN and DB_WORKER_DSN must use distinct roles.
     // Provision a throwaway BYPASSRLS worker role lacking SELECT on
     // session_revocations (dropped unconditionally in cleanup).
     let tmp_worker_role = format!("setjoin_w547_rev503_{}", std::process::id());
     let tmp_worker_pw = "w547_rev503_pw";
-    c.execute(
-        "UPDATE feature_toggles SET enabled=false WHERE key='feature.cae_runtime'",
-        &[],
-    )
-    .await?;
     c.batch_execute(&format!(
         "DROP ROLE IF EXISTS {tmp_worker_role}; \
          CREATE ROLE {tmp_worker_role} LOGIN NOSUPERUSER BYPASSRLS PASSWORD '{tmp_worker_pw}'; \
@@ -1740,9 +1711,9 @@ async fn unreadable_revocations_with_cae_off_is_503_without_go() -> Result<(), B
                 .unwrap(),
         )
         .await;
-        assert_eq!(response.status(), 503);
+        assert_eq!(response.status(), 401);
         let body = String::from_utf8(body_bytes(response).await.to_vec())?;
-        assert!(body.contains("service unavailable"), "{body}");
+        assert!(body.contains("Session verification unavailable"), "{body}");
         assert_zero_proxy(native.address).await?;
         Ok::<_, BoxError>(())
     })
@@ -1756,11 +1727,6 @@ async fn unreadable_revocations_with_cae_off_is_503_without_go() -> Result<(), B
              REVOKE ALL PRIVILEGES ON SCHEMA public FROM {tmp_worker_role}; \
              DROP ROLE IF EXISTS {tmp_worker_role};"
         ))
-        .await?;
-        c.execute(
-            "UPDATE feature_toggles SET enabled=$1 WHERE key='feature.cae_runtime'",
-            &[&saved],
-        )
         .await?;
         fixture::remove(&c, &actor).await?;
         Ok::<_, BoxError>(())

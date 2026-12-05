@@ -1,3 +1,4 @@
+-- audit: READ_ONLY
 CREATE OR REPLACE FUNCTION upgrade_preview_payload(
     p_actor BIGINT,
     p_release_id TEXT,
@@ -29,13 +30,6 @@ BEGIN
     IF NOT upgrade_actor_authorized(p_actor) THEN
         RAISE EXCEPTION 'global system.upgrade authority is required'
             USING ERRCODE='BZ250',HINT='{"type":"upgrade_authorization_invalid"}';
-    END IF;
-    IF NOT COALESCE((
-        SELECT enabled FROM feature_toggles
-         WHERE key='feature.transactional_upgrades_catalog'
-    ),false) THEN
-        RAISE EXCEPTION 'transactional release catalog is disabled'
-            USING ERRCODE='BZ245',HINT='{"type":"upgrade_manifest_trust","reason":"catalog_disabled"}';
     END IF;
 
     SELECT * INTO v_release

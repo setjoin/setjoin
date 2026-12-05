@@ -535,7 +535,8 @@ async fn wave5_imap_fetch_body_search_seq_null_and_store_fixes() {
              INSERT INTO message_tags(message_id,received_at,tag_id,is_primary,imap_uid)
              SELECT m.id,m.received_at,t.id,TRUE,m.imap_uid FROM messages m
                JOIN tags t ON t.mailbox_id=m.mailbox_id AND t.name='Inbox'
-              WHERE m.id IN (9344103,9344104);",
+              WHERE m.id IN (9344103,9344104);
+             UPDATE message_tags SET imap_uid = NULL WHERE message_id = 9344104;",
         )
         .await
         .unwrap();
@@ -774,11 +775,11 @@ async fn wave5_imap_session_list_close_append_and_unselect_fixes() {
             "a3 OK NOOP completed\r\n"
         );
 
-        // 5. APPEND into Alice's Dup folder (UID 1) gets mailbox+tag-scoped raw_ref/thread_id.
+        // 5. APPEND into Alice's Dup folder (membership UID 2) gets mailbox+tag-scoped raw_ref/thread_id.
         let cont = say(&mut s, "a4 APPEND Dup (\\Seen) {5}\r\n", "+ ").await;
         assert!(cont.contains("+ Ready"), "{cont}");
         let app_a = say(&mut s, "hello\r\n", "a4 ").await;
-        assert!(app_a.contains("a4 OK [APPENDUID 7777 1]"), "{app_a}");
+        assert!(app_a.contains("a4 OK [APPENDUID 7777 2]"), "{app_a}");
         let _ = say(&mut s, "a5 LOGOUT\r\n", "a5 ").await;
         drop(s);
 

@@ -1,4 +1,5 @@
 -- Bounded server-time SLA scanner. Work rows are authoritative; Go only ticks.
+-- audit: EXEMPT mailbox work-queue/SLA workflow reducer outside WP3 MUST classes
 CREATE OR REPLACE FUNCTION mail_work_sla_scan(p_limit integer DEFAULT 100)
 RETURNS jsonb LANGUAGE plpgsql VOLATILE SECURITY DEFINER
 SET search_path=pg_catalog,public AS $$
@@ -6,9 +7,6 @@ DECLARE v_work mail_thread_work%ROWTYPE; v_event uuid; v_count integer:=0;
 BEGIN
   IF p_limit NOT BETWEEN 1 AND 500 THEN
     RAISE EXCEPTION 'invalid mail-work SLA scan limit' USING ERRCODE='BZ301';
-  END IF;
-  IF NOT COALESCE((SELECT enabled FROM feature_toggles WHERE key='feature.shared_mail_work'),false) THEN
-    RETURN jsonb_build_object('scanned',0,'disabled',true);
   END IF;
   FOR v_work IN
     SELECT * FROM mail_thread_work
@@ -32,9 +30,7 @@ BEGIN
       'eventType','sla_breached','generation',(v_work.generation+1)::text,
       'recipientUserIds',CASE WHEN v_work.assignee_user_id IS NULL THEN '[]'::jsonb
         ELSE jsonb_build_array(v_work.assignee_user_id::text) END)
-    FROM unnest(ARRAY['push','digest','metric']||CASE WHEN COALESCE(
-      (SELECT enabled FROM feature_toggles WHERE key='feature.shared_mail_integrations'),false)
-      THEN ARRAY['webhook'] ELSE ARRAY[]::text[] END) k;
+    FROM unnest(ARRAY['push','digest','metric','webhook']) k;
     PERFORM notify_mailwork_state(v_work.mailbox_id,'work',v_work.thread_id,'updated');
     v_count:=v_count+1;
   END LOOP;

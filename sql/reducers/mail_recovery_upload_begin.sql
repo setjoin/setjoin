@@ -30,10 +30,6 @@ DECLARE
     v_reserved_sessions bigint;
     v_reserved_bytes bigint;
 BEGIN
-    IF NOT mail_recovery_feature_enabled() THEN
-        RAISE EXCEPTION 'client recovery intake is disabled'
-            USING ERRCODE='BZ003',HINT='{"type":"forbidden"}';
-    END IF;
     IF p_user_id IS NULL OR p_session_id IS NULL OR p_incident_id IS NULL OR p_mailbox_id IS NULL OR
        p_device_id IS NULL OR p_idempotency_key IS NULL OR p_artifact_identity!~'^[0-9a-f]{64}$' OR
        p_eligibility NOT IN ('received','sent-terminal') OR

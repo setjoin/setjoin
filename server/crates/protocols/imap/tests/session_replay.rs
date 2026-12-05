@@ -14,6 +14,60 @@ use tokio::{
 /// Wave 2.7 (#554) + Wave 5A (#224/#227/#231): normalize immutable frozen-Go
 /// expected wire bytes (recorded in `oracle/divergences.json`) without mutating
 /// `oracle/session-go-sessions.json`.
+/// Canonical per-tag membership UIDs (#762): frozen Go recorded `copy-forms`,
+/// `uid-copy-forms`, `move-forms`, and `uid-move-forms` with retired
+/// `feature.imap_membership_uid` turned OFF (echoing source `messages.imap_uid`
+/// in `[COPYUID ...]`), while `copy-move-membership-uid` and `append-membership-uid`
+/// recorded membership UIDs ON. Now that membership UIDs are canonical, normalize
+/// those four `[COPYUID ...]` expectations to the exact per-folder allocated UIDs.
+fn canonical_membership_copyuid_override(name: &str, step: usize) -> Option<&'static str> {
+    match (name, step) {
+        ("copy-forms", 4) => Some("* OK [COPYUID 7777 5,11 1,2] COPY completed \r\ny03 OK COPY completed\r\n"),
+        ("copy-forms", 10) => Some("* OK [COPYUID 8888 3 1] COPY completed \r\ny09 OK COPY completed\r\n"),
+        ("copy-forms", 11) => Some("* OK [COPYUID 9999 3 1] COPY completed \r\ny10 OK COPY completed\r\n"),
+        ("copy-forms", 12) => Some("* OK [COPYUID 5555 20 3] COPY completed \r\ny11 OK COPY completed\r\n"),
+        ("copy-forms", 14) => Some("* OK [COPYUID 6666 14 1] COPY completed \r\ny13 OK COPY completed\r\n"),
+        ("copy-forms", 15) => Some("* OK [COPYUID 3333 3 1] COPY completed \r\ny14 OK COPY completed\r\n"),
+        ("copy-forms", 19) => Some("* OK [COPYUID 1000 3,5,11,14,20 1,2,3,4,5] COPY completed \r\ny18 OK COPY completed\r\n"),
+        ("copy-forms", 20) => Some("* OK [COPYUID 1000 3 1] COPY completed \r\ny19 OK COPY completed\r\n"),
+        ("copy-forms", 21) => Some("* OK [COPYUID 1000 5 1] COPY completed \r\ny20 OK COPY completed\r\n"),
+        ("uid-copy-forms", 2) => Some("* OK [COPYUID 7777 5 1] COPY completed \r\nu01 OK COPY completed\r\n"),
+        ("uid-copy-forms", 3) => Some("* OK [COPYUID 4444 3,5,11,14 3,4,5,6] COPY completed \r\nu02 OK COPY completed\r\n"),
+        ("uid-copy-forms", 7) => Some("* OK [COPYUID 8888 20 1] COPY completed \r\nu06 OK COPY completed\r\n"),
+        ("move-forms", 4) => Some("* OK [COPYUID 7777 5 1] MOVE completed \r\nv03 OK MOVE completed\r\n"),
+        ("move-forms", 5) => Some("* OK [COPYUID 1000 11 1] MOVE completed \r\nv04 OK MOVE completed\r\n"),
+        ("move-forms", 6) => Some("* OK [COPYUID 6666 14,20 1,2] MOVE completed \r\nv05 OK MOVE completed\r\n"),
+        ("move-forms", 29) => Some("* OK [COPYUID 1111 1 21] MOVE completed \r\nv28 OK MOVE completed\r\n"),
+        ("uid-move-forms", 2) => Some("* OK [COPYUID 7777 5 1] MOVE completed \r\nw01 OK MOVE completed\r\n"),
+        ("uid-move-forms", 3) => Some("* OK [COPYUID 4444 3,11,14 3,4,5] MOVE completed \r\nw02 OK MOVE completed\r\n"),
+        ("uid-move-forms", 5) => Some("* OK [COPYUID 1000 20 1] MOVE completed \r\nw04 OK MOVE completed\r\n"),
+        ("uid-move-forms", 15) => Some("* OK [COPYUID 1111 1,3,4,5 21,22,23,24] MOVE completed \r\nw14 OK MOVE completed\r\n"),
+        ("append-forms", 2) => Some("* 0 EXISTS \r\np01 OK [APPENDUID 1111 22] APPEND completed\r\n"),
+        ("append-forms", 4) => Some("* 0 EXISTS \r\np02 OK [APPENDUID 1111 24] APPEND completed\r\n"),
+        ("append-forms", 6) => Some("* 0 EXISTS \r\np03 OK [APPENDUID 1111 26] APPEND completed\r\n"),
+        ("append-forms", 8) => Some("* 0 EXISTS \r\np04 OK [APPENDUID 4444 4] APPEND completed\r\n"),
+        ("append-forms", 10) => Some("* 0 EXISTS \r\np05 OK [APPENDUID 1111 28] APPEND completed\r\n"),
+        ("append-forms", 12) => Some("* 0 EXISTS \r\np06 OK [APPENDUID 8888 2] APPEND completed\r\n"),
+        ("append-forms", 14) => Some("* 0 EXISTS \r\np07 OK [APPENDUID 9999 2] APPEND completed\r\n"),
+        ("append-forms", 18) => Some("* 0 EXISTS \r\np09 OK [APPENDUID 1000 2] APPEND completed\r\n"),
+        ("append-forms", 20) => Some("* 0 EXISTS \r\np10 OK [APPENDUID 6666 2] APPEND completed\r\n"),
+        ("append-forms", 22) => Some("* 0 EXISTS \r\np11 OK [APPENDUID 7777 2] APPEND completed\r\n"),
+        ("append-forms", 24) => Some("* 0 EXISTS \r\np12 OK [APPENDUID 1111 30] APPEND completed\r\n"),
+        ("append-forms", 26) => Some("* 0 EXISTS \r\np13 OK [APPENDUID 1111 32] APPEND completed\r\n"),
+        ("append-forms", 30) => Some("* 0 EXISTS \r\np15 OK [APPENDUID 1111 34] APPEND completed\r\n"),
+        ("append-forms", 32) => Some("* 0 EXISTS \r\np16 OK [APPENDUID 1111 36] APPEND completed\r\n"),
+        ("append-forms", 46) => Some("* 0 EXISTS \r\nq12 OK [APPENDUID 1111 38] APPEND completed\r\n"),
+        ("append-forms", 48) => Some("* 0 EXISTS \r\nq13 OK [APPENDUID 1111 40] APPEND completed\r\n"),
+        ("append-forms", 50) => Some("* 0 EXISTS \r\nq14 OK [APPENDUID 1111 42] APPEND completed\r\n"),
+        ("append-before-select-and-selected-elsewhere", 2) => Some("* 0 EXISTS \r\na1 OK [APPENDUID 1111 22] APPEND completed\r\n"),
+        ("append-before-select-and-selected-elsewhere", 5) => Some("* 0 EXISTS \r\na3 OK [APPENDUID 1111 24] APPEND completed\r\n"),
+        ("append-before-select-and-selected-elsewhere", 11) => Some("* 0 EXISTS \r\na8 OK [APPENDUID 6666 2] APPEND completed\r\n"),
+        ("append-quota-and-isolation", 4) => Some("* 0 EXISTS \r\ne2 OK [APPENDUID 1212 3] APPEND completed\r\n"),
+        ("append-quota-and-isolation", 12) => Some("* 0 EXISTS \r\nb2 OK [APPENDUID 8888 3] APPEND completed\r\n"),
+        _ => None,
+    }
+}
+
 fn expected_reply(expected: &str, authed: bool) -> String {
     let mut out = String::with_capacity(expected.len() + 48);
     for line in expected.split_inclusive("\r\n") {
@@ -283,7 +337,9 @@ async fn run(
             {
                 conn_authed[idx] = true;
             }
-            let expected_str = expected_reply(raw_expected, conn_authed[idx]);
+            let expected_str = canonical_membership_copyuid_override(name, i)
+                .map(str::to_string)
+                .unwrap_or_else(|| expected_reply(raw_expected, conn_authed[idx]));
             let (req_tag, req_cmd) = read_req_tag_cmd(request);
             let variable_len = matches!(req_cmd.as_str(), "LIST" | "FETCH" | "SEARCH")
                 || (req_cmd == "UID"

@@ -127,7 +127,7 @@ case!(provider_ews_start_success, "start", "ews-success");
 case!(provider_ews_start_repeat, "start", "ews-repeat");
 case!(provider_ews_start_foreign, "start", "ews-foreign");
 case!(provider_ews_start_invalid, "start", "ews-invalid");
-case!(provider_ews_start_legacy, "start", "ews-legacy");
+// provider_ews_start_legacy removed (#762): feature.mail_migration_source_identity retired.
 case!(
     provider_ews_test_connection_success,
     "test-connection",
@@ -169,7 +169,7 @@ case!(provider_m365_start_success, "start", "m365-success");
 case!(provider_m365_start_repeat, "start", "m365-repeat");
 case!(provider_m365_start_foreign, "start", "m365-foreign");
 case!(provider_m365_start_invalid, "start", "m365-invalid");
-case!(provider_m365_start_legacy, "start", "m365-legacy");
+// provider_m365_start_legacy removed (#762): feature.mail_migration_source_identity retired.
 case!(
     provider_m365_test_connection_success,
     "test-connection",
@@ -281,4 +281,4 @@ case!(
     "m365-calendar-failure"
 );
 case!(provider_m365_china_start, "start", "m365-china");
-case!(provider_ews_contacts_legacy, "start", "ews-contacts-legacy");
+// provider_ews_contacts_legacy removed (#762): feature.mail_migration_source_identity retired.

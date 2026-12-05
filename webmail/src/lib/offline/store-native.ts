@@ -196,9 +196,12 @@ export function makeNativeStore(db: OfflineDbBridge): OfflineStore {
   const A = MAIL_APP_KEY;
   return {
     commitMailPage: createNativeMailPageCommit(db),
-    async init() {
+    async init(assertActive) {
+      assertActive?.();
       if (!(await db.isOpen(A))) {
+        assertActive?.();
         const profile = await fetchCryptoProfile();
+        assertActive?.();
         await db.open(A, profile);
       }
       // E4-I: apply the versioned TS-owned migrations through an authorized
@@ -211,6 +214,7 @@ export function makeNativeStore(db: OfflineDbBridge): OfflineStore {
       // reads were rejected by every shell gate (med-offcore-sqlguard-001 r4).
       // Shells without any authorized seam fail closed BEFORE any statement
       // is issued.
+      assertActive?.();
       if (db.execSchemaInit || db.transactionBatch || db.migrateStore) {
         await applyMailMigrations(db);
       } else {
@@ -605,6 +609,12 @@ export function makeNativeStore(db: OfflineDbBridge): OfflineStore {
         [limit, offset],
       );
       return rows.map(rowToMessage);
+    },
+
+    async listExpiredMessageIds(cutoffMs, limit) {
+      const rows = await db.query<{ id: string }>(A,
+        "SELECT id FROM messages WHERE received_at < ? ORDER BY received_at, id LIMIT ?", [cutoffMs, limit]);
+      return rows.map(row => row.id);
     },
 
     async deleteOutOfWindow(cutoffMs: number) {

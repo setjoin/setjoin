@@ -154,12 +154,12 @@ impl Server {
             }),
             greylisting: on("feature.greylisting"),
             features: DeliveryFeatures {
-                rules: on("feature.rules_engine"),
-                vacation: on("feature.vacation"),
+                rules: true,
+                vacation: true,
                 journaling: on("feature.journaling"),
                 retention: on("feature.retention"),
-                full_text_search: on("feature.full_text_search"),
-                audit: on("feature.mailbox_audit_log"),
+                full_text_search: true,
+                audit: true,
                 external_first_time: on("feature.external_sender_first_time"),
             },
         }
@@ -207,6 +207,10 @@ impl Server {
              _=stop.changed()=>break,
              conn=listener.accept()=>{
                 let (socket,peer)=conn?;
+                if self.flags.as_ref().is_some_and(|f| !f.protocol_enabled("feature.smtp_inbound")) {
+                    drop(socket);
+                    continue;
+                }
                 let ip=peer.ip().to_canonical().to_string();
                 if !admission::allow(&self,&ip).await {
                     refuse(&mut sessions,&refusals,socket,self.tls_config().ok().flatten(),b"421 Too many connections from your IP\r\n").await;

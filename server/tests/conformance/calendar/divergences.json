@@ -34,5 +34,14 @@
     "issue": "#205",
     "reviewer": "wave4a bug-fix divergence 2026-11-28",
     "reviewed": true
+  },
+  {
+    "baseline": "goldens/pages-put-slug-invalid.json",
+    "sha256": "81c1435b7acb1b5177cbd0ce7229cdba7ee73cb843c9124f879710a23fc6a7b3",
+    "expectation": "reviewed/pages-put-slug-invalid.json",
+    "reason": "#762: map booking-page input CHECK violations to HTTP 400 after rollback, instead of returning HTTP 500 for an invalid slug",
+    "issue": "#762",
+    "reviewer": "booking_delta_review (fresh read-only), 2026-12-05",
+    "reviewed": true
   }
 ]

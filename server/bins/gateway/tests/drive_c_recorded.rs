@@ -307,10 +307,9 @@ async fn world(db: &Db, route: &str, case: &str) -> Result<World, BoxError> {
         matches!(route, "request_preview" | "request_create") || matches!(case, "groups");
     let acl = acl_route(route);
     c.batch_execute(&format!(
-        "UPDATE feature_toggles SET enabled={} WHERE key IN('feature.drive_node_acl_reads','feature.drive_node_acl_writes','feature.directory_group_authority'); \
+        "UPDATE feature_toggles SET enabled={} WHERE key = 'feature.directory_group_authority'; \
          UPDATE feature_toggles SET enabled={governed} WHERE key='feature.drive_access_governance'; \
-         UPDATE feature_toggles SET enabled={} WHERE key='feature.drive'; \
-         UPDATE feature_toggles SET enabled=true WHERE key='feature.drive_history'",
+         UPDATE feature_toggles SET enabled={} WHERE key='feature.drive'",
         acl || case == "groups",
         case != "feature_off",
     ))
@@ -1243,7 +1242,7 @@ async fn run(route: &str, case: &str, mutant: bool) -> Result<(), BoxError> {
         .ok_or("unknown route")?;
     let original = db.connect().await?;
     let toggles = original
-        .query("SELECT key,enabled FROM feature_toggles WHERE key IN('feature.drive','feature.drive_history','feature.drive_node_acl_reads','feature.drive_node_acl_writes','feature.directory_group_authority','feature.drive_access_governance')", &[])
+        .query("SELECT key,enabled FROM feature_toggles WHERE key IN('feature.drive','feature.directory_group_authority','feature.drive_access_governance')", &[])
         .await?;
     let w = world(&db, route, case).await?;
     let result = std::panic::AssertUnwindSafe(execute(&db, &w, spec, case, mutant))

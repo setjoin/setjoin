@@ -11,10 +11,8 @@ SELECT deliver('sender-control-ref','<sender-control@example.test>','Sender@Exam
   statement_timestamp(),'pass','pass','pass',0.0,NULL,p_is_external=>true) AS msg_id \gset
 SELECT received_at AS msg_at FROM messages WHERE id=:msg_id AND mailbox_id=:mb_a \gset
 
-SELECT is((SELECT enabled FROM feature_toggles WHERE key='feature.sender_control_center'),false,'sender control defaults OFF');
-SELECT throws_ok(format($q$SELECT sender_control_action(%s,%s,%s,%L,%L,'vip',1,%L)$q$,
-  :user_a,:mb_a,:msg_id,:'msg_at',gen_random_uuid(),repeat('a',64)),'BZ300',NULL,'mutations fail closed while OFF');
-UPDATE feature_toggles SET enabled=true WHERE key='feature.sender_control_center';
+SELECT is(feature_registry_classify('feature.sender_control_center'),'unknown','feature.sender_control_center retired in V311');
+SELECT is((SELECT count(*)::int FROM feature_toggles WHERE key='feature.sender_control_center'),0,'retired sender_control_center row deleted');
 
 SELECT is(sender_control_read(:user_a,:mb_a,:msg_id,:'msg_at')->>'sender','sender@example.test','sender is derived and canonicalized server-side');
 SELECT is(sender_control_read(:user_a,:mb_a,:msg_id,:'msg_at')->>'generation','1','projection carries generation');

@@ -27,14 +27,13 @@
 	import PrecedenceExplainer from './PrecedenceExplainer.svelte';
 	import PrincipalPicker from '$lib/components/admin/PrincipalPicker.svelte';
 	import OfflinePolicyPreview from './OfflinePolicyPreview.svelte';
-	import { e5ui } from '$lib/offline/e5ui.svelte';
+	import { AUTOMATIC_NETWORK_VALUES, ATTACHMENT_PREFETCH_VALUES } from '$lib/offline/e5Settings';
 	import { adminFetch } from '$lib/admin/transport';
 
-	let { policies, loading, error, master = true, onRetry, onSaved }: {
+	let { policies, loading, error, onRetry, onSaved }: {
 		policies: OfflinePolicy[];
 		loading: boolean;
 		error: string;
-		master?: boolean;
 		onRetry?: () => void;
 		onSaved?: () => void;
 	} = $props();
@@ -58,6 +57,9 @@
 	let formScopeType = $state('global');
 	let formScopeId = $state('');
 	let formEnabled = $state(true);
+	let backgroundAllowed = $state(true);
+	let networkLimit = $state<OfflinePolicyInput['automatic_network_max']>('unmetered');
+	let attachmentLimit = $state<OfflinePolicyInput['attachment_prefetch_max']>('never');
 	let formMaxDays = $state('30');
 	let formRequireApproval = $state(false);
 	let formWipe = $state('admin_default');
@@ -98,6 +100,9 @@
 		formScopeId = '';
 		formEnabled = true;
 		formMaxDays = '30';
+		backgroundAllowed = true;
+		networkLimit = 'unmetered';
+		attachmentLimit = 'never';
 		formRequireApproval = false;
 		formWipe = 'admin_default';
 		formPriority = '0';
@@ -113,6 +118,9 @@
 		formScopeId = p.scope_id != null ? String(p.scope_id) : '';
 		formEnabled = p.enabled;
 		formMaxDays = String(p.max_offline_days);
+		backgroundAllowed = p.background_sync_allowed;
+		networkLimit = p.automatic_network_max;
+		attachmentLimit = p.attachment_prefetch_max;
 		formRequireApproval = p.require_approval;
 		formWipe = p.wipe_on_logout;
 		formPriority = String(p.priority);
@@ -136,6 +144,9 @@
 				enabled: formEnabled,
 				max_offline_days: Math.max(0, parseInt(formMaxDays) || 0),
 				require_approval: formRequireApproval,
+				background_sync_allowed: backgroundAllowed,
+				automatic_network_max: networkLimit,
+				attachment_prefetch_max: attachmentLimit,
 				wipe_on_logout: formWipe as OfflinePolicyInput['wipe_on_logout'],
 				priority: parseInt(formPriority) || 0,
 			};
@@ -200,13 +211,10 @@
 		{ value: 'user',   label: t('admin.offline.scope.user') },
 	]);
 
-	// ── E5 gated server-resolved preview (R4) ────────────────────────────────
-	// Renders ONLY while the connectivity-aware-sync program is active; the
-	// shipped default (flag OFF / mode off) renders nothing new. The loader is
-	// the E1 auth-first preview endpoint; the client never recomputes policy.
 	async function loadSyncPolicyPreview(target: { targetUserId: string; deviceId: string }): Promise<unknown> {
 		const res = await adminFetch('/admin/offline/policy-preview', {
 			method: 'POST',
+			allowStatuses: [401, 403],
 			headers: { 'Content-Type': 'application/json' },
 			body: JSON.stringify({ targetUserId: target.targetUserId, deviceId: target.deviceId }),
 		});
@@ -222,12 +230,9 @@
 <div role="status" aria-live="polite" class="sr-only">{liveMsg}</div>
 
 <!-- Precedence explainer above the list -->
-<PrecedenceExplainer {policies} {master} />
+<PrecedenceExplainer />
 
-<!-- E5 gated server-resolved preview: nothing renders while the program is OFF -->
-{#if e5ui.active}
-	<OfflinePolicyPreview load={loadSyncPolicyPreview} />
-{/if}
+<OfflinePolicyPreview load={loadSyncPolicyPreview} />
 
 <!-- Error banner -->
 {#if error}
@@ -357,6 +362,20 @@
 					/>
 					<span class="sj-ope__preview">{windowPreview}</span>
 				</div>
+
+				<Switch label={t('admin.offline.field.background_allowed')} bind:checked={backgroundAllowed} disabled={saving} />
+				<Select
+					label={t('admin.offline.field.network_limit')}
+					options={AUTOMATIC_NETWORK_VALUES.map(value => ({ value, label: t(`offline.e5.settings.net.${value}`) }))}
+					bind:value={networkLimit}
+					disabled={saving}
+				/>
+				<Select
+					label={t('admin.offline.field.attachment_limit')}
+					options={ATTACHMENT_PREFETCH_VALUES.map(value => ({ value, label: t(`offline.e5.settings.att.${value}`) }))}
+					bind:value={attachmentLimit}
+					disabled={saving}
+				/>
 
 				<!-- 4. Approval row -->
 				<div class="sj-ope__field">

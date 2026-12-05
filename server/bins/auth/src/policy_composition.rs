@@ -7,11 +7,34 @@
 //! `TxFactory`, and `PolicyGate<K>` alongside the expand-phase `ScopedExecutor`.
 
 use setjoin_authz::{
-    groups::GroupResolver, policy_gate::PolicyGate, principals::TxFactory, token::KeySource,
+    groups::GroupResolver,
+    policy_gate::{DenylistView, PolicyGate},
+    principals::TxFactory,
+    token::KeySource,
 };
 use setjoin_pg::{AppPool, ListenHub, ScopedExecutor, WorkerPool};
-use std::sync::Arc;
+use setjoin_threat::AuthDenylist;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 use tokio::{sync::watch, task::JoinHandle};
+
+struct PolicyDenylist {
+    rows: Arc<AuthDenylist>,
+    loaded: Arc<AtomicBool>,
+}
+
+impl DenylistView for PolicyDenylist {
+    fn loaded(&self) -> bool {
+        self.loaded.load(Ordering::Acquire)
+    }
+
+    fn is_revoked(&self, user_id: i64, jti: &str, family: &str, issued_at: i64) -> bool {
+        let iat = i128::from(issued_at) * 1_000_000_000;
+        self.rows.contains(user_id, iat, jti, family)
+    }
+}
 
 /// Configuration inputs for [`PolicyRuntime::build`] in `setjoin-auth`.
 #[derive(Clone, Debug)]
@@ -24,6 +47,7 @@ pub struct PolicyRuntimeConfig {
     pub encryption_key: Option<String>,
     pub audit_hmac_key: Option<String>,
     pub issuer: String,
+    denylist_refresh: std::time::Duration,
 }
 
 impl PolicyRuntimeConfig {
@@ -41,6 +65,7 @@ impl PolicyRuntimeConfig {
             encryption_key: None,
             audit_hmac_key: None,
             issuer: issuer.into(),
+            denylist_refresh: std::time::Duration::from_secs(30),
         }
     }
 
@@ -65,6 +90,12 @@ impl PolicyRuntimeConfig {
         self.worker_pool_size = worker_size.max(1);
         self
     }
+
+    #[doc(hidden)]
+    pub fn with_denylist_refresh(mut self, interval: std::time::Duration) -> Self {
+        self.denylist_refresh = interval.max(std::time::Duration::from_millis(5));
+        self
+    }
 }
 
 /// Composed Wave 1.8 policy, pre-auth, and capability-transaction runtime for
@@ -78,6 +109,7 @@ pub struct PolicyRuntime<K: KeySource + 'static> {
     legacy_executor: ScopedExecutor,
     listen_hub: Option<ListenHub>,
     group_listener: Option<JoinHandle<()>>,
+    denylist_task: Option<JoinHandle<()>>,
 }
 
 impl<K: KeySource + 'static> PolicyRuntime<K> {
@@ -123,7 +155,7 @@ impl<K: KeySource + 'static> PolicyRuntime<K> {
             Some(
                 groups
                     .clone()
-                    .subscribe_listen_hub(hub, stop)
+                    .subscribe_listen_hub(hub, stop.clone())
                     .await
                     .map_err(|e| format!("subscribe auth GroupResolver to ListenHub: {e}"))?,
             )
@@ -131,10 +163,43 @@ impl<K: KeySource + 'static> PolicyRuntime<K> {
             None
         };
 
+        let denylist_db = worker_pool
+            .worker_database()
+            .map_err(|e| format!("open auth SessionDenylist db: {e}"))?;
+        let denylist_rows = Arc::new(AuthDenylist::default());
+        let denylist_loaded = Arc::new(AtomicBool::new(
+            denylist_rows.refresh(&denylist_db).await.is_ok(),
+        ));
+        let denylist = Arc::new(PolicyDenylist {
+            rows: denylist_rows.clone(),
+            loaded: denylist_loaded.clone(),
+        });
+        let mut denylist_stop = stop.clone();
+        let period = config.denylist_refresh;
+        let denylist_task = tokio::spawn(async move {
+            let mut ticks = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+            ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            while !*denylist_stop.borrow() {
+                tokio::select! {
+                    change = denylist_stop.changed() => {
+                        if change.is_err() {
+                            break;
+                        }
+                    }
+                    _ = ticks.tick() => {
+                        if denylist_rows.refresh(&denylist_db).await.is_ok() {
+                            denylist_loaded.store(true, Ordering::Release);
+                        }
+                    }
+                }
+            }
+        });
+
         let tx_factory = TxFactory::with_admin_pool(app_pool.clone(), admin_pool, groups.clone());
         let policy_gate = Arc::new(
             PolicyGate::new(legacy_executor.clone(), keys, config.issuer)
-                .with_tx_factory(tx_factory.clone()),
+                .with_tx_factory(tx_factory.clone())
+                .with_denylist(denylist),
         );
 
         Ok(Self {
@@ -146,6 +211,7 @@ impl<K: KeySource + 'static> PolicyRuntime<K> {
             legacy_executor,
             listen_hub,
             group_listener,
+            denylist_task: Some(denylist_task),
         })
     }
 
@@ -177,9 +243,13 @@ impl<K: KeySource + 'static> PolicyRuntime<K> {
         self.listen_hub.as_ref()
     }
 
-    /// Tear down the background `GroupResolver` listener task cleanly.
+    /// Tear down background listener and denylist refresh tasks cleanly.
     pub async fn shutdown(mut self) {
         if let Some(handle) = self.group_listener.take() {
+            handle.abort();
+            let _ = handle.await;
+        }
+        if let Some(handle) = self.denylist_task.take() {
             handle.abort();
             let _ = handle.await;
         }

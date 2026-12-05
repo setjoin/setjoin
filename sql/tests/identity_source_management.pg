@@ -255,14 +255,14 @@ SELECT is(
     (SELECT state FROM identity_sources WHERE source_key='scim:ism'),
     'retired','illegal terminal transition mutates nothing');
 SELECT is(
-    (SELECT enabled FROM feature_toggles WHERE key='feature.identity_model_v2'),
-    false,'source management leaves master flag off');
+    feature_registry_classify('feature.identity_model_v2'),
+    'unknown','identity_model_v2 retired in V311');
 SELECT is(
-    (SELECT enabled FROM feature_toggles WHERE key='feature.identity_normalized_reads'),
-    false,'source management leaves normalized reads off');
+    feature_registry_classify('feature.identity_normalized_reads'),
+    'unknown','identity_normalized_reads retired in V311');
 SELECT is(
-    (SELECT enabled FROM feature_toggles WHERE key='feature.identity_transitions'),
-    false,'source management leaves transition admission off');
+    feature_registry_classify('feature.identity_transitions'),
+    'unknown','identity_transitions retired in V311');
 
 SELECT * FROM finish();
 ROLLBACK;

@@ -45,8 +45,7 @@ const CONTINUITY_EFFECTS: &[(&str, &str)] = &[
     ),
 ];
 
-const RECEIPTS_ON: &[(&str, bool)] = &[("feature.client_recovery_receipts", true)];
-const RECEIPTS_OFF: &[(&str, bool)] = &[("feature.client_recovery_receipts", false)];
+const RECEIPTS_ON: &[(&str, bool)] = &[];
 
 const CONTINUITY_SETUP_OWN: &[&str] = &[
     r#"{"using":["urn:ietf:params:jmap:core","urn:ietf:params:jmap:mail"],"methodCalls":[["Continuity/get",{"accountId":"{a.mailbox}"},"g1"]]}"#,
@@ -520,19 +519,7 @@ const CONTINUITY_GET_SUSPENDED: Case = Case {
     )
 };
 
-const CONTINUITY_GET_DISABLED: Case = Case {
-    mutator: true,
-    toggles: RECEIPTS_OFF,
-    effects: CONTINUITY_EFFECTS,
-    restore_continuity: true,
-    ..Case::new(
-        "continuity",
-        "continuity-get-disabled",
-        "disabled",
-        "Continuity/get",
-        r#"{"using":["urn:ietf:params:jmap:core","urn:ietf:params:jmap:mail"],"methodCalls":[["Continuity/get",{"accountId":"{a.mailbox}"},"c1"]]}"#,
-    )
-};
+// CONTINUITY_GET_DISABLED removed (#762): feature.client_recovery_receipts is retired and always enabled.
 
 const CONTINUITY_PRESENT_SUCCESS: Case = Case {
     mutator: true,
@@ -728,19 +715,7 @@ const CONTINUITY_PRESENT_SUSPENDED: Case = Case {
     )
 };
 
-const CONTINUITY_PRESENT_DISABLED: Case = Case {
-    mutator: true,
-    toggles: RECEIPTS_OFF,
-    effects: CONTINUITY_EFFECTS,
-    restore_continuity: true,
-    ..Case::new(
-        "continuity",
-        "continuity-present-disabled",
-        "disabled",
-        "Continuity/present",
-        r#"{"using":["urn:ietf:params:jmap:core","urn:ietf:params:jmap:mail"],"methodCalls":[["Continuity/present",{"accountId":"{a.mailbox}","token":"x"},"c1"]]}"#,
-    )
-};
+// CONTINUITY_PRESENT_DISABLED removed (#762): feature.client_recovery_receipts is retired and always enabled.
 
 macro_rules! oracle_case {
     ($name:ident, $case:expr) => {
@@ -819,7 +794,7 @@ oracle_case!(
     CONTINUITY_GET_DELEGATE_REVOKED
 );
 oracle_case!(continuity_get_suspended, CONTINUITY_GET_SUSPENDED);
-oracle_case!(continuity_get_disabled, CONTINUITY_GET_DISABLED);
+// continuity_get_disabled removed (#762): feature.client_recovery_receipts retired.
 
 oracle_case!(continuity_present_success, CONTINUITY_PRESENT_SUCCESS);
 oracle_case!(continuity_present_repeat, CONTINUITY_PRESENT_REPEAT);
@@ -854,7 +829,7 @@ oracle_case!(
     CONTINUITY_PRESENT_DELEGATE_REVOKED
 );
 oracle_case!(continuity_present_suspended, CONTINUITY_PRESENT_SUSPENDED);
-oracle_case!(continuity_present_disabled, CONTINUITY_PRESENT_DISABLED);
+// continuity_present_disabled removed (#762): feature.client_recovery_receipts retired.
 
 status_mutant!(mutant_reminder_get_status, REMINDER_GET_SUCCESS);
 status_mutant!(mutant_reminder_dismiss_status, REMINDER_DISMISS_SUCCESS);
@@ -950,7 +925,7 @@ async fn continuity_without_signer_returns_forbidden_natively() -> Result<(), Bo
             exec: common::patient_exec(db.app.as_deref().unwrap_or(&db.dsn), 4)?,
             keys: common::recovery_keys(),
             issuer: "mailserver".into(),
-            denylist: None,
+            denylist: Some(common::loaded_denylist(&db).await?),
         });
         let gateway = Gateway::new(
             Config {

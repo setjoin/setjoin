@@ -39,6 +39,15 @@ pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
 /// The identity source rows and `feature.identity_*` toggles as a case found them. The AD and
 /// LDAP oracles force a paused baseline for their own cases; they must hand the global rows
 /// back (the seeded `legacy:ad` is active), or every later suite sees a polluted inventory (#421).
+pub async fn loaded_denylist(
+    db: &setjoin_conformance::harness::Db,
+) -> Result<Arc<setjoin_gateway::workers::SessionDenylist>, BoxError> {
+    let worker_db = setjoin_pg::workers::WorkerDatabase::new(&db.dsn)?;
+    let denylist = Arc::new(setjoin_gateway::workers::SessionDenylist::new(worker_db));
+    denylist.refresh_once().await?;
+    Ok(denylist)
+}
+
 pub async fn identity_baseline_save(
     c: &tokio_postgres::Client,
 ) -> Result<(String, String), BoxError> {

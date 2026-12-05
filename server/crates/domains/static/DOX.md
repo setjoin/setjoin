@@ -67,10 +67,9 @@ empty; Rust reports `email` and no hint (recorded by #414).
   protocols and are omitted; the SMTP queue gauge is a constant 0 in Go too.
   `/metrics` therefore reports the front door's traffic, not Go's. Accepted
   divergence: values are per process.
-- OpenAPI documents: `assets/openapi.{public.yaml,public.json,full.json}` are
-  Go's startup-derived outputs, recorded from the frozen binary (Go's YAML
-  emitter cannot be reproduced byte for byte elsewhere); the golden bodies
-  prove them by SHA-256. Regenerate if `assets/openapi.full.yaml` changes.
+- The public and full OpenAPI assets each ship JSON and YAML. Update both
+  representations when a contract changes. Gateway static-response replay pins
+  each document's length and SHA-256 alongside the original response headers.
 - Assist JSON decoding reuses the Chat decoder (Go field folding, null and
   duplicate-key rules, one invalid byte per U+FFFD). Provider calls use
   `reqwest` (rustls, system roots, 30 s, 1 MiB response cap) like Go's client.

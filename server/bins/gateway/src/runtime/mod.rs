@@ -363,8 +363,16 @@ pub async fn run_with_options(
     } else {
         None
     };
-    let session_worker = if subsystems.workers {
-        workers::session_worker()?
+    let session_worker = if subsystems.workers || subsystems.http || subsystems.protocols {
+        let sw = workers::session_worker()?;
+        if let Some((ref denylist, _)) = sw {
+            if let Err(err) = denylist.refresh_once().await {
+                eprintln!(
+                    "setjoin-gateway: initial session denylist load failed (failing closed): {err}"
+                );
+            }
+        }
+        sw
     } else {
         None
     };
@@ -531,9 +539,14 @@ pub async fn run_with_options(
             );
         }
     }
+    let switch_observer = subsystems
+        .workers
+        .then(crate::switch_observer::Observer::from_env)
+        .flatten();
     let need_supervisor = subsystems.workers
         && (options.require_worker_bypassrls
             || options.use_schedule_leases
+            || switch_observer.is_some()
             || work_queue.is_some()
             || promote_store.is_some()
             || push_drain.is_some()
@@ -719,6 +732,9 @@ pub async fn run_with_options(
         None
     };
     if let Some(sup) = supervisor.as_mut() {
+        if let Some(observer) = switch_observer {
+            sup.spawn("switch-readiness", move |ctx| observer.run(ctx));
+        }
         let mut wq_consumer_spawned = false;
         let configured_workers = std::env::var("RUST_WORKERS_ON").unwrap_or_default();
         let mut scheduled_tasks = build_supervised_schedule_tasks(

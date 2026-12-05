@@ -71,14 +71,7 @@
               "wipe_on_logout": "admin_default"
             }
           ],
-          "toggle": [
-            {
-              "description": "Native encrypted offline mail cache (SQLCipher) + windowed sync. DEFAULT OFF — enable/Work-Offline UI also gates on caps.offline.allowed (owned by #2a) AND a native shell (isOfflineAvailable), inert until then. Browser is online-only.",
-              "enabled": false,
-              "key": "feature.offline_mail",
-              "updated_at": "<timestamp>"
-            }
-          ]
+          "toggle": []
         },
         "before": {
           "devices": [
@@ -128,14 +121,7 @@
               "wipe_on_logout": "admin_default"
             }
           ],
-          "toggle": [
-            {
-              "description": "Native encrypted offline mail cache (SQLCipher) + windowed sync. DEFAULT OFF — enable/Work-Offline UI also gates on caps.offline.allowed (owned by #2a) AND a native shell (isOfflineAvailable), inert until then. Browser is online-only.",
-              "enabled": false,
-              "key": "feature.offline_mail",
-              "updated_at": "<timestamp>"
-            }
-          ]
+          "toggle": []
         },
         "table": "offline_policies+feature_toggles+user_devices"
       }

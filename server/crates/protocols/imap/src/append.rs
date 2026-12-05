@@ -11,14 +11,12 @@ const APPEND_DEADLINE: Duration = Duration::from_secs(60);
 const MAX_LITERAL: i64 = 50_000_000;
 
 const DEST_BY_MAILBOX_SQL: &str = "SELECT t.id, t.mailbox_id, t.name, t.imap_uid_validity, \
-     COALESCE((SELECT enabled FROM feature_toggles WHERE key='feature.imap_membership_uid'),FALSE) \
-     AND COALESCE((imap_membership_uid_readiness(t.id)->>'ready')::boolean,FALSE) \
+     COALESCE((imap_membership_uid_readiness(t.id)->>'ready')::boolean,FALSE) \
      FROM tags t \
      WHERE t.mailbox_id = $1 AND (t.name = $2 OR t.imap_name = $2)";
 
 const DEST_BY_USER_SQL: &str = "SELECT t.id, t.mailbox_id, t.name, t.imap_uid_validity, \
-     COALESCE((SELECT enabled FROM feature_toggles WHERE key='feature.imap_membership_uid'),FALSE) \
-     AND COALESCE((imap_membership_uid_readiness(t.id)->>'ready')::boolean,FALSE) \
+     COALESCE((imap_membership_uid_readiness(t.id)->>'ready')::boolean,FALSE) \
      FROM tags t JOIN mailboxes mb ON mb.id = t.mailbox_id \
      WHERE mb.user_id = $1 AND (t.name = $2 OR t.imap_name = $2) \
      ORDER BY mb.is_primary DESC LIMIT 1";

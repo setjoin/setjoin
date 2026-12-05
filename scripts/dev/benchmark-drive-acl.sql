@@ -43,9 +43,6 @@ SELECT :owner_user_id::bigint AS owner_user_id,
 ANALYZE drive_nodes;
 ANALYZE drive_node_closure;
 
-UPDATE feature_toggles SET enabled=true
- WHERE key IN ('feature.drive_node_acl_reads','feature.drive_node_acl_writes');
-
 -- Twenty same-fixture samples per read path. The legacy/root-role sample is the
 -- pre-cutover comparison; canonical ACL is the post-cutover sample.
 DO $bench$

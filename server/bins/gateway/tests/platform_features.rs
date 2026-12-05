@@ -110,3 +110,29 @@ case!(sodset_folded, "sod-set", "folded");
 case!(sodset_denied, "sod-set", "denied");
 case!(sodset_scoped, "sod-set", "scoped");
 case!(sodset_status_mutant, "sod-set", "success-status-mutant");
+
+#[test]
+fn typed_feature_registry_covers_all_metadata_and_variants() {
+    use setjoin_schema::feature_registry::{
+        lookup, metadata, registry_digest_payload, Sidecar, SwitchCategory,
+        COMPILED_REGISTRY_DIGEST, DEFINITIONS, SWITCHES,
+    };
+    assert_eq!(SWITCHES.len(), 99);
+    assert_eq!(DEFINITIONS.len(), 99);
+    assert_eq!(SwitchCategory::Protocol.as_str(), "protocol");
+    assert_eq!(SwitchCategory::Workload.as_str(), "workload");
+    assert_eq!(SwitchCategory::SecurityPolicy.as_str(), "security_policy");
+    assert_eq!(Sidecar::LiveKit.as_str(), "LiveKit");
+    assert_eq!(Sidecar::Egress.as_str(), "Egress");
+    assert_eq!(Sidecar::Valkey.as_str(), "Valkey");
+    assert_eq!(Sidecar::FunAsr.as_str(), "FunASR");
+    assert_eq!(Sidecar::Collabora.as_str(), "Collabora");
+    assert_eq!(lookup("feature.agent_access"), Some(true));
+    assert_eq!(lookup("feature.nonexistent_retired_key"), None);
+    let rec = metadata("feature.meet_recording").expect("meet_recording metadata");
+    assert_eq!(rec.category.as_str(), "workload");
+    assert!(rec.sidecars.iter().any(|s| s.as_str() == "Egress"));
+    assert!(metadata("feature.nonexistent_retired_key").is_none());
+    assert!(!registry_digest_payload().is_empty());
+    assert_eq!(COMPILED_REGISTRY_DIGEST.len(), 64);
+}

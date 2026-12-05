@@ -65,10 +65,11 @@ where
     let worker = common::patient_exec(&db.dsn, 2)?;
     let keys = Arc::new(common::recovery_keys());
 
+    let denylist = common::loaded_denylist(&db).await?;
     let jmap_route = JmapRoute(Arc::new(JmapCommands {
         services: None,
         worker: None,
-        denylist: None,
+        denylist: Some(denylist),
         exec: exec.clone(),
         keys: keys.clone(),
         issuer: "mailserver".into(),

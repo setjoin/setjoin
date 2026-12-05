@@ -3,7 +3,7 @@ RETURNS jsonb
 LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
 DECLARE v_list jsonb;
 BEGIN
-    IF p_user_id IS NULL OR NOT mail_recovery_feature_enabled() OR
+    IF p_user_id IS NULL OR
        NOT EXISTS(SELECT 1 FROM users WHERE id=p_user_id AND enabled) THEN
         RETURN jsonb_build_object('list','[]'::jsonb);
     END IF;

@@ -1,6 +1,7 @@
 -- Apply one staged connector object. The immutable source subject is the only
 -- automatic identity key; address fields may create review evidence but can
 -- never take over an existing person.
+-- audit: EXEMPT IdP-sync/JIT connector entry apply keyed to external provider events
 CREATE OR REPLACE FUNCTION identity_source_entry_apply(
     p_source_id BIGINT,
     p_expected_generation BIGINT,
@@ -30,19 +31,6 @@ DECLARE
     v_replace_all BOOLEAN;
 BEGIN
     PERFORM admin_authority_fence();
-    -- The master feature row is an authorization input, not merely a process
-    -- startup hint. Hold it through the whole reducer so rollback/disable is
-    -- linearizable with lifecycle mutation even if LISTEN was disconnected.
-    PERFORM 1
-      FROM feature_toggles
-     WHERE key='feature.identity_model_v2'
-       AND enabled
-     FOR SHARE;
-    IF NOT FOUND THEN
-        RAISE EXCEPTION 'identity model writes are disabled'
-            USING ERRCODE='BZ224',
-                  HINT='{"type":"identity_source_inactive"}';
-    END IF;
 
     SELECT * INTO v_source
     FROM identity_sources

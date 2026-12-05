@@ -27,15 +27,11 @@ SET LOCAL ROLE setjoin_app;
 SELECT is((SELECT count(*) FROM webhook_publications)::integer,0,
           'app role sees zero worker-only webhook publication facts');
 RESET ROLE;
-SELECT is(COALESCE((SELECT enabled FROM feature_toggles
-                    WHERE key='feature.webhook_publication_outbox'),false),false,
-          'publication enrollment defaults OFF even when no row was seeded before V212');
-SELECT is(webhook_user_deleted_publish(:other_user,:subject_user),false,
-          'flag OFF preserves the legacy path and writes no fact');
-SELECT is((SELECT count(*) FROM webhook_publications)::integer,0,'flag OFF leaves no fact');
-
-INSERT INTO feature_toggles(key,enabled) VALUES('feature.webhook_publication_outbox',true)
-ON CONFLICT(key) DO UPDATE SET enabled=excluded.enabled;
+SELECT is(feature_registry_classify('feature.webhook_publication_outbox'),'unknown',
+          'feature.webhook_publication_outbox retired in V311');
+SELECT is((SELECT count(*)::int FROM feature_toggles WHERE key='feature.webhook_publication_outbox'),0,
+          'retired outbox row deleted');
+SELECT is((SELECT count(*) FROM webhook_publications)::integer,0,'no prior publications');
 SAVEPOINT rollback_publication;
 SELECT ok(webhook_user_deleted_publish(:other_user,:subject_user),'enabled reducer enrolls fact');
 ROLLBACK TO rollback_publication;
@@ -84,13 +80,12 @@ SELECT is(webhook_publication_fanout((:'claims_two'::jsonb->0->>'id')::bigint,:'
           'queued fact cannot use a subscription revoked before drain');
 
 -- A crashed lease is reclaimed with the same identity even after live disable.
-UPDATE feature_toggles SET enabled=false WHERE key='feature.webhook_publication_outbox';
 UPDATE webhook_publications SET lease_expires_at=statement_timestamp()-interval '1 second'
  WHERE id=(:'claims_two'::jsonb->0->>'id')::bigint;
 SELECT gen_random_uuid() AS worker_three \gset
 SELECT webhook_publication_claim(:'worker_three',100) AS claims_three \gset
 SELECT is((:'claims_three'::jsonb->0->>'event_id'),(:'claims_two'::jsonb->0->>'event_id'),
-          'expired crash lease reclaims same event while enrollment flag is OFF');
+          'expired crash lease reclaims same event');
 SELECT is((:'claims_three'::jsonb->0->>'attempt_count')::integer,2,
           'crash reclaim advances bounded attempt metadata');
 SELECT ok(webhook_publication_complete((:'claims_three'::jsonb->0->>'id')::bigint,:'worker_three',true,NULL),

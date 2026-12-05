@@ -73,7 +73,12 @@ vi.mock('$lib/jmap/websocket', () => ({
 let capturedGuestHandler: ((event: Record<string, unknown>) => void) | null = null;
 let capturedGuestOpen: (() => void) | null = null;
 let guestEventSourceSubscribeCalls = 0;
+let capturedSyncOpen: (() => void) | null = null;
 vi.mock('$lib/chat/guestEventSource', () => ({
+	subscribeGuestSyncWakeup: (_handler: unknown, onOpen: () => void) => {
+		capturedSyncOpen = onOpen;
+		return () => { capturedSyncOpen = null; };
+	},
 	subscribeGuestChatEvents: (handler: (event: Record<string, unknown>) => void, onOpen?: () => void) => {
 		guestEventSourceSubscribeCalls += 1;
 		capturedGuestHandler = handler;
@@ -114,7 +119,7 @@ beforeEach(() => {
 	sinceMessages.mockReset();
 	listScheduled.mockResolvedValue([]);
 	getFederationRoomRoster.mockResolvedValue({ roomId: 'room@hub.test', hubDomain: 'hub.test', isHub: true, removedAt: null, members: [] });
-	jmapSession.set(null); // FALLBACK_CAPS — every app, incl. 'meet', enabled by default
+	jmapSession.set(null); // fail-closed until explicitly enabled in test
 });
 
 afterEach(() => {
@@ -208,14 +213,42 @@ describe('ChatApp', () => {
 			mentionsMe: false, replyCount: 0, lastReplyAt: null, attachments: [], status: 'sent',
 		}];
 		listConversations.mockClear();
-
+		await waitFor(() => expect(capturedSyncOpen).not.toBeNull());
+		capturedSyncOpen!();
 		capturedGuestOpen!();
 		await waitFor(() => expect(chatStore.messagesByChannel[7]?.map((row) => row.messageId)).toEqual([1, 2]));
+		capturedSyncOpen!();
 		capturedGuestOpen!();
 		await waitFor(() => expect(listConversations).toHaveBeenCalledTimes(2));
 
-		expect(sinceMessages).toHaveBeenNthCalledWith(1, 7, 1);
-		expect(sinceMessages).toHaveBeenNthCalledWith(2, 7, 2);
+		expect(sinceMessages).toHaveBeenCalledTimes(2);
+		const budget = expect.objectContaining({ maxRecords: 64, maxBytes: 2 * 1024 * 1024 });
+		expect(sinceMessages).toHaveBeenNthCalledWith(1, 7, 1, expect.any(AbortSignal), budget);
+		expect(sinceMessages).toHaveBeenNthCalledWith(2, 7, 2, expect.any(AbortSignal), budget);
+	});
+
+	it.each(['guest', 'member'] as const)('routes %s live reactions through the bounded channel replay and cancels on unmount', async (accountType) => {
+		user.set({ email: 'me@example.com', isAdmin: false, hasMailbox: accountType === 'member', accountType });
+		listConversations.mockResolvedValue({ conversations: [], attachmentsEnabled: true });
+		const response = Promise.withResolvers<{ messages: []; cursor: number }>();
+		sinceMessages.mockReturnValue(response.promise);
+		chatStore.activeChannelId = 7;
+		chatStore.applyIncrementalReplay(7, { messages: [], cursor: 15 });
+		const view = render(ChatApp);
+		await waitFor(() => expect(accountType === 'guest' ? capturedGuestHandler : capturedHandler).not.toBeNull());
+		const evt = { event: 'reaction_added', channelId: 7, messageId: 3, seq: 3 };
+		const emit = () => accountType === 'guest' ? capturedGuestHandler!(evt) : capturedHandler!({ event: evt });
+		emit();
+		await waitFor(() => expect(sinceMessages).toHaveBeenCalledWith(7, 2, expect.any(AbortSignal),
+			expect.objectContaining({ maxRecords: 64, maxBytes: 2 * 1024 * 1024 })));
+		for (let i = 0; i < 12; i++) emit();
+		expect(sinceMessages).toHaveBeenCalledOnce();
+		const signal = sinceMessages.mock.calls[0][2] as AbortSignal;
+		view.unmount();
+		expect(signal.aborted).toBe(true);
+		response.resolve({ messages: [], cursor: 16 });
+		await Promise.resolve();
+		expect(chatStore.getReplayCursor(7)).toBe(15);
 	});
 
 	it('keeps member Chat push on the existing WebSocket subscribeEvent hub', async () => {
@@ -519,7 +552,8 @@ describe('ChatApp', () => {
 	// accepts chatChannelId and MessageRow already renders the receiver-side
 	// call card, but nothing ever posted one. This is the sender.
 	describe('Start call (UX #3 — the chat→meet huddle bridge sender)', () => {
-		it('shows the Start call button in the conversation header once a channel is open (meet enabled by default)', async () => {
+		it('shows the Start call button in the conversation header once a channel is open when meet is enabled', async () => {
+			jmapSession.set({ effectiveCapabilities: { apps: { chat: true, meet: true }, features: {} } } as never);
 			listConversations.mockResolvedValue({ conversations: [conv({ channelId: 1, name: 'eng' })], attachmentsEnabled: true });
 			render(ChatApp);
 			await waitFor(() => expect(screen.getByText('eng')).toBeTruthy());
@@ -541,6 +575,7 @@ describe('ChatApp', () => {
 		});
 
 		it('clicking Start call creates a meeting bound to the open channel and navigates into it', async () => {
+			jmapSession.set({ effectiveCapabilities: { apps: { chat: true, meet: true }, features: {} } } as never);
 			listConversations.mockResolvedValue({ conversations: [conv({ channelId: 1, name: 'eng' })], attachmentsEnabled: true });
 			createMeeting.mockResolvedValue({ meetingId: 5, slug: 'huddle-abc', roomName: 'room-5', chatChannelId: 1 });
 			render(ChatApp);

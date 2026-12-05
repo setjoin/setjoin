@@ -144,7 +144,7 @@
     "notify": [],
     "request": {
       "body": "{\"value\":5}",
-      "external_path": "/api/admin/system/config/apps_caps_strict",
+      "external_path": "/api/admin/system/config/worm_legal_hold_enabled",
       "method": "PUT",
       "path": "/admin/system/config/{key}"
     },

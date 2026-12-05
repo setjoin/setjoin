@@ -87,7 +87,7 @@ fn is_write(action: &str) -> bool {
     )
 }
 
-const KEY: &str = "feature.stale_nudges";
+const KEY: &str = "feature.token_binding";
 const LEGACY: &str = "plat1b.legacy";
 const FRESH: &str = "plat1b.fresh_key";
 
@@ -353,7 +353,7 @@ pub async fn seed(
             undo.push(format!("DELETE FROM feature_toggle_registry_state; INSERT INTO feature_toggle_registry_state SELECT * FROM plat1b_save_{tag}_feature_toggle_registry_state; DROP TABLE plat1b_save_{tag}_feature_toggle_registry_state"));
             owner
                 .batch_execute(&format!(
-                    "DELETE FROM feature_toggles WHERE key LIKE 'plat1b.%' OR key = 'feature.agent_access'; \
+                    "DELETE FROM feature_toggles WHERE key LIKE 'plat1b.%'; \
                      INSERT INTO feature_toggles(key,enabled,description) VALUES('{LEGACY}',true,'legacy <row>')"
                 ))
                 .await?;
@@ -574,7 +574,7 @@ pub async fn effects(
         "features-list" | "features-set" | "features-delete" | "features-mode" => vec![
             (
                 "feature_toggles",
-                json!(rows(owner, "SELECT jsonb_build_object('key',key,'enabled',enabled,'description',description)::text FROM feature_toggles WHERE key LIKE 'plat1b.%' OR key IN ('feature.stale_nudges','feature.imap','dengbao.sod_mode') ORDER BY key").await?),
+                json!(rows(owner, "SELECT jsonb_build_object('key',key,'enabled',enabled,'description',description)::text FROM feature_toggles WHERE key LIKE 'plat1b.%' OR key IN ('feature.token_binding','feature.imap','dengbao.sod_mode') ORDER BY key").await?),
             ),
             (
                 "feature_toggle_registry_state",

@@ -29,45 +29,21 @@ export const APP_IDS = [
   "meet",
 ] as const;
 
-/**
- * Fail-closed derivation of the enabled-app set from the server payload: an
- * app is enabled ONLY when the server explicitly asserts `true` for it.
- *
- * The wire payload keeps `Partial<Record<AppId, boolean>>` for the B8
- * compatibility window (see EffectiveCapabilitiesPayload), and the session
- * store still consumes that default-allow shape until B8 lands; this helper
- * is the strict counterpart deployers can adopt the moment the window
- * closes. kept next to the payload type so the two postures cannot drift
- * apart unnoticed.
- */
+/** Only apps explicitly enabled by the session are visible. */
 export function explicitlyEnabledApps(payload: EffectiveCapabilitiesPayload): AppId[] {
   return APP_IDS.filter((app) => payload.apps[app] === true);
 }
 
-// Server payload shape (backend-wave2 B8.3 — object-of-booleans). Partial
-// (not Record<AppId, boolean>): effectiveCaps' own filter already treats an
-// absent key as enabled (default-allow — the documented B8 compatibility
-// window), and a new AppId (meet, Task 15) would otherwise force every
-// existing apps-literal call site to grow a key it doesn't need to assert.
-// The strict, fail-closed derivation over this shape is `explicitlyEnabledApps`
-// above; adopt it at the same time the window closes.
+// A missing app entry grants no entitlement.
 export interface EffectiveCapabilitiesPayload {
+  /** Device-bound offline projection; validate its version and fields before use. */
+  offline?: unknown;
   apps: Partial<Record<AppId, boolean>>;
   features: {
-    assist: boolean;
-    bundles: boolean;
     device_lockdown?: boolean;
     external_labels?: boolean;
     guest_accounts?: boolean;
     guest_invite?: boolean;
-    mail_search_builder?: boolean;
-    sender_control_center?: boolean;
-    shared_mail_work?: boolean;
-    shared_mail_comments?: boolean;
-    shared_mail_drafts?: boolean;
-    shared_mail_notifications?: boolean;
-    shared_mail_analytics?: boolean;
-    shared_mail_integrations?: boolean;
     agent_access?: boolean;
   };
   /** Optional guest-only runtime policy. Absence is deliberately deny-by-default. */
@@ -81,20 +57,10 @@ export interface EffectiveCapabilitiesPayload {
 // Derived view the M2 shell consumes (array + flat flags).
 export interface EffectiveCapabilities {
   enabledApps: AppId[]; // ordered; first = post-login landing
-  assist: boolean; // features.assist effective value
-  bundling: boolean; // features.bundles effective value
   deviceLockdown: boolean; // features.device_lockdown — show report-only banner
   externalLabels: boolean; // features.external_labels — sender/recipient External labels
   guestAccounts: boolean;
   guestInvite: boolean;
-  mailSearchBuilder: boolean;
-  senderControlCenter: boolean;
-  sharedMailWork: boolean;
-  sharedMailComments: boolean;
-  sharedMailDrafts: boolean;
-  sharedMailNotifications: boolean;
-  sharedMailAnalytics: boolean;
-  sharedMailIntegrations: boolean;
   agentAccess: boolean;
   allowMeetCreate: boolean;
   allowMeetHost: boolean;

@@ -1,6 +1,7 @@
 -- Enroll the approved user.created/user.updated publication inside the owning
 -- admin mutation transaction. Payload intentionally excludes email and actor
 -- identity; those remain legacy-OFF compatibility fields only.
+-- audit: EXEMPT internal webhook outbox publication helper invoked inside owning audited mutation
 CREATE OR REPLACE FUNCTION webhook_user_changed_publish(
   p_actor_user_id bigint,
   p_subject_user_id bigint,
@@ -14,10 +15,6 @@ BEGIN
   IF p_event_type NOT IN ('user.created','user.updated') THEN
     RAISE EXCEPTION 'unsupported user webhook event type'
       USING ERRCODE='BZ301';
-  END IF;
-  IF NOT COALESCE((SELECT enabled FROM feature_toggles
-                    WHERE key='feature.webhook_publication_outbox'),false) THEN
-    RETURN false;
   END IF;
   IF p_actor_user_id IS NULL OR NOT admin_can_manage(p_actor_user_id,p_subject_user_id) THEN
     RAISE EXCEPTION 'webhook publication subject is not manageable'

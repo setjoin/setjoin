@@ -52,7 +52,6 @@ const state = {
   health: [],
   operations: [],
   features: {
-    driveHistory: true,
     officeEditing: false,
     officeLocalOpen: false,
     officeManagedDelivery: true,

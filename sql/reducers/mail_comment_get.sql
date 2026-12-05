@@ -1,3 +1,4 @@
+-- audit: READ_ONLY
 CREATE OR REPLACE FUNCTION mail_comment_get(
   p_mailbox_id bigint,
   p_actor_user_id bigint,
@@ -8,9 +9,6 @@ CREATE OR REPLACE FUNCTION mail_comment_get(
 SET search_path=pg_catalog,public AS $$
 DECLARE v_state bigint; v_list jsonb;
 BEGIN
-  IF NOT COALESCE((SELECT enabled FROM feature_toggles WHERE key='feature.shared_mail_comments'),false) THEN
-    RAISE EXCEPTION 'shared mail comments are disabled' USING ERRCODE='BZ300';
-  END IF;
   IF p_thread_id IS NULL OR octet_length(p_thread_id) NOT BETWEEN 1 AND 256
      OR p_limit NOT BETWEEN 1 AND 100 THEN
     RAISE EXCEPTION 'invalid mail-comment query' USING ERRCODE='BZ301';

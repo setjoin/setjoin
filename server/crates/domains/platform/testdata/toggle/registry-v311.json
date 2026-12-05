@@ -1,0 +1,699 @@
+{
+  "version": "V311",
+  "registryDigest": "6b67628b3dd0a5e1b4daa453bee1e0128b4c37787c7562f1f602eb18c7183858",
+  "definitions": [
+    {
+      "key": "approval.group_moderation",
+      "defaultEnabled": false,
+      "category": "security_policy",
+      "requiresSidecar": null,
+      "displayGroup": "Governance, Approvals & Telemetry"
+    },
+    {
+      "key": "approval.guest_invite",
+      "defaultEnabled": false,
+      "category": "security_policy",
+      "requiresSidecar": null,
+      "displayGroup": "Governance, Approvals & Telemetry"
+    },
+    {
+      "key": "approval.hr_expense",
+      "defaultEnabled": false,
+      "category": "security_policy",
+      "requiresSidecar": null,
+      "displayGroup": "Governance, Approvals & Telemetry"
+    },
+    {
+      "key": "approval.hr_leave",
+      "defaultEnabled": false,
+      "category": "security_policy",
+      "requiresSidecar": null,
+      "displayGroup": "Governance, Approvals & Telemetry"
+    },
+    {
+      "key": "approval.mail_external",
+      "defaultEnabled": false,
+      "category": "security_policy",
+      "requiresSidecar": null,
+      "displayGroup": "Governance, Approvals & Telemetry"
+    },
+    {
+      "key": "approval.rbac",
+      "defaultEnabled": false,
+      "category": "security_policy",
+      "requiresSidecar": null,
+      "displayGroup": "Governance, Approvals & Telemetry"
+    },
+    {
+      "key": "chat.chain_notary",
+      "defaultEnabled": false,
+      "category": "security_policy",
+      "requiresSidecar": null,
+      "displayGroup": "Governance, Approvals & Telemetry"
+    },
+    {
+      "key": "chat.channel_creation",
+      "defaultEnabled": true,
+      "category": "workload",
+      "requiresSidecar": null,
+      "displayGroup": "Chat Collaboration"
+    },
+    {
+      "key": "dengbao.sod_mode",
+      "defaultEnabled": false,
+      "category": "security_policy",
+      "requiresSidecar": null,
+      "displayGroup": "Access & Compliance Lockdowns"
+    },
+    {
+      "key": "drive.space_creation",
+      "defaultEnabled": true,
+      "category": "workload",
+      "requiresSidecar": null,
+      "displayGroup": "Drive Collaboration"
+    },
+    {
+      "key": "feature.ad_sync",
+      "defaultEnabled": true,
+      "category": "protocol",
+      "requiresSidecar": null,
+      "displayGroup": "Identity & SSO Connectors"
+    },
+    {
+      "key": "feature.agent_access",
+      "defaultEnabled": true,
+      "category": "protocol",
+      "requiresSidecar": null,
+      "displayGroup": "AI & Agent Access (/mcp)"
+    },
+    {
+      "key": "feature.antiphish_contact_graph",
+      "defaultEnabled": true,
+      "category": "security_policy",
+      "requiresSidecar": null,
+      "displayGroup": "Inbound Threat & Content Defenses"
+    },
+    {
+      "key": "feature.antiphish_display_name",
+      "defaultEnabled": true,
+      "category": "security_policy",
+      "requiresSidecar": null,
+      "displayGroup": "Inbound Threat & Content Defenses"
+    },
+    {
+      "key": "feature.antiphish_lookalike",
+      "defaultEnabled": true,
+      "category": "security_policy",
+      "requiresSidecar": null,
+      "displayGroup": "Inbound Threat & Content Defenses"
+    },
+    {
+      "key": "feature.antiphish_strict_mode",
+      "defaultEnabled": true,
+      "category": "security_policy",
+      "requiresSidecar": null,
+      "displayGroup": "Inbound Threat & Content Defenses"
+    },
+    {
+      "key": "feature.app_passwords",
+      "defaultEnabled": true,
+      "category": "protocol",
+      "requiresSidecar": null,
+      "displayGroup": "External Client Access"
+    },
+    {
+      "key": "feature.arc",
+      "defaultEnabled": true,
+      "category": "security_policy",
+      "requiresSidecar": null,
+      "displayGroup": "Mail Authentication & Transport Security"
+    },
+    {
+      "key": "feature.biometric_unlock",
+      "defaultEnabled": false,
+      "category": "protocol",
+      "requiresSidecar": null,
+      "displayGroup": "Client Unlock Connectors"
+    },
+    {
+      "key": "feature.booking_pages",
+      "defaultEnabled": true,
+      "category": "workload",
+      "requiresSidecar": null,
+      "displayGroup": "Sidecar-Free Workplace Apps"
+    },
+    {
+      "key": "feature.caldav",
+      "defaultEnabled": true,
+      "category": "protocol",
+      "requiresSidecar": null,
+      "displayGroup": "DAV & Directory Protocols"
+    },
+    {
+      "key": "feature.captcha",
+      "defaultEnabled": true,
+      "category": "security_policy",
+      "requiresSidecar": null,
+      "displayGroup": "Inbound Threat & Content Defenses"
+    },
+    {
+      "key": "feature.carddav",
+      "defaultEnabled": true,
+      "category": "protocol",
+      "requiresSidecar": null,
+      "displayGroup": "DAV & Directory Protocols"
+    },
+    {
+      "key": "feature.chat",
+      "defaultEnabled": true,
+      "category": "workload",
+      "requiresSidecar": null,
+      "displayGroup": "Sidecar-Free Workplace Apps"
+    },
+    {
+      "key": "feature.chat_compliance",
+      "defaultEnabled": false,
+      "category": "security_policy",
+      "requiresSidecar": null,
+      "displayGroup": "Governance, Approvals & Telemetry"
+    },
+    {
+      "key": "feature.clamav",
+      "defaultEnabled": true,
+      "category": "security_policy",
+      "requiresSidecar": null,
+      "displayGroup": "Inbound Threat & Content Defenses"
+    },
+    {
+      "key": "feature.conditional_access",
+      "defaultEnabled": false,
+      "category": "security_policy",
+      "requiresSidecar": null,
+      "displayGroup": "Access & Compliance Lockdowns"
+    },
+    {
+      "key": "feature.dane",
+      "defaultEnabled": true,
+      "category": "security_policy",
+      "requiresSidecar": null,
+      "displayGroup": "Mail Authentication & Transport Security"
+    },
+    {
+      "key": "feature.device_lockdown",
+      "defaultEnabled": false,
+      "category": "security_policy",
+      "requiresSidecar": null,
+      "displayGroup": "Access & Compliance Lockdowns"
+    },
+    {
+      "key": "feature.device_telemetry",
+      "defaultEnabled": false,
+      "category": "security_policy",
+      "requiresSidecar": null,
+      "displayGroup": "Governance, Approvals & Telemetry"
+    },
+    {
+      "key": "feature.device_trust_enforcement",
+      "defaultEnabled": false,
+      "category": "security_policy",
+      "requiresSidecar": null,
+      "displayGroup": "Access & Compliance Lockdowns"
+    },
+    {
+      "key": "feature.directory_group_authority",
+      "defaultEnabled": false,
+      "category": "security_policy",
+      "requiresSidecar": null,
+      "displayGroup": "Governance, Approvals & Telemetry"
+    },
+    {
+      "key": "feature.disable_basic_auth",
+      "defaultEnabled": false,
+      "category": "security_policy",
+      "requiresSidecar": null,
+      "displayGroup": "Access & Compliance Lockdowns"
+    },
+    {
+      "key": "feature.dkim",
+      "defaultEnabled": true,
+      "category": "security_policy",
+      "requiresSidecar": null,
+      "displayGroup": "Mail Authentication & Transport Security"
+    },
+    {
+      "key": "feature.dlp",
+      "defaultEnabled": true,
+      "category": "security_policy",
+      "requiresSidecar": null,
+      "displayGroup": "Inbound Threat & Content Defenses"
+    },
+    {
+      "key": "feature.dmarc",
+      "defaultEnabled": true,
+      "category": "security_policy",
+      "requiresSidecar": null,
+      "displayGroup": "Mail Authentication & Transport Security"
+    },
+    {
+      "key": "feature.dmarc_reporting",
+      "defaultEnabled": true,
+      "category": "security_policy",
+      "requiresSidecar": null,
+      "displayGroup": "Mail Authentication & Transport Security"
+    },
+    {
+      "key": "feature.dnssec",
+      "defaultEnabled": true,
+      "category": "security_policy",
+      "requiresSidecar": null,
+      "displayGroup": "Mail Authentication & Transport Security"
+    },
+    {
+      "key": "feature.drive",
+      "defaultEnabled": true,
+      "category": "workload",
+      "requiresSidecar": null,
+      "displayGroup": "Sidecar-Free Workplace Apps"
+    },
+    {
+      "key": "feature.drive_access_governance",
+      "defaultEnabled": false,
+      "category": "security_policy",
+      "requiresSidecar": null,
+      "displayGroup": "Governance, Approvals & Telemetry"
+    },
+    {
+      "key": "feature.drive_compliance",
+      "defaultEnabled": false,
+      "category": "security_policy",
+      "requiresSidecar": null,
+      "displayGroup": "Governance, Approvals & Telemetry"
+    },
+    {
+      "key": "feature.drive_emergency_access",
+      "defaultEnabled": false,
+      "category": "security_policy",
+      "requiresSidecar": null,
+      "displayGroup": "Governance, Approvals & Telemetry"
+    },
+    {
+      "key": "feature.exchange_replacement_assessment",
+      "defaultEnabled": false,
+      "category": "security_policy",
+      "requiresSidecar": null,
+      "displayGroup": "Governance, Approvals & Telemetry"
+    },
+    {
+      "key": "feature.external_sender_first_time",
+      "defaultEnabled": true,
+      "category": "security_policy",
+      "requiresSidecar": null,
+      "displayGroup": "Inbound Threat & Content Defenses"
+    },
+    {
+      "key": "feature.external_sender_name_spoof",
+      "defaultEnabled": true,
+      "category": "security_policy",
+      "requiresSidecar": null,
+      "displayGroup": "Inbound Threat & Content Defenses"
+    },
+    {
+      "key": "feature.external_sender_warn",
+      "defaultEnabled": true,
+      "category": "security_policy",
+      "requiresSidecar": null,
+      "displayGroup": "Inbound Threat & Content Defenses"
+    },
+    {
+      "key": "feature.federation",
+      "defaultEnabled": false,
+      "category": "security_policy",
+      "requiresSidecar": null,
+      "displayGroup": "External Collaboration Boundaries"
+    },
+    {
+      "key": "feature.forgot_password",
+      "defaultEnabled": true,
+      "category": "protocol",
+      "requiresSidecar": null,
+      "displayGroup": "Self-Service Recovery"
+    },
+    {
+      "key": "feature.forgot_password_push",
+      "defaultEnabled": true,
+      "category": "protocol",
+      "requiresSidecar": null,
+      "displayGroup": "Self-Service Recovery"
+    },
+    {
+      "key": "feature.gal_carddav",
+      "defaultEnabled": true,
+      "category": "protocol",
+      "requiresSidecar": null,
+      "displayGroup": "DAV & Directory Protocols"
+    },
+    {
+      "key": "feature.geo_block",
+      "defaultEnabled": true,
+      "category": "security_policy",
+      "requiresSidecar": null,
+      "displayGroup": "Inbound Threat & Content Defenses"
+    },
+    {
+      "key": "feature.greylisting",
+      "defaultEnabled": true,
+      "category": "security_policy",
+      "requiresSidecar": null,
+      "displayGroup": "Inbound Threat & Content Defenses"
+    },
+    {
+      "key": "feature.guest_accounts",
+      "defaultEnabled": false,
+      "category": "security_policy",
+      "requiresSidecar": null,
+      "displayGroup": "External Collaboration Boundaries"
+    },
+    {
+      "key": "feature.imap",
+      "defaultEnabled": true,
+      "category": "protocol",
+      "requiresSidecar": null,
+      "displayGroup": "Mail Protocols"
+    },
+    {
+      "key": "feature.journaling",
+      "defaultEnabled": true,
+      "category": "security_policy",
+      "requiresSidecar": null,
+      "displayGroup": "Archive & Retention Policies"
+    },
+    {
+      "key": "feature.kerberos",
+      "defaultEnabled": true,
+      "category": "protocol",
+      "requiresSidecar": null,
+      "displayGroup": "Identity & SSO Connectors"
+    },
+    {
+      "key": "feature.ldap_gal",
+      "defaultEnabled": true,
+      "category": "protocol",
+      "requiresSidecar": null,
+      "displayGroup": "DAV & Directory Protocols"
+    },
+    {
+      "key": "feature.link_protect_rewrite",
+      "defaultEnabled": true,
+      "category": "security_policy",
+      "requiresSidecar": null,
+      "displayGroup": "Inbound Threat & Content Defenses"
+    },
+    {
+      "key": "feature.link_protect_safebrowsing",
+      "defaultEnabled": true,
+      "category": "security_policy",
+      "requiresSidecar": null,
+      "displayGroup": "Inbound Threat & Content Defenses"
+    },
+    {
+      "key": "feature.link_protect_spamhaus",
+      "defaultEnabled": true,
+      "category": "security_policy",
+      "requiresSidecar": null,
+      "displayGroup": "Inbound Threat & Content Defenses"
+    },
+    {
+      "key": "feature.link_protect_strict_mode",
+      "defaultEnabled": true,
+      "category": "security_policy",
+      "requiresSidecar": null,
+      "displayGroup": "Inbound Threat & Content Defenses"
+    },
+    {
+      "key": "feature.mailbox_lifecycle_retention",
+      "defaultEnabled": false,
+      "category": "security_policy",
+      "requiresSidecar": null,
+      "displayGroup": "Governance, Approvals & Telemetry"
+    },
+    {
+      "key": "feature.mdm",
+      "defaultEnabled": false,
+      "category": "security_policy",
+      "requiresSidecar": null,
+      "displayGroup": "Access & Compliance Lockdowns"
+    },
+    {
+      "key": "feature.meet",
+      "defaultEnabled": false,
+      "category": "workload",
+      "requiresSidecar": "LiveKit",
+      "displayGroup": "Video Conferencing (Meet)"
+    },
+    {
+      "key": "feature.meet_breakouts",
+      "defaultEnabled": false,
+      "category": "workload",
+      "requiresSidecar": "LiveKit",
+      "displayGroup": "Video Conferencing (Meet)"
+    },
+    {
+      "key": "feature.meet_captions",
+      "defaultEnabled": false,
+      "category": "workload",
+      "requiresSidecar": "LiveKit + FunASR",
+      "displayGroup": "Video Conferencing (Meet)"
+    },
+    {
+      "key": "feature.meet_document_presentation",
+      "defaultEnabled": false,
+      "category": "workload",
+      "requiresSidecar": "LiveKit",
+      "displayGroup": "Video Conferencing (Meet)"
+    },
+    {
+      "key": "feature.meet_local_recording",
+      "defaultEnabled": false,
+      "category": "workload",
+      "requiresSidecar": "LiveKit",
+      "displayGroup": "Video Conferencing (Meet)"
+    },
+    {
+      "key": "feature.meet_recording",
+      "defaultEnabled": false,
+      "category": "workload",
+      "requiresSidecar": "LiveKit + Egress + Valkey",
+      "displayGroup": "Video Conferencing (Meet)"
+    },
+    {
+      "key": "feature.meet_semantic_recording",
+      "defaultEnabled": false,
+      "category": "workload",
+      "requiresSidecar": "LiveKit + FunASR",
+      "displayGroup": "Video Conferencing (Meet)"
+    },
+    {
+      "key": "feature.ml_spam",
+      "defaultEnabled": true,
+      "category": "security_policy",
+      "requiresSidecar": null,
+      "displayGroup": "Inbound Threat & Content Defenses"
+    },
+    {
+      "key": "feature.mta_sts",
+      "defaultEnabled": true,
+      "category": "security_policy",
+      "requiresSidecar": null,
+      "displayGroup": "Mail Authentication & Transport Security"
+    },
+    {
+      "key": "feature.office_editing",
+      "defaultEnabled": false,
+      "category": "workload",
+      "requiresSidecar": "Collabora",
+      "displayGroup": "Office Document Editing"
+    },
+    {
+      "key": "feature.office_local_open",
+      "defaultEnabled": false,
+      "category": "workload",
+      "requiresSidecar": "Collabora",
+      "displayGroup": "Office Document Editing"
+    },
+    {
+      "key": "feature.office_managed_delivery",
+      "defaultEnabled": false,
+      "category": "workload",
+      "requiresSidecar": "Collabora",
+      "displayGroup": "Office Document Editing"
+    },
+    {
+      "key": "feature.oidc",
+      "defaultEnabled": true,
+      "category": "protocol",
+      "requiresSidecar": null,
+      "displayGroup": "Identity & SSO Connectors"
+    },
+    {
+      "key": "feature.oidc_op",
+      "defaultEnabled": true,
+      "category": "protocol",
+      "requiresSidecar": null,
+      "displayGroup": "Identity & SSO Connectors"
+    },
+    {
+      "key": "feature.rate_limit",
+      "defaultEnabled": true,
+      "category": "security_policy",
+      "requiresSidecar": null,
+      "displayGroup": "Inbound Threat & Content Defenses"
+    },
+    {
+      "key": "feature.rbl",
+      "defaultEnabled": true,
+      "category": "security_policy",
+      "requiresSidecar": null,
+      "displayGroup": "Inbound Threat & Content Defenses"
+    },
+    {
+      "key": "feature.require_mfa",
+      "defaultEnabled": false,
+      "category": "security_policy",
+      "requiresSidecar": null,
+      "displayGroup": "Access & Compliance Lockdowns"
+    },
+    {
+      "key": "feature.retention",
+      "defaultEnabled": true,
+      "category": "security_policy",
+      "requiresSidecar": null,
+      "displayGroup": "Archive & Retention Policies"
+    },
+    {
+      "key": "feature.saml",
+      "defaultEnabled": true,
+      "category": "protocol",
+      "requiresSidecar": null,
+      "displayGroup": "Identity & SSO Connectors"
+    },
+    {
+      "key": "feature.smime_verify",
+      "defaultEnabled": true,
+      "category": "security_policy",
+      "requiresSidecar": null,
+      "displayGroup": "Inbound Threat & Content Defenses"
+    },
+    {
+      "key": "feature.smtp_inbound",
+      "defaultEnabled": true,
+      "category": "protocol",
+      "requiresSidecar": null,
+      "displayGroup": "Mail Protocols"
+    },
+    {
+      "key": "feature.smtp_submission",
+      "defaultEnabled": true,
+      "category": "protocol",
+      "requiresSidecar": null,
+      "displayGroup": "Mail Protocols"
+    },
+    {
+      "key": "feature.spam_ml_detectors",
+      "defaultEnabled": true,
+      "category": "security_policy",
+      "requiresSidecar": null,
+      "displayGroup": "Inbound Threat & Content Defenses"
+    },
+    {
+      "key": "feature.spam_scoring",
+      "defaultEnabled": true,
+      "category": "security_policy",
+      "requiresSidecar": null,
+      "displayGroup": "Inbound Threat & Content Defenses"
+    },
+    {
+      "key": "feature.spf",
+      "defaultEnabled": true,
+      "category": "security_policy",
+      "requiresSidecar": null,
+      "displayGroup": "Mail Authentication & Transport Security"
+    },
+    {
+      "key": "feature.spray_detect",
+      "defaultEnabled": true,
+      "category": "security_policy",
+      "requiresSidecar": null,
+      "displayGroup": "Inbound Threat & Content Defenses"
+    },
+    {
+      "key": "feature.tarpit",
+      "defaultEnabled": true,
+      "category": "security_policy",
+      "requiresSidecar": null,
+      "displayGroup": "Inbound Threat & Content Defenses"
+    },
+    {
+      "key": "feature.tasks",
+      "defaultEnabled": true,
+      "category": "workload",
+      "requiresSidecar": null,
+      "displayGroup": "Sidecar-Free Workplace Apps"
+    },
+    {
+      "key": "feature.threat_feed",
+      "defaultEnabled": true,
+      "category": "security_policy",
+      "requiresSidecar": null,
+      "displayGroup": "Inbound Threat & Content Defenses"
+    },
+    {
+      "key": "feature.tls_rpt",
+      "defaultEnabled": true,
+      "category": "security_policy",
+      "requiresSidecar": null,
+      "displayGroup": "Mail Authentication & Transport Security"
+    },
+    {
+      "key": "feature.token_binding",
+      "defaultEnabled": false,
+      "category": "security_policy",
+      "requiresSidecar": null,
+      "displayGroup": "Access & Compliance Lockdowns"
+    },
+    {
+      "key": "feature.user_risk",
+      "defaultEnabled": false,
+      "category": "security_policy",
+      "requiresSidecar": null,
+      "displayGroup": "Access & Compliance Lockdowns"
+    },
+    {
+      "key": "feature.windows_sso_unlock",
+      "defaultEnabled": false,
+      "category": "protocol",
+      "requiresSidecar": null,
+      "displayGroup": "Client Unlock Connectors"
+    },
+    {
+      "key": "meet.guest_access",
+      "defaultEnabled": false,
+      "category": "security_policy",
+      "requiresSidecar": null,
+      "displayGroup": "External Collaboration Boundaries"
+    },
+    {
+      "key": "rbac.jit",
+      "defaultEnabled": false,
+      "category": "security_policy",
+      "requiresSidecar": null,
+      "displayGroup": "Access & Compliance Lockdowns"
+    },
+    {
+      "key": "sharing.defaults",
+      "defaultEnabled": false,
+      "category": "security_policy",
+      "requiresSidecar": null,
+      "displayGroup": "Governance, Approvals & Telemetry"
+    }
+  ]
+}

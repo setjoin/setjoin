@@ -1599,6 +1599,15 @@ const zh: Record<string, string> = {
 
   // admin.features
   "admin.features": "功能",
+  "admin.features.categories": "开关类别",
+  "admin.features.category_unknown": "未识别的设置",
+  "admin.features.category_protocol": "协议",
+  "admin.features.category_workload": "工作负载",
+  "admin.features.category_security_policy": "安全策略",
+  "admin.features.readiness_ready": "就绪",
+  "admin.features.readiness_unavailable": "不可用",
+  "admin.features.readiness_unknown": "未知",
+  "admin.features.sidecar_status": "{name} · {status}",
   "admin.features.title": "功能开关",
   "admin.features.subtitle": "启用或禁用系统功能",
   "admin.features.toggle": "切换",
@@ -1607,7 +1616,7 @@ const zh: Record<string, string> = {
   "admin.features.no_features": "无可用功能开关",
   "admin.features.config": "配置",
   "admin.features.runtime_scope":
-    "显示已存储状态及本网关的实际值。身份认证服务状态会单独报告。",
+    "查看各项开关如何影响访问，以及其依赖服务的状态。",
   "admin.features.loading": "正在加载功能…",
   "admin.features.load_failed": "加载功能失败",
   "admin.features.presets": "功能预设",
@@ -3176,9 +3185,6 @@ const zh: Record<string, string> = {
   "offline.e5.admin.source_policy": "策略 {policy}（{scope}）",
   "offline.e5.admin.on": "开",
   "offline.e5.admin.off": "关",
-  "offline.e5.admin.sync_mode.off": "关",
-  "offline.e5.admin.sync_mode.observe": "仅观察",
-  "offline.e5.admin.sync_mode.execute": "已启用",
 
   // ── CA-1 F1: Policy editor — grant-array builder + PromoteDialog + ImpactCard + trash ──
   "admin.ca.promote.title_safe": "强制执行此策略？",
@@ -3520,6 +3526,9 @@ const zh: Record<string, string> = {
   "admin.offline.field.enabled": "启用",
   "admin.offline.enabled_caption":
     '关闭时，此层永不授予离线权限 —— 但仍可通过"需要审批"进行拒绝。',
+  "admin.offline.field.background_allowed": "允许后台同步",
+  "admin.offline.field.network_limit": "自动刷新网络限制",
+  "admin.offline.field.attachment_limit": "附件预取限制",
   "admin.offline.field.max_days": "最长离线天数",
   "admin.offline.max_days_hint": "0 = 无离线缓存。每台设备的窗口以此为上限。",
   "admin.offline.window_preview": "缓存窗口：最多 {n} 天",
@@ -3549,9 +3558,9 @@ const zh: Record<string, string> = {
   "admin.offline.explainer.gate_master": "全组织主开关",
   "admin.offline.explainer.gate_policy": "策略已启用",
   "admin.offline.explainer.gate_optin": "用户已选择加入",
-  "admin.offline.explainer.gate_device": "设备已批准",
+  "admin.offline.explainer.gate_device": "需要审批时已获批准",
   "admin.offline.explainer.gate_caption":
-    "四项条件全部满足，设备才能缓存邮件。",
+    "设备须满足生效策略的要求。",
   "admin.offline.explainer.effective": "生效中",
   "admin.offline.explainer.off_org": "全组织离线已关闭",
   "admin.offline.explainer.window_math": "实际窗口 = min(用户选择, 策略上限)",

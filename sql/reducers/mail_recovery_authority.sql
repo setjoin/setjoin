@@ -1,3 +1,4 @@
+-- audit: READ_ONLY
 CREATE OR REPLACE FUNCTION mail_recovery_has_global_permission(p_actor_user_id bigint)
 RETURNS boolean
 LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,public AS $$
@@ -15,6 +16,7 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,public AS $$
 $$;
 SELECT apply_worker_ownership('mail_recovery_has_global_permission(bigint)'::regprocedure);
 
+-- audit: READ_ONLY
 CREATE OR REPLACE FUNCTION mail_recovery_user_can_upload(
     p_user_id bigint,
     p_mailbox_id bigint
@@ -39,11 +41,3 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,public AS $$
     )
 $$;
 SELECT apply_worker_ownership('mail_recovery_user_can_upload(bigint,bigint)'::regprocedure);
-
-CREATE OR REPLACE FUNCTION mail_recovery_feature_enabled()
-RETURNS boolean
-LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,public AS $$
-    SELECT COALESCE((SELECT enabled FROM feature_toggles
-                      WHERE key='feature.client_recovery_ingest'),false)
-$$;
-SELECT apply_worker_ownership('mail_recovery_feature_enabled()'::regprocedure);

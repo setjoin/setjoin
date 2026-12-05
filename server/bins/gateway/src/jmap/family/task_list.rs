@@ -88,17 +88,6 @@ pub(super) const METHODS: &[Method] = &[
     },
 ];
 
-async fn require_shared_task_lists(cx: &Cx<'_>) -> Result<(), MethodError> {
-    if cx.toggle("feature.shared_task_lists").await == Some(true) {
-        Ok(())
-    } else {
-        Err(MethodError::new(
-            "serverUnavailable",
-            "shared task lists are not enabled",
-        ))
-    }
-}
-
 fn is_object(raw: &str) -> bool {
     raw.trim_start_matches([' ', '\t', '\n', '\r'])
         .starts_with('{')
@@ -160,7 +149,6 @@ fn add_not_destroyed(raw: &str, bad: &[String]) -> Result<String, MethodError> {
 
 fn task_list_get<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     Box::pin(async move {
-        require_shared_task_lists(cx).await?;
         let raw = worker_read(cx, WorkerRead::TaskListGet).await?;
         Ok(Answer {
             name: "TaskList/get",
@@ -171,7 +159,6 @@ fn task_list_get<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
 
 fn task_list_set<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     Box::pin(async move {
-        require_shared_task_lists(cx).await?;
         let args = decode(
             cx.args(),
             "SetRequest",
@@ -314,7 +301,6 @@ fn task_list_set<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
 
 fn task_list_member_set<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     Box::pin(async move {
-        require_shared_task_lists(cx).await?;
         let args = decode(
             cx.args(),
             "",
@@ -403,7 +389,6 @@ fn task_list_member_set<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
 
 fn task_list_tasks<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     Box::pin(async move {
-        require_shared_task_lists(cx).await?;
         let args = decode(cx.args(), "", &[("listId", Kind::Str)])?;
         let list_id = parse_id(args.str("listId"))
             .ok_or_else(|| MethodError::new("invalidArguments", "invalid listId"))?;
@@ -417,7 +402,6 @@ fn task_list_tasks<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
 
 fn task_list_task_set<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     Box::pin(async move {
-        require_shared_task_lists(cx).await?;
         let args = decode(
             cx.args(),
             "",
@@ -467,7 +451,6 @@ fn task_list_task_set<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
 
 fn task_assigned_get<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     Box::pin(async move {
-        require_shared_task_lists(cx).await?;
         let raw = worker_read(cx, WorkerRead::TasksAssignedToMe).await?;
         Ok(Answer {
             name: "TaskAssigned/get",
@@ -478,7 +461,6 @@ fn task_assigned_get<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
 
 fn task_assigned_set_status<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     Box::pin(async move {
-        require_shared_task_lists(cx).await?;
         let args = decode(
             cx.args(),
             "",

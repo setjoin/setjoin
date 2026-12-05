@@ -1,13 +1,13 @@
 BEGIN;
 SELECT plan(2);
 SELECT ok(
-  EXISTS (SELECT 1 FROM feature_toggles WHERE key = 'feature.offline_mail'),
-  'feature.offline_mail seeded'
+  NOT EXISTS (SELECT 1 FROM feature_toggles WHERE key = 'feature.offline_mail'),
+  'feature.offline_mail retired and deleted'
 );
 SELECT is(
-  (SELECT enabled FROM feature_toggles WHERE key = 'feature.offline_mail'),
-  false,
-  'feature.offline_mail default OFF'
+  feature_registry_classify('feature.offline_mail'),
+  'unknown',
+  'feature.offline_mail classifies unknown after retirement'
 );
 SELECT * FROM finish();
 ROLLBACK;

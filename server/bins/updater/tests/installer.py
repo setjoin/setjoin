@@ -240,7 +240,6 @@ with tempfile.TemporaryDirectory(prefix='gofree-rel2-installer-') as tmp, contex
     challenge,elevation,request=[str(uuid.uuid4()) for _ in range(3)]
     q=literal
     sql(f"""
-    UPDATE feature_toggles SET enabled=true WHERE key='feature.transactional_upgrades_execution';
     INSERT INTO upgrade_release_catalog(release_id,version,channel,platform,architecture,manifest_digest,manifest,metadata_version,catalog_generation,verified_by_key_ids,verified_at,metadata_expires_at)
     SELECT {q(rid)},'2.1.0','community','linux','amd64',decode('{digest}','hex'),{q(json.dumps(fixture))}::jsonb,1,catalog_generation,ARRAY['rel2-fixture'],now(),now()+interval '1 day' FROM upgrade_control_state WHERE singleton;
     INSERT INTO upgrade_readiness(release_id,manifest_digest,readiness_generation,status,source_version,source_schema_version,target_schema_version,checks,blocker_count,expires_at,checked_by_user_id)
@@ -261,8 +260,7 @@ with tempfile.TemporaryDirectory(prefix='gofree-rel2-installer-') as tmp, contex
         sql(f"""UPDATE upgrade_intents SET state='failed',completed_at=now(),result='{{"fixtureCleanup":true}}'::jsonb
           WHERE release_id={q(rid)} AND state NOT IN ('verified','rolled_back','failed','cancelled','expired');
         DELETE FROM upgrade_schema_migration_evidence WHERE release_id={q(rid)};
-        DROP TABLE IF EXISTS public.rel2_installer_effect; DELETE FROM schema_migrations WHERE version={schema+1};
-        UPDATE feature_toggles SET enabled=false WHERE key='feature.transactional_upgrades_execution';""")
+        DROP TABLE IF EXISTS public.rel2_installer_effect; DELETE FROM schema_migrations WHERE version={schema+1};""")
     stack.callback(cleanup)
     control=os.environ.get('UPDATER_TEST_DSN', DSN.replace('postgres:gofree@','setjoin_updater:updater_e2e@'))
     write(root/'dsn',control); write(root/'owner',DSN)

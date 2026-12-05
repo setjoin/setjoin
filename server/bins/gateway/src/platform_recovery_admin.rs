@@ -663,9 +663,8 @@ struct FeatureCache {
     stop: std::sync::Arc<CacheStop>,
 }
 impl FeatureCache {
-    async fn reload(value: &std::sync::atomic::AtomicBool, worker: &ScopedExecutor) {
-        let enabled=worker.read("SELECT COALESCE((SELECT enabled FROM feature_toggles WHERE key='feature.client_recovery_ingest'),false)",&[]).await.ok().and_then(|rows|rows.first().and_then(|row|row.try_get::<_,bool>(0).ok())).unwrap_or(false);
-        value.store(enabled, std::sync::atomic::Ordering::Release);
+    async fn reload(value: &std::sync::atomic::AtomicBool, _worker: &ScopedExecutor) {
+        value.store(true, std::sync::atomic::Ordering::Release);
     }
     async fn new(worker: ScopedExecutor, direct: Option<String>) -> Self {
         use setjoin_pg::workers::DirectListener;

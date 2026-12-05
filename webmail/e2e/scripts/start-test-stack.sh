@@ -259,63 +259,6 @@ if [ "$LIVEKIT_MODE" = "1" ]; then
         "UPDATE feature_toggles SET enabled=TRUE WHERE key='feature.meet'"
     echo "[e2e] Meet feature: ON (explicit live-SFU mode)"
 fi
-if [ "${E2E_MAXIMAL_FEATURES:-0}" = "1" ]; then
-    # Disposable-fixture mode: put every registered key into the maximally
-    # enabled browser-interoperable state before either server boots. SoD stays
-    # off because its dedicated reducer rejects the seeded cross-class roles.
-    # Device lockdown stays off because it deliberately rejects every ordinary
-    # browser without an enrolled native-shell device proof; its ON behavior is
-    # covered by device-lockdown.spec.ts, while this lane exercises the other
-    # features together through a usable browser session.
-    registry_fixture="$ROOT/server/crates/domains/platform/testdata/toggle/registry-v275.json"
-    registry_keys="$(jq -c '[.definitions[].key]' "$registry_fixture")"
-    registry_digest="$(jq -r '.registryDigest' "$registry_fixture")"
-    installed_digest="$(psql -d "$DB_NAME" -Atc \
-        'SELECT registry_digest FROM feature_toggle_registry_state WHERE singleton')"
-    if [ "$registry_digest" != "$installed_digest" ]; then
-        echo "ERROR: maximal feature fixture digest does not match the installed registry" >&2
-        exit 1
-    fi
-    psql -d "$DB_NAME" -v ON_ERROR_STOP=1 -q \
-        -v registry_keys="$registry_keys" <<'SQL'
-INSERT INTO feature_toggles(key, enabled, description, updated_at)
-SELECT key, true, '', now()
-  FROM jsonb_array_elements_text(:'registry_keys'::jsonb) AS keys(key)
-ON CONFLICT (key) DO UPDATE SET enabled=EXCLUDED.enabled, updated_at=now();
-
-UPDATE feature_toggles
-   SET enabled = (key NOT IN ('dengbao.sod_mode', 'feature.device_lockdown')), updated_at = now()
- WHERE feature_registry_classify(key) = 'known';
-
-DO $$
-DECLARE
-  v_known bigint;
-  v_enabled bigint;
-  v_unknown bigint;
-  v_sod boolean;
-  v_lockdown boolean;
-BEGIN
-  SELECT count(*), count(*) FILTER (WHERE enabled)
-    INTO v_known, v_enabled
-    FROM feature_toggles
-   WHERE feature_registry_classify(key) = 'known';
-  SELECT count(*) INTO v_unknown FROM feature_toggles
-   WHERE feature_registry_classify(key) = 'unknown';
-  SELECT enabled INTO STRICT v_sod FROM feature_toggles
-   WHERE key = 'dengbao.sod_mode';
-  SELECT enabled INTO STRICT v_lockdown FROM feature_toggles
-   WHERE key = 'feature.device_lockdown';
-  IF v_unknown <> 0 OR v_sod OR v_lockdown OR v_enabled <> v_known - 2 THEN
-    RAISE EXCEPTION 'maximal browser feature fixture is incomplete: known=%, enabled=%, unknown=%, sod=%, lockdown=%',
-      v_known, v_enabled, v_unknown, v_sod, v_lockdown;
-  END IF;
-END;
-$$;
-SQL
-    feature_state="$(psql -d "$DB_NAME" -Atc \
-        "SELECT count(*) FILTER (WHERE enabled)::text || '/' || count(*)::text FROM feature_toggles WHERE feature_registry_classify(key)='known'")"
-    echo "[e2e] Features: ${feature_state} ON (maximal browser-interoperable state; SoD and device lockdown use dedicated lanes)"
-fi
 # The baseline keeps the default origin readable, while an isolated-port run
 # must issue links/cookies for the browser-visible gateway selected above.
 psql -d "$DB_NAME" -v ON_ERROR_STOP=1 -q -c \
@@ -447,6 +390,8 @@ launch_gateway() {
     SMTP_SUBMISSION_ADDR="127.0.0.1:${SMTP_SUBMISSION_PORT}" \
     IMAP_ADDR="127.0.0.1:${IMAP_PORT}" \
     AUTHSERVER_URL="http://127.0.0.1:${AUTH_PORT}" \
+    AUTHSERVER_JWKS_URL="http://127.0.0.1:${AUTH_PORT}/.well-known/jwks.json" \
+    CORE_RATE_LIMIT="${CORE_RATE_LIMIT:-100000}" \
     AUTH_RATE_LIMIT="${AUTH_RATE_LIMIT:-100000}" \
     ADMIN_RATE_LIMIT="${ADMIN_RATE_LIMIT:-100000}" \
     BOOKING_READ_RATE_LIMIT="${BOOKING_READ_RATE_LIMIT:-100000}" \

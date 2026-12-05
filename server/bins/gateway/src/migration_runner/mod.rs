@@ -1290,17 +1290,6 @@ impl Inner {
         Ok(cfg)
     }
 
-    async fn feature_enabled(&self, db: &Db, key: &str) -> bool {
-        db.query(
-            "SELECT enabled FROM feature_toggles WHERE key=$1",
-            &[(&key, Type::TEXT)],
-        )
-        .await
-        .ok()
-        .and_then(|r| r.first().map(|r| r.get::<_, bool>(0)))
-        .unwrap_or(false)
-    }
-
     /// `runConnectorPhase` for the mail-bearing sources.
     async fn connector_phase(
         &self,
@@ -1329,27 +1318,20 @@ impl Inner {
             .identity()
             .await
             .map_err(|e| Stop::Failed(format!("resolve source mailbox: {e}")))?;
-        let use_identity = self
-            .feature_enabled(db, "feature.mail_migration_source_identity")
-            .await;
-        let mut generation = 1i64;
-        let mut durable: Vec<(String, String, Value)> = vec![];
-        if use_identity {
-            generation = self
-                .bind_source(db, id, &source_type, &mailbox_key, &digest)
-                .await
-                .map_err(Stop::Failed)?;
-            let (_, k2, d2) = source
-                .identity()
-                .await
-                .map_err(|e| Stop::Failed(format!("revalidate source mailbox: {e}")))?;
-            if k2 != mailbox_key || d2 != digest {
-                return Err(Stop::Failed(
-                    "source mailbox changed between preflight and enumeration".into(),
-                ));
-            }
-            durable = self.load_checkpoints(db, id, generation).await;
+        let generation = self
+            .bind_source(db, id, &source_type, &mailbox_key, &digest)
+            .await
+            .map_err(Stop::Failed)?;
+        let (_, k2, d2) = source
+            .identity()
+            .await
+            .map_err(|e| Stop::Failed(format!("revalidate source mailbox: {e}")))?;
+        if k2 != mailbox_key || d2 != digest {
+            return Err(Stop::Failed(
+                "source mailbox changed between preflight and enumeration".into(),
+            ));
         }
+        let durable = self.load_checkpoints(db, id, generation).await;
         let delta = self.load_delta(db, id).await;
         match source {
             Source::Imap(c) => c.restore(&resume, &durable).map_err(Stop::Failed)?,
@@ -1393,7 +1375,7 @@ impl Inner {
                     js,
                     batch,
                     &mut progress,
-                    use_identity,
+                    true,
                     generation,
                 )
                 .await;
@@ -1410,9 +1392,7 @@ impl Inner {
         }
         self.update_progress(db, id, "connector", progress.json())
             .await;
-        if use_identity {
-            self.thread_reconcile(db, id).await.map_err(Stop::Failed)?;
-        }
+        self.thread_reconcile(db, id).await.map_err(Stop::Failed)?;
         Ok(())
     }
 

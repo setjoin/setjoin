@@ -1,5 +1,6 @@
 -- Resolve one exact federated issuer/subject pair. No address-like attribute is
 -- considered, and detached tombstones never authenticate.
+-- audit: READ_ONLY
 CREATE OR REPLACE FUNCTION identity_auth_resolve(
     p_kind TEXT,
     p_provider TEXT,
@@ -56,8 +57,6 @@ BEGIN
 
     IF v_source_id IS NOT NULL THEN
         v_serve := v_read_mode='normalized'
-          OR COALESCE((SELECT enabled FROM feature_toggles
-                        WHERE key='feature.identity_normalized_reads'),false)
           OR (
               v_read_mode='canary' AND v_user_id IS NOT NULL
               AND EXISTS (

@@ -1,3 +1,4 @@
+-- audit: EXEMPT mailbox work-queue/SLA workflow reducer outside WP3 MUST classes
 CREATE OR REPLACE FUNCTION mail_work_record_first_response(
   p_mailbox_id bigint,p_actor_user_id bigint,p_thread_id text,p_sent_message_id bigint
 ) RETURNS jsonb LANGUAGE plpgsql VOLATILE SECURITY DEFINER
@@ -5,8 +6,8 @@ SET search_path=pg_catalog,public AS $$
 DECLARE v_work mail_thread_work%ROWTYPE; v_event_id uuid:=gen_random_uuid();
   v_before jsonb; v_after jsonb; v_seconds bigint; v_state bigint; v_display text;
 BEGIN
-  IF NOT COALESCE((SELECT enabled FROM feature_toggles WHERE key='feature.shared_mail_work'),false) THEN
-    RETURN jsonb_build_object('recorded',false,'why','disabled');
+  IF NOT EXISTS (SELECT 1 FROM mailboxes WHERE id = p_mailbox_id AND user_id IS NULL) THEN
+    RETURN jsonb_build_object('recorded', false, 'why', 'not_shared_mailbox');
   END IF;
   IF p_thread_id IS NULL OR octet_length(p_thread_id) NOT BETWEEN 1 AND 256 OR p_sent_message_id IS NULL THEN
     RAISE EXCEPTION 'invalid first-response evidence' USING ERRCODE='BZ301';

@@ -14,6 +14,7 @@
 -- never reopens); the horizon is a CHECK pin, not a tunable; cascade cleanup.
 -- The FORCE-RLS denial proof lives in meet_lobby_mint_fence_rls.pg.
 BEGIN;
+UPDATE feature_toggles SET enabled = true WHERE key = 'meet.guest_access';
 SELECT plan(32);
 
 SELECT mk_auth_user('fence-host@meet-lobby.test') AS host_id \gset

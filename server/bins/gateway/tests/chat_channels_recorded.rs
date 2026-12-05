@@ -1302,14 +1302,6 @@ async fn run_inner(route: &str, case: &str, mutant: bool, no_notify: bool) -> Re
             | "url_budget"
     ) || case.starts_with("commit-")
     {
-        let old: Option<bool> = owner
-            .query_opt(
-                "SELECT enabled FROM feature_toggles WHERE key='chat.unfurl'",
-                &[],
-            )
-            .await?
-            .map(|r| r.get(0));
-        owner.execute("INSERT INTO feature_toggles(key,enabled) VALUES('chat.unfurl',true) ON CONFLICT(key) DO UPDATE SET enabled=true",&[]).await?;
         use sha2::{Digest, Sha256};
         let link = match case {
             "url_claim" => "https://chat4-unfurl.invalid/article",
@@ -1325,7 +1317,7 @@ async fn run_inner(route: &str, case: &str, mutant: bool, no_notify: bool) -> Re
         {
             owner.execute("INSERT INTO chat_link_previews(url_hash,url,title,description,status) VALUES($1,'https://example.test/path','Cached URL title','Cached URL description','ok')",&[&hash]).await?;
         }
-        Some((old, hash))
+        Some(hash)
     } else {
         None
     };
@@ -1604,7 +1596,7 @@ async fn run_inner(route: &str, case: &str, mutant: bool, no_notify: bool) -> Re
         }
         if matches!(case,"url_claim"|"url_malformed"|"url_raw_query") {
             for _ in 0..if case=="url_malformed" {100}else{300} {
-                let done:bool=owner.query_one("SELECT EXISTS(SELECT 1 FROM chat_link_previews WHERE url_hash=$1 AND status='error')",&[&unfurl_previous.as_ref().unwrap().1]).await?.get(0);
+                let done:bool=owner.query_one("SELECT EXISTS(SELECT 1 FROM chat_link_previews WHERE url_hash=$1 AND status='error')",&[&unfurl_previous.as_ref().unwrap()]).await?.get(0);
                 if done {break} tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             }
         }
@@ -1620,7 +1612,7 @@ async fn run_inner(route: &str, case: &str, mutant: bool, no_notify: bool) -> Re
         }
         let mut observed=json!({"request":{"method":method,"path":canonical,"body":if case=="body_cap"{json!({"oversizedBytes":request_body.len()})}else if writing{serde_json::from_str::<Value>(&request_body).unwrap_or(json!(request_body))}else{json!("")}},"response":{"status":status,"headers":headers,"body":body},"effects":{"before":before,"after":after},"audit":[],"notify":notifications});
         if matches!(case,"url_claim"|"url_malformed"|"url_raw_query") {
-            let cache:Option<String>=owner.query_one("SELECT (SELECT jsonb_build_object('status',status,'title',title,'description',description,'image',image_blob_sha256)::text FROM chat_link_previews WHERE url_hash=$1)",&[&unfurl_previous.as_ref().unwrap().1]).await?.get(0);
+            let cache:Option<String>=owner.query_one("SELECT (SELECT jsonb_build_object('status',status,'title',title,'description',description,'image',image_blob_sha256)::text FROM chat_link_previews WHERE url_hash=$1)",&[&unfurl_previous.as_ref().unwrap()]).await?.get(0);
             let cache=cache.map(|v|serde_json::from_str::<Value>(&v)).transpose()?;
             if recording && matches!(case,"url_claim"|"url_raw_query") && cache.as_ref().is_none_or(|v|v["status"]!="error") {return Err("Go did not persist URL claim/fetch error".into())}
             if recording && case=="url_malformed" && cache.is_some() {return Err("Go unexpectedly claimed malformed URL".into())}
@@ -1762,27 +1754,48 @@ async fn run_inner(route: &str, case: &str, mutant: bool, no_notify: bool) -> Re
                         .into();
                 }
             }
+            // #762 retired feature.chat_push (push intents are always emitted on committed sends):
+            // when a pre-#762 frozen-Go golden recorded an empty chat_push_intents array, verify
+            // that every committed message in chat_messages produced a matching pending intent.
+            if writing
+                && expected
+                    .pointer("/effects/after/chat_push_intents")
+                    .and_then(Value::as_array)
+                    .is_some_and(Vec::is_empty)
+            {
+                let msg_ids: Vec<String> = observed
+                    .pointer("/effects/after/chat_messages")
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|m| m["id"].as_str().map(str::to_owned))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let intents = observed
+                    .pointer("/effects/after/chat_push_intents")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                if intents.len() == msg_ids.len()
+                    && intents.iter().zip(msg_ids.iter()).all(|(i, mid)| {
+                        i["status"].as_str() == Some("pending")
+                            && i["message_id"].as_str() == Some(mid.as_str())
+                            && i["channel_id"].as_str() == Some("<channel>")
+                    })
+                {
+                    expected["effects"]["after"]["chat_push_intents"] = Value::Array(intents);
+                }
+            }
             let comparison=setjoin_conformance::golden::compare(&expected,&observed);
             if mutant {if comparison.is_ok(){return Err("planted mutant survived the oracle".into());}println!("MUTANT-REJECTED: {method} {canonical} :: changed-status");}else{comparison?;println!("GOLDEN-REPLAY: {method} {canonical} :: {route}-{case}");}
         }
         Ok::<_,BoxError>(())
     }.await;
-    if let Some((old, hash)) = unfurl_previous {
+    if let Some(hash) = unfurl_previous {
         owner
             .execute("DELETE FROM chat_link_previews WHERE url_hash=$1", &[&hash])
             .await?;
-        if let Some(old) = old {
-            owner
-                .execute(
-                    "UPDATE feature_toggles SET enabled=$1 WHERE key='chat.unfurl'",
-                    &[&old],
-                )
-                .await?;
-        } else {
-            owner
-                .execute("DELETE FROM feature_toggles WHERE key='chat.unfurl'", &[])
-                .await?;
-        }
     }
     if let Some(task) = cut_task {
         task.abort();

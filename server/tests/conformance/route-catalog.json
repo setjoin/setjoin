@@ -60203,177 +60203,6 @@
     {
       "listener": "gateway",
       "method": "PUT",
-      "path": "/admin/offline/enabled",
-      "family": "F07",
-      "handler_sources": [
-        "server/bins/gateway/src/offline.rs",
-        "server/crates/domains/devices/src/offline.rs",
-        "server/crates/domains/devices/src/lib.rs",
-        "server/crates/domains/devices/src/gojson.rs"
-      ],
-      "mutator": true,
-      "cases": [
-        {
-          "kind": "audit-error",
-          "golden": "server/tests/conformance/offline/goldens/toggle-audit-error.json",
-          "replay": {
-            "package": "setjoin-gateway",
-            "target": "suite_calendar_mail",
-            "test": "offline::fault_toggle_audit_error"
-          },
-          "row_golden": "server/tests/conformance/offline/goldens/toggle-audit-error-row-effects.json"
-        },
-        {
-          "kind": "case-keys",
-          "golden": "server/tests/conformance/offline/goldens/toggle-case-keys.json",
-          "replay": {
-            "package": "setjoin-gateway",
-            "target": "suite_calendar_mail",
-            "test": "offline::q_toggle_case_keys"
-          },
-          "row_golden": "server/tests/conformance/offline/goldens/toggle-case-keys-row-effects.json"
-        },
-        {
-          "kind": "denied",
-          "golden": "server/tests/conformance/offline/goldens/toggle-denied.json",
-          "replay": {
-            "package": "setjoin-gateway",
-            "target": "suite_calendar_mail",
-            "test": "offline::q_toggle_denied"
-          },
-          "row_golden": "server/tests/conformance/offline/goldens/toggle-denied-row-effects.json"
-        },
-        {
-          "kind": "duplicate-null",
-          "golden": "server/tests/conformance/offline/goldens/toggle-duplicate-null.json",
-          "replay": {
-            "package": "setjoin-gateway",
-            "target": "suite_calendar_mail",
-            "test": "offline::q_toggle_duplicate_null"
-          },
-          "row_golden": "server/tests/conformance/offline/goldens/toggle-duplicate-null-row-effects.json"
-        },
-        {
-          "kind": "empty-object",
-          "golden": "server/tests/conformance/offline/goldens/toggle-empty-object.json",
-          "replay": {
-            "package": "setjoin-gateway",
-            "target": "suite_calendar_mail",
-            "test": "offline::q_toggle_empty_object"
-          },
-          "row_golden": "server/tests/conformance/offline/goldens/toggle-empty-object-row-effects.json"
-        },
-        {
-          "kind": "cross-tenant",
-          "golden": "server/tests/conformance/offline/goldens/toggle-foreign.json",
-          "replay": {
-            "package": "setjoin-gateway",
-            "target": "suite_calendar_mail",
-            "test": "offline::q_toggle_foreign"
-          },
-          "row_golden": "server/tests/conformance/offline/goldens/toggle-foreign-row-effects.json"
-        },
-        {
-          "kind": "invalid-input",
-          "golden": "server/tests/conformance/offline/goldens/toggle-invalid.json",
-          "replay": {
-            "package": "setjoin-gateway",
-            "target": "suite_calendar_mail",
-            "test": "offline::q_toggle_invalid"
-          },
-          "row_golden": "server/tests/conformance/offline/goldens/toggle-invalid-row-effects.json"
-        },
-        {
-          "kind": "notify-error",
-          "golden": "server/tests/conformance/offline/goldens/toggle-notify-error.json",
-          "replay": {
-            "package": "setjoin-gateway",
-            "target": "suite_calendar_mail",
-            "test": "offline::fault_toggle_notify_error"
-          },
-          "row_golden": "server/tests/conformance/offline/goldens/toggle-notify-error-row-effects.json"
-        },
-        {
-          "kind": "null",
-          "golden": "server/tests/conformance/offline/goldens/toggle-null.json",
-          "replay": {
-            "package": "setjoin-gateway",
-            "target": "suite_calendar_mail",
-            "test": "offline::q_toggle_null"
-          },
-          "row_golden": "server/tests/conformance/offline/goldens/toggle-null-row-effects.json"
-        },
-        {
-          "kind": "repeat",
-          "golden": "server/tests/conformance/offline/goldens/toggle-repeat.json",
-          "replay": {
-            "package": "setjoin-gateway",
-            "target": "suite_calendar_mail",
-            "test": "offline::q_toggle_repeat"
-          },
-          "row_golden": "server/tests/conformance/offline/goldens/toggle-repeat-row-effects.json"
-        },
-        {
-          "kind": "success",
-          "golden": "server/tests/conformance/offline/goldens/toggle-success.json",
-          "replay": {
-            "package": "setjoin-gateway",
-            "target": "suite_calendar_mail",
-            "test": "offline::q_toggle_success"
-          },
-          "row_golden": "server/tests/conformance/offline/goldens/toggle-success-row-effects.json"
-        },
-        {
-          "kind": "trailing",
-          "golden": "server/tests/conformance/offline/goldens/toggle-trailing.json",
-          "replay": {
-            "package": "setjoin-gateway",
-            "target": "suite_calendar_mail",
-            "test": "offline::q_toggle_trailing"
-          },
-          "row_golden": "server/tests/conformance/offline/goldens/toggle-trailing-row-effects.json"
-        },
-        {
-          "kind": "typed",
-          "golden": "server/tests/conformance/offline/goldens/toggle-typed.json",
-          "replay": {
-            "package": "setjoin-gateway",
-            "target": "suite_calendar_mail",
-            "test": "offline::q_toggle_typed"
-          },
-          "row_golden": "server/tests/conformance/offline/goldens/toggle-typed-row-effects.json"
-        },
-        {
-          "kind": "unknown-field",
-          "golden": "server/tests/conformance/offline/goldens/toggle-unknown-field.json",
-          "replay": {
-            "package": "setjoin-gateway",
-            "target": "suite_calendar_mail",
-            "test": "offline::q_toggle_unknown_field"
-          },
-          "row_golden": "server/tests/conformance/offline/goldens/toggle-unknown-field-row-effects.json"
-        },
-        {
-          "kind": "unbounded",
-          "golden": "server/tests/conformance/offline/goldens/toggle-unbounded.json",
-          "row_golden": "server/tests/conformance/offline/goldens/toggle-unbounded-row-effects.json",
-          "replay": {
-            "package": "setjoin-gateway",
-            "target": "suite_calendar_mail",
-            "test": "offline::q_toggle_unbounded"
-          }
-        }
-      ],
-      "mutant": {
-        "name": "changed-status",
-        "package": "setjoin-gateway",
-        "target": "suite_calendar_mail",
-        "test": "offline::toggle_status_mutant"
-      }
-    },
-    {
-      "listener": "gateway",
-      "method": "PUT",
       "path": "/admin/offline/policies/{id}",
       "family": "F07",
       "handler_sources": [
@@ -74981,16 +74810,6 @@
           }
         },
         {
-          "kind": "ews-legacy",
-          "golden": "server/tests/conformance/migration/goldens/start-ews-legacy.json",
-          "row_golden": "server/tests/conformance/migration/goldens/start-ews-legacy-row-effects.json",
-          "replay": {
-            "package": "setjoin-gateway",
-            "target": "suite_serial_platform",
-            "test": "migration_runner::provider_ews_start_legacy"
-          }
-        },
-        {
           "kind": "success",
           "golden": "server/tests/conformance/migration/goldens/start-m365-success.json",
           "row_golden": "server/tests/conformance/migration/goldens/start-m365-success-row-effects.json",
@@ -75031,16 +74850,6 @@
           }
         },
         {
-          "kind": "m365-legacy",
-          "golden": "server/tests/conformance/migration/goldens/start-m365-legacy.json",
-          "row_golden": "server/tests/conformance/migration/goldens/start-m365-legacy-row-effects.json",
-          "replay": {
-            "package": "setjoin-gateway",
-            "target": "suite_serial_platform",
-            "test": "migration_runner::provider_m365_start_legacy"
-          }
-        },
-        {
           "kind": "m365-contact-failure",
           "golden": "server/tests/conformance/migration/goldens/start-m365-contact-failure.json",
           "row_golden": "server/tests/conformance/migration/goldens/start-m365-contact-failure-row-effects.json",
@@ -75078,16 +74887,6 @@
             "package": "setjoin-gateway",
             "target": "suite_serial_platform",
             "test": "migration_runner::provider_m365_china_start"
-          }
-        },
-        {
-          "kind": "ews-contacts-legacy",
-          "golden": "server/tests/conformance/migration/goldens/start-ews-contacts-legacy.json",
-          "row_golden": "server/tests/conformance/migration/goldens/start-ews-contacts-legacy-row-effects.json",
-          "replay": {
-            "package": "setjoin-gateway",
-            "target": "suite_serial_platform",
-            "test": "migration_runner::provider_ews_contacts_legacy"
           }
         }
       ],

@@ -2,7 +2,6 @@
 <script lang="ts">
 	import { offline } from '$lib/offline/state.svelte';
 	import { requestSync } from '$lib/offline/sync';
-	import { DEFAULT_OFFLINE_WINDOW } from '$lib/offline/window';
 	import { e5ui } from '$lib/offline/e5ui.svelte';
 	import { e5StatusText } from '$lib/offline/e5.uiProjection';
 	import { t, formatRelativeTime } from '$lib/i18n';
@@ -38,7 +37,7 @@
 
 	function toggleWorkOffline() {
 		offline.setWorkOffline(!offline.workOffline);
-		if (offline.workOffline) requestSync(DEFAULT_OFFLINE_WINDOW);
+		if (offline.workOffline) requestSync();
 	}
 
 	// ponytail: inline relative-time helper using the existing i18n Intl.RelativeTimeFormat

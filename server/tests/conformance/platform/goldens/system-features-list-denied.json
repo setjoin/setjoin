@@ -31,9 +31,9 @@
             "key": "dengbao.sod_mode"
           },
           {
-            "description": "Background-detected stale-thread / no-reply-in-3-days inbox nudges. Seeded OFF.",
+            "description": "Sender-constrained access tokens (DPoP / mTLS cnf). DEFAULT OFF; ships report_only when first enabled.",
             "enabled": false,
-            "key": "feature.stale_nudges"
+            "key": "feature.token_binding"
           },
           {
             "description": "legacy <row>",
@@ -48,9 +48,9 @@
             "key": "dengbao.sod_mode"
           },
           {
-            "description": "Background-detected stale-thread / no-reply-in-3-days inbox nudges. Seeded OFF.",
+            "description": "Sender-constrained access tokens (DPoP / mTLS cnf). DEFAULT OFF; ships report_only when first enabled.",
             "enabled": false,
-            "key": "feature.stale_nudges"
+            "key": "feature.token_binding"
           },
           {
             "description": "legacy <row>",
@@ -64,13 +64,13 @@
         "after": [
           {
             "mode": "observe",
-            "registry_digest": "0e392648981a6af0b4fd03e17e22da995b7f87513501d87d4579dc0091617cdf"
+            "registry_digest": "6b67628b3dd0a5e1b4daa453bee1e0128b4c37787c7562f1f602eb18c7183858"
           }
         ],
         "before": [
           {
             "mode": "observe",
-            "registry_digest": "0e392648981a6af0b4fd03e17e22da995b7f87513501d87d4579dc0091617cdf"
+            "registry_digest": "6b67628b3dd0a5e1b4daa453bee1e0128b4c37787c7562f1f602eb18c7183858"
           }
         ],
         "table": "feature_toggle_registry_state"

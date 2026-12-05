@@ -90,7 +90,15 @@ impl<K: KeySource + 'static> Intercept for CardDavRoute<K> {
                 Err(crate::deny::Refusal::AlternativeCredential)
                     if crate::dav_auth::has_scheme(r.headers(), b"Basic ") =>
                 {
-                    let user = match basic.authenticate(&exec, &mut r, &c).await {
+                    let user = match basic
+                        .authenticate_surface(
+                            &exec,
+                            setjoin_authz::policy_gate::ProtocolSurface::CardDav,
+                            &mut r,
+                            &c,
+                        )
+                        .await
+                    {
                         Ok(user) => user,
                         Err(response) => return response,
                     };
@@ -114,6 +122,18 @@ impl<K: KeySource + 'static> Intercept for CardDavRoute<K> {
             let Some(tx) = crate::policy_composition::tx_factory_from_executors(&exec, None) else {
                 return reply(500, String::new(), None, c.identity.proto, id);
             };
+            if !setjoin_calendar::flag(&tx, "feature.carddav", true)
+                .await
+                .unwrap_or(false)
+            {
+                return reply(
+                    404,
+                    "404 page not found\n".into(),
+                    Some("text/plain; charset=utf-8"),
+                    c.identity.proto,
+                    id,
+                );
+            }
             let client_ip = c.identity.client_ip.to_string();
             let Ok(user_principal) = tx.mint_user_from_authorized(&auth, &client_ip).await else {
                 return reply(500, String::new(), None, c.identity.proto, id);
@@ -152,6 +172,14 @@ impl<K: KeySource + 'static> Intercept for CardDavRoute<K> {
                     c.identity.proto,
                     id,
                 );
+            }
+            if path(&r).1.first().is_some_and(|p| p == "gal")
+                && !matches!(*r.method(), hyper::Method::PUT | hyper::Method::DELETE)
+                && !setjoin_calendar::flag(&tx, "feature.gal_carddav", false)
+                    .await
+                    .unwrap_or(false)
+            {
+                return reply(404, String::new(), None, c.identity.proto, id);
             }
             if r.method() == hyper::Method::OPTIONS {
                 let mut response = reply(200, String::new(), None, c.identity.proto, id);

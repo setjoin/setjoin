@@ -5,6 +5,7 @@
 //! the OS opener) are INJECTED so this module is electron-free and unit testable.
 //! main.ts supplies the electron-backed implementations.
 
+import { readNetworkCost } from './networkCost';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import type { HandlerMap } from './db';
@@ -70,6 +71,7 @@ export interface OsDeps {
 
 export function makeOsHandlers(deps: OsDeps): HandlerMap {
 	return {
+		network_cost: () => readNetworkCost(),
 		notify: (title: unknown, body: unknown) =>
 			deps.showNotification(String(title), body == null ? '' : String(body)),
 

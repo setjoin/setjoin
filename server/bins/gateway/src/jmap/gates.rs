@@ -23,6 +23,3 @@ pub async fn toggle_state(exec: &setjoin_pg::ScopedExecutor, key: &str) -> Optio
     )
     .then(|| row.get::<_, Option<bool>>(1) == Some(true))
 }
-
-/// `feature.stale_nudges`, the gate of `Email/nudges` and `Email/nudgeDismiss`.
-pub const NUDGES_FLAG: &str = "feature.stale_nudges";

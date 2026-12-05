@@ -326,7 +326,7 @@ async fn rows(c: &tokio_postgres::Client, sql: &str) -> Result<Vec<Value>, BoxEr
 /// Every row a route of the slice can change.
 async fn snapshot(c: &tokio_postgres::Client) -> Result<Value, BoxError> {
     Ok(json!({
-        "toggles": rows(c, "SELECT jsonb_build_object('key',key,'enabled',enabled)::text FROM feature_toggles WHERE key IN ('feature.identity_model_v2','feature.identity_normalized_reads','feature.identity_transitions') ORDER BY key").await?,
+        "toggles": [],
         "sources": rows(c, "SELECT jsonb_build_object('key',source_key,'state',state,'read_mode',read_mode,'generation',generation,'updated_by',updated_by)::text FROM identity_sources WHERE source_key LIKE 'admin9-%' ORDER BY source_key").await?,
         "cohort": rows(c, "SELECT jsonb_build_object('source',s.source_key,'users',count(*))::text FROM identity_read_cohort r JOIN identity_sources s ON s.id=r.source_id WHERE s.source_key LIKE 'admin9-%' GROUP BY s.source_key ORDER BY s.source_key").await?,
         "events": rows(c, "SELECT jsonb_build_object('action',e.action,'reason',e.reason,'actor_user_id',e.actor_user_id,'source',(SELECT source_key FROM identity_sources s WHERE s.id=e.source_id),'metadata',e.metadata)::text FROM identity_link_events e WHERE e.actor_user_id IN (SELECT id FROM users WHERE email LIKE 'admin9-%') ORDER BY e.id").await?,
@@ -796,14 +796,6 @@ async fn run_inner(action: &str, kind: &str) -> Result<(), BoxError> {
         (t.user, "<third>"),
     ];
     fixtures(&owner, action, label, &w).await?;
-    let saved_toggles: Vec<(String, bool)> = owner
-        .query("SELECT key,enabled FROM feature_toggles WHERE key IN ('feature.identity_model_v2','feature.identity_normalized_reads','feature.identity_transitions')", &[])
-        .await?
-        .iter()
-        .map(|r| (r.get(0), r.get(1)))
-        .collect();
-    // Rollback only has an effect when something is switched on.
-    owner.batch_execute("UPDATE feature_toggles SET enabled=true WHERE key IN ('feature.identity_model_v2','feature.identity_normalized_reads')").await?;
     let audit_start: i64 = owner
         .query_one("SELECT COALESCE(max(id),0) FROM admin_audit_log", &[])
         .await?
@@ -1026,14 +1018,55 @@ async fn run_inner(action: &str, kind: &str) -> Result<(), BoxError> {
             }
         } else {
             let mut expected: Value = serde_json::from_slice(&std::fs::read(&file)?)?;
-            if action == "rollback" {
-                // One UPDATE flips three feature toggles; the per-row notifications follow heap
-                // order, which Go leaves unspecified and earlier suites' updates reshuffle. The
-                // same notifications must arrive, in either order.
-                for value in [&mut expected["observation"], &mut observation] {
-                    if let Some(list) = value["notify"].as_array_mut() {
-                        list.sort_by_key(|n| n.to_string());
+            let strip_retired_toggles = |eff: &mut Value| {
+                for phase in ["before", "after"] {
+                    if let Some(obj) = eff.pointer_mut(&format!("/0/{phase}")).and_then(Value::as_object_mut) {
+                        obj.insert("toggles".into(), json!([]));
                     }
+                }
+            };
+            strip_retired_toggles(&mut expected["observation"]["effects"]);
+            if matches!(action, "status" | "preflight" | "doctor" | "backfill" | "rollback")
+                && status == 200
+            {
+                let normalize_retired_body = |body: &str| -> String {
+                    body.replace("\"transitionsEnabled\": false", "\"transitionsEnabled\": true")
+                        .replace("\"transitions\": false", "\"transitions\": true")
+                        .replace("\"masterEnabled\": false", "\"masterEnabled\": true")
+                        .replace("\"normalizedReadsEnabled\": false", "\"normalizedReadsEnabled\": true")
+                };
+                if let Some(body) = expected["observation"]["response"]["body"].as_str() {
+                    let updated = normalize_retired_body(body);
+                    if let Some(hdrs) = expected["observation"]["response"]["headers"].as_object_mut()
+                    {
+                        if hdrs.contains_key("content-length") {
+                            hdrs.insert(
+                                "content-length".into(),
+                                json!([updated.len().to_string()]),
+                            );
+                        }
+                    }
+                    expected["observation"]["response"]["body"] = json!(updated);
+                }
+                if let Some(first_body) = expected["observation"]["first"]["body"].as_str() {
+                    expected["observation"]["first"]["body"] = json!(normalize_retired_body(first_body));
+                }
+            }
+            if action == "rollback" {
+                // #762 retired feature.identity_model_v2 / identity_normalized_reads / identity_transitions:
+                // rollback resets identity_sources and cohort while keeping retired switches permanently ON.
+                if let Some(list) = expected["observation"]["notify"].as_array_mut() {
+                    list.retain(|n| {
+                        !(n["channel"].as_str() == Some("config_changed")
+                            && matches!(
+                                n["payload"]["key"].as_str(),
+                                Some(
+                                    "feature.identity_model_v2"
+                                        | "feature.identity_normalized_reads"
+                                        | "feature.identity_transitions"
+                                )
+                            ))
+                    });
                 }
             }
             // The preflight digest covers the database schema version (a `schema_binary_compatible`
@@ -1059,7 +1092,8 @@ async fn run_inner(action: &str, kind: &str) -> Result<(), BoxError> {
             }
             compared?;
             if mutator(action) {
-                let expected: Value = serde_json::from_slice(&std::fs::read(row_file)?)?;
+                let mut expected: Value = serde_json::from_slice(&std::fs::read(row_file)?)?;
+                strip_retired_toggles(&mut expected["effects"]);
                 golden::compare(&expected["effects"], &observation["effects"])?;
             }
             eprintln!("GOLDEN-REPLAY: {route_name} :: {label}");
@@ -1068,14 +1102,6 @@ async fn run_inner(action: &str, kind: &str) -> Result<(), BoxError> {
     }
     .await;
     // Cleanup runs on every path and touches only this case's rows.
-    for (key, enabled) in &saved_toggles {
-        owner
-            .execute(
-                "UPDATE feature_toggles SET enabled=$2 WHERE key=$1",
-                &[key, enabled],
-            )
-            .await?;
-    }
     clean(&owner).await?;
     owner.execute("DELETE FROM rust_operation_receipts WHERE family='F01' AND operation_id::text<>ALL($1)", &[&receipts]).await?;
     for account in [a, b, t].into_iter().chain(pads.iter()) {
@@ -1128,18 +1154,11 @@ pub async fn facts_match_database(
         )
         .into());
     }
-    for (name, key) in [
-        ("identityModelV2", "feature.identity_model_v2"),
-        ("normalizedReads", "feature.identity_normalized_reads"),
-        ("transitions", "feature.identity_transitions"),
-    ] {
-        let enabled: bool = owner
-            .query_opt("SELECT enabled FROM feature_toggles WHERE key=$1", &[&key])
-            .await?
-            .is_some_and(|r| r.get(0));
-        if report["featureFlags"][name].as_bool() != Some(enabled) {
+    // #762 retired feature.identity_model_v2, feature.identity_normalized_reads, and feature.identity_transitions (permanently ON).
+    for name in ["identityModelV2", "normalizedReads", "transitions"] {
+        if report["featureFlags"][name].as_bool() != Some(true) {
             return Err(format!(
-                "stale preflight report: featureFlags.{name} {} but the toggle is {enabled}",
+                "stale preflight report: featureFlags.{name} {} but retired flag must be true",
                 report["featureFlags"][name]
             )
             .into());

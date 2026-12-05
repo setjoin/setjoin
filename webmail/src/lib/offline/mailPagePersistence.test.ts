@@ -11,8 +11,8 @@ import { createMailPagePersistence, mailPageStatements, MailPageCapacityError } 
 import { createSyncDeltaStep, createSyncWindowStep } from './steps';
 import { admitBatch, DEFAULT_BATCH_BUDGET } from './nativeBatch';
 import type { SyncCheckpoint } from './work-contract';
-import { createCoordinator } from './coordinator';
-import { HARNESS_EXECUTE_POLICY, HARNESS_NOMINAL_SNAPSHOT } from '$lib/native/testing/backgroundWorkHarness';
+import { SyncCoordinator } from '$lib/sync/core/coordinator';
+import { createOfflineMailSyncAdapter } from '$lib/sync/webmail/adapters/offlineMail';
 
 const databases: DatabaseSync[] = [];
 afterEach(() => { for (const db of databases.splice(0)) db.close(); });
@@ -36,6 +36,7 @@ async function fixture() {
 	const controls: { before?: () => void; failStatement?: number; failCommit?: boolean } = {};
 	const batches: NativeBatchStatement[][] = [];
 	const bridge = {
+		isOpen: async () => true,
 		query: async (_app: string, sql: string, params: unknown[] = []) => sqlite.prepare(sql).all(...params as never[]),
 		exec: async (_app: string, sql: string, params: unknown[] = []) => Number(sqlite.prepare(sql).run(...params as never[]).changes),
 		transactionBatch: async (_app: string, statements: readonly NativeBatchStatement[]) => {
@@ -188,7 +189,7 @@ describe('CQ-DP1 native page/checkpoint composition on real SQLite', () => {
 
 	it('counts repeated guards and serialized UTF-8 bytes; refuses a single oversized record before effects', async () => {
 		const f = await fixture();
-		await expect(f.runWindow([{ ...email('huge'), subject: '界'.repeat(360_000) }])).rejects.toBeInstanceOf(MailPageCapacityError);
+		await expect(f.runWindow([{ ...email('huge'), receivedAt: new Date().toISOString(), subject: '界'.repeat(360_000) }])).rejects.toBeInstanceOf(MailPageCapacityError);
 		expect(await f.store.getMessage('huge')).toBeNull();
 		expect((await f.jobs.readJob(job.jobId))?.checkpoint?.cursor).toBeNull();
 		const statements = mailPageStatements([], { jobId: job.jobId, accountId: job.accountId, generation: 1, fence: f.fence, nowUtcMs: 1_001 }, { version: 1, cursor: '界' });
@@ -251,24 +252,51 @@ describe('CQ-DP1 native page/checkpoint composition on real SQLite', () => {
 		expect((await f.store.getMessage('new-local'))?.tagIds).toEqual(['local']);
 	});
 
+	it('evicts expired dirty cache rows while preserving queued operations and rechecking concurrent arrival dates', async () => {
+		const f = await fixture();
+		f.sqlite.exec(`INSERT INTO messages(id, received_at, dirty_fields) VALUES ('expired',10,'["subject"]'),('refreshed',10,'[]');
+			INSERT INTO action_queue(type,payload,status) VALUES ('edit','{"id":"expired"}','pending')`);
+		await f.page.store.deleteMessage('expired', 20);
+		await f.page.store.deleteMessage('refreshed', 20);
+		f.sqlite.prepare('UPDATE messages SET received_at=30 WHERE id=?').run('refreshed');
+		await f.page.commit({version: 1, cursor: 'days:7:delta:state:5'});
+		expect(await f.store.getMessage('expired')).toBeNull();
+		expect(await f.store.getMessage('refreshed')).not.toBeNull();
+		expect(f.sqlite.prepare('SELECT COUNT(*) n FROM action_queue').get()).toEqual({n: 1});
+	});
+
+	it('rebases the exact legacy receivedAt watermark without replacing a newer local revision', async () => {
+		const f = await fixture();
+		const timestamp = Date.now();
+		for (const id of ['legacy','concurrent']) {
+			f.sqlite.prepare('INSERT INTO messages(id, received_at, subject, version) VALUES (?,?,?,?)')
+				.run(id, timestamp, 'old subject', timestamp);
+			expect(await f.page.store.mergeServerDelta(id, {subject: 'new subject'}, 42)).toBe('merged');
+		}
+		f.sqlite.prepare('UPDATE messages SET version=version+1 WHERE id=?').run('concurrent');
+		await f.page.commit({version: 1, cursor: 'days:7:delta:state:42'});
+		expect(await f.store.getMessage('legacy')).toMatchObject({subject: 'new subject', version: 42});
+		expect(await f.store.getMessage('concurrent')).toMatchObject({subject: 'old subject', version: timestamp+1});
+	});
+
 	it('records one finite nonretryable storage refusal through the actual coordinator', async () => {
 		const f = await fixture();
 		let fetched = 0;
-		const step = createSyncDeltaStep({
-			emailChanges: async () => { fetched++; return { newState: '1', hasMoreChanges: false, created: ['huge'], updated: [], destroyed: [] }; },
-			emailGet: async ({ ids }) => ({ list: ids.length ? [{ ...email('huge'), subject: '界'.repeat(360_000) }] : [], state: '0' }),
-		}, { nowMonoMs: () => 10_000 });
-		const coordinator = createCoordinator({
-			clock: { nowMonoMs: () => 10_000, nowUtcMs: () => 1_001 }, random: () => 0.5,
-			policy: { readPolicy: async () => HARNESS_EXECUTE_POLICY },
-			capability: { readCapability: async () => ({ snapshot: HARNESS_NOMINAL_SNAPSHOT, epoch: 0, receivedMonoMs: 10_000 }) },
-			store: f.store, jobs: f.jobs, deltaStep: step, windowStep: step,
+		const coordinator = new SyncCoordinator();
+		const adapter = createOfflineMailSyncAdapter({
+			mailboxScopeId: job.accountId, maySync: () => true, maxOfflineDays: 30,
+			jobs: f.jobs, store: f.store,
+			client: {
+				emailQuery: async () => ({ ids: [] }),
+				emailChanges: async () => { fetched++; return { newState: '1', hasMoreChanges: false, created: ['huge'], updated: [], destroyed: [] }; },
+				emailGet: async ({ ids }) => ({ list: ids.length ? [{ ...email('huge'), receivedAt: new Date().toISOString(), subject: '界'.repeat(360_000) }] : [], state: '0' }),
+			},
 		});
+		coordinator.register(adapter);
 		try {
-			await coordinator.ingestTrigger({ kind: 'reconnect', accountId: job.accountId, generation: 1 });
-			await coordinator.runDueWork(); await coordinator.runDueWork();
-			expect(await coordinator.readJobResult('opt-reconnect-account-1')).toMatchObject({ kind: 'committed',
-				result: { state: 'failed', error: { code: 'storage', retryable: false } } });
+			coordinator.trigger(adapter.scope);
+			await coordinator.flush();
+			expect(coordinator.getState(adapter.consumerId, adapter.scope)?.storageFull).toBe(true);
 			expect(fetched).toBe(1);
 			expect(await f.store.getMessage('huge')).toBeNull();
 		} finally { coordinator.dispose(); }

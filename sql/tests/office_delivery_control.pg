@@ -18,8 +18,8 @@ SELECT is((SELECT count(*)::int FROM pg_class WHERE oid IN (
   'office_provider_qualifications'::regclass,'office_provider_health_observations'::regclass,
   'office_app_revisions'::regclass,'office_app_operations'::regclass) AND relforcerowsecurity),4,
   'all four V224 Office delivery tables force RLS');
-SELECT ok((SELECT enabled FROM feature_toggles WHERE key='feature.office_managed_delivery'),
-  'managed Office delivery is admitted by the pre-release production default');
+SELECT ok(NOT (SELECT enabled FROM feature_toggles WHERE key='feature.office_managed_delivery'),
+  'managed Office delivery defaults OFF until Collabora sidecar is provisioned');
 SELECT ok(EXISTS(SELECT 1 FROM admin_permissions WHERE permission_key='apps.view'),
   'apps.view permission exists');
 SELECT ok(EXISTS(SELECT 1 FROM admin_permissions WHERE permission_key='apps.manage'),

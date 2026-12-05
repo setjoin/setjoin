@@ -1,10 +1,10 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
-	import { onMount } from 'svelte';
+	import { onMount, untrack } from 'svelte';
 	import { goto } from '$app/navigation';
 	import { user, checkAuth, authIdentity, authGeneration } from '$lib/stores/auth';
-	import { effectiveCaps } from '$lib/stores/session';
+	import { effectiveCaps, jmapSession } from '$lib/stores/session';
 	import { agentPendingStore } from '$lib/stores/agentPending.svelte';
 	import { formatBytes } from '$lib/utils/display';
 	import { fetchPasskeyCredentials, setupTOTP, confirmTOTP, beginTOTPRemoval, removeTOTP, enrollPasskey, ReauthRequiredError, type PasskeyCredential, type MFAReauthOperation } from '$lib/stores/auth';
@@ -19,7 +19,7 @@
 	import UnsavedGuardDialog from '$lib/composables/UnsavedGuardDialog.svelte';
 	import { applyTheme as applyThemeShared, applyDensity as applyDensityShared } from '$lib/theme/apply';
 	import type { OfflineCaps } from '$lib/offline/caps';
-	import { offlineReason, cappedWindow } from '$lib/offline/caps';
+	import { offlineReason, cappedWindow, parseOfflineCaps } from '$lib/offline/caps';
 	import type { OfflineWindow } from '$lib/offline/window';
 	import { saveOfflineWindow } from '$lib/api/offline';
 	import { isOfflineAvailable } from '$lib/offline/store';
@@ -37,6 +37,8 @@
 	} from '$lib/offline/recovery';
 	import { recoveryIncidentOffers, type RecoveryIncidentOffer } from '$lib/jmap/client';
 	import { e5ui } from '$lib/offline/e5ui.svelte';
+	import { parsePreviewProjection, type E5PreviewProjection } from '$lib/offline/e5AdminPreview';
+	import type { EffectiveCapabilitiesPayload } from '$lib/types/jmap';
 	import { readOwnDeviceId } from '$lib/native/deviceId';
 	import {
 		explainCrossedAdmission,
@@ -76,16 +78,18 @@
 	let desktopNotifications = $state(false);
 
 	// ── Offline caps state ──
-	// _liveCaps: fetched from server on mount; __offlineCaps overrides in tests.
-	let _liveCaps = $state<OfflineCaps | undefined>(undefined);
-	const offlineCaps    = $derived(__offlineCaps !== undefined ? __offlineCaps : _liveCaps);
+	let boundDevice = $state<string | null>(null);
+	const sessionOffline = $derived($user && $jmapSession?.username?.toLowerCase() === $user.email.toLowerCase()
+		? $jmapSession?.effectiveCapabilities?.offline : undefined);
+	const syncProjection = $derived(parsePreviewProjection(sessionOffline));
+	const offlineCaps = $derived(__offlineCaps ?? parseOfflineCaps(sessionOffline));
 	const bridgePresent  = $derived(__bridgePresent !== undefined ? __bridgePresent : isOfflineAvailable());
 	// User's preferred window (defaults to server cap once caps load)
-	let offlineWindowDays = $state(7);
+	let offlineWindowDays = $derived(offlineCaps?.maxOfflineDays ?? 7);
 	// ponytail: computed once, used in two places in the settings card
 	const effectiveWindow = $derived(cappedWindow(offlineWindowDays, offlineCaps));
-	// ponytail: starts true — ALLOWED state means user is already opted in
-	let offlineOptedIn = $state(true);
+	// The device preference can be on even when administrator policy denies access.
+	let offlineOptedIn = $derived(syncProjection?.optIn ?? offlineCaps?.allowed ?? false);
 	let optInBusy    = $state(false);
 	let optInError   = $state(''); // inline error on BZ100/409 from opt-in endpoint
 	let offlineLive  = $state(''); // aria-live polite for status changes
@@ -169,9 +173,9 @@
 
 	let userEmail = $derived($user?.email ?? '');
 
-	// ── E5 requested-vs-effective preferences (gated; renders nothing while the
-	// ── connectivity-aware-sync program is OFF — the shipped default) ──────────
-	const e5Active = $derived(e5ui.active);
+	// A device preference is editable only with an authenticated session projection
+	// and a device identity supplied by the native secure store.
+	const e5Active = $derived(!!boundDevice && !!syncProjection && bridgePresent);
 	// settingsRevision forces recomputation: the controller is a plain closure
 	// (pure module), e5ui bumps the revision after every mutating call.
 	const e5SettingsView = $derived.by((): E5SettingsView | null => {
@@ -199,31 +203,70 @@
 			meteredLink: e5ui.networkCost === 'metered',
 		});
 	});
-	// The race guard binds the REAL lifecycle identity: the auth store's
-	// account identity (JWT-claim user id, else email) and this device's
-	// canonical secure-store 'device_id' — null when a plain browser has none.
-	// Any account/device change re-binds and invalidates a pending response.
-	const e5AccountIdentity = $derived($user ? authIdentity($user) : null);
-	// Astra r2 P2: the device-ID read is async, so a lookup begun for one
-	// identity must never land after the identity (or the E5 gate) changed —
-	// the same generation fencing the save path uses. Every effect re-run
-	// bumps the generation; a lookup whose captured generation is stale is
-	// discarded, so a delayed read for the previous account can never re-bind
-	// the singleton backwards. The cleanup also retires in-flight lookups on
-	// unmount.
+	function preferenceSnapshot(projection: E5PreviewProjection) {
+		return {
+			requested: projection.requested,
+			effective: { ...projection.effective, backgroundAllowed: projection.backgroundAllowed },
+			sources: projection.sources
+		};
+	}
+
 	let e5LookupGeneration = 0;
 	$effect(() => {
+		const account = accountIdentity;
+		const authEpoch = $authGeneration;
 		const generation = ++e5LookupGeneration;
-		if (!e5Active) return;
-		const account = e5AccountIdentity;
-		if (account === null) return;
-		void readOwnDeviceId().then((deviceId) => {
-			if (e5LookupGeneration !== generation) return; // stale binding — never lands
-			e5ui.bindSettingsAccount(account, deviceId);
-		});
+		boundDevice = null;
+		untrack(() => e5ui.bindSettingsAccount(account, null));
+		if (account && bridgePresent) {
+			void readOwnDeviceId().then(deviceId => {
+				if (generation !== e5LookupGeneration || $authGeneration !== authEpoch) return;
+				e5ui.bindSettingsAccount(account, deviceId);
+				boundDevice = deviceId;
+			});
+		}
 		return () => {
-			e5LookupGeneration += 1; // re-run/unmount retires in-flight lookups
+			e5LookupGeneration++;
+			e5ui.bindSettingsAccount(null, null);
 		};
+	});
+
+	$effect(() => {
+		const projection = syncProjection;
+		const session = $jmapSession;
+		const device = boundDevice;
+		const account = accountIdentity;
+		const authEpoch = $authGeneration;
+		if (!projection || !session || !device || !account || !bridgePresent) return;
+		// Update authoritative limits while preserving any unsaved device preferences.
+		untrack(() => {
+			const view = e5ui.settings.view();
+			if (!view.pending) {
+				e5ui.settings.acknowledge(preferenceSnapshot(projection));
+				if (view.dirty && view.acknowledged) e5ui.settings.edit(view.draft);
+				e5ui.settingsRevision++;
+			}
+		});
+		const generation = e5LookupGeneration;
+		const current = () => generation === e5LookupGeneration && accountIdentity === account && boundDevice === device &&
+			$authGeneration === authEpoch && $jmapSession === session;
+		e5ui.settingsSaver = async (_generation, requested) => {
+			if (!current() || await readOwnDeviceId() !== device || !current()) throw new Error('Device changed');
+			const reply = await typedFetch<{ effectiveCapabilities: EffectiveCapabilitiesPayload }>(
+				'/api/user/offline/sync-preferences', {
+					method: 'PUT', body: JSON.stringify(requested), headers: { 'Content-Type': 'application/json' }
+				}
+			);
+			const next = parsePreviewProjection(reply.effectiveCapabilities?.offline);
+			if (!next || !current() || await readOwnDeviceId() !== device || !current()) throw new Error('Invalid device response');
+			// Publish the server's offline projection to the same session store the
+			// native cache adapter subscribes to. Other capabilities keep their values.
+			jmapSession.set({ ...session, effectiveCapabilities: {
+				...session.effectiveCapabilities!, offline: reply.effectiveCapabilities.offline
+			} });
+			return preferenceSnapshot(next);
+		};
+		return () => { e5ui.settingsSaver = null; };
 	});
 	function e5NetworkOptions(): { value: string; label: string }[] {
 		return AUTOMATIC_NETWORK_VALUES.map((value) => ({ value, label: t(`offline.e5.settings.net.${value}`) }));
@@ -294,19 +337,6 @@
 			logger.error('settings: failed to load passkeys', err);
 		} finally {
 			passkeysLoading = false;
-		}
-
-		// Load offline caps (best-effort; card stays hidden on failure)
-		if (__offlineCaps === undefined && bridgePresent) {
-			try {
-				_liveCaps = await typedFetch<OfflineCaps>('/api/user/offline/caps', { loginRedirect: null });
-				offlineWindowDays = _liveCaps.maxOfflineDays;
-			} catch {
-				// ponytail: silently skip — card stays absent on plain-browser with no endpoint
-			}
-		} else if (__offlineCaps !== undefined) {
-			// Test mode: seed user window from the injected caps
-			offlineWindowDays = __offlineCaps.maxOfflineDays;
 		}
 
 		if (recoveryAvailable) {
@@ -574,32 +604,36 @@
 		}
 	}
 
-	// ── Offline: request approval action ────────────────────────────────────────
-	async function requestApproval() {
+	async function changeOptIn(checked: boolean, requestApproval = false) {
+		if (optInBusy) return;
+		const session = $jmapSession;
+		const epoch = $authGeneration;
+		const account = accountIdentity;
+		const device = boundDevice;
+		const generation = e5LookupGeneration;
+		const current = () => epoch === $authGeneration && generation === e5LookupGeneration &&
+			account === accountIdentity && device === boundDevice && session === $jmapSession;
+		if (!session?.effectiveCapabilities || !account || !device) return;
 		optInBusy = true;
-		try {
-			await offlineOptIn(true);
-			offlineLive = t('settings.offline.requested');
-			showToast(t('settings.offline.requested'));
-		} catch (e) {
-			showToast(parseError(e).message);
-		} finally {
-			optInBusy = false;
-		}
-	}
-
-	// ── Offline: ALLOWED state — opt-in toggle (user can opt out) ────────────
-	async function toggleOptIn(checked: boolean) {
-		offlineOptedIn = checked; // optimistic
 		optInError = '';
 		try {
-			await offlineOptIn(checked);
-			offlineLive = checked ? t('settings.offline.on_announce') : '';
-			showToast(t('settings.saved'));
-		} catch (e) {
-			offlineOptedIn = !checked; // revert on error (BZ100 / 409)
+			if (await readOwnDeviceId() !== device || !current()) return;
+			const reply = await offlineOptIn(checked);
+			if (!current() || await readOwnDeviceId() !== device || !current()) return;
+			const next = parsePreviewProjection(reply.effectiveCapabilities?.offline);
+			if (!next || !session?.effectiveCapabilities || next.optIn !== checked) throw new Error('Invalid device response');
+			jmapSession.set({ ...session, effectiveCapabilities: {
+				...session.effectiveCapabilities, offline: reply.effectiveCapabilities.offline
+			} });
+			offlineLive = requestApproval ? t('settings.offline.requested') :
+				next.allowed ? t('settings.offline.on_announce') : t('settings.offline.off');
+		} catch {
+			if (!current()) return;
+			offlineOptedIn = syncProjection?.optIn ?? offlineCaps?.allowed ?? false;
 			optInError = t('settings.offline.opt_in_error');
-			showToast(parseError(e).message);
+			showToast(optInError);
+		} finally {
+			optInBusy = false;
 		}
 	}
 
@@ -886,29 +920,28 @@
 			{/if}
 		</Card>
 
-		<!-- Offline mail storage card (T19 / #2a) — visible when caps are known or test-injected -->
-		{#if offlineCaps !== undefined}
-			<!-- ponytail: aria-live polite for status-badge swap (e.g. pending→approved push) -->
+		{#if !bridgePresent}
+			<Card title={t('settings.offline.title')}>
+				<div class="sj-offline-card__branch">
+					<p class="sj-offline-card__reason">{t(offlineReasonKey)}</p>
+					<a
+						href="https://setjoin.io/download"
+						class="sj-offline-card__get-app"
+						rel="noopener noreferrer"
+						target="_blank"
+					>{t('settings.offline.get_app')}</a>
+				</div>
+			</Card>
+		{:else if offlineCaps}
 			<div role="status" aria-live="polite" aria-atomic="true" class="sj-settings-vh">{offlineLive}</div>
 			<Card title={t('settings.offline.title')}>
-				{#if !bridgePresent}
-					<!-- PLAIN BROWSER: intentional capability statement — NOT an error -->
-					<div class="sj-offline-card__branch">
-						<p class="sj-offline-card__reason">{t(offlineReasonKey)}</p>
-						<a
-							href="https://setjoin.io/download"
-							class="sj-offline-card__get-app"
-							rel="noopener noreferrer"
-							target="_blank"
-						>{t('settings.offline.get_app')}</a>
-					</div>
-				{:else if offlineCaps.allowed && offlineCaps.approvalState === 'approved'}
+				{#if offlineCaps.allowed || (e5Active && !offlineOptedIn && (offlineCaps.approvalState === 'approved' || (!offlineCaps.requireApproval && offlineCaps.approvalState === 'pending')))}
 					<!-- ALLOWED: badge reflects opt-in state + window caption + opt-in switch -->
 					<div class="sj-offline-card__branch">
 						<div class="sj-offline-card__badge-row">
 							<Badge
-								variant={offlineOptedIn ? 'success' : 'neutral'}
-								label={offlineOptedIn ? t('settings.offline.on') : t('settings.offline.off')}
+								variant={offlineCaps.allowed ? 'success' : 'neutral'}
+								label={offlineCaps.allowed ? t('settings.offline.on') : t('settings.offline.off')}
 							/>
 						</div>
 						{#if effectiveWindow > 0 && offlineOptedIn}
@@ -919,8 +952,9 @@
 						<div class="sj-offline-card__controls">
 							<Switch
 								label={t('settings.offline.opt_in_label')}
-								checked={offlineOptedIn}
-								onchange={(e) => toggleOptIn(e.currentTarget.checked)}
+								bind:checked={offlineOptedIn}
+								disabled={optInBusy || !boundDevice || !syncProjection}
+								onchange={(e) => changeOptIn(e.currentTarget.checked)}
 							/>
 						{#if effectiveWindow > 0 && offlineOptedIn}
 							{#if !e5Active}
@@ -1075,8 +1109,8 @@
 							variant="primary"
 							size="sm"
 							aria-label={t('settings.offline.request_approval')}
-							disabled={optInBusy}
-							onclick={requestApproval}
+							disabled={optInBusy || !boundDevice || !syncProjection}
+							onclick={() => changeOptIn(true, true)}
 						>{t('settings.offline.request_approval')}</Button>
 					</div>
 				{:else if offlineCaps.approvalState === 'denied'}

@@ -869,8 +869,6 @@ def approve_intent(
     psql_query(
         pg_env,
         f"""
-        UPDATE feature_toggles SET enabled=true
-        WHERE key='feature.transactional_upgrades_execution';
         INSERT INTO upgrade_release_catalog(
           release_id,version,channel,platform,architecture,manifest_digest,manifest,
           metadata_version,catalog_generation,verified_by_key_ids,verified_at,

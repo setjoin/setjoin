@@ -21,14 +21,15 @@ fn inventory() -> Result<String, BoxError> {
     }
     Ok(d.to_string())
 }
-fn service(db: &Db) -> Result<WebSocketRoute<setjoin_gateway::jmap::jwks::Jwks>, BoxError> {
+async fn service(db: &Db) -> Result<WebSocketRoute<setjoin_gateway::jmap::jwks::Jwks>, BoxError> {
+    let denylist = common::loaded_denylist(db).await?;
     let commands = Arc::new(JmapCommands {
         services: None,
         exec: common::patient_exec(db.app.as_deref().unwrap_or(&db.dsn), 4)?,
         worker: None,
         keys: common::recovery_keys(),
         issuer: "mailserver".into(),
-        denylist: None,
+        denylist: Some(denylist),
     });
     Ok(WebSocketRoute::new(commands, db.direct.clone()))
 }
@@ -63,7 +64,7 @@ pub async fn eviction() -> Result<(), BoxError> {
     let a = fixture::account(&owner, "sse-registry").await?;
     let b = fixture::account(&owner, "sse-registry-other").await?;
     let result = async {
-        let mut ws = service(&db)?;
+        let mut ws = service(&db).await?;
         ws.max_clients = 2;
         let registry = ws.registry.clone();
         let routes = RouteTable::proxy_all()
@@ -190,7 +191,7 @@ pub async fn legacy() -> Result<(), BoxError> {
                 .unwrap()
         })
         .await;
-        let ws = service(&db)?;
+        let ws = service(&db).await?;
         let routes = RouteTable::proxy_all().with(EventSourceRoute::new(&ws));
         let gateway = Gateway::new(
             Config {

@@ -1,5 +1,5 @@
 import { test, expect } from './fixtures/test';
-import { loginAsUser, apiToken, setFeature, psql } from './helpers';
+import { loginAsUser, psql } from './helpers';
 import { TEST_USERS } from './fixtures/test-data';
 
 /**
@@ -110,14 +110,11 @@ test.describe('Mail features smoke @user', () => {
     await expect(saveAll).toHaveAttribute('href', /\/attachments\.zip$/);
   });
 
-  test('summarize: the Assist menu opens the summary panel', async ({ page, request }) => {
+  test('summarize: the Assist menu opens the summary panel', async ({ page }) => {
     const subject = `E2E summarize probe ${ts}`;
     seedMessage(`e2e-summarize-${ts}`, subject, 'Body long enough to summarize.');
 
-    const adminToken = await apiToken(request, TEST_USERS.admin.email, TEST_USERS.admin.password);
-    await setFeature(request, adminToken, 'feature.assist', true);
-
-    await loginAsUser(page); // fresh session picks up the now-enabled capability
+    await loginAsUser(page);
     await page.getByRole('navigation', { name: 'Main navigation' }).getByRole('button', { name: 'Mail' }).click();
     await page.getByRole('button', { name: new RegExp(`message from .*${subject}`) }).click();
     await expect(page.getByRole('heading', { name: subject })).toBeVisible({ timeout: 10000 });
@@ -125,8 +122,6 @@ test.describe('Mail features smoke @user', () => {
     await page.getByRole('button', { name: 'Assist' }).click();
     await page.getByRole('menuitem', { name: 'Summarize' }).click();
     await expect(page.getByRole('region', { name: 'Summary' })).toBeVisible({ timeout: 10000 });
-
-    await setFeature(request, adminToken, 'feature.assist', false);
   });
 
   test('sort: changing the sort property and direction re-queries the list', async ({ page }) => {

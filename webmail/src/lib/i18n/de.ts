@@ -1710,6 +1710,15 @@ const de: Record<string, string> = {
 
   // admin.features
   "admin.features": "Funktionen",
+  "admin.features.categories": "Einstellungskategorien",
+  "admin.features.category_unknown": "Unbekannte Einstellungen",
+  "admin.features.category_protocol": "Protokolle",
+  "admin.features.category_workload": "Arbeitslasten",
+  "admin.features.category_security_policy": "Sicherheitsrichtlinien",
+  "admin.features.readiness_ready": "Bereit",
+  "admin.features.readiness_unavailable": "Nicht verfügbar",
+  "admin.features.readiness_unknown": "Unbekannt",
+  "admin.features.sidecar_status": "{name} · {status}",
   "admin.features.title": "Funktionsschalter",
   "admin.features.subtitle": "Systemfunktionen aktivieren oder deaktivieren",
   "admin.features.toggle": "Umschalten",
@@ -1718,7 +1727,7 @@ const de: Record<string, string> = {
   "admin.features.no_features": "Keine Funktionsschalter verfügbar",
   "admin.features.config": "Konfiguration",
   "admin.features.runtime_scope":
-    "Gespeicherter Zustand und effektiver Wert dieses Gateways. Der Zustand des Authentifizierungsdienstes wird separat gemeldet.",
+    "Prüfen Sie, wie sich jede Einstellung auf den Zugriff auswirkt und welche Dienste sie benötigt.",
   "admin.features.loading": "Funktionen werden geladen…",
   "admin.features.load_failed": "Funktionen konnten nicht geladen werden",
   "admin.features.presets": "Funktionsvorlagen",
@@ -3438,9 +3447,6 @@ const de: Record<string, string> = {
   "offline.e5.admin.source_policy": "Richtlinie {policy} ({scope})",
   "offline.e5.admin.on": "Ein",
   "offline.e5.admin.off": "Aus",
-  "offline.e5.admin.sync_mode.off": "Aus",
-  "offline.e5.admin.sync_mode.observe": "Nur Beobachtung",
-  "offline.e5.admin.sync_mode.execute": "Aktiv",
 
   // ── CA-1 F1: Policy editor — grant-array builder + PromoteDialog + ImpactCard + trash ──
   "admin.ca.promote.title_safe": "Diese Richtlinie durchsetzen?",
@@ -3836,6 +3842,9 @@ const de: Record<string, string> = {
   "admin.offline.field.enabled": "Aktiviert",
   "admin.offline.enabled_caption":
     'Wenn deaktiviert, gewährt diese Schicht niemals Offline-Zugriff — kann aber dennoch über „Genehmigung erforderlich" ablehnen.',
+  "admin.offline.field.background_allowed": "Hintergrundsynchronisierung erlauben",
+  "admin.offline.field.network_limit": "Netzwerkgrenze für automatische Aktualisierung",
+  "admin.offline.field.attachment_limit": "Grenze für das Vorabladen von Anhängen",
   "admin.offline.field.max_days": "Max. Offline-Tage",
   "admin.offline.max_days_hint":
     "0 = kein Offline-Cache. Das gerätespezifische Fenster wird auf diesen Wert begrenzt.",
@@ -3870,9 +3879,9 @@ const de: Record<string, string> = {
   "admin.offline.explainer.gate_master": "Org-Hauptschalter",
   "admin.offline.explainer.gate_policy": "Richtlinie aktiviert",
   "admin.offline.explainer.gate_optin": "Benutzer hat zugestimmt",
-  "admin.offline.explainer.gate_device": "Gerät genehmigt",
+  "admin.offline.explainer.gate_device": "Genehmigung, falls erforderlich",
   "admin.offline.explainer.gate_caption":
-    "Alle vier müssen zutreffen, damit ein Gerät E-Mails zwischenspeichern kann.",
+    "Das Gerät muss die Anforderungen der geltenden Richtlinie erfüllen.",
   "admin.offline.explainer.effective": "Aktiv",
   "admin.offline.explainer.off_org": "Offline organisationsweit deaktiviert",
   "admin.offline.explainer.window_math":

@@ -503,6 +503,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/admin/offline/enabled": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /** Report retirement of the global offline switch */
+        put: operations["RetiredOfflineSwitch_setOfflineEnabled"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/admin/outbound-tls-policy": {
         parameters: {
             query?: never;
@@ -604,6 +621,38 @@ export interface paths {
         post?: never;
         /** @description Remove a user from an admin role. */
         delete: operations["AdminRolesApi_removeRoleMember"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/admin/switches": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["AdminSwitchesApi_listSwitches"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/admin/switches/{key}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put: operations["AdminSwitchesApi_updateSwitch"];
+        post?: never;
+        delete?: never;
         options?: never;
         head?: never;
         patch?: never;
@@ -2818,6 +2867,23 @@ export interface components {
             permissions?: string[];
             domainScope?: number | null;
         };
+        "Admin.AdminSwitch": {
+            key: string;
+            category: components["schemas"]["Admin.SwitchCategory"];
+            displayGroup: string;
+            description: string;
+            impact: string;
+            enabled: boolean;
+            storedEnabled: boolean | null;
+            defaultEnabled: boolean;
+            gatewayEffective: boolean;
+            gatewaySource: components["schemas"]["Admin.SwitchSource"];
+            changeMode: components["schemas"]["Admin.SwitchChangeMode"];
+            disableBehavior: components["schemas"]["Admin.SwitchDisableBehavior"];
+            dependencies: string[];
+            confirmationRequired: boolean;
+            sidecars: components["schemas"]["Admin.SwitchSidecar"][];
+        };
         "Admin.EffectivePermSource": {
             /** Format: int64 */
             roleGroupId: number;
@@ -3049,6 +3115,25 @@ export interface components {
             violationType: string;
             subject: string;
             detail: string;
+        };
+        /** @enum {string} */
+        "Admin.SwitchCategory": "protocol" | "workload" | "security_policy";
+        /** @enum {string} */
+        "Admin.SwitchChangeMode": "live" | "disconnect-live-clients";
+        /** @enum {string} */
+        "Admin.SwitchDisableBehavior": "immediate" | "stop-admission-drain-existing";
+        /** @enum {string} */
+        "Admin.SwitchReadiness": "ready" | "unavailable" | "unknown";
+        "Admin.SwitchSidecar": {
+            name: components["schemas"]["Admin.SwitchSidecarName"];
+            status: components["schemas"]["Admin.SwitchReadiness"];
+        };
+        /** @enum {string} */
+        "Admin.SwitchSidecarName": "LiveKit" | "Egress" | "Valkey" | "FunASR" | "Collabora";
+        /** @enum {string} */
+        "Admin.SwitchSource": "database" | "environment" | "default";
+        "Admin.SwitchUpdate": {
+            enabled: boolean;
         };
         /** @description Metadata-only org-wide agent audit entry within admin reach. */
         "Agent.AdminAgentAuditEntry": {
@@ -4852,6 +4937,12 @@ export interface components {
         };
         "Drive.DriveTrashListResponse": {
             items: components["schemas"]["Drive.DriveTrashItem"][];
+        };
+        /** @description One bounded, ACL-filtered folder listing at the space journal head. */
+        "Drive.DriveTreePage": {
+            nodes: components["schemas"]["Drive.DriveNode"][];
+            head: string;
+            hasMore: boolean;
         };
         "Drive.DriveVersion": {
             /** Format: int64 */
@@ -7855,6 +7946,48 @@ export interface operations {
             };
         };
     };
+    RetiredOfflineSwitch_setOfflineEnabled: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": unknown;
+            };
+        };
+        responses: {
+            /** @description Access is unauthorized. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Access is forbidden. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Client error */
+            410: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+        };
+    };
     AdminOutboundTlsPolicyApi_getOutboundTlsPolicy: {
         parameters: {
             query?: never;
@@ -8493,6 +8626,143 @@ export interface operations {
             cookie?: never;
         };
         requestBody?: never;
+        responses: {
+            /** @description There is no content to send for this request, but the headers may be useful. */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The server could not understand the request due to invalid syntax. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Access is unauthorized. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Access is forbidden. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description The server cannot find the requested resource. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description The request conflicts with the current state of the server. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Service unavailable. */
+            503: {
+                headers: {
+                    "X-Operation-ID"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+        };
+    };
+    AdminSwitchesApi_listSwitches: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The request has succeeded. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Admin.AdminSwitch"][];
+                };
+            };
+            /** @description Access is unauthorized. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Access is forbidden. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+        };
+    };
+    AdminSwitchesApi_updateSwitch: {
+        parameters: {
+            query?: never;
+            header: {
+                "X-Audit-Reason": string;
+            };
+            path: {
+                key: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["Admin.SwitchUpdate"];
+            };
+        };
         responses: {
             /** @description There is no content to send for this request, but the headers may be useful. */
             204: {
@@ -9401,6 +9671,8 @@ export interface operations {
             query: {
                 space: number;
                 since: number;
+                limit?: number;
+                maxBytes?: number;
             };
             header?: never;
             path?: never;
@@ -13116,6 +13388,9 @@ export interface operations {
             query?: {
                 parent?: number;
                 deleted?: string;
+                limit?: number;
+                maxBytes?: number;
+                offset?: number;
             };
             header?: never;
             path: {
@@ -13131,7 +13406,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["Drive.DriveNode"][];
+                    "application/json": components["schemas"]["Drive.DriveTreePage"] | components["schemas"]["Drive.DriveNode"][];
                 };
             };
             /** @description The server could not understand the request due to invalid syntax. */

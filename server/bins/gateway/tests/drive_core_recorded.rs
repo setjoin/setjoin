@@ -1185,7 +1185,6 @@ async fn run(route: &str, case: &str, mutant: bool) -> Result<(), BoxError> {
     };
     let mut cut_task = None;
     let mut fixture_role = None;
-    let acl_flags=c.query("SELECT key,enabled FROM feature_toggles WHERE key IN('feature.drive_node_acl_reads','feature.drive_node_acl_writes')",&[]).await?;
     let toggle: bool = c
         .query_one(
             "SELECT enabled FROM feature_toggles WHERE key='feature.drive'",
@@ -1283,7 +1282,7 @@ async fn run(route: &str, case: &str, mutant: bool) -> Result<(), BoxError> {
             "empty-patch-state"=>body="{}".into(),
             "resync-state"=>{c.execute("DELETE FROM drive_changes WHERE space_id=$1",&[&space]).await?;},
             "rate-state"=>{c.query("SELECT rate_limit_check('drive:name-mutation:'||$1::bigint::text,120,1,5) FROM generate_series(1,121)",&[&a.user]).await?;},
-            "bound-state"=>{c.execute("UPDATE feature_toggles SET enabled=true WHERE key IN('feature.drive_node_acl_reads','feature.drive_node_acl_writes')",&[]).await?;c.execute("UPDATE drive_spaces SET acl_mode='acl' WHERE id=$1 AND owner_user_id=$2",&[&space,&a.user]).await?;let epoch:i64=c.query_one("SELECT epoch FROM drive_acl_generations WHERE space_id=$1",&[&space]).await?.get(0);path.push_str(&format!("&target={node}&aclEpoch={epoch}"));if route=="head_chunk"{c.query_one("SELECT drive_chunk_register_bound($1,$2,$3,$4,$5,$6)",&[&a.user,&space,&node,&epoch,&chunk_sha,&(CHUNK.len() as i32)]).await?;}},
+            "bound-state"=>{c.execute("UPDATE drive_spaces SET acl_mode='acl' WHERE id=$1 AND owner_user_id=$2",&[&space,&a.user]).await?;let epoch:i64=c.query_one("SELECT epoch FROM drive_acl_generations WHERE space_id=$1",&[&space]).await?.get(0);path.push_str(&format!("&target={node}&aclEpoch={epoch}"));if route=="head_chunk"{c.query_one("SELECT drive_chunk_register_bound($1,$2,$3,$4,$5,$6)",&[&a.user,&space,&node,&epoch,&chunk_sha,&(CHUNK.len() as i32)]).await?;}},
             "quota-admin-state"=>body=json!({"quotaBytes":1000000}).to_string(),
             "bad-quota-state"=>body=json!({"quotaBytes":"bad"}).to_string(),
             "move-failure-state"=>body=json!({"newName":"Must roll back","newParentId":-1}).to_string(),
@@ -1475,15 +1474,6 @@ async fn run(route: &str, case: &str, mutant: bool) -> Result<(), BoxError> {
     if let Some(role) = fixture_role {
         c.execute("DELETE FROM admin_role_groups WHERE id=$1", &[&role])
             .await?;
-    }
-    for flag in acl_flags {
-        let key: String = flag.get(0);
-        let value: bool = flag.get(1);
-        c.execute(
-            "UPDATE feature_toggles SET enabled=$2 WHERE key=$1",
-            &[&key, &value],
-        )
-        .await?;
     }
     fixture::remove(&c, &a).await?;
     fixture::remove(&c, &b).await?;
