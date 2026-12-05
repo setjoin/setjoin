@@ -1400,3 +1400,358 @@ async fn long_running_worker_sql_heartbeats_freely_and_excludes_legacy_advisory_
         .await?;
     Ok(())
 }
+
+#[derive(Default)]
+struct DummyRecoveryStore(Mutex<Vec<String>>);
+impl ObjectStore for DummyRecoveryStore {
+    fn remove<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async move {
+            self.0.lock().unwrap().push(key.to_owned());
+            Ok(())
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn schedule_runner_covers_batched_receipts_recovery_cleanup_and_chat_unfurl_reap(
+) -> Result<(), common::BoxError> {
+    let _serial = SERIAL.lock().await;
+    let Some(db) = Db::for_case("ws-full-schedule-coverage") else {
+        return Ok(());
+    };
+    let admin = db.connect().await?;
+
+    // Save/reset rust_operation_receipts_retain_days and clean previous rows.
+    let saved_cfg: Option<String> = admin
+        .query_opt(
+            "SELECT value::text FROM public.system_config WHERE key = 'rust_operation_receipts_retain_days'",
+            &[],
+        )
+        .await?
+        .map(|r| r.get(0));
+    admin
+        .execute(
+            "DELETE FROM public.system_config WHERE key = 'rust_operation_receipts_retain_days'",
+            &[],
+        )
+        .await?;
+    admin
+        .execute(
+            "DELETE FROM public.rust_operation_receipts WHERE command LIKE 'ws674.%'",
+            &[],
+        )
+        .await?;
+
+    // 1. Auto-registration of prune-rust-operation-receipts when cron:* is non-empty,
+    //    plus dispatch-scheduled-actions inclusion/exclusion based on work_queue_active.
+    let no_wq = setjoin_gateway::runtime::build_supervised_schedule_tasks(
+        true,
+        "cron:dispatch-scheduled-actions,cron:prune-greylist",
+        false,
+        None::<Arc<DummyRecoveryStore>>,
+    )?;
+    let no_wq_names: HashSet<&str> = no_wq.iter().map(|t| t.spec.task_name.as_str()).collect();
+    assert!(no_wq_names.contains("dispatch-scheduled-actions"));
+    assert!(no_wq_names.contains("prune-greylist"));
+    assert!(no_wq_names.contains("prune-rust-operation-receipts"));
+
+    let with_wq = setjoin_gateway::runtime::build_supervised_schedule_tasks(
+        true,
+        "cron:dispatch-scheduled-actions,cron:prune-greylist",
+        true,
+        None::<Arc<DummyRecoveryStore>>,
+    )?;
+    let with_wq_names: HashSet<&str> = with_wq.iter().map(|t| t.spec.task_name.as_str()).collect();
+    assert!(!with_wq_names.contains("dispatch-scheduled-actions"));
+    assert!(with_wq_names.contains("prune-rust-operation-receipts"));
+
+    let disabled = setjoin_gateway::runtime::build_supervised_schedule_tasks_with_extras(
+        false,
+        "cron:prune-greylist",
+        false,
+        None::<Arc<DummyRecoveryStore>>,
+        Some(Arc::new(DummyRecoveryStore::default())),
+        true,
+    )?;
+    assert!(disabled.is_empty());
+
+    // 2. Seed 10,005 expired receipts (>1 batch of 5,000) + 2 fresh receipts.
+    admin
+        .execute(
+            "INSERT INTO public.rust_operation_receipts (operation_id, family, command, committed_at)
+             SELECT ('67400000-0000-0000-0000-' || lpad(to_hex(g), 12, '0'))::uuid,
+                    'F21',
+                    'ws674.stale',
+                    now() - interval '45 days' - (g * interval '1 second')
+               FROM generate_series(1, 10005) AS g",
+            &[],
+        )
+        .await?;
+    admin
+        .execute(
+            "INSERT INTO public.rust_operation_receipts (operation_id, family, command, committed_at)
+             SELECT ('67410000-0000-0000-0000-' || lpad(to_hex(g), 12, '0'))::uuid,
+                    'F21',
+                    'ws674.fresh',
+                    now() - interval '1 day'
+               FROM generate_series(1, 2) AS g",
+            &[],
+        )
+        .await?;
+
+    // 3. Seed expired mail-recovery-cleanup chunk & expired chat_link_previews row.
+    let account = setjoin_conformance::fixture::account(&admin, "sched674").await?;
+    let incident: String = admin
+        .query_one("SELECT gen_random_uuid()::text", &[])
+        .await?
+        .get(0);
+    let session: String = admin
+        .query_one("SELECT gen_random_uuid()::text", &[])
+        .await?
+        .get(0);
+    let recovery_key = format!(
+        "recovery-quarantine/{incident}/{session}/{}/0-{}",
+        "a".repeat(64),
+        "b".repeat(64)
+    );
+    admin
+        .execute(
+            "INSERT INTO mail_recovery_incidents (id,installation_id,minimum_timeline,maximum_timeline,reason,opened_by,step_up_binding,expires_at,idempotency_key) \
+             VALUES ($1::text::uuid,gen_random_uuid(),1,1,'sched674',$2,decode(repeat('aa',32),'hex'),now()+interval '1 day',gen_random_uuid())",
+            &[&incident, &account.user],
+        )
+        .await?;
+    admin
+        .execute(
+            "INSERT INTO mail_recovery_upload_sessions (id,incident_id,mailbox_id,uploading_user_id,device_id,artifact_identity,lineage_sha256,raw_mime_sha256,eligibility,declared_size,total_declared_size,receipt,consented_at,expires_at,idempotency_key) \
+             VALUES ($1::text::uuid,$2::text::uuid,$3,$4,gen_random_uuid(),decode(repeat('aa',32),'hex'),decode(repeat('bb',32),'hex'),decode(repeat('cc',32),'hex'),'received',1,1,'{}',now(),now()-interval '1 minute',gen_random_uuid())",
+            &[&session, &incident, &account.mailbox, &account.user],
+        )
+        .await?;
+    admin
+        .execute(
+            "INSERT INTO mail_recovery_upload_items (session_id,item_id,role,sha256,declared_size) VALUES ($1::text::uuid,'raw','raw',decode(repeat('aa',32),'hex'),1)",
+            &[&session],
+        )
+        .await?;
+    admin
+        .execute(
+            "INSERT INTO mail_recovery_upload_chunks (session_id,item_id,start_offset,size_bytes,sha256,object_key) VALUES ($1::text::uuid,'raw',0,1,decode(repeat('bb',32),'hex'),$2)",
+            &[&session, &recovery_key],
+        )
+        .await?;
+
+    let preview_hash = "sched674_expired_preview_hash";
+    admin
+        .execute(
+            "INSERT INTO public.chat_link_previews (url_hash, url, title, fetched_at) \
+             VALUES ($1, 'https://sched674.example.test', 'stale', now() - interval '15 days') \
+             ON CONFLICT (url_hash) DO UPDATE SET fetched_at = EXCLUDED.fetched_at",
+            &[&preview_hash],
+        )
+        .await?;
+
+    let recovery_store = Arc::new(DummyRecoveryStore::default());
+    let tasks = setjoin_gateway::runtime::build_supervised_schedule_tasks_with_extras(
+        true,
+        "cron:prune-greylist",
+        false,
+        None::<Arc<DummyRecoveryStore>>,
+        Some(recovery_store.clone()),
+        true,
+    )?;
+    let runner = ScheduleRunner::new(
+        tasks,
+        ScheduleRunnerConfig {
+            claim_limit: 16,
+            ..Default::default()
+        },
+    );
+
+    let sup = WorkerSupervisor::boot(
+        SupervisorConfig::new(db.worker.as_deref().ok_or("DB_WORKER_DSN required")?)
+            .with_node_id("node-sched-674")
+            .with_drain_timeout(Duration::from_secs(5)),
+    )
+    .await?;
+    runner.register_all(&sup.ctx().schedule_store).await?;
+    admin
+        .execute(
+            "UPDATE public.worker_schedules SET next_due_at = now() - interval '1 second', lease_owner = NULL, lease_expires_at = NULL \
+             WHERE task_name IN ('prune-rust-operation-receipts', 'mail-recovery-cleanup', 'chat-unfurl-reap')",
+            &[],
+        )
+        .await?;
+
+    let claimed = runner.tick_once(sup.ctx()).await?;
+    assert!(claimed >= 3, "expected >=3 claimed tasks, got {claimed}");
+
+    let stale_left: i64 = admin
+        .query_one(
+            "SELECT count(*) FROM public.rust_operation_receipts WHERE command = 'ws674.stale'",
+            &[],
+        )
+        .await?
+        .get(0);
+    let fresh_left: i64 = admin
+        .query_one(
+            "SELECT count(*) FROM public.rust_operation_receipts WHERE command = 'ws674.fresh'",
+            &[],
+        )
+        .await?
+        .get(0);
+    assert_eq!(
+        stale_left, 0,
+        "ScheduleRunner must drain all 10,005 stale receipts across multiple batches"
+    );
+    assert_eq!(fresh_left, 2, "fresh receipts must survive");
+
+    assert_eq!(
+        recovery_store.0.lock().unwrap().as_slice(),
+        std::slice::from_ref(&recovery_key),
+        "mail-recovery-cleanup schedule hook must delete expired recovery chunk"
+    );
+    let chunks_left: i64 = admin
+        .query_one(
+            "SELECT count(*) FROM mail_recovery_upload_chunks WHERE session_id = $1::text::uuid",
+            &[&session],
+        )
+        .await?
+        .get(0);
+    assert_eq!(
+        chunks_left, 0,
+        "acknowledged recovery chunk must be removed"
+    );
+
+    let previews_left: i64 = admin
+        .query_one(
+            "SELECT count(*) FROM public.chat_link_previews WHERE url_hash = $1",
+            &[&preview_hash],
+        )
+        .await?
+        .get(0);
+    assert_eq!(
+        previews_left, 0,
+        "chat-unfurl-reap must delete expired link preview"
+    );
+
+    // 4. BZ040 error propagation on prune-rust-operation-receipts records last_outcome='error'.
+    admin
+        .execute(
+            "INSERT INTO public.system_config (key, value, encrypted, updated_at)
+             VALUES ('rust_operation_receipts_retain_days', '0', false, now())
+             ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+            &[],
+        )
+        .await?;
+    admin
+        .execute(
+            "UPDATE public.worker_schedules SET next_due_at = now() - interval '1 second', lease_owner = NULL, lease_expires_at = NULL \
+             WHERE task_name = 'prune-rust-operation-receipts'",
+            &[],
+        )
+        .await?;
+    let _ = runner.tick_once(sup.ctx()).await?;
+    let err_row = admin
+        .query_one(
+            "SELECT last_outcome, last_error FROM public.worker_schedules WHERE task_name = 'prune-rust-operation-receipts'",
+            &[],
+        )
+        .await?;
+    assert_eq!(
+        err_row.get::<_, Option<String>>(0).as_deref(),
+        Some("error")
+    );
+    assert!(
+        err_row
+            .get::<_, Option<String>>(1)
+            .as_deref()
+            .unwrap_or("")
+            .contains("BZ040"),
+        "expected BZ040 in last_error, got {:?}",
+        err_row.get::<_, Option<String>>(1)
+    );
+
+    sup.shutdown().await?;
+
+    // Cleanup.
+    let _ = admin
+        .execute(
+            "DELETE FROM public.rust_operation_receipts WHERE command LIKE 'ws674.%'",
+            &[],
+        )
+        .await;
+    match saved_cfg {
+        Some(val) => {
+            let _ = admin
+                .execute(
+                    "INSERT INTO public.system_config (key, value, encrypted, updated_at)
+                     VALUES ('rust_operation_receipts_retain_days', $1::text::jsonb, false, now())
+                     ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+                    &[&val],
+                )
+                .await;
+        }
+        None => {
+            let _ = admin
+                .execute(
+                    "DELETE FROM public.system_config WHERE key = 'rust_operation_receipts_retain_days'",
+                    &[],
+                )
+                .await;
+        }
+    }
+    let _ = admin
+        .execute(
+            "DELETE FROM public.worker_schedules WHERE task_name IN ('prune-greylist', 'prune-rust-operation-receipts', 'mail-recovery-cleanup', 'chat-unfurl-reap', 'prune-scope-revocations', 'prune-chat-changes')",
+            &[],
+        )
+        .await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn supervisor_config_reuses_injected_worker_pool_and_still_enforces_bypassrls(
+) -> Result<(), common::BoxError> {
+    let _serial = SERIAL.lock().await;
+    let Some(db) = Db::for_case("ws-injected-pool") else {
+        return Ok(());
+    };
+    let app_dsn = db
+        .app
+        .clone()
+        .ok_or("DB_APP_DSN (setjoin_app) is required for injected pool BYPASSRLS check")?;
+
+    // 1. Injected NOBYPASSRLS pool must STILL be refused fail-closed at boot.
+    let app_backed_pool = WorkerPool::from_dsn(&app_dsn, 2).map_err(|e| e.0)?;
+    let err = match WorkerSupervisor::boot(
+        SupervisorConfig::new("postgres://unused@127.0.0.1:1/unused")
+            .with_worker_pool(Some(app_backed_pool)),
+    )
+    .await
+    {
+        Ok(_) => return Err("injected NOBYPASSRLS pool must be refused at boot".into()),
+        Err(err) => err,
+    };
+    assert!(
+        err.contains("BYPASSRLS") && err.contains("mailctl schema provision-roles --write-dsns"),
+        "expected BYPASSRLS remediation message, got: {err}"
+    );
+
+    // 2. Injected BYPASSRLS WorkerPool succeeds even when config.worker_dsn is unused.
+    let injected = WorkerPool::from_dsn(db.worker.as_deref().ok_or("DB_WORKER_DSN required")?, 4)
+        .map_err(|e| e.0)?;
+    let sup = WorkerSupervisor::boot(
+        SupervisorConfig::new("postgres://unused@127.0.0.1:1/unused")
+            .with_node_id("node-injected-pool")
+            .with_drain_timeout(Duration::from_secs(3))
+            .with_worker_pool(Some(injected)),
+    )
+    .await?;
+    assert!(!sup.verified_role().is_empty());
+    sup.shutdown().await?;
+    Ok(())
+}

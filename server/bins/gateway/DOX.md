@@ -26,7 +26,11 @@ cron task transfers merely by being present in the catalog, and the
 executable starts only tasks named `RUST_WORKERS_ON=cron:<task>` (see
 [cron handover](../../DOX.md#cron-handover-per-task-locks)). Checks every second,
 catches up missed cron minutes, and cancels and joins work on lock loss or
-shutdown.
+shutdown. With `setjoind` schedule leases enabled, `ScheduleRunner` registers configured
+cron tasks and automatically drains expired operation receipts in batches of 5,000.
+Explicit `chat-unfurl-reap` and `mail-recovery-cleanup` entries run hourly on the
+supervisor's worker pool. The work-queue promoter takes precedence for
+`dispatch-scheduled-actions` when active.
 `RUST_WORKERS_ON=session-denylist-refresh` starts the Rust refresh/cache
 and direct listener in the gateway for the shared protocol-session registry. HTTP runtime
 admission (#405) always has a process-local cache; it reuses this explicitly configured

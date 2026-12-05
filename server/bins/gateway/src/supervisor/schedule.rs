@@ -88,28 +88,110 @@ impl Default for ScheduleRunnerConfig {
     }
 }
 
-/// Build the full 30-task cron catalog for [`ScheduleRunner`] (excluding
+/// Build a supervised [`ScheduledTask`] for any `cron_catalog` task name,
+/// preserving batched multi-transaction loop semantics for
+/// `prune-rust-operation-receipts` (#473) and bounded `WorkerPool` SQL
+/// execution for all other catalog tasks.
+pub fn scheduled_task_for_cron(name: &str, schedule_tz: &str) -> Result<ScheduledTask, String> {
+    let Some((spec_str, timeout_secs)) = crate::workers::go_task_spec(name) else {
+        return Err(format!("cron:{name} has no Rust implementation yet"));
+    };
+    let Some(&(_, sql, credential)) = crate::cron_catalog::CATALOG
+        .iter()
+        .find(|(task, ..)| *task == name)
+    else {
+        return Err(format!("cron:{name} has no Rust implementation yet"));
+    };
+    let cred = match credential {
+        Credential::Worker => ScheduleCredential::Worker,
+        Credential::Owner => ScheduleCredential::Owner,
+    };
+    let handler = if name == crate::cron_catalog::PRUNE_RECEIPTS_TASK {
+        let callback: ScheduleCallback = Arc::new(|task_ctx, _row, cancel| {
+            Box::pin(async move {
+                crate::cron_catalog::drain_rust_operation_receipts_pool(
+                    &task_ctx.pool,
+                    crate::cron_catalog::PRUNE_RECEIPTS_BATCH_SIZE,
+                    crate::cron_catalog::PRUNE_RECEIPTS_MAX_BATCHES,
+                    crate::cron_catalog::PRUNE_RECEIPTS_BUDGET,
+                    &cancel,
+                )
+                .await
+                .map(|_| ())
+            })
+        });
+        ScheduleHandler::Callback {
+            handler: callback,
+            safe_to_release: true,
+        }
+    } else {
+        ScheduleHandler::Sql {
+            sql,
+            credential: cred,
+        }
+    };
+    Ok(ScheduledTask {
+        spec: ScheduleSpec {
+            task_name: name.to_owned(),
+            schedule_spec: spec_str,
+            timeout_secs: timeout_secs.clamp(1, 600) as i32,
+            schedule_tz: schedule_tz.to_owned(),
+            credential: cred,
+        },
+        handler,
+    })
+}
+
+/// Supervised `mail-recovery-cleanup` schedule hook running over [`WorkerPool`].
+pub fn recovery_cleanup_scheduled_task<S: crate::recovery_worker::ObjectStore + 'static>(
+    store: Arc<S>,
+    schedule_tz: &str,
+) -> ScheduledTask {
+    let handler: ScheduleCallback = Arc::new(move |task_ctx, _row, cancel| {
+        let store = store.clone();
+        Box::pin(async move {
+            crate::recovery_worker::run_supervised_tick_with_pool(&task_ctx.pool, store, cancel)
+                .await
+        })
+    });
+    ScheduledTask {
+        spec: ScheduleSpec {
+            task_name: crate::recovery_worker::NAME.to_owned(),
+            schedule_spec: "@every 1h".to_owned(),
+            timeout_secs: crate::recovery_worker::SCHEDULE_TIMEOUT_SECS,
+            schedule_tz: schedule_tz.to_owned(),
+            credential: ScheduleCredential::Worker,
+        },
+        handler: ScheduleHandler::Callback {
+            handler,
+            safe_to_release: true,
+        },
+    }
+}
+
+/// Supervised `chat-unfurl-reap` schedule hook running over [`WorkerPool`].
+pub fn chat_unfurl_reap_scheduled_task(schedule_tz: &str) -> ScheduledTask {
+    ScheduledTask {
+        spec: ScheduleSpec {
+            task_name: "chat-unfurl-reap".to_owned(),
+            schedule_spec: "@every 1h".to_owned(),
+            timeout_secs: 60,
+            schedule_tz: schedule_tz.to_owned(),
+            credential: ScheduleCredential::Worker,
+        },
+        handler: ScheduleHandler::Sql {
+            sql: crate::chat_workers::REAP_EXPIRED_SQL,
+            credential: ScheduleCredential::Worker,
+        },
+    }
+}
+
+/// Build the full 31-task cron catalog for [`ScheduleRunner`] (excluding
 /// `dispatch-scheduled-actions`, which runs via the Wave 2.1 `WorkQueue` promoter).
 pub fn catalog_tasks(schedule_tz: &str) -> Vec<ScheduledTask> {
     crate::cron_catalog::supervised_tasks()
         .into_iter()
-        .filter_map(|(name, sql, cred)| {
-            let (spec_str, timeout_secs) = crate::workers::go_task_spec(name)?;
-            let credential = match cred {
-                Credential::Worker => ScheduleCredential::Worker,
-                Credential::Owner => ScheduleCredential::Owner,
-            };
-            Some(ScheduledTask {
-                spec: ScheduleSpec {
-                    task_name: name.to_owned(),
-                    schedule_spec: spec_str,
-                    timeout_secs: timeout_secs.clamp(1, 600) as i32,
-                    schedule_tz: schedule_tz.to_owned(),
-                    credential,
-                },
-                handler: ScheduleHandler::Sql { sql, credential },
-            })
-        })
+        .filter_map(|(name, _, _)| scheduled_task_for_cron(name, schedule_tz).ok())
         .collect()
 }
 
@@ -867,6 +949,20 @@ mod tests {
             tasks.len(),
             31,
             "all 31 non-dispatch catalog tasks registered"
+        );
+        let prune_receipts = tasks
+            .iter()
+            .find(|t| t.spec.task_name == crate::cron_catalog::PRUNE_RECEIPTS_TASK)
+            .expect("prune-rust-operation-receipts in catalog_tasks");
+        assert!(
+            matches!(
+                prune_receipts.handler,
+                ScheduleHandler::Callback {
+                    safe_to_release: true,
+                    ..
+                }
+            ),
+            "prune-rust-operation-receipts must use batched Callback handler"
         );
         for task in &tasks {
             assert!(

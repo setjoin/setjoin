@@ -38,6 +38,8 @@ pub struct RouteDeps {
     pub search_work_queue: Option<setjoin_workqueue::WorkQueue>,
     /// Effective HTTP listen address for loopback self-calls such as inbound message trace (#248).
     pub http_listen_addr: Option<String>,
+    /// Long-lived capability transaction factory (prepared for `setjoind` injection).
+    pub tx_factory: Option<setjoin_authz::principals::TxFactory>,
 }
 
 /// Build the HTTP route table and shared edge rate limiter.
@@ -203,6 +205,7 @@ async fn build_with_keys<K: KeySource + 'static>(
         search_facade,
         search_work_queue,
         http_listen_addr,
+        tx_factory,
     } = deps;
     let issuer = env("JWT_ISSUER").unwrap_or_else(|| "mailserver".into());
     eprintln!(
@@ -453,7 +456,8 @@ async fn build_with_keys<K: KeySource + 'static>(
     };
     // Go snapshots feature.caldav while mounting the listener. The process-local
     // timezone cache stays active in both processes until Go is deleted.
-    let cal_tx = crate::policy_composition::tx_factory_from_executors(&exec, None)
+    let cal_tx = tx_factory
+        .or_else(|| crate::policy_composition::tx_factory_from_executors(&exec, None))
         .ok_or_else(|| "CalDAV boot TxFactory unavailable".to_owned())?;
     let caldav = if setjoin_calendar::caldav_enabled(&cal_tx)
         .await

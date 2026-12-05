@@ -200,6 +200,91 @@ pub struct RecoveryCleanup<S> {
     store: Arc<S>,
 }
 
+/// Canonical worker name for recovery chunk cleanup (`RUST_WORKERS_ON` & `worker_schedules`).
+pub const NAME: &str = "mail-recovery-cleanup";
+/// Schedule timeout ceiling (seconds) registered in `worker_schedules` (<= 600s).
+pub const SCHEDULE_TIMEOUT_SECS: i32 = 300;
+
+/// Execute one bounded recovery upload cleanup tick using [`setjoin_pg::WorkerPool`]
+/// (`WorkerSupervisor` `ScheduleRunner` callback):
+/// 1. Commit `SELECT mail_recovery_uploads_expire()` (with deployment audit keys)
+///    before selecting eligible chunks;
+/// 2. Select up to 256 expired/aborted/rejected/deduplicated/quarantined chunks;
+/// 3. Delete each chunk from object storage and acknowledge in PostgreSQL.
+pub async fn run_supervised_tick_with_pool<S: ObjectStore>(
+    pool: &setjoin_pg::WorkerPool,
+    store: Arc<S>,
+    cancel: tokio_util::sync::CancellationToken,
+) -> Result<(), String> {
+    // Tx 1: expire uploads and commit before batch selection, preserving Go's
+    // separate transactions even if batch selection or object deletion fails.
+    recovery_cleanup_statement(pool, "SELECT mail_recovery_uploads_expire()", &[]).await?;
+    if cancel.is_cancelled() {
+        return Ok(());
+    }
+    let rows = pool
+        .run_read_only_pipelined(
+            None,
+            None,
+            "SELECT chunk.session_id::text, chunk.item_id, chunk.start_offset, chunk.object_key \
+             FROM mail_recovery_upload_chunks chunk \
+             JOIN mail_recovery_upload_sessions session ON session.id=chunk.session_id \
+             WHERE session.status IN ('quarantined','deduplicated','rejected','aborted','expired') \
+             ORDER BY chunk.created_at LIMIT 256",
+            &[],
+        )
+        .await
+        .map_err(|e| e.message)?;
+
+    let mut deferred = 0;
+    for row in rows {
+        if cancel.is_cancelled() {
+            break;
+        }
+        let key: &str = row.get(3);
+        if let Err(error) = store.remove(key).await {
+            eprintln!("recovery chunk cleanup deferred: {error}");
+            deferred += 1;
+            continue;
+        }
+        let session_id: &str = row.get(0);
+        let item_id: &str = row.get(1);
+        let offset: i64 = row.get(2);
+        if let Err(error) = recovery_cleanup_statement(
+            pool,
+            "SELECT mail_recovery_chunk_cleanup_complete($1::text::uuid,$2,$3,$4)",
+            &[
+                (&session_id, setjoin_pg::Type::TEXT),
+                (&item_id, setjoin_pg::Type::TEXT),
+                (&offset, setjoin_pg::Type::INT8),
+                (&key, setjoin_pg::Type::TEXT),
+            ],
+        )
+        .await
+        {
+            eprintln!("recovery chunk cleanup acknowledgement failed: {error}");
+            deferred += 1;
+        }
+    }
+    if deferred > 0 {
+        return Err(format!("recovery chunk cleanup deferred {deferred} chunks"));
+    }
+    Ok(())
+}
+
+async fn recovery_cleanup_statement(
+    pool: &setjoin_pg::WorkerPool,
+    sql: &'static str,
+    params: &[setjoin_pg::Param<'_>],
+) -> Result<(), String> {
+    let mut tx = pool.begin_read_write().await.map_err(|e| e.message)?;
+    if let Err(error) = tx.execute(sql, params).await {
+        let _ = tx.rollback().await;
+        return Err(error.message);
+    }
+    tx.commit().await.map_err(|e| e.message)
+}
+
 impl<S: ObjectStore> RecoveryCleanup<S> {
     pub fn new(db: WorkerDatabase, store: Arc<S>) -> Self {
         Self { db, store }

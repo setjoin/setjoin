@@ -4,15 +4,15 @@ use std::{future::Future, time::Duration};
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
+pub(crate) const REAP_EXPIRED_SQL: &str =
+    "DELETE FROM chat_link_previews WHERE fetched_at < now() - interval '14 days'";
+
 /// Frozen Go's complete one-statement transaction. Existing SQL triggers own
 /// image reference decrements and deferred object cleanup; no Rust GC loop.
 pub async fn reap(db: &WorkerDatabase) -> Result<(), Error> {
     db.connect()
         .await?
-        .query(
-            "DELETE FROM chat_link_previews WHERE fetched_at < now() - interval '14 days' RETURNING url_hash",
-            &[],
-        )
+        .query(REAP_EXPIRED_SQL, &[])
         .await
         .map_err(std::io::Error::other)?;
     Ok(())

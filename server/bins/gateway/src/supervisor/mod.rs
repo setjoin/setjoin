@@ -34,6 +34,9 @@ pub struct SupervisorConfig {
     pub listen_hub: Option<ListenHub>,
     pub drain_timeout: Duration,
     pub pool_size: usize,
+    /// Optional pre-constructed long-lived `WorkerPool` injected by `setjoind`
+    /// (`WorkerSupervisor::boot` still runs fail-closed `verify_bypassrls()`).
+    pub worker_pool: Option<WorkerPool>,
 }
 
 impl SupervisorConfig {
@@ -54,7 +57,13 @@ impl SupervisorConfig {
             listen_hub: None,
             drain_timeout: DEFAULT_SHUTDOWN_DEADLINE,
             pool_size: 16,
+            worker_pool: None,
         }
+    }
+
+    pub fn with_worker_pool(mut self, pool: Option<WorkerPool>) -> Self {
+        self.worker_pool = pool;
+        self
     }
 
     pub fn with_owner_dsn(mut self, dsn: Option<String>) -> Self {
@@ -217,9 +226,14 @@ impl WorkerSupervisor {
     /// Verify `BYPASSRLS` / superuser privilege on `config.worker_dsn` BEFORE
     /// spawning any worker task or signalling `READY=1`.
     pub async fn boot(config: SupervisorConfig) -> Result<Self, String> {
-        let mut pool = WorkerPool::from_dsn(&config.worker_dsn, config.pool_size.max(2))
-            .map_err(|e| format!("worker supervisor pool init failed: {}", e.0))?;
-        if !config.encryption_key.is_empty() || !config.audit_hmac_key.is_empty() {
+        let mut pool = match config.worker_pool {
+            Some(p) => p,
+            None => WorkerPool::from_dsn(&config.worker_dsn, config.pool_size.max(2))
+                .map_err(|e| format!("worker supervisor pool init failed: {}", e.0))?,
+        };
+        if !pool.has_audit_keys()
+            && (!config.encryption_key.is_empty() || !config.audit_hmac_key.is_empty())
+        {
             pool =
                 pool.with_audit_keys(config.encryption_key.clone(), config.audit_hmac_key.clone());
         }
@@ -297,13 +311,10 @@ impl WorkerSupervisor {
     pub async fn shutdown(mut self) -> Result<(), String> {
         let t0 = Instant::now();
         let hard_deadline = t0 + self.drain_timeout;
-        let coop_budget = if self.drain_timeout >= Duration::from_secs(30) {
-            Duration::from_secs(25)
-        } else {
-            self.drain_timeout
-                .mul_f64(25.0 / 30.0)
-                .max(Duration::from_millis(50))
-        };
+        // Database commit latency does not shrink with the configured deadline.
+        // Leave the normal five seconds for settlement, up to half a short drain.
+        let settle_budget = (self.drain_timeout / 2).min(Duration::from_secs(5));
+        let coop_budget = (self.drain_timeout - settle_budget).min(Duration::from_secs(25));
 
         // T0: Stop claiming new work/schedules immediately.
         self.ctx.cancel.cancel();
@@ -373,19 +384,33 @@ impl WorkerSupervisor {
                 let release_budget = hard_deadline
                     .saturating_duration_since(Instant::now())
                     .min(Duration::from_secs(3));
-                if !release_budget.is_zero() {
-                    let store = self.ctx.schedule_store.clone();
-                    let queue = self.ctx.work_queue.clone();
-                    let node_id = self.ctx.node_id.clone();
-                    let _ = tokio::time::timeout(release_budget, async move {
-                        for (task_name, token) in schedule_leases {
-                            let _ = store.release(&task_name, token, &node_id).await;
+                let release = async {
+                    for (task_name, token) in schedule_leases {
+                        if let Err(e) = self
+                            .ctx
+                            .schedule_store
+                            .release(&task_name, token, &self.ctx.node_id)
+                            .await
+                        {
+                            first_error.get_or_insert_with(|| {
+                                format!("release schedule {task_name}: {e}")
+                            });
                         }
-                        for (id, gen) in work_leases {
-                            let _ = queue.release(id, gen, &node_id).await;
+                    }
+                    for (id, generation) in work_leases {
+                        if let Err(e) = self
+                            .ctx
+                            .work_queue
+                            .release(id, generation, &self.ctx.node_id)
+                            .await
+                        {
+                            first_error
+                                .get_or_insert_with(|| format!("release work item {id}: {e}"));
                         }
-                    })
-                    .await;
+                    }
+                };
+                if tokio::time::timeout(release_budget, release).await.is_err() {
+                    first_error.get_or_insert_with(|| "worker lease release timed out".into());
                 }
             }
         }

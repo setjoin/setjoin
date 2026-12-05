@@ -55,3 +55,50 @@ fn workers_standalone_binds_no_listeners_and_drains_cleanly() {
         .expect("workers clean exit");
     assert!(status.success(), "expected exit 0, got {status}");
 }
+
+#[test]
+fn no_database_public_http_ignores_unused_pool_size() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (notify_path, socket) = common::bind_notify_socket(tmp.path());
+    let mut cmd = Command::new(common::setjoind_bin());
+    cmd.env_clear()
+        .arg("--subsystems=http")
+        .env("NOTIFY_SOCKET", notify_path)
+        .env("GATEWAY_LISTEN", common::free_addr().to_string())
+        .env("GATEWAY_DB_POOL", "unused");
+    let mut proc = common::OwnedChild::spawn(&mut cmd);
+    common::wait_notify(&socket, &mut proc, "READY=1", Duration::from_secs(10));
+    proc.send_sigterm();
+    assert!(proc.wait_exit(Duration::from_secs(10)).unwrap().success());
+}
+
+#[test]
+fn requested_maintenance_requires_worker_pool() {
+    for task in ["chat-unfurl-reap", "mail-recovery-cleanup"] {
+        let mut cmd = Command::new(common::setjoind_bin());
+        cmd.env_clear()
+            .arg("--subsystems=workers")
+            .env("RUST_WORKERS_ON", task);
+        let mut proc = common::OwnedChild::spawn(&mut cmd);
+        assert!(!proc
+            .wait_exit(Duration::from_secs(5))
+            .expect("worker boot refusal")
+            .success());
+        assert!(proc.read_stderr().contains("DB_WORKER_DSN"));
+    }
+}
+
+#[test]
+fn maintenance_checks_injected_worker_without_request_pool() {
+    let mut cmd = Command::new(common::setjoind_bin());
+    cmd.env_clear()
+        .arg("--subsystems=workers")
+        .env("DB_WORKER_DSN", common::app_db_dsn())
+        .env("RUST_WORKERS_ON", "chat-unfurl-reap");
+    let mut proc = common::OwnedChild::spawn(&mut cmd);
+    assert!(!proc
+        .wait_exit(Duration::from_secs(5))
+        .expect("worker role refusal")
+        .success());
+    assert!(proc.read_stderr().contains("lacks BYPASSRLS"));
+}
