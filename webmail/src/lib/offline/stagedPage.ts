@@ -63,9 +63,9 @@ import type { OfflineStore, StoredMessage } from './store';
 import { PageRollbackUnavailableError, RestoreAtomicityUnavailableError } from './storeErrors';
 
 export type StagedOp =
-	| { kind: 'merge-delta'; id: string; changed: Partial<StoredMessage>; serverVersion: number; postImage: StoredMessage }
+	| { kind: 'merge-delta'; id: string; changed: Partial<StoredMessage>; serverVersion: number; legacyWatermark?: number; postImage: StoredMessage }
 	| { kind: 'upsert'; message: StoredMessage; postImage: StoredMessage }
-	| { kind: 'delete'; id: string; postImage: null; expectedVersion?: number | null };
+	| { kind: 'delete'; id: string; postImage: null; expectedVersion?: number | null; expiredBefore?: number };
 
 /** Undo entry of one APPLIED operation (r6 merge-based rollback). */
 interface AppliedUndoEntry {
@@ -274,16 +274,20 @@ export function createStagedStore(underlying: OfflineStore, admit?: (operations:
 			// Never staged: retention is not part of a step page.
 			return underlying.deleteOutOfWindow(cutoffMs);
 		},
-		async deleteMessage(id) {
+		async deleteMessage(id, expiredBefore) {
 			const expectedVersion = admit ? (await effective(id))?.version ?? null : undefined;
-			admit?.([...ops, { kind: 'delete', id, postImage: null, expectedVersion }]);
-			ops.push({ kind: 'delete', id, postImage: null, expectedVersion });
+			admit?.([...ops, { kind: 'delete', id, postImage: null, expectedVersion, expiredBefore }]);
+			ops.push({ kind: 'delete', id, postImage: null, expectedVersion, expiredBefore });
 			overlay.set(id, null);
 		},
 		async mergeServerDelta(id, changed, serverVersion) {
 			const existing = await effective(id);
 			if (!existing) return 'absent';
-			if (serverVersion < (existing.version ?? 0)) return 'skipped';
+			// Older window scans stored receivedAt as the row watermark. Its exact
+			// timestamp can be rebased to the journal sequence inside the native CAS.
+			const legacyWatermark = existing.version === existing.receivedAt && existing.version > serverVersion
+				? existing.version : undefined;
+			if (serverVersion < (existing.version ?? 0) && legacyWatermark === undefined) return 'skipped';
 			const dirty = new Set(existing.dirtyFields ?? []);
 			const next: StoredMessage = clone(existing);
 			for (const key of Object.keys(changed) as (keyof StoredMessage)[]) {
@@ -292,8 +296,8 @@ export function createStagedStore(underlying: OfflineStore, admit?: (operations:
 				(next as unknown as Record<string, unknown>)[key] = changed[key];
 			}
 			next.version = serverVersion;
-			admit?.([...ops, { kind: 'merge-delta', id, changed: { ...changed }, serverVersion, postImage: clone(next) }]);
-			ops.push({ kind: 'merge-delta', id, changed: { ...changed }, serverVersion, postImage: clone(next) });
+			admit?.([...ops, { kind: 'merge-delta', id, changed: { ...changed }, serverVersion, legacyWatermark, postImage: clone(next) }]);
+			ops.push({ kind: 'merge-delta', id, changed: { ...changed }, serverVersion, legacyWatermark, postImage: clone(next) });
 			overlay.set(id, next);
 			return 'merged';
 		},

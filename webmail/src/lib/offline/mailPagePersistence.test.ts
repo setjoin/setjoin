@@ -252,6 +252,33 @@ describe('CQ-DP1 native page/checkpoint composition on real SQLite', () => {
 		expect((await f.store.getMessage('new-local'))?.tagIds).toEqual(['local']);
 	});
 
+	it('evicts expired dirty cache rows while preserving queued operations and rechecking concurrent arrival dates', async () => {
+		const f = await fixture();
+		f.sqlite.exec(`INSERT INTO messages(id, received_at, dirty_fields) VALUES ('expired',10,'["subject"]'),('refreshed',10,'[]');
+			INSERT INTO action_queue(type,payload,status) VALUES ('edit','{"id":"expired"}','pending')`);
+		await f.page.store.deleteMessage('expired', 20);
+		await f.page.store.deleteMessage('refreshed', 20);
+		f.sqlite.prepare('UPDATE messages SET received_at=30 WHERE id=?').run('refreshed');
+		await f.page.commit({version: 1, cursor: 'days:7:delta:state:5'});
+		expect(await f.store.getMessage('expired')).toBeNull();
+		expect(await f.store.getMessage('refreshed')).not.toBeNull();
+		expect(f.sqlite.prepare('SELECT COUNT(*) n FROM action_queue').get()).toEqual({n: 1});
+	});
+
+	it('rebases the exact legacy receivedAt watermark without replacing a newer local revision', async () => {
+		const f = await fixture();
+		const timestamp = Date.now();
+		for (const id of ['legacy','concurrent']) {
+			f.sqlite.prepare('INSERT INTO messages(id, received_at, subject, version) VALUES (?,?,?,?)')
+				.run(id, timestamp, 'old subject', timestamp);
+			expect(await f.page.store.mergeServerDelta(id, {subject: 'new subject'}, 42)).toBe('merged');
+		}
+		f.sqlite.prepare('UPDATE messages SET version=version+1 WHERE id=?').run('concurrent');
+		await f.page.commit({version: 1, cursor: 'days:7:delta:state:42'});
+		expect(await f.store.getMessage('legacy')).toMatchObject({subject: 'new subject', version: 42});
+		expect(await f.store.getMessage('concurrent')).toMatchObject({subject: 'old subject', version: timestamp+1});
+	});
+
 	it('records one finite nonretryable storage refusal through the actual coordinator', async () => {
 		const f = await fixture();
 		let fetched = 0;
