@@ -3,6 +3,8 @@ import type { Session } from 'electron';
 import { attachmentMintPath, downloadAttachmentRange, type AttachmentRange } from '../../../../../webmail/src/lib/offline/attachmentRange.js';
 import { enrolledGatewayOrigin } from '../mam';
 import type { NativeBinding } from '../native';
+import { readNativeMail } from './mailRead';
+import type { NativeMailRead } from '../../../../../webmail/src/lib/native/mailRead.js';
 import type { HandlerMap } from './db';
 
 export function makeAttachmentTransferHandlers(native: NativeBinding, session: Session): HandlerMap {
@@ -16,24 +18,34 @@ export function makeAttachmentTransferHandlers(native: NativeBinding, session: S
 		return { origin, ath: createHash('sha256').update(cookies[0].value).digest('base64url') };
 	}
 
+	async function run<T>(id: unknown, origin: unknown, work: (origin: () => string, signal: AbortSignal) => Promise<T>): Promise<T> {
+		if (typeof id !== 'string' || !/^[a-z0-9-]{36}$/.test(id) || active.has(id)) throw new Error('invalid mail request id');
+		const controller = new AbortController();
+		active.set(id, controller);
+		const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(30_000)]);
+		const requireOrigin = () => {
+			signal.throwIfAborted();
+			const approved = enrolledGatewayOrigin(native);
+			if (approved !== origin) throw new Error('native attachment server changed');
+			return approved;
+		};
+		try {
+			return await work(requireOrigin, signal);
+		} finally {
+			active.delete(id);
+		}
+	}
+
 	return {
 		attachment_transfer_context: context,
-		attachment_transfer_read: async (id, origin, range, proof) => {
-			if (typeof id !== 'string' || !/^[a-z0-9-]{36}$/.test(id) || active.has(id) ||
-				!range || typeof range !== 'object' || (proof !== undefined && typeof proof !== 'string')) {
+		native_mail_read: (id, origin, request) =>
+			run(id, origin, (approved, signal) => readNativeMail(session, approved(), request as NativeMailRead, signal)),
+		attachment_transfer_read: (id, origin, range, proof) => {
+			if (!range || typeof range !== 'object' || (proof !== undefined && typeof proof !== 'string')) {
 				throw new Error('invalid attachment transfer');
 			}
-			const controller = new AbortController();
-			active.set(id, controller);
-			const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(30_000)]);
-			try {
-				const requireOrigin = () => {
-					signal.throwIfAborted();
-					const approved = enrolledGatewayOrigin(native);
-					if (approved !== origin) throw new Error('native attachment server changed');
-					return approved;
-				};
-				return await downloadAttachmentRange(requireOrigin(), range as AttachmentRange, signal,
+			return run(id, origin, (requireOrigin, signal) =>
+				downloadAttachmentRange(requireOrigin(), range as AttachmentRange, signal,
 					(url, init) => {
 						const headers = new Headers(init.headers);
 						if (proof) headers.set('DPoP', proof);
@@ -42,10 +54,7 @@ export function makeAttachmentTransferHandlers(native: NativeBinding, session: S
 					(url, init) => {
 						requireOrigin();
 						return session.fetch(url, init);
-					});
-			} finally {
-				active.delete(id);
-			}
+					}));
 		},
 		attachment_transfer_cancel: id => {
 			if (typeof id === 'string') active.get(id)?.abort();

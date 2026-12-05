@@ -1,3 +1,4 @@
+import type { NativeMailRead, NativeMailReply } from './mailRead';
 import type { AttachmentRange } from '../offline/attachmentRange';
 
 export const BRIDGE_VERSION = 1;
@@ -317,6 +318,7 @@ export interface RecoveryBlobBridge {
 export interface AttachmentTransferBridge {
   context(): Promise<{ origin: string; ath: string }>;
   read(id: string, origin: string, range: AttachmentRange, proof?: string): Promise<Uint8Array>;
+  mailRead?(id: string, origin: string, request: NativeMailRead): Promise<NativeMailReply>;
   cancel(id: string): Promise<void>;
 }
 

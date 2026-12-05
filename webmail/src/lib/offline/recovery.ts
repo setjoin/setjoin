@@ -392,6 +392,29 @@ async function* responseChunks(response: Response): AsyncIterable<Uint8Array> {
   }
 }
 
+/** Older explicit captures consume a stream. File IPC carries one bounded range at a time. */
+async function* recoverySourceChunks(path: string, size: number, etag?: string): AsyncIterable<Uint8Array> {
+  if (location.protocol !== "file:") {
+    yield* responseChunks(await fetchRecoveryBytes(path));
+    return;
+  }
+  for (let start = 0; start < size; start += RECOVERY_CHUNK_BYTES) {
+    const end = Math.min(start + RECOVERY_CHUNK_BYTES, size) - 1;
+    const headers: Record<string, string> = { Range: `bytes=${start}-${end}` };
+    if (etag) headers["If-Match"] = etag;
+    const response = await fetchRecoveryBytes(path, undefined, headers);
+    const received = response.headers.get("ETag");
+    if (response.status !== 206 || !received || !/^"[!#-~]{1,250}"$/.test(received) || (etag && received !== etag) ||
+      response.headers.get("Content-Range") !== `bytes ${start}-${end}/${size}` ||
+      response.headers.get("Content-Length") !== String(end - start + 1) ||
+      ![null, "identity"].includes(response.headers.get("Content-Encoding"))) throw new Error("invalid recovery byte range");
+    etag = received;
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    if (bytes.byteLength !== end - start + 1) throw new Error("incomplete recovery byte range");
+    yield bytes;
+  }
+}
+
 export function recoveryArtifactFromReceipt<T extends RecoverySource>(
   item: RecoveryReceiptResponse["list"][number], sources: T[],
 ): Omit<RecoveryArtifactInput, "sources"> & { sources: T[] } {
@@ -434,26 +457,27 @@ export async function captureRecoveryMessages(
   const response = await recoveryReceiptGet(ids, accountId);
   const out: Array<{ id: string; status: "covered" | "already-covered" }> = [];
   for (const item of response.list) {
-    const rawResponse = await fetchRecoveryBytes(item.raw.url);
+    if (item.receipt.claims.accountId !== accountId || !ids.includes(item.id) || item.receipt.claims.originalMessageId !== item.id) {
+      throw new Error("recovery receipt scope mismatch");
+    }
     const sources: RecoveryByteSource[] = [
       {
         itemId: "raw",
         role: "raw",
         sha256: item.raw.sha256,
         size: Number(item.raw.size),
-        bytes: responseChunks(rawResponse),
+        bytes: recoverySourceChunks(location.protocol === "file:" ?
+          `/jmap/recovery-raw/${encodeURIComponent(accountId)}/${encodeURIComponent(item.id)}` : item.raw.url, Number(item.raw.size)),
       },
     ];
     for (const blob of item.blobs) {
-      const blobResponse = await fetchRecoveryBytes(
-        `/jmap/download/${encodeURIComponent(accountId)}/${encodeURIComponent(blob.blobId)}/recovery.bin?type=application/octet-stream`,
-      );
+      const path = `/jmap/download/${encodeURIComponent(accountId)}/${encodeURIComponent(blob.blobId)}/recovery.bin?type=application/octet-stream`;
       sources.push({
         itemId: blob.blobId,
         role: blob.role,
         sha256: blob.sha256,
         size: Number(blob.size),
-        bytes: responseChunks(blobResponse),
+        bytes: recoverySourceChunks(path, Number(blob.size), `"${blob.sha256}"`),
       });
     }
     const status = await captureRecoveryArtifact(
