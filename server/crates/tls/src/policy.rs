@@ -167,19 +167,31 @@ pub fn client_provider() -> Arc<CryptoProvider> {
 }
 
 /// Build a hot-reloading `ServerConfig` backed by [`crate::ReloadingPem`]
-/// and Setjoin's centralized standard listener policy with explicit PQC toggle.
-pub fn reloading_server_config_with_pqc(
+/// and Setjoin's centralized standard listener policy with explicit PQC toggle
+/// so callers such as HTTP/ALPN listeners can customize ALPN before wrapping
+/// in `Arc`.
+pub fn reloading_server_config_raw(
     cert: &Path,
     key: &Path,
     pqc: bool,
-) -> Result<Arc<ServerConfig>, String> {
+) -> Result<ServerConfig, String> {
     let resolver = Arc::new(crate::ReloadingPem::load(cert, key)?);
     let config = ServerConfig::builder_with_provider(standard_server_provider_with_pqc(pqc))
         .with_protocol_versions(&[&TLS12, &TLS13])
         .map_err(|e| format!("TLS protocol versions: {e}"))?
         .with_no_client_auth()
         .with_cert_resolver(resolver);
-    Ok(Arc::new(config))
+    Ok(config)
+}
+
+/// Build a hot-reloading `ServerConfig` backed by [`crate::ReloadingPem`]
+/// and Setjoin's centralized standard listener policy with explicit PQC toggle.
+pub fn reloading_server_config_with_pqc(
+    cert: &Path,
+    key: &Path,
+    pqc: bool,
+) -> Result<Arc<ServerConfig>, String> {
+    reloading_server_config_raw(cert, key, pqc).map(Arc::new)
 }
 
 /// Build a hot-reloading `ServerConfig` backed by [`crate::ReloadingPem`]

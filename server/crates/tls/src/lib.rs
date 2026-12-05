@@ -11,8 +11,9 @@ pub use policy::{
     aes_gcm_hardware, classical_client_provider, client_provider, client_provider_with_pqc,
     federation_provider, federation_provider_with_pqc, hybrid_client_provider,
     install_default_provider, pqc_enabled, pqc_enabled_from, reloading_server_config,
-    reloading_server_config_with_pqc, server_provider, server_provider_with_pqc,
-    signature_verification_algorithms, standard_server_provider, standard_server_provider_with_pqc,
+    reloading_server_config_raw, reloading_server_config_with_pqc, server_provider,
+    server_provider_with_pqc, signature_verification_algorithms, standard_server_provider,
+    standard_server_provider_with_pqc,
 };
 pub use reloading_pem::{
     validate_pem_pair, ReloadingPem, DEFAULT_CHECK_INTERVAL, DEFAULT_FAILURE_COOLDOWN,

@@ -71,14 +71,11 @@ pub fn load_reloading_tls_config_with_pqc(
     key_path: &str,
     pqc: bool,
 ) -> Result<tokio_rustls::TlsAcceptor, String> {
-    let resolver = Arc::new(setjoin_tls::ReloadingPem::load(cert_path, key_path)?);
-    let mut tls = tokio_rustls::rustls::ServerConfig::builder_with_provider(
-        setjoin_tls::standard_server_provider_with_pqc(pqc),
-    )
-    .with_safe_default_protocol_versions()
-    .map_err(|e| format!("auth TLS protocol config: {e}"))?
-    .with_no_client_auth()
-    .with_cert_resolver(resolver);
+    let mut tls = setjoin_tls::reloading_server_config_raw(
+        std::path::Path::new(cert_path),
+        std::path::Path::new(key_path),
+        pqc,
+    )?;
     tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     Ok(tokio_rustls::TlsAcceptor::from(Arc::new(tls)))
 }
@@ -376,7 +373,6 @@ impl AuthServer {
         config: Config,
         unified: bool,
     ) -> Result<Self, String> {
-        setjoin_tls::install_default_provider();
         let http = Arc::new(setjoin_identity::rp::SafeHttp::new()?);
         boxed(|| Self::load_inner(exec, worker_exec, config, http, unified)).await
     }
