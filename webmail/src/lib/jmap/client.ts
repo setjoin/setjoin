@@ -2,6 +2,7 @@
 import { httpRequest, typedFetch } from "$lib/http";
 import { attachDeviceProofHeaders } from "$lib/native/deviceProof";
 import { hasCapability } from "$lib/native";
+import { isRecoverySourcePath } from "$lib/native/mailRead";
 import { deviceBlock } from "$lib/stores/deviceBlock";
 import type {
   JmapSession,
@@ -691,6 +692,19 @@ export async function fetchRecoveryBytes(
   }
   if (typeof location === "undefined") {
     throw new Error("Recovery download failed");
+  }
+  if (location.protocol === "file:") {
+    // Compare the supplied text before URL normalization. The capture adapter
+    // builds canonical paths; older receipts may carry the enrolled absolute URL.
+    let path = url;
+    let nativeReceiptOrigin: string | undefined;
+    if (!url.startsWith("/")) {
+      nativeReceiptOrigin = new URL(url).origin;
+      if (!url.startsWith(nativeReceiptOrigin + "/")) throw new Error("Recovery download failed");
+      path = url.slice(nativeReceiptOrigin.length);
+    }
+    if (!isRecoverySourcePath(path)) throw new Error("Recovery download failed");
+    return httpRequest(path, { nativeReceiptOrigin, signal, headers, redirect: "error", allowStatuses: [412, 416], credentials: "include" });
   }
   const resolved = new URL(url, location.origin);
   if (resolved.origin !== location.origin) {
