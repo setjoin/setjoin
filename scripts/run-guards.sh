@@ -195,7 +195,9 @@ else
     for ((w = 0; w < n_workers; w++)); do
       (
         for idx in "${non_db_guards[@]}"; do
-          mkdir "$WORK/claim.$idx" 2>/dev/null || continue
+          # Ubuntu's uutils mkdir can report success to two concurrent creators.
+          # Bash noclobber exclusively creates this regular file for one worker.
+          (set -C; : > "$WORK/claim.$idx") 2>/dev/null || continue
           run_one_guard "${all_guards[$idx]}" "$WORK/$idx.status" > "$WORK/$idx.log" 2>&1
         done
       ) &
