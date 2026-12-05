@@ -74,17 +74,36 @@ fn no_database_public_http_ignores_unused_pool_size() {
 
 #[test]
 fn requested_maintenance_requires_worker_pool() {
-    for task in ["chat-unfurl-reap", "mail-recovery-cleanup"] {
+    for task in [
+        "chat-unfurl-reap",
+        "mail-recovery-cleanup",
+        "cron:prune-rust-operation-receipts",
+        "cron:prune-greylist",
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let (notify_path, socket) = common::bind_notify_socket(tmp.path());
         let mut cmd = Command::new(common::setjoind_bin());
         cmd.env_clear()
             .arg("--subsystems=workers")
-            .env("RUST_WORKERS_ON", task);
+            .env("RUST_WORKERS_ON", task)
+            .env("NOTIFY_SOCKET", notify_path);
         let mut proc = common::OwnedChild::spawn(&mut cmd);
         assert!(!proc
             .wait_exit(Duration::from_secs(5))
             .expect("worker boot refusal")
             .success());
-        assert!(proc.read_stderr().contains("DB_WORKER_DSN"));
+        assert!(proc.read_stderr().contains("DB_WORKER_DSN"), "{task}");
+        let mut message = [0; 512];
+        loop {
+            match socket.recv(&mut message) {
+                Ok(n) => assert!(
+                    !String::from_utf8_lossy(&message[..n]).contains("READY=1"),
+                    "{task}"
+                ),
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(err) => panic!("notify socket: {err}"),
+            }
+        }
     }
 }
 
