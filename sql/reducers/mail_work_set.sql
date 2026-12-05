@@ -1,5 +1,6 @@
 -- Mailbox/thread-scoped shared-work authority. Folder/tag mutations never
 -- participate, so one thread retains one work row across every view.
+-- audit: MUST
 CREATE OR REPLACE FUNCTION mail_work_set(
   p_mailbox_id bigint,
   p_actor_user_id bigint,
@@ -19,9 +20,6 @@ DECLARE v_mailbox mailboxes%ROWTYPE; v_existing mail_work_operations%ROWTYPE;
   v_is_full boolean; v_event_type text; v_event_id uuid:=gen_random_uuid();
   v_state bigint; v_target_ok boolean; v_policy jsonb; v_first_activity timestamptz;
 BEGIN
-  IF NOT COALESCE((SELECT enabled FROM feature_toggles WHERE key='feature.shared_mail_work'),false) THEN
-    RAISE EXCEPTION 'shared mail work is disabled' USING ERRCODE='BZ300';
-  END IF;
   IF p_operation_id IS NULL OR p_action NOT IN ('claim','assign','status','due','handoff')
      OR p_expected_generation<0 OR p_request_digest!~'^[0-9a-f]{64}$'
      OR p_thread_id IS NULL OR octet_length(p_thread_id) NOT BETWEEN 1 AND 256
@@ -146,8 +144,7 @@ BEGIN
       'recipientUserIds',CASE WHEN v_work.assignee_user_id IS NULL THEN '[]'::jsonb
         ELSE jsonb_build_array(v_work.assignee_user_id::text) END)
   FROM unnest(ARRAY['push','digest','metric']||CASE WHEN v_event_type IN
-    ('claimed','assigned','reassigned','handed_off','completed') AND COALESCE(
-      (SELECT enabled FROM feature_toggles WHERE key='feature.shared_mail_integrations'),false)
+    ('claimed','assigned','reassigned','handed_off','completed')
     THEN ARRAY['webhook'] ELSE ARRAY[]::text[] END) k;
   PERFORM audit_write(p_actor_user_id,'mail_work_'||v_event_type,'mailbox',p_mailbox_id,
     v_before,v_after,NULL::inet,p_reason,'core');

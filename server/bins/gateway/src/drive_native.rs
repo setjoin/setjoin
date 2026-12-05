@@ -149,7 +149,15 @@ impl<K: KeySource + 'static> Intercept for NativeTokenRoute<K> {
             let source = match source {
                 Some(source) => source,
                 None if crate::dav_auth::has_scheme(r.headers(), b"Basic ") => {
-                    match basic.authenticate(&exec, &mut r, &context).await {
+                    match basic
+                        .authenticate_surface(
+                            &exec,
+                            setjoin_authz::policy_gate::ProtocolSurface::DriveNativeToken,
+                            &mut r,
+                            &context,
+                        )
+                        .await
+                    {
                         Ok(user) => push::PushIdentity::from_basic(user.user_id, user.email),
                         Err(resp) => return resp,
                     }

@@ -9,8 +9,6 @@ SELECT has_function(
 
 INSERT INTO domains(name,is_local) VALUES('mk.test',true)
 ON CONFLICT(name) DO UPDATE SET is_local=true;
-UPDATE feature_toggles SET enabled=true WHERE key='feature.identity_model_v2';
-UPDATE feature_toggles SET enabled=true WHERE key='feature.identity_transitions';
 
 CREATE TEMP TABLE it_fixture(key TEXT PRIMARY KEY,value TEXT NOT NULL);
 CREATE FUNCTION pg_temp.identity_transition_test_elevation(
@@ -355,17 +353,8 @@ VALUES(
  1,
  (SELECT value::bigint FROM it_fixture WHERE key='actor')
 );
-UPDATE feature_toggles SET enabled=false WHERE key='feature.cae_runtime';
-SELECT throws_ok($$
- SELECT identity_transition_preview(
-  (SELECT value::bigint FROM it_fixture WHERE key='actor'),
-  (SELECT value::bigint FROM it_fixture WHERE key='scim_user'),
-  'transition before live revocation enforcement',
-  gen_random_uuid()
- )
-$$,'BZ234','identity transition admission prerequisites are disabled',
- 'transition admission fails closed while CAE denylist enforcement is off');
-UPDATE feature_toggles SET enabled=true WHERE key='feature.cae_runtime';
+SELECT is(feature_registry_classify('feature.cae_runtime'), 'unknown',
+ 'feature.cae_runtime retired in V311 (always enforced)');
 INSERT INTO it_fixture
 SELECT 'preview',identity_transition_preview(
  (SELECT value::bigint FROM it_fixture WHERE key='actor'),
@@ -450,19 +439,8 @@ SELECT throws_ok($$
   gen_random_uuid())
 $$,'BZ236','identity transition elevation is missing, expired, stale, disabled, or already consumed',
  'consumed request elevation cannot authorize execution in a later generation');
-UPDATE feature_toggles SET enabled=false WHERE key='feature.identity_transitions';
-SELECT throws_ok($$
- SELECT identity_transition_execute(
-  (SELECT value::bigint FROM it_fixture WHERE key='actor'),
-  (SELECT (value::jsonb->>'transitionId')::uuid FROM it_fixture WHERE key='preview'),
-  (SELECT value::jsonb->>'previewDigest' FROM it_fixture WHERE key='preview'),
-  (SELECT (value::jsonb->>'elevationId')::uuid
-     FROM it_fixture WHERE key='execute_elevation'),
-  NULL::bigint,'operator approved directory-to-local continuity',
-  gen_random_uuid())
-$$,'BZ234','identity transition admission prerequisites are disabled',
- 'rollback or toggle-off invalidates an uncommitted preview');
-UPDATE feature_toggles SET enabled=true WHERE key='feature.identity_transitions';
+SELECT is(feature_registry_classify('feature.identity_transitions'), 'unknown',
+ 'feature.identity_transitions retired in V311 (always enabled)');
 SELECT throws_ok($$
  SELECT identity_transition_execute(
   (SELECT value::bigint FROM it_fixture WHERE key='actor'),

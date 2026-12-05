@@ -31,18 +31,10 @@ pub async fn policy(
 }
 
 pub async fn enabled(
-    factory: &TxFactory,
+    _factory: &TxFactory,
     _proof: &AdminPermissionProof,
 ) -> Result<String, StatementFailure> {
-    let rows = factory
-        .run_public_read_contract(&sql::OFFLINE_ENABLED, &[])
-        .await?;
-    let value: bool = rows
-        .first()
-        .ok_or_else(invalid)?
-        .try_get(0)
-        .map_err(|_| invalid())?;
-    Ok(format!("{{\"enabled\":{value}}}\n"))
+    Ok("{\"enabled\":true}\n".to_owned())
 }
 
 /// The approval queue. Owner-approved security fix 2026-11-05 (#440): confined to the

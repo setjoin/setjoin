@@ -7,21 +7,21 @@ SELECT set_config('app.capture_notify', 'on', false);
 SELECT is((SELECT mode FROM feature_toggle_registry_state WHERE singleton),
   'observe', 'registry starts in observe mode');
 SELECT is((SELECT registry_digest FROM feature_toggle_registry_state WHERE singleton),
-  '0e392648981a6af0b4fd03e17e22da995b7f87513501d87d4579dc0091617cdf',
-  'installed digest is the current compiled registry (V275 projection)');
+  '6b67628b3dd0a5e1b4daa453bee1e0128b4c37787c7562f1f602eb18c7183858',
+  'installed digest is the current compiled registry (V311 projection)');
 SELECT is(feature_registry_classify('feature.imap'), 'known', 'compiled key classifies known');
-SELECT is(feature_registry_classify('feature.drive_node_acl_reads'), 'known',
-  'V212 classifies the integrated Drive ACL key as known');
+SELECT is(feature_registry_classify('feature.agent_access'), 'known',
+  'V311 classifies feature.agent_access as known');
 SELECT is(feature_registry_classify('legacy.example'), 'unknown', 'uncompiled key classifies unknown');
 
 SELECT lives_ok($$SELECT feature_toggle_set('feature.imap',false,1,'127.0.0.1','registry pgTAP known set')$$,
   'known reducer SET succeeds in observe');
 SELECT is((SELECT enabled FROM feature_toggles WHERE key='feature.imap'), false,
   'known reducer SET stored exact value');
-SELECT lives_ok($$SELECT feature_toggle_set('device_telemetry',true,1,'127.0.0.1','registered legacy key')$$,
-  'registered legacy-format key succeeds');
-SELECT is((SELECT enabled FROM feature_toggles WHERE key='device_telemetry'), true,
-  'registered legacy-format key stores exact value');
+SELECT throws_ok($$SELECT feature_toggle_set('device_telemetry',true,1,'127.0.0.1','retired legacy key')$$,
+  'BZ261', NULL, 'retired non-dotted legacy key device_telemetry is rejected');
+SELECT is(feature_registry_classify('feature.device_telemetry'), 'known',
+  'normalized feature.device_telemetry classifies known');
 SELECT throws_ok($$SELECT feature_toggle_set('unregistered_legacy_key',true,1,'127.0.0.1','invalid key')$$,
   'BZ261', NULL, 'unknown legacy-format key is rejected');
 SELECT throws_ok($$SELECT feature_toggle_set('dengbao.sod_mode',true,1,'127.0.0.1','wrong generic path')$$,
@@ -32,7 +32,7 @@ SELECT lives_ok($$SELECT feature_toggle_set('legacy.example',true,1,'127.0.0.1',
 -- V275__feature_toggle_registry_projection.sql rotated the compiled digest
 -- (feature-registry-gen over the current key set); pass the CURRENT digest so
 -- this assertion exercises V183's unknown-rows arm (BZ262), not digest skew.
-SELECT throws_ok($$SELECT feature_toggle_registry_mode_set('enforce','0e392648981a6af0b4fd03e17e22da995b7f87513501d87d4579dc0091617cdf',1,'127.0.0.1','cutover blocked')$$,
+SELECT throws_ok($$SELECT feature_toggle_registry_mode_set('enforce','6b67628b3dd0a5e1b4daa453bee1e0128b4c37787c7562f1f602eb18c7183858',1,'127.0.0.1','cutover blocked')$$,
   'BZ262', NULL, 'unknown rows block observe to enforce');
 SELECT lives_ok($$SELECT feature_toggle_delete_unknown('legacy.example',1,'127.0.0.1','clean drift')$$,
   'unknown cleanup succeeds in observe');
@@ -43,7 +43,7 @@ SELECT throws_ok($$SELECT feature_toggle_delete_unknown('feature.imap',1,'127.0.
 
 -- V275 rotated the installed digest (see above); cutover needs the compiled
 -- digest that matches the installed projection state.
-SELECT lives_ok($$SELECT feature_toggle_registry_mode_set('enforce','0e392648981a6af0b4fd03e17e22da995b7f87513501d87d4579dc0091617cdf',1,'127.0.0.1','registry is clean')$$,
+SELECT lives_ok($$SELECT feature_toggle_registry_mode_set('enforce','6b67628b3dd0a5e1b4daa453bee1e0128b4c37787c7562f1f602eb18c7183858',1,'127.0.0.1','registry is clean')$$,
   'clean matching registry enters enforce');
 SELECT throws_ok($$INSERT INTO feature_toggles(key,enabled) VALUES('legacy.direct',true)$$,
   'BZ262', NULL, 'legacy direct unknown DML is fenced in enforce');

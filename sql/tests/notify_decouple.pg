@@ -8,8 +8,8 @@ SELECT plan(19);
 SELECT set_config('app.capture_notify', 'on', false);
 
 -- The V088 seed row remains untouched in feature_toggles (V275 golden parity).
-SELECT is((SELECT enabled FROM feature_toggles WHERE key = 'feature.notify_decouple'),
-  FALSE, 'feature.notify_decouple seed row remains untouched (V088/V275 parity)');
+SELECT is(feature_registry_classify('feature.notify_decouple'),
+  'unknown', 'feature.notify_decouple is retired in V311');
 
 -- ── V290: notify_intents FORCE RLS deny-all posture ─────────────────────────
 SELECT is(

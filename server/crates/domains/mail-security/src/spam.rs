@@ -12,16 +12,6 @@ use super::{command, deadline, done, envelope, invalid, mailbox_envelope, s, sql
 use setjoin_authz::principals::{AdminPermissionProof, MutateCapability, TxFactory, UserPrincipal};
 use setjoin_pg::{CommandOutcome, Row, StatementFailure};
 
-/// `feature.sender_control_center` as Go's toggle store resolves it (default OFF).
-pub async fn sender_control_on(factory: &TxFactory) -> Result<bool, StatementFailure> {
-    let rows = factory
-        .run_public_read_contract(&sql::SPAM_SENDER_CONTROL_ON, &[])
-        .await?;
-    rows.first()
-        .and_then(|r| r.try_get::<_, bool>(0).ok())
-        .ok_or_else(invalid)
-}
-
 fn flag(rows: Vec<Row>) -> Result<bool, StatementFailure> {
     rows.first()
         .and_then(|r| r.try_get::<_, bool>(0).ok())
@@ -158,36 +148,6 @@ pub enum Switch {
 
 // ---- user: sender lists ----
 
-/// `GET /settings/senders` with the sender-control center OFF. A scan failure skips the
-/// row and the deferred row error is never read (Go), so only a failed query is an error.
-pub async fn senders_legacy(
-    factory: &TxFactory,
-    user: &UserPrincipal,
-) -> Result<String, StatementFailure> {
-    let uid = user.user().get();
-    let mut tx = factory.begin_user_read(user).await?;
-    let rows = tx
-        .query_iterated_contract(&sql::SPAM_SENDERS_LEGACY, &[&uid])
-        .await?;
-    tx.finish().await?;
-    let (mut safe, mut blocked) = (vec![], vec![]);
-    for r in &rows {
-        let (Ok(sender), Ok(kind)) = (r.try_get::<_, String>(0), r.try_get::<_, String>(1)) else {
-            continue;
-        };
-        if kind == "safe" {
-            safe.push(s(&sender));
-        } else {
-            blocked.push(s(&sender));
-        }
-    }
-    Ok(done(format!(
-        "{{\"blocked\":[{}],\"safe\":[{}]}}",
-        blocked.join(","),
-        safe.join(",")
-    )))
-}
-
 /// A reducer's jsonb answer, as the `::text` Postgres prints, and its `generation` field.
 pub struct Raw {
     pub body: String,
@@ -219,35 +179,6 @@ pub async fn sender_list_read(
             .run_user_read_contract(user, &sql::SPAM_SENDER_LIST_READ, &[&uid])
             .await?,
     )
-}
-
-/// `PUT /settings/senders` with the center OFF: delete-all plus re-insert, one transaction.
-pub async fn sender_list_replace_legacy(
-    factory: &TxFactory,
-    user: &UserPrincipal,
-    safe: &[String],
-    blocked: &[String],
-    operation: [u8; 16],
-) -> CommandOutcome<bool, StatementFailure> {
-    let uid = user.user().get();
-    let (safe, blocked) = (safe.to_vec(), blocked.to_vec());
-    let env = envelope(
-        user.user(),
-        user.generation(),
-        operation,
-        &format!("senders.replace:{}:{}", safe.len(), blocked.len()),
-    );
-    factory
-        .run_user_write_contract_pipelined(
-            user,
-            &env,
-            deadline(),
-            &sql::SPAM_SENDER_LIST_REPLACE_LEGACY,
-            &[&uid, &safe, &blocked],
-            Some(command("senders.replace")),
-            flag,
-        )
-        .await
 }
 
 /// `PUT /settings/senders` with the center ON: the existing `sender_list_replace` reducer,

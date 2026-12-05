@@ -16,12 +16,37 @@ vi.mock('$app/navigation', () => ({
 	goto: (...args: unknown[]) => gotoMock(...args),
 }));
 
+const MEMBER_CAPS_SESSION = {
+	apiUrl: '/jmap',
+	downloadUrl: '/blobs/{blobId}',
+	uploadUrl: '/upload',
+	eventSourceUrl: '/events',
+	state: 's1',
+	accounts: {},
+	primaryAccounts: {},
+	username: 'alice@example.com',
+	capabilities: {},
+	effectiveCapabilities: {
+		apps: {
+			mail: true,
+			calendar: true,
+			contacts: true,
+			tasks: true,
+			approvals: true,
+			drive: true,
+			chat: true,
+			meet: true,
+		},
+		features: {},
+	},
+} as never;
+
 describe('CommandPalette', () => {
 	beforeEach(async () => {
 		await Promise.all([loadLocale('en'), loadLocale('zh'), loadLocale('de')]);
 		setLocale('en');
 		user.set(null);
-		jmapSession.set(null);
+		jmapSession.set(MEMBER_CAPS_SESSION);
 		composeStore.reset();
 		gotoMock.mockClear();
 	});
@@ -195,6 +220,16 @@ describe('CommandPalette', () => {
 		expect(screen.queryByText('System')).toBeNull();
 	});
 
+	it('fails closed on app commands when session capabilities are absent', () => {
+		jmapSession.set(null);
+		render(CommandPalette, { open: true });
+		expect(screen.queryByText('Compose')).toBeNull();
+		expect(screen.queryByText('Inbox')).toBeNull();
+		expect(screen.queryByText('Drive')).toBeNull();
+		expect(screen.getByText('Keyboard shortcuts')).toBeInTheDocument();
+		expect(screen.getByText('Settings')).toBeInTheDocument();
+	});
+
 	it('exposes combobox, listbox, option, and aria-activedescendant ARIA semantics', async () => {
 		render(CommandPalette, { open: true });
 
@@ -366,7 +401,7 @@ describe('CommandPalette welcome-tour command', () => {
 		await loadLocale('en');
 		setLocale('en');
 		user.set(null);
-		jmapSession.set(null);
+		jmapSession.set(MEMBER_CAPS_SESSION);
 	});
 
 	it('runs requestTour(true) and navigates to /inbox', async () => {

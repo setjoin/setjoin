@@ -173,12 +173,6 @@ impl<K: KeySource> JmapCommands<K> {
         if req.uri().path() != "/api/mail/attachment-transfer-token" {
             return plain404(ctx, id);
         }
-        if super::gates::toggle_state(&self.exec, "feature.offline_mail").await != Some(true)
-            || super::gates::toggle_state(&self.exec, "feature.connectivity_aware_sync").await
-                != Some(true)
-        {
-            return plain404(ctx, id);
-        }
         // These bytes came through authorize_request with these same immutable headers.
         let parent = token::extract(req.headers())
             .and_then(|t| {

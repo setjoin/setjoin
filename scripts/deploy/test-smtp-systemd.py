@@ -175,15 +175,6 @@ def verify(binary):
                 if generation == 0:
                     logs=run('journalctl','-u',mappings['setjoin-gateway.service'],'--no-pager','-o','cat')
                     assert 'INCREASES MEMORY FOOTPRINT' in logs, 'missing startup FTRL batch warning'
-                    for enabled,marker in [(False,'spam model batch loading disabled'),(True,'INCREASES MEMORY FOOTPRINT')]:
-                        before=logs.count(marker)
-                        sql(dsn,"UPDATE feature_toggles SET enabled="+str(enabled).lower()+" WHERE key='feature.spam_model_batch_load'; SELECT pg_notify('config_changed','{}');")
-                        deadline=time.monotonic()+15
-                        while True:
-                            logs=run('journalctl','-u',mappings['setjoin-gateway.service'],'--no-pager','-o','cat')
-                            if logs.count(marker)>before: break
-                            assert time.monotonic()<deadline, ('missing FTRL flip posture',marker)
-                            time.sleep(0.1)
                 print('SYSTEMD-SMTP-PASS',case['name'],'generation',generation,flush=True)
                 run('systemctl','stop',mappings['setjoin-gateway.service'])
                 if case.get('teardown_sql'):sql(dsn,case['teardown_sql'])

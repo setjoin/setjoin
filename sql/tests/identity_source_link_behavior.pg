@@ -432,9 +432,9 @@ SELECT ok((SELECT count(*) FROM user_lifecycle_authorities) >= 3,
 RESET ROLE;
 
 SELECT is(
-    (SELECT enabled FROM feature_toggles WHERE key='feature.identity_model_v2'),
-    FALSE,
-    'all I1 behavior leaves the production gate off'
+    feature_registry_classify('feature.identity_model_v2'),
+    'unknown',
+    'feature.identity_model_v2 retired in V311'
 );
 
 SELECT * FROM finish();

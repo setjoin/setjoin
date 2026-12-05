@@ -321,7 +321,6 @@ async fn save(_c: &tokio_postgres::Client) -> Result<Saved, BoxError> {
         toggles: [
             "feature.identity_model_v2",
             "feature.identity_transitions",
-            "feature.cae_runtime",
         ]
         .iter()
         .map(|k| ((*k).to_owned(), false))
@@ -1059,7 +1058,7 @@ async fn case_inner(c: &Ctx<'_>, domain: &str, users: &mut Vec<i64>) -> Result<(
     let b = c.users[1].0;
     let owner = c.owner;
     owner
-        .batch_execute("UPDATE feature_toggles SET enabled=true WHERE key IN ('feature.identity_model_v2','feature.identity_transitions','feature.cae_runtime')")
+        .batch_execute("UPDATE feature_toggles SET enabled=true WHERE key IN ('feature.identity_model_v2','feature.identity_transitions')")
         .await?;
     // The gateway now enforces the real CAE runtime chain before these commands (#405).
     owner

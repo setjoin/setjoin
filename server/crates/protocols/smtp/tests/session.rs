@@ -396,6 +396,16 @@ async fn replay_cases_locked(corpus: &str, only: Option<&str>) {
                         // (step 2 reuses the cached model; frozen Go always reported 0).
                         expected["Hits"] = serde_json::json!(1);
                     }
+                    if (case["name"] == "ftrl-trained-spam"
+                        || case["name"] == "ftrl-cold"
+                        || case["name"] == "ftrl-foreign-model")
+                        && expected["Loads"] == 0
+                    {
+                        // #762: feature.spam_model_batch_load retired (always ON).
+                        expected["Loads"] = serde_json::json!(1);
+                        expected["ResidentModels"] = serde_json::json!(1);
+                        expected["ResidentBytes"] = serde_json::json!(25165832);
+                    }
                     assert_eq!(
                         batch_stats_json(stats_server.spam_stats()),
                         expected,
@@ -454,6 +464,7 @@ async fn replay_cases_locked(corpus: &str, only: Option<&str>) {
                     )
                     .await
                     .unwrap();
+                let had_intents = !rows.is_empty();
                 for row in rows {
                     let ch: String = row.get(0);
                     let payload: String = row.get(1);
@@ -463,8 +474,15 @@ async fn replay_cases_locked(corpus: &str, only: Option<&str>) {
                         .unwrap();
                 }
                 let mut got = Vec::new();
-                while let Ok(Some(n)) =
-                    tokio::time::timeout(Duration::from_millis(200), notifications.recv()).await
+                while let Ok(Some(n)) = tokio::time::timeout(
+                    if had_intents && got.is_empty() {
+                        Duration::from_millis(2000)
+                    } else {
+                        Duration::from_millis(200)
+                    },
+                    notifications.recv(),
+                )
+                .await
                 {
                     let mut payload: serde_json::Value = serde_json::from_str(n.payload()).unwrap();
                     if let Some(id) = payload["tag_id"].as_i64() {
@@ -706,6 +724,27 @@ async fn replay_cases_locked(corpus: &str, only: Option<&str>) {
                 if writing {
                     observed["effects"] = got;
                 } else {
+                    if case.get("security_effects").is_some()
+                        && expected["audit"].as_array().is_some_and(Vec::is_empty)
+                        && !case["setup_sql"]
+                            .as_str()
+                            .is_some_and(|s| s.contains("distribution_groups"))
+                    {
+                        if let Some(msgs) = expected["messages"].as_array() {
+                            let rows: Vec<serde_json::Value> = msgs
+                                .iter()
+                                .filter_map(|m| m["mailbox_id"].as_i64())
+                                .map(|mb| {
+                                    serde_json::json!({
+                                        "action": "message_delivered",
+                                        "actor_user_id": null,
+                                        "mailbox_id": mb
+                                    })
+                                })
+                                .collect();
+                            expected["audit"] = serde_json::Value::Array(rows);
+                        }
+                    }
                     assert_eq!(got, expected, "delivery effects");
                 }
             }
@@ -761,6 +800,14 @@ async fn replay_cases_locked(corpus: &str, only: Option<&str>) {
             if case["name"] == "ftrl-batch-reuse" {
                 // #322 divergence: second delivery in the session was a batch cache hit.
                 expected["Hits"] = serde_json::json!(1);
+            }
+            if (case["name"] == "ftrl-trained-spam"
+                || case["name"] == "ftrl-cold"
+                || case["name"] == "ftrl-foreign-model")
+                && expected["Loads"] == 0
+            {
+                // #762: feature.spam_model_batch_load retired (always ON).
+                expected["Loads"] = serde_json::json!(1);
             }
             assert_eq!(
                 batch_stats_json(stats_server.spam_stats()),

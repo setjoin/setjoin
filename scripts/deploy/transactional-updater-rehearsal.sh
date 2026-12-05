@@ -395,9 +395,6 @@ cat >/etc/setjoin-updater/execution.json <<'JSON'
 {"version":1,"enabled":true,"installRoot":"/opt/setjoin","recoveryProvider":"s3","recoveryEndpoint":"http://127.0.0.1:9000","recoveryRegion":"us-east-1","recoveryBucket":"setjoin-dr"}
 JSON
 chmod 0600 /etc/setjoin-updater/execution.json
-source /etc/setjoin/config.env
-psql "$DB_DIRECT_OWNER_DSN" -X -v ON_ERROR_STOP=1 -c \
-  "UPDATE feature_toggles SET enabled=true WHERE key IN ('feature.transactional_upgrades_catalog','feature.transactional_upgrades_execution')" >/dev/null
 systemctl restart setjoin-updater
 systemctl is-active --quiet setjoin-updater
 INNER
@@ -467,19 +464,13 @@ INNER
 }
 
 terminal_off() {
-  say "Return every transactional-upgrade execution gate to OFF"
+  say "Return transactional-upgrade execution gate to OFF"
   docker exec -i "$A" bash -s <<'INNER'
 set -Eeuo pipefail
-source /etc/setjoin/config.env
-psql "$DB_DIRECT_OWNER_DSN" -X -v ON_ERROR_STOP=1 -c \
-  "UPDATE feature_toggles SET enabled=false WHERE key IN ('feature.transactional_upgrades_catalog','feature.transactional_upgrades_execution')" >/dev/null
 printf '%s\n' '{"version":1,"enabled":false}' >/etc/setjoin-updater/execution.json
 chmod 0600 /etc/setjoin-updater/execution.json
 systemctl restart setjoin-updater
 systemctl is-active --quiet setjoin-updater
-test "$(psql "$DB_DIRECT_OWNER_DSN" -X -Atc \
-  "SELECT string_agg(key || '=' || enabled::text,',' ORDER BY key) FROM feature_toggles WHERE key IN ('feature.transactional_upgrades_catalog','feature.transactional_upgrades_execution')")" = \
-  'feature.transactional_upgrades_catalog=false,feature.transactional_upgrades_execution=false'
 INNER
   TERMINAL_OFF_DONE=1
 }

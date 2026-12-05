@@ -48,7 +48,7 @@ pub fn valid_key(key: &str) -> bool {
     if key.is_empty() || key.len() > 128 {
         return false;
     }
-    dotted_key(key) || lookup(key).is_some()
+    dotted_key(key)
 }
 
 /// One operator-semantics row (Go's `operatorSemantics`).
@@ -88,7 +88,6 @@ fn semantics(key: &str) -> Option<Semantics> {
         | "feature.carddav" => DISCONNECT,
         "feature.conditional_access"
         | "feature.device_trust_enforcement"
-        | "feature.cae_runtime"
         | "feature.device_lockdown"
         | "feature.require_mfa"
         | "feature.disable_basic_auth"
@@ -99,19 +98,17 @@ fn semantics(key: &str) -> Option<Semantics> {
         | "feature.meet_semantic_recording"
         | "feature.meet_local_recording" => drain(&["feature.meet"]),
         "feature.meet_document_presentation" => drain(&["feature.meet", "feature.drive"]),
-        "feature.webhook_publication_outbox" => drain(&[]),
         _ => return None,
     })
 }
 
-/// The four toggles Go's gateway pins from its process configuration
+/// The three toggles the gateway pins from its process configuration
 /// (`toggleOverrides`): read from the environment as the config loader does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Overrides {
     pub kerberos: bool,
     pub ad_sync: bool,
     pub dnssec: bool,
-    pub cert_rollout: bool,
 }
 impl Default for Overrides {
     fn default() -> Self {
@@ -119,7 +116,6 @@ impl Default for Overrides {
             kerberos: false,
             ad_sync: false,
             dnssec: true,
-            cert_rollout: false,
         }
     }
 }
@@ -134,7 +130,6 @@ impl Overrides {
             kerberos: parse("KERBEROS_ENABLED", base.kerberos),
             ad_sync: parse("AD_SYNC_ENABLED", base.ad_sync),
             dnssec: parse("DNSSEC_ENABLED", base.dnssec),
-            cert_rollout: parse("TLS_AUTOCERT_ROLLOUT", base.cert_rollout),
         }
     }
     fn get(&self, key: &str) -> Option<bool> {
@@ -142,7 +137,6 @@ impl Overrides {
             "feature.kerberos" => Some(self.kerberos),
             "feature.ad_sync" => Some(self.ad_sync),
             "feature.dnssec" => Some(self.dnssec),
-            "feature.cert_rollout" => Some(self.cert_rollout),
             _ => None,
         }
     }
@@ -461,9 +455,10 @@ mod tests {
     #[test]
     fn key_shape_follows_go() {
         assert!(valid_key("feature.imap"));
+        assert!(valid_key("feature.device_telemetry"));
         assert!(
-            valid_key("device_telemetry"),
-            "registered legacy keys are valid"
+            !valid_key("device_telemetry"),
+            "retired legacy non-dotted keys must be rejected"
         );
         assert!(valid_key("a.b.c_1"));
         assert!(!valid_key("nodots"));

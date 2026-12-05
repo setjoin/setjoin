@@ -172,6 +172,23 @@ impl ProtocolSessionRegistry {
             self.apply(row);
         }
     }
+
+    /// Closes every tracked active session across all users (e.g. when an
+    /// org-level protocol switch flips OFF on live `config_changed`).
+    pub fn evict_all(&self) {
+        let mut close = Vec::new();
+        {
+            let mut inner = self.lock();
+            for (_, map) in inner.sessions.drain() {
+                for (_, entry) in map {
+                    close.push(entry.conn);
+                }
+            }
+        }
+        for conn in close {
+            let _ = conn.send(true);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -253,5 +270,20 @@ mod tests {
         let _live = registry.register(9, now - Duration::from_secs(1), conn);
         registry.reconcile(&[row(9, now)]);
         assert!(*rx.borrow());
+    }
+
+    #[test]
+    fn evict_all_closes_every_tracked_session_across_users() {
+        let registry = Arc::new(ProtocolSessionRegistry::default());
+        let now = SystemTime::now();
+        let (c1, rx1) = closer();
+        let (c2, rx2) = closer();
+        let rel1 = registry.register(10, now, c1);
+        let rel2 = registry.register(20, now, c2);
+        registry.evict_all();
+        assert!(*rx1.borrow());
+        assert!(*rx2.borrow());
+        drop(rel1);
+        drop(rel2);
     }
 }

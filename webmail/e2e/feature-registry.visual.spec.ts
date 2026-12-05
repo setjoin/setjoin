@@ -53,8 +53,12 @@ function initialRows(): FeatureRow[] {
       gatewaySource: "default",
       description: "Authenticated message submission listener",
     }),
-    row("feature.identity_transitions", {
-      description: "Guarded identity transition authority",
+    row("feature.agent_access", {
+      enabled: true,
+      storedEnabled: true,
+      defaultEnabled: true,
+      gatewayEffective: true,
+      description: "Programmatic MCP & OAuth 2.1 agent access",
     }),
     row(unknownKey, {
       enabled: true,

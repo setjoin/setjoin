@@ -6,19 +6,10 @@ use crate::jmap_family_oracle;
 use jmap_family_oracle::{run, Case, Mutation};
 use setjoin_conformance::harness::{BoxError, Db};
 
-const WORK_TOGGLES: &[(&str, bool)] = &[("feature.shared_mail_work", true)];
-const INTEGRATIONS_TOGGLES: &[(&str, bool)] = &[
-    ("feature.shared_mail_work", true),
-    ("feature.shared_mail_integrations", true),
-];
-const NOTIFICATIONS_TOGGLES: &[(&str, bool)] = &[
-    ("feature.shared_mail_work", true),
-    ("feature.shared_mail_notifications", true),
-];
-const ANALYTICS_TOGGLES: &[(&str, bool)] = &[
-    ("feature.shared_mail_work", true),
-    ("feature.shared_mail_analytics", true),
-];
+const WORK_TOGGLES: &[(&str, bool)] = &[];
+const INTEGRATIONS_TOGGLES: &[(&str, bool)] = &[];
+const NOTIFICATIONS_TOGGLES: &[(&str, bool)] = &[];
+const ANALYTICS_TOGGLES: &[(&str, bool)] = &[];
 
 const SEED_SHARED_OWN: &str =
     "INSERT INTO mailboxes (user_id, domain_id, email, display_name, type, is_primary) \

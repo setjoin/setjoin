@@ -13,17 +13,6 @@ The spec-writing contract for `webmail/e2e/`. Parent: `webmail/AGENTS.md`. Refer
 
 The complete front door is `bash scripts/verify-all.sh browser-complete` (or `bash scripts/dev/e2e-browser-complete.sh`). It runs default serial user/admin (`main`), worker-isolated `user-parallel`, live CA/device (`ca`), strict CSP (`csp`), uninitialized onboarding (`onboarding`), and real LiveKit (`meet`) phases with separate JSON reports below `test-results/browser-complete/`. `check-complete-browser-evidence.mjs` rejects failures, retry-flakes, unexpected gated/`user-parallel` skips, and any default skip not discharged by a passing real phase. The sole browser-honesty exclusion is the active native offline-mail journey. Coverage policy and the feature/dimension ledger live in `COVERAGE.md`.
 
-`E2E_MAXIMAL_FEATURES=1` is the disposable startup-interaction diagnostic. It
-enables every registered feature before authserver/gateway boot except two
-deliberate policy gates: `dengbao.sod_mode`, whose dedicated reducer rejects the
-seeded cross-class built-in roles, and `feature.device_lockdown`, whose purpose
-is to reject an ordinary browser without an enrolled native-shell device proof.
-The script verifies those exact two exceptions and that no unknown rows exist;
-`device-lockdown.spec.ts` separately tests lockdown ON with its approved and
-unapproved proof fixtures. This lane supplements rather than replaces
-`browser-complete`: the canonical specs deliberately exercise OFF, mixed,
-dependency-error, and transition states that one maximal fixture cannot.
-
 `admin-route-matrix.spec.ts` is the catalog-derived admin shell/readiness gate:
 every canonical route must render its heading and either complete all initial
 requests or match one exact default-state failure with visible explanatory UI.

@@ -592,17 +592,6 @@ pub const OFFLINE_POLICY: SqlContract = SqlContract {
     audit: SqlAuditPosture::Standard,
 };
 
-pub const OFFLINE_ENABLED: SqlContract = SqlContract {
-    id: "devices.offline_enabled",
-    domain: "devices",
-    sql: "SELECT COALESCE((SELECT enabled FROM feature_toggles WHERE key='feature.offline_mail'),false)",
-    params: &[],
-    columns: &[ColumnSpec::unnamed(Type::BOOL)],
-    scope: SqlScope::AuthPreScope,
-    rls_check: RlsCheck::PrepareAndExplain,
-    audit: SqlAuditPosture::Standard,
-};
-
 pub const OFFLINE_PENDING: SqlContract = SqlContract {
     id: "devices.offline_pending",
     domain: "devices",
@@ -751,7 +740,6 @@ pub const SQL_CONTRACTS: &[SqlContract] = &[
     MDM_REORDER_POLICIES,
     OFFLINE_POLICIES,
     OFFLINE_POLICY,
-    OFFLINE_ENABLED,
     OFFLINE_PENDING,
     OFFLINE_PENDING_MUTANT,
     OFFLINE_COMMAND,

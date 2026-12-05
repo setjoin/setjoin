@@ -58,10 +58,8 @@ fn default_capabilities() -> Value {
     json!({
         "apps": {"mail": false, "calendar": false, "contacts": false, "tasks": false,
                  "approvals": false, "drive": false, "chat": false, "meet": false},
-        "features": {"assist": false, "bundles": false, "external_labels": false,
-                     "guest_accounts": false, "guest_invite": false, "mail_search_builder": false,
-                     "sender_control_center": false, "shared_mail_work": false,
-                     "shared_mail_comments": false, "agent_access": false},
+        "features": {"external_labels": false, "guest_accounts": false,
+                     "guest_invite": false, "agent_access": false},
         "offline": {"allowed": false, "approvalState": "pending", "maxOfflineDays": 0,
                     "wipeOnLogout": "admin_default", "requireApproval": true,
                     "biometricUnlock": false, "windowsSsoUnlock": false}

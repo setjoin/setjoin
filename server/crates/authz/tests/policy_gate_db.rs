@@ -738,7 +738,12 @@ async fn principals_mailbox_lattice_revocation_and_admin_narrowest_scope_jit_sod
     let app_pool = AppPool::from_dsn(app_dsn, 4).unwrap();
     let app_exec = ScopedExecutor::from_dsn(app_dsn, 4).unwrap();
     let factory = TxFactory::new(app_pool);
-    let gate = PolicyGate::new(app_exec.clone(), Arc::new(StaticKeys::new()), ISSUER);
+    let warm_denylist = Arc::new(MockDenylist {
+        loaded: AtomicBool::new(true),
+        revoked_user: 0,
+    });
+    let gate = PolicyGate::new(app_exec.clone(), Arc::new(StaticKeys::new()), ISSUER)
+        .with_denylist(warm_denylist);
 
     let alice = fixture::account(&owner, "pr542-alice").await.unwrap();
     let bob = fixture::account(&owner, "pr542-bob").await.unwrap();
@@ -1340,10 +1345,12 @@ async fn surface_matrix_enforces_revocation_lockdown_guest_entitlement_and_lifec
 
     // Save toggles we mutate in this test
     let toggle_keys = [
-        "feature.cae_runtime",
         "feature.conditional_access",
         "feature.device_lockdown",
         "feature.guest_accounts",
+        "feature.imap",
+        "feature.caldav",
+        "feature.carddav",
     ];
     let mut saved_toggles = Vec::new();
     for k in toggle_keys {
@@ -1376,10 +1383,12 @@ async fn surface_matrix_enforces_revocation_lockdown_guest_entitlement_and_lifec
                 .unwrap();
         }
     };
-    set_toggle("feature.cae_runtime", false).await;
     set_toggle("feature.conditional_access", false).await;
     set_toggle("feature.device_lockdown", false).await;
     set_toggle("feature.guest_accounts", true).await;
+    set_toggle("feature.imap", true).await;
+    set_toggle("feature.caldav", true).await;
+    set_toggle("feature.carddav", true).await;
 
     let now = now_unix();
     let member_jwt = sign_hs256(&json!({
@@ -1463,8 +1472,13 @@ async fn surface_matrix_enforces_revocation_lockdown_guest_entitlement_and_lifec
 
     // DriveNativeToken rejects device-bound JWTs
     let ok_hdrs = headers(&[("host", "mail.test"), ("origin", "https://mail.test")]);
+    let warm_denylist = Arc::new(MockDenylist {
+        loaded: AtomicBool::new(true),
+        revoked_user: 0,
+    });
     let gate = PolicyGate::new(app_exec.clone(), Arc::new(StaticKeys::new()), ISSUER)
         .with_tx_factory(factory.clone())
+        .with_denylist(warm_denylist.clone())
         .with_guest_allowlist(Arc::new(MockAllowlist))
         .with_attachment_secrets(vec![ATT_SECRET.to_vec()]);
     assert_eq!(
@@ -1532,6 +1546,7 @@ async fn surface_matrix_enforces_revocation_lockdown_guest_entitlement_and_lifec
     let _ = chain.reload(&app_exec).await;
     let neg_gate = PolicyGate::new(app_exec.clone(), Arc::new(StaticKeys::new()), ISSUER)
         .with_tx_factory(factory.clone())
+        .with_denylist(warm_denylist.clone())
         .with_auth_chain(chain.clone())
         .with_kerberos(Arc::new(MockKerberos(member_email.clone())))
         .with_threat(threat.clone());
@@ -1725,26 +1740,24 @@ async fn surface_matrix_enforces_revocation_lockdown_guest_entitlement_and_lifec
         );
     }
 
-    // 5. Revocation + CAE cold denylist (cae_runtime=true fails closed; cae_runtime=false allows denylist: None)
-    set_toggle("feature.cae_runtime", true).await;
+    // 5. Revocation + unconditional CAE cold denylist + org protocol switches
+    let cold_gate = PolicyGate::new(app_exec.clone(), Arc::new(StaticKeys::new()), ISSUER)
+        .with_tx_factory(factory.clone());
     assert_eq!(
-        gate.admit(&base_req(
-            ProtocolSurface::Http,
-            GateCredential::Jwt {
-                token: &member_jwt,
-                from_cookie: false,
-            },
-            None,
-        ))
-        .await
-        .unwrap_err(),
+        cold_gate
+            .admit(&base_req(
+                ProtocolSurface::Http,
+                GateCredential::Jwt {
+                    token: &member_jwt,
+                    from_cookie: false,
+                },
+                None,
+            ))
+            .await
+            .unwrap_err(),
         GateDenial::DenylistUnavailable,
-        "cae_runtime=true with denylist: None must fail closed"
+        "unconditional CAE with denylist: None must fail closed"
     );
-    let warm_denylist = Arc::new(MockDenylist {
-        loaded: AtomicBool::new(true),
-        revoked_user: 0,
-    });
     let cae_gate = PolicyGate::new(app_exec.clone(), Arc::new(StaticKeys::new()), ISSUER)
         .with_tx_factory(factory.clone())
         .with_denylist(warm_denylist.clone());
@@ -1759,6 +1772,70 @@ async fn surface_matrix_enforces_revocation_lockdown_guest_entitlement_and_lifec
         ))
         .await
         .is_ok());
+
+    set_toggle("feature.imap", false).await;
+    assert_eq!(
+        cae_gate
+            .admit(&base_req(
+                ProtocolSurface::Imap,
+                GateCredential::Password {
+                    email: &member_email,
+                    secret: pw,
+                    run_dummy_hash: true,
+                },
+                None,
+            ))
+            .await
+            .unwrap_err(),
+        GateDenial::ProtocolDisabled("feature.imap"),
+        "feature.imap=false must fail closed in PolicyGate::admit"
+    );
+    assert_eq!(
+        setjoin_authz::policy_gate::check_protocol_post_auth(
+            &app_exec,
+            ProtocolSurface::Imap,
+            member.user,
+        )
+        .await
+        .unwrap_err(),
+        GateDenial::ProtocolDisabled("feature.imap"),
+        "feature.imap=false must fail closed in check_protocol_post_auth"
+    );
+    set_toggle("feature.imap", true).await;
+
+    set_toggle("feature.carddav", false).await;
+    assert_eq!(
+        cae_gate
+            .admit(&base_req(
+                ProtocolSurface::CardDav,
+                GateCredential::Password {
+                    email: &member_email,
+                    secret: app_pw,
+                    run_dummy_hash: true,
+                },
+                None,
+            ))
+            .await
+            .unwrap_err(),
+        GateDenial::ProtocolDisabled("feature.carddav"),
+        "feature.carddav=false must enforce CardDav org switch independently of CalDav"
+    );
+    assert!(
+        cae_gate
+            .admit(&base_req(
+                ProtocolSurface::CalDav,
+                GateCredential::Password {
+                    email: &member_email,
+                    secret: app_pw,
+                    run_dummy_hash: true,
+                },
+                None,
+            ))
+            .await
+            .is_ok(),
+        "feature.caldav=true must remain admitted while feature.carddav=false"
+    );
+    set_toggle("feature.carddav", true).await;
 
     // Durable session_revocations revokes BOTH HTTP and IMAP/SMTP/LDAP!
     owner
@@ -2044,7 +2121,11 @@ async fn phase546a_tx_factory_pool_separation_rbac_proof_effect_helpers_and_list
     let factory = TxFactory::with_admin_pool(app_pool.clone(), admin_pool, groups.clone());
     assert!(factory.has_admin_worker_pool());
     let gate = PolicyGate::new(app_exec.clone(), Arc::new(StaticKeys::new()), ISSUER)
-        .with_tx_factory(factory.clone());
+        .with_tx_factory(factory.clone())
+        .with_denylist(Arc::new(MockDenylist {
+            loaded: AtomicBool::new(true),
+            revoked_user: 0,
+        }));
 
     let alice = fixture::account(&owner, "p546a-alice").await.unwrap();
     let admin = fixture::account(&owner, "p546a-admin").await.unwrap();
@@ -2472,7 +2553,11 @@ async fn agent_access_policy_gate_surface_matrix() {
     let groups = Arc::new(GroupResolver::new(app_pool.clone()));
     let factory = TxFactory::with_admin_pool(app_pool, admin_pool, groups);
     let gate = PolicyGate::new(app_exec, Arc::new(StaticKeys::new()), ISSUER)
-        .with_tx_factory(factory.clone());
+        .with_tx_factory(factory.clone())
+        .with_denylist(Arc::new(MockDenylist {
+            loaded: AtomicBool::new(true),
+            revoked_user: 0,
+        }));
 
     let alice = fixture::account(&owner, "ag719-alice").await.unwrap();
     let guest = fixture::account(&owner, "ag719-guest").await.unwrap();
@@ -2720,7 +2805,12 @@ async fn agent_oauth_jwt_policy_gate_isolation() {
     let groups = Arc::new(GroupResolver::new(app_pool.clone()));
     let factory = TxFactory::with_admin_pool(app_pool, admin_pool, groups);
     let keys = Arc::new(StaticKeys::new());
-    let gate = PolicyGate::new(app_exec, keys.clone(), ISSUER).with_tx_factory(factory.clone());
+    let gate = PolicyGate::new(app_exec, keys.clone(), ISSUER)
+        .with_tx_factory(factory.clone())
+        .with_denylist(Arc::new(MockDenylist {
+            loaded: AtomicBool::new(true),
+            revoked_user: 0,
+        }));
 
     let alice = fixture::account(&owner, "ao720-alice").await.unwrap();
     let grant_id: String = owner

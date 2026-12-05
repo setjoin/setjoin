@@ -447,7 +447,6 @@ struct Setup {
     domain: String,
     codec: Arc<setjoin_config_secret::ConfigSecretCodec>,
     saved: Vec<(String, String)>,
-    saved_toggle: bool,
     audit_start: i64,
     log_after: i64,
 }
@@ -478,13 +477,6 @@ async fn setup() -> Result<Option<Setup>, BoxError> {
         .iter()
         .map(|r| (r.get(0), r.get(1)))
         .collect();
-    let saved_toggle: bool = owner
-        .query_one(
-            "SELECT enabled FROM feature_toggles WHERE key='feature.identity_model_v2'",
-            &[],
-        )
-        .await?
-        .get(0);
     let audit_start: i64 = owner
         .query_one("SELECT COALESCE(max(id),0) FROM admin_audit_log", &[])
         .await?
@@ -501,7 +493,6 @@ async fn setup() -> Result<Option<Setup>, BoxError> {
         domain,
         codec,
         saved,
-        saved_toggle,
         audit_start,
         log_after,
     }))
@@ -511,7 +502,7 @@ async fn seed(
     st: &Setup,
     list: &[Src],
     dirs: &[Directory],
-    gate: bool,
+    _gate: bool,
     fault: Option<&str>,
 ) -> Opt {
     let o = &st.owner;
@@ -541,11 +532,6 @@ async fn seed(
     o.execute(
         "INSERT INTO users(username,email,domain_id,display_name,password_hash,sync_source,enabled) VALUES($1,$1,$2,'Bob Local','x','local',true)",
         &[&format!("bob@{}", st.domain), &st.account.domain],
-    )
-    .await?;
-    o.execute(
-        "UPDATE feature_toggles SET enabled=$1 WHERE key='feature.identity_model_v2'",
-        &[&gate],
     )
     .await?;
     match fault {
@@ -628,11 +614,6 @@ async fn cleanup(st: &Setup, keys: &[String]) -> Opt {
         )
         .await?;
     }
-    o.execute(
-        "UPDATE feature_toggles SET enabled=$1 WHERE key='feature.identity_model_v2'",
-        &[&st.saved_toggle],
-    )
-    .await?;
     o.execute("UPDATE admin_role_assignments SET expires_at=now()-interval '1 hour' WHERE user_id=ANY($1)", &[&ids]).await?;
     o.execute(
         "DELETE FROM admin_role_assignments WHERE user_id=ANY($1)",
@@ -833,10 +814,7 @@ async fn tick_incremental_cursors() -> Opt {
 async fn tick_failing_directories() -> Opt {
     run("failures", true, Mutant::None).await
 }
-#[tokio::test]
-async fn tick_master_gate_off() -> Opt {
-    run("gate-off", false, Mutant::None).await
-}
+// #762 retired feature.identity_model_v2 (catalog runtime no longer gates on it); tick_master_gate_off retired.
 #[tokio::test]
 async fn mutant_manager_never_started() -> Opt {
     run("tick", true, Mutant::SkipStart).await
@@ -986,15 +964,15 @@ async fn manager_follows_the_catalog() -> Opt {
         })
         .await?;
 
-        // Closing the master gate stops every worker.
+        // Pausing all active catalog sources stops every worker.
         st.owner
             .execute(
-                "UPDATE feature_toggles SET enabled=FALSE WHERE key='feature.identity_model_v2'",
+                "UPDATE identity_sources SET state='paused' WHERE state='active' AND kind IN ('ad','ldap') AND source_key NOT LIKE 'legacy:%'",
                 &[],
             )
             .await?;
         runtime.trigger.notify_one();
-        until("the closed gate to stop everything", || async {
+        until("the paused catalog to stop everything", || async {
             runtime.running().await.is_empty()
         })
         .await?;
@@ -1046,7 +1024,7 @@ async fn poll_closes_the_lost_notification_window() -> Opt {
         });
         st.owner
             .execute(
-                "UPDATE feature_toggles SET enabled=FALSE WHERE key='feature.identity_model_v2'",
+                "UPDATE identity_sources SET state='paused' WHERE state='active' AND kind IN ('ad','ldap') AND source_key NOT LIKE 'legacy:%'",
                 &[],
             )
             .await?;
@@ -1056,7 +1034,7 @@ async fn poll_closes_the_lost_notification_window() -> Opt {
         .await?;
         st.owner
             .execute(
-                "UPDATE feature_toggles SET enabled=TRUE WHERE key='feature.identity_model_v2'",
+                "UPDATE identity_sources SET state='active' WHERE source_key IN ('ldap:alpha','ad:beta','ldap:gamma','ad:consist')",
                 &[],
             )
             .await?;

@@ -6,7 +6,6 @@ pub struct Fx {
     pub b: Account,
     role: i64,
     saved: String,
-    toggle: String,
     a_domain: String,
     b_domain: String,
 }
@@ -55,14 +54,12 @@ impl Fx {
             )
             .await?
             .get(0);
-        let toggle=c.query_one("SELECT COALESCE(jsonb_agg(to_jsonb(t)),'[]'::jsonb)::text FROM feature_toggles t WHERE key='feature.offline_mail'",&[]).await?.get(0);
         c.batch_execute("DELETE FROM offline_policies").await?;
         Ok(Self {
             a,
             b,
             role,
             saved,
-            toggle,
             a_domain,
             b_domain,
         })
@@ -186,9 +183,8 @@ impl Fx {
         Ok(())
     }
     pub async fn remove(&self, c: &Client) -> Result<(), BoxError> {
-        c.batch_execute("DELETE FROM offline_policies; DELETE FROM feature_toggles WHERE key='feature.offline_mail'").await?;
+        c.batch_execute("DELETE FROM offline_policies").await?;
         c.execute("INSERT INTO offline_policies SELECT * FROM jsonb_populate_recordset(NULL::offline_policies,$1::text::jsonb)",&[&self.saved]).await?;
-        c.execute("INSERT INTO feature_toggles SELECT * FROM jsonb_populate_recordset(NULL::feature_toggles,$1::text::jsonb)",&[&self.toggle]).await?;
         c.execute(
             "DELETE FROM admin_role_assignments WHERE role_group_id=$1",
             &[&self.role],

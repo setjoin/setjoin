@@ -28,8 +28,7 @@ use std::sync::{
 
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-const RUNTIME_FLAGS: [&str; 5] = [
-    "feature.cae_runtime",
+const RUNTIME_FLAGS: [&str; 4] = [
     "feature.conditional_access",
     "feature.device_trust_enforcement",
     "feature.device_lockdown",
@@ -292,7 +291,6 @@ async fn dav_and_drive_native_basic_auth_runtime_gates() -> Result<(), BoxError>
     let toggle_keys: Vec<String> = [
         "feature.disable_basic_auth",
         "feature.drive",
-        "feature.cae_runtime",
         "feature.conditional_access",
         "feature.device_trust_enforcement",
         "feature.device_lockdown",
@@ -494,12 +492,8 @@ async fn dav_and_drive_native_basic_auth_runtime_gates() -> Result<(), BoxError>
             .execute("DELETE FROM session_revocations WHERE user_id=$1", &[&account.user])
             .await?;
 
-        // 4. cae_runtime + conditional_access policy matching auth_method="basic_auth" blocks Basic.
-        set_runtime_flags(
-            &owner,
-            &["feature.cae_runtime", "feature.conditional_access"],
-        )
-        .await?;
+        // 4. conditional_access policy matching auth_method="basic_auth" blocks Basic.
+        set_runtime_flags(&owner, &["feature.conditional_access"]).await?;
         owner
             .execute(
                 "INSERT INTO conditional_access_policies(name,priority,enabled,state,scope_type,scope_target,conditions,actions) VALUES('dav-basic-ca-block',1,true,'on','user',$1,'{\"auth_method\":\"basic_auth\"}','{\"grants\":[{\"type\":\"block\"}],\"reason\":\"ca basic block\"}')",

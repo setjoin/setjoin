@@ -4,13 +4,13 @@ SELECT plan(2);
 
 SELECT is(
   (SELECT count(*) FROM feature_toggles WHERE key = 'feature.assist'),
-  1::BIGINT,
-  'feature.assist row exists');
+  0::BIGINT,
+  'feature.assist row retired and deleted');
 
 SELECT is(
-  (SELECT enabled FROM feature_toggles WHERE key = 'feature.assist'),
-  FALSE,
-  'feature.assist is disabled by default');
+  feature_registry_classify('feature.assist'),
+  'unknown',
+  'feature.assist classifies unknown after retirement');
 
 SELECT * FROM finish();
 ROLLBACK;

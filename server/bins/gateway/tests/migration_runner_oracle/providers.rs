@@ -12,7 +12,6 @@ pub struct Providers {
     pub peer: fake::Peer,
     dns: Option<tokio::task::JoinHandle<()>>,
     pub files: PathBuf,
-    enabled: Option<bool>,
 }
 impl Drop for Providers {
     fn drop(&mut self) {
@@ -31,7 +30,7 @@ impl Providers {
         };
         let scenario = if label.ends_with("negotiate") {
             "negotiate"
-        } else if label.ends_with("contacts-only") || label == "ews-contacts-legacy" {
+        } else if label.ends_with("contacts-only") {
             "contacts-only"
         } else if label == "verify-failure" {
             "empty-users"
@@ -99,7 +98,6 @@ impl Providers {
             peer,
             dns,
             files,
-            enabled: None,
         })
     }
     pub async fn seed(
@@ -109,9 +107,6 @@ impl Providers {
         action: &str,
         label: &str,
     ) -> Result<(), BoxError> {
-        let enabled=c.query_opt("SELECT enabled FROM feature_toggles WHERE key='feature.mail_migration_source_identity'",&[]).await?.map(|r|r.get::<_,bool>(0));
-        self.enabled = enabled;
-        c.execute("INSERT INTO feature_toggles(key,enabled) VALUES ('feature.mail_migration_source_identity',$1) ON CONFLICT(key) DO UPDATE SET enabled=EXCLUDED.enabled",&[&!label.ends_with("legacy")]).await?;
         for mailbox in [fx.a.mailbox, fx.b.mailbox] {
             c.execute("INSERT INTO calendars(mailbox_id,name,is_default) SELECT $1,'Migration',true WHERE NOT EXISTS(SELECT 1 FROM calendars WHERE mailbox_id=$1 AND is_default)",&[&mailbox]).await?;
             c.execute("INSERT INTO addressbooks(mailbox_id,name,is_default) SELECT $1,'Migration',true WHERE NOT EXISTS(SELECT 1 FROM addressbooks WHERE mailbox_id=$1 AND is_default)",&[&mailbox]).await?;
@@ -154,16 +149,7 @@ impl Providers {
         }
         Ok(())
     }
-    pub async fn restore(&self, c: &tokio_postgres::Client) -> Result<(), BoxError> {
-        if let Some(enabled) = self.enabled {
-            c.execute("UPDATE feature_toggles SET enabled=$1 WHERE key='feature.mail_migration_source_identity'",&[&enabled]).await?;
-        } else {
-            c.execute(
-                "DELETE FROM feature_toggles WHERE key='feature.mail_migration_source_identity'",
-                &[],
-            )
-            .await?;
-        }
+    pub async fn restore(&self, _c: &tokio_postgres::Client) -> Result<(), BoxError> {
         Ok(())
     }
     pub async fn go(

@@ -278,6 +278,16 @@ pub async fn seed_test_user(dsn: &str, email: &str, password: &str) -> i64 {
             .expect("seed primary mailbox");
     }
 
+    // Reset loopback threat/rate state left by earlier suite tests sharing this
+    // disposable DB (`V311` ships threat defenses ON by default).
+    client
+        .batch_execute(
+            "DELETE FROM auth_attempts WHERE source_ip = '127.0.0.1';
+             DELETE FROM rate_limit_counters WHERE key LIKE '%127.0.0.1%';",
+        )
+        .await
+        .expect("reset loopback threat state");
+
     user_id
 }
 

@@ -109,12 +109,10 @@
 			'feature.rbl': true,
 			'feature.spam_scoring': true,
 			'feature.clamav': true,
-			'feature.rules_engine': true,
 			'feature.dlp': true,
 			'feature.journaling': true,
 			'feature.retention': true,
-			'feature.dmarc_reporting': true,
-			'feature.full_text_search': true
+			'feature.dmarc_reporting': true
 		},
 		FullSecurity: {
 			'feature.spf': true,

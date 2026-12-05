@@ -36,10 +36,9 @@
 -- Task 3 (pin/save) adds no new codes here — chat_message_to_json gains a
 -- 'pinned' projection field read from chat_pin.sql's chat_message_pins.
 --
--- A3.5 Task 2 — mobile-push enqueue: chat_message_send writes ONE
--- chat_push_intents row per message (V124), gated by feature.chat_push
--- (real COALESCE feature_toggles pattern — no toggle_enabled() helper exists
--- in reducers/). Per-member fan-out + the notif_level/DND gate
+-- A3.5 Task 2 — mobile-push enqueue: chat_message_send unconditionally writes ONE
+-- chat_push_intents row per message (V124; feature.chat_push retired in V311).
+-- Per-member fan-out + the notif_level/DND gate
 -- (chat_push_should_notify, sql/reducers/chat_push_should_notify.sql) are
 -- the pushjobs worker's job at drain time, not this reducer's.
 --
@@ -136,6 +135,7 @@
 -- federation_room_fanout (the local land already happened above — this is
 -- purely the relay leg).
 DROP FUNCTION IF EXISTS chat_message_send(bigint,bigint,text,bigint,bigint[],text,jsonb);
+-- audit: EXEMPT
 CREATE OR REPLACE FUNCTION chat_message_send(
     p_user_id bigint, p_channel_id bigint, p_body text,
     p_parent_id bigint DEFAULT NULL, p_mentions bigint[] DEFAULT '{}',
@@ -528,17 +528,16 @@ BEGIN
     -- free insurance (message_id is a fresh identity per call, so the sole
     -- writer can never actually replay one) — see chat_push.pg's direct
     -- duplicate-INSERT test for the UNIQUE(message_id) itself.
-    IF COALESCE((SELECT enabled FROM feature_toggles WHERE key = 'feature.chat_push'), FALSE) THEN
-        INSERT INTO chat_push_intents (channel_id, message_id, sender_user_id)
-          VALUES (p_channel_id, v_id, p_user_id)
-          ON CONFLICT (message_id) DO NOTHING;
-    END IF;
+    INSERT INTO chat_push_intents (channel_id, message_id, sender_user_id)
+      VALUES (p_channel_id, v_id, p_user_id)
+      ON CONFLICT (message_id) DO NOTHING;
 
     PERFORM notify_chat_state(p_channel_id, 'message_created', v_id, v_seq);
     RETURN jsonb_build_object('messageId', v_id, 'seq', v_seq);
 END;
 $$ LANGUAGE plpgsql;
 
+-- audit: EXEMPT
 CREATE OR REPLACE FUNCTION chat_message_edit(
     p_user_id bigint, p_message_id bigint, p_body text
 ) RETURNS bigint AS $$
@@ -629,6 +628,7 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql;
 
+-- audit: EXEMPT
 CREATE OR REPLACE FUNCTION chat_message_delete(
     p_user_id bigint, p_message_id bigint
 ) RETURNS bigint AS $$
@@ -722,6 +722,7 @@ $$ LANGUAGE plpgsql;
 -- never drift between callers the way two hand-maintained blocks would.
 -- STABLE (not IMMUTABLE): reads chat_message_reactions/chat_mentions/
 -- chat_messages, so it depends on more than its own row argument.
+-- audit: READ_ONLY
 CREATE OR REPLACE FUNCTION chat_message_to_json(p_row chat_messages, p_user_id bigint)
 RETURNS jsonb AS $$
     SELECT jsonb_build_object(
@@ -813,6 +814,7 @@ $$ LANGUAGE sql STABLE;
 -- without a client-side reverse. A target near either end of the channel
 -- returns fewer rows on that side — no phantom padding.
 DROP FUNCTION IF EXISTS chat_messages_list(bigint,bigint,bigint,int);
+-- audit: READ_ONLY
 CREATE OR REPLACE FUNCTION chat_messages_list(
     p_user_id bigint, p_channel_id bigint,
     p_before_seq bigint DEFAULT NULL, p_limit int DEFAULT 50,
@@ -877,6 +879,7 @@ $$ LANGUAGE plpgsql STABLE;
 
 -- Root + its replies, ascending. Membership resolved off the PARENT's
 -- channel (a thread never crosses channels).
+-- audit: READ_ONLY
 CREATE OR REPLACE FUNCTION chat_thread_list(
     p_user_id bigint, p_parent_id bigint
 ) RETURNS jsonb AS $$
@@ -929,6 +932,7 @@ $$ LANGUAGE plpgsql STABLE;
 -- while the parent id/thread remain undisclosed; critically, the client's
 -- max-row cursor advances past the committed channel seq instead of polling
 -- the same hidden edge forever.
+-- audit: READ_ONLY
 CREATE OR REPLACE FUNCTION chat_messages_since(
     p_user_id bigint, p_channel_id bigint, p_since_seq bigint
 ) RETURNS jsonb AS $$

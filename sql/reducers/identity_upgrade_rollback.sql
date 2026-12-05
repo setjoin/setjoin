@@ -1,3 +1,4 @@
+-- audit: EXEMPT
 CREATE OR REPLACE FUNCTION identity_upgrade_rollback(
  p_actor BIGINT,p_reason TEXT
 ) RETURNS JSONB
@@ -15,9 +16,6 @@ BEGIN
    FROM identity_sources WHERE read_mode<>'shadow';
  SELECT count(*)::integer INTO v_cohort_members_cleared
    FROM identity_read_cohort;
- UPDATE feature_toggles SET enabled=false,updated_at=statement_timestamp()
-  WHERE key IN ('feature.identity_normalized_reads','feature.identity_transitions',
-                'feature.identity_model_v2');
  UPDATE identity_sources SET read_mode='shadow',generation=generation+1,
    updated_by=p_actor,updated_at=statement_timestamp()
   WHERE read_mode<>'shadow';
@@ -35,8 +33,6 @@ BEGIN
      'transitionsEnabled',false
    )
  );
- PERFORM app_notify('config_changed',
-   '{"key":"feature.identity_model_v2","enabled":false}'::text);
  RETURN identity_upgrade_status() || jsonb_build_object(
    'rolledBack',true,'schemaPreserved',true,'effectsStillDraining',true,
    'pendingEffects',(SELECT count(*) FROM identity_transition_effects

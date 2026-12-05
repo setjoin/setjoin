@@ -38,7 +38,7 @@ async fn run(route: &str, case: &str) -> Result<(), BoxError> {
     let message = serde_json::from_str::<Value>(&raw)?["messageId"]
         .as_i64()
         .ok_or("message ID")?;
-    let toggles = ["feature.chat", "feature.assist", "feature.chat_compliance"];
+    let toggles = ["feature.chat", "feature.chat_compliance"];
     let mut previous = Vec::new();
     for key in toggles {
         previous.push(
@@ -85,7 +85,8 @@ async fn run(route: &str, case: &str) -> Result<(), BoxError> {
   let s3=common::fake_upstream(|_|async{Response::builder().header("content-type","application/xml").body(common::full("<ListMultipartUploadsResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Bucket>mailblobs</Bucket><IsTruncated>false</IsTruncated></ListMultipartUploadsResult>")).unwrap()}).await;
   let oracle=common::go_oracle::start_named(&db,s3,None,"gofree-chat3-deferred").await?;
   let routes=if oracle.is_some(){RouteTable::proxy_all()}else{
-   let commands=std::sync::Arc::new(setjoin_gateway::jmap::JmapCommands{services:None,worker:None,exec:common::patient_exec(db.app.as_deref().unwrap_or(&db.dsn),2)?,keys:common::recovery_keys(),issuer:"mailserver".into(),denylist:None});
+   let denylist = common::loaded_denylist(&db).await?;
+   let commands=std::sync::Arc::new(setjoin_gateway::jmap::JmapCommands{services:None,worker:None,exec:common::patient_exec(db.app.as_deref().unwrap_or(&db.dsn),2)?,keys:common::recovery_keys(),issuer:"mailserver".into(),denylist:Some(denylist)});
    RouteTable::proxy_all().with(setjoin_gateway::jmap::presence::PresenceRoute{commands,registry:setjoin_jmap::connections::ConnectionRegistry::default()})
   };
   let gateway=Gateway::new(Config{upstream:oracle.as_ref().map(|o|format!("http://{}",o.address).parse()).transpose()?,trusted_proxies:TrustedProxies::parse("")?,upstream_header_timeout:setjoin_gateway::proxy::DEFAULT_HEADER_TIMEOUT,edge_limit:None},routes)?.with_inventory(include_str!("../route-inventory.json"))?;

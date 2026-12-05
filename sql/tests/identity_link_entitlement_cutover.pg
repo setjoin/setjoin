@@ -347,9 +347,8 @@ SELECT is((SELECT count(*)::integer FROM identity_link_events
  'a no-op-source rollback replay still leaves durable operator evidence');
 SELECT is((SELECT count(*)::integer FROM identity_read_cohort),0,
  'rollback clears every served canary cohort');
-SELECT is((SELECT enabled FROM feature_toggles
- WHERE key='feature.identity_model_v2'),false,
- 'rollback returns the identity master gate to off');
+SELECT is(feature_registry_classify('feature.identity_model_v2'),'unknown',
+ 'feature.identity_model_v2 retired in V311');
 SELECT is((SELECT count(*)::integer FROM user_identity_links
  WHERE user_id=(SELECT value::bigint FROM il_fixture WHERE key='user_e')),3,
  'rollback preserves normalized link evidence');

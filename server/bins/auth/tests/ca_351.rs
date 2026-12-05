@@ -35,13 +35,11 @@ const OIDC_CLIENT: &str = "setjoin-ca-351";
 const OIDC_REDIRECT: &str = "https://auth.ca351.test/auth/oidc/callback";
 const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) CA351/1.0";
 
-const TOGGLES: [&str; 7] = [
+const TOGGLES: [&str; 5] = [
     "feature.rate_limit",
     "feature.conditional_access",
     "feature.device_trust_enforcement",
     "feature.token_binding",
-    "feature.identity_model_v2",
-    "feature.identity_normalized_reads",
     "feature.require_mfa",
 ];
 
@@ -179,8 +177,6 @@ async fn set_toggles(c: &Client, ca: bool, dt: bool, rate_limit: bool) -> Result
         ("feature.conditional_access", ca),
         ("feature.device_trust_enforcement", dt),
         ("feature.token_binding", false),
-        ("feature.identity_model_v2", false),
-        ("feature.identity_normalized_reads", false),
         ("feature.require_mfa", true),
     ] {
         c.execute(
@@ -316,6 +312,21 @@ async fn cleanup_ca(
                 .execute(&format!("DELETE FROM {table} WHERE user_id=$1"), &[&uid])
                 .await;
         }
+        let _ = c
+            .batch_execute(&format!(
+                "BEGIN;ALTER TABLE identity_link_events DISABLE TRIGGER identity_link_events_append_only;\
+                 DELETE FROM identity_auth_shadow_link_evidence WHERE user_id={uid};\
+                 DELETE FROM identity_shadow_divergences WHERE user_id={uid};\
+                 DELETE FROM identity_read_cohort WHERE user_id={uid};\
+                 DELETE FROM identity_entitlement_grants WHERE user_id={uid};\
+                 DELETE FROM identity_attribute_authority WHERE user_id={uid};\
+                 DELETE FROM user_lifecycle_authorities WHERE user_id={uid};\
+                 DELETE FROM identity_auth_link_elevations WHERE user_id={uid};\
+                 DELETE FROM identity_link_events WHERE user_id={uid};\
+                 DELETE FROM user_identity_links WHERE user_id={uid};\
+                 ALTER TABLE identity_link_events ENABLE TRIGGER identity_link_events_append_only;COMMIT"
+            ))
+            .await;
     }
     for email in emails {
         let _ = c
@@ -1398,6 +1409,11 @@ async fn ca_351_oidc_rp_settled_groups_step_up_and_block() -> Result<(), Err> {
         &[&a.user, &OIDC_ISSUER, &bcrypt::hash(PASSWORD, 4)?],
     )
     .await?;
+    c.query_one(
+        "SELECT identity_auth_link($1,$1,'oidc',$2,'ca351-oidc-sub','oidc:ca351','ca351 oidc fixture')",
+        &[&a.user, &OIDC_ISSUER],
+    )
+    .await?;
     let auditor_role_id: i64 = c
         .query_one(
             "SELECT id FROM admin_role_groups WHERE name='Audit Reader' LIMIT 1",
@@ -1600,6 +1616,11 @@ async fn ca_351_saml_acs_decisions_session_cookie_and_503_flag_fault() -> Result
         )
         .await?
         .get(0);
+    c.query_one(
+        "SELECT identity_auth_link($1,$1,'saml',$2,$3,$4,'ca351 saml fixture')",
+        &[&a.user, &saml_support::IDP, &email, &format!("saml:{reg_id}")],
+    )
+    .await?;
     let saml_dir =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/conformance/identity-saml");
     let ip = "127.0.51.50";

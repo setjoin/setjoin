@@ -182,8 +182,7 @@ case!(
 );
 
 case!(sync_put_success, "sync-put", "success");
-case!(sync_put_toggle_off, "sync-put", "toggle-off");
-case!(sync_put_connectivity_off, "sync-put", "connectivity-off");
+// sync_put_toggle_off / sync_put_connectivity_off removed (#762): feature.offline_mail and feature.connectivity_aware_sync retired.
 case!(sync_put_no_device_claim, "sync-put", "no-device-claim");
 case!(sync_put_unregistered, "sync-put", "unregistered");
 case!(sync_put_foreign, "sync-put", "foreign");

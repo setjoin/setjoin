@@ -1559,9 +1559,7 @@ export async function emailBundles(
 
 /**
  * Email/nudges (#13) — the computed stale-thread / no-reply nudge list for the
- * caller's mailbox. Returns an empty list when feature.stale_nudges is OFF (the
- * gateway gates it), so the banner just renders nothing without any extra
- * capability plumbing.
+ * caller's mailbox.
  */
 export async function emailNudges(
   limit = 50,
@@ -1686,7 +1684,7 @@ export interface AssistMessage {
 }
 
 /**
- * Calls the B4 assist endpoint (POST /assist/complete) gated on feature.assist.
+ * Calls the B4 assist endpoint (POST /assist/complete).
  * Returns the generated completion text; throws on non-2xx with the parsed detail.
  */
 export async function assistComplete(

@@ -5,8 +5,6 @@ import { TEST_USERS } from './fixtures/test-data';
 
 const flags=[
 	'feature.drive',
-	'feature.drive_node_acl_reads',
-	'feature.drive_node_acl_writes',
 	'feature.drive_access_governance',
 ] as const;
 

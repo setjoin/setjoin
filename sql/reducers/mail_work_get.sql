@@ -1,3 +1,4 @@
+-- audit: READ_ONLY
 CREATE OR REPLACE FUNCTION mail_work_get(
   p_mailbox_id bigint,
   p_actor_user_id bigint,
@@ -6,9 +7,6 @@ CREATE OR REPLACE FUNCTION mail_work_get(
 SET search_path=pg_catalog,public AS $$
 DECLARE v_state bigint; v_list jsonb;
 BEGIN
-  IF NOT COALESCE((SELECT enabled FROM feature_toggles WHERE key='feature.shared_mail_work'),false) THEN
-    RAISE EXCEPTION 'shared mail work is disabled' USING ERRCODE='BZ300';
-  END IF;
   SELECT jmap_mailwork_state INTO v_state FROM mailboxes
    WHERE id=p_mailbox_id AND user_id IS NULL AND mail_work_can_read(id,p_actor_user_id);
   IF v_state IS NULL THEN RAISE EXCEPTION 'shared mailbox not found' USING ERRCODE='BZ006'; END IF;

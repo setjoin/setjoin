@@ -1,6 +1,7 @@
 //! Canonical SQL migration catalog and embedded role-provisioning script shared
 //! by standalone server binaries.
 #![forbid(unsafe_code)]
+pub mod feature_registry;
 include!(concat!(env!("OUT_DIR"), "/migrations.rs"));
 include!(concat!(env!("OUT_DIR"), "/provision_roles.rs"));
 

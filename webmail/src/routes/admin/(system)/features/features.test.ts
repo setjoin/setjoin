@@ -231,12 +231,12 @@ describe('admin feature registry UI', () => {
 				description: 'Meet recording'
 			}),
 			toggle({
-				key: 'feature.webhook_publication_outbox',
+				key: 'feature.federation',
 				enabled: true,
 				storedEnabled: true,
-				defaultEnabled: true,
+				defaultEnabled: false,
 				disableBehavior: 'stop-admission-drain-existing',
-				description: 'Durable webhook publication'
+				description: 'Cross-organization federation'
 			})
 		];
 		await renderConfigured();
@@ -247,7 +247,7 @@ describe('admin feature registry UI', () => {
 		expect(within(dialog).getByText('This change affects the organization security posture and requires explicit confirmation.')).toBeInTheDocument();
 		await fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
 
-		await fireEvent.click(screen.getByRole('switch', { name: 'Disable webhook publication outbox (feature.webhook_publication_outbox)' }));
+		await fireEvent.click(screen.getByRole('switch', { name: 'Disable federation (feature.federation)' }));
 		dialog = screen.getByRole('dialog', { name: 'Change feature setting?' });
 		expect(within(dialog).getByText('Disabling stops new admissions; already accepted work continues draining.')).toBeInTheDocument();
 	});

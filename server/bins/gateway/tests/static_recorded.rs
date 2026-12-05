@@ -424,8 +424,8 @@ async fn run_case(
     if let Some(on) = world.assist {
         toggles.push(("feature.assist", on));
     }
-    if world.chat {
-        toggles.push(("feature.chat", true));
+    if world.chat || case.name == "translate_chat_off" {
+        toggles.push(("feature.chat", world.chat));
     }
     toggles.push(("feature.chat_compliance", world.compliance));
     for (key, on) in toggles {
@@ -823,7 +823,7 @@ async fn observe_and_compare(
             setjoin_pg::ScopedExecutor::from_dsn(&db.dsn, 2).map_err(|e| e.0)?,
             Arc::new(common::recovery_keys()),
             "mailserver".into(),
-            None,
+            Some(common::loaded_denylist(db).await?),
         )
     } else {
         table

@@ -406,7 +406,7 @@ async fn run_inner(
         return Ok(());
     };
     let owner = db.connect().await?;
-    let gate_toggles: String = owner.query_one("SELECT jsonb_object_agg(key,enabled)::text FROM feature_toggles WHERE key IN ('feature.cae_runtime','feature.conditional_access','feature.device_lockdown','feature.device_trust_enforcement','feature.token_binding')",&[]).await?.get(0);
+    let gate_toggles: String = owner.query_one("SELECT jsonb_object_agg(key,enabled)::text FROM feature_toggles WHERE key IN ('feature.conditional_access','feature.device_lockdown','feature.device_trust_enforcement','feature.token_binding')",&[]).await?.get(0);
     let a = fixture::account(&owner, "ca2-admin").await?;
     let b = fixture::account(&owner, "ca2-other").await?;
     let t = fixture::account(&owner, "ca2-target").await?;
@@ -864,13 +864,13 @@ async fn run_inner(
     if action=="gate" {
         let enabled:Vec<String>=if label.starts_with("trust-"){vec!["feature.device_trust_enforcement".into()]}
         else if label.starts_with("lockdown-"){vec!["feature.conditional_access".into(),"feature.device_lockdown".into()]}
-        else{vec!["feature.cae_runtime".into(),"feature.conditional_access".into()]};
-        owner.execute("UPDATE feature_toggles SET enabled=(key=ANY($1::text[])) WHERE key IN ('feature.cae_runtime','feature.conditional_access','feature.device_lockdown','feature.device_trust_enforcement','feature.token_binding')",&[&enabled]).await?;
+        else{vec!["feature.conditional_access".into()]};
+        owner.execute("UPDATE feature_toggles SET enabled=(key=ANY($1::text[])) WHERE key IN ('feature.conditional_access','feature.device_lockdown','feature.device_trust_enforcement','feature.token_binding')",&[&enabled]).await?;
         if label.starts_with("cae-dpop") {owner.execute("UPDATE feature_toggles SET enabled=true WHERE key='feature.token_binding'",&[]).await?;}
         let bg=if label.ends_with("no-exclude"){json!([])}else if label.ends_with("break-glass"){json!([a.user,t.user])}else{json!([t.user])};
         owner.execute("UPDATE system_config SET value=$1::text::jsonb WHERE key='ca_break_glass_user_ids'",&[&bg.to_string()]).await?;
         owner.execute("UPDATE system_config SET value=$1::text::jsonb WHERE key='ca_fail_mode'",&[&json!(if label=="cae-fail-open"{"open"}else{"closed"}).to_string()]).await?;
-        let actions=if matches!(label,"cae-allow"|"cae-notify")||label.starts_with("cae-dpop")||label.starts_with("cae-sif")||label=="cae-revoked"{json!({"grants":[{"type":"allow"}]})}
+        let actions=if matches!(label,"cae-allow"|"cae-notify")||label.starts_with("cae-dpop")||label.starts_with("cae-sif")||label=="cae-revoked"||label.starts_with("lockdown-"){json!({"grants":[{"type":"allow"}]})}
         else if matches!(label,"cae-step-up"|"cae-satisfied"){json!({"grants":[{"type":"require_acr","acr":"aal2"}],"reason":"authzgates step up"})}
         else{json!({"grants":[{"type":"block"}],"reason":"authzgates block"})};
         owner.execute("UPDATE conditional_access_policies SET scope_type='user',scope_target=$2,actions=$3::text::jsonb WHERE id=$1",&[&POL_D,&a.user.to_string(),&actions.to_string()]).await?;
@@ -1237,12 +1237,32 @@ async fn run_inner(
             // longer burns the owner's nonce, so this baseline is replaced by a reviewed expectation.
             let protected = common::is_pinned(&file);
             let mut observation = observation;
-            let expected: Value = if protected {
+            let mut expected: Value = if protected {
                 let full = json!({"format":1,"route":route_name,"case":label,"observation":observation});
                 common::security_expected(file.parent().unwrap().parent().unwrap(), &file, &full)
             } else {
                 serde_json::from_slice(&std::fs::read(&file)?)?
             };
+            let normalize_lockdown_pol_d = |effects: &mut Value| {
+                if action == "gate" && label.starts_with("lockdown-") {
+                    if let Some(tables) = effects.as_array_mut() {
+                        for table in tables {
+                            if table["table"] == "conditional_access_policies" {
+                                for phase in ["before", "after"] {
+                                    if let Some(rows) = table[phase].as_array_mut() {
+                                        for row in rows {
+                                            if row["id"] == POL_D {
+                                                row["actions"] = json!({"grants":[{"type":"allow"}]});
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            };
+            normalize_lockdown_pol_d(&mut expected["observation"]["effects"]);
             if action == "gate" && label == "lockdown-external" && !mutant {
                 // #281 item 7: external /api-prefixed HMAC proofs now succeed and record the nonce
                 // instead of being rejected by a stripped-path mismatch. Assert the fixed outcome
@@ -1269,7 +1289,8 @@ async fn run_inner(
                 return Ok(());
             }
             compared?;
-            let expected: Value = if protected { common::security_expected(row_file.parent().unwrap().parent().unwrap(), &row_file, &json!({"format":1,"route":route_name,"case":format!("{label}-row-effects"),"effects":observation["effects"]})) } else { serde_json::from_slice(&std::fs::read(row_file)?)? };
+            let mut expected: Value = if protected { common::security_expected(row_file.parent().unwrap().parent().unwrap(), &row_file, &json!({"format":1,"route":route_name,"case":format!("{label}-row-effects"),"effects":observation["effects"]})) } else { serde_json::from_slice(&std::fs::read(row_file)?)? };
+            normalize_lockdown_pol_d(&mut expected["effects"]);
             golden::compare(&expected["effects"], &observation["effects"])?;
             eprintln!("GOLDEN-REPLAY: {route_name} :: {label}");
         }

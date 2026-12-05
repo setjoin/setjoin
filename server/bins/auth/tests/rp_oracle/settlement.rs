@@ -21,14 +21,6 @@ pub async fn run_variant(kind: &str, mutant: bool) -> Result<(), Err> {
     let mut created = None;
     let mut group = None;
     let mut department = None;
-    let old_identity = env
-        .c
-        .query_opt(
-            "SELECT enabled FROM feature_toggles WHERE key='feature.identity_model_v2'",
-            &[],
-        )
-        .await?
-        .map(|r| r.get::<_, bool>(0));
     let old_mode = env
         .c
         .query_opt(
@@ -43,6 +35,9 @@ pub async fn run_variant(kind: &str, mutant: bool) -> Result<(), Err> {
         env.c.execute("UPDATE users SET oidc_subject='actor-subject',oidc_issuer=$2 WHERE id=$1",&[&a.user,&idp::ISSUER]).await?;
         if kind=="jit-create"{env.c.execute("UPDATE users SET oidc_subject=NULL,oidc_issuer=NULL WHERE id=$1",&[&a.user]).await?;}
         if kind=="address-collision"{env.c.execute("UPDATE users SET oidc_subject=NULL,oidc_issuer=NULL WHERE id=$1",&[&a.user]).await?;}
+        if !matches!(kind, "jit-create" | "address-collision") {
+            env.c.query_one("SELECT identity_auth_link($1,$1,'oidc',$2,'actor-subject','oidc:idfed2','IDFED2 fixture')",&[&a.user,&idp::ISSUER]).await?;
+        }
         if kind=="disabled"{env.c.execute("UPDATE users SET enabled=false WHERE id=$1",&[&a.user]).await?;}
         if kind.starts_with("jit"){
             let domain=env.c.query_one("SELECT name FROM domains WHERE id=$1",&[&a.domain]).await?.get::<_,String>(0);
@@ -58,8 +53,6 @@ pub async fn run_variant(kind: &str, mutant: bool) -> Result<(), Err> {
             env.configure(json!({"group_claim":if kind=="groups-absent"{"absent"}else{"groups"},"group_mappings":[{"idp_group":"engineering","distribution_group_id":g,"admin_role":"auditor","department_id":if kind=="groups-failure"{-1}else{d}}]})).await?;
         }
         if kind.starts_with("normalized"){
-            env.c.execute("INSERT INTO feature_toggles(key,enabled) VALUES('feature.identity_model_v2',true) ON CONFLICT(key) DO UPDATE SET enabled=true",&[]).await?;
-            env.c.query_one("SELECT identity_auth_link($1,$1,'oidc',$2,'actor-subject','oidc:idfed2','IDFED2 fixture')",&[&a.user,&idp::ISSUER]).await?;
             env.c.execute("UPDATE identity_sources SET read_mode='normalized' WHERE provider_key='oidc:idfed2'",&[]).await?;
             if env.recording{
                 let token=session_token(a.user,&email,"aal2").await?;
@@ -180,21 +173,6 @@ pub async fn run_variant(kind: &str, mutant: bool) -> Result<(), Err> {
                 )
                 .await?;
         }
-        if let Some(old) = old_identity {
-            env.c
-                .execute(
-                    "UPDATE feature_toggles SET enabled=$1 WHERE key='feature.identity_model_v2'",
-                    &[&old],
-                )
-                .await?;
-        } else {
-            env.c
-                .execute(
-                    "DELETE FROM feature_toggles WHERE key='feature.identity_model_v2'",
-                    &[],
-                )
-                .await?;
-        }
     }
     common::restore_receipts(&env.c, &receipts).await;
     if let Some(g) = group {
@@ -203,6 +181,7 @@ pub async fn run_variant(kind: &str, mutant: bool) -> Result<(), Err> {
             .await?;
     }
     if let Some(row) = created {
+        cleanup_identity(&env.c, row.user).await?;
         fixture::remove(&env.c, &row).await?;
     }
     cleanup_identity(&env.c, a.user).await?;

@@ -3443,11 +3443,6 @@ fn office_report(api: &Api, o: &Options, action: &str, args: &[String]) -> Resul
             "Office local open",
             "configure only after the controlled desktop application policy is ready",
         ),
-        (
-            "feature.drive_history",
-            "Drive History",
-            "configure only after Drive History retention and access policy are ready",
-        ),
     ];
     let mut statuses = Vec::new();
     let mut missing = 0;

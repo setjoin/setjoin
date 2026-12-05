@@ -1,3 +1,4 @@
+-- audit: EXEMPT
 CREATE OR REPLACE FUNCTION mail_draft_revision_accept(
   p_mailbox_id bigint,p_actor_user_id bigint,p_operation_id uuid,p_draft_session_id uuid,
   p_expected_epoch bigint,p_base_revision bigint,p_message_id bigint,p_received_at timestamptz,
@@ -7,9 +8,6 @@ SET search_path=pg_catalog,public AS $$
 DECLARE v_existing mail_work_operations%ROWTYPE; v_draft mail_draft_collaboration%ROWTYPE;
   v_result jsonb; v_state bigint;
 BEGIN
-  IF NOT COALESCE((SELECT enabled FROM feature_toggles WHERE key='feature.shared_mail_drafts'),false) THEN
-    RAISE EXCEPTION 'shared mail drafts are disabled' USING ERRCODE='BZ300';
-  END IF;
   IF p_operation_id IS NULL OR p_draft_session_id IS NULL OR p_expected_epoch<1 OR p_base_revision<1
      OR p_message_id IS NULL OR p_received_at IS NULL OR p_content_digest!~'^[0-9a-f]{64}$'
      OR p_attachment_digest!~'^[0-9a-f]{64}$' OR p_request_digest!~'^[0-9a-f]{64}$' THEN

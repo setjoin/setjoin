@@ -4,7 +4,7 @@
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
 	import { authenticated, user, logout, authInitializing, adminConsoles, adminPermissions, hasPermission } from '$lib/stores/auth';
-	import { effectiveCaps, sessionResolved } from '$lib/stores/session';
+	import { sessionResolved } from '$lib/stores/session';
 	import { t } from '$lib/i18n';
 	import { CONSOLES, navForConsoles, type ConsoleId } from '$lib/admin/consoles';
 	import { consoleForPath, allowedPath, firstConsolePath } from '$lib/admin/guard';
@@ -232,21 +232,19 @@
 		</main>
 
 		<!-- Assist toggle + drawer (admin-kit §2.4, §6) -->
-		{#if $effectiveCaps.assist}
-			<button
-				class="assist-toggle-btn"
-				onclick={() => (assistOpen = !assistOpen)}
-				aria-label={assistOpen ? t('shell.close_panel') : t('admin.assist.title')}
-				title={t('admin.assist.title')}
-			>
-				<Icon name="Sparkles" size={16} strokeWidth={1.75} />
-			</button>
+		<button
+			class="assist-toggle-btn"
+			onclick={() => (assistOpen = !assistOpen)}
+			aria-label={assistOpen ? t('shell.close_panel') : t('admin.assist.title')}
+			title={t('admin.assist.title')}
+		>
+			<Icon name="Sparkles" size={16} strokeWidth={1.75} />
+		</button>
 
-			<AssistDrawer
-				open={assistOpen}
-				onClose={() => (assistOpen = false)}
-			/>
-		{/if}
+		<AssistDrawer
+			open={assistOpen}
+			onClose={() => (assistOpen = false)}
+		/>
 	</div>
 {/if}
 

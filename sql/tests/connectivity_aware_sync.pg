@@ -37,16 +37,12 @@ SELECT lives_ok($$SELECT offline_device_set_preferences(
   true,14,true,'any','always')$$,
   'canonical device reducer accepts owner-bound preferences');
 
-UPDATE feature_toggles SET enabled=true WHERE key='feature.offline_mail';
-UPDATE feature_toggles SET enabled=false WHERE key='feature.connectivity_aware_sync';
-SELECT ok(NOT (offline_effective_policy(
+SELECT ok((offline_effective_policy(
   (SELECT owner_mb FROM _accounts),(SELECT owner_device FROM _devices)) ? 'syncQoS'),
-  'OFF flag omits syncQoS');
+  'retired flags project syncQoS unconditionally');
 SELECT is((SELECT count(*)::int FROM jsonb_object_keys(offline_effective_policy(
-  (SELECT owner_mb FROM _accounts),(SELECT owner_device FROM _devices)))),5,
-  'OFF flag preserves the exact five-key legacy shape');
-
-UPDATE feature_toggles SET enabled=true WHERE key='feature.connectivity_aware_sync';
+  (SELECT owner_mb FROM _accounts),(SELECT owner_device FROM _devices)))),6,
+  'offline_effective_policy projects the 6-key shape unconditionally');
 SELECT is(offline_effective_policy(
   (SELECT owner_mb FROM _accounts),(SELECT owner_device FROM _devices))
   #>> '{syncQoS,mode}','execute','winning rollout mode is projected');
@@ -121,12 +117,8 @@ SELECT lives_ok($$SELECT offline_sync_policy_preview(
   (SELECT admin_uid FROM _ids),(SELECT owner_uid FROM _ids),
   (SELECT owner_device FROM _devices))$$,
   'authorized preview uses the shared resolver');
-UPDATE feature_toggles SET enabled=false WHERE key='feature.connectivity_aware_sync';
-SELECT is(offline_sync_policy_preview(
-  (SELECT admin_uid FROM _ids),(SELECT owner_uid FROM _ids),
-  (SELECT owner_device FROM _devices)) #>> '{projection,syncQoS,mode}',
-  'off','authorized preview is intentionally available before enablement');
-UPDATE feature_toggles SET enabled=true WHERE key='feature.connectivity_aware_sync';
+SELECT is(feature_registry_classify('feature.connectivity_aware_sync'), 'unknown',
+  'feature.connectivity_aware_sync is retired in V311');
 SELECT is(offline_sync_policy_preview(
   (SELECT admin_uid FROM _ids),(SELECT owner_uid FROM _ids),
   (SELECT owner_device FROM _devices)) #>> '{projection,syncQoS,mode}',

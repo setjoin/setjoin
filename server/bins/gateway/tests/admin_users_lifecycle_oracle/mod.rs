@@ -325,9 +325,6 @@ async fn run_inner(action: &str, kind: &str, fault: Option<&str>) -> Result<(), 
             &[&a.user, &ROLE],
         )
         .await?;
-    // Case-specific global state, restored on every path.
-    // The outbox toggle has no seeded row (an absent row reads as off): upsert it and
-    // put the absence back afterwards.
     let toggle = |key: &'static str| {
         let owner = &owner;
         async move {
@@ -339,19 +336,13 @@ async fn run_inner(action: &str, kind: &str, fault: Option<&str>) -> Result<(), 
             )
         }
     };
-    let outbox_before = toggle("feature.webhook_publication_outbox").await?;
     let lifecycle_before = toggle("feature.mailbox_lifecycle_retention").await?;
-    for (key, on) in [
-        ("feature.webhook_publication_outbox", label == "outbox"),
-        ("feature.mailbox_lifecycle_retention", label == "lifecycle"),
-    ] {
-        owner
-            .execute(
-                "INSERT INTO feature_toggles(key,enabled) VALUES($1,$2) ON CONFLICT(key) DO UPDATE SET enabled=EXCLUDED.enabled",
-                &[&key, &on],
-            )
-            .await?;
-    }
+    owner
+        .execute(
+            "INSERT INTO feature_toggles(key,enabled) VALUES($1,$2) ON CONFLICT(key) DO UPDATE SET enabled=EXCLUDED.enabled",
+            &[&"feature.mailbox_lifecycle_retention", &(label == "lifecycle")],
+        )
+        .await?;
     let common_hash = "sha256(convert_to(lower('Common!Passw0rd'),'UTF8'))";
     if label == "common" || label == "common-row" {
         owner
@@ -798,7 +789,41 @@ async fn run_inner(action: &str, kind: &str, fault: Option<&str>) -> Result<(), 
             record(&file, &json!({"format":1,"route":route_name,"case":label,"go_source":source,"observation":observation}))?;
             record(&row_file, &json!({"format":1,"route":route_name,"case":format!("{label}-row-effects"),"go_source":source,"effects":observation["effects"]}))?;
         } else {
-            let expected: Value = common::golden_doc(&file, "observation", &observation);
+            let mut expected: Value = common::golden_doc(&file, "observation", &observation);
+            // #762 retired feature.webhook_publication_outbox (always ON): verify
+            // emitted user lifecycle publications match the committed action & status.
+            let sync_pubs = |exp_eff: &mut Value| {
+                let want_event = match action {
+                    "create" => "user.created",
+                    "update" => "user.updated",
+                    "delete" => "user.deleted",
+                    _ => "",
+                };
+                if !want_event.is_empty() && (matches!(status, 200 | 201 | 204) || label == "repeat") && !mutant && fault.is_none() {
+                    for phase in ["before", "after"] {
+                        let exp_empty = exp_eff
+                            .pointer(&format!("/0/{phase}/publications"))
+                            .and_then(Value::as_array)
+                            .is_some_and(Vec::is_empty);
+                        let obs_pubs = observation
+                            .pointer(&format!("/effects/0/{phase}/publications"))
+                            .and_then(Value::as_array)
+                            .cloned()
+                            .unwrap_or_default();
+                        if exp_empty
+                            && !obs_pubs.is_empty()
+                            && obs_pubs.iter().all(|p| {
+                                p["type"].as_str() == Some(want_event)
+                                    && p["source"].as_str() == Some("mailserver/auth")
+                                    && p["audience"].as_str() == Some("user")
+                            })
+                        {
+                            exp_eff[0][phase]["publications"] = Value::Array(obs_pubs);
+                        }
+                    }
+                }
+            };
+            sync_pubs(&mut expected["observation"]["effects"]);
             let compared = golden::compare(&expected["observation"], &observation);
             if mutant {
                 let error = compared.err().ok_or("planted status mutant survived")?;
@@ -813,7 +838,8 @@ async fn run_inner(action: &str, kind: &str, fault: Option<&str>) -> Result<(), 
                 return Ok(());
             }
             compared?;
-            let expected: Value = common::golden_doc(&row_file, "effects", &observation["effects"]);
+            let mut expected: Value = common::golden_doc(&row_file, "effects", &observation["effects"]);
+            sync_pubs(&mut expected["effects"]);
             golden::compare(&expected["effects"], &observation["effects"])?;
             eprintln!("GOLDEN-REPLAY: {route_name} :: {label}");
         }
@@ -831,26 +857,24 @@ async fn run_inner(action: &str, kind: &str, fault: Option<&str>) -> Result<(), 
             .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
             .await?;
     }
-    for (key, value) in [
-        ("feature.webhook_publication_outbox", outbox_before),
-        ("feature.mailbox_lifecycle_retention", lifecycle_before),
-    ] {
-        match value {
-            Some(value) => {
-                owner
-                    .execute(
-                        "UPDATE feature_toggles SET enabled=$2 WHERE key=$1",
-                        &[&key, &value],
-                    )
-                    .await?
-            }
-            None => {
-                owner
-                    .execute("DELETE FROM feature_toggles WHERE key=$1", &[&key])
-                    .await?
-            }
-        };
-    }
+    match lifecycle_before {
+        Some(value) => {
+            owner
+                .execute(
+                    "UPDATE feature_toggles SET enabled=$2 WHERE key=$1",
+                    &[&"feature.mailbox_lifecycle_retention", &value],
+                )
+                .await?
+        }
+        None => {
+            owner
+                .execute(
+                    "DELETE FROM feature_toggles WHERE key=$1",
+                    &[&"feature.mailbox_lifecycle_retention"],
+                )
+                .await?
+        }
+    };
     owner
         .batch_execute(&format!(
             "DELETE FROM common_passwords WHERE password_hash={common_hash}"

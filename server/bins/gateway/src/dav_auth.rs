@@ -156,6 +156,17 @@ impl DavBasicAuth {
         r: &mut Request<Body>,
         c: &RequestContext,
     ) -> Result<Verified, Response<Body>> {
+        self.authenticate_surface(exec, ProtocolSurface::Http, r, c)
+            .await
+    }
+
+    pub async fn authenticate_surface(
+        &self,
+        exec: &ScopedExecutor,
+        surface: ProtocolSurface,
+        r: &mut Request<Body>,
+        c: &RequestContext,
+    ) -> Result<Verified, Response<Body>> {
         let Some((email, secret)) = parse_basic_header(r.headers()) else {
             return Err(crate::deny::unauthorized(r.headers(), c));
         };
@@ -183,7 +194,7 @@ impl DavBasicAuth {
             &self.password_cache,
             self.chain.as_deref(),
             &bridge,
-            ProtocolSurface::CalDav,
+            surface,
             &email,
             &secret,
             &client_ip,
@@ -194,6 +205,12 @@ impl DavBasicAuth {
             GateDenial::Unavailable(_) => {
                 crate::admission::problem(r.headers(), &c.identity, 503, "service unavailable")
             }
+            GateDenial::ProtocolDisabled(_) => crate::admission::problem(
+                r.headers(),
+                &c.identity,
+                404,
+                "protocol disabled by administrator",
+            ),
             _ => crate::deny::unauthorized(r.headers(), c),
         })?;
         if let Some(runtime) = &self.runtime {

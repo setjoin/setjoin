@@ -16410,15 +16410,13 @@
       "upstream": "local-rust",
       "state": "ON",
       "sources": [
-        "mailserver/cmd/mailserverd/main.go",
-        "mailserver/cmd/mailserverd/testdata/route_inventory.golden"
+        "server/bins/gateway/src/offline.rs"
       ],
       "oracle_commands": [
         ""
       ],
-      "oracle_mutators": [
-        ""
-      ]
+      "oracle_mutators": [],
+      "origin": "rust-native"
     },
     {
       "listener": "gateway",

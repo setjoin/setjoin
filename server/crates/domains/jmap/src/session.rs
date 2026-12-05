@@ -62,7 +62,6 @@ pub struct Settings {
     pub brand_name: String,
     pub brand_logo: String,
     pub help_email: String,
-    pub strict: bool,
     pub flags: BTreeMap<String, bool>,
 }
 
@@ -109,18 +108,7 @@ pub async fn settings(tx_factory: &TxFactory, read: &ReadCapability) -> Settings
             }
         }
     }
-    if let Ok(rows) = tx_factory
-        .run_mailbox_read_contract(read, &sql::SESSION_APPS_CAPS_STRICT, &[])
-        .await
-    {
-        if let Some(row) = rows.first() {
-            if let Ok(v) = row.try_get(0) {
-                s.strict = v;
-            }
-        }
-    }
     let keys = vec![
-        "feature.shared_task_lists",
         "feature.biometric_unlock",
         "feature.windows_sso_unlock",
         "feature.agent_access",

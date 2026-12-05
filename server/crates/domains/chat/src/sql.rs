@@ -49,21 +49,6 @@ pub const FEDERATION_ENABLED: SqlContract = SqlContract {
     audit: SqlAuditPosture::Standard,
 };
 
-pub const UNFURL_ENABLED: SqlContract = SqlContract {
-    id: "chat.unfurl_enabled",
-    domain: "chat",
-    sql: "SELECT coalesce((SELECT enabled FROM feature_toggles WHERE key='chat.unfurl'),false)",
-    params: &[],
-    columns: &[ColumnSpec::unnamed(Type::BOOL)],
-    scope: SqlScope::AuthPreScope,
-    rls_check: RlsCheck::PrepareAndExplain,
-    audit: SqlAuditPosture::Standard,
-};
-
-// ---------------------------------------------------------------------------
-// Compliance administration (F12 golden-routes)
-// ---------------------------------------------------------------------------
-
 pub const CONSOLE_DENIED: SqlContract = SqlContract {
     id: "chat.console_denied",
     domain: "chat",
@@ -995,7 +980,6 @@ pub const SQL_CONTRACTS: &[SqlContract] = &[
     CHAT_ENABLED,
     DRIVE_ENABLED,
     FEDERATION_ENABLED,
-    UNFURL_ENABLED,
     CONSOLE_DENIED,
     AUDIT_READ,
     CHANNEL_SET_HOLD,

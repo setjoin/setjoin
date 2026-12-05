@@ -12,6 +12,7 @@
 -- domain-scoped admin cannot wipe, approve or deny another domain's devices and cannot
 -- tell whether they exist. Other actions ignore p_reach.
 DROP FUNCTION IF EXISTS rust_offline_command(bigint, bigint, text, jsonb);
+-- audit: EXEMPT
 CREATE OR REPLACE FUNCTION rust_offline_command(
     p_actor_user_id bigint, p_mailbox_id bigint, p_action text, p_payload jsonb,
     p_reach boolean
@@ -53,15 +54,6 @@ BEGIN
     WHEN 'revoke', 'wipe' THEN
         PERFORM public.offline_device_revoke(p_actor_user_id,(p_payload->>'id')::bigint);
         RETURN '';
-    WHEN 'toggle' THEN
-        INSERT INTO public.feature_toggles(key,enabled) VALUES('feature.offline_mail',(p_payload->>'enabled')::boolean)
-        ON CONFLICT(key) DO UPDATE SET enabled=EXCLUDED.enabled;
-        PERFORM public.audit_write(p_actor_user_id,'offline_toggle','feature_toggle',NULL,NULL,
-            jsonb_build_object('enabled',(p_payload->>'enabled')::boolean),NULL,'','core');
-        -- Go logs a notify error then Commit fails on the aborted transaction.
-        -- Do not catch it here: data and audit must roll back together.
-        PERFORM public.app_notify('caps:offline','{"type":"capsChanged"}');
-        RETURN '';
     WHEN 'delete' THEN
         PERFORM public.offline_policy_delete((p_payload->>'id')::bigint,p_actor_user_id);
         RETURN '';
@@ -73,6 +65,7 @@ $$;
 
 -- Admin-write wrapper (#222 / #440): computes permission-aware reach inside the
 -- reducer so the Rust AdminWrite SqlContract stays a single top-level SELECT call.
+-- audit: EXEMPT
 CREATE OR REPLACE FUNCTION rust_offline_command_admin(
     p_actor_user_id bigint,
     p_mailbox_id bigint,

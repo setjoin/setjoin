@@ -13,7 +13,6 @@ use std::time::Duration;
 
 pub const CONFIG_CHANGED: &str = "config_changed";
 pub const FEATURE_AD_SYNC: &str = "feature.ad_sync";
-pub const FEATURE_IDENTITY_MODEL_V2: &str = "feature.identity_model_v2";
 
 /// `toggle.Notification` as the observers read it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -65,10 +64,9 @@ pub fn touches_ad(n: &Notification) -> bool {
     n.reload || n.key == FEATURE_AD_SYNC
 }
 
-/// The identity signal: a reload hint, `feature.identity_model_v2` or
-/// `identity.source.<id>` with a positive integer id.
+/// The identity signal: a reload hint or `identity.source.<id>` with a positive integer id.
 pub fn touches_identity(n: &Notification) -> bool {
-    n.reload || n.key == FEATURE_IDENTITY_MODEL_V2 || valid_identity_source_key(&n.key)
+    n.reload || valid_identity_source_key(&n.key)
 }
 
 pub fn valid_identity_source_key(key: &str) -> bool {
@@ -180,9 +178,9 @@ mod tests {
             reload: false,
         };
         assert!(touches_ad(&n("feature.ad_sync")));
-        assert!(!touches_ad(&n("feature.identity_model_v2")));
+        assert!(!touches_ad(&n("feature.other")));
         assert!(touches_ad(&decode("garbage")));
-        assert!(touches_identity(&n("feature.identity_model_v2")));
+        assert!(!touches_identity(&n("feature.other")));
         assert!(touches_identity(&n("identity.source.12")));
         assert!(!touches_identity(&n("identity.source.0")));
         assert!(!touches_identity(&n("identity.source.x")));

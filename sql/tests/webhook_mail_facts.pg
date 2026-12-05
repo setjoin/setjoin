@@ -21,21 +21,18 @@ SELECT is(has_function_privilege('setjoin_app',
 -- the rest of this file as that exact credential, not the schema owner.
 SET LOCAL ROLE setjoin_worker;
 
--- OFF compatibility: the wrapper returns the reducer-derived mailbox subject,
--- but writes no durable fact. The Go caller uses these exact ids after commit.
+-- feature.webhook_publication_outbox retired in V311: durable enrollment is unconditional.
 SELECT * FROM smtp_submission_send(
-  :sender_user,:sender_mb,'inline:off','<mail-fact-off>',:'sender_email',
-  '[{"email":"one@outside.test"}]','[]','[]','off',NULL,NULL,'body',NULL,4,false,NULL,
+  :sender_user,:sender_mb,'inline:base','<mail-fact-base>',:'sender_email',
+  '[{"email":"one@outside.test"}]','[]','[]','base',NULL,NULL,'body',NULL,4,false,NULL,
   '["one@outside.test"]') \gset off_
-SELECT isnt(:off_message_id::bigint,NULL::bigint,'OFF SMTP submission commits a Sent message');
-SELECT is(:off_subject_user_id::bigint,:sender_user::bigint,'OFF result derives the user subject');
-SELECT is(:off_subject_mailbox_id::bigint,:sender_mb::bigint,'OFF result derives the mailbox subject');
-SELECT is(:'off_publication_enrolled'::boolean,false,'OFF result assigns legacy post-commit delivery');
-SELECT is((SELECT count(*) FROM webhook_publications WHERE event_type='mail.sent')::integer,0,
-  'OFF SMTP submission leaves no durable mail fact');
-
-INSERT INTO feature_toggles(key,enabled) VALUES('feature.webhook_publication_outbox',true)
-ON CONFLICT(key) DO UPDATE SET enabled=excluded.enabled;
+SELECT isnt(:off_message_id::bigint,NULL::bigint,'SMTP submission commits a Sent message');
+SELECT is(:off_subject_user_id::bigint,:sender_user::bigint,'result derives the user subject');
+SELECT is(:off_subject_mailbox_id::bigint,:sender_mb::bigint,'result derives the mailbox subject');
+SELECT is(:'off_publication_enrolled'::boolean,true,'unconditional durable outbox enrollment');
+SELECT is((SELECT count(*) FROM webhook_publications WHERE event_type='mail.sent')::integer,1,
+  'SMTP submission writes one durable mail fact unconditionally');
+DELETE FROM webhook_publications WHERE event_type='mail.sent';
 
 -- ON: preserve one event per SMTP envelope RCPT and the exact legacy payload.
 SELECT * FROM smtp_submission_send(

@@ -273,14 +273,15 @@ fn native_keys(profile: &str, pem: &str) -> Result<Jwks, BoxError> {
     )
 }
 
-fn native_routes(db: &Db, keys: Jwks) -> Result<RouteTable, BoxError> {
+async fn native_routes(db: &Db, keys: Jwks) -> Result<RouteTable, BoxError> {
+    let denylist = common::loaded_denylist(db).await?;
     let commands = Arc::new(JmapCommands {
         services: None,
         exec: common::patient_exec(db.app.as_deref().unwrap_or(&db.dsn), 4)?,
         worker: None,
         keys,
         issuer: "mailserver".into(),
-        denylist: None,
+        denylist: Some(denylist),
     });
     let ws = WebSocketRoute::new(commands, db.direct.clone());
     let presence = PresenceRoute {
@@ -549,7 +550,7 @@ async fn legacy_profiles_match_frozen_go() -> Result<(), BoxError> {
             let routes = if recording {
                 RouteTable::proxy_all()
             } else {
-                native_routes(&db, native_keys(profile, &pem)?)?
+                native_routes(&db, native_keys(profile, &pem)?).await?
             };
             let served = serve(oracle.as_ref().map(|o| o.address), routes).await?;
             let address = served.1;
@@ -679,7 +680,7 @@ async fn legacy_claim_decoding_matches_frozen_go() -> Result<(), BoxError> {
         let routes = if recording {
             RouteTable::proxy_all()
         } else {
-            native_routes(&db, native_keys(profile, &pem)?)?
+            native_routes(&db, native_keys(profile, &pem)?).await?
         };
         let served = serve(oracle.as_ref().map(|o| o.address), routes).await?;
         let address = served.1;
@@ -793,7 +794,7 @@ async fn legacy_tokens_honour_revocation_and_eviction() -> Result<(), BoxError> 
     let user = account.user;
     let result = async {
         let pem = identity_keys()["sm2_pem"].as_str().unwrap().to_owned();
-        let served = serve(None, native_routes(&db, native_keys("hybrid", &pem)?)?).await?;
+        let served = serve(None, native_routes(&db, native_keys("hybrid", &pem)?).await?).await?;
         let address = served.1;
         let base = claims(user, json!({}));
         let tokens = [
@@ -876,7 +877,7 @@ async fn replay_rejects_a_gateway_without_legacy_keys() -> Result<(), BoxError> 
         if expected["cases"]["ws-hs256"]["status"] != 101 {
             return Err("standard golden no longer records HS256 acceptance".into());
         }
-        let served = serve(None, native_routes(&db, common::recovery_keys())?).await?;
+        let served = serve(None, native_routes(&db, common::recovery_keys()).await?).await?;
         let token = hs256(SECRET.as_bytes(), KIDS[0], &claims(account.user, json!({})));
         let observed = websocket(served.1, &token).await?;
         assert_zero_proxy(served.1).await?;

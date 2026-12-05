@@ -212,34 +212,6 @@ pub async fn seed(
     let mut text_masks = vec![];
     if action == "sync-put" {
         vars.insert("sync", 1);
-        let rows = owner
-            .query(
-                "SELECT key, enabled FROM feature_toggles WHERE key = ANY($1)",
-                &[&vec![
-                    "feature.offline_mail",
-                    "feature.connectivity_aware_sync",
-                ]],
-            )
-            .await?;
-        for row in &rows {
-            let (key, was): (String, bool) = (row.get(0), row.get(1));
-            undo.push(format!(
-                "UPDATE feature_toggles SET enabled = {was} WHERE key = '{key}'"
-            ));
-        }
-        let on = |key: &str| match (key, label) {
-            ("feature.offline_mail", "toggle-off") => false,
-            ("feature.connectivity_aware_sync", "connectivity-off") => false,
-            _ => true,
-        };
-        for key in ["feature.offline_mail", "feature.connectivity_aware_sync"] {
-            owner
-                .execute(
-                    "UPDATE feature_toggles SET enabled = $2 WHERE key = $1",
-                    &[&key, &on(key)],
-                )
-                .await?;
-        }
         for (user, fp, mine) in [(a.user, ACTOR_DEVICE, true), (b.user, OTHER_DEVICE, false)] {
             if mine && matches!(label, "foreign" | "unregistered") {
                 continue;

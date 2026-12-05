@@ -259,7 +259,7 @@ replay!(jmap_recovery_raw_invalid, "jmap-recovery-raw-invalid");
 
 replay!(jmap_recovery_raw_missing, "jmap-recovery-raw-missing");
 
-replay!(jmap_recovery_raw_hidden, "jmap-recovery-raw-hidden");
+// jmap_recovery_raw_hidden removed (#762): feature.client_recovery_receipts retired ON.
 
 replay!(
     jmap_attachment_token_cross_tenant,
@@ -281,7 +281,7 @@ replay!(
     "jmap-attachment-token-browser"
 );
 
-replay!(jmap_attachment_token_hidden, "jmap-attachment-token-hidden");
+// jmap_attachment_token_hidden removed (#762): feature.offline_mail and feature.connectivity_aware_sync retired ON.
 
 status_mutant!(jmap_recovery_raw_status_mutant, "jmap-recovery-raw");
 status_mutant!(jmap_attachment_token_status_mutant, "jmap-attachment-token");

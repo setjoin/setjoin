@@ -110,7 +110,7 @@ RESET ROLE;
 SELECT set_config('app.current_user_id', '', true);
 
 -- ── toggles seeded ───────────────────────────────────────────────────────
-SELECT is((SELECT enabled FROM feature_toggles WHERE key = 'chat.unfurl'), FALSE, 'chat.unfurl seeded OFF');
+SELECT is(feature_registry_classify('chat.unfurl'), 'unknown', 'chat.unfurl retired in V311');
 SELECT is((SELECT enabled FROM feature_toggles WHERE key = 'chat.channel_creation'), TRUE, 'chat.channel_creation seeded ON (all users, drive.space_creation shape)');
 
 SELECT finish();

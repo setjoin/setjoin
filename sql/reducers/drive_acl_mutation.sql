@@ -2,6 +2,7 @@
 -- Validation, authority, epoch fencing, audit, invalidation, and notification
 -- stay in the committing transaction; Go handlers remain wire translators.
 
+-- audit: READ_ONLY
 CREATE OR REPLACE FUNCTION drive_acl_grant_preview(
   p_actor_user_id bigint,p_node_id bigint,p_subject_kind text,p_subject_id bigint,
   p_preset text,p_capabilities text[],p_propagation text,
@@ -18,8 +19,6 @@ BEGIN
     JOIN public.drive_spaces s ON s.id=n.space_id
    WHERE n.id=p_node_id AND n.purged_at IS NULL;
   IF NOT FOUND OR v_space.acl_mode<>'acl'
-     OR NOT COALESCE((SELECT enabled FROM public.feature_toggles
-                       WHERE key='feature.drive_node_acl_writes'),false)
      OR NOT public.drive_runtime_has_node_capability(
        p_actor_user_id,p_node_id,'manage_acl') THEN
     RAISE EXCEPTION 'Drive ACL target is unavailable or forbidden'
@@ -104,6 +103,7 @@ $$;
 SELECT apply_worker_ownership(
   'drive_acl_grant_preview(bigint,bigint,text,bigint,text,text[],text,timestamptz,timestamptz,integer,text)'::regprocedure);
 
+-- audit: EXEMPT
 CREATE OR REPLACE FUNCTION drive_acl_grant(
   p_actor_user_id bigint,p_node_id bigint,p_subject_kind text,p_subject_id bigint,
   p_preset text,p_capabilities text[],p_propagation text,
@@ -191,6 +191,7 @@ $$;
 SELECT apply_worker_ownership(
   'drive_acl_grant(bigint,bigint,text,bigint,text,text[],text,timestamptz,timestamptz,integer,text,bigint,text)'::regprocedure);
 
+-- audit: EXEMPT
 CREATE OR REPLACE FUNCTION drive_acl_revoke(
   p_actor_user_id bigint,p_grant_id bigint,p_expected_epoch bigint,p_reason text
 ) RETURNS jsonb LANGUAGE plpgsql VOLATILE SECURITY DEFINER
@@ -254,6 +255,7 @@ END;
 $$;
 SELECT apply_worker_ownership('drive_acl_revoke(bigint,bigint,bigint,text)'::regprocedure);
 
+-- audit: EXEMPT
 CREATE OR REPLACE FUNCTION drive_acl_inheritance_set(
   p_actor_user_id bigint,p_node_id bigint,p_break boolean,p_expected_epoch bigint
 ) RETURNS jsonb LANGUAGE plpgsql VOLATILE SECURITY DEFINER
@@ -264,8 +266,7 @@ BEGIN
    JOIN public.drive_spaces s ON s.id=n.space_id
    WHERE n.id=p_node_id AND n.purged_at IS NULL AND s.acl_mode='acl'
      AND s.chat_channel_id IS NULL AND s.meeting_id IS NULL;
-  IF NOT FOUND OR NOT COALESCE((SELECT enabled FROM public.feature_toggles
-                                WHERE key='feature.drive_node_acl_writes'),false)
+  IF NOT FOUND
      OR NOT (
        public.drive_runtime_has_node_capability(p_actor_user_id,p_node_id,'manage_acl')
        OR (NOT p_break AND public.drive_runtime_has_space_root_capability(
@@ -307,6 +308,7 @@ $$;
 SELECT apply_worker_ownership(
   'drive_acl_inheritance_set(bigint,bigint,boolean,bigint)'::regprocedure);
 
+-- audit: EXEMPT
 CREATE OR REPLACE FUNCTION drive_acl_expire_due(
   p_space_id bigint,p_limit integer DEFAULT 500
 ) RETURNS integer LANGUAGE plpgsql VOLATILE SECURITY DEFINER
@@ -342,6 +344,7 @@ END;
 $$;
 SELECT apply_worker_ownership('drive_acl_expire_due(bigint,integer)'::regprocedure);
 
+-- audit: EXEMPT
 CREATE OR REPLACE FUNCTION drive_acl_migrate_folder_admins(
   p_actor_user_id bigint,p_space_id bigint,p_expected_epoch bigint
 ) RETURNS jsonb LANGUAGE plpgsql VOLATILE SECURITY DEFINER
@@ -351,8 +354,6 @@ DECLARE v_row record; v_epoch bigint; v_migrated int:=0; v_dropped int:=0; v_bum
 BEGIN
   IF NOT public.drive_runtime_has_space_root_capability(
        p_actor_user_id,p_space_id,'manage_acl')
-     OR NOT COALESCE((SELECT enabled FROM public.feature_toggles
-                       WHERE key='feature.drive_node_acl_writes'),false)
      OR NOT EXISTS(SELECT 1 FROM public.drive_spaces WHERE id=p_space_id
                     AND acl_mode='acl' AND chat_channel_id IS NULL AND meeting_id IS NULL) THEN
     RAISE EXCEPTION 'folder-admin migration forbidden'
@@ -409,6 +410,7 @@ SELECT apply_worker_ownership(
 -- ACL-mode space its editor/viewer vocabulary becomes one scoped subtree
 -- grant.  Replacement and revocation bump the same epoch/invalidation stream
 -- as the native ACL API, so old clients cannot create untracked authority.
+-- audit: EXEMPT
 CREATE OR REPLACE FUNCTION drive_acl_compat_folder_member_set(
   p_actor_user_id bigint,p_space_id bigint,p_folder_node_id bigint,
   p_grantee bigint,p_role text
@@ -480,6 +482,7 @@ $$;
 SELECT apply_worker_ownership(
   'drive_acl_compat_folder_member_set(bigint,bigint,bigint,bigint,text)'::regprocedure);
 
+-- audit: EXEMPT
 CREATE OR REPLACE FUNCTION drive_acl_compat_folder_member_revoke(
   p_actor_user_id bigint,p_space_id bigint,p_folder_node_id bigint,p_grantee bigint
 ) RETURNS void LANGUAGE plpgsql VOLATILE SECURITY DEFINER

@@ -348,7 +348,7 @@ for contract in \
   'backup verify --pre-upgrade' \
   'unified-deployment-d2.sh" restore-current' \
   'BACKUP_PROVIDER=s3' \
-  'feature.transactional_upgrades_execution' \
+  '/etc/setjoin-updater/execution.json' \
   'wait_for_state "$rollback_id" rolled_back' \
   'terminal_off'; do
   grep -Fq "$contract" "$REHEARSAL" || {

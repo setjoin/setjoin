@@ -336,7 +336,7 @@
       const oidcContinuation = parseOIDCOPContinuation(page.url.searchParams.get('continue'));
       if (oidcContinuation) {
         window.location.assign(oidcContinuation);
-      } else {
+      } else if ($sessionResolved || $jmapSession !== null) {
         goto($firstEnabledApp, { replaceState: true });
       }
     }
@@ -369,19 +369,16 @@
     }
   });
 
-  // Route guard for blocked apps (only when B8 is active — not fallback).
+  // Route guard for blocked apps (strict fail-closed entitlements).
   // Guests (G3, preserving P11c/codex C-6): a ROUTE ALLOWLIST — only
   // entitlement-backed Chat and Meet. Never the member prefix map below (it
   // omits /approvals /apps /settings /admin — deny-list rot, not meant to
-  // fail closed for a guest) and never $firstEnabledApp (its FALLBACK_CAPS
-  // derivation resolves to '/inbox' when caps are absent, which is itself a
-  // guarded route a guest can't enter — /inbox -> /inbox is an infinite
-  // redirect loop). Deny-by-default: fails CLOSED whether or not server caps
-  // ever arrive. (/blocked is NOT added to this allowlist: deviceBlock is set
-  // only by jmap/client.ts's jmapCall 403 BZ095 path, which chat's own
-  // chatFetch never calls in G2 — a guest session cannot reach it.)
-  // Members: byte-identical to the pre-G0 effect — only enforce when
-  // capabilities came from the server (not the stub fallback).
+  // fail closed for a guest) and never $firstEnabledApp when caps are absent.
+  // Deny-by-default: fails CLOSED whether or not server caps ever arrive.
+  // (/blocked is NOT added to this allowlist: deviceBlock is set only by
+  // jmap/client.ts's jmapCall 403 BZ095 path, which chat's own chatFetch never
+  // calls in G2 — a guest session cannot reach it.)
+  // Members: enforce once capabilities arrive or session loading resolves.
   $effect(() => {
     if (!$authenticated || $authInitializing) return;
     const p = page.url.pathname;
@@ -395,8 +392,7 @@
       }
       return;
     }
-    // Only enforce when capabilities came from the server (not the stub fallback)
-    if (!$jmapSession?.effectiveCapabilities) return;
+    if (!$sessionResolved && !$jmapSession?.effectiveCapabilities) return;
     const app = appForPath(p);
     if (app && !$effectiveCaps.enabledApps.includes(app)) {
       goto($firstEnabledApp, { replaceState: true });

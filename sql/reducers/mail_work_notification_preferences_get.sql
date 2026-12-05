@@ -1,12 +1,10 @@
+-- audit: READ_ONLY
 CREATE OR REPLACE FUNCTION mail_work_notification_preferences_get(
   p_mailbox_id bigint,
   p_actor_user_id bigint
 ) RETURNS jsonb LANGUAGE plpgsql STABLE SECURITY DEFINER
 SET search_path=pg_catalog,public AS $$
 BEGIN
-  IF NOT COALESCE((SELECT enabled FROM feature_toggles WHERE key='feature.shared_mail_notifications'),false) THEN
-    RAISE EXCEPTION 'shared mail notifications are disabled' USING ERRCODE='BZ300';
-  END IF;
   IF NOT mail_work_can_read(p_mailbox_id,p_actor_user_id) THEN
     RAISE EXCEPTION 'shared mailbox not found' USING ERRCODE='BZ006';
   END IF;

@@ -27,7 +27,6 @@
 	import { vipSenders } from '$lib/stores/vipSenders.svelte';
 	import { EmailActionStore, type Snapshot } from '$lib/stores/emailActionStore.svelte';
 	import { listQuickSteps } from '$lib/jmap/quicksteps';
-	import { effectiveCaps } from '$lib/stores/session';
 	import { parseError } from '$lib/errors';
 	import { httpRequest, typedFetch } from '$lib/http';
 	import { registerShortcut, EMAIL_SHORTCUTS } from '$lib/hooks/useKeyboard.svelte';
@@ -127,7 +126,7 @@
 	let mailWorkByThread = $state<Record<string, MailWorkItem>>({});
 	let mailWorkLoadEpoch = 0;
 	let visibleThreadList = $derived.by(() => {
-		if (!inSharedContext || !$effectiveCaps.sharedMailWork || mailWorkFilter === 'all') return store.threadList;
+		if (!inSharedContext || mailWorkFilter === 'all') return store.threadList;
 		const selfId = $user?.userId == null ? null : String($user.userId);
 		return store.threadList.filter((thread) => mailWorkMatchesFilter(mailWorkByThread[thread.id], mailWorkFilter, selfId));
 	});
@@ -136,7 +135,7 @@
 	async function loadMailWorkList(): Promise<void> {
 		const epoch = ++mailWorkLoadEpoch;
 		const accountId = mbxParam;
-		if (!inSharedContext || !$effectiveCaps.sharedMailWork || !accountId) {
+		if (!inSharedContext || !accountId) {
 			mailWorkByThread = {};
 			mailWorkFilter = 'all';
 			return;
@@ -335,12 +334,10 @@
 	// ── B5 Newsletter bundles ──
 	// #13: bundles/Focused-Other are personal-only features — hidden in shared context.
 	let showBundles = $derived(
-		!inSharedContext && $effectiveCaps.bundling && store.view === 'inbox' && !store.tagFilter && !store.rawSearch,
+		!inSharedContext && store.view === 'inbox' && !store.tagFilter && !store.rawSearch,
 	);
 
-	// #13 nudges: personal Inbox only (no tag/search). The banner self-fetches and
-	// renders nothing when feature.stale_nudges is OFF (gateway returns empty), so
-	// no capability flag is needed here — the same personal-context gate as bundles.
+	// #13 nudges: personal Inbox only (no tag/search) — the same personal-context gate as bundles.
 	let showNudges = $derived(
 		!inSharedContext && store.view === 'inbox' && !store.tagFilter && !store.rawSearch,
 	);
@@ -364,7 +361,7 @@
 	);
 
 	function loadBundles() {
-		return store.loadBundles($effectiveCaps.bundling);
+		return store.loadBundles(true);
 	}
 
 	async function handleUnsubscribe(detail: { senderAddr: string }) {
@@ -1019,7 +1016,7 @@
 	}
 
 	let searchIntentState = $derived.by(() => {
-		if (!$effectiveCaps.mailSearchBuilder || !store.rawSearch.trim()) return { preview: null, error: '' };
+		if (!store.rawSearch.trim()) return { preview: null, error: '' };
 		try {
 			return { preview: buildSearchIntentPreview(store.rawSearch, store.mailboxes, $locale), error: '' };
 		} catch {
@@ -1033,7 +1030,6 @@
 	}
 
 	function handleSearchEnter() {
-		if (!$effectiveCaps.mailSearchBuilder) { handleSearch(); return; }
 		if (!searchIntentState.preview) return;
 		applySearchIntent(searchIntentState.preview.raw);
 	}
@@ -1314,7 +1310,7 @@
 		</div>
 	</div>
 
-	{#if $effectiveCaps.mailSearchBuilder && searchIntentState.preview}
+	{#if searchIntentState.preview}
 		<SearchIntentRail
 			intent={searchIntentState.preview.intent}
 			mailboxes={store.mailboxes}
@@ -1402,14 +1398,12 @@
 						<Icon name="RefreshCw" size={14} strokeWidth={1.75} />
 					</IconButton>
 				</div>
-				{#if $effectiveCaps.sharedMailWork}
-					<div class="sj-inbox__work-filters" role="group" aria-label={t('inbox.work.filter')}>
-						{#each (['all', 'unassigned', 'mine', 'owned', 'waiting', 'due_soon', 'breached', 'done'] as MailWorkFilter[]) as filter (filter)}
-							<button type="button" class:active={mailWorkFilter === filter} aria-pressed={mailWorkFilter === filter}
-								onclick={() => (mailWorkFilter = filter)}>{t(`inbox.work.filter_${filter}`)}</button>
-						{/each}
-					</div>
-				{/if}
+				<div class="sj-inbox__work-filters" role="group" aria-label={t('inbox.work.filter')}>
+					{#each (['all', 'unassigned', 'mine', 'owned', 'waiting', 'due_soon', 'breached', 'done'] as MailWorkFilter[]) as filter (filter)}
+						<button type="button" class:active={mailWorkFilter === filter} aria-pressed={mailWorkFilter === filter}
+							onclick={() => (mailWorkFilter = filter)}>{t(`inbox.work.filter_${filter}`)}</button>
+					{/each}
+				</div>
 			{/if}
 			{#if showBundles && newsletterSenders.length > 0}
 				<NewsletterBundle
@@ -1436,7 +1430,7 @@
 				otherUnread={store.otherUnread}
 				onFocusTab={showFocusTabs ? (tab) => store.setFocusTab(tab) : undefined}
 				actions={messageListActions}
-				workByThread={inSharedContext && $effectiveCaps.sharedMailWork ? mailWorkByThread : undefined}
+				workByThread={inSharedContext ? mailWorkByThread : undefined}
 			/>
 		</section>
 

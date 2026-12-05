@@ -39,7 +39,7 @@ describe('JMAP wire validation', () => {
 describe('explicitlyEnabledApps (fail-closed capability derivation)', () => {
   const payload = (apps: Partial<Record<AppId, boolean>>): EffectiveCapabilitiesPayload => ({
     apps,
-    features: { assist: false, bundles: false },
+    features: {},
   });
 
   it('enables only apps the server explicitly asserts true', () => {

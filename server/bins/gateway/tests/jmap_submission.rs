@@ -89,7 +89,7 @@ replay!(submission_recall_invalid, "submission-recall-invalid");
 
 replay!(submission_recall_repeat, "submission-recall-repeat");
 
-replay!(submission_recall_disabled, "submission-recall-disabled");
+// submission_recall_disabled removed (#762): feature.recall retired and always enabled.
 
 replay!(
     submission_recall_sender_denied,

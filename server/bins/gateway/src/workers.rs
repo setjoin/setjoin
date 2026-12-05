@@ -593,6 +593,9 @@ impl SessionDenylist {
     async fn listen(self: Arc<Self>, direct_dsn: String) {
         let mut backoff = Duration::from_secs(1);
         loop {
+            if direct_dsn.is_empty() {
+                std::future::pending::<()>().await;
+            }
             let connection = tokio::time::timeout(
                 Duration::from_secs(2),
                 DirectListener::connect(&direct_dsn, "session_revoke"),

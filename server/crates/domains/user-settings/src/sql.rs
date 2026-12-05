@@ -557,8 +557,8 @@ pub const SYNC_TOGGLES: SqlContract = SqlContract {
     id: "user_settings.sync_toggles",
     domain: "user-settings",
     sql: "SELECT \
-          COALESCE((SELECT enabled FROM feature_toggles WHERE key='feature.offline_mail'), false), \
-          COALESCE((SELECT enabled FROM feature_toggles WHERE key='feature.connectivity_aware_sync'), false), \
+          TRUE, \
+          TRUE, \
           COALESCE((SELECT enabled FROM feature_toggles WHERE key='feature.biometric_unlock'), false), \
           COALESCE((SELECT enabled FROM feature_toggles WHERE key='feature.windows_sso_unlock'), false)",
     params: &[],

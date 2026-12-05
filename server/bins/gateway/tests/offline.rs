@@ -23,11 +23,8 @@ async fn policy_writes_success() -> Result<(), common::BoxError> {
 }
 
 #[tokio::test]
-async fn toggle_and_preview_success() -> Result<(), common::BoxError> {
-    for action in ["toggle", "preview"] {
-        offline_oracle::run(action, "success", None).await?;
-    }
-    Ok(())
+async fn preview_success() -> Result<(), common::BoxError> {
+    offline_oracle::run("preview", "success", None).await
 }
 
 #[tokio::test]
@@ -110,18 +107,7 @@ case!(q_delete_denied, "delete", "denied");
 case!(q_delete_repeat, "delete", "repeat");
 case!(q_delete_last_global, "delete", "last-global");
 case!(q_delete_missing, "delete", "missing");
-case!(q_toggle_success, "toggle", "success");
-case!(q_toggle_foreign, "toggle", "foreign");
-case!(q_toggle_invalid, "toggle", "invalid");
-case!(q_toggle_denied, "toggle", "denied");
-case!(q_toggle_repeat, "toggle", "repeat");
-case!(q_toggle_null, "toggle", "null");
-case!(q_toggle_empty_object, "toggle", "empty-object");
-case!(q_toggle_trailing, "toggle", "trailing");
-case!(q_toggle_unknown_field, "toggle", "unknown-field");
-case!(q_toggle_typed, "toggle", "typed");
-case!(q_toggle_case_keys, "toggle", "case-keys");
-case!(q_toggle_duplicate_null, "toggle", "duplicate-null");
+// toggle cases removed (#762): feature.offline_mail retired.
 case!(q_preview_success, "preview", "success");
 case!(q_preview_foreign, "preview", "foreign");
 case!(q_preview_invalid, "preview", "invalid");
@@ -187,8 +173,6 @@ case!(fault_preview_read_error, "preview", "read-error");
 case!(fault_create_write_error, "create", "write-error");
 case!(fault_create_audit_error, "create", "audit-error");
 case!(fault_create_notify_error, "create", "notify-error");
-case!(fault_toggle_audit_error, "toggle", "audit-error");
-case!(fault_toggle_notify_error, "toggle", "notify-error");
 case!(fault_approve_audit_error, "approve", "audit-error");
 case!(fault_approve_notify_error, "approve", "notify-error");
 case!(fault_ack_audit_error, "ack", "audit-error");
@@ -200,7 +184,6 @@ case!(pending_status_mutant, "pending", "populated-status-mutant");
 case!(create_status_mutant, "create", "success-status-mutant");
 case!(update_status_mutant, "update", "success-status-mutant");
 case!(delete_status_mutant, "delete", "success-status-mutant");
-case!(toggle_status_mutant, "toggle", "success-status-mutant");
 case!(preview_status_mutant, "preview", "success-status-mutant");
 case!(approve_status_mutant, "approve", "success-status-mutant");
 case!(deny_status_mutant, "deny", "success-status-mutant");
@@ -226,8 +209,6 @@ async fn double_bump_mutant() -> Result<(), common::BoxError> {
 }
 case!(commit_create_before, "create", "commit-before");
 case!(commit_create_after, "create", "commit-after");
-case!(commit_toggle_before, "toggle", "commit-before");
-case!(commit_toggle_after, "toggle", "commit-after");
 case!(commit_wipe_before, "wipe", "commit-before");
 case!(commit_wipe_after, "wipe", "commit-after");
 case!(commit_ack_before, "ack", "commit-before");
@@ -236,7 +217,5 @@ case!(commit_ack_after, "ack", "commit-after");
 case!(q_policies_large, "policies", "large");
 case!(q_policies_large_head, "policies", "large-head");
 
-case!(fault_enabled_read_error, "enabled", "read-error");
+// fault_enabled_read_error & q_toggle_unbounded removed (#762): feature.offline_mail retired.
 case!(fault_size_read_error, "size", "read-error");
-
-case!(q_toggle_unbounded, "toggle", "unbounded");

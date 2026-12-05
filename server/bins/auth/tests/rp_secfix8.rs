@@ -230,7 +230,6 @@ struct World {
     email: String,
     receipts: Vec<String>,
     group: Option<i64>,
-    old_identity: Option<bool>,
     old_mode: Option<String>,
     normalized: bool,
 }
@@ -251,14 +250,6 @@ impl World {
         let a = fx::account(c, "idfed2-actor").await.unwrap();
         let b = fx::account(c, "idfed2-foreign").await.unwrap();
         let receipts = common::receipt_ids(c).await;
-        let old_identity = c
-            .query_opt(
-                "SELECT enabled FROM feature_toggles WHERE key='feature.identity_model_v2'",
-                &[],
-            )
-            .await
-            .unwrap()
-            .map(|r| r.get::<_, bool>(0));
         let old_mode = c
             .query_opt(
                 "SELECT read_mode FROM identity_sources WHERE provider_key='oidc:idfed2'",
@@ -274,6 +265,12 @@ impl World {
             .get(0);
         c.execute(
             "UPDATE users SET oidc_subject='actor-subject',oidc_issuer=$2 WHERE id=$1",
+            &[&a.user, &idp::ISSUER],
+        )
+        .await
+        .unwrap();
+        c.query_one(
+            "SELECT identity_auth_link($1,$1,'oidc',$2,'actor-subject','oidc:idfed2','IDFED2 fixture')",
             &[&a.user, &idp::ISSUER],
         )
         .await
@@ -296,8 +293,6 @@ impl World {
             .unwrap();
         }
         if normalized {
-            c.execute("INSERT INTO feature_toggles(key,enabled) VALUES('feature.identity_model_v2',true) ON CONFLICT(key) DO UPDATE SET enabled=true", &[]).await.unwrap();
-            c.query_one("SELECT identity_auth_link($1,$1,'oidc',$2,'actor-subject','oidc:idfed2','IDFED2 fixture')", &[&a.user, &idp::ISSUER]).await.unwrap();
             c.execute("UPDATE identity_sources SET read_mode='normalized' WHERE provider_key='oidc:idfed2'", &[]).await.unwrap();
         }
         World {
@@ -307,7 +302,6 @@ impl World {
             email,
             receipts,
             group,
-            old_identity,
             old_mode,
             normalized,
         }
@@ -363,10 +357,6 @@ impl World {
                 .await
                 .unwrap();
             }
-            match self.old_identity {
-                Some(old) => c.execute("UPDATE feature_toggles SET enabled=$1 WHERE key='feature.identity_model_v2'", &[&old]).await.unwrap(),
-                None => c.execute("DELETE FROM feature_toggles WHERE key='feature.identity_model_v2'", &[]).await.unwrap(),
-            };
         }
         common::restore_receipts(c, &self.receipts).await;
         if let Some(g) = self.group {

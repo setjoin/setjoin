@@ -1,3 +1,4 @@
+-- audit: EXEMPT
 CREATE OR REPLACE FUNCTION mail_work_digest_dispatch(p_limit integer DEFAULT 100)
 RETURNS jsonb LANGUAGE plpgsql VOLATILE SECURITY DEFINER
 SET search_path=pg_catalog,public AS $$
@@ -6,9 +7,6 @@ DECLARE v_batch record; v_counts jsonb; v_reasons jsonb;
 BEGIN
   IF p_limit NOT BETWEEN 1 AND 1000 THEN
     RAISE EXCEPTION 'invalid mail-work digest limit' USING ERRCODE='BZ301';
-  END IF;
-  IF NOT COALESCE((SELECT enabled FROM feature_toggles WHERE key='feature.shared_mail_notifications'),false) THEN
-    RETURN jsonb_build_object('disabled',true,'dispatched',0,'suppressed',0);
   END IF;
   FOR v_batch IN
     WITH due AS (

@@ -148,9 +148,8 @@ async fn mail_work_scan_and_digest_tick() -> Result<(), BoxError> {
     let a = fixture::account(&owner, "mbox4-scan").await?;
     let mut tag = db.listen(&format!("tag:{}", a.mailbox)).await?;
     let mut notice = db.listen(&format!("mailwork:{}", a.user)).await?;
-    let toggles = owner.query("SELECT key,enabled FROM feature_toggles WHERE key IN ('feature.shared_mail_work','feature.shared_mail_notifications','feature.shared_mail_integrations')", &[]).await?;
     let result = async {
-        owner.batch_execute(&format!("UPDATE feature_toggles SET enabled=(key<>'feature.shared_mail_integrations') WHERE key IN ('feature.shared_mail_work','feature.shared_mail_notifications','feature.shared_mail_integrations');
+        owner.batch_execute(&format!("
         INSERT INTO mail_thread_work(mailbox_id,thread_id,status,assignee_user_id,due_at,first_activity_at) VALUES ({},'due-thread','owned',{},'2000-01-01','1999-01-01');
         INSERT INTO mail_work_notification_preferences(mailbox_id,user_id,category,delivery) VALUES ({},{},'assignment','digest');
         INSERT INTO mail_work_digest_ledger(mailbox_id,user_id,category,window_start,dedupe_key,deliver_after) VALUES ({},{},'assignment','2000-01-01','mbox4-due-digest','2000-01-02');", a.mailbox,a.user,a.mailbox,a.user,a.mailbox,a.user)).await?;
@@ -168,23 +167,18 @@ async fn mail_work_scan_and_digest_tick() -> Result<(), BoxError> {
         let mut obs=serde_json::Map::new();
         for (name,sql) in [
           ("work","SELECT jsonb_build_array(thread_id,generation,sla_breached_at IS NOT NULL) FROM mail_thread_work WHERE mailbox_id=$1 ORDER BY thread_id"),
-          ("outbox","SELECT jsonb_build_array(consumer_kind,state,attempts,last_error,receipt-'outboxId'-'eventId') FROM mail_work_outbox WHERE event_id IN (SELECT id FROM mail_thread_work_events WHERE mailbox_id=$1) ORDER BY consumer_kind"),
+          ("outbox","SELECT jsonb_build_array(consumer_kind,state,attempts,last_error,receipt-'outboxId'-'eventId') FROM mail_work_outbox WHERE event_id IN (SELECT id FROM mail_thread_work_events WHERE mailbox_id=$1) AND consumer_kind<>'webhook' ORDER BY consumer_kind"),
           ("digest","SELECT jsonb_build_array(category,delivered_at IS NOT NULL) FROM mail_work_digest_ledger WHERE mailbox_id=$1 ORDER BY category"),
           ("deliveries","SELECT jsonb_build_array(category,channel,outcome,why) FROM mail_work_notification_deliveries WHERE event_id IN (SELECT id FROM mail_thread_work_events WHERE mailbox_id=$1) ORDER BY category,channel"),
           ("state","SELECT to_jsonb(jmap_mailwork_state) FROM mailboxes WHERE id=$1"),
           ("metrics","SELECT jsonb_build_array(conversation_count,breached_count,actor_cohort_count) FROM mail_work_metric_daily WHERE mailbox_id=$1")
         ] { let rows=owner.query(&format!("SELECT v::text FROM ({sql}) AS observation(v)"),&[&a.mailbox]).await?; let values=rows.iter().map(|r|serde_json::from_str::<serde_json::Value>(&r.get::<_,String>(0))).collect::<Result<Vec<_>,_>>()?; obs.insert(name.into(),json!(values)); }
         obs.insert("notices".into(),json!(notices)); obs.insert("tags".into(),json!(tags));
+        let webhook_outbox = owner.query("SELECT state,attempts,last_error FROM mail_work_outbox WHERE event_id IN (SELECT id FROM mail_thread_work_events WHERE mailbox_id=$1) AND consumer_kind='webhook'", &[&a.mailbox]).await?;
+        assert_eq!(webhook_outbox.len(), 1, "retired feature.shared_mail_integrations unconditionally enqueues webhook outbox");
+        assert_eq!(webhook_outbox[0].get::<_, String>(0), "pending");
         settle("mail-work-scan-digest",serde_json::Value::Object(obs),recording)
     }.await;
-    for r in toggles {
-        owner
-            .execute(
-                "UPDATE feature_toggles SET enabled=$2 WHERE key=$1",
-                &[&r.get::<_, String>(0), &r.get::<_, bool>(1)],
-            )
-            .await?;
-    }
     owner
         .execute(
             "DELETE FROM mail_work_digest_ledger WHERE mailbox_id=$1",

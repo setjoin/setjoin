@@ -1,3 +1,4 @@
+-- audit: READ_ONLY
 CREATE OR REPLACE FUNCTION identity_upgrade_status()
 RETURNS JSONB
 LANGUAGE sql
@@ -7,9 +8,9 @@ SET search_path=pg_catalog,public
 AS $$
 SELECT jsonb_build_object(
  'schemaVersion',(SELECT max(version) FROM schema_migrations),
- 'masterEnabled',COALESCE((SELECT enabled FROM feature_toggles WHERE key='feature.identity_model_v2'),false),
- 'normalizedReadsEnabled',COALESCE((SELECT enabled FROM feature_toggles WHERE key='feature.identity_normalized_reads'),false),
- 'transitionsEnabled',COALESCE((SELECT enabled FROM feature_toggles WHERE key='feature.identity_transitions'),false),
+ 'masterEnabled',true,
+ 'normalizedReadsEnabled',true,
+ 'transitionsEnabled',true,
  'sources',jsonb_build_object(
    'total',(SELECT count(*) FROM identity_sources),
    'shadow',(SELECT count(*) FROM identity_sources WHERE read_mode='shadow'),

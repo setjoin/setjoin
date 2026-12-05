@@ -55,6 +55,12 @@ pub trait SubmissionEvents: Send + Sync {
 /// Process-wide feature flags (`feature_toggles` with registry defaults).
 pub trait Flags: Send + Sync {
     fn enabled(&self, key: &str) -> bool;
+    /// Live protocol listener switch (`feature.smtp_inbound`, `feature.smtp_submission`).
+    /// Defaults to `true` so pipeline test harnesses that only populate security/mail-auth
+    /// flags do not inadvertently shut down SMTP accept loops.
+    fn protocol_enabled(&self, _key: &str) -> bool {
+        true
+    }
 }
 impl<F: Fn(&str) -> bool + Send + Sync> Flags for F {
     fn enabled(&self, key: &str) -> bool {
@@ -209,6 +215,10 @@ impl Submission {
                 Ok(c) => c,
                 Err(_) => continue,
             };
+            if !self.flags.protocol_enabled("feature.smtp_submission") {
+                drop(socket);
+                continue;
+            }
             let server = self.clone();
             sessions.spawn(async move {
                 let _permit = permit;
@@ -423,22 +433,23 @@ impl Submission {
         ip: &str,
         checked: bool,
     ) {
-        let key = match provider {
-            "app_password" => "feature.auth_log_app_password",
-            "basic" => "feature.auth_log_basic",
-            "bcrypt" => "feature.auth_log_bcrypt",
-            "conditional_access" => "feature.auth_log_conditional_access",
-            "jwt" => "feature.auth_log_jwt",
-            "kerberos" => "feature.auth_log_kerberos",
-            "ldap" => "feature.auth_log_ldap",
-            "rate_limit" => "feature.auth_log_rate_limit",
-            "threat" => "feature.auth_log_threat",
-            "webauthn" => "feature.auth_log_webauthn",
-            _ => return,
-        };
-        if checked && !self.feature(key) {
+        let valid = matches!(
+            provider,
+            "app_password"
+                | "basic"
+                | "bcrypt"
+                | "conditional_access"
+                | "jwt"
+                | "kerberos"
+                | "ldap"
+                | "rate_limit"
+                | "threat"
+                | "webauthn"
+        );
+        if !valid {
             return;
         }
+        let _ = checked;
         let email = (!email.is_empty()).then_some(email);
         let ip = (!ip.is_empty()).then_some(ip);
         let _ = c
@@ -684,6 +695,7 @@ impl Submission {
         {
             return Err(match denial {
                 GateDenial::SessionRevoked => "5.7.0 Session revoked",
+                GateDenial::ProtocolDisabled(_) => "5.7.0 SMTP submission disabled by administrator",
                 GateDenial::DeviceLockdown => "5.7.0 Device not enrolled",
                 GateDenial::EntitlementDenied(_) => "5.7.0 Mail access disabled by policy",
                 GateDenial::NoPrimaryMailbox | GateDenial::MailboxBlocked => {
@@ -971,7 +983,6 @@ impl Submission {
             return Ok(false);
         }
         for (key, guc) in [
-            ("feature.rules_engine", "app.skip_rules"),
             ("feature.dlp", "app.skip_dlp"),
             ("feature.journaling", "app.skip_journaling"),
             ("feature.retention", "app.skip_retention"),
@@ -982,22 +993,9 @@ impl Submission {
                     .await;
             }
         }
-        let fts = if self.feature("feature.full_text_search") {
-            "false"
-        } else {
-            "true"
-        };
         let _ = conn
-            .query(
-                "SELECT set_config('app.skip_fts',$1,true)",
-                &[(&fts, Type::TEXT)],
-            )
+            .query("SELECT set_config('app.skip_fts','false',true)", &[])
             .await;
-        if !self.feature("feature.mailbox_audit_log") {
-            let _ = conn
-                .query("SELECT set_config('app.skip_audit','true',true)", &[])
-                .await;
-        }
         let rcpts: Vec<String> = c.to.iter().map(|r| mime::go_lossy(r)).collect();
         let envelope = Value::from(rcpts.clone()).to_string();
         let body_text = mime::go_lossy(&mime::extract_body_text(&msg));

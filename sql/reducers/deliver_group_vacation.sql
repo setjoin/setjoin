@@ -1,6 +1,7 @@
 -- deliver_group_vacation.sql: Phase 6 patches for deliver().
 -- Adds distribution group expansion and vacation auto-reply.
 
+-- audit: EXEMPT
 CREATE OR REPLACE FUNCTION deliver(
   p_raw_ref         TEXT,
   p_message_id      TEXT,
@@ -341,7 +342,7 @@ BEGIN
     END IF;
   END;
 
-  -- 8. Rules (skip if feature.rules_engine disabled)
+  -- 8. Rules (test-isolation GUC only; feature.rules_engine retired in V311)
   IF current_setting('app.skip_rules', true) IS DISTINCT FROM 'true' THEN
     PERFORM apply_rules(v_message_id, now()::TIMESTAMPTZ, v_mailbox.id, 'server');
   END IF;
@@ -367,7 +368,7 @@ BEGIN
     END;
   END IF;
 
-  -- 11. Vacation auto-reply (skip if feature.vacation disabled)
+  -- 11. Vacation auto-reply (test-isolation GUC only; feature.vacation retired in V311)
   IF current_setting('app.skip_vacation', true) IS DISTINCT FROM 'true' THEN
     SELECT * INTO v_vacation FROM vacation_settings
     WHERE mailbox_id = v_mailbox.id
@@ -482,8 +483,7 @@ BEGIN
     -- — this is only the cheap in-txn enqueue. Idempotent per delivered row via
     -- UNIQUE (mailbox_id, message_id).
     IF v_folder_id IS DISTINCT FROM v_spam_tag_id
-       AND NOT v_is_muted
-       AND COALESCE((SELECT enabled FROM feature_toggles WHERE key = 'feature.mail_push'), FALSE) THEN
+       AND NOT v_is_muted THEN
       INSERT INTO push_intents (mailbox_id, message_id, received_at)
       VALUES (v_mailbox.id, v_message_id, v_received_at)
       ON CONFLICT (mailbox_id, message_id) DO NOTHING;

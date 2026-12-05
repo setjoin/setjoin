@@ -361,8 +361,16 @@ pub async fn run_with_options(
     } else {
         None
     };
-    let session_worker = if subsystems.workers {
-        workers::session_worker()?
+    let session_worker = if subsystems.workers || subsystems.http || subsystems.protocols {
+        let sw = workers::session_worker()?;
+        if let Some((ref denylist, _)) = sw {
+            if let Err(err) = denylist.refresh_once().await {
+                eprintln!(
+                    "setjoin-gateway: initial session denylist load failed (failing closed): {err}"
+                );
+            }
+        }
+        sw
     } else {
         None
     };

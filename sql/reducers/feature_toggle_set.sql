@@ -1,6 +1,5 @@
--- Registered legacy keys remain writable even when they predate the dotted
--- feature-key convention. Unknown compatibility keys must retain that strict
--- shape so observe mode cannot become an arbitrary-key store.
+-- Dotted switch key format enforced universally (`registered_legacy_key` retired in V311).
+-- audit: MUST
 CREATE OR REPLACE FUNCTION feature_toggle_set(
   p_key text, p_enabled boolean, p_actor bigint, p_ip inet, p_reason text
 ) RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER
@@ -12,8 +11,7 @@ DECLARE
   v_after jsonb;
 BEGIN
   IF p_key IS NULL OR octet_length(p_key) NOT BETWEEN 1 AND 128
-     OR (public.feature_registry_classify(p_key) = 'unknown'
-         AND p_key !~ '^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$') THEN
+     OR p_key !~ '^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$' THEN
     RAISE EXCEPTION 'invalid feature key' USING ERRCODE='BZ261',
       HINT=jsonb_build_object('type','invalid_feature_key')::text;
   END IF;

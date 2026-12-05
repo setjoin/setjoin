@@ -114,7 +114,7 @@ beforeEach(() => {
 	sinceMessages.mockReset();
 	listScheduled.mockResolvedValue([]);
 	getFederationRoomRoster.mockResolvedValue({ roomId: 'room@hub.test', hubDomain: 'hub.test', isHub: true, removedAt: null, members: [] });
-	jmapSession.set(null); // FALLBACK_CAPS — every app, incl. 'meet', enabled by default
+	jmapSession.set(null); // fail-closed until explicitly enabled in test
 });
 
 afterEach(() => {
@@ -519,7 +519,8 @@ describe('ChatApp', () => {
 	// accepts chatChannelId and MessageRow already renders the receiver-side
 	// call card, but nothing ever posted one. This is the sender.
 	describe('Start call (UX #3 — the chat→meet huddle bridge sender)', () => {
-		it('shows the Start call button in the conversation header once a channel is open (meet enabled by default)', async () => {
+		it('shows the Start call button in the conversation header once a channel is open when meet is enabled', async () => {
+			jmapSession.set({ effectiveCapabilities: { apps: { chat: true, meet: true }, features: {} } } as never);
 			listConversations.mockResolvedValue({ conversations: [conv({ channelId: 1, name: 'eng' })], attachmentsEnabled: true });
 			render(ChatApp);
 			await waitFor(() => expect(screen.getByText('eng')).toBeTruthy());
@@ -541,6 +542,7 @@ describe('ChatApp', () => {
 		});
 
 		it('clicking Start call creates a meeting bound to the open channel and navigates into it', async () => {
+			jmapSession.set({ effectiveCapabilities: { apps: { chat: true, meet: true }, features: {} } } as never);
 			listConversations.mockResolvedValue({ conversations: [conv({ channelId: 1, name: 'eng' })], attachmentsEnabled: true });
 			createMeeting.mockResolvedValue({ meetingId: 5, slug: 'huddle-abc', roomName: 'room-5', chatChannelId: 1 });
 			render(ChatApp);

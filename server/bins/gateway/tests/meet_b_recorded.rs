@@ -1017,6 +1017,7 @@ async fn run(route: &str, case: &str, mutant: Mutant) -> Result<(), BoxError> {
     let b = fixture::account(&c, "meet3-foreign").await?;
     let toggles = [
         "feature.meet",
+        "meet.guest_access",
         "feature.drive",
         "feature.meet_recording",
         "feature.meet_captions",
@@ -1044,6 +1045,7 @@ async fn run(route: &str, case: &str, mutant: Mutant) -> Result<(), BoxError> {
         let gate_off = matches!(case, "disabled" | "flag_off");
         for (key, on) in [
             ("feature.meet", true),
+            ("meet.guest_access", true),
             ("feature.drive", case != "drive_off"),
             ("feature.meet_recording", !(gate == "feature.meet_recording" && gate_off)),
             ("feature.meet_captions", !(gate == "feature.meet_captions" && gate_off)),

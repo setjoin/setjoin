@@ -191,7 +191,6 @@ impl<K: KeySource + 'static> RuntimeAccess<K> {
 
     async fn read_flags(&self) -> Result<Vec<setjoin_pg::Row>, setjoin_pg::StatementFailure> {
         let keys: Vec<String> = [
-            "feature.cae_runtime",
             "feature.conditional_access",
             "feature.device_trust_enforcement",
             "feature.device_lockdown",
@@ -294,9 +293,6 @@ impl<K: KeySource + 'static> RuntimeAccess<K> {
                     false,
                 ));
             }
-        }
-        if !on("feature.cae_runtime") {
-            return None;
         }
         if self.sessions.as_ref().is_none_or(|s| !s.loaded()) {
             return Some(deny(

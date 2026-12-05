@@ -1,3 +1,4 @@
+-- audit: MUST
 CREATE OR REPLACE FUNCTION upgrade_intent_claim(
     p_intent_id BIGINT,
     p_expected_generation BIGINT,
@@ -37,10 +38,6 @@ BEGIN
        OR v_intent.state NOT IN ('approved','scheduled')
        OR (v_intent.schedule_at IS NOT NULL AND v_intent.schedule_at>statement_timestamp())
        OR v_intent.expires_at<=statement_timestamp()
-       OR NOT COALESCE((
-            SELECT enabled FROM feature_toggles
-             WHERE key='feature.transactional_upgrades_execution'
-       ),false)
        OR NOT EXISTS (
             SELECT 1
               FROM upgrade_readiness r

@@ -54,20 +54,10 @@ export function explicitlyEnabledApps(payload: EffectiveCapabilitiesPayload): Ap
 export interface EffectiveCapabilitiesPayload {
   apps: Partial<Record<AppId, boolean>>;
   features: {
-    assist: boolean;
-    bundles: boolean;
     device_lockdown?: boolean;
     external_labels?: boolean;
     guest_accounts?: boolean;
     guest_invite?: boolean;
-    mail_search_builder?: boolean;
-    sender_control_center?: boolean;
-    shared_mail_work?: boolean;
-    shared_mail_comments?: boolean;
-    shared_mail_drafts?: boolean;
-    shared_mail_notifications?: boolean;
-    shared_mail_analytics?: boolean;
-    shared_mail_integrations?: boolean;
     agent_access?: boolean;
   };
   /** Optional guest-only runtime policy. Absence is deliberately deny-by-default. */
@@ -81,20 +71,10 @@ export interface EffectiveCapabilitiesPayload {
 // Derived view the M2 shell consumes (array + flat flags).
 export interface EffectiveCapabilities {
   enabledApps: AppId[]; // ordered; first = post-login landing
-  assist: boolean; // features.assist effective value
-  bundling: boolean; // features.bundles effective value
   deviceLockdown: boolean; // features.device_lockdown — show report-only banner
   externalLabels: boolean; // features.external_labels — sender/recipient External labels
   guestAccounts: boolean;
   guestInvite: boolean;
-  mailSearchBuilder: boolean;
-  senderControlCenter: boolean;
-  sharedMailWork: boolean;
-  sharedMailComments: boolean;
-  sharedMailDrafts: boolean;
-  sharedMailNotifications: boolean;
-  sharedMailAnalytics: boolean;
-  sharedMailIntegrations: boolean;
   agentAccess: boolean;
   allowMeetCreate: boolean;
   allowMeetHost: boolean;

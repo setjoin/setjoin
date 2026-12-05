@@ -1,5 +1,5 @@
 use super::{
-    account, batch, family, gates,
+    account, family,
     http::{envelope, problem},
     reply,
     token::KeySource,
@@ -304,10 +304,7 @@ impl<K: KeySource> JmapCommands<K> {
         operation: [u8; 16],
         digest: [u8; 32],
     ) -> (String, String) {
-        // Check toggle + signer/boot readiness BEFORE decoding args (recovery_receipt.go:97).
-        let Some(enabled) = gates::toggle_state(&self.exec, batch::RECEIPTS_FLAG).await else {
-            return ("error".into(), ws_request::server_fail());
-        };
+        // Check signer/boot readiness BEFORE decoding args (recovery_receipt.go:97).
         let Some((services, signer, boot)) = self.services.as_ref().and_then(|s| {
             Some((
                 s,
@@ -320,12 +317,6 @@ impl<K: KeySource> JmapCommands<K> {
                 reply::jmap_error_json("forbidden", 500, "client recovery receipts are disabled"),
             );
         };
-        if !enabled {
-            return (
-                "error".into(),
-                reply::jmap_error_json("forbidden", 500, "client recovery receipts are disabled"),
-            );
-        }
 
         let args = match decode_recovery_receipt_args(raw_args) {
             Ok(a) if !a.ids.is_empty() && a.ids.len() <= MAX_RECOVERY_RECEIPT_IDS => a,
@@ -561,17 +552,6 @@ impl<K: KeySource> JmapCommands<K> {
                 id,
             );
         };
-        if super::gates::toggle_state(&self.exec, "feature.client_recovery_receipts").await
-            != Some(true)
-        {
-            return problem(
-                404,
-                "notFound",
-                "recovery raw endpoint is disabled",
-                ctx,
-                id,
-            );
-        }
         let denied = || problem(403, "forbidden", "recovery account access denied", ctx, id);
         let Some(rest) = req.uri().path().get(19..) else {
             return denied();

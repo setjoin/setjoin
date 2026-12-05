@@ -1,6 +1,7 @@
 -- Internal authoritative offline-policy projection shared by the JMAP session,
 -- user preference response, and authorized admin preview. Callers must not
 -- reproduce precedence or enum-intersection logic in Go/TypeScript.
+-- audit: READ_ONLY
 CREATE OR REPLACE FUNCTION offline_effective_policy_snapshot(
     p_mailbox_id BIGINT,
     p_device_id BIGINT
@@ -54,11 +55,8 @@ BEGIN
                 'sources', jsonb_build_object()));
     END IF;
 
-    SELECT COALESCE((SELECT enabled FROM feature_toggles
-                      WHERE key='feature.offline_mail'), false),
-           COALESCE((SELECT enabled FROM feature_toggles
-                      WHERE key='feature.connectivity_aware_sync'), false)
-      INTO v_master, v_connectivity;
+    v_master := TRUE;
+    v_connectivity := TRUE;
 
     -- Total order: user > group > global, priority DESC, stable id ASC.
     -- The ugm_self RLS policy admits only v_user_id's memberships when this

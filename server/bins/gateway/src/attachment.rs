@@ -111,20 +111,17 @@ impl AttachmentCommands {
         }
         let platform = device["platform"].as_str().unwrap_or("");
         let family = a.claims["fam"].as_str().unwrap_or("");
-        let Ok(rows)=self.worker_exec.read("SELECT COALESCE((SELECT enabled FROM feature_toggles WHERE key='feature.offline_mail'),false) AND COALESCE((SELECT enabled FROM feature_toggles WHERE key='feature.connectivity_aware_sync'),false), EXISTS(SELECT 1 FROM session_revocations WHERE user_id=$1 AND expires_at>now() AND ((scope='all' AND not_before>=to_timestamp($2::float8)) OR (scope='jti' AND jti=$3) OR (scope='family' AND family_id=$4 AND $4<>''))), (SELECT id FROM user_devices WHERE user_id=$1 AND fingerprint_hash=sha256($5::bytea) AND platform=$6 AND NOT wipe_requested ORDER BY id LIMIT 1)",&[(&user,Type::INT8),(&(origin_iat as f64),Type::FLOAT8),(&origin,Type::TEXT),(&family,Type::TEXT),(&fingerprint_bytes,Type::BYTEA),(&platform,Type::TEXT)]).await else {
+        let Ok(rows)=self.worker_exec.read("SELECT EXISTS(SELECT 1 FROM session_revocations WHERE user_id=$1 AND expires_at>now() AND ((scope='all' AND not_before>=to_timestamp($2::float8)) OR (scope='jti' AND jti=$3) OR (scope='family' AND family_id=$4 AND $4<>''))), (SELECT id FROM user_devices WHERE user_id=$1 AND fingerprint_hash=sha256($5::bytea) AND platform=$6 AND NOT wipe_requested ORDER BY id LIMIT 1)",&[(&user,Type::INT8),(&(origin_iat as f64),Type::FLOAT8),(&origin,Type::TEXT),(&family,Type::TEXT),(&fingerprint_bytes,Type::BYTEA),(&platform,Type::TEXT)]).await else {
             return problem(503, "service unavailable");
         };
         let Some(row) = rows.first() else {
             return problem(503, "service unavailable");
         };
-        if !row.get::<_, bool>(0) {
-            return problem(404, "Not Found");
-        }
-        if row.get::<_, bool>(1) {
+        if row.get::<_, bool>(0) {
             return problem(401, "Unauthorized");
         }
         if !matches!(platform, "desktop" | "ios" | "android")
-            || row.get::<_, Option<i64>>(2) != Some(device_id)
+            || row.get::<_, Option<i64>>(1) != Some(device_id)
         {
             return problem(403, "Forbidden");
         }

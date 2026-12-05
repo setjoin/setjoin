@@ -137,7 +137,7 @@ pub async fn serve(
     c: &RequestContext,
     id: String,
 ) -> Response<Body> {
-    if crate::assist::feature_on(exec, "device_telemetry").await != Some(true) {
+    if crate::assist::feature_on(exec, "feature.device_telemetry").await != Some(true) {
         return reply(204, None, c, id);
     }
     let Some(bytes) = body(&mut r).await else {

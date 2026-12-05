@@ -359,7 +359,7 @@ const VAPID: &str = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE";
 const TOTP_SQL: &str = "UPDATE users SET totp_enabled=true,totp_secret_enc=pgp_sym_encrypt($2,$3),totp_enabled_at=now(),totp_backup_codes_enc=$4,factor_generation=2 WHERE id=$1";
 const BACKUP: &str = "backup353";
 const ROUTES: [&str; 6] = ["login", "verify", "confirm", "backup", "push", "webauthn"];
-const FLAGS: &str = "('feature.rate_limit','feature.conditional_access','feature.device_trust_enforcement','feature.token_binding','feature.user_risk')";
+const FLAGS: &str = "('feature.rate_limit','feature.conditional_access','feature.device_trust_enforcement','feature.token_binding','feature.user_risk','feature.require_mfa')";
 
 struct Mat {
     method: &'static str,
@@ -689,7 +689,7 @@ async fn restore_flags(c: &tokio_postgres::Client, saved: &str) -> Result<(), Er
     Ok(())
 }
 async fn set_flags(c: &tokio_postgres::Client, ca: bool, dt: bool) -> Result<(), Err> {
-    c.execute("INSERT INTO feature_toggles(key,enabled) VALUES('feature.rate_limit',false),('feature.token_binding',false),('feature.conditional_access',$1),('feature.device_trust_enforcement',$2) ON CONFLICT(key) DO UPDATE SET enabled=EXCLUDED.enabled", &[&ca, &dt]).await?;
+    c.execute("INSERT INTO feature_toggles(key,enabled) VALUES('feature.rate_limit',false),('feature.token_binding',false),('feature.require_mfa',true),('feature.conditional_access',$1),('feature.device_trust_enforcement',$2) ON CONFLICT(key) DO UPDATE SET enabled=EXCLUDED.enabled", &[&ca, &dt]).await?;
     Ok(())
 }
 

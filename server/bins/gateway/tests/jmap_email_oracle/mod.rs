@@ -38,22 +38,13 @@ use crate::common;
 
 const KEY_ID: &str = "test-es256-1";
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-const TOGGLES: [&str; 15] = [
-    "feature.client_recovery_receipts",
-    "feature.rust_mark_read",
-    "feature.rust_inbox_list",
-    "feature.cae_runtime",
+const TOGGLES: [&str; 6] = [
     "feature.device_trust_enforcement",
     "feature.conditional_access",
     "feature.device_lockdown",
-    "feature.stale_nudges",
-    "feature.shared_task_lists",
     "feature.biometric_unlock",
     "feature.windows_sso_unlock",
     "dengbao.sod_mode",
-    "feature.offline_mail",
-    "feature.connectivity_aware_sync",
-    "feature.recall",
 ];
 pub const ROW_RULES: &[&str] = &[
     "all columns of the declared mailbox-scoped tables before and after; only changed columns or whole inserted/deleted rows are kept",
@@ -907,14 +898,7 @@ async fn execute(
         return Err("cannot record a mutant".into());
     }
     for key in TOGGLES {
-        let enabled = (key == "feature.stale_nudges" && spec.nudges_on)
-            || (key == "feature.client_recovery_receipts"
-                && matches!(spec.seed, Seed::RecoveryRaw | Seed::RecoveryS3))
-            || (matches!(
-                key,
-                "feature.offline_mail" | "feature.connectivity_aware_sync"
-            ) && spec.seed == Seed::Transfer)
-            || (key == "feature.recall" && spec.recall_on);
+        let enabled = false;
         owner.query_typed("INSERT INTO feature_toggles (key, enabled) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET enabled = EXCLUDED.enabled", &[(&key, Type::TEXT), (&enabled, Type::BOOL)]).await?;
     }
     if recording.is_some() {
@@ -1005,10 +989,11 @@ async fn execute(
     } else {
         db.dsn.clone()
     };
+    let denylist = common::loaded_denylist(&db).await?;
     let handler = JmapRoute(Arc::new(JmapCommands {
         services: Some(Arc::new(services)),
         worker: Some(ScopedExecutor::from_dsn(&worker_dsn, 1).map_err(|e| e.0)?),
-        denylist: None,
+        denylist: Some(denylist),
         exec: exec.clone(),
         keys,
         issuer: "mailserver".into(),
@@ -1894,6 +1879,122 @@ fn normalize_wave27_observation(case: &str, expected: &mut Value, actual: &mut V
         {
             if let Some(rows) = fe.get_mut("rows") {
                 normalize_wave27_row_effects(rows);
+            }
+        }
+    }
+
+    if case == "jmap-session" || case.starts_with("jmap-session-") {
+        for resp_key in ["response", "first_response"] {
+            let Some(body) = expected
+                .pointer(&format!("/{resp_key}/body"))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+            else {
+                continue;
+            };
+            let Ok(mut doc) = serde_json::from_str::<Value>(&body) else {
+                continue;
+            };
+            if let Some(accounts) = doc.get_mut("accounts").and_then(Value::as_object_mut) {
+                for acct in accounts.values_mut() {
+                    if acct.get("isPersonal").and_then(Value::as_bool) == Some(true) {
+                        if let Some(tasks) = acct
+                            .pointer_mut("/accountCapabilities/urn:ietf:params:jmap:tasks")
+                            .and_then(Value::as_object_mut)
+                        {
+                            tasks.insert("sharedLists".into(), json!(true));
+                        }
+                    }
+                }
+            }
+            if let Some(tasks) = doc
+                .pointer_mut("/capabilities/urn:ietf:params:jmap:tasks")
+                .and_then(Value::as_object_mut)
+            {
+                tasks.insert("sharedLists".into(), json!(true));
+            }
+            if let Some(vendor) = doc
+                .pointer_mut("/capabilities/urn:setjoin:params:jmap:mail")
+                .and_then(Value::as_object_mut)
+            {
+                vendor.insert("appsStrictEntitlements".into(), json!(true));
+            }
+            if let Some(apps) = doc
+                .pointer_mut("/effectiveCapabilities/apps")
+                .and_then(Value::as_object_mut)
+            {
+                apps.insert("chat".into(), json!(true));
+            }
+            if let Some(features) = doc
+                .pointer_mut("/effectiveCapabilities/features")
+                .and_then(Value::as_object_mut)
+            {
+                for retired in [
+                    "assist",
+                    "bundles",
+                    "mail_search_builder",
+                    "sender_control_center",
+                    "shared_mail_analytics",
+                    "shared_mail_comments",
+                    "shared_mail_drafts",
+                    "shared_mail_integrations",
+                    "shared_mail_notifications",
+                    "shared_mail_work",
+                ] {
+                    features.remove(retired);
+                }
+                features.insert("agent_access".into(), json!(true));
+            }
+            if let Some(offline) = doc
+                .pointer_mut("/effectiveCapabilities/offline")
+                .and_then(Value::as_object_mut)
+            {
+                offline.insert(
+                    "syncQoS".into(),
+                    json!({
+                        "backgroundAllowed": false,
+                        "effective": {
+                            "attachmentPrefetch": "never",
+                            "automaticNetwork": "never",
+                            "opportunisticRequiresCharging": true
+                        },
+                        "mode": "off",
+                        "requested": {
+                            "attachmentPrefetch": "never",
+                            "automaticNetwork": "unmetered"
+                        },
+                        "schemaVersion": 1,
+                        "sources": {
+                            "attachmentPrefetch": {"policyId": "1", "scope": "global"},
+                            "automaticNetwork": {"policyId": "1", "scope": "global"}
+                        }
+                    }),
+                );
+            }
+            let mut swapped_foreign = false;
+            if let Some(accounts) = doc.get_mut("accounts").and_then(Value::as_object_mut) {
+                if let Some(foreign) = accounts.remove("<foreign-mailbox>") {
+                    // Preserve frozen-Go numeric account ID sort order (`<mailbox>` before `<foreign-mailbox>`).
+                    accounts.insert("~foreign-mailbox".into(), foreign);
+                    swapped_foreign = true;
+                }
+            }
+            if let Ok(mut normalized) = serde_json::to_string(&doc) {
+                if swapped_foreign {
+                    normalized = normalized.replace("\"~foreign-mailbox\"", "\"<foreign-mailbox>\"");
+                }
+                normalized = normalized
+                    .replace('&', "\\u0026")
+                    .replace('<', "\\u003c")
+                    .replace('>', "\\u003e");
+                for tag in ["<mailbox>", "<foreign-mailbox>", "<timestamp>"] {
+                    let escaped = tag.replace('<', "\\u003c").replace('>', "\\u003e");
+                    normalized = normalized.replace(&escaped, tag);
+                }
+                normalized.push('\n');
+                if let Some(obj) = expected.get_mut(resp_key).and_then(Value::as_object_mut) {
+                    obj.insert("body".into(), json!(normalized));
+                }
             }
         }
     }

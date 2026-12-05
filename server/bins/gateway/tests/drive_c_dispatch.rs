@@ -62,9 +62,9 @@ async fn run(kill: bool, rollback: bool, future: bool) -> Result<(), BoxError> {
     };
     let c = db.connect().await?;
     let a = fixture::account(&c, "drive4-exec").await?;
-    let toggles=c.query("SELECT key,enabled FROM feature_toggles WHERE key IN('feature.drive','feature.drive_history','feature.office_editing','feature.office_local_open')",&[]).await?;
+    let toggles=c.query("SELECT key,enabled FROM feature_toggles WHERE key IN('feature.drive','feature.office_editing','feature.office_local_open')",&[]).await?;
     let result=std::panic::AssertUnwindSafe(async{
-  c.batch_execute("UPDATE feature_toggles SET enabled=true WHERE key IN('feature.drive','feature.drive_history','feature.office_editing','feature.office_local_open')").await?;
+  c.batch_execute("UPDATE feature_toggles SET enabled=true WHERE key IN('feature.drive','feature.office_editing','feature.office_local_open')").await?;
   let hits=Arc::new(AtomicUsize::new(0));let observed=hits.clone();let go=common::fake_upstream(move|mut request|{let observed=observed.clone();async move{observed.fetch_add(1,Ordering::SeqCst);let bytes=request.body_mut().collect().await.unwrap().to_bytes();Response::builder().status(218).body(common::full(json!({"method":request.method().as_str(),"uri":request.uri().to_string(),"body":String::from_utf8_lossy(&bytes),"probe":request.headers()["x-drive-probe"].to_str().unwrap()}).to_string())).unwrap()}}).await;
   let jwks=common::fake_upstream(|_|async{Response::builder().header("content-type","application/json").body(common::full(include_bytes!("../../../tests/conformance/jmap/test-jwks.json").as_slice())).unwrap()}).await;
   let socket = setjoin_conformance::ports::listener().await;let address=socket.local_addr()?;drop(socket);

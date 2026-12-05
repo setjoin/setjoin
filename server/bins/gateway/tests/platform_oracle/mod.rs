@@ -228,7 +228,7 @@ async fn snapshot(c: &tokio_postgres::Client) -> Result<Value, BoxError> {
     Ok(json!(rows(c, "SELECT jsonb_build_object('id',CASE WHEN id>=9000 AND id<9100 THEN id::text ELSE '<run>' END,'status',status,'blob_count',blob_count,'created',CASE WHEN created_at<'2026-10-02' THEN to_char(created_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') ELSE '<now>' END)::text FROM backup_runs ORDER BY created_at, id").await?))
 }
 
-const WRITABLE: [&str; 18] = [
+const WRITABLE: [&str; 17] = [
     "identity_source",
     "deleted_items_purge_days",
     "spam_purge_days",
@@ -246,7 +246,6 @@ const WRITABLE: [&str; 18] = [
     "worm_retention_days",
     "worm_mode",
     "worm_legal_hold_enabled",
-    "apps_caps_strict",
 ];
 
 fn group(action: &str) -> &'static str {
@@ -259,7 +258,7 @@ fn group(action: &str) -> &'static str {
 
 /// The `system_config` rows this suite owns or may touch.
 async fn config_snapshot(c: &tokio_postgres::Client) -> Result<Value, BoxError> {
-    Ok(json!(rows(c, "SELECT jsonb_build_object('key',key,'value',value,'encrypted',encrypted,'description',description)::text FROM system_config WHERE key LIKE 'plat1.%' OR key = ANY(ARRAY['identity_source','deleted_items_purge_days','spam_purge_days','smtp_retry_max','greylist_duration','max_message_bytes','dkim_selector','vacation_default_subject','password_min_length','password_require_uppercase','password_require_lowercase','password_require_digit','password_require_special','mfa_enforcement_mode','worm_retention_days','worm_mode','worm_legal_hold_enabled','apps_caps_strict','assist.api_key']) ORDER BY key").await?))
+    Ok(json!(rows(c, "SELECT jsonb_build_object('key',key,'value',value,'encrypted',encrypted,'description',description)::text FROM system_config WHERE key LIKE 'plat1.%' OR key = ANY(ARRAY['identity_source','deleted_items_purge_days','spam_purge_days','smtp_retry_max','greylist_duration','max_message_bytes','dkim_selector','vacation_default_subject','password_min_length','password_require_uppercase','password_require_lowercase','password_require_digit','password_require_special','mfa_enforcement_mode','worm_retention_days','worm_mode','worm_legal_hold_enabled','assist.api_key']) ORDER BY key").await?))
 }
 
 /// `(method, inventory pattern, concrete path)` for an action.
@@ -590,7 +589,7 @@ async fn run_inner(action: &str, kind: &str, fault: Option<&str>) -> Result<(), 
             ("config-get", "missing") => "plat1.absent",
             ("config-get", _) => "plat1.string",
             ("config-set", "not-writable") => "plat1.string",
-            ("config-set", "bool-upper" | "bool-json" | "bad-bool" | "no-bool") => "apps_caps_strict",
+            ("config-set", "bool-upper" | "bool-json" | "bad-bool" | "no-bool") => "worm_legal_hold_enabled",
             ("config-set", "overwrite") => "spam_purge_days",
             ("config-set", _) => "deleted_items_purge_days",
             _ => "",

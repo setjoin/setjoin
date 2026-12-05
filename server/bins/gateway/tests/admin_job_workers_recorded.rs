@@ -174,7 +174,6 @@ fn bulk_setup(actor_domain: &str) -> Vec<String> {
 
 fn eap_setup(policy_domain: &str) -> Vec<String> {
     vec![
-        "UPDATE feature_toggles SET enabled=true WHERE key='feature.email_address_policy'".into(),
         format!("INSERT INTO email_address_policies(id,priority,name,enabled,primary_template,cond_domain_ids,created_at,updated_at) VALUES (880001,880001,'gofree-ajw-policy',true,'{{username}}.eap@{{domain}}',ARRAY[{policy_domain}]::bigint[],'2026-10-01T12:00:00Z','2026-10-01T12:00:00Z')"),
     ]
 }
@@ -307,17 +306,7 @@ fn cases() -> Vec<Case> {
         seed,
         lk: Lk::Unset,
     });
-    let mut seed = eap_setup("$DOM");
-    seed.extend([
-        "UPDATE feature_toggles SET enabled=false WHERE key='feature.email_address_policy'".into(),
-        eap_job(1, "NULL", "queued"),
-    ]);
-    all.push(Case {
-        worker: w,
-        label: "toggle-off-applies-nothing",
-        seed,
-        lk: Lk::Unset,
-    });
+    // #762 retired feature.email_address_policy (always ON); toggle-off-applies-nothing retired.
     let mut seed = eap_setup("$DOM");
     seed.extend([eap_job(1, "NULL", "running")]);
     all.push(Case {
@@ -625,13 +614,13 @@ async fn admin_job_workers_seed_plus_one_tick() -> Result<(), BoxError> {
         })
     };
     let toggles: Vec<(String, bool)> = owner
-        .query("SELECT key,enabled FROM feature_toggles WHERE key IN ('feature.email_address_policy','feature.identity_model_v2','feature.identity_transitions')", &[])
+        .query("SELECT key,enabled FROM feature_toggles WHERE key IN ('feature.identity_transitions')", &[])
         .await?
         .iter()
         .map(|r| (r.get(0), r.get(1)))
         .collect();
     let mut ids = fixture(&owner).await?;
-    owner.execute("UPDATE feature_toggles SET enabled=true WHERE key IN ('feature.identity_model_v2','feature.identity_transitions')", &[]).await?;
+    owner.execute("UPDATE feature_toggles SET enabled=true WHERE key='feature.identity_transitions'", &[]).await?;
     ids.person = person(&owner).await?;
     let mut failures = Vec::new();
     let mut ran = 0;

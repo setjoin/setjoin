@@ -16,6 +16,7 @@ SELECT is(
 );
 
 -- 2. Divergent tenant fixtures (user_id != mailbox_id)
+UPDATE public.feature_toggles SET enabled = FALSE WHERE key = 'feature.agent_access';
 CREATE TEMP TABLE _pa_fx (
   mb_a BIGINT, uid_a BIGINT, email_a TEXT,
   mb_b BIGINT, uid_b BIGINT, email_b TEXT,
