@@ -832,18 +832,16 @@ impl<K: KeySource + 'static> Intercept for UserSettingsRoute<K> {
                     let Some(request) = sync_body(&mut r).await else {
                         return bare(400, "invalid sync preferences", &c, &id);
                     };
-                    if request.window_days.is_some_and(|days| days > i64::from(i32::MAX)) {
+                    if request
+                        .window_days
+                        .is_some_and(|days| days > i64::from(i32::MAX))
+                    {
                         return bare(500, "sync preferences update failed", &c, &id);
                     }
                     match sync::put(&factory, &mutate_cap, device, &request, operation).await {
                         CommandOutcome::Committed(()) => {
-                            let refreshed = sync::capabilities(
-                                &factory,
-                                &read_cap,
-                                device,
-                                unlock,
-                            )
-                            .await;
+                            let refreshed =
+                                sync::capabilities(&factory, &read_cap, device, unlock).await;
                             let wrapped = serde_json::json!({ "effectiveCapabilities": refreshed });
                             json(
                                 setjoin_user_settings::done(setjoin_user_settings::go_marshal(

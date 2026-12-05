@@ -530,7 +530,9 @@ fn project_offline_preferences(label: &str, response: &mut Value) -> Result<(), 
         .as_object_mut()
         .ok_or("missing sync policy")?;
     qos.remove("mode");
-    let requested = qos.get_mut("requested").ok_or("missing requested preferences")?;
+    let requested = qos
+        .get_mut("requested")
+        .ok_or("missing requested preferences")?;
     requested["optIn"] = json!(label != "opt-out");
     requested["backgroundSyncEnabled"] = json!(matches!(label, "clamp" | "fold" | "missing"));
     qos.get_mut("effective")

@@ -920,23 +920,22 @@
 			{/if}
 		</Card>
 
-		<!-- Offline mail storage card (T19 / #2a) — visible when caps are known or test-injected -->
-		{#if offlineCaps !== undefined}
-			<!-- ponytail: aria-live polite for status-badge swap (e.g. pending→approved push) -->
+		{#if !bridgePresent}
+			<Card title={t('settings.offline.title')}>
+				<div class="sj-offline-card__branch">
+					<p class="sj-offline-card__reason">{t(offlineReasonKey)}</p>
+					<a
+						href="https://setjoin.io/download"
+						class="sj-offline-card__get-app"
+						rel="noopener noreferrer"
+						target="_blank"
+					>{t('settings.offline.get_app')}</a>
+				</div>
+			</Card>
+		{:else if offlineCaps}
 			<div role="status" aria-live="polite" aria-atomic="true" class="sj-settings-vh">{offlineLive}</div>
 			<Card title={t('settings.offline.title')}>
-				{#if !bridgePresent}
-					<!-- PLAIN BROWSER: intentional capability statement — NOT an error -->
-					<div class="sj-offline-card__branch">
-						<p class="sj-offline-card__reason">{t(offlineReasonKey)}</p>
-						<a
-							href="https://setjoin.io/download"
-							class="sj-offline-card__get-app"
-							rel="noopener noreferrer"
-							target="_blank"
-						>{t('settings.offline.get_app')}</a>
-					</div>
-				{:else if offlineCaps.allowed || (e5Active && !offlineOptedIn && (offlineCaps.approvalState === 'approved' || (!offlineCaps.requireApproval && offlineCaps.approvalState === 'pending')))}
+				{#if offlineCaps.allowed || (e5Active && !offlineOptedIn && (offlineCaps.approvalState === 'approved' || (!offlineCaps.requireApproval && offlineCaps.approvalState === 'pending')))}
 					<!-- ALLOWED: badge reflects opt-in state + window caption + opt-in switch -->
 					<div class="sj-offline-card__branch">
 						<div class="sj-offline-card__badge-row">
