@@ -678,11 +678,11 @@ See `docs/reducer-error-codes.md#BZ139` for the BZ139–BZ150 registry.
 | `mail_draft_*` | Stable shared-draft sessions, leases, immutable revision receipts and atomic replacement | Current delegate grant, lease epoch, revision, sender and message tuple all bound before mutation/submission |
 | `identity_mailbox_invariant_snapshot`, `identity_source_rebind_preview` plus transition execute/rollback | Move lifecycle authority between verified AD/LDAP/SCIM links without changing Setjoin/mailbox identity | Exact source/link generations, recovery proof, step-up/approval, session fencing, byte-identical mailbox/address invariant |
 
-## Connectivity-aware sync E1 (V209–V210; behavior defaults OFF)
+## Offline cache and sync policy
 
 | Reducer family | Purpose | Bound / authority |
 |---|---|---|
-| `offline_effective_policy_snapshot`, `offline_effective_policy` | Resolve one total-ordered offline/QoS policy and preserve the exact legacy five-key projection while either feature is OFF | User > group > global; priority DESC/id ASC; authenticated mailbox/device; requested values can only narrow policy |
+| `offline_effective_policy_snapshot`, `offline_effective_policy` | Resolve the effective cache policy and return device preferences and scheduling ceilings | User > group > global; priority DESC/id ASC; authenticated mailbox/device; requested values can only narrow policy |
 | `offline_policy_set_v2`, legacy `offline_policy_set` | Canonical admin QoS policy write plus compatibility wrapper | Closed enums, audit and capability notify in one transaction; legacy calls preserve V209 values |
 | `offline_device_set_preferences`, legacy `offline_device_opt_in` | Canonical per-device preference write plus compatibility wrapper | Account-derived owner in the same UPDATE; request bodies cannot choose another device |
 | `offline_sync_policy_preview` | Preview the live effective policy through the same resolver | Actor scope is checked before target lookup; unauthorized targets remain opaque |
