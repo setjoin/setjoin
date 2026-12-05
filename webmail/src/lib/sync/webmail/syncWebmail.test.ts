@@ -399,6 +399,30 @@ describe('Webmail SyncCoordinator integration (#555)', () => {
 		coord.dispose();
 	});
 
+	it('serializes a live reaction after the in-flight coordinator page even at the same seq', async () => {
+		const store = new ChatStore();
+		const coord = new SyncCoordinator();
+		const first = Promise.withResolvers<ChatReplay>();
+		const live = vi.spyOn(await import('$lib/chat/api'), 'sinceMessages').mockResolvedValue({
+			cursor: 3, messages: [makeChatMsg(1, 3, 'live reaction projection')],
+		});
+		try {
+			const since = vi.fn(() => first.promise);
+			coord.register(createChatChannelSyncAdapter({ store, channelId: 50, sinceMessages: since, refreshConversations: false }));
+			coord.handleReconnect();
+			await vi.waitFor(() => expect(since).toHaveBeenCalledOnce());
+			const reaction = store.applyEvent({ event: 'reaction_added', channelId: 50, messageId: 1, seq: 3 });
+			expect(live).not.toHaveBeenCalled();
+			first.resolve({ cursor: 3, messages: [makeChatMsg(1, 3, 'before reaction')] });
+			await Promise.all([coord.flush(), reaction]);
+			expect(live).toHaveBeenCalledOnce();
+			expect(store.messagesByChannel[50].map(row => row.body)).toEqual(['live reaction projection']);
+		} finally {
+			coord.dispose();
+			live.mockRestore();
+		}
+	});
+
 	it('cancels an outstanding Chat page at five seconds and fences its late result', async () => {
 		vi.useFakeTimers();
 		const store = new ChatStore();
