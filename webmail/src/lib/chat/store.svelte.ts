@@ -1067,15 +1067,20 @@ export class ChatStore {
 			}
 			this.#applyReplay(channelId, replay);
 		};
+		return this.queueReplay(channelId, execute);
+	}
+
+	/** Serialize fetching and applying a channel snapshot with its live event reconciles. */
+	queueReplay<T>(channelId: number, execute: () => Promise<T>): Promise<T> {
 		const previous = this.#replayQueueByChannel.get(channelId);
-		const run = previous ? previous.catch(() => undefined).then(execute) : execute();
-		this.#replayQueueByChannel.set(channelId, run);
-		const clear = () => {
-			if (this.#replayQueueByChannel.get(channelId) === run) {
+		const run = previous ? previous.then(execute) : execute();
+		const release = () => {
+			if (this.#replayQueueByChannel.get(channelId) === tail) {
 				this.#replayQueueByChannel.delete(channelId);
 			}
 		};
-		void run.then(clear, clear);
+		const tail = run.then(release, release);
+		this.#replayQueueByChannel.set(channelId, tail);
 		return run;
 	}
 
