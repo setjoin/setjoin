@@ -189,6 +189,37 @@ test.describe('Shared-mailbox use surface @user', () => {
     await expect(page).toHaveURL(/\/inbox$/);
   });
 
+  test('manual refresh reports access removed after a missed revocation push', async ({ page, request }) => {
+    const aliceToken = await apiToken(request, TEST_USERS.alice.email, TEST_USERS.alice.password);
+    const delegateId = await grantDelegate(request, aliceToken, TEST_USERS.admin.email, 'read');
+    leakedDelegateId = delegateId;
+
+    // Leave push unavailable for this session. The grant, reads and revoke
+    // still go through the live gateway.
+    await page.routeWebSocket('**/jmap/ws', () => {});
+    await loginAs(page, TEST_USERS.admin.email, TEST_USERS.admin.password);
+    await page.goto('/inbox');
+    await page.locator('.sj-mail-sidebar').getByRole('button', { name: TEST_USERS.alice.email }).click();
+    await expect(page).toHaveURL(/mbx=/);
+    const message = page.getByRole('button', { name: /E2E seeded message 1/ });
+    await expect(message).toBeVisible();
+
+    await revokeDelegate(request, aliceToken, delegateId);
+    leakedDelegateId = 0;
+    const refresh = page.locator('.sj-inbox__shared-strip').getByRole('button', { name: 'Refresh' });
+    const read = page.waitForResponse((response) =>
+      new URL(response.url()).pathname === '/jmap' &&
+      (response.request().postData() ?? '').includes('"Email/query"'));
+    await refresh.click();
+    const response = await read;
+    expect(response.ok()).toBe(true);
+    expect((await response.json()).methodResponses).toContainEqual([
+      'error', expect.objectContaining({ type: 'accountNotFound' }), expect.any(String),
+    ]);
+    await expect(page.getByText('You no longer have access to this mailbox')).toBeVisible();
+    await expect(message).toHaveCount(0);
+  });
+
   test('read-only grant: compose/reply/forward render disabled with a tooltip', async ({ page, request }) => {
     const subject = `E2E shared-mailbox read-only ${ts}`;
 
