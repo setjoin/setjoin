@@ -67,7 +67,8 @@ export function createOfflineMailSyncAdapter(options: OfflineMailSyncAdapterOpti
 			const stepOptions = { store: page.store, signal: ctx.signal, budget: ctx.budget, accountId: mailboxScopeId };
 			let scan: WindowScan | null = null;
 			if (!store.listExpiredMessageIds) throw new Error('mail retention query unavailable');
-			const expired = await store.listExpiredMessageIds(cutoff(), ctx.budget.maxRecords);
+			const expireBefore = cutoff();
+			const expired = await store.listExpiredMessageIds(expireBefore, ctx.budget.maxRecords);
 			ctx.fence.assertCommitAllowed();
 			if (expired.length) {
 				let count = 0;
@@ -75,7 +76,7 @@ export function createOfflineMailSyncAdapter(options: OfflineMailSyncAdapterOpti
 				for (const id of expired) {
 					const cost = new TextEncoder().encode(id).length;
 					if (cost + bytes > ctx.budget.maxBytes) break;
-					try { await page.store.deleteMessage(id); } catch (error) {
+					try { await page.store.deleteMessage(id, expireBefore); } catch (error) {
 						if (error instanceof MailPageCapacityError && error.canYield) break;
 						throw error;
 					}

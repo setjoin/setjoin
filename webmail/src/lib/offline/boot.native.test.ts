@@ -82,5 +82,26 @@ it('registers the native primary account, applies only admitted work, and releas
 		expect(await refreshOfflineMail()).toBe(false);
 		await coordinator.flush();
 		expect(changes).toHaveBeenCalledTimes(1);
+
+		// A device-bound settings acknowledgement re-registers the same mailbox
+		// with automatic metadata and attachment discovery independently enabled.
+		const updated = { ...session, effectiveCapabilities: { ...session.effectiveCapabilities, offline: {
+			allowed: true, approvalState: 'approved', maxOfflineDays: 30, syncQoS: {
+				schemaVersion: 1, backgroundAllowed: true,
+				requested: {backgroundSyncEnabled: true, automaticNetwork: 'any', attachmentPrefetch: 'always'},
+				effective: {automaticNetwork: 'any', attachmentPrefetch: 'always'},
+			},
+		} } } as JmapSession;
+		jmapSession.set(updated);
+		changes.mockRejectedValueOnce(new jmap.JmapMethodError('cannotCalculateChanges'));
+		const unregister = registerOfflineMail(coordinator, updated);
+		try {
+			await coordinator.flush();
+			expect(query).toHaveBeenCalledTimes(2);
+			expect(get).toHaveBeenCalledWith(['e1'], ['id', 'attachments'], expect.any(AbortSignal), {accountId: '42', errorPolicy: 'throw'});
+			changes.mockRejectedValueOnce(new Error('temporarily unavailable'));
+			expect(await refreshOfflineMail()).toBe(false);
+			expect(offline.syncError).toBe('temporarily unavailable');
+		} finally { unregister?.(); }
 	} finally { coordinator.dispose(); sqlite.close(); }
 });
