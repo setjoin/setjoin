@@ -92,6 +92,13 @@ browser evidence is intentionally separated from lower-layer coverage:
   `booking_create`, then exercises the real confirm/cancel HTTP and persisted
   state without reading retained email artifacts.
 
+## Offline policy and device settings
+
+`admin-offline-policy.spec.ts` edits the seeded global policy through the admin form,
+checks the persisted network limit and sibling fields, reopens the form, and restores
+the policy through the admin API. Its user case verifies the signed-in browser sees
+the native-app requirement without device cache controls.
+
 ## Honest non-browser gate
 
 `offline-mail.spec.ts` runs browser-negative checks for absence of native controls.
