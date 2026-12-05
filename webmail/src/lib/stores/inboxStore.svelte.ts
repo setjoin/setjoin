@@ -3,10 +3,10 @@
 // Promotes the former `inboxModel.ts` page-local let-declarations into a single
 // reactive seam: the ~23 inbox state vars + the $derived projections (counts,
 // selectedRole, flatForView, effectiveViewMode, threadList) + the Email/query
-// data flow + the Email/Mailbox WebSocket push subscription (with its 300ms
-// debounce). `routes/inbox/+page.svelte` instantiates this once and binds the
-// template to its fields; the page keeps the JMAP *mutations* (archive/trash/
-// snooze/tag/reply, undo toasts) and the DOM glue.
+// data flow. The inbox page binds the template to this store and registers
+// its sync adapter with SyncCoordinator for debounced wakeups, reconnect
+// catch-up and shared-mailbox revocation. The page keeps the JMAP mutations
+// (archive/trash/snooze/tag/reply, undo toasts) and DOM glue.
 //
 // Pure helpers stay in `inboxModel.ts` (computeCounts, computeListFilter,
 // resolveViewMailbox, selectionFromUrl, replyAllRecipients, isMonoBody) — they

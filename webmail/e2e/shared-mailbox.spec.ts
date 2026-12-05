@@ -179,14 +179,12 @@ test.describe('Shared-mailbox use surface @user', () => {
     await sidebar.getByRole('button', { name: 'Sent', exact: true }).click();
     await expect(page.getByText(sendAsSubject)).toBeVisible({ timeout: 15000 });
 
-    // ── Revoke via API — the NEXT action (manual refresh; no push in shared
-    // context) must show the full-pane "access removed" danger state, never a
-    // toast loop. ──
+    // A live ScopeRevoked frame must evict the open shared mailbox without
+    // requiring another click or a denied JMAP read.
     await revokeDelegate(request, aliceToken, delegateId);
-    leakedDelegateId = 0; // revoked in-test; afterEach has nothing to do
-
-    await infoStrip.getByRole('button', { name: 'Refresh' }).click();
+    leakedDelegateId = 0;
     await expect(page.getByText('You no longer have access to this mailbox')).toBeVisible({ timeout: 10000 });
+    await expect(page.getByText(sendAsSubject)).toHaveCount(0);
     await page.getByRole('button', { name: 'Back to my mail' }).click();
     await expect(page).toHaveURL(/\/inbox$/);
   });
