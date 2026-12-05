@@ -3576,6 +3576,20 @@ paths:
             type: integer
             format: int64
           explode: false
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            format: int32
+          explode: false
+        - name: maxBytes
+          in: query
+          required: false
+          schema:
+            type: integer
+            format: int32
+          explode: false
       responses:
         '200':
           description: The request has succeeded.
@@ -6446,15 +6460,38 @@ paths:
           schema:
             type: string
           explode: false
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            format: int32
+          explode: false
+        - name: maxBytes
+          in: query
+          required: false
+          schema:
+            type: integer
+            format: int32
+          explode: false
+        - name: offset
+          in: query
+          required: false
+          schema:
+            type: integer
+            format: int64
+          explode: false
       responses:
         '200':
           description: The request has succeeded.
           content:
             application/json:
               schema:
-                type: array
-                items:
-                  $ref: '#/components/schemas/Drive.DriveNode'
+                anyOf:
+                  - $ref: '#/components/schemas/Drive.DriveTreePage'
+                  - type: array
+                    items:
+                      $ref: '#/components/schemas/Drive.DriveNode'
         '400':
           description: The server could not understand the request due to invalid syntax.
           content:
@@ -16811,6 +16848,22 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/Drive.DriveTrashItem'
+    Drive.DriveTreePage:
+      type: object
+      required:
+        - nodes
+        - head
+        - hasMore
+      properties:
+        nodes:
+          type: array
+          items:
+            $ref: '#/components/schemas/Drive.DriveNode'
+        head:
+          type: string
+        hasMore:
+          type: boolean
+      description: One bounded, ACL-filtered folder listing at the space journal head.
     Drive.DriveVersion:
       type: object
       required:

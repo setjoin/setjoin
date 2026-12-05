@@ -248,6 +248,13 @@ model DriveChange {
   seq: int64 | string;
 }
 
+@doc("One bounded, ACL-filtered folder listing at the space journal head.")
+model DriveTreePage {
+  nodes: DriveNode[];
+  head: string;
+  hasMore: boolean;
+}
+
 model DriveChangesResult {
   cannotCalculateChanges?: boolean;
   newState?: int64 | string;
@@ -952,7 +959,11 @@ interface DriveApi {
     @path id: int64,
     @query parent?: int64,
     @query deleted?: string,
+    @query limit?: int32,
+    @query maxBytes?: int32,
+    @query offset?: int64,
   ):
+    | DriveTreePage
     | DriveNode[]
     | BadRequestProblem
     | UnauthorizedProblem
@@ -966,6 +977,8 @@ interface DriveApi {
   getChanges(
     @query space: int64,
     @query since: int64,
+    @query limit?: int32,
+    @query maxBytes?: int32,
   ):
     | DriveChangesResult
     | BadRequestProblem

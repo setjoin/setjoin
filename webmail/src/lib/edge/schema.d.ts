@@ -4938,6 +4938,12 @@ export interface components {
         "Drive.DriveTrashListResponse": {
             items: components["schemas"]["Drive.DriveTrashItem"][];
         };
+        /** @description One bounded, ACL-filtered folder listing at the space journal head. */
+        "Drive.DriveTreePage": {
+            nodes: components["schemas"]["Drive.DriveNode"][];
+            head: string;
+            hasMore: boolean;
+        };
         "Drive.DriveVersion": {
             /** Format: int64 */
             id: number;
@@ -9665,6 +9671,8 @@ export interface operations {
             query: {
                 space: number;
                 since: number;
+                limit?: number;
+                maxBytes?: number;
             };
             header?: never;
             path?: never;
@@ -13380,6 +13388,9 @@ export interface operations {
             query?: {
                 parent?: number;
                 deleted?: string;
+                limit?: number;
+                maxBytes?: number;
+                offset?: number;
             };
             header?: never;
             path: {
@@ -13395,7 +13406,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["Drive.DriveNode"][];
+                    "application/json": components["schemas"]["Drive.DriveTreePage"] | components["schemas"]["Drive.DriveNode"][];
                 };
             };
             /** @description The server could not understand the request due to invalid syntax. */

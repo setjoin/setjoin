@@ -429,16 +429,20 @@ impl<K: KeySource + 'static> Intercept for CoreRoute<K> {
                 let Some(since) = query(&r, "since").and_then(|s| s.parse::<i64>().ok()) else {
                     return problem(400, "since is required", Some(&path), &c, id);
                 };
-                return match setjoin_drive::core::changes(
+                let page = match drive_page_budget(&r) {
+                    Ok(page) => page,
+                    Err(detail) => return problem(400, detail, Some(&path), &c, id),
+                };
+                return match (setjoin_drive::core::changes(
                     &factory,
                     &user_principal,
                     space,
                     since,
+                    page.map_or(500, |p| p.limit),
                     operation,
                 )
-                .await
-                {
-                    setjoin_pg::CommandOutcome::Committed(v)
+                .await, page) {
+                    (setjoin_pg::CommandOutcome::Committed(v), _)
                         if v["cannotCalculateChanges"] == true =>
                     {
                         typed_problem(
@@ -451,7 +455,10 @@ impl<K: KeySource + 'static> Intercept for CoreRoute<K> {
                             id,
                         )
                     }
-                    out => result(out, 200, true, &path, &c, id),
+                    (setjoin_pg::CommandOutcome::Committed(v), Some(page)) => {
+                        bounded_drive_reply(v, "changed", page.max_bytes, &path, &c, id)
+                    }
+                    (out, _) => result(out, 200, true, &path, &c, id),
                 };
             }
             if path == "/drive/nodes" {
@@ -533,20 +540,34 @@ impl<K: KeySource + 'static> Intercept for CoreRoute<K> {
                     None => None,
                 };
                 let deleted = query(&r, "deleted").as_deref() == Some("1");
-                return match setjoin_drive::core::tree(
+                let page = match drive_page_budget(&r) {
+                    Ok(page) => page,
+                    Err(detail) => return problem(400, detail, Some(&path), &c, id),
+                };
+                let offset = match query(&r, "offset") {
+                    Some(raw) => match raw.parse::<i64>() {
+                        Ok(value) if page.is_some() && value >= 0 => value,
+                        _ => return problem(400, "invalid folder page offset", Some(&path), &c, id),
+                    },
+                    None => 0,
+                };
+                return match (setjoin_drive::core::tree(
                     &factory,
                     &user_principal,
                     space,
                     parent,
                     deleted,
+                    page.map(|p| (p.limit, offset)),
                     operation,
                 )
-                .await
-                {
-                    setjoin_pg::CommandOutcome::Committed(v) if v.is_null() => {
+                .await, page) {
+                    (setjoin_pg::CommandOutcome::Committed(v), _) if v.is_null() => {
                         problem(404, "space not found", Some(&path), &c, id)
                     }
-                    out => result(out, 200, true, &path, &c, id),
+                    (setjoin_pg::CommandOutcome::Committed(v), Some(page)) => {
+                        bounded_drive_reply(v, "nodes", page.max_bytes, &path, &c, id)
+                    }
+                    (out, _) => result(out, 200, true, &path, &c, id),
                 };
             }
             if r.method() == hyper::Method::DELETE {
@@ -775,6 +796,68 @@ async fn raw_body(r: &mut Request<Body>) -> Result<Value, ()> {
     }
     Ok(Value::Object(out))
 }
+#[derive(Copy, Clone)]
+struct DrivePageBudget {
+    limit: i32,
+    max_bytes: usize,
+}
+
+fn drive_page_budget(req: &Request<Body>) -> Result<Option<DrivePageBudget>, &'static str> {
+    let (limit, max_bytes) = match (query(req, "limit"), query(req, "maxBytes")) {
+        (None, None) => return Ok(None),
+        (Some(limit), Some(bytes)) => (limit, bytes),
+        _ => return Err("limit and maxBytes must be supplied together"),
+    };
+    let limit = limit
+        .parse()
+        .ok()
+        .filter(|v| (1..=64).contains(v))
+        .ok_or("invalid Drive page limit")?;
+    let max_bytes = max_bytes
+        .parse()
+        .ok()
+        .filter(|v| (1..=2 * 1024 * 1024).contains(v))
+        .ok_or("invalid Drive page byte budget")?;
+    Ok(Some(DrivePageBudget { limit, max_bytes }))
+}
+
+// The database has already bounded the scanned records and authorized their visibility.
+// If the serialized prefix fills the byte allowance, continue from its last visible
+// journal row (or, for tree pages, from the emitted row count).
+fn bounded_drive_reply(
+    mut page: Value,
+    field: &str,
+    max_bytes: usize,
+    path: &str,
+    c: &RequestContext,
+    id: String,
+) -> Response<Body> {
+    loop {
+        let body = crate::recovery::go_json(&page);
+        if body.len() <= max_bytes {
+            return crate::jmap::reply::response(body, c.identity.proto, id);
+        }
+        let Some(rows) = page[field].as_array_mut() else {
+            return problem(500, "invalid Drive page", Some(path), c, id);
+        };
+        if rows.len() < 2 {
+            return problem(
+                413,
+                "next Drive row exceeds remaining page budget",
+                Some(path),
+                c,
+                id,
+            );
+        }
+        rows.pop();
+        if field == "changed" {
+            let seq = rows.last().map(|r| r["seq"].clone()).unwrap_or(Value::Null);
+            page["newState"] = seq;
+        }
+        page["hasMore"] = Value::Bool(true);
+    }
+}
+
 fn result(
     out: setjoin_pg::CommandOutcome<Value, setjoin_pg::StatementFailure>,
     status: u16,

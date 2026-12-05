@@ -1,89 +1,108 @@
-// Drive online listing SyncScopeAdapter (Wave 2.8, #555).
-//
-// Coordinates online Drive space delta wakeups, reconnect catch-up, HTTP 409 /
-// `cannotCalculateChanges` full-listing resync, and `scope_revoked` eviction
-// (clearing view state on full space revoke, or reloading server-authoritatively
-// on `subtreeAnchorId` revocation per ARCH-020).
+import type { ScopeRevokedEvent, StepOutcome, SyncBudget, SyncScopeAdapter, SyncStepContext } from '../../core/types.js';
 
-import type { ScopeRevokedEvent, StepOutcome, SyncScopeAdapter, SyncStepContext } from '../../core/types.js';
-
-export interface DriveChangesResponse {
-	cannotCalculateChanges?: boolean;
-	changed?: unknown[];
-	newState?: number | string | null;
+export interface DriveChangesPage {
+	changed: readonly unknown[];
+	newState: number;
+	hasMore: boolean;
+	bytes: number;
 }
-
-export interface DriveOnlineSyncAdapterOptions {
+export interface DriveTreePage<Node> {
+	nodes: Node[];
+	head: number;
+	hasMore: boolean;
+	bytes: number;
+}
+interface DriveOnlineSyncAdapterOptions<Node> {
 	spaceId: number;
-	consumerId?: string;
-	getSinceSeq: () => number;
-	setSinceSeq: (seq: number) => void;
-	fetchChanges: (spaceId: number, sinceSeq: number, signal: AbortSignal) => Promise<DriveChangesResponse>;
-	reloadListing: (signal?: AbortSignal, fence?: SyncStepContext['fence']) => Promise<void>;
-	clearSpaceView: () => void;
+	getSinceSeq(): number;
+	setSinceSeq(seq: number): void;
+	viewKey(): string;
+	fetchChanges(space: number, since: number, budget: SyncBudget, signal: AbortSignal): Promise<DriveChangesPage>;
+	fetchTree(offset: number, budget: SyncBudget, signal: AbortSignal): Promise<DriveTreePage<Node>>;
+	replaceListing(nodes: Node[]): void;
+	clearSpaceView(): void;
+	requestRefresh(): void;
 }
 
-export function createDriveOnlineSyncAdapter(options: DriveOnlineSyncAdapterOptions): SyncScopeAdapter {
+export function createDriveOnlineSyncAdapter<Node>(options: DriveOnlineSyncAdapterOptions<Node>): SyncScopeAdapter {
 	const { spaceId } = options;
+	let scanned: number | undefined;
+	let needsListing = false;
+	let snapshot: { view: string; head?: number; nodes: Node[] } | undefined;
+
+	async function step(ctx: SyncStepContext, full: boolean): Promise<StepOutcome> {
+		const check = ctx.fence.assertCommitAllowed;
+		check();
+		try {
+			if (!full && !snapshot) {
+				const since = scanned ?? options.getSinceSeq();
+				const page = await options.fetchChanges(spaceId, since, ctx.budget, ctx.signal);
+				check();
+				if (page.newState < since || (page.hasMore && page.newState === since)) throw new Error('Invalid Drive change cursor');
+				scanned = page.newState;
+				needsListing ||= page.changed.length > 0 || ctx.trigger === 'reconnect';
+				const recordsProcessed = page.hasMore ? ctx.budget.maxRecords : Math.min(ctx.budget.maxRecords, Math.max(page.changed.length, page.newState - since));
+				const progress = { recordsProcessed, bytesProcessed: page.bytes, cursor: 'changes:' + page.newState };
+				if (page.hasMore) return { kind: 'partial', ...progress };
+				if (!needsListing) {
+					options.setSinceSeq(page.newState);
+					scanned = undefined;
+					return { kind: 'complete', ...progress };
+				}
+				snapshot = { view: options.viewKey(), nodes: [] };
+				return { kind: 'partial', ...progress };
+			}
+
+			const view = options.viewKey();
+			if (snapshot?.view !== view) snapshot = { view, nodes: [] };
+			const batch = snapshot;
+			const page = await options.fetchTree(batch.nodes.length, ctx.budget, ctx.signal);
+			check();
+			const progress = { recordsProcessed: page.nodes.length, bytesProcessed: page.bytes };
+			if (view !== options.viewKey() || (batch.head !== undefined && batch.head !== page.head)) {
+				// Folder navigation or journal churn invalidates positional pagination.
+				snapshot = { view: options.viewKey(), nodes: [] };
+				return { kind: 'partial', ...progress, cursor: 'restart:' + page.head };
+			}
+			batch.head = page.head;
+			batch.nodes.push(...page.nodes);
+			if (page.hasMore) {
+				if (!page.nodes.length) throw new Error('Drive folder page made no progress');
+				return { kind: 'partial', ...progress, cursor: 'tree:' + batch.nodes.length };
+			}
+			options.replaceListing(batch.nodes);
+			options.setSinceSeq(page.head);
+			snapshot = undefined;
+			scanned = undefined;
+			needsListing = false;
+			return { kind: 'complete', ...progress };
+		} catch (error) {
+			check();
+			const status = (error as {status?: number} | null)?.status;
+			if (status === 403 || status === 404) return { kind: 'scopeRevoked', detail: 'drive_http_' + status };
+			if (status === 409) return { kind: 'cannotCalculateChanges' };
+			if (status === 413) {
+				return ctx.budget.maxBytes < 2 * 1024 * 1024 ? { kind: 'partial' }
+					: { kind: 'capacityExceeded', detail: 'Drive item exceeds the sync page byte limit' };
+			}
+			throw error;
+		}
+	}
 
 	return {
-		consumerId: options.consumerId ?? `drive-online:${spaceId}`,
-		scope: { kind: 'space', id: String(spaceId) },
-		lane: 'background',
-		debounceMs: 0,
-
-		async runDeltaStep(ctx: SyncStepContext): Promise<StepOutcome> {
-			ctx.fence.assertCommitAllowed();
-			const since = options.getSinceSeq();
-			let res: DriveChangesResponse;
-			try {
-				res = await options.fetchChanges(spaceId, since, ctx.signal);
-			} catch (err) {
-				const status = (err as { status?: unknown } | null)?.status;
-				if (status === 409) {
-					return { kind: 'cannotCalculateChanges', detail: 'drive_http_409' };
-				}
-				if (status === 403 || status === 404) {
-					return { kind: 'scopeRevoked', detail: `drive_http_${String(status)}` };
-				}
-				throw err;
-			}
-			ctx.fence.assertCommitAllowed();
-			if (res.cannotCalculateChanges) {
-				return { kind: 'cannotCalculateChanges', detail: 'drive_cannot_calculate_changes' };
-			}
-			if (res.changed && res.changed.length > 0) {
-				if (typeof res.newState === 'number' && Number.isFinite(res.newState)) {
-					options.setSinceSeq(res.newState);
-				}
-				await options.reloadListing(ctx.signal, ctx.fence);
-				ctx.fence.assertCommitAllowed();
-				return { kind: 'complete', recordsProcessed: res.changed.length };
-			}
-			if (ctx.trigger === 'reconnect') {
-				await options.reloadListing(ctx.signal, ctx.fence);
-				ctx.fence.assertCommitAllowed();
-			}
-			return { kind: 'complete', recordsProcessed: 0 };
-		},
-
-		async runFullResyncStep(ctx: SyncStepContext): Promise<StepOutcome> {
-			ctx.fence.assertCommitAllowed();
-			options.setSinceSeq(0);
-			await options.reloadListing(ctx.signal, ctx.fence);
-			ctx.fence.assertCommitAllowed();
-			return { kind: 'complete', recordsProcessed: 1 };
-		},
-
-		async purgeScopeCache(event: ScopeRevokedEvent): Promise<void> {
-			if (event.scopeKind !== 'space' || event.scopeId !== String(spaceId)) return;
-			if (event.subtreeAnchorId !== undefined) {
-				// ARCH-020: subtree revocation reloads server-authoritative view.
-				await options.reloadListing();
-				return;
-			}
-			options.setSinceSeq(0);
+		consumerId: 'drive-online:' + spaceId, scope: {kind: 'space', id: String(spaceId)}, lane: 'background',
+		runDeltaStep: ctx => step(ctx, false), runFullResyncStep: ctx => step(ctx, true),
+		reconcileScopeMembership: ctx => step(ctx, true),
+		purgeScopeCache(event: ScopeRevokedEvent) {
+			snapshot = undefined;
+			scanned = undefined;
+			needsListing = false;
 			options.clearSpaceView();
+			options.setSinceSeq(0);
+			if (event.subtreeAnchorId !== undefined) {
+				snapshot = {view: options.viewKey(), nodes: []};
+				options.requestRefresh();
+			}
 		},
 	};
 }
