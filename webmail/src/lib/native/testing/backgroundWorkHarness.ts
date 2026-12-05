@@ -1044,6 +1044,9 @@ export function createMemoryOfflineStore(): OfflineStore & { mutationCount(): nu
 		async upsertMessage(m) { messages.set(m.id, { ...m }); mutations += 1; },
 		async getMessage(id) { return messages.get(id) ?? null; },
 		async listByReceivedDesc() { return [...messages.values()]; },
+		async listExpiredMessageIds(cutoff, limit) {
+			return [...messages.values()].filter(row => row.receivedAt < cutoff).slice(0, limit).map(row => row.id);
+		},
 		async deleteOutOfWindow() { return 0; },
 		async deleteMessage(id) { messages.delete(id); mutations += 1; },
 		async mergeServerDelta(id, changed, serverVersion) {

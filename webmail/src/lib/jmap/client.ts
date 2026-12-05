@@ -600,10 +600,11 @@ export interface ContinuityTokenResponse {
 
 export async function continuityGet(
   acct?: string | null,
+  signal?: AbortSignal,
 ): Promise<ContinuityTokenResponse> {
   const data = await jmapCall([
     ["Continuity/get", { accountId: mailAccount(acct) }, "0"],
-  ]);
+  ], undefined, signal);
   return assertOk(
     data.methodResponses[0][1] as JmapMethodResponse,
   ) as ContinuityTokenResponse;
@@ -612,6 +613,7 @@ export async function continuityGet(
 export async function continuityPresent(
   token: string,
   acct?: string | null,
+  signal?: AbortSignal,
 ): Promise<{
   signalClass: string;
   verificationStatus: string;
@@ -619,7 +621,7 @@ export async function continuityPresent(
 }> {
   const data = await jmapCall([
     ["Continuity/present", { accountId: mailAccount(acct), token }, "0"],
-  ]);
+  ], undefined, signal);
   return assertOk(data.methodResponses[0][1] as JmapMethodResponse) as {
     signalClass: string;
     verificationStatus: string;
@@ -664,10 +666,11 @@ export interface RecoveryReceiptResponse {
 export async function recoveryReceiptGet(
   ids: string[],
   acct?: string | null,
+  signal?: AbortSignal,
 ): Promise<RecoveryReceiptResponse> {
   const data = await jmapCall([
     ["Email/recoveryReceipt", { accountId: mailAccount(acct), ids }, "0"],
-  ]);
+  ], undefined, signal);
   return assertOk(
     data.methodResponses[0][1] as JmapMethodResponse,
   ) as RecoveryReceiptResponse;
@@ -676,6 +679,7 @@ export async function recoveryReceiptGet(
 export async function fetchRecoveryBytes(
   url: string,
   signal?: AbortSignal,
+  headers?: Record<string, string>,
 ): Promise<Response> {
   // Source-of-URL guard: `url` originates from a gateway response body, so the
   // credentialed fetch is pinned to THIS origin — root-relative or absolute
@@ -695,7 +699,8 @@ export async function fetchRecoveryBytes(
   // Normalized to a root-relative path so the request keeps the directory's
   // root-relative invariant (and the http seam's htu derivation) intact.
   return httpRequest(resolved.pathname + resolved.search + resolved.hash, {
-    signal,
+    signal, headers, redirect: "error",
+    allowStatuses: [412, 416],
     credentials: "include",
   });
 }

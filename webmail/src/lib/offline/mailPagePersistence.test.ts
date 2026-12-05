@@ -189,7 +189,7 @@ describe('CQ-DP1 native page/checkpoint composition on real SQLite', () => {
 
 	it('counts repeated guards and serialized UTF-8 bytes; refuses a single oversized record before effects', async () => {
 		const f = await fixture();
-		await expect(f.runWindow([{ ...email('huge'), subject: '界'.repeat(360_000) }])).rejects.toBeInstanceOf(MailPageCapacityError);
+		await expect(f.runWindow([{ ...email('huge'), receivedAt: new Date().toISOString(), subject: '界'.repeat(360_000) }])).rejects.toBeInstanceOf(MailPageCapacityError);
 		expect(await f.store.getMessage('huge')).toBeNull();
 		expect((await f.jobs.readJob(job.jobId))?.checkpoint?.cursor).toBeNull();
 		const statements = mailPageStatements([], { jobId: job.jobId, accountId: job.accountId, generation: 1, fence: f.fence, nowUtcMs: 1_001 }, { version: 1, cursor: '界' });
@@ -262,7 +262,7 @@ describe('CQ-DP1 native page/checkpoint composition on real SQLite', () => {
 			client: {
 				emailQuery: async () => ({ ids: [] }),
 				emailChanges: async () => { fetched++; return { newState: '1', hasMoreChanges: false, created: ['huge'], updated: [], destroyed: [] }; },
-				emailGet: async ({ ids }) => ({ list: ids.length ? [{ ...email('huge'), subject: '界'.repeat(360_000) }] : [], state: '0' }),
+				emailGet: async ({ ids }) => ({ list: ids.length ? [{ ...email('huge'), receivedAt: new Date().toISOString(), subject: '界'.repeat(360_000) }] : [], state: '0' }),
 			},
 		});
 		coordinator.register(adapter);

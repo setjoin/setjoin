@@ -11,7 +11,7 @@ test('Offline cache policy resumes a persisted native mailbox cursor on an allow
 				if (sql.includes('WHERE job_id = ?')) return [{
 					job_id: 'sync-mail:42', account_id: '42', coalescing_key: 'sync-mail:42', trigger_generation: 1,
 					state: 'queued', work_class: 'background', checkpoint_version: 1,
-					checkpoint_cursor: 'delta:state:10', step_kind: 'delta', attempts: 0,
+					checkpoint_cursor: 'days:30:delta:state:10', step_kind: 'delta', attempts: 0,
 				}];
 				return [];
 			},
@@ -64,6 +64,6 @@ test('Offline cache policy resumes a persisted native mailbox cursor on an allow
 		sessionStorage.setItem('linkCost', 'unmetered');
 		window.dispatchEvent(new Event('focus'));
 	});
-	await expect.poll(() => page.evaluate(() => sessionStorage.getItem('cursor'))).toBe('delta:state:11');
+	await expect.poll(() => page.evaluate(() => sessionStorage.getItem('cursor'))).toBe('days:30:delta:state:11');
 	expect(syncCalls).toContainEqual({ accountId: '42', sinceState: '10', maxChanges: 64 });
 });

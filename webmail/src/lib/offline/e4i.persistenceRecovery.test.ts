@@ -195,7 +195,7 @@ function testEmail(id: string): Email {
 		threadId: 't',
 		mailboxIds: { Inbox: true },
 		keywords: { $seen: true },
-		receivedAt: '2026-09-01T00:00:00Z',
+		receivedAt: new Date().toISOString(),
 		hasAttachment: false,
 		preview: '',
 		subject: '',
@@ -206,7 +206,7 @@ function storedSeed(id: string) {
 	return {
 		id,
 		threadId: 't',
-		receivedAt: Date.parse('2026-09-01T00:00:00Z'),
+		receivedAt: Date.now(),
 		flags: [],
 		hasAttachment: false,
 		cacheState: 'full' as const,
@@ -276,7 +276,7 @@ describe('CAS-E4I-PERSISTENCE-RECOVERY', () => {
 		const surviving = await store.getMessage('1');
 		expect(surviving?.version ?? 0).toBe(0);
 		expect(surviving?.flags ?? []).toEqual([]);
-		expect(job?.checkpoint?.cursor ?? null).not.toBe('delta:state:7');
+		expect(job?.checkpoint?.cursor ?? null).not.toBe('days:30:delta:state:7');
 		facts.crashBeforeCommitExposedNothing = true;
 	});
 
@@ -288,7 +288,7 @@ describe('CAS-E4I-PERSISTENCE-RECOVERY', () => {
 		// The committed page applied the merge (watermark advanced) AND the
 		// durable checkpoint advanced with it — one atomic unit.
 		expect((merged?.version ?? 0)).toBe(7);
-		expect(job?.checkpoint?.cursor ?? null).toBe('delta:state:7');
+		expect(job?.checkpoint?.cursor ?? null).toBe('days:30:delta:state:7');
 		facts.commitExposedBoth = true;
 	});
 
