@@ -111,6 +111,8 @@ test.describe('Shared-mailbox use surface @user', () => {
     page,
     request,
   }) => {
+    // Exercise both real send-undo flows using the supported five-second preference.
+    await page.addInitScript(() => localStorage.setItem('sj-undo-window', '5'));
     const readSubject = `E2E shared-mailbox read ${ts}`;
     const sendAsSubject = `E2E shared-mailbox send-as ${ts}`;
     const fileName = `shared-e2e-${ts}.txt`;
@@ -174,7 +176,7 @@ test.describe('Shared-mailbox use surface @user', () => {
     // mounted behind the compose overlay.
     await page.getByTestId('compose-screen').getByRole('button', { name: 'Send', exact: true }).click();
     await expect(page.getByRole('button', { name: /undo/i })).toBeVisible({ timeout: 10000 });
-    await page.mouse.move(0, 0);
+    await expect(page.getByTestId('compose-screen')).toBeHidden({ timeout: 10000 });
 
     await sidebar.getByRole('button', { name: 'Sent', exact: true }).click();
     await expect(page.getByText(sendAsSubject)).toBeVisible({ timeout: 15000 });
@@ -247,7 +249,8 @@ test.describe('Shared-mailbox use surface @user', () => {
     // tooltip explaining why.
     const composeBtn = sidebar.getByRole('button', { name: 'Compose' });
     await expect(composeBtn).toBeDisabled();
-    await expect(composeBtn).toHaveAttribute('title', /read-only access/i);
+    await sidebar.locator('.sj-mail-sidebar__compose-wrap').hover();
+    await expect(sidebar.getByRole('tooltip')).toHaveText(/read-only access/i);
 
     // Per-message Reply/Forward render disabled too (never hidden).
     await sidebar.getByRole('button', { name: 'Sent', exact: true }).click();
