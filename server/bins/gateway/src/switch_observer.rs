@@ -1,11 +1,11 @@
 //! One background sample per minute for configured collaboration services. Reads and writes
 //! of switch policy only consult the durable sample, including when a sidecar is down.
 use crate::meet_livekit::LiveKit;
-use setjoin_pg::{workers::WorkerDatabase, Type};
+use crate::supervisor::TaskCtx;
+use setjoin_pg::{Type, WorkerPool};
 use std::{future::Future, time::Duration};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio_util::sync::CancellationToken;
 
 pub(crate) struct Observer {
     media: LiveKit,
@@ -26,14 +26,14 @@ impl Observer {
         )
     }
 
-    pub(crate) async fn run(self, db: WorkerDatabase, stop: CancellationToken) {
+    pub(crate) async fn run(self, ctx: TaskCtx) -> Result<(), String> {
         let mut ticks = tokio::time::interval(Duration::from_secs(60));
         ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
-            tokio::select! { biased; _ = stop.cancelled() => return, _ = ticks.tick() => {} }
+            tokio::select! { biased; _ = ctx.cancel.cancelled() => return Ok(()), _ = ticks.tick() => {} }
             tokio::select! {
-                biased; _ = stop.cancelled() => return,
-                result = self.sample(&db) => if let Err(error) = result {
+                biased; _ = ctx.cancel.cancelled() => return Ok(()),
+                result = self.sample(&ctx.pool) => if let Err(error) = result {
                     eprintln!("setjoin-gateway: could not record switch readiness: {error}");
                 }
             }
@@ -80,7 +80,7 @@ impl Observer {
         )
     }
 
-    async fn sample(&self, db: &WorkerDatabase) -> Result<(), String> {
+    async fn sample(&self, pool: &WorkerPool) -> Result<(), String> {
         let (livekit, egress, asr, valkey) = tokio::join!(
             observe(self.media.configured(), async {
                 self.media.list_rooms().await.map(|_| ())
@@ -125,15 +125,18 @@ impl Observer {
                 statuses.push(status);
             }
         }
-        let conn = db.connect_session().await.map_err(|e| e.to_string())?;
-        conn.query(
+        let mut tx = pool
+            .begin_read_write()
+            .await
+            .map_err(|e| format!("begin: {e:?}"))?;
+        tx.execute(
             "INSERT INTO switch_sidecar_observations(name,status,observed_at) \
              SELECT name,status,statement_timestamp() FROM unnest($1::text[],$2::text[]) AS sample(name,status) \
              ON CONFLICT(name) DO UPDATE SET status=excluded.status,observed_at=excluded.observed_at \
              WHERE switch_sidecar_observations.observed_at <= excluded.observed_at",
             &[(&names,Type::TEXT_ARRAY),(&statuses,Type::TEXT_ARRAY)]
-        ).await?;
-        Ok(())
+        ).await.map_err(|e|format!("record: {e:?}"))?;
+        tx.commit().await.map_err(|e| format!("commit: {e:?}"))
     }
 }
 

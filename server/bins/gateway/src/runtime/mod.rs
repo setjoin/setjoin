@@ -539,9 +539,14 @@ pub async fn run_with_options(
             );
         }
     }
+    let switch_observer = subsystems
+        .workers
+        .then(crate::switch_observer::Observer::from_env)
+        .flatten();
     let need_supervisor = subsystems.workers
         && (options.require_worker_bypassrls
             || options.use_schedule_leases
+            || switch_observer.is_some()
             || work_queue.is_some()
             || promote_store.is_some()
             || push_drain.is_some()
@@ -727,6 +732,9 @@ pub async fn run_with_options(
         None
     };
     if let Some(sup) = supervisor.as_mut() {
+        if let Some(observer) = switch_observer {
+            sup.spawn("switch-readiness", move |ctx| observer.run(ctx));
+        }
         let mut wq_consumer_spawned = false;
         let configured_workers = std::env::var("RUST_WORKERS_ON").unwrap_or_default();
         let mut scheduled_tasks = build_supervised_schedule_tasks(
@@ -1173,19 +1181,6 @@ pub async fn run_with_options(
     let mut bg_tasks: JoinSet<(&'static str, Result<(), String>)> = JoinSet::new();
     let (watch_stop_tx, watch_stop_rx) = tokio::sync::watch::channel(false);
     let hub_opt = options.listen_hub.clone();
-
-    if subsystems.workers {
-        if let Some(observer) = crate::switch_observer::Observer::from_env() {
-            let worker = std::env::var("DB_WORKER_DSN").map_err(|_| "DB_WORKER_DSN required for switch observations")?;
-            let db = WorkerDatabase::new(&worker)
-                .map_err(|e| e.to_string())?;
-            let stop = root_stop.clone();
-            bg_tasks.spawn(async move {
-                observer.run(db, stop).await;
-                ("switch-readiness", Ok(()))
-            });
-        }
-    }
 
     if let Some((exec, direct)) = chain_ready {
         let stop = root_stop.clone();
