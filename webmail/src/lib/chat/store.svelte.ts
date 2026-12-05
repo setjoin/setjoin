@@ -857,8 +857,8 @@ export class ChatStore {
 	#applyReplay(channelId: number, replay: ChatReplay): void {
 		const current = this.#replayCursorByChannel.get(channelId) ?? 0;
 		const safeReplayCursor = this.#safeCursorValue(replay.cursor);
-		this.#replayCursorByChannel.set(channelId, Math.max(current, safeReplayCursor));
 		for (const row of replay.messages) this.#upsertMessage(channelId, row);
+		this.#replayCursorByChannel.set(channelId, Math.max(current, safeReplayCursor));
 	}
 
 	/** Current monotonic replay cursor for `channelId` (read-only accessor for SyncCoordinator). */

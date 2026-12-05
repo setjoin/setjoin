@@ -86,18 +86,10 @@ impl Observer {
                 self.media.list_rooms().await.map(|_| ())
             }),
             self.egress_status(),
-            observe(self.media.captions_configured(), async {
-                self.media.captions_status().await?;
-                // The installer publishes the FunASR WebSocket runtime here. A healthy
-                // room-bot alone cannot recognize speech if that runtime has stopped.
-                let socket = TcpStream::connect("127.0.0.1:10096")
-                    .await
-                    .map_err(|_| ())?;
-                tokio_tungstenite::client_async("ws://127.0.0.1:10096", socket)
-                    .await
-                    .map(|_| ())
-                    .map_err(|_| ())
-            }),
+            observe(
+                self.media.captions_configured(),
+                self.media.captions_ready()
+            ),
             observe(self.valkey_password.is_some(), async {
                 let password = self.valkey_password.as_deref().ok_or(())?;
                 let mut socket = TcpStream::connect("127.0.0.1:6390").await.map_err(|_| ())?;

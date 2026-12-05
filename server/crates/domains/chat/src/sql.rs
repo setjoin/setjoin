@@ -457,6 +457,21 @@ pub const MESSAGES_SINCE: SqlContract = SqlContract {
     audit: SqlAuditPosture::Standard,
 };
 
+pub const MESSAGES_PAGE: SqlContract = SqlContract {
+    id: "chat.messages_page",
+    domain: "chat",
+    sql: "SELECT messages::text,replay_cursor,has_more FROM chat_messages_page($1,$2,$3,$4,$5)",
+    params: &[Type::INT8, Type::INT8, Type::INT8, Type::INT8, Type::INT8],
+    columns: &[
+        ColumnSpec::unnamed(Type::TEXT),
+        ColumnSpec::unnamed(Type::INT8),
+        ColumnSpec::unnamed(Type::BOOL),
+    ],
+    scope: SqlScope::UserScoped,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
 pub const CHANNEL_CREATE: SqlContract = SqlContract {
     id: "chat.channel_create",
     domain: "chat",
@@ -1002,6 +1017,7 @@ pub const SQL_CONTRACTS: &[SqlContract] = &[
     CHANNEL_READERS,
     MESSAGES_LIST,
     MESSAGES_SINCE,
+    MESSAGES_PAGE,
     CHANNEL_CREATE,
     CHANNEL_JOIN,
     TYPING_SIGNAL,

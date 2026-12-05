@@ -27,7 +27,7 @@ use setjoin_smtp::{
     RawBlobs, Server, Submission,
 };
 use setjoin_threat::{registry::ProtocolSessionRegistry, Gate, ThreatGate};
-use std::{path::PathBuf, sync::Arc};
+use std::{path::PathBuf, sync::Arc, time::Duration};
 use tokio::{net::TcpListener, sync::watch};
 
 pub struct SmtpRuntime {
@@ -426,6 +426,73 @@ pub fn start_with_trust_cache(
     }))
 }
 
+enum ConfigListener {
+    Hub(setjoin_pg::ListenSubscription),
+    Direct(setjoin_pg::workers::DirectListener),
+}
+
+impl ConfigListener {
+    async fn connect(hub: Option<&setjoin_pg::ListenHub>, direct: &str) -> Option<Self> {
+        if let Some(hub) = hub {
+            match hub.subscribe("config_changed").await {
+                Ok(sub) => return Some(Self::Hub(sub)),
+                Err(err) => eprintln!("SMTP switch subscription unavailable: {err}"),
+            }
+        }
+        if direct.is_empty() {
+            return None;
+        }
+        match setjoin_pg::workers::DirectListener::connect(direct, "config_changed").await {
+            Ok(listener) => Some(Self::Direct(listener)),
+            Err(err) => {
+                eprintln!("SMTP switch LISTEN failed: {err}");
+                None
+            }
+        }
+    }
+
+    async fn recv(&mut self) -> bool {
+        match self {
+            Self::Hub(sub) => sub.recv().await.is_some(),
+            Self::Direct(listener) => listener.recv().await.is_some(),
+        }
+    }
+}
+
+async fn watch_smtp_switch<F: std::future::Future<Output = ()>>(
+    hub: Option<setjoin_pg::ListenHub>,
+    direct: String,
+    mut stop: watch::Receiver<bool>,
+    mut refresh: impl FnMut() -> F,
+) {
+    let mut ticks = tokio::time::interval(Duration::from_secs(30));
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut listener: Option<ConfigListener> = None;
+    while !*stop.borrow() {
+        tokio::select! {
+            biased;
+            _ = stop.changed() => break,
+            _ = ticks.tick() => {
+                if listener.is_none() {
+                    match tokio::time::timeout(Duration::from_secs(2), ConfigListener::connect(hub.as_ref(), &direct)).await {
+                        Ok(connected) => listener = connected,
+                        Err(_) => eprintln!("SMTP switch LISTEN timed out"),
+                    }
+                }
+            }
+            received = async { match &mut listener {
+                Some(listener) => listener.recv().await,
+                None => std::future::pending().await,
+            } } => {
+                if !received {
+                    listener = None;
+                }
+            }
+        }
+        refresh().await;
+    }
+}
+
 impl SmtpRuntime {
     /// Multiplex `session_revoke` onto a shared [`setjoin_pg::ListenHub`] (#543).
     pub fn with_listen_hub(mut self, hub: setjoin_pg::ListenHub) -> Self {
@@ -460,51 +527,26 @@ impl SmtpRuntime {
         }
         let mut tasks = tokio::task::JoinSet::new();
         {
-            let mut switch_stop = stop.clone();
-            let switch_gate = self.gate.clone();
-            let switch_reg = self.registry.clone();
-            let switch_hub = self.listen_hub.clone();
-            let switch_direct = self.direct.clone();
+            let gate = self.gate;
+            let registry = self.registry;
             let has_submission = self.submission.is_some();
+            let switch_stop = stop.clone();
+            let hub = self.listen_hub.clone();
+            let direct = self.direct.clone();
             tasks.spawn(async move {
-                let mut sub = match &switch_hub {
-                    Some(hub) => hub.subscribe("config_changed").await.ok(),
-                    None => None,
-                };
-                let mut direct_listener = if sub.is_none() && !switch_direct.is_empty() {
-                    setjoin_pg::workers::DirectListener::connect(&switch_direct, "config_changed")
-                        .await
-                        .ok()
-                } else {
-                    None
-                };
-                loop {
-                    tokio::select! {
-                        _ = switch_stop.changed() => break,
-                        msg = async {
-                            if let Some(s) = &mut sub {
-                                s.recv().await.map(|ev| match ev {
-                                    setjoin_pg::listen_hub::ListenEvent::Notification(n) => n.payload,
-                                    setjoin_pg::listen_hub::ListenEvent::ResyncRequired { .. } => String::new(),
-                                })
-                            } else if let Some(l) = &mut direct_listener {
-                                l.recv().await.map(|n| n.payload().to_owned())
-                            } else {
-                                std::future::pending::<Option<String>>().await
-                            }
-                        } => {
-                            if msg.is_some() {
-                                let _ = switch_gate.reload_flags().await;
-                                if has_submission && !switch_gate.enabled("feature.smtp_submission") {
-                                    switch_reg.evict_all();
-                                }
-                            } else {
-                                sub = None;
-                                direct_listener = None;
-                            }
+                watch_smtp_switch(hub, direct, switch_stop, || async {
+                    match tokio::time::timeout(Duration::from_secs(2), gate.reload_flags()).await {
+                        Ok(Ok(()))
+                            if has_submission && !gate.enabled("feature.smtp_submission") =>
+                        {
+                            registry.evict_all();
                         }
+                        Ok(Ok(())) => {}
+                        Ok(Err(err)) => eprintln!("SMTP switch reload failed: {err}"),
+                        Err(_) => eprintln!("SMTP switch reload timed out"),
                     }
-                }
+                })
+                .await;
             });
         }
         if self.submission.is_some() {
@@ -576,6 +618,36 @@ mod tests {
     }
     async fn socket() -> TcpListener {
         TcpListener::bind("127.0.0.1:0").await.unwrap()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn switch_reloads_after_notification_receiver_closes() {
+        let hub = setjoin_pg::ListenHub::spawn(
+            "postgres://nobody@127.0.0.1:9/none",
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .unwrap();
+        let (stop, shutdown) = watch::channel(false);
+        let (observed, mut refreshes) = tokio::sync::mpsc::unbounded_channel();
+        let task = tokio::spawn(watch_smtp_switch(
+            Some(hub.clone()),
+            String::new(),
+            shutdown,
+            move || {
+                observed.send(()).unwrap();
+                std::future::ready(())
+            },
+        ));
+        refreshes.recv().await.unwrap();
+        hub.shutdown().await;
+        tokio::time::timeout(Duration::from_secs(1), refreshes.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::advance(Duration::from_secs(30)).await;
+        refreshes.recv().await.unwrap();
+        stop.send(true).unwrap();
+        task.await.unwrap();
     }
 
     #[test]

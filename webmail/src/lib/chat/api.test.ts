@@ -39,6 +39,20 @@ describe('chat replay cursor', () => {
 		expect(fetchMock).toHaveBeenCalledWith('/api/chat/channels/10/messages/since?seq=5', expect.any(Object));
 	});
 
+	it('requests a bounded prefix and rejects a partial response that skips an unapplied row', async () => {
+		const body = JSON.stringify([message(7)]);
+		const response = (cursor: string) => new Response(body, { headers: {
+			'X-Setjoin-Chat-More': '1', 'X-Setjoin-Chat-Cursor': cursor,
+		} });
+		const fetchMock = vi.fn().mockResolvedValueOnce(response('7')).mockResolvedValueOnce(response('8'));
+		vi.stubGlobal('fetch', fetchMock);
+		const budget = { maxRecords: 1, maxBytes: 4096 };
+		const page = await sinceMessages(10, 5, undefined, budget);
+		expect(page).toMatchObject({ messages: [message(7)], cursor: 7, hasMore: true, bytes: body.length });
+		expect(fetchMock).toHaveBeenCalledWith('/api/chat/channels/10/messages/since?seq=5&limit=1&maxBytes=4096', expect.any(Object));
+		await expect(sinceMessages(10, 5, undefined, budget)).rejects.toThrow('cursor');
+	});
+
 	it('falls back monotonically to the largest safe row cursor when an older gateway omits the header', async () => {
 		vi.stubGlobal(
 			'fetch',

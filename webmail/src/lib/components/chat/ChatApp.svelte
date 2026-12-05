@@ -92,22 +92,22 @@
 		});
 	}
 
-	function handleGuestStreamOpen(): void {
-		// Native EventSource emits `open` after the initial connect AND every
-		// automatic reconnect. Reconcile the active channel before refreshing the
-		// rail so events missed during the gap cannot disappear for this session.
-		void chatStore.onSocketOpen().catch((e) => {
-			bannerError = errorMessage(e);
-		});
-	}
-
 	$effect(() => {
 		void loadConversations();
 		// Guests use the read-only named-event SSE rail. Members retain the
 		// established JMAP WebSocket hub, including its Request-frame protocol.
 		// Never open that bidirectional socket for a mailbox-less guest.
 		if ($user?.accountType === 'guest' || $isGuestSession) {
-			return subscribeGuestChatEvents<ChatWireEvent>(handleChatEvent, handleGuestStreamOpen);
+			let initial = true;
+			return subscribeGuestChatEvents<ChatWireEvent>(handleChatEvent, () => {
+				const cid = chatStore.activeChannelId;
+				if (cid === null) void loadConversations();
+				else if (initial) getWebmailSyncCoordinator('guest').trigger(
+					{ kind: 'channel', id: String(cid) }, { consumerId: `chat:channel:${cid}` },
+				);
+				// Later opens arrive through the coordinator's reconnect subscription.
+				initial = false;
+			});
 		}
 		return subscribeEvent<ChatWireEvent>('ChatEvent', handleChatEvent);
 	});

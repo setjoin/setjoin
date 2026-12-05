@@ -124,16 +124,19 @@ struct Run {
     results: mpsc::Sender<FunResult>,
 }
 
+pub(crate) async fn dial(url: &str) -> Result<Socket, wsdial::DialError> {
+    wsdial::dial(
+        url,
+        &wsdial::GO_HTTP_HEADERS_WITH_GZIP,
+        Some(wsdial::READ_LIMIT),
+    )
+    .await
+}
+
 impl Run {
     async fn run(self, mut send_rx: mpsc::Receiver<Vec<u8>>) {
         loop {
-            match wsdial::dial(
-                &self.url,
-                &wsdial::GO_HTTP_HEADERS_WITH_GZIP,
-                Some(wsdial::READ_LIMIT),
-            )
-            .await
-            {
+            match dial(&self.url).await {
                 Err(err) => {
                     log::warn(
                         "funasr dial failed",
