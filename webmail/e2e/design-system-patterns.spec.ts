@@ -44,9 +44,9 @@ async function installShellMocks(page: Page, density: 'comfortable' | 'compact')
 				username: 'admin@test.local',
 				accounts: {},
 				primaryAccounts: {},
+				effectiveCapabilities: { apps: { mail: true, drive: true }, features: {} },
 				capabilities: {
 					'urn:setjoin:params:jmap:mail': {
-						apps: { mail: true, drive: true },
 						admin: {
 							consoles: ['access', 'logs'],
 							permissions: ['roles.manage'],
@@ -385,11 +385,10 @@ async function installInboxCommandBarMocks(page: Page) {
 					a1: { name: 'admin@test.local', isPersonal: true, accountCapabilities: {} },
 				},
 				primaryAccounts: { 'urn:ietf:params:jmap:mail': 'a1' },
+				effectiveCapabilities: { apps: { mail: true, drive: true }, features: {} },
 				capabilities: {
 					'urn:ietf:params:jmap:core': {},
 					'urn:setjoin:params:jmap:mail': {
-						apps: { mail: true, drive: true },
-						features: { assist: false, bundles: false },
 						admin: { consoles: ['access', 'logs'], permissions: ['roles.manage'] },
 					},
 				},
