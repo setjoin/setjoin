@@ -25,7 +25,7 @@ CREATE TEMP TABLE _pa_fx (
   grant_read_only UUID,
   act_a UUID, act_b UUID
 );
-GRANT SELECT ON TABLE _pa_fx TO setjoin_app;
+GRANT SELECT ON TABLE _pa_fx TO setjoin_app, setjoin_worker;
 
 DO $$
 DECLARE
@@ -642,7 +642,7 @@ SELECT is(
   'agent_grant_revoke immediately cancels open pending actions for that grant'
 );
 
--- 10. feature.agent_access toggle OFF via setjoin_app + agent_admin_feature_set / feature_toggle_set
+-- 10. feature.agent_access toggle OFF via the verified admin worker transaction
 --     cancels open pending actions immediately and emits agent_pending + SyncWakeupHub bells
 DO $$
 DECLARE
@@ -661,11 +661,9 @@ DELETE FROM public._test_notify_log;
 SET LOCAL ROLE setjoin_app;
 DO $$
 DECLARE
-  v_uid_a BIGINT := (SELECT uid_a FROM _pa_fx);
   v_uid_b BIGINT := (SELECT uid_b FROM _pa_fx);
   v_mb_b BIGINT := (SELECT mb_b FROM _pa_fx);
   v_gid_b UUID := (SELECT grant_b FROM _pa_fx);
-  v_res JSONB;
 BEGIN
   PERFORM set_config('app.current_user_id', v_uid_b::text, true);
   -- A staging wakeup must not satisfy the cancellation wakeup assertion.
@@ -675,6 +673,14 @@ BEGIN
     '{"subject":"Will Be Cancelled On Toggle Off"}'::jsonb, repeat('9', 64),
     'Cancel on toggle off', NULL, '127.0.0.1'::inet
   );
+END $$;
+RESET ROLE;
+SET LOCAL ROLE setjoin_worker;
+DO $$
+DECLARE
+  v_uid_a BIGINT := (SELECT uid_a FROM _pa_fx);
+  v_res JSONB;
+BEGIN
   PERFORM set_config('app.capture_notify', 'on', true);
   PERFORM set_config('app.current_user_id', v_uid_a::text, true);
   v_res := public.agent_admin_feature_set(v_uid_a, FALSE, 'disable_for_test', '127.0.0.1'::inet);
@@ -708,16 +714,16 @@ SELECT ok(
 
 DELETE FROM public._test_notify_log;
 
+SET LOCAL ROLE setjoin_worker;
+SELECT public.admin_switch_update((SELECT uid_a FROM _pa_fx), 'feature.agent_access', true, '127.0.0.1', 'restage for generic toggle');
+RESET ROLE;
 SET LOCAL ROLE setjoin_app;
 DO $$
 DECLARE
-  v_uid_a BIGINT := (SELECT uid_a FROM _pa_fx);
   v_uid_b BIGINT := (SELECT uid_b FROM _pa_fx);
   v_mb_b BIGINT := (SELECT mb_b FROM _pa_fx);
   v_gid_b UUID := (SELECT grant_b FROM _pa_fx);
 BEGIN
-  PERFORM set_config('app.current_user_id', v_uid_a::text, true);
-  PERFORM public.feature_toggle_set('feature.agent_access', TRUE, v_uid_a, '127.0.0.1'::inet, 'restage for generic toggle');
   PERFORM set_config('app.current_user_id', v_uid_b::text, true);
   -- A staging wakeup must not satisfy the cancellation wakeup assertion.
   PERFORM set_config('app.capture_notify', 'off', true);
@@ -726,10 +732,11 @@ BEGIN
     '{"subject":"Will Be Cancelled By Generic Toggle"}'::jsonb, repeat('c', 64),
     'Cancel on generic toggle', NULL, '127.0.0.1'::inet
   );
-  PERFORM set_config('app.capture_notify', 'on', true);
-  PERFORM set_config('app.current_user_id', v_uid_a::text, true);
-  PERFORM public.feature_toggle_set('feature.agent_access', FALSE, v_uid_a, '127.0.0.1'::inet, 'disable via generic toggle');
 END $$;
+RESET ROLE;
+SET LOCAL ROLE setjoin_worker;
+SELECT set_config('app.capture_notify', 'on', true);
+SELECT public.admin_switch_update((SELECT uid_a FROM _pa_fx), 'feature.agent_access', false, '127.0.0.1', 'disable via generic toggle');
 RESET ROLE;
 
 SELECT is(
