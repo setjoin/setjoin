@@ -125,3 +125,18 @@ interface OfflineOperations {
     | InternalServerProblem
     | ServiceUnavailableProblem;
 }
+
+@error
+model OfflineToggleRetired {
+  @statusCode statusCode: 410;
+  @header("content-type") contentType: "application/problem+json";
+  @body body: ProblemDetails;
+}
+
+@tag("Offline")
+@route("/api/admin/offline/enabled")
+interface RetiredOfflineSwitch {
+  @put
+  @summary("Report retirement of the global offline switch")
+  setOfflineEnabled(@body body: unknown): OfflineToggleRetired | UnauthorizedProblem | ForbiddenProblem;
+}

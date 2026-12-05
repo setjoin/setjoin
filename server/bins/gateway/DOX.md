@@ -27,6 +27,7 @@ executable starts only tasks named `RUST_WORKERS_ON=cron:<task>` (see
 [cron handover](../../DOX.md#cron-handover-per-task-locks)). Checks every second,
 catches up missed cron minutes, and cancels and joins work on lock loss or
 shutdown.
+When collaboration sidecars are configured, the workers subsystem samples their control endpoints in parallel and writes four bounded status rows on the worker credential. This runs outside request handling. The [admin switch contract](../../crates/domains/platform/DOX.md) defines the expiry and audit semantics.
 The gateway starts the session denylist refresh and notification listener
 whenever its database runtime is configured. The legacy
 `session-denylist-refresh` worker name is still accepted in existing

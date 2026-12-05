@@ -486,3 +486,130 @@ mod tests {
         assert_eq!(resolve("nope.x", None, false, &o), (true, "default"));
     }
 }
+
+/// Project the finite registry and its installation state from one database snapshot.
+pub async fn switches(
+    factory: &TxFactory,
+    admin: &AdminPermissionProof,
+    overrides: &Overrides,
+) -> Result<String, StatementFailure> {
+    use crate::registry_data::{Sidecar, SwitchCategory, SWITCHES};
+    use setjoin_edge_contract::generated as dto;
+    let rows = factory
+        .run_admin_read_contract(admin, &sql::SWITCHES_LIST, &[])
+        .await?;
+    let row = rows.first().ok_or_else(invalid)?;
+    let stored: BTreeMap<String, bool> =
+        serde_json::from_str(row.try_get(0).map_err(|_| invalid())?).map_err(|_| invalid())?;
+    let readiness: BTreeMap<String, dto::SwitchReadiness> =
+        serde_json::from_str(row.try_get(1).map_err(|_| invalid())?).map_err(|_| invalid())?;
+    let mut switches = Vec::with_capacity(SWITCHES.len());
+    for meta in &SWITCHES {
+        let current = stored.get(meta.key).copied();
+        let (effective, source) = resolve(meta.key, current, true, overrides);
+        let behavior = semantics(meta.key);
+        let disconnect = behavior
+            .as_ref()
+            .is_some_and(|b| b.change_mode == "disconnect-live-clients");
+        let drain = behavior
+            .as_ref()
+            .is_some_and(|b| b.disable_behavior == "stop-admission-drain-existing");
+        let impact = match meta.key {
+            "feature.agent_access" => "Turning this off blocks agent requests and cancels pending actions.",
+            "feature.drive" => "Turning this off removes Drive from navigation and blocks file access.",
+            "feature.chat" => "Turning this off removes Chat from navigation and blocks messaging.",
+            "dengbao.sod_mode" => "Enabling this policy requires resolving conflicting administrative assignments first.",
+            _ if source == "environment" => "The installation configuration determines the effective setting.",
+            _ if disconnect => "Turning this off disconnects active clients and blocks new connections.",
+            _ if drain => "Turning this off blocks new requests while existing work finishes.",
+            _ if effective => "Currently enabled for eligible users under organization policy.",
+            _ => "Currently disabled by organization policy.",
+        };
+        let mut sidecars = Vec::with_capacity(meta.sidecars.len());
+        for sidecar in meta.sidecars {
+            let name = match sidecar {
+                Sidecar::LiveKit => dto::SwitchSidecarName::LiveKit,
+                Sidecar::Egress => dto::SwitchSidecarName::Egress,
+                Sidecar::Valkey => dto::SwitchSidecarName::Valkey,
+                Sidecar::FunAsr => dto::SwitchSidecarName::FunASR,
+                Sidecar::Collabora => dto::SwitchSidecarName::Collabora,
+            };
+            let status = readiness.get(sidecar.as_str()).ok_or_else(invalid)?.clone();
+            sidecars.push(dto::SwitchSidecar { name, status });
+        }
+        switches.push(dto::AdminSwitch {
+            key: meta.key.into(),
+            category: match meta.category {
+                SwitchCategory::Protocol => dto::SwitchCategory::Protocol,
+                SwitchCategory::Workload => dto::SwitchCategory::Workload,
+                SwitchCategory::SecurityPolicy => dto::SwitchCategory::SecurityPolicy,
+            },
+            display_group: meta.display_group.into(),
+            description: crate::switch_descriptions::description(meta.key)
+                .ok_or_else(invalid)?
+                .into(),
+            impact: impact.into(),
+            enabled: current.unwrap_or(meta.default_enabled),
+            stored_enabled: current,
+            default_enabled: meta.default_enabled,
+            gateway_effective: effective,
+            gateway_source: match source {
+                "environment" => dto::SwitchSource::Environment,
+                "database" => dto::SwitchSource::Database,
+                _ => dto::SwitchSource::Default,
+            },
+            change_mode: if disconnect {
+                dto::SwitchChangeMode::DisconnectLiveClients
+            } else {
+                dto::SwitchChangeMode::Live
+            },
+            disable_behavior: if drain {
+                dto::SwitchDisableBehavior::StopAdmissionDrainExisting
+            } else {
+                dto::SwitchDisableBehavior::Immediate
+            },
+            dependencies: behavior.as_ref().map_or_else(Vec::new, |b| {
+                b.dependencies.iter().map(|s| (*s).into()).collect()
+            }),
+            confirmation_required: behavior.is_some_and(|b| b.confirmation_required),
+            sidecars,
+        });
+    }
+    serde_json::to_string(&switches).map_err(|_| invalid())
+}
+
+pub async fn update_switch(
+    factory: &TxFactory,
+    admin: &AdminPermissionProof,
+    key: &str,
+    enabled: bool,
+    ip: &str,
+    reason: &str,
+    operation: [u8; 16],
+) -> CommandOutcome<bool, StatementFailure> {
+    let env = envelope(
+        admin.actor(),
+        admin.generation(),
+        operation,
+        &format!("{key}:{enabled}:{reason}"),
+    );
+    factory
+        .run_admin_audited_reducer_contract(
+            admin,
+            &env,
+            deadline(),
+            &sql::SWITCH_UPDATE,
+            &[&key, &enabled, &ip, &reason],
+            Some(command("admin_switch_update")),
+            |rows, audited| {
+                if !audited && rows.is_empty() {
+                    return Ok(false);
+                }
+                if !audited {
+                    return Err(invalid());
+                }
+                one_jsonb(&rows).map(|_| true)
+            },
+        )
+        .await
+}

@@ -593,6 +593,28 @@ pub const FEATURES_LIST: SqlContract = SqlContract {
     audit: SqlAuditPosture::Standard,
 };
 
+pub const SWITCHES_LIST: SqlContract = SqlContract {
+    id: "platform.switches_list",
+    domain: "platform",
+    sql: "SELECT coalesce(jsonb_object_agg(key,enabled),'{}'::jsonb)::text, admin_switch_readiness()::text FROM feature_toggles WHERE feature_registry_classify(key)='known'",
+    params: &[],
+    columns: &[ColumnSpec::unnamed(Type::TEXT), ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::AdminRead,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const SWITCH_UPDATE: SqlContract = SqlContract {
+    id: "platform.switch_update",
+    domain: "platform",
+    sql: "SELECT feature_toggle_set($2,$3,$1,NULLIF($4,'')::inet,$5)::text WHERE admin_org_wide_grant($1,ARRAY['system.config']) AND feature_registry_classify($2)='known'",
+    params: &[Type::INT8, Type::TEXT, Type::BOOL, Type::TEXT, Type::TEXT],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::AdminWrite,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::ReducerWritesCoreAudit,
+};
+
 pub const FEATURE_TOGGLE_SET: SqlContract = SqlContract {
     id: "platform.feature_toggle_set",
     domain: "platform",
@@ -1928,6 +1950,8 @@ pub const SQL_CONTRACTS: &[SqlContract] = &[
     DOMAINS_UPDATE,
     DOMAINS_DELETE,
     FEATURES_LIST,
+    SWITCHES_LIST,
+    SWITCH_UPDATE,
     FEATURE_TOGGLE_SET,
     FEATURE_TOGGLE_DELETE_UNKNOWN,
     FEATURE_TOGGLE_REGISTRY_MODE_SET,

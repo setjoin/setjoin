@@ -1228,10 +1228,9 @@ V221 is the generated feature-registry projection for those flags. pgTAP:
 `tests/office_foundation.pg` (RLS, launch, lock, replay, revoke, stale branch,
 history). Provider configuration stores only non-secret HTTPS discovery/editor/
 public-WOPI endpoints; production callbacks require proof-key validation.
-V223 restores the registry contract for the registered legacy-format
-`device_telemetry` key: registered keys are accepted by `feature_toggle_set`,
-while unknown observe-mode compatibility keys still require dotted lowercase
-segments. Go and pgTAP regressions pin both sides of that boundary.
+V311 retired the former V223 legacy key `device_telemetry`. Registered keys and unknown observe-mode compatibility keys use dotted lowercase segments.
+
+V312 adds `switch_sidecar_observations`, a four-row worker-only projection with FORCE RLS. `admin_switch_readiness()` returns status only and combines recent worker observations with current-generation Office health. The core audit in `feature_toggle_set` and the dedicated SoD reducer captures this server snapshot inside the switch transaction.
 
 ### Conditional Access reachability serialization (V222)
 

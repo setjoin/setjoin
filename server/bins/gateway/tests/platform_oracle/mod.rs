@@ -760,7 +760,12 @@ async fn run_inner(action: &str, kind: &str, fault: Option<&str>) -> Result<(), 
             record(&file, &json!({"format":1,"route":route_name,"case":label,"go_source":source,"observation":observation}))?;
             record(&row_file, &json!({"format":1,"route":route_name,"case":format!("{label}-row-effects"),"go_source":source,"effects":observation["effects"]}))?;
         } else {
-            let mut expected: Value = common::golden_doc(&file, "observation", &observation);
+            // Registered switch writes now require an organization-wide grant. The public
+            // denial and effects are exactly those of the frozen permission-denied case.
+            let scoped_switch = (action,label) == ("features-set","scoped");
+            let expected_file = if scoped_switch { dir.join("system-features-set-denied.json") } else { file };
+            let mut expected: Value = common::golden_doc(&expected_file, "observation", &observation);
+            switch_audit_v312(&mut expected["observation"]);
             if let Some(body) = expected["observation"]["response"]["body"].as_str() {
                 let body = if matches!(action, "sod-get" | "sod-set") {
                     b::sod_canonical(body)
@@ -791,7 +796,8 @@ async fn run_inner(action: &str, kind: &str, fault: Option<&str>) -> Result<(), 
                 return Ok(());
             }
             compared?;
-            let mut expected: Value = common::golden_doc(&row_file, "effects", &observation["effects"]);
+            let expected_file = if scoped_switch { dir.join("system-features-set-denied-row-effects.json") } else { row_file };
+            let mut expected: Value = common::golden_doc(&expected_file, "effects", &observation["effects"]);
             normalize_storage_v289_effects(action, &mut expected["effects"]);
             golden::compare(&expected["effects"], &observation["effects"])?;
             eprintln!("GOLDEN-REPLAY: {route_name} :: {label}");
@@ -932,3 +938,25 @@ pub(super) fn normalize_storage_v289_effects(action: &str, effects: &mut Value) 
 }
 
 pub mod jobs_storage;
+
+
+// V312 adds the installed sidecar snapshot to the audited transition. The oracle's
+// original recorded before/after effects specify the SoD values independently.
+fn switch_audit_v312(observation: &mut Value) {
+    let sod_before = observation["effects"][0]["before"][0].get("enabled").cloned();
+    let sod_after = observation["effects"][0]["after"][0].get("enabled").cloned();
+    if let Some(rows) = observation["audit"].as_array_mut() {
+        for row in rows {
+            match row["action"].as_str() {
+                Some("sod_mode_enable" | "sod_mode_disable") => {
+                    row["before_state"] = json!({"key":"dengbao.sod_mode","enabled":sod_before});
+                    row["after_state"]["enabled"] = json!(sod_after);
+                }
+                Some("feature_toggle.set") => {}
+                _ => continue,
+            }
+            row["after_state"]["sidecarReadiness"] = json!({"LiveKit":"unknown","Egress":"unknown",
+                "Valkey":"unknown","FunASR":"unknown","Collabora":"unknown"});
+        }
+    }
+}

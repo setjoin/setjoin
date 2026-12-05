@@ -894,3 +894,58 @@ interface AdminOutboundTlsPolicyApi {
     | UnknownOutcomeProblem
     | InternalServerProblem;
 }
+
+enum SwitchCategory {
+  protocol, workload, security_policy,
+}
+enum SwitchSidecarName {
+  LiveKit, Egress, Valkey, FunASR, Collabora,
+}
+enum SwitchReadiness {
+  ready, unavailable, `unknown`,
+}
+model SwitchSidecar {
+  name: SwitchSidecarName;
+  status: SwitchReadiness;
+}
+enum SwitchSource {
+  database, environment, `default`,
+}
+enum SwitchChangeMode {
+  live, disconnect: "disconnect-live-clients",
+}
+enum SwitchDisableBehavior {
+  immediate, drain: "stop-admission-drain-existing",
+}
+model AdminSwitch {
+  key: string;
+  category: SwitchCategory;
+  displayGroup: string;
+  description: string;
+  impact: string;
+  enabled: boolean;
+  storedEnabled: boolean | null;
+  defaultEnabled: boolean;
+  gatewayEffective: boolean;
+  gatewaySource: SwitchSource;
+  changeMode: SwitchChangeMode;
+  disableBehavior: SwitchDisableBehavior;
+  dependencies: string[];
+  confirmationRequired: boolean;
+  sidecars: SwitchSidecar[];
+}
+model SwitchUpdate {
+  enabled: boolean;
+}
+
+@tag("AdminSwitches")
+@route("/api/admin/switches")
+interface AdminSwitchesApi {
+  @get listSwitches(): AdminSwitch[] | UnauthorizedProblem | ForbiddenProblem | InternalServerProblem;
+  @put @route("/{key}") updateSwitch(
+    @path key: string,
+    @header("X-Audit-Reason") auditReason: string,
+    @body body: SwitchUpdate,
+  ): NoContentResponse | BadRequestProblem | UnauthorizedProblem | ForbiddenProblem
+      | NotFoundProblem | ConflictProblem | UnknownOutcomeProblem | InternalServerProblem;
+}

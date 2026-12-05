@@ -968,6 +968,7 @@ pub mod admin_sod;
 pub mod blob_retention;
 pub mod health_alerts;
 pub mod platform;
+mod switch_observer;
 mod platform_airgap;
 mod platform_deploy;
 mod platform_input;

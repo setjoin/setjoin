@@ -526,6 +526,15 @@ BEGIN
   END LOOP;
 END $$;
 
+-- Governance readiness is a bounded worker observation, independent of core health.
+DO $$
+BEGIN
+  IF to_regclass('public.switch_sidecar_observations') IS NOT NULL THEN
+    REVOKE ALL ON TABLE public.switch_sidecar_observations FROM PUBLIC, setjoin_app, setjoin_worker;
+    GRANT SELECT, INSERT, UPDATE ON TABLE public.switch_sidecar_observations TO setjoin_worker;
+  END IF;
+END $$;
+
 -- Mark-and-Sweep S3 Blob GC companion tables (V292, #550): FORCE RLS with zero policies
 -- and worker-only table/sequence ACLs. The blanket GRANT above re-widens them whenever
 -- this script runs after V292, so the worker-only posture is restated here (idempotent).
