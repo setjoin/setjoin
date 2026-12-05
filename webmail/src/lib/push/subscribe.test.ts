@@ -1,4 +1,6 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
+import { getOrCreateDpopKey, resetDpopKey } from '$lib/auth/dpop';
+import { DEFAULT_TIMEOUT_MS } from '$lib/http';
 import {
 	isPushSupported,
 	permissionState,
@@ -7,7 +9,9 @@ import {
 } from './subscribe';
 import type { SetjoinNativeBridge } from '$lib/native/types';
 
-afterEach(() => {
+afterEach(async () => {
+	vi.useRealTimers();
+	await resetDpopKey();
 	vi.unstubAllGlobals();
 	delete (window as { setjoinNative?: unknown }).setjoinNative;
 });
@@ -47,7 +51,8 @@ describe('registerNativePush (native shell push-MFA)', () => {
 		expect(fetchMock).not.toHaveBeenCalled();
 	});
 
-	it('POSTs provider+token+device_public_key to /auth/device/register', async () => {
+	it('registers the native token and public key with the bound session proof', async () => {
+		await getOrCreateDpopKey();
 		const fetchMock = vi.fn().mockResolvedValue({ ok: true });
 		vi.stubGlobal('fetch', fetchMock);
 		nativeShell();
@@ -56,10 +61,24 @@ describe('registerNativePush (native shell push-MFA)', () => {
 
 		const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
 		expect(url).toBe('/auth/device/register');
+		expect(init.credentials).toBe('include');
+		expect(new Headers(init.headers).get('DPoP')).toBeTruthy();
 		const body = JSON.parse(init.body as string);
 		expect(body.provider).toBe('hms'); // OpenHarmony UA
 		expect(body.push_token).toBe('os-push-token');
 		expect(body.device_public_key).toBe('04deadbeef');
+	});
+
+	it('reports a refused native registration without redirecting the shell', async () => {
+		nativeShell();
+		const location = { href: '/inbox' };
+		vi.stubGlobal('window', { ...window, location });
+		const fetch = vi.fn().mockResolvedValue(new Response(null, { status: 401 }));
+		vi.stubGlobal('fetch', fetch);
+
+		await expect(registerNativePush()).resolves.toBe(false);
+		expect(fetch).toHaveBeenCalledOnce();
+		expect(location.href).toBe('/inbox');
 	});
 });
 
@@ -99,14 +118,15 @@ describe('enablePushNotifications (only ever called from a user click)', () => {
 		expect(await enablePushNotifications()).toBe('unsupported');
 	});
 
-	it('prompts, subscribes, and registers the device on success', async () => {
+	it('prompts, subscribes, and authenticates both push requests', async () => {
+		await getOrCreateDpopKey();
 		const requestPermission = vi.fn().mockResolvedValue('granted');
 		const subscription = { endpoint: 'https://push.example/x', keys: { p256dh: 'a', auth: 'b' } };
 		const subscribe = vi.fn().mockResolvedValue(subscription);
 		const getSubscription = vi.fn().mockResolvedValue(null);
 
 		vi.stubGlobal('Notification', { permission: 'default', requestPermission });
-		vi.stubGlobal('window', { ...window, PushManager: class {} });
+		vi.stubGlobal('PushManager', class {});
 		vi.stubGlobal('navigator', {
 			...navigator,
 			serviceWorker: { ready: Promise.resolve({ pushManager: { getSubscription, subscribe } }) },
@@ -130,10 +150,47 @@ describe('enablePushNotifications (only ever called from a user click)', () => {
 		expect(result).toBe('granted');
 		expect(requestPermission).toHaveBeenCalledOnce();
 		expect(subscribe).toHaveBeenCalledOnce();
+		expect(fetchMock.mock.calls.map(([url]) => url)).toEqual(['/auth/push/vapid-key', '/auth/device/register']);
+		for (const [, init] of fetchMock.mock.calls) {
+			expect(init?.credentials).toBe('include');
+			expect(new Headers(init?.headers).get('DPoP')).toBeTruthy();
+		}
 		const registerCall = fetchMock.mock.calls.find(([url]) => url === '/auth/device/register')!;
 		const body = JSON.parse((registerCall[1] as RequestInit).body as string);
 		expect(body.provider).toBe('webpush');
 		expect(JSON.parse(body.push_token)).toEqual(subscription);
+	});
+
+	it.each([
+		['/auth/push/vapid-key', 'push not configured on this server'],
+		['/auth/device/register', 'failed to register push subscription'],
+	])('reports a failure from %s with the request ID', async (endpoint, message) => {
+		vi.stubGlobal('Notification', { permission: 'granted' });
+		vi.stubGlobal('PushManager', class {});
+		vi.stubGlobal('navigator', {
+			userAgent: 'vitest',
+			serviceWorker: { ready: Promise.resolve({ pushManager: { getSubscription: async () => ({}) } }) },
+		});
+		vi.stubGlobal('fetch', vi.fn(async (url: string) => url === endpoint
+			? new Response(null, { status: 503, headers: { 'x-request-id': 'push-17' } })
+			: Response.json({ vapid_public_key: 'abcd' })));
+
+		await expect(enablePushNotifications()).rejects.toMatchObject({ message, status: 503, requestId: 'push-17' });
+	});
+
+	it('aborts a stalled VAPID lookup at the request deadline', async () => {
+		vi.useFakeTimers();
+		vi.stubGlobal('Notification', { permission: 'granted' });
+		vi.stubGlobal('PushManager', class {});
+		vi.stubGlobal('navigator', { serviceWorker: {} });
+		vi.stubGlobal('fetch', (_url: string, init: RequestInit) =>
+			new Promise((_resolve, reject) => {
+				init.signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')));
+			}));
+
+		const result = expect(enablePushNotifications()).rejects.toMatchObject({ name: 'AbortError' });
+		await vi.advanceTimersByTimeAsync(DEFAULT_TIMEOUT_MS);
+		await result;
 	});
 
 	it('returns denied (not throw) when the user dismisses the native prompt', async () => {

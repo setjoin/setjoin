@@ -1,5 +1,7 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, onTestFinished } from 'vitest';
 import { stubFetchRoutes } from '$lib/test-utils';
+import { getOrCreateDpopKey, resetDpopKey } from '$lib/auth/dpop';
+import { DEFAULT_TIMEOUT_MS } from '$lib/http';
 import { installWipeHandler, installCapsHandler } from './wipe';
 import { __handleRawMessage } from '../jmap/websocket';
 import { offline } from './state.svelte';
@@ -111,6 +113,66 @@ describe('offline.wipe self-wipe (offline-core mail store target)', () => {
 		expect(postAck).toHaveBeenCalledWith(42);
 		expect(logout).toHaveBeenCalledOnce();
 		off();
+	});
+
+	it('sends a signed keepalive acknowledgement for the wiped device', async () => {
+		await getOrCreateDpopKey();
+		onTestFinished(resetDpopKey);
+		nativeBridge(42);
+		const fetch = stubFetchRoutes([['/api/offline/wipe-ack', {}]]);
+		const logout = vi.fn();
+		onTestFinished(installWipeHandler({ logout }));
+
+		__handleRawMessage(JSON.stringify({ type: 'offline.wipe', deviceId: 42 }));
+		await vi.waitFor(() => expect(fetch).toHaveBeenCalledOnce());
+		const [url, init] = fetch.mock.calls[0];
+		expect(url).toBe('/api/offline/wipe-ack');
+		expect(init).toMatchObject({ method: 'POST', credentials: 'include', keepalive: true });
+		expect(JSON.parse(String(init?.body))).toEqual({ device_id: 42 });
+		expect(new Headers(init?.headers).get('DPoP')).toBeTruthy();
+		expect(logout).toHaveBeenCalledOnce();
+	});
+
+	it('keeps the security-event destination when the server refuses the acknowledgement', async () => {
+		nativeBridge(42);
+		const location = { href: '/inbox' };
+		vi.stubGlobal('window', { ...window, location });
+		onTestFinished(() => { vi.unstubAllGlobals(); });
+		vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(null, { status: 401 })));
+		const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+		onTestFinished(() => { error.mockRestore(); });
+		onTestFinished(installWipeHandler({ logout: () => { location.href = '/security-event?reason=remote-wipe'; } }));
+
+		__handleRawMessage(JSON.stringify({ type: 'offline.wipe', deviceId: 42 }));
+		await vi.waitFor(() => expect(error).toHaveBeenCalledWith(
+			'offline wipe: server ack failed (wipe_acked_at not set)',
+			expect.objectContaining({ status: 401 }),
+		));
+		expect(location.href).toBe('/security-event?reason=remote-wipe');
+	});
+
+	it('logs out immediately and reports a stalled acknowledgement at its deadline', async () => {
+		vi.useFakeTimers();
+		onTestFinished(() => { vi.useRealTimers(); });
+		nativeBridge(42);
+		const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+		onTestFinished(() => { error.mockRestore(); });
+		vi.stubGlobal('fetch', (_url: string, init: RequestInit) =>
+			new Promise((_resolve, reject) => {
+				init.signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')));
+			}));
+		const logout = vi.fn();
+		onTestFinished(installWipeHandler({ logout }));
+
+		__handleRawMessage(JSON.stringify({ type: 'offline.wipe', deviceId: 42 }));
+		await vi.advanceTimersByTimeAsync(0);
+		expect(logout).toHaveBeenCalledOnce();
+		expect(error).not.toHaveBeenCalled();
+		await vi.advanceTimersByTimeAsync(DEFAULT_TIMEOUT_MS);
+		expect(error).toHaveBeenCalledWith(
+			'offline wipe: server ack failed (wipe_acked_at not set)',
+			expect.objectContaining({ name: 'AbortError' }),
+		);
 	});
 
 	it('logs unexpected rejections inside the wipe handler instead of leaving unhandled rejections', async () => {

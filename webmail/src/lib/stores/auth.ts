@@ -6,7 +6,7 @@ import { createEdgeClient, EDGE_DEFAULT_ALLOW_STATUSES } from '$lib/edge/client'
 import { loadSessionStore, jmapSession } from '$lib/stores/session';
 import type { ConsoleId } from '$lib/admin/consoles';
 import { getOrCreateDpopKey, rememberAccessTokenForProofs, onRecoveredAccessTokenRotation } from '$lib/auth/dpop';
-import { Base64UrlDecodeError, base64urlToBuffer, bufferToBase64url } from '$lib/util/base64url';
+import { Base64UrlDecodeError, base64urlToBuffer, bufferToBase64url } from '$lib/utils/base64url';
 import { disconnect } from '$lib/jmap/websocket';
 import { resetJmapAuthContext } from '$lib/jmap/client';
 import {
