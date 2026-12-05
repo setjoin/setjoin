@@ -4,19 +4,29 @@ use serde_json::{json, Value};
 use setjoin_authz::principals::{MutateCapability, ReadCapability, TxFactory, UserPrincipal};
 use setjoin_pg::{CommandOutcome, StatementFailure};
 
+#[derive(Default)]
 pub struct SyncPut {
     pub opt_in: Option<bool>,
     pub window_days: Option<i64>,
-    pub background: bool,
-    pub network: String,
-    pub prefetch: String,
+    pub background: Option<bool>,
+    pub network: Option<String>,
+    pub prefetch: Option<String>,
 }
 
-pub fn valid(p: &SyncPut) -> bool {
-    p.opt_in.is_some() == p.window_days.is_some()
-        && p.window_days.is_none_or(|days| days >= 0)
-        && matches!(p.network.as_str(), "never" | "unmetered" | "any")
-        && matches!(p.prefetch.as_str(), "never" | "unmetered" | "always")
+impl SyncPut {
+    pub fn valid(&self) -> bool {
+        if self.network.is_none() && self.prefetch.is_none() && self.background.is_none() {
+            return self.opt_in.is_some() && self.window_days.is_none();
+        }
+        self.opt_in.is_some() == self.window_days.is_some()
+            && self.window_days.is_none_or(|days| days >= 0)
+            && self.background.is_some()
+            && matches!(self.network.as_deref(), Some("never" | "unmetered" | "any"))
+            && matches!(
+                self.prefetch.as_deref(),
+                Some("never" | "unmetered" | "always")
+            )
+    }
 }
 
 pub async fn unlock_methods(factory: &TxFactory) -> Result<[bool; 2], StatementFailure> {
@@ -111,9 +121,11 @@ pub async fn put(
             p.window_days
                 .map(|value| value.to_string())
                 .unwrap_or_default(),
-            p.background,
-            p.network,
-            p.prefetch
+            p.background
+                .map(|value| value.to_string())
+                .unwrap_or_default(),
+            p.network.as_deref().unwrap_or_default(),
+            p.prefetch.as_deref().unwrap_or_default()
         ),
     );
     factory

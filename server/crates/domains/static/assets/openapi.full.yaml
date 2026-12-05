@@ -13452,8 +13452,10 @@ components:
     OfflineSyncPreferencesRequest:
       type: object
       additionalProperties: false
-      required: [backgroundSyncEnabled, automaticNetwork, attachmentPrefetch]
-      dependentRequired: { optIn: [windowDays], windowDays: [optIn] }
+      oneOf:
+        - { required: [optIn], maxProperties: 1 }
+        - required: [backgroundSyncEnabled, automaticNetwork, attachmentPrefetch]
+          dependentRequired: { optIn: [windowDays], windowDays: [optIn] }
       properties:
         optIn: { type: boolean }
         windowDays: { type: integer, minimum: 0 }
@@ -13476,8 +13478,9 @@ components:
         requested:
           type: object
           additionalProperties: false
-          required: [automaticNetwork, attachmentPrefetch, backgroundSyncEnabled]
+          required: [automaticNetwork, attachmentPrefetch, backgroundSyncEnabled, optIn]
           properties:
+            optIn: { type: boolean }
             backgroundSyncEnabled: { type: boolean }
             automaticNetwork: { type: string, enum: [never, unmetered, any] }
             attachmentPrefetch: { type: string, enum: [never, unmetered, always] }

@@ -594,7 +594,7 @@ fn project_offline_policy_contract(obs: &mut Value) {
         let revised = if obs["request"]["path"] == "/admin/offline/policy-preview" {
             // The preview fixture registers its device with background sync enabled.
             revised.replace(r#""requested": {"automaticNetwork": "unmetered", "attachmentPrefetch": "never"}"#,
-                r#""requested": {"automaticNetwork": "unmetered", "attachmentPrefetch": "never", "backgroundSyncEnabled": true}"#)
+                r#""requested": {"optIn": false, "automaticNetwork": "unmetered", "attachmentPrefetch": "never", "backgroundSyncEnabled": true}"#)
         } else {
             revised
         };
