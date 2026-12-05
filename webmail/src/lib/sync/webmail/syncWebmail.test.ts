@@ -11,18 +11,12 @@ import {
 import { InboxStore } from '$lib/stores/inboxStore.svelte';
 import { ChatStore } from '$lib/chat/store.svelte';
 import type { ChatMessage, ChatReplay } from '$lib/chat/api';
-import {
-	__resetBootForTests,
-	composeOfflineCoordinatorForSession,
-	getSharedCriticalActivity,
-	hasActiveOfflineCoordinator,
-} from '$lib/offline/boot';
-import { MailPageCapacityError } from '$lib/offline/mailPagePersistence';
+import { getSharedCriticalActivity, resetSharedCriticalActivityForTests } from '$lib/offline/criticalScope';
 import { SyncCoordinator } from '../core/coordinator.js';
 import { WebmailWakeupTransport } from './transport';
 import { getWebmailSyncCoordinator, resetWebmailSyncRuntimeForTests } from './runtime.svelte';
 import { createInboxSyncAdapter, createJmapRefreshAdapter } from './adapters/jmapOnline';
-import { createOfflineMailSyncAdapter, executeSecurityOfflineWipe } from './adapters/offlineMail';
+import { executeSecurityOfflineWipe } from './adapters/offlineMail';
 import { createChatChannelSyncAdapter } from './adapters/chatOnline';
 import { createDriveOnlineSyncAdapter } from './adapters/driveOnline';
 
@@ -118,7 +112,7 @@ describe('Webmail SyncCoordinator integration (#555)', () => {
 		vi.stubGlobal('EventSource', FakeEventSource as unknown as typeof EventSource);
 		vi.spyOn(console, 'warn').mockImplementation(() => {});
 		vi.spyOn(console, 'error').mockImplementation(() => {});
-		__resetBootForTests();
+		resetSharedCriticalActivityForTests();
 		resetWebmailSyncRuntimeForTests();
 		disconnectGuestEventSource();
 	});
@@ -126,7 +120,7 @@ describe('Webmail SyncCoordinator integration (#555)', () => {
 	afterEach(() => {
 		disconnectGuestEventSource();
 		resetWebmailSyncRuntimeForTests();
-		__resetBootForTests();
+		resetSharedCriticalActivityForTests();
 		vi.restoreAllMocks();
 		vi.unstubAllGlobals();
 	});
@@ -384,59 +378,8 @@ describe('Webmail SyncCoordinator integration (#555)', () => {
 		coord.dispose();
 	});
 
-	it('preserves E4-I default-inertness (syncQoS absent/off) + shared CriticalActivityCounter + offline.wipe fail-closed deviceId targeting', async () => {
-		// syncQoS absent → offline coordinator stays completely inert.
-		const cleanup = composeOfflineCoordinatorForSession(
-			{ effectiveCapabilities: {} },
-			{ email: 'a@example.com', isAdmin: false, hasMailbox: true, userId: 1 },
-		);
-		expect(cleanup).toBeUndefined();
-		expect(hasActiveOfflineCoordinator()).toBe(false);
-
-		// Runtime shares the exact same CriticalActivityCounter instance as offline/boot.ts.
+	it('keeps targeted offline wipes independent of critical activity', async () => {
 		const sharedCritical = getSharedCriticalActivity();
-		const runtimeCoord = getWebmailSyncCoordinator('member');
-		expect(runtimeCoord).toBeDefined();
-
-		// Default adapter path stays inert when boot has no composition (zero jobs enqueued).
-		runtimeCoord.register(createOfflineMailSyncAdapter({ mailboxScopeId: 'primary' }));
-		runtimeCoord.handleWakeup({ scopeKind: 'mailbox', scopeId: 'primary', seq: 1 });
-		await runtimeCoord.flush();
-		expect(hasActiveOfflineCoordinator()).toBe(false);
-
-		// When an ingest seam is supplied (composed coordinator), wakeups route through it.
-		const ingestSpy = vi.fn();
-		const activeCoord = new SyncCoordinator({ critical: sharedCritical });
-		activeCoord.register(
-			createOfflineMailSyncAdapter({
-				mailboxScopeId: 'primary',
-				ingestPushTrigger: ingestSpy,
-			}),
-		);
-		activeCoord.handleWakeup({ scopeKind: 'mailbox', scopeId: 'primary', seq: 2 });
-		await activeCoord.flush();
-		expect(ingestSpy).toHaveBeenCalledTimes(1);
-		activeCoord.dispose();
-
-		// MailPageCapacityError does not retry-loop.
-		const onCap = vi.fn();
-		const capCoord = new SyncCoordinator({ critical: sharedCritical });
-		const capIngest = vi.fn(() => {
-			throw new MailPageCapacityError(false);
-		});
-		capCoord.register(
-			createOfflineMailSyncAdapter({
-				mailboxScopeId: 'primary',
-				ingestPushTrigger: capIngest,
-				onCapacityExceeded: onCap,
-			}),
-		);
-		capCoord.trigger({ kind: 'mailbox', id: 'primary' });
-		await capCoord.flush();
-		expect(capIngest).toHaveBeenCalledTimes(1);
-		expect(onCap).toHaveBeenCalledOnce();
-		expect(capCoord.getState('offline-mail:primary', { kind: 'mailbox', id: 'primary' })?.storageFull).toBe(true);
-
 		// offline.wipe fail-closed deviceId targeting:
 		// 1. Sibling device no-ops.
 		const wipeDb = vi.fn(async () => {});
@@ -484,7 +427,6 @@ describe('Webmail SyncCoordinator integration (#555)', () => {
 		expect(matched).toBe(true);
 		expect(order).toEqual(['abort', 'wipe:mail', 'logout']);
 
-		capCoord.dispose();
 	});
 
 	it('Drive online adapter handles HTTP 409 full resync, subtreeAnchorId reload, and full-space revoke eviction', async () => {

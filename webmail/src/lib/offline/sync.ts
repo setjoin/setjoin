@@ -224,20 +224,9 @@ export async function syncWindow(opts: {
   });
 }
 
-let debounceTimer: ReturnType<typeof setTimeout> | null = null;
-let pendingWindow: OfflineWindow = DEFAULT_OFFLINE_WINDOW;
-
-// Debounced/coalesced owner-gated resync (review P2). Bound to the window;
-// "All" leans on open-time caching, not full prefetch.
-// ponytail: module-level timer — single debounce slot; multi-caller coalesce is
-// the intent. Reset path: page reload (no cancel API needed for now).
-export function requestSync(window: OfflineWindow = pendingWindow): void {
-  pendingWindow = window;
-  if (debounceTimer) clearTimeout(debounceTimer);
-  debounceTimer = setTimeout(() => {
-    debounceTimer = null;
-    void syncWindow({ window: pendingWindow });
-  }, 250);
+// Explicit refresh uses the same coalescing, page budgets and revocation fence as push.
+export function requestSync(): void {
+  void import("./boot").then(({ refreshOfflineMail }) => refreshOfflineMail());
 }
 
 // JmapClient shape consumed by syncDelta — matches Part B's real Email/changes endpoint.
@@ -341,7 +330,7 @@ export async function syncDelta(
       // the #1a windowed full-resync. Dynamic self-import routes through the module
       // namespace so vi.spyOn(syncMod, 'syncWindow') intercepts it in tests.
       const { syncWindow: sw } = await import("./sync");
-      await sw({ window: pendingWindow });
+      await sw({ window: DEFAULT_OFFLINE_WINDOW });
       // §8.5 step 3: sw() sets emailState='' (or is mocked in tests). Either way,
       // re-anchor immediately so the NEXT syncDelta is incremental — without this,
       // every subsequent call hits BZ011 again (permanent full-resync loop).

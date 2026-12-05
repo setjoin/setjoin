@@ -61,6 +61,7 @@ function reconstructFile(res: PickedFile): File {
 export function buildBridge(invoke: Invoke) {
   return {
     version: BRIDGE_VERSION,
+    networkCost: async () => await invoke('network_cost') as 'metered' | 'unmetered' | 'unknown',
     capabilities: [...DESKTOP_CAPABILITIES],
 
     // Desktop has no mobile push / platform biometric — honest answers.

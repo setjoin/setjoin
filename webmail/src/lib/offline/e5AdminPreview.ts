@@ -24,10 +24,9 @@ export interface E5PreviewProjection {
 	allowed: boolean;
 	approvalState: string;
 	maxOfflineDays: number;
-	syncMode: 'off' | 'observe' | 'execute';
 	backgroundAllowed: boolean;
 	requested: { automaticNetwork: string; attachmentPrefetch: string };
-	effective: { automaticNetwork: string; attachmentPrefetch: string; opportunisticRequiresCharging: boolean };
+	effective: { automaticNetwork: string; attachmentPrefetch: string };
 	sources: {
 		automaticNetwork?: { policyId?: string; scope?: string };
 		attachmentPrefetch?: { policyId?: string; scope?: string };
@@ -73,7 +72,6 @@ export function parsePreviewProjection(value: unknown): E5PreviewProjection | nu
 	if (typeof qos !== 'object' || qos === null) return null;
 	const q = qos as Record<string, unknown>;
 	if (q.schemaVersion !== 1) return null;
-	if (q.mode !== 'off' && q.mode !== 'observe' && q.mode !== 'execute') return null;
 	if (typeof q.backgroundAllowed !== 'boolean') return null;
 	const requested = q.requested;
 	const effective = q.effective;
@@ -85,7 +83,6 @@ export function parsePreviewProjection(value: unknown): E5PreviewProjection | nu
 		|| (req.attachmentPrefetch !== 'never' && req.attachmentPrefetch !== 'unmetered' && req.attachmentPrefetch !== 'always')
 		|| (eff.automaticNetwork !== 'never' && eff.automaticNetwork !== 'unmetered' && eff.automaticNetwork !== 'any')
 		|| (eff.attachmentPrefetch !== 'never' && eff.attachmentPrefetch !== 'unmetered' && eff.attachmentPrefetch !== 'always')
-		|| typeof eff.opportunisticRequiresCharging !== 'boolean'
 	) return null;
 	if (typeof raw.allowed !== 'boolean' || typeof raw.approvalState !== 'string' || typeof raw.maxOfflineDays !== 'number') return null;
 
@@ -119,13 +116,11 @@ export function parsePreviewProjection(value: unknown): E5PreviewProjection | nu
 		allowed: raw.allowed,
 		approvalState: raw.approvalState,
 		maxOfflineDays: raw.maxOfflineDays,
-		syncMode: q.mode,
 		backgroundAllowed: q.backgroundAllowed,
 		requested: { automaticNetwork: req.automaticNetwork, attachmentPrefetch: req.attachmentPrefetch },
 		effective: {
 			automaticNetwork: eff.automaticNetwork,
 			attachmentPrefetch: eff.attachmentPrefetch,
-			opportunisticRequiresCharging: eff.opportunisticRequiresCharging,
 		},
 		sources,
 	};

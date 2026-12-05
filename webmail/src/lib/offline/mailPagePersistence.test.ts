@@ -11,8 +11,8 @@ import { createMailPagePersistence, mailPageStatements, MailPageCapacityError } 
 import { createSyncDeltaStep, createSyncWindowStep } from './steps';
 import { admitBatch, DEFAULT_BATCH_BUDGET } from './nativeBatch';
 import type { SyncCheckpoint } from './work-contract';
-import { createCoordinator } from './coordinator';
-import { HARNESS_EXECUTE_POLICY, HARNESS_NOMINAL_SNAPSHOT } from '$lib/native/testing/backgroundWorkHarness';
+import { SyncCoordinator } from '$lib/sync/core/coordinator';
+import { createOfflineMailSyncAdapter } from '$lib/sync/webmail/adapters/offlineMail';
 
 const databases: DatabaseSync[] = [];
 afterEach(() => { for (const db of databases.splice(0)) db.close(); });
@@ -36,6 +36,7 @@ async function fixture() {
 	const controls: { before?: () => void; failStatement?: number; failCommit?: boolean } = {};
 	const batches: NativeBatchStatement[][] = [];
 	const bridge = {
+		isOpen: async () => true,
 		query: async (_app: string, sql: string, params: unknown[] = []) => sqlite.prepare(sql).all(...params as never[]),
 		exec: async (_app: string, sql: string, params: unknown[] = []) => Number(sqlite.prepare(sql).run(...params as never[]).changes),
 		transactionBatch: async (_app: string, statements: readonly NativeBatchStatement[]) => {
@@ -254,21 +255,21 @@ describe('CQ-DP1 native page/checkpoint composition on real SQLite', () => {
 	it('records one finite nonretryable storage refusal through the actual coordinator', async () => {
 		const f = await fixture();
 		let fetched = 0;
-		const step = createSyncDeltaStep({
-			emailChanges: async () => { fetched++; return { newState: '1', hasMoreChanges: false, created: ['huge'], updated: [], destroyed: [] }; },
-			emailGet: async ({ ids }) => ({ list: ids.length ? [{ ...email('huge'), subject: '界'.repeat(360_000) }] : [], state: '0' }),
-		}, { nowMonoMs: () => 10_000 });
-		const coordinator = createCoordinator({
-			clock: { nowMonoMs: () => 10_000, nowUtcMs: () => 1_001 }, random: () => 0.5,
-			policy: { readPolicy: async () => HARNESS_EXECUTE_POLICY },
-			capability: { readCapability: async () => ({ snapshot: HARNESS_NOMINAL_SNAPSHOT, epoch: 0, receivedMonoMs: 10_000 }) },
-			store: f.store, jobs: f.jobs, deltaStep: step, windowStep: step,
+		const coordinator = new SyncCoordinator();
+		const adapter = createOfflineMailSyncAdapter({
+			mailboxScopeId: job.accountId, maySync: () => true, maxOfflineDays: 30,
+			jobs: f.jobs, store: f.store,
+			client: {
+				emailQuery: async () => ({ ids: [] }),
+				emailChanges: async () => { fetched++; return { newState: '1', hasMoreChanges: false, created: ['huge'], updated: [], destroyed: [] }; },
+				emailGet: async ({ ids }) => ({ list: ids.length ? [{ ...email('huge'), subject: '界'.repeat(360_000) }] : [], state: '0' }),
+			},
 		});
+		coordinator.register(adapter);
 		try {
-			await coordinator.ingestTrigger({ kind: 'reconnect', accountId: job.accountId, generation: 1 });
-			await coordinator.runDueWork(); await coordinator.runDueWork();
-			expect(await coordinator.readJobResult('opt-reconnect-account-1')).toMatchObject({ kind: 'committed',
-				result: { state: 'failed', error: { code: 'storage', retryable: false } } });
+			coordinator.trigger(adapter.scope);
+			await coordinator.flush();
+			expect(coordinator.getState(adapter.consumerId, adapter.scope)?.storageFull).toBe(true);
 			expect(fetched).toBe(1);
 			expect(await f.store.getMessage('huge')).toBeNull();
 		} finally { coordinator.dispose(); }

@@ -1,9 +1,10 @@
-import { subscribeControl } from '../jmap/websocket';
+import { jmapSession } from '../stores/session';
+import type { JmapSession } from '../types/jmap';
+import { subscribeControl, subscribeReconnect } from '../jmap/websocket';
 import { httpRequest } from '../http';
 import { getNative, isNative, hasCapability } from '../native';
 import { NATIVE_DB_APP_KEYS, type NativeDbAppKey } from '../native/types';
 import { readOwnDeviceId } from '../native/deviceId';
-import { drainActiveOfflineCoordinator, hasActiveOfflineCoordinator } from './boot';
 import {
 	getPreWipeHooks,
 	registerPreWipeHook,
@@ -132,7 +133,7 @@ export function installWipeHandler(deps: WipeDeps): () => void {
 		const releases: PreWipeRelease[] = [];
 		try {
 			const registeredHooks = getPreWipeHooks();
-			if (deps.beforeWipe || registeredHooks.length > 0 || hasActiveOfflineCoordinator()) {
+			if (deps.beforeWipe || registeredHooks.length > 0) {
 				const hookPromises: Array<Promise<PreWipeRelease | void>> = [];
 				if (deps.beforeWipe) {
 					hookPromises.push(Promise.resolve().then(() => deps.beforeWipe!()));
@@ -140,19 +141,13 @@ export function installWipeHandler(deps: WipeDeps): () => void {
 				for (const hook of registeredHooks) {
 					hookPromises.push(Promise.resolve().then(() => hook()));
 				}
-				const extraAborts: Array<Promise<unknown>> = [];
-				if (hasActiveOfflineCoordinator()) {
-					extraAborts.push(drainActiveOfflineCoordinator());
-				}
 				const settled = await Promise.allSettled(hookPromises);
 				for (const item of settled) {
 					if (item.status === 'fulfilled' && typeof item.value === 'function') {
 						releases.push(item.value);
 					}
 				}
-				if (extraAborts.length > 0) {
-					await Promise.allSettled(extraAborts);
-				}
+
 			}
 
 			try {
@@ -215,20 +210,33 @@ export function installCapsHandler(deps?: {
 				{ ...init, loginRedirect: null },
 			));
 
+	let generation = 0;
 	async function applyCaps(): Promise<void> {
+		const request = ++generation;
+		offline.capsAllowed = false;
 		try {
-			const res = await doFetch('/api/user/offline/caps', { credentials: 'include' });
+			const res = await doFetch('/.well-known/jmap', { credentials: 'include' });
 			if (!res.ok) return;
-			const c = (await res.json()) as OfflineCaps;
-			offline.capsAllowed = c.allowed;
-			offline.watermarkEnabled = c.watermark ?? false;
-		} catch {
-			// best-effort: caps stay at last known value on transient failure
-		}
+			const session = await res.json() as JmapSession;
+			if (request !== generation) return;
+			const c = session.effectiveCapabilities?.offline as OfflineCaps | undefined;
+			offline.capsAllowed = c?.allowed === true;
+			offline.watermarkEnabled = c?.watermark === true;
+			jmapSession.update(current => {
+				const primary = current?.primaryAccounts?.['urn:ietf:params:jmap:mail'];
+				if (!primary || primary !== session.primaryAccounts?.['urn:ietf:params:jmap:mail']) return current;
+				return { ...current!, effectiveCapabilities: session.effectiveCapabilities };
+			});
+		} catch { /* Admission stays closed until discovery succeeds. */ }
 	}
-
-	void applyCaps(); // ponytail: bootstrap watermark + allowed on load, not just on push
-	return subscribeControl('capsChanged', () => {
-		void applyCaps();
-	});
+	const refresh = () => { void applyCaps(); };
+	refresh();
+	const stopCaps = subscribeControl('capsChanged', refresh);
+	const stopReconnect = subscribeReconnect(refresh);
+	return () => {
+		generation++;
+		stopCaps();
+		stopReconnect();
+		offline.capsAllowed = false;
+	};
 }

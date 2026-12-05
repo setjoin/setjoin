@@ -59,6 +59,29 @@ describe('bounded sync delta step', () => {
 		expect(walked.checkpoint.cursor).toBe('delta:state:43');
 	});
 
+	it('retains the tail of a server change group larger than the remaining record budget', async () => {
+		const opts = options(createMemoryOfflineStore(), { version: 1, cursor: 'delta:state:8' });
+		const requested: string[][] = [];
+		const step = createSyncDeltaStep({
+			emailChanges: async ({ maxChanges }) => {
+				expect(maxChanges).toBe(2);
+				return { newState: '9', hasMoreChanges: false, created: ['a','b','c'], updated: [], destroyed: ['d'] };
+			},
+			emailGet: async ({ ids }) => {
+				requested.push(ids);
+				return { state: '9', list: ids.map((id) => email(id, '2026-01-01T00:00:00Z')) };
+			},
+		});
+		const limited = { ...opts, budget: { ...opts.budget, maxRecords: 2 } };
+		let page = await step(limited);
+		expect(page.outcome).toBe('partial');
+		do {
+			page = await step({ ...limited, checkpoint: page.checkpoint });
+		} while (page.outcome === 'partial');
+		expect(requested).toEqual([['a','b'], ['c']]);
+		expect(page.checkpoint.cursor).toBe('delta:state:9');
+	});
+
 	it('never advances the cursor past records that were not applied', async () => {
 		const store = createMemoryOfflineStore();
 		store.failNextMerge(new Error('local write failed'));

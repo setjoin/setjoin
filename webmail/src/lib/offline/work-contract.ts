@@ -218,7 +218,7 @@ export interface SyncStepOptions {
 	accountId: string;
 	signal: AbortSignal;
 	budget: {
-		maxRecords: 64;
+		maxRecords: number;
 		maxBytes: number;
 		deadlineMonoMs: number;
 	};

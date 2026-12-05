@@ -233,6 +233,7 @@ export function createSyncDeltaStep(
 	const nowMonoMs = options.nowMonoMs ?? defaultStepClock();
 	const step: SyncStep = async (opts) => {
 		const { store, accountId, signal, budget, checkpoint } = opts;
+		const limit = Math.min(MAX_RECORDS_PER_STEP, budget.maxRecords);
 		void accountId;
 		// E4-I r9 Astra correction: the abort/deadline guard precedes EVERY
 		// network call — including the initial Email/get re-anchor below,
@@ -254,7 +255,7 @@ export function createSyncDeltaStep(
 		// re-fetching metadata with nothing appliable only spun the dispatch
 		// until the time deadline. With no anchor committed yet, the returned
 		// null cursor makes the next refilled dispatch re-anchor.
-		if (budget.maxBytes <= 0) {
+		if (budget.maxBytes <= 0 || limit <= 0) {
 			return {
 				checkpoint: checkpoint ?? { version: 1, cursor: null },
 				progress: { done: 0, chargedUnits: 0, appliedBytes: 0 },
@@ -293,12 +294,12 @@ export function createSyncDeltaStep(
 		if (page) {
 			newState = page.state;
 			hasMoreChanges = page.hasMoreChanges;
-			fetchIds = page.pending.slice(0, MAX_RECORDS_PER_STEP);
+			fetchIds = page.pending;
 			destroyedIds = page.destroyed;
 		} else {
 			let changes;
 			try {
-				changes = await client.emailChanges({ sinceState: sinceState as string, maxChanges: MAX_RECORDS_PER_STEP }, { signal });
+				changes = await client.emailChanges({ sinceState: sinceState as string, maxChanges: limit }, { signal });
 			} catch (error) {
 				if (isCannotCalculateChanges(error)) {
 					// The server cannot anchor this delta state: report the blocked
@@ -323,7 +324,7 @@ export function createSyncDeltaStep(
 			}
 			newState = changes.newState;
 			hasMoreChanges = changes.hasMoreChanges;
-			fetchIds = [...changes.created, ...changes.updated].slice(0, MAX_RECORDS_PER_STEP);
+			fetchIds = [...changes.created, ...changes.updated];
 			destroyedIds = changes.destroyed;
 		}
 		let done = 0;
@@ -338,7 +339,7 @@ export function createSyncDeltaStep(
 			// (E4-I r6 Astra correction); the per-record ceiling still bounds
 			// what the page may apply.
 			const pending = await pendingMessageIds(store);
-			const got = await client.emailGet({ ids: fetchIds, properties: METADATA_PROPS }, { signal });
+			const got = await client.emailGet({ ids: fetchIds.slice(0, limit), properties: METADATA_PROPS }, { signal });
 			let appliedIndex = 0;
 			for (const email of got.list) {
 				if (signal.aborted || nowMonoMs() >= budget.deadlineMonoMs) {
@@ -392,7 +393,7 @@ export function createSyncDeltaStep(
 				chargedUnits += 1;
 				appliedIndex += 1;
 			}
-			const remaining = got.list.slice(appliedIndex).map((email) => email.id);
+			const remaining = [...got.list.slice(appliedIndex).map((email) => email.id), ...fetchIds.slice(limit)];
 			if (remaining.length > 0 || destroyedIds.length > 0) {
 				// Not every record of this changes page resolved: carry the
 				// remainder forward on the page cursor.
@@ -411,7 +412,7 @@ export function createSyncDeltaStep(
 				};
 			}
 		}
-		for (const id of destroyedIds) {
+		for (const id of destroyedIds.slice(0, limit)) {
 			if (signal.aborted || nowMonoMs() >= budget.deadlineMonoMs) {
 				break;
 			}
@@ -483,6 +484,7 @@ export function createSyncWindowStep(
 	const sort = [{ property: 'receivedAt', isAscending: false }] as const;
 	const step: SyncStep = async (opts) => {
 		const { store, accountId, signal, budget, checkpoint } = opts;
+		const limit = Math.min(MAX_RECORDS_PER_STEP, budget.maxRecords);
 		void accountId;
 		if (signal.aborted || budget.deadlineMonoMs - nowMonoMs() <= 0) {
 			return {
@@ -496,7 +498,7 @@ export function createSyncWindowStep(
 		// query used to run before the zero-budget check, so an exhausted or
 		// non-fitting remainder re-queried every dispatch loop until the time
 		// deadline). The unchanged position cursor carries the remainder.
-		if (budget.maxBytes <= 0) {
+		if (budget.maxBytes <= 0 || limit <= 0) {
 			return {
 				checkpoint: checkpoint ?? { version: 1, cursor: null },
 				progress: { done: 0, chargedUnits: 0, appliedBytes: 0 },
@@ -515,7 +517,7 @@ export function createSyncWindowStep(
 		const { ids } = await client.emailQuery(
 			filter,
 			sort as never,
-			MAX_RECORDS_PER_STEP,
+			limit,
 			cursor?.position ?? 0,
 			{ signal },
 		);
@@ -603,7 +605,7 @@ export function createSyncWindowStep(
 		return {
 			checkpoint: committed,
 			progress: { done, chargedUnits, appliedBytes: bytesApplied },
-			outcome: ids.length < MAX_RECORDS_PER_STEP ? 'complete' : 'partial',
+			outcome: ids.length < limit ? 'complete' : 'partial',
 		};
 	};
 	return markBoundedSyncStep(step);

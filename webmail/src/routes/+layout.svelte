@@ -46,9 +46,8 @@
     type TourHostContext,
   } from '$lib/onboarding/host';
   import { installWipeHandler, installCapsHandler } from '$lib/offline/wipe';
-  import { composeOfflineCoordinatorForSession } from '$lib/offline/boot';
+  import { registerOfflineMail } from '$lib/offline/boot';
   import { getWebmailSyncCoordinator } from '$lib/sync/webmail/runtime.svelte';
-  import { createOfflineMailSyncAdapter } from '$lib/sync/webmail/adapters/offlineMail';
   import { createAgentPendingSyncAdapter } from '$lib/sync/webmail/adapters/agentPending';
   import { installPushActionHandler } from '$lib/native/pushAction.svelte';
   import { installServiceWorkerGenerationCoordinator, type ServiceWorkerGenerationCoordinator } from '$lib/native/sw-coordinator';
@@ -146,25 +145,15 @@
     return installCapsHandler();
   });
 
-  // E4-I production boot composition (lib/offline/boot.ts): composes the real
-  // coordinator ONLY when the session document projects the connectivity flag
-  // pair (`effectiveCapabilities.offline.syncQoS` — the gateway strips the
-  // block unless BOTH feature.offline_mail and feature.connectivity_aware_sync
-  // are ON) with a non-off policy mode — or, harness pairs only, the shell's
-  // bridge seam (SETJOIN_E6_CONNECTIVITY_SYNC_MODE) admits — and the native
-  // shell proves the durable-storage capability. The shipped default (no
-  // syncQoS block, no seam) keeps the coordinator uncomposed with zero
-  // subscriptions. Same session-scoped genre as installCapsHandler above:
-  // cleanup disposes the engine on logout or any session change.
   $effect(() => {
-    if (!$authenticated) return;
-    return composeOfflineCoordinatorForSession($jmapSession, $user);
+    if (!$authenticated || guestSession) return;
+    return registerOfflineMail(getWebmailSyncCoordinator('member'), $jmapSession);
   });
 
   // Wave 2.8 (#555): activate the singleton Webmail SyncCoordinator, install the
   // session-scoped `offline.wipe` control handler (reinstalled cleanly across SPA
   // logout → re-login), evict ANY cached inactive Chat channel on `scope_revoked`,
-  // and register the E4-I default-inert offline-mail adapter for member sessions.
+  // and apply device-targeted wipes.
   $effect(() => {
     if (!$authenticated) return;
     const coord = getWebmailSyncCoordinator(guestSession ? 'guest' : 'member');
@@ -185,11 +174,7 @@
             void logout().finally(() => goto('/security-event?reason=remote-wipe'));
           },
         });
-    const offOfflineMail = guestSession
-      ? null
-      : coord.register(createOfflineMailSyncAdapter({ mailboxScopeId: 'primary' }));
     return () => {
-      offOfflineMail?.();
       offWipe?.();
       offRevoke();
     };
