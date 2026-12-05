@@ -407,9 +407,27 @@ export const changes = (spaceId: number, since: number) =>
 		})
 	) as Promise<DriveChangesResult>;
 
-function readPageBody(encoded: ArrayBuffer, budget: SyncBudget) {
-	if (encoded.byteLength > budget.maxBytes) throw new Error('Drive response exceeds its sync budget');
-	return JSON.parse(new TextDecoder().decode(encoded));
+async function readPageBody(body: ReadableStream<Uint8Array> | null, budget: SyncBudget) {
+	const reader = body?.getReader();
+	if (!reader) throw new Error('Missing Drive sync response');
+	const chunks: Uint8Array[] = [];
+	let bytes = 0;
+	try {
+		for (;;) {
+			const {done, value} = await reader.read();
+			if (done) break;
+			bytes += value.byteLength;
+			if (bytes > budget.maxBytes) {
+				await reader.cancel();
+				throw new Error('Drive response exceeds its sync budget');
+			}
+			chunks.push(value);
+		}
+	} finally { reader.releaseLock(); }
+	const encoded = new Uint8Array(bytes);
+	let offset = 0;
+	for (const chunk of chunks) { encoded.set(chunk, offset); offset += chunk.byteLength; }
+	return {data: JSON.parse(new TextDecoder().decode(encoded)), bytes};
 }
 
 function sequence(value: unknown): number {
@@ -420,24 +438,24 @@ function sequence(value: unknown): number {
 }
 
 export async function changesPage(space: number, since: number, budget: SyncBudget, signal: AbortSignal): Promise<DriveChangesPage> {
-	const encoded = await runDrive(() => driveEdge.GET('/api/drive/changes', {
-		params: {query: {space, since, limit: budget.maxRecords, maxBytes: budget.maxBytes}}, signal, parseAs: 'arrayBuffer',
+	const body = await runDrive(() => driveEdge.GET('/api/drive/changes', {
+		params: {query: {space, since, limit: budget.maxRecords, maxBytes: budget.maxBytes}}, signal, parseAs: 'stream',
 	}));
-	const page = readPageBody(encoded, budget);
+	const {data: page, bytes} = await readPageBody(body, budget);
 	if (!Array.isArray(page.changed) || page.changed.length > budget.maxRecords || typeof page.hasMore !== 'boolean')
 		throw new Error('Invalid Drive change page');
-	return {changed: page.changed, newState: sequence(page.newState), hasMore: page.hasMore, bytes: encoded.byteLength};
+	return {changed: page.changed, newState: sequence(page.newState), hasMore: page.hasMore, bytes};
 }
 
 export async function treePage(space: number, parent: number | null, deleted: boolean, offset: number, budget: SyncBudget, signal: AbortSignal): Promise<DriveTreePage<DriveNode>> {
-	const encoded = await runDrive(() => driveEdge.GET('/api/drive/spaces/{id}/tree', {
+	const body = await runDrive(() => driveEdge.GET('/api/drive/spaces/{id}/tree', {
 		params: {path: {id: space}, query: {parent: parent ?? undefined, deleted: deleted ? '1' : undefined,
-			limit: budget.maxRecords, maxBytes: budget.maxBytes, offset}}, signal, parseAs: 'arrayBuffer',
+			limit: budget.maxRecords, maxBytes: budget.maxBytes, offset}}, signal, parseAs: 'stream',
 	}));
-	const page = readPageBody(encoded, budget);
+	const {data: page, bytes} = await readPageBody(body, budget);
 	if (!Array.isArray(page.nodes) || page.nodes.length > budget.maxRecords || typeof page.hasMore !== 'boolean')
 		throw new Error('Invalid Drive folder page');
-	return {nodes: page.nodes, head: sequence(page.head), hasMore: page.hasMore, bytes: encoded.byteLength};
+	return {nodes: page.nodes, head: sequence(page.head), hasMore: page.hasMore, bytes};
 }
 
 // ── nodes ────────────────────────────────────────────────────────────────

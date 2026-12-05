@@ -825,29 +825,34 @@ fn drive_page_budget(req: &Request<Body>) -> Result<Option<DrivePageBudget>, &'s
 // If the serialized prefix fills the byte allowance, continue from its last visible
 // journal row (or, for tree pages, from the emitted row count).
 fn bounded_drive_reply(
-    mut page: Value,
+    page: Value,
     field: &str,
     max_bytes: usize,
     path: &str,
     c: &RequestContext,
     id: String,
 ) -> Response<Body> {
+    match bounded_drive_body(page, field, max_bytes) {
+        Ok(body) => crate::jmap::reply::response(body, c.identity.proto, id),
+        Err((status, detail)) => problem(status, detail, Some(path), c, id),
+    }
+}
+
+fn bounded_drive_body(
+    mut page: Value,
+    field: &str,
+    max_bytes: usize,
+) -> Result<String, (u16, &'static str)> {
     loop {
         let body = crate::recovery::go_json(&page);
         if body.len() <= max_bytes {
-            return crate::jmap::reply::response(body, c.identity.proto, id);
+            return Ok(body);
         }
         let Some(rows) = page[field].as_array_mut() else {
-            return problem(500, "invalid Drive page", Some(path), c, id);
+            return Err((500, "invalid Drive page"));
         };
         if rows.len() < 2 {
-            return problem(
-                413,
-                "next Drive row exceeds remaining page budget",
-                Some(path),
-                c,
-                id,
-            );
+            return Err((413, "next Drive row exceeds remaining page budget"));
         }
         rows.pop();
         if field == "changed" {
@@ -1289,4 +1294,40 @@ fn problem(
 fn segment(r: &Request<Body>, index: usize) -> Option<String> {
     let raw = r.uri().path().strip_prefix("/api")?.split('/').nth(index)?;
     String::from_utf8(crate::inventory::unescape(raw)).ok()
+}
+
+#[cfg(test)]
+mod drive_page_tests {
+    use super::bounded_drive_body;
+    use serde_json::{json, Value};
+
+    #[test]
+    fn clipped_drive_change_page_resumes_at_the_last_emitted_sequence() {
+        let prefix = json!({"newState":"9","changed":[{"seq":"9","op":"rename"}],"hasMore":true});
+        let bytes = crate::recovery::go_json(&prefix).len();
+        let mut result = prefix.clone();
+        result["newState"] = json!("13");
+        result["hasMore"] = json!(false);
+        result["changed"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"seq":"12","op":"trash"}));
+        let wire = bounded_drive_body(result, "changed", bytes).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&wire).unwrap(), prefix);
+        assert!(wire.len() <= bytes);
+    }
+
+    #[test]
+    fn clipped_drive_tree_keeps_head_and_refuses_an_indivisible_row() {
+        let prefix = json!({"head":"14","nodes":[{"name":"<設計>"}],"hasMore":true});
+        let bytes = crate::recovery::go_json(&prefix).len();
+        let mut result = prefix.clone();
+        result["nodes"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"name":"next"}));
+        let wire = bounded_drive_body(result.clone(), "nodes", bytes).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&wire).unwrap(), prefix);
+        assert_eq!(bounded_drive_body(result, "nodes", 1).unwrap_err().0, 413);
+    }
 }
