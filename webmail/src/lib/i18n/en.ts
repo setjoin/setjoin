@@ -1705,6 +1705,15 @@ const en: Record<string, string> = {
 
   // admin.features
   "admin.features": "Features",
+  "admin.features.categories": "Switch categories",
+  "admin.features.category_unknown": "Unrecognized settings",
+  "admin.features.category_protocol": "Protocols",
+  "admin.features.category_workload": "Workloads",
+  "admin.features.category_security_policy": "Security Policies",
+  "admin.features.readiness_ready": "Ready",
+  "admin.features.readiness_unavailable": "Unavailable",
+  "admin.features.readiness_unknown": "Unknown",
+  "admin.features.sidecar_status": "{name} · {status}",
   "admin.features.title": "Feature Toggles",
   "admin.features.subtitle": "Enable or disable system features",
   "admin.features.toggle": "Toggle",
@@ -1713,7 +1722,7 @@ const en: Record<string, string> = {
   "admin.features.no_features": "No feature toggles available",
   "admin.features.config": "Config",
   "admin.features.runtime_scope":
-    "Stored state and this gateway's effective value. Authentication service state is reported separately.",
+    "Review how each switch affects access and which services it depends on.",
   "admin.features.loading": "Loading features…",
   "admin.features.load_failed": "Failed to load features",
   "admin.features.presets": "Feature presets",

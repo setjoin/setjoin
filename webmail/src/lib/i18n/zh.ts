@@ -1599,6 +1599,15 @@ const zh: Record<string, string> = {
 
   // admin.features
   "admin.features": "功能",
+  "admin.features.categories": "开关类别",
+  "admin.features.category_unknown": "未识别的设置",
+  "admin.features.category_protocol": "协议",
+  "admin.features.category_workload": "工作负载",
+  "admin.features.category_security_policy": "安全策略",
+  "admin.features.readiness_ready": "就绪",
+  "admin.features.readiness_unavailable": "不可用",
+  "admin.features.readiness_unknown": "未知",
+  "admin.features.sidecar_status": "{name} · {status}",
   "admin.features.title": "功能开关",
   "admin.features.subtitle": "启用或禁用系统功能",
   "admin.features.toggle": "切换",
@@ -1607,7 +1616,7 @@ const zh: Record<string, string> = {
   "admin.features.no_features": "无可用功能开关",
   "admin.features.config": "配置",
   "admin.features.runtime_scope":
-    "显示已存储状态及本网关的实际值。身份认证服务状态会单独报告。",
+    "查看各项开关如何影响访问，以及其依赖服务的状态。",
   "admin.features.loading": "正在加载功能…",
   "admin.features.load_failed": "加载功能失败",
   "admin.features.presets": "功能预设",
