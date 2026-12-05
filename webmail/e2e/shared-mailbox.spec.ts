@@ -214,7 +214,7 @@ test.describe('Shared-mailbox use surface @user', () => {
     const response = await read;
     expect(response.ok()).toBe(true);
     expect((await response.json()).methodResponses).toContainEqual([
-      'error', expect.objectContaining({ type: 'accountNotFound' }), expect.any(String),
+      'error', expect.objectContaining({ type: 'urn:ietf:params:jmap:error:accountNotFound' }), expect.any(String),
     ]);
     await expect(page.getByText('You no longer have access to this mailbox')).toBeVisible();
     await expect(message).toHaveCount(0);
