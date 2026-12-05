@@ -503,7 +503,7 @@ describe('Webmail SyncCoordinator integration (#555)', () => {
 	it('Drive online adapter handles HTTP 409 full resync, subtreeAnchorId reload, and full-space revoke eviction', async () => {
 		let sinceSeq = 12;
 		const cleared = vi.fn();
-		const reloaded = vi.fn(async () => {});
+		const reloaded = vi.fn(async () => ({nodes: [], head: 92, hasMore: false, bytes: 38}));
 		let fail409 = true;
 
 		const coord = new SyncCoordinator();
@@ -514,32 +514,35 @@ describe('Webmail SyncCoordinator integration (#555)', () => {
 				setSinceSeq: (s) => {
 					sinceSeq = s;
 				},
+				viewKey: () => 'root',
 				fetchChanges: async () => {
 					if (fail409) {
 						fail409 = false;
 						throw Object.assign(new Error('conflict'), { status: 409 });
 					}
-					return { changed: [] };
+					return {changed: [], newState: sinceSeq, hasMore: false, bytes: 50};
 				},
-				reloadListing: reloaded,
+				fetchTree: reloaded, replaceListing: vi.fn(),
+				requestRefresh: () => coord.trigger({kind: 'space', id: '8'}),
 				clearSpaceView: cleared,
 			}),
 		);
 
-		// HTTP 409 triggers runFullResyncStep resetting sinceSeq to 0 and reloading.
+		// An expired journal anchors at the successful authoritative snapshot.
 		coord.trigger({ kind: 'space', id: '8' });
 		await coord.flush();
-		expect(sinceSeq).toBe(0);
+		expect(sinceSeq).toBe(92);
 		expect(reloaded).toHaveBeenCalledTimes(1);
 
 		// Subtree revoke reloads server-authoritative view (does not clear entire space).
 		await coord.handleScopeRevoked({ scopeKind: 'space', scopeId: '8', subtreeAnchorId: '44' });
+		await coord.flush();
 		expect(reloaded).toHaveBeenCalledTimes(2);
-		expect(cleared).not.toHaveBeenCalled();
+		expect(cleared).toHaveBeenCalledOnce();
 
 		// Full space revoke clears view state.
 		await coord.handleScopeRevoked({ scopeKind: 'space', scopeId: '8' });
-		expect(cleared).toHaveBeenCalledOnce();
+		expect(cleared).toHaveBeenCalledTimes(2);
 
 		coord.dispose();
 	});

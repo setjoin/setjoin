@@ -3380,6 +3380,15 @@ pub struct DriveTrashListResponse {
     pub items: Vec<DriveTrashItem>,
 }
 
+/// One bounded, ACL-filtered folder listing at the space journal head.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DriveTreePage {
+    pub nodes: Vec<DriveNode>,
+    pub head: String,
+    #[serde(rename = "hasMore")]
+    pub has_more: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DriveVersion {
     pub id: i64,
