@@ -1020,7 +1020,7 @@ async fn observe_and_compare(
         }
         return Ok(());
     }
-    if case.name == "telemetry_proof_legacy_valid" && !record {
+    if case.name == "telemetry_proof_legacy_valid" && !record && mutant == Mutant::None {
         assert_eq!(observation["response"]["status"], 401);
         assert_eq!(observation["effects"]["credential"]["plaintext"], true);
         assert_eq!(observation["effects"]["credential"]["sealed"], false);
@@ -1029,6 +1029,11 @@ async fn observe_and_compare(
         if !forwarded.is_empty() {
             return Err(format!("served natively but forwarded: {forwarded:?}").into());
         }
+        eprintln!(
+            "GOLDEN-REPLAY: {} :: {}",
+            case.route,
+            case.name.replace('_', "-")
+        );
         return Ok(());
     }
     let mut expected = expected.unwrap();

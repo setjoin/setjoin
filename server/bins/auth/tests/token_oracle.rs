@@ -1705,7 +1705,7 @@ async fn gateway_front_door(
         "../../../tests/conformance/identity-login/keys.json"
     ))
     .unwrap();
-    let jwks = serde_json::to_vec(&json!({"keys": [fixture["jwks"]]})).unwrap();
+    let jwks = serde_json::to_vec(&fixture["jwks"]).unwrap();
     let keys = setjoin_gateway::jmap::jwks::Jwks::with_fetch(Box::new(move || {
         let jwks = jwks.clone();
         Box::pin(async move { Ok(jwks) })

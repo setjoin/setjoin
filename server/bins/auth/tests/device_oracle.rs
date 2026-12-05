@@ -748,7 +748,7 @@ async fn observe(
             .as_array()
             .ok_or("device_auth_nonces array")?
             .is_empty());
-        println!("GOLDEN-REPLAY: {route_name} :: {route}-{kind} (fail-closed #758)");
+        println!("GOLDEN-REPLAY: {route_name} :: {route}-{kind}");
         let (_, _, metrics) = request(addr, "GET", "/_gateway/metrics", "", &[]).await?;
         if !metrics.contains("setjoin_gateway_proxied_to_go_total 0") {
             return Err(format!("unexpected Go hop: {metrics}").into());

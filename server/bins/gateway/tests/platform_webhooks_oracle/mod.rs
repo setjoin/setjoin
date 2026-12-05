@@ -887,12 +887,13 @@ async fn run_inner(action: &str, kind: &str) -> Result<(), BoxError> {
         let file = dir.join(format!("{stem}.json"));
         let row_file = dir.join(format!("{stem}-row-effects.json"));
         let route_name = format!("{method} {pattern}");
-        if !recording && action == "rotate" && label == "legacy" {
+        if !recording && !mutant && action == "rotate" && label == "legacy" {
             assert_eq!(status, 200, "malformed/legacy rotation must succeed");
             assert_eq!(observation["effects"][0]["after"][0]["prev_secret_enc"]["cell"], "null");
             assert_eq!(observation["effects"][0]["after"][0]["secret_enc"]["cell"], "sealed");
             assert!(observation["effects"][0]["after"][0]["legacy_secret"].is_null());
             assert!(observation["effects"][0]["after"][0]["legacy_prev_secret"].is_null());
+            eprintln!("GOLDEN-REPLAY: {route_name} :: {label}");
             return Ok(());
         }
         if recording {
