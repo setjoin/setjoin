@@ -1,3 +1,5 @@
+import type { E5RequestedPrefs, E5AutomaticNetworkPref, E5AttachmentPrefetchPref } from './e5Settings';
+
 // E5 admin policy-preview controller (Phase 2 Design pass 7 + R4 settings
 // amendments). The preview calls a SERVER authority for a selected user/device
 // (POST /admin/offline/policy-preview — E1, auth-first) and the client only
@@ -22,11 +24,12 @@ export interface E5PreviewPayload {
 
 export interface E5PreviewProjection {
 	allowed: boolean;
+	optIn?: boolean;
 	approvalState: string;
 	maxOfflineDays: number;
 	backgroundAllowed: boolean;
-	requested: { automaticNetwork: string; attachmentPrefetch: string };
-	effective: { automaticNetwork: string; attachmentPrefetch: string };
+	requested: E5RequestedPrefs;
+	effective: { automaticNetwork: E5AutomaticNetworkPref; attachmentPrefetch: E5AttachmentPrefetchPref };
 	sources: {
 		automaticNetwork?: { policyId?: string; scope?: string };
 		attachmentPrefetch?: { policyId?: string; scope?: string };
@@ -79,7 +82,8 @@ export function parsePreviewProjection(value: unknown): E5PreviewProjection | nu
 	const req = requested as Record<string, unknown>;
 	const eff = effective as Record<string, unknown>;
 	if (
-		(req.automaticNetwork !== 'never' && req.automaticNetwork !== 'unmetered' && req.automaticNetwork !== 'any')
+		typeof req.backgroundSyncEnabled !== 'boolean'
+		|| (req.automaticNetwork !== 'never' && req.automaticNetwork !== 'unmetered' && req.automaticNetwork !== 'any')
 		|| (req.attachmentPrefetch !== 'never' && req.attachmentPrefetch !== 'unmetered' && req.attachmentPrefetch !== 'always')
 		|| (eff.automaticNetwork !== 'never' && eff.automaticNetwork !== 'unmetered' && eff.automaticNetwork !== 'any')
 		|| (eff.attachmentPrefetch !== 'never' && eff.attachmentPrefetch !== 'unmetered' && eff.attachmentPrefetch !== 'always')
@@ -114,10 +118,11 @@ export function parsePreviewProjection(value: unknown): E5PreviewProjection | nu
 
 	return {
 		allowed: raw.allowed,
+		optIn: typeof req.optIn === 'boolean' ? req.optIn : undefined,
 		approvalState: raw.approvalState,
 		maxOfflineDays: raw.maxOfflineDays,
 		backgroundAllowed: q.backgroundAllowed,
-		requested: { automaticNetwork: req.automaticNetwork, attachmentPrefetch: req.attachmentPrefetch },
+		requested: { backgroundSyncEnabled: req.backgroundSyncEnabled, automaticNetwork: req.automaticNetwork, attachmentPrefetch: req.attachmentPrefetch },
 		effective: {
 			automaticNetwork: eff.automaticNetwork,
 			attachmentPrefetch: eff.attachmentPrefetch,

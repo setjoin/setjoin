@@ -1,20 +1,12 @@
 <!--
   PrecedenceExplainer — read-only offline-policy resolver explainer widget.
-  Shows the 3-tier layer stack, the AND-of-4 gate, and the window math.
-  Pure: no network calls, takes the policy list + master-toggle as props.
+  Shows scope precedence and cache requirements. The server resolves the winning policy for a target device.
 -->
 <svelte:options runes={true} />
 
 <script lang="ts">
 	import { t, locale } from '$lib/i18n';
 	import { Badge } from '$lib/components/ui';
-	import type { OfflinePolicy } from '$lib/admin/client';
-
-	let { policies, master }: {
-		policies: OfflinePolicy[];
-		master: boolean;
-	} = $props();
-
 	$locale; // reactive on locale switch
 
 	const uid = $props.id();
@@ -35,15 +27,6 @@
 			: false
 	);
 
-	// highest-priority enabled policy = the effective layer
-	const effectiveLayer = $derived(
-		[...policies]
-			.filter((p) => p.enabled)
-			.sort((a, b) => b.priority - a.priority)[0] ?? null
-	);
-
-	const orgOff = $derived(!master || effectiveLayer === null);
-
 	const tiers = $derived<Array<{ type: 'user' | 'group' | 'global'; label: string }>>([
 		{ type: 'user',   label: t('admin.offline.scope.user') },
 		{ type: 'group',  label: t('admin.offline.scope.group') },
@@ -51,7 +34,6 @@
 	]);
 
 	const gatePills = $derived([
-		t('admin.offline.explainer.gate_master'),
 		t('admin.offline.explainer.gate_policy'),
 		t('admin.offline.explainer.gate_optin'),
 		t('admin.offline.explainer.gate_device'),
@@ -82,22 +64,10 @@
 			style={reducedMotion ? 'transition: none; animation: none' : ''}
 		>
 			<!-- Layer stack -->
-			<div class="sj-explainer__stack" class:sj-explainer__stack--dim={orgOff}>
-				{#if orgOff}
-					<div class="sj-explainer__org-off">
-						<Badge variant="neutral" label={t('admin.offline.explainer.off_org')} />
-					</div>
-				{/if}
+			<div class="sj-explainer__stack">
 				{#each tiers as tier, i}
-					{@const isEffective = !orgOff && effectiveLayer?.scope_type === tier.type}
-					<div
-						class="sj-explainer__layer"
-						class:sj-explainer__layer--active={isEffective}
-					>
+					<div class="sj-explainer__layer">
 						<span class="sj-explainer__tier-label">{tier.label}</span>
-						{#if isEffective}
-							<Badge variant="accent" label={t('admin.offline.explainer.effective')} />
-						{/if}
 					</div>
 					{#if i < tiers.length - 1}
 						<span class="sj-explainer__wins" aria-hidden="true">
@@ -107,7 +77,7 @@
 				{/each}
 			</div>
 
-			<!-- AND-of-4 gate -->
+			<!-- Cache requirements -->
 			<div class="sj-explainer__gate">
 				{#each gatePills as pill, i}
 					{#if i > 0}
@@ -165,12 +135,6 @@
 		flex-direction: column;
 		gap: 4px;
 	}
-	.sj-explainer__stack--dim {
-		opacity: 0.55;
-	}
-	.sj-explainer__org-off {
-		margin-bottom: 4px;
-	}
 	.sj-explainer__layer {
 		display: flex;
 		align-items: center;
@@ -178,10 +142,6 @@
 		padding: 6px 8px;
 		border-radius: var(--radius-sm);
 		border-inline-start: 3px solid transparent;
-	}
-	.sj-explainer__layer--active {
-		background: var(--accent-subtle);
-		border-inline-start-color: var(--accent);
 	}
 	.sj-explainer__tier-label {
 		color: var(--text-primary);

@@ -36,7 +36,7 @@ export function explicitlyEnabledApps(payload: EffectiveCapabilitiesPayload): Ap
 
 // A missing app entry grants no entitlement.
 export interface EffectiveCapabilitiesPayload {
-  /** Device-bound offline policy, validated before cache admission. */
+  /** Device-bound offline projection; validate its version and fields before use. */
   offline?: unknown;
   apps: Partial<Record<AppId, boolean>>;
   features: {

@@ -45,10 +45,10 @@ function envelopeFor(deviceId: string, overrides: Record<string, unknown> = {}):
 			requireApproval: false,
 			syncQoS: {
 				schemaVersion: 1,
-				mode: 'execute',
+
 				backgroundAllowed: true,
-				requested: { automaticNetwork: 'any', attachmentPrefetch: 'unmetered' },
-				effective: { automaticNetwork: 'unmetered', attachmentPrefetch: 'never', opportunisticRequiresCharging: true },
+				requested: { backgroundSyncEnabled: true, automaticNetwork: 'any', attachmentPrefetch: 'unmetered' },
+				effective: { automaticNetwork: 'unmetered', attachmentPrefetch: 'never' },
 				sources: {
 					automaticNetwork: { policyId: 'pol-7', scope: 'group' },
 					attachmentPrefetch: {},
@@ -157,15 +157,15 @@ describe('CAS-E5-PREVIEW-UNAVAILABLE', () => {
 		const disabled = parsePreviewEnvelope(envelopeFor('dev-1', {
 			syncQoS: {
 				schemaVersion: 1,
-				mode: 'off',
+
 				backgroundAllowed: false,
-				requested: { automaticNetwork: 'unmetered', attachmentPrefetch: 'never' },
-				effective: { automaticNetwork: 'unmetered', attachmentPrefetch: 'never', opportunisticRequiresCharging: true },
+				requested: { backgroundSyncEnabled: true, automaticNetwork: 'unmetered', attachmentPrefetch: 'never' },
+				effective: { automaticNetwork: 'unmetered', attachmentPrefetch: 'never' },
 				sources: { automaticNetwork: { policyId: 'disabled-pol', scope: 'user' } },
 			},
 		}));
 		expect(disabled).not.toBeNull();
-		expect(disabled?.projection.syncMode).toBe('off');
+		expect(disabled?.projection.backgroundAllowed).toBe(false);
 		expect(disabled?.projection.sources.automaticNetwork?.policyId).toBe('disabled-pol');
 
 		// Strict refusal of unknown/ahead versions and partial envelopes.
@@ -203,16 +203,16 @@ describe('CAS-E5-PREVIEW-UNAVAILABLE', () => {
 		const parser = parsePreviewEnvelope(envelopeFor('dev-1', {
 			syncQoS: {
 				schemaVersion: 1,
-				mode: 'off',
+
 				backgroundAllowed: false,
-				requested: { automaticNetwork: 'unmetered', attachmentPrefetch: 'never' },
-				effective: { automaticNetwork: 'unmetered', attachmentPrefetch: 'never', opportunisticRequiresCharging: true },
+				requested: { backgroundSyncEnabled: true, automaticNetwork: 'unmetered', attachmentPrefetch: 'never' },
+				effective: { automaticNetwork: 'unmetered', attachmentPrefetch: 'never' },
 				sources: { automaticNetwork: { policyId: 'disabled-pol', scope: 'user' } },
 			},
 		}));
 		const disabledPolicyVisible = parser !== null
 			&& parser.projection.sources.automaticNetwork?.policyId === 'disabled-pol'
-			&& parser.projection.syncMode === 'off';
+			&& !parser.projection.backgroundAllowed;
 		const malformedRefused = parsePreviewEnvelope(null) === null
 			&& parsePreviewEnvelope({ mailboxId: 'x' }) === null
 			&& parsePreviewProjection({ syncQoS: { schemaVersion: 9 } }) === null;

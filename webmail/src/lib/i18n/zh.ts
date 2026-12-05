@@ -3185,9 +3185,6 @@ const zh: Record<string, string> = {
   "offline.e5.admin.source_policy": "策略 {policy}（{scope}）",
   "offline.e5.admin.on": "开",
   "offline.e5.admin.off": "关",
-  "offline.e5.admin.sync_mode.off": "关",
-  "offline.e5.admin.sync_mode.observe": "仅观察",
-  "offline.e5.admin.sync_mode.execute": "已启用",
 
   // ── CA-1 F1: Policy editor — grant-array builder + PromoteDialog + ImpactCard + trash ──
   "admin.ca.promote.title_safe": "强制执行此策略？",
@@ -3529,6 +3526,9 @@ const zh: Record<string, string> = {
   "admin.offline.field.enabled": "启用",
   "admin.offline.enabled_caption":
     '关闭时，此层永不授予离线权限 —— 但仍可通过"需要审批"进行拒绝。',
+  "admin.offline.field.background_allowed": "允许后台同步",
+  "admin.offline.field.network_limit": "自动刷新网络限制",
+  "admin.offline.field.attachment_limit": "附件预取限制",
   "admin.offline.field.max_days": "最长离线天数",
   "admin.offline.max_days_hint": "0 = 无离线缓存。每台设备的窗口以此为上限。",
   "admin.offline.window_preview": "缓存窗口：最多 {n} 天",
@@ -3558,9 +3558,9 @@ const zh: Record<string, string> = {
   "admin.offline.explainer.gate_master": "全组织主开关",
   "admin.offline.explainer.gate_policy": "策略已启用",
   "admin.offline.explainer.gate_optin": "用户已选择加入",
-  "admin.offline.explainer.gate_device": "设备已批准",
+  "admin.offline.explainer.gate_device": "需要审批时已获批准",
   "admin.offline.explainer.gate_caption":
-    "四项条件全部满足，设备才能缓存邮件。",
+    "设备须满足生效策略的要求。",
   "admin.offline.explainer.effective": "生效中",
   "admin.offline.explainer.off_org": "全组织离线已关闭",
   "admin.offline.explainer.window_math": "实际窗口 = min(用户选择, 策略上限)",

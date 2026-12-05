@@ -6,10 +6,11 @@
 	import { t } from '$lib/i18n';
 	import { logger } from '$lib/logger';
 	import { parseError } from '$lib/errors';
-	import { typedFetch } from '$lib/http';
+	import { jmapSession } from '$lib/stores/session';
+	import { user } from '$lib/stores/auth';
 	import { Card, Button, Slider, Spinner, EmptyState, Dialog, Progress, showToast, Toast } from '$lib/components/ui';
 	import type { OfflineCaps } from '$lib/offline/caps';
-	import { offlineAllowed } from '$lib/offline/caps'; // pure resolver: caps.allowed && bridgePresent
+	import { offlineAllowed, parseOfflineCaps } from '$lib/offline/caps'; // pure resolver: caps.allowed && bridgePresent
 	import {
 		getOfflineSizeEstimate,
 		getOfflineWindow,
@@ -34,8 +35,8 @@
 	// bridge advertises the offline-core 'mail' store. Plain browser → Cloud card only.
 	const offlineAvailable = isOfflineAvailable();
 
-	// Server-resolved offline caps (GET /user/offline/caps); undefined until loaded → inert.
-	let liveCaps = $state<OfflineCaps | undefined>(undefined);
+	const liveCaps = $derived(__offlineCaps ?? ($user && $jmapSession?.username?.toLowerCase() === $user.email.toLowerCase()
+		? parseOfflineCaps($jmapSession.effectiveCapabilities?.offline) : undefined));
 
 	let estimate = $state<SizeEstimate>({ buckets: [] });
 	let windowSel = $state<OfflineWindow>('30d');
@@ -89,20 +90,7 @@
 		loading = false;
 	}
 
-	onMount(async () => {
-		await load();
-		// Resolve offline caps. Test seam injects them; production best-effort fetches.
-		// Any failure leaves liveCaps undefined → the section stays inert (safe default).
-		if (__offlineCaps !== undefined) {
-			liveCaps = __offlineCaps;
-		} else if (offlineAvailable) {
-			try {
-				liveCaps = await typedFetch<OfflineCaps>('/api/user/offline/caps', { loginRedirect: null });
-			} catch {
-				// ponytail: inert on failure — no offline controls without a server allow.
-			}
-		}
-	});
+	onMount(() => { void load(); });
 
 	async function commitWindow(w: OfflineWindow) {
 		windowSel = w;

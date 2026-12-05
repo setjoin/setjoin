@@ -1,8 +1,6 @@
 /**
- * E5 default-state inertness — every wired surface renders NOTHING new while
- * `feature.connectivity_aware_sync` is OFF (the shipped default: policy mode
- * `off`). Baseline behavior of each surface is preserved byte-for-byte in the
- * same assertions: what existed before E5 must still exist with the flag OFF.
+ * Offline status and transfers follow cache availability. Browser administrators
+ * can inspect device policy without activating their own offline cache.
  */
 
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
@@ -70,9 +68,8 @@ const approvedCaps = (o: Partial<OfflineCaps> = {}): OfflineCaps => ({
 	wipeOnLogout: 'admin_default', requireApproval: false, ...o,
 });
 
-function activateE5(mode: 'observe' | 'execute' = 'execute'): void {
-	e5ui.featureEnabled = true;
-	e5ui.mode = mode;
+function activateE5(): void {
+	e5ui.setCacheActive(true);
 }
 
 function makeEmailWithAttachments(): Email {
@@ -94,7 +91,7 @@ function makeEmailWithAttachments(): Email {
 	} as unknown as Email;
 }
 
-describe('E5 default-state inertness (flag OFF renders nothing new)', () => {
+describe('Offline cache availability', () => {
 	it('OfflineStatus: no E5 status row and no E5 announcer even when offline controls are active', () => {
 		offline.featureEnabled = true;
 		offline.capsAllowed = true;
@@ -110,7 +107,7 @@ describe('E5 default-state inertness (flag OFF renders nothing new)', () => {
 		offline.capsAllowed = true;
 		e5ui.setStatusAxes({ freshness: 'neverSynced', cached: false, blockingIssue: 'none', networkCost: 'unmetered' });
 		const { queryByTestId, getByTestId } = render(OfflineStatus);
-		expect(queryByTestId('e5-status')).toBeNull(); // e5ui still OFF
+		expect(queryByTestId('e5-status')).toBeNull(); // no active cache
 		activateE5();
 		await tick();
 		expect(getByTestId('e5-status')).toBeTruthy();
@@ -173,47 +170,8 @@ describe('E5 default-state inertness (flag OFF renders nothing new)', () => {
 		expect(getByLabelText(/days of mail to keep offline/i)).toBeTruthy();
 	});
 
-	it('settings page: with the program active, the window write is replaced by the read-only summary + storage link', async () => {
-		const { queryByLabelText, getByTestId, queryByTestId } = render(SettingsPage, {
-			__offlineCaps: approvedCaps(),
-			__bridgePresent: true,
-		} as never);
-		activateE5();
-		await tick();
-		// The one-owner split: /settings no longer renders a window writer.
-		expect(queryByLabelText(/days of mail to keep offline/i)).toBeNull();
-		expect(getByTestId('e5-effective-window')).toBeTruthy();
-		expect(getByTestId('e5-storage-link').getAttribute('href')).toBe('/settings/storage');
-		expect(queryByTestId('e5-network-prefs')).toBeTruthy();
-	});
-
-	it('admin policy editor: no preview block in the default state', () => {
-		const { queryByTestId } = render(OfflinePolicyEditor, {
-			policies: [],
-			loading: false,
-			error: '',
-		});
-		expect(queryByTestId('e5-admin-preview')).toBeNull();
-	});
-
-	it('admin policy editor: the preview block appears only while the program is active', async () => {
-		const { queryByTestId } = render(OfflinePolicyEditor, {
-			policies: [],
-			loading: false,
-			error: '',
-		});
-		activateE5('observe');
-		await tick();
-		expect(queryByTestId('e5-admin-preview')).toBeTruthy();
-	});
-
-	it('the shipped e5ui gate mirrors the OFF policy source (configureE5FromPolicySource)', async () => {
-		const { createOffPolicySource } = await import('$lib/offline/coordinator');
-		const { configureE5FromPolicySource } = await import('$lib/offline/e5ui.svelte');
-		activateE5(); // even from an active state, re-reading the OFF source turns it off
-		await configureE5FromPolicySource(createOffPolicySource());
-		expect(e5ui.featureEnabled).toBe(false);
-		expect(e5ui.mode).toBe('off');
-		expect(e5ui.active).toBe(false);
+	it('admin preview is available on the web without an active native cache', () => {
+		const { getByTestId } = render(OfflinePolicyEditor, { policies: [], loading: false, error: '' });
+		expect(getByTestId('e5-admin-preview')).toBeTruthy();
 	});
 });
