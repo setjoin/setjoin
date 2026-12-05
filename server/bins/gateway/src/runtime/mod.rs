@@ -548,6 +548,7 @@ pub async fn run_with_options(
             );
         }
     }
+    let configured_workers = std::env::var("RUST_WORKERS_ON").unwrap_or_default();
     let need_supervisor = subsystems.workers
         && (options.require_worker_bypassrls
             || options.use_schedule_leases
@@ -581,7 +582,11 @@ pub async fn run_with_options(
                 .with_drain_timeout(sup_drain)
                 .with_worker_pool(options.worker_pool.clone());
             Some(crate::supervisor::WorkerSupervisor::boot(sup_cfg).await?)
-        } else if recovery_cleanup_store.is_some()
+        } else if (options.use_schedule_leases
+            && requested_cron_tasks(&configured_workers, work_queue.is_some())
+                .next()
+                .is_some())
+            || recovery_cleanup_store.is_some()
             || chat_unfurl_reap_supervised
             || !settings.string("db.dsn").is_empty()
         {
@@ -745,7 +750,6 @@ pub async fn run_with_options(
     };
     if let Some(sup) = supervisor.as_mut() {
         let mut wq_consumer_spawned = false;
-        let configured_workers = std::env::var("RUST_WORKERS_ON").unwrap_or_default();
         let mut scheduled_tasks = build_supervised_schedule_tasks_with_extras(
             options.use_schedule_leases,
             &configured_workers,
@@ -1790,32 +1794,12 @@ pub async fn run_with_options(
 
     // Await WorkerSupervisor shutdown (which handles its own abort + safe-lease release)
     // using the full remaining deadline minus the ListenHub teardown reserve (no 4s clamp).
-    if let Some(mut handle) = sup_shutdown_handle {
+    if let Some(handle) = sup_shutdown_handle {
         let sup_budget = hard_deadline
             .saturating_duration_since(std::time::Instant::now())
             .saturating_sub(hub_reserve);
-        match tokio::time::timeout(sup_budget, &mut handle).await {
-            Ok(Ok(Ok(()))) => {}
-            Ok(Ok(Err(err))) => {
-                if first_error.is_none() {
-                    first_error = Some(err);
-                }
-            }
-            Ok(Err(err)) => {
-                if first_error.is_none() {
-                    first_error = Some(format!("worker supervisor join error: {err}"));
-                }
-            }
-            Err(_) => {
-                handle.abort();
-                let post_abort = hard_deadline
-                    .saturating_duration_since(std::time::Instant::now())
-                    .saturating_sub(hub_reserve)
-                    .min(Duration::from_millis(500));
-                if !post_abort.is_zero() {
-                    let _ = tokio::time::timeout(post_abort, &mut handle).await;
-                }
-            }
+        if let Err(error) = finish_supervisor_shutdown(handle, sup_budget).await {
+            first_error.get_or_insert(error);
         }
     }
 
@@ -1836,6 +1820,30 @@ pub async fn run_with_options(
 
     eprintln!("setjoin-gateway: shutting down");
     tls_failure.map_or(Ok(()), Err)
+}
+
+async fn finish_supervisor_shutdown(
+    mut handle: tokio::task::JoinHandle<Result<(), String>>,
+    budget: Duration,
+) -> Result<(), String> {
+    match tokio::time::timeout(budget, &mut handle).await {
+        Ok(result) => result.map_err(|err| format!("worker supervisor join error: {err}"))?,
+        Err(_) => {
+            handle.abort();
+            Err("worker supervisor shutdown timed out before settlement completed".into())
+        }
+    }
+}
+
+fn requested_cron_tasks(
+    configured_workers: &str,
+    work_queue_active: bool,
+) -> impl Iterator<Item = &str> {
+    configured_workers
+        .split(',')
+        .map(str::trim)
+        .filter_map(|name| name.strip_prefix("cron:"))
+        .filter(move |name| !(work_queue_active && *name == "dispatch-scheduled-actions"))
 }
 
 /// Builds the distributed `worker_schedules` task list for `WorkerSupervisor`
@@ -1874,12 +1882,8 @@ pub fn build_supervised_schedule_tasks_with_extras<
 ) -> Result<Vec<crate::supervisor::schedule::ScheduledTask>, String> {
     let mut scheduled_tasks = Vec::new();
     if use_schedule_leases {
-        let requested: Vec<&str> = configured_workers
-            .split(',')
-            .map(str::trim)
-            .filter_map(|name| name.strip_prefix("cron:"))
-            .filter(|name| !(work_queue_active && *name == "dispatch-scheduled-actions"))
-            .collect();
+        let requested: Vec<_> =
+            requested_cron_tasks(configured_workers, work_queue_active).collect();
         for name in &requested {
             scheduled_tasks.push(crate::supervisor::schedule::scheduled_task_for_cron(
                 name, "UTC",
@@ -1925,4 +1929,26 @@ pub fn build_supervised_schedule_tasks_with_extras<
         });
     }
     Ok(scheduled_tasks)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn interrupted_supervisor_settlement_is_a_shutdown_error() {
+        let (shutdown, stopped) = tokio::sync::oneshot::channel::<()>();
+        let handle = tokio::spawn(async move {
+            let _shutdown = shutdown;
+            std::future::pending::<Result<(), String>>().await
+        });
+        let err = finish_supervisor_shutdown(handle, Duration::ZERO)
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("timed out before settlement completed"),
+            "{err}"
+        );
+        assert!(stopped.await.is_err());
+    }
 }

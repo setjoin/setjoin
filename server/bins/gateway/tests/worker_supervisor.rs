@@ -483,6 +483,27 @@ async fn supervisor_boot_refuses_nobypassrls_and_bounded_tx_exceeds_2s(
     Ok(())
 }
 
+#[tokio::test]
+async fn shutdown_reports_task_error_during_abort_grace() -> Result<(), common::BoxError> {
+    let _serial = SERIAL.lock().await;
+    let Some(db) = Db::for_case("ws-shutdown-grace-error") else {
+        return Ok(());
+    };
+    let mut supervisor = WorkerSupervisor::boot(
+        SupervisorConfig::new(&db.dsn).with_drain_timeout(Duration::from_millis(400)),
+    )
+    .await?;
+    supervisor.spawn("grace-task", |ctx| async move {
+        ctx.abort_inflight.cancelled().await;
+        Err("settlement failed".into())
+    });
+    assert_eq!(
+        supervisor.shutdown().await.unwrap_err(),
+        "grace-task: settlement failed"
+    );
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn shutdown_aborts_hung_task_and_releases_safe_work_lease_within_deadline(
 ) -> Result<(), common::BoxError> {
