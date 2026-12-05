@@ -6,9 +6,10 @@
 	import {
 		adminFeatureDeleteUnknown,
 		adminFeatureList,
-		adminFeatureRegistryModeSet,
-		adminFeatureSet
+		adminFeatureRegistryModeSet
 	} from '$lib/admin/client';
+	import { adminSwitchList, adminSwitchSet, type AdminSwitch } from '$lib/admin/switches';
+	import { loadSessionStore } from '$lib/stores/session';
 	import { adminGetSodMode, adminSetSodMode } from '$lib/admin/roles';
 	import { featureOperatorWarnings, groupLabel, sortFeatureToggles } from '$lib/admin/featureHelpers';
 	import { t } from '$lib/i18n';
@@ -29,15 +30,23 @@
 	type RegistryMode = 'observe' | 'enforce';
 	type ReconcilePhase = 'idle' | 'submitting' | 'reconciling' | 'still-present' | 'reconcile-failed';
 
-	let toggles = $state<FeatureToggle[]>([]);
+	type SwitchRow = AdminSwitch | (FeatureToggle & { category: 'unknown' });
+	type Registry = { rows: SwitchRow[]; mode: RegistryMode };
+	const categories = ['unknown', 'protocol', 'workload', 'security_policy'] as const;
+	let registry = $state<Registry>({ rows: [], mode: 'observe' });
+	let toggles = $derived(registry.rows);
+	let groups = $derived(categories.map(category => ({
+		category,
+		rows: toggles.filter(row => row.category === category)
+	})));
 	let loading = $state(true);
 	let error = $state('');
 	let switchRevision = $state(0);
-	let registryMode = $derived<RegistryMode>(toggles[0]?.registryMode ?? 'observe');
-	let unknownCount = $derived(toggles.filter((toggle) => toggle.classification === 'unknown').length);
+	let registryMode = $derived(registry.mode);
+	let unknownCount = $derived(groups[0].rows.length);
 	let canConfigure = $derived(hasPermission($adminPermissions, 'system.config'));
 
-	let toggleTarget = $state<FeatureToggle | null>(null);
+	let toggleTarget = $state<AdminSwitch | null>(null);
 	let toggleDesired = $state(false);
 	let toggleReason = $state('');
 	let toggleReasonError = $state('');
@@ -134,15 +143,21 @@
 		return e instanceof Error ? e.message : fallback;
 	}
 
-	async function fetchToggles(): Promise<FeatureToggle[]> {
-		return sortFeatureToggles(await adminFeatureList());
+	async function fetchRegistry(): Promise<Registry> {
+		const [switches, legacy] = await Promise.all([adminSwitchList(), adminFeatureList()]);
+		const unregistered = legacy.filter(row => row.classification === 'unknown')
+			.map(row => ({ ...row, category: 'unknown' as const }));
+		return {
+			mode: legacy[0]?.registryMode ?? 'observe',
+			rows: [...unregistered, ...sortFeatureToggles(switches)]
+		};
 	}
 
 	async function loadToggles() {
 		loading = true;
 		error = '';
 		try {
-			toggles = await fetchToggles();
+			registry = await fetchRegistry();
 			switchRevision += 1;
 		} catch (e) {
 			error = message(e, t('admin.features.load_failed'));
@@ -151,7 +166,7 @@
 		}
 	}
 
-	function openToggle(tg: FeatureToggle) {
+	function openToggle(tg: AdminSwitch) {
 		const current = tg.storedEnabled ?? tg.defaultEnabled;
 		toggleTarget = tg;
 		toggleDesired = !current;
@@ -196,15 +211,15 @@
 				}
 				await adminSetSodMode(toggleDesired, reason);
 			} else {
-				await adminFeatureSet(target.key, toggleDesired, reason);
+				await adminSwitchSet(target.key, toggleDesired, reason);
 			}
-			const fresh = await fetchToggles();
-			const applied = fresh.find((row) => row.key === target.key);
+			const [fresh] = await Promise.all([fetchRegistry(), loadSessionStore()]);
+			const applied = fresh.rows.find((row) => row.key === target.key);
 			if (!applied || (applied.storedEnabled ?? applied.defaultEnabled) !== toggleDesired) {
 				toggleError = t('admin.features.update_verify_failed');
 				return;
 			}
-			toggles = fresh;
+			registry = fresh;
 			switchRevision += 1;
 			toggleTarget = null;
 			showToast(t('admin.features.update_success', {
@@ -242,14 +257,14 @@
 		const name = presetTarget;
 		const changed = Object.entries(PRESETS[name]).filter(([key, enabled]) => {
 			const current = toggles.find((row) => row.key === key);
-			return current && (current.storedEnabled ?? current.defaultEnabled) !== enabled;
+			return current && current.category !== 'unknown' && (current.storedEnabled ?? current.defaultEnabled) !== enabled;
 		});
 		try {
 			const results = await Promise.allSettled(
-				changed.map(([key, enabled]) => adminFeatureSet(key, enabled, reason))
+				changed.map(([key, enabled]) => adminSwitchSet(key, enabled, reason))
 			);
 			const failed = changed.filter((_, index) => results[index].status === 'rejected').map(([key]) => key);
-			toggles = await fetchToggles();
+			[registry] = await Promise.all([fetchRegistry(), loadSessionStore()]);
 			switchRevision += 1;
 			if (failed.length > 0) {
 				presetError = t('admin.features.preset_partial', { name, keys: failed.join(', ') });
@@ -285,10 +300,10 @@
 		const key = removeTarget.key;
 		removePhase = 'reconciling';
 		try {
-			const fresh = await fetchToggles();
-			toggles = fresh;
+			const fresh = await fetchRegistry();
+			registry = fresh;
 			switchRevision += 1;
-			if (!fresh.some((row) => row.key === key)) {
+			if (!fresh.rows.some((row) => row.key === key)) {
 				removeTarget = null;
 				removePhase = 'idle';
 				showToast(t('admin.features.remove_success', { key }));
@@ -347,13 +362,13 @@
 		try {
 			await adminFeatureRegistryModeSet(requested, reason);
 			modePhase = 'reconciling';
-			const fresh = await fetchToggles();
-			if ((fresh[0]?.registryMode ?? 'observe') !== requested) {
+			const fresh = await fetchRegistry();
+			if (fresh.mode !== requested) {
 				modePhase = 'still-present';
 				modeError = t('admin.features.mode_verify_failed');
 				return;
 			}
-			toggles = fresh;
+			registry = fresh;
 			switchRevision += 1;
 			modeTarget = null;
 			modePhase = 'idle';
@@ -378,7 +393,7 @@
 		return value ? t('admin.features.state_on') : t('admin.features.state_off');
 	}
 
-	function switchLabel(tg: FeatureToggle): string {
+	function switchLabel(tg: AdminSwitch): string {
 		const enabled = tg.storedEnabled ?? tg.defaultEnabled;
 		return t(enabled ? 'admin.features.switch_disable' : 'admin.features.switch_enable', {
 			label: groupLabel(tg.key),
@@ -408,7 +423,7 @@
 				size="sm"
 				variant="secondary"
 				onclick={() => openMode(registryMode === 'observe' ? 'enforce' : 'observe')}
-				disabled={!canConfigure || (registryMode === 'observe' && unknownCount > 0)}
+				disabled={loading || !!error || !canConfigure || (registryMode === 'observe' && unknownCount > 0)}
 			>
 				{registryMode === 'observe' ? t('admin.features.registry_enforce') : t('admin.features.registry_rollback')}
 			</Button>
@@ -432,7 +447,7 @@
 
 	<div class="sj-presets" aria-label={t('admin.features.presets')}>
 		{#each Object.keys(PRESETS) as preset}
-			<Button variant="secondary" size="sm" onclick={() => openPreset(preset)} disabled={!canConfigure}>
+			<Button variant="secondary" size="sm" onclick={() => openPreset(preset)} disabled={loading || !!error || !canConfigure}>
 				{preset}
 			</Button>
 		{/each}
@@ -440,66 +455,96 @@
 
 	{#if loading}
 		<ListSkeleton rows={6} variant="list" label={t('admin.features.loading')} />
-	{:else if toggles.length === 0}
+	{:else if !error && toggles.length === 0}
 		<EmptyState title={t('admin.features.no_features')} />
 	{:else}
-		<Card flush={true}>
-			{#each toggles as tg (tg.key)}
-				<div class="sj-feature-row" class:sj-feature-row--unknown={tg.classification === 'unknown'}>
-					<div class="sj-feature-info">
-						<div class="sj-feature-heading">
-							{#if tg.classification === 'unknown'}
-								<Badge
-									variant="warning"
-									label={registryMode === 'observe' ? t('admin.features.unknown_observe') : t('admin.features.unknown_enforce')}
-									dot={true}
-								/>
-							{:else}
-								<span class="sj-feature-label">{groupLabel(tg.key)}</span>
-							{/if}
-						</div>
-						{#if tg.description}<span class="sj-feature-desc">{tg.description}</span>{/if}
-						<code class="sj-feature-key">{tg.key}</code>
-						<span class="sj-feature-state">
-							{t('admin.features.stored_state', {
-								state: tg.storedEnabled === null
-									? t('admin.features.state_default', { state: stateLabel(tg.defaultEnabled) })
-									: stateLabel(tg.storedEnabled)
-							})}
-						</span>
-						<span class="sj-feature-state">
-							{t('admin.features.gateway_override', {
-								state: `${stateLabel(tg.gatewayEffective)} (${tg.gatewaySource})`
-							})}
-						</span>
-						<span class="sj-feature-state">{t('admin.features.auth_effective_unreported')}</span>
-					</div>
-					<div class="sj-feature-actions">
-						{#if tg.classification === 'unknown'}
-							<Button
-								size="sm"
-								variant="secondary"
-								onclick={() => openRemove(tg)}
-								disabled={!canConfigure}
-								aria-label={t('admin.features.remove_unknown_named', { key: tg.key })}
-							>
-								{t('admin.features.remove_unknown')}
-							</Button>
-						{/if}
-						{#if tg.classification === 'known' || registryMode === 'observe'}
-							{#key `${tg.key}:${switchRevision}`}
-								<Switch
-									checked={tg.storedEnabled ?? tg.defaultEnabled}
-									label={switchLabel(tg)}
-									onchange={() => openToggle(tg)}
-									disabled={!canConfigure}
-								/>
-							{/key}
-						{/if}
-					</div>
-				</div>
-			{/each}
-		</Card>
+		{#if toggles.length}
+			<nav class="sj-category-links" aria-label={t('admin.features.categories')}>
+				{#each groups as group (group.category)}
+					{#if group.rows.length}
+						<a href={`#switches-${group.category}`}>{t(`admin.features.category_${group.category}`)}</a>
+					{/if}
+				{/each}
+			</nav>
+		{/if}
+		{#each groups as group (group.category)}
+			{#if group.rows.length}
+				<section aria-labelledby={`switches-${group.category}`}>
+					<h2 id={`switches-${group.category}`}>{t(`admin.features.category_${group.category}`)}</h2>
+					<Card flush={true}>
+						{#each group.rows as tg (tg.key)}
+							<div class="sj-feature-row" class:sj-feature-row--unknown={tg.category === 'unknown'}>
+								<div class="sj-feature-info">
+									<div class="sj-feature-heading">
+										{#if tg.category === 'unknown'}
+											<Badge
+												variant="warning"
+												label={registryMode === 'observe' ? t('admin.features.unknown_observe') : t('admin.features.unknown_enforce')}
+												dot={true}
+											/>
+										{:else}
+											<span class="sj-feature-label">{groupLabel(tg.key)}</span>
+										{/if}
+									</div>
+									{#if tg.description}<span class="sj-feature-desc">{tg.description}</span>{/if}
+									<code class="sj-feature-key">{tg.key}</code>
+									<span class="sj-feature-state">
+										{t('admin.features.stored_state', {
+											state: tg.storedEnabled === null
+												? t('admin.features.state_default', { state: stateLabel(tg.defaultEnabled) })
+												: stateLabel(tg.storedEnabled)
+										})}
+									</span>
+									<span class="sj-feature-state">
+										{t('admin.features.gateway_override', {
+											state: `${stateLabel(tg.gatewayEffective)} (${tg.gatewaySource})`
+										})}
+									</span>
+									{#if tg.category !== 'unknown'}
+										<span class="sj-feature-impact">{tg.impact}</span>
+										{#if tg.sidecars.length}
+											<div class="sj-sidecars">
+												{#each tg.sidecars as sidecar (sidecar.name)}
+													<Badge
+														variant={sidecar.status === 'ready' ? 'success' : sidecar.status === 'unavailable' ? 'warning' : 'neutral'}
+														label={t('admin.features.sidecar_status', {
+															name: sidecar.name, status: t(`admin.features.readiness_${sidecar.status}`)
+														})}
+													/>
+												{/each}
+											</div>
+										{/if}
+									{/if}
+								</div>
+								<div class="sj-feature-actions">
+									{#if tg.category === 'unknown'}
+										<Button
+											size="sm"
+											variant="secondary"
+											onclick={() => openRemove(tg)}
+											disabled={!canConfigure}
+											aria-label={t('admin.features.remove_unknown_named', { key: tg.key })}
+										>
+											{t('admin.features.remove_unknown')}
+										</Button>
+									{/if}
+									{#if tg.category !== 'unknown'}
+										{#key `${tg.key}:${switchRevision}`}
+											<Switch
+												checked={tg.storedEnabled ?? tg.defaultEnabled}
+												label={switchLabel(tg)}
+												onchange={() => openToggle(tg)}
+												disabled={!canConfigure}
+											/>
+										{/key}
+									{/if}
+								</div>
+							</div>
+						{/each}
+					</Card>
+				</section>
+			{/if}
+		{/each}
 	{/if}
 </div>
 
@@ -658,11 +703,30 @@
 	.sj-mode-hint {
 		margin-block-end: var(--space-3);
 	}
+	.sj-category-links,
 	.sj-presets {
 		display: flex;
 		gap: var(--space-2);
 		margin-bottom: var(--space-3);
 		flex-wrap: wrap;
+	}
+	.sj-category-links {
+		column-gap: var(--space-4);
+		font-size: var(--text-sm);
+	}
+	h2 {
+		margin: var(--space-4) 0 var(--space-2);
+		font-size: var(--text-lg);
+		color: var(--text-primary);
+	}
+	.sj-sidecars {
+		display: flex;
+		flex-wrap: wrap;
+		gap: var(--space-1);
+	}
+	.sj-feature-impact {
+		font-size: var(--text-sm);
+		color: var(--text-primary);
 	}
 	.sj-feature-row {
 		display: flex;

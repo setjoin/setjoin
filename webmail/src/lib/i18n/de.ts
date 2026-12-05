@@ -1710,6 +1710,15 @@ const de: Record<string, string> = {
 
   // admin.features
   "admin.features": "Funktionen",
+  "admin.features.categories": "Einstellungskategorien",
+  "admin.features.category_unknown": "Unbekannte Einstellungen",
+  "admin.features.category_protocol": "Protokolle",
+  "admin.features.category_workload": "Arbeitslasten",
+  "admin.features.category_security_policy": "Sicherheitsrichtlinien",
+  "admin.features.readiness_ready": "Bereit",
+  "admin.features.readiness_unavailable": "Nicht verfügbar",
+  "admin.features.readiness_unknown": "Unbekannt",
+  "admin.features.sidecar_status": "{name} · {status}",
   "admin.features.title": "Funktionsschalter",
   "admin.features.subtitle": "Systemfunktionen aktivieren oder deaktivieren",
   "admin.features.toggle": "Umschalten",
@@ -1718,7 +1727,7 @@ const de: Record<string, string> = {
   "admin.features.no_features": "Keine Funktionsschalter verfügbar",
   "admin.features.config": "Konfiguration",
   "admin.features.runtime_scope":
-    "Gespeicherter Zustand und effektiver Wert dieses Gateways. Der Zustand des Authentifizierungsdienstes wird separat gemeldet.",
+    "Prüfen Sie, wie sich jede Einstellung auf den Zugriff auswirkt und welche Dienste sie benötigt.",
   "admin.features.loading": "Funktionen werden geladen…",
   "admin.features.load_failed": "Funktionen konnten nicht geladen werden",
   "admin.features.presets": "Funktionsvorlagen",
