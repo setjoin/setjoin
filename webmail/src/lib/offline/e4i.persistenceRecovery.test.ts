@@ -40,7 +40,7 @@ const sqliteDescribe = DatabaseSync ? describe : describe.skip;
 import {
 	auditPersistenceRecovery,
 	createContractBridge,
-	createHarnessCoordinator,
+	createMemoryOfflineStore,
 	e4iFailure,
 	gateVerdictOnScenarios,
 	scenarioFailed,
@@ -57,6 +57,8 @@ import {
 } from './migrations';
 import { admitOrdinaryStatement, executeBatch } from './nativeBatch';
 import { createStagedStore } from './stagedPage';
+import { SyncCoordinator } from '$lib/sync/core/coordinator';
+import { createOfflineMailSyncAdapter } from '$lib/sync/webmail/adapters/offlineMail';
 import { makeNativeStore, PageRollbackUnavailableError, RestoreAtomicityUnavailableError } from './store-native';
 import {
 	createDurableJobPersistence,
@@ -221,6 +223,25 @@ function storedSeed(id: string) {
 	};
 }
 
+async function applyTestDelta(store: ReturnType<typeof createMemoryOfflineStore>) {
+	const jobs = createMemoryJobPersistence();
+	const coordinator = new SyncCoordinator();
+	const scope = { kind: 'mailbox' as const, id: 'acct-1' };
+	const adapter = createOfflineMailSyncAdapter({
+		mailboxScopeId: scope.id, maxOfflineDays: 30, store, jobs, maySync: () => true,
+		client: {
+			emailQuery: async () => ({ ids: [] }),
+			emailGet: async ({ ids }) => ({ list: ids.length ? [testEmail('1')] : [], state: '5' }),
+			emailChanges: async () => ({ newState: '7', hasMoreChanges: false, created: ['1'], updated: [], destroyed: [] }),
+		},
+	});
+	coordinator.register(adapter);
+	coordinator.trigger(scope);
+	await coordinator.flush();
+	coordinator.dispose();
+	return jobs.readJob('sync-mail:acct-1');
+}
+
 describe('CAS-E4I-PERSISTENCE-RECOVERY', () => {
 	it('positive oracle: a committed batch exposes page and checkpoint together after reopen', async () => {
 		const bridge = createContractBridge();
@@ -245,20 +266,11 @@ describe('CAS-E4I-PERSISTENCE-RECOVERY', () => {
 	it('production composition, crash case: a page failure exposes NEITHER the page nor the checkpoint', async () => {
 		// Astra finding 18: the atomicity oracle must exercise the production
 		// page/checkpoint composition, not two hand-built inserts.
-		const store = createHarnessCoordinator({}).store;
+		const store = createMemoryOfflineStore();
 		// Seed the row so the page STAGES a merge (which then fails at flush).
 		await store.upsertMessage(storedSeed('1'));
 		store.failNextMerge(new Error('simulated native page failure'));
-		const coordinator = createHarnessCoordinator({
-			store,
-			pages: [{
-				newState: '7', hasMoreChanges: false, created: ['1'], updated: [], destroyed: [],
-				emails: [testEmail('1')],
-			}],
-		});
-		await coordinator.ingestTrigger({ kind: 'reconnect', accountId: 'acct-1', generation: 1 });
-		await coordinator.runDueWork();
-		const job = await coordinator.jobs.readJob('opt-reconnect-acct-1');
+		const job = await applyTestDelta(store);
 		// Neither the staged page nor the checkpoint is visible after the crash:
 		// the seeded row is untouched and the cursor never advanced.
 		const surviving = await store.getMessage('1');
@@ -269,25 +281,14 @@ describe('CAS-E4I-PERSISTENCE-RECOVERY', () => {
 	});
 
 	it('production composition, success case: after commit the page and the checkpoint are BOTH visible', async () => {
-		const store = createHarnessCoordinator({}).store;
+		const store = createMemoryOfflineStore();
 		await store.upsertMessage(storedSeed('1'));
-		const coordinator = createHarnessCoordinator({
-			store,
-			pages: [{
-				newState: '7', hasMoreChanges: false, created: ['1'], updated: [], destroyed: [],
-				emails: [testEmail('1')],
-			}],
-		});
-		await coordinator.ingestTrigger({ kind: 'reconnect', accountId: 'acct-1', generation: 1 });
-		await coordinator.runDueWork();
-		const job = await coordinator.jobs.readJob('opt-reconnect-acct-1');
+		const job = await applyTestDelta(store);
 		const merged = await store.getMessage('1');
 		// The committed page applied the merge (watermark advanced) AND the
 		// durable checkpoint advanced with it — one atomic unit.
 		expect((merged?.version ?? 0)).toBe(7);
 		expect(job?.checkpoint?.cursor ?? null).toBe('delta:state:7');
-		const read = await coordinator.readJobResult('opt-reconnect-acct-1');
-		expect(read.kind === 'committed' && read.result.state).toBe('complete');
 		facts.commitExposedBoth = true;
 	});
 
@@ -446,7 +447,7 @@ describe('CAS-E4I-PERSISTENCE-RECOVERY', () => {
 		// message row BEFORE its FTS work — a failure inside that call left the
 		// mutated row exposed with no undo for it (subject changed while the
 		// checkpoint stayed uncommitted).
-		const underlying = createHarnessCoordinator({}).store;
+		const underlying = createMemoryOfflineStore();
 		await underlying.upsertMessage(storedSeed('1'));
 		const originalMerge = underlying.mergeServerDelta.bind(underlying);
 		underlying.mergeServerDelta = async (id, changed, serverVersion) => {
@@ -472,7 +473,7 @@ describe('CAS-E4I-PERSISTENCE-RECOVERY', () => {
 		// pre-page row through the whole-row native upsert, clobbering a
 		// concurrent local edit that landed on the SAME row between the
 		// page's apply and its rollback.
-		const underlying = createHarnessCoordinator({}).store;
+		const underlying = createMemoryOfflineStore();
 		const seed = storedSeed('1');
 		await underlying.upsertMessage(seed);
 		const staged = createStagedStore(underlying);
@@ -505,7 +506,7 @@ describe('CAS-E4I-PERSISTENCE-RECOVERY', () => {
 		// The same trace with the edit landing on a field the page DID stage:
 		// the rewrite is no longer the staged value, so the rollback preserves
 		// the edit instead of restoring the pre-page content over it.
-		const underlying = createHarnessCoordinator({}).store;
+		const underlying = createMemoryOfflineStore();
 		await underlying.upsertMessage(storedSeed('1'));
 		const staged = createStagedStore(underlying);
 		await staged.mergeServerDelta('1', { subject: 'server-subject' }, 9);
@@ -533,7 +534,7 @@ describe('CAS-E4I-PERSISTENCE-RECOVERY', () => {
 		// distinguish "untouched" from "rewritten to the same value" — the
 		// current row's dirty generation (and bumped watermark) is the
 		// ownership record for that ABA case.
-		const underlying = createHarnessCoordinator({}).store;
+		const underlying = createMemoryOfflineStore();
 		await underlying.upsertMessage(storedSeed('1'));
 		const staged = createStagedStore(underlying);
 		await staged.mergeServerDelta('1', { subject: 'server-subject' }, 9);
@@ -561,7 +562,7 @@ describe('CAS-E4I-PERSISTENCE-RECOVERY', () => {
 		// The r9 dirty-generation guard must not weaken the r6 contract:
 		// a row NO concurrent writer touched rolls its staged fields AND its
 		// watermark back completely.
-		const underlying = createHarnessCoordinator({}).store;
+		const underlying = createMemoryOfflineStore();
 		await underlying.upsertMessage(storedSeed('1'));
 		const staged = createStagedStore(underlying);
 		await staged.mergeServerDelta('1', { subject: 'server-subject' }, 9);
@@ -582,7 +583,7 @@ describe('CAS-E4I-PERSISTENCE-RECOVERY', () => {
 		// exercised the interleaving. The restore now runs through the store
 		// seam's atomic per-field conditional primitive, which re-compares
 		// every field's CURRENT value INSIDE the write operation.
-		const underlying = createHarnessCoordinator({}).store;
+		const underlying = createMemoryOfflineStore();
 		await underlying.upsertMessage(storedSeed('1'));
 		const staged = createStagedStore(underlying);
 		// The staged page touches the subject AND the preview.
@@ -627,7 +628,7 @@ describe('CAS-E4I-PERSISTENCE-RECOVERY', () => {
 	it('the restore primitive restores unchanged fields and refuses a missing row (r11)', async () => {
 		// The primitive itself, pinned at the store boundary: clean restore
 		// path and the absent-row contract the rollback's guards rely on.
-		const underlying = createHarnessCoordinator({}).store;
+		const underlying = createMemoryOfflineStore();
 		await underlying.upsertMessage({ ...storedSeed('1'), subject: 'staged-subject', version: 9 });
 		expect(
 			await underlying.restoreFieldsIfUnchanged('1', { subject: 'staged-subject', version: 9 }, { subject: 'prior-subject', version: 0 }),

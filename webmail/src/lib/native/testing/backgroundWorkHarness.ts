@@ -42,7 +42,6 @@ import {
 	MAIL_MIGRATION_MANIFEST,
 	MAIL_SCHEMA_VERSION,
 } from '$lib/offline/migrations';
-import type { CoordinatorEvent, CoordinatorTrigger } from '$lib/offline/coordinator';
 import { fieldValueEqual } from '$lib/offline/stagedPage';
 import type { JobResult } from '$lib/offline/work-contract';
 import type { SchedulerState } from '$lib/offline/work-contract';
@@ -460,51 +459,6 @@ export function createContractBridge(options: {
 }
 
 // ── case auditors ────────────────────────────────────────────────────────────
-
-export interface StepBoundsAudit {
-	events: readonly CoordinatorEvent[];
-	/** Per-scheduled-step record counts as observed by the lane runner. */
-	stepRecordCounts: readonly number[];
-	/** True when a checkpoint advance was observed without a local commit. */
-	cursorAdvancedWithoutCommit: boolean;
-	/** True when the coordinator refused an unbounded wrapper at construction. */
-	unboundedWrapperRefused: boolean;
-	/** Distinct coalescing outcomes observed for duplicate trigger keys. */
-	coalescedGenerations: readonly number[];
-	queuedJobCountAfterDuplicateTriggers: number;
-	/** True when Critical activity aborted running work before the next page. */
-	criticalAbortedBeforeCursorAdvance: boolean;
-}
-
-/**
- * CAS-E4I-TRIGGER-STEP-BOUNDS oracle: positive bounds hold, and each planted
- * violation maps to a distinct subOracleId under the pinned FAIL text.
- */
-export function auditTriggerStepBounds(audit: StepBoundsObservationsLike): CaseVerdict {
-	const caseId: E4ICaseId = 'CAS-E4I-TRIGGER-STEP-BOUNDS';
-	const observations: Record<string, unknown> = {
-		stepCount: audit.stepRecordCounts.length,
-		coalescedJobCount: audit.queuedJobCountAfterDuplicateTriggers,
-		unboundedWrapperRefused: audit.unboundedWrapperRefused,
-	};
-	if (audit.stepRecordCounts.some((count) => count > 64)) {
-		return violated(caseId, 'step-record-overrun', observations);
-	}
-	if (audit.cursorAdvancedWithoutCommit) {
-		return violated(caseId, 'cursor-advanced-before-commit', observations);
-	}
-	if (!audit.unboundedWrapperRefused) {
-		return violated(caseId, 'unbounded-wrapper-accepted', observations);
-	}
-	if (audit.queuedJobCountAfterDuplicateTriggers !== 1) {
-		return violated(caseId, 'duplicate-trigger-not-coalesced', observations);
-	}
-	if (!audit.criticalAbortedBeforeCursorAdvance) {
-		return violated(caseId, 'critical-interruption-missing', observations);
-	}
-	return ok(caseId, observations);
-}
-type StepBoundsObservationsLike = StepBoundsAudit;
 
 export interface PersistenceRecoveryAudit {
 	/** Denials observed on the bridge log, as finite reason identities. */
@@ -1078,57 +1032,7 @@ export function writeCaseResult(verdict: CaseVerdict, runId: string = defaultRun
 	return file;
 }
 
-/** Observation helper: shape of one recorded native range request. */
-export type RecordedRangeRequest = {
-	url: string;
-	requestStart: number;
-	mintGeneration: number;
-} & { bearerSeen: boolean };
-
-export type RecordedMint = { generation: number; blobSha256PrefixFree: boolean };
-
-export interface HarnessObservationSink {
-	rangeRequests: RecordedRangeRequest[];
-	mints: RecordedMint[];
-	persistedTexts: string[];
-	outcomes: Array<{ kind: TransferExecutorOutcome['kind'] }>;
-	coordinatorEvents: CoordinatorEvent[];
-	triggers: CoordinatorTrigger[];
-}
-
-// ── harness coordinator driver ───────────────────────────────────────────────
-
-import { createCoordinator, type Coordinator, type CoordinatorPorts, type CoordinatorPolicy } from '$lib/offline/coordinator';
-import { createMemoryJobPersistence } from '$lib/offline/jobStore';
-import { createSyncDeltaStep, type DeltaChangesClient } from '$lib/offline/steps';
 import type { OfflineStore, StoredMessage } from '$lib/offline/store';
-import type { Email } from '$lib/types/jmap';
-
-/** Nominal execute-mode policy: the only non-default a harness turns on. */
-export const HARNESS_EXECUTE_POLICY = {
-	flagEnabled: true,
-	rolloutMode: 'execute' as const,
-	requested: { backgroundSyncEnabled: true, automaticNetwork: 'any' as const },
-	effective: { backgroundAllowed: true, automaticNetwork: 'any' as const, opportunisticRequiresCharging: false },
-	workOffline: false,
-};
-
-/** Nominal bridge snapshot: foreground/reconnect execution, all constraints clear. */
-export const HARNESS_NOMINAL_SNAPSHOT = {
-	contractVersion: 1 as const,
-	executionMode: 'foregroundReconnectOnly' as const,
-	networkCost: 'unmetered' as const,
-	power: 'charging' as const,
-	powerSaver: false,
-	charging: true,
-	thermal: 'nominal' as const,
-	storagePressure: 'normal' as const,
-	foregroundExecution: true,
-	backgroundExecution: false,
-	schedule: false,
-	cancel: true,
-	durableTransfer: true,
-};
 
 export function createMemoryOfflineStore(): OfflineStore & { mutationCount(): number; failNextMerge(error: Error): void } {
 	const messages = new Map<string, StoredMessage>();
@@ -1203,87 +1107,6 @@ export function createMemoryOfflineStore(): OfflineStore & { mutationCount(): nu
 		mutationCount: () => mutations,
 		failNextMerge(error) { failNextMerge = error; },
 	};
-}
-
-export interface HarnessDeltaPage {
-	newState: string;
-	hasMoreChanges: boolean;
-	created: string[];
-	updated: string[];
-	destroyed: string[];
-	emails: Email[];
-	/** Invoked before the page resolves (injection point for faults/interruptions). */
-	onPage?: () => void;
-}
-
-export interface HarnessCoordinatorOptions {
-	pages?: HarnessDeltaPage[];
-	/** Defaults to the nominal execute policy; override to plant OFF/observe. */
-	policy?: Partial<CoordinatorPolicy>;
-	snapshot?: typeof HARNESS_NOMINAL_SNAPSHOT | null;
-	/** Observation age in ms at admission time (plants staleness). */
-	observationAgeMs?: number;
-	events?: CoordinatorEvent[];
-	clock?: HarnessClock;
-	store?: ReturnType<typeof createMemoryOfflineStore>;
-}
-
-export interface HarnessCoordinator extends Coordinator {
-	readonly clock: HarnessClock;
-	readonly store: ReturnType<typeof createMemoryOfflineStore>;
-	readonly jobs: ReturnType<typeof createMemoryJobPersistence>;
-}
-
-export function createHarnessCoordinator(options: HarnessCoordinatorOptions = {}): HarnessCoordinator {
-	const clock = options.clock ?? createHarnessClock();
-	const events = options.events ?? [];
-	const store = options.store ?? createMemoryOfflineStore();
-	const jobs = createMemoryJobPersistence();
-	const policy = { ...HARNESS_EXECUTE_POLICY, ...(options.policy ?? {}) };
-	const pages = [...(options.pages ?? [])];
-	let currentPage: HarnessDeltaPage | null = null;
-	const deltaClient: DeltaChangesClient = {
-		emailChanges: async () => {
-			currentPage = pages.shift() ?? null;
-			currentPage?.onPage?.();
-			return {
-				newState: currentPage?.newState ?? '0',
-				hasMoreChanges: currentPage?.hasMoreChanges ?? false,
-				created: currentPage?.created ?? [],
-				updated: currentPage?.updated ?? [],
-				destroyed: currentPage?.destroyed ?? [],
-			};
-		},
-		emailGet: async ({ ids }) => {
-			const list = (currentPage?.emails ?? []).filter((email) => ids.includes(email.id));
-			return { list, state: currentPage?.newState ?? '0' };
-		},
-	};
-	const deltaStep = createSyncDeltaStep(deltaClient, { nowMonoMs: clock.nowMonoMs });
-	// Window step reuses the delta client's emailGet and a trivial query.
-	const windowStep = createSyncDeltaStep(deltaClient, { nowMonoMs: clock.nowMonoMs });
-	const ports: CoordinatorPorts = {
-		clock,
-		random: () => 0.5,
-		policy: { readPolicy: async () => policy as CoordinatorPolicy },
-		capability: {
-			readCapability: async () =>
-				options.snapshot === null
-					? null
-					: {
-						snapshot: options.snapshot ?? HARNESS_NOMINAL_SNAPSHOT,
-						receivedMonoMs: clock.nowMonoMs() - (options.observationAgeMs ?? 0),
-						epoch: 0,
-					},
-		},
-		store,
-		deltaStep,
-		windowStep,
-		jobs,
-		onEvent: (event) => events.push(event),
-	};
-	const coordinator = createCoordinator(ports);
-	return Object.assign(coordinator, { clock, store, jobs });
 }
 
 // ── harness transfer executor driver ─────────────────────────────────────────

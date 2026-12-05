@@ -47,41 +47,6 @@ import {
 import { createLocalOfficeLauncher } from "./office/local";
 import { DEFAULT_MEET_LOCAL_RECORDING_ROLLOUT_MODE } from "./meet/rollout";
 import { makeFetchMeetTransport, makeMeetLocalCaptureHandlers } from "./meet/localCapture";
-import { CONNECTIVITY_SYNC_USER_DATA_ENV } from "./connectivity/rollout";
-import {
-	CONNECTIVITY_SYNC_APP_ORIGIN_ENV,
-	CONNECTIVITY_SYNC_SESSION_COOKIE_ENV,
-	E6_APP_ENTRY_PATH,
-	type E6SessionCookie,
-	electronCookieDetails,
-	resolveE6HarnessAppOrigin,
-	resolveE6HarnessSessionCookie,
-} from "./connectivity/appOrigin";
-import {
-	composeConnectivityE6HarnessSurface,
-	QUEUE_STATE_PROBE_SCRIPT,
-} from "./connectivity/saturation";
-
-// ── Connectivity E6 harness-only seam (module scope: must land before the
-// first userData read). Unset in every production launch, so production keeps
-// the default user-data dir; the E6 pair launcher sets it per instance so two
-// members of ONE build can run side by side without colliding on stores. ──
-if (process.env[CONNECTIVITY_SYNC_USER_DATA_ENV]) {
-	app.setPath("userData", process.env[CONNECTIVITY_SYNC_USER_DATA_ENV] as string);
-}
-
-// ── Connectivity E6 harness-only app-origin seam (module scope, the same
-// refuse-early genre as the userData seam above). Unset in every production
-// launch → the window keeps loading the bundled webmail build. Under the E6
-// pair launcher it names the GATEWAY-SERVED webmail origin, and the window
-// loads THAT (loadURL through the same appOrigins allowlist + session
-// lockdown below) with the fixture-captured member session cookie planted
-// before the first navigation — the 2026-09-21 white-screen fix: the bundled
-// build with a fresh user-data dir and no server rendered nothing, and the
-// E4-I coordinator under measurement lives in the gateway-served webmail
-// behind a logged-in session. A set-but-invalid value REFUSES startup. ──
-const e6HarnessAppOrigin = resolveE6HarnessAppOrigin(process.env[CONNECTIVITY_SYNC_APP_ORIGIN_ENV]);
-
 // ── Drive P2 tray (module-scope: shared across window-all-closed/before-quit,
 // and rebuilt in place rather than per-window since sync keeps running with
 // every window closed — arch D5/D6) ─────────────────────────────────────────
@@ -292,13 +257,6 @@ function admitConfiguredDriveOrigin(
 let ipcHandlersRegistered = false;
 let currentWindow: BrowserWindow | undefined;
 let mamLifecycleOwner: MamLifecycleOwner | undefined;
-// E6 harness surface is composed once (the ipcHandlersRegistered genre): the
-// FIRST window's renderer is the one the ready line reports to the launcher.
-let e6SurfaceComposed = false;
-// The composed surface's disposer (stops the E6 session watchdog timer) —
-// no-op until a harness-managed instance composes the surface.
-let disposeE6Surface: () => void = () => {};
-
 function renderTrayMenu(status: DriveMirrorStatus): void {
 	if (!tray) return;
 	const strings = TRAY_STRINGS[trayLocale];
@@ -348,15 +306,7 @@ function createWindow(): void {
 	const devServerUrl = process.env.ELECTRON_DEV_SERVER_URL;
 	const indexPath = webmailIndexPath();
 
-	// The exact app-origin allowlist shared by the IPC gate and session
-	// lockdown. Precedence: dev server (unchanged dev semantics) → the E6
-	// harness gateway origin (the white-screen fix: gateway-served webmail,
-	// member session bootstrapped below) → the bundled webmail build.
-	const appOrigins = devServerUrl
-		? [new URL(devServerUrl).origin]
-		: e6HarnessAppOrigin !== null
-			? [e6HarnessAppOrigin]
-			: [pathToFileURL(indexPath).href];
+	const appOrigins = devServerUrl ? [new URL(devServerUrl).origin] : [pathToFileURL(indexPath).href];
 	configureAllowedOrigins(appOrigins);
 
 	const win = new BrowserWindow({
@@ -382,27 +332,6 @@ function createWindow(): void {
 		win.webContents.on("render-process-gone", () => {
 			// Renderer crash resilience (#555): restore main-process polling loop immediately.
 			mirrorService?.setWakeupConnected(false);
-		});
-	}
-
-	// ── Connectivity E6 harness surface (the M5 localCapture genre: see the
-	// module header for the honesty posture). Inert unless the instance was
-	// launched with the harness user-data seam; under the shipped default
-	// rollout mode `off` it starts no server and only the readiness line is
-	// printed, and only for harness-managed instances. `setSessionCookie` is
-	// the only electron touch the composition needs: the readiness probe and
-	// the session watchdog live in the connectivity module, but cookie
-	// planting must reach `session.defaultSession`. ──
-	if (!e6SurfaceComposed) {
-		e6SurfaceComposed = true;
-		disposeE6Surface = composeConnectivityE6HarnessSurface(win, {
-			setSessionCookie: (origin: string, cookie: E6SessionCookie) =>
-				session.defaultSession.cookies.set(electronCookieDetails(origin, cookie)),
-			// Real queue-depth truth for the saturation endpoint: read the composed
-			// webmail's `__setjoinConnectivityQueueState` through the same window
-			// bridge as the render probe (bounded; every failure falls back to the
-			// policy-mode declaration — see saturation.ts's honesty posture).
-			readEngineQueueState: () => win.webContents.executeJavaScript(QUEUE_STATE_PROBE_SCRIPT),
 		});
 	}
 
@@ -576,37 +505,9 @@ function createWindow(): void {
 
 	if (devServerUrl) {
 		void win.loadURL(devServerUrl);
-	} else if (e6HarnessAppOrigin !== null) {
-		// E6 harness load: plant the fixture-captured member session cookie
-		// BEFORE the first navigation (the SPA probes /auth/me with cookie
-		// credentials during boot — the same HttpOnly cookie a real browser
-		// login receives), then load the gateway-served webmail at the
-		// protected entry route (a public route never starts the SPA's auth
-		// probe). The readiness probe in the composed E6 surface holds the
-		// ready line until the authenticated shell actually rendered.
-		const cookie =
-			resolveE6HarnessSessionCookie(process.env[CONNECTIVITY_SYNC_SESSION_COOKIE_ENV]) ??
-			failE6SessionCookieMissing();
-		void (async () => {
-			await session.defaultSession.cookies.set(electronCookieDetails(e6HarnessAppOrigin, cookie));
-			await win.loadURL(`${e6HarnessAppOrigin}${E6_APP_ENTRY_PATH}`);
-		})().catch((error) => {
-			console.error("connectivity e6 session bootstrap/load failed", error);
-			process.exit(1);
-		});
 	} else {
 		void win.loadFile(indexPath);
 	}
-}
-
-/** Named refusal for the compose-time invariant that the app-origin seam
- *  always ships with a session cookie (the launcher enforces it; this is the
- *  client-side backstop). Unreachable when the launcher is honest. */
-function failE6SessionCookieMissing(): never {
-	throw new Error(
-		`${CONNECTIVITY_SYNC_SESSION_COOKIE_ENV} is required with ${CONNECTIVITY_SYNC_APP_ORIGIN_ENV}; ` +
-			`refusing to load the gateway-served webmail with no member session`,
-	);
 }
 
 app.whenReady().then(() => {
@@ -631,5 +532,4 @@ app.on("window-all-closed", () => {
 app.on("before-quit", () => {
 	mamLifecycleOwner?.stop();
 	void mirrorService?.stop();
-	disposeE6Surface();
 });

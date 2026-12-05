@@ -20,8 +20,7 @@ import {
 	type ScopeKey,
 	type ScopeRevokedEvent,
 	type ScopeSyncState,
-	type StepOutcome,
-	type SyncBudget,
+		type SyncBudget,
 	type SyncLane,
 	type SyncScopeAdapter,
 	type SyncTriggerKind,
@@ -130,6 +129,11 @@ function mergeWakeups(prev: SyncWakeup | undefined, next: SyncWakeup): SyncWakeu
 				? { reason: prev.reason }
 				: {}),
 	};
+}
+
+function keepPendingTrigger(entry: ConsumerEntry, trigger: SyncTriggerKind, wakeup: SyncWakeup | undefined): void {
+	if (entry.pendingTrigger !== 'reconnect') entry.pendingTrigger = trigger;
+	if (wakeup) entry.pendingWakeup = entry.pendingWakeup ? mergeWakeups(wakeup, entry.pendingWakeup) : wakeup;
 }
 
 function isAbortError(err: unknown): boolean {
@@ -405,7 +409,6 @@ export class SyncCoordinator {
 
 		const set = this.#entriesByScope.get(scopeKey);
 		const consumers: ConsumerEntry[] = set ? [...set] : [];
-		const inFlightToWait: Promise<void>[] = [];
 		const shouldDetach = event.subtreeAnchorId === undefined;
 
 		for (const entry of consumers) {
@@ -422,9 +425,6 @@ export class SyncCoordinator {
 			if (entry.controller) {
 				entry.controller.abort(new SyncFenceAbortedError('scope revoked'));
 			}
-			if (entry.inFlight) {
-				inFlightToWait.push(entry.inFlight.catch(() => {}));
-			}
 			this.#emitState(entry);
 		}
 		if (shouldDetach) {
@@ -437,9 +437,6 @@ export class SyncCoordinator {
 		const next = previous
 			.catch(() => {})
 			.then(async () => {
-				if (inFlightToWait.length > 0) {
-					await Promise.allSettled(inFlightToWait);
-				}
 				// Fence scope_revoked cache writes behind any active offline.wipe (#555):
 				// synchronous epoch bump + in-flight aborts already happened above; wait
 				// for db.wipe() to finish before running purgeScopeCache so SQLite writes
@@ -908,6 +905,14 @@ export class SyncCoordinator {
 		let transitionedToFullResync = mode === 'fullResync';
 		let reconciledThisCycle = mode === 'reconcile';
 		let priorCursor: string | null = null;
+		let deadlineExpired = false;
+		const timeout = setTimeout(() => {
+			deadlineExpired = true;
+			controller.abort(new Error('sync page deadline exceeded'));
+		}, this.#maxDurationMs);
+		const aborted = new Promise<null>((resolve) => {
+			controller.signal.addEventListener('abort', () => resolve(null), { once: true });
+		});
 
 		try {
 			// Purge mutex fencing (4a): wait for any in-flight scope purge (e.g.
@@ -920,7 +925,7 @@ export class SyncCoordinator {
 			}
 
 			if (mode === 'delta' && entry.adapter.getCursor) {
-				const cursor = await entry.adapter.getCursor();
+				const cursor = await Promise.race([entry.adapter.getCursor(), aborted]);
 				fence.assertCommitAllowed();
 				priorCursor = cursor;
 				if (cursor === null && entry.adapter.runFullResyncStep) {
@@ -940,8 +945,7 @@ export class SyncCoordinator {
 					entry.dirty = true;
 					entry.budgetYieldPending = true;
 					entry.pendingMode = mode;
-					entry.pendingTrigger = trigger;
-					entry.pendingWakeup = wakeup;
+					keepPendingTrigger(entry, trigger, wakeup);
 					break;
 				}
 
@@ -962,18 +966,12 @@ export class SyncCoordinator {
 					wakeup,
 				};
 
-				let outcome: StepOutcome;
-				if (mode === 'fullResync' && entry.adapter.runFullResyncStep) {
-					outcome = await entry.adapter.runFullResyncStep(ctx);
-				} else if (mode === 'reconcile' && entry.adapter.reconcileScopeMembership) {
-					outcome = await entry.adapter.reconcileScopeMembership(ctx);
-				} else {
-					outcome = await entry.adapter.runDeltaStep(ctx);
-				}
-
-				if (!fence.isCommitAllowed()) {
-					return;
-				}
+				const step = mode === 'fullResync' ? entry.adapter.runFullResyncStep
+					: mode === 'reconcile' ? entry.adapter.reconcileScopeMembership : undefined;
+				const outcome = await Promise.race([
+					(step ?? entry.adapter.runDeltaStep).call(entry.adapter, ctx), aborted,
+				]);
+				if (outcome === null || !fence.isCommitAllowed()) return;
 
 				recordsRemaining = Math.max(0, recordsRemaining - Math.max(0, outcome.recordsProcessed ?? 0));
 				bytesRemaining = Math.max(0, bytesRemaining - Math.max(0, outcome.bytesProcessed ?? 0));
@@ -983,6 +981,10 @@ export class SyncCoordinator {
 				}
 
 				switch (outcome.kind) {
+					case 'deferred': return;
+					case 'deltaCatchup':
+						mode = 'delta';
+						continue;
 					case 'complete': {
 						if (wakeup && wakeup.seq > entry.lastAppliedSeq) {
 							entry.lastAppliedSeq = wakeup.seq;
@@ -1000,7 +1002,14 @@ export class SyncCoordinator {
 							nextCursor !== priorCursor;
 						priorCursor = nextCursor;
 						if (!madeProgress) {
-							// Zero-progress guard: avoid spinning until the deadline.
+							// A record may not fit the remainder of this page. Retry once
+							// with a fresh budget, then stop if the full budget cannot fit it.
+							if (bytesRemaining < this.#maxBytes || recordsRemaining < this.#maxRecords) {
+								entry.dirty = true;
+								entry.budgetYieldPending = true;
+								entry.pendingMode = mode;
+								keepPendingTrigger(entry, trigger, wakeup);
+							}
 							return;
 						}
 						continue;
@@ -1045,12 +1054,6 @@ export class SyncCoordinator {
 				}
 			}
 		} catch (err) {
-			if (entry.preemptedByCritical) {
-				entry.deferredByCritical = true;
-				entry.pendingTrigger = trigger;
-				entry.pendingWakeup = wakeup;
-				return;
-			}
 			if (isAbortError(err) || !fence.isCommitAllowed()) {
 				return;
 			}
@@ -1063,14 +1066,25 @@ export class SyncCoordinator {
 				return;
 			}
 			this.#scheduleBackoff(entry, trigger, wakeup);
+		} finally {
+			clearTimeout(timeout);
+			if (entry.preemptedByCritical && !entry.detached && !entry.disposed) {
+				entry.pendingMode = mode;
+				keepPendingTrigger(entry, trigger, wakeup);
+				entry.dirty = true;
+			}
+			if (deadlineExpired) {
+				entry.pendingMode = mode;
+				this.#scheduleBackoff(entry, trigger, wakeup);
+			}
 		}
 	}
 
 	#scheduleBackoff(entry: ConsumerEntry, trigger: SyncTriggerKind, wakeup: SyncWakeup | undefined): void {
 		if (this.#disposed || entry.disposed || entry.detached || entry.storageFull) return;
 		const delayMs = entry.backoff.markDisconnected();
-		entry.pendingTrigger = trigger;
-		entry.pendingWakeup = wakeup;
+		keepPendingTrigger(entry, trigger, wakeup);
+		entry.dirty = false;
 		if (entry.backoffTimer !== null) {
 			clearTimeout(entry.backoffTimer);
 		}

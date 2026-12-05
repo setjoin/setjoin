@@ -340,17 +340,8 @@ export interface SetjoinNativeBridge {
    *  offline-core vault (Electron desktop); plain browser has
    *  neither, same optionality as `db`. */
   drive?: DriveBridge;
-  /**
-   * E6 harness-only connectivity seam (clients/desktop/electron
-   * src/connectivity/rollout.ts `connectivityBridgeModeFor`): the ONE bridge
-   * field the composed webmail coordinator reads
-   * (`$lib/offline/boot.ts`) to learn the harness pair member's rollout mode
-   * — the member session document cannot carry the device-gated
-   * `offline_effective_policy` block. Absent on every production shell (the
-   * env seam is unset → the Electron preload attaches nothing). Additive,
-   * optional, not a capability: no BRIDGE_VERSION bump.
-   */
-  connectivity?: { rolloutMode: 'off' | 'observe' | 'execute' };
+  /** OS-reported cost of the active route. Missing or unknown keeps restricted work paused. */
+  networkCost?(): Promise<'metered' | 'unmetered' | 'unknown'>;
   /**
    * Compute the device-proof HMAC for an outgoing request. The HMAC secret
    * lives native-side only (like the SQLCipher key — never returned to JS).

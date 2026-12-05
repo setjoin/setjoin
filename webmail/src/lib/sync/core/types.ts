@@ -53,6 +53,8 @@ export interface SyncBudget {
 }
 
 export type StepOutcomeKind =
+	| 'deferred'
+	| 'deltaCatchup'
 	| 'complete'
 	| 'partial'
 	| 'cannotCalculateChanges'
