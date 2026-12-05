@@ -113,8 +113,10 @@ test.describe('Inbox synchronization @user', () => {
     const response = await changes;
     expect(response.ok()).toBe(true);
     const { methodResponses } = await response.json();
+    // psql prints the delivery key as text; the changes reducer returns numeric IDs.
+    expect(deliveredId).toMatch(/^[1-9][0-9]*$/);
     expect(methodResponses).toContainEqual(['Email/changes', expect.objectContaining({
-      created: expect.arrayContaining([deliveredId]),
+      created: expect.arrayContaining([Number(deliveredId)]),
     }), expect.any(String)]);
     await expect(page.getByRole('button', { name: new RegExp(subject) })).toBeVisible();
     expect(connections).toBe(2);
