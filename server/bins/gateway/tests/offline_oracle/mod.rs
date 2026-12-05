@@ -599,7 +599,9 @@ fn project_offline_policy_contract(obs: &mut Value) {
             revised
         };
         if revised != body {
-            obs["response"]["headers"]["content-length"] = json!([revised.len().to_string()]);
+            if let Some(length) = obs["response"]["headers"].get_mut("content-length") {
+                *length = json!([revised.len().to_string()]);
+            }
             obs["response"]["body"] = json!(revised);
         }
     }
