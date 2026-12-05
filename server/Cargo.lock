@@ -6212,6 +6212,7 @@ dependencies = [
  "setjoin-config-secret",
  "setjoin-contracts",
  "setjoin-db",
+ "setjoin-edge-contract",
  "setjoin-pg",
  "setjoin-release-format",
  "setjoin-schema",

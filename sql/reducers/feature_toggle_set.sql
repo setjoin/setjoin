@@ -42,7 +42,7 @@ BEGIN
     ON CONFLICT (key) DO UPDATE SET enabled=EXCLUDED.enabled, updated_at=now();
   SELECT to_jsonb(ft) INTO v_after FROM public.feature_toggles ft WHERE key=p_key;
   PERFORM public.audit_write(p_actor, 'feature_toggle.set', 'feature_toggle', NULL,
-    v_before, v_after, p_ip, btrim(p_reason), 'core');
+    v_before, v_after || jsonb_build_object('sidecarReadiness',public.admin_switch_readiness()), p_ip, btrim(p_reason), 'core');
   PERFORM public.app_notify('config_changed', jsonb_build_object(
     'key',p_key,'enabled',p_enabled,'classification',v_classification)::text);
   RETURN jsonb_build_object('key',p_key,'enabled',p_enabled,

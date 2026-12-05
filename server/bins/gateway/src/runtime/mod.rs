@@ -1174,6 +1174,19 @@ pub async fn run_with_options(
     let (watch_stop_tx, watch_stop_rx) = tokio::sync::watch::channel(false);
     let hub_opt = options.listen_hub.clone();
 
+    if subsystems.workers {
+        if let Some(observer) = crate::switch_observer::Observer::from_env() {
+            let worker = std::env::var("DB_WORKER_DSN").map_err(|_| "DB_WORKER_DSN required for switch observations")?;
+            let db = WorkerDatabase::new(&worker)
+                .map_err(|e| e.to_string())?;
+            let stop = root_stop.clone();
+            bg_tasks.spawn(async move {
+                observer.run(db, stop).await;
+                ("switch-readiness", Ok(()))
+            });
+        }
+    }
+
     if let Some((exec, direct)) = chain_ready {
         let stop = root_stop.clone();
         let hub = hub_opt.clone();

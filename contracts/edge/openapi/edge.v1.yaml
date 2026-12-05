@@ -12,6 +12,7 @@ tags:
   - name: AdminAccessReviews
   - name: AdminGuests
   - name: AdminMailSecurity
+  - name: AdminSwitches
   - name: Auth
   - name: Drive
   - name: Sharing
@@ -2199,6 +2200,37 @@ paths:
           application/json:
             schema:
               $ref: '#/components/schemas/Admin.GuestRevokeInviteRequest'
+  /api/admin/offline/enabled:
+    put:
+      operationId: RetiredOfflineSwitch_setOfflineEnabled
+      summary: Report retirement of the global offline switch
+      parameters: []
+      responses:
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '410':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - Offline
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {}
   /api/admin/outbound-tls-policy:
     get:
       operationId: AdminOutboundTlsPolicyApi_getOutboundTlsPolicy
@@ -2756,6 +2788,111 @@ paths:
                 $ref: '#/components/schemas/Common.ProblemDetails'
       tags:
         - AdminRoles
+  /api/admin/switches:
+    get:
+      operationId: AdminSwitchesApi_listSwitches
+      parameters: []
+      responses:
+        '200':
+          description: The request has succeeded.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Admin.AdminSwitch'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - AdminSwitches
+  /api/admin/switches/{key}:
+    put:
+      operationId: AdminSwitchesApi_updateSwitch
+      parameters:
+        - name: key
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: X-Audit-Reason
+          in: header
+          required: true
+          schema:
+            type: string
+      responses:
+        '204':
+          description: There is no content to send for this request, but the headers may be useful.
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '404':
+          description: The server cannot find the requested resource.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '409':
+          description: The request conflicts with the current state of the server.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          headers:
+            X-Operation-ID:
+              required: false
+              schema:
+                type: string
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - AdminSwitches
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Admin.SwitchUpdate'
   /api/admin/users/{id}/effective-permissions:
     get:
       operationId: AdminRolesApi_getEffectivePermissions
@@ -11270,6 +11407,61 @@ components:
             - type: integer
               format: int64
             - type: 'null'
+    Admin.AdminSwitch:
+      type: object
+      required:
+        - key
+        - category
+        - displayGroup
+        - description
+        - impact
+        - enabled
+        - storedEnabled
+        - defaultEnabled
+        - gatewayEffective
+        - gatewaySource
+        - changeMode
+        - disableBehavior
+        - dependencies
+        - confirmationRequired
+        - sidecars
+      properties:
+        key:
+          type: string
+        category:
+          $ref: '#/components/schemas/Admin.SwitchCategory'
+        displayGroup:
+          type: string
+        description:
+          type: string
+        impact:
+          type: string
+        enabled:
+          type: boolean
+        storedEnabled:
+          anyOf:
+            - type: boolean
+            - type: 'null'
+        defaultEnabled:
+          type: boolean
+        gatewayEffective:
+          type: boolean
+        gatewaySource:
+          $ref: '#/components/schemas/Admin.SwitchSource'
+        changeMode:
+          $ref: '#/components/schemas/Admin.SwitchChangeMode'
+        disableBehavior:
+          $ref: '#/components/schemas/Admin.SwitchDisableBehavior'
+        dependencies:
+          type: array
+          items:
+            type: string
+        confirmationRequired:
+          type: boolean
+        sidecars:
+          type: array
+          items:
+            $ref: '#/components/schemas/Admin.SwitchSidecar'
     Admin.EffectivePermSource:
       type: object
       required:
@@ -11951,6 +12143,59 @@ components:
           type: string
         detail:
           type: string
+    Admin.SwitchCategory:
+      type: string
+      enum:
+        - protocol
+        - workload
+        - security_policy
+    Admin.SwitchChangeMode:
+      type: string
+      enum:
+        - live
+        - disconnect-live-clients
+    Admin.SwitchDisableBehavior:
+      type: string
+      enum:
+        - immediate
+        - stop-admission-drain-existing
+    Admin.SwitchReadiness:
+      type: string
+      enum:
+        - ready
+        - unavailable
+        - unknown
+    Admin.SwitchSidecar:
+      type: object
+      required:
+        - name
+        - status
+      properties:
+        name:
+          $ref: '#/components/schemas/Admin.SwitchSidecarName'
+        status:
+          $ref: '#/components/schemas/Admin.SwitchReadiness'
+    Admin.SwitchSidecarName:
+      type: string
+      enum:
+        - LiveKit
+        - Egress
+        - Valkey
+        - FunASR
+        - Collabora
+    Admin.SwitchSource:
+      type: string
+      enum:
+        - database
+        - environment
+        - default
+    Admin.SwitchUpdate:
+      type: object
+      required:
+        - enabled
+      properties:
+        enabled:
+          type: boolean
     Agent.AdminAgentAuditEntry:
       type: object
       required:

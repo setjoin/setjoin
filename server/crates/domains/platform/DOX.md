@@ -118,13 +118,9 @@ adds a row per route and whose group handlers sit in `platform_terms/<group>.rs`
   `roles.manage`, auth-methods list the Auth console and update `identity.write`. Feature writes
   and SoD PUT also carry `RequireReason` (areas `system`, `security`): a missing header writes
   `sensitive_action.reason_missing` and answers the bare 400.
-- Features: `registry_data.rs` is the compiled `shared/toggle` registry generated from the newest
-  `testdata/registry-v*.json`; `features::tests::registry_matches_newest_snapshot` fails when it
-  drifts (it also checks the digest). Operator semantics are a small table in `features.rs`
-  (covered by the `flist_*` goldens). `gatewayEffective/Source` follow Go's `Resolve` over the
-  database rows plus the four configuration pins (`KERBEROS_ENABLED`, `AD_SYNC_ENABLED`,
-  `DNSSEC_ENABLED` default true, `TLS_AUTOCERT_ROLLOUT`), read from the environment only (not
-  from Go's YAML file). Writes call the V183 reducers; BZ261/262/263 map to Go's problems.
+- `GET /api/admin/switches` returns the compiled registry through an AdminReadTx with the category, plain-language description, capability impact, stored and gateway-effective values, dependencies and observed sidecar status. Configuration pins are KERBEROS_ENABLED, AD_SYNC_ENABLED and DNSSEC_ENABLED.
+- `PUT /api/admin/switches/{key}` requires a live organization-wide `system.config` grant, an `X-Audit-Reason` and a boolean `enabled`. The AdminWriteTx binds the actor and rechecks the grant in the reducer statement. Unknown keys return 404 even in observe mode. Registered keys on the compatibility `/features` writer use the same grant and audit. SoD keeps its dedicated `security.write` route and precheck. Observe-mode unknown-row maintenance and registry mode remain on `/features`.
+- V312 stores one independent worker observation per configured media service. The worker samples each minute with a two-second limit per probe. LiveKit uses ListRooms. Egress checks ListEgress and the installed recording unit. FunASR uses both the room bot and the recognition WebSocket. Valkey uses authenticated PING. Samples expire after three minutes. Collabora requires a current provider-generation observation within its own expiry. Missing evidence yields `unknown`. The listing and every registered switch write read the same projection. The core audit stores the previous and new state with `sidecarReadiness` in the new state. The registry lock serializes changes, including the dedicated SoD transition.
 - Health: verdict cache (5 s), token bucket and one-evaluation lock are process local and
   shared across `/health` and `/admin/health` via one `setjoin_static::health::HealthGate`
   (#295). The ok-to-error `system.health_alert` goes through the optional `health::Alerts`

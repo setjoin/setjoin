@@ -18024,6 +18024,40 @@
       ],
       "oracle_mutators": [],
       "origin": "rust-native"
+    },
+    {
+      "listener": "gateway",
+      "method": "GET",
+      "path": "/admin/switches",
+      "family": "F08",
+      "slice": "admin-switches",
+      "upstream": "local-rust",
+      "state": "ON",
+      "sources": [
+        "server/bins/gateway/src/platform.rs"
+      ],
+      "oracle_commands": [
+        ""
+      ],
+      "oracle_mutators": [],
+      "origin": "rust-native"
+    },
+    {
+      "listener": "gateway",
+      "method": "PUT",
+      "path": "/admin/switches/{key}",
+      "family": "F08",
+      "slice": "admin-switches",
+      "upstream": "local-rust",
+      "state": "ON",
+      "sources": [
+        "server/bins/gateway/src/platform.rs"
+      ],
+      "oracle_commands": [
+        ""
+      ],
+      "oracle_mutators": [],
+      "origin": "rust-native"
     }
   ]
 }
