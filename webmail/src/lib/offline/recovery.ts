@@ -275,7 +275,7 @@ function artifactInsert(input: RecoveryManifest): NativeBatchStatement {
  * native transaction. A missing or evicted digest violates the item table's
  * NOT NULL constraint and rolls back every statement, including the receipt.
  */
-export async function publishRecoveryArtifact(db: OfflineDbBridge, input: RecoveryManifest, assertActive: () => void) {
+export async function publishRecoveryArtifact(db: Pick<OfflineDbBridge, "transactionBatch">, input: RecoveryManifest, assertActive: () => void) {
   validateRecoveryManifest(input);
   if (!db.transactionBatch) throw new Error("atomic recovery publication unavailable");
   const identity = input.receipt.artifactIdentity;
