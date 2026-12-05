@@ -430,7 +430,7 @@ async fn run_inner(
         std::fs::create_dir_all(&dir)?;
         // The two former rollout-gate cases now perform the same authenticated
         // preference write as success. Use its independent recorded effects.
-        let baseline_label = if !recording && action == "sync-put" && matches!(label, "mode-off" | "no-policy") {
+        let baseline_label = if !recording && action == "sync-put" && matches!(label, "mode-off" | "no-policy" | "missing") {
             "success"
         } else {
             label
@@ -446,7 +446,12 @@ async fn run_inner(
         } else {
             let mut expected: Value = common::golden_doc(&file, "observation", &observation);
             if action == "sync-put" && expected["observation"]["response"]["status"] == 200 {
-                project_offline_preferences(label, &mut expected["observation"]["response"])?;
+                let obs = &mut expected["observation"];
+                project_offline_preferences(label, &mut obs["response"])?;
+                if label == "missing" {
+                    obs["request"]["body"] = json!(r#"{"optIn":true}"#);
+                    obs["effects"][0]["after"]["devices"] = obs["effects"][0]["before"]["devices"].clone();
+                }
             }
             let compared = golden::compare(&expected["observation"], &observation);
             if mutant {
@@ -462,7 +467,10 @@ async fn run_inner(
                 return Ok(());
             }
             compared?;
-            let expected: Value = common::golden_doc(&row_file, "effects", &observation["effects"]);
+            let mut expected: Value = common::golden_doc(&row_file, "effects", &observation["effects"]);
+            if action == "sync-put" && label == "missing" {
+                expected["effects"][0]["after"]["devices"] = expected["effects"][0]["before"]["devices"].clone();
+            }
             golden::compare(&expected["effects"], &observation["effects"])?;
             eprintln!("GOLDEN-REPLAY: {route_name} :: {label}");
         }
@@ -522,9 +530,9 @@ fn project_offline_preferences(label: &str, response: &mut Value) -> Result<(), 
         .as_object_mut()
         .ok_or("missing sync policy")?;
     qos.remove("mode");
-    qos.get_mut("requested")
-        .ok_or("missing requested preferences")?["backgroundSyncEnabled"] =
-        json!(matches!(label, "clamp" | "fold"));
+    let requested = qos.get_mut("requested").ok_or("missing requested preferences")?;
+    requested["optIn"] = json!(label != "opt-out");
+    requested["backgroundSyncEnabled"] = json!(matches!(label, "clamp" | "fold" | "missing"));
     qos.get_mut("effective")
         .and_then(Value::as_object_mut)
         .ok_or("missing effective policy")?
@@ -544,6 +552,10 @@ fn project_offline_preferences(label: &str, response: &mut Value) -> Result<(), 
         );
         offline["allowed"] = json!(false);
         offline["requireApproval"] = json!(true);
+    }
+    if label == "missing" {
+        offline["maxOfflineDays"] = json!(7);
+        offline["syncQoS"]["backgroundAllowed"] = json!(true);
     }
     let body = format!("{}\n", serde_json::to_string(&payload)?);
     response["headers"]["content-length"] = json!([body.len().to_string()]);

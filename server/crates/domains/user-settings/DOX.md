@@ -83,7 +83,7 @@ outside the tree (`tmp/gofree/settings1/catalog.py`, one `SLICES` entry per slic
   `PUT /user/offline/sync-preferences` calls `offline_device_set_preferences` directly under
   `setjoin_app` (both mailbox and user GUCs are set by `run_mailbox_write_contract_pipelined`),
   returning 200 `effectiveCapabilities` and emitting `capsChanged` on `tag:<mailbox>`.
-- The sync-preference writer uses the signed device ID and verifies registration under the authenticated user. It stores preferences independently of the retired rollout mode. The effective policy returned to the client intersects administrator ceilings with the device preferences and approval. Unregistered devices receive 404.
+- The sync-preference writer uses the signed device ID and verifies registration under the authenticated user. A body containing only `optIn` preserves the window and scheduling preferences. Sending the three scheduling preferences preserves the window and opt-in. Discovery and the write response expose the stored `syncQoS.requested.optIn` separately from effective admission. The effective policy returned to the client intersects administrator ceilings with the device preferences and approval. Unregistered devices receive 404.
 - No new family mutants: `no-tenant-filter` and `double-bump` stay settings-a's. Oracle labels
   live in `tests/settings_oracle/b.rs`; the `repeat` case of sync-put starts from Go's 409.
 

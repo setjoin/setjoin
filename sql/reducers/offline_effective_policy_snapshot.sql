@@ -41,6 +41,7 @@ BEGIN
                 'schemaVersion', 1,
                 'backgroundAllowed', false,
                 'requested', jsonb_build_object(
+                    'optIn', false,
                     'backgroundSyncEnabled', false,
                     'automaticNetwork', 'never',
                     'attachmentPrefetch', 'never'),
@@ -131,6 +132,7 @@ BEGIN
             'backgroundAllowed',
                 v_allowed AND v_background_allowed AND v_device_background,
             'requested', jsonb_build_object(
+                'optIn', v_opt_in,
                 'backgroundSyncEnabled', v_device_background,
                 'automaticNetwork', v_network_requested,
                 'attachmentPrefetch', v_attachment_requested),

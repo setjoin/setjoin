@@ -1,6 +1,6 @@
 -- pgTAP: offline sync policy, device preferences and mailbox isolation.
 BEGIN;
-SELECT plan(30);
+SELECT plan(32);
 
 SELECT has_column('public','offline_policies','background_sync_allowed',
   'V209 adds policy background authority');
@@ -85,6 +85,18 @@ SELECT is(offline_effective_policy(
   (SELECT owner_mb FROM _accounts),(SELECT owner_device FROM _devices))
   #>> '{syncQoS,requested,backgroundSyncEnabled}','true',
   'the authenticated device can read its stored background preference');
+
+SELECT offline_device_set_preferences(
+  (SELECT owner_mb FROM _accounts),(SELECT owner_device FROM _devices),
+  false,NULL,NULL,NULL,NULL);
+SELECT is(offline_effective_policy((SELECT owner_mb FROM _accounts),(SELECT owner_device FROM _devices))
+  #>> '{syncQoS,requested,optIn}','false','the snapshot exposes opt-out even for an approved device');
+SELECT is((SELECT jsonb_build_array(offline_opt_in,offline_window_days,background_sync_enabled,
+   automatic_network_pref,attachment_prefetch_pref) FROM user_devices WHERE id=(SELECT owner_device FROM _devices)),
+   '[false,14,true,"any","unmetered"]'::jsonb,'changing opt-in alone preserves the window and sync preferences');
+SELECT offline_device_set_preferences(
+  (SELECT owner_mb FROM _accounts),(SELECT owner_device FROM _devices),
+  true,NULL,NULL,NULL,NULL);
 
 SELECT offline_policy_set(
   (SELECT admin_uid FROM _ids),(SELECT id FROM _policy),'cas-user-renamed','user',

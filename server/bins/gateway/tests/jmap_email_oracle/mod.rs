@@ -1958,6 +1958,7 @@ fn normalize_wave27_observation(case: &str, expected: &mut Value, actual: &mut V
                             "automaticNetwork": "never"
                         },
                         "requested": {
+                            "optIn": false,
                             "backgroundSyncEnabled": false,
                             "attachmentPrefetch": "never",
                             "automaticNetwork": "unmetered"

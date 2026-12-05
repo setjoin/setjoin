@@ -375,14 +375,7 @@ async fn sync_body(r: &mut Request<Body>) -> Option<sync::SyncPut> {
     if stream.next().is_some() {
         return None;
     }
-    let mut out = sync::SyncPut {
-        opt_in: None,
-        window_days: None,
-        background: false,
-        network: String::new(),
-        prefetch: String::new(),
-    };
-    let mut background_supplied = false;
+    let mut out = sync::SyncPut::default();
     match value {
         serde_json::Value::Null => {}
         serde_json::Value::Object(map) => {
@@ -404,19 +397,20 @@ async fn sync_body(r: &mut Request<Body>) -> Option<sync::SyncPut> {
                 match crate::guests_input::fold(&key).as_str() {
                     "optin" => out.opt_in = Some(value.as_bool()?),
                     "windowdays" => out.window_days = Some(value.as_i64()?),
-                    "backgroundsyncenabled" => {
-                        out.background = value.as_bool()?;
-                        background_supplied = true;
-                    }
-                    "automaticnetwork" => out.network = value.as_str()?.to_owned(),
-                    "attachmentprefetch" => out.prefetch = value.as_str()?.to_owned(),
+                    "backgroundsyncenabled" => out.background = Some(value.as_bool()?),
+                    "automaticnetwork" => out.network = Some(value.as_str()?.to_owned()),
+                    "attachmentprefetch" => out.prefetch = Some(value.as_str()?.to_owned()),
                     _ => return None,
                 }
             }
         }
         _ => return None,
     }
-    (sync::valid(&out) && (out.opt_in.is_some() || background_supplied)).then_some(out)
+    if out.opt_in.is_some() && out.window_days.is_some() {
+        // The original full form defaults an omitted boolean to false.
+        out.background.get_or_insert(false);
+    }
+    out.valid().then_some(out)
 }
 
 /// Go's `WriteJSON(map[string]string{"status": ...})`.
