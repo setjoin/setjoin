@@ -4,72 +4,59 @@
 // canonical /api/settings/view GET/PUT pair (read-modify-write to preserve siblings). The
 // on-DEVICE store/free sizes come from the native offline-core bridge ('mail'
 // store), not here — see lib/offline/storeFacade.ts (native-offline pivot).
+import { ProblemError, problemFromPayload } from '$lib/http';
 import { createEdgeClient } from '$lib/edge/client';
 import type { SizeEstimate } from '$lib/offline/sizeFit';
 import { DEFAULT_OFFLINE_WINDOW, isOfflineWindow, type OfflineWindow } from '$lib/offline/window';
 
-const sizeEstimateClient = createEdgeClient({
+const offlineEdge = createEdgeClient({
 	loginRedirect: null,
-	onError: () => 'Failed to load offline size estimate'
-});
-const quotaClient = createEdgeClient({
-	loginRedirect: null,
-	onError: () => 'Failed to load mailbox quota'
-});
-const viewLoadClient = createEdgeClient({
-	loginRedirect: null,
-	onError: () => 'Failed to load view preferences'
-});
-const viewSaveClient = createEdgeClient({
-	loginRedirect: null,
-	onError: () => 'Failed to save offline window'
+	onError: (res) => problemFromPayload(null, res)
 });
 
-export async function getOfflineSizeEstimate(): Promise<SizeEstimate> {
-	const { data, error, response } = await sizeEstimateClient.GET('/api/offline/size-estimate');
-	if (!response.ok || error !== undefined || data === undefined) {
-		throw new Error('Failed to load offline size estimate');
+type OfflineResult<T> = { data?: T; error?: unknown; response: Response };
+
+async function offlineResponse<T>(request: Promise<OfflineResult<T>>, message: string): Promise<OfflineResult<T>> {
+	let result: OfflineResult<T>;
+	try {
+		result = await request;
+	} catch (err) {
+		if (err instanceof ProblemError) throw new ProblemError({ ...err, detail: message });
+		throw err;
 	}
+	if (!result.response.ok || result.error !== undefined) {
+		throw problemFromPayload(null, result.response, message);
+	}
+	return result;
+}
+
+async function offlineData<T>(request: Promise<OfflineResult<T>>, message: string): Promise<T> {
+	const { data, response } = await offlineResponse(request, message);
+	if (data === undefined) throw problemFromPayload(null, response, message);
 	return data;
 }
 
-// getMailboxQuota returns this user's own mailbox storage total (used/quota,
-// summed across their mailboxes) for the Settings Cloud storage bar. Server
-// scopes by user_id from auth (GET /user/quota).
-export async function getMailboxQuota(): Promise<{ usedBytes: number; quotaBytes: number }> {
-	const { data, error, response } = await quotaClient.GET('/api/user/quota');
-	if (!response.ok || error !== undefined || data === undefined) {
-		throw new Error('Failed to load mailbox quota');
-	}
-	return data;
+export function getOfflineSizeEstimate(): Promise<SizeEstimate> {
+	return offlineData(offlineEdge.GET('/api/offline/size-estimate'), 'Failed to load offline size estimate');
+}
+
+export function getMailboxQuota(): Promise<{ usedBytes: number; quotaBytes: number }> {
+	return offlineData(offlineEdge.GET('/api/user/quota'), 'Failed to load mailbox quota');
+}
+
+function getViewPreferences() {
+	return offlineData(offlineEdge.GET('/api/settings/view'), 'Failed to load view preferences');
 }
 
 export async function getOfflineWindow(): Promise<OfflineWindow> {
-	const { data, error, response } = await viewLoadClient.GET('/api/settings/view');
-	if (!response.ok || error !== undefined || data === undefined) {
-		throw new Error('Failed to load view preferences');
-	}
-	const w = data.offlineWindow;
-	return isOfflineWindow(w) ? w : DEFAULT_OFFLINE_WINDOW;
+	const { offlineWindow } = await getViewPreferences();
+	return isOfflineWindow(offlineWindow) ? offlineWindow : DEFAULT_OFFLINE_WINDOW;
 }
 
 export async function saveOfflineWindow(w: OfflineWindow): Promise<void> {
-	const {
-		data: prefs,
-		error: loadError,
-		response: loadResponse
-	} = await viewLoadClient.GET('/api/settings/view');
-	if (!loadResponse.ok || loadError !== undefined || prefs === undefined) {
-		throw new Error('Failed to load view preferences');
-	}
-	const { error: saveError, response: saveResponse } = await viewSaveClient.PUT(
-		'/api/settings/view',
-		{
-			body: { ...prefs, offlineWindow: w },
-			parseAs: 'text'
-		}
+	const prefs = await getViewPreferences();
+	await offlineResponse(
+		offlineEdge.PUT('/api/settings/view', { body: { ...prefs, offlineWindow: w }, parseAs: 'text' }),
+		'Failed to save offline window'
 	);
-	if (!saveResponse.ok || saveError !== undefined) {
-		throw new Error('Failed to save offline window');
-	}
 }
