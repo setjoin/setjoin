@@ -1,5 +1,5 @@
 BEGIN;
-SELECT plan(12);
+SELECT plan(13);
 INSERT INTO switch_sidecar_observations(name,status,observed_at)
 VALUES ('LiveKit','ready',now()),('Egress','unavailable',now())
 ON CONFLICT(name) DO UPDATE SET status=excluded.status,observed_at=excluded.observed_at;
@@ -32,6 +32,8 @@ VALUES('collabora',2,'degraded','exhausted',statement_timestamp()+interval '5 mi
 SELECT is(admin_switch_readiness()->>'Collabora','unavailable','current failed capacity overrides the previous success');
 SELECT ok(NOT has_table_privilege('setjoin_app','switch_sidecar_observations','INSERT'),
   'request credential cannot write readiness evidence');
+SELECT ok(NOT has_function_privilege('setjoin_app','admin_switch_readiness()','EXECUTE'),
+  'request credential cannot read raw operational status');
 SELECT ok(has_table_privilege('setjoin_worker','switch_sidecar_observations','UPDATE'),
   'worker credential can publish observations');
 

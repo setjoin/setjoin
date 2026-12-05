@@ -33,7 +33,7 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, public AS $$
   ) observed;
 $$;
 SELECT public.apply_worker_ownership('public.admin_switch_readiness()'::regprocedure);
-REVOKE ALL ON FUNCTION public.admin_switch_readiness() FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION public.admin_switch_readiness() TO setjoin_worker, setjoin_app;
+REVOKE ALL ON FUNCTION public.admin_switch_readiness() FROM PUBLIC,setjoin_app;
+GRANT EXECUTE ON FUNCTION public.admin_switch_readiness() TO setjoin_worker, setjoin_owner;
 GRANT EXECUTE ON FUNCTION public.feature_toggle_set(text,boolean,bigint,inet,text) TO setjoin_worker;
 INSERT INTO public.schema_migrations(version,applied_at) VALUES (312,now()) ON CONFLICT (version) DO NOTHING;
