@@ -35,6 +35,8 @@ $$;
 SELECT public.apply_worker_ownership('public.admin_switch_readiness()'::regprocedure);
 REVOKE ALL ON FUNCTION public.admin_switch_readiness() FROM PUBLIC,setjoin_app;
 GRANT EXECUTE ON FUNCTION public.admin_switch_readiness() TO setjoin_worker, setjoin_owner;
+REVOKE ALL ON TABLE public.feature_toggles FROM PUBLIC, setjoin_app;
+GRANT SELECT ON TABLE public.feature_toggles TO setjoin_app;
 REVOKE ALL ON FUNCTION public.feature_toggle_set(text,boolean,bigint,inet,text) FROM PUBLIC, setjoin_app;
 GRANT EXECUTE ON FUNCTION public.feature_toggle_set(text,boolean,bigint,inet,text) TO setjoin_worker;
 INSERT INTO public.schema_migrations(version,applied_at) VALUES (312,now()) ON CONFLICT (version) DO NOTHING;

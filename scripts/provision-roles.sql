@@ -533,6 +533,10 @@ END $$;
 -- Governance readiness is a bounded worker observation, independent of core health.
 DO $$
 BEGIN
+  IF to_regclass('public.feature_toggles') IS NOT NULL THEN
+    REVOKE ALL ON TABLE public.feature_toggles FROM PUBLIC, setjoin_app;
+    GRANT SELECT ON TABLE public.feature_toggles TO setjoin_app;
+  END IF;
   IF to_regclass('public.switch_sidecar_observations') IS NOT NULL THEN
     REVOKE ALL ON TABLE public.switch_sidecar_observations FROM PUBLIC, setjoin_app, setjoin_worker;
     GRANT SELECT, INSERT, UPDATE ON TABLE public.switch_sidecar_observations TO setjoin_worker;

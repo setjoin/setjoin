@@ -1,5 +1,5 @@
 BEGIN;
-SELECT plan(17);
+SELECT plan(18);
 INSERT INTO switch_sidecar_observations(name,status,observed_at)
 VALUES ('LiveKit','ready',now()),('Egress','unavailable',now())
 ON CONFLICT(name) DO UPDATE SET status=excluded.status,observed_at=excluded.observed_at;
@@ -46,6 +46,10 @@ SELECT ok(NOT has_function_privilege('setjoin_app','public.feature_toggle_set(te
   'the request credential cannot invoke the underlying switch writer');
 SELECT ok(has_function_privilege('setjoin_worker','public.feature_toggle_set(text,boolean,bigint,inet,text)','EXECUTE'),
   'the admin transaction can delegate to the audited writer');
+
+SELECT ok(has_table_privilege('setjoin_app','public.feature_toggles','SELECT')
+  AND NOT has_table_privilege('setjoin_app','public.feature_toggles','INSERT,UPDATE,DELETE,TRUNCATE'),
+  'runtime policy reads retain access while table writes require the admin credential');
 
 CREATE FUNCTION pg_temp.reject_switch_audit() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
