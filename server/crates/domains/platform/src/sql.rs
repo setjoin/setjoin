@@ -607,7 +607,7 @@ pub const SWITCHES_LIST: SqlContract = SqlContract {
 pub const SWITCH_UPDATE: SqlContract = SqlContract {
     id: "platform.switch_update",
     domain: "platform",
-    sql: "SELECT feature_toggle_set($2,$3,$1,NULLIF($4,'')::inet,$5)::text WHERE admin_org_wide_grant($1,ARRAY['system.config']) AND feature_registry_classify($2)='known'",
+    sql: "SELECT public.admin_switch_update($1, $2, $3, $4, $5)::text",
     params: &[Type::INT8, Type::TEXT, Type::BOOL, Type::TEXT, Type::TEXT],
     columns: &[ColumnSpec::unnamed(Type::TEXT)],
     scope: SqlScope::AdminWrite,

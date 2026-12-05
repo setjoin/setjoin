@@ -1,5 +1,5 @@
 BEGIN;
-SELECT plan(13);
+SELECT plan(15);
 INSERT INTO switch_sidecar_observations(name,status,observed_at)
 VALUES ('LiveKit','ready',now()),('Egress','unavailable',now())
 ON CONFLICT(name) DO UPDATE SET status=excluded.status,observed_at=excluded.observed_at;
@@ -36,6 +36,11 @@ SELECT ok(NOT has_function_privilege('setjoin_app','admin_switch_readiness()','E
   'request credential cannot read raw operational status');
 SELECT ok(has_table_privilege('setjoin_worker','switch_sidecar_observations','UPDATE'),
   'worker credential can publish observations');
+
+SELECT ok(NOT has_function_privilege('setjoin_app','public.admin_switch_update(bigint,text,boolean,text,text)','EXECUTE'),
+  'request credential cannot run the admin switch reducer');
+SELECT ok(has_function_privilege('setjoin_worker','public.admin_switch_update(bigint,text,boolean,text,text)','EXECUTE'),
+  'the admin transaction can run the switch reducer');
 
 CREATE FUNCTION pg_temp.reject_switch_audit() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN

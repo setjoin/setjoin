@@ -14,6 +14,7 @@ All business logic for the mail server lives in these PostgreSQL stored procedur
 
 | Function | File | Purpose | Key Parameters | Notifies/State Bumps |
 |----------|------|---------|----------------|----------------------|
+| `admin_switch_update` | admin_switch_update.sql | Checks the actor's organization-wide `system.config` grant and registered key, then calls the audited `feature_toggle_set` in the same statement. | actor, key, enabled, IP, audit reason | `config_changed` |
 | `feature_toggle_set` | feature_toggle_set.sql | Audited feature mutation under the finite registry lock. Stores the prior and resulting switch state and current sidecar readiness in the core audit. Unknown observe-mode compatibility keys must use dotted lowercase segments. The protected SoD key remains dedicated-route only. | key, enabled, actor, IP, audit reason | `config_changed` |
 
 ### Office managed delivery and admission

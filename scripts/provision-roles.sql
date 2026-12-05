@@ -368,8 +368,9 @@ BEGIN
         ('public.search_purge_evict_trg_fn()'),
         -- #299 (V302): webauthn_login_replays retention pruner stays strictly worker-only.
         ('public.rust_identity_webauthn_replays_prune(integer)'),
-        -- #763: administrative switch telemetry is read only under verified admin authority.
-        ('public.admin_switch_readiness()')
+        -- #763: switch readiness and the audited switch writer use the admin transaction credential.
+        ('public.admin_switch_readiness()'),
+        ('public.admin_switch_update(bigint,text,boolean,text,text)')
       ) AS exact_worker(signature)
      WHERE to_regprocedure(signature) IS NOT NULL
   LOOP
