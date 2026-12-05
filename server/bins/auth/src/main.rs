@@ -2,6 +2,7 @@ use setjoin_auth::{AuthServer, Config};
 use std::sync::Arc;
 #[tokio::main]
 async fn main() {
+    setjoin_tls::install_default_provider();
     if let Err(e) = run().await {
         eprintln!("setjoin-auth: {e}");
         std::process::exit(1);

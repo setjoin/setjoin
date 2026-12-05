@@ -161,6 +161,10 @@ impl Submission {
         self.blobs = Some(blobs);
         self
     }
+    pub fn with_starttls(mut self, tls: Arc<tokio_rustls::rustls::ServerConfig>) -> Self {
+        self.starttls = Some(tls);
+        self
+    }
     /// Go `SetTLS`: STARTTLS backed by `setjoin_tls::ReloadingPem` hot-reload.
     pub fn with_starttls_files(mut self, cert: PathBuf, key: PathBuf) -> Result<Self, String> {
         self.starttls = Some(crate::tls::server_config(&cert, &key)?);

@@ -133,6 +133,7 @@ pub fn default_subsystems_for_argv0(argv0: &str) -> Subsystems {
 
 /// Main process entry point called by `bins/setjoind/src/main.rs`.
 pub fn run_cli() -> ExitCode {
+    setjoin_tls::install_default_provider();
     let args: Vec<String> = std::env::args().collect();
     let env_subsystems = std::env::var("SETJOIND_SUBSYSTEMS").ok();
     let subsystems = match parse_cli(&args, env_subsystems.as_deref()) {

@@ -44,6 +44,14 @@ final inbound/submission listener activation remains staged for #351, and
 there is no TCP proxy or back-to-Go execution path. Link-protect preparation must
 run before DKIM and retain the original message on rewrite error, as Go does.
 
+Outbound `STARTTLS` (#751) uses `setjoin_tls::hybrid_client_provider()` (`X25519MLKEM768`
+with `pqc_handshake = 10s`, clamped to `timeouts.command`). Only pre-certificate transport
+IO errors, handshake timeouts, or allowlisted pre-cert TLS alerts trigger a single
+fresh-TCP retry using `setjoin_tls::classical_client_provider()`, with TLS unconditionally
+mandatory on the retry connection regardless of `require_tls` and the exact same DANE/PKIX
+verifier; `PqcNegativeCache` (4096 entries, 24h TTL) caches a host only after that
+classical retry (including post-TLS `EHLO`) succeeds.
+
 ## Oracle
 
 `outbound_oracle_record_test.go` (`gofree_record`) calls frozen `processBatch`,

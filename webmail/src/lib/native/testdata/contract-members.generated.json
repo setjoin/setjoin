@@ -55,9 +55,8 @@
         "isEnrolled",
         "isUnlocked",
         "listTotp",
-        "unlock",
+        "open",
         "unlockBiometric",
-        "unlockPassphrase",
         "version"
       ],
       "optional": []

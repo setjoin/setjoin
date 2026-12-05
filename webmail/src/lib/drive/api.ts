@@ -115,7 +115,7 @@ export interface DriveSpace {
 	usedBytes: number;
 	quotaBytes: number | null;
 	changeSeq: number;
-	aclMode?: 'legacy' | 'shadow' | 'acl';
+	aclMode?: 'acl';
 	aclEpoch?: number;
 	rootCapabilities?: DriveCapability[];
 	accessGovernanceEnabled?: boolean;
@@ -209,7 +209,7 @@ export interface DriveNodeAccess {
 	spaceId: string;
 	nodeName: string;
 	nodeKind: 'folder' | 'file';
-	aclMode: 'legacy' | 'shadow' | 'acl';
+	aclMode: 'acl';
 	epoch: string;
 	capabilities: DriveCapability[];
 	traverseOnly: boolean;

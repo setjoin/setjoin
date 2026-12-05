@@ -95,7 +95,7 @@ after those gates pass; architecture diagrams and simulators cannot substitute.
 
 The first Core GA includes Webmail, Electron Desktop (`clients/desktop/electron/`), `setjoin-agent` CLI (`clients/rust/setjoin-agent/`), and standards-based SMTP/IMAP/CalDAV/CardDAV access (supporting Apple Mail, Thunderbird, and native iOS/Android mail, calendar, and contacts clients out of the box plus mobile web). Each shipped desktop OS cell requires its own install, authentication, synchronization, offline/reconnect (`SyncCoordinator` + `offline-core`), local-key, update/rollback, and removal evidence.
 
-Native iOS/Android (`src-tauri`) and HarmonyOS shells are removed from `main` pre-GA (`#336`, [ARCH-042](../adr/ARCH-042-pre-ga-scope-packaging-and-runtime-simplification.md)) and deferred to clean post-GA native mobile development so First Core GA does not carry mobile device-matrix bloat.
+Native iOS/Android (Tauri Mobile) and HarmonyOS shells are removed from `main` pre-GA (`#336`, [ARCH-042](../adr/ARCH-042-pre-ga-scope-packaging-and-runtime-simplification.md)) and deferred to clean post-GA native mobile development so First Core GA does not carry mobile device-matrix bloat.
 
 ## Exchange-replacement claims
 

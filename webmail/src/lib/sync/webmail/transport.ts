@@ -2,15 +2,14 @@
 //
 // Bridges:
 // - Members: JMAP WebSocket hub (`$lib/jmap/websocket`) — Wave 2.5
-//   `SyncWakeup` / `ScopeRevoked` frames + legacy RFC 8887 `StateChange`,
-//   `ChatEvent`, `DriveWatch`, and dynamic `ScopeAttach`/`ScopeDetach`.
+//   `SyncWakeup` / `ScopeRevoked` frames, `scope_revoked` control frames,
+//   and dynamic `ScopeAttach`/`ScopeDetach`.
 //   Note: `offline.wipe` is owned exclusively by `$lib/offline/wipe.ts`
 //   (`installWipeHandler`) which enforces fail-closed `deviceId === ownDeviceId()`
 //   targeting BEFORE invoking registered pre-wipe abort hooks (#555 4e), so a
 //   sibling-device wipe never aborts this device's in-flight sync.
 // - Mailbox-less Guests: single shared ref-counted EventSource
-//   (`$lib/chat/guestEventSource`) subscribing to 'chat', 'meet',
-//   'sync_wakeup', and 'scope_revoked'.
+//   (`$lib/chat/guestEventSource`) subscribing to 'sync_wakeup' and 'scope_revoked'.
 //
 // Uses namespace imports with runtime guards so the 19+ existing Vitest suites
 // with partial `vi.mock('$lib/jmap/websocket', ...)` / `guestEventSource` mocks
@@ -36,24 +35,12 @@ export type WebmailTransportMode = 'member' | 'guest';
 
 export interface WebmailWakeupTransportOptions {
 	mode: WebmailTransportMode;
-	/** Canonical scopeId used when bridging legacy account-wide JMAP StateChanges. */
-	primaryMailboxScopeId?: string;
 	/** Optional injected WebSocketHub (tests). Defaults to module singleton. */
 	wsHub?: WebSocketHub;
 	/** Optional injected GuestEventSourceHub (tests). Defaults to shared singleton. */
 	guestHub?: GuestEventSourceHub;
 	onWarning?: ValidationWarnFn;
 }
-
-const LEGACY_JMAP_TYPES = [
-	'Email',
-	'Mailbox',
-	'Thread',
-	'Calendar',
-	'CalendarEvent',
-	'Contact',
-	'Task',
-] as const;
 
 /**
  * Safely reads an optional function export from a namespace import.
@@ -72,7 +59,6 @@ function readOptionalExport<T>(mod: object, key: string): T | null {
 
 export class WebmailWakeupTransport implements WakeupTransport {
 	readonly #mode: WebmailTransportMode;
-	readonly #primaryMailboxScopeId: string;
 	readonly #wsHub?: WebSocketHub;
 	readonly #guestHub?: GuestEventSourceHub;
 	readonly #onWarning: ValidationWarnFn;
@@ -87,7 +73,6 @@ export class WebmailWakeupTransport implements WakeupTransport {
 
 	constructor(options: WebmailWakeupTransportOptions) {
 		this.#mode = options.mode;
-		this.#primaryMailboxScopeId = options.primaryMailboxScopeId ?? 'primary';
 		this.#wsHub = options.wsHub;
 		this.#guestHub = options.guestHub;
 		this.#onWarning =
@@ -115,9 +100,6 @@ export class WebmailWakeupTransport implements WakeupTransport {
 		const subControl = this.#wsHub
 			? this.#wsHub.subscribeControl.bind(this.#wsHub)
 			: readOptionalExport<typeof wsModule.subscribeControl>(wsModule, 'subscribeControl');
-		const subJmap = this.#wsHub
-			? this.#wsHub.subscribe.bind(this.#wsHub)
-			: readOptionalExport<typeof wsModule.subscribe>(wsModule, 'subscribe');
 		const subReconnect = this.#wsHub
 			? this.#wsHub.subscribeReconnect.bind(this.#wsHub)
 			: readOptionalExport<typeof wsModule.subscribeReconnect>(wsModule, 'subscribeReconnect');
@@ -136,52 +118,6 @@ export class WebmailWakeupTransport implements WakeupTransport {
 					if (evt) this.#emitRevoke(evt);
 				}),
 			);
-
-			// Legacy ChatEvent bridge
-			this.#unsubscribers.push(
-				subType('ChatEvent', (payload) => {
-					const raw = payload.event;
-					if (!raw || typeof raw !== 'object') return;
-					const evt = raw as { channelId?: unknown; seq?: unknown; event?: unknown };
-					if (typeof evt.channelId !== 'number' || !Number.isSafeInteger(evt.channelId) || evt.channelId <= 0) {
-						return;
-					}
-					const seq =
-						typeof evt.seq === 'number' && Number.isSafeInteger(evt.seq) && evt.seq >= 0 ? evt.seq : 0;
-					const wakeup = validateSyncWakeup(
-						{
-							scopeKind: 'channel',
-							scopeId: String(evt.channelId),
-							seq,
-							reason: typeof evt.event === 'string' ? evt.event : 'chat_event',
-						},
-						this.#onWarning,
-					);
-					if (wakeup) this.#emitWakeup(wakeup);
-				}),
-			);
-
-			// Legacy DriveWatch bridge
-			this.#unsubscribers.push(
-				subType('DriveWatch', (payload) => {
-					const raw = payload.event;
-					if (!raw || typeof raw !== 'object') return;
-					const evt = raw as { spaceId?: unknown; op?: unknown };
-					if (typeof evt.spaceId !== 'number' || !Number.isSafeInteger(evt.spaceId) || evt.spaceId <= 0) {
-						return;
-					}
-					const wakeup = validateSyncWakeup(
-						{
-							scopeKind: 'space',
-							scopeId: String(evt.spaceId),
-							seq: 0,
-							reason: typeof evt.op === 'string' ? evt.op : 'drive_watch',
-						},
-						this.#onWarning,
-					);
-					if (wakeup) this.#emitWakeup(wakeup);
-				}),
-			);
 		}
 
 		if (subControl) {
@@ -189,31 +125,6 @@ export class WebmailWakeupTransport implements WakeupTransport {
 				subControl('scope_revoked', (payload) => {
 					const evt = validateScopeRevoked(payload, this.#onWarning);
 					if (evt) this.#emitRevoke(evt);
-				}),
-			);
-		}
-
-		if (subJmap) {
-			// Legacy RFC 8887 StateChange bridge (mixed-version rollout)
-			this.#unsubscribers.push(
-				subJmap([...LEGACY_JMAP_TYPES], (changes) => {
-					const changed: Record<string, string> = {};
-					const dataTypes: string[] = [];
-					for (const [k, v] of Object.entries(changes)) {
-						if (typeof v === 'string') {
-							changed[k] = v;
-							dataTypes.push(k);
-						}
-					}
-					if (dataTypes.length === 0) return;
-					this.#emitWakeup({
-						scopeKind: 'mailbox',
-						scopeId: this.#primaryMailboxScopeId,
-						seq: 0,
-						dataTypes,
-						changed,
-						reason: 'legacy_state_change',
-					});
 				}),
 			);
 		}
@@ -242,29 +153,9 @@ export class WebmailWakeupTransport implements WakeupTransport {
 			if (evt) this.#emitRevoke(evt);
 		};
 
-		const handleChatEvent = (payload: Record<string, unknown>) => {
-			const channelId = payload.channelId;
-			if (typeof channelId !== 'number' || !Number.isSafeInteger(channelId) || channelId <= 0) return;
-			const seq =
-				typeof payload.seq === 'number' && Number.isSafeInteger(payload.seq) && payload.seq >= 0
-					? payload.seq
-					: 0;
-			const wakeup = validateSyncWakeup(
-				{
-					scopeKind: 'channel',
-					scopeId: String(channelId),
-					seq,
-					reason: typeof payload.event === 'string' ? payload.event : 'guest_chat_event',
-				},
-				this.#onWarning,
-			);
-			if (wakeup) this.#emitWakeup(wakeup);
-		};
-
 		if (this.#guestHub) {
 			this.#unsubscribers.push(this.#guestHub.subscribe('sync_wakeup', handleSyncWakeup, handleOpen));
 			this.#unsubscribers.push(this.#guestHub.subscribe('scope_revoked', handleScopeRevoked));
-			this.#unsubscribers.push(this.#guestHub.subscribe('chat', handleChatEvent));
 		} else {
 			const subWakeup = readOptionalExport<typeof guestSseModule.subscribeGuestSyncWakeup>(
 				guestSseModule,

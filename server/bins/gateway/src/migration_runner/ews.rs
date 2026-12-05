@@ -69,6 +69,7 @@ impl EwsConnector {
     }
     pub fn new(cfg: EwsConfig) -> Result<Self, String> {
         Self::validate(&cfg)?;
+        setjoin_tls::install_default_provider();
         let client = reqwest::Client::builder()
             .no_proxy()
             .http1_only()

@@ -69,6 +69,7 @@ pub async fn run_for_subsystems(
     subsystems: Subsystems,
     strict_schema: bool,
 ) -> Result<BootPosture, Refusal> {
+    setjoin_tls::install_default_provider();
     if subsystems.is_empty() {
         return Err(refuse(1, "at least one subsystem must be enabled"));
     }

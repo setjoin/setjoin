@@ -18,6 +18,7 @@ describe('DNS and outbound TLS policy page', () => {
 			enforce_domains: ['secure.example'],
 			skip_domains: ['legacy.example'],
 			global_mode: 'opportunistic',
+			pqc_enabled: true,
 		});
 		api.adminPutTLSPolicy.mockResolvedValue(undefined);
 		api.adminDNSGenerate.mockResolvedValue({
@@ -75,8 +76,34 @@ describe('DNS and outbound TLS policy page', () => {
 			enforce_domains: ['secure.example', 'partner.example'],
 			skip_domains: ['legacy.example'],
 			global_mode: 'enforce',
+			pqc_enabled: true,
 		}));
 		expect(screen.getByText('Saved')).toBeInTheDocument();
+	});
+
+	it('toggles hybrid PQC TLS, preserves it across mode changes, and defaults omitted pqc_enabled to true', async () => {
+		api.adminGetTLSPolicy.mockResolvedValueOnce({
+			enforce_domains: [],
+			skip_domains: [],
+			global_mode: 'opportunistic',
+		});
+		render(DNSPage);
+		const pqcCheckbox = await screen.findByRole('checkbox', {
+			name: 'Post-quantum hybrid TLS (X25519MLKEM768)',
+		});
+		expect(pqcCheckbox).toBeChecked();
+
+		await fireEvent.click(pqcCheckbox);
+		expect(pqcCheckbox).not.toBeChecked();
+		await fireEvent.click(screen.getByRole('radio', { name: 'Enforce' }));
+		await fireEvent.click(screen.getByRole('button', { name: 'Save Policy' }));
+
+		await waitFor(() => expect(api.adminPutTLSPolicy).toHaveBeenCalledWith({
+			enforce_domains: [],
+			skip_domains: [],
+			global_mode: 'enforce',
+			pqc_enabled: false,
+		}));
 	});
 
 	it('keeps both DNS and TLS failures visible', async () => {

@@ -32,7 +32,6 @@ deploy/scripts/lib-livekit.sh
 mailserver/internal/acme/dns01.go
 mailserver/internal/user/migration.go
 # Vendored upstream references and RFC text
-clients/harmonyos/refs/openharmony-docs/*
 clients/rust/refs/ios-security-framework/*
 docs/ref/rfc/*
 docs/ref/rfcs/*

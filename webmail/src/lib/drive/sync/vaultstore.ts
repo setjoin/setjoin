@@ -128,7 +128,7 @@ export class VaultStore implements ContentStore {
 		return `/api/drive/chunks/${sha256}?space=${this.spaceId}`;
 	}
 
-	/** The SPA's page origin (browser, dev server, ArkWeb). Node test envs and
+	/** The SPA's page origin (browser, dev server, Electron). Node test envs and
 	 *  opaque origins (file://, where `location.origin` is the string "null")
 	 *  return null — the relative path then passes through unchanged and the
 	 *  native layer fails it closed as before. */
@@ -141,8 +141,8 @@ export class VaultStore implements ContentStore {
 	/** Absolute SAME-ORIGIN chunk URL for the native byte plane (deep-scan
 	 *  package desktop-drive-bridge-unconfined): the renderer never asks the
 	 *  native GET/PUT to dial an arbitrary absolute URL — it hands over its own
-	 *  origin-bounded URL, which the shell layers' approved-origin allowlists
-	 *  (Electron `handlers/drive.ts`, HarmonyOS `BridgeProxy.ets`) then verify.
+	 *  origin-bounded URL, which the shell's approved-origin allowlist
+	 *  (Electron `handlers/drive.ts`) then verifies.
 	 *  A relative fallback keeps node-side tests and the (already
 	 *  native-rejected) opaque-origin case unchanged. */
 	private nativeChunkUrl(sha256: string): string {

@@ -1871,7 +1871,8 @@ No table, grant or seed changes. Server contract:
 `server/crates/domains/mail-security/DOX.md`.
 
 `rust_mailsec_tls_policy_set` and `rust_mailsec_tls_config_set` (#323, `rust_mailsec_tls.sql`) are
-frozen Go's admin TLS writes: the outbound policy's three upserts plus the `config_changed`
+frozen Go's admin TLS writes: the outbound policy's upserts (including optional
+`outbound_tls_pqc_enabled` boolean via 4th parameter `p_pqc_enabled DEFAULT NULL`, #752) plus the `config_changed`
 notification, and `ConfigStore.BatchSet` for `tls_*` keys plus the `tls_config_set` audit row,
 one transaction each (Go commits them separately; reviewed divergence, fault-only). Secret
 (`_enc`) values are sealed in Rust before the call. Worker credential; `system_config` is global.

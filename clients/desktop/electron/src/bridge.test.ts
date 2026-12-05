@@ -32,7 +32,7 @@ function recordingInvoke() {
   ): Promise<unknown> => {
     calls.push({ channel, args });
     switch (channel) {
-      case "vault_unlock":
+      case "vault_open":
         return true;
       case "pick_file":
         return {
@@ -109,7 +109,7 @@ describe("bridge contract", () => {
     await b.secureStore.get("k");
     await b.secureStore.set("k", "v");
     await b.secureStore.remove("k");
-    await b.vault.unlock("p");
+    await b.vault.open();
     await b.vault.isUnlocked();
     await b.vault.listTotp();
     await b.vault.generateTotp("id");
@@ -160,7 +160,7 @@ describe("bridge contract", () => {
       "secure_store_get",
       "secure_store_set",
       "secure_store_remove",
-      "vault_unlock",
+      "vault_open",
       "vault_is_unlocked",
       "vault_list_totp",
       "vault_generate_totp",
@@ -209,16 +209,17 @@ describe("bridge contract", () => {
     expect(await b.vault.isEnrolled()).toBe(false);
   });
 
-  it("unlockPassphrase aliases vault_unlock (the closed Tauri drift)", async () => {
+  it("vault.open invokes vault_open (Model M OS keystore)", async () => {
     const { calls, invoke } = recordingInvoke();
     const b = buildBridge(invoke);
-    expect(await b.vault.unlockPassphrase("secret")).toBe(true);
-    expect(calls).toContainEqual({ channel: "vault_unlock", args: ["secret"] });
+    expect(await b.vault.open()).toBe(true);
+    expect(calls).toContainEqual({ channel: "vault_open", args: [] });
   });
 
-  it("vault carries its own sub-shape version (C2 Task 2 Step 3b)", async () => {
+  it("vault carries its own sub-shape version (Model M)", async () => {
     const b = buildBridge(async () => undefined);
     expect(b.vault.version).toBe(VAULT_VERSION);
+    expect(b.vault.version).toBe(2);
   });
 
   it("share falls back to a mailto: via open_external", async () => {

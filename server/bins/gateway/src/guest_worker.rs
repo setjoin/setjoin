@@ -113,6 +113,7 @@ pub async fn remove_participant(
         "{}/twirp/livekit.RoomService/RemoveParticipant",
         url.trim_end_matches('/')
     );
+    setjoin_tls::install_default_provider();
     let response = reqwest::Client::new()
         .post(&request_url)
         .header("content-type", "application/protobuf")

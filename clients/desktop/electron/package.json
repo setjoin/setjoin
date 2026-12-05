@@ -2,7 +2,7 @@
   "name": "setjoin-desktop-electron",
   "version": "0.1.0",
   "private": true,
-  "description": "SetJoin desktop shell (Electron) — hosts the webmail SPA + window.setjoinNative bridge. Migration of clients/desktop/src-tauri per ARCH-013.",
+  "description": "SetJoin desktop shell (Electron) — hosts the webmail SPA + window.setjoinNative bridge (ARCH-013).",
   "main": "dist/main.js",
   "scripts": {
     "build": "tsc --noEmit && node scripts/bundle.mjs",

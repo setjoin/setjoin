@@ -40,6 +40,7 @@ async fn cleanup_tick_replays_frozen_go_survivors() {
 
 #[tokio::test]
 async fn feed_tick_replays_fake_endpoint_and_keeps_last_snapshot_on_empty() {
+    setjoin_tls::install_default_provider();
     let _serial = SERIAL.lock().await;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let dsn = std::env::var("TEST_DB_DSN").expect("TEST_DB_DSN");
@@ -280,6 +281,7 @@ async fn denylist_tick_replays_go_positive_matches_and_failure_retention() {
 
 #[tokio::test]
 async fn feed_transport_replays_go_gzip_and_request_headers() {
+    setjoin_tls::install_default_provider();
     let _serial = SERIAL.lock().await;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let dsn = std::env::var("TEST_DB_DSN").unwrap();
@@ -569,6 +571,7 @@ async fn rust_threat_device_null_country_is_not_treated_as_new() {
 /// transaction, and an all-invalid batch preserves existing threat_feed_blocks.
 #[tokio::test]
 async fn feed_tick_and_reducer_skip_invalid_cidrs_without_aborting_or_wiping() {
+    setjoin_tls::install_default_provider();
     let _serial = SERIAL.lock().await;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let dsn = std::env::var("TEST_DB_DSN").expect("TEST_DB_DSN");

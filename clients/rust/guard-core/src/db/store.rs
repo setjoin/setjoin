@@ -49,7 +49,7 @@ pub fn decrypt(key: &[u8; 32], data: &[u8]) -> Result<Vec<u8>, GuardError> {
     let nonce = Nonce::from(nonce_arr);
     cipher
         .decrypt(&nonce, ct)
-        .map_err(|_| GuardError::WrongPassphrase)
+        .map_err(|_| GuardError::Crypto("key mismatch".into()))
 }
 
 pub fn insert_totp(
@@ -169,57 +169,6 @@ pub fn meta_delete(conn: &Connection, name: &str) -> Result<(), GuardError> {
     Ok(())
 }
 
-/// One-time, idempotent upgrade of pre-encryption rows: older builds stored
-/// totp_accounts.label/issuer and vault_items.kind in cleartext. Encrypt them in
-/// place under the vault key. Gated by the `metadata_enc` meta flag, so it runs
-/// once per DB; on a fresh or already-migrated DB it is a no-op + flag set.
-/// Called from `GuardCore::new` after the key is derived.
-pub fn migrate_plaintext_metadata(conn: &Connection, key: &[u8; 32]) -> Result<(), GuardError> {
-    let done = conn
-        .query_row("SELECT value FROM meta WHERE key='metadata_enc'", [], |r| {
-            r.get::<_, String>(0)
-        })
-        .map(|v| v == "1")
-        .unwrap_or(false);
-    if done {
-        return Ok(());
-    }
-
-    let totp: Vec<(String, String, String)> = {
-        let mut stmt = conn.prepare("SELECT id,label,issuer FROM totp_accounts")?;
-        let rows = stmt
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-            .collect::<Result<Vec<_>, _>>()?;
-        rows
-    };
-    for (id, label, issuer) in totp {
-        conn.execute(
-            "UPDATE totp_accounts SET label=?2, issuer=?3 WHERE id=?1",
-            rusqlite::params![id, enc_text(key, &label)?, enc_text(key, &issuer)?],
-        )?;
-    }
-
-    let items: Vec<(String, String)> = {
-        let mut stmt = conn.prepare("SELECT id,kind FROM vault_items")?;
-        let rows = stmt
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-            .collect::<Result<Vec<_>, _>>()?;
-        rows
-    };
-    for (id, kind) in items {
-        conn.execute(
-            "UPDATE vault_items SET kind=?2 WHERE id=?1",
-            rusqlite::params![id, enc_text(key, &kind)?],
-        )?;
-    }
-
-    conn.execute(
-        "INSERT OR REPLACE INTO meta (key,value) VALUES ('metadata_enc','1')",
-        [],
-    )?;
-    Ok(())
-}
-
 #[cfg(test)]
 mod namespace_tests {
     use super::*;
@@ -234,10 +183,9 @@ mod namespace_tests {
     /// renderer-influenced secure-store key can neither read nor overwrite the
     /// internal meta rows guard-core itself owns (`kdf_params`, `ecdh_sk_enc`,
     /// `metadata_enc`, `wiped`). This namespace isolation is what the shell
-    /// layers' `mam:` renderer denial (Electron `handlers/securestore.ts`,
-    /// HarmonyOS `BridgeProxy.ets`) is built on: the MAM enrolment secrets are
-    /// plain keys in this same namespace, writable only through the trusted
-    /// host layer (`mam.ts` / Tauri `mam.rs` / ArkTS `Mam.ets`).
+    /// layers' `mam:` renderer denial (Electron `handlers/securestore.ts`) is
+    /// built on: the MAM enrolment secrets are plain keys in this same
+    /// namespace, writable only through the trusted host layer (`mam.ts`).
     #[test]
     fn secure_store_keys_cannot_reach_internal_meta_keys() {
         let conn = test_conn();

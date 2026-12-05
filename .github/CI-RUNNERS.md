@@ -13,8 +13,7 @@ Every workflow runs on GitHub-hosted runners. `scripts/guards/check-workflow-log
 `webmail.yml` runs svelte-check and the Vitest coverage ratchet on `webmail/**` changes
 (pull_request, push to main, manual). `clients.yml` runs path-filtered host-runnable `clients/`
 Rust workspace tests/clippy, Electron typecheck/build/Vitest/patch-cadence, and native/MAM/supply-chain
-conformance guards on `clients/**` and shared contract changes (pull_request, push to main, manual);
-HarmonyOS and iOS/Android SDK builds remain in `scripts/verify-all.sh`. The legacy Go `xinchuang-ci.yml`
+conformance guards on `clients/**` and shared contract changes (pull_request, push to main, manual). The legacy Go `xinchuang-ci.yml`
 was removed (#142); the structural guards run in the server-rust lane's `guards` job (below) and locally
 (`scripts/run-guards.sh`).
 

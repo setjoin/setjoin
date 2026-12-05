@@ -12,7 +12,8 @@ serde_json = "=1.0.145"
 serde = { version = "=1.0.229", features = ["derive"] }
 ring = "=0.17.14"
 setjoin-authz = { path = "../authz" }
-reqwest = { version = "=0.12.28", default-features = false, features = ["rustls-tls-native-roots", "stream"] }
+reqwest = { version = "=0.12.28", default-features = false, features = ["rustls-tls-native-roots-no-provider", "stream"] }
+setjoin-tls = { path = "../tls", default-features = false }
 jiff = "=0.2.39"
 futures-util = "=0.3.34"
 rust-s3 = { version = "=0.38.0", default-features = false, features = ["with-tokio"] }

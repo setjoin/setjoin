@@ -185,12 +185,11 @@ async fn probe(work: &Work, addr: SocketAddr, c: &Value) -> Value {
         _ => panic!("unexpected TLS version {version:#x}"),
     };
     let store = Arc::new(CountingStore::new());
-    let mut cfg =
-        ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_protocol_versions(versions)
-            .unwrap()
-            .with_root_certificates(roots)
-            .with_no_client_auth();
+    let mut cfg = ClientConfig::builder_with_provider(setjoin_tls::client_provider())
+        .with_protocol_versions(versions)
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
     cfg.resumption = Resumption::store(store.clone());
     let alpn = c["alpn"].as_str().unwrap();
     if !alpn.is_empty() {
@@ -339,9 +338,7 @@ async fn https_h2c_and_sni_match_recorded_go() {
         } else {
             "http-negotiation-no-aes.json"
         };
-        let path = root()
-            .join("server/tests/conformance/tlsfront")
-            .join(name);
+        let path = root().join("server/tests/conformance/tlsfront").join(name);
         let recorded: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
         let mut replayed = 0usize;
         for case in recorded["cases"]

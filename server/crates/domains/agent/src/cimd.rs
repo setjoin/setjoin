@@ -105,6 +105,7 @@ pub struct CimdClient {
 
 impl CimdClient {
     pub fn new() -> Result<Self, String> {
+        setjoin_tls::install_default_provider();
         let client = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
@@ -130,6 +131,7 @@ impl CimdClient {
     ) -> Result<VerifiedCimdMetadata, CimdError> {
         let parsed =
             Url::parse(url).map_err(|e| CimdError::InvalidClientId(format!("parse error: {e}")))?;
+        setjoin_tls::install_default_provider();
         let client = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
@@ -604,6 +606,7 @@ mod tests {
 
     #[tokio::test]
     async fn cimd_fetcher_refuses_redirects_html_and_oversized_responses() {
+        setjoin_tls::install_default_provider();
         let client = CimdClient::new().unwrap();
 
         // 1. 302 redirect is never followed and fails closed.

@@ -161,3 +161,38 @@ async fn discovery_reports_uniqueness() {
     );
     assert!(facts[1].ready);
 }
+
+#[tokio::test]
+async fn ldaps_and_starttls_negotiate_pqc_and_honor_toggle() {
+    trust();
+    for transport in [Transport::Ldaps, Transport::StartTls] {
+        let server = FakeLdap::start(transport).await.unwrap();
+        server.set_credentials("cn=svc", "pw");
+        let client = LdapClient::new(
+            "127.0.0.1",
+            server.addr.port() as i64,
+            transport == Transport::Ldaps,
+            "cn=svc",
+            "pw",
+            "dc=example,dc=test",
+        );
+        let mut ldap = client.connect().await.unwrap();
+        // Bind completes one full LDAP roundtrip after TLS handshake so the
+        // server task has recorded `last_kx_group`.
+        client.bind(&mut ldap).await.unwrap();
+        assert_eq!(
+            server.last_kx_group().map(|g| format!("{g:?}")),
+            Some("X25519MLKEM768".to_owned()),
+            "expected hybrid PQC on {transport:?}"
+        );
+
+        let classical = client.with_pqc_enabled(false);
+        let mut ldap2 = classical.connect().await.unwrap();
+        classical.bind(&mut ldap2).await.unwrap();
+        assert_eq!(
+            server.last_kx_group().map(|g| format!("{g:?}")),
+            Some("X25519".to_owned()),
+            "expected classical X25519 fallback on {transport:?}"
+        );
+    }
+}

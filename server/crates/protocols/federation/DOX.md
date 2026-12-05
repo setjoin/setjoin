@@ -37,7 +37,7 @@ Post-Go bug fixes (`#257`, recorded in `oracle/divergences.json` while keeping
 - `src/trust.rs` — `Anchor` (PEM CA), `verify_against_anchor` (webpki chain to
   the pinned CA, Go's ExtKeyUsageAny, exact DNS SAN match, validity of leaf and
   CA), the dial verifier, the accept-side any-client-cert verifier, `Identity`.
-  TLS 1.3 only, resumption and tickets off. Audited crates only (rustls/ring,
+  TLS 1.3 only, resumption and tickets off. Audited crates only (setjoin-tls/aws-lc-rs,
   webpki, x509-parser).
 - `src/stream.rs` — `accept_stream`, `dial`, `listen`, `Bounds` (Go's defaults:
   10 s handshake/hello/lookup deadlines, 64 handshakes, 256 streams, 100 ms

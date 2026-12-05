@@ -35,7 +35,7 @@ fn policy_guard() -> MutexGuard<'static, ()> {
 
 fn core(dir: &tempfile::TempDir) -> std::sync::Arc<OfflineCore> {
     let vault = dir.path().join("guard.db").to_string_lossy().to_string();
-    let guard = guard_core::GuardCore::new(vault, "pw".into()).expect("vault");
+    let guard = guard_core::GuardCore::new_with_key(vault, [0x42u8; 32]).expect("vault");
     let c = OfflineCore::new(guard);
     let db = dir
         .path()
@@ -543,7 +543,7 @@ fn rejections_are_independent_of_vault_lock_state() {
     // open") — the URL checks run first.
     let dir = tempfile::tempdir().unwrap();
     let vault = dir.path().join("guard.db").to_string_lossy().to_string();
-    let guard = guard_core::GuardCore::new(vault, "pw".into()).expect("vault");
+    let guard = guard_core::GuardCore::new_with_key(vault, [0x42u8; 32]).expect("vault");
     let c = OfflineCore::new(guard);
     let err = c
         .drive_fetch_chunk(

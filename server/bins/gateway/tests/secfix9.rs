@@ -318,6 +318,7 @@ fn cloud_config(cloud: &str) -> M365Config {
 /// A client that reaches the loopback fake for the Graph, login and attacker hosts alike and
 /// accepts its certificate, so only the connector's own origin check can stop a request.
 fn lenient_client(peer: &fake_microsoft::Peer) -> Result<reqwest::Client, BoxError> {
+    setjoin_tls::install_default_provider();
     let mut builder = reqwest::Client::builder()
         .no_proxy()
         .http1_only()

@@ -1,6 +1,6 @@
 # setjoin webmail — interaction & pattern contracts (DESIGN_PATTERNS.md)
 
-This document is the binding sibling to [`DESIGN.md`](DESIGN.md) for mid-level UI patterns under `webmail/`. Together, `DESIGN.md` and `DESIGN_PATTERNS.md` form Setjoin's **Design contract** across web, Electron desktop, Tauri mobile, and HarmonyOS ArkWeb ([ADR DES-013](../docs/adr/DES-013-setjoin-design-system-and-reference-authority.md)).
+This document is the binding sibling to [`DESIGN.md`](DESIGN.md) for mid-level UI patterns under `webmail/`. Together, `DESIGN.md` and `DESIGN_PATTERNS.md` form Setjoin's **Design contract** across web and Electron desktop (native mobile shells deferred pre-GA per ARCH-042 / #336) ([ADR DES-013](../docs/adr/DES-013-setjoin-design-system-and-reference-authority.md)).
 
 When any external **Reference spec** under [`docs/ref/design-systems/`](../docs/ref/design-systems/MANIFEST.md) conflicts with `DESIGN.md`, `DESIGN_PATTERNS.md`, or [`CONTEXT.md`](../CONTEXT.md), **Setjoin's contract always wins**.
 
@@ -94,7 +94,7 @@ Windows High Contrast / forced-colors strips custom `background-color` and `box-
 *References: Fluent 2 `toolbar-spec.md`, `drawer-spec.md`, `persona-spec.md`, `badge-presence-spec.md`, `button-splitbutton-spec.md`; Carbon `dialog-pattern.mdx`; Primer `focus-management.mdx`.*
 
 ### 3.1 Three-tier responsive viewport contract
-Applies uniformly across web, Electron desktop, Tauri mobile, and HarmonyOS ArkWeb:
+Applies uniformly across web and Electron desktop:
 
 | Tier | Width | Shell & Pane Behavior | `Drawer` Behavior | Touch Floor |
 |---|---|---|---|---|

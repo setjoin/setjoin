@@ -4114,6 +4114,23 @@ pub enum OutboundDirection {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OutboundTlsGlobalMode {
+    #[serde(rename = "opportunistic")]
+    Opportunistic,
+    #[serde(rename = "enforce")]
+    Enforce,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutboundTlsPolicy {
+    pub enforce_domains: Vec<String>,
+    pub skip_domains: Vec<String>,
+    pub global_mode: OutboundTlsGlobalMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pqc_enabled: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PasskeyCredential {
     pub id: String,
     pub device_name: String,
@@ -4927,6 +4944,8 @@ pub const CONTRACTED_OPERATIONS: &[(&str, &str)] = &[
     ("GET", "/api/admin/guests/{id}/sponsor-options"),
     ("POST", "/api/admin/guests/{id}/transfer"),
     ("DELETE", "/api/admin/guests/{userId}/invite"),
+    ("GET", "/api/admin/outbound-tls-policy"),
+    ("PUT", "/api/admin/outbound-tls-policy"),
     ("GET", "/api/admin/permissions"),
     ("GET", "/api/admin/roles"),
     ("POST", "/api/admin/roles"),

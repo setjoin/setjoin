@@ -6,7 +6,7 @@
 //             checksum catalog (scripts/guards/cargo-lock-pins.json), validate the
 //             registry policy in clients/.cargo/config.toml and
 //             clients/deny.toml against the same allowlist, and hash-verify
-//             the OHOS SDK toolchain binaries the config references.
+//             any SDK toolchain binaries the config references.
 //   refresh — regenerate the catalog from the current Cargo.lock + config
 //             (schemaVersion 2: packages[] plus the sdk toolchain section).
 //             A conscious act for dependency/toolchain updates: the diff IS
@@ -45,7 +45,7 @@ import { fileURLToPath } from 'node:url';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const pinsDefault = path.join(root, 'scripts', 'guards', 'cargo-lock-pins.json');
-// [env] key declaring the OHOS SDK root in clients/.cargo/config.toml.
+// [env] key declaring an SDK root in Cargo config (when cross-SDK pins exist).
 const SDK_ROOT_ENV = 'OHOS_NDK_HOME';
 
 function fail(code, message) {
@@ -360,8 +360,8 @@ function violation(code, message) {
 
 // --- SDK toolchain hashing (CWE-426) ----------------------------------------
 //
-// clients/.cargo/config.toml points OHOS cross-compilation at machine-local
-// SDK executables ([env] OHOS_NDK_HOME/CC_*/CXX_*, [target.*] linker/ar).
+// clients/.cargo/config.toml (or a cross-compilation config) can point at
+// machine-local SDK executables ([env] SDK_ROOT_ENV/CC_*/CXX_*, [target.*] linker/ar).
 // Those binaries are filesystem inputs to every OHOS build and, unlike the
 // lockfile, were previously unverified. The guard:
 //   1. derives the SDK root (env OHOS_NDK_HOME, else the longest common
@@ -583,10 +583,10 @@ export function check({ lockPath, configPath, denyPath, pinsPath }) {
     }
   }
 
-  // 5. SDK/toolchain binaries referenced by the config (CWE-426): the OHOS
-  //    cross-build links through machine-local SDK executables; pin and
-  //    verify their hashes like every other build input. An absent SDK is an
-  //    explicit, greppable SDK-SKIP — never a silent pass.
+  // 5. SDK/toolchain binaries referenced by the config (CWE-426): when a config
+  //    references machine-local SDK executables, pin and verify their hashes
+  //    like every other build input. An absent SDK is an explicit, greppable
+  //    SDK-SKIP — never a silent pass.
   const sdkPins = pins.sdk;
   const sdkDerived = deriveSdkTools(configTables);
   const sdkBefore = problems.length;
@@ -651,7 +651,7 @@ export function buildPins({ lockPath, configPath, denyPath, previousPins }) {
   const sdkDerived = deriveSdkTools(readPolicyTables(configPath));
   let sdk;
   if (sdkDerived.tools.length === 0) {
-    sdk = previousPins?.sdk ?? { rootEnv: sdkDerived.rootEnv, tools: [] };
+    sdk = { rootEnv: null, tools: [] };
   } else {
     try {
       sdk = {
@@ -672,11 +672,12 @@ export function buildPins({ lockPath, configPath, denyPath, previousPins }) {
       }
     }
   }
+  const relPosix = (p) => path.relative(root, p).split(path.sep).join('/');
   return {
     schemaVersion: 2,
-    lock: path.relative(root, lockPath),
-    config: path.relative(root, configPath),
-    deny: path.relative(root, denyPath),
+    lock: relPosix(lockPath),
+    config: relPosix(configPath),
+    deny: relPosix(denyPath),
     registries: previousPins?.registries ?? [
       'sparse+https://index.crates.io/',
       'https://github.com/rust-lang/crates.io-index',
@@ -914,10 +915,46 @@ function sdkFixture(dir, absentSdkRoot) {
   const binDir = path.join(fixtureRoot, 'native', 'llvm', 'bin');
   fs.mkdirSync(binDir, { recursive: true });
   const realConfigPath = path.join(root, 'clients', '.cargo', 'config.toml');
-  const realTables = readPolicyTables(realConfigPath);
-  const realDerived = deriveSdkTools(realTables);
-  const realRoot = realDerived.root;
-  if (!realRoot) fail('E_CARGO_SUPPLY_SELFTEST', 'sdk-fixture: real config declares no SDK root to rebase onto');
+  let realTables = readPolicyTables(realConfigPath);
+  let realDerived = deriveSdkTools(realTables);
+  let realRoot = realDerived.root;
+  if (!realRoot) {
+    // Live clients/.cargo/config.toml no longer pins an OHOS SDK; synthesize
+    // an isolated template SDK config so the CWE-426 self-test drills still
+    // exercise escaped paths, pin drift, binary drift, and SDK-SKIP.
+    const syntheticRoot = '/opt/setjoin-sdk-fixture';
+    const syntheticTables = new Map(realTables);
+    syntheticTables.set('env', {
+      kind: 'table',
+      line: 100,
+      pairs: new Map([
+        ['OHOS_NDK_HOME', { kind: 'string', value: syntheticRoot, line: 101 }],
+        ['CC_aarch64_unknown_linux_ohos', { kind: 'string', value: `${syntheticRoot}/native/llvm/bin/aarch64-unknown-linux-ohos-clang`, line: 102 }],
+        ['CXX_aarch64_unknown_linux_ohos', { kind: 'string', value: `${syntheticRoot}/native/llvm/bin/aarch64-unknown-linux-ohos-clang++`, line: 103 }],
+        ['CFLAGS_aarch64_unknown_linux_ohos', { kind: 'string', value: `--sysroot=${syntheticRoot}/native/sysroot`, line: 104 }],
+        ['CXXFLAGS_aarch64_unknown_linux_ohos', { kind: 'string', value: `--sysroot=${syntheticRoot}/native/sysroot`, line: 105 }],
+      ]),
+    });
+    syntheticTables.set('target.aarch64-unknown-linux-ohos', {
+      kind: 'table',
+      line: 106,
+      pairs: new Map([
+        ['linker', { kind: 'string', value: `${syntheticRoot}/native/llvm/bin/aarch64-unknown-linux-ohos-clang`, line: 107 }],
+        ['ar', { kind: 'string', value: `${syntheticRoot}/native/llvm/bin/llvm-ar`, line: 108 }],
+      ]),
+    });
+    syntheticTables.set('target.x86_64-unknown-linux-ohos', {
+      kind: 'table',
+      line: 109,
+      pairs: new Map([
+        ['linker', { kind: 'string', value: `${syntheticRoot}/native/llvm/bin/x86_64-unknown-linux-ohos-clang`, line: 110 }],
+        ['ar', { kind: 'string', value: `${syntheticRoot}/native/llvm/bin/llvm-ar`, line: 111 }],
+      ]),
+    });
+    realTables = syntheticTables;
+    realDerived = deriveSdkTools(realTables);
+    realRoot = realDerived.root;
+  }
   // Rewrite EVERY occurrence of the real root inside every decoded string
   // value and array element — the root can also sit mid-value (CFLAGS
   // "--sysroot=<root>/…") — so no reference to the real SDK survives.

@@ -41,7 +41,9 @@ async fn tls_upgrade(socket: BoxStream) -> BoxStream {
         CertificateDer::from_pem_slice(&std::fs::read(tls_fixture("ca.pem")).unwrap()).unwrap();
     let mut roots = RootCertStore::empty();
     roots.add(ca).unwrap();
-    let cfg = ClientConfig::builder()
+    let cfg = ClientConfig::builder_with_provider(setjoin_tls::client_provider())
+        .with_safe_default_protocol_versions()
+        .unwrap()
         .with_root_certificates(roots)
         .with_no_client_auth();
     Box::new(

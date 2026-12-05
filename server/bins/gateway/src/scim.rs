@@ -596,6 +596,7 @@ impl Handler {
             self.internal_key.clone(),
         );
         tokio::spawn(async move {
+            setjoin_tls::install_default_provider();
             let Ok(client) = reqwest::Client::builder()
                 .timeout(std::time::Duration::from_secs(10))
                 .build()

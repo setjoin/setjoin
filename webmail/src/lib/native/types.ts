@@ -7,7 +7,7 @@ export const BRIDGE_VERSION = 1;
  * webmail's expectation without touching anything else the bridge exposes, so
  * `vault` gets its own version the webmail can assert and degrade against.
  */
-export const VAULT_VERSION = 1;
+export const VAULT_VERSION = 2;
 
 export const NATIVE_CAPABILITIES = [
   "push",
@@ -36,14 +36,13 @@ export interface VaultBridge {
   /** Version of this sub-shape. Bump `VAULT_VERSION` on a breaking change; callers should
    *  assert it matches and degrade gracefully (not mis-call a changed API) on mismatch. */
   readonly version: number;
-  unlock(passphrase: string): Promise<boolean>;
+  /** Open or provision the vault using OS-keystore custody (Model M DeviceUnlock). */
+  open(): Promise<boolean>;
   isUnlocked(): Promise<boolean>;
   listTotp(): Promise<Array<{ id: string; label: string; issuer: string }>>;
   generateTotp(id: string): Promise<string>;
   /** Prompt the OS biometric sheet to unlock the mail store key. Returns true on success. */
   unlockBiometric(): Promise<boolean>;
-  /** Verify a passphrase against the mail store key. Returns true on success. */
-  unlockPassphrase(passphrase: string): Promise<boolean>;
   /** Whether the device has a biometric enrolled (Face/Touch ID or equivalent). */
   isEnrolled(): Promise<boolean>;
 }
@@ -73,7 +72,7 @@ export interface DriveMirrorSpaceStatus {
   lastSyncMs: number | null;
   pendingUploads: number;
   issues: number;
-  aclMode?: "legacy" | "shadow" | "acl";
+  aclMode?: "acl";
   unmanagedAclRiskAccepted?: boolean;
 }
 export interface DriveMirrorStatus {
@@ -335,12 +334,10 @@ export interface SetjoinNativeBridge {
   /** Present only on native shells that ship encrypted, resumable recovery bytes. */
   recoveryBlob?: RecoveryBlobBridge;
   /** Drive P2's FolderMirror control surface — advertised ONLY by the
-   *  Electron desktop shell (honest-subset rule; Tauri-mobile/HarmonyOS do
-   *  not define this optional subshape, so their conformance guards need no
-   *  change). See `DriveMirrorBridge`'s doc comment for the auth story. */
+   *  Electron desktop shell. See `DriveMirrorBridge`'s doc comment for the auth story. */
   driveMirror?: DriveMirrorBridge;
   /** Drive P3's secure-vault byte plane — advertised by shells that ship the
-   *  offline-core vault (Electron/Tauri-mobile/HarmonyOS); plain browser has
+   *  offline-core vault (Electron desktop); plain browser has
    *  neither, same optionality as `db`. */
   drive?: DriveBridge;
   /**

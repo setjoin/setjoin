@@ -1,9 +1,10 @@
-import { beforeEach, describe, it, expect, vi } from 'vitest';
-import { render, fireEvent, screen } from '@testing-library/svelte/svelte5';
+import { afterEach, beforeEach, describe, it, expect, vi } from 'vitest';
+import { render, fireEvent, screen, waitFor } from '@testing-library/svelte/svelte5';
 import { tick } from 'svelte';
 import MessageCard from './MessageCard.svelte';
 import type { Email } from '$lib/types/jmap';
 import { jmapSession } from '$lib/stores/session';
+import { addressBooks } from '$lib/stores/contacts';
 
 // U3 Item A: tracker-image detection + count + load-but-strip banner.
 
@@ -35,6 +36,11 @@ function setExternalLabels(enabled: boolean) {
 
 beforeEach(() => {
 	jmapSession.set(null);
+	addressBooks.set([]);
+});
+
+afterEach(() => {
+	vi.unstubAllGlobals();
 });
 
 describe('MessageCard external identity label', () => {
@@ -210,5 +216,67 @@ describe('MessageCard SplitButton Reply/Reply All (#739)', () => {
 		expect(onReply).not.toHaveBeenCalled();
 		expect(onReplyAll).not.toHaveBeenCalled();
 		expect(screen.queryByRole('menu')).toBeNull();
+	});
+});
+
+describe('MessageCard vCard attachment import', () => {
+	it('downloads the vCard attachment via httpRequest and posts it to contacts import', async () => {
+		addressBooks.set([{ id: 'ab-1', name: 'Personal', isDefault: true } as never]);
+		const fetchMock = vi.fn(async (input: RequestInfo | URL, _init?: RequestInit) => {
+			const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+			if (url.startsWith('/api/settings/trusted-senders')) {
+				return new Response('[]', {
+					status: 200,
+					headers: { 'content-type': 'application/json' },
+				});
+			}
+			if (url.startsWith('/jmap/download/')) {
+				return new Response('BEGIN:VCARD\nVERSION:3.0\nFN:Alice\nEND:VCARD', {
+					status: 200,
+					headers: { 'content-type': 'text/vcard' },
+				});
+			}
+			if (url === '/api/contacts/import/vcf') {
+				return new Response(JSON.stringify({ imported: 1 }), {
+					status: 200,
+					headers: { 'content-type': 'application/json' },
+				});
+			}
+			throw new Error(`Unexpected fetch URL: ${url}`);
+		});
+		vi.stubGlobal('fetch', fetchMock);
+
+		const email: Email = {
+			...makeEmail('<p>See attached contact.</p>'),
+			attachments: [{ blobId: 'blob-vcf-1', type: 'text/vcard', name: 'alice.vcf', size: 64 }],
+		};
+
+		render(MessageCard, {
+			email,
+			accountId: 'acc-1',
+			expanded: true,
+			onToggle: noop,
+			onReply: noop,
+			onForward: noop,
+		});
+
+		await fireEvent.click(screen.getByRole('button', { name: /add to contacts/i }));
+
+		await waitFor(() => {
+			expect(
+				fetchMock.mock.calls.some(([u]) => String(u) === '/api/contacts/import/vcf')
+			).toBe(true);
+		});
+		const downloadCall = fetchMock.mock.calls.find(([u]) =>
+			String(u).startsWith('/jmap/download/')
+		);
+		expect(String(downloadCall?.[0])).toBe('/jmap/download/acc-1/blob-vcf-1/alice.vcf');
+		const importCall = fetchMock.mock.calls.find(
+			([u]) => String(u) === '/api/contacts/import/vcf'
+		);
+		expect(importCall?.[1]?.method).toBe('POST');
+		expect(importCall?.[1]?.body).toBeInstanceOf(FormData);
+		const form = importCall?.[1]?.body as FormData;
+		expect(form.get('addressBookId')).toBe('ab-1');
 	});
 });

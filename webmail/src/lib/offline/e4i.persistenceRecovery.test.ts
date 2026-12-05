@@ -102,7 +102,7 @@ function collectDenials(bridge: ContractBridge): void {
  *  production-composition oracle drives the REAL store (makeNativeStore),
  *  whose writes recompute FTS — pass `withFts` to keep the virtual table. */
 function embeddedInitSql(options: { withFts?: boolean } = {}): string {
-	const sql = legacySchemaInitSql({ version: 0, needsLegacyEligibilityReplay: false });
+	const sql = legacySchemaInitSql({ version: 0 });
 	const statements = sql.split(';\n');
 	const filtered = options.withFts
 		? statements
@@ -388,19 +388,18 @@ describe('CAS-E4I-PERSISTENCE-RECOVERY', () => {
 		// with a different digest is refused before any statement is produced.
 		const forged = { ...MAIL_MIGRATION_MANIFEST, steps: [] };
 		expect(migrationManifestDigest(forged)).not.toBe(migrationManifestDigest(MAIL_MIGRATION_MANIFEST));
-		expect(planMigration({ version: 0, needsLegacyEligibilityReplay: false }, 2, forged)).toEqual({
+		expect(planMigration({ version: 0 }, 2, forged)).toEqual({
 			kind: 'refused',
 			reason: 'digest-mismatch',
 		});
-		expect(planMigration({ version: 0, needsLegacyEligibilityReplay: false }, 2, MAIL_MIGRATION_MANIFEST, 'drive')).toEqual({
+		expect(planMigration({ version: 0 }, 2, MAIL_MIGRATION_MANIFEST, 'drive')).toEqual({
 			kind: 'refused',
 			reason: 'foreign-app',
 		});
 		// The bundled manifest applies through both authorized paths.
-		expect(planMigration({ version: 1, needsLegacyEligibilityReplay: false }, 2)).toEqual({
+		expect(planMigration({ version: 1 }, 2)).toEqual({
 			kind: 'ok',
 			steps: [MAIL_MIGRATION_MANIFEST.steps[1]],
-			legacyReplays: [],
 		});
 	});
 
@@ -697,13 +696,11 @@ describe('CAS-E4I-PERSISTENCE-RECOVERY', () => {
 	});
 
 	it('legacy composition preserves the historical one-shot SQL contract', async () => {
-		const fresh = legacySchemaInitSql({ version: 0, needsLegacyEligibilityReplay: false });
+		const fresh = legacySchemaInitSql({ version: 0 });
 		expect(fresh).toContain('CREATE TABLE IF NOT EXISTS messages');
 		expect(fresh).toContain('CREATE TABLE IF NOT EXISTS optional_jobs');
 		expect(fresh).not.toContain('ALTER TABLE');
-		const legacyDev = legacySchemaInitSql({ version: 0, needsLegacyEligibilityReplay: true });
-		expect(legacyDev).toContain("ALTER TABLE recovery_artifacts ADD COLUMN eligibility");
-		const current = legacySchemaInitSql({ version: 2, needsLegacyEligibilityReplay: false });
+		const current = legacySchemaInitSql({ version: 2 });
 		expect(current).toBe('');
 		// The execSchemaInit path applies the composed SQL through the seam on a
 		// shell that lacks the E4-I native entries.
@@ -965,47 +962,6 @@ sqliteDescribe('CAS-E4I-PERSISTENCE-RECOVERY: durable store over real SQLite', (
 		// The one-shot seam was consumed EXACTLY once across both opens.
 		expect(bridge.execSchemaInitCalls()).toBe(1);
 		expect((await detectMailSchemaVersion(bridge)).version).toBe(2);
-	});
-
-	it('an interrupted legacy init is never mistaken for a current store', async () => {
-		// Astra r2 finding 10 reproduction: the legacy eligibility replay is
-		// composed AFTER both optional tables, so an interrupted init can leave
-		// optional_jobs/attachment_transfers present with the replay missing.
-		// Detection used to report a plain-current store; the replay was lost.
-		const bridge = createSqliteBridge();
-		await bridge.open('mail');
-		// Model the interrupted legacy state EXACTLY: the historical
-		// pre-versioning recovery_artifacts DDL (NO eligibility column — the
-		// replay had not run yet), then both v2 optional tables.
-		const v1 = MAIL_MIGRATION_MANIFEST.steps.find((step) => step.targetVersion === 1)!.statements;
-		const v2 = MAIL_MIGRATION_MANIFEST.steps.find((step) => step.targetVersion === 2)!.statements;
-		const legacyRecoveryDdl = v1
-			.find((sql) => sql.includes('CREATE TABLE IF NOT EXISTS recovery_artifacts'))!
-			.split('\n')
-			.filter((line) => !/^\s*eligibility\b/.test(line))
-			.join('\n');
-		const interruptedLegacySql = v1
-			.map((sql) => (sql.includes('CREATE TABLE IF NOT EXISTS recovery_artifacts') ? legacyRecoveryDdl : sql))
-			.concat(v2)
-			.filter((sql) => !sql.includes('USING fts5'))
-			.map((sql) => `${sql};`)
-			.join('\n');
-		await bridge.execSchemaInit!('mail', interruptedLegacySql);
-		// Sanity: the interrupted shape has optional tables but no eligibility.
-		const detected = await detectMailSchemaVersion(bridge);
-		expect(detected.version).toBe(2);
-		expect(detected.needsLegacyEligibilityReplay).toBe(true);
-		// Initialization does NOT report a current store: it applies the replay.
-		const applied = await applyMailMigrations(bridge);
-		expect(applied.via).toBe('execSchemaInit');
-		// The eligibility column now exists.
-		await bridge.exec(
-			'mail',
-			"INSERT INTO recovery_artifacts (artifact_identity, message_id, account_id, mailbox_id, installation_id, raw_sha256, raw_size, received_at, timeline_generation, boot_epoch, state_watermark, receipt, eligibility, verified_at) VALUES ('a', 'm', 'acc', 'mb', 'inst', ?, 1, 0, 't', 'b', 'w', 'r', 'received', 0)",
-			['aa'.repeat(32)],
-		);
-		const after = await detectMailSchemaVersion(bridge);
-		expect(after).toEqual({ version: 2, needsLegacyEligibilityReplay: false });
 	});
 
 	it('the composed commit is failure-atomic: an injected checkpoint failure exposes neither page nor checkpoint', async () => {

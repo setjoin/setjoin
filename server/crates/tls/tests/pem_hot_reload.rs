@@ -74,12 +74,13 @@ fn client_connector(
     for root in roots {
         store.add(root.clone()).unwrap();
     }
-    let mut cfg =
-        ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_root_certificates(store)
-            .with_no_client_auth();
+    let mut cfg = ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_root_certificates(store)
+    .with_no_client_auth();
     if let Some(proto) = alpn {
         cfg.alpn_protocols = vec![proto.to_vec()];
     }
@@ -258,11 +259,13 @@ async fn concurrent_handshakes_corrupt_cooldown_and_immediate_recovery() {
 
     // Now run concurrent TLS handshakes while rotating and injecting faults.
     let server_cfg = Arc::new(
-        ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_no_client_auth()
-            .with_cert_resolver(resolver.clone()),
+        ServerConfig::builder_with_provider(
+            Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
+        )
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_cert_resolver(resolver.clone()),
     );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -434,7 +437,7 @@ async fn frontend_direct_https_and_mtls_peer_certificate_survive_atomic_pem_swap
     client_roots.add(ca_cert.der().clone()).unwrap();
     let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
         Arc::new(client_roots),
-        Arc::new(rustls::crypto::ring::default_provider()),
+        Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
     )
     .allow_unauthenticated()
     .build()
@@ -494,22 +497,22 @@ async fn frontend_direct_https_and_mtls_peer_certificate_survive_atomic_pem_swap
         }
     });
 
-    let mtls_connector = |server_root: CertificateDer<'static>,
-                          c_cert: CertificateDer<'static>,
-                          c_key_pem: &str| {
-        let mut roots = RootCertStore::empty();
-        roots.add(server_root).unwrap();
-        let key = PrivateKeyDer::from_pem_slice(c_key_pem.as_bytes()).unwrap();
-        let mut cfg =
-            ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-                .with_safe_default_protocol_versions()
-                .unwrap()
-                .with_root_certificates(roots)
-                .with_client_auth_cert(vec![c_cert], key)
-                .unwrap();
-        cfg.alpn_protocols = vec![b"h2".to_vec()];
-        tokio_rustls::TlsConnector::from(Arc::new(cfg))
-    };
+    let mtls_connector =
+        |server_root: CertificateDer<'static>, c_cert: CertificateDer<'static>, c_key_pem: &str| {
+            let mut roots = RootCertStore::empty();
+            roots.add(server_root).unwrap();
+            let key = PrivateKeyDer::from_pem_slice(c_key_pem.as_bytes()).unwrap();
+            let mut cfg = ClientConfig::builder_with_provider(Arc::new(
+                rustls::crypto::aws_lc_rs::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_client_auth_cert(vec![c_cert], key)
+            .unwrap();
+            cfg.alpn_protocols = vec![b"h2".to_vec()];
+            tokio_rustls::TlsConnector::from(Arc::new(cfg))
+        };
 
     // Connection 1 (mTLS under server cert1, kept open across atomic swap).
     let mut active = mtls_connector(cert1_der.clone(), client_der.clone(), &client_key_pem)

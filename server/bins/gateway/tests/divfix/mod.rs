@@ -236,7 +236,7 @@ async fn tls_peer_status_with_roots(configured: bool, empty_roots: bool) -> Resu
             let _environment = if empty_roots { Some(RootEnvironment::empty(&folder)?) } else { None };
             setjoin_gateway::tls_runtime::client_verifier(Some(&exec)).await?
         } else {
-            rustls::server::WebPkiClientVerifier::builder_with_provider(Arc::new(roots.clone()), Arc::new(rustls::crypto::ring::default_provider())).allow_unauthenticated().build()?
+            rustls::server::WebPkiClientVerifier::builder_with_provider(Arc::new(roots.clone()), setjoin_tls::standard_server_provider()).allow_unauthenticated().build()?
         };
         let frontend = setjoin_tls::Frontend::from_env_with_client_verifier(&|name| match name {
             "TLS_CERT_FILE" => Some(folder.join("cert.pem").display().to_string()),
@@ -253,7 +253,7 @@ async fn tls_peer_status_with_roots(configured: bool, empty_roots: bool) -> Resu
         let server = tokio::spawn(gateway.serve_tls_until(listener, frontend, async { let _ = stopped.await; }));
         let result = async {
             for with_cert in if empty_roots { [false, true] } else { [true, false] } {
-                let builder = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+                let builder = rustls::ClientConfig::builder_with_provider(setjoin_tls::client_provider())
                     .with_safe_default_protocol_versions()?.with_root_certificates(roots.clone());
                 let config = if with_cert {
                     builder.with_client_auth_cert(vec![cert.der().clone()], PrivatePkcs8KeyDer::from(key.serialize_der()).into())?

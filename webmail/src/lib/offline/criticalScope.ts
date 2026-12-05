@@ -11,8 +11,8 @@
  *
  * The counter feeds the coordinator's external Critical ingestion
  * (`createCoordinator(...).criticalBegin()`); native security-request
- * begin/end across Electron/Tauri/HarmonyOS lifecycle owners composes with
- * this seam through one subscription per shell.
+ * begin/end in the Electron lifecycle owner composes with this seam
+ * through one subscription per shell.
  */
 
 export interface CriticalScopeHandle {

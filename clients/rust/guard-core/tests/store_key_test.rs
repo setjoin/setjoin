@@ -4,7 +4,7 @@ use guard_core::GuardCore;
 fn test_provision_store_key_deterministic_and_distinct() {
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("guard.db").to_string_lossy().to_string();
-    let gc = GuardCore::new(db_path, "passphrase".into()).expect("open guard");
+    let gc = GuardCore::new_with_key(db_path, [0x42u8; 32]).expect("open guard");
 
     let k_mail = gc.provision_store_key("mail").expect("mail key");
     let k_drive = gc.provision_store_key("drive").expect("drive key");

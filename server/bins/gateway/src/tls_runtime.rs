@@ -244,7 +244,7 @@ pub async fn client_verifier(
     }
     let builder = rustls::server::WebPkiClientVerifier::builder_with_provider(
         Arc::new(roots),
-        Arc::new(rustls::crypto::ring::default_provider()),
+        setjoin_tls::standard_server_provider(),
     )
     .allow_unauthenticated();
     let builder = if system {
@@ -304,8 +304,6 @@ impl tokio_rustls::rustls::server::danger::ClientCertVerifier for NoClientRoots 
         self.verify_tls12_signature(message, cert, signature)
     }
     fn supported_verify_schemes(&self) -> Vec<tokio_rustls::rustls::SignatureScheme> {
-        tokio_rustls::rustls::crypto::ring::default_provider()
-            .signature_verification_algorithms
-            .supported_schemes()
+        setjoin_tls::signature_verification_algorithms().supported_schemes()
     }
 }

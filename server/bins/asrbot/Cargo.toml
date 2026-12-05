@@ -30,13 +30,15 @@ serde_json = { version = "=1.0.145" }
 subtle = "=2.6.1"
 futures-util = "=0.3.34"
 jiff = "=0.2.39"
-tokio-rustls = { version = "=0.26.6", default-features = false, features = ["ring", "tls12"] }
+tokio-rustls = { version = "=0.26.6", default-features = false, features = ["aws_lc_rs", "tls12"] }
+setjoin-tls = { path = "../../crates/tls", default-features = false }
 rustls-native-certs = "=0.8.5"
 tokio-util = { version = "=0.7.20", default-features = false }
 async-trait = "=0.1.92"
 prost = "=0.14.4"
 
 [dev-dependencies]
+rcgen = { version = "=0.14.10", default-features = false, features = ["crypto", "pem", "ring"] }
 tokio = { version = "=1.54.1", features = ["test-util", "process"] }
 libc = "=0.2.191"
 

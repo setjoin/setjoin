@@ -818,12 +818,6 @@ export const PREFER_SVELTE_REACTIVITY_BASELINE = {
 		],
 		"reason": "Legacy non-reactive Date/Map/Set/URLSearchParams instantiation frozen by #708 C1; migrate to svelte/reactivity or untrack intentionally."
 	},
-	"src/lib/stores/pushHandler.svelte.ts": {
-		"occurrences": [
-			"new Set<Registration>()"
-		],
-		"reason": "Legacy non-reactive Date/Map/Set/URLSearchParams instantiation frozen by #708 C1; migrate to svelte/reactivity or untrack intentionally."
-	},
 	"src/lib/stores/reminders.svelte.ts": {
 		"occurrences": [
 			"new Date()",
@@ -947,7 +941,7 @@ export const PREFER_SVELTE_REACTIVITY_BASELINE = {
 		],
 		"reason": "Legacy non-reactive Date/Map/Set/URLSearchParams instantiation frozen by #708 C1; migrate to svelte/reactivity or untrack intentionally."
 	},
-	"src/routes/admin/(system)/welcome-email/welcomeForm.svelte.ts": {
+	"src/routes/admin/(system)/system/welcome-email/welcomeForm.svelte.ts": {
 		"occurrences": [
 			"new Set([...Object.keys(a.locales), ...Object.keys(b.locales)])",
 			"new Set<string>()",
@@ -1278,7 +1272,7 @@ export const RAW_TITLE_ATTR_BASELINE = {
 		],
 		"reason": "Legacy raw HTML title attribute frozen by #710 C3; replace with accessible <Tooltip> or visible label when modifying."
 	},
-	"src/routes/admin/(system)/welcome-email/+page.svelte": {
+	"src/routes/admin/(system)/system/welcome-email/+page.svelte": {
 		"occurrences": [
 			"<Button title={isMac ? '⌘S' : 'Ctrl+S'}>",
 			"<Button title={t('admin.welcome_email.test_hint', { lang: langLabel(active), email: adminEmail })}>"

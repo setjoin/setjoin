@@ -934,7 +934,7 @@ F17 CalDAV HTTP method transfer (#426): [Calendar contract](../../crates/domains
 
 ## Owner-approved security fixes (SECFIX3, #509, 2026-11-05)
 
-The global CSRF gate runs before the over-budget branch (#491). Every over-budget request (core and route buckets) is answered with Go's 429; nothing defers to Go (#357). An `/auth/*` spelling no inventory row claims (matched on decoded first segment, excluding `%2F`) bypasses guest admission when unclaimed and gets the root mux's answer (decoded-segment slash redirect to an F21 subtree row, else `CatchallRoute` SPA/404) (#357, #378, src/unmatched.rs). (Persisted Go TLS ticket keys `#503` were retired alongside `tls-ticket-keys` in `#560` in favor of rustls's in-memory ring `Ticketer`.)
+The global CSRF gate runs before the over-budget branch (#491). Every over-budget request (core and route buckets) is answered with Go's 429; nothing defers to Go (#357). An `/auth/*` spelling no inventory row claims (matched on decoded first segment, excluding `%2F`) bypasses guest admission when unclaimed and gets the root mux's answer (decoded-segment slash redirect to an F21 subtree row, else `CatchallRoute` SPA/404) (#357, #378, src/unmatched.rs). (Persisted Go TLS ticket keys `#503` were retired alongside `tls-ticket-keys` in `#560` in favor of rustls's in-memory `aws-lc-rs` `Ticketer`.)
 Failed live authority lookups fail closed in rules, `system.config` and the JMAP session (#484).
 Tests: `secfix3_csrf`, `secfix3_rules`; divergences in `tests/golden/secfix3-divergences.json`.
 OIDC OP public namespace closure (#339): `oidc_namespace::Namespace` is installed
@@ -998,7 +998,7 @@ Before opening HTTPS, `tls_runtime::client_verifier` reads operator-owned global
 `auth_methods` through the request credential and loads the first enabled certificate
 method's `ca_bundle_path`. Bad JSON, unreadable/empty bundles and unreadable/unparseable
 `crl_paths` skip the method as in Go. No user identity comes from this read. CA admission
-reuses the F06 Go certificate profile; rustls/ring verifies the TLS chain and proof of
+reuses the F06 Go certificate profile; `setjoin-tls` (`aws-lc-rs`) verifies the TLS chain and proof of
 key possession, allowing certificate-free clients. With no usable method, system roots
 and empty CA hints match Go's nil ClientCAs. With no configured or system roots,
 a rejection-only policy still permits certificate-free clients and rejects every presented

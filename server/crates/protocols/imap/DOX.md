@@ -151,7 +151,7 @@ Whole-listener swap in the gateway (`bins/gateway/src/imap_runtime.rs`,
 `imaps` for 993 implicit TLS; the HTTP descriptor keeps working unnamed or under its unit
 name) and Go's listeners are switched off with `GO_LISTENERS_OFF=imap` (Go: `listenerEnabled`
 in `mailserver/cmd/mailserverd`). Production TLS is `src/tls.rs` (`production_tls`): TLS 1.2 floor,
-Go's four ECDHE-GCM suites and X25519/P-256 on top of rustls/ring; both implicit IMAPS and
+Go's four ECDHE-GCM suites and centralized `setjoin-tls` key exchange (`X25519MLKEM768` preferred with `X25519`/`P-256` fallback; `TLS_PQC=0` disables PQC) on top of `aws-lc-rs` (`#748`/`#750`); both implicit IMAPS and
 STARTTLS are backed by `setjoin_tls::ReloadingPem` (#559) so atomic PEM rotations take effect
 on new handshakes without restarting while corrupt writes retain the last-known-good certificate. Limits: `IMAP_MAX_CONNS` (500) and
 `IMAP_PER_USER_MAX_CONNS` (10) per listener, as `imap.max_conns`/`imap.per_user_max_conns`.

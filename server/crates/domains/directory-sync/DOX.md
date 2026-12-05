@@ -113,7 +113,7 @@ Oracle: [CASES.md](../../../tests/conformance/scim/CASES.md).
 
 ## LDAP runtime (#380)
 
-Module `src/ldap/`: `client` (ldap3 0.12.1, rustls/ring, platform roots so `SSL_CERT_FILE`
+Module `src/ldap/`: `client` (ldap3 0.12.1, centralized `setjoin-tls` `aws-lc-rs` client config with `X25519MLKEM768` and `TLS_PQC=0` support, platform roots so `SSL_CERT_FILE`
 works as in Go; `ldaps` or `STARTTLS`, never a bind on plain text, empty password refused
 client-side like go-ldap), `filter` (go-ldap v3.4.14 `CompileFilter` grammar, re-emitted as
 canonical hex-escaped RFC 4515 so ldap3 builds Go's BER), `engine` (legacy email path, dry

@@ -4,18 +4,14 @@ use offline_core::OfflineCore;
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
-const TEST_PASSPHRASE: &str = "passphrase";
-
 fn mail_db_path(dir: &tempfile::TempDir) -> String {
     dir.path().join("mail.db").to_string_lossy().into_owned()
 }
 
 fn open_core(dir: &tempfile::TempDir) -> Arc<OfflineCore> {
-    let guard = GuardCore::new(
-        dir.path().join("guard.db").to_string_lossy().into(),
-        TEST_PASSPHRASE.into(),
-    )
-    .unwrap();
+    let key: [u8; 32] = Sha256::digest(b"test-vault-key").into();
+    let guard = GuardCore::new_with_key(dir.path().join("guard.db").to_string_lossy().into(), key)
+        .unwrap();
     let core = OfflineCore::new(guard);
     core.open_store("mail".into(), mail_db_path(dir), "standard".into())
         .unwrap();

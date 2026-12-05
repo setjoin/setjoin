@@ -51,7 +51,7 @@ const corpus = JSON.parse(
 function fakeNative(over: Partial<NativeBinding> = {}): NativeBinding {
 	const store: Record<string, string> = {};
 	return {
-		vaultUnlock: () => true,
+		vaultOpen: () => true,
 		vaultIsUnlocked: () => true,
 		vaultListTotp: () => [],
 		vaultGenerateTotp: () => '000000',

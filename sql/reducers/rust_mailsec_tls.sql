@@ -3,7 +3,8 @@
 -- config_changed notification; config: the upsert batch, then the audit row); here each is one
 -- transaction. Authority is the caller's security.write grant, checked by the gateway before
 -- the call; system_config is global, so there is no tenant column to filter.
-CREATE OR REPLACE FUNCTION rust_mailsec_tls_policy_set(p_enforce jsonb, p_skip jsonb, p_mode jsonb)
+DROP FUNCTION IF EXISTS rust_mailsec_tls_policy_set(jsonb, jsonb, jsonb);
+CREATE OR REPLACE FUNCTION rust_mailsec_tls_policy_set(p_enforce jsonb, p_skip jsonb, p_mode jsonb, p_pqc_enabled jsonb DEFAULT NULL)
 RETURNS boolean LANGUAGE plpgsql VOLATILE SECURITY INVOKER AS $$
 BEGIN
  INSERT INTO system_config (key, value, updated_at) VALUES ('outbound_tls_enforce_domains', p_enforce, now())
@@ -12,6 +13,13 @@ BEGIN
   ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now();
  INSERT INTO system_config (key, value, updated_at) VALUES ('outbound_tls_global_mode', p_mode, now())
   ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now();
+ IF p_pqc_enabled IS NOT NULL THEN
+  IF jsonb_typeof(p_pqc_enabled) <> 'boolean' THEN
+   RAISE EXCEPTION 'outbound_tls_pqc_enabled must be a JSON boolean' USING ERRCODE = '22023';
+  END IF;
+  INSERT INTO system_config (key, value, updated_at) VALUES ('outbound_tls_pqc_enabled', p_pqc_enabled, now())
+   ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now();
+ END IF;
  PERFORM app_notify('config_changed', '{"key":"outbound_tls_policy","enabled":true}');
  RETURN true;
 END;

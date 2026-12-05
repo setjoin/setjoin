@@ -25,13 +25,13 @@ function fakeFetch(spaces: Array<{
 	classification?: string;
 	role?: string;
 	changeSeq?: number;
-	aclMode?: 'legacy' | 'shadow' | 'acl';
+	aclMode?: 'acl';
 }>): FetchLike {
 	return async (input, init) => {
 		const url = new URL(input);
 		if (url.pathname.endsWith('/spaces') && init?.method === undefined) {
 			return jsonResponse(
-				spaces.map((s) => ({ classification: 'regular', role: 'manager', changeSeq: 0, aclMode: 'legacy', aclEpoch: 0, ...s }))
+				spaces.map((s) => ({ classification: 'regular', role: 'manager', changeSeq: 0, aclMode: 'acl', aclEpoch: 0, ...s }))
 			);
 		}
 		if (url.pathname.endsWith('/access-invalidations')) {
@@ -55,7 +55,7 @@ function fakeNative(dbOpenThrows = false): NativeBinding {
 	// MirrorService's plumbing (config -> reconcile -> sync pass) can be
 	// exercised end to end against an always-empty index.
 	return {
-		vaultUnlock: () => true,
+		vaultOpen: () => true,
 		vaultIsUnlocked: () => true,
 		vaultListTotp: () => [],
 		vaultGenerateTotp: () => '000000',
@@ -214,7 +214,7 @@ describe('MirrorService', () => {
 			openPath: () => {},
 			pollMs: 10_000_000,
 		});
-		await svc.configure({ serverOrigin: 'http://gw', spaces: [{ spaceId: 1, excludes: [] }] });
+		await svc.configure({ serverOrigin: 'http://gw', spaces: [{ spaceId: 1, excludes: [], acceptUnmanagedAclRisk: true }] });
 		await svc.refreshToken('tok-1', new Date(Date.now() + 3_600_000).toISOString());
 		await flush();
 
@@ -289,7 +289,7 @@ describe('MirrorService', () => {
 			openPath: () => {},
 			pollMs: 10_000_000,
 		});
-		await svc.configure({ serverOrigin: 'http://gw', spaces: [{ spaceId: 1, excludes: [] }] });
+		await svc.configure({ serverOrigin: 'http://gw', spaces: [{ spaceId: 1, excludes: [], acceptUnmanagedAclRisk: true }] });
 		await svc.refreshToken('tok-1', new Date(Date.now() + 3_600_000).toISOString());
 		await flush();
 		await svc.setPaused(true);
@@ -324,7 +324,7 @@ describe('MirrorService', () => {
 			openPath,
 			pollMs: 10_000_000,
 		});
-		await svc.configure({ serverOrigin: 'http://gw', spaces: [{ spaceId: 1, excludes: [] }] });
+		await svc.configure({ serverOrigin: 'http://gw', spaces: [{ spaceId: 1, excludes: [], acceptUnmanagedAclRisk: true }] });
 		await svc.refreshToken('tok-1', new Date(Date.now() + 3_600_000).toISOString());
 		await flush();
 		await svc.openRoot(1);
@@ -342,7 +342,7 @@ describe('MirrorService', () => {
 			openPath: () => {},
 			pollMs: 10_000_000,
 		});
-		await svc.configure({ serverOrigin: 'http://gw', spaces: [{ spaceId: 1, excludes: [] }] });
+		await svc.configure({ serverOrigin: 'http://gw', spaces: [{ spaceId: 1, excludes: [], acceptUnmanagedAclRisk: true }] });
 		await svc.refreshToken('tok-1', new Date(Date.now() + 3_600_000).toISOString());
 		await flush();
 		expect((await svc.status()).perSpace).toHaveLength(1);
@@ -378,7 +378,7 @@ describe('MirrorService — P4 hard-lock read-only bit (Task 16, LR-6)', () => {
 			openPath: () => {},
 			pollMs: 10_000_000,
 		});
-		await svc.configure({ serverOrigin: 'http://gw', spaces: [{ spaceId: 1, excludes: [] }] });
+		await svc.configure({ serverOrigin: 'http://gw', spaces: [{ spaceId: 1, excludes: [], acceptUnmanagedAclRisk: true }] });
 		await svc.refreshToken(fakeJwt(1), new Date(Date.now() + 3_600_000).toISOString());
 		await flush();
 		return svc;
@@ -569,7 +569,7 @@ describe('MirrorService — P4 office auto-soft-checkout (Task 16)', () => {
 			openPath: () => {},
 			pollMs: 10_000_000,
 		});
-		await svc.configure({ serverOrigin: 'http://gw', spaces: [{ spaceId: 1, excludes: [] }] });
+		await svc.configure({ serverOrigin: 'http://gw', spaces: [{ spaceId: 1, excludes: [], acceptUnmanagedAclRisk: true }] });
 		await svc.refreshToken(fakeJwt(1), new Date(Date.now() + 3_600_000).toISOString());
 		await flush();
 
@@ -613,7 +613,7 @@ describe('MirrorService — P4 office auto-soft-checkout (Task 16)', () => {
 			openPath: () => {},
 			pollMs: 10_000_000,
 		});
-		await svc.configure({ serverOrigin: 'http://gw', spaces: [{ spaceId: 1, excludes: [] }] });
+		await svc.configure({ serverOrigin: 'http://gw', spaces: [{ spaceId: 1, excludes: [], acceptUnmanagedAclRisk: true }] });
 		await svc.refreshToken(fakeJwt(1), new Date(Date.now() + 3_600_000).toISOString());
 		await flush();
 
@@ -656,7 +656,7 @@ describe('MirrorService — P4 office auto-soft-checkout (Task 16)', () => {
 			},
 			pollMs: 10_000_000,
 		});
-		await svc.configure({ serverOrigin: 'http://gw', spaces: [{ spaceId: 1, excludes: [] }] });
+		await svc.configure({ serverOrigin: 'http://gw', spaces: [{ spaceId: 1, excludes: [], acceptUnmanagedAclRisk: true }] });
 		await svc.refreshToken(fakeJwt(1), new Date(Date.now() + 3_600_000).toISOString());
 		await flush();
 		native.db.prepare(

@@ -13,14 +13,10 @@ vi.mock('./client', async () => {
 	};
 });
 
-// ponytail: db/offline kept only for isOnline/onNetworkChange; the offline
-// action_queue now routes through the SQLCipher store (native path, always active
+// Browser connectivity helpers live in $lib/offline/network; the offline
+// action_queue routes through the SQLCipher store (native path, always active
 // in these tests because window.setjoinNative.db is set in beforeEach).
-vi.mock('$lib/db/offline', () => ({
-	queueAction: vi.fn(),
-	getPendingActions: vi.fn(async () => []),
-	markActionDone: vi.fn(),
-	markActionFailed: vi.fn(),
+vi.mock('$lib/offline/network', () => ({
 	isOnline: vi.fn(() => false),
 	onNetworkChange: vi.fn(() => () => {}),
 }));
@@ -133,11 +129,8 @@ describe('native outbox wiring', () => {
 		offlineClient = await import('./offline-client');
 	});
 
-	it('offline emailSet routes through enqueueOptimisticEdit (SQLCipher), not IndexedDB', async () => {
-		const { queueAction } = await import('$lib/db/offline');
+	it('offline emailSet routes through enqueueOptimisticEdit (SQLCipher)', async () => {
 		await offlineClient.emailSet(null, { 'msg-1': { 'keywords/$seen': true } }, null);
-		// Native path: IndexedDB queueAction is never called
-		expect(queueAction).not.toHaveBeenCalled();
 		// Action is in the SQLCipher action_queue
 		expect(db._actionQueue).toHaveLength(1);
 		expect(db._actionQueue[0].type).toBe('emailSetUpdate');
@@ -173,7 +166,7 @@ describe('native outbox wiring', () => {
 		await offlineClient.emailSet(null, { [tmp]: { 'keywords/$seen': true } }, null);
 		vi.mocked(client.emailSet).mockResolvedValue({} as never);
 		// Make isOnline return true so replayPendingActions goes online.
-		const { isOnline } = await import('$lib/db/offline');
+		const { isOnline } = await import('$lib/offline/network');
 		vi.mocked(isOnline).mockReturnValue(true);
 		await offlineClient.replayPendingActions();
 		expect(client.emailSet).toHaveBeenCalledWith(null, { 'srv-77': { 'keywords/$seen': true } }, null, null);
@@ -182,7 +175,7 @@ describe('native outbox wiring', () => {
 	it('routes a stale-state rejection to sync_issues (SQLCipher), not silent loss', async () => {
 		await offlineClient.emailSet(null, { 'msg-5': {} }, null);
 		vi.mocked(client.emailSet).mockRejectedValue(new Error('stateMismatch'));
-		const { isOnline } = await import('$lib/db/offline');
+		const { isOnline } = await import('$lib/offline/network');
 		vi.mocked(isOnline).mockReturnValue(true);
 
 		await offlineClient.replayPendingActions();
@@ -193,16 +186,13 @@ describe('native outbox wiring', () => {
 		expect(db._actionQueue.filter((r) => r.status === 'pending')).toHaveLength(0);
 	});
 
-	it('replay reads from SQLCipher action_queue, not IndexedDB', async () => {
-		const { getPendingActions } = await import('$lib/db/offline');
+	it('replay reads from SQLCipher action_queue and drains it', async () => {
 		// Ensure client.emailSet resolves (not mocked to reject from prior test state).
 		vi.mocked(client.emailSet).mockResolvedValue({} as never);
 		await offlineClient.emailSet(null, { 'msg-x': {} }, null);
-		const { isOnline } = await import('$lib/db/offline');
+		const { isOnline } = await import('$lib/offline/network');
 		vi.mocked(isOnline).mockReturnValue(true);
 		await offlineClient.replayPendingActions();
-		// IndexedDB getPendingActions is never consulted for replay on native.
-		expect(getPendingActions).not.toHaveBeenCalled();
 		// The op was replayed and removed from the SQLCipher queue.
 		expect(db._actionQueue).toHaveLength(0);
 	});
@@ -434,7 +424,7 @@ describe('A8 drain wiring (bootstrap + reconnect)', () => {
 	});
 
 	it('a reconnect transition invokes the drain through the registered online/offline listener', async () => {
-		const { onNetworkChange } = await import('$lib/db/offline');
+		const { onNetworkChange } = await import('$lib/offline/network');
 		vi.mocked(client.emailSet).mockResolvedValue({} as never);
 		await offlineClient.emailSet(null, { 'msg-r': {} }, null, 'acct-1');
 
@@ -452,7 +442,7 @@ describe('A8 drain wiring (bootstrap + reconnect)', () => {
 	});
 
 	it('a drain failure is contained (fire-and-forget), not an unhandled rejection', async () => {
-		const { onNetworkChange } = await import('$lib/db/offline');
+		const { onNetworkChange } = await import('$lib/offline/network');
 		vi.mocked(client.loadSession).mockRejectedValue(new Error('JMAP error: 503'));
 		await offlineClient.emailSet(null, { 'msg-f': {} }, null, 'acct-1');
 		const onNetwork = vi.mocked(onNetworkChange).mock.calls[0][0];
@@ -464,7 +454,7 @@ describe('A8 drain wiring (bootstrap + reconnect)', () => {
 	});
 
 	it('bootstrap: the first Session acquisition drains, once per page lifetime', async () => {
-		const { isOnline } = await import('$lib/db/offline');
+		const { isOnline } = await import('$lib/offline/network');
 		const { jmapSession } = await import('$lib/stores/session');
 		// Queue while offline (default isOnline → undefined = falsy), with a
 		// transient failure so the op stays queued and a second drain would be
@@ -485,7 +475,7 @@ describe('A8 drain wiring (bootstrap + reconnect)', () => {
 	});
 
 	it('bootstrap stays quiet while offline (the reconnect seam owns the later drain)', async () => {
-		const { isOnline } = await import('$lib/db/offline');
+		const { isOnline } = await import('$lib/offline/network');
 		const { jmapSession } = await import('$lib/stores/session');
 		vi.mocked(isOnline).mockReturnValue(false);
 		await offlineClient.emailSet(null, { 'msg-c': {} }, null, 'acct-1');
@@ -497,7 +487,7 @@ describe('A8 drain wiring (bootstrap + reconnect)', () => {
 	});
 
 	it('overlapping triggers collapse on the in-flight guard (no double replay)', async () => {
-		const { onNetworkChange } = await import('$lib/db/offline');
+		const { onNetworkChange } = await import('$lib/offline/network');
 		let release!: () => void;
 		vi.mocked(client.loadSession).mockReturnValue(
 			new Promise<void>((resolve) => (release = resolve)) as never
@@ -514,7 +504,7 @@ describe('A8 drain wiring (bootstrap + reconnect)', () => {
 	});
 
 	it('a bootstrap trigger during an in-flight reconnect drain neither double-replays nor re-targets the op (identity fence)', async () => {
-		const { onNetworkChange, isOnline } = await import('$lib/db/offline');
+		const { onNetworkChange, isOnline } = await import('$lib/offline/network');
 		const { jmapSession } = await import('$lib/stores/session');
 		vi.mocked(isOnline).mockReturnValue(true);
 		let release!: () => void;

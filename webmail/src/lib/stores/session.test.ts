@@ -13,7 +13,6 @@ import {
 
 vi.mock('$lib/http', () => ({ httpRequest: vi.fn() }));
 import { httpRequest } from '$lib/http';
-import * as wsModule from '$lib/jmap/websocket';
 import type { AppId } from '$lib/types/jmap';
 
 const ALL_APPS = ['mail', 'calendar', 'contacts', 'tasks', 'approvals', 'drive', 'chat', 'meet'];
@@ -357,17 +356,6 @@ describe('loadSessionStore binds the rollout posture to its wire source (r2 Find
 		expect(get(appsCapsStrict)).toBe(true);
 		expect(get(jmapSession)).toBe(null);
 		expect(get(sessionResolved)).toBe(true);
-	});
-
-	it('enables WebSocket ScopeAttach when /.well-known/jmap advertises x-setjoin-sync-wakeup: 1', async () => {
-		const spy = vi.spyOn(wsModule, 'setScopeAttachSupported');
-		vi.mocked(httpRequest).mockResolvedValue({
-			headers: new Headers({ 'x-setjoin-sync-wakeup': '1' }),
-			json: async () => advertisedSession,
-		} as unknown as Response);
-		await loadSessionStore();
-		expect(spy).toHaveBeenCalledWith(true);
-		spy.mockRestore();
 	});
 });
 

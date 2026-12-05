@@ -1,8 +1,8 @@
 // #222 regression: after the push WebSocket drops and reconnects, the inbox must
 // resync from its last known Email state (Email/changes), not wait for the next
 // push or a manual reload. Exercised end-to-end over the REAL hub
-// ($lib/jmap/websocket) and the REAL PushHandlerStore with a fake WebSocket;
-// only the JMAP client is mocked.
+// ($lib/jmap/websocket), REAL WebmailWakeupTransport, and REAL SyncCoordinator
+// with a fake WebSocket; only the JMAP client is mocked.
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import type { Email } from '$lib/types/jmap';
 import { JmapMethodError } from '$lib/jmap/client';
@@ -38,7 +38,10 @@ vi.mock('$lib/jmap/savedsearches', () => ({
 }));
 
 import { InboxStore } from './inboxStore.svelte';
-import { disconnect } from '$lib/jmap/websocket';
+import { createWebSocketHub, type WebSocketHub } from '$lib/jmap/websocket';
+import { SyncCoordinator } from '$lib/sync/core/coordinator.js';
+import { WebmailWakeupTransport } from '$lib/sync/webmail/transport';
+import { createInboxSyncAdapter } from '$lib/sync/webmail/adapters/jmapOnline';
 
 class FakeWebSocket {
 	static readonly OPEN = 1;
@@ -59,9 +62,23 @@ class FakeWebSocket {
 	}
 }
 
+let wakeupSeq = 0;
 const sock = () => FakeWebSocket.instances[FakeWebSocket.instances.length - 1];
-const push = (typeMap: Record<string, string>) =>
-	sock().onmessage?.({ data: JSON.stringify({ '@type': 'StateChange', changed: { '91001': typeMap } }) });
+const push = (typeMap: Record<string, string>) => {
+	wakeupSeq += 1;
+	sock().onmessage?.({
+		data: JSON.stringify({
+			'@type': 'SyncWakeup',
+			event: {
+				scopeKind: 'mailbox',
+				scopeId: 'primary',
+				seq: wakeupSeq,
+				dataTypes: Object.keys(typeMap),
+				changed: typeMap,
+			},
+		}),
+	});
+};
 
 // Server model: one message whose $seen flips while client B is offline.
 let serverState = '5';
@@ -75,10 +92,16 @@ const message = (): Email => ({
 	receivedAt: '2026-10-29T00:00:00Z',
 });
 
+let activeHub: WebSocketHub | null = null;
+let activeCoord: SyncCoordinator | null = null;
+
 async function connectedStore(): Promise<InboxStore> {
 	const s = new InboxStore();
 	s.mailboxes = [{ id: 'mb-inbox', name: 'Inbox', role: 'inbox' }];
-	s.subscribeToChanges();
+	activeHub = createWebSocketHub({ backoff: { baseDelayMs: 1000, random: () => 1 } });
+	const transport = new WebmailWakeupTransport({ mode: 'member', wsHub: activeHub });
+	activeCoord = new SyncCoordinator({ transport });
+	activeCoord.register(createInboxSyncAdapter({ store: s, mailboxScopeId: 'primary' }));
 	sock().onopen?.();
 	await s.loadEmails();
 	return s;
@@ -95,6 +118,7 @@ const isSeen = (s: InboxStore) => Boolean(s.emails.find((e) => e.id === 'm1')?.k
 beforeEach(() => {
 	vi.useFakeTimers();
 	FakeWebSocket.instances = [];
+	wakeupSeq = 0;
 	vi.stubGlobal('WebSocket', FakeWebSocket as unknown as typeof WebSocket);
 	serverState = '5';
 	mailboxServerState = '3';
@@ -112,7 +136,10 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-	disconnect();
+	activeCoord?.dispose();
+	activeCoord = null;
+	activeHub?.disconnect();
+	activeHub = null;
 	vi.useRealTimers();
 	vi.unstubAllGlobals();
 });

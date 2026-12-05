@@ -9,8 +9,7 @@
 	import Badge from '$lib/components/ui/Badge.svelte';
 	import EmptyState from '$lib/components/ui/EmptyState.svelte';
 	import Spinner from '$lib/components/ui/Spinner.svelte';
-	import type { SyncIssue } from '$lib/offline/store';
-	import { queueAction } from '$lib/db/offline';
+	import { getStore, type SyncIssue } from '$lib/offline/store';
 	import { AlertTriangle, Clock, RefreshCw, Trash2 } from 'lucide-svelte';
 
 	let { open = $bindable(false) }: { open?: boolean } = $props();
@@ -21,6 +20,8 @@
 	let loadState = $state<LoadState>('loading');
 	// Per-issue busy set (retry in progress)
 	let busyIds = $state(new Set<number>());
+	// Inline error banner when a retry fails
+	let retryError = $state<string | null>(null);
 	// Which issue id has the discard confirm open
 	let confirmId = $state<number | null>(null);
 
@@ -34,6 +35,7 @@
 
 	async function loadIssues() {
 		loadState = 'loading';
+		retryError = null;
 		try {
 			const data = await listSyncIssues();
 			issues = data;
@@ -60,15 +62,31 @@
 
 	async function retry(issue: SyncIssue) {
 		const id = issue.id!;
+		retryError = null;
 		busyIds = new Set([...busyIds, id]);
 		try {
-			// Re-enqueue the action so the sync engine can replay it, then clear the issue marker
-			await queueAction(issue.actionType, issue.payload as Record<string, unknown>);
+			const store = getStore();
+			if (!store) {
+				throw new Error('Offline store unavailable');
+			}
+			const payloadObj =
+				issue.payload && typeof issue.payload === 'object'
+					? (issue.payload as Record<string, unknown>)
+					: {};
+			const msgId = typeof payloadObj.id === 'string' ? payloadObj.id : '';
+			// Re-enqueue the action via the native SQLCipher outbox so the sync engine can replay it, then clear the issue marker
+			await store.enqueueOptimisticEdit(msgId, {}, {
+				type: issue.actionType,
+				payload: payloadObj
+			});
 			await clearSyncIssue(id);
 			issues = issues.filter(i => i.id !== id);
 			loadState = issues.length === 0 ? 'empty' : 'list';
 			await offline.refreshIssueCount();
 			showToast(t('offline.toast.synced'));
+		} catch {
+			retryError = t('offline.status.error');
+			showToast(t('offline.status.error'), { variant: 'danger' });
 		} finally {
 			busyIds = new Set([...busyIds].filter(x => x !== id));
 		}
@@ -113,6 +131,12 @@
 			<EmptyState watermark title={t('offline.conflict.empty')} />
 			<p class="empty-hint">{t('offline.conflict.empty_hint')}</p>
 		{:else}
+			{#if retryError}
+				<div role="alert" class="error-block">
+					<AlertTriangle size={16} aria-hidden="true" />
+					{retryError}
+				</div>
+			{/if}
 			{#if showingCap}
 				<p class="cap-note">{t('offline.conflict.showing_of', { shown: String(MAX_ROWS), total: String(issues.length) })}</p>
 			{/if}

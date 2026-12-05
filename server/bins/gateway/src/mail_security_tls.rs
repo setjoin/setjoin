@@ -212,7 +212,17 @@ pub(crate) async fn handle(
                 body.enforce.unwrap_or_default(),
                 body.skip.unwrap_or_default(),
             );
-            match db::policy_put(factory, user, &enforce, &skip, &body.mode, operation).await {
+            match db::policy_put(
+                factory,
+                user,
+                &enforce,
+                &skip,
+                &body.mode,
+                body.pqc_enabled,
+                operation,
+            )
+            .await
+            {
                 CommandOutcome::Committed(()) => no_content(),
                 CommandOutcome::RolledBack(_) => bare(500, "database error", c, id),
                 CommandOutcome::Unknown { operation } => unknown_outcome(operation, c, id),

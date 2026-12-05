@@ -4,6 +4,7 @@
 	import { Dialog, Button, Select } from '$lib/components/ui';
 	import { t } from '$lib/i18n';
 	import { parseError } from '$lib/errors';
+	import { typedFetch } from '$lib/http';
 
 	let {
 		open = false,
@@ -89,9 +90,10 @@
 		try {
 			const body = new FormData();
 			body.append('file', f);
-			const res = await fetch('/api/contacts/import/csv/preview', { method: 'POST', body });
-			if (!res.ok) throw new Error(`Preview failed (${res.status})`);
-			const data = await res.json();
+			const data = await typedFetch<{ headers?: string[]; mapping?: Mapping; sample?: string[][] }>(
+				'/api/contacts/import/csv/preview',
+				{ method: 'POST', body },
+			);
 			headers = data.headers ?? [];
 			mapping = data.mapping ?? {};
 			sample = data.sample ?? [];
@@ -119,9 +121,10 @@
 			body.append('strategy', strategy);
 			if (format === 'csv') body.append('mapping', JSON.stringify(mapping));
 			const endpoint = format === 'vcf' ? '/api/contacts/import/vcf' : '/api/contacts/import/csv';
-			const res = await fetch(endpoint, { method: 'POST', body });
-			if (!res.ok) throw new Error(`Import failed (${res.status})`);
-			result = await res.json();
+			result = await typedFetch<{ imported: number; skipped: number; errors: string[] }>(endpoint, {
+				method: 'POST',
+				body,
+			});
 			step = 'result';
 			onDone?.();
 		} catch (err) {

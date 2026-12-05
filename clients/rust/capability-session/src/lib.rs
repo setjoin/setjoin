@@ -1,4 +1,4 @@
-//! Native capability session authority shared by desktop and Harmony adapters.
+//! Native capability session authority for the Electron desktop adapter.
 //!
 //! The session owns the security guard and the lazily-created offline engine.
 //! Runtime adapters supply paths and marshal errors; keys never cross this API.
@@ -34,18 +34,25 @@ pub struct CapabilitySession {
 }
 
 impl CapabilitySession {
-    /// Unlock replaces the complete capability generation. A failed attempt is
-    /// fail-closed and cannot leave an older unlocked core reachable.
-    pub fn unlock(&mut self, db_path: String, passphrase: String) -> bool {
+    /// Open or provision the vault via an injected `SecureStore`, replacing any
+    /// prior capability generation. A failed attempt is fail-closed and cannot
+    /// leave an older unlocked core reachable.
+    pub fn open_keystore(
+        &mut self,
+        db_path: String,
+        store: &dyn guard_core::SecureStore,
+        reason: &str,
+    ) -> Result<bool, SessionError> {
         self.offline = None;
         self.guard = None;
-        match GuardCore::new(db_path, passphrase) {
-            Ok(core) => {
-                self.guard = Some(core);
-                true
-            }
-            Err(_) => false,
-        }
+        let core = GuardCore::new_with_keystore(db_path, store, reason)?;
+        self.guard = Some(core);
+        Ok(true)
+    }
+
+    /// Open or provision the vault using the platform OS keystore (Model M).
+    pub fn open(&mut self, db_path: String, reason: &str) -> Result<bool, SessionError> {
+        self.open_keystore(db_path, guard_core::securestore::platform_secure_store(), reason)
     }
 
     pub fn is_unlocked(&self) -> bool {

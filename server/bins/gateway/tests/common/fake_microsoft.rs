@@ -43,15 +43,18 @@ impl Peer {
             names.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
         )?;
         let ca = cert.pem();
-        let config = rustls::ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(
-                vec![cert.der().clone()],
-                PrivatePkcs8KeyDer::from(signing_key.serialize_der()).into(),
-            )?;
+        let config =
+            rustls::ServerConfig::builder_with_provider(setjoin_tls::standard_server_provider())
+                .with_safe_default_protocol_versions()?
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![cert.der().clone()],
+                    PrivatePkcs8KeyDer::from(signing_key.serialize_der()).into(),
+                )?;
         let acceptor = TlsAcceptor::from(Arc::new(config));
         let listener = tokio::net::TcpListener::bind(bind).await?;
         let address = listener.local_addr()?;
+        setjoin_tls::install_default_provider();
         let mut builder = reqwest::Client::builder()
             .no_proxy()
             .http1_only()

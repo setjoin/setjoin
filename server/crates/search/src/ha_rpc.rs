@@ -429,6 +429,7 @@ impl RemoteSearchEngine {
         rpc_secret: Vec<u8>,
         query_timeout: Duration,
     ) -> Result<Self, SearchError> {
+        setjoin_tls::install_default_provider();
         let client = reqwest::Client::builder()
             .timeout(query_timeout)
             .connect_timeout(query_timeout)

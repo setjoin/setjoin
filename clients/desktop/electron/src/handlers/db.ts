@@ -1,8 +1,8 @@
-//! Offline encrypted store handlers (window.setjoinNative.db). Ported 1:1 from
-//! Tauri `bridge.rs`: the SQL statement allowlist (`check_stmt_allowed`), the
-//! appKey→file allowlist (`store_db_path`), and the open/is_open/exec/query/wipe
-//! commands. The SQLCipher key is provisioned inside the native module and never
-//! crosses this boundary.
+//! Offline encrypted store handlers (window.setjoinNative.db): the SQL
+//! statement allowlist (`check_stmt_allowed`), the appKey→file allowlist
+//! (`store_db_path`), and the open/is_open/exec/query/wipe commands. The
+//! SQLCipher key is provisioned inside the native module and never crosses
+//! this boundary.
 //!
 //! Electron-free by construction: the userData dir is injected so these are unit
 //! testable with a fake NativeBinding and no display.
@@ -15,7 +15,6 @@ import type { NativeBinding } from '../native';
  * this set. Blocks arbitrary cross-app SQL, ATTACH, and PRAGMA key probing.
  * CREATE is allowed so TS migrations can apply the per-app schema on first open;
  * BEGIN/COMMIT/ROLLBACK/SAVEPOINT/RELEASE enable the transactional outbox.
- * Ported verbatim from `bridge.rs::check_stmt_allowed`.
  */
 const ALLOWED_STATEMENTS = new Set([
 	'SELECT',

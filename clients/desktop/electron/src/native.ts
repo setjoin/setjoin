@@ -5,16 +5,15 @@
 //! has no `push` capability, so `bridge.ts` answers it `null` without a binding.
 //!
 //! All native state (vault unlocked, offline engine, MAM cache) lives inside
-//! the Rust module as process-global, exactly as Tauri held it in managed
-//! state. The Electron main process is one long-lived Node process, so this
-//! matches the same lifetime shape.
+//! the Rust module as process-global. The Electron main process is one
+//! long-lived Node process, so this matches the same lifetime shape.
 //!
 //! The binding is loaded once and INJECTED into every handler factory, so unit
 //! tests pass a fake implementing this same interface — the suite never blocks
 //! on the Rust crate actually compiling.
 
 export interface NativeBinding {
-  vaultUnlock(dbPath: string, passphrase: string): boolean;
+  vaultOpen(dbPath: string): boolean;
   vaultIsUnlocked(): boolean;
   vaultListTotp(): Array<{ id: string; label: string; issuer: string }>;
   vaultGenerateTotp(id: string): string;

@@ -10,6 +10,7 @@ offline-core = { path = "../offline-core" }
 thiserror = "2"
 
 [dev-dependencies]
+guard-core = { path = "../guard-core", features = ["test-utils"] }
 hex = "0.4"
 serde_json = "1"
 sha2 = "0.11"
