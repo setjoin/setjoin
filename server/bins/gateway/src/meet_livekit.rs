@@ -509,6 +509,18 @@ impl LiveKit {
             .unwrap_or_default())
     }
 
+    /// The bot probes its own configured FunASR endpoint with the recognition dialer.
+    pub async fn captions_ready(&self) -> Result<(), ()> {
+        let response = self
+            .client
+            .get(format!("{}/readyz", self.asr_url))
+            .bearer_auth(&self.asr_token)
+            .send()
+            .await
+            .map_err(|_| ())?;
+        (response.status().as_u16() == 200).then_some(()).ok_or(())
+    }
+
     /// Go's `httpCaptionsClient.Status`: rooms the bot is captioning.
     pub async fn captions_status(&self) -> Result<Vec<String>, ()> {
         let mut request = self.client.get(format!("{}/status", self.asr_url));

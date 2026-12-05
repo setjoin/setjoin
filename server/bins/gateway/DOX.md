@@ -28,6 +28,7 @@ executable starts only tasks named `RUST_WORKERS_ON=cron:<task>` (see
 catches up missed cron minutes, and cancels and joins work on lock loss or
 shutdown.
 When collaboration sidecars are configured, the workers subsystem samples their control endpoints in parallel and writes four bounded status rows on the worker credential. This runs outside request handling. The [admin switch contract](../../crates/domains/platform/DOX.md) defines the expiry and audit semantics.
+SMTP reloads switch authority after `config_changed` notifications and reconciles every 30 seconds. It reconnects a closed listener and evicts registered submission sessions when the switch is off.
 The gateway starts the session denylist refresh and notification listener
 whenever its database runtime is configured. The legacy
 `session-denylist-refresh` worker name is still accepted in existing

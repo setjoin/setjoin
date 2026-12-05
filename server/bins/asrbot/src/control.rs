@@ -22,6 +22,7 @@ const READ_TIMEOUT: Duration = Duration::from_secs(10);
 pub struct Server {
     rooms: Arc<RoomRegistry>,
     token: String,
+    funasr_url: String,
 }
 
 type Resp = Response<BoxBody<Bytes, std::convert::Infallible>>;
@@ -31,8 +32,12 @@ fn full(bytes: Bytes) -> BoxBody<Bytes, std::convert::Infallible> {
 }
 
 impl Server {
-    pub fn new(rooms: Arc<RoomRegistry>, token: String) -> Self {
-        Self { rooms, token }
+    pub fn new(rooms: Arc<RoomRegistry>, token: String, funasr_url: String) -> Self {
+        Self {
+            rooms,
+            token,
+            funasr_url,
+        }
     }
 
     pub async fn handle(&self, req: Request<Incoming>) -> Resp {
@@ -78,6 +83,7 @@ impl Server {
         let (allowed, handler): (&[Method], Handler) = match path.as_str() {
             "/start" => (&[Method::POST], Handler::Start),
             "/stop" => (&[Method::POST], Handler::Stop),
+            "/readyz" => (&[Method::GET, Method::HEAD], Handler::Ready),
             "/status" => (&[Method::GET, Method::HEAD], Handler::Status),
             "/healthz" => (&[Method::GET, Method::HEAD], Handler::Healthz),
             _ => return text(StatusCode::NOT_FOUND, "404 page not found\n"),
@@ -101,6 +107,18 @@ impl Server {
         }
         match handler {
             Handler::Healthz => Response::new(full(Bytes::new())),
+            Handler::Ready => {
+                let ready = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    crate::funasr::dial(&self.funasr_url),
+                )
+                .await;
+                if matches!(ready, Ok(Ok(_))) {
+                    Response::new(full(Bytes::new()))
+                } else {
+                    text(StatusCode::SERVICE_UNAVAILABLE, "FunASR unavailable\n")
+                }
+            }
             Handler::Status => {
                 let rooms: Vec<String> = self
                     .rooms
@@ -166,6 +184,7 @@ enum Handler {
     Stop,
     Status,
     Healthz,
+    Ready,
 }
 
 fn decode(body: Option<Vec<u8>>, fields: &[&str]) -> Option<Vec<Option<String>>> {
@@ -497,8 +516,7 @@ mod tests {
         assert!(validate_token("x").is_ok());
     }
 
-    #[test]
-    fn authorized_requires_bearer_prefix() {
+    fn test_server(funasr_url: String) -> Server {
         struct NoopRunner;
         #[async_trait::async_trait]
         impl crate::registry::RoomRunner for NoopRunner {
@@ -511,7 +529,45 @@ mod tests {
             }
         }
         let rooms = Arc::new(RoomRegistry::new(1, Arc::new(NoopRunner)));
-        let srv = Server::new(rooms, "secret-tok".into());
+        Server::new(rooms, "secret-tok".into(), funasr_url)
+    }
+
+    #[tokio::test]
+    async fn readiness_checks_the_configured_recognizer_path() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let srv = test_server(format!(
+            "ws://{}/custom/asr?instance=2",
+            listener.local_addr().unwrap()
+        ));
+        let request = |auth| srv.route(&Method::GET, "/readyz", None, auth, async { None });
+        assert_eq!(request(None).await.status(), StatusCode::UNAUTHORIZED);
+        let serve = async {
+            let (stream, _) = listener.accept().await.unwrap();
+            let _socket = tokio_tungstenite::accept_hdr_async(
+                stream,
+                |req: &tokio_tungstenite::tungstenite::handshake::server::Request, res| {
+                    assert_eq!(
+                        req.uri().path_and_query().unwrap().as_str(),
+                        "/custom/asr?instance=2"
+                    );
+                    Ok(res)
+                },
+            )
+            .await
+            .unwrap();
+        };
+        let (response, ()) = tokio::join!(request(Some(b"Bearer secret-tok")), serve);
+        assert_eq!(response.status(), StatusCode::OK);
+        drop(listener);
+        assert_eq!(
+            request(Some(b"Bearer secret-tok")).await.status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
+
+    #[test]
+    fn authorized_requires_bearer_prefix() {
+        let srv = test_server(String::new());
         assert!(srv.authorized(Some(b"Bearer secret-tok")));
         assert!(!srv.authorized(Some(b"secret-tok")));
         assert!(!srv.authorized(Some(b"bearer secret-tok")));

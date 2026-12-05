@@ -342,10 +342,10 @@ describe('Webmail SyncCoordinator integration (#555)', () => {
 			resync: true,
 		}));
 		// Server returns newest-first (DESC): [msg 103 (seq 10), msg 102 (seq 2)]
-		const listMessages = vi.fn(async (): Promise<ChatMessage[]> => [
+		const readSnapshot = vi.fn(async (): Promise<ChatReplay> => ({ cursor: 10, messages: [
 			makeChatMsg(103, 10, 'fresh', { pollId: 900 }),
 			makeChatMsg(102, 2, 'kept'),
-		]);
+		] }));
 
 		const coord = new SyncCoordinator();
 		coord.register(
@@ -353,7 +353,7 @@ describe('Webmail SyncCoordinator integration (#555)', () => {
 				store,
 				channelId: 50,
 				sinceMessages,
-				listMessages,
+				readSnapshot,
 				refreshConversations: false,
 			}),
 		);
@@ -376,6 +376,53 @@ describe('Webmail SyncCoordinator integration (#555)', () => {
 		expect(store.getReplayCursor(50)).toBe(0);
 
 		coord.dispose();
+	});
+
+	it('continues bounded Chat replay in ascending order and holds the cursor at an oversized row', async () => {
+		const store = new ChatStore();
+		const coord = new SyncCoordinator({ budget: { maxRecords: 2, maxBytes: 1024, maxDurationMs: 5_000 } });
+		const pages = [
+			{ messages: [makeChatMsg(1, 1, 'one'), makeChatMsg(2, 2, 'two')], cursor: 2, hasMore: true, bytes: 650 },
+			{ messages: [makeChatMsg(3, 3, 'three')], cursor: 3, hasMore: true, bytes: 400 },
+			{ messages: [], cursor: 3, hasMore: true, bytes: 3 },
+			{ messages: [], cursor: 3, hasMore: true, bytes: 3 },
+		];
+		const since = vi.fn<typeof import('$lib/chat/api').sinceMessages>(async () => pages.shift()!);
+		coord.register(createChatChannelSyncAdapter({ store, channelId: 50, sinceMessages: since, refreshConversations: false }));
+		coord.handleReconnect();
+		await coord.flush();
+		expect(since.mock.calls.map(([, seq,, budget]) => [seq, budget?.maxRecords, budget?.maxBytes])).toEqual([
+			[0, 2, 1024], [2, 2, 1024], [3, 1, 624], [3, 2, 1024],
+		]);
+		expect(store.messagesByChannel[50].map(row => row.seq)).toEqual([1, 2, 3]);
+		expect(store.getReplayCursor(50)).toBe(3);
+		coord.dispose();
+	});
+
+	it('cancels an outstanding Chat page at five seconds and fences its late result', async () => {
+		vi.useFakeTimers();
+		const store = new ChatStore();
+		const coord = new SyncCoordinator();
+		try {
+			let resolve!: (page: ChatReplay) => void;
+			const since = vi.fn<typeof import('$lib/chat/api').sinceMessages>(() =>
+				new Promise<ChatReplay>(r => { resolve = r; }));
+			coord.register(createChatChannelSyncAdapter({ store, channelId: 50, sinceMessages: since, refreshConversations: false }));
+			coord.trigger({ kind: 'channel', id: '50' });
+			await vi.advanceTimersByTimeAsync(0);
+			const signal = since.mock.calls[0][2]!;
+			await vi.advanceTimersByTimeAsync(4_999);
+			expect(signal.aborted).toBe(false);
+			await vi.advanceTimersByTimeAsync(1);
+			expect(signal.aborted).toBe(true);
+			resolve({ messages: [makeChatMsg(9, 9, 'late')], cursor: 9 });
+			await Promise.resolve();
+			expect(store.messagesByChannel[50]).toBeUndefined();
+			expect(store.getReplayCursor(50)).toBe(0);
+		} finally {
+			coord.dispose();
+			vi.useRealTimers();
+		}
 	});
 
 	it('keeps targeted offline wipes independent of critical activity', async () => {
@@ -694,7 +741,10 @@ describe('Webmail SyncCoordinator integration (#555)', () => {
 					messages: [makeChatMsg(2, 11, 'remote-new')],
 					cursor: 11,
 				}),
-				listMessages: async () => [makeChatMsg(2, 11, 'remote-new'), makeChatMsg(1, 10, 'confirmed')],
+				readSnapshot: async () => ({
+					cursor: 11,
+					messages: [makeChatMsg(2, 11, 'remote-new'), makeChatMsg(1, 10, 'confirmed')],
+				}),
 			}),
 		);
 

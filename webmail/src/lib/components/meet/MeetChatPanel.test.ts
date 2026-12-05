@@ -106,10 +106,9 @@ afterEach(() => {
 });
 
 describe('MeetChatPanel', () => {
-	it('uses the guest Chat EventSource rail and reconciles on every open', async () => {
+	it('keeps guest Chat events subscribed separately from coordinator replay', async () => {
 		user.set({ email: 'guest@partner.example', isAdmin: false, hasMailbox: false, accountType: 'guest' });
 		const applyEvent = vi.spyOn(chatStore, 'applyEvent').mockResolvedValue({ refreshFederationRosterChannelId: null });
-		const onSocketOpen = vi.spyOn(chatStore, 'onSocketOpen').mockResolvedValue();
 		render(MeetChatPanel, { channelId: 501 });
 
 		await vi.waitFor(() => expect(guestChatSubscribeCalls).toBe(1));
@@ -117,11 +116,8 @@ describe('MeetChatPanel', () => {
 		const event = { event: 'message_created', channelId: 501, messageId: 9, seq: 3 };
 		capturedGuestChatHandler!(event);
 		await vi.waitFor(() => expect(applyEvent).toHaveBeenCalledWith(event));
-		capturedGuestChatOpen!();
-		capturedGuestChatOpen!();
-		await vi.waitFor(() => expect(onSocketOpen).toHaveBeenCalledTimes(2));
+		expect(capturedGuestChatOpen).toBeTypeOf('function');
 		applyEvent.mockRestore();
-		onSocketOpen.mockRestore();
 	});
 	it('mounts the chat Composer bound to the meeting channel id', async () => {
 		render(MeetChatPanel, { channelId: 501 });

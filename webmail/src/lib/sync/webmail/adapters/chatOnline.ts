@@ -15,8 +15,7 @@ export interface ChatChannelSyncAdapterOptions {
 	consumerId?: string;
 	/** Injectable `sinceMessages` for unit tests. Defaults to `chatApi.sinceMessages`. */
 	sinceMessages?: typeof chatApi.sinceMessages;
-	/** Injectable `listMessages` for unit tests. Defaults to `chatApi.listMessages`. */
-	listMessages?: typeof chatApi.listMessages;
+	readSnapshot?: typeof chatApi.readChatPage;
 	/** Refresh conversations after replay/resync (default true). */
 	refreshConversations?: boolean;
 }
@@ -24,10 +23,15 @@ export interface ChatChannelSyncAdapterOptions {
 export function createChatChannelSyncAdapter(options: ChatChannelSyncAdapterOptions): SyncScopeAdapter {
 	const { store, channelId } = options;
 	const sinceFn = options.sinceMessages ?? chatApi.sinceMessages;
-	const listFn = options.listMessages ?? chatApi.listMessages;
+	const readSnapshot = options.readSnapshot ?? chatApi.readChatPage;
 	const refreshConversations = options.refreshConversations ?? true;
 
+	// Live ChatEvent handlers may confirm newer rows between pages.
+	let continuation: number | null = null;
+	const cursor = () => continuation ?? store.getReplayCursor(channelId);
+
 	return {
+		getCursor: () => String(cursor()),
 		consumerId: options.consumerId ?? `chat:channel:${channelId}`,
 		scope: { kind: 'channel', id: String(channelId) },
 		lane: 'foreground',
@@ -35,10 +39,11 @@ export function createChatChannelSyncAdapter(options: ChatChannelSyncAdapterOpti
 
 		async runDeltaStep(ctx: SyncStepContext): Promise<StepOutcome> {
 			ctx.fence.assertCommitAllowed();
-			const since = store.getReplayCursor(channelId);
+			const since = cursor();
+			if (ctx.budget.maxBytes < 3) return { kind: 'partial', cursor: String(since) };
 			let replay: chatApi.ChatReplay;
 			try {
-				replay = await sinceFn(channelId, since, ctx.signal);
+				replay = await sinceFn(channelId, since, ctx.signal, ctx.budget);
 			} catch (err) {
 				const status = (err as { status?: unknown; code?: unknown } | null)?.status;
 				const code = (err as { code?: unknown } | null)?.code;
@@ -62,12 +67,15 @@ export function createChatChannelSyncAdapter(options: ChatChannelSyncAdapterOpti
 				// #replayCursorByChannel (#555).
 				store.applyIncrementalReplay(channelId, replay);
 			}
-			if (refreshConversations) {
-				await store.loadConversations();
+			continuation = replay.hasMore ? replay.cursor : null;
+			if (refreshConversations && !replay.hasMore) {
+				await store.loadConversations({ signal: ctx.signal });
 				ctx.fence.assertCommitAllowed();
 			}
 			return {
-				kind: 'complete',
+				kind: replay.hasMore ? 'partial' : 'complete',
+				cursor: String(replay.cursor),
+				bytesProcessed: replay.hasMore && replay.messages.length === 0 ? 0 : replay.bytes,
 				recordsProcessed: replay.messages.length,
 				appliedSeq: replay.cursor,
 			};
@@ -79,26 +87,30 @@ export function createChatChannelSyncAdapter(options: ChatChannelSyncAdapterOpti
 
 		async reconcileScopeMembership(ctx: SyncStepContext): Promise<StepOutcome> {
 			ctx.fence.assertCommitAllowed();
-			const page = await listFn(channelId, { limit: ctx.budget.maxRecords, signal: ctx.signal });
+			if (ctx.budget.maxBytes < 3) return { kind: 'partial' };
+			const page = await readSnapshot(channelId, null, ctx.budget, ctx.signal);
 			ctx.fence.assertCommitAllowed();
 			// Non-additive replacement preserving server-authoritative ordering
-			// (listMessages is newest-first DESC → reverse once to ASC, zero TS sort).
-			const asc = page.slice().reverse();
+			// (the snapshot is newest-first DESC → reverse once to ASC, zero TS sort).
+			if (page.hasMore && page.messages.length === 0) return { kind: 'partial' };
+			const asc = page.messages.slice().reverse();
 			store.replaceChannelSnapshot(channelId, asc);
+			continuation = null;
 			if (refreshConversations) {
-				await store.loadConversations();
+				await store.loadConversations({ signal: ctx.signal });
 				ctx.fence.assertCommitAllowed();
 			}
-			const maxSeq = asc.reduce((m, row) => (row.seq > m ? row.seq : m), 0);
 			return {
 				kind: 'complete',
 				recordsProcessed: asc.length,
-				appliedSeq: maxSeq,
+				bytesProcessed: page.bytes,
+				appliedSeq: page.cursor,
 			};
 		},
 
 		purgeScopeCache(event: ScopeRevokedEvent): void {
 			if (event.scopeKind !== 'channel' || event.scopeId !== String(channelId)) return;
+			continuation = null;
 			store.revokeChannelScope(channelId);
 		},
 	};

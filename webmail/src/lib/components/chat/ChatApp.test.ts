@@ -73,7 +73,12 @@ vi.mock('$lib/jmap/websocket', () => ({
 let capturedGuestHandler: ((event: Record<string, unknown>) => void) | null = null;
 let capturedGuestOpen: (() => void) | null = null;
 let guestEventSourceSubscribeCalls = 0;
+let capturedSyncOpen: (() => void) | null = null;
 vi.mock('$lib/chat/guestEventSource', () => ({
+	subscribeGuestSyncWakeup: (_handler: unknown, onOpen: () => void) => {
+		capturedSyncOpen = onOpen;
+		return () => { capturedSyncOpen = null; };
+	},
 	subscribeGuestChatEvents: (handler: (event: Record<string, unknown>) => void, onOpen?: () => void) => {
 		guestEventSourceSubscribeCalls += 1;
 		capturedGuestHandler = handler;
@@ -208,14 +213,18 @@ describe('ChatApp', () => {
 			mentionsMe: false, replyCount: 0, lastReplyAt: null, attachments: [], status: 'sent',
 		}];
 		listConversations.mockClear();
-
+		await waitFor(() => expect(capturedSyncOpen).not.toBeNull());
+		capturedSyncOpen!();
 		capturedGuestOpen!();
 		await waitFor(() => expect(chatStore.messagesByChannel[7]?.map((row) => row.messageId)).toEqual([1, 2]));
+		capturedSyncOpen!();
 		capturedGuestOpen!();
 		await waitFor(() => expect(listConversations).toHaveBeenCalledTimes(2));
 
-		expect(sinceMessages).toHaveBeenNthCalledWith(1, 7, 1);
-		expect(sinceMessages).toHaveBeenNthCalledWith(2, 7, 2);
+		expect(sinceMessages).toHaveBeenCalledTimes(2);
+		const budget = expect.objectContaining({ maxRecords: 64, maxBytes: 2 * 1024 * 1024 });
+		expect(sinceMessages).toHaveBeenNthCalledWith(1, 7, 1, expect.any(AbortSignal), budget);
+		expect(sinceMessages).toHaveBeenNthCalledWith(2, 7, 2, expect.any(AbortSignal), budget);
 	});
 
 	it('keeps member Chat push on the existing WebSocket subscribeEvent hub', async () => {

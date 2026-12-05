@@ -1,7 +1,7 @@
 -- guest_chat_policy.pg -- Guest G2 Task 5 posting, DM, immutable history,
 -- preview projection, and External/Removed wire contracts.
 BEGIN;
-SELECT plan(63);
+SELECT plan(65);
 SELECT set_config('app.capture_notify', 'on', true);
 
 UPDATE feature_toggles SET enabled = TRUE
@@ -394,6 +394,14 @@ SELECT is(chat_messages_since(
   '[]'::jsonb, 'messages_since leaks no row for a post-join mutation of pre-floor content');
 SELECT is((SELECT change_seq FROM chat_channels WHERE id=:history_ch), :hidden_mutation_seq::bigint,
   'hidden pre-floor mutation still advances the channel replay high-water mark');
+
+SELECT ok((SELECT messages = '[]'::jsonb AND NOT has_more AND replay_cursor = :hidden_mutation_seq
+  FROM chat_messages_page((SELECT id FROM users WHERE email='g2chat-history@external.example'),
+      :history_ch, :detached_seq, 64, 2097152)), 'complete empty guest page advances past hidden edits');
+SELECT ok((SELECT messages->0->>'parentMessageId' IS NULL AND (messages->0->>'parentUnavailable')::boolean
+    AND (messages->0->>'seq')::bigint = :detached_seq
+  FROM chat_messages_page((SELECT id FROM users WHERE email='g2chat-history@external.example'),
+      :history_ch, :detached_seq - 1, 1, 2097152)), 'bounded guest page detaches a visible reply to a hidden parent');
 
 -- Server-derived External/Removed message-author and roster contracts.
 SELECT chat_member_add((SELECT id FROM users WHERE email='g2chat-admin@g2chat-host.example'), :history_ch,

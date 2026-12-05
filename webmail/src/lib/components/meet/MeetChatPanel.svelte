@@ -98,8 +98,12 @@
 				consumerId: `meet-chat:channel:${cid}`,
 			}),
 		);
+		let initial = true;
 		const offStream = guestSession
-			? subscribeGuestChatEvents(handler, () => void chatStore.onSocketOpen())
+			? subscribeGuestChatEvents(handler, () => {
+				if (initial) coord.trigger({ kind: 'channel', id: String(cid) }, { consumerId: `meet-chat:channel:${cid}` });
+				initial = false;
+			})
 			: subscribeEvent<ChatWireEvent>('ChatEvent', handler);
 		return () => {
 			offSync();
