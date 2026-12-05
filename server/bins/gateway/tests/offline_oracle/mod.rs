@@ -123,7 +123,7 @@ async fn rows(c: &tokio_postgres::Client, sql: &str) -> Result<Vec<Value>, BoxEr
 async fn snapshot(c: &tokio_postgres::Client, fx: &Fx, _since: &str) -> Result<Value, BoxError> {
     Ok(json!({
         "policies": rows(c,"SELECT to_jsonb(p)::text FROM offline_policies p ORDER BY id").await?,
-        "toggle": rows(c,"SELECT to_jsonb(t)::text FROM feature_toggles t WHERE key='feature.offline_mail'").await?,
+        "toggle": [],
         "devices": rows(c,&format!("SELECT to_jsonb(d)::text FROM user_devices d WHERE user_id IN ({},{}) ORDER BY id",fx.a.user,fx.b.user)).await?
     }))
 }
@@ -131,19 +131,15 @@ async fn snapshot(c: &tokio_postgres::Client, fx: &Fx, _since: &str) -> Result<V
 async fn prepare_read_fault(
     c: &tokio_postgres::Client,
     schema: &str,
-    action: &str,
+    _action: &str,
 ) -> Result<(), BoxError> {
     c.batch_execute(&format!(
         "CREATE SCHEMA {schema}; GRANT USAGE ON SCHEMA {schema} TO PUBLIC;"
     ))
     .await?;
-    if action == "enabled" {
-        c.batch_execute(&format!("CREATE FUNCTION {schema}.fail_bool(v boolean) RETURNS boolean LANGUAGE plpgsql AS $$BEGIN RETURN v; END$$; CREATE VIEW {schema}.feature_toggles AS SELECT key,CASE WHEN key='feature.offline_mail' THEN {schema}.fail_bool(enabled) ELSE enabled END AS enabled FROM public.feature_toggles; GRANT SELECT ON {schema}.feature_toggles TO PUBLIC")).await?;
-    } else {
-        c.batch_execute(&format!("CREATE FUNCTION {schema}.fail_text(v text) RETURNS text LANGUAGE plpgsql AS $$BEGIN RETURN v; END$$")).await?;
-        let columns=c.query("SELECT attname FROM pg_attribute WHERE attrelid='public.messages'::regclass AND attnum>0 AND NOT attisdropped ORDER BY attnum",&[]).await?.iter().map(|r|r.get::<_,String>(0)).map(|n|if n=="body_text"{format!("{schema}.fail_text(m.body_text) AS body_text")}else{format!("m.\"{}\"",n.replace('"',"\"\""))}).collect::<Vec<_>>().join(",");
-        c.batch_execute(&format!("CREATE VIEW {schema}.messages AS SELECT {columns} FROM public.messages m; GRANT SELECT ON {schema}.messages TO PUBLIC")).await?;
-    }
+    c.batch_execute(&format!("CREATE FUNCTION {schema}.fail_text(v text) RETURNS text LANGUAGE plpgsql AS $$BEGIN RETURN v; END$$")).await?;
+    let columns=c.query("SELECT attname FROM pg_attribute WHERE attrelid='public.messages'::regclass AND attnum>0 AND NOT attisdropped ORDER BY attnum",&[]).await?.iter().map(|r|r.get::<_,String>(0)).map(|n|if n=="body_text"{format!("{schema}.fail_text(m.body_text) AS body_text")}else{format!("m.\"{}\"",n.replace('"',"\"\""))}).collect::<Vec<_>>().join(",");
+    c.batch_execute(&format!("CREATE VIEW {schema}.messages AS SELECT {columns} FROM public.messages m; GRANT SELECT ON {schema}.messages TO PUBLIC")).await?;
     Ok(())
 }
 

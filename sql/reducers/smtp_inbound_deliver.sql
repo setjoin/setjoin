@@ -2,7 +2,7 @@
 -- enrolls the direct mailbox fact in the same transaction and returns the exact
 -- OFF compatibility subject to the Go gateway.  A distribution-group delivery
 -- returns NULL and therefore preserves the historical zero-event contract.
--- audit: EXEMPT
+-- audit: EXEMPT inbound SMTP delivery fact enrollment inside mail delivery transaction
 CREATE OR REPLACE FUNCTION smtp_inbound_deliver(
   p_params jsonb,
   p_envelope_from text,

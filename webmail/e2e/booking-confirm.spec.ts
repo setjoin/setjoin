@@ -17,7 +17,7 @@ test.describe('Booking confirmation and cancellation @user', () => {
     }
     createdIds.clear();
     if (adminToken) {
-      await setBookingFeature(request, false, adminToken, ownerToken).catch(() => undefined);
+      await setBookingFeature(request, true, adminToken, ownerToken).catch(() => undefined);
     }
     adminToken = '';
     ownerToken = '';

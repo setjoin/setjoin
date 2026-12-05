@@ -102,19 +102,23 @@ struct StaticKeys {
 impl StaticKeys {
     fn new() -> Self {
         use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_FIXED_SIGNING};
-        static KEYPAIR: std::sync::OnceLock<(Arc<EcdsaKeyPair>, setjoin_authz::es256::VerifyingKey)> =
-            std::sync::OnceLock::new();
+        static KEYPAIR: std::sync::OnceLock<(
+            Arc<EcdsaKeyPair>,
+            setjoin_authz::es256::VerifyingKey,
+        )> = std::sync::OnceLock::new();
         let (es256_kp, es256_vk) = KEYPAIR
             .get_or_init(|| {
                 let rng = ring::rand::SystemRandom::new();
                 let pkcs8 =
                     EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
-                let kp =
-                    EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref(), &rng)
-                        .unwrap();
-                let vk =
-                    setjoin_authz::es256::VerifyingKey::from_sec1(kp.public_key().as_ref())
-                        .unwrap();
+                let kp = EcdsaKeyPair::from_pkcs8(
+                    &ECDSA_P256_SHA256_FIXED_SIGNING,
+                    pkcs8.as_ref(),
+                    &rng,
+                )
+                .unwrap();
+                let vk = setjoin_authz::es256::VerifyingKey::from_sec1(kp.public_key().as_ref())
+                    .unwrap();
                 (Arc::new(kp), vk)
             })
             .clone();
@@ -751,8 +755,8 @@ async fn principals_mailbox_lattice_revocation_and_admin_narrowest_scope_jit_sod
         revoked_user: 0,
     });
     let static_keys = Arc::new(StaticKeys::new());
-    let gate = PolicyGate::new(app_exec.clone(), static_keys.clone(), ISSUER)
-        .with_denylist(warm_denylist);
+    let gate =
+        PolicyGate::new(app_exec.clone(), static_keys.clone(), ISSUER).with_denylist(warm_denylist);
 
     let alice = fixture::account(&owner, "pr542-alice").await.unwrap();
     let bob = fixture::account(&owner, "pr542-bob").await.unwrap();
@@ -1847,6 +1851,77 @@ async fn surface_matrix_enforces_revocation_lockdown_guest_entitlement_and_lifec
     );
     set_toggle("feature.carddav", true).await;
 
+    set_toggle("feature.smtp_submission", false).await;
+    assert_eq!(
+        cae_gate
+            .admit(&base_req(
+                ProtocolSurface::SmtpSubmission,
+                GateCredential::Password {
+                    email: &member_email,
+                    secret: pw,
+                    run_dummy_hash: true,
+                },
+                None,
+            ))
+            .await
+            .unwrap_err(),
+        GateDenial::ProtocolDisabled("feature.smtp_submission"),
+        "feature.smtp_submission=false must fail closed in PolicyGate::admit"
+    );
+    assert_eq!(
+        setjoin_authz::policy_gate::check_protocol_post_auth(
+            &app_exec,
+            ProtocolSurface::SmtpSubmission,
+            member.user,
+        )
+        .await
+        .unwrap_err(),
+        GateDenial::ProtocolDisabled("feature.smtp_submission"),
+        "feature.smtp_submission=false must fail closed in check_protocol_post_auth"
+    );
+    set_toggle("feature.smtp_submission", true).await;
+
+    set_toggle("feature.ldap_gal", false).await;
+    assert_eq!(
+        cae_gate
+            .admit(&base_req(
+                ProtocolSurface::Ldap,
+                GateCredential::Password {
+                    email: &member_email,
+                    secret: pw,
+                    run_dummy_hash: true,
+                },
+                None,
+            ))
+            .await
+            .unwrap_err(),
+        GateDenial::ProtocolDisabled("feature.ldap_gal"),
+        "feature.ldap_gal=false must fail closed in PolicyGate::admit"
+    );
+    assert_eq!(
+        setjoin_authz::policy_gate::check_protocol_post_auth(
+            &app_exec,
+            ProtocolSurface::Ldap,
+            member.user,
+        )
+        .await
+        .unwrap_err(),
+        GateDenial::ProtocolDisabled("feature.ldap_gal"),
+        "feature.ldap_gal=false must fail closed in check_protocol_post_auth"
+    );
+    set_toggle("feature.ldap_gal", true).await;
+
+    assert!(
+        setjoin_authz::policy_gate::check_protocol_post_auth(
+            &app_exec,
+            ProtocolSurface::Http,
+            member.user,
+        )
+        .await
+        .is_ok(),
+        "non-protocol Http surface has no org protocol switch"
+    );
+
     // Durable session_revocations revokes BOTH HTTP and IMAP/SMTP/LDAP!
     owner
         .execute(
@@ -2641,6 +2716,14 @@ async fn agent_access_policy_gate_surface_matrix() {
     };
 
     // 1. Dark-by-default: feature.agent_access OFF fails closed even with valid AgentGrant.
+    let prev_agent_access: bool = owner
+        .query_one(
+            "SELECT enabled FROM feature_toggles WHERE key = 'feature.agent_access'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
     owner
         .execute(
             "UPDATE feature_toggles SET enabled = FALSE WHERE key = 'feature.agent_access'",
@@ -2772,8 +2855,8 @@ async fn agent_access_policy_gate_surface_matrix() {
     // Cleanup
     owner
         .execute(
-            "UPDATE feature_toggles SET enabled = FALSE WHERE key = 'feature.agent_access'",
-            &[],
+            "UPDATE feature_toggles SET enabled = $1 WHERE key = 'feature.agent_access'",
+            &[&prev_agent_access],
         )
         .await
         .unwrap();
@@ -2900,6 +2983,14 @@ async fn agent_oauth_jwt_policy_gate_isolation() {
     }
 
     // 1. Feature OFF fails closed.
+    let prev_agent_access: bool = owner
+        .query_one(
+            "SELECT enabled FROM feature_toggles WHERE key = 'feature.agent_access'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
     owner
         .execute(
             "UPDATE feature_toggles SET enabled = FALSE WHERE key = 'feature.agent_access'",
@@ -3059,8 +3150,8 @@ async fn agent_oauth_jwt_policy_gate_isolation() {
 
     owner
         .execute(
-            "UPDATE feature_toggles SET enabled = FALSE WHERE key = 'feature.agent_access'",
-            &[],
+            "UPDATE feature_toggles SET enabled = $1 WHERE key = 'feature.agent_access'",
+            &[&prev_agent_access],
         )
         .await
         .unwrap();

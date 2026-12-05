@@ -1,7 +1,7 @@
 -- Enroll one migration terminal fact in the same transaction as its status
 -- transition. The target mailbox is accepted only when database ownership binds
 -- it to the job user; otherwise the fact deliberately falls back to user audience.
--- audit: EXEMPT
+-- audit: EXEMPT internal webhook outbox publication helper invoked inside owning audited mutation
 CREATE OR REPLACE FUNCTION webhook_migration_terminal_publish(
   p_job_id bigint,
   p_event_type text

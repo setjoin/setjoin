@@ -219,3 +219,88 @@ case!(q_policies_large_head, "policies", "large-head");
 
 // fault_enabled_read_error & q_toggle_unbounded removed (#762): feature.offline_mail retired.
 case!(fault_size_read_error, "size", "read-error");
+
+#[tokio::test]
+async fn put_admin_offline_enabled_returns_410_retired() -> Result<(), common::BoxError> {
+    let Some(db) = setjoin_conformance::harness::Db::for_case("offline-toggle-retired-762") else {
+        return Ok(());
+    };
+    let owner = db.connect().await?;
+    let a = setjoin_conformance::fixture::account(&owner, "off410-admin").await?;
+    let rg_id: i64 = owner
+        .query_one(
+            "INSERT INTO admin_role_groups(name, permissions, domain_scope) \
+             VALUES($1, ARRAY['mail.offline_policy'], NULL) RETURNING id",
+            &[&format!("off410-rg-{}", a.user)],
+        )
+        .await?
+        .get(0);
+    owner
+        .execute(
+            "INSERT INTO admin_role_assignments(user_id, role_group_id, granted_by) VALUES($1, $2, $1)",
+            &[&a.user, &rg_id],
+        )
+        .await?;
+
+    let app_dsn = db.app.as_deref().unwrap_or(&db.dsn);
+    let route = setjoin_gateway::offline::OfflineRoute {
+        worker: setjoin_pg::ScopedExecutor::from_dsn(&db.dsn, 2).map_err(|e| e.0)?,
+        exec: setjoin_pg::ScopedExecutor::from_dsn(app_dsn, 2).map_err(|e| e.0)?,
+        keys: std::sync::Arc::new(common::recovery_keys()),
+        issuer: "mailserver".into(),
+    };
+    let mut inv: serde_json::Value = serde_json::from_str(include_str!("../route-inventory.json"))?;
+    for r in inv["routes"].as_array_mut().unwrap() {
+        if r["method"] == "PUT" && r["path"] == "/admin/offline/enabled" {
+            r["state"] = serde_json::json!("ON");
+            r["upstream"] = serde_json::json!("local-rust");
+        }
+    }
+    let gateway = setjoin_gateway::Gateway::new(
+        setjoin_gateway::Config {
+            upstream: None,
+            trusted_proxies: setjoin_gateway::TrustedProxies::parse("")?,
+            upstream_header_timeout: setjoin_gateway::proxy::DEFAULT_HEADER_TIMEOUT,
+            edge_limit: None,
+        },
+        setjoin_gateway::RouteTable::proxy_all().with(route),
+    )?
+    .with_inventory(&inv.to_string())?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let server = tokio::spawn(gateway.serve(listener));
+    let response = common::send(
+        address,
+        hyper::Request::put("/api/admin/offline/enabled")
+            .header("host", "mail.test")
+            .header("origin", "http://mail.test")
+            .header("content-type", "application/json")
+            .header(
+                "authorization",
+                format!("Bearer {}", offline_oracle::admin_token(a.user)),
+            )
+            .body(common::full(r#"{"enabled":true}"#))?,
+    )
+    .await;
+    server.abort();
+    let status = response.status().as_u16();
+    let body = String::from_utf8(common::body_bytes(response).await.to_vec())?;
+
+    owner
+        .execute(
+            "DELETE FROM admin_role_assignments WHERE user_id = $1",
+            &[&a.user],
+        )
+        .await?;
+    owner
+        .execute("DELETE FROM admin_role_groups WHERE id = $1", &[&rg_id])
+        .await?;
+    setjoin_conformance::fixture::remove(&owner, &a).await?;
+
+    assert_eq!(
+        status, 410,
+        "retired offline toggle must return 410: {body}"
+    );
+    assert!(body.contains("offline master switch retired"), "{body}");
+    Ok(())
+}

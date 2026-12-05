@@ -49,6 +49,7 @@ pub enum Provider {
 
 #[derive(Clone)]
 pub struct World {
+    #[allow(dead_code)]
     pub assist: Option<bool>,
     pub provider: Provider,
     pub compliance: bool,
@@ -421,9 +422,6 @@ async fn run_case(
 ) -> Result<(), BoxError> {
     let world = &case.world;
     let mut toggles: Vec<(&str, bool)> = world.toggles.clone();
-    if let Some(on) = world.assist {
-        toggles.push(("feature.assist", on));
-    }
     if world.chat || case.name == "translate_chat_off" {
         toggles.push(("feature.chat", world.chat));
     }
@@ -1024,8 +1022,14 @@ async fn observe_and_compare(
         assert_eq!(observation["response"]["status"], 401);
         assert_eq!(observation["effects"]["credential"]["plaintext"], true);
         assert_eq!(observation["effects"]["credential"]["sealed"], false);
-        assert!(observation["effects"]["reports"].as_array().unwrap().is_empty());
-        assert!(observation["effects"]["nonces"].as_array().unwrap().is_empty());
+        assert!(observation["effects"]["reports"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+        assert!(observation["effects"]["nonces"]
+            .as_array()
+            .unwrap()
+            .is_empty());
         if !forwarded.is_empty() {
             return Err(format!("served natively but forwarded: {forwarded:?}").into());
         }

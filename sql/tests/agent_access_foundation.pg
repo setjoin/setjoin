@@ -100,10 +100,6 @@ END $$;
 
 -- 6. Check BZ330 when feature.agent_access is OFF
 UPDATE feature_toggles SET enabled = FALSE WHERE key = 'feature.agent_access';
-UPDATE feature_toggles SET enabled = FALSE WHERE key = 'feature.agent_access';
-UPDATE feature_toggles SET enabled = FALSE WHERE key = 'feature.agent_access';
-UPDATE feature_toggles SET enabled = FALSE WHERE key = 'feature.agent_access';
-UPDATE feature_toggles SET enabled = FALSE WHERE key = 'feature.agent_access';
 SELECT throws_ok(
   format($$SELECT agent_grant_create(%s, '{"jti":"j1"}'::jsonb, 'h1', 'My Agent', NULL, FALSE, NULL, repeat('c', 64), 'sja_cccc', '127.0.0.1'::inet)$$,
     (SELECT uid_a FROM _ag_fx)),

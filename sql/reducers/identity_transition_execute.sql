@@ -1,4 +1,4 @@
--- audit: EXEMPT
+-- audit: EXEMPT identity transition execution audited by transition protocol journal
 CREATE OR REPLACE FUNCTION identity_transition_execute(
     p_actor BIGINT,
     p_transition_id UUID,

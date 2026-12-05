@@ -12,7 +12,7 @@
 -- domain-scoped admin cannot wipe, approve or deny another domain's devices and cannot
 -- tell whether they exist. Other actions ignore p_reach.
 DROP FUNCTION IF EXISTS rust_offline_command(bigint, bigint, text, jsonb);
--- audit: EXEMPT
+-- audit: EXEMPT device offline command reducer audited by caller/offline helper
 CREATE OR REPLACE FUNCTION rust_offline_command(
     p_actor_user_id bigint, p_mailbox_id bigint, p_action text, p_payload jsonb,
     p_reach boolean
@@ -65,7 +65,7 @@ $$;
 
 -- Admin-write wrapper (#222 / #440): computes permission-aware reach inside the
 -- reducer so the Rust AdminWrite SqlContract stays a single top-level SELECT call.
--- audit: EXEMPT
+-- audit: EXEMPT device offline command reducer audited by caller/offline helper
 CREATE OR REPLACE FUNCTION rust_offline_command_admin(
     p_actor_user_id bigint,
     p_mailbox_id bigint,

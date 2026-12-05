@@ -1,7 +1,7 @@
 -- Enroll the approved user.created/user.updated publication inside the owning
 -- admin mutation transaction. Payload intentionally excludes email and actor
 -- identity; those remain legacy-OFF compatibility fields only.
--- audit: EXEMPT
+-- audit: EXEMPT internal webhook outbox publication helper invoked inside owning audited mutation
 CREATE OR REPLACE FUNCTION webhook_user_changed_publish(
   p_actor_user_id bigint,
   p_subject_user_id bigint,

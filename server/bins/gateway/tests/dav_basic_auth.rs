@@ -197,7 +197,7 @@ async fn spawn_gateway_with_runtime(
         password_cache: Arc::new(setjoin_authz::basic::PasswordCache::new()),
         threat: Some(threat),
         runtime: Some(runtime.clone()),
-                kerberos: None,
+        kerberos: None,
     };
     let caldav = CalDavRoute::new(exec.clone(), keys.clone(), "mailserver".into())
         .await
@@ -291,6 +291,8 @@ async fn dav_and_drive_native_basic_auth_runtime_gates() -> Result<(), BoxError>
     let toggle_keys: Vec<String> = [
         "feature.disable_basic_auth",
         "feature.drive",
+        "feature.caldav",
+        "feature.carddav",
         "feature.conditional_access",
         "feature.device_trust_enforcement",
         "feature.device_lockdown",
@@ -338,7 +340,7 @@ async fn dav_and_drive_native_basic_auth_runtime_gates() -> Result<(), BoxError>
     let res = std::panic::AssertUnwindSafe(async {
         owner
             .execute(
-                "INSERT INTO feature_toggles(key,enabled) VALUES('feature.disable_basic_auth',false),('feature.drive',true) ON CONFLICT(key) DO UPDATE SET enabled=EXCLUDED.enabled",
+                "INSERT INTO feature_toggles(key,enabled) VALUES('feature.disable_basic_auth',false),('feature.drive',true),('feature.caldav',true),('feature.carddav',true) ON CONFLICT(key) DO UPDATE SET enabled=EXCLUDED.enabled",
                 &[],
             )
             .await?;
@@ -548,8 +550,8 @@ async fn dav_and_drive_native_basic_auth_runtime_gates() -> Result<(), BoxError>
         let srv = spawn_gateway_with_runtime(
             &db,
             &exec,
-            keys,
-            chain,
+            keys.clone(),
+            chain.clone(),
             Arc::new(AllowThreat::new()),
             drive_secret,
             None,
@@ -606,6 +608,63 @@ async fn dav_and_drive_native_basic_auth_runtime_gates() -> Result<(), BoxError>
         assert_eq!(go_hits.load(Ordering::SeqCst), 0);
 
         srv.close().await;
+
+        // 8. Org-level DAV switches (`feature.caldav` / `feature.carddav` = false) return 404.
+        owner
+            .batch_execute(
+                "UPDATE feature_toggles SET enabled=false WHERE key IN ('feature.caldav','feature.carddav')",
+            )
+            .await?;
+        let srv_off = spawn_gateway_with_runtime(
+            &db,
+            &exec,
+            keys,
+            chain,
+            Arc::new(AllowThreat::new()),
+            drive_secret,
+            None,
+            None,
+            Arc::new(AtomicUsize::new(0)),
+        )
+        .await?;
+        for uri in ["/caldav/", "/carddav/"] {
+            let (status, _, bytes) =
+                send_request(srv_off.addr, "OPTIONS", uri, &auth_ok, b"", None).await?;
+            assert_eq!(status, 404, "disabled DAV switch on {uri}");
+            let v: Value = serde_json::from_slice(&bytes)?;
+            assert_eq!(v["detail"], "protocol disabled by administrator");
+        }
+        srv_off.close().await;
+
+        let caldav_route = CalDavRoute::new(
+            exec.clone(),
+            Arc::new(common::recovery_keys()),
+            "mailserver".into(),
+        )
+        .await;
+        let caldav_gw = Gateway::new(
+            Config {
+                upstream: None,
+                trusted_proxies: TrustedProxies::parse("")?,
+                upstream_header_timeout: std::time::Duration::from_secs(30),
+                edge_limit: None,
+            },
+            RouteTable::proxy_all().with(caldav_route),
+        )?
+        .with_inventory(setjoin_gateway::inventory::BUNDLED)?;
+        let caldav_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let caldav_addr = caldav_listener.local_addr()?;
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+        let caldav_task = tokio::spawn(caldav_gw.serve_until(caldav_listener, async {
+            let _ = stop_rx.await;
+        }));
+        let bearer = format!("Bearer {}", common::recovery_token(account.user));
+        let (status, _, bytes) =
+            send_request(caldav_addr, "OPTIONS", "/caldav/", &bearer, b"", None).await?;
+        assert_eq!(status, 404, "CalDavRoute Bearer with feature.caldav=false");
+        assert_eq!(String::from_utf8_lossy(&bytes), "404 page not found\n");
+        let _ = stop_tx.send(());
+        let _ = caldav_task.await;
         Ok::<_, BoxError>(())
     })
     .catch_unwind()

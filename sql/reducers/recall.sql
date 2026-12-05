@@ -17,7 +17,7 @@
 -- copyCount / cannotCount / per-recipient breakdown: under Message-ID forgery that
 -- is a cross-mailbox recipient-state enumeration ORACLE. Caller sees only a
 -- self-scoped verdict (type + recalled); the true counts live in the audit row.
--- audit: EXEMPT
+-- audit: EXEMPT user-initiated message recall; records mailbox recall audit entry directly
 CREATE OR REPLACE FUNCTION recall_message(
     p_message_id          TEXT,
     p_recaller_user_id    BIGINT,

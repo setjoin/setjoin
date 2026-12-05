@@ -1,5 +1,5 @@
 -- Bounded server-time SLA scanner. Work rows are authoritative; Go only ticks.
--- audit: EXEMPT
+-- audit: EXEMPT mailbox work-queue/SLA workflow reducer outside WP3 MUST classes
 CREATE OR REPLACE FUNCTION mail_work_sla_scan(p_limit integer DEFAULT 100)
 RETURNS jsonb LANGUAGE plpgsql VOLATILE SECURITY DEFINER
 SET search_path=pg_catalog,public AS $$

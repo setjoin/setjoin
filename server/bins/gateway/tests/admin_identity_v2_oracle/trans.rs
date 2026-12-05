@@ -318,13 +318,7 @@ struct Saved {
 /// next one, and the other identity oracles rely on them.
 async fn save(_c: &tokio_postgres::Client) -> Result<Saved, BoxError> {
     Ok(Saved {
-        toggles: [
-            "feature.identity_model_v2",
-            "feature.identity_transitions",
-        ]
-        .iter()
-        .map(|k| ((*k).to_owned(), false))
-        .collect(),
+        toggles: Vec::new(),
         break_glass: "[]".to_owned(),
         policy: (
             false,
@@ -1057,9 +1051,6 @@ async fn case_inner(c: &Ctx<'_>, domain: &str, users: &mut Vec<i64>) -> Result<(
     let a = c.admin;
     let b = c.users[1].0;
     let owner = c.owner;
-    owner
-        .batch_execute("UPDATE feature_toggles SET enabled=true WHERE key IN ('feature.identity_model_v2','feature.identity_transitions')")
-        .await?;
     // The gateway now enforces the real CAE runtime chain before these commands (#405).
     owner
         .batch_execute(&format!(

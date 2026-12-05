@@ -29,28 +29,12 @@ export const APP_IDS = [
   "meet",
 ] as const;
 
-/**
- * Fail-closed derivation of the enabled-app set from the server payload: an
- * app is enabled ONLY when the server explicitly asserts `true` for it.
- *
- * The wire payload keeps `Partial<Record<AppId, boolean>>` for the B8
- * compatibility window (see EffectiveCapabilitiesPayload), and the session
- * store still consumes that default-allow shape until B8 lands; this helper
- * is the strict counterpart deployers can adopt the moment the window
- * closes. kept next to the payload type so the two postures cannot drift
- * apart unnoticed.
- */
+/** Only apps explicitly enabled by the session are visible. */
 export function explicitlyEnabledApps(payload: EffectiveCapabilitiesPayload): AppId[] {
   return APP_IDS.filter((app) => payload.apps[app] === true);
 }
 
-// Server payload shape (backend-wave2 B8.3 — object-of-booleans). Partial
-// (not Record<AppId, boolean>): effectiveCaps' own filter already treats an
-// absent key as enabled (default-allow — the documented B8 compatibility
-// window), and a new AppId (meet, Task 15) would otherwise force every
-// existing apps-literal call site to grow a key it doesn't need to assert.
-// The strict, fail-closed derivation over this shape is `explicitlyEnabledApps`
-// above; adopt it at the same time the window closes.
+// A missing app entry grants no entitlement.
 export interface EffectiveCapabilitiesPayload {
   apps: Partial<Record<AppId, boolean>>;
   features: {

@@ -1,7 +1,7 @@
 -- deliver_group_vacation.sql: Phase 6 patches for deliver().
 -- Adds distribution group expansion and vacation auto-reply.
 
--- audit: EXEMPT
+-- audit: EXEMPT inbound mail delivery transport reducer; not an admin/governance control mutation
 CREATE OR REPLACE FUNCTION deliver(
   p_raw_ref         TEXT,
   p_message_id      TEXT,

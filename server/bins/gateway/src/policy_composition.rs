@@ -16,7 +16,7 @@ use setjoin_authz::{
     principals::TxFactory,
     token::KeySource,
 };
-use setjoin_pg::{workers::WorkerDatabase, AppPool, ListenHub, ScopedExecutor, WorkerPool};
+use setjoin_pg::{AppPool, ListenHub, ScopedExecutor, WorkerPool};
 use setjoin_threat::AuthDenylist;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -170,7 +170,8 @@ impl<K: KeySource + 'static> PolicyRuntime<K> {
             None
         };
 
-        let denylist_db = WorkerDatabase::from_dsns(&config.app_dsn, Some(&config.worker_dsn))
+        let denylist_db = worker_pool
+            .worker_database()
             .map_err(|e| format!("open gateway SessionDenylist db: {e}"))?;
         let denylist_rows = Arc::new(AuthDenylist::default());
         let denylist_loaded = Arc::new(AtomicBool::new(
@@ -185,10 +186,10 @@ impl<K: KeySource + 'static> PolicyRuntime<K> {
             let period = std::time::Duration::from_secs(30);
             let mut ticks = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
             ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            loop {
+            while !*denylist_stop.borrow() {
                 tokio::select! {
-                    _ = denylist_stop.changed() => {
-                        if *denylist_stop.borrow() {
+                    change = denylist_stop.changed() => {
+                        if change.is_err() {
                             break;
                         }
                     }

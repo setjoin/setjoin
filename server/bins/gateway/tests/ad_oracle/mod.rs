@@ -370,12 +370,6 @@ async fn run_inner(
                 &[],
             )
             .await?;
-        owner
-            .execute(
-                "UPDATE feature_toggles SET enabled=TRUE WHERE key='feature.identity_model_v2'",
-                &[],
-            )
-            .await?;
     }
     if let Some(cursor) = s.cursor {
         owner
@@ -747,6 +741,6 @@ fn record(path: &std::path::Path, value: &Value) -> Result<(), BoxError> {
 }
 
 async fn reset_source(owner: &tokio_postgres::Client) -> Result<(), BoxError> {
-    owner.batch_execute("UPDATE identity_sources SET state='paused', committed_cursor=NULL, committed_cursor_digest=NULL, pending_cursor=NULL, pending_cursor_digest=NULL, last_success_at=NULL, last_failure_at=NULL, last_error_code=NULL WHERE source_key='legacy:ad'; UPDATE feature_toggles SET enabled=FALSE WHERE key='feature.identity_model_v2';").await?;
+    owner.batch_execute("UPDATE identity_sources SET state='paused', committed_cursor=NULL, committed_cursor_digest=NULL, pending_cursor=NULL, pending_cursor_digest=NULL, last_success_at=NULL, last_failure_at=NULL, last_error_code=NULL WHERE source_key='legacy:ad';").await?;
     Ok(())
 }

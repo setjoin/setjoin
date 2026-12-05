@@ -1,8 +1,8 @@
 //! #408: the executable takes `notify-intent-drain` only once Go's copy is
 //! switched off, and with `feature.notify_decouple` ON the events a LISTEN
 //! client (the transport under Go's WebSocket/SSE hub) sees come from Rust.
-use crate::common::boot::CommandBootExt;
 use crate::common;
+use crate::common::boot::CommandBootExt;
 use common::BoxError;
 use setjoin_conformance::harness::Db;
 use std::process::{Command, Stdio};
@@ -61,9 +61,7 @@ async fn decoupled_event_reaches_listeners_through_rust() -> Result<(), BoxError
     };
     let owner = db.connect().await?;
     let channel = "gofree-drain-startup";
-    owner
-        .batch_execute("DELETE FROM notify_intents; UPDATE feature_toggles SET enabled=true WHERE key='feature.notify_decouple'")
-        .await?;
+    owner.batch_execute("DELETE FROM notify_intents").await?;
     let mut listener = db.listen(channel).await?;
     // Go's copy off but Rust not enabled: nothing drains.
     let mut idle = gateway(&db, "", "notify-intent-drain")?;
@@ -96,9 +94,7 @@ async fn decoupled_event_reaches_listeners_through_rust() -> Result<(), BoxError
         )
         .await?
         .get(0);
-    owner
-        .batch_execute("DELETE FROM notify_intents; UPDATE feature_toggles SET enabled=false WHERE key='feature.notify_decouple'")
-        .await?;
+    owner.batch_execute("DELETE FROM notify_intents").await?;
     assert_eq!(
         queued, 1,
         "without RUST_WORKERS_ON the intent must stay queued"

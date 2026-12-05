@@ -1,7 +1,7 @@
 -- Apply one staged connector object. The immutable source subject is the only
 -- automatic identity key; address fields may create review evidence but can
 -- never take over an existing person.
--- audit: EXEMPT
+-- audit: EXEMPT IdP-sync/JIT connector entry apply keyed to external provider events
 CREATE OR REPLACE FUNCTION identity_source_entry_apply(
     p_source_id BIGINT,
     p_expected_generation BIGINT,

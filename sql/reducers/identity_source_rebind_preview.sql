@@ -1,4 +1,4 @@
--- audit: EXEMPT
+-- audit: EXEMPT identity source rebind preview outside WP3 admin/governance MUST classes
 CREATE OR REPLACE FUNCTION identity_source_rebind_preview(
   p_actor bigint,p_user_id bigint,p_target_link_id bigint,p_reason text,p_idempotency_key uuid
 ) RETURNS jsonb LANGUAGE plpgsql VOLATILE SECURITY DEFINER

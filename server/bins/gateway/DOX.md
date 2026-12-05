@@ -27,16 +27,14 @@ executable starts only tasks named `RUST_WORKERS_ON=cron:<task>` (see
 [cron handover](../../DOX.md#cron-handover-per-task-locks)). Checks every second,
 catches up missed cron minutes, and cancels and joins work on lock loss or
 shutdown.
-`RUST_WORKERS_ON=session-denylist-refresh` starts the Rust refresh/cache
-and direct listener in the gateway for the shared protocol-session registry. HTTP runtime
-admission (#405) always has a process-local cache; it reuses this explicitly configured
-cache or starts its own copy when the flag is unset. Its cross-tenant reads use `DB_WORKER_DSN` (fallback `DB_DSN`), and LISTEN
-requires `DB_DIRECT_DSN`. HTTP CAE refuses a cold cache locally and positive revocations
-are authoritative even with CAE OFF. Adapter-only tests retain the older cold-cache seam;
-production routes also retain their existing per-request DB check.
-Its separate protocol registry retains revocations until expiry, as Go does.
-Per #260's clarification, keep Go's refresh running until Go is deleted:
-each process refreshes its own cache and live protocol-session registry.
+The gateway starts the session denylist refresh and notification listener
+whenever its database runtime is configured. The legacy
+`session-denylist-refresh` worker name is still accepted in existing
+configuration. Snapshot reads run on the worker credential and the listener
+uses `DB_DIRECT_DSN`. HTTP and push admission refuse a cold cache and honor
+positive revocations. The separate protocol registry retains revocations until
+expiry. The composed `PolicyRuntime` obtains its snapshot reader from its
+existing `WorkerPool` and owns that reader's refresh lifecycle.
 The HTTP listener accepts HTTP/1.1 (including upgrades) and HTTP/2 prior knowledge
 (h2c, #413) through the same dispatch and client identity seam. HTTP shutdown
 stops acceptance and drains active requests for up to 30 s.
@@ -760,8 +758,7 @@ SMX deployment startup requires SM2_PRIVATE_KEY_FILE, as Go does; the immutable
 `smx-key-absent.json` observation pins refusal before any listener opens.
 
 JMAP and socket batches retain positive cached revocations even after durable
-rows disappear. A negative cold cache is usable with CAE OFF; with CAE ON it
-refuses. The HTTP worker-cache regression installs production terminal admission
+rows disappear. A cold cache refuses admission. The HTTP worker-cache regression installs production terminal admission
 and checks native 401s rather than an old Go handoff. F22 recorded full-spec
 refusals likewise install terminal admission and require zero forwards; denial
 fixtures remove their exact synthetic console audits.

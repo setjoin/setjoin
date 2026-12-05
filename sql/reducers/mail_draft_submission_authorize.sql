@@ -1,4 +1,4 @@
--- audit: EXEMPT
+-- audit: EXEMPT mailbox-scoped draft collaboration reducer outside WP3 MUST classes
 CREATE OR REPLACE FUNCTION mail_draft_submission_authorize(
   p_mailbox_id bigint,p_actor_user_id bigint,p_draft_session_id uuid,
   p_expected_epoch bigint,p_expected_revision bigint,p_message_id bigint,p_received_at timestamptz

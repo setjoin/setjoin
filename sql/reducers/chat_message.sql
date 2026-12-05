@@ -135,7 +135,7 @@
 -- federation_room_fanout (the local land already happened above — this is
 -- purely the relay leg).
 DROP FUNCTION IF EXISTS chat_message_send(bigint,bigint,text,bigint,bigint[],text,jsonb);
--- audit: EXEMPT
+-- audit: EXEMPT user-content chat message mutation outside WP3 admin/governance MUST classes
 CREATE OR REPLACE FUNCTION chat_message_send(
     p_user_id bigint, p_channel_id bigint, p_body text,
     p_parent_id bigint DEFAULT NULL, p_mentions bigint[] DEFAULT '{}',
@@ -537,7 +537,7 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql;
 
--- audit: EXEMPT
+-- audit: EXEMPT user-content chat message mutation outside WP3 admin/governance MUST classes
 CREATE OR REPLACE FUNCTION chat_message_edit(
     p_user_id bigint, p_message_id bigint, p_body text
 ) RETURNS bigint AS $$
@@ -628,7 +628,7 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql;
 
--- audit: EXEMPT
+-- audit: EXEMPT user-content chat message mutation outside WP3 admin/governance MUST classes
 CREATE OR REPLACE FUNCTION chat_message_delete(
     p_user_id bigint, p_message_id bigint
 ) RETURNS bigint AS $$

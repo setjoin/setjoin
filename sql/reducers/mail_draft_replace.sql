@@ -1,7 +1,7 @@
 -- Atomically replace the mutable JMAP draft row while preserving one stable
 -- collaboration session. Message content remains owned by the existing Email
 -- reducers; this reducer owns only the lease/revision/retarget transaction.
--- audit: EXEMPT
+-- audit: EXEMPT mailbox-scoped draft collaboration reducer outside WP3 MUST classes
 CREATE OR REPLACE FUNCTION mail_draft_replace(
   p_mailbox_id bigint,p_actor_user_id bigint,p_operation_id uuid,p_draft_session_id uuid,
   p_expected_epoch bigint,p_base_revision bigint,p_draft jsonb,p_request_digest text

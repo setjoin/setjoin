@@ -157,7 +157,11 @@ fn weak_pre_existing_go_keys_fail_closed_at_startup_with_a_rotate_message() {
         .unwrap_or_else(|| panic!("{name}: a weak key was accepted"));
         assert!(error.contains("Rotate it"), "{name}: {error}");
         assert!(error.contains("2048"), "{name}: {error}");
-        assert_eq!(std::fs::read(&private).unwrap(), before, "{name}: silently rotated");
+        assert_eq!(
+            std::fs::read(&private).unwrap(),
+            before,
+            "{name}: silently rotated"
+        );
         assert!(!public.exists(), "{name}: weak public key published");
     }
 }

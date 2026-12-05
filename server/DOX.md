@@ -274,12 +274,10 @@ worker_oracle_test.go -run '^TestWorkerOracle'`; `DB_DSN` and `REQUIRE_DB=1`
 must name a disposable full-schema DB. To record a new file, set
 `GOFREE_RECORD_WORKER` to its previously nonexistent absolute path and run
 only `TestWorkerOracleSessionDenylistOneTick`; recording uses exclusive create.
-Per #260's orchestrator clarification, this process-local refresh runs in
-both Go and Rust until Go is deleted: each refreshes its own cache and live
-session registry. Enable Rust with `RUST_WORKERS_ON=session-denylist-refresh`
-and leave Go's refresh enabled. `GO_WORKERS_OFF` transfers workers with
-shared effects; the launcher test above proves the switch, not a denylist
-handover requirement. This worker's acceptance gate is recorded-Go parity.
+After the Go retirement and #762, the Rust gateway refreshes its process-local
+cache and live session registry whenever the database runtime is configured.
+The old `RUST_WORKERS_ON=session-denylist-refresh` entry is accepted for existing
+deployments. The recorded-Go fixture remains the parity reference.
 
 The certificate-monitor oracle in `mailserver/internal/tlsutil/cert_monitor_oracle_test.go`
 records frozen Go's `health_history` rows for no certificate, expiry thresholds,

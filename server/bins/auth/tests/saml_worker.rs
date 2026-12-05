@@ -113,7 +113,10 @@ async fn saml_login_refuses_a_deleted_idp_with_workers_off() {
         }
 
         // The DELETE trigger is the only configuration change before the refusal.
-        let removed = env.c.execute("DELETE FROM saml_sp_registrations WHERE id=34101", &[]).await?;
+        let removed = env
+            .c
+            .execute("DELETE FROM saml_sp_registrations WHERE id=34101", &[])
+            .await?;
         if removed != 1 {
             return Err("SAML fixture registration was not deleted".into());
         }
@@ -124,7 +127,9 @@ async fn saml_login_refuses_a_deleted_idp_with_workers_off() {
                     return Ok::<_, Err>((refused.0, refused.1.get("location").is_none()));
                 }
                 if refused.0 != 302 {
-                    return Err(format!("unexpected SAML response after deletion: {}", refused.0).into());
+                    return Err(
+                        format!("unexpected SAML response after deletion: {}", refused.0).into(),
+                    );
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             }

@@ -116,9 +116,9 @@ pub async fn flag(
     Ok(rows.first().map_or(default, |r| r.get(0)))
 }
 
-/// `feature.booking_pages` (default OFF).
+/// `feature.booking_pages` (default ON).
 pub async fn booking_enabled(tx_factory: &TxFactory) -> Result<bool, StatementFailure> {
-    flag(tx_factory, "feature.booking_pages", false).await
+    flag(tx_factory, "feature.booking_pages", true).await
 }
 
 /// `feature.caldav` (default ON): Go mounts free/busy only when it is on.

@@ -493,9 +493,7 @@ EOF
 }
 
 enable_model_and_wait_for_syncs() {
-  say "Enable model v2 and prove repeated real network sync"
-  mailctl_exec feature set feature.identity_model_v2 on --yes \
-    >"$EVIDENCE_DIR/model-enable.txt"
+  say "Prove repeated real network sync (normalized identity model always active post-V311)"
   local source_id
   source_id="$(psql_env "$A" "SELECT id FROM identity_sources WHERE source_key='$SOURCE_KEY'")"
   [[ "$source_id" =~ ^[1-9][0-9]*$ ]] || die "normalized source id is malformed"
@@ -600,27 +598,12 @@ start_observer() {
 }
 
 prepare_action() {
-  local flags
-  flags="$(for n in "$A" "$B" "$C"; do
-    psql_env "$n" "
-      SELECT string_agg(key || ':' || enabled,',' ORDER BY key)
-        FROM feature_toggles WHERE key LIKE 'feature.identity_%'
-    "; done)"
-  local all_off
-  all_off=$'feature.identity_model_v2:false,feature.identity_normalized_reads:false,feature.identity_transitions:false\nfeature.identity_model_v2:false,feature.identity_normalized_reads:false,feature.identity_transitions:false\nfeature.identity_model_v2:false,feature.identity_normalized_reads:false,feature.identity_transitions:false'
   if [ "$ACTION" = "prepare" ]; then
-    [ "$flags" = "$all_off" ] ||
-      die "identity toggles must begin OFF on A/B/C"
     stage_current_build
     write_ldap_build_context
     repair_dns_and_install_ldap_ca
     start_tls_ldap
   else
-    case "$flags" in
-      ("$all_off") ;;
-      ($'feature.identity_model_v2:true,feature.identity_normalized_reads:false,feature.identity_transitions:false\nfeature.identity_model_v2:false,feature.identity_normalized_reads:false,feature.identity_transitions:false\nfeature.identity_model_v2:false,feature.identity_normalized_reads:false,feature.identity_transitions:false') ;;
-      (*) die "resume found an unsupported identity-toggle checkpoint" ;;
-    esac
     grep -qx 'current_build_upgrade=PASS' "$EVIDENCE_DIR/build.txt" 2>/dev/null ||
       die "resume requires the successful current-build checkpoint"
     [ "$(docker inspect -f '{{.State.Running}}' "$LDAP" 2>/dev/null)" = "true" ] ||
@@ -643,8 +626,7 @@ prepare_action() {
 status_action() {
   psql_env "$A" "
     SELECT jsonb_build_object(
-      'flags',(SELECT jsonb_object_agg(key,enabled) FROM feature_toggles
-                WHERE key LIKE 'feature.identity_%'),
+      'identityModelAlwaysOn',true,
       'source',(SELECT jsonb_build_object(
           'state',state,'generation',generation,'readMode',read_mode,
           'lastSuccessAt',last_success_at,'lastErrorCode',last_error_code)
@@ -687,14 +669,6 @@ cleanup_action() {
   if [ -s "$EVIDENCE_DIR/observer.pid" ]; then
     kill "$(<"$EVIDENCE_DIR/observer.pid")" 2>/dev/null || true
   fi
-  psql_env "$A" "
-    UPDATE feature_toggles SET enabled=false,updated_at=now()
-     WHERE key IN (
-       'feature.identity_model_v2',
-       'feature.identity_normalized_reads',
-       'feature.identity_transitions'
-     )
-  " >/dev/null
   docker rm -f "$LDAP" >/dev/null 2>&1 || true
   docker exec -i "$A" bash -s -- "$RUN_PREFIX" <<'INNER'
 set -Eeuo pipefail

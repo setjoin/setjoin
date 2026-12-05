@@ -12,7 +12,7 @@ use setjoin_authz::{
     principals::TxFactory,
     token::KeySource,
 };
-use setjoin_pg::{workers::WorkerDatabase, AppPool, ListenHub, ScopedExecutor, WorkerPool};
+use setjoin_pg::{AppPool, ListenHub, ScopedExecutor, WorkerPool};
 use setjoin_threat::AuthDenylist;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -47,6 +47,7 @@ pub struct PolicyRuntimeConfig {
     pub encryption_key: Option<String>,
     pub audit_hmac_key: Option<String>,
     pub issuer: String,
+    denylist_refresh: std::time::Duration,
 }
 
 impl PolicyRuntimeConfig {
@@ -64,6 +65,7 @@ impl PolicyRuntimeConfig {
             encryption_key: None,
             audit_hmac_key: None,
             issuer: issuer.into(),
+            denylist_refresh: std::time::Duration::from_secs(30),
         }
     }
 
@@ -86,6 +88,12 @@ impl PolicyRuntimeConfig {
     pub fn with_pool_sizes(mut self, app_size: usize, worker_size: usize) -> Self {
         self.app_pool_size = app_size.max(1);
         self.worker_pool_size = worker_size.max(1);
+        self
+    }
+
+    #[doc(hidden)]
+    pub fn with_denylist_refresh(mut self, interval: std::time::Duration) -> Self {
+        self.denylist_refresh = interval.max(std::time::Duration::from_millis(5));
         self
     }
 }
@@ -155,7 +163,8 @@ impl<K: KeySource + 'static> PolicyRuntime<K> {
             None
         };
 
-        let denylist_db = WorkerDatabase::from_dsns(&config.app_dsn, Some(&config.worker_dsn))
+        let denylist_db = worker_pool
+            .worker_database()
             .map_err(|e| format!("open auth SessionDenylist db: {e}"))?;
         let denylist_rows = Arc::new(AuthDenylist::default());
         let denylist_loaded = Arc::new(AtomicBool::new(
@@ -166,14 +175,14 @@ impl<K: KeySource + 'static> PolicyRuntime<K> {
             loaded: denylist_loaded.clone(),
         });
         let mut denylist_stop = stop.clone();
+        let period = config.denylist_refresh;
         let denylist_task = tokio::spawn(async move {
-            let period = std::time::Duration::from_secs(30);
             let mut ticks = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
             ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            loop {
+            while !*denylist_stop.borrow() {
                 tokio::select! {
-                    _ = denylist_stop.changed() => {
-                        if *denylist_stop.borrow() {
+                    change = denylist_stop.changed() => {
+                        if change.is_err() {
                             break;
                         }
                     }

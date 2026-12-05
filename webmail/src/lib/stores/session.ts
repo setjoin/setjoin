@@ -2,7 +2,7 @@ import { writable, derived } from 'svelte/store';
 import { httpRequest } from '$lib/http';
 import { explicitlyEnabledApps } from '$lib/types/jmap';
 import type { AppId, EffectiveCapabilities, JmapSession } from '$lib/types/jmap';
-import { APP_PATHS } from '$lib/nav/navConfig';
+import { APP_ORDER, APP_PATHS } from '$lib/nav/navConfig';
 
 export const jmapSession = writable<JmapSession | null>(null);
 
@@ -48,7 +48,7 @@ export const effectiveCaps = derived([jmapSession], ([$s]): EffectiveCapabilitie
 export const isGuestSession = derived(jmapSession, ($s): boolean => $s?.isGuest === true);
 
 export const firstEnabledApp = derived(effectiveCaps, ($c): string => {
-	const first = $c.enabledApps[0];
+	const first = APP_ORDER.find((app) => $c.enabledApps.includes(app));
 	// Fallback to the unguarded launcher, NOT '/inbox': with zero enabled apps the
 	// '/inbox' fallback is itself a guarded-app route, so the layout's route guard
 	// would goto('/inbox') → still disabled → re-fire → infinite redirect loop.

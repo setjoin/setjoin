@@ -140,3 +140,76 @@ async fn offer_duplicate_fields_follow_wire_order_and_null_preserves_string(
 ) -> Result<(), common::BoxError> {
     run_case("duplicate-null", false).await
 }
+
+#[tokio::test]
+async fn recovery_fails_closed_when_denylist_missing_or_unloaded() -> Result<(), common::BoxError> {
+    let _serial = common::recovery::SERIAL.lock().await;
+    let Some(db) = Db::for_case("recovery-denylist-fail-closed-762") else {
+        return Ok(());
+    };
+    let owner = db.connect().await?;
+    let a = fixture::account(&owner, "rec-deny-762").await?;
+    let mut inv: Value = serde_json::from_str(include_str!("../route-inventory.json"))?;
+    let r = inv["routes"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|r| r["method"] == "POST" && r["path"] == "/recovery/uploads")
+        .unwrap();
+    r["state"] = json!("ON");
+    r["upstream"] = json!("local-rust");
+
+    for denylist in [
+        None,
+        Some(Arc::new(setjoin_gateway::workers::SessionDenylist::new(
+            setjoin_pg::workers::WorkerDatabase::from_dsns(&db.dsn, db.worker.as_deref())?,
+        ))),
+    ] {
+        let route = BeginRoute(
+            Arc::new(RecoveryCommands {
+                exec: ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4)
+                    .map_err(|e| e.0)?,
+                worker_exec: ScopedExecutor::from_dsn(&db.dsn, 4).map_err(|e| e.0)?,
+                keys: common::recovery_keys(),
+                issuer: "mailserver".into(),
+                denylist,
+                control_plane_ready: true,
+                store: None,
+            }),
+            None,
+        );
+        let gateway = Gateway::new(
+            Config {
+                upstream: None,
+                trusted_proxies: TrustedProxies::parse("")?,
+                upstream_header_timeout: setjoin_gateway::proxy::DEFAULT_HEADER_TIMEOUT,
+                edge_limit: None,
+            },
+            RouteTable::proxy_all().with(route),
+        )?
+        .with_inventory(&inv.to_string())?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let server = tokio::spawn(gateway.serve(listener));
+        let response = common::send(
+            address,
+            Request::post("/api/recovery/uploads")
+                .header("host", "mail.test")
+                .header("origin", "http://mail.test")
+                .header("content-type", "application/json")
+                .header(
+                    "authorization",
+                    format!("Bearer {}", common::recovery_token(a.user)),
+                )
+                .body(common::full("{}"))?,
+        )
+        .await;
+        server.abort();
+        assert_eq!(response.status(), 401);
+        let body = String::from_utf8(common::body_bytes(response).await.to_vec())?;
+        assert!(body.contains("Session verification unavailable"), "{body}");
+    }
+
+    common::remove_blob_account(&owner, &a).await?;
+    Ok(())
+}

@@ -1,4 +1,4 @@
--- audit: EXEMPT
+-- audit: EXEMPT mailbox work-queue/SLA workflow reducer outside WP3 MUST classes
 CREATE OR REPLACE FUNCTION mail_work_record_first_response(
   p_mailbox_id bigint,p_actor_user_id bigint,p_thread_id text,p_sent_message_id bigint
 ) RETURNS jsonb LANGUAGE plpgsql VOLATILE SECURITY DEFINER

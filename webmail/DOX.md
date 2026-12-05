@@ -151,7 +151,7 @@ hardcoded locale. Reverse-key guards for Meet and Chat remain required.
 
 ### App/feature gating
 
-All app visibility and feature-dependent UI derive from the per-user effective-capabilities object in `/jmap/session` (global `feature.*` toggle ∧ per-user entitlement, computed server-side). The SPA reads this once on login. Rail icons, app drawer tiles, and command-palette entries all render from this single source. SPA route guards redirect blocked apps; the real enforcement is the 403 on the data API.
+All app visibility and feature-dependent UI derive from the per-user effective-capabilities object in `/jmap/session` (global `feature.*` toggle ∧ per-user entitlement, computed server-side). The SPA reads this on login and shows only apps explicitly enabled by the session. Rail icons, app drawer tiles, and command-palette entries use that same list. Blocked app routes redirect to the first enabled app in navigation order, or to the launcher when none is enabled. The data API enforces access independently.
 
 The unified admin feature registry may render `dengbao.sod_mode`, but mutations for
 that key always use the dedicated `/api/admin/dengbao/sod-mode` endpoint. Its role

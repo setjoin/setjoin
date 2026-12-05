@@ -14,7 +14,9 @@
 //! `IMAP_MAX_CONNS` (500) and `IMAP_PER_USER_MAX_CONNS` (10) per listener as in
 //! Go's `imap.max_conns`/`imap.per_user_max_conns`, and the certificate pair
 //! `IMAP_TLS_CERT_FILE`/`IMAP_TLS_KEY_FILE` (fallback `TLS_CERT_FILE`/`TLS_KEY_FILE`).
-use setjoin_imap::{AuthWebhooks, ProtocolSessionRegistry, Server, ThreatGate, ThreatPolicy, WebhookPolicy};
+use setjoin_imap::{
+    AuthWebhooks, ProtocolSessionRegistry, Server, ThreatGate, ThreatPolicy, WebhookPolicy,
+};
 use std::{
     path::PathBuf,
     sync::{
@@ -195,11 +197,11 @@ async fn refresh_imap_switch(
     .await
     .and_then(|r| Ok(r.ok()))
     {
-        if let Some(enabled) = rows.and_then(|r| r.first().and_then(|row| row.try_get::<_, bool>(0).ok())) {
-            let prev = org_enabled.swap(enabled, Ordering::AcqRel);
-            if !enabled && prev {
-                registry.evict_all();
-            } else if !enabled {
+        if let Some(enabled) =
+            rows.and_then(|r| r.first().and_then(|row| row.try_get::<_, bool>(0).ok()))
+        {
+            org_enabled.store(enabled, Ordering::Release);
+            if !enabled {
                 registry.evict_all();
             }
         }

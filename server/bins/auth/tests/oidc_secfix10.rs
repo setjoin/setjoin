@@ -107,10 +107,17 @@ async fn the_refresh_grant_derives_its_user_from_the_presented_hash() {
 async fn userinfo_and_introspection_derive_the_owner_from_the_token_row() {
     scenario(|env| async move {
         let first = tokens::fresh(&env).await.unwrap();
-        assert_eq!(userinfo(&env, &first.access).await, 200, "userinfo under RLS");
+        assert_eq!(
+            userinfo(&env, &first.access).await,
+            200,
+            "userinfo under RLS"
+        );
         let basic = {
             use base64::{engine::general_purpose::STANDARD, Engine};
-            format!("Basic {}", STANDARD.encode(format!("{CLIENT}:client-secret-339")))
+            format!(
+                "Basic {}",
+                STANDARD.encode(format!("{CLIENT}:client-secret-339"))
+            )
         };
         let r = request(
             env.gw.addr,
@@ -128,7 +135,10 @@ async fn userinfo_and_introspection_derive_the_owner_from_the_token_row() {
         reducer(&env, OWNER, false).await;
         let off = userinfo(&env, &first.access).await;
         reducer(&env, OWNER, true).await;
-        assert_ne!(off, 200, "UserInfo did not use rust_identity_oidc_token_owner");
+        assert_ne!(
+            off, 200,
+            "UserInfo did not use rust_identity_oidc_token_owner"
+        );
         env
     })
     .await;
@@ -141,19 +151,46 @@ async fn revocation_derives_the_owner_from_the_presented_credential() {
     scenario(|env| async move {
         let first = tokens::fresh(&env).await.unwrap();
         assert_eq!(live_rows(&env).await, 1);
-        let r = post(&env, "/revoke", format!("client_id={CLIENT}&token={}", first.access)).await;
+        let r = post(
+            &env,
+            "/revoke",
+            format!("client_id={CLIENT}&token={}", first.access),
+        )
+        .await;
         assert_eq!(r.0, 200, "{}", r.2);
-        assert_eq!(live_rows(&env).await, 0, "access-token revocation did not revoke the row");
+        assert_eq!(
+            live_rows(&env).await,
+            0,
+            "access-token revocation did not revoke the row"
+        );
         let second = tokens::fresh(&env).await.unwrap();
         assert_eq!(live_rows(&env).await, 1);
-        let r = post(&env, "/revoke", format!("client_id={CLIENT}&token={}", second.refresh)).await;
+        let r = post(
+            &env,
+            "/revoke",
+            format!("client_id={CLIENT}&token={}", second.refresh),
+        )
+        .await;
         assert_eq!(r.0, 200, "{}", r.2);
-        assert_eq!(live_rows(&env).await, 0, "refresh-token revocation did not revoke the row");
+        assert_eq!(
+            live_rows(&env).await,
+            0,
+            "refresh-token revocation did not revoke the row"
+        );
         let third = tokens::fresh(&env).await.unwrap();
         reducer(&env, TARGET, false).await;
-        post(&env, "/revoke", format!("client_id={CLIENT}&token={}", third.access)).await;
+        post(
+            &env,
+            "/revoke",
+            format!("client_id={CLIENT}&token={}", third.access),
+        )
+        .await;
         reducer(&env, TARGET, true).await;
-        assert_eq!(live_rows(&env).await, 1, "revocation did not use rust_identity_oidc_revoke_target");
+        assert_eq!(
+            live_rows(&env).await,
+            1,
+            "revocation did not use rust_identity_oidc_revoke_target"
+        );
         env
     })
     .await;

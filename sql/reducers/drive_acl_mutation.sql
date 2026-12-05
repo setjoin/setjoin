@@ -103,7 +103,7 @@ $$;
 SELECT apply_worker_ownership(
   'drive_acl_grant_preview(bigint,bigint,text,bigint,text,text[],text,timestamptz,timestamptz,integer,text)'::regprocedure);
 
--- audit: EXEMPT
+-- audit: EXEMPT Drive ACL mutation outside WP3 MUST classes; records drive_access_audit trail
 CREATE OR REPLACE FUNCTION drive_acl_grant(
   p_actor_user_id bigint,p_node_id bigint,p_subject_kind text,p_subject_id bigint,
   p_preset text,p_capabilities text[],p_propagation text,
@@ -191,7 +191,7 @@ $$;
 SELECT apply_worker_ownership(
   'drive_acl_grant(bigint,bigint,text,bigint,text,text[],text,timestamptz,timestamptz,integer,text,bigint,text)'::regprocedure);
 
--- audit: EXEMPT
+-- audit: EXEMPT Drive ACL mutation outside WP3 MUST classes; records drive_access_audit trail
 CREATE OR REPLACE FUNCTION drive_acl_revoke(
   p_actor_user_id bigint,p_grant_id bigint,p_expected_epoch bigint,p_reason text
 ) RETURNS jsonb LANGUAGE plpgsql VOLATILE SECURITY DEFINER
@@ -255,7 +255,7 @@ END;
 $$;
 SELECT apply_worker_ownership('drive_acl_revoke(bigint,bigint,bigint,text)'::regprocedure);
 
--- audit: EXEMPT
+-- audit: EXEMPT Drive ACL mutation outside WP3 MUST classes; records drive_access_audit trail
 CREATE OR REPLACE FUNCTION drive_acl_inheritance_set(
   p_actor_user_id bigint,p_node_id bigint,p_break boolean,p_expected_epoch bigint
 ) RETURNS jsonb LANGUAGE plpgsql VOLATILE SECURITY DEFINER
@@ -308,7 +308,7 @@ $$;
 SELECT apply_worker_ownership(
   'drive_acl_inheritance_set(bigint,bigint,boolean,bigint)'::regprocedure);
 
--- audit: EXEMPT
+-- audit: EXEMPT Drive ACL mutation outside WP3 MUST classes; records drive_access_audit trail
 CREATE OR REPLACE FUNCTION drive_acl_expire_due(
   p_space_id bigint,p_limit integer DEFAULT 500
 ) RETURNS integer LANGUAGE plpgsql VOLATILE SECURITY DEFINER
@@ -344,7 +344,7 @@ END;
 $$;
 SELECT apply_worker_ownership('drive_acl_expire_due(bigint,integer)'::regprocedure);
 
--- audit: EXEMPT
+-- audit: EXEMPT Drive ACL mutation outside WP3 MUST classes; records drive_access_audit trail
 CREATE OR REPLACE FUNCTION drive_acl_migrate_folder_admins(
   p_actor_user_id bigint,p_space_id bigint,p_expected_epoch bigint
 ) RETURNS jsonb LANGUAGE plpgsql VOLATILE SECURITY DEFINER
@@ -410,7 +410,7 @@ SELECT apply_worker_ownership(
 -- ACL-mode space its editor/viewer vocabulary becomes one scoped subtree
 -- grant.  Replacement and revocation bump the same epoch/invalidation stream
 -- as the native ACL API, so old clients cannot create untracked authority.
--- audit: EXEMPT
+-- audit: EXEMPT Drive ACL mutation outside WP3 MUST classes; records drive_access_audit trail
 CREATE OR REPLACE FUNCTION drive_acl_compat_folder_member_set(
   p_actor_user_id bigint,p_space_id bigint,p_folder_node_id bigint,
   p_grantee bigint,p_role text
@@ -482,7 +482,7 @@ $$;
 SELECT apply_worker_ownership(
   'drive_acl_compat_folder_member_set(bigint,bigint,bigint,bigint,text)'::regprocedure);
 
--- audit: EXEMPT
+-- audit: EXEMPT Drive ACL mutation outside WP3 MUST classes; records drive_access_audit trail
 CREATE OR REPLACE FUNCTION drive_acl_compat_folder_member_revoke(
   p_actor_user_id bigint,p_space_id bigint,p_folder_node_id bigint,p_grantee bigint
 ) RETURNS void LANGUAGE plpgsql VOLATILE SECURITY DEFINER

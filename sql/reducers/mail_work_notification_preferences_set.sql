@@ -1,4 +1,4 @@
--- audit: EXEMPT
+-- audit: EXEMPT mailbox work-queue/SLA workflow reducer outside WP3 MUST classes
 CREATE OR REPLACE FUNCTION mail_work_notification_preferences_set(
   p_mailbox_id bigint,
   p_actor_user_id bigint,

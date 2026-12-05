@@ -40,7 +40,8 @@ test.describe('Drive ACL visual and interaction matrix @user',()=>{
 
 	test.afterEach(async ({ request })=>{
 		if (!togglesOn) return;
-		for (const key of [...flags].reverse()) await setFeature(request,adminToken,key,false).catch(()=>{});
+		await setFeature(request,adminToken,'feature.drive_access_governance',false).catch(()=>{});
+		await setFeature(request,adminToken,'feature.drive',true).catch(()=>{});
 		togglesOn=false;
 	});
 

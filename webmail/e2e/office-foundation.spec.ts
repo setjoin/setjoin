@@ -64,9 +64,9 @@ test.describe('Office foundation and Drive History continuity @admin', () => {
 		if (adminToken) {
 			await removeProvider(request, adminToken, fakeProvider).catch(() => null);
 			await removeProvider(request, adminToken, drainProvider).catch(() => null);
-			for (const key of featureKeys) {
-				await setFeature(request, adminToken, key, false).catch(() => null);
-			}
+			await setFeature(request, adminToken, 'feature.office_local_open', false).catch(() => null);
+			await setFeature(request, adminToken, 'feature.office_editing', false).catch(() => null);
+			await setFeature(request, adminToken, 'feature.drive', true).catch(() => null);
 		}
 		const providerList = `${sqlLiteral(fakeProvider)},${sqlLiteral(drainProvider)}`;
 		psql(`BEGIN;

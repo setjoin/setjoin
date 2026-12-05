@@ -2,7 +2,7 @@
 -- Delegates toggle mutation, mandatory core audit, atomic PendingAgentAction
 -- cancellation, and SyncWakeupHub AgentPending wakeup bells to
 -- `feature_toggle_set` + worker-owned `trg_agent_access_toggle_off_cancel()`.
--- audit: EXEMPT
+-- audit: EXEMPT delegates toggle write and mandatory core audit to feature_toggle_set
 CREATE OR REPLACE FUNCTION agent_admin_feature_set(
   p_actor BIGINT,
   p_enabled BOOLEAN,

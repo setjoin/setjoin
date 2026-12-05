@@ -3,7 +3,7 @@
 -- origin and the legacy envelope payload.  Subject authority is always derived
 -- from messages -> mailboxes inside this function.  Ownerless shared/group
 -- mailboxes are deliberately suppressed because V211 requires a user subject.
--- audit: EXEMPT
+-- audit: EXEMPT internal webhook outbox publication helper invoked inside owning audited mutation
 CREATE OR REPLACE FUNCTION webhook_mail_committed_publish(
   p_message_pk bigint,
   p_event_type text,

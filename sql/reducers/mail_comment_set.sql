@@ -1,5 +1,5 @@
 -- Append-only private comment/edit with optional atomic full-access handoff.
--- audit: EXEMPT
+-- audit: EXEMPT mailbox-scoped private comment/edit reducer outside WP3 MUST classes
 CREATE OR REPLACE FUNCTION mail_comment_set(
   p_mailbox_id bigint,
   p_actor_user_id bigint,

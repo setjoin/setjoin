@@ -459,12 +459,13 @@ impl SmtpRuntime {
             }
         }
         let mut tasks = tokio::task::JoinSet::new();
-        if self.submission.is_some() {
+        {
             let mut switch_stop = stop.clone();
             let switch_gate = self.gate.clone();
             let switch_reg = self.registry.clone();
             let switch_hub = self.listen_hub.clone();
             let switch_direct = self.direct.clone();
+            let has_submission = self.submission.is_some();
             tasks.spawn(async move {
                 let mut sub = match &switch_hub {
                     Some(hub) => hub.subscribe("config_changed").await.ok(),
@@ -494,7 +495,7 @@ impl SmtpRuntime {
                         } => {
                             if msg.is_some() {
                                 let _ = switch_gate.reload_flags().await;
-                                if !switch_gate.enabled("feature.smtp_submission") {
+                                if has_submission && !switch_gate.enabled("feature.smtp_submission") {
                                     switch_reg.evict_all();
                                 }
                             } else {
@@ -505,6 +506,8 @@ impl SmtpRuntime {
                     }
                 }
             });
+        }
+        if self.submission.is_some() {
             let mut revoked_stop = stop.clone();
             let revocations = self.revocations.clone();
             let direct = self.direct.clone();

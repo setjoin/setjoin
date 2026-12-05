@@ -4,7 +4,7 @@
 -- failure persistence, mail.external_send awaiting_org_approval, grant-revoke & toggle-OFF
 -- cascade cancel, expire & 30d purge retaining agent_audit_log, and dual-layer audit.
 BEGIN;
-SELECT plan(30);
+SELECT plan(35);
 
 -- 1. FORCE RLS posture on agent_pending_actions
 SELECT is(
@@ -642,26 +642,116 @@ SELECT is(
   'agent_grant_revoke immediately cancels open pending actions for that grant'
 );
 
--- 10. feature.agent_access toggle OFF cancels open pending actions immediately
+-- 10. feature.agent_access toggle OFF via setjoin_app + agent_admin_feature_set / feature_toggle_set
+--     cancels open pending actions immediately and emits agent_pending + SyncWakeupHub bells
 DO $$
 DECLARE
+  v_uid_a BIGINT := (SELECT uid_a FROM _pa_fx);
+  v_rg_id BIGINT;
+BEGIN
+  INSERT INTO public.admin_role_groups (name, permissions, domain_scope)
+  VALUES ('pa-sysconfig-' || v_uid_a, ARRAY['system.config'], NULL)
+  RETURNING id INTO v_rg_id;
+  INSERT INTO public.admin_role_assignments (user_id, role_group_id, granted_by)
+  VALUES (v_uid_a, v_rg_id, v_uid_a);
+END $$;
+
+DELETE FROM public._test_notify_log;
+
+SET LOCAL ROLE setjoin_app;
+DO $$
+DECLARE
+  v_uid_a BIGINT := (SELECT uid_a FROM _pa_fx);
   v_uid_b BIGINT := (SELECT uid_b FROM _pa_fx);
   v_mb_b BIGINT := (SELECT mb_b FROM _pa_fx);
   v_gid_b UUID := (SELECT grant_b FROM _pa_fx);
+  v_res JSONB;
 BEGIN
   PERFORM set_config('app.current_user_id', v_uid_b::text, true);
+  -- A staging wakeup must not satisfy the cancellation wakeup assertion.
+  PERFORM set_config('app.capture_notify', 'off', true);
   PERFORM public.agent_pending_action_stage(
     v_uid_b, v_gid_b, 'personal_token', 'mail_send', 'mail:act', v_mb_b,
     '{"subject":"Will Be Cancelled On Toggle Off"}'::jsonb, repeat('9', 64),
     'Cancel on toggle off', NULL, '127.0.0.1'::inet
   );
-  UPDATE public.feature_toggles SET enabled = FALSE WHERE key = 'feature.agent_access';
+  PERFORM set_config('app.capture_notify', 'on', true);
+  PERFORM set_config('app.current_user_id', v_uid_a::text, true);
+  v_res := public.agent_admin_feature_set(v_uid_a, FALSE, 'disable_for_test', '127.0.0.1'::inet);
+  IF COALESCE((v_res->>'cancelledPendingActions')::int, 0) < 1 THEN
+    RAISE EXCEPTION 'expected cancelledPendingActions >= 1, got %', v_res;
+  END IF;
 END $$;
+RESET ROLE;
 
 SELECT is(
   (SELECT status FROM public.agent_pending_actions WHERE user_id = (SELECT uid_b FROM _pa_fx) AND summary = 'Cancel on toggle off'),
   'cancelled',
-  'toggling feature.agent_access OFF immediately cancels all open pending actions'
+  'agent_admin_feature_set cancels a pending action owned by another user'
+);
+SELECT ok(
+  EXISTS (
+    SELECT 1 FROM public._test_notify_log
+     WHERE channel = 'agent_pending'
+       AND payload::jsonb->>'event' = 'feature_disabled'
+  ),
+  'agent_admin_feature_set emits the agent_pending feature_disabled notification'
+);
+SELECT ok(
+  EXISTS (
+    SELECT 1 FROM public._test_notify_log
+     WHERE channel = 'sync'
+       AND payload = 'mailbox:' || (SELECT mb_b::text FROM _pa_fx) || ':0:AgentPending'
+  ),
+  'agent_admin_feature_set emits the AgentPending bell for the affected mailbox'
+);
+
+DELETE FROM public._test_notify_log;
+
+SET LOCAL ROLE setjoin_app;
+DO $$
+DECLARE
+  v_uid_a BIGINT := (SELECT uid_a FROM _pa_fx);
+  v_uid_b BIGINT := (SELECT uid_b FROM _pa_fx);
+  v_mb_b BIGINT := (SELECT mb_b FROM _pa_fx);
+  v_gid_b UUID := (SELECT grant_b FROM _pa_fx);
+BEGIN
+  PERFORM set_config('app.current_user_id', v_uid_a::text, true);
+  PERFORM public.feature_toggle_set('feature.agent_access', TRUE, v_uid_a, '127.0.0.1'::inet, 'restage for generic toggle');
+  PERFORM set_config('app.current_user_id', v_uid_b::text, true);
+  -- A staging wakeup must not satisfy the cancellation wakeup assertion.
+  PERFORM set_config('app.capture_notify', 'off', true);
+  PERFORM public.agent_pending_action_stage(
+    v_uid_b, v_gid_b, 'personal_token', 'mail_send', 'mail:act', v_mb_b,
+    '{"subject":"Will Be Cancelled By Generic Toggle"}'::jsonb, repeat('c', 64),
+    'Cancel on generic toggle', NULL, '127.0.0.1'::inet
+  );
+  PERFORM set_config('app.capture_notify', 'on', true);
+  PERFORM set_config('app.current_user_id', v_uid_a::text, true);
+  PERFORM public.feature_toggle_set('feature.agent_access', FALSE, v_uid_a, '127.0.0.1'::inet, 'disable via generic toggle');
+END $$;
+RESET ROLE;
+
+SELECT is(
+  (SELECT status FROM public.agent_pending_actions WHERE user_id = (SELECT uid_b FROM _pa_fx) AND summary = 'Cancel on generic toggle'),
+  'cancelled',
+  'feature_toggle_set cancels a pending action owned by another user'
+);
+SELECT ok(
+  EXISTS (
+    SELECT 1 FROM public._test_notify_log
+     WHERE channel = 'agent_pending'
+       AND payload::jsonb->>'event' = 'feature_disabled'
+  ),
+  'feature_toggle_set emits the agent_pending feature_disabled notification'
+);
+SELECT ok(
+  EXISTS (
+    SELECT 1 FROM public._test_notify_log
+     WHERE channel = 'sync'
+       AND payload = 'mailbox:' || (SELECT mb_b::text FROM _pa_fx) || ':0:AgentPending'
+  ),
+  'feature_toggle_set emits the AgentPending bell for the affected mailbox'
 );
 
 -- 11. ScheduleRunner sweep: expire_and_purge_agent_pending_actions()

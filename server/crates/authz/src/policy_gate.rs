@@ -829,15 +829,16 @@ struct RuntimeFlags {
 }
 
 impl RuntimeFlags {
-    fn protocol_enabled(&self, key: &str) -> bool {
-        match key {
-            "feature.imap" => self.imap,
-            "feature.smtp_submission" => self.smtp_submission,
-            "feature.ldap_gal" => self.ldap_gal,
-            "feature.caldav" => self.caldav,
-            "feature.carddav" => self.carddav,
-            "feature.agent_access" => self.agent_access,
-            _ => true,
+    fn protocol_denial(&self, surface: ProtocolSurface) -> Option<&'static str> {
+        match surface {
+            ProtocolSurface::Imap => (!self.imap).then_some("feature.imap"),
+            ProtocolSurface::SmtpSubmission => {
+                (!self.smtp_submission).then_some("feature.smtp_submission")
+            }
+            ProtocolSurface::Ldap => (!self.ldap_gal).then_some("feature.ldap_gal"),
+            ProtocolSurface::CalDav => (!self.caldav).then_some("feature.caldav"),
+            ProtocolSurface::CardDav => (!self.carddav).then_some("feature.carddav"),
+            _ => None,
         }
     }
 }
@@ -1100,10 +1101,8 @@ impl<K: KeySource + 'static> PolicyGate<K> {
         } else {
             let verified = self.verify_credential(req, now).await?;
             let flags = self.read_runtime_flags().await?;
-            if let Some(key) = req.surface.org_switch_key() {
-                if !flags.protocol_enabled(key) {
-                    return Err(GateDenial::ProtocolDisabled(key));
-                }
+            if let Some(key) = flags.protocol_denial(req.surface) {
+                return Err(GateDenial::ProtocolDisabled(key));
             }
             (flags, verified)
         };
@@ -2083,7 +2082,10 @@ impl<K: KeySource + 'static> PolicyGate<K> {
                AND ag.id = $1::text::uuid \
                AND ag.user_id = $2";
         let rows = self
-            .run_agent_grant_query(SQL, &[(&grant_id, Type::TEXT), (&actor_user_id, Type::INT8)])
+            .run_agent_grant_query(
+                SQL,
+                &[(&grant_id, Type::TEXT), (&actor_user_id, Type::INT8)],
+            )
             .await?;
         let Some(row) = rows.first() else {
             return Err(GateDenial::SessionRevoked);
@@ -2111,8 +2113,7 @@ impl<K: KeySource + 'static> PolicyGate<K> {
         if !agent.scopes.contains(required_scope) {
             return Err(GateDenial::EntitlementDenied(required_scope.to_owned()));
         }
-        if let Some(app) = required_app.or_else(|| required_scope.split_once(':').map(|(a, _)| a))
-        {
+        if let Some(app) = required_app.or_else(|| required_scope.split_once(':').map(|(a, _)| a)) {
             if !check_app_entitlement(&self.exec, actor_user_id, app).await? {
                 return Err(GateDenial::EntitlementDenied(app.to_owned()));
             }

@@ -1,4 +1,4 @@
--- audit: EXEMPT
+-- audit: EXEMPT mailbox work-queue/SLA workflow reducer outside WP3 MUST classes
 CREATE OR REPLACE FUNCTION mail_work_action_enqueue(
   p_mailbox_id bigint,p_actor_user_id bigint,p_thread_id text,p_operation_id uuid,
   p_expected_generation bigint,p_action_kind text,p_target_id bigint,p_request_digest text

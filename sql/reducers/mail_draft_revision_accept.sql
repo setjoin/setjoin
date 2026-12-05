@@ -1,4 +1,4 @@
--- audit: EXEMPT
+-- audit: EXEMPT mailbox-scoped draft collaboration reducer outside WP3 MUST classes
 CREATE OR REPLACE FUNCTION mail_draft_revision_accept(
   p_mailbox_id bigint,p_actor_user_id bigint,p_operation_id uuid,p_draft_session_id uuid,
   p_expected_epoch bigint,p_base_revision bigint,p_message_id bigint,p_received_at timestamptz,

@@ -1616,7 +1616,12 @@ async fn ca_351_saml_acs_decisions_session_cookie_and_503_flag_fault() -> Result
         .get(0);
     c.query_one(
         "SELECT identity_auth_link($1,$1,'saml',$2,$3,$4,'ca351 saml fixture')",
-        &[&a.user, &saml_support::IDP, &email, &format!("saml:{reg_id}")],
+        &[
+            &a.user,
+            &saml_support::IDP,
+            &email,
+            &format!("saml:{reg_id}"),
+        ],
     )
     .await?;
     let saml_dir =

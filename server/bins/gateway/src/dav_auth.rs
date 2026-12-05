@@ -205,14 +205,26 @@ impl DavBasicAuth {
             GateDenial::Unavailable(_) => {
                 crate::admission::problem(r.headers(), &c.identity, 503, "service unavailable")
             }
-            GateDenial::ProtocolDisabled(_) => crate::admission::problem(
-                r.headers(),
-                &c.identity,
-                404,
-                "protocol disabled by administrator",
-            ),
             _ => crate::deny::unauthorized(r.headers(), c),
         })?;
+        if let Some(key) = surface.org_switch_key() {
+            let unavailable = || {
+                crate::admission::problem(r.headers(), &c.identity, 503, "service unavailable")
+            };
+            let tx = crate::policy_composition::tx_factory_from_executors(exec, None)
+                .ok_or_else(unavailable)?;
+            if !setjoin_calendar::flag(&tx, key, false)
+                .await
+                .map_err(|_| unavailable())?
+            {
+                return Err(crate::admission::problem(
+                    r.headers(),
+                    &c.identity,
+                    404,
+                    "protocol disabled by administrator",
+                ));
+            }
+        }
         if let Some(runtime) = &self.runtime {
             if let Some(resp) = runtime.enforce_basic(r, c, user.user_id).await {
                 return Err(resp);

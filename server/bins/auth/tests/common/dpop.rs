@@ -65,17 +65,17 @@ pub fn bound_access_jwt(_secret: &str, uid: i64, email: &str, jti: &str, jkt: &s
     bound_access_jwt_inner(uid, email, jti, jkt, false)
 }
 
-pub fn bound_admin_access_jwt(_secret: &str, uid: i64, email: &str, jti: &str, jkt: &str) -> String {
-    bound_access_jwt_inner(uid, email, jti, jkt, true)
-}
-
-fn bound_access_jwt_inner(
+pub fn bound_admin_access_jwt(
+    _secret: &str,
     uid: i64,
     email: &str,
     jti: &str,
     jkt: &str,
-    admin: bool,
 ) -> String {
+    bound_access_jwt_inner(uid, email, jti, jkt, true)
+}
+
+fn bound_access_jwt_inner(uid: i64, email: &str, jti: &str, jkt: &str, admin: bool) -> String {
     let n = now();
     let mut claims = json!({
         "uid": uid,
