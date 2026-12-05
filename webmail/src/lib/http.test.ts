@@ -10,7 +10,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { get } from 'svelte/store';
 import { touRemediation } from '$lib/stores/touRemediation';
-import { httpRequest, typedFetch, problemFetch, ProblemError, HttpBodyTransportError, type TransportError } from '$lib/http';
+import { fetchAttachmentRange, httpRequest, typedFetch, problemFetch, ProblemError, HttpBodyTransportError, type TransportError } from '$lib/http';
 import { composeStore } from '$lib/stores/compose';
 import {
 	DRAFT_RECOVERY_STORAGE_KEY,
@@ -943,5 +943,54 @@ describe('httpRequest 401 draft recovery & session_expired redirect (A5 #697)', 
 		} finally {
 			trap.restore();
 		}
+	});
+});
+
+describe('native attachment transport', () => {
+	afterEach(() => {
+		vi.unstubAllGlobals();
+		delete window.setjoinNative;
+	});
+	const sha = 'a'.repeat(64);
+	const path = '/mail-attachment/' + sha;
+	const etag = '"' + sha + '"';
+	const origin = 'https://enrolled.example';
+
+	it('uses the enrolled gateway and native cookie digest for the packaged renderer', async () => {
+		vi.stubGlobal('location', new URL('file:///application/webmail/index.html'));
+		const sign = vi.fn(async () => 'bound-proof');
+		vi.mocked(peekDpopKey).mockResolvedValue({ jwk: {}, sign });
+		const read = vi.fn().mockResolvedValue(new Uint8Array([2]));
+		window.setjoinNative = { version: 1, capabilities: [], attachmentTransfer: {
+			context: async () => ({ origin, ath: 'cookie-digest' }), read, cancel: vi.fn(),
+		} } as unknown as NonNullable<Window['setjoinNative']>;
+		const wire = vi.fn();
+		vi.stubGlobal('fetch', wire);
+		await expect(fetchAttachmentRange('7', sha, 2, 1, 1, new AbortController().signal))
+			.resolves.toEqual(new Uint8Array([2]));
+		expect(sign).toHaveBeenCalledWith('POST', origin + '/api/mail/attachment-transfer-token', { hash: 'cookie-digest' });
+		expect(read).toHaveBeenCalledWith(expect.any(String), origin,
+			{ accountId: '7', sha, size: 2, start: 1, length: 1 }, 'bound-proof');
+		expect(wire).not.toHaveBeenCalled();
+	});
+
+	it('mint uses the hosted session transport and bytes use only the hash-bound bearer', async () => {
+		vi.stubGlobal('location', new URL(origin));
+		const sign = vi.fn(async () => 'session-proof');
+		vi.mocked(peekDpopKeySync).mockReturnValue({ jwk: {}, sign });
+		const wire = vi.fn().mockResolvedValueOnce(Response.json({ token: 'scoped', sha256: sha, path, size: '2', etag }))
+			.mockResolvedValueOnce(new Response(new Uint8Array([2]), {
+				status: 206, headers: { ETag: etag, 'Content-Range': 'bytes 1-1/2' },
+			}));
+		vi.stubGlobal('fetch', wire);
+		await fetchAttachmentRange('7', sha, 2, 1, 1, new AbortController().signal);
+		const [[mint, mintInit], [url, getInit]] = wire.mock.calls;
+		expect(mint).toBe('/api/mail/attachment-transfer-token');
+		expect(mintInit.credentials).toBe('include');
+		expect(new Headers(mintInit.headers).get('DPoP')).toBe('session-proof');
+		expect(url).toBe(origin + path);
+		expect(getInit).toMatchObject({ credentials: 'omit', redirect: 'error',
+			headers: { Authorization: 'Bearer scoped', Range: 'bytes=1-1', 'If-Range': etag } });
+		expect(new Headers(getInit.headers).has('DPoP')).toBe(false);
 	});
 });

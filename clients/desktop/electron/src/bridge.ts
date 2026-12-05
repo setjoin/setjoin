@@ -5,6 +5,8 @@
 //! `webmail/src/lib/native/types.ts` — including Model M OS-keystore open
 //! (`vault.open()`), `vault.unlockBiometric → honest false`, `vault.isEnrolled → honest false`.
 
+import type { AttachmentTransferBridge } from '../../../../webmail/src/lib/native/types';
+
 export const BRIDGE_VERSION = 1;
 
 /** Version of the `vault.*` sub-shape, independent of BRIDGE_VERSION (Model M
@@ -148,6 +150,13 @@ export function buildBridge(invoke: Invoke) {
         ),
       wipe: (appKey: string) => invoke("db_wipe", appKey) as Promise<void>,
     },
+
+    attachmentTransfer: {
+      context: () => invoke('attachment_transfer_context') as Promise<{ origin: string; ath: string }>,
+      read: (id, origin, range, proof?: string) =>
+        invoke('attachment_transfer_read', id, origin, range, proof) as Promise<Uint8Array>,
+      cancel: (id) => invoke('attachment_transfer_cancel', id) as Promise<void>,
+    } satisfies AttachmentTransferBridge,
 
     recoveryBlob: {
       writeBegin: (sha256: string, size: number) =>

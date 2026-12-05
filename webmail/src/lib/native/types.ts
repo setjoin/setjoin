@@ -1,3 +1,5 @@
+import type { AttachmentRange } from '../offline/attachmentRange';
+
 export const BRIDGE_VERSION = 1;
 
 /**
@@ -311,6 +313,13 @@ export interface RecoveryBlobBridge {
   ref(sha256: string): Promise<number>;
   unref(sha256: string): Promise<number>;
 }
+/** Main pins both requests to the enrolled gateway and keeps its session cookie private. */
+export interface AttachmentTransferBridge {
+  context(): Promise<{ origin: string; ath: string }>;
+  read(id: string, origin: string, range: AttachmentRange, proof?: string): Promise<Uint8Array>;
+  cancel(id: string): Promise<void>;
+}
+
 /** The contract a native shell injects as `window.setjoinNative`. Versioned: bump BRIDGE_VERSION on breaking change. */
 export interface SetjoinNativeBridge {
   readonly version: number;
@@ -333,6 +342,7 @@ export interface SetjoinNativeBridge {
   db?: OfflineDbBridge;
   /** Present only on native shells that ship encrypted, resumable recovery bytes. */
   recoveryBlob?: RecoveryBlobBridge;
+  attachmentTransfer?: AttachmentTransferBridge;
   /** Drive P2's FolderMirror control surface — advertised ONLY by the
    *  Electron desktop shell. See `DriveMirrorBridge`'s doc comment for the auth story. */
   driveMirror?: DriveMirrorBridge;

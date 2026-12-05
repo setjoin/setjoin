@@ -32,6 +32,7 @@ import { appKeyDbFile, makeDbHandlers } from "./handlers/db";
 import type { HandlerMap } from "./handlers/db";
 import { makeDriveHandlers } from "./handlers/drive";
 import type { DriveConfinement, DriveTokenOwner } from "./handlers/drive";
+import { makeAttachmentTransferHandlers } from "./handlers/attachmentTransfer";
 import { makeRecoveryBlobHandlers } from "./handlers/recoveryBlob";
 import { makeOsHandlers } from "./handlers/os";
 import { makeMamHandlers } from "./mam";
@@ -348,6 +349,7 @@ function createWindow(): void {
 		registerHandlers(makeSecureStoreHandlers(native));
 		registerHandlers(makeDbHandlers(native, userDataDir));
 		registerHandlers(makeRecoveryBlobHandlers(native));
+		registerHandlers(makeAttachmentTransferHandlers(native, session.defaultSession));
 		// Trusted wiring (Astra item 3): the confinement provider is consulted per
 		// call — production is NOT permanently empty; it widens when the mirror
 		// service is constructed below and when drive_mirror_configure arrives.

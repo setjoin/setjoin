@@ -96,6 +96,17 @@ function loadEnrolment(native: NativeBinding): Enrolment | null {
 	return { serverUrl, deviceId, hmacSecret };
 }
 
+/** The paired gateway is held in the native-only enrollment namespace. */
+export function enrolledGatewayOrigin(native: NativeBinding): string {
+	const enrollment = loadEnrolment(native);
+	if (!enrollment || native.mamIsWiped()) throw new Error('native attachment enrollment unavailable');
+	const url = new URL(enrollment.serverUrl);
+	if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash) {
+		throw new Error('invalid enrolled gateway');
+	}
+	return url.origin;
+}
+
 /** Injected effects: HTTP + storage-clear (electron session in production). */
 export interface MamDeps {
 	/** Defaults to the global fetch (Node 26). Injectable for tests. */
