@@ -531,7 +531,18 @@ app.on("window-all-closed", () => {
 	if (process.platform !== "darwin" && !mirrorService?.isRunning()) app.quit();
 });
 
-app.on("before-quit", () => {
-	mamLifecycleOwner?.stop();
-	void mirrorService?.stop();
+let mirrorShutdown: Promise<void> | undefined;
+app.on("before-quit", event => {
+	if (!mirrorService) {
+		mamLifecycleOwner?.stop();
+		return;
+	}
+	event.preventDefault();
+	mirrorShutdown ??= mirrorService.stop().then(() => {
+		mirrorService = undefined;
+		app.quit();
+	}).catch(error => {
+		mirrorShutdown = undefined;
+		console.error("Drive mirror shutdown failed", error);
+	});
 });

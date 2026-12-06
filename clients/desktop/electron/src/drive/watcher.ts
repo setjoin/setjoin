@@ -12,6 +12,10 @@ import * as path from 'node:path';
 import { isIgnoredName } from '../../../../../webmail/src/lib/drive/sync/names.js';
 import type { LocalChange } from '../../../../../webmail/src/lib/drive/sync/types.js';
 
+export function isIgnoredMirrorName(name: string): boolean {
+	return name.toLowerCase() === '.setjoin-quarantine' || isIgnoredName(name);
+}
+
 export interface WatcherDeps {
 	root: string;
 	onChange: (c: LocalChange) => void;
@@ -20,6 +24,7 @@ export interface WatcherDeps {
 }
 
 export class MirrorWatcher {
+	private flushing = new Set<Promise<void>>();
 	private sub: parcelWatcher.AsyncSubscription | null = null;
 	private pending = new Map<string, ReturnType<typeof setTimeout>>();
 	/** @parcel/watcher reports realpath'd event paths (e.g. macOS /private/var/...
@@ -38,19 +43,20 @@ export class MirrorWatcher {
 			for (const ev of events) {
 				const relPath = path.relative(this.realRoot, ev.path).split(path.sep).join('/');
 				if (!relPath || relPath.startsWith('..')) continue;
-				if (relPath.split('/').some(isIgnoredName)) continue;
+				if (relPath.split('/').some(isIgnoredMirrorName)) continue;
 				this.schedule(relPath);
 			}
 		});
 	}
 
-	async stop(): Promise<void> {
+	async stop(): Promise<string[]> {
+		await this.sub?.unsubscribe();
+		this.sub = null;
+		const unsettled = [...this.pending.keys()];
 		for (const t of this.pending.values()) clearTimeout(t);
 		this.pending.clear();
-		if (this.sub) {
-			await this.sub.unsubscribe();
-			this.sub = null;
-		}
+		await Promise.all(this.flushing);
+		return unsettled;
 	}
 
 	private schedule(relPath: string): void {
@@ -60,7 +66,9 @@ export class MirrorWatcher {
 			relPath,
 			setTimeout(() => {
 				this.pending.delete(relPath);
-				void this.flush(relPath);
+				const job = this.flush(relPath);
+				this.flushing.add(job);
+				void job.finally(() => this.flushing.delete(job));
 			}, this.deps.settleMs ?? 750)
 		);
 	}

@@ -171,7 +171,17 @@ describe("main.ts IPC registration on macOS reactivation (C6)", () => {
     expect(mamOwner.pause).toHaveBeenCalledTimes(1);
     expect(mamOwner.resume).toHaveBeenCalledTimes(1);
 
-    (appListeners["before-quit"] ?? [])[0]?.();
+    const beforeQuit = appListeners["before-quit"][0];
+    const pending = { preventDefault: vi.fn() };
+    beforeQuit(pending);
+    beforeQuit(pending);
+    expect(pending.preventDefault).toHaveBeenCalledTimes(2);
+    expect(app.quit).not.toHaveBeenCalled();
+    await flushMicrotasks();
+    expect(app.quit).toHaveBeenCalledOnce();
+    const ready = { preventDefault: vi.fn() };
+    beforeQuit(ready);
+    expect(ready.preventDefault).not.toHaveBeenCalled();
     expect(mamOwner.stop).toHaveBeenCalledTimes(1);
   });
 });

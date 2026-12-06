@@ -8,7 +8,7 @@
 import * as fsp from 'node:fs/promises';
 import * as path from 'node:path';
 import { DriveApiError, DriveHttp } from '../../../../../webmail/src/lib/drive/sync/protocol.js';
-import { applySchema, SqlMirrorIndex } from '../../../../../webmail/src/lib/drive/sync/schema.js';
+import { applySchema, SqlMirrorIndex, type WatchScope } from '../../../../../webmail/src/lib/drive/sync/schema.js';
 import { SyncEngine } from '../../../../../webmail/src/lib/drive/sync/engine.js';
 import { isOfficeEditPath } from '../../../../../webmail/src/lib/drive/sync/names.js';
 import type { DbLike, FetchLike, LocalChange, LockRow } from '../../../../../webmail/src/lib/drive/sync/types.js';
@@ -110,6 +110,8 @@ interface SpaceRuntime {
 	lastSyncMs: number | null;
 	lastPolledAtMs: number;
 	verifyBeforeNextPass: boolean;
+	replayStoppedChanges: boolean;
+	watchScope: WatchScope | null;
 	manualResyncRequested: boolean;
 	pendingFullRevocationVerify: ScopeRevokedEvent | null;
 	aclMode: 'acl';
@@ -162,6 +164,7 @@ export class MirrorService {
 	/** Explicit running state independent of whether pollTimer is temporarily
 	 *  slowed/suspended while renderer wakeup bridge is connected (#555). */
 	private running = false;
+	private readonly shutdown = new AbortController();
 	private wakeupConnectedAll = false;
 	private wakeupConnectedSpaces = new Set<number>();
 	private pollTimer: ReturnType<typeof setInterval> | null = null;
@@ -249,7 +252,7 @@ export class MirrorService {
 		const stat = await fsp.lstat(absolute);
 		if (!stat.isFile() || stat.isSymbolicLink()) throw new Error('office-local: path is not a regular file');
 		if (!this.token) throw new Error('office-local: authorization is unavailable');
-		const auth = await this.deps.fetchFn(
+		const auth = await this.fetch(
 			`${this.serverOrigin}/api/drive/files/${nodeId}/office/local-open`,
 			{
 				method: 'POST',
@@ -517,6 +520,7 @@ export class MirrorService {
 	// ── lifecycle ────────────────────────────────────────────────────────────
 
 	async stop(): Promise<void> {
+		this.shutdown.abort();
 		this.running = false;
 		this.wakeupConnectedAll = false;
 		this.wakeupConnectedSpaces.clear();
@@ -525,10 +529,19 @@ export class MirrorService {
 		this.activePollIntervalMs = null;
 		for (const timer of this.busyRetryTimers.values()) clearTimeout(timer);
 		this.busyRetryTimers.clear();
+		const runningSteps = this.syncCoordinator.flush();
 		for (const unsub of this.adapterUnsubs.values()) unsub();
 		this.adapterUnsubs.clear();
 		this.syncCoordinator.dispose();
-		for (const rt of this.spaces.values()) await rt.mirror.stop();
+		await runningSteps;
+		for (const rt of this.spaces.values()) {
+			// An expired bearer can still checkpoint the authenticated runtime's
+			// local work. Replaying it will require a new admitted session.
+			const scope = this.token === null && rt.watchScope?.serverOrigin === this.serverOrigin
+				? rt.watchScope : this.currentWatchScope(rt);
+			const unfinished = await rt.mirror.stop(scope !== null);
+			if (scope) await this.index?.saveStoppedWatchPaths(scope, unfinished);
+		}
 		for (const abs of this.readOnlyApplied) {
 			await fsp.chmod(abs, 0o644).catch(() => {}); // best-effort -- the process is shutting down regardless
 		}
@@ -559,10 +572,17 @@ export class MirrorService {
 		}
 	}
 
+	private fetch(input: string, init?: RequestInit): Promise<Response> {
+		const shutdown = this.shutdown.signal;
+		shutdown.throwIfAborted();
+		const signal = init?.signal ? AbortSignal.any([shutdown, init.signal]) : shutdown;
+		return this.deps.fetchFn(input, { ...init, signal });
+	}
+
 	private makeHttp(): DriveHttp {
 		const fetchFn: FetchLike = async (input, init) => {
 			if (!this.token) throw new Error('drive: no auth token (waiting on refreshToken)');
-			return this.deps.fetchFn(input, {
+			return this.fetch(input, {
 				...init,
 				headers: { ...(init?.headers ?? {}), Authorization: `Bearer ${this.token}` },
 			});
@@ -588,6 +608,8 @@ export class MirrorService {
 		}
 		if (!this.token) return; // can't resolve space names / auth engines yet
 
+		const checkedToken = this.token;
+		const checkedOrigin = this.serverOrigin;
 		const probe = this.makeHttp();
 		let remote: Array<{ id: number; name: string; aclMode: 'acl' }>;
 		try {
@@ -595,6 +617,8 @@ export class MirrorService {
 		} catch {
 			return; // transient -- next poll/refreshToken retries
 		}
+		if (this.shutdown.signal.aborted || this.token !== checkedToken || this.serverOrigin !== checkedOrigin) return;
+		const userId = this.selfUserId();
 		const remoteById = new Map(remote.map((s) => [s.id, s]));
 
 		for (const cfg of this.pendingSpaces) {
@@ -641,6 +665,8 @@ export class MirrorService {
 				lastSyncMs: null,
 				lastPolledAtMs: 0,
 				verifyBeforeNextPass: false,
+				replayStoppedChanges: remoteSpace !== undefined,
+				watchScope: userId === null ? null : { serverOrigin: checkedOrigin, userId, spaceId: cfg.spaceId, root },
 				manualResyncRequested: false,
 				pendingFullRevocationVerify: null,
 				aclMode: 'acl',
@@ -765,6 +791,8 @@ export class MirrorService {
 				this.adapterUnsubs.get(rt.spaceId)?.();
 				this.adapterUnsubs.delete(rt.spaceId);
 				await rt.mirror.stop();
+				const scope = this.currentWatchScope(rt);
+				if (scope) await this.index?.discardStoppedWatchPaths(scope);
 				const purged = await rt.engine.purgeSpaceLocal();
 				if (purged.busy > 0) {
 					this.scheduleBusyRevocationRetry(rt.spaceId, rt.engine);
@@ -810,7 +838,7 @@ export class MirrorService {
 	}
 
 	private startPollLoop(): void {
-		if (this.running) return;
+		if (this.running || this.shutdown.signal.aborted) return;
 		this.running = true;
 		this.reschedulePollTimer();
 		void this.pollOnce();
@@ -857,11 +885,18 @@ export class MirrorService {
 		let hasMore = false;
 		try {
 			exec?.fence?.assertCommitAllowed();
-			const changesBeforeScan = rt.mirror.drainLocalChanges() as LocalChange[];
-			for (const c of changesBeforeScan) await rt.engine.onLocalChange(c);
+			const intake = async (change: LocalChange) => {
+				exec?.fence?.assertCommitAllowed();
+				await rt.engine.onLocalChange(change);
+			};
+			const scope = this.currentWatchScope(rt);
+			if (rt.replayStoppedChanges && scope) {
+				await rt.mirror.replayStoppedChanges(scope, intake);
+				rt.replayStoppedChanges = false;
+			}
+			const changesBeforeScan = await rt.mirror.consumeLocalChanges(intake);
 			await rt.mirror.scanLocal();
-			const changesAfterScan = rt.mirror.drainLocalChanges() as LocalChange[];
-			for (const c of changesAfterScan) await rt.engine.onLocalChange(c);
+			const changesAfterScan = await rt.mirror.consumeLocalChanges(intake);
 			await this.maybeSoftCheckout(rt, [...changesBeforeScan, ...changesAfterScan]);
 			const res = await rt.engine.syncOnce(exec);
 			processed = Math.max(
@@ -945,8 +980,13 @@ export class MirrorService {
 		}
 	}
 
+	private currentWatchScope(rt: SpaceRuntime): WatchScope | null {
+		const scope = rt.watchScope;
+		return scope && scope.serverOrigin === this.serverOrigin && scope.userId === this.selfUserId() ? scope : null;
+	}
+
 	/** Decodes the `uid` claim off the current bearer JWT for chmod
-	 *  self-exclusion. Informational only — the server enforces the lock
+	 *  self-exclusion and the local recovery namespace. The authenticated server enforces the lock
 	 *  regardless (LR-6), so a malformed/foreign token just means every hard
 	 *  lock chmods (the safe default: never silently skip a real foreign
 	 *  lock because self-identity was unknown). */
@@ -996,7 +1036,7 @@ export class MirrorService {
 		const margin = this.deps.renewMarginMs ?? 30 * 60 * 1000;
 		if (Date.now() < this.tokenExpiresAt - margin) return;
 		try {
-			const res = await this.deps.fetchFn(`${this.serverOrigin}/api/drive/native-token`, {
+			const res = await this.fetch(`${this.serverOrigin}/api/drive/native-token`, {
 				method: 'POST',
 				headers: { Authorization: `Bearer ${this.token}` },
 			});
@@ -1005,6 +1045,7 @@ export class MirrorService {
 			this.token = body.token;
 			this.tokenExpiresAt = Date.parse(body.expiresAt);
 		} catch {
+			if (this.shutdown.signal.aborted) return;
 			this.token = null;
 			this.tokenExpiresAt = null;
 		}

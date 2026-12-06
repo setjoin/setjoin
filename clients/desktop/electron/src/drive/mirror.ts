@@ -19,10 +19,10 @@ import type {
 	RevocationOutcome,
 	SyncIssue,
 } from '../../../../../webmail/src/lib/drive/sync/types.js';
-import { dedupeName, isIgnoredName } from '../../../../../webmail/src/lib/drive/sync/names.js';
-import type { SqlMirrorIndex } from '../../../../../webmail/src/lib/drive/sync/schema.js';
+import { dedupeName } from '../../../../../webmail/src/lib/drive/sync/names.js';
+import type { SqlMirrorIndex, WatchScope } from '../../../../../webmail/src/lib/drive/sync/schema.js';
 import { hashFile, readChunk } from './hash.js';
-import { MirrorWatcher } from './watcher.js';
+import { isIgnoredMirrorName, MirrorWatcher } from './watcher.js';
 
 /** The 3 protocol calls FolderMirror makes directly (upload/download bytes) --
  *  a deliberately narrow slice of DriveHttp, mirroring engine.ts's own
@@ -60,7 +60,7 @@ interface DeletedFile {
 
 type MoveCandidate =
 	| ({ kind: 'delete' } & DeletedFile)
-	| { kind: 'upsert'; relPath: string; sha256: string; size: number };
+	| { kind: 'upsert'; relPath: string; sha256: string; size: number; sourceId: number };
 
 class UnsafeMirrorPathError extends Error {}
 
@@ -70,8 +70,11 @@ class UnsafeMirrorPathError extends Error {}
 export class FolderMirror implements MirrorContentStore {
 	private watcher: MirrorWatcher | null = null;
 	private queue: LocalChange[] = [];
+	private stoppedPaths?: string[];
 	private watchJobs = new Map<string, Promise<void>>();
-	private pendingMoves = new Map<string, { event: MoveCandidate; timer: ReturnType<typeof setTimeout> }>();
+	private pendingMoves = new Map<string, MoveCandidate>();
+	private moveWindows = new Map<string, { seen: Map<string, MoveCandidate>; timer: NodeJS.Timeout }>();
+	private settling = new Set<Promise<void>>();
 
 	constructor(private deps: FolderMirrorDeps) {}
 
@@ -207,6 +210,7 @@ export class FolderMirror implements MirrorContentStore {
 	// ── lifecycle: watcher wiring ─────────────────────────────────────────────
 
 	async start(): Promise<void> {
+		this.stoppedPaths = undefined;
 		this.watcher = new MirrorWatcher({
 			root: this.deps.root,
 			onChange: (c) => void this.receiveWatchEvent(c),
@@ -215,12 +219,46 @@ export class FolderMirror implements MirrorContentStore {
 		await this.watcher.start();
 	}
 
-	async stop(): Promise<void> {
-		await this.watcher?.stop();
+	async stop(finishObservedMoves = false): Promise<string[]> {
+		if (this.stoppedPaths) return this.stoppedPaths;
+		const unsettled = await this.watcher?.stop() ?? [];
 		this.watcher = null;
 		await Promise.all(this.watchJobs.values());
-		for (const p of this.pendingMoves.values()) clearTimeout(p.timer);
+		if (finishObservedMoves) {
+			for (const relPath of unsettled) {
+				const change = await this.changeOnDisk(relPath);
+				if (change) await this.handleWatchEvent(change);
+			}
+		}
+		const windows = [...this.moveWindows.values()];
+		for (const window of windows) clearTimeout(window.timer);
+		this.moveWindows.clear();
+		await Promise.all(this.settling);
+		if (finishObservedMoves) {
+			for (const window of windows) await this.finishMoves(window.seen);
+		}
+		this.stoppedPaths = [...new Set([...this.pendingMoves.keys(), ...this.queue.map(c => c.relPath)])];
 		this.pendingMoves.clear();
+		return this.stoppedPaths;
+	}
+
+	/** Recheck observed paths against disk after restart; an unobserved file in
+	 * the same directory is never adopted by this recovery pass. */
+	async replayStoppedChanges(scope: WatchScope, intake: (change: LocalChange) => Promise<void>): Promise<void> {
+		for (const relPath of await this.deps.index.stoppedWatchPaths(scope)) {
+			const change = await this.changeOnDisk(relPath);
+			if (change) await intake(change);
+			await this.deps.index.forgetStoppedWatchPath(scope, relPath);
+		}
+	}
+
+	private async changeOnDisk(relPath: string): Promise<LocalChange | null> {
+		const st = await fsp.lstat(this.absPath(relPath)).catch((error: NodeJS.ErrnoException) => {
+			if (error.code !== 'ENOENT') throw error;
+			return null;
+		});
+		if (st && !st.isFile()) return null;
+		return { relPath, kind: st ? 'upsert' : 'delete' };
 	}
 
 	// ── move/rename pairing (Task 9 rule 4/7) ────────────────────────────────
@@ -240,18 +278,14 @@ export class FolderMirror implements MirrorContentStore {
 	}
 
 	private async handleWatchEvent(c: LocalChange): Promise<void> {
-		const previous = this.pendingMoves.get(c.relPath);
-		if (previous) {
-			clearTimeout(previous.timer);
-			this.pendingMoves.delete(c.relPath);
-		}
+		this.pendingMoves.delete(c.relPath);
 		if (c.kind === 'delete') {
 			const mirror = await this.deps.index.findByPathCI(this.deps.spaceId, c.relPath);
 			if (!mirror || mirror.diskSha256 == null || mirror.diskSize == null) {
 				this.push(c);
 				return;
 			}
-			await this.pairOrHold({
+			this.holdForMove({
 				kind: 'delete', relPath: c.relPath, nodeId: mirror.nodeId,
 				sha256: mirror.diskSha256, size: mirror.diskSize,
 				baseVersionId: mirror.baseVersionId, materializedOfVersion: mirror.materializedOfVersion,
@@ -271,26 +305,63 @@ export class FolderMirror implements MirrorContentStore {
 			this.push(c);
 			return;
 		}
-		await this.pairOrHold({ kind: 'upsert', relPath: c.relPath, sha256, size });
-	}
-
-	/** Watch backends can deliver the destination before the source. Only
-	 * creations that match indexed content need to wait for a possible delete. */
-	private async pairOrHold(event: MoveCandidate): Promise<void> {
-		for (const pending of this.pendingMoves.values()) {
-			const other = pending.event;
-			if (other.kind === event.kind || other.sha256 !== event.sha256 || other.size !== event.size) continue;
-			clearTimeout(pending.timer);
-			this.pendingMoves.delete(other.relPath);
-			if (event.kind === 'delete') await this.pairAsMoveOrRename(event, other.relPath);
-			else if (other.kind === 'delete') await this.pairAsMoveOrRename(other, event.relPath);
+		const missing = [];
+		for (const row of candidates) {
+			if (await this.sourceMissing(row.relPath)) missing.push(row.nodeId);
+		}
+		if (missing.length !== 1) {
+			this.push(c);
 			return;
 		}
+		this.holdForMove({ kind: 'upsert', relPath: c.relPath, sha256, size, sourceId: missing[0] });
+	}
+
+	private async sourceMissing(relPath: string): Promise<boolean> {
+		try {
+			await fsp.lstat(this.absPath(relPath));
+			return false;
+		} catch (error) {
+			return (error as NodeJS.ErrnoException).code === 'ENOENT';
+		}
+	}
+
+	/** Wait for the complete set of matching observations. Assigning the first
+	 * equal file would transfer the original node's identity to an arbitrary copy. */
+	private holdForMove(event: MoveCandidate): void {
+		this.pendingMoves.set(event.relPath, event);
+		const key = `${event.sha256}:${event.size}`;
+		const open = this.moveWindows.get(key);
+		if (open) {
+			open.seen.set(event.relPath, event);
+			open.timer.refresh();
+			return;
+		}
+		const seen = new Map([[event.relPath, event]]);
 		const timer = setTimeout(() => {
-			this.pendingMoves.delete(event.relPath);
-			this.push({ kind: event.kind, relPath: event.relPath });
+			this.moveWindows.delete(key);
+			const job = this.finishMoves(seen);
+			this.settling.add(job);
+			void job.finally(() => this.settling.delete(job));
 		}, this.deps.movePairMs ?? 5000);
-		this.pendingMoves.set(event.relPath, { event, timer });
+		this.moveWindows.set(key, { seen, timer });
+	}
+
+	private async finishMoves(seen: Map<string, MoveCandidate>): Promise<void> {
+		const current = () => [...seen.values()].filter(e => this.pendingMoves.get(e.relPath) === e);
+		const snapshot = current();
+		const removed = snapshot.find(e => e.kind === 'delete');
+		const added = snapshot.find(e => e.kind === 'upsert');
+		// An edit supersedes its path's observation but cannot erase historical
+		// ambiguity and make the other copy the original node retroactively.
+		const unique = seen.size === 2 && removed && added && removed.nodeId === added.sourceId;
+		const stillMissing = unique && await this.sourceMissing(removed.relPath);
+		const active = current();
+		for (const event of active) this.pendingMoves.delete(event.relPath);
+		if (stillMissing && active.length === 2) {
+			await this.pairAsMoveOrRename(removed, added.relPath);
+		} else {
+			for (const { kind, relPath } of active) this.push({ kind, relPath });
+		}
 	}
 
 	private async resolveParentId(relPath: string): Promise<number | null | undefined> {
@@ -314,7 +385,8 @@ export class FolderMirror implements MirrorContentStore {
 		if (oldDir !== newDir) {
 			const newParentId = await this.resolveParentId(newRelPath);
 			if (newParentId === undefined) {
-				this.push({ kind: 'upsert', relPath: newRelPath }); // unknown parent -- can't express a move yet
+				this.push({ kind: 'delete', relPath: oldRow.relPath });
+				this.push({ kind: 'upsert', relPath: newRelPath }); // unknown parent -- preserve both observations
 				return;
 			}
 			await this.deps.index.enqueue(this.deps.spaceId, 'move', { nodeId: oldRow.nodeId, newParentId });
@@ -686,6 +758,22 @@ export class FolderMirror implements MirrorContentStore {
 		return out;
 	}
 
+	/** Leave unacknowledged observations available for a later pass or shutdown. */
+	async consumeLocalChanges(intake: (change: LocalChange) => Promise<void>): Promise<LocalChange[]> {
+		const batch = this.drainLocalChanges();
+		let applied = 0;
+		try {
+			for (const change of batch) {
+				await intake(change);
+				applied++;
+			}
+		} catch (err) {
+			this.queue = batch.slice(applied).concat(this.queue);
+			throw err;
+		}
+		return batch;
+	}
+
 	// ── lifecycle: startup reconcile + full re-verify ────────────────────────
 
 	private async walkDisk(cb: (relPath: string, abs: string) => Promise<void>): Promise<void> {
@@ -697,7 +785,7 @@ export class FolderMirror implements MirrorContentStore {
 				return;
 			}
 			for (const e of entries) {
-				if (isIgnoredName(e.name)) continue;
+				if (isIgnoredMirrorName(e.name)) continue;
 				const rel = prefix ? `${prefix}/${e.name}` : e.name;
 				const abs = path.join(dir, e.name);
 				if (e.isDirectory()) {

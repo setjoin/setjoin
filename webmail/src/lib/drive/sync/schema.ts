@@ -206,6 +206,18 @@ const LEGACY_CURSOR_KEY = (spaceId: number) => `cursor:${spaceId}`;
 const SYNC_STATE_KEY = (spaceId: number) => `sync-v2:${spaceId}`;
 const ROOT_CAPS_KEY = (spaceId: number) => `root-caps:${spaceId}`;
 
+export interface WatchScope {
+	serverOrigin: string;
+	userId: number;
+	spaceId: number;
+	root: string;
+}
+
+function watchKey(scope: WatchScope, includeRoot: boolean): string {
+	const space = `watch:${encodeURIComponent(scope.serverOrigin)}:${scope.userId}:${scope.spaceId}:`;
+	return includeRoot ? `${space}${encodeURIComponent(scope.root)}:` : space;
+}
+
 export class SqlMirrorIndex {
 	constructor(private db: DbLike) {}
 
@@ -242,6 +254,28 @@ export class SqlMirrorIndex {
 		const rows = await this.db.query<{ v: string }>(`SELECT v FROM dc_meta WHERE k = ?`, [ROOT_CAPS_KEY(spaceId)]);
 		return rows.length > 0 ? (JSON.parse(rows[0].v) as string[]) : [];
 	}
+	/** Unfinished desktop watcher paths at orderly shutdown. Each path is
+	 * independent so replay can acknowledge it after ACL-aware intake succeeds. */
+	async saveStoppedWatchPaths(scope: WatchScope, paths: string[]): Promise<void> {
+		if (paths.length) {
+			await this.db.exec('INSERT OR IGNORE INTO dc_meta(k,v) SELECT ? || value,value FROM json_each(?)',
+				[watchKey(scope, true), JSON.stringify(paths)]);
+		}
+	}
+
+	async stoppedWatchPaths(scope: WatchScope): Promise<string[]> {
+		const rows = await this.db.query<{ v: string }>('SELECT v FROM dc_meta WHERE instr(k,?)=1 ORDER BY k', [watchKey(scope, true)]);
+		return rows.map(row => row.v);
+	}
+
+	async forgetStoppedWatchPath(scope: WatchScope, relPath: string): Promise<void> {
+		await this.db.exec('DELETE FROM dc_meta WHERE k=?', [watchKey(scope, true) + relPath]);
+	}
+
+	async discardStoppedWatchPaths(scope: WatchScope): Promise<void> {
+		await this.db.exec('DELETE FROM dc_meta WHERE instr(k,?)=1', [watchKey(scope, false)]);
+	}
+
 	private txTail: Promise<void> = Promise.resolve();
 
 	async begin(): Promise<void> { await this.db.exec('BEGIN'); }
