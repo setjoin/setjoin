@@ -140,6 +140,9 @@ async fn policy_runtime_admits_valid_jwt_and_refreshes_denylist_revocation() {
         "valid ES256 JWT must be admitted with live PolicyDenylist"
     );
 
+    // Allow the periodic denylist refresh tick to run before Postgres writes a revocation.
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
     owner
         .execute(
             "INSERT INTO session_revocations(user_id, scope, not_before, expires_at, reason) \
@@ -164,7 +167,7 @@ async fn policy_runtime_admits_valid_jwt_and_refreshes_denylist_revocation() {
     .expect("denylist refresh tick must revoke cached JWT");
     assert!(revoked);
 
-    let _ = stop_tx.send(true);
+    drop(stop_tx);
     tokio::time::sleep(Duration::from_millis(20)).await;
     runtime.shutdown().await;
     let _ = owner

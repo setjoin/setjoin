@@ -65,19 +65,10 @@ impl Observer {
         let Ok(Ok(output)) = state else {
             return Some("unknown");
         };
-        let props = String::from_utf8_lossy(&output.stdout);
-        if !output.status.success() || !props.lines().any(|s| s == "LoadState=loaded") {
-            return Some("unknown");
-        }
-        Some(
-            if props.lines().any(|s| s == "ActiveState=active")
-                && props.lines().any(|s| s == "SubState=running")
-            {
-                "ready"
-            } else {
-                "unavailable"
-            },
-        )
+        Some(classify_egress_unit(
+            output.status.success(),
+            &output.stdout,
+        ))
     }
 
     async fn sample(&self, pool: &WorkerPool) -> Result<(), String> {
@@ -149,4 +140,88 @@ async fn observe(
             "unavailable"
         },
     )
+}
+
+fn classify_egress_unit(success: bool, stdout: &[u8]) -> &'static str {
+    let props = String::from_utf8_lossy(stdout);
+    if !success || !props.lines().any(|s| s == "LoadState=loaded") {
+        return "unknown";
+    }
+    if props.lines().any(|s| s == "ActiveState=active")
+        && props.lines().any(|s| s == "SubState=running")
+    {
+        "ready"
+    } else {
+        "unavailable"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn observe_and_egress_status_cover_sidecar_branches() {
+        assert_eq!(observe(false, async { Ok(()) }).await, None);
+        assert_eq!(observe(true, async { Ok(()) }).await, Some("ready"));
+        assert_eq!(observe(true, async { Err(()) }).await, Some("unavailable"));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            for (status, body) in [("500 Internal Server Error", "{}"), ("200 OK", "{}")] {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+        let media = LiveKit::new("devkey", "secret", &format!("http://{addr}"), true, false);
+        let obs = Observer {
+            media,
+            valkey_password: None,
+        };
+        assert_eq!(obs.egress_status().await, Some("unavailable"));
+        // 200 ListEgress proceeds into systemctl show inspection (host-dependent outcome).
+        assert!(matches!(
+            obs.egress_status().await,
+            Some("ready" | "unavailable" | "unknown")
+        ));
+        let _ = srv.await;
+
+        for (success, stdout, expected) in [
+            (
+                false,
+                b"LoadState=loaded\nActiveState=active\nSubState=running\n".as_slice(),
+                "unknown",
+            ),
+            (
+                true,
+                b"LoadState=not-found\nActiveState=inactive\nSubState=dead\n".as_slice(),
+                "unknown",
+            ),
+            (
+                true,
+                b"LoadState=loaded\nActiveState=active\nSubState=running\n".as_slice(),
+                "ready",
+            ),
+            (
+                true,
+                b"LoadState=loaded\nActiveState=inactive\nSubState=dead\n".as_slice(),
+                "unavailable",
+            ),
+            (
+                true,
+                b"LoadState=loaded\nActiveState=active\nSubState=exited\n".as_slice(),
+                "unavailable",
+            ),
+        ] {
+            assert_eq!(classify_egress_unit(success, stdout), expected);
+        }
+    }
 }

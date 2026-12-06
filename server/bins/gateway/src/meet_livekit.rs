@@ -958,4 +958,26 @@ mod tests {
         let bare_secure = EgressS3::from_values("s3.example.com:9000", true, "a", "b", "c");
         assert_eq!(bare_secure.endpoint, "https://s3.example.com:9000");
     }
+
+    #[tokio::test]
+    async fn captions_ready_probes_readyz_status() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            for code in ["200 OK", "500 Internal Server Error"] {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 512];
+                let _ = sock.read(&mut buf).await;
+                let resp = format!("HTTP/1.1 {code}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+        let lk = LiveKit::new("k", "s", "http://127.0.0.1:1", false, true)
+            .with_asr(&format!("http://{addr}"), "asr-tok");
+        assert!(lk.captions_ready().await.is_ok());
+        assert!(lk.captions_ready().await.is_err());
+        let _ = srv.await;
+        assert!(lk.captions_ready().await.is_err());
+    }
 }

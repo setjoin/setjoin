@@ -2838,6 +2838,37 @@ async fn agent_access_policy_gate_surface_matrix() {
         .await
         .unwrap();
 
+    // 7b. org_switch_key() and revalidate_agent_grant() cover confirm-time live revalidation.
+    assert_eq!(
+        ProtocolSurface::Agent.org_switch_key(),
+        Some("feature.agent_access")
+    );
+    owner
+        .execute(
+            "UPDATE feature_toggles SET enabled = FALSE WHERE key = 'feature.agent_access'",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        gate.revalidate_agent_grant(alice.user, &grant_id, "mail:read", None)
+            .await,
+        Err(GateDenial::AgentAccessDisabled)
+    ));
+    owner
+        .execute(
+            "UPDATE feature_toggles SET enabled = TRUE WHERE key = 'feature.agent_access'",
+            &[],
+        )
+        .await
+        .unwrap();
+    let reval = gate
+        .revalidate_agent_grant(alice.user, &grant_id, "mail:read", None)
+        .await
+        .expect("revalidate active agent grant");
+    assert_eq!(reval.grant_id, grant_id);
+    assert!(reval.scopes.contains("mail:read"));
+
     // 8. Revoking grant immediately fails closed.
     owner
         .execute(

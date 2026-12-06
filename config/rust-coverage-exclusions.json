@@ -59,6 +59,10 @@
     {
       "pattern": "server/crates/pg/src/lib.rs",
       "reason": "Crate root barrel re-exports only (pub mod / pub use, zero runtime functions); llvm-cov emits no coverage mappings for re-export-only lib.rs"
+    },
+    {
+      "pattern": "server/crates/domains/platform/src/registry_data.rs",
+      "reason": "Pure pub use re-export barrel from setjoin_schema::feature_registry with zero runtime functions; llvm-cov emits no coverage mappings for re-export-only files"
     }
   ],
   "critical": [

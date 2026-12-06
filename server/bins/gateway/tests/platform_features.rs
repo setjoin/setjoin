@@ -136,3 +136,220 @@ fn typed_feature_registry_covers_all_metadata_and_variants() {
     assert!(!registry_digest_payload().is_empty());
     assert_eq!(COMPILED_REGISTRY_DIGEST.len(), 64);
 }
+
+#[tokio::test]
+async fn admin_switches_list_and_update_cover_registry() -> Result<(), common::BoxError> {
+    use http_body_util::BodyExt;
+    use hyper::Request;
+    use serde_json::Value;
+    use setjoin_conformance::{fixture, harness::Db};
+    use setjoin_gateway::{platform::PlatformRoute, Config, Gateway, RouteTable, TrustedProxies};
+    use setjoin_pg::ScopedExecutor;
+    use std::sync::Arc;
+
+    let _serial = platform_oracle::SERIAL.lock().await;
+    let Some(db) = Db::for_case("plat1-http") else {
+        return Ok(());
+    };
+    let owner = db.connect().await?;
+    let a = fixture::account(&owner, "plat-switches-admin").await?;
+    let role = format!("plat-switches-role-{}", a.user);
+    let perms = vec!["system.config", "backup.read"];
+    owner
+        .execute(
+            "INSERT INTO admin_role_groups(name,permissions,domain_scope) VALUES($1,$2,NULL)",
+            &[&role, &perms],
+        )
+        .await?;
+    owner
+        .execute(
+            "INSERT INTO admin_role_assignments(user_id,role_group_id,granted_by,eligible) \
+             SELECT $1,id,$1,false FROM admin_role_groups WHERE name=$2",
+            &[&a.user, &role],
+        )
+        .await?;
+    let prev_tok: Option<bool> = owner
+        .query_opt(
+            "SELECT enabled FROM feature_toggles WHERE key='feature.token_binding'",
+            &[],
+        )
+        .await?
+        .map(|r| r.get(0));
+    owner
+        .execute(
+            "INSERT INTO feature_toggles(key,enabled) VALUES('feature.token_binding',false) \
+             ON CONFLICT(key) DO UPDATE SET enabled=false",
+            &[],
+        )
+        .await?;
+
+    let res = async {
+        let exec = ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4)
+            .expect("app pool")
+            .with_audit_keys("22".repeat(32), String::new());
+        let worker = ScopedExecutor::from_dsn(&db.dsn, 4)
+            .expect("worker pool")
+            .with_audit_keys("22".repeat(32), String::new());
+        let route =
+            PlatformRoute::new(exec, Arc::new(common::recovery_keys()), "mailserver".into())
+                .with_worker(worker)
+                .with_overrides(setjoin_platform::features::Overrides {
+                    dnssec: false,
+                    ..Default::default()
+                });
+        let s3 = common::fake_upstream(|_| async { hyper::Response::new(common::full("")) }).await;
+        let gateway = Gateway::new(
+            Config {
+                upstream: Some(format!("http://{s3}").parse()?),
+                trusted_proxies: TrustedProxies::parse("")?,
+                upstream_header_timeout: setjoin_gateway::proxy::DEFAULT_HEADER_TIMEOUT,
+                edge_limit: None,
+            },
+            RouteTable::proxy_all().with(route),
+        )?
+        .with_inventory(setjoin_gateway::inventory::BUNDLED)?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let srv = tokio::spawn(gateway.serve(listener));
+        let token = platform_oracle::admin_token(a.user);
+
+        // GET /api/admin/switches covers switch_descriptions (all 99 keys), features::switches, and platform::SwitchesList.
+        let req = Request::builder()
+            .method("GET")
+            .uri("/api/admin/switches")
+            .header("host", "mail.test")
+            .header("authorization", format!("Bearer {token}"))
+            .body(common::full(""))?;
+        let resp = common::send(addr, req).await;
+        assert_eq!(resp.status().as_u16(), 200);
+        let body = resp.into_body().collect().await?.to_bytes();
+        let list: Vec<Value> = serde_json::from_slice(&body)?;
+        assert_eq!(list.len(), setjoin_schema::feature_registry::SWITCHES.len());
+        assert!(list.iter().all(|s| {
+            !s["description"].as_str().unwrap_or("").is_empty()
+                && !s["impact"].as_str().unwrap_or("").is_empty()
+        }));
+        let dnssec = list
+            .iter()
+            .find(|s| s["key"] == "feature.dnssec")
+            .expect("feature.dnssec row");
+        assert_eq!(dnssec["gatewaySource"], "environment");
+        assert_eq!(dnssec["gatewayEffective"], false);
+        let tok = list
+            .iter()
+            .find(|s| s["key"] == "feature.token_binding")
+            .expect("feature.token_binding row");
+        assert_eq!(tok["gatewaySource"], "database");
+        assert_eq!(tok["gatewayEffective"], false);
+        assert_eq!(tok["storedEnabled"], false);
+        assert_eq!(
+            tok["defaultEnabled"],
+            setjoin_schema::feature_registry::lookup("feature.token_binding")
+                .expect("feature.token_binding default")
+        );
+
+        // PUT /api/admin/switches/{key} negative + positive paths.
+        for (uri, reason, payload, expect_status, expect_code) in [
+            (
+                "/api/admin/switches/does.not.exist",
+                Some("cov test"),
+                r#"{"enabled":true}"#,
+                404u16,
+                Some("unknown_switch"),
+            ),
+            (
+                "/api/admin/switches/dengbao.sod_mode",
+                Some("cov test"),
+                r#"{"enabled":true}"#,
+                403,
+                Some("protected_feature_key"),
+            ),
+            (
+                "/api/admin/switches/feature.token_binding",
+                None,
+                r#"{"enabled":true}"#,
+                400,
+                None,
+            ),
+            (
+                "/api/admin/switches/feature.token_binding",
+                Some("cov test"),
+                r#"{"enabled":true,"extra":1}"#,
+                400,
+                Some("invalid_request"),
+            ),
+            (
+                "/api/admin/switches/feature.token_binding",
+                Some("cov test"),
+                r#"{"enabled":true}"#,
+                204,
+                None,
+            ),
+        ] {
+            let mut b = Request::builder()
+                .method("PUT")
+                .uri(uri)
+                .header("host", "mail.test")
+                .header("origin", "http://mail.test")
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {token}"));
+            if let Some(r) = reason {
+                b = b.header("x-audit-reason", r);
+            }
+            let resp = common::send(addr, b.body(common::full(payload))?).await;
+            let st = resp.status().as_u16();
+            let raw = resp.into_body().collect().await?.to_bytes();
+            assert_eq!(
+                st,
+                expect_status,
+                "PUT {uri} body={}",
+                String::from_utf8_lossy(&raw)
+            );
+            if let Some(code) = expect_code {
+                let v: Value = serde_json::from_slice(&raw)?;
+                assert_eq!(v["code"], code);
+            }
+        }
+        let updated: bool = owner
+            .query_one(
+                "SELECT enabled FROM feature_toggles WHERE key='feature.token_binding'",
+                &[],
+            )
+            .await?
+            .get(0);
+        assert!(updated);
+        srv.abort();
+        let _ = srv.await;
+        Ok::<_, common::BoxError>(())
+    }
+    .await;
+
+    // Restore touched fixture rows regardless of outcome.
+    if let Some(v) = prev_tok {
+        let _ = owner
+            .execute(
+                "INSERT INTO feature_toggles(key,enabled) VALUES('feature.token_binding',$1) \
+                 ON CONFLICT(key) DO UPDATE SET enabled=$1",
+                &[&v],
+            )
+            .await;
+    } else {
+        let _ = owner
+            .execute(
+                "DELETE FROM feature_toggles WHERE key='feature.token_binding'",
+                &[],
+            )
+            .await;
+    }
+    let _ = owner
+        .execute(
+            "DELETE FROM admin_role_assignments WHERE user_id=$1",
+            &[&a.user],
+        )
+        .await;
+    let _ = owner
+        .execute("DELETE FROM admin_role_groups WHERE name=$1", &[&role])
+        .await;
+    let _ = fixture::remove(&owner, &a).await;
+    res
+}

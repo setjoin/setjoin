@@ -1329,5 +1329,26 @@ mod drive_page_tests {
         let wire = bounded_drive_body(result.clone(), "nodes", bytes).unwrap();
         assert_eq!(serde_json::from_str::<Value>(&wire).unwrap(), prefix);
         assert_eq!(bounded_drive_body(result, "nodes", 1).unwrap_err().0, 413);
+        assert_eq!(
+            bounded_drive_body(json!({"nodes": "not-array"}), "nodes", 1)
+                .unwrap_err()
+                .0,
+            500
+        );
+    }
+
+    #[test]
+    fn drive_page_budget_validates_limit_and_byte_bounds() {
+        let mk = |uri: &str| super::Request::builder().uri(uri).body(crate::Body::default()).unwrap();
+        assert!(super::drive_page_budget(&mk("/api/drive/changes"))
+            .unwrap()
+            .is_none());
+        assert!(super::drive_page_budget(&mk("/api/drive/changes?limit=2")).is_err());
+        assert!(super::drive_page_budget(&mk("/api/drive/changes?limit=0&maxBytes=100")).is_err());
+        assert!(super::drive_page_budget(&mk("/api/drive/changes?limit=2&maxBytes=0")).is_err());
+        let ok = super::drive_page_budget(&mk("/api/drive/changes?limit=2&maxBytes=1024"))
+            .unwrap()
+            .unwrap();
+        assert_eq!((ok.limit, ok.max_bytes), (2, 1024));
     }
 }

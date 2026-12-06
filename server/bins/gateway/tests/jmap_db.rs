@@ -1668,3 +1668,116 @@ db_case!(wave3a_empty_ids_recover_purge_audit_and_identity_selectors, |e| {
     let state2 = doc2["methodResponses"][0][1]["state"].as_str().unwrap();
     assert_ne!(state1, state2, "Identity state advances within the same second");
 });
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn jmap_route_admit_http_enforces_denylist_directly() -> Result<(), BoxError> {
+    let Some(db) = Db::for_case("jmap_route_admit_http_denylist") else {
+        return Ok(());
+    };
+    let _serial = SERIAL.lock().await;
+    let owner = db.connect().await?;
+    let a = fixture::account(&owner, "jmap-admit-http").await?;
+    let key = SigningKey::from_slice(&[0x11; 32]).unwrap();
+    let doc = json!({ "keys": [jwk(KID, &public(&key))] })
+        .to_string()
+        .into_bytes();
+    let jwks = Arc::new(Jwks::with_fetch(Box::new(move || {
+        let doc = doc.clone();
+        Box::pin(async move { Ok(doc) })
+    })));
+    let exec = ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).expect("pool");
+    let worker_db = setjoin_pg::workers::WorkerDatabase::new(&db.dsn).unwrap();
+
+    let res = std::panic::AssertUnwindSafe(async {
+        let mint_token = || {
+            let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
+            use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+            use p256::ecdsa::{signature::Signer, Signature};
+            let h = URL_SAFE_NO_PAD.encode(json!({"alg":"ES256","typ":"JWT","kid":KID}).to_string());
+            let p = URL_SAFE_NO_PAD.encode(
+                json!({
+                    "iss":"mailserver","sub":a.user.to_string(),"uid":a.user,
+                    "typ":"access","aud":["mailserver-gateway"],
+                    "jti":format!("jti-direct-{}", a.user),"fam":format!("fam-direct-{}", a.user),
+                    "iat": now, "exp": now + 300
+                }).to_string()
+            );
+            let sig: Signature = key.sign(format!("{h}.{p}").as_bytes());
+            format!("{h}.{p}.{}", URL_SAFE_NO_PAD.encode(sig.to_bytes()))
+        };
+
+        let call = |denylist: Option<Arc<setjoin_gateway::workers::SessionDenylist>>, tok: String| {
+            let exec = exec.clone();
+            let jwks = jwks.clone();
+            async move {
+                let upstream_hits = Arc::new(AtomicUsize::new(0));
+                let counter = upstream_hits.clone();
+                let upstream = common::fake_upstream(move |_| {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    async {
+                        hyper::Response::builder().status(299).body(full("go")).unwrap()
+                    }
+                }).await;
+                let route = JmapRoute(Arc::new(JmapCommands {
+                    services: None,
+                    worker: None,
+                    denylist,
+                    exec,
+                    keys: jwks,
+                    issuer: "mailserver".into(),
+                }));
+                let gw = common::gateway_limited(
+                    upstream,
+                    RouteTable::proxy_all().with(route),
+                    EdgeLimit::for_front_door(Limiter::new(600, 60)),
+                ).await;
+                let req = Request::builder()
+                    .method("POST")
+                    .uri("/jmap")
+                    .header("host", "mail.test")
+                    .header("origin", "http://mail.test")
+                    .header("authorization", format!("Bearer {tok}"))
+                    .header("content-type", "application/json")
+                    .body(full(r#"{"using":["urn:ietf:params:jmap:core"],"methodCalls":[]}"#))
+                    .unwrap();
+                let status = common::send(gw, req).await.status().as_u16();
+                let hit = upstream_hits.load(Ordering::SeqCst) > 0;
+                (status, hit)
+            }
+        };
+
+        let tok = mint_token();
+        // 1. denylist = None -> 401
+        assert_eq!(call(None, tok.clone()).await, (401, false));
+        // 2. cold unloaded denylist -> 401
+        let cold = Arc::new(setjoin_gateway::workers::SessionDenylist::new(worker_db.clone()));
+        assert_eq!(call(Some(cold.clone()), tok.clone()).await, (401, false));
+        // 3. revoked token on loaded denylist -> 401
+        owner.query_typed(
+            "INSERT INTO session_revocations(user_id,scope,jti,not_before,reason,expires_at) VALUES ($1,'jti',$2,now(),'direct test',now()+interval '1 hour')",
+            &[(&a.user, Type::INT8), (&format!("jti-direct-{}", a.user), Type::TEXT)],
+        ).await.unwrap();
+        cold.refresh_once().await.unwrap();
+        assert_eq!(call(Some(cold), tok.clone()).await, (401, false));
+        // 4. clean loaded denylist admits valid token -> 200 without hitting upstream.
+        // Note: the 503 fallback for out-of-range iat (`jiff::Timestamp::from_second`)
+        // is omitted because `crate::deny::admit` validates JWT claims first and may
+        // reject extreme/future `iat` with 401 before `admit_http` reaches that check.
+        let loaded_clean = Arc::new(setjoin_gateway::workers::SessionDenylist::new(
+            setjoin_pg::workers::WorkerDatabase::new(&db.dsn).unwrap(),
+        ));
+        owner.query_typed("DELETE FROM session_revocations WHERE user_id=$1", &[(&a.user, Type::INT8)]).await.unwrap();
+        loaded_clean.refresh_once().await.unwrap();
+        assert_eq!(call(Some(loaded_clean), tok).await, (200, false));
+        Ok::<_, BoxError>(())
+    }).await;
+
+    let _ = owner
+        .query_typed(
+            "DELETE FROM session_revocations WHERE user_id=$1",
+            &[(&a.user, Type::INT8)],
+        )
+        .await;
+    let _ = fixture::remove(&owner, &a).await;
+    res
+}

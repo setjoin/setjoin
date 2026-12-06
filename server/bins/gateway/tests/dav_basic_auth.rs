@@ -663,6 +663,34 @@ async fn dav_and_drive_native_basic_auth_runtime_gates() -> Result<(), BoxError>
             send_request(caldav_addr, "OPTIONS", "/caldav/", &bearer, b"", None).await?;
         assert_eq!(status, 404, "CalDavRoute Bearer with feature.caldav=false");
         assert_eq!(String::from_utf8_lossy(&bytes), "404 page not found\n");
+
+        let carddav_route = CardDavRoute::new(
+            exec.clone(),
+            Arc::new(common::recovery_keys()),
+            "mailserver".into(),
+        );
+        let carddav_gw = Gateway::new(
+            Config {
+                upstream: None,
+                trusted_proxies: TrustedProxies::parse("")?,
+                upstream_header_timeout: std::time::Duration::from_secs(30),
+                edge_limit: None,
+            },
+            RouteTable::proxy_all().with(carddav_route),
+        )?
+        .with_inventory(setjoin_gateway::inventory::BUNDLED)?;
+        let carddav_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let carddav_addr = carddav_listener.local_addr()?;
+        let (c_stop_tx, c_stop_rx) = tokio::sync::oneshot::channel();
+        let carddav_task = tokio::spawn(carddav_gw.serve_until(carddav_listener, async {
+            let _ = c_stop_rx.await;
+        }));
+        let (c_status, _, c_bytes) =
+            send_request(carddav_addr, "OPTIONS", "/carddav/", &bearer, b"", None).await?;
+        assert_eq!(c_status, 404, "CardDavRoute Bearer with feature.carddav=false");
+        assert_eq!(String::from_utf8_lossy(&c_bytes), "404 page not found\n");
+        let _ = c_stop_tx.send(());
+        let _ = carddav_task.await;
         let _ = stop_tx.send(());
         let _ = caldav_task.await;
         Ok::<_, BoxError>(())
