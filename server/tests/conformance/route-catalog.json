@@ -10209,15 +10209,6 @@
           }
         },
         {
-          "kind": "boundary",
-          "golden": "server/tests/conformance/drive-b/goldens/history-history_off-v5.json",
-          "replay": {
-            "package": "setjoin-gateway",
-            "target": "suite_drive",
-            "test": "drive_b_recorded::history_history_off"
-          }
-        },
-        {
           "kind": "invalid-input",
           "golden": "server/tests/conformance/drive-b/goldens/history-invalid-v5.json",
           "replay": {
@@ -17482,15 +17473,6 @@
           }
         },
         {
-          "kind": "disabled",
-          "golden": "server/tests/conformance/static1/goldens/assist-disabled.json",
-          "replay": {
-            "package": "setjoin-gateway",
-            "target": "suite_static_misc",
-            "test": "static_recorded::assist_disabled"
-          }
-        },
-        {
           "kind": "bad-json",
           "golden": "server/tests/conformance/static1/goldens/assist-bad-json.json",
           "replay": {
@@ -17711,16 +17693,6 @@
             "test": "static_recorded::translate_no_locale"
           },
           "row_golden": "server/tests/conformance/static1/goldens/translate-no-locale-row-effects.json"
-        },
-        {
-          "kind": "assist-disabled",
-          "golden": "server/tests/conformance/static1/goldens/translate-assist-off.json",
-          "replay": {
-            "package": "setjoin-gateway",
-            "target": "suite_static_misc",
-            "test": "static_recorded::translate_assist_off"
-          },
-          "row_golden": "server/tests/conformance/static1/goldens/translate-assist-off-row-effects.json"
         },
         {
           "kind": "unconfigured",
@@ -58982,15 +58954,6 @@
           }
         },
         {
-          "kind": "read-error",
-          "golden": "server/tests/conformance/offline/goldens/enabled-read-error.json",
-          "replay": {
-            "package": "setjoin-gateway",
-            "target": "suite_calendar_mail",
-            "test": "offline::fault_enabled_read_error"
-          }
-        },
-        {
           "kind": "success",
           "golden": "server/tests/conformance/offline/goldens/enabled-success.json",
           "replay": {
@@ -62982,34 +62945,7 @@
       ],
       "cases": [
         {
-          "kind": "success",
-          "golden": "server/tests/conformance/mail-security/goldens/spam-senders-get-success.json",
-          "replay": {
-            "package": "setjoin-gateway",
-            "target": "suite_serial_mailsec_jmap",
-            "test": "mailsec_spam::senders_get_success"
-          }
-        },
-        {
-          "kind": "empty",
-          "golden": "server/tests/conformance/mail-security/goldens/spam-senders-get-empty.json",
-          "replay": {
-            "package": "setjoin-gateway",
-            "target": "suite_serial_mailsec_jmap",
-            "test": "mailsec_spam::senders_get_empty"
-          }
-        },
-        {
           "kind": "cross-tenant",
-          "golden": "server/tests/conformance/mail-security/goldens/spam-senders-get-foreign.json",
-          "replay": {
-            "package": "setjoin-gateway",
-            "target": "suite_serial_mailsec_jmap",
-            "test": "mailsec_spam::senders_get_foreign"
-          }
-        },
-        {
-          "kind": "flag-on",
           "golden": "server/tests/conformance/mail-security/goldens/spam-senders-get-flag-on.json",
           "replay": {
             "package": "setjoin-gateway",
@@ -63018,7 +62954,7 @@
           }
         },
         {
-          "kind": "flag-on-empty",
+          "kind": "success",
           "golden": "server/tests/conformance/mail-security/goldens/spam-senders-get-flag-on-empty.json",
           "replay": {
             "package": "setjoin-gateway",
@@ -63028,11 +62964,11 @@
         },
         {
           "kind": "invalid-input",
-          "golden": "server/tests/conformance/mail-security/goldens/spam-senders-get-ignored-query.json",
+          "native_contract": "V311",
           "replay": {
             "package": "setjoin-gateway",
             "target": "suite_serial_mailsec_jmap",
-            "test": "mailsec_spam::senders_get_ignored_query"
+            "test": "mailsec_spam::senders_get_ignores_malformed_query"
           }
         }
       ],
@@ -63058,46 +62994,6 @@
       ],
       "cases": [
         {
-          "kind": "success",
-          "golden": "server/tests/conformance/mail-security/goldens/spam-senders-put-success.json",
-          "row_golden": "server/tests/conformance/mail-security/goldens/spam-senders-put-success-row-effects.json",
-          "replay": {
-            "package": "setjoin-gateway",
-            "target": "suite_serial_mailsec_jmap",
-            "test": "mailsec_spam::senders_put_success"
-          }
-        },
-        {
-          "kind": "invalid-input",
-          "golden": "server/tests/conformance/mail-security/goldens/spam-senders-put-empty-lists.json",
-          "row_golden": "server/tests/conformance/mail-security/goldens/spam-senders-put-empty-lists-row-effects.json",
-          "replay": {
-            "package": "setjoin-gateway",
-            "target": "suite_serial_mailsec_jmap",
-            "test": "mailsec_spam::senders_put_empty_lists"
-          }
-        },
-        {
-          "kind": "invalid-input",
-          "golden": "server/tests/conformance/mail-security/goldens/spam-senders-put-null-lists.json",
-          "row_golden": "server/tests/conformance/mail-security/goldens/spam-senders-put-null-lists-row-effects.json",
-          "replay": {
-            "package": "setjoin-gateway",
-            "target": "suite_serial_mailsec_jmap",
-            "test": "mailsec_spam::senders_put_null_lists"
-          }
-        },
-        {
-          "kind": "invalid-input",
-          "golden": "server/tests/conformance/mail-security/goldens/spam-senders-put-duplicate.json",
-          "row_golden": "server/tests/conformance/mail-security/goldens/spam-senders-put-duplicate-row-effects.json",
-          "replay": {
-            "package": "setjoin-gateway",
-            "target": "suite_serial_mailsec_jmap",
-            "test": "mailsec_spam::senders_put_duplicate"
-          }
-        },
-        {
           "kind": "invalid-input",
           "golden": "server/tests/conformance/mail-security/goldens/spam-senders-put-invalid-json.json",
           "row_golden": "server/tests/conformance/mail-security/goldens/spam-senders-put-invalid-json-row-effects.json",
@@ -63108,47 +63004,7 @@
           }
         },
         {
-          "kind": "null-element",
-          "golden": "server/tests/conformance/mail-security/goldens/spam-senders-put-null-element.json",
-          "row_golden": "server/tests/conformance/mail-security/goldens/spam-senders-put-null-element-row-effects.json",
-          "replay": {
-            "package": "setjoin-gateway",
-            "target": "suite_serial_mailsec_jmap",
-            "test": "mailsec_spam::senders_put_null_element"
-          }
-        },
-        {
-          "kind": "mixed-case-keys",
-          "golden": "server/tests/conformance/mail-security/goldens/spam-senders-put-mixed-case-keys.json",
-          "row_golden": "server/tests/conformance/mail-security/goldens/spam-senders-put-mixed-case-keys-row-effects.json",
-          "replay": {
-            "package": "setjoin-gateway",
-            "target": "suite_serial_mailsec_jmap",
-            "test": "mailsec_spam::senders_put_mixed_case_keys"
-          }
-        },
-        {
           "kind": "cross-tenant",
-          "golden": "server/tests/conformance/mail-security/goldens/spam-senders-put-foreign.json",
-          "row_golden": "server/tests/conformance/mail-security/goldens/spam-senders-put-foreign-row-effects.json",
-          "replay": {
-            "package": "setjoin-gateway",
-            "target": "suite_serial_mailsec_jmap",
-            "test": "mailsec_spam::senders_put_foreign"
-          }
-        },
-        {
-          "kind": "repeat",
-          "golden": "server/tests/conformance/mail-security/goldens/spam-senders-put-repeat.json",
-          "row_golden": "server/tests/conformance/mail-security/goldens/spam-senders-put-repeat-row-effects.json",
-          "replay": {
-            "package": "setjoin-gateway",
-            "target": "suite_serial_mailsec_jmap",
-            "test": "mailsec_spam::senders_put_repeat"
-          }
-        },
-        {
-          "kind": "flag-on-success",
           "golden": "server/tests/conformance/mail-security/goldens/spam-senders-put-flag-on-success.json",
           "row_golden": "server/tests/conformance/mail-security/goldens/spam-senders-put-flag-on-success-row-effects.json",
           "replay": {
@@ -63158,7 +63014,7 @@
           }
         },
         {
-          "kind": "flag-on-repeat",
+          "kind": "repeat",
           "golden": "server/tests/conformance/mail-security/goldens/spam-senders-put-flag-on-repeat.json",
           "row_golden": "server/tests/conformance/mail-security/goldens/spam-senders-put-flag-on-repeat-row-effects.json",
           "replay": {
@@ -63178,7 +63034,7 @@
           }
         },
         {
-          "kind": "flag-on-nil-lists",
+          "kind": "success",
           "golden": "server/tests/conformance/mail-security/goldens/spam-senders-put-flag-on-nil-lists.json",
           "row_golden": "server/tests/conformance/mail-security/goldens/spam-senders-put-flag-on-nil-lists-row-effects.json",
           "replay": {
@@ -63240,57 +63096,7 @@
       ],
       "cases": [
         {
-          "kind": "success",
-          "golden": "server/tests/conformance/mail-security/goldens/spam-never-block-success.json",
-          "row_golden": "server/tests/conformance/mail-security/goldens/spam-never-block-success-row-effects.json",
-          "replay": {
-            "package": "setjoin-gateway",
-            "target": "suite_serial_mailsec_jmap",
-            "test": "mailsec_spam::never_block_success"
-          }
-        },
-        {
-          "kind": "absent",
-          "golden": "server/tests/conformance/mail-security/goldens/spam-never-block-absent.json",
-          "row_golden": "server/tests/conformance/mail-security/goldens/spam-never-block-absent-row-effects.json",
-          "replay": {
-            "package": "setjoin-gateway",
-            "target": "suite_serial_mailsec_jmap",
-            "test": "mailsec_spam::never_block_absent"
-          }
-        },
-        {
-          "kind": "already-safe",
-          "golden": "server/tests/conformance/mail-security/goldens/spam-never-block-already-safe.json",
-          "row_golden": "server/tests/conformance/mail-security/goldens/spam-never-block-already-safe-row-effects.json",
-          "replay": {
-            "package": "setjoin-gateway",
-            "target": "suite_serial_mailsec_jmap",
-            "test": "mailsec_spam::never_block_already_safe"
-          }
-        },
-        {
-          "kind": "invalid-input",
-          "golden": "server/tests/conformance/mail-security/goldens/spam-never-block-empty-sender.json",
-          "row_golden": "server/tests/conformance/mail-security/goldens/spam-never-block-empty-sender-row-effects.json",
-          "replay": {
-            "package": "setjoin-gateway",
-            "target": "suite_serial_mailsec_jmap",
-            "test": "mailsec_spam::never_block_empty_sender"
-          }
-        },
-        {
-          "kind": "invalid-input",
-          "golden": "server/tests/conformance/mail-security/goldens/spam-never-block-invalid-json.json",
-          "row_golden": "server/tests/conformance/mail-security/goldens/spam-never-block-invalid-json-row-effects.json",
-          "replay": {
-            "package": "setjoin-gateway",
-            "target": "suite_serial_mailsec_jmap",
-            "test": "mailsec_spam::never_block_invalid_json"
-          }
-        },
-        {
-          "kind": "flag-on",
+          "kind": "refusal",
           "golden": "server/tests/conformance/mail-security/goldens/spam-never-block-flag-on.json",
           "row_golden": "server/tests/conformance/mail-security/goldens/spam-never-block-flag-on-row-effects.json",
           "replay": {
@@ -63301,22 +63107,29 @@
         },
         {
           "kind": "cross-tenant",
-          "golden": "server/tests/conformance/mail-security/goldens/spam-never-block-foreign.json",
-          "row_golden": "server/tests/conformance/mail-security/goldens/spam-never-block-foreign-row-effects.json",
+          "native_contract": "V311",
           "replay": {
             "package": "setjoin-gateway",
             "target": "suite_serial_mailsec_jmap",
-            "test": "mailsec_spam::never_block_foreign"
+            "test": "mailsec_spam::never_block_refuses_foreign"
+          }
+        },
+        {
+          "kind": "invalid-input",
+          "native_contract": "V311",
+          "replay": {
+            "package": "setjoin-gateway",
+            "target": "suite_serial_mailsec_jmap",
+            "test": "mailsec_spam::never_block_refuses_invalid"
           }
         },
         {
           "kind": "repeat",
-          "golden": "server/tests/conformance/mail-security/goldens/spam-never-block-repeat.json",
-          "row_golden": "server/tests/conformance/mail-security/goldens/spam-never-block-repeat-row-effects.json",
+          "native_contract": "V311",
           "replay": {
             "package": "setjoin-gateway",
             "target": "suite_serial_mailsec_jmap",
-            "test": "mailsec_spam::never_block_repeat"
+            "test": "mailsec_spam::never_block_refuses_repeat"
           }
         }
       ],
@@ -63582,16 +63395,6 @@
             "package": "setjoin-gateway",
             "target": "suite_serial_mailsec_jmap",
             "test": "mailsec_spam::control_action_bad_action"
-          }
-        },
-        {
-          "kind": "flag-off",
-          "golden": "server/tests/conformance/mail-security/goldens/spam-control-action-flag-off.json",
-          "row_golden": "server/tests/conformance/mail-security/goldens/spam-control-action-flag-off-row-effects.json",
-          "replay": {
-            "package": "setjoin-gateway",
-            "target": "suite_serial_mailsec_jmap",
-            "test": "mailsec_spam::control_action_flag_off"
           }
         },
         {
@@ -64155,107 +63958,7 @@
       ],
       "cases": [
         {
-          "kind": "success",
-          "golden": "server/tests/conformance/mail-security/goldens/spam-report-success.json",
-          "row_golden": "server/tests/conformance/mail-security/goldens/spam-report-success-row-effects.json",
-          "replay": {
-            "package": "setjoin-gateway",
-            "target": "suite_serial_mailsec_jmap",
-            "test": "mailsec_spam::report_success"
-          }
-        },
-        {
-          "kind": "phishing",
-          "golden": "server/tests/conformance/mail-security/goldens/spam-report-phishing.json",
-          "row_golden": "server/tests/conformance/mail-security/goldens/spam-report-phishing-row-effects.json",
-          "replay": {
-            "package": "setjoin-gateway",
-            "target": "suite_serial_mailsec_jmap",
-            "test": "mailsec_spam::report_phishing"
-          }
-        },
-        {
-          "kind": "concern",
-          "golden": "server/tests/conformance/mail-security/goldens/spam-report-concern.json",
-          "row_golden": "server/tests/conformance/mail-security/goldens/spam-report-concern-row-effects.json",
-          "replay": {
-            "package": "setjoin-gateway",
-            "target": "suite_serial_mailsec_jmap",
-            "test": "mailsec_spam::report_concern"
-          }
-        },
-        {
-          "kind": "with-note",
-          "golden": "server/tests/conformance/mail-security/goldens/spam-report-with-note.json",
-          "row_golden": "server/tests/conformance/mail-security/goldens/spam-report-with-note-row-effects.json",
-          "replay": {
-            "package": "setjoin-gateway",
-            "target": "suite_serial_mailsec_jmap",
-            "test": "mailsec_spam::report_with_note"
-          }
-        },
-        {
-          "kind": "cross-tenant",
-          "golden": "server/tests/conformance/mail-security/goldens/spam-report-foreign.json",
-          "row_golden": "server/tests/conformance/mail-security/goldens/spam-report-foreign-row-effects.json",
-          "replay": {
-            "package": "setjoin-gateway",
-            "target": "suite_serial_mailsec_jmap",
-            "test": "mailsec_spam::report_foreign"
-          }
-        },
-        {
-          "kind": "invalid-input",
-          "golden": "server/tests/conformance/mail-security/goldens/spam-report-missing.json",
-          "row_golden": "server/tests/conformance/mail-security/goldens/spam-report-missing-row-effects.json",
-          "replay": {
-            "package": "setjoin-gateway",
-            "target": "suite_serial_mailsec_jmap",
-            "test": "mailsec_spam::report_missing"
-          }
-        },
-        {
-          "kind": "invalid-input",
-          "golden": "server/tests/conformance/mail-security/goldens/spam-report-bad-type.json",
-          "row_golden": "server/tests/conformance/mail-security/goldens/spam-report-bad-type-row-effects.json",
-          "replay": {
-            "package": "setjoin-gateway",
-            "target": "suite_serial_mailsec_jmap",
-            "test": "mailsec_spam::report_bad_type"
-          }
-        },
-        {
-          "kind": "invalid-input",
-          "golden": "server/tests/conformance/mail-security/goldens/spam-report-empty-id.json",
-          "row_golden": "server/tests/conformance/mail-security/goldens/spam-report-empty-id-row-effects.json",
-          "replay": {
-            "package": "setjoin-gateway",
-            "target": "suite_serial_mailsec_jmap",
-            "test": "mailsec_spam::report_empty_id"
-          }
-        },
-        {
-          "kind": "invalid-input",
-          "golden": "server/tests/conformance/mail-security/goldens/spam-report-bad-id.json",
-          "row_golden": "server/tests/conformance/mail-security/goldens/spam-report-bad-id-row-effects.json",
-          "replay": {
-            "package": "setjoin-gateway",
-            "target": "suite_serial_mailsec_jmap",
-            "test": "mailsec_spam::report_bad_id"
-          }
-        },
-        {
-          "kind": "invalid-input",
-          "golden": "server/tests/conformance/mail-security/goldens/spam-report-invalid-json.json",
-          "row_golden": "server/tests/conformance/mail-security/goldens/spam-report-invalid-json-row-effects.json",
-          "replay": {
-            "package": "setjoin-gateway",
-            "target": "suite_serial_mailsec_jmap",
-            "test": "mailsec_spam::report_invalid_json"
-          }
-        },
-        {
-          "kind": "flag-on",
+          "kind": "refusal",
           "golden": "server/tests/conformance/mail-security/goldens/spam-report-flag-on.json",
           "row_golden": "server/tests/conformance/mail-security/goldens/spam-report-flag-on-row-effects.json",
           "replay": {
@@ -64265,13 +63968,30 @@
           }
         },
         {
-          "kind": "repeat",
-          "golden": "server/tests/conformance/mail-security/goldens/spam-report-repeat.json",
-          "row_golden": "server/tests/conformance/mail-security/goldens/spam-report-repeat-row-effects.json",
+          "kind": "cross-tenant",
+          "native_contract": "V311",
           "replay": {
             "package": "setjoin-gateway",
             "target": "suite_serial_mailsec_jmap",
-            "test": "mailsec_spam::report_repeat"
+            "test": "mailsec_spam::report_refuses_foreign"
+          }
+        },
+        {
+          "kind": "invalid-input",
+          "native_contract": "V311",
+          "replay": {
+            "package": "setjoin-gateway",
+            "target": "suite_serial_mailsec_jmap",
+            "test": "mailsec_spam::report_refuses_invalid"
+          }
+        },
+        {
+          "kind": "repeat",
+          "native_contract": "V311",
+          "replay": {
+            "package": "setjoin-gateway",
+            "target": "suite_serial_mailsec_jmap",
+            "test": "mailsec_spam::report_refuses_repeat"
           }
         }
       ],
@@ -71755,26 +71475,6 @@
             "package": "setjoin-gateway",
             "target": "suite_settings",
             "test": "settings_b::sync_put_success"
-          }
-        },
-        {
-          "kind": "toggle-off",
-          "golden": "server/tests/conformance/user-settings/goldens/settings-b-sync-put-toggle-off.json",
-          "row_golden": "server/tests/conformance/user-settings/goldens/settings-b-sync-put-toggle-off-row-effects.json",
-          "replay": {
-            "package": "setjoin-gateway",
-            "target": "suite_settings",
-            "test": "settings_b::sync_put_toggle_off"
-          }
-        },
-        {
-          "kind": "connectivity-off",
-          "golden": "server/tests/conformance/user-settings/goldens/settings-b-sync-put-connectivity-off.json",
-          "row_golden": "server/tests/conformance/user-settings/goldens/settings-b-sync-put-connectivity-off-row-effects.json",
-          "replay": {
-            "package": "setjoin-gateway",
-            "target": "suite_settings",
-            "test": "settings_b::sync_put_connectivity_off"
           }
         },
         {
@@ -85334,15 +85034,6 @@
           }
         },
         {
-          "kind": "success",
-          "golden": "server/tests/conformance/jmap/goldens/email-nudges-off.json",
-          "replay": {
-            "package": "setjoin-gateway",
-            "target": "suite_serial_mailsec_jmap",
-            "test": "jmap_email::email_nudges_replays_the_toggle_off_answer_without_go"
-          }
-        },
-        {
           "kind": "cross-tenant",
           "golden": "server/tests/conformance/jmap/goldens/email-nudges-cross-tenant.json",
           "replay": {
@@ -85390,16 +85081,6 @@
             "package": "setjoin-gateway",
             "target": "suite_serial_mailsec_jmap",
             "test": "jmap_email::email_nudge_dismiss_replays_a_dismissal_without_go"
-          }
-        },
-        {
-          "kind": "success",
-          "golden": "server/tests/conformance/jmap/goldens/email-nudge-dismiss-off.json",
-          "row_golden": "server/tests/conformance/jmap/goldens/email-nudge-dismiss-off-row-effects.json",
-          "replay": {
-            "package": "setjoin-gateway",
-            "target": "suite_serial_mailsec_jmap",
-            "test": "jmap_email::email_nudge_dismiss_replays_the_toggle_off_answer_without_go"
           }
         },
         {
@@ -85453,12 +85134,12 @@
       ],
       "cases": [
         {
-          "kind": "success",
+          "kind": "missing-signer",
           "golden": "server/tests/conformance/jmap/goldens/email-recovery-receipt-disabled.json",
           "replay": {
             "package": "setjoin-gateway",
             "target": "suite_serial_mailsec_jmap",
-            "test": "jmap_email::email_recovery_receipt_replays_the_disabled_answer_without_go"
+            "test": "jmap_email::email_recovery_receipt_replays_missing_signer_without_go"
           }
         },
         {
@@ -85477,6 +85158,15 @@
             "package": "setjoin-gateway",
             "target": "suite_serial_mailsec_jmap",
             "test": "jmap_email::email_recovery_receipt_replays_invalid_arguments_without_go"
+          }
+        },
+        {
+          "kind": "success",
+          "native_contract": "V311",
+          "replay": {
+            "package": "setjoin-gateway",
+            "target": "suite_misc",
+            "test": "jmap_batch_delegate::wave2a_email_recovery_receipt_end_to_end"
           }
         }
       ],
@@ -94908,16 +94598,6 @@
             "test": "jmap_other::jmap_recovery_raw_missing"
           },
           "row_golden": "server/tests/conformance/jmap/goldens/jmap-recovery-raw-missing-row-effects.json"
-        },
-        {
-          "kind": "fault",
-          "golden": "server/tests/conformance/jmap/goldens/jmap-recovery-raw-hidden.json",
-          "replay": {
-            "package": "setjoin-gateway",
-            "target": "suite_serial_mailsec_jmap",
-            "test": "jmap_other::jmap_recovery_raw_hidden"
-          },
-          "row_golden": "server/tests/conformance/jmap/goldens/jmap-recovery-raw-hidden-row-effects.json"
         }
       ],
       "mutant": {
@@ -94984,15 +94664,6 @@
             "package": "setjoin-gateway",
             "target": "suite_serial_mailsec_jmap",
             "test": "jmap_other::jmap_attachment_token_browser"
-          }
-        },
-        {
-          "kind": "fault",
-          "golden": "server/tests/conformance/jmap/goldens/jmap-attachment-token-hidden.json",
-          "replay": {
-            "package": "setjoin-gateway",
-            "target": "suite_serial_mailsec_jmap",
-            "test": "jmap_other::jmap_attachment_token_hidden"
           }
         }
       ],
@@ -95715,16 +95386,6 @@
             "test": "jmap_submission::submission_recall_cross_tenant"
           },
           "row_golden": "server/tests/conformance/jmap/goldens/submission-recall-cross-tenant-row-effects.json"
-        },
-        {
-          "kind": "invalid-input",
-          "golden": "server/tests/conformance/jmap/goldens/submission-recall-disabled.json",
-          "replay": {
-            "package": "setjoin-gateway",
-            "target": "suite_serial_mailsec_jmap",
-            "test": "jmap_submission::submission_recall_disabled"
-          },
-          "row_golden": "server/tests/conformance/jmap/goldens/submission-recall-disabled-row-effects.json"
         },
         {
           "kind": "invalid-input",

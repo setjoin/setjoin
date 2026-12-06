@@ -1,5 +1,5 @@
 BEGIN;
-SELECT plan(18);
+SELECT plan(19);
 INSERT INTO switch_sidecar_observations(name,status,observed_at)
 VALUES ('LiveKit','ready',now()),('Egress','unavailable',now())
 ON CONFLICT(name) DO UPDATE SET status=excluded.status,observed_at=excluded.observed_at;
@@ -30,6 +30,11 @@ SELECT is(admin_switch_readiness()->>'Collabora','ready','current unexpired prov
 INSERT INTO office_provider_health_observations(provider_id,provider_generation,state,capacity_state,expires_at)
 VALUES('collabora',2,'degraded','exhausted',statement_timestamp()+interval '5 minutes');
 SELECT is(admin_switch_readiness()->>'Collabora','unavailable','current failed capacity overrides the previous success');
+SET LOCAL ROLE setjoin_app;
+SELECT throws_ok($$SELECT status FROM public.switch_sidecar_observations$$,
+  '42501','permission denied for table switch_sidecar_observations',
+  'application role cannot read switch sidecar observations');
+RESET ROLE;
 SELECT ok(NOT has_table_privilege('setjoin_app','switch_sidecar_observations','INSERT'),
   'request credential cannot write readiness evidence');
 SELECT ok(NOT has_function_privilege('setjoin_app','admin_switch_readiness()','EXECUTE'),

@@ -164,6 +164,16 @@ Ticket #257 shares one-statement scoped execution and receipt lookup in `setjoin
   (including unchanged state). Zero observations print a not-applicable receipt
   with corpus counts. Cross-tenant cases still require `no-tenant-filter`;
   every declared mutant executes and must emit its rejection receipt.
+- V311 permanently enabled the sender-control center and recovery receipts. The
+  catalogue keeps the frozen recordings for behavior still reachable under these
+  settings. Its explicit `native_contract` cases require a `RUST-CONTRACT`
+  receipt from the named Rust test and contribute a handler coverage profile.
+  The two retired sender write endpoints return 409 for well-formed requests.
+  Their archived refusal and row snapshots cover that response. Rust also
+  exercises foreign input, malformed input and repeats against both tenants.
+  The route inventory can bind a Rust-native endpoint directly to its contract
+  test. `PUT /admin/offline/enabled` uses this binding to measure its HTTP 410
+  retirement response and require the test receipt in the same lane.
 - Coverage builds each distinct test binary once, then measures entries
   `LANE_COVERAGE_JOBS` (default: CPU count) at a time. A route whose replays
   sit in several test binaries is measured over all of them: each replay runs in

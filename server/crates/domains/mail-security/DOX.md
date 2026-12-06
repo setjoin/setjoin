@@ -88,31 +88,24 @@ a verified token; ownership is the token's user in the same WHERE as each write.
 - HTTP side: `bins/gateway/src/mail_security_spam.rs` (handlers) and `mail_security_input.rs`
   (Go `encoding/json` decoding: folded keys, per-type `null` rules, strict 64 KiB one-object
   decoder for the sender-control action, `normalize_sender` for trusted senders).
-  Reads (`dashboard`, `senders_legacy`, `trusted_list`, `external_get`) tolerate scan errors
-  as Go does; every write is receipted. The sender-control center flag
-  (`feature.sender_control_center`, default OFF) is read per request from `feature_toggles`
-  and picks Go's two branches; a failed flag read forwards to Go.
+  Reads (`dashboard`, `trusted_list`, `external_get`) tolerate scan errors as Go does.
+  V311 permanently enabled the sender-control center. Both `POST /settings/senders/never-block`
+  and `POST /report` return 409 and direct callers to message-bound sender-control actions.
 - Writes: trusted senders, the external-sender toggle and the three admin model switches are
   one statement each (the switches fold `admin_can_reach($actor,$target)` into a CTE, so the
-  check and the write cannot diverge: 403 when false, 500 on any error). Legacy list replace,
-  never-block and report call `rust_mailsec_sender_list_replace|never_block|report`. Center-ON
-  replace, control read and action call Go's own `sender_list_replace`,
-  `sender_control_read`, `sender_control_action` with Go's exact digest bytes
-  (`json.Marshal` of the request struct / of the all-strings digest struct) and map
-  BZ006/300/301/302/303/304 through the reducer problem projection (`WriteProblem`
-  instance, `Content-Language`); reducer jsonb is written verbatim (no newline) with
-  `ETag: "<generation>"`.
-- Post-Go fixes (#234): `PUT /settings/senders` (flag OFF), `POST /settings/senders/never-block`,
-  and `PUT /settings/external-sender` now serve `application/json` instead of sniffed `text/plain`;
-  `POST /report` runs in a mailbox-scoped transaction so it succeeds under `setjoin_app` FORCE RLS.
+  check and the write cannot diverge: 403 when false, 500 on any error). List replacement,
+  control read and action call `sender_list_replace`, `sender_control_read` and
+  `sender_control_action` with Go's exact digest bytes (`json.Marshal` of the request struct
+  / of the all-strings digest struct) and map BZ006/300/301/302/303/304 through the reducer
+  problem projection (`WriteProblem` instance, `Content-Language`). The reducer jsonb is
+  written verbatim (no newline) with `ETag: "<generation>"`.
+- `PUT /settings/external-sender` serves `application/json` (#234).
   Remaining mirrored dashboard quirks: aggregates ignore errors; `warn_color` NULL fails the domain
   scan; `user_spam_model` disable of a missing user is 500 (FK).
-- Divergences (`divergences.json`): a spam report emits `spam_train` where Go
-  enqueues in process (the oracle asserts the notification and removes it from the golden);
-  never-block and the report audit+lookup are atomic.
-- Oracle: `tests/mailsec_oracle/spam.rs`; `POST /report` is recorded with the pre-RLS owner
-  pool (`start_named_unscoped`) because Go resolves the message through the request pool
-  without a tenant GUC and answers 404 for every message under `setjoin_app`.
+- Oracle: `tests/mailsec_oracle/spam.rs` compares both tenants' row snapshots, audit and
+  notifications. The two retired writes retain their flag-on 409 recording and exercise
+  foreign inputs, malformed JSON and repeated requests. The recorded request and
+  notification differences for the former flag-off branches are historical.
 
 ## Slice `tls`
 

@@ -449,6 +449,7 @@ pub fn request(action: &str, label: &str, seed: &Seed) -> Req {
         }
         "never-block" => {
             req.body = match label {
+                "foreign" => r#"{"sender":"b-bad@bad.test"}"#.into(),
                 "absent" => r#"{"sender":"new@ok.test"}"#.into(),
                 "already-safe" => r#"{"sender":"x@ok.test"}"#.into(),
                 "empty-sender" => r#"{"sender":""}"#.into(),
@@ -752,5 +753,28 @@ pub fn normalize_wave3c_expected(action: &str, doc: &mut Value) {
                 *ct = vec![json!("application/json")];
             }
         }
+    }
+}
+
+/// Additional V311 inputs exercise the permanent sender-center contract. Their response,
+/// both tenants' row snapshots, audit and notifications come from the unchanged flag-on
+/// recording. These inputs were not individually recorded against Go.
+pub fn native_kind(action: &str, label: &str) -> Option<&'static str> {
+    match (action, label) {
+        ("senders-get", "ignored-query") | ("never-block" | "report", "invalid-json") => Some("invalid-input"),
+        ("never-block" | "report", "foreign") => Some("cross-tenant"),
+        ("never-block" | "report", "repeat") => Some("repeat"),
+        _ => None,
+    }
+}
+
+pub fn native_request(action: &str, label: &str, request: &mut Value) {
+    match (action, label) {
+        ("senders-get", "ignored-query") => request["query"] = json!("?x=1&limit=-1&y=%zz"),
+        ("never-block", "foreign") => request["body"] = json!(r#"{"sender":"b-bad@bad.test"}"#),
+        ("never-block" | "report", "invalid-json") => request["body"] = json!("["),
+        ("report", "foreign") => request["body"] = json!(r#"{"emailId":"<msg-other>","type":"spam"}"#),
+        (_, "repeat") => {}
+        _ => unreachable!(),
     }
 }

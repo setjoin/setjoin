@@ -54,6 +54,7 @@ case!(enable_status_mutant, "enable", "success-status-mutant");
 
 // #762: feature.sender_control_center is retired and always enabled; legacy pre-sender-control
 // flag-OFF cases removed, while flag-ON and status_mutant coverage remain active.
+case!(senders_get_ignores_malformed_query, "senders-get", "ignored-query");
 case!(senders_get_flag_on, "senders-get", "flag-on");
 case!(senders_get_flag_on_empty, "senders-get", "flag-on-empty");
 case!(
@@ -96,6 +97,9 @@ case!(
     "flag-on-success-status-mutant"
 );
 
+case!(never_block_refuses_foreign, "never-block", "foreign");
+case!(never_block_refuses_invalid, "never-block", "invalid-json");
+case!(never_block_refuses_repeat, "never-block", "repeat");
 case!(never_block_flag_on, "never-block", "flag-on");
 case!(
     never_block_status_mutant,
@@ -248,6 +252,9 @@ case!(
     "success-status-mutant"
 );
 
+case!(report_refuses_foreign, "report", "foreign");
+case!(report_refuses_invalid, "report", "invalid-json");
+case!(report_refuses_repeat, "report", "repeat");
 case!(report_flag_on, "report", "flag-on");
 case!(
     report_status_mutant,

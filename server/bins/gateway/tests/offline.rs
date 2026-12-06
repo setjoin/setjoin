@@ -302,5 +302,6 @@ async fn put_admin_offline_enabled_returns_410_retired() -> Result<(), common::B
         "retired offline toggle must return 410: {body}"
     );
     assert!(body.contains("offline master switch retired"), "{body}");
+    println!("RUST-CONTRACT: PUT /admin/offline/enabled :: retired");
     Ok(())
 }

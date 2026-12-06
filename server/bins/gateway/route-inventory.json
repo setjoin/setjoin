@@ -16416,7 +16416,15 @@
         ""
       ],
       "oracle_mutators": [],
-      "origin": "rust-native"
+      "origin": "rust-native",
+      "native_contract": {
+        "kind": "retired",
+        "replay": {
+          "package": "setjoin-gateway",
+          "target": "suite_calendar_mail",
+          "test": "offline::put_admin_offline_enabled_returns_410_retired"
+        }
+      }
     },
     {
       "listener": "gateway",

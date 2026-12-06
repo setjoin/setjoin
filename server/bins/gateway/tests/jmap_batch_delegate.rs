@@ -1690,6 +1690,8 @@ wave1_case!(wave2a_email_recovery_receipt_end_to_end, |e| {
         "urn:ietf:params:jmap:error:serverFail"
     );
 
+    println!("RUST-CONTRACT: POST /jmap Email/recoveryReceipt :: success");
+
     // Cleanup test-only attachment & blob rows.
     let _ = e
         .owner

@@ -190,6 +190,15 @@ status_mutant!(
     "email-nudge-dismiss",
     "/response/status"
 );
-// email_recovery_receipt disabled tests removed (#762): feature.client_recovery_receipts retired.
+// A deployment without a continuity signer still returns the historical refusal.
+replay!(
+    email_recovery_receipt_replays_missing_signer_without_go,
+    "email-recovery-receipt-disabled"
+);
+status_mutant!(
+    email_recovery_receipt_replay_reports_a_changed_rust_http_response,
+    "email-recovery-receipt-disabled",
+    "/response/status"
+);
 replay!(email_recovery_receipt_replays_cross_tenant_denial_without_go, "email-recovery-receipt-cross-tenant");
 replay!(email_recovery_receipt_replays_invalid_arguments_without_go, "email-recovery-receipt-invalid");
