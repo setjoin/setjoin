@@ -49,15 +49,18 @@ export interface FolderMirrorDeps {
 	now?: () => number;
 }
 
-interface PendingDelete {
+interface DeletedFile {
 	relPath: string;
 	nodeId: number;
 	sha256: string;
 	size: number;
 	baseVersionId: number | null;
 	materializedOfVersion: number | null;
-	timer: ReturnType<typeof setTimeout>;
 }
+
+type MoveCandidate =
+	| ({ kind: 'delete' } & DeletedFile)
+	| { kind: 'upsert'; relPath: string; sha256: string; size: number };
 
 class UnsafeMirrorPathError extends Error {}
 
@@ -67,7 +70,8 @@ class UnsafeMirrorPathError extends Error {}
 export class FolderMirror implements MirrorContentStore {
 	private watcher: MirrorWatcher | null = null;
 	private queue: LocalChange[] = [];
-	private pendingDeletes = new Map<string, PendingDelete>();
+	private watchJobs = new Map<string, Promise<void>>();
+	private pendingMoves = new Map<string, { event: MoveCandidate; timer: ReturnType<typeof setTimeout> }>();
 
 	constructor(private deps: FolderMirrorDeps) {}
 
@@ -205,7 +209,7 @@ export class FolderMirror implements MirrorContentStore {
 	async start(): Promise<void> {
 		this.watcher = new MirrorWatcher({
 			root: this.deps.root,
-			onChange: (c) => void this.handleWatchEvent(c),
+			onChange: (c) => void this.receiveWatchEvent(c),
 			onSkipped: (relPath, reason) => void this.recordIssue(reason, relPath, `${reason}s are not synced`),
 		});
 		await this.watcher.start();
@@ -214,52 +218,79 @@ export class FolderMirror implements MirrorContentStore {
 	async stop(): Promise<void> {
 		await this.watcher?.stop();
 		this.watcher = null;
-		for (const p of this.pendingDeletes.values()) clearTimeout(p.timer);
-		this.pendingDeletes.clear();
+		await Promise.all(this.watchJobs.values());
+		for (const p of this.pendingMoves.values()) clearTimeout(p.timer);
+		this.pendingMoves.clear();
 	}
 
 	// ── move/rename pairing (Task 9 rule 4/7) ────────────────────────────────
 
+	// Hashing is asynchronous. A later change to the same path must supersede
+	// its earlier pairing timer, even when other paths are hashing concurrently.
+	private async receiveWatchEvent(c: LocalChange): Promise<void> {
+		if (!this.watcher) return;
+		const preceding = this.watchJobs.get(c.relPath) ?? Promise.resolve();
+		const job = preceding.then(() => this.handleWatchEvent(c));
+		this.watchJobs.set(c.relPath, job);
+		try {
+			await job;
+		} finally {
+			if (this.watchJobs.get(c.relPath) === job) this.watchJobs.delete(c.relPath);
+		}
+	}
+
 	private async handleWatchEvent(c: LocalChange): Promise<void> {
+		const previous = this.pendingMoves.get(c.relPath);
+		if (previous) {
+			clearTimeout(previous.timer);
+			this.pendingMoves.delete(c.relPath);
+		}
 		if (c.kind === 'delete') {
 			const mirror = await this.deps.index.findByPathCI(this.deps.spaceId, c.relPath);
 			if (!mirror || mirror.diskSha256 == null || mirror.diskSize == null) {
 				this.push(c);
 				return;
 			}
-			const timer = setTimeout(() => {
-				this.pendingDeletes.delete(c.relPath);
-				this.push(c); // pairing window expired -> genuine delete
-			}, this.deps.movePairMs ?? 5000);
-			this.pendingDeletes.set(c.relPath, {
-				relPath: c.relPath,
-				nodeId: mirror.nodeId,
-				sha256: mirror.diskSha256,
-				size: mirror.diskSize,
-				baseVersionId: mirror.baseVersionId,
-				materializedOfVersion: mirror.materializedOfVersion,
-				timer,
+			await this.pairOrHold({
+				kind: 'delete', relPath: c.relPath, nodeId: mirror.nodeId,
+				sha256: mirror.diskSha256, size: mirror.diskSize,
+				baseVersionId: mirror.baseVersionId, materializedOfVersion: mirror.materializedOfVersion,
 			});
 			return;
 		}
 
-		// upsert
 		let manifest: Manifest;
 		try {
 			manifest = await hashFile(this.absPath(c.relPath));
 		} catch {
 			return; // vanished again before we could hash it -- next settle cycle handles it
 		}
-		const match = [...this.pendingDeletes.values()].find(
-			(p) => p.sha256 === manifest.contentSha256 && p.size === manifest.size
-		);
-		if (match) {
-			clearTimeout(match.timer);
-			this.pendingDeletes.delete(match.relPath);
-			await this.pairAsMoveOrRename(match, c.relPath, manifest);
+		const { contentSha256: sha256, size } = manifest;
+		const candidates = await this.deps.index.findByContent(this.deps.spaceId, sha256, size);
+		if (!candidates.length || (await this.deps.index.findByPathCI(this.deps.spaceId, c.relPath))?.relPath === c.relPath) {
+			this.push(c);
 			return;
 		}
-		this.push(c);
+		await this.pairOrHold({ kind: 'upsert', relPath: c.relPath, sha256, size });
+	}
+
+	/** Watch backends can deliver the destination before the source. Only
+	 * creations that match indexed content need to wait for a possible delete. */
+	private async pairOrHold(event: MoveCandidate): Promise<void> {
+		for (const pending of this.pendingMoves.values()) {
+			const other = pending.event;
+			if (other.kind === event.kind || other.sha256 !== event.sha256 || other.size !== event.size) continue;
+			clearTimeout(pending.timer);
+			this.pendingMoves.delete(other.relPath);
+			if (event.kind === 'delete') await this.pairAsMoveOrRename(event, other.relPath);
+			else if (other.kind === 'delete') await this.pairAsMoveOrRename(other, event.relPath);
+			return;
+		}
+		const timer = setTimeout(() => {
+			this.pendingMoves.delete(event.relPath);
+			this.push({ kind: event.kind, relPath: event.relPath });
+		}, this.deps.movePairMs ?? 5000);
+		this.pendingMoves.set(event.relPath, { event, timer });
 	}
 
 	private async resolveParentId(relPath: string): Promise<number | null | undefined> {
@@ -274,7 +305,7 @@ export class FolderMirror implements MirrorContentStore {
 		return parentId;
 	}
 
-	private async pairAsMoveOrRename(oldRow: PendingDelete, newRelPath: string, manifest: Manifest): Promise<void> {
+	private async pairAsMoveOrRename(oldRow: DeletedFile, newRelPath: string): Promise<void> {
 		const oldDir = path.dirname(oldRow.relPath);
 		const newDir = path.dirname(newRelPath);
 		const oldName = path.basename(oldRow.relPath);
@@ -297,8 +328,8 @@ export class FolderMirror implements MirrorContentStore {
 			nodeId: oldRow.nodeId,
 			spaceId: this.deps.spaceId,
 			relPath: newRelPath,
-			diskSha256: manifest.contentSha256,
-			diskSize: manifest.size,
+			diskSha256: oldRow.sha256,
+			diskSize: oldRow.size,
 			diskMtimeMs: st?.mtimeMs ?? null,
 			baseVersionId: oldRow.baseVersionId,
 			materializedOfVersion: oldRow.materializedOfVersion,

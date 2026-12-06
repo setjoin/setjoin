@@ -3,7 +3,7 @@ import { existsSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { CHUNK_SIZE, SHA256_EMPTY, type MirrorContentStore, type NodeMeta } from '../../../../../webmail/src/lib/drive/sync/types.js';
+import { CHUNK_SIZE, SHA256_EMPTY, type LocalChange, type MirrorContentStore, type NodeMeta } from '../../../../../webmail/src/lib/drive/sync/types.js';
 import { applySchema, SqlMirrorIndex } from '../../../../../webmail/src/lib/drive/sync/schema.js';
 import { memDb } from '../../../../../webmail/src/lib/drive/sync/schema.test.js';
 import { hashFile } from './hash.js';
@@ -39,6 +39,17 @@ async function seedNode(index: SqlMirrorIndex, meta: Partial<NodeMeta> & { nodeI
 		sizeBytes: null,
 		contentType: null,
 		...meta,
+	});
+}
+
+async function seedMirrorFile(index: SqlMirrorIndex, root: string, nodeId: number, name: string, content: string): Promise<void> {
+	await seedNode(index, { nodeId, name });
+	const file = path.join(root, name);
+	await writeFile(file, content);
+	const manifest = await hashFile(file);
+	await index.upsertMirror({
+		nodeId, spaceId: SPACE, relPath: name, diskSha256: manifest.contentSha256,
+		diskSize: manifest.size, diskMtimeMs: null, baseVersionId: 5, materializedOfVersion: null,
 	});
 }
 
@@ -255,6 +266,72 @@ describe('FolderMirror', () => {
 		if (!moveRow) throw new Error('expected paired rename to enqueue a move');
 		expect((moveRow.payload as { nodeId: number; newParentId: number }).newParentId).toBe(100);
 		expect(mirror.drainLocalChanges()).toHaveLength(0); // consumed by the pairing path, not a plain upsert/delete
+	});
+
+	it('pairs a rename when the destination settles before the source disappears', async () => {
+		const source = path.join(dir, 'old.bin');
+		const destination = path.join(dir, 'new.bin');
+		await seedMirrorFile(index, dir, 1, 'old.bin', 'same bytes');
+
+		const mirror = new FolderMirror({ root: dir, spaceId: SPACE, http: fakeHttp(), index });
+		await mirror.start();
+		try {
+			await writeFile(destination, 'same bytes');
+			// The marker is an ordinary unmatched write. A service poll can drain it
+			// while the source of a copy-then-unlink move still exists.
+			await writeFile(path.join(dir, 'marker'), 'different bytes');
+			const drained: LocalChange[] = [];
+			await expect.poll(() => {
+				drained.push(...mirror.drainLocalChanges());
+				return drained.map(change => change.relPath);
+			}).toContain('marker');
+			await rm(source);
+			await expect.poll(async () => (await index.due(Date.now() + 1, 100)).map(row => [row.kind, row.payload]),
+				{ timeout: 4500 }).toEqual([['rename', { nodeId: 1, newName: 'new.bin' }]]);
+			expect((await index.getMirror(1))?.relPath).toBe('new.bin');
+			expect(drained).toEqual([{ kind: 'upsert', relPath: 'marker' }]);
+			expect(mirror.drainLocalChanges()).toEqual([]);
+		} finally {
+			await mirror.stop();
+		}
+	}, 8000);
+
+	it('leaves a matching-content copy as one upsert when its source remains', async () => {
+		await seedMirrorFile(index, dir, 1, 'source', 'retained');
+		const mirror = new FolderMirror({ root: dir, spaceId: SPACE, http: fakeHttp(), index, movePairMs: 150 });
+		await mirror.start();
+		try {
+			await writeFile(path.join(dir, 'copy'), 'retained');
+			await expect.poll(() => mirror.drainLocalChanges(), { timeout: 4500 })
+				.toEqual([{ kind: 'upsert', relPath: 'copy' }]);
+			expect(await index.due(Date.now() + 1, 100)).toEqual([]);
+			expect((await index.getMirror(1))?.relPath).toBe('source');
+		} finally {
+			await mirror.stop();
+		}
+	});
+
+	it('preserves both identities when a tracked edit matches the content of a deleted file', async () => {
+		await seedMirrorFile(index, dir, 1, 'removed', 'same');
+		await seedMirrorFile(index, dir, 2, 'edited', 'previous');
+		const mirror = new FolderMirror({ root: dir, spaceId: SPACE, http: fakeHttp(), index, movePairMs: 200 });
+		await mirror.start();
+		try {
+			await rm(path.join(dir, 'removed'));
+			await writeFile(path.join(dir, 'edited'), 'same');
+			const changes: LocalChange[] = [];
+			await expect.poll(() => {
+				changes.push(...mirror.drainLocalChanges());
+				return changes;
+			}, { timeout: 3000 }).toEqual(expect.arrayContaining([
+				{ kind: 'delete', relPath: 'removed' }, { kind: 'upsert', relPath: 'edited' },
+			]));
+			expect(await index.due(Date.now() + 1, 100)).toEqual([]);
+			expect((await index.getMirror(1))?.relPath).toBe('removed');
+			expect((await index.getMirror(2))?.relPath).toBe('edited');
+		} finally {
+			await mirror.stop();
+		}
 	});
 
 	it('pairing window expiry -> a genuine delete (no matching create arrives)', async () => {
