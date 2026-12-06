@@ -801,7 +801,9 @@ registered in `tests/conformance/authz-deny/divergences.json`.
 ## Gateway configuration (#414)
 
 `inventory_guard::platform_slice_ownership_is_exhaustive_and_disjoint` pins
-`POST /admin/reload` as F08's sole ON `configuration` entry, separate from terms.
+`POST /admin/reload` as F08's sole ON `configuration` entry. The ON `admin-switches` slice owns
+`GET /admin/switches` and `PUT /admin/switches/{key}`. The standalone gateway validates
+an HTTP route-inventory override before starting workers or probing sidecars.
 
 `src/configuration` owns the operator configuration seam: frozen Go's defaults,
 optional `SETJOIN_CONFIG` YAML, then overrides only for existing keys using

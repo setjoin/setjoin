@@ -270,16 +270,23 @@ pub async fn run_with_options(
     if let Some(err) = crate::acme::retirement_error_from_env() {
         return Err(err);
     }
-    if !options.allow_route_inventory_env
-        && std::env::var("GATEWAY_ROUTE_INVENTORY")
-            .ok()
-            .is_some_and(|v| !v.is_empty())
-    {
-        return Err(
-            "GATEWAY_ROUTE_INVENTORY is retired in setjoind; unified routing is always active"
-                .into(),
-        );
-    }
+    let route_inventory = match std::env::var("GATEWAY_ROUTE_INVENTORY") {
+        Ok(path) if !options.allow_route_inventory_env && !path.is_empty() => {
+            return Err(
+                "GATEWAY_ROUTE_INVENTORY is retired in setjoind; unified routing is always active"
+                    .into(),
+            );
+        }
+        Ok(path) if options.allow_route_inventory_env && subsystems.http => {
+            let json = std::fs::read_to_string(path)
+                .map_err(|e| format!("GATEWAY_ROUTE_INVENTORY: {e}"))?;
+            let candidate = crate::inventory::Inventory::parse(&json)?;
+            let qualified = crate::inventory::Inventory::parse(crate::inventory::BUNDLED)?;
+            candidate.require_qualified(&qualified)?;
+            Some(candidate)
+        }
+        _ => None,
+    };
 
     let mut reload_signal = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
         .map_err(|e| format!("SIGHUP registration: {e}"))?;
@@ -1054,15 +1061,8 @@ pub async fn run_with_options(
                     .with_rust_auth_upstream(auth.parse().map_err(|e| format!("{var}: {e}"))?)?;
             }
         }
-        if options.allow_route_inventory_env {
-            if let Ok(path) = std::env::var("GATEWAY_ROUTE_INVENTORY") {
-                let json = std::fs::read_to_string(path)
-                    .map_err(|e| format!("GATEWAY_ROUTE_INVENTORY: {e}"))?;
-                let candidate = crate::inventory::Inventory::parse(&json)?;
-                let qualified = crate::inventory::Inventory::parse(crate::inventory::BUNDLED)?;
-                candidate.require_qualified(&qualified)?;
-                gateway = gateway.with_inventory(&json)?;
-            }
+        if let Some(inventory) = route_inventory {
+            gateway = gateway.with_parsed_inventory(inventory);
         }
         gateway_opt = Some(gateway);
     }
