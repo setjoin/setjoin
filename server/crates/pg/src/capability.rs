@@ -4628,6 +4628,33 @@ impl AdminWorkerPool {
             .await
             .map(|_| ())
     }
+
+    /// Cross-tenant session revocation snapshot using `AdminWorkerPool`
+    /// (`BEGIN READ ONLY` on `setjoin_worker`, `BYPASSRLS`) for `SessionDenylist`.
+    pub async fn active_session_revocations(
+        &self,
+    ) -> Result<Vec<crate::workers::SessionRevocation>, StatementFailure> {
+        let rows = self
+            .run_pre_auth_read_pipelined(
+                "SELECT user_id, scope, COALESCE(jti,''), COALESCE(family_id,''), \
+                 (extract(epoch FROM not_before)*1000000)::bigint, \
+                 (extract(epoch FROM expires_at)*1000000)::bigint \
+                 FROM session_revocations WHERE expires_at > now()",
+                &[],
+            )
+            .await?;
+        Ok(rows
+            .into_iter()
+            .map(|row| crate::workers::SessionRevocation {
+                user_id: row.get(0),
+                scope: row.get(1),
+                jti: row.get(2),
+                family: row.get(3),
+                not_before_nanos: i128::from(row.get::<_, i64>(4)) * 1_000,
+                expires_at_nanos: Some(i128::from(row.get::<_, i64>(5)) * 1_000),
+            })
+            .collect())
+    }
 }
 
 async fn run_pool_autocommit_query(

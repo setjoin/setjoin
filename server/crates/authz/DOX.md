@@ -498,3 +498,11 @@ public-only SM2 verification without `JWT_SECRET` or an SM2 private key.
 - `AuthAuthority::mint_agent_token` signs 15-min ES256 agent access JWTs via `KeySet::sign`;
   `TxFactory::resolve_agent_oauth_code_user` / `resolve_agent_oauth_refresh_user` map OAuth credentials
   to owning `(user_id, email)` via private `AdminWorkerPool` `PreAuthReadTx`.
+
+## Shared policy runtime (#678)
+
+`policy_runtime::PolicyRuntime` composes `PolicyGate` and `TxFactory` with one group resolver. The request pool performs actor-scoped policy reads. The worker pool loads cross-tenant session and device revocations. `ListenHub` delivers session, device, group, conditional-access and managed authentication-chain updates. A runtime with a direct DSN creates a hub. Startup requires an initial session revocation snapshot. A failed device snapshot refresh denies access to the device.
+
+`PolicyGate::admit` verifies device HMACs over the full external path and query and projects conditional-access grants onto `GateAdmission::limited_web()`. The gate checks the authenticated user's current terms acceptance. Attachment GET and HEAD requests additionally accept a narrow proof signed with the current or retiring attachment key and enforce DPoP and sign-in frequency. Ordinary first-party tokens use the configured session verifier. Agent credentials and scoped Drive-native tokens retain their existing surfaces. DAV Negotiate uses the transport's protocol name, and the caller applies any returned tarpit delay.
+
+`revalidate_push_session` checks token lifetime, revocation, live guest status or member mailbox lifecycle, and subscribed application entitlements. Password-protocol registries consume account-wide revocation through `session_denylist::ProtocolSessionSink`. The `policy_gate_db` suite exercises all twelve surfaces.
