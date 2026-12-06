@@ -32,7 +32,7 @@ sha2 = "=0.10.9"
 subtle = "=2.6.1"
 jiff = "=0.2.39"
 ring = "=0.17.14"
-setjoin-pg = { path = "../../pg" }
+setjoin-pg = { path = "../../pg", features = ["worker-pool"] }
 setjoin-threat = { path = "../../threat" }
 setjoin-tls = { path = "../../tls", default-features = false }
 setjoin-authz = { path = "../../authz" }

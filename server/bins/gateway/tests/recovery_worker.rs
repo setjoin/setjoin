@@ -1,10 +1,10 @@
-use crate::common::boot::CommandBootExt;
 use crate::common;
+use crate::common::boot::CommandBootExt;
 use http_body_util::BodyExt;
 
 use setjoin_conformance::{fixture, harness::Db};
 use setjoin_gateway::recovery_worker::{ObjectStore, RecoveryCleanup};
-use setjoin_pg::workers::WorkerDatabase;
+use setjoin_pg::WorkerPool;
 use std::{
     future::Future,
     pin::Pin,
@@ -47,8 +47,9 @@ async fn run_case(executable: bool, protected: bool) {
     else {
         return;
     };
-    let dsn = db.dsn;
-    let (owner, connection) = tokio_postgres::connect(&dsn, NoTls).await.unwrap();
+    let worker_dsn = db.worker_dsn().to_owned();
+    let dsn = &db.dsn;
+    let (owner, connection) = tokio_postgres::connect(dsn, NoTls).await.unwrap();
     let driver = tokio::spawn(connection);
     let account = fixture::account(&owner, "recovery-worker").await.unwrap();
     let incident: String = owner
@@ -72,6 +73,7 @@ async fn run_case(executable: bool, protected: bool) {
     owner.execute("INSERT INTO mail_recovery_upload_sessions (id,incident_id,mailbox_id,uploading_user_id,device_id,artifact_identity,lineage_sha256,raw_mime_sha256,eligibility,declared_size,total_declared_size,receipt,consented_at,expires_at,idempotency_key) VALUES ($1::text::uuid,$2::text::uuid,$3,$4,gen_random_uuid(),decode(repeat('aa',32),'hex'),decode(repeat('bb',32),'hex'),decode(repeat('cc',32),'hex'),'received',1,1,'{}',now(),now()-interval '1 minute',gen_random_uuid())", &[&session, &incident, &account.mailbox, &account.user]).await?;
     owner.execute("INSERT INTO mail_recovery_upload_items (session_id,item_id,role,sha256,declared_size) VALUES ($1::text::uuid,'raw','raw',decode(repeat('aa',32),'hex'),1)", &[&session]).await?;
     owner.execute("INSERT INTO mail_recovery_upload_chunks (session_id,item_id,start_offset,size_bytes,sha256,object_key) VALUES ($1::text::uuid,'raw',0,1,decode(repeat('bb',32),'hex'),$2)", &[&session, &key]).await?;
+    owner.execute("DELETE FROM public.worker_schedules WHERE task_name = 'mail-recovery-cleanup'", &[]).await?;
     let store = Arc::new(Store::default());
     if executable {
         use std::os::unix::process::CommandExt;
@@ -132,12 +134,9 @@ async fn run_case(executable: bool, protected: bool) {
             .env("GATEWAY_AUTH_UPSTREAM", "http://127.0.0.1:1")
             .env("RUST_WORKERS_ON", "mail-recovery-cleanup")
             .env("AUDIT_HMAC_KEY", if protected { "blobs1-worker-audit-key" } else { "" })
-            .env(
-                "DB_DSN",
-                &std::env::var("DB_APP_DSN").expect("disposable app boot database"),
-            )
-            .env("DB_WORKER_DSN", &dsn)
-            .env("DB_DIRECT_DSN", &dsn)
+            .env("DB_DSN", db.app_dsn())
+            .env("DB_WORKER_DSN", &worker_dsn)
+            .env("DB_DIRECT_DSN", &db.direct)
             .env("S3_ENDPOINT", format!("http://{endpoint}"))
             .env("S3_ACCESS_KEY", "test-access")
             .env("S3_SECRET_KEY", "test-secret")
@@ -156,7 +155,9 @@ async fn run_case(executable: bool, protected: bool) {
             }
         }).await.map_err(|_| "startup must run an immediate cleanup tick")??;
     } else {
-        RecoveryCleanup::new(WorkerDatabase::new(&dsn).unwrap(), store.clone()).tick().await?;
+        RecoveryCleanup::new(WorkerPool::from_dsn(&worker_dsn, 4).map_err(|e| e.0)?, store.clone())
+            .tick()
+            .await?;
     }
     let checksum: String = owner.query_one("SELECT checksum FROM admin_audit_log WHERE action='mail_recovery_upload_expire' AND user_id=$1 AND after_state->>'sessionId'=$2", &[&account.user, &session]).await?.get(0);
     if checksum.starts_with("v3:") != protected { return Err("cleanup audit must use the configured Go chain format".into()); }

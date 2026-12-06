@@ -144,7 +144,7 @@ async fn admin_switches_list_and_update_cover_registry() -> Result<(), common::B
     use serde_json::Value;
     use setjoin_conformance::{fixture, harness::Db};
     use setjoin_gateway::{platform::PlatformRoute, Config, Gateway, RouteTable, TrustedProxies};
-    use setjoin_pg::ScopedExecutor;
+    use setjoin_pg::{AppPool, WorkerPool};
     use std::sync::Arc;
 
     let _serial = platform_oracle::SERIAL.lock().await;
@@ -184,10 +184,10 @@ async fn admin_switches_list_and_update_cover_registry() -> Result<(), common::B
         .await?;
 
     let res = async {
-        let exec = ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4)
+        let exec = AppPool::from_dsn(db.app_dsn(), 4)
             .expect("app pool")
             .with_audit_keys("22".repeat(32), String::new());
-        let worker = ScopedExecutor::from_dsn(&db.dsn, 4)
+        let worker = WorkerPool::from_dsn(db.worker_dsn(), 4)
             .expect("worker pool")
             .with_audit_keys("22".repeat(32), String::new());
         let route =

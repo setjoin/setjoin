@@ -9,28 +9,36 @@ use crate::{Body, BoxFuture, Intercept, RequestContext};
 use hyper::{Method, Request, Response};
 use serde::de::{MapAccess, Visitor};
 use setjoin_authz::token::KeySource;
-use setjoin_pg::{CommandOutcome, ScopedExecutor};
+use setjoin_pg::{AppPool, CommandOutcome, WorkerPool};
 use setjoin_user_settings::{prefs, profile, security, settings as db, sync};
 use std::fmt;
 use std::sync::Arc;
 
 pub struct UserSettingsRoute<K: KeySource + 'static> {
-    pub exec: ScopedExecutor,
-    pub worker: Option<ScopedExecutor>,
+    pub exec: AppPool,
+    pub worker: Option<WorkerPool>,
     pub keys: Arc<K>,
     pub issuer: String,
+    tx_factory: setjoin_authz::principals::TxFactory,
 }
 
 impl<K: KeySource + 'static> UserSettingsRoute<K> {
-    pub fn new(exec: ScopedExecutor, keys: Arc<K>, issuer: String) -> Self {
+    pub fn new(exec: AppPool, keys: Arc<K>, issuer: String) -> Self {
+        let tx_factory = setjoin_authz::principals::TxFactory::new(exec.clone());
         Self {
             exec,
             worker: None,
             keys,
             issuer,
+            tx_factory,
         }
     }
-    pub fn with_worker(mut self, worker: ScopedExecutor) -> Self {
+    pub fn with_tx_factory(mut self, tx_factory: setjoin_authz::principals::TxFactory) -> Self {
+        self.tx_factory = tx_factory;
+        self
+    }
+    pub fn with_worker(mut self, worker: WorkerPool) -> Self {
+        self.tx_factory = crate::routes::with_admin_worker(&self.tx_factory, &worker);
         self.worker = Some(worker);
         self
     }
@@ -442,11 +450,12 @@ impl<K: KeySource + 'static> Intercept for UserSettingsRoute<K> {
         })
     }
     fn handle(&self, mut r: Request<Body>, c: RequestContext) -> BoxFuture<Response<Body>> {
-        let (exec, worker, keys, issuer) = (
+        let (exec, worker, keys, issuer, factory) = (
             self.exec.clone(),
             self.worker.clone(),
             self.keys.clone(),
             self.issuer.clone(),
+            self.tx_factory.clone(),
         );
         Box::pin(async move {
             let what = action(r.method(), r.uri().path()).expect("matched route");
@@ -455,10 +464,6 @@ impl<K: KeySource + 'static> Intercept for UserSettingsRoute<K> {
             let auth = match verdict {
                 Ok(auth) => auth,
                 Err(refusal) => return crate::deny::answer(refusal, r, &c).await,
-            };
-            let Some(factory) = crate::policy_composition::tx_factory_from_executors(&exec, None)
-            else {
-                return bare(503, "service unavailable", &c, "");
             };
             let Some(operation) = crate::jmap::random() else {
                 return bare(503, "service unavailable", &c, "");
@@ -747,8 +752,7 @@ impl<K: KeySource + 'static> Intercept for UserSettingsRoute<K> {
                 }
                 Action::DelegationGet => {
                     let uid = user.user().get();
-                    let worker_exec = worker.as_ref().unwrap_or(&exec);
-                    let result = match worker_exec.try_worker_pool() {
+                    let result = match worker.as_ref() {
                         Some(wp) => match wp.begin_repeatable_read_only().await {
                             Ok(mut tx) => {
                                 let rows = tx

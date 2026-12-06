@@ -23,8 +23,9 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use serde_json::{json, Value};
+use setjoin_authz::principals::TxFactory;
 use setjoin_contracts::ids::ActorId;
-use setjoin_pg::{ListenEvent, ListenHub, ScopedExecutor, Type};
+use setjoin_pg::{ListenEvent, ListenHub, Param, Row, StatementFailure, Type, WorkerPool};
 use tokio::sync::{mpsc, Notify};
 use tokio_util::sync::CancellationToken;
 
@@ -639,8 +640,8 @@ impl HubConnection {
 
 /// Process-local scope-keyed `SyncWakeup` push hub over PostgreSQL `LISTEN`.
 pub struct SyncWakeupHub {
-    exec: ScopedExecutor,
-    worker: ScopedExecutor,
+    tx_factory: TxFactory,
+    worker: Option<WorkerPool>,
     registry: Mutex<Registry>,
     next_conn_id: AtomicU64,
     next_grant_gen: AtomicU64,
@@ -663,12 +664,12 @@ impl SyncWakeupHub {
     /// Start a `SyncWakeupHub` sharing an existing process-wide [`ListenHub`].
     pub fn with_listen_hub(
         listen_hub: ListenHub,
-        exec: ScopedExecutor,
-        worker: ScopedExecutor,
+        tx_factory: TxFactory,
+        worker: Option<WorkerPool>,
     ) -> Arc<Self> {
         let shutdown = CancellationToken::new();
         let hub = Arc::new(Self {
-            exec,
+            tx_factory,
             worker,
             registry: Mutex::new(Registry::default()),
             next_conn_id: AtomicU64::new(1),
@@ -695,8 +696,8 @@ impl SyncWakeupHub {
     /// Returns `None` if `direct_dsn` is empty or invalid.
     pub fn from_direct_dsn(
         direct_dsn: &str,
-        exec: ScopedExecutor,
-        worker: ScopedExecutor,
+        tx_factory: TxFactory,
+        worker: Option<WorkerPool>,
     ) -> Option<Arc<Self>> {
         if direct_dsn.trim().is_empty() {
             return None;
@@ -704,7 +705,7 @@ impl SyncWakeupHub {
         let shutdown = CancellationToken::new();
         let listen_hub = ListenHub::spawn(direct_dsn.to_owned(), shutdown.clone()).ok()?;
         let hub = Arc::new(Self {
-            exec,
+            tx_factory,
             worker,
             registry: Mutex::new(Registry::default()),
             next_conn_id: AtomicU64::new(1),
@@ -1307,13 +1308,16 @@ impl SyncWakeupHub {
         let Ok(actor) = ActorId::new(user_id) else {
             return ScopeAttachResult::default();
         };
+        let Ok(principal) = self.tx_factory.mint_capability_user(actor, "", "").await else {
+            return ScopeAttachResult::default();
+        };
 
         let mut descriptors = Vec::new();
         let limit = MAX_ATTACHED_SCOPES as i64;
         if let Ok(Ok(rows)) = tokio::time::timeout(
             ATTACH_AUTH_DEADLINE,
-            self.exec.read_user_scoped(
-                actor,
+            self.tx_factory.run_user_read_pipelined(
+                &principal,
                 "SELECT cm.channel_id \
                    FROM public.chat_channel_members cm \
                   WHERE cm.user_id = $1 \
@@ -1339,8 +1343,8 @@ impl SyncWakeupHub {
         if remaining > 0 {
             if let Ok(Ok(rows)) = tokio::time::timeout(
                 ATTACH_AUTH_DEADLINE,
-                self.exec.read_user_scoped(
-                    actor,
+                self.tx_factory.run_user_read_pipelined(
+                    &principal,
                     "SELECT s.id \
                        FROM public.drive_spaces s \
                       WHERE public.check_user_app_entitlement($1, 'drive') \
@@ -1370,6 +1374,20 @@ impl SyncWakeupHub {
         self.attach_scopes(conn_id, &descriptors).await
     }
 
+    async fn worker_read(
+        &self,
+        sql: &'static str,
+        params: &[Param<'_>],
+    ) -> Result<Vec<Row>, StatementFailure> {
+        let worker = self.worker.as_ref().ok_or_else(|| StatementFailure {
+            sqlstate: None,
+            hint: None,
+            message: "sync authorization requires a worker pool".to_owned(),
+        })?;
+        worker.run_read_only_pipelined(None, None, sql, params).await
+
+    }
+
     async fn authorize_batched(
         &self,
         actor: ActorId,
@@ -1389,8 +1407,7 @@ impl SyncWakeupHub {
         if !mailbox_reqs.is_empty() && !is_guest {
             let ids: Vec<i64> = mailbox_reqs.iter().map(|(id, _)| *id).collect();
             let rows = self
-                .worker
-                .read(
+                .worker_read(
                     "SELECT m.id, \
                             (m.user_id = $1) AS is_owner, \
                             COALESCE(m.enabled, false) \
@@ -1448,13 +1465,19 @@ impl SyncWakeupHub {
             }
         }
 
+        if channel_reqs.is_empty() && space_reqs.is_empty() {
+            return Ok(out);
+        }
+        let user_principal = self.tx_factory.mint_capability_user(actor, "", "").await
+            .map_err(|e| e.to_string())?;
+
         // Query 2: Channel scopes (at most 1 batched query with = ANY($2::bigint[]))
         if !channel_reqs.is_empty() {
             let ids: Vec<i64> = channel_reqs.iter().map(|(id, _)| *id).collect();
             let rows = self
-                .exec
-                .read_user_scoped(
-                    actor,
+                .tx_factory
+                .run_user_read_pipelined(
+                    &user_principal,
                     "SELECT cm.channel_id \
                        FROM public.chat_channel_members cm \
                        JOIN public.chat_channels c ON c.id = cm.channel_id \
@@ -1482,9 +1505,9 @@ impl SyncWakeupHub {
         if !space_reqs.is_empty() {
             let ids: Vec<i64> = space_reqs.iter().map(|(id, _)| *id).collect();
             let rows = self
-                .exec
-                .read_user_scoped(
-                    actor,
+                .tx_factory
+                .run_user_read_pipelined(
+                    &user_principal,
                     "SELECT s.id \
                        FROM public.drive_spaces s \
                       WHERE s.id = ANY($2::bigint[]) \
@@ -1551,8 +1574,7 @@ impl SyncWakeupHub {
 
         if let Some(hub) = weak_hub.upgrade() {
             if let Ok(rows) = hub
-                .worker
-                .read(
+                .worker_read(
                     "SELECT COALESCE((SELECT MAX(id) FROM public.scope_revocations), 0)::bigint, \
                             COALESCE((SELECT MAX(cursor) FROM public.drive_access_invalidations), 0)::bigint",
                     &[],
@@ -1734,8 +1756,7 @@ impl SyncWakeupHub {
         }
         self.revocation_signal_epoch.fetch_add(1, Ordering::AcqRel);
         let rows = match self
-            .worker
-            .read(
+            .worker_read(
                 "SELECT id, user_id, scope_kind, scope_id, subtree_anchor_id, reason \
                    FROM public.scope_revocations \
                   WHERE id = $1",
@@ -1875,8 +1896,7 @@ impl SyncWakeupHub {
         self.last_seen_drive_invalidation_cursor
             .fetch_max(cursor, Ordering::AcqRel);
         let rows = match self
-            .worker
-            .read(
+            .worker_read(
                 "SELECT space_id, principal_kind, principal_id, anchor_node_id, reason \
                    FROM public.drive_access_invalidations \
                   WHERE cursor = $1",
@@ -1993,8 +2013,7 @@ impl SyncWakeupHub {
             .saturating_sub(1000);
         loop {
             let rows = match self
-                .worker
-                .read(
+                .worker_read(
                     "SELECT id, user_id, scope_kind, scope_id, subtree_anchor_id, reason \
                        FROM public.scope_revocations \
                       WHERE id > $1 \
@@ -2062,8 +2081,7 @@ impl SyncWakeupHub {
         let mut seen_drive_cursors: HashSet<i64> = HashSet::new();
         loop {
             let rows = match self
-                .worker
-                .read(
+                .worker_read(
                     "SELECT cursor, space_id, principal_kind, principal_id, anchor_node_id, reason \
                        FROM public.drive_access_invalidations \
                       WHERE cursor > $2 \
@@ -2252,8 +2270,7 @@ impl SyncWakeupHub {
                     return Ok(LiveAccess::Denied);
                 }
                 let rows = self
-                    .worker
-                    .read(
+                    .worker_read(
                         "SELECT (m.user_id = $1) AS is_owner, \
                                 COALESCE(m.enabled, false) \
                                   AND COALESCE(public.mailbox_lifecycle_access_allowed(m.id), true) AS active, \
@@ -2310,8 +2327,7 @@ impl SyncWakeupHub {
             }
             ScopeKind::Channel => {
                 let rows = self
-                    .worker
-                    .read(
+                    .worker_read(
                         "SELECT EXISTS ( \
                            SELECT 1 \
                              FROM public.chat_channel_members cm \
@@ -2340,8 +2356,7 @@ impl SyncWakeupHub {
             }
             ScopeKind::Space => {
                 let rows = self
-                    .worker
-                    .read(
+                    .worker_read(
                         "SELECT public.check_user_app_entitlement($1, 'drive') \
                             AND public.drive_user_has_space_access($1, $2)",
                         &[(&user_id, Type::INT8), (&key.id, Type::INT8)],

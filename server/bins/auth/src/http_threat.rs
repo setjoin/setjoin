@@ -377,8 +377,8 @@ impl AuthServer {
         let fp = setjoin_threat::stored_fingerprint(agent, ip);
         // Zero rows affected is a suppressed row; a database error is not counted.
         if let Ok(0) = self
-            .exec
-            .protocol_statement_count(
+            .app_pool
+            .run_autocommit_count(
                 setjoin_threat::REFUSAL_INSERT,
                 &[
                     (&ip, Type::TEXT),
@@ -406,7 +406,7 @@ impl AuthServer {
         agent: &str,
         username: &str,
     ) -> Option<Response<Body>> {
-        let reason = match setjoin_threat::ip_rule_blocked(&self.exec, ip).await {
+        let reason = match setjoin_threat::ip_rule_blocked(&self.app_pool, ip).await {
             Ok(false) => return None,
             Ok(true) => "ip_blocked",
             Err(()) => {
@@ -556,7 +556,7 @@ mod tests {
         use http_body_util::BodyExt;
         use std::time::Duration;
 
-        let exec = setjoin_pg::ScopedExecutor::from_dsn_with(
+        let pool = setjoin_pg::AppPool::from_dsn_with(
             "host=127.0.0.1 port=1 user=gate dbname=gate",
             1,
             setjoin_pg::Timeouts {
@@ -566,7 +566,7 @@ mod tests {
             },
         )
         .unwrap();
-        let server = crate::AuthServer::new(exec);
+        let server = crate::AuthServer::new(pool);
         let response = tokio::time::timeout(
             Duration::from_secs(5),
             server.http_ip_rules("198.51.100.7", "test-agent", ""),

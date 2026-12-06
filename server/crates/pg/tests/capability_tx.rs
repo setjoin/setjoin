@@ -20,9 +20,8 @@ use setjoin_contracts::{
 };
 use setjoin_db::lifecycle::accepted_contract;
 use setjoin_pg::{
-    mint, operation_hex, AppPool, AuditEvent, CommandOutcome, MailboxAuthContext,
-    PgBouncerAttestation, PlanCacheHint, PreparedStatementMode, ReceiptCommand, Rejection,
-    ScopedExecutor, ScopedTx, Timeouts, Type, WorkerPool,
+    mint, operation_hex, AppPool, AuditEvent, CommandOutcome, PgBouncerAttestation, PlanCacheHint,
+    PreparedStatementMode, ReceiptCommand, Rejection, Timeouts, Type, WorkerPool,
 };
 use std::{
     net::SocketAddr,
@@ -70,7 +69,7 @@ fn app_dsn(owner: &str) -> String {
 }
 
 fn worker_dsn(owner: &str) -> String {
-    // Match WorkerDatabase::from_dsns & tests/sql-contracts: never strip a
+    // Match worker pool credential policy & tests/sql-contracts: never strip a
     // SCRAM-SHA-256 password to forge setjoin_worker when DB_WORKER_DSN is unset.
     explicit_worker_dsn().unwrap_or_else(|| owner.to_owned())
 }
@@ -644,6 +643,7 @@ async fn mailbox_read_only_enforces_25006_and_supports_divergent_actor_owner() {
     let pool = AppPool::from_dsn(&fx.app_dsn, 1).unwrap();
     // Delegated mailbox: actor = user_b, mailbox = mailbox_a (owned by user_a!).
     let delegated = mint::mailbox(
+        setjoin_pg_mint::AUTHORITY,
         ActorId::new(fx.user_b).unwrap(),
         MailboxId::new(fx.mailbox_a).unwrap(),
         Generation(1),
@@ -702,7 +702,11 @@ async fn user_tx_installs_empty_mailbox_guc_and_verified_actor() {
         return;
     };
     let pool = AppPool::from_dsn(&fx.app_dsn, 1).unwrap();
-    let user = mint::user(ActorId::new(fx.user_a).unwrap(), Generation(1));
+    let user = mint::user(
+        setjoin_pg_mint::AUTHORITY,
+        ActorId::new(fx.user_a).unwrap(),
+        Generation(1),
+    );
 
     let rows = pool
         .run_user_read_pipelined(
@@ -780,7 +784,11 @@ async fn admin_write_and_sensitive_read_commit_core_audit_under_lean_policy_and_
     let pool = AppPool::from_dsn(&fx.app_dsn, 2)
         .unwrap()
         .with_audit_keys("enc-key-540".into(), "hmac-key-540".into());
-    let admin = mint::admin(ActorId::new(fx.user_a).unwrap(), Generation(1));
+    let admin = mint::admin(
+        setjoin_pg_mint::AUTHORITY,
+        ActorId::new(fx.user_a).unwrap(),
+        Generation(1),
+    );
 
     // A) Interactive AdminWriteTx<Unaudited> -> record_audit -> AdminWriteTx<Audited>::commit
     let env1 = make_envelope(admin.authority());
@@ -924,6 +932,41 @@ async fn admin_write_and_sensitive_read_commit_core_audit_under_lean_policy_and_
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
+async fn worker_scan_delivers_rows_before_a_later_database_error() {
+    use futures_util::TryStreamExt;
+
+    let Some(fx) = setup_fixture("worker_stream_failure").await else {
+        return;
+    };
+    let pool = WorkerPool::from_dsn(&fx.worker_dsn, 1).unwrap();
+    let mut tx = pool.begin_repeatable_read_only().await.unwrap();
+    let mut rows = tx
+        .query_stream(
+            "SELECT i, repeat('x', 16384), 1 / (4 - i) FROM generate_series(1, 4) AS i",
+            &[],
+        )
+        .await
+        .unwrap();
+    for expected in 1..=3 {
+        assert_eq!(
+            rows.try_next().await.unwrap().unwrap().get::<_, i32>(0),
+            expected
+        );
+    }
+    let err = rows.try_next().await.unwrap_err();
+    assert_eq!(err.sqlstate.as_deref(), Some("22012"));
+    drop(rows);
+    tx.rollback().await.unwrap();
+    let mut next = pool.begin_repeatable_read_only().await.unwrap();
+    assert_eq!(
+        next.query("SELECT 7", &[]).await.unwrap()[0].get::<_, i32>(0),
+        7
+    );
+    next.commit().await.unwrap();
+    fx.cleanup().await;
+}
+
+#[tokio::test]
 async fn worker_pool_and_worker_tx_use_bypassrls_and_clear_tenant_gucs() {
     let Some(fx) = setup_fixture("worker_pool_bypassrls").await else {
         return;
@@ -973,6 +1016,7 @@ async fn tcp_proxy_proves_1rtt_pipelined_and_2rtt_interactive_and_large_multichu
 
     let pool = AppPool::from_dsn(&proxied_dsn, 1).unwrap();
     let mb = mint::mailbox(
+        setjoin_pg_mint::AUTHORITY,
         ActorId::new(fx.user_a).unwrap(),
         MailboxId::new(fx.mailbox_a).unwrap(),
         Generation(1),
@@ -1086,6 +1130,7 @@ async fn client_side_tosql_and_nul_failures_in_pipeline_never_send_commit_or_wri
 
     let pool = AppPool::from_dsn(&proxied_dsn, 1).unwrap();
     let mb = mint::mailbox(
+        setjoin_pg_mint::AUTHORITY,
         ActorId::new(fx.user_a).unwrap(),
         MailboxId::new(fx.mailbox_a).unwrap(),
         Generation(1),
@@ -1204,6 +1249,7 @@ async fn step1_begin_error_quarantines_and_classifies_tightened_truth_table() {
 
     let pool = AppPool::from_dsn(&proxied_dsn, 1).unwrap();
     let mb = mint::mailbox(
+        setjoin_pg_mint::AUTHORITY,
         ActorId::new(fx.user_a).unwrap(),
         MailboxId::new(fx.mailbox_a).unwrap(),
         Generation(1),
@@ -1292,6 +1338,7 @@ async fn mid_pipeline_bz001_returns_bz001_not_25p02_and_recycles_cleanly_on_pool
     };
     let pool = AppPool::from_dsn(&fx.app_dsn, 1).unwrap();
     let mb = mint::mailbox(
+        setjoin_pg_mint::AUTHORITY,
         ActorId::new(fx.user_a).unwrap(),
         MailboxId::new(fx.mailbox_a).unwrap(),
         Generation(1),
@@ -1411,6 +1458,7 @@ async fn stale_socket_retry_on_2rtt_write_and_read_only_avoids_spurious_unknown(
 
     let pool = AppPool::from_dsn(&proxied_dsn, 1).unwrap();
     let mb = mint::mailbox(
+        setjoin_pg_mint::AUTHORITY,
         ActorId::new(fx.user_a).unwrap(),
         MailboxId::new(fx.mailbox_a).unwrap(),
         Generation(1),
@@ -1462,35 +1510,6 @@ async fn stale_socket_retry_on_2rtt_write_and_read_only_avoids_spurious_unknown(
     );
     assert_eq!(proxy.connections(), conns_before + 1);
 
-    // 3) Legacy ScopedExecutor::run 2-RTT stale-socket retry (NO spurious Unknown!):
-    let legacy = ScopedExecutor::from_dsn(&proxied_dsn, 1).unwrap();
-    let auth = MailboxAuthContext::from_authenticated_session(
-        ActorId::new(fx.user_a).unwrap(),
-        MailboxId::new(fx.mailbox_a).unwrap(),
-        Generation(1),
-    );
-    let _ = legacy.read("SELECT 1::int4", &[]).await.unwrap();
-    let conns_before = proxy.connections();
-    let drops_before = proxy.dropped_on_c2s();
-    proxy.arm_drop_on_next_c2s();
-    let env2 = make_envelope(auth.authority());
-    let out2 = legacy
-        .run(&env2, &auth, deadline(), async |tx: &mut ScopedTx| {
-            let r = tx.query("SELECT 13::int4", &[]).await?;
-            Ok::<_, setjoin_pg::StatementFailure>(r[0].get::<_, i32>(0))
-        })
-        .await;
-    assert!(
-        matches!(out2, CommandOutcome::Committed(13)),
-        "legacy ScopedExecutor::run must retry stale socket on BEGIN: {out2:?}"
-    );
-    assert_eq!(
-        proxy.dropped_on_c2s(),
-        drops_before + 1,
-        "legacy ScopedExecutor::run attempt 0 must hit half-open drop on BEGIN"
-    );
-    assert_eq!(proxy.connections(), conns_before + 1);
-
     fx.cleanup().await;
 }
 
@@ -1510,6 +1529,7 @@ async fn dropping_dirty_lease_on_non_tokio_std_thread_never_panics() {
         .unwrap();
 
     let mb = mint::mailbox(
+        setjoin_pg_mint::AUTHORITY,
         ActorId::new(fx.user_a).unwrap(),
         MailboxId::new(fx.mailbox_a).unwrap(),
         Generation(1),
@@ -1549,6 +1569,7 @@ async fn held_lock_cancel_request_releases_advisory_xact_lock_promptly_before_st
     };
     let pool = AppPool::from_dsn_with(&fx.app_dsn, 1, long_timeouts).unwrap();
     let mb = mint::mailbox(
+        setjoin_pg_mint::AUTHORITY,
         ActorId::new(fx.user_a).unwrap(),
         MailboxId::new(fx.mailbox_a).unwrap(),
         Generation(1),
@@ -1615,6 +1636,7 @@ async fn opt_in_prepared_lru_cap_force_custom_plan_and_unnamed_zero_typeinfo() {
         return;
     };
     let mb = mint::mailbox(
+        setjoin_pg_mint::AUTHORITY,
         ActorId::new(fx.user_a).unwrap(),
         MailboxId::new(fx.mailbox_a).unwrap(),
         Generation(1),
@@ -1713,12 +1735,21 @@ async fn interactive_capability_tx_local_refusal_rolls_back_cleanly_without_unkn
     };
     let pool = AppPool::from_dsn(&fx.app_dsn, 1).unwrap();
     let mb = mint::mailbox(
+        setjoin_pg_mint::AUTHORITY,
         ActorId::new(fx.user_a).unwrap(),
         MailboxId::new(fx.mailbox_a).unwrap(),
         Generation(1),
     );
-    let user = mint::user(ActorId::new(fx.user_a).unwrap(), Generation(1));
-    let admin = mint::admin(ActorId::new(fx.user_a).unwrap(), Generation(1));
+    let user = mint::user(
+        setjoin_pg_mint::AUTHORITY,
+        ActorId::new(fx.user_a).unwrap(),
+        Generation(1),
+    );
+    let admin = mint::admin(
+        setjoin_pg_mint::AUTHORITY,
+        ActorId::new(fx.user_a).unwrap(),
+        Generation(1),
+    );
 
     let pid_before: i32 = pool
         .run_mailbox_read_pipelined(&mb, "SELECT pg_backend_pid()", &[])
@@ -1842,7 +1873,11 @@ async fn phase546a_audited_reducer_contract_enforces_db_core_audit_proof() {
     };
     let worker_pool = WorkerPool::from_dsn(&fx.worker_dsn, 4).expect("WorkerPool");
     let admin_pool = worker_pool.admin_pool();
-    let admin = mint::admin(ActorId::new(fx.user_a).unwrap(), Generation(1));
+    let admin = mint::admin(
+        setjoin_pg_mint::AUTHORITY,
+        ActorId::new(fx.user_a).unwrap(),
+        Generation(1),
+    );
 
     // Create a disposable custom role to delete via rust_admin_role_delete.
     let role_id: i64 = fx
@@ -1987,12 +2022,21 @@ async fn phase546a_effect_writes_lock_order_semaphore_lookup_iterated_and_pre_au
     let admin_pool = worker_pool.admin_pool();
 
     let mb = mint::mailbox(
+        setjoin_pg_mint::AUTHORITY,
         ActorId::new(fx.user_a).unwrap(),
         MailboxId::new(fx.mailbox_a).unwrap(),
         Generation(1),
     );
-    let user = mint::user(ActorId::new(fx.user_a).unwrap(), Generation(1));
-    let admin = mint::admin(ActorId::new(fx.user_a).unwrap(), Generation(1));
+    let user = mint::user(
+        setjoin_pg_mint::AUTHORITY,
+        ActorId::new(fx.user_a).unwrap(),
+        Generation(1),
+    );
+    let admin = mint::admin(
+        setjoin_pg_mint::AUTHORITY,
+        ActorId::new(fx.user_a).unwrap(),
+        Generation(1),
+    );
 
     let has_explicit_app = explicit_app_dsn().is_some();
     let has_explicit_worker = explicit_worker_dsn().is_some();
@@ -2178,6 +2222,746 @@ async fn phase546a_effect_writes_lock_order_semaphore_lookup_iterated_and_pre_au
     // PreAuthReadTx refuses non-AuthPreScope contracts locally.
     assert!(pre_tx.query_contract(&ITER_MB, &[]).await.is_err());
     pre_tx.finish().await.unwrap();
+
+    fx.cleanup().await;
+}
+
+#[tokio::test]
+async fn auth_db_from_pools_enforces_user_scoped_and_pre_auth_scopes() {
+    let Some(fx) = setup_fixture("auth_db_from_pools_user_and_pre_auth").await else {
+        return;
+    };
+    let has_explicit_app = explicit_app_dsn().is_some();
+    let has_explicit_worker = explicit_worker_dsn().is_some();
+
+    let app_pool = AppPool::from_dsn(&fx.app_dsn, 4).expect("AppPool");
+    let worker_pool = WorkerPool::from_dsn(&fx.worker_dsn, 4).expect("WorkerPool");
+    let auth_db = setjoin_pg::AuthDb::from_pools(app_pool, worker_pool.admin_pool())
+        .with_audit_keys("enc-key-674".into(), "hmac-key-674".into());
+
+    let actor = ActorId::new(fx.user_a).unwrap();
+
+    // 1. UserScoped read runs on AppPool (NOBYPASSRLS) with current_user_id and audit keys.
+    static USER_READ_WHOAMI: setjoin_pg::SqlContract = setjoin_pg::SqlContract {
+        id: "test674.user_read_whoami",
+        domain: "test",
+        sql: "SELECT current_setting('app.current_user_id', true), \
+                     current_setting('app.encryption_key', true), \
+                     (NOT r.rolsuper AND NOT r.rolbypassrls), \
+                     current_user::text \
+                FROM pg_roles r WHERE r.rolname = current_user",
+        params: &[],
+        columns: &[
+            setjoin_pg::ColumnSpec::unnamed(Type::TEXT),
+            setjoin_pg::ColumnSpec::unnamed(Type::TEXT),
+            setjoin_pg::ColumnSpec::unnamed(Type::BOOL),
+            setjoin_pg::ColumnSpec::unnamed(Type::TEXT),
+        ],
+        scope: setjoin_pg::SqlScope::UserScoped,
+        rls_check: setjoin_pg::RlsCheck::PrepareAndExplain,
+        audit: setjoin_pg::SqlAuditPosture::Standard,
+    };
+    let rows = auth_db
+        .read_user_scoped_contract(actor, &USER_READ_WHOAMI, &[])
+        .await
+        .expect("UserScoped read via AuthDb::from_pools");
+    assert_eq!(rows[0].get::<_, String>(0), fx.user_a.to_string());
+    assert_eq!(rows[0].get::<_, String>(1), "enc-key-674");
+    if has_explicit_app {
+        assert!(
+            rows[0].get::<_, bool>(2),
+            "UserScoped must run on NOBYPASSRLS role"
+        );
+        assert_eq!(rows[0].get::<_, String>(3), "setjoin_app");
+    }
+
+    // 2. UserScoped command with receipt inserts sha256(op_hex:actor) receipt on AppPool.
+    static USER_CMD_NOOP: setjoin_pg::SqlContract = setjoin_pg::SqlContract {
+        id: "test674.user_cmd_noop",
+        domain: "test",
+        sql: "SELECT current_setting('app.current_user_id', true), \
+                     current_setting('app.audit_hmac_key', true), \
+                     (NOT r.rolsuper AND NOT r.rolbypassrls) \
+                FROM pg_roles r WHERE r.rolname = current_user",
+        params: &[],
+        columns: &[
+            setjoin_pg::ColumnSpec::unnamed(Type::TEXT),
+            setjoin_pg::ColumnSpec::unnamed(Type::TEXT),
+            setjoin_pg::ColumnSpec::unnamed(Type::BOOL),
+        ],
+        scope: setjoin_pg::SqlScope::UserScoped,
+        rls_check: setjoin_pg::RlsCheck::PrepareAndExplain,
+        audit: setjoin_pg::SqlAuditPosture::Standard,
+    };
+    let op = next_op();
+    let receipted = auth_db.with_user_receipt(ReceiptCommand {
+        family: "test674",
+        command: "user_cmd",
+    });
+    let outcome = receipted
+        .run_user_command_contract(actor, op, &USER_CMD_NOOP, &[], |rows| {
+            Ok((
+                rows[0].get::<_, String>(0),
+                rows[0].get::<_, String>(1),
+                rows[0].get::<_, bool>(2),
+            ))
+        })
+        .await;
+    match outcome {
+        CommandOutcome::Committed((uid, hmac, non_bypass)) => {
+            assert_eq!(uid, fx.user_a.to_string());
+            assert_eq!(hmac, "hmac-key-674");
+            if has_explicit_app {
+                assert!(
+                    non_bypass,
+                    "UserScoped command must run on NOBYPASSRLS role"
+                );
+            }
+        }
+        other => panic!("expected Committed user command, got {other:?}"),
+    }
+    let op_hex = operation_hex(op);
+    let actor_str = fx.user_a.to_string();
+    let receipt_exists: bool = fx
+        .owner
+        .query_one(
+            "SELECT EXISTS(SELECT 1 FROM public.rust_operation_receipts \
+              WHERE operation_id = substr(encode(digest($1::text || ':' || $2::text, 'sha256'), 'hex'), 1, 32)::uuid \
+                AND family = 'test674' AND command = 'user_cmd')",
+            &[&op_hex, &actor_str],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert!(
+        receipt_exists,
+        "AuthDb user command must write actor-salted receipt"
+    );
+    let _ = fx
+        .owner
+        .execute(
+            "DELETE FROM public.rust_operation_receipts \
+              WHERE operation_id = substr(encode(digest($1::text || ':' || $2::text, 'sha256'), 'hex'), 1, 32)::uuid",
+            &[&op_hex, &actor_str],
+        )
+        .await;
+
+    // 3. AuthPreScope read & iterated read run on AdminWorkerPool / PreAuthReadTx (BYPASSRLS).
+    static PRE_AUTH_QUERY: setjoin_pg::SqlContract = setjoin_pg::SqlContract {
+        id: "test674.pre_auth_query",
+        domain: "test",
+        sql: "SELECT u.id, (r.rolbypassrls OR r.rolsuper), current_user::text \
+                FROM users u JOIN pg_roles r ON r.rolname = current_user WHERE u.id = $1",
+        params: &[Type::INT8],
+        columns: &[
+            setjoin_pg::ColumnSpec::named("id", Type::INT8),
+            setjoin_pg::ColumnSpec::unnamed(Type::BOOL),
+            setjoin_pg::ColumnSpec::unnamed(Type::TEXT),
+        ],
+        scope: setjoin_pg::SqlScope::AuthPreScope,
+        rls_check: setjoin_pg::RlsCheck::PrepareAndExplain,
+        audit: setjoin_pg::SqlAuditPosture::Standard,
+    };
+    let pre_rows = auth_db
+        .read_contract(&PRE_AUTH_QUERY, &[(&fx.user_b, Type::INT8)])
+        .await
+        .expect("AuthPreScope read via AuthDb::from_pools");
+    assert_eq!(pre_rows.len(), 1);
+    assert_eq!(pre_rows[0].get::<_, i64>(0), fx.user_b);
+    assert!(
+        pre_rows[0].get::<_, bool>(1),
+        "AuthPreScope must have BYPASSRLS"
+    );
+    if has_explicit_worker {
+        assert_eq!(pre_rows[0].get::<_, String>(2), "setjoin_worker");
+    }
+
+    static PRE_AUTH_ITER: setjoin_pg::SqlContract = setjoin_pg::SqlContract {
+        id: "test674.pre_auth_iter",
+        domain: "test",
+        sql: "SELECT CASE WHEN g = 3 THEN 1 / (g - 3) ELSE g END AS v FROM generate_series(1, 5) g",
+        params: &[],
+        columns: &[setjoin_pg::ColumnSpec::named("v", Type::INT4)],
+        scope: setjoin_pg::SqlScope::AuthPreScope,
+        rls_check: setjoin_pg::RlsCheck::PrepareAndExplain,
+        audit: setjoin_pg::SqlAuditPosture::Standard,
+    };
+    let partial = auth_db
+        .read_iterated_contract(&PRE_AUTH_ITER, &[])
+        .await
+        .expect("AuthPreScope iterated read retains partial rows");
+    assert_eq!(
+        partial
+            .iter()
+            .map(|r| r.get::<_, i32>(0))
+            .collect::<Vec<_>>(),
+        vec![1, 2]
+    );
+
+    // 4. Scope mismatches are refused fail-closed.
+    assert!(
+        auth_db.read_contract(&USER_READ_WHOAMI, &[]).await.is_err(),
+        "read_contract must reject UserScoped"
+    );
+    assert!(
+        auth_db
+            .read_user_scoped_contract(actor, &PRE_AUTH_QUERY, &[(&fx.user_b, Type::INT8)])
+            .await
+            .is_err(),
+        "read_user_scoped_contract must reject AuthPreScope"
+    );
+    let mismatched = auth_db
+        .run_user_command_contract(
+            actor,
+            next_op(),
+            &PRE_AUTH_QUERY,
+            &[(&fx.user_b, Type::INT8)],
+            |_| Ok(()),
+        )
+        .await;
+    assert!(
+        matches!(
+            mismatched,
+            CommandOutcome::RolledBack(Rejection::Statement(_))
+        ),
+        "run_user_command_contract must reject AuthPreScope: {mismatched:?}"
+    );
+
+    fx.cleanup().await;
+}
+
+#[tokio::test]
+async fn auth_db_from_pools_worker_bypass_proven_contract_and_protocol_tx_invariants() {
+    let Some(fx) = setup_fixture("auth_db_worker_bypass_proven_protocol").await else {
+        return;
+    };
+    let has_explicit_app = explicit_app_dsn().is_some();
+    let has_explicit_worker = explicit_worker_dsn().is_some();
+
+    let app_pool = AppPool::from_dsn(&fx.app_dsn, 1).expect("AppPool");
+    let worker_pool = WorkerPool::from_dsn(&fx.worker_dsn, 1).expect("WorkerPool");
+    let unkeyed = setjoin_pg::AuthDb::from_pools(app_pool.clone(), worker_pool.admin_pool());
+    let worker_pool = worker_pool.with_audit_keys("w-enc-674".into(), "w-hmac-674".into());
+    let admin_pool = worker_pool.admin_pool();
+
+    static WORKER_READ_MSGS: setjoin_pg::SqlContract = setjoin_pg::SqlContract {
+        id: "test674.worker_read_msgs",
+        domain: "test",
+        sql: "SELECT count(*)::bigint, (r.rolbypassrls OR r.rolsuper), current_user::text \
+                FROM messages m JOIN pg_roles r ON r.rolname = current_user \
+               WHERE m.id = ANY($1) GROUP BY r.rolbypassrls, r.rolsuper",
+        params: &[Type::INT8_ARRAY],
+        columns: &[
+            setjoin_pg::ColumnSpec::unnamed(Type::INT8),
+            setjoin_pg::ColumnSpec::unnamed(Type::BOOL),
+            setjoin_pg::ColumnSpec::unnamed(Type::TEXT),
+        ],
+        scope: setjoin_pg::SqlScope::WorkerBypass,
+        rls_check: setjoin_pg::RlsCheck::PrepareAndExplain,
+        audit: setjoin_pg::SqlAuditPosture::Standard,
+    };
+    static USER_FOLLOWUP: setjoin_pg::SqlContract = setjoin_pg::SqlContract {
+        id: "test674.user_followup",
+        domain: "test",
+        sql: "SELECT current_setting('app.current_user_id', true), \
+                     (NOT r.rolsuper AND NOT r.rolbypassrls) \
+                FROM pg_roles r WHERE r.rolname = current_user",
+        params: &[],
+        columns: &[
+            setjoin_pg::ColumnSpec::unnamed(Type::TEXT),
+            setjoin_pg::ColumnSpec::unnamed(Type::BOOL),
+        ],
+        scope: setjoin_pg::SqlScope::UserScoped,
+        rls_check: setjoin_pg::RlsCheck::PrepareAndExplain,
+        audit: setjoin_pg::SqlAuditPosture::Standard,
+    };
+    static WORKER_FOLLOWUP: setjoin_pg::SqlContract = setjoin_pg::SqlContract {
+        id: "test674.worker_followup",
+        domain: "test",
+        sql: "SELECT current_setting('app.current_user_id', true), \
+                     current_setting('app.encryption_key', true), \
+                     (r.rolbypassrls OR r.rolsuper) \
+                FROM pg_roles r WHERE r.rolname = current_user",
+        params: &[],
+        columns: &[
+            setjoin_pg::ColumnSpec::unnamed(Type::TEXT),
+            setjoin_pg::ColumnSpec::unnamed(Type::TEXT),
+            setjoin_pg::ColumnSpec::unnamed(Type::BOOL),
+        ],
+        scope: setjoin_pg::SqlScope::WorkerBypass,
+        rls_check: setjoin_pg::RlsCheck::PrepareAndExplain,
+        audit: setjoin_pg::SqlAuditPosture::Standard,
+    };
+    static WORKER_PROTO_READ: setjoin_pg::SqlContract = setjoin_pg::SqlContract {
+        id: "test674.worker_proto_read",
+        domain: "test",
+        sql: "SELECT COALESCE(current_setting('app.current_user_id', true), ''), \
+                     COALESCE(current_setting('app.current_mailbox_id', true), ''), \
+                     (r.rolbypassrls OR r.rolsuper) \
+                FROM pg_roles r WHERE r.rolname = current_user",
+        params: &[],
+        columns: &[
+            setjoin_pg::ColumnSpec::unnamed(Type::TEXT),
+            setjoin_pg::ColumnSpec::unnamed(Type::TEXT),
+            setjoin_pg::ColumnSpec::unnamed(Type::BOOL),
+        ],
+        scope: setjoin_pg::SqlScope::WorkerBypass,
+        rls_check: setjoin_pg::RlsCheck::PrepareAndExplain,
+        audit: setjoin_pg::SqlAuditPosture::Standard,
+    };
+
+    // 1. AdminWorkerPool contract-verified WorkerBypass methods + ProvenContract.
+    let msg_ids = vec![fx.message_a, fx.message_b];
+    let w_rows = admin_pool
+        .run_worker_read_contract(&WORKER_READ_MSGS, &[&msg_ids])
+        .await
+        .expect("AdminWorkerPool WorkerBypass read");
+    assert_eq!(w_rows[0].get::<_, i64>(0), 2);
+    assert!(w_rows[0].get::<_, bool>(1));
+    if has_explicit_worker {
+        assert_eq!(w_rows[0].get::<_, String>(2), "setjoin_worker");
+    }
+    assert!(
+        admin_pool
+            .run_worker_read_contract(&USER_FOLLOWUP, &[])
+            .await
+            .is_err(),
+        "AdminWorkerPool::run_worker_read_contract must reject UserScoped"
+    );
+
+    let actor = ActorId::new(fx.user_a).unwrap();
+    let proven_op = next_op();
+    let proven_out = admin_pool
+        .run_worker_proven_contract(
+            actor,
+            proven_op,
+            None,
+            setjoin_pg::ProvenContract::new(&WORKER_FOLLOWUP),
+            |rows| {
+                Ok((
+                    rows[0].get::<_, String>(0),
+                    rows[0].get::<_, String>(1),
+                    rows[0].get::<_, bool>(2),
+                ))
+            },
+        )
+        .await;
+    match proven_out {
+        CommandOutcome::Committed((uid, enc, bypass)) => {
+            assert_eq!(uid, fx.user_a.to_string());
+            assert_eq!(enc, "w-enc-674");
+            assert!(bypass);
+        }
+        other => panic!("expected Committed run_worker_proven_contract, got {other:?}"),
+    }
+    let bad_proven = admin_pool
+        .run_worker_proven_contract(
+            actor,
+            next_op(),
+            None,
+            setjoin_pg::ProvenContract::new(&USER_FOLLOWUP),
+            |_| Ok(()),
+        )
+        .await;
+    assert!(
+        matches!(
+            bad_proven,
+            CommandOutcome::RolledBack(Rejection::Statement(_))
+        ),
+        "run_worker_proven_contract must reject non-WorkerBypass contract"
+    );
+
+    // 2. AuthDb proof commands enforce parent/follow-up scope and tail + receipt invariants.
+    let auth_db = setjoin_pg::AuthDb::from_pools(app_pool, admin_pool)
+        .with_audit_keys("w-enc-674".into(), "w-hmac-674".into());
+    let tail_ran = Arc::new(AtomicBool::new(false));
+    let tail_flag = Arc::clone(&tail_ran);
+    let async_op = next_op();
+    let async_out = auth_db
+        .with_user_receipt(ReceiptCommand {
+            family: "test674",
+            command: "async_proof",
+        })
+        .run_user_async_proof_command_contract_with_proof_timeout_and_tail(
+            actor,
+            async_op,
+            &USER_FOLLOWUP,
+            &[],
+            Duration::from_secs(5),
+            |_| async { Ok(setjoin_pg::ProvenContract::new(&USER_FOLLOWUP)) },
+            |rows| Ok((rows[0].get::<_, String>(0), rows[0].get::<_, bool>(1))),
+            |_| {
+                let flag = Arc::clone(&tail_flag);
+                async move {
+                    flag.store(true, Ordering::SeqCst);
+                }
+            },
+        )
+        .await;
+    match async_out {
+        CommandOutcome::Committed((uid, non_bypass)) => {
+            assert_eq!(uid, fx.user_a.to_string());
+            if has_explicit_app {
+                assert!(
+                    non_bypass,
+                    "UserScoped async proof must stay on setjoin_app"
+                );
+            }
+            assert!(tail_ran.load(Ordering::SeqCst), "pre-COMMIT tail must run");
+        }
+        other => panic!("expected Committed async proof, got {other:?}"),
+    }
+    let async_op_hex = operation_hex(async_op);
+    let actor_str = fx.user_a.to_string();
+    let _ = fx
+        .owner
+        .execute(
+            "DELETE FROM public.rust_operation_receipts \
+              WHERE operation_id = substr(encode(digest($1::text || ':' || $2::text, 'sha256'), 'hex'), 1, 32)::uuid",
+            &[&async_op_hex, &actor_str],
+        )
+        .await;
+
+    // UserScoped proof returning WorkerBypass follow-up ProvenContract MUST fail closed.
+    let refused_op = next_op();
+    let escalate_out = auth_db
+        .with_user_receipt(ReceiptCommand {
+            family: "test674",
+            command: "refused_proof",
+        })
+        .run_user_proof_command_contract(
+            actor,
+            refused_op,
+            &USER_FOLLOWUP,
+            &[],
+            |_| Ok(setjoin_pg::ProvenContract::new(&WORKER_FOLLOWUP)),
+            |_| Ok(()),
+        )
+        .await;
+    assert!(
+        matches!(
+            escalate_out,
+            CommandOutcome::RolledBack(Rejection::Statement(_))
+        ),
+        "UserScoped parent must refuse WorkerBypass ProvenContract follow-up: {escalate_out:?}"
+    );
+
+    let refused_receipts: i64 = fx.owner.query_one(
+        "SELECT count(*) FROM public.rust_operation_receipts
+          WHERE operation_id = substr(encode(digest($1::text || ':' || $2::text, 'sha256'), 'hex'), 1, 32)::uuid",
+        &[&operation_hex(refused_op), &actor_str],
+    ).await.unwrap().get(0);
+    assert_eq!(refused_receipts, 0);
+
+    static USER_CONTEXT: setjoin_pg::SqlContract = setjoin_pg::SqlContract {
+        sql: "SELECT current_setting('app.current_user_id', true), COALESCE(current_setting('app.audit_hmac_key', true), '')",
+        columns: &[setjoin_pg::ColumnSpec::unnamed(Type::TEXT), setjoin_pg::ColumnSpec::unnamed(Type::TEXT)],
+        id: "test674.user_context",
+        ..USER_FOLLOWUP
+    };
+    static WORKER_CONTEXT: setjoin_pg::SqlContract = setjoin_pg::SqlContract {
+        scope: setjoin_pg::SqlScope::WorkerBypass,
+        id: "test674.worker_context",
+        ..USER_CONTEXT
+    };
+    let next_actor = ActorId::new(fx.user_b).unwrap();
+    for contract in [&USER_CONTEXT, &WORKER_CONTEXT] {
+        let rows = unkeyed
+            .read_user_scoped_contract(next_actor, contract, &[])
+            .await
+            .unwrap();
+        assert_eq!(rows[0].get::<_, String>(0), fx.user_b.to_string());
+        assert_eq!(rows[0].get::<_, String>(1), "");
+    }
+    let bad_param = auth_db
+        .run_user_proof_command_contract(
+            actor,
+            next_op(),
+            &WORKER_FOLLOWUP,
+            &[],
+            |_| {
+                Ok(setjoin_pg::ProvenContract::new(&WORKER_READ_MSGS)
+                    .bind("bad".to_owned(), Type::TEXT))
+            },
+            |_| Ok(()),
+        )
+        .await;
+    assert!(matches!(
+        bad_param,
+        CommandOutcome::RolledBack(Rejection::Statement(_))
+    ));
+
+    // 3. Protocol command + lookup_protocol_operation + receipt-free protocol_tx.
+    let proto_op = next_op();
+    let proto_cmd = ReceiptCommand {
+        family: "test674",
+        command: "proto_cmd",
+    };
+    let proto_out = auth_db
+        .run_protocol_command_contract(
+            "scope674",
+            proto_op,
+            proto_cmd,
+            &WORKER_PROTO_READ,
+            &[],
+            |rows| {
+                Ok((
+                    rows[0].get::<_, String>(0),
+                    rows[0].get::<_, String>(1),
+                    rows[0].get::<_, bool>(2),
+                ))
+            },
+        )
+        .await;
+    match proto_out {
+        CommandOutcome::Committed((uid, mb, bypass)) => {
+            assert_eq!(uid, "");
+            assert_eq!(mb, "");
+            assert!(bypass);
+        }
+        other => panic!("expected Committed protocol command, got {other:?}"),
+    }
+    assert!(
+        auth_db
+            .lookup_protocol_operation("scope674", proto_op, proto_cmd)
+            .await
+            .expect("lookup committed protocol op"),
+        "committed protocol command must be visible via lookup_protocol_operation"
+    );
+    assert!(
+        !auth_db
+            .lookup_protocol_operation("scope674", next_op(), proto_cmd)
+            .await
+            .expect("lookup absent protocol op"),
+        "absent protocol command must return false"
+    );
+    let proto_op_hex = operation_hex(proto_op);
+    let _ = fx
+        .owner
+        .execute(
+            "DELETE FROM public.rust_operation_receipts \
+              WHERE operation_id = substr(encode(digest($1::text || ':scope674', 'sha256'), 'hex'), 1, 32)::uuid",
+            &[&proto_op_hex],
+        )
+        .await;
+
+    let (p_uid, p_mb, p_bypass) = auth_db
+        .run_protocol_tx_contract(&WORKER_PROTO_READ, &[], |rows| {
+            Ok((
+                rows[0].get::<_, String>(0),
+                rows[0].get::<_, String>(1),
+                rows[0].get::<_, bool>(2),
+            ))
+        })
+        .await
+        .expect("run_protocol_tx_contract");
+    assert_eq!(p_uid, "");
+    assert_eq!(p_mb, "");
+    assert!(p_bypass);
+
+    // WorkerBypass read_user_scoped_contract + protocol_query_contract.
+    let w_user_rows = auth_db
+        .read_user_scoped_contract(actor, &WORKER_FOLLOWUP, &[])
+        .await
+        .expect("WorkerBypass read_user_scoped_contract");
+    assert_eq!(w_user_rows[0].get::<_, String>(0), fx.user_a.to_string());
+    assert_eq!(w_user_rows[0].get::<_, String>(1), "w-enc-674");
+    assert!(w_user_rows[0].get::<_, bool>(2));
+
+    let pq_rows = auth_db
+        .protocol_query_contract(&WORKER_READ_MSGS, &[(&msg_ids, Type::INT8_ARRAY)])
+        .await
+        .expect("protocol_query_contract");
+    assert_eq!(pq_rows[0].get::<_, i64>(0), 2);
+    assert!(
+        auth_db
+            .protocol_query_contract(&USER_FOLLOWUP, &[])
+            .await
+            .is_err(),
+        "protocol_query_contract must reject UserScoped"
+    );
+
+    fx.cleanup().await;
+}
+
+#[tokio::test]
+async fn worker_pool_begin_read_write_bounded_with_enforces_idle_and_lock_timeouts_locally() {
+    let Some(fx) = setup_fixture("worker_bounded_with_timeouts").await else {
+        return;
+    };
+    let pool = WorkerPool::from_dsn(&fx.worker_dsn, 1).expect("WorkerPool(1)");
+
+    // 1. 8s idle_in_transaction_session_timeout and 3s lock_timeout applied locally.
+    let mut tx = pool
+        .begin_read_write_bounded_with(
+            Duration::from_secs(10),
+            Some(Duration::from_secs(8)),
+            Some(Duration::from_secs(3)),
+        )
+        .await
+        .expect("begin_read_write_bounded_with(10s, 8s, 3s)");
+    let rows = tx
+        .query(
+            "SELECT current_setting('idle_in_transaction_session_timeout'), \
+                    current_setting('lock_timeout')",
+            &[],
+        )
+        .await
+        .expect("read bounded timeout settings");
+    assert_eq!(rows[0].get::<_, String>(0), "8s");
+    assert_eq!(rows[0].get::<_, String>(1), "3s");
+    tx.commit().await.expect("commit bounded tx");
+
+    // 2. Subsequent pooled checkout does not leak prior SET LOCAL timeouts.
+    let mut next_tx = pool
+        .begin_read_write_bounded(Duration::from_secs(5))
+        .await
+        .expect("begin_read_write_bounded(5s)");
+    let next_rows = next_tx
+        .query(
+            "SELECT current_setting('idle_in_transaction_session_timeout'), \
+                    current_setting('lock_timeout')",
+            &[],
+        )
+        .await
+        .expect("read default timeout settings");
+    assert_ne!(next_rows[0].get::<_, String>(0), "8s");
+    assert_ne!(next_rows[0].get::<_, String>(1), "3s");
+    next_tx.commit().await.expect("commit next tx");
+
+    // 3. Contended row lock triggers SQLSTATE 55P03 within bounded lock_timeout.
+    let holder = connect_raw(&fx.worker_dsn).await.expect("holder conn");
+    holder.batch_execute("BEGIN").await.expect("holder BEGIN");
+    holder
+        .query_one(
+            "SELECT id FROM messages WHERE id = $1 FOR UPDATE",
+            &[&fx.message_a],
+        )
+        .await
+        .expect("holder row lock");
+
+    let mut contended_tx = pool
+        .begin_read_write_bounded_with(
+            Duration::from_secs(10),
+            Some(Duration::from_secs(8)),
+            Some(Duration::from_millis(120)),
+        )
+        .await
+        .expect("begin contended bounded tx");
+    let started = Instant::now();
+    let err = contended_tx
+        .query(
+            "SELECT id FROM messages WHERE id = $1 FOR UPDATE",
+            &[(&fx.message_a, Type::INT8)],
+        )
+        .await
+        .expect_err("contended lock must fail with 55P03");
+    assert_eq!(
+        err.sqlstate.as_deref(),
+        Some("55P03"),
+        "expected lock_not_available (55P03), got {err:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "lock_timeout must abort promptly instead of waiting 10s"
+    );
+    let _ = contended_tx.rollback().await;
+    let _ = holder.batch_execute("ROLLBACK").await;
+
+    fx.cleanup().await;
+}
+
+#[tokio::test]
+async fn pool_public_read_auth_event_and_autocommit_helpers_enforce_contracts() {
+    let Some(fx) = setup_fixture("public_read_and_autocommit").await else {
+        return;
+    };
+    let app = AppPool::from_dsn(&fx.app_dsn, 2).expect("AppPool");
+    let worker = WorkerPool::from_dsn(&fx.worker_dsn, 2).expect("WorkerPool");
+    let admin_worker = worker.admin_pool();
+
+    // 1. AppPool::run_public_read_pipelined reads public config with empty tenant GUCs
+    //    and rejects non-SELECT statements.
+    let rows = app
+        .run_public_read_pipelined(
+            "SELECT current_setting('app.current_user_id', true), \
+                    current_setting('app.current_mailbox_id', true)",
+            &[],
+        )
+        .await
+        .expect("public read succeeds");
+    assert_eq!(
+        rows[0]
+            .try_get::<_, Option<String>>(0)
+            .unwrap()
+            .as_deref()
+            .unwrap_or(""),
+        ""
+    );
+    assert_eq!(
+        rows[0]
+            .try_get::<_, Option<String>>(1)
+            .unwrap()
+            .as_deref()
+            .unwrap_or(""),
+        ""
+    );
+    let err = app
+        .run_public_read_pipelined("DELETE FROM feature_toggles WHERE key = 'nonexistent'", &[])
+        .await
+        .expect_err("public read must reject DML");
+    assert!(
+        err.message.contains("SELECT") || err.sqlstate.as_deref() == Some("25006"),
+        "expected read-only refusal, got {err:?}"
+    );
+
+    // 2. AppPool::record_auth_event persists auth_event_log row with canonical IP.
+    let marker = format!("cap-tx-{}@test.invalid", fx.user_a);
+    app.record_auth_event(
+        Some(fx.user_a),
+        "login_failed",
+        "webauthn",
+        Some(&marker),
+        Some("198.51.100.42"),
+        None,
+    )
+    .await
+    .expect("record_auth_event");
+    let logged = worker
+        .run_autocommit_query(
+            "SELECT user_id, event, provider, host(ip_address) \
+               FROM auth_event_log WHERE email = $1",
+            &[(&marker, Type::TEXT)],
+        )
+        .await
+        .expect("read auth_event_log");
+    assert_eq!(logged.len(), 1);
+    assert_eq!(logged[0].get::<_, i64>(0), fx.user_a);
+    assert_eq!(logged[0].get::<_, String>(1), "login_failed");
+    assert_eq!(logged[0].get::<_, String>(2), "webauthn");
+    assert_eq!(logged[0].get::<_, String>(3), "198.51.100.42");
+
+    // 3. AppPool::audit_app_blocked_without_ip + run_autocommit_count + AdminWorkerPool::run_autocommit_statement.
+    let verified_a = setjoin_pg::mint::user(
+        setjoin_pg_mint::AUTHORITY,
+        ActorId::new(fx.user_a).unwrap(),
+        Generation(1),
+    );
+    app.audit_app_blocked_without_ip(&verified_a, "mail")
+        .await
+        .expect("audit_app_blocked_without_ip");
+    let count = app
+        .run_autocommit_count(
+            "DELETE FROM auth_event_log WHERE email = $1",
+            &[(&marker, Type::TEXT)],
+        )
+        .await
+        .expect("run_autocommit_count");
+    assert_eq!(count, 1);
+    admin_worker
+        .run_autocommit_statement("SELECT 1", &[])
+        .await
+        .expect("admin_worker autocommit statement");
 
     fx.cleanup().await;
 }

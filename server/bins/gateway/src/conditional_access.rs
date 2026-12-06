@@ -13,17 +13,18 @@ use serde_json::value::RawValue;
 use setjoin_authz::token::KeySource;
 use setjoin_conditional_access::policies as db;
 use setjoin_conditional_access::policy;
-use setjoin_pg::{CommandOutcome, ScopedExecutor};
+use setjoin_pg::{AppPool, CommandOutcome, WorkerPool};
 use std::fmt;
 use std::sync::Arc;
 
 pub struct ConditionalAccessRoute<K: KeySource + 'static> {
-    pub exec: ScopedExecutor,
+    pub exec: AppPool,
     /// The worker credential (`DB_WORKER_DSN`) for the reads and writes Go makes on its worker
     /// pool (session log, user risk); the request credential when unset.
-    pub worker: Option<ScopedExecutor>,
+    pub worker: Option<WorkerPool>,
     pub keys: Arc<K>,
     pub issuer: String,
+    pub tx_factory: setjoin_authz::principals::TxFactory,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -279,7 +280,12 @@ impl<K: KeySource + 'static> Intercept for ConditionalAccessRoute<K> {
         })
     }
     fn handle(&self, mut r: Request<Body>, c: RequestContext) -> BoxFuture<Response<Body>> {
-        let (exec, keys, issuer) = (self.exec.clone(), self.keys.clone(), self.issuer.clone());
+        let (exec, keys, issuer, factory) = (
+            self.exec.clone(),
+            self.keys.clone(),
+            self.issuer.clone(),
+            self.tx_factory.clone(),
+        );
         let worker = self.worker.clone();
         Box::pin(async move {
             let what = action(r.method(), r.uri().path()).expect("matched route");
@@ -293,12 +299,6 @@ impl<K: KeySource + 'static> Intercept for ConditionalAccessRoute<K> {
                 return bare(503, "service unavailable", &c, "");
             };
             let id = crate::jmap::reply::request_id(r.headers().get("x-request-id"), operation);
-            let worker_exec = worker.as_ref().unwrap_or(&exec);
-            let Some(factory) =
-                crate::policy_composition::tx_factory_from_executors(&exec, Some(worker_exec))
-            else {
-                return bare(503, "service unavailable", &c, &id);
-            };
             let ip = c.identity.client_ip.to_string();
             let Ok(user_principal) = factory.mint_user_from_authorized(&auth, &ip).await else {
                 return bare(500, "database error", &c, &id);
@@ -383,7 +383,7 @@ impl<K: KeySource + 'static> Intercept for ConditionalAccessRoute<K> {
                 Action::More(more) => {
                     let x = crate::conditional_access_more::Ctx {
                         exec: &exec,
-                        worker: worker_exec,
+                        worker: worker.as_ref(),
                         factory: &factory,
                         admin: &admin,
                         c: &c,

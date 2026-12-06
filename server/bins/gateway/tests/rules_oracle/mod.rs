@@ -24,32 +24,6 @@ impl Intercept for Probe {
         self.inner.admits_member(h, s)
     }
     fn handle(&self, r: Request<Body>, c: RequestContext) -> BoxFuture<Response<Body>> {
-        if self.fault.as_deref() == Some("no-tenant-filter") {
-            let (e, w, k, i) = (
-                self.inner.exec.clone(),
-                self.inner.worker.clone(),
-                self.inner.keys.clone(),
-                self.inner.issuer.clone(),
-            );
-            return Box::pin(async move {
-                assert!(
-                    setjoin_authz::authorize_request(&e, &k, &i, r.headers(), c.identity.proto)
-                        .await
-                        .is_some(),
-                    "mutant must authenticate"
-                );
-                let rows = w
-                    .read_iterated(setjoin_rules::sql::ADMIN_LIST_ALL.sql, &[])
-                    .await
-                    .expect("unscoped read mutant");
-                let body = setjoin_rules::format_rules_json(&rows);
-                setjoin_gateway::jmap::reply::response(
-                    body,
-                    c.identity.proto,
-                    "gofree-rules1-oracle".into(),
-                )
-            });
-        }
         let f = self.inner.handle(r, c);
         let changed = self.fault.as_deref() == Some("changed-status");
         Box::pin(async move {
@@ -155,8 +129,21 @@ async fn run_at(
                 r["oracle_commands"]=json!([""]);
             }
         }
-        let mut request_dsn=db.app.clone().unwrap_or_else(||db.dsn.clone());
-        let mut worker_dsn=db.dsn.clone();
+        let no_tenant_filter = fault == Some("no-tenant-filter");
+        let mut request_dsn = if no_tenant_filter {
+            db.app
+                .clone()
+                .ok_or("no-tenant-filter control requires explicit db.app")?
+        } else {
+            db.app.clone().unwrap_or_else(|| db.dsn.clone())
+        };
+        let mut worker_dsn = if no_tenant_filter {
+            db.worker
+                .clone()
+                .ok_or("no-tenant-filter control requires explicit db.worker")?
+        } else {
+            db.dsn.clone()
+        };
         let mut cut_task=None;
         if matches!(fault,Some("commit-before"|"commit-after")) {
             let cut=if fault==Some("commit-after"){common::commit::CommitCut::AfterCommit}else{common::commit::CommitCut::BeforeCommit};
@@ -164,7 +151,7 @@ async fn run_at(
             let (dsn,task)=common::commit::commit_cut_proxy(if worker{&worker_dsn}else{&request_dsn},cut).await;
             if worker{worker_dsn=dsn}else{request_dsn=dsn};cut_task=Some(task);
         }
-        let gateway=Gateway::new(Config{upstream:record_address.or_else(||go.as_ref().map(|g|g.address)).map(|a|format!("http://{a}").parse()).transpose()?,trusted_proxies:TrustedProxies::parse("")?,upstream_header_timeout:setjoin_gateway::proxy::DEFAULT_HEADER_TIMEOUT,edge_limit:None},RouteTable::proxy_all().with(Probe{fault:fault.map(str::to_owned),inner:setjoin_gateway::rules::RulesRoute{exec:common::patient_exec(&request_dsn,1)?.with_audit_keys("22".repeat(32),String::new()),worker:common::patient_exec(&worker_dsn,1)?.with_audit_keys("22".repeat(32),String::new()),keys:Arc::new(common::recovery_keys()),issuer:"mailserver".into()}}))?.with_inventory(&inventory.to_string())?;
+        let gateway=Gateway::new(Config{upstream:record_address.or_else(||go.as_ref().map(|g|g.address)).map(|a|format!("http://{a}").parse()).transpose()?,trusted_proxies:TrustedProxies::parse("")?,upstream_header_timeout:setjoin_gateway::proxy::DEFAULT_HEADER_TIMEOUT,edge_limit:None},RouteTable::proxy_all().with(Probe{fault:fault.map(str::to_owned),inner:{ let __tx_app = common::patient_exec(&request_dsn,1)?.with_audit_keys("22".repeat(32),String::new()); let __tx_worker = common::patient_worker(&worker_dsn,1)?.with_audit_keys("22".repeat(32),String::new()); setjoin_gateway::rules::RulesRoute { tx_factory: crate::common::tx_factory_with(&__tx_app, &__tx_worker),exec: __tx_app,worker: __tx_worker,keys:Arc::new(common::recovery_keys()),issuer:"mailserver".into()} }}))?.with_inventory(&inventory.to_string())?;
         let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let address=listener.local_addr()?;
         let server=tokio::spawn(gateway.serve(listener));
@@ -264,12 +251,23 @@ async fn run_at(
             let mut observation = observation;
             normalize_issue267_expected(action, label, &mut expected, &mut observation);
             let compared=golden::compare(&expected["observation"],&observation);
+            if fault==Some("no-tenant-filter"){
+                compared?;
+                let scoped_body=observation["response"]["body"].as_str().ok_or("missing response body")?;
+                common::golden::check_tenant_list_mutant(
+                    &owner,
+                    scoped_body,
+                    include_str!("../../../../tests/conformance/rules/goldens/admin-list-success.json"),
+                    common::golden::TenantList::Rules,
+                ).await?;
+                eprintln!("MUTANT-REJECTED: {method} {pattern} :: no-tenant-filter");
+                return Ok(());
+            }
             if let Some(fault)=fault {
                 let error=compared.err().ok_or("planted mutant survived")?;
-                let wanted=match fault{"changed-status"=>"/response/status","no-audit"=>"/audit","double-bump"=>"/effects/0/after/states","no-tenant-filter"=>"/response/body",_=>return Err("unknown mutant".into())};
+                let wanted=match fault{"changed-status"=>"/response/status","no-audit"=>"/audit","double-bump"=>"/effects/0/after/states",_=>return Err("unknown mutant".into())};
                 if !error.contains(wanted){return Err(format!("mutant failed outside expected observation: {error}").into());}
                 if fault!="changed-status"&&observation["response"]["status"]!=expected["observation"]["response"]["status"]{return Err("family mutant aborted the request instead of changing its effect".into());}
-                if fault=="no-tenant-filter"&&!raw.contains("Other rule"){return Err("tenant mutant did not expose the foreign fixture".into());}
                 eprintln!("MUTANT-REJECTED: {method} {pattern} :: {fault}");
                 return Ok(());
             }

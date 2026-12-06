@@ -2,16 +2,17 @@
 use crate::{Body, BoxFuture, Intercept, RequestContext};
 use hyper::{Method, Request, Response};
 use setjoin_authz::token::KeySource;
-use setjoin_pg::ScopedExecutor;
+use setjoin_pg::AppPool;
 use std::sync::Arc;
 
 pub struct ChannelRoute<K: KeySource + 'static> {
-    pub exec: ScopedExecutor,
+    pub exec: AppPool,
     pub keys: Arc<K>,
     pub issuer: String,
     pub federation_local_domain: String,
     pub unfurl: Option<Arc<crate::chat_unfurl::Unfurl>>,
     pub federation_typing: Option<Arc<crate::federation_typing::Typing>>,
+    pub tx_factory: setjoin_authz::principals::TxFactory,
 }
 impl<K: KeySource + 'static> Intercept for ChannelRoute<K> {
     fn requires_session(&self, _req: &Request<Body>) -> bool {
@@ -112,7 +113,12 @@ impl<K: KeySource + 'static> Intercept for ChannelRoute<K> {
         })
     }
     fn handle(&self, mut r: Request<Body>, c: RequestContext) -> BoxFuture<Response<Body>> {
-        let (exec, keys, issuer) = (self.exec.clone(), self.keys.clone(), self.issuer.clone());
+        let (exec, keys, issuer, factory) = (
+            self.exec.clone(),
+            self.keys.clone(),
+            self.issuer.clone(),
+            self.tx_factory.clone(),
+        );
         let local_domain = self.federation_local_domain.clone();
         let federation_typing = self.federation_typing.clone();
         let unfurl = self.unfurl.clone();
@@ -146,10 +152,6 @@ impl<K: KeySource + 'static> Intercept for ChannelRoute<K> {
             let auth = match verdict {
                 Ok(auth) => auth,
                 Err(refusal) => return crate::deny::answer(refusal, r, &c).await,
-            };
-            let Some(factory) = crate::policy_composition::tx_factory_from_executors(&exec, None)
-            else {
-                return crate::mailboxes::bare(503, "service unavailable", &c, &id);
             };
             match setjoin_chat::channels::enabled(&factory).await {
                 Ok(true) => {}
@@ -409,7 +411,12 @@ impl<K: KeySource + 'static> Intercept for ChannelRoute<K> {
                     setjoin_chat::channels::typing(&factory, &user, channel, operation).await;
                 if matches!(&outcome, setjoin_pg::CommandOutcome::Committed(())) && !debounced {
                     if let Some(typing) = federation_typing {
-                        typing.send(exec.clone(), auth.context().clone(), channel);
+                        typing.send(
+                            factory.clone(),
+                            user.clone(),
+                            auth.context().clone(),
+                            channel,
+                        );
                     }
                 }
                 return void_response(outcome, &path, &c, id, &language);

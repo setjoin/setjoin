@@ -2,7 +2,7 @@
 //! actor's own mailbox storage totals). Both routes are gated by `requireAuth` only.
 use super::{Req, Seed};
 use crate::common::BoxError;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use setjoin_conformance::fixture::Account;
 
 /// `(method, inventory pattern)` for an action.
@@ -173,7 +173,9 @@ pub fn request(action: &str, label: &str, seed: &Seed) -> Req {
             "html" => r#"{"display_name":"<b>Tom & \"Jerry\"</b> \u2028 é"}"#.to_owned(),
             "fold" => r#"{"DISPLAY_NAME":"Folded Name"}"#.to_owned(),
             "unknown-field" => {
-                format!(r#"{{"display_name":"Known","email":"x@y.test","id":{other},"user_id":{other}}}"#)
+                format!(
+                    r#"{{"display_name":"Known","email":"x@y.test","id":{other},"user_id":{other}}}"#
+                )
             }
             "foreign" => format!(
                 r#"{{"display_name":"Hijack Attempt","user_id":{other},"id":{other},"email":"other@x.test"}}"#

@@ -2,7 +2,7 @@
 //! copy until deletion: this task performs no shared writes or outbound I/O.
 use super::Settings;
 use crate::TrustedProxies;
-use setjoin_pg::ScopedExecutor;
+use setjoin_pg::AppPool;
 use std::{
     collections::BTreeMap,
     sync::{Arc, RwLock},
@@ -49,7 +49,7 @@ impl Runtime {
     /// Publish the newly validated configuration snapshot and refresh the proxy cache.
     /// Reloadable surface handlers read `current_settings()` live per request (#284);
     /// static boot registrations retain startup config and no environment is mutated.
-    pub async fn reload(&self, exec: Option<&ScopedExecutor>) -> Result<(), String> {
+    pub async fn reload(&self, exec: Option<&AppPool>) -> Result<(), String> {
         self.reload_for(setjoin_boot::Subsystems::ALL, exec).await
     }
 
@@ -57,7 +57,7 @@ impl Runtime {
     pub async fn reload_for(
         &self,
         subsystems: setjoin_boot::Subsystems,
-        exec: Option<&ScopedExecutor>,
+        exec: Option<&AppPool>,
     ) -> Result<(), String> {
         let next = Settings::load_ordered(&self.environment)?;
         next.validate_for(subsystems)?;
@@ -67,10 +67,10 @@ impl Runtime {
     }
     /// Global operator-owned infrastructure configuration; uses the request
     /// credential, never the direct LISTEN connection or a user-data query.
-    pub async fn refresh_proxies(&self, exec: Option<&ScopedExecutor>) {
+    pub async fn refresh_proxies(&self, exec: Option<&AppPool>) {
         let Some(exec) = exec else { return };
         let Ok(rows) = exec
-            .read(
+            .run_public_read_pipelined(
                 "SELECT value::text FROM system_config WHERE key='trusted_proxy_ips'",
                 &[],
             )

@@ -35,7 +35,6 @@ slow-timeout = { period = "300s", terminate-after = 12, grace-period = "30s" }
 filter = '''
   kind(test)
   | (binary_id(=setjoin-threat) & test(=gate::tests::http_without_username_still_checks_the_ip_lock))
-  | (binary_id(=setjoin-auth) & test(=policy_composition::tests::auth_policy_runtime_boots_and_runs_private_pre_auth_read))
   | (binary_id(=setjoin-gateway) & (
       test(=jmap::family::seam::account::db::resolve_matches_parse_account_id)
       | test(=jmap::family::seam::call::db::actor_arguments_are_seam_bound)
@@ -44,7 +43,7 @@ filter = '''
       | test(=jmap::imip::db::the_sender_is_the_caller_or_a_send_as_grant)
       | test(=jmap::imip::db::egress_enqueues_only_checked_mail)
       | test(=jmap::imip::db::egress_drops_only_the_invalid_recipient)
-      | test(=policy_composition::tests::gateway_policy_runtime_boots_listens_and_mints_all_capability_txs)
+      | test(=platform_updates::tests::installing_worker_and_deploy_preserves_membership_updates)
     ))
 '''
 run-wrapper = 'lane-db'
@@ -55,7 +54,6 @@ run-wrapper = 'lane-db'
 filter = '''not(
   kind(test)
   | (binary_id(=setjoin-threat) & test(=gate::tests::http_without_username_still_checks_the_ip_lock))
-  | (binary_id(=setjoin-auth) & test(=policy_composition::tests::auth_policy_runtime_boots_and_runs_private_pre_auth_read))
   | (binary_id(=setjoin-gateway) & (
       test(=jmap::family::seam::account::db::resolve_matches_parse_account_id)
       | test(=jmap::family::seam::call::db::actor_arguments_are_seam_bound)
@@ -64,7 +62,7 @@ filter = '''not(
       | test(=jmap::imip::db::the_sender_is_the_caller_or_a_send_as_grant)
       | test(=jmap::imip::db::egress_enqueues_only_checked_mail)
       | test(=jmap::imip::db::egress_drops_only_the_invalid_recipient)
-      | test(=policy_composition::tests::gateway_policy_runtime_boots_listens_and_mints_all_capability_txs)
+      | test(=platform_updates::tests::installing_worker_and_deploy_preserves_membership_updates)
     ))
 )'''
 run-wrapper = 'lane-cov'

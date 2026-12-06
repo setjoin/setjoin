@@ -14,7 +14,7 @@ use setjoin_directory_sync::scim::{
     wire::{self, CONTENT_TYPE},
     Token,
 };
-use setjoin_pg::ScopedExecutor;
+use setjoin_pg::{AppPool, WorkerPool};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
@@ -23,9 +23,9 @@ const BODY_LIMIT: usize = 1 << 20;
 
 pub struct ScimRoute<K: KeySource + 'static> {
     /// Request-pool credential (token and group statements, as Go's `pool`).
-    pub exec: ScopedExecutor,
+    pub exec: AppPool,
     /// Worker credential (identity-link reads and reducers, as Go's `workerPool`).
-    pub worker: ScopedExecutor,
+    pub worker: WorkerPool,
     pub keys: Arc<K>,
     pub issuer: String,
     /// `SCIM_AUTHSERVER_URL` (Go default `http://localhost:8443`) and `INTERNAL_API_KEY`.
@@ -139,8 +139,8 @@ impl<K: KeySource + 'static> Intercept for ScimRoute<K> {
 }
 
 struct Handler {
-    exec: ScopedExecutor,
-    worker: ScopedExecutor,
+    exec: AppPool,
+    worker: WorkerPool,
     authserver_url: String,
     internal_key: String,
     authority: Option<Arc<dyn setjoin_authz::auth_authority::AuthAuthority>>,
@@ -651,11 +651,12 @@ impl Handler {
     /// Owner-approved security fix 2026-11-05 (#390): the member reducers read the RLS-protected
     /// `user_identity_links`, so they run on the worker credential (frozen Go ran them on the
     /// request pool, which fails under the RLS-bound application role).
-    fn member_pool(&self) -> &ScopedExecutor {
+    fn member_pool(&self) -> Result<&WorkerPool, ()> {
         if setjoin_contracts::mutants::on("scim-members-request-pool") {
-            &self.exec
+            let _ = &self.exec;
+            Err(())
         } else {
-            &self.worker
+            Ok(&self.worker)
         }
     }
 
@@ -676,15 +677,14 @@ impl Handler {
             return out.error(400, "displayName is required", "invalidValue");
         }
         let ids: Vec<String> = req.members.iter().map(|m| m.value.clone()).collect();
-        let id = match scim_create_group(
-            self.member_pool(),
-            token.fence,
-            &req.external_id,
-            &req.display_name,
-            &ids,
-        )
-        .await
-        {
+        let id = match self.member_pool() {
+            Ok(pool) => {
+                scim_create_group(pool, token.fence, &req.external_id, &req.display_name, &ids)
+                    .await
+            }
+            Err(()) => Err(500),
+        };
+        let id = match id {
             Ok(id) => id,
             Err(status) => return out.error(status, "Failed to create group", ""),
         };
@@ -731,8 +731,11 @@ impl Handler {
             }
         }
         if !steps.is_empty() {
-            match scim_run_group_steps(self.member_pool(), token.fence, id, &external, steps).await
-            {
+            let res = match self.member_pool() {
+                Ok(pool) => scim_run_group_steps(pool, token.fence, id, &external, steps).await,
+                Err(()) => Err(scim::GroupFailure::Status(500)),
+            };
+            match res {
                 Ok(()) => {}
                 Err(scim::GroupFailure::Http(e)) => return out.http(&e),
                 Err(scim::GroupFailure::Status(s)) => return out.error(s, "PATCH failed", ""),
@@ -762,13 +765,10 @@ fn scim_failure(msg: &str) -> setjoin_pg::StatementFailure {
 }
 
 async fn worker_query(
-    exec: &ScopedExecutor,
+    pool: &WorkerPool,
     contract: &'static setjoin_pg::SqlContract,
     values: &[&(dyn setjoin_pg::ToSql + Sync)],
 ) -> Result<Vec<setjoin_pg::Row>, setjoin_pg::StatementFailure> {
-    let pool = exec
-        .try_worker_pool()
-        .ok_or_else(|| scim_failure("worker pool unavailable"))?;
     let mut tx = pool.begin_repeatable_read_only().await?;
     let rows = tx.query_contract(contract, values).await?;
     tx.commit().await?;
@@ -776,13 +776,10 @@ async fn worker_query(
 }
 
 async fn worker_mutate(
-    exec: &ScopedExecutor,
+    pool: &WorkerPool,
     contract: &'static setjoin_pg::SqlContract,
     values: &[&(dyn setjoin_pg::ToSql + Sync)],
 ) -> Result<Vec<setjoin_pg::Row>, setjoin_pg::StatementFailure> {
-    let pool = exec
-        .try_worker_pool()
-        .ok_or_else(|| scim_failure("worker pool unavailable"))?;
     let mut tx = pool.begin_read_write().await?;
     match tx.query_contract(contract, values).await {
         Ok(rows) => {
@@ -797,7 +794,7 @@ async fn worker_mutate(
 }
 
 async fn scim_token_by_hash(
-    exec: &ScopedExecutor,
+    exec: &WorkerPool,
     sha256: &str,
 ) -> Result<Option<(Token, String)>, setjoin_pg::StatementFailure> {
     let rows = worker_query(
@@ -809,7 +806,7 @@ async fn scim_token_by_hash(
     rows.first().map(scim::candidate).transpose()
 }
 
-async fn scim_record_usage(exec: &ScopedExecutor, token_id: i64) {
+async fn scim_record_usage(exec: &WorkerPool, token_id: i64) {
     let _ = worker_mutate(
         exec,
         &setjoin_directory_sync::sql::SCIM_RECORD_USAGE,
@@ -819,7 +816,7 @@ async fn scim_record_usage(exec: &ScopedExecutor, token_id: i64) {
 }
 
 async fn scim_list_users(
-    worker: &ScopedExecutor,
+    worker: &WorkerPool,
     source: i64,
     page: scim::Page,
 ) -> Result<scim::Listed, scim::ListError> {
@@ -901,7 +898,7 @@ async fn scim_list_users(
     }
 }
 
-async fn scim_get_user(worker: &ScopedExecutor, source: i64, id: i64) -> Option<scim::UserRow> {
+async fn scim_get_user(worker: &WorkerPool, source: i64, id: i64) -> Option<scim::UserRow> {
     let rows = worker_query(
         worker,
         &setjoin_directory_sync::sql::SCIM_USER_GET,
@@ -912,7 +909,7 @@ async fn scim_get_user(worker: &ScopedExecutor, source: i64, id: i64) -> Option<
     rows.first().and_then(scim::user_row)
 }
 
-async fn scim_source_subject(worker: &ScopedExecutor, source: i64, user: i64) -> Option<String> {
+async fn scim_source_subject(worker: &WorkerPool, source: i64, user: i64) -> Option<String> {
     let rows = worker_query(
         worker,
         &setjoin_directory_sync::sql::SCIM_SOURCE_SUBJECT,
@@ -924,7 +921,7 @@ async fn scim_source_subject(worker: &ScopedExecutor, source: i64, user: i64) ->
 }
 
 async fn scim_user_for_patch(
-    worker: &ScopedExecutor,
+    worker: &WorkerPool,
     source: i64,
     user: i64,
     now: &str,
@@ -942,7 +939,7 @@ async fn scim_user_for_patch(
 
 #[allow(clippy::too_many_arguments)]
 async fn scim_apply_user(
-    worker: &ScopedExecutor,
+    worker: &WorkerPool,
     fence: scim::Fence,
     request: &str,
     external_id: &str,
@@ -974,7 +971,7 @@ async fn scim_apply_user(
 }
 
 async fn scim_group_total(
-    worker: &ScopedExecutor,
+    worker: &WorkerPool,
     source: i64,
 ) -> Result<i64, setjoin_pg::StatementFailure> {
     let rows = worker_query(
@@ -989,7 +986,7 @@ async fn scim_group_total(
 }
 
 async fn scim_list_groups(
-    worker: &ScopedExecutor,
+    worker: &WorkerPool,
     source: i64,
     start: i64,
     count: i64,
@@ -1005,7 +1002,7 @@ async fn scim_list_groups(
 }
 
 async fn scim_get_group(
-    worker: &ScopedExecutor,
+    worker: &WorkerPool,
     source: i64,
     id: i64,
 ) -> Result<Option<scim::GroupRow>, setjoin_pg::StatementFailure> {
@@ -1018,7 +1015,7 @@ async fn scim_get_group(
     Ok(rows.first().and_then(scim::group_row))
 }
 
-async fn scim_group_members(worker: &ScopedExecutor, source: i64, group: i64) -> Vec<wire::Member> {
+async fn scim_group_members(worker: &WorkerPool, source: i64, group: i64) -> Vec<wire::Member> {
     let Ok(rows) = worker_query(
         worker,
         &setjoin_directory_sync::sql::SCIM_GROUP_MEMBERS,
@@ -1031,7 +1028,7 @@ async fn scim_group_members(worker: &ScopedExecutor, source: i64, group: i64) ->
     rows.iter().filter_map(scim::group_member_row).collect()
 }
 
-async fn scim_group_external_id(worker: &ScopedExecutor, source: i64, id: i64) -> Option<String> {
+async fn scim_group_external_id(worker: &WorkerPool, source: i64, id: i64) -> Option<String> {
     let rows = worker_query(
         worker,
         &setjoin_directory_sync::sql::SCIM_GROUP_EXTERNAL_ID,
@@ -1043,7 +1040,7 @@ async fn scim_group_external_id(worker: &ScopedExecutor, source: i64, id: i64) -
 }
 
 async fn scim_create_group(
-    exec: &ScopedExecutor,
+    exec: &WorkerPool,
     fence: scim::Fence,
     external_id: &str,
     display_name: &str,
@@ -1068,7 +1065,7 @@ async fn scim_create_group(
 
 /// Apply all validated group PATCH operations atomically in a single transaction (#172).
 async fn scim_run_group_steps(
-    exec: &ScopedExecutor,
+    pool: &WorkerPool,
     fence: scim::Fence,
     group: i64,
     external_id: &str,
@@ -1078,9 +1075,6 @@ async fn scim_run_group_steps(
     use setjoin_directory_sync::sql;
     let status =
         |e: setjoin_pg::StatementFailure| scim::GroupFailure::Status(scim::reducer_status(&e));
-    let pool = exec
-        .try_worker_pool()
-        .ok_or(scim::GroupFailure::Status(500))?;
     let mut tx = pool.begin_read_write().await.map_err(status)?;
     for step in steps {
         let step_result: Result<(), scim::GroupFailure> = match step {
@@ -1155,7 +1149,7 @@ async fn scim_run_group_steps(
 }
 
 async fn scim_delete_group(
-    worker: &ScopedExecutor,
+    worker: &WorkerPool,
     fence: scim::Fence,
     group: i64,
 ) -> Result<bool, u16> {
@@ -1171,7 +1165,7 @@ async fn scim_delete_group(
 
 /// Go `notify.SendWelcomeEmail(ctx, workerPool, id, "", logger)`: idempotent,
 /// best effort, never fails the request. Delivery is the `deliver` reducer.
-pub(crate) async fn send_welcome(worker: &ScopedExecutor, user: i64) {
+pub(crate) async fn send_welcome(worker: &WorkerPool, user: i64) {
     use setjoin_directory_sync::sql;
     let sentinel = format!("system:welcome:{user}");
     let Ok(rows) = worker_query(worker, &sql::WELCOME_SENTINEL_EXISTS, &[&user, &sentinel]).await

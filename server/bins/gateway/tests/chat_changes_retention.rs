@@ -17,7 +17,6 @@ use setjoin_gateway::supervisor::schedule::{
     wave2_maintenance_tasks, ScheduleRunner, ScheduleRunnerConfig,
 };
 use setjoin_gateway::{Config, Gateway, RouteTable, TrustedProxies};
-use setjoin_pg::ScopedExecutor;
 use setjoin_workqueue::ScheduleStore;
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
@@ -39,7 +38,7 @@ async fn chat_changes_http_delta_resync_tombstone_and_schedule_registration() ->
     let owner = db.connect().await?;
     let app_dsn = db.app.as_deref().unwrap_or(&db.dsn);
     let exec =
-        ScopedExecutor::from_dsn(app_dsn, 8)?.with_audit_keys("22".repeat(32), String::new());
+        setjoin_pg::AppPool::from_dsn(app_dsn, 8)?.with_audit_keys("22".repeat(32), String::new());
 
     // Save & enable feature.chat and feature.chat_compliance for this test case.
     let saved_toggles: Vec<(String, bool)> = owner
@@ -79,13 +78,17 @@ async fn chat_changes_http_delta_resync_tombstone_and_schedule_registration() ->
     let member = fixture::account(&owner, "cc553-http-member").await?;
     let outsider = fixture::account(&owner, "cc553-http-outsider").await?;
 
-    let adapter = setjoin_gateway::chat_channels::ChannelRoute {
-        exec: exec.clone(),
-        keys: Arc::new(common::recovery_keys()),
-        issuer: "mailserver".into(),
-        federation_local_domain: String::new(),
-        unfurl: None,
-        federation_typing: None,
+    let adapter = {
+        let __tx_app = exec.clone();
+        setjoin_gateway::chat_channels::ChannelRoute {
+            tx_factory: crate::common::tx_factory_with(&__tx_app, &None::<setjoin_pg::WorkerPool>),
+            exec: __tx_app,
+            keys: Arc::new(common::recovery_keys()),
+            issuer: "mailserver".into(),
+            federation_local_domain: String::new(),
+            unfurl: None,
+            federation_typing: None,
+        }
     };
     let gateway = Gateway::new(
         Config {

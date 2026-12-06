@@ -128,9 +128,7 @@ async fn submission_starttls_hot_reloads_and_preserves_active_session() {
     std::fs::write(&key_path, &k1).unwrap();
 
     // Never queries DB in this handshake-only test.
-    let db =
-        setjoin_pg::workers::WorkerDatabase::from_dsns("postgres://nobody@127.0.0.1:9/none", None)
-            .unwrap();
+    let db = setjoin_pg::WorkerPool::from_dsn("postgres://nobody@127.0.0.1:9/none", 4).unwrap();
     let submission = Arc::new(
         Submission::new(db)
             .with_starttls_files(cert_path.clone(), key_path.clone())
@@ -287,7 +285,7 @@ async fn inbound_smtps_starttls_and_submission_negotiate_x25519mlkem768_and_fall
     tokio::spawn(starttls.serve(starttls_l, starttls_rx));
 
     let db =
-        setjoin_pg::workers::WorkerDatabase::from_dsns("postgres://nobody@127.0.0.1:9/none", None)
+        setjoin_pg::WorkerPool::from_dsn("postgres://nobody@127.0.0.1:9/none", 2)
             .unwrap();
     let sub = Arc::new(
         Submission::new(db.clone())

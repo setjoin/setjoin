@@ -128,11 +128,10 @@ async fn rig(db: &setjoin_conformance::harness::Db) -> Rig {
     let gate = Arc::new(Gate::default());
     let hooks = Arc::new(Hooks::default());
     let server = Server::new(
-        executor(db),
+        common::tx_factory(db),
         ThreatPolicy::Enforced(gate.clone()),
         WebhookPolicy::Wired(hooks.clone()),
-    )
-    .with_auth_db(worker_executor(db));
+    );
     assert!(server.threat_enforced());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -330,11 +329,10 @@ async fn org_enabled_drop_and_protocol_disabled_denial() {
     let org_enabled = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let server = Arc::new(
         Server::new(
-            executor(&db),
+            tx_factory(&db),
             ThreatPolicy::Enforced(Arc::new(Gate::default())),
             WebhookPolicy::Wired(Arc::new(Hooks::default())),
         )
-        .with_auth_db(worker_executor(&db))
         .with_org_enabled(org_enabled.clone()),
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

@@ -468,8 +468,8 @@ async fn run_mode(route: &str, kind: &str, mutation: Option<&str>) -> Result<(),
         // The process-local snapshot is read at start, so the revocation must exist first.
         c.execute("INSERT INTO session_revocations(user_id,scope,jti,reason,not_before,expires_at) VALUES($1,'jti','idlogin3-actor','fixture',now(),now()+interval '1 hour')",&[&seed.as_ref().unwrap().a.user]).await?;
     }
-    let exec = setjoin_pg::ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4)
-        .map_err(|e| e.0)?;
+    let exec =
+        setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).map_err(|e| e.0)?;
     let auth = auth_server(
         Arc::new(
             AuthServer::load(exec, cfg)
@@ -1697,7 +1697,7 @@ async fn bootstrap_unicode_surrogate() {
 async fn gateway_front_door(
     auth: std::net::SocketAddr,
     go_upstream: Option<std::net::SocketAddr>,
-    exec: setjoin_pg::ScopedExecutor,
+    exec: setjoin_pg::AppPool,
     secret: &str,
 ) -> Server {
     let _ = secret;
@@ -1710,8 +1710,12 @@ async fn gateway_front_door(
         let jwks = jwks.clone();
         Box::pin(async move { Ok(jwks) })
     }));
-    let table =
-        RouteTable::proxy_all().with_admission(exec, Arc::new(keys), "mailserver".into(), None);
+    let gate = Arc::new(
+        setjoin_authz::policy_gate::PolicyGate::new(exec.clone(), Arc::new(keys), "mailserver")
+            .with_guest_allowlist(Arc::new(setjoin_gateway::http_gate::GatewayGuestAllowlist)),
+    );
+    let table = RouteTable::proxy_all()
+        .with_policy_gate(setjoin_gateway::http_gate::PolicyGateHttpAdapter::new(gate));
     let gw = Gateway::new(
         setjoin_gateway::Config {
             upstream: go_upstream.map(|addr| format!("http://{addr}").parse().unwrap()),
@@ -1804,8 +1808,8 @@ async fn setup_terms_gateway_fixture(
     ))?;
     let secret = keys["secret"].as_str().unwrap().to_owned();
     let cfg = Config::for_secret(secret.clone());
-    let exec = setjoin_pg::ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4)
-        .map_err(|e| e.0)?;
+    let exec =
+        setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).map_err(|e| e.0)?;
     let auth = auth_server(Arc::new(AuthServer::load(exec.clone(), cfg).await?), false).await;
     let gw = gateway_front_door(auth.addr, go_auth, exec, &secret).await;
     Ok((secret, seed, tou, auth, gw, receipts))
@@ -2430,8 +2434,15 @@ async fn send_direct_dpop(
         .get("www-authenticate")
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
-    let body_text = String::from_utf8(resp.into_body().collect().await.unwrap().to_bytes().to_vec())
-        .unwrap();
+    let body_text = String::from_utf8(
+        resp.into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
     (status, www, body_text)
 }
 
@@ -2481,10 +2492,16 @@ async fn dpop_issuance_bound_routes_and_uri_edge_cases() {
         let mut cfg = Config::for_secret(secret.into());
         cfg.db_encryption_key = "22".repeat(32);
         cfg.signing_alg = "ES256".into();
-        for key in ["threat_feed", "geo_block", "spray_detect", "captcha", "tarpit"] {
+        for key in [
+            "threat_feed",
+            "geo_block",
+            "spray_detect",
+            "captcha",
+            "tarpit",
+        ] {
             cfg.threat.overrides.insert(format!("feature.{key}"), false);
         }
-        let exec = setjoin_pg::ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4)
+        let exec = setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4)
             .map_err(|e| e.0)?;
         let srv = Arc::new(
             AuthServer::load(exec, cfg)
@@ -2688,11 +2705,7 @@ async fn dpop_issuance_bound_routes_and_uri_edge_cases() {
         let r2 = r2?;
         let (win, lose) = if r1.0 == 200 { (r1, r2) } else { (r2, r1) };
         assert_eq!(win.0, 200, "one concurrent request must win");
-        common::dpop::assert_dpop_401(
-            lose.0,
-            lose.1["www-authenticate"].as_str(),
-            &lose.2,
-        );
+        common::dpop::assert_dpop_401(lose.0, lose.1["www-authenticate"].as_str(), &lose.2);
 
         // 3. Remaining issuance.rs routes: /auth/admin/users/{id}/impersonate, /auth/device/register (webpush), /terms/accept.
         let imp_path = format!("/auth/admin/users/{}/impersonate", seed.b.user);
@@ -2892,7 +2905,10 @@ async fn dpop_issuance_bound_routes_and_uri_edge_cases() {
             "",
         )
         .await;
-        assert_eq!(s, 200, "invalid x-forwarded-* falls back to Host/scheme: {b}");
+        assert_eq!(
+            s, 200,
+            "invalid x-forwarded-* falls back to Host/scheme: {b}"
+        );
 
         // Bootstrap /device/register aligned to dpop_client_facing_uri (tls=true -> https).
         let dev_body = json!({

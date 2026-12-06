@@ -197,12 +197,7 @@ async fn recorded_successful_bind() {
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = l.local_addr().unwrap();
     let (stop, rx) = watch::channel(false);
-    let server = fixture_server(
-        setjoin_pg::ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).unwrap(),
-        "ldap1.test",
-    )
-    .with_auth_db(worker_exec(&db))
-    .with_tls(tls_server());
+    let server = fixture_server_for_db(&db, "ldap1.test").with_tls(tls_server());
     let task = tokio::spawn(Arc::new(server).serve(l, rx));
     let corpus: serde_json::Value =
         serde_json::from_str(include_str!("../oracle/go-sessions.json")).unwrap();
@@ -232,6 +227,10 @@ async fn recorded_successful_bind() {
 }
 
 async fn replay_cases(names: &[&str]) {
+    replay_cases_with_gal_worker(names, true).await
+}
+
+async fn replay_cases_with_gal_worker(names: &[&str], gal_worker: bool) {
     use futures_util::FutureExt;
     use setjoin_conformance::harness::Db;
     let _serial = SERIAL.lock().await;
@@ -254,11 +253,22 @@ async fn replay_cases(names: &[&str]) {
         .unwrap()
         .iter()
         .any(|c| c["name"] == names[0]);
-    if extra {
+    if extra || !gal_worker {
         owner
             .batch_execute(include_str!("../oracle/seed-extra.sql"))
             .await
             .unwrap();
+    }
+    if names.contains(&"contacts-search") {
+        // Alice and Bob each own a shared address book. Only Alice's contact belongs in the response.
+        owner.batch_execute(
+            "WITH book AS (
+                INSERT INTO addressbooks(mailbox_id, name, is_shared) VALUES (9342022, 'Shared', true)
+                RETURNING id
+             )
+             INSERT INTO contacts(addressbook_id, vcard_uid, display_name)
+             SELECT id, 'ldap1-bob-contact', 'Bob Contact' FROM book"
+        ).await.unwrap();
     }
     owner
         .execute(
@@ -270,12 +280,8 @@ async fn replay_cases(names: &[&str]) {
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = l.local_addr().unwrap();
     let (stop, rx) = watch::channel(false);
-    let server = fixture_server(
-        setjoin_pg::ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).unwrap(),
-        "ldap1.test",
-    )
-    .with_auth_db(worker_exec(&db))
-    .with_tls(tls_server());
+    let server = fixture_server(db.app_dsn(), db.worker_dsn(), "ldap1.test", gal_worker)
+        .with_tls(tls_server());
     let task = tokio::spawn(Arc::new(server).serve(l, rx));
     let outcome = std::panic::AssertUnwindSafe(async {
         let corpus:serde_json::Value=serde_json::from_str(if extra {
@@ -618,12 +624,7 @@ async fn disconnect_cancels_a_blocked_directory_query() {
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = l.local_addr().unwrap();
     let (stop, rx) = watch::channel(false);
-    let server = fixture_server(
-        setjoin_pg::ScopedExecutor::from_dsn(&dsn, 4).unwrap(),
-        "ldap1.test",
-    )
-    .with_auth_db(worker_exec(&db))
-    .with_tls(tls_server());
+    let server = fixture_server(&dsn, db.worker_dsn(), "ldap1.test", true).with_tls(tls_server());
     let task = tokio::spawn(Arc::new(server).serve(l, rx));
     let corpus: serde_json::Value =
         serde_json::from_str(include_str!("../oracle/go-sessions.json")).unwrap();
@@ -753,13 +754,9 @@ async fn global_operation_budget_sheds_before_authentication() {
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = l.local_addr().unwrap();
     let (stop, rx) = watch::channel(false);
-    let server = fixture_server(
-        setjoin_pg::ScopedExecutor::from_dsn(&dsn, 4).unwrap(),
-        "ldap1.test",
-    )
-    .with_auth_db(worker_exec(&db))
-    .with_tls(tls_server())
-    .with_max_inflight(1);
+    let server = fixture_server(&dsn, db.worker_dsn(), "ldap1.test", true)
+        .with_tls(tls_server())
+        .with_max_inflight(1);
     let task = tokio::spawn(Arc::new(server).serve(l, rx));
     let corpus: serde_json::Value =
         serde_json::from_str(include_str!("../oracle/go-sessions.json")).unwrap();
@@ -879,12 +876,7 @@ async fn cancel_stops_an_active_directory_query() {
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = l.local_addr().unwrap();
     let (stop, rx) = watch::channel(false);
-    let server = fixture_server(
-        setjoin_pg::ScopedExecutor::from_dsn(&dsn, 4).unwrap(),
-        "ldap1.test",
-    )
-    .with_auth_db(worker_exec(&db))
-    .with_tls(tls_server());
+    let server = fixture_server(&dsn, db.worker_dsn(), "ldap1.test", true).with_tls(tls_server());
     let task = tokio::spawn(Arc::new(server).serve(l, rx));
     let corpus: serde_json::Value =
         serde_json::from_str(include_str!("../oracle/go-sessions.json")).unwrap();
@@ -973,6 +965,16 @@ async fn recorded_empty_directory_ous() {
     replay_cases(&["groups-empty", "resources-empty", "contacts-empty"]).await
 }
 #[tokio::test]
+async fn app_scoped_directory_reads_without_a_gal_worker() {
+    // The extra fixture includes Team and Room. Their mailboxes do not belong to Alice.
+    replay_cases_with_gal_worker(&["groups-empty", "resources-empty"], false).await;
+    replay_cases_with_gal_worker(
+        &["contacts-search", "contacts-base", "contacts-compare"],
+        false,
+    )
+    .await;
+}
+#[tokio::test]
 async fn recorded_other_ou_matching_filters() {
     replay_cases(&["groups-filter", "contacts-filter"]).await
 }
@@ -1012,8 +1014,8 @@ async fn recorded_shared_threat_policy_at_ldap_bind_socket() {
             .unwrap();
         let sql=match case["name"].as_str().unwrap(){"feed"=>"INSERT INTO threat_feed_blocks(cidr,source) VALUES('127.0.0.1/32','authrt-ldap')","ip"=>"INSERT INTO ip_rules(cidr,action,description) VALUES('127.0.0.1/32','block','authrt-ldap')","lockout"=>"INSERT INTO auth_lockouts(lockout_key,locked_until) VALUES('user:alice@ldap1.test',now()+interval '800 milliseconds')","policy"=>r#"INSERT INTO conditional_access_policies(id,name,priority,state,scope_type,scope_target,conditions,actions) VALUES(9420422,'authrt-ldap',9422,'on','user','9342011','{}','{"action":"block"}')"#,_=>"SELECT 1"};
         owner.batch_execute(sql).await.unwrap();
-        let exec =
-            setjoin_pg::ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).unwrap();
+        let app_pool =
+            setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).unwrap();
         let mut config = Config::default();
         for key in [
             "geo_block",
@@ -1031,7 +1033,7 @@ async fn recorded_shared_threat_policy_at_ldap_bind_socket() {
             case["name"] == "policy",
         );
         let gate = Gate::load(
-            exec.clone(),
+            app_pool,
             setjoin_threat::WorkerPools::from_dsn(&db.dsn).unwrap(),
             config,
             None,
@@ -1041,8 +1043,7 @@ async fn recorded_shared_threat_policy_at_ldap_bind_socket() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (stop, rx) = watch::channel(false);
-        let server = fixture_server(exec, "ldap1.test")
-            .with_auth_db(worker_exec(&db))
+        let server = fixture_server_for_db(&db, "ldap1.test")
             .with_tls(tls_server())
             .with_threat_gate(gate);
         let task = tokio::spawn(Arc::new(server).serve(listener, rx));
@@ -1149,13 +1150,9 @@ async fn interleaved_valid_then_failed_binds_leave_connection_anonymous() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (stop, rx) = watch::channel(false);
-    let server = fixture_server(
-        setjoin_pg::ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).unwrap(),
-        "ldap1.test",
-    )
-    .with_auth_db(worker_exec(&db))
-    .with_tls(tls_server())
-    .with_threat_gate(gate.clone());
+    let server = fixture_server_for_db(&db, "ldap1.test")
+        .with_tls(tls_server())
+        .with_threat_gate(gate.clone());
     let task = tokio::spawn(Arc::new(server).serve(listener, rx));
     let outcome = std::panic::AssertUnwindSafe(async {
         let mut socket =
@@ -1308,12 +1305,24 @@ impl setjoin_threat::ThreatGate for FixtureGate {
         Box::pin(async { (setjoin_threat::ThreatAction::Allow, String::new()) })
     }
 }
-fn worker_exec(db: &setjoin_conformance::harness::Db) -> setjoin_pg::ScopedExecutor {
-    setjoin_pg::ScopedExecutor::from_dsn(db.worker_dsn(), 4).unwrap()
+fn fixture_server(
+    app_dsn: &str,
+    worker_dsn: &str,
+    domain: impl Into<String>,
+    gal_worker: bool,
+) -> Server {
+    let app = setjoin_pg::AppPool::from_dsn(app_dsn, 4).unwrap();
+    let worker = setjoin_pg::AdminWorkerPool::from_dsn(worker_dsn, 4).unwrap();
+    let groups = Arc::new(setjoin_authz::groups::GroupResolver::new(app.clone()));
+    let tx = setjoin_authz::principals::TxFactory::with_admin_pool(app, worker.clone(), groups);
+    Server::new(tx, gal_worker.then_some(worker), domain).with_threat_gate(Arc::new(FixtureGate))
 }
 
-fn fixture_server(db: setjoin_pg::ScopedExecutor, domain: impl Into<String>) -> Server {
-    Server::new(db, domain).with_threat_gate(Arc::new(FixtureGate))
+fn fixture_server_for_db(
+    db: &setjoin_conformance::harness::Db,
+    domain: impl Into<String>,
+) -> Server {
+    fixture_server(db.app_dsn(), db.worker_dsn(), domain, true)
 }
 
 #[tokio::test]
@@ -1415,14 +1424,7 @@ async fn totp_user_refuses_account_password_with_dummy_hash_and_accepts_app_pass
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = l.local_addr().unwrap();
     let (stop, rx) = watch::channel(false);
-    let server = Arc::new(
-        fixture_server(
-            setjoin_pg::ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).unwrap(),
-            "ldap1.test",
-        )
-        .with_auth_db(worker_exec(&db))
-        .with_tls(tls_server()),
-    );
+    let server = Arc::new(fixture_server_for_db(&db, "ldap1.test").with_tls(tls_server()));
     let task = tokio::spawn(server.clone().serve(l, rx));
 
     let outcome = std::panic::AssertUnwindSafe(async {
@@ -1576,14 +1578,7 @@ async fn ldap_bind_records_login_and_login_failed_auth_events_with_peer_ip() {
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = l.local_addr().unwrap();
     let (stop, rx) = watch::channel(false);
-    let server = Arc::new(
-        fixture_server(
-            setjoin_pg::ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).unwrap(),
-            "ldap1.test",
-        )
-        .with_auth_db(worker_exec(&db))
-        .with_tls(tls_server()),
-    );
+    let server = Arc::new(fixture_server_for_db(&db, "ldap1.test").with_tls(tls_server()));
     let task = tokio::spawn(server.serve(l, rx));
 
     let outcome = std::panic::AssertUnwindSafe(async {
@@ -1731,13 +1726,9 @@ async fn bind_fails_unavailable_when_ldap_gal_disabled_and_evicts_sessions() {
 
     let registry = Arc::new(setjoin_threat::registry::ProtocolSessionRegistry::default());
     let server = Arc::new(
-        fixture_server(
-            setjoin_pg::ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).unwrap(),
-            "ldap1.test",
-        )
-        .with_auth_db(worker_exec(&db))
-        .with_session_registry(registry)
-        .with_tls(tls_server()),
+        fixture_server_for_db(&db, "ldap1.test")
+            .with_session_registry(registry)
+            .with_tls(tls_server()),
     );
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = l.local_addr().unwrap();

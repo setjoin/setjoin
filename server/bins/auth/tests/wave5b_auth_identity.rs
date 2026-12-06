@@ -113,7 +113,7 @@ async fn wave5b_277_version_fails_closed_and_webpush_dedups_and_requires_https()
 
     let res: Result<(), Err> = async {
         let app_dsn = db.app.as_deref().unwrap_or(&db.dsn);
-        let exec = setjoin_pg::ScopedExecutor::from_dsn(app_dsn, 4).map_err(|e| e.0)?;
+        let exec = setjoin_pg::AppPool::from_dsn(app_dsn, 4).map_err(|e| e.0)?;
         let mut cfg = Config::for_secret(keys_fixture()["secret"].as_str().unwrap().into());
         cfg.dsn = app_dsn.to_owned();
         cfg.worker_dsn = Some(db.worker_dsn().to_owned());
@@ -262,16 +262,16 @@ async fn wave5b_299_replay_retention_and_push_finish_found_check() {
         .await?;
 
         let app_dsn = db.app.as_deref().unwrap_or(&db.dsn);
-        let app_exec = setjoin_pg::ScopedExecutor::from_dsn(app_dsn, 2).map_err(|e| e.0)?;
-        let app_err = app_exec
-            .read("SELECT rust_identity_webauthn_replays_prune(3600)", &[])
+        let app_pool = setjoin_pg::AppPool::from_dsn(app_dsn, 2).map_err(|e| e.0)?;
+        let app_err = app_pool
+            .run_autocommit_query("SELECT rust_identity_webauthn_replays_prune(3600)", &[])
             .await
             .expect_err("setjoin_app must not execute worker-only replay prune");
         assert_eq!(app_err.sqlstate.as_deref(), Some("42501"));
 
-        let worker_exec = setjoin_pg::ScopedExecutor::from_dsn(db.worker_dsn(), 2).map_err(|e| e.0)?;
-        let low_err = worker_exec
-            .read("SELECT rust_identity_webauthn_replays_prune(60)", &[])
+        let worker_pool = setjoin_pg::AdminWorkerPool::from_dsn(db.worker_dsn(), 2).map_err(|e| e.0)?;
+        let low_err = worker_pool
+            .run_autocommit_query("SELECT rust_identity_webauthn_replays_prune(60)", &[])
             .await
             .expect_err("max_age < 600 must fail with BZ040");
         assert_eq!(low_err.sqlstate.as_deref(), Some("BZ040"));
@@ -280,8 +280,8 @@ async fn wave5b_299_replay_retention_and_push_finish_found_check() {
             .query_one("SELECT COALESCE(MAX(id), 0) FROM admin_audit_log WHERE action='webauthn_login_replays_pruned'", &[])
             .await?
             .get(0);
-        let rows = worker_exec
-            .read("SELECT rust_identity_webauthn_replays_prune(3600)", &[])
+        let rows = worker_pool
+            .run_autocommit_query("SELECT rust_identity_webauthn_replays_prune(3600)", &[])
             .await
             .map_err(|e| e.message)?;
         let deleted: i64 = rows[0].try_get(0)?;
@@ -356,7 +356,7 @@ async fn wave5b_286_expired_webauthn_cookie_refused() {
 
     let res: Result<(), Err> = async {
         let app_dsn = db.app.as_deref().unwrap_or(&db.dsn);
-        let exec = setjoin_pg::ScopedExecutor::from_dsn(app_dsn, 4).map_err(|e| e.0)?;
+        let exec = setjoin_pg::AppPool::from_dsn(app_dsn, 4).map_err(|e| e.0)?;
         let secret = keys_fixture()["secret"].as_str().unwrap().to_owned();
         let mut cfg = Config::for_secret(secret.clone());
         cfg.dsn = app_dsn.to_owned();
@@ -431,7 +431,7 @@ async fn wave5b_306_prompt_login_and_max_age_enforced_at_op_complete() {
         .await?;
 
         let app_dsn = db.app.as_deref().unwrap_or(&db.dsn);
-        let exec = setjoin_pg::ScopedExecutor::from_dsn(app_dsn, 4).map_err(|e| e.0)?;
+        let exec = setjoin_pg::AppPool::from_dsn(app_dsn, 4).map_err(|e| e.0)?;
         let mut cfg = Config::for_secret(keys_fixture()["secret"].as_str().unwrap().into());
         cfg.dsn = app_dsn.to_owned();
         cfg.direct_dsn = db.dsn.clone();
@@ -775,7 +775,7 @@ async fn wave5b_315_saml_metadata_and_stored_urls_honored() {
         .await?;
 
         let app_dsn = db.app.as_deref().unwrap_or(&db.dsn);
-        let exec = setjoin_pg::ScopedExecutor::from_dsn(app_dsn, 4).map_err(|e| e.0)?;
+        let exec = setjoin_pg::AppPool::from_dsn(app_dsn, 4).map_err(|e| e.0)?;
         let mut cfg = Config::for_secret(keys_fixture()["secret"].as_str().unwrap().into());
         cfg.dsn = app_dsn.to_owned();
         cfg.worker_dsn = Some(db.worker_dsn().to_owned());
@@ -1000,7 +1000,7 @@ async fn wave5b_331_oidc_providers_single_default_and_303_return_to() {
         .await?;
 
         let app_dsn = db.app.as_deref().unwrap_or(&db.dsn);
-        let exec = setjoin_pg::ScopedExecutor::from_dsn(app_dsn, 4).map_err(|e| e.0)?;
+        let exec = setjoin_pg::AppPool::from_dsn(app_dsn, 4).map_err(|e| e.0)?;
         let mut cfg = Config::for_secret(keys_fixture()["secret"].as_str().unwrap().into());
         cfg.dsn = app_dsn.to_owned();
         cfg.worker_dsn = Some(db.worker_dsn().to_owned());

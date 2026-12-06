@@ -8,8 +8,8 @@ use common::BoxError;
 use hyper::Response;
 use setjoin_config_secret::CryptoProfile;
 use setjoin_conformance::{fixture, harness::Db};
-use setjoin_gateway::webhook::{CloudEvent, Dispatcher};
-use setjoin_pg::workers::WorkerDatabase;
+use setjoin_gateway::webhook::{pool_timeouts, CloudEvent, Dispatcher};
+use setjoin_pg::WorkerPool;
 use setjoin_platform::webhook_secret::SecretCodec;
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
@@ -91,7 +91,10 @@ async fn guarded_client_refuses_internal_addresses_without_sending() -> Result<(
     ] {
         subs.push(subscribe(&owner, &url, "organization", None).await?);
     }
-    let dispatcher = Dispatcher::new(WorkerDatabase::new(&db.dsn)?, codec());
+    let dispatcher = Dispatcher::new(
+        WorkerPool::from_dsn_with(&db.dsn, 8, pool_timeouts())?,
+        codec(),
+    );
     dispatcher
         .dispatch(&CloudEvent::new(
             "mailserver/test",
@@ -168,7 +171,10 @@ async fn scoped_dispatch_and_durable_enqueue_follow_the_matching_rules() -> Resu
         Some(b.user),
     )
     .await?;
-    let dispatcher = Dispatcher::unguarded_for_tests(WorkerDatabase::new(&db.dsn)?, codec());
+    let dispatcher = Dispatcher::unguarded_for_tests(
+        WorkerPool::from_dsn_with(&db.dsn, 8, pool_timeouts())?,
+        codec(),
+    );
     let taken = |seen: &Arc<std::sync::Mutex<Vec<String>>>| {
         let mut paths = std::mem::take(&mut *seen.lock().unwrap());
         paths.sort();
@@ -276,7 +282,10 @@ async fn a_subscription_whose_secret_cannot_be_opened_is_skipped() -> Result<(),
     let sub = subscribe(&owner, &format!("http://{hook}/x"), "organization", None).await?;
     owner.execute("UPDATE webhook_subscriptions SET secret=NULL,secret_enc='\\x00'::bytea,secret_key_id='v2' WHERE id=$1", &[&sub]).await?;
     for with_codec in [codec(), None] {
-        let dispatcher = Dispatcher::unguarded_for_tests(WorkerDatabase::new(&db.dsn)?, with_codec);
+        let dispatcher = Dispatcher::unguarded_for_tests(
+            WorkerPool::from_dsn_with(&db.dsn, 8, pool_timeouts())?,
+            with_codec,
+        );
         dispatcher
             .dispatch(&CloudEvent::new("t", "user.updated", serde_json::json!({})))
             .await;
@@ -346,7 +355,10 @@ async fn a_timed_out_claim_rolls_back_instead_of_leasing_the_row() -> Result<(),
     locker
         .batch_execute("BEGIN; LOCK TABLE webhook_deliveries IN SHARE MODE")
         .await?;
-    let dispatcher = Dispatcher::unguarded_for_tests(WorkerDatabase::new(&db.dsn)?, codec());
+    let dispatcher = Dispatcher::unguarded_for_tests(
+        WorkerPool::from_dsn_with(&db.dsn, 8, pool_timeouts())?,
+        codec(),
+    );
     let started = std::time::Instant::now();
     tokio::time::timeout(std::time::Duration::from_secs(15), dispatcher.retry_pending())
         .await
@@ -458,7 +470,10 @@ async fn multi_chunk_error_body_is_accumulated_up_to_limit() -> Result<(), BoxEr
     })
     .await;
     let sub = subscribe(&owner, &format!("http://{hook}/err"), "organization", None).await?;
-    let dispatcher = Dispatcher::unguarded_for_tests(WorkerDatabase::new(&db.dsn)?, codec());
+    let dispatcher = Dispatcher::unguarded_for_tests(
+        WorkerPool::from_dsn_with(&db.dsn, 8, pool_timeouts())?,
+        codec(),
+    );
     dispatcher
         .dispatch(&CloudEvent::new("t", "user.updated", serde_json::json!({})))
         .await;

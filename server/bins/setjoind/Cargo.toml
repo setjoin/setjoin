@@ -30,7 +30,7 @@ setjoin-boot = { path = "../../crates/boot" }
 setjoin-config-secret = { path = "../../crates/config-secret" }
 setjoin-gateway = { path = "../gateway" }
 setjoin-identity = { path = "../../crates/domains/identity", features = ["in-process-authority"] }
-setjoin-pg = { path = "../../crates/pg", features = ["mint", "worker-pool"] }
+setjoin-pg = { path = "../../crates/pg", features = ["worker-pool"] }
 setjoin-schema = { path = "../../crates/schema" }
 setjoin-threat = { path = "../../crates/threat" }
 setjoin-tls = { path = "../../crates/tls", default-features = false }

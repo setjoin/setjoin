@@ -7,14 +7,15 @@ use http_body_util::BodyExt;
 use hyper::{Request, Response};
 use serde_json::{json, Value};
 use setjoin_authz::token::KeySource;
-use setjoin_pg::ScopedExecutor;
+use setjoin_pg::{AppPool, WorkerPool};
 use std::sync::Arc;
 pub struct DriveRoute<K: KeySource + 'static> {
-    pub exec: ScopedExecutor,
-    pub worker: ScopedExecutor,
+    pub exec: AppPool,
+    pub worker: WorkerPool,
     pub store: Option<Arc<crate::recovery_worker::S3Store>>,
     pub keys: Arc<K>,
     pub issuer: String,
+    pub tx_factory: setjoin_authz::principals::TxFactory,
 }
 impl<K: KeySource + 'static> Intercept for DriveRoute<K> {
     fn requires_session(&self, _req: &Request<Body>) -> bool {
@@ -70,9 +71,11 @@ impl<K: KeySource + 'static> Intercept for DriveRoute<K> {
         );
         let language = locale(r.headers());
         let store = self.store.clone();
+        let factory = self.tx_factory.clone();
         Box::pin(async move {
             if b::matches(&r) {
-                let mut response = b::handle(r, c, exec, worker, keys, issuer, store).await;
+                let mut response =
+                    b::handle(r, c, exec, worker, factory, keys, issuer, store).await;
                 if response.headers().contains_key("content-language") {
                     response.headers_mut().insert(
                         "content-language",
@@ -82,7 +85,7 @@ impl<K: KeySource + 'static> Intercept for DriveRoute<K> {
                 return response;
             }
             if acl::matches(&r) {
-                let mut response = acl::handle(r, c, exec, worker, keys, issuer).await;
+                let mut response = acl::handle(r, c, exec, worker, factory, keys, issuer).await;
                 if response.headers().contains_key("content-language") {
                     response.headers_mut().insert(
                         "content-language",
@@ -106,11 +109,6 @@ impl<K: KeySource + 'static> Intercept for DriveRoute<K> {
                     return problem(503, "service unavailable", None, &c, id);
                 }
                 let id = crate::jmap::reply::request_id(r.headers().get("x-request-id"), random);
-                let Some(factory) =
-                    crate::policy_composition::tx_factory_from_executors(&exec, Some(&worker))
-                else {
-                    return problem(503, "service unavailable", None, &c, id);
-                };
                 let client_ip = c.identity.client_ip.to_string();
                 let Ok(user_principal) = factory.mint_user_from_authorized(&auth, &client_ip).await
                 else {
@@ -298,9 +296,6 @@ impl<K: KeySource + 'static> Intercept for DriveRoute<K> {
                         Err(_) => problem(500, "database error", Some(path), &c, id),
                     };
                 }
-                let Some(worker_pool) = worker.try_worker_pool() else {
-                    return problem(503, "service unavailable", None, &c, id);
-                };
                 if r.method() == hyper::Method::PUT {
                     let bytes = match r.body_mut().collect().await {
                         Ok(b) => b.to_bytes(),
@@ -317,14 +312,13 @@ impl<K: KeySource + 'static> Intercept for DriveRoute<K> {
                     let mut audience_ref = body["audienceRef"].as_i64().unwrap_or(0);
                     let level = body["level"].as_str().unwrap_or("");
                     if audience == "everyone" && audience_ref == 0 {
-                        audience_ref =
-                            match sharing_actor_domain(&worker_pool, &user_principal).await {
-                                Ok(Some(domain)) => domain,
-                                _ => return problem(500, "database error", None, &c, id),
-                            };
+                        audience_ref = match sharing_actor_domain(&worker, &user_principal).await {
+                            Ok(Some(domain)) => domain,
+                            _ => return problem(500, "database error", None, &c, id),
+                        };
                     }
                     return match sharing_set_default(
-                        &worker_pool,
+                        &worker,
                         &user_principal,
                         audience,
                         audience_ref,
@@ -366,15 +360,14 @@ impl<K: KeySource + 'static> Intercept for DriveRoute<K> {
                         );
                     };
                     let outcome = if is_default {
-                        sharing_clear_default(&worker_pool, &user_principal, grantee, random).await
+                        sharing_clear_default(&worker, &user_principal, grantee, random).await
                     } else {
-                        let mailbox =
-                            match sharing_primary_mailbox(&worker_pool, &user_principal).await {
-                                Ok(Some(mailbox)) => mailbox,
-                                _ => return problem(500, "mailbox not found", None, &c, id),
-                            };
-                        sharing_revoke(&worker_pool, &user_principal, mailbox, grantee, random)
-                            .await
+                        let mailbox = match sharing_primary_mailbox(&worker, &user_principal).await
+                        {
+                            Ok(Some(mailbox)) => mailbox,
+                            _ => return problem(500, "mailbox not found", None, &c, id),
+                        };
+                        sharing_revoke(&worker, &user_principal, mailbox, grantee, random).await
                     };
                     return match outcome {
                         setjoin_pg::CommandOutcome::Committed(_) => empty(204, &c, id),
@@ -423,13 +416,12 @@ impl<K: KeySource + 'static> Intercept for DriveRoute<K> {
                             id,
                         );
                     }
-                    let mailbox = match sharing_primary_mailbox(&worker_pool, &user_principal).await
-                    {
+                    let mailbox = match sharing_primary_mailbox(&worker, &user_principal).await {
                         Ok(Some(mailbox)) => mailbox,
                         _ => return problem(500, "mailbox not found", None, &c, id),
                     };
                     return match sharing_grant(
-                        &worker_pool,
+                        &worker,
                         &user_principal,
                         mailbox,
                         email,
@@ -445,7 +437,7 @@ impl<K: KeySource + 'static> Intercept for DriveRoute<K> {
                         }
                     };
                 }
-                match sharing_overview(&factory, &worker_pool, &user_principal).await {
+                match sharing_overview(&factory, &worker, &user_principal).await {
                     Ok(v) => {
                         crate::jmap::reply::response(v.to_string() + "\n", c.identity.proto, id)
                     }

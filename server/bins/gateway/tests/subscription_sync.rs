@@ -14,7 +14,7 @@ use common::BoxError;
 use serde_json::{json, Value};
 use setjoin_conformance::{fixture, harness::Db};
 use setjoin_gateway::subscription_sync::SubscriptionSync;
-use setjoin_pg::workers::WorkerDatabase;
+use setjoin_pg::WorkerPool;
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -488,7 +488,7 @@ async fn subscription_sync_seed_plus_one_tick() -> Result<(), BoxError> {
         if recording {
             go_run(&db, "tick", &[]).await?;
         } else {
-            SubscriptionSync::unguarded_for_tests(WorkerDatabase::new(&db.dsn)?).tick().await;
+            SubscriptionSync::unguarded_for_tests(WorkerPool::from_dsn(&db.dsn, 2)?).tick().await;
         }
         let observation = observe(&owner, &world, &log, &seeded_at).await?;
         finish("tick", observation, recording)
@@ -534,7 +534,7 @@ async fn subscription_sync_guarded_client_refuses_loopback() -> Result<(), BoxEr
         if recording {
             go_run(&db, "guarded", &[]).await?;
         } else {
-            SubscriptionSync::new(WorkerDatabase::new(&db.dsn)?).tick().await;
+            SubscriptionSync::new(WorkerPool::from_dsn(&db.dsn, 2)?).tick().await;
         }
         let observation = observe(&owner, &world, &log, &seeded_at).await?;
         if observation["requests"].as_array().is_some_and(|r| !r.is_empty()) {
@@ -582,7 +582,7 @@ async fn subscription_sync_kick_fetches_one_subscription_now() -> Result<(), Box
             )
             .await?;
         } else {
-            SubscriptionSync::unguarded_for_tests(WorkerDatabase::new(&db.dsn)?)
+            SubscriptionSync::unguarded_for_tests(WorkerPool::from_dsn(&db.dsn, 2)?)
                 .refresh_now(kick_sub, kick_cal, kick_url.clone())
                 .await;
         }
@@ -621,7 +621,7 @@ async fn subscription_sync_batch_cap() -> Result<(), BoxError> {
         if recording {
             go_run(&db, "tick", &[]).await?;
         } else {
-            SubscriptionSync::unguarded_for_tests(WorkerDatabase::new(&db.dsn)?).tick().await;
+            SubscriptionSync::unguarded_for_tests(WorkerPool::from_dsn(&db.dsn, 2)?).tick().await;
         }
         let observation = observe(&owner, &world, &log, &seeded_at).await?;
         finish("cap", observation, recording)

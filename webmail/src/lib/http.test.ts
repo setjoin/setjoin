@@ -705,6 +705,12 @@ describe('http.ts x-request-id extraction and localization', () => {
 		expect((caught as TransportError).requestId).toBe('req-typed-200');
 	});
 
+	it('keeps transport errors distinct when their message looks like a problem', async () => {
+		const message = JSON.stringify({ status: 423, code: 'locked', detail: 'Locked' });
+		vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error(message)));
+		await expect(problemFetch('/api/meet').fetch('/status')).rejects.toThrow(message);
+	});
+
 	it('extracts x-request-id onto ProblemError across problemFetch fetch/fetchVoid/fetchResponse', async () => {
 		const api = problemFetch('/api/chat');
 		const problemRes = () =>

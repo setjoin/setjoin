@@ -137,7 +137,6 @@ async fn wave3c_dirsync_regressions() -> Result<(), common::BoxError> {
     use setjoin_gateway::{
         directory_sync::DirectorySyncRoute, Config, Gateway, RouteTable, TrustedProxies,
     };
-    use setjoin_pg::ScopedExecutor;
     use std::sync::Arc;
 
     let Some(db) = Db::for_case("dirsync-wave3c-regressions") else {
@@ -162,13 +161,14 @@ async fn wave3c_dirsync_regressions() -> Result<(), common::BoxError> {
         .await?;
 
     let token = common::recovery_token_with(admin.user, json!({"admin": true}));
-    let exec = ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4)
+    let exec = setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4)
         .map_err(|e| e.0)?
         .with_audit_keys("22".repeat(32), String::new());
-    let worker = ScopedExecutor::from_dsn(db.worker.as_deref().unwrap_or(&db.dsn), 4)
+    let worker = setjoin_pg::WorkerPool::from_dsn(db.worker.as_deref().unwrap_or(&db.dsn), 4)
         .map_err(|e| e.0)?
         .with_audit_keys("22".repeat(32), String::new());
     let adapter = DirectorySyncRoute {
+        tx_factory: crate::common::tx_factory_with(&exec, &Some(&worker)),
         exec,
         worker: Some(worker),
         keys: Arc::new(common::recovery_keys()),

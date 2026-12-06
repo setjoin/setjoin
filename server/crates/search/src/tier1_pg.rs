@@ -9,7 +9,7 @@ use crate::model::{
     SearchEngine, SearchError, SearchTier, SearchVisibility, MAX_SCOPE_IDS,
 };
 use jiff::Timestamp;
-use setjoin_pg::{MailboxTx, Param, ReadOnly, Row, ScopedExecutor, Type, UserTx};
+use setjoin_pg::{AppPool, MailboxTx, Param, ReadOnly, Row, Type, UserTx};
 use std::sync::Arc;
 
 /// Probed PostgreSQL search extension & valid expression-matched `gin_bigm_ops` index capabilities.
@@ -76,12 +76,12 @@ fn decode_capabilities_row(row: &Row) -> Result<PgSearchCapabilities, SearchErro
     })
 }
 
-/// Probe `pg_extension` and valid expression-matched `gin_bigm_ops` indexes via a [`ScopedExecutor`].
-pub async fn probe_pg_capabilities_exec(
-    exec: &ScopedExecutor,
+/// Probe `pg_extension` and valid expression-matched `gin_bigm_ops` indexes via an [`AppPool`].
+pub async fn probe_pg_capabilities_pool(
+    pool: &AppPool,
 ) -> Result<PgSearchCapabilities, SearchError> {
-    let rows = exec
-        .read(CAPABILITY_PROBE_SQL, &[])
+    let rows = pool
+        .run_public_read_pipelined(CAPABILITY_PROBE_SQL, &[])
         .await
         .map_err(|e| SearchError::Database(format!("pg search capability probe: {e:?}")))?;
     let Some(row) = rows.first() else {

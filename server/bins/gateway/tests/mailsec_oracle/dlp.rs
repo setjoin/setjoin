@@ -395,7 +395,11 @@ pub fn normalize_issue246_expected(action: &str, label: &str, doc: &mut Value) {
     } else {
         ("12", "\"10.0.0.2\"")
     };
-    let ip_row2 = if label == "null-ip" { "\"\"" } else { "\"::1\"" };
+    let ip_row2 = if label == "null-ip" {
+        "\"\""
+    } else {
+        "\"::1\""
+    };
     let body = format!(
         "{{\"count\":5,\"items\":[\
          {{\"id\":\"<l0>\",\"url_hash\":\"hash-a\",\"verdict\":\"safe\",\"scanner\":\"spamhaus\",\"message_id\":11,\"mailbox_id\":\"<mailbox-actor>\",\"client_ip\":\"10.0.0.1\",\"created_at\":\"2026-10-05T10:00:00Z\"}},\

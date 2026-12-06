@@ -14,12 +14,12 @@ impl Drop for Proxy {
     }
 }
 async fn proof(
-    exec: &setjoin_pg::ScopedExecutor,
+    exec: &setjoin_pg::AppPool,
     raw: &str,
 ) -> Result<setjoin_identity::session::Session, Err> {
     let secret = flows::fixture()["secret"].as_str().unwrap().to_owned();
     let keys = setjoin_authz::signing_keys::KeySet::load(
-        exec,
+        &exec,
         secret.as_bytes(),
         setjoin_config_secret::CryptoProfile::Standard,
     )
@@ -33,9 +33,10 @@ async fn lost(unlink: bool, cut: wire::CommitCut) -> Result<(), Err> {
     let result=async{
         let db=Db::for_case("IDFED3-commit").unwrap();let marker=if unlink{"identity-unlink"}else{"saml-link-begin"};
         let mut listener=db.listen("identity_link").await?;
-        let (dsn,task)=wire::multiplex_commit_cut_proxy(&db.dsn,cut,marker).await;let mut proxy=Proxy(task);
-        let mut cfg=flows::config()?;cfg.worker_dsn=Some(dsn);
-        let exec=setjoin_pg::ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn),4).map_err(|e|e.0)?;
+        let target=if unlink{db.app_dsn()}else{db.worker_dsn()};
+        let (dsn,task)=wire::multiplex_commit_cut_proxy(target,cut,marker).await;let mut proxy=Proxy(task);
+        let mut cfg=flows::config()?;cfg.worker_dsn=Some(if unlink{db.worker_dsn().to_owned()}else{dsn.clone()});
+        let exec=setjoin_pg::AppPool::from_dsn(if unlink{&dsn}else{db.app_dsn()},4).map_err(|e|e.0)?;
         let auth=auth_server(Arc::new(AuthServer::load(exec,cfg).await?),false).await;let gw=gateway(auth.addr,None).await;
         let path=if unlink{format!("/auth/identity-links/{}",env.link)}else{"/auth/saml/idfed3/link".into()};
         let response=request(gw.addr,if unlink{"DELETE"}else{"POST"},&path,if unlink{"{\"reason\":\"IDFED3 commit\"}".into()}else{String::new()},&[("cookie",&format!("access_token={}",env.token))]).await;
@@ -43,9 +44,9 @@ async fn lost(unlink: bool, cut: wire::CommitCut) -> Result<(), Err> {
         if tokio::time::timeout(std::time::Duration::from_secs(10),&mut proxy.0).await???!=cut{return Err("wrong COMMIT cut".into());}
         if response.0!=503||response.1.get("location").is_some()||response.1.get("set-cookie").is_some()||response.2.contains("unlinked\": true"){return Err("UNKNOWN published success or cookies".into());}
         let operation=setjoin_contracts::ids::OperationId(*uuid::Uuid::parse_str(response.1["x-operation-id"].as_str().ok_or("missing operation ID")?)?.as_bytes());
-        let clean=setjoin_pg::ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn),4).map_err(|e|e.0)?;
-        let clean_worker=setjoin_pg::ScopedExecutor::from_dsn(&db.dsn,4).map_err(|e|e.0)?;
-        let clean_db=setjoin_pg::AuthDb::from_executors(clean.clone(),clean_worker);
+        let clean=setjoin_pg::AppPool::from_dsn(db.app_dsn(),4).map_err(|e|e.0)?;
+        let clean_worker=setjoin_pg::AdminWorkerPool::from_dsn(db.worker_dsn(),4).map_err(|e|e.0)?;
+        let clean_db=setjoin_pg::AuthDb::from_pools(clean.clone(),clean_worker);
         let old=proof(&clean,&env.token).await?;let committed=cut==wire::CommitCut::AfterCommit;
         let kind=if unlink{setjoin_identity::rp::Operation::Unlink}else{setjoin_identity::rp::Operation::SamlLinkBegin};
         if unlink&&committed&&setjoin_identity::rp::lookup_session(&clean_db,&old,operation,kind).await.is_ok(){return Err("revoked original session retained receipt authority".into());}

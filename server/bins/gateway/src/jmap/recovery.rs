@@ -332,9 +332,7 @@ impl<K: KeySource> JmapCommands<K> {
             }
         };
 
-        let Some(tx) = self.tx_factory() else {
-            return ("error".into(), ws_request::server_fail());
-        };
+        let tx = &self.tx_factory;
         let resolved = match account::resolve_principal(
             &tx,
             authorized,
@@ -571,9 +569,7 @@ impl<K: KeySource> JmapCommands<K> {
         let (Some(account), Some(message)) = (account, message) else {
             return denied();
         };
-        let Some(tx) = self.tx_factory() else {
-            return problem(500, "serverFail", "recovery context unavailable", ctx, id);
-        };
+        let tx = &self.tx_factory;
         let Ok(mb_id) = MailboxId::new(account) else {
             return denied();
         };

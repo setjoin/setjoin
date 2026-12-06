@@ -17,9 +17,9 @@ static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 /// read hits its 1 s pool wait / 2 s statement default, which happens on a
 /// CPU-starved shared host and masquerades as a parity failure. Only the
 /// deadlines are widened; every assertion is unchanged.
-fn loaded_host_exec(dsn: &str) -> Result<setjoin_pg::ScopedExecutor, BoxError> {
+fn loaded_host_exec(dsn: &str) -> Result<setjoin_pg::AppPool, BoxError> {
     let patient = std::time::Duration::from_secs(30);
-    Ok(setjoin_pg::ScopedExecutor::from_dsn_with(
+    Ok(setjoin_pg::AppPool::from_dsn_with(
         dsn,
         1,
         setjoin_pg::Timeouts {
@@ -1528,7 +1528,9 @@ async fn run_inner(route: &str, case: &str, mutant: bool, no_notify: bool) -> Re
         let oracle_db=Db{dsn:db.dsn.clone(),direct:db.direct.clone(),app:Some(app_dsn.clone()),worker:db.worker.clone()};
         let oracle=common::go_oracle::start_named_with_federation_domain(&oracle_db,fake,"gofree-chat2",if case=="no_domain"{""}else{"gofree-chat2.test"}).await?;
         let recording=oracle.is_some();
-        let adapter=setjoin_gateway::chat_channels::ChannelRoute{ unfurl:if matches!(case,"url_cached"|"url_claim"|"foreign_url"|"url_invalid_type"|"url_malformed"|"url_raw_query"|"url_repeat"|"url_budget") || case.starts_with("commit-") {Some(std::sync::Arc::new(setjoin_gateway::chat_unfurl::Unfurl::production(loaded_host_exec(&app_dsn)?,std::sync::Arc::new(setjoin_gateway::recovery_worker::S3Store::new(&format!("http://{fake}"),"mailblobs","test-access","test-secret")?))))}else{None},federation_typing:None,federation_local_domain:if case=="no_domain"{String::new()}else{"gofree-chat2.test".into()},exec:loaded_host_exec(&app_dsn)?.with_audit_keys("22".repeat(32),String::new()),keys:std::sync::Arc::new(common::recovery_keys()),issuer:"mailserver".into()};
+        let exec = loaded_host_exec(&app_dsn)?.with_audit_keys("22".repeat(32), String::new());
+        let tx_factory = common::tx_factory(&exec, None);
+        let adapter=setjoin_gateway::chat_channels::ChannelRoute{ unfurl:if matches!(case,"url_cached"|"url_claim"|"foreign_url"|"url_invalid_type"|"url_malformed"|"url_raw_query"|"url_repeat"|"url_budget") || case.starts_with("commit-") {Some(std::sync::Arc::new(setjoin_gateway::chat_unfurl::Unfurl::production(tx_factory.clone(),std::sync::Arc::new(setjoin_gateway::recovery_worker::S3Store::new(&format!("http://{fake}"),"mailblobs","test-access","test-secret")?))))}else{None},federation_typing:None,federation_local_domain:if case=="no_domain"{String::new()}else{"gofree-chat2.test".into()},exec,keys:std::sync::Arc::new(common::recovery_keys()),issuer:"mailserver".into(),tx_factory};
         let gateway=Gateway::new(Config{upstream:oracle.as_ref().map(|o|format!("http://{}",o.address).parse()).transpose()?,trusted_proxies:TrustedProxies::parse("")?,upstream_header_timeout:setjoin_gateway::proxy::DEFAULT_HEADER_TIMEOUT,edge_limit:None},if recording{RouteTable::proxy_all()}else if mutant{RouteTable::proxy_all().with(ChangedStatus(adapter))}else{RouteTable::proxy_all().with(adapter)})?;
         let inventory:Value=serde_json::from_str(include_str!("../route-inventory.json"))?;
         let gateway=if recording{gateway}else{gateway.with_inventory(&inventory.to_string())?};
@@ -1582,9 +1584,11 @@ async fn run_inner(route: &str, case: &str, mutant: bool, no_notify: bool) -> Re
             assert_eq!(status,503,"an unknown COMMIT must never report success");let operation=headers.get("x-operation-id").and_then(Value::as_str).ok_or("missing lookup ID")?;assert!(operation.len()==32&&operation.bytes().all(|b|b.is_ascii_hexdigit()));
             let mut id=[0;16];for(i,byte)in id.iter_mut().enumerate(){*byte=u8::from_str_radix(&operation[i*2..i*2+2],16)?;}
             let cut=tokio::time::timeout(std::time::Duration::from_secs(10),cut_task.take().ok_or("missing COMMIT cut")?).await???;let committed=cut==common::commit::CommitCut::AfterCommit;
-            let auth=setjoin_pg::MailboxAuthContext::from_authenticated_session(setjoin_contracts::ids::ActorId::new(account.user).unwrap(),setjoin_contracts::ids::MailboxId::new(account.mailbox).unwrap(),setjoin_contracts::ids::Generation(1));
-            let exec=setjoin_pg::ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn),1).map_err(|e|e.0)?;
-            let found=setjoin_pg::lookup_command(&exec,&auth,setjoin_contracts::ids::OperationId(id),setjoin_pg::ReceiptCommand{family:"F12",command:"chat_message_send"}).await.map_err(|e|format!("lookup SQLSTATE {:?}",e.sqlstate))?;assert_eq!(found==setjoin_pg::OperationLookup::Committed,committed);
+            let exec=setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn),1).map_err(|e|e.0)?;
+            let factory = setjoin_authz::principals::TxFactory::new(exec);
+            let mb = factory.mint_capability_primary_mailbox(setjoin_contracts::ids::ActorId::new(account.user).unwrap(), "", "127.0.0.1").await.map_err(|e| format!("mint mailbox: {e:?}"))?;
+            let cap = mb.require_read().map_err(|e| format!("read cap: {e:?}"))?;
+            let found=factory.lookup_mailbox_command(&cap,setjoin_contracts::ids::OperationId(id),setjoin_pg::ReceiptCommand{family:"F12",command:"chat_message_send"}).await.map_err(|e|format!("lookup SQLSTATE {:?}",e.sqlstate))?;assert_eq!(found==setjoin_pg::OperationLookup::Committed,committed);
             let row=owner.query_one("SELECT c.change_seq,(SELECT count(*) FROM chat_messages WHERE channel_id=c.id),(SELECT count(*) FROM chat_audit_log WHERE channel_id=c.id) FROM chat_channels c WHERE c.id=$1 AND c.created_by=$2",&[&channel,&account.user]).await?;let expected=if committed{1}else{0};assert_eq!(row.get::<_,i64>(0),expected);assert_eq!(row.get::<_,i64>(1),expected);assert_eq!(row.get::<_,i64>(2),0,"frozen-Go send records no Chat chain act");assert_eq!(listener.drain(&owner).await?.len(),0,"Wave 2.5 #552: chat_message_send emits zero chat:<uid> fanout");assert_eq!(sync_listener.drain(&owner).await?.len(),expected as usize,"Wave 2.5 #552: chat_message_send emits O(1) sync bell");
             let enriched:i64=owner.query_one("SELECT count(*) FROM chat_messages WHERE channel_id=$1 AND payload IS NOT NULL",&[&channel]).await?.get(0);assert_eq!(enriched,0,"an unknown send must not start detached preview application");
             record_resource("Reaped gofree-chat2 COMMIT-cut proxy; scoped lookup resolved without replay")?;return Ok(());
@@ -2553,7 +2557,7 @@ async fn all_channel_routes_roll_back_intact() -> Result<(), BoxError> {
   for global in [false,true]{
    let mut inventory:Value=serde_json::from_str(include_str!("../route-inventory.json"))?;let routes=inventory["routes"].as_array().unwrap().iter().filter(|r|r["family"]=="F12"&&r["slice"]=="sub-router-a").cloned().collect::<Vec<_>>();assert_eq!(routes.len(),27);
    if !global{for row in inventory["routes"].as_array_mut().unwrap(){if row["family"]=="F12"&&row["slice"]=="sub-router-a"{row["state"]="OFF".into();row["upstream"]="go-mail".into();}}}
-   let adapter=setjoin_gateway::chat_channels::ChannelRoute{ unfurl:None,federation_typing:None,exec:loaded_host_exec(db.app.as_deref().unwrap_or(&db.dsn))?,keys:std::sync::Arc::new(common::recovery_keys()),issuer:"mailserver".into(),federation_local_domain:"gofree-chat2.test".into()};
+   let adapter={ let __tx_app = loaded_host_exec(db.app.as_deref().unwrap_or(&db.dsn))?; setjoin_gateway::chat_channels::ChannelRoute { tx_factory: crate::common::tx_factory_with(&__tx_app, &None::<setjoin_pg::WorkerPool>), unfurl:None,federation_typing:None,exec: __tx_app,keys:std::sync::Arc::new(common::recovery_keys()),issuer:"mailserver".into(),federation_local_domain:"gofree-chat2.test".into()} };
    let gateway=Gateway::new(Config{upstream:Some(format!("http://{endpoint}").parse()?),trusted_proxies:TrustedProxies::parse("")?,upstream_header_timeout:setjoin_gateway::proxy::DEFAULT_HEADER_TIMEOUT,edge_limit:None},RouteTable::proxy_all().with(adapter))?;
    if !global{assert!(gateway.with_inventory(&inventory.to_string()).is_err(),"OFF/go-mail F12 sub-router-a inventory must be rejected");assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst),0);continue;}
    let gateway=gateway.with_inventory(&inventory.to_string())?.with_enabled(false);

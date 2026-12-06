@@ -14,7 +14,6 @@ use setjoin_gateway::{
     link_protect::{FixedDns, LinkProtectRoute, Scanners, TokenKeys, SAFE_BROWSING_ENDPOINT},
     Body, BoxFuture, Config, Gateway, Intercept, RequestContext, RouteTable, TrustedProxies,
 };
-use setjoin_pg::ScopedExecutor;
 use sha2::Sha256;
 use std::net::UdpSocket;
 use std::sync::Arc;
@@ -131,7 +130,11 @@ fn serve_dns(socket: UdpSocket) {
 }
 
 fn tidy(text: &str, token: &str) -> String {
-    let text = if token.is_empty() { text.to_owned() } else { text.replace(token, "<token>") };
+    let text = if token.is_empty() {
+        text.to_owned()
+    } else {
+        text.replace(token, "<token>")
+    };
     mailsec_oracle::mask_timestamps(&text)
 }
 
@@ -142,11 +145,16 @@ async fn run(label: &str) -> Result<(), BoxError> {
     let Some(db) = Db::for_case("mailsec1-http") else {
         return Ok(());
     };
-    let dns_ip:std::net::Ipv4Addr=std::env::var("GOFREE_LINKPROTECT_DNS_IP").unwrap_or_else(|_|DNS_IP.into()).parse()?;
-    if !dns_ip.is_loopback(){return Err("oracle DNS must be loopback".into());}
-    let dns=std::net::SocketAddr::from((dns_ip,53));
-    let prefix=std::env::var("GOFREE_RESOURCE_PREFIX").unwrap_or_else(|_|"gofree-mailsec1".into());
-    let resolv=std::env::temp_dir().join(format!("{prefix}-linkprotect-resolv.conf"));
+    let dns_ip: std::net::Ipv4Addr = std::env::var("GOFREE_LINKPROTECT_DNS_IP")
+        .unwrap_or_else(|_| DNS_IP.into())
+        .parse()?;
+    if !dns_ip.is_loopback() {
+        return Err("oracle DNS must be loopback".into());
+    }
+    let dns = std::net::SocketAddr::from((dns_ip, 53));
+    let prefix =
+        std::env::var("GOFREE_RESOURCE_PREFIX").unwrap_or_else(|_| "gofree-mailsec1".into());
+    let resolv = std::env::temp_dir().join(format!("{prefix}-linkprotect-resolv.conf"));
     let owner = db.connect().await?;
     let a = fixture::account(&owner, "mailsec1-actor").await?;
     let b = fixture::account(&owner, "mailsec1-other").await?;
@@ -285,7 +293,7 @@ async fn run(label: &str) -> Result<(), BoxError> {
         let recording = go.is_some();
         let patient = std::time::Duration::from_secs(30);
         let timeouts = || setjoin_pg::Timeouts { pool_wait: patient, create: patient, statement: patient };
-        let worker = ScopedExecutor::from_dsn_with(&db.dsn, 4, timeouts()).map_err(|e| e.0)?.with_audit_keys("22".repeat(32), String::new());
+        let worker = setjoin_pg::WorkerPool::from_dsn_with(&db.dsn, 4, timeouts()).map_err(|e| e.0)?.with_audit_keys("22".repeat(32), String::new());
         let (version, previous) = if rotating { (2, if label == "rotated-old-after-drain" { "" } else { "previous-secret-for-oracle-padded-to-32-chars" }) } else { (1, "") };
         let route = LinkProtectRoute {
             worker,
@@ -414,7 +422,7 @@ async fn run(label: &str) -> Result<(), BoxError> {
     for account in [&a, &b] {
         common::remove_blob_account(&owner, account).await?;
     }
-    let _=std::fs::remove_file(resolv);
+    let _ = std::fs::remove_file(resolv);
     result
 }
 

@@ -14,7 +14,7 @@ use setjoin_gateway::{
     recovery_worker::S3Store,
     Config, Gateway, RouteTable, TrustedProxies,
 };
-use setjoin_pg::ScopedExecutor;
+use setjoin_pg::AppPool;
 use std::sync::Arc;
 
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -31,9 +31,24 @@ fn admin_token(user: i64) -> String {
     )
 }
 
-fn make_exec(dsn: &str) -> Result<ScopedExecutor, BoxError> {
+fn make_exec(dsn: &str) -> Result<AppPool, BoxError> {
     let patient = std::time::Duration::from_secs(30);
-    ScopedExecutor::from_dsn_with(
+    setjoin_pg::AppPool::from_dsn_with(
+        dsn,
+        4,
+        setjoin_pg::Timeouts {
+            pool_wait: patient,
+            create: patient,
+            statement: patient,
+        },
+    )
+    .map(|e| e.with_audit_keys("22".repeat(32), String::new()))
+    .map_err(|e| e.0.into())
+}
+
+fn make_worker(dsn: &str) -> Result<setjoin_pg::WorkerPool, BoxError> {
+    let patient = std::time::Duration::from_secs(30);
+    setjoin_pg::WorkerPool::from_dsn_with(
         dsn,
         4,
         setjoin_pg::Timeouts {
@@ -111,11 +126,11 @@ async fn booking_omitted_answers_stores_empty_object() -> Result<(), BoxError> {
 
     let result = async {
         let exec = make_exec(db.app.as_deref().unwrap_or(&db.dsn))?;
-        let worker = make_exec(&db.dsn)?;
-        let route = CalendarRoute {
+        let worker = make_worker(&db.dsn)?;
+        let route = CalendarRoute { tx_factory: crate::common::tx_factory_with(&exec, &worker),
             exec,
             worker,
-            queue: Some(setjoin_pg::workers::WorkerDatabase::new(&db.dsn)?),
+            queue: Some(setjoin_pg::WorkerPool::from_dsn(&db.dsn, 2)?),
             keys: Arc::new(common::recovery_keys()),
             issuer: "mailserver".into(),
             store: None,
@@ -270,7 +285,7 @@ async fn migration_delete_stops_running_job_and_imap_source_decrypts() -> Result
 
     let result = async {
         let exec = make_exec(db.app.as_deref().unwrap_or(&db.dsn))?;
-        let worker = make_exec(&db.dsn)?;
+        let worker = make_worker(&db.dsn)?;
         // A dialer that blocks indefinitely until cancelled so the job stays actively running.
         let dialer = Dialer::custom(
             |_| {
@@ -283,24 +298,29 @@ async fn migration_delete_stops_running_job_and_imap_source_decrypts() -> Result
             |_| Box::pin(std::future::pending()),
         );
         let orch = Orchestrator::new(RunnerConfig {
-            db: setjoin_pg::workers::WorkerDatabase::new(&db.dsn)?
+            db: setjoin_pg::WorkerPool::from_dsn(&db.dsn, 4)
+                .map_err(|e| e.0)?
                 .with_audit_keys(root_key.into(), String::new()),
             store: Arc::new(S3Store::new("http://127.0.0.1:1", "mailblobs", "a", "b")?),
             root: root_key.into(),
             dialer,
             dispatcher: None,
         });
-        let route = MigrationRoute {
-            exec,
-            worker: worker.clone(),
-            keys: Arc::new(common::recovery_keys()),
-            issuer: "mailserver".into(),
-            encryption_key: root_key.into(),
-            public_host: "mail.test".into(),
-            runner: Some(Runner {
-                orchestrator: orch.clone(),
-                worker,
-            }),
+        let route = {
+            let __tx_worker = worker.clone();
+            MigrationRoute {
+                tx_factory: crate::common::tx_factory_with(&exec, &__tx_worker),
+                exec,
+                worker: __tx_worker,
+                keys: Arc::new(common::recovery_keys()),
+                issuer: "mailserver".into(),
+                encryption_key: root_key.into(),
+                public_host: "mail.test".into(),
+                runner: Some(Runner {
+                    orchestrator: orch.clone(),
+                    worker,
+                }),
+            }
         };
         let gw = Gateway::new(
             Config {

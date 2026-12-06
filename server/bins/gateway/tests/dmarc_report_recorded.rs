@@ -6,7 +6,7 @@ use drain_oracle::{BoxError, GoTick};
 use serde_json::{json, Value};
 use setjoin_conformance::harness::Db;
 use setjoin_gateway::dmarc_report::DmarcReport;
-use setjoin_pg::workers::WorkerDatabase;
+use setjoin_pg::WorkerPool;
 
 const HOST: &str = "mx.dmarc5-oracle.test";
 const SUFFIX: &str = "dmarc5-oracle.test";
@@ -264,7 +264,7 @@ async fn case(name: &str, omit_tick: bool) -> Result<(), BoxError> {
             }
             .run()?;
         } else if !omit_tick {
-            DmarcReport::new(WorkerDatabase::new(&db.dsn)?, HOST.into()).tick().await;
+            DmarcReport::new(WorkerPool::from_dsn(&db.dsn, 2)?, HOST.into()).tick().await;
         }
         let queued: Vec<Value> = owner
             .query(
@@ -395,7 +395,7 @@ async fn dmarc_report_resolves_real_source_ip_and_splits_outcomes() -> Result<()
                 &[&trace_msg_id, &format!("sender@{domain}")],
             )
             .await?;
-        DmarcReport::new(WorkerDatabase::new(&db.dsn)?, HOST.into())
+        DmarcReport::new(WorkerPool::from_dsn(&db.dsn, 2)?, HOST.into())
             .tick()
             .await;
         let raw: String = owner

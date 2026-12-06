@@ -7,7 +7,7 @@ owned driver, including when a socket/hub is cancelled; `close` joins it.
 On EOF or error it evicts trust before releasing that lock. Cancelling the
 driver also evicts trust, independently of queued notifications.
 
-`ScopedExecutor::read_user_scoped` (#318) serves mailbox-less user domains:
+`AppPool::run_user_read_pipelined` (#318) serves mailbox-less user domains:
 `BEGIN READ ONLY`, transaction-local `app.current_user_id` from a verified
 `ActorId`, one admitted SELECT, COMMIT. It never invents a mailbox, sets a role
 or pools a failed transaction. Family SQL retains its authenticated user WHERE.
@@ -39,9 +39,8 @@ an operator command. Driver tasks are aborted when a connection is dropped.
     statements (`query_typed_raw`) and simple-protocol BEGIN/COMMIT/ROLLBACK;
     refuses `SET`/`set_config`/transaction control; outcome is the
     `setjoin-db` lifecycle observation, `Unknown` never success and its
-    connection discarded. `read_scoped` (#216): one admitted SELECT in a
-    `BEGIN READ ONLY` transaction with the same scope GUC, for reads; any
-    failure is `Err` and discards the connection. `Timeouts` (pool wait,
+    connection discarded. `AppPool::run_mailbox_read_pipelined` runs one admitted
+    SELECT in a `BEGIN READ ONLY` transaction scoped to a verified mailbox. `Timeouts` (pool wait,
     create, statement; `SET LOCAL statement_timeout` sent by the executor)
     bound every wait on a stalled database (`from_dsn`/`new` use
     `Timeouts::resolved()`: the defaults, widened only when
@@ -49,22 +48,18 @@ an operator command. Driver tasks are aborted when a connection is dropped.
     harness does with 30 s so a starved host cannot forward an oracle request
     to Go, #421); a read dropped mid-flight is
     discarded, never pooled. Crate docs (`src/lib.rs`) are the contract. The
-    only runtime crate that links a database driver. `exec.run` / `run_receipted_command`
-    execute scoped statements/commands, with atomic audit/notify/receipt effects in
-    the transaction (`run_command`, `run_receipted_command_capped`, `run_locked_tx`, and
-    `PoolBackend` were retired in `#758`). `lookup_operation` reads the family receipt
-    under current scope; the receipt must commit with the command. Lookup waits
+    runtime database driver boundary. A capability-backed write commits its
+    audit, notification and receipt together. Scoped receipt lookup waits
     for the operation lock, then reads at READ COMMITTED; timeout is an error.
     Operation IDs must be unique per command attempt.
-    `workers::WorkerDatabase` opens worker-credential connections and holds
-    Go's `cron:scheduler-single-flight` advisory lock on a dedicated backend
-    until the lease is released or the backend dies. Session-affine connections
-    are required for this lock; it must not use the request transaction pool.
-    `try_cron_task_lock(name)` takes the separate `cron-task:<name>` lock for
-    per-task cron handover (#365); `run_cron_statement(&'static str)` runs one
-    fixed reducer statement like Go's cron executor (audit keys when set).
-    Worker connections use `DB_WORKER_DSN` when set, otherwise `DB_DSN`;
-    `workers::DirectListener` takes a separate explicit direct DSN for LISTEN.
+    Large storage inventories and chat exports stream SELECT results through
+    `WorkerTx::query_stream`. The stream borrows the transaction through the last row
+    and reports database errors after previously delivered rows.
+    Background workers use the feature-gated `WorkerPool` on `DB_WORKER_DSN`.
+    `WorkerTx` applies audit keys transaction-locally. SMTP's single-statement
+    operations use the pooled unnamed protocol. A migration job holds its
+    session advisory lock on a dedicated worker backend. `workers::DirectListener`
+    takes the separate direct DSN for LISTEN.
 
 ## Disaster recovery (#355)
 
@@ -75,10 +70,8 @@ surface is local-owner-only; HTTP callers cannot invoke it. No user authority is
 inferred from a request or from the archive. Archive ownership/grants are retained
 by external pg_restore against the provisioned standard roles.
 
-`workers::WorkerConnection` exposes the same unnamed query protocol through a
-WorkerDatabase-selected credential. Backup uses it for explicitly global live-blob
-and config inventories and operator run bookkeeping; no tenant HTTP adapter can
-obtain this connection from request fields.
+Backup uses `WorkerPool` for global live-blob and configuration inventories
+and run bookkeeping.
 
 Operator recovery snapshots use a dedicated owner connection and a read-only
 repeatable-read transaction. The exported snapshot remains alive until external
@@ -95,16 +88,13 @@ against an owned loopback peer that denies the connection before any SQL.
 
 ## Rust operation receipts (#257/#265)
 
-`run_receipted_command` takes a static `ReceiptCommand { family, command }` and
-otherwise uses `run_command`'s trusted mailbox/actor/operation bindings. After
-successful reducer execution and decoding it inserts `rust_operation_receipts`
-before COMMIT, in that same transaction. Receipt failure rolls back all effects.
-Unique operation IDs are mandatory; no upsert or silent replay is allowed.
-`lookup_command` waits on the same operation lock, then reads the receipt at
-READ COMMITTED. Unknown never reports success; lookup returns committed/absent,
-never the command result or user data. Retain IDs under the authenticated context.
-The legacy JMAP pilot keeps `run_command`, its same-transaction audit operation
-ID and `lookup_operation`'s actor/mailbox-scoped SELECT unchanged.
+Capability-backed writes accept a static `ReceiptCommand { family, command }` and
+use the authenticated principal and operation envelope. The reducer and receipt
+commit in one transaction. Receipt insertion failure rolls back all effects.
+Operation IDs must be unique for each attempt. After an unknown commit outcome,
+`AppPool::lookup_mailbox_command` or `AppPool::lookup_user_command` takes the
+same operation lock under the authenticated scope and reads the receipt at READ
+COMMITTED. Lookup returns committed or absent and propagates a timeout as an error.
 
 V276 creates the receipt through the canonical forward schema path; V284 (#473)
 indexes `committed_at`, restricts `setjoin_app` to SELECT/INSERT and grants
@@ -124,7 +114,7 @@ committed without replaying a command.
 
 ## Protected audit GUCs
 
-`ScopedExecutor::with_audit_keys` accepts only trusted deployment configuration.
+`AppPool::with_audit_keys` accepts only trusted deployment configuration.
 The gateway binds `DB_ENCRYPTION_KEY` and `AUDIT_HMAC_KEY`, the same values Go's
 `pgxutil.OpenPool` uses. The executor privately attaches these secrets to the
 verified `MailboxAuthContext`; neither request fields nor JWT claims can provide
@@ -144,14 +134,14 @@ atomic mailbox/user deletion. This also removes membership UID-ledger children,
 so subsequent standalone CLI dump/restore sees a valid schema and dataset.
 Provisioning's receipt ownership footer tolerates the loader's pre-baseline pass.
 
-`WorkerDatabase::with_audit_keys` uses that same named allowlist for recovery
+`WorkerPool::with_audit_keys` uses that same named allowlist for recovery
 expiration's core audit. Keys are trusted worker deployment configuration;
 expiration commits before selecting/deleting cleanup objects, matching Go's
 separate transactions. No request role or mailbox is fabricated for a worker.
 The executable test `executable_cleanup_keeps_configured_core_audits_protected`
 compares the same one-tick Go recording and additionally requires a V3 checksum.
 
-`command::run_receipted_effect` (#270) keeps the operation lock and receipt
+`AppPool::run_mailbox_effect_write` (#270) keeps the operation lock and receipt
 contract while allowing a peripheral effect between transaction-scoped
 preflight/locking and the family's reducer. Office uses it for Go's canonical
 chunk copy: authorization and advisory lock precede S3 copy; chunk registration
@@ -188,14 +178,14 @@ calendar meanings, as Go does. Only a known classified code may use a structured
 remediation. Synthetic failures set `hint: None`; existing Blobs/JMAP literals
 only receive that mechanical field addition and keep their behavior/contracts.
 
-`WorkerDatabase::guest_expire_due` (#272) invokes only the canonical bounded
+The pooled guest worker (#272) invokes only the canonical bounded
 expiry reducer, using trusted transaction-local audit keys and the worker DSN.
 The recorded guest-worker expiry tick compares its full committed effects with
 Go while admission is OFF. No request/mailbox identity is fabricated.
 
 ## Frozen Go row-iteration reads (#273)
 
-`ScopedExecutor::read_iterated` is an explicit compatibility seam for list
+`AuthDb::read_iterated_contract` is an explicit compatibility seam for list
 handlers that ignore pgx Rows.Err. It uses the same admitted SELECT, unnamed
 protocol, credential, lease and timeout bounds as `read`. A failure before
 RowDescription is an error; a later stream failure retains only rows already
@@ -207,8 +197,8 @@ The ordinary `read` and scoped/command APIs keep their fail-closed contract.
 
 ## Authorized compliance export snapshots (#291)
 
-`WorkerConnection::rows` streams one unnamed statement with backpressure on a
-dedicated worker connection. Drain or drop its `WorkerRows` before the next
+`WorkerTx::query_stream` streams one unnamed statement with backpressure on a
+dedicated worker connection. Drain or drop its `WorkerRowStream` before the next
 query. F04 first commits its token-bound, live-grant-gated export-begin reducer,
 then uses the deployment worker credential for one organization-wide REPEATABLE
 READ READ ONLY snapshot, matching frozen Go. All content, counts, chain pins and
@@ -218,7 +208,7 @@ rolls back server-side; connections are never returned dirty to a request pool.
 
 ## Legacy protocol password self-heal (#342)
 
-`ScopedExecutor::upgrade_legacy_protocol_password` is the authentication-time,
+The authz password-upgrade query is the authentication-time,
 best-effort single-statement CAS from frozen `pwhash.CheckPassword`. Only call it
 after verifying the exact old hash; user ID/email come from that authentication
 lookup. User ID, email and old hash share the UPDATE predicate, so credential
@@ -236,8 +226,7 @@ blocked backend disappears before its statement deadline.
 
 ## Protocol authentication writes (#343)
 
-`ScopedExecutor::record_protocol_auth_event` (and `record_protocol_auth_event_with_details` for
-Kerberos JSONB failure reasons, #355b) and `touch_app_password` are the only
+`AppPool::record_auth_event` (including Kerberos JSONB failure details, #355b) and `touch_app_password` are the only
 pre-authentication writes: one autocommit statement each on the pool credential,
 no tenant scope, fixed SQL (`auth_event_log` insert with the IP cast through text
 to INET as Go's text parameter behaves; `app_passwords.last_used_at` and
@@ -245,13 +234,13 @@ to INET as Go's text parameter behaves; `app_passwords.last_used_at` and
 ignore failures, as `pwhash.LogAuthEvent` does. Called through
 `setjoin_authz::basic` (#355-0) and `setjoin_authz::kerberos` (#355b); new protocol listeners reuse those modules.
 
-`ScopedExecutor::record_mailbox_audit` (#344) is the post-authentication twin: one
+IMAP mailbox auditing (#344) is the post-authentication twin: one
 autocommit `mailbox_audit_log` insert (mailbox and actor from the authenticated
 session, never request fields) for IMAP's `auditLog`; callers ignore failures.
 
 ## Typed worker query failures (#348)
 
-`WorkerConnection::query_detailed` uses the same explicit worker credential,
+`WorkerTx::query` uses the same explicit worker credential,
 parameters and unnamed query protocol as `query`, while retaining
 `StatementFailure`'s SQLSTATE and HINT. The existing string-error API is
 unchanged. Diagnostics remain untrusted and private; consumers must project
@@ -263,7 +252,7 @@ that must never appear on the SMTP wire.
 
 ## Authentication-time user transactions (#112)
 
-`ScopedExecutor::run_user_command` accepts an ActorId from a proved credential,
+`AuthDb::run_user_command_contract` accepts an ActorId from a proved credential,
 an operation ID, one admitted SQL statement/reducer, and a pre-commit decoder.
 It sets that user's transaction-local GUC and takes a per-user/operation
 advisory lock. It invents no mailbox, uses DB_DSN and unnamed statements, and
@@ -426,11 +415,13 @@ and exact parameter arity locally before executing via unnamed
 
 ### Cargo feature gating & static isolation
 
-`setjoin_pg::mint` (`mint` feature) is enabled only on `setjoin-authz` and
-composition-root binaries (`bins/gateway`, `bins/auth`); `WorkerPool` and
-`WorkerTx` (`worker-pool` feature) are enabled only on composition-root
-binaries. `scripts/guards/check-rust-family-isolation.py` enforces both `cargo
-metadata` feature rules (including renamed `setjoin-pg` dependency forwarding)
+`setjoin_pg::mint` (`mint` feature) is enabled only on `setjoin-authz` (plus
+`setjoin-pg` `[dev-dependencies]`, `#677`); `WorkerPool` and `WorkerTx`
+(`worker-pool` feature) are restricted to the composition roots and named worker crates.
+Cargo unifies features across dependencies. The unpublished `setjoin-pg-mint`
+witness is available only to authz and pg, so a normal caller cannot supply
+the witness even when its dependency graph enables `mint`. `scripts/guards/check-rust-family-isolation.py`
+enforces both `cargo metadata` feature rules (including renamed `setjoin-pg` dependency forwarding)
 and hard bans across all `crates/domains/*/{src,tests}` on `setjoin_pg::mint`,
 `capability::mint`, `::mint`, `AppPool`, `AdminWorkerPool`, `PreAuthReadTx`,
 `WorkerPool`, `WorkerTx`, `WorkerDatabase`, `ScopedExecutor`,
@@ -449,9 +440,9 @@ retired `deadpool_postgres` (`#758`) imports (`WAVE_1_8_LEGACY_ALLOWLIST == {}` 
   every step to `ReadyForQuery` (preventing `mpsc::channel(1)` multi-chunk
   deadlocks). Post-commit projections never report `RolledBack`.
 - **2-RTT interactive writes (`run_mailbox_write`, `run_user_write`,
-  `begin_admin_write`, legacy `ScopedExecutor::run`):** required whenever a
-  command performs semantic Rust pre-commit decoding (`decode(&rows) -> Err`)
-  or multi-step interactive queries before receipt/`COMMIT`.
+  `begin_admin_write`):** required whenever a command performs semantic Rust
+  pre-commit decoding (`decode(&rows) -> Err`) or multi-step interactive
+  queries before receipt/`COMMIT`.
 - **Tightened pipeline truth table:** Step 1 (`BEGIN`) transport failure ->
   `Unknown` + quarantine + `CancelRequest`; Step 1 server `ErrorResponse` ->
   always quarantine, `RolledBack(Unavailable)` only if every mutating step
@@ -500,6 +491,10 @@ never block other channels, never lose `ResyncRequired`, and never surface stale
 pre-watermark notifications; `UNLISTEN` errors transition cleanly to reconnect,
 and root `CancellationToken` cancellation tears down cleanly without `Drop::abort`.
 
+`ListenHub::connection_epochs` publishes the current connection epoch after active
+channels have re-subscribed and clears it on disconnect. Cache consumers can
+detect a reconnect even when they missed the intervening offline state.
+
 ### Wave 1.8 Phase `546a` foundation seams (#546)
 
 - **Unforgeable `ReducerWritesCoreAudit` proof:** `audit_write.sql` sets transaction-local
@@ -510,38 +505,39 @@ and root `CancellationToken` cancellation tears down cleanly without `Drop::abor
   `current_setting('app.core_audit_written', true) = '1'`: returning
   `AdminReducerOutcome::Audited` (`AdminWriteTx<Audited>`, zero double-audit) iff `'1'`,
   or rollback-only `AdminReducerOutcome::NoOp` (`AdminRollbackOnlyTx`, no `.commit()`).
-- **Encapsulated `AdminWorkerPool` & `PreAuthReadTx` (`mint` feature):** minted from
-  `WorkerPool::admin_pool()` at binary composition roots without exposing `WorkerTx` or
-  `worker-pool` to `setjoin-authz` or domain crates; serves cross-tenant `AdminReadTx`,
-  `AdminSensitiveRead`, `AdminWriteTx`, and `BEGIN READ ONLY` `SqlScope::AuthPreScope`
-  pre-auth credential proofs.
+- **Encapsulated `AdminWorkerPool` & `PreAuthReadTx` (`mint | worker-pool` features):** minted from
+  `WorkerPool::admin_pool()` (`worker-pool` feature) at binary composition roots without exposing
+  `WorkerTx` or `worker-pool` to `setjoin-authz` or domain crates; serves cross-tenant `AdminReadTx`,
+  `AdminSensitiveRead`, `AdminWriteTx`, `BEGIN READ ONLY` `SqlScope::AuthPreScope`
+  pre-auth credential proofs, and contract-verified `SqlScope::WorkerBypass` queries/commands.
 - **Effect/lock safety & iterated reads:** `AppPool::run_{mailbox,user}_effect_write`
   enforces `SET LOCAL idle_in_transaction_session_timeout = 8000`, `<= 5s` peripheral body
   timeout, bounded concurrency semaphore, preamble advisory lock, and same-tx receipt
   insert (`lookup_{mailbox,user}_command`). `MailboxTx<ReadWrite>::prelock_mailbox_hierarchy`
   enforces `#481` `users FOR KEY SHARE -> mailboxes FOR UPDATE`. All `ReadOnly` handles
   expose `query_iterated_contract` preserving frozen-Go `Rows.Err` parity.
+  `WorkerPool::begin_read_write_bounded_with` adds transaction-local `idle_in_transaction_session_timeout`
+  and `lock_timeout` bounds alongside `statement_timeout`. Receipt pruning uses
+  `begin_read_committed_write_bounded` so the ownership check sees claims committed
+  before the batch acquired its advisory lock, including on pools with a different default isolation.
 - **Wave 1.8 Phase `546d` dual-pool `AuthDb` (`auth_db.rs`):** contract-gated facade for
   `setjoin-identity` routing `SqlScope::UserScoped` statements onto `AppPool` (`setjoin_app`,
   `NOBYPASSRLS`) with `SET LOCAL app.current_user_id`, `SqlScope::AuthPreScope` reads inside
   `BEGIN READ ONLY` on the private worker read seam (`setjoin_worker`, `BYPASSRLS`), and
-  `SqlScope::WorkerBypass` statements onto private `WorkerPool` (`setjoin_worker`), with
-  constructors gated behind `#[cfg(feature = "mint")]` so domain crates cannot mint credentials
-  or obtain `WorkerTx`.
-- **Wave 1.8 Phase `546e` contract lock-in & 187-table live `FORCE RLS` matrix:**
-  - `ScopedExecutor` and `WorkerDatabase` are hard-banned across `crates/domains/*/{src,tests}` (`WAVE_1_8_LEGACY_ALLOWLIST == {}`).
-  - Narrow `ScopedExecutor` infrastructure seams retained strictly outside domain crates:
-    internal pool-carrier inside `AuthDb`, `setjoin-authz` (`PolicyGate`, `basic`, `kerberos`,
-    `signing_keys`, `policy::Engine`, `DeviceResolver` with private `with_worker` for unauthenticated
-    device proofs), `setjoin-threat` (`Gate`), protocol listener auth plumbing
-    (`crates/protocols/{imap,smtp,ldap}`), composition-root `/ready` & startup probes,
-    JMAP v1 receipted-command dispatch (`bins/gateway/src/jmap/family/seam` writes), and
-    integration test harnesses. All user-facing scoped reads/writes in `bins/auth` (`ca`, `saml`,
-    `totp` using `AppPool` for user reads and `AdminWorkerPool` backed by `DB_WORKER_DSN` for
-    pre-auth reads) and `bins/gateway` (`federation_typing`, `jmap/{imip,presence,sse,account,http,push,smime_*,family/seam}`
-    using `AppPool` for tenant reads and `WorkerPool::run_read_only_pipelined` / `run_user_write`
-    (pre-commit decode) for cross-user worker reads/writes) route strictly through role-accurate
-    capability pools.
+  `SqlScope::WorkerBypass` statements onto `AdminWorkerPool` (`setjoin_worker`).
+  The explicit `app_only` adapter uses the request credential for every contract, subject to its
+  grants and RLS. Both constructors require `mint | worker-pool`.
+- **Deepening A1.4 (`#677`):** `setjoin-pg/mint` is restricted strictly to `setjoin-authz` (plus
+  `setjoin-pg` `[dev-dependencies]`); binaries (`bins/gateway`, `bins/auth`, `bins/setjoind`)
+  enable only `worker-pool`. Deleted `ScopedExecutor`, `ScopedTx`, `ScopedReadTx`, legacy
+  `command.rs` helpers (`run_command`, `run_locked_tx`, `run_receipted_command*`,
+  `run_receipted_effect`, `lookup_command`, `lookup_operation`), `WorkerDatabase`,
+  `WorkerConnection`, `WorkerRows`, `SingletonLease`, `RecoveryChunk`,
+  `WorkerPool::worker_database`, `AuthDb::from_executors`, and gateway `CronScheduler`.
+  `DirectListener` handles `LISTEN/NOTIFY`. Only `mailctl` enables the `operator`
+  feature for standalone DDL, preflight and workqueue administration. Boot uses the
+  fixed optional owner operation `MonthlyPartitions::ensure` for partition maintenance. All runtime callers run on `AppPool`, `WorkerPool`,
+  `AuthDb`, and `ScheduleRunner`.
   - `V289__wave18e_close_legacy_open_rls_policies.sql` drops all 4 legacy open `TO PUBLIC`
     (`USING (true)` / `WITH CHECK (true)`) policies on `devices`, `user_devices`, and
     `session_revocations` and enforces strict `app.current_user_id` `TO setjoin_app` scoping.

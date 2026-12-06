@@ -115,8 +115,7 @@ async fn native_device_completes_login_only_after_signed_approval() {
     cfg.signing_alg = "ES256".into();
     cfg.db_encryption_key = "2".repeat(64);
     cfg.vapid_private_key = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE".into();
-    let exec =
-        setjoin_pg::ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).unwrap();
+    let exec = setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).unwrap();
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let server = AuthServer::load(exec.clone(), cfg)
         .await

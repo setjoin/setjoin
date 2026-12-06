@@ -111,7 +111,7 @@ struct ListenHubInner {
     next_sub_id: AtomicU64,
     epoch: Arc<AtomicU64>,
     shutdown: CancellationToken,
-    connected_rx: watch::Receiver<bool>,
+    connected_rx: watch::Receiver<Option<u64>>,
     done_rx: watch::Receiver<bool>,
 }
 
@@ -136,7 +136,7 @@ impl ListenHub {
             .map_err(|e: tokio_postgres::Error| ListenHubError::InvalidDsn(e.to_string()))?;
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let epoch = Arc::new(AtomicU64::new(0));
-        let (connected_tx, connected_rx) = watch::channel(false);
+        let (connected_tx, connected_rx) = watch::channel(None);
         let (done_tx, done_rx) = watch::channel(false);
 
         let actor = Actor {
@@ -209,7 +209,7 @@ impl ListenHub {
     /// Wait until the actor has an active direct PostgreSQL connection.
     pub async fn wait_connected(&self) -> Result<(), ListenHubError> {
         let mut rx = self.inner.connected_rx.clone();
-        if *rx.borrow() {
+        if rx.borrow().is_some() {
             return Ok(());
         }
         loop {
@@ -219,12 +219,18 @@ impl ListenHub {
                     if res.is_err() {
                         return Err(ListenHubError::Closed);
                     }
-                    if *rx.borrow() {
+                    if rx.borrow().is_some() {
                         return Ok(());
                     }
                 }
             }
         }
+    }
+
+    /// Observe the current connection after all subscribed channels are listening.
+    /// Disconnection clears the value and each reconnection publishes a new epoch.
+    pub fn connection_epochs(&self) -> watch::Receiver<Option<u64>> {
+        self.inner.connected_rx.clone()
     }
 
     /// Current monotonic connection / resync epoch.
@@ -449,7 +455,7 @@ struct Actor {
     epoch: Arc<AtomicU64>,
     seq: u64,
     shutdown: CancellationToken,
-    connected_tx: watch::Sender<bool>,
+    connected_tx: watch::Sender<Option<u64>>,
 }
 
 impl Actor {
@@ -493,7 +499,7 @@ impl Actor {
             let mut conn = match conn {
                 Ok(conn) => conn,
                 Err(_) => {
-                    let _ = self.connected_tx.send(false);
+                    let _ = self.connected_tx.send(None);
                     if !self.sleep_with_commands(backoff).await {
                         break;
                     }
@@ -522,7 +528,7 @@ impl Actor {
             }
             if !listen_ok {
                 conn.close().await;
-                let _ = self.connected_tx.send(false);
+                let _ = self.connected_tx.send(None);
                 if !self.sleep_with_commands(backoff).await {
                     break;
                 }
@@ -532,7 +538,7 @@ impl Actor {
 
             backoff = INITIAL_BACKOFF;
             let new_epoch = self.next_epoch();
-            let _ = self.connected_tx.send(true);
+            let _ = self.connected_tx.send(Some(new_epoch));
 
             // Emit ResyncRequired AFTER all active channels are re-LISTENed.
             // On initial connect (before any drop), only subscribers that joined
@@ -545,7 +551,7 @@ impl Actor {
             has_connected_before = true;
 
             let keep_running = self.run_connected(&mut conn).await;
-            let _ = self.connected_tx.send(false);
+            let _ = self.connected_tx.send(None);
             conn.close().await;
             if !keep_running {
                 break;

@@ -26,7 +26,7 @@
 
 use setjoin_contracts::ids::{ActorId, Generation};
 use setjoin_pg::{
-    workers::DirectListener, AppPool, ListenEvent, ListenHub, ListenHubError, ScopedExecutor,
+    workers::DirectListener, AppPool, ListenEvent, ListenHub, ListenHubError, ListenSubscription,
     StatementFailure, Type,
 };
 use std::{
@@ -35,6 +35,8 @@ use std::{
     sync::{Arc, Mutex, PoisonError},
     time::{Duration, Instant},
 };
+
+use tokio::sync::watch;
 
 /// Default upper bound on cached verified-user entries.
 pub const DEFAULT_CACHE_CAPACITY: usize = 4096;
@@ -187,19 +189,35 @@ SELECT DISTINCT dg.id, \
   JOIN distribution_groups dg ON dg.id = dgm.group_id \
  ORDER BY dg.id";
 
-#[derive(Clone)]
-enum Backend {
-    App(AppPool),
-    Executor(ScopedExecutor),
-}
-
 struct CacheEntry {
     value: Arc<GroupMembership>,
     expires_at: Instant,
     order: u64,
 }
 
+struct MembershipSubscription {
+    connection: watch::Receiver<Option<u64>>,
+    listening: watch::Receiver<bool>,
+    stop: watch::Receiver<bool>,
+    observed_epoch: Option<u64>,
+}
+
+impl MembershipSubscription {
+    fn connected_epoch(&self) -> Option<u64> {
+        if *self.stop.borrow()
+            || self.stop.has_changed().is_err()
+            || !*self.listening.borrow()
+            || self.listening.has_changed().is_err()
+            || self.connection.has_changed().is_err()
+        {
+            return None;
+        }
+        *self.connection.borrow()
+    }
+}
+
 struct LruCache {
+    subscription: Option<MembershipSubscription>,
     capacity: usize,
     ttl: Duration,
     seq: u64,
@@ -211,6 +229,7 @@ struct LruCache {
 impl LruCache {
     fn new(capacity: usize, ttl: Duration) -> Self {
         Self {
+            subscription: None,
             capacity,
             ttl,
             seq: 0,
@@ -218,6 +237,20 @@ impl LruCache {
             entries: HashMap::new(),
             lru: BTreeMap::new(),
         }
+    }
+
+    // Synchronize on both sides of the database read. A query started on one
+    // connection must never refill entries after its notifications were lost.
+    fn usable_epoch(&mut self) -> Option<u64> {
+        if let Some(subscription) = &mut self.subscription {
+            let current = subscription.connected_epoch();
+            if current != subscription.observed_epoch {
+                subscription.observed_epoch = current;
+                self.invalidate_all();
+            }
+            current?;
+        }
+        Some(self.epoch)
     }
 
     fn get(&mut self, user_id: i64, now: Instant) -> Option<Arc<GroupMembership>> {
@@ -268,6 +301,17 @@ impl LruCache {
         self.lru.insert(order, user_id);
     }
 
+    fn insert_if_current(
+        &mut self,
+        expected: Option<u64>,
+        user_id: i64,
+        value: Arc<GroupMembership>,
+    ) {
+        if self.usable_epoch() == expected && expected.is_some() {
+            self.insert(user_id, value, Instant::now());
+        }
+    }
+
     fn invalidate_user(&mut self, user_id: i64) {
         self.epoch = self.epoch.wrapping_add(1);
         if let Some(old) = self.entries.remove(&user_id) {
@@ -289,7 +333,7 @@ impl LruCache {
 /// Shared bounded-LRU resolver for CA, directory, and distribution/admin-scope
 /// group memberships.
 pub struct GroupResolver {
-    backend: Backend,
+    pool: AppPool,
     cache: Mutex<LruCache>,
 }
 
@@ -297,15 +341,7 @@ impl GroupResolver {
     /// Construct a resolver backed by `#540`'s [`AppPool`] (`UserTx<ReadOnly>`).
     pub fn new(pool: AppPool) -> Self {
         Self {
-            backend: Backend::App(pool),
-            cache: Mutex::new(LruCache::new(DEFAULT_CACHE_CAPACITY, DEFAULT_CACHE_TTL)),
-        }
-    }
-
-    /// Construct a resolver backed by a legacy [`ScopedExecutor`] (`read_user_scoped`).
-    pub fn from_executor(exec: ScopedExecutor) -> Self {
-        Self {
-            backend: Backend::Executor(exec),
+            pool,
             cache: Mutex::new(LruCache::new(DEFAULT_CACHE_CAPACITY, DEFAULT_CACHE_TTL)),
         }
     }
@@ -313,7 +349,7 @@ impl GroupResolver {
     /// Override cache capacity and TTL (primarily for tests).
     pub fn with_limits(self, capacity: usize, ttl: Duration) -> Self {
         Self {
-            backend: self.backend,
+            pool: self.pool,
             cache: Mutex::new(LruCache::new(capacity, ttl)),
         }
     }
@@ -324,7 +360,12 @@ impl GroupResolver {
 
     /// Current number of cached verified-user entries.
     pub fn cached_len(&self) -> usize {
-        self.lock().len()
+        let mut cache = self.lock();
+        if cache.usable_epoch().is_some() {
+            cache.len()
+        } else {
+            0
+        }
     }
 
     /// Invalidate one user's cached group memberships.
@@ -341,6 +382,14 @@ impl GroupResolver {
     /// Process one `group_membership_changed` `LISTEN` notification payload.
     ///
     /// - `{"all": true}` (or any malformed/unknown payload) -> [`Self::invalidate_all`]
+    /// Apply a membership event delivered by the shared LISTEN connection.
+    pub fn on_listen_event(&self, event: ListenEvent) {
+        match event {
+            ListenEvent::Notification(notification) => self.on_notification(&notification.payload),
+            ListenEvent::ResyncRequired { .. } => self.invalidate_all(),
+        }
+    }
+
     /// - `{"user_id": N}` (`N > 0`) -> [`Self::invalidate_user`]
     pub fn on_notification(&self, payload: &str) {
         let Ok(value) = serde_json::from_str::<serde_json::Value>(payload) else {
@@ -372,20 +421,19 @@ impl GroupResolver {
         let actor = ActorId::new(user_id).map_err(|_| GroupResolveError::InvalidUserId)?;
         let epoch_before = {
             let mut cache = self.lock();
-            if let Some(hit) = cache.get(user_id, Instant::now()) {
-                return Ok(hit);
+            let epoch = cache.usable_epoch();
+            if epoch.is_some() {
+                if let Some(hit) = cache.get(user_id, Instant::now()) {
+                    return Ok(hit);
+                }
             }
-            cache.epoch
+            epoch
         };
 
         let membership = Arc::new(self.load_live(actor).await?);
 
-        {
-            let mut cache = self.lock();
-            if cache.epoch == epoch_before {
-                cache.insert(user_id, Arc::clone(&membership), Instant::now());
-            }
-        }
+        self.lock()
+            .insert_if_current(epoch_before, user_id, membership.clone());
         Ok(membership)
     }
 
@@ -398,33 +446,17 @@ impl GroupResolver {
 
     async fn load_live(&self, actor: ActorId) -> Result<GroupMembership, GroupResolveError> {
         let uid = actor.get();
-        match &self.backend {
-            Backend::App(pool) => {
-                let verified = setjoin_pg::mint::user(actor, Generation(1));
-                let mut tx = pool.begin_user_read(&verified).await?;
-                let ca_rows = tx.query(CA_GROUPS_SQL, &[(&uid, Type::INT8)]).await?;
-                let dir_rows = tx
-                    .query(DIRECTORY_GROUPS_SQL, &[(&uid, Type::INT8)])
-                    .await?;
-                let dist_rows = tx
-                    .query(DISTRIBUTION_GROUPS_SQL, &[(&uid, Type::INT8)])
-                    .await?;
-                tx.finish().await?;
-                parse_membership(&ca_rows, &dir_rows, &dist_rows)
-            }
-            Backend::Executor(exec) => {
-                let ca_rows = exec
-                    .read_user_scoped(actor, CA_GROUPS_SQL, &[(&uid, Type::INT8)])
-                    .await?;
-                let dir_rows = exec
-                    .read_user_scoped(actor, DIRECTORY_GROUPS_SQL, &[(&uid, Type::INT8)])
-                    .await?;
-                let dist_rows = exec
-                    .read_user_scoped(actor, DISTRIBUTION_GROUPS_SQL, &[(&uid, Type::INT8)])
-                    .await?;
-                parse_membership(&ca_rows, &dir_rows, &dist_rows)
-            }
-        }
+        let verified = setjoin_pg::mint::user(setjoin_pg_mint::AUTHORITY, actor, Generation(1));
+        let mut tx = self.pool.begin_user_read(&verified).await?;
+        let ca_rows = tx.query(CA_GROUPS_SQL, &[(&uid, Type::INT8)]).await?;
+        let dir_rows = tx
+            .query(DIRECTORY_GROUPS_SQL, &[(&uid, Type::INT8)])
+            .await?;
+        let dist_rows = tx
+            .query(DISTRIBUTION_GROUPS_SQL, &[(&uid, Type::INT8)])
+            .await?;
+        tx.finish().await?;
+        parse_membership(&ca_rows, &dir_rows, &dist_rows)
     }
 
     /// Subscribe to `group_membership_changed` over `DB_DIRECT_DSN` using
@@ -443,7 +475,7 @@ impl GroupResolver {
     }
 
     /// Same as [`Self::listen`], driven by a `watch::Receiver<bool>` shutdown
-    /// channel (matches gateway `RuntimeAccess::run`).
+    /// channel (matches `PolicyRuntime` lifecycle).
     pub async fn listen_watch(
         self: Arc<Self>,
         direct_dsn: String,
@@ -465,76 +497,61 @@ impl GroupResolver {
         hub: setjoin_pg::ListenHub,
         mut stop: tokio::sync::watch::Receiver<bool>,
     ) {
-        let Ok(mut sub) = hub.subscribe(NOTIFY_CHANNEL).await else {
-            while !*stop.borrow() {
-                if stop.changed().await.is_err() {
-                    break;
-                }
-            }
-            return;
-        };
-        self.invalidate_all();
-        loop {
-            if *stop.borrow() {
-                return;
-            }
-            tokio::select! {
-                changed = stop.changed() => {
-                    if changed.is_err() || *stop.borrow() {
-                        return;
-                    }
-                }
-                event = sub.recv() => {
-                    match event {
-                        Some(setjoin_pg::ListenEvent::Notification(notif)) => {
-                            self.on_notification(&notif.payload);
-                        }
-                        Some(setjoin_pg::ListenEvent::ResyncRequired { .. }) => {
-                            self.invalidate_all();
-                        }
-                        None => return,
-                    }
-                }
-            }
+        match self.prepare_subscription(&hub, &stop).await {
+            Ok((sub, listening)) => self.run_subscription(sub, listening, stop).await,
+            Err(_) => while !*stop.borrow() && stop.changed().await.is_ok() {},
         }
     }
 
-    /// Subscribe to `group_membership_changed` through the shared single-backend
-    /// `#543a` [`ListenHub`] multiplexer (zero additional `DB_DIRECT_DSN`
-    /// backend connection), invalidating the cache on subscribe and on every
-    /// [`ListenEvent::ResyncRequired`] reconnect/overflow event (#546a).
+    /// Register before returning so the first admission sees either a live
+    /// membership read or a cache maintained by the active subscription.
     pub async fn subscribe_listen_hub(
         self: Arc<Self>,
         hub: &ListenHub,
-        mut stop: tokio::sync::watch::Receiver<bool>,
+        stop: watch::Receiver<bool>,
     ) -> Result<tokio::task::JoinHandle<()>, ListenHubError> {
-        let mut sub = hub.subscribe(NOTIFY_CHANNEL).await?;
-        // Subscribe-before-refresh: clear any entries cached prior to subscription.
-        self.invalidate_all();
-        let handle = tokio::spawn(async move {
-            loop {
-                if *stop.borrow() {
-                    break;
+        let (sub, listening) = self.prepare_subscription(hub, &stop).await?;
+        Ok(tokio::spawn(self.run_subscription(sub, listening, stop)))
+    }
+
+    async fn prepare_subscription(
+        &self,
+        hub: &ListenHub,
+        stop: &watch::Receiver<bool>,
+    ) -> Result<(ListenSubscription, watch::Sender<bool>), ListenHubError> {
+        let (listening, state) = watch::channel(false);
+        {
+            let mut cache = self.lock();
+            cache.invalidate_all();
+            cache.subscription = Some(MembershipSubscription {
+                connection: hub.connection_epochs(),
+                listening: state,
+                stop: stop.clone(),
+                observed_epoch: None,
+            });
+        }
+        let sub = hub.subscribe(NOTIFY_CHANNEL).await?;
+        listening.send_replace(true);
+        Ok((sub, listening))
+    }
+
+    async fn run_subscription(
+        self: Arc<Self>,
+        mut sub: ListenSubscription,
+        _listening: watch::Sender<bool>,
+        mut stop: watch::Receiver<bool>,
+    ) {
+        while !*stop.borrow() {
+            tokio::select! {
+                changed = stop.changed() => {
+                    if changed.is_err() { break; }
                 }
-                tokio::select! {
-                    changed = stop.changed() => {
-                        if changed.is_err() || *stop.borrow() {
-                            break;
-                        }
-                    }
-                    event = sub.recv() => {
-                        let Some(event) = event else {
-                            break;
-                        };
-                        match event {
-                            ListenEvent::Notification(n) => self.on_notification(&n.payload),
-                            ListenEvent::ResyncRequired { .. } => self.invalidate_all(),
-                        }
-                    }
-                }
+                event = sub.recv() => match event {
+                    Some(event) => self.on_listen_event(event),
+                    None => break,
+                },
             }
-        });
-        Ok(handle)
+        }
     }
 
     async fn listen_until<F: std::future::Future<Output = ()>>(
@@ -633,8 +650,8 @@ fn parse_membership(
 }
 
 /// Direct user-scoped CA group lookup helper for `policy::store::resolve_scope`.
-pub(crate) async fn resolve_ca_groups_with_executor(
-    exec: &ScopedExecutor,
+pub(crate) async fn resolve_ca_groups(
+    pool: &AppPool,
     user_id: i64,
 ) -> Result<Vec<i64>, StatementFailure> {
     let actor = ActorId::new(user_id).map_err(|_| StatementFailure {
@@ -642,8 +659,9 @@ pub(crate) async fn resolve_ca_groups_with_executor(
         hint: None,
         message: "invalid user id for CA group resolution".into(),
     })?;
-    let rows = exec
-        .read_user_scoped(actor, CA_GROUPS_SQL, &[(&user_id, Type::INT8)])
+    let verified = setjoin_pg::mint::user(setjoin_pg_mint::AUTHORITY, actor, Generation(1));
+    let rows = pool
+        .run_user_read_pipelined(&verified, CA_GROUPS_SQL, &[(&user_id, Type::INT8)])
         .await?;
     Ok(rows.iter().map(|r| r.get(0)).collect())
 }
@@ -697,9 +715,41 @@ mod tests {
     }
 
     #[test]
+    fn disconnected_reads_and_prior_connection_refills_cannot_seed_membership_cache() {
+        let (connection, epochs) = watch::channel(None);
+        let (_listener, listening) = watch::channel(true);
+        let (_stop, shutdown) = watch::channel(false);
+        let mut cache = LruCache::new(2, Duration::from_secs(60));
+        cache.subscription = Some(MembershipSubscription {
+            connection: epochs,
+            listening,
+            stop: shutdown,
+            observed_epoch: None,
+        });
+        let value = Arc::new(GroupMembership::default());
+        let offline_query = cache.usable_epoch();
+        assert!(offline_query.is_none());
+        connection.send_replace(Some(1));
+        cache.insert_if_current(offline_query, 1, value.clone());
+        assert_eq!(cache.len(), 0);
+
+        let first_connection = cache.usable_epoch();
+        cache.insert_if_current(first_connection, 1, value.clone());
+        assert_eq!(cache.len(), 1);
+        // A disconnect and reconnect can both complete between resolver calls.
+        connection.send_replace(None);
+        connection.send_replace(Some(2));
+        cache.insert_if_current(first_connection, 2, value.clone());
+        assert_eq!(cache.len(), 0);
+        let second_connection = cache.usable_epoch();
+        cache.insert_if_current(second_connection, 2, value);
+        assert_eq!(cache.len(), 1);
+    }
+
+    #[test]
     fn notification_payload_routing() {
-        let exec = ScopedExecutor::from_dsn("postgres://mail@127.0.0.1:1/nonexistent", 1).unwrap();
-        let resolver = GroupResolver::from_executor(exec);
+        let pool = AppPool::from_dsn("postgres://mail@127.0.0.1:1/nonexistent", 1).unwrap();
+        let resolver = GroupResolver::new(pool);
         let now = Instant::now();
         {
             let mut c = resolver.lock();

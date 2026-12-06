@@ -42,9 +42,10 @@ impl Drop for Dir {
     }
 }
 
-fn executor() -> setjoin_pg::ScopedExecutor {
+fn tx_factory() -> setjoin_authz::principals::TxFactory {
     // Never connects: these tests stop at the greeting and the handshake.
-    setjoin_pg::ScopedExecutor::from_dsn("postgres://nobody@127.0.0.1:9/none", 1).unwrap()
+    let pool = setjoin_pg::AppPool::from_dsn("postgres://nobody@127.0.0.1:9/none", 1).unwrap();
+    setjoin_authz::principals::TxFactory::new(pool)
 }
 
 fn client(
@@ -68,7 +69,7 @@ async fn serve_implicit(
     cert: PathBuf,
     key: PathBuf,
 ) -> (std::net::SocketAddr, watch::Sender<bool>) {
-    let server = Server::new(executor(), ThreatPolicy::Unwired, WebhookPolicy::Unwired)
+    let server = Server::new(tx_factory(), ThreatPolicy::Unwired, WebhookPolicy::Unwired)
         .with_tls_files(cert, key)
         .unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -135,7 +136,7 @@ async fn implicit_tls_follows_gos_cipher_and_version_policy() {
 async fn starttls_reloads_the_pair_for_every_upgrade() {
     let dir = Dir::new("reload");
     let (cert, key) = dir.install();
-    let server = Server::new(executor(), ThreatPolicy::Unwired, WebhookPolicy::Unwired)
+    let server = Server::new(tx_factory(), ThreatPolicy::Unwired, WebhookPolicy::Unwired)
         .with_starttls_files(cert.clone(), key.clone())
         .unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -277,7 +278,7 @@ fn a_bad_pair_is_refused_at_start_and_names_only_the_file() {
     let missing = production_tls(&dir.0.join("none.pem"), &key).err().unwrap();
     assert!(missing.contains("TLS certificate"), "{missing}");
     assert!(
-        Server::new(executor(), ThreatPolicy::Unwired, WebhookPolicy::Unwired)
+        Server::new(tx_factory(), ThreatPolicy::Unwired, WebhookPolicy::Unwired)
             .with_tls_files(cert, key)
             .is_err()
     );
@@ -363,7 +364,7 @@ async fn imaps_and_starttls_negotiate_x25519mlkem768_and_fall_back_cleanly() {
     let (cert, key) = dir.install();
     let (imaps_addr, imaps_stop) = serve_implicit(cert.clone(), key.clone()).await;
 
-    let starttls_server = Server::new(executor(), ThreatPolicy::Unwired, WebhookPolicy::Unwired)
+    let starttls_server = Server::new(tx_factory(), ThreatPolicy::Unwired, WebhookPolicy::Unwired)
         .with_starttls_files(cert.clone(), key.clone())
         .unwrap();
     let starttls_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -436,7 +437,7 @@ async fn imaps_and_starttls_negotiate_x25519mlkem768_and_fall_back_cleanly() {
     starttls_stop.send(true).unwrap();
 
     // TLS_PQC=0 suppresses X25519MLKEM768 and falls back to X25519 even for a hybrid client.
-    let imaps_no_pqc = Server::new(executor(), ThreatPolicy::Unwired, WebhookPolicy::Unwired)
+    let imaps_no_pqc = Server::new(tx_factory(), ThreatPolicy::Unwired, WebhookPolicy::Unwired)
         .with_tls(production_tls_with_pqc(&cert, &key, false).unwrap());
     let l1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let a1 = l1.local_addr().unwrap();
@@ -451,7 +452,7 @@ async fn imaps_and_starttls_negotiate_x25519mlkem768_and_fall_back_cleanly() {
     );
     s1.send(true).unwrap();
 
-    let starttls_no_pqc = Server::new(executor(), ThreatPolicy::Unwired, WebhookPolicy::Unwired)
+    let starttls_no_pqc = Server::new(tx_factory(), ThreatPolicy::Unwired, WebhookPolicy::Unwired)
         .with_starttls(production_tls_with_pqc(&cert, &key, false).unwrap());
     let l2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let a2 = l2.local_addr().unwrap();

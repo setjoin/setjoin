@@ -7,7 +7,7 @@
 
 use setjoin_authz::principals::{MailboxPrincipal, PrincipalError, TxFactory};
 use setjoin_contracts::ids::{ActorId, MailboxId};
-use setjoin_pg::{MailboxAuthContext, ScopedExecutor, Type};
+use setjoin_pg::{MailboxAuthContext, Type};
 
 use super::family::Gate;
 use super::{PRECHECK_TIMEOUT, REQUEST_AUTHORITY_GENERATION};
@@ -16,6 +16,7 @@ pub(crate) struct ResolvedAccount {
     pub mailbox: i64,
     pub auth: MailboxAuthContext,
     pub delegated: bool,
+    pub principal: MailboxPrincipal,
 }
 
 pub(crate) struct ResolvedPrincipal {
@@ -43,7 +44,7 @@ impl AccountError {
 /// Resolve `accountId` like Go's `parseAccountID`: primary mailbox or a
 /// delegated mailbox admitting `gate`, then `mailbox_lifecycle_access_allowed`.
 pub(crate) async fn resolve_account(
-    exec: &ScopedExecutor,
+    tx_factory: &TxFactory,
     user_id: i64,
     raw: &str,
     gate: Gate,
@@ -65,14 +66,20 @@ pub(crate) async fn resolve_account(
         detail: "accountId does not match authenticated user",
     };
     let actor = ActorId::new(user_id).map_err(|_| mismatch())?;
+    let user_principal = tokio::time::timeout(
+        PRECHECK_TIMEOUT,
+        tx_factory.mint_capability_user(actor, "", ""),
+    )
+    .await
+    .map_err(|_| mismatch())?
+    .map_err(|_| mismatch())?;
 
     // Go `identity.ValidateAccountID`: re-read primary mailbox on every call.
     // V288 FORCE-RLS: mailboxes requires app.current_user_id scope under setjoin_app.
     let rows = tokio::time::timeout(
         PRECHECK_TIMEOUT,
-        crate::policy_composition::user_read(
-            exec,
-            actor,
+        tx_factory.run_user_read_pipelined(
+            &user_principal,
             "SELECT id FROM mailboxes WHERE user_id = $1 AND is_primary = TRUE LIMIT 1",
             &[(&user_id, Type::INT8)],
         ),
@@ -89,9 +96,8 @@ pub(crate) async fn resolve_account(
         // V090 FORCE-RLS: mailbox_delegates requires app.current_user_id scope.
         let rows = tokio::time::timeout(
             PRECHECK_TIMEOUT,
-            crate::policy_composition::user_read(
-                exec,
-                actor,
+            tx_factory.run_user_read_pipelined(
+                &user_principal,
                 "SELECT permission::text FROM mailbox_delegates WHERE mailbox_id=$1 AND user_id=$2",
                 &[(&account, Type::INT8), (&user_id, Type::INT8)],
             ),
@@ -114,32 +120,27 @@ pub(crate) async fn resolve_account(
             });
         }
     }
-    let allowed = tokio::time::timeout(
+    let mb_id = MailboxId::new(account).map_err(|_| mismatch())?;
+    let principal = tokio::time::timeout(
         PRECHECK_TIMEOUT,
-        exec.read(
-            "SELECT mailbox_lifecycle_access_allowed($1)",
-            &[(&account, Type::INT8)],
-        ),
+        tx_factory.mint_capability_mailbox(actor, mb_id, "", ""),
     )
     .await
-    .ok()
-    .and_then(Result::ok)
-    .and_then(|rows| rows.first().and_then(|row| row.try_get::<_, bool>(0).ok()));
-    if allowed != Some(true) {
-        return Err(AccountError {
+    .map_err(|_| mismatch())?
+    .map_err(|e| match e {
+        PrincipalError::MailboxBlocked => AccountError {
             kind: "forbidden",
             detail: "mailbox access is suspended or detached",
-        });
-    }
-    let auth = MailboxAuthContext::from_authenticated_session(
-        actor,
-        MailboxId::new(account).map_err(|_| mismatch())?,
-        REQUEST_AUTHORITY_GENERATION,
-    );
+        },
+        _ => mismatch(),
+    })?;
+    let auth =
+        MailboxAuthContext::from_authenticated_session(actor, mb_id, REQUEST_AUTHORITY_GENERATION);
     Ok(ResolvedAccount {
         mailbox: account,
         auth,
         delegated,
+        principal,
     })
 }
 

@@ -9,7 +9,6 @@ use setjoin_gateway::{
     recovery_worker::S3Store,
     Config, Gateway, RouteTable, TrustedProxies,
 };
-use setjoin_pg::ScopedExecutor;
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Arc,
@@ -33,8 +32,8 @@ async fn run(kill: bool) -> Result<(), common::BoxError> {
  let denylist = common::loaded_denylist(&db).await?;
  let s3=common::fake_upstream(|_|async{Response::new(common::full(""))}).await;
  let count=Arc::new(AtomicUsize::new(0));let hits=count.clone();let go=common::fake_upstream(move|mut r|{let hits=hits.clone();async move{use http_body_util::BodyExt;let body=r.body_mut().collect().await.unwrap().to_bytes();assert!(body.is_empty()||body=="{}");hits.fetch_add(1,Ordering::SeqCst);Response::builder().status(202).body(common::full("Go rollback")).unwrap()}}).await;
- let exec=ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn),4).map_err(|e|e.0)?;
- let route=F16Route::new(F16Config{exec,worker_exec:ScopedExecutor::from_dsn(&db.dsn,4).map_err(|e|e.0)?,keys:Arc::new(common::recovery_keys()),issuer:"mailserver".into(),denylist:Some(denylist),store:Arc::new(S3Store::new(&format!("http://{s3}"),"mailblobs","test-access","test-secret")?),continuity:Some(Arc::new(ReceiptKeys::single("test",vec![0;32]))),scanner:None,attachment_secret:b"blobs1-test-jwt-secret-for-recording".to_vec(),attachment_previous_secret:None});
+ let exec=setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn),4).map_err(|e|e.0)?;
+ let route=F16Route::new({ let __tx_worker = setjoin_pg::WorkerPool::from_dsn(&db.dsn,4).map_err(|e|e.0)?; F16Config { tx_factory: crate::common::tx_factory_with(&exec, &__tx_worker),exec,worker_exec: __tx_worker,keys:Arc::new(common::recovery_keys()),issuer:"mailserver".into(),denylist:Some(denylist),store:Arc::new(S3Store::new(&format!("http://{s3}"),"mailblobs","test-access","test-secret")?),continuity:Some(Arc::new(ReceiptKeys::single("test",vec![0;32]))),scanner:None,attachment_secret:b"blobs1-test-jwt-secret-for-recording".to_vec(),attachment_previous_secret:None} });
  let g=Gateway::new(Config{upstream:if kill{Some(format!("http://{go}").parse()?)}else{None},trusted_proxies:TrustedProxies::parse("")?,upstream_header_timeout:setjoin_gateway::proxy::DEFAULT_HEADER_TIMEOUT,edge_limit:None},RouteTable::proxy_all().with(route))?.with_inventory(include_str!("../route-inventory.json"))?.with_enabled(!kill);
  if kill{
   let mut off:serde_json::Value=serde_json::from_str(include_str!("../route-inventory.json"))?;

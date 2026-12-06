@@ -21,6 +21,50 @@ use tokio::{
     sync::watch,
 };
 
+pub(crate) fn format_pg_error(err: setjoin_pg::StatementFailure) -> String {
+    match err.sqlstate.as_deref() {
+        Some(code @ ("57P01" | "57P02" | "57P03")) => {
+            format!("FATAL: {} (SQLSTATE {code})", err.message)
+        }
+        Some(code) => format!("ERROR: {} (SQLSTATE {code})", err.message),
+        None => err.message,
+    }
+}
+
+pub(crate) async fn worker_query(
+    pool: &setjoin_pg::WorkerPool,
+    sql: &str,
+    params: &[setjoin_pg::Param<'_>],
+) -> Result<Vec<setjoin_pg::Row>, String> {
+    pool.query_statement(sql, params)
+        .await
+        .map_err(format_pg_error)
+}
+
+/// Worker-pool-backed `SpamModelDb` adapter keeping `setjoin-spam` free of `worker-pool`.
+pub struct SpamModelPool(pub setjoin_pg::WorkerPool);
+
+impl setjoin_spam::SpamModelDb for SpamModelPool {
+    fn load_model<'a>(
+        &'a self,
+        user: i64,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Option<(Vec<u8>, bool)>, String>> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            let rows = worker_query(
+                &self.0,
+                "SELECT model_bytes,disabled FROM user_spam_model WHERE user_id=$1",
+                &[(&user, setjoin_pg::Type::INT8)],
+            )
+            .await?;
+            Ok(rows
+                .first()
+                .map(|row| (row.get::<_, Vec<u8>>(0), row.get::<_, bool>(1))))
+        })
+    }
+}
+
 struct Effective {
     auth: Option<mail_auth::MailAuth>,
     greylisting: bool,
@@ -33,7 +77,7 @@ pub struct Server {
     tls: Option<Arc<tokio_rustls::rustls::ServerConfig>>,
     starttls: Option<Arc<tokio_rustls::rustls::ServerConfig>>,
     enforce: bool,
-    db: Option<setjoin_pg::workers::WorkerDatabase>,
+    db: Option<setjoin_pg::WorkerPool>,
     large: Arc<tokio::sync::Semaphore>,
     features: DeliveryFeatures,
     events: Option<Arc<dyn DeliveryEvents>>,
@@ -184,8 +228,10 @@ impl Server {
     pub fn new() -> Self {
         Self::default()
     }
-    pub fn with_database(mut self, db: setjoin_pg::workers::WorkerDatabase) -> Self {
-        self.spam_store = Some(Arc::new(setjoin_spam::Store::new(db.clone())));
+    pub fn with_database(mut self, db: setjoin_pg::WorkerPool) -> Self {
+        self.spam_store = Some(Arc::new(setjoin_spam::Store::new(Arc::new(SpamModelPool(
+            db.clone(),
+        )))));
         self.db = Some(db);
         self
     }
@@ -282,7 +328,6 @@ async fn session(server: Arc<Server>, socket: TcpStream, session_id: &str) -> io
     let mut bytes_received: i64 = 0;
 
     let mut recipients = Vec::new();
-    let mut database = None;
     loop {
         let line =
             match tokio::time::timeout(Duration::from_secs(300), framing::command(&mut io)).await {
@@ -407,15 +452,21 @@ async fn session(server: Arc<Server>, socket: TcpStream, session_id: &str) -> io
                     if recipients.len() >= 1000 {
                         "452 Too many recipients\r\n"
                     } else if let Some(recipient) = recipient {
-                        let known = recipient_exists(&server, &mut database, &recipient).await;
+                        let known = recipient_exists(&server, &recipient).await;
                         if known == Lookup::Failed && !mutants::on("smtp-lookup-failure-permanent")
                         {
                             // A lookup outage must be retried, never bounced (#488).
                             "451 4.3.0 Temporary lookup failure, please try again later\r\n"
                         } else if known != Lookup::Found {
                             "550 No such user here\r\n"
-                        } else if greylisted(eff.greylisting, &mut database, &ip, &from, &recipient)
-                            .await
+                        } else if greylisted(
+                            eff.greylisting,
+                            server.db.as_ref(),
+                            &ip,
+                            &from,
+                            &recipient,
+                        )
+                        .await
                         {
                             "450 Greylisted — please retry in a few minutes\r\n"
                         } else {
@@ -622,31 +673,25 @@ enum Lookup {
     /// The database could not answer: neither a yes nor a no.
     Failed,
 }
-async fn recipient_exists(
-    server: &Server,
-    connection: &mut Option<setjoin_pg::workers::WorkerConnection>,
-    addr: &str,
-) -> Lookup {
-    let db = match connection.as_ref() {
-        Some(db) => db,
-        None => {
-            let Some(db) = &server.db else {
-                return Lookup::Missing;
-            };
-            let Ok(db) = db.connect().await else {
-                return Lookup::Failed;
-            };
-            connection.insert(db)
-        }
+async fn recipient_exists(server: &Server, addr: &str) -> Lookup {
+    let Some(db) = &server.db else {
+        return Lookup::Missing;
     };
-    let Ok(rows)=db.query("SELECT EXISTS( \
+    let Ok(rows) = worker_query(
+        db,
+        "SELECT EXISTS( \
         SELECT 1 FROM aliases a JOIN mailboxes m ON m.id=a.mailbox_id \
         WHERE a.email=lower($1) AND mailbox_lifecycle_delivery_mode(m.id)<>'rejecting' \
         UNION SELECT 1 FROM mailboxes m WHERE m.email=lower($1) \
         AND mailbox_lifecycle_delivery_mode(m.id)<>'rejecting' \
         UNION SELECT 1 FROM domains d JOIN mailboxes m ON m.id=d.catch_all_mailbox_id \
         WHERE lower($1) LIKE '%@' || d.name AND mailbox_lifecycle_delivery_mode(m.id)<>'rejecting')",
-        &[(&addr,setjoin_pg::Type::TEXT)]).await else {*connection=None;return Lookup::Failed};
+        &[(&addr, setjoin_pg::Type::TEXT)],
+    )
+    .await
+    else {
+        return Lookup::Failed;
+    };
     if rows.first().is_some_and(|row| row.get::<_, bool>(0)) {
         Lookup::Found
     } else {
@@ -697,7 +742,7 @@ async fn reject(
 
 async fn greylisted(
     enabled: bool,
-    connection: &mut Option<setjoin_pg::workers::WorkerConnection>,
+    db: Option<&setjoin_pg::WorkerPool>,
     ip: &str,
     from: &[u8],
     to: &str,
@@ -708,25 +753,22 @@ async fn greylisted(
     let Ok(from) = std::str::from_utf8(from) else {
         return false;
     };
-    let Some(db) = connection.as_ref() else {
+    let Some(db) = db else {
         return false;
     };
-    let result = db
-        .query(
-            "SELECT NOT greylist_check($1::inet,$2,$3)",
-            &[
-                (&ip, setjoin_pg::Type::TEXT),
-                (&from, setjoin_pg::Type::TEXT),
-                (&to, setjoin_pg::Type::TEXT),
-            ],
-        )
-        .await;
+    let result = worker_query(
+        db,
+        "SELECT NOT greylist_check($1::inet,$2,$3)",
+        &[
+            (&ip, setjoin_pg::Type::TEXT),
+            (&from, setjoin_pg::Type::TEXT),
+            (&to, setjoin_pg::Type::TEXT),
+        ],
+    )
+    .await;
     match result {
         Ok(rows) => rows.first().is_some_and(|row| row.get::<_, bool>(0)),
-        Err(_) => {
-            *connection = None;
-            false
-        }
+        Err(_) => false,
     }
 }
 

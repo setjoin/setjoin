@@ -14,13 +14,13 @@ use setjoin_authz::principals::{AdminPermissionProof, PrincipalError, TxFactory,
 use setjoin_authz::token::KeySource;
 use setjoin_mailboxes::migration as db;
 use setjoin_mailboxes::private_policy;
-use setjoin_pg::{CommandOutcome, ScopedExecutor};
+use setjoin_pg::{AppPool, CommandOutcome, WorkerPool};
 use std::fmt;
 use std::sync::Arc;
 
 pub struct MigrationRoute<K: KeySource + 'static> {
-    pub exec: ScopedExecutor,
-    pub worker: ScopedExecutor,
+    pub exec: AppPool,
+    pub worker: WorkerPool,
     pub keys: Arc<K>,
     pub issuer: String,
     /// Raw `DB_ENCRYPTION_KEY`: the root Go derives the `system` key from.
@@ -31,6 +31,7 @@ pub struct MigrationRoute<K: KeySource + 'static> {
     /// The configured public host (`HOSTNAME`): the only host the M365 consent
     /// `redirect_uri` is ever built from (owner-approved security fix 2026-11-05, #430).
     pub public_host: String,
+    pub tx_factory: TxFactory,
 }
 
 /// Whether `HOSTNAME` names a real public host: set, non-empty and not loopback `localhost`.
@@ -68,7 +69,7 @@ pub fn consent_url(
 #[derive(Clone)]
 pub struct Runner {
     pub orchestrator: crate::migration_runner::Orchestrator,
-    pub worker: ScopedExecutor,
+    pub worker: WorkerPool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -273,6 +274,7 @@ impl<K: KeySource + 'static> Intercept for MigrationRoute<K> {
         );
         let runner = self.runner.clone();
         let public_host = self.public_host.clone();
+        let factory = self.tx_factory.clone();
         Box::pin(async move {
             let Some(what) = action(r.method(), r.uri().path()) else {
                 return bare(503, "service unavailable", &c, "");
@@ -289,11 +291,6 @@ impl<K: KeySource + 'static> Intercept for MigrationRoute<K> {
                 return bare(401, "Unauthorized", &c, "");
             };
             let worker_pool_exec = runner.as_ref().map(|r| &r.worker).unwrap_or(&worker);
-            let Some(factory) =
-                crate::policy_composition::tx_factory_from_executors(&exec, Some(worker_pool_exec))
-            else {
-                return bare(503, "service unavailable", &c, "");
-            };
             let Some(operation) = crate::jmap::random() else {
                 return bare(503, "service unavailable", &c, "");
             };
@@ -913,7 +910,7 @@ fn seal(root: &str, plaintext: &str) -> Option<String> {
 
 #[allow(clippy::too_many_arguments)]
 async fn save(
-    worker: &ScopedExecutor,
+    worker: &WorkerPool,
     proof: &AdminPermissionProof,
     key: &str,
     value: &str,

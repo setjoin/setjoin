@@ -170,9 +170,7 @@ pub(crate) fn classify_call(
                                                         Value::Object(serde_json::Map::new())
                                                     });
                                                 if let Value::Object(existing) = entry {
-                                                    existing
-                                                        .entry(patch_key)
-                                                        .or_insert(patch_val);
+                                                    existing.entry(patch_key).or_insert(patch_val);
                                                 }
                                             }
                                         }
@@ -181,9 +179,9 @@ pub(crate) fn classify_call(
                                         .map(Some)
                                         .map_err(|_| "invalid create arguments".to_owned())
                                 }
-                                Ok(_) | Err(_) => Err(
-                                    "onSuccessUpdateEmail must be a JSON object".to_owned(),
-                                ),
+                                Ok(_) | Err(_) => {
+                                    Err("onSuccessUpdateEmail must be a JSON object".to_owned())
+                                }
                             }
                         } else {
                             Ok(Some(raw))
@@ -220,7 +218,7 @@ pub(crate) async fn response_call(
     read_cap: &setjoin_authz::principals::ReadCapability,
     submit_cap: &setjoin_authz::principals::SubmitCapability,
     auth: &setjoin_pg::MailboxAuthContext,
-    worker: &setjoin_pg::ScopedExecutor,
+    worker: &setjoin_pg::WorkerPool,
     services: Option<&super::JmapServices>,
     request: SubmissionRequest,
     operation: [u8; 16],
@@ -403,7 +401,7 @@ pub(crate) async fn response_call(
 /// executes `SqlScope::WorkerBypass` contracts on `WorkerPool` strictly after the caller
 /// proved [`setjoin_authz::principals::SubmitCapability`].
 async fn worker_submission_create(
-    worker: &setjoin_pg::ScopedExecutor,
+    worker: &setjoin_pg::WorkerPool,
     submit_cap: &setjoin_authz::principals::SubmitCapability,
     operation: setjoin_contracts::ids::OperationId,
     create: Option<&str>,
@@ -411,10 +409,7 @@ async fn worker_submission_create(
     is_encrypted: Option<&str>,
     processed_sizes: &[setjoin_jmap::submission::ProcessedSize],
 ) -> setjoin_pg::CommandOutcome<String, setjoin_pg::StatementFailure> {
-    let Some(pool) = worker.try_worker_pool() else {
-        return setjoin_pg::CommandOutcome::RolledBack(setjoin_pg::Rejection::Unavailable);
-    };
-    let mut tx = match pool.begin_read_write().await {
+    let mut tx = match worker.begin_read_write().await {
         Ok(tx) => tx,
         Err(e) => {
             return setjoin_pg::CommandOutcome::RolledBack(setjoin_pg::Rejection::Statement(e));
@@ -558,6 +553,9 @@ mod tests {
             "c2",
         )
         .expect("bad call returns Arguments::Set(Err(_))");
-        assert!(matches!(bad_req.args, Arguments::Set(Err(_)) | Arguments::Rejected { .. }));
+        assert!(matches!(
+            bad_req.args,
+            Arguments::Set(Err(_)) | Arguments::Rejected { .. }
+        ));
     }
 }

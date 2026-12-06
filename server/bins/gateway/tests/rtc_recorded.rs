@@ -701,9 +701,9 @@ async fn run(case: &'static str, mutant: Mutant) -> Result<(), BoxError> {
     result
 }
 
-fn patient(dsn: &str) -> Result<setjoin_pg::ScopedExecutor, BoxError> {
+fn patient(dsn: &str) -> Result<setjoin_pg::AppPool, BoxError> {
     let wait = std::time::Duration::from_secs(30);
-    Ok(setjoin_pg::ScopedExecutor::from_dsn_with(
+    Ok(setjoin_pg::AppPool::from_dsn_with(
         dsn,
         2,
         setjoin_pg::Timeouts {

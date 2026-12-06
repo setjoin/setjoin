@@ -1,5 +1,4 @@
 //! Cleanup of expired and terminal client-assisted recovery uploads.
-use setjoin_pg::workers::WorkerDatabase;
 use std::{future::Future, pin::Pin, sync::Arc};
 
 /// Current S3 Object Lock retention metadata returned by `GetObjectRetention`.
@@ -196,51 +195,109 @@ pub trait ObjectStore: Send + Sync {
 }
 
 pub struct RecoveryCleanup<S> {
-    db: WorkerDatabase,
+    pool: setjoin_pg::WorkerPool,
     store: Arc<S>,
 }
 
-impl<S: ObjectStore> RecoveryCleanup<S> {
-    pub fn new(db: WorkerDatabase, store: Arc<S>) -> Self {
-        Self { db, store }
-    }
+/// Canonical worker name for recovery chunk cleanup (`RUST_WORKERS_ON` & `worker_schedules`).
+pub const NAME: &str = "mail-recovery-cleanup";
+/// Schedule timeout ceiling (seconds) registered in `worker_schedules` (<= 600s).
+pub const SCHEDULE_TIMEOUT_SECS: i32 = 300;
 
-    /// Go runs immediately, then hourly, independently of the intake flag.
-    /// Dropping the tick on shutdown cancels pending database and storage I/O.
-    pub async fn run_until(self, stop: impl Future<Output = ()>) {
-        let mut ticks = tokio::time::interval(std::time::Duration::from_secs(3600));
-        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        tokio::pin!(stop);
-        loop {
-            tokio::select! {
-                biased;
-                _ = &mut stop => return,
-                _ = ticks.tick() => {},
-            }
-            tokio::select! {
-                biased;
-                _ = &mut stop => return,
-                result = self.tick() => {
-                    if let Err(error) = result {
-                        eprintln!("recovery upload cleanup failed: {error}");
-                    }
-                }
-            }
+/// Execute one bounded recovery upload cleanup tick using [`setjoin_pg::WorkerPool`]
+/// (`WorkerSupervisor` `ScheduleRunner` callback):
+/// 1. Commit `SELECT mail_recovery_uploads_expire()` (with deployment audit keys)
+///    before selecting eligible chunks;
+/// 2. Select up to 256 expired/aborted/rejected/deduplicated/quarantined chunks;
+/// 3. Delete each chunk from object storage and acknowledge in PostgreSQL.
+pub async fn run_supervised_tick_with_pool<S: ObjectStore>(
+    pool: &setjoin_pg::WorkerPool,
+    store: Arc<S>,
+    cancel: tokio_util::sync::CancellationToken,
+) -> Result<(), String> {
+    // Tx 1: expire uploads and commit before batch selection, preserving Go's
+    // separate transactions even if batch selection or object deletion fails.
+    recovery_cleanup_statement(pool, "SELECT mail_recovery_uploads_expire()", &[]).await?;
+    if cancel.is_cancelled() {
+        return Ok(());
+    }
+    let rows = pool
+        .run_read_only_pipelined(
+            None,
+            None,
+            "SELECT chunk.session_id::text, chunk.item_id, chunk.start_offset, chunk.object_key \
+             FROM mail_recovery_upload_chunks chunk \
+             JOIN mail_recovery_upload_sessions session ON session.id=chunk.session_id \
+             WHERE session.status IN ('quarantined','deduplicated','rejected','aborted','expired') \
+             ORDER BY chunk.created_at LIMIT 256",
+            &[],
+        )
+        .await
+        .map_err(|e| e.message)?;
+
+    let mut deferred = 0;
+    for row in rows {
+        if cancel.is_cancelled() {
+            break;
         }
+        let key: &str = row.get(3);
+        if let Err(error) = store.remove(key).await {
+            eprintln!("recovery chunk cleanup deferred: {error}");
+            deferred += 1;
+            continue;
+        }
+        let session_id: &str = row.get(0);
+        let item_id: &str = row.get(1);
+        let offset: i64 = row.get(2);
+        if let Err(error) = recovery_cleanup_statement(
+            pool,
+            "SELECT mail_recovery_chunk_cleanup_complete($1::text::uuid,$2,$3,$4)",
+            &[
+                (&session_id, setjoin_pg::Type::TEXT),
+                (&item_id, setjoin_pg::Type::TEXT),
+                (&offset, setjoin_pg::Type::INT8),
+                (&key, setjoin_pg::Type::TEXT),
+            ],
+        )
+        .await
+        {
+            eprintln!("recovery chunk cleanup acknowledgement failed: {error}");
+            deferred += 1;
+        }
+    }
+    if deferred > 0 {
+        return Err(format!("recovery chunk cleanup deferred {deferred} chunks"));
+    }
+    Ok(())
+}
+
+async fn recovery_cleanup_statement(
+    pool: &setjoin_pg::WorkerPool,
+    sql: &'static str,
+    params: &[setjoin_pg::Param<'_>],
+) -> Result<(), String> {
+    let mut tx = pool.begin_read_write().await.map_err(|e| e.message)?;
+    if let Err(error) = tx.execute(sql, params).await {
+        let _ = tx.rollback().await;
+        return Err(error.message);
+    }
+    tx.commit().await.map_err(|e| e.message)
+}
+
+impl<S: ObjectStore> RecoveryCleanup<S> {
+    pub fn new(pool: setjoin_pg::WorkerPool, store: Arc<S>) -> Self {
+        Self { pool, store }
     }
 
     /// One bounded pass; failed deletes remain in PostgreSQL for the next pass.
     pub async fn tick(&self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        for item in self.db.recovery_cleanup_batch().await? {
-            if let Err(error) = self.store.remove(&item.key).await {
-                eprintln!("recovery chunk cleanup deferred: {error}");
-                continue;
-            }
-            if let Err(error) = self.db.acknowledge_recovery_chunk(&item).await {
-                eprintln!("recovery chunk cleanup acknowledgement failed: {error}");
-            }
-        }
-        Ok(())
+        run_supervised_tick_with_pool(
+            &self.pool,
+            self.store.clone(),
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .map_err(|e| std::io::Error::other(e).into())
     }
 }
 

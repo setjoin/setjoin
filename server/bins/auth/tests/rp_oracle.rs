@@ -44,7 +44,7 @@ async fn enabled_rp_rejects_unknown_provider_without_go() {
     common::signing_key(&c).await;
     let config = Config::from_env().unwrap();
     let auth = AuthServer::load(
-        setjoin_pg::ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).unwrap(),
+        setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).unwrap(),
         config,
     )
     .await

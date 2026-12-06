@@ -73,3 +73,5 @@ mod token_recorded;
 mod wave5b_auth_identity;
 #[path = "webauthn_faults.rs"]
 mod webauthn_faults;
+#[path = "policy_runtime_db.rs"]
+mod policy_runtime_db;

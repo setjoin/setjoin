@@ -12,7 +12,7 @@ use openssl::{
     },
 };
 use setjoin_certificates::{certificate, fingerprint};
-use setjoin_pg::{workers::WorkerConnection, Type};
+use setjoin_pg::{Type, WorkerPool};
 use std::sync::OnceLock;
 use x509_parser::extensions::{GeneralName, ParsedExtension};
 
@@ -29,19 +29,19 @@ pub(crate) struct Verdict {
 impl Pipeline {
     pub async fn smime(
         &self,
-        conn: &WorkerConnection,
+        pool_db: &WorkerPool,
         to: &str,
         from: &str,
         msg: &[u8],
         harvest: bool,
     ) -> Option<Verdict> {
-        self.smime_checked(conn, to, from, msg, harvest, true)
+        self.smime_checked(pool_db, to, from, msg, harvest, true)
             .await
             .map(|(v, _)| v)
     }
     pub(super) async fn smime_checked(
         &self,
-        conn: &WorkerConnection,
+        pool_db: &WorkerPool,
         to: &str,
         from: &str,
         msg: &[u8],
@@ -50,18 +50,33 @@ impl Pipeline {
     ) -> Option<(Verdict, Vec<u8>)> {
         let (content, signature) = extract(msg)?;
         let domain = match to.rsplit_once('@') {
-            Some((_, domain)) => conn
-                .query(
-                    "SELECT id FROM domains WHERE lower(name)=lower($1)",
-                    &[(&domain, Type::TEXT)],
-                )
-                .await
-                .ok()
-                .and_then(|r| r.first().and_then(|r| r.try_get(0).ok()))
-                .unwrap_or(0),
+            Some((_, domain)) => crate::worker_query(
+                pool_db,
+                "SELECT id FROM domains WHERE lower(name)=lower($1)",
+                &[(&domain, Type::TEXT)],
+            )
+            .await
+            .ok()
+            .and_then(|r| r.first().and_then(|r| r.try_get(0).ok()))
+            .unwrap_or(0),
             None => 0,
         };
-        let pool = self.config.trust_cache.pool_for_session(conn, domain).await;
+        let pool = self
+            .config
+            .trust_cache
+            .pool_with(domain, async {
+                crate::worker_query(
+                    pool_db,
+                    "SELECT cert_pem, fingerprint FROM smime_trust_anchors WHERE domain_id IS NULL OR domain_id=$1::bigint",
+                    &[(&domain, Type::INT8)],
+                )
+                .await
+                .unwrap_or_default()
+                .iter()
+                .filter_map(|r| Some((r.try_get(0).ok()?, r.try_get(1).ok()?)))
+                .collect()
+            })
+            .await;
         let roots: Vec<String> = pool.certificates().map(str::to_owned).collect();
         let from = from.to_owned();
         let claimed = from.clone();
@@ -72,8 +87,10 @@ impl Pipeline {
         .ok()?;
         if verdict.status == "valid" {
             let fp = fingerprint(&verdict.leaf);
-            let revoked = revocation && !crate::mutants::on("inbound-smime-ignore-revocation") && conn
-                .query(
+            let revoked = revocation
+                && !crate::mutants::on("inbound-smime-ignore-revocation")
+                && crate::worker_query(
+                    pool_db,
                     "SELECT EXISTS(SELECT 1 FROM smime_revocation_blocklist WHERE fingerprint=$1)",
                     &[(&fp, Type::TEXT)],
                 )
@@ -86,7 +103,7 @@ impl Pipeline {
                 verdict.anchor.clear();
             } else if harvest && !crate::mutants::on("inbound-no-smime-harvest") {
                 // #325: resolve recipient via alias -> direct mailbox -> catch-all.
-                let owner = crate::delivery::resolve_recipient_mailbox(conn, to)
+                let owner = crate::delivery::resolve_recipient_mailbox(pool_db, to)
                     .await
                     .and_then(|(_, user_id)| user_id);
                 if let Some(owner) = owner.filter(|id| *id != 0) {
@@ -98,7 +115,7 @@ impl Pipeline {
                         let email = claimed.trim().to_lowercase();
                         let before = cert.validity().not_before.timestamp();
                         let after = cert.validity().not_after.timestamp();
-                        let _=conn.query("SELECT smime_harvest_recipient_cert($1,$2,$3,$4,to_timestamp($5::bigint::double precision),to_timestamp($6::bigint::double precision))", &[(&owner,Type::INT8),(&email,Type::TEXT),(&pem,Type::TEXT),(&fp,Type::TEXT),(&before,Type::INT8),(&after,Type::INT8)]).await;
+                        let _=crate::worker_query(pool_db, "SELECT smime_harvest_recipient_cert($1,$2,$3,$4,to_timestamp($5::bigint::double precision),to_timestamp($6::bigint::double precision))", &[(&owner,Type::INT8),(&email,Type::TEXT),(&pem,Type::TEXT),(&fp,Type::TEXT),(&before,Type::INT8),(&after,Type::INT8)]).await;
                     }
                 }
             }

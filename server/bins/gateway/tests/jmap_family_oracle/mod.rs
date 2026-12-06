@@ -681,7 +681,7 @@ async fn verify_rust_journal_inner(
         }
     }
     let mut services = JmapServices::new(
-        common::patient_exec(&db.dsn, 4)?,
+        common::patient_worker(&db.dsn, 4)?,
         "mail.test".into(),
         52428800,
     );
@@ -692,13 +692,18 @@ async fn verify_rust_journal_inner(
             .map_err(|_| "continuity key")?,
     )));
     let denylist = common::loaded_denylist(db).await?;
-    let commands = Arc::new(JmapCommands {
-        services: Some(Arc::new(services)),
-        worker: Some(common::patient_exec(&db.dsn, 1)?),
-        exec: common::patient_exec(db.app.as_deref().unwrap_or(&db.dsn), 4)?,
-        keys: common::recovery_keys(),
-        issuer: "mailserver".into(),
-        denylist: Some(denylist),
+    let commands = Arc::new({
+        let __tx_app = common::patient_exec(db.app.as_deref().unwrap_or(&db.dsn), 4)?;
+        let __tx_worker = Some(common::patient_worker(&db.dsn, 1)?);
+        JmapCommands {
+            tx_factory: crate::common::tx_factory_with(&__tx_app, &__tx_worker),
+            services: Some(Arc::new(services)),
+            worker: __tx_worker,
+            exec: __tx_app,
+            keys: common::recovery_keys(),
+            issuer: "mailserver".into(),
+            denylist: Some(denylist),
+        }
     });
     let routes = RouteTable::proxy_all()
         .with(JmapRoute(commands.clone()))
@@ -851,7 +856,7 @@ async fn observe(
         RouteTable::proxy_all()
     } else {
         let mut services = JmapServices::new(
-            common::patient_exec(&db.dsn, 4)?,
+            common::patient_worker(&db.dsn, 4)?,
             "mail.test".into(),
             52428800,
         );
@@ -867,13 +872,18 @@ async fn observe(
             db.app.as_deref().unwrap_or(&db.dsn)
         };
         let denylist = common::loaded_denylist(&db).await?;
-        let commands = Arc::new(JmapCommands {
-            services: Some(Arc::new(services)),
-            worker: Some(common::patient_exec(&db.dsn, 1)?),
-            exec: common::patient_exec(exec_dsn, 4)?,
-            keys: common::recovery_keys(),
-            issuer: "mailserver".into(),
-            denylist: Some(denylist),
+        let commands = Arc::new({
+            let __tx_app = common::patient_exec(exec_dsn, 4)?;
+            let __tx_worker = Some(common::patient_worker(&db.dsn, 1)?);
+            JmapCommands {
+                tx_factory: crate::common::tx_factory_with(&__tx_app, &__tx_worker),
+                services: Some(Arc::new(services)),
+                worker: __tx_worker,
+                exec: __tx_app,
+                keys: common::recovery_keys(),
+                issuer: "mailserver".into(),
+                denylist: Some(denylist),
+            }
         });
         let table = if mutation == Mutation::Status {
             RouteTable::proxy_all().with(StatusMutant(JmapRoute(commands.clone())))

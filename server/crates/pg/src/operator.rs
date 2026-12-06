@@ -9,17 +9,7 @@ pub struct OperatorConnection {
     driver: tokio::task::JoinHandle<Result<(), tokio_postgres::Error>>,
 }
 
-pub fn error(err: tokio_postgres::Error) -> String {
-    if let Some(db) = err.as_db_error() {
-        return format!(
-            "{}: {} (SQLSTATE {})",
-            db.severity(),
-            db.message(),
-            db.code().code()
-        );
-    }
-    err.to_string()
-}
+use crate::rls_preflight::pg_error as error;
 
 impl OperatorConnection {
     pub(crate) fn client(&self) -> &Client {
@@ -30,21 +20,6 @@ impl OperatorConnection {
         &mut self.client
     }
 
-    /// Unnamed, backpressured rows on this dedicated connection.
-    pub(crate) async fn rows(
-        &self,
-        statement: &str,
-        params: &[Param<'_>],
-    ) -> Result<crate::workers::WorkerRows, String> {
-        let rows = self
-            .client
-            .query_typed_raw(statement, params.iter().map(|(v, t)| (*v, t.clone())))
-            .await
-            .map_err(error)?;
-        Ok(crate::workers::WorkerRows {
-            inner: Box::pin(rows),
-        })
-    }
     pub async fn connect(dsn: &str) -> Result<Self, String> {
         Self::connect_password(dsn, "").await
     }
@@ -80,17 +55,6 @@ impl OperatorConnection {
             .query_typed(statement, params)
             .await
             .map_err(error)
-    }
-
-    pub(crate) async fn query_detailed(
-        &self,
-        statement: &str,
-        params: &[Param<'_>],
-    ) -> Result<Vec<Row>, crate::StatementFailure> {
-        self.client
-            .query_typed(statement, params)
-            .await
-            .map_err(|e| crate::StatementFailure::from_db(&e))
     }
 
     /// Run one statement and return the command tag's affected-row count

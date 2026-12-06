@@ -194,7 +194,17 @@ impl AuthServer {
         let proof = match rp.finish_login(&self.auth_db, &transport, &raw).await {
             Ok(p) => p,
             Err(webauthn::LoginFailure::Refused(detail)) => {
-                let _=self.exec.protocol_statement("INSERT INTO auth_event_log(event,provider,ip_address) VALUES('login_failed','webauthn',NULLIF($1,'')::inet)",&[(&ip,setjoin_pg::Type::TEXT)]).await;
+                let _ = self
+                    .app_pool
+                    .record_auth_event(
+                        None,
+                        "login_failed",
+                        "webauthn",
+                        None,
+                        (!ip.is_empty()).then_some(ip.as_str()),
+                        None,
+                    )
+                    .await;
                 return Self::failure(401, &format!("login failed: {detail}"), &path);
             }
             Err(webauthn::LoginFailure::Unknown(operation)) => {

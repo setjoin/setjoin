@@ -37,14 +37,15 @@ impl<K: KeySource + 'static> Intercept for Probe<K> {
                 let guarded="WHERE guest_admin_can_reach_with_permission($1,g.user_id,'guests.view')\n\t\t   OR guest_admin_can_reach_with_permission($1,g.user_id,'guests.manage')";
                 assert!(source.contains(guarded));
                 let sql = source.replace(guarded, "WHERE $1::bigint>0");
-                let rows = worker
-                    .read_scoped(
-                        &auth.context().database_scope(),
-                        &sql,
-                        &[(&user, setjoin_pg::Type::INT8)],
-                    )
+                let mut tx = worker
+                    .begin_repeatable_read_only()
+                    .await
+                    .expect("unfiltered owner tx");
+                let rows = tx
+                    .query(&sql, &[(&user, setjoin_pg::Type::INT8)])
                     .await
                     .expect("unfiltered owner query");
+                let _ = tx.rollback().await;
                 let body: String = rows[0].get(0);
                 let mut response = Response::new(crate::common::full(body + "\n"));
                 response.headers_mut().insert(

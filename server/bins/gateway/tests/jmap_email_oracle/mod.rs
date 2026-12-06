@@ -27,7 +27,7 @@ use setjoin_gateway::jmap::{JmapCommands, JmapRoute};
 use setjoin_gateway::{
     Body, BoxFuture, Config, Gateway, Intercept, RequestContext, RouteTable, TrustedProxies,
 };
-use setjoin_pg::ScopedExecutor;
+use setjoin_pg::AppPool;
 use tokio::net::TcpListener;
 use tokio_postgres::{types::Type, Client};
 
@@ -922,7 +922,7 @@ async fn execute(
         let doc = doc.clone();
         Box::pin(async move { Ok(doc) })
     }));
-    let exec = ScopedExecutor::from_dsn(
+    let exec = setjoin_pg::AppPool::from_dsn(
         if spec.owner_pool {
             &db.dsn
         } else {
@@ -953,7 +953,7 @@ async fn execute(
         );
     }
     let mut services = setjoin_gateway::jmap::JmapServices::new(
-        ScopedExecutor::from_dsn(&db.dsn, 4).map_err(|e| e.0)?,
+        setjoin_pg::WorkerPool::from_dsn(&db.dsn, 4).map_err(|e| e.0)?,
         "mail.test".into(),
         52428800,
     );
@@ -990,13 +990,18 @@ async fn execute(
         db.dsn.clone()
     };
     let denylist = common::loaded_denylist(&db).await?;
-    let handler = JmapRoute(Arc::new(JmapCommands {
-        services: Some(Arc::new(services)),
-        worker: Some(ScopedExecutor::from_dsn(&worker_dsn, 1).map_err(|e| e.0)?),
-        denylist: Some(denylist),
-        exec: exec.clone(),
-        keys,
-        issuer: "mailserver".into(),
+    let handler = JmapRoute(Arc::new({
+        let __tx_app = exec.clone();
+        let __tx_worker = Some(setjoin_pg::WorkerPool::from_dsn(&worker_dsn, 1).map_err(|e| e.0)?);
+        JmapCommands {
+            tx_factory: crate::common::tx_factory_with(&__tx_app, &__tx_worker),
+            services: Some(Arc::new(services)),
+            worker: __tx_worker,
+            denylist: Some(denylist),
+            exec: __tx_app,
+            keys,
+            issuer: "mailserver".into(),
+        }
     }));
     let routes = if recording.is_some() {
         // Recording: every request goes to frozen Go, none is served by Rust.
@@ -1261,22 +1266,29 @@ async fn execute(
         for (i, byte) in operation.iter_mut().enumerate() {
             *byte = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16)?;
         }
-        let auth = setjoin_pg::MailboxAuthContext::from_authenticated_session(
-            setjoin_contracts::ids::ActorId::new(fx.a.user).map_err(|_| "actor")?,
-            setjoin_contracts::ids::MailboxId::new(fx.a.mailbox).map_err(|_| "mailbox")?,
-            setjoin_contracts::ids::Generation(1),
-        );
-        let outcome = setjoin_pg::lookup_command(
-            &exec,
-            &auth,
-            setjoin_contracts::ids::OperationId(operation),
-            setjoin_pg::ReceiptCommand {
-                family: "jmap",
-                command: "submission.set",
-            },
-        )
-        .await
-        .map_err(|error| format!("receipt lookup failed: {error:?}"))?;
+        let factory = setjoin_authz::principals::TxFactory::new(exec.clone());
+        let mb = factory
+            .mint_capability_primary_mailbox(
+                setjoin_contracts::ids::ActorId::new(fx.a.user).map_err(|_| "actor")?,
+                "",
+                "127.0.0.1",
+            )
+            .await
+            .map_err(|error| format!("mint mailbox failed: {error:?}"))?;
+        let cap = mb
+            .require_read()
+            .map_err(|error| format!("read cap failed: {error:?}"))?;
+        let outcome = factory
+            .lookup_mailbox_command(
+                &cap,
+                setjoin_contracts::ids::OperationId(operation),
+                setjoin_pg::ReceiptCommand {
+                    family: "jmap",
+                    command: "submission.set",
+                },
+            )
+            .await
+            .map_err(|error| format!("receipt lookup failed: {error:?}"))?;
         let expected = if cut == common::commit::CommitCut::AfterCommit {
             setjoin_pg::OperationLookup::Committed
         } else {
@@ -1554,11 +1566,12 @@ async fn execute(
         // Recall notify/audit mutant runs seed a Sent copy and compare against the baseline where notify + audit exist.
         let use_baseline_for_recall_mutant = spec.case == "submission-recall"
             && matches!(mutation, Mutation::NoNotify | Mutation::NoRecallAudit);
-        let mut expected_observation = if !use_baseline_for_recall_mutant && common::is_pinned(&path) {
-            common::golden_doc(&path, "observation", &observed)["observation"].clone()
-        } else {
-            document["observation"].clone()
-        };
+        let mut expected_observation =
+            if !use_baseline_for_recall_mutant && common::is_pinned(&path) {
+                common::golden_doc(&path, "observation", &observed)["observation"].clone()
+            } else {
+                document["observation"].clone()
+            };
         if let Some(foreign_rows) = expected_observation
             .get_mut("foreign_effects")
             .and_then(|fe| fe.get_mut("rows"))
@@ -1590,11 +1603,12 @@ async fn execute(
                         .into(),
                 );
             }
-            let expected_effects = if !use_baseline_for_recall_mutant && common::is_pinned(&row_path) {
-                common::golden_doc(&row_path, "effects", &row_effects)["effects"].clone()
-            } else {
-                row_document["effects"].clone()
-            };
+            let expected_effects =
+                if !use_baseline_for_recall_mutant && common::is_pinned(&row_path) {
+                    common::golden_doc(&row_path, "effects", &row_effects)["effects"].clone()
+                } else {
+                    row_document["effects"].clone()
+                };
             let mut expected_effects = strip_retired_blob_effects(expected_effects);
             let mut actual_effects = row_effects.clone();
             normalize_wave27_row_effects_pair(

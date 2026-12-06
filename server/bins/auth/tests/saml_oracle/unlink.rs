@@ -25,7 +25,7 @@ pub async fn run(kind: &str, mutant: bool) -> Result<(), Err> {
         let id=if kind=="cross-tenant"{env.foreign_link.to_string()}else if kind=="invalid-input"{"not-an-id".into()}else{env.link.to_string()};
         let path=format!("/auth/identity-links/{id}");
         let token=if kind=="invalid-owner"{
-            let exec=setjoin_pg::ScopedExecutor::from_dsn(&std::env::var("DB_APP_DSN")?,4).map_err(|e|e.0)?;
+            let exec=setjoin_pg::AppPool::from_dsn(&std::env::var("DB_APP_DSN")?,4).map_err(|e|e.0)?;
             let keys=setjoin_authz::signing_keys::KeySet::load(&exec,flows::fixture()["secret"].as_str().unwrap().as_bytes(),setjoin_config_secret::CryptoProfile::Standard).await?;
             let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs();
             keys.sign(&json!({"uid":0,"email":"invalid-owner@idfed3.test","typ":"access","iss":"mailserver","aud":["mailserver-gateway"],"iat":now-60,"nbf":now-60,"exp":now+3600,"jti":"gofree-idfed3-invalid-owner","fam":"idfed3-family","acr":"aal2","amr":["pwd","otp"]}).to_string())?

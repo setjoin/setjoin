@@ -39,7 +39,7 @@ impl Default for Features {
 pub struct TransportSecurity {
     tlsa: Arc<dyn TlsaLookup>,
     features: RwLock<Features>,
-    live: Option<setjoin_pg::workers::WorkerDatabase>,
+    live: Option<setjoin_pg::WorkerPool>,
     mta: Option<super::mtasts::MtaSts>,
     reporter: Option<super::tlsrpt::Reporter>,
 }
@@ -60,15 +60,14 @@ impl TransportSecurity {
             .dane = enabled;
         self
     }
-    pub fn with_live_features(mut self, db: setjoin_pg::workers::WorkerDatabase) -> Self {
+    pub fn with_live_features(mut self, db: setjoin_pg::WorkerPool) -> Self {
         self.live = Some(db);
         self
     }
     pub(super) async fn refresh(&self) -> Result<(), String> {
         let Some(db) = &self.live else { return Ok(()) };
         let loaded=async {
-            let connection=db.connect_session().await.map_err(|e|e.to_string())?;
-            let rows=connection.query("SELECT ft.key,ft.enabled,s.mode FROM feature_toggle_registry_state s LEFT JOIN feature_toggles ft ON ft.key IN ('feature.dane','feature.dnssec','feature.mta_sts','feature.tls_rpt') WHERE s.singleton",&[]).await?;
+            let rows=crate::worker_query(db, "SELECT ft.key,ft.enabled,s.mode FROM feature_toggle_registry_state s LEFT JOIN feature_toggles ft ON ft.key IN ('feature.dane','feature.dnssec','feature.mta_sts','feature.tls_rpt') WHERE s.singleton",&[]).await?;
             if rows.is_empty() {return Err("feature toggle registry state row is missing".to_string())}
             let mut features=Features::default();
             for row in rows {
@@ -110,13 +109,13 @@ impl TransportSecurity {
         }
     }
 
-    pub fn with_mta_sts(mut self, db: setjoin_pg::workers::WorkerDatabase) -> Self {
+    pub fn with_mta_sts(mut self, db: setjoin_pg::WorkerPool) -> Self {
         self.mta = Some(super::mtasts::MtaSts::new(db));
         self
     }
     pub fn with_policy_fetch(
         mut self,
-        db: setjoin_pg::workers::WorkerDatabase,
+        db: setjoin_pg::WorkerPool,
         dns: Arc<dyn crate::mail_auth::Dns>,
         fetch: Arc<dyn super::PolicyFetch>,
     ) -> Self {
@@ -125,7 +124,7 @@ impl TransportSecurity {
     }
     pub fn with_reporting(
         mut self,
-        db: setjoin_pg::workers::WorkerDatabase,
+        db: setjoin_pg::WorkerPool,
         dns: Arc<dyn crate::mail_auth::Dns>,
     ) -> Self {
         self.reporter = Some(super::tlsrpt::Reporter::new(db, dns));

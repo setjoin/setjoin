@@ -5,12 +5,12 @@
 use crate::common::{self, BoxError};
 use hyper::{Request, Response};
 use serde_json::{json, Value};
+use setjoin_authz::policy_runtime::{PolicyRuntime, PolicyRuntimeConfig};
 use setjoin_conformance::{fixture, golden, harness::Db};
 use setjoin_gateway::{
     conditional_access::ConditionalAccessRoute, Body, BoxFuture, Config, Gateway, Intercept,
     RequestContext, RouteTable, TrustedProxies,
 };
-use setjoin_pg::ScopedExecutor;
 use std::sync::Arc;
 use futures_util::FutureExt;
 
@@ -913,18 +913,28 @@ async fn run_inner(
         let go = shared.or(own.as_ref());
         let recording = go.is_some();
         let app = db.app.as_deref().unwrap_or(&db.dsn);
-        let exec = ScopedExecutor::from_dsn(app, 4)
+        let exec = setjoin_pg::AppPool::from_dsn(app, 4)
             .map_err(|e| e.0)?
             .with_audit_keys("22".repeat(32), String::new());
-        let worker = ScopedExecutor::from_dsn(&db.dsn, 4)
+        let worker = setjoin_pg::WorkerPool::from_dsn(&db.dsn, 4)
             .map_err(|e| e.0)?
             .with_audit_keys("22".repeat(32), String::new());
-        let runtime = setjoin_gateway::runtime_access::RuntimeAccess::new(exec.clone(),Arc::new(common::recovery_keys()),"mailserver".into())
-            .with_workers(worker.clone(),setjoin_pg::workers::WorkerDatabase::new(&db.dsn)?)
-            .with_direct(db.direct.clone())
-            .with_device_secret(b"blobs1-test-jwt-secret-for-recording".to_vec(),setjoin_config_secret::CryptoProfile::Standard);
+        let rt_worker = setjoin_pg::WorkerPool::from_dsn(db.worker_dsn(), 2).map_err(|e| e.0)?;
+        let policy_config = PolicyRuntimeConfig::new(app, db.worker_dsn(), "mailserver")
+            .with_direct_dsn(&db.direct)
+            .with_device_secret(
+                b"blobs1-test-jwt-secret-for-recording".to_vec(),
+                setjoin_config_secret::CryptoProfile::Standard,
+            )
+            .with_guest_allowlist(Arc::new(setjoin_gateway::http_gate::GatewayGuestAllowlist));
+        let (_stop, shutdown) = tokio::sync::watch::channel(false);
+        let runtime = PolicyRuntime::build_with_pools(
+            policy_config, exec.clone(), rt_worker.admin_pool(),
+            Arc::new(common::recovery_keys()), None, shutdown,
+        ).await?;
+        runtime.listen_hub().expect("direct DSN configured").wait_connected().await?;
         let adapter = Probe {
-            inner: ConditionalAccessRoute { exec, worker: Some(worker), keys: Arc::new(common::recovery_keys()), issuer: "mailserver".into() },
+            inner: ConditionalAccessRoute { tx_factory: crate::common::tx_factory_with(&exec, &Some(&worker)), exec, worker: Some(worker), keys: Arc::new(common::recovery_keys()), issuer: "mailserver".into() },
             changed_status: status_mutant,
         };
         let mut inventory: Value = serde_json::from_str(include_str!("../../route-inventory.json"))?;
@@ -936,7 +946,7 @@ async fn run_inner(
             }
         }
         let table=RouteTable::proxy_all().with(adapter);
-        let table=if gate_mutant{table}else{table.with_runtime(runtime)};
+        let table=if gate_mutant{table}else{table.with_policy_gate(setjoin_gateway::http_gate::PolicyGateHttpAdapter::new(runtime.policy_gate().clone()))};
         let gateway = Gateway::new(
             Config {
                 upstream: go.map(|g| format!("http://{}", g.address).parse()).transpose()?,
@@ -1237,6 +1247,7 @@ async fn run_inner(
             }
         }
         server.abort();
+        runtime.shutdown().await;
         let name = format!("{action}-{label}");
         let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/conformance/conditional-access/goldens");
         std::fs::create_dir_all(&dir)?;

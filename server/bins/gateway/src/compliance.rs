@@ -3,7 +3,7 @@ use crate::{Body, BoxFuture, Intercept, RequestContext};
 use hyper::{Method, Request, Response};
 use setjoin_authz::token::KeySource;
 use setjoin_compliance as db;
-use setjoin_pg::{CommandOutcome, ScopedExecutor};
+use setjoin_pg::{AppPool, CommandOutcome, WorkerPool};
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug)]
@@ -31,13 +31,14 @@ impl WormConfig {
 }
 
 pub struct ComplianceRoute<K: KeySource + 'static> {
-    pub exec: ScopedExecutor,
-    pub worker: ScopedExecutor,
+    pub exec: AppPool,
+    pub worker: WorkerPool,
     pub jobs: SearchJobs,
     pub store: Option<Arc<crate::recovery_worker::S3Store>>,
     pub worm: Option<WormConfig>,
     pub keys: Arc<K>,
     pub issuer: String,
+    pub tx_factory: setjoin_authz::principals::TxFactory,
 }
 struct EdiscoveryMatch {
     list: bool,
@@ -121,7 +122,7 @@ impl<K: KeySource + 'static> Intercept for ComplianceRoute<K> {
         })
     }
     fn handle(&self, mut r: Request<Body>, c: RequestContext) -> BoxFuture<Response<Body>> {
-        let (exec, keys, issuer, worker, jobs, store, worm) = (
+        let (exec, keys, issuer, worker, jobs, store, worm, factory) = (
             self.exec.clone(),
             self.keys.clone(),
             self.issuer.clone(),
@@ -129,6 +130,7 @@ impl<K: KeySource + 'static> Intercept for ComplianceRoute<K> {
             self.jobs.clone(),
             self.store.clone(),
             self.worm,
+            self.tx_factory.clone(),
         );
         Box::pin(async move {
             let EdiscoveryMatch {
@@ -155,11 +157,6 @@ impl<K: KeySource + 'static> Intercept for ComplianceRoute<K> {
                 return problem(503, "service unavailable", &c, "");
             };
             let id = crate::jmap::reply::request_id(r.headers().get("x-request-id"), operation);
-            let Some(factory) =
-                crate::policy_composition::tx_factory_from_executors(&exec, Some(&worker))
-            else {
-                return problem(503, "service unavailable", &c, &id);
-            };
             let ip = c.identity.client_ip.to_string();
             let Ok(user_principal) = factory.mint_user_from_authorized(&auth, &ip).await else {
                 return problem(500, "database error", &c, &id);
@@ -615,7 +612,7 @@ impl<K: KeySource + 'static> Intercept for ComplianceRoute<K> {
 /// returning a single text value on `WorkerPool` (`BYPASSRLS`) with a durable
 /// `rust_operation_receipts` row.
 async fn worker_text_command(
-    worker: &ScopedExecutor,
+    worker: &WorkerPool,
     _admin: &setjoin_authz::principals::AdminPermissionProof,
     contract: &'static setjoin_pg::SqlContract,
     values: &[&(dyn setjoin_pg::ToSql + Sync)],
@@ -638,7 +635,7 @@ async fn worker_text_command(
 /// returning a single `i64` value on `WorkerPool` (`BYPASSRLS`) with a durable
 /// `rust_operation_receipts` row.
 async fn worker_i64_command(
-    worker: &ScopedExecutor,
+    worker: &WorkerPool,
     _admin: &setjoin_authz::principals::AdminPermissionProof,
     contract: &'static setjoin_pg::SqlContract,
     values: &[&(dyn setjoin_pg::ToSql + Sync)],
@@ -658,7 +655,7 @@ async fn worker_i64_command(
 }
 
 async fn worker_contract_command<T, P>(
-    worker: &ScopedExecutor,
+    worker: &WorkerPool,
     _admin: &setjoin_authz::principals::AdminPermissionProof,
     contract: &'static setjoin_pg::SqlContract,
     values: &[&(dyn setjoin_pg::ToSql + Sync)],
@@ -670,10 +667,7 @@ where
     P: FnOnce(Vec<setjoin_pg::Row>) -> Result<T, setjoin_pg::StatementFailure>,
 {
     let op = setjoin_contracts::ids::OperationId(operation);
-    let Some(pool) = worker.try_worker_pool() else {
-        return CommandOutcome::RolledBack(setjoin_pg::Rejection::Unavailable);
-    };
-    let mut tx = match pool.begin_read_write().await {
+    let mut tx = match worker.begin_read_write().await {
         Ok(tx) => tx,
         Err(e) => return CommandOutcome::RolledBack(setjoin_pg::Rejection::Statement(e)),
     };
@@ -803,12 +797,12 @@ fn empty(c: &RequestContext, id: String) -> Response<Body> {
 /// settlement by `SearchEdiscoveryConsumer` (#558).
 #[derive(Clone)]
 pub struct SearchJobs {
-    database: setjoin_pg::workers::WorkerDatabase,
+    database: setjoin_pg::WorkerPool,
     slots: Arc<tokio::sync::Semaphore>,
     tier2_work_queue: Option<setjoin_workqueue::WorkQueue>,
 }
 impl SearchJobs {
-    pub fn new(database: setjoin_pg::workers::WorkerDatabase, maximum: usize) -> Self {
+    pub fn new(database: setjoin_pg::WorkerPool, maximum: usize) -> Self {
         Self {
             database,
             slots: Arc::new(tokio::sync::Semaphore::new(maximum.max(1))),
@@ -855,21 +849,29 @@ impl SearchJobs {
 }
 
 /// Worker-credential eDiscovery search execution (moved out of `setjoin-compliance`
-/// so domain crates never touch `WorkerDatabase`).
+/// so domain crates never touch `WorkerPool`).
 async fn execute_search_job(
-    database: &setjoin_pg::workers::WorkerDatabase,
+    database: &setjoin_pg::WorkerPool,
     actor: i64,
     id: i64,
 ) -> Result<(), String> {
     use setjoin_pg::Type;
     let result = async {
-        let c = database.connect().await.map_err(|e| e.to_string())?;
-        let rows = c
+        let mut tx = database.begin_read_write().await.map_err(|e| e.message)?;
+        let rows = match tx
             .query(
                 "UPDATE ediscovery_searches SET status='running',started_at=now() WHERE id=$1 AND created_by=$2 RETURNING query::text",
                 &[(&id, Type::INT8), (&actor, Type::INT8)],
             )
-            .await?;
+            .await
+        {
+            Ok(rows) => rows,
+            Err(e) => {
+                let _ = tx.rollback().await;
+                return Err(e.message);
+            }
+        };
+        tx.commit().await.map_err(|e| e.message)?;
         let text = rows
             .first()
             .and_then(|r| r.try_get::<_, String>(0).ok())
@@ -936,27 +938,45 @@ async fn execute_search_job(
             };
             (predicate, values)
         };
-        c.query(
-            "SELECT rust_compliance_search_complete($1,$2,$3,$4)",
-            &[
-                (&actor, Type::INT8),
-                (&id, Type::INT8),
-                (&predicate, Type::TEXT),
-                (&values, Type::TEXT_ARRAY),
-            ],
-        )
-        .await?;
+        let mut tx = database
+            .begin_read_write_bounded(std::time::Duration::from_secs(600))
+            .await
+            .map_err(|e| e.message)?;
+        if let Err(e) = tx
+            .query(
+                "SELECT rust_compliance_search_complete($1,$2,$3,$4)",
+                &[
+                    (&actor, Type::INT8),
+                    (&id, Type::INT8),
+                    (&predicate, Type::TEXT),
+                    (&values, Type::TEXT_ARRAY),
+                ],
+            )
+            .await
+        {
+            let _ = tx.rollback().await;
+            return Err(e.message);
+        }
+        tx.commit().await.map_err(|e| e.message)?;
         Ok::<_, String>(())
     }
     .await;
     if result.is_err() {
-        if let Ok(c) = database.connect().await {
-            let _ = c
+        if let Ok(mut tx) = database.begin_read_write().await {
+            match tx
                 .execute(
                     "UPDATE ediscovery_searches SET status='failed',completed_at=now() WHERE id=$1 AND created_by=$2",
                     &[(&id, Type::INT8), (&actor, Type::INT8)],
                 )
-                .await;
+                .await
+            {
+                Ok(_) => {
+                    if let Err(e) = tx.commit().await { eprintln!("compliance search {id}: failure status commit failed: {}", e.message);  }
+                }
+                Err(_) => {
+                    let _ = tx.rollback().await;
+                }
+            }
         }
     }
     result
@@ -1003,7 +1023,7 @@ fn worm_legal_hold_enabled() -> bool {
 }
 
 async fn apply_legal_hold(
-    worker: &ScopedExecutor,
+    worker: &WorkerPool,
     store: Option<&crate::recovery_worker::S3Store>,
     held: &[db::HeldMessage],
     on: bool,
@@ -1015,7 +1035,9 @@ async fn apply_legal_hold(
     let ids: Vec<i64> = held.iter().map(|m| m.id).collect();
     let received_ats: Vec<String> = held.iter().map(|m| m.received_at.clone()).collect();
     let rows = match worker
-        .read(
+        .run_read_only_pipelined(
+            None,
+            None,
             "SELECT DISTINCT ma.blob_sha256 \
              FROM unnest($1::bigint[], $2::text[]::timestamptz[]) AS target(message_id, received_at) \
              JOIN message_attachments ma \

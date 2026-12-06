@@ -3,7 +3,7 @@
 use crate::{auth_dns, support};
 use futures_util::future::BoxFuture;
 use rcgen::{CertificateParams, DnType, KeyPair};
-use setjoin_pg::workers::WorkerDatabase;
+use setjoin_pg::WorkerPool;
 use setjoin_smtp::outbound::{
     transport::{TlsaAnswer, TlsaLookup, TlsaRecord, TransportSecurity},
     Network, OutboundWorker, PolicyFetch, RawSource, Timeouts,
@@ -606,7 +606,7 @@ fn tlsrpt_security(db_dsn: &str, tlsa: Option<TlsaAnswer>) -> Arc<TransportSecur
     Arc::new(
         TransportSecurity::new(lookup)
             .with_dane(dane_on)
-            .with_reporting(WorkerDatabase::new(db_dsn).unwrap(), dns),
+            .with_reporting(WorkerPool::from_dsn(db_dsn, 4).unwrap(), dns),
     )
 }
 
@@ -655,7 +655,7 @@ async fn hybrid_pqc_mx_negotiates_x25519mlkem768_on_single_connection_without_ca
     .await;
 
     let worker = OutboundWorker::new(
-        WorkerDatabase::new(&db.dsn).unwrap(),
+        WorkerPool::from_dsn(&db.dsn, 4).unwrap(),
         Arc::new(NoRaw),
         Arc::new(StaticMxNet {
             mx_host: "mx1.dest.test.".into(),
@@ -718,7 +718,7 @@ async fn classical_only_mx_negotiates_x25519_on_single_connection_without_fallba
     .await;
 
     let worker = OutboundWorker::new(
-        WorkerDatabase::new(&db.dsn).unwrap(),
+        WorkerPool::from_dsn(&db.dsn, 4).unwrap(),
         Arc::new(NoRaw),
         Arc::new(StaticMxNet {
             mx_host: "mx1.dest.test.".into(),
@@ -767,7 +767,7 @@ async fn middlebox_stall_aborts_at_pqc_handshake_retries_classical_and_caches() 
     .await;
 
     let worker = OutboundWorker::new(
-        WorkerDatabase::new(&db.dsn).unwrap(),
+        WorkerPool::from_dsn(&db.dsn, 4).unwrap(),
         Arc::new(NoRaw),
         Arc::new(StaticMxNet {
             mx_host: "mx1.dest.test.".into(),
@@ -846,7 +846,7 @@ async fn middlebox_eof_reset_and_allowlisted_alerts_fallback_and_cache() {
         .await;
 
         let worker = OutboundWorker::new(
-            WorkerDatabase::new(&db.dsn).unwrap(),
+            WorkerPool::from_dsn(&db.dsn, 4).unwrap(),
             Arc::new(NoRaw),
             Arc::new(StaticMxNet {
                 mx_host: "mx1.dest.test.".into(),
@@ -923,7 +923,7 @@ async fn negative_cache_normalizes_case_and_trailing_dot_and_reprobes_after_ttl(
     }
 
     let worker = OutboundWorker::new(
-        WorkerDatabase::new(&db.dsn).unwrap(),
+        WorkerPool::from_dsn(&db.dsn, 4).unwrap(),
         Arc::new(NoRaw),
         Arc::new(SwitchingMxNet {
             hosts: Mutex::new(vec![
@@ -985,7 +985,7 @@ async fn double_failure_is_not_cached_and_records_single_tls_rpt_failure() {
     .await;
 
     let worker = OutboundWorker::new(
-        WorkerDatabase::new(&db.dsn).unwrap(),
+        WorkerPool::from_dsn(&db.dsn, 4).unwrap(),
         Arc::new(NoRaw),
         Arc::new(StaticMxNet {
             mx_host: "mx1.dest.test.".into(),
@@ -1053,7 +1053,7 @@ async fn fail_closed_dane_mismatch_and_pkix_errors_never_retry() {
             records: vec![wrong_cert.dane_ee_sha256_record()],
         };
         let worker = OutboundWorker::new(
-            WorkerDatabase::new(&db.dsn).unwrap(),
+            WorkerPool::from_dsn(&db.dsn, 4).unwrap(),
             Arc::new(NoRaw),
             Arc::new(StaticMxNet {
                 mx_host: "mx1.dest.test.".into(),
@@ -1102,7 +1102,7 @@ async fn fail_closed_dane_mismatch_and_pkix_errors_never_retry() {
         })
         .await;
         let worker = OutboundWorker::new(
-            WorkerDatabase::new(&db.dsn).unwrap(),
+            WorkerPool::from_dsn(&db.dsn, 4).unwrap(),
             Arc::new(NoRaw),
             Arc::new(StaticMxNet {
                 mx_host: "mx1.dest.test.".into(),
@@ -1160,7 +1160,7 @@ async fn fail_closed_starttls_454_post_tls_550_and_non_allowlisted_alerts_never_
             }
         });
         let worker = OutboundWorker::new(
-            WorkerDatabase::new(&db.dsn).unwrap(),
+            WorkerPool::from_dsn(&db.dsn, 4).unwrap(),
             Arc::new(NoRaw),
             Arc::new(StaticMxNet {
                 mx_host: "mx1.dest.test.".into(),
@@ -1189,7 +1189,7 @@ async fn fail_closed_starttls_454_post_tls_550_and_non_allowlisted_alerts_never_
         })
         .await;
         let worker = OutboundWorker::new(
-            WorkerDatabase::new(&db.dsn).unwrap(),
+            WorkerPool::from_dsn(&db.dsn, 4).unwrap(),
             Arc::new(NoRaw),
             Arc::new(StaticMxNet {
                 mx_host: "mx1.dest.test.".into(),
@@ -1229,7 +1229,7 @@ async fn fail_closed_starttls_454_post_tls_550_and_non_allowlisted_alerts_never_
         })
         .await;
         let worker = OutboundWorker::new(
-            WorkerDatabase::new(&db.dsn).unwrap(),
+            WorkerPool::from_dsn(&db.dsn, 4).unwrap(),
             Arc::new(NoRaw),
             Arc::new(StaticMxNet {
                 mx_host: "mx1.dest.test.".into(),
@@ -1277,7 +1277,7 @@ async fn mitm_stripping_starttls_or_454_on_retry_fails_closed_even_in_opportunis
 
         // No DANE, no MTA-STS enforce, no admin enforce -> opportunistic mode (`require_tls == false`).
         let worker = OutboundWorker::new(
-            WorkerDatabase::new(&db.dsn).unwrap(),
+            WorkerPool::from_dsn(&db.dsn, 4).unwrap(),
             Arc::new(NoRaw),
             Arc::new(StaticMxNet {
                 mx_host: "mx1.dest.test.".into(),
@@ -1357,7 +1357,7 @@ async fn dane_and_mta_sts_enforce_are_preserved_across_classical_retry() {
             records: vec![wrong_cert.dane_ee_sha256_record()],
         };
         let worker = OutboundWorker::new(
-            WorkerDatabase::new(&db.dsn).unwrap(),
+            WorkerPool::from_dsn(&db.dsn, 4).unwrap(),
             Arc::new(NoRaw),
             Arc::new(StaticMxNet {
                 mx_host: "mx1.dest.test.".into(),
@@ -1421,14 +1421,14 @@ async fn dane_and_mta_sts_enforce_are_preserved_across_classical_retry() {
             TransportSecurity::new(Arc::new(StaticTlsa(tlsa)))
                 .with_dane(true)
                 .with_policy_fetch(
-                    WorkerDatabase::new(&db.dsn).unwrap(),
+                    WorkerPool::from_dsn(&db.dsn, 4).unwrap(),
                     dns.clone(),
                     Arc::new(StaticPolicyFetch(mta_body)),
                 )
-                .with_reporting(WorkerDatabase::new(&db.dsn).unwrap(), dns),
+                .with_reporting(WorkerPool::from_dsn(&db.dsn, 4).unwrap(), dns),
         );
         let worker = OutboundWorker::new(
-            WorkerDatabase::new(&db.dsn).unwrap(),
+            WorkerPool::from_dsn(&db.dsn, 4).unwrap(),
             Arc::new(NoRaw),
             Arc::new(StaticMxNet {
                 mx_host: "mx1.dest.test.".into(),
@@ -1477,7 +1477,7 @@ async fn with_pqc_enabled_false_sends_classical_client_hello_on_first_attempt() 
     .await;
 
     let worker = OutboundWorker::new(
-        WorkerDatabase::new(&db.dsn).unwrap(),
+        WorkerPool::from_dsn(&db.dsn, 4).unwrap(),
         Arc::new(NoRaw),
         Arc::new(StaticMxNet {
             mx_host: "mx1.dest.test.".into(),
@@ -1521,7 +1521,7 @@ async fn command_timeout_smaller_than_pqc_handshake_clamps_primary_handshake() {
     .await;
 
     let worker = OutboundWorker::new(
-        WorkerDatabase::new(&db.dsn).unwrap(),
+        WorkerPool::from_dsn(&db.dsn, 4).unwrap(),
         Arc::new(NoRaw),
         Arc::new(StaticMxNet {
             mx_host: "mx1.dest.test.".into(),
@@ -1610,7 +1610,7 @@ async fn policy_pqc_matrix_and_native_jsonb_arrays_control_outbound_pqc() {
         .await;
 
         let worker = OutboundWorker::new(
-            WorkerDatabase::new(&db.dsn).unwrap(),
+            WorkerPool::from_dsn(&db.dsn, 4).unwrap(),
             Arc::new(NoRaw),
             Arc::new(StaticMxNet {
                 mx_host: "mx1.dest.test.".into(),
@@ -1665,7 +1665,7 @@ async fn policy_pqc_matrix_and_native_jsonb_arrays_control_outbound_pqc() {
         .await;
 
         let worker = OutboundWorker::new(
-            WorkerDatabase::new(&db.dsn).unwrap(),
+            WorkerPool::from_dsn(&db.dsn, 4).unwrap(),
             Arc::new(NoRaw),
             Arc::new(StaticMxNet {
                 mx_host: "mx1.dest.test.".into(),

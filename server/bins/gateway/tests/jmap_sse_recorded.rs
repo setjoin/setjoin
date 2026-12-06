@@ -144,10 +144,10 @@ async fn run_inner(case: &str, mutant: bool) -> Result<(), BoxError> {
         let recording = oracle.is_some();
         let routes = if recording { RouteTable::proxy_all() } else {
             let denylist = common::loaded_denylist(&db).await?;
-            let commands = std::sync::Arc::new(setjoin_gateway::jmap::JmapCommands { services: None,
-                exec: common::patient_exec(db.app.as_deref().unwrap_or(&db.dsn),4)?, worker:None,
+            let commands = std::sync::Arc::new({ let __tx_app = common::patient_exec(db.app.as_deref().unwrap_or(&db.dsn),4)?; setjoin_gateway::jmap::JmapCommands { tx_factory: crate::common::tx_factory_with(&__tx_app, &None::<setjoin_pg::WorkerPool>), services: None,
+                exec: __tx_app, worker:None,
                 keys:common::recovery_keys(), issuer:"mailserver".into(), denylist:Some(denylist),
-            });
+            } });
             let mut ws = setjoin_gateway::jmap::push::WebSocketRoute::new(commands,db.direct.clone());
             if case.starts_with("prod-"){ws.production=true;ws.allowed_host="mail.test".into();}
             let presence=setjoin_gateway::jmap::presence::PresenceRoute{commands:ws.commands.clone(),registry:ws.registry.clone()};
@@ -496,13 +496,20 @@ async fn sse_idle_without_ping_receives_keepalive_and_closes_on_revocation() -> 
     let account = fixture::account(&owner, "jmap5-keepalive").await?;
     let result = async {
         let denylist = common::loaded_denylist(&db).await?;
-        let commands = std::sync::Arc::new(setjoin_gateway::jmap::JmapCommands {
-            services: None,
-            exec: common::patient_exec(db.app.as_deref().unwrap_or(&db.dsn), 4)?,
-            worker: None,
-            keys: common::recovery_keys(),
-            issuer: "mailserver".into(),
-            denylist: Some(denylist),
+        let commands = std::sync::Arc::new({
+            let __tx_app = common::patient_exec(db.app.as_deref().unwrap_or(&db.dsn), 4)?;
+            setjoin_gateway::jmap::JmapCommands {
+                tx_factory: crate::common::tx_factory_with(
+                    &__tx_app,
+                    &None::<setjoin_pg::WorkerPool>,
+                ),
+                services: None,
+                exec: __tx_app,
+                worker: None,
+                keys: common::recovery_keys(),
+                issuer: "mailserver".into(),
+                denylist: Some(denylist),
+            }
         });
         let ws = setjoin_gateway::jmap::push::WebSocketRoute::new(commands, db.direct.clone());
         let sse = setjoin_gateway::jmap::sse::EventSourceRoute::new(&ws)
@@ -605,14 +612,14 @@ async fn sse_idle_keepalive_survives_past_120s_and_revalidates_within_jitter_bou
     let account = fixture::account(&owner, "jmap5-keepalive-long").await?;
     let result = async {
         let denylist = common::loaded_denylist(&db).await?;
-        let commands = std::sync::Arc::new(setjoin_gateway::jmap::JmapCommands {
+        let commands = std::sync::Arc::new({ let __tx_app = common::patient_exec(db.app.as_deref().unwrap_or(&db.dsn), 4)?; setjoin_gateway::jmap::JmapCommands { tx_factory: crate::common::tx_factory_with(&__tx_app, &None::<setjoin_pg::WorkerPool>),
             services: None,
-            exec: common::patient_exec(db.app.as_deref().unwrap_or(&db.dsn), 4)?,
+            exec: __tx_app,
             worker: None,
             keys: common::recovery_keys(),
             issuer: "mailserver".into(),
             denylist: Some(denylist),
-        });
+        } });
         let ws = setjoin_gateway::jmap::push::WebSocketRoute::new(commands, db.direct.clone());
         // Production defaults: 30s server keepalive, per-write 120s timeout (NO whole-stream
         // 120s cutoff), and jittered [240s, 360s] periodic re-validation (#390).
@@ -778,13 +785,20 @@ async fn sse_huge_ping_does_not_overflow_or_abort_and_delivers_controls() -> Res
     let account = fixture::account(&owner, "jmap264").await?;
     let result = async {
         let denylist = common::loaded_denylist(&db).await?;
-        let commands = std::sync::Arc::new(setjoin_gateway::jmap::JmapCommands {
-            services: None,
-            exec: common::patient_exec(db.app.as_deref().unwrap_or(&db.dsn), 4)?,
-            worker: None,
-            keys: common::recovery_keys(),
-            issuer: "mailserver".into(),
-            denylist: Some(denylist),
+        let commands = std::sync::Arc::new({
+            let __tx_app = common::patient_exec(db.app.as_deref().unwrap_or(&db.dsn), 4)?;
+            setjoin_gateway::jmap::JmapCommands {
+                tx_factory: crate::common::tx_factory_with(
+                    &__tx_app,
+                    &None::<setjoin_pg::WorkerPool>,
+                ),
+                services: None,
+                exec: __tx_app,
+                worker: None,
+                keys: common::recovery_keys(),
+                issuer: "mailserver".into(),
+                denylist: Some(denylist),
+            }
         });
         let ws = setjoin_gateway::jmap::push::WebSocketRoute::new(commands, db.direct.clone());
         let sse = setjoin_gateway::jmap::sse::EventSourceRoute::new(&ws);

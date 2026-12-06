@@ -24,7 +24,7 @@ use setjoin_gateway::jmap::jwks::{jwk, Jwks};
 use setjoin_gateway::jmap::limit::{EdgeLimit, Limiter};
 use setjoin_gateway::jmap::{JmapCommands, JmapRoute};
 use setjoin_gateway::RouteTable;
-use setjoin_pg::ScopedExecutor;
+use setjoin_pg::AppPool;
 use tokio::sync::Mutex;
 use tokio_postgres::types::Type;
 use tokio_postgres::Client;
@@ -53,14 +53,14 @@ const TOGGLES: [&str; 4] = [
 struct Env {
     owner: Client,
     gateway: std::net::SocketAddr,
-    exec: ScopedExecutor,
+    exec: AppPool,
     upstream_hits: Arc<AtomicUsize>,
     key: SigningKey,
     a: Account,
     b: Account,
     saved: Vec<(String, Option<bool>)>,
     guests: Mutex<Vec<i64>>,
-    sessions: Option<Arc<setjoin_gateway::workers::SessionDenylist>>,
+    sessions: Arc<setjoin_authz::session_denylist::SessionDenylist>,
 }
 
 fn now() -> i64 {
@@ -76,7 +76,7 @@ async fn env(db: &Db) -> Env {
 
 async fn env_with_denylist(
     db: &Db,
-    denylist: Option<Arc<setjoin_gateway::workers::SessionDenylist>>,
+    denylist: Option<Arc<setjoin_authz::session_denylist::SessionDenylist>>,
 ) -> Env {
     let owner = db.connect().await.expect("owner connection");
     let mut saved = Vec::new();
@@ -123,47 +123,37 @@ async fn env_with_denylist(
         let doc = doc.clone();
         Box::pin(async move { Ok(doc) })
     })));
-    let exec = ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).expect("pool");
-    let component_only = denylist.is_some();
-    // An explicitly injected cold cache tests the adapter seam alone. All other
-    // cases use production's central runtime chain, sharing the loaded SessionDenylist
-    // with JmapCommands so unconditional CAE admits live tokens (#762).
-    let (sessions, runtime) = if component_only {
-        (denylist.clone(), None)
-    } else {
-        let worker_db = setjoin_pg::workers::WorkerDatabase::new(&db.dsn).unwrap();
-        let runtime = setjoin_gateway::runtime_access::RuntimeAccess::new(
-            exec.clone(),
-            jwks.clone(),
-            "mailserver".into(),
-        )
-        .with_workers(ScopedExecutor::from_dsn(&db.dsn, 2).unwrap(), worker_db)
-        .with_direct(db.direct.clone());
-        let sessions = runtime.session_cache();
-        if let Some(ref dl) = sessions {
-            dl.refresh_once().await.unwrap();
-        }
-        (sessions, Some(runtime))
+    let exec =
+        setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).expect("pool");
+    let sessions = match denylist {
+        Some(existing) => existing,
+        None => common::loaded_denylist(db).await.unwrap(),
     };
-    let route = JmapRoute(Arc::new(JmapCommands {
-        services: None,
-        worker: None,
-        denylist: sessions.clone(),
-        exec: exec.clone(),
-        keys: jwks.clone(),
-        issuer: "mailserver".into(),
+    let worker = setjoin_pg::WorkerPool::from_dsn(db.worker_dsn(), 2).unwrap();
+    let route = JmapRoute(Arc::new({
+        let __tx_app = exec.clone();
+        JmapCommands {
+            tx_factory: crate::common::tx_factory_with(&__tx_app, &Some(worker.clone())),
+            services: None,
+            worker: Some(worker.clone()),
+            denylist: Some(sessions.clone()),
+            exec: __tx_app,
+            keys: jwks.clone(),
+            issuer: "mailserver".into(),
+        }
     }));
     let mut routes = RouteTable::proxy_all().with(route);
-    if let Some(runtime) = runtime {
-        routes = routes.with_runtime(runtime);
-    } else {
-        routes = routes.with_admission(
-            ScopedExecutor::from_dsn(&db.dsn, 2).expect("worker pool"),
-            jwks.clone(),
-            "mailserver".into(),
-            denylist,
-        );
-    }
+    let gate = Arc::new(
+        setjoin_authz::policy_gate::PolicyGate::from_tx_factory(
+            setjoin_authz::principals::TxFactory::without_listener(exec.clone(), Some(worker.admin_pool())),
+            jwks,
+            "mailserver",
+        )
+        .with_denylist(sessions.clone())
+        .with_guest_allowlist(Arc::new(setjoin_gateway::http_gate::GatewayGuestAllowlist)),
+    );
+    gate.engine().initialize().await;
+    routes = routes.with_policy_gate(setjoin_gateway::http_gate::PolicyGateHttpAdapter::new(gate));
     let gateway = common::gateway_limited(
         upstream,
         routes,
@@ -190,8 +180,8 @@ async fn worker_cache_gates_the_actual_jmap_http_route() -> Result<(), BoxError>
         return Ok(());
     };
     let _serial = SERIAL.lock().await;
-    let worker = Arc::new(setjoin_gateway::workers::SessionDenylist::new(
-        setjoin_pg::workers::WorkerDatabase::new(&db.dsn).unwrap(),
+    let worker = Arc::new(setjoin_authz::session_denylist::SessionDenylist::new(
+        setjoin_pg::AdminWorkerPool::from_dsn(db.worker_dsn(), 2).unwrap(),
     ));
     let e = env_with_denylist(&db, Some(worker.clone())).await;
     let result = std::panic::AssertUnwindSafe(async {
@@ -395,7 +385,7 @@ impl<F: std::future::Future> std::future::Future for CatchUnwind<F> {
 // A second, test-only family exercises the shared authorization boundary
 // through the real front door without using the JMAP adapter's internals.
 struct AuthContextProbe {
-    exec: ScopedExecutor,
+    exec: AppPool,
     keys: Arc<Jwks>,
 }
 
@@ -762,7 +752,7 @@ db_case!(tokens_go_rejects_are_left_to_go, |e| {
         )
         .await
         .unwrap();
-    e.sessions.as_ref().unwrap().refresh_once().await.unwrap();
+    e.sessions.refresh_once().await.unwrap();
     let (status, _, hit) = e.post(&token, &body).await;
     assert_eq!((status, hit), (401, false), "revoked");
     // A single-token (jti) revocation of a fresh token.
@@ -775,7 +765,7 @@ db_case!(tokens_go_rejects_are_left_to_go, |e| {
         )
         .await
         .unwrap();
-    e.sessions.as_ref().unwrap().refresh_once().await.unwrap();
+    e.sessions.refresh_once().await.unwrap();
     let (status, _, hit) = e
         .post(&fresh, &seen_body(e.b.mailbox, e.b.inbox_only, SEEN))
         .await;
@@ -783,14 +773,22 @@ db_case!(tokens_go_rejects_are_left_to_go, |e| {
     assert!(!e.is_read(msg).await && !e.is_read(e.b.inbox_only).await);
 });
 
-db_case!(guest_claim_and_guest_satellite_both_defer_to_go, |e| {
+db_case!(guest_claim_and_guest_satellite_denied_natively, |e| {
     let args = format!(r#""filter":{{"inMailbox":"{}"}}"#, e.a.inbox);
     let body = list_body(e.a.mailbox, &args);
     let member = e.token(e.a.user, |_| {});
     assert_eq!(e.post(&member, &body).await.0, 200, "member control");
     let guest = e.token(e.a.user, |claims| claims["acct"] = json!("guest"));
-    let (status, _, hit) = e.post(&guest, &body).await;
-    assert_eq!((status, hit), (404, false), "guest claim denied natively");
+    let (status, resp_body, hit) = e.post(&guest, &body).await;
+    assert_eq!(
+        (status, hit),
+        (401, false),
+        "guest claim without satellite denied natively"
+    );
+    let problem: serde_json::Value =
+        serde_json::from_str(&resp_body).expect("401 response should be JSON problem body");
+    assert_eq!(problem["status"], 401, "401 problem status");
+    assert_eq!(problem["title"], "Unauthorized", "401 problem title");
 
     // Deliberately inconsistent legacy data makes the satellite check
     // discriminating: the token claims member and the mailbox exists.
@@ -848,13 +846,17 @@ db_case!(unconfigured_legacy_keys_forward_whole_requests, |e| {
         let doc = doc.clone();
         Box::pin(async move { Ok(doc) })
     }));
-    let route = JmapRoute(Arc::new(JmapCommands {
-        services: None,
-        worker: None,
-        denylist: e.sessions.clone(),
-        exec: e.exec.clone(),
-        keys,
-        issuer: "mailserver".into(),
+    let route = JmapRoute(Arc::new({
+        let __tx_app = e.exec.clone();
+        JmapCommands {
+            tx_factory: crate::common::tx_factory_with(&__tx_app, &None::<setjoin_pg::WorkerPool>),
+            services: None,
+            worker: None,
+            denylist: Some(e.sessions.clone()),
+            exec: __tx_app,
+            keys,
+            issuer: "mailserver".into(),
+        }
     }));
     let gateway = common::gateway(upstream, "", RouteTable::proxy_all().with(route)).await;
     // Go-minted, Go-verified tokens, not ES256 signatures with a changed alg.
@@ -938,13 +940,17 @@ db_case!(recorded_go_auth_responses_survive_deferral, |e| {
         let doc = doc.clone();
         Box::pin(async move { Ok(doc) })
     }));
-    let route = JmapRoute(Arc::new(JmapCommands {
-        services: None,
-        worker: None,
-        denylist: e.sessions.clone(),
-        exec: e.exec.clone(),
-        keys,
-        issuer: "mailserver".into(),
+    let route = JmapRoute(Arc::new({
+        let __tx_app = e.exec.clone();
+        JmapCommands {
+            tx_factory: crate::common::tx_factory_with(&__tx_app, &None::<setjoin_pg::WorkerPool>),
+            services: None,
+            worker: None,
+            denylist: Some(e.sessions.clone()),
+            exec: __tx_app,
+            keys,
+            issuer: "mailserver".into(),
+        }
     }));
     let gateway = common::gateway(upstream, "", RouteTable::proxy_all().with(route)).await;
     e.owner.query_typed(
@@ -1167,7 +1173,12 @@ db_case!(
         let took = t.elapsed();
         tx.rollback().await.unwrap();
         assert_eq!((status, hit), (503, false));
-        assert!(body.contains("service unavailable"), "{body}");
+        let doc: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(doc["title"], "Service Unavailable", "{body}");
+        assert_eq!(
+            doc["detail"], "Runtime access verification unavailable.",
+            "{body}"
+        );
         // The bound is 1 s in production; the DB-backed harness widens it for starved hosts.
         let bound = setjoin_authz::precheck_timeout() + std::time::Duration::from_secs(2);
         assert!(took < bound, "took {took:?}, bound {bound:?}");
@@ -1685,8 +1696,7 @@ async fn jmap_route_admit_http_enforces_denylist_directly() -> Result<(), BoxErr
         let doc = doc.clone();
         Box::pin(async move { Ok(doc) })
     })));
-    let exec = ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).expect("pool");
-    let worker_db = setjoin_pg::workers::WorkerDatabase::new(&db.dsn).unwrap();
+    let exec = AppPool::from_dsn(db.app_dsn(), 4).expect("pool");
 
     let res = std::panic::AssertUnwindSafe(async {
         let mint_token = || {
@@ -1706,7 +1716,7 @@ async fn jmap_route_admit_http_enforces_denylist_directly() -> Result<(), BoxErr
             format!("{h}.{p}.{}", URL_SAFE_NO_PAD.encode(sig.to_bytes()))
         };
 
-        let call = |denylist: Option<Arc<setjoin_gateway::workers::SessionDenylist>>, tok: String| {
+        let call = |denylist: Option<Arc<setjoin_authz::session_denylist::SessionDenylist>>, tok: String| {
             let exec = exec.clone();
             let jwks = jwks.clone();
             async move {
@@ -1719,6 +1729,7 @@ async fn jmap_route_admit_http_enforces_denylist_directly() -> Result<(), BoxErr
                     }
                 }).await;
                 let route = JmapRoute(Arc::new(JmapCommands {
+                    tx_factory: common::tx_factory_with(&exec, &None::<setjoin_pg::WorkerPool>),
                     services: None,
                     worker: None,
                     denylist,
@@ -1750,7 +1761,9 @@ async fn jmap_route_admit_http_enforces_denylist_directly() -> Result<(), BoxErr
         // 1. denylist = None -> 401
         assert_eq!(call(None, tok.clone()).await, (401, false));
         // 2. cold unloaded denylist -> 401
-        let cold = Arc::new(setjoin_gateway::workers::SessionDenylist::new(worker_db.clone()));
+        let cold = Arc::new(setjoin_authz::session_denylist::SessionDenylist::new(
+            setjoin_pg::AdminWorkerPool::from_dsn(db.worker_dsn(), 2).unwrap(),
+        ));
         assert_eq!(call(Some(cold.clone()), tok.clone()).await, (401, false));
         // 3. revoked token on loaded denylist -> 401
         owner.query_typed(
@@ -1763,8 +1776,8 @@ async fn jmap_route_admit_http_enforces_denylist_directly() -> Result<(), BoxErr
         // Note: the 503 fallback for out-of-range iat (`jiff::Timestamp::from_second`)
         // is omitted because `crate::deny::admit` validates JWT claims first and may
         // reject extreme/future `iat` with 401 before `admit_http` reaches that check.
-        let loaded_clean = Arc::new(setjoin_gateway::workers::SessionDenylist::new(
-            setjoin_pg::workers::WorkerDatabase::new(&db.dsn).unwrap(),
+        let loaded_clean = Arc::new(setjoin_authz::session_denylist::SessionDenylist::new(
+            setjoin_pg::AdminWorkerPool::from_dsn(db.worker_dsn(), 2).unwrap(),
         ));
         owner.query_typed("DELETE FROM session_revocations WHERE user_id=$1", &[(&a.user, Type::INT8)]).await.unwrap();
         loaded_clean.refresh_once().await.unwrap();

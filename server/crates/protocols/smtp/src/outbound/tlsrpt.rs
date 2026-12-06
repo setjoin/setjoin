@@ -1,14 +1,14 @@
 //! Best-effort session aggregation; report submission belongs to #323.
 use crate::mail_auth::{Dns, DnsType};
-use setjoin_pg::{workers::WorkerDatabase, Type};
+use setjoin_pg::{Type, WorkerPool};
 use std::sync::Arc;
 
 pub(super) struct Reporter {
-    db: WorkerDatabase,
+    db: WorkerPool,
     dns: Arc<dyn Dns>,
 }
 impl Reporter {
-    pub fn new(db: WorkerDatabase, dns: Arc<dyn Dns>) -> Self {
+    pub fn new(db: WorkerPool, dns: Arc<dyn Dns>) -> Self {
         Self { db, dns }
     }
     pub async fn discover(&self, domain: &str) -> String {
@@ -32,15 +32,12 @@ impl Reporter {
             .date()
             .to_string();
         let failure = error.unwrap_or("");
-        match self.db.connect_session().await {
-            Ok(connection) => {
-                if let Err(err) = connection.query("INSERT INTO tls_rpt_sessions(policy_domain,mx_host,mx_ip,result,failure_reason,report_uri,report_date,session_count) VALUES($1,$2,'',$3,$4,$5,$6::date,1) ON CONFLICT(policy_domain,mx_host,mx_ip,result,report_date) DO UPDATE SET session_count=tls_rpt_sessions.session_count+1",&[(&domain,Type::TEXT),(&host,Type::TEXT),(&result,Type::TEXT),(&failure,Type::TEXT),(&uri,Type::TEXT),(&date,Type::TEXT)]).await {
-                    eprintln!("tls-rpt: failed to record session domain={domain} host={host} result={result}: {err}");
-                }
-            }
-            Err(err) => {
-                eprintln!("tls-rpt: failed to connect for session recording domain={domain}: {err}");
-            }
+        if let Err(err) = crate::worker_query(
+            &self.db,
+            "INSERT INTO tls_rpt_sessions(policy_domain,mx_host,mx_ip,result,failure_reason,report_uri,report_date,session_count) VALUES($1,$2,'',$3,$4,$5,$6::date,1) ON CONFLICT(policy_domain,mx_host,mx_ip,result,report_date) DO UPDATE SET session_count=tls_rpt_sessions.session_count+1",
+            &[(&domain,Type::TEXT),(&host,Type::TEXT),(&result,Type::TEXT),(&failure,Type::TEXT),(&uri,Type::TEXT),(&date,Type::TEXT)],
+        ).await {
+            eprintln!("tls-rpt: failed to record session domain={domain} host={host} result={result}: {err}");
         }
     }
 }

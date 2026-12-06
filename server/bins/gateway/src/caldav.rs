@@ -1,8 +1,11 @@
 //! CalDAV HTTP compatibility layer (#426).
 use crate::{Body, BoxFuture, Intercept, RequestContext};
 use hyper::{Request, Response};
-use setjoin_authz::token::KeySource;
-use setjoin_pg::ScopedExecutor;
+use setjoin_authz::{
+    policy_gate::{PolicyGate, ProtocolSurface},
+    token::KeySource,
+};
+use setjoin_pg::AppPool;
 use std::sync::Arc;
 mod ical;
 mod report;
@@ -11,25 +14,38 @@ mod write;
 pub(crate) mod xml;
 
 pub struct CalDavRoute<K: KeySource + 'static> {
-    pub exec: ScopedExecutor,
+    pub exec: AppPool,
     pub keys: Arc<K>,
     pub issuer: String,
     timezones: Arc<timezone::Timezones>,
     basic: crate::dav_auth::DavBasicAuth,
+    tx_factory: setjoin_authz::principals::TxFactory,
+    policy_gate: Option<Arc<PolicyGate<K>>>,
 }
 impl<K: KeySource + 'static> CalDavRoute<K> {
-    pub async fn new(exec: ScopedExecutor, keys: Arc<K>, issuer: String) -> Self {
+    pub async fn new(exec: AppPool, keys: Arc<K>, issuer: String) -> Self {
         let timezones = timezone::Timezones::warm(&exec).await;
+        let tx_factory = setjoin_authz::principals::TxFactory::new(exec.clone());
         Self {
             exec,
             keys,
             issuer,
             timezones,
             basic: crate::dav_auth::DavBasicAuth::default(),
+            tx_factory,
+            policy_gate: None,
         }
+    }
+    pub fn with_tx_factory(mut self, tx_factory: setjoin_authz::principals::TxFactory) -> Self {
+        self.tx_factory = tx_factory;
+        self
     }
     pub fn with_basic_auth(mut self, basic: crate::dav_auth::DavBasicAuth) -> Self {
         self.basic = basic;
+        self
+    }
+    pub fn with_policy_gate(mut self, policy_gate: Arc<PolicyGate<K>>) -> Self {
+        self.policy_gate = Some(policy_gate);
         self
     }
     pub fn start_timezone_listener(&self, direct: String) {
@@ -45,6 +61,9 @@ impl<K: KeySource + 'static> CalDavRoute<K> {
 impl<K: KeySource + 'static> Intercept for CalDavRoute<K> {
     fn shutdown(&self) {
         self.timezones.stop();
+    }
+    fn owns_policy_gate(&self, _r: &Request<Body>) -> bool {
+        true
     }
     fn requires_session(&self, _r: &Request<Body>) -> bool {
         true
@@ -62,130 +81,30 @@ impl<K: KeySource + 'static> Intercept for CalDavRoute<K> {
         })
     }
     fn handle(&self, mut r: Request<Body>, c: RequestContext) -> BoxFuture<Response<Body>> {
-        let (exec, keys, issuer, timezones, basic) = (
-            self.exec.clone(),
+        let (keys, issuer, timezones, basic, tx, policy_gate) = (
             self.keys.clone(),
             self.issuer.clone(),
             self.timezones.clone(),
             self.basic.clone(),
+            self.tx_factory.clone(),
+            self.policy_gate.clone(),
         );
         Box::pin(async move {
-            let auth = match crate::deny::admit(
-                &exec,
-                &*keys,
-                &issuer,
-                &r,
-                crate::deny::Scope::User,
-            )
-            .await
-            {
-                Ok(auth) => auth,
-                Err(crate::deny::Refusal::AlternativeCredential)
-                    if crate::dav_auth::has_scheme(r.headers(), b"Negotiate ") =>
-                {
-                    let user = match basic.authenticate_negotiate(&exec, &mut r, &c).await {
-                        Ok(user) => user,
-                        Err(response) => return response,
-                    };
-                    match setjoin_authz::authorize_basic_member(&exec, user.user_id, user.email)
-                        .await
-                    {
-                        Ok(auth) => auth,
-                        Err(refusal) => {
-                            return crate::deny::native_or_unauthorized(refusal, r.headers(), &c);
-                        }
-                    }
-                }
-                Err(crate::deny::Refusal::AlternativeCredential)
-                    if crate::dav_auth::has_scheme(r.headers(), b"Basic ") =>
-                {
-                    let user = match basic
-                        .authenticate_surface(
-                            &exec,
-                            setjoin_authz::policy_gate::ProtocolSurface::CalDav,
-                            &mut r,
-                            &c,
-                        )
-                        .await
-                    {
-                        Ok(user) => user,
-                        Err(response) => return response,
-                    };
-                    match setjoin_authz::authorize_basic_member(&exec, user.user_id, user.email)
-                        .await
-                    {
-                        Ok(auth) => auth,
-                        Err(refusal) => {
-                            return crate::deny::native_or_unauthorized(refusal, r.headers(), &c);
-                        }
-                    }
-                }
-                Err(refusal) => {
-                    return crate::deny::native_or_unauthorized(refusal, r.headers(), &c);
-                }
-            };
-            let Some(tx) = crate::policy_composition::tx_factory_from_executors(&exec, None) else {
-                let id = crate::jmap::reply::request_id(
-                    r.headers().get("x-request-id"),
-                    crate::jmap::random().unwrap_or([0; 16]),
-                );
-                return reply(500, String::new(), None, c.identity.proto, id);
-            };
-            if !setjoin_calendar::caldav_enabled(&tx)
-                .await
-                .unwrap_or(false)
-            {
-                let id = crate::jmap::reply::request_id(
-                    r.headers().get("x-request-id"),
-                    crate::jmap::random().unwrap_or([0; 16]),
-                );
-                return reply(
-                    404,
-                    "404 page not found\n".into(),
-                    Some("text/plain; charset=utf-8"),
-                    c.identity.proto,
-                    id,
-                );
-            }
-            let client_ip = c.identity.client_ip.to_string();
-            let Ok(user_principal) = tx.mint_user_from_authorized(&auth, &client_ip).await else {
-                let id = crate::jmap::reply::request_id(
-                    r.headers().get("x-request-id"),
-                    crate::jmap::random().unwrap_or([0; 16]),
-                );
-                return reply(500, String::new(), None, c.identity.proto, id);
-            };
-            if !setjoin_calendar::entitled(&tx, &user_principal)
-                .await
-                .unwrap_or(false)
-            {
-                let id = crate::jmap::reply::request_id(
-                    r.headers().get("x-request-id"),
-                    crate::jmap::random().unwrap_or([0; 16]),
-                );
-                let _ =
-                    setjoin_calendar::dav::blocked_audit(&tx, &user_principal, &client_ip).await;
-                let instance =
-                    crate::guests_input::go_utf8(&crate::inventory::unescape(r.uri().path()));
-                let body = crate::problem::Problem::new(
-                    403,
-                    "Access to this application is not permitted for your account.",
+            let (auth, user_principal) = match basic
+                .admit_dav(
+                    policy_gate.as_deref(),
+                    &tx,
+                    &keys,
+                    &issuer,
+                    ProtocolSurface::CalDav,
+                    &mut r,
+                    &c,
                 )
-                .kind("https://setjoin.com/errors/forbidden")
-                .instance(&instance)
-                .body();
-                let mut response = reply(
-                    403,
-                    body,
-                    Some("application/problem+json"),
-                    c.identity.proto,
-                    id,
-                );
-                if let Ok(language) = crate::chat_channels::problem_language(r.headers()).parse() {
-                    response.headers_mut().insert("content-language", language);
-                }
-                return response;
-            }
+                .await
+            {
+                Ok(ok) => ok,
+                Err(response) => return response,
+            };
             if !r.uri().path().starts_with("/caldav") {
                 let id = crate::jmap::reply::request_id(
                     r.headers().get("x-request-id"),

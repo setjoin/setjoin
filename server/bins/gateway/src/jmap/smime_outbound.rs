@@ -19,7 +19,7 @@ use serde::de::{MapAccess, Visitor};
 use serde_json::value::RawValue;
 use serde_json::{json, Value};
 use setjoin_jmap::submission::ProcessedSize;
-use setjoin_pg::{MailboxAuthContext, ScopedExecutor, Type};
+use setjoin_pg::{MailboxAuthContext, Type, WorkerPool};
 use setjoin_smtp::smime::{
     self, cert_fingerprint_hex, cert_matches_email, cert_validity_unix, encrypt_message, hex_lower,
     is_encryption_capable, is_validly_signed_by, parse_cert_pem, random_boundary, resolve_and_sign,
@@ -449,12 +449,12 @@ struct DraftRow {
 }
 
 async fn load_draft(
-    worker: &ScopedExecutor,
+    worker: &WorkerPool,
     auth: &MailboxAuthContext,
     email_id: i64,
 ) -> Result<Option<DraftRow>, String> {
     let mailbox_id = auth.mailbox().get();
-    let rows = crate::policy_composition::worker_mailbox_read(
+    let rows = super::worker_mailbox_read(
         worker,
         auth,
         "SELECT COALESCE(from_addr, ''), COALESCE(raw_ref, ''), received_at, COALESCE(has_attachments, FALSE) \
@@ -472,7 +472,7 @@ async fn load_draft(
 }
 
 async fn load_attachment_parts(
-    worker: &ScopedExecutor,
+    worker: &WorkerPool,
     store: Option<&S3Store>,
     auth: &MailboxAuthContext,
     email_id: i64,
@@ -481,7 +481,7 @@ async fn load_attachment_parts(
     let mailbox_id = auth.mailbox().get();
     // Join through messages with mailbox_id = $3 so attachment metadata stays
     // scoped to the authorized mailbox.
-    let rows = crate::policy_composition::worker_mailbox_read(
+    let rows = super::worker_mailbox_read(
         worker,
         auth,
         "SELECT ma.blob_sha256, \
@@ -521,11 +521,11 @@ async fn load_attachment_parts(
 }
 
 async fn load_sign_candidates(
-    worker: &ScopedExecutor,
+    worker: &WorkerPool,
     auth: &MailboxAuthContext,
 ) -> Result<Vec<SignCandidate>, String> {
     let actor_user_id = auth.actor().get();
-    let rows = crate::policy_composition::worker_mailbox_read(
+    let rows = super::worker_mailbox_read(
         worker,
         auth,
         "SELECT cert_pem, \
@@ -564,7 +564,7 @@ fn canonicalize_addr(raw: &str) -> String {
 }
 
 async fn canon_recipient_email(
-    worker: &ScopedExecutor,
+    worker: &WorkerPool,
     auth: &MailboxAuthContext,
     raw: &str,
 ) -> String {
@@ -572,7 +572,7 @@ async fn canon_recipient_email(
     if c.is_empty() {
         return c;
     }
-    let rows = crate::policy_composition::worker_mailbox_read(
+    let rows = super::worker_mailbox_read(
         worker,
         auth,
         "SELECT a2.email \
@@ -596,11 +596,11 @@ async fn canon_recipient_email(
 }
 
 async fn is_cert_revoked(
-    worker: &ScopedExecutor,
+    worker: &WorkerPool,
     auth: &MailboxAuthContext,
     fingerprint: &str,
 ) -> bool {
-    let rows = crate::policy_composition::worker_mailbox_read(
+    let rows = super::worker_mailbox_read(
         worker,
         auth,
         "SELECT EXISTS(SELECT 1 FROM smime_revocation_blocklist WHERE fingerprint = $1) \
@@ -616,7 +616,7 @@ async fn is_cert_revoked(
 }
 
 async fn resolve_encrypt_cert(
-    worker: &ScopedExecutor,
+    worker: &WorkerPool,
     auth: &MailboxAuthContext,
     raw_email: &str,
 ) -> Option<X509> {
@@ -632,7 +632,7 @@ async fn resolve_encrypt_cert(
 
     let mut pems: Vec<String> = Vec::new();
     // 1. Internal org directory certs (`user_smime_certs`).
-    if let Ok(rows) = crate::policy_composition::worker_mailbox_read(
+    if let Ok(rows) = super::worker_mailbox_read(
         worker,
         auth,
         "SELECT sc.cert_pem \
@@ -651,7 +651,7 @@ async fn resolve_encrypt_cert(
         }
     }
     // 2. Actor's harvested/uploaded `recipient_smime_certs`.
-    if let Ok(rows) = crate::policy_composition::worker_mailbox_read(
+    if let Ok(rows) = super::worker_mailbox_read(
         worker,
         auth,
         "SELECT cert_pem \
@@ -714,12 +714,12 @@ struct SenderInfo {
 }
 
 async fn load_sender_info(
-    worker: &ScopedExecutor,
+    worker: &WorkerPool,
     auth: &MailboxAuthContext,
     email_id: i64,
 ) -> Result<Option<SenderInfo>, String> {
     let mailbox_id = auth.mailbox().get();
-    let rows = crate::policy_composition::worker_mailbox_read(
+    let rows = super::worker_mailbox_read(
         worker,
         auth,
         "SELECT COALESCE(m.from_addr, ''), mb.domain_id, \
@@ -753,11 +753,11 @@ async fn load_sender_info(
 }
 
 async fn load_domain_journal_cert(
-    worker: &ScopedExecutor,
+    worker: &WorkerPool,
     auth: &MailboxAuthContext,
     domain_id: i64,
 ) -> Result<Option<X509>, &'static str> {
-    let req_rows = crate::policy_composition::worker_mailbox_read(
+    let req_rows = super::worker_mailbox_read(
         worker,
         auth,
         "SELECT journaling_required_for_domain($1)",
@@ -771,7 +771,7 @@ async fn load_domain_journal_cert(
     if !required {
         return Ok(None);
     }
-    let cert_rows = crate::policy_composition::worker_mailbox_read(
+    let cert_rows = super::worker_mailbox_read(
         worker,
         auth,
         "SELECT COALESCE(journal_cert_pem_for_domain($1), '')",
@@ -815,7 +815,7 @@ fn build_encrypt_cert_set(recipients: Vec<X509>, sender: X509, journal: Option<X
 }
 
 async fn assemble_draft_wire(
-    worker: &ScopedExecutor,
+    worker: &WorkerPool,
     store: &S3Store,
     auth: &MailboxAuthContext,
     email_id: i64,
@@ -837,7 +837,7 @@ async fn assemble_draft_wire(
 }
 
 async fn sign_one(
-    worker: &ScopedExecutor,
+    worker: &WorkerPool,
     store: Option<&S3Store>,
     auth: &MailboxAuthContext,
     email_id: i64,
@@ -865,11 +865,7 @@ async fn sign_one(
     let signed = resolve_and_sign(&candidates, &draft.from_addr, &content)?;
     let size = signed.len() as i64;
     let key = sha256_hex(&signed);
-    worker
-        .protocol_statement(
-            "SELECT public.blob_gc_reactivate($1)",
-            &[(&key, setjoin_pg::Type::TEXT)],
-        )
+    reactivate_blob(worker, &key)
         .await
         .map_err(|_| smime::REASON_SIGN_FAILED)?;
     store
@@ -879,9 +875,21 @@ async fn sign_one(
     Ok(Some((key, size)))
 }
 
+async fn reactivate_blob(
+    worker: &WorkerPool,
+    key: &str,
+) -> Result<(), setjoin_pg::StatementFailure> {
+    worker
+        .run_autocommit_statement(
+            "SELECT public.blob_gc_reactivate($1)",
+            &[(&key, setjoin_pg::Type::TEXT)],
+        )
+        .await
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn encrypt_one(
-    worker: &ScopedExecutor,
+    worker: &WorkerPool,
     store: Option<&S3Store>,
     algorithm: EncryptAlgorithm,
     auth: &MailboxAuthContext,
@@ -952,11 +960,7 @@ async fn encrypt_one(
         .map_err(|_| (smime::REASON_ENCRYPT_NO_CERT, Vec::new()))?;
     let size = encrypted.len() as i64;
     let key = sha256_hex(&encrypted);
-    worker
-        .protocol_statement(
-            "SELECT public.blob_gc_reactivate($1)",
-            &[(&key, setjoin_pg::Type::TEXT)],
-        )
+    reactivate_blob(worker, &key)
         .await
         .map_err(|_| (smime::REASON_ENCRYPT_NO_CERT, Vec::new()))?;
     store
@@ -968,7 +972,7 @@ async fn encrypt_one(
 }
 
 async fn assemble_plain_attachment(
-    worker: &ScopedExecutor,
+    worker: &WorkerPool,
     store: Option<&S3Store>,
     auth: &MailboxAuthContext,
     email_id: i64,
@@ -992,11 +996,7 @@ async fn assemble_plain_attachment(
     let wire = assemble_mixed_mime(&raw, &parts)?;
     let size = wire.len() as i64;
     let key = sha256_hex(&wire);
-    worker
-        .protocol_statement(
-            "SELECT public.blob_gc_reactivate($1)",
-            &[(&key, setjoin_pg::Type::TEXT)],
-        )
+    reactivate_blob(worker, &key)
         .await
         .map_err(|e| format!("blob gc reactivate failed: {}", e.message))?;
     store.put(&key, &wire, "message/rfc822").await?;
@@ -1007,7 +1007,7 @@ async fn assemble_plain_attachment(
 /// performs fail-closed S/MIME signing & encryption prior to calling
 /// `jmap_email_submission_set`.
 pub async fn process_submissions(
-    worker: &ScopedExecutor,
+    worker: &WorkerPool,
     store: Option<&S3Store>,
     algorithm: EncryptAlgorithm,
     auth: &MailboxAuthContext,

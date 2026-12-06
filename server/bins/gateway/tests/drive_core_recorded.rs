@@ -12,9 +12,9 @@ use setjoin_gateway::{Config, Gateway, RouteTable, TrustedProxies};
 /// A CPU-starved shared host can exceed the adapter's default 1 s pool wait / 2 s
 /// statement deadline, which forwards the request to Go and masquerades as a parity
 /// failure (#421, as #368). Only the deadlines are widened; every assertion is unchanged.
-fn patient_exec(dsn: &str, size: usize) -> Result<setjoin_pg::ScopedExecutor, BoxError> {
+fn patient_exec(dsn: &str, size: usize) -> Result<setjoin_pg::AppPool, BoxError> {
     let patient = std::time::Duration::from_secs(30);
-    Ok(setjoin_pg::ScopedExecutor::from_dsn_with(
+    Ok(setjoin_pg::AppPool::from_dsn_with(
         dsn,
         size,
         setjoin_pg::Timeouts {
@@ -1236,7 +1236,7 @@ async fn run(route: &str, case: &str, mutant: bool) -> Result<(), BoxError> {
         let mut command_dsn=app_dsn.as_deref().unwrap_or(&db.dsn).to_owned();
         if case.starts_with("commit-"){let cut=if case=="commit-after-state"{commit_wire::CommitCut::AfterCommit}else{commit_wire::CommitCut::BeforeCommit};let(dsn,task)=commit_wire::commit_cut_proxy(&command_dsn,cut).await;command_dsn=dsn;cut_task=Some(task);}
         let baseline=snapshot(&c,a.user,b.user,true).await?;
-        let mut adapter=setjoin_gateway::drive::core::CoreRoute {exec:patient_exec(&command_dsn,if case.starts_with("commit-"){1}else{2})?,worker:patient_exec(&worker_dsn,2)?,keys:std::sync::Arc::new(common::recovery_keys()),issuer:"mailserver".into(),store:Some(std::sync::Arc::new(setjoin_gateway::recovery_worker::S3Store::new(&format!("http://{endpoint}"),"mailblobs","test-access","test-secret")?))};
+        let mut adapter={ let __tx_app = patient_exec(&command_dsn,if case.starts_with("commit-"){1}else{2})?; let __tx_worker = common::patient_worker(&worker_dsn,2)?; setjoin_gateway::drive::core::CoreRoute { tx_factory: crate::common::tx_factory_with(&__tx_app, &__tx_worker),exec: __tx_app,worker: __tx_worker,keys:std::sync::Arc::new(common::recovery_keys()),issuer:"mailserver".into(),store:Some(std::sync::Arc::new(setjoin_gateway::recovery_worker::S3Store::new(&format!("http://{endpoint}"),"mailblobs","test-access","test-secret")?))} };
         let forwarded=std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
         let fallback=if case=="missing-store-state"{adapter.store=None;let observed=forwarded.clone();Some(common::fake_upstream(move|mut r|{let observed=observed.clone();async move{let method=r.method().to_string();let uri=r.uri().to_string();let body=r.body_mut().collect().await.unwrap().to_bytes();observed.lock().unwrap().push(json!({"method":method,"uri":uri,"body":String::from_utf8_lossy(&body)}));Response::builder().status(502).body(common::full("{\"forwarded\":true}")).unwrap()}}).await)}else{None};
         let table=if recording {RouteTable::proxy_all()}else{RouteTable::proxy_all().with(StatusMutant {inner:adapter,enabled:mutant})};
@@ -1984,10 +1984,12 @@ async fn drive_core_bounded_paging_http_routes() -> Result<(), BoxError> {
             .await?
             .get(0);
 
-        let app_dsn = db.app.as_deref().unwrap_or(&db.dsn);
+        let app = patient_exec(db.app_dsn(), 2)?;
+        let worker = common::patient_worker(db.worker_dsn(), 2)?;
         let adapter = setjoin_gateway::drive::core::CoreRoute {
-            exec: patient_exec(app_dsn, 2)?,
-            worker: patient_exec(&db.dsn, 2)?,
+            tx_factory: crate::common::tx_factory_with(&app, &worker),
+            exec: app,
+            worker,
             keys: std::sync::Arc::new(common::recovery_keys()),
             issuer: "mailserver".into(),
             store: None,

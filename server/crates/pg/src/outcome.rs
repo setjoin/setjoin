@@ -91,6 +91,35 @@ pub struct StatementFailure {
     pub hint: Option<String>,
 }
 
+impl StatementFailure {
+    pub(crate) fn from_db(e: &tokio_postgres::Error) -> Self {
+        Self {
+            hint: e.as_db_error().and_then(|db| db.hint()).map(str::to_owned),
+            sqlstate: e.code().map(|c| c.code().to_owned()),
+            message: e
+                .as_db_error()
+                .map(|db| db.message().to_owned())
+                .unwrap_or_else(|| e.to_string()),
+        }
+    }
+
+    pub(crate) fn refused(reason: &'static str) -> Self {
+        Self {
+            hint: None,
+            sqlstate: None,
+            message: format!("refused by executor: {reason}"),
+        }
+    }
+
+    pub(crate) fn refused_owned(reason: String) -> Self {
+        Self {
+            hint: None,
+            sqlstate: None,
+            message: format!("refused by executor: {reason}"),
+        }
+    }
+}
+
 /// The executor's answer. `Unknown` carries the operation ID for lookup and
 /// is never a success.
 #[derive(Debug)]

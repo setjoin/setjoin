@@ -196,8 +196,7 @@ async fn run(route: &str, kind: &str, mutant: bool) -> Result<(), Err> {
     let server = auth_server(
         Arc::new(
             AuthServer::load(
-                setjoin_pg::ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4)
-                    .unwrap(),
+                setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).unwrap(),
                 cfg,
             )
             .await?
@@ -1103,8 +1102,7 @@ async fn run_backup_verify(kind: &str, mutant: bool) -> Result<(), Err> {
     cfg.signing_alg = "ES256".into();
     cfg.db_encryption_key = "2".repeat(64);
     cfg.vapid_private_key = VAPID.into();
-    let key_exec =
-        setjoin_pg::ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).unwrap();
+    let key_exec = setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).unwrap();
     let signature_keys = setjoin_authz::signing_keys::KeySet::load(
         &key_exec,
         keys["secret"].as_str().unwrap().as_bytes(),
@@ -1484,8 +1482,7 @@ async fn run_push_verify(kind: &str, mutant: bool) -> Result<(), Err> {
     let server = auth_server(
         Arc::new(
             AuthServer::load(
-                setjoin_pg::ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4)
-                    .unwrap(),
+                setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).unwrap(),
                 cfg,
             )
             .await?
@@ -1647,8 +1644,7 @@ async fn run_push_status(kind: &str, mutant: bool) -> Result<(), Err> {
     cfg.signing_alg = "ES256".into();
     cfg.db_encryption_key = "2".repeat(64);
     cfg.vapid_private_key = VAPID.into();
-    let key_exec =
-        setjoin_pg::ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).unwrap();
+    let key_exec = setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).unwrap();
     let signature_keys = setjoin_authz::signing_keys::KeySet::load(
         &key_exec,
         keys["secret"].as_str().unwrap().as_bytes(),
@@ -2127,7 +2123,7 @@ async fn run_push_send(kind: &str, mutant: bool) -> Result<(), Err> {
         let (dsn, task) = commit::multiplex_commit_cut_proxy(&worker_base, cut, command).await;
         cfg.worker_dsn = Some(dsn);
         (
-            setjoin_pg::ScopedExecutor::from_dsn(app_base, 4).map_err(|e| e.0)?,
+            setjoin_pg::AppPool::from_dsn(app_base, 4).map_err(|e| e.0)?,
             Some(FaultWire(task)),
         )
     } else {
@@ -2321,7 +2317,7 @@ async fn run_push_login(kind: &str, mutant: bool) -> Result<(), Err> {
     cfg.db_encryption_key = "2".repeat(64);
     cfg.vapid_private_key = VAPID.into();
     let signature_exec =
-        setjoin_pg::ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).unwrap();
+        setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).unwrap();
     let signature_keys = setjoin_authz::signing_keys::KeySet::load(
         &signature_exec,
         keys["secret"].as_str().unwrap().as_bytes(),
@@ -2331,8 +2327,7 @@ async fn run_push_login(kind: &str, mutant: bool) -> Result<(), Err> {
     let server = auth_server(
         Arc::new(
             AuthServer::load(
-                setjoin_pg::ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4)
-                    .unwrap(),
+                setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).unwrap(),
                 cfg,
             )
             .await?
@@ -2665,7 +2660,7 @@ async fn run_recovery(kind: &str, verify: bool, mutant: bool) -> Result<(), Err>
             commit::multiplex_commit_cut_proxy(&db.dsn, cut, "mfa-recovery-push").await;
         cfg.worker_dsn = Some(dsn);
         (
-            setjoin_pg::ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4)
+            setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4)
                 .map_err(|e| e.0)?,
             Some(FaultWire(task)),
         )
@@ -2717,7 +2712,7 @@ async fn run_recovery(kind: &str, verify: bool, mutant: bool) -> Result<(), Err>
   }
   let issued=if let Ok(mut value)=serde_json::from_str::<Value>(&raw){
     if let Some(token)=value["reset_token"].as_str(){
-      let signature_keys=setjoin_authz::signing_keys::KeySet::load(&setjoin_pg::ScopedExecutor::from_dsn(&db.dsn,2).unwrap(),keys["secret"].as_str().unwrap().as_bytes(),setjoin_config_secret::CryptoProfile::Standard).await?;
+      let signature_keys=setjoin_authz::signing_keys::KeySet::load(&setjoin_pg::AppPool::from_dsn(&db.dsn,2).unwrap(),keys["secret"].as_str().unwrap().as_bytes(),setjoin_config_secret::CryptoProfile::Standard).await?;
       let claims=signature_keys.validate(token,"mailserver",std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs_f64()).ok_or("invalid reset signature")?;
       assert_eq!(claims["uid"],a.user);assert_eq!(claims["email"],actor_email);assert_eq!(claims["typ"],"password_reset");assert_eq!(claims["sub"],a.user.to_string());
       assert_eq!(claims["exp"].as_i64().unwrap()-claims["iat"].as_i64().unwrap(),300);
@@ -3448,11 +3443,11 @@ async fn fault_executor(
     db: &Db,
     kind: &str,
     command: &'static str,
-) -> Result<(setjoin_pg::ScopedExecutor, Option<FaultWire>), Err> {
+) -> Result<(setjoin_pg::AppPool, Option<FaultWire>), Err> {
     let base = db.app.as_deref().unwrap_or(&db.dsn);
     if !kind.starts_with("commit-") {
         return Ok((
-            setjoin_pg::ScopedExecutor::from_dsn(base, 4).map_err(|e| e.0)?,
+            setjoin_pg::AppPool::from_dsn(base, 4).map_err(|e| e.0)?,
             None,
         ));
     }
@@ -3467,7 +3462,7 @@ async fn fault_executor(
     };
     let (dsn, task) = commit::commit_cut_proxy(base, cut, command).await;
     Ok((
-        setjoin_pg::ScopedExecutor::from_dsn(&dsn, 1).map_err(|e| e.0)?,
+        setjoin_pg::AppPool::from_dsn(&dsn, 1).map_err(|e| e.0)?,
         Some(FaultWire(task)),
     ))
 }
@@ -3514,7 +3509,7 @@ async fn fault_probe(
             commit::CommitCut::AfterCommit
         }
     );
-    let exec = setjoin_pg::ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 2)
+    let exec = setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 2)
         .map_err(|e| e.0)?;
     let keyset = crate::common::fixture_keyset();
     let now = std::time::SystemTime::now()
@@ -3527,7 +3522,7 @@ async fn fault_probe(
     };
     let actor = proof(a.user);
     let foreign = proof(b.user);
-    let auth_db = setjoin_pg::AuthDb::from_executors(exec.clone(), exec.clone());
+    let auth_db = setjoin_pg::AuthDb::app_only(exec.clone());
     assert_eq!(
         totp::lookup_operation(&auth_db, &actor, op, operation)
             .await
@@ -3917,7 +3912,7 @@ async fn dpop_push_bound_routes_and_possession_fallthrough() {
         cfg.signing_alg = "ES256".into();
         cfg.db_encryption_key = "2".repeat(64);
         cfg.vapid_private_key = VAPID.into();
-        let exec = setjoin_pg::ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4)
+        let exec = setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4)
             .map_err(|e| e.0)?;
         let srv = auth_server(
             Arc::new(
@@ -4286,7 +4281,7 @@ async fn dpop_backup_verify_and_push_status_issuance() {
         cfg.signing_alg = "ES256".into();
         cfg.db_encryption_key = "2".repeat(64);
         cfg.vapid_private_key = VAPID.into();
-        let exec = setjoin_pg::ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4)
+        let exec = setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4)
             .map_err(|e| e.0)?;
         let srv = auth_server(
             Arc::new(

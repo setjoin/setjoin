@@ -10,18 +10,19 @@ use crate::platform::{segment, segment_path};
 use crate::{Body, BoxFuture, Intercept, RequestContext};
 use hyper::{Method, Request, Response};
 use setjoin_authz::token::KeySource;
-use setjoin_pg::{CommandOutcome, ScopedExecutor};
+use setjoin_pg::{AppPool, CommandOutcome, WorkerPool};
 use setjoin_platform::{jobs as jobs_db, storage as storage_db};
 use std::sync::Arc;
 
 pub struct PlatformJobsRoute<K: KeySource + 'static> {
     /// Request pool (the verified actor's scoped executor).
-    pub exec: ScopedExecutor,
+    pub exec: AppPool,
     /// Cross-tenant worker pool (Go's `workerPool`), used by the queue reducers.
-    pub worker: ScopedExecutor,
+    pub worker: WorkerPool,
     pub keys: Arc<K>,
     pub issuer: String,
     pub storage: Option<Arc<crate::platform_storage::Runtime>>,
+    pub tx_factory: setjoin_authz::principals::TxFactory,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -116,13 +117,14 @@ impl<K: KeySource + 'static> Intercept for PlatformJobsRoute<K> {
         })
     }
     fn handle(&self, r: Request<Body>, c: RequestContext) -> BoxFuture<Response<Body>> {
-        let (exec, worker, keys, issuer) = (
+        let (exec, _worker, keys, issuer) = (
             self.exec.clone(),
             self.worker.clone(),
             self.keys.clone(),
             self.issuer.clone(),
         );
         let storage = self.storage.clone();
+        let factory = self.tx_factory.clone();
         Box::pin(async move {
             let what = action(r.method(), r.uri().path()).expect("matched route");
             let verdict =
@@ -135,11 +137,6 @@ impl<K: KeySource + 'static> Intercept for PlatformJobsRoute<K> {
                 return bare(503, "service unavailable", &c, "");
             };
             let id = crate::jmap::reply::request_id(r.headers().get("x-request-id"), operation);
-            let Some(factory) =
-                crate::policy_composition::tx_factory_from_executors(&exec, Some(&worker))
-            else {
-                return bare(503, "service unavailable", &c, &id);
-            };
             let ip = c.identity.client_ip.to_string();
             let Ok(user_principal) = factory.mint_user_from_authorized(&auth, &ip).await else {
                 return bare(500, "database error", &c, &id);

@@ -89,7 +89,11 @@ Go authserver's signature/access/revocation guard and native DPoP admission (#35
 guest gates.
 On the gateway listener (#363), `PINNED_AND_MOUNTED` serves both `/terms/*` and `/api/terms/*`
 (stripping `/api` before forwarding to `rust-auth`), so gateway outer CSRF, `authLimit`,
-and `SessionAdmission` execute before `setjoin-auth`.
+and guest admission run before dispatch to `setjoin-auth`. The supervisor passes its request and
+worker pools and shared listener to `AuthServer::load_shared_with_hub`. The policy runtime
+subscribes to revocations, device and Conditional Access changes, and group membership updates.
+Pre-authentication reads in `ca.rs` and `saml.rs` use the worker pool through
+`setjoin_authz::policy_runtime::pre_auth_read`.
 Mutations retain CSRF and authenticated source IP. Pending JSON preserves struct
 order and no added cache policy; HEAD preserves representation length. Terms
 acceptance ignores request identity, maps stale/missing/disabled documents to
@@ -571,6 +575,11 @@ POST) are ON/`rust-auth` in the bundled inventory (`guest_invite_oracle`). Fault
 receipts, and zero added failure attempts after `#458` 5xx exclusion); the Go recorder skips `fault` cases, so they have no goldens. A missing golden stays fatal for every other case.
 
 ## Native HTTP threat admission (#349a, #349b)
+
+The Conditional Access listener also consumes `group_membership_changed` on its
+existing connection. Login policy checks see committed membership changes after
+outbox delivery, and resubscription clears the membership cache.
+
 
 `src/http_threat.rs` is Go's `threat.Middleware`. It runs in three stages:
 - `threat_stage`: mount check, OPTIONS, the 1 MiB / 15 s body read, and the username.

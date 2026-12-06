@@ -18,7 +18,7 @@
 //! code, selects the reducer-error projection ([`CALENDAR_A3_METHODS`]).
 //! `tests::family_files_use_only_the_seam` and
 //! `call::db::actor_arguments_are_seam_bound` enforce the rest.
-use setjoin_pg::{MailboxAuthContext, ScopedExecutor};
+use setjoin_pg::MailboxAuthContext;
 
 use super::Method;
 
@@ -184,7 +184,7 @@ impl ContinuitySigner {
 
 /// Everything a handler may use; built only from the verified request.
 pub(crate) struct Cx<'a> {
-    exec: &'a ScopedExecutor,
+    tx_factory: setjoin_authz::principals::TxFactory,
     services: Option<&'a crate::jmap::JmapServices>,
     primary: &'a MailboxAuthContext,
     user: i64,
@@ -199,7 +199,7 @@ pub(crate) struct Cx<'a> {
 
 impl<'a> Cx<'a> {
     pub(in crate::jmap) fn new(
-        exec: &'a ScopedExecutor,
+        tx_factory: setjoin_authz::principals::TxFactory,
         services: Option<&'a crate::jmap::JmapServices>,
         primary: &'a MailboxAuthContext,
         user: i64,
@@ -208,7 +208,7 @@ impl<'a> Cx<'a> {
         args: &'a str,
     ) -> Self {
         Self {
-            exec,
+            tx_factory,
             services,
             primary,
             user,
@@ -252,7 +252,7 @@ impl<'a> Cx<'a> {
 
     /// Go `toggles.IsEnabled`; `None` when the registry state is unreadable.
     pub(crate) async fn toggle(&self, key: &str) -> Option<bool> {
-        crate::jmap::gates::toggle_state(self.exec, key).await
+        crate::jmap::gates::toggle_state(self.tx_factory.app_pool(), key).await
     }
 
     pub(in crate::jmap::family) async fn app_allowed(&self) -> bool {
@@ -265,6 +265,7 @@ pub(crate) struct Scope {
     mailbox: i64,
     auth: MailboxAuthContext,
     delegated: bool,
+    principal: Option<setjoin_authz::principals::MailboxPrincipal>,
 }
 
 impl Scope {
@@ -274,6 +275,18 @@ impl Scope {
 
     pub(crate) fn delegated(&self) -> bool {
         self.delegated
+    }
+
+    pub(super) fn principal(
+        &self,
+    ) -> Result<&setjoin_authz::principals::MailboxPrincipal, setjoin_pg::StatementFailure> {
+        self.principal
+            .as_ref()
+            .ok_or_else(|| setjoin_pg::StatementFailure {
+                sqlstate: None,
+                hint: None,
+                message: "MailboxPrincipal unavailable".into(),
+            })
     }
 }
 
@@ -295,7 +308,7 @@ mod tests {
         "tokio_postgres",
         "MailboxAuthContext",
         "from_authenticated",
-        "ScopedExecutor",
+        "AppPool",
         "read_scoped",
         "read_user_scoped",
         "protocol_",
@@ -384,13 +397,13 @@ mod tests {
     /// use there and a tenant-isolation hole anywhere else in the file.
     const MOD_TEST_ONLY_EXCEPTIONS: &[&str] = &[
         "use setjoin_contracts::ids::{ActorId, Generation, MailboxId};",
-        "use setjoin_pg::{MailboxAuthContext, ScopedExecutor};",
+        "use setjoin_pg::{AppPool, MailboxAuthContext};",
         "include_str!(",
         "std::fs::read_dir",
         "std::fs::read_to_string",
         "env!(\"CARGO_MANIFEST_DIR\")",
         "#[tokio::test]",
-        "ScopedExecutor::from_dsn(",
+        "AppPool::from_dsn(",
         "MailboxAuthContext::from_authenticated_session(",
         "Cx::new(",
     ];
@@ -707,7 +720,7 @@ mod tests {
         assert!(!violations("args.rs", "fn f() { let _ = std::fs::read(\"x\"); }").is_empty());
         // #427 S2: the harness uses are exempt only inside `mod tests`.
         for item in [
-            "use setjoin_pg::{MailboxAuthContext, ScopedExecutor};",
+            "use setjoin_pg::{AppPool, MailboxAuthContext};",
             "use setjoin_contracts::ids::{ActorId, Generation, MailboxId};",
             "const G: &str = include_str!(\"x\");",
             "fn f() { let _ = std::fs::read_dir(\"x\"); }",
@@ -722,7 +735,7 @@ mod tests {
         }
         // #427 item 4: the harness constructors are exempt only inside `mod tests`.
         for call in [
-            "ScopedExecutor::from_dsn(\"x\", 1)",
+            "AppPool::from_dsn(\"x\", 1)",
             "MailboxAuthContext::from_authenticated_session(a, m, g)",
             "Cx::new(&e, None, &a, 1, 2, &M, \"{}\")",
         ] {

@@ -639,7 +639,7 @@ async fn exercise(
         .to_owned();
     let seed = Seed::create(c, &master, kind).await?;
     let outcome = async {
-        let exec = setjoin_pg::ScopedExecutor::from_dsn(app, 4).map_err(|e| e.0)?;
+        let exec = setjoin_pg::AppPool::from_dsn(app, 4).map_err(|e| e.0)?;
         let auth = auth_server(
             Arc::new(AuthServer::load(exec, Config::for_secret(master.clone())).await?),
             mutant,

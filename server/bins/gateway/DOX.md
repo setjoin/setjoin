@@ -20,6 +20,18 @@ business logic: `src/routes.rs` installs local adapters only after parity;
 a route that cannot handle a whole request forwards it to Go. Env:
 `src/main.rs`. Socket activation: [DOX.md](../../DOX.md#socket-activation).
 See [route budgets](../../DOX.md#rate-limits-and-threat).
+`WorkerSupervisor` runs periodic jobs through `ScheduleRunner`. A worker-bearing
+process registers the selected `RUST_WORKERS_ON=cron:<task>` entries in
+`worker_schedules`. Competing processes claim due tasks with `SKIP LOCKED` and
+renew their leases while a task runs. The scheduler drains expired operation
+receipts in batches of 5,000 when cron entries are configured. Each batch acquires
+the per-task advisory lock in a READ COMMITTED transaction, then checks the current
+lease owner, fencing token and expiry before deleting. A busy lock leaves the task
+due for retry. A stale callback leaves its successor’s lease and receipts intact.
+Explicit `chat-unfurl-reap` and `mail-recovery-cleanup` entries run hourly on the
+supervisor's worker pool. Task failures during shutdown grace and a deadline that interrupts supervisor settlement propagate to the process exit status. The work-queue promoter takes precedence for
+`dispatch-scheduled-actions` when active.
+
 `src/workers.rs` provides the cron scheduler: families explicitly register
 their own task callbacks by frozen Go task name, schedule and timeout; no
 cron task transfers merely by being present in the catalog, and the
@@ -112,7 +124,7 @@ The MAM slice (#311) also defaults ON through this adapter after its recorded or
 `RUST_WORKERS_ON=notify-intent-drain` and `RUST_WORKERS_ON=push-intent-drain`
 (`src/notify_drain.rs`, `src/push_drain.rs`) take Go's two foundation queue
 drains. Each refuses to start unless `GO_WORKERS_OFF` lists the same name, uses
-only `DB_WORKER_DSN` (fallback `DB_DSN`; the queues are cross-tenant) and drains
+only `DB_WORKER_DSN` for these cross-tenant queues and drains
 until `GO_WORKERS_OFF` is lifted. They are not process-local: leave neither Go
 copy on beside the Rust one.
 
@@ -164,8 +176,7 @@ connection is down, cache cleared on reconnect (`tests/smime_trust_reconnect.rs`
   guest digest (per-guest transaction spanning the object-store write and the
   `outbound_queue` insert). Payload JSON is built with Go's key order and
   HTML-escaping; the digest `%q` is a `strconv.Quote` port. Device tokens decrypt
-  in SQL, so `DB_ENCRYPTION_KEY`/`AUDIT_HMAC_KEY` set the session GUCs
-  (`WorkerDatabase::connect_session`). Provider transports and capability-URL
+  in SQL, so `DB_ENCRYPTION_KEY`/`AUDIT_HMAC_KEY` configure transaction-local worker GUCs. Provider transports and capability-URL
   scrubbing stay in `crates/push`; the executable refuses without an object store.
   `HOSTNAME` (default `localhost`) feeds the digest sender and webmail URL; the
   gateway resolves the same YAML/environment value before worker wiring (#414).
@@ -224,8 +235,8 @@ Record: `GOFREE_RECORD_DRAIN=all GOFREE_GO_SOURCE=<sha>`.
   gzip` added and the answer decoded when the client sent neither it nor `Range`), empty 502 on
   failure, `ServeMux` 307 for unclean paths, and Go's middleware envelope (security headers,
   `Cache-Control: no-store` except on a hijacked 101, `X-Request-ID`). When LiveKit is not configured, bare `/rtc` skips the outer guest belt and delegates to `CatchallRoute::serve_spa_or_404` (SPA fallback with a website, 404 without, and no non-GET 308 redirect), while `/api/rtc` (including `%72tc`) runs the guest belt and answers native API 404. When configured, it enforces Go's guest belt natively: the production executable enforces it once at the front door
-  via `SessionAdmission` (`RtcRoute::without_guest_belt`), while standalone `RtcRoute` runs
-  `admission::check_guest_belt` (active guests follow `guest_allowlist`; disallowed or off-program
+  via `PolicyGateHttpAdapter` (`RtcRoute::without_guest_belt`, replacing `SessionAdmission` in `#679`), while standalone `RtcRoute` runs
+  `PolicyGate::check_optional_guest_belt` (active guests follow `guest_allowlist`; disallowed or off-program
   guests answer 404, inactive guests 401, unavailable state 503; unauthenticated or invalid JWTs
   proxy to the SFU for LiveKit token validation). Kill switch: inventory OFF or `GATEWAY_ENABLED=false`. `/meet`, `/meet/` catch-alls stay on Go with the generic
   ones (#416).
@@ -263,8 +274,7 @@ conflicts.
 
 `RUST_WORKERS_ON=drive-maintenance` and `RUST_WORKERS_ON=drive-preview`
 (`src/drive_workers.rs`) take Go's two Drive loops. Each refuses to start unless
-`GO_WORKERS_OFF` lists the same name, uses `DB_WORKER_DSN` (fallback `DB_DSN`;
-every step is cross-tenant) and needs the object store (`S3_*`), as Go does. They
+`GO_WORKERS_OFF` lists the same name, uses `DB_WORKER_DSN` for each cross-tenant step and needs the object store (`S3_*`), as Go does. They
 have shared effects (row deletes, S3 deletes and puts): never leave both copies on.
 
 - **drive-maintenance** (5 min): per tick, error-isolated, in Go's order:
@@ -297,7 +307,7 @@ have shared effects (row deletes, S3 deletes and puts): never leave both copies 
 `RUST_WORKERS_ON=blob-cleanup` (alias `blob-gc`, `src/blob_cleanup.rs` + `src/blob_gc.rs`)
 runs as a distributed `WorkerSupervisor` periodic schedule (`@every 300s`,
 `timeout_secs = 300`, `safe_to_release = false`, decoupled from `cron_specs`) on
-`DB_WORKER_DSN` (`setjoin_worker`, `BYPASSRLS`, fallback `DB_DSN`) with `S3_*`.
+`DB_WORKER_DSN` (`setjoin_worker`, `BYPASSRLS`) with `S3_*`.
 Legacy `blobs.ref_count` and `blob_cleanup_queue` were retired in `V293`. Per
 tick (bounded by a wall-clock tick budget and cooperative cancellation between
 items, never aborting mid-Tx 2B):
@@ -475,7 +485,7 @@ counters (#418), alongside the live WS/SSE lifecycle recordings.
 
 Push requires an explicit `DB_DIRECT_DSN`; a missing value cannot fall through
 to libpq defaults or use the request pool. Its process-local device snapshot
-uses `DB_WORKER_DSN` (fallback `DB_DSN`) for global reads, refreshes on demand
+uses `DB_WORKER_DSN` for global reads, refreshes on demand
 at five seconds and fails closed before its first successful snapshot. Keep Go's
 process-local caches running until Go is deleted; no shared-effect worker is
 transferred here. Production origin policy mirrors Go's `TLS_CERT_FILE` and `HTTP_MODE=proxy` test
@@ -623,10 +633,10 @@ DB_DSN and DB_DIRECT_DSN, reads configuration through the request credential and
 uses only the direct DSN for LISTEN. It refreshes on reconnect and joins on drain.
 Go keeps its own cache task. Native Drive, CalDAV, and CardDAV authenticate HTTP
 Basic natively (#355a) via `dav_auth::DavBasicAuth` (app passwords only, shared
-`ThreatGate` with `protocol="http"`, and `RuntimeGate::enforce_basic`), with
+`ThreatGate` with `protocol="http"`, and `PolicyGate::admit_with_denied_user`), with
 `PushIdentity::from_basic` minting 12 h Drive tokens; `Negotiate` is handled
-natively (#355b) via `DavBasicAuth::authenticate_negotiate` (`libgssapi` FFI +
-`RuntimeGate::enforce_kerberos`). (`dav_basic_auth` and `dav_negotiate_auth`
+natively (#355b) via `dav_auth::DavBasicAuth` (`libgssapi` FFI +
+`PolicyGate::admit_with_denied_user`). (`dav_basic_auth` and `dav_negotiate_auth`
 integration tests cover all runtime gates.)
 
 The link-protect oracle accepts GOFREE_LINKPROTECT_DNS_IP (loopback only;
@@ -647,7 +657,7 @@ ALPN selects the HTTP engine. Direct TLS overrides a trusted plaintext scheme he
 HTTP/2 `:authority` becomes Host before forwarding. TLS handshakes have a single 30s budget.
 
 `tls_runtime` starts `cert-monitor` only when explicitly selected, its Go copy is off,
-and the HTTPS listener is present. It uses `DB_WORKER_DSN` (fallback `DB_DSN`), never an
+and the HTTPS listener is present. It uses `DB_WORKER_DSN`, never an
 owner credential, probes the actual `ReloadingPem` served chain immediately then every 24h
 (picking up atomic PEM swaps on the next check), and cancels/drains on shutdown. TLS
 session resumption uses `rustls`'s built-in in-process `Ticketer` (`tls-ticket-keys` and
@@ -663,12 +673,21 @@ Shared authenticated runtime gates, cache lifecycle and DSN split (#405): [runti
 
 ## Terminal shared admission (#406)
 
+Gateway and protocol route construction receives the long-lived admission transaction
+factory from the runtime (#675). Each authenticated request uses its request pool and
+shared group membership subscription. Database-backed standalone startup obtains
+worker credentials from `DB_WORKER_DSN` and subscribes via `DB_DIRECT_DSN`.
+Attaching a worker to a route or its deploy wizard retains the factory's group
+resolver. Routes constructed without a subscribed factory read memberships on
+each request.
+
+
 The global CSRF rejection is native before route budgets/authentication, including
 when `GATEWAY_UPSTREAM` is unset. It uses `problem::middleware` (Go's sorted-map
 wire format), retaining the security headers and request ID. Safe methods bypass
 CSRF. `tests/authz_defer_recorded.rs` exercises the front-door HTTP seam.
 
-`RouteTable::with_admission` installs deployment-owned signature verification for
+`RouteTable::with_policy_gate` installs deployment-owned `PolicyGate` verification for
 native terminal authentication answers. `Intercept::requires_session` names the
 matched shapes wrapped by Go's `RequireAuth`; public/capability adapters retain
 their own authentication. Invalid/expired session credentials get Go's 401 problem
@@ -685,10 +704,11 @@ and requires the total Go proxy counter to remain zero. F21 is the standalone
 identity process. Corpus: `tests/conformance/authz-defer/invalid.json`.
 
 A signature-valid session is also checked against `guest_account_status` on the
-worker credential before any native adapter or route budget. A claimed guest with
-no satellite row, or an inactive/expired satellite, gets Go's unchallenged 401;
-a failed/bounded-out satellite read gets the gate's 503. The guest mismatch corpus
-pins this distinction from RequireAuth's challenged 401 across all gateway families.
+actor-bound request pool before any native adapter or route budget. A claimed guest
+with no satellite row (verified on JMAP as well), or an inactive/expired satellite,
+gets Go's unchallenged 401; a failed/bounded-out satellite read gets the gate's
+503. The guest mismatch corpus pins this distinction from RequireAuth's challenged
+401 across all gateway families.
 
 The satellite belt also runs on public matched adapters: a live guest is hidden
 with Go's plain-text 404 while the guest program is OFF, regardless of the token's
@@ -735,15 +755,17 @@ Positive cached or durable session revocations answer Go's sorted-map
 `session_revoked` problem after route budgeting. The durable predicate uses the
 verified uid/iat/jti/fam only and covers every gateway family (`denylist.json`).
 
-Deployment startup validates the feature-registry singleton before listening,
-matching frozen Go's toggle initialization refusal. Cold/nil session denylist
-state answers the exact runtime 401 only with CAE enabled; positive revocations
-remain authoritative first. Process-local refresh runs in both languages during
-migration. Other CA/device runtime work remains owned by #405.
+Deployment startup validates the feature-registry singleton and loads initial
+`session_revocations` before listening, refusing native startup on failure
+independent of CAE. In direct HTTP gate evaluation, cold/nil session denylist
+state answers the exact runtime 401; positive revocations remain authoritative
+first. Process-local refresh runs in both languages during migration. Other
+CA/device runtime work remains owned by #405.
 
 Fault corpora cover a worker guest probe blocked beyond one second (503 and
 same-process recovery), unavailable JWKS (challenged 401), missing registry
-(startup refusal), and a permission-failed startup denylist (CAE cold 401).
+(startup refusal), and a permission-failed startup denylist (native startup
+refusal independent of CAE; Go corpus records CAE cold 401).
 The crypto profile corpus exercises ES256, SM2, and retired-HS256 signatures on every gateway
 family plus a member read: all profiles reject `authserver-hmac-1` (`401`), standard accepts ES256/ignores SM2, and configured hybrid/smx accept SM2.
 
@@ -771,7 +793,7 @@ API mounts and registered legacy mutations pass through it before routing.
 `guest-dispatch.json` pins these boundaries, live disabled/expired satellites,
 and expired-JWT mux404/method405/legacy308 versus protected Chat401.
 
-Main pairs CatchallRoute::with_terminal_auth with RouteTable::with_admission.
+Main pairs CatchallRoute::with_terminal_auth with RouteTable::with_policy_gate.
 That builder admits user-scoped guests and lets already-gated public mux/alias
 outcomes finish locally. Its RequireAuth classification names only the outer
 Chat/Drive/Meet mounts. The existing injected with_auth builder retains its
@@ -1197,12 +1219,12 @@ requires `kerberos.enabled` + readable keytab (`kerberos.keytab`, fallback
 (dynamic `libgssapi` MIT krb5 FFI, `FILE:` keytab store, `KRB5` mech only), enforces single-burn
 `ThreatGate::intercept`, IP lockout escalation on bad SPNEGO (`record_ip_failure`), targeted
 account lockout (`check_account_lockout`), fail-closed guest refusal before `event='login'`,
-TOTP refusal, and `RuntimeGate::enforce_kerberos` (`Proof::kerberos`). Tests:
+TOTP refusal, and `PolicyGate::admit_with_denied_user` (`Proof::kerberos`). Tests:
 `tests/dav_negotiate_auth.rs`, `tests/delete_gate.rs`.
 
 ## Mark-and-Sweep S3 Blob GC (`src/blob_gc.rs`, #550)
 
-`src/blob_gc.rs` implements the `off|shadow|live` Mark-and-Sweep S3 Blob GC worker (`BLOB_GC_MODE` env override > worker-only `blob_gc_config.mode`, default `off`), fail-closed `BYPASSRLS` and `WORM_MODE` checks, Audit V3 `app.audit_hmac_key` propagation via `WorkerDatabase::connect_session()` / `SET LOCAL`, Shadow zero-deletion reconciliation (`blob_gc_shadow_reconcile`), and Live Two-Transaction Sweep (Tx 2A `blob_gc_claim_purging` + Tx 2B dedicated session with `8s` idle-in-tx timeout, per-`sha256` advisory lock, `<= 4s` bounded HTTP S3 DELETE, concurrency 1, circuit breaker, and graceful S3 403 Object Lock reversion). `src/blob_cleanup.rs` samples `GcMode` once per tick, drops its connection before invoking `BlobGcWorker::tick_with_mode`, runs Shadow before legacy cleanup, and disables legacy `process_cleanup_queue`/`retry_failed_reaps` while fencing bare 64-hex keys under `live`. Canonical S3 uploaders (`blobs.rs`, `jmap/upload.rs`, `chat_unfurl.rs`, `recovery.rs`, `platform_storage.rs`, `jmap/smime_outbound.rs`, `mailbox_io.rs`, `migration_runner/mod.rs`) serialize via `blob_gc_reactivate` / `blob_gc_register_and_reactivate`. See [blobs DOX](../../crates/domains/blobs/DOX.md) and `tests/blob_mark_and_sweep_gc.rs`.
+`src/blob_gc.rs` implements the `off|shadow|live` Mark-and-Sweep S3 Blob GC worker (`BLOB_GC_MODE` env override > worker-only `blob_gc_config.mode`, default `off`), fail-closed `BYPASSRLS` and `WORM_MODE` checks, Audit V3 `app.audit_hmac_key` propagation via the transaction preamble on `WorkerPool`, Shadow zero-deletion reconciliation (`blob_gc_shadow_reconcile`), and Live Two-Transaction Sweep (Tx 2A `blob_gc_claim_purging` + Tx 2B on a pooled worker transaction with `8s` idle-in-tx timeout, per-`sha256` advisory lock, `<= 4s` bounded HTTP S3 DELETE, concurrency 1, circuit breaker, and graceful S3 403 Object Lock reversion). `src/blob_cleanup.rs` samples `GcMode` once per tick, drops its connection before invoking `BlobGcWorker::tick_with_mode`, runs Shadow before legacy cleanup, and disables legacy `process_cleanup_queue`/`retry_failed_reaps` while fencing bare 64-hex keys under `live`. Canonical S3 uploaders (`blobs.rs`, `jmap/upload.rs`, `chat_unfurl.rs`, `recovery.rs`, `platform_storage.rs`, `jmap/smime_outbound.rs`, `mailbox_io.rs`, `migration_runner/mod.rs`) serialize via `blob_gc_reactivate` / `blob_gc_register_and_reactivate`. See [blobs DOX](../../crates/domains/blobs/DOX.md) and `tests/blob_mark_and_sweep_gc.rs`.
 
 ## Scope-keyed `SyncWakeupHub` and live `scope_revoked` detachment (#552)
 
@@ -1212,3 +1234,11 @@ TOTP refusal, and `RuntimeGate::enforce_kerberos` (`Proof::kerberos`). Tests:
 - **Priority control rail vs coalescing wakeup rail:** `ScopeRevoked` / `SessionRevoked` / `offline.wipe` flow on a dedicated cap-64 rail that closes with `CloseCode::Restart` on overflow (never dropping revocations), while `SyncWakeup` coalesces per-connection (`MAX(seq)` for `space`/`channel`, `0` for `mailbox`, `<= 64` `dataTypes`).
 - **Live revocation & `ResyncRequired`:** Reads `public.scope_revocations` (or `drive_access_invalidations`, ignoring grants and `tree_move`) on the worker pool and re-verifies live effective access before detaching (preventing spoofed or post-regrant revokes). `ListenEvent::ResyncRequired` replays missed `scope_revocations` rows and re-verifies every attached scope (fail-closed `CloseCode::Restart` on DB error).
 - **Guest SSE & retention:** `/jmap/eventsource` auto-attaches up to 512 authorized Chat channels and Drive spaces (`drive_user_has_space_access`), emits named `sync_wakeup` and priority `scope_revoked` events exempt from the 16-event per-channel cap, and `supervisor/schedule.rs::wave2_maintenance_tasks` registers `prune-scope-revocations` (`prune_scope_revocations(90)`, aligned `>=` Drive's 90-day floor) and `prune-chat-changes` (disjoint from `cron_catalog::CATALOG`'s `prune-changes-journal`; uniform `GREATEST(configured_offline_window_days, 30)` + high-water cap, advancing `sync_tombstone_floor`, `#553`). `GET /api/chat/channels/{id}/changes` serves monotonic `chat_changes_since` deltas with strict query parsing and `BZ011` → HTTP `409` `{"type":"cannotCalculateChanges"}`. Tests: `tests/sync_wakeup_hub.rs`, `tests/chat_changes_retention.rs`.
+
+## Live policy admission (#679)
+
+The gateway constructs one `PolicyRuntime` with the request pool, worker pool and process listener. Before spending a route rate-limit budget, the HTTP adapter checks the optional guest restriction. Protected routes receive a sealed `GateAdmission` in request extensions. Conditional Access adds `LimitedWeb(true)` to restricted requests. Device proof verification covers the external request path, query and bounded body. Attachment downloads use the current or previous transfer key.
+
+CalDAV, CardDAV and Drive native-token issuance pass their TLS, Basic, Negotiate or bearer context to the corresponding policy surface. DAV entitlement denials record the blocked access and return 403. Authentication challenges retain their protocol headers. The Agent credential surface uses the same configured policy runtime, including its country database. Human confirmation consumes the HTTP member admission attached by the gateway. The confirmation service rechecks current Agent policy before executing an approved action.
+
+JMAP WebSocket and EventSource handshakes use the shared gate and register active sessions with its denylist. Both transports reevaluate sessions and subscribed applications at a jittered 300-second interval. WebSocket also rechecks admission on inbound requests and before accepting scope attachments. The runtime owns revocation subscriptions and shuts them down when the listener drains.

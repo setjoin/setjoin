@@ -8,7 +8,7 @@ use setjoin_gateway::mail_security::MailSecurityRoute;
 use setjoin_gateway::{
     Body, BoxFuture, Config, Gateway, Intercept, RequestContext, RouteTable, TrustedProxies,
 };
-use setjoin_pg::ScopedExecutor;
+use setjoin_pg::{AppPool, WorkerPool};
 use std::{
     path::PathBuf,
     sync::Arc,
@@ -104,8 +104,8 @@ pub async fn status(case: &str) -> Result<(), BoxError> {
             let expires = format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z", t.year(), u8::from(t.month()), t.day(), t.hour(), t.minute(), t.second());
             (Some(setjoin_tls::PeerCertificate(CertificateDer::from(block.contents))), expires)
         };
-        let exec = ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 2).map_err(|e| e.0)?;
-        let worker = ScopedExecutor::from_dsn(&db.dsn, 2).map_err(|e| e.0)?;
+        let exec = AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 2).map_err(|e| e.0)?;
+        let worker = WorkerPool::from_dsn(&db.dsn, 2).map_err(|e| e.0)?;
         let route = MailSecurityRoute::new(exec, worker, Arc::new(common::recovery_keys()), "mailserver".into());
         let recording = std::env::var_os("GOFREE_RECORD_DIVFIX").is_some();
         let upstream_addr = setjoin_conformance::ports::address();
@@ -232,7 +232,7 @@ async fn tls_peer_status_with_roots(configured: bool, empty_roots: bool) -> Resu
         let verifier = if configured {
             let config = json!({"ca_bundle_path": folder.join(if empty_roots { "missing-ca.pem" } else { "cert.pem" }), "crl_paths": []}).to_string();
             owner.execute("INSERT INTO auth_methods(slug,name,enabled,config_json) VALUES('certificate','DIVFIX test',true,$1::text::jsonb) ON CONFLICT(slug) DO UPDATE SET enabled=true,config_json=excluded.config_json", &[&config]).await?;
-            let exec = ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 2).map_err(|e| e.0)?;
+            let exec = AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 2).map_err(|e| e.0)?;
             let _environment = if empty_roots { Some(RootEnvironment::empty(&folder)?) } else { None };
             setjoin_gateway::tls_runtime::client_verifier(Some(&exec)).await?
         } else {
@@ -243,8 +243,8 @@ async fn tls_peer_status_with_roots(configured: bool, empty_roots: bool) -> Resu
             "TLS_KEY_FILE" => Some(folder.join("key.pem").display().to_string()),
             _ => None,
         }, verifier)?.ok_or("missing TLS frontend")?;
-        let exec = ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 2).map_err(|e| e.0)?;
-        let worker = ScopedExecutor::from_dsn(&db.dsn, 2).map_err(|e| e.0)?;
+        let exec = AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 2).map_err(|e| e.0)?;
+        let worker = WorkerPool::from_dsn(&db.dsn, 2).map_err(|e| e.0)?;
         let route = MailSecurityRoute::new(exec, worker, Arc::new(common::recovery_keys()), "mailserver".into());
         let gateway = Gateway::new(Config { upstream: None, trusted_proxies: TrustedProxies::default(), upstream_header_timeout: Duration::from_secs(30), edge_limit: None }, RouteTable::proxy_all().with(route))?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;

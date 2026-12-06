@@ -5,7 +5,7 @@ use hyper::{Method, Request, Response};
 use serde::de::{MapAccess, Visitor};
 use serde_json::json;
 use setjoin_authz::token::KeySource;
-use setjoin_pg::{CommandOutcome, Rejection, ScopedExecutor};
+use setjoin_pg::{AppPool, CommandOutcome, Rejection, WorkerPool};
 use std::fmt;
 use std::sync::Arc;
 
@@ -61,9 +61,9 @@ async fn resolves_public(resolver: &dyn HostResolver, url: &str) -> bool {
 }
 
 pub struct IdentitySelfServiceRoute<K: KeySource + 'static> {
-    pub exec: ScopedExecutor,
+    pub exec: AppPool,
     /// Dedicated DB_WORKER_DSN pool for delegate-side ownership reads.
-    pub worker: ScopedExecutor,
+    pub worker: WorkerPool,
     pub keys: Arc<K>,
     pub issuer: String,
     /// Go-compatible webhook secret custody, shared with the delivery runtime.
@@ -71,6 +71,7 @@ pub struct IdentitySelfServiceRoute<K: KeySource + 'static> {
     pub migration_runner: Option<crate::migration::Runner>,
     /// Registration-time DNS check for webhook URLs (#547).
     pub webhook_resolver: Arc<dyn HostResolver>,
+    pub tx_factory: setjoin_authz::principals::TxFactory,
 }
 
 #[derive(Default)]
@@ -221,6 +222,7 @@ impl<K: KeySource + 'static> Intercept for IdentitySelfServiceRoute<K> {
         let webhook_codec = self.webhook_codec.clone();
         let migration_runner = self.migration_runner.clone();
         let resolver = self.webhook_resolver.clone();
+        let factory = self.tx_factory.clone();
         Box::pin(async move {
             let Some(operation) = crate::jmap::random() else {
                 return bare(503, "service unavailable", &c, "");
@@ -247,11 +249,6 @@ impl<K: KeySource + 'static> Intercept for IdentitySelfServiceRoute<K> {
             };
             let Some(auth) = admission else {
                 return bare(401, "Unauthorized", &c, &id);
-            };
-            let Some(factory) =
-                crate::policy_composition::tx_factory_from_executors(&exec, Some(&worker))
-            else {
-                return bare(503, "service unavailable", &c, &id);
             };
             let client_ip = c.identity.client_ip.to_string();
             let Ok(principal) = factory.mint_user_from_authorized(&auth, &client_ip).await else {
@@ -441,7 +438,9 @@ impl<K: KeySource + 'static> Intercept for IdentitySelfServiceRoute<K> {
                 let delegate_send_as_allowed = if !from.is_empty() {
                     let user_id = principal.user().get();
                     worker
-                        .read(
+                        .run_read_only_pipelined(
+                            None,
+                            None,
                             setjoin_identity::sql::SELF_SERVICE_L678.sql,
                             &[
                                 (&user_id, setjoin_pg::Type::INT8),
@@ -499,7 +498,12 @@ impl<K: KeySource + 'static> Intercept for IdentitySelfServiceRoute<K> {
                     (&target, setjoin_pg::Type::INT8),
                 ];
                 let allowed = worker
-                    .read(setjoin_identity::sql::SELF_SERVICE_L552.sql, params)
+                    .run_read_only_pipelined(
+                        None,
+                        None,
+                        setjoin_identity::sql::SELF_SERVICE_L552.sql,
+                        params,
+                    )
                     .await
                     .ok()
                     .and_then(|rows| rows.first().and_then(|r| r.try_get::<_, bool>(0).ok()))
@@ -513,19 +517,34 @@ impl<K: KeySource + 'static> Intercept for IdentitySelfServiceRoute<K> {
                     );
                 }
                 let managers = worker
-                    .read(setjoin_identity::sql::SELF_SERVICE_L559.sql, params)
+                    .run_read_only_pipelined(
+                        None,
+                        None,
+                        setjoin_identity::sql::SELF_SERVICE_L559.sql,
+                        params,
+                    )
                     .await
                     .ok()
                     .and_then(|rows| rows.first().and_then(|r| r.try_get::<_, String>(0).ok()))
                     .unwrap_or_else(|| "[]".into());
                 let reports = worker
-                    .read(setjoin_identity::sql::SELF_SERVICE_L560.sql, params)
+                    .run_read_only_pipelined(
+                        None,
+                        None,
+                        setjoin_identity::sql::SELF_SERVICE_L560.sql,
+                        params,
+                    )
                     .await
                     .ok()
                     .and_then(|rows| rows.first().and_then(|r| r.try_get::<_, String>(0).ok()))
                     .unwrap_or_else(|| "[]".into());
                 let user_json = worker
-                    .read(setjoin_identity::sql::SELF_SERVICE_L561.sql, params)
+                    .run_read_only_pipelined(
+                        None,
+                        None,
+                        setjoin_identity::sql::SELF_SERVICE_L561.sql,
+                        params,
+                    )
                     .await
                     .ok()
                     .and_then(|rows| rows.first().and_then(|r| r.try_get::<_, String>(0).ok()))

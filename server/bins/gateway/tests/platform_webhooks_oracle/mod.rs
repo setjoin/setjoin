@@ -17,7 +17,6 @@ use setjoin_gateway::{
     platform_webhooks::PlatformWebhooksRoute, Body, BoxFuture, Config, Gateway, Intercept,
     RequestContext, RouteTable, TrustedProxies,
 };
-use setjoin_pg::ScopedExecutor;
 use setjoin_platform::webhook_secret::SecretCodec;
 use std::sync::Arc;
 
@@ -677,14 +676,14 @@ async fn run_inner(action: &str, kind: &str) -> Result<(), BoxError> {
         let go = common::go_oracle::start_named(&db, s3, None, "gofree-plat4-http").await?;
         let recording = go.is_some();
         let patient = std::time::Duration::from_secs(30);
-        let exec = ScopedExecutor::from_dsn_with(
+        let exec = setjoin_pg::AppPool::from_dsn_with(
             db.app.as_deref().unwrap_or(&db.dsn),
             4,
             setjoin_pg::Timeouts { pool_wait: patient, create: patient, statement: patient },
         )
         .map_err(|e| e.0)?
         .with_audit_keys("22".repeat(32), String::new());
-        let worker_exec = ScopedExecutor::from_dsn_with(
+        let worker_exec = setjoin_pg::WorkerPool::from_dsn_with(
             &db.dsn,
             4,
             setjoin_pg::Timeouts { pool_wait: patient, create: patient, statement: patient },
@@ -692,7 +691,7 @@ async fn run_inner(action: &str, kind: &str) -> Result<(), BoxError> {
         .map_err(|e| e.0)?
         .with_audit_keys("22".repeat(32), String::new());
         let adapter = Probe {
-            inner: PlatformWebhooksRoute {
+            inner: PlatformWebhooksRoute { tx_factory: crate::common::tx_factory_with(&exec, &Some(&worker_exec)),
                 exec,
                 worker: Some(worker_exec),
                 keys: Arc::new(common::recovery_keys()),

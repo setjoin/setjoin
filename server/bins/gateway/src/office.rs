@@ -3,22 +3,29 @@ use http_body_util::BodyExt;
 // Office HTTP edge. Reducers resolve launch tokens and current file authority.
 use crate::{Body, BoxFuture, Intercept, RequestContext};
 use hyper::{Method, Request, Response};
-use setjoin_pg::ScopedExecutor;
+use setjoin_pg::{AppPool, WorkerPool};
 pub struct OfficeRoute {
-    exec: ScopedExecutor,
+    exec: AppPool,
     store: Option<std::sync::Arc<crate::recovery_worker::S3Store>>,
     proof: std::sync::Arc<crate::office_provider::ProofVerifier>,
+    tx_factory: setjoin_authz::principals::TxFactory,
 }
 impl OfficeRoute {
     pub fn new(
-        exec: ScopedExecutor,
+        exec: AppPool,
         store: Option<std::sync::Arc<crate::recovery_worker::S3Store>>,
     ) -> Self {
+        let tx_factory = setjoin_authz::principals::TxFactory::new(exec.clone());
         Self {
             exec,
             store,
             proof: std::sync::Arc::new(crate::office_provider::ProofVerifier::new()),
+            tx_factory,
         }
+    }
+    pub fn with_tx_factory(mut self, tx_factory: setjoin_authz::principals::TxFactory) -> Self {
+        self.tx_factory = tx_factory;
+        self
     }
     pub fn with_proof(mut self, proof: crate::office_provider::ProofVerifier) -> Self {
         self.proof = std::sync::Arc::new(proof);
@@ -36,15 +43,12 @@ impl Intercept for OfficeRoute {
             .any(|p| crate::inventory::path_score(p, r.uri().path()).is_some())
     }
     fn handle(&self, r: Request<Body>, c: RequestContext) -> BoxFuture<Response<Body>> {
-        let exec = self.exec.clone();
+        let _ = &self.exec;
+        let factory = self.tx_factory.clone();
         let store = self.store.clone();
         let proof = self.proof.clone();
         Box::pin(async move {
             let request_id = request_id(&r);
-            let Some(factory) = crate::policy_composition::tx_factory_from_executors(&exec, None)
-            else {
-                return problem(503, "service unavailable", &c, request_id.clone());
-            };
             match setjoin_office::wopi_enabled(&factory).await {
                 Ok(true) => {}
                 _ => return problem(404, "not found", &c, request_id.clone()),
@@ -653,11 +657,12 @@ async fn stage_chunk(
 }
 
 pub struct OfficeAdminRoute<K: setjoin_authz::token::KeySource + 'static> {
-    pub exec: ScopedExecutor,
-    pub worker: ScopedExecutor,
+    pub exec: AppPool,
+    pub worker: WorkerPool,
     pub keys: std::sync::Arc<K>,
     pub issuer: String,
     pub provider_client: Option<reqwest::Client>,
+    pub tx_factory: setjoin_authz::principals::TxFactory,
 }
 impl<K: setjoin_authz::token::KeySource + 'static> Intercept for OfficeAdminRoute<K> {
     fn requires_session(&self, _req: &Request<Body>) -> bool {
@@ -687,10 +692,11 @@ impl<K: setjoin_authz::token::KeySource + 'static> Intercept for OfficeAdminRout
     }
     fn handle(&self, r: Request<Body>, c: RequestContext) -> BoxFuture<Response<Body>> {
         let exec = self.exec.clone();
-        let worker = self.worker.clone();
+        let _ = &self.worker;
         let keys = self.keys.clone();
         let issuer = self.issuer.clone();
         let provider_client = self.provider_client.clone();
+        let factory = self.tx_factory.clone();
         Box::pin(async move {
             let request_id = request_id(&r);
             let verdict =
@@ -700,11 +706,6 @@ impl<K: setjoin_authz::token::KeySource + 'static> Intercept for OfficeAdminRout
                 Err(refusal) => return crate::deny::answer(refusal, r, &c).await,
             };
             let actor = auth.context();
-            let Some(factory) =
-                crate::policy_composition::tx_factory_from_executors(&exec, Some(&worker))
-            else {
-                return problem(503, "service unavailable", &c, request_id.clone());
-            };
             let client_ip = c.identity.client_ip.to_string();
             let is_read = matches!(*r.method(), Method::GET | Method::HEAD);
             let perm = if is_read {

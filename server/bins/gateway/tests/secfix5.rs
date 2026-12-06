@@ -10,7 +10,7 @@ use crate::common;
 use common::BoxError;
 use serde_json::json;
 use setjoin_conformance::{fixture, harness::Db};
-use setjoin_pg::{CommandOutcome, Rejection, ScopedExecutor};
+use setjoin_pg::{AppPool, CommandOutcome, Rejection};
 use tokio_postgres::Client;
 
 fn op() -> [u8; 16] {
@@ -29,7 +29,7 @@ fn op() -> [u8; 16] {
     out
 }
 
-async fn actor(exec: &ScopedExecutor, user: i64) -> Result<setjoin_authz::Authorized, BoxError> {
+async fn actor(exec: &AppPool, user: i64) -> Result<setjoin_authz::Authorized, BoxError> {
     let mut headers = hyper::HeaderMap::new();
     headers.insert("host", "mail.test".parse()?);
     headers.insert("origin", "http://mail.test".parse()?);
@@ -105,7 +105,8 @@ async fn cleanup(owner: &Client) -> Result<(), BoxError> {
 
 struct World {
     owner: Client,
-    exec: ScopedExecutor,
+    exec: AppPool,
+    worker: setjoin_pg::WorkerPool,
     a: fixture::Account,
     b: fixture::Account,
     scoped: fixture::Account,
@@ -126,9 +127,12 @@ async fn world(case: &str) -> Result<Option<World>, BoxError> {
     let scoped = fixture::account(&owner, "secfix5-scoped").await?;
     let global = fixture::account(&owner, "secfix5-global").await?;
     let exec = common::patient_exec(&db.dsn, 4)?.with_audit_keys("22".repeat(32), String::new());
+    let worker =
+        common::patient_worker(db.worker_dsn(), 4)?.with_audit_keys("22".repeat(32), String::new());
     Ok(Some(World {
         owner,
         exec,
+        worker,
         a,
         b,
         scoped,
@@ -228,8 +232,7 @@ async fn lockdown_console_is_confined_to_the_callers_reach() -> Result<(), BoxEr
             device(&w.owner, w.a.user, "own").await?,
             device(&w.owner, w.b.user, "foreign").await?,
         );
-        let factory = setjoin_gateway::policy_composition::tx_factory_from_executors(&w.exec, None)
-            .expect("tx_factory");
+        let factory = common::tx_factory(&w.exec, Some(&w.worker));
         let scoped = actor(&w.exec, w.scoped.user).await?;
         let global = actor(&w.exec, w.global.user).await?;
         let scoped_user = factory
@@ -351,9 +354,7 @@ async fn offline_devices_are_confined_to_the_callers_reach() -> Result<(), BoxEr
                 user_device(&w.owner, w.a.user, "appr", "approved").await?,
                 user_device(&w.owner, w.b.user, "appr", "approved").await?,
             );
-            let factory =
-                setjoin_gateway::policy_composition::tx_factory_from_executors(&w.exec, None)
-                    .expect("tx_factory");
+            let factory = common::tx_factory(&w.exec, Some(&w.worker));
             let scoped = actor(&w.exec, w.scoped.user).await?;
             let global = actor(&w.exec, w.global.user).await?;
             let scoped_user = factory
@@ -548,9 +549,7 @@ async fn quarantine_admin_actions_are_confined_to_the_callers_reach() -> Result<
         let (own, foreign) = (quarantine(&w.owner, &w.a, "own").await?, quarantine(&w.owner, &w.b, "foreign").await?);
         let scoped = actor(&w.exec, w.scoped.user).await?;
         let global = actor(&w.exec, w.global.user).await?;
-        let factory =
-            setjoin_gateway::policy_composition::tx_factory_from_executors(&w.exec, Some(&w.exec))
-                .ok_or_else(|| BoxError::from("tx_factory unavailable"))?;
+        let factory = common::tx_factory(&w.exec, Some(&w.worker));
         let scoped_admin = factory
             .mint_admin_from_authorized(&scoped, "127.0.0.1")
             .await
@@ -652,7 +651,7 @@ async fn quarantine_admin_actions_are_confined_to_the_callers_reach() -> Result<
         let resolve_admin = |proof: &setjoin_authz::principals::AdminPermissionProof,
                              target: i64,
                              reject: bool| {
-            let exec = w.exec.clone();
+            let worker = w.worker.clone();
             let actor_id = proof.actor().get();
             async move {
                 let contract = if reject {
@@ -660,10 +659,7 @@ async fn quarantine_admin_actions_are_confined_to_the_callers_reach() -> Result<
                 } else {
                     &setjoin_mail_security::sql::QUARANTINE_ADMIN_RELEASE
                 };
-                let pool = exec
-                    .try_worker_pool()
-                    .ok_or_else(|| BoxError::from("worker pool unavailable"))?;
-                let mut tx = pool
+                let mut tx = worker
                     .begin_read_write()
                     .await
                     .map_err(|e| BoxError::from(e.message))?;

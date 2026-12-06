@@ -957,60 +957,64 @@ pub async fn jmap_standin(
     let addr = listener.local_addr()?;
     Ok(Some((
         tokio::spawn(async move {
-        loop {
-            let Ok((stream, _)) = listener.accept().await else {
-                return;
-            };
-            let (want_path, want_auth, body) = (want_path.clone(), want_auth.clone(), body.clone());
-            tokio::spawn(async move {
-                let svc = service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
-                    let (want_path, want_auth, body) =
-                        (want_path.clone(), want_auth.clone(), body.clone());
-                    async move {
-                        let auth = req
-                            .headers()
-                            .get("authorization")
-                            .and_then(|v| v.to_str().ok())
-                            .unwrap_or("")
-                            .to_owned();
-                        let got_cookie = req
-                            .headers()
-                            .get("cookie")
-                            .and_then(|v| v.to_str().ok())
-                            .unwrap_or("")
-                            .to_owned();
-                        let path = req.uri().path().to_owned();
-                        let ok = auth == want_auth && (!cookie || got_cookie == "sid=trace-cookie");
-                        let mut response = hyper::Response::new(crate::common::full(""));
-                        if redirect && path == want_path {
-                            *response.status_mut() = hyper::StatusCode::FOUND;
-                            response
-                                .headers_mut()
-                                .insert("location", "/jmap/redirected.eml".parse().unwrap());
-                        } else if (redirect && path == "/jmap/redirected.eml" || path == want_path)
-                            && ok
-                        {
-                            match &body {
-                                Some(b) if status == 200 => {
-                                    response = hyper::Response::new(crate::common::full(b.clone()));
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let (want_path, want_auth, body) =
+                    (want_path.clone(), want_auth.clone(), body.clone());
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
+                        let (want_path, want_auth, body) =
+                            (want_path.clone(), want_auth.clone(), body.clone());
+                        async move {
+                            let auth = req
+                                .headers()
+                                .get("authorization")
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or("")
+                                .to_owned();
+                            let got_cookie = req
+                                .headers()
+                                .get("cookie")
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or("")
+                                .to_owned();
+                            let path = req.uri().path().to_owned();
+                            let ok =
+                                auth == want_auth && (!cookie || got_cookie == "sid=trace-cookie");
+                            let mut response = hyper::Response::new(crate::common::full(""));
+                            if redirect && path == want_path {
+                                *response.status_mut() = hyper::StatusCode::FOUND;
+                                response
+                                    .headers_mut()
+                                    .insert("location", "/jmap/redirected.eml".parse().unwrap());
+                            } else if (redirect && path == "/jmap/redirected.eml"
+                                || path == want_path)
+                                && ok
+                            {
+                                match &body {
+                                    Some(b) if status == 200 => {
+                                        response =
+                                            hyper::Response::new(crate::common::full(b.clone()));
+                                    }
+                                    _ => {
+                                        *response.status_mut() =
+                                            hyper::StatusCode::from_u16(status).unwrap()
+                                    }
                                 }
-                                _ => {
-                                    *response.status_mut() =
-                                        hyper::StatusCode::from_u16(status).unwrap()
-                                }
+                            } else {
+                                *response.status_mut() = hyper::StatusCode::NOT_FOUND;
                             }
-                        } else {
-                            *response.status_mut() = hyper::StatusCode::NOT_FOUND;
+                            Ok::<_, std::convert::Infallible>(response)
                         }
-                        Ok::<_, std::convert::Infallible>(response)
-                    }
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
                 });
-                let _ = hyper::server::conn::http1::Builder::new()
-                    .serve_connection(TokioIo::new(stream), svc)
-                    .await;
-            });
-        }
-    }),
+            }
+        }),
         addr,
     )))
 }

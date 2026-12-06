@@ -5,7 +5,7 @@ use http_body_util::{BodyExt, Full};
 use hyper::{Request, Response, StatusCode};
 use serde::Deserialize;
 use setjoin_authz::device::{DeviceRequest, DeviceResolver, VerifiedDevice};
-use setjoin_pg::{workers::WorkerDatabase, ScopedExecutor, Type};
+use setjoin_pg::{AppPool, Type, WorkerPool};
 use setjoin_static::telemetry::Report;
 use std::{
     collections::{BTreeMap, HashMap},
@@ -106,14 +106,28 @@ pub fn device_hmac_key_from_env() -> Vec<u8> {
         .into_bytes()
 }
 
+fn worker_pool() -> Option<WorkerPool> {
+    static POOL: OnceLock<Mutex<Option<(String, WorkerPool)>>> = OnceLock::new();
+    let dsn = std::env::var("DB_WORKER_DSN").ok()?;
+    let mut guard = POOL.get_or_init(Default::default).lock().ok()?;
+    if let Some((cached_dsn, pool)) = guard.as_ref() {
+        if cached_dsn == &dsn {
+            return Some(pool.clone());
+        }
+    }
+    let pool = WorkerPool::from_dsn(&dsn, 4).ok()?;
+    *guard = Some((dsn, pool.clone()));
+    Some(pool)
+}
+
 async fn insert_report(
-    db: &WorkerDatabase,
+    pool: &WorkerPool,
     device: &VerifiedDevice,
     report: &Report,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let usage = serde_json::to_string(&report.feature_usage)?;
-    db.connect()
-        .await?
+) -> Result<(), String> {
+    let usage = serde_json::to_string(&report.feature_usage).map_err(|e| e.to_string())?;
+    let mut tx = pool.begin_read_write().await.map_err(|e| e.message)?;
+    let res = tx
         .query(
             "INSERT INTO device_telemetry(device_id,app_version,os_version,crash_count,uptime_hours,feature_usage) \
              VALUES($1,$2,$3,$4,$5,$6::text::jsonb)",
@@ -126,18 +140,24 @@ async fn insert_report(
                 (&usage, Type::TEXT),
             ],
         )
-        .await?;
-    Ok(())
+        .await;
+    match res {
+        Ok(_) => tx.commit().await.map_err(|e| e.message),
+        Err(e) => {
+            let _ = tx.rollback().await;
+            Err(e.message)
+        }
+    }
 }
 
 pub async fn serve(
-    exec: &ScopedExecutor,
-    worker_exec: Option<&ScopedExecutor>,
+    app_pool: &AppPool,
+    worker: Option<&WorkerPool>,
     mut r: Request<Body>,
     c: &RequestContext,
     id: String,
 ) -> Response<Body> {
-    if crate::assist::feature_on(exec, "feature.device_telemetry").await != Some(true) {
+    if crate::assist::feature_on(app_pool, "feature.device_telemetry").await != Some(true) {
         return reply(204, None, c, id);
     }
     let Some(bytes) = body(&mut r).await else {
@@ -150,18 +170,18 @@ pub async fn serve(
         return reply(400, Some("device_id is required"), c, id);
     }
     let mut resolver = DeviceResolver::new(
-        exec.clone(),
+        app_pool.clone(),
         device_hmac_key_from_env(),
         setjoin_config_secret::CryptoProfile::parse(
             &std::env::var("CRYPTO_ALGORITHM_PROFILE").unwrap_or_default(),
         ),
     );
-    if let Some(w) = worker_exec {
-        resolver = resolver.with_worker(w.clone());
+    if let Some(admin) = worker.map(|wp| wp.admin_pool()) {
+        resolver = resolver.with_worker(admin);
     } else if let Ok(dsn) = std::env::var("DB_WORKER_DSN") {
         if !dsn.trim().is_empty() {
-            if let Ok(w) = ScopedExecutor::from_dsn(&dsn, 2) {
-                resolver = resolver.with_worker(w);
+            if let Ok(admin) = setjoin_pg::AdminWorkerPool::from_dsn(&dsn, 2) {
+                resolver = resolver.with_worker(admin);
             }
         }
     }
@@ -184,11 +204,9 @@ pub async fn serve(
     if !admitted(device.id()) {
         return reply(429, Some("rate limit exceeded"), c, id);
     }
-    let request = std::env::var("DB_DSN").unwrap_or_default();
-    let worker = std::env::var("DB_WORKER_DSN").ok();
     let inserted = async {
-        let db = WorkerDatabase::from_dsns(&request, worker.as_deref()).ok()?;
-        insert_report(&db, &device, &report).await.ok()
+        let pool = worker_pool()?;
+        insert_report(&pool, &device, &report).await.ok()
     }
     .await;
     if inserted.is_none() {

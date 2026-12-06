@@ -88,18 +88,18 @@ async fn health_alerts_on_ok_to_error_transitions() -> Result<(), BoxError> {
                 let dispatcher = hooks::unguarded(&db.dsn)?;
                 let alerts = HealthAlerts::new(dispatcher.clone());
                 let observer = alerts.observer();
-                let exec = setjoin_pg::ScopedExecutor::from_dsn(&db.dsn, 4).map_err(|e| e.0)?;
+                let exec = setjoin_pg::AppPool::from_dsn(&db.dsn, 4).map_err(|e| e.0)?;
                 for step in &steps {
                     match step.as_str() {
                         "public" => {
                             // Seed-plus-one-request seam: the public route drives the real
                             // tracker and signed dispatcher with Go absent.
-                            let table = setjoin_gateway::RouteTable::proxy_all().with(setjoin_gateway::surface::SurfaceRoute {
-                                exec: exec.clone(), worker: None, keys: std::sync::Arc::new(common::recovery_keys()),
+                            let table = setjoin_gateway::RouteTable::proxy_all().with({ let __tx_app = exec.clone(); setjoin_gateway::surface::SurfaceRoute { tx_factory: crate::common::tx_factory_with(&__tx_app, &None::<setjoin_pg::WorkerPool>),
+                                exec: __tx_app, worker: None, keys: std::sync::Arc::new(common::recovery_keys()),
                                 issuer: "mailserver".into(), config: std::sync::Arc::new(setjoin_gateway::surface::SurfaceConfig::from_env()),
                                 health: std::sync::Arc::new(HealthGate::new(false).with_alerts(observer.clone())),
                                 fallback: None, discovery: None,
-                            });
+                            } });
                             let gateway = setjoin_gateway::Gateway::new(setjoin_gateway::Config {
                                 upstream: None, trusted_proxies: setjoin_gateway::TrustedProxies::parse("")?,
                                 upstream_header_timeout: setjoin_gateway::proxy::DEFAULT_HEADER_TIMEOUT, edge_limit: None,
@@ -130,8 +130,8 @@ async fn health_alerts_on_ok_to_error_transitions() -> Result<(), BoxError> {
                                     &[&account.user, &role],
                                 )
                                 .await?;
-                            let factory = setjoin_gateway::policy_composition::tx_factory_from_executors(&exec, Some(&exec))
-                                .ok_or("tx factory")?;
+                            let alert_worker = common::patient_worker(&db.dsn, 2)?;
+                            let factory = common::tx_factory(&exec, Some(&alert_worker));
                             let token = common::recovery_token_with(account.user, json!({"admin": true}));
                             let mut headers = hyper::HeaderMap::new();
                             headers.insert("authorization", format!("Bearer {token}").parse()?);

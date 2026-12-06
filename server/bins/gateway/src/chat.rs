@@ -4,14 +4,15 @@ use http_body_util::BodyExt;
 use hyper::{Method, Request, Response, StatusCode};
 use serde::Deserialize;
 use setjoin_authz::token::KeySource;
-use setjoin_pg::ScopedExecutor;
+use setjoin_pg::{AppPool, WorkerPool};
 use std::sync::Arc;
 
 pub struct ChatRoute<K: KeySource + 'static> {
-    pub exec: ScopedExecutor,
-    pub worker: ScopedExecutor,
+    pub exec: AppPool,
+    pub worker: WorkerPool,
     pub keys: Arc<K>,
     pub issuer: String,
+    pub tx_factory: setjoin_authz::principals::TxFactory,
 }
 impl<K: KeySource + 'static> Intercept for ChatRoute<K> {
     fn requires_session(&self, _req: &Request<Body>) -> bool {
@@ -39,7 +40,12 @@ impl<K: KeySource + 'static> Intercept for ChatRoute<K> {
         })
     }
     fn handle(&self, mut r: Request<Body>, c: RequestContext) -> BoxFuture<Response<Body>> {
-        let (exec, keys, issuer) = (self.exec.clone(), self.keys.clone(), self.issuer.clone());
+        let (exec, keys, issuer, factory) = (
+            self.exec.clone(),
+            self.keys.clone(),
+            self.issuer.clone(),
+            self.tx_factory.clone(),
+        );
         let worker = self.worker.clone();
         Box::pin(async move {
             let is_list =
@@ -105,11 +111,6 @@ impl<K: KeySource + 'static> Intercept for ChatRoute<K> {
             let auth = match verdict {
                 Ok(auth) => auth,
                 Err(refusal) => return crate::deny::answer(refusal, r, &c).await,
-            };
-            let Some(factory) =
-                crate::policy_composition::tx_factory_from_executors(&exec, Some(&worker))
-            else {
-                return crate::mailboxes::bare(503, "service unavailable", &c, &request_id);
             };
             let client_ip = c.identity.client_ip.to_string();
             let Ok(principal) = factory.mint_user_from_authorized(&auth, &client_ip).await else {
@@ -371,7 +372,7 @@ impl<K: KeySource + 'static> Intercept for ChatRoute<K> {
 /// on the cross-tenant worker pool (without a separate `admin_audit_log` row).
 /// A missing channel is still a successful zero-row preset, as in frozen Go.
 async fn run_classification_knobs(
-    worker: &ScopedExecutor,
+    worker: &WorkerPool,
     proof: &setjoin_authz::principals::AdminPermissionProof,
     channel: i64,
     days: i32,
@@ -379,10 +380,7 @@ async fn run_classification_knobs(
     operation: [u8; 16],
 ) -> setjoin_pg::CommandOutcome<(), setjoin_pg::StatementFailure> {
     let op = setjoin_contracts::ids::OperationId(operation);
-    let Some(pool) = worker.try_worker_pool() else {
-        return setjoin_pg::CommandOutcome::RolledBack(setjoin_pg::Rejection::Unavailable);
-    };
-    let mut tx = match pool.begin_read_write().await {
+    let mut tx = match worker.begin_read_write().await {
         Ok(tx) => tx,
         Err(e) => {
             return setjoin_pg::CommandOutcome::RolledBack(setjoin_pg::Rejection::Statement(e));

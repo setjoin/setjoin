@@ -49,7 +49,10 @@ async fn fresh(env: &flows::Env, addr: std::net::SocketAddr, email: &str) -> Res
         .into_iter()
         .flatten()
         .filter_map(Value::as_str)
-        .find_map(|c| c.strip_prefix("access_token=").and_then(|s| s.split(';').next()))
+        .find_map(|c| {
+            c.strip_prefix("access_token=")
+                .and_then(|s| s.split(';').next())
+        })
         .ok_or("missing access_token cookie on swap callback")?;
     Ok(json!({"access_token": access}))
 }
@@ -83,7 +86,7 @@ async fn first_party_tokens_survive_the_rp_process_swap() {
             println!("RP-SWAP: Go/Rust accept each other's ES256 access and refresh credentials without key rotation");
         }
         let vector:Value=serde_json::from_slice(&std::fs::read(path)?)?;
-        let exec=setjoin_pg::ScopedExecutor::from_dsn(&std::env::var("DB_APP_DSN")?,4).unwrap();
+        let exec=setjoin_pg::AppPool::from_dsn(&std::env::var("DB_APP_DSN")?,4).unwrap();
         let keys=setjoin_authz::signing_keys::KeySet::load(&exec,fixture()["secret"].as_str().unwrap().as_bytes(),setjoin_config_secret::CryptoProfile::Standard).await?;
         for kind in ["access","refresh"]{
             use base64::Engine;

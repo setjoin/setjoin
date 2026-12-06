@@ -14,15 +14,7 @@ use std::{
 };
 use tokio::sync::watch;
 
-#[derive(Clone, Debug)]
-pub struct RevocationRow {
-    pub user_id: i64,
-    pub not_before: SystemTime,
-    /// `None` is Go's zero time: rolling-compatibility default of 31 days.
-    pub expires_at: Option<SystemTime>,
-    /// Only `all` revokes a password session; narrower scopes are ignored.
-    pub scope_all: bool,
-}
+pub use setjoin_authz::session_denylist::ProtocolRevocationRow as RevocationRow;
 
 /// Closing handle for one connection; the session loop watches it.
 pub type Closer = Arc<watch::Sender<bool>>;
@@ -188,6 +180,16 @@ impl ProtocolSessionRegistry {
         for conn in close {
             let _ = conn.send(true);
         }
+    }
+}
+
+impl setjoin_authz::session_denylist::ProtocolSessionSink for ProtocolSessionRegistry {
+    fn reconcile(&self, rows: &[RevocationRow]) {
+        self.reconcile(rows);
+    }
+
+    fn apply(&self, row: &RevocationRow) {
+        self.apply(row);
     }
 }
 

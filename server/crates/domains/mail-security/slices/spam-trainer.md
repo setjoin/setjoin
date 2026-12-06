@@ -62,4 +62,4 @@ The direct listener reconnects with bounded backoff; pending events survive
 reconnection, but missed PostgreSQL notifications are not replayed. Shutdown
 cancels the listener/flush futures and joins the owned worker task. The
 executable test `spam_trainer_startup` proves exact-name handover, real direct
-notification delivery after an owned LISTEN backend restart, a worker-credential-only save and listener cleanup.
+notification delivery both before and after an owned LISTEN backend restart, a worker-credential-only save and listener cleanup.

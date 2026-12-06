@@ -1,55 +1,23 @@
 //! Shared HTTP Basic (#355a) and Kerberos/SPNEGO Negotiate (#355b) credential
 //! verification for DAV and native Drive token routes.
-use crate::{runtime_access::RuntimeGate, Body, RequestContext};
+use crate::{http_gate::capture_device_proof_body, Body, RequestContext};
 use base64::{engine::general_purpose::STANDARD, Engine};
-use hyper::{HeaderMap, Request, Response};
+use hyper::{header, HeaderMap, Request, Response};
 use setjoin_authz::{
     auth_chain::Chain,
-    basic::{PasswordCache, Verified},
+    basic::PasswordCache,
     kerberos::KerberosValidator,
     policy_gate::{
-        self, BoxFuture as GateBoxFuture, GateDenial, GateThreatAction, GateThreatMeta,
-        ProtocolSurface, ThreatAdapter,
+        BoxFuture as GateBoxFuture, GateAdmission, GateCredential, GateDenial, GateRequest,
+        GateThreatAction, GateThreatMeta, PolicyGate, ProtocolSurface, ThreatAdapter,
     },
+    principals::{TxFactory, UserPrincipal},
+    token::{self, KeySource},
 };
-use setjoin_pg::ScopedExecutor;
 use setjoin_threat::{ConnectionMeta, ThreatAction, ThreatGate};
-use std::{
-    sync::{Arc, Mutex, OnceLock},
-    time::Duration,
-};
+use std::{sync::Arc, time::Duration};
 
-/// Resolve the pre-auth credential-lookup executor (`DB_WORKER_DSN` /
-/// `setjoin_worker`, `BYPASSRLS`) for `users`/`app_passwords` verification
-/// under `V288` `FORCE RLS`. Cached per distinct DSN string so production
-/// reuses one bounded pool while tests changing `DB_WORKER_DSN` never read a
-/// stale handle. Falls back to `fallback` when `DB_WORKER_DSN` is unset.
-fn pre_auth_executor(fallback: &ScopedExecutor) -> ScopedExecutor {
-    static CACHE: OnceLock<Mutex<Option<(String, ScopedExecutor)>>> = OnceLock::new();
-    let Ok(raw) = std::env::var("DB_WORKER_DSN") else {
-        return fallback.clone();
-    };
-    let dsn = raw.trim();
-    if dsn.is_empty() {
-        return fallback.clone();
-    }
-    let cache = CACHE.get_or_init(|| Mutex::new(None));
-    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((cached_dsn, exec)) = guard.as_ref() {
-        if cached_dsn == dsn {
-            return exec.clone();
-        }
-    }
-    match ScopedExecutor::from_dsn(dsn, 4) {
-        Ok(exec) => {
-            *guard = Some((dsn.to_owned(), exec.clone()));
-            exec
-        }
-        Err(_) => fallback.clone(),
-    }
-}
-
-struct ThreatBridge(Arc<dyn ThreatGate>);
+pub struct ThreatBridge(pub Arc<dyn ThreatGate>);
 
 impl ThreatBridge {
     fn to_meta(meta: &GateThreatMeta) -> ConnectionMeta {
@@ -130,7 +98,6 @@ pub struct DavBasicAuth {
     pub chain: Option<Arc<Chain>>,
     pub password_cache: Arc<PasswordCache>,
     pub threat: Option<Arc<dyn ThreatGate>>,
-    pub runtime: Option<Arc<dyn RuntimeGate>>,
     pub kerberos: Option<Arc<dyn KerberosValidator>>,
 }
 
@@ -140,151 +107,596 @@ impl Default for DavBasicAuth {
             chain: None,
             password_cache: Arc::new(PasswordCache::new()),
             threat: None,
-            runtime: None,
             kerberos: None,
         }
     }
 }
 
 impl DavBasicAuth {
-    /// Authenticate an `Authorization: Basic ...` header with the #355a policy
-    /// (app passwords only, guest/TOTP-account passwords refused), shared
-    /// `ThreatGate` (`protocol = "http"`), and `RuntimeGate::enforce_basic`.
-    pub async fn authenticate(
+    fn build_gate<K: KeySource + 'static>(
         &self,
-        exec: &ScopedExecutor,
-        r: &mut Request<Body>,
-        c: &RequestContext,
-    ) -> Result<Verified, Response<Body>> {
-        self.authenticate_surface(exec, ProtocolSurface::Http, r, c)
-            .await
+        tx_factory: &TxFactory,
+        keys: Arc<K>,
+        issuer: &str,
+    ) -> PolicyGate<K> {
+        let mut gate = PolicyGate::from_tx_factory(tx_factory.clone(), keys, issuer)
+            .with_password_cache(self.password_cache.clone())
+            .with_guest_allowlist(Arc::new(crate::http_gate::GatewayGuestAllowlist));
+        if let Some(chain) = &self.chain {
+            gate = gate.with_auth_chain(chain.clone());
+        }
+        if let Some(kerberos) = &self.kerberos {
+            gate = gate.with_kerberos(kerberos.clone());
+        }
+        if let Some(threat) = &self.threat {
+            gate = gate.with_threat(Arc::new(ThreatBridge(threat.clone())));
+        }
+        gate
     }
 
-    pub async fn authenticate_surface(
+    /// Admit a DAV request (`CalDav` / `CardDav`) exclusively via [`PolicyGate`].
+    #[allow(clippy::too_many_arguments)]
+    pub async fn admit_dav<K: KeySource + 'static>(
         &self,
-        exec: &ScopedExecutor,
+        gate: Option<&PolicyGate<K>>,
+        tx_factory: &TxFactory,
+        keys: &Arc<K>,
+        issuer: &str,
         surface: ProtocolSurface,
         r: &mut Request<Body>,
         c: &RequestContext,
-    ) -> Result<Verified, Response<Body>> {
-        let Some((email, secret)) = parse_basic_header(r.headers()) else {
-            return Err(crate::deny::unauthorized(r.headers(), c));
-        };
-        let Some(threat) = self.threat.as_ref() else {
-            if !self.chain.as_ref().is_none_or(|ch| ch.basic_allowed()) {
-                return Err(crate::deny::unauthorized(r.headers(), c));
+    ) -> Result<(setjoin_authz::Authorized, UserPrincipal), Response<Body>> {
+        let owned;
+        let gate = match gate {
+            Some(g) => g,
+            None => {
+                owned = self.build_gate(tx_factory, keys.clone(), issuer);
+                &owned
             }
-            return Err(crate::admission::problem(
-                r.headers(),
-                &c.identity,
-                503,
-                "service unavailable",
-            ));
         };
-        let ua = r
-            .headers()
-            .get(hyper::header::USER_AGENT)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
-        let bridge = ThreatBridge(threat.clone());
-        let client_ip = c.identity.client_ip.to_string();
-        let pre_auth = pre_auth_executor(exec);
-        let user = policy_gate::verify_basic_with_threat(
-            &pre_auth,
-            &self.password_cache,
-            self.chain.as_deref(),
-            &bridge,
-            surface,
-            &email,
-            &secret,
-            &client_ip,
-            ua,
-        )
-        .await
-        .map_err(|denial| match denial {
-            GateDenial::Unavailable(_) => {
-                crate::admission::problem(r.headers(), &c.identity, 503, "service unavailable")
+        let admission = match self
+            .run_surface_gate(gate, Some(tx_factory), surface, r, c)
+            .await
+        {
+            Ok(adm) => adm,
+            Err((denial, denied_user)) => {
+                return Err(map_dav_denial(surface, tx_factory, r, c, denial, denied_user).await);
             }
-            _ => crate::deny::unauthorized(r.headers(), c),
-        })?;
-        if let Some(key) = surface.org_switch_key() {
-            let unavailable = || {
-                crate::admission::problem(r.headers(), &c.identity, 503, "service unavailable")
-            };
-            let tx = crate::policy_composition::tx_factory_from_executors(exec, None)
-                .ok_or_else(unavailable)?;
-            if !setjoin_calendar::flag(&tx, key, false)
-                .await
-                .map_err(|_| unavailable())?
-            {
-                return Err(crate::admission::problem(
-                    r.headers(),
-                    &c.identity,
-                    404,
-                    "protocol disabled by administrator",
+        };
+        let auth = match admission.to_authorized(tx_factory.app_pool(), false).await {
+            Ok(auth) => auth,
+            Err(_) => {
+                let id = crate::jmap::reply::request_id(
+                    r.headers().get("x-request-id"),
+                    crate::jmap::random().unwrap_or([0; 16]),
+                );
+                return Err(crate::caldav::reply(
+                    500,
+                    String::new(),
+                    None,
+                    c.identity.proto,
+                    id,
                 ));
             }
-        }
-        if let Some(runtime) = &self.runtime {
-            if let Some(resp) = runtime.enforce_basic(r, c, user.user_id).await {
-                return Err(resp);
-            }
-        }
-        Ok(user)
-    }
-
-    /// Authenticate an `Authorization: Negotiate ...` header natively (#355b, #542)
-    /// via `PolicyGate`'s shared two-phase ThreatGate + SPNEGO verifier.
-    pub async fn authenticate_negotiate(
-        &self,
-        exec: &ScopedExecutor,
-        r: &mut Request<Body>,
-        c: &RequestContext,
-    ) -> Result<Verified, Response<Body>> {
-        if !has_scheme(r.headers(), b"Negotiate ") {
-            return Err(crate::deny::unauthorized(r.headers(), c));
-        }
-        if !self.chain.as_ref().is_some_and(|ch| ch.kerberos_allowed()) || self.kerberos.is_none() {
-            return Err(crate::deny::unauthorized(r.headers(), c));
-        }
-        let Some(threat) = self.threat.as_ref() else {
-            return Err(crate::admission::problem(
-                r.headers(),
-                &c.identity,
-                503,
-                "service unavailable",
+        };
+        let Ok(user_principal) = admission.mint_user(tx_factory).await else {
+            let id = crate::jmap::reply::request_id(
+                r.headers().get("x-request-id"),
+                crate::jmap::random().unwrap_or([0; 16]),
+            );
+            return Err(crate::caldav::reply(
+                500,
+                String::new(),
+                None,
+                c.identity.proto,
+                id,
             ));
         };
-        let client_ip = c.identity.client_ip.to_string();
+        Ok((auth, user_principal))
+    }
+
+    /// Admit a `DriveNativeToken` request exclusively via [`PolicyGate`].
+    pub async fn admit_drive_native<K: KeySource + 'static>(
+        &self,
+        gate: Option<&PolicyGate<K>>,
+        tx_factory: &TxFactory,
+        keys: &Arc<K>,
+        issuer: &str,
+        r: &mut Request<Body>,
+        c: &RequestContext,
+    ) -> Result<GateAdmission, Response<Body>> {
+        let owned;
+        let gate = match gate {
+            Some(g) => g,
+            None => {
+                owned = self.build_gate(tx_factory, keys.clone(), issuer);
+                &owned
+            }
+        };
+        let had_jwt = token::presented(r.headers()).is_some()
+            && !has_scheme(r.headers(), b"Basic ")
+            && !has_scheme(r.headers(), b"Negotiate ");
+        match self
+            .run_surface_gate(
+                gate,
+                Some(tx_factory),
+                ProtocolSurface::DriveNativeToken,
+                r,
+                c,
+            )
+            .await
+        {
+            Ok(adm) => Ok(adm),
+            Err((denial, _)) => Err(map_drive_native_denial(r, c, denial, had_jwt).await),
+        }
+    }
+
+    async fn run_surface_gate<K: KeySource + 'static>(
+        &self,
+        gate: &PolicyGate<K>,
+        tx_factory: Option<&TxFactory>,
+        surface: ProtocolSurface,
+        r: &mut Request<Body>,
+        c: &RequestContext,
+    ) -> Result<GateAdmission, (GateDenial, Option<UserPrincipal>)> {
+        let body_bytes = capture_device_proof_body(r).await;
+        let full_path = r
+            .uri()
+            .path_and_query()
+            .map_or("/", |pq| pq.as_str())
+            .to_owned();
+        let method = r.method().as_str().to_owned();
         let ua = r
             .headers()
-            .get(hyper::header::USER_AGENT)
+            .get(header::USER_AGENT)
             .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
-        let bridge = ThreatBridge(threat.clone());
-        let pre_auth = pre_auth_executor(exec);
-        let user = policy_gate::verify_negotiate_two_phase(
-            &pre_auth,
-            self.chain.as_deref(),
-            self.kerberos.as_deref(),
-            &bridge,
-            r.headers(),
-            &client_ip,
-            ua,
-        )
-        .await
-        .map_err(|denial| match denial {
-            GateDenial::Unavailable(_) => {
-                crate::admission::problem(r.headers(), &c.identity, 503, "service unavailable")
-            }
-            _ => crate::deny::unauthorized(r.headers(), c),
-        })?;
-        if let Some(runtime) = &self.runtime {
-            if let Some(resp) = runtime.enforce_kerberos(r, c, user.user_id).await {
-                return Err(resp);
+            .unwrap_or("")
+            .to_owned();
+        let headers = r.headers().clone();
+        let tls_active = c.identity.proto == "https";
+        let drive_path = surface == ProtocolSurface::DriveNativeToken;
+
+        let has_bearer = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|h| h.strip_prefix("Bearer ").is_some_and(|s| !s.is_empty()));
+        if let Some(raw_token) = token::presented(&headers) {
+            let req = GateRequest {
+                surface,
+                credential: GateCredential::Jwt {
+                    token: &raw_token,
+                    from_cookie: !has_bearer,
+                },
+                client_ip: c.identity.client_ip,
+                user_agent: &ua,
+                method: &method,
+                path: &full_path,
+                scheme: c.identity.proto,
+                allowed_origin_host: "",
+                production: false,
+                headers: Some(&headers),
+                body: body_bytes.as_deref(),
+                tls_active,
+                require_tls: false,
+                drive_path,
+                required_app: None,
+                now_secs: None,
+            };
+            match gate.admit_with_denied_user(&req, tx_factory).await {
+                Ok(adm) => return Ok(adm),
+                Err((GateDenial::InvalidCredential, _))
+                    if !has_bearer
+                        && (has_scheme(&headers, b"Negotiate ")
+                            || has_scheme(&headers, b"Basic ")) => {}
+                Err(err) => return Err(err),
             }
         }
-        Ok(user)
+
+        if has_scheme(&headers, b"Negotiate ") {
+            if !self.chain.as_ref().is_some_and(|ch| ch.kerberos_allowed()) || !gate.has_kerberos()
+            {
+                return Err((GateDenial::AuthMethodDisabled("kerberos"), None));
+            }
+            if !gate.has_threat() {
+                return Err((
+                    GateDenial::Unavailable("threat gate unavailable".into()),
+                    None,
+                ));
+            }
+            let req = GateRequest {
+                surface,
+                credential: GateCredential::Negotiate { headers: &headers },
+                client_ip: c.identity.client_ip,
+                user_agent: &ua,
+                method: &method,
+                path: &full_path,
+                scheme: c.identity.proto,
+                allowed_origin_host: "",
+                production: false,
+                headers: Some(&headers),
+                body: body_bytes.as_deref(),
+                tls_active,
+                require_tls: false,
+                drive_path,
+                required_app: None,
+                now_secs: None,
+            };
+            return gate.admit_with_denied_user(&req, tx_factory).await;
+        }
+
+        if has_scheme(&headers, b"Basic ") {
+            let Some((email, secret)) = parse_basic_header(&headers) else {
+                return Err((GateDenial::InvalidCredential, None));
+            };
+            if !gate.has_threat() {
+                if !self.chain.as_deref().is_none_or(Chain::basic_allowed) {
+                    return Err((GateDenial::AuthMethodDisabled("basic"), None));
+                }
+                return Err((
+                    GateDenial::Unavailable("threat gate unavailable".into()),
+                    None,
+                ));
+            }
+            let req = GateRequest {
+                surface,
+                credential: GateCredential::Password {
+                    email: &email,
+                    secret: &secret,
+                    run_dummy_hash: true,
+                },
+                client_ip: c.identity.client_ip,
+                user_agent: &ua,
+                method: &method,
+                path: &full_path,
+                scheme: c.identity.proto,
+                allowed_origin_host: "",
+                production: false,
+                headers: Some(&headers),
+                body: body_bytes.as_deref(),
+                tls_active,
+                require_tls: false,
+                drive_path,
+                required_app: None,
+                now_secs: None,
+            };
+            return gate.admit_with_denied_user(&req, tx_factory).await;
+        }
+
+        Err((GateDenial::InvalidCredential, None))
+    }
+}
+
+async fn map_dav_denial(
+    surface: ProtocolSurface,
+    tx: &TxFactory,
+    r: &Request<Body>,
+    c: &RequestContext,
+    denial: GateDenial,
+    denied_user: Option<UserPrincipal>,
+) -> Response<Body> {
+    match denial {
+        GateDenial::ThreatRejected { delay } => {
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            crate::deny::unauthorized(r.headers(), c)
+        }
+        GateDenial::InvalidCredential
+        | GateDenial::SpnegoFailed
+        | GateDenial::TotpRefused
+        | GateDenial::ThreatRateLimited
+        | GateDenial::AuthMethodDisabled(_)
+        | GateDenial::GuestRefused
+        | GateDenial::GuestNotFound
+        | GateDenial::AgentAccessDisabled
+        | GateDenial::GuestInactive
+        | GateDenial::MailboxBlocked
+        | GateDenial::NoPrimaryMailbox
+        | GateDenial::DeviceBoundRefused
+        | GateDenial::MalformedSyntax(_) => crate::deny::unauthorized(r.headers(), c),
+        GateDenial::SessionRevoked => {
+            crate::deny::native_or_unauthorized(crate::deny::Refusal::Revoked, r.headers(), c)
+        }
+        GateDenial::DenylistUnavailable => crate::http_gate::policy_response(
+            r,
+            c,
+            hyper::StatusCode::UNAUTHORIZED,
+            crate::problem::middleware(
+                401,
+                "session_revoked",
+                "Session verification unavailable — re-authenticate.",
+            ),
+            false,
+            false,
+        ),
+        GateDenial::TokenBindingFailed => crate::http_gate::policy_response(
+            r,
+            c,
+            hyper::StatusCode::UNAUTHORIZED,
+            crate::problem::runtime_binding(),
+            false,
+            false,
+        ),
+        GateDenial::SignInFrequencyExpired => crate::http_gate::policy_response(
+            r,
+            c,
+            hyper::StatusCode::UNAUTHORIZED,
+            crate::problem::middleware(
+                401,
+                "sign_in_frequency",
+                "Session expired — re-authenticate.",
+            ),
+            true,
+            false,
+        ),
+        GateDenial::DeviceComplianceFailed { title, detail } => crate::http_gate::policy_response(
+            r,
+            c,
+            hyper::StatusCode::FORBIDDEN,
+            crate::problem::middleware(403, &title, &detail),
+            false,
+            false,
+        ),
+        GateDenial::DeviceRevoked => {
+            let body = format!(
+                "{{\"detail\":{},\"status\":403,\"title\":\"Forbidden\"}}\n",
+                crate::problem::go_string(
+                    "This device's access has been revoked. Contact your administrator."
+                )
+            );
+            crate::http_gate::policy_response(r, c, hyper::StatusCode::FORBIDDEN, body, false, true)
+        }
+        GateDenial::DeviceLockdown => {
+            let body = format!(
+                "{{\"code\":\"BZ095\",\"detail\":{},\"status\":403,\"title\":\"Forbidden\"}}\n",
+                crate::problem::go_string("device not enrolled — contact your administrator")
+            );
+            crate::http_gate::policy_response(r, c, hyper::StatusCode::FORBIDDEN, body, false, true)
+        }
+        GateDenial::PolicyBlocked {
+            reason,
+            remediation,
+            terms_id,
+            ..
+        } => crate::http_gate::policy_response(
+            r,
+            c,
+            hyper::StatusCode::FORBIDDEN,
+            crate::problem::runtime_block(&reason, &remediation, terms_id),
+            false,
+            false,
+        ),
+        GateDenial::StepUpRequired { reason, .. } => crate::http_gate::policy_response(
+            r,
+            c,
+            hyper::StatusCode::UNAUTHORIZED,
+            crate::problem::middleware(401, "step_up_required", &reason),
+            true,
+            false,
+        ),
+        GateDenial::EntitlementDenied(_) => {
+            let client_ip = c.identity.client_ip.to_string();
+            if let Some(user_principal) = denied_user {
+                match surface {
+                    ProtocolSurface::CalDav => {
+                        let _ =
+                            setjoin_calendar::dav::blocked_audit(tx, &user_principal, &client_ip)
+                                .await;
+                    }
+                    ProtocolSurface::CardDav => {
+                        let _ = setjoin_calendar::carddav::blocked_audit(
+                            tx,
+                            &user_principal,
+                            &client_ip,
+                        )
+                        .await;
+                    }
+                    _ => {}
+                }
+            }
+            let id = crate::jmap::reply::request_id(
+                r.headers().get("x-request-id"),
+                crate::jmap::random().unwrap_or([0; 16]),
+            );
+            let instance =
+                crate::guests_input::go_utf8(&crate::inventory::unescape(r.uri().path()));
+            let body = crate::problem::Problem::new(
+                403,
+                "Access to this application is not permitted for your account.",
+            )
+            .kind("https://setjoin.com/errors/forbidden")
+            .instance(&instance)
+            .body();
+            let mut response = crate::caldav::reply(
+                403,
+                body,
+                Some("application/problem+json"),
+                c.identity.proto,
+                id,
+            );
+            if let Ok(language) = crate::chat_channels::problem_language(r.headers()).parse() {
+                response.headers_mut().insert("content-language", language);
+            }
+            response
+        }
+        GateDenial::CsrfOrOriginRejected => crate::http_gate::policy_response(
+            r,
+            c,
+            hyper::StatusCode::FORBIDDEN,
+            crate::problem::middleware(403, "csrf_failed", "CSRF validation failed"),
+            false,
+            false,
+        ),
+        GateDenial::EdgeRateLimited => {
+            crate::jmap::limit::rate_limited(r.headers().get("x-request-id"))
+        }
+        GateDenial::ProtocolDisabled(_) => crate::http_gate::protocol_disabled(r, c),
+        GateDenial::TlsRequired | GateDenial::Unavailable(_) => {
+            crate::http_gate::problem(r.headers(), &c.identity, 503, "service unavailable")
+        }
+    }
+}
+
+async fn map_drive_native_denial(
+    r: &Request<Body>,
+    c: &RequestContext,
+    denial: GateDenial,
+    is_jwt: bool,
+) -> Response<Body> {
+    match denial {
+        GateDenial::ThreatRejected { delay } => {
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            crate::deny::unauthorized(r.headers(), c)
+        }
+        GateDenial::CsrfOrOriginRejected => crate::http_gate::policy_response(
+            r,
+            c,
+            hyper::StatusCode::FORBIDDEN,
+            crate::problem::middleware(403, "csrf_failed", "CSRF validation failed"),
+            false,
+            false,
+        ),
+        GateDenial::DeviceBoundRefused => crate::http_gate::policy_response(
+            r,
+            c,
+            hyper::StatusCode::FORBIDDEN,
+            crate::problem::Problem::new(
+                403,
+                "native tokens are unavailable to device-bound sessions",
+            )
+            .body(),
+            false,
+            false,
+        ),
+        GateDenial::GuestNotFound | GateDenial::AgentAccessDisabled | GateDenial::GuestRefused => {
+            if is_jwt {
+                crate::http_gate::not_found(r.headers(), &c.identity)
+            } else {
+                crate::deny::unauthorized(r.headers(), c)
+            }
+        }
+        GateDenial::GuestInactive => {
+            crate::http_gate::problem(r.headers(), &c.identity, 401, "Unauthorized")
+        }
+        GateDenial::SessionRevoked => crate::http_gate::policy_response(
+            r,
+            c,
+            hyper::StatusCode::UNAUTHORIZED,
+            crate::problem::middleware(
+                401,
+                "session_revoked",
+                "Session has been revoked. Sign in again.",
+            ),
+            false,
+            false,
+        ),
+        GateDenial::DenylistUnavailable => crate::http_gate::policy_response(
+            r,
+            c,
+            hyper::StatusCode::UNAUTHORIZED,
+            crate::problem::middleware(
+                401,
+                "session_revoked",
+                "Session verification unavailable — re-authenticate.",
+            ),
+            false,
+            false,
+        ),
+        GateDenial::TokenBindingFailed => crate::http_gate::policy_response(
+            r,
+            c,
+            hyper::StatusCode::UNAUTHORIZED,
+            crate::problem::runtime_binding(),
+            false,
+            false,
+        ),
+        GateDenial::SignInFrequencyExpired => crate::http_gate::policy_response(
+            r,
+            c,
+            hyper::StatusCode::UNAUTHORIZED,
+            crate::problem::middleware(
+                401,
+                "sign_in_frequency",
+                "Session expired — re-authenticate.",
+            ),
+            true,
+            false,
+        ),
+        GateDenial::DeviceComplianceFailed { title, detail } => crate::http_gate::policy_response(
+            r,
+            c,
+            hyper::StatusCode::FORBIDDEN,
+            crate::problem::middleware(403, &title, &detail),
+            false,
+            false,
+        ),
+        GateDenial::DeviceRevoked => {
+            let body = format!(
+                "{{\"detail\":{},\"status\":403,\"title\":\"Forbidden\"}}\n",
+                crate::problem::go_string(
+                    "This device's access has been revoked. Contact your administrator."
+                )
+            );
+            crate::http_gate::policy_response(r, c, hyper::StatusCode::FORBIDDEN, body, false, true)
+        }
+        GateDenial::DeviceLockdown => {
+            let body = format!(
+                "{{\"code\":\"BZ095\",\"detail\":{},\"status\":403,\"title\":\"Forbidden\"}}\n",
+                crate::problem::go_string("device not enrolled — contact your administrator")
+            );
+            crate::http_gate::policy_response(r, c, hyper::StatusCode::FORBIDDEN, body, false, true)
+        }
+        GateDenial::PolicyBlocked {
+            reason,
+            remediation,
+            terms_id,
+            ..
+        } => crate::http_gate::policy_response(
+            r,
+            c,
+            hyper::StatusCode::FORBIDDEN,
+            crate::problem::runtime_block(&reason, &remediation, terms_id),
+            false,
+            false,
+        ),
+        GateDenial::StepUpRequired { reason, .. } => crate::http_gate::policy_response(
+            r,
+            c,
+            hyper::StatusCode::UNAUTHORIZED,
+            crate::problem::middleware(401, "step_up_required", &reason),
+            true,
+            false,
+        ),
+        GateDenial::EntitlementDenied(_) => crate::http_gate::policy_response(
+            r,
+            c,
+            hyper::StatusCode::FORBIDDEN,
+            crate::problem::Problem::new(
+                403,
+                "Access to this application is not permitted for your account.",
+            )
+            .kind("https://setjoin.com/errors/forbidden")
+            .body(),
+            false,
+            false,
+        ),
+        GateDenial::EdgeRateLimited => {
+            crate::jmap::limit::rate_limited(r.headers().get("x-request-id"))
+        }
+        GateDenial::ProtocolDisabled(_) => crate::http_gate::protocol_disabled(r, c),
+        GateDenial::TlsRequired | GateDenial::Unavailable(_) => {
+            crate::http_gate::problem(r.headers(), &c.identity, 503, "service unavailable")
+        }
+        GateDenial::InvalidCredential
+        | GateDenial::SpnegoFailed
+        | GateDenial::TotpRefused
+        | GateDenial::ThreatRateLimited
+        | GateDenial::AuthMethodDisabled(_)
+        | GateDenial::MailboxBlocked
+        | GateDenial::NoPrimaryMailbox
+        | GateDenial::MalformedSyntax(_) => crate::deny::unauthorized(r.headers(), c),
     }
 }
 

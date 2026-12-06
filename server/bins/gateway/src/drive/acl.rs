@@ -273,8 +273,9 @@ enum Reply {
 pub(super) async fn handle<K: KeySource + 'static>(
     mut r: Request<Body>,
     c: RequestContext,
-    exec: ScopedExecutor,
-    worker: ScopedExecutor,
+    exec: AppPool,
+    worker: WorkerPool,
+    factory: setjoin_authz::principals::TxFactory,
     keys: Arc<K>,
     issuer: String,
 ) -> Response<Body> {
@@ -296,9 +297,6 @@ pub(super) async fn handle<K: KeySource + 'static>(
         path: &path,
         c: &c,
         id: id.clone(),
-    };
-    let Some(factory) = crate::policy_composition::tx_factory_from_executors(&exec, None) else {
-        return problem(503, "service unavailable", None, &c, id);
     };
     let flag = |key: &'static str| {
         let factory = factory.clone();
@@ -338,22 +336,15 @@ pub(super) async fn handle<K: KeySource + 'static>(
                 Err(_) => return ctx.problem(500, "request failed"),
             };
             let actor = user.user().get();
-            let result = match worker.try_worker_pool() {
-                Some(wp) => match wp.begin_repeatable_read_only().await {
-                    Ok(mut tx) => {
-                        let rows = tx
-                            .query_contract(&dsql::ACL_SUBJECTS, &[&actor, &node, &q, &groups])
-                            .await;
-                        let _ = tx.rollback().await;
-                        rows.and_then(|rows| dc::parse_subjects(&rows))
-                    }
-                    Err(e) => Err(e),
-                },
-                None => Err(StatementFailure {
-                    sqlstate: None,
-                    hint: None,
-                    message: "worker pool unavailable".into(),
-                }),
+            let result = match worker.begin_repeatable_read_only().await {
+                Ok(mut tx) => {
+                    let rows = tx
+                        .query_contract(&dsql::ACL_SUBJECTS, &[&actor, &node, &q, &groups])
+                        .await;
+                    let _ = tx.rollback().await;
+                    rows.and_then(|rows| dc::parse_subjects(&rows))
+                }
+                Err(e) => Err(e),
             };
             match result {
                 Ok(rows) => ctx.status(200, subjects_json(&rows)),
@@ -621,22 +612,15 @@ pub(super) async fn handle<K: KeySource + 'static>(
                 Err(e) => return e,
             };
             let actor = user.user().get();
-            let result = match worker.try_worker_pool() {
-                Some(wp) => match wp.begin_repeatable_read_only().await {
-                    Ok(mut tx) => {
-                        let rows = tx
-                            .query_contract(&dsql::FOLDER_ADMINS, &[&actor, &node])
-                            .await;
-                        let _ = tx.rollback().await;
-                        rows.and_then(|rows| dc::parse_folder_admins(&rows))
-                    }
-                    Err(e) => Err(e),
-                },
-                None => Err(StatementFailure {
-                    sqlstate: None,
-                    hint: None,
-                    message: "worker pool unavailable".into(),
-                }),
+            let result = match worker.begin_repeatable_read_only().await {
+                Ok(mut tx) => {
+                    let rows = tx
+                        .query_contract(&dsql::FOLDER_ADMINS, &[&actor, &node])
+                        .await;
+                    let _ = tx.rollback().await;
+                    rows.and_then(|rows| dc::parse_folder_admins(&rows))
+                }
+                Err(e) => Err(e),
             };
             match result {
                 Ok(Some(rows)) => ctx.status(200, folder_admins_json(&rows)),

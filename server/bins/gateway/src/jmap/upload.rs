@@ -30,9 +30,7 @@ impl<K: KeySource> JmapCommands<K> {
         let Some(account_id) = account.parse::<i64>().ok().filter(|n| *n > 0) else {
             return fail(400, "accountNotFound", "invalid accountId");
         };
-        let Some(tx) = self.tx_factory() else {
-            return fail(500, "serverFail", "upload failed");
-        };
+        let tx = &self.tx_factory;
         let Ok(user) = tx
             .mint_user_from_authorized(authorized, &ctx.identity.client_ip.to_string())
             .await

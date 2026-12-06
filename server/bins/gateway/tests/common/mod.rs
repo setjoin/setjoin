@@ -36,18 +36,43 @@ use tokio::net::TcpListener;
 
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
-/// The identity source rows and `feature.identity_*` toggles as a case found them. The AD and
-/// LDAP oracles force a paused baseline for their own cases; they must hand the global rows
-/// back (the seeded `legacy:ad` is active), or every later suite sees a polluted inventory (#421).
+/// Load the assigned worker database's session revocations before admitting test requests.
 pub async fn loaded_denylist(
     db: &setjoin_conformance::harness::Db,
-) -> Result<Arc<setjoin_gateway::workers::SessionDenylist>, BoxError> {
-    let worker_db = setjoin_pg::workers::WorkerDatabase::new(&db.dsn)?;
-    let denylist = Arc::new(setjoin_gateway::workers::SessionDenylist::new(worker_db));
+) -> Result<Arc<setjoin_authz::session_denylist::SessionDenylist>, BoxError> {
+    let worker_db = setjoin_pg::AdminWorkerPool::from_dsn(db.worker_dsn(), 2)?;
+    let denylist = Arc::new(setjoin_authz::session_denylist::SessionDenylist::new(worker_db));
     denylist.refresh_once().await?;
     Ok(denylist)
 }
 
+/// Wire the route's DAV credential adapters to its worker-backed revocation view.
+pub fn dav_policy_gate<K: setjoin_authz::token::KeySource + 'static>(
+    tx: &setjoin_authz::principals::TxFactory,
+    keys: Arc<K>,
+    issuer: &str,
+    basic: &setjoin_gateway::dav_auth::DavBasicAuth,
+    denylist: Arc<setjoin_authz::session_denylist::SessionDenylist>,
+) -> Arc<setjoin_authz::policy_gate::PolicyGate<K>> {
+    let mut gate = setjoin_authz::policy_gate::PolicyGate::from_tx_factory(tx.clone(), keys, issuer)
+        .with_password_cache(basic.password_cache.clone())
+        .with_guest_allowlist(Arc::new(setjoin_gateway::http_gate::GatewayGuestAllowlist))
+        .with_denylist(denylist);
+    if let Some(chain) = &basic.chain {
+        gate = gate.with_auth_chain(chain.clone());
+    }
+    if let Some(kerberos) = &basic.kerberos {
+        gate = gate.with_kerberos(kerberos.clone());
+    }
+    if let Some(threat) = &basic.threat {
+        gate = gate.with_threat(Arc::new(setjoin_gateway::dav_auth::ThreatBridge(threat.clone())));
+    }
+    Arc::new(gate)
+}
+
+/// The identity source rows and `feature.identity_*` toggles as a case found them. The AD and
+/// LDAP oracles force a paused baseline for their own cases; they must hand the global rows
+/// back (the seeded `legacy:ad` is active), or every later suite sees a polluted inventory (#421).
 pub async fn identity_baseline_save(
     c: &tokio_postgres::Client,
 ) -> Result<(String, String), BoxError> {
@@ -86,9 +111,24 @@ pub async fn identity_baseline_restore(
 /// The adapters' default 1 s pool wait / 2 s statement deadline forwards the request
 /// to Go on a loaded host and masquerades as a parity failure (#368, #421). Only the
 /// deadlines are widened; every assertion is unchanged.
-pub fn patient_exec(dsn: &str, size: usize) -> Result<setjoin_pg::ScopedExecutor, BoxError> {
+pub fn patient_exec(dsn: &str, size: usize) -> Result<setjoin_pg::AppPool, BoxError> {
     let patient = std::time::Duration::from_secs(30);
-    Ok(setjoin_pg::ScopedExecutor::from_dsn_with(
+    Ok(setjoin_pg::AppPool::from_dsn_with(
+        dsn,
+        size,
+        setjoin_pg::Timeouts {
+            pool_wait: patient,
+            create: patient,
+            statement: patient,
+        },
+    )
+    .map_err(|e| e.0)?)
+}
+
+#[allow(dead_code)]
+pub fn patient_worker(dsn: &str, size: usize) -> Result<setjoin_pg::WorkerPool, BoxError> {
+    let patient = std::time::Duration::from_secs(30);
+    Ok(setjoin_pg::WorkerPool::from_dsn_with(
         dsn,
         size,
         setjoin_pg::Timeouts {
@@ -441,4 +481,49 @@ pub fn golden_doc(
         return security_expected(family, baseline, &doc);
     }
     serde_json::from_slice(&std::fs::read(baseline).unwrap()).unwrap()
+}
+
+#[allow(dead_code)]
+pub trait AsWorkerExec {
+    fn as_worker_exec(&self) -> Option<&setjoin_pg::WorkerPool>;
+}
+
+impl AsWorkerExec for setjoin_pg::WorkerPool {
+    fn as_worker_exec(&self) -> Option<&setjoin_pg::WorkerPool> {
+        Some(self)
+    }
+}
+
+impl AsWorkerExec for &setjoin_pg::WorkerPool {
+    fn as_worker_exec(&self) -> Option<&setjoin_pg::WorkerPool> {
+        Some(*self)
+    }
+}
+
+impl<T: AsWorkerExec> AsWorkerExec for Option<T> {
+    fn as_worker_exec(&self) -> Option<&setjoin_pg::WorkerPool> {
+        self.as_ref().and_then(AsWorkerExec::as_worker_exec)
+    }
+}
+
+/// Derive a test-scoped [`setjoin_authz::principals::TxFactory`] from test
+/// pools so routes constructed directly in tests receive an explicit
+/// `TxFactory` rather than building one per request.
+#[allow(dead_code)]
+pub fn tx_factory(
+    app: &setjoin_pg::AppPool,
+    worker: Option<&setjoin_pg::WorkerPool>,
+) -> setjoin_authz::principals::TxFactory {
+    setjoin_authz::principals::TxFactory::without_listener(
+        app.clone(),
+        worker.map(setjoin_pg::WorkerPool::admin_pool),
+    )
+}
+
+#[allow(dead_code)]
+pub fn tx_factory_with<W: AsWorkerExec>(
+    app: &setjoin_pg::AppPool,
+    worker: &W,
+) -> setjoin_authz::principals::TxFactory {
+    tx_factory(app, worker.as_worker_exec())
 }

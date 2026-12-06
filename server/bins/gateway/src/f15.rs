@@ -6,19 +6,21 @@ use crate::{
 };
 use hyper::{Request, Response};
 use setjoin_authz::token::KeySource;
-use setjoin_pg::ScopedExecutor;
+use setjoin_pg::{AppPool, WorkerPool};
 use std::sync::Arc;
 pub struct F15Config<K: KeySource> {
-    pub exec: ScopedExecutor,
-    pub worker: ScopedExecutor,
+    pub exec: AppPool,
+    pub worker: WorkerPool,
     pub keys: Arc<K>,
     pub issuer: String,
     pub store: Option<Arc<S3Store>>,
+    pub tx_factory: setjoin_authz::principals::TxFactory,
 }
 impl<K: KeySource> F15Config<K> {
     pub fn from_env(
-        exec: ScopedExecutor,
-        worker: ScopedExecutor,
+        exec: AppPool,
+        worker: WorkerPool,
+        tx_factory: setjoin_authz::principals::TxFactory,
         keys: Arc<K>,
         issuer: String,
     ) -> Result<Self, String> {
@@ -36,6 +38,7 @@ impl<K: KeySource> F15Config<K> {
             keys,
             issuer,
             store,
+            tx_factory,
         })
     }
 }
@@ -46,13 +49,14 @@ pub struct F15Route<K: KeySource + 'static> {
 impl<K: KeySource + 'static> F15Route<K> {
     pub fn new(c: F15Config<K>) -> Self {
         Self {
-            wopi: OfficeRoute::new(c.exec.clone(), c.store),
+            wopi: OfficeRoute::new(c.exec.clone(), c.store).with_tx_factory(c.tx_factory.clone()),
             admin: OfficeAdminRoute {
                 exec: c.exec,
                 worker: c.worker,
                 keys: c.keys,
                 issuer: c.issuer,
                 provider_client: None,
+                tx_factory: c.tx_factory,
             },
         }
     }

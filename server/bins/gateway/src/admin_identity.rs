@@ -8,14 +8,15 @@ use crate::admin_identity_input as input;
 use crate::{Body, BoxFuture, Intercept, RequestContext};
 use hyper::{Method, Request, Response};
 use setjoin_authz::token::KeySource;
-use setjoin_pg::{CommandOutcome, Rejection, ScopedExecutor};
+use setjoin_pg::{AppPool, CommandOutcome, Rejection, WorkerPool};
 use std::sync::Arc;
 
 pub struct AdminIdentityRoute<K: KeySource + 'static> {
-    pub exec: ScopedExecutor,
-    pub worker: Option<ScopedExecutor>,
+    pub exec: AppPool,
+    pub worker: Option<WorkerPool>,
     pub keys: Arc<K>,
     pub issuer: String,
+    pub tx_factory: setjoin_authz::principals::TxFactory,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -152,11 +153,12 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityRoute<K> {
         })
     }
     fn handle(&self, mut r: Request<Body>, c: RequestContext) -> BoxFuture<Response<Body>> {
-        let (exec, worker, keys, issuer) = (
+        let (exec, worker, keys, issuer, factory) = (
             self.exec.clone(),
             self.worker.clone(),
             self.keys.clone(),
             self.issuer.clone(),
+            self.tx_factory.clone(),
         );
         Box::pin(async move {
             let Some(what) = action(r.method(), r.uri().path()) else {
@@ -173,12 +175,6 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityRoute<K> {
             };
             let id = crate::jmap::reply::request_id(r.headers().get("x-request-id"), operation);
             let actor = auth.context();
-            let worker_exec = worker.as_ref().unwrap_or(&exec);
-            let Some(factory) =
-                crate::policy_composition::tx_factory_from_executors(&exec, Some(worker_exec))
-            else {
-                return bare(503, "service unavailable", &c, &id);
-            };
             let ip = c.identity.client_ip.to_string();
             let Ok(user_principal) = factory.mint_user_from_authorized(&auth, &ip).await else {
                 return bare(503, "service unavailable", &c, &id);
@@ -419,6 +415,9 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityRoute<K> {
                                 return full(403, "alias address is outside the mailbox's domain");
                             }
                             let enforce_domain = setjoin_admin_identity::alias_enforce_domain();
+                            let Some(worker_exec) = worker.as_ref() else {
+                                return db();
+                            };
                             match crate::mailboxes::worker_write_contract_family(
                                 worker_exec,
                                 &admin_proof,
@@ -464,6 +463,9 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityRoute<K> {
                                 },
                                 None => None,
                             };
+                            let Some(worker_exec) = worker.as_ref() else {
+                                return db();
+                            };
                             match crate::mailboxes::worker_write_contract_family(
                                 worker_exec,
                                 &admin_proof,
@@ -490,6 +492,9 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityRoute<K> {
                     if user <= 0 || alias <= 0 {
                         return full(400, "invalid id");
                     }
+                    let Some(worker_exec) = worker.as_ref() else {
+                        return db();
+                    };
                     match crate::mailboxes::worker_write_contract_family(
                         worker_exec,
                         &admin_proof,
@@ -584,6 +589,9 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityRoute<K> {
                         );
                     };
                     let actor_id = actor.user_id();
+                    let Some(worker_exec) = worker.as_ref() else {
+                        return internal();
+                    };
                     match crate::mailboxes::worker_write_contract_family(
                         worker_exec,
                         &admin_proof,

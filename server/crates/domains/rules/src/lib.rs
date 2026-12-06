@@ -538,7 +538,7 @@ pub async fn admin_test(
     proof: &AdminPermissionProof,
     id: i64,
 ) -> Result<Option<String>, StatementFailure> {
-    // ScopedExecutor owns session GUC configuration (statement::admit forbids
+    // The capability transaction owns session GUC configuration (statement::admit forbids
     // direct set_config from domain SQL) and enforces its bounded statement
     // timeout on the outer read transaction; rule_dry_run also bounds itself
     // to 20 messages over 7 days and sets local statement_timeout for direct SQL callers.

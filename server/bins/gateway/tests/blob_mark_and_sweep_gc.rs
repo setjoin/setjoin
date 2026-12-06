@@ -12,7 +12,7 @@ use setjoin_gateway::{
     recovery_worker::{BlobDeleteOutcome, ObjectStore, S3Store},
     supervisor::worm::{BlobPromoteConsumer, BlobReapRetryConsumer, WormArmConsumer},
 };
-use setjoin_pg::{workers::WorkerDatabase, CommandOutcome, ScopedExecutor, Type};
+use setjoin_pg::{AppPool, CommandOutcome, Type, WorkerPool};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashMap},
@@ -259,7 +259,7 @@ async fn cleanup_blob(owner: &tokio_postgres::Client, digest: &str) {
 }
 
 async fn authorize_user(
-    exec: &ScopedExecutor,
+    exec: &AppPool,
     user_id: i64,
 ) -> Result<setjoin_authz::Authorized, BoxError> {
     let mut headers = hyper::HeaderMap::new();
@@ -281,17 +281,9 @@ async fn authorize_user(
     Ok(auth)
 }
 
-fn tx_factory(
-    app: &ScopedExecutor,
-    worker: Option<&ScopedExecutor>,
-) -> Result<setjoin_authz::principals::TxFactory, BoxError> {
-    setjoin_gateway::policy_composition::tx_factory_from_executors(app, worker)
-        .ok_or_else(|| BoxError::from("tx_factory unavailable"))
-}
-
 async fn mint_user(
     factory: &setjoin_authz::principals::TxFactory,
-    exec: &ScopedExecutor,
+    exec: &AppPool,
     user_id: i64,
 ) -> Result<setjoin_authz::principals::UserPrincipal, BoxError> {
     let auth = authorize_user(exec, user_id).await?;
@@ -304,7 +296,7 @@ async fn mint_user(
 async fn mint_storage_admin(
     owner: &tokio_postgres::Client,
     factory: &setjoin_authz::principals::TxFactory,
-    exec: &ScopedExecutor,
+    exec: &AppPool,
     user_id: i64,
     label: &str,
 ) -> Result<(setjoin_authz::principals::AdminPermissionProof, i64), BoxError> {
@@ -349,14 +341,13 @@ async fn scenario_a_uploaders_block_on_advisory_lock_during_tx2b_s3_delete() -> 
     };
     let owner = db.connect().await?;
     let account = fixture::account(&owner, "blob-gc-race-a").await?;
-    let app_exec = ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4)
+    let app_exec = setjoin_pg::AppPool::from_dsn(db.app_dsn(), 4)
         .map_err(|e| e.0)?
         .with_audit_keys("22".repeat(32), String::new());
-    let worker_exec = ScopedExecutor::from_dsn(&db.dsn, 4)
+    let worker_exec = setjoin_pg::WorkerPool::from_dsn(db.worker_dsn(), 4)
         .map_err(|e| e.0)?
         .with_audit_keys("22".repeat(32), String::new());
-    let app_factory = tx_factory(&app_exec, Some(&worker_exec))?;
-    let worker_factory = tx_factory(&worker_exec, Some(&worker_exec))?;
+    let app_factory = common::tx_factory(&app_exec, Some(&worker_exec));
     let actor = mint_user(&app_factory, &app_exec, account.user).await?;
     let (admin_proof, admin_role_id) =
         mint_storage_admin(&owner, &app_factory, &app_exec, account.user, "race-a").await?;
@@ -373,7 +364,8 @@ async fn scenario_a_uploaders_block_on_advisory_lock_during_tx2b_s3_delete() -> 
         store.seed(&digest, b"old-bytes-12");
         let (entered_rx, release) = store.install_pause(&digest);
 
-        let gc = BlobGcWorker::new(WorkerDatabase::new(&db.dsn)?, store.clone());
+        let wpool = WorkerPool::from_dsn(db.worker_dsn(), 4).map_err(|e| e.0)?;
+        let gc = BlobGcWorker::new(wpool, store.clone());
         let sha_for_gc = digest.clone();
         let gc_task = tokio::spawn(async move { gc.purge_one(&sha_for_gc, 0).await });
 
@@ -384,7 +376,6 @@ async fn scenario_a_uploaders_block_on_advisory_lock_during_tx2b_s3_delete() -> 
             .map_err(|_| "pause channel closed")?;
 
         let app_f = app_factory.clone();
-        let worker_f = worker_factory.clone();
         let worker_c = worker_exec.clone();
         let actor_c = actor.clone();
         let admin_c = admin_proof.clone();
@@ -426,17 +417,18 @@ async fn scenario_a_uploaders_block_on_advisory_lock_during_tx2b_s3_delete() -> 
                     );
                 }
                 "recovery_verify" => {
-                    worker_c
-                        .protocol_statement(
-                            "SELECT public.blob_gc_reactivate($1)",
-                            &[(&sha_u, Type::TEXT)],
-                        )
-                        .await
-                        .expect("recovery pre-put reactivate must succeed after Tx 2B commits");
+                    let mut tx = worker_c.begin_read_write().await.expect("begin_read_write");
+                    tx.execute(
+                        "SELECT public.blob_gc_reactivate($1)",
+                        &[(&sha_u, Type::TEXT)],
+                    )
+                    .await
+                    .expect("recovery pre-put reactivate must succeed after Tx 2B commits");
+                    tx.commit().await.expect("commit recovery_verify");
                 }
                 "reimport_blob" => {
                     let out = setjoin_platform::storage::reimport_blob(
-                        &worker_f,
+                        &app_f,
                         &actor_c,
                         &admin_c,
                         op,
@@ -517,20 +509,18 @@ async fn scenario_b_uploader_between_tx2a_and_tx2b_aborts_s3_delete() -> Result<
     };
     let owner = db.connect().await?;
     let account = fixture::account(&owner, "blob-gc-race-b").await?;
-    let app_exec = ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4)
+    let app_exec = setjoin_pg::AppPool::from_dsn(db.app_dsn(), 4)
         .map_err(|e| e.0)?
         .with_audit_keys("22".repeat(32), String::new());
-    let worker_exec = ScopedExecutor::from_dsn(&db.dsn, 4)
+    let worker_exec = setjoin_pg::WorkerPool::from_dsn(db.worker_dsn(), 4)
         .map_err(|e| e.0)?
         .with_audit_keys("22".repeat(32), String::new());
-    let app_factory = tx_factory(&app_exec, Some(&worker_exec))?;
-    let worker_factory = tx_factory(&worker_exec, Some(&worker_exec))?;
+    let app_factory = common::tx_factory(&app_exec, Some(&worker_exec));
     let actor = mint_user(&app_factory, &app_exec, account.user).await?;
     let (admin_proof, admin_role_id) =
         mint_storage_admin(&owner, &app_factory, &app_exec, account.user, "race-b").await?;
 
-    let wdb = WorkerDatabase::new(&db.dsn)?;
-    let wconn = wdb.connect().await?;
+    let wdb = WorkerPool::from_dsn(db.worker_dsn(), 4).map_err(|e| e.0)?;
 
     for uploader in [
         "blobs_put",
@@ -566,7 +556,7 @@ async fn scenario_b_uploader_between_tx2a_and_tx2b_aborts_s3_delete() -> Result<
         let gc = BlobGcWorker::new(wdb.clone(), store.clone());
 
         // Tx 2A transitions reclaim_eligible -> purging.
-        let claimed = gc.claim_purging(&wconn, &digest, 1440, 1440, 0).await?;
+        let claimed = gc.claim_purging(&digest, 1440, 1440, 0).await?;
         assert_eq!(claimed, "purging", "{uploader}: Tx 2A must claim purging");
 
         // Interleave uploader between Tx 2A and Tx 2B!
@@ -626,7 +616,7 @@ async fn scenario_b_uploader_between_tx2a_and_tx2b_aborts_s3_delete() -> Result<
                     &[&session, &digest],
                 ).await?;
                 let out = setjoin_blobs::verify_item(
-                    &worker_factory,
+                    &app_factory,
                     &actor,
                     &session,
                     "raw",
@@ -639,7 +629,7 @@ async fn scenario_b_uploader_between_tx2a_and_tx2b_aborts_s3_delete() -> Result<
             }
             "reimport_blob" => {
                 let out = setjoin_platform::storage::reimport_blob(
-                    &worker_factory,
+                    &app_factory,
                     &actor,
                     &admin_proof,
                     op,
@@ -722,7 +712,7 @@ async fn scenarios_c_and_d_s3_500_timeout_circuit_breaker_and_403_worm_lock() ->
         return Ok(());
     };
     let owner = db.connect().await?;
-    let wdb = WorkerDatabase::new(&db.dsn)?;
+    let wdb = WorkerPool::from_dsn(db.worker_dsn(), 4).map_err(|e| e.0)?;
 
     // Scenario C1: S3 500 -> durable purging row -> clean retry next tick
     let sha_500 = sha("scenario-c-500");
@@ -838,7 +828,8 @@ async fn scenarios_c_and_d_s3_500_timeout_circuit_breaker_and_403_worm_lock() ->
             &sha_403,
             DeleteBehavior::Err("S3 delete returned HTTP 403 AccessDenied: Object Lock".into()),
         );
-        let wdb_v3 = WorkerDatabase::new(&db.dsn)?
+        let wdb_v3 = WorkerPool::from_dsn(db.worker_dsn(), 4)
+            .map_err(|e| e.0)?
             .with_audit_keys(String::new(), v3_hmac_key.clone());
         let gc_d = BlobGcWorker::new(wdb_v3, store_d.clone())
             .with_mode(GcMode::Live)
@@ -903,7 +894,7 @@ async fn worm_invalid_shadow_zero_delete_legacy_fencing_and_rls_posture() -> Res
     };
     let owner = db.connect().await?;
     let account = fixture::account(&owner, "blob-gc-safety").await?;
-    let wdb = WorkerDatabase::new(&db.dsn)?;
+    let wdb = WorkerPool::from_dsn(db.worker_dsn(), 4).map_err(|e| e.0)?;
 
     // 1. WORM_MODE=invalid fail-closed refusal
     let sha_worm_inv = sha("worm-invalid-candidate");
@@ -1248,12 +1239,12 @@ async fn stress_a_16_concurrent_dedup_uploads_racing_purging() -> Result<(), Box
     };
     let owner = db.connect().await?;
     let account = fixture::account(&owner, "blob-gc-stress-a").await?;
-    let app_exec = ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 16)
+    let app_exec = setjoin_pg::AppPool::from_dsn(db.app_dsn(), 16)
         .map_err(|e| e.0)?
         .with_audit_keys("22".repeat(32), String::new());
-    let app_factory = tx_factory(&app_exec, None)?;
+    let app_factory = common::tx_factory(&app_exec, None);
     let actor = mint_user(&app_factory, &app_exec, account.user).await?;
-    let wdb = WorkerDatabase::new(&db.dsn)?;
+    let wdb = WorkerPool::from_dsn(db.worker_dsn(), 4).map_err(|e| e.0)?;
     let store = ControlledStore::new();
 
     let mut shas = Vec::with_capacity(16);
@@ -1327,7 +1318,7 @@ async fn stress_a_16_concurrent_dedup_uploads_racing_purging() -> Result<(), Box
     gc_task.await.map_err(|e| e.to_string())?;
 
     // Drain any blob.promote_verify items enqueued when dedup raced purging.
-    let wpool = setjoin_pg::WorkerPool::from_dsn(&db.dsn, 4).map_err(|e| e.0)?;
+    let wpool = setjoin_pg::WorkerPool::from_dsn(db.worker_dsn(), 4).map_err(|e| e.0)?;
     let wq = setjoin_workqueue::WorkQueue::new(wpool);
     owner
         .execute(
@@ -1504,7 +1495,7 @@ async fn stress_c_codex5_attachment_commits_while_tx2b_blocked_on_for_update(
         )
         .await?;
 
-    let wdb = WorkerDatabase::new(&db.dsn)?;
+    let wdb = WorkerPool::from_dsn(db.worker_dsn(), 4).map_err(|e| e.0)?;
     let gc = BlobGcWorker::new(wdb, store.clone());
     let sha_gc = digest.clone();
     let gc_task = tokio::spawn(async move { gc.purge_one(&sha_gc, 0).await });
@@ -1722,7 +1713,8 @@ async fn stress_d_versioned_s3_delete_marker_hides_worm_and_multipage_versions(
     );
 
     // Now end-to-end through BlobGcWorker::purge_one
-    let gc = BlobGcWorker::new(WorkerDatabase::new(&db.dsn)?, s3_store);
+    let wpool = WorkerPool::from_dsn(db.worker_dsn(), 4).map_err(|e| e.0)?;
+    let gc = BlobGcWorker::new(wpool, s3_store);
     let outcome = gc.purge_one(&digest, 0).await?;
     assert_eq!(outcome, PurgeOutcome::WormLocked403);
     let row = owner
@@ -1763,10 +1755,10 @@ async fn stress_e_unversioned_timeout_reactivation_promote_verify_restores_canon
     };
     let owner = db.connect().await?;
     let account = fixture::account(&owner, "blob-gc-stress-e").await?;
-    let app_exec = ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4)
+    let app_exec = setjoin_pg::AppPool::from_dsn(db.app_dsn(), 4)
         .map_err(|e| e.0)?
         .with_audit_keys("22".repeat(32), String::new());
-    let app_factory = tx_factory(&app_exec, None)?;
+    let app_factory = common::tx_factory(&app_exec, None);
     let actor = mint_user(&app_factory, &app_exec, account.user).await?;
     let digest = sha(&format!("stress-e-verify-{}", account.user));
     let staging = "tmp/blob-upload/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
@@ -1829,7 +1821,7 @@ async fn stress_e_unversioned_timeout_reactivation_promote_verify_restores_canon
             &[&verify_id],
         )
         .await?;
-    let wpool = setjoin_pg::WorkerPool::from_dsn(&db.dsn, 4).map_err(|e| e.0)?;
+    let wpool = setjoin_pg::WorkerPool::from_dsn(db.worker_dsn(), 4).map_err(|e| e.0)?;
     let wq = setjoin_workqueue::WorkQueue::new(wpool);
     let consumer = BlobPromoteConsumer::new(store.clone());
     let claimed = consumer.drain_once(&wq, "stress-e-worker", None).await?;
@@ -1863,10 +1855,10 @@ async fn stress_f_post_commit_crash_promote_recover_restores_canonical() -> Resu
     };
     let owner = db.connect().await?;
     let account = fixture::account(&owner, "blob-gc-stress-f").await?;
-    let app_exec = ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4)
+    let app_exec = setjoin_pg::AppPool::from_dsn(db.app_dsn(), 4)
         .map_err(|e| e.0)?
         .with_audit_keys("22".repeat(32), String::new());
-    let app_factory = tx_factory(&app_exec, None)?;
+    let app_factory = common::tx_factory(&app_exec, None);
     let actor = mint_user(&app_factory, &app_exec, account.user).await?;
     let digest = sha(&format!("stress-f-recover-{}", account.user));
     let staging = "tmp/blob-upload/ffffffffffffffffffffffffffffffff";
@@ -1911,7 +1903,7 @@ async fn stress_f_post_commit_crash_promote_recover_restores_canonical() -> Resu
             &[&recover_id],
         )
         .await?;
-    let wpool = setjoin_pg::WorkerPool::from_dsn(&db.dsn, 4).map_err(|e| e.0)?;
+    let wpool = setjoin_pg::WorkerPool::from_dsn(db.worker_dsn(), 4).map_err(|e| e.0)?;
     let wq = setjoin_workqueue::WorkQueue::new(wpool);
     let consumer = BlobPromoteConsumer::new(store.clone());
     let claimed = consumer.drain_once(&wq, "stress-f-worker", None).await?;
@@ -1959,7 +1951,7 @@ async fn supervisor_empty_cron_blob_cleanup_schedule_and_consumers() -> Result<(
         return Ok(());
     };
     let owner = db.connect().await?;
-    let wpool = setjoin_pg::WorkerPool::from_dsn(&db.dsn, 6).map_err(|e| e.0)?;
+    let wpool = setjoin_pg::WorkerPool::from_dsn(db.worker_dsn(), 6).map_err(|e| e.0)?;
     let wq = setjoin_workqueue::WorkQueue::new(wpool.clone());
 
     // 1. Empty-cron ScheduleRunner claiming `"blob-cleanup"` callback
@@ -1983,7 +1975,7 @@ async fn supervisor_empty_cron_blob_cleanup_schedule_and_consumers() -> Result<(
     store.seed(&due_sha, b"stale");
 
     let task_name = "blob-cleanup";
-    let sup_cfg = setjoin_gateway::supervisor::SupervisorConfig::new(&db.dsn)
+    let sup_cfg = setjoin_gateway::supervisor::SupervisorConfig::new(db.worker_dsn())
         .with_node_id("test-blob-sup")
         .with_drain_timeout(Duration::from_secs(5));
     let mut sup = setjoin_gateway::supervisor::WorkerSupervisor::boot(sup_cfg).await?;
@@ -2446,12 +2438,9 @@ async fn v292_to_v293_upgrade_as_non_superuser_setjoin_owner_and_versioned_stagi
         "test-access",
         "test-secret",
     )?);
-    let wdb = WorkerDatabase::new(&db.dsn)?;
-    let conn = wdb.connect().await?;
+    let wdb = WorkerPool::from_dsn(db.worker_dsn(), 4).map_err(|e| e.0)?;
     let gc = BlobGcWorker::new(wdb, s3_store);
-    let swept = gc
-        .sweep_abandoned_staging(&conn, std::time::Instant::now())
-        .await;
+    let swept = gc.sweep_abandoned_staging(std::time::Instant::now()).await;
     assert_eq!(
         swept, 1,
         "versioned abandoned staging sweep must discover and permanently delete hidden old staging versions"
@@ -2462,5 +2451,122 @@ async fn v292_to_v293_upgrade_as_non_superuser_setjoin_owner_and_versioned_stagi
         vec!["v-stale-1".to_owned(), "dm-stale-1".to_owned()],
         "must delete concrete version first then delete marker"
     );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn blob_gc_worker_pool_tx2b_enforces_lock_timeout_and_audit_keys() -> Result<(), BoxError> {
+    let _serial = SERIAL.lock().await;
+    let Some(db) = Db::for_case("blob-gc-pool-timeouts") else {
+        return Ok(());
+    };
+    let owner = db.connect().await?;
+
+    // 1. Verify Tx 2B opened from WorkerPool enforces the 3s lock_timeout rather
+    //    than waiting indefinitely when a concurrent transaction holds FOR UPDATE.
+    let sha_locked = sha("pool-tx2b-lock-timeout");
+    seed_purging_blob(&owner, &sha_locked).await?;
+    let store = ControlledStore::new();
+    store.seed(&sha_locked, b"locked-payload");
+
+    let mut holder = db.connect().await?;
+    let holder_tx = holder.transaction().await?;
+    holder_tx
+        .query_one(
+            "SELECT 1 FROM public.blob_gc_state WHERE blob_sha256 = $1 FOR UPDATE",
+            &[&sha_locked],
+        )
+        .await?;
+
+    let pool = setjoin_pg::WorkerPool::from_dsn(db.worker_dsn(), 4).map_err(|e| e.0)?;
+    let gc = BlobGcWorker::new(pool, store.clone());
+    let started = std::time::Instant::now();
+    let err = gc
+        .purge_one(&sha_locked, 0)
+        .await
+        .expect_err("Tx 2B must fail fast on 3s lock_timeout when row lock is held");
+    let elapsed = started.elapsed();
+    let _ = holder_tx.rollback().await;
+
+    assert!(
+        err.to_lowercase().contains("lock timeout") || err.contains("55P03"),
+        "expected PG lock_timeout failure, got: {err}"
+    );
+    assert!(
+        elapsed >= Duration::from_millis(2500) && elapsed < Duration::from_secs(7),
+        "expected ~3s lock_timeout abort, took {elapsed:?}"
+    );
+    assert!(
+        store.delete_calls().is_empty(),
+        "must not invoke S3 DELETE after lock_timeout"
+    );
+
+    // 2. Verify WorkerPool::with_audit_keys propagates app.audit_hmac_key into 403 WORM recording
+    //    without any per-worker override.
+    let v3_hmac_key = "55".repeat(32);
+    let had_v3: bool = owner
+        .query_one(
+            "SELECT EXISTS (SELECT 1 FROM public.audit_chain_cutover)",
+            &[],
+        )
+        .await?
+        .get(0);
+    if !had_v3 {
+        owner
+            .query_one(
+                "SELECT set_config('app.audit_hmac_key', $1, false)",
+                &[&v3_hmac_key],
+            )
+            .await?;
+        owner
+            .query_one("SELECT public.audit_chain_activate_v3()", &[])
+            .await?;
+    }
+    let sha_403 = sha("pool-tx2b-audit-keys-403");
+    let audit_before: i64 = owner
+        .query_one(
+            "SELECT count(*) FROM public.admin_audit_log \
+              WHERE action = 'blob_gc_worm_lock_detected' AND after_state->>'sha256' = $1",
+            &[&sha_403],
+        )
+        .await?
+        .get(0);
+    let v3_res: Result<(), BoxError> = async {
+        seed_purging_blob(&owner, &sha_403).await?;
+        store.seed(&sha_403, b"worm-locked");
+        store.set_behavior(
+            &sha_403,
+            DeleteBehavior::Err("S3 delete returned HTTP 403 AccessDenied: Object Lock".into()),
+        );
+        let pool_with_keys = setjoin_pg::WorkerPool::from_dsn(db.worker_dsn(), 4)
+            .map_err(|e| e.0)?
+            .with_audit_keys(String::new(), v3_hmac_key);
+        let gc_403 = BlobGcWorker::new(pool_with_keys, store.clone());
+        let outcome = gc_403.purge_one(&sha_403, 0).await?;
+        assert_eq!(outcome, PurgeOutcome::WormLocked403);
+        let audit_after: i64 = owner
+            .query_one(
+                "SELECT count(*) FROM public.admin_audit_log \
+                  WHERE action = 'blob_gc_worm_lock_detected' AND after_state->>'sha256' = $1",
+                &[&sha_403],
+            )
+            .await?
+            .get(0);
+        assert_eq!(
+            audit_after,
+            audit_before + 1,
+            "WorkerPool::with_audit_keys must satisfy Audit V3 trigger during WORM 403 recording"
+        );
+        Ok(())
+    }
+    .await;
+    cleanup_blob(&owner, &sha_locked).await;
+    cleanup_blob(&owner, &sha_403).await;
+    if !had_v3 {
+        let _ = owner
+            .execute("DELETE FROM public.audit_chain_cutover", &[])
+            .await;
+    }
+    v3_res?;
     Ok(())
 }

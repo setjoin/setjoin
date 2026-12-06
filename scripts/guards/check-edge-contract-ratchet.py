@@ -37,7 +37,7 @@ GATEWAY_LIVENESS_OPERATIONS = frozenset({"GET /healthz", "GET /_gateway/healthz"
 HTTP_METHODS = ("get", "post", "put", "delete", "patch", "head", "options")
 
 EDGE_CLIENT_IMPORT_RE = re.compile(
-    r"import\s*\{[^}]*\b(edgeClient|createEdgeClient)\b[^}]*\}\s*from\s*['\"]\$lib/edge/client['\"]"
+    r"""import\s*\{([^}]*)\}\s*from\s*['"]\$lib/edge/client['"]"""
 )
 CREATE_EDGE_CLIENT_DECL_RE = re.compile(
     r"\b(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*createEdgeClient\s*\("
@@ -153,11 +153,11 @@ def scan_webmail_bindings(
 
             # Only count `.GET`/`.POST`/etc. calls made on verified `$lib/edge/client` instances.
             client_names: set[str] = set()
-            if EDGE_CLIENT_IMPORT_RE.search(text):
-                if re.search(r"\bedgeClient\b", text):
-                    client_names.add("edgeClient")
-                for decl in CREATE_EDGE_CLIENT_DECL_RE.finditer(text):
-                    client_names.add(decl.group(1))
+            for import_match in EDGE_CLIENT_IMPORT_RE.finditer(text):
+                names = {name.strip() for name in import_match.group(1).split(",")}
+                client_names.update(names & {"edgeClient", "adminEdgeClient"})
+                if "createEdgeClient" in names:
+                    client_names.update(decl.group(1) for decl in CREATE_EDGE_CLIENT_DECL_RE.finditer(text))
             if client_names:
                 call_re = re.compile(
                     r"\b(?:"

@@ -40,9 +40,7 @@ pub(crate) enum TlsMode {
 }
 
 pub struct Server {
-    pub(crate) db: setjoin_pg::ScopedExecutor,
-    pub(crate) auth_db: Option<setjoin_pg::ScopedExecutor>,
-    pub(crate) tx_factory: Option<setjoin_authz::principals::TxFactory>,
+    pub(crate) tx_factory: setjoin_authz::principals::TxFactory,
     pub(crate) tls: Option<Arc<ServerConfig>>,
     pub(crate) mode: TlsMode,
     pub(crate) threat: ThreatPolicy,
@@ -59,16 +57,11 @@ impl Server {
     /// The threat and webhook seams are explicit arguments so a caller cannot
     /// forget them; see [`ThreatPolicy`].
     pub fn new(
-        db: setjoin_pg::ScopedExecutor,
+        tx_factory: setjoin_authz::principals::TxFactory,
         threat: ThreatPolicy,
         webhooks: WebhookPolicy,
     ) -> Self {
-        let tx_factory = db
-            .try_app_pool()
-            .map(setjoin_authz::principals::TxFactory::new);
         Self {
-            db,
-            auth_db: None,
             tx_factory,
             tls: None,
             mode: TlsMode::None,
@@ -82,25 +75,17 @@ impl Server {
         }
     }
 
-    /// Attach the dedicated pre-auth credential-lookup executor (`DB_WORKER_DSN`
-    /// / `setjoin_worker`, `BYPASSRLS`) for `users`/`app_passwords` verification
-    /// under `V288` `FORCE RLS`. Post-auth IMAP commands stay on `self.db` /
-    /// `self.tx_factory` (`setjoin_app`, `NOBYPASSRLS`).
-    pub fn with_auth_db(mut self, auth_db: setjoin_pg::ScopedExecutor) -> Self {
-        self.auth_db = Some(auth_db);
-        self
-    }
-
-    /// Attach a shared capability-gated [`setjoin_authz::principals::TxFactory`]
-    /// backed by `AppPool` (`setjoin_app`, `NOBYPASSRLS`).
+    /// Replace the shared capability-gated [`setjoin_authz::principals::TxFactory`]
+    /// backed by `AppPool` (`setjoin_app`, `NOBYPASSRLS`) and encapsulated
+    /// `AdminWorkerPool` (`setjoin_worker`, `BYPASSRLS`).
     pub fn with_tx_factory(mut self, tx_factory: setjoin_authz::principals::TxFactory) -> Self {
-        self.tx_factory = Some(tx_factory);
+        self.tx_factory = tx_factory;
         self
     }
 
     /// Whether a capability-gated `TxFactory` is wired for authenticated commands.
     pub fn tx_factory_wired(&self) -> bool {
-        self.tx_factory.is_some()
+        true
     }
 
     /// Implicit TLS (`SetTLS`): plaintext authentication is refused.

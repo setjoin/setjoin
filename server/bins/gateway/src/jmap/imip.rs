@@ -12,8 +12,9 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use setjoin_authz::principals::TxFactory;
 use setjoin_contracts::ids::ActorId;
-use setjoin_pg::{ScopedExecutor, Type};
+use setjoin_pg::{StatementFailure, Type};
 
 use crate::recovery_worker::{ObjectStore, S3Store};
 
@@ -153,18 +154,26 @@ pub(crate) fn well_formed(mail: &Imip) -> Result<(), &'static str> {
 
 /// Whether the session user may send as `from`.
 pub(crate) async fn sender_allowed(
-    exec: &ScopedExecutor,
+    tx: &TxFactory,
     actor: ActorId,
     user: i64,
     from: &str,
-) -> Result<bool, setjoin_pg::StatementFailure> {
-    let rows = crate::policy_composition::user_read(
-        exec,
-        actor,
-        SENDER,
-        &[(&user, Type::INT8), (&from, Type::TEXT)],
-    )
-    .await?;
+) -> Result<bool, StatementFailure> {
+    let principal = tx
+        .mint_capability_user(actor, "", "")
+        .await
+        .map_err(|err| StatementFailure {
+            sqlstate: None,
+            message: err.to_string(),
+            hint: None,
+        })?;
+    let rows = tx
+        .run_user_read_pipelined(
+            &principal,
+            SENDER,
+            &[(&user, Type::INT8), (&from, Type::TEXT)],
+        )
+        .await?;
     Ok(rows.first().and_then(|row| row.try_get::<_, bool>(0).ok()) == Some(true))
 }
 
@@ -172,7 +181,7 @@ pub(crate) async fn sender_allowed(
 /// content-addressed `imip/<sha256>.eml` object and inserting one
 /// `outbound_queue` row on the request credential (Go's plain-pool `Exec`).
 pub(crate) async fn deliver(
-    exec: &ScopedExecutor,
+    tx: &TxFactory,
     store: &dyn ObjectStore,
     actor: ActorId,
     user: i64,
@@ -191,7 +200,7 @@ pub(crate) async fn deliver(
     if recipients.is_empty() {
         return Err("no valid recipients");
     }
-    match sender_allowed(exec, actor, user, &mail.from).await {
+    match sender_allowed(tx, actor, user, &mail.from).await {
         Ok(true) => {}
         Ok(false) => return Err("sender not allowed"),
         Err(error) => {
@@ -207,8 +216,9 @@ pub(crate) async fn deliver(
         eprintln!("setjoin-gateway: imip store failed: {error}");
         return Err("store failed");
     }
-    if let Err(error) = exec
-        .protocol_statement(
+    if let Err(error) = tx
+        .app_pool()
+        .run_autocommit_statement(
             OUTBOUND,
             &[
                 (&mail.message_id, Type::TEXT),
@@ -230,7 +240,7 @@ pub(crate) async fn deliver(
 
 /// Detached and best effort, bounded like Go (5 minutes).
 pub(crate) fn spawn(
-    exec: ScopedExecutor,
+    tx: TxFactory,
     store: Arc<S3Store>,
     actor: ActorId,
     user: i64,
@@ -240,7 +250,7 @@ pub(crate) fn spawn(
     tokio::spawn(async move {
         let outcome = tokio::time::timeout(
             Duration::from_secs(300),
-            deliver(&exec, store.as_ref(), actor, user, method, &mail),
+            deliver(&tx, store.as_ref(), actor, user, method, &mail),
         )
         .await;
         match outcome {
@@ -429,16 +439,17 @@ mod db {
         let f = fixture::account(&owner, "famimip-foreign")
             .await
             .expect("foreign");
-        let exec =
-            ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 2).expect("executor");
+        let pool = setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 2)
+            .expect("app pool");
+        let tx = TxFactory::new(pool);
         let actor = ActorId::new(a.user).expect("actor");
         let own = email(&owner, a.mailbox).await;
         let foreign = email(&owner, f.mailbox).await;
         let outcome = std::panic::AssertUnwindSafe(async {
             let allowed = |from: String| {
-                let exec = &exec;
+                let tx = &tx;
                 async move {
-                    sender_allowed(exec, actor, a.user, &from)
+                    sender_allowed(tx, actor, a.user, &from)
                         .await
                         .expect("sender check")
                 }
@@ -485,8 +496,9 @@ mod db {
         let f = fixture::account(&owner, "famimipq-foreign")
             .await
             .expect("foreign");
-        let exec =
-            ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 2).expect("executor");
+        let pool = setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 2)
+            .expect("app pool");
+        let tx = TxFactory::new(pool);
         let actor = ActorId::new(a.user).expect("actor");
         let own = email(&owner, a.mailbox).await;
         let foreign = email(&owner, f.mailbox).await;
@@ -512,7 +524,7 @@ mod db {
                 recipients: vec!["b@y.test".into()],
                 mime: head("A", &own),
             };
-            deliver(&exec, &memory, actor, a.user, METHOD, &good)
+            deliver(&tx, &memory, actor, a.user, METHOD, &good)
                 .await
                 .expect("an allowed send");
             let key = format!("imip/{}.eml", crate::booking_mail::sha256_hex(&good.mime));
@@ -551,7 +563,7 @@ mod db {
             };
             for mail in [&spoofed, &malformed, &oversize] {
                 assert!(
-                    deliver(&exec, &memory, actor, a.user, METHOD, mail)
+                    deliver(&tx, &memory, actor, a.user, METHOD, mail)
                         .await
                         .is_err(),
                     "{}",
@@ -565,7 +577,7 @@ mod db {
                 mime: head("A", &own),
             };
             assert_eq!(
-                deliver(&exec, &memory, actor, a.user, METHOD, &invalid_recipient).await,
+                deliver(&tx, &memory, actor, a.user, METHOD, &invalid_recipient).await,
                 Err("no valid recipients")
             );
             grant(&owner, f.mailbox, a.user, f.user, "manage_calendar").await;
@@ -574,7 +586,7 @@ mod db {
                 ..spoofed
             };
             assert_eq!(
-                deliver(&exec, &memory, actor, a.user, METHOD, &calendar_only).await,
+                deliver(&tx, &memory, actor, a.user, METHOD, &calendar_only).await,
                 Err("sender not allowed"),
                 "manage_calendar does not allow sending as the mailbox"
             );
@@ -631,8 +643,9 @@ mod db {
             return;
         };
         let owner = db.connect().await.expect("owner connection");
-        let exec =
-            ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 2).expect("executor");
+        let pool = setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 2)
+            .expect("app pool");
+        let tx = TxFactory::new(pool);
         let account = fixture::account(&owner, "famimip-mixed")
             .await
             .expect("own");
@@ -646,7 +659,7 @@ mod db {
         };
         let memory = Memory::default();
         let previous_drop = LAST_DROP.with(|last| last.replace(None));
-        let outcome = deliver(&exec, &memory, actor, account.user, METHOD, &mail).await;
+        let outcome = deliver(&tx, &memory, actor, account.user, METHOD, &mail).await;
         let drop_reason = LAST_DROP.with(|last| last.replace(previous_drop));
         let queued = owner
             .query(

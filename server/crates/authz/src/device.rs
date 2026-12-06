@@ -3,8 +3,13 @@
 use crate::runtime::Proof;
 use hmac::{Hmac, Mac};
 use setjoin_config_secret::{open_column, CryptoProfile};
-use setjoin_pg::{ScopedExecutor, Type};
-use sha2::{Digest, Sha256};
+use setjoin_contracts::{
+    command::CommandEnvelope,
+    ids::{Digest, Generation, OperationId},
+};
+use setjoin_pg::{AdminWorkerPool, AppPool, Type};
+use sha2::{Digest as _, Sha256};
+use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
 pub struct DeviceRequest<'a> {
@@ -29,23 +34,23 @@ impl VerifiedDevice {
 }
 
 pub struct DeviceResolver {
-    exec: ScopedExecutor,
-    worker: Option<ScopedExecutor>,
+    pool: AppPool,
+    worker: Option<AdminWorkerPool>,
     master: Zeroizing<Vec<u8>>,
 }
 impl DeviceResolver {
-    pub fn new(exec: ScopedExecutor, master: Vec<u8>, _profile: CryptoProfile) -> Self {
+    pub fn new(pool: AppPool, master: Vec<u8>, _profile: CryptoProfile) -> Self {
         Self {
-            exec,
+            pool,
             worker: None,
             master: Zeroizing::new(master),
         }
     }
-    /// Attach the private worker/pre-auth executor (`DB_WORKER_DSN` /
+    /// Attach the private worker/pre-auth pool (`DB_WORKER_DSN` /
     /// `setjoin_worker`, `BYPASSRLS`) used strictly for unauthenticated
     /// device-signed routes (`verify_request` without a verified `user_id`,
     /// such as `/device/checkin`, `/device/wipe-ack`, and `/device/telemetry`).
-    pub fn with_worker(mut self, worker: ScopedExecutor) -> Self {
+    pub fn with_worker(mut self, worker: AdminWorkerPool) -> Self {
         self.worker = Some(worker);
         self
     }
@@ -58,8 +63,29 @@ impl DeviceResolver {
     pub async fn resolve_for_user(&self, user_id: i64, r: DeviceRequest<'_>) -> Binding {
         self.checked_user(user_id, r).await.unwrap_or_default()
     }
+
+    /// Read `managed_devices.compliance_status` under RLS user scope for CA device claims.
+    pub async fn managed_compliance_status(
+        &self,
+        user_id: i64,
+        device_hash: &str,
+    ) -> Option<String> {
+        let actor = setjoin_contracts::ids::ActorId::new(user_id).ok()?;
+        let verified = setjoin_pg::mint::user(setjoin_pg_mint::AUTHORITY, actor, Generation(1));
+        let rows = self
+            .pool
+            .run_user_read_pipelined(
+                &verified,
+                "SELECT compliance_status FROM managed_devices WHERE device_hash=$1 AND user_id=$2",
+                &[(&device_hash, Type::TEXT), (&user_id, Type::INT8)],
+            )
+            .await
+            .ok()?;
+        rows.first()?.try_get::<_, String>(0).ok()
+    }
     async fn checked_user(&self, user_id: i64, r: DeviceRequest<'_>) -> Option<Binding> {
         let actor = setjoin_contracts::ids::ActorId::new(user_id).ok()?;
+        let verified = setjoin_pg::mint::user(setjoin_pg_mint::AUTHORITY, actor, Generation(1));
         let id = r
             .headers
             .get("x-device-id")?
@@ -71,9 +97,9 @@ impl DeviceResolver {
         // BEFORE the proof consumes the device's single-use nonce, so a foreign
         // caller cannot burn another user's device nonce with a refused request.
         let rows = self
-            .exec
-            .read_user_scoped(
-                actor,
+            .pool
+            .run_user_read_pipelined(
+                &verified,
                 "SELECT enroll_state,revoked_at IS NOT NULL FROM devices WHERE id=$1 AND user_id=$2",
                 &[(&id, Type::INT8), (&user_id, Type::INT8)],
             )
@@ -146,25 +172,27 @@ impl DeviceResolver {
         // transaction-local `app.current_user_id`; unauthenticated device-signed
         // callers (`checkin`/`wipe-ack`/`telemetry`) use the pre-auth worker pool.
         let rows = match user_scope {
-            Some(actor) => self
-                .exec
-                .read_user_scoped(
-                    actor,
-                    "SELECT hmac_secret_enc,hmac_secret_key_id FROM devices WHERE id=$1 AND revoked_at IS NULL AND enroll_state<>'revoked'",
-                    &[(&id, Type::INT8)],
-                )
-                .await
-                .ok()?,
-            None => self
-                .worker
-                .as_ref()
-                .unwrap_or(&self.exec)
-                .read(
-                    "SELECT hmac_secret_enc,hmac_secret_key_id FROM devices WHERE id=$1 AND revoked_at IS NULL AND enroll_state<>'revoked'",
-                    &[(&id, Type::INT8)],
-                )
-                .await
-                .ok()?,
+            Some(actor) => {
+                let verified =
+                    setjoin_pg::mint::user(setjoin_pg_mint::AUTHORITY, actor, Generation(1));
+                self.pool
+                    .run_user_read_pipelined(
+                        &verified,
+                        "SELECT hmac_secret_enc,hmac_secret_key_id FROM devices WHERE id=$1 AND revoked_at IS NULL AND enroll_state<>'revoked'",
+                        &[(&id, Type::INT8)],
+                    )
+                    .await
+                    .ok()?
+            }
+            None => {
+                const SQL: &str = "SELECT hmac_secret_enc,hmac_secret_key_id FROM devices WHERE id=$1 AND revoked_at IS NULL AND enroll_state<>'revoked'";
+                let params: [setjoin_pg::Param<'_>; 1] = [(&id, Type::INT8)];
+                self.worker
+                    .as_ref()?
+                    .run_pre_auth_read_pipelined(SQL, &params)
+                    .await
+                    .ok()?
+            }
         };
         let row = rows.first()?;
         let envelope: Option<Vec<u8>> = row.get(0);
@@ -198,13 +226,24 @@ impl DeviceResolver {
                 let digest = h.finalize();
                 let mut op = [0u8; 16];
                 op.copy_from_slice(&digest[..16]);
+                let verified =
+                    setjoin_pg::mint::user(setjoin_pg_mint::AUTHORITY, actor, Generation(1));
+                let envelope = CommandEnvelope {
+                    operation: OperationId(op),
+                    authority: verified.authority(),
+                    binding: setjoin_pg::accepted_contract(),
+                    payload_digest: Digest(digest.into()),
+                    command: (),
+                };
                 match self
-                    .exec
-                    .run_user_command(
-                        actor,
-                        setjoin_contracts::ids::OperationId(op),
+                    .pool
+                    .run_user_write_pipelined(
+                        &envelope,
+                        &verified,
+                        Instant::now() + Duration::from_secs(10),
                         "SELECT device_nonce_claim($1,$2,660)",
                         &[(&id, Type::INT8), (&nonce, Type::TEXT)],
+                        None,
                         |_| Ok(()),
                     )
                     .await
@@ -214,13 +253,11 @@ impl DeviceResolver {
                 }
             }
             None => {
+                const CLAIM_SQL: &str = "SELECT device_nonce_claim($1,$2,660)";
+                let params: [setjoin_pg::Param<'_>; 2] = [(&id, Type::INT8), (&nonce, Type::TEXT)];
                 self.worker
-                    .as_ref()
-                    .unwrap_or(&self.exec)
-                    .protocol_statement(
-                        "SELECT device_nonce_claim($1,$2,660)",
-                        &[(&id, Type::INT8), (&nonce, Type::TEXT)],
-                    )
+                    .as_ref()?
+                    .run_autocommit_statement(CLAIM_SQL, &params)
                     .await
                     .ok()?;
             }

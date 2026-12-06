@@ -86,7 +86,7 @@ async fn run(route: &str, case: &str) -> Result<(), BoxError> {
   let oracle=common::go_oracle::start_named(&db,s3,None,"gofree-chat3-deferred").await?;
   let routes=if oracle.is_some(){RouteTable::proxy_all()}else{
    let denylist = common::loaded_denylist(&db).await?;
-   let commands=std::sync::Arc::new(setjoin_gateway::jmap::JmapCommands{services:None,worker:None,exec:common::patient_exec(db.app.as_deref().unwrap_or(&db.dsn),2)?,keys:common::recovery_keys(),issuer:"mailserver".into(),denylist:Some(denylist)});
+   let commands=std::sync::Arc::new({ let __tx_app = common::patient_exec(db.app.as_deref().unwrap_or(&db.dsn),2)?; setjoin_gateway::jmap::JmapCommands { tx_factory: crate::common::tx_factory_with(&__tx_app, &None::<setjoin_pg::WorkerPool>),services:None,worker:None,exec: __tx_app,keys:common::recovery_keys(),issuer:"mailserver".into(),denylist:Some(denylist)} });
    RouteTable::proxy_all().with(setjoin_gateway::jmap::presence::PresenceRoute{commands,registry:setjoin_jmap::connections::ConnectionRegistry::default()})
   };
   let gateway=Gateway::new(Config{upstream:oracle.as_ref().map(|o|format!("http://{}",o.address).parse()).transpose()?,trusted_proxies:TrustedProxies::parse("")?,upstream_header_timeout:setjoin_gateway::proxy::DEFAULT_HEADER_TIMEOUT,edge_limit:None},routes)?.with_inventory(include_str!("../route-inventory.json"))?;

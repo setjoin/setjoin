@@ -5,17 +5,17 @@ mod input;
 use hyper::{Method, Request, Response};
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory};
 use setjoin_authz::token::KeySource;
-use setjoin_pg::ScopedExecutor;
-use setjoin_pg::{CommandOutcome, Rejection};
+use setjoin_pg::{AppPool, CommandOutcome, Rejection, WorkerPool};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
 pub struct ExchangeRoute<K: KeySource + 'static> {
-    pub exec: ScopedExecutor,
-    pub worker: ScopedExecutor,
+    pub exec: AppPool,
+    pub worker: WorkerPool,
     pub keys: Arc<K>,
     pub issuer: String,
     pub artifacts: Artifacts,
+    pub tx_factory: TxFactory,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -142,11 +142,12 @@ impl<K: KeySource + 'static> Intercept for ExchangeRoute<K> {
         })
     }
     fn handle(&self, mut r: Request<Body>, c: RequestContext) -> BoxFuture<Response<Body>> {
-        let (exec, worker, keys, issuer) = (
+        let (exec, _worker, keys, issuer, factory) = (
             self.exec.clone(),
             self.worker.clone(),
             self.keys.clone(),
             self.issuer.clone(),
+            self.tx_factory.clone(),
         );
         let artifacts = self.artifacts.clone();
         Box::pin(async move {
@@ -155,11 +156,6 @@ impl<K: KeySource + 'static> Intercept for ExchangeRoute<K> {
             let auth = match verdict {
                 Ok(auth) => auth,
                 Err(refusal) => return crate::deny::answer(refusal, r, &c).await,
-            };
-            let Some(factory) =
-                crate::policy_composition::tx_factory_from_executors(&exec, Some(&worker))
-            else {
-                return crate::mailboxes::bare(503, "service unavailable", &c, "");
             };
             let Some(operation) = crate::jmap::random() else {
                 return crate::mailboxes::bare(503, "service unavailable", &c, "");

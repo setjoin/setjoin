@@ -12,7 +12,7 @@ use setjoin_gateway::{
     platform_terms::PlatformTermsRoute, Body, BoxFuture, Config, Gateway, Intercept,
     RequestContext, RouteTable, TrustedProxies,
 };
-use setjoin_pg::ScopedExecutor;
+use setjoin_pg::AppPool;
 use std::sync::Arc;
 
 struct Probe {
@@ -630,7 +630,7 @@ pub async fn run(action: &str, kind: &str, fault: Option<&str>) -> Result<(), Bo
         };
         let recording = go.is_some();
         let patient = std::time::Duration::from_secs(30);
-        let exec = ScopedExecutor::from_dsn_with(
+        let exec = setjoin_pg::AppPool::from_dsn_with(
             db.app.as_deref().unwrap_or(&db.dsn),
             4,
             setjoin_pg::Timeouts { pool_wait: patient, create: patient, statement: patient },
@@ -641,7 +641,7 @@ pub async fn run(action: &str, kind: &str, fault: Option<&str>) -> Result<(), Bo
             inner: PlatformTermsRoute::new(exec, Arc::new(common::recovery_keys()), "mailserver".into())
                 .with_store(Arc::new(setjoin_gateway::recovery_worker::S3Store::new(&format!("http://{s3}"), "mailblobs", "test-access", "test-secret")?))
                 .with_resolver(setjoin_platform::dns::Resolver::Server(super::dns::ADDRESS.parse().expect("address")))
-                .with_worker(ScopedExecutor::from_dsn_with(&db.dsn, 4, setjoin_pg::Timeouts { pool_wait: patient, create: patient, statement: patient }).map_err(|e| e.0)?),
+                .with_worker(setjoin_pg::WorkerPool::from_dsn_with(&db.dsn, 4, setjoin_pg::Timeouts { pool_wait: patient, create: patient, statement: patient }).map_err(|e| e.0)?),
             changed_status: mutant,
         };
         let mut inventory: Value = serde_json::from_str(include_str!("../../route-inventory.json"))?;

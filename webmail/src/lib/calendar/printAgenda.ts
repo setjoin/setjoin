@@ -1,5 +1,5 @@
 import { localeCode } from '$lib/i18n';
-import { escapeHtml, openPrintWindow } from '$lib/util/printWindow';
+import { escapeHtml, openPrintWindow } from '$lib/utils/printWindow';
 import type { CalendarEvent } from '$lib/types/jmap';
 
 // EVERY event field (title/location/description/attendee names) is user- or

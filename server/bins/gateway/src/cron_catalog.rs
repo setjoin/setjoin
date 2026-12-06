@@ -1,23 +1,15 @@
 //! The Rust cron catalog: frozen Go's `AllTasks()` (`mailserver/internal/cron/tasks.go`)
 //! plus Rust-only maintenance tasks (`prune-rust-operation-receipts`, #473).
 //!
-//! Frozen Go tasks run one fixed statement through
-//! `WorkerDatabase::run_cron_statement`, exactly as Go's executor runs it. The
-//! statements are copied verbatim, including the three `system_config` COALESCE
-//! calls and the inline `prune-bulk-role-jobs` DELETE; the reducers stay the
-//! business authority. Schedules and timeouts live in `workers::task_spec`.
-//! A task runs in Rust only when it is registered through
-//! `CronScheduler::register_transferred` (per-task advisory lock).
-use crate::workers::{Action, CronScheduler, WorkerError};
-use setjoin_pg::workers::WorkerDatabase;
-use std::sync::Arc;
+//! Tasks run via `supervisor::schedule::ScheduleRunner` against `WorkerPool`
+//! / owner pools; schedules and timeouts live in `workers::go_task_spec`.
 use std::time::{Duration, Instant};
 
 /// Rust-only retention sweep for `public.rust_operation_receipts` (#473).
 pub const PRUNE_RECEIPTS_TASK: &str = "prune-rust-operation-receipts";
-const PRUNE_RECEIPTS_BATCH_SIZE: i32 = 5_000;
-const PRUNE_RECEIPTS_MAX_BATCHES: usize = 20;
-const PRUNE_RECEIPTS_BUDGET: Duration = Duration::from_secs(20);
+pub const PRUNE_RECEIPTS_BATCH_SIZE: i32 = 5_000;
+pub const PRUNE_RECEIPTS_MAX_BATCHES: usize = 20;
+pub const PRUNE_RECEIPTS_BUDGET: Duration = Duration::from_secs(20);
 const PRUNE_RECEIPTS_MAX_BATCH_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Which credential a task runs on. Per `scripts/provision-roles.sql`,
@@ -27,14 +19,6 @@ const PRUNE_RECEIPTS_MAX_BATCH_TIMEOUT: Duration = Duration::from_secs(10);
 pub enum Credential {
     Worker,
     Owner,
-}
-
-/// The worker and owner connections a cron task can run on. Both default to
-/// the request DSN until the native-RLS flip, like Go.
-#[derive(Clone)]
-pub struct CronDatabases {
-    pub worker: WorkerDatabase,
-    pub owner: WorkerDatabase,
 }
 
 /// `(task name, frozen statement, credential)` in Go's `AllTasks()` order.
@@ -79,49 +63,95 @@ pub fn credential(name: &str) -> Option<Credential> {
 }
 
 /// Drain expired `public.rust_operation_receipts` rows in bounded per-batch
-/// transactions (#473). Each batch runs in its own transaction with a
-/// server-side `SET LOCAL statement_timeout` bounded to remaining budget
-/// (`1..=10_000` ms). Breaks on partial batch, `max_batches`, or soft budget
-/// exhaustion; propagates any DB/`BZ040` error.
-pub async fn drain_rust_operation_receipts(
-    db: &WorkerDatabase,
+/// transactions over [`setjoin_pg::WorkerPool`] (`ScheduleRunner` callback).
+/// Preserves the exact 20x5000 multi-batch loop semantics with per-batch
+/// `SET LOCAL statement_timeout` bounded to remaining budget (`1..=10_000` ms).
+/// Returns the deleted count, or `None` when the scheduler no longer owns the batch.
+pub async fn drain_rust_operation_receipts_pool(
+    pool: &setjoin_pg::WorkerPool,
+    claim: &setjoin_workqueue::ScheduleRow,
     batch_size: i32,
     max_batches: usize,
     budget: Duration,
-) -> Result<u64, WorkerError> {
-    let conn = db.connect().await?;
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<Option<u64>, String> {
     let started = Instant::now();
     let mut total: u64 = 0;
     let mut batches: usize = 0;
     loop {
         let elapsed = started.elapsed();
-        if batches >= max_batches || elapsed >= budget {
+        if cancel.is_cancelled() || batches >= max_batches || elapsed >= budget {
             break;
         }
         let remaining = budget.saturating_sub(elapsed);
         let batch_timeout = remaining.min(PRUNE_RECEIPTS_MAX_BATCH_TIMEOUT);
-        conn.begin_with_timeout(batch_timeout).await?;
-        let rows = conn
-            .query(
-                "SELECT public.prune_rust_operation_receipts($1)",
-                &[(&batch_size, setjoin_pg::Type::INT4)],
+        let mut tx = pool
+            .begin_read_committed_write_bounded(batch_timeout)
+            .await
+            .map_err(|e| match e.sqlstate {
+                Some(code) => format!("{code}: {}", e.message),
+                None => e.message,
+            })?;
+        let batch = async {
+            let lock = tx
+                .query(
+                    "SELECT 1 WHERE pg_catalog.pg_try_advisory_xact_lock(
+                        pg_catalog.hashtextextended('cron-task:' || $1, 0))",
+                    &[(&claim.task_name, setjoin_pg::Type::TEXT)],
+                )
+                .await?;
+            if lock.is_empty() {
+                return Ok(Vec::new());
+            }
+            // A peer may have committed a newer claim before we obtained the lock.
+            // READ COMMITTED gives this second statement a fresh snapshot.
+            tx.query(
+                "SELECT public.prune_rust_operation_receipts($1)
+                   FROM public.worker_schedules
+                  WHERE task_name = $2 AND fencing_token = $3 AND lease_owner = $4
+                    AND lease_expires_at > clock_timestamp()",
+                &[
+                    (&batch_size, setjoin_pg::Type::INT4),
+                    (&claim.task_name, setjoin_pg::Type::TEXT),
+                    (&claim.fencing_token, setjoin_pg::Type::INT8),
+                    (&claim.lease_owner, setjoin_pg::Type::TEXT),
+                ],
             )
-            .await?;
-        let deleted: i64 = rows
-            .first()
-            .ok_or("prune_rust_operation_receipts returned no rows")?
-            .try_get(0)?;
-        conn.batch("COMMIT").await?;
+            .await
+        }
+        .await;
+        let rows = match batch {
+            Ok(rows) => rows,
+            Err(err) => {
+                let _ = tx.rollback().await;
+                return Err(match err.sqlstate {
+                    Some(code) => format!("{code}: {}", err.message),
+                    None => err.message,
+                });
+            }
+        };
+        let deleted: i64 = match rows.first() {
+            Some(row) => match row.try_get(0) {
+                Ok(v) => v,
+                Err(err) => {
+                    let _ = tx.rollback().await;
+                    return Err(err.to_string());
+                }
+            },
+            None => {
+                tx.rollback().await.map_err(|e| e.message)?;
+                return Ok(None);
+            }
+        };
+        tx.commit().await.map_err(|e| e.message)?;
         total = total.saturating_add(u64::try_from(deleted).unwrap_or(0));
         batches += 1;
-        if deleted < i64::from(batch_size)
-            || batches >= max_batches
-            || started.elapsed() >= budget
+        if deleted < i64::from(batch_size) || batches >= max_batches || started.elapsed() >= budget
         {
             break;
         }
     }
-    Ok(total)
+    Ok(Some(total))
 }
 
 /// The frozen SQL statement for `name`, or None if unknown.
@@ -141,81 +171,4 @@ pub fn supervised_tasks() -> Vec<(&'static str, &'static str, Credential)> {
         .copied()
         .filter(|(name, _, _)| *name != "dispatch-scheduled-actions")
         .collect()
-}
-
-/// The Rust callback for cron task `name`, or None when no such task exists.
-pub fn cron_action(name: &str, dbs: &CronDatabases) -> Option<Action> {
-    if name.starts_with("chat-") {
-        // Chat keeps its own callbacks (#365); same statements as the catalog rows.
-        return crate::chat_workers::cron_action(name, &dbs.worker);
-    }
-    if name == PRUNE_RECEIPTS_TASK {
-        let db = dbs.worker.clone();
-        return Some(Arc::new(move || {
-            let db = db.clone();
-            Box::pin(async move {
-                drain_rust_operation_receipts(
-                    &db,
-                    PRUNE_RECEIPTS_BATCH_SIZE,
-                    PRUNE_RECEIPTS_MAX_BATCHES,
-                    PRUNE_RECEIPTS_BUDGET,
-                )
-                .await
-                .map(|_| ())
-            })
-        }));
-    }
-    let (_, sql, credential) = CATALOG.iter().find(|(n, ..)| *n == name)?;
-    let db = match credential {
-        Credential::Worker => dbs.worker.clone(),
-        Credential::Owner => dbs.owner.clone(),
-    };
-    let sql: &'static str = sql;
-    Some(Arc::new(move || {
-        let db = db.clone();
-        Box::pin(async move { db.run_cron_statement(sql).await })
-    }))
-}
-
-/// Register explicitly listed cron tasks and auto-register
-/// `prune-rust-operation-receipts` when `tasks` is non-empty and it was not
-/// explicitly listed (#473). Explicit tasks fail fast on lock contention;
-/// auto-registration logs and skips when another Rust scheduler already holds
-/// `cron-task:prune-rust-operation-receipts`, while still failing on DB/config
-/// errors.
-pub async fn register_cron_tasks(
-    scheduler: &mut CronScheduler,
-    tasks: &[&str],
-    dbs: &CronDatabases,
-    go_off: &str,
-) -> Result<(), String> {
-    let mut has_prune_receipts = false;
-    for &name in tasks {
-        if name == PRUNE_RECEIPTS_TASK {
-            has_prune_receipts = true;
-        }
-        let action = cron_action(name, dbs)
-            .ok_or_else(|| format!("cron:{name} has no Rust implementation yet"))?;
-        scheduler
-            .register_transferred(name, action, go_off)
-            .await
-            .map_err(|e| e.to_string())?;
-    }
-    if !tasks.is_empty() && !has_prune_receipts {
-        let action = cron_action(PRUNE_RECEIPTS_TASK, dbs)
-            .ok_or_else(|| format!("cron:{PRUNE_RECEIPTS_TASK} has no Rust implementation yet"))?;
-        match scheduler
-            .try_register_transferred(PRUNE_RECEIPTS_TASK, action)
-            .await
-        {
-            Ok(true) => {}
-            Ok(false) => {
-                eprintln!(
-                    "setjoin-gateway: cron task {PRUNE_RECEIPTS_TASK} is already held by another Rust scheduler; skipping auto-registration"
-                );
-            }
-            Err(e) => return Err(e.to_string()),
-        }
-    }
-    Ok(())
 }

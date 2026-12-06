@@ -101,7 +101,7 @@ async fn outbound_signing_emits_a_complete_verifiable_dkim_signature() {
         return;
     };
     let owner = db.connect().await.unwrap();
-    let worker = setjoin_pg::workers::WorkerDatabase::new(&db.dsn).unwrap();
+    let worker = setjoin_pg::WorkerPool::from_dsn(&db.dsn, 8).unwrap();
     for (algorithm, selector, record) in [
         ("rsa-sha256", "sf2rsa", rsa_record()),
         ("ed25519-sha256", "sf2ed", ed_record()),
@@ -317,7 +317,7 @@ async fn start(dsn: &str, dns: Value, features: Features) -> Live {
     let (stop, rx) = watch::channel(false);
     let blobs = Arc::new(auth_blobs::Blobs::default());
     let server = setjoin_smtp::Server::new()
-        .with_database(setjoin_pg::workers::WorkerDatabase::new(dsn).unwrap())
+        .with_database(setjoin_pg::WorkerPool::from_dsn(dsn, 8).unwrap())
         .with_mail_auth(MailAuth::new(features, Arc::new(auth_dns::FixtureDns(dns))))
         .with_blob_store(blobs.clone());
     let task = tokio::spawn(Arc::new(server).serve(listener, rx));

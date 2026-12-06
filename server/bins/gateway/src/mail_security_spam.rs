@@ -13,7 +13,7 @@ use setjoin_authz::principals::{AdminPermissionProof, TxFactory, UserPrincipal};
 use setjoin_authz::Authorized;
 use setjoin_mail_security::spam as db;
 use setjoin_mail_security::sql as mailsec_sql;
-use setjoin_pg::{CommandOutcome, ScopedExecutor, StatementFailure};
+use setjoin_pg::{CommandOutcome, StatementFailure, WorkerPool};
 use sha2::{Digest, Sha256};
 
 struct Out<'a> {
@@ -155,7 +155,7 @@ pub(crate) async fn handle(
     _client_ip: &str,
     user: &UserPrincipal,
     admin: Option<&AdminPermissionProof>,
-    worker: &ScopedExecutor,
+    worker: &WorkerPool,
 ) -> Response<Body> {
     use crate::mail_security::Action as A;
     let out = Out {
@@ -285,9 +285,7 @@ pub(crate) async fn handle(
             )
             .await
             {
-                CommandOutcome::Committed(raw) => {
-                    out.send(raw.body, 200, Some(&raw.generation))
-                }
+                CommandOutcome::Committed(raw) => out.send(raw.body, 200, Some(&raw.generation)),
                 CommandOutcome::RolledBack(e) => classified(
                     state(&e),
                     "sender list replacement failed",

@@ -1,14 +1,19 @@
 //! Guest lifecycle reconciliation, independent of admission toggles.
-use setjoin_pg::workers::WorkerDatabase;
+use setjoin_pg::{Type, WorkerPool};
 pub struct GuestLifecycle {
-    pub db: WorkerDatabase,
+    pub pool: WorkerPool,
     pub endpoint: Option<String>,
     pub key: String,
     pub secret: String,
 }
 impl GuestLifecycle {
     pub async fn expire(&self) -> Result<(), String> {
-        self.db.guest_expire_due().await.map_err(|e| e.to_string())
+        let mut tx = self.pool.begin_read_write().await.map_err(|e| e.message)?;
+        if let Err(err) = tx.execute("SELECT guest_expire_due(500)", &[]).await {
+            let _ = tx.rollback().await;
+            return Err(err.message);
+        }
+        tx.commit().await.map_err(|e| e.message)
     }
     pub async fn drain(&self, user: Option<i64>) -> Result<(), String> {
         let Some(endpoint) = self.endpoint.as_deref() else {
@@ -17,10 +22,16 @@ impl GuestLifecycle {
         if user.is_some_and(|n| n <= 0) {
             return Err("guest lifecycle: positive user id required".into());
         }
-        let c = self.db.connect().await.map_err(|e| e.to_string())?;
         for _ in 0..100 {
-            use setjoin_pg::Type;
-            let rows=c.query("UPDATE guest_live_eviction_intents SET attempt_count=attempt_count+1,last_attempt_at=now(),next_attempt_at=now()+interval '30 seconds' WHERE id=(SELECT id FROM guest_live_eviction_intents WHERE completed_at IS NULL AND next_attempt_at<=now() AND ($1::bigint IS NULL OR guest_user_id=$1) ORDER BY next_attempt_at,id FOR UPDATE SKIP LOCKED LIMIT 1) RETURNING id,room_name::text,identity,(extract(epoch FROM transition_at)*1000000)::bigint,(extract(epoch FROM retry_until)*1000000)::bigint,attempt_count",&[(&user,Type::INT8)]).await?;
+            let mut tx = self.pool.begin_read_write().await.map_err(|e| e.message)?;
+            let rows = match tx.query("UPDATE guest_live_eviction_intents SET attempt_count=attempt_count+1,last_attempt_at=now(),next_attempt_at=now()+interval '30 seconds' WHERE id=(SELECT id FROM guest_live_eviction_intents WHERE completed_at IS NULL AND next_attempt_at<=now() AND ($1::bigint IS NULL OR guest_user_id=$1) ORDER BY next_attempt_at,id FOR UPDATE SKIP LOCKED LIMIT 1) RETURNING id,room_name::text,identity,(extract(epoch FROM transition_at)*1000000)::bigint,(extract(epoch FROM retry_until)*1000000)::bigint,attempt_count", &[(&user, Type::INT8)]).await {
+                Ok(rows) => rows,
+                Err(err) => {
+                    let _ = tx.rollback().await;
+                    return Err(err.message);
+                }
+            };
+            tx.commit().await.map_err(|e| e.message)?;
             let Some(row) = rows.first() else {
                 return Ok(());
             };
@@ -36,12 +47,25 @@ impl GuestLifecycle {
                 .map_err(|e| e.to_string())?
                 .as_micros() as i128;
             if outcome.is_ok() && now >= i128::from(horizon) {
-                let _=c.query("UPDATE guest_live_eviction_intents SET completed_at=now(),next_attempt_at=now(),last_error=NULL WHERE id=$1",&[(&id,Type::INT8)]).await;
+                if let Ok(mut tx) = self.pool.begin_read_write().await {
+                    match tx.query("UPDATE guest_live_eviction_intents SET completed_at=now(),next_attempt_at=now(),last_error=NULL WHERE id=$1", &[(&id, Type::INT8)]).await {
+                        Ok(_) => { if let Err(e) = tx.commit().await { eprintln!("guest worker: intent {id} completion commit failed: {}", e.message);  } }
+                        Err(_) => { let _ = tx.rollback().await; }
+                    }
+                }
                 continue;
             }
             let error = outcome.err().unwrap_or_default();
             if !error.is_empty() && attempts >= 60 {
-                if c.query("UPDATE guest_live_eviction_intents SET next_attempt_at='infinity',last_error=NULLIF($2,'') WHERE id=$1",&[(&id,Type::INT8),(&error,Type::TEXT)]).await.is_ok(){continue}
+                if let Ok(mut tx) = self.pool.begin_read_write().await {
+                    if tx.query("UPDATE guest_live_eviction_intents SET next_attempt_at='infinity',last_error=NULLIF($2,'') WHERE id=$1", &[(&id, Type::INT8), (&error, Type::TEXT)]).await.is_ok() {
+                        if tx.commit().await.is_ok() {
+                            continue;
+                        }
+                    } else {
+                        let _ = tx.rollback().await;
+                    }
+                }
             }
             let delay: i32 = if !error.is_empty() {
                 (1i32 << ((attempts - 1).clamp(0, 9) as u32)).min(300)
@@ -50,7 +74,12 @@ impl GuestLifecycle {
             } else {
                 60
             };
-            let _=c.query("UPDATE guest_live_eviction_intents SET next_attempt_at=now()+make_interval(secs=>$2::integer),last_error=NULLIF($3,'') WHERE id=$1",&[(&id,Type::INT8),(&delay,Type::INT4),(&error,Type::TEXT)]).await;
+            if let Ok(mut tx) = self.pool.begin_read_write().await {
+                match tx.query("UPDATE guest_live_eviction_intents SET next_attempt_at=now()+make_interval(secs=>$2::integer),last_error=NULLIF($3,'') WHERE id=$1", &[(&id, Type::INT8), (&delay, Type::INT4), (&error, Type::TEXT)]).await {
+                    Ok(_) => { if let Err(e) = tx.commit().await { eprintln!("guest worker: intent {id} reschedule commit failed: {}", e.message);  } }
+                    Err(_) => { let _ = tx.rollback().await; }
+                }
+            }
         }
         Ok(())
     }

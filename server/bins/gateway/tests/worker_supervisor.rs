@@ -31,7 +31,6 @@ use setjoin_gateway::supervisor::schedule::{
 };
 use setjoin_gateway::supervisor::worm::WormArmConsumer;
 use setjoin_gateway::supervisor::{SupervisorConfig, WorkerSupervisor};
-use setjoin_pg::workers::WorkerDatabase;
 use setjoin_pg::WorkerPool;
 use setjoin_workqueue::{ClaimSpec, ScheduleCredential, ScheduleSpec, WorkQueue, WorkRequest};
 
@@ -177,7 +176,7 @@ async fn four_supervisors_30_tasks_zero_double_runs_and_distributed() -> Result<
                                     .or_default()
                                     .push(ctx.node_id);
                                 total_runs.fetch_add(1, Ordering::SeqCst);
-                                Ok(())
+                                Ok(setjoin_gateway::supervisor::schedule::CallbackOutcome::Completed)
                             })
                         }),
                         safe_to_release: true,
@@ -375,11 +374,17 @@ async fn mixed_version_legacy_advisory_lock_blocks_schedule_claim() -> Result<()
         .batch_execute("DELETE FROM public.worker_schedules WHERE task_name = 'test549-mixed'")
         .await?;
 
-    let legacy_db = WorkerDatabase::new(&db.dsn)?;
-    let legacy_lock = legacy_db
-        .try_cron_task_lock("test549-mixed")
+    let (legacy_client, legacy_conn) =
+        tokio_postgres::connect(&db.dsn, tokio_postgres::NoTls).await?;
+    let legacy_driver = tokio::spawn(legacy_conn);
+    let acquired: bool = legacy_client
+        .query_one(
+            "SELECT pg_catalog.pg_try_advisory_lock(pg_catalog.hashtextextended('cron-task:test549-mixed', 0))",
+            &[],
+        )
         .await?
-        .expect("legacy advisory lock acquired");
+        .get(0);
+    assert!(acquired, "legacy advisory lock acquired");
 
     let sup = WorkerSupervisor::boot(SupervisorConfig::new(&db.dsn).with_node_id("node-mixed-new"))
         .await?;
@@ -404,7 +409,16 @@ async fn mixed_version_legacy_advisory_lock_blocks_schedule_claim() -> Result<()
         "worker_schedule_claim must skip task held by legacy cron-task advisory lock"
     );
 
-    legacy_lock.release().await?;
+    let unlocked: bool = legacy_client
+        .query_one(
+            "SELECT pg_catalog.pg_advisory_unlock(pg_catalog.hashtextextended('cron-task:test549-mixed', 0))",
+            &[],
+        )
+        .await?
+        .get(0);
+    assert!(unlocked);
+    drop(legacy_client);
+    let _ = legacy_driver.await;
 
     let claimed = sup
         .ctx()
@@ -421,6 +435,191 @@ async fn mixed_version_legacy_advisory_lock_blocks_schedule_claim() -> Result<()
     admin
         .batch_execute("DELETE FROM public.worker_schedules WHERE task_name = 'test549-mixed'")
         .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn receipt_prune_defers_to_legacy_scheduler_after_claim() -> Result<(), common::BoxError> {
+    use setjoin_gateway::cron_catalog::PRUNE_RECEIPTS_TASK;
+    use setjoin_gateway::supervisor::schedule::scheduled_task_for_cron;
+
+    let _serial = SERIAL.lock().await;
+    let Some(db) = Db::for_case("receipt-prune-post-claim-handover") else {
+        return Ok(());
+    };
+    let admin = Arc::new(db.connect().await?);
+    admin
+        .execute(
+            "DELETE FROM public.worker_schedules WHERE task_name=$1",
+            &[&PRUNE_RECEIPTS_TASK],
+        )
+        .await?;
+    let receipt: String = admin.query_one(
+        "INSERT INTO public.rust_operation_receipts (operation_id, family, command, committed_at)
+         VALUES (gen_random_uuid(), 'F21', 'handover-test', now() - interval '20 years')
+         RETURNING operation_id::text",
+        &[],
+    ).await?.get(0);
+    let supervisor = WorkerSupervisor::boot(SupervisorConfig::new(db.worker_dsn())).await?;
+    let mut task = scheduled_task_for_cron(PRUNE_RECEIPTS_TASK, "UTC")?;
+    let ScheduleHandler::Callback { handler, .. } = &mut task.handler else {
+        panic!("receipt pruning must use the multi-batch callback")
+    };
+    let prune = handler.clone();
+    let legacy = admin.clone();
+    *handler = Arc::new(move |ctx, row, cancel| {
+        let prune = prune.clone();
+        let legacy = legacy.clone();
+        Box::pin(async move {
+            // The runner has already committed its claim when it dispatches this callback.
+            legacy
+                .query_one(
+                    "SELECT pg_advisory_lock(hashtextextended('cron-task:' || $1, 0))",
+                    &[&PRUNE_RECEIPTS_TASK],
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            prune(ctx, row, cancel).await
+        })
+    });
+    let runner = ScheduleRunner::new(vec![task], ScheduleRunnerConfig::default());
+    runner
+        .register_all(&supervisor.ctx().schedule_store)
+        .await?;
+    assert_eq!(runner.tick_once(supervisor.ctx()).await?, 1);
+    let state = admin.query_one(
+        "SELECT EXISTS (SELECT 1 FROM public.rust_operation_receipts WHERE operation_id=$2::text::uuid),
+                lease_owner IS NULL AND next_due_at <= now(), last_outcome IS NULL
+           FROM public.worker_schedules WHERE task_name=$1",
+        &[&PRUNE_RECEIPTS_TASK, &receipt],
+    ).await?;
+    assert!(
+        state.get::<_, bool>(0),
+        "legacy lock must preserve the receipt"
+    );
+    assert!(
+        state.get::<_, bool>(1),
+        "blocked task must release its lease and stay due"
+    );
+    assert!(
+        state.get::<_, bool>(2),
+        "a blocked run must not report completion"
+    );
+
+    admin
+        .query_one(
+            "SELECT pg_advisory_unlock(hashtextextended('cron-task:' || $1, 0))",
+            &[&PRUNE_RECEIPTS_TASK],
+        )
+        .await?;
+    let retry = ScheduleRunner::new(
+        vec![scheduled_task_for_cron(PRUNE_RECEIPTS_TASK, "UTC")?],
+        ScheduleRunnerConfig::default(),
+    );
+    assert_eq!(retry.tick_once(supervisor.ctx()).await?, 1);
+    let retried = admin.query_one(
+        "SELECT NOT EXISTS (SELECT 1 FROM public.rust_operation_receipts WHERE operation_id=$2::text::uuid),
+                last_outcome = 'ok' AND next_due_at > now()
+           FROM public.worker_schedules WHERE task_name=$1",
+        &[&PRUNE_RECEIPTS_TASK, &receipt],
+    ).await?;
+    assert!(retried.get::<_, bool>(0));
+    assert!(retried.get::<_, bool>(1));
+    admin
+        .execute(
+            "DELETE FROM public.worker_schedules WHERE task_name=$1",
+            &[&PRUNE_RECEIPTS_TASK],
+        )
+        .await?;
+    supervisor.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn stale_receipt_prune_cannot_delete_after_peer_reclaims() -> Result<(), common::BoxError> {
+    use setjoin_gateway::cron_catalog::PRUNE_RECEIPTS_TASK;
+    use setjoin_gateway::supervisor::schedule::scheduled_task_for_cron;
+
+    let _serial = SERIAL.lock().await;
+    let Some(db) = Db::for_case("receipt-prune-stale-worker") else {
+        return Ok(());
+    };
+    let admin = Arc::new(db.connect().await?);
+    admin
+        .execute(
+            "DELETE FROM public.worker_schedules WHERE task_name=$1",
+            &[&PRUNE_RECEIPTS_TASK],
+        )
+        .await?;
+    let receipt: String = admin.query_one(
+        "INSERT INTO public.rust_operation_receipts (operation_id, family, command, committed_at)
+         VALUES (gen_random_uuid(), 'F21', 'stale-worker-test', now() - interval '20 years')
+         RETURNING operation_id::text",
+        &[],
+    ).await?.get(0);
+    let supervisor = WorkerSupervisor::boot(SupervisorConfig::new(db.worker_dsn())).await?;
+    let mut task = scheduled_task_for_cron(PRUNE_RECEIPTS_TASK, "UTC")?;
+    let ScheduleHandler::Callback { handler, .. } = &mut task.handler else {
+        panic!("receipt pruning must use the multi-batch callback")
+    };
+    let prune = handler.clone();
+    let control = admin.clone();
+    *handler = Arc::new(move |ctx, row, cancel| {
+        let control = control.clone();
+        let prune = prune.clone();
+        Box::pin(async move {
+            control
+                .execute(
+                    "UPDATE public.worker_schedules SET lease_expires_at=clock_timestamp()
+                  WHERE task_name=$1 AND fencing_token=$2 AND lease_owner=$3",
+                    &[&row.task_name, &row.fencing_token, &ctx.node_id],
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            let peer = ctx
+                .schedule_store
+                .claim(std::slice::from_ref(&row.task_name), "prune-peer", 60, 1)
+                .await
+                .map_err(|e| e.to_string())?;
+            if peer.len() != 1 || peer[0].fencing_token <= row.fencing_token {
+                return Err("peer did not reclaim the expired lease".into());
+            }
+            prune(ctx, row, cancel).await
+        })
+    });
+    let runner = ScheduleRunner::new(vec![task], ScheduleRunnerConfig::default());
+    runner
+        .register_all(&supervisor.ctx().schedule_store)
+        .await?;
+    assert_eq!(runner.tick_once(supervisor.ctx()).await?, 1);
+    let state = admin.query_one(
+        "SELECT EXISTS (SELECT 1 FROM public.rust_operation_receipts WHERE operation_id=$2::text::uuid),
+                lease_owner, last_outcome IS NULL
+           FROM public.worker_schedules WHERE task_name=$1",
+        &[&PRUNE_RECEIPTS_TASK, &receipt],
+    ).await?;
+    assert_eq!(
+        state.get::<_, Option<String>>(1).as_deref(),
+        Some("prune-peer")
+    );
+    assert!(
+        state.get::<_, bool>(0),
+        "an expired worker must preserve the peer's receipt batch"
+    );
+    assert!(state.get::<_, bool>(2));
+    admin
+        .execute(
+            "DELETE FROM public.worker_schedules WHERE task_name=$1",
+            &[&PRUNE_RECEIPTS_TASK],
+        )
+        .await?;
+    admin
+        .execute(
+            "DELETE FROM public.rust_operation_receipts WHERE operation_id=$1::text::uuid",
+            &[&receipt],
+        )
+        .await?;
+    supervisor.shutdown().await?;
     Ok(())
 }
 
@@ -480,6 +679,27 @@ async fn supervisor_boot_refuses_nobypassrls_and_bounded_tx_exceeds_2s(
         "expected query_canceled 57014, got {timeout_err:?}"
     );
     let _ = short_tx.rollback().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn shutdown_reports_task_error_during_abort_grace() -> Result<(), common::BoxError> {
+    let _serial = SERIAL.lock().await;
+    let Some(db) = Db::for_case("ws-shutdown-grace-error") else {
+        return Ok(());
+    };
+    let mut supervisor = WorkerSupervisor::boot(
+        SupervisorConfig::new(&db.dsn).with_drain_timeout(Duration::from_millis(400)),
+    )
+    .await?;
+    supervisor.spawn("grace-task", |ctx| async move {
+        ctx.abort_inflight.cancelled().await;
+        Err("settlement failed".into())
+    });
+    assert_eq!(
+        supervisor.shutdown().await.unwrap_err(),
+        "grace-task: settlement failed"
+    );
     Ok(())
 }
 
@@ -662,7 +882,7 @@ async fn durable_worm_arming_restart_404_403_invalid_and_dlq_replay() -> Result<
         .await?;
 
     let pool = WorkerPool::from_dsn(&db.dsn, 4).map_err(|e| e.0)?;
-    let queue = WorkQueue::new(pool);
+    let queue = WorkQueue::new(pool.clone());
 
     let make_payload = |sha: &str, days: i64| -> WormArmPayload {
         let until = blob_retention::retain_until(Timestamp::now(), days);
@@ -988,7 +1208,7 @@ async fn legacy_admin_jobs_and_guest_digest_drain_then_retire_parity(
     };
     let admin = db.connect().await?;
     let pool = WorkerPool::from_dsn(&db.dsn, 4).map_err(|e| e.0)?;
-    let queue = WorkQueue::new(pool);
+    let queue = WorkQueue::new(pool.clone());
 
     // 1. Prove a peer-owned 'running' bulk_role_jobs row is NEVER clobbered by startup/drain,
     //    while both WorkQueue-triggered and legacy pre-upgrade 'queued' rows drain cleanly.
@@ -1066,10 +1286,9 @@ async fn legacy_admin_jobs_and_guest_digest_drain_then_retire_parity(
         .get(0);
     enqueue_eap_apply(&queue, wq_eap).await?;
 
-    let wdb = WorkerDatabase::new(&db.dsn)?;
     let consumer = LegacyJobDrainConsumer::new(
-        Some(Arc::new(BulkRoleJobs { db: wdb.clone() })),
-        Some(Arc::new(EapJobs::new(wdb))),
+        Some(Arc::new(BulkRoleJobs { db: pool.clone() })),
+        Some(Arc::new(EapJobs::new(pool))),
         None,
     );
     let handled = consumer.drain_once(&queue, "legacy-drain-node").await?;
@@ -1398,5 +1617,422 @@ async fn long_running_worker_sql_heartbeats_freely_and_excludes_legacy_advisory_
             &[&task_name],
         )
         .await?;
+    Ok(())
+}
+
+#[derive(Default)]
+struct DummyRecoveryStore(Mutex<Vec<String>>);
+impl ObjectStore for DummyRecoveryStore {
+    fn remove<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async move {
+            self.0.lock().unwrap().push(key.to_owned());
+            Ok(())
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn schedule_runner_covers_batched_receipts_recovery_cleanup_and_chat_unfurl_reap(
+) -> Result<(), common::BoxError> {
+    let _serial = SERIAL.lock().await;
+    let Some(db) = Db::for_case("ws-full-schedule-coverage") else {
+        return Ok(());
+    };
+    let admin = db.connect().await?;
+
+    // Save/reset rust_operation_receipts_retain_days and clean previous rows.
+    let saved_cfg: Option<String> = admin
+        .query_opt(
+            "SELECT value::text FROM public.system_config WHERE key = 'rust_operation_receipts_retain_days'",
+            &[],
+        )
+        .await?
+        .map(|r| r.get(0));
+    admin
+        .execute(
+            "DELETE FROM public.system_config WHERE key = 'rust_operation_receipts_retain_days'",
+            &[],
+        )
+        .await?;
+    admin
+        .execute(
+            "DELETE FROM public.rust_operation_receipts WHERE command LIKE 'ws674.%'",
+            &[],
+        )
+        .await?;
+
+    // 1. Auto-registration of prune-rust-operation-receipts when cron:* is non-empty,
+    //    plus dispatch-scheduled-actions inclusion/exclusion based on work_queue_active.
+    let no_wq = setjoin_gateway::runtime::build_supervised_schedule_tasks(
+        true,
+        "cron:dispatch-scheduled-actions,cron:prune-greylist",
+        false,
+        None::<Arc<DummyRecoveryStore>>,
+    )?;
+    let no_wq_names: HashSet<&str> = no_wq.iter().map(|t| t.spec.task_name.as_str()).collect();
+    assert!(no_wq_names.contains("dispatch-scheduled-actions"));
+    assert!(no_wq_names.contains("prune-greylist"));
+    assert!(no_wq_names.contains("prune-rust-operation-receipts"));
+
+    let with_wq = setjoin_gateway::runtime::build_supervised_schedule_tasks(
+        true,
+        "cron:dispatch-scheduled-actions,cron:prune-greylist",
+        true,
+        None::<Arc<DummyRecoveryStore>>,
+    )?;
+    let with_wq_names: HashSet<&str> = with_wq.iter().map(|t| t.spec.task_name.as_str()).collect();
+    assert!(!with_wq_names.contains("dispatch-scheduled-actions"));
+    assert!(with_wq_names.contains("prune-rust-operation-receipts"));
+
+    let disabled = setjoin_gateway::runtime::build_supervised_schedule_tasks_with_extras(
+        false,
+        "cron:prune-greylist",
+        false,
+        None::<Arc<DummyRecoveryStore>>,
+        Some(Arc::new(DummyRecoveryStore::default())),
+        true,
+    )?;
+    assert!(disabled.is_empty());
+
+    // 2. Seed 10,005 expired receipts (>1 batch of 5,000) + 2 fresh receipts.
+    admin
+        .execute(
+            "INSERT INTO public.rust_operation_receipts (operation_id, family, command, committed_at)
+             SELECT ('67400000-0000-0000-0000-' || lpad(to_hex(g), 12, '0'))::uuid,
+                    'F21',
+                    'ws674.stale',
+                    now() - interval '45 days' - (g * interval '1 second')
+               FROM generate_series(1, 10005) AS g",
+            &[],
+        )
+        .await?;
+    admin
+        .execute(
+            "INSERT INTO public.rust_operation_receipts (operation_id, family, command, committed_at)
+             SELECT ('67410000-0000-0000-0000-' || lpad(to_hex(g), 12, '0'))::uuid,
+                    'F21',
+                    'ws674.fresh',
+                    now() - interval '1 day'
+               FROM generate_series(1, 2) AS g",
+            &[],
+        )
+        .await?;
+
+    // 3. Seed expired mail-recovery-cleanup chunk & expired chat_link_previews row.
+    let account = setjoin_conformance::fixture::account(&admin, "sched674").await?;
+    let incident: String = admin
+        .query_one("SELECT gen_random_uuid()::text", &[])
+        .await?
+        .get(0);
+    let session: String = admin
+        .query_one("SELECT gen_random_uuid()::text", &[])
+        .await?
+        .get(0);
+    let recovery_key = format!(
+        "recovery-quarantine/{incident}/{session}/{}/0-{}",
+        "a".repeat(64),
+        "b".repeat(64)
+    );
+    admin
+        .execute(
+            "INSERT INTO mail_recovery_incidents (id,installation_id,minimum_timeline,maximum_timeline,reason,opened_by,step_up_binding,expires_at,idempotency_key) \
+             VALUES ($1::text::uuid,gen_random_uuid(),1,1,'sched674',$2,decode(repeat('aa',32),'hex'),now()+interval '1 day',gen_random_uuid())",
+            &[&incident, &account.user],
+        )
+        .await?;
+    admin
+        .execute(
+            "INSERT INTO mail_recovery_upload_sessions (id,incident_id,mailbox_id,uploading_user_id,device_id,artifact_identity,lineage_sha256,raw_mime_sha256,eligibility,declared_size,total_declared_size,receipt,consented_at,expires_at,idempotency_key) \
+             VALUES ($1::text::uuid,$2::text::uuid,$3,$4,gen_random_uuid(),decode(repeat('aa',32),'hex'),decode(repeat('bb',32),'hex'),decode(repeat('cc',32),'hex'),'received',1,1,'{}',now(),now()-interval '1 minute',gen_random_uuid())",
+            &[&session, &incident, &account.mailbox, &account.user],
+        )
+        .await?;
+    admin
+        .execute(
+            "INSERT INTO mail_recovery_upload_items (session_id,item_id,role,sha256,declared_size) VALUES ($1::text::uuid,'raw','raw',decode(repeat('aa',32),'hex'),1)",
+            &[&session],
+        )
+        .await?;
+    admin
+        .execute(
+            "INSERT INTO mail_recovery_upload_chunks (session_id,item_id,start_offset,size_bytes,sha256,object_key) VALUES ($1::text::uuid,'raw',0,1,decode(repeat('bb',32),'hex'),$2)",
+            &[&session, &recovery_key],
+        )
+        .await?;
+
+    let preview_hash = "sched674_expired_preview_hash";
+    admin
+        .execute(
+            "INSERT INTO public.chat_link_previews (url_hash, url, title, fetched_at) \
+             VALUES ($1, 'https://sched674.example.test', 'stale', now() - interval '15 days') \
+             ON CONFLICT (url_hash) DO UPDATE SET fetched_at = EXCLUDED.fetched_at",
+            &[&preview_hash],
+        )
+        .await?;
+
+    let recovery_store = Arc::new(DummyRecoveryStore::default());
+    let tasks = setjoin_gateway::runtime::build_supervised_schedule_tasks_with_extras(
+        true,
+        "cron:prune-greylist",
+        false,
+        None::<Arc<DummyRecoveryStore>>,
+        Some(recovery_store.clone()),
+        true,
+    )?;
+    let runner = ScheduleRunner::new(
+        tasks,
+        ScheduleRunnerConfig {
+            claim_limit: 16,
+            ..Default::default()
+        },
+    );
+
+    let sup = WorkerSupervisor::boot(
+        SupervisorConfig::new(db.worker.as_deref().ok_or("DB_WORKER_DSN required")?)
+            .with_node_id("node-sched-674")
+            .with_drain_timeout(Duration::from_secs(5)),
+    )
+    .await?;
+    runner.register_all(&sup.ctx().schedule_store).await?;
+    admin
+        .execute(
+            "UPDATE public.worker_schedules SET next_due_at = now() - interval '1 second', lease_owner = NULL, lease_expires_at = NULL \
+             WHERE task_name IN ('prune-rust-operation-receipts', 'mail-recovery-cleanup', 'chat-unfurl-reap')",
+            &[],
+        )
+        .await?;
+
+    let claimed = runner.tick_once(sup.ctx()).await?;
+    assert!(claimed >= 3, "expected >=3 claimed tasks, got {claimed}");
+
+    let stale_left: i64 = admin
+        .query_one(
+            "SELECT count(*) FROM public.rust_operation_receipts WHERE command = 'ws674.stale'",
+            &[],
+        )
+        .await?
+        .get(0);
+    let fresh_left: i64 = admin
+        .query_one(
+            "SELECT count(*) FROM public.rust_operation_receipts WHERE command = 'ws674.fresh'",
+            &[],
+        )
+        .await?
+        .get(0);
+    assert_eq!(
+        stale_left, 0,
+        "ScheduleRunner must drain all 10,005 stale receipts across multiple batches"
+    );
+    assert_eq!(fresh_left, 2, "fresh receipts must survive");
+
+    assert_eq!(
+        recovery_store.0.lock().unwrap().as_slice(),
+        std::slice::from_ref(&recovery_key),
+        "mail-recovery-cleanup schedule hook must delete expired recovery chunk"
+    );
+    let chunks_left: i64 = admin
+        .query_one(
+            "SELECT count(*) FROM mail_recovery_upload_chunks WHERE session_id = $1::text::uuid",
+            &[&session],
+        )
+        .await?
+        .get(0);
+    assert_eq!(
+        chunks_left, 0,
+        "acknowledged recovery chunk must be removed"
+    );
+
+    let previews_left: i64 = admin
+        .query_one(
+            "SELECT count(*) FROM public.chat_link_previews WHERE url_hash = $1",
+            &[&preview_hash],
+        )
+        .await?
+        .get(0);
+    assert_eq!(
+        previews_left, 0,
+        "chat-unfurl-reap must delete expired link preview"
+    );
+
+    // 4. BZ040 error propagation on prune-rust-operation-receipts records last_outcome='error'.
+    admin
+        .execute(
+            "INSERT INTO public.system_config (key, value, encrypted, updated_at)
+             VALUES ('rust_operation_receipts_retain_days', '0', false, now())
+             ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+            &[],
+        )
+        .await?;
+    admin
+        .execute(
+            "UPDATE public.worker_schedules SET next_due_at = now() - interval '1 second', lease_owner = NULL, lease_expires_at = NULL \
+             WHERE task_name = 'prune-rust-operation-receipts'",
+            &[],
+        )
+        .await?;
+    let _ = runner.tick_once(sup.ctx()).await?;
+    let err_row = admin
+        .query_one(
+            "SELECT last_outcome, last_error FROM public.worker_schedules WHERE task_name = 'prune-rust-operation-receipts'",
+            &[],
+        )
+        .await?;
+    assert_eq!(
+        err_row.get::<_, Option<String>>(0).as_deref(),
+        Some("error")
+    );
+    assert!(
+        err_row
+            .get::<_, Option<String>>(1)
+            .as_deref()
+            .unwrap_or("")
+            .contains("BZ040"),
+        "expected BZ040 in last_error, got {:?}",
+        err_row.get::<_, Option<String>>(1)
+    );
+
+    sup.shutdown().await?;
+
+    // Cleanup.
+    let _ = admin
+        .execute(
+            "DELETE FROM public.rust_operation_receipts WHERE command LIKE 'ws674.%'",
+            &[],
+        )
+        .await;
+    match saved_cfg {
+        Some(val) => {
+            let _ = admin
+                .execute(
+                    "INSERT INTO public.system_config (key, value, encrypted, updated_at)
+                     VALUES ('rust_operation_receipts_retain_days', $1::text::jsonb, false, now())
+                     ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+                    &[&val],
+                )
+                .await;
+        }
+        None => {
+            let _ = admin
+                .execute(
+                    "DELETE FROM public.system_config WHERE key = 'rust_operation_receipts_retain_days'",
+                    &[],
+                )
+                .await;
+        }
+    }
+    let _ = admin
+        .execute(
+            "DELETE FROM public.worker_schedules WHERE task_name IN ('prune-greylist', 'prune-rust-operation-receipts', 'mail-recovery-cleanup', 'chat-unfurl-reap', 'prune-scope-revocations', 'prune-chat-changes')",
+            &[],
+        )
+        .await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn supervisor_config_reuses_injected_worker_pool_and_still_enforces_bypassrls(
+) -> Result<(), common::BoxError> {
+    let _serial = SERIAL.lock().await;
+    let Some(db) = Db::for_case("ws-injected-pool") else {
+        return Ok(());
+    };
+    let app_dsn = db
+        .app
+        .clone()
+        .ok_or("DB_APP_DSN (setjoin_app) is required for injected pool BYPASSRLS check")?;
+
+    // 1. Injected NOBYPASSRLS pool must STILL be refused fail-closed at boot.
+    let app_backed_pool = WorkerPool::from_dsn(&app_dsn, 2).map_err(|e| e.0)?;
+    let err = match WorkerSupervisor::boot(
+        SupervisorConfig::new("postgres://unused@127.0.0.1:1/unused")
+            .with_worker_pool(Some(app_backed_pool)),
+    )
+    .await
+    {
+        Ok(_) => return Err("injected NOBYPASSRLS pool must be refused at boot".into()),
+        Err(err) => err,
+    };
+    assert!(
+        err.contains("BYPASSRLS") && err.contains("mailctl schema provision-roles --write-dsns"),
+        "expected BYPASSRLS remediation message, got: {err}"
+    );
+
+    // 2. Injected BYPASSRLS WorkerPool succeeds even when config.worker_dsn is unused.
+    let injected = WorkerPool::from_dsn(db.worker.as_deref().ok_or("DB_WORKER_DSN required")?, 4)
+        .map_err(|e| e.0)?;
+    let sup = WorkerSupervisor::boot(
+        SupervisorConfig::new("postgres://unused@127.0.0.1:1/unused")
+            .with_node_id("node-injected-pool")
+            .with_drain_timeout(Duration::from_secs(3))
+            .with_worker_pool(Some(injected)),
+    )
+    .await?;
+    assert!(!sup.verified_role().is_empty());
+    sup.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gateway_ignores_schedule_leases_off_and_uses_schedule_runner(
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    use crate::common::boot::CommandBootExt;
+    use std::process::{Command, Stdio};
+    let _serial = SERIAL.lock().await;
+    let Some(db) = Db::for_case("ws-no-legacy-schedule-fallback") else {
+        return Ok(());
+    };
+    let admin = db.connect().await?;
+    admin
+        .execute(
+            "DELETE FROM public.worker_schedules WHERE task_name = 'prune-greylist'",
+            &[],
+        )
+        .await?;
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_setjoin-server"))
+        .env_clear()
+        .env("GATEWAY_LISTEN", "127.0.0.1:0")
+        .env("DB_DSN", db.app_dsn())
+        .env("DB_WORKER_DSN", db.worker_dsn())
+        .env("DB_DIRECT_DSN", db.worker_dsn())
+        .env("RUST_WORKERS_ON", "cron:prune-greylist")
+        .env("SETJOIN_SCHEDULE_LEASES", "off")
+        .env("SETJOIN_PG_DEADLINE_MS", "30000")
+        .env("SETJOIN_AUTHZ_PRECHECK_TIMEOUT_MS", "15000")
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn_boot()?;
+
+    let mut registered = false;
+    for _ in 0..100 {
+        if child.try_wait()?.is_some() {
+            break;
+        }
+        registered = admin
+            .query_one(
+                "SELECT EXISTS (SELECT 1 FROM public.worker_schedules WHERE task_name = 'prune-greylist')",
+                &[],
+            )
+            .await?
+            .get::<_, bool>(0);
+        if registered {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    if child.try_wait()?.is_none() {
+        unsafe {
+            libc::kill(child.id() as i32, libc::SIGTERM);
+        }
+    }
+    let out = tokio::task::spawn_blocking(move || child.wait_with_output()).await??;
+    assert!(
+        registered,
+        "ScheduleRunner must register prune-greylist in worker_schedules even when SETJOIN_SCHEDULE_LEASES=off (stderr: {})",
+        String::from_utf8_lossy(&out.stderr)
+    );
     Ok(())
 }

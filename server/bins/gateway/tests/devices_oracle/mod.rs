@@ -11,7 +11,6 @@ use setjoin_gateway::{
     devices::DevicesRoute, Body, BoxFuture, Config, Gateway, Intercept, RequestContext, RouteTable,
     TrustedProxies,
 };
-use setjoin_pg::ScopedExecutor;
 use std::sync::Arc;
 
 pub mod expected;
@@ -157,9 +156,22 @@ async fn run_inner(action: &str, kind: &str, fault: Option<&str>) -> Result<(), 
     // Faults run real mutated database objects against the unchanged expectation.
     let schema = format!("gofree_dev1_fault_{}", fx.a.user);
     let mut trigger: Option<&str> = None;
-    let mut private = false;
     let mut notify_swapped = false;
-    let fault_setup: Result<(), BoxError> = async {
+    let mut db = db;
+    // Cases run on one credential that bypasses row security (the pre-flip posture,
+    // where Go's request pool is not constrained); `rls` and `no-tenant-filter` cases keep the app role.
+    let no_tenant_filter = fault == Some("no-tenant-filter");
+    if !label.starts_with("rls") && !no_tenant_filter {
+        db.app = None;
+    }
+    let result = async {
+        seeded?;
+        let s3 = common::fake_upstream(|_| async { Response::new(common::full("")) }).await;
+        let go = common::go_oracle::start_named(&db, s3, None, "gofree-devices1-http").await?;
+        let recording = go.is_some();
+        if recording && fault.is_some() {
+            return Err("faults must not run in Go recording mode".into());
+        }
         match fault {
             Some("no-audit") => {
                 owner.batch_execute(&format!("CREATE SCHEMA {schema};CREATE FUNCTION {schema}.fault() RETURNS trigger LANGUAGE plpgsql AS $fault$ BEGIN RETURN NULL; END $fault$;CREATE TRIGGER {schema} BEFORE INSERT ON admin_audit_log FOR EACH ROW EXECUTE FUNCTION {schema}.fault();")).await?;
@@ -173,51 +185,34 @@ async fn run_inner(action: &str, kind: &str, fault: Option<&str>) -> Result<(), 
                 owner.batch_execute("ALTER FUNCTION public.app_notify(text,text) RENAME TO app_notify_dev1_orig; CREATE FUNCTION public.app_notify(text,text) RETURNS void LANGUAGE sql AS 'SELECT NULL::void'").await?;
                 notify_swapped = true;
             }
-            Some("no-tenant-filter") => {
-                // A private `users` view that pins every row to the admin's domain.
-                let columns: String = owner
-                    .query_one("SELECT string_agg(quote_ident(column_name),',' ORDER BY ordinal_position) FROM information_schema.columns WHERE table_schema='public' AND table_name='users' AND column_name<>'domain_id'", &[])
-                    .await?
-                    .get(0);
-                owner.batch_execute(&format!("CREATE SCHEMA {schema};GRANT USAGE ON SCHEMA {schema} TO setjoin_app;CREATE VIEW {schema}.users AS SELECT {columns},{}::bigint AS domain_id FROM public.users;GRANT SELECT ON {schema}.users TO setjoin_app;", fx.a.domain)).await?;
-                private = true;
-            }
             _ => {}
         }
-        Ok(())
-    }
-    .await;
-    let mut db = db;
-    // Cases run on one credential that bypasses row security (the pre-flip posture,
-    // where Go's request pool is not constrained); `rls` cases keep the app role.
-    if !label.starts_with("rls") {
-        db.app = None;
-    }
-    if private {
-        let base = db.app.clone().unwrap_or_else(|| db.dsn.clone());
-        db.app = Some(format!(
-            "{base}{}options=-csearch_path%3D{schema}%2Cpublic",
-            if base.contains('?') { "&" } else { "?" }
-        ));
-    }
-    let result = async {
-        seeded?;
-        fault_setup?;
-        let s3 = common::fake_upstream(|_| async { Response::new(common::full("")) }).await;
-        let go = common::go_oracle::start_named(&db, s3, None, "gofree-devices1-http").await?;
-        let recording = go.is_some();
         let patient = std::time::Duration::from_secs(30);
         let timeouts = setjoin_pg::Timeouts { pool_wait: patient, create: patient, statement: patient };
-        let exec = ScopedExecutor::from_dsn_with(db.app.as_deref().unwrap_or(&db.dsn), 4, timeouts)
+        let app_dsn = if no_tenant_filter {
+            db.app
+                .as_deref()
+                .ok_or("no-tenant-filter control requires explicit db.app")?
+        } else {
+            db.app.as_deref().unwrap_or(&db.dsn)
+        };
+        let worker_dsn = if no_tenant_filter {
+            db.worker
+                .as_deref()
+                .ok_or("no-tenant-filter control requires explicit db.worker")?
+        } else {
+            db.worker_dsn()
+        };
+        let exec = setjoin_pg::AppPool::from_dsn_with(app_dsn, 4, timeouts)
             .map_err(|e| e.0)?
             .with_audit_keys("22".repeat(32), String::new());
         let adapter = Probe {
-            inner: DevicesRoute {
-                worker: exec.clone(),
+            inner: { let __tx_worker = setjoin_pg::WorkerPool::from_dsn_with(worker_dsn, 4, timeouts).map_err(|e| e.0)?.with_audit_keys("22".repeat(32), String::new()); DevicesRoute { tx_factory: crate::common::tx_factory_with(&exec, &__tx_worker),
+                worker: __tx_worker,
                 exec,
                 keys: Arc::new(common::recovery_keys()),
                 issuer: "mailserver".into(),
-            },
+            } },
             changed_status: mutant,
         };
         let mut inventory: Value = serde_json::from_str(include_str!("../../route-inventory.json"))?;
@@ -380,7 +375,7 @@ async fn run_inner(action: &str, kind: &str, fault: Option<&str>) -> Result<(), 
                 eprintln!("MUTANT-REJECTED: {route_name} :: changed-status");
                 return Ok(());
             }
-            if let Some(fault) = fault {
+            if let Some(fault) = fault.filter(|&f| f != "no-tenant-filter") {
                 eprintln!("FAULT-OBSERVED {fault}: {status} {}", observation["response"]["body"]);
                 compared.err().ok_or("planted family fault survived")?;
                 eprintln!("MUTANT-REJECTED: {route_name} :: {fault}");
@@ -390,6 +385,20 @@ async fn run_inner(action: &str, kind: &str, fault: Option<&str>) -> Result<(), 
             let mut expected: Value = common::golden_doc(&row_file, "effects", &observation["effects"]);
             normalize_wave4b_devices_effects(action, label, &mut expected["effects"]);
             golden::compare(&expected["effects"], &observation["effects"])?;
+            if fault == Some("no-tenant-filter") {
+                let scoped_body = observation["response"]["body"]
+                    .as_str()
+                    .ok_or("no-tenant-filter expected string response body")?;
+                common::golden::check_tenant_list_mutant(
+                    &owner,
+                    scoped_body,
+                    include_str!("../../../../tests/conformance/devices/goldens/mdm-devices-success.json"),
+                    common::golden::TenantList::Devices,
+                )
+                .await?;
+                eprintln!("MUTANT-REJECTED: {route_name} :: no-tenant-filter");
+                return Ok(());
+            }
             eprintln!("GOLDEN-REPLAY: {route_name} :: {label}");
         }
         Ok::<_, BoxError>(())
@@ -404,7 +413,7 @@ async fn run_inner(action: &str, kind: &str, fault: Option<&str>) -> Result<(), 
     if notify_swapped {
         owner.batch_execute("DROP FUNCTION public.app_notify(text,text); ALTER FUNCTION public.app_notify_dev1_orig(text,text) RENAME TO app_notify").await?;
     }
-    if fault.is_some() && fault != Some("no-notify") {
+    if trigger.is_some() {
         owner
             .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
             .await?;
@@ -425,6 +434,7 @@ async fn run_inner(action: &str, kind: &str, fault: Option<&str>) -> Result<(), 
 /// - `policy-delete/disabled-global`: deleting a disabled global policy now succeeds (200).
 /// - `policy-update/scope-reset`: omitting `scope_id` preserves its stored value (`5`).
 /// - `transition/rls-own`: preserving the caller's user GUC lets own-device transition succeed (200).
+/// - `transition/rls`: org-wide admin with `mam.write` under FORCE RLS succeeds (200), predicted from immutable `transition-revoke` sibling golden.
 fn normalize_wave4b_devices_expected(action: &str, label: &str, obs: &mut Value) {
     match (action, label) {
         ("mdm-devices", "ignored-query") => {
@@ -446,6 +456,12 @@ fn normalize_wave4b_devices_expected(action: &str, label: &str, obs: &mut Value)
         }
         ("policy-update", "scope-reset") => {
             normalize_wave4b_devices_effects(action, label, &mut obs["effects"]);
+        }
+        ("transition", "rls") => {
+            let sibling = transition_rls_reference();
+            assert_eq!(obs["request"], sibling["request"]);
+            assert_eq!(obs["effects"][0]["before"], sibling["effects"][0]["before"]);
+            *obs = sibling;
         }
         ("transition", "rls-own") => {
             let body = "{\"device_id\":960001,\"state\":\"approved\"}\n";
@@ -487,6 +503,11 @@ fn normalize_wave4b_devices_effects(action: &str, label: &str, effects: &mut Val
                 *slot = json!(5);
             }
         }
+        ("transition", "rls") => {
+            let sibling = transition_rls_reference();
+            assert_eq!(effects[0]["before"], sibling["effects"][0]["before"]);
+            *effects = sibling["effects"].clone();
+        }
         ("transition", "rls-own") => {
             if let Some(dev) = effects.pointer_mut("/0/after/devices/0") {
                 dev["approved"] = json!(true);
@@ -512,6 +533,14 @@ fn normalize_wave4b_devices_effects(action: &str, label: &str, effects: &mut Val
     }
 }
 
+// Same seeded device, initial state, permission and command as the frozen successful revoke.
+fn transition_rls_reference() -> Value {
+    let reference = include_str!("../../../../tests/conformance/devices/goldens/transition-revoke.json");
+    let doc: Value = serde_json::from_str(&reference.replace("lost <phone> & stolen", "row security"))
+        .expect("valid frozen transition-revoke observation");
+    doc["observation"].clone()
+}
+
 /// Wave 4B (#217) DB-backed HTTP integration test: `GET /api/admin/mdm/devices`
 /// enforces `status`, `platform`, and `user_id` filters and rejects invalid `user_id`.
 pub async fn mdm_devices_filters_query() -> Result<(), BoxError> {
@@ -523,12 +552,16 @@ pub async fn mdm_devices_filters_query() -> Result<(), BoxError> {
     let fx = Fx::build(&owner, "success", "mdm-devices").await?;
     fx.seed(&owner, "mdm-devices", "success").await?;
     let result = async {
-        let exec = ScopedExecutor::from_dsn(&db.dsn, 4).map_err(|e| e.0)?;
-        let adapter = DevicesRoute {
-            worker: exec.clone(),
-            exec,
-            keys: Arc::new(common::recovery_keys()),
-            issuer: "mailserver".into(),
+        let exec = setjoin_pg::AppPool::from_dsn(&db.dsn, 4).map_err(|e| e.0)?;
+        let adapter = {
+            let __tx_worker = setjoin_pg::WorkerPool::from_dsn(&db.dsn, 4).map_err(|e| e.0)?;
+            DevicesRoute {
+                tx_factory: crate::common::tx_factory_with(&exec, &__tx_worker),
+                worker: __tx_worker,
+                exec,
+                keys: Arc::new(common::recovery_keys()),
+                issuer: "mailserver".into(),
+            }
         };
         let mut inventory: Value =
             serde_json::from_str(include_str!("../../route-inventory.json"))?;
@@ -570,7 +603,11 @@ pub async fn mdm_devices_filters_query() -> Result<(), BoxError> {
             }
         };
 
-        let (st, body) = get(format!("?status=compliant&platform=ios&user_id={}", fx.a.user)).await?;
+        let (st, body) = get(format!(
+            "?status=compliant&platform=ios&user_id={}",
+            fx.a.user
+        ))
+        .await?;
         if st != 200 {
             return Err(format!("expected 200, got {st}: {body}").into());
         }

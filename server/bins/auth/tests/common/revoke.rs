@@ -60,11 +60,11 @@ impl Drop for Revoked {
 pub async fn revoke(
     owner_dsn: &str,
     c: &tokio_postgres::Client,
-    app: &setjoin_pg::ScopedExecutor,
+    app: &setjoin_pg::AppPool,
     table: &str,
     fault: &str,
     undo: &str,
-    probe: &str,
+    probe: &'static str,
 ) -> Result<Revoked, Err> {
     // The sole direct SELECT must be non-grantable and granted by the role that runs the undo
     // (the owner DSN's current_user), so the undo restores exactly what the fault removed.
@@ -96,12 +96,12 @@ pub async fn revoke(
 async fn apply_fault(
     owner_dsn: &str,
     c: &tokio_postgres::Client,
-    app: &setjoin_pg::ScopedExecutor,
+    app: &setjoin_pg::AppPool,
     fault: &str,
     undo: &str,
-    probe: &str,
+    probe: &'static str,
 ) -> Result<Revoked, Err> {
-    if let Err(f) = app.read(probe, &[]).await {
+    if let Err(f) = app.run_autocommit_query(probe, &[]).await {
         return Err(format!("precondition: `{probe}` fails before the fault: {f:?}").into());
     }
     let guard = Revoked {
@@ -109,7 +109,7 @@ async fn apply_fault(
         undo: undo.to_owned(),
     };
     c.batch_execute(fault).await?;
-    match app.read(probe, &[]).await {
+    match app.run_autocommit_query(probe, &[]).await {
         Err(f) if f.sqlstate.as_deref() == Some("42501") => Ok(guard),
         Err(f) => Err(format!("precondition: `{probe}` failed after `{fault}` with {f:?}, not insufficient_privilege (42501)").into()),
         Ok(_) => Err(format!("precondition: `{probe}` still succeeds for setjoin_app after `{fault}`").into()),
@@ -120,9 +120,9 @@ async fn apply_fault(
 pub async fn function(
     owner_dsn: &str,
     c: &tokio_postgres::Client,
-    app: &setjoin_pg::ScopedExecutor,
+    app: &setjoin_pg::AppPool,
     signature: &str,
-    probe: &str,
+    probe: &'static str,
 ) -> Result<Revoked, Err> {
     let direct: bool = c
         .query_one(
@@ -154,9 +154,15 @@ pub async fn function(
 pub async fn table(
     owner_dsn: &str,
     c: &tokio_postgres::Client,
-    app: &setjoin_pg::ScopedExecutor,
+    app: &setjoin_pg::AppPool,
     table: &str,
 ) -> Result<Revoked, Err> {
+    let probe: &'static str = match table {
+        "user_risk" => "SELECT 1 FROM user_risk LIMIT 1",
+        "feature_toggles" => "SELECT 1 FROM feature_toggles LIMIT 1",
+        "common_passwords" => "SELECT 1 FROM common_passwords LIMIT 1",
+        other => Box::leak(format!("SELECT 1 FROM {other} LIMIT 1").into_boxed_str()),
+    };
     revoke(
         owner_dsn,
         c,
@@ -164,7 +170,7 @@ pub async fn table(
         table,
         &format!("REVOKE SELECT ON {table} FROM setjoin_app"),
         &format!("GRANT SELECT ON {table} TO setjoin_app"),
-        &format!("SELECT 1 FROM {table} LIMIT 1"),
+        probe,
     )
     .await
 }

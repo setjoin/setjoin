@@ -165,4 +165,21 @@ if bash "$GUARD" --inventory "$INV" --openapi "$SPEC" --webmail-src "$WEBMAIL_SR
   exit 1
 fi
 
-echo "check-edge-contract-ratchet self-test: PASS (uncovered route, /david prefix trap, dropped route, isolated .svelte raw fetch, interpolated \${id} fetch, and bad --diff-base caught; JMAP excluded)"
+# Verify shared adminEdgeClient preset counts as a valid binding
+mkdir -p "$tmp/webmail_admin_preset/lib/admin"
+cat >"$tmp/webmail_admin_preset/lib/admin/sample.ts" <<'EOF'
+import { adminEdgeClient } from '$lib/edge/client';
+export const probe = () => adminEdgeClient.GET('/api/admin/roles');
+EOF
+python3 - "$RATCHET" "$tmp/ratchet_one.json" <<'PY'
+import json, pathlib, sys
+data = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+data["webmail_bound_routes_floor"] = 1
+pathlib.Path(sys.argv[2]).write_text(json.dumps(data), encoding="utf-8")
+PY
+if ! bash "$GUARD" --inventory "$INV" --openapi "$SPEC" --webmail-src "$tmp/webmail_admin_preset" --ratchet "$tmp/ratchet_one.json" >/dev/null 2>&1; then
+  echo "SELF-TEST FAIL: adminEdgeClient preset binding was NOT recognized" >&2
+  exit 1
+fi
+
+echo "check-edge-contract-ratchet self-test: PASS (uncovered route, /david prefix trap, dropped route, isolated .svelte raw fetch, interpolated \${id} fetch, adminEdgeClient preset, and bad --diff-base caught; JMAP excluded)"

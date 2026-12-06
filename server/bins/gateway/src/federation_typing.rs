@@ -1,7 +1,8 @@
 //! The admitted Chat typing producer: debounce before DB work, then a detached
 //! five-second, user-scoped read and best-effort ephemeral send. No durable queue.
+use setjoin_authz::principals::{TxFactory, UserPrincipal};
 use setjoin_federation::service::{Service, TypingChannel};
-use setjoin_pg::{ScopedExecutor, Type};
+use setjoin_pg::Type;
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
@@ -71,17 +72,16 @@ impl Typing {
     }
     pub fn send(
         self: Arc<Self>,
-        exec: ScopedExecutor,
+        tx_factory: TxFactory,
+        principal: UserPrincipal,
         actor: setjoin_authz::AuthContext,
         channel: i64,
     ) {
         tokio::spawn(async move {
             let _=tokio::time::timeout(Duration::from_secs(5),async {
                 let user=actor.user_id();
-                let actor_id = setjoin_contracts::ids::ActorId::new(user).ok()?;
-                let rows=crate::policy_composition::user_read(
-                    &exec,
-                    actor_id,
+                let rows=tx_factory.run_user_read_pipelined(
+                    &principal,
                     "SELECT c.federated_peer_domain,c.federated_room_id,c.federated_remote_id FROM chat_channels c WHERE c.id=$1 AND (c.visibility='public' OR EXISTS(SELECT 1 FROM chat_channel_members m WHERE m.channel_id=c.id AND m.user_id=$2))",
                     &[(&channel,Type::INT8),(&user,Type::INT8)]).await.ok()?;
                 let row=rows.first()?;

@@ -52,12 +52,13 @@ async fn test_ldap_container_clients() {
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = l.local_addr().unwrap();
     let (stop, rx) = watch::channel(false);
-    let server = fixture_server(
-        setjoin_pg::ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).unwrap(),
-        "ldap1.test",
-    )
-    .with_auth_db(setjoin_pg::ScopedExecutor::from_dsn(db.worker_dsn(), 4).unwrap())
-    .with_tls(Arc::new(tls));
+    let app = setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).unwrap();
+    let worker = setjoin_pg::AdminWorkerPool::from_dsn(db.worker_dsn(), 4).unwrap();
+    let groups = std::sync::Arc::new(setjoin_authz::groups::GroupResolver::new(app.clone()));
+    let tx = setjoin_authz::principals::TxFactory::with_admin_pool(app, worker.clone(), groups);
+    let server = Server::new(tx, Some(worker), "ldap1.test")
+        .with_threat_gate(Arc::new(FixtureGate))
+        .with_tls(Arc::new(tls));
     let task = tokio::spawn(Arc::new(server).serve(l, rx));
     let outcome = std::panic::AssertUnwindSafe(async {
         let ca = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -185,7 +186,4 @@ impl setjoin_threat::ThreatGate for FixtureGate {
     ) -> futures_util::future::BoxFuture<'a, (setjoin_threat::ThreatAction, String)> {
         Box::pin(async { (setjoin_threat::ThreatAction::Allow, String::new()) })
     }
-}
-fn fixture_server(db: setjoin_pg::ScopedExecutor, domain: impl Into<String>) -> Server {
-    Server::new(db, domain).with_threat_gate(Arc::new(FixtureGate))
 }

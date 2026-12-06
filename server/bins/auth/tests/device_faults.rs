@@ -40,7 +40,7 @@ fn sha(bytes: &[u8]) -> String {
 struct Case {
     c: Client,
     server: Arc<AuthServer>,
-    exec: setjoin_pg::ScopedExecutor,
+    exec: setjoin_pg::AppPool,
     master: String,
     user: fixture::Account,
     device: i64,
@@ -86,7 +86,7 @@ impl Case {
             )
             .await?
             .get(0);
-        let exec = setjoin_pg::ScopedExecutor::from_dsn(&app, 4).map_err(|e| e.0)?;
+        let exec = setjoin_pg::AppPool::from_dsn(&app, 4).map_err(|e| e.0)?;
         let server =
             Arc::new(AuthServer::load(exec.clone(), Config::for_secret(master.clone())).await?);
         Ok(Some(Self {

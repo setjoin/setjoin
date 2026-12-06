@@ -1099,16 +1099,16 @@ pub async fn run(action: &str, kind: &str) -> Result<(), BoxError> {
         let migration_runner=if matches!(action,"migration-start"|"migration-resume"|"migration-cancel"|"migration-pause"|"migration-upload"|"migration-test-imap") && !recording {
             Some(setjoin_gateway::migration::Runner {
                 orchestrator:setjoin_gateway::migration_runner::Orchestrator::new(setjoin_gateway::migration_runner::Config {
-                    db:setjoin_pg::workers::WorkerDatabase::new(&db.dsn)?.with_audit_keys("22".repeat(32),String::new()),
+                    db:setjoin_pg::WorkerPool::from_dsn(&db.dsn, 4).map_err(|e| e.0)?.with_audit_keys("22".repeat(32),String::new()),
                     store:std::sync::Arc::new(setjoin_gateway::recovery_worker::S3Store::new(&format!("http://{s3}"),"mailblobs","test-access","test-secret")?),
                     root:"22".repeat(32),dialer,dispatcher:None,
                 }),
-                worker:common::patient_exec(&db.dsn,4)?.with_audit_keys("22".repeat(32),String::new()),
+                worker:common::patient_worker(&db.dsn,4)?.with_audit_keys("22".repeat(32),String::new()),
             })
         }else{None};
-        let routes=RouteTable::proxy_all().with(Probe {inner:setjoin_gateway::identity_self_service::IdentitySelfServiceRoute {
-            exec:common::patient_exec(&request_dsn,4)?.with_audit_keys("22".repeat(32),String::new()),
-            worker:common::patient_exec(&db.dsn,4)?,
+        let routes=RouteTable::proxy_all().with(Probe {inner:{ let __tx_app = common::patient_exec(&request_dsn,4)?.with_audit_keys("22".repeat(32),String::new()); let __tx_worker = common::patient_worker(&db.dsn,4)?; setjoin_gateway::identity_self_service::IdentitySelfServiceRoute { tx_factory: crate::common::tx_factory_with(&__tx_app, &__tx_worker),
+            exec: __tx_app,
+            worker: __tx_worker,
             keys:std::sync::Arc::new(common::recovery_keys()),
             issuer:"mailserver".into(),
             webhook_codec:setjoin_platform::webhook_secret::SecretCodec::new(b"blobs1-test-jwt-secret-for-recording",setjoin_config_secret::CryptoProfile::parse("")),
@@ -1116,7 +1116,7 @@ pub async fn run(action: &str, kind: &str) -> Result<(), BoxError> {
             // The recorded cases register example.net; the registration-time DNS check (#547)
             // sees a fixed public address instead of the host's resolver.
             webhook_resolver:std::sync::Arc::new(PublicFixture),
-        },mutant,mutant_path:path.split('?').next().unwrap_or(&path).to_owned()});
+        } },mutant,mutant_path:path.split('?').next().unwrap_or(&path).to_owned()});
         let gateway=Gateway::new(Config{upstream:go.as_ref().map(|g|format!("http://{}",g.address).parse()).transpose()?,trusted_proxies:TrustedProxies::parse("")?,upstream_header_timeout:setjoin_gateway::proxy::DEFAULT_HEADER_TIMEOUT,edge_limit:None},routes)?.with_inventory(&inventory.to_string())?;
         let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let address=listener.local_addr()?;

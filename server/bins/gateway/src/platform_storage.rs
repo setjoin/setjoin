@@ -1,5 +1,6 @@
 //! Process storage adapters for F08 (#459). Database contracts live in setjoin-platform.
 use crate::recovery_worker::S3Store;
+use futures_util::TryStreamExt;
 use serde_json::{json, Value};
 use std::{sync::Arc, time::Duration};
 
@@ -7,7 +8,7 @@ pub struct Runtime {
     store: Arc<S3Store>,
     master: String,
     http: reqwest::Client,
-    db: Option<setjoin_pg::workers::WorkerDatabase>,
+    pool: Option<setjoin_pg::WorkerPool>,
     migration: MigrationConfig,
     state: std::sync::Mutex<State>,
     changed: tokio::sync::Notify,
@@ -25,7 +26,7 @@ impl Runtime {
             store,
             migration,
             master,
-            db: None,
+            pool: None,
             state: std::sync::Mutex::new(State::default()),
             changed: tokio::sync::Notify::new(),
             stopping: tokio_util::sync::CancellationToken::new(),
@@ -327,8 +328,8 @@ impl Drop for Completion {
     }
 }
 impl Runtime {
-    pub fn with_database(mut self, db: setjoin_pg::workers::WorkerDatabase) -> Self {
-        self.db = Some(db);
+    pub fn with_database(mut self, pool: setjoin_pg::WorkerPool) -> Self {
+        self.pool = Some(pool);
         self
     }
     fn admit(self: &Arc<Self>) -> Result<Admission, Failure> {
@@ -406,8 +407,8 @@ impl Runtime {
         operation: [u8; 16],
     ) -> Result<String, Failure> {
         let _admission = self.admit()?;
-        let db = self
-            .db
+        let pool = self
+            .pool
             .clone()
             .ok_or_else(|| Failure::Problem(500, "database error".into()))?;
         let id = match setjoin_platform::storage::begin_scan(factory, user, admin, operation).await
@@ -426,7 +427,7 @@ impl Runtime {
             tokio::select! {
                 biased;
                 _=stop.cancelled()=>{},
-                result=tokio::time::timeout(Duration::from_secs(2*60*60),runtime.scan(&db,id))=>{
+                result=tokio::time::timeout(Duration::from_secs(2*60*60),runtime.scan(&pool,id))=>{
                     if matches!(result, Ok(true)) { completion.outcome="completed"; }
                 }
             }
@@ -434,19 +435,16 @@ impl Runtime {
         });
         Ok(format!("{{\"id\":{id}}}\n"))
     }
-    async fn scan(&self, db: &setjoin_pg::workers::WorkerDatabase, id: i64) -> bool {
-        let Ok(db) = db.connect().await else {
-            return false;
-        };
-        let Ok(mut keys) = scan_keys(&db).await else {
-            scan_failed(&db, id).await;
+    async fn scan(&self, pool: &setjoin_pg::WorkerPool, id: i64) -> bool {
+        let Ok(mut keys) = scan_keys(pool).await else {
+            scan_failed(pool, id).await;
             return false;
         };
         let mut counts = [0i64; 4];
         let mut details = vec![];
         // #321: bucket/listing failures must fail the scan instead of completing with false missing counts.
         let Ok(bucket) = self.store.bucket().await else {
-            scan_failed(&db, id).await;
+            scan_failed(pool, id).await;
             return false;
         };
         let mut token = None;
@@ -455,11 +453,11 @@ impl Runtime {
                 .list_page(String::new(), None, token, None, Some(1000))
                 .await
             else {
-                scan_failed(&db, id).await;
+                scan_failed(pool, id).await;
                 return false;
             };
             if code != 200 {
-                scan_failed(&db, id).await;
+                scan_failed(pool, id).await;
                 return false;
             }
             for object in page.contents {
@@ -470,7 +468,7 @@ impl Runtime {
                         .push(json!({"sha256":object.key,"issue":"orphaned","size":object.size}));
                 }
                 if counts[0] % 1000 == 0 {
-                    scan_progress(&db, id, counts, &details, false).await;
+                    scan_progress(pool, id, counts, &details, false).await;
                     details.clear();
                 }
             }
@@ -483,15 +481,15 @@ impl Runtime {
             counts[2] += 1;
             details.push(json!({"sha256":sha,"issue":"missing"}));
         }
-        let Ok(rows) = scan_drift(&db).await else {
-            scan_failed(&db, id).await;
+        let Ok(rows) = scan_drift(pool).await else {
+            scan_failed(pool, id).await;
             return false;
         };
         for (sha, expected, actual) in rows {
             counts[3] += 1;
             details.push(json!({"sha256":sha,"issue":"refcount_drift","refCountExpected":expected,"refCountActual":actual}));
         }
-        scan_progress(&db, id, counts, &details, true).await;
+        scan_progress(pool, id, counts, &details, true).await;
         true
     }
 }
@@ -512,12 +510,8 @@ impl Runtime {
     /// Go has no production exclusivity attestation. Recovery therefore observes
     /// orphan rows and cannot authorize reclaiming another process's live job.
     pub async fn recover(&self) {
-        let Some(db) = &self.db else { return };
-        let observed = async {
-            let db = db.connect().await.map_err(|e| e.to_string())?;
-            migration_orphans(&db).await
-        }
-        .await;
+        let Some(pool) = &self.pool else { return };
+        let observed = migration_orphans(pool).await;
         match observed {
             Ok(rows) => {
                 for (id, status) in rows {
@@ -575,8 +569,8 @@ impl Runtime {
         // #321: read source blobs with the primary store's own credentials, not the target's STORAGE_* credentials.
         let source = self.store.clone();
         let _admission = self.admit()?;
-        let db = self
-            .db
+        let pool = self
+            .pool
             .clone()
             .ok_or_else(|| Failure::Problem(500, "database error".into()))?;
         let local = target == "posix";
@@ -601,7 +595,15 @@ impl Runtime {
         let runtime = self.clone();
         tokio::spawn(async move {
             completion.outcome = runtime
-                .migrate(&db, id, source, target_store, stop, cancel_requested, local)
+                .migrate(
+                    &pool,
+                    id,
+                    source,
+                    target_store,
+                    stop,
+                    cancel_requested,
+                    local,
+                )
                 .await;
             drop(completion);
         });
@@ -610,7 +612,7 @@ impl Runtime {
     #[allow(clippy::too_many_arguments)]
     async fn migrate(
         &self,
-        db: &setjoin_pg::workers::WorkerDatabase,
+        pool: &setjoin_pg::WorkerPool,
         id: i64,
         source: Arc<S3Store>,
         target: setjoin_backup::store::Store,
@@ -618,18 +620,11 @@ impl Runtime {
         cancel_requested: Arc<std::sync::atomic::AtomicBool>,
         local: bool,
     ) -> &'static str {
-        let writer = match db.connect().await {
-            Ok(db) => db,
-            Err(error) => {
-                eprintln!("storage migration {id} connection failed: {error}");
-                return "failed";
-            }
-        };
-        let _ = Self::set_migration_status(&writer, id, "backfill").await;
+        let _ = Self::set_migration_status(pool, id, "backfill").await;
         // A dropped filesystem future can leave Tokio blocking work copying after
         // the run "exited". Join it; only cooperative network I/O may be interrupted.
         let result = self
-            .backfill(db, &writer, id, &source, &target, &stop, local)
+            .backfill(pool, id, &source, &target, &stop, local)
             .await;
         let status = if stop.is_cancelled() {
             if cancel_requested.load(std::sync::atomic::Ordering::SeqCst) {
@@ -643,19 +638,15 @@ impl Runtime {
             "failed"
         };
         // #321: never acknowledge a terminal outcome (e.g. cancelled) when persistence failed.
-        if !Self::set_migration_status(&writer, id, status).await {
+        if !Self::set_migration_status(pool, id, status).await {
             return "persist_failed";
         }
         status
     }
-    async fn set_migration_status(
-        db: &setjoin_pg::workers::WorkerConnection,
-        id: i64,
-        status: &str,
-    ) -> bool {
+    async fn set_migration_status(pool: &setjoin_pg::WorkerPool, id: i64, status: &str) -> bool {
         let result = tokio::time::timeout(
             Duration::from_secs(10),
-            migration_status_write(db, id, status),
+            migration_status_write(pool, id, status),
         )
         .await;
         match result {
@@ -669,27 +660,32 @@ impl Runtime {
     #[allow(clippy::too_many_arguments)]
     async fn backfill(
         &self,
-        db: &setjoin_pg::workers::WorkerDatabase,
-        writer: &setjoin_pg::workers::WorkerConnection,
+        pool: &setjoin_pg::WorkerPool,
         id: i64,
         source: &S3Store,
         target: &setjoin_backup::store::Store,
         stop: &tokio_util::sync::CancellationToken,
         local: bool,
     ) -> Result<usize, String> {
-        let reader = db.connect().await.map_err(|e| e.to_string())?;
-        let mut rows = migration_rows(&reader).await?;
+        let mut tx = pool
+            .begin_repeatable_read_only()
+            .await
+            .map_err(|e| e.message)?;
+        let mut rows = tx.query_stream(
+            "SELECT sha256,size_bytes,minio_ref FROM public.blob_live_catalog() ORDER BY sha256",
+            &[],
+        ).await.map_err(|e| e.message)?;
         let (mut total, mut migrated, mut failed) = (0i64, 0i64, 0usize);
         loop {
-            let next = tokio::select! {biased;_=stop.cancelled()=>return Err("migration stopped".into()),next=rows.next()=>next?};
-            let Some(row) = next else { break };
-            let (Ok(sha), Ok(size), Ok(minio_ref)) = (
-                row.try_get::<_, String>(0),
-                row.try_get::<_, i64>(1),
-                row.try_get::<_, String>(2),
-            ) else {
-                continue;
+            let next = tokio::select! {
+                biased;
+                _ = stop.cancelled() => return Err("migration stopped".into()),
+                row = rows.try_next() => row.map_err(|e| e.message)?,
             };
+            let Some(row) = next else { break };
+            let sha: String = row.try_get(0).map_err(|e| e.to_string())?;
+            let size: i64 = row.try_get(1).map_err(|e| e.to_string())?;
+            let minio_ref: String = row.try_get(2).map_err(|e| e.to_string())?;
             total += 1;
             // Go verifies a target by GET/read-back, never by existence alone.
             if Self::verify_cooperatively(target, &sha, size, stop, local).await? {
@@ -703,7 +699,7 @@ impl Runtime {
                 Ok(()) => {
                     migrated += 1;
                     if migrated % 1000 == 0 && !stop.is_cancelled() {
-                        migration_progress(writer, id, migrated, total, Some(&sha)).await;
+                        migration_progress(pool, id, migrated, total, Some(&sha)).await;
                     }
                 }
                 Err(error) => {
@@ -718,8 +714,10 @@ impl Runtime {
         if stop.is_cancelled() {
             return Err("migration stopped".into());
         }
+        drop(rows);
+        tx.commit().await.map_err(|e| e.message)?;
         // #321: record total_blobs as all catalog blobs seen, not only successful copies.
-        migration_progress(writer, id, migrated, total, None).await;
+        migration_progress(pool, id, migrated, total, None).await;
         Ok(failed)
     }
     async fn verified(target: &setjoin_backup::store::Store, key: &str, size: i64) -> bool {
@@ -908,24 +906,35 @@ impl Runtime {
 }
 
 async fn scan_keys(
-    db: &setjoin_pg::workers::WorkerConnection,
+    pool: &setjoin_pg::WorkerPool,
 ) -> Result<std::collections::BTreeSet<String>, String> {
-    let mut rows = db.rows("SELECT sha256 FROM blobs", &[]).await?;
+    let mut tx = pool
+        .begin_repeatable_read_only()
+        .await
+        .map_err(|e| e.message)?;
+    let mut rows = tx
+        .query_stream("SELECT sha256 FROM blobs", &[])
+        .await
+        .map_err(|e| e.message)?;
     let mut keys = std::collections::BTreeSet::new();
     // #321: propagate cursor errors rather than completing a partial scan.
-    while let Some(row) = rows.next().await? {
+    while let Some(row) = rows.try_next().await.map_err(|e| e.message)? {
         if let Ok(key) = row.try_get::<_, String>(0) {
             keys.insert(key);
         }
     }
+    drop(rows);
+    tx.commit().await.map_err(|e| e.message)?;
     Ok(keys)
 }
 
-async fn scan_drift(
-    db: &setjoin_pg::workers::WorkerConnection,
-) -> Result<Vec<(String, i64, i64)>, String> {
-    let mut rows = db
-        .rows(
+async fn scan_drift(pool: &setjoin_pg::WorkerPool) -> Result<Vec<(String, i64, i64)>, String> {
+    let mut tx = pool
+        .begin_repeatable_read_only()
+        .await
+        .map_err(|e| e.message)?;
+    let mut rows = tx
+        .query_stream(
             "SELECT b.sha256, \
                     CASE WHEN lc.sha256 IS NOT NULL THEN 1::bigint ELSE 0::bigint END, \
                     CASE WHEN COALESCE(s.gc_state, 'active') = 'active' THEN 1::bigint ELSE 0::bigint END \
@@ -937,30 +946,47 @@ async fn scan_drift(
                      AND COALESCE(s.last_touched_at, b.created_at) < now() - interval '48 hours')",
             &[],
         )
-        .await?;
+        .await.map_err(|e| e.message)?;
     let mut drift = vec![];
     // #321: propagate cursor errors rather than completing a partial drift check.
-    while let Some(row) = rows.next().await? {
+    while let Some(row) = rows.try_next().await.map_err(|e| e.message)? {
         if let (Ok(key), Ok(expected), Ok(actual)) =
             (row.try_get(0), row.try_get(1), row.try_get(2))
         {
             drift.push((key, expected, actual));
         }
     }
+    drop(rows);
+    tx.commit().await.map_err(|e| e.message)?;
     Ok(drift)
 }
 
-async fn scan_failed(db: &setjoin_pg::workers::WorkerConnection, id: i64) {
-    let _ = db
-        .execute(
-            "UPDATE storage_dr_scans SET status='failed',completed_at=now() WHERE id=$1",
-            &[(&id, setjoin_pg::Type::INT8)],
-        )
-        .await;
+async fn scan_failed(pool: &setjoin_pg::WorkerPool, id: i64) {
+    if let Ok(mut tx) = pool.begin_read_write().await {
+        match tx
+            .execute(
+                "UPDATE storage_dr_scans SET status='failed',completed_at=now() WHERE id=$1",
+                &[(&id, setjoin_pg::Type::INT8)],
+            )
+            .await
+        {
+            Ok(_) => {
+                if let Err(e) = tx.commit().await {
+                    eprintln!(
+                        "storage scan {id}: failure status commit failed: {}",
+                        e.message
+                    );
+                }
+            }
+            Err(_) => {
+                let _ = tx.rollback().await;
+            }
+        }
+    }
 }
 
 async fn scan_progress(
-    db: &setjoin_pg::workers::WorkerConnection,
+    pool: &setjoin_pg::WorkerPool,
     id: i64,
     counts: [i64; 4],
     details: &[serde_json::Value],
@@ -988,23 +1014,24 @@ async fn scan_progress(
         params.push((&text, setjoin_pg::Type::TEXT));
         "UPDATE storage_dr_scans SET total_scanned=$1,orphaned_count=$2,missing_count=$3,refcount_drift_count=$4,details=COALESCE(details,'[]'::jsonb)||$6::jsonb WHERE id=$5"
     };
-    if let Err(e) = db.execute(sql, &params).await {
-        eprintln!("storage scan {id} progress failed: {e}");
+    match pool.begin_read_write().await {
+        Ok(mut tx) => match tx.execute(sql, &params).await {
+            Ok(_) => {
+                if let Err(e) = tx.commit().await {
+                    eprintln!("storage scan {id} progress commit failed: {}", e.message);
+                }
+            }
+            Err(e) => {
+                let _ = tx.rollback().await;
+                eprintln!("storage scan {id} progress failed: {}", e.message);
+            }
+        },
+        Err(e) => eprintln!("storage scan {id} progress failed: {}", e.message),
     }
 }
 
-async fn migration_rows(
-    db: &setjoin_pg::workers::WorkerConnection,
-) -> Result<setjoin_pg::workers::WorkerRows, String> {
-    db.rows(
-        "SELECT sha256,size_bytes,minio_ref FROM public.blob_live_catalog() ORDER BY sha256",
-        &[],
-    )
-    .await
-}
-
 async fn migration_status_write(
-    db: &setjoin_pg::workers::WorkerConnection,
+    pool: &setjoin_pg::WorkerPool,
     id: i64,
     status: &str,
 ) -> Result<(), String> {
@@ -1013,26 +1040,38 @@ async fn migration_status_write(
     } else {
         "UPDATE storage_migrations SET status=$1 WHERE id=$2"
     };
-    db.execute(
-        sql,
-        &[
-            (&status, setjoin_pg::Type::TEXT),
-            (&id, setjoin_pg::Type::INT8),
-        ],
-    )
-    .await
-    .map(|_| ())
+    let mut tx = pool.begin_read_write().await.map_err(|e| e.message)?;
+    let res = tx
+        .execute(
+            sql,
+            &[
+                (&status, setjoin_pg::Type::TEXT),
+                (&id, setjoin_pg::Type::INT8),
+            ],
+        )
+        .await;
+    match res {
+        Ok(_) => tx.commit().await.map_err(|e| e.message),
+        Err(e) => {
+            let _ = tx.rollback().await;
+            Err(e.message)
+        }
+    }
 }
 
 async fn migration_progress(
-    db: &setjoin_pg::workers::WorkerConnection,
+    pool: &setjoin_pg::WorkerPool,
     id: i64,
     migrated: i64,
     total: i64,
     last: Option<&str>,
 ) {
+    let Ok(mut tx) = pool.begin_read_write().await else {
+        eprintln!("storage migration {id} progress failed: pool unavailable");
+        return;
+    };
     let result = if let Some(key) = last {
-        db.execute(
+        tx.execute(
             "UPDATE storage_migrations SET migrated=$1,total_blobs=$2,last_key=$3 WHERE id=$4",
             &[
                 (&migrated, setjoin_pg::Type::INT8),
@@ -1043,7 +1082,7 @@ async fn migration_progress(
         )
         .await
     } else {
-        db.execute(
+        tx.execute(
             "UPDATE storage_migrations SET migrated=$1,total_blobs=$2 WHERE id=$3",
             &[
                 (&migrated, setjoin_pg::Type::INT8),
@@ -1053,20 +1092,42 @@ async fn migration_progress(
         )
         .await
     };
-    if let Err(error) = result {
-        eprintln!("storage migration {id} progress failed: {error}");
+    match result {
+        Ok(_) => {
+            if let Err(error) = tx.commit().await {
+                eprintln!(
+                    "storage migration {id} progress commit failed: {}",
+                    error.message
+                );
+            }
+        }
+        Err(error) => {
+            let _ = tx.rollback().await;
+            eprintln!("storage migration {id} progress failed: {}", error.message);
+        }
     }
 }
 
-async fn migration_orphans(
-    db: &setjoin_pg::workers::WorkerConnection,
-) -> Result<Vec<(i64, String)>, String> {
-    Ok(db
+async fn migration_orphans(pool: &setjoin_pg::WorkerPool) -> Result<Vec<(i64, String)>, String> {
+    let mut tx = pool
+        .begin_repeatable_read_only()
+        .await
+        .map_err(|e| e.message)?;
+    let rows = match tx
         .query(
             "SELECT id,status FROM storage_migrations WHERE status IN('dual_write','backfill') ORDER BY id",
             &[],
         )
-        .await?
+        .await
+    {
+        Ok(rows) => rows,
+        Err(e) => {
+            let _ = tx.rollback().await;
+            return Err(e.message);
+        }
+    };
+    tx.commit().await.map_err(|e| e.message)?;
+    Ok(rows
         .iter()
         .filter_map(|r| Some((r.try_get(0).ok()?, r.try_get(1).ok()?)))
         .collect())

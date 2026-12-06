@@ -14,7 +14,6 @@ use setjoin_gateway::{
     mailboxes::MailboxesRoute, Body, BoxFuture, Config, Gateway, Intercept, RequestContext,
     RouteTable, TrustedProxies,
 };
-use setjoin_pg::ScopedExecutor;
 use std::sync::Arc;
 
 pub mod expected;
@@ -265,14 +264,14 @@ async fn run_inner(action: &str, kind: &str, fault: Option<&str>) -> Result<(), 
         let recording = go.is_some();
         let patient = std::time::Duration::from_secs(30);
         let timeouts = setjoin_pg::Timeouts { pool_wait: patient, create: patient, statement: patient };
-        let exec = ScopedExecutor::from_dsn_with(db.app.as_deref().unwrap_or(&db.dsn), 4, timeouts)
+        let exec = setjoin_pg::AppPool::from_dsn_with(db.app.as_deref().unwrap_or(&db.dsn), 4, timeouts)
             .map_err(|e| e.0)?
             .with_audit_keys("22".repeat(32), String::new());
-        let worker = ScopedExecutor::from_dsn_with(&worker_dsn, 4, timeouts)
+        let worker = setjoin_pg::WorkerPool::from_dsn_with(&worker_dsn, 4, timeouts)
             .map_err(|e| e.0)?
             .with_audit_keys("22".repeat(32), String::new());
         let adapter = Probe {
-            inner: MailboxesRoute { exec, worker, keys: Arc::new(common::recovery_keys()), issuer: "mailserver".into() },
+            inner: MailboxesRoute { tx_factory: crate::common::tx_factory_with(&exec, &worker), exec, worker, keys: Arc::new(common::recovery_keys()), issuer: "mailserver".into() },
             changed_status: mutant,
         };
         let mut inventory: Value = serde_json::from_str(include_str!("../../route-inventory.json"))?;

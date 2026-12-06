@@ -304,7 +304,9 @@ impl<K: KeySource> JmapCommands<K> {
         authorized: &setjoin_authz::Authorized,
     ) -> Response<Body> {
         let rid = a.request_id.as_str();
-        let worker = self.worker.as_ref().unwrap_or(&self.exec);
+        let Some(worker) = self.worker.as_ref() else {
+            return crate::mailboxes::bare(500, "database error", ctx, rid);
+        };
         match route {
             Route::Focus => {
                 let Some(id) = positive_id(raw_id) else {
@@ -327,9 +329,7 @@ impl<K: KeySource> JmapCommands<K> {
                 let Ok(mailbox_id) = MailboxId::new(owned.mailbox) else {
                     return crate::mailboxes::bare(500, "internal error", ctx, rid);
                 };
-                let Some(tx) = self.tx_factory() else {
-                    return crate::mailboxes::bare(500, "internal error", ctx, rid);
-                };
+                let tx = &self.tx_factory;
                 let Ok(mb) = tx
                     .mint_mailbox_from_authorized(
                         authorized,
@@ -433,7 +433,9 @@ impl<K: KeySource> JmapCommands<K> {
         let Ok(id) = raw_id.parse::<i64>() else {
             return crate::mailboxes::bare(400, "invalid email ID", ctx, rid);
         };
-        let worker = self.worker.as_ref().unwrap_or(&self.exec);
+        let Some(worker) = self.worker.as_ref() else {
+            return crate::mailboxes::bare(500, "database error", ctx, rid);
+        };
         let owned = match super::worker_read_contract(
             worker,
             &setjoin_jmap::sql::MESSAGES_OWNED_MESSAGE,
@@ -515,7 +517,7 @@ impl<K: KeySource> JmapCommands<K> {
     async fn unsubscribe(
         &self,
         raw_id: &str,
-        worker: &setjoin_pg::ScopedExecutor,
+        worker: &setjoin_pg::WorkerPool,
         ctx: &RequestContext,
         a: &Admitted,
         authorized: &setjoin_authz::Authorized,
@@ -554,9 +556,7 @@ impl<K: KeySource> JmapCommands<K> {
             }
         }
         let target = raw_id.parse::<i64>().ok();
-        let Some(tx) = self.tx_factory() else {
-            return crate::mailboxes::bare(500, "internal error", ctx, rid);
-        };
+        let tx = &self.tx_factory;
         let Ok(user) = tx
             .mint_user_from_authorized(authorized, &ctx.identity.client_ip.to_string())
             .await

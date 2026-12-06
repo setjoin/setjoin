@@ -150,24 +150,23 @@ def _match_normal_string(src: str, pos: int) -> tuple[int, str]:
     chars: list[str] = []
     while i < n:
         ch = src[i]
-        if ch == "\\":
-            if i + 1 < n:
-                nxt = src[i + 1]
-                if nxt == "\n":
-                    i += 2
-                    while i < n and src[i] in (" ", "\t", "\r"):
-                        i += 1
-                    continue
-                if nxt == "n":
-                    chars.append("\n")
-                elif nxt == "t":
-                    chars.append("\t")
-                elif nxt == "r":
-                    chars.append("\r")
-                else:
-                    chars.append(nxt)
+        if ch == "\\" and i + 1 < n:
+            nxt = src[i + 1]
+            if nxt == "\n":
                 i += 2
+                while i < n and src[i] in (" ", "\t", "\r"):
+                    i += 1
                 continue
+            if nxt == "n":
+                chars.append("\n")
+            elif nxt == "t":
+                chars.append("\t")
+            elif nxt == "r":
+                chars.append("\r")
+            else:
+                chars.append(nxt)
+            i += 2
+            continue
         if ch == '"':
             return (i + 1, "".join(chars))
         chars.append(ch)
@@ -519,8 +518,7 @@ def check_proc_macro_ban(server_rust: pathlib.Path, errors: list[str]) -> None:
         lock_text = lock_file.read_text(encoding="utf-8", errors="ignore")
         if SQLX_LOCK_RE.search(lock_text):
             errors.append(
-                "PROC_MACRO_FORBIDDEN: server/Cargo.lock contains sqlx or "
-                "sqlx-macros"
+                "PROC_MACRO_FORBIDDEN: server/Cargo.lock contains sqlx or sqlx-macros"
             )
 
 
@@ -992,9 +990,7 @@ def _is_audit_posture_allowed_file(rel: str) -> bool:
     if rel in AUDIT_POSTURE_INFRA_FILES:
         return True
     parts = pathlib.PurePosixPath(rel).parts
-    if len(parts) == 4 and parts[:3] == ("crates", "pg", "tests"):
-        return True
-    return False
+    return bool(len(parts) == 4 and parts[:3] == ("crates", "pg", "tests"))
 
 
 def _is_domain_sql_catalog(rel: str) -> bool:
@@ -1109,7 +1105,9 @@ def check_audit_posture_contracts(
                         continue
                     any_core = False
                     for def_rel, body in defs:
-                        has_core, has_swallowed = analyze_reducer_audit(body, core_audit_fns)
+                        has_core, has_swallowed = analyze_reducer_audit(
+                            body, core_audit_fns
+                        )
                         if has_swallowed:
                             errors.append(
                                 f"AUDIT_POSTURE_SWALLOWED_AUDIT: {rel}:{line} "
@@ -1172,20 +1170,25 @@ AUDITED_READ_INFRA_FILES = {
 }
 
 # Closed contract-ID allowlist for `SqlScope::MailboxAuditedRead`: only the
-# three audited-read contracts reachable from `ReadCapability` may carry this
-# scope. Adding any new contract requires explicit review of its side effects.
+# reviewed audited-read / continuity-receipt contracts reachable from
+# `ReadCapability` may carry this scope. Adding any new contract requires
+# explicit review of its side effects.
 AUDITED_READ_ALLOWED_CONTRACT_IDS = {
     "jmap.email_get",
     "jmap.http_blob_recovery_context",
     "jmap.http_blob_recovery_receipt_contexts",
+    "jmap.family.continuity_context_issue",
+    "jmap.family.continuity_client_witness_record",
 }
 
-# Only audited-read reducers whose side effects are strictly read-auditing
-# (mailbox_audit_log / read-receipt context) may be invoked under
-# `SqlScope::MailboxAuditedRead` (which is reachable from `ReadCapability`).
+# Only audited-read / continuity-receipt reducers whose side effects are
+# strictly read-auditing or continuity-context/witness recording may be invoked
+# under `SqlScope::MailboxAuditedRead` (which is reachable from `ReadCapability`).
 AUDITED_READ_ALLOWED_FNS = {
     "jmap_email_get",
     "continuity_recovery_receipt_context",
+    "continuity_context_issue",
+    "continuity_client_witness_record",
 }
 
 FORBIDDEN_AUDITED_READ_DML_RE = re.compile(
@@ -1343,7 +1346,10 @@ def check_mailbox_audited_read_contracts(
                     # Verify any called function is strictly in the audited-read allowlist or SQL builtins.
                     for fn_name in SQL_FUNC_CALL_RE.findall(sql_text):
                         low = fn_name.lower()
-                        if low in AUDITED_READ_SQL_BUILTINS or low in AUDITED_READ_ALLOWED_FNS:
+                        if (
+                            low in AUDITED_READ_SQL_BUILTINS
+                            or low in AUDITED_READ_ALLOWED_FNS
+                        ):
                             continue
                         errors.append(
                             f"AUDITED_READ_FN_FORBIDDEN: {rel}:{line} "

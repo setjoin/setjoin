@@ -10,7 +10,6 @@ use drain_oracle::{settle, BoxError, GoTick};
 use serde_json::{json, Map, Value};
 use setjoin_conformance::harness::{Db, Listener};
 use setjoin_gateway::notify_drain::NotifyIntentDrain;
-use setjoin_pg::workers::WorkerDatabase;
 use tokio_postgres::{Client, SimpleQueryMessage};
 
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -120,7 +119,8 @@ async fn run_case(db: &Db, owner: &Client, case: &Case, recording: bool) -> Resu
         }
         .run()?;
     } else {
-        let worker = NotifyIntentDrain::new(WorkerDatabase::new(&db.dsn)?);
+        let worker =
+            NotifyIntentDrain::new(setjoin_pg::WorkerPool::from_dsn(&db.dsn, 4).map_err(|e| e.0)?);
         worker.tick().await;
     }
     let observation = observe(owner, &mut listeners).await?;

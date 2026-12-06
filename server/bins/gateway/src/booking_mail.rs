@@ -6,8 +6,7 @@
 //! Every message is stored as a content-addressed object and queued with one
 //! plain `INSERT` on the worker credential, the single statement Go issues.
 use crate::recovery_worker::ObjectStore;
-use setjoin_pg::workers::WorkerDatabase;
-use setjoin_pg::Type;
+use setjoin_pg::{Type, WorkerPool};
 use sha2::{Digest, Sha256};
 
 /// 32 random bytes, base64url without padding, and the SHA-256 hex Go stores.
@@ -170,7 +169,7 @@ pub fn system_mime(
 /// queues an empty message id (#205).
 pub async fn enqueue(
     store: Option<&dyn ObjectStore>,
-    worker: &WorkerDatabase,
+    worker: &WorkerPool,
     key_prefix: &str,
     mime: &str,
     message: &str,
@@ -187,15 +186,15 @@ pub async fn enqueue(
 }
 
 async fn queue(
-    worker: &WorkerDatabase,
+    worker: &WorkerPool,
     message: &str,
     from: &str,
     to: &[String],
     key: &str,
 ) -> Result<(), String> {
-    let connection = worker.connect().await.map_err(|e| e.to_string())?;
+    let mut tx = worker.begin_read_write().await.map_err(|e| e.message)?;
     let to = to.to_vec();
-    connection
+    let res = tx
         .query(
             "INSERT INTO outbound_queue (message_id, from_addr, rcpt_addrs, raw_ref, status) \
              VALUES ($1, $2, $3, $4, 'pending') RETURNING id",
@@ -206,8 +205,14 @@ async fn queue(
                 (&key, Type::TEXT),
             ],
         )
-        .await
-        .map(|_| ())
+        .await;
+    match res {
+        Ok(_) => tx.commit().await.map_err(|e| e.message),
+        Err(err) => {
+            let _ = tx.rollback().await;
+            Err(err.message)
+        }
+    }
 }
 
 /// MinIO's retry cadence on transient storage errors, as the guest delivery keeps.
@@ -240,7 +245,7 @@ pub(crate) async fn put(store: &dyn ObjectStore, key: &str, mime: &str) -> Resul
 
 pub async fn verification(
     store: Option<&dyn ObjectStore>,
-    worker: &WorkerDatabase,
+    worker: &WorkerPool,
     public_base: &str,
     owner: &str,
     booker: &str,
@@ -275,7 +280,7 @@ pub async fn verification(
 
 pub async fn owner_notice(
     store: Option<&dyn ObjectStore>,
-    worker: &WorkerDatabase,
+    worker: &WorkerPool,
     owner: &str,
     booker: &str,
     title: &str,
@@ -677,7 +682,7 @@ pub fn invite(payload: &str) -> Result<Option<Invite>, String> {
 }
 
 /// `serializeAndEnqueueInvite`: best effort, one object and one queue row.
-pub async fn send_invite(store: Option<&dyn ObjectStore>, worker: &WorkerDatabase, payload: &str) {
+pub async fn send_invite(store: Option<&dyn ObjectStore>, worker: &WorkerPool, payload: &str) {
     let Some(store) = store else { return };
     let Ok(Some(invite)) = invite(payload) else {
         return;

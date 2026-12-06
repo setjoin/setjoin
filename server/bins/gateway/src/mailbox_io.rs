@@ -18,17 +18,18 @@ use setjoin_authz::token::KeySource;
 use setjoin_mailboxes::import_export as db;
 use setjoin_mailboxes::mimeutil::{self, ImportFields};
 use setjoin_mailboxes::ziparchive::{self, Archive, ZipStream};
-use setjoin_pg::{CommandOutcome, ScopedExecutor, StatementFailure};
+use setjoin_pg::{AppPool, CommandOutcome, StatementFailure, WorkerPool};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
 pub struct MailboxIoRoute<K: KeySource + 'static, S: ObjectStore + 'static> {
-    pub exec: ScopedExecutor,
+    pub exec: AppPool,
     /// The `setjoin_worker` credential: every read and write of this slice.
-    pub worker: ScopedExecutor,
+    pub worker: WorkerPool,
     pub store: Arc<S>,
     pub keys: Arc<K>,
     pub issuer: String,
+    pub tx_factory: TxFactory,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -225,7 +226,7 @@ impl Fail {
 
 /// Everything one import needs besides the message.
 struct Importer<'a, S: ObjectStore> {
-    worker: &'a ScopedExecutor,
+    worker: &'a WorkerPool,
     proof: &'a setjoin_authz::principals::AdminPermissionProof,
     store: &'a S,
     actor_id: i64,
@@ -266,7 +267,7 @@ impl<S: ObjectStore> Importer<'_, S> {
         let staging_opt = Some(staging_key.as_str());
         let react_rows = match self
             .worker
-            .protocol_query(
+            .run_autocommit_query(
                 "SELECT public.blob_gc_reactivate_v2($1, $2)::text",
                 &[
                     (&reference, setjoin_pg::Type::TEXT),
@@ -624,12 +625,13 @@ impl<K: KeySource + 'static, S: ObjectStore + 'static> Intercept for MailboxIoRo
         })
     }
     fn handle(&self, mut r: Request<Body>, c: RequestContext) -> BoxFuture<Response<Body>> {
-        let (exec, worker, store, keys, issuer) = (
+        let (exec, worker, store, keys, issuer, factory) = (
             self.exec.clone(),
             self.worker.clone(),
             self.store.clone(),
             self.keys.clone(),
             self.issuer.clone(),
+            self.tx_factory.clone(),
         );
         Box::pin(async move {
             let what = action(r.method(), r.uri().path()).expect("matched route");
@@ -638,11 +640,6 @@ impl<K: KeySource + 'static, S: ObjectStore + 'static> Intercept for MailboxIoRo
             let auth = match verdict {
                 Ok(auth) => auth,
                 Err(refusal) => return crate::deny::answer(refusal, r, &c).await,
-            };
-            let Some(factory) =
-                crate::policy_composition::tx_factory_from_executors(&exec, Some(&worker))
-            else {
-                return bare(503, "service unavailable", &c, "");
             };
             let Some(operation) = crate::jmap::random() else {
                 return bare(503, "service unavailable", &c, "");

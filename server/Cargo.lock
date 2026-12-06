@@ -5558,6 +5558,7 @@ dependencies = [
  "setjoin-conformance",
  "setjoin-contracts",
  "setjoin-pg",
+ "setjoin-pg-mint",
  "setjoin-tls",
  "sha1 0.10.7",
  "sha2 0.10.9",
@@ -6183,16 +6184,20 @@ dependencies = [
  "deadpool",
  "futures-util",
  "serde",
- "serde_json",
  "setjoin-contracts",
  "setjoin-db",
  "setjoin-pg",
+ "setjoin-pg-mint",
  "setjoin-schema",
  "setjoin-sql-catalog",
  "tokio",
  "tokio-postgres",
  "tokio-util",
 ]
+
+[[package]]
+name = "setjoin-pg-mint"
+version = "0.0.0"
 
 [[package]]
 name = "setjoin-platform"
@@ -6318,7 +6323,6 @@ dependencies = [
  "setjoin-conformance",
  "setjoin-contracts",
  "setjoin-pg",
- "setjoin-threat",
  "setjoin-tls",
  "sha2 0.10.9",
  "tantivy",

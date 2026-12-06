@@ -10,6 +10,7 @@ autotests = false
 oracle-mutants = ["setjoin-contracts/oracle-mutants"]
 
 [dependencies]
+setjoin-pg-mint = { path = "../pg-mint" }
 maxminddb = "=0.32.0"
 jiff = { version = "=0.2.39", features = ["tzdb-bundle-always"] }
 

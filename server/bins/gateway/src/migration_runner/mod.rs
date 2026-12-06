@@ -6,8 +6,7 @@
 use crate::recovery_worker::ObjectStore;
 use serde_json::{json, Value};
 use setjoin_mailboxes::migration as codec;
-use setjoin_pg::workers::{WorkerConnection, WorkerDatabase};
-use setjoin_pg::{Param, Row, Type};
+use setjoin_pg::{Param, Row, StatementFailure, Type, WorkerPool, WorkerSessionLock};
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
@@ -313,7 +312,7 @@ impl JobState {
 }
 
 pub struct Config {
-    pub db: WorkerDatabase,
+    pub db: WorkerPool,
     pub store: Arc<dyn ObjectStore>,
     /// Raw `DB_ENCRYPTION_KEY`.
     pub root: String,
@@ -325,7 +324,7 @@ pub struct Config {
 
 #[allow(dead_code)] // `root`/`system_key`: the sealed EWS/M365 profiles (next milestones)
 pub struct Inner {
-    db: WorkerDatabase,
+    db: WorkerPool,
     store: Arc<dyn ObjectStore>,
     root: String,
     key: Option<[u8; 32]>,
@@ -340,32 +339,32 @@ pub struct Inner {
 #[derive(Clone)]
 pub struct Orchestrator(pub Arc<Inner>);
 
-/// A lazily opened worker connection that reconnects once after an error.
-struct Db {
-    db: WorkerDatabase,
-    conn: tokio::sync::Mutex<Option<WorkerConnection>>,
+fn format_pg_error(err: StatementFailure) -> String {
+    match err.sqlstate.as_deref() {
+        Some(code) => format!("ERROR: {} (SQLSTATE {code})", err.message),
+        None => err.message,
+    }
 }
+
+/// Pooled worker SQL helper backed by [`WorkerPool`] short transactions.
+struct Db(WorkerPool);
 
 impl Db {
     async fn query(&self, sql: &str, params: &[Param<'_>]) -> Result<Vec<Row>, String> {
-        let mut guard = self.conn.lock().await;
-        for attempt in 0..2 {
-            if guard.is_none() {
-                *guard = Some(self.db.connect_session().await.map_err(|e| e.to_string())?);
+        let mut tx = self
+            .0
+            .begin_read_write_bounded(std::time::Duration::from_secs(30))
+            .await
+            .map_err(format_pg_error)?;
+        let rows = match tx.query(sql, params).await {
+            Ok(rows) => rows,
+            Err(error) => {
+                let _ = tx.rollback().await;
+                return Err(format_pg_error(error));
             }
-            match guard.as_ref().expect("connection").query(sql, params).await {
-                Ok(rows) => return Ok(rows),
-                Err(error) => {
-                    // A database error (SQLSTATE present) is final; a lost
-                    // connection is retried on a fresh one.
-                    if attempt == 1 || error.contains("SQLSTATE") {
-                        return Err(error);
-                    }
-                    *guard = None;
-                }
-            }
-        }
-        unreachable!()
+        };
+        tx.commit().await.map_err(format_pg_error)?;
+        Ok(rows)
     }
 }
 
@@ -658,7 +657,7 @@ impl Orchestrator {
         self.0.import_aux_item(&db, id, mailbox, item, false).await
     }
 
-    pub fn worker(&self) -> &WorkerDatabase {
+    pub fn worker(&self) -> &WorkerPool {
         &self.0.db
     }
 
@@ -676,13 +675,9 @@ impl Orchestrator {
 
     /// `RecoverStuckJobs` at startup.
     pub async fn recover_stuck(&self) -> Result<usize, String> {
-        let c = self
+        let rows = self
             .0
-            .db
-            .connect_session()
-            .await
-            .map_err(|e| e.to_string())?;
-        let rows = c
+            .db()
             .query("SELECT migration_recover_stuck()::text", &[])
             .await?;
         let text: String = rows[0].get(0);
@@ -700,10 +695,7 @@ impl Orchestrator {
 
 impl Inner {
     fn db(&self) -> Db {
-        Db {
-            db: self.db.clone(),
-            conn: tokio::sync::Mutex::new(None),
-        }
+        Db(self.db.clone())
     }
 
     /// `orchestrate`: the single seam for every `migration_jobs` mutation. The
@@ -821,23 +813,16 @@ impl Inner {
         ints(&v).unwrap_or_default()
     }
 
-    async fn acquire_job_lease(lease_conn: &WorkerConnection, id: i64) -> Result<bool, String> {
-        let rows = lease_conn
-            .query(
-                "SELECT pg_try_advisory_lock(hashtextextended('migration-job:' || $1::bigint::text, 0))",
-                &[(&id, Type::INT8)],
-            )
-            .await?;
-        Ok(rows.first().is_some_and(|r| r.get::<_, bool>(0)))
+    async fn acquire_job_lease(&self, id: i64) -> Result<Option<WorkerSessionLock>, String> {
+        self.db
+            .try_session_lock(&format!("migration-job:{id}"))
+            .await
     }
 
-    async fn release_job_lease(lease_conn: &WorkerConnection, id: i64) {
-        let _ = lease_conn
-            .query(
-                "SELECT pg_advisory_unlock(hashtextextended('migration-job:' || $1::bigint::text, 0))",
-                &[(&id, Type::INT8)],
-            )
-            .await;
+    async fn release_job_lease(lease: &mut Option<WorkerSessionLock>) {
+        if let Some(lease) = lease.take() {
+            let _ = lease.release().await;
+        }
     }
 
     async fn run_job(self: Arc<Self>, id: i64, js: Arc<JobState>) {
@@ -845,42 +830,29 @@ impl Inner {
         // execution of this job so `migration_recover_stuck()` on a starting peer
         // process never fails an active job owned by another live process, and two
         // processes can never execute the same job concurrently.
-        let lease_conn = match self.db.connect().await {
-            Ok(c) => c,
-            Err(e) => {
-                eprintln!("migration: failed to open job lease connection job_id={id} error={e}");
+        let mut lease = match self.acquire_job_lease(id).await {
+            Ok(Some(lease)) => Some(lease),
+            Ok(None) => {
+                eprintln!("migration: job lease already held by another process job_id={id}");
                 return;
             }
-        };
-        let acquired = match Self::acquire_job_lease(&lease_conn, id).await {
-            Ok(ok) => ok,
             Err(e) => {
                 eprintln!("migration: failed to acquire job lease lock job_id={id} error={e}");
                 return;
             }
         };
-        if !acquired {
-            eprintln!("migration: job lease already held by another process job_id={id}");
-            return;
-        }
-        let mut lease_held = true;
-        self.run_job_leased(id, &js, &lease_conn, &mut lease_held)
-            .await;
+        self.run_job_leased(id, &js, &mut lease).await;
         // Release the PostgreSQL advisory lock synchronously BEFORE `start_job_locked`'s
         // wrapper removes `id` from `self.active`, so an immediate `/resume` or `/retry`
         // that spawns a new task can never collide with async connection teardown.
-        if lease_held {
-            Self::release_job_lease(&lease_conn, id).await;
-        }
-        drop(lease_conn);
+        Self::release_job_lease(&mut lease).await;
     }
 
     async fn run_job_leased(
         &self,
         id: i64,
         js: &Arc<JobState>,
-        lease_conn: &WorkerConnection,
-        lease_held: &mut bool,
+        lease: &mut Option<WorkerSessionLock>,
     ) {
         let db = self.db();
         loop {
@@ -906,10 +878,7 @@ impl Inner {
                 return;
             }
             if js.paused() {
-                if self
-                    .finalize_pause(&db, id, js, lease_conn, lease_held)
-                    .await
-                {
+                if self.finalize_pause(&db, id, js, lease).await {
                     continue;
                 }
                 return;
@@ -956,10 +925,7 @@ impl Inner {
                         return;
                     }
                     Err(Stop::Paused) => {
-                        if self
-                            .finalize_pause(&db, id, js, lease_conn, lease_held)
-                            .await
-                        {
+                        if self.finalize_pause(&db, id, js, lease).await {
                             continue;
                         }
                         return;
@@ -970,10 +936,7 @@ impl Inner {
                             return;
                         }
                         if js.paused() {
-                            if self
-                                .finalize_pause(&db, id, js, lease_conn, lease_held)
-                                .await
-                            {
+                            if self.finalize_pause(&db, id, js, lease).await {
                                 continue;
                             }
                             return;
@@ -990,10 +953,7 @@ impl Inner {
                     return;
                 }
                 if js.paused() {
-                    if self
-                        .finalize_pause(&db, id, js, lease_conn, lease_held)
-                        .await
-                    {
+                    if self.finalize_pause(&db, id, js, lease).await {
                         continue;
                     }
                     return;
@@ -1020,10 +980,7 @@ impl Inner {
                             return;
                         }
                         Err(Stop::Paused) => {
-                            if self
-                                .finalize_pause(&db, id, js, lease_conn, lease_held)
-                                .await
-                            {
+                            if self.finalize_pause(&db, id, js, lease).await {
                                 resumed_during_upload = true;
                                 break;
                             }
@@ -1036,10 +993,7 @@ impl Inner {
                         return;
                     }
                     if js.paused() {
-                        if self
-                            .finalize_pause(&db, id, js, lease_conn, lease_held)
-                            .await
-                        {
+                        if self.finalize_pause(&db, id, js, lease).await {
                             resumed_during_upload = true;
                             break;
                         }
@@ -1083,18 +1037,14 @@ impl Inner {
         db: &Db,
         id: i64,
         js: &Arc<JobState>,
-        lease_conn: &WorkerConnection,
-        lease_held: &mut bool,
+        lease: &mut Option<WorkerSessionLock>,
     ) -> bool {
         if js.cancelled() {
             self.finalize_cancel(db, id).await;
             return false;
         }
         let _ = self.orchestrate(db, id, "pause", None).await;
-        if *lease_held {
-            Self::release_job_lease(lease_conn, id).await;
-            *lease_held = false;
-        }
+        Self::release_job_lease(lease).await;
         let mut active = self.active.lock().expect("active jobs");
         if js.cancelled() {
             drop(active);
@@ -1104,16 +1054,16 @@ impl Inner {
         if js.resume_requested.swap(false, Ordering::SeqCst) {
             js.clear_pause();
             drop(active);
-            match Self::acquire_job_lease(lease_conn, id).await {
-                Ok(true) => {
-                    *lease_held = true;
+            match self.acquire_job_lease(id).await {
+                Ok(Some(new_lease)) => {
+                    *lease = Some(new_lease);
                     if js.cancelled() {
                         self.finalize_cancel(db, id).await;
                         return false;
                     }
                     return true;
                 }
-                Ok(false) => {
+                Ok(None) => {
                     eprintln!("migration: job lease already held by another process job_id={id}");
                     return false;
                 }

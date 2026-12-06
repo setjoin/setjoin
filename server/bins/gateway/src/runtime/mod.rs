@@ -13,8 +13,7 @@ use std::time::Duration;
 
 use setjoin_authz::auth_authority::AuthAuthority;
 use setjoin_boot::Subsystems;
-use setjoin_pg::workers::WorkerDatabase;
-use setjoin_pg::{ListenHub, ScopedExecutor};
+use setjoin_pg::{AppPool, ListenHub};
 use tokio::net::TcpListener;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
@@ -53,12 +52,10 @@ pub struct RuntimeOptions {
     /// `subsystems.workers` (false in legacy `setjoin-server` unless opted in via
     /// `RUST_WORKERS_ON=work-queue`).
     pub enable_work_queue: bool,
-    /// Use distributed `SKIP LOCKED` `worker_schedules` leases instead of legacy
-    /// session advisory locks (`SETJOIN_SCHEDULE_LEASES=on|off`).
-    pub use_schedule_leases: bool,
-    /// Run fail-closed `WorkerSupervisor::boot` `BYPASSRLS` check BEFORE `READY=1`
-    /// whenever `subsystems.workers` is active with a database DSN (#549).
-    pub require_worker_bypassrls: bool,
+    /// Optional long-lived capability `TxFactory` injected by `setjoind`.
+    pub tx_factory: Option<setjoin_authz::principals::TxFactory>,
+    /// Optional long-lived `WorkerPool` injected by `setjoind`.
+    pub worker_pool: Option<setjoin_pg::WorkerPool>,
 }
 
 impl RuntimeOptions {
@@ -68,13 +65,6 @@ impl RuntimeOptions {
         sd_notify: SdNotify,
         boot_posture: Arc<setjoin_boot::BootPosture>,
     ) -> Self {
-        let schedule_leases = matches!(
-            std::env::var("SETJOIN_SCHEDULE_LEASES")
-                .ok()
-                .as_deref()
-                .map(str::trim),
-            Some("on" | "true" | "1")
-        );
         Self {
             subsystems: Subsystems::ALL,
             auth_authority: None,
@@ -95,8 +85,8 @@ impl RuntimeOptions {
             always_run_notify_drain: !(std::env::var("RUST_WORKERS_ON").as_deref() == Ok("")
                 && workers::listed("GO_WORKERS_OFF", crate::notify_drain::NAME)),
             enable_work_queue: false,
-            use_schedule_leases: schedule_leases,
-            require_worker_bypassrls: schedule_leases || workers::blob_cleanup_enabled(),
+            tx_factory: None,
+            worker_pool: None,
         }
     }
 }
@@ -294,7 +284,7 @@ pub async fn run_with_options(
     let configuration_exec = std::env::var("DB_DSN")
         .ok()
         .filter(|s| !s.is_empty())
-        .map(|dsn| ScopedExecutor::from_dsn(&dsn, 2).map_err(|e| e.0))
+        .map(|dsn| AppPool::from_dsn(&dsn, 2).map_err(|e| e.0))
         .transpose()?;
     configuration
         .refresh_proxies(configuration_exec.as_ref())
@@ -388,16 +378,14 @@ pub async fn run_with_options(
     } else {
         None
     };
-    let recovery = if subsystems.workers {
-        workers::recovery_worker()?
-    } else {
-        None
-    };
-    let chat_reaper = if subsystems.workers {
-        workers::chat_reaper()?
-    } else {
-        None
-    };
+    let recovery_cleanup_store =
+        if subsystems.workers && workers::listed("RUST_WORKERS_ON", crate::recovery_worker::NAME) {
+            Some(Arc::new(crate::recovery_worker::S3Store::from_env()?))
+        } else {
+            None
+        };
+    let chat_unfurl_reap_supervised =
+        subsystems.workers && workers::listed("RUST_WORKERS_ON", "chat-unfurl-reap");
     let booking_expiry = if subsystems.workers {
         workers::booking_expiry()?
     } else {
@@ -528,7 +516,7 @@ pub async fn run_with_options(
     );
     let search_caps = if subsystems.http || subsystems.workers {
         match configuration_exec.as_ref() {
-            Some(exec) => setjoin_search::probe_pg_capabilities_exec(exec)
+            Some(pool) => setjoin_search::probe_pg_capabilities_pool(pool)
                 .await
                 .unwrap_or_default(),
             None => setjoin_search::PgSearchCapabilities::default(),
@@ -546,30 +534,16 @@ pub async fn run_with_options(
             );
         }
     }
+    let configured_workers = std::env::var("RUST_WORKERS_ON").unwrap_or_default();
     let switch_observer = subsystems
         .workers
         .then(crate::switch_observer::Observer::from_env)
         .flatten();
-    let need_supervisor = subsystems.workers
-        && (options.require_worker_bypassrls
-            || options.use_schedule_leases
-            || switch_observer.is_some()
-            || work_queue.is_some()
-            || promote_store.is_some()
-            || push_drain.is_some()
-            || tier2_search_enabled
-            || admin_jobs
-                .as_ref()
-                .is_some_and(|a| a.bulk.is_some() || a.eap.is_some()));
-
     // Wave 2.2 (#549): fail-closed WorkerSupervisor::boot() BYPASSRLS check
     // BEFORE spawning any worker task or signalling READY=1.
-    let mut supervisor = if need_supervisor {
-        if let Some(request_dsn) = std::env::var("DB_DSN").ok().filter(|s| !s.is_empty()) {
-            let worker_dsn = std::env::var("DB_WORKER_DSN")
-                .ok()
-                .filter(|s| !s.is_empty())
-                .unwrap_or(request_dsn);
+    let mut supervisor = if subsystems.workers {
+        let worker_dsn = std::env::var("DB_WORKER_DSN").unwrap_or_default();
+        if options.worker_pool.is_some() || !worker_dsn.is_empty() {
             let owner_dsn = std::env::var("DB_OWNER_DSN").ok().filter(|s| !s.is_empty());
             let sup_drain = options
                 .drain_timeout
@@ -582,8 +556,17 @@ pub async fn run_with_options(
                     std::env::var("AUDIT_HMAC_KEY").unwrap_or_default(),
                 )
                 .with_listen_hub(options.listen_hub.clone())
-                .with_drain_timeout(sup_drain);
+                .with_drain_timeout(sup_drain)
+                .with_worker_pool(options.worker_pool.clone());
             Some(crate::supervisor::WorkerSupervisor::boot(sup_cfg).await?)
+        } else if requested_cron_tasks(&configured_workers, work_queue.is_some())
+            .next()
+            .is_some()
+            || recovery_cleanup_store.is_some()
+            || chat_unfurl_reap_supervised
+            || !settings.string("db.dsn").is_empty()
+        {
+            return Err("DB_WORKER_DSN is required for scheduled workers".to_owned());
         } else {
             None
         }
@@ -598,11 +581,16 @@ pub async fn run_with_options(
         && supervisor.is_none()
         && subsystems.http
     {
-        let fallback_dsn = std::env::var("DB_WORKER_DSN")
-            .ok()
-            .filter(|s| !s.is_empty())
-            .or_else(|| std::env::var("DB_DSN").ok().filter(|s| !s.is_empty()));
-        match fallback_dsn.and_then(|dsn| setjoin_pg::WorkerPool::from_dsn(&dsn, 2).ok()) {
+        let pool = match &options.worker_pool {
+            Some(pool) => Some(pool.clone()),
+            None => std::env::var("DB_WORKER_DSN")
+                .ok()
+                .filter(|dsn| !dsn.is_empty())
+                .map(|dsn| setjoin_pg::WorkerPool::from_dsn(&dsn, 2))
+                .transpose()
+                .map_err(|e| format!("DB_WORKER_DSN: {e}"))?,
+        };
+        match pool {
             Some(pool) => match pool.verify_bypassrls().await {
                 Ok(_) => Some(pool),
                 Err(err) => {
@@ -665,58 +653,38 @@ pub async fn run_with_options(
         match facade_dsn.and_then(|dsn| setjoin_pg::AppPool::from_dsn(&dsn, 4).ok()) {
             Some(pool) => {
                 // Verify AppPool connectivity and non-bypass RLS posture at boot.
-                let boot_ok = match setjoin_contracts::ids::ActorId::new(1) {
-                    Ok(probe_actor) => {
-                        let probe_principal = setjoin_pg::mint::user(
-                            probe_actor,
-                            setjoin_contracts::ids::Generation(1),
-                        );
-                        match pool.begin_user_read(&probe_principal).await {
-                            Ok(mut tx) => {
-                                let res = tx
-                                    .query(
-                                        "SELECT (NOT r.rolsuper AND NOT r.rolbypassrls), current_user::text \
-                                           FROM pg_catalog.pg_roles r WHERE r.rolname = current_user",
-                                        &[],
-                                    )
-                                    .await;
-                                let _ = tx.finish().await;
-                                match res {
-                                    Ok(rows) => {
-                                        let non_bypass: bool = rows
-                                            .first()
-                                            .and_then(|r| r.try_get(0).ok())
-                                            .unwrap_or(false);
-                                        if !non_bypass {
-                                            let role: String = rows
-                                                .first()
-                                                .and_then(|r| r.try_get(1).ok())
-                                                .unwrap_or_else(|| "unknown".to_owned());
-                                            eprintln!(
-                                                "setjoin-gateway: Tier-2 search facade AppPool role '{role}' holds SUPERUSER/BYPASSRLS (configure DB_APP_DSN with a NOBYPASSRLS role); disabling Tier-2 facade and deferring to canonical Tier-1 PG"
-                                            );
-                                            false
-                                        } else {
-                                            true
-                                        }
-                                    }
-                                    Err(err) => {
-                                        eprintln!(
-                                            "setjoin-gateway: Tier-2 search facade AppPool posture probe failed ({err:?}); disabling facade"
-                                        );
-                                        false
-                                    }
-                                }
-                            }
-                            Err(err) => {
-                                eprintln!(
-                                    "setjoin-gateway: Tier-2 search facade AppPool boot connect failed ({err:?}); disabling facade"
-                                );
-                                false
-                            }
+                let boot_ok = match pool
+                    .run_public_read_pipelined(
+                        "SELECT (NOT r.rolsuper AND NOT r.rolbypassrls), current_user::text \
+                           FROM pg_catalog.pg_roles r WHERE r.rolname = current_user",
+                        &[],
+                    )
+                    .await
+                {
+                    Ok(rows) => {
+                        let non_bypass: bool = rows
+                            .first()
+                            .and_then(|r| r.try_get(0).ok())
+                            .unwrap_or(false);
+                        if !non_bypass {
+                            let role: String = rows
+                                .first()
+                                .and_then(|r| r.try_get(1).ok())
+                                .unwrap_or_else(|| "unknown".to_owned());
+                            eprintln!(
+                                "setjoin-gateway: Tier-2 search facade AppPool role '{role}' holds SUPERUSER/BYPASSRLS (configure DB_APP_DSN with a NOBYPASSRLS role); disabling Tier-2 facade and deferring to canonical Tier-1 PG"
+                            );
+                            false
+                        } else {
+                            true
                         }
                     }
-                    Err(_) => false,
+                    Err(err) => {
+                        eprintln!(
+                            "setjoin-gateway: Tier-2 search facade AppPool posture probe failed ({err:?}); disabling facade"
+                        );
+                        false
+                    }
                 };
                 if boot_ok {
                     Some(Arc::new(crate::search_facade::GatewaySearchFacade::new(
@@ -733,26 +701,20 @@ pub async fn run_with_options(
         None
     };
 
-    let cron = if subsystems.workers && !options.use_schedule_leases {
-        workers::cron_scheduler(work_queue.is_some()).await?
-    } else {
-        None
-    };
     if let Some(sup) = supervisor.as_mut() {
         if let Some(observer) = switch_observer {
             sup.spawn("switch-readiness", move |ctx| observer.run(ctx));
         }
         let mut wq_consumer_spawned = false;
-        let configured_workers = std::env::var("RUST_WORKERS_ON").unwrap_or_default();
-        let mut scheduled_tasks = build_supervised_schedule_tasks(
-            options.use_schedule_leases,
+        let mut scheduled_tasks = build_supervised_schedule_tasks_with_extras(
+            true,
             &configured_workers,
             work_queue.is_some(),
             blob_cleanup_store.clone(),
+            recovery_cleanup_store,
+            chat_unfurl_reap_supervised,
         )?;
-        if options.use_schedule_leases {
-            scheduled_tasks.extend(crate::supervisor::schedule::agent_maintenance_tasks("UTC"));
-        }
+        scheduled_tasks.extend(crate::supervisor::schedule::agent_maintenance_tasks("UTC"));
         if !scheduled_tasks.is_empty() {
             let runner = crate::supervisor::schedule::ScheduleRunner::new(
                 scheduled_tasks,
@@ -895,15 +857,10 @@ pub async fn run_with_options(
         std::env::var("DB_DSN")
             .ok()
             .filter(|dsn| !dsn.is_empty())
-            .map(|dsn| {
+            .map(|_| {
                 Ok::<_, String>(Arc::new(
-                    crate::platform_storage::Runtime::from_env()?.with_database(
-                        WorkerDatabase::from_dsns(
-                            &dsn,
-                            std::env::var("DB_WORKER_DSN").ok().as_deref(),
-                        )
-                        .map_err(|e| e.to_string())?,
-                    ),
+                    crate::platform_storage::Runtime::from_env()?
+                        .with_database(workers::worker_pool(4)?),
                 ))
             })
             .transpose()?
@@ -959,7 +916,56 @@ pub async fn run_with_options(
     };
 
     let mut gateway_opt = None;
-    let mut chain_ready: Option<(ScopedExecutor, String)> = None;
+    let mut chain_ready: Option<(setjoin_pg::AppPool, String)> = None;
+    let mut group_listener_stop = None;
+    let shared_tx_factory = match options.tx_factory.clone() {
+        Some(tx) => Some(tx),
+        None if (subsystems.http || subsystems.protocols) && configuration_exec.is_some() => {
+            let app_dsn = std::env::var("DB_DSN").map_err(|e| format!("DB_DSN: {e}"))?;
+            let pool_size = std::env::var("GATEWAY_DB_POOL")
+                .ok()
+                .map_or(Ok(8), |v| v.parse::<usize>())
+                .map_err(|e| format!("GATEWAY_DB_POOL: {e}"))?;
+            let enc = std::env::var("DB_ENCRYPTION_KEY").unwrap_or_default();
+            let hmac = std::env::var("AUDIT_HMAC_KEY").unwrap_or_default();
+            let app_pool = setjoin_pg::AppPool::from_dsn(&app_dsn, pool_size)
+                .map_err(|e| format!("open request pool: {e}"))?
+                .with_audit_keys(enc.clone(), hmac.clone());
+            let worker = match options
+                .worker_pool
+                .clone()
+                .or_else(|| supervisor.as_ref().map(|s| s.ctx().pool.clone()))
+            {
+                Some(pool) => pool,
+                None => {
+                    let dsn = std::env::var("DB_WORKER_DSN")
+                        .map_err(|e| format!("DB_WORKER_DSN: {e}"))?;
+                    setjoin_pg::WorkerPool::from_dsn(&dsn, pool_size)
+                        .map_err(|e| format!("open worker pool: {e}"))?
+                        .with_audit_keys(enc, hmac)
+                }
+            };
+            if options.listen_hub.is_none() {
+                if let Some(direct) = std::env::var("DB_DIRECT_DSN")
+                    .ok()
+                    .filter(|s| !s.is_empty())
+                {
+                    options.listen_hub = Some(
+                        ListenHub::spawn(direct, options.shutdown.clone())
+                            .map_err(|e| format!("open LISTEN hub: {e}"))?,
+                    );
+                }
+            }
+            let (tx, rx) = tokio::sync::watch::channel(false);
+            let (factory, listener) = setjoin_authz::policy_runtime::runtime_tx_factory(
+                app_pool, Some(worker.admin_pool()), options.listen_hub.as_ref(), rx,
+            ).await?;
+            options.worker_pool = Some(worker);
+            group_listener_stop = listener.map(|handle| (tx, handle));
+            Some(factory)
+        }
+        None => None,
+    };
     if subsystems.http {
         let http_listen_addr = activated
             .http
@@ -989,15 +995,20 @@ pub async fn run_with_options(
                 search_facade: search_facade.clone(),
                 search_work_queue,
                 http_listen_addr: Some(http_listen_addr),
+                worker_pool: options.worker_pool.clone(),
+                tx_factory: shared_tx_factory.clone(),
             },
         )
         .await?;
 
         if let Some((dsn, direct)) = chain_config {
-            let exec = ScopedExecutor::from_dsn(&dsn, 2).map_err(|e| e.0)?;
-            let registry = exec
-                .read(
-                    "SELECT mode FROM feature_toggle_registry_state WHERE singleton",
+            let app_pool = match shared_tx_factory.as_ref() {
+                Some(tx) => tx.app_pool().clone(),
+                None => setjoin_pg::AppPool::from_dsn(&dsn, 2).map_err(|e| e.to_string())?,
+            };
+            let registry = app_pool
+                .run_public_read_pipelined(
+                    "SELECT mode::text FROM feature_toggle_registry_state WHERE singleton",
                     &[],
                 )
                 .await
@@ -1007,8 +1018,8 @@ pub async fn run_with_options(
             }) {
                 return Err("feature registry unavailable at startup".into());
             }
-            chain.reload(&exec).await?;
-            chain_ready = Some((exec, direct));
+            chain.reload(&app_pool).await?;
+            chain_ready = Some((app_pool, direct));
         }
 
         let config = Config {
@@ -1077,13 +1088,7 @@ pub async fn run_with_options(
     let setup_control_ready = if subsystems.workers
         && workers::listed("RUST_WORKERS_ON", crate::setup_control::NAME)
     {
-        let request = std::env::var("DB_DSN")
-            .ok()
-            .filter(|s| !s.is_empty())
-            .ok_or("DB_DSN is required for setup-control")?;
-        let worker = std::env::var("DB_WORKER_DSN").ok();
-        let db = WorkerDatabase::from_dsns(&request, worker.as_deref())
-            .map_err(|e| format!("DB_WORKER_DSN: {e}"))?;
+        let pool = workers::worker_pool(2)?;
         let path = std::env::var("SETJOIN_CONTROL_SOCKET")
             .map(|s| s.trim().to_owned())
             .ok()
@@ -1106,7 +1111,11 @@ pub async fn run_with_options(
         let path = std::path::PathBuf::from(path);
         let socket = crate::setup_control::bind(&path)
             .map_err(|e| format!("setup control socket unavailable: {e}"))?;
-        let control = Arc::new(crate::setup_control::Control { db, primary, token });
+        let control = Arc::new(crate::setup_control::Control {
+            pool,
+            primary,
+            token,
+        });
         eprintln!(
             "setjoin-gateway: local setup control socket ready path={}",
             path.display()
@@ -1117,7 +1126,7 @@ pub async fn run_with_options(
     };
 
     let imap = if subsystems.protocols {
-        crate::imap_runtime::start(
+        crate::imap_runtime::start_with_tx_factory(
             activated.imap,
             activated.imaps,
             &|name| std::env::var(name).ok(),
@@ -1125,6 +1134,7 @@ pub async fn run_with_options(
                 .clone()
                 .map(|gate| gate as Arc<dyn setjoin_imap::ThreatGate>),
             webhook.clone(),
+            shared_tx_factory.clone(),
         )?
         .map(|rt| match options.listen_hub.clone() {
             Some(hub) => rt.with_listen_hub(hub),
@@ -1134,7 +1144,7 @@ pub async fn run_with_options(
         None
     };
     let smtp = if subsystems.protocols {
-        crate::smtp_runtime::start_or_log(crate::smtp_runtime::start_with_trust_cache(
+        crate::smtp_runtime::start_or_log(crate::smtp_runtime::start_with_trust_cache_and_tx(
             activated.smtp,
             activated.smtps,
             activated.submission,
@@ -1142,6 +1152,7 @@ pub async fn run_with_options(
             threat_gate,
             webhook.clone(),
             smime_cache,
+            shared_tx_factory,
         ))
         .map(|rt| match options.listen_hub.clone() {
             Some(hub) => rt.with_listen_hub(hub),
@@ -1181,6 +1192,16 @@ pub async fn run_with_options(
     let mut bg_tasks: JoinSet<(&'static str, Result<(), String>)> = JoinSet::new();
     let (watch_stop_tx, watch_stop_rx) = tokio::sync::watch::channel(false);
     let hub_opt = options.listen_hub.clone();
+
+    if let Some((watch_tx, handle)) = group_listener_stop {
+        let stop = root_stop.clone();
+        bg_tasks.spawn(async move {
+            stop.cancelled().await;
+            let _ = watch_tx.send(true);
+            let _ = handle.await;
+            ("group-resolver", Ok(()))
+        });
+    }
 
     if let Some((exec, direct)) = chain_ready {
         let stop = root_stop.clone();
@@ -1228,17 +1249,12 @@ pub async fn run_with_options(
             ("backup-worker", res.map_err(|e| e.to_string()))
         });
     }
-    if let Some(worker) = recovery {
-        let stop = root_stop.clone();
-        bg_tasks.spawn(async move {
-            worker.run_until(stop.cancelled_owned()).await;
-            ("recovery-worker", Ok(()))
-        });
-    }
     if subsystems.workers {
         let stop = root_stop.clone();
         let hub = hub_opt.clone();
-        let direct = std::env::var("DB_DIRECT_DSN").ok().filter(|s| !s.is_empty());
+        let direct = std::env::var("DB_DIRECT_DSN")
+            .ok()
+            .filter(|s| !s.is_empty());
         bg_tasks.spawn(async move {
             crate::mdm_notify::run_until(hub, direct, stop.cancelled_owned()).await;
             ("mdm-notify", Ok(()))
@@ -1394,13 +1410,6 @@ pub async fn run_with_options(
             ("calendar-subscription-sync", Ok(()))
         });
     }
-    if let Some(worker) = chat_reaper {
-        let stop = root_stop.clone();
-        bg_tasks.spawn(async move {
-            worker.run_until(stop.cancelled_owned()).await;
-            ("chat-reaper", Ok(()))
-        });
-    }
     if let Some((worker, direct)) = approval {
         let stop = root_stop.clone();
         let hub = hub_opt.clone();
@@ -1519,13 +1528,6 @@ pub async fn run_with_options(
                 });
             }
         }
-    }
-    if let Some(scheduler) = cron {
-        let stop = root_stop.clone();
-        bg_tasks.spawn(async move {
-            let res = scheduler.run_until(stop.cancelled_owned()).await;
-            ("cron-scheduler", res.map_err(|e| e.to_string()))
-        });
     }
     if let Some(admin_jobs) = admin_jobs {
         if let Some(worker) = admin_jobs.bulk {
@@ -1776,32 +1778,12 @@ pub async fn run_with_options(
 
     // Await WorkerSupervisor shutdown (which handles its own abort + safe-lease release)
     // using the full remaining deadline minus the ListenHub teardown reserve (no 4s clamp).
-    if let Some(mut handle) = sup_shutdown_handle {
+    if let Some(handle) = sup_shutdown_handle {
         let sup_budget = hard_deadline
             .saturating_duration_since(std::time::Instant::now())
             .saturating_sub(hub_reserve);
-        match tokio::time::timeout(sup_budget, &mut handle).await {
-            Ok(Ok(Ok(()))) => {}
-            Ok(Ok(Err(err))) => {
-                if first_error.is_none() {
-                    first_error = Some(err);
-                }
-            }
-            Ok(Err(err)) => {
-                if first_error.is_none() {
-                    first_error = Some(format!("worker supervisor join error: {err}"));
-                }
-            }
-            Err(_) => {
-                handle.abort();
-                let post_abort = hard_deadline
-                    .saturating_duration_since(std::time::Instant::now())
-                    .saturating_sub(hub_reserve)
-                    .min(Duration::from_millis(500));
-                if !post_abort.is_zero() {
-                    let _ = tokio::time::timeout(post_abort, &mut handle).await;
-                }
-            }
+        if let Err(error) = finish_supervisor_shutdown(handle, sup_budget).await {
+            first_error.get_or_insert(error);
         }
     }
 
@@ -1824,6 +1806,30 @@ pub async fn run_with_options(
     tls_failure.map_or(Ok(()), Err)
 }
 
+async fn finish_supervisor_shutdown(
+    mut handle: tokio::task::JoinHandle<Result<(), String>>,
+    budget: Duration,
+) -> Result<(), String> {
+    match tokio::time::timeout(budget, &mut handle).await {
+        Ok(result) => result.map_err(|err| format!("worker supervisor join error: {err}"))?,
+        Err(_) => {
+            handle.abort();
+            Err("worker supervisor shutdown timed out before settlement completed".into())
+        }
+    }
+}
+
+fn requested_cron_tasks(
+    configured_workers: &str,
+    work_queue_active: bool,
+) -> impl Iterator<Item = &str> {
+    configured_workers
+        .split(',')
+        .map(str::trim)
+        .filter_map(|name| name.strip_prefix("cron:"))
+        .filter(move |name| !(work_queue_active && *name == "dispatch-scheduled-actions"))
+}
+
 /// Builds the distributed `worker_schedules` task list for `WorkerSupervisor`
 /// (#549/#551). Decoupled from `!cron_specs.is_empty()` so supervised
 /// `blob-cleanup` (Mark-and-Sweep GC) is registered even when `cron:*` is empty.
@@ -1833,53 +1839,65 @@ pub fn build_supervised_schedule_tasks<S: crate::recovery_worker::ObjectStore + 
     work_queue_active: bool,
     blob_cleanup_store: Option<Arc<S>>,
 ) -> Result<Vec<crate::supervisor::schedule::ScheduledTask>, String> {
+    build_supervised_schedule_tasks_with_extras::<S, S>(
+        use_schedule_leases,
+        configured_workers,
+        work_queue_active,
+        blob_cleanup_store,
+        None,
+        false,
+    )
+}
+
+/// Extended [`build_supervised_schedule_tasks`] registering all remaining
+/// `CronScheduler` tasks (`prune-rust-operation-receipts` auto-registration &
+/// batched drain, `chat-unfurl-reap`, and `mail-recovery-cleanup`) under
+/// `WorkerPool` and `SKIP LOCKED` schedule leases.
+pub fn build_supervised_schedule_tasks_with_extras<
+    S: crate::recovery_worker::ObjectStore + 'static,
+    R: crate::recovery_worker::ObjectStore + 'static,
+>(
+    use_schedule_leases: bool,
+    configured_workers: &str,
+    work_queue_active: bool,
+    blob_cleanup_store: Option<Arc<S>>,
+    recovery_cleanup_store: Option<Arc<R>>,
+    chat_unfurl_reap: bool,
+) -> Result<Vec<crate::supervisor::schedule::ScheduledTask>, String> {
     let mut scheduled_tasks = Vec::new();
     if use_schedule_leases {
-        let requested: Vec<&str> = configured_workers
-            .split(',')
-            .map(str::trim)
-            .filter_map(|name| name.strip_prefix("cron:"))
-            .filter(|name| !(work_queue_active && *name == "dispatch-scheduled-actions"))
-            .collect();
-        for name in requested {
-            let Some((spec_str, timeout_secs)) = crate::workers::go_task_spec(name) else {
-                return Err(format!("cron:{name} has no Rust implementation yet"));
-            };
-            let Some(sql) = crate::cron_catalog::statement(name) else {
-                return Err(format!("cron:{name} has no Rust implementation yet"));
-            };
-            let cred = match crate::cron_catalog::credential(name)
-                .unwrap_or(crate::cron_catalog::Credential::Worker)
-            {
-                crate::cron_catalog::Credential::Worker => {
-                    setjoin_workqueue::ScheduleCredential::Worker
-                }
-                crate::cron_catalog::Credential::Owner => {
-                    setjoin_workqueue::ScheduleCredential::Owner
-                }
-            };
-            scheduled_tasks.push(crate::supervisor::schedule::ScheduledTask {
-                spec: setjoin_workqueue::ScheduleSpec {
-                    task_name: name.to_owned(),
-                    schedule_spec: spec_str,
-                    timeout_secs: timeout_secs.clamp(1, 600) as i32,
-                    schedule_tz: "UTC".to_owned(),
-                    credential: cred,
-                },
-                handler: crate::supervisor::schedule::ScheduleHandler::Sql {
-                    sql,
-                    credential: cred,
-                },
-            });
+        let requested: Vec<_> =
+            requested_cron_tasks(configured_workers, work_queue_active).collect();
+        for name in &requested {
+            scheduled_tasks.push(crate::supervisor::schedule::scheduled_task_for_cron(
+                name, "UTC",
+            )?);
+        }
+        if !requested.is_empty() && !requested.contains(&crate::cron_catalog::PRUNE_RECEIPTS_TASK) {
+            scheduled_tasks.push(crate::supervisor::schedule::scheduled_task_for_cron(
+                crate::cron_catalog::PRUNE_RECEIPTS_TASK,
+                "UTC",
+            )?);
         }
         scheduled_tasks.extend(crate::supervisor::schedule::wave2_maintenance_tasks("UTC"));
+        if let Some(rec_store) = recovery_cleanup_store {
+            scheduled_tasks.push(
+                crate::supervisor::schedule::recovery_cleanup_scheduled_task(rec_store, "UTC"),
+            );
+        }
+        if chat_unfurl_reap {
+            scheduled_tasks
+                .push(crate::supervisor::schedule::chat_unfurl_reap_scheduled_task("UTC"));
+        }
     }
     if let Some(gc_store) = blob_cleanup_store {
         let handler: crate::supervisor::schedule::ScheduleCallback =
             Arc::new(move |task_ctx, _row, cancel| {
                 let store = gc_store.clone();
                 Box::pin(async move {
-                    crate::blob_cleanup::run_supervised_tick(&task_ctx.pool, store, cancel).await
+                    crate::blob_cleanup::run_supervised_tick(&task_ctx.pool, store, cancel)
+                        .await
+                        .map(|()| crate::supervisor::schedule::CallbackOutcome::Completed)
                 })
             });
         scheduled_tasks.push(crate::supervisor::schedule::ScheduledTask {
@@ -1897,4 +1915,26 @@ pub fn build_supervised_schedule_tasks<S: crate::recovery_worker::ObjectStore + 
         });
     }
     Ok(scheduled_tasks)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn interrupted_supervisor_settlement_is_a_shutdown_error() {
+        let (shutdown, stopped) = tokio::sync::oneshot::channel::<()>();
+        let handle = tokio::spawn(async move {
+            let _shutdown = shutdown;
+            std::future::pending::<Result<(), String>>().await
+        });
+        let err = finish_supervisor_shutdown(handle, Duration::ZERO)
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("timed out before settlement completed"),
+            "{err}"
+        );
+        assert!(stopped.await.is_err());
+    }
 }

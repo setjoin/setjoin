@@ -11,7 +11,7 @@ use setjoin_gateway::{
     platform_jobs::PlatformJobsRoute, Body, BoxFuture, Config, Gateway, Intercept, RequestContext,
     RouteTable, TrustedProxies,
 };
-use setjoin_pg::ScopedExecutor;
+use setjoin_pg::AppPool;
 use std::sync::Arc;
 
 struct Probe {
@@ -786,14 +786,14 @@ pub async fn run(action: &str, kind: &str) -> Result<(), BoxError> {
         let go = common::go_oracle::start_named_with_env(&db,s3,"gofree-plat3-http",&extra_env).await?;
         let recording = go.is_some();
         let patient = std::time::Duration::from_secs(30);
-        let exec = ScopedExecutor::from_dsn_with(
+        let exec = setjoin_pg::AppPool::from_dsn_with(
             db.app.as_deref().unwrap_or(&db.dsn),
             4,
             setjoin_pg::Timeouts { pool_wait: patient, create: patient, statement: patient },
         )
         .map_err(|e| e.0)?
         .with_audit_keys("22".repeat(32), String::new());
-        let worker = ScopedExecutor::from_dsn_with(
+        let worker = setjoin_pg::WorkerPool::from_dsn_with(
             &db.dsn,
             4,
             setjoin_pg::Timeouts { pool_wait: patient, create: patient, statement: patient },
@@ -809,12 +809,12 @@ pub async fn run(action: &str, kind: &str) -> Result<(), BoxError> {
             let runtime=setjoin_gateway::platform_storage::Runtime::new(
                 Arc::new(setjoin_gateway::recovery_worker::S3Store::new(&format!("http://{s3}"), "mailblobs", "test-access", "test-secret")?),
                 master_url,
-            )?.with_database(setjoin_pg::workers::WorkerDatabase::new(&db.dsn).map_err(|e| e.to_string())?);
+            )?.with_database(setjoin_pg::WorkerPool::from_dsn(&db.dsn, 4).map_err(|e| e.to_string())?);
             Ok::<_,String>(Arc::new(if let Some(config)=migration_config {runtime.with_migration_config(config)}else{runtime}))
         }.map_err(|e| e.to_string())?);
         *runtime_to_stop.lock().unwrap() = storage_runtime.clone();
         let adapter = Probe {
-            inner: PlatformJobsRoute { exec, worker, storage: storage_runtime, keys: Arc::new(common::recovery_keys()), issuer: "mailserver".into() },
+            inner: PlatformJobsRoute { tx_factory: crate::common::tx_factory_with(&exec, &worker), exec, worker, storage: storage_runtime, keys: Arc::new(common::recovery_keys()), issuer: "mailserver".into() },
             changed_status: mutant,
             cancel_only: action=="storage-migration-cancel",
         };

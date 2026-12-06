@@ -5,7 +5,7 @@ use hyper::{Request, Response};
 use serde_json::Value;
 use setjoin_authz::principals::{TxFactory, UserPrincipal};
 use setjoin_contracts::ids::MailboxId;
-use setjoin_pg::ScopedExecutor;
+use setjoin_pg::WorkerPool;
 
 pub(super) const TOKEN: &str = "https://setjoin.invalid/ns/sync/";
 fn valid_token(value: &str) -> Option<String> {
@@ -85,7 +85,7 @@ fn parse_contact_href(raw: &str) -> Option<(i64, String)> {
 }
 pub(super) async fn handle(
     tx: &TxFactory,
-    worker: &ScopedExecutor,
+    worker: Option<&WorkerPool>,
     auth: &setjoin_authz::Authorized,
     user: &UserPrincipal,
     r: &mut Request<Body>,

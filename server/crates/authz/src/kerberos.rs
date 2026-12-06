@@ -9,9 +9,9 @@
 //! `gss_acquire_cred_from` with `desired_mechs = {SPNEGO, KRB5}`. macOS falls
 //! back to serialized `gsskrb5_register_acceptor_identity` + `gss_acquire_cred`
 //! against `GSS.framework` for local developer verification.
-use crate::basic::Verified;
+use crate::{basic::Verified, principals::TxFactory};
 use base64::{engine::general_purpose::STANDARD, Engine};
-use setjoin_pg::{ScopedExecutor, Type};
+use setjoin_pg::{AdminWorkerPool, AppPool, Type};
 use std::{
     ffi::{c_char, c_void, CString},
     future::Future,
@@ -148,15 +148,15 @@ pub enum PrincipalLookup {
 
 /// Resolve a validated Kerberos principal to an enabled non-guest user, enforcing
 /// fail-closed guest containment (`guest_account_status($1)`) and TOTP check.
-pub async fn lookup_principal(exec: &ScopedExecutor, principal: &str) -> PrincipalLookup {
-    lookup_principal_with_pre_auth(None, exec, principal).await
+pub async fn lookup_principal(tx: &TxFactory, principal: &str) -> PrincipalLookup {
+    lookup_principal_with_pools(tx.admin_worker_pool(), tx.app_pool(), principal).await
 }
 
 /// Resolve a validated Kerberos principal, preferring the private pre-auth
 /// `AdminWorkerPool` seam (`setjoin_worker`) when configured (#546d).
-pub(crate) async fn lookup_principal_with_pre_auth(
-    pre_auth: Option<&setjoin_pg::AdminWorkerPool>,
-    exec: &ScopedExecutor,
+pub(crate) async fn lookup_principal_with_pools(
+    pre_auth: Option<&AdminWorkerPool>,
+    app: &AppPool,
     principal: &str,
 ) -> PrincipalLookup {
     const SQL: &str = "SELECT u.id, u.email, u.totp_enabled FROM users u \
@@ -164,7 +164,7 @@ pub(crate) async fn lookup_principal_with_pre_auth(
     let params: [setjoin_pg::Param<'_>; 1] = [(&principal, Type::TEXT)];
     let rows = match match pre_auth {
         Some(pool) => pool.run_pre_auth_read_pipelined(SQL, &params).await,
-        None => exec.read(SQL, &params).await,
+        None => app.run_public_read_pipelined(SQL, &params).await,
     } {
         Ok(rows) => rows,
         Err(_) => return PrincipalLookup::Unavailable,
@@ -179,9 +179,18 @@ pub(crate) async fn lookup_principal_with_pre_auth(
     ) else {
         return PrincipalLookup::Unavailable;
     };
-    // Fail-closed guest satellite check BEFORE logging `event='login'` or RuntimeGate.
-    match exec
-        .read(
+    // Fail-closed guest satellite check BEFORE logging `event='login'` or PolicyGate checks.
+    let Ok(actor) = setjoin_contracts::ids::ActorId::new(user_id) else {
+        return PrincipalLookup::Unavailable;
+    };
+    let user = setjoin_pg::mint::user(
+        setjoin_pg_mint::AUTHORITY,
+        actor,
+        setjoin_contracts::ids::Generation(1),
+    );
+    match app
+        .run_user_read_pipelined(
+            &user,
             "SELECT status FROM guest_account_status($1)",
             &[(&user_id, Type::INT8)],
         )
@@ -203,15 +212,15 @@ pub(crate) async fn lookup_principal_with_pre_auth(
 
 /// Write a `kerberos` row to `auth_event_log` (`pwhash.LogAuthEvent` parity).
 pub async fn record_kerberos_event(
-    exec: &ScopedExecutor,
+    app: &AppPool,
     user: Option<i64>,
     event: &str,
     email: Option<&str>,
     ip: Option<&str>,
     details: Option<&str>,
 ) {
-    let _ = exec
-        .record_protocol_auth_event_with_details(
+    let _ = app
+        .record_auth_event(
             user,
             event,
             "kerberos",

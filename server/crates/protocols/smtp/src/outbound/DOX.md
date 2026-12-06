@@ -2,7 +2,7 @@
 
 The protocol crate owns the `outbound-mail` task: every ten seconds select the
 oldest ten due pending/deferred rows, with twenty concurrent deliveries across
-batches. This is a cross-tenant transport on `WorkerDatabase`, with subjects and
+batches. This is a cross-tenant transport on `WorkerPool`, with subjects and
 raw references derived only from trusted queue rows. No request credential,
 request-selected mailbox, `SET ROLE`, SQL transaction emulation or second writer.
 Go's worker has no singleton lock or atomic claim; preserve its selection and

@@ -5,9 +5,9 @@ use hyper::{
 };
 use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_FIXED_SIGNING};
 use serde_json::json;
-use setjoin_auth::policy_composition::{PolicyRuntime, PolicyRuntimeConfig};
 use setjoin_authz::{
     policy_gate::{GateCredential, GateDenial, GateRequest, ProtocolSurface},
+    policy_runtime::{PolicyRuntime, PolicyRuntimeConfig},
     token::KeySource,
 };
 use setjoin_conformance::{fixture, harness::Db};
@@ -57,35 +57,52 @@ async fn policy_runtime_admits_valid_jwt_and_refreshes_denylist_revocation() {
     let Some(db) = Db::for_case("auth_policy_runtime_integration_762") else {
         return;
     };
-    let owner = db.connect().await.unwrap();
-    let app_dsn = db.app.clone().unwrap_or_else(|| db.dsn.clone());
-    let worker_dsn = std::env::var("DB_WORKER_DSN")
-        .ok()
-        .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| db.dsn.clone());
-    let issuer = "https://auth.policy-runtime-762.test";
+    verify_revocation(&db, Some(&db.direct)).await;
+    verify_revocation(&db, None).await;
+}
 
+async fn verify_revocation(db: &Db, direct: Option<&str>) {
+    const ISSUER: &str = "https://auth.policy-runtime-762.test";
+    let mut config = PolicyRuntimeConfig::new(
+        db.app_dsn(),
+        db.worker.as_deref().expect("DB_WORKER_DSN"),
+        ISSUER,
+    )
+    .with_pool_sizes(4, 2)
+    .with_denylist_refresh(Duration::from_millis(20));
+    if let Some(direct) = direct {
+        config = config.with_direct_dsn(direct);
+    }
     let keys = Arc::new(TestEs256Keys::new());
     let (stop_tx, stop_rx) = watch::channel(false);
-    let runtime = PolicyRuntime::build(
-        PolicyRuntimeConfig::new(&app_dsn, &worker_dsn, issuer)
-            .with_direct_dsn(&db.direct)
-            .with_pool_sizes(4, 2)
-            .with_denylist_refresh(Duration::from_millis(20)),
-        keys.clone(),
-        None,
-        stop_rx,
-    )
-    .await
-    .expect("auth PolicyRuntime::build");
-
-    runtime
-        .listen_hub()
-        .expect("ListenHub active")
-        .wait_connected()
+    let runtime = PolicyRuntime::build(config, keys.clone(), None, stop_rx)
         .await
-        .expect("ListenHub connected");
+        .expect("auth PolicyRuntime::build");
+    assert_eq!(runtime.listen_hub().is_some(), direct.is_some());
+    if let Some(hub) = runtime.listen_hub() {
+        hub.wait_connected().await.expect("ListenHub connected");
+    }
 
+    check_durable_revocation(db, &runtime, &keys, ISSUER).await;
+    if let Some(hub) = runtime.listen_hub() {
+        hub.shutdown().await;
+        check_durable_revocation(db, &runtime, &keys, ISSUER).await;
+    }
+    if direct.is_some() {
+        stop_tx.send_replace(true);
+    } else {
+        drop(stop_tx);
+    }
+    runtime.shutdown().await;
+}
+
+async fn check_durable_revocation(
+    db: &Db,
+    runtime: &PolicyRuntime<TestEs256Keys>,
+    keys: &TestEs256Keys,
+    issuer: &str,
+) {
+    let owner = db.connect().await.unwrap();
     let user = fixture::account(&owner, "auth-rt762").await.unwrap();
     let now_ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -125,7 +142,7 @@ async fn policy_runtime_admits_valid_jwt_and_refreshes_denylist_revocation() {
         method: "GET",
         path: "/api/user/me",
         headers: Some(&headers),
-        body: b"",
+        body: Some(b""),
         tls_active: true,
         require_tls: true,
         production: true,
@@ -140,9 +157,6 @@ async fn policy_runtime_admits_valid_jwt_and_refreshes_denylist_revocation() {
         "valid ES256 JWT must be admitted with live PolicyDenylist"
     );
 
-    // Allow the periodic denylist refresh tick to run before Postgres writes a revocation.
-    tokio::time::sleep(Duration::from_millis(60)).await;
-
     owner
         .execute(
             "INSERT INTO session_revocations(user_id, scope, not_before, expires_at, reason) \
@@ -152,29 +166,30 @@ async fn policy_runtime_admits_valid_jwt_and_refreshes_denylist_revocation() {
         .await
         .unwrap();
 
-    let revoked = tokio::time::timeout(Duration::from_secs(3), async {
-        loop {
-            match runtime.policy_gate().admit(&req).await {
-                Err(GateDenial::SessionRevoked) => break true,
-                Ok(_) => tokio::time::sleep(Duration::from_millis(20)).await,
-                Err(other) => {
-                    panic!("unexpected denial while waiting for denylist tick: {other:?}")
-                }
-            }
+    let issued_at = jiff::Timestamp::from_second(now_ts).unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !runtime.denylist().is_revoked(
+            user.user,
+            "jti-auth-rt-762",
+            "fam-auth-rt-762",
+            issued_at,
+        ) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
     .await
-    .expect("denylist refresh tick must revoke cached JWT");
-    assert!(revoked);
+    .expect("denylist refresh tick must load durable revocation");
+    assert!(matches!(
+        runtime.policy_gate().admit(&req).await,
+        Err(GateDenial::SessionRevoked)
+    ));
 
-    drop(stop_tx);
-    tokio::time::sleep(Duration::from_millis(20)).await;
-    runtime.shutdown().await;
-    let _ = owner
+    owner
         .execute(
             "DELETE FROM session_revocations WHERE user_id = $1",
             &[&user.user],
         )
-        .await;
-    let _ = fixture::remove(&owner, &user).await;
+        .await
+        .unwrap();
+    fixture::remove(&owner, &user).await.unwrap();
 }

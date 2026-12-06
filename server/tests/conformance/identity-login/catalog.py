@@ -20,7 +20,7 @@ for route in inv['routes']:
     suite=dict(listener=route['listener'],method=method,path=path,family='F21',command='',mutator=method in ('POST','PUT'),cases=[],mutant=dict(replay(prefix.replace('-','_')+'_status_mutant'),name='status'),handler_sources=['server/bins/auth/src/lib.rs'])
     domain={'login':'login','me':'session','session-token':'session','logout':'session','refresh':'session','password':'password','reset':'password'}.get(prefix)
     if domain:suite['handler_sources'].append(f'server/crates/domains/identity/src/{domain}.rs')
-    if method in ('POST','PUT') and prefix!='change-password':suite['handler_sources'].append('server/crates/pg/src/executor.rs')
+    if method in ('POST','PUT') and prefix!='change-password':suite['handler_sources'].append('server/crates/pg/src/auth_db.rs')
     for p in sorted((corpus/'goldens').glob('*.json')):
         if p.stem.endswith(('-rows','-state','-rotation','-credentials')):continue
         doc=json.loads(p.read_text())

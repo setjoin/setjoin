@@ -10,7 +10,6 @@ use setjoin_gateway::{
     contacts::ContactsRoute, Body, BoxFuture, Config, Gateway, Intercept, RequestContext,
     RouteTable, TrustedProxies,
 };
-use setjoin_pg::ScopedExecutor;
 use std::sync::Arc;
 
 pub static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -538,7 +537,7 @@ async fn run_inner(route: &str, label: &str, mutant: bool) -> Result<(), BoxErro
         let go = common::go_oracle::start_named_with_env(&db, s3, "gofree-cal2-http", &[]).await?;
         let recording = go.is_some();
         let patient = std::time::Duration::from_secs(30);
-        let exec = ScopedExecutor::from_dsn_with(
+        let exec = setjoin_pg::AppPool::from_dsn_with(
             db.app.as_deref().unwrap_or(&db.dsn),
             4,
             setjoin_pg::Timeouts { pool_wait: patient, create: patient, statement: patient },
@@ -546,7 +545,7 @@ async fn run_inner(route: &str, label: &str, mutant: bool) -> Result<(), BoxErro
         .map(|e| e.with_audit_keys("22".repeat(32), String::new()))
         .map_err(|e| e.0)?;
         let adapter = Probe {
-            inner: ContactsRoute { exec, keys: Arc::new(common::recovery_keys()), issuer: "mailserver".into() },
+            inner: ContactsRoute { tx_factory: crate::common::tx_factory_with(&exec, &None::<setjoin_pg::WorkerPool>), exec, keys: Arc::new(common::recovery_keys()), issuer: "mailserver".into() },
             changed_status: mutant,
         };
         let mut inventory: Value = serde_json::from_str(include_str!("../../route-inventory.json"))?;

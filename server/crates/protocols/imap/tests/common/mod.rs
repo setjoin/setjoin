@@ -46,17 +46,23 @@ pub async fn tls_client(socket: TcpStream) -> tokio_rustls::client::TlsStream<Tc
         .unwrap()
 }
 
-pub fn executor(db: &setjoin_conformance::harness::Db) -> setjoin_pg::ScopedExecutor {
-    setjoin_pg::ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).unwrap()
+pub fn app_pool(db: &setjoin_conformance::harness::Db) -> setjoin_pg::AppPool {
+    setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).unwrap()
 }
 
-pub fn worker_executor(db: &setjoin_conformance::harness::Db) -> setjoin_pg::ScopedExecutor {
-    setjoin_pg::ScopedExecutor::from_dsn(db.worker_dsn(), 4).unwrap()
+pub fn tx_factory(db: &setjoin_conformance::harness::Db) -> setjoin_authz::principals::TxFactory {
+    let pool = app_pool(db);
+    let worker = setjoin_pg::AdminWorkerPool::from_dsn(db.worker_dsn(), 4).unwrap();
+    let groups = std::sync::Arc::new(setjoin_authz::groups::GroupResolver::new(pool.clone()));
+    setjoin_authz::principals::TxFactory::with_admin_pool(pool, worker, groups)
 }
 
 pub fn server(db: &setjoin_conformance::harness::Db, transport: &str) -> Server {
-    let server = Server::new(executor(db), ThreatPolicy::Unwired, WebhookPolicy::Unwired)
-        .with_auth_db(worker_executor(db));
+    let server = Server::new(
+        tx_factory(db),
+        ThreatPolicy::Unwired,
+        WebhookPolicy::Unwired,
+    );
     match transport {
         "starttls" => server.with_starttls(tls_server()),
         "tls" => server.with_tls(tls_server()),

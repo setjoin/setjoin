@@ -24,7 +24,7 @@ use setjoin_gateway::{
     recovery_worker::ObjectStore,
     Config, Gateway, RouteTable, TrustedProxies,
 };
-use setjoin_pg::ScopedExecutor;
+use setjoin_pg::AppPool;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -56,9 +56,24 @@ fn admin_token(user: i64) -> String {
     )
 }
 
-fn make_exec(dsn: &str) -> Result<ScopedExecutor, BoxError> {
+fn make_exec(dsn: &str) -> Result<AppPool, BoxError> {
     let patient = std::time::Duration::from_secs(30);
-    ScopedExecutor::from_dsn_with(
+    setjoin_pg::AppPool::from_dsn_with(
+        dsn,
+        4,
+        setjoin_pg::Timeouts {
+            pool_wait: patient,
+            create: patient,
+            statement: patient,
+        },
+    )
+    .map(|e| e.with_audit_keys("22".repeat(32), String::new()))
+    .map_err(|e| e.0.into())
+}
+
+fn make_worker(dsn: &str) -> Result<setjoin_pg::WorkerPool, BoxError> {
+    let patient = std::time::Duration::from_secs(30);
+    setjoin_pg::WorkerPool::from_dsn_with(
         dsn,
         4,
         setjoin_pg::Timeouts {
@@ -283,7 +298,8 @@ async fn pause_exits_cleanly_and_allows_resume_cancel_and_terminal_retry_returns
 
         let root = "22".repeat(32);
         let orchestrator = Orchestrator::new(RunnerConfig {
-            db: setjoin_pg::workers::WorkerDatabase::new(&db.dsn)?
+            db: setjoin_pg::WorkerPool::from_dsn(&db.dsn, 4)
+                .map_err(|e| e.0)?
                 .with_audit_keys(root.clone(), String::new()),
             store: Arc::new(MemStore),
             root: root.clone(),
@@ -291,10 +307,10 @@ async fn pause_exits_cleanly_and_allows_resume_cancel_and_terminal_retry_returns
             dispatcher: None,
         });
         let exec = make_exec(db.app.as_deref().unwrap_or(&db.dsn))?;
-        let worker = make_exec(&db.dsn)?;
-        let route = MigrationRoute {
+        let worker = make_worker(&db.dsn)?;
+        let route = { let __tx_worker = worker.clone(); MigrationRoute { tx_factory: crate::common::tx_factory_with(&exec, &__tx_worker),
             exec,
-            worker: worker.clone(),
+            worker: __tx_worker,
             keys: Arc::new(common::recovery_keys()),
             issuer: "mailserver".into(),
             encryption_key: root,
@@ -303,7 +319,7 @@ async fn pause_exits_cleanly_and_allows_resume_cancel_and_terminal_retry_returns
                 worker,
             }),
             public_host: "mail.test".into(),
-        };
+        } };
         let gw = Gateway::new(
             Config {
                 upstream: None,
@@ -546,7 +562,8 @@ async fn multi_target_bulk_start_creates_concurrent_target_owned_jobs() -> Resul
 
         let root = "22".repeat(32);
         let orchestrator = Orchestrator::new(RunnerConfig {
-            db: setjoin_pg::workers::WorkerDatabase::new(&db.dsn)?
+            db: setjoin_pg::WorkerPool::from_dsn(&db.dsn, 4)
+                .map_err(|e| e.0)?
                 .with_audit_keys(root.clone(), String::new()),
             store: Arc::new(MemStore),
             root: root.clone(),
@@ -554,10 +571,10 @@ async fn multi_target_bulk_start_creates_concurrent_target_owned_jobs() -> Resul
             dispatcher: None,
         });
         let exec = make_exec(db.app.as_deref().unwrap_or(&db.dsn))?;
-        let worker = make_exec(&db.dsn)?;
-        let route = MigrationRoute {
+        let worker = make_worker(&db.dsn)?;
+        let route = { let __tx_worker = worker.clone(); MigrationRoute { tx_factory: crate::common::tx_factory_with(&exec, &__tx_worker),
             exec,
-            worker: worker.clone(),
+            worker: __tx_worker,
             keys: Arc::new(common::recovery_keys()),
             issuer: "mailserver".into(),
             encryption_key: root,
@@ -566,7 +583,7 @@ async fn multi_target_bulk_start_creates_concurrent_target_owned_jobs() -> Resul
                 worker,
             }),
             public_host: "mail.test".into(),
-        };
+        } };
         let gw = Gateway::new(
             Config {
                 upstream: None,
@@ -730,7 +747,8 @@ async fn run_job_honors_start_rejection_and_recovery_fences_live_jobs() -> Resul
 
         let make_orch = || -> Result<Orchestrator, BoxError> {
             Ok(Orchestrator::new(RunnerConfig {
-                db: setjoin_pg::workers::WorkerDatabase::new(&db.dsn)?
+                db: setjoin_pg::WorkerPool::from_dsn(&db.dsn, 4)
+                    .map_err(|e| e.0)?
                     .with_audit_keys(root.clone(), String::new()),
                 store: Arc::new(MemStore),
                 root: root.clone(),
@@ -874,7 +892,8 @@ async fn legacy_ics_and_vcf_imports_bump_state_and_emit_notifications() -> Resul
         let mut contact_listener = db.listen(&format!("contact:{}", acc.mailbox)).await?;
         let root = "22".repeat(32);
         let runner = Orchestrator::new(RunnerConfig {
-            db: setjoin_pg::workers::WorkerDatabase::new(&db.dsn)?
+            db: setjoin_pg::WorkerPool::from_dsn(&db.dsn, 4)
+                .map_err(|e| e.0)?
                 .with_audit_keys(root.clone(), String::new()),
             store: Arc::new(MemStore),
             root,
@@ -1039,7 +1058,8 @@ async fn immediate_back_to_back_pause_and_resume_completes_without_stranding(
 
         let root = "22".repeat(32);
         let orchestrator = Orchestrator::new(RunnerConfig {
-            db: setjoin_pg::workers::WorkerDatabase::new(&db.dsn)?
+            db: setjoin_pg::WorkerPool::from_dsn(&db.dsn, 4)
+                .map_err(|e| e.0)?
                 .with_audit_keys(root.clone(), String::new()),
             store: Arc::new(MemStore),
             root: root.clone(),
@@ -1047,10 +1067,10 @@ async fn immediate_back_to_back_pause_and_resume_completes_without_stranding(
             dispatcher: None,
         });
         let exec = make_exec(db.app.as_deref().unwrap_or(&db.dsn))?;
-        let worker = make_exec(&db.dsn)?;
-        let route = MigrationRoute {
+        let worker = make_worker(&db.dsn)?;
+        let route = { let __tx_worker = worker.clone(); MigrationRoute { tx_factory: crate::common::tx_factory_with(&exec, &__tx_worker),
             exec,
-            worker: worker.clone(),
+            worker: __tx_worker,
             keys: Arc::new(common::recovery_keys()),
             issuer: "mailserver".into(),
             encryption_key: root,
@@ -1059,7 +1079,7 @@ async fn immediate_back_to_back_pause_and_resume_completes_without_stranding(
                 worker,
             }),
             public_host: "mail.test".into(),
-        };
+        } };
         let gw = Gateway::new(
             Config {
                 upstream: None,

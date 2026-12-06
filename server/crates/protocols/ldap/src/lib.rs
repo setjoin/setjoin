@@ -8,6 +8,7 @@ mod wire;
 use futures_util::{SinkExt, StreamExt};
 use ldap3_proto::{proto::*, LdapCodec};
 use setjoin_authz::principals::{MailboxPrincipal, PrincipalError, TxFactory, UserPrincipal};
+use setjoin_pg::AdminWorkerPool;
 use std::{io, sync::Arc};
 pub use tls::{server_config as production_tls, server_config_with_pqc as production_tls_with_pqc};
 use tokio_util::codec::Framed;
@@ -38,9 +39,8 @@ pub enum ThreatPolicy {
 pub struct Server {
     tls: Option<Arc<tokio_rustls::rustls::ServerConfig>>,
     threat: ThreatPolicy,
-    db: Option<setjoin_pg::ScopedExecutor>,
-    auth_db: Option<setjoin_pg::ScopedExecutor>,
     tx_factory: Option<TxFactory>,
+    gal_worker: Option<AdminWorkerPool>,
     domain: String,
     starttls: bool,
     max_connections: Option<usize>,
@@ -53,9 +53,8 @@ impl Default for Server {
         Self {
             tls: None,
             threat: ThreatPolicy::Disabled,
-            db: None,
-            auth_db: None,
             tx_factory: None,
+            gal_worker: None,
             domain: String::new(),
             starttls: false,
             max_connections: None,
@@ -66,21 +65,18 @@ impl Default for Server {
     }
 }
 impl Server {
-    /// Attach the dedicated pre-auth credential-lookup executor (`DB_WORKER_DSN`
-    /// / `setjoin_worker`, `BYPASSRLS`) for `users` password verification under
-    /// `V288` `FORCE RLS`. Post-bind LDAP checks and directory searches stay on
-    /// `self.db` / `self.tx_factory` (`setjoin_app`, `NOBYPASSRLS`).
-    pub fn with_auth_db(mut self, auth_db: setjoin_pg::ScopedExecutor) -> Self {
-        self.auth_db = Some(auth_db);
-        self
-    }
     pub fn with_threat_gate(mut self, gate: Arc<dyn setjoin_threat::ThreatGate>) -> Self {
         self.threat = ThreatPolicy::Enforced(gate);
         self
     }
 
-    pub fn with_tx_factory(mut self, tx_factory: TxFactory) -> Self {
+    pub fn with_tx_factory(
+        mut self,
+        tx_factory: TxFactory,
+        gal_worker: Option<AdminWorkerPool>,
+    ) -> Self {
         self.tx_factory = Some(tx_factory);
+        self.gal_worker = gal_worker;
         self
     }
 
@@ -145,14 +141,16 @@ impl Server {
         Ok(self)
     }
 
-    pub fn new(db: setjoin_pg::ScopedExecutor, domain: impl Into<String>) -> Self {
-        let tx_factory = db.try_app_pool().map(TxFactory::new);
+    pub fn new(
+        tx_factory: TxFactory,
+        gal_worker: Option<AdminWorkerPool>,
+        domain: impl Into<String>,
+    ) -> Self {
         Self {
-            db: Some(db),
-            tx_factory,
             domain: domain.into(),
             ..Self::default()
         }
+        .with_tx_factory(tx_factory, gal_worker)
     }
     pub fn with_tls(mut self, tls: Arc<tokio_rustls::rustls::ServerConfig>) -> Self {
         self.tls = Some(tls);
@@ -239,11 +237,12 @@ impl Server {
     ) -> Result<BoundPrincipal, LdapResultCode> {
         let email = self.normalize(email);
         let outcome = self.authenticate_inner(&email, password, peer).await;
-        if let Some(db) = self.db.as_ref() {
+        if let Some(tx_factory) = self.tx_factory.as_ref() {
+            let app = tx_factory.app_pool();
             match &outcome {
                 Ok(bp) => {
                     setjoin_authz::basic::record_event(
-                        db,
+                        app,
                         Some(bp.user.user().get()),
                         "login",
                         "ldap",
@@ -254,7 +253,7 @@ impl Server {
                 }
                 Err((uid, _)) => {
                     setjoin_authz::basic::record_event(
-                        db,
+                        app,
                         *uid,
                         "login_failed",
                         "ldap",
@@ -309,14 +308,11 @@ impl Server {
         let Some((user, _)) = result else {
             return Err((None, LdapResultCode::InvalidCredentials));
         };
-        let Some(db) = self.db.as_ref() else {
-            return Err((Some(user), LdapResultCode::InvalidCredentials));
-        };
         let Some(tx_factory) = self.tx_factory.as_ref() else {
             return Err((Some(user), LdapResultCode::InvalidCredentials));
         };
         if let Err(denial) = setjoin_authz::policy_gate::check_protocol_post_auth(
-            db,
+            tx_factory.app_pool(),
             setjoin_authz::policy_gate::ProtocolSurface::Ldap,
             user,
         )
@@ -330,9 +326,13 @@ impl Server {
             };
             return Err((Some(user), code));
         }
-        let authorized = setjoin_authz::authorize_basic_member(db, user, email.to_owned())
-            .await
-            .map_err(|_| (Some(user), LdapResultCode::InvalidCredentials))?;
+        let authorized = setjoin_authz::authorize_basic_member_on_pool(
+            tx_factory.app_pool(),
+            user,
+            email.to_owned(),
+        )
+        .await
+        .map_err(|_| (Some(user), LdapResultCode::InvalidCredentials))?;
         let user_principal = tx_factory
             .mint_user_from_authorized(&authorized, peer)
             .await
@@ -351,10 +351,9 @@ impl Server {
         })
     }
     async fn credential(&self, email: &str, password: String) -> Option<(i64, bool)> {
-        let auth_db = self.auth_db.as_ref().or(self.db.as_ref())?;
+        let tx = self.tx_factory.as_ref()?;
         let policy = setjoin_authz::policy_gate::ProtocolSurface::Ldap.basic_policy()?;
-        match setjoin_authz::basic::verify(auth_db, &self.passwords, email, &password, policy).await
-        {
+        match setjoin_authz::basic::verify(tx, &self.passwords, email, &password, policy).await {
             setjoin_authz::basic::Verdict::AppPassword(verified) => Some((verified.user_id, true)),
             setjoin_authz::basic::Verdict::AccountPassword(verified) => {
                 Some((verified.user_id, false))

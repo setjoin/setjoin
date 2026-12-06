@@ -3,7 +3,7 @@ use super::{body_bytes, full, send, BoxError};
 use serde_json::{json, Value};
 use setjoin_conformance::{fixture, golden, harness::Db};
 use setjoin_gateway::{approvals::ApprovalsRoute, Config, Gateway, RouteTable, TrustedProxies};
-use setjoin_pg::ScopedExecutor;
+use setjoin_pg::{AppPool, WorkerPool};
 use std::sync::Arc;
 
 pub async fn cancel() -> Result<(), BoxError> {
@@ -223,8 +223,10 @@ pub async fn request_fault(
  let endpoint=super::fake_upstream(|_|async{hyper::Response::new(full(""))}).await;
  let oracle=super::go_oracle::start_named(&db,endpoint,None,"gofree-appr1-http").await?;
  let recording=oracle.is_some();
- let exec=ScopedExecutor::from_dsn(&dsn,4).map_err(|e|e.0)?.with_audit_keys("22".repeat(32),String::new());
- let adapter=ApprovalsRoute{exec,worker_exec:ScopedExecutor::from_dsn(&db.dsn,4).map_err(|e|e.0)?.with_audit_keys("22".repeat(32),String::new()),keys:Arc::new(super::recovery_keys()),issuer:"mailserver".into(),secret:b"blobs1-test-jwt-secret-for-recording".to_vec()};
+ let exec=AppPool::from_dsn(&dsn,4).map_err(|e|e.0)?.with_audit_keys("22".repeat(32),String::new());
+ let worker_exec=WorkerPool::from_dsn(&db.dsn,4).map_err(|e|e.0)?.with_audit_keys("22".repeat(32),String::new());
+ let tx_factory=super::tx_factory(&exec,Some(&worker_exec));
+ let adapter=ApprovalsRoute{exec,worker_exec,keys:Arc::new(super::recovery_keys()),issuer:"mailserver".into(),secret:b"blobs1-test-jwt-secret-for-recording".to_vec(),tx_factory};
  let mut inventory:Value=serde_json::from_str(include_str!("../../route-inventory.json"))?;
  for r in inventory["routes"].as_array_mut().ok_or("routes")?{if r["family"]=="F10"{r["state"]=json!(if recording{"OFF"}else{"ON"});r["upstream"]=json!(if recording{"go-mail"}else{"local-rust"});r["oracle_commands"]=json!([""]);}}
  let g=Gateway::new(Config{upstream:oracle.as_ref().map(|o|format!("http://{}",o.address).parse()).transpose()?,trusted_proxies:TrustedProxies::parse("")?,upstream_header_timeout:setjoin_gateway::proxy::DEFAULT_HEADER_TIMEOUT,edge_limit:None},RouteTable::proxy_all().with(super::approval_probe::Probe{inner:adapter,changed_status:mutant}))?.with_inventory(&inventory.to_string())?;

@@ -84,8 +84,7 @@ impl Env {
         cfg.oidc_rp_enabled = true;
         let native = Arc::new(
             AuthServer::load_with_rp_http(
-                setjoin_pg::ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4)
-                    .unwrap(),
+                setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).unwrap(),
                 cfg,
                 idp::http()?,
             )

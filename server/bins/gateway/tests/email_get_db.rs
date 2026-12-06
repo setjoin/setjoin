@@ -11,7 +11,6 @@ use setjoin_contracts::command::CommandEnvelope;
 use setjoin_contracts::ids::{ActorId, Digest, Generation, OperationId};
 use setjoin_db::lifecycle::accepted_contract;
 use setjoin_jmap::{email_get, EmailGet, GetOutcome};
-use setjoin_pg::ScopedExecutor;
 use tokio_postgres::types::Type;
 
 async fn get(tx: &TxFactory, a: &Account, ids: &[i64]) -> GetOutcome {
@@ -59,8 +58,8 @@ async fn encrypted_mail_is_served_for_decrypt_and_audited_once() {
         return;
     };
     let owner = db.connect().await.unwrap();
-    let exec = ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 2).unwrap();
-    let tx = TxFactory::new(exec.try_app_pool().unwrap());
+    let exec = setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 2).unwrap();
+    let tx = TxFactory::new(exec.clone());
     let a = fixture::account(&owner, "email-get-db").await.unwrap();
     let plain = get(&tx, &a, &[a.two_labels]).await;
     assert!(matches!(plain, GetOutcome::Served(_)), "{plain:?}");
@@ -94,8 +93,8 @@ async fn another_mailboxes_message_is_not_returned_and_is_still_audited_as_a_rea
         return;
     };
     let owner = db.connect().await.unwrap();
-    let exec = ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 2).unwrap();
-    let tx = TxFactory::new(exec.try_app_pool().unwrap());
+    let exec = setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 2).unwrap();
+    let tx = TxFactory::new(exec.clone());
     let a = fixture::account(&owner, "email-get-db-a").await.unwrap();
     let b = fixture::account(&owner, "email-get-db-b").await.unwrap();
     let GetOutcome::Served(text) = get(&tx, &a, &[b.two_labels]).await else {

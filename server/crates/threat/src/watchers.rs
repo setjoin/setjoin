@@ -1,5 +1,6 @@
 //! Independent direct connections; LISTEN precedes each authoritative reload.
 use crate::{Error, Gate};
+use setjoin_authz::groups::NOTIFY_CHANNEL;
 use setjoin_pg::workers::DirectListener;
 use std::{sync::Arc, time::Duration};
 pub struct Watchers(Vec<tokio::task::JoinHandle<()>>);
@@ -54,6 +55,9 @@ impl Watchers {
             .subscribe("conditional_access")
             .await
             .map_err(|e| format!("threat policy listen hub subscribe: {e}"))?;
+        let mut group_sub = hub.subscribe(NOTIFY_CHANNEL).await?;
+        let groups = gate.engine().group_resolver().clone();
+        groups.invalidate_all();
         gate.reload_flags().await?;
         let flags_gate = gate.clone();
         let flags_task = tokio::spawn(async move {
@@ -73,7 +77,12 @@ impl Watchers {
                 }
             }
         });
-        Ok(Self(vec![flags_task, policy_task]))
+        let group_task = tokio::spawn(async move {
+            while let Some(event) = group_sub.recv().await {
+                groups.on_listen_event(event);
+            }
+        });
+        Ok(Self(vec![flags_task, policy_task, group_task]))
     }
 }
 async fn reconcile(gate: &Gate, policy: bool) -> Result<(), Error> {
@@ -97,10 +106,14 @@ async fn run(gate: Arc<Gate>, dsn: String, policy: bool, mut initial: Option<Dir
         let subscribed = if let Some(listener) = initial.take() {
             Ok(listener)
         } else {
-            match tokio::time::timeout(
-                Duration::from_secs(5),
-                DirectListener::connect(&dsn, channel),
-            )
+            match tokio::time::timeout(Duration::from_secs(5), async {
+                let listener = DirectListener::connect(&dsn, channel).await?;
+                if policy {
+                    listener.listen(NOTIFY_CHANNEL).await?;
+                    gate.engine().group_resolver().invalidate_all();
+                }
+                Ok::<_, Error>(listener)
+            })
             .await
             {
                 Ok(Ok(listener)) => {
@@ -115,7 +128,13 @@ async fn run(gate: Arc<Gate>, dsn: String, policy: bool, mut initial: Option<Dir
         };
         if let Ok(mut listener) = subscribed {
             retry = Duration::from_secs(1);
-            while listener.recv().await.is_some() {
+            while let Some(notification) = listener.recv().await {
+                if notification.channel() == NOTIFY_CHANNEL {
+                    gate.engine()
+                        .group_resolver()
+                        .on_notification(notification.payload());
+                    continue;
+                }
                 if !policy {
                     tokio::time::sleep(Duration::from_millis(50)).await;
                 }

@@ -122,7 +122,7 @@ pub async fn run_variant(kind: &str, mutant: bool) -> Result<(), Err> {
                 .find_map(|c| c.strip_prefix("access_token=").and_then(|s| s.split(';').next()))
                 .ok_or("missing access_token cookie on 303 callback")?
                 .to_owned();
-            let exec=setjoin_pg::ScopedExecutor::from_dsn(&std::env::var("DB_APP_DSN")?,4).unwrap();
+            let exec=setjoin_pg::AppPool::from_dsn(&std::env::var("DB_APP_DSN")?,4).unwrap();
             let keys=setjoin_authz::signing_keys::KeySet::load(&exec,fixture()["secret"].as_str().unwrap().as_bytes(),setjoin_config_secret::CryptoProfile::Standard).await?;
             let verified=setjoin_identity::session::Session::verify(&access,Some(&keys),None,"mailserver").ok_or("first-party signature/profile failed")?;
             let header:Value=serde_json::from_slice(&B64.decode(access.split('.').next().unwrap())?)?;
@@ -223,7 +223,7 @@ async fn mapping_effects(
 }
 
 pub(super) async fn session_token(user: i64, email: &str, acr: &str) -> Result<String, Err> {
-    let exec = setjoin_pg::ScopedExecutor::from_dsn(&std::env::var("DB_APP_DSN")?, 4).unwrap();
+    let exec = setjoin_pg::AppPool::from_dsn(&std::env::var("DB_APP_DSN")?, 4).unwrap();
     let keys = setjoin_authz::signing_keys::KeySet::load(
         &exec,
         fixture()["secret"].as_str().unwrap().as_bytes(),
