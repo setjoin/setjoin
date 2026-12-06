@@ -148,7 +148,8 @@ async fn mint_personal_grant(
     )
 }
 
-#[tokio::test]
+// The fake media service must serve probes while wait_notify synchronously waits for startup.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn agent_admin_governance_and_audit_export_end_to_end() {
     let _agent_guard = common::AGENT_E2E_LOCK.lock().await;
     let owner_dsn = common::test_db_dsn();
@@ -318,7 +319,9 @@ async fn agent_admin_governance_and_audit_export_end_to_end() {
         .get(0);
     owner
         .batch_execute(
-            "CREATE TEMP TABLE switch_samples_before AS SELECT * FROM switch_sidecar_observations",
+            "CREATE TEMP TABLE switch_samples_before AS SELECT * FROM switch_sidecar_observations
+             WHERE name IN ('LiveKit','Egress','FunASR');
+             DELETE FROM switch_sidecar_observations WHERE name IN ('LiveKit','Egress','FunASR')",
         )
         .await
         .unwrap();
@@ -377,6 +380,28 @@ async fn agent_admin_governance_and_audit_export_end_to_end() {
     let user_a_jwt = login(&client, &base, user_a_email, password).await;
     let user_b_jwt = login(&client, &base, user_b_email, password).await;
     let plain_jwt = login(&client, &base, plain_email, password).await;
+
+    // READY=1 covers the listeners. Wait for the first committed media sample, regardless
+    // of its status, before checking the public projection and its unconfigured ASR entry.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let observed: bool = owner
+                .query_one(
+                    "SELECT count(*) = 2 FROM switch_sidecar_observations
+                     WHERE name IN ('LiveKit','Egress')",
+                    &[],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            if observed {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("first LiveKit and Egress switch observations");
 
     // The typed governance surface has a closed registry even in observe mode.
     let switches = client
@@ -1270,8 +1295,10 @@ async fn agent_admin_governance_and_audit_export_end_to_end() {
     .unwrap();
     assert_eq!(restore.status(), 204);
     drop(proc);
-    owner.batch_execute("DELETE FROM switch_sidecar_observations WHERE name IN ('LiveKit','Egress');
-      INSERT INTO switch_sidecar_observations SELECT * FROM switch_samples_before WHERE name IN ('LiveKit','Egress')").await.unwrap();
+    owner.batch_execute(
+        "DELETE FROM switch_sidecar_observations WHERE name IN ('LiveKit','Egress','FunASR');
+         INSERT INTO switch_sidecar_observations SELECT * FROM switch_samples_before",
+    ).await.unwrap();
     media_task.abort();
     // Restore baseline audit_policy and agent_org_policies so sibling suite_misc tests
     // sharing TEST_DB_DSN see pristine defaults.
