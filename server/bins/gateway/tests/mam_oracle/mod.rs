@@ -189,7 +189,7 @@ async fn run_inner(action: &str, kind: &str, fault: Option<&str>) -> Result<(), 
     let mut private = false;
     let fault_setup: Result<(), BoxError> = async {
         if fault.is_some() {
-            owner.batch_execute(&format!("CREATE SCHEMA {schema}; GRANT USAGE ON SCHEMA {schema} TO setjoin_app")).await?;
+            owner.batch_execute(&format!("CREATE SCHEMA {schema}; GRANT USAGE ON SCHEMA {schema} TO setjoin_app, setjoin_worker")).await?;
         }
         match fault {
             Some("no-audit") => {
@@ -207,7 +207,7 @@ async fn run_inner(action: &str, kind: &str, fault: Option<&str>) -> Result<(), 
             }
             Some("no-tenant-filter") => {
                 let columns:String=owner.query_one("SELECT string_agg(quote_ident(column_name),',' ORDER BY ordinal_position) FROM information_schema.columns WHERE table_schema='public' AND table_name='users' AND column_name<>'domain_id'",&[]).await?.get(0);
-                owner.batch_execute(&format!("CREATE VIEW {schema}.users AS SELECT {columns},{}::bigint AS domain_id FROM public.users; GRANT SELECT ON {schema}.users TO setjoin_app",fx.a.domain)).await?;
+                owner.batch_execute(&format!("CREATE VIEW {schema}.users AS SELECT {columns},{}::bigint AS domain_id FROM public.users; GRANT SELECT ON {schema}.users TO setjoin_app, setjoin_worker",fx.a.domain)).await?;
                 private=true;
             }
             Some("policy-error"|"event-error") => {
@@ -224,7 +224,7 @@ async fn run_inner(action: &str, kind: &str, fault: Option<&str>) -> Result<(), 
                     _=>("device_registry","id","bigint"),
                 };
                 let columns:String=owner.query_one("SELECT string_agg(quote_ident(column_name),',' ORDER BY ordinal_position) FROM information_schema.columns WHERE table_schema='public' AND table_name=$1 AND column_name<>$2",&[&table,&column]).await?.get(0);
-                owner.batch_execute(&format!("CREATE FUNCTION {schema}.bad() RETURNS {typ} LANGUAGE plpgsql AS $f$ BEGIN RAISE EXCEPTION 'fixture read rejected'; END $f$; CREATE VIEW {schema}.{table} AS SELECT {columns},{schema}.bad() AS {column} FROM public.{table}; GRANT SELECT ON {schema}.{table} TO setjoin_app")).await?;
+                owner.batch_execute(&format!("CREATE FUNCTION {schema}.bad() RETURNS {typ} LANGUAGE plpgsql AS $f$ BEGIN RAISE EXCEPTION 'fixture read rejected'; END $f$; CREATE VIEW {schema}.{table} AS SELECT {columns},{schema}.bad() AS {column} FROM public.{table}; GRANT SELECT ON {schema}.{table} TO setjoin_app, setjoin_worker")).await?;
                 private=true;
             }
             Some("scope-error"|"evidence-scope-error") => {
@@ -238,7 +238,7 @@ async fn run_inner(action: &str, kind: &str, fault: Option<&str>) -> Result<(), 
                     "current_query() ILIKE '%FROM device_events%'"
                 };
                 let columns:String=owner.query_one("SELECT string_agg(quote_ident(column_name),',' ORDER BY ordinal_position) FROM information_schema.columns WHERE table_schema='public' AND table_name='users' AND column_name<>'domain_id'",&[]).await?.get(0);
-                owner.batch_execute(&format!("CREATE VIEW {schema}.users AS SELECT {columns},CASE WHEN {predicate} THEN {}::bigint ELSE domain_id END AS domain_id FROM public.users; GRANT SELECT ON {schema}.users TO setjoin_app",fx.b.domain)).await?;
+                owner.batch_execute(&format!("CREATE VIEW {schema}.users AS SELECT {columns},CASE WHEN {predicate} THEN {}::bigint ELSE domain_id END AS domain_id FROM public.users; GRANT SELECT ON {schema}.users TO setjoin_app, setjoin_worker",fx.b.domain)).await?;
                 private=true;
             }
             None=>{},
@@ -247,17 +247,17 @@ async fn run_inner(action: &str, kind: &str, fault: Option<&str>) -> Result<(), 
         Ok(())
     }.await;
     let mut db = db;
-    // Cases run on one credential that bypasses row security (the pre-flip posture,
-    // where Go's request pool is not constrained); `rls` cases keep the app role.
-    if !label.starts_with("rls") {
-        db.app = None;
+    // Go's historical non-RLS recordings used the owner request credential.
+    if std::env::var_os("GOFREE_RECORD_GO_BINARY").is_some() && !label.starts_with("rls") {
+        db.app = Some(db.dsn.clone());
     }
     if private {
-        let base = db.app.clone().unwrap_or_else(|| db.dsn.clone());
-        db.app = Some(format!(
-            "{base}{}options=-csearch_path%3D{schema}%2Cpg_catalog%2Cpublic",
-            if base.contains('?') { "&" } else { "?" }
-        ));
+        let with_fault_schema = |dsn: &str| {
+            let separator = if dsn.contains('?') { "&" } else { "?" };
+            format!("{dsn}{separator}options=-csearch_path%3D{schema}%2Cpg_catalog%2Cpublic")
+        };
+        db.app = Some(with_fault_schema(db.app_dsn()));
+        db.worker = Some(with_fault_schema(db.worker_dsn()));
     }
     let result = async {
         seeded?;
@@ -269,19 +269,23 @@ async fn run_inner(action: &str, kind: &str, fault: Option<&str>) -> Result<(), 
         let timeouts = setjoin_pg::Timeouts { pool_wait: patient, create: patient, statement: patient };
         let mut wire=None;
         let request_dsn=if let Some(cut)=cut {
-            let (dsn,task)=commit_wire::commit_cut_proxy(db.app.as_deref().unwrap_or(&db.dsn),cut).await;
+            let (dsn,task)=commit_wire::commit_cut_proxy(db.app_dsn(),cut).await;
             wire=Some(CutTask(task)); dsn
-        } else { db.app.as_deref().unwrap_or(&db.dsn).to_owned() };
+        } else { db.app_dsn().to_owned() };
         let exec = setjoin_pg::AppPool::from_dsn_with(&request_dsn, if cut.is_some() {1}else{4}, timeouts)
             .map_err(|e| e.0)?
             .with_audit_keys("22".repeat(32), String::new());
+        let worker = setjoin_pg::WorkerPool::from_dsn_with(db.worker_dsn(), 4, timeouts)
+            .map_err(|e| e.0)?
+            .with_audit_keys("22".repeat(32), String::new());
         let adapter = Probe {
-            inner: { let __tx_worker = setjoin_pg::WorkerPool::from_dsn_with(&db.dsn, 4, timeouts).map_err(|e| e.0)?.with_audit_keys("22".repeat(32), String::new()); DevicesRoute { tx_factory: crate::common::tx_factory_with(&exec, &__tx_worker),
-                worker: __tx_worker,
+            inner: DevicesRoute {
+                tx_factory: crate::common::tx_factory_with(&exec, &worker),
+                worker,
                 exec,
                 keys: Arc::new(common::recovery_keys()),
                 issuer: "mailserver".into(),
-            } },
+            },
             changed_status: mutant,
         };
         let mut inventory: Value = serde_json::from_str(include_str!("../../route-inventory.json"))?;
