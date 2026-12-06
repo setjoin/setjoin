@@ -725,9 +725,9 @@ pub async fn run_subsystems(
             app_pool = app_pool.with_audit_keys(enc_key, hmac_key);
         }
         let (watch_tx, watch_rx) = tokio::sync::watch::channel(false);
-        let (factory, listener) = setjoin_gateway::policy_composition::runtime_tx_factory(
+        let (factory, listener) = setjoin_authz::policy_runtime::runtime_tx_factory(
             app_pool,
-            injected_worker_pool.as_ref(),
+            injected_worker_pool.as_ref().map(setjoin_pg::WorkerPool::admin_pool),
             listen_hub.as_ref(),
             watch_rx,
         )

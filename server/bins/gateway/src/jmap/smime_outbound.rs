@@ -454,7 +454,7 @@ async fn load_draft(
     email_id: i64,
 ) -> Result<Option<DraftRow>, String> {
     let mailbox_id = auth.mailbox().get();
-    let rows = crate::policy_composition::worker_mailbox_read(
+    let rows = super::worker_mailbox_read(
         worker,
         auth,
         "SELECT COALESCE(from_addr, ''), COALESCE(raw_ref, ''), received_at, COALESCE(has_attachments, FALSE) \
@@ -481,7 +481,7 @@ async fn load_attachment_parts(
     let mailbox_id = auth.mailbox().get();
     // Join through messages with mailbox_id = $3 so attachment metadata stays
     // scoped to the authorized mailbox.
-    let rows = crate::policy_composition::worker_mailbox_read(
+    let rows = super::worker_mailbox_read(
         worker,
         auth,
         "SELECT ma.blob_sha256, \
@@ -525,7 +525,7 @@ async fn load_sign_candidates(
     auth: &MailboxAuthContext,
 ) -> Result<Vec<SignCandidate>, String> {
     let actor_user_id = auth.actor().get();
-    let rows = crate::policy_composition::worker_mailbox_read(
+    let rows = super::worker_mailbox_read(
         worker,
         auth,
         "SELECT cert_pem, \
@@ -572,7 +572,7 @@ async fn canon_recipient_email(
     if c.is_empty() {
         return c;
     }
-    let rows = crate::policy_composition::worker_mailbox_read(
+    let rows = super::worker_mailbox_read(
         worker,
         auth,
         "SELECT a2.email \
@@ -600,7 +600,7 @@ async fn is_cert_revoked(
     auth: &MailboxAuthContext,
     fingerprint: &str,
 ) -> bool {
-    let rows = crate::policy_composition::worker_mailbox_read(
+    let rows = super::worker_mailbox_read(
         worker,
         auth,
         "SELECT EXISTS(SELECT 1 FROM smime_revocation_blocklist WHERE fingerprint = $1) \
@@ -632,7 +632,7 @@ async fn resolve_encrypt_cert(
 
     let mut pems: Vec<String> = Vec::new();
     // 1. Internal org directory certs (`user_smime_certs`).
-    if let Ok(rows) = crate::policy_composition::worker_mailbox_read(
+    if let Ok(rows) = super::worker_mailbox_read(
         worker,
         auth,
         "SELECT sc.cert_pem \
@@ -651,7 +651,7 @@ async fn resolve_encrypt_cert(
         }
     }
     // 2. Actor's harvested/uploaded `recipient_smime_certs`.
-    if let Ok(rows) = crate::policy_composition::worker_mailbox_read(
+    if let Ok(rows) = super::worker_mailbox_read(
         worker,
         auth,
         "SELECT cert_pem \
@@ -719,7 +719,7 @@ async fn load_sender_info(
     email_id: i64,
 ) -> Result<Option<SenderInfo>, String> {
     let mailbox_id = auth.mailbox().get();
-    let rows = crate::policy_composition::worker_mailbox_read(
+    let rows = super::worker_mailbox_read(
         worker,
         auth,
         "SELECT COALESCE(m.from_addr, ''), mb.domain_id, \
@@ -757,7 +757,7 @@ async fn load_domain_journal_cert(
     auth: &MailboxAuthContext,
     domain_id: i64,
 ) -> Result<Option<X509>, &'static str> {
-    let req_rows = crate::policy_composition::worker_mailbox_read(
+    let req_rows = super::worker_mailbox_read(
         worker,
         auth,
         "SELECT journaling_required_for_domain($1)",
@@ -771,7 +771,7 @@ async fn load_domain_journal_cert(
     if !required {
         return Ok(None);
     }
-    let cert_rows = crate::policy_composition::worker_mailbox_read(
+    let cert_rows = super::worker_mailbox_read(
         worker,
         auth,
         "SELECT COALESCE(journal_cert_pem_for_domain($1), '')",

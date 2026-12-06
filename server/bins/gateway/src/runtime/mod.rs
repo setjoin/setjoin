@@ -935,8 +935,8 @@ pub async fn run_with_options(
                 }
             }
             let (tx, rx) = tokio::sync::watch::channel(false);
-            let (factory, listener) = crate::policy_composition::runtime_tx_factory(
-                app_pool, Some(&worker), options.listen_hub.as_ref(), rx,
+            let (factory, listener) = setjoin_authz::policy_runtime::runtime_tx_factory(
+                app_pool, Some(worker.admin_pool()), options.listen_hub.as_ref(), rx,
             ).await?;
             options.worker_pool = Some(worker);
             group_listener_stop = listener.map(|handle| (tx, handle));

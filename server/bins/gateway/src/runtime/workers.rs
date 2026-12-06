@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use crate::workers::SessionDenylist;
+use setjoin_authz::session_denylist::SessionDenylist;
 use setjoin_pg::WorkerPool;
 
 pub(super) fn worker_pool(size: usize) -> Result<WorkerPool, String> {
@@ -261,7 +261,7 @@ pub(super) fn session_worker() -> Result<Option<(Arc<SessionDenylist>, String)>,
         .filter(|dsn| !dsn.is_empty())
         .ok_or("DB_DIRECT_DSN is required for the session listener")?;
     let db = worker_pool(4)?;
-    Ok(Some((Arc::new(SessionDenylist::new(db)), direct)))
+    Ok(Some((Arc::new(SessionDenylist::new(db.admin_pool())), direct)))
 }
 
 pub(super) async fn shutdown_signal() {

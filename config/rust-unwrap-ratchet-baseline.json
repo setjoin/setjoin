@@ -76,11 +76,6 @@
       "expect": 6,
       "panic": 0
     },
-    "server/bins/gateway/src/admission.rs": {
-      "unwrap": 0,
-      "expect": 1,
-      "panic": 0
-    },
     "server/bins/gateway/src/approvals.rs": {
       "unwrap": 0,
       "expect": 27,
@@ -229,6 +224,11 @@
     "server/bins/gateway/src/exchange_input.rs": {
       "unwrap": 0,
       "expect": 2,
+      "panic": 0
+    },
+    "server/bins/gateway/src/guest_allowlist.rs": {
+      "unwrap": 0,
+      "expect": 1,
       "panic": 0
     },
     "server/bins/gateway/src/guests_input.rs": {
@@ -481,11 +481,6 @@
       "expect": 1,
       "panic": 0
     },
-    "server/bins/gateway/src/runtime_access.rs": {
-      "unwrap": 0,
-      "expect": 1,
-      "panic": 0
-    },
     "server/bins/gateway/src/scim.rs": {
       "unwrap": 0,
       "expect": 2,
@@ -539,11 +534,6 @@
     "server/bins/gateway/src/webhook.rs": {
       "unwrap": 0,
       "expect": 11,
-      "panic": 0
-    },
-    "server/bins/gateway/src/workers.rs": {
-      "unwrap": 0,
-      "expect": 15,
       "panic": 0
     },
     "server/bins/mailctl/src/backup.rs": {

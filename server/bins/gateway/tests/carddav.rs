@@ -648,7 +648,6 @@ mod basic_tests {
                     chain: Some(chain),
                     password_cache: Arc::new(setjoin_authz::basic::PasswordCache::new()),
                     threat: Some(threat.clone()),
-                    runtime: None,
                 kerberos: None,
                 },
             );
@@ -725,7 +724,6 @@ mod basic_tests {
                         chain: Some(chain.clone()),
                         password_cache: Arc::new(setjoin_authz::basic::PasswordCache::new()),
                         threat: Some(threat.clone()),
-                        runtime: None,
                 kerberos: None,
                     },
                 );
@@ -832,7 +830,6 @@ mod basic_tests {
                         chain: Some(chain.clone()),
                         password_cache: Arc::new(setjoin_authz::basic::PasswordCache::new()),
                         threat: Some(threat.clone()),
-                        runtime: None,
                 kerberos: None,
                     });
                 let (addr, server) = spawn_gateway(None, route).await?;
@@ -855,7 +852,6 @@ mod basic_tests {
                     chain: Some(chain.clone()),
                     password_cache: Arc::new(setjoin_authz::basic::PasswordCache::new()),
                     threat: None,
-                    runtime: None,
                 kerberos: None,
                 });
             let (addr, server) = spawn_gateway(None, no_threat).await?;
@@ -888,7 +884,6 @@ mod basic_tests {
                     chain: Some(chain),
                     password_cache: Arc::new(setjoin_authz::basic::PasswordCache::new()),
                     threat: Some(threat.clone()),
-                    runtime: None,
                     kerberos: None,
                 },
             );

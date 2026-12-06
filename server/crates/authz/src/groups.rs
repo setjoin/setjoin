@@ -421,7 +421,7 @@ impl GroupResolver {
     }
 
     /// Same as [`Self::listen`], driven by a `watch::Receiver<bool>` shutdown
-    /// channel (matches gateway `RuntimeAccess::run`).
+    /// channel (matches `PolicyRuntime` lifecycle).
     pub async fn listen_watch(
         self: Arc<Self>,
         direct_dsn: String,

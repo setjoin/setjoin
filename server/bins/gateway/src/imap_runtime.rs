@@ -20,7 +20,7 @@ use tokio::{net::TcpListener, sync::watch};
 
 pub struct ImapRuntime {
     listeners: Vec<(Arc<Server>, TcpListener)>,
-    revocations: Arc<crate::workers::SessionDenylist>,
+    revocations: Arc<setjoin_authz::session_denylist::SessionDenylist>,
     direct: String,
     listen_hub: Option<setjoin_pg::ListenHub>,
 }
@@ -99,8 +99,10 @@ pub fn start_with_tx_factory(
     let worker =
         setjoin_pg::WorkerPool::from_dsn(get("DB_WORKER_DSN").as_deref().unwrap_or_default(), 4)
             .map_err(|e| e.0)?;
-    let revocations = Arc::new(crate::workers::SessionDenylist::new(worker));
-    revocations.attach_imap(registry.clone());
+    let revocations = Arc::new(setjoin_authz::session_denylist::SessionDenylist::new(
+        worker.admin_pool(),
+    ));
+    revocations.attach_protocol(registry.clone());
     let direct = get("DB_DIRECT_DSN")
         .filter(|v| !v.is_empty())
         .unwrap_or_else(|| dsn.clone());

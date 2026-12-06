@@ -179,7 +179,7 @@ pub(crate) async fn lookup_principal_with_pools(
     ) else {
         return PrincipalLookup::Unavailable;
     };
-    // Fail-closed guest satellite check BEFORE logging `event='login'` or RuntimeGate.
+    // Fail-closed guest satellite check BEFORE logging `event='login'` or PolicyGate checks.
     let Ok(actor) = setjoin_contracts::ids::ActorId::new(user_id) else {
         return PrincipalLookup::Unavailable;
     };

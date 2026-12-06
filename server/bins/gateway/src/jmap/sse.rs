@@ -44,7 +44,7 @@ pub struct EventSourceRoute<K: KeySource + 'static> {
     allowed_host: String,
     keepalive_interval: Option<Duration>,
     stream_write_deadline: Option<Duration>,
-    devices: Arc<super::device_cache::DeviceCache>,
+    devices: Arc<setjoin_authz::device_cache::DeviceCache>,
     worker: Option<setjoin_pg::WorkerPool>,
     policy_gate: Option<Arc<dyn super::push::PushPolicyGate>>,
 }

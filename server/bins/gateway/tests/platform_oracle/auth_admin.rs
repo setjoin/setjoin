@@ -455,7 +455,7 @@ pub async fn run(label: &str, mutant: bool) -> Result<(), BoxError> {
 
 /// Verifies `POST /api/auth/admin/users/1/impersonate` dispatches to `rust-auth`
 /// with `/api` stripped instead of being captured by `* /auth/admin/`, and that an active guest
-/// is rejected by `SessionAdmission` (`404`) with zero Go hops.
+/// is rejected by `PolicyGateHttpAdapter` (`404`) with zero Go hops.
 pub async fn verify_routing_and_guest() -> Result<(), BoxError> {
     let _serial = super::SERIAL.lock().await;
     let db = Db::for_case("gofree-auth-admin-routing-365").expect("database required");

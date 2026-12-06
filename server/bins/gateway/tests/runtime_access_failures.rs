@@ -530,7 +530,7 @@ async fn conditional_access_limited_web_projects_extension_and_invokes_hook(
             {
                 return Box::pin(async { Response::new(common::full("missing admission")) });
             }
-            let limited = setjoin_gateway::runtime_access::is_limited_web(&r);
+            let limited = setjoin_gateway::http_gate::is_limited_web(&r);
             Box::pin(async move {
                 Response::new(common::full(if limited { "limited" } else { "full" }))
             })
@@ -602,7 +602,7 @@ async fn conditional_access_limited_web_projects_extension_and_invokes_hook(
         let adapter = PolicyGateHttpAdapter::from_runtime(runtime, stop_tx).with_limited_web_hook(
             Arc::new(move |r, limited| {
                 hook_flag.store(
-                    limited && setjoin_gateway::runtime_access::is_limited_web(r),
+                    limited && setjoin_gateway::http_gate::is_limited_web(r),
                     Ordering::SeqCst,
                 );
             }),

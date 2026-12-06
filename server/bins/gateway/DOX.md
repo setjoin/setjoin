@@ -225,7 +225,7 @@ Record: `GOFREE_RECORD_DRAIN=all GOFREE_GO_SOURCE=<sha>`.
   failure, `ServeMux` 307 for unclean paths, and Go's middleware envelope (security headers,
   `Cache-Control: no-store` except on a hijacked 101, `X-Request-ID`). When LiveKit is not configured, bare `/rtc` skips the outer guest belt and delegates to `CatchallRoute::serve_spa_or_404` (SPA fallback with a website, 404 without, and no non-GET 308 redirect), while `/api/rtc` (including `%72tc`) runs the guest belt and answers native API 404. When configured, it enforces Go's guest belt natively: the production executable enforces it once at the front door
   via `PolicyGateHttpAdapter` (`RtcRoute::without_guest_belt`, replacing `SessionAdmission` in `#679`), while standalone `RtcRoute` runs
-  `admission::check_guest_belt` (active guests follow `guest_allowlist`; disallowed or off-program
+  `PolicyGate::check_optional_guest_belt` (active guests follow `guest_allowlist`; disallowed or off-program
   guests answer 404, inactive guests 401, unavailable state 503; unauthenticated or invalid JWTs
   proxy to the SFU for LiveKit token validation). Kill switch: inventory OFF or `GATEWAY_ENABLED=false`. `/meet`, `/meet/` catch-alls stay on Go with the generic
   ones (#416).
@@ -622,10 +622,10 @@ DB_DSN and DB_DIRECT_DSN, reads configuration through the request credential and
 uses only the direct DSN for LISTEN. It refreshes on reconnect and joins on drain.
 Go keeps its own cache task. Native Drive, CalDAV, and CardDAV authenticate HTTP
 Basic natively (#355a) via `dav_auth::DavBasicAuth` (app passwords only, shared
-`ThreatGate` with `protocol="http"`, and `RuntimeGate::enforce_basic`), with
+`ThreatGate` with `protocol="http"`, and `PolicyGate::admit_with_denied_user`), with
 `PushIdentity::from_basic` minting 12 h Drive tokens; `Negotiate` is handled
-natively (#355b) via `DavBasicAuth::authenticate_negotiate` (`libgssapi` FFI +
-`RuntimeGate::enforce_kerberos`). (`dav_basic_auth` and `dav_negotiate_auth`
+natively (#355b) via `dav_auth::DavBasicAuth` (`libgssapi` FFI +
+`PolicyGate::admit_with_denied_user`). (`dav_basic_auth` and `dav_negotiate_auth`
 integration tests cover all runtime gates.)
 
 The link-protect oracle accepts GOFREE_LINKPROTECT_DNS_IP (loopback only;
@@ -673,7 +673,7 @@ when `GATEWAY_UPSTREAM` is unset. It uses `problem::middleware` (Go's sorted-map
 wire format), retaining the security headers and request ID. Safe methods bypass
 CSRF. `tests/authz_defer_recorded.rs` exercises the front-door HTTP seam.
 
-`RouteTable::with_admission` installs deployment-owned signature verification for
+`RouteTable::with_policy_gate` installs deployment-owned `PolicyGate` verification for
 native terminal authentication answers. `Intercept::requires_session` names the
 matched shapes wrapped by Go's `RequireAuth`; public/capability adapters retain
 their own authentication. Invalid/expired session credentials get Go's 401 problem
@@ -777,7 +777,7 @@ API mounts and registered legacy mutations pass through it before routing.
 `guest-dispatch.json` pins these boundaries, live disabled/expired satellites,
 and expired-JWT mux404/method405/legacy308 versus protected Chat401.
 
-Main pairs CatchallRoute::with_terminal_auth with RouteTable::with_admission.
+Main pairs CatchallRoute::with_terminal_auth with RouteTable::with_policy_gate.
 That builder admits user-scoped guests and lets already-gated public mux/alias
 outcomes finish locally. Its RequireAuth classification names only the outer
 Chat/Drive/Meet mounts. The existing injected with_auth builder retains its
@@ -1201,7 +1201,7 @@ requires `kerberos.enabled` + readable keytab (`kerberos.keytab`, fallback
 (dynamic `libgssapi` MIT krb5 FFI, `FILE:` keytab store, `KRB5` mech only), enforces single-burn
 `ThreatGate::intercept`, IP lockout escalation on bad SPNEGO (`record_ip_failure`), targeted
 account lockout (`check_account_lockout`), fail-closed guest refusal before `event='login'`,
-TOTP refusal, and `RuntimeGate::enforce_kerberos` (`Proof::kerberos`). Tests:
+TOTP refusal, and `PolicyGate::admit_with_denied_user` (`Proof::kerberos`). Tests:
 `tests/dav_negotiate_auth.rs`, `tests/delete_gate.rs`.
 
 ## Mark-and-Sweep S3 Blob GC (`src/blob_gc.rs`, #550)

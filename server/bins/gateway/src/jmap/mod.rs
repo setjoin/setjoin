@@ -16,7 +16,6 @@ pub(super) mod account;
 pub mod batch;
 pub mod blob;
 pub mod changes;
-pub mod device_cache;
 mod download;
 pub mod envelope;
 pub mod family;
@@ -187,6 +186,21 @@ pub struct JmapCommands<K: KeySource = jwks::Jwks> {
     /// Optional process-local worker mirror; absence retains per-request DB admission.
     pub denylist: Option<Arc<setjoin_authz::session_denylist::SessionDenylist>>,
     pub tx_factory: setjoin_authz::principals::TxFactory,
+}
+
+/// Run a 1-RTT `BEGIN READ ONLY` query on `WorkerPool` (`DB_WORKER_DSN` /
+/// `setjoin_worker`, `BYPASSRLS`) carrying the authenticated mailbox/actor
+/// GUCs and deployment encryption/audit keys (for cross-user S/MIME directory
+/// and key lookups).
+pub(super) async fn worker_mailbox_read(
+    worker_pool: &WorkerPool,
+    auth: &setjoin_pg::MailboxAuthContext,
+    sql: &'static str,
+    params: &[setjoin_pg::Param<'_>],
+) -> Result<Vec<setjoin_pg::Row>, setjoin_pg::StatementFailure> {
+    worker_pool
+        .run_read_only_pipelined(Some(auth.actor()), Some(auth.mailbox()), sql, params)
+        .await
 }
 
 /// The route-table entry; cheap to clone.
@@ -418,7 +432,7 @@ impl<K: KeySource> JmapCommands<K> {
             {
                 Ok(auth) => auth,
                 Err(_) => {
-                    return Err(crate::admission::problem(
+                    return Err(crate::http_gate::problem(
                         req.headers(),
                         &ctx.identity,
                         503,
@@ -436,7 +450,7 @@ impl<K: KeySource> JmapCommands<K> {
         let identity = authorized.context();
         if let Some(denylist) = &self.denylist {
             let Ok(issued) = jiff::Timestamp::from_second(authorized.issued_at()) else {
-                return Err(crate::admission::problem(
+                return Err(crate::http_gate::problem(
                     req.headers(),
                     &ctx.identity,
                     503,

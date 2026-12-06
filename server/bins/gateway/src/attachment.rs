@@ -16,8 +16,9 @@ pub struct AttachmentCommands {
 pub struct AttachmentRoute(pub Arc<AttachmentCommands>);
 impl Intercept for AttachmentRoute {
     fn requires_session(&self, _req: &Request<Body>) -> bool {
-        // Must stay false: SessionAdmission rejects HS256+HKDF mail-attachment tokens
-        // with 401 before AttachmentRoute runs; RuntimeAccess::check handles Proof::attachment.
+        // Must stay false: PolicyGateHttpAdapter admits HS256+HKDF mail-attachment
+        // tokens on ProtocolSurface::AttachmentTransfer with AttachmentRoute owning
+        // the target-blob authorization checks.
         false
     }
     fn matches(&self, r: &Request<Body>) -> bool {

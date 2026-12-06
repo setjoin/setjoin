@@ -246,18 +246,6 @@ impl<K: KeySource + 'static> PolicyRuntime<K> {
         existing_hub: Option<ListenHub>,
         stop: watch::Receiver<bool>,
     ) -> Result<Self, String> {
-        let tx_factory = if existing_hub.is_some() || config.direct_dsn.is_some() {
-            let groups = Arc::new(GroupResolver::new(app_pool.clone()));
-            TxFactory::with_admin_pool(app_pool.clone(), admin_pool.clone(), groups)
-        } else {
-            TxFactory::without_listener(app_pool.clone(), Some(admin_pool.clone()))
-        };
-        let groups = tx_factory.group_resolver().clone();
-        let engine = Arc::new(Engine::with_group_resolver(
-            app_pool.clone(),
-            groups.clone(),
-        ));
-
         let denylist = Arc::new(SessionDenylist::new(admin_pool.clone()));
         denylist
             .refresh_once()
@@ -289,7 +277,19 @@ impl<K: KeySource + 'static> PolicyRuntime<K> {
             },
         };
 
-        let mut tasks = Vec::new();
+        let (tx_factory, group_task) = runtime_tx_factory(
+            app_pool.clone(),
+            Some(admin_pool.clone()),
+            listen_hub.as_ref(),
+            stop.clone(),
+        )
+        .await?;
+        let groups = tx_factory.group_resolver().clone();
+        let engine = Arc::new(Engine::with_group_resolver(
+            app_pool.clone(),
+            groups.clone(),
+        ));
+        let mut tasks: Vec<_> = group_task.into_iter().collect();
         if let Some(hub) = &listen_hub {
             let ca_sub = hub
                 .subscribe("conditional_access")
@@ -303,12 +303,6 @@ impl<K: KeySource + 'static> PolicyRuntime<K> {
                 .subscribe("session_revoke")
                 .await
                 .map_err(|e| format!("subscribe session_revoke to ListenHub: {e}"))?;
-            let group_task = groups
-                .clone()
-                .subscribe_listen_hub(hub, stop.clone())
-                .await
-                .map_err(|e| format!("subscribe GroupResolver to ListenHub: {e}"))?;
-            tasks.push(group_task);
 
             tasks.push(spawn_ca_watcher(engine.clone(), ca_sub, stop.clone()));
 
@@ -459,6 +453,30 @@ impl<K: KeySource + 'static> PolicyRuntime<K> {
             }
         }
     }
+}
+
+/// Resolve current group membership for protocol admission. Only a subscribed
+/// resolver may serve cached memberships.
+pub async fn runtime_tx_factory(
+    app: AppPool,
+    worker: Option<AdminWorkerPool>,
+    hub: Option<&ListenHub>,
+    stop: watch::Receiver<bool>,
+) -> Result<(TxFactory, Option<JoinHandle<()>>), String> {
+    let Some(hub) = hub else {
+        return Ok((TxFactory::without_listener(app, worker), None));
+    };
+    let groups = Arc::new(GroupResolver::new(app.clone()));
+    let listener = groups
+        .clone()
+        .subscribe_listen_hub(hub, stop)
+        .await
+        .map_err(|e| format!("subscribe GroupResolver to ListenHub: {e}"))?;
+    let factory = match worker {
+        Some(pool) => TxFactory::with_admin_pool(app, pool, groups),
+        None => TxFactory::with_group_resolver(app, groups),
+    };
+    Ok((factory, Some(listener)))
 }
 
 /// Run a 1-RTT `BEGIN READ ONLY` pre-authentication / org-policy query via

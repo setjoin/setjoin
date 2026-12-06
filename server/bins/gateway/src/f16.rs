@@ -6,11 +6,10 @@ use crate::{
     recovery_begin::{BeginRoute, ReceiptKeys},
     recovery_finalize::{ClamAV, FinalizeRoute, MalwareScanner},
     recovery_worker::S3Store,
-    workers::SessionDenylist,
     Body, BoxFuture, Intercept, RequestContext,
 };
 use hyper::{HeaderMap, Request, Response};
-use setjoin_authz::token::KeySource;
+use setjoin_authz::{session_denylist::SessionDenylist, token::KeySource};
 use setjoin_pg::{AppPool, WorkerPool};
 use std::sync::Arc;
 

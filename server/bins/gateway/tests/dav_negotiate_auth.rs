@@ -532,7 +532,6 @@ async fn spawn_dav_gateway(
         chain,
         password_cache: Arc::new(setjoin_authz::basic::PasswordCache::new()),
         threat: Some(threat),
-        runtime: None,
         kerberos,
     };
     let caldav = CalDavRoute::new(exec.clone(), keys.clone(), "mailserver".into())
@@ -935,7 +934,7 @@ async fn dav_and_drive_negotiate_native_auth_threat_and_runtime_gates() -> Resul
             .get(0);
         assert_eq!(totp_login, 1);
 
-        // 8. Guest user with krb5_principal refused BEFORE RuntimeGate (401 + guest_refused, NO login row)
+        // 8. Guest user with krb5_principal refused BEFORE PolicyGate post-auth checks (401 + guest_refused, NO login row)
         set_runtime_flags(&owner, &["feature.device_trust_enforcement"]).await?;
         let tok_guest = minter.negotiate_header(&format!("neg-guest-{}", guest_user.user), realm);
         let (st, _, _) = send_req(
@@ -994,7 +993,7 @@ async fn dav_and_drive_negotiate_native_auth_threat_and_runtime_gates() -> Resul
         );
         *threat.account_lockout.lock().unwrap() = (ThreatAction::Allow, Duration::ZERO);
 
-        // 10. RuntimeGate via Arc<RuntimeAccess>:
+        // 10. PolicyGate runtime checks:
         //     (a) device_trust_enforcement -> 403 device_compliance_unverifiable
         set_runtime_flags(&owner, &["feature.device_trust_enforcement"]).await?;
         let tok_dt = minter.negotiate_header(&format!("neg-member-{}", member.user), realm);
@@ -1020,7 +1019,7 @@ async fn dav_and_drive_negotiate_native_auth_threat_and_runtime_gates() -> Resul
                 &[&member.user.to_string()],
             )
             .await?;
-        // Fresh server so RuntimeAccess engine loads the policy
+        // Fresh server so PolicyGate engine loads the policy
         srv.close().await;
         let srv_ca = spawn_dav_gateway(
             &db,

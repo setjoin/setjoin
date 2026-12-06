@@ -31,7 +31,6 @@
 pub mod acme;
 pub mod activation;
 pub mod admin_agent;
-mod admission;
 pub mod agent;
 pub mod attachment;
 pub mod auth_admin;
@@ -77,7 +76,6 @@ pub mod metrics;
 pub mod office;
 pub mod office_provider;
 pub mod offline;
-pub mod policy_composition;
 pub mod problem;
 pub mod proxy;
 pub mod recovery;
@@ -681,7 +679,7 @@ async fn handle(
                     // D-357a-1: without the deployment verifier (no DB_DSN, or a custom
                     // embedding) Go's guest belt cannot run here; fail closed with
                     // guestgate's lookup-failure answer (middleware.go:75).
-                    return admission::problem(
+                    return http_gate::problem(
                         req.headers(),
                         &identity,
                         503,
@@ -817,7 +815,7 @@ async fn handle(
     } else {
         shared.routes.find(&req)
     };
-    let check_protected = crate::runtime_access::protected(&req)
+    let check_protected = crate::http_gate::protected(&req)
         && route.is_some_and(|r| r.path != "/" && r.path != "/api/");
     match adapter {
         Some(route) => {
@@ -1069,8 +1067,6 @@ pub mod rules;
 pub mod drive_native;
 pub mod smtp_events;
 pub mod smtp_outbound;
-
-pub mod runtime_access;
 
 /// Layered operator configuration and native reload.
 pub mod configuration;

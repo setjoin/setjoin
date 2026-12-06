@@ -1,5 +1,5 @@
 use jiff::{SignedDuration, Timestamp};
-use setjoin_gateway::workers::SessionDenylist;
+use setjoin_authz::session_denylist::SessionDenylist;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -57,7 +57,7 @@ async fn session_refresh_replays_the_frozen_go_worker_oracle() {
     let before = revocation_snapshot(&owner, &users).await;
     let bad_request = "postgres://postgres:gofree@127.0.0.1:1/gofree_t9?connect_timeout=1";
     let denylist = SessionDenylist::new(
-        setjoin_pg::WorkerPool::from_dsn(&dsn, 2).unwrap(),
+        setjoin_pg::WorkerPool::from_dsn(&dsn, 2).unwrap().admin_pool(),
     );
     let closed = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
     let now = Timestamp::now();
@@ -126,7 +126,11 @@ async fn protocol_registry_remembers_revocations_after_snapshot_removal() {
         .unwrap()
         .get(0);
     owner.execute("INSERT INTO session_revocations(user_id,scope,jti,reason,not_before,expires_at) VALUES ($1,'jti','previously-revoked','worker test',now(),now()+interval '1 hour')", &[&user]).await.unwrap();
-    let denylist = SessionDenylist::new(setjoin_pg::WorkerPool::from_dsn(&dsn, 2).unwrap());
+    let denylist = SessionDenylist::new(
+        setjoin_pg::WorkerPool::from_dsn(&dsn, 2)
+            .unwrap()
+            .admin_pool(),
+    );
     denylist.refresh_once().await.unwrap();
     owner
         .execute(
@@ -168,7 +172,9 @@ async fn session_worker_applies_direct_notifications_to_open_sessions() {
     let dsn = test_db_dsn();
     let direct = std::env::var("DB_DIRECT_DSN").expect("direct LISTEN connection");
     let denylist = Arc::new(SessionDenylist::new(
-        setjoin_pg::WorkerPool::from_dsn(&dsn, 2).unwrap(),
+        setjoin_pg::WorkerPool::from_dsn(&dsn, 2)
+            .unwrap()
+            .admin_pool(),
     ));
     let (shutdown, stopped) = tokio::sync::oneshot::channel::<()>();
     let worker = tokio::spawn(denylist.clone().run(direct, async move {
@@ -225,7 +231,9 @@ async fn unavailable_direct_listener_never_falls_back_to_worker_connection() {
     let dsn = test_db_dsn();
     let bad_direct = "postgres://postgres:gofree@127.0.0.1:1/gofree_t9?connect_timeout=1";
     let denylist = Arc::new(SessionDenylist::new(
-        setjoin_pg::WorkerPool::from_dsn(&dsn, 2).unwrap(),
+        setjoin_pg::WorkerPool::from_dsn(&dsn, 2)
+            .unwrap()
+            .admin_pool(),
     ));
     let (shutdown, stopped) = tokio::sync::oneshot::channel::<()>();
     let worker = tokio::spawn(denylist.clone().run(bad_direct.to_owned(), async move {
@@ -296,7 +304,9 @@ async fn listener_reconnect_repairs_revocations_missed_during_disconnect() {
         .unwrap()
         .get(0);
     let denylist = Arc::new(SessionDenylist::new(
-        setjoin_pg::WorkerPool::from_dsn(&dsn, 2).unwrap(),
+        setjoin_pg::WorkerPool::from_dsn(&dsn, 2)
+            .unwrap()
+            .admin_pool(),
     ));
     let (shutdown, stopped) = tokio::sync::oneshot::channel::<()>();
     let worker = tokio::spawn(denylist.clone().run(direct, async move {
@@ -358,7 +368,9 @@ async fn notification_watermarks_keep_go_nanosecond_precision() {
     let dsn = test_db_dsn();
     let direct = std::env::var("DB_DIRECT_DSN").expect("direct connection");
     let denylist = Arc::new(SessionDenylist::new(
-        setjoin_pg::WorkerPool::from_dsn(&dsn, 2).unwrap(),
+        setjoin_pg::WorkerPool::from_dsn(&dsn, 2)
+            .unwrap()
+            .admin_pool(),
     ));
     let (shutdown, stopped) = tokio::sync::oneshot::channel::<()>();
     let worker = tokio::spawn(denylist.clone().run(direct, async move {
@@ -468,7 +480,8 @@ async fn failed_refresh_keeps_the_last_successful_revocation_snapshot() {
                 ..setjoin_pg::Timeouts::resolved()
             },
         )
-        .unwrap(),
+        .unwrap()
+        .admin_pool(),
     ));
     denylist.refresh_once().await.unwrap();
     assert!(denylist.is_revoked(user, "retained", "", Timestamp::now()));
