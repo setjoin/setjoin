@@ -125,7 +125,12 @@ async fn test_imap_container_session_commands() {
     assert_eq!(got["select_new"], "OK");
     assert_eq!(got["delete_selected"], serde_json::json!(["OK"]));
     assert_eq!(got["select_inbox"], "OK");
-    assert!(text("append").contains("[APPENDUID 7777 1]"), "{got}");
+    // Dup already contains UID 1. The next membership must get a distinct UID.
+    assert_eq!(
+        got["append"],
+        serde_json::json!(["OK", "[APPENDUID 7777 2] APPEND completed"]),
+        "{got}"
+    );
     assert_eq!(got["copy"], serde_json::json!(["OK", "COPY completed"]));
     assert!(text("copy_again").starts_with("[\"NO\""), "{got}");
     assert!(text("copy_again").contains("[CANNOT]"), "{got}");

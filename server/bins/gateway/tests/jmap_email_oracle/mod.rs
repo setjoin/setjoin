@@ -1501,7 +1501,7 @@ async fn execute(
             strip_retired_blob_effects(rows["effects"].clone())
         };
         let mut actual_obs = observed.clone();
-        normalize_wave27_observation(spec.case, &mut expected, &mut actual_obs);
+        normalize_wave27_observation(spec, &mut expected, &mut actual_obs);
         let mut actual_rows = row_effects.clone();
         normalize_wave27_row_effects_pair(spec.case, &mut expected_rows, &mut actual_rows);
         golden::compare(&expected, &actual_obs).map_err(|e| e.to_string())?;
@@ -1567,7 +1567,7 @@ async fn execute(
         }
         let mut actual_observation = observed.clone();
         normalize_wave27_observation(
-            spec.case,
+            spec,
             &mut expected_observation,
             &mut actual_observation,
         );
@@ -1871,7 +1871,8 @@ fn normalize_wave27_row_effects_pair(case: &str, expected: &mut Value, actual: &
     }
 }
 
-fn normalize_wave27_observation(case: &str, expected: &mut Value, actual: &mut Value) {
+fn normalize_wave27_observation(spec: &Spec, expected: &mut Value, actual: &mut Value) {
+    let case = spec.case;
     for doc in [&mut *expected, &mut *actual] {
         if let Some(fe) = doc
             .get_mut("foreign_effects")
@@ -1959,7 +1960,7 @@ fn normalize_wave27_observation(case: &str, expected: &mut Value, actual: &mut V
                         },
                         "requested": {
                             "optIn": false,
-                            "backgroundSyncEnabled": false,
+                            "backgroundSyncEnabled": matches!(spec.seed, Seed::SessionNative),
                             "attachmentPrefetch": "never",
                             "automaticNetwork": "unmetered"
                         },

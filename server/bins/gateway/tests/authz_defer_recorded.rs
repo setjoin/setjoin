@@ -935,7 +935,23 @@ async fn full_spec_uses_live_grants_and_records_go_console_denials() -> Result<(
                 }
                 let value=json!({"response":value,"audit":audit_rows(&c,last,actor.user).await?});
                 let key=format!("{kind}-{format}");
-                if !record && value!=expected[&key]{mismatches.push(format!("{key}: {value}; expected {}",expected[&key]));}
+                if !record {
+                    let mut baseline = expected[&key].clone();
+                    if baseline["response"]["status"] == 200 {
+                        // #762 changed the published API. Keep the recorded permission and audit
+                        // outcomes, and require the exact current full specification on success.
+                        use sha2::{Digest, Sha256};
+                        let bytes = match format {
+                            "yaml" => setjoin_static::openapi::FULL_YAML,
+                            "json" => setjoin_static::openapi::FULL_JSON,
+                            _ => unreachable!(),
+                        };
+                        baseline["response"]["body_sha256"] = json!(format!("{:x}", Sha256::digest(bytes)));
+                    }
+                    if value != baseline {
+                        mismatches.push(format!("{key}: {value}; expected {baseline}"));
+                    }
+                }
                 observed.insert(key,value);
             }
         }
