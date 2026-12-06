@@ -43,6 +43,7 @@ filter = '''
       | test(=jmap::imip::db::the_sender_is_the_caller_or_a_send_as_grant)
       | test(=jmap::imip::db::egress_enqueues_only_checked_mail)
       | test(=jmap::imip::db::egress_drops_only_the_invalid_recipient)
+      | test(=platform_updates::tests::installing_worker_and_deploy_preserves_membership_updates)
     ))
 '''
 run-wrapper = 'lane-db'
@@ -61,6 +62,7 @@ filter = '''not(
       | test(=jmap::imip::db::the_sender_is_the_caller_or_a_send_as_grant)
       | test(=jmap::imip::db::egress_enqueues_only_checked_mail)
       | test(=jmap::imip::db::egress_drops_only_the_invalid_recipient)
+      | test(=platform_updates::tests::installing_worker_and_deploy_preserves_membership_updates)
     ))
 )'''
 run-wrapper = 'lane-cov'
