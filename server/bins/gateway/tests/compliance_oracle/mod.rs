@@ -953,13 +953,13 @@ pub async fn kill_switch() -> Result<(), BoxError> {
         let exec =
             ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 1).map_err(|e| e.0)?;
         let adapter = {
-            let __tx_worker = ScopedExecutor::from_dsn(&db.dsn, 1).map_err(|e| e.0)?;
+            let __tx_worker = ScopedExecutor::from_dsn(db.worker_dsn(), 1).map_err(|e| e.0)?;
             ComplianceRoute {
                 tx_factory: crate::common::tx_factory_with(&exec, &__tx_worker),
                 exec,
                 worker: __tx_worker,
                 jobs: setjoin_gateway::compliance::SearchJobs::new(
-                    setjoin_pg::WorkerPool::from_dsn(&db.dsn, 2).map_err(|e| e.0)?,
+                    setjoin_pg::WorkerPool::from_dsn(db.worker_dsn(), 2).map_err(|e| e.0)?,
                     1,
                 ),
                 store: None,
