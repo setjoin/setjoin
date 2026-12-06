@@ -17,12 +17,12 @@ use setjoin_authz::{
     token::KeySource,
     AuthContext,
 };
-use setjoin_pg::{CommandOutcome, Rejection, ScopedExecutor};
+use setjoin_pg::{AppPool, CommandOutcome, Rejection, WorkerPool};
 use std::sync::Arc;
 
 pub struct AdminUsersLifecycleRoute<K: KeySource + 'static> {
-    pub exec: ScopedExecutor,
-    pub worker: ScopedExecutor,
+    pub exec: AppPool,
+    pub worker: WorkerPool,
     pub keys: Arc<K>,
     pub issuer: String,
     /// Go's `scim.RevokeAuthSessions` target; either empty disables the call.
@@ -593,7 +593,7 @@ async fn admin_password(
 #[allow(clippy::too_many_arguments)]
 async fn create(
     factory: &TxFactory,
-    worker: &ScopedExecutor,
+    worker: &WorkerPool,
     admin: &AdminPermissionProof,
     actor: &AuthContext,
     scope: i64,
@@ -703,7 +703,7 @@ async fn csv_file(r: &mut Request<Body>) -> Result<Option<Vec<u8>>, ()> {
 #[allow(clippy::too_many_arguments)]
 async fn import(
     factory: &TxFactory,
-    worker: &ScopedExecutor,
+    worker: &WorkerPool,
     admin: &AdminPermissionProof,
     actor: &AuthContext,
     scope: i64,

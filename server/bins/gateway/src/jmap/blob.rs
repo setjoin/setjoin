@@ -3,7 +3,7 @@
 use super::{envelope, reply};
 use serde::Deserialize;
 use serde_json::json;
-use setjoin_pg::{MailboxAuthContext, ScopedExecutor};
+use setjoin_pg::{MailboxAuthContext, WorkerPool};
 
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -101,7 +101,7 @@ pub fn classify_call(method: &str, raw_args: &str, client_id: &str) -> Option<Re
 }
 
 pub async fn response_call(
-    exec: &ScopedExecutor,
+    exec: &WorkerPool,
     auth: &MailboxAuthContext,
     request: &Request,
 ) -> (&'static str, String) {
@@ -181,7 +181,7 @@ pub async fn response_call(
 }
 
 pub async fn response(
-    exec: &ScopedExecutor,
+    exec: &WorkerPool,
     auth: &MailboxAuthContext,
     session: &str,
     request: &Request,

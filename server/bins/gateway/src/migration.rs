@@ -14,13 +14,13 @@ use setjoin_authz::principals::{AdminPermissionProof, PrincipalError, TxFactory,
 use setjoin_authz::token::KeySource;
 use setjoin_mailboxes::migration as db;
 use setjoin_mailboxes::private_policy;
-use setjoin_pg::{CommandOutcome, ScopedExecutor};
+use setjoin_pg::{AppPool, CommandOutcome, WorkerPool};
 use std::fmt;
 use std::sync::Arc;
 
 pub struct MigrationRoute<K: KeySource + 'static> {
-    pub exec: ScopedExecutor,
-    pub worker: ScopedExecutor,
+    pub exec: AppPool,
+    pub worker: WorkerPool,
     pub keys: Arc<K>,
     pub issuer: String,
     /// Raw `DB_ENCRYPTION_KEY`: the root Go derives the `system` key from.
@@ -69,7 +69,7 @@ pub fn consent_url(
 #[derive(Clone)]
 pub struct Runner {
     pub orchestrator: crate::migration_runner::Orchestrator,
-    pub worker: ScopedExecutor,
+    pub worker: WorkerPool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -910,7 +910,7 @@ fn seal(root: &str, plaintext: &str) -> Option<String> {
 
 #[allow(clippy::too_many_arguments)]
 async fn save(
-    worker: &ScopedExecutor,
+    worker: &WorkerPool,
     proof: &AdminPermissionProof,
     key: &str,
     value: &str,

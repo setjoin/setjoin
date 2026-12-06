@@ -18,7 +18,7 @@ use setjoin_agent::admin::{
 };
 use setjoin_agent::AgentError;
 use setjoin_authz::token::KeySource;
-use setjoin_pg::ScopedExecutor;
+use setjoin_pg::AppPool;
 
 use crate::{Body, BoxFuture, Intercept, RequestContext};
 
@@ -26,7 +26,7 @@ const MAX_ADMIN_BODY_BYTES: usize = 256 * 1024;
 
 #[derive(Clone)]
 pub struct AdminAgentRoute<K: KeySource + 'static> {
-    pub exec: ScopedExecutor,
+    pub exec: AppPool,
     pub tx_factory: setjoin_authz::principals::TxFactory,
     pub keys: Arc<K>,
     pub issuer: String,

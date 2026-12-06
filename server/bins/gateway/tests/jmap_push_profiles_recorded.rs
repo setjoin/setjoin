@@ -273,14 +273,18 @@ fn native_keys(profile: &str, pem: &str) -> Result<Jwks, BoxError> {
 }
 
 fn native_routes(db: &Db, keys: Jwks) -> Result<RouteTable, BoxError> {
-    let commands = Arc::new({ let __tx_app = common::patient_exec(db.app.as_deref().unwrap_or(&db.dsn), 4)?; JmapCommands { tx_factory: crate::common::tx_factory_with(&__tx_app, &None::<setjoin_pg::ScopedExecutor>),
-        services: None,
-        exec: __tx_app,
-        worker: None,
-        keys,
-        issuer: "mailserver".into(),
-        denylist: None,
-    } });
+    let commands = Arc::new({
+        let __tx_app = common::patient_exec(db.app.as_deref().unwrap_or(&db.dsn), 4)?;
+        JmapCommands {
+            tx_factory: crate::common::tx_factory_with(&__tx_app, &None::<setjoin_pg::WorkerPool>),
+            services: None,
+            exec: __tx_app,
+            worker: None,
+            keys,
+            issuer: "mailserver".into(),
+            denylist: None,
+        }
+    });
     let ws = WebSocketRoute::new(commands, db.direct.clone());
     let presence = PresenceRoute {
         commands: ws.commands.clone(),

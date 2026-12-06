@@ -6,7 +6,7 @@ use crate::common;
 use common::BoxError;
 use serde_json::json;
 use setjoin_conformance::{fixture, harness::Db};
-use setjoin_pg::{CommandOutcome, ScopedExecutor};
+use setjoin_pg::{AppPool, CommandOutcome};
 use tokio_postgres::Client;
 
 fn op() -> [u8; 16] {
@@ -25,7 +25,7 @@ fn op() -> [u8; 16] {
     out
 }
 
-async fn actor(exec: &ScopedExecutor, user: i64) -> Result<setjoin_authz::Authorized, BoxError> {
+async fn actor(exec: &AppPool, user: i64) -> Result<setjoin_authz::Authorized, BoxError> {
     let mut headers = hyper::HeaderMap::new();
     headers.insert("host", "mail.test".parse()?);
     headers.insert("origin", "http://mail.test".parse()?);
@@ -99,8 +99,8 @@ async fn cleanup(owner: &Client) -> Result<(), BoxError> {
 
 struct World {
     owner: Client,
-    exec: ScopedExecutor,
-    worker: ScopedExecutor,
+    exec: AppPool,
+    worker: setjoin_pg::WorkerPool,
     a: fixture::Account,
     b: fixture::Account,
     scoped: fixture::Account,
@@ -119,7 +119,8 @@ async fn world(case: &str) -> Result<Option<World>, BoxError> {
     let global = fixture::account(&owner, "secfix8-global").await?;
     let exec = common::patient_exec(db.app.as_deref().unwrap_or(&db.dsn), 4)?
         .with_audit_keys("22".repeat(32), String::new());
-    let worker = common::patient_exec(&db.dsn, 4)?.with_audit_keys("22".repeat(32), String::new());
+    let worker =
+        common::patient_worker(&db.dsn, 4)?.with_audit_keys("22".repeat(32), String::new());
     Ok(Some(World {
         owner,
         exec,
@@ -290,7 +291,7 @@ async fn m365_connect_needs_a_real_public_host() -> Result<(), BoxError> {
         for host in ["", "localhost", "LocalHost.", " localhost ", "mail.test"] {
             let route = {
                 let __tx_app = w.exec.clone();
-                let __tx_worker = w.exec.clone();
+                let __tx_worker = w.worker.clone();
                 MigrationRoute {
                     tx_factory: crate::common::tx_factory_with(&__tx_app, &__tx_worker),
                     exec: __tx_app,

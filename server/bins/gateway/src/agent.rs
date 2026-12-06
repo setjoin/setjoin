@@ -49,7 +49,7 @@ use setjoin_authz::{
     token::KeySource,
 };
 use setjoin_contracts::ids::ActorId;
-use setjoin_pg::ScopedExecutor;
+use setjoin_pg::{AppPool, WorkerPool};
 use std::sync::{Arc, OnceLock};
 
 const MAX_BODY_BYTES: usize = 1 << 20;
@@ -65,8 +65,8 @@ fn shared_cimd_client() -> Result<Arc<CimdClient>, String> {
 }
 
 pub struct AgentRoute<K: KeySource + 'static> {
-    pub exec: ScopedExecutor,
-    pub worker: ScopedExecutor,
+    pub exec: AppPool,
+    pub worker: WorkerPool,
     pub tx_factory: setjoin_authz::principals::TxFactory,
     pub keys: Arc<K>,
     pub issuer: String,
@@ -604,7 +604,7 @@ impl<K: KeySource + 'static> Intercept for AgentRoute<K> {
                                             )
                                         {
                                             crate::jmap::imip::spawn(
-                                                tx.app_pool().clone(),
+                                                tx.clone(),
                                                 store,
                                                 admission.actor(),
                                                 admission.user_id(),
@@ -635,17 +635,12 @@ impl<K: KeySource + 'static> Intercept for AgentRoute<K> {
 }
 
 async fn worker_claim_and_execute_mail_send(
-    worker: &ScopedExecutor,
+    worker: &WorkerPool,
     submit_cap: &setjoin_authz::principals::SubmitCapability,
     action_id: &str,
     client_ip: &str,
 ) -> Result<setjoin_agent::actions::ConfirmDecisionOutcome, AgentError> {
-    let Some(pool) = worker.try_worker_pool() else {
-        return Err(AgentError::Unavailable(
-            "worker database unavailable".into(),
-        ));
-    };
-    let mut wtx = pool
+    let mut wtx = worker
         .begin_read_write()
         .await
         .map_err(AgentError::from_failure)?;

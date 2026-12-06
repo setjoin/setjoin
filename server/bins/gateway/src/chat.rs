@@ -4,12 +4,12 @@ use http_body_util::BodyExt;
 use hyper::{Method, Request, Response, StatusCode};
 use serde::Deserialize;
 use setjoin_authz::token::KeySource;
-use setjoin_pg::ScopedExecutor;
+use setjoin_pg::{AppPool, WorkerPool};
 use std::sync::Arc;
 
 pub struct ChatRoute<K: KeySource + 'static> {
-    pub exec: ScopedExecutor,
-    pub worker: ScopedExecutor,
+    pub exec: AppPool,
+    pub worker: WorkerPool,
     pub keys: Arc<K>,
     pub issuer: String,
     pub tx_factory: setjoin_authz::principals::TxFactory,
@@ -372,7 +372,7 @@ impl<K: KeySource + 'static> Intercept for ChatRoute<K> {
 /// on the cross-tenant worker pool (without a separate `admin_audit_log` row).
 /// A missing channel is still a successful zero-row preset, as in frozen Go.
 async fn run_classification_knobs(
-    worker: &ScopedExecutor,
+    worker: &WorkerPool,
     proof: &setjoin_authz::principals::AdminPermissionProof,
     channel: i64,
     days: i32,
@@ -380,10 +380,7 @@ async fn run_classification_knobs(
     operation: [u8; 16],
 ) -> setjoin_pg::CommandOutcome<(), setjoin_pg::StatementFailure> {
     let op = setjoin_contracts::ids::OperationId(operation);
-    let Some(pool) = worker.try_worker_pool() else {
-        return setjoin_pg::CommandOutcome::RolledBack(setjoin_pg::Rejection::Unavailable);
-    };
-    let mut tx = match pool.begin_read_write().await {
+    let mut tx = match worker.begin_read_write().await {
         Ok(tx) => tx,
         Err(e) => {
             return setjoin_pg::CommandOutcome::RolledBack(setjoin_pg::Rejection::Statement(e));

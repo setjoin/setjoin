@@ -10,12 +10,12 @@ use hyper::{Method, Request, Response};
 use setjoin_authz::token::KeySource;
 use setjoin_devices::gojson::{self, Kind, V};
 use setjoin_devices::{lockdown, mam, mdm};
-use setjoin_pg::{CommandOutcome, ScopedExecutor};
+use setjoin_pg::{AppPool, CommandOutcome, WorkerPool};
 use std::sync::Arc;
 
 pub struct DevicesRoute<K: KeySource + 'static> {
-    pub exec: ScopedExecutor,
-    pub worker: ScopedExecutor,
+    pub exec: AppPool,
+    pub worker: WorkerPool,
     pub keys: Arc<K>,
     pub issuer: String,
     pub tx_factory: setjoin_authz::principals::TxFactory,
@@ -807,8 +807,10 @@ impl<K: KeySource + 'static> Intercept for DevicesRoute<K> {
                             .unwrap_or_default(),
                         None => String::new(),
                     };
-                    match lockdown::transition_admin(&factory, &proof, device, to, &reason, operation)
-                        .await
+                    match lockdown::transition_admin(
+                        &factory, &proof, device, to, &reason, operation,
+                    )
+                    .await
                     {
                         CommandOutcome::Committed(()) => reply(
                             200,

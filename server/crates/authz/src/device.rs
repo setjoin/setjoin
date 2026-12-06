@@ -63,9 +63,29 @@ impl DeviceResolver {
     pub async fn resolve_for_user(&self, user_id: i64, r: DeviceRequest<'_>) -> Binding {
         self.checked_user(user_id, r).await.unwrap_or_default()
     }
+
+    /// Read `managed_devices.compliance_status` under RLS user scope for CA device claims.
+    pub async fn managed_compliance_status(
+        &self,
+        user_id: i64,
+        device_hash: &str,
+    ) -> Option<String> {
+        let actor = setjoin_contracts::ids::ActorId::new(user_id).ok()?;
+        let verified = setjoin_pg::mint::user(setjoin_pg_mint::AUTHORITY, actor, Generation(1));
+        let rows = self
+            .pool
+            .run_user_read_pipelined(
+                &verified,
+                "SELECT compliance_status FROM managed_devices WHERE device_hash=$1 AND user_id=$2",
+                &[(&device_hash, Type::TEXT), (&user_id, Type::INT8)],
+            )
+            .await
+            .ok()?;
+        rows.first()?.try_get::<_, String>(0).ok()
+    }
     async fn checked_user(&self, user_id: i64, r: DeviceRequest<'_>) -> Option<Binding> {
         let actor = setjoin_contracts::ids::ActorId::new(user_id).ok()?;
-        let verified = setjoin_pg::mint::user(actor, Generation(1));
+        let verified = setjoin_pg::mint::user(setjoin_pg_mint::AUTHORITY, actor, Generation(1));
         let id = r
             .headers
             .get("x-device-id")?
@@ -153,7 +173,8 @@ impl DeviceResolver {
         // callers (`checkin`/`wipe-ack`/`telemetry`) use the pre-auth worker pool.
         let rows = match user_scope {
             Some(actor) => {
-                let verified = setjoin_pg::mint::user(actor, Generation(1));
+                let verified =
+                    setjoin_pg::mint::user(setjoin_pg_mint::AUTHORITY, actor, Generation(1));
                 self.pool
                     .run_user_read_pipelined(
                         &verified,
@@ -205,7 +226,8 @@ impl DeviceResolver {
                 let digest = h.finalize();
                 let mut op = [0u8; 16];
                 op.copy_from_slice(&digest[..16]);
-                let verified = setjoin_pg::mint::user(actor, Generation(1));
+                let verified =
+                    setjoin_pg::mint::user(setjoin_pg_mint::AUTHORITY, actor, Generation(1));
                 let envelope = CommandEnvelope {
                     operation: OperationId(op),
                     authority: verified.authority(),

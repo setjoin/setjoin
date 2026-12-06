@@ -62,16 +62,13 @@ where
         .get(0);
 
     let exec = common::patient_exec(db.app.as_deref().unwrap_or(&db.dsn), 4)?;
-    let worker = common::patient_exec(&db.dsn, 2)?;
+    let worker = common::patient_worker(&db.dsn, 2)?;
     let keys = Arc::new(common::recovery_keys());
 
     let jmap_route = JmapRoute(Arc::new({
         let __tx_app = exec.clone();
         JmapCommands {
-            tx_factory: crate::common::tx_factory_with(
-                &__tx_app,
-                &None::<setjoin_pg::ScopedExecutor>,
-            ),
+            tx_factory: crate::common::tx_factory_with(&__tx_app, &None::<setjoin_pg::WorkerPool>),
             services: None,
             worker: None,
             denylist: None,

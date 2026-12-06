@@ -4,7 +4,6 @@ use hyper::{Request, Response};
 use serde_json::{json, Value};
 use setjoin_conformance::{fixture, golden, harness::Db};
 use setjoin_gateway::{guests::GuestsRoute, Config, Gateway, RouteTable, TrustedProxies};
-use setjoin_pg::ScopedExecutor;
 use std::{collections::BTreeMap, sync::Arc};
 const TABLES: &[(&str, &str)] = &[
     ("guest_accounts", "user_id"),
@@ -244,8 +243,8 @@ pub async fn run_fault(action: &str, kind: &str, fault: Option<&str>) -> Result<
     let result=async{
   let (s3,captures)=super::mail::endpoint(kind=="delivery-fails").await;let _mail_env=if action=="approval"{Some(super::mail::Environment::new(s3))}else{None};
   let go=common::go_oracle::start_named(&db,s3,None,"gofree-guests1-http").await?;let recording=go.is_some();
-  let exec=ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn),4).map_err(|e|e.0)?.with_audit_keys("22".repeat(32),String::new());
-  let worker=ScopedExecutor::from_dsn(&worker_dsn,4).map_err(|e|e.0)?.with_audit_keys("22".repeat(32),String::new());
+  let exec=setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn),4).map_err(|e|e.0)?.with_audit_keys("22".repeat(32),String::new());
+  let worker=setjoin_pg::WorkerPool::from_dsn(&worker_dsn,4).map_err(|e|e.0)?.with_audit_keys("22".repeat(32),String::new());
   let approvals={ let __tx_app = exec.clone(); let __tx_worker = worker.clone(); setjoin_gateway::approvals::ApprovalsRoute { tx_factory: crate::common::tx_factory_with(&__tx_app, &__tx_worker),exec: __tx_app,worker_exec: __tx_worker,keys:Arc::new(common::recovery_keys()),issuer:"mailserver".into(),secret:vec![]} };
   let adapter=GuestsRoute { tx_factory: crate::common::tx_factory_with(&exec, &worker),exec,worker,keys:Arc::new(common::recovery_keys()),issuer:"mailserver".into(),lifecycle:None,delivery:Some(Arc::new(setjoin_gateway::recovery_worker::S3Store::new(&format!("http://{s3}"),"mailblobs","test-access","test-secret")?))};
   let mut inventory:Value=serde_json::from_str(include_str!("../../route-inventory.json"))?;for route in inventory["routes"].as_array_mut().ok_or("routes")?{if route["family"]=="F11"||(action=="approval"&&route["family"]=="F10"){route["state"]=json!(if recording{"OFF"}else{"ON"});route["upstream"]=json!(if recording{"go-mail"}else{"local-rust"});route["oracle_commands"]=json!([""]);}}

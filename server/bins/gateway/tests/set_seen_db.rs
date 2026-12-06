@@ -17,7 +17,7 @@ use setjoin_contracts::command::{CommandEnvelope, OperationResult, SetMessageSee
 use setjoin_contracts::ids::{ActorId, Digest, Generation, MailboxId, MessageId, OperationId};
 use setjoin_db::lifecycle::accepted_contract;
 use setjoin_jmap::{lookup_set_seen, set_message_seen, OperationLookup, SeenEffect, SetSeenReply};
-use setjoin_pg::{MailboxAuthContext, Rejection, ScopedExecutor};
+use setjoin_pg::{AppPool, MailboxAuthContext, Rejection};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Mutex;
@@ -32,15 +32,16 @@ static SERIAL: Mutex<()> = Mutex::const_new(());
 
 struct Env {
     owner: Client,
-    exec: ScopedExecutor,
+    exec: AppPool,
     tx: TxFactory,
     a: Account,
 }
 
 async fn env(db: &Db, label: &str) -> Env {
     let owner = db.connect().await.expect("owner connection");
-    let exec = ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 2).expect("pool");
-    let tx = TxFactory::new(exec.try_app_pool().expect("app pool"));
+    let exec =
+        setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 2).expect("pool");
+    let tx = TxFactory::new(exec.clone());
     let a = fixture::account(&owner, label).await.expect("fixture");
     Env { owner, exec, tx, a }
 }
@@ -409,31 +410,32 @@ async fn command_data_audit_and_notification_commit_or_roll_back_together() {
         payload_digest: Digest([9; 32]),
         command: (),
     };
+    let cap = e.principal().await.require_mutate().unwrap();
+    let mb = cap.mailbox().get();
+    let actor = cap.actor().get();
+    let op1 = setjoin_pg::operation_hex(request.operation);
+    let ch1 = channel.clone();
     // A small independent command using the same public seam a family uses.
     let sql = "WITH changed AS (UPDATE messages SET is_read = TRUE \
         WHERE id = $4 AND mailbox_id = $1 RETURNING id), \
         audit AS (INSERT INTO mailbox_audit_log (mailbox_id, actor_user_id, action, details) \
         SELECT $1, $2, 'test_command', jsonb_build_object('operation', $3::text) FROM changed \
         RETURNING 1) SELECT app_notify($5::text, $3::text)::text FROM audit";
-    let mailbox = e.a.mailbox;
-    let actor = e.a.user;
-    let op_rejected = setjoin_pg::operation_hex(request.operation);
-    let rejected = e
-        .exec
-        .run(
+    let rejected =
+        e.tx.run_mailbox_locked_tx(
+            &cap,
             &request,
-            &auth,
             Instant::now() + Duration::from_secs(30),
-            async |tx: &mut setjoin_pg::ScopedTx| {
+            async move |tx| {
                 let rows = tx
                     .query(
                         sql,
                         &[
-                            (&mailbox, Type::INT8),
+                            (&mb, Type::INT8),
                             (&actor, Type::INT8),
-                            (&op_rejected, Type::TEXT),
+                            (&op1, Type::TEXT),
                             (&message, Type::INT8),
-                            (&channel, Type::TEXT),
+                            (&ch1, Type::TEXT),
                         ],
                     )
                     .await?;
@@ -455,23 +457,23 @@ async fn command_data_audit_and_notification_commit_or_roll_back_together() {
     let rejected_notifications = listener.drain(&e.owner).await.unwrap();
 
     request.operation = OperationId([0xc2; 16]);
-    let op_accepted = setjoin_pg::operation_hex(request.operation);
-    let accepted = e
-        .exec
-        .run(
+    let op2 = setjoin_pg::operation_hex(request.operation);
+    let ch2 = channel.clone();
+    let accepted =
+        e.tx.run_mailbox_locked_tx(
+            &cap,
             &request,
-            &auth,
             Instant::now() + Duration::from_secs(30),
-            async |tx: &mut setjoin_pg::ScopedTx| {
+            async move |tx| {
                 let rows = tx
                     .query(
                         sql,
                         &[
-                            (&mailbox, Type::INT8),
+                            (&mb, Type::INT8),
                             (&actor, Type::INT8),
-                            (&op_accepted, Type::TEXT),
+                            (&op2, Type::TEXT),
                             (&message, Type::INT8),
-                            (&channel, Type::TEXT),
+                            (&ch2, Type::TEXT),
                         ],
                     )
                     .await?;
@@ -614,8 +616,8 @@ async fn lost_commit_case(cut: CommitCut) {
     let principal = e.principal().await;
     let read_cap = principal.require_read().unwrap();
     let (dsn, proxy) = commit_cut_proxy(&db, cut).await;
-    let proxied_exec = ScopedExecutor::from_dsn(&dsn, 1).unwrap();
-    let proxied_tx = TxFactory::new(proxied_exec.try_app_pool().unwrap());
+    let proxied_exec = setjoin_pg::AppPool::from_dsn(&dsn, 1).unwrap();
+    let proxied_tx = TxFactory::new(proxied_exec.clone());
     let operation = match cut {
         CommitCut::BeforeCommit => OperationId([0xd1; 16]),
         CommitCut::AfterCommit => OperationId([0xd2; 16]),

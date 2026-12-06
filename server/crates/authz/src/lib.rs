@@ -35,7 +35,7 @@ pub mod token;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use hyper::header::HeaderMap;
-use setjoin_pg::ScopedExecutor;
+use setjoin_pg::AppPool;
 use token::KeySource;
 
 /// Bound each precondition database read; timeout defers to Go.
@@ -201,7 +201,7 @@ impl Authorized {
 /// `flag` selects the caller's transfer toggle; security gates are always
 /// checked alongside it. Failures and unsupported cases defer to Go.
 pub async fn authorize(
-    exec: &ScopedExecutor,
+    pool: &AppPool,
     keys: &impl KeySource,
     issuer: &str,
     headers: &HeaderMap,
@@ -209,7 +209,7 @@ pub async fn authorize(
     flag: &str,
 ) -> Option<Authorized> {
     authorize_with_feature(
-        exec,
+        pool,
         keys,
         issuer,
         headers,
@@ -226,14 +226,14 @@ pub async fn authorize(
 /// toggles, current guest/session state and mailbox scope still apply.
 /// The gateway enforces method-aware CSRF before dispatch, including injected routes.
 pub async fn authorize_request(
-    exec: &ScopedExecutor,
+    pool: &AppPool,
     keys: &impl KeySource,
     issuer: &str,
     headers: &HeaderMap,
     scheme: &str,
 ) -> Option<Authorized> {
     authorize_with_feature(
-        exec, keys, issuer, headers, scheme, None, false, true, false,
+        pool, keys, issuer, headers, scheme, None, false, true, false,
     )
     .await
 }
@@ -242,18 +242,18 @@ pub async fn authorize_request(
 /// mailbox can reach its explicit no-mailbox response; it gains user authority
 /// only. Existing mailbox lifecycle failures remain denied.
 pub async fn authorize_mailserver_identity_request(
-    exec: &ScopedExecutor,
+    pool: &AppPool,
     keys: &impl KeySource,
     issuer: &str,
     headers: &HeaderMap,
     scheme: &str,
 ) -> Option<Authorized> {
-    authorize_with_feature(exec, keys, issuer, headers, scheme, None, false, true, true).await
+    authorize_with_feature(pool, keys, issuer, headers, scheme, None, false, true, true).await
 }
 
 /// Scoped mirrors authenticate only a Drive path; shared HTTP auth remains unscoped.
 pub async fn authorize_drive_request(
-    exec: &ScopedExecutor,
+    pool: &AppPool,
     keys: &impl KeySource,
     issuer: &str,
     headers: &HeaderMap,
@@ -265,7 +265,7 @@ pub async fn authorize_drive_request(
         || path == "/api/drive"
         || path.starts_with("/api/drive/");
     authorize_with_feature(
-        exec, keys, issuer, headers, scheme, None, drive, true, false,
+        pool, keys, issuer, headers, scheme, None, drive, true, false,
     )
     .await
 }
@@ -273,14 +273,14 @@ pub async fn authorize_drive_request(
 /// Console permission resolution owns its live authority read. Role IDs are
 /// unused here; omitting their redundant read preserves Go's error semantics.
 pub async fn authorize_console_request(
-    exec: &ScopedExecutor,
+    pool: &AppPool,
     keys: &impl KeySource,
     issuer: &str,
     headers: &HeaderMap,
     scheme: &str,
 ) -> Option<Authorized> {
     authorize_with_feature(
-        exec, keys, issuer, headers, scheme, None, false, false, false,
+        pool, keys, issuer, headers, scheme, None, false, false, false,
     )
     .await
 }
@@ -379,7 +379,7 @@ pub fn credential(headers: &HeaderMap) -> Result<String, Refusal> {
 /// reaches no handler that path is `None`: a scoped token is refused and the request is
 /// off the Drive surface. Answering Go's 400/redirect/SPA itself is the router's job.
 pub async fn admit(
-    exec: &ScopedExecutor,
+    pool: &AppPool,
     keys: &impl KeySource,
     issuer: &str,
     headers: &HeaderMap,
@@ -387,13 +387,13 @@ pub async fn admit(
     path: &str,
     scope: Scope,
 ) -> Result<Authorized, Refusal> {
-    admit_inner(exec, keys, issuer, headers, method, path, scope, true).await
+    admit_inner(pool, keys, issuer, headers, method, path, scope, true).await
 }
 
 /// Console-surface variant of [`admit`] that omits redundant role loading,
 /// matching [`authorize_console_request`] so console permission handlers own their audit/error path.
 pub async fn admit_console(
-    exec: &ScopedExecutor,
+    pool: &AppPool,
     keys: &impl KeySource,
     issuer: &str,
     headers: &HeaderMap,
@@ -401,12 +401,12 @@ pub async fn admit_console(
     path: &str,
     scope: Scope,
 ) -> Result<Authorized, Refusal> {
-    admit_inner(exec, keys, issuer, headers, method, path, scope, false).await
+    admit_inner(pool, keys, issuer, headers, method, path, scope, false).await
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn admit_inner(
-    exec: &ScopedExecutor,
+    pool: &AppPool,
     keys: &impl KeySource,
     issuer: &str,
     headers: &HeaderMap,
@@ -453,7 +453,7 @@ async fn admit_inner(
         }
         let identity = match tokio::time::timeout(
             precheck_timeout(),
-            push::identity_from_accepted(exec, claims.clone()),
+            push::identity_from_accepted(pool, claims.clone()),
         )
         .await
         {
@@ -470,13 +470,13 @@ async fn admit_inner(
             if !identity.has_issued_at() {
                 return Err(Refusal::MissingIssuedAt);
             }
-            if !tokio::time::timeout(precheck_timeout(), gates::admission_allowed(exec, None))
+            if !tokio::time::timeout(precheck_timeout(), gates::admission_allowed(pool, None))
                 .await
                 .unwrap_or(false)
             {
                 return Err(Refusal::Unavailable);
             }
-            match tokio::time::timeout(precheck_timeout(), push::revocation(exec, &identity)).await
+            match tokio::time::timeout(precheck_timeout(), push::revocation(pool, &identity)).await
             {
                 Ok(Ok(false)) => {}
                 Ok(Ok(true)) => return Err(Refusal::Revoked),
@@ -489,13 +489,13 @@ async fn admit_inner(
     }
     let session = token::session_detailed(&claims, issuer, now, drive, handler_path)
         .map_err(|r| remap(headers, r))?;
-    if !tokio::time::timeout(precheck_timeout(), gates::admission_allowed(exec, None))
+    if !tokio::time::timeout(precheck_timeout(), gates::admission_allowed(pool, None))
         .await
         .unwrap_or(false)
     {
         return Err(Refusal::Unavailable);
     }
-    let caller = tokio::time::timeout(precheck_timeout(), gates::caller(exec, &session))
+    let caller = tokio::time::timeout(precheck_timeout(), gates::caller(pool, &session))
         .await
         .unwrap_or(gates::Caller::Unavailable);
     let (mailbox, mailbox_blocked, state) = match caller {
@@ -509,7 +509,7 @@ async fn admit_inner(
         gates::Caller::Unavailable => return Err(Refusal::Unavailable),
     };
     let roles = if resolve_roles && session.admin {
-        tokio::time::timeout(precheck_timeout(), gates::roles(exec, session.user_id))
+        tokio::time::timeout(precheck_timeout(), gates::roles(pool, session.user_id))
             .await
             .ok()
             .flatten()
@@ -566,28 +566,24 @@ fn finish_basic_member(
 /// mailbox lookup, `mailbox_lifecycle_access_allowed`, and loads pre-dispatch
 /// `SessionState`.
 pub async fn authorize_basic_member(
-    exec: &ScopedExecutor,
+    pool: &AppPool,
     user_id: i64,
     email: String,
 ) -> Result<Authorized, Refusal> {
     let session = basic_member_session(user_id, email);
-    let caller = tokio::time::timeout(precheck_timeout(), gates::caller(exec, &session))
+    let caller = tokio::time::timeout(precheck_timeout(), gates::caller(pool, &session))
         .await
         .unwrap_or(gates::Caller::Unavailable);
     finish_basic_member(session, caller)
 }
 
-/// Same as [`authorize_basic_member`], executed on [`setjoin_pg::AppPool`].
+/// Alias of [`authorize_basic_member`].
 pub async fn authorize_basic_member_on_pool(
-    pool: &setjoin_pg::AppPool,
+    pool: &AppPool,
     user_id: i64,
     email: String,
 ) -> Result<Authorized, Refusal> {
-    let session = basic_member_session(user_id, email);
-    let caller = tokio::time::timeout(precheck_timeout(), gates::caller_with_pool(pool, &session))
-        .await
-        .unwrap_or(gates::Caller::Unavailable);
-    finish_basic_member(session, caller)
+    authorize_basic_member(pool, user_id, email).await
 }
 
 fn authorized(
@@ -623,7 +619,7 @@ fn authorized(
 
 #[allow(clippy::too_many_arguments)]
 async fn authorize_with_feature(
-    exec: &ScopedExecutor,
+    pool: &AppPool,
     keys: &impl KeySource,
     issuer: &str,
     headers: &HeaderMap,
@@ -633,7 +629,7 @@ async fn authorize_with_feature(
     resolve_roles: bool,
     allow_without_mailbox: bool,
 ) -> Option<Authorized> {
-    if !tokio::time::timeout(precheck_timeout(), gates::admission_allowed(exec, flag))
+    if !tokio::time::timeout(precheck_timeout(), gates::admission_allowed(pool, flag))
         .await
         .unwrap_or(false)
     {
@@ -650,7 +646,7 @@ async fn authorize_with_feature(
     } else {
         token::verify(&token, issuer, now.as_secs_f64(), keys).await
     }?;
-    let caller = tokio::time::timeout(precheck_timeout(), gates::caller(exec, &session))
+    let caller = tokio::time::timeout(precheck_timeout(), gates::caller(pool, &session))
         .await
         .unwrap_or(gates::Caller::Unavailable);
     let (mailbox, mailbox_blocked, state) = match caller {
@@ -666,8 +662,13 @@ async fn authorize_with_feature(
         } if allow_without_mailbox => {
             let iat = session.issued_at as f64;
             let actor = setjoin_contracts::ids::ActorId::new(session.user_id).ok()?;
-            let rows = tokio::time::timeout(precheck_timeout(), exec.read_user_scoped(
+            let verified = setjoin_pg::mint::user(
+                setjoin_pg_mint::AUTHORITY,
                 actor,
+                setjoin_contracts::ids::Generation(1),
+            );
+            let rows = tokio::time::timeout(precheck_timeout(), pool.run_user_read_pipelined(
+                &verified,
                 "SELECT EXISTS(SELECT 1 FROM users WHERE id=$1) \
                  AND NOT EXISTS(SELECT 1 FROM mailboxes WHERE user_id=$1) \
                  AND NOT EXISTS(SELECT 1 FROM guest_account_status($1)) \
@@ -698,7 +699,7 @@ async fn authorize_with_feature(
         _ => return None,
     };
     let roles = if session.admin && resolve_roles {
-        tokio::time::timeout(precheck_timeout(), gates::roles(exec, session.user_id))
+        tokio::time::timeout(precheck_timeout(), gates::roles(pool, session.user_id))
             .await
             .ok()??
     } else {
@@ -715,13 +716,13 @@ pub struct AuthorizedAttachment {
 }
 
 pub async fn authorize_attachment(
-    exec: &ScopedExecutor,
+    pool: &AppPool,
     headers: &HeaderMap,
     _scheme: &str,
     issuer: &str,
     secrets: &[&[u8]],
 ) -> Option<AuthorizedAttachment> {
-    if !gates::admission_allowed(exec, None).await {
+    if !gates::admission_allowed(pool, None).await {
         return None;
     }
     let token = token::extract(headers)?;
@@ -734,7 +735,7 @@ pub async fn authorize_attachment(
         mailbox,
         mailbox_blocked: false,
         ..
-    } = tokio::time::timeout(precheck_timeout(), gates::caller(exec, &session))
+    } = tokio::time::timeout(precheck_timeout(), gates::caller(pool, &session))
         .await
         .ok()?
     else {
@@ -766,7 +767,7 @@ pub async fn authorize_attachment(
 /// dedicated HS256+HKDF token verification (`token::attachment`), then live
 /// admission and caller checks. Ordinary routes remain isolated from attachment tokens.
 pub async fn admit_attachment(
-    exec: &ScopedExecutor,
+    pool: &AppPool,
     headers: &HeaderMap,
     issuer: &str,
     secrets: &[&[u8]],
@@ -778,13 +779,13 @@ pub async fn admit_attachment(
         .as_secs_f64();
     let (session, claims) = token::attachment(&token, issuer, now, secrets)
         .ok_or_else(|| remap(headers, Refusal::InvalidToken))?;
-    if !tokio::time::timeout(precheck_timeout(), gates::admission_allowed(exec, None))
+    if !tokio::time::timeout(precheck_timeout(), gates::admission_allowed(pool, None))
         .await
         .unwrap_or(false)
     {
         return Err(Refusal::Unavailable);
     }
-    let caller = tokio::time::timeout(precheck_timeout(), gates::caller(exec, &session))
+    let caller = tokio::time::timeout(precheck_timeout(), gates::caller(pool, &session))
         .await
         .unwrap_or(gates::Caller::Unavailable);
     let mailbox = match caller {
@@ -837,7 +838,7 @@ pub mod geoip;
 /// unconditional satellite/program/route belt still owns surface containment.
 /// This proof grants no target membership or mailbox authority.
 pub async fn authorize_user_request(
-    exec: &ScopedExecutor,
+    pool: &AppPool,
     keys: &impl KeySource,
     issuer: &str,
     headers: &HeaderMap,
@@ -846,18 +847,18 @@ pub async fn authorize_user_request(
     let token = token::presented(headers)?;
     let identity = tokio::time::timeout(
         precheck_timeout(),
-        push::authenticate_detailed(exec, keys, issuer, &token),
+        push::authenticate_detailed(pool, keys, issuer, &token),
     )
     .await
     .ok()?
     .ok()?;
     if !identity.is_guest() {
-        return authorize_request(exec, keys, issuer, headers, scheme).await;
+        return authorize_request(pool, keys, issuer, headers, scheme).await;
     }
-    if !tokio::time::timeout(precheck_timeout(), gates::admission_allowed(exec, None))
+    if !tokio::time::timeout(precheck_timeout(), gates::admission_allowed(pool, None))
         .await
         .ok()?
-        || tokio::time::timeout(precheck_timeout(), push::revoked(exec, &identity))
+        || tokio::time::timeout(precheck_timeout(), push::revoked(pool, &identity))
             .await
             .ok()?
     {
@@ -868,7 +869,7 @@ pub async fn authorize_user_request(
 
 /// Drive user domains retain scope containment and also accept mailbox-less guests.
 pub async fn authorize_drive_user_request(
-    exec: &ScopedExecutor,
+    pool: &AppPool,
     keys: &impl KeySource,
     issuer: &str,
     headers: &HeaderMap,
@@ -880,23 +881,23 @@ pub async fn authorize_drive_user_request(
         || path == "/api/drive"
         || path.starts_with("/api/drive/");
     if !drive {
-        return authorize_user_request(exec, keys, issuer, headers, scheme).await;
+        return authorize_user_request(pool, keys, issuer, headers, scheme).await;
     }
     let token = token::presented(headers)?;
     let identity = tokio::time::timeout(
         precheck_timeout(),
-        push::authenticate_drive(exec, keys, issuer, &token),
+        push::authenticate_drive(pool, keys, issuer, &token),
     )
     .await
     .ok()?
     .ok()?;
     if !identity.is_guest() {
-        return authorize_drive_request(exec, keys, issuer, headers, scheme, path).await;
+        return authorize_drive_request(pool, keys, issuer, headers, scheme, path).await;
     }
-    if !tokio::time::timeout(precheck_timeout(), gates::admission_allowed(exec, None))
+    if !tokio::time::timeout(precheck_timeout(), gates::admission_allowed(pool, None))
         .await
         .ok()?
-        || tokio::time::timeout(precheck_timeout(), push::revoked(exec, &identity))
+        || tokio::time::timeout(precheck_timeout(), push::revoked(pool, &identity))
             .await
             .ok()?
     {
@@ -910,13 +911,13 @@ impl AuthContext {
     /// non-admin signed permissions retain Go's claim semantics.
     pub async fn has_permission(
         &self,
-        exec: &ScopedExecutor,
+        pool: &AppPool,
         permission: &str,
     ) -> Result<bool, setjoin_pg::StatementFailure> {
         if !self.admin {
             return Ok(self.permissions.iter().any(|p| p == permission));
         }
-        let rows=exec.read("SELECT EXISTS(SELECT 1 FROM admin_role_assignments ra JOIN admin_role_groups rg ON rg.id=ra.role_group_id WHERE ra.user_id=$1 AND $2=ANY(rg.permissions) AND (ra.expires_at IS NULL OR ra.expires_at>now()) AND admin_assignment_active(ra.eligible,ra.activated_until))",
+        let rows=pool.run_public_read_pipelined("SELECT EXISTS(SELECT 1 FROM admin_role_assignments ra JOIN admin_role_groups rg ON rg.id=ra.role_group_id WHERE ra.user_id=$1 AND $2=ANY(rg.permissions) AND (ra.expires_at IS NULL OR ra.expires_at>now()) AND admin_assignment_active(ra.eligible,ra.activated_until))",
             &[(&self.user_id,setjoin_pg::Type::INT8),(&permission,setjoin_pg::Type::TEXT)]).await?;
         Ok(rows[0].get(0))
     }

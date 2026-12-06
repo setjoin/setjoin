@@ -72,16 +72,11 @@ impl<K: KeySource + 'static> WebSocketRoute<K> {
     }
 
     pub fn with_listen_hub(mut self, hub: setjoin_pg::ListenHub) -> Self {
-        let worker_exec = self
-            .commands
-            .worker
-            .clone()
-            .unwrap_or_else(|| self.commands.exec.clone());
         self.disable_sync_hub = false;
         self.sync_hub = Some(super::sync_hub::SyncWakeupHub::with_listen_hub(
             hub.clone(),
-            self.commands.exec.clone(),
-            worker_exec,
+            self.commands.tx_factory.clone(),
+            self.commands.worker.clone(),
         ));
         self.hub = super::hub::PushHub::with_listen_hub(hub);
         self
@@ -142,14 +137,10 @@ pub(super) fn resolve_lazy_sync_hub<K: KeySource + 'static>(
     if let Some(existing) = guard.as_ref() {
         return Some(existing.clone());
     }
-    let worker_exec = commands
-        .worker
-        .clone()
-        .unwrap_or_else(|| commands.exec.clone());
     let created = super::sync_hub::SyncWakeupHub::from_direct_dsn(
         direct_dsn,
-        commands.exec.clone(),
-        worker_exec,
+        commands.tx_factory.clone(),
+        commands.worker.clone(),
     )?;
     *guard = Some(created.clone());
     Some(created)
@@ -455,7 +446,7 @@ impl<K: KeySource + 'static> Intercept for WebSocketRoute<K> {
                     }
                 }
                 let drive_alarm = app_allowed(&commands.exec, &identity, "drive").await
-                    && drive_admin(&commands.exec, &scope).await;
+                    && drive_admin(&commands.tx_factory, scope.actor()).await;
                 if drive_alarm {
                     channels.push("drive-alarm".into());
                 }
@@ -625,7 +616,7 @@ impl<K: KeySource + 'static> Intercept for WebSocketRoute<K> {
                                 let app=if channel.starts_with("chat:"){Some("chat")}else if channel.starts_with("meet:"){Some("meet")}else if channel.starts_with("drive-"){Some("drive")}else{None};
                                 if let Some(app)=app {allowed &=app_allowed(&commands.exec,&identity,app).await;}
                             }
-                            if drive_alarm {allowed &=drive_admin(&commands.exec,&scope).await;}
+                            if drive_alarm {allowed &=drive_admin(&commands.tx_factory,scope.actor()).await;}
                             if !allowed {let _=socket.close(Some(CloseFrame{code:CloseCode::Policy,reason:"authorization changed".into()})).await;break}
                             continue
                         },
@@ -897,8 +888,8 @@ pub(super) fn cache_denies<K: KeySource>(
             }
     })
 }
-pub(super) async fn enabled(exec: &setjoin_pg::ScopedExecutor, key: &str) -> bool {
-    exec.read(
+pub(super) async fn enabled(exec: &setjoin_pg::AppPool, key: &str) -> bool {
+    exec.run_public_read_pipelined(
         "SELECT coalesce((SELECT enabled FROM feature_toggles WHERE key=$1),false)",
         &[(&key, Type::TEXT)],
     )
@@ -906,29 +897,32 @@ pub(super) async fn enabled(exec: &setjoin_pg::ScopedExecutor, key: &str) -> boo
     .is_ok_and(|r| r[0].get::<_, bool>(0))
 }
 pub(super) async fn app_allowed(
-    exec: &setjoin_pg::ScopedExecutor,
+    exec: &setjoin_pg::AppPool,
     identity: &PushIdentity,
     app: &str,
 ) -> bool {
     !identity.is_guest()
         || exec
-            .read(
+            .run_public_read_pipelined(
                 "SELECT check_user_app_entitlement($1,$2)",
                 &[(&identity.user_id(), Type::INT8), (&app, Type::TEXT)],
             )
             .await
             .is_ok_and(|r| r[0].get::<_, bool>(0))
 }
-async fn drive_admin(exec: &setjoin_pg::ScopedExecutor, scope: &MailboxAuthContext) -> bool {
-    let user = scope.actor().get();
-    crate::policy_composition::user_read(
-        exec,
-        scope.actor(),
-        "SELECT drive_has_admin_perm($1,'drive.view') OR drive_has_admin_perm($1,'drive.manage')",
-        &[(&user, Type::INT8)],
-    )
-    .await
-    .is_ok_and(|r| r.first().and_then(|row| row.try_get::<_, bool>(0).ok()) == Some(true))
+async fn drive_admin(tx_factory: &setjoin_authz::principals::TxFactory, actor: ActorId) -> bool {
+    let Ok(principal) = tx_factory.mint_capability_user(actor, "", "").await else {
+        return false;
+    };
+    let user = actor.get();
+    tx_factory
+        .run_user_read_pipelined(
+            &principal,
+            "SELECT drive_has_admin_perm($1,'drive.view') OR drive_has_admin_perm($1,'drive.manage')",
+            &[(&user, Type::INT8)],
+        )
+        .await
+        .is_ok_and(|r| r.first().and_then(|row| row.try_get::<_, bool>(0).ok()) == Some(true))
 }
 pub(super) fn origin_host(raw: &str) -> Option<&str> {
     if raw.trim() != raw || raw.bytes().any(|b| b.is_ascii_control()) {

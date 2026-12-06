@@ -44,10 +44,10 @@ async fn run(kill: bool, rollback: bool) -> Result<(), common::BoxError> {
         })
         .await;
         let s3 = common::fake_upstream(|_| async { Response::new(common::full("")) }).await;
-        let exec = setjoin_pg::ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4)
+        let exec = setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4)
             .map_err(|e| e.0)?;
+        let __tx_worker = setjoin_pg::WorkerPool::from_dsn(&db.dsn, 4).map_err(|e| e.0)?;
         let config = {
-            let __tx_worker = exec.clone();
             setjoin_gateway::f15::F15Config {
                 tx_factory: crate::common::tx_factory_with(&exec, &__tx_worker),
                 worker: __tx_worker,

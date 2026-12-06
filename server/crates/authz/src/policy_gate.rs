@@ -2334,7 +2334,7 @@ impl<K: KeySource + 'static> PolicyGate<K> {
         }
         let actor = setjoin_contracts::ids::ActorId::new(user_id)
             .map_err(|_| GateDenial::Unavailable("invalid user id".into()))?;
-        let user = setjoin_pg::mint::user(actor, Generation(1));
+        let user = setjoin_pg::mint::user(setjoin_pg_mint::AUTHORITY, actor, Generation(1));
         let iat_f64 = issued_at as f64;
         let durable = tokio::time::timeout(
             crate::precheck_timeout(),
@@ -2845,7 +2845,7 @@ pub async fn check_protocol_post_auth(
 ) -> Result<(), GateDenial> {
     let actor = setjoin_contracts::ids::ActorId::new(user_id)
         .map_err(|_| GateDenial::Unavailable("invalid user id".into()))?;
-    let user = setjoin_pg::mint::user(actor, Generation(1));
+    let user = setjoin_pg::mint::user(setjoin_pg_mint::AUTHORITY, actor, Generation(1));
     let iat = SENTINEL_NON_JWT_IAT as f64;
     let revoked_rows = tokio::time::timeout(
         crate::precheck_timeout(),
@@ -2920,7 +2920,11 @@ pub async fn check_protocol_post_auth(
 fn verified_user(user_id: i64) -> Result<setjoin_pg::VerifiedUser, GateDenial> {
     let actor =
         ActorId::new(user_id).map_err(|_| GateDenial::Unavailable("invalid user id".into()))?;
-    Ok(setjoin_pg::mint::user(actor, Generation(1)))
+    Ok(setjoin_pg::mint::user(
+        setjoin_pg_mint::AUTHORITY,
+        actor,
+        Generation(1),
+    ))
 }
 
 /// Check `check_user_app_entitlement($1, $2)` fail-closed.
@@ -2956,7 +2960,8 @@ pub async fn check_mailbox_lifecycle(
         ActorId::new(user_id).map_err(|_| GateDenial::Unavailable("invalid user id".into()))?;
     let mailbox = MailboxId::new(mailbox_id)
         .map_err(|_| GateDenial::Unavailable("invalid mailbox id".into()))?;
-    let principal = setjoin_pg::mint::mailbox(actor, mailbox, Generation(1));
+    let principal =
+        setjoin_pg::mint::mailbox(setjoin_pg_mint::AUTHORITY, actor, mailbox, Generation(1));
     let rows = tokio::time::timeout(
         crate::precheck_timeout(),
         pool.run_mailbox_read_pipelined(
@@ -2981,7 +2986,7 @@ pub async fn lookup_primary_mailbox_lifecycle(
 ) -> Result<Option<(i64, bool)>, GateDenial> {
     let actor = setjoin_contracts::ids::ActorId::new(user_id)
         .map_err(|_| GateDenial::Unavailable("invalid user id".into()))?;
-    let user = setjoin_pg::mint::user(actor, Generation(1));
+    let user = setjoin_pg::mint::user(setjoin_pg_mint::AUTHORITY, actor, Generation(1));
     let rows = tokio::time::timeout(
         crate::precheck_timeout(),
         pool.run_user_read_pipelined(
@@ -3019,7 +3024,7 @@ pub async fn check_session_revocation(
 ) -> Result<(), GateDenial> {
     let actor = setjoin_contracts::ids::ActorId::new(user_id)
         .map_err(|_| GateDenial::Unavailable("invalid user id".into()))?;
-    let user = setjoin_pg::mint::user(actor, Generation(1));
+    let user = setjoin_pg::mint::user(setjoin_pg_mint::AUTHORITY, actor, Generation(1));
     let cached = denylist.is_some_and(|d| d.is_revoked(user_id, jti, family, iat as i64));
     let durable = tokio::time::timeout(
         crate::precheck_timeout(),

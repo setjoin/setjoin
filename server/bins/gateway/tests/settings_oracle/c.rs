@@ -4,7 +4,7 @@
 #![allow(clippy::too_many_arguments, clippy::type_complexity)]
 use super::{Req, Seed};
 use crate::common::BoxError;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use setjoin_conformance::fixture::Account;
 
 pub const CURRENT_JTI: &str = "settings3-current";

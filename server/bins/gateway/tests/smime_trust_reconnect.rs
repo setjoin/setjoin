@@ -7,7 +7,6 @@
 use setjoin_conformance::harness::Db;
 use setjoin_gateway::smime_trust::SmimeTrustListener;
 use setjoin_mail_security::smime::{parse_chain, trust::TrustCache};
-use setjoin_pg::ScopedExecutor;
 use std::{sync::Arc, time::Duration};
 
 const A: &str = include_str!("../../../tests/conformance/mail-security/smime-certs/a.pem");
@@ -46,7 +45,7 @@ async fn removed_anchor_stops_being_trusted_after_listen_reconnect() {
         )
         .await
         .unwrap();
-    let worker = ScopedExecutor::from_dsn(&db.dsn, 4).unwrap();
+    let exec = setjoin_pg::AppPool::from_dsn(&db.dsn, 4).unwrap();
     let cache = Arc::new(TrustCache::new());
     let listener = Arc::new(SmimeTrustListener::new(cache.clone(), db.dsn.clone()));
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
@@ -55,7 +54,7 @@ async fn removed_anchor_stops_being_trusted_after_listen_reconnect() {
     }));
     until("listener connects", || listener.listening()).await;
 
-    assert!(cache.pool_for(&worker, X).await.trusts(&fingerprint));
+    assert!(cache.pool_for(&exec, X).await.trusts(&fingerprint));
     assert_eq!(
         cache.cached_domains(),
         1,
@@ -74,19 +73,19 @@ async fn removed_anchor_stops_being_trusted_after_listen_reconnect() {
         .unwrap();
     until("listener notices the loss", || !listener.listening()).await;
     // A lookup while deaf must not leave a cached pool behind.
-    assert!(cache.pool_for(&worker, X).await.trusts(&fingerprint));
+    assert!(cache.pool_for(&exec, X).await.trusts(&fingerprint));
     // Removed while the subscription is down: no notification can announce it.
     owner
         .batch_execute("DELETE FROM smime_trust_anchors")
         .await
         .unwrap();
     assert!(
-        !cache.pool_for(&worker, X).await.trusts(&fingerprint),
+        !cache.pool_for(&exec, X).await.trusts(&fingerprint),
         "a removed anchor stayed trusted while the listener was disconnected"
     );
     until("listener reconnects", || listener.listening()).await;
     assert!(
-        !cache.pool_for(&worker, X).await.trusts(&fingerprint),
+        !cache.pool_for(&exec, X).await.trusts(&fingerprint),
         "a removed anchor stayed trusted after the reconnect"
     );
     let _ = stop.send(());

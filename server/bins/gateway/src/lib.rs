@@ -10,6 +10,23 @@
 //! on an owned HTTPS descriptor. ALPN selects h2 or HTTP/1.1. Upgrades and
 //! streaming responses remain supported within Go's listener deadlines;
 //! upgraded sessions retain their application-owned lifetime.
+//!
+//! The gateway cannot mint an administrator from raw identity fields even
+//! when its authz dependency enables pg principal construction.
+//! ```compile_fail
+//! use setjoin_contracts::ids::{ActorId, Generation};
+//! fn issue(actor: ActorId) -> setjoin_pg::VerifiedAdmin {
+//!     setjoin_pg::mint::admin(actor, Generation(1))
+//! }
+//! ```
+//!
+//! The mint witness is private to the packages that establish authority.
+//! ```compile_fail,E0433
+//! use setjoin_contracts::ids::{ActorId, Generation};
+//! fn issue(actor: ActorId) -> setjoin_pg::VerifiedAdmin {
+//!     setjoin_pg::mint::admin(setjoin_pg_mint::AUTHORITY, actor, Generation(1))
+//! }
+//! ```
 
 pub mod acme;
 pub mod activation;

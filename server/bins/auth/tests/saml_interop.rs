@@ -295,8 +295,7 @@ async fn simplesamlphp_sp_initiated_link_then_login_end_to_end() {
     .unwrap();
     let mut config = flows::config().unwrap();
     config.issuer = "mailserver".into();
-    let exec =
-        setjoin_pg::ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).unwrap();
+    let exec = setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).unwrap();
     let auth = Arc::new(AuthServer::load(exec, config).await.unwrap());
     let sp_addr = sp_listener.local_addr().unwrap();
     let (stop, rx) = oneshot::channel::<()>();

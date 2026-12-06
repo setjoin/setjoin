@@ -210,7 +210,8 @@ async fn wave7c_177_nul_password_csv_canonical_and_app_password_db_error(
 
     let exec = common::patient_exec(db.app.as_deref().unwrap_or(&db.dsn), 4)?
         .with_audit_keys("22".repeat(32), String::new());
-    let worker = common::patient_exec(&db.dsn, 4)?.with_audit_keys("22".repeat(32), String::new());
+    let worker =
+        common::patient_worker(&db.dsn, 4)?.with_audit_keys("22".repeat(32), String::new());
     let dispatcher = setjoin_gateway::webhook::Dispatcher::unguarded_for_tests(
         setjoin_pg::WorkerPool::from_dsn(&db.dsn, 4)?,
         None,

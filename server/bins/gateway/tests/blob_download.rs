@@ -8,7 +8,6 @@ use setjoin_gateway::{
     recovery_worker::S3Store,
     Body, BoxFuture, Config, Gateway, Intercept, RequestContext, RouteTable, TrustedProxies,
 };
-use setjoin_pg::ScopedExecutor;
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
@@ -221,8 +220,8 @@ async fn run_case(case: Case, status_mutant: bool) -> Result<(), common::BoxErro
             if db.dsn.contains("options="){return Err("mutant DSN already has options".into());}
             format!("{}{}options=-csearch_path%3D{schema}%2Cpublic",db.dsn,if db.dsn.contains('?'){'&'}else{'?'})
         }else if ownership_fails{"host=127.0.0.1 port=1 user=none dbname=none connect_timeout=1".into()}else{db.dsn.clone()};
-        let adapter = BlobRoute(Arc::new({ let __tx_app = ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4)
-                .map_err(|e| e.0)?; let __tx_worker = ScopedExecutor::from_dsn(&worker_dsn, 4).map_err(|e| e.0)?; BlobCommands { tx_factory: crate::common::tx_factory_with(&__tx_app, &__tx_worker),
+        let adapter = BlobRoute(Arc::new({ let __tx_app = setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4)
+                .map_err(|e| e.0)?; let __tx_worker = setjoin_pg::WorkerPool::from_dsn(&worker_dsn, 4).map_err(|e| e.0)?; BlobCommands { tx_factory: crate::common::tx_factory_with(&__tx_app, &__tx_worker),
             exec: __tx_app,
             worker_exec: __tx_worker,
             keys: common::recovery_keys(),

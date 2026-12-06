@@ -20,12 +20,10 @@ except ModuleNotFoundError:
 # Authorized crates that may enable privileged `setjoin-pg` Cargo features.
 MINT_FEATURE_ALLOWLIST = {
     "setjoin-authz",
-    "setjoin-gateway",
-    "setjoin-auth",
-    "setjoind",
     "setjoin-pg",
 }
 WORKER_POOL_FEATURE_ALLOWLIST = {
+    "setjoin-boot",
     "setjoin-gateway",
     "setjoin-auth",
     "setjoind",
@@ -125,6 +123,18 @@ def scan_in_process_sources(root: pathlib.Path, errors: list[str]) -> None:
                     break
 
 
+def scan_mint_exports(root: pathlib.Path, errors: list[str]) -> None:
+    for crate in ("authz", "pg"):
+        for source in (root / "crates" / crate / "src").rglob("*.rs"):
+            code = strip_rust_comments(source.read_text(encoding="utf-8"))
+            if re.search(
+                r"\bpub\s+(?:use|extern\s+crate)\s+[^;]*\bsetjoin_pg_mint\b", code
+            ):
+                errors.append(
+                    f"forbidden pg mint witness reexport in {source.relative_to(root)}"
+                )
+
+
 def scan_domain_sources(root: pathlib.Path, errors: list[str]) -> None:
     domains_dir = root / "crates/domains"
     if not domains_dir.is_dir():
@@ -182,7 +192,7 @@ try:
     errors: list[str] = []
     for package in metadata["packages"]:
         if package["source"] is None and package["id"] not in members:
-            errors.append(f'non-workspace path: {package["name"]}')
+            errors.append(f"non-workspace path: {package['name']}")
     if tomllib is not None:
         with (root / "Cargo.toml").open("rb") as manifest_file:
             manifest = tomllib.load(manifest_file)
@@ -228,20 +238,26 @@ try:
         for dependency in package["dependencies"]:
             path = dependency.get("path")
             if path and pathlib.Path(path).resolve() not in workspace_paths:
-                errors.append(f'non-workspace path: {pkg_name} -> {dependency["name"]}')
+                errors.append(f"non-workspace path: {pkg_name} -> {dependency['name']}")
             dep_name = dependency["name"]
             if is_domain and dep_name in ("deadpool-postgres", "deadpool"):
                 errors.append(
                     "forbidden pool dependency in domain crate: "
                     f"{pkg_name} -> {dep_name}"
                 )
+            if dep_name == "setjoin-pg-mint" and pkg_name not in MINT_FEATURE_ALLOWLIST:
+                errors.append(f"forbidden pg mint witness dependency in {pkg_name}")
             if dep_name == "setjoin-pg":
                 declared_features = set(dependency.get("features") or [])
-                if (
-                    "mint" in declared_features
-                    and pkg_name not in MINT_FEATURE_ALLOWLIST
+                if "mint" in declared_features and not (
+                    pkg_name == "setjoin-authz"
+                    or (pkg_name == "setjoin-pg" and dependency.get("kind") == "dev")
                 ):
                     errors.append(f'forbidden setjoin-pg feature "mint" in {pkg_name}')
+                if "operator" in declared_features and pkg_name != "setjoin-mailctl":
+                    errors.append(
+                        f'forbidden setjoin-pg feature "operator" in {pkg_name}'
+                    )
                 if (
                     "worker-pool" in declared_features
                     and pkg_name not in WORKER_POOL_FEATURE_ALLOWLIST
@@ -261,14 +277,36 @@ try:
                     )
             if dep_name == "setjoin-workqueue":
                 declared_features = set(dependency.get("features") or [])
+                if "operator" in declared_features and not (
+                    pkg_name == "setjoin-mailctl"
+                    or (
+                        pkg_name == "setjoin-workqueue"
+                        and dependency.get("kind") == "dev"
+                    )
+                ):
+                    errors.append(
+                        f'forbidden setjoin-workqueue feature "operator" in {pkg_name}'
+                    )
                 if (
                     "worker" in declared_features
                     and pkg_name not in WORKQUEUE_WORKER_ALLOWLIST
                 ):
                     errors.append(
-                        'forbidden setjoin-workqueue feature "worker" '
-                        f"in {pkg_name}"
+                        f'forbidden setjoin-workqueue feature "worker" in {pkg_name}'
                     )
+        if pkg_name == "setjoin-pg":
+            features = package.get("features") or {}
+            pending = list(features.get("default") or [])
+            seen = set()
+            while pending:
+                feature = pending.pop()
+                if feature in ("mint", "operator"):
+                    errors.append(
+                        f'forbidden default feature "{feature}" in setjoin-pg'
+                    )
+                if feature not in seen:
+                    seen.add(feature)
+                    pending.extend(features.get(feature, []))
         # Never allow setjoin-identity to enable in-process-authority by default.
         if pkg_name == "setjoin-identity":
             features_map = package.get("features") or {}
@@ -292,9 +330,9 @@ try:
             pending_feats = list(features_map.get("default") or [])
             while pending_feats:
                 feat = pending_feats.pop()
-                if feat == "worker":
+                if feat in ("worker", "operator"):
                     errors.append(
-                        'forbidden default feature "worker" in setjoin-workqueue'
+                        f'forbidden default feature "{feat}" in setjoin-workqueue'
                     )
                     break
                 if feat not in seen_feats and feat in features_map:
@@ -304,9 +342,18 @@ try:
         for feat_name, feat_deps in (package.get("features") or {}).items():
             for dep_spec in feat_deps:
                 for pg_key in pg_keys:
+                    if dep_spec in (
+                        f"{pg_key}/operator",
+                        f"{pg_key}?/operator",
+                    ) and not (
+                        pkg_name == "setjoin-workqueue" and feat_name == "operator"
+                    ):
+                        errors.append(
+                            f'forbidden setjoin-pg feature "operator" forwarded by {pkg_name}'
+                        )
                     if (
                         dep_spec in (f"{pg_key}/mint", f"{pg_key}?/mint")
-                        and pkg_name not in MINT_FEATURE_ALLOWLIST
+                        and pkg_name != "setjoin-authz"
                     ):
                         errors.append(
                             'forbidden setjoin-pg feature "mint" '
@@ -335,6 +382,10 @@ try:
                             f"forwarded by {pkg_name} ({feat_name})"
                         )
                 for wq_key in workqueue_keys:
+                    if dep_spec in (f"{wq_key}/operator", f"{wq_key}?/operator"):
+                        errors.append(
+                            f'forbidden setjoin-workqueue feature "operator" forwarded by {pkg_name}'
+                        )
                     if (
                         dep_spec
                         in (
@@ -364,13 +415,14 @@ try:
                 target = dependency["pkg"]
                 if target in families and target != origin:
                     errors.append(
-                        f'{families[origin]["name"]} -> {families[target]["name"]}'
+                        f"{families[origin]['name']} -> {families[target]['name']}"
                     )
                 if target not in seen:
                     seen.add(target)
                     pending.append(target)
 
     scan_domain_sources(root, errors)
+    scan_mint_exports(root, errors)
     scan_in_process_sources(root, errors)
 
     if errors:

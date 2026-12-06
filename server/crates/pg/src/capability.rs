@@ -133,14 +133,15 @@
 use crate::{
     auth::AuditKeys,
     command::{operation_hex, OperationLookup, ReceiptCommand},
-    executor::{ConfigError, Param, Timeouts},
     outcome::{commit_failure_observation, CommandOutcome, Rejection, StatementFailure},
     pipeline::{
         build_begin_sql, build_begin_sql_with_idle_timeout, execute_read_pipeline,
         execute_write_pipeline, pre_encode_params, EncodedStep, Preamble,
     },
-    pool::{ManagedLease, PlanCacheHint, PreparedStatementMode, SetjoinPool},
-    statement::{admit, admit_select},
+    pool::{
+        ConfigError, ManagedLease, PlanCacheHint, PreparedStatementMode, SetjoinPool, Timeouts,
+    },
+    statement::{admit, admit_select, Param},
 };
 use futures_util::TryStreamExt;
 use setjoin_contracts::{
@@ -231,7 +232,7 @@ impl sealed::AuditState for Audited {}
 // Verified principal tokens (constructible ONLY via `setjoin_pg::mint`)
 // ---------------------------------------------------------------------------
 
-/// Verified mailbox authority minted by `setjoin-authz` / composition root.
+/// Verified mailbox authority minted by `setjoin-authz`.
 ///
 /// Supports delegated mailboxes where `actor != mailbox_owner`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -268,7 +269,7 @@ impl VerifiedMailbox {
     }
 }
 
-/// Verified mailbox-less user authority minted by `setjoin-authz` / composition root.
+/// Verified mailbox-less user authority minted by `setjoin-authz`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifiedUser {
     actor: ActorId,
@@ -298,7 +299,7 @@ impl VerifiedUser {
     }
 }
 
-/// Verified admin authority minted by `setjoin-authz` / composition root.
+/// Verified admin authority minted by `setjoin-authz`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifiedAdmin {
     actor: ActorId,
@@ -323,8 +324,7 @@ impl VerifiedAdmin {
     }
 }
 
-/// Principal minting boundary. Gated behind the `mint` Cargo feature, which is
-/// enabled ONLY on `setjoin-authz` and composition-root binaries.
+/// Only authz and pg tests can supply the private dependency witness.
 #[cfg(feature = "mint")]
 pub mod mint {
     use super::{VerifiedAdmin, VerifiedMailbox, VerifiedUser};
@@ -332,6 +332,7 @@ pub mod mint {
 
     /// Mint a verified mailbox principal from authenticated session / grant state.
     pub const fn mailbox(
+        _authority: setjoin_pg_mint::MintAuthority,
         actor: ActorId,
         mailbox: MailboxId,
         generation: Generation,
@@ -346,6 +347,7 @@ pub mod mint {
 
     /// Mint a verified agent-attributed mailbox principal strictly from `PolicyGate` (`ProtocolSurface::Agent`).
     pub const fn agent_mailbox(
+        _authority: setjoin_pg_mint::MintAuthority,
         actor: ActorId,
         mailbox: MailboxId,
         generation: Generation,
@@ -360,7 +362,11 @@ pub mod mint {
     }
 
     /// Mint a verified mailbox-less user principal from authenticated session state.
-    pub const fn user(actor: ActorId, generation: Generation) -> VerifiedUser {
+    pub const fn user(
+        _authority: setjoin_pg_mint::MintAuthority,
+        actor: ActorId,
+        generation: Generation,
+    ) -> VerifiedUser {
         VerifiedUser {
             actor,
             generation,
@@ -370,6 +376,7 @@ pub mod mint {
 
     /// Mint a verified agent-attributed user principal strictly from `PolicyGate` (`ProtocolSurface::Agent`).
     pub const fn agent_user(
+        _authority: setjoin_pg_mint::MintAuthority,
         actor: ActorId,
         generation: Generation,
         grant_id: String,
@@ -382,7 +389,11 @@ pub mod mint {
     }
 
     /// Mint a verified admin principal after role/permission verification.
-    pub const fn admin(actor: ActorId, generation: Generation) -> VerifiedAdmin {
+    pub const fn admin(
+        _authority: setjoin_pg_mint::MintAuthority,
+        actor: ActorId,
+        generation: Generation,
+    ) -> VerifiedAdmin {
         VerifiedAdmin { actor, generation }
     }
 }
@@ -2194,18 +2205,6 @@ pub struct AppPool {
 }
 
 impl AppPool {
-    pub(crate) fn from_parts(
-        pool: SetjoinPool,
-        audit_keys: Option<Arc<AuditKeys>>,
-        effect_sem: Arc<Semaphore>,
-    ) -> Self {
-        Self {
-            pool,
-            audit_keys,
-            effect_sem,
-        }
-    }
-
     #[cfg(test)]
     pub(crate) fn effect_sem(&self) -> &Arc<Semaphore> {
         &self.effect_sem
@@ -2273,6 +2272,21 @@ impl AppPool {
         self.run_autocommit_statement(
             "SELECT audit_write($1,'app_blocked','app',NULL,NULL,NULL,NULL::inet,$2,'routine')",
             &[(&actor, Type::INT8), (&app, Type::TEXT)],
+        )
+        .await
+    }
+
+    /// Record an independent best-effort `app_blocked` audit row with client IP.
+    pub async fn audit_app_blocked(
+        &self,
+        principal: &VerifiedUser,
+        app: &str,
+        ip: &str,
+    ) -> Result<(), StatementFailure> {
+        let actor = principal.actor.get();
+        self.run_autocommit_statement(
+            "SELECT audit_write($1,'app_blocked','app',NULL,NULL,NULL,$2::text::inet,$3,'routine')",
+            &[(&actor, Type::INT8), (&ip, Type::TEXT), (&app, Type::TEXT)],
         )
         .await
     }
@@ -3677,7 +3691,7 @@ impl WorkerAuthInner {
         }
     }
 
-    pub(crate) async fn run_protocol_tx<T, D>(
+    pub async fn run_protocol_tx<T, D>(
         &self,
         sql: &'static str,
         params: &[Param<'_>],
@@ -4760,20 +4774,63 @@ pub struct WorkerPool {
 #[cfg(feature = "worker-pool")]
 pub const MAX_BOUNDED_WORKER_TIMEOUT: Duration = Duration::from_secs(600);
 
+/// Holds a session-level PostgreSQL advisory lock until explicit release or
+/// loss of the dedicated backend connection (#548).
 #[cfg(feature = "worker-pool")]
-impl WorkerPool {
-    pub(crate) fn from_parts(
-        pool: SetjoinPool,
-        dsn: Option<Arc<str>>,
-        audit_keys: Option<Arc<AuditKeys>>,
-    ) -> Self {
-        Self {
-            pool,
-            dsn,
-            audit_keys,
-        }
+#[derive(Clone)]
+pub struct WorkerSessionLock {
+    inner: Arc<WorkerSessionLockInner>,
+}
+
+#[cfg(feature = "worker-pool")]
+struct WorkerSessionLockInner {
+    key: String,
+    client: tokio_postgres::Client,
+    driver: tokio::sync::Mutex<tokio::task::JoinHandle<Result<(), tokio_postgres::Error>>>,
+}
+
+#[cfg(feature = "worker-pool")]
+impl WorkerSessionLock {
+    /// Confirm the backend retaining the session lock is still reachable.
+    pub async fn ensure_connected(&self) -> Result<(), String> {
+        self.inner
+            .client
+            .query_typed("SELECT 1", &[])
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(())
     }
 
+    /// Resolves if the backend holding the session lock disconnects.
+    pub async fn connection_lost(&self) {
+        let _ = (&mut *self.inner.driver.lock().await).await;
+    }
+
+    /// Explicitly unlock the advisory lock and close the session connection.
+    pub async fn release(self) -> Result<(), String> {
+        let inner = Arc::try_unwrap(self.inner)
+            .map_err(|_| "cannot release a session lock while workers hold clones".to_owned())?;
+        inner
+            .client
+            .query_typed(
+                "SELECT pg_advisory_unlock(hashtextextended($1, 0))",
+                &[(&inner.key, Type::TEXT)],
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        drop(inner.client);
+        inner
+            .driver
+            .into_inner()
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+}
+
+#[cfg(feature = "worker-pool")]
+impl WorkerPool {
     pub fn from_dsn(dsn: &str, max_size: usize) -> Result<Self, ConfigError> {
         Self::from_dsn_with(dsn, max_size, Timeouts::resolved())
     }
@@ -4855,17 +4912,38 @@ impl WorkerPool {
     /// (`pg_try_advisory_lock(hashtextextended($1, 0))`) on a dedicated
     /// connection using this pool's worker DSN, returning `None` when another
     /// session already holds the key.
-    pub async fn try_session_lock(
-        &self,
-        key: &str,
-    ) -> Result<Option<crate::workers::SingletonLease>, String> {
+    pub async fn try_session_lock(&self, key: &str) -> Result<Option<WorkerSessionLock>, String> {
         let dsn = self
             .dsn
             .as_deref()
             .ok_or_else(|| "worker pool has no DSN configured".to_owned())?;
-        crate::workers::try_session_lock_dsn(dsn, key.to_owned())
+        let config: tokio_postgres::Config = dsn
+            .parse()
+            .map_err(|e: tokio_postgres::Error| e.to_string())?;
+        let (client, connection) = config
+            .connect(tokio_postgres::NoTls)
             .await
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        let driver = tokio::spawn(connection);
+        let rows = client
+            .query_typed(
+                "SELECT pg_try_advisory_lock(hashtextextended($1, 0))",
+                &[(&key, Type::TEXT)],
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        if !rows[0].get::<_, bool>(0) {
+            drop(client);
+            let _ = driver.await;
+            return Ok(None);
+        }
+        Ok(Some(WorkerSessionLock {
+            inner: Arc::new(WorkerSessionLockInner {
+                key: key.to_owned(),
+                client,
+                driver: tokio::sync::Mutex::new(driver),
+            }),
+        }))
     }
 
     /// Derive a narrow, capability-gated [`AdminWorkerPool`] sharing this

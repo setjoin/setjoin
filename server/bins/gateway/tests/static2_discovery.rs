@@ -326,7 +326,7 @@ async fn observe(db: &Db, name: &str, record: bool) -> Result<(), BoxError> {
             &peer.ca,
         )?;
         RouteTable::proxy_all().with(setjoin_gateway::surface::SurfaceRoute {
-            tx_factory: crate::common::tx_factory_with(&exec, &None::<setjoin_pg::ScopedExecutor>),
+            tx_factory: crate::common::tx_factory_with(&exec, &None::<setjoin_pg::WorkerPool>),
             discovery: Some(Arc::new(discovery)),
             exec,
             worker: None,

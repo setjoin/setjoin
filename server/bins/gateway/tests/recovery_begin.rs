@@ -9,7 +9,6 @@ use setjoin_gateway::{
     recovery_begin::{BeginRoute, ReceiptKeys},
     Config, Gateway, RouteTable, TrustedProxies,
 };
-use setjoin_pg::ScopedExecutor;
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
@@ -54,7 +53,7 @@ async fn run_case(case: &str, mutant: bool) -> Result<(), common::BoxError> {
  let body=if case=="mixed-case"{body.replace("\"sessionId\"","\"SeSsIoNiD\"")}else if case=="duplicate-null"{body.replace(&format!("\"sessionId\":\"{session}\""),&format!("\"SESSIONID\":\"invalid\",\"sEsSiOnId\":\"{session}\",\"sessionid\":null"))}else{body};
  let endpoint=common::fake_upstream(|_|async{Response::new(common::full(""))}).await;let oracle=common::go_oracle::start(&db,endpoint).await?;let recording=oracle.is_some();
  use ring::signature::KeyPair;
- let route=BeginRoute(Arc::new({ let __tx_app = ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn),4).map_err(|e|e.0)?; let __tx_worker = ScopedExecutor::from_dsn(&db.dsn,4).map_err(|e|e.0)?; RecoveryCommands { tx_factory: crate::common::tx_factory_with(&__tx_app, &__tx_worker),exec: __tx_app,worker_exec: __tx_worker,keys:common::recovery_keys(),issuer:"mailserver".into(),denylist:None,control_plane_ready:true,store:Some(Arc::new(setjoin_gateway::recovery_worker::S3Store::new(&format!("http://{endpoint}"),"mailblobs","test-access","test-secret")?))} }),Some(Arc::new(ReceiptKeys::single("blobs1-test-continuity",key.public_key().as_ref().to_vec()))));
+ let route=BeginRoute(Arc::new({ let __tx_app = setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn),4).map_err(|e|e.0)?; let __tx_worker = setjoin_pg::WorkerPool::from_dsn(&db.dsn,4).map_err(|e|e.0)?; RecoveryCommands { tx_factory: crate::common::tx_factory_with(&__tx_app, &__tx_worker),exec: __tx_app,worker_exec: __tx_worker,keys:common::recovery_keys(),issuer:"mailserver".into(),denylist:None,control_plane_ready:true,store:Some(Arc::new(setjoin_gateway::recovery_worker::S3Store::new(&format!("http://{endpoint}"),"mailblobs","test-access","test-secret")?))} }),Some(Arc::new(ReceiptKeys::single("blobs1-test-continuity",key.public_key().as_ref().to_vec()))));
  let mut inv:Value=serde_json::from_str(include_str!("../route-inventory.json"))?;let r=inv["routes"].as_array_mut().unwrap().iter_mut().find(|r|r["method"]=="POST"&&r["path"]=="/recovery/uploads").unwrap();r["state"]=json!("ON");r["upstream"]=json!("local-rust");
  let gateway=Gateway::new(Config{upstream:oracle.as_ref().map(|o|format!("http://{}",o.address).parse()).transpose()?,trusted_proxies:TrustedProxies::parse("")?,upstream_header_timeout:setjoin_gateway::proxy::DEFAULT_HEADER_TIMEOUT,edge_limit:None},if recording{RouteTable::proxy_all()}else if mutant{RouteTable::proxy_all().with(ChangedStatus(route))}else{RouteTable::proxy_all().with(route)})?.with_inventory(&inv.to_string())?;
  let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await?;let address=listener.local_addr()?;let server=tokio::spawn(gateway.serve(listener));

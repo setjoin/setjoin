@@ -354,7 +354,7 @@ class FamilyIsolation(unittest.TestCase):
                 '[package]\nname = "setjoin-gateway"\nversion = "0.1.0"\n'
                 "[dependencies]\n"
                 'setjoin-pg = { path = "../../crates/pg", '
-                'features = ["mint", "worker-pool"] }\n'
+                'features = ["worker-pool"] }\n'
             )
             (root / "Cargo.toml").write_text(
                 '[workspace]\nresolver = "2"\n'
@@ -366,6 +366,85 @@ class FamilyIsolation(unittest.TestCase):
                 text=True,
             )
             self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_binaries_cannot_enable_setjoin_pg_mint_feature(self):
+        for pkg_dir, pkg_name in (
+            ("bins/gateway", "setjoin-gateway"),
+            ("bins/auth", "setjoin-auth"),
+            ("bins/setjoind", "setjoind"),
+        ):
+            with (
+                self.subTest(pkg=pkg_name),
+                tempfile.TemporaryDirectory(prefix="gofree-t1-bin-mint-") as tmp,
+            ):
+                root = pathlib.Path(tmp)
+                pg = root / "crates/pg"
+                (pg / "src").mkdir(parents=True)
+                (pg / "src/lib.rs").write_text("")
+                (pg / "Cargo.toml").write_text(
+                    '[package]\nname = "setjoin-pg"\nversion = "0.1.0"\n'
+                    "[features]\nmint = []\nworker-pool = []\n"
+                )
+                bin_crate = root / pkg_dir
+                (bin_crate / "src").mkdir(parents=True)
+                (bin_crate / "src/lib.rs").write_text("")
+                (bin_crate / "Cargo.toml").write_text(
+                    f'[package]\nname = "{pkg_name}"\nversion = "0.1.0"\n'
+                    "[dependencies]\n"
+                    'setjoin-pg = { path = "../../crates/pg", '
+                    'features = ["mint", "worker-pool"] }\n'
+                )
+                (root / "Cargo.toml").write_text(
+                    '[workspace]\nresolver = "2"\n'
+                    f'members = ["crates/pg", "{pkg_dir}"]\n'
+                )
+                result = subprocess.run(
+                    ["python3", str(GUARD), str(root)],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(
+                    f'forbidden setjoin-pg feature "mint" in {pkg_name}',
+                    result.stderr,
+                )
+
+    def test_mint_witness_is_private_to_authz_and_pg(self):
+        with tempfile.TemporaryDirectory(prefix="pg-mint-witness-") as tmp:
+            root = pathlib.Path(tmp)
+            (root / "Cargo.toml").write_text(
+                '[workspace]\nresolver = "2"\nmembers = ["crates/*", "bins/*"]\n'
+            )
+            for path, name in (
+                ("crates/pg-mint", "setjoin-pg-mint"),
+                ("crates/pg", "setjoin-pg"),
+                ("bins/gateway", "setjoin-gateway"),
+            ):
+                package = root / path
+                (package / "src").mkdir(parents=True)
+                (package / "src/lib.rs").write_text("")
+                (package / "Cargo.toml").write_text(
+                    f'[package]\nname = "{name}"\nversion = "0.1.0"\n'
+                )
+            with (root / "bins/gateway/Cargo.toml").open("a") as manifest:
+                manifest.write(
+                    "[dev-dependencies]\n"
+                    'marker = { package = "setjoin-pg-mint", path = "../../crates/pg-mint" }\n'
+                )
+            (root / "crates/pg/src/lib.rs").write_text(
+                "pub use setjoin_pg_mint::AUTHORITY as token;"
+            )
+            result = subprocess.run(
+                ["python3", str(GUARD), str(root)], capture_output=True, text=True
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(
+                "forbidden pg mint witness dependency in setjoin-gateway", result.stderr
+            )
+            self.assertIn(
+                "forbidden pg mint witness reexport in crates/pg/src/lib.rs",
+                result.stderr,
+            )
 
     def test_domain_source_bans_mint_pools_and_new_legacy_entrypoints(self):
         cases = [
@@ -667,8 +746,7 @@ class FamilyIsolation(unittest.TestCase):
                     f"[features]\n{features_toml}"
                 )
                 (root / "Cargo.toml").write_text(
-                    '[workspace]\nresolver = "2"\n'
-                    'members = ["crates/workqueue"]\n'
+                    '[workspace]\nresolver = "2"\nmembers = ["crates/workqueue"]\n'
                 )
                 result = subprocess.run(
                     ["python3", str(GUARD), str(root)],
@@ -728,14 +806,26 @@ class FamilyIsolation(unittest.TestCase):
     def test_domain_crates_cannot_reference_scoped_executor_in_src_or_tests(self):
         cases = (
             ("src/lib.rs", "ScopedExecutor", "use setjoin_pg::ScopedExecutor;\n"),
-            ("src/lib.rs", "ScopedExecutor", "pub fn leak(_exec: &ScopedExecutor) {}\n"),
-            ("tests/integration.rs", "ScopedExecutor", "use setjoin_pg::ScopedExecutor;\n"),
+            (
+                "src/lib.rs",
+                "ScopedExecutor",
+                "pub fn leak(_exec: &ScopedExecutor) {}\n",
+            ),
             (
                 "tests/integration.rs",
                 "ScopedExecutor",
-                "fn helper() { let _ = ScopedExecutor::from_dsn(\"\", 1); }\n",
+                "use setjoin_pg::ScopedExecutor;\n",
             ),
-            ("src/lib.rs", "WorkerDatabase", "use setjoin_pg::workers::WorkerDatabase;\n"),
+            (
+                "tests/integration.rs",
+                "ScopedExecutor",
+                'fn helper() { let _ = ScopedExecutor::from_dsn("", 1); }\n',
+            ),
+            (
+                "src/lib.rs",
+                "WorkerDatabase",
+                "use setjoin_pg::workers::WorkerDatabase;\n",
+            ),
             ("src/lib.rs", "WorkerDatabase", "pub fn leak(_db: &WorkerDatabase) {}\n"),
             (
                 "tests/integration.rs",
@@ -745,12 +835,14 @@ class FamilyIsolation(unittest.TestCase):
             (
                 "tests/integration.rs",
                 "WorkerDatabase",
-                "fn helper() { let _ = WorkerDatabase::from_dsns(\"\", None); }\n",
+                'fn helper() { let _ = WorkerDatabase::from_dsns("", None); }\n',
             ),
         )
         for rel_file, expected_token, source in cases:
             with (
-                self.subTest(rel_file=rel_file, token=expected_token, source=source.strip()),
+                self.subTest(
+                    rel_file=rel_file, token=expected_token, source=source.strip()
+                ),
                 tempfile.TemporaryDirectory(prefix="gofree-t1-scoped-exec-") as tmp,
             ):
                 root = pathlib.Path(tmp)

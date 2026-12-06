@@ -6,11 +6,11 @@ use crate::{
 };
 use hyper::{Request, Response};
 use setjoin_authz::token::KeySource;
-use setjoin_pg::ScopedExecutor;
+use setjoin_pg::{AppPool, WorkerPool};
 use std::sync::Arc;
 pub struct F15Config<K: KeySource> {
-    pub exec: ScopedExecutor,
-    pub worker: ScopedExecutor,
+    pub exec: AppPool,
+    pub worker: WorkerPool,
     pub keys: Arc<K>,
     pub issuer: String,
     pub store: Option<Arc<S3Store>>,
@@ -18,8 +18,8 @@ pub struct F15Config<K: KeySource> {
 }
 impl<K: KeySource> F15Config<K> {
     pub fn from_env(
-        exec: ScopedExecutor,
-        worker: ScopedExecutor,
+        exec: AppPool,
+        worker: WorkerPool,
         tx_factory: setjoin_authz::principals::TxFactory,
         keys: Arc<K>,
         issuer: String,

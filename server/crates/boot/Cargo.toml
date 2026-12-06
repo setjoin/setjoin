@@ -6,7 +6,7 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
-setjoin-pg = { path = "../pg" }
+setjoin-pg = { path = "../pg", features = ["worker-pool"] }
 setjoin-schema = { path = "../schema" }
 serde_json = "=1.0.145"
 serde = { version = "=1.0.229", features = ["derive"] }

@@ -234,7 +234,7 @@ fn next_internal_op_id(user: i64) -> OperationId {
 
 async fn touch_app_password(app: &AppPool, actor: ActorId, token_hash: &str) {
     let user = actor.get();
-    let verified = setjoin_pg::mint::user(actor, Generation(1));
+    let verified = setjoin_pg::mint::user(setjoin_pg_mint::AUTHORITY, actor, Generation(1));
     let deadline = Instant::now() + Duration::from_secs(10);
     let op1 = next_internal_op_id(user);
     let env1 = CommandEnvelope {
@@ -277,9 +277,15 @@ async fn touch_app_password(app: &AppPool, actor: ActorId, token_hash: &str) {
         .await;
 }
 
-async fn upgrade_legacy_password(app: &AppPool, actor: ActorId, email: &str, old: &str, new: &str) {
+pub async fn upgrade_legacy_password(
+    app: &AppPool,
+    actor: ActorId,
+    email: &str,
+    old: &str,
+    new: &str,
+) {
     let user = actor.get();
-    let verified = setjoin_pg::mint::user(actor, Generation(1));
+    let verified = setjoin_pg::mint::user(setjoin_pg_mint::AUTHORITY, actor, Generation(1));
     let op = next_internal_op_id(user);
     let env = CommandEnvelope {
         operation: op,
@@ -353,7 +359,7 @@ async fn app_password(
     record_event(app, Some(user), "login", "app_password", email, None).await;
     // Go re-reads the enabled user; a vanished row fails the credential after
     // the success row was already written.
-    let verified = setjoin_pg::mint::user(actor, Generation(1));
+    let verified = setjoin_pg::mint::user(setjoin_pg_mint::AUTHORITY, actor, Generation(1));
     let rows = app
         .run_user_read_pipelined(
             &verified,
@@ -459,7 +465,7 @@ async fn not_guest(app: &AppPool, user: i64) -> bool {
     let Ok(actor) = setjoin_contracts::ids::ActorId::new(user) else {
         return false;
     };
-    let principal = setjoin_pg::mint::user(actor, Generation(1));
+    let principal = setjoin_pg::mint::user(setjoin_pg_mint::AUTHORITY, actor, Generation(1));
     app.run_user_read_pipelined(
         &principal,
         "SELECT is_guest_account($1)",

@@ -412,7 +412,7 @@ async fn run_unfurl(case: &str) -> Result<(), BoxError> {
     }
     let result=async{
   if std::env::var_os("GOFREE_RECORD_CHAT_WORKER").is_some(){record_unfurl(&db,peer,s3,message,&url,case=="dns_private").await?;}else{
-   let exec=setjoin_pg::ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn),1).map_err(|e|e.0)?.with_audit_keys("22".repeat(32),String::new());
+   let exec=setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn),1).map_err(|e|e.0)?.with_audit_keys("22".repeat(32),String::new());
    let mut headers=hyper::HeaderMap::new();headers.insert("host","mail.test".parse()?);headers.insert("origin","http://mail.test".parse()?);headers.insert("authorization",format!("Bearer {}",token(account.user)).parse()?);
    let actor=setjoin_authz::authorize_request(&exec,&common::recovery_keys(),"mailserver",&headers,"http").await.ok_or("verified worker actor")?;
    let factory=common::tx_factory(&exec,None);

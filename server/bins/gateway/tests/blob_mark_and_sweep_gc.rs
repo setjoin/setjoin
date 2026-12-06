@@ -12,7 +12,7 @@ use setjoin_gateway::{
     recovery_worker::{BlobDeleteOutcome, ObjectStore, S3Store},
     supervisor::worm::{BlobPromoteConsumer, BlobReapRetryConsumer, WormArmConsumer},
 };
-use setjoin_pg::{CommandOutcome, ScopedExecutor, Type, WorkerPool};
+use setjoin_pg::{AppPool, CommandOutcome, Type, WorkerPool};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashMap},
@@ -259,7 +259,7 @@ async fn cleanup_blob(owner: &tokio_postgres::Client, digest: &str) {
 }
 
 async fn authorize_user(
-    exec: &ScopedExecutor,
+    exec: &AppPool,
     user_id: i64,
 ) -> Result<setjoin_authz::Authorized, BoxError> {
     let mut headers = hyper::HeaderMap::new();
@@ -283,7 +283,7 @@ async fn authorize_user(
 
 async fn mint_user(
     factory: &setjoin_authz::principals::TxFactory,
-    exec: &ScopedExecutor,
+    exec: &AppPool,
     user_id: i64,
 ) -> Result<setjoin_authz::principals::UserPrincipal, BoxError> {
     let auth = authorize_user(exec, user_id).await?;
@@ -296,7 +296,7 @@ async fn mint_user(
 async fn mint_storage_admin(
     owner: &tokio_postgres::Client,
     factory: &setjoin_authz::principals::TxFactory,
-    exec: &ScopedExecutor,
+    exec: &AppPool,
     user_id: i64,
     label: &str,
 ) -> Result<(setjoin_authz::principals::AdminPermissionProof, i64), BoxError> {
@@ -341,10 +341,10 @@ async fn scenario_a_uploaders_block_on_advisory_lock_during_tx2b_s3_delete() -> 
     };
     let owner = db.connect().await?;
     let account = fixture::account(&owner, "blob-gc-race-a").await?;
-    let app_exec = ScopedExecutor::from_dsn(db.app_dsn(), 4)
+    let app_exec = setjoin_pg::AppPool::from_dsn(db.app_dsn(), 4)
         .map_err(|e| e.0)?
         .with_audit_keys("22".repeat(32), String::new());
-    let worker_exec = ScopedExecutor::from_dsn(db.worker_dsn(), 4)
+    let worker_exec = setjoin_pg::WorkerPool::from_dsn(db.worker_dsn(), 4)
         .map_err(|e| e.0)?
         .with_audit_keys("22".repeat(32), String::new());
     let app_factory = common::tx_factory(&app_exec, Some(&worker_exec));
@@ -417,13 +417,14 @@ async fn scenario_a_uploaders_block_on_advisory_lock_during_tx2b_s3_delete() -> 
                     );
                 }
                 "recovery_verify" => {
-                    worker_c
-                        .protocol_statement(
-                            "SELECT public.blob_gc_reactivate($1)",
-                            &[(&sha_u, Type::TEXT)],
-                        )
-                        .await
-                        .expect("recovery pre-put reactivate must succeed after Tx 2B commits");
+                    let mut tx = worker_c.begin_read_write().await.expect("begin_read_write");
+                    tx.execute(
+                        "SELECT public.blob_gc_reactivate($1)",
+                        &[(&sha_u, Type::TEXT)],
+                    )
+                    .await
+                    .expect("recovery pre-put reactivate must succeed after Tx 2B commits");
+                    tx.commit().await.expect("commit recovery_verify");
                 }
                 "reimport_blob" => {
                     let out = setjoin_platform::storage::reimport_blob(
@@ -508,10 +509,10 @@ async fn scenario_b_uploader_between_tx2a_and_tx2b_aborts_s3_delete() -> Result<
     };
     let owner = db.connect().await?;
     let account = fixture::account(&owner, "blob-gc-race-b").await?;
-    let app_exec = ScopedExecutor::from_dsn(db.app_dsn(), 4)
+    let app_exec = setjoin_pg::AppPool::from_dsn(db.app_dsn(), 4)
         .map_err(|e| e.0)?
         .with_audit_keys("22".repeat(32), String::new());
-    let worker_exec = ScopedExecutor::from_dsn(db.worker_dsn(), 4)
+    let worker_exec = setjoin_pg::WorkerPool::from_dsn(db.worker_dsn(), 4)
         .map_err(|e| e.0)?
         .with_audit_keys("22".repeat(32), String::new());
     let app_factory = common::tx_factory(&app_exec, Some(&worker_exec));
@@ -1238,7 +1239,7 @@ async fn stress_a_16_concurrent_dedup_uploads_racing_purging() -> Result<(), Box
     };
     let owner = db.connect().await?;
     let account = fixture::account(&owner, "blob-gc-stress-a").await?;
-    let app_exec = ScopedExecutor::from_dsn(db.app_dsn(), 16)
+    let app_exec = setjoin_pg::AppPool::from_dsn(db.app_dsn(), 16)
         .map_err(|e| e.0)?
         .with_audit_keys("22".repeat(32), String::new());
     let app_factory = common::tx_factory(&app_exec, None);
@@ -1754,7 +1755,7 @@ async fn stress_e_unversioned_timeout_reactivation_promote_verify_restores_canon
     };
     let owner = db.connect().await?;
     let account = fixture::account(&owner, "blob-gc-stress-e").await?;
-    let app_exec = ScopedExecutor::from_dsn(db.app_dsn(), 4)
+    let app_exec = setjoin_pg::AppPool::from_dsn(db.app_dsn(), 4)
         .map_err(|e| e.0)?
         .with_audit_keys("22".repeat(32), String::new());
     let app_factory = common::tx_factory(&app_exec, None);
@@ -1854,7 +1855,7 @@ async fn stress_f_post_commit_crash_promote_recover_restores_canonical() -> Resu
     };
     let owner = db.connect().await?;
     let account = fixture::account(&owner, "blob-gc-stress-f").await?;
-    let app_exec = ScopedExecutor::from_dsn(db.app_dsn(), 4)
+    let app_exec = setjoin_pg::AppPool::from_dsn(db.app_dsn(), 4)
         .map_err(|e| e.0)?
         .with_audit_keys("22".repeat(32), String::new());
     let app_factory = common::tx_factory(&app_exec, None);

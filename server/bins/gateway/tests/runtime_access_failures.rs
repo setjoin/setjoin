@@ -8,7 +8,6 @@ use setjoin_gateway::{
     runtime_access::RuntimeAccess, Body, BoxFuture, Config, Gateway, Intercept, RequestContext,
     RouteTable, TrustedProxies,
 };
-use setjoin_pg::ScopedExecutor;
 use std::sync::Arc;
 
 struct HealthyAdapter;
@@ -131,13 +130,12 @@ async fn run_fault(fault: &str, flag: &str) -> Result<(), common::BoxError> {
             "{app}{separator}options=-csearch_path%3Dauthzgates_runtime_fault%2Cpg_catalog"
         );
         let mut runtime = RuntimeAccess::new(
-            ScopedExecutor::from_dsn(&dsn, 2).map_err(|e| e.0)?,
+            setjoin_pg::AppPool::from_dsn(&dsn, 2).map_err(|e| e.0)?,
             Arc::new(common::recovery_keys()),
             "mailserver".into(),
         );
         if fault == "device-flags" {
             runtime = runtime.with_workers(
-                ScopedExecutor::from_dsn(&db.dsn, 2).map_err(|e| e.0)?,
                 setjoin_pg::WorkerPool::from_dsn(&db.dsn, 2).map_err(|e| e.0)?,
             );
         }
@@ -333,14 +331,11 @@ async fn lockdown_preserves_bound_device_for_conditional_access_and_verifies_ext
     let result = std::panic::AssertUnwindSafe(async {
         let runtime = Arc::new(
             RuntimeAccess::new(
-                ScopedExecutor::from_dsn(db.app_dsn(), 2).map_err(|e| e.0)?,
+                setjoin_pg::AppPool::from_dsn(db.app_dsn(), 2).map_err(|e| e.0)?,
                 Arc::new(common::recovery_keys()),
                 "mailserver".into(),
             )
-            .with_workers(
-                ScopedExecutor::from_dsn(db.worker_dsn(), 2).map_err(|e| e.0)?,
-                setjoin_pg::WorkerPool::from_dsn(db.worker_dsn(), 2).map_err(|e| e.0)?,
-            )
+            .with_workers(setjoin_pg::WorkerPool::from_dsn(db.worker_dsn(), 2).map_err(|e| e.0)?)
             .with_device_secret(
                 b"blobs1-test-jwt-secret-for-recording".to_vec(),
                 setjoin_config_secret::CryptoProfile::Standard,
@@ -542,14 +537,11 @@ async fn conditional_access_limited_web_projects_extension_and_invokes_hook(
     let result = std::panic::AssertUnwindSafe(async {
         let runtime = Arc::new(
             RuntimeAccess::new(
-                ScopedExecutor::from_dsn(db.app_dsn(), 2).map_err(|e| e.0)?,
+                setjoin_pg::AppPool::from_dsn(db.app_dsn(), 2).map_err(|e| e.0)?,
                 Arc::new(common::recovery_keys()),
                 "mailserver".into(),
             )
-            .with_workers(
-                ScopedExecutor::from_dsn(db.worker_dsn(), 2).map_err(|e| e.0)?,
-                setjoin_pg::WorkerPool::from_dsn(db.worker_dsn(), 2).map_err(|e| e.0)?,
-            )
+            .with_workers(setjoin_pg::WorkerPool::from_dsn(db.worker_dsn(), 2).map_err(|e| e.0)?)
             .with_limited_web_hook(Arc::new(move |r, limited| {
                 if limited {
                     hook_flag.store(true, Ordering::SeqCst);

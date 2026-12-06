@@ -17,7 +17,7 @@ type Client = tokio_postgres::Client;
 struct Env {
     c: Client,
     secret: String,
-    exec: setjoin_pg::ScopedExecutor,
+    pool: setjoin_pg::AppPool,
 }
 async fn env(case: &str) -> Option<Env> {
     let db = Db::for_case(case)?;
@@ -33,12 +33,11 @@ async fn env(case: &str) -> Option<Env> {
         "../../../tests/conformance/identity-login/keys.json"
     ))
     .unwrap();
-    let exec =
-        setjoin_pg::ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).unwrap();
+    let pool = setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).unwrap();
     Some(Env {
         c,
         secret: f["secret"].as_str().unwrap().into(),
-        exec,
+        pool,
     })
 }
 fn now() -> i64 {
@@ -71,7 +70,7 @@ async fn server(e: &Env, dsn: Option<&str>) -> AuthServer {
     if let Some(d) = dsn {
         cfg.dsn = d.into();
     }
-    AuthServer::load(e.exec.clone(), cfg).await.unwrap()
+    AuthServer::load(e.pool.clone(), cfg).await.unwrap()
 }
 fn post(
     path: &str,
@@ -119,7 +118,7 @@ async fn unknown_email_login_costs_a_password_hash_under_every_profile() {
         .await
         .unwrap();
         let time = |who: String| {
-            let exec = setjoin_pg::AuthDb::from_executors(e.exec.clone(), e.exec.clone());
+            let exec = setjoin_pg::AuthDb::app_only(e.pool.clone());
             async move {
                 let t = std::time::Instant::now();
                 let r = setjoin_identity::login::verify(&exec, &who, "wrong-Password1!", profile)
@@ -184,7 +183,7 @@ async fn oversized_password_and_internal_key_bodies_are_refused() {
     let mut cfg = Config::for_secret(e.secret.clone());
     cfg.worker_dsn = None;
     cfg.internal_api_key = "secfix3-internal-key".into();
-    let s = AuthServer::load(e.exec.clone(), cfg).await.unwrap();
+    let s = AuthServer::load(e.pool.clone(), cfg).await.unwrap();
     let flags: String = e.c.query_one("SELECT coalesce(jsonb_agg(to_jsonb(t)),'[]')::text FROM feature_toggles t WHERE key='feature.rate_limit'", &[]).await.unwrap().get(0);
     e.c.batch_execute("INSERT INTO feature_toggles(key,enabled) VALUES('feature.rate_limit',false) ON CONFLICT(key) DO UPDATE SET enabled=false").await.unwrap();
     let huge = format!("{{\"old_password\":\"{}\"}}", "a".repeat((1 << 20) + 16));
@@ -499,7 +498,7 @@ async fn drive_native_token_keeps_act_provenance() {
         &e.secret,
         json!({"uid":a.user,"email":"x@y","jti":"secfix3-drive-jti","act":4242}),
     );
-    let id = setjoin_authz::push::authenticate_drive(&e.exec, &keys, "mailserver", &t)
+    let id = setjoin_authz::push::authenticate_drive(&e.pool, &keys, "mailserver", &t)
         .await
         .ok()
         .unwrap();
@@ -525,7 +524,7 @@ async fn oversized_internal_key_json_introspect_returns_413() {
     let mut cfg = Config::for_secret(e.secret.clone());
     cfg.worker_dsn = None;
     cfg.internal_api_key = "secfix3-introspect-key".into();
-    let s = AuthServer::load(e.exec.clone(), cfg).await.unwrap();
+    let s = AuthServer::load(e.pool.clone(), cfg).await.unwrap();
 
     let valid = Request::post("/auth/introspect")
         .header("content-type", "application/json")

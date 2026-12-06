@@ -485,11 +485,11 @@ mod basic_tests {
             .collect()
     }
 
-    fn worker_tx(exec: &setjoin_pg::ScopedExecutor) -> setjoin_authz::principals::TxFactory {
+    fn worker_tx(exec: &setjoin_pg::AppPool) -> setjoin_authz::principals::TxFactory {
         let dsn = std::env::var("DB_WORKER_DSN")
             .or_else(|_| std::env::var("TEST_DB_DSN"))
             .unwrap_or_else(|_| std::env::var("DB_DSN").unwrap());
-        let worker = common::patient_exec(&dsn, 2).unwrap();
+        let worker = common::patient_worker(&dsn, 2).unwrap();
         common::tx_factory(exec, Some(&worker))
     }
 
@@ -497,7 +497,7 @@ mod basic_tests {
     where
         F: FnOnce(
             Arc<tokio_postgres::Client>,
-            setjoin_pg::ScopedExecutor,
+            setjoin_pg::AppPool,
             Arc<setjoin_authz::jwks::Jwks>,
             fixture::Account,
             String,
@@ -638,7 +638,7 @@ mod basic_tests {
                 )
                 .await?;
             let chain = Arc::new(setjoin_authz::auth_chain::Chain::default());
-            chain.reload(&exec.try_app_pool().unwrap()).await.unwrap();
+            chain.reload(&exec).await.unwrap();
             let threat = MockThreat::new(ThreatAction::Allow, std::time::Duration::ZERO);
             let tx = worker_tx(&exec);
             let route = CardDavRoute::new(exec, keys, "mailserver".into())
@@ -717,7 +717,7 @@ mod basic_tests {
                 )
                 .await?;
             let chain = Arc::new(setjoin_authz::auth_chain::Chain::default());
-            chain.reload(&exec.try_app_pool().unwrap()).await.unwrap();
+            chain.reload(&exec).await.unwrap();
             let threat = MockThreat::new(ThreatAction::Allow, std::time::Duration::ZERO);
             let route =
                 CardDavRoute::new(exec.clone(), keys.clone(), "mailserver".into()).with_basic_auth(
@@ -787,7 +787,7 @@ mod basic_tests {
                     &[],
                 )
                 .await?;
-            chain.reload(&exec.try_app_pool().unwrap()).await.unwrap();
+            chain.reload(&exec).await.unwrap();
             let (status, www, _) =
                 send_carddav(addr, "OPTIONS", Some(&basic_header(&email, app_token)), None).await?;
             assert_eq!(status, 401);
@@ -819,7 +819,7 @@ mod basic_tests {
                 )
                 .await?;
             let chain = Arc::new(setjoin_authz::auth_chain::Chain::default());
-            chain.reload(&exec.try_app_pool().unwrap()).await.unwrap();
+            chain.reload(&exec).await.unwrap();
 
             for (action, delay) in [
                 (ThreatAction::Reject, std::time::Duration::ZERO),
@@ -935,7 +935,7 @@ mod basic_tests {
             let worker_dsn = std::env::var("DB_WORKER_DSN")
                 .or_else(|_| std::env::var("TEST_DB_DSN"))?;
             let route = CardDavRoute::new(exec, keys, "mailserver".into())
-                .with_worker(common::patient_exec(&worker_dsn, 4)?);
+                .with_worker(common::patient_worker(&worker_dsn, 4)?);
             let (addr, server) = spawn_gateway(None, route).await?;
             let bearer = format!("Bearer {}", common::recovery_token(a.user));
             let call = |method: &'static str, uri: String, body: String, extra: Vec<(&'static str, String)>| {

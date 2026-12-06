@@ -8,15 +8,15 @@ use crate::{Body, BoxFuture, Intercept, RequestContext};
 use hyper::{Method, Request, Response};
 use serde::de::{MapAccess, Visitor};
 use setjoin_authz::token::KeySource;
-use setjoin_pg::{CommandOutcome, ScopedExecutor};
+use setjoin_pg::{AppPool, CommandOutcome, WorkerPool};
 use setjoin_platform::{config, system as db};
 use setjoin_platform::{features, health, welcome};
 use std::sync::Arc;
 use std::time::Instant;
 
 pub struct PlatformRoute<K: KeySource + 'static> {
-    pub exec: ScopedExecutor,
-    pub worker: Option<ScopedExecutor>,
+    pub exec: AppPool,
+    pub worker: Option<WorkerPool>,
     pub keys: Arc<K>,
     pub issuer: String,
     started: Instant,
@@ -47,17 +47,10 @@ impl Default for HealthState {
 }
 
 impl<K: KeySource + 'static> PlatformRoute<K> {
-    pub fn new(exec: ScopedExecutor, keys: Arc<K>, issuer: String) -> Self {
-        let app_pool = exec.app_pool();
-        let groups = Arc::new(setjoin_authz::groups::GroupResolver::new(app_pool.clone()));
-        let tx_factory = match exec.try_worker_pool() {
-            Some(wp) => setjoin_authz::principals::TxFactory::with_admin_pool(
-                app_pool,
-                wp.admin_pool(),
-                groups,
-            ),
-            None => setjoin_authz::principals::TxFactory::with_group_resolver(app_pool, groups),
-        };
+    pub fn new(exec: AppPool, keys: Arc<K>, issuer: String) -> Self {
+        let groups = Arc::new(setjoin_authz::groups::GroupResolver::new(exec.clone()));
+        let tx_factory =
+            setjoin_authz::principals::TxFactory::with_group_resolver(exec.clone(), groups);
         Self {
             exec,
             worker: None,
@@ -83,16 +76,14 @@ impl<K: KeySource + 'static> PlatformRoute<K> {
         self.tx_factory = tx_factory;
         self
     }
-    pub fn with_worker(mut self, worker: ScopedExecutor) -> Self {
-        if let Some(wp) = worker.try_worker_pool() {
-            let app_pool = self.tx_factory.app_pool().clone();
-            let groups = Arc::new(setjoin_authz::groups::GroupResolver::new(app_pool.clone()));
-            self.tx_factory = setjoin_authz::principals::TxFactory::with_admin_pool(
-                app_pool,
-                wp.admin_pool(),
-                groups,
-            );
-        }
+    pub fn with_worker(mut self, worker: WorkerPool) -> Self {
+        let app_pool = self.tx_factory.app_pool().clone();
+        let groups = Arc::new(setjoin_authz::groups::GroupResolver::new(app_pool.clone()));
+        self.tx_factory = setjoin_authz::principals::TxFactory::with_admin_pool(
+            app_pool,
+            worker.admin_pool(),
+            groups,
+        );
         self.worker = Some(worker);
         self
     }
@@ -572,7 +563,7 @@ fn is_group_b(what: Action) -> bool {
 /// What a group-1b handler needs from the request.
 struct Call<'a> {
     factory: &'a setjoin_authz::principals::TxFactory,
-    worker: &'a ScopedExecutor,
+    worker: Option<&'a WorkerPool>,
     user: &'a setjoin_authz::principals::UserPrincipal,
     admin: &'a setjoin_authz::principals::AdminPermissionProof,
     operation: [u8; 16],
@@ -1011,9 +1002,12 @@ async fn serve_b(
             if body.subject.is_empty() || body.body_text.is_empty() {
                 return call.error(400, "subject and plain-text body are required");
             }
+            let Some(worker) = call.worker else {
+                return call.error(500, "failed to send test email");
+            };
             let actor_id = user.user().get();
             match crate::mailboxes::worker_write_contract_family(
-                call.worker,
+                worker,
                 admin,
                 setjoin_platform::FAMILY,
                 "welcome_email_test_send",
@@ -1223,7 +1217,7 @@ impl<K: KeySource + 'static> Intercept for PlatformRoute<K> {
             if is_group_b(what) {
                 let call = Call {
                     factory: &factory,
-                    worker: worker.as_ref().unwrap_or(&exec),
+                    worker: worker.as_ref(),
                     user: &user_principal,
                     admin: &admin_proof,
                     operation,

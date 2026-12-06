@@ -1,9 +1,9 @@
 //! Pre-listener server initialization, preserving frozen Go's refusal classes
 //! while enforcing Wave 1.9 (#547) Release N+1 unconditional fail-closed
 //! least-privilege `FORCE RLS` posture.
-use setjoin_pg::rls_preflight::{inspect_rls_posture_worker, DsnRoleSummary, PostureContext};
+use setjoin_pg::rls_preflight::{inspect_rls_posture_app_pool, DsnRoleSummary, PostureContext};
 pub use setjoin_pg::rls_preflight::{BootPosture, EnforcementMode};
-use setjoin_pg::workers::{WorkerConnection, WorkerDatabase};
+use setjoin_pg::{boot::MonthlyPartitions, AppPool, WorkerPool};
 pub mod geoip;
 mod secrets;
 mod storage;
@@ -91,19 +91,28 @@ pub async fn run_for_subsystems(
         )
         .await;
     }
-    let db = connect(&dsn)
+    let encryption = std::env::var("DB_ENCRYPTION_KEY").unwrap_or_default();
+    let audit_hmac = std::env::var("AUDIT_HMAC_KEY").unwrap_or_default();
+    let db = AppPool::from_dsn(&dsn, 1)
+        .map_err(|_| refuse(1, "database pool failed"))?
+        .with_audit_keys(encryption.clone(), audit_hmac.clone());
+    db.run_autocommit_query("SELECT 1", &[])
         .await
         .map_err(|_| refuse(1, "database pool failed"))?;
-    let raw_worker_dsn = std::env::var("DB_WORKER_DSN")
+    let worker_dsn = std::env::var("DB_WORKER_DSN")
         .ok()
         .filter(|s| !s.is_empty());
-    let worker_dsn = raw_worker_dsn.clone().unwrap_or_else(|| dsn.clone());
     let worker = if subsystems.workers {
-        Some(
-            connect(&worker_dsn)
-                .await
-                .map_err(|_| refuse(1, "worker database pool failed"))?,
-        )
+        let worker_dsn = worker_dsn
+            .as_deref()
+            .ok_or_else(|| refuse(1, "worker database pool failed"))?;
+        let pool = WorkerPool::from_dsn(worker_dsn, 1)
+            .map_err(|_| refuse(1, "worker database pool failed"))?
+            .with_audit_keys(encryption, audit_hmac);
+        pool.run_autocommit_query("SELECT 1", &[])
+            .await
+            .map_err(|_| refuse(1, "worker database pool failed"))?;
+        Some(pool)
     } else {
         None
     };
@@ -112,7 +121,7 @@ pub async fn run_for_subsystems(
     // never fall back to DB_DSN (setjoin_app) for owner-only partition DDL (#297).
     let owner = match (subsystems.workers, raw_owner_dsn.as_deref()) {
         (true, Some(owner_dsn)) => Some(
-            connect(owner_dsn)
+            MonthlyPartitions::connect(owner_dsn)
                 .await
                 .map_err(|_| refuse(1, "owner database pool failed"))?,
         ),
@@ -122,17 +131,20 @@ pub async fn run_for_subsystems(
     // loudly instead of silently reusing DB_DSN) and `raw_owner_dsn` (so
     // production units intentionally omitting DB_OWNER_DSN per DEPLOY-004
     // are allowed while an explicitly shared DB_OWNER_DSN fails closed).
-    let dsn_roles =
-        DsnRoleSummary::from_dsns(Some(&dsn), Some(&worker_dsn), raw_owner_dsn.as_deref());
+    let dsn_roles = DsnRoleSummary::from_dsns(
+        Some(&dsn),
+        Some(worker_dsn.as_deref().unwrap_or(&dsn)),
+        raw_owner_dsn.as_deref(),
+    );
     let rows = db
-        .query(
+        .run_public_read_pipelined(
             "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
             &[],
         )
         .await;
     let actual = match rows {
         Ok(rows) => rows[0].get::<_, i32>(0),
-        Err(error) if error.contains("SQLSTATE 42P01") => 0,
+        Err(error) if error.sqlstate.as_deref() == Some("42P01") => 0,
         Err(_) => {
             return Err(refuse(
                 1,
@@ -154,12 +166,8 @@ pub async fn run_for_subsystems(
     let boot_posture = assert_rls(&db, dsn_roles)
         .await
         .map_err(|_| refuse(1, "native-RLS boot check FAILED — refusing to start"))?;
-    if let Some(owner) = &owner {
-        if owner
-            .query("SELECT create_monthly_partitions(1)", &[])
-            .await
-            .is_err()
-        {
+    if let Some(owner) = owner {
+        if owner.ensure().await.is_err() {
             log("ERROR", "startup: create_monthly_partitions failed — audit/auth inserts will hard-fail once a month boundary passes without its partition");
             return Err(refuse(
                 1,
@@ -177,8 +185,7 @@ pub async fn run_for_subsystems(
         );
     }
     if let Some(worker) = &worker {
-        let recovered = worker
-            .query("SELECT startup_recovery()::text", &[])
+        let recovered = worker_query(worker, "SELECT startup_recovery()::text", &[])
             .await
             .map_err(|_| refuse(1, "database startup recovery failed — refusing to start"))?;
         log("INFO", "database startup recovery completed");
@@ -221,8 +228,8 @@ pub async fn run_for_subsystems(
     } else {
         None
     };
-    let flags = db.query("SELECT ft.key, ft.enabled, s.mode FROM feature_toggle_registry_state s LEFT JOIN feature_toggles ft ON true WHERE s.singleton ORDER BY ft.key", &[]).await
-        .map_err(|error| refuse_detail(1,"toggle init failed", &error))?;
+    let flags = db.run_public_read_pipelined("SELECT ft.key, ft.enabled, s.mode FROM feature_toggle_registry_state s LEFT JOIN feature_toggles ft ON true WHERE s.singleton ORDER BY ft.key", &[]).await
+        .map_err(|error| refuse_detail(1,"toggle init failed", &error.message))?;
     if !flags
         .first()
         .is_some_and(|row| matches!(row.get::<_, String>(2).as_str(), "observe" | "enforce"))
@@ -285,7 +292,7 @@ fn verify_schema_version(actual: i32, expected: i32, strict_schema: bool) -> Res
     Ok(())
 }
 
-async fn report(db: &setjoin_pg::workers::WorkerConnection, result: &str) {
+async fn report(db: &WorkerPool, result: &str) {
     use setjoin_pg::Type;
     #[derive(serde::Deserialize, Default)]
     #[serde(default)]
@@ -301,7 +308,7 @@ async fn report(db: &setjoin_pg::workers::WorkerConnection, result: &str) {
     if summary.reset_outbound_queue == 0 && summary.repaired_folder_counts == 0 {
         return;
     }
-    let admin = db.query("SELECT u.id, mb.id, u.email FROM users u JOIN mailboxes mb ON mb.user_id=u.id AND mb.is_primary=TRUE WHERE u.is_local_admin=TRUE AND u.enabled=TRUE ORDER BY u.id LIMIT 1", &[]).await;
+    let admin = db.run_read_only_pipelined(None, None, "SELECT u.id, mb.id, u.email FROM users u JOIN mailboxes mb ON mb.user_id=u.id AND mb.is_primary=TRUE WHERE u.is_local_admin=TRUE AND u.enabled=TRUE ORDER BY u.id LIMIT 1", &[]).await;
     let Ok(admin) = admin else {
         log("WARN", "startup recovery report: no admin user found");
         return;
@@ -335,7 +342,7 @@ async fn report(db: &setjoin_pg::workers::WorkerConnection, result: &str) {
     );
     let recipients = serde_json::json!([{"email":email}]).to_string();
     let size = text.len() as i64;
-    let sent = db.query("SELECT send($1,$2,$3,$4,$5,$6::text::jsonb,'[]'::jsonb,'[]'::jsonb,$7,'','',$8,$9,$10,false,NULL)", &[
+    let sent = worker_query(db, "SELECT send($1,$2,$3,$4,$5,$6::text::jsonb,'[]'::jsonb,'[]'::jsonb,$7,'','',$8,$9,$10,false,NULL)", &[
         (&user, Type::INT8), (&mailbox, Type::INT8), (&"internal://startup-report", Type::TEXT), (&id, Type::TEXT), (&email, Type::TEXT),
         (&recipients, Type::TEXT), (&"Mailserver Startup Recovery Report", Type::TEXT), (&text, Type::TEXT), (&html, Type::TEXT), (&size, Type::INT8),
     ]).await;
@@ -346,12 +353,9 @@ async fn report(db: &setjoin_pg::workers::WorkerConnection, result: &str) {
     }
 }
 
-async fn assert_rls(
-    db: &WorkerConnection,
-    dsn_roles: DsnRoleSummary,
-) -> Result<BootPosture, String> {
+async fn assert_rls(db: &AppPool, dsn_roles: DsnRoleSummary) -> Result<BootPosture, String> {
     let report =
-        inspect_rls_posture_worker(db, PostureContext::RuntimeApp, Some(dsn_roles)).await?;
+        inspect_rls_posture_app_pool(db, PostureContext::RuntimeApp, Some(dsn_roles)).await?;
     let errors = report.fail_closed_errors(false);
     if !errors.is_empty() {
         for err in &errors {
@@ -366,16 +370,15 @@ async fn assert_rls(
     ))
 }
 
-async fn connect(dsn: &str) -> Result<WorkerConnection, String> {
-    WorkerDatabase::new(dsn)
-        .map_err(|e| e.to_string())?
-        .with_audit_keys(
-            std::env::var("DB_ENCRYPTION_KEY").unwrap_or_default(),
-            std::env::var("AUDIT_HMAC_KEY").unwrap_or_default(),
-        )
-        .connect_session()
-        .await
-        .map_err(|e| e.to_string())
+async fn worker_query(
+    pool: &WorkerPool,
+    sql: &'static str,
+    params: &[setjoin_pg::Param<'_>],
+) -> Result<Vec<setjoin_pg::Row>, setjoin_pg::StatementFailure> {
+    let mut tx = pool.begin_read_write().await?;
+    let rows = tx.query(sql, params).await?;
+    tx.commit().await?;
+    Ok(rows)
 }
 
 fn env_last_ci(target: &str) -> Option<String> {

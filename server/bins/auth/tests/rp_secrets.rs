@@ -43,9 +43,9 @@ async fn unsealed_plaintext_rp_secret_fails_closed_without_db_reseal() {
         )
         .await?;
         let (_, exact_before) = snapshot(&c, master).await?;
-        let exec = setjoin_pg::ScopedExecutor::from_dsn(&db.dsn, 2)?;
+        let exec = setjoin_pg::AppPool::from_dsn(db.app_dsn(), 2)?;
         let registry = setjoin_identity::rp::Registry::load(
-            setjoin_pg::AuthDb::from_executors(exec.clone(), exec),
+            setjoin_pg::AuthDb::from_pools(exec, setjoin_pg::AdminWorkerPool::from_dsn(db.worker_dsn(), 2)?),
             master,
             std::sync::Arc::new(setjoin_identity::rp::SafeHttp::new()?),
         )

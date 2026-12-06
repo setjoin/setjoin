@@ -17,7 +17,6 @@ use setjoin_gateway::{
     admin_identity_v2::AdminIdentityV2Route, Body, BoxFuture, Config, Gateway, Intercept,
     RequestContext, RouteTable, TrustedProxies,
 };
-use setjoin_pg::ScopedExecutor;
 use std::sync::Arc;
 
 pub static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -603,14 +602,14 @@ async fn run_inner(action: &str, kind: &str) -> Result<(), BoxError> {
         let timeouts = || setjoin_pg::Timeouts { pool_wait: patient, create: patient, statement: patient };
         // CAE is exercised on the real request credential (#405), without a private toggle view.
         let exec_dsn=db.app.as_deref().unwrap_or(&db.dsn).to_owned();
-        let exec = ScopedExecutor::from_dsn_with(&exec_dsn, 4, timeouts())
+        let exec = setjoin_pg::AppPool::from_dsn_with(&exec_dsn, 4, timeouts())
             .map_err(|e| e.0)?
             .with_audit_keys("22".repeat(32), String::new());
-        let worker = ScopedExecutor::from_dsn_with(&db.dsn, 4, timeouts())
+        let worker = setjoin_pg::WorkerPool::from_dsn_with(&db.dsn, 4, timeouts())
             .map_err(|e| e.0)?
             .with_audit_keys("22".repeat(32), String::new());
         let runtime=setjoin_gateway::runtime_access::RuntimeAccess::new(exec.clone(),Arc::new(common::recovery_keys()),"mailserver".into())
-            .with_workers(worker.clone(), setjoin_pg::WorkerPool::from_dsn(&db.dsn, 2).map_err(|e| e.0)?)
+            .with_workers(setjoin_pg::WorkerPool::from_dsn(&db.dsn, 2).map_err(|e| e.0)?)
             .with_direct(db.direct.clone());
         let adapter = Probe {
             inner: AdminIdentityV2Route { tx_factory: crate::common::tx_factory_with(&exec, &worker), exec, worker, keys: Arc::new(common::recovery_keys()), issuer: "mailserver".into(), secrets: setjoin_gateway::admin_identity_v2::SourceSecrets::new(secret_env).with_probe(Arc::new(setjoin_gateway::directory_sync::DirectoryProbe(setjoin_pg::WorkerPool::from_dsn(db.worker_dsn(), 4)?))) },

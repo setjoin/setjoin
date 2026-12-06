@@ -542,7 +542,7 @@ async fn observe(
         ));
     }
     let go = common::go_oracle::start_named_with_env(db, s3, "gofree-catchall", &extra).await?;
-    let exec = setjoin_pg::ScopedExecutor::from_dsn(dsn, 2).map_err(|e| e.0)?;
+    let exec = setjoin_pg::AppPool::from_dsn(dsn, 2).map_err(|e| e.0)?;
     let mut catchall = setjoin_gateway::catchall::CatchallRoute::new().with_auth(
         exec,
         Arc::new(common::recovery_keys()),
@@ -950,7 +950,7 @@ async fn catchall_answers_credentials_natively_without_go() -> Result<(), BoxErr
         v
     };
     let result = std::panic::AssertUnwindSafe(async {
-        let exec = setjoin_pg::ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 2)
+        let exec = setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 2)
             .map_err(|e| e.0)?;
         let mut catchall = setjoin_gateway::catchall::CatchallRoute::new().with_auth(
             exec,

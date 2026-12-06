@@ -14,7 +14,6 @@ use setjoin_gateway::{
     admin_sod::AdminSodRoute, Body, BoxFuture, Config, Gateway, Intercept, RequestContext,
     RouteTable, TrustedProxies,
 };
-use setjoin_pg::ScopedExecutor;
 use std::sync::Arc;
 
 pub static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -380,14 +379,14 @@ async fn run_inner(action: &str, kind: &str, fault: Option<&str>) -> Result<(), 
         let recording = go.is_some();
         // The adapter and Go must both be given time on a loaded shared host.
         let patient = std::time::Duration::from_secs(30);
-        let exec = ScopedExecutor::from_dsn_with(
+        let exec = setjoin_pg::AppPool::from_dsn_with(
             db.app.as_deref().unwrap_or(&db.dsn),
             4,
             setjoin_pg::Timeouts { pool_wait: patient, create: patient, statement: patient },
         )
         .map_err(|e| e.0)?
         .with_audit_keys("22".repeat(32), String::new());
-        let worker = ScopedExecutor::from_dsn_with(
+        let worker = setjoin_pg::WorkerPool::from_dsn_with(
             &db.dsn,
             4,
             setjoin_pg::Timeouts { pool_wait: patient, create: patient, statement: patient },

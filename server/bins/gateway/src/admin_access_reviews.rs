@@ -6,12 +6,12 @@ use hyper::{Method, Request, Response};
 use serde::de::{MapAccess, Visitor};
 use setjoin_admin_identity::access_reviews as db;
 use setjoin_authz::token::KeySource;
-use setjoin_pg::{CommandOutcome, Rejection, ScopedExecutor};
+use setjoin_pg::{AppPool, CommandOutcome, Rejection};
 use std::fmt;
 use std::sync::Arc;
 
 pub struct AdminAccessReviewsRoute<K: KeySource + 'static> {
-    pub exec: ScopedExecutor,
+    pub exec: AppPool,
     pub keys: Arc<K>,
     pub issuer: String,
     pub tx_factory: setjoin_authz::principals::TxFactory,

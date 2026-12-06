@@ -11,7 +11,7 @@ use crate::workers::SessionDenylist;
 use crate::RouteTable;
 use setjoin_authz::auth_authority::{AuthAuthority, AuthKeySource};
 use setjoin_authz::token::KeySource;
-use setjoin_pg::{ListenHub, ScopedExecutor};
+use setjoin_pg::{AppPool, ListenHub, WorkerPool};
 
 pub struct RouteDeps {
     pub configuration: Arc<crate::configuration::Runtime>,
@@ -38,6 +38,7 @@ pub struct RouteDeps {
     /// Effective HTTP listen address for loopback self-calls such as inbound message trace (#248).
     pub http_listen_addr: Option<String>,
     /// Long-lived capability transaction factory (prepared for `setjoind` injection).
+    pub worker_pool: Option<WorkerPool>,
     pub tx_factory: Option<setjoin_authz::principals::TxFactory>,
 }
 
@@ -73,7 +74,7 @@ pub async fn build(
     let pool = env("GATEWAY_DB_POOL")
         .map_or(Ok(8), |v| v.parse::<usize>())
         .map_err(|e| format!("GATEWAY_DB_POOL: {e}"))?;
-    let exec = ScopedExecutor::from_dsn(&dsn, pool)
+    let exec = AppPool::from_dsn(&dsn, pool)
         .map_err(|e| format!("DB_DSN: {}", e.0))?
         .with_audit_keys(
             env("DB_ENCRYPTION_KEY").unwrap_or_default(),
@@ -179,7 +180,7 @@ async fn build_with_keys<K: KeySource + 'static>(
     edge: EdgeLimit,
     website: Option<Arc<setjoin_static::website::Website>>,
     pool: usize,
-    exec: ScopedExecutor,
+    exec: AppPool,
     keys: Arc<K>,
 ) -> Result<(RouteTable, Option<EdgeLimit>), String> {
     let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
@@ -203,15 +204,11 @@ async fn build_with_keys<K: KeySource + 'static>(
         search_facade,
         search_work_queue,
         http_listen_addr,
+        worker_pool,
         tx_factory,
     } = deps;
-    let enc_key = env("DB_ENCRYPTION_KEY").unwrap_or_default();
-    let hmac_key = env("AUDIT_HMAC_KEY").unwrap_or_default();
-    let compliance_worker_dsn =
-        env("DB_WORKER_DSN").ok_or("DB_WORKER_DSN is required for database-backed routes")?;
-    let worker_exec = ScopedExecutor::from_dsn(&compliance_worker_dsn, pool)
-        .map_err(|e| format!("DB_WORKER_DSN: {}", e.0))?
-        .with_audit_keys(enc_key.clone(), hmac_key.clone());
+    let shared_worker_pool = worker_pool.ok_or("gateway routes require a shared worker pool")?;
+    let worker_exec = shared_worker_pool.clone();
     let tx_factory = tx_factory.ok_or("gateway routes require a shared transaction factory")?;
     let issuer = env("JWT_ISSUER").unwrap_or_else(|| "mailserver".into());
     eprintln!(
@@ -231,7 +228,7 @@ async fn build_with_keys<K: KeySource + 'static>(
         worker: worker_exec.clone(),
         jobs: {
             let jobs = crate::compliance::SearchJobs::new(
-                setjoin_pg::WorkerPool::from_dsn(&compliance_worker_dsn, 4).map_err(|e| e.0)?,
+                shared_worker_pool.clone(),
                 pool,
             );
             match search_work_queue {
@@ -257,14 +254,7 @@ async fn build_with_keys<K: KeySource + 'static>(
     let runtime =
         crate::runtime_access::RuntimeAccess::new(exec.clone(), keys.clone(), issuer.clone())
             .with_attachment_secrets(attachment_secret, attachment_previous_secret)
-            .with_workers(
-                compliance.worker.clone(),
-                setjoin_pg::WorkerPool::from_dsn(
-                    env("DB_WORKER_DSN").as_deref().unwrap_or_default(),
-                    4,
-                )
-                .map_err(|e| e.0)?,
-            )
+            .with_workers(shared_worker_pool.clone())
             .with_sessions(denylist.clone())
             .with_direct(
                 env("DB_DIRECT_DSN")
@@ -316,7 +306,7 @@ async fn build_with_keys<K: KeySource + 'static>(
     let chat_compliance = crate::chat_compliance::ChatComplianceRoute {
         exec: exec.clone(),
         worker: compliance.worker.clone(),
-        database: setjoin_pg::WorkerPool::from_dsn(&compliance_worker_dsn, 4).map_err(|e| e.0)?,
+        database: shared_worker_pool.clone(),
         store: compliance.store.clone(),
         keys: keys.clone(),
         issuer: issuer.clone(),
@@ -863,13 +853,8 @@ async fn build_with_keys<K: KeySource + 'static>(
         issuer: issuer.clone(),
     };
     let mut table = table
-        .with_admission(
-            compliance.worker.clone(),
-            keys.clone(),
-            issuer.clone(),
-            denylist,
-        )
         .with(agent)
+        .with_admission(assist_exec.clone(), keys.clone(), issuer.clone(), denylist)
         .with(event_source)
         .with(push)
         .with(presence)

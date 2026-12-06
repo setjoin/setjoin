@@ -1103,10 +1103,10 @@ pub async fn run(action: &str, kind: &str) -> Result<(), BoxError> {
                     store:std::sync::Arc::new(setjoin_gateway::recovery_worker::S3Store::new(&format!("http://{s3}"),"mailblobs","test-access","test-secret")?),
                     root:"22".repeat(32),dialer,dispatcher:None,
                 }),
-                worker:common::patient_exec(&db.dsn,4)?.with_audit_keys("22".repeat(32),String::new()),
+                worker:common::patient_worker(&db.dsn,4)?.with_audit_keys("22".repeat(32),String::new()),
             })
         }else{None};
-        let routes=RouteTable::proxy_all().with(Probe {inner:{ let __tx_app = common::patient_exec(&request_dsn,4)?.with_audit_keys("22".repeat(32),String::new()); let __tx_worker = common::patient_exec(&db.dsn,4)?; setjoin_gateway::identity_self_service::IdentitySelfServiceRoute { tx_factory: crate::common::tx_factory_with(&__tx_app, &__tx_worker),
+        let routes=RouteTable::proxy_all().with(Probe {inner:{ let __tx_app = common::patient_exec(&request_dsn,4)?.with_audit_keys("22".repeat(32),String::new()); let __tx_worker = common::patient_worker(&db.dsn,4)?; setjoin_gateway::identity_self_service::IdentitySelfServiceRoute { tx_factory: crate::common::tx_factory_with(&__tx_app, &__tx_worker),
             exec: __tx_app,
             worker: __tx_worker,
             keys:std::sync::Arc::new(common::recovery_keys()),

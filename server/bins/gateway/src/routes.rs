@@ -87,7 +87,7 @@ impl RouteTable {
     /// Install the deployment-owned verifier for final native HTTP denials.
     pub fn with_admission<K: setjoin_authz::token::KeySource + 'static>(
         mut self,
-        guest: setjoin_pg::ScopedExecutor,
+        guest: setjoin_pg::AppPool,
         keys: Arc<K>,
         issuer: String,
         denylist: Option<Arc<crate::workers::SessionDenylist>>,

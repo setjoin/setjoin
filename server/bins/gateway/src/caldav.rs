@@ -2,7 +2,7 @@
 use crate::{Body, BoxFuture, Intercept, RequestContext};
 use hyper::{Request, Response};
 use setjoin_authz::token::KeySource;
-use setjoin_pg::ScopedExecutor;
+use setjoin_pg::AppPool;
 use std::sync::Arc;
 mod ical;
 mod report;
@@ -11,7 +11,7 @@ mod write;
 pub(crate) mod xml;
 
 pub struct CalDavRoute<K: KeySource + 'static> {
-    pub exec: ScopedExecutor,
+    pub exec: AppPool,
     pub keys: Arc<K>,
     pub issuer: String,
     timezones: Arc<timezone::Timezones>,
@@ -19,10 +19,9 @@ pub struct CalDavRoute<K: KeySource + 'static> {
     tx_factory: setjoin_authz::principals::TxFactory,
 }
 impl<K: KeySource + 'static> CalDavRoute<K> {
-    pub async fn new(exec: ScopedExecutor, keys: Arc<K>, issuer: String) -> Self {
+    pub async fn new(exec: AppPool, keys: Arc<K>, issuer: String) -> Self {
         let timezones = timezone::Timezones::warm(&exec).await;
-        let app_pool = exec.app_pool();
-        let tx_factory = setjoin_authz::principals::TxFactory::new(app_pool);
+        let tx_factory = setjoin_authz::principals::TxFactory::new(exec.clone());
         Self {
             exec,
             keys,

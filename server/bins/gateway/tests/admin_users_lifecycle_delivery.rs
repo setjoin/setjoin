@@ -12,7 +12,6 @@ use setjoin_conformance::{fixture, harness::Db};
 use setjoin_gateway::{
     admin_users_lifecycle::AdminUsersLifecycleRoute, Config, Gateway, RouteTable, TrustedProxies,
 };
-use setjoin_pg::ScopedExecutor;
 use std::sync::{Arc, Mutex};
 
 const ROLE: i64 = 950101;
@@ -154,8 +153,17 @@ async fn lifecycle_events_are_delivered_by_rust_to_matching_subscriptions() -> R
         subscribe("/updated-inactive", "user.updated", "organization", None, false).await?;
         subscribe("/deleted-org", "user.deleted", "organization", None, true).await?;
         let patient = std::time::Duration::from_secs(30);
-        let mk = |dsn: &str| -> Result<ScopedExecutor, BoxError> {
-            Ok(ScopedExecutor::from_dsn_with(
+        let mk = |dsn: &str| -> Result<setjoin_pg::AppPool, BoxError> {
+            Ok(setjoin_pg::AppPool::from_dsn_with(
+                dsn,
+                4,
+                setjoin_pg::Timeouts { pool_wait: patient, create: patient, statement: patient },
+            )
+            .map_err(|e| e.0)?
+            .with_audit_keys("22".repeat(32), String::new()))
+        };
+        let mk_worker = |dsn: &str| -> Result<setjoin_pg::WorkerPool, BoxError> {
+            Ok(setjoin_pg::WorkerPool::from_dsn_with(
                 dsn,
                 4,
                 setjoin_pg::Timeouts { pool_wait: patient, create: patient, statement: patient },
@@ -175,7 +183,7 @@ async fn lifecycle_events_are_delivered_by_rust_to_matching_subscriptions() -> R
                 setjoin_config_secret::CryptoProfile::Standard,
             )),
         );
-        let route = { let __tx_app = mk(db.app.as_deref().unwrap_or(&db.dsn))?; let __tx_worker = mk(&db.dsn)?; AdminUsersLifecycleRoute { tx_factory: crate::common::tx_factory_with(&__tx_app, &__tx_worker),
+        let route = { let __tx_app = mk(db.app.as_deref().unwrap_or(&db.dsn))?; let __tx_worker = mk_worker(&db.dsn)?; AdminUsersLifecycleRoute { tx_factory: crate::common::tx_factory_with(&__tx_app, &__tx_worker),
             exec: __tx_app,
             worker: __tx_worker,
             keys: Arc::new(common::recovery_keys()),

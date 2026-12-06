@@ -48,13 +48,13 @@ impl<R: Intercept> Intercept for StatusMutant<R> {
     }
 }
 async fn native_routes(
-    exec: setjoin_pg::ScopedExecutor,
+    exec: setjoin_pg::AppPool,
     keys: Arc<setjoin_authz::jwks::Jwks>,
     secret: &str,
     mutant: bool,
 ) -> RouteTable {
     let chain = Arc::new(setjoin_authz::auth_chain::Chain::default());
-    chain.reload(&exec.try_app_pool().unwrap()).await.unwrap();
+    chain.reload(&exec).await.unwrap();
     let route = setjoin_gateway::drive_native::NativeTokenRoute::new(
         exec.clone(),
         keys.clone(),
@@ -69,10 +69,12 @@ async fn native_routes(
     };
     routes.with({
         let __tx_app = exec.clone();
+        let __tx_worker =
+            setjoin_pg::WorkerPool::from_dsn("postgres://nobody@127.0.0.1:1/none", 1).unwrap();
         setjoin_gateway::drive::core::CoreRoute {
-            tx_factory: crate::common::tx_factory_with(&__tx_app, &exec),
+            tx_factory: crate::common::tx_factory_with(&__tx_app, &__tx_worker),
             exec: __tx_app,
-            worker: exec,
+            worker: __tx_worker,
             keys,
             issuer: "mailserver".into(),
             store: None,
@@ -674,7 +676,7 @@ mod basic_tests {
     where
         F: FnOnce(
             std::sync::Arc<tokio_postgres::Client>,
-            setjoin_pg::ScopedExecutor,
+            setjoin_pg::AppPool,
             Arc<setjoin_authz::jwks::Jwks>,
             String,
             fixture::Account,
@@ -784,12 +786,12 @@ mod basic_tests {
             )
             .await?;
             let chain = Arc::new(setjoin_authz::auth_chain::Chain::default());
-            chain.reload(&exec.try_app_pool().unwrap()).await.unwrap();
+            chain.reload(&exec).await.unwrap();
             let threat = MockThreat::new(ThreatAction::Allow, std::time::Duration::ZERO);
             let dsn = std::env::var("DB_WORKER_DSN")
                 .or_else(|_| std::env::var("TEST_DB_DSN"))
                 .unwrap_or_else(|_| std::env::var("DB_DSN").unwrap());
-            let worker = common::patient_exec(&dsn, 2)?;
+            let worker = common::patient_worker(&dsn, 2)?;
             let tx = common::tx_factory(&exec, Some(&worker));
             let route = setjoin_gateway::drive_native::NativeTokenRoute::new(
                 exec.clone(),
@@ -877,12 +879,12 @@ mod basic_tests {
             .await?;
 
             let chain = Arc::new(setjoin_authz::auth_chain::Chain::default());
-            chain.reload(&exec.try_app_pool().unwrap()).await.unwrap();
+            chain.reload(&exec).await.unwrap();
             let threat = MockThreat::new(ThreatAction::Allow, std::time::Duration::ZERO);
             let dsn = std::env::var("DB_WORKER_DSN")
                 .or_else(|_| std::env::var("TEST_DB_DSN"))
                 .unwrap_or_else(|_| std::env::var("DB_DSN").unwrap());
-            let worker = common::patient_exec(&dsn, 2)?;
+            let worker = common::patient_worker(&dsn, 2)?;
             let tx = common::tx_factory(&exec, Some(&worker));
             let route = setjoin_gateway::drive_native::NativeTokenRoute::new(
                 exec.clone(),
@@ -949,7 +951,7 @@ mod basic_tests {
                 &[],
             )
             .await?;
-            chain.reload(&exec.try_app_pool().unwrap()).await.unwrap();
+            chain.reload(&exec).await.unwrap();
             let (status, www, _) =
                 send_auth(server.addr, Some(&basic_header(&email, app_token))).await?;
             assert_eq!(status, 401);
@@ -971,7 +973,7 @@ mod basic_tests {
                 &[],
             )
             .await?;
-            chain.reload(&exec.try_app_pool().unwrap()).await.unwrap();
+            chain.reload(&exec).await.unwrap();
             let no_threat = setjoin_gateway::drive_native::NativeTokenRoute::new(
                 exec,
                 keys,
@@ -999,7 +1001,7 @@ mod basic_tests {
             )
             .await?;
             let chain = Arc::new(setjoin_authz::auth_chain::Chain::default());
-            chain.reload(&exec.try_app_pool().unwrap()).await.unwrap();
+            chain.reload(&exec).await.unwrap();
 
             for (action, delay) in [
                 (ThreatAction::Reject, std::time::Duration::ZERO),

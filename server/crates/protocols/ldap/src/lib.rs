@@ -38,7 +38,6 @@ pub enum ThreatPolicy {
 pub struct Server {
     tls: Option<Arc<tokio_rustls::rustls::ServerConfig>>,
     threat: ThreatPolicy,
-    auth_db: Option<setjoin_pg::ScopedExecutor>,
     tx_factory: Option<TxFactory>,
     domain: String,
     starttls: bool,
@@ -52,7 +51,6 @@ impl Default for Server {
         Self {
             tls: None,
             threat: ThreatPolicy::Disabled,
-            auth_db: None,
             tx_factory: None,
             domain: String::new(),
             starttls: false,
@@ -64,13 +62,6 @@ impl Default for Server {
     }
 }
 impl Server {
-    /// Attach the worker executor (`DB_WORKER_DSN` / `setjoin_worker`) for
-    /// cross-tenant `groups`/`resources` directory searches (`directory.rs`).
-    pub fn with_auth_db(mut self, auth_db: setjoin_pg::ScopedExecutor) -> Self {
-        self.auth_db = Some(auth_db);
-        self
-    }
-
     pub fn with_threat_gate(mut self, gate: Arc<dyn setjoin_threat::ThreatGate>) -> Self {
         self.threat = ThreatPolicy::Enforced(gate);
         self

@@ -392,7 +392,7 @@ impl GroupResolver {
 
     async fn load_live(&self, actor: ActorId) -> Result<GroupMembership, GroupResolveError> {
         let uid = actor.get();
-        let verified = setjoin_pg::mint::user(actor, Generation(1));
+        let verified = setjoin_pg::mint::user(setjoin_pg_mint::AUTHORITY, actor, Generation(1));
         let mut tx = self.pool.begin_user_read(&verified).await?;
         let ca_rows = tx.query(CA_GROUPS_SQL, &[(&uid, Type::INT8)]).await?;
         let dir_rows = tx
@@ -617,7 +617,7 @@ pub(crate) async fn resolve_ca_groups(
         hint: None,
         message: "invalid user id for CA group resolution".into(),
     })?;
-    let verified = setjoin_pg::mint::user(actor, Generation(1));
+    let verified = setjoin_pg::mint::user(setjoin_pg_mint::AUTHORITY, actor, Generation(1));
     let rows = pool
         .run_user_read_pipelined(&verified, CA_GROUPS_SQL, &[(&user_id, Type::INT8)])
         .await?;

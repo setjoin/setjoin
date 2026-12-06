@@ -15,7 +15,7 @@ use setjoin_gateway::{
     admin_users_lifecycle::AdminUsersLifecycleRoute, Body, BoxFuture, Config, Gateway, Intercept,
     RequestContext, RouteTable, TrustedProxies,
 };
-use setjoin_pg::ScopedExecutor;
+use setjoin_pg::AppPool;
 use std::sync::{Arc, Mutex};
 
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -440,8 +440,17 @@ async fn run_inner(action: &str, kind: &str, fault: Option<&str>) -> Result<(), 
         let recording = go.is_some();
         // The adapter and Go must both be given time on a loaded shared host.
         let patient = std::time::Duration::from_secs(30);
-        let mk = |dsn: &str| -> Result<ScopedExecutor, BoxError> {
-            Ok(ScopedExecutor::from_dsn_with(
+        let mk = |dsn: &str| -> Result<AppPool, BoxError> {
+            Ok(setjoin_pg::AppPool::from_dsn_with(
+                dsn,
+                4,
+                setjoin_pg::Timeouts { pool_wait: patient, create: patient, statement: patient },
+            )
+            .map_err(|e| e.0)?
+            .with_audit_keys("22".repeat(32), String::new()))
+        };
+        let mk_worker = |dsn: &str| -> Result<setjoin_pg::WorkerPool, BoxError> {
+            Ok(setjoin_pg::WorkerPool::from_dsn_with(
                 dsn,
                 4,
                 setjoin_pg::Timeouts { pool_wait: patient, create: patient, statement: patient },
@@ -450,7 +459,7 @@ async fn run_inner(action: &str, kind: &str, fault: Option<&str>) -> Result<(), 
             .with_audit_keys("22".repeat(32), String::new()))
         };
         let adapter = Probe {
-            inner: { let __tx_app = mk(&exec_dsn)?; let __tx_worker = mk(&worker_dsn)?; AdminUsersLifecycleRoute { tx_factory: crate::common::tx_factory_with(&__tx_app, &__tx_worker),
+            inner: { let __tx_app = mk(&exec_dsn)?; let __tx_worker = mk_worker(&worker_dsn)?; AdminUsersLifecycleRoute { tx_factory: crate::common::tx_factory_with(&__tx_app, &__tx_worker),
                 exec: __tx_app,
                 worker: __tx_worker,
                 keys: Arc::new(common::recovery_keys()),

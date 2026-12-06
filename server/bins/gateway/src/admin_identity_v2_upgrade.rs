@@ -16,12 +16,12 @@ use setjoin_admin_identity::idv2_ops as ops;
 use setjoin_admin_identity::idv2_upgrade as up;
 use setjoin_admin_identity::idv2_writes as wr;
 use setjoin_authz::token::KeySource;
-use setjoin_pg::{CommandOutcome, ScopedExecutor, StatementFailure};
+use setjoin_pg::{AppPool, CommandOutcome, StatementFailure, WorkerPool};
 use std::sync::Arc;
 
 pub struct AdminIdentityV2UpgradeRoute<K: KeySource + 'static> {
-    pub exec: ScopedExecutor,
-    pub worker: ScopedExecutor,
+    pub exec: AppPool,
+    pub worker: WorkerPool,
     pub keys: Arc<K>,
     pub issuer: String,
     pub secrets: SourceSecrets,

@@ -521,12 +521,18 @@ impl MailboxPrincipal {
     fn verified_mailbox(&self) -> VerifiedMailbox {
         match &self.agent_grant_id {
             Some(grant_id) => setjoin_pg::mint::agent_mailbox(
+                setjoin_pg_mint::AUTHORITY,
                 self.actor,
                 self.mailbox,
                 self.generation,
                 grant_id.clone(),
             ),
-            None => setjoin_pg::mint::mailbox(self.actor, self.mailbox, self.generation),
+            None => setjoin_pg::mint::mailbox(
+                setjoin_pg_mint::AUTHORITY,
+                self.actor,
+                self.mailbox,
+                self.generation,
+            ),
         }
     }
 
@@ -696,8 +702,13 @@ impl UserPrincipal {
 
     pub(crate) fn verified_user(&self) -> VerifiedUser {
         match self.agent_grant_id.as_deref() {
-            Some(gid) => setjoin_pg::mint::agent_user(self.user, self.generation, gid.to_owned()),
-            None => setjoin_pg::mint::user(self.user, self.generation),
+            Some(gid) => setjoin_pg::mint::agent_user(
+                setjoin_pg_mint::AUTHORITY,
+                self.user,
+                self.generation,
+                gid.to_owned(),
+            ),
+            None => setjoin_pg::mint::user(setjoin_pg_mint::AUTHORITY, self.user, self.generation),
         }
     }
 }
@@ -807,7 +818,12 @@ impl AgentPrincipal {
     }
 
     pub(crate) fn verified_user(&self) -> VerifiedUser {
-        setjoin_pg::mint::agent_user(self.user, self.generation, self.grant_id.clone())
+        setjoin_pg::mint::agent_user(
+            setjoin_pg_mint::AUTHORITY,
+            self.user,
+            self.generation,
+            self.grant_id.clone(),
+        )
     }
 }
 
@@ -980,7 +996,7 @@ impl AdminPrincipal {
     }
 
     pub(crate) fn verified_admin(&self) -> VerifiedAdmin {
-        setjoin_pg::mint::admin(self.actor, self.generation)
+        setjoin_pg::mint::admin(setjoin_pg_mint::AUTHORITY, self.actor, self.generation)
     }
 }
 
@@ -1200,6 +1216,34 @@ impl TxFactory {
             .await
     }
 
+    /// Record an independent best-effort `app_blocked` audit row with client IP.
+    pub async fn audit_app_blocked(
+        &self,
+        principal: &UserPrincipal,
+        app: &str,
+        ip: &str,
+    ) -> Result<(), StatementFailure> {
+        self.pool
+            .audit_app_blocked(&principal.verified_user(), app, ip)
+            .await
+    }
+
+    /// Execute a read-only cross-tenant GAL directory query via `AdminWorkerPool`
+    /// (`setjoin_worker`, `BYPASSRLS`) when wired.
+    pub async fn run_gal_worker_read(
+        &self,
+        sql: &str,
+        params: &[Param<'_>],
+    ) -> Result<Vec<Row>, StatementFailure> {
+        let admin = self.require_admin_pool()?;
+        let mut tx = admin.begin_pre_auth_read().await?;
+        let res = tx.query(sql, params).await;
+        let finish = tx.finish().await;
+        let rows = res?;
+        finish?;
+        Ok(rows)
+    }
+
     /// Record a best-effort authentication event in `auth_event_log` on the long-lived `AppPool`.
     pub async fn record_auth_event(
         &self,
@@ -1327,7 +1371,8 @@ impl TxFactory {
         email: &str,
         client_ip: &str,
     ) -> Result<MailboxPrincipal, PrincipalError> {
-        let verified_user = setjoin_pg::mint::user(actor, Generation(1));
+        let verified_user =
+            setjoin_pg::mint::user(setjoin_pg_mint::AUTHORITY, actor, Generation(1));
         let actor_id = actor.get();
         let rows = self
             .pool
@@ -1400,7 +1445,7 @@ impl TxFactory {
         if is_guest {
             return Err(PrincipalError::GuestRefused);
         }
-        let verified_user = setjoin_pg::mint::user(actor, generation);
+        let verified_user = setjoin_pg::mint::user(setjoin_pg_mint::AUTHORITY, actor, generation);
         let mut tx = self.pool.begin_user_read(&verified_user).await?;
         let target_id = target_mailbox.get();
         let actor_id = actor.get();
@@ -1479,7 +1524,7 @@ impl TxFactory {
         entitlements: BTreeSet<String>,
         audit_meta: AuditMeta,
     ) -> Result<UserPrincipal, PrincipalError> {
-        let verified_user = setjoin_pg::mint::user(actor, generation);
+        let verified_user = setjoin_pg::mint::user(setjoin_pg_mint::AUTHORITY, actor, generation);
         let actor_id = actor.get();
         let rows = self
             .pool
@@ -1522,7 +1567,7 @@ impl TxFactory {
         if is_guest {
             return Err(PrincipalError::GuestRefused);
         }
-        let verified_user = setjoin_pg::mint::user(actor, generation);
+        let verified_user = setjoin_pg::mint::user(setjoin_pg_mint::AUTHORITY, actor, generation);
         let actor_id = actor.get();
         let rows = self
             .pool
@@ -1569,7 +1614,7 @@ impl TxFactory {
             return Err(PrincipalError::ImpersonationRefused);
         }
 
-        let verified_user = setjoin_pg::mint::user(actor, generation);
+        let verified_user = setjoin_pg::mint::user(setjoin_pg_mint::AUTHORITY, actor, generation);
         let actor_id = actor.get();
         // Single live query over active, unexpired, JIT-activated role assignments
         // plus dengbao.sod_mode toggle. Never falls back to JWT claims on error.
@@ -1796,6 +1841,34 @@ SELECT ra.role_group_id, \
             .await
     }
 
+    /// Run a 1-RTT pipelined `BEGIN READ WRITE` calendar write from a [`CalendarCapability`].
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_calendar_write_pipelined<C, T, P>(
+        &self,
+        cap: &CalendarCapability,
+        envelope: &CommandEnvelope<C>,
+        deadline: Instant,
+        sql: &'static str,
+        params: &[Param<'_>],
+        receipt: Option<ReceiptCommand>,
+        project: P,
+    ) -> CommandOutcome<T, StatementFailure>
+    where
+        P: FnOnce(Vec<Row>) -> Result<T, StatementFailure>,
+    {
+        self.pool
+            .run_mailbox_write_pipelined(
+                envelope,
+                cap.verified(),
+                deadline,
+                sql,
+                params,
+                receipt,
+                project,
+            )
+            .await
+    }
+
     /// Run a 1-RTT pipelined `BEGIN READ WRITE` calendar [`SqlContract`] write.
     #[allow(clippy::too_many_arguments)]
     pub async fn run_calendar_write_contract_pipelined<C, T, P>(
@@ -1909,6 +1982,33 @@ SELECT ra.role_group_id, \
                 receipt,
                 project,
             )
+            .await
+    }
+
+    /// Record an `email_decrypt_read` audit row for a read-authorized mailbox access.
+    pub async fn record_email_decrypt_audit(
+        &self,
+        cap: &ReadCapability,
+        envelope: &CommandEnvelope<()>,
+        deadline: Instant,
+        message_id: i64,
+    ) -> CommandOutcome<(), StatementFailure> {
+        let mailbox_id = cap.mailbox().get();
+        let actor_user_id = cap.actor().get();
+        self.pool
+            .run_mailbox_write(envelope, cap.verified(), deadline, async move |tx| {
+                tx.execute(
+                    "INSERT INTO mailbox_audit_log (mailbox_id, actor_user_id, action, message_id) \
+                     VALUES ($1, $2, 'email_decrypt_read', $3)",
+                    &[
+                        (&mailbox_id, Type::INT8),
+                        (&actor_user_id, Type::INT8),
+                        (&message_id, Type::INT8),
+                    ],
+                )
+                .await
+                .map(|_| ())
+            })
             .await
     }
 

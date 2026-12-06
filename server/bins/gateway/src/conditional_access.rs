@@ -13,15 +13,15 @@ use serde_json::value::RawValue;
 use setjoin_authz::token::KeySource;
 use setjoin_conditional_access::policies as db;
 use setjoin_conditional_access::policy;
-use setjoin_pg::{CommandOutcome, ScopedExecutor};
+use setjoin_pg::{AppPool, CommandOutcome, WorkerPool};
 use std::fmt;
 use std::sync::Arc;
 
 pub struct ConditionalAccessRoute<K: KeySource + 'static> {
-    pub exec: ScopedExecutor,
+    pub exec: AppPool,
     /// The worker credential (`DB_WORKER_DSN`) for the reads and writes Go makes on its worker
     /// pool (session log, user risk); the request credential when unset.
-    pub worker: Option<ScopedExecutor>,
+    pub worker: Option<WorkerPool>,
     pub keys: Arc<K>,
     pub issuer: String,
     pub tx_factory: setjoin_authz::principals::TxFactory,
@@ -299,7 +299,6 @@ impl<K: KeySource + 'static> Intercept for ConditionalAccessRoute<K> {
                 return bare(503, "service unavailable", &c, "");
             };
             let id = crate::jmap::reply::request_id(r.headers().get("x-request-id"), operation);
-            let worker_exec = worker.as_ref().unwrap_or(&exec);
             let ip = c.identity.client_ip.to_string();
             let Ok(user_principal) = factory.mint_user_from_authorized(&auth, &ip).await else {
                 return bare(500, "database error", &c, &id);
@@ -384,7 +383,7 @@ impl<K: KeySource + 'static> Intercept for ConditionalAccessRoute<K> {
                 Action::More(more) => {
                     let x = crate::conditional_access_more::Ctx {
                         exec: &exec,
-                        worker: worker_exec,
+                        worker: worker.as_ref(),
                         factory: &factory,
                         admin: &admin,
                         c: &c,

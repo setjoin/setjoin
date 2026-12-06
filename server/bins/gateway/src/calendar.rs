@@ -12,7 +12,7 @@ use crate::{Body, BoxFuture, Intercept, RequestContext};
 use hyper::{Method, Request, Response};
 use serde::de::{MapAccess, Visitor};
 use setjoin_authz::token::KeySource;
-use setjoin_pg::{CommandOutcome, Rejection, ScopedExecutor, StatementFailure, WorkerPool};
+use setjoin_pg::{AppPool, CommandOutcome, Rejection, StatementFailure, WorkerPool};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
@@ -24,9 +24,9 @@ pub trait SubscriptionKick: Send + Sync + 'static {
 }
 
 pub struct CalendarRoute<K: KeySource + 'static> {
-    pub exec: ScopedExecutor,
+    pub exec: AppPool,
     /// The BYPASSRLS credential of the public booking reducers.
-    pub worker: ScopedExecutor,
+    pub worker: WorkerPool,
     /// Plain-`INSERT` credential of the outbound queue.
     pub queue: Option<WorkerPool>,
     pub keys: Arc<K>,
@@ -597,7 +597,9 @@ impl<K: KeySource + 'static> CalendarRoute<K> {
         match what {
             Action::Meta => match self
                 .worker
-                .read(
+                .run_read_only_pipelined(
+                    None,
+                    None,
                     setjoin_calendar::sql::BOOKING_PUBLIC_GET.sql,
                     &[(&slug, Type::TEXT)],
                 )
@@ -616,7 +618,9 @@ impl<K: KeySource + 'static> CalendarRoute<K> {
                 }
                 match self
                     .worker
-                    .read(
+                    .run_read_only_pipelined(
+                        None,
+                        None,
                         setjoin_calendar::sql::BOOKING_SLOTS.sql,
                         &[(&slug, Type::TEXT), (&from, Type::TEXT), (&to, Type::TEXT)],
                     )
@@ -666,7 +670,7 @@ impl<K: KeySource + 'static> CalendarRoute<K> {
                 let ip_opt = Some(ip.as_str());
                 match self
                     .worker
-                    .read(
+                    .run_autocommit_query(
                         setjoin_calendar::sql::BOOKING_CREATE.sql,
                         &[
                             (&slug, Type::TEXT),
@@ -714,7 +718,7 @@ impl<K: KeySource + 'static> CalendarRoute<K> {
                 let verify_hash = crate::booking_mail::sha256_hex(&body.token);
                 match self
                     .worker
-                    .read(
+                    .run_autocommit_query(
                         setjoin_calendar::sql::BOOKING_CONFIRM.sql,
                         &[(&verify_hash, Type::TEXT), (&cancel_hash, Type::TEXT)],
                     )
@@ -764,7 +768,7 @@ impl<K: KeySource + 'static> CalendarRoute<K> {
                 let cancel_hash = crate::booking_mail::sha256_hex(&body.token);
                 match self
                     .worker
-                    .read(
+                    .run_autocommit_query(
                         setjoin_calendar::sql::BOOKING_CANCEL.sql,
                         &[(&cancel_hash, Type::TEXT)],
                     )
@@ -802,12 +806,10 @@ impl<K: KeySource + 'static> CalendarRoute<K> {
         )
         .await;
         if !matches!(entitled, Ok(Ok(true))) {
-            let actor = setjoin_contracts::ids::ActorId::new(auth.context().user_id())
-                .expect("verified actor");
             let ip = c.identity.client_ip.to_string();
             let _ = tokio::time::timeout(
                 setjoin_authz::precheck_timeout(),
-                self.exec.audit_app_blocked(actor, "calendar", &ip),
+                tx.audit_app_blocked(&user, "calendar", &ip),
             )
             .await;
             let detail = "Access to this application is not permitted for your account.";

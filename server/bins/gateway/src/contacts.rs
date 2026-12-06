@@ -14,11 +14,11 @@ use hyper::{Method, Request, Response};
 use serde::de::{MapAccess, Visitor};
 use setjoin_authz::token::KeySource;
 use setjoin_calendar::contacts as db;
-use setjoin_pg::{ScopedExecutor, StatementFailure};
+use setjoin_pg::{AppPool, StatementFailure};
 use std::sync::Arc;
 
 pub struct ContactsRoute<K: KeySource + 'static> {
-    pub exec: ScopedExecutor,
+    pub exec: AppPool,
     pub keys: Arc<K>,
     pub issuer: String,
     pub tx_factory: setjoin_authz::principals::TxFactory,
@@ -318,8 +318,8 @@ fn invalid_outcome() -> StatementFailure {
 
 impl Ctx<'_> {
     async fn write(&self, vc: &vcard::VCard, upsert: bool) -> Result<(), String> {
-        use setjoin_pg::{CommandOutcome, Rejection};
         use setjoin_pg::Type;
+        use setjoin_pg::{CommandOutcome, Rejection};
         let emails = vcard::values_json(&vc.emails, "address");
         let phones = vcard::values_json(&vc.phones, "number");
         let urls = vcard::values_json(&vc.urls, "url");
@@ -904,12 +904,10 @@ impl<K: KeySource + 'static> Intercept for ContactsRoute<K> {
                     r.headers().get("x-request-id"),
                     crate::jmap::random().unwrap_or([0; 16]),
                 );
-                let actor = setjoin_contracts::ids::ActorId::new(auth.context().user_id())
-                    .expect("verified actor");
                 let ip = c.identity.client_ip.to_string();
                 let _ = tokio::time::timeout(
                     setjoin_authz::precheck_timeout(),
-                    this.exec.audit_app_blocked(actor, "contacts", &ip),
+                    tx.audit_app_blocked(&user, "contacts", &ip),
                 )
                 .await;
                 let path = external(r.uri().path());
@@ -944,9 +942,11 @@ impl<K: KeySource + 'static> Intercept for ContactsRoute<K> {
             if post && path.ends_with("/import/csv/preview") {
                 this.preview(r, &out).await
             } else if post && path.ends_with("/import/csv") {
-                this.import_csv(&tx, &auth, &user, &client_ip, r, &out).await
+                this.import_csv(&tx, &auth, &user, &client_ip, r, &out)
+                    .await
             } else if post && path.ends_with("/import/vcf") {
-                this.import_vcf(&tx, &auth, &user, &client_ip, r, &out).await
+                this.import_vcf(&tx, &auth, &user, &client_ip, r, &out)
+                    .await
             } else if get && path.ends_with("/export/csv") {
                 this.export_book(&tx, &user, &r, &out, false).await
             } else if get && path.ends_with("/export/vcf") {

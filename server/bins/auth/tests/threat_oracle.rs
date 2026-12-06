@@ -874,7 +874,7 @@ async fn gated_server(
     request_dsn: &str,
     worker_dsn: &str,
 ) -> Result<Arc<AuthServer>, Err> {
-    let exec = setjoin_pg::ScopedExecutor::from_dsn(exec_dsn, 4).map_err(|e| e.0)?;
+    let exec = setjoin_pg::AppPool::from_dsn(exec_dsn, 4).map_err(|e| e.0)?;
     Ok(Arc::new(
         AuthServer::load(exec, cfg)
             .await?
@@ -2085,9 +2085,8 @@ async fn native_missing_gate_refuses_every_349a_route() {
     };
     let result = async {
         let cfg = rust_config(&n.db, Preset::Off, None)?;
-        let exec =
-            setjoin_pg::ScopedExecutor::from_dsn(n.db.app.as_deref().unwrap_or(&n.db.dsn), 4)
-                .map_err(|e| e.0)?;
+        let exec = setjoin_pg::AppPool::from_dsn(n.db.app.as_deref().unwrap_or(&n.db.dsn), 4)
+            .map_err(|e| e.0)?;
         let server = AuthServer::load(exec, cfg).await?;
         for path in [LOGIN, REFRESH, RESET, BEGIN, VERIFY] {
             let reply = server
@@ -3785,9 +3784,8 @@ async fn native_349b_missing_gate_refuses_every_newly_admitted_route() {
     };
     let result = async {
         let cfg = oidc_test_cfg(&n.db, Preset::Off, None)?;
-        let exec =
-            setjoin_pg::ScopedExecutor::from_dsn(n.db.app.as_deref().unwrap_or(&n.db.dsn), 4)
-                .map_err(|e| e.0)?;
+        let exec = setjoin_pg::AppPool::from_dsn(n.db.app.as_deref().unwrap_or(&n.db.dsn), 4)
+            .map_err(|e| e.0)?;
         let server = AuthServer::load(exec, cfg).await?;
         let cases: [(&str, &str); 22] = [
             ("GET", "/auth/totp/setup"),

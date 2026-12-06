@@ -13,7 +13,7 @@ use setjoin_gateway::{
     auth_admin::AuthAdminRoute, catchall::CatchallRoute, jmap::jwks::Jwks, Body, BoxFuture, Config,
     Gateway, Intercept, RequestContext, RouteTable, TrustedProxies,
 };
-use setjoin_pg::ScopedExecutor;
+use setjoin_pg::AppPool;
 use std::sync::Arc;
 
 struct Case {
@@ -237,7 +237,7 @@ pub async fn run(label: &str, mutant: bool) -> Result<(), BoxError> {
         let recording = go.is_some();
 
         let patient = std::time::Duration::from_secs(30);
-        let exec = ScopedExecutor::from_dsn_with(
+        let exec = setjoin_pg::AppPool::from_dsn_with(
             db.app.as_deref().unwrap_or(&db.dsn),
             4,
             setjoin_pg::Timeouts {
@@ -248,19 +248,8 @@ pub async fn run(label: &str, mutant: bool) -> Result<(), BoxError> {
         )
         .map_err(|e| e.0)?
         .with_audit_keys("22".repeat(32), String::new());
-        let worker = ScopedExecutor::from_dsn_with(
-            &db.dsn,
-            4,
-            setjoin_pg::Timeouts {
-                pool_wait: patient,
-                create: patient,
-                statement: patient,
-            },
-        )
-        .map_err(|e| e.0)?;
-
         let adapter = Probe {
-            inner: AuthAdminRoute::new(exec, Arc::new(common::recovery_keys()), "mailserver".into()),
+            inner: AuthAdminRoute::new(exec.clone(), Arc::new(common::recovery_keys()), "mailserver".into()),
             changed_status: mutant,
         };
         let mut inventory: Value =
@@ -282,7 +271,7 @@ pub async fn run(label: &str, mutant: bool) -> Result<(), BoxError> {
         } else {
             RouteTable::proxy_all()
                 .with(adapter)
-                .with_admission(worker, Arc::new(common::recovery_keys()), "mailserver".into(), None)
+                .with_admission(exec, Arc::new(common::recovery_keys()), "mailserver".into(), None)
                 .with_catchall(CatchallRoute::new())
         };
         let gateway = Gateway::new(
@@ -505,15 +494,14 @@ pub async fn verify_routing_and_guest() -> Result<(), BoxError> {
 
     let result = async {
         let exec = common::patient_exec(db.app.as_deref().unwrap_or(&db.dsn), 4)?;
-        let worker = common::patient_exec(&db.dsn, 4)?;
         let table = RouteTable::proxy_all()
             .with(AuthAdminRoute::new(
-                exec,
+                exec.clone(),
                 Arc::new(common::recovery_keys()),
                 "mailserver".into(),
             ))
             .with_admission(
-                worker,
+                exec,
                 Arc::new(common::recovery_keys()),
                 "mailserver".into(),
                 None,

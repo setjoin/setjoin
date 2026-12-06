@@ -20,7 +20,7 @@ use setjoin_boot::Subsystems;
 use setjoin_gateway::activation::{Activated, SdNotify};
 use setjoin_gateway::configuration::{Runtime as ConfigRuntime, Settings};
 use setjoin_gateway::runtime::{run_with_options, RuntimeOptions, DEFAULT_DRAIN_TIMEOUT};
-use setjoin_pg::{ListenHub, ScopedExecutor};
+use setjoin_pg::{AdminWorkerPool, AppPool, ListenHub};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 
@@ -329,17 +329,15 @@ async fn init_in_process_auth(
         &std::env::var("RUST_WORKERS_ON").unwrap_or_default(),
         &std::env::var("GO_WORKERS_OFF").unwrap_or_default(),
     )?;
-    let exec = ScopedExecutor::from_dsn(&config.dsn, 25)
-        .map_err(|e| format!("open auth request pool: {}", e.0))?;
+    let app_pool =
+        AppPool::from_dsn(&config.dsn, 25).map_err(|e| format!("open auth request pool: {e}"))?;
     let worker_dsn = config
         .worker_dsn
         .as_deref()
         .filter(|s| !s.is_empty())
         .unwrap_or(&config.dsn);
-    let worker_exec = ScopedExecutor::from_dsn(worker_dsn, 8)
-        .map_err(|e| format!("open auth worker pool: {}", e.0))?;
-
-    let app_pool = exec.app_pool();
+    let admin_pool = AdminWorkerPool::from_dsn(worker_dsn, 8)
+        .map_err(|e| format!("open auth worker pool: {e}"))?;
     let worker_pools =
         setjoin_threat::WorkerPools::from_dsns(&config.dsn, config.worker_dsn.as_deref())
             .map_err(|e| e.to_string())?;
@@ -357,9 +355,10 @@ async fn init_in_process_auth(
             }
         }
     };
-    let gate = setjoin_threat::Gate::load(app_pool, worker_pools, config.threat.clone(), geo)
-        .await
-        .map_err(|e| format!("auth threat gate init failed: {e}"))?;
+    let gate =
+        setjoin_threat::Gate::load(app_pool.clone(), worker_pools, config.threat.clone(), geo)
+            .await
+            .map_err(|e| format!("auth threat gate init failed: {e}"))?;
     let watchers = if let Some(hub) = listen_hub {
         setjoin_threat::Watchers::start_with_hub(gate.clone(), hub)
             .await
@@ -391,7 +390,7 @@ async fn init_in_process_auth(
     let tls_key = config.tls_key.clone();
 
     let server = Arc::new(
-        AuthServer::load_shared(exec, Some(worker_exec), config, unified_with_http)
+        AuthServer::load_shared(app_pool, Some(admin_pool), config, unified_with_http)
             .await?
             .with_gate(gate.clone())
             .with_boot_posture(boot_posture),

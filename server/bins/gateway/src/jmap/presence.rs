@@ -61,19 +61,28 @@ impl<K: KeySource + 'static> Intercept for PresenceRoute<K> {
             let _ = getrandom::getrandom(&mut nonce);
             let id = super::reply::request_id(r.headers().get("x-request-id"), nonce);
             let language = crate::chat_channels::problem_language(r.headers());
+            let user_principal = commands
+                .tx_factory
+                .mint_capability_user(actor, "", "")
+                .await;
             if !commands
-                .exec
-                .read(
+                .tx_factory
+                .app_pool()
+                .run_public_read_pipelined(
                     "SELECT check_user_app_entitlement($1,'chat')",
                     &[(&user, Type::INT8)],
                 )
                 .await
-                .is_ok_and(|r| r[0].get::<_, bool>(0))
+                .is_ok_and(|r| {
+                    r.first().and_then(|row| row.try_get::<_, bool>(0).ok()) == Some(true)
+                })
             {
-                let _ = commands
-                    .exec
-                    .audit_app_blocked(actor, "chat", &c.identity.client_ip.to_string())
-                    .await;
+                if let Ok(ref principal) = user_principal {
+                    let _ = commands
+                        .tx_factory
+                        .audit_app_blocked(principal, "chat", &c.identity.client_ip.to_string())
+                        .await;
+                }
                 let body = crate::problem::Problem::new(
                     403,
                     "Access to this application is not permitted for your account.",
@@ -111,13 +120,24 @@ impl<K: KeySource + 'static> Intercept for PresenceRoute<K> {
             }
             let mut admitted = HashSet::new();
             if identity.is_guest() && !ids.is_empty() {
-                match crate::policy_composition::user_read(
-                    &commands.exec,
-                    actor,
-                    "SELECT DISTINCT m2.user_id FROM chat_channel_members m1 JOIN chat_channel_members m2 ON m2.channel_id=m1.channel_id WHERE m1.user_id=$1 AND m2.user_id=ANY($2)",
-                    &[(&user, Type::INT8), (&ids, Type::INT8_ARRAY)],
-                )
-                .await
+                let Ok(ref principal) = user_principal else {
+                    return crate::chat_channels::problem(
+                        500,
+                        "presence scope lookup failed",
+                        "/chat/presence",
+                        &c,
+                        id,
+                        &language,
+                    );
+                };
+                match commands
+                    .tx_factory
+                    .run_user_read_pipelined(
+                        principal,
+                        "SELECT DISTINCT m2.user_id FROM chat_channel_members m1 JOIN chat_channel_members m2 ON m2.channel_id=m1.channel_id WHERE m1.user_id=$1 AND m2.user_id=ANY($2)",
+                        &[(&user, Type::INT8), (&ids, Type::INT8_ARRAY)],
+                    )
+                    .await
                 {
                     Ok(rows) => {
                         admitted.extend(rows.iter().filter_map(|r| r.try_get::<_, i64>(0).ok()));
@@ -182,8 +202,8 @@ fn valid_escapes(bytes: &[u8]) -> bool {
     true
 }
 
-async fn enabled(exec: &setjoin_pg::ScopedExecutor, key: &str) -> bool {
-    exec.read(
+async fn enabled(exec: &setjoin_pg::AppPool, key: &str) -> bool {
+    exec.run_public_read_pipelined(
         "SELECT coalesce((SELECT enabled FROM feature_toggles WHERE key=$1),false)",
         &[(&key, Type::TEXT)],
     )

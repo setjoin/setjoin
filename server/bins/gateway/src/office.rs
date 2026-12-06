@@ -3,20 +3,19 @@ use http_body_util::BodyExt;
 // Office HTTP edge. Reducers resolve launch tokens and current file authority.
 use crate::{Body, BoxFuture, Intercept, RequestContext};
 use hyper::{Method, Request, Response};
-use setjoin_pg::ScopedExecutor;
+use setjoin_pg::{AppPool, WorkerPool};
 pub struct OfficeRoute {
-    exec: ScopedExecutor,
+    exec: AppPool,
     store: Option<std::sync::Arc<crate::recovery_worker::S3Store>>,
     proof: std::sync::Arc<crate::office_provider::ProofVerifier>,
     tx_factory: setjoin_authz::principals::TxFactory,
 }
 impl OfficeRoute {
     pub fn new(
-        exec: ScopedExecutor,
+        exec: AppPool,
         store: Option<std::sync::Arc<crate::recovery_worker::S3Store>>,
     ) -> Self {
-        let app_pool = exec.app_pool();
-        let tx_factory = setjoin_authz::principals::TxFactory::new(app_pool);
+        let tx_factory = setjoin_authz::principals::TxFactory::new(exec.clone());
         Self {
             exec,
             store,
@@ -658,8 +657,8 @@ async fn stage_chunk(
 }
 
 pub struct OfficeAdminRoute<K: setjoin_authz::token::KeySource + 'static> {
-    pub exec: ScopedExecutor,
-    pub worker: ScopedExecutor,
+    pub exec: AppPool,
+    pub worker: WorkerPool,
     pub keys: std::sync::Arc<K>,
     pub issuer: String,
     pub provider_client: Option<reqwest::Client>,

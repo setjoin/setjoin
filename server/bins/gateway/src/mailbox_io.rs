@@ -18,14 +18,14 @@ use setjoin_authz::token::KeySource;
 use setjoin_mailboxes::import_export as db;
 use setjoin_mailboxes::mimeutil::{self, ImportFields};
 use setjoin_mailboxes::ziparchive::{self, Archive, ZipStream};
-use setjoin_pg::{CommandOutcome, ScopedExecutor, StatementFailure};
+use setjoin_pg::{AppPool, CommandOutcome, StatementFailure, WorkerPool};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
 pub struct MailboxIoRoute<K: KeySource + 'static, S: ObjectStore + 'static> {
-    pub exec: ScopedExecutor,
+    pub exec: AppPool,
     /// The `setjoin_worker` credential: every read and write of this slice.
-    pub worker: ScopedExecutor,
+    pub worker: WorkerPool,
     pub store: Arc<S>,
     pub keys: Arc<K>,
     pub issuer: String,
@@ -226,7 +226,7 @@ impl Fail {
 
 /// Everything one import needs besides the message.
 struct Importer<'a, S: ObjectStore> {
-    worker: &'a ScopedExecutor,
+    worker: &'a WorkerPool,
     proof: &'a setjoin_authz::principals::AdminPermissionProof,
     store: &'a S,
     actor_id: i64,
@@ -265,8 +265,8 @@ impl<S: ObjectStore> Importer<'_, S> {
             .await
             .map_err(|_| Fail::Generic)?;
         let staging_opt = Some(staging_key.as_str());
-        let worker_pool = self.worker.try_worker_pool().ok_or(Fail::Generic)?;
-        let react_rows = match worker_pool
+        let react_rows = match self
+            .worker
             .run_autocommit_query(
                 "SELECT public.blob_gc_reactivate_v2($1, $2)::text",
                 &[

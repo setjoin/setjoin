@@ -77,9 +77,24 @@ pub async fn identity_baseline_restore(
 /// The adapters' default 1 s pool wait / 2 s statement deadline forwards the request
 /// to Go on a loaded host and masquerades as a parity failure (#368, #421). Only the
 /// deadlines are widened; every assertion is unchanged.
-pub fn patient_exec(dsn: &str, size: usize) -> Result<setjoin_pg::ScopedExecutor, BoxError> {
+pub fn patient_exec(dsn: &str, size: usize) -> Result<setjoin_pg::AppPool, BoxError> {
     let patient = std::time::Duration::from_secs(30);
-    Ok(setjoin_pg::ScopedExecutor::from_dsn_with(
+    Ok(setjoin_pg::AppPool::from_dsn_with(
+        dsn,
+        size,
+        setjoin_pg::Timeouts {
+            pool_wait: patient,
+            create: patient,
+            statement: patient,
+        },
+    )
+    .map_err(|e| e.0)?)
+}
+
+#[allow(dead_code)]
+pub fn patient_worker(dsn: &str, size: usize) -> Result<setjoin_pg::WorkerPool, BoxError> {
+    let patient = std::time::Duration::from_secs(30);
+    Ok(setjoin_pg::WorkerPool::from_dsn_with(
         dsn,
         size,
         setjoin_pg::Timeouts {
@@ -436,41 +451,38 @@ pub fn golden_doc(
 
 #[allow(dead_code)]
 pub trait AsWorkerExec {
-    fn as_worker_exec(&self) -> Option<&setjoin_pg::ScopedExecutor>;
+    fn as_worker_exec(&self) -> Option<&setjoin_pg::WorkerPool>;
 }
 
-impl AsWorkerExec for setjoin_pg::ScopedExecutor {
-    fn as_worker_exec(&self) -> Option<&setjoin_pg::ScopedExecutor> {
+impl AsWorkerExec for setjoin_pg::WorkerPool {
+    fn as_worker_exec(&self) -> Option<&setjoin_pg::WorkerPool> {
         Some(self)
     }
 }
 
-impl AsWorkerExec for &setjoin_pg::ScopedExecutor {
-    fn as_worker_exec(&self) -> Option<&setjoin_pg::ScopedExecutor> {
+impl AsWorkerExec for &setjoin_pg::WorkerPool {
+    fn as_worker_exec(&self) -> Option<&setjoin_pg::WorkerPool> {
         Some(*self)
     }
 }
 
 impl<T: AsWorkerExec> AsWorkerExec for Option<T> {
-    fn as_worker_exec(&self) -> Option<&setjoin_pg::ScopedExecutor> {
+    fn as_worker_exec(&self) -> Option<&setjoin_pg::WorkerPool> {
         self.as_ref().and_then(AsWorkerExec::as_worker_exec)
     }
 }
 
 /// Derive a test-scoped [`setjoin_authz::principals::TxFactory`] from test
-/// executors so routes constructed directly in tests receive an explicit
+/// pools so routes constructed directly in tests receive an explicit
 /// `TxFactory` rather than building one per request.
 #[allow(dead_code)]
 pub fn tx_factory(
-    app: &setjoin_pg::ScopedExecutor,
-    worker: Option<&setjoin_pg::ScopedExecutor>,
+    app: &setjoin_pg::AppPool,
+    worker: Option<&setjoin_pg::WorkerPool>,
 ) -> setjoin_authz::principals::TxFactory {
-    let app_pool = app.try_app_pool().expect("test executor requires AppPool");
+    let app_pool = app.clone();
     let groups = Arc::new(setjoin_authz::groups::GroupResolver::new(app_pool.clone()));
-    match worker
-        .and_then(setjoin_pg::ScopedExecutor::try_worker_pool)
-        .or_else(|| app.try_worker_pool())
-    {
+    match worker {
         Some(wp) => {
             setjoin_authz::principals::TxFactory::with_admin_pool(app_pool, wp.admin_pool(), groups)
         }
@@ -480,7 +492,7 @@ pub fn tx_factory(
 
 #[allow(dead_code)]
 pub fn tx_factory_with<W: AsWorkerExec>(
-    app: &setjoin_pg::ScopedExecutor,
+    app: &setjoin_pg::AppPool,
     worker: &W,
 ) -> setjoin_authz::principals::TxFactory {
     tx_factory(app, worker.as_worker_exec())

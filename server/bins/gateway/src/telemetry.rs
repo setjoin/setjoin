@@ -5,7 +5,7 @@ use http_body_util::{BodyExt, Full};
 use hyper::{Request, Response, StatusCode};
 use serde::Deserialize;
 use setjoin_authz::device::{DeviceRequest, DeviceResolver, VerifiedDevice};
-use setjoin_pg::{ScopedExecutor, Type, WorkerPool};
+use setjoin_pg::{AppPool, Type, WorkerPool};
 use setjoin_static::telemetry::Report;
 use std::{
     collections::{BTreeMap, HashMap},
@@ -151,13 +151,13 @@ async fn insert_report(
 }
 
 pub async fn serve(
-    exec: &ScopedExecutor,
-    worker_exec: Option<&ScopedExecutor>,
+    app_pool: &AppPool,
+    worker: Option<&WorkerPool>,
     mut r: Request<Body>,
     c: &RequestContext,
     id: String,
 ) -> Response<Body> {
-    if crate::assist::feature_on(exec, "device_telemetry").await != Some(true) {
+    if crate::assist::feature_on(app_pool, "device_telemetry").await != Some(true) {
         return reply(204, None, c, id);
     }
     let Some(bytes) = body(&mut r).await else {
@@ -169,21 +169,14 @@ pub async fn serve(
     if claimed <= 0 {
         return reply(400, Some("device_id is required"), c, id);
     }
-    let Some(app_pool) = exec.try_app_pool() else {
-        return reply(503, Some("database unavailable"), c, id);
-    };
     let mut resolver = DeviceResolver::new(
-        app_pool,
+        app_pool.clone(),
         device_hmac_key_from_env(),
         setjoin_config_secret::CryptoProfile::parse(
             &std::env::var("CRYPTO_ALGORITHM_PROFILE").unwrap_or_default(),
         ),
     );
-    if let Some(admin) = worker_exec
-        .and_then(|w| w.try_worker_pool())
-        .or_else(|| exec.try_worker_pool())
-        .map(|wp| wp.admin_pool())
-    {
+    if let Some(admin) = worker.map(|wp| wp.admin_pool()) {
         resolver = resolver.with_worker(admin);
     } else if let Ok(dsn) = std::env::var("DB_WORKER_DSN") {
         if !dsn.trim().is_empty() {

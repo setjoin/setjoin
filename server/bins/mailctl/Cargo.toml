@@ -27,7 +27,7 @@ unicode-properties = { version = "=0.1.4", default-features = false, features = 
 bcrypt = "=0.17.1"
 ring = "=0.17.14"
 jiff = "=0.2.39"
-setjoin-pg = { path = "../../crates/pg" }
+setjoin-pg = { path = "../../crates/pg", features = ["operator"] }
 setjoin-search = { path = "../../crates/search" }
 setjoin-tls = { path = "../../crates/tls", default-features = false }
 setjoin-workqueue = { path = "../../crates/workqueue", features = ["operator"] }

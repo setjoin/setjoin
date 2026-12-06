@@ -3,7 +3,7 @@ use crate::{Body, BoxFuture, Intercept, RequestContext};
 use http_body_util::BodyExt;
 use hyper::{Request, Response};
 use setjoin_authz::token::KeySource;
-use setjoin_pg::ScopedExecutor;
+use setjoin_pg::{AppPool, WorkerPool};
 use std::sync::Arc;
 
 /// Scoped approval email-link HMAC secret (`APPROVAL_LINK_SECRET`), falling
@@ -18,8 +18,8 @@ pub fn link_secret_from_env() -> Vec<u8> {
 }
 
 pub struct ApprovalsRoute<K: KeySource + 'static> {
-    pub exec: ScopedExecutor,
-    pub worker_exec: ScopedExecutor,
+    pub exec: AppPool,
+    pub worker_exec: WorkerPool,
     pub keys: Arc<K>,
     pub issuer: String,
     pub secret: Vec<u8>,
@@ -1412,7 +1412,7 @@ fn email_error(c: &RequestContext, id: String) -> Response<Body> {
 /// tenant `UserTx`, because approving delivers held messages to recipient
 /// mailboxes and `outbound_queue`.
 async fn worker_decide_mail(
-    worker_exec: &ScopedExecutor,
+    worker_exec: &WorkerPool,
     actor: i64,
     consumer: &str,
     request_id: i64,
@@ -1434,10 +1434,7 @@ async fn worker_decide_mail(
             return setjoin_pg::CommandOutcome::RolledBack(setjoin_pg::Rejection::Unavailable);
         }
     };
-    let Some(pool) = worker_exec.try_worker_pool() else {
-        return setjoin_pg::CommandOutcome::RolledBack(setjoin_pg::Rejection::Unavailable);
-    };
-    let mut tx = match pool.begin_read_write().await {
+    let mut tx = match worker_exec.begin_read_write().await {
         Ok(tx) => tx,
         Err(e) => {
             return setjoin_pg::CommandOutcome::RolledBack(setjoin_pg::Rejection::Statement(e));
@@ -1496,7 +1493,7 @@ async fn worker_decide_mail(
 /// (`BYPASSRLS`) because approval provisions an external guest account and
 /// invite record.
 async fn worker_decide_guest_invite(
-    worker_exec: &ScopedExecutor,
+    worker_exec: &WorkerPool,
     actor: i64,
     request_id: i64,
     decision: &str,
@@ -1505,10 +1502,7 @@ async fn worker_decide_guest_invite(
     operation: [u8; 16],
 ) -> setjoin_pg::CommandOutcome<setjoin_guests::Prepared, setjoin_pg::StatementFailure> {
     let op = setjoin_contracts::ids::OperationId(operation);
-    let Some(pool) = worker_exec.try_worker_pool() else {
-        return setjoin_pg::CommandOutcome::RolledBack(setjoin_pg::Rejection::Unavailable);
-    };
-    let mut tx = match pool.begin_read_write().await {
+    let mut tx = match worker_exec.begin_read_write().await {
         Ok(tx) => tx,
         Err(e) => {
             return setjoin_pg::CommandOutcome::RolledBack(setjoin_pg::Rejection::Statement(e));

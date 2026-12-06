@@ -16,15 +16,14 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     )?;
     #[cfg(unix)]
     let mut hup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
-    let mut exec = setjoin_pg::ScopedExecutor::from_dsn(&config.dsn, 25)
+    let mut app_pool = setjoin_pg::AppPool::from_dsn(&config.dsn, 25)
         .map_err(|_| "open auth request pool")?;
     if !config.db_encryption_key.is_empty() || !config.audit_hmac_key.is_empty() {
-        exec = exec.with_audit_keys(
+        app_pool = app_pool.with_audit_keys(
             config.db_encryption_key.clone(),
             config.audit_hmac_key.clone(),
         );
     }
-    let app_pool = exec.app_pool();
     let version: i32 = app_pool
         .run_public_read_pipelined(
             "SELECT COALESCE(MAX(version),0)::int4 FROM schema_migrations",
@@ -89,7 +88,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             }
         }
     };
-    let gate = setjoin_threat::Gate::load(app_pool, worker, config.threat.clone(), geo).await?;
+    let gate =
+        setjoin_threat::Gate::load(app_pool.clone(), worker, config.threat.clone(), geo).await?;
     let _watchers = setjoin_threat::Watchers::start(
         gate.clone(),
         &config.direct_dsn,
@@ -108,7 +108,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     };
     let drain_worker_dsn = config.worker_dsn.clone();
     let server = Arc::new(
-        AuthServer::load(exec, config)
+        AuthServer::load(app_pool, config)
             .await?
             .with_gate(gate)
             .with_boot_posture(boot_posture),

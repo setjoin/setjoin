@@ -80,7 +80,7 @@ pub(crate) async fn resolve_active_roles(
                  AND admin_assignment_active(eligible, activated_until)";
     let rows = match ActorId::new(user) {
         Ok(actor) => {
-            let verified = setjoin_pg::mint::user(actor, Generation(1));
+            let verified = setjoin_pg::mint::user(setjoin_pg_mint::AUTHORITY, actor, Generation(1));
             pool.run_user_read_pipelined(&verified, sql, &[(&user, Type::INT8)])
                 .await?
         }
@@ -98,7 +98,7 @@ pub async fn resolve_trust(pool: &AppPool, c: &Context) -> String {
     }
     let hash = format!("{:x}", Sha256::digest(c.device_fp.as_bytes()));
     let actor = ActorId::new(c.user_id).expect("positive user");
-    let verified = setjoin_pg::mint::user(actor, Generation(1));
+    let verified = setjoin_pg::mint::user(setjoin_pg_mint::AUTHORITY, actor, Generation(1));
     if pool.run_user_read_pipelined(&verified,"SELECT compliance_status='compliant' FROM managed_devices WHERE device_hash=$1 AND user_id=$2",&[(&hash,Type::TEXT),(&c.user_id,Type::INT8)]).await.is_ok_and(|r|r.first().is_some_and(|r|r.get::<_,bool>(0))){return "managed".into();}
     if pool.run_user_read_pipelined(&verified,"SELECT EXISTS(SELECT 1 FROM device_registry WHERE user_id=$1 AND device_hash=$2 AND last_seen>now()-INTERVAL '90 days' AND auth_count>=3)",&[(&c.user_id,Type::INT8),(&hash,Type::TEXT)]).await.is_ok_and(|r|r[0].get::<_,bool>(0)){return "known".into();}
     "unknown".into()

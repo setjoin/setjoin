@@ -42,11 +42,9 @@ fn boot_probe_process() {
 
 async fn inspect_fixture_secrets() -> serde_json::Value {
     use setjoin_config_secret::{keyring_from_env, ConfigSecretCodec};
-    let db = setjoin_pg::operator::OperatorConnection::connect(&std::env::var("DB_DSN").unwrap())
-        .await
-        .unwrap();
+    let db = setjoin_pg::AppPool::from_dsn(&std::env::var("DB_DSN").unwrap(), 1).unwrap();
     let deployment = db
-        .query(
+        .run_public_read_pipelined(
             "SELECT value #>> '{}' FROM system_config WHERE key='identity.deployment_id'",
             &[],
         )
@@ -55,7 +53,7 @@ async fn inspect_fixture_secrets() -> serde_json::Value {
     let codec =
         ConfigSecretCodec::new(keyring_from_env(&deployment[0].get::<_, String>(0)).unwrap())
             .unwrap();
-    let rows=db.query("SELECT key,value::text FROM system_config WHERE key IN ('ad_sync_password_enc','ldap_sync_boot_enc','assist.api_key') ORDER BY key",&[]).await.unwrap();
+    let rows=db.run_public_read_pipelined("SELECT key,value::text FROM system_config WHERE key IN ('ad_sync_password_enc','ldap_sync_boot_enc','assist.api_key') ORDER BY key",&[]).await.unwrap();
     let mut values = serde_json::Map::new();
     for row in rows {
         let key = row.get::<_, String>(0);

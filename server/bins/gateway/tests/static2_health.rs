@@ -116,7 +116,7 @@ async fn observe(db: &Db, failed: &'static str, record: bool) -> Result<(), BoxE
             setjoin_gateway::surface::SurfaceRoute {
                 tx_factory: crate::common::tx_factory_with(
                     &__tx_app,
-                    &None::<setjoin_pg::ScopedExecutor>,
+                    &None::<setjoin_pg::WorkerPool>,
                 ),
                 discovery: None,
                 exec: __tx_app,
@@ -297,7 +297,7 @@ async fn shared_health_gate_shares_verdict_between_admin_and_public_295() -> Res
         })),
     );
     let exec = common::patient_exec(db.app.as_deref().unwrap_or(&db.dsn), 2)?;
-    let worker = common::patient_exec(db.worker.as_deref().unwrap_or(&db.dsn), 2)?;
+    let worker = common::patient_worker(db.worker.as_deref().unwrap_or(&db.dsn), 2)?;
     let keys = Arc::new(common::recovery_keys());
     let platform = setjoin_gateway::platform::PlatformRoute::new(
         exec.clone(),
@@ -308,7 +308,7 @@ async fn shared_health_gate_shares_verdict_between_admin_and_public_295() -> Res
     .with_livekit(livekit)
     .with_health_gate(gate.clone());
     let surface = setjoin_gateway::surface::SurfaceRoute {
-        tx_factory: crate::common::tx_factory_with(&exec, &None::<setjoin_pg::ScopedExecutor>),
+        tx_factory: crate::common::tx_factory_with(&exec, &None::<setjoin_pg::WorkerPool>),
         discovery: None,
         exec,
         worker: None,

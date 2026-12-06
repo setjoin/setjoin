@@ -270,7 +270,7 @@ async fn oversize_bodies_rejected_for_ack_unsuppress_and_set_config() -> Result<
 
     let result: Result<(), common::BoxError> = async {
         let exec = common::patient_exec(db.app.as_deref().unwrap_or(&db.dsn), 4)?;
-        let worker = common::patient_exec(db.worker_dsn(), 4)?;
+        let worker = common::patient_worker(db.worker_dsn(), 4)?;
         let route =
             PlatformTermsRoute::new(exec, Arc::new(common::recovery_keys()), "mailserver".into())
                 .with_worker(worker);

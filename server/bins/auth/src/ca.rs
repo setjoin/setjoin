@@ -312,19 +312,10 @@ impl AuthServer {
             return None;
         }
         let device_hash = format!("{:x}", Sha256::digest(fp.as_bytes()));
-        let actor = setjoin_contracts::ids::ActorId::new(user_id).ok()?;
-        let rows = crate::policy_composition::user_read(
-            &self.app_pool,
-            actor,
-            "SELECT compliance_status FROM managed_devices WHERE device_hash=$1 AND user_id=$2",
-            &[
-                (&device_hash, setjoin_pg::Type::TEXT),
-                (&user_id, setjoin_pg::Type::INT8),
-            ],
-        )
-        .await
-        .ok()?;
-        let status = rows.first()?.try_get::<_, String>(0).ok()?;
+        let status = self
+            .device_resolver
+            .managed_compliance_status(user_id, &device_hash)
+            .await?;
         map_managed_compliance_to_claim(&device_hash, &status)
     }
 
@@ -521,7 +512,7 @@ mod tests {
     #[test]
     fn cookie_header_omits_max_age_without_zero_deletion() {
         let server = AuthServer::new(
-            setjoin_pg::ScopedExecutor::from_dsn("postgres://nobody@127.0.0.1:1/none", 1).unwrap(),
+            setjoin_pg::AppPool::from_dsn("postgres://nobody@127.0.0.1:1/none", 1).unwrap(),
         );
         let always = server
             .access_cookie_header("tok", false, "always", false)

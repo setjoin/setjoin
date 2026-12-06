@@ -3,7 +3,7 @@ use crate::{Body, BoxFuture, Intercept, RequestContext};
 use hyper::{Method, Request, Response};
 use setjoin_authz::token::KeySource;
 use setjoin_compliance as db;
-use setjoin_pg::{CommandOutcome, ScopedExecutor};
+use setjoin_pg::{AppPool, CommandOutcome, WorkerPool};
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug)]
@@ -31,8 +31,8 @@ impl WormConfig {
 }
 
 pub struct ComplianceRoute<K: KeySource + 'static> {
-    pub exec: ScopedExecutor,
-    pub worker: ScopedExecutor,
+    pub exec: AppPool,
+    pub worker: WorkerPool,
     pub jobs: SearchJobs,
     pub store: Option<Arc<crate::recovery_worker::S3Store>>,
     pub worm: Option<WormConfig>,
@@ -612,7 +612,7 @@ impl<K: KeySource + 'static> Intercept for ComplianceRoute<K> {
 /// returning a single text value on `WorkerPool` (`BYPASSRLS`) with a durable
 /// `rust_operation_receipts` row.
 async fn worker_text_command(
-    worker: &ScopedExecutor,
+    worker: &WorkerPool,
     _admin: &setjoin_authz::principals::AdminPermissionProof,
     contract: &'static setjoin_pg::SqlContract,
     values: &[&(dyn setjoin_pg::ToSql + Sync)],
@@ -635,7 +635,7 @@ async fn worker_text_command(
 /// returning a single `i64` value on `WorkerPool` (`BYPASSRLS`) with a durable
 /// `rust_operation_receipts` row.
 async fn worker_i64_command(
-    worker: &ScopedExecutor,
+    worker: &WorkerPool,
     _admin: &setjoin_authz::principals::AdminPermissionProof,
     contract: &'static setjoin_pg::SqlContract,
     values: &[&(dyn setjoin_pg::ToSql + Sync)],
@@ -655,7 +655,7 @@ async fn worker_i64_command(
 }
 
 async fn worker_contract_command<T, P>(
-    worker: &ScopedExecutor,
+    worker: &WorkerPool,
     _admin: &setjoin_authz::principals::AdminPermissionProof,
     contract: &'static setjoin_pg::SqlContract,
     values: &[&(dyn setjoin_pg::ToSql + Sync)],
@@ -667,10 +667,7 @@ where
     P: FnOnce(Vec<setjoin_pg::Row>) -> Result<T, setjoin_pg::StatementFailure>,
 {
     let op = setjoin_contracts::ids::OperationId(operation);
-    let Some(pool) = worker.try_worker_pool() else {
-        return CommandOutcome::RolledBack(setjoin_pg::Rejection::Unavailable);
-    };
-    let mut tx = match pool.begin_read_write().await {
+    let mut tx = match worker.begin_read_write().await {
         Ok(tx) => tx,
         Err(e) => return CommandOutcome::RolledBack(setjoin_pg::Rejection::Statement(e)),
     };
@@ -1026,7 +1023,7 @@ fn worm_legal_hold_enabled() -> bool {
 }
 
 async fn apply_legal_hold(
-    worker: &ScopedExecutor,
+    worker: &WorkerPool,
     store: Option<&crate::recovery_worker::S3Store>,
     held: &[db::HeldMessage],
     on: bool,
@@ -1038,7 +1035,9 @@ async fn apply_legal_hold(
     let ids: Vec<i64> = held.iter().map(|m| m.id).collect();
     let received_ats: Vec<String> = held.iter().map(|m| m.received_at.clone()).collect();
     let rows = match worker
-        .read(
+        .run_read_only_pipelined(
+            None,
+            None,
             "SELECT DISTINCT ma.blob_sha256 \
              FROM unnest($1::bigint[], $2::text[]::timestamptz[]) AS target(message_id, received_at) \
              JOIN message_attachments ma \

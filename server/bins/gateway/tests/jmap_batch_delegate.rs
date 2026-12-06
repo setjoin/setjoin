@@ -21,7 +21,7 @@ use setjoin_gateway::jmap::jwks::{jwk, Jwks};
 use setjoin_gateway::jmap::limit::{EdgeLimit, Limiter};
 use setjoin_gateway::jmap::{JmapCommands, JmapRoute, JmapServices};
 use setjoin_gateway::RouteTable;
-use setjoin_pg::ScopedExecutor;
+use setjoin_pg::AppPool;
 use tokio::sync::Mutex;
 use tokio_postgres::types::Type;
 use tokio_postgres::Client;
@@ -65,7 +65,7 @@ fn sign(key: &SigningKey, header: &Value, claims: &Value) -> String {
 
 struct Env {
     owner: Client,
-    exec: ScopedExecutor,
+    exec: AppPool,
     dsn: String,
     app_dsn: Option<String>,
     gateway: std::net::SocketAddr,
@@ -121,8 +121,9 @@ async fn env(db: &Db) -> Env {
         let doc = doc.clone();
         Box::pin(async move { Ok(doc) })
     })));
-    let exec = ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).expect("pool");
-    let worker = ScopedExecutor::from_dsn(&db.dsn, 2).expect("worker pool");
+    let exec =
+        setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).expect("pool");
+    let worker = setjoin_pg::WorkerPool::from_dsn(&db.dsn, 2).expect("worker pool");
     let services = Arc::new(JmapServices::new(
         worker.clone(),
         "mail.test".into(),
@@ -146,7 +147,7 @@ async fn env(db: &Db) -> Env {
         jwks,
         "mailserver".into(),
     )
-    .with_workers(ScopedExecutor::from_dsn(&db.dsn, 2).unwrap(), worker_db)
+    .with_workers(worker_db)
     .with_direct(db.direct.clone());
     let routes = RouteTable::proxy_all().with(route).with_runtime(runtime);
     let gateway = common::gateway_limited(
@@ -1396,8 +1397,8 @@ wave1_case!(wave2a_email_recovery_receipt_end_to_end, |e| {
         let doc = doc.clone();
         Box::pin(async move { Ok(doc) })
     })));
-    let exec = ScopedExecutor::from_dsn(e.app_dsn.as_deref().unwrap_or(&e.dsn), 4).unwrap();
-    let worker = ScopedExecutor::from_dsn(&e.dsn, 2).unwrap();
+    let exec = setjoin_pg::AppPool::from_dsn(e.app_dsn.as_deref().unwrap_or(&e.dsn), 4).unwrap();
+    let worker = setjoin_pg::WorkerPool::from_dsn(&e.dsn, 2).unwrap();
     let mut services = JmapServices::new(worker.clone(), "mail.test".into(), 64);
     services.continuity_boot = Some(boot.to_owned());
     services.continuity_signer = Some(signer.clone());
@@ -1777,11 +1778,11 @@ wave1_case!(wave2b_smime_attachments_and_decrypt_on_read, |e| {
         let doc = doc.clone();
         Box::pin(async move { Ok(doc) })
     })));
-    let exec = ScopedExecutor::from_dsn(e.app_dsn.as_deref().unwrap_or(&e.dsn), 4).unwrap();
+    let exec = setjoin_pg::AppPool::from_dsn(e.app_dsn.as_deref().unwrap_or(&e.dsn), 4).unwrap();
     // Pool size 1 forces connection reuse across actor transitions, verifying
     // transaction-local AUDIT_SCOPE and actor-scoped key isolation.
     let worker_dsn = std::env::var("DB_WORKER_DSN").unwrap_or_else(|_| e.dsn.clone());
-    let worker = ScopedExecutor::from_dsn(&worker_dsn, 1)
+    let worker = setjoin_pg::WorkerPool::from_dsn(&worker_dsn, 1)
         .unwrap()
         .with_audit_keys(ENC_KEY.into(), String::new());
     let store = Arc::new(

@@ -11,7 +11,6 @@ use setjoin_gateway::{
     devices::DevicesRoute, Body, BoxFuture, Config, Gateway, Intercept, RequestContext, RouteTable,
     TrustedProxies,
 };
-use setjoin_pg::ScopedExecutor;
 use std::sync::Arc;
 
 pub mod expected;
@@ -208,11 +207,11 @@ async fn run_inner(action: &str, kind: &str, fault: Option<&str>) -> Result<(), 
         let recording = go.is_some();
         let patient = std::time::Duration::from_secs(30);
         let timeouts = setjoin_pg::Timeouts { pool_wait: patient, create: patient, statement: patient };
-        let exec = ScopedExecutor::from_dsn_with(db.app.as_deref().unwrap_or(&db.dsn), 4, timeouts)
+        let exec = setjoin_pg::AppPool::from_dsn_with(db.app.as_deref().unwrap_or(&db.dsn), 4, timeouts)
             .map_err(|e| e.0)?
             .with_audit_keys("22".repeat(32), String::new());
         let adapter = Probe {
-            inner: { let __tx_worker = exec.clone(); DevicesRoute { tx_factory: crate::common::tx_factory_with(&exec, &__tx_worker),
+            inner: { let __tx_worker = setjoin_pg::WorkerPool::from_dsn_with(&db.dsn, 4, timeouts).map_err(|e| e.0)?.with_audit_keys("22".repeat(32), String::new()); DevicesRoute { tx_factory: crate::common::tx_factory_with(&exec, &__tx_worker),
                 worker: __tx_worker,
                 exec,
                 keys: Arc::new(common::recovery_keys()),
@@ -523,13 +522,17 @@ pub async fn mdm_devices_filters_query() -> Result<(), BoxError> {
     let fx = Fx::build(&owner, "success", "mdm-devices").await?;
     fx.seed(&owner, "mdm-devices", "success").await?;
     let result = async {
-        let exec = ScopedExecutor::from_dsn(&db.dsn, 4).map_err(|e| e.0)?;
-        let adapter = { let __tx_worker = exec.clone(); DevicesRoute { tx_factory: crate::common::tx_factory_with(&exec, &__tx_worker),
-            worker: __tx_worker,
-            exec,
-            keys: Arc::new(common::recovery_keys()),
-            issuer: "mailserver".into(),
-        } };
+        let exec = setjoin_pg::AppPool::from_dsn(&db.dsn, 4).map_err(|e| e.0)?;
+        let adapter = {
+            let __tx_worker = setjoin_pg::WorkerPool::from_dsn(&db.dsn, 4).map_err(|e| e.0)?;
+            DevicesRoute {
+                tx_factory: crate::common::tx_factory_with(&exec, &__tx_worker),
+                worker: __tx_worker,
+                exec,
+                keys: Arc::new(common::recovery_keys()),
+                issuer: "mailserver".into(),
+            }
+        };
         let mut inventory: Value =
             serde_json::from_str(include_str!("../../route-inventory.json"))?;
         for r in inventory["routes"].as_array_mut().ok_or("routes")? {
@@ -570,7 +573,11 @@ pub async fn mdm_devices_filters_query() -> Result<(), BoxError> {
             }
         };
 
-        let (st, body) = get(format!("?status=compliant&platform=ios&user_id={}", fx.a.user)).await?;
+        let (st, body) = get(format!(
+            "?status=compliant&platform=ios&user_id={}",
+            fx.a.user
+        ))
+        .await?;
         if st != 200 {
             return Err(format!("expected 200, got {st}: {body}").into());
         }

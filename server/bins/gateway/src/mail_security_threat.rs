@@ -12,7 +12,7 @@ use hyper::{Request, Response};
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory};
 use setjoin_mail_security::sql as mailsec_sql;
 use setjoin_mail_security::threat as db;
-use setjoin_pg::{CommandOutcome, ScopedExecutor, StatementFailure};
+use setjoin_pg::{CommandOutcome, StatementFailure, WorkerPool};
 
 const NOT_FOUND: &str = "https://setjoin.com/errors/not-found";
 const INTERNAL: &str = "https://setjoin.com/errors/internal-error";
@@ -20,7 +20,7 @@ const INTERNAL: &str = "https://setjoin.com/errors/internal-error";
 /// Execute the worker-only `lockout_count` / `lockout_list` accessors (`auth_lockouts`
 /// is deny-all FORCE RLS and the accessors are `REVOKE ALL FROM setjoin_app`).
 async fn worker_lockouts(
-    worker: &ScopedExecutor,
+    worker: &WorkerPool,
     query: &db::Query<'_>,
 ) -> Result<(Vec<db::Item>, i64), StatementFailure> {
     let bad = || StatementFailure {
@@ -31,8 +31,7 @@ async fn worker_lockouts(
     let limit = i32::try_from(query.limit).map_err(|_| bad())?;
     let offset = i32::try_from(query.offset).map_err(|_| bad())?;
     let (column, dir) = db::lockout_sort(query);
-    let pool = worker.try_worker_pool().ok_or_else(bad)?;
-    let mut tx = pool.begin_repeatable_read_only().await?;
+    let mut tx = worker.begin_repeatable_read_only().await?;
     let total = tx
         .query_contract(&mailsec_sql::THREAT_LOCKOUT_COUNT, &[&query.q])
         .await?
@@ -63,7 +62,7 @@ pub(crate) async fn handle(
     operation: [u8; 16],
     factory: &TxFactory,
     admin: &AdminPermissionProof,
-    worker: &ScopedExecutor,
+    worker: &WorkerPool,
 ) -> Response<Body> {
     let head = r.method() == hyper::Method::HEAD;
     let path = r.uri().path().to_owned();

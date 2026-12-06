@@ -8,13 +8,13 @@ use hyper::{Method, Request, Response};
 use serde::de::{MapAccess, Visitor};
 use setjoin_admin_identity::org_policies::{self as db, DepartmentPatch, PolicyInput};
 use setjoin_authz::token::KeySource;
-use setjoin_pg::{CommandOutcome, Rejection, ScopedExecutor};
+use setjoin_pg::{AppPool, CommandOutcome, Rejection, WorkerPool};
 use std::fmt;
 use std::sync::Arc;
 
 pub struct AdminOrgPoliciesRoute<K: KeySource + 'static> {
-    pub exec: ScopedExecutor,
-    pub worker: Option<ScopedExecutor>,
+    pub exec: AppPool,
+    pub worker: Option<WorkerPool>,
     pub keys: Arc<K>,
     pub issuer: String,
     pub tx_factory: setjoin_authz::principals::TxFactory,
@@ -287,7 +287,6 @@ impl<K: KeySource + 'static> Intercept for AdminOrgPoliciesRoute<K> {
             };
             let id = crate::jmap::reply::request_id(r.headers().get("x-request-id"), operation);
             let actor = auth.context();
-            let worker_exec = worker.as_ref().unwrap_or(&exec);
             let ip = c.identity.client_ip.to_string();
             let Ok(user_principal) = factory.mint_user_from_authorized(&auth, &ip).await else {
                 return bare(503, "service unavailable", &c, &id);
@@ -423,6 +422,9 @@ impl<K: KeySource + 'static> Intercept for AdminOrgPoliciesRoute<K> {
                     if ldap_ou.is_empty() {
                         ldap_ou = name.clone();
                     }
+                    let Some(worker_exec) = worker.as_ref() else {
+                        return full(500, "database error");
+                    };
                     match crate::mailboxes::worker_write_contract_family(
                         worker_exec,
                         &admin_proof,
@@ -454,6 +456,9 @@ impl<K: KeySource + 'static> Intercept for AdminOrgPoliciesRoute<K> {
                         ldap_ou: &body.ldap_ou,
                         sort: body.sort_order,
                     };
+                    let Some(worker_exec) = worker.as_ref() else {
+                        return full(500, "database error");
+                    };
                     match crate::mailboxes::worker_write_contract_family(
                         worker_exec,
                         &admin_proof,
@@ -484,6 +489,9 @@ impl<K: KeySource + 'static> Intercept for AdminOrgPoliciesRoute<K> {
                     if department <= 0 {
                         return full(400, "invalid id");
                     }
+                    let Some(worker_exec) = worker.as_ref() else {
+                        return full(500, "database error");
+                    };
                     match crate::mailboxes::worker_write_contract_family(
                         worker_exec,
                         &admin_proof,
@@ -509,6 +517,9 @@ impl<K: KeySource + 'static> Intercept for AdminOrgPoliciesRoute<K> {
                         return full(400, "userId required");
                     }
                     let dept = body.department_id.filter(|d| *d > 0);
+                    let Some(worker_exec) = worker.as_ref() else {
+                        return full(500, "database error");
+                    };
                     match crate::mailboxes::worker_write_contract_family(
                         worker_exec,
                         &admin_proof,

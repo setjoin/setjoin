@@ -7,7 +7,7 @@
 //! Go adds its embedded Mozilla bundle to every pool; a Rust verifier consults the bundle
 //! separately, so a pool here holds only the database part. Pools are built lazily, cached per
 //! domain (0 is no or an unknown domain) and cleared on `smime_trust_changed`.
-use setjoin_pg::{ScopedExecutor, Type};
+use setjoin_pg::{AppPool, Type};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
@@ -75,9 +75,9 @@ impl TrustCache {
 
     /// `smimeRootsForDomain`: the cached pool, or one built from the database. A failed read
     /// leaves an empty pool (Go: bundle only), which is cached like any other.
-    pub async fn pool_for(&self, worker: &ScopedExecutor, domain: i64) -> Arc<TrustPool> {
+    pub async fn pool_for(&self, pool: &AppPool, domain: i64) -> Arc<TrustPool> {
         self.load(domain, async {
-            worker.read(
+            pool.run_public_read_pipelined(
                 "SELECT cert_pem, fingerprint FROM smime_trust_anchors WHERE domain_id IS NULL OR domain_id=$1::bigint",
                 &[(&domain, Type::INT8)],
             ).await.unwrap_or_default().iter().filter_map(|r|Some((r.try_get(0).ok()?,r.try_get(1).ok()?))).collect()

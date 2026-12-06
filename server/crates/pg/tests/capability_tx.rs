@@ -20,9 +20,8 @@ use setjoin_contracts::{
 };
 use setjoin_db::lifecycle::accepted_contract;
 use setjoin_pg::{
-    mint, operation_hex, AppPool, AuditEvent, CommandOutcome, MailboxAuthContext,
-    PgBouncerAttestation, PlanCacheHint, PreparedStatementMode, ReceiptCommand, Rejection,
-    ScopedExecutor, ScopedTx, Timeouts, Type, WorkerPool,
+    mint, operation_hex, AppPool, AuditEvent, CommandOutcome, PgBouncerAttestation, PlanCacheHint,
+    PreparedStatementMode, ReceiptCommand, Rejection, Timeouts, Type, WorkerPool,
 };
 use std::{
     net::SocketAddr,
@@ -70,7 +69,7 @@ fn app_dsn(owner: &str) -> String {
 }
 
 fn worker_dsn(owner: &str) -> String {
-    // Match WorkerDatabase::from_dsns & tests/sql-contracts: never strip a
+    // Match worker pool credential policy & tests/sql-contracts: never strip a
     // SCRAM-SHA-256 password to forge setjoin_worker when DB_WORKER_DSN is unset.
     explicit_worker_dsn().unwrap_or_else(|| owner.to_owned())
 }
@@ -644,6 +643,7 @@ async fn mailbox_read_only_enforces_25006_and_supports_divergent_actor_owner() {
     let pool = AppPool::from_dsn(&fx.app_dsn, 1).unwrap();
     // Delegated mailbox: actor = user_b, mailbox = mailbox_a (owned by user_a!).
     let delegated = mint::mailbox(
+        setjoin_pg_mint::AUTHORITY,
         ActorId::new(fx.user_b).unwrap(),
         MailboxId::new(fx.mailbox_a).unwrap(),
         Generation(1),
@@ -702,7 +702,11 @@ async fn user_tx_installs_empty_mailbox_guc_and_verified_actor() {
         return;
     };
     let pool = AppPool::from_dsn(&fx.app_dsn, 1).unwrap();
-    let user = mint::user(ActorId::new(fx.user_a).unwrap(), Generation(1));
+    let user = mint::user(
+        setjoin_pg_mint::AUTHORITY,
+        ActorId::new(fx.user_a).unwrap(),
+        Generation(1),
+    );
 
     let rows = pool
         .run_user_read_pipelined(
@@ -780,7 +784,11 @@ async fn admin_write_and_sensitive_read_commit_core_audit_under_lean_policy_and_
     let pool = AppPool::from_dsn(&fx.app_dsn, 2)
         .unwrap()
         .with_audit_keys("enc-key-540".into(), "hmac-key-540".into());
-    let admin = mint::admin(ActorId::new(fx.user_a).unwrap(), Generation(1));
+    let admin = mint::admin(
+        setjoin_pg_mint::AUTHORITY,
+        ActorId::new(fx.user_a).unwrap(),
+        Generation(1),
+    );
 
     // A) Interactive AdminWriteTx<Unaudited> -> record_audit -> AdminWriteTx<Audited>::commit
     let env1 = make_envelope(admin.authority());
@@ -1008,6 +1016,7 @@ async fn tcp_proxy_proves_1rtt_pipelined_and_2rtt_interactive_and_large_multichu
 
     let pool = AppPool::from_dsn(&proxied_dsn, 1).unwrap();
     let mb = mint::mailbox(
+        setjoin_pg_mint::AUTHORITY,
         ActorId::new(fx.user_a).unwrap(),
         MailboxId::new(fx.mailbox_a).unwrap(),
         Generation(1),
@@ -1121,6 +1130,7 @@ async fn client_side_tosql_and_nul_failures_in_pipeline_never_send_commit_or_wri
 
     let pool = AppPool::from_dsn(&proxied_dsn, 1).unwrap();
     let mb = mint::mailbox(
+        setjoin_pg_mint::AUTHORITY,
         ActorId::new(fx.user_a).unwrap(),
         MailboxId::new(fx.mailbox_a).unwrap(),
         Generation(1),
@@ -1239,6 +1249,7 @@ async fn step1_begin_error_quarantines_and_classifies_tightened_truth_table() {
 
     let pool = AppPool::from_dsn(&proxied_dsn, 1).unwrap();
     let mb = mint::mailbox(
+        setjoin_pg_mint::AUTHORITY,
         ActorId::new(fx.user_a).unwrap(),
         MailboxId::new(fx.mailbox_a).unwrap(),
         Generation(1),
@@ -1327,6 +1338,7 @@ async fn mid_pipeline_bz001_returns_bz001_not_25p02_and_recycles_cleanly_on_pool
     };
     let pool = AppPool::from_dsn(&fx.app_dsn, 1).unwrap();
     let mb = mint::mailbox(
+        setjoin_pg_mint::AUTHORITY,
         ActorId::new(fx.user_a).unwrap(),
         MailboxId::new(fx.mailbox_a).unwrap(),
         Generation(1),
@@ -1446,6 +1458,7 @@ async fn stale_socket_retry_on_2rtt_write_and_read_only_avoids_spurious_unknown(
 
     let pool = AppPool::from_dsn(&proxied_dsn, 1).unwrap();
     let mb = mint::mailbox(
+        setjoin_pg_mint::AUTHORITY,
         ActorId::new(fx.user_a).unwrap(),
         MailboxId::new(fx.mailbox_a).unwrap(),
         Generation(1),
@@ -1497,35 +1510,6 @@ async fn stale_socket_retry_on_2rtt_write_and_read_only_avoids_spurious_unknown(
     );
     assert_eq!(proxy.connections(), conns_before + 1);
 
-    // 3) Legacy ScopedExecutor::run 2-RTT stale-socket retry (NO spurious Unknown!):
-    let legacy = ScopedExecutor::from_dsn(&proxied_dsn, 1).unwrap();
-    let auth = MailboxAuthContext::from_authenticated_session(
-        ActorId::new(fx.user_a).unwrap(),
-        MailboxId::new(fx.mailbox_a).unwrap(),
-        Generation(1),
-    );
-    let _ = legacy.read("SELECT 1::int4", &[]).await.unwrap();
-    let conns_before = proxy.connections();
-    let drops_before = proxy.dropped_on_c2s();
-    proxy.arm_drop_on_next_c2s();
-    let env2 = make_envelope(auth.authority());
-    let out2 = legacy
-        .run(&env2, &auth, deadline(), async |tx: &mut ScopedTx| {
-            let r = tx.query("SELECT 13::int4", &[]).await?;
-            Ok::<_, setjoin_pg::StatementFailure>(r[0].get::<_, i32>(0))
-        })
-        .await;
-    assert!(
-        matches!(out2, CommandOutcome::Committed(13)),
-        "legacy ScopedExecutor::run must retry stale socket on BEGIN: {out2:?}"
-    );
-    assert_eq!(
-        proxy.dropped_on_c2s(),
-        drops_before + 1,
-        "legacy ScopedExecutor::run attempt 0 must hit half-open drop on BEGIN"
-    );
-    assert_eq!(proxy.connections(), conns_before + 1);
-
     fx.cleanup().await;
 }
 
@@ -1545,6 +1529,7 @@ async fn dropping_dirty_lease_on_non_tokio_std_thread_never_panics() {
         .unwrap();
 
     let mb = mint::mailbox(
+        setjoin_pg_mint::AUTHORITY,
         ActorId::new(fx.user_a).unwrap(),
         MailboxId::new(fx.mailbox_a).unwrap(),
         Generation(1),
@@ -1584,6 +1569,7 @@ async fn held_lock_cancel_request_releases_advisory_xact_lock_promptly_before_st
     };
     let pool = AppPool::from_dsn_with(&fx.app_dsn, 1, long_timeouts).unwrap();
     let mb = mint::mailbox(
+        setjoin_pg_mint::AUTHORITY,
         ActorId::new(fx.user_a).unwrap(),
         MailboxId::new(fx.mailbox_a).unwrap(),
         Generation(1),
@@ -1650,6 +1636,7 @@ async fn opt_in_prepared_lru_cap_force_custom_plan_and_unnamed_zero_typeinfo() {
         return;
     };
     let mb = mint::mailbox(
+        setjoin_pg_mint::AUTHORITY,
         ActorId::new(fx.user_a).unwrap(),
         MailboxId::new(fx.mailbox_a).unwrap(),
         Generation(1),
@@ -1748,12 +1735,21 @@ async fn interactive_capability_tx_local_refusal_rolls_back_cleanly_without_unkn
     };
     let pool = AppPool::from_dsn(&fx.app_dsn, 1).unwrap();
     let mb = mint::mailbox(
+        setjoin_pg_mint::AUTHORITY,
         ActorId::new(fx.user_a).unwrap(),
         MailboxId::new(fx.mailbox_a).unwrap(),
         Generation(1),
     );
-    let user = mint::user(ActorId::new(fx.user_a).unwrap(), Generation(1));
-    let admin = mint::admin(ActorId::new(fx.user_a).unwrap(), Generation(1));
+    let user = mint::user(
+        setjoin_pg_mint::AUTHORITY,
+        ActorId::new(fx.user_a).unwrap(),
+        Generation(1),
+    );
+    let admin = mint::admin(
+        setjoin_pg_mint::AUTHORITY,
+        ActorId::new(fx.user_a).unwrap(),
+        Generation(1),
+    );
 
     let pid_before: i32 = pool
         .run_mailbox_read_pipelined(&mb, "SELECT pg_backend_pid()", &[])
@@ -1877,7 +1873,11 @@ async fn phase546a_audited_reducer_contract_enforces_db_core_audit_proof() {
     };
     let worker_pool = WorkerPool::from_dsn(&fx.worker_dsn, 4).expect("WorkerPool");
     let admin_pool = worker_pool.admin_pool();
-    let admin = mint::admin(ActorId::new(fx.user_a).unwrap(), Generation(1));
+    let admin = mint::admin(
+        setjoin_pg_mint::AUTHORITY,
+        ActorId::new(fx.user_a).unwrap(),
+        Generation(1),
+    );
 
     // Create a disposable custom role to delete via rust_admin_role_delete.
     let role_id: i64 = fx
@@ -2022,12 +2022,21 @@ async fn phase546a_effect_writes_lock_order_semaphore_lookup_iterated_and_pre_au
     let admin_pool = worker_pool.admin_pool();
 
     let mb = mint::mailbox(
+        setjoin_pg_mint::AUTHORITY,
         ActorId::new(fx.user_a).unwrap(),
         MailboxId::new(fx.mailbox_a).unwrap(),
         Generation(1),
     );
-    let user = mint::user(ActorId::new(fx.user_a).unwrap(), Generation(1));
-    let admin = mint::admin(ActorId::new(fx.user_a).unwrap(), Generation(1));
+    let user = mint::user(
+        setjoin_pg_mint::AUTHORITY,
+        ActorId::new(fx.user_a).unwrap(),
+        Generation(1),
+    );
+    let admin = mint::admin(
+        setjoin_pg_mint::AUTHORITY,
+        ActorId::new(fx.user_a).unwrap(),
+        Generation(1),
+    );
 
     let has_explicit_app = explicit_app_dsn().is_some();
     let has_explicit_worker = explicit_worker_dsn().is_some();
@@ -2933,7 +2942,11 @@ async fn pool_public_read_auth_event_and_autocommit_helpers_enforce_contracts() 
     assert_eq!(logged[0].get::<_, String>(3), "198.51.100.42");
 
     // 3. AppPool::audit_app_blocked_without_ip + run_autocommit_count + AdminWorkerPool::run_autocommit_statement.
-    let verified_a = setjoin_pg::mint::user(ActorId::new(fx.user_a).unwrap(), Generation(1));
+    let verified_a = setjoin_pg::mint::user(
+        setjoin_pg_mint::AUTHORITY,
+        ActorId::new(fx.user_a).unwrap(),
+        Generation(1),
+    );
     app.audit_app_blocked_without_ip(&verified_a, "mail")
         .await
         .expect("audit_app_blocked_without_ip");

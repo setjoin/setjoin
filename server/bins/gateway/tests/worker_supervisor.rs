@@ -31,7 +31,6 @@ use setjoin_gateway::supervisor::schedule::{
 };
 use setjoin_gateway::supervisor::worm::WormArmConsumer;
 use setjoin_gateway::supervisor::{SupervisorConfig, WorkerSupervisor};
-use setjoin_pg::workers::WorkerDatabase;
 use setjoin_pg::WorkerPool;
 use setjoin_workqueue::{ClaimSpec, ScheduleCredential, ScheduleSpec, WorkQueue, WorkRequest};
 
@@ -375,11 +374,17 @@ async fn mixed_version_legacy_advisory_lock_blocks_schedule_claim() -> Result<()
         .batch_execute("DELETE FROM public.worker_schedules WHERE task_name = 'test549-mixed'")
         .await?;
 
-    let legacy_db = WorkerDatabase::new(&db.dsn)?;
-    let legacy_lock = legacy_db
-        .try_cron_task_lock("test549-mixed")
+    let (legacy_client, legacy_conn) =
+        tokio_postgres::connect(&db.dsn, tokio_postgres::NoTls).await?;
+    let legacy_driver = tokio::spawn(legacy_conn);
+    let acquired: bool = legacy_client
+        .query_one(
+            "SELECT pg_catalog.pg_try_advisory_lock(pg_catalog.hashtextextended('cron-task:test549-mixed', 0))",
+            &[],
+        )
         .await?
-        .expect("legacy advisory lock acquired");
+        .get(0);
+    assert!(acquired, "legacy advisory lock acquired");
 
     let sup = WorkerSupervisor::boot(SupervisorConfig::new(&db.dsn).with_node_id("node-mixed-new"))
         .await?;
@@ -404,7 +409,16 @@ async fn mixed_version_legacy_advisory_lock_blocks_schedule_claim() -> Result<()
         "worker_schedule_claim must skip task held by legacy cron-task advisory lock"
     );
 
-    legacy_lock.release().await?;
+    let unlocked: bool = legacy_client
+        .query_one(
+            "SELECT pg_catalog.pg_advisory_unlock(pg_catalog.hashtextextended('cron-task:test549-mixed', 0))",
+            &[],
+        )
+        .await?
+        .get(0);
+    assert!(unlocked);
+    drop(legacy_client);
+    let _ = legacy_driver.await;
 
     let claimed = sup
         .ctx()

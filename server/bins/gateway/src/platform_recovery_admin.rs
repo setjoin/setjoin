@@ -2,7 +2,7 @@
 //! the global recovery permission and incident data. Configuration is shared with F16.
 use crate::{Body, RequestContext};
 use hyper::Response;
-use setjoin_pg::{CommandOutcome, Param, ScopedExecutor, StatementFailure, Type, WorkerPool};
+use setjoin_pg::{CommandOutcome, Param, StatementFailure, Type, WorkerPool};
 
 fn recovery_invalid() -> StatementFailure {
     StatementFailure {
@@ -777,8 +777,7 @@ impl FeatureCache {
     }
 }
 impl RecoveryAdmin {
-    pub(crate) async fn new(worker: ScopedExecutor, ready: bool, direct: Option<String>) -> Self {
-        let worker = worker.worker_pool();
+    pub(crate) async fn new(worker: WorkerPool, ready: bool, direct: Option<String>) -> Self {
         let feature = FeatureCache::new(worker.clone(), direct).await;
         Self {
             worker,
@@ -787,11 +786,10 @@ impl RecoveryAdmin {
         }
     }
     pub(crate) async fn new_with_hub(
-        worker: ScopedExecutor,
+        worker: WorkerPool,
         ready: bool,
         hub: setjoin_pg::ListenHub,
     ) -> Self {
-        let worker = worker.worker_pool();
         let feature = FeatureCache::new_with_hub(worker.clone(), hub).await;
         Self {
             worker,

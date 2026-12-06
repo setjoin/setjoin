@@ -613,7 +613,7 @@ async fn ca_351_password_decisions_session_controls_refresh_and_threat_gate() ->
         set_toggles(&c, true, true, true).await?;
         let dh = insert_managed_device(&c, a.user, UA, ip, "compliant").await?;
         device_hashes.push(dh.clone());
-        let exec = setjoin_pg::ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4)
+        let exec = setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4)
             .map_err(|e| e.0)?;
 
         // 1. Report-only block alone: does NOT block, logs report_only=true + would_decision='block'.
@@ -912,7 +912,7 @@ async fn ca_351_mfa_completions_and_step_up_hard_block() -> Result<(), Err> {
     let access_secs = mk_cfg().access_seconds;
     let result: Result<(), Err> = async {
         set_toggles(&c, true, true, false).await?;
-        let exec = setjoin_pg::ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4)
+        let exec = setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4)
             .map_err(|e| e.0)?;
 
         // Managed device compliant + CA step-up policy with 2-day sif + persistent_session='never'.
@@ -1213,7 +1213,7 @@ async fn ca_351_webauthn_gate_none_before_mfa_and_device_claim() -> Result<(), E
     let access_secs = mk_cfg().access_seconds;
     let result: Result<(), Err> = async {
         set_toggles(&c, true, true, false).await?;
-        let exec = setjoin_pg::ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4)
+        let exec = setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4)
             .map_err(|e| e.0)?;
 
         // 1. gate == None: blocking CA policy STILL blocks with 403 + X-CA-Correlation-Id AND runs BEFORE second-factor challenge.
@@ -1433,7 +1433,7 @@ async fn ca_351_oidc_rp_settled_groups_step_up_and_block() -> Result<(), Err> {
     let access_secs = mk_cfg().access_seconds;
     let result: Result<(), Err> = async {
         set_toggles(&c, true, true, false).await?;
-        let exec = setjoin_pg::ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4)
+        let exec = setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4)
             .map_err(|e| e.0)?;
 
         // Role-scoped policy targets freshly settled SSO role mapping -> triggers even if user scope cached empty before login!
@@ -1617,7 +1617,7 @@ async fn ca_351_saml_acs_decisions_session_cookie_and_503_flag_fault() -> Result
     let access_secs = mk_cfg().access_seconds;
     let result: Result<(), Err> = async {
         set_toggles(&c, true, true, false).await?;
-        let exec = setjoin_pg::ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4)
+        let exec = setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4)
             .map_err(|e| e.0)?;
 
         // 1. SAML allow preserves legacy SSO full-TTL cookie even when policy specifies persistent_session='never', 1 log row.
@@ -1666,7 +1666,7 @@ async fn ca_351_saml_acs_decisions_session_cookie_and_503_flag_fault() -> Result
 
         // 3. Genuine feature_toggles lookup failure => preserved SAML 503.
         if let Some(app_dsn) = db.app.as_deref() {
-            let probe = setjoin_pg::ScopedExecutor::from_dsn(app_dsn, 1).map_err(|e| e.0)?;
+            let probe = setjoin_pg::AppPool::from_dsn(app_dsn, 1).map_err(|e| e.0)?;
             feature_guard = Some(revoke::table(&db.dsn, &c, &probe, "feature_toggles").await?);
             let (st3, _, raw3) = post_saml_flow(&srv2, ip, &email).await?;
             check_eq!(st3, 503, "saml flag fault: {raw3}");
@@ -1802,7 +1802,7 @@ async fn ca_351_foreign_fingerprint_isolation_and_fail_closed_faults() -> Result
         set_toggles(&c, true, true, false).await?;
         let dh = insert_managed_device(&c, a.user, UA, ip, "compliant").await?;
         device_hashes.push(dh);
-        let exec = setjoin_pg::ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4)
+        let exec = setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4)
             .map_err(|e| e.0)?;
         let server = AuthServer::load(exec.clone(), mk_cfg())
             .await?
@@ -1848,7 +1848,7 @@ async fn ca_351_foreign_fingerprint_isolation_and_fail_closed_faults() -> Result
             mdm_fault.schema = Some(schema.clone());
             let sep = if base_dsn.contains('?') { '&' } else { '?' };
             let fault_dsn = format!("{base_dsn}{sep}options=-csearch_path%3D{schema}%2Cpublic");
-            let fault_exec = setjoin_pg::ScopedExecutor::from_dsn(&fault_dsn, 2).map_err(|e| e.0)?;
+            let fault_exec = setjoin_pg::AppPool::from_dsn(&fault_dsn, 2).map_err(|e| e.0)?;
             let server_mdm = AuthServer::load(fault_exec, mk_cfg())
                 .await?
                 .with_threat_gate(&db.dsn)
@@ -1912,7 +1912,7 @@ async fn ca_351_foreign_fingerprint_isolation_and_fail_closed_faults() -> Result
 
         // 5. feature_toggles read fault fails closed with 500 on login, totp/verify, and webauthn/login/finish.
         if let Some(app_dsn) = db.app.as_deref() {
-            let probe = setjoin_pg::ScopedExecutor::from_dsn(app_dsn, 1).map_err(|e| e.0)?;
+            let probe = setjoin_pg::AppPool::from_dsn(app_dsn, 1).map_err(|e| e.0)?;
             flag_guard = Some(revoke::table(&db.dsn, &c, &probe, "feature_toggles").await?);
             let mut cfg_wa = mk_cfg();
             cfg_wa.oidc_rp_enabled = true;

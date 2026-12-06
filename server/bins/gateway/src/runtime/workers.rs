@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use crate::workers::SessionDenylist;
-use setjoin_pg::{ScopedExecutor, WorkerPool};
+use setjoin_pg::WorkerPool;
 
 pub(super) fn worker_pool(size: usize) -> Result<WorkerPool, String> {
     let dsn =
@@ -845,7 +845,7 @@ pub(super) async fn migration_runner(
     if recovered > 0 {
         eprintln!("migration recovery: marked {recovered} stuck jobs as failed");
     }
-    let worker = ScopedExecutor::from_dsn(
+    let worker = WorkerPool::from_dsn(
         worker_dsn
             .as_deref()
             .ok_or("DB_WORKER_DSN is required for workers")?,

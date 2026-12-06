@@ -183,7 +183,11 @@ pub(crate) async fn lookup_principal_with_pools(
     let Ok(actor) = setjoin_contracts::ids::ActorId::new(user_id) else {
         return PrincipalLookup::Unavailable;
     };
-    let user = setjoin_pg::mint::user(actor, setjoin_contracts::ids::Generation(1));
+    let user = setjoin_pg::mint::user(
+        setjoin_pg_mint::AUTHORITY,
+        actor,
+        setjoin_contracts::ids::Generation(1),
+    );
     match app
         .run_user_read_pipelined(
             &user,

@@ -8,7 +8,6 @@ use setjoin_gateway::{
     recovery_worker::S3Store,
     Config, Gateway, RouteTable, TrustedProxies,
 };
-use setjoin_pg::ScopedExecutor;
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
@@ -242,7 +241,7 @@ async fn run_case(case: &Case, mutant: bool) -> Result<(), common::BoxError> {
         }).await;
         let oracle=common::go_oracle::start_named(&db,endpoint,None,"gofree-blobs3").await?;
         let recording=oracle.is_some();
-        let adapter=BlobRoute(Arc::new({ let __tx_app = ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn),4).map_err(|e|e.0)?; let __tx_worker = ScopedExecutor::from_dsn(&db.dsn,4).map_err(|e|e.0)?; BlobCommands { tx_factory: crate::common::tx_factory_with(&__tx_app, &__tx_worker),
+        let adapter=BlobRoute(Arc::new({ let __tx_app = setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn),4).map_err(|e|e.0)?; let __tx_worker = setjoin_pg::WorkerPool::from_dsn(&db.dsn,4).map_err(|e|e.0)?; BlobCommands { tx_factory: crate::common::tx_factory_with(&__tx_app, &__tx_worker),
             exec: __tx_app,
             worker_exec: __tx_worker,keys:common::recovery_keys(),issuer:"mailserver".into(),
             store:Arc::new(S3Store::new(&format!("http://{endpoint}"),"mailblobs","test-access","test-secret")?),
@@ -521,9 +520,10 @@ async fn cold_small_blob_honors_if_none_match_and_if_modified_since() -> Result<
             })
             .await;
             let adapter = BlobRoute(Arc::new({
-                let __tx_app = ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4)
-                    .map_err(|e| e.0)?;
-                let __tx_worker = ScopedExecutor::from_dsn(&db.dsn, 4).map_err(|e| e.0)?;
+                let __tx_app =
+                    setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4)
+                        .map_err(|e| e.0)?;
+                let __tx_worker = setjoin_pg::WorkerPool::from_dsn(&db.dsn, 4).map_err(|e| e.0)?;
                 BlobCommands {
                     tx_factory: crate::common::tx_factory_with(&__tx_app, &__tx_worker),
                     exec: __tx_app,

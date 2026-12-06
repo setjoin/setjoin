@@ -33,11 +33,10 @@ fn adapter(
     BoxError,
 > {
     Ok({
-        let __tx_app =
-            setjoin_pg::ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 2)
-                .map_err(|e| e.0)?
-                .with_audit_keys("22".repeat(32), String::new());
-        let __tx_worker = setjoin_pg::ScopedExecutor::from_dsn(&db.dsn, 2)
+        let __tx_app = setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 2)
+            .map_err(|e| e.0)?
+            .with_audit_keys("22".repeat(32), String::new());
+        let __tx_worker = setjoin_pg::WorkerPool::from_dsn(db.worker_dsn(), 2)
             .map_err(|e| e.0)?
             .with_audit_keys("22".repeat(32), String::new());
         setjoin_gateway::retention_audit::RetentionAuditRoute {

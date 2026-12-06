@@ -172,8 +172,8 @@ async fn wave2b_174_counts_deleted_user_role_and_deterministic_order(
     let result = async {
         let exec = common::patient_exec(db.app.as_deref().unwrap_or(&db.dsn), 4)?
             .with_audit_keys("22".repeat(32), String::new());
-        let worker = common::patient_exec(&db.dsn, 4)?
-            .with_audit_keys("22".repeat(32), String::new());
+        let worker =
+            common::patient_worker(&db.dsn, 4)?.with_audit_keys("22".repeat(32), String::new());
         let upstream = common::fake_upstream(|_| async {
             hyper::Response::builder()
                 .status(500)
@@ -184,7 +184,8 @@ async fn wave2b_174_counts_deleted_user_role_and_deterministic_order(
         let gw = common::gateway(
             upstream,
             "",
-            RouteTable::proxy_all().with(AdminAccessReviewsRoute { tx_factory: crate::common::tx_factory_with(&exec, &Some(&worker)),
+            RouteTable::proxy_all().with(AdminAccessReviewsRoute {
+                tx_factory: crate::common::tx_factory_with(&exec, &Some(&worker)),
                 exec,
 
                 keys: Arc::new(common::recovery_keys()),
@@ -206,8 +207,7 @@ async fn wave2b_174_counts_deleted_user_role_and_deterministic_order(
         )
         .await;
         assert_eq!(resp.status().as_u16(), 200);
-        let body: serde_json::Value =
-            serde_json::from_slice(&common::body_bytes(resp).await)?;
+        let body: serde_json::Value = serde_json::from_slice(&common::body_bytes(resp).await)?;
         assert_eq!(body["campaign"]["reviewed"], 2);
         assert_eq!(body["campaign"]["total"], 4);
         let items = body["items"].as_array().ok_or("items array")?;
@@ -216,9 +216,15 @@ async fn wave2b_174_counts_deleted_user_role_and_deterministic_order(
         assert_eq!(items[0]["id"], id_lo);
         assert_eq!(items[1]["id"], id_hi);
         // Deleted role & deleted user items serialize empty strings instead of 500.
-        let del_role = items.iter().find(|i| i["id"] == id_del_role).ok_or("del_role")?;
+        let del_role = items
+            .iter()
+            .find(|i| i["id"] == id_del_role)
+            .ok_or("del_role")?;
         assert_eq!(del_role["roleName"], "");
-        let del_user = items.iter().find(|i| i["id"] == id_del_user).ok_or("del_user")?;
+        let del_user = items
+            .iter()
+            .find(|i| i["id"] == id_del_user)
+            .ok_or("del_user")?;
         assert_eq!(del_user["userEmail"], "");
         Ok::<_, common::BoxError>(())
     }
@@ -228,7 +234,10 @@ async fn wave2b_174_counts_deleted_user_role_and_deterministic_order(
         .execute("DELETE FROM access_review_campaigns WHERE id=$1", &[&camp])
         .await;
     let _ = owner
-        .execute("DELETE FROM admin_role_assignments WHERE role_group_id=$1", &[&role])
+        .execute(
+            "DELETE FROM admin_role_assignments WHERE role_group_id=$1",
+            &[&role],
+        )
         .await;
     let _ = owner
         .execute("DELETE FROM admin_role_groups WHERE id=$1", &[&role])

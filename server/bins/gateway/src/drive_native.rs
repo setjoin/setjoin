@@ -12,7 +12,7 @@ use setjoin_authz::{
     push,
     token::KeySource,
 };
-use setjoin_pg::ScopedExecutor;
+use setjoin_pg::AppPool;
 use std::sync::Arc;
 
 /// Scoped Drive native-token HMAC secret (`DRIVE_NATIVE_TOKEN_SECRET`), falling
@@ -25,7 +25,7 @@ pub fn drive_native_secret_from_env() -> Option<String> {
 }
 
 pub struct NativeTokenRoute<K: KeySource + 'static> {
-    exec: ScopedExecutor,
+    exec: AppPool,
     keys: Arc<K>,
     issuer: String,
     signer: Option<Arc<setjoin_identity::drive_token::Issuer>>,
@@ -34,15 +34,14 @@ pub struct NativeTokenRoute<K: KeySource + 'static> {
     tx_factory: setjoin_authz::principals::TxFactory,
 }
 impl<K: KeySource + 'static> NativeTokenRoute<K> {
-    pub fn new(exec: ScopedExecutor, keys: Arc<K>, issuer: String, secret: Option<&str>) -> Self {
+    pub fn new(exec: AppPool, keys: Arc<K>, issuer: String, secret: Option<&str>) -> Self {
         let signer = secret.filter(|s| !s.is_empty()).map(|s| {
             Arc::new(setjoin_identity::drive_token::Issuer::new(
                 s.as_bytes(),
                 issuer.clone(),
             ))
         });
-        let app_pool = exec.app_pool();
-        let tx_factory = setjoin_authz::principals::TxFactory::new(app_pool);
+        let tx_factory = setjoin_authz::principals::TxFactory::new(exec.clone());
         Self {
             exec,
             keys,

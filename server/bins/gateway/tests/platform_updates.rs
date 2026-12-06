@@ -17,7 +17,11 @@ case!(history_denied, "updates-history", "denied");
 case!(history_scoped, "updates-history", "scoped");
 case!(history_ignored_query, "updates-history", "ignored-query");
 case!(history_null_downtime, "updates-history", "null-downtime");
-case!(history_status_mutant, "updates-history", "success-status-mutant");
+case!(
+    history_status_mutant,
+    "updates-history",
+    "success-status-mutant"
+);
 
 case!(summary_success, "updates-summary", "success");
 case!(summary_empty, "updates-summary", "empty");
@@ -25,7 +29,11 @@ case!(summary_denied, "updates-summary", "denied");
 case!(summary_scoped, "updates-summary", "scoped");
 case!(summary_ignored_query, "updates-summary", "ignored-query");
 case!(summary_null_platform, "updates-summary", "null-platform");
-case!(summary_status_mutant, "updates-summary", "success-status-mutant");
+case!(
+    summary_status_mutant,
+    "updates-summary",
+    "success-status-mutant"
+);
 
 case!(devices_success, "updates-devices", "success");
 case!(devices_empty, "updates-devices", "empty");
@@ -39,7 +47,11 @@ case!(devices_bad_paging, "updates-devices", "bad-paging");
 case!(devices_big_limit, "updates-devices", "big-limit");
 case!(devices_huge_offset, "updates-devices", "huge-offset");
 case!(devices_ignored_query, "updates-devices", "ignored-query");
-case!(devices_status_mutant, "updates-devices", "success-status-mutant");
+case!(
+    devices_status_mutant,
+    "updates-devices",
+    "success-status-mutant"
+);
 
 case!(push_success, "updates-push", "success");
 case!(push_repeat, "updates-push", "repeat");
@@ -86,9 +98,10 @@ async fn push_enqueues_durable_work_item() -> Result<(), common::BoxError> {
         )
         .await?;
     let exec = common::patient_exec(&db.dsn, 4)?;
-    let worker = common::patient_exec(&db.dsn, 4)?;
-    let route = PlatformUpdatesRoute::new(exec, Arc::new(common::recovery_keys()), "mailserver".into())
-        .with_worker(worker);
+    let worker = common::patient_worker(&db.dsn, 4)?;
+    let route =
+        PlatformUpdatesRoute::new(exec, Arc::new(common::recovery_keys()), "mailserver".into())
+            .with_worker(worker);
     let upstream = common::fake_upstream(|_| async {
         hyper::Response::builder()
             .status(502)
@@ -138,7 +151,10 @@ async fn push_enqueues_durable_work_item() -> Result<(), common::BoxError> {
         )
         .await?;
     owner
-        .execute("DELETE FROM admin_role_assignments WHERE user_id=$1", &[&admin.user])
+        .execute(
+            "DELETE FROM admin_role_assignments WHERE user_id=$1",
+            &[&admin.user],
+        )
         .await?;
     owner
         .execute("DELETE FROM admin_role_groups WHERE name=$1", &[&role])

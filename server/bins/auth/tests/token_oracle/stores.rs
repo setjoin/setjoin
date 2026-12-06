@@ -85,7 +85,10 @@ impl Seed {
                     .query_one("SELECT count(*) FROM oidc_tokens WHERE user_id=ANY($1::bigint[]) AND (refresh_family IS NOT NULL OR refresh_family_expires_at IS NOT NULL)", &[&vec![self.a.user, self.b.user]])
                     .await?
                     .get(0);
-                assert_eq!(set, 0, "fixture oidc_tokens rows must not carry a refresh family");
+                assert_eq!(
+                    set, 0,
+                    "fixture oidc_tokens rows must not carry a refresh family"
+                );
                 "(to_jsonb(t) - 'refresh_family' - 'refresh_family_expires_at' - 'auth_time' - 'acr' - 'amr')"
             } else {
                 "to_jsonb(t)"

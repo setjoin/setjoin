@@ -343,9 +343,9 @@ mod tests {
     }
 
     fn test_authority() -> InProcessAuthAuthority {
-        let exec = setjoin_pg::ScopedExecutor::from_dsn("postgres://mail@127.0.0.1:1/unused", 1)
+        let pool = setjoin_pg::AppPool::from_dsn("postgres://mail@127.0.0.1:1/unused", 1)
             .expect("lazy pool");
-        let server = Arc::new(AuthServer::new(exec));
+        let server = Arc::new(AuthServer::new(pool));
         InProcessAuthAuthority::new(server)
     }
 

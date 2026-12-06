@@ -19,7 +19,7 @@ use std::sync::Arc;
 
 const CORPUS: &str = "unmatched/goldens";
 
-fn table(exec: setjoin_pg::ScopedExecutor, website: Website) -> RouteTable {
+fn table(exec: setjoin_pg::AppPool, website: Website) -> RouteTable {
     let keys = Arc::new(common::recovery_keys());
     let mut catchall =
         CatchallRoute::new().with_auth(exec.clone(), keys.clone(), "mailserver".into());
@@ -242,7 +242,7 @@ async fn gated(
     upstream: SocketAddr,
     limit: u64,
 ) -> Result<SocketAddr, BoxError> {
-    let guest = setjoin_pg::ScopedExecutor::from_dsn(&db.dsn, 2).map_err(|e| e.0)?;
+    let guest = setjoin_pg::AppPool::from_dsn(&db.dsn, 2).map_err(|e| e.0)?;
     let routes = RouteTable::proxy_all()
         .with_admission(
             guest,

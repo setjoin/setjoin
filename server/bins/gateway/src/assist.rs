@@ -10,13 +10,13 @@ use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use hyper::{Method, Request, Response};
 use setjoin_authz::token::KeySource;
-use setjoin_pg::{ScopedExecutor, Type};
+use setjoin_pg::{AppPool, Type};
 use setjoin_static::assist as logic;
 use setjoin_static::wellknown::go_json_string;
 use std::sync::Arc;
 
 pub struct AssistRoute<K: KeySource + 'static> {
-    pub exec: ScopedExecutor,
+    pub exec: AppPool,
     pub keys: Arc<K>,
     pub issuer: String,
     pub tx_factory: setjoin_authz::principals::TxFactory,
@@ -24,9 +24,9 @@ pub struct AssistRoute<K: KeySource + 'static> {
 
 /// Feature toggle lookup for a default-OFF key; `None` when the read failed
 /// so the caller fails closed.
-pub(crate) async fn feature_on(exec: &ScopedExecutor, key: &str) -> Option<bool> {
+pub(crate) async fn feature_on(exec: &AppPool, key: &str) -> Option<bool> {
     let rows = exec
-        .read(
+        .run_public_read_pipelined(
             "SELECT coalesce((SELECT enabled FROM feature_toggles WHERE key=$1),false)",
             &[(&key, Type::TEXT)],
         )

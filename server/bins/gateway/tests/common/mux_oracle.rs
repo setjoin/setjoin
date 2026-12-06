@@ -35,7 +35,7 @@ pub async fn run(
     corpus: &str,
     case: &MuxCase,
     extra_env: &[(&str, String)],
-    table: &dyn Fn(setjoin_pg::ScopedExecutor, Website) -> RouteTable,
+    table: &dyn Fn(setjoin_pg::AppPool, Website) -> RouteTable,
 ) -> Result<(), BoxError> {
     let _serial = SERIAL.lock().await;
     let Some(db) = Db::for_case(case.name) else {
@@ -64,7 +64,7 @@ async fn observe(
     corpus: &str,
     case: &MuxCase,
     extra_env: &[(&str, String)],
-    table: &dyn Fn(setjoin_pg::ScopedExecutor, Website) -> RouteTable,
+    table: &dyn Fn(setjoin_pg::AppPool, Website) -> RouteTable,
     db: &Db,
     user: Option<i64>,
 ) -> Result<(), BoxError> {
@@ -84,8 +84,8 @@ async fn observe(
     }
     let s3 = super::fake_upstream(|_| async { hyper::Response::new(super::full("")) }).await;
     let go = super::go_oracle::start_named_with_env(db, s3, "gofree-mux-oracle", &env).await?;
-    let exec = setjoin_pg::ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 2)
-        .map_err(|e| e.0)?;
+    let exec =
+        setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 2).map_err(|e| e.0)?;
     let website: Website = match &site {
         Some(site) => Some(Arc::new(setjoin_static::website::Website::load(&site.0)?)),
         None => None,

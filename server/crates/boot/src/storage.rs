@@ -279,7 +279,7 @@ impl Store {
         }
         Ok(())
     }
-    pub async fn ping(&self, db: &setjoin_pg::workers::WorkerConnection) {
+    pub async fn ping(&self, db: &setjoin_pg::AppPool) {
         use setjoin_pg::Type;
         let name = self.bucket.name();
         let result = self.exists().await;
@@ -303,7 +303,7 @@ impl Store {
             }
         }
         if db
-            .execute(
+            .run_autocommit_statement(
                 "INSERT INTO health_history (check_name,status,details) VALUES ($1,$2,$3)",
                 &[
                     (&"minio_connectivity", Type::TEXT),

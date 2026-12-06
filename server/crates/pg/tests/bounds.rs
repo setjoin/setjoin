@@ -12,7 +12,7 @@
 use std::time::{Duration, Instant};
 
 use setjoin_contracts::ids::{ActorId, Generation, MailboxId};
-use setjoin_pg::{MailboxAuthContext, ScopedExecutor, Timeouts, Type};
+use setjoin_pg::{mint, AppPool, Timeouts, Type, VerifiedMailbox};
 use tokio::net::TcpListener;
 use tokio_postgres::NoTls;
 
@@ -44,8 +44,9 @@ async fn black_hole() -> std::net::SocketAddr {
     addr
 }
 
-fn auth() -> MailboxAuthContext {
-    MailboxAuthContext::from_authenticated_session(
+fn principal() -> VerifiedMailbox {
+    mint::mailbox(
+        setjoin_pg_mint::AUTHORITY,
         ActorId::new(1).unwrap(),
         MailboxId::new(1).unwrap(),
         Generation(1),
@@ -60,10 +61,16 @@ async fn a_black_hole_database_fails_reads_within_the_create_bound() {
         addr.ip(),
         addr.port()
     );
-    let exec = ScopedExecutor::from_dsn_with(&dsn, 1, FAST).unwrap();
+    let pool = AppPool::from_dsn_with(&dsn, 1, FAST).unwrap();
     let t = Instant::now();
-    assert!(exec.read("SELECT 1", &[]).await.is_err());
-    assert!(exec.read_scoped(&auth(), "SELECT 1", &[]).await.is_err());
+    assert!(pool
+        .run_public_read_pipelined("SELECT 1", &[])
+        .await
+        .is_err());
+    assert!(pool
+        .run_mailbox_read_pipelined(&principal(), "SELECT 1", &[])
+        .await
+        .is_err());
     let took = t.elapsed();
     assert!(took < Duration::from_secs(2), "took {took:?}");
 }
@@ -108,14 +115,18 @@ async fn a_locked_table_fails_reads_within_the_statement_bound() {
         .await
         .unwrap();
 
-    let exec = ScopedExecutor::from_dsn_with(&app, 2, LOCKED_READ).unwrap();
+    let pool = AppPool::from_dsn_with(&app, 2, LOCKED_READ).unwrap();
     let sql = "SELECT count(*)::int8 FROM feature_toggles WHERE key = $1";
     let key = "feature.rust_mark_read".to_owned();
     let t = Instant::now();
-    let plain = exec.read(sql, &[(&key, Type::TEXT)]).await;
+    let plain = pool
+        .run_public_read_pipelined(sql, &[(&key, Type::TEXT)])
+        .await;
     let plain_took = t.elapsed();
     let t = Instant::now();
-    let scoped = exec.read_scoped(&auth(), sql, &[(&key, Type::TEXT)]).await;
+    let scoped = pool
+        .run_mailbox_read_pipelined(&principal(), sql, &[(&key, Type::TEXT)])
+        .await;
     let scoped_took = t.elapsed();
     tx.rollback().await.unwrap();
 
@@ -132,9 +143,12 @@ async fn a_locked_table_fails_reads_within_the_statement_bound() {
     // The scoped read's own SET LOCAL statement_timeout cancelled it.
     assert_eq!(scoped.sqlstate.as_deref(), Some("57014"), "{scoped:?}");
 
-    // The lock is gone: the same executor answers again (the stalled
+    // The lock is gone: the same pool answers again (the stalled
     // connections were discarded, not pooled).
-    let rows = exec.read(sql, &[(&key, Type::TEXT)]).await.unwrap();
+    let rows = pool
+        .run_public_read_pipelined(sql, &[(&key, Type::TEXT)])
+        .await
+        .unwrap();
     assert_eq!(rows.len(), 1);
 }
 
@@ -157,16 +171,17 @@ async fn a_read_dropped_mid_flight_never_returns_its_connection_to_the_pool() {
         .unwrap();
     // One connection: whatever the next read gets is the dropped read's
     // connection unless it was discarded.
-    let exec = ScopedExecutor::from_dsn_with(&app, 1, Timeouts::default()).unwrap();
-    let scope = auth();
-    let blocked = exec.read_scoped(&scope, "SELECT count(*)::int8 FROM feature_toggles", &[]);
+    let pool = AppPool::from_dsn_with(&app, 1, Timeouts::default()).unwrap();
+    let scope = principal();
+    let blocked =
+        pool.run_mailbox_read_pipelined(&scope, "SELECT count(*)::int8 FROM feature_toggles", &[]);
     assert!(tokio::time::timeout(Duration::from_millis(200), blocked)
         .await
         .is_err());
     tx.rollback().await.unwrap();
 
-    let rows = exec
-        .read(
+    let rows = pool
+        .run_autocommit_query(
             "SELECT current_setting('transaction_read_only') = 'off', \
                     coalesce(current_setting('app.current_mailbox_id', true), '')",
             &[],

@@ -681,7 +681,7 @@ async fn verify_rust_journal_inner(
         }
     }
     let mut services = JmapServices::new(
-        common::patient_exec(&db.dsn, 4)?,
+        common::patient_worker(&db.dsn, 4)?,
         "mail.test".into(),
         52428800,
     );
@@ -693,7 +693,7 @@ async fn verify_rust_journal_inner(
     )));
     let commands = Arc::new({
         let __tx_app = common::patient_exec(db.app.as_deref().unwrap_or(&db.dsn), 4)?;
-        let __tx_worker = Some(common::patient_exec(&db.dsn, 1)?);
+        let __tx_worker = Some(common::patient_worker(&db.dsn, 1)?);
         JmapCommands {
             tx_factory: crate::common::tx_factory_with(&__tx_app, &__tx_worker),
             services: Some(Arc::new(services)),
@@ -855,7 +855,7 @@ async fn observe(
         RouteTable::proxy_all()
     } else {
         let mut services = JmapServices::new(
-            common::patient_exec(&db.dsn, 4)?,
+            common::patient_worker(&db.dsn, 4)?,
             "mail.test".into(),
             52428800,
         );
@@ -872,7 +872,7 @@ async fn observe(
         };
         let commands = Arc::new({
             let __tx_app = common::patient_exec(exec_dsn, 4)?;
-            let __tx_worker = Some(common::patient_exec(&db.dsn, 1)?);
+            let __tx_worker = Some(common::patient_worker(&db.dsn, 1)?);
             JmapCommands {
                 tx_factory: crate::common::tx_factory_with(&__tx_app, &__tx_worker),
                 services: Some(Arc::new(services)),

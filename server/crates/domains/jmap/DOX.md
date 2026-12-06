@@ -4,7 +4,7 @@ Parent: [server/AGENTS.md](../../../AGENTS.md). Moved verbatim from the parent (
 
 Rust mail commands on
 `setjoin-pg`. `set_message_seen` (`SetMessageSeen`, sheet `MARK_SEEN`):
-`run_command`: one scoped transaction whose body is one `jmap_email_set_update` call
+`TxFactory::run_mailbox_write_contract_pipelined`: one scoped transaction whose body is one `jmap_email_set_update` call
 (mailbox from the auth context; the reducer's `$seen` effects) with the
 Go call site's `email_set` actor audit row in the same statement (CTE;
 a second statement held the mailbox lock one round trip longer than Go
@@ -27,19 +27,19 @@ reducer owns the journal collapse and cap. SQLSTATE `BZ011`/`BZ006` map to
 Writes nothing. Contract: `src/email_changes.rs`.
 
 `email_get` (#315, #328): `jmap_email_get` plus the `email_get` audit row (details
-NULL as Go) in one statement inside `exec.run` (no receipt row: a read that is
+NULL as Go) in one statement through `TxFactory::run_mailbox_audited_read_contract` (no receipt row: a read that is
 not served forwards to Go). Gateway handles `smime-encrypted` decrypt-on-read
 and `email_decrypt_read` auditing post-read. Contract: `src/email_get.rs`.
 
 `email_query`/`email_set`/`failure` (#315, #356 Wave 2a): `Email/query` passes filter/sort JSON to
-`jmap_email_query` in a `READ ONLY` read; `email_set` runs single-phase update/destroy in `exec.run`,
+`jmap_email_query` in a `READ ONLY` read; `email_set` runs single-phase update/destroy through `TxFactory::run_mailbox_write_contract_pipelined`,
 while `email_set_batch` runs present `[create, ordinary update, destroy]` in one `TxFactory::run_mailbox_locked_tx`
 plus one `email_set` audit row (`details.operation`), `owned_blob_set` gates attachment `blobId`s
 on `BYPASSRLS` worker (`blob_user_charges` OR owned `message_attachments`), and `snooze_message`
 calls `message_snooze` per snooze entry; `failure::classify` is Go's `mapReducerErr` for deterministic database answers.
 
 `email_batch` (#315, #252): `Email/recover`/`Email/purge` as one reducer call each in
-`run_receipted_command` (`jmap`/`email.recover`, `jmap`/`email.purge`) writing an atomic
+`TxFactory::run_mailbox_write_contract_pipelined` (`jmap`/`email.recover`, `jmap`/`email.purge`) writing an atomic
 `mailbox_audit_log` row (`email_recover`/`email_purge`, `details.operation`) in the same
 CTE, and `read_paged` for `Email/deletedQuery`/`Email/bundles`.
 
@@ -215,9 +215,9 @@ returns empty; malformed IDs go to `notFound`; query filters remain unused).
 `cancel` calls `message_cancel` with the authenticated mailbox; `set` calls
 `jmap_email_submission_set` with authenticated mailbox and actor on the worker
 credential for local recipient fan-out. Each mutation uses
-`run_receipted_command` (`jmap` / `submission.cancel|submission.set`), preserves
+`TxFactory::run_mailbox_submit_contract_pipelined` (`jmap` / `submission.cancel|submission.set`), preserves
 reducer-owned state/journal/notify, and writes no extra mailbox audit row.
-Unknown commits return the operation ID for scoped `lookup_command`; they never
+Unknown commits return the operation ID for a scoped receipt lookup; they never
 report success or retry through Go. The gateway mirrors Go's top-level
 `createdIds` accumulation. The gateway's `smime_outbound` pass handles
 attachments, fail-closed `signSMIME`, and `encryptSMIME`, passing
@@ -337,7 +337,7 @@ Security (#476/#470/#478/#469, owner-approved 2026-11-05): `undo_send` and `jmap
 
 ## Wave 1.8c cutover (#546c)
 
-All database statements live as typed `SqlContract` entries in `src/sql.rs` (enforced by `check-rust-sql-contracts.sh`). Handlers execute through `TxFactory` and `MailboxPrincipal` (`ReadCapability` / `MutateCapability` / `SubmitCapability` / `OwnerCapability`): `EMAIL_GET` and recovery receipt-context reads use `SqlScope::MailboxAuditedRead` via `run_mailbox_audited_read_contract(&ReadCapability, ...)` (statically preventing general mutations under read capability), `record_unsubscribe` calls the owning `rust_jmap_unsubscribe_record` reducer (with fail-closed `app.current_user_id` GUC binding), and draft-size preprocessing in `worker_submission_create` acquires `#481` `users -> mailboxes` prelocks before locking draft `messages` rows.
+All database statements live as typed `SqlContract` entries in `src/sql.rs` (enforced by `check-rust-sql-contracts.sh`). Handlers execute through `TxFactory` and `MailboxPrincipal` (`ReadCapability` / `MutateCapability` / `SubmitCapability` / `OwnerCapability`): `EMAIL_GET`, recovery receipt-context reads, and the two continuity issue/present receipt contracts use `SqlScope::MailboxAuditedRead` via `run_mailbox_audited_read_contract(&ReadCapability, ...)` (statically preventing general mutations under read capability), `record_unsubscribe` calls the owning `rust_jmap_unsubscribe_record` reducer (with fail-closed `app.current_user_id` GUC binding), and draft-size preprocessing in `worker_submission_create` acquires `#481` `users -> mailboxes` prelocks before locking draft `messages` rows.
 
 ## Wave 3A JMAP SQL & Seam fixes (#22, #255, #263, #252, #261)
 

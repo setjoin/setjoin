@@ -19,7 +19,8 @@ use super::reply;
 use crate::recovery_worker::{ObjectStore, S3Store};
 use serde_json::value::RawValue;
 use serde_json::Value;
-use setjoin_pg::{MailboxAuthContext, ScopedExecutor, Type};
+use setjoin_authz::principals::{ReadCapability, TxFactory};
+use setjoin_pg::{CommandOutcome, MailboxAuthContext, Type, WorkerPool};
 use setjoin_smtp::smime::{
     self, decode_enveloped_der, decrypt_multi, parse_decrypt_candidate, DecryptError, DecryptKey,
 };
@@ -44,9 +45,12 @@ fn decrypt_allowed(limiter: Option<&Limiter>, actor_user_id: i64, now_unix: u64)
 }
 
 async fn load_decrypt_keys(
-    worker: &ScopedExecutor,
+    worker: Option<&WorkerPool>,
     auth: &MailboxAuthContext,
 ) -> Result<Vec<DecryptKey>, ()> {
+    let Some(worker) = worker else {
+        return Err(());
+    };
     let actor_user_id = auth.actor().get();
     let rows = crate::policy_composition::worker_mailbox_read(
         worker,
@@ -82,13 +86,12 @@ pub fn inject_cleartext(email: &mut BTreeMap<String, Value>, plaintext: &[u8]) {
 }
 
 async fn record_decrypt_audit(
-    exec: &ScopedExecutor,
+    tx: &TxFactory,
+    read_cap: &ReadCapability,
     auth: &MailboxAuthContext,
     message_id: i64,
 ) -> Result<(), ()> {
     let op = super::random().ok_or(())?;
-    let mailbox_id = auth.mailbox().get();
-    let actor_user_id = auth.actor().get();
     let env = setjoin_contracts::command::CommandEnvelope {
         operation: setjoin_contracts::ids::OperationId(op),
         authority: auth.authority(),
@@ -97,32 +100,18 @@ async fn record_decrypt_audit(
         command: (),
     };
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    let app_pool = exec.try_app_pool().ok_or(())?;
-    let principal =
-        setjoin_pg::mint::mailbox(auth.actor(), auth.mailbox(), auth.authority().generation);
-    match app_pool
-        .run_mailbox_write(&env, &principal, deadline, async |tx| {
-            tx.execute(
-                "INSERT INTO mailbox_audit_log (mailbox_id, actor_user_id, action, message_id) \
-                 VALUES ($1, $2, 'email_decrypt_read', $3)",
-                &[
-                    (&mailbox_id, Type::INT8),
-                    (&actor_user_id, Type::INT8),
-                    (&message_id, Type::INT8),
-                ],
-            )
-            .await
-            .map(|_| ())
-        })
+    match tx
+        .record_email_decrypt_audit(read_cap, &env, deadline, message_id)
         .await
     {
-        setjoin_pg::CommandOutcome::Committed(()) => Ok(()),
+        CommandOutcome::Committed(()) => Ok(()),
         _ => Err(()),
     }
 }
 
 async fn decrypt_one_email(
-    exec: &ScopedExecutor,
+    tx: &TxFactory,
+    read_cap: &ReadCapability,
     store: Option<&S3Store>,
     auth: &MailboxAuthContext,
     email: &mut BTreeMap<String, Value>,
@@ -162,7 +151,10 @@ async fn decrypt_one_email(
     };
 
     // Gate plaintext release on a successful audit row write.
-    if record_decrypt_audit(exec, auth, msg_id).await.is_err() {
+    if record_decrypt_audit(tx, read_cap, auth, msg_id)
+        .await
+        .is_err()
+    {
         return smime::DECRYPT_STATE_ERROR;
     }
 
@@ -176,8 +168,9 @@ async fn decrypt_one_email(
 /// `decryptState` (`decrypted` / `no_key` / `wrong_key` / `error`).
 /// Non-encrypted results are returned byte-for-byte unchanged.
 pub async fn decrypt_email_result(
-    exec: &ScopedExecutor,
-    worker: &ScopedExecutor,
+    tx: &TxFactory,
+    read_cap: &ReadCapability,
+    worker: Option<&WorkerPool>,
     store: Option<&S3Store>,
     limiter: Option<&Limiter>,
     auth: &MailboxAuthContext,
@@ -235,7 +228,7 @@ pub async fn decrypt_email_result(
         let state = match keys {
             Err(()) => smime::DECRYPT_STATE_ERROR,
             Ok(k) if k.is_empty() => smime::DECRYPT_STATE_NO_KEY,
-            Ok(k) => decrypt_one_email(exec, store, auth, &mut obj, k).await,
+            Ok(k) => decrypt_one_email(tx, read_cap, store, auth, &mut obj, k).await,
         };
         obj.insert("decryptState".into(), Value::String(state.into()));
         out_list.push(Value::Object(obj.into_iter().collect()));

@@ -526,11 +526,11 @@ mod basic_tests {
         format!("Basic {}", STANDARD.encode(format!("{email}:{secret}")))
     }
 
-    fn worker_tx(exec: &setjoin_pg::ScopedExecutor) -> setjoin_authz::principals::TxFactory {
+    fn worker_tx(exec: &setjoin_pg::AppPool) -> setjoin_authz::principals::TxFactory {
         let dsn = std::env::var("DB_WORKER_DSN")
             .or_else(|_| std::env::var("TEST_DB_DSN"))
             .unwrap_or_else(|_| std::env::var("DB_DSN").unwrap());
-        let worker = common::patient_exec(&dsn, 2).unwrap();
+        let worker = common::patient_worker(&dsn, 2).unwrap();
         common::tx_factory(exec, Some(&worker))
     }
 
@@ -545,7 +545,7 @@ mod basic_tests {
     where
         F: FnOnce(
             Arc<tokio_postgres::Client>,
-            setjoin_pg::ScopedExecutor,
+            setjoin_pg::AppPool,
             Arc<setjoin_authz::jwks::Jwks>,
             fixture::Account,
             String,
@@ -686,7 +686,7 @@ mod basic_tests {
                 )
                 .await?;
             let chain = Arc::new(setjoin_authz::auth_chain::Chain::default());
-            chain.reload(&exec.try_app_pool().unwrap()).await.unwrap();
+            chain.reload(&exec).await.unwrap();
             let threat = MockThreat::new(ThreatAction::Allow, std::time::Duration::ZERO);
             let tx = worker_tx(&exec);
             let route = CalDavRoute::new(exec, keys, "mailserver".into())
@@ -764,7 +764,7 @@ mod basic_tests {
                 )
                 .await?;
             let chain = Arc::new(setjoin_authz::auth_chain::Chain::default());
-            chain.reload(&exec.try_app_pool().unwrap()).await.unwrap();
+            chain.reload(&exec).await.unwrap();
             let threat = MockThreat::new(ThreatAction::Allow, std::time::Duration::ZERO);
             let route = CalDavRoute::new(exec.clone(), keys.clone(), "mailserver".into())
                 .await
@@ -833,7 +833,7 @@ mod basic_tests {
                     &[],
                 )
                 .await?;
-            chain.reload(&exec.try_app_pool().unwrap()).await.unwrap();
+            chain.reload(&exec).await.unwrap();
             let (status, www, _) =
                 send_caldav(addr, "OPTIONS", Some(&basic_header(&email, app_token)), None).await?;
             assert_eq!(status, 401);
@@ -865,7 +865,7 @@ mod basic_tests {
                 )
                 .await?;
             let chain = Arc::new(setjoin_authz::auth_chain::Chain::default());
-            chain.reload(&exec.try_app_pool().unwrap()).await.unwrap();
+            chain.reload(&exec).await.unwrap();
 
             for (action, delay) in [
                 (ThreatAction::Reject, std::time::Duration::ZERO),

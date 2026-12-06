@@ -219,7 +219,7 @@ async fn dkim_selectors_listed_and_verified_from_domain_signing_keys(
             .await?;
 
         let exec = common::patient_exec(db.app.as_deref().unwrap_or(&db.dsn), 4)?;
-        let worker = common::patient_exec(db.worker_dsn(), 4)?;
+        let worker = common::patient_worker(db.worker_dsn(), 4)?;
         let route =
             PlatformTermsRoute::new(exec, Arc::new(common::recovery_keys()), "mailserver".into())
                 .with_worker(worker)

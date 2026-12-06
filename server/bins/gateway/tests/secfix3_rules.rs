@@ -6,7 +6,7 @@ use setjoin_conformance::{fixture, harness::Db};
 use std::sync::Arc;
 
 async fn actor(
-    exec: &setjoin_pg::ScopedExecutor,
+    exec: &setjoin_pg::AppPool,
     user: i64,
     extra: serde_json::Value,
 ) -> Result<setjoin_authz::Authorized, BoxError> {

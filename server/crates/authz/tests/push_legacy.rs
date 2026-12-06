@@ -74,9 +74,9 @@ fn claims(extra: Value) -> Value {
 }
 
 async fn admitted(token: &str, issuer: &str) -> bool {
-    let exec = setjoin_pg::ScopedExecutor::from_dsn("postgres://push356a@127.0.0.1:1/push356a", 1)
-        .unwrap();
-    match authenticate_detailed(&exec, &keys(), issuer, token).await {
+    let pool =
+        setjoin_pg::AppPool::from_dsn("postgres://push356a@127.0.0.1:1/push356a", 1).unwrap();
+    match authenticate_detailed(&pool, &keys(), issuer, token).await {
         Err(PushAuthError::GuestUnavailable) => true,
         Err(PushAuthError::Invalid) => false,
         Err(other) => panic!("unexpected refusal {other:?}"),
@@ -85,8 +85,8 @@ async fn admitted(token: &str, issuer: &str) -> bool {
 }
 
 async fn admitted_drive(token: &str, issuer: &str) -> bool {
-    let exec = setjoin_pg::ScopedExecutor::from_dsn("postgres://push356a@127.0.0.1:1/push356a", 1)
-        .unwrap();
+    let exec =
+        setjoin_pg::AppPool::from_dsn("postgres://push356a@127.0.0.1:1/push356a", 1).unwrap();
     match authenticate_drive(&exec, &keys(), issuer, token).await {
         Err(PushAuthError::GuestUnavailable) => true,
         Err(PushAuthError::Invalid) => false,

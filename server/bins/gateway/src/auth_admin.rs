@@ -11,20 +11,19 @@ use crate::mailboxes::bare;
 use crate::{Body, BoxFuture, Intercept, RequestContext};
 use hyper::{Method, Request, Response};
 use setjoin_authz::token::KeySource;
-use setjoin_pg::ScopedExecutor;
+use setjoin_pg::AppPool;
 use std::sync::Arc;
 
 pub struct AuthAdminRoute<K: KeySource + 'static> {
-    pub exec: ScopedExecutor,
+    pub exec: AppPool,
     pub keys: Arc<K>,
     pub issuer: String,
     tx_factory: setjoin_authz::principals::TxFactory,
 }
 
 impl<K: KeySource + 'static> AuthAdminRoute<K> {
-    pub fn new(exec: ScopedExecutor, keys: Arc<K>, issuer: String) -> Self {
-        let app_pool = exec.app_pool();
-        let tx_factory = setjoin_authz::principals::TxFactory::new(app_pool);
+    pub fn new(exec: AppPool, keys: Arc<K>, issuer: String) -> Self {
+        let tx_factory = setjoin_authz::principals::TxFactory::new(exec.clone());
         Self {
             exec,
             keys,
