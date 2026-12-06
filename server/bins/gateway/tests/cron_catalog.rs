@@ -163,6 +163,26 @@ async fn prune_rust_operation_receipts_drains_multiple_batches_and_propagates_er
     };
     let owner = db.connect().await?;
     let worker = WorkerPool::from_dsn(db.worker_dsn(), 4)?;
+    let store = ScheduleStore::new(worker.clone());
+    let mut spec = scheduled_task_for_cron(PRUNE_RECEIPTS_TASK, "UTC")?.spec;
+    spec.task_name = "cron-prune-catalog-test".to_owned();
+    owner
+        .execute(
+            "DELETE FROM public.worker_schedules WHERE task_name = $1",
+            &[&spec.task_name],
+        )
+        .await?;
+    store.register(&spec).await?;
+    let claim = store
+        .claim(
+            std::slice::from_ref(&spec.task_name),
+            "cron-prune-catalog",
+            180,
+            1,
+        )
+        .await?
+        .pop()
+        .ok_or("expected due receipt-prune schedule")?;
     let saved_cfg: Option<String> = owner
         .query_opt(
             "SELECT value::text FROM public.system_config WHERE key = 'rust_operation_receipts_retain_days'",
@@ -211,6 +231,7 @@ async fn prune_rust_operation_receipts_drains_multiple_batches_and_propagates_er
 
         drain_rust_operation_receipts_pool(
             &worker,
+            &claim,
             PRUNE_RECEIPTS_BATCH_SIZE,
             PRUNE_RECEIPTS_MAX_BATCHES,
             PRUNE_RECEIPTS_BUDGET,
@@ -249,6 +270,7 @@ async fn prune_rust_operation_receipts_drains_multiple_batches_and_propagates_er
             .await?;
         let deleted = drain_rust_operation_receipts_pool(
             &worker,
+            &claim,
             2,
             1,
             Duration::from_secs(20),
@@ -276,6 +298,7 @@ async fn prune_rust_operation_receipts_drains_multiple_batches_and_propagates_er
             .await?;
         let err = drain_rust_operation_receipts_pool(
             &worker,
+            &claim,
             PRUNE_RECEIPTS_BATCH_SIZE,
             PRUNE_RECEIPTS_MAX_BATCHES,
             PRUNE_RECEIPTS_BUDGET,
@@ -317,5 +340,11 @@ async fn prune_rust_operation_receipts_drains_multiple_batches_and_propagates_er
                 .await;
         }
     }
+    owner
+        .execute(
+            "DELETE FROM public.worker_schedules WHERE task_name = $1",
+            &[&spec.task_name],
+        )
+        .await?;
     test_result
 }

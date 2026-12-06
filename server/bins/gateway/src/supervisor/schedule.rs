@@ -33,7 +33,7 @@ pub const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(1);
 /// Whether to complete the current schedule or leave it due for handover.
 pub enum CallbackOutcome {
     Completed,
-    AdvisoryBusy,
+    Release,
 }
 
 /// Async callback for custom Rust periodic tasks supervised via `worker_schedules`.
@@ -113,10 +113,11 @@ pub fn scheduled_task_for_cron(name: &str, schedule_tz: &str) -> Result<Schedule
         Credential::Owner => ScheduleCredential::Owner,
     };
     let handler = if name == crate::cron_catalog::PRUNE_RECEIPTS_TASK {
-        let callback: ScheduleCallback = Arc::new(|task_ctx, _row, cancel| {
+        let callback: ScheduleCallback = Arc::new(|task_ctx, row, cancel| {
             Box::pin(async move {
                 crate::cron_catalog::drain_rust_operation_receipts_pool(
                     &task_ctx.pool,
+                    &row,
                     crate::cron_catalog::PRUNE_RECEIPTS_BATCH_SIZE,
                     crate::cron_catalog::PRUNE_RECEIPTS_MAX_BATCHES,
                     crate::cron_catalog::PRUNE_RECEIPTS_BUDGET,
@@ -125,7 +126,7 @@ pub fn scheduled_task_for_cron(name: &str, schedule_tz: &str) -> Result<Schedule
                 .await
                 .map(|deleted| match deleted {
                     Some(_) => CallbackOutcome::Completed,
-                    None => CallbackOutcome::AdvisoryBusy,
+                    None => CallbackOutcome::Release,
                 })
             })
         });
@@ -756,7 +757,7 @@ async fn run_claimed_task(ctx: TaskCtx, task: ScheduledTask, row: ScheduleRow, l
             };
             match exec_res {
                 Ok(CallbackOutcome::Completed) => Some((ScheduleOutcome::Ok, String::new())),
-                Ok(CallbackOutcome::AdvisoryBusy) => None,
+                Ok(CallbackOutcome::Release) => None,
                 Err(pair) => Some(pair),
             }
         }

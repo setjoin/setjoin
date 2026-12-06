@@ -5304,12 +5304,42 @@ impl WorkerPool {
             .await
     }
 
+    /// Begin a bounded worker write with a fresh snapshot for each statement.
+    pub async fn begin_read_committed_write_bounded(
+        &self,
+        timeout: Duration,
+    ) -> Result<WorkerTx, StatementFailure> {
+        self.begin_bounded_worker_write(
+            "BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE",
+            timeout,
+            None,
+            None,
+        )
+        .await
+    }
+
     /// Begin a `BEGIN READ WRITE` worker transaction with bounded
     /// `SET LOCAL statement_timeout`, optional
     /// `SET LOCAL idle_in_transaction_session_timeout`, and optional
     /// `SET LOCAL lock_timeout` (all clamped to `1ms..=600s`).
     pub async fn begin_read_write_bounded_with(
         &self,
+        timeout: Duration,
+        idle_in_tx_timeout: Option<Duration>,
+        lock_timeout: Option<Duration>,
+    ) -> Result<WorkerTx, StatementFailure> {
+        self.begin_bounded_worker_write(
+            "BEGIN READ WRITE",
+            timeout,
+            idle_in_tx_timeout,
+            lock_timeout,
+        )
+        .await
+    }
+
+    async fn begin_bounded_worker_write(
+        &self,
+        begin_clause: &'static str,
         timeout: Duration,
         idle_in_tx_timeout: Option<Duration>,
         lock_timeout: Option<Duration>,
@@ -5321,7 +5351,7 @@ impl WorkerPool {
         let preamble = self.worker_preamble();
         let preamble_step = preamble.to_step()?;
         let begin_sql = crate::pipeline::build_begin_sql_with_timeouts(
-            "BEGIN READ WRITE",
+            begin_clause,
             clamped,
             idle_ms,
             lock_ms,

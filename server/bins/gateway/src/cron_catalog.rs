@@ -66,9 +66,10 @@ pub fn credential(name: &str) -> Option<Credential> {
 /// transactions over [`setjoin_pg::WorkerPool`] (`ScheduleRunner` callback).
 /// Preserves the exact 20x5000 multi-batch loop semantics with per-batch
 /// `SET LOCAL statement_timeout` bounded to remaining budget (`1..=10_000` ms).
-/// Returns the deleted count, or `None` if the previous scheduler took ownership.
+/// Returns the deleted count, or `None` when the scheduler no longer owns the batch.
 pub async fn drain_rust_operation_receipts_pool(
     pool: &setjoin_pg::WorkerPool,
+    claim: &setjoin_workqueue::ScheduleRow,
     batch_size: i32,
     max_batches: usize,
     budget: Duration,
@@ -85,24 +86,41 @@ pub async fn drain_rust_operation_receipts_pool(
         let remaining = budget.saturating_sub(elapsed);
         let batch_timeout = remaining.min(PRUNE_RECEIPTS_MAX_BATCH_TIMEOUT);
         let mut tx = pool
-            .begin_read_write_bounded(batch_timeout)
+            .begin_read_committed_write_bounded(batch_timeout)
             .await
             .map_err(|e| match e.sqlstate {
                 Some(code) => format!("{code}: {}", e.message),
                 None => e.message,
             })?;
-        let rows = match tx
-            .query(
+        let batch = async {
+            let lock = tx
+                .query(
+                    "SELECT 1 WHERE pg_catalog.pg_try_advisory_xact_lock(
+                        pg_catalog.hashtextextended('cron-task:' || $1, 0))",
+                    &[(&claim.task_name, setjoin_pg::Type::TEXT)],
+                )
+                .await?;
+            if lock.is_empty() {
+                return Ok(Vec::new());
+            }
+            // A peer may have committed a newer claim before we obtained the lock.
+            // READ COMMITTED gives this second statement a fresh snapshot.
+            tx.query(
                 "SELECT public.prune_rust_operation_receipts($1)
-                   WHERE pg_catalog.pg_try_advisory_xact_lock(
-                       pg_catalog.hashtextextended('cron-task:' || $2, 0))",
+                   FROM public.worker_schedules
+                  WHERE task_name = $2 AND fencing_token = $3 AND lease_owner = $4
+                    AND lease_expires_at > clock_timestamp()",
                 &[
                     (&batch_size, setjoin_pg::Type::INT4),
-                    (&PRUNE_RECEIPTS_TASK, setjoin_pg::Type::TEXT),
+                    (&claim.task_name, setjoin_pg::Type::TEXT),
+                    (&claim.fencing_token, setjoin_pg::Type::INT8),
+                    (&claim.lease_owner, setjoin_pg::Type::TEXT),
                 ],
             )
             .await
-        {
+        }
+        .await;
+        let rows = match batch {
             Ok(rows) => rows,
             Err(err) => {
                 let _ = tx.rollback().await;

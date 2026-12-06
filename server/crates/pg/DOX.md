@@ -513,7 +513,9 @@ and root `CancellationToken` cancellation tears down cleanly without `Drop::abor
   enforces `#481` `users FOR KEY SHARE -> mailboxes FOR UPDATE`. All `ReadOnly` handles
   expose `query_iterated_contract` preserving frozen-Go `Rows.Err` parity.
   `WorkerPool::begin_read_write_bounded_with` adds transaction-local `idle_in_transaction_session_timeout`
-  and `lock_timeout` bounds alongside `statement_timeout`.
+  and `lock_timeout` bounds alongside `statement_timeout`. Receipt pruning uses
+  `begin_read_committed_write_bounded` so the ownership check sees claims committed
+  before the batch acquired its advisory lock, including on pools with a different default isolation.
 - **Wave 1.8 Phase `546d` dual-pool `AuthDb` (`auth_db.rs`):** contract-gated facade for
   `setjoin-identity` routing `SqlScope::UserScoped` statements onto `AppPool` (`setjoin_app`,
   `NOBYPASSRLS`) with `SET LOCAL app.current_user_id`, `SqlScope::AuthPreScope` reads inside

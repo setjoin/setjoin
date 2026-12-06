@@ -535,6 +535,94 @@ async fn receipt_prune_defers_to_legacy_scheduler_after_claim() -> Result<(), co
     Ok(())
 }
 
+#[tokio::test]
+async fn stale_receipt_prune_cannot_delete_after_peer_reclaims() -> Result<(), common::BoxError> {
+    use setjoin_gateway::cron_catalog::PRUNE_RECEIPTS_TASK;
+    use setjoin_gateway::supervisor::schedule::scheduled_task_for_cron;
+
+    let _serial = SERIAL.lock().await;
+    let Some(db) = Db::for_case("receipt-prune-stale-worker") else {
+        return Ok(());
+    };
+    let admin = Arc::new(db.connect().await?);
+    admin
+        .execute(
+            "DELETE FROM public.worker_schedules WHERE task_name=$1",
+            &[&PRUNE_RECEIPTS_TASK],
+        )
+        .await?;
+    let receipt: String = admin.query_one(
+        "INSERT INTO public.rust_operation_receipts (operation_id, family, command, committed_at)
+         VALUES (gen_random_uuid(), 'F21', 'stale-worker-test', now() - interval '20 years')
+         RETURNING operation_id::text",
+        &[],
+    ).await?.get(0);
+    let supervisor = WorkerSupervisor::boot(SupervisorConfig::new(db.worker_dsn())).await?;
+    let mut task = scheduled_task_for_cron(PRUNE_RECEIPTS_TASK, "UTC")?;
+    let ScheduleHandler::Callback { handler, .. } = &mut task.handler else {
+        panic!("receipt pruning must use the multi-batch callback")
+    };
+    let prune = handler.clone();
+    let control = admin.clone();
+    *handler = Arc::new(move |ctx, row, cancel| {
+        let control = control.clone();
+        let prune = prune.clone();
+        Box::pin(async move {
+            control
+                .execute(
+                    "UPDATE public.worker_schedules SET lease_expires_at=clock_timestamp()
+                  WHERE task_name=$1 AND fencing_token=$2 AND lease_owner=$3",
+                    &[&row.task_name, &row.fencing_token, &ctx.node_id],
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            let peer = ctx
+                .schedule_store
+                .claim(std::slice::from_ref(&row.task_name), "prune-peer", 60, 1)
+                .await
+                .map_err(|e| e.to_string())?;
+            if peer.len() != 1 || peer[0].fencing_token <= row.fencing_token {
+                return Err("peer did not reclaim the expired lease".into());
+            }
+            prune(ctx, row, cancel).await
+        })
+    });
+    let runner = ScheduleRunner::new(vec![task], ScheduleRunnerConfig::default());
+    runner
+        .register_all(&supervisor.ctx().schedule_store)
+        .await?;
+    assert_eq!(runner.tick_once(supervisor.ctx()).await?, 1);
+    let state = admin.query_one(
+        "SELECT EXISTS (SELECT 1 FROM public.rust_operation_receipts WHERE operation_id=$2::text::uuid),
+                lease_owner, last_outcome IS NULL
+           FROM public.worker_schedules WHERE task_name=$1",
+        &[&PRUNE_RECEIPTS_TASK, &receipt],
+    ).await?;
+    assert_eq!(
+        state.get::<_, Option<String>>(1).as_deref(),
+        Some("prune-peer")
+    );
+    assert!(
+        state.get::<_, bool>(0),
+        "an expired worker must preserve the peer's receipt batch"
+    );
+    assert!(state.get::<_, bool>(2));
+    admin
+        .execute(
+            "DELETE FROM public.worker_schedules WHERE task_name=$1",
+            &[&PRUNE_RECEIPTS_TASK],
+        )
+        .await?;
+    admin
+        .execute(
+            "DELETE FROM public.rust_operation_receipts WHERE operation_id=$1::text::uuid",
+            &[&receipt],
+        )
+        .await?;
+    supervisor.shutdown().await?;
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn supervisor_boot_refuses_nobypassrls_and_bounded_tx_exceeds_2s(
 ) -> Result<(), common::BoxError> {
