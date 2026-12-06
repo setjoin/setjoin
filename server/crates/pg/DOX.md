@@ -39,9 +39,8 @@ an operator command. Driver tasks are aborted when a connection is dropped.
     statements (`query_typed_raw`) and simple-protocol BEGIN/COMMIT/ROLLBACK;
     refuses `SET`/`set_config`/transaction control; outcome is the
     `setjoin-db` lifecycle observation, `Unknown` never success and its
-    connection discarded. `read_scoped` (#216): one admitted SELECT in a
-    `BEGIN READ ONLY` transaction with the same scope GUC, for reads; any
-    failure is `Err` and discards the connection. `Timeouts` (pool wait,
+    connection discarded. `AppPool::run_mailbox_read_pipelined` runs one admitted
+    SELECT in a `BEGIN READ ONLY` transaction scoped to a verified mailbox. `Timeouts` (pool wait,
     create, statement; `SET LOCAL statement_timeout` sent by the executor)
     bound every wait on a stalled database (`from_dsn`/`new` use
     `Timeouts::resolved()`: the defaults, widened only when
@@ -89,16 +88,13 @@ against an owned loopback peer that denies the connection before any SQL.
 
 ## Rust operation receipts (#257/#265)
 
-`run_receipted_command` takes a static `ReceiptCommand { family, command }` and
-otherwise uses `run_command`'s trusted mailbox/actor/operation bindings. After
-successful reducer execution and decoding it inserts `rust_operation_receipts`
-before COMMIT, in that same transaction. Receipt failure rolls back all effects.
-Unique operation IDs are mandatory; no upsert or silent replay is allowed.
-`lookup_command` waits on the same operation lock, then reads the receipt at
-READ COMMITTED. Unknown never reports success; lookup returns committed/absent,
-never the command result or user data. Retain IDs under the authenticated context.
-The legacy JMAP pilot keeps `run_command`, its same-transaction audit operation
-ID and `lookup_operation`'s actor/mailbox-scoped SELECT unchanged.
+Capability-backed writes accept a static `ReceiptCommand { family, command }` and
+use the authenticated principal and operation envelope. The reducer and receipt
+commit in one transaction. Receipt insertion failure rolls back all effects.
+Operation IDs must be unique for each attempt. After an unknown commit outcome,
+`AppPool::lookup_mailbox_command` or `AppPool::lookup_user_command` takes the
+same operation lock under the authenticated scope and reads the receipt at READ
+COMMITTED. Lookup returns committed or absent and propagates a timeout as an error.
 
 V276 creates the receipt through the canonical forward schema path; V284 (#473)
 indexes `committed_at`, restricts `setjoin_app` to SELECT/INSERT and grants

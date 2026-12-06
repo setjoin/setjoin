@@ -24,7 +24,10 @@ See [route budgets](../../DOX.md#rate-limits-and-threat).
 process registers the selected `RUST_WORKERS_ON=cron:<task>` entries in
 `worker_schedules`. Competing processes claim due tasks with `SKIP LOCKED` and
 renew their leases while a task runs. The scheduler drains expired operation
-receipts in batches of 5,000 when cron entries are configured.
+receipts in batches of 5,000 when cron entries are configured. Each batch checks
+the per-task advisory lock in its own transaction. If a previous-version scheduler
+has taken the lock since claim, the new runner releases its lease and leaves the
+task due for retry.
 Explicit `chat-unfurl-reap` and `mail-recovery-cleanup` entries run hourly on the
 supervisor's worker pool. Task failures during shutdown grace and a deadline that interrupts supervisor settlement propagate to the process exit status. The work-queue promoter takes precedence for
 `dispatch-scheduled-actions` when active.

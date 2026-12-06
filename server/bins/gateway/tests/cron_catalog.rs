@@ -255,7 +255,7 @@ async fn prune_rust_operation_receipts_drains_multiple_batches_and_propagates_er
             &CancellationToken::new(),
         )
         .await?;
-        assert_eq!(deleted, 2, "max_batches=1 with batch_size=2 must stop at 2 rows");
+        assert_eq!(deleted, Some(2), "max_batches=1 with batch_size=2 must stop at 2 rows");
         let capped_left: i64 = owner
             .query_one(
                 "SELECT count(*) FROM public.rust_operation_receipts WHERE command = 'cron473.capped'",

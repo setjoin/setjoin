@@ -176,7 +176,7 @@ async fn four_supervisors_30_tasks_zero_double_runs_and_distributed() -> Result<
                                     .or_default()
                                     .push(ctx.node_id);
                                 total_runs.fetch_add(1, Ordering::SeqCst);
-                                Ok(())
+                                Ok(setjoin_gateway::supervisor::schedule::CallbackOutcome::Completed)
                             })
                         }),
                         safe_to_release: true,
@@ -435,6 +435,103 @@ async fn mixed_version_legacy_advisory_lock_blocks_schedule_claim() -> Result<()
     admin
         .batch_execute("DELETE FROM public.worker_schedules WHERE task_name = 'test549-mixed'")
         .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn receipt_prune_defers_to_legacy_scheduler_after_claim() -> Result<(), common::BoxError> {
+    use setjoin_gateway::cron_catalog::PRUNE_RECEIPTS_TASK;
+    use setjoin_gateway::supervisor::schedule::scheduled_task_for_cron;
+
+    let _serial = SERIAL.lock().await;
+    let Some(db) = Db::for_case("receipt-prune-post-claim-handover") else {
+        return Ok(());
+    };
+    let admin = Arc::new(db.connect().await?);
+    admin
+        .execute(
+            "DELETE FROM public.worker_schedules WHERE task_name=$1",
+            &[&PRUNE_RECEIPTS_TASK],
+        )
+        .await?;
+    let receipt: String = admin.query_one(
+        "INSERT INTO public.rust_operation_receipts (operation_id, family, command, committed_at)
+         VALUES (gen_random_uuid(), 'F21', 'handover-test', now() - interval '20 years')
+         RETURNING operation_id::text",
+        &[],
+    ).await?.get(0);
+    let supervisor = WorkerSupervisor::boot(SupervisorConfig::new(db.worker_dsn())).await?;
+    let mut task = scheduled_task_for_cron(PRUNE_RECEIPTS_TASK, "UTC")?;
+    let ScheduleHandler::Callback { handler, .. } = &mut task.handler else {
+        panic!("receipt pruning must use the multi-batch callback")
+    };
+    let prune = handler.clone();
+    let legacy = admin.clone();
+    *handler = Arc::new(move |ctx, row, cancel| {
+        let prune = prune.clone();
+        let legacy = legacy.clone();
+        Box::pin(async move {
+            // The runner has already committed its claim when it dispatches this callback.
+            legacy
+                .query_one(
+                    "SELECT pg_advisory_lock(hashtextextended('cron-task:' || $1, 0))",
+                    &[&PRUNE_RECEIPTS_TASK],
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            prune(ctx, row, cancel).await
+        })
+    });
+    let runner = ScheduleRunner::new(vec![task], ScheduleRunnerConfig::default());
+    runner
+        .register_all(&supervisor.ctx().schedule_store)
+        .await?;
+    assert_eq!(runner.tick_once(supervisor.ctx()).await?, 1);
+    let state = admin.query_one(
+        "SELECT EXISTS (SELECT 1 FROM public.rust_operation_receipts WHERE operation_id=$2::text::uuid),
+                lease_owner IS NULL AND next_due_at <= now(), last_outcome IS NULL
+           FROM public.worker_schedules WHERE task_name=$1",
+        &[&PRUNE_RECEIPTS_TASK, &receipt],
+    ).await?;
+    assert!(
+        state.get::<_, bool>(0),
+        "legacy lock must preserve the receipt"
+    );
+    assert!(
+        state.get::<_, bool>(1),
+        "blocked task must release its lease and stay due"
+    );
+    assert!(
+        state.get::<_, bool>(2),
+        "a blocked run must not report completion"
+    );
+
+    admin
+        .query_one(
+            "SELECT pg_advisory_unlock(hashtextextended('cron-task:' || $1, 0))",
+            &[&PRUNE_RECEIPTS_TASK],
+        )
+        .await?;
+    let retry = ScheduleRunner::new(
+        vec![scheduled_task_for_cron(PRUNE_RECEIPTS_TASK, "UTC")?],
+        ScheduleRunnerConfig::default(),
+    );
+    assert_eq!(retry.tick_once(supervisor.ctx()).await?, 1);
+    let retried = admin.query_one(
+        "SELECT NOT EXISTS (SELECT 1 FROM public.rust_operation_receipts WHERE operation_id=$2::text::uuid),
+                last_outcome = 'ok' AND next_due_at > now()
+           FROM public.worker_schedules WHERE task_name=$1",
+        &[&PRUNE_RECEIPTS_TASK, &receipt],
+    ).await?;
+    assert!(retried.get::<_, bool>(0));
+    assert!(retried.get::<_, bool>(1));
+    admin
+        .execute(
+            "DELETE FROM public.worker_schedules WHERE task_name=$1",
+            &[&PRUNE_RECEIPTS_TASK],
+        )
+        .await?;
+    supervisor.shutdown().await?;
     Ok(())
 }
 

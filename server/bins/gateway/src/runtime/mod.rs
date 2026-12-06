@@ -1880,7 +1880,9 @@ pub fn build_supervised_schedule_tasks_with_extras<
             Arc::new(move |task_ctx, _row, cancel| {
                 let store = gc_store.clone();
                 Box::pin(async move {
-                    crate::blob_cleanup::run_supervised_tick(&task_ctx.pool, store, cancel).await
+                    crate::blob_cleanup::run_supervised_tick(&task_ctx.pool, store, cancel)
+                        .await
+                        .map(|()| crate::supervisor::schedule::CallbackOutcome::Completed)
                 })
             });
         scheduled_tasks.push(crate::supervisor::schedule::ScheduledTask {

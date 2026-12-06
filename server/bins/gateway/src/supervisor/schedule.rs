@@ -30,13 +30,19 @@ pub const DEFAULT_CLAIM_LIMIT: i32 = 4;
 /// Default scheduler poll interval.
 pub const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
+/// Whether to complete the current schedule or leave it due for handover.
+pub enum CallbackOutcome {
+    Completed,
+    AdvisoryBusy,
+}
+
 /// Async callback for custom Rust periodic tasks supervised via `worker_schedules`.
 pub type ScheduleCallback = Arc<
     dyn Fn(
             TaskCtx,
             ScheduleRow,
             CancellationToken,
-        ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send>>
+        ) -> Pin<Box<dyn Future<Output = Result<CallbackOutcome, String>> + Send>>
         + Send
         + Sync,
 >;
@@ -117,7 +123,10 @@ pub fn scheduled_task_for_cron(name: &str, schedule_tz: &str) -> Result<Schedule
                     &cancel,
                 )
                 .await
-                .map(|_| ())
+                .map(|deleted| match deleted {
+                    Some(_) => CallbackOutcome::Completed,
+                    None => CallbackOutcome::AdvisoryBusy,
+                })
             })
         });
         ScheduleHandler::Callback {
@@ -152,6 +161,7 @@ pub fn recovery_cleanup_scheduled_task<S: crate::recovery_worker::ObjectStore + 
         Box::pin(async move {
             crate::recovery_worker::run_supervised_tick_with_pool(&task_ctx.pool, store, cancel)
                 .await
+                .map(|()| CallbackOutcome::Completed)
         })
     });
     ScheduledTask {
@@ -623,18 +633,8 @@ async fn run_claimed_task(ctx: TaskCtx, task: ScheduledTask, row: ScheduleRow, l
                     }
                     return;
                 }
-                Ok(AtomicSqlOutcome::AdvisoryBusy) => {
-                    hb_guard.stop().await;
-                    let _ = ctx
-                        .schedule_store
-                        .release(&row.task_name, row.fencing_token, &ctx.node_id)
-                        .await;
-                    if let Some(guard) = lease_guard {
-                        guard.disarm();
-                    }
-                    return;
-                }
-                Err(pair) => pair,
+                Ok(AtomicSqlOutcome::AdvisoryBusy) => None,
+                Err(pair) => Some(pair),
             }
         }
         ScheduleHandler::Sql {
@@ -725,7 +725,7 @@ async fn run_claimed_task(ctx: TaskCtx, task: ScheduledTask, row: ScheduleRow, l
                 }
             };
             match exec_res {
-                Ok(AtomicSqlOutcome::Completed) => (ScheduleOutcome::Ok, String::new()),
+                Ok(AtomicSqlOutcome::Completed) => Some((ScheduleOutcome::Ok, String::new())),
                 Ok(AtomicSqlOutcome::LeaseLost) => {
                     hb_guard.stop().await;
                     if let Some(guard) = lease_guard {
@@ -733,18 +733,8 @@ async fn run_claimed_task(ctx: TaskCtx, task: ScheduledTask, row: ScheduleRow, l
                     }
                     return;
                 }
-                Ok(AtomicSqlOutcome::AdvisoryBusy) => {
-                    hb_guard.stop().await;
-                    let _ = ctx
-                        .schedule_store
-                        .release(&row.task_name, row.fencing_token, &ctx.node_id)
-                        .await;
-                    if let Some(guard) = lease_guard {
-                        guard.disarm();
-                    }
-                    return;
-                }
-                Err(pair) => pair,
+                Ok(AtomicSqlOutcome::AdvisoryBusy) => None,
+                Err(pair) => Some(pair),
             }
         }
         ScheduleHandler::Callback { handler, .. } => {
@@ -758,22 +748,35 @@ async fn run_claimed_task(ctx: TaskCtx, task: ScheduledTask, row: ScheduleRow, l
                 }
                 res = tokio::time::timeout(timeout, fut) => {
                     match res {
-                        Ok(Ok(())) => Ok(()),
+                        Ok(Ok(outcome)) => Ok(outcome),
                         Ok(Err(msg)) => Err((ScheduleOutcome::Error, msg)),
                         Err(_) => Err((ScheduleOutcome::Timeout, format!("timed out after {}s", row.timeout_secs))),
                     }
                 }
             };
             match exec_res {
-                Ok(()) => (ScheduleOutcome::Ok, String::new()),
-                Err(pair) => pair,
+                Ok(CallbackOutcome::Completed) => Some((ScheduleOutcome::Ok, String::new())),
+                Ok(CallbackOutcome::AdvisoryBusy) => None,
+                Err(pair) => Some(pair),
             }
         }
     };
 
     hb_guard.stop().await;
 
-    let (outcome, err_msg) = finish_via_complete;
+    let Some((outcome, err_msg)) = finish_via_complete else {
+        if let Err(error) = ctx
+            .schedule_store
+            .release(&row.task_name, row.fencing_token, &ctx.node_id)
+            .await
+        {
+            eprintln!("release busy schedule {}: {error}", row.task_name);
+        }
+        if let Some(guard) = lease_guard {
+            guard.disarm();
+        }
+        return;
+    };
     let duration_ms = started.elapsed().as_millis().min(i32::MAX as u128) as i32;
     let next_due = compute_next_due_rfc3339(&ctx.schedule_store, &row.schedule_spec).await;
     let err_opt = (!err_msg.is_empty()).then_some(err_msg.as_str());

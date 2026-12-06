@@ -66,13 +66,14 @@ pub fn credential(name: &str) -> Option<Credential> {
 /// transactions over [`setjoin_pg::WorkerPool`] (`ScheduleRunner` callback).
 /// Preserves the exact 20x5000 multi-batch loop semantics with per-batch
 /// `SET LOCAL statement_timeout` bounded to remaining budget (`1..=10_000` ms).
+/// Returns the deleted count, or `None` if the previous scheduler took ownership.
 pub async fn drain_rust_operation_receipts_pool(
     pool: &setjoin_pg::WorkerPool,
     batch_size: i32,
     max_batches: usize,
     budget: Duration,
     cancel: &tokio_util::sync::CancellationToken,
-) -> Result<u64, String> {
+) -> Result<Option<u64>, String> {
     let started = Instant::now();
     let mut total: u64 = 0;
     let mut batches: usize = 0;
@@ -92,8 +93,13 @@ pub async fn drain_rust_operation_receipts_pool(
             })?;
         let rows = match tx
             .query(
-                "SELECT public.prune_rust_operation_receipts($1)",
-                &[(&batch_size, setjoin_pg::Type::INT4)],
+                "SELECT public.prune_rust_operation_receipts($1)
+                   WHERE pg_catalog.pg_try_advisory_xact_lock(
+                       pg_catalog.hashtextextended('cron-task:' || $2, 0))",
+                &[
+                    (&batch_size, setjoin_pg::Type::INT4),
+                    (&PRUNE_RECEIPTS_TASK, setjoin_pg::Type::TEXT),
+                ],
             )
             .await
         {
@@ -115,8 +121,8 @@ pub async fn drain_rust_operation_receipts_pool(
                 }
             },
             None => {
-                let _ = tx.rollback().await;
-                return Err("prune_rust_operation_receipts returned no rows".to_owned());
+                tx.rollback().await.map_err(|e| e.message)?;
+                return Ok(None);
             }
         };
         tx.commit().await.map_err(|e| e.message)?;
@@ -127,7 +133,7 @@ pub async fn drain_rust_operation_receipts_pool(
             break;
         }
     }
-    Ok(total)
+    Ok(Some(total))
 }
 
 /// The frozen SQL statement for `name`, or None if unknown.
