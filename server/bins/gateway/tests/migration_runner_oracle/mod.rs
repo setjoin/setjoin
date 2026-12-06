@@ -437,17 +437,21 @@ async fn exercise(
         providers.map(|p| p.peer.client.clone()),
     );
     let adapter = Probe {
-        inner: MigrationRoute {
-            exec,
-            worker: worker.clone(),
-            keys: Arc::new(common::recovery_keys()),
-            issuer: "mailserver".into(),
-            encryption_key: plan::root(),
-            public_host: "mail.test".into(),
-            runner: Some(Runner {
-                orchestrator,
-                worker,
-            }),
+        inner: {
+            let __tx_worker = worker.clone();
+            MigrationRoute {
+                tx_factory: crate::common::tx_factory_with(&exec, &__tx_worker),
+                exec,
+                worker: __tx_worker,
+                keys: Arc::new(common::recovery_keys()),
+                issuer: "mailserver".into(),
+                encryption_key: plan::root(),
+                public_host: "mail.test".into(),
+                runner: Some(Runner {
+                    orchestrator,
+                    worker,
+                }),
+            }
         },
         changed_status: mutant,
     };

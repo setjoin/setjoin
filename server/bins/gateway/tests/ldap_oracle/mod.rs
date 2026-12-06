@@ -422,7 +422,7 @@ async fn run_inner(
             Some(codec.clone()),
         ));
         let adapter = Probe {
-            inner: DirectorySyncRoute {
+            inner: DirectorySyncRoute { tx_factory: crate::common::tx_factory_with(&exec, &Some(&worker_exec)),
                 exec,
                 worker: Some(worker_exec),
                 keys: Arc::new(common::recovery_keys()),

@@ -97,9 +97,7 @@ impl<K: KeySource> JmapCommands<K> {
                 )
                 .await;
         }
-        let Some(tx) = self.tx_factory() else {
-            return crate::mailboxes::bare(500, "undo failed", ctx, &request_id);
-        };
+        let tx = &self.tx_factory;
         let Ok(mb) = tx
             .mint_primary_mailbox_from_authorized(authorized, &ctx.identity.client_ip.to_string())
             .await
@@ -162,9 +160,7 @@ impl<K: KeySource> JmapCommands<K> {
             Ok(Some(source)) => source,
             _ => return crate::mailboxes::bare(404, "message not found", ctx, request_id),
         };
-        let Some(tx) = self.tx_factory() else {
-            return crate::mailboxes::bare(500, "database error", ctx, request_id);
-        };
+        let tx = &self.tx_factory;
         let client_ip = ctx.identity.client_ip.to_string();
         let Ok(user) = tx.mint_user_from_authorized(authorized, &client_ip).await else {
             return crate::mailboxes::bare(500, "database error", ctx, request_id);

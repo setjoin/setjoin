@@ -141,7 +141,7 @@ pub async fn run(case: &str) -> Result<(), BoxError> {
         let oracle=common::go_oracle::start_named_with_env(&db,unused,"gofree-jmap4",&go_env).await?;
         let recording=oracle.is_some();
         let routes=if recording {RouteTable::proxy_all()} else {
-            let commands=Arc::new(JmapCommands { services: None, worker: None,exec:common::patient_exec(db.app.as_deref().unwrap_or(&db.dsn),4)?,keys:common::recovery_keys(),issuer:"mailserver".into(),denylist:None});
+            let commands=Arc::new({ let __tx_app = common::patient_exec(db.app.as_deref().unwrap_or(&db.dsn),4)?; JmapCommands { tx_factory: crate::common::tx_factory_with(&__tx_app, &None::<setjoin_pg::ScopedExecutor>), services: None, worker: None,exec: __tx_app,keys:common::recovery_keys(),issuer:"mailserver".into(),denylist:None} });
             let mut ws=WebSocketRoute::new(commands,db.direct.clone());
             ws.production=case.starts_with("prod-");ws.allowed_host=if ws.production {"mail.test".into()} else {String::new()};
             ws.worker=Some(setjoin_pg::workers::WorkerDatabase::new(&db.dsn)?);

@@ -31,6 +31,7 @@ pub struct MigrationRoute<K: KeySource + 'static> {
     /// The configured public host (`HOSTNAME`): the only host the M365 consent
     /// `redirect_uri` is ever built from (owner-approved security fix 2026-11-05, #430).
     pub public_host: String,
+    pub tx_factory: TxFactory,
 }
 
 /// Whether `HOSTNAME` names a real public host: set, non-empty and not loopback `localhost`.
@@ -273,6 +274,7 @@ impl<K: KeySource + 'static> Intercept for MigrationRoute<K> {
         );
         let runner = self.runner.clone();
         let public_host = self.public_host.clone();
+        let factory = self.tx_factory.clone();
         Box::pin(async move {
             let Some(what) = action(r.method(), r.uri().path()) else {
                 return bare(503, "service unavailable", &c, "");
@@ -289,11 +291,6 @@ impl<K: KeySource + 'static> Intercept for MigrationRoute<K> {
                 return bare(401, "Unauthorized", &c, "");
             };
             let worker_pool_exec = runner.as_ref().map(|r| &r.worker).unwrap_or(&worker);
-            let Some(factory) =
-                crate::policy_composition::tx_factory_from_executors(&exec, Some(worker_pool_exec))
-            else {
-                return bare(503, "service unavailable", &c, "");
-            };
             let Some(operation) = crate::jmap::random() else {
                 return bare(503, "service unavailable", &c, "");
             };

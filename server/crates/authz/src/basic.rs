@@ -16,13 +16,18 @@
 //! filter, the TOTP rule and the guest refusal run on every call; a hit skips
 //! only bcrypt/SM3 verification and the self-heal. App passwords never enter
 //! the cache.
+use crate::principals::TxFactory;
 use ring::{hmac, rand::SystemRandom};
-use setjoin_pg::{ScopedExecutor, Type};
-use sha2::{Digest, Sha256};
+use setjoin_contracts::{
+    command::CommandEnvelope,
+    ids::{ActorId, Digest, Generation, OperationId},
+};
+use setjoin_pg::{AdminWorkerPool, AppPool, Type};
+use sha2::{Digest as _, Sha256};
 use std::{
     collections::HashMap,
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
         Mutex, MutexGuard, PoisonError,
     },
     time::{Duration, Instant},
@@ -110,33 +115,42 @@ pub enum Verdict {
 /// password verification (SECFIX3 / #542) to prevent account-enumeration timing
 /// side channels.
 pub async fn verify(
-    exec: &ScopedExecutor,
+    tx: &TxFactory,
     cache: &PasswordCache,
     email: &str,
     secret: &str,
     policy: Policy,
 ) -> Verdict {
-    verify_with_dummy(exec, cache, email, secret, policy, true).await
+    verify_with_dummy(tx, cache, email, secret, policy, true).await
 }
 
 /// Same as [`verify`] with an explicit switch for test-only security-mutant
 /// harnesses (`smtp-no-dummy-hash`). Production callers always use [`verify`].
 pub async fn verify_with_dummy(
-    exec: &ScopedExecutor,
+    tx: &TxFactory,
     cache: &PasswordCache,
     email: &str,
     secret: &str,
     policy: Policy,
     run_dummy_hash: bool,
 ) -> Verdict {
-    verify_with_pre_auth(None, exec, cache, email, secret, policy, run_dummy_hash).await
+    verify_with_pools(
+        tx.admin_worker_pool(),
+        tx.app_pool(),
+        cache,
+        email,
+        secret,
+        policy,
+        run_dummy_hash,
+    )
+    .await
 }
 
 /// Same as [`verify_with_dummy`], routing pre-auth credential lookups through
 /// the private `AdminWorkerPool` (`setjoin_worker`) seam when configured (#546d).
-pub(crate) async fn verify_with_pre_auth(
-    pre_auth: Option<&setjoin_pg::AdminWorkerPool>,
-    exec: &ScopedExecutor,
+pub(crate) async fn verify_with_pools(
+    pre_auth: Option<&AdminWorkerPool>,
+    app: &AppPool,
     cache: &PasswordCache,
     email: &str,
     secret: &str,
@@ -154,7 +168,7 @@ pub(crate) async fn verify_with_pre_auth(
         let log_miss = policy.accept == Accept::AppPassword;
         if let Some(user) = app_password(
             pre_auth,
-            exec,
+            app,
             email,
             secret,
             policy.guest_app_passwords,
@@ -170,7 +184,7 @@ pub(crate) async fn verify_with_pre_auth(
     }
     match account_password(
         pre_auth,
-        exec,
+        app,
         cache,
         email,
         secret,
@@ -186,20 +200,21 @@ pub(crate) async fn verify_with_pre_auth(
 
 /// `pwhash.LogAuthEvent`: best effort, errors swallowed; empty email/IP are NULL.
 pub async fn record_event(
-    exec: &ScopedExecutor,
+    app: &AppPool,
     user: Option<i64>,
     event: &str,
     provider: &str,
     email: &str,
     ip: Option<&str>,
 ) {
-    let _ = exec
-        .record_protocol_auth_event(
+    let _ = app
+        .record_auth_event(
             user,
             event,
             provider,
             non_empty(email),
             ip.and_then(non_empty),
+            None,
         )
         .await;
 }
@@ -208,11 +223,94 @@ fn non_empty(s: &str) -> Option<&str> {
     (!s.is_empty()).then_some(s)
 }
 
+fn next_internal_op_id(user: i64) -> OperationId {
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut b = [0u8; 16];
+    b[..8].copy_from_slice(&user.to_be_bytes());
+    b[8..].copy_from_slice(&seq.to_be_bytes());
+    OperationId(b)
+}
+
+async fn touch_app_password(app: &AppPool, actor: ActorId, token_hash: &str) {
+    let user = actor.get();
+    let verified = setjoin_pg::mint::user(actor, Generation(1));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let op1 = next_internal_op_id(user);
+    let env1 = CommandEnvelope {
+        operation: op1,
+        authority: verified.authority(),
+        binding: setjoin_pg::accepted_contract(),
+        payload_digest: Digest(Sha256::digest(token_hash.as_bytes()).into()),
+        command: (),
+    };
+    let _ = app
+        .run_user_write_pipelined(
+            &env1,
+            &verified,
+            deadline,
+            "UPDATE app_passwords SET last_used_at = now() \
+             WHERE user_id = $1 AND token_hash = $2 AND revoked_at IS NULL",
+            &[(&user, Type::INT8), (&token_hash, Type::TEXT)],
+            None,
+            |_| Ok(()),
+        )
+        .await;
+    let op2 = next_internal_op_id(user);
+    let env2 = CommandEnvelope {
+        operation: op2,
+        authority: verified.authority(),
+        binding: setjoin_pg::accepted_contract(),
+        payload_digest: Digest(Sha256::digest(user.to_be_bytes()).into()),
+        command: (),
+    };
+    let _ = app
+        .run_user_write_pipelined(
+            &env2,
+            &verified,
+            deadline,
+            "UPDATE users SET last_login_at = now() WHERE id = $1",
+            &[(&user, Type::INT8)],
+            None,
+            |_| Ok(()),
+        )
+        .await;
+}
+
+async fn upgrade_legacy_password(app: &AppPool, actor: ActorId, email: &str, old: &str, new: &str) {
+    let user = actor.get();
+    let verified = setjoin_pg::mint::user(actor, Generation(1));
+    let op = next_internal_op_id(user);
+    let env = CommandEnvelope {
+        operation: op,
+        authority: verified.authority(),
+        binding: setjoin_pg::accepted_contract(),
+        payload_digest: Digest(Sha256::digest(email.as_bytes()).into()),
+        command: (),
+    };
+    let _ = app
+        .run_user_write_pipelined(
+            &env,
+            &verified,
+            Instant::now() + Duration::from_secs(10),
+            "UPDATE users SET password_hash=$4 WHERE id=$1 AND email=$2 AND password_hash=$3",
+            &[
+                (&user, Type::INT8),
+                (&email, Type::TEXT),
+                (&old, Type::TEXT),
+                (&new, Type::TEXT),
+            ],
+            None,
+            |_| Ok(()),
+        )
+        .await;
+}
+
 /// `pwhash.CheckAppPassword`: SHA-256 of the presented token, bookkeeping and
 /// the audit rows on both outcomes (no IP, as Go). Never cached.
 async fn app_password(
-    pre_auth: Option<&setjoin_pg::AdminWorkerPool>,
-    exec: &ScopedExecutor,
+    pre_auth: Option<&AdminWorkerPool>,
+    app: &AppPool,
     email: &str,
     token: &str,
     guests: GuestAppPasswords,
@@ -231,30 +329,34 @@ async fn app_password(
             pool.run_pre_auth_read_pipelined(LOOKUP_SQL, &lookup_params)
                 .await
         }
-        None => exec.read(LOOKUP_SQL, &lookup_params).await,
+        None => {
+            app.run_public_read_pipelined(LOOKUP_SQL, &lookup_params)
+                .await
+        }
     }
     .ok()
     .and_then(|rows| rows.first().and_then(|r| r.try_get::<_, i64>(0).ok()));
     let Some(user) = found else {
         if log_miss {
-            record_event(exec, None, "login_failed", "app_password", email, None).await;
+            record_event(app, None, "login_failed", "app_password", email, None).await;
         }
         return None;
     };
-    if guests == GuestAppPasswords::Refuse && !not_guest(exec, user).await {
+    if guests == GuestAppPasswords::Refuse && !not_guest(app, user).await {
         if log_miss {
-            record_event(exec, None, "login_failed", "app_password", email, None).await;
+            record_event(app, None, "login_failed", "app_password", email, None).await;
         }
         return None;
     }
-    let _ = exec.touch_app_password(user, &hash).await;
-    record_event(exec, Some(user), "login", "app_password", email, None).await;
+    let actor = ActorId::new(user).ok()?;
+    touch_app_password(app, actor, &hash).await;
+    record_event(app, Some(user), "login", "app_password", email, None).await;
     // Go re-reads the enabled user; a vanished row fails the credential after
     // the success row was already written.
-    let actor = setjoin_contracts::ids::ActorId::new(user).ok()?;
-    let rows = exec
-        .read_user_scoped(
-            actor,
+    let verified = setjoin_pg::mint::user(actor, Generation(1));
+    let rows = app
+        .run_user_read_pipelined(
+            &verified,
             "SELECT id, email FROM users WHERE id = $1 AND enabled = TRUE",
             &[(&user, Type::INT8)],
         )
@@ -272,8 +374,8 @@ async fn app_password(
 /// cached bcrypt/SM3 verification, best-effort below-floor self-heal guarded
 /// on the verified hash, then the fail-closed guest refusal.
 async fn account_password(
-    pre_auth: Option<&setjoin_pg::AdminWorkerPool>,
-    exec: &ScopedExecutor,
+    pre_auth: Option<&AdminWorkerPool>,
+    app: &AppPool,
     cache: &PasswordCache,
     email: &str,
     password: &str,
@@ -288,7 +390,10 @@ async fn account_password(
             pool.run_pre_auth_read_pipelined(ACCOUNT_SQL, &account_params)
                 .await
         }
-        None => exec.read(ACCOUNT_SQL, &account_params).await,
+        None => {
+            app.run_public_read_pipelined(ACCOUNT_SQL, &account_params)
+                .await
+        }
     }
     .ok();
     let known = rows.as_ref().and_then(|rows| rows.first()).and_then(|row| {
@@ -332,15 +437,15 @@ async fn account_password(
             return None;
         }
         if let Some(new) = upgrade {
-            let _ = exec
-                .upgrade_legacy_protocol_password(id, email, &hash, &new)
-                .await;
+            if let Ok(actor) = ActorId::new(id) {
+                upgrade_legacy_password(app, actor, email, &hash, &new).await;
+            }
         }
         if let Some(tag) = tag {
             cache.insert(tag, Instant::now());
         }
     }
-    if !not_guest(exec, id).await {
+    if !not_guest(app, id).await {
         return None;
     }
     Some(Verified {
@@ -350,11 +455,19 @@ async fn account_password(
 }
 
 /// `is_guest_account` is SECURITY DEFINER; any error or missing row fails closed.
-async fn not_guest(exec: &ScopedExecutor, user: i64) -> bool {
-    exec.read("SELECT is_guest_account($1)", &[(&user, Type::INT8)])
-        .await
-        .ok()
-        .and_then(|rows| rows.first().and_then(|r| r.try_get::<_, bool>(0).ok()))
+async fn not_guest(app: &AppPool, user: i64) -> bool {
+    let Ok(actor) = setjoin_contracts::ids::ActorId::new(user) else {
+        return false;
+    };
+    let principal = setjoin_pg::mint::user(actor, Generation(1));
+    app.run_user_read_pipelined(
+        &principal,
+        "SELECT is_guest_account($1)",
+        &[(&user, Type::INT8)],
+    )
+    .await
+    .ok()
+    .and_then(|rows| rows.first().and_then(|r| r.try_get::<_, bool>(0).ok()))
         == Some(false)
 }
 

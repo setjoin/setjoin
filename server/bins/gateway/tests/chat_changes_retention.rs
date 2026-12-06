@@ -79,13 +79,20 @@ async fn chat_changes_http_delta_resync_tombstone_and_schedule_registration() ->
     let member = fixture::account(&owner, "cc553-http-member").await?;
     let outsider = fixture::account(&owner, "cc553-http-outsider").await?;
 
-    let adapter = setjoin_gateway::chat_channels::ChannelRoute {
-        exec: exec.clone(),
-        keys: Arc::new(common::recovery_keys()),
-        issuer: "mailserver".into(),
-        federation_local_domain: String::new(),
-        unfurl: None,
-        federation_typing: None,
+    let adapter = {
+        let __tx_app = exec.clone();
+        setjoin_gateway::chat_channels::ChannelRoute {
+            tx_factory: crate::common::tx_factory_with(
+                &__tx_app,
+                &None::<setjoin_pg::ScopedExecutor>,
+            ),
+            exec: __tx_app,
+            keys: Arc::new(common::recovery_keys()),
+            issuer: "mailserver".into(),
+            federation_local_domain: String::new(),
+            unfurl: None,
+            federation_typing: None,
+        }
     };
     let gateway = Gateway::new(
         Config {

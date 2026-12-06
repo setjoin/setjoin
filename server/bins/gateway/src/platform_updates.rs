@@ -24,10 +24,21 @@ pub struct PlatformUpdatesRoute<K: KeySource + 'static> {
     recovery: Option<crate::platform_recovery_admin::RecoveryAdmin>,
     airgap: Option<Arc<setjoin_platform::airgap::Store>>,
     deploy: Option<Arc<setjoin_platform::deploy::Wizard>>,
+    tx_factory: setjoin_authz::principals::TxFactory,
 }
 
 impl<K: KeySource + 'static> PlatformUpdatesRoute<K> {
     pub fn new(exec: ScopedExecutor, keys: Arc<K>, issuer: String) -> Self {
+        let app_pool = exec.app_pool();
+        let groups = Arc::new(setjoin_authz::groups::GroupResolver::new(app_pool.clone()));
+        let tx_factory = match exec.try_worker_pool() {
+            Some(wp) => setjoin_authz::principals::TxFactory::with_admin_pool(
+                app_pool,
+                wp.admin_pool(),
+                groups,
+            ),
+            None => setjoin_authz::principals::TxFactory::with_group_resolver(app_pool, groups),
+        };
         Self {
             exec,
             worker: None,
@@ -36,9 +47,23 @@ impl<K: KeySource + 'static> PlatformUpdatesRoute<K> {
             recovery: None,
             airgap: None,
             deploy: None,
+            tx_factory,
         }
     }
+    pub fn with_tx_factory(mut self, tx_factory: setjoin_authz::principals::TxFactory) -> Self {
+        self.tx_factory = tx_factory;
+        self
+    }
     pub fn with_worker(mut self, worker: ScopedExecutor) -> Self {
+        if let Some(wp) = worker.try_worker_pool() {
+            let app_pool = self.tx_factory.app_pool().clone();
+            let groups = Arc::new(setjoin_authz::groups::GroupResolver::new(app_pool.clone()));
+            self.tx_factory = setjoin_authz::principals::TxFactory::with_admin_pool(
+                app_pool,
+                wp.admin_pool(),
+                groups,
+            );
+        }
         self.worker = Some(worker);
         self
     }
@@ -47,11 +72,18 @@ impl<K: KeySource + 'static> PlatformUpdatesRoute<K> {
         worker: ScopedExecutor,
         config: setjoin_platform::deploy::Config,
     ) -> Self {
-        if let Some(factory) =
-            crate::policy_composition::tx_factory_from_executors(&worker, Some(&worker))
-        {
+        if let Some(wp) = worker.try_worker_pool() {
+            let deploy_tx = setjoin_authz::principals::TxFactory::with_admin_pool(
+                worker
+                    .try_app_pool()
+                    .unwrap_or_else(|| self.tx_factory.app_pool().clone()),
+                wp.admin_pool(),
+                Arc::new(setjoin_authz::groups::GroupResolver::new(
+                    self.tx_factory.app_pool().clone(),
+                )),
+            );
             self.deploy = Some(Arc::new(
-                setjoin_platform::deploy::Wizard::load(factory, config).await,
+                setjoin_platform::deploy::Wizard::load(deploy_tx, config).await,
             ));
         }
         self
@@ -271,6 +303,8 @@ impl<K: KeySource + 'static> Intercept for PlatformUpdatesRoute<K> {
         let recovery = self.recovery.clone();
         let airgap = self.airgap.clone();
         let deploy = self.deploy.clone();
+        let factory = self.tx_factory.clone();
+        let _ = &worker;
         Box::pin(async move {
             let what = action(r.method(), r.uri().path()).expect("matched route");
             if matches!(what, Action::Appcast | Action::AirgapFile) {
@@ -299,12 +333,6 @@ impl<K: KeySource + 'static> Intercept for PlatformUpdatesRoute<K> {
                 return bare(503, "service unavailable", &c, "");
             };
             let id = crate::jmap::reply::request_id(r.headers().get("x-request-id"), operation);
-            let worker_exec = worker.as_ref().unwrap_or(&exec);
-            let Some(factory) =
-                crate::policy_composition::tx_factory_from_executors(&exec, Some(worker_exec))
-            else {
-                return bare(503, "service unavailable", &c, &id);
-            };
             let ip = c.identity.client_ip.to_string();
             let Ok(user_principal) = factory.mint_user_from_authorized(&auth, &ip).await else {
                 return bare(500, "database error", &c, &id);
@@ -517,7 +545,7 @@ impl<K: KeySource + 'static> Intercept for PlatformUpdatesRoute<K> {
                     let actor_id = user_principal.user().get();
                     let count_str = body.device_ids.len().to_string();
                     match crate::mailboxes::worker_write_contract_family(
-                        worker_exec,
+                        worker.as_ref().unwrap_or(&exec),
                         &admin,
                         setjoin_platform::FAMILY,
                         "update_push",

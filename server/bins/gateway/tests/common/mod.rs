@@ -433,3 +433,55 @@ pub fn golden_doc(
     }
     serde_json::from_slice(&std::fs::read(baseline).unwrap()).unwrap()
 }
+
+#[allow(dead_code)]
+pub trait AsWorkerExec {
+    fn as_worker_exec(&self) -> Option<&setjoin_pg::ScopedExecutor>;
+}
+
+impl AsWorkerExec for setjoin_pg::ScopedExecutor {
+    fn as_worker_exec(&self) -> Option<&setjoin_pg::ScopedExecutor> {
+        Some(self)
+    }
+}
+
+impl AsWorkerExec for &setjoin_pg::ScopedExecutor {
+    fn as_worker_exec(&self) -> Option<&setjoin_pg::ScopedExecutor> {
+        Some(*self)
+    }
+}
+
+impl<T: AsWorkerExec> AsWorkerExec for Option<T> {
+    fn as_worker_exec(&self) -> Option<&setjoin_pg::ScopedExecutor> {
+        self.as_ref().and_then(AsWorkerExec::as_worker_exec)
+    }
+}
+
+/// Derive a test-scoped [`setjoin_authz::principals::TxFactory`] from test
+/// executors so routes constructed directly in tests receive an explicit
+/// `TxFactory` rather than building one per request.
+#[allow(dead_code)]
+pub fn tx_factory(
+    app: &setjoin_pg::ScopedExecutor,
+    worker: Option<&setjoin_pg::ScopedExecutor>,
+) -> setjoin_authz::principals::TxFactory {
+    let app_pool = app.try_app_pool().expect("test executor requires AppPool");
+    let groups = Arc::new(setjoin_authz::groups::GroupResolver::new(app_pool.clone()));
+    match worker
+        .and_then(setjoin_pg::ScopedExecutor::try_worker_pool)
+        .or_else(|| app.try_worker_pool())
+    {
+        Some(wp) => {
+            setjoin_authz::principals::TxFactory::with_admin_pool(app_pool, wp.admin_pool(), groups)
+        }
+        None => setjoin_authz::principals::TxFactory::with_group_resolver(app_pool, groups),
+    }
+}
+
+#[allow(dead_code)]
+pub fn tx_factory_with<W: AsWorkerExec>(
+    app: &setjoin_pg::ScopedExecutor,
+    worker: &W,
+) -> setjoin_authz::principals::TxFactory {
+    tx_factory(app, worker.as_worker_exec())
+}

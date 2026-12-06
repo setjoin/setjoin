@@ -67,6 +67,7 @@ fn shared_cimd_client() -> Result<Arc<CimdClient>, String> {
 pub struct AgentRoute<K: KeySource + 'static> {
     pub exec: ScopedExecutor,
     pub worker: ScopedExecutor,
+    pub tx_factory: setjoin_authz::principals::TxFactory,
     pub keys: Arc<K>,
     pub issuer: String,
     pub production: bool,
@@ -253,6 +254,7 @@ impl<K: KeySource + 'static> Intercept for AgentRoute<K> {
     fn handle(&self, mut req: Request<Body>, ctx: RequestContext) -> BoxFuture<Response<Body>> {
         let exec = self.exec.clone();
         let worker = self.worker.clone();
+        let tx = self.tx_factory.clone();
         let keys = self.keys.clone();
         let issuer = self.issuer.clone();
         let production = self.production;
@@ -268,8 +270,7 @@ impl<K: KeySource + 'static> Intercept for AgentRoute<K> {
 
             if is_agent_surface_path(&path) {
                 return handle_agent_surface(
-                    exec,
-                    worker,
+                    tx,
                     keys,
                     issuer,
                     production,
@@ -292,15 +293,8 @@ impl<K: KeySource + 'static> Intercept for AgentRoute<K> {
                     | "/.well-known/oauth-authorization-server/api/v1/agent/oauth"
             ) && matches!(method, Method::GET | Method::HEAD)
             {
-                return handle_oauth_discovery(
-                    &exec,
-                    &worker,
-                    &path,
-                    &method,
-                    &origin,
-                    ctx.identity.proto,
-                )
-                .await;
+                return handle_oauth_discovery(tx, &path, &method, &origin, ctx.identity.proto)
+                    .await;
             }
 
             if path == "/api/v1/agent/oauth/register" && method == Method::POST {
@@ -314,16 +308,7 @@ impl<K: KeySource + 'static> Intercept for AgentRoute<K> {
             }
 
             if path == "/api/v1/agent/oauth/token" && method == Method::POST {
-                return handle_oauth_token(
-                    exec,
-                    worker,
-                    auth_authority,
-                    req,
-                    ctx,
-                    &client_ip,
-                    &origin,
-                )
-                .await;
+                return handle_oauth_token(tx, auth_authority, req, ctx, &client_ip, &origin).await;
             }
 
             // Human management & OAuth authorize endpoints MUST authenticate
@@ -344,17 +329,6 @@ impl<K: KeySource + 'static> Intercept for AgentRoute<K> {
                     ctx.identity.proto,
                 );
             }
-            let Some(tx) =
-                crate::policy_composition::tx_factory_from_executors(&exec, Some(&worker))
-            else {
-                return json_error(
-                    503,
-                    "unavailable",
-                    "Database unavailable",
-                    &path,
-                    ctx.identity.proto,
-                );
-            };
             let Ok(user) = tx.mint_user_from_authorized(&auth, &client_ip).await else {
                 return json_error(
                     500,
@@ -523,8 +497,8 @@ impl<K: KeySource + 'static> Intercept for AgentRoute<K> {
                             ctx.identity.proto,
                         );
                     };
-                    let mut gate = PolicyGate::new(exec.clone(), keys.clone(), issuer.clone())
-                        .with_tx_factory(tx.clone());
+                    let mut gate =
+                        PolicyGate::from_tx_factory(tx.clone(), keys.clone(), issuer.clone());
                     if let Some(dl) = denylist.clone() {
                         gate = gate.with_denylist(Arc::new(AgentDenylistBridge(dl)));
                     }
@@ -630,7 +604,7 @@ impl<K: KeySource + 'static> Intercept for AgentRoute<K> {
                                             )
                                         {
                                             crate::jmap::imip::spawn(
-                                                exec.clone(),
+                                                tx.app_pool().clone(),
                                                 store,
                                                 admission.actor(),
                                                 admission.user_id(),
@@ -701,16 +675,12 @@ async fn worker_claim_and_execute_mail_send(
 }
 
 async fn handle_oauth_discovery(
-    exec: &ScopedExecutor,
-    worker: &ScopedExecutor,
+    tx: setjoin_authz::principals::TxFactory,
     path: &str,
     method: &Method,
     origin: &str,
     proto: &'static str,
 ) -> Response<Body> {
-    let Some(tx) = crate::policy_composition::tx_factory_from_executors(exec, Some(worker)) else {
-        return json_error(503, "unavailable", "Database unavailable", path, proto);
-    };
     match setjoin_agent::is_feature_enabled(&tx).await {
         Ok(true) => {}
         Ok(false) => {
@@ -1041,8 +1011,7 @@ fn parse_authorize_post_params(
 }
 
 async fn handle_oauth_token(
-    exec: ScopedExecutor,
-    worker: ScopedExecutor,
+    tx: setjoin_authz::principals::TxFactory,
     auth_authority: Option<Arc<dyn AuthAuthority>>,
     mut req: Request<Body>,
     ctx: RequestContext,
@@ -1050,10 +1019,6 @@ async fn handle_oauth_token(
     origin: &str,
 ) -> Response<Body> {
     let proto = ctx.identity.proto;
-    let Some(tx) = crate::policy_composition::tx_factory_from_executors(&exec, Some(&worker))
-    else {
-        return oauth_error_response(OAuthError::server_error("Database unavailable"), proto);
-    };
     let Some(authority) = auth_authority else {
         return oauth_error_response(
             OAuthError::server_error("auth authority unavailable for agent token issuance"),
@@ -1279,8 +1244,7 @@ fn parse_token_pairs(
 
 #[allow(clippy::too_many_arguments)]
 async fn handle_agent_surface<K: KeySource + 'static>(
-    exec: ScopedExecutor,
-    worker: ScopedExecutor,
+    tx: setjoin_authz::principals::TxFactory,
     keys: Arc<K>,
     issuer: String,
     production: bool,
@@ -1293,17 +1257,7 @@ async fn handle_agent_surface<K: KeySource + 'static>(
     client_ip: &str,
     origin: &str,
 ) -> Response<Body> {
-    let Some(tx) = crate::policy_composition::tx_factory_from_executors(&exec, Some(&worker))
-    else {
-        return json_error(
-            503,
-            "unavailable",
-            "Database unavailable",
-            path,
-            ctx.identity.proto,
-        );
-    };
-    let mut gate = PolicyGate::new(exec, keys, issuer).with_tx_factory(tx.clone());
+    let mut gate = PolicyGate::from_tx_factory(tx.clone(), keys, issuer);
     if let Some(dl) = denylist {
         gate = gate.with_denylist(Arc::new(AgentDenylistBridge(dl)));
     }

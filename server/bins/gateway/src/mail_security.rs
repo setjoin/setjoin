@@ -27,10 +27,21 @@ pub struct MailSecurityRoute<K: KeySource + 'static> {
     pub secrets: crate::admin_identity_v2::SourceSecrets,
     /// The user trace's identity hostnames and loopback JMAP base.
     pub trace: crate::mail_security_trace::TraceConfig,
+    tx_factory: setjoin_authz::principals::TxFactory,
 }
 
 impl<K: KeySource + 'static> MailSecurityRoute<K> {
     pub fn new(exec: ScopedExecutor, worker: ScopedExecutor, keys: Arc<K>, issuer: String) -> Self {
+        let app_pool = exec.app_pool();
+        let groups = Arc::new(setjoin_authz::groups::GroupResolver::new(app_pool.clone()));
+        let tx_factory = match worker.try_worker_pool().or_else(|| exec.try_worker_pool()) {
+            Some(wp) => setjoin_authz::principals::TxFactory::with_admin_pool(
+                app_pool,
+                wp.admin_pool(),
+                groups,
+            ),
+            None => setjoin_authz::principals::TxFactory::with_group_resolver(app_pool, groups),
+        };
         Self {
             exec,
             worker,
@@ -39,7 +50,12 @@ impl<K: KeySource + 'static> MailSecurityRoute<K> {
             import_dir: crate::mail_security_tls::import_dir_from_env(),
             secrets: crate::admin_identity_v2::SourceSecrets::from_process_env(),
             trace: crate::mail_security_trace::TraceConfig::from_env(),
+            tx_factory,
         }
+    }
+    pub fn with_tx_factory(mut self, tx_factory: setjoin_authz::principals::TxFactory) -> Self {
+        self.tx_factory = tx_factory;
+        self
     }
     pub fn with_trace(mut self, trace: crate::mail_security_trace::TraceConfig) -> Self {
         self.trace = trace;
@@ -467,6 +483,7 @@ impl<K: KeySource + 'static> Intercept for MailSecurityRoute<K> {
         let import_dir = self.import_dir.clone();
         let secrets = self.secrets.clone();
         let trace = self.trace.clone();
+        let factory = self.tx_factory.clone();
         Box::pin(async move {
             let what = action(r.method(), r.uri().path()).expect("matched route");
             let verdict =
@@ -474,11 +491,6 @@ impl<K: KeySource + 'static> Intercept for MailSecurityRoute<K> {
             let auth = match verdict {
                 Ok(auth) => auth,
                 Err(refusal) => return crate::deny::answer(refusal, r, &c).await,
-            };
-            let Some(factory) =
-                crate::policy_composition::tx_factory_from_executors(&exec, Some(&worker))
-            else {
-                return bare(503, "service unavailable", &c, "");
             };
             let Some(operation) = crate::jmap::random() else {
                 return bare(503, "service unavailable", &c, "");

@@ -2,7 +2,7 @@
 //! the global recovery permission and incident data. Configuration is shared with F16.
 use crate::{Body, RequestContext};
 use hyper::Response;
-use setjoin_pg::{CommandOutcome, Param, ScopedExecutor, StatementFailure, Type};
+use setjoin_pg::{CommandOutcome, Param, ScopedExecutor, StatementFailure, Type, WorkerPool};
 
 fn recovery_invalid() -> StatementFailure {
     StatementFailure {
@@ -22,18 +22,22 @@ fn recovery_text(rows: &[setjoin_pg::Row]) -> Result<Option<String>, StatementFa
 }
 
 async fn recovery_read(
-    worker: &ScopedExecutor,
-    sql: &str,
+    worker: &WorkerPool,
+    sql: &'static str,
     params: &[Param<'_>],
 ) -> Result<Option<String>, StatementFailure> {
-    recovery_text(&worker.read(sql, params).await?)
+    recovery_text(
+        &worker
+            .run_read_only_pipelined(None, None, sql, params)
+            .await?,
+    )
 }
 
 async fn recovery_write(
-    worker: &ScopedExecutor,
+    worker: &WorkerPool,
     actor: &setjoin_authz::AuthContext,
     name: &'static str,
-    sql: &str,
+    sql: &'static str,
     params: &[Param<'_>],
     operation: [u8; 16],
 ) -> CommandOutcome<Option<String>, StatementFailure> {
@@ -46,20 +50,21 @@ async fn recovery_write(
         payload_digest: setjoin_contracts::ids::Digest(Sha256::digest(name.as_bytes()).into()),
         command: (),
     };
-    setjoin_pg::run_receipted_command(
-        worker,
-        setjoin_pg::ReceiptCommand {
-            family: "F08",
-            command: name,
-        },
-        &envelope,
-        &auth,
-        std::time::Instant::now() + std::time::Duration::from_secs(30),
-        sql,
-        params,
-        recovery_text,
-    )
-    .await
+    worker
+        .run_receipted_write(
+            &envelope,
+            auth.authority(),
+            setjoin_pg::ReceiptCommand {
+                family: "F08",
+                command: name,
+            },
+            auth.actor(),
+            std::time::Instant::now() + std::time::Duration::from_secs(30),
+            sql,
+            params,
+            recovery_text,
+        )
+        .await
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,7 +80,7 @@ pub(crate) enum Kind {
 
 #[derive(Clone)]
 pub(crate) struct RecoveryAdmin {
-    pub worker: ScopedExecutor,
+    pub worker: WorkerPool,
     pub ready: bool,
     feature: FeatureCache,
 }
@@ -338,8 +343,14 @@ async fn incident_mutation(
     let user = actor.user_id();
     let reason = body.reason.trim();
     let (command, sql) = match kind {
-        Kind::Approve => ("mail_recovery_incident_approve", "SELECT mail_recovery_incident_approve($4::bigint,$5::text::uuid,$6::text)::text WHERE $1::bigint>=0 AND $2::bigint>0 AND $3::text<>''"),
-        Kind::Close => ("mail_recovery_incident_close", "SELECT mail_recovery_incident_close($4::bigint,$5::text::uuid,$6::text)::text WHERE $1::bigint>=0 AND $2::bigint>0 AND $3::text<>''"),
+        Kind::Approve => (
+            "mail_recovery_incident_approve",
+            "SELECT mail_recovery_incident_approve($1::bigint,$2::text::uuid,$3::text)::text",
+        ),
+        Kind::Close => (
+            "mail_recovery_incident_close",
+            "SELECT mail_recovery_incident_close($1::bigint,$2::text::uuid,$3::text)::text",
+        ),
         _ => unreachable!("incident mutation kind"),
     };
     match recovery_write(
@@ -580,7 +591,7 @@ async fn open(
     let expires = i64::try_from(expires.as_microsecond()).unwrap_or(i64::MAX);
     let reason = body.reason.trim();
     let outcome=recovery_write(&service.worker,actor,"mail_recovery_incident_open",
-        "SELECT mail_recovery_incident_open($4::bigint,$5::text::uuid,$6::bigint[],$7::text::jsonb,$8::bigint,$9::bigint,'epoch'::timestamptz+$10::bigint*interval '1 microsecond',$11::text,$12::boolean,$13::bytea,$14::text::uuid)::text WHERE $1::bigint>=0 AND $2::bigint>0 AND $3::text<>''",
+        "SELECT mail_recovery_incident_open($1::bigint,$2::text::uuid,$3::bigint[],$4::text::jsonb,$5::bigint,$6::bigint,'epoch'::timestamptz+$7::bigint*interval '1 microsecond',$8::text,$9::boolean,$10::bytea,$11::text::uuid)::text",
         &[(&user,Type::INT8),(&incident,Type::TEXT),(&mailboxes,Type::INT8_ARRAY),(&evidence,Type::TEXT),(&minimum,Type::INT8),(&maximum,Type::INT8),(&expires,Type::INT8),(&reason,Type::TEXT),(&body.approval,Type::BOOL),(&binding,Type::BYTEA),(&key,Type::TEXT)],operation,
     ).await;
     match outcome {
@@ -633,14 +644,33 @@ async fn accept(
     let actor = auth.context();
     let user = actor.user_id();
     let reason = body.reason.trim();
-    match recovery_write(&service.worker,actor,"mail_recovery_artifact_ingest",
-        "SELECT mail_recovery_artifact_ingest($4::bigint,$5::text::uuid,$6::text,$7::text)::text WHERE $1::bigint>=0 AND $2::bigint>0 AND $3::text<>''",
-        &[(&user,Type::INT8),(&artifact,Type::TEXT),(&body.resolution,Type::TEXT),(&reason,Type::TEXT)],operation,
-    ).await {
-        setjoin_pg::CommandOutcome::Committed(body)=>crate::jmap::reply::response(body.unwrap_or_default(),c.identity.proto,id.to_owned()),
-        setjoin_pg::CommandOutcome::RolledBack(setjoin_pg::Rejection::Statement(error)|setjoin_pg::Rejection::Body(error))=>refused(&error,r,c,id),
-        setjoin_pg::CommandOutcome::RolledBack(_)=>problem(500,"recovery control operation failed",c,id),
-        setjoin_pg::CommandOutcome::Unknown{operation}=>crate::mailboxes::unknown_outcome(operation,c,id),
+    match recovery_write(
+        &service.worker,
+        actor,
+        "mail_recovery_artifact_ingest",
+        "SELECT mail_recovery_artifact_ingest($1::bigint,$2::text::uuid,$3::text,$4::text)::text",
+        &[
+            (&user, Type::INT8),
+            (&artifact, Type::TEXT),
+            (&body.resolution, Type::TEXT),
+            (&reason, Type::TEXT),
+        ],
+        operation,
+    )
+    .await
+    {
+        setjoin_pg::CommandOutcome::Committed(body) => {
+            crate::jmap::reply::response(body.unwrap_or_default(), c.identity.proto, id.to_owned())
+        }
+        setjoin_pg::CommandOutcome::RolledBack(
+            setjoin_pg::Rejection::Statement(error) | setjoin_pg::Rejection::Body(error),
+        ) => refused(&error, r, c, id),
+        setjoin_pg::CommandOutcome::RolledBack(_) => {
+            problem(500, "recovery control operation failed", c, id)
+        }
+        setjoin_pg::CommandOutcome::Unknown { operation } => {
+            crate::mailboxes::unknown_outcome(operation, c, id)
+        }
     }
 }
 
@@ -663,11 +693,11 @@ struct FeatureCache {
     stop: std::sync::Arc<CacheStop>,
 }
 impl FeatureCache {
-    async fn reload(value: &std::sync::atomic::AtomicBool, worker: &ScopedExecutor) {
-        let enabled=worker.read("SELECT COALESCE((SELECT enabled FROM feature_toggles WHERE key='feature.client_recovery_ingest'),false)",&[]).await.ok().and_then(|rows|rows.first().and_then(|row|row.try_get::<_,bool>(0).ok())).unwrap_or(false);
+    async fn reload(value: &std::sync::atomic::AtomicBool, worker: &WorkerPool) {
+        let enabled=worker.run_read_only_pipelined(None,None,"SELECT COALESCE((SELECT enabled FROM feature_toggles WHERE key='feature.client_recovery_ingest'),false)",&[]).await.ok().and_then(|rows|rows.first().and_then(|row|row.try_get::<_,bool>(0).ok())).unwrap_or(false);
         value.store(enabled, std::sync::atomic::Ordering::Release);
     }
-    async fn new(worker: ScopedExecutor, direct: Option<String>) -> Self {
+    async fn new(worker: WorkerPool, direct: Option<String>) -> Self {
         use setjoin_pg::workers::DirectListener;
         let value = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (send, mut stop) = tokio::sync::oneshot::channel();
@@ -715,7 +745,7 @@ impl FeatureCache {
             stop: guard,
         }
     }
-    async fn new_with_hub(worker: ScopedExecutor, hub: setjoin_pg::ListenHub) -> Self {
+    async fn new_with_hub(worker: WorkerPool, hub: setjoin_pg::ListenHub) -> Self {
         let value = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (send, mut stop) = tokio::sync::oneshot::channel();
         let guard = std::sync::Arc::new(CacheStop(std::sync::Mutex::new(Some(send))));
@@ -748,6 +778,7 @@ impl FeatureCache {
 }
 impl RecoveryAdmin {
     pub(crate) async fn new(worker: ScopedExecutor, ready: bool, direct: Option<String>) -> Self {
+        let worker = worker.worker_pool();
         let feature = FeatureCache::new(worker.clone(), direct).await;
         Self {
             worker,
@@ -760,6 +791,7 @@ impl RecoveryAdmin {
         ready: bool,
         hub: setjoin_pg::ListenHub,
     ) -> Self {
+        let worker = worker.worker_pool();
         let feature = FeatureCache::new_with_hub(worker.clone(), hub).await;
         Self {
             worker,

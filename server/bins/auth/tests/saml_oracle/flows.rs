@@ -523,7 +523,7 @@ pub async fn access_age(
         .get(0);
     let exec = setjoin_pg::ScopedExecutor::from_dsn(&std::env::var("DB_APP_DSN")?, 4).unwrap();
     let keys = setjoin_authz::signing_keys::KeySet::load(
-        &exec,
+        &exec.try_app_pool().unwrap(),
         fixture()["secret"].as_str().unwrap().as_bytes(),
         setjoin_config_secret::CryptoProfile::Standard,
     )

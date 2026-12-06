@@ -17,6 +17,7 @@ pub(super) async fn handle<K: KeySource + 'static>(
     c: RequestContext,
     exec: ScopedExecutor,
     worker: ScopedExecutor,
+    factory: setjoin_authz::principals::TxFactory,
     keys: Arc<K>,
     issuer: String,
     store: Option<Arc<crate::recovery_worker::S3Store>>,
@@ -43,10 +44,6 @@ pub(super) async fn handle<K: KeySource + 'static>(
         .strip_prefix("/api")
         .unwrap_or("")
         .to_owned();
-    let Some(factory) = crate::policy_composition::tx_factory_from_executors(&exec, Some(&worker))
-    else {
-        return problem(503, "service unavailable", None, &c, id);
-    };
     match setjoin_drive::feature_enabled(&factory, "feature.drive").await {
         Ok(true) => {}
         Ok(false) | Err(_) => return problem(404, "not found", None, &c, id),

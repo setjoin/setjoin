@@ -529,6 +529,7 @@ async fn authority_lookup_failure_fails_closed_without_forwarding() -> Result<()
         let worker =
             common::patient_exec(&db.dsn, 4)?.with_audit_keys("22".repeat(32), String::new());
         let route = AdminIdentityV2UpgradeRoute {
+            tx_factory: crate::common::tx_factory_with(&exec, &worker),
             exec,
             worker,
             keys: Arc::new(common::recovery_keys()),

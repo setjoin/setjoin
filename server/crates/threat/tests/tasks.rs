@@ -123,7 +123,7 @@ async fn listeners_replay_go_notifications_and_reconcile_after_disconnect() {
         .overrides
         .insert("feature.conditional_access".into(), true);
     let gate = Gate::load(
-        setjoin_pg::ScopedExecutor::from_dsn(&dsn, 4).unwrap(),
+        setjoin_pg::AppPool::from_dsn(&dsn, 4).unwrap(),
         setjoin_threat::WorkerPools::from_dsn(&dsn).unwrap(),
         config,
         None,
@@ -372,7 +372,7 @@ async fn ip_rule_lookup_uses_go_three_second_query_budget() {
         config.overrides.insert(format!("feature.{key}"), false);
     }
     let gate = Gate::load(
-        setjoin_pg::ScopedExecutor::from_dsn_with(
+        setjoin_pg::AppPool::from_dsn_with(
             &dsn,
             1,
             setjoin_pg::Timeouts {
@@ -460,7 +460,7 @@ async fn ip_allow_rule_short_circuits_geo_lockout_rate_and_feed() {
         config.overrides.insert(format!("feature.{key}"), true);
     }
     let gate = Gate::load(
-        setjoin_pg::ScopedExecutor::from_dsn(&dsn, 4).unwrap(),
+        setjoin_pg::AppPool::from_dsn(&dsn, 4).unwrap(),
         setjoin_threat::WorkerPools::from_dsn(&dsn).unwrap(),
         config,
         None,

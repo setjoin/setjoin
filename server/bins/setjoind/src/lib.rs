@@ -339,6 +339,7 @@ async fn init_in_process_auth(
     let worker_exec = ScopedExecutor::from_dsn(worker_dsn, 8)
         .map_err(|e| format!("open auth worker pool: {}", e.0))?;
 
+    let app_pool = exec.app_pool();
     let worker_pools =
         setjoin_threat::WorkerPools::from_dsns(&config.dsn, config.worker_dsn.as_deref())
             .map_err(|e| e.to_string())?;
@@ -356,7 +357,7 @@ async fn init_in_process_auth(
             }
         }
     };
-    let gate = setjoin_threat::Gate::load(exec.clone(), worker_pools, config.threat.clone(), geo)
+    let gate = setjoin_threat::Gate::load(app_pool, worker_pools, config.threat.clone(), geo)
         .await
         .map_err(|e| format!("auth threat gate init failed: {e}"))?;
     let watchers = if let Some(hub) = listen_hub {
@@ -728,14 +729,15 @@ pub async fn run_subsystems(
         if keyed {
             app_pool = app_pool.with_audit_keys(enc_key, hmac_key);
         }
-        let groups = Arc::new(setjoin_authz::groups::GroupResolver::new(app_pool.clone()));
-        if let Some(hub) = listen_hub.as_ref() {
-            let (watch_tx, watch_rx) = tokio::sync::watch::channel(false);
-            let handle = groups
-                .clone()
-                .subscribe_listen_hub(hub, watch_rx)
-                .await
-                .map_err(|e| format!("subscribe GroupResolver: {e}"))?;
+        let (watch_tx, watch_rx) = tokio::sync::watch::channel(false);
+        let (factory, listener) = setjoin_gateway::policy_composition::runtime_tx_factory(
+            app_pool,
+            injected_worker_pool.as_ref(),
+            listen_hub.as_ref(),
+            watch_rx,
+        )
+        .await?;
+        if let Some(handle) = listener {
             let stop = shutdown.clone();
             extra_tasks.push(tokio::spawn(async move {
                 stop.cancelled().await;
@@ -743,14 +745,7 @@ pub async fn run_subsystems(
                 let _ = handle.await;
             }));
         }
-        Some(match injected_worker_pool.as_ref() {
-            Some(pool) => setjoin_authz::principals::TxFactory::with_admin_pool(
-                app_pool,
-                pool.admin_pool(),
-                groups,
-            ),
-            None => setjoin_authz::principals::TxFactory::with_group_resolver(app_pool, groups),
-        })
+        Some(factory)
     } else {
         None
     };

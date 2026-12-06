@@ -25,6 +25,7 @@ pub struct PlatformRoute<K: KeySource + 'static> {
     livekit: Option<crate::meet_livekit::LiveKit>,
     health: Arc<HealthState>,
     configuration: Option<Arc<crate::configuration::Runtime>>,
+    tx_factory: setjoin_authz::principals::TxFactory,
 }
 
 /// Shared health verdict cache and admission bucket (process local), backed by the
@@ -47,6 +48,16 @@ impl Default for HealthState {
 
 impl<K: KeySource + 'static> PlatformRoute<K> {
     pub fn new(exec: ScopedExecutor, keys: Arc<K>, issuer: String) -> Self {
+        let app_pool = exec.app_pool();
+        let groups = Arc::new(setjoin_authz::groups::GroupResolver::new(app_pool.clone()));
+        let tx_factory = match exec.try_worker_pool() {
+            Some(wp) => setjoin_authz::principals::TxFactory::with_admin_pool(
+                app_pool,
+                wp.admin_pool(),
+                groups,
+            ),
+            None => setjoin_authz::principals::TxFactory::with_group_resolver(app_pool, groups),
+        };
         Self {
             exec,
             worker: None,
@@ -65,9 +76,23 @@ impl<K: KeySource + 'static> PlatformRoute<K> {
             livekit: None,
             health: Arc::new(HealthState::default()),
             configuration: None,
+            tx_factory,
         }
     }
+    pub fn with_tx_factory(mut self, tx_factory: setjoin_authz::principals::TxFactory) -> Self {
+        self.tx_factory = tx_factory;
+        self
+    }
     pub fn with_worker(mut self, worker: ScopedExecutor) -> Self {
+        if let Some(wp) = worker.try_worker_pool() {
+            let app_pool = self.tx_factory.app_pool().clone();
+            let groups = Arc::new(setjoin_authz::groups::GroupResolver::new(app_pool.clone()));
+            self.tx_factory = setjoin_authz::principals::TxFactory::with_admin_pool(
+                app_pool,
+                wp.admin_pool(),
+                groups,
+            );
+        }
         self.worker = Some(worker);
         self
     }
@@ -1094,6 +1119,7 @@ impl<K: KeySource + 'static> Intercept for PlatformRoute<K> {
         let (started, started_at) = (self.started, self.started_at.clone());
         let (overrides, livekit, health_state) =
             (self.overrides, self.livekit.clone(), self.health.clone());
+        let factory = self.tx_factory.clone();
         Box::pin(async move {
             let what = action(r.method(), r.uri().path()).expect("matched route");
             let verdict =
@@ -1107,12 +1133,6 @@ impl<K: KeySource + 'static> Intercept for PlatformRoute<K> {
             };
             let id = crate::jmap::reply::request_id(r.headers().get("x-request-id"), operation);
             let actor = auth.context();
-            let worker_exec = worker.as_ref().unwrap_or(&exec);
-            let Some(factory) =
-                crate::policy_composition::tx_factory_from_executors(&exec, Some(worker_exec))
-            else {
-                return bare(503, "service unavailable", &c, &id);
-            };
             let ip = c.identity.client_ip.to_string();
             let Ok(user_principal) = factory.mint_user_from_authorized(&auth, &ip).await else {
                 return bare(503, "service unavailable", &c, &id);
@@ -1203,7 +1223,7 @@ impl<K: KeySource + 'static> Intercept for PlatformRoute<K> {
             if is_group_b(what) {
                 let call = Call {
                     factory: &factory,
-                    worker: worker_exec,
+                    worker: worker.as_ref().unwrap_or(&exec),
                     user: &user_principal,
                     admin: &admin_proof,
                     operation,

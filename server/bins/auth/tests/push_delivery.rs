@@ -150,7 +150,7 @@ async fn native_device_completes_login_only_after_signed_approval() {
   let poll=json!({"mfa_token":pending,"nonce":reply["nonce"]}).to_string();
   let issued=server.handle(Request::post("/auth/push/status").body(body(poll.clone()))?).await;assert_eq!(issued.status(),200);
   let issued:Value=serde_json::from_slice(&issued.into_body().collect().await?.to_bytes())?;
-  let keys=setjoin_authz::signing_keys::KeySet::load(&exec,f["secret"].as_str().unwrap().as_bytes(),setjoin_config_secret::CryptoProfile::Standard).await?;
+  let keys=setjoin_authz::signing_keys::KeySet::load(&exec.try_app_pool().unwrap(),f["secret"].as_str().unwrap().as_bytes(),setjoin_config_secret::CryptoProfile::Standard).await?;
   for (field,typ) in [("access_token","access"),("refresh_token","refresh")]{let proof=setjoin_identity::session::Session::verify(issued[field].as_str().ok_or("no issued token")?,Some(&keys),None,"mailserver").ok_or("invalid issued signature")?;assert_eq!(proof.user(),a.user);assert_eq!(proof.text("typ"),typ);}
   let replay=server.handle(Request::post("/auth/push/status").body(body(poll))?).await;assert_eq!(replay.status(),200);assert_eq!(serde_json::from_slice::<Value>(&replay.into_body().collect().await?.to_bytes())?,json!({"approved":false}));
   Ok::<(),Error>(())

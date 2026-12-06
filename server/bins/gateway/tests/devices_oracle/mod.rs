@@ -212,12 +212,12 @@ async fn run_inner(action: &str, kind: &str, fault: Option<&str>) -> Result<(), 
             .map_err(|e| e.0)?
             .with_audit_keys("22".repeat(32), String::new());
         let adapter = Probe {
-            inner: DevicesRoute {
-                worker: exec.clone(),
+            inner: { let __tx_worker = exec.clone(); DevicesRoute { tx_factory: crate::common::tx_factory_with(&exec, &__tx_worker),
+                worker: __tx_worker,
                 exec,
                 keys: Arc::new(common::recovery_keys()),
                 issuer: "mailserver".into(),
-            },
+            } },
             changed_status: mutant,
         };
         let mut inventory: Value = serde_json::from_str(include_str!("../../route-inventory.json"))?;
@@ -524,12 +524,12 @@ pub async fn mdm_devices_filters_query() -> Result<(), BoxError> {
     fx.seed(&owner, "mdm-devices", "success").await?;
     let result = async {
         let exec = ScopedExecutor::from_dsn(&db.dsn, 4).map_err(|e| e.0)?;
-        let adapter = DevicesRoute {
-            worker: exec.clone(),
+        let adapter = { let __tx_worker = exec.clone(); DevicesRoute { tx_factory: crate::common::tx_factory_with(&exec, &__tx_worker),
+            worker: __tx_worker,
             exec,
             keys: Arc::new(common::recovery_keys()),
             issuer: "mailserver".into(),
-        };
+        } };
         let mut inventory: Value =
             serde_json::from_str(include_str!("../../route-inventory.json"))?;
         for r in inventory["routes"].as_array_mut().ok_or("routes")? {

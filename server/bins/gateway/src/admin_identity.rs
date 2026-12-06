@@ -16,6 +16,7 @@ pub struct AdminIdentityRoute<K: KeySource + 'static> {
     pub worker: Option<ScopedExecutor>,
     pub keys: Arc<K>,
     pub issuer: String,
+    pub tx_factory: setjoin_authz::principals::TxFactory,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -152,11 +153,12 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityRoute<K> {
         })
     }
     fn handle(&self, mut r: Request<Body>, c: RequestContext) -> BoxFuture<Response<Body>> {
-        let (exec, worker, keys, issuer) = (
+        let (exec, worker, keys, issuer, factory) = (
             self.exec.clone(),
             self.worker.clone(),
             self.keys.clone(),
             self.issuer.clone(),
+            self.tx_factory.clone(),
         );
         Box::pin(async move {
             let Some(what) = action(r.method(), r.uri().path()) else {
@@ -174,11 +176,6 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityRoute<K> {
             let id = crate::jmap::reply::request_id(r.headers().get("x-request-id"), operation);
             let actor = auth.context();
             let worker_exec = worker.as_ref().unwrap_or(&exec);
-            let Some(factory) =
-                crate::policy_composition::tx_factory_from_executors(&exec, Some(worker_exec))
-            else {
-                return bare(503, "service unavailable", &c, &id);
-            };
             let ip = c.identity.client_ip.to_string();
             let Ok(user_principal) = factory.mint_user_from_authorized(&auth, &ip).await else {
                 return bare(503, "service unavailable", &c, &id);

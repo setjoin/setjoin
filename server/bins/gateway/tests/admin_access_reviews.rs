@@ -184,9 +184,9 @@ async fn wave2b_174_counts_deleted_user_role_and_deterministic_order(
         let gw = common::gateway(
             upstream,
             "",
-            RouteTable::proxy_all().with(AdminAccessReviewsRoute {
+            RouteTable::proxy_all().with(AdminAccessReviewsRoute { tx_factory: crate::common::tx_factory_with(&exec, &Some(&worker)),
                 exec,
-                worker: Some(worker),
+
                 keys: Arc::new(common::recovery_keys()),
                 issuer: "mailserver".into(),
             }),

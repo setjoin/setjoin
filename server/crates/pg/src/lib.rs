@@ -93,6 +93,7 @@ pub use pool::{
     CANCEL_SEMAPHORE_PERMITS, DEFAULT_PREPARED_CACHE_CAP, MIN_PGBOUNCER_MAX_PREPARED,
     PGBOUNCER_PREPARED_HEADROOM,
 };
+pub use setjoin_db::lifecycle::accepted_contract;
 pub use setjoin_sql_catalog::{ColumnSpec, RlsCheck, SqlAuditPosture, SqlContract, SqlScope};
 pub use tokio_postgres::{
     types::{ToSql, Type},

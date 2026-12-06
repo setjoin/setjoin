@@ -285,8 +285,7 @@ fn tx_factory(
     app: &ScopedExecutor,
     worker: Option<&ScopedExecutor>,
 ) -> Result<setjoin_authz::principals::TxFactory, BoxError> {
-    setjoin_gateway::policy_composition::tx_factory_from_executors(app, worker)
-        .ok_or_else(|| BoxError::from("tx_factory unavailable"))
+    Ok(common::tx_factory(app, worker))
 }
 
 async fn mint_user(

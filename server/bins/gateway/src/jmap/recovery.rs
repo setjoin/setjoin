@@ -305,7 +305,9 @@ impl<K: KeySource> JmapCommands<K> {
         digest: [u8; 32],
     ) -> (String, String) {
         // Check toggle + signer/boot readiness BEFORE decoding args (recovery_receipt.go:97).
-        let Some(enabled) = gates::toggle_state(&self.exec, batch::RECEIPTS_FLAG).await else {
+        let Some(enabled) =
+            gates::toggle_state(self.tx_factory.app_pool(), batch::RECEIPTS_FLAG).await
+        else {
             return ("error".into(), ws_request::server_fail());
         };
         let Some((services, signer, boot)) = self.services.as_ref().and_then(|s| {
@@ -341,9 +343,7 @@ impl<K: KeySource> JmapCommands<K> {
             }
         };
 
-        let Some(tx) = self.tx_factory() else {
-            return ("error".into(), ws_request::server_fail());
-        };
+        let tx = &self.tx_factory;
         let resolved = match account::resolve_principal(
             &tx,
             authorized,
@@ -561,7 +561,11 @@ impl<K: KeySource> JmapCommands<K> {
                 id,
             );
         };
-        if super::gates::toggle_state(&self.exec, "feature.client_recovery_receipts").await
+        if super::gates::toggle_state(
+            self.tx_factory.app_pool(),
+            "feature.client_recovery_receipts",
+        )
+        .await
             != Some(true)
         {
             return problem(
@@ -591,9 +595,7 @@ impl<K: KeySource> JmapCommands<K> {
         let (Some(account), Some(message)) = (account, message) else {
             return denied();
         };
-        let Some(tx) = self.tx_factory() else {
-            return problem(500, "serverFail", "recovery context unavailable", ctx, id);
-        };
+        let tx = &self.tx_factory;
         let Ok(mb_id) = MailboxId::new(account) else {
             return denied();
         };

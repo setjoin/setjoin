@@ -23,6 +23,7 @@ pub struct AdminIdentityV2Route<K: KeySource + 'static> {
     pub keys: Arc<K>,
     pub issuer: String,
     pub secrets: SourceSecrets,
+    pub tx_factory: setjoin_authz::principals::TxFactory,
 }
 
 /// Go's identity connector secret codec, built once from the process configuration
@@ -292,6 +293,7 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2Route<K> {
             self.issuer.clone(),
         );
         let secrets = self.secrets.clone();
+        let factory = self.tx_factory.clone();
         Box::pin(async move {
             let Some(what) = action(r.method(), r.uri().path()) else {
                 return bare(404, "not found", &c, "");
@@ -307,11 +309,6 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2Route<K> {
             };
             let id = crate::jmap::reply::request_id(r.headers().get("x-request-id"), operation);
             let actor = auth.context();
-            let Some(factory) =
-                crate::policy_composition::tx_factory_from_executors(&exec, Some(&worker))
-            else {
-                return bare(503, "service unavailable", &c, &id);
-            };
             let ip = c.identity.client_ip.to_string();
             let Ok(user_principal) = factory.mint_user_from_authorized(&auth, &ip).await else {
                 return bare(503, "service unavailable", &c, &id);

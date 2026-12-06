@@ -38,6 +38,7 @@ pub struct ComplianceRoute<K: KeySource + 'static> {
     pub worm: Option<WormConfig>,
     pub keys: Arc<K>,
     pub issuer: String,
+    pub tx_factory: setjoin_authz::principals::TxFactory,
 }
 struct EdiscoveryMatch {
     list: bool,
@@ -121,7 +122,7 @@ impl<K: KeySource + 'static> Intercept for ComplianceRoute<K> {
         })
     }
     fn handle(&self, mut r: Request<Body>, c: RequestContext) -> BoxFuture<Response<Body>> {
-        let (exec, keys, issuer, worker, jobs, store, worm) = (
+        let (exec, keys, issuer, worker, jobs, store, worm, factory) = (
             self.exec.clone(),
             self.keys.clone(),
             self.issuer.clone(),
@@ -129,6 +130,7 @@ impl<K: KeySource + 'static> Intercept for ComplianceRoute<K> {
             self.jobs.clone(),
             self.store.clone(),
             self.worm,
+            self.tx_factory.clone(),
         );
         Box::pin(async move {
             let EdiscoveryMatch {
@@ -155,11 +157,6 @@ impl<K: KeySource + 'static> Intercept for ComplianceRoute<K> {
                 return problem(503, "service unavailable", &c, "");
             };
             let id = crate::jmap::reply::request_id(r.headers().get("x-request-id"), operation);
-            let Some(factory) =
-                crate::policy_composition::tx_factory_from_executors(&exec, Some(&worker))
-            else {
-                return problem(503, "service unavailable", &c, &id);
-            };
             let ip = c.identity.client_ip.to_string();
             let Ok(user_principal) = factory.mint_user_from_authorized(&auth, &ip).await else {
                 return problem(500, "database error", &c, &id);

@@ -32,6 +32,7 @@ pub struct AdminUsersLifecycleRoute<K: KeySource + 'static> {
     pub authority: Option<Arc<dyn setjoin_authz::auth_authority::AuthAuthority>>,
     /// Go's `webhook.Dispatcher`: legacy best-effort fan-out after the commit.
     pub dispatcher: crate::webhook::Dispatcher,
+    pub tx_factory: TxFactory,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -154,6 +155,7 @@ impl<K: KeySource + 'static> Intercept for AdminUsersLifecycleRoute<K> {
             self.authority.clone(),
         );
         let dispatcher = self.dispatcher.clone();
+        let factory = self.tx_factory.clone();
         Box::pin(async move {
             let Some(what) = action(r.method(), r.uri().path()) else {
                 return bare(404, "not found", &c, "");
@@ -169,11 +171,6 @@ impl<K: KeySource + 'static> Intercept for AdminUsersLifecycleRoute<K> {
             };
             let id = crate::jmap::reply::request_id(r.headers().get("x-request-id"), operation);
             let actor = auth.context();
-            let Some(factory) =
-                crate::policy_composition::tx_factory_from_executors(&exec, Some(&worker))
-            else {
-                return bare(503, "service unavailable", &c, &id);
-            };
             let ip = c.identity.client_ip.to_string();
             let Ok(user_principal) = factory.mint_user_from_authorized(&auth, &ip).await else {
                 return bare(503, "service unavailable", &c, &id);

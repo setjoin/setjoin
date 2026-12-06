@@ -22,13 +22,20 @@ fn inventory() -> Result<String, BoxError> {
     Ok(d.to_string())
 }
 fn service(db: &Db) -> Result<WebSocketRoute<setjoin_gateway::jmap::jwks::Jwks>, BoxError> {
-    let commands = Arc::new(JmapCommands {
-        services: None,
-        exec: common::patient_exec(db.app.as_deref().unwrap_or(&db.dsn), 4)?,
-        worker: None,
-        keys: common::recovery_keys(),
-        issuer: "mailserver".into(),
-        denylist: None,
+    let commands = Arc::new({
+        let __tx_app = common::patient_exec(db.app.as_deref().unwrap_or(&db.dsn), 4)?;
+        JmapCommands {
+            tx_factory: crate::common::tx_factory_with(
+                &__tx_app,
+                &None::<setjoin_pg::ScopedExecutor>,
+            ),
+            services: None,
+            exec: __tx_app,
+            worker: None,
+            keys: common::recovery_keys(),
+            issuer: "mailserver".into(),
+            denylist: None,
+        }
     });
     Ok(WebSocketRoute::new(commands, db.direct.clone()))
 }

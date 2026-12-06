@@ -1094,10 +1094,48 @@ pub async fn inspect_rls_posture_worker(
     inspect_rls_posture_client(conn.operator_client(), context, dsn_roles).await
 }
 
+#[derive(Clone, Copy)]
+enum RlsReader<'a> {
+    Exec(&'a ScopedExecutor),
+    Pool(&'a crate::AppPool),
+}
+
+impl RlsReader<'_> {
+    async fn read(
+        &self,
+        sql: &'static str,
+        params: &[crate::Param<'_>],
+    ) -> Result<Vec<tokio_postgres::Row>, String> {
+        match self {
+            Self::Exec(exec) => exec.read(sql, params).await,
+            Self::Pool(pool) => pool.run_public_read_pipelined(sql, params).await,
+        }
+        .map_err(|e| redact_dsn(&e.message))
+    }
+}
+
 /// Inspect live PostgreSQL RLS posture over a pooled [`ScopedExecutor`] (e.g.
 /// `setjoin-auth` startup). Uses `SELECT`-only unnamed statements.
 pub async fn inspect_rls_posture_executor(
     exec: &ScopedExecutor,
+    context: PostureContext,
+    dsn_roles: Option<DsnRoleSummary>,
+) -> Result<RlsPreflightReport, String> {
+    inspect_rls_posture_reader(RlsReader::Exec(exec), context, dsn_roles).await
+}
+
+/// Inspect live PostgreSQL RLS posture over a pooled [`crate::AppPool`].
+/// Uses `SELECT`-only unnamed statements.
+pub async fn inspect_rls_posture_app_pool(
+    pool: &crate::AppPool,
+    context: PostureContext,
+    dsn_roles: Option<DsnRoleSummary>,
+) -> Result<RlsPreflightReport, String> {
+    inspect_rls_posture_reader(RlsReader::Pool(pool), context, dsn_roles).await
+}
+
+async fn inspect_rls_posture_reader(
+    exec: RlsReader<'_>,
     context: PostureContext,
     mut dsn_roles: Option<DsnRoleSummary>,
 ) -> Result<RlsPreflightReport, String> {
@@ -1106,8 +1144,7 @@ pub async fn inspect_rls_posture_executor(
             "SELECT current_setting('server_version_num')::int4, current_setting('server_version')",
             &[],
         )
-        .await
-        .map_err(|e| redact_dsn(&e.message))?;
+        .await?;
     let server_version_num = u32::try_from(ver_rows[0].get::<_, i32>(0)).unwrap_or(0);
     let server_version: String = ver_rows[0].get(1);
 
@@ -1116,8 +1153,7 @@ pub async fn inspect_rls_posture_executor(
             "SELECT current_user::text, rolsuper, rolbypassrls, rolcreaterole FROM pg_roles WHERE rolname = current_user",
             &[],
         )
-        .await
-        .map_err(|e| redact_dsn(&e.message))?;
+        .await?;
     let current_role = CurrentRolePosture {
         name: role_rows[0].get(0),
         rolsuper: role_rows[0].get(1),
@@ -1130,8 +1166,7 @@ pub async fn inspect_rls_posture_executor(
             "SELECT has_table_privilege('pg_catalog.pg_authid', 'SELECT')",
             &[],
         )
-        .await
-        .map_err(|e| redact_dsn(&e.message))?[0]
+        .await?[0]
         .get(0);
 
     let expected_vec: Vec<String> = EXPECTED_ROLES.iter().map(|s| (*s).to_owned()).collect();
@@ -1151,8 +1186,7 @@ pub async fn inspect_rls_posture_executor(
     };
     let role_list_rows = exec
         .read(roles_sql, &[(&expected_vec, Type::TEXT_ARRAY)])
-        .await
-        .map_err(|e| redact_dsn(&e.message))?;
+        .await?;
     let roles = build_role_postures(&role_list_rows);
 
     let owner_has_worker_membership: bool = exec
@@ -1165,8 +1199,7 @@ pub async fn inspect_rls_posture_executor(
              END",
             &[],
         )
-        .await
-        .map_err(|e| redact_dsn(&e.message))?[0]
+        .await?[0]
         .get(0);
 
     let owns_forced_rls_tables: Vec<String> = exec
@@ -1177,8 +1210,7 @@ pub async fn inspect_rls_posture_executor(
              ORDER BY c.relname",
             &[],
         )
-        .await
-        .map_err(|e| redact_dsn(&e.message))?
+        .await?
         .into_iter()
         .map(|r| r.get(0))
         .collect();
@@ -1195,8 +1227,7 @@ pub async fn inspect_rls_posture_executor(
              ORDER BY c.relname",
             &[],
         )
-        .await
-        .map_err(|e| redact_dsn(&e.message))?
+        .await?
         .into_iter()
         .map(|r| r.get(0))
         .collect();
@@ -1208,8 +1239,7 @@ pub async fn inspect_rls_posture_executor(
              ORDER BY c.relname::text",
             &[],
         )
-        .await
-        .map_err(|e| redact_dsn(&e.message))?
+        .await?
         .into_iter()
         .map(|r| r.get(0))
         .collect();
@@ -1223,8 +1253,7 @@ pub async fn inspect_rls_posture_executor(
             SCOPE_HELPER_AUDIT_SQL,
             &[(&canonical_vec, Type::TEXT_ARRAY)],
         )
-        .await
-        .map_err(|e| redact_dsn(&e.message))?;
+        .await?;
     let (scope_helpers_drifted, other_secdef_drifted) = classify_secdef_rows(&fn_rows);
 
     if let Some(summary) = dsn_roles.as_mut() {
@@ -1234,8 +1263,7 @@ pub async fn inspect_rls_posture_executor(
                     "SELECT (rolsuper OR rolbypassrls) FROM pg_roles WHERE rolname = $1",
                     &[(&app_role, Type::TEXT)],
                 )
-                .await
-                .map_err(|e| redact_dsn(&e.message))?;
+                .await?;
             summary.app_role_privileged = priv_rows.first().map(|r| r.get::<_, bool>(0));
         }
     }

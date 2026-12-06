@@ -31,6 +31,7 @@ pub struct NativeTokenRoute<K: KeySource + 'static> {
     signer: Option<Arc<setjoin_identity::drive_token::Issuer>>,
     authority: Option<Arc<dyn AuthAuthority>>,
     basic: crate::dav_auth::DavBasicAuth,
+    tx_factory: setjoin_authz::principals::TxFactory,
 }
 impl<K: KeySource + 'static> NativeTokenRoute<K> {
     pub fn new(exec: ScopedExecutor, keys: Arc<K>, issuer: String, secret: Option<&str>) -> Self {
@@ -40,6 +41,8 @@ impl<K: KeySource + 'static> NativeTokenRoute<K> {
                 issuer.clone(),
             ))
         });
+        let app_pool = exec.app_pool();
+        let tx_factory = setjoin_authz::principals::TxFactory::new(app_pool);
         Self {
             exec,
             keys,
@@ -47,7 +50,12 @@ impl<K: KeySource + 'static> NativeTokenRoute<K> {
             signer,
             authority: None,
             basic: crate::dav_auth::DavBasicAuth::default(),
+            tx_factory,
         }
+    }
+    pub fn with_tx_factory(mut self, tx_factory: setjoin_authz::principals::TxFactory) -> Self {
+        self.tx_factory = tx_factory;
+        self
     }
     /// Delegate Drive native-token minting to an [`AuthAuthority`] when no
     /// local signing secret is configured on this HTTP node.
@@ -113,13 +121,14 @@ impl<K: KeySource + 'static> Intercept for NativeTokenRoute<K> {
         })
     }
     fn handle(&self, mut r: Request<Body>, context: RequestContext) -> BoxFuture<Response<Body>> {
-        let (exec, keys, issuer, signer, authority, basic) = (
+        let (exec, keys, issuer, signer, authority, basic, tx_factory) = (
             self.exec.clone(),
             self.keys.clone(),
             self.issuer.clone(),
             self.signer.clone(),
             self.authority.clone(),
             self.basic.clone(),
+            self.tx_factory.clone(),
         );
         Box::pin(async move {
             if !push::http_admission_allowed(&exec).await {
@@ -149,13 +158,16 @@ impl<K: KeySource + 'static> Intercept for NativeTokenRoute<K> {
             let source = match source {
                 Some(source) => source,
                 None if crate::dav_auth::has_scheme(r.headers(), b"Basic ") => {
-                    match basic.authenticate(&exec, &mut r, &context).await {
+                    match basic.authenticate(&tx_factory, &mut r, &context).await {
                         Ok(user) => push::PushIdentity::from_basic(user.user_id, user.email),
                         Err(resp) => return resp,
                     }
                 }
                 None if crate::dav_auth::has_scheme(r.headers(), b"Negotiate ") => {
-                    match basic.authenticate_negotiate(&exec, &mut r, &context).await {
+                    match basic
+                        .authenticate_negotiate(&tx_factory, &mut r, &context)
+                        .await
+                    {
                         Ok(user) => push::PushIdentity::from_basic(user.user_id, user.email),
                         Err(resp) => return resp,
                     }

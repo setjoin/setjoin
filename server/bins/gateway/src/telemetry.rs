@@ -149,19 +149,26 @@ pub async fn serve(
     if claimed <= 0 {
         return reply(400, Some("device_id is required"), c, id);
     }
+    let Some(app_pool) = exec.try_app_pool() else {
+        return reply(503, Some("database unavailable"), c, id);
+    };
     let mut resolver = DeviceResolver::new(
-        exec.clone(),
+        app_pool,
         device_hmac_key_from_env(),
         setjoin_config_secret::CryptoProfile::parse(
             &std::env::var("CRYPTO_ALGORITHM_PROFILE").unwrap_or_default(),
         ),
     );
-    if let Some(w) = worker_exec {
-        resolver = resolver.with_worker(w.clone());
+    if let Some(admin) = worker_exec
+        .and_then(|w| w.try_worker_pool())
+        .or_else(|| exec.try_worker_pool())
+        .map(|wp| wp.admin_pool())
+    {
+        resolver = resolver.with_worker(admin);
     } else if let Ok(dsn) = std::env::var("DB_WORKER_DSN") {
         if !dsn.trim().is_empty() {
-            if let Ok(w) = ScopedExecutor::from_dsn(&dsn, 2) {
-                resolver = resolver.with_worker(w);
+            if let Ok(admin) = setjoin_pg::AdminWorkerPool::from_dsn(&dsn, 2) {
+                resolver = resolver.with_worker(admin);
             }
         }
     }

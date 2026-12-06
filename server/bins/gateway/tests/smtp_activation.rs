@@ -42,10 +42,9 @@ async fn activated_sockets_are_served_by_the_runtime_on_the_shared_gate() {
     let Some(db) = setjoin_conformance::harness::Db::for_case("smtp5-activation") else {
         return;
     };
-    let exec =
-        setjoin_pg::ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).unwrap();
+    let pool = setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).unwrap();
     let gate = setjoin_threat::Gate::load(
-        exec,
+        pool,
         setjoin_threat::WorkerPools::from_dsn(&db.dsn).unwrap(),
         setjoin_threat::Config::default(),
         None,
@@ -132,10 +131,9 @@ async fn disabled_admin_toggles_close_the_listeners() {
         .batch_execute("UPDATE feature_toggles SET enabled=false WHERE key IN ('feature.smtp_inbound','feature.smtp_submission')")
         .await
         .unwrap();
-    let exec =
-        setjoin_pg::ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).unwrap();
+    let pool = setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).unwrap();
     let gate = setjoin_threat::Gate::load(
-        exec,
+        pool,
         setjoin_threat::WorkerPools::from_dsn(&db.dsn).unwrap(),
         setjoin_threat::Config::default(),
         None,

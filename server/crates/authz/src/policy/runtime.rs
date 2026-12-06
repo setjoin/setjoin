@@ -5,7 +5,7 @@ use super::{
     store,
 };
 use crate::groups::GroupResolver;
-use setjoin_pg::ScopedExecutor;
+use setjoin_pg::AppPool;
 use std::{
     collections::HashMap,
     sync::Arc,
@@ -23,19 +23,19 @@ struct State {
     roles: HashMap<i64, (Instant, Vec<i64>)>,
 }
 pub struct Engine {
-    exec: ScopedExecutor,
+    pool: AppPool,
     groups: Arc<GroupResolver>,
     state: Mutex<State>,
 }
 impl Engine {
-    pub fn new(exec: ScopedExecutor) -> Self {
-        let groups = Arc::new(GroupResolver::from_executor(exec.clone()));
-        Self::with_group_resolver(exec, groups)
+    pub fn new(pool: AppPool) -> Self {
+        let groups = Arc::new(GroupResolver::new(pool.clone()));
+        Self::with_group_resolver(pool, groups)
     }
 
-    pub fn with_group_resolver(exec: ScopedExecutor, groups: Arc<GroupResolver>) -> Self {
+    pub fn with_group_resolver(pool: AppPool, groups: Arc<GroupResolver>) -> Self {
         Self {
-            exec,
+            pool,
             groups,
             state: Mutex::new(State::default()),
         }
@@ -51,8 +51,8 @@ impl Engine {
         // The deprecated CONDITIONAL_ACCESS_FAIL_CLOSED constructor argument
         // maps to closed; ca_fail_mode is Go's sole effective startup posture.
         s.open = self
-            .exec
-            .read(
+            .pool
+            .run_public_read_pipelined(
                 "SELECT value::text FROM system_config WHERE key='ca_fail_mode'",
                 &[],
             )
@@ -60,7 +60,7 @@ impl Engine {
             .ok()
             .and_then(|rows| rows.first().map(|r| r.get::<_, String>(0)))
             .is_some_and(|v| v.trim().trim_matches('"') == "open");
-        if let Ok(ids) = store::break_glass(&self.exec).await {
+        if let Ok(ids) = store::break_glass(&self.pool).await {
             s.break_glass = ids;
         }
         s.initialized = true;
@@ -81,7 +81,7 @@ impl Engine {
         if !setjoin_contracts::mutants::on("policy-invalidate-keeps-loaded") {
             s.loaded = false;
         }
-        if let Ok(ids) = store::break_glass(&self.exec).await {
+        if let Ok(ids) = store::break_glass(&self.pool).await {
             s.break_glass = ids;
         }
     }
@@ -94,7 +94,7 @@ impl Engine {
         if !setjoin_contracts::mutants::on("policy-invalidate-keeps-loaded") {
             s.loaded = false;
         }
-        match store::break_glass(&self.exec).await {
+        match store::break_glass(&self.pool).await {
             Ok(ids) => {
                 s.break_glass = ids;
                 Ok(())
@@ -128,15 +128,15 @@ impl Engine {
                 .as_ref()
                 .is_none_or(|(at, _)| at.elapsed() >= Duration::from_secs(30))
             {
-                let policies = match store::policies(&self.exec).await {
+                let policies = match store::policies(&self.pool).await {
                     Ok(p) => p,
                     Err(_) => return failure(&s),
                 };
-                let locations = store::locations(&self.exec)
+                let locations = store::locations(&self.pool)
                     .await
                     .ok()
                     .or_else(|| s.cache.as_ref().and_then(|(_, v)| v.locations.clone()));
-                let strengths = store::strengths(&self.exec).await.unwrap_or_else(|_| {
+                let strengths = store::strengths(&self.pool).await.unwrap_or_else(|_| {
                     s.cache
                         .as_ref()
                         .map_or_else(Vec::new, |(_, v)| v.strengths.clone())
@@ -169,7 +169,7 @@ impl Engine {
             };
             let roles = match cached_roles {
                 Some(roles) => roles,
-                None => match store::resolve_active_roles(&self.exec, c.user_id).await {
+                None => match store::resolve_active_roles(&self.pool, c.user_id).await {
                     Ok(roles) => {
                         self.state
                             .lock()
@@ -195,11 +195,11 @@ impl Engine {
             return failure(&*self.state.lock().await);
         }
         if c.trust_tier.is_empty() {
-            c.trust_tier = store::resolve_trust(&self.exec, &c).await;
+            c.trust_tier = store::resolve_trust(&self.pool, &c).await;
         }
         // Owner-approved security fix 2026-11-05 (#499): a geo lookup error takes
         // the checked failure path; Go turned it into a low-risk result.
-        c.geo_tier = match store::resolve_geo(&self.exec, &c.country).await {
+        c.geo_tier = match store::resolve_geo(&self.pool, &c.country).await {
             Ok(tier) => tier,
             Err(_) if setjoin_contracts::mutants::on("geo-error-is-low-risk") => "low".into(),
             Err(_) => return failure(&*self.state.lock().await),

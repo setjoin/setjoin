@@ -97,9 +97,7 @@ impl<K: KeySource> JmapCommands<K> {
                 "mailbox access is suspended",
             );
         }
-        let Some(tx) = self.tx_factory() else {
-            return problem(500, "serverFail", "internal error", ctx, &id);
-        };
+        let tx = &self.tx_factory;
         let client_ip = ctx.identity.client_ip.to_string();
         let Ok(user) = tx.mint_user_from_authorized(&authorized, &client_ip).await else {
             return problem(500, "serverFail", "internal error", ctx, &id);

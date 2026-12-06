@@ -71,6 +71,7 @@ pub struct IdentitySelfServiceRoute<K: KeySource + 'static> {
     pub migration_runner: Option<crate::migration::Runner>,
     /// Registration-time DNS check for webhook URLs (#547).
     pub webhook_resolver: Arc<dyn HostResolver>,
+    pub tx_factory: setjoin_authz::principals::TxFactory,
 }
 
 #[derive(Default)]
@@ -221,6 +222,7 @@ impl<K: KeySource + 'static> Intercept for IdentitySelfServiceRoute<K> {
         let webhook_codec = self.webhook_codec.clone();
         let migration_runner = self.migration_runner.clone();
         let resolver = self.webhook_resolver.clone();
+        let factory = self.tx_factory.clone();
         Box::pin(async move {
             let Some(operation) = crate::jmap::random() else {
                 return bare(503, "service unavailable", &c, "");
@@ -247,11 +249,6 @@ impl<K: KeySource + 'static> Intercept for IdentitySelfServiceRoute<K> {
             };
             let Some(auth) = admission else {
                 return bare(401, "Unauthorized", &c, &id);
-            };
-            let Some(factory) =
-                crate::policy_composition::tx_factory_from_executors(&exec, Some(&worker))
-            else {
-                return bare(503, "service unavailable", &c, &id);
             };
             let client_ip = c.identity.client_ip.to_string();
             let Ok(principal) = factory.mint_user_from_authorized(&auth, &client_ip).await else {

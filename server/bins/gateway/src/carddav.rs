@@ -16,16 +16,24 @@ pub struct CardDavRoute<K: KeySource + 'static> {
     pub keys: Arc<K>,
     pub issuer: String,
     basic: crate::dav_auth::DavBasicAuth,
+    tx_factory: setjoin_authz::principals::TxFactory,
 }
 impl<K: KeySource + 'static> CardDavRoute<K> {
     pub fn new(exec: ScopedExecutor, keys: Arc<K>, issuer: String) -> Self {
+        let app_pool = exec.app_pool();
+        let tx_factory = setjoin_authz::principals::TxFactory::new(app_pool);
         Self {
             exec,
             worker: None,
             keys,
             issuer,
             basic: crate::dav_auth::DavBasicAuth::default(),
+            tx_factory,
         }
+    }
+    pub fn with_tx_factory(mut self, tx_factory: setjoin_authz::principals::TxFactory) -> Self {
+        self.tx_factory = tx_factory;
+        self
     }
     pub fn with_worker(mut self, worker: ScopedExecutor) -> Self {
         self.worker = Some(worker);
@@ -53,12 +61,13 @@ impl<K: KeySource + 'static> Intercept for CardDavRoute<K> {
         })
     }
     fn handle(&self, mut r: Request<Body>, c: RequestContext) -> BoxFuture<Response<Body>> {
-        let (exec, worker, keys, issuer, basic) = (
+        let (exec, worker, keys, issuer, basic, tx) = (
             self.exec.clone(),
             self.worker.clone(),
             self.keys.clone(),
             self.issuer.clone(),
             self.basic.clone(),
+            self.tx_factory.clone(),
         );
         Box::pin(async move {
             let auth = match crate::deny::admit(
@@ -74,12 +83,16 @@ impl<K: KeySource + 'static> Intercept for CardDavRoute<K> {
                 Err(crate::deny::Refusal::AlternativeCredential)
                     if crate::dav_auth::has_scheme(r.headers(), b"Negotiate ") =>
                 {
-                    let user = match basic.authenticate_negotiate(&exec, &mut r, &c).await {
+                    let user = match basic.authenticate_negotiate(&tx, &mut r, &c).await {
                         Ok(user) => user,
                         Err(response) => return response,
                     };
-                    match setjoin_authz::authorize_basic_member(&exec, user.user_id, user.email)
-                        .await
+                    match setjoin_authz::authorize_basic_member_on_pool(
+                        tx.app_pool(),
+                        user.user_id,
+                        user.email,
+                    )
+                    .await
                     {
                         Ok(auth) => auth,
                         Err(refusal) => {
@@ -90,12 +103,16 @@ impl<K: KeySource + 'static> Intercept for CardDavRoute<K> {
                 Err(crate::deny::Refusal::AlternativeCredential)
                     if crate::dav_auth::has_scheme(r.headers(), b"Basic ") =>
                 {
-                    let user = match basic.authenticate(&exec, &mut r, &c).await {
+                    let user = match basic.authenticate(&tx, &mut r, &c).await {
                         Ok(user) => user,
                         Err(response) => return response,
                     };
-                    match setjoin_authz::authorize_basic_member(&exec, user.user_id, user.email)
-                        .await
+                    match setjoin_authz::authorize_basic_member_on_pool(
+                        tx.app_pool(),
+                        user.user_id,
+                        user.email,
+                    )
+                    .await
                     {
                         Ok(auth) => auth,
                         Err(refusal) => {
@@ -111,9 +128,6 @@ impl<K: KeySource + 'static> Intercept for CardDavRoute<K> {
                 r.headers().get("x-request-id"),
                 crate::jmap::random().unwrap_or([0; 16]),
             );
-            let Some(tx) = crate::policy_composition::tx_factory_from_executors(&exec, None) else {
-                return reply(500, String::new(), None, c.identity.proto, id);
-            };
             let client_ip = c.identity.client_ip.to_string();
             let Ok(user_principal) = tx.mint_user_from_authorized(&auth, &client_ip).await else {
                 return reply(500, String::new(), None, c.identity.proto, id);

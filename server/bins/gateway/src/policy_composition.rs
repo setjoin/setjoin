@@ -17,6 +17,37 @@ use setjoin_pg::{AppPool, ListenHub, ScopedExecutor, WorkerPool};
 use std::sync::Arc;
 use tokio::{sync::watch, task::JoinHandle};
 
+/// Build the transaction factory shared by HTTP and protocol requests. A runtime
+/// without a LISTEN connection resolves membership from PostgreSQL on each request.
+pub async fn runtime_tx_factory(
+    app: AppPool,
+    worker: Option<&WorkerPool>,
+    hub: Option<&ListenHub>,
+    stop: watch::Receiver<bool>,
+) -> Result<(TxFactory, Option<JoinHandle<()>>), String> {
+    let resolver = GroupResolver::new(app.clone());
+    let (groups, listener) = match hub {
+        Some(hub) => {
+            let groups = Arc::new(resolver);
+            let listener = groups
+                .clone()
+                .subscribe_listen_hub(hub, stop)
+                .await
+                .map_err(|e| format!("subscribe GroupResolver to ListenHub: {e}"))?;
+            (groups, Some(listener))
+        }
+        None => (
+            Arc::new(resolver.with_limits(0, std::time::Duration::ZERO)),
+            None,
+        ),
+    };
+    let factory = match worker {
+        Some(pool) => TxFactory::with_admin_pool(app, pool.admin_pool(), groups),
+        None => TxFactory::with_group_resolver(app, groups),
+    };
+    Ok((factory, listener))
+}
+
 /// Configuration inputs for [`PolicyRuntime::build`].
 #[derive(Clone, Debug)]
 pub struct PolicyRuntimeConfig {
@@ -120,9 +151,6 @@ impl<K: KeySource + 'static> PolicyRuntime<K> {
             app_pool = app_pool.with_effect_concurrency(limit);
         }
 
-        let admin_pool = worker_pool.admin_pool();
-        let groups = Arc::new(GroupResolver::new(app_pool.clone()));
-
         let listen_hub = match existing_hub {
             Some(hub) => Some(hub),
             None => match config.direct_dsn.as_deref() {
@@ -134,23 +162,19 @@ impl<K: KeySource + 'static> PolicyRuntime<K> {
             },
         };
 
-        let group_listener = if let Some(hub) = &listen_hub {
-            Some(
-                groups
-                    .clone()
-                    .subscribe_listen_hub(hub, stop)
-                    .await
-                    .map_err(|e| format!("subscribe GroupResolver to ListenHub: {e}"))?,
-            )
-        } else {
-            None
-        };
-
-        let tx_factory = TxFactory::with_admin_pool(app_pool.clone(), admin_pool, groups.clone());
-        let policy_gate = Arc::new(
-            PolicyGate::new(legacy_executor.clone(), keys, config.issuer)
-                .with_tx_factory(tx_factory.clone()),
-        );
+        let (tx_factory, group_listener) = runtime_tx_factory(
+            app_pool.clone(),
+            Some(&worker_pool),
+            listen_hub.as_ref(),
+            stop,
+        )
+        .await?;
+        let groups = tx_factory.group_resolver().clone();
+        let policy_gate = Arc::new(PolicyGate::from_tx_factory(
+            tx_factory.clone(),
+            keys,
+            config.issuer,
+        ));
 
         Ok(Self {
             app_pool,
@@ -201,39 +225,6 @@ impl<K: KeySource + 'static> PolicyRuntime<K> {
     }
 }
 
-/// Derive a capability-gated [`TxFactory`] sharing the underlying `SetjoinPool`
-/// of an expand-phase `ScopedExecutor` pair (zero extra connections).
-///
-/// When `worker` is supplied, its pool backs `AdminWorkerPool` for RBAC-proved
-/// cross-tenant `AdminReadTx` / `AdminWriteTx` transactions; when omitted,
-/// `app`'s pool is used as the admin pool only if the caller constructed a
-/// single-DSN test executor.
-pub fn tx_factory_from_executors(
-    app: &ScopedExecutor,
-    worker: Option<&ScopedExecutor>,
-) -> Option<TxFactory> {
-    let app_pool = app.try_app_pool()?;
-    let groups = Arc::new(GroupResolver::new(app_pool.clone()));
-    match worker.and_then(ScopedExecutor::try_worker_pool) {
-        Some(worker_pool) => Some(TxFactory::with_admin_pool(
-            app_pool,
-            worker_pool.admin_pool(),
-            groups,
-        )),
-        None => {
-            if let Some(wp) = app.try_worker_pool() {
-                Some(TxFactory::with_admin_pool(
-                    app_pool,
-                    wp.admin_pool(),
-                    groups,
-                ))
-            } else {
-                Some(TxFactory::with_group_resolver(app_pool, groups))
-            }
-        }
-    }
-}
-
 /// Run a 1-RTT `BEGIN READ ONLY` user-scoped query on `AppPool` (`setjoin_app`,
 /// `NOBYPASSRLS`) via a minted [`setjoin_pg::VerifiedUser`].
 pub(crate) async fn user_read(
@@ -252,28 +243,6 @@ pub(crate) async fn user_read(
     let principal = setjoin_pg::mint::user(actor, setjoin_contracts::ids::Generation(1));
     app_pool
         .run_user_read_pipelined(&principal, sql, params)
-        .await
-}
-
-/// Run a 1-RTT `BEGIN READ ONLY` mailbox-scoped query on `AppPool`
-/// (`setjoin_app`, `NOBYPASSRLS`) via a minted [`setjoin_pg::VerifiedMailbox`].
-pub(crate) async fn mailbox_read(
-    exec: &ScopedExecutor,
-    auth: &setjoin_pg::MailboxAuthContext,
-    sql: &'static str,
-    params: &[setjoin_pg::Param<'_>],
-) -> Result<Vec<setjoin_pg::Row>, setjoin_pg::StatementFailure> {
-    let app_pool = exec
-        .try_app_pool()
-        .ok_or_else(|| setjoin_pg::StatementFailure {
-            sqlstate: None,
-            message: "AppPool unavailable".into(),
-            hint: None,
-        })?;
-    let principal =
-        setjoin_pg::mint::mailbox(auth.actor(), auth.mailbox(), auth.authority().generation);
-    app_pool
-        .run_mailbox_read_pipelined(&principal, sql, params)
         .await
 }
 
@@ -350,7 +319,7 @@ mod tests {
     use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_FIXED_SIGNING};
     use serde_json::json;
     use setjoin_authz::{
-        groups::CaGroupId,
+        policy_gate::GateDenial,
         policy_gate::{GateCredential, GateRequest, ProtocolSurface},
     };
     use setjoin_conformance::{fixture, harness::Db};
@@ -437,10 +406,13 @@ mod tests {
         let has_explicit_worker = explicit_worker_dsn.is_some();
         let worker_dsn = explicit_worker_dsn.unwrap_or_else(|| db.dsn.clone());
 
+        let listener_name = format!("gw675-groups-{}", std::process::id());
+        let separator = if db.direct.contains('?') { '&' } else { '?' };
+        let direct = format!("{}{separator}application_name={listener_name}", db.direct);
         let (stop_tx, stop_rx) = watch::channel(false);
         let runtime = PolicyRuntime::build(
             PolicyRuntimeConfig::new(&app_dsn, &worker_dsn, TEST_ISSUER)
-                .with_direct_dsn(&db.direct)
+                .with_direct_dsn(&direct)
                 .with_pool_sizes(4, 2),
             Arc::new(TestKeys::new()),
             None,
@@ -479,13 +451,56 @@ mod tests {
 
         // 1. Verify GroupResolver invalidation over ListenHub (`group_membership_changed`).
         let group_id: i64 = 954601;
-        let initial = runtime
-            .group_resolver()
-            .resolve(alice.user)
+        let alice_tok = sign_jwt(alice.user);
+        let req = GateRequest {
+            surface: ProtocolSurface::Http,
+            credential: GateCredential::Jwt {
+                token: &alice_tok,
+                from_cookie: false,
+            },
+            client_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            user_agent: "gw546a-test",
+            scheme: "https",
+            method: "GET",
+            path: "/api/v1/profile",
+            headers: None,
+            body: &[],
+            tls_active: true,
+            require_tls: false,
+            production: true,
+            allowed_origin_host: "",
+            required_app: None,
+            drive_path: false,
+            now_secs: None,
+        };
+        let previous_ca_flag = owner
+            .query_opt(
+                "SELECT enabled FROM feature_toggles WHERE key='feature.conditional_access'",
+                &[],
+            )
             .await
-            .expect("initial resolve");
-        assert!(!initial.has_ca_group(CaGroupId::new(group_id).unwrap()));
-        assert!(runtime.group_resolver().cached_len() >= 1);
+            .unwrap()
+            .map(|row| row.get::<_, bool>(0));
+        owner.execute(
+            "INSERT INTO feature_toggles(key,enabled) VALUES('feature.conditional_access',true) ON CONFLICT(key) DO UPDATE SET enabled=true", &[],
+        ).await.unwrap();
+        let policy_id: i64 = owner.query_one(
+            r#"INSERT INTO conditional_access_policies(name, priority, enabled, state, scope_type, scope_target, conditions, actions) VALUES('gateway675-restricted-group', -675, true, 'on', 'group', $1, '{}', '{"action":"block"}') RETURNING id"#,
+            &[&group_id.to_string()],
+        ).await.unwrap().get(0);
+        let request_blocked = || async {
+            let gate = PolicyGate::from_tx_factory(
+                runtime.tx_factory().clone(),
+                Arc::new(TestKeys::new()),
+                TEST_ISSUER,
+            );
+            match gate.admit(&req).await {
+                Ok(_) => false,
+                Err(GateDenial::PolicyBlocked { .. }) => true,
+                Err(other) => panic!("unexpected gateway admission decision: {other:?}"),
+            }
+        };
+        assert!(!request_blocked().await);
 
         let since_intent_id: i64 = owner
             .query_one(
@@ -503,6 +518,10 @@ mod tests {
             )
             .await
             .unwrap();
+        assert!(
+            !request_blocked().await,
+            "the warmed resolver is shared before the outbox drains"
+        );
         // Wave 2.1 (#548): app_notify writes notify_intents; flush the queued
         // group_membership_changed intent since this unit test does not spawn NotifyIntentDrain.
         let flushed = owner
@@ -533,49 +552,65 @@ mod tests {
                 .unwrap();
         }
 
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let mut invalidated = false;
-        while Instant::now() < deadline {
-            if runtime.group_resolver().cached_len() == 0 {
-                invalidated = true;
-                break;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !request_blocked().await {
+                tokio::time::sleep(Duration::from_millis(25)).await;
             }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-        assert!(
-            invalidated,
-            "GroupResolver must observe group_membership_changed via ListenHub"
-        );
-        let refreshed = runtime
-            .group_resolver()
-            .resolve(alice.user)
+        })
+        .await
+        .expect("membership addition reaches subsequent requests");
+
+        // Leave the removal in the outbox. A new LISTEN epoch must refresh the
+        // cached member even when the connection missed its notification.
+        owner
+            .execute(
+                "DELETE FROM user_group_members WHERE group_id=$1 AND user_id=$2",
+                &[&group_id, &alice.user],
+            )
             .await
-            .expect("refreshed resolve");
-        assert!(refreshed.has_ca_group(CaGroupId::new(group_id).unwrap()));
+            .unwrap();
+        assert!(
+            request_blocked().await,
+            "removal waits for cache invalidation"
+        );
+        let disconnected: bool = owner.query_one(
+            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname=current_database() AND application_name=$1",
+            &[&listener_name],
+        ).await.unwrap().get(0);
+        assert!(disconnected);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while request_blocked().await {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("reconnect refreshes the removed group across requests");
+
+        owner
+            .execute(
+                "DELETE FROM conditional_access_policies WHERE id=$1",
+                &[&policy_id],
+            )
+            .await
+            .unwrap();
+        match previous_ca_flag {
+            Some(enabled) => owner
+                .execute(
+                    "UPDATE feature_toggles SET enabled=$1 WHERE key='feature.conditional_access'",
+                    &[&enabled],
+                )
+                .await
+                .unwrap(),
+            None => owner
+                .execute(
+                    "DELETE FROM feature_toggles WHERE key='feature.conditional_access'",
+                    &[],
+                )
+                .await
+                .unwrap(),
+        };
 
         // 2. Admit via PolicyGate and mint MailboxTx + UserTx (running on setjoin_app).
-        let alice_tok = sign_jwt(alice.user);
-        let req = GateRequest {
-            surface: ProtocolSurface::Http,
-            credential: GateCredential::Jwt {
-                token: &alice_tok,
-                from_cookie: false,
-            },
-            client_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
-            user_agent: "gw546a-test",
-            scheme: "https",
-            method: "GET",
-            path: "/api/v1/profile",
-            headers: None,
-            body: &[],
-            tls_active: true,
-            require_tls: false,
-            production: true,
-            allowed_origin_host: "",
-            required_app: None,
-            drive_path: false,
-            now_secs: None,
-        };
         let alice_adm = runtime
             .policy_gate()
             .admit(&req)

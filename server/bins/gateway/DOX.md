@@ -667,6 +667,12 @@ Shared authenticated runtime gates, cache lifecycle and DSN split (#405): [runti
 
 ## Terminal shared admission (#406)
 
+Gateway and protocol route construction receives the long-lived admission transaction
+factory from the runtime (#675). Each authenticated request uses its request pool and
+shared group membership subscription. Database-backed standalone startup obtains
+worker credentials from `DB_WORKER_DSN` and subscribes via `DB_DIRECT_DSN`.
+
+
 The global CSRF rejection is native before route budgets/authentication, including
 when `GATEWAY_UPSTREAM` is unset. It uses `problem::middleware` (Go's sorted-map
 wire format), retaining the security headers and request ID. Safe methods bypass

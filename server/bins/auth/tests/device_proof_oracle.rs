@@ -585,7 +585,11 @@ async fn login_device_proof_cases_reseal_and_foreign_ownership() -> Result<(), E
         check_eq!(r_valid.status().as_u16(), 200);
         check_eq!(nonce_count(&c, dev_a, &nonce_valid).await?, 1);
 
-        let resolver = DeviceResolver::new(exec, secret.as_bytes().to_vec(), CryptoProfile::Standard);
+        let resolver = DeviceResolver::new(
+            exec.try_app_pool().unwrap(),
+            secret.as_bytes().to_vec(),
+            CryptoProfile::Standard,
+        );
         let mut hmap = HeaderMap::new();
         for (k, v) in &valid_hdrs {
             hmap.insert(

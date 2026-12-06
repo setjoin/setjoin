@@ -207,9 +207,9 @@ async fn wave2b_175_approval_gated_jit_activation_end_to_end() -> Result<(), com
         let gw = common::gateway(
             upstream,
             "",
-            RouteTable::proxy_all().with(AdminSodRoute {
+            RouteTable::proxy_all().with(AdminSodRoute { tx_factory: crate::common::tx_factory_with(&exec, &Some(&worker)),
                 exec,
-                worker: Some(worker),
+
                 keys: Arc::new(common::recovery_keys()),
                 issuer: "mailserver".into(),
             }),

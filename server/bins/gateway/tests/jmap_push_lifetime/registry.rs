@@ -41,17 +41,22 @@ async fn closed(socket: &mut Socket) -> Result<(), BoxError> {
 fn routes(
     db: &Db,
 ) -> Result<(RouteTable, setjoin_jmap::connections::ConnectionRegistry), BoxError> {
-    let commands = Arc::new(JmapCommands {
-        services: Some(Arc::new(setjoin_gateway::jmap::JmapServices::new(
-            common::patient_exec(&db.dsn, 4)?,
-            "localhost".into(),
-            52428800,
-        ))),
-        worker: Some(common::patient_exec(&db.dsn, 4)?),
-        exec: common::patient_exec(db.app.as_deref().unwrap_or(&db.dsn), 4)?,
-        keys: common::recovery_keys(),
-        issuer: "mailserver".into(),
-        denylist: None,
+    let commands = Arc::new({
+        let __tx_app = common::patient_exec(db.app.as_deref().unwrap_or(&db.dsn), 4)?;
+        let __tx_worker = Some(common::patient_exec(&db.dsn, 4)?);
+        JmapCommands {
+            tx_factory: crate::common::tx_factory_with(&__tx_app, &__tx_worker),
+            services: Some(Arc::new(setjoin_gateway::jmap::JmapServices::new(
+                common::patient_exec(&db.dsn, 4)?,
+                "localhost".into(),
+                52428800,
+            ))),
+            worker: __tx_worker,
+            exec: __tx_app,
+            keys: common::recovery_keys(),
+            issuer: "mailserver".into(),
+            denylist: None,
+        }
     });
     let ws = WebSocketRoute::new(commands.clone(), db.direct.clone());
     let registry = ws.registry.clone();
@@ -296,7 +301,10 @@ async fn legacy_algorithm_shapes_are_verified_natively_never_forwarded() -> Resu
                     if response.status().as_u16() == 401
                         && response.body().as_deref() == Some(b"invalid token\n".as_slice()) => {}
                 result => {
-                    return Err(format!("{alg} push credential was not refused natively: {result:?}").into())
+                    return Err(format!(
+                        "{alg} push credential was not refused natively: {result:?}"
+                    )
+                    .into())
                 }
             }
             let response = common::send(

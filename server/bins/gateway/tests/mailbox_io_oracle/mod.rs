@@ -267,6 +267,7 @@ async fn exercise(
     )?;
     let adapter = Probe {
         inner: MailboxIoRoute {
+            tx_factory: crate::common::tx_factory_with(&exec, &worker),
             exec,
             worker,
             store: Arc::new(store),

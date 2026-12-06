@@ -1178,6 +1178,37 @@ impl TxFactory {
         &self.groups
     }
 
+    /// Borrow the underlying long-lived `AppPool` (`setjoin_app`).
+    pub fn app_pool(&self) -> &AppPool {
+        &self.pool
+    }
+
+    /// Record a JMAP dispatch `app_blocked` audit row (no IP) on the long-lived `AppPool`.
+    pub async fn audit_app_blocked_without_ip(
+        &self,
+        principal: &UserPrincipal,
+        app: &str,
+    ) -> Result<(), StatementFailure> {
+        self.pool
+            .audit_app_blocked_without_ip(&principal.verified_user(), app)
+            .await
+    }
+
+    /// Record a best-effort authentication event in `auth_event_log` on the long-lived `AppPool`.
+    pub async fn record_auth_event(
+        &self,
+        user: Option<i64>,
+        event: &str,
+        provider: &str,
+        email: Option<&str>,
+        ip: Option<&str>,
+        details: Option<&str>,
+    ) -> Result<(), StatementFailure> {
+        self.pool
+            .record_auth_event(user, event, provider, email, ip, details)
+            .await
+    }
+
     /// Run a 1-RTT `BEGIN READ ONLY` public/system contract query (`SqlScope::AuthPreScope`)
     /// on `AppPool` (`setjoin_app`, `NOBYPASSRLS`) with empty tenant GUCs.
     pub async fn run_public_read_contract(

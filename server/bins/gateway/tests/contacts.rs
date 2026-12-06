@@ -121,7 +121,7 @@ async fn wave5c_contacts_import_export_fixes() -> Result<(), common::BoxError> {
     )
     .map(|e| e.with_audit_keys("22".repeat(32), String::new()))
     .map_err(|e| e.0)?;
-    let route = ContactsRoute {
+    let route = ContactsRoute { tx_factory: crate::common::tx_factory_with(&exec, &None::<setjoin_pg::ScopedExecutor>),
         exec,
         keys: Arc::new(common::recovery_keys()),
         issuer: "mailserver".into(),

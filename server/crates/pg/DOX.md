@@ -532,13 +532,12 @@ and root `CancellationToken` cancellation tears down cleanly without `Drop::abor
   gated behind `mint`. Domain crates cannot mint credentials or obtain `WorkerTx`.
 - **Wave 1.8 Phase `546e` contract lock-in & 187-table live `FORCE RLS` matrix:**
   - `ScopedExecutor` and `WorkerDatabase` are hard-banned across `crates/domains/*/{src,tests}` (`WAVE_1_8_LEGACY_ALLOWLIST == {}`).
-  - Narrow `ScopedExecutor` infrastructure seams retained strictly outside domain crates:
-    internal pool-carrier inside `AuthDb`, `setjoin-authz` (`PolicyGate`, `basic`, `kerberos`,
-    `signing_keys`, `policy::Engine`, `DeviceResolver` with private `with_worker` for unauthenticated
-    device proofs), `setjoin-threat` (`Gate`), protocol listener auth plumbing
-    (`crates/protocols/{imap,smtp,ldap}`), composition-root `/ready` & startup probes,
-    JMAP v1 receipted-command dispatch (`bins/gateway/src/jmap/family/seam` writes), and
-    integration test harnesses. All user-facing scoped reads/writes in `bins/auth` (`ca`, `saml`,
+  - The gateway composition root injects a long-lived `TxFactory` into HTTP handlers,
+    protocol admission and JMAP family dispatch (#675). `PolicyGate`, `GroupResolver`,
+    signing keys and policy evaluation use its `AppPool`. The private worker pool
+    handles pre-authentication lookups. Remaining `ScopedExecutor` callers include
+    readiness probes, legacy `AuthDb` construction and integration test harnesses.
+    All user-facing scoped reads/writes in `bins/auth` (`ca`, `saml`,
     `totp` using `AppPool` for user reads and `AdminWorkerPool` backed by `DB_WORKER_DSN` for
     pre-auth reads) and `bins/gateway` (`federation_typing`, `jmap/{imip,presence,sse,account,http,push,smime_*,family/seam}`
     using `AppPool` for tenant reads and `WorkerPool::run_read_only_pipelined` / `run_user_write`

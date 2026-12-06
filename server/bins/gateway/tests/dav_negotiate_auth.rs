@@ -496,6 +496,7 @@ async fn spawn_dav_gateway(
     go_upstream: Option<SocketAddr>,
 ) -> Result<RunningServer, BoxError> {
     let worker_exec = ScopedExecutor::from_dsn(&db.dsn, 4).map_err(|e| e.0)?;
+    let tx_factory = common::tx_factory(exec, Some(&worker_exec));
     let worker_db = WorkerDatabase::new(&db.dsn)?;
     let runtime = Arc::new(
         RuntimeAccess::new(exec.clone(), keys.clone(), "mailserver".into())
@@ -514,10 +515,13 @@ async fn spawn_dav_gateway(
     };
     let caldav = CalDavRoute::new(exec.clone(), keys.clone(), "mailserver".into())
         .await
+        .with_tx_factory(tx_factory.clone())
         .with_basic_auth(basic.clone());
     let carddav = CardDavRoute::new(exec.clone(), keys.clone(), "mailserver".into())
+        .with_tx_factory(tx_factory.clone())
         .with_basic_auth(basic.clone());
     let drive = NativeTokenRoute::new(exec.clone(), keys, "mailserver".into(), Some(drive_secret))
+        .with_tx_factory(tx_factory)
         .with_basic_auth(basic);
 
     let routes = RouteTable::proxy_all()
@@ -735,11 +739,11 @@ async fn dav_and_drive_negotiate_native_auth_threat_and_runtime_gates() -> Resul
         owner
             .execute("UPDATE auth_methods SET enabled=TRUE WHERE slug='kerberos'", &[])
             .await?;
-        listen_chain.reload(&exec).await?;
+        listen_chain.reload(&exec.try_app_pool().unwrap()).await?;
         assert!(listen_chain.kerberos_allowed());
         let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
         let listen_task = tokio::spawn(listen_chain.clone().listen(
-            exec.clone(),
+            exec.try_app_pool().unwrap(),
             "postgres://127.0.0.1:1/nope".into(),
             stop_rx,
         ));
@@ -756,7 +760,7 @@ async fn dav_and_drive_negotiate_native_auth_threat_and_runtime_gates() -> Resul
             .execute("UPDATE auth_methods SET enabled=FALSE WHERE slug='kerberos'", &[])
             .await?;
         let chain = Arc::new(Chain::default());
-        chain.reload(&exec).await?;
+        chain.reload(&exec.try_app_pool().unwrap()).await?;
         assert!(!chain.kerberos_allowed());
 
         let threat = Arc::new(RecordingThreat::new());
@@ -782,7 +786,7 @@ async fn dav_and_drive_negotiate_native_auth_threat_and_runtime_gates() -> Resul
         owner
             .execute("UPDATE auth_methods SET enabled=TRUE WHERE slug='kerberos'", &[])
             .await?;
-        chain.reload(&exec).await?;
+        chain.reload(&exec.try_app_pool().unwrap()).await?;
         assert!(chain.kerberos_allowed());
 
         // Valid SPNEGO succeeds on CalDAV, CardDAV, and Drive native-token
@@ -1157,7 +1161,7 @@ async fn dav_and_drive_negotiate_native_auth_threat_and_runtime_gates() -> Resul
         overrides.insert("feature.tarpit".into(), false);
         overrides.insert("feature.conditional_access".into(), false);
         let real_gate = ThreatGateImpl::load(
-            exec.clone(),
+            exec.try_app_pool().unwrap(),
             WorkerPools::from_dsn(&db.dsn)?,
             ThreatConfig {
                 overrides,

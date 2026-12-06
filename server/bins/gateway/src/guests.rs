@@ -11,6 +11,7 @@ pub struct GuestsRoute<K: KeySource + 'static> {
     pub issuer: String,
     pub delivery: Option<Arc<dyn crate::recovery_worker::ObjectStore>>,
     pub lifecycle: Option<Arc<crate::guest_worker::GuestLifecycle>>,
+    pub tx_factory: setjoin_authz::principals::TxFactory,
 }
 fn matches_guest_route(method: &hyper::Method, path: &str) -> bool {
     use hyper::Method;
@@ -79,6 +80,7 @@ impl<K: KeySource + 'static> Intercept for GuestsRoute<K> {
         );
         let delivery = self.delivery.clone();
         let lifecycle = self.lifecycle.clone();
+        let factory = self.tx_factory.clone();
         Box::pin(async move {
             let verdict =
                 crate::deny::admit(&exec, &keys, &issuer, &r, crate::deny::Scope::Member).await;
@@ -125,11 +127,6 @@ impl<K: KeySource + 'static> Intercept for GuestsRoute<K> {
                 };
                 *r.uri_mut() = uri;
             }
-            let Some(factory) =
-                crate::policy_composition::tx_factory_from_executors(&exec, Some(&worker))
-            else {
-                return problem(503, "service unavailable", r.uri().path(), &c, id, None);
-            };
             let client_ip = c.identity.client_ip.to_string();
             let Ok(user) = factory.mint_user_from_authorized(&auth, &client_ip).await else {
                 return problem(500, "database error", r.uri().path(), &c, id, None);

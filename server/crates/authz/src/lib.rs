@@ -517,16 +517,8 @@ async fn admit_inner(
     Ok(authorized(session, mailbox, mailbox_blocked, state, roles))
 }
 
-/// Authorize a Basic-authenticated member after credential verification (#355a).
-/// Checks guest exclusion, `session_revocations` (`scope='all'`), primary
-/// mailbox lookup, `mailbox_lifecycle_access_allowed`, and loads pre-dispatch
-/// `SessionState`.
-pub async fn authorize_basic_member(
-    exec: &ScopedExecutor,
-    user_id: i64,
-    email: String,
-) -> Result<Authorized, Refusal> {
-    let session = token::Session {
+fn basic_member_session(user_id: i64, email: String) -> token::Session {
+    token::Session {
         user_id,
         email,
         issued_at: -62_135_596_800,
@@ -540,10 +532,13 @@ pub async fn authorize_basic_member(
         amr: Vec::new(),
         device_id: String::new(),
         actor_id: None,
-    };
-    let caller = tokio::time::timeout(precheck_timeout(), gates::caller(exec, &session))
-        .await
-        .unwrap_or(gates::Caller::Unavailable);
+    }
+}
+
+fn finish_basic_member(
+    session: token::Session,
+    caller: gates::Caller,
+) -> Result<Authorized, Refusal> {
     let (mailbox, mailbox_blocked, state) = match caller {
         gates::Caller::Member {
             mailbox,
@@ -561,6 +556,35 @@ pub async fn authorize_basic_member(
         state,
         Vec::new(),
     ))
+}
+
+/// Authorize a Basic-authenticated member after credential verification (#355a).
+/// Checks guest exclusion, `session_revocations` (`scope='all'`), primary
+/// mailbox lookup, `mailbox_lifecycle_access_allowed`, and loads pre-dispatch
+/// `SessionState`.
+pub async fn authorize_basic_member(
+    exec: &ScopedExecutor,
+    user_id: i64,
+    email: String,
+) -> Result<Authorized, Refusal> {
+    let session = basic_member_session(user_id, email);
+    let caller = tokio::time::timeout(precheck_timeout(), gates::caller(exec, &session))
+        .await
+        .unwrap_or(gates::Caller::Unavailable);
+    finish_basic_member(session, caller)
+}
+
+/// Same as [`authorize_basic_member`], executed on [`setjoin_pg::AppPool`].
+pub async fn authorize_basic_member_on_pool(
+    pool: &setjoin_pg::AppPool,
+    user_id: i64,
+    email: String,
+) -> Result<Authorized, Refusal> {
+    let session = basic_member_session(user_id, email);
+    let caller = tokio::time::timeout(precheck_timeout(), gates::caller_with_pool(pool, &session))
+        .await
+        .unwrap_or(gates::Caller::Unavailable);
+    finish_basic_member(session, caller)
 }
 
 fn authorized(

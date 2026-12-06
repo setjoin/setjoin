@@ -27,6 +27,7 @@ pub struct RecoveryCommands<K: KeySource> {
     pub control_plane_ready: bool,
     /// Required before claiming a staged abort. No mutation can fall back to Go.
     pub store: Option<Arc<dyn crate::recovery_worker::ObjectStore>>,
+    pub tx_factory: setjoin_authz::principals::TxFactory,
 }
 
 pub struct RecoveryRoute<K: KeySource + 'static>(pub Arc<RecoveryCommands<K>>);
@@ -187,7 +188,7 @@ impl<K: KeySource> RecoveryCommands<K> {
     }
 
     pub(crate) fn tx_factory(&self) -> Option<setjoin_authz::principals::TxFactory> {
-        crate::policy_composition::tx_factory_from_executors(&self.exec, Some(&self.worker_exec))
+        Some(self.tx_factory.clone())
     }
 
     async fn try_commit(
@@ -324,10 +325,12 @@ impl<K: KeySource> RecoveryCommands<K> {
         {
             return failed();
         }
+        let Some(worker_pool) = self.worker_exec.try_worker_pool() else {
+            return failed();
+        };
         let staging_opt = Some(staging_key.as_str());
-        let Ok(react_rows) = self
-            .worker_exec
-            .protocol_query(
+        let Ok(react_rows) = worker_pool
+            .run_autocommit_query(
                 "SELECT public.blob_gc_reactivate_v2($1, $2)::text",
                 &[
                     (&meta.digest, setjoin_pg::Type::TEXT),
@@ -369,9 +372,8 @@ impl<K: KeySource> RecoveryCommands<K> {
         )
         .await;
         if !was_purging {
-            let still_fenced = self
-                .worker_exec
-                .protocol_query(
+            let still_fenced = worker_pool
+                .run_autocommit_query(
                     "SELECT EXISTS ( \
                         SELECT 1 FROM public.work_items \
                          WHERE kind = $1 \

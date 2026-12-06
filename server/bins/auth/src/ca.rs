@@ -1,5 +1,6 @@
 //! Native Conditional Access, device-trust claims, and session controls (#351).
 use super::*;
+use setjoin_authz::groups::NOTIFY_CHANNEL;
 use sha2::{Digest, Sha256};
 use std::time::Duration;
 
@@ -48,15 +49,26 @@ impl AuthServer {
         Some(CaListener(tokio::spawn(async move {
             let mut retry = Duration::from_secs(1);
             loop {
-                let connected = tokio::time::timeout(
-                    Duration::from_secs(5),
-                    setjoin_pg::workers::DirectListener::connect(&dsn, "conditional_access"),
-                )
+                let connected = tokio::time::timeout(Duration::from_secs(5), async {
+                    let listener =
+                        setjoin_pg::workers::DirectListener::connect(&dsn, "conditional_access")
+                            .await?;
+                    listener.listen(NOTIFY_CHANNEL).await?;
+                    Ok::<_, Box<dyn std::error::Error + Send + Sync>>(listener)
+                })
                 .await;
                 if let Ok(Ok(mut listener)) = connected {
+                    server.ca_engine.group_resolver().invalidate_all();
                     let _ = server.ca_engine.invalidate_auth().await;
                     retry = Duration::from_secs(1);
-                    while listener.recv().await.is_some() {
+                    while let Some(notification) = listener.recv().await {
+                        if notification.channel() == NOTIFY_CHANNEL {
+                            server
+                                .ca_engine
+                                .group_resolver()
+                                .on_notification(notification.payload());
+                            continue;
+                        }
                         if let Err(err) = server.ca_engine.invalidate_auth().await {
                             eprintln!("auth CA reload: {}", err.message);
                         }
@@ -78,12 +90,23 @@ impl AuthServer {
             return None;
         }
         let mut sub = hub.subscribe("conditional_access").await.ok()?;
+        let mut group_sub = hub.subscribe(NOTIFY_CHANNEL).await.ok()?;
         let server = self.clone();
+        server.ca_engine.group_resolver().invalidate_all();
         Some(CaListener(tokio::spawn(async move {
             let _ = server.ca_engine.invalidate_auth().await;
-            while sub.recv().await.is_some() {
-                if let Err(err) = server.ca_engine.invalidate_auth().await {
-                    eprintln!("auth CA reload: {}", err.message);
+            loop {
+                tokio::select! {
+                    event = sub.recv() => {
+                        if event.is_none() { break; }
+                        if let Err(err) = server.ca_engine.invalidate_auth().await {
+                            eprintln!("auth CA reload: {}", err.message);
+                        }
+                    }
+                    event = group_sub.recv() => {
+                        let Some(event) = event else { break; };
+                        server.ca_engine.group_resolver().on_listen_event(event);
+                    }
                 }
             }
         })))
@@ -158,8 +181,8 @@ impl AuthServer {
         }
         let payload = row.to_string();
         if let Err(err) = self
-            .exec
-            .protocol_statement(
+            .app_pool
+            .run_autocommit_statement(
                 "SELECT ca_signin_log_append($1::text::jsonb)",
                 &[(&payload, setjoin_pg::Type::TEXT)],
             )
@@ -291,7 +314,7 @@ impl AuthServer {
         let device_hash = format!("{:x}", Sha256::digest(fp.as_bytes()));
         let actor = setjoin_contracts::ids::ActorId::new(user_id).ok()?;
         let rows = crate::policy_composition::user_read(
-            &self.exec,
+            &self.app_pool,
             actor,
             "SELECT compliance_status FROM managed_devices WHERE device_hash=$1 AND user_id=$2",
             &[
@@ -423,6 +446,7 @@ fn parse_session_controls(raw: &str) -> (Option<i64>, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use setjoin_authz::groups::NOTIFY_CHANNEL;
 
     #[test]
     fn auth_method_maps_completed_factors_like_go() {

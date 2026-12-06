@@ -69,6 +69,7 @@ impl<K: KeySource + 'static> CatchallAuth for Verifier<K> {
 pub struct CatchallRoute {
     inventory: Arc<Inventory>,
     exec: Option<ScopedExecutor>,
+    tx_factory: Option<setjoin_authz::principals::TxFactory>,
     admission: Option<Arc<dyn CatchallAuth>>,
     pub meet_configured: bool,
     pub website: Option<Arc<setjoin_static::website::Website>>,
@@ -85,10 +86,15 @@ impl CatchallRoute {
                 Inventory::parse(crate::inventory::BUNDLED).expect("bundled inventory"),
             ),
             exec: None,
+            tx_factory: None,
             admission: None,
             meet_configured: false,
             website: None,
         }
+    }
+    pub fn with_tx_factory(mut self, tx_factory: setjoin_authz::principals::TxFactory) -> Self {
+        self.tx_factory = Some(tx_factory);
+        self
     }
     pub fn with_auth<K: KeySource + 'static>(
         self,
@@ -114,6 +120,11 @@ impl CatchallRoute {
         keys: Arc<K>,
         issuer: String,
     ) -> Self {
+        if self.tx_factory.is_none() {
+            self.tx_factory = exec
+                .try_app_pool()
+                .map(setjoin_authz::principals::TxFactory::new);
+        }
         self.exec = Some(exec.clone());
         self.admission = Some(Arc::new(Verifier { exec, keys, issuer }));
         self
@@ -125,16 +136,13 @@ impl CatchallRoute {
         r: Request<Body>,
         c: RequestContext,
     ) -> BoxFuture<Response<Body>> {
-        let exec = self.exec.clone();
+        let tx_factory = self.tx_factory.clone();
         let website = self.website.clone();
         Box::pin(async move {
             if let Some(website) = website {
                 if r.uri().path() == "/" && matches!(*r.method(), Method::GET | Method::HEAD) {
-                    if let Some(factory) = exec
-                        .as_ref()
-                        .and_then(|e| crate::policy_composition::tx_factory_from_executors(e, None))
-                    {
-                        if setjoin_static::website::needs_setup(&factory).await {
+                    if let Some(factory) = tx_factory.as_ref() {
+                        if setjoin_static::website::needs_setup(factory).await {
                             return redirect(&r, &c, 302, "/setup");
                         }
                     }
@@ -180,10 +188,11 @@ impl Intercept for CatchallRoute {
     fn handle(&self, r: Request<Body>, c: RequestContext) -> BoxFuture<Response<Body>> {
         let website = self.website.clone();
         let inventory = self.inventory.clone();
-        let (exec, admission, configured) = (
+        let (exec, admission, configured, tx_factory) = (
             self.exec.clone(),
             self.admission.clone(),
             self.meet_configured,
+            self.tx_factory.clone(),
         );
         Box::pin(async move {
             let path = r.uri().path();
@@ -308,11 +317,8 @@ impl Intercept for CatchallRoute {
             }
             if let Some(website) = website {
                 if r.uri().path() == "/" && matches!(*r.method(), Method::GET | Method::HEAD) {
-                    if let Some(factory) = exec
-                        .as_ref()
-                        .and_then(|e| crate::policy_composition::tx_factory_from_executors(e, None))
-                    {
-                        if setjoin_static::website::needs_setup(&factory).await {
+                    if let Some(factory) = tx_factory.as_ref() {
+                        if setjoin_static::website::needs_setup(factory).await {
                             return redirect(&r, &c, 302, "/setup");
                         }
                     }

@@ -93,10 +93,21 @@ pub struct PlatformTermsRoute<K: KeySource + 'static> {
     pub store: Option<Arc<crate::recovery_worker::S3Store>>,
     pub keys: Arc<K>,
     pub issuer: String,
+    tx_factory: setjoin_authz::principals::TxFactory,
 }
 
 impl<K: KeySource + 'static> PlatformTermsRoute<K> {
     pub fn new(exec: ScopedExecutor, keys: Arc<K>, issuer: String) -> Self {
+        let app_pool = exec.app_pool();
+        let groups = Arc::new(setjoin_authz::groups::GroupResolver::new(app_pool.clone()));
+        let tx_factory = match exec.try_worker_pool() {
+            Some(wp) => setjoin_authz::principals::TxFactory::with_admin_pool(
+                app_pool,
+                wp.admin_pool(),
+                groups,
+            ),
+            None => setjoin_authz::principals::TxFactory::with_group_resolver(app_pool, groups),
+        };
         Self {
             exec,
             worker: None,
@@ -108,7 +119,12 @@ impl<K: KeySource + 'static> PlatformTermsRoute<K> {
                 .to_lowercase(),
             keys,
             issuer,
+            tx_factory,
         }
+    }
+    pub fn with_tx_factory(mut self, tx_factory: setjoin_authz::principals::TxFactory) -> Self {
+        self.tx_factory = tx_factory;
+        self
     }
     /// A fixed name server for DNS verification (tests); production reads `resolv.conf`.
     pub fn with_resolver(mut self, resolver: setjoin_platform::dns::Resolver) -> Self {
@@ -120,6 +136,15 @@ impl<K: KeySource + 'static> PlatformTermsRoute<K> {
         self
     }
     pub fn with_worker(mut self, worker: ScopedExecutor) -> Self {
+        if let Some(wp) = worker.try_worker_pool() {
+            let app_pool = self.tx_factory.app_pool().clone();
+            let groups = Arc::new(setjoin_authz::groups::GroupResolver::new(app_pool.clone()));
+            self.tx_factory = setjoin_authz::principals::TxFactory::with_admin_pool(
+                app_pool,
+                wp.admin_pool(),
+                groups,
+            );
+        }
         self.worker = Some(worker);
         self
     }
@@ -383,6 +408,7 @@ impl<K: KeySource + 'static> Intercept for PlatformTermsRoute<K> {
         let local_domain = self.local_domain.clone();
         let resolver = self.resolver.clone();
         let store = self.store.clone();
+        let factory = self.tx_factory.clone();
         Box::pin(async move {
             let what = action(r.method(), r.uri().path()).expect("matched route");
             if what == Action::SetupStatus {
@@ -398,11 +424,6 @@ impl<K: KeySource + 'static> Intercept for PlatformTermsRoute<K> {
                 return bare(503, "service unavailable", &c, "");
             };
             let id = crate::jmap::reply::request_id(r.headers().get("x-request-id"), operation);
-            let Some(factory) =
-                crate::policy_composition::tx_factory_from_executors(&exec, Some(&worker))
-            else {
-                return bare(503, "service unavailable", &c, &id);
-            };
             let ip = c.identity.client_ip.to_string();
             let Ok(user_principal) = factory.mint_user_from_authorized(&auth, &ip).await else {
                 return bare(500, "database error", &c, &id);

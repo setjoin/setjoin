@@ -234,23 +234,28 @@ impl ScopedExecutor {
 
     /// Derive a capability-gated [`crate::AppPool`] sharing this executor's
     /// underlying [`SetjoinPool`] and deployment audit keys (zero extra connections).
-    pub fn try_app_pool(&self) -> Option<crate::AppPool> {
-        Some(crate::AppPool::from_parts(
+    pub fn app_pool(&self) -> crate::AppPool {
+        crate::AppPool::from_parts(
             self.pool.clone(),
             self.audit_keys.clone(),
             self.effect_sem.clone(),
-        ))
+        )
+    }
+
+    pub fn try_app_pool(&self) -> Option<crate::AppPool> {
+        Some(self.app_pool())
     }
 
     /// Derive a cross-tenant [`crate::WorkerPool`] sharing this executor's
     /// underlying [`SetjoinPool`] and deployment audit keys (composition-root only).
     #[cfg(feature = "worker-pool")]
+    pub fn worker_pool(&self) -> crate::WorkerPool {
+        crate::WorkerPool::from_parts(self.pool.clone(), self.dsn.clone(), self.audit_keys.clone())
+    }
+
+    #[cfg(feature = "worker-pool")]
     pub fn try_worker_pool(&self) -> Option<crate::WorkerPool> {
-        Some(crate::WorkerPool::from_parts(
-            self.pool.clone(),
-            self.dsn.clone(),
-            self.audit_keys.clone(),
-        ))
+        Some(self.worker_pool())
     }
 
     fn transaction_auth(&self, auth: &MailboxAuthContext) -> MailboxAuthContext {

@@ -372,7 +372,7 @@ impl<K: KeySource + 'static> Intercept for WebSocketRoute<K> {
             }
             let user = identity.user_id();
             let mailbox = match setjoin_authz::policy_gate::lookup_primary_mailbox_lifecycle(
-                &commands.exec,
+                commands.tx_factory.app_pool(),
                 user,
             )
             .await
@@ -620,7 +620,7 @@ impl<K: KeySource + 'static> Intercept for WebSocketRoute<K> {
                             let mut allowed = identity
                                 .expires_at()
                                 .is_some_and(|exp| jiff::Timestamp::now().as_second() < exp);
-                            allowed &= setjoin_authz::policy_gate::check_mailbox_lifecycle(&commands.exec, mailbox).await.unwrap_or(false);
+                            allowed &= setjoin_authz::policy_gate::check_mailbox_lifecycle(commands.tx_factory.app_pool(), user, mailbox).await.unwrap_or(false);
                             for channel in &admitted {
                                 let app=if channel.starts_with("chat:"){Some("chat")}else if channel.starts_with("meet:"){Some("meet")}else if channel.starts_with("drive-"){Some("drive")}else{None};
                                 if let Some(app)=app {allowed &=app_allowed(&commands.exec,&identity,app).await;}
@@ -630,7 +630,7 @@ impl<K: KeySource + 'static> Intercept for WebSocketRoute<K> {
                             continue
                         },
                         _=tokio::time::sleep_until(deadline.unwrap_or_else(||tokio::time::Instant::now()+Duration::from_secs(3600))),if deadline.is_some()=>{
-                            for frame in state_frames(&commands.exec,&scope,&batch).await {if socket.send(Message::Text(frame.into())).await.is_err(){return}}
+                            for frame in state_frames(&commands.tx_factory,&scope,&batch).await {if socket.send(Message::Text(frame.into())).await.is_err(){return}}
                             batch.clear();deadline=None;continue
                         },
                         event=subscription.events.recv()=>{
@@ -693,9 +693,13 @@ impl<K: KeySource + 'static> Intercept for WebSocketRoute<K> {
                             .await;
                         break;
                     }
-                    if !setjoin_authz::policy_gate::check_mailbox_lifecycle(&commands.exec, mailbox)
-                        .await
-                        .unwrap_or(false)
+                    if !setjoin_authz::policy_gate::check_mailbox_lifecycle(
+                        commands.tx_factory.app_pool(),
+                        user,
+                        mailbox,
+                    )
+                    .await
+                    .unwrap_or(false)
                     {
                         let _ = socket
                             .close(Some(CloseFrame {
@@ -1000,7 +1004,7 @@ pub(super) fn plain(
 }
 
 pub(super) async fn state_frames(
-    exec: &setjoin_pg::ScopedExecutor,
+    tx: &setjoin_authz::principals::TxFactory,
     scope: &setjoin_pg::MailboxAuthContext,
     payloads: &[String],
 ) -> Vec<String> {
@@ -1030,7 +1034,7 @@ pub(super) async fn state_frames(
         task |= value.contains_key("task_id");
     }
     if valid || calendar || contact || task {
-        let tokens = super::push_tokens(exec, scope).await;
+        let tokens = super::push_tokens(tx, scope).await;
         let mut changed = json!({"Email":tokens[0],"Mailbox":tokens[1],"Thread":tokens[2]});
         if calendar {
             changed["Calendar"] = json!(tokens[3]);

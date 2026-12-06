@@ -176,7 +176,7 @@ pub async fn run(action: &str, label: &str, mutant: &str) -> Result<(), BoxError
          if worker{worker_dsn=dsn}else{request_dsn=dsn}commit_wire=Some(task);
         }
         let make=|dsn:&str|setjoin_pg::ScopedExecutor::from_dsn(dsn,2).map(|e|e.with_audit_keys("22".repeat(32),if label=="keyed"{"33".repeat(32)}else{String::new()})).map_err(|e|e.0);
-        let adapter=setjoin_gateway::retention_audit::RetentionAuditRoute{exec:make(&request_dsn)?,worker:make(&worker_dsn)?,keys:Arc::new(common::recovery_keys()),issuer:"mailserver".into()};
+        let adapter={ let __tx_app = make(&request_dsn)?; let __tx_worker = make(&worker_dsn)?; setjoin_gateway::retention_audit::RetentionAuditRoute { tx_factory: crate::common::tx_factory_with(&__tx_app, &__tx_worker),exec: __tx_app,worker: __tx_worker,keys:Arc::new(common::recovery_keys()),issuer:"mailserver".into()} };
         let table=RouteTable::proxy_all().with(mutants::Status{inner:adapter,change:mutant=="status"});
         let mut inventory:Value=serde_json::from_str(include_str!("../../route-inventory.json"))?;
         for r in inventory["routes"].as_array_mut().unwrap(){if r["family"]=="F04"&&r["slice"]=="retention-audit"{
@@ -680,12 +680,12 @@ pub async fn retention_policy_create_archive() -> Result<(), BoxError> {
                 .map(|e| e.with_audit_keys("22".repeat(32), String::new()))
                 .map_err(|e| e.0)
         };
-        let adapter = setjoin_gateway::retention_audit::RetentionAuditRoute {
-            exec: make(&db.dsn)?,
-            worker: make(db.worker.as_deref().unwrap_or(&db.dsn))?,
+        let adapter = { let __tx_app = make(&db.dsn)?; let __tx_worker = make(db.worker.as_deref().unwrap_or(&db.dsn))?; setjoin_gateway::retention_audit::RetentionAuditRoute { tx_factory: crate::common::tx_factory_with(&__tx_app, &__tx_worker),
+            exec: __tx_app,
+            worker: __tx_worker,
             keys: Arc::new(common::recovery_keys()),
             issuer: "mailserver".into(),
-        };
+        } };
         let gateway = Gateway::new(
             Config {
                 upstream: None,

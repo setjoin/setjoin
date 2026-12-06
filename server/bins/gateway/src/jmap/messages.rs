@@ -327,9 +327,7 @@ impl<K: KeySource> JmapCommands<K> {
                 let Ok(mailbox_id) = MailboxId::new(owned.mailbox) else {
                     return crate::mailboxes::bare(500, "internal error", ctx, rid);
                 };
-                let Some(tx) = self.tx_factory() else {
-                    return crate::mailboxes::bare(500, "internal error", ctx, rid);
-                };
+                let tx = &self.tx_factory;
                 let Ok(mb) = tx
                     .mint_mailbox_from_authorized(
                         authorized,
@@ -554,9 +552,7 @@ impl<K: KeySource> JmapCommands<K> {
             }
         }
         let target = raw_id.parse::<i64>().ok();
-        let Some(tx) = self.tx_factory() else {
-            return crate::mailboxes::bare(500, "internal error", ctx, rid);
-        };
+        let tx = &self.tx_factory;
         let Ok(user) = tx
             .mint_user_from_authorized(authorized, &ctx.identity.client_ip.to_string())
             .await

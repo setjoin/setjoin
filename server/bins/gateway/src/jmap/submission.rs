@@ -170,9 +170,7 @@ pub(crate) fn classify_call(
                                                         Value::Object(serde_json::Map::new())
                                                     });
                                                 if let Value::Object(existing) = entry {
-                                                    existing
-                                                        .entry(patch_key)
-                                                        .or_insert(patch_val);
+                                                    existing.entry(patch_key).or_insert(patch_val);
                                                 }
                                             }
                                         }
@@ -181,9 +179,9 @@ pub(crate) fn classify_call(
                                         .map(Some)
                                         .map_err(|_| "invalid create arguments".to_owned())
                                 }
-                                Ok(_) | Err(_) => Err(
-                                    "onSuccessUpdateEmail must be a JSON object".to_owned(),
-                                ),
+                                Ok(_) | Err(_) => {
+                                    Err("onSuccessUpdateEmail must be a JSON object".to_owned())
+                                }
                             }
                         } else {
                             Ok(Some(raw))
@@ -558,6 +556,9 @@ mod tests {
             "c2",
         )
         .expect("bad call returns Arguments::Set(Err(_))");
-        assert!(matches!(bad_req.args, Arguments::Set(Err(_)) | Arguments::Rejected { .. }));
+        assert!(matches!(
+            bad_req.args,
+            Arguments::Set(Err(_)) | Arguments::Rejected { .. }
+        ));
     }
 }

@@ -111,15 +111,22 @@ async fn observe(db: &Db, failed: &'static str, record: bool) -> Result<(), BoxE
             let livekit = livekit.clone();
             Box::pin(async move { setjoin_gateway::platform::any_probe_failed(&livekit).await })
         });
-        RouteTable::proxy_all().with(setjoin_gateway::surface::SurfaceRoute {
-            discovery: None,
-            exec: common::patient_exec(db.app.as_deref().unwrap_or(&db.dsn), 2)?,
-            worker: None,
-            keys: Arc::new(common::recovery_keys()),
-            issuer: "mailserver".into(),
-            config: Arc::new(setjoin_gateway::surface::SurfaceConfig::from_env()),
-            health: Arc::new(setjoin_static::health::HealthGate::new(true).with_probes(probes)),
-            fallback: None,
+        RouteTable::proxy_all().with({
+            let __tx_app = common::patient_exec(db.app.as_deref().unwrap_or(&db.dsn), 2)?;
+            setjoin_gateway::surface::SurfaceRoute {
+                tx_factory: crate::common::tx_factory_with(
+                    &__tx_app,
+                    &None::<setjoin_pg::ScopedExecutor>,
+                ),
+                discovery: None,
+                exec: __tx_app,
+                worker: None,
+                keys: Arc::new(common::recovery_keys()),
+                issuer: "mailserver".into(),
+                config: Arc::new(setjoin_gateway::surface::SurfaceConfig::from_env()),
+                health: Arc::new(setjoin_static::health::HealthGate::new(true).with_probes(probes)),
+                fallback: None,
+            }
         })
     };
     let gateway = Gateway::new(
@@ -301,6 +308,7 @@ async fn shared_health_gate_shares_verdict_between_admin_and_public_295() -> Res
     .with_livekit(livekit)
     .with_health_gate(gate.clone());
     let surface = setjoin_gateway::surface::SurfaceRoute {
+        tx_factory: crate::common::tx_factory_with(&exec, &None::<setjoin_pg::ScopedExecutor>),
         discovery: None,
         exec,
         worker: None,

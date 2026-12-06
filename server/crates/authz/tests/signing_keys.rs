@@ -1,6 +1,6 @@
 use serde_json::Value;
 use setjoin_authz::signing_keys::KeySet;
-use setjoin_pg::ScopedExecutor;
+use setjoin_pg::AppPool;
 fn hex(s: &str) -> Vec<u8> {
     (0..s.len())
         .step_by(2)
@@ -28,16 +28,16 @@ async fn postgres_go_key_custody_and_tokens_survive_swap() {
         .unwrap(),
     )
     .unwrap();
-    let exec = ScopedExecutor::from_dsn(&dsn, 2).unwrap();
+    let pool = AppPool::from_dsn(&dsn, 2).unwrap();
     // Install only this private DB's recorded key. This fixture is disposable.
     let kid = f["kid"].as_str().unwrap();
     let envelope = hex(f["envelope"].as_str().unwrap());
-    exec.protocol_statement("DELETE FROM signing_keys", &[])
+    pool.run_autocommit_statement("DELETE FROM signing_keys", &[])
         .await
         .unwrap();
-    exec.protocol_statement("INSERT INTO signing_keys(kid,alg,public_jwk,private_key_enc,status) VALUES($1,'ES256',$2::text::jsonb,$3,'active')",&[(&kid,setjoin_pg::Type::TEXT),(&f["jwks"]["keys"][0].to_string(),setjoin_pg::Type::TEXT),(&envelope,setjoin_pg::Type::BYTEA)]).await.unwrap();
+    pool.run_autocommit_statement("INSERT INTO signing_keys(kid,alg,public_jwk,private_key_enc,status) VALUES($1,'ES256',$2::text::jsonb,$3,'active')",&[(&kid,setjoin_pg::Type::TEXT),(&f["jwks"]["keys"][0].to_string(),setjoin_pg::Type::TEXT),(&envelope,setjoin_pg::Type::BYTEA)]).await.unwrap();
     let keys = KeySet::load(
-        &exec,
+        &pool,
         f["secret"].as_str().unwrap().as_bytes(),
         setjoin_config_secret::CryptoProfile::Standard,
     )
@@ -62,7 +62,7 @@ async fn postgres_go_key_custody_and_tokens_survive_swap() {
         std::fs::write(path, serde_json::json!({"ES256": signed}).to_string()).unwrap();
     }
     assert!(KeySet::load(
-        &exec,
+        &pool,
         b"wrong-secret",
         setjoin_config_secret::CryptoProfile::Standard
     )
@@ -86,16 +86,16 @@ async fn concurrent_startup_keeps_retiring_go_keys_and_retired_keys_drop_out() {
         "../../../tests/conformance/identity-login/keys.json"
     ))
     .unwrap();
-    let exec = ScopedExecutor::from_dsn(&dsn, 4).unwrap();
+    let pool = AppPool::from_dsn(&dsn, 4).unwrap();
     let secret = f["secret"].as_str().unwrap().as_bytes();
     let old = f["kid"].as_str().unwrap();
     let envelope = hex(f["envelope"].as_str().unwrap());
-    exec.protocol_statement("DELETE FROM signing_keys", &[])
+    pool.run_autocommit_statement("DELETE FROM signing_keys", &[])
         .await
         .unwrap();
-    exec.protocol_statement("INSERT INTO signing_keys(kid,alg,public_jwk,private_key_enc,status) VALUES($1,'ES256',$2::text::jsonb,$3,'active')",&[(&old,setjoin_pg::Type::TEXT),(&f["jwks"]["keys"][0].to_string(),setjoin_pg::Type::TEXT),(&envelope,setjoin_pg::Type::BYTEA)]).await.unwrap();
+    pool.run_autocommit_statement("INSERT INTO signing_keys(kid,alg,public_jwk,private_key_enc,status) VALUES($1,'ES256',$2::text::jsonb,$3,'active')",&[(&old,setjoin_pg::Type::TEXT),(&f["jwks"]["keys"][0].to_string(),setjoin_pg::Type::TEXT),(&envelope,setjoin_pg::Type::BYTEA)]).await.unwrap();
 
-    exec.protocol_statement(
+    pool.run_autocommit_statement(
         "UPDATE signing_keys SET status='retiring' WHERE kid=$1",
         &[(&old, setjoin_pg::Type::TEXT)],
     )
@@ -103,12 +103,12 @@ async fn concurrent_startup_keeps_retiring_go_keys_and_retired_keys_drop_out() {
     .unwrap();
     let (a, b) = tokio::join!(
         KeySet::load(
-            &exec,
+            &pool,
             secret,
             setjoin_config_secret::CryptoProfile::Standard
         ),
         KeySet::load(
-            &exec,
+            &pool,
             secret,
             setjoin_config_secret::CryptoProfile::Standard
         )
@@ -124,14 +124,14 @@ async fn concurrent_startup_keeps_retiring_go_keys_and_retired_keys_drop_out() {
             f["clock"].as_f64().unwrap()
         )
         .is_some());
-    exec.protocol_statement(
+    pool.run_autocommit_statement(
         "UPDATE signing_keys SET status='retired' WHERE kid=$1",
         &[(&old, setjoin_pg::Type::TEXT)],
     )
     .await
     .unwrap();
     let retired = KeySet::load(
-        &exec,
+        &pool,
         secret,
         setjoin_config_secret::CryptoProfile::Standard,
     )
@@ -150,13 +150,13 @@ async fn concurrent_startup_keeps_retiring_go_keys_and_retired_keys_drop_out() {
         .iter()
         .any(|k| k["kid"] == old));
     let generated = a.active_kid().to_owned();
-    exec.protocol_statement(
+    pool.run_autocommit_statement(
         "DELETE FROM signing_keys WHERE kid=$1",
         &[(&generated, setjoin_pg::Type::TEXT)],
     )
     .await
     .unwrap();
-    exec.protocol_statement(
+    pool.run_autocommit_statement(
         "UPDATE signing_keys SET status='active' WHERE kid=$1",
         &[(&old, setjoin_pg::Type::TEXT)],
     )

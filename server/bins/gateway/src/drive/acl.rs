@@ -275,6 +275,7 @@ pub(super) async fn handle<K: KeySource + 'static>(
     c: RequestContext,
     exec: ScopedExecutor,
     worker: ScopedExecutor,
+    factory: setjoin_authz::principals::TxFactory,
     keys: Arc<K>,
     issuer: String,
 ) -> Response<Body> {
@@ -296,9 +297,6 @@ pub(super) async fn handle<K: KeySource + 'static>(
         path: &path,
         c: &c,
         id: id.clone(),
-    };
-    let Some(factory) = crate::policy_composition::tx_factory_from_executors(&exec, None) else {
-        return problem(503, "service unavailable", None, &c, id);
     };
     let flag = |key: &'static str| {
         let factory = factory.clone();

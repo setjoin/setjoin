@@ -465,7 +465,7 @@ async fn load(ctx: &Ctx, client_proxy: bool, default_deadlines: bool) -> Result<
     let server = AuthServer::load(exec, cfg).await?;
     let server = if default_deadlines {
         server.with_guest_worker(
-            setjoin_pg::ScopedExecutor::from_dsn_with(
+            setjoin_pg::AdminWorkerPool::from_dsn_with(
                 &ctx.db.dsn,
                 2,
                 setjoin_pg::Timeouts::default(),
@@ -2044,7 +2044,7 @@ async fn post_wins(ctx: &Ctx) -> Result<(), Err> {
 async fn deadline(ctx: &Ctx) -> Result<(), Err> {
     let fx = seed(ctx, "valid").await?;
     let worker =
-        setjoin_pg::ScopedExecutor::from_dsn_with(&ctx.db.dsn, 2, setjoin_pg::Timeouts::default())
+        setjoin_pg::AdminWorkerPool::from_dsn_with(&ctx.db.dsn, 2, setjoin_pg::Timeouts::default())
             .unwrap();
     let server = auth_server(
         Arc::new(load(ctx, false, false).await?.with_guest_worker(worker)),
@@ -2336,8 +2336,11 @@ async fn without_bypassrls(ctx: &Ctx) -> Result<(), Err> {
         return Ok(());
     };
     let fx = seed(ctx, "valid").await?;
-    let worker = setjoin_pg::ScopedExecutor::from_dsn(&app, 2).unwrap();
-    let worker_db = setjoin_pg::AuthDb::from_executors(worker.clone(), worker.clone());
+    let worker = setjoin_pg::AdminWorkerPool::from_dsn(&app, 2).unwrap();
+    let worker_db = setjoin_pg::AuthDb::from_pools(
+        setjoin_pg::AppPool::from_dsn(&app, 2).unwrap(),
+        worker.clone(),
+    );
     let ready = setjoin_identity::guest_invite::readiness(&worker_db).await;
     let server = auth_server(
         Arc::new(load(ctx, false, false).await?.with_guest_worker(worker)),

@@ -12,6 +12,7 @@ use setjoin_static::wellknown::go_json_string;
 
 pub(crate) async fn serve(
     exec: &ScopedExecutor,
+    factory: &setjoin_authz::principals::TxFactory,
     auth: &Authorized,
     mut r: Request<Body>,
     instance: &str,
@@ -69,23 +70,11 @@ pub(crate) async fn serve(
             )
         }
     }
-    let Some(factory) = crate::policy_composition::tx_factory_from_executors(exec, None) else {
-        return typed_problem(
-            503,
-            "service-unavailable",
-            "Service Unavailable",
-            "AI assist is not configured.",
-            path,
-            language,
-            c,
-            id,
-        );
-    };
     let client_ip = c.identity.client_ip.to_string();
     let Ok(user) = factory.mint_user_from_authorized(auth, &client_ip).await else {
         return crate::chat::problem(500, "internal error", path, c, id);
     };
-    let thread = match setjoin_chat::members::thread(&factory, &user, message).await {
+    let thread = match setjoin_chat::members::thread(factory, &user, message).await {
         Ok(thread) => thread,
         Err(ref error) => return crate::chat_channels::failure(error, path, c, id, language),
     };

@@ -742,7 +742,7 @@ async fn run_inner(
         let mut listener=db.listen(&format!("chat:{}",foreign.user)).await?;
         let before:i64=owner.query_one("SELECT coalesce(max(id),0) FROM admin_audit_log",&[]).await?.get(0);
         let gateway=Gateway::new(Config{upstream:if rollback{Some(format!("http://{endpoint}").parse()?)}else{oracle.as_ref().map(|o|format!("http://{}",o.address).parse()).transpose()?},trusted_proxies:TrustedProxies::parse("")?,upstream_header_timeout:setjoin_gateway::proxy::DEFAULT_HEADER_TIMEOUT,edge_limit:None},if recording {RouteTable::proxy_all()}else{
-            let adapter=setjoin_gateway::chat::ChatRoute{exec:loaded_host_exec(&app_dsn)?.with_audit_keys("22".repeat(32),String::new()),worker:loaded_host_exec(&worker_dsn)?.with_audit_keys("22".repeat(32),String::new()),keys:std::sync::Arc::new(common::recovery_keys()),issuer:"mailserver".into()};
+            let adapter={ let __tx_app = loaded_host_exec(&app_dsn)?.with_audit_keys("22".repeat(32),String::new()); let __tx_worker = loaded_host_exec(&worker_dsn)?.with_audit_keys("22".repeat(32),String::new()); setjoin_gateway::chat::ChatRoute { tx_factory: crate::common::tx_factory_with(&__tx_app, &__tx_worker),exec: __tx_app,worker: __tx_worker,keys:std::sync::Arc::new(common::recovery_keys()),issuer:"mailserver".into()} };
             if mutant{RouteTable::proxy_all().with(ChangedStatus(adapter))}else{RouteTable::proxy_all().with(adapter)}
         })?.with_enabled(case!="kill-switch");
         if case=="inventory-kill-switch" {

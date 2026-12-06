@@ -1,8 +1,8 @@
 //! Detached Chat preview protocol. Message IDs originate in committed sends.
 use crate::recovery_worker::{ObjectStore, S3Store};
-use setjoin_authz::principals::UserPrincipal;
+use setjoin_authz::principals::{TxFactory, UserPrincipal};
 use setjoin_chat::members::{self, FetchedPreview};
-use setjoin_pg::{CommandOutcome, ScopedExecutor};
+use setjoin_pg::CommandOutcome;
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex, OnceLock},
@@ -10,24 +10,24 @@ use std::{
 };
 
 pub struct Unfurl {
-    exec: ScopedExecutor,
+    tx_factory: TxFactory,
     store: Arc<S3Store>,
     client: reqwest::Client,
     admission: Mutex<HashMap<i64, (Instant, u8)>>,
 }
 impl Unfurl {
-    pub fn new(exec: ScopedExecutor, store: Arc<S3Store>, client: reqwest::Client) -> Self {
+    pub fn new(tx_factory: TxFactory, store: Arc<S3Store>, client: reqwest::Client) -> Self {
         Self {
-            exec,
+            tx_factory,
             store,
             client,
             admission: Mutex::new(HashMap::new()),
         }
     }
     /// Production always uses the shared DNS/dial policy and manual redirects.
-    pub fn production(exec: ScopedExecutor, store: Arc<S3Store>) -> Self {
+    pub fn production(tx_factory: TxFactory, store: Arc<S3Store>) -> Self {
         Self::new(
-            exec,
+            tx_factory,
             store,
             crate::webhook::safe_http_client(Duration::from_secs(10)),
         )
@@ -73,29 +73,24 @@ impl Unfurl {
         };
         let (work, user, url) = (self.clone(), user.clone(), url.to_owned());
         tokio::spawn(async move {
-            let Some(factory) =
-                crate::policy_composition::tx_factory_from_executors(&work.exec, None)
-            else {
-                return;
-            };
-            if members::unfurl_enabled(&factory).await.unwrap_or(false) {
+            if members::unfurl_enabled(&work.tx_factory)
+                .await
+                .unwrap_or(false)
+            {
                 work.process(&user, message, &url).await;
             }
         });
     }
     pub async fn process(&self, user: &UserPrincipal, message: i64, url: &str) {
         use sha2::{Digest, Sha256};
-        let Some(factory) = crate::policy_composition::tx_factory_from_executors(&self.exec, None)
-        else {
-            return;
-        };
+        let factory = &self.tx_factory;
         let hash = format!("{:x}", Sha256::digest(url.as_bytes()));
-        let Ok(cache) = members::unfurl_lookup(&factory, user, &hash).await else {
+        let Ok(cache) = members::unfurl_lookup(factory, user, &hash).await else {
             return;
         };
         if let Some(cache) = cache.filter(|cache| !cache.is_null()) {
             if cache["status"] == "ok" {
-                self.apply(&factory, user, message, &hash).await;
+                self.apply(factory, user, message, &hash).await;
             }
             return;
         }
@@ -103,7 +98,7 @@ impl Unfurl {
             return;
         };
         if !matches!(
-            members::unfurl_claim(&factory, user, &hash, url, operation).await,
+            members::unfurl_claim(factory, user, &hash, url, operation).await,
             CommandOutcome::Committed(serde_json::Value::Bool(true))
         ) {
             return;
@@ -329,8 +324,9 @@ impl Unfurl {
             .map_err(|_| ())?;
         let staging_opt = Some(staging_key.as_str());
         let react_rows = match self
-            .exec
-            .protocol_query(
+            .tx_factory
+            .app_pool()
+            .run_autocommit_query(
                 "SELECT public.blob_gc_reactivate_v2($1, $2)::text",
                 &[
                     (&hash, setjoin_pg::Type::TEXT),

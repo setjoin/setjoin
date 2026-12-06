@@ -373,7 +373,7 @@ pub async fn run(action: &str, kind: &str) -> Result<(), BoxError> {
  for row in inventory["routes"].as_array_mut().unwrap(){if row["slice"]=="exchange-replacement"{row["state"]=json!(if recording{"OFF"}else{"ON"});row["upstream"]=json!(if recording{"go-mail"}else{"local-rust"});row["oracle_commands"]=json!([""]);}}
  let exec=ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn),4).map_err(|e|e.0)?.with_audit_keys("22".repeat(32),String::new());
  let worker=ScopedExecutor::from_dsn(&db.dsn,4).map_err(|e|e.0)?.with_audit_keys("22".repeat(32),String::new());
- let adapter=Probe{inner:setjoin_gateway::exchange::ExchangeRoute{exec,worker,keys:std::sync::Arc::new(common::recovery_keys()),issuer:"mailserver".into(),artifacts:setjoin_gateway::exchange::Artifacts {
+ let adapter=Probe{inner:setjoin_gateway::exchange::ExchangeRoute { tx_factory: crate::common::tx_factory_with(&exec, &worker),exec,worker,keys:std::sync::Arc::new(common::recovery_keys()),issuer:"mailserver".into(),artifacts:setjoin_gateway::exchange::Artifacts {
  signer:Some(std::sync::Arc::new(setjoin_mailboxes::exchange_artifact::ReceiptSigner::from_pkcs8(&[&[0x30,0x2e,0x02,0x01,0x00,0x30,0x05,0x06,0x03,0x2b,0x65,0x70,0x04,0x22,0x04,0x20][..],&[0x22;32]].concat(),"blobs1-test-continuity")?)),
  store:if storage.is_some(){Some(std::sync::Arc::new(setjoin_gateway::recovery_worker::S3Store::new(&format!("http://{s3}"),"mailblobs","test-access","test-secret")?))}else{None},master:"22".repeat(32),profile:setjoin_mailboxes::exchange_artifact::Profile::parse(&fx.profile),
  }},changed};

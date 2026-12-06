@@ -16,10 +16,17 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     )?;
     #[cfg(unix)]
     let mut hup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
-    let exec = setjoin_pg::ScopedExecutor::from_dsn(&config.dsn, 25)
+    let mut exec = setjoin_pg::ScopedExecutor::from_dsn(&config.dsn, 25)
         .map_err(|_| "open auth request pool")?;
-    let version: i32 = exec
-        .read(
+    if !config.db_encryption_key.is_empty() || !config.audit_hmac_key.is_empty() {
+        exec = exec.with_audit_keys(
+            config.db_encryption_key.clone(),
+            config.audit_hmac_key.clone(),
+        );
+    }
+    let app_pool = exec.app_pool();
+    let version: i32 = app_pool
+        .run_public_read_pipelined(
             "SELECT COALESCE(MAX(version),0)::int4 FROM schema_migrations",
             &[],
         )
@@ -33,14 +40,17 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     if version != expected {
         return Err("schema version mismatch".into());
     }
-    let effective_worker_dsn = config.worker_dsn.as_deref().unwrap_or(&config.dsn);
+    let effective_worker_dsn = config
+        .worker_dsn
+        .as_deref()
+        .ok_or("DB_WORKER_DSN required")?;
     let dsn_roles = setjoin_pg::rls_preflight::DsnRoleSummary::from_dsns(
         Some(&config.dsn),
         Some(effective_worker_dsn),
         None,
     );
-    let rls_report = setjoin_pg::rls_preflight::inspect_rls_posture_executor(
-        &exec,
+    let rls_report = setjoin_pg::rls_preflight::inspect_rls_posture_app_pool(
+        &app_pool,
         setjoin_pg::rls_preflight::PostureContext::RuntimeApp,
         Some(dsn_roles),
     )
@@ -79,7 +89,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             }
         }
     };
-    let gate = setjoin_threat::Gate::load(exec.clone(), worker, config.threat.clone(), geo).await?;
+    let gate = setjoin_threat::Gate::load(app_pool, worker, config.threat.clone(), geo).await?;
     let _watchers = setjoin_threat::Watchers::start(
         gate.clone(),
         &config.direct_dsn,

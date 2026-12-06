@@ -36,10 +36,17 @@ pub struct MeetRoute<K: KeySource + 'static> {
     /// The cross-tenant worker credential (BYPASSRLS) for the admin registry
     /// read; defaults to the request executor until the native-RLS flip.
     worker: ScopedExecutor,
+    tx_factory: TxFactory,
 }
 
 impl<K: KeySource + 'static> MeetRoute<K> {
     pub fn new(exec: ScopedExecutor, keys: Arc<K>, issuer: String, livekit: LiveKit) -> Self {
+        let app_pool = exec.app_pool();
+        let groups = Arc::new(setjoin_authz::groups::GroupResolver::new(app_pool.clone()));
+        let tx_factory = match exec.try_worker_pool() {
+            Some(wp) => TxFactory::with_admin_pool(app_pool, wp.admin_pool(), groups),
+            None => TxFactory::with_group_resolver(app_pool, groups),
+        };
         Self {
             worker: exec.clone(),
             exec,
@@ -48,7 +55,13 @@ impl<K: KeySource + 'static> MeetRoute<K> {
             livekit,
             mints: Arc::default(),
             throttle: Arc::default(),
+            tx_factory,
         }
+    }
+
+    pub fn with_tx_factory(mut self, tx_factory: TxFactory) -> Self {
+        self.tx_factory = tx_factory;
+        self
     }
 
     /// Pin the checkpoint-refresh throttle clock (oracle tests on a slow host, #421).
@@ -59,6 +72,11 @@ impl<K: KeySource + 'static> MeetRoute<K> {
 
     /// Serve the admin recordings registry from the worker credential.
     pub fn with_worker(mut self, worker: ScopedExecutor) -> Self {
+        if let Some(wp) = worker.try_worker_pool() {
+            let app_pool = self.tx_factory.app_pool().clone();
+            let groups = Arc::new(setjoin_authz::groups::GroupResolver::new(app_pool.clone()));
+            self.tx_factory = TxFactory::with_admin_pool(app_pool, wp.admin_pool(), groups);
+        }
         self.worker = worker;
         self
     }
@@ -284,7 +302,8 @@ impl<K: KeySource + 'static> Intercept for MeetRoute<K> {
         let (exec, keys, issuer) = (self.exec.clone(), self.keys.clone(), self.issuer.clone());
         let (livekit, mints) = (self.livekit.clone(), self.mints.clone());
         let throttle = self.throttle.clone();
-        let worker = self.worker.clone();
+        let _worker = self.worker.clone();
+        let factory = self.tx_factory.clone();
         Box::pin(async move {
             let language = problem_language(r.headers());
             let id = crate::jmap::reply::request_id(
@@ -316,7 +335,10 @@ impl<K: KeySource + 'static> Intercept for MeetRoute<K> {
             match kind {
                 Kind::Webhook => return webhook(&exec, &livekit, r, &c, id).await,
                 Kind::PublicCreate | Kind::PublicPoll => {
-                    return public(&exec, &livekit, &mints, kind, r, &c, id, &language).await
+                    return public(
+                        &exec, &factory, &livekit, &mints, kind, r, &c, id, &language,
+                    )
+                    .await
                 }
                 _ => {}
             }
@@ -325,11 +347,6 @@ impl<K: KeySource + 'static> Intercept for MeetRoute<K> {
             let auth = match verdict {
                 Ok(auth) => auth,
                 Err(refusal) => return crate::deny::answer(refusal, r, &c).await,
-            };
-            let Some(factory) =
-                crate::policy_composition::tx_factory_from_executors(&exec, Some(&worker))
-            else {
-                return plain(503, "service unavailable", &c, id);
             };
             let client_ip = c.identity.client_ip.to_string();
             if kind == Kind::AdminRecordings {
@@ -1275,6 +1292,7 @@ async fn webhook(
 #[allow(clippy::too_many_arguments)]
 async fn public(
     exec: &ScopedExecutor,
+    factory: &TxFactory,
     livekit: &LiveKit,
     mints: &MintFence,
     kind: Kind,
@@ -1283,10 +1301,7 @@ async fn public(
     id: String,
     language: &str,
 ) -> Response<Body> {
-    let Some(factory) = crate::policy_composition::tx_factory_from_executors(exec, None) else {
-        return plain(503, "service unavailable", c, id);
-    };
-    match setjoin_meet::enabled(&factory).await {
+    match setjoin_meet::enabled(factory).await {
         Ok(true) => {}
         Ok(false) | Err(_) => return plain(404, "not found", c, id),
     }

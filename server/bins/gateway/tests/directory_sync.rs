@@ -169,6 +169,7 @@ async fn wave3c_dirsync_regressions() -> Result<(), common::BoxError> {
         .map_err(|e| e.0)?
         .with_audit_keys("22".repeat(32), String::new());
     let adapter = DirectorySyncRoute {
+        tx_factory: crate::common::tx_factory_with(&exec, &Some(&worker)),
         exec,
         worker: Some(worker),
         keys: Arc::new(common::recovery_keys()),

@@ -292,9 +292,9 @@ async fn pause_exits_cleanly_and_allows_resume_cancel_and_terminal_retry_returns
         });
         let exec = make_exec(db.app.as_deref().unwrap_or(&db.dsn))?;
         let worker = make_exec(&db.dsn)?;
-        let route = MigrationRoute {
+        let route = { let __tx_worker = worker.clone(); MigrationRoute { tx_factory: crate::common::tx_factory_with(&exec, &__tx_worker),
             exec,
-            worker: worker.clone(),
+            worker: __tx_worker,
             keys: Arc::new(common::recovery_keys()),
             issuer: "mailserver".into(),
             encryption_key: root,
@@ -303,7 +303,7 @@ async fn pause_exits_cleanly_and_allows_resume_cancel_and_terminal_retry_returns
                 worker,
             }),
             public_host: "mail.test".into(),
-        };
+        } };
         let gw = Gateway::new(
             Config {
                 upstream: None,
@@ -555,9 +555,9 @@ async fn multi_target_bulk_start_creates_concurrent_target_owned_jobs() -> Resul
         });
         let exec = make_exec(db.app.as_deref().unwrap_or(&db.dsn))?;
         let worker = make_exec(&db.dsn)?;
-        let route = MigrationRoute {
+        let route = { let __tx_worker = worker.clone(); MigrationRoute { tx_factory: crate::common::tx_factory_with(&exec, &__tx_worker),
             exec,
-            worker: worker.clone(),
+            worker: __tx_worker,
             keys: Arc::new(common::recovery_keys()),
             issuer: "mailserver".into(),
             encryption_key: root,
@@ -566,7 +566,7 @@ async fn multi_target_bulk_start_creates_concurrent_target_owned_jobs() -> Resul
                 worker,
             }),
             public_host: "mail.test".into(),
-        };
+        } };
         let gw = Gateway::new(
             Config {
                 upstream: None,
@@ -1048,9 +1048,9 @@ async fn immediate_back_to_back_pause_and_resume_completes_without_stranding(
         });
         let exec = make_exec(db.app.as_deref().unwrap_or(&db.dsn))?;
         let worker = make_exec(&db.dsn)?;
-        let route = MigrationRoute {
+        let route = { let __tx_worker = worker.clone(); MigrationRoute { tx_factory: crate::common::tx_factory_with(&exec, &__tx_worker),
             exec,
-            worker: worker.clone(),
+            worker: __tx_worker,
             keys: Arc::new(common::recovery_keys()),
             issuer: "mailserver".into(),
             encryption_key: root,
@@ -1059,7 +1059,7 @@ async fn immediate_back_to_back_pause_and_resume_completes_without_stranding(
                 worker,
             }),
             public_host: "mail.test".into(),
-        };
+        } };
         let gw = Gateway::new(
             Config {
                 upstream: None,

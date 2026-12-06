@@ -281,6 +281,22 @@ pub fn start_with_trust_cache(
     webhooks: Option<crate::webhook::Dispatcher>,
     cache: Arc<setjoin_mail_security::smime::trust::TrustCache>,
 ) -> Result<Option<SmtpRuntime>, String> {
+    start_with_trust_cache_and_tx(
+        inbound, implicit, submission, get, gate, webhooks, cache, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn start_with_trust_cache_and_tx(
+    inbound: Option<TcpListener>,
+    implicit: Option<TcpListener>,
+    submission: Option<TcpListener>,
+    get: &dyn Fn(&str) -> Option<String>,
+    gate: Option<Arc<Gate>>,
+    webhooks: Option<crate::webhook::Dispatcher>,
+    cache: Arc<setjoin_mail_security::smime::trust::TrustCache>,
+    shared_tx: Option<setjoin_authz::principals::TxFactory>,
+) -> Result<Option<SmtpRuntime>, String> {
     if inbound.is_none() && implicit.is_none() && submission.is_none() {
         return Ok(None);
     }
@@ -383,18 +399,37 @@ pub fn start_with_trust_cache(
                 "submission listener {addr} is beyond loopback and has no TLS certificate pair"
             ));
         }
-        let app_exec = setjoin_pg::ScopedExecutor::from_dsn(&dsn, 8)
-            .map_err(|e| format!("SMTP submission DB_DSN: {e:?}"))?
-            .with_audit_keys(
-                get("DB_ENCRYPTION_KEY").unwrap_or_default(),
-                get("AUDIT_HMAC_KEY").unwrap_or_default(),
-            );
-        let app_pool = app_exec
-            .try_app_pool()
-            .ok_or_else(|| "SMTP submission DB_DSN: AppPool unavailable".to_owned())?;
-        let tx_factory = setjoin_authz::principals::TxFactory::new(app_pool);
+        let tx_factory = match shared_tx {
+            Some(tx) => tx,
+            None => {
+                let mut app_pool = setjoin_pg::AppPool::from_dsn(&dsn, 8)
+                    .map_err(|e| format!("SMTP submission DB_DSN: {e}"))?;
+                let enc = get("DB_ENCRYPTION_KEY").unwrap_or_default();
+                let hmac = get("AUDIT_HMAC_KEY").unwrap_or_default();
+                if !enc.is_empty() || !hmac.is_empty() {
+                    app_pool = app_pool.with_audit_keys(enc.clone(), hmac.clone());
+                }
+                let groups = Arc::new(setjoin_authz::groups::GroupResolver::new(app_pool.clone()));
+                match worker_dsn.as_deref().filter(|v| !v.is_empty()) {
+                    Some(w_dsn) => {
+                        let mut wp = setjoin_pg::WorkerPool::from_dsn(w_dsn, 4)
+                            .map_err(|e| format!("SMTP submission DB_WORKER_DSN: {e}"))?;
+                        if !enc.is_empty() || !hmac.is_empty() {
+                            wp = wp.with_audit_keys(enc, hmac);
+                        }
+                        setjoin_authz::principals::TxFactory::with_admin_pool(
+                            app_pool,
+                            wp.admin_pool(),
+                            groups,
+                        )
+                    }
+                    None => {
+                        setjoin_authz::principals::TxFactory::with_group_resolver(app_pool, groups)
+                    }
+                }
+            }
+        };
         let mut server = Submission::new(db.clone())
-            .with_app_executor(app_exec)
             .with_tx_factory(tx_factory)
             .with_threat_gate(gate.clone() as Arc<dyn ThreatGate>)
             .with_auth_webhooks(Arc::new(crate::imap_runtime::AuthEvents(webhooks.clone())))

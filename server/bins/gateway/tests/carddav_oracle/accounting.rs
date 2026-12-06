@@ -12,7 +12,7 @@ pub async fn stale() -> Result<(), BoxError> {
         let exec=common::patient_exec(db.app.as_deref().unwrap_or(&db.dsn),1)?;
         let keys=std::sync::Arc::new(common::recovery_keys());let mut headers=hyper::HeaderMap::new();headers.insert("authorization",format!("Bearer {}",common::recovery_token(a.user)).parse()?);
         let auth=setjoin_authz::authorize_user_request(&exec,&keys,"mailserver",&headers,"http").await.ok_or("authority")?;
-        let tx=setjoin_gateway::policy_composition::tx_factory_from_executors(&exec,None).ok_or("tx factory unavailable")?;
+        let tx=crate::common::tx_factory(&exec,None);
         let user=tx.mint_user_from_authorized(&auth,"127.0.0.1").await.map_err(|e|format!("{e:?}"))?;
         owner.execute("DELETE FROM contacts WHERE id=$1",&[&contact]).await?;
         use setjoin_calendar::carddav::{publish,Operation};

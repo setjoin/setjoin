@@ -26,8 +26,8 @@
 
 use setjoin_contracts::ids::{ActorId, Generation};
 use setjoin_pg::{
-    workers::DirectListener, AppPool, ListenEvent, ListenHub, ListenHubError, ScopedExecutor,
-    StatementFailure, Type,
+    workers::DirectListener, AppPool, ListenEvent, ListenHub, ListenHubError, StatementFailure,
+    Type,
 };
 use std::{
     collections::{BTreeMap, HashMap},
@@ -187,12 +187,6 @@ SELECT DISTINCT dg.id, \
   JOIN distribution_groups dg ON dg.id = dgm.group_id \
  ORDER BY dg.id";
 
-#[derive(Clone)]
-enum Backend {
-    App(AppPool),
-    Executor(ScopedExecutor),
-}
-
 struct CacheEntry {
     value: Arc<GroupMembership>,
     expires_at: Instant,
@@ -289,7 +283,7 @@ impl LruCache {
 /// Shared bounded-LRU resolver for CA, directory, and distribution/admin-scope
 /// group memberships.
 pub struct GroupResolver {
-    backend: Backend,
+    pool: AppPool,
     cache: Mutex<LruCache>,
 }
 
@@ -297,15 +291,7 @@ impl GroupResolver {
     /// Construct a resolver backed by `#540`'s [`AppPool`] (`UserTx<ReadOnly>`).
     pub fn new(pool: AppPool) -> Self {
         Self {
-            backend: Backend::App(pool),
-            cache: Mutex::new(LruCache::new(DEFAULT_CACHE_CAPACITY, DEFAULT_CACHE_TTL)),
-        }
-    }
-
-    /// Construct a resolver backed by a legacy [`ScopedExecutor`] (`read_user_scoped`).
-    pub fn from_executor(exec: ScopedExecutor) -> Self {
-        Self {
-            backend: Backend::Executor(exec),
+            pool,
             cache: Mutex::new(LruCache::new(DEFAULT_CACHE_CAPACITY, DEFAULT_CACHE_TTL)),
         }
     }
@@ -313,7 +299,7 @@ impl GroupResolver {
     /// Override cache capacity and TTL (primarily for tests).
     pub fn with_limits(self, capacity: usize, ttl: Duration) -> Self {
         Self {
-            backend: self.backend,
+            pool: self.pool,
             cache: Mutex::new(LruCache::new(capacity, ttl)),
         }
     }
@@ -341,6 +327,14 @@ impl GroupResolver {
     /// Process one `group_membership_changed` `LISTEN` notification payload.
     ///
     /// - `{"all": true}` (or any malformed/unknown payload) -> [`Self::invalidate_all`]
+    /// Apply a membership event delivered by the shared LISTEN connection.
+    pub fn on_listen_event(&self, event: ListenEvent) {
+        match event {
+            ListenEvent::Notification(notification) => self.on_notification(&notification.payload),
+            ListenEvent::ResyncRequired { .. } => self.invalidate_all(),
+        }
+    }
+
     /// - `{"user_id": N}` (`N > 0`) -> [`Self::invalidate_user`]
     pub fn on_notification(&self, payload: &str) {
         let Ok(value) = serde_json::from_str::<serde_json::Value>(payload) else {
@@ -398,33 +392,17 @@ impl GroupResolver {
 
     async fn load_live(&self, actor: ActorId) -> Result<GroupMembership, GroupResolveError> {
         let uid = actor.get();
-        match &self.backend {
-            Backend::App(pool) => {
-                let verified = setjoin_pg::mint::user(actor, Generation(1));
-                let mut tx = pool.begin_user_read(&verified).await?;
-                let ca_rows = tx.query(CA_GROUPS_SQL, &[(&uid, Type::INT8)]).await?;
-                let dir_rows = tx
-                    .query(DIRECTORY_GROUPS_SQL, &[(&uid, Type::INT8)])
-                    .await?;
-                let dist_rows = tx
-                    .query(DISTRIBUTION_GROUPS_SQL, &[(&uid, Type::INT8)])
-                    .await?;
-                tx.finish().await?;
-                parse_membership(&ca_rows, &dir_rows, &dist_rows)
-            }
-            Backend::Executor(exec) => {
-                let ca_rows = exec
-                    .read_user_scoped(actor, CA_GROUPS_SQL, &[(&uid, Type::INT8)])
-                    .await?;
-                let dir_rows = exec
-                    .read_user_scoped(actor, DIRECTORY_GROUPS_SQL, &[(&uid, Type::INT8)])
-                    .await?;
-                let dist_rows = exec
-                    .read_user_scoped(actor, DISTRIBUTION_GROUPS_SQL, &[(&uid, Type::INT8)])
-                    .await?;
-                parse_membership(&ca_rows, &dir_rows, &dist_rows)
-            }
-        }
+        let verified = setjoin_pg::mint::user(actor, Generation(1));
+        let mut tx = self.pool.begin_user_read(&verified).await?;
+        let ca_rows = tx.query(CA_GROUPS_SQL, &[(&uid, Type::INT8)]).await?;
+        let dir_rows = tx
+            .query(DIRECTORY_GROUPS_SQL, &[(&uid, Type::INT8)])
+            .await?;
+        let dist_rows = tx
+            .query(DISTRIBUTION_GROUPS_SQL, &[(&uid, Type::INT8)])
+            .await?;
+        tx.finish().await?;
+        parse_membership(&ca_rows, &dir_rows, &dist_rows)
     }
 
     /// Subscribe to `group_membership_changed` over `DB_DIRECT_DSN` using
@@ -526,10 +504,7 @@ impl GroupResolver {
                         let Some(event) = event else {
                             break;
                         };
-                        match event {
-                            ListenEvent::Notification(n) => self.on_notification(&n.payload),
-                            ListenEvent::ResyncRequired { .. } => self.invalidate_all(),
-                        }
+                        self.on_listen_event(event);
                     }
                 }
             }
@@ -633,8 +608,8 @@ fn parse_membership(
 }
 
 /// Direct user-scoped CA group lookup helper for `policy::store::resolve_scope`.
-pub(crate) async fn resolve_ca_groups_with_executor(
-    exec: &ScopedExecutor,
+pub(crate) async fn resolve_ca_groups(
+    pool: &AppPool,
     user_id: i64,
 ) -> Result<Vec<i64>, StatementFailure> {
     let actor = ActorId::new(user_id).map_err(|_| StatementFailure {
@@ -642,8 +617,9 @@ pub(crate) async fn resolve_ca_groups_with_executor(
         hint: None,
         message: "invalid user id for CA group resolution".into(),
     })?;
-    let rows = exec
-        .read_user_scoped(actor, CA_GROUPS_SQL, &[(&user_id, Type::INT8)])
+    let verified = setjoin_pg::mint::user(actor, Generation(1));
+    let rows = pool
+        .run_user_read_pipelined(&verified, CA_GROUPS_SQL, &[(&user_id, Type::INT8)])
         .await?;
     Ok(rows.iter().map(|r| r.get(0)).collect())
 }
@@ -698,8 +674,8 @@ mod tests {
 
     #[test]
     fn notification_payload_routing() {
-        let exec = ScopedExecutor::from_dsn("postgres://mail@127.0.0.1:1/nonexistent", 1).unwrap();
-        let resolver = GroupResolver::from_executor(exec);
+        let pool = AppPool::from_dsn("postgres://mail@127.0.0.1:1/nonexistent", 1).unwrap();
+        let resolver = GroupResolver::new(pool);
         let now = Instant::now();
         {
             let mut c = resolver.lock();

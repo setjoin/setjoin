@@ -1005,14 +1005,14 @@ async fn execute(
     } else {
         db.dsn.clone()
     };
-    let handler = JmapRoute(Arc::new(JmapCommands {
+    let handler = JmapRoute(Arc::new({ let __tx_app = exec.clone(); let __tx_worker = Some(ScopedExecutor::from_dsn(&worker_dsn, 1).map_err(|e| e.0)?); JmapCommands { tx_factory: crate::common::tx_factory_with(&__tx_app, &__tx_worker),
         services: Some(Arc::new(services)),
-        worker: Some(ScopedExecutor::from_dsn(&worker_dsn, 1).map_err(|e| e.0)?),
+        worker: __tx_worker,
         denylist: None,
-        exec: exec.clone(),
+        exec: __tx_app,
         keys,
         issuer: "mailserver".into(),
-    }));
+    } }));
     let routes = if recording.is_some() {
         // Recording: every request goes to frozen Go, none is served by Rust.
         RouteTable::proxy_all()

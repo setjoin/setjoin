@@ -214,7 +214,7 @@ impl<K: KeySource + 'static> Intercept for EventSourceRoute<K> {
                 None
             } else {
                 match setjoin_authz::policy_gate::lookup_primary_mailbox_lifecycle(
-                    &commands.exec,
+                    commands.tx_factory.app_pool(),
                     user,
                 )
                 .await
@@ -296,7 +296,7 @@ impl<K: KeySource + 'static> Intercept for EventSourceRoute<K> {
             let ping_secs = ping_duration.map_or(0, |d| d.as_secs());
             let mut initial = String::new();
             if let Some(scope) = &scope {
-                let tokens = super::push_tokens(&commands.exec, scope).await;
+                let tokens = super::push_tokens(&commands.tx_factory, scope).await;
                 let data = serde_json::json!({"@type":"StateChange","changed":{scope.mailbox().decimal():{"Email":tokens[0],"Mailbox":tokens[1],"Thread":tokens[2],"Calendar":tokens[3],"CalendarEvent":tokens[3],"Contact":tokens[4],"Task":tokens[5]}}});
                 initial = state_event(&data.to_string(), filter.as_ref()).unwrap_or_default();
             }
@@ -435,7 +435,7 @@ impl<K: KeySource + 'static> Intercept for EventSourceRoute<K> {
                             if auth.expires_at().is_none_or(|exp|jiff::Timestamp::now().as_second()>=exp){break}
                             let mut allowed=true;
                             if let Some(mb) = mailbox {
-                                allowed &= setjoin_authz::policy_gate::check_mailbox_lifecycle(&commands.exec, mb).await.unwrap_or(false);
+                                allowed &= setjoin_authz::policy_gate::check_mailbox_lifecycle(commands.tx_factory.app_pool(), user, mb).await.unwrap_or(false);
                             }
                             for channel in &channels {
                                 let app=if channel.starts_with("chat:"){Some("chat")}else if channel.starts_with("meet:"){Some("meet")}else if channel.starts_with("drive-"){Some("drive")}else{None};
@@ -522,7 +522,7 @@ impl<K: KeySource + 'static> Intercept for EventSourceRoute<K> {
                         }
                         if let Some(scope) = &scope {
                             for frame in
-                                super::push::state_frames(&commands.exec, scope, &batch).await
+                                super::push::state_frames(&commands.tx_factory, scope, &batch).await
                             {
                                 let formatted = if frame.starts_with("{\"@type\":\"StateChange\"") {
                                     state_event(&frame, filter.as_ref())

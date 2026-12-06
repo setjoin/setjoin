@@ -54,7 +54,7 @@ async fn native_routes(
     mutant: bool,
 ) -> RouteTable {
     let chain = Arc::new(setjoin_authz::auth_chain::Chain::default());
-    chain.reload(&exec).await.unwrap();
+    chain.reload(&exec.try_app_pool().unwrap()).await.unwrap();
     let route = setjoin_gateway::drive_native::NativeTokenRoute::new(
         exec.clone(),
         keys.clone(),
@@ -67,12 +67,16 @@ async fn native_routes(
     } else {
         RouteTable::proxy_all().with(route)
     };
-    routes.with(setjoin_gateway::drive::core::CoreRoute {
-        exec: exec.clone(),
-        worker: exec,
-        keys,
-        issuer: "mailserver".into(),
-        store: None,
+    routes.with({
+        let __tx_app = exec.clone();
+        setjoin_gateway::drive::core::CoreRoute {
+            tx_factory: crate::common::tx_factory_with(&__tx_app, &exec),
+            exec: __tx_app,
+            worker: exec,
+            keys,
+            issuer: "mailserver".into(),
+            store: None,
+        }
     })
 }
 async fn start(upstream: Option<std::net::SocketAddr>, routes: RouteTable) -> Server {
@@ -780,14 +784,20 @@ mod basic_tests {
             )
             .await?;
             let chain = Arc::new(setjoin_authz::auth_chain::Chain::default());
-            chain.reload(&exec).await.unwrap();
+            chain.reload(&exec.try_app_pool().unwrap()).await.unwrap();
             let threat = MockThreat::new(ThreatAction::Allow, std::time::Duration::ZERO);
+            let dsn = std::env::var("DB_WORKER_DSN")
+                .or_else(|_| std::env::var("TEST_DB_DSN"))
+                .unwrap_or_else(|_| std::env::var("DB_DSN").unwrap());
+            let worker = common::patient_exec(&dsn, 2)?;
+            let tx = common::tx_factory(&exec, Some(&worker));
             let route = setjoin_gateway::drive_native::NativeTokenRoute::new(
                 exec.clone(),
                 keys.clone(),
                 "mailserver".into(),
                 Some(&secret),
             )
+            .with_tx_factory(tx)
             .with_basic_auth(DavBasicAuth {
                 chain: Some(chain),
                 password_cache: Arc::new(setjoin_authz::basic::PasswordCache::new()),
@@ -867,14 +877,20 @@ mod basic_tests {
             .await?;
 
             let chain = Arc::new(setjoin_authz::auth_chain::Chain::default());
-            chain.reload(&exec).await.unwrap();
+            chain.reload(&exec.try_app_pool().unwrap()).await.unwrap();
             let threat = MockThreat::new(ThreatAction::Allow, std::time::Duration::ZERO);
+            let dsn = std::env::var("DB_WORKER_DSN")
+                .or_else(|_| std::env::var("TEST_DB_DSN"))
+                .unwrap_or_else(|_| std::env::var("DB_DSN").unwrap());
+            let worker = common::patient_exec(&dsn, 2)?;
+            let tx = common::tx_factory(&exec, Some(&worker));
             let route = setjoin_gateway::drive_native::NativeTokenRoute::new(
                 exec.clone(),
                 keys.clone(),
                 "mailserver".into(),
                 Some(&secret),
             )
+            .with_tx_factory(tx)
             .with_basic_auth(DavBasicAuth {
                 chain: Some(chain.clone()),
                 password_cache: Arc::new(setjoin_authz::basic::PasswordCache::new()),
@@ -933,7 +949,7 @@ mod basic_tests {
                 &[],
             )
             .await?;
-            chain.reload(&exec).await.unwrap();
+            chain.reload(&exec.try_app_pool().unwrap()).await.unwrap();
             let (status, www, _) =
                 send_auth(server.addr, Some(&basic_header(&email, app_token))).await?;
             assert_eq!(status, 401);
@@ -955,7 +971,7 @@ mod basic_tests {
                 &[],
             )
             .await?;
-            chain.reload(&exec).await.unwrap();
+            chain.reload(&exec.try_app_pool().unwrap()).await.unwrap();
             let no_threat = setjoin_gateway::drive_native::NativeTokenRoute::new(
                 exec,
                 keys,
@@ -983,7 +999,7 @@ mod basic_tests {
             )
             .await?;
             let chain = Arc::new(setjoin_authz::auth_chain::Chain::default());
-            chain.reload(&exec).await.unwrap();
+            chain.reload(&exec.try_app_pool().unwrap()).await.unwrap();
 
             for (action, delay) in [
                 (ThreatAction::Reject, std::time::Duration::ZERO),

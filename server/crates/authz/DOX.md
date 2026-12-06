@@ -121,14 +121,18 @@ uses `DAV_POLICY` (`Accept::AppPassword`, `GuestAppPasswords::Refuse`,
 
 - **`groups::GroupResolver` (`crates/authz/src/groups.rs`)** resolves all three
   strictly disjoint group namespaces (`CaGroupId`, `DirectoryGroupId`,
-  `DistributionGroupId` + `admin_scope_groups`) inside `UserTx<ReadOnly>` /
-  `read_user_scoped` (`app.current_user_id = user_id`), satisfying `FORCE RLS`
+  `DistributionGroupId` + `admin_scope_groups`) inside an `AppPool` user read
+  transaction (`app.current_user_id = user_id`), satisfying `FORCE RLS`
   on `user_group_members`, `directory_groups`, and `directory_group_members`
   (fixing `policy/store.rs:64`'s zero-row bug under `setjoin_app`). Uses a
   bounded LRU cache (4096 users, 60s TTL) with a short sync mutex never held
   across `.await`, fails closed (`GroupResolveError::Unavailable`), and
   subscribes to `V285`'s `group_membership_changed` channel (`user_id` or
   `all:true` -> `invalidate_all()`, subscribe-before-refresh on reconnect).
+- Gateway requests and IMAP/SMTP admission share the composition root's `TxFactory`.
+  `PolicyGate::from_tx_factory` uses its subscribed resolver and request pool.
+  Each request mints a fresh principal. A membership notification expires the cached
+  user, and reconnecting to the shared `ListenHub` clears all cached memberships.
 - **`policy::store::resolve_scope`** routes CA groups through `GroupResolver`
   and filters `admin_role_assignments` by `admin_assignment_active(eligible, activated_until)`
   (fixing `policy/store.rs:71`'s dormant JIT bug).

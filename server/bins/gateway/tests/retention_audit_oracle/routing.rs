@@ -32,15 +32,21 @@ fn adapter(
     setjoin_gateway::retention_audit::RetentionAuditRoute<setjoin_gateway::jmap::jwks::Jwks>,
     BoxError,
 > {
-    Ok(setjoin_gateway::retention_audit::RetentionAuditRoute {
-        exec: setjoin_pg::ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 2)
+    Ok({
+        let __tx_app =
+            setjoin_pg::ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 2)
+                .map_err(|e| e.0)?
+                .with_audit_keys("22".repeat(32), String::new());
+        let __tx_worker = setjoin_pg::ScopedExecutor::from_dsn(&db.dsn, 2)
             .map_err(|e| e.0)?
-            .with_audit_keys("22".repeat(32), String::new()),
-        worker: setjoin_pg::ScopedExecutor::from_dsn(&db.dsn, 2)
-            .map_err(|e| e.0)?
-            .with_audit_keys("22".repeat(32), String::new()),
-        keys: Arc::new(common::recovery_keys()),
-        issuer: "mailserver".into(),
+            .with_audit_keys("22".repeat(32), String::new());
+        setjoin_gateway::retention_audit::RetentionAuditRoute {
+            tx_factory: crate::common::tx_factory_with(&__tx_app, &__tx_worker),
+            exec: __tx_app,
+            worker: __tx_worker,
+            keys: Arc::new(common::recovery_keys()),
+            issuer: "mailserver".into(),
+        }
     })
 }
 async fn state(owner: &tokio_postgres::Client, a: &fixture::Account) -> Result<Value, BoxError> {

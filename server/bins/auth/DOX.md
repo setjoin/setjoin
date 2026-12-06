@@ -570,6 +570,11 @@ receipts, and zero added failure attempts after `#458` 5xx exclusion); the Go re
 
 ## Native HTTP threat admission (#349a, #349b)
 
+The Conditional Access listener also consumes `group_membership_changed` on its
+existing connection. Login policy checks see committed membership changes after
+outbox delivery, and resubscription clears the membership cache.
+
+
 `src/http_threat.rs` is Go's `threat.Middleware`. It runs in three stages:
 - `threat_stage`: mount check, OPTIONS, the 1 MiB / 15 s body read, and the username.
 - `threat_admit`: `Gate::decide_with`, Go's response bytes and the bounded refusal row (`Gate::refusal`).

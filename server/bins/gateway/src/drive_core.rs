@@ -6,6 +6,7 @@ pub struct CoreRoute<K: KeySource + 'static> {
     pub keys: Arc<K>,
     pub issuer: String,
     pub store: Option<Arc<crate::recovery_worker::S3Store>>,
+    pub tx_factory: setjoin_authz::principals::TxFactory,
 }
 impl<K: KeySource + 'static> Intercept for CoreRoute<K> {
     fn requires_session(&self, _req: &Request<Body>) -> bool {
@@ -62,12 +63,13 @@ impl<K: KeySource + 'static> Intercept for CoreRoute<K> {
         })
     }
     fn handle(&self, mut r: Request<Body>, c: RequestContext) -> BoxFuture<Response<Body>> {
-        let (exec, worker, keys, issuer, store) = (
+        let (exec, _worker, keys, issuer, store, factory) = (
             self.exec.clone(),
             self.worker.clone(),
             self.keys.clone(),
             self.issuer.clone(),
             self.store.clone(),
+            self.tx_factory.clone(),
         );
         let language = locale(r.headers());
         Box::pin(async move {
@@ -82,11 +84,6 @@ impl<K: KeySource + 'static> Intercept for CoreRoute<K> {
                 return problem(503, "service unavailable", None, &c, id);
             };
             let id = crate::jmap::reply::request_id(r.headers().get("x-request-id"), operation);
-            let Some(factory) =
-                crate::policy_composition::tx_factory_from_executors(&exec, Some(&worker))
-            else {
-                return problem(503, "service unavailable", None, &c, id);
-            };
             match setjoin_drive::feature_enabled(&factory, "feature.drive").await {
                 Ok(true) => {}
                 Ok(false) | Err(_) => return problem(404, "not found", None, &c, id),

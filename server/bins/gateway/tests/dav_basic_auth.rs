@@ -184,6 +184,7 @@ async fn spawn_gateway_with_runtime(
     non_dav_hits: Arc<AtomicUsize>,
 ) -> Result<RunningServer, BoxError> {
     let worker_exec = common::patient_exec(&db.dsn, 2)?;
+    let tx_factory = common::tx_factory(exec, Some(&worker_exec));
     let mut runtime = RuntimeAccess::new(exec.clone(), keys.clone(), "mailserver".into())
         .with_workers(worker_exec, WorkerDatabase::new(&db.dsn)?)
         .with_direct(db.direct.clone());
@@ -202,10 +203,13 @@ async fn spawn_gateway_with_runtime(
     };
     let caldav = CalDavRoute::new(exec.clone(), keys.clone(), "mailserver".into())
         .await
+        .with_tx_factory(tx_factory.clone())
         .with_basic_auth(basic.clone());
     let carddav = CardDavRoute::new(exec.clone(), keys.clone(), "mailserver".into())
+        .with_tx_factory(tx_factory.clone())
         .with_basic_auth(basic.clone());
     let drive = NativeTokenRoute::new(exec.clone(), keys, "mailserver".into(), Some(drive_secret))
+        .with_tx_factory(tx_factory)
         .with_basic_auth(basic);
 
     let routes = RouteTable::proxy_all()
@@ -353,7 +357,7 @@ async fn dav_and_drive_native_basic_auth_runtime_gates() -> Result<(), BoxError>
             )
             .await?;
         let chain = Arc::new(setjoin_authz::auth_chain::Chain::default());
-        chain.reload(&exec).await.unwrap();
+        chain.reload(&exec.try_app_pool().unwrap()).await.unwrap();
         let auth_ok = basic_header(&email, app_secret);
         let auth_bad = basic_header(&email, "wrong-password-123");
 

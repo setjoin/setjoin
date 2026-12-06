@@ -53,7 +53,8 @@ feature_toggles listener) and `conditional_access`. Subscribe before reload,
 notifications are authoritative-reload hints, reconnect waits 1–30 seconds and
 reconciles gaps. Feature subscription/reload is boot-critical; CA setup retries.
 Auth CA reload clears stale break-glass on errors; gateway keeps its own posture.
-Dropping Watchers aborts its owned tasks and direct connections.
+Dropping Watchers aborts its owned tasks and direct connections. Membership changes
+share the policy connection. Reconnection invalidates cached memberships.
 
 `AuthDenylist` is the auth process's positive-match snapshot, reconciled at boot
 and every 30 seconds, with failed reads retaining existing rows. No auth-process

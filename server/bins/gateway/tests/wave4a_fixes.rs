@@ -112,7 +112,7 @@ async fn booking_omitted_answers_stores_empty_object() -> Result<(), BoxError> {
     let result = async {
         let exec = make_exec(db.app.as_deref().unwrap_or(&db.dsn))?;
         let worker = make_exec(&db.dsn)?;
-        let route = CalendarRoute {
+        let route = CalendarRoute { tx_factory: crate::common::tx_factory_with(&exec, &worker),
             exec,
             worker,
             queue: Some(setjoin_pg::workers::WorkerDatabase::new(&db.dsn)?),
@@ -290,17 +290,21 @@ async fn migration_delete_stops_running_job_and_imap_source_decrypts() -> Result
             dialer,
             dispatcher: None,
         });
-        let route = MigrationRoute {
-            exec,
-            worker: worker.clone(),
-            keys: Arc::new(common::recovery_keys()),
-            issuer: "mailserver".into(),
-            encryption_key: root_key.into(),
-            public_host: "mail.test".into(),
-            runner: Some(Runner {
-                orchestrator: orch.clone(),
-                worker,
-            }),
+        let route = {
+            let __tx_worker = worker.clone();
+            MigrationRoute {
+                tx_factory: crate::common::tx_factory_with(&exec, &__tx_worker),
+                exec,
+                worker: __tx_worker,
+                keys: Arc::new(common::recovery_keys()),
+                issuer: "mailserver".into(),
+                encryption_key: root_key.into(),
+                public_host: "mail.test".into(),
+                runner: Some(Runner {
+                    orchestrator: orch.clone(),
+                    worker,
+                }),
+            }
         };
         let gw = Gateway::new(
             Config {

@@ -77,7 +77,7 @@ use setjoin_authz::{
 };
 use setjoin_conformance::{fixture, harness::Db};
 use setjoin_contracts::ids::MailboxId;
-use setjoin_pg::{AppPool, ScopedExecutor};
+use setjoin_pg::AppPool;
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeSet,
@@ -336,7 +336,6 @@ async fn group_resolver_all_three_namespaces_under_force_rls_and_listen_invalida
     let owner = db.connect().await.unwrap();
     let app_dsn = db.app.as_deref().unwrap_or(&db.dsn);
     let app_pool = AppPool::from_dsn(app_dsn, 4).unwrap();
-    let app_exec = ScopedExecutor::from_dsn(app_dsn, 4).unwrap();
 
     let a1 = fixture::account(&owner, "grp542-a1").await.unwrap();
     let a2 = fixture::account(&owner, "grp542-a2").await.unwrap();
@@ -563,7 +562,7 @@ async fn group_resolver_all_three_namespaces_under_force_rls_and_listen_invalida
         )
         .await
         .unwrap();
-    let engine = Engine::with_group_resolver(app_exec.clone(), resolver.clone());
+    let engine = Engine::with_group_resolver(app_pool.clone(), resolver.clone());
     let ca_res = engine
         .evaluate(PolicyContext {
             user_id: a1.user,
@@ -744,10 +743,9 @@ async fn principals_mailbox_lattice_revocation_and_admin_narrowest_scope_jit_sod
     let owner = db.connect().await.unwrap();
     let app_dsn = db.app.as_deref().unwrap_or(&db.dsn);
     let app_pool = AppPool::from_dsn(app_dsn, 4).unwrap();
-    let app_exec = ScopedExecutor::from_dsn(app_dsn, 4).unwrap();
-    let factory = TxFactory::new(app_pool);
+    let factory = TxFactory::new(app_pool.clone());
     let static_keys = Arc::new(StaticKeys::new());
-    let gate = PolicyGate::new(app_exec.clone(), static_keys.clone(), ISSUER);
+    let gate = PolicyGate::new(app_pool.clone(), static_keys.clone(), ISSUER);
 
     let alice = fixture::account(&owner, "pr542-alice").await.unwrap();
     let bob = fixture::account(&owner, "pr542-bob").await.unwrap();
@@ -1112,7 +1110,7 @@ async fn principals_mailbox_lattice_revocation_and_admin_narrowest_scope_jit_sod
         )
         .await
         .unwrap();
-    let ca_engine = Engine::new(app_exec.clone());
+    let ca_engine = Engine::new(factory.app_pool().clone());
     let dormant_res = ca_engine
         .evaluate(PolicyContext {
             user_id: admin.user,
@@ -1280,13 +1278,12 @@ async fn surface_matrix_enforces_revocation_lockdown_guest_entitlement_and_lifec
     let owner = db.connect().await.unwrap();
     let app_dsn = db.app.as_deref().unwrap_or(&db.dsn);
     let worker_dsn = std::env::var("DB_WORKER_DSN").unwrap_or_else(|_| db.dsn.clone());
-    let app_exec = ScopedExecutor::from_dsn(app_dsn, 4).unwrap();
     let app_pool = AppPool::from_dsn(app_dsn, 4).unwrap();
     let admin_pool = setjoin_pg::AdminWorkerPool::from_dsn(&worker_dsn, 2).unwrap();
     let factory = TxFactory::with_admin_pool(
         app_pool.clone(),
         admin_pool,
-        Arc::new(GroupResolver::new(app_pool)),
+        Arc::new(GroupResolver::new(app_pool.clone())),
     );
 
     let member = fixture::account(&owner, "mx542-member").await.unwrap();
@@ -1418,7 +1415,7 @@ async fn surface_matrix_enforces_revocation_lockdown_guest_entitlement_and_lifec
         allow: false,
         calls: AtomicUsize::new(0),
     });
-    let gate_stage0 = PolicyGate::new(app_exec.clone(), static_keys.clone(), ISSUER)
+    let gate_stage0 = PolicyGate::new(app_pool.clone(), static_keys.clone(), ISSUER)
         .with_edge_limiter(limiter.clone());
     let evil_hdrs = headers(&[("host", "mail.test"), ("origin", "https://evil.test")]);
     let mut csrf_req = base_req(
@@ -1473,8 +1470,7 @@ async fn surface_matrix_enforces_revocation_lockdown_guest_entitlement_and_lifec
 
     // DriveNativeToken rejects device-bound JWTs
     let ok_hdrs = headers(&[("host", "mail.test"), ("origin", "https://mail.test")]);
-    let gate = PolicyGate::new(app_exec.clone(), static_keys, ISSUER)
-        .with_tx_factory(factory.clone())
+    let gate = PolicyGate::from_tx_factory(factory.clone(), static_keys, ISSUER)
         .with_guest_allowlist(Arc::new(MockAllowlist))
         .with_attachment_secrets(vec![ATT_SECRET.to_vec()]);
     assert_eq!(
@@ -1539,12 +1535,12 @@ async fn surface_matrix_enforces_revocation_lockdown_guest_entitlement_and_lifec
         )
         .await
         .unwrap();
-    let _ = chain.reload(&app_exec).await;
-    let neg_gate = PolicyGate::new(app_exec.clone(), Arc::new(StaticKeys::new()), ISSUER)
-        .with_tx_factory(factory.clone())
-        .with_auth_chain(chain.clone())
-        .with_kerberos(Arc::new(MockKerberos(member_email.clone())))
-        .with_threat(threat.clone());
+    let _ = chain.reload(&app_pool).await;
+    let neg_gate =
+        PolicyGate::from_tx_factory(factory.clone(), Arc::new(StaticKeys::new()), ISSUER)
+            .with_auth_chain(chain.clone())
+            .with_kerberos(Arc::new(MockKerberos(member_email.clone())))
+            .with_threat(threat.clone());
     let neg_hdrs = headers(&[("authorization", "Negotiate YII="), ("host", "mail.test")]);
     assert!(neg_gate
         .admit(&base_req(
@@ -1651,14 +1647,7 @@ async fn surface_matrix_enforces_revocation_lockdown_guest_entitlement_and_lifec
         totp_account_password: TotpAccountPassword::Refuse,
     };
     assert_eq!(
-        basic::verify(
-            &app_exec,
-            &pw_cache,
-            "no-such-542@test.example",
-            "x",
-            p_acct
-        )
-        .await,
+        basic::verify(&factory, &pw_cache, "no-such-542@test.example", "x", p_acct).await,
         Verdict::Refused
     );
     assert_eq!(
@@ -1755,9 +1744,9 @@ async fn surface_matrix_enforces_revocation_lockdown_guest_entitlement_and_lifec
         loaded: AtomicBool::new(true),
         revoked_user: 0,
     });
-    let cae_gate = PolicyGate::new(app_exec.clone(), Arc::new(StaticKeys::new()), ISSUER)
-        .with_tx_factory(factory.clone())
-        .with_denylist(warm_denylist.clone());
+    let cae_gate =
+        PolicyGate::from_tx_factory(factory.clone(), Arc::new(StaticKeys::new()), ISSUER)
+            .with_denylist(warm_denylist.clone());
     assert!(cae_gate
         .admit(&base_req(
             ProtocolSurface::Http,
@@ -2037,9 +2026,14 @@ async fn phase546a_tx_factory_pool_separation_rbac_proof_effect_helpers_and_list
     let has_explicit_worker = explicit_worker_dsn.is_some();
     let worker_dsn = explicit_worker_dsn.unwrap_or_else(|| db.dsn.clone());
 
-    let app_pool = AppPool::from_dsn(app_dsn, 4).unwrap();
-    let admin_pool = AdminWorkerPool::from_dsn(&worker_dsn, 2).unwrap();
-    let app_exec = ScopedExecutor::from_dsn(app_dsn, 4).unwrap();
+    let enc_key = std::env::var("DB_ENCRYPTION_KEY").unwrap_or_else(|_| "22".repeat(32));
+    let hmac_key = std::env::var("AUDIT_HMAC_KEY").unwrap_or_else(|_| "33".repeat(32));
+    let app_pool = AppPool::from_dsn(app_dsn, 4)
+        .unwrap()
+        .with_audit_keys(enc_key.clone(), hmac_key.clone());
+    let admin_pool = AdminWorkerPool::from_dsn(&worker_dsn, 2)
+        .unwrap()
+        .with_audit_keys(enc_key, hmac_key);
     let groups = Arc::new(GroupResolver::new(app_pool.clone()));
 
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
@@ -2054,8 +2048,7 @@ async fn phase546a_tx_factory_pool_separation_rbac_proof_effect_helpers_and_list
     let factory = TxFactory::with_admin_pool(app_pool.clone(), admin_pool, groups.clone());
     assert!(factory.has_admin_worker_pool());
     let keys_546 = Arc::new(StaticKeys::new());
-    let gate = PolicyGate::new(app_exec.clone(), keys_546.clone(), ISSUER)
-        .with_tx_factory(factory.clone());
+    let gate = PolicyGate::from_tx_factory(factory.clone(), keys_546.clone(), ISSUER);
 
     let alice = fixture::account(&owner, "p546a-alice").await.unwrap();
     let admin = fixture::account(&owner, "p546a-admin").await.unwrap();
@@ -2385,8 +2378,8 @@ async fn phase546a_tx_factory_pool_separation_rbac_proof_effect_helpers_and_list
         .begin_admin_read(&audit_proof)
         .await
         .is_err());
-    let app_only_gate = PolicyGate::new(app_exec, Arc::new(StaticKeys::new()), ISSUER)
-        .with_tx_factory(app_only_factory);
+    let app_only_gate =
+        PolicyGate::from_tx_factory(app_only_factory, Arc::new(StaticKeys::new()), ISSUER);
     assert!(app_only_gate.begin_pre_auth_read().await.is_err());
 
     // 5. ListenHub group_membership_changed per-user invalidation on GroupResolver.
@@ -2479,11 +2472,9 @@ async fn agent_access_policy_gate_surface_matrix() {
         .unwrap_or_else(|| db.dsn.clone());
     let app_pool = AppPool::from_dsn(app_dsn, 4).unwrap();
     let admin_pool = AdminWorkerPool::from_dsn(&worker_dsn, 2).unwrap();
-    let app_exec = ScopedExecutor::from_dsn(app_dsn, 4).unwrap();
     let groups = Arc::new(GroupResolver::new(app_pool.clone()));
     let factory = TxFactory::with_admin_pool(app_pool, admin_pool, groups);
-    let gate = PolicyGate::new(app_exec, Arc::new(StaticKeys::new()), ISSUER)
-        .with_tx_factory(factory.clone());
+    let gate = PolicyGate::from_tx_factory(factory.clone(), Arc::new(StaticKeys::new()), ISSUER);
 
     let alice = fixture::account(&owner, "ag719-alice").await.unwrap();
     let guest = fixture::account(&owner, "ag719-guest").await.unwrap();
@@ -2727,11 +2718,10 @@ async fn agent_oauth_jwt_policy_gate_isolation() {
         .unwrap_or_else(|| db.dsn.clone());
     let app_pool = AppPool::from_dsn(app_dsn, 4).unwrap();
     let admin_pool = AdminWorkerPool::from_dsn(&worker_dsn, 2).unwrap();
-    let app_exec = ScopedExecutor::from_dsn(app_dsn, 4).unwrap();
     let groups = Arc::new(GroupResolver::new(app_pool.clone()));
     let factory = TxFactory::with_admin_pool(app_pool, admin_pool, groups);
     let keys = Arc::new(StaticKeys::new());
-    let gate = PolicyGate::new(app_exec, keys.clone(), ISSUER).with_tx_factory(factory.clone());
+    let gate = PolicyGate::from_tx_factory(factory.clone(), keys.clone(), ISSUER);
 
     let alice = fixture::account(&owner, "ao720-alice").await.unwrap();
     let grant_id: String = owner

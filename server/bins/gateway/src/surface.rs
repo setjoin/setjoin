@@ -86,6 +86,7 @@ pub struct SurfaceRoute<K: KeySource + 'static> {
     pub discovery: Option<Arc<crate::discovery::Discovery>>,
     /// Go registrations absent at startup fall through to this same root mux.
     pub fallback: Option<Arc<crate::catchall::CatchallRoute>>,
+    pub tx_factory: setjoin_authz::principals::TxFactory,
 }
 
 /// Wraps [`SurfaceRoute`] so profile-dependent handlers (`/.well-known/setjoin`,
@@ -118,6 +119,7 @@ impl<K: KeySource + 'static> Intercept for ReloadingSurfaceRoute<K> {
             health: self.inner.health.clone(),
             discovery: self.inner.discovery.clone(),
             fallback: self.inner.fallback.clone(),
+            tx_factory: self.inner.tx_factory.clone(),
         };
         route.handle(r, c)
     }
@@ -546,11 +548,7 @@ impl<K: KeySource + 'static> SurfaceRoute<K> {
                 )
             }
             Kind::Health => {
-                let outcome =
-                    match crate::policy_composition::tx_factory_from_executors(&self.exec, None) {
-                        Some(factory) => self.health.public(&factory).await,
-                        None => setjoin_static::health::Outcome::Internal,
-                    };
+                let outcome = self.health.public(&self.tx_factory).await;
                 match outcome {
                     setjoin_static::health::Outcome::Json { status, overall } => json(
                         status,
@@ -564,11 +562,7 @@ impl<K: KeySource + 'static> SurfaceRoute<K> {
                 }
             }
             Kind::Ready => {
-                let is_ready =
-                    match crate::policy_composition::tx_factory_from_executors(&self.exec, None) {
-                        Some(factory) => setjoin_static::health::ready(&factory).await,
-                        None => false,
-                    };
+                let is_ready = setjoin_static::health::ready(&self.tx_factory).await;
                 if is_ready {
                     json(200, "{\"status\":\"ok\"}\n", "no-store")
                 } else {
@@ -644,11 +638,7 @@ impl<K: KeySource + 'static> SurfaceRoute<K> {
                     .or_else(|| r.uri().authority().map(|a| a.as_str()))
                     .unwrap_or_default();
                 let domain = wellknown::autoconfig_domain(host);
-                let exists =
-                    match crate::policy_composition::tx_factory_from_executors(&self.exec, None) {
-                        Some(factory) => wellknown::local_domain_exists(&factory, &domain).await,
-                        None => false,
-                    };
+                let exists = wellknown::local_domain_exists(&self.tx_factory, &domain).await;
                 if exists {
                     Reply::new(
                         200,
@@ -725,6 +715,7 @@ impl<K: KeySource + 'static> Intercept for SurfaceRoute<K> {
             health: self.health.clone(),
             discovery: self.discovery.clone(),
             fallback: self.fallback.clone(),
+            tx_factory: self.tx_factory.clone(),
         };
         Box::pin(async move {
             // The nonce only seeds a fallback request ID; Go's middleware never fails here.

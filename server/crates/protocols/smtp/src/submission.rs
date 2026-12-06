@@ -22,7 +22,7 @@ use setjoin_authz::{
 use setjoin_mime as mime;
 use setjoin_pg::{
     workers::{WorkerConnection, WorkerDatabase},
-    ScopedExecutor, Type,
+    Type,
 };
 use setjoin_threat::{
     registry::{Closer, ProtocolSessionRegistry},
@@ -68,8 +68,6 @@ const CONTINUATION_CAP: usize = 8192;
 
 pub struct Submission {
     db: WorkerDatabase,
-    auth_exec: Option<ScopedExecutor>,
-    app_exec: Option<ScopedExecutor>,
     tx_factory: Option<TxFactory>,
     gate: Option<Arc<dyn ThreatGate>>,
     webhooks: Option<Arc<dyn AuthWebhooks>>,
@@ -86,13 +84,10 @@ pub struct Submission {
 impl Submission {
     /// `Unwired` threat policy mirrors Go's nil interceptor (fixtures only); the
     /// gateway refuses to activate a listener without the shared gate and
-    /// `TxFactory` (`with_app_executor` / `with_tx_factory`).
+    /// `TxFactory` (`with_tx_factory`).
     pub fn new(db: WorkerDatabase) -> Self {
-        let auth_exec = db.to_scoped_executor(8).ok();
         Self {
             db,
-            auth_exec,
-            app_exec: None,
             tx_factory: None,
             gate: None,
             webhooks: None,
@@ -106,24 +101,17 @@ impl Submission {
             passwords: setjoin_authz::basic::PasswordCache::new(),
         }
     }
-    /// Attach the constrained `DB_DSN` (`setjoin_app`) executor for `PolicyGate`
-    /// post-auth checks and derive `TxFactory` from its `AppPool` if not yet set.
-    pub fn with_app_executor(mut self, exec: ScopedExecutor) -> Self {
-        if self.tx_factory.is_none() {
-            self.tx_factory = exec.try_app_pool().map(TxFactory::new);
-        }
-        self.app_exec = Some(exec);
-        self
-    }
     /// Attach a shared capability-gated [`TxFactory`] backed by `AppPool`
-    /// (`setjoin_app`, `NOBYPASSRLS`) for principal minting and `SubmitCapability`.
+    /// (`setjoin_app`, `NOBYPASSRLS`) and encapsulated `AdminWorkerPool`
+    /// (`setjoin_worker`, `BYPASSRLS`) for pre-auth verification, principal
+    /// minting, and `SubmitCapability`.
     pub fn with_tx_factory(mut self, tx_factory: TxFactory) -> Self {
         self.tx_factory = Some(tx_factory);
         self
     }
-    /// Whether both the constrained app executor and `TxFactory` are wired.
+    /// Whether `TxFactory` is wired.
     pub fn tx_factory_wired(&self) -> bool {
-        self.app_exec.is_some() && self.tx_factory.is_some()
+        self.tx_factory.is_some()
     }
     /// The fixed hash an unknown/disabled account is verified against, in the
     /// crypto profile's algorithm (`setjoin_identity::login::dummy_hash`).
@@ -538,10 +526,10 @@ impl Submission {
             return c.reply(454, "4.7.0 Temporary authentication failure").await;
         };
         let run_dummy = !crate::mutants::on("smtp-no-dummy-hash");
-        let verdict = match self.auth_exec.as_ref().or(self.app_exec.as_ref()) {
-            Some(exec) => {
+        let verdict = match self.tx_factory.as_ref() {
+            Some(tx) => {
                 setjoin_authz::basic::verify_with_dummy(
-                    exec,
+                    tx,
                     &self.passwords,
                     email,
                     password,
@@ -678,13 +666,15 @@ impl Submission {
         user: i64,
         email: &str,
     ) -> Result<(Authorized, UserPrincipal), &'static str> {
-        let (Some(app_exec), Some(tx_factory)) = (self.app_exec.as_ref(), self.tx_factory.as_ref())
-        else {
+        let Some(tx_factory) = self.tx_factory.as_ref() else {
             return Err("5.7.0 Authentication verification unavailable");
         };
-        if let Err(denial) =
-            policy_gate::check_protocol_post_auth(app_exec, ProtocolSurface::SmtpSubmission, user)
-                .await
+        if let Err(denial) = policy_gate::check_protocol_post_auth(
+            tx_factory.app_pool(),
+            ProtocolSurface::SmtpSubmission,
+            user,
+        )
+        .await
         {
             return Err(match denial {
                 GateDenial::SessionRevoked => "5.7.0 Session revoked",
@@ -696,16 +686,18 @@ impl Submission {
                 _ => "5.7.0 Authentication verification unavailable",
             });
         }
-        let authorized = setjoin_authz::authorize_basic_member(app_exec, user, email.to_owned())
-            .await
-            .map_err(|refusal| match refusal {
-                Refusal::Revoked => "5.7.0 Session revoked",
-                Refusal::NoPrimaryMailbox | Refusal::MailboxBlocked => {
-                    "5.7.0 Mailbox access suspended"
-                }
-                Refusal::Guest | Refusal::GuestInactive => "5.7.0 Mail access disabled by policy",
-                _ => "5.7.0 Authentication verification unavailable",
-            })?;
+        let authorized = setjoin_authz::authorize_basic_member_on_pool(
+            tx_factory.app_pool(),
+            user,
+            email.to_owned(),
+        )
+        .await
+        .map_err(|refusal| match refusal {
+            Refusal::Revoked => "5.7.0 Session revoked",
+            Refusal::NoPrimaryMailbox | Refusal::MailboxBlocked => "5.7.0 Mailbox access suspended",
+            Refusal::Guest | Refusal::GuestInactive => "5.7.0 Mail access disabled by policy",
+            _ => "5.7.0 Authentication verification unavailable",
+        })?;
         let user_principal = tx_factory
             .mint_user_from_authorized(&authorized, client_ip)
             .await

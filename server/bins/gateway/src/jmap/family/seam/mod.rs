@@ -18,7 +18,7 @@
 //! code, selects the reducer-error projection ([`CALENDAR_A3_METHODS`]).
 //! `tests::family_files_use_only_the_seam` and
 //! `call::db::actor_arguments_are_seam_bound` enforce the rest.
-use setjoin_pg::{MailboxAuthContext, ScopedExecutor};
+use setjoin_pg::MailboxAuthContext;
 
 use super::Method;
 
@@ -184,7 +184,7 @@ impl ContinuitySigner {
 
 /// Everything a handler may use; built only from the verified request.
 pub(crate) struct Cx<'a> {
-    exec: &'a ScopedExecutor,
+    tx_factory: setjoin_authz::principals::TxFactory,
     services: Option<&'a crate::jmap::JmapServices>,
     primary: &'a MailboxAuthContext,
     user: i64,
@@ -199,7 +199,7 @@ pub(crate) struct Cx<'a> {
 
 impl<'a> Cx<'a> {
     pub(in crate::jmap) fn new(
-        exec: &'a ScopedExecutor,
+        tx_factory: setjoin_authz::principals::TxFactory,
         services: Option<&'a crate::jmap::JmapServices>,
         primary: &'a MailboxAuthContext,
         user: i64,
@@ -208,7 +208,7 @@ impl<'a> Cx<'a> {
         args: &'a str,
     ) -> Self {
         Self {
-            exec,
+            tx_factory,
             services,
             primary,
             user,
@@ -252,7 +252,7 @@ impl<'a> Cx<'a> {
 
     /// Go `toggles.IsEnabled`; `None` when the registry state is unreadable.
     pub(crate) async fn toggle(&self, key: &str) -> Option<bool> {
-        crate::jmap::gates::toggle_state(self.exec, key).await
+        crate::jmap::gates::toggle_state(self.tx_factory.app_pool(), key).await
     }
 
     pub(in crate::jmap::family) async fn app_allowed(&self) -> bool {

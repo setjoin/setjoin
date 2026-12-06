@@ -85,6 +85,7 @@ async fn a_stalled_database_forwards_to_go_within_the_bound() {
     let token = format!("{h}.{p}.{}", URL_SAFE_NO_PAD.encode(sig.to_bytes()));
 
     let route = JmapRoute(Arc::new(JmapCommands {
+        tx_factory: crate::common::tx_factory_with(&exec, &None::<setjoin_pg::ScopedExecutor>),
         services: None,
         worker: None,
         denylist: None,

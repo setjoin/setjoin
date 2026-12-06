@@ -615,12 +615,28 @@ mod tests {
             MailboxId::new(2).expect("mailbox"),
             Generation(1),
         );
-        let cx = Cx::new(&exec, None, &auth, 1, 2, &TESTS[0], "[1]");
+        let cx = Cx::new(
+            setjoin_authz::principals::TxFactory::new(exec.app_pool()),
+            None,
+            &auth,
+            1,
+            2,
+            &TESTS[0],
+            "[1]",
+        );
         assert_eq!(
             serve(&cx, "c1", "s").await,
             "{\"sessionState\":\"s\",\"methodResponses\":[[\"error\",{\"type\":\"urn:ietf:params:jmap:error:invalidArguments\",\"status\":400,\"detail\":\"args must be a JSON object\"},\"c1\"]]}\n"
         );
-        let cx = Cx::new(&exec, None, &auth, 1, 2, &TESTS[0], "null");
+        let cx = Cx::new(
+            setjoin_authz::principals::TxFactory::new(exec.app_pool()),
+            None,
+            &auth,
+            1,
+            2,
+            &TESTS[0],
+            "null",
+        );
         assert_eq!(
             serve(&cx, "c1", "s").await,
             "{\"sessionState\":\"s\",\"methodResponses\":[[\"Test/get\",{\"a\":1},\"c1\"]]}\n"
@@ -644,12 +660,28 @@ mod tests {
             ready: always,
             run: run_created,
         };
-        let cx = Cx::new(&exec, None, &auth, 1, 2, &CREATED, "{}");
+        let cx = Cx::new(
+            setjoin_authz::principals::TxFactory::new(exec.app_pool()),
+            None,
+            &auth,
+            1,
+            2,
+            &CREATED,
+            "{}",
+        );
         assert_eq!(
             serve(&cx, "c1", "s").await,
             "{\"sessionState\":\"s\",\"methodResponses\":[[\"Test/set\",{\"created\":{\"b\\u003c\":{\"id\":\"2\"},\"a\":{\"id\":\"1\"}}},\"c1\"]],\"createdIds\":{\"a\":\"1\",\"b\\u003c\":\"2\"}}\n"
         );
-        let cx = Cx::new(&exec, None, &auth, 1, 2, &SET_METHOD, "null");
+        let cx = Cx::new(
+            setjoin_authz::principals::TxFactory::new(exec.app_pool()),
+            None,
+            &auth,
+            1,
+            2,
+            &SET_METHOD,
+            "null",
+        );
         assert_eq!(
             serve(&cx, "c1", "s").await,
             "{\"sessionState\":\"s\",\"methodResponses\":[[\"Test/set\",{\"created\":{\"c1\":{\"id\":\"19000001\"}}},\"c1\"]],\"createdIds\":{\"c1\":\"19000001\"}}\n"
@@ -700,7 +732,15 @@ mod tests {
             Generation(1),
         );
         let get_method = find("Continuity/get").expect("Continuity/get");
-        let cx = Cx::new(&exec, None, &auth, 1, 2, get_method, "{}");
+        let cx = Cx::new(
+            setjoin_authz::principals::TxFactory::new(exec.app_pool()),
+            None,
+            &auth,
+            1,
+            2,
+            get_method,
+            "{}",
+        );
         assert_eq!(
             serve(&cx, "c1", "s").await,
             "{\"sessionState\":\"s\",\"methodResponses\":[[\"error\",{\"type\":\"urn:ietf:params:jmap:error:forbidden\",\"status\":500,\"detail\":\"client continuity receipts are disabled\"},\"c1\"]]}\n"
