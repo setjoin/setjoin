@@ -25,27 +25,21 @@ pub async fn runtime_tx_factory(
     hub: Option<&ListenHub>,
     stop: watch::Receiver<bool>,
 ) -> Result<(TxFactory, Option<JoinHandle<()>>), String> {
-    let resolver = GroupResolver::new(app.clone());
-    let (groups, listener) = match hub {
-        Some(hub) => {
-            let groups = Arc::new(resolver);
-            let listener = groups
-                .clone()
-                .subscribe_listen_hub(hub, stop)
-                .await
-                .map_err(|e| format!("subscribe GroupResolver to ListenHub: {e}"))?;
-            (groups, Some(listener))
-        }
-        None => (
-            Arc::new(resolver.with_limits(0, std::time::Duration::ZERO)),
-            None,
-        ),
+    let Some(hub) = hub else {
+        let factory = TxFactory::without_listener(app, worker.map(WorkerPool::admin_pool));
+        return Ok((factory, None));
     };
+    let groups = Arc::new(GroupResolver::new(app.clone()));
+    let listener = groups
+        .clone()
+        .subscribe_listen_hub(hub, stop)
+        .await
+        .map_err(|e| format!("subscribe GroupResolver to ListenHub: {e}"))?;
     let factory = match worker {
         Some(pool) => TxFactory::with_admin_pool(app, pool.admin_pool(), groups),
         None => TxFactory::with_group_resolver(app, groups),
     };
-    Ok((factory, listener))
+    Ok((factory, Some(listener)))
 }
 
 /// Configuration inputs for [`PolicyRuntime::build`].
@@ -488,19 +482,24 @@ mod tests {
             r#"INSERT INTO conditional_access_policies(name, priority, enabled, state, scope_type, scope_target, conditions, actions) VALUES('gateway675-restricted-group', -675, true, 'on', 'group', $1, '{}', '{"action":"block"}') RETURNING id"#,
             &[&group_id.to_string()],
         ).await.unwrap().get(0);
-        let request_blocked = || async {
-            let gate = PolicyGate::from_tx_factory(
-                runtime.tx_factory().clone(),
-                Arc::new(TestKeys::new()),
-                TEST_ISSUER,
-            );
-            match gate.admit(&req).await {
-                Ok(_) => false,
-                Err(GateDenial::PolicyBlocked { .. }) => true,
-                Err(other) => panic!("unexpected gateway admission decision: {other:?}"),
+        let standalone_factory = TxFactory::without_listener(
+            runtime.tx_factory().app_pool().clone(),
+            Some(runtime.worker_pool().admin_pool()),
+        );
+        let request_blocked = |factory: TxFactory| {
+            let req = &req;
+            async move {
+                let gate =
+                    PolicyGate::from_tx_factory(factory, Arc::new(TestKeys::new()), TEST_ISSUER);
+                match gate.admit(req).await {
+                    Ok(_) => false,
+                    Err(GateDenial::PolicyBlocked { .. }) => true,
+                    Err(other) => panic!("unexpected gateway admission decision: {other:?}"),
+                }
             }
         };
-        assert!(!request_blocked().await);
+        assert!(!request_blocked(standalone_factory.clone()).await);
+        assert!(!request_blocked(runtime.tx_factory().clone()).await);
 
         let since_intent_id: i64 = owner
             .query_one(
@@ -519,8 +518,12 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            !request_blocked().await,
+            !request_blocked(runtime.tx_factory().clone()).await,
             "the warmed resolver is shared before the outbox drains"
+        );
+        assert!(
+            request_blocked(standalone_factory.clone()).await,
+            "standalone admission must observe the group addition before notification"
         );
         // Wave 2.1 (#548): app_notify writes notify_intents; flush the queued
         // group_membership_changed intent since this unit test does not spawn NotifyIntentDrain.
@@ -553,7 +556,7 @@ mod tests {
         }
 
         tokio::time::timeout(Duration::from_secs(5), async {
-            while !request_blocked().await {
+            while !request_blocked(runtime.tx_factory().clone()).await {
                 tokio::time::sleep(Duration::from_millis(25)).await;
             }
         })
@@ -570,8 +573,12 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            request_blocked().await,
+            request_blocked(runtime.tx_factory().clone()).await,
             "removal waits for cache invalidation"
+        );
+        assert!(
+            !request_blocked(standalone_factory).await,
+            "standalone admission must observe the group removal before notification"
         );
         let disconnected: bool = owner.query_one(
             "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname=current_database() AND application_name=$1",
@@ -579,7 +586,7 @@ mod tests {
         ).await.unwrap().get(0);
         assert!(disconnected);
         tokio::time::timeout(Duration::from_secs(5), async {
-            while request_blocked().await {
+            while request_blocked(runtime.tx_factory().clone()).await {
                 tokio::time::sleep(Duration::from_millis(25)).await;
             }
         })

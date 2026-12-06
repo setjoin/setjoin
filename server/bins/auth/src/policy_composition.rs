@@ -106,7 +106,6 @@ impl<K: KeySource + 'static> PolicyRuntime<K> {
         }
 
         let admin_pool = worker_pool.admin_pool();
-        let groups = Arc::new(GroupResolver::new(app_pool.clone()));
 
         let listen_hub = match existing_hub {
             Some(hub) => Some(hub),
@@ -119,19 +118,24 @@ impl<K: KeySource + 'static> PolicyRuntime<K> {
             },
         };
 
-        let group_listener = if let Some(hub) = &listen_hub {
-            Some(
-                groups
-                    .clone()
-                    .subscribe_listen_hub(hub, stop)
-                    .await
-                    .map_err(|e| format!("subscribe auth GroupResolver to ListenHub: {e}"))?,
+        let (tx_factory, group_listener) = if let Some(hub) = &listen_hub {
+            let groups = Arc::new(GroupResolver::new(app_pool.clone()));
+            let listener = groups
+                .clone()
+                .subscribe_listen_hub(hub, stop)
+                .await
+                .map_err(|e| format!("subscribe auth GroupResolver to ListenHub: {e}"))?;
+            (
+                TxFactory::with_admin_pool(app_pool.clone(), admin_pool, groups),
+                Some(listener),
             )
         } else {
-            None
+            (
+                TxFactory::without_listener(app_pool.clone(), Some(admin_pool)),
+                None,
+            )
         };
-
-        let tx_factory = TxFactory::with_admin_pool(app_pool.clone(), admin_pool, groups.clone());
+        let groups = tx_factory.group_resolver().clone();
         let policy_gate = Arc::new(PolicyGate::from_tx_factory(
             tx_factory.clone(),
             keys,
@@ -245,6 +249,64 @@ mod tests {
         rls_check: RlsCheck::PrepareAndExplain,
         audit: SqlAuditPosture::Standard,
     };
+
+    #[tokio::test]
+    async fn auth_policy_runtime_without_listener_resolves_current_membership() {
+        let Some(db) = Db::for_case("auth_policy_runtime_without_listener") else {
+            return;
+        };
+        let owner = db.connect().await.unwrap();
+        let app = db.app.as_deref().unwrap_or(&db.dsn);
+        let worker = std::env::var("DB_WORKER_DSN").unwrap_or_else(|_| db.dsn.clone());
+        let (_stop_tx, stop_rx) = watch::channel(false);
+        let runtime = PolicyRuntime::build(
+            PolicyRuntimeConfig::new(app, &worker, "https://auth.546a.test"),
+            Arc::new(EmptyKeys),
+            None,
+            stop_rx,
+        )
+        .await
+        .unwrap();
+        assert!(runtime.listen_hub().is_none());
+
+        let account = fixture::account(&owner, "auth675-no-listener")
+            .await
+            .unwrap();
+        let group_id = 954602_i64;
+        let resolver = runtime.tx_factory().group_resolver();
+        let is_member = || async {
+            resolver
+                .resolve(account.user)
+                .await
+                .unwrap()
+                .ca_group_ids()
+                .contains(&group_id)
+        };
+        assert!(!is_member().await);
+        owner
+            .execute(
+                "INSERT INTO user_group_members (group_id, user_id) VALUES ($1, $2)",
+                &[&group_id, &account.user],
+            )
+            .await
+            .unwrap();
+        assert!(
+            is_member().await,
+            "auth must observe an addition without LISTEN"
+        );
+        owner
+            .execute(
+                "DELETE FROM user_group_members WHERE group_id=$1 AND user_id=$2",
+                &[&group_id, &account.user],
+            )
+            .await
+            .unwrap();
+        assert!(
+            !is_member().await,
+            "auth must observe a removal without LISTEN"
+        );
+        fixture::remove(&owner, &account).await.unwrap();
+    }
 
     #[tokio::test]
     async fn auth_policy_runtime_boots_and_runs_private_pre_auth_read() {

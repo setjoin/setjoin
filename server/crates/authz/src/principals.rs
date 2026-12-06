@@ -1130,13 +1130,19 @@ pub struct TxFactory {
 }
 
 impl TxFactory {
-    /// Construct a `TxFactory` with its own bounded-LRU [`GroupResolver`] and
-    /// no cross-tenant [`AdminWorkerPool`] (admin/pre-auth paths fail closed).
+    /// Construct an app-only factory without a membership listener.
     pub fn new(pool: AppPool) -> Self {
-        let groups = Arc::new(GroupResolver::new(pool.clone()));
+        Self::without_listener(pool, None)
+    }
+
+    /// Construct a runtime factory without a membership listener. Each admission
+    /// reads the current group memberships from the request pool.
+    pub fn without_listener(pool: AppPool, admin_pool: Option<AdminWorkerPool>) -> Self {
+        let groups =
+            Arc::new(GroupResolver::new(pool.clone()).with_limits(0, std::time::Duration::ZERO));
         Self {
             pool,
-            admin_pool: None,
+            admin_pool,
             groups,
         }
     }

@@ -410,24 +410,18 @@ pub fn start_with_trust_cache_and_tx(
                 if !enc.is_empty() || !hmac.is_empty() {
                     app_pool = app_pool.with_audit_keys(enc.clone(), hmac.clone());
                 }
-                let groups = Arc::new(setjoin_authz::groups::GroupResolver::new(app_pool.clone()));
-                match worker_dsn.as_deref().filter(|v| !v.is_empty()) {
+                let admin_pool = match worker_dsn.as_deref().filter(|v| !v.is_empty()) {
                     Some(w_dsn) => {
                         let mut wp = setjoin_pg::WorkerPool::from_dsn(w_dsn, 4)
                             .map_err(|e| format!("SMTP submission DB_WORKER_DSN: {e}"))?;
                         if !enc.is_empty() || !hmac.is_empty() {
                             wp = wp.with_audit_keys(enc, hmac);
                         }
-                        setjoin_authz::principals::TxFactory::with_admin_pool(
-                            app_pool,
-                            wp.admin_pool(),
-                            groups,
-                        )
+                        Some(wp.admin_pool())
                     }
-                    None => {
-                        setjoin_authz::principals::TxFactory::with_group_resolver(app_pool, groups)
-                    }
-                }
+                    None => None,
+                };
+                setjoin_authz::principals::TxFactory::without_listener(app_pool, admin_pool)
             }
         };
         let mut server = Submission::new(db.clone())

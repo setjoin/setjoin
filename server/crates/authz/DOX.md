@@ -133,6 +133,8 @@ uses `DAV_POLICY` (`Accept::AppPassword`, `GuestAppPasswords::Refuse`,
   `PolicyGate::from_tx_factory` uses its subscribed resolver and request pool.
   Each request mints a fresh principal. A membership notification expires the cached
   user, and reconnecting to the shared `ListenHub` clears all cached memberships.
+  Without a listener, auth, gateway and standalone IMAP/SMTP use
+  `TxFactory::without_listener` to read memberships on every admission.
 - **`policy::store::resolve_scope`** routes CA groups through `GroupResolver`
   and filters `admin_role_assignments` by `admin_assignment_active(eligible, activated_until)`
   (fixing `policy/store.rs:71`'s dormant JIT bug).
