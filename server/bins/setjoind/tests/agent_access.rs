@@ -3411,6 +3411,26 @@ async fn agent_pending_action_confirmation_flow_724() {
 
     let (s3_addr, _) = spawn_agent_mock_s3(std::collections::HashMap::new()).await;
 
+    // The same operator policy applies to Alice's Agent token and human confirmation.
+    // The committed MMDB resolves the fixture client at 203.0.113.5 to US.
+    let original_ca: bool = owner
+        .query_one(
+            "SELECT enabled FROM feature_toggles WHERE key = 'feature.conditional_access'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    let geo_policies: Vec<i64> = owner
+        .query(
+            r#"INSERT INTO conditional_access_policies(priority, name, state, scope_type, scope_target, conditions, actions)
+               VALUES (-680, 'agent724 allow US', 'on', 'user', $1, '{"country_in":["US"]}', '{"action":"allow"}'),
+                      (-679, 'agent724 require US', 'on', 'user', $1, '{}', '{"action":"block"}')
+               RETURNING id"#,
+            &[&alice_uid.to_string()],
+        )
+        .await.unwrap().iter().map(|row| row.get(0)).collect();
+
     let tmp = tempfile::tempdir().expect("tempdir");
     let cfg_path = common::temp_config_file(tmp.path());
     let (notify_path, notify_sock) = common::bind_notify_socket(tmp.path());
@@ -3425,6 +3445,12 @@ async fn agent_pending_action_confirmation_flow_724() {
         .env("DB_DIRECT_DSN", &app_dsn)
         .env("CONFIG_PATH", &cfg_path)
         .env("NOTIFY_SOCKET", &notify_path)
+        .env("GATEWAY_TRUSTED_PROXIES", "127.0.0.1/32")
+        .env(
+            "GEOIP_DB_PATH",
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../tests/conformance/authzgates/us.mmdb"),
+        )
         .env("GATEWAY_LISTEN", http_addr.to_string())
         .env("LISTEN_ADDR", "0.0.0.0:1")
         .env("JWT_SECRET", JWT_SECRET)
@@ -3439,7 +3465,10 @@ async fn agent_pending_action_confirmation_flow_724() {
     let mut proc = common::OwnedChild::spawn(&mut cmd);
     common::wait_notify(&notify_sock, &mut proc, "READY=1", Duration::from_secs(20));
 
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert("x-forwarded-for", "203.0.113.5".parse().unwrap());
     let client = reqwest::Client::builder()
+        .default_headers(headers)
         .timeout(Duration::from_secs(10))
         .build()
         .expect("http client");
@@ -3474,6 +3503,14 @@ async fn agent_pending_action_confirmation_flow_724() {
         false,
     )
     .await;
+
+    owner
+        .execute(
+            "UPDATE feature_toggles SET enabled = TRUE WHERE key = 'feature.conditional_access'",
+            &[],
+        )
+        .await
+        .unwrap();
 
     // 1. MCP mail_send stages PendingAgentAction and returns -32042 URL-mode elicitation.
     let mcp_send: Value = client
@@ -4012,6 +4049,20 @@ async fn agent_pending_action_confirmation_flow_724() {
         .execute(
             "UPDATE feature_toggles SET enabled = FALSE WHERE key = 'feature.agent_access'",
             &[],
+        )
+        .await
+        .unwrap();
+    owner
+        .execute(
+            "DELETE FROM conditional_access_policies WHERE id = ANY($1)",
+            &[&geo_policies],
+        )
+        .await
+        .unwrap();
+    owner
+        .execute(
+            "UPDATE feature_toggles SET enabled = $1 WHERE key = 'feature.conditional_access'",
+            &[&original_ca],
         )
         .await
         .unwrap();

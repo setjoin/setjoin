@@ -857,7 +857,7 @@ async fn build_with_keys<K: KeySource + 'static>(
         keys: keys.clone(),
         issuer: issuer.clone(),
         production: push.production,
-        denylist: Some(policy_runtime.denylist().clone()),
+        policy_gate: policy_runtime.policy_gate().clone(),
         auth_authority: auth_authority.clone(),
         drive_store: Some(Arc::new(crate::recovery_worker::S3Store::from_env()?)),
     };
