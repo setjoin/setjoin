@@ -773,14 +773,22 @@ db_case!(tokens_go_rejects_are_left_to_go, |e| {
     assert!(!e.is_read(msg).await && !e.is_read(e.b.inbox_only).await);
 });
 
-db_case!(guest_claim_and_guest_satellite_both_defer_to_go, |e| {
+db_case!(guest_claim_and_guest_satellite_denied_natively, |e| {
     let args = format!(r#""filter":{{"inMailbox":"{}"}}"#, e.a.inbox);
     let body = list_body(e.a.mailbox, &args);
     let member = e.token(e.a.user, |_| {});
     assert_eq!(e.post(&member, &body).await.0, 200, "member control");
     let guest = e.token(e.a.user, |claims| claims["acct"] = json!("guest"));
-    let (status, _, hit) = e.post(&guest, &body).await;
-    assert_eq!((status, hit), (404, false), "guest claim denied natively");
+    let (status, resp_body, hit) = e.post(&guest, &body).await;
+    assert_eq!(
+        (status, hit),
+        (401, false),
+        "guest claim without satellite denied natively"
+    );
+    let problem: serde_json::Value =
+        serde_json::from_str(&resp_body).expect("401 response should be JSON problem body");
+    assert_eq!(problem["status"], 401, "401 problem status");
+    assert_eq!(problem["title"], "Unauthorized", "401 problem title");
 
     // Deliberately inconsistent legacy data makes the satellite check
     // discriminating: the token claims member and the mailbox exists.

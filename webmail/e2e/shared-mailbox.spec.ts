@@ -59,6 +59,23 @@ async function composeAndSend(
   await page.mouse.move(0, 0); // toast hygiene (e2e/AGENTS.md rule 6)
 }
 
+async function aliceComposeAndSend(
+  parentPage: Page,
+  opts: Parameters<typeof composeAndSend>[1],
+): Promise<void> {
+  // Isolate Alice's inbox in its own page and close it before switching the
+  // shared context's auth cookies, so an old inbox tab cannot poll after logout.
+  const alicePage = await parentPage.context().newPage();
+  try {
+    await loginAsUser(alicePage); // alice (project storageState — cheap no-op re-check)
+    await alicePage.getByRole('navigation', { name: 'Main navigation' }).getByRole('button', { name: 'Mail' }).click();
+    await expect(alicePage).toHaveURL(/inbox/);
+    await composeAndSend(alicePage, opts);
+  } finally {
+    await alicePage.close();
+  }
+}
+
 /** Grant `granteeEmail` `permission` on the caller (alice)'s own mailbox via
  *  the real /api/me/sharing/delegates API — the #13 binding contract's "API
  *  arrange" step. Returns the grantee's userId (mailbox_delegates row key,
@@ -111,18 +128,16 @@ test.describe('Shared-mailbox use surface @user', () => {
     page,
     request,
   }) => {
-    // Exercise both real send-undo flows using the supported five-second preference.
-    await page.addInitScript(() => localStorage.setItem('sj-undo-window', '5'));
+    // Exercise both real send-undo flows using the supported five-second preference
+    // across both Alice's isolated arrange page and the delegate's page.
+    await page.context().addInitScript(() => localStorage.setItem('sj-undo-window', '5'));
     const readSubject = `E2E shared-mailbox read ${ts}`;
     const sendAsSubject = `E2E shared-mailbox send-as ${ts}`;
     const fileName = `shared-e2e-${ts}.txt`;
 
     // ── Arrange: alice sends herself→admin a message WITH a real attachment
     // (lands in alice's Sent — one of the 4 shared-context views admin will see). ──
-    await loginAsUser(page); // alice (project storageState — cheap no-op re-check)
-    await page.getByRole('navigation', { name: 'Main navigation' }).getByRole('button', { name: 'Mail' }).click();
-    await expect(page).toHaveURL(/inbox/);
-    await composeAndSend(page, {
+    await aliceComposeAndSend(page, {
       to: TEST_USERS.admin.email,
       subject: readSubject,
       body: 'Attachment round-trip for the shared-mailbox e2e.',
@@ -225,10 +240,7 @@ test.describe('Shared-mailbox use surface @user', () => {
   test('read-only grant: compose/reply/forward render disabled with a tooltip', async ({ page, request }) => {
     const subject = `E2E shared-mailbox read-only ${ts}`;
 
-    await loginAsUser(page); // alice
-    await page.getByRole('navigation', { name: 'Main navigation' }).getByRole('button', { name: 'Mail' }).click();
-    await expect(page).toHaveURL(/inbox/);
-    await composeAndSend(page, {
+    await aliceComposeAndSend(page, {
       to: TEST_USERS.alice.email, // arbitrary peer (self); keeps this spec bob-free
       subject,
       body: 'Read-only shared-mailbox danger-state check.',
