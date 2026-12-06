@@ -4,6 +4,7 @@
 
 -- validate_password: checks password against configured complexity requirements.
 -- Returns JSONB: {"valid": true} or {"valid": false, "error": "reason"}
+-- audit: READ_ONLY
 CREATE OR REPLACE FUNCTION validate_password(
   p_password     TEXT,
   p_is_admin     BOOL DEFAULT FALSE
@@ -60,6 +61,7 @@ $$ LANGUAGE plpgsql STABLE;
 
 -- mfa_status: checks MFA enforcement policy for a given user.
 -- Returns JSONB with enforcement status, user's MFA methods, and required action.
+-- audit: READ_ONLY
 CREATE OR REPLACE FUNCTION mfa_status(
   p_user_id BIGINT
 ) RETURNS JSONB AS $$
@@ -89,7 +91,7 @@ BEGIN
 
   -- Read enforcement policy
   v_enforcement_mode := COALESCE((SELECT value->>0 FROM system_config WHERE key = 'mfa_enforcement_mode'), 'required');
-  v_feature_enabled  := COALESCE((SELECT enabled FROM feature_toggles WHERE key = 'feature.require_mfa'), true);
+  v_feature_enabled  := COALESCE((SELECT enabled FROM feature_toggles WHERE key = 'feature.require_mfa'), false);
 
   -- User is exempt or already has MFA
   IF v_mfa_exempt THEN

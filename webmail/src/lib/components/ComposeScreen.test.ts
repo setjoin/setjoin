@@ -79,16 +79,11 @@ function closeCompose() {
 	composeStore.reset();
 }
 
-function setAssist(enabled: boolean) {
-	// Drives the effectiveCaps derived store (assist gate) via the raw session payload.
-	jmapSession.set({ effectiveCapabilities: { features: { assist: enabled } } } as never);
-}
-
 function setExternalLabels(enabled: boolean) {
 	jmapSession.set({
 		effectiveCapabilities: {
 			apps: {},
-			features: { assist: false, bundles: false, external_labels: enabled },
+			features: { external_labels: enabled },
 		},
 	} as never);
 }
@@ -498,17 +493,8 @@ describe('ComposeScreen', () => {
 		});
 	});
 
-	describe('Assist panel (feature.assist gate)', () => {
-		it('does not render the Assist section when feature.assist is false', () => {
-			setAssist(false);
-			openCompose();
-			render(ComposeScreen);
-			expect(screen.queryByText('Assist')).toBeNull();
-			expect(screen.queryByText('Draft it')).toBeNull();
-		});
-
-		it('renders four Assist action buttons when feature.assist is true', async () => {
-			setAssist(true);
+	describe('Assist panel (always enabled)', () => {
+		it('renders four Assist action buttons by default', async () => {
 			openCompose();
 			render(ComposeScreen);
 			await tick();
@@ -520,7 +506,6 @@ describe('ComposeScreen', () => {
 		});
 
 		it('Assist action buttons are enabled when not busy', async () => {
-			setAssist(true);
 			openCompose();
 			render(ComposeScreen);
 			await tick();
@@ -532,7 +517,6 @@ describe('ComposeScreen', () => {
 
 		it('runs Assist with the subject and restores controls after completion', async () => {
 			vi.mocked(assistComplete).mockResolvedValueOnce('A concise draft');
-			setAssist(true);
 			openCompose({ subject: 'Quarterly update' });
 			render(ComposeScreen);
 			await fireEvent.click(await screen.findByText('Draft it'));

@@ -19,9 +19,8 @@ INSERT INTO messages(id,mailbox_id,folder_id,message_id,subject,from_addr,body_t
 VALUES(898101,:shared_mb,get_tag_id('Inbox',:shared_mb),'<comment-1@mk.test>',
   'Comment item','sender@example.test','public MIME body',100,'comment-thread-1','s3://comment-1',statement_timestamp(),false);
 
-SELECT throws_ok(format($q$SELECT mail_comment_get(%s,%s,'comment-thread-1',NULL,100)$q$,:shared_mb,:read_user),
-  'BZ300',NULL,'private comments fail closed while OFF');
-UPDATE feature_toggles SET enabled=true WHERE key IN ('feature.shared_mail_work','feature.shared_mail_comments');
+SELECT is(feature_registry_classify('feature.shared_mail_comments'),'unknown',
+  'feature.shared_mail_comments retired in V311');
 
 SELECT gen_random_uuid() AS comment_op \gset
 SELECT mail_comment_set(:shared_mb,:send_user,'comment-thread-1',:'comment_op',0,

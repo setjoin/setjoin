@@ -691,7 +691,7 @@ impl Delivery {
                     if let Ok(score) = batch
                         .lock()
                         .await
-                        .score(user, &data, enabled("feature.spam_model_batch_load"))
+                        .score(user, &data, true)
                         .await
                     {
                         if score > 0.7 {

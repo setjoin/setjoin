@@ -9,8 +9,7 @@
 // - Wire enums stay scoped exactly as E1 shipped them: `any` for refresh,
 //   `always` for attachments.
 //
-// Pure module: the page wires the loaders/savers; OFF-gate default keeps every
-// existing surface unchanged.
+// The page binds this controller to the authenticated device projection.
 export const AUTOMATIC_NETWORK_VALUES = ['never', 'unmetered', 'any'] as const;
 export type E5AutomaticNetworkPref = (typeof AUTOMATIC_NETWORK_VALUES)[number];
 
@@ -29,7 +28,6 @@ export interface E5EffectivePrefs {
 	backgroundAllowed: boolean;
 	automaticNetwork: E5AutomaticNetworkPref;
 	attachmentPrefetch: E5AttachmentPrefetchPref;
-	opportunisticRequiresCharging: boolean;
 }
 
 /** Server-provided source/reason per narrowed field (admin preview shape). */
@@ -100,14 +98,12 @@ export function createE5SettingsController(initial: E5RequestedPrefs = {
 		 * deviceId is the REAL lifecycle identity (native secure store
 		 * 'device_id') or null when this client has none (plain browser) —
 		 * never a placeholder constant. */
-		bindAccount(accountId: string, deviceId: string | null): boolean {
+		bindAccount(accountId: string | null, deviceId: string | null): boolean {
 			if (boundAccountId === accountId && boundDeviceId === deviceId) return false;
-			const firstBinding = boundAccountId === null;
 			boundAccountId = accountId;
 			boundDeviceId = deviceId;
 			generation += 1; // in-flight responses are now stale
 			status = { kind: 'idle' };
-			if (firstBinding) return true; // keep any pre-binding acknowledged snapshot
 			acknowledged = null;
 			draft = { ...initial };
 			return true;

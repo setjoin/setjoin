@@ -106,15 +106,6 @@ async fn run_case(case: Case) -> Result<(), common::BoxError> {
     };
     let _serial = common::recovery::SERIAL.lock().await;
     let owner = db.connect().await?;
-    let flag = "feature.client_recovery_ingest";
-    let previous = owner
-        .query_typed(
-            "SELECT enabled FROM feature_toggles WHERE key=$1",
-            &[(&flag, Type::TEXT)],
-        )
-        .await?;
-    let previous = previous.first().map(|row| row.get::<_, bool>(0));
-    owner.query_typed("INSERT INTO feature_toggles (key,enabled) VALUES ($1,true) ON CONFLICT (key) DO UPDATE SET enabled=true", &[(&flag, Type::TEXT)]).await?;
     let account = fixture::account(&owner, "recovery-list").await?;
     let foreign = if matches!(case, Case::Foreign) {
         Some(fixture::account(&owner, "recovery-foreign").await?)
@@ -149,12 +140,13 @@ async fn run_case(case: Case) -> Result<(), common::BoxError> {
             let doc = doc.clone();
             Box::pin(async move { Ok(doc) })
         }));
+        let denylist = common::loaded_denylist(&db).await?;
         let route = RecoveryRoute(Arc::new({ let __tx_app = setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).map_err(|e| e.0)?; let __tx_worker = setjoin_pg::WorkerPool::from_dsn(&db.dsn, 4).map_err(|e| e.0)?; RecoveryCommands { tx_factory: crate::common::tx_factory_with(&__tx_app, &__tx_worker),
             exec: __tx_app,
             worker_exec: __tx_worker,
             keys: jwks,
             issuer: "mailserver".into(),
-            denylist: None,
+            denylist: Some(denylist),
             control_plane_ready: true,
             store: None,
         } }));
@@ -279,23 +271,5 @@ async fn run_case(case: Case) -> Result<(), common::BoxError> {
         common::remove_blob_account(&owner, other).await?;
     }
     common::remove_blob_account(&owner, &account).await?;
-    match previous {
-        Some(enabled) => {
-            owner
-                .query_typed(
-                    "UPDATE feature_toggles SET enabled=$2 WHERE key=$1",
-                    &[(&flag, Type::TEXT), (&enabled, Type::BOOL)],
-                )
-                .await?;
-        }
-        None => {
-            owner
-                .query_typed(
-                    "DELETE FROM feature_toggles WHERE key=$1",
-                    &[(&flag, Type::TEXT)],
-                )
-                .await?;
-        }
-    }
     result
 }

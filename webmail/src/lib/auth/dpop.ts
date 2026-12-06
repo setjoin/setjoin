@@ -25,9 +25,10 @@ export interface DpopKey {
 	 * whose proof lacks it. r2 defect 1: the historical ath-less browser
 	 * shape turned every legitimate cookie-session possession
 	 * begin/finish into a 401. Omitted only when no access token is known to
-	 * the page (pre-login, or an unbound token).
+	 * the page (pre-login, or an unbound token). Packaged Electron supplies
+	 * its session cookie's digest directly so the cookie stays in main.
 	 */
-	sign: (htm: string, htu: string, ath?: string) => Promise<string>;
+	sign: (htm: string, htu: string, token?: string | { hash: string }) => Promise<string>;
 }
 
 // ── Access-token retention for the ath claim ────────────────────────────────
@@ -295,7 +296,7 @@ export function recoverAccessTokenForProofs(signal?: AbortSignal): Promise<strin
 }
 
 function signer(privateKey: CryptoKey, jwk: JsonWebKey): DpopKey['sign'] {
-	return async (htm: string, htu: string, ath?: string): Promise<string> => {
+	return async (htm, htu, token): Promise<string> => {
 		const header = { typ: 'dpop+jwt', alg: 'ES256', jwk: publicJwkForCnf(jwk) };
 		const payload: Record<string, unknown> = {
 			htm,
@@ -303,9 +304,9 @@ function signer(privateKey: CryptoKey, jwk: JsonWebKey): DpopKey['sign'] {
 			iat: Math.floor(Date.now() / 1000),
 			jti: crypto.randomUUID()
 		};
-		if (ath !== undefined) {
-			payload.ath = bufferToBase64url(
-				await crypto.subtle.digest('SHA-256', new TextEncoder().encode(ath))
+		if (token !== undefined) {
+			payload.ath = typeof token === 'object' ? token.hash : bufferToBase64url(
+				await crypto.subtle.digest('SHA-256', new TextEncoder().encode(token))
 			);
 		}
 		const enc = (o: unknown) =>

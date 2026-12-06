@@ -253,9 +253,12 @@ pub(super) fn session_worker() -> Result<Option<(Arc<SessionDenylist>, String)>,
             "setjoin-gateway: RUST_WORKERS_ON contains retired worker `tls-ticket-keys` (#560); ignoring (rustls now manages TLS session tickets in-process; run upgrade.sh refresh-gateway-env to clean config.env)"
         );
     }
-    if !names.contains(&"session-denylist-refresh") {
+    let Some(_) = std::env::var("DB_DSN")
+        .ok()
+        .filter(|dsn| !dsn.is_empty())
+    else {
         return Ok(None);
-    }
+    };
     let direct = std::env::var("DB_DIRECT_DSN")
         .ok()
         .filter(|dsn| !dsn.is_empty())

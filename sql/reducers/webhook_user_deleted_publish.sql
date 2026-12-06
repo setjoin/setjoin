@@ -1,6 +1,7 @@
 -- Enroll one approved user.deleted fact inside the owning delete transaction.
 -- Subject identity is selected from database authority, never accepted from an
 -- unverified request shape. OFF is an exact no-op for rolling compatibility.
+-- audit: EXEMPT internal webhook outbox publication helper invoked inside owning audited mutation
 CREATE OR REPLACE FUNCTION webhook_user_deleted_publish(
   p_actor_user_id bigint,
   p_subject_user_id bigint
@@ -10,10 +11,6 @@ DECLARE
   v_subject_user_id bigint;
   v_event_id text;
 BEGIN
-  IF NOT COALESCE((SELECT enabled FROM feature_toggles
-                    WHERE key='feature.webhook_publication_outbox'),false) THEN
-    RETURN false;
-  END IF;
 
   IF p_actor_user_id IS NULL OR NOT admin_can_manage(p_actor_user_id,p_subject_user_id) THEN
     RAISE EXCEPTION 'webhook publication subject is not manageable'

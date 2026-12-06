@@ -1,3 +1,4 @@
+-- audit: READ_ONLY
 CREATE OR REPLACE FUNCTION mail_draft_get(
   p_mailbox_id bigint,
   p_actor_user_id bigint,
@@ -6,9 +7,6 @@ CREATE OR REPLACE FUNCTION mail_draft_get(
 SET search_path=pg_catalog,public AS $$
 DECLARE v_state bigint; v_list jsonb;
 BEGIN
-  IF NOT COALESCE((SELECT enabled FROM feature_toggles WHERE key='feature.shared_mail_drafts'),false) THEN
-    RAISE EXCEPTION 'shared mail drafts are disabled' USING ERRCODE='BZ300';
-  END IF;
   IF NOT mail_work_can_read(p_mailbox_id,p_actor_user_id) OR COALESCE(cardinality(p_ids),0)>256 THEN
     RAISE EXCEPTION 'shared mailbox not found' USING ERRCODE='BZ006';
   END IF;

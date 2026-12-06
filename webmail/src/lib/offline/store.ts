@@ -39,14 +39,15 @@ export interface OfflineStore {
 	commitMailPage?: CommitMailPage;
 	/** Staged step admission reserves the longest resumable checkpoint before writes. */
 	reservePageCheckpoint?(checkpoint: SyncCheckpoint): void;
-	init(): Promise<void>;
+	init(assertActive?: () => void): Promise<void>;
 	isOpen(): Promise<boolean>;
 	upsertMessage(m: StoredMessage): Promise<void>;
 	getMessage(id: string): Promise<StoredMessage | null>;
 	listByReceivedDesc(limit: number, offset?: number): Promise<StoredMessage[]>;
+	listExpiredMessageIds?(cutoffMs: number, limit: number): Promise<string[]>;
 	deleteOutOfWindow(cutoffMs: number): Promise<number>;
 	/** Single-id evict (messages+tags+bodies+fts) — #3 delta destroyed-ids. */
-	deleteMessage(id: string): Promise<void>;
+	deleteMessage(id: string, expiredBefore?: number): Promise<void>;
 	// F1 + F4: column-level LWW merge of an inbound server delta. Updates ONLY the
 	// fields in `changed`, never a whole-record overwrite; applies ONLY if
 	// serverVersion >= the row's watermark AND only for columns NOT in dirtyFields

@@ -224,8 +224,8 @@ async fn lost_reply(kind: &str, cut: commit::CommitCut) {
     let exec =
         setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 2).unwrap();
     let keys = common::fixture_keyset();
-    let proof =
-        setjoin_identity::session::Session::verify(&token, Some(&keys), None, "mailserver").unwrap();
+    let proof = setjoin_identity::session::Session::verify(&token, Some(&keys), None, "mailserver")
+        .unwrap();
     let committed = cut == commit::CommitCut::AfterCommit;
     let auth_db = setjoin_pg::AuthDb::app_only(exec);
     assert_eq!(
@@ -238,7 +238,8 @@ async fn lost_reply(kind: &str, cut: commit::CommitCut) {
     foreign["uid"] = json!(b.user);
     let foreign = sign(&foreign);
     let foreign =
-        setjoin_identity::session::Session::verify(&foreign, Some(&keys), None, "mailserver").unwrap();
+        setjoin_identity::session::Session::verify(&foreign, Some(&keys), None, "mailserver")
+            .unwrap();
     assert!(
         !setjoin_identity::webauthn::lookup_operation(&auth_db, &foreign, op, operation)
             .await

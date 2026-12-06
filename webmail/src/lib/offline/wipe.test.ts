@@ -204,10 +204,10 @@ describe('installCapsHandler: capsChanged → offline state', () => {
 	it('bootstraps watermark + allowed from initial caps fetch on mount (not just on push)', async () => {
 		const mockFetch = vi.fn().mockResolvedValue({
 			ok: true,
-			json: async () => ({
+			json: async () => ({ effectiveCapabilities: { offline: {
 				allowed: true, watermark: true, approvalState: 'approved',
 				maxOfflineDays: 30, wipeOnLogout: 'admin_default', requireApproval: false,
-			}),
+			} } }),
 		});
 		const off = installCapsHandler({
 			fetch: mockFetch as unknown as typeof fetch,
@@ -218,17 +218,17 @@ describe('installCapsHandler: capsChanged → offline state', () => {
 		expect(offline.watermarkEnabled).toBe(true);
 		expect(offline.capsAllowed).toBe(true);
 		expect(mockFetch).toHaveBeenCalledOnce(); // one call on mount, before any push
-		expect(mockFetch).toHaveBeenCalledWith('/api/user/offline/caps', { credentials: 'include' });
+		expect(mockFetch).toHaveBeenCalledWith('/.well-known/jmap', { credentials: 'include' });
 		off();
 	});
 
 	it('applies allowed + watermark from caps payload on capsChanged', async () => {
 		const mockFetch = vi.fn().mockResolvedValue({
 			ok: true,
-			json: async () => ({
+			json: async () => ({ effectiveCapabilities: { offline: {
 				allowed: true, watermark: true, approvalState: 'approved',
 				maxOfflineDays: 30, wipeOnLogout: 'admin_default', requireApproval: false,
-			}),
+			} } }),
 		});
 		const off = installCapsHandler({
 			fetch: mockFetch as unknown as typeof fetch,
@@ -245,10 +245,10 @@ describe('installCapsHandler: capsChanged → offline state', () => {
 	it('sets watermarkEnabled false when watermark field absent', async () => {
 		const mockFetch = vi.fn().mockResolvedValue({
 			ok: true,
-			json: async () => ({
+			json: async () => ({ effectiveCapabilities: { offline: {
 				allowed: true, approvalState: 'approved',
 				maxOfflineDays: 7, wipeOnLogout: 'never', requireApproval: false,
-			}),
+			} } }),
 		});
 		const off = installCapsHandler({
 			fetch: mockFetch as unknown as typeof fetch,

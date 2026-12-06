@@ -14,12 +14,23 @@
 //! `IMAP_MAX_CONNS` (500) and `IMAP_PER_USER_MAX_CONNS` (10) per listener as in
 //! Go's `imap.max_conns`/`imap.per_user_max_conns`, and the certificate pair
 //! `IMAP_TLS_CERT_FILE`/`IMAP_TLS_KEY_FILE` (fallback `TLS_CERT_FILE`/`TLS_KEY_FILE`).
-use setjoin_imap::{AuthWebhooks, Server, ThreatGate, ThreatPolicy, WebhookPolicy};
-use std::{path::PathBuf, sync::Arc};
+use setjoin_imap::{
+    AuthWebhooks, ProtocolSessionRegistry, Server, ThreatGate, ThreatPolicy, WebhookPolicy,
+};
+use std::{
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+};
 use tokio::{net::TcpListener, sync::watch};
 
 pub struct ImapRuntime {
     listeners: Vec<(Arc<Server>, TcpListener)>,
+    app_pool: setjoin_pg::AppPool,
+    registry: Arc<ProtocolSessionRegistry>,
+    org_enabled: Arc<AtomicBool>,
     revocations: Arc<setjoin_authz::session_denylist::SessionDenylist>,
     direct: String,
     listen_hub: Option<setjoin_pg::ListenHub>,
@@ -133,6 +144,8 @@ pub fn start_with_tx_factory(
             setjoin_authz::principals::TxFactory::without_listener(app_pool, admin_pool)
         }
     };
+    let app_pool = tx_factory.app_pool().clone();
+    let org_enabled = Arc::new(AtomicBool::new(true));
     let build = |tls: Option<&(PathBuf, PathBuf)>, implicit: bool| -> Result<Server, String> {
         let server = Server::new(
             tx_factory.clone(),
@@ -140,6 +153,7 @@ pub fn start_with_tx_factory(
             WebhookPolicy::Wired(Arc::new(AuthEvents(webhooks.clone()))),
         )
         .with_session_registry(registry.clone())
+        .with_org_enabled(org_enabled.clone())
         .with_max_connections(max_conns)
         .with_per_user_max(per_user);
         let server = match (tls, implicit) {
@@ -177,10 +191,39 @@ pub fn start_with_tx_factory(
     }
     Ok(Some(ImapRuntime {
         listeners,
+        app_pool,
+        registry,
+        org_enabled,
         revocations,
         direct,
         listen_hub: None,
     }))
+}
+
+async fn refresh_imap_switch(
+    pool: &setjoin_pg::AppPool,
+    org_enabled: &AtomicBool,
+    registry: &ProtocolSessionRegistry,
+) {
+    if let Ok(rows) = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        pool.run_public_read_pipelined(
+            "SELECT enabled FROM feature_toggles WHERE key = 'feature.imap'",
+            &[],
+        ),
+    )
+    .await
+    .and_then(|r| Ok(r.ok()))
+    {
+        if let Some(enabled) =
+            rows.and_then(|r| r.first().and_then(|row| row.try_get::<_, bool>(0).ok()))
+        {
+            org_enabled.store(enabled, Ordering::Release);
+            if !enabled {
+                registry.evict_all();
+            }
+        }
+    }
 }
 
 impl ImapRuntime {
@@ -194,6 +237,7 @@ impl ImapRuntime {
         // A cold registry cannot reject already-revoked password sessions.
         // Retry bounded snapshots before polling any listener, and let shutdown
         // cancel both an in-flight read and the retry delay.
+        refresh_imap_switch(&self.app_pool, &self.org_enabled, &self.registry).await;
         loop {
             if *stop.borrow() {
                 return;
@@ -212,6 +256,54 @@ impl ImapRuntime {
             }
         }
         let mut tasks = tokio::task::JoinSet::new();
+        let mut switch_stop = stop.clone();
+        let switch_exec = self.app_pool.clone();
+        let switch_flag = self.org_enabled.clone();
+        let switch_reg = self.registry.clone();
+        let switch_hub = self.listen_hub.clone();
+        let switch_direct = self.direct.clone();
+        tasks.spawn(async move {
+            let mut sub = match &switch_hub {
+                Some(hub) => hub.subscribe("config_changed").await.ok(),
+                None => None,
+            };
+            let mut direct_listener = if sub.is_none() && !switch_direct.is_empty() {
+                setjoin_pg::workers::DirectListener::connect(&switch_direct, "config_changed")
+                    .await
+                    .ok()
+            } else {
+                None
+            };
+            let mut ticks = tokio::time::interval(std::time::Duration::from_secs(30));
+            ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    _ = switch_stop.changed() => break,
+                    msg = async {
+                        if let Some(s) = &mut sub {
+                            s.recv().await.map(|ev| match ev {
+                                setjoin_pg::listen_hub::ListenEvent::Notification(n) => n.payload,
+                                setjoin_pg::listen_hub::ListenEvent::ResyncRequired { .. } => String::new(),
+                            })
+                        } else if let Some(l) = &mut direct_listener {
+                            l.recv().await.map(|n| n.payload().to_owned())
+                        } else {
+                            std::future::pending::<Option<String>>().await
+                        }
+                    } => {
+                        if msg.is_some() {
+                            refresh_imap_switch(&switch_exec, &switch_flag, &switch_reg).await;
+                        } else {
+                            sub = None;
+                            direct_listener = None;
+                        }
+                    }
+                    _ = ticks.tick() => {
+                        refresh_imap_switch(&switch_exec, &switch_flag, &switch_reg).await;
+                    }
+                }
+            }
+        });
         let mut revoked_stop = stop.clone();
         let hub = self.listen_hub;
         tasks.spawn(async move {

@@ -145,7 +145,7 @@ async fn all_transport_security_features_start_the_real_worker_on_its_worker_cre
     let result = std::panic::AssertUnwindSafe(async {
         // Boot must lock/upgrade global secrets. Grant that narrow authority
         // while keeping the request role unable to mutate the worker queue.
-        owner.batch_execute(&format!("BEGIN; CREATE ROLE {request_role} LOGIN PASSWORD 'gofree-boot-test'; GRANT USAGE ON SCHEMA public TO {request_role}; GRANT SELECT ON ALL TABLES IN SCHEMA public TO {request_role}; GRANT UPDATE ON system_config TO {request_role}; GRANT INSERT ON health_history TO {request_role}; GRANT USAGE ON ALL SEQUENCES IN SCHEMA public TO {request_role}; GRANT EXECUTE ON FUNCTION boot_config_secret_apply(jsonb) TO {request_role}; COMMIT")).await.unwrap();
+        owner.batch_execute(&format!("BEGIN; CREATE ROLE {request_role} LOGIN PASSWORD 'gofree-boot-test'; GRANT USAGE ON SCHEMA public TO {request_role}; GRANT SELECT ON ALL TABLES IN SCHEMA public TO {request_role}; GRANT UPDATE ON system_config TO {request_role}; GRANT INSERT ON health_history TO {request_role}; GRANT USAGE ON ALL SEQUENCES IN SCHEMA public TO {request_role}; GRANT EXECUTE ON FUNCTION boot_config_secret_apply(jsonb) TO {request_role}; GRANT EXECUTE ON FUNCTION public.feature_registry_classify(text) TO {request_role}; COMMIT")).await.unwrap();
         role_created = true;
         let mut request_dsn = reqwest::Url::parse(&db.dsn).unwrap();
         request_dsn.set_username(&request_role).unwrap();

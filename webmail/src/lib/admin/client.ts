@@ -1,6 +1,7 @@
 // Admin REST API client
-import { httpRequest } from "$lib/http";
+import { httpRequest, typedFetch } from "$lib/http";
 import { adminEdgeClient, toEdgeProblemError, type components } from "$lib/edge/client";
+import type { EffectiveCapabilitiesPayload } from "$lib/types/jmap";
 import { problemDetail } from "$lib/errors";
 import type { Recipient } from "$lib/types/delivery";
 import { adminFetch } from "./transport";
@@ -3479,6 +3480,9 @@ export interface OfflinePolicy {
   enabled: boolean;
   max_offline_days: number;
   require_approval: boolean;
+  background_sync_allowed: boolean;
+  automatic_network_max: "never" | "unmetered" | "any";
+  attachment_prefetch_max: "never" | "unmetered" | "always";
   wipe_on_logout: "always" | "admin_default" | "never";
   priority: number;
   updated_at?: string;
@@ -3504,6 +3508,9 @@ export interface OfflinePolicyInput {
   enabled: boolean;
   max_offline_days: number;
   require_approval: boolean;
+  background_sync_allowed: boolean;
+  automatic_network_max: "never" | "unmetered" | "any";
+  attachment_prefetch_max: "never" | "unmetered" | "always";
   wipe_on_logout: "always" | "admin_default" | "never";
   priority: number;
 }
@@ -3553,11 +3560,11 @@ export async function adminOfflineSetEnabled(enabled: boolean): Promise<void> {
 
 // User-facing: opt this device into offline mail (surfaces it in the admin pending queue).
 // ponytail: uses httpRequest (not adminFetch) — this is a user endpoint, not admin.
-export async function offlineOptIn(optIn: boolean): Promise<void> {
-  await httpRequest("/api/user/offline/opt-in", {
-    method: "POST",
+export async function offlineOptIn(optIn: boolean): Promise<{ effectiveCapabilities: EffectiveCapabilitiesPayload }> {
+  return typedFetch("/api/user/offline/sync-preferences", {
+    method: "PUT",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ opt_in: optIn }),
+    body: JSON.stringify({ optIn }),
     loginRedirect: "/login",
   });
 }

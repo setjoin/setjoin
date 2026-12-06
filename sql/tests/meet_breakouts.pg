@@ -15,6 +15,7 @@
 -- statement returns, so it stays visible for the rest of this file once any
 -- breakout reducer has run.
 BEGIN;
+UPDATE feature_toggles SET enabled = true WHERE key = 'meet.guest_access';
 SELECT plan(78);
 SELECT set_config('app.capture_notify', 'on', true);
 

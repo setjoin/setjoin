@@ -23,6 +23,11 @@ import { parseError, translateWithFallback, type TransportError } from '$lib/err
 import { touRemediation } from '$lib/stores/touRemediation';
 import { riskRemediation } from '$lib/stores/riskRemediation';
 import { peekDpopKey, peekDpopKeySync, accessTokenForProofs, recoverAccessTokenForProofs } from '$lib/auth/dpop';
+import { downloadAttachmentRange, attachmentMintPath } from '$lib/offline/attachmentRange';
+import { getNative } from '$lib/native';
+import type { AttachmentTransferBridge } from '$lib/native/types';
+import { isNativeMailReadPath } from '$lib/native/mailRead';
+import { logger } from '$lib/logger';
 import { captureDraftSnapshotBeforeRedirect } from '$lib/stores/draftRecovery';
 
 export type { TransportError };
@@ -58,6 +63,8 @@ function copyTransportMeta(target: Error, source: unknown): Error {
 export const DEFAULT_TIMEOUT_MS = 30000;
 
 export interface HttpOptions extends Omit<RequestInit, 'signal'> {
+	/** An absolute receipt source must still belong to this gateway when main admits the request. */
+	nativeReceiptOrigin?: string;
 	/** Caller AbortSignal, merged with the internal timeout controller. */
 	signal?: AbortSignal | null;
 	/** Override the timeout (ms). Defaults to {@link DEFAULT_TIMEOUT_MS}. */
@@ -217,6 +224,7 @@ function asDpopRecoveryError(err: unknown): (Error & { reason: string }) | null 
 export async function httpRequest(input: string, opts: HttpOptions = {}): Promise<Response> {
 	const {
 		signal: externalSignal,
+		nativeReceiptOrigin,
 		timeoutMs = DEFAULT_TIMEOUT_MS,
 		loginRedirect = '/?reason=session_expired',
 		unauthorizedMessage = translateWithFallback('errors.session_expired', 'Session expired — please log in again'),
@@ -250,6 +258,7 @@ export async function httpRequest(input: string, opts: HttpOptions = {}): Promis
 		// replays it ONCE after re-deriving the ath source — proofs are
 		// single-use, so the replay RE-SIGNS with the recovered token rather
 		// than reusing the refused proof.
+		const nativeRead = typeof location !== 'undefined' && location.protocol === 'file:' && isNativeMailReadPath(input);
 		let proofSigned = false;
 		const wireFetch = (headers: HeadersInit | undefined): Promise<Response> =>
 			fetch(input, {
@@ -296,6 +305,18 @@ export async function httpRequest(input: string, opts: HttpOptions = {}): Promis
 		// returned promise IS the fetch promise, byte-identical in timing to the
 		// pre-r3 inline `await fetch(...)`.
 		const sendOnce = (): Promise<Response> => {
+			if (nativeRead) {
+				const method = (init.method ?? 'GET').toUpperCase();
+				return withNativeMailSession(input, method, effectiveSignal, async (transfer, id, origin, proof) => {
+					if (!transfer.mailRead) throw new Error('native mail transport unavailable');
+					const headers = new Headers(init.headers);
+					if (proof) { headers.set('DPoP', proof); proofSigned = true; }
+					const reply = await transfer.mailRead(id, origin, {
+						path: input, method, headers: Object.fromEntries(headers), body: typeof init.body === 'string' ? init.body : undefined,
+					});
+					return new Response(reply.bytes, { status: reply.status, headers: reply.headers });
+				}, nativeReceiptOrigin);
+			}
 			if (typeof location !== 'undefined') {
 				const sync = peekDpopKeySync();
 				if (sync !== undefined) return sync ? signedFetch(sync) : wireFetch(init.headers);
@@ -347,9 +368,10 @@ export async function httpRequest(input: string, opts: HttpOptions = {}): Promis
 			// session endpoint answered "no session") leaves the original 401
 			// to the normal handling below: there the session is genuinely
 			// dead, so the redirect is correct.
-			let recovered: string | null;
+			let recovered: boolean;
 			try {
-				recovered = await recoverAccessTokenForProofs(effectiveSignal);
+				// Native retries re-read the current HttpOnly cookie digest from main.
+				recovered = nativeRead || !!await recoverAccessTokenForProofs(effectiveSignal);
 			} catch (err) {
 				const recovery = asDpopRecoveryError(err);
 				// Cancellation identity wins: the effective signal carries the
@@ -481,6 +503,46 @@ export async function typedFetch<T>(input: string, opts: HttpOptions = {}): Prom
 		// JSON parse failures are normalized to the same public transport error.
 		throw attachTransportMeta(new Error(parseError(err).message), res);
 	}
+}
+
+async function withNativeMailSession<T>(
+	path: string, method: string, signal: AbortSignal,
+	send: (transfer: AttachmentTransferBridge, id: string, origin: string, proof?: string) => Promise<T>,
+	expectedOrigin?: string,
+): Promise<T> {
+	signal.throwIfAborted();
+	const transfer = getNative().attachmentTransfer;
+	if (!transfer) throw new Error('native mail transport unavailable');
+	const { origin, ath } = await transfer.context();
+	if (expectedOrigin !== undefined && origin !== expectedOrigin) throw new Error('Recovery download failed');
+	const key = await peekDpopKey();
+	const proof = await key?.sign(method, origin + path.split('?')[0], { hash: ath });
+	signal.throwIfAborted();
+	const id = crypto.randomUUID();
+	const cancel = () => { void transfer.cancel(id).catch(err => logger.error('native mail cancellation failed', err)); };
+	signal.addEventListener('abort', cancel, { once: true });
+	try {
+		return await send(transfer, id, origin, proof);
+	} catch (error) {
+		if (signal.aborted) throw new DOMException('Request cancelled', 'AbortError');
+		throw error;
+	} finally {
+		signal.removeEventListener('abort', cancel);
+	}
+}
+
+/** File-packaged desktop requests run in main against the enrolled gateway. */
+export async function fetchAttachmentRange(
+	accountId: string, sha: string, size: number, start: number, length: number, signal: AbortSignal,
+): Promise<Uint8Array> {
+	signal.throwIfAborted();
+	const range = { accountId, sha, size, start, length };
+	if (location.protocol !== 'file:') {
+		return downloadAttachmentRange(location.origin, range, signal,
+			(_url, init) => httpRequest(attachmentMintPath, { ...init, loginRedirect: null }), fetch);
+	}
+	return withNativeMailSession(attachmentMintPath, 'POST', signal,
+		(transfer, id, origin, proof) => transfer.read(id, origin, range, proof));
 }
 
 const PROBLEM_STANDARD_FIELDS = new Set(['type', 'title', 'status', 'detail', 'instance', 'code']);

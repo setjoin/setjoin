@@ -47,40 +47,81 @@ impl<R: Intercept> Intercept for StatusMutant<R> {
         })
     }
 }
-async fn native_routes(
+struct NativeFixture {
     exec: setjoin_pg::AppPool,
+    worker: setjoin_pg::WorkerPool,
     keys: Arc<setjoin_authz::jwks::Jwks>,
-    secret: &str,
-    mutant: bool,
-) -> RouteTable {
-    let chain = Arc::new(setjoin_authz::auth_chain::Chain::default());
-    chain.reload(&exec).await.unwrap();
-    let route = setjoin_gateway::drive_native::NativeTokenRoute::new(
-        exec.clone(),
-        keys.clone(),
-        "mailserver".into(),
-        Some(secret),
-    )
-    .with_chain(Some(chain));
-    let routes = if mutant {
-        RouteTable::proxy_all().with(StatusMutant(route))
-    } else {
-        RouteTable::proxy_all().with(route)
-    };
-    routes.with({
-        let __tx_app = exec.clone();
-        let __tx_worker =
-            setjoin_pg::WorkerPool::from_dsn("postgres://nobody@127.0.0.1:1/none", 1).unwrap();
-        setjoin_gateway::drive::core::CoreRoute {
-            tx_factory: crate::common::tx_factory_with(&__tx_app, &__tx_worker),
-            exec: __tx_app,
-            worker: __tx_worker,
+    secret: String,
+    chain: Arc<setjoin_authz::auth_chain::Chain>,
+    denylist: Arc<setjoin_authz::session_denylist::SessionDenylist>,
+}
+
+impl NativeFixture {
+    async fn new(
+        db: &Db,
+        keys: Arc<setjoin_authz::jwks::Jwks>,
+        secret: &str,
+    ) -> Result<Self, BoxError> {
+        let exec = common::patient_exec(db.app_dsn(), 4)?;
+        let worker = common::patient_worker(db.worker_dsn(), 2)?;
+        let chain = Arc::new(setjoin_authz::auth_chain::Chain::default());
+        chain.reload(&exec).await?;
+        Ok(Self {
+            exec,
+            worker,
             keys,
+            secret: secret.to_owned(),
+            chain,
+            denylist: common::loaded_denylist(db).await?,
+        })
+    }
+
+    fn token_route(
+        &self,
+        threat: Option<Arc<dyn setjoin_threat::ThreatGate>>,
+    ) -> setjoin_gateway::drive_native::NativeTokenRoute<setjoin_authz::jwks::Jwks> {
+        let tx = common::tx_factory(&self.exec, Some(&self.worker));
+        let basic = setjoin_gateway::dav_auth::DavBasicAuth {
+            chain: Some(self.chain.clone()),
+            threat,
+            ..Default::default()
+        };
+        let gate = common::dav_policy_gate(
+            &tx,
+            self.keys.clone(),
+            "mailserver",
+            &basic,
+            self.denylist.clone(),
+        );
+        setjoin_gateway::drive_native::NativeTokenRoute::new(
+            self.exec.clone(),
+            self.keys.clone(),
+            "mailserver".into(),
+            Some(&self.secret),
+        )
+        .with_tx_factory(tx)
+        .with_basic_auth(basic)
+        .with_policy_gate(gate)
+    }
+
+    fn routes(&self, mutant: bool) -> RouteTable {
+        let route = self.token_route(None);
+        let routes = if mutant {
+            RouteTable::proxy_all().with(StatusMutant(route))
+        } else {
+            RouteTable::proxy_all().with(route)
+        };
+        routes.with(setjoin_gateway::drive::core::CoreRoute {
+            tx_factory: common::tx_factory(&self.exec, Some(&self.worker)),
+            exec: self.exec.clone(),
+            worker: self.worker.clone(),
+            keys: self.keys.clone(),
             issuer: "mailserver".into(),
             store: None,
-        }
-    })
+        })
+    }
 }
+
 async fn start(upstream: Option<std::net::SocketAddr>, routes: RouteTable) -> Server {
     let mut inv: Value = serde_json::from_str(setjoin_gateway::inventory::BUNDLED).unwrap();
     for r in inv["routes"].as_array_mut().unwrap() {
@@ -325,10 +366,10 @@ async fn run(kind: &str, mutant: bool) -> Result<(), BoxError> {
                 secret.as_bytes(),
             )),
     );
-    let exec = common::patient_exec(db.app.as_deref().unwrap_or(&db.dsn), 4)?;
+    let native_fixture = NativeFixture::new(&db, keys.clone(), secret).await?;
     let server = start(
         go.as_ref().map(|g| g.address),
-        native_routes(exec.clone(), keys.clone(), secret, mutant).await,
+        native_fixture.routes(mutant),
     )
     .await;
     let now = std::time::SystemTime::now()
@@ -375,7 +416,7 @@ async fn run(kind: &str, mutant: bool) -> Result<(), BoxError> {
     let result=async{
   if kind=="interchange" {
     // The first credential is always minted by Rust, including Go recording.
-    let native=start(None,native_routes(exec.clone(),keys.clone(),secret,false).await).await;
+    let native=start(None,native_fixture.routes(false)).await;
     let(_,_,mut raw)=wire(native.addr,"/api/drive/native-token",&token,&payload).await?;
     token=serde_json::from_str::<Value>(&raw)?["token"].as_str().ok_or("Rust mint missing token")?.to_owned();
     observe(&mut raw,secret,source_user,&source_email,&claims,now,source_expiry,label)?;
@@ -552,7 +593,6 @@ mod basic_tests {
     use super::*;
     use base64::engine::general_purpose::STANDARD;
     use futures_util::FutureExt;
-    use setjoin_gateway::dav_auth::DavBasicAuth;
     use setjoin_threat::{ConnectionMeta, ThreatAction, ThreatGate};
     use sha2::{Digest, Sha256};
     use std::sync::{
@@ -676,9 +716,7 @@ mod basic_tests {
     where
         F: FnOnce(
             std::sync::Arc<tokio_postgres::Client>,
-            setjoin_pg::AppPool,
-            Arc<setjoin_authz::jwks::Jwks>,
-            String,
+            NativeFixture,
             fixture::Account,
             String,
         ) -> Fut,
@@ -734,12 +772,10 @@ mod basic_tests {
                 secret.as_bytes(),
             )),
         );
-        let exec = common::patient_exec(db.app.as_deref().unwrap_or(&db.dsn), 4)?;
+        let native_fixture = NativeFixture::new(&db, keys, &secret).await?;
         let res = std::panic::AssertUnwindSafe(f(
             c.clone(),
-            exec,
-            keys,
-            secret,
+            native_fixture,
             a.clone(),
             email.clone(),
         ))
@@ -778,34 +814,15 @@ mod basic_tests {
 
     #[tokio::test]
     async fn drive_native_basic_app_password_mints_12h_token() -> Result<(), BoxError> {
-        with_fixture(|c, exec, keys, secret, a, email| async move {
+        with_fixture(|c, native_fixture, a, email| async move {
             let app_token = "drive-basic-app-pw-1";
             c.execute(
                 "INSERT INTO app_passwords(user_id,name,label,token_hash) VALUES($1,'drive','drive',$2)",
                 &[&a.user, &token_hash(app_token)],
             )
             .await?;
-            let chain = Arc::new(setjoin_authz::auth_chain::Chain::default());
-            chain.reload(&exec).await.unwrap();
             let threat = MockThreat::new(ThreatAction::Allow, std::time::Duration::ZERO);
-            let dsn = std::env::var("DB_WORKER_DSN")
-                .or_else(|_| std::env::var("TEST_DB_DSN"))
-                .unwrap_or_else(|_| std::env::var("DB_DSN").unwrap());
-            let worker = common::patient_worker(&dsn, 2)?;
-            let tx = common::tx_factory(&exec, Some(&worker));
-            let route = setjoin_gateway::drive_native::NativeTokenRoute::new(
-                exec.clone(),
-                keys.clone(),
-                "mailserver".into(),
-                Some(&secret),
-            )
-            .with_tx_factory(tx)
-            .with_basic_auth(DavBasicAuth {
-                chain: Some(chain),
-                password_cache: Arc::new(setjoin_authz::basic::PasswordCache::new()),
-                threat: Some(threat.clone()),
-                kerberos: None,
-            });
+            let route = native_fixture.token_route(Some(threat.clone()));
             let mut basic_headers = hyper::HeaderMap::new();
             basic_headers.insert(
                 hyper::header::AUTHORIZATION,
@@ -827,7 +844,7 @@ mod basic_tests {
             assert_eq!(status, 200, "body: {body}");
             let v: Value = serde_json::from_str(&body)?;
             let minted = v["token"].as_str().ok_or("missing token")?;
-            let verifier = setjoin_authz::profile_jwt::ProfileKeys::drive_native(secret.as_bytes());
+            let verifier = setjoin_authz::profile_jwt::ProfileKeys::drive_native(native_fixture.secret.as_bytes());
             let claims = verifier
                 .validate(minted, "mailserver", "mailserver-gateway", now as f64, true)
                 .ok_or("invalid minted token")?;
@@ -863,7 +880,7 @@ mod basic_tests {
 
     #[tokio::test]
     async fn drive_native_basic_account_password_refused() -> Result<(), BoxError> {
-        with_fixture(|c, exec, keys, secret, a, email| async move {
+        with_fixture(|c, native_fixture, a, email| async move {
             let pw = "drive-Account-Password1";
             let hash = bcrypt::hash_with_result(pw, 4)
                 .unwrap()
@@ -877,27 +894,8 @@ mod basic_tests {
             )
             .await?;
 
-            let chain = Arc::new(setjoin_authz::auth_chain::Chain::default());
-            chain.reload(&exec).await.unwrap();
             let threat = MockThreat::new(ThreatAction::Allow, std::time::Duration::ZERO);
-            let dsn = std::env::var("DB_WORKER_DSN")
-                .or_else(|_| std::env::var("TEST_DB_DSN"))
-                .unwrap_or_else(|_| std::env::var("DB_DSN").unwrap());
-            let worker = common::patient_worker(&dsn, 2)?;
-            let tx = common::tx_factory(&exec, Some(&worker));
-            let route = setjoin_gateway::drive_native::NativeTokenRoute::new(
-                exec.clone(),
-                keys.clone(),
-                "mailserver".into(),
-                Some(&secret),
-            )
-            .with_tx_factory(tx)
-            .with_basic_auth(DavBasicAuth {
-                chain: Some(chain.clone()),
-                password_cache: Arc::new(setjoin_authz::basic::PasswordCache::new()),
-                threat: Some(threat.clone()),
-                kerberos: None,
-            });
+            let route = native_fixture.token_route(Some(threat.clone()));
             let server = start_native(None, RouteTable::proxy_all().with(route)).await;
 
             // Account password refused
@@ -949,7 +947,7 @@ mod basic_tests {
                 &[],
             )
             .await?;
-            chain.reload(&exec).await.unwrap();
+            native_fixture.chain.reload(&native_fixture.exec).await?;
             let (status, www, _) =
                 send_auth(server.addr, Some(&basic_header(&email, app_token))).await?;
             assert_eq!(status, 401);
@@ -971,14 +969,8 @@ mod basic_tests {
                 &[],
             )
             .await?;
-            chain.reload(&exec).await.unwrap();
-            let no_threat = setjoin_gateway::drive_native::NativeTokenRoute::new(
-                exec,
-                keys,
-                "mailserver".into(),
-                Some(&secret),
-            )
-            .with_chain(Some(chain));
+            native_fixture.chain.reload(&native_fixture.exec).await?;
+            let no_threat = native_fixture.token_route(None);
             let server = start_native(None, RouteTable::proxy_all().with(no_threat)).await;
             let (status, _, _) =
                 send_auth(server.addr, Some(&basic_header(&email, app_token))).await?;
@@ -991,15 +983,13 @@ mod basic_tests {
 
     #[tokio::test]
     async fn drive_native_basic_threat_gate_and_negotiate() -> Result<(), BoxError> {
-        with_fixture(|c, exec, keys, secret, a, email| async move {
+        with_fixture(|c, native_fixture, a, email| async move {
             let app_token = "drive-basic-app-pw-threat";
             c.execute(
                 "INSERT INTO app_passwords(user_id,name,label,token_hash) VALUES($1,'drive','drive',$2)",
                 &[&a.user, &token_hash(app_token)],
             )
             .await?;
-            let chain = Arc::new(setjoin_authz::auth_chain::Chain::default());
-            chain.reload(&exec).await.unwrap();
 
             for (action, delay) in [
                 (ThreatAction::Reject, std::time::Duration::ZERO),
@@ -1007,18 +997,7 @@ mod basic_tests {
                 (ThreatAction::RateLimited, std::time::Duration::ZERO),
             ] {
                 let threat = MockThreat::new(action, delay);
-                let route = setjoin_gateway::drive_native::NativeTokenRoute::new(
-                    exec.clone(),
-                    keys.clone(),
-                    "mailserver".into(),
-                    Some(&secret),
-                )
-                .with_basic_auth(DavBasicAuth {
-                    chain: Some(chain.clone()),
-                    password_cache: Arc::new(setjoin_authz::basic::PasswordCache::new()),
-                    threat: Some(threat.clone()),
-                kerberos: None,
-                });
+                let route = native_fixture.token_route(Some(threat.clone()));
                 let server = start_native(None, RouteTable::proxy_all().with(route)).await;
                 let started = std::time::Instant::now();
                 let (status, www, _) =
@@ -1055,18 +1034,7 @@ mod basic_tests {
             })
             .await;
             let threat = MockThreat::new(ThreatAction::Allow, std::time::Duration::ZERO);
-            let route = setjoin_gateway::drive_native::NativeTokenRoute::new(
-                exec,
-                keys,
-                "mailserver".into(),
-                Some(&secret),
-            )
-            .with_basic_auth(DavBasicAuth {
-                chain: Some(chain),
-                password_cache: Arc::new(setjoin_authz::basic::PasswordCache::new()),
-                threat: Some(threat.clone()),
-                kerberos: None,
-            });
+            let route = native_fixture.token_route(Some(threat.clone()));
             let server = start_native(Some(go), RouteTable::proxy_all().with(route)).await;
             let (status, www, _) = send_auth(server.addr, Some("Negotiate YII=")).await?;
             assert_eq!(status, 401);

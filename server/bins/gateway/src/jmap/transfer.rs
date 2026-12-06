@@ -13,7 +13,7 @@ use serde::{
     de::{self, MapAccess, Visitor},
     Deserialize, Serialize,
 };
-use serde_json::{json, Value};
+use serde_json::Value;
 use setjoin_pg::MailboxAuthContext;
 use sha2::{Digest, Sha256};
 
@@ -173,17 +173,6 @@ impl<K: KeySource> JmapCommands<K> {
         if req.uri().path() != "/api/mail/attachment-transfer-token" {
             return plain404(ctx, id);
         }
-        if super::gates::toggle_state(self.tx_factory.app_pool(), "feature.offline_mail").await
-            != Some(true)
-            || super::gates::toggle_state(
-                self.tx_factory.app_pool(),
-                "feature.connectivity_aware_sync",
-            )
-            .await
-                != Some(true)
-        {
-            return plain404(ctx, id);
-        }
         // These bytes came through authorize_request with these same immutable headers.
         let parent = token::extract(req.headers())
             .and_then(|t| {
@@ -262,17 +251,14 @@ impl<K: KeySource> JmapCommands<K> {
         else {
             return fail(403, "approved native device required");
         };
-        let raw = setjoin_jmap::http_blob::transfer_policy(&tx, &read_cap, device_id)
-            .await
-            .unwrap_or_default();
-        let policy = serde_json::from_str::<Value>(&raw).unwrap_or(json!({}));
-        if policy["syncQoS"]["mode"] == "off" {
-            return plain404(ctx, id);
-        }
-        if policy["allowed"] != true
-            || policy["syncQoS"]["mode"] != "execute"
-            || policy["syncQoS"]["effective"]["automaticNetwork"] == "never"
-        {
+        let Ok(raw) = setjoin_jmap::http_blob::transfer_policy(&tx, &read_cap, device_id).await
+        else {
+            return fail(503, "attachment transfer unavailable");
+        };
+        let Ok(policy) = serde_json::from_str::<Value>(&raw) else {
+            return fail(503, "attachment transfer unavailable");
+        };
+        if !crate::attachment::allows_native_prefetch(&policy) {
             return fail(403, "attachment transfer is not allowed by current policy");
         }
         let generation = format!("{:x}", Sha256::digest(raw.as_bytes()));

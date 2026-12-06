@@ -1680,3 +1680,129 @@ async fn ldap_bind_records_login_and_login_failed_auth_events_with_peer_ip() {
         std::panic::resume_unwind(panic);
     }
 }
+
+#[tokio::test]
+async fn bind_fails_unavailable_when_ldap_gal_disabled_and_evicts_sessions() {
+    use futures_util::{FutureExt, SinkExt, StreamExt};
+    use ldap3_proto::{proto::*, LdapCodec};
+    use setjoin_conformance::harness::Db;
+    use tokio_util::codec::Framed;
+
+    let _serial = SERIAL.lock().await;
+    let Some(db) = Db::for_case("ldap-gal-disabled-762") else {
+        return;
+    };
+    let owner = db.connect().await.unwrap();
+    owner
+        .batch_execute(include_str!("../oracle/cleanup.sql"))
+        .await
+        .unwrap();
+    owner
+        .batch_execute(include_str!("../oracle/seed.sql"))
+        .await
+        .unwrap();
+    owner
+        .execute(
+            "UPDATE users SET password_hash=$1 WHERE email LIKE '%@ldap1.test'",
+            &[&include_str!("../oracle/password-hash.txt")],
+        )
+        .await
+        .unwrap();
+    let prev_ldap_gal: bool = owner
+        .query_one(
+            "SELECT enabled FROM feature_toggles WHERE key = 'feature.ldap_gal'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    owner
+        .execute(
+            "UPDATE feature_toggles SET enabled = TRUE WHERE key = 'feature.ldap_gal'",
+            &[],
+        )
+        .await
+        .unwrap();
+
+    let registry = Arc::new(setjoin_threat::registry::ProtocolSessionRegistry::default());
+    let server = Arc::new(
+        fixture_server_for_db(&db, "ldap1.test")
+            .with_session_registry(registry)
+            .with_tls(tls_server()),
+    );
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    let (stop, rx) = watch::channel(false);
+    let task = tokio::spawn(server.clone().serve(l, rx));
+
+    let outcome = std::panic::AssertUnwindSafe(async {
+        let request = LdapMsg {
+            msgid: 1,
+            op: LdapOp::BindRequest(LdapBindRequest {
+                version: 3,
+                dn: "alice@ldap1.test".into(),
+                cred: LdapBindCred::Simple("LDAP1-correct-password!".into()),
+            }),
+            ctrl: vec![],
+        };
+        let mut active = Framed::new(tls_client(addr).await, LdapCodec::default());
+        active.send(request.clone()).await.unwrap();
+        let reply = active.next().await.unwrap().unwrap();
+        assert!(matches!(
+            reply.op,
+            LdapOp::BindResponse(LdapBindResponse {
+                res: LdapResult {
+                    code: LdapResultCode::Success,
+                    ..
+                },
+                ..
+            })
+        ));
+
+        owner
+            .execute(
+                "UPDATE feature_toggles SET enabled = FALSE WHERE key = 'feature.ldap_gal'",
+                &[],
+            )
+            .await
+            .unwrap();
+        server.evict_all_sessions();
+        let closed = tokio::time::timeout(Duration::from_secs(5), active.next())
+            .await
+            .expect("LDAP eviction must close the authenticated connection");
+        assert!(!matches!(closed, Some(Ok(_))));
+
+        let mut framed = Framed::new(tls_client(addr).await, LdapCodec::default());
+        framed.send(request).await.unwrap();
+        let reply = framed.next().await.unwrap().unwrap();
+        assert!(matches!(
+            reply.op,
+            LdapOp::BindResponse(LdapBindResponse {
+                res: LdapResult {
+                    code: LdapResultCode::Unavailable,
+                    ..
+                },
+                ..
+            })
+        ));
+    })
+    .catch_unwind()
+    .await;
+
+    stop.send(true).unwrap();
+    task.await.unwrap().unwrap();
+    owner
+        .execute(
+            "UPDATE feature_toggles SET enabled = $1 WHERE key = 'feature.ldap_gal'",
+            &[&prev_ldap_gal],
+        )
+        .await
+        .unwrap();
+    owner
+        .batch_execute(include_str!("../oracle/cleanup.sql"))
+        .await
+        .unwrap();
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
+}

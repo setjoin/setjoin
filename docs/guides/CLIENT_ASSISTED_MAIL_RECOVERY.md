@@ -5,15 +5,9 @@ mail after a complete server rollback. It does not make clients authoritative,
 does not upload automatically, and does not replace application recovery sets
 or isolated restore proof.
 
-All three feature flags seed OFF:
-
-- `feature.client_recovery_receipts` issues signed, account-bound receipts;
-- `feature.client_recovery_cache` permits opted-in encrypted native retention;
-- `feature.client_recovery_ingest` exposes evidence, incident, upload, and
-  quarantine flows.
-
-Do not enable any of them while a required row in
-`docs/verification/2026-08-02-transactional-continuity-u5-u8.md` is OPEN.
+Receipt issuance requires the configured continuity signer and boot identity.
+Native retention requires a separate user opt-in. Incident intake requires
+current recovery authority, mailbox scope and consent.
 
 ## What can be recovered
 
@@ -29,6 +23,11 @@ The native setting is a separate informed opt-in and defaults OFF. The coverage
 counter includes only artifacts whose signed receipt and exact bytes committed
 atomically in the encrypted vault. Turning the setting on never opens intake;
 turning it off never uploads anything.
+
+During native capture, each raw MIME request rechecks mailbox access. The
+gateway accepts one byte range of at most 2 MiB. The client pins subsequent
+ranges to the first response’s strong ETag with `If-Match` and verifies the
+assembled bytes against the signed receipt before counting the artifact.
 
 ## Incident flow
 
@@ -114,7 +113,7 @@ cleanup and failure-preserved evidence learned from disposable deployments.
 ## Closure and cleanup
 
 Close the incident after review. Closing aborts incomplete sessions; an
-always-running cleanup worker continues when intake is OFF, expires stale
+cleanup worker expires stale
 sessions, removes exact quarantine chunk keys idempotently, and keeps terminal
 audit evidence. Ordinary service remains available throughout; recovery intake
 is never an automatic response to a clock or rewind signal.

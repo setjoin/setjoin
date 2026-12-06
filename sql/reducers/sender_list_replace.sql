@@ -1,5 +1,6 @@
 -- Atomic full-list compatibility replacement under generation and replay CAS.
 
+-- audit: MUST
 CREATE OR REPLACE FUNCTION sender_list_replace(
   p_user_id bigint,p_operation_id uuid,p_expected_generation bigint,p_request_digest text,
   p_safe text[],p_blocked text[]
@@ -8,9 +9,6 @@ SET search_path=pg_catalog,public AS $$
 DECLARE v_state sender_control_state%ROWTYPE; v_existing sender_list_operations%ROWTYPE;
   v_safe text[]; v_blocked text[]; v_result jsonb;
 BEGIN
-  IF NOT COALESCE((SELECT enabled FROM feature_toggles WHERE key='feature.sender_control_center'),false) THEN
-    RAISE EXCEPTION 'sender control center is disabled' USING ERRCODE='BZ300';
-  END IF;
   IF p_operation_id IS NULL OR p_expected_generation<1 OR p_request_digest!~'^[0-9a-f]{64}$'
      OR cardinality(p_safe)>1000 OR cardinality(p_blocked)>1000 THEN
     RAISE EXCEPTION 'invalid sender-list replacement' USING ERRCODE='BZ301';

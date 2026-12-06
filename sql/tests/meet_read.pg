@@ -5,6 +5,7 @@
 -- Spec: retired-docs:superpowers/plans/archive/2026-07-12-meet-B1-core.md Task 10;
 -- retired-docs:superpowers/plans/archive/2026-07-15-meet-B2-recording.md Task 4.
 BEGIN;
+UPDATE feature_toggles SET enabled = true WHERE key = 'meet.guest_access';
 SELECT plan(67);
 
 SELECT mk_auth_user('host@meet-read.test') AS host_id \gset

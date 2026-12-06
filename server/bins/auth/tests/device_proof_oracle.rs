@@ -38,13 +38,12 @@ const OIDC_CLIENT: &str = "setjoin-device-350";
 const OIDC_REDIRECT: &str = "https://auth.device350.test/auth/oidc/callback";
 const SAML_ENC: &str = "idfed3-test-encryption-key-at-least-32-bytes";
 
-const TOGGLES: [&str; 6] = [
+const TOGGLES: [&str; 5] = [
     "feature.rate_limit",
     "feature.conditional_access",
     "feature.device_trust_enforcement",
     "feature.token_binding",
-    "feature.identity_model_v2",
-    "feature.identity_normalized_reads",
+    "feature.require_mfa",
 ];
 
 macro_rules! check {
@@ -203,6 +202,11 @@ async fn set_native_toggles(c: &Client) -> Result<(), Err> {
         &[&TOGGLES.as_slice()],
     )
     .await?;
+    c.execute(
+        "INSERT INTO feature_toggles(key,enabled) VALUES('feature.require_mfa',true) ON CONFLICT(key) DO UPDATE SET enabled=true",
+        &[],
+    )
+    .await?;
     Ok(())
 }
 
@@ -294,6 +298,21 @@ async fn cleanup_user_artifacts(
                 .execute(&format!("DELETE FROM {table} WHERE user_id=$1"), &[&uid])
                 .await;
         }
+        let _ = c
+            .batch_execute(&format!(
+                "BEGIN;ALTER TABLE identity_link_events DISABLE TRIGGER identity_link_events_append_only;\
+                 DELETE FROM identity_auth_shadow_link_evidence WHERE user_id={uid};\
+                 DELETE FROM identity_shadow_divergences WHERE user_id={uid};\
+                 DELETE FROM identity_read_cohort WHERE user_id={uid};\
+                 DELETE FROM identity_entitlement_grants WHERE user_id={uid};\
+                 DELETE FROM identity_attribute_authority WHERE user_id={uid};\
+                 DELETE FROM user_lifecycle_authorities WHERE user_id={uid};\
+                 DELETE FROM identity_auth_link_elevations WHERE user_id={uid};\
+                 DELETE FROM identity_link_events WHERE user_id={uid};\
+                 DELETE FROM user_identity_links WHERE user_id={uid};\
+                 ALTER TABLE identity_link_events ENABLE TRIGGER identity_link_events_append_only;COMMIT"
+            ))
+            .await;
     }
     for email in emails {
         let _ = c
@@ -1112,6 +1131,16 @@ async fn sso_oidc_callback_and_saml_acs_device_proof_parity() -> Result<(), Err>
         )
         .await?
         .get(0);
+    c.query_one(
+        "SELECT identity_auth_link($1,$1,'oidc',$2,'device350-oidc-sub','oidc:device350','dev350 oidc fixture')",
+        &[&a.user, &OIDC_ISSUER],
+    )
+    .await?;
+    c.query_one(
+        "SELECT identity_auth_link($1,$1,'saml',$2,$3,$4,'dev350 saml fixture')",
+        &[&a.user, &saml_support::IDP, &email, &format!("saml:{saml_reg_id}")],
+    )
+    .await?;
 
     let fake_idp = Arc::new(FakeOidcHttp::new()?);
     let saml_dir =
@@ -1282,6 +1311,14 @@ async fn sso_oidc_callback_and_saml_acs_device_proof_parity() -> Result<(), Err>
         }
     }
     cleanup_user_artifacts(&c, &[a.user], &[email], &[dev_a]).await?;
+    for pk in ["oidc:device350".to_owned(), format!("saml:{saml_reg_id}")] {
+        let _ = c
+            .execute(
+                "WITH s AS (SELECT x.id FROM identity_sources x WHERE x.provider_key=$1 AND NOT EXISTS (SELECT 1 FROM user_identity_links l WHERE l.source_id=x.id)), a AS (DELETE FROM identity_auth_shadow_hours WHERE source_id IN (SELECT id FROM s)), b AS (DELETE FROM identity_auth_shadow_link_evidence WHERE source_id IN (SELECT id FROM s)), d AS (DELETE FROM identity_shadow_divergences WHERE source_id IN (SELECT id FROM s)) DELETE FROM identity_sources WHERE id IN (SELECT id FROM s)",
+                &[&pk],
+            )
+            .await;
+    }
     fixture::remove(&c, &a).await?;
     common::restore_receipts(&c, &receipts).await;
     restore_toggles(&c, &saved).await?;

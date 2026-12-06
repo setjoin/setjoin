@@ -114,13 +114,6 @@ async fn lifecycle_events_are_delivered_by_rust_to_matching_subscriptions() -> R
             &[&a.user, &ROLE],
         )
         .await?;
-    let outbox_before: Option<bool> = owner
-        .query_opt(
-            "SELECT enabled FROM feature_toggles WHERE key='feature.webhook_publication_outbox'",
-            &[],
-        )
-        .await?
-        .map(|r| r.get(0));
     let seen: Seen = Arc::default();
     let hook = receiver(seen.clone()).await;
     let subscribe = |path: &'static str,
@@ -193,6 +186,7 @@ async fn lifecycle_events_are_delivered_by_rust_to_matching_subscriptions() -> R
             authority: None,
             dispatcher: dispatcher.clone(),
         } };
+        let pub_worker = setjoin_gateway::webhook::PublicationWorker::new(dispatcher.clone());
         let go_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counter = go_calls.clone();
         let go = common::fake_upstream(move |_| {
@@ -245,7 +239,8 @@ async fn lifecycle_events_are_delivered_by_rust_to_matching_subscriptions() -> R
         };
         let taken = |seen: &Seen| std::mem::take(&mut *seen.lock().unwrap());
 
-        // Create: the organization subscription of user.created, nothing else.
+        // Create: durable outbox unconditionally enabled (#762) — no inline delivery;
+        // the PublicationWorker claims and delivers to the organization subscription.
         let email = format!("admin6-dlv-new@{domain}");
         let status = call(
             "POST",
@@ -255,6 +250,9 @@ async fn lifecycle_events_are_delivered_by_rust_to_matching_subscriptions() -> R
         .await;
         assert_eq!(status, 201, "create");
         dispatcher.quiesce().await;
+        assert!(taken(&seen).is_empty(), "outbox on: no direct delivery");
+        pub_worker.tick().await;
+        dispatcher.quiesce().await;
         let created = taken(&seen);
         assert_eq!(created.len(), 1, "{created:?}");
         assert_eq!(created[0].0, "/created-org");
@@ -262,13 +260,11 @@ async fn lifecycle_events_are_delivered_by_rust_to_matching_subscriptions() -> R
         let event: serde_json::Value = serde_json::from_str(&created[0].2)?;
         assert_eq!(event["type"], "user.created");
         assert_eq!(event["source"], "mailserver/auth");
-        assert_eq!(event["data"]["email"], email.as_str());
-        assert_eq!(event["data"]["created_by"].as_str().map(str::len) > Some(0), true);
         assert!(event["data"]["user_id"].as_i64().is_some_and(|n| n > 0));
-        assert!(event["id"].as_str().is_some_and(|id| id.len() == 17 && id.starts_with("evt_")));
+        assert!(event["id"].as_str().is_some_and(|id| id.starts_with("usrchg-")));
 
-        // Update: the organization subscription and the subject's own, not the admin's
-        // self subscription and not the inactive one.
+        // Update: durable outbox delivers to organization and the subject's own subscriptions,
+        // not the admin's self subscription and not the inactive one.
         let status = call(
             "PUT",
             format!("/admin/users/{}", peer.user),
@@ -277,41 +273,19 @@ async fn lifecycle_events_are_delivered_by_rust_to_matching_subscriptions() -> R
         .await;
         assert_eq!(status, 204, "update");
         dispatcher.quiesce().await;
+        assert!(taken(&seen).is_empty(), "outbox on: no direct delivery");
+        pub_worker.tick().await;
+        dispatcher.quiesce().await;
         let mut paths: Vec<String> = taken(&seen).into_iter().map(|r| r.0).collect();
         paths.sort();
         assert_eq!(paths, ["/updated-org", "/updated-peer"]);
 
-        // Outbox on: the reducer enrolls the publication; this process sends nothing.
-        owner
-            .execute(
-                "INSERT INTO feature_toggles(key,enabled) VALUES('feature.webhook_publication_outbox',true) ON CONFLICT(key) DO UPDATE SET enabled=true",
-                &[],
-            )
-            .await?;
-        let status = call(
-            "PUT",
-            format!("/admin/users/{}", peer.user),
-            json!({"displayName": "Peer Again"}).to_string(),
-        )
-        .await;
-        assert_eq!(status, 204, "update with the outbox on");
-        dispatcher.quiesce().await;
-        assert!(taken(&seen).is_empty(), "outbox on: no direct delivery");
-        let queued: i64 = owner
-            .query_one("SELECT count(*) FROM webhook_publications WHERE subject_user_id=$1 AND event_type='user.updated'", &[&peer.user])
-            .await?
-            .get(0);
-        assert_eq!(queued, 1, "the publication is durable");
-        owner
-            .execute("DELETE FROM webhook_publications WHERE subject_user_id=$1", &[&peer.user])
-            .await?;
-        owner
-            .execute("UPDATE feature_toggles SET enabled=false WHERE key='feature.webhook_publication_outbox'", &[])
-            .await?;
-
-        // Delete.
+        // Delete: durable outbox delivers to organization subscription.
         let status = call("DELETE", format!("/admin/users/{}", peer.user), String::new()).await;
         assert_eq!(status, 204, "delete");
+        dispatcher.quiesce().await;
+        assert!(taken(&seen).is_empty(), "outbox on: no direct delivery");
+        pub_worker.tick().await;
         dispatcher.quiesce().await;
         let deleted = taken(&seen);
         assert_eq!(deleted.len(), 1, "{deleted:?}");
@@ -320,7 +294,7 @@ async fn lifecycle_events_are_delivered_by_rust_to_matching_subscriptions() -> R
         assert_eq!(event["data"], json!({"user_id": peer.user}));
         assert_eq!(go_calls.load(std::sync::atomic::Ordering::SeqCst), 0, "Go is never involved");
 
-        // The legacy log row of one delivery: attempt 1, success, the receiver's answer.
+        // Durable delivery log row: attempt 1, success, the receiver's answer.
         let row = owner
             .query_one(
                 "SELECT status,attempt,response_code,response_body FROM webhook_deliveries d JOIN webhook_subscriptions s ON s.id=d.subscription_id WHERE s.url LIKE '%/deleted-org' ORDER BY d.id DESC LIMIT 1",
@@ -337,21 +311,14 @@ async fn lifecycle_events_are_delivered_by_rust_to_matching_subscriptions() -> R
     }
     .await;
     owner
-        .execute(
-            "DELETE FROM webhook_subscriptions WHERE url LIKE $1",
-            &[&format!("http://{hook}/%")],
-        )
+        .execute("DELETE FROM webhook_deliveries WHERE subscription_id IN (SELECT id FROM webhook_subscriptions WHERE url LIKE $1)", &[&format!("http://{hook}/%")])
         .await?;
     owner
-        .execute(
-            "DELETE FROM webhook_publications WHERE subject_user_id IN ($1,$2)",
-            &[&a.user, &peer.user],
-        )
+        .execute("DELETE FROM webhook_subscriptions WHERE url LIKE $1", &[&format!("http://{hook}/%")])
         .await?;
-    match outbox_before {
-        Some(value) => owner.execute("UPDATE feature_toggles SET enabled=$1 WHERE key='feature.webhook_publication_outbox'", &[&value]).await?,
-        None => owner.execute("DELETE FROM feature_toggles WHERE key='feature.webhook_publication_outbox'", &[]).await?,
-    };
+    owner
+        .execute("DELETE FROM webhook_publications WHERE subject_user_id IN ($1,$2) OR subject_user_id IN (SELECT id FROM users WHERE email LIKE 'admin6-dlv-new@%')", &[&a.user, &peer.user])
+        .await?;
     owner.execute("UPDATE admin_role_assignments SET expires_at=now()-interval '1 hour' WHERE role_group_id=$1", &[&ROLE]).await?;
     owner
         .execute(

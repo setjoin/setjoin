@@ -481,6 +481,11 @@ impl<K: KeySource + 'static> Intercept for CalendarRoute<K> {
                             };
                             match setjoin_calendar::page_upsert(&tx, &cal, &page, operation).await {
                                 CommandOutcome::Committed(text) => out.ok(text),
+                                CommandOutcome::RolledBack(
+                                    Rejection::Statement(f) | Rejection::Body(f),
+                                ) if f.sqlstate.as_deref() == Some("23514") => {
+                                    out.problem(400, "invalid booking page fields")
+                                }
                                 CommandOutcome::RolledBack(e) => out.rolled_back(&e, false),
                                 CommandOutcome::Unknown { operation } => {
                                     out.unknown(setjoin_pg::operation_hex(operation))

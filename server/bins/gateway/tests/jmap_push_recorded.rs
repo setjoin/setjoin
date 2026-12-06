@@ -406,13 +406,14 @@ async fn run_with_mutant(case: &str, mutant: bool) -> Result<(), BoxError> {
         let recording = oracle.is_some();
         if recording && mutant{return Err("cannot record mutant".into())}
         let routes = if recording { RouteTable::proxy_all() } else {
+            let denylist = common::loaded_denylist(&db).await?;
             let commands = Arc::new({ let __tx_app = common::patient_exec(db.app.as_deref().unwrap_or(&db.dsn), 4)?; let __tx_worker = Some(common::patient_worker(db.worker_dsn(), 4)?); JmapCommands { tx_factory: crate::common::tx_factory_with(&__tx_app, &__tx_worker),
                 services: None,
                 worker: __tx_worker,
                 exec: __tx_app,
                 keys: common::recovery_keys(),
                 issuer: "mailserver".into(),
-                denylist: None,
+                denylist: Some(denylist),
             } });
             let ws = WebSocketRoute::new(commands.clone(), db.direct.clone());
             let registry = ws.registry.clone();

@@ -45,11 +45,11 @@ SELECT is(
 -- Restore toggle so subsequent tests are not affected
 UPDATE feature_toggles SET enabled = TRUE WHERE key = 'feature.caldav';
 
--- ── Test 4: assist reflects feature.assist (seeded OFF) ──────────────────────
+-- ── Test 4: retired micro-UX flags omitted from features ────────────────────
 SELECT is(
-  (SELECT effective_capabilities((SELECT mb FROM _a)) -> 'features' ->> 'assist'),
-  'false',
-  'features.assist is false because feature.assist is seeded OFF'
+  (SELECT (effective_capabilities((SELECT mb FROM _a)) -> 'features') ? 'assist'),
+  FALSE,
+  'retired feature.assist is omitted from effective_capabilities.features'
 );
 
 -- ── Test 5: Account scoping — other user's block does not affect this account ─
@@ -96,22 +96,22 @@ SELECT is(
 
 UPDATE feature_toggles SET enabled = TRUE WHERE key = 'feature.drive';
 
--- ── Test 10/11: apps.chat mirrors feature.chat (V119 seeds it OFF; Task 9 apps.chat) ─
-SELECT is(
-  (SELECT effective_capabilities((SELECT mb FROM _a)) -> 'apps' ->> 'chat'),
-  'false',
-  'apps.chat is false while feature.chat is seeded OFF'
-);
-
-UPDATE feature_toggles SET enabled = TRUE WHERE key = 'feature.chat';
-
+-- ── Test 10/11: apps.chat mirrors feature.chat (seeded ON in V311) ──────────
 SELECT is(
   (SELECT effective_capabilities((SELECT mb FROM _a)) -> 'apps' ->> 'chat'),
   'true',
-  'apps.chat flips true when feature.chat is enabled'
+  'apps.chat is true while feature.chat is seeded ON'
 );
 
 UPDATE feature_toggles SET enabled = FALSE WHERE key = 'feature.chat';
+
+SELECT is(
+  (SELECT effective_capabilities((SELECT mb FROM _a)) -> 'apps' ->> 'chat'),
+  'false',
+  'apps.chat flips false when feature.chat is disabled'
+);
+
+UPDATE feature_toggles SET enabled = TRUE WHERE key = 'feature.chat';
 
 -- ── Test 12/13: apps.meet mirrors feature.meet (V125 seeds it OFF; Task 2) ───
 SELECT is(

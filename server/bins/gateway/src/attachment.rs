@@ -5,6 +5,20 @@ use setjoin_pg::{AppPool, Type, WorkerPool};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
+pub(crate) fn allows_native_prefetch(policy: &serde_json::Value) -> bool {
+    let qos = &policy["syncQoS"];
+    policy["allowed"] == true
+        && qos["backgroundAllowed"] == true
+        && matches!(
+            qos["effective"]["automaticNetwork"].as_str(),
+            Some("unmetered" | "any")
+        )
+        && matches!(
+            qos["effective"]["attachmentPrefetch"].as_str(),
+            Some("unmetered" | "always")
+        )
+}
+
 pub struct AttachmentCommands {
     pub exec: AppPool,
     pub worker_exec: WorkerPool,
@@ -112,20 +126,17 @@ impl AttachmentCommands {
         }
         let platform = device["platform"].as_str().unwrap_or("");
         let family = a.claims["fam"].as_str().unwrap_or("");
-        let Ok(rows)=self.worker_exec.run_read_only_pipelined(None, None, "SELECT COALESCE((SELECT enabled FROM feature_toggles WHERE key='feature.offline_mail'),false) AND COALESCE((SELECT enabled FROM feature_toggles WHERE key='feature.connectivity_aware_sync'),false), EXISTS(SELECT 1 FROM session_revocations WHERE user_id=$1 AND expires_at>now() AND ((scope='all' AND not_before>=to_timestamp($2::float8)) OR (scope='jti' AND jti=$3) OR (scope='family' AND family_id=$4 AND $4<>''))), (SELECT id FROM user_devices WHERE user_id=$1 AND fingerprint_hash=sha256($5::bytea) AND platform=$6 AND NOT wipe_requested ORDER BY id LIMIT 1)",&[(&user,Type::INT8),(&(origin_iat as f64),Type::FLOAT8),(&origin,Type::TEXT),(&family,Type::TEXT),(&fingerprint_bytes,Type::BYTEA),(&platform,Type::TEXT)]).await else {
+        let Ok(rows)=self.worker_exec.run_read_only_pipelined(None, None, "SELECT EXISTS(SELECT 1 FROM session_revocations WHERE user_id=$1 AND expires_at>now() AND ((scope='all' AND not_before>=to_timestamp($2::float8)) OR (scope='jti' AND jti=$3) OR (scope='family' AND family_id=$4 AND $4<>''))), (SELECT id FROM user_devices WHERE user_id=$1 AND fingerprint_hash=sha256($5::bytea) AND platform=$6 AND NOT wipe_requested ORDER BY id LIMIT 1)",&[(&user,Type::INT8),(&(origin_iat as f64),Type::FLOAT8),(&origin,Type::TEXT),(&family,Type::TEXT),(&fingerprint_bytes,Type::BYTEA),(&platform,Type::TEXT)]).await else {
             return problem(503, "service unavailable");
         };
         let Some(row) = rows.first() else {
             return problem(503, "service unavailable");
         };
-        if !row.get::<_, bool>(0) {
-            return problem(404, "Not Found");
-        }
-        if row.get::<_, bool>(1) {
+        if row.get::<_, bool>(0) {
             return problem(401, "Unauthorized");
         }
         if !matches!(platform, "desktop" | "ios" | "android")
-            || row.get::<_, Option<i64>>(2) != Some(device_id)
+            || row.get::<_, Option<i64>>(1) != Some(device_id)
         {
             return problem(403, "Forbidden");
         }
@@ -145,14 +156,9 @@ impl AttachmentCommands {
                 Some((raw, policy))
             })
         else {
-            return problem(409, "Conflict");
+            return problem(503, "service unavailable");
         };
-        if policy["syncQoS"]["mode"] == "off" {
-            return problem(404, "Not Found");
-        }
-        if policy["allowed"] != true
-            || policy["syncQoS"]["mode"] != "execute"
-            || policy["syncQoS"]["effective"]["automaticNetwork"] == "never"
+        if !allows_native_prefetch(&policy)
             || claim["policy_generation"] != format!("{:x}", Sha256::digest(raw.as_bytes()))
         {
             return problem(409, "Conflict");

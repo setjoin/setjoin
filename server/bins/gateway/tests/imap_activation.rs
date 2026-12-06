@@ -505,3 +505,139 @@ async fn cold_snapshot_retries_and_shutdown_leave_no_blocked_database_drivers() 
     );
     assert!(cleaned, "runtime shutdown left a blocked snapshot driver");
 }
+
+#[tokio::test]
+async fn live_config_changed_reloads_feature_imap_and_evicts() {
+    use futures_util::FutureExt;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let _serial = SERIAL.lock().await;
+    let Some(db) = setjoin_conformance::harness::Db::for_case("imap-live-switch-762") else {
+        return;
+    };
+    let owner = db.connect().await.unwrap();
+    let prev_imap: bool = owner
+        .query_one(
+            "SELECT enabled FROM feature_toggles WHERE key = 'feature.imap'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    let cleanup = include_str!("../../../crates/protocols/imap/oracle/session-cleanup.sql");
+    owner.batch_execute(cleanup).await.unwrap();
+    owner
+        .batch_execute(include_str!(
+            "../../../crates/protocols/imap/oracle/session-seed.sql"
+        ))
+        .await
+        .unwrap();
+    owner
+        .execute(
+            "UPDATE feature_toggles SET enabled = TRUE WHERE key = 'feature.imap'",
+            &[],
+        )
+        .await
+        .unwrap();
+
+    let direct = format!(
+        "{}{}application_name=imap-live-switch-762",
+        db.direct,
+        if db.direct.contains('?') { "&" } else { "?" }
+    );
+    let plain = listener().await;
+    let addr = plain.local_addr().unwrap();
+    let runtime = imap_runtime::start(
+        Some(plain),
+        None,
+        &env(&[
+            ("DB_DSN", db.app_dsn()),
+            ("DB_WORKER_DSN", db.worker_dsn()),
+            ("DB_DIRECT_DSN", &direct),
+            ("GO_LISTENERS_OFF", "imap"),
+        ]),
+        gate(),
+        hooks(),
+    )
+    .unwrap()
+    .unwrap();
+    let (stop, rx) = watch::channel(false);
+    let task = tokio::spawn(runtime.run(rx));
+
+    let outcome = std::panic::AssertUnwindSafe(async {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let ready: bool = owner
+                    .query_one(
+                        "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                         WHERE datname = current_database() AND application_name = 'imap-live-switch-762'
+                         AND state = 'idle' AND query = 'LISTEN \"config_changed\"')",
+                        &[],
+                    )
+                    .await
+                    .unwrap()
+                    .get(0);
+                if ready {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("IMAP config_changed subscription");
+
+        let mut peer = BufReader::new(TcpStream::connect(addr).await.unwrap());
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut reply = String::new();
+            peer.read_line(&mut reply).await.unwrap();
+            assert!(reply.starts_with("* OK "), "{reply}");
+            peer.write_all(b"a LOGIN alice@imap3.test imap3-app-token-alice\r\n")
+                .await
+                .unwrap();
+            reply.clear();
+            peer.read_line(&mut reply).await.unwrap();
+            assert!(reply.starts_with("a OK"), "{reply}");
+        })
+        .await
+        .expect("IMAP login before disabling the switch");
+
+        owner
+            .batch_execute(
+                "UPDATE feature_toggles SET enabled = FALSE WHERE key = 'feature.imap'; \
+                 SELECT pg_notify('config_changed', 'feature.imap')",
+            )
+            .await
+            .unwrap();
+
+        let mut byte = [0];
+        let n = tokio::time::timeout(Duration::from_secs(5), peer.read(&mut byte))
+            .await
+            .expect("disabling IMAP must evict an authenticated session")
+            .unwrap();
+        assert_eq!(n, 0);
+
+        let mut new_peer = TcpStream::connect(addr).await.unwrap();
+        let n = tokio::time::timeout(Duration::from_secs(5), new_peer.read(&mut byte))
+            .await
+            .expect("disabled IMAP must close new connections")
+            .unwrap();
+        assert_eq!(n, 0);
+    })
+    .catch_unwind()
+    .await;
+
+    stop.send(true).unwrap();
+    let shutdown = tokio::time::timeout(Duration::from_secs(5), task).await;
+    owner
+        .execute(
+            "UPDATE feature_toggles SET enabled = $1 WHERE key = 'feature.imap'",
+            &[&prev_imap],
+        )
+        .await
+        .unwrap();
+    owner.batch_execute(cleanup).await.unwrap();
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
+    shutdown.unwrap().unwrap();
+}

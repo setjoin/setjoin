@@ -421,6 +421,7 @@ async fn deny_if_policy_gate_blocks(s: &mut Session, tag: &str, user: i64) -> bo
     {
         Ok(()) => false,
         Err(GateDenial::SessionRevoked) => deny(s, tag, "NO Session revoked"),
+        Err(GateDenial::ProtocolDisabled(_)) => deny(s, tag, "NO IMAP disabled by administrator"),
         Err(GateDenial::DeviceLockdown) => deny(
             s,
             tag,

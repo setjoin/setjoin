@@ -25,22 +25,6 @@ DECLARE
     v_replayed BOOLEAN := false;
     v_old_state TEXT;
 BEGIN
-    IF NOT COALESCE((
-        SELECT enabled FROM feature_toggles
-         WHERE key='feature.identity_model_v2'
-    ),false)
-       OR NOT COALESCE((
-           SELECT enabled FROM feature_toggles
-            WHERE key='feature.identity_transitions'
-       ),false)
-       OR NOT COALESCE((
-           SELECT enabled FROM feature_toggles
-            WHERE key='feature.cae_runtime'
-       ),false) THEN
-        RAISE EXCEPTION 'identity transition admission prerequisites are disabled'
-            USING ERRCODE='BZ234',
-                  HINT='{"type":"identity_transition_preflight","remediation":"enable and verify identity model, transition admission, and live revocation enforcement"}';
-    END IF;
     IF p_actor IS NULL OR p_user_id IS NULL OR p_idempotency_key IS NULL
        OR p_reason IS NULL OR octet_length(p_reason) NOT BETWEEN 1 AND 1024
        OR p_reason ~ '[[:cntrl:]]' THEN

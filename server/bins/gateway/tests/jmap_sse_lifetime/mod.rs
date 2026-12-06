@@ -44,7 +44,8 @@ pub async fn run() -> Result<(), BoxError> {
   let oracle=common::go_oracle::start_named(&db,unused,None,"gofree-jmap5").await?;
   let recording=oracle.is_some();
   let routes=if recording {RouteTable::proxy_all()}else{
-   let commands=Arc::new({ let __tx_app = common::patient_exec(db.app.as_deref().unwrap_or(&db.dsn),4)?; JmapCommands { tx_factory: crate::common::tx_factory_with(&__tx_app, &None::<setjoin_pg::WorkerPool>),services:None,exec: __tx_app,worker:None,keys:common::recovery_keys(),issuer:"mailserver".into(),denylist:None} });
+   let denylist=common::loaded_denylist(&db).await?;
+   let commands=Arc::new({ let __tx_app = common::patient_exec(db.app.as_deref().unwrap_or(&db.dsn),4)?; JmapCommands { tx_factory: crate::common::tx_factory_with(&__tx_app, &None::<setjoin_pg::WorkerPool>),services:None,exec: __tx_app,worker:None,keys:common::recovery_keys(),issuer:"mailserver".into(),denylist:Some(denylist)} });
    let ws=WebSocketRoute::new(commands,db.direct.clone());
    let presence=setjoin_gateway::jmap::presence::PresenceRoute{commands:ws.commands.clone(),registry:ws.registry.clone()};
    // Frozen Go's `periodic-authorization.json` records Go's legacy 120s whole-stream

@@ -1,5 +1,6 @@
 -- One transaction for message-bound sender controls, reports and exact undo.
 
+-- audit: MUST
 CREATE OR REPLACE FUNCTION sender_control_action(
   p_user_id bigint,p_mailbox_id bigint,p_message_id bigint,p_received_at timestamptz,
   p_operation_id uuid,p_action text,p_expected_generation bigint,p_request_digest text,
@@ -9,9 +10,6 @@ SET search_path=pg_catalog,public AS $$
 DECLARE v_sender text; v_state sender_control_state%ROWTYPE; v_existing sender_control_operations%ROWTYPE;
   v_target sender_control_operations%ROWTYPE; v_before jsonb; v_result jsonb; v_focused boolean;
 BEGIN
-  IF NOT COALESCE((SELECT enabled FROM feature_toggles WHERE key='feature.sender_control_center'),false) THEN
-    RAISE EXCEPTION 'sender control center is disabled' USING ERRCODE='BZ300';
-  END IF;
   IF p_operation_id IS NULL OR p_expected_generation<1 OR p_request_digest!~'^[0-9a-f]{64}$'
      OR p_action NOT IN ('always_focus','never_focus','vip','not_vip','safe','block','never_block','report_phishing','report_spam','undo') THEN
     RAISE EXCEPTION 'invalid sender control action' USING ERRCODE='BZ301';

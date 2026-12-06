@@ -50,8 +50,7 @@ const SEED_DELEGATE_FULL: &str =
 const SEED_DENY_TASKS_APP: &str =
     "INSERT INTO user_app_entitlements (user_id, app, enabled) VALUES ({a.user}, 'tasks', false)";
 
-const SHARED_ON: &[(&str, bool)] = &[("feature.shared_task_lists", true)];
-const SHARED_OFF: &[(&str, bool)] = &[("feature.shared_task_lists", false)];
+const SHARED_ON: &[(&str, bool)] = &[];
 
 async fn run_status_mutant(case: &Case) -> Result<(), BoxError> {
     if setjoin_conformance::harness::Db::for_case(case.name).is_none() {
@@ -621,17 +620,7 @@ const TASK_LIST_GET_INVALID_INPUT: Case = Case {
         r#"{"using":["urn:ietf:params:jmap:tasks"],"methodCalls":[["TaskList/get",[],"c1"]]}"#,
     )
 };
-const TASK_LIST_GET_DISABLED: Case = Case {
-    toggles: SHARED_OFF,
-    effects: &[EFFECT_LISTS, EFFECT_MEMBERS],
-    ..Case::new(
-        "tasks",
-        "task-list-get-disabled",
-        "invalid-input",
-        "TaskList/get",
-        r#"{"using":["urn:ietf:params:jmap:tasks"],"methodCalls":[["TaskList/get",{},"c1"]]}"#,
-    )
-};
+// TASK_LIST_GET_DISABLED removed (#762): feature.shared_task_lists is retired and always enabled.
 const TASK_LIST_GET_ENTITLEMENT_DENIED: Case = Case {
     toggles: SHARED_ON,
     seed: &[SEED_DENY_TASKS_APP],
@@ -1273,7 +1262,7 @@ status_mutant_test!(task_comment_set_status_mutant, TASK_COMMENT_SET_SUCCESS);
 oracle_test!(task_list_get_success, TASK_LIST_GET_SUCCESS);
 oracle_test!(task_list_get_foreign_object, TASK_LIST_GET_FOREIGN_OBJECT);
 oracle_test!(task_list_get_invalid_input, TASK_LIST_GET_INVALID_INPUT);
-oracle_test!(task_list_get_disabled, TASK_LIST_GET_DISABLED);
+// task_list_get_disabled removed (#762): feature.shared_task_lists retired.
 oracle_test!(
     task_list_get_entitlement_denied,
     TASK_LIST_GET_ENTITLEMENT_DENIED

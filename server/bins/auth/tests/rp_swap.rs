@@ -67,6 +67,7 @@ async fn first_party_tokens_survive_the_rp_process_swap() {
     let result=async{
         let email:String=env.c.query_one("SELECT email FROM users WHERE id=$1",&[&a.user]).await?.get(0);
         env.c.execute("UPDATE users SET oidc_subject='actor-subject',oidc_issuer=$2 WHERE id=$1",&[&a.user,&idp::ISSUER]).await?;
+        env.c.query_one("SELECT identity_auth_link($1,$1,'oidc',$2,'actor-subject','oidc:idfed2','IDFED2 swap fixture')",&[&a.user,&idp::ISSUER]).await?;
         let native=fresh(&env,env.gw.addr,&email).await?;
         let path=corpus().join("interop-go-tokens.json");
         if let Ok(upstream)=std::env::var("GOFREE_SWAP_UPSTREAM"){

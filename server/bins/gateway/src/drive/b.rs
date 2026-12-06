@@ -554,7 +554,6 @@ async fn simple(
         return problem(404, "not found", None, c, id);
     };
     let gate = match spec.name {
-        "history" => Some(("feature.drive_history", None)),
         "office_choices" => Some(("feature.office_editing", Some("feature.office_local_open"))),
         "office_local_open" => Some(("feature.office_local_open", None)),
         "office_launch" | "office_revoke" => Some(("feature.office_editing", None)),

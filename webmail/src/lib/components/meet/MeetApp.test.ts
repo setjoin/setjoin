@@ -1501,6 +1501,7 @@ describe('MeetApp — huddle chat-bridge membership (V131 chatChannelMember)', (
 	});
 
 	it('shows the chat + poll entry points when chatChannelMember is true (the default provisioned-huddle/regular-meeting shape)', async () => {
+		jmapSession.set({ effectiveCapabilities: { apps: { meet: true, chat: true }, features: {} } } as never);
 		const m = meeting({ meetingId: 181, slug: 'huddle-member', myRole: 'member', chatChannelId: 5, chatChannelMember: true });
 		join.mockResolvedValue({ token: 'tok', wsPath: '/rtc', expiresAt: 'later', meeting: m, recordingActive: false });
 

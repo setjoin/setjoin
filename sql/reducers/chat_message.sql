@@ -36,10 +36,9 @@
 -- Task 3 (pin/save) adds no new codes here — chat_message_to_json gains a
 -- 'pinned' projection field read from chat_pin.sql's chat_message_pins.
 --
--- A3.5 Task 2 — mobile-push enqueue: chat_message_send writes ONE
--- chat_push_intents row per message (V124), gated by feature.chat_push
--- (real COALESCE feature_toggles pattern — no toggle_enabled() helper exists
--- in reducers/). Per-member fan-out + the notif_level/DND gate
+-- A3.5 Task 2 — mobile-push enqueue: chat_message_send unconditionally writes ONE
+-- chat_push_intents row per message (V124; feature.chat_push retired in V311).
+-- Per-member fan-out + the notif_level/DND gate
 -- (chat_push_should_notify, sql/reducers/chat_push_should_notify.sql) are
 -- the pushjobs worker's job at drain time, not this reducer's.
 --
@@ -136,6 +135,7 @@
 -- federation_room_fanout (the local land already happened above — this is
 -- purely the relay leg).
 DROP FUNCTION IF EXISTS chat_message_send(bigint,bigint,text,bigint,bigint[],text,jsonb);
+-- audit: EXEMPT user-content chat message mutation outside WP3 admin/governance MUST classes
 CREATE OR REPLACE FUNCTION chat_message_send(
     p_user_id bigint, p_channel_id bigint, p_body text,
     p_parent_id bigint DEFAULT NULL, p_mentions bigint[] DEFAULT '{}',
@@ -528,17 +528,16 @@ BEGIN
     -- free insurance (message_id is a fresh identity per call, so the sole
     -- writer can never actually replay one) — see chat_push.pg's direct
     -- duplicate-INSERT test for the UNIQUE(message_id) itself.
-    IF COALESCE((SELECT enabled FROM feature_toggles WHERE key = 'feature.chat_push'), FALSE) THEN
-        INSERT INTO chat_push_intents (channel_id, message_id, sender_user_id)
-          VALUES (p_channel_id, v_id, p_user_id)
-          ON CONFLICT (message_id) DO NOTHING;
-    END IF;
+    INSERT INTO chat_push_intents (channel_id, message_id, sender_user_id)
+      VALUES (p_channel_id, v_id, p_user_id)
+      ON CONFLICT (message_id) DO NOTHING;
 
     PERFORM notify_chat_state(p_channel_id, 'message_created', v_id, v_seq);
     RETURN jsonb_build_object('messageId', v_id, 'seq', v_seq);
 END;
 $$ LANGUAGE plpgsql;
 
+-- audit: EXEMPT user-content chat message mutation outside WP3 admin/governance MUST classes
 CREATE OR REPLACE FUNCTION chat_message_edit(
     p_user_id bigint, p_message_id bigint, p_body text
 ) RETURNS bigint AS $$
@@ -629,6 +628,7 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql;
 
+-- audit: EXEMPT user-content chat message mutation outside WP3 admin/governance MUST classes
 CREATE OR REPLACE FUNCTION chat_message_delete(
     p_user_id bigint, p_message_id bigint
 ) RETURNS bigint AS $$
@@ -722,6 +722,7 @@ $$ LANGUAGE plpgsql;
 -- never drift between callers the way two hand-maintained blocks would.
 -- STABLE (not IMMUTABLE): reads chat_message_reactions/chat_mentions/
 -- chat_messages, so it depends on more than its own row argument.
+-- audit: READ_ONLY
 CREATE OR REPLACE FUNCTION chat_message_to_json(p_row chat_messages, p_user_id bigint)
 RETURNS jsonb AS $$
     SELECT jsonb_build_object(
@@ -813,6 +814,7 @@ $$ LANGUAGE sql STABLE;
 -- without a client-side reverse. A target near either end of the channel
 -- returns fewer rows on that side — no phantom padding.
 DROP FUNCTION IF EXISTS chat_messages_list(bigint,bigint,bigint,int);
+-- audit: READ_ONLY
 CREATE OR REPLACE FUNCTION chat_messages_list(
     p_user_id bigint, p_channel_id bigint,
     p_before_seq bigint DEFAULT NULL, p_limit int DEFAULT 50,
@@ -877,6 +879,7 @@ $$ LANGUAGE plpgsql STABLE;
 
 -- Root + its replies, ascending. Membership resolved off the PARENT's
 -- channel (a thread never crosses channels).
+-- audit: READ_ONLY
 CREATE OR REPLACE FUNCTION chat_thread_list(
     p_user_id bigint, p_parent_id bigint
 ) RETURNS jsonb AS $$
@@ -929,40 +932,87 @@ $$ LANGUAGE plpgsql STABLE;
 -- while the parent id/thread remain undisclosed; critically, the client's
 -- max-row cursor advances past the committed channel seq instead of polling
 -- the same hidden edge forever.
-CREATE OR REPLACE FUNCTION chat_messages_since(
-    p_user_id bigint, p_channel_id bigint, p_since_seq bigint
-) RETURNS jsonb AS $$
+-- audit: READ_ONLY
+CREATE OR REPLACE FUNCTION chat_messages_page(
+    p_user_id bigint, p_channel_id bigint, p_since_seq bigint,
+    p_limit bigint, p_max_bytes bigint
+) RETURNS TABLE(messages jsonb, replay_cursor bigint, has_more boolean) AS $$
 DECLARE
     v_floor bigint;
     v_joined_at timestamptz;
+    v_high_water bigint;
+    v_rows refcursor;
+    v_row chat_messages;
+    v_item jsonb;
+    v_items jsonb[] := '{}';
+    v_bytes bigint := 3; -- JSON array brackets and the gateway's final newline
 BEGIN
-    SELECT history_floor_seq, joined_at INTO v_floor, v_joined_at
-      FROM chat_channel_members
-     WHERE channel_id = p_channel_id AND user_id = p_user_id;
+    SELECT m.history_floor_seq, m.joined_at, c.change_seq INTO v_floor, v_joined_at, v_high_water
+      FROM chat_channel_members m JOIN chat_channels c ON c.id = m.channel_id
+     WHERE m.channel_id = p_channel_id AND m.user_id = p_user_id;
     IF NOT FOUND THEN
         RAISE EXCEPTION 'not a member of channel %', p_channel_id
             USING ERRCODE='BZ163', HINT='{"type":"forbidden"}';
     END IF;
-    RETURN COALESCE((
-      SELECT jsonb_agg(
-               CASE WHEN m.parent_message_id IS NOT NULL AND NOT EXISTS (
-                    SELECT 1 FROM chat_messages parent
-                     WHERE parent.id = m.parent_message_id
-                       AND parent.seq > COALESCE(v_floor, 0)
-                       AND (v_floor IS NULL OR parent.created_at >= v_joined_at))
-                 THEN chat_message_to_json(m, p_user_id)
-                      || jsonb_build_object('parentMessageId', NULL, 'parentUnavailable', true)
-                 ELSE chat_message_to_json(m, p_user_id)
-               END
-               ORDER BY m.seq ASC)
-        FROM (
-          SELECT * FROM chat_messages
-           WHERE channel_id = p_channel_id AND seq > COALESCE(p_since_seq, 0)
-             -- GUEST_HISTORY_FLOOR: chat_messages_since
-             AND seq > COALESCE(v_floor, 0)
-             AND (v_floor IS NULL OR created_at >= v_joined_at)
-           ORDER BY seq ASC
-        ) m
-    ), '[]'::jsonb);
+    replay_cursor := COALESCE(p_since_seq, 0);
+    has_more := false;
+    -- NULL selects the latest top-level timeline window for a replacement snapshot.
+    -- Separate keyset scans keep both directions on the channel/seq index.
+    IF p_since_seq IS NULL THEN
+        OPEN v_rows FOR SELECT m.* FROM chat_messages m
+         WHERE m.channel_id = p_channel_id AND m.parent_message_id IS NULL
+           AND m.seq > COALESCE(v_floor, 0)
+           AND (v_floor IS NULL OR m.created_at >= v_joined_at)
+         ORDER BY m.seq DESC LIMIT p_limit + 1;
+    ELSE
+        OPEN v_rows FOR SELECT m.* FROM chat_messages m
+         WHERE m.channel_id = p_channel_id AND m.seq > p_since_seq
+           -- GUEST_HISTORY_FLOOR: chat_messages_page
+           AND m.seq > COALESCE(v_floor, 0)
+           AND (v_floor IS NULL OR m.created_at >= v_joined_at)
+         ORDER BY m.seq LIMIT p_limit + 1;
+    END IF;
+    LOOP
+        FETCH NEXT FROM v_rows INTO v_row;
+        EXIT WHEN NOT FOUND;
+        IF cardinality(v_items) >= p_limit THEN
+            has_more := true;
+            EXIT;
+        END IF;
+        v_item := chat_message_to_json(v_row, p_user_id);
+        IF v_row.parent_message_id IS NOT NULL AND NOT EXISTS (
+            SELECT 1 FROM chat_messages parent
+             WHERE parent.id = v_row.parent_message_id AND parent.channel_id = p_channel_id
+               AND parent.seq > COALESCE(v_floor, 0)
+               AND (v_floor IS NULL OR parent.created_at >= v_joined_at)) THEN
+            v_item := v_item || jsonb_build_object('parentMessageId', NULL, 'parentUnavailable', true);
+        END IF;
+        IF p_max_bytes IS NOT NULL THEN
+            -- jsonb::text separates array items with a comma and a space.
+            v_bytes := v_bytes + octet_length(v_item::text) +
+                       CASE WHEN cardinality(v_items) > 0 THEN 2 ELSE 0 END;
+            IF v_bytes > p_max_bytes THEN
+                has_more := true;
+                EXIT;
+            END IF;
+        END IF;
+        v_items := array_append(v_items, v_item);
+        replay_cursor := GREATEST(replay_cursor, v_row.seq);
+    END LOOP;
+    CLOSE v_rows;
+    IF NOT has_more AND p_since_seq IS NOT NULL THEN
+        replay_cursor := GREATEST(replay_cursor, v_high_water);
+    END IF;
+    messages := to_jsonb(v_items);
+    RETURN NEXT;
 END;
 $$ LANGUAGE plpgsql STABLE;
+
+-- GUEST_HISTORY_FLOOR: chat_messages_since delegates all filtering to chat_messages_page.
+-- Established unpaged SQL API for existing consumers.
+-- audit: READ_ONLY
+CREATE OR REPLACE FUNCTION chat_messages_since(
+    p_user_id bigint, p_channel_id bigint, p_since_seq bigint
+) RETURNS jsonb AS $$
+    SELECT messages FROM chat_messages_page(p_user_id, p_channel_id, COALESCE(p_since_seq, 0), NULL, NULL)
+$$ LANGUAGE sql STABLE;

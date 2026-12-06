@@ -11,7 +11,7 @@
  *       acceptance) → the interstitial dismisses and access flows.
  *
  * Seed: terms@test.local + an enabled scroll-required ToU + an 'on' require_terms
- * policy scoped to that user; feature.cae_runtime + feature.conditional_access ON.
+ * policy scoped to that user; feature.conditional_access ON (CAE runtime always enabled).
  *
  * Gate: E2E_CA_LIVE=1 (self-skips otherwise so the default suite stays green).
  */

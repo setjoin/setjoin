@@ -380,10 +380,12 @@ disabled and revoked authority is refused. Recovery's earlier fixed-window budge
 remains independently committed. The corpus also pins pending bootstrap grants,
 access-over-body precedence, cookie/CSRF/media checks, malformed/evaluated UV
 failures, lock horizon, target revocation and statement rollback.
-#420 factors the existing process-local denylist snapshot into `setjoin-threat`;
-the auth wrapper retains its boot seed/30-second timer and shutdown ownership.
-The shared task oracle verifies positive matches, foreign principals, failed
-refresh retention and authoritative removal with frozen Go.
+#420 factors the process-local denylist snapshot into `setjoin-threat`.
+The composed auth `PolicyRuntime` loads it at boot using its worker credential
+and refreshes it every 30 seconds. JWT admission fails closed until a snapshot
+has loaded. The runtime owns and stops its refresh task. The shared task oracle
+checks positive matches, foreign principals, failed-refresh retention, and
+authoritative removal against the frozen Go behavior.
 
 ## Auth background process ownership (#420)
 

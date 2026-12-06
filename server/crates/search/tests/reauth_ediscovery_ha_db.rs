@@ -255,7 +255,8 @@ async fn wave33_reauth_admin_ediscovery_purge_compaction_and_ha_leader_rpc() {
     let admin_pool = AdminWorkerPool::from_dsn(&worker_dsn, 4).expect("admin pool");
     let groups = Arc::new(GroupResolver::new(app_pool.clone()));
     let factory = TxFactory::with_admin_pool(app_pool, admin_pool, groups);
-    let gate = PolicyGate::from_tx_factory(factory.clone(), keys, "mailserver");
+    let gate = PolicyGate::from_tx_factory(factory.clone(), keys, "mailserver")
+        .with_denylist(crate::loaded_denylist(&worker_dsn).await);
 
     // Seed:
     // - Live Mail in mb_a

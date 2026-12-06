@@ -1,3 +1,4 @@
+-- audit: EXEMPT mailbox work-queue/SLA workflow reducer outside WP3 MUST classes
 CREATE OR REPLACE FUNCTION mail_work_notification_preferences_set(
   p_mailbox_id bigint,
   p_actor_user_id bigint,
@@ -13,9 +14,6 @@ SET search_path=pg_catalog,public AS $$
 DECLARE v_existing mail_work_operations%ROWTYPE; v_pref mail_work_notification_preferences%ROWTYPE;
   v_result jsonb;
 BEGIN
-  IF NOT COALESCE((SELECT enabled FROM feature_toggles WHERE key='feature.shared_mail_notifications'),false) THEN
-    RAISE EXCEPTION 'shared mail notifications are disabled' USING ERRCODE='BZ300';
-  END IF;
   IF p_operation_id IS NULL OR p_category NOT IN ('assignment','mention','due','breach','comment','handoff','priority','mailbox_rule')
      OR p_delivery NOT IN ('immediate','digest','off') OR p_expected_generation<0
      OR p_timezone IS NULL OR octet_length(p_timezone) NOT BETWEEN 1 AND 64

@@ -10,7 +10,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { get } from 'svelte/store';
 import { touRemediation } from '$lib/stores/touRemediation';
-import { httpRequest, typedFetch, problemFetch, ProblemError, HttpBodyTransportError, type TransportError } from '$lib/http';
+import { fetchAttachmentRange, httpRequest, typedFetch, problemFetch, ProblemError, HttpBodyTransportError, type TransportError } from '$lib/http';
 import { composeStore } from '$lib/stores/compose';
 import {
 	DRAFT_RECOVERY_STORAGE_KEY,
@@ -949,5 +949,92 @@ describe('httpRequest 401 draft recovery & session_expired redirect (A5 #697)', 
 		} finally {
 			trap.restore();
 		}
+	});
+});
+
+describe('native attachment transport', () => {
+	afterEach(() => {
+		vi.unstubAllGlobals();
+		delete window.setjoinNative;
+	});
+	const sha = 'a'.repeat(64);
+	const path = '/mail-attachment/' + sha;
+	const etag = '"' + sha + '"';
+	const origin = 'https://enrolled.example';
+
+	it('uses the enrolled gateway and native cookie digest for the packaged renderer', async () => {
+		vi.stubGlobal('location', new URL('file:///application/webmail/index.html'));
+		const sign = vi.fn(async () => 'bound-proof');
+		vi.mocked(peekDpopKey).mockResolvedValue({ jwk: {}, sign });
+		const read = vi.fn().mockResolvedValue(new Uint8Array([2]));
+		window.setjoinNative = { version: 1, capabilities: [], attachmentTransfer: {
+			context: async () => ({ origin, ath: 'cookie-digest' }), read, cancel: vi.fn(),
+		} } as unknown as NonNullable<Window['setjoinNative']>;
+		const wire = vi.fn();
+		vi.stubGlobal('fetch', wire);
+		await expect(fetchAttachmentRange('7', sha, 2, 1, 1, new AbortController().signal))
+			.resolves.toEqual(new Uint8Array([2]));
+		expect(sign).toHaveBeenCalledWith('POST', origin + '/api/mail/attachment-transfer-token', { hash: 'cookie-digest' });
+		expect(read).toHaveBeenCalledWith(expect.any(String), origin,
+			{ accountId: '7', sha, size: 2, start: 1, length: 1 }, 'bound-proof');
+		expect(wire).not.toHaveBeenCalled();
+	});
+
+	it('reads mail discovery and recovery bytes through the enrolled file transport', async () => {
+		vi.stubGlobal('location', new URL('file:///application/webmail/index.html'));
+		const sign = vi.fn(async () => 'bound-proof');
+		vi.mocked(peekDpopKey).mockResolvedValue({ jwk: {}, sign });
+		const mailRead = vi.fn().mockResolvedValueOnce({status:200, headers:{}, bytes:new TextEncoder().encode('{}')})
+			.mockResolvedValueOnce({status:206,headers:{etag:'"v"', 'content-range':'bytes 2-3/4'},bytes:new Uint8Array([3,4])});
+		window.setjoinNative = { version:1, capabilities:[], attachmentTransfer: {
+			context:async () => ({origin,ath:'active-cookie-digest'}), mailRead, cancel:vi.fn(),
+		} } as unknown as NonNullable<Window['setjoinNative']>;
+		await expect((await httpRequest('/.well-known/jmap')).json()).resolves.toEqual({});
+		const path = '/jmap/recovery-raw/12/44';
+		const { fetchRecoveryBytes } = await import('$lib/jmap/client');
+		const response = await fetchRecoveryBytes(origin + path, undefined, {Range:'bytes=2-3','If-Match':'"v"'});
+		expect(response.status).toBe(206);
+		expect(new Uint8Array(await response.arrayBuffer())).toEqual(new Uint8Array([3,4]));
+		expect(mailRead).toHaveBeenLastCalledWith(expect.any(String),origin,{path,method:'GET',headers:{
+			range:'bytes=2-3','if-match':'"v"',dpop:'bound-proof'},body:undefined});
+		expect(sign).toHaveBeenLastCalledWith('GET',origin + path,{hash:'active-cookie-digest'});
+	});
+
+	it('cancels the pending packaged request with its own IPC id', async () => {
+		vi.stubGlobal('location', new URL('file:///application/webmail/index.html'));
+		vi.mocked(peekDpopKey).mockResolvedValue(null);
+		const pending = Promise.withResolvers<never>();
+		const started = Promise.withResolvers<string>();
+		const cancel = vi.fn(() => { pending.reject(new Error('cancelled request')); return Promise.resolve(); });
+		window.setjoinNative = { version:1, capabilities:[], attachmentTransfer: {
+			context:async () => ({origin,ath:'active-cookie-digest'}),
+			mailRead:(id:string) => { started.resolve(id); return pending.promise; }, cancel,
+		} } as unknown as NonNullable<Window['setjoinNative']>;
+		const controller = new AbortController();
+		const request = httpRequest('/auth/me',{signal:controller.signal});
+		const id = await started.promise;
+		controller.abort();
+		await expect(request).rejects.toMatchObject({name:'AbortError'});
+		expect(cancel).toHaveBeenCalledWith(id);
+	});
+
+	it('mint uses the hosted session transport and bytes use only the hash-bound bearer', async () => {
+		vi.stubGlobal('location', new URL(origin));
+		const sign = vi.fn(async () => 'session-proof');
+		vi.mocked(peekDpopKeySync).mockReturnValue({ jwk: {}, sign });
+		const wire = vi.fn().mockResolvedValueOnce(Response.json({ token: 'scoped', sha256: sha, path, size: '2', etag }))
+			.mockResolvedValueOnce(new Response(new Uint8Array([2]), {
+				status: 206, headers: { ETag: etag, 'Content-Range': 'bytes 1-1/2' },
+			}));
+		vi.stubGlobal('fetch', wire);
+		await fetchAttachmentRange('7', sha, 2, 1, 1, new AbortController().signal);
+		const [[mint, mintInit], [url, getInit]] = wire.mock.calls;
+		expect(mint).toBe('/api/mail/attachment-transfer-token');
+		expect(mintInit.credentials).toBe('include');
+		expect(new Headers(mintInit.headers).get('DPoP')).toBe('session-proof');
+		expect(url).toBe(origin + path);
+		expect(getInit).toMatchObject({ credentials: 'omit', redirect: 'error',
+			headers: { Authorization: 'Bearer scoped', Range: 'bytes=1-1', 'If-Range': etag } });
+		expect(new Headers(getInit.headers).has('DPoP')).toBe(false);
 	});
 });

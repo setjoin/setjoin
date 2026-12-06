@@ -149,6 +149,8 @@ pub(crate) enum Action {
     ConfigExport,
     ConfigImport,
     AdminHealth,
+    SwitchesList,
+    SwitchUpdate,
     FeaturesList,
     FeatureMode,
     FeatureSet,
@@ -169,7 +171,7 @@ pub(crate) fn action(method: &Method, path: &str) -> Option<Action> {
     let reads = matches!(*method, Method::GET | Method::HEAD);
     let (post, delete) = (*method == Method::POST, *method == Method::DELETE);
     let put = *method == Method::PUT;
-    let table: [(bool, &str, Action); 28] = [
+    let table: [(bool, &str, Action); 30] = [
         (post, "/api/admin/reload", Action::Reload),
         (reads, "/api/admin/system/version", Action::Version),
         (
@@ -202,6 +204,8 @@ pub(crate) fn action(method: &Method, path: &str) -> Option<Action> {
         ),
         (reads, "/api/admin/health", Action::AdminHealth),
         (reads, "/api/admin/features", Action::FeaturesList),
+        (reads, "/api/admin/switches", Action::SwitchesList),
+        (put, "/api/admin/switches/{key}", Action::SwitchUpdate),
         (
             put,
             "/api/admin/features/registry-mode",
@@ -246,6 +250,7 @@ fn gate(what: Action) -> &'static [&'static str] {
         | Action::ConfigImport
         | Action::FeatureMode
         | Action::FeatureSet
+        | Action::SwitchUpdate
         | Action::FeatureDelete
         | Action::WelcomePut
         | Action::WelcomeTest => &setjoin_platform::SYSTEM_CONFIG,
@@ -536,6 +541,8 @@ fn is_group_b(what: Action) -> bool {
     matches!(
         what,
         Action::AdminHealth
+            | Action::SwitchesList
+            | Action::SwitchUpdate
             | Action::FeaturesList
             | Action::FeatureMode
             | Action::FeatureSet
@@ -623,6 +630,51 @@ impl Call<'_> {
                 .kind(&kind)
                 .code(code),
         )
+    }
+    async fn update_switch(
+        &self,
+        key: &str,
+        enabled: bool,
+        reason: &str,
+        require_registered: bool,
+    ) -> Response<Body> {
+        match features::update_switch(
+            self.factory,
+            self.admin,
+            key,
+            enabled,
+            require_registered,
+            self.ip,
+            reason,
+            self.operation,
+        )
+        .await
+        {
+            CommandOutcome::Committed(true) => self.empty(204),
+            CommandOutcome::Committed(false) => {
+                let _ = setjoin_platform::console_denied(
+                    self.factory,
+                    self.user,
+                    self.path,
+                    "system.config",
+                    self.operation,
+                )
+                .await;
+                self.error(403, "Forbidden")
+            }
+            CommandOutcome::RolledBack(rejection) => match rejection {
+                setjoin_pg::Rejection::Statement(e) | setjoin_pg::Rejection::Body(e) => {
+                    match features::reducer_problem(&e) {
+                        Some(problem) => {
+                            self.feature(problem.status, &problem.kind, problem.detail)
+                        }
+                        None => self.internal(),
+                    }
+                }
+                _ => self.internal(),
+            },
+            CommandOutcome::Unknown { operation } => self.unknown(operation),
+        }
     }
     fn unknown(&self, operation: setjoin_contracts::ids::OperationId) -> Response<Body> {
         unknown_outcome(operation, self.c, self.id)
@@ -801,6 +853,37 @@ async fn serve_b(
                 response
             }
         },
+        Action::SwitchesList => match features::switches(factory, admin, overrides).await {
+            Ok(body) => call.json(body, 200),
+            Err(_) => call.internal(),
+        },
+        Action::SwitchUpdate => {
+            let key = segment(&path, 4);
+            if features::lookup(&key).is_none() {
+                return call.feature(404, "unknown_switch", "No registered switch has this key");
+            }
+            if key == features::SOD_MODE_KEY {
+                return call.feature(
+                    403,
+                    "protected_feature_key",
+                    "Use the dedicated SoD mode endpoint",
+                );
+            }
+            let reason = match feature_reason(&r) {
+                Ok(reason) => reason,
+                Err((code, detail)) => return call.feature(400, code, detail),
+            };
+            #[derive(serde::Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Update {
+                enabled: bool,
+            }
+            let body = match input::strict::<Update>(&mut r, 8 << 10).await {
+                Ok(body) => body,
+                Err(detail) => return call.feature(400, "invalid_request", detail),
+            };
+            call.update_switch(&key, body.enabled, &reason, true).await
+        }
         Action::FeaturesList => match features::list(factory, admin, overrides).await {
             Ok(body) => call.json(body, 200),
             Err(_) => call.internal(),
@@ -844,20 +927,7 @@ async fn serve_b(
                     let Some(enabled) = body.enabled else {
                         return call.feature(400, "invalid_request", "enabled is required");
                     };
-                    mapped(
-                        features::set(
-                            factory,
-                            user,
-                            admin,
-                            &key,
-                            enabled,
-                            call.ip,
-                            &reason,
-                            call.operation,
-                        )
-                        .await,
-                        |()| None,
-                    )
+                    return call.update_switch(&key, enabled, &reason, false).await;
                 }
                 Action::FeatureDelete => mapped(
                     features::delete_unknown(

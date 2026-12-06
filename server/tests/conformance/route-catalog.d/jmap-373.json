@@ -556,15 +556,6 @@
           }
         },
         {
-          "kind": "invalid-input",
-          "golden": "server/tests/conformance/jmap/families/tasks/task-list-get-disabled.json",
-          "replay": {
-            "package": "setjoin-gateway",
-            "target": "suite_jmap_family",
-            "test": "jmap_family_373::task_list_get_disabled"
-          }
-        },
-        {
           "kind": "entitlement-denied",
           "golden": "server/tests/conformance/jmap/families/tasks/task-list-get-entitlement-denied.json",
           "replay": {

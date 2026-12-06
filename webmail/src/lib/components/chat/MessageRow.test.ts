@@ -442,14 +442,7 @@ describe('MessageRow — A3 QoL Task 15: overflow menu (pin/save/translate)', ()
 		expect(screen.getByText('Remove from saved')).toBeTruthy();
 	});
 
-	it('translate is absent when feature.assist is off', async () => {
-		render(MessageRow, { ...baseProps, message: msg({ messageId: 9, body: 'hello' }), isMine: false });
-		await fireEvent.click(screen.getByLabelText('More actions'));
-		expect(screen.queryByText('Translate')).toBeNull();
-	});
-
-	it('with feature.assist on, Translate renders the translation inline with a Show original toggle (never replacing the body)', async () => {
-		jmapSession.set({ effectiveCapabilities: { features: { assist: true } } } as never);
+	it('Translate renders the translation inline with a Show original toggle (never replacing the body)', async () => {
 		vi.mocked(chatApi.translateMessage).mockResolvedValue({ translated: 'bonjour' });
 		render(MessageRow, { ...baseProps, message: msg({ messageId: 9, body: 'hello' }), isMine: false });
 		await fireEvent.click(screen.getByLabelText('More actions'));

@@ -615,6 +615,7 @@ async fn run_inner(action: &str, kind: &str) -> Result<(), BoxError> {
                 Arc::new(common::recovery_keys()),
                 "mailserver",
             )
+            .with_denylist(common::loaded_denylist(&db).await?)
             .with_guest_allowlist(Arc::new(setjoin_gateway::http_gate::GatewayGuestAllowlist)),
         );
         gate.engine().initialize().await;

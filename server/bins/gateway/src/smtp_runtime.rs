@@ -27,25 +27,26 @@ use setjoin_smtp::{
     RawBlobs, Server, Submission,
 };
 use setjoin_threat::{registry::ProtocolSessionRegistry, Gate, ThreatGate};
-use std::{path::PathBuf, sync::Arc};
+use std::{path::PathBuf, sync::Arc, time::Duration};
 use tokio::{net::TcpListener, sync::watch};
 
 pub struct SmtpRuntime {
     inbound: Vec<(Arc<Server>, TcpListener)>,
     submission: Option<(Arc<Submission>, TcpListener)>,
-    /// Sockets whose admin toggle is off: systemd keeps them, every connection is
-    /// accepted and closed at once (Go does not bind a disabled listener).
-    closed: Vec<TcpListener>,
+    registry: Arc<ProtocolSessionRegistry>,
     revocations: Arc<setjoin_authz::session_denylist::SessionDenylist>,
     direct: String,
     listen_hub: Option<setjoin_pg::ListenHub>,
-    flags: Arc<dyn Flags>,
+    gate: Arc<Gate>,
 }
 
 /// Live `feature_toggles` through the shared gate's authoritative snapshot.
 pub struct GateFlags(pub Arc<Gate>);
 impl Flags for GateFlags {
     fn enabled(&self, key: &str) -> bool {
+        self.0.enabled(key)
+    }
+    fn protocol_enabled(&self, key: &str) -> bool {
         self.0.enabled(key)
     }
 }
@@ -311,23 +312,15 @@ pub fn start_with_trust_cache_and_tx(
             "SMTP activation refused: the shared flag/threat gate (#420) is not wired".into(),
         );
     };
-    // Go reads feature.smtp_inbound / feature.smtp_submission once at startup and
-    // does not bind a disabled listener; the sockets stay but nothing is served.
-    let mut closed = Vec::new();
-    let (inbound, implicit) = if gate.enabled("feature.smtp_inbound") {
-        (inbound, implicit)
-    } else {
-        eprintln!("SMTP inbound disabled by feature toggle");
-        closed.extend(inbound.into_iter().chain(implicit));
-        (None, None)
-    };
-    let submission = if gate.enabled("feature.smtp_submission") {
-        submission
-    } else {
-        eprintln!("SMTP submission disabled by feature toggle");
-        closed.extend(submission);
-        None
-    };
+    // Keep systemd-passed listeners bound so live feature.smtp_inbound /
+    // feature.smtp_submission toggle transitions (OFF <-> ON) take effect
+    // without restart; disabled listeners close accepted sockets with 0 bytes (#762).
+    if !gate.enabled("feature.smtp_inbound") {
+        eprintln!("SMTP inbound currently disabled by feature toggle (bound for live reload)");
+    }
+    if !gate.enabled("feature.smtp_submission") {
+        eprintln!("SMTP submission currently disabled by feature toggle (bound for live reload)");
+    }
     let dsn = get("DB_DSN")
         .filter(|v| !v.is_empty())
         .ok_or("DB_DSN is required for SMTP")?;
@@ -457,12 +450,79 @@ pub fn start_with_trust_cache_and_tx(
     Ok(Some(SmtpRuntime {
         inbound: inbound_listeners,
         submission: msa,
-        closed,
+        registry,
         revocations,
         direct,
         listen_hub: None,
-        flags,
+        gate,
     }))
+}
+
+enum ConfigListener {
+    Hub(setjoin_pg::ListenSubscription),
+    Direct(setjoin_pg::workers::DirectListener),
+}
+
+impl ConfigListener {
+    async fn connect(hub: Option<&setjoin_pg::ListenHub>, direct: &str) -> Option<Self> {
+        if let Some(hub) = hub {
+            match hub.subscribe("config_changed").await {
+                Ok(sub) => return Some(Self::Hub(sub)),
+                Err(err) => eprintln!("SMTP switch subscription unavailable: {err}"),
+            }
+        }
+        if direct.is_empty() {
+            return None;
+        }
+        match setjoin_pg::workers::DirectListener::connect(direct, "config_changed").await {
+            Ok(listener) => Some(Self::Direct(listener)),
+            Err(err) => {
+                eprintln!("SMTP switch LISTEN failed: {err}");
+                None
+            }
+        }
+    }
+
+    async fn recv(&mut self) -> bool {
+        match self {
+            Self::Hub(sub) => sub.recv().await.is_some(),
+            Self::Direct(listener) => listener.recv().await.is_some(),
+        }
+    }
+}
+
+async fn watch_smtp_switch<F: std::future::Future<Output = ()>>(
+    hub: Option<setjoin_pg::ListenHub>,
+    direct: String,
+    mut stop: watch::Receiver<bool>,
+    mut refresh: impl FnMut() -> F,
+) {
+    let mut ticks = tokio::time::interval(Duration::from_secs(30));
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut listener: Option<ConfigListener> = None;
+    while !*stop.borrow() {
+        tokio::select! {
+            biased;
+            _ = stop.changed() => break,
+            _ = ticks.tick() => {
+                if listener.is_none() {
+                    match tokio::time::timeout(Duration::from_secs(2), ConfigListener::connect(hub.as_ref(), &direct)).await {
+                        Ok(connected) => listener = connected,
+                        Err(_) => eprintln!("SMTP switch LISTEN timed out"),
+                    }
+                }
+            }
+            received = async { match &mut listener {
+                Some(listener) => listener.recv().await,
+                None => std::future::pending().await,
+            } } => {
+                if !received {
+                    listener = None;
+                }
+            }
+        }
+        refresh().await;
+    }
 }
 
 impl SmtpRuntime {
@@ -498,21 +558,27 @@ impl SmtpRuntime {
             }
         }
         let mut tasks = tokio::task::JoinSet::new();
-        if !self.inbound.is_empty() {
-            let flags = self.flags.clone();
-            let mut stopped = stop.clone();
+        {
+            let gate = self.gate;
+            let registry = self.registry;
+            let has_submission = self.submission.is_some();
+            let switch_stop = stop.clone();
+            let hub = self.listen_hub.clone();
+            let direct = self.direct.clone();
             tasks.spawn(async move {
-                let mut previous=None;
-                loop {
-                    let current=flags.enabled("feature.spam_model_batch_load");
-                    if previous!=Some(current) {
-                        if current {
-                            eprintln!("SMTP warning: spam model batch loading ENABLED (feature.spam_model_batch_load) — INCREASES MEMORY FOOTPRINT: models for the scoring batch are held resident (~24 MB per user model at the default 2^20 feature size, up to 50 models per active inbound connection); a model trained mid-batch is seen by scoring only after the batch boundary. Disable the toggle to restore per-message model loads");
-                        } else {eprintln!("SMTP: spam model batch loading disabled (feature.spam_model_batch_load) — per-message model loads (historical behavior)");}
-                        previous=Some(current);
+                watch_smtp_switch(hub, direct, switch_stop, || async {
+                    match tokio::time::timeout(Duration::from_secs(2), gate.reload_flags()).await {
+                        Ok(Ok(()))
+                            if has_submission && !gate.enabled("feature.smtp_submission") =>
+                        {
+                            registry.evict_all();
+                        }
+                        Ok(Ok(())) => {}
+                        Ok(Err(err)) => eprintln!("SMTP switch reload failed: {err}"),
+                        Err(_) => eprintln!("SMTP switch reload timed out"),
                     }
-                    tokio::select! {_=stopped.changed()=>return,_=tokio::time::sleep(std::time::Duration::from_secs(1))=>{}}
-                }
+                })
+                .await;
             });
         }
         if self.submission.is_some() {
@@ -545,17 +611,6 @@ impl SmtpRuntime {
             let stop = stop.clone();
             tasks.spawn(async move {
                 let _ = server.serve(listener, stop).await;
-            });
-        }
-        for listener in self.closed {
-            let mut stop = stop.clone();
-            tasks.spawn(async move {
-                loop {
-                    tokio::select! {
-                        _ = stop.changed() => return,
-                        accepted = listener.accept() => { drop(accepted); }
-                    }
-                }
             });
         }
         while tasks.join_next().await.is_some() {}
@@ -595,6 +650,36 @@ mod tests {
     }
     async fn socket() -> TcpListener {
         TcpListener::bind("127.0.0.1:0").await.unwrap()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn switch_reloads_after_notification_receiver_closes() {
+        let hub = setjoin_pg::ListenHub::spawn(
+            "postgres://nobody@127.0.0.1:9/none",
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .unwrap();
+        let (stop, shutdown) = watch::channel(false);
+        let (observed, mut refreshes) = tokio::sync::mpsc::unbounded_channel();
+        let task = tokio::spawn(watch_smtp_switch(
+            Some(hub.clone()),
+            String::new(),
+            shutdown,
+            move || {
+                observed.send(()).unwrap();
+                std::future::ready(())
+            },
+        ));
+        refreshes.recv().await.unwrap();
+        hub.shutdown().await;
+        tokio::time::timeout(Duration::from_secs(1), refreshes.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::advance(Duration::from_secs(30)).await;
+        refreshes.recv().await.unwrap();
+        stop.send(true).unwrap();
+        task.await.unwrap();
     }
 
     #[test]

@@ -6030,9 +6030,7 @@ paths:
       tags: [generated]
       summary: "Preview authoritative offline and connectivity policy"
       description: >-
-        Available before connectivity-aware sync enablement so an authorized
-        administrator can validate the future winning policy. While the feature
-        is disabled the projection reports mode `off`; this route never enables it.
+        Shows an authorized administrator the effective offline policy for a device.
       requestBody:
         required: true
         content:
@@ -8162,7 +8160,13 @@ paths:
     get:
       tags: [Mail recovery]
       summary: Stream exact receipt-eligible RFC 5322 bytes for the authenticated mailbox
+      parameters:
+        - {"name": "Range", "in": "header", "schema": {"type": "string"}, "description": "One byte range, at most 2 MiB."}
+        - {"name": "If-Match", "in": "header", "schema": {"type": "string"}, "description": "Strong ETag from the previous partial response."}
       responses:
+        "206": {"description": "Exact recovery chunk. Persist its strong ETag before requesting the next range.", "headers": {"ETag": {"schema": {"type": "string"}}, "Content-Range": {"schema": {"type": "string"}}}, "content": {"message/rfc822": {"schema": {"type": "string", "format": "binary"}}}}
+        "412": {"description": "The selected representation changed."}
+        "416": {"description": "The byte range is invalid, unsatisfiable or exceeds 2 MiB."}
         "200":
           description: Exact no-store raw MIME bytes
           content:
@@ -13438,8 +13442,6 @@ components:
         background_sync_allowed: { type: boolean, default: true }
         automatic_network_max: { type: string, enum: [never, unmetered, any], default: unmetered }
         attachment_prefetch_max: { type: string, enum: [never, unmetered, always], default: never }
-        opportunistic_requires_charging: { type: boolean, default: true }
-        connectivity_sync_mode: { type: string, enum: [off, observe, execute], default: off }
     OfflineEnabled:
       type: object
       additionalProperties: false
@@ -13456,7 +13458,10 @@ components:
     OfflineSyncPreferencesRequest:
       type: object
       additionalProperties: false
-      required: [optIn, windowDays, backgroundSyncEnabled, automaticNetwork, attachmentPrefetch]
+      oneOf:
+        - { required: [optIn], maxProperties: 1 }
+        - required: [backgroundSyncEnabled, automaticNetwork, attachmentPrefetch]
+          dependentRequired: { optIn: [windowDays], windowDays: [optIn] }
       properties:
         optIn: { type: boolean }
         windowDays: { type: integer, minimum: 0 }
@@ -13472,26 +13477,26 @@ components:
     OfflineSyncQoS:
       type: object
       additionalProperties: false
-      required: [schemaVersion, mode, backgroundAllowed, requested, effective, sources]
+      required: [schemaVersion, backgroundAllowed, requested, effective, sources]
       properties:
         schemaVersion: { type: integer, const: 1 }
-        mode: { type: string, enum: [off, observe, execute] }
         backgroundAllowed: { type: boolean }
         requested:
+          type: object
+          additionalProperties: false
+          required: [automaticNetwork, attachmentPrefetch, backgroundSyncEnabled, optIn]
+          properties:
+            optIn: { type: boolean }
+            backgroundSyncEnabled: { type: boolean }
+            automaticNetwork: { type: string, enum: [never, unmetered, any] }
+            attachmentPrefetch: { type: string, enum: [never, unmetered, always] }
+        effective:
           type: object
           additionalProperties: false
           required: [automaticNetwork, attachmentPrefetch]
           properties:
             automaticNetwork: { type: string, enum: [never, unmetered, any] }
             attachmentPrefetch: { type: string, enum: [never, unmetered, always] }
-        effective:
-          type: object
-          additionalProperties: false
-          required: [automaticNetwork, attachmentPrefetch, opportunisticRequiresCharging]
-          properties:
-            automaticNetwork: { type: string, enum: [never, unmetered, any] }
-            attachmentPrefetch: { type: string, enum: [never, unmetered, always] }
-            opportunisticRequiresCharging: { type: boolean }
         sources:
           type: object
           additionalProperties: false
@@ -13510,7 +13515,7 @@ components:
         requireApproval: { type: boolean }
         syncQoS:
           allOf: [{ $ref: "#/components/schemas/OfflineSyncQoS" }]
-          description: Present only when both offline mail and connectivity-aware sync are enabled.
+          description: Effective admin policy intersected with the registered device preferences.
     OfflinePolicyPreviewResponse:
       type: object
       additionalProperties: false

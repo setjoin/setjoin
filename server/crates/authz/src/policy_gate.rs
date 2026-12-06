@@ -18,9 +18,7 @@
 //!      `Imap` / `SmtpSubmission` / `Ldap` / DAV `Basic`.
 //! 3. **Live Guest Belt:** live `guest_account_status($1)` overrides JWT `acct`.
 //! 4. **Revocation & CAE:** in-memory `DenylistView` + durable
-//!    `session_revocations`; cold/unloaded denylist fails closed when
-//!    `feature.cae_runtime = true` (staying compatible with `denylist: None`
-//!    harnesses when `cae_runtime = false`).
+//!    `session_revocations`; an absent or unloaded denylist refuses admission.
 //! 5. **DPoP & `sif`** (JWT surfaces).
 //! 6. **Device Trust & Lockdown** (all surfaces unless break-glass;
 //!    `device_bound = false` on IMAP/SMTP/LDAP/Basic/Negotiate).
@@ -144,6 +142,24 @@ impl ProtocolSurface {
             Self::SmtpSubmission => Some("mail"),
             Self::Ldap => None,
             Self::Agent => None,
+        }
+    }
+
+    /// Org-level protocol switch gating this surface (`None` means no separate protocol toggle).
+    pub const fn org_switch_key(self) -> Option<&'static str> {
+        match self {
+            Self::Imap => Some("feature.imap"),
+            Self::SmtpSubmission => Some("feature.smtp_submission"),
+            Self::Ldap => Some("feature.ldap_gal"),
+            Self::CalDav => Some("feature.caldav"),
+            Self::CardDav => Some("feature.carddav"),
+            Self::Agent => Some("feature.agent_access"),
+            Self::Http
+            | Self::Jmap
+            | Self::DriveNativeToken
+            | Self::AttachmentTransfer
+            | Self::WebSocket
+            | Self::Sse => None,
         }
     }
 
@@ -456,7 +472,7 @@ pub enum GateDenial {
     GuestNotFound,
     /// Stage 4: Session revoked (in-memory denylist or durable `session_revocations`).
     SessionRevoked,
-    /// Stage 4: `feature.cae_runtime = true` and `DenylistView` is absent or cold/unloaded.
+    /// Stage 4: the required session denylist is absent or unloaded.
     DenylistUnavailable,
     /// Stage 5: DPoP proof missing, replayed, or thumbprint mismatch.
     TokenBindingFailed,
@@ -491,6 +507,8 @@ pub enum GateDenial {
     MailboxBlocked,
     /// Agent surface is disabled (`feature.agent_access` is OFF or registry unready).
     AgentAccessDisabled,
+    /// Protocol surface is disabled by its org-level switch (`feature.imap`, etc.).
+    ProtocolDisabled(&'static str),
     /// Fail-closed database or dependency unavailability (`503`).
     Unavailable(String),
 }
@@ -880,14 +898,33 @@ impl GateAdmission {
 // ---------------------------------------------------------------------------
 
 struct RuntimeFlags {
-    cae_runtime: bool,
     conditional_access: bool,
     device_trust_enforcement: bool,
     device_lockdown: bool,
     token_binding: bool,
     guest_accounts: bool,
     agent_access: bool,
+    imap: bool,
+    smtp_submission: bool,
+    ldap_gal: bool,
+    caldav: bool,
+    carddav: bool,
     registry_ready: bool,
+}
+
+impl RuntimeFlags {
+    fn protocol_denial(&self, surface: ProtocolSurface) -> Option<&'static str> {
+        match surface {
+            ProtocolSurface::Imap => (!self.imap).then_some("feature.imap"),
+            ProtocolSurface::SmtpSubmission => {
+                (!self.smtp_submission).then_some("feature.smtp_submission")
+            }
+            ProtocolSurface::Ldap => (!self.ldap_gal).then_some("feature.ldap_gal"),
+            ProtocolSurface::CalDav => (!self.caldav).then_some("feature.caldav"),
+            ProtocolSurface::CardDav => (!self.carddav).then_some("feature.carddav"),
+            _ => None,
+        }
+    }
 }
 
 /// Unified multi-protocol admission gate.
@@ -1099,13 +1136,12 @@ impl<K: KeySource + 'static> PolicyGate<K> {
         &self.passwords
     }
 
-    /// Return whether at least one of the 5 runtime security gate feature toggles
+    /// Return whether at least one of the runtime security gate feature toggles
     /// is enabled while the feature-toggle registry is ready.
     pub async fn any_runtime_gate_flag_on(&self) -> Result<bool, GateDenial> {
         let flags = self.read_runtime_flags().await?;
         Ok(flags.registry_ready
-            && (flags.cae_runtime
-                || flags.conditional_access
+            && (flags.conditional_access
                 || flags.device_trust_enforcement
                 || flags.device_lockdown
                 || flags.token_binding))
@@ -1322,6 +1358,9 @@ impl<K: KeySource + 'static> PolicyGate<K> {
                 .await
                 .map_err(|e| (e, None))?;
             let flags = self.read_runtime_flags().await.map_err(|e| (e, None))?;
+            if let Some(key) = flags.protocol_denial(req.surface) {
+                return Err((GateDenial::ProtocolDisabled(key), None));
+            }
             (flags, verified)
         };
 
@@ -1337,7 +1376,6 @@ impl<K: KeySource + 'static> PolicyGate<K> {
             &verified.jti,
             &verified.family,
             verified.issued_at,
-            flags.cae_runtime,
         )
         .await
         .map_err(|e| (e, None))?;
@@ -1346,8 +1384,7 @@ impl<K: KeySource + 'static> PolicyGate<K> {
         if matches!(
             verified.auth_kind,
             AuthKind::JwtBearer | AuthKind::AttachmentToken
-        ) && flags.cae_runtime
-        {
+        ) {
             self.check_dpop_and_sif(req, &verified.claims, verified.raw_bearer, now, &flags)
                 .map_err(|e| (e, None))?;
         }
@@ -1571,12 +1608,14 @@ impl<K: KeySource + 'static> PolicyGate<K> {
             return Err(GateDenial::SessionRevoked);
         }
         let flags = self.read_runtime_flags().await?;
+        if let Some(key) = flags.protocol_denial(admission.surface()) {
+            return Err(GateDenial::ProtocolDisabled(key));
+        }
         self.check_revocation_and_cae(
             admission.user_id(),
             admission.token_id(),
             admission.token_family(),
             admission.issued_at(),
-            flags.cae_runtime,
         )
         .await?;
         if !admission.device_id.is_empty() {
@@ -2487,8 +2526,8 @@ impl<K: KeySource + 'static> PolicyGate<K> {
         required_app: Option<&str>,
     ) -> Result<AgentAdmissionMeta, GateDenial> {
         let flags = self.read_runtime_flags().await?;
-        if !flags.agent_access {
-            return Err(GateDenial::EntitlementDenied("feature.agent_access".into()));
+        if !flags.registry_ready || !flags.agent_access {
+            return Err(GateDenial::AgentAccessDisabled);
         }
         if !is_uuid_syntax(grant_id) {
             return Err(GateDenial::InvalidCredential);
@@ -2551,13 +2590,17 @@ impl<K: KeySource + 'static> PolicyGate<K> {
 
     async fn read_runtime_flags(&self) -> Result<RuntimeFlags, GateDenial> {
         let keys: Vec<String> = [
-            "feature.cae_runtime",
             "feature.conditional_access",
             "feature.device_trust_enforcement",
             "feature.device_lockdown",
             "feature.token_binding",
             "feature.guest_accounts",
             "feature.agent_access",
+            "feature.imap",
+            "feature.smtp_submission",
+            "feature.ldap_gal",
+            "feature.caldav",
+            "feature.carddav",
         ]
         .into_iter()
         .map(str::to_owned)
@@ -2589,13 +2632,17 @@ impl<K: KeySource + 'static> PolicyGate<K> {
             })
         };
         Ok(RuntimeFlags {
-            cae_runtime: on("feature.cae_runtime"),
             conditional_access: on("feature.conditional_access"),
             device_trust_enforcement: on("feature.device_trust_enforcement"),
             device_lockdown: on("feature.device_lockdown"),
             token_binding: on("feature.token_binding"),
             guest_accounts: on("feature.guest_accounts"),
             agent_access: on("feature.agent_access"),
+            imap: on("feature.imap"),
+            smtp_submission: on("feature.smtp_submission"),
+            ldap_gal: on("feature.ldap_gal"),
+            caldav: on("feature.caldav"),
+            carddav: on("feature.carddav"),
             registry_ready,
         })
     }
@@ -2666,7 +2713,6 @@ impl<K: KeySource + 'static> PolicyGate<K> {
         jti: &str,
         family: &str,
         issued_at: i64,
-        cae_runtime: bool,
     ) -> Result<(), GateDenial> {
         if let Some(denylist) = &self.denylist {
             if denylist.is_revoked(user_id, jti, family, issued_at) {
@@ -2702,7 +2748,7 @@ impl<K: KeySource + 'static> PolicyGate<K> {
         if revoked == Some(true) {
             return Err(GateDenial::SessionRevoked);
         }
-        if cae_runtime && self.denylist.as_ref().is_none_or(|d| !d.loaded()) {
+        if self.denylist.as_ref().is_none_or(|d| !d.loaded()) {
             return Err(GateDenial::DenylistUnavailable);
         }
         if revoked.is_none() {
@@ -2998,11 +3044,14 @@ pub async fn check_protocol_post_auth(
         return Err(GateDenial::SessionRevoked);
     }
 
-    // Device lockdown check across all non-device-bound protocols unless break-glass.
-    let keys: Vec<String> = ["feature.conditional_access", "feature.device_lockdown"]
+    // Protocol switch + device lockdown check across all non-device-bound protocols.
+    let mut keys: Vec<String> = ["feature.conditional_access", "feature.device_lockdown"]
         .into_iter()
         .map(str::to_owned)
         .collect();
+    if let Some(sw) = surface.org_switch_key() {
+        keys.push(sw.to_owned());
+    }
     let flag_rows = tokio::time::timeout(
         crate::precheck_timeout(),
         pool.run_public_read_pipelined(
@@ -3018,6 +3067,11 @@ pub async fn check_protocol_post_auth(
             .iter()
             .any(|r| r.get::<_, String>(0) == k && r.get::<_, bool>(1))
     };
+    if let Some(sw) = surface.org_switch_key() {
+        if !on(sw) {
+            return Err(GateDenial::ProtocolDisabled(sw));
+        }
+    }
     if on("feature.conditional_access") && on("feature.device_lockdown") {
         let bg = store::break_glass(pool)
             .await

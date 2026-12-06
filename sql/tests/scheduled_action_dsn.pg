@@ -125,7 +125,7 @@ SELECT is(
   (SELECT outcome FROM scheduled_action_log WHERE action_id =
      (SELECT id FROM scheduled_actions WHERE action_kind = 'dsn'
         AND payload @> jsonb_build_object('queue_id', 770004))
-   ORDER BY at DESC LIMIT 1),
+   ORDER BY at DESC, id DESC LIMIT 1),
   'retry', 'the dispatcher logged a retry (the raise did not become a failure)');
 SELECT is(
   (SELECT status FROM outbound_queue WHERE id = 770004),

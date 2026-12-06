@@ -38,9 +38,10 @@ async fn closed(socket: &mut Socket) -> Result<(), BoxError> {
         other => Err(format!("connection remained open {other:?}").into()),
     }
 }
-fn routes(
+async fn routes(
     db: &Db,
 ) -> Result<(RouteTable, setjoin_jmap::connections::ConnectionRegistry), BoxError> {
+    let denylist = common::loaded_denylist(db).await?;
     let commands = Arc::new({
         let __tx_app = common::patient_exec(db.app.as_deref().unwrap_or(&db.dsn), 4)?;
         let __tx_worker = Some(common::patient_worker(&db.dsn, 4)?);
@@ -55,7 +56,7 @@ fn routes(
             exec: __tx_app,
             keys: common::recovery_keys(),
             issuer: "mailserver".into(),
-            denylist: None,
+            denylist: Some(denylist),
         }
     });
     let ws = WebSocketRoute::new(commands.clone(), db.direct.clone());
@@ -91,7 +92,7 @@ async fn deferred_batch_forwards_whole_before_any_native_write() -> Result<(), B
     let a = fixture::account(&owner, "jmap4-deferred").await?;
     let result=async {
         let batch=json!({"@type":"Request","id":"deferred","using":["urn:ietf:params:jmap:core","urn:ietf:params:jmap:mail","urn:ietf:params:jmap:submission"],"methodCalls":[["Email/set",{"accountId":a.mailbox.to_string(),"update":{a.two_labels.to_string():{"keywords":{"$seen":true}}}},"write"],["EmailSubmission/set",{"accountId":a.mailbox.to_string(),"#create":{"resultOf":"write","name":"Email/set","path":"/created"}},"later"]]}).to_string();
-        let (routes,_)=routes(&db)?;
+        let (routes,_)=routes(&db).await?;
         let gateway=Gateway::new(Config{upstream:None,trusted_proxies:TrustedProxies::parse("")?,upstream_header_timeout:Duration::from_secs(10),edge_limit:None},routes)?.with_inventory(&inventory())?;
         let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await?;let address=listener.local_addr()?;
         let (stop,stopped)=tokio::sync::oneshot::channel();let server=tokio::spawn(gateway.serve_until(listener,async{let _=stopped.await;}));
@@ -125,7 +126,7 @@ async fn merged_mailbox_and_submission_batch_keeps_created_ids() -> Result<(), B
     let owner = db.connect().await?;
     let a = fixture::account(&owner, "jmap4-merged-methods").await?;
     let result = async {
-        let (routes, _) = routes(&db)?;
+        let (routes, _) = routes(&db).await?;
         let gateway = Gateway::new(Config {
             upstream: None,
             trusted_proxies: TrustedProxies::parse("")?,
@@ -198,7 +199,7 @@ async fn shared_registry_evicts_only_matching_sockets_and_shutdown_closes_all(
     let a = fixture::account(&owner, "jmap4-registry").await?;
     let b = fixture::account(&owner, "jmap4-registry-other").await?;
     let result = async {
-        let (routes, registry) = routes(&db)?;
+        let (routes, registry) = routes(&db).await?;
         let gateway = Gateway::new(
             Config {
                 upstream: None,
@@ -273,7 +274,7 @@ async fn legacy_algorithm_shapes_are_verified_natively_never_forwarded() -> Resu
             .unwrap()
     })
     .await;
-    let (routes, _) = routes(&db)?;
+    let (routes, _) = routes(&db).await?;
     let gateway = Gateway::new(
         Config {
             upstream: Some(format!("http://{marker}").parse()?),
@@ -425,7 +426,7 @@ async fn per_frame_revocation_closes_websocket_with_policy_instead_of_dropping(
                 exec: __tx_app,
                 keys: common::recovery_keys(),
                 issuer: "mailserver".into(),
-                denylist: None,
+                denylist: Some(common::loaded_denylist(&db).await?),
             }
         });
         // Direct table INSERT does not send `session_revoke` NOTIFY, isolating per-frame revocation.
@@ -519,7 +520,7 @@ async fn non_guest_chat_entitlement_denial_blocks_ws_presence() -> Result<(), Bo
                 &[&a.user],
             )
             .await?;
-        let (routes, _registry) = routes(&db)?;
+        let (routes, _registry) = routes(&db).await?;
         let gateway = Gateway::new(
             Config {
                 upstream: None,

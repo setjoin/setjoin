@@ -17,6 +17,7 @@
 -- copyCount / cannotCount / per-recipient breakdown: under Message-ID forgery that
 -- is a cross-mailbox recipient-state enumeration ORACLE. Caller sees only a
 -- self-scoped verdict (type + recalled); the true counts live in the audit row.
+-- audit: EXEMPT user-initiated message recall; records mailbox recall audit entry directly
 CREATE OR REPLACE FUNCTION recall_message(
     p_message_id          TEXT,
     p_recaller_user_id    BIGINT,
@@ -33,12 +34,6 @@ DECLARE
     v_feature    BOOL;
     v_state      BIGINT;
 BEGIN
-    -- Check feature toggle
-    SELECT enabled INTO v_feature FROM feature_toggles WHERE key = 'feature.recall';
-    IF v_feature IS NOT TRUE THEN
-        RETURN jsonb_build_object('type', 'disabled', 'description', 'Recall is disabled');
-    END IF;
-
     -- Canonical lock order: users(p_recaller_user_id) -> mailboxes (sorted) -> messages (sorted).
     IF p_recaller_user_id IS NOT NULL THEN
         PERFORM 1 FROM users WHERE id = p_recaller_user_id FOR KEY SHARE;

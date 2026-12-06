@@ -270,7 +270,14 @@ async fn run_security(route: &str, kind: &str, mutant: bool, bug: bool) -> Resul
         )
         .await?
         .map(|r| r.get::<_, bool>(0));
-    c.execute("INSERT INTO feature_toggles(key,enabled) VALUES('feature.rate_limit',false) ON CONFLICT(key) DO UPDATE SET enabled=false",&[]).await?;
+    let saved_require_mfa = c
+        .query_opt(
+            "SELECT enabled FROM feature_toggles WHERE key='feature.require_mfa'",
+            &[],
+        )
+        .await?
+        .map(|r| r.get::<_, bool>(0));
+    c.execute("INSERT INTO feature_toggles(key,enabled) VALUES('feature.rate_limit',false),('feature.require_mfa',true) ON CONFLICT(key) DO UPDATE SET enabled=EXCLUDED.enabled",&[]).await?;
     let a = fixture::account(&c, "idmfa1-actor").await?;
     let b = fixture::account(&c, "idmfa1-foreign").await?;
     let keys: Value = serde_json::from_str(include_str!(
@@ -532,18 +539,20 @@ async fn run_security(route: &str, kind: &str, mutant: bool, bug: bool) -> Resul
     common::restore_receipts(&c, &receipt_ids).await;
     fixture::remove(&c, &a).await?;
     fixture::remove(&c, &b).await?;
-    if let Some(enabled) = saved_rate {
-        c.execute(
-            "UPDATE feature_toggles SET enabled=$1 WHERE key='feature.rate_limit'",
-            &[&enabled],
-        )
-        .await?;
-    } else {
-        c.execute(
-            "DELETE FROM feature_toggles WHERE key='feature.rate_limit'",
-            &[],
-        )
-        .await?;
+    for (key, saved) in [
+        ("feature.rate_limit", saved_rate),
+        ("feature.require_mfa", saved_require_mfa),
+    ] {
+        if let Some(enabled) = saved {
+            c.execute(
+                "UPDATE feature_toggles SET enabled=$2 WHERE key=$1",
+                &[&key, &enabled],
+            )
+            .await?;
+        } else {
+            c.execute("DELETE FROM feature_toggles WHERE key=$1", &[&key])
+                .await?;
+        }
     }
     c.query_one(
         "SELECT pg_advisory_unlock(hashtextextended('gofree-idlogin1-oracle',0))",
@@ -1955,8 +1964,16 @@ async fn dpop_totp_bound_sessions_and_verify_issuance() {
         .await
         .unwrap()
         .map(|r| r.get::<_, bool>(0));
+    let saved_require_mfa = c
+        .query_opt(
+            "SELECT enabled FROM feature_toggles WHERE key='feature.require_mfa'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .map(|r| r.get::<_, bool>(0));
     c.execute(
-        "INSERT INTO feature_toggles(key,enabled) VALUES('feature.rate_limit',false),('feature.token_binding',false) ON CONFLICT(key) DO UPDATE SET enabled=EXCLUDED.enabled",
+        "INSERT INTO feature_toggles(key,enabled) VALUES('feature.rate_limit',false),('feature.token_binding',false),('feature.require_mfa',true) ON CONFLICT(key) DO UPDATE SET enabled=EXCLUDED.enabled",
         &[],
     )
     .await
@@ -2253,6 +2270,7 @@ async fn dpop_totp_bound_sessions_and_verify_issuance() {
     for (key, saved) in [
         ("feature.rate_limit", saved_rate),
         ("feature.token_binding", saved_tb),
+        ("feature.require_mfa", saved_require_mfa),
     ] {
         if let Some(prev) = saved {
             let _ = c
@@ -2306,8 +2324,16 @@ async fn dpop_totp_bootstrap_confirm_issuance() {
         .await
         .unwrap()
         .map(|r| r.get::<_, bool>(0));
+    let saved_require_mfa = c
+        .query_opt(
+            "SELECT enabled FROM feature_toggles WHERE key='feature.require_mfa'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .map(|r| r.get::<_, bool>(0));
     c.execute(
-        "INSERT INTO feature_toggles(key,enabled) VALUES('feature.rate_limit',false),('feature.token_binding',false) ON CONFLICT(key) DO UPDATE SET enabled=EXCLUDED.enabled",
+        "INSERT INTO feature_toggles(key,enabled) VALUES('feature.rate_limit',false),('feature.token_binding',false),('feature.require_mfa',true) ON CONFLICT(key) DO UPDATE SET enabled=EXCLUDED.enabled",
         &[],
     )
     .await
@@ -2451,6 +2477,7 @@ async fn dpop_totp_bootstrap_confirm_issuance() {
     for (key, saved) in [
         ("feature.rate_limit", saved_rate),
         ("feature.token_binding", saved_tb),
+        ("feature.require_mfa", saved_require_mfa),
     ] {
         if let Some(prev) = saved {
             let _ = c

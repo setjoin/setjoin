@@ -2254,7 +2254,7 @@ components:
                 syncQoS:
                     allOf:
                         - $ref: '#/components/schemas/OfflineSyncQoS'
-                    description: Present only when both offline mail and connectivity-aware sync are enabled.
+                    description: Effective admin policy intersected with the registered device preferences.
                 wipeOnLogout:
                     enum:
                         - always
@@ -2283,6 +2283,11 @@ components:
             type: object
         OfflineSyncPreferencesRequest:
             additionalProperties: false
+            oneOf:
+                - required: [optIn]
+                  maxProperties: 1
+                - required: [backgroundSyncEnabled, automaticNetwork, attachmentPrefetch]
+                  dependentRequired: {optIn: [windowDays], windowDays: [optIn]}
             properties:
                 attachmentPrefetch:
                     enum:
@@ -2303,12 +2308,6 @@ components:
                 windowDays:
                     minimum: 0
                     type: integer
-            required:
-                - optIn
-                - windowDays
-                - backgroundSyncEnabled
-                - automaticNetwork
-                - attachmentPrefetch
             type: object
         OfflineSyncPreferencesResponse:
             additionalProperties: false
@@ -2345,22 +2344,17 @@ components:
                                 - unmetered
                                 - any
                             type: string
-                        opportunisticRequiresCharging:
-                            type: boolean
                     required:
                         - automaticNetwork
                         - attachmentPrefetch
-                        - opportunisticRequiresCharging
                     type: object
-                mode:
-                    enum:
-                        - "off"
-                        - observe
-                        - execute
-                    type: string
                 requested:
                     additionalProperties: false
                     properties:
+                        optIn:
+                            type: boolean
+                        backgroundSyncEnabled:
+                            type: boolean
                         attachmentPrefetch:
                             enum:
                                 - never
@@ -2376,6 +2370,8 @@ components:
                     required:
                         - automaticNetwork
                         - attachmentPrefetch
+                        - backgroundSyncEnabled
+                        - optIn
                     type: object
                 schemaVersion:
                     const: 1
@@ -2390,7 +2386,6 @@ components:
                     type: object
             required:
                 - schemaVersion
-                - mode
                 - backgroundAllowed
                 - requested
                 - effective
@@ -7210,7 +7205,13 @@ paths:
                 - generated
     /jmap/recovery-raw/{accountId}/{messageId}:
         get:
+            parameters:
+              - {"name": "Range", "in": "header", "schema": {"type": "string"}, "description": "One byte range, at most 2 MiB."}
+              - {"name": "If-Match", "in": "header", "schema": {"type": "string"}, "description": "Strong ETag from the previous partial response."}
             responses:
+                "206": {"description": "Exact recovery chunk. Persist its strong ETag before requesting the next range.", "headers": {"ETag": {"schema": {"type": "string"}}, "Content-Range": {"schema": {"type": "string"}}}, "content": {"message/rfc822": {"schema": {"type": "string", "format": "binary"}}}}
+                "412": {"description": "The selected representation changed."}
+                "416": {"description": "The byte range is invalid, unsatisfiable or exceeds 2 MiB."}
                 "200":
                     content:
                         message/rfc822:

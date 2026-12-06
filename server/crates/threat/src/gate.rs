@@ -260,7 +260,6 @@ impl Gate {
                 "feature.device_trust_enforcement",
                 "feature.device_lockdown",
                 "dengbao.sod_mode",
-                "feature.cae_runtime",
                 "feature.token_binding",
                 "feature.user_risk",
                 "feature.smime_verify",

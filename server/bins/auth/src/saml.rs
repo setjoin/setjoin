@@ -129,13 +129,6 @@ impl AuthServer {
             Ok(s) => s,
             Err(r) => return r,
         };
-        match login::enabled(&self.auth_db, "feature.identity_model_v2").await {
-            Ok(true) => {}
-            Ok(false) => return Self::not_found(),
-            Err(_) => {
-                return Self::failure(503, "identity model unavailable", req.uri().path());
-            }
-        }
         match setjoin_identity::identity_links::list(
             self.recovery_worker.as_ref().unwrap_or(&self.auth_db),
             &session,
@@ -163,13 +156,6 @@ impl AuthServer {
                     "CSRF validation failed",
                 )),
             );
-        }
-        match login::enabled(&self.auth_db, "feature.identity_model_v2").await {
-            Ok(true) => {}
-            Ok(false) => return Self::not_found(),
-            Err(_) => {
-                return Self::failure(503, "identity model unavailable", req.uri().path());
-            }
         }
         let Some(reg) = self.saml.as_ref().and_then(|r| r.registration(idp)) else {
             return Self::not_found();
@@ -247,13 +233,6 @@ impl AuthServer {
                     "CSRF validation failed",
                 )),
             );
-        }
-        match login::enabled(&self.auth_db, "feature.identity_model_v2").await {
-            Ok(true) => {}
-            Ok(false) => return Self::not_found(),
-            Err(_) => {
-                return Self::failure(503, "identity model unavailable", req.uri().path());
-            }
         }
         if !setjoin_identity::identity_links::fresh(&session) {
             return Self::failure(403, "fresh AAL2 step-up is required", "");
@@ -794,16 +773,6 @@ impl AuthServer {
         reg: &Arc<setjoin_identity::saml::Registration>,
         raw_flow: &str,
     ) -> (Response<Body>, Option<i64>) {
-        match login::enabled(&self.auth_db, "feature.identity_model_v2").await {
-            Ok(true) => {}
-            Ok(false) => return (Self::not_found(), None),
-            Err(_) => {
-                return (
-                    Self::failure(503, "identity model unavailable", req.uri().path()),
-                    None,
-                );
-            }
-        }
         let Some(flow) =
             setjoin_identity::rp::LinkFlow::open_saml(raw_flow, self.config.secret.as_bytes(), reg)
         else {

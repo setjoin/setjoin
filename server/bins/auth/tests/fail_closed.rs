@@ -1305,6 +1305,9 @@ async fn auth_server_profile_dispatch_and_smx_without_pem_fail_closed() {
     }
     .await;
 
-    let cleaned = settle(login_residue(&e, a.user, &[email]).await, cleanup(&e, &a).await);
+    let cleaned = settle(
+        login_residue(&e, a.user, &[email]).await,
+        cleanup(&e, &a).await,
+    );
     settle(observed, cleaned).unwrap();
 }

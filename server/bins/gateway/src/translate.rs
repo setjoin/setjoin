@@ -55,21 +55,6 @@ pub(crate) async fn serve(
             id,
         );
     }
-    match feature_on(exec, "feature.assist").await {
-        Some(true) => {}
-        Some(false) | None => {
-            return typed_problem(
-                503,
-                "service-unavailable",
-                "Service Unavailable",
-                "AI assist is not enabled.",
-                path,
-                language,
-                c,
-                id,
-            )
-        }
-    }
     let client_ip = c.identity.client_ip.to_string();
     let Ok(user) = factory.mint_user_from_authorized(auth, &client_ip).await else {
         return crate::chat::problem(500, "internal error", path, c, id);

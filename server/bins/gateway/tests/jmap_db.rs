@@ -43,10 +43,7 @@ fn public(key: &SigningKey) -> setjoin_gateway::jmap::token::VerifyingKey {
 
 static SERIAL: Mutex<()> = Mutex::const_new(());
 const KID: &str = "test-es256-1";
-const TOGGLES: [&str; 7] = [
-    "feature.rust_mark_read",
-    "feature.rust_inbox_list",
-    "feature.cae_runtime",
+const TOGGLES: [&str; 4] = [
     "feature.device_trust_enforcement",
     "feature.conditional_access",
     "feature.device_lockdown",
@@ -63,7 +60,7 @@ struct Env {
     b: Account,
     saved: Vec<(String, Option<bool>)>,
     guests: Mutex<Vec<i64>>,
-    sessions: Option<Arc<setjoin_authz::session_denylist::SessionDenylist>>,
+    sessions: Arc<setjoin_authz::session_denylist::SessionDenylist>,
 }
 
 fn now() -> i64 {
@@ -92,8 +89,7 @@ async fn env_with_denylist(
             .await
             .unwrap();
         saved.push((key.to_owned(), rows.first().map(|r| r.get(0))));
-        // Every case starts from all saved toggles OFF (a shared DB may carry e.g. the
-        // e2e seed's cae_runtime ON); close() restores the saved values.
+        // Every case starts from all saved toggles OFF; close() restores the saved values.
         owner
             .query_typed(
                 "INSERT INTO feature_toggles (key, enabled) VALUES ($1, FALSE) \
@@ -129,57 +125,35 @@ async fn env_with_denylist(
     })));
     let exec =
         setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).expect("pool");
-    let component_only = denylist.is_some();
+    let sessions = match denylist {
+        Some(existing) => existing,
+        None => common::loaded_denylist(db).await.unwrap(),
+    };
     let route = JmapRoute(Arc::new({
         let __tx_app = exec.clone();
         JmapCommands {
             tx_factory: crate::common::tx_factory_with(&__tx_app, &None::<setjoin_pg::WorkerPool>),
             services: None,
             worker: None,
-            denylist: denylist.clone(),
+            denylist: Some(sessions.clone()),
             exec: __tx_app,
             keys: jwks.clone(),
             issuer: "mailserver".into(),
         }
     }));
     let mut routes = RouteTable::proxy_all().with(route);
-    let sessions = if component_only {
-        let dl = denylist.unwrap();
-        let gate = Arc::new(
-            setjoin_authz::policy_gate::PolicyGate::new(
-                setjoin_pg::AppPool::from_dsn(db.app_dsn(), 2).expect("worker pool"),
-                jwks,
-                "mailserver",
-            )
-            .with_denylist(dl)
-            .with_guest_allowlist(Arc::new(setjoin_gateway::http_gate::GatewayGuestAllowlist)),
-        );
-        routes =
-            routes.with_policy_gate(setjoin_gateway::http_gate::PolicyGateHttpAdapter::new(gate));
-        None
-    } else {
-        let worker_db = setjoin_pg::WorkerPool::from_dsn(db.worker_dsn(), 2).unwrap();
-        let dl = Arc::new(setjoin_authz::session_denylist::SessionDenylist::new(
-            worker_db.admin_pool(),
-        ));
-        dl.refresh_once().await.expect("initial session denylist");
-        let gate = Arc::new(
-            setjoin_authz::policy_gate::PolicyGate::from_tx_factory(
-                setjoin_authz::principals::TxFactory::without_listener(
-                    exec.clone(),
-                    Some(worker_db.admin_pool()),
-                ),
-                jwks,
-                "mailserver",
-            )
-            .with_denylist(dl.clone())
-            .with_guest_allowlist(Arc::new(setjoin_gateway::http_gate::GatewayGuestAllowlist)),
-        );
-        gate.engine().initialize().await;
-        routes =
-            routes.with_policy_gate(setjoin_gateway::http_gate::PolicyGateHttpAdapter::new(gate));
-        Some(dl)
-    };
+    let worker = setjoin_pg::WorkerPool::from_dsn(db.worker_dsn(), 2).unwrap();
+    let gate = Arc::new(
+        setjoin_authz::policy_gate::PolicyGate::from_tx_factory(
+            setjoin_authz::principals::TxFactory::without_listener(exec.clone(), Some(worker.admin_pool())),
+            jwks,
+            "mailserver",
+        )
+        .with_denylist(sessions.clone())
+        .with_guest_allowlist(Arc::new(setjoin_gateway::http_gate::GatewayGuestAllowlist)),
+    );
+    gate.engine().initialize().await;
+    routes = routes.with_policy_gate(setjoin_gateway::http_gate::PolicyGateHttpAdapter::new(gate));
     let gateway = common::gateway_limited(
         upstream,
         routes,
@@ -211,11 +185,10 @@ async fn worker_cache_gates_the_actual_jmap_http_route() -> Result<(), BoxError>
     ));
     let e = env_with_denylist(&db, Some(worker.clone())).await;
     let result = std::panic::AssertUnwindSafe(async {
-        e.toggle("feature.rust_mark_read", true).await;
         let token = e.token(e.a.user, |_| {});
         let body = seen_body(e.a.mailbox, e.a.inbox_only, SEEN);
         let (status, _, hit) = e.post(&token, &body).await;
-        assert_eq!((status, hit), (200, false), "Go permits a cold cache when CAE is off");
+        assert_eq!((status, hit), (401, false), "unconditional CAE refuses a cold cache fail-closed");
         worker.refresh_once().await.unwrap();
         let (status, _, hit) = e.post(&token, &body).await;
         assert_eq!((status, hit), (200, false), "loaded cache permits a live session");
@@ -435,7 +408,7 @@ impl setjoin_gateway::Intercept for AuthContextProbe {
                 "mailserver",
                 req.headers(),
                 ctx.identity.proto,
-                "feature.rust_mark_read",
+                "feature.imap",
             )
             .await
             else {
@@ -459,7 +432,6 @@ impl setjoin_gateway::Intercept for AuthContextProbe {
 db_case!(
     shared_auth_context_uses_verified_claims_and_primary_mailbox,
     |e| {
-        e.toggle("feature.rust_mark_read", true).await;
         let doc = json!({ "keys": [jwk(KID, &public(&e.key))] })
             .to_string()
             .into_bytes();
@@ -509,7 +481,6 @@ db_case!(
 );
 
 db_case!(shared_auth_context_tracks_live_role_revocation, |e| {
-    e.toggle("feature.rust_mark_read", true).await;
     // Role IDs are Go's governed role-group IDs, never JWT role names.
     e.owner
         .query_typed(
@@ -572,7 +543,6 @@ db_case!(shared_auth_context_tracks_live_role_revocation, |e| {
 });
 
 db_case!(live_roles_honor_expiry_and_jit_activation, |e| {
-    e.toggle("feature.rust_mark_read", true).await;
     e.toggle("rbac.jit", true).await;
     e.owner
         .query_typed(
@@ -643,8 +613,7 @@ db_case!(live_roles_honor_expiry_and_jit_activation, |e| {
 
 db_case!(mark_read_matches_go_with_pilot_flag_off_and_on, |e| {
     let token = e.token(e.a.user, |_| {});
-    for (enabled, msg) in [(false, e.a.inbox_only), (true, e.a.two_labels)] {
-        e.toggle("feature.rust_mark_read", enabled).await;
+    for msg in [e.a.inbox_only, e.a.two_labels] {
         let old = fixture::snapshot(&e.owner, e.a.mailbox)
             .await
             .unwrap()
@@ -652,15 +621,14 @@ db_case!(mark_read_matches_go_with_pilot_flag_off_and_on, |e| {
         let expected = e.go_set_updated_bytes(msg, old, old + 1).await;
         let audit = e.audit_rows(e.a.mailbox).await;
         let (status, body, hit) = e.post(&token, &seen_body(e.a.mailbox, msg, SEEN)).await;
-        assert_eq!((status, hit), (200, false), "mark-read flag={enabled}");
-        assert_eq!(body, expected, "mark-read flag={enabled}");
+        assert_eq!((status, hit), (200, false), "mark-read");
+        assert_eq!(body, expected, "mark-read");
         assert!(e.is_read(msg).await);
         assert_eq!(e.audit_rows(e.a.mailbox).await, audit + 1);
     }
 });
 
 db_case!(flag_on_serves_exactly_the_seen_case_in_go_shape, |e| {
-    e.toggle("feature.rust_mark_read", true).await;
     let token = e.token(e.a.user, |_| {});
     let before = fixture::snapshot(&e.owner, e.a.mailbox).await.unwrap();
     let state = e.session_state(e.a.user).await;
@@ -709,8 +677,7 @@ db_case!(
     |e| {
         let token = e.token(e.a.user, |_| {});
         let mb = e.a.mailbox;
-        for (enabled, msg) in [(false, e.a.inbox_only), (true, e.a.two_labels)] {
-            e.toggle("feature.rust_mark_read", enabled).await;
+        for msg in [e.a.inbox_only, e.a.two_labels] {
             let move_label = format!(
                 r#"{{"keywords":{{"$seen":true}},"mailboxIds":{{"{}":true}}}}"#,
                 e.a.label
@@ -724,16 +691,16 @@ db_case!(
                 let old = fixture::snapshot(&e.owner, mb).await.unwrap().email_state;
                 let expected = e.go_set_updated_bytes(msg, old, old + bump).await;
                 let (status, body, hit) = e.post(&token, &seen_body(mb, msg, patch)).await;
-                assert_eq!((status, hit), (200, false), "flag={enabled}: {patch}");
-                assert_eq!(body, expected, "flag={enabled}: {patch}");
-                assert_eq!(e.is_read(msg).await, expect_read, "flag={enabled}: {patch}");
+                assert_eq!((status, hit), (200, false), "{patch}");
+                assert_eq!(body, expected, "{patch}");
+                assert_eq!(e.is_read(msg).await, expect_read, "{patch}");
             }
             let get = format!(
                 r#"{{"using":["urn:ietf:params:jmap:mail"],"methodCalls":[["Email/get",{{"accountId":"{mb}","ids":["{}","{}"]}},"0"]]}}"#,
                 e.a.inbox_only, e.a.two_labels
             );
             let (status, body, hit) = e.post(&token, &get).await;
-            assert_eq!((status, hit), (200, false), "plain get flag={enabled}");
+            assert_eq!((status, hit), (200, false), "plain get");
             let body: Value = serde_json::from_str(&body).unwrap();
             let response = &body["methodResponses"][0];
             assert_eq!(response[0], "Email/get");
@@ -754,7 +721,6 @@ db_case!(
 );
 
 db_case!(tokens_go_rejects_are_left_to_go, |e| {
-    e.toggle("feature.rust_mark_read", true).await;
     let (mb, msg, user) = (e.a.mailbox, e.a.inbox_only, e.a.user);
     let body = seen_body(mb, msg, SEEN);
     let expired = e.token(user, |c| c["exp"] = json!(now() - 1));
@@ -786,7 +752,7 @@ db_case!(tokens_go_rejects_are_left_to_go, |e| {
         )
         .await
         .unwrap();
-    e.sessions.as_ref().unwrap().refresh_once().await.unwrap();
+    e.sessions.refresh_once().await.unwrap();
     let (status, _, hit) = e.post(&token, &body).await;
     assert_eq!((status, hit), (401, false), "revoked");
     // A single-token (jti) revocation of a fresh token.
@@ -799,7 +765,7 @@ db_case!(tokens_go_rejects_are_left_to_go, |e| {
         )
         .await
         .unwrap();
-    e.sessions.as_ref().unwrap().refresh_once().await.unwrap();
+    e.sessions.refresh_once().await.unwrap();
     let (status, _, hit) = e
         .post(&fresh, &seen_body(e.b.mailbox, e.b.inbox_only, SEEN))
         .await;
@@ -808,7 +774,6 @@ db_case!(tokens_go_rejects_are_left_to_go, |e| {
 });
 
 db_case!(guest_claim_and_guest_satellite_both_defer_to_go, |e| {
-    e.toggle("feature.rust_inbox_list", true).await;
     let args = format!(r#""filter":{{"inMailbox":"{}"}}"#, e.a.inbox);
     let body = list_body(e.a.mailbox, &args);
     let member = e.token(e.a.user, |_| {});
@@ -832,7 +797,6 @@ db_case!(guest_claim_and_guest_satellite_both_defer_to_go, |e| {
 });
 
 db_case!(unconfigured_legacy_keys_forward_whole_requests, |e| {
-    e.toggle("feature.rust_mark_read", true).await;
     let captured = Arc::new(Mutex::new(Vec::new()));
     let sink = captured.clone();
     let upstream = common::fake_upstream(move |req| {
@@ -880,7 +844,7 @@ db_case!(unconfigured_legacy_keys_forward_whole_requests, |e| {
             tx_factory: crate::common::tx_factory_with(&__tx_app, &None::<setjoin_pg::WorkerPool>),
             services: None,
             worker: None,
-            denylist: None,
+            denylist: Some(e.sessions.clone()),
             exec: __tx_app,
             keys,
             issuer: "mailserver".into(),
@@ -934,7 +898,6 @@ db_case!(unconfigured_legacy_keys_forward_whole_requests, |e| {
 db_case!(recorded_go_auth_responses_survive_deferral, |e| {
     let goldens: Value =
         serde_json::from_str(include_str!("golden/go-auth-responses.json")).unwrap();
-    e.toggle("feature.rust_mark_read", true).await;
     let guest = e.active_guest().await;
     let before = fixture::snapshot(&e.owner, e.a.mailbox).await.unwrap();
     let audit_before = e.audit_rows(e.a.mailbox).await;
@@ -975,7 +938,7 @@ db_case!(recorded_go_auth_responses_survive_deferral, |e| {
             tx_factory: crate::common::tx_factory_with(&__tx_app, &None::<setjoin_pg::WorkerPool>),
             services: None,
             worker: None,
-            denylist: None,
+            denylist: Some(e.sessions.clone()),
             exec: __tx_app,
             keys,
             issuer: "mailserver".into(),
@@ -1093,9 +1056,8 @@ db_case!(recorded_go_auth_responses_survive_deferral, |e| {
 });
 
 db_case!(mailbox_scope_comes_only_from_the_verified_identity, |e| {
-    e.toggle("feature.rust_mark_read", true).await;
     let token = e.token(e.a.user, |_| {});
-    // Account denials belong to Rust under either retired flag value.
+    // Account denials belong to Rust natively (#762 retired feature.rust_mark_read).
     let recorded: Value = serde_json::from_str(include_str!(
         "../../../tests/conformance/jmap/goldens/email-set-cross-tenant.json"
     ))
@@ -1106,14 +1068,11 @@ db_case!(mailbox_scope_comes_only_from_the_verified_identity, |e| {
             .unwrap(),
         &[("sessionState", Str(&e.session_state(e.a.user).await))],
     );
-    for enabled in [false, true] {
-        e.toggle("feature.rust_mark_read", enabled).await;
-        let (status, body, hit) = e
-            .post(&token, &seen_body(e.b.mailbox, e.b.inbox_only, SEEN))
-            .await;
-        assert_eq!((status, hit), (200, false), "account denial flag={enabled}");
-        assert_eq!(body, expected);
-    }
+    let (status, body, hit) = e
+        .post(&token, &seen_body(e.b.mailbox, e.b.inbox_only, SEEN))
+        .await;
+    assert_eq!((status, hit), (200, false), "account denial");
+    assert_eq!(body, expected);
     // A's own account naming B's message: served, the reducer's notFound.
     let (status, body, hit) = e
         .post(&token, &seen_body(e.a.mailbox, e.b.inbox_only, SEEN))
@@ -1143,7 +1102,6 @@ db_case!(mailbox_scope_comes_only_from_the_verified_identity, |e| {
 // committed and answered exactly as Go answers it: a per-item `notUpdated`
 // entry (Go's captured bytes), the audit row written, no data or state change.
 db_case!(a_reducer_item_error_is_answered_as_go_answers_it, |e| {
-    e.toggle("feature.rust_mark_read", true).await;
     let token = e.token(e.a.user, |_| {});
     let (mb, msg) = (e.a.mailbox, e.a.inbox_only);
     let (func, trig) = (format!("t6_refuse_{msg}"), format!("t6_refuse_{msg}"));
@@ -1235,37 +1193,22 @@ db_case!(
             EdgeLimit::for_front_door(Limiter::new(0, 60)),
         )
         .await;
-        for seen_flag in [false, true] {
-            e.toggle("feature.rust_mark_read", seen_flag).await;
-            for list_flag in [false, true] {
-                e.toggle("feature.rust_inbox_list", list_flag).await;
-                for security_gate in [false, true] {
-                    e.toggle("feature.cae_runtime", security_gate).await;
-                    let req = Request::get("/api/settings")
-                        .header("host", "mail.test")
-                        .body(full(""))
-                        .unwrap();
-                    let resp = common::send(gw, req).await;
-                    assert_eq!(
-                        resp.status(),
-                        429,
-                        "seen={seen_flag}, list={list_flag}, security={security_gate}"
-                    );
-                    assert_eq!(
-                        &common::body_bytes(resp).await[..],
-                        include_bytes!("golden/go-rate-limited.json")
-                    );
-                }
-            }
-        }
+        let req = Request::get("/api/settings")
+            .header("host", "mail.test")
+            .body(full(""))
+            .unwrap();
+        let resp = common::send(gw, req).await;
+        assert_eq!(resp.status(), 429);
+        assert_eq!(
+            &common::body_bytes(resp).await[..],
+            include_bytes!("golden/go-rate-limited.json")
+        );
     }
 );
 
 db_case!(runtime_security_gates_answer_natively_before_jmap, |e| {
-    e.toggle("feature.rust_inbox_list", true).await;
     let token = e.token(e.a.user, |_| {});
     for gate in [
-        "feature.cae_runtime",
         "feature.device_trust_enforcement",
         "feature.device_lockdown",
     ] {
@@ -1431,43 +1374,25 @@ db_case!(
             failure["observation"]["response"]["body"].as_str().unwrap(),
             &[("sessionState", Str(&e.session_state(e.a.user).await))],
         );
-        for seen_flag in [false, true] {
-            e.toggle("feature.rust_mark_read", seen_flag).await;
-            for list_flag in [false, true] {
-                e.toggle("feature.rust_inbox_list", list_flag).await;
-                let audit = e.audit_rows(mb).await;
-                for args in &cases {
-                    let expected = e.go_list_bytes(e.a.user, mb, args).await;
-                    let (status, body, hit) = e.post(&token, &list_body(mb, args)).await;
-                    assert_eq!(
-                        (status, hit),
-                        (200, false),
-                        "seen={seen_flag}, list={list_flag}: {args}"
-                    );
-                    assert_eq!(body, expected, "seen={seen_flag}, list={list_flag}: {args}");
-                }
-                let invalid = format!(r#""filter":{{"inMailbox":"{inbox}"}},"position":-1"#);
-                let (status, body, hit) = e.post(&token, &list_body(mb, &invalid)).await;
-                assert_eq!(
-                    (status, hit),
-                    (200, false),
-                    "invalid paging seen={seen_flag}, list={list_flag}"
-                );
-                assert_eq!(body, expected_failure);
-                assert_eq!(e.audit_rows(mb).await, audit, "queries write no audit");
-                let (status, body, hit) = e.post(&token, &seen_body(mb, msg, SEEN)).await;
-                assert_eq!(
-                    (status, hit),
-                    (200, false),
-                    "seen={seen_flag}, list={list_flag}"
-                );
-                assert_eq!(body, expected_seen);
-                assert_eq!(e.audit_rows(mb).await, audit + 1, "one no-op write audit");
-            }
+        let audit = e.audit_rows(mb).await;
+        for args in &cases {
+            let expected = e.go_list_bytes(e.a.user, mb, args).await;
+            let (status, body, hit) = e.post(&token, &list_body(mb, args)).await;
+            assert_eq!((status, hit), (200, false), "{args}");
+            assert_eq!(body, expected, "{args}");
         }
+        let invalid = format!(r#""filter":{{"inMailbox":"{inbox}"}},"position":-1"#);
+        let (status, body, hit) = e.post(&token, &list_body(mb, &invalid)).await;
+        assert_eq!((status, hit), (200, false), "invalid paging");
+        assert_eq!(body, expected_failure);
+        assert_eq!(e.audit_rows(mb).await, audit, "queries write no audit");
+        let (status, body, hit) = e.post(&token, &seen_body(mb, msg, SEEN)).await;
+        assert_eq!((status, hit), (200, false));
+        assert_eq!(body, expected_seen);
+        assert_eq!(e.audit_rows(mb).await, audit + 1, "one no-op write audit");
         assert_eq!(fixture::snapshot(&e.owner, mb).await.unwrap(), before);
 
-        // Both query adapters deny another account natively under every flag value.
+        // Both query adapters deny another account natively.
         let recorded: Value = serde_json::from_str(include_str!(
             "../../../tests/conformance/jmap/goldens/email-query-cross-tenant.json"
         ))
@@ -1478,27 +1403,16 @@ db_case!(
                 .unwrap(),
             &[("sessionState", Str(&e.session_state(e.a.user).await))],
         );
-        for seen_flag in [false, true] {
-            e.toggle("feature.rust_mark_read", seen_flag).await;
-            for list_flag in [false, true] {
-                e.toggle("feature.rust_inbox_list", list_flag).await;
-                for args in [
-                    r#""filter":{"text":"hello"}"#.to_owned(),
-                    format!(r#""filter":{{"inMailbox":"{}"}}"#, e.b.inbox),
-                ] {
-                    let (status, body, hit) = e.post(&token, &list_body(e.b.mailbox, &args)).await;
-                    assert_eq!(
-                        (status, hit),
-                        (200, false),
-                        "account denial seen={seen_flag}, list={list_flag}: {args}"
-                    );
-                    assert_eq!(body, expected);
-                }
-            }
+        for args in [
+            r#""filter":{"text":"hello"}"#.to_owned(),
+            format!(r#""filter":{{"inMailbox":"{}"}}"#, e.b.inbox),
+        ] {
+            let (status, body, hit) = e.post(&token, &list_body(e.b.mailbox, &args)).await;
+            assert_eq!((status, hit), (200, false), "account denial: {args}");
+            assert_eq!(body, expected);
         }
 
-        // Security admission still applies to lists independently of pilot flags.
-        e.toggle("feature.cae_runtime", true).await;
+        // Security admission still applies to lists unconditionally.
         let (status, body, hit) = e.post(&token, &list_body(mb, &cases[0])).await;
         assert_eq!((status, hit), (200, false));
         assert_eq!(body, e.go_list_bytes(e.a.user, mb, &cases[0]).await);
@@ -1507,7 +1421,6 @@ db_case!(
 );
 
 db_case!(list_flag_on_answers_with_the_go_path_bytes, |e| {
-    e.toggle("feature.rust_inbox_list", true).await;
     let token = e.token(e.a.user, |_| {});
     let (mb, inbox, user) = (e.a.mailbox, e.a.inbox, e.a.user);
     let trash: i64 = e
@@ -1593,32 +1506,28 @@ db_case!(
             r#"{{"using":["urn:ietf:params:jmap:mail"],"methodCalls":[["Email/get",{{"accountId":"{mb}","ids":["{msg}"]}},"0"]]}}"#
         );
         let audit_before = e.audit_rows(mb).await;
-        for (idx, enabled) in [false, true].into_iter().enumerate() {
-            e.toggle("feature.rust_mark_read", enabled).await;
-            e.toggle("feature.rust_inbox_list", enabled).await;
-            let (status, body, hit) = e.post(&token, &request).await;
-            assert_eq!((status, hit), (200, false), "flag={enabled}");
-            let doc: Value = serde_json::from_str(&body).unwrap();
-            let item = &doc["methodResponses"][0][1]["list"][0];
-            assert_eq!(item["decryptState"], "no_key", "{doc}");
-            assert!(item["bodyText"].is_null(), "{doc}");
-            let audits = e.audit_rows(mb).await;
-            assert_eq!(
-                audits,
-                audit_before + idx as i64 + 1,
-                "native Email/get commits its email_get audit row without Go"
-            );
-            let last_action: String = e
-                .owner
-                .query_one(
-                    "SELECT action FROM mailbox_audit_log WHERE mailbox_id = $1 ORDER BY id DESC LIMIT 1",
-                    &[&mb],
-                )
-                .await
-                .unwrap()
-                .get(0);
-            assert_eq!(last_action, "email_get");
-        }
+        let (status, body, hit) = e.post(&token, &request).await;
+        assert_eq!((status, hit), (200, false));
+        let doc: Value = serde_json::from_str(&body).unwrap();
+        let item = &doc["methodResponses"][0][1]["list"][0];
+        assert_eq!(item["decryptState"], "no_key", "{doc}");
+        assert!(item["bodyText"].is_null(), "{doc}");
+        let audits = e.audit_rows(mb).await;
+        assert_eq!(
+            audits,
+            audit_before + 1,
+            "native Email/get commits its email_get audit row without Go"
+        );
+        let last_action: String = e
+            .owner
+            .query_one(
+                "SELECT action FROM mailbox_audit_log WHERE mailbox_id = $1 ORDER BY id DESC LIMIT 1",
+                &[&mb],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(last_action, "email_get");
     }
 );
 
@@ -1757,3 +1666,118 @@ db_case!(wave3a_empty_ids_recover_purge_audit_and_identity_selectors, |e| {
     let state2 = doc2["methodResponses"][0][1]["state"].as_str().unwrap();
     assert_ne!(state1, state2, "Identity state advances within the same second");
 });
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn jmap_route_admit_http_enforces_denylist_directly() -> Result<(), BoxError> {
+    let Some(db) = Db::for_case("jmap_route_admit_http_denylist") else {
+        return Ok(());
+    };
+    let _serial = SERIAL.lock().await;
+    let owner = db.connect().await?;
+    let a = fixture::account(&owner, "jmap-admit-http").await?;
+    let key = SigningKey::from_slice(&[0x11; 32]).unwrap();
+    let doc = json!({ "keys": [jwk(KID, &public(&key))] })
+        .to_string()
+        .into_bytes();
+    let jwks = Arc::new(Jwks::with_fetch(Box::new(move || {
+        let doc = doc.clone();
+        Box::pin(async move { Ok(doc) })
+    })));
+    let exec = AppPool::from_dsn(db.app_dsn(), 4).expect("pool");
+
+    let res = std::panic::AssertUnwindSafe(async {
+        let mint_token = || {
+            let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
+            use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+            use p256::ecdsa::{signature::Signer, Signature};
+            let h = URL_SAFE_NO_PAD.encode(json!({"alg":"ES256","typ":"JWT","kid":KID}).to_string());
+            let p = URL_SAFE_NO_PAD.encode(
+                json!({
+                    "iss":"mailserver","sub":a.user.to_string(),"uid":a.user,
+                    "typ":"access","aud":["mailserver-gateway"],
+                    "jti":format!("jti-direct-{}", a.user),"fam":format!("fam-direct-{}", a.user),
+                    "iat": now, "exp": now + 300
+                }).to_string()
+            );
+            let sig: Signature = key.sign(format!("{h}.{p}").as_bytes());
+            format!("{h}.{p}.{}", URL_SAFE_NO_PAD.encode(sig.to_bytes()))
+        };
+
+        let call = |denylist: Option<Arc<setjoin_authz::session_denylist::SessionDenylist>>, tok: String| {
+            let exec = exec.clone();
+            let jwks = jwks.clone();
+            async move {
+                let upstream_hits = Arc::new(AtomicUsize::new(0));
+                let counter = upstream_hits.clone();
+                let upstream = common::fake_upstream(move |_| {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    async {
+                        hyper::Response::builder().status(299).body(full("go")).unwrap()
+                    }
+                }).await;
+                let route = JmapRoute(Arc::new(JmapCommands {
+                    tx_factory: common::tx_factory_with(&exec, &None::<setjoin_pg::WorkerPool>),
+                    services: None,
+                    worker: None,
+                    denylist,
+                    exec,
+                    keys: jwks,
+                    issuer: "mailserver".into(),
+                }));
+                let gw = common::gateway_limited(
+                    upstream,
+                    RouteTable::proxy_all().with(route),
+                    EdgeLimit::for_front_door(Limiter::new(600, 60)),
+                ).await;
+                let req = Request::builder()
+                    .method("POST")
+                    .uri("/jmap")
+                    .header("host", "mail.test")
+                    .header("origin", "http://mail.test")
+                    .header("authorization", format!("Bearer {tok}"))
+                    .header("content-type", "application/json")
+                    .body(full(r#"{"using":["urn:ietf:params:jmap:core"],"methodCalls":[]}"#))
+                    .unwrap();
+                let status = common::send(gw, req).await.status().as_u16();
+                let hit = upstream_hits.load(Ordering::SeqCst) > 0;
+                (status, hit)
+            }
+        };
+
+        let tok = mint_token();
+        // 1. denylist = None -> 401
+        assert_eq!(call(None, tok.clone()).await, (401, false));
+        // 2. cold unloaded denylist -> 401
+        let cold = Arc::new(setjoin_authz::session_denylist::SessionDenylist::new(
+            setjoin_pg::AdminWorkerPool::from_dsn(db.worker_dsn(), 2).unwrap(),
+        ));
+        assert_eq!(call(Some(cold.clone()), tok.clone()).await, (401, false));
+        // 3. revoked token on loaded denylist -> 401
+        owner.query_typed(
+            "INSERT INTO session_revocations(user_id,scope,jti,not_before,reason,expires_at) VALUES ($1,'jti',$2,now(),'direct test',now()+interval '1 hour')",
+            &[(&a.user, Type::INT8), (&format!("jti-direct-{}", a.user), Type::TEXT)],
+        ).await.unwrap();
+        cold.refresh_once().await.unwrap();
+        assert_eq!(call(Some(cold), tok.clone()).await, (401, false));
+        // 4. clean loaded denylist admits valid token -> 200 without hitting upstream.
+        // Note: the 503 fallback for out-of-range iat (`jiff::Timestamp::from_second`)
+        // is omitted because `crate::deny::admit` validates JWT claims first and may
+        // reject extreme/future `iat` with 401 before `admit_http` reaches that check.
+        let loaded_clean = Arc::new(setjoin_authz::session_denylist::SessionDenylist::new(
+            setjoin_pg::AdminWorkerPool::from_dsn(db.worker_dsn(), 2).unwrap(),
+        ));
+        owner.query_typed("DELETE FROM session_revocations WHERE user_id=$1", &[(&a.user, Type::INT8)]).await.unwrap();
+        loaded_clean.refresh_once().await.unwrap();
+        assert_eq!(call(Some(loaded_clean), tok).await, (200, false));
+        Ok::<_, BoxError>(())
+    }).await;
+
+    let _ = owner
+        .query_typed(
+            "DELETE FROM session_revocations WHERE user_id=$1",
+            &[(&a.user, Type::INT8)],
+        )
+        .await;
+    let _ = fixture::remove(&owner, &a).await;
+    res
+}

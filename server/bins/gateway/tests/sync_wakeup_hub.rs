@@ -113,6 +113,7 @@ impl GatewayHarness {
             "mail.test".into(),
             50_000_000,
         ));
+        let denylist = common::loaded_denylist(&db).await?;
         let commands = Arc::new({
             let __tx_worker = Some(worker.clone());
             JmapCommands {
@@ -122,7 +123,7 @@ impl GatewayHarness {
                 exec,
                 keys: common::recovery_keys(),
                 issuer: "mailserver".into(),
-                denylist: None,
+                denylist: Some(denylist),
             }
         });
         let ws =
@@ -1765,6 +1766,7 @@ async fn sync_hub_none_ws_and_sse_fallback_stay_open() -> Result<(), BoxError> {
 
     let app_dsn = db.app.as_deref().unwrap_or(&db.dsn);
     let exec = common::patient_exec(app_dsn, 4)?;
+    let denylist = common::loaded_denylist(&db).await?;
     let worker = common::patient_worker(&db.dsn, 4)?;
     let commands = Arc::new(JmapCommands {
         tx_factory: crate::common::tx_factory_with(&exec, &Some(&worker)),
@@ -1773,7 +1775,7 @@ async fn sync_hub_none_ws_and_sse_fallback_stay_open() -> Result<(), BoxError> {
         exec,
         keys: common::recovery_keys(),
         issuer: "mailserver".into(),
-        denylist: None,
+        denylist: Some(denylist),
     });
     // Explicit without_sync_hub() -> sync_hub resolves to None while PushHub stays live (legacy fallback mode).
     let ws = WebSocketRoute::new(commands.clone(), db.direct.clone()).without_sync_hub();

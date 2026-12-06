@@ -1,3 +1,4 @@
+-- audit: EXEMPT identity source rebind preview outside WP3 admin/governance MUST classes
 CREATE OR REPLACE FUNCTION identity_source_rebind_preview(
   p_actor bigint,p_user_id bigint,p_target_link_id bigint,p_reason text,p_idempotency_key uuid
 ) RETURNS jsonb LANGUAGE plpgsql VOLATILE SECURITY DEFINER
@@ -7,12 +8,6 @@ DECLARE v_a user_lifecycle_authorities%ROWTYPE; v_old user_identity_links%ROWTYP
   v_snapshot jsonb; v_digest bytea; v_request bytea; v_id uuid; v_existing identity_transitions%ROWTYPE;
   v_protected boolean; v_expires timestamptz:=statement_timestamp()+interval '15 minutes'; v_replayed boolean:=false;
 BEGIN
-  IF NOT COALESCE((SELECT enabled FROM feature_toggles WHERE key='feature.identity_model_v2'),false)
-     OR NOT COALESCE((SELECT enabled FROM feature_toggles WHERE key='feature.identity_transitions'),false)
-     OR NOT COALESCE((SELECT enabled FROM feature_toggles WHERE key='feature.cae_runtime'),false) THEN
-    RAISE EXCEPTION 'identity transition admission prerequisites are disabled'
-      USING ERRCODE='BZ234';
-  END IF;
   IF p_actor IS NULL OR p_user_id IS NULL OR p_target_link_id IS NULL OR p_idempotency_key IS NULL
      OR p_reason IS NULL OR octet_length(p_reason) NOT BETWEEN 1 AND 1024 OR p_reason~'[[:cntrl:]]'
      OR NOT admin_can_reach(p_actor,p_user_id) THEN

@@ -283,7 +283,7 @@ async fn run_sync_scenario(db: &setjoin_conformance::harness::Db, owner: &tokio_
     )
     .await;
     let u1: i64 = owner
-        .query_one("SELECT imap_uid FROM messages WHERE id = $1", &[&m1])
+        .query_one("SELECT imap_uid FROM message_tags WHERE message_id = $1 AND is_primary LIMIT 1", &[&m1])
         .await
         .unwrap()
         .get(0);
@@ -309,7 +309,7 @@ async fn run_sync_scenario(db: &setjoin_conformance::harness::Db, owner: &tokio_
     )
     .await;
     let u2: i64 = owner
-        .query_one("SELECT imap_uid FROM messages WHERE id = $1", &[&m2])
+        .query_one("SELECT imap_uid FROM message_tags WHERE message_id = $1 AND is_primary LIMIT 1", &[&m2])
         .await
         .unwrap()
         .get(0);
@@ -444,7 +444,7 @@ async fn run_sync_scenario(db: &setjoin_conformance::harness::Db, owner: &tokio_
     );
     let m3 = created_arr[0].as_i64().unwrap();
     let u3: i64 = owner
-        .query_one("SELECT imap_uid FROM messages WHERE id = $1", &[&m3])
+        .query_one("SELECT imap_uid FROM message_tags WHERE message_id = $1 AND is_primary LIMIT 1", &[&m3])
         .await
         .unwrap()
         .get(0);
@@ -480,7 +480,7 @@ async fn run_sync_scenario(db: &setjoin_conformance::harness::Db, owner: &tokio_
         .as_i64()
         .unwrap();
     let u4: i64 = owner
-        .query_one("SELECT imap_uid FROM messages WHERE id = $1", &[&m4])
+        .query_one("SELECT imap_uid FROM message_tags WHERE message_id = $1 AND is_primary LIMIT 1", &[&m4])
         .await
         .unwrap()
         .get(0);
@@ -636,12 +636,12 @@ async fn run_edge_scenario(db: &setjoin_conformance::harness::Db, owner: &tokio_
     let (m1, m2, state0) = seed_fixture(owner).await;
     let ms0 = modseq_of(state0);
     let u1: i64 = owner
-        .query_one("SELECT imap_uid FROM messages WHERE id = $1", &[&m1])
+        .query_one("SELECT imap_uid FROM message_tags WHERE message_id = $1 AND is_primary LIMIT 1", &[&m1])
         .await
         .unwrap()
         .get(0);
     let u2: i64 = owner
-        .query_one("SELECT imap_uid FROM messages WHERE id = $1", &[&m2])
+        .query_one("SELECT imap_uid FROM message_tags WHERE message_id = $1 AND is_primary LIMIT 1", &[&m2])
         .await
         .unwrap()
         .get(0);

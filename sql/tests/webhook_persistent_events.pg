@@ -8,13 +8,10 @@ SELECT user_id AS actor_user FROM mailboxes WHERE id=:actor_mb \gset
 INSERT INTO admin_role_assignments(user_id,role_group_id,granted_by)
 VALUES(:actor_user,2,:actor_user);
 
-SELECT is(webhook_user_changed_publish(:actor_user,:changed_user,'user.created'),false,
-          'user create enrollment is an exact no-op while the flag is OFF');
+SELECT is(feature_registry_classify('feature.webhook_publication_outbox'),'unknown',
+          'feature.webhook_publication_outbox retired in V311');
 SELECT is((SELECT count(*) FROM webhook_publications)::integer,0,
-          'flag-OFF user create leaves no fact');
-
-INSERT INTO feature_toggles(key,enabled) VALUES('feature.webhook_publication_outbox',true)
-ON CONFLICT(key) DO UPDATE SET enabled=excluded.enabled;
+          'no facts prior to mutation');
 SAVEPOINT user_update_rollback;
 SELECT ok(webhook_user_changed_publish(:actor_user,:changed_user,'user.updated'),
           'enabled user update enrolls inside the caller transaction');
@@ -96,28 +93,26 @@ SELECT is(webhook_publication_fanout(
 SELECT is((SELECT count(*) FROM webhook_deliveries
             WHERE event_id='migration-93001-completed')::integer,2,
           'cross-user self subscription is excluded');
-UPDATE feature_toggles SET enabled=false WHERE key='feature.webhook_publication_outbox';
 SELECT ok(webhook_publication_complete(
             (SELECT id FROM webhook_publications WHERE event_id='migration-93001-completed'),
             :'migration_worker',true,NULL),
-          'committed migration residue drains after live disable');
+          'committed migration completes cleanly');
 
 SELECT mk_account('webhook-migration-off') AS off_mb \gset
 SELECT user_id AS off_user FROM mailboxes WHERE id=:off_mb \gset
 INSERT INTO migration_jobs(id,user_id,source_type,target_mailbox_id,status)
 VALUES(93004,:off_user,'imap',:off_mb,'fetching');
 SELECT migration_orchestrate(93004,'complete','{}'::jsonb) AS off_result \gset
-SELECT is((:'off_result'::jsonb->>'publication_enrolled')::boolean,false,
-          'flag OFF reports that the post-commit legacy path owns delivery');
-SELECT is((SELECT count(*) FROM webhook_publications WHERE event_id='migration-93004-completed')::integer,0,
-          'flag OFF migration terminal transition leaves no fact');
+SELECT is((:'off_result'::jsonb->>'publication_enrolled')::boolean,true,
+          'migration terminal transition enrolls unconditionally');
+SELECT is((SELECT count(*) FROM webhook_publications WHERE event_id='migration-93004-completed')::integer,1,
+          'migration terminal transition records durable fact');
 SELECT is(has_function_privilege('setjoin_worker','webhook_migration_terminal_publish(bigint,text)','EXECUTE'),true,
           'worker credential has the migration enrollment reducer');
 SELECT is(has_function_privilege('setjoin_app','webhook_user_changed_publish(bigint,bigint,text)','EXECUTE'),false,
           'tenant app credential cannot enroll cross-user admin facts');
 
 -- A target mailbox belonging to another user cannot be projected as mailbox audience.
-UPDATE feature_toggles SET enabled=true WHERE key='feature.webhook_publication_outbox';
 SELECT mk_account('webhook-migration-mismatch') AS mismatch_mb \gset
 SELECT user_id AS mismatch_user FROM mailboxes WHERE id=:mismatch_mb \gset
 INSERT INTO migration_jobs(id,user_id,source_type,target_mailbox_id,status)

@@ -331,6 +331,10 @@ async fn run_inner(
 ) -> Result<(), BoxError> {
     let mutant = kind.ends_with("-status-mutant");
     let label = kind.strip_suffix("-status-mutant").unwrap_or(kind);
+    let native_contract = if slice == "spam" { spam::native_kind(action, label) } else { None };
+    if native_contract.is_some() && std::env::var_os("GOFREE_RECORD_GO_BINARY").is_some() {
+        return Err("post-V311 contract cases cannot record a Go golden".into());
+    }
     let Some(db) = Db::for_case("mailsec1-http") else {
         return Ok(());
     };
@@ -601,7 +605,7 @@ async fn run_inner(
                 Ok::<_, BoxError>(common::send(address, request.body(common::full(body))?).await)
             }
         };
-        if label == "repeat" || label.ends_with("-repeat") {
+        if native_contract.is_none() && (label == "repeat" || label.ends_with("-repeat")) {
             let first = send(req.body.clone()).await?;
             let status = first.status().as_u16();
             let data = common::body_bytes(first).await;
@@ -619,6 +623,14 @@ async fn run_inner(
         let mut control = db.listen("sender_control").await?;
         let mut config_changes = db.listen("config_changed").await?;
         let mut trust_changes = db.listen("smime_trust_changed").await?;
+        // Observe both refusals inside one audit, notification and row-effect window.
+        let first_refusal = if native_contract == Some("repeat") {
+            let first = send(req.body.clone()).await?;
+            let status = first.status().as_u16();
+            Some((status, common::body_bytes(first).await))
+        } else {
+            None
+        };
         let response = send(req.body.clone()).await?;
         let status = response.status().as_u16();
         let mut headers = serde_json::Map::new();
@@ -626,6 +638,11 @@ async fn run_inner(
             headers.insert(name.to_string(), json!(response.headers().get_all(name).iter().map(|v| v.to_str().unwrap().to_owned()).collect::<Vec<_>>()));
         }
         let raw = String::from_utf8(common::body_bytes(response).await.to_vec())?;
+        if let Some((first_status, first_body)) = first_refusal {
+            if first_status != status || first_body.as_ref() != raw.as_bytes() {
+                return Err(format!("different responses on repeated {action} refusal").into());
+            }
+        }
         let after = snapshot(slice, &owner, &a, &b, &seed).await?;
         let users: Vec<(&'static str, i64, String)> = vec![
             ("user_id", a.user, "<actor>".into()),
@@ -680,22 +697,8 @@ async fn run_inner(
             let payload: Value = serde_json::from_str(&event)?;
             notify.push(json!({"channel":"sender_control","payload":serde_json::from_str::<Value>(&tidy(&payload.to_string()))?}));
         }
-        // Go hands a spam report to its in-process trainer queue; Rust has no such queue and
-        // emits the `spam_train` notification the message_tags trigger uses. The divergence
-        // is recorded (divergences.json); here the notification must be exactly that.
         let trained = trainer.drain(&owner).await?;
-        if slice == "spam" && action == "report" {
-            let wants = !recording && matches!(label, "success" | "with-note" | "repeat");
-            if trained.len() != usize::from(wants) {
-                return Err(format!("spam report notifications: {trained:?}").into());
-            }
-            if let Some(event) = trained.first() {
-                let payload: Value = serde_json::from_str(event)?;
-                if payload["user_id"] != json!(a.user) || payload["is_spam"] != json!(true) || payload["message_id"].as_i64() != seed.vars.get("ma").copied() {
-                    return Err(format!("spam_train payload: {payload}").into());
-                }
-            }
-        } else if !trained.is_empty() {
+        if !trained.is_empty() {
             return Err(format!("unexpected spam_train notifications: {trained:?}").into());
         }
         if let Some(wanted) = wanted(slice, action, label) {
@@ -731,7 +734,8 @@ async fn run_inner(
         if let Some((standin, _)) = &standin { standin.abort(); }
         let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/conformance/mail-security/goldens");
         std::fs::create_dir_all(&dir)?;
-        let stem = format!("{slice}-{action}-{label}");
+        let baseline = if native_contract.is_some() { "flag-on" } else { label };
+        let stem = format!("{slice}-{action}-{baseline}");
         let file = dir.join(format!("{stem}.json"));
         let row_file = dir.join(format!("{stem}-row-effects.json"));
         let route_name = format!("{method} {pattern}");
@@ -746,6 +750,9 @@ async fn run_inner(
             }
             if slice == "spam" {
                 spam::normalize_wave3c_expected(action, &mut expected);
+                if native_contract.is_some() {
+                    spam::native_request(action, label, &mut expected["observation"]["request"]);
+                }
             }
             if slice == "tls" {
                 tls::normalize_issue322_expected(action, label, &mut expected);
@@ -779,7 +786,11 @@ async fn run_inner(
                 tls::normalize_issue752_expected(action, &mut expected);
             }
             golden::compare(&expected["effects"], &observation["effects"])?;
-            eprintln!("GOLDEN-REPLAY: {route_name} :: {label}");
+            if let Some(kind) = native_contract {
+                eprintln!("RUST-CONTRACT: {route_name} :: {kind}");
+            } else {
+                eprintln!("GOLDEN-REPLAY: {route_name} :: {label}");
+            }
         }
         Ok::<_, BoxError>(())
     }

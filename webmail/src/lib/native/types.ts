@@ -1,3 +1,6 @@
+import type { NativeMailRead, NativeMailReply } from './mailRead';
+import type { AttachmentRange } from '../offline/attachmentRange';
+
 export const BRIDGE_VERSION = 1;
 
 /**
@@ -311,6 +314,14 @@ export interface RecoveryBlobBridge {
   ref(sha256: string): Promise<number>;
   unref(sha256: string): Promise<number>;
 }
+/** Main pins both requests to the enrolled gateway and keeps its session cookie private. */
+export interface AttachmentTransferBridge {
+  context(): Promise<{ origin: string; ath: string }>;
+  read(id: string, origin: string, range: AttachmentRange, proof?: string): Promise<Uint8Array>;
+  mailRead?(id: string, origin: string, request: NativeMailRead): Promise<NativeMailReply>;
+  cancel(id: string): Promise<void>;
+}
+
 /** The contract a native shell injects as `window.setjoinNative`. Versioned: bump BRIDGE_VERSION on breaking change. */
 export interface SetjoinNativeBridge {
   readonly version: number;
@@ -333,6 +344,7 @@ export interface SetjoinNativeBridge {
   db?: OfflineDbBridge;
   /** Present only on native shells that ship encrypted, resumable recovery bytes. */
   recoveryBlob?: RecoveryBlobBridge;
+  attachmentTransfer?: AttachmentTransferBridge;
   /** Drive P2's FolderMirror control surface — advertised ONLY by the
    *  Electron desktop shell. See `DriveMirrorBridge`'s doc comment for the auth story. */
   driveMirror?: DriveMirrorBridge;
@@ -340,17 +352,8 @@ export interface SetjoinNativeBridge {
    *  offline-core vault (Electron desktop); plain browser has
    *  neither, same optionality as `db`. */
   drive?: DriveBridge;
-  /**
-   * E6 harness-only connectivity seam (clients/desktop/electron
-   * src/connectivity/rollout.ts `connectivityBridgeModeFor`): the ONE bridge
-   * field the composed webmail coordinator reads
-   * (`$lib/offline/boot.ts`) to learn the harness pair member's rollout mode
-   * — the member session document cannot carry the device-gated
-   * `offline_effective_policy` block. Absent on every production shell (the
-   * env seam is unset → the Electron preload attaches nothing). Additive,
-   * optional, not a capability: no BRIDGE_VERSION bump.
-   */
-  connectivity?: { rolloutMode: 'off' | 'observe' | 'execute' };
+  /** OS-reported cost of the active route. Missing or unknown keeps restricted work paused. */
+  networkCost?(): Promise<'metered' | 'unmetered' | 'unknown'>;
   /**
    * Compute the device-proof HMAC for an outgoing request. The HMAC secret
    * lives native-side only (like the SQLCipher key — never returned to JS).

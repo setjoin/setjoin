@@ -14,10 +14,9 @@ INSERT INTO messages(id,mailbox_id,folder_id,message_id,subject,from_addr,size_b
 VALUES(898205,:shared_mb,get_tag_id('Inbox',:shared_mb),'<actions-1@mk.test>',
   'Customer escalation','sender@example.test',100,'actions-thread-1','s3://actions-1',statement_timestamp(),false);
 
-SELECT is((SELECT enabled FROM feature_toggles WHERE key='feature.shared_mail_integrations'),false,
-  'shared mail integrations default OFF');
-UPDATE feature_toggles SET enabled=true WHERE key IN
-  ('feature.shared_mail_work','feature.shared_mail_integrations','feature.chat','feature.drive');
+SELECT is(feature_registry_classify('feature.shared_mail_integrations'),'unknown',
+  'feature.shared_mail_integrations retired in V311');
+UPDATE feature_toggles SET enabled=true WHERE key IN ('feature.chat','feature.drive');
 SELECT mail_work_set(:shared_mb,:actor_user,'actions-thread-1',gen_random_uuid(),'claim',0,
   NULL,NULL,NULL,'claiming',repeat('a',64)) AS claimed \gset
 SELECT is(:'claimed'::jsonb->>'generation','1','work authority exists before an internal action');

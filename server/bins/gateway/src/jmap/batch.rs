@@ -232,14 +232,6 @@ impl PagedRequest {
             )),
         }
     }
-
-    /// Go's answer with `feature.stale_nudges` OFF (position is 0 whatever was asked).
-    pub fn nudges_off(&self) -> String {
-        format!(
-            r#"{{"accountId":{},"nudges":[],"position":0}}"#,
-            go_string(&self.raw_account_id)
-        )
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -323,16 +315,13 @@ impl DismissRequest {
     }
 }
 
-/// `Email/recoveryReceipt`: checks `feature.client_recovery_receipts` and
-/// continuity signer readiness before decoding arguments so disabled receipts
-/// still match Go's `forbidden` response regardless of arguments/account.
+/// `Email/recoveryReceipt`: checks continuity signer readiness before decoding
+/// arguments.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReceiptRequest {
     pub raw_args: String,
     pub client_id: String,
 }
-
-pub const RECEIPTS_FLAG: &str = "feature.client_recovery_receipts";
 
 pub fn classify_receipt(body: &[u8]) -> Option<ReceiptRequest> {
     let call = single_call(body, "Email/recoveryReceipt")?;

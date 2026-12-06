@@ -1,3 +1,4 @@
+-- audit: READ_ONLY
 CREATE OR REPLACE FUNCTION office_admin_list(p_user_id bigint)
 RETURNS jsonb
 LANGUAGE plpgsql STABLE SECURITY DEFINER
@@ -55,7 +56,6 @@ BEGIN
       FROM public.office_app_operations o
       WHERE o.created_at>statement_timestamp()-interval '30 days'),'[]'::jsonb),
     'features',jsonb_build_object(
-      'driveHistory',COALESCE((SELECT enabled FROM public.feature_toggles WHERE key='feature.drive_history'),false),
       'officeEditing',COALESCE((SELECT enabled FROM public.feature_toggles WHERE key='feature.office_editing'),false),
       'officeLocalOpen',COALESCE((SELECT enabled FROM public.feature_toggles WHERE key='feature.office_local_open'),false),
       'officeManagedDelivery',COALESCE((SELECT enabled FROM public.feature_toggles WHERE key='feature.office_managed_delivery'),false))

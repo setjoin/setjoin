@@ -173,7 +173,6 @@ fn bulk_setup(actor_domain: &str) -> Vec<String> {
 
 fn eap_setup(policy_domain: &str) -> Vec<String> {
     vec![
-        "UPDATE feature_toggles SET enabled=true WHERE key='feature.email_address_policy'".into(),
         format!("INSERT INTO email_address_policies(id,priority,name,enabled,primary_template,cond_domain_ids,created_at,updated_at) VALUES (880001,880001,'gofree-ajw-policy',true,'{{username}}.eap@{{domain}}',ARRAY[{policy_domain}]::bigint[],'2026-10-01T12:00:00Z','2026-10-01T12:00:00Z')"),
     ]
 }
@@ -306,17 +305,7 @@ fn cases() -> Vec<Case> {
         seed,
         lk: Lk::Unset,
     });
-    let mut seed = eap_setup("$DOM");
-    seed.extend([
-        "UPDATE feature_toggles SET enabled=false WHERE key='feature.email_address_policy'".into(),
-        eap_job(1, "NULL", "queued"),
-    ]);
-    all.push(Case {
-        worker: w,
-        label: "toggle-off-applies-nothing",
-        seed,
-        lk: Lk::Unset,
-    });
+    // #762 retired feature.email_address_policy (always ON); toggle-off-applies-nothing retired.
     let mut seed = eap_setup("$DOM");
     seed.extend([eap_job(1, "NULL", "running")]);
     all.push(Case {
@@ -623,14 +612,7 @@ async fn admin_job_workers_seed_plus_one_tick() -> Result<(), BoxError> {
                     .any(|t| t == case.label || t == case.worker || t == case.label_key())
         })
     };
-    let toggles: Vec<(String, bool)> = owner
-        .query("SELECT key,enabled FROM feature_toggles WHERE key IN ('feature.email_address_policy','feature.identity_model_v2','feature.identity_transitions')", &[])
-        .await?
-        .iter()
-        .map(|r| (r.get(0), r.get(1)))
-        .collect();
     let mut ids = fixture(&owner).await?;
-    owner.execute("UPDATE feature_toggles SET enabled=true WHERE key IN ('feature.identity_model_v2','feature.identity_transitions')", &[]).await?;
     ids.person = person(&owner).await?;
     let mut failures = Vec::new();
     let mut ran = 0;
@@ -659,14 +641,6 @@ async fn admin_job_workers_seed_plus_one_tick() -> Result<(), BoxError> {
         let _ = owner.batch_execute(&sub(&sql, &ids)).await;
     }
     let _ = drop_person(&owner, ids.person).await;
-    for (key, enabled) in toggles {
-        owner
-            .execute(
-                "UPDATE feature_toggles SET enabled=$2 WHERE key=$1",
-                &[&key, &enabled],
-            )
-            .await?;
-    }
     owner.batch_execute(&format!(
         "DELETE FROM admin_role_assignments WHERE user_id IN ({0},{1},{2},{3}); DELETE FROM mailboxes WHERE user_id IN ({0},{1},{2},{3}); DELETE FROM users WHERE id IN ({0},{1},{2},{3}); DELETE FROM domains WHERE id IN ({4},{5})",
         ids.act, ids.t[0], ids.t[1], ids.t[2], ids.dom, ids.dom2
@@ -1156,14 +1130,7 @@ async fn livekit_eviction_waits_for_the_horizon() -> Result<(), BoxError> {
         return Ok(());
     };
     let owner = db.connect().await?;
-    let toggles: Vec<(String, bool)> = owner
-        .query("SELECT key,enabled FROM feature_toggles WHERE key IN ('feature.identity_model_v2','feature.identity_transitions')", &[])
-        .await?
-        .iter()
-        .map(|r| (r.get(0), r.get(1)))
-        .collect();
     let mut ids = fixture(&owner).await?;
-    owner.execute("UPDATE feature_toggles SET enabled=true WHERE key IN ('feature.identity_model_v2','feature.identity_transitions')", &[]).await?;
     ids.person = person(&owner).await?;
     let case = Case {
         worker: "identity-transitions",
@@ -1194,14 +1161,6 @@ async fn livekit_eviction_waits_for_the_horizon() -> Result<(), BoxError> {
     let _ = reset(&owner, &case, &ids).await;
     let _ = owner.batch_execute("BEGIN; SET LOCAL session_replication_role=replica; DELETE FROM identity_link_events WHERE transition_id::text LIKE 'bbbbbbbb-0000-4000-8000-%'; DELETE FROM identity_source_inbox i WHERE i.applied_event_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM identity_link_events e WHERE e.id=i.applied_event_id); DELETE FROM identity_sync_log WHERE source_id IN (SELECT id FROM identity_sources WHERE source_key LIKE 'legacy:%'); UPDATE identity_sources SET last_success_at=NULL WHERE source_key LIKE 'legacy:%' AND last_success_at IS NOT NULL; COMMIT").await;
     let _ = drop_person(&owner, ids.person).await;
-    for (key, enabled) in toggles {
-        owner
-            .execute(
-                "UPDATE feature_toggles SET enabled=$2 WHERE key=$1",
-                &[&key, &enabled],
-            )
-            .await?;
-    }
     owner.batch_execute(&format!(
         "DELETE FROM mailboxes WHERE user_id IN ({0},{1},{2},{3}); DELETE FROM users WHERE id IN ({0},{1},{2},{3}); DELETE FROM domains WHERE id IN ({4},{5})",
         ids.act, ids.t[0], ids.t[1], ids.t[2], ids.dom, ids.dom2

@@ -178,9 +178,11 @@ async fn gateway_policy_runtime_boots_listens_and_mints_all_capability_txs() {
         Some(runtime.admin_pool().clone()),
     );
     let request_blocked = |factory: TxFactory| {
+        let denylist = runtime.denylist().clone();
         let req = &req;
         async move {
-            let gate = PolicyGate::from_tx_factory(factory, Arc::new(TestKeys::new()), TEST_ISSUER);
+            let gate = PolicyGate::from_tx_factory(factory, Arc::new(TestKeys::new()), TEST_ISSUER)
+                .with_denylist(denylist);
             match gate.admit(req).await {
                 Ok(_) => false,
                 Err(GateDenial::PolicyBlocked { .. }) => true,

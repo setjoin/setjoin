@@ -690,17 +690,6 @@ pub const SMIME_DELETE: SqlContract = SqlContract {
 
 // ---- Spam, Sender Lists, Sender Control, Trusted Senders, External Sender, Report ----
 
-pub const SPAM_SENDER_CONTROL_ON: SqlContract = SqlContract {
-    id: "mail_security.spam_sender_control_on",
-    domain: "mail-security",
-    sql: "SELECT COALESCE((SELECT enabled FROM feature_toggles WHERE key='feature.sender_control_center'),false)",
-    params: &[],
-    columns: &[ColumnSpec::unnamed(Type::BOOL)],
-    scope: SqlScope::AuthPreScope,
-    rls_check: RlsCheck::PrepareAndExplain,
-    audit: SqlAuditPosture::Standard,
-};
-
 pub const SPAM_DASHBOARD_ENABLED: SqlContract = SqlContract {
     id: "mail_security.spam_dashboard_enabled",
     domain: "mail-security",
@@ -838,37 +827,12 @@ pub const SPAM_MODEL_ENABLE: SqlContract = SqlContract {
     audit: SqlAuditPosture::Standard,
 };
 
-pub const SPAM_SENDERS_LEGACY: SqlContract = SqlContract {
-    id: "mail_security.spam_senders_legacy",
-    domain: "mail-security",
-    sql: "SELECT sender, list_type FROM user_sender_list WHERE user_id = $1 ORDER BY list_type, sender",
-    params: &[Type::INT8],
-    columns: &[
-        ColumnSpec::named("sender", Type::TEXT),
-        ColumnSpec::named("list_type", Type::TEXT),
-    ],
-    scope: SqlScope::UserScoped,
-    rls_check: RlsCheck::PrepareAndExplain,
-    audit: SqlAuditPosture::Standard,
-};
-
 pub const SPAM_SENDER_LIST_READ: SqlContract = SqlContract {
     id: "mail_security.spam_sender_list_read",
     domain: "mail-security",
     sql: "SELECT sender_list_read($1)::text",
     params: &[Type::INT8],
     columns: &[ColumnSpec::unnamed(Type::TEXT)],
-    scope: SqlScope::UserScoped,
-    rls_check: RlsCheck::PrepareAndExplain,
-    audit: SqlAuditPosture::Standard,
-};
-
-pub const SPAM_SENDER_LIST_REPLACE_LEGACY: SqlContract = SqlContract {
-    id: "mail_security.spam_sender_list_replace_legacy",
-    domain: "mail-security",
-    sql: "SELECT rust_mailsec_sender_list_replace($1, $2, $3)",
-    params: &[Type::INT8, Type::TEXT_ARRAY, Type::TEXT_ARRAY],
-    columns: &[ColumnSpec::unnamed(Type::BOOL)],
     scope: SqlScope::UserScoped,
     rls_check: RlsCheck::PrepareAndExplain,
     audit: SqlAuditPosture::Standard,
@@ -1790,7 +1754,6 @@ pub const SQL_CONTRACTS: &[SqlContract] = &[
     SMIME_LIST,
     SMIME_IMPORT,
     SMIME_DELETE,
-    SPAM_SENDER_CONTROL_ON,
     SPAM_DASHBOARD_ENABLED,
     SPAM_DASHBOARD_TOTALS,
     SPAM_DASHBOARD_AVG,
@@ -1801,9 +1764,7 @@ pub const SQL_CONTRACTS: &[SqlContract] = &[
     SPAM_MODEL_RESET,
     SPAM_MODEL_DISABLE,
     SPAM_MODEL_ENABLE,
-    SPAM_SENDERS_LEGACY,
     SPAM_SENDER_LIST_READ,
-    SPAM_SENDER_LIST_REPLACE_LEGACY,
     SPAM_SENDER_LIST_REPLACE,
     SPAM_NEVER_BLOCK,
     SPAM_SENDER_CONTROL_READ,

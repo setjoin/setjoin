@@ -171,6 +171,41 @@ def cases():
     ]))
     return items
 
+def prepare_schema(case, v313_preimage):
+    ledger = "public.schema_migrations"
+    where = f"WHERE version = {SCHEMA_LATEST}" if case["schema"] == "behind" else ""
+    saved = sql(f"SELECT json_agg(t ORDER BY version) FROM {ledger} t {where}")
+    assert saved, f"missing schema migration fixture rows: {where}"
+    setup = []
+    restore = []
+    if v313_preimage:
+        # V209 added these columns. V313 drops both before recording its version.
+        setup.append("""ALTER TABLE public.offline_policies
+            ADD COLUMN opportunistic_requires_charging boolean NOT NULL DEFAULT true,
+            ADD COLUMN connectivity_sync_mode text NOT NULL DEFAULT 'off'
+                CHECK (connectivity_sync_mode IN ('off', 'observe', 'execute'))""")
+        restore.append("""ALTER TABLE public.offline_policies
+            DROP COLUMN IF EXISTS opportunistic_requires_charging,
+            DROP COLUMN IF EXISTS connectivity_sync_mode""")
+    if case.get("schema_fault"):
+        setup.extend([
+            """CREATE FUNCTION gofree_mctl3_schema_fail() RETURNS trigger LANGUAGE plpgsql
+               AS $$ BEGIN RAISE EXCEPTION 'fixture migration failure'; END $$""",
+            f"""CREATE TRIGGER gofree_mctl3_schema_fail BEFORE INSERT ON {ledger}
+                FOR EACH ROW EXECUTE FUNCTION gofree_mctl3_schema_fail()""",
+        ])
+        restore.extend([
+            f"DROP TRIGGER gofree_mctl3_schema_fail ON {ledger}",
+            "DROP FUNCTION gofree_mctl3_schema_fail()",
+        ])
+    setup.append(f"DELETE FROM {ledger} {where}")
+    saved = saved.replace("'", "''")
+    restore.append(f"""INSERT INTO {ledger}
+        SELECT * FROM json_populate_recordset(NULL::{ledger}, '{saved}')
+        ON CONFLICT (version) DO UPDATE SET applied_at = EXCLUDED.applied_at""")
+    sql("BEGIN; " + "; ".join(setup) + "; COMMIT")
+    return "BEGIN; " + "; ".join(restore) + "; COMMIT"
+
 @contextlib.contextmanager
 def fixture(case):
     root = tempfile.TemporaryDirectory(prefix="gofree-mctl3-cli-",dir="/tmp")
@@ -181,7 +216,6 @@ def fixture(case):
         if isinstance(content,dict): target.write_bytes(base64.b64decode(content["base64"]))
         else: target.write_text(content.replace("{ROOT}",root.name))
         target.chmod(0o600)
-    saved = sql("SELECT COALESCE(json_agg(t ORDER BY version),'[]') FROM schema_migrations t")
     backup = None
     if case["args"][0]=="bootstrap-admin":
         assert sql("SELECT count(*) FROM users") == "0", "bootstrap fixture requires an empty assigned database"
@@ -191,12 +225,6 @@ def fixture(case):
         sql("SELECT ensure_default_admin('operator@gofree-mctl3.test','$2a$10$abcdefghijklmnopqrstuu0123456789012345678901234567890')")
     if case.get("bootstrap_fault"):
         sql("UPDATE admin_role_groups SET name='MCTL3 hidden Super Admin' WHERE name='Super Admin' AND is_builtin")
-    if case.get("schema_fault"):
-        sql("CREATE FUNCTION gofree_mctl3_schema_fail() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'fixture migration failure'; END $$; CREATE TRIGGER gofree_mctl3_schema_fail BEFORE INSERT ON schema_migrations FOR EACH ROW EXECUTE FUNCTION gofree_mctl3_schema_fail()")
-    if case.get("schema") == "behind":
-        sql(f"DELETE FROM schema_migrations WHERE version = {SCHEMA_LATEST}")
-    if case.get("schema") == "empty":
-        sql("DELETE FROM schema_migrations")
     if case["args"][0] == "scim":
         sql("INSERT INTO identity_sources(source_key,display_name,kind,capabilities,state) VALUES ('scim:gofree-mctl3','MCTL3 oracle','scim','{\"provision\":true,\"stable_immutable_subject\":true}','active')")
     if case.get("token_seed"):
@@ -219,7 +247,11 @@ def fixture(case):
         config_saved = sql("SELECT COALESCE(json_agg(t),'[]') FROM system_config t WHERE key LIKE 'assist.%'")
         endpoint = 'https://user:secret@assist.example:8443/v1?token=secret' if case["assist"] is True else 'file:///etc/passwd'
         sql("INSERT INTO system_config(key,value) VALUES ('assist.provider_url',to_jsonb('"+endpoint+"'::text)),('assist.model','\"fixture-model\"'),('assist.api_key','\"synthetic-secret\"') ON CONFLICT(key) DO UPDATE SET value=excluded.value")
+    v313_preimage = case.get("schema") == "behind" and SCHEMA_LATEST == 313
+    restore_schema = None
     try:
+        if case.get("schema"):
+            restore_schema = prepare_schema(case, v313_preimage)
         with contextlib.ExitStack() as stack:
             service = stack.enter_context(Service(case)) if case.get("service") else None
             case["service_object"] = service
@@ -235,13 +267,22 @@ def fixture(case):
             if service and case.get("extra_apns"):
                 sql("INSERT INTO push_devices(id,user_id,push_provider,push_token_enc) VALUES (9900308,9900201,'apns',pgp_sym_encrypt('fixture-device-apns2','mctl3-fixture-encryption'))")
             yield
+            if v313_preimage:
+                columns = sql("""SELECT attname FROM pg_attribute
+                    WHERE attrelid = 'public.offline_policies'::regclass AND NOT attisdropped
+                    AND attname IN ('connectivity_sync_mode', 'opportunistic_requires_charging')
+                    ORDER BY attname""").splitlines()
+                expected = [] if case["name"] in ("schema-apply", "schema-yes") else [
+                    "connectivity_sync_mode", "opportunistic_requires_charging"
+                ]
+                assert columns == expected, f"{case['name']}: expected offline columns {expected}, got {columns}"
     finally:
         # Finish restoring the disposable DB before delivering another stop signal.
         pending = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT,signal.SIGTERM})
         try:
             root.cleanup()
-            if case.get("schema_fault"):
-                sql("DROP TRIGGER gofree_mctl3_schema_fail ON schema_migrations; DROP FUNCTION gofree_mctl3_schema_fail()")
+            if restore_schema:
+                sql(restore_schema)
             if case.get("smime_fault"):
                 sql("DROP TRIGGER gofree_mctl3_smime_fail ON user_smime_certs; DROP FUNCTION gofree_mctl3_smime_fail()")
             if case.get("users"):
@@ -264,8 +305,6 @@ def fixture(case):
                 Path(backup.name).unlink()
             if case["args"][0] == "scim":
                 sql("DELETE FROM scim_tokens WHERE source_id IN (SELECT id FROM identity_sources WHERE source_key='scim:gofree-mctl3'); DELETE FROM identity_sources WHERE source_key='scim:gofree-mctl3'")
-            if case.get("schema"):
-                sql("DELETE FROM schema_migrations; INSERT INTO schema_migrations SELECT * FROM json_populate_recordset(NULL::schema_migrations, '" + saved.replace("'", "''") + "')")
         finally:
             signal.pthread_sigmask(signal.SIG_SETMASK,pending)
 

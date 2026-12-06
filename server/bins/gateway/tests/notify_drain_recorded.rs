@@ -51,10 +51,9 @@ const CASES: &[Case] = &[
     },
     Case {
         name: "notify-drain-decoupled-reducer",
-        // feature.notify_decouple ON: a reducer's app_notify writes an intent
-        // instead of notifying; only the drain makes the event visible.
+        // app_notify is unconditionally decoupled: a reducer's app_notify writes
+        // an intent instead of notifying; only the drain makes the event visible.
         seed: &[
-            "INSERT INTO feature_toggles(key,enabled,description) VALUES ('feature.notify_decouple',true,'x') ON CONFLICT(key) DO UPDATE SET enabled=true",
             "SELECT app_notify('gofree-drain-a','from-reducer')",
         ],
         lock: None,
@@ -75,13 +74,6 @@ async fn notify_drain_seed_plus_one_tick() -> Result<(), BoxError> {
             .as_deref()
             .is_none_or(|f| f == "all" || f.split(',').any(|t| t == name))
     };
-    let toggle_before: Option<bool> = owner
-        .query_opt(
-            "SELECT enabled FROM feature_toggles WHERE key='feature.notify_decouple'",
-            &[],
-        )
-        .await?
-        .map(|r| r.get(0));
     let mut failures = Vec::new();
     let mut ran = 0;
     for case in CASES {
@@ -96,23 +88,13 @@ async fn notify_drain_seed_plus_one_tick() -> Result<(), BoxError> {
             failures.push(format!("{}: {error}", case.name));
         }
     }
-    owner
-        .execute(
-            "UPDATE feature_toggles SET enabled=$1 WHERE key='feature.notify_decouple'",
-            &[&toggle_before.unwrap_or(false)],
-        )
-        .await?;
     assert!(failures.is_empty(), "{}", failures.join("\n"));
     assert!(ran > 0, "no case selected");
     Ok(())
 }
 
 async fn run_case(db: &Db, owner: &Client, case: &Case, recording: bool) -> Result<(), BoxError> {
-    owner
-        .batch_execute(
-            "DELETE FROM notify_intents; UPDATE feature_toggles SET enabled=false WHERE key='feature.notify_decouple'",
-        )
-        .await?;
+    owner.batch_execute("DELETE FROM notify_intents").await?;
     for sql in case.seed {
         owner.batch_execute(sql).await?;
     }

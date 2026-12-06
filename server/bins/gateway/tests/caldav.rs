@@ -456,7 +456,7 @@ async fn status_mutant_entitlement() -> Result<(), common::BoxError> {
 }
 
 mod basic_tests {
-    use super::caldav_oracle::SERIAL;
+    use super::caldav_oracle::{fixture_route, SERIAL};
     use super::common::{self, BoxError};
     use base64::{engine::general_purpose::STANDARD, Engine as _};
     use futures_util::FutureExt;
@@ -526,14 +526,6 @@ mod basic_tests {
         format!("Basic {}", STANDARD.encode(format!("{email}:{secret}")))
     }
 
-    fn worker_tx(exec: &setjoin_pg::AppPool) -> setjoin_authz::principals::TxFactory {
-        let dsn = std::env::var("DB_WORKER_DSN")
-            .or_else(|_| std::env::var("TEST_DB_DSN"))
-            .unwrap_or_else(|_| std::env::var("DB_DSN").unwrap());
-        let worker = common::patient_worker(&dsn, 2).unwrap();
-        common::tx_factory(exec, Some(&worker))
-    }
-
     fn token_hash(token: &str) -> String {
         Sha256::digest(token.as_bytes())
             .iter()
@@ -544,6 +536,7 @@ mod basic_tests {
     async fn with_fixture<F, Fut>(f: F) -> Result<(), BoxError>
     where
         F: FnOnce(
+            Db,
             Arc<tokio_postgres::Client>,
             setjoin_pg::AppPool,
             Arc<setjoin_authz::jwks::Jwks>,
@@ -577,10 +570,16 @@ mod basic_tests {
             .await?;
         let exec = common::patient_exec(db.app.as_deref().unwrap_or(&db.dsn), 4)?;
         let keys = Arc::new(common::recovery_keys());
-        let res =
-            std::panic::AssertUnwindSafe(f(owner.clone(), exec, keys, a.clone(), email.clone()))
-                .catch_unwind()
-                .await;
+        let res = std::panic::AssertUnwindSafe(f(
+            db,
+            owner.clone(),
+            exec,
+            keys,
+            a.clone(),
+            email.clone(),
+        ))
+        .catch_unwind()
+        .await;
         if let Some(on) = saved_basic {
             owner
                 .execute(
@@ -677,7 +676,7 @@ mod basic_tests {
 
     #[tokio::test]
     async fn basic_app_password_succeeds_and_admits_member_skips_basic() -> Result<(), BoxError> {
-        with_fixture(|owner, exec, keys, a, email| async move {
+        with_fixture(|db, owner, exec, keys, a, email| async move {
             let app_token = "caldav-basic-app-pw-1";
             owner
                 .execute(
@@ -688,16 +687,13 @@ mod basic_tests {
             let chain = Arc::new(setjoin_authz::auth_chain::Chain::default());
             chain.reload(&exec).await.unwrap();
             let threat = MockThreat::new(ThreatAction::Allow, std::time::Duration::ZERO);
-            let tx = worker_tx(&exec);
-            let route = CalDavRoute::new(exec, keys, "mailserver".into())
-                .await
-                .with_tx_factory(tx)
-                .with_basic_auth(DavBasicAuth {
-                    chain: Some(chain),
-                    password_cache: Arc::new(setjoin_authz::basic::PasswordCache::new()),
-                    threat: Some(threat.clone()),
+            let basic = DavBasicAuth {
+                chain: Some(chain),
+                password_cache: Arc::new(setjoin_authz::basic::PasswordCache::new()),
+                threat: Some(threat.clone()),
                 kerberos: None,
-                });
+            };
+            let route = fixture_route(&db, exec, keys, basic).await?;
             let mut basic_headers = hyper::HeaderMap::new();
             basic_headers.insert(
                 hyper::header::AUTHORIZATION,
@@ -747,7 +743,7 @@ mod basic_tests {
 
     #[tokio::test]
     async fn basic_account_password_refused() -> Result<(), BoxError> {
-        with_fixture(|owner, exec, keys, a, email| async move {
+        with_fixture(|db, owner, exec, keys, a, email| async move {
             let pw = "caldav-Account-Password1";
             let hash = bcrypt::hash_with_result(pw, 4)
                 .unwrap()
@@ -765,14 +761,13 @@ mod basic_tests {
             let chain = Arc::new(setjoin_authz::auth_chain::Chain::default());
             chain.reload(&exec).await.unwrap();
             let threat = MockThreat::new(ThreatAction::Allow, std::time::Duration::ZERO);
-            let route = CalDavRoute::new(exec.clone(), keys.clone(), "mailserver".into())
-                .await
-                .with_basic_auth(DavBasicAuth {
-                    chain: Some(chain.clone()),
-                    password_cache: Arc::new(setjoin_authz::basic::PasswordCache::new()),
-                    threat: Some(threat.clone()),
+            let basic = DavBasicAuth {
+                chain: Some(chain.clone()),
+                password_cache: Arc::new(setjoin_authz::basic::PasswordCache::new()),
+                threat: Some(threat.clone()),
                 kerberos: None,
-                });
+            };
+            let route = fixture_route(&db, exec.clone(), keys.clone(), basic).await?;
             let (addr, server) = spawn_gateway(None, route).await?;
 
             // Account password refused
@@ -854,7 +849,7 @@ mod basic_tests {
 
     #[tokio::test]
     async fn basic_threat_gate_actions_and_negotiate_forward() -> Result<(), BoxError> {
-        with_fixture(|owner, exec, keys, a, email| async move {
+        with_fixture(|db, owner, exec, keys, a, email| async move {
             let app_token = "caldav-basic-app-pw-threat";
             owner
                 .execute(
@@ -871,14 +866,13 @@ mod basic_tests {
                 (ThreatAction::RateLimited, std::time::Duration::ZERO),
             ] {
                 let threat = MockThreat::new(action, delay);
-                let route = CalDavRoute::new(exec.clone(), keys.clone(), "mailserver".into())
-                    .await
-                    .with_basic_auth(DavBasicAuth {
-                        chain: Some(chain.clone()),
-                        password_cache: Arc::new(setjoin_authz::basic::PasswordCache::new()),
-                        threat: Some(threat.clone()),
-                kerberos: None,
-                    });
+                let basic = DavBasicAuth {
+                    chain: Some(chain.clone()),
+                    password_cache: Arc::new(setjoin_authz::basic::PasswordCache::new()),
+                    threat: Some(threat.clone()),
+                    kerberos: None,
+                };
+                let route = fixture_route(&db, exec.clone(), keys.clone(), basic).await?;
                 let (addr, server) = spawn_gateway(None, route).await?;
                 let started = std::time::Instant::now();
                 let (status, www, _) =
@@ -894,14 +888,13 @@ mod basic_tests {
             }
 
             // Missing ThreatGate (None) -> fail closed 503
-            let no_threat = CalDavRoute::new(exec.clone(), keys.clone(), "mailserver".into())
-                .await
-                .with_basic_auth(DavBasicAuth {
-                    chain: Some(chain.clone()),
-                    password_cache: Arc::new(setjoin_authz::basic::PasswordCache::new()),
-                    threat: None,
+            let basic = DavBasicAuth {
+                chain: Some(chain.clone()),
+                password_cache: Arc::new(setjoin_authz::basic::PasswordCache::new()),
+                threat: None,
                 kerberos: None,
-                });
+            };
+            let no_threat = fixture_route(&db, exec.clone(), keys.clone(), basic).await?;
             let (addr, server) = spawn_gateway(None, no_threat).await?;
             let (status, _, _) =
                 send_caldav(addr, "OPTIONS", Some(&basic_header(&email, app_token)), None).await?;
@@ -924,16 +917,13 @@ mod basic_tests {
             })
             .await;
             let threat = MockThreat::new(ThreatAction::Allow, std::time::Duration::ZERO);
-            let tx = worker_tx(&exec);
-            let route = CalDavRoute::new(exec, keys, "mailserver".into())
-                .await
-                .with_tx_factory(tx)
-                .with_basic_auth(DavBasicAuth {
-                    chain: Some(chain),
-                    password_cache: Arc::new(setjoin_authz::basic::PasswordCache::new()),
-                    threat: Some(threat.clone()),
-                    kerberos: None,
-                });
+            let basic = DavBasicAuth {
+                chain: Some(chain),
+                password_cache: Arc::new(setjoin_authz::basic::PasswordCache::new()),
+                threat: Some(threat.clone()),
+                kerberos: None,
+            };
+            let route = fixture_route(&db, exec, keys, basic).await?;
             let (addr, server) = spawn_gateway(Some(go), route).await?;
             let (status, www, _) =
                 send_caldav(addr, "OPTIONS", Some("Negotiate YII="), None).await?;
@@ -954,7 +944,7 @@ mod basic_tests {
     #[tokio::test]
     async fn rrule_put_validation_rejects_unsupported_and_accepts_rfc5545_vectors(
     ) -> Result<(), BoxError> {
-        with_fixture(|owner, exec, keys, a, _email| async move {
+        with_fixture(|db, owner, exec, keys, a, _email| async move {
             let cal_id: i64 = owner
                 .query_one(
                     "INSERT INTO calendars(mailbox_id,name,timezone,is_default) \
@@ -963,7 +953,7 @@ mod basic_tests {
                 )
                 .await?
                 .get(0);
-            let route = CalDavRoute::new(exec, keys, "mailserver".into()).await;
+            let route = fixture_route(&db, exec, keys, DavBasicAuth::default()).await?;
             let (addr, server) = spawn_gateway(None, route).await?;
             let bearer = format!("Bearer {}", common::recovery_token(a.user));
 
@@ -1113,8 +1103,8 @@ mod basic_tests {
     /// End-to-end DB-backed regression tests for #302 (CalDAV fixes).
     #[tokio::test]
     async fn wave5c_caldav_fixes() -> Result<(), BoxError> {
-        with_fixture(|owner, exec, keys, a, email| async move {
-            let route = CalDavRoute::new(exec, keys, "mailserver".into()).await;
+        with_fixture(|db, owner, exec, keys, a, email| async move {
+            let route = fixture_route(&db, exec, keys, DavBasicAuth::default()).await?;
             let (addr, server) = spawn_gateway(None, route).await?;
             let bearer = format!("Bearer {}", common::recovery_token(a.user));
             let call = |method: &'static str, uri: String, body: String, extra: Vec<(&'static str, String)>| {

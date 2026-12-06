@@ -58,6 +58,7 @@ afterEach(() => {
 
 describe('MessageBodyCall', () => {
 	it('renders the meeting title and a Join button for a live meeting, which deep-links via /meet?slug=…', async () => {
+		jmapSession.set({ effectiveCapabilities: { apps: { meet: true }, features: {} } } as never);
 		resolveSlug.mockResolvedValue({ meetingId: 9, state: 'live' });
 		render(MessageBodyCall, { message: callMsg() });
 		expect(screen.getByText('Standup')).toBeTruthy();
@@ -67,6 +68,7 @@ describe('MessageBodyCall', () => {
 	});
 
 	it('swaps the card to "Meeting ended" on a BZ190 resolve result instead of navigating into a dead join', async () => {
+		jmapSession.set({ effectiveCapabilities: { apps: { meet: true }, features: {} } } as never);
 		const { MeetError } = await vi.importActual<typeof import('$lib/meet/api')>('$lib/meet/api');
 		resolveSlug.mockRejectedValue(new MeetError({ status: 409, code: 'BZ190', detail: 'ended' }));
 		render(MessageBodyCall, { message: callMsg() });

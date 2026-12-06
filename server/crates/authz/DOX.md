@@ -156,6 +156,11 @@ uses `DAV_POLICY` (`Accept::AppPassword`, `GuestAppPasswords::Refuse`,
   submission (fixing the `std::mem::forget` `ConnTracker` re-AUTH leak), and
   LDAP. Legacy `admit`/`authorize_*` shims remain intact until Wave 1.8 (`#546`).
 
+The CalDAV and CardDAV Basic-auth paths check their org switch after
+credential verification and before device or conditional-access evaluation.
+The switch is read from the request database, and an unavailable read refuses
+the request.
+
 ## First-party key custody, SM2, and Drive-native JWTs (#331, #758)
 
 `profile_jwt::ProfileKeys` verifies the fixed `authserver-sm2-1` SM2 kid (for
@@ -505,7 +510,7 @@ public-only SM2 verification without `JWT_SECRET` or an SM2 private key.
 
 ## Shared policy runtime (#678)
 
-`policy_runtime::PolicyRuntime` composes `PolicyGate` and `TxFactory` with one group resolver. The request pool performs actor-scoped policy reads. The worker pool loads cross-tenant session and device revocations. `ListenHub` delivers session, device, group, conditional-access and managed authentication-chain updates. A runtime with a direct DSN creates a hub. Startup requires an initial session revocation snapshot. A failed device snapshot refresh denies access to the device.
+`policy_runtime::PolicyRuntime` composes `PolicyGate` and `TxFactory` with one group resolver. The session denylist reconciles against the worker database every 30 seconds for the lifetime of the policy runtime. A connected listener also applies revocations as they arrive. Durable revocations continue to take effect if the listener stops. The request pool performs actor-scoped policy reads. The worker pool loads cross-tenant session and device revocations. `ListenHub` delivers session, device, group, conditional-access and managed authentication-chain updates. A runtime with a direct DSN creates a hub. Startup requires an initial session revocation snapshot. A failed device snapshot refresh denies access to the device.
 
 `PolicyGate::admit` verifies device HMACs over the full external path and query and projects conditional-access grants onto `GateAdmission::limited_web()`. The gate checks the authenticated user's current terms acceptance. Attachment GET and HEAD requests additionally accept a narrow proof signed with the current or retiring attachment key and enforce DPoP and sign-in frequency. Ordinary first-party tokens use the configured session verifier. Agent credentials and scoped Drive-native tokens retain their existing surfaces. DAV Negotiate uses the transport's protocol name, and the caller applies any returned tarpit delay.
 

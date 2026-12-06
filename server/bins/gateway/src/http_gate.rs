@@ -596,8 +596,31 @@ async fn map_http_gate_denial<K: KeySource + 'static>(
             "no primary mailbox",
         )),
         GateDenial::TotpRefused => Err(problem(req.headers(), &ctx.identity, 401, "Unauthorized")),
+        GateDenial::ProtocolDisabled(_) => Err(protocol_disabled(req, ctx)),
         GateDenial::Unavailable(_) => Err(unavailable_gate(req, ctx)),
     }
+}
+
+pub(crate) fn protocol_disabled(req: &Request<Body>, ctx: &RequestContext) -> Response<Body> {
+    if crate::dav_auth::has_scheme(req.headers(), b"Basic ") {
+        return problem(
+            req.headers(),
+            &ctx.identity,
+            404,
+            "protocol disabled by administrator",
+        );
+    }
+    let id = crate::jmap::reply::request_id(
+        req.headers().get("x-request-id"),
+        crate::jmap::random().unwrap_or([0; 16]),
+    );
+    crate::caldav::reply(
+        404,
+        "404 page not found\n".into(),
+        Some("text/plain; charset=utf-8"),
+        ctx.identity.proto,
+        id,
+    )
 }
 
 pub(crate) fn unauthorized_challenge(

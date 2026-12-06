@@ -45,7 +45,7 @@ const SERVER_SNAPSHOT: E5AcknowledgeSnapshot = {
 		backgroundAllowed: true,
 		automaticNetwork: 'unmetered', // organization narrowed 'any' down
 		attachmentPrefetch: 'never', // organization default
-		opportunisticRequiresCharging: true,
+
 	},
 	sources: { automaticNetwork: { policyId: 'pol-7', scope: 'group' } },
 };
@@ -226,7 +226,7 @@ describe('CAS-E5-PREFERENCE-ACCOUNT-RACE', () => {
 		// The stale response for acct-1 can never update acct-2's state.
 		gate.resolve({
 			requested: { backgroundSyncEnabled: false, automaticNetwork: 'any', attachmentPrefetch: 'always' },
-			effective: { backgroundAllowed: true, automaticNetwork: 'any', attachmentPrefetch: 'always', opportunisticRequiresCharging: false },
+			effective: { backgroundAllowed: true, automaticNetwork: 'any', attachmentPrefetch: 'always' },
 			sources: {},
 		});
 		const settled = await inFlight;

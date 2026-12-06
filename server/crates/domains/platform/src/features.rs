@@ -17,7 +17,7 @@ pub const SOD_MODE_KEY: &str = "dengbao.sod_mode";
 
 /// The compiled default of a registered key (Go's `toggle.Lookup`).
 pub fn lookup(key: &str) -> Option<bool> {
-    DEFINITIONS.iter().find(|(k, _)| *k == key).map(|(_, d)| *d)
+    crate::registry_data::lookup(key)
 }
 
 /// Go's `toggle.RegistryDigest`: SHA-256 of `json.Marshal(definitions)`.
@@ -48,7 +48,7 @@ pub fn valid_key(key: &str) -> bool {
     if key.is_empty() || key.len() > 128 {
         return false;
     }
-    dotted_key(key) || lookup(key).is_some()
+    dotted_key(key)
 }
 
 /// One operator-semantics row (Go's `operatorSemantics`).
@@ -88,7 +88,6 @@ fn semantics(key: &str) -> Option<Semantics> {
         | "feature.carddav" => DISCONNECT,
         "feature.conditional_access"
         | "feature.device_trust_enforcement"
-        | "feature.cae_runtime"
         | "feature.device_lockdown"
         | "feature.require_mfa"
         | "feature.disable_basic_auth"
@@ -99,19 +98,17 @@ fn semantics(key: &str) -> Option<Semantics> {
         | "feature.meet_semantic_recording"
         | "feature.meet_local_recording" => drain(&["feature.meet"]),
         "feature.meet_document_presentation" => drain(&["feature.meet", "feature.drive"]),
-        "feature.webhook_publication_outbox" => drain(&[]),
         _ => return None,
     })
 }
 
-/// The four toggles Go's gateway pins from its process configuration
+/// The three toggles the gateway pins from its process configuration
 /// (`toggleOverrides`): read from the environment as the config loader does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Overrides {
     pub kerberos: bool,
     pub ad_sync: bool,
     pub dnssec: bool,
-    pub cert_rollout: bool,
 }
 impl Default for Overrides {
     fn default() -> Self {
@@ -119,7 +116,6 @@ impl Default for Overrides {
             kerberos: false,
             ad_sync: false,
             dnssec: true,
-            cert_rollout: false,
         }
     }
 }
@@ -134,7 +130,6 @@ impl Overrides {
             kerberos: parse("KERBEROS_ENABLED", base.kerberos),
             ad_sync: parse("AD_SYNC_ENABLED", base.ad_sync),
             dnssec: parse("DNSSEC_ENABLED", base.dnssec),
-            cert_rollout: parse("TLS_AUTOCERT_ROLLOUT", base.cert_rollout),
         }
     }
     fn get(&self, key: &str) -> Option<bool> {
@@ -142,7 +137,6 @@ impl Overrides {
             "feature.kerberos" => Some(self.kerberos),
             "feature.ad_sync" => Some(self.ad_sync),
             "feature.dnssec" => Some(self.dnssec),
-            "feature.cert_rollout" => Some(self.cert_rollout),
             _ => None,
         }
     }
@@ -274,38 +268,6 @@ fn one_jsonb(rows: &[setjoin_pg::Row]) -> Result<String, StatementFailure> {
         .and_then(|r| r.try_get::<_, String>(0).ok())
         .filter(|_| rows.len() == 1)
         .ok_or_else(invalid)
-}
-
-/// `PUT /admin/features/{key}`: `feature_toggle_set`.
-#[allow(clippy::too_many_arguments)]
-pub async fn set(
-    factory: &TxFactory,
-    user: &UserPrincipal,
-    admin: &AdminPermissionProof,
-    key: &str,
-    enabled: bool,
-    ip: &str,
-    reason: &str,
-    operation: [u8; 16],
-) -> CommandOutcome<(), StatementFailure> {
-    let actor_id = admin.actor().get();
-    let env = envelope(
-        user.user(),
-        user.generation(),
-        operation,
-        &format!("{key}:{enabled}:{reason}"),
-    );
-    factory
-        .run_user_write_contract_pipelined(
-            user,
-            &env,
-            deadline(),
-            &sql::FEATURE_TOGGLE_SET,
-            &[&key, &enabled, &actor_id, &ip, &reason],
-            Some(command("feature_toggle_set")),
-            |rows| one_jsonb(&rows).map(|_| ()),
-        )
-        .await
 }
 
 /// `DELETE /admin/features/{key}`: `feature_toggle_delete_unknown`.
@@ -461,9 +423,10 @@ mod tests {
     #[test]
     fn key_shape_follows_go() {
         assert!(valid_key("feature.imap"));
+        assert!(valid_key("feature.device_telemetry"));
         assert!(
-            valid_key("device_telemetry"),
-            "registered legacy keys are valid"
+            !valid_key("device_telemetry"),
+            "retired legacy non-dotted keys must be rejected"
         );
         assert!(valid_key("a.b.c_1"));
         assert!(!valid_key("nodots"));
@@ -490,4 +453,133 @@ mod tests {
         assert_eq!(resolve("nope.x", Some(false), true, &o), (false, "default"));
         assert_eq!(resolve("nope.x", None, false, &o), (true, "default"));
     }
+}
+
+/// Project the finite registry and its installation state from one database snapshot.
+pub async fn switches(
+    factory: &TxFactory,
+    admin: &AdminPermissionProof,
+    overrides: &Overrides,
+) -> Result<String, StatementFailure> {
+    use crate::registry_data::{Sidecar, SwitchCategory, SWITCHES};
+    use setjoin_edge_contract::generated as dto;
+    let rows = factory
+        .run_admin_read_contract(admin, &sql::SWITCHES_LIST, &[])
+        .await?;
+    let row = rows.first().ok_or_else(invalid)?;
+    let stored: BTreeMap<String, bool> =
+        serde_json::from_str(row.try_get(0).map_err(|_| invalid())?).map_err(|_| invalid())?;
+    let readiness: BTreeMap<String, dto::SwitchReadiness> =
+        serde_json::from_str(row.try_get(1).map_err(|_| invalid())?).map_err(|_| invalid())?;
+    let mut switches = Vec::with_capacity(SWITCHES.len());
+    for meta in &SWITCHES {
+        let current = stored.get(meta.key).copied();
+        let (effective, source) = resolve(meta.key, current, true, overrides);
+        let behavior = semantics(meta.key);
+        let disconnect = behavior
+            .as_ref()
+            .is_some_and(|b| b.change_mode == "disconnect-live-clients");
+        let drain = behavior
+            .as_ref()
+            .is_some_and(|b| b.disable_behavior == "stop-admission-drain-existing");
+        let impact = match meta.key {
+            "feature.agent_access" => "Turning this off blocks agent requests and cancels pending actions.",
+            "feature.drive" => "Turning this off removes Drive from navigation and blocks file access.",
+            "feature.chat" => "Turning this off removes Chat from navigation and blocks messaging.",
+            "dengbao.sod_mode" => "Enabling this policy requires resolving conflicting administrative assignments first.",
+            _ if source == "environment" => "The installation configuration determines the effective setting.",
+            _ if disconnect => "Turning this off disconnects active clients and blocks new connections.",
+            _ if drain => "Turning this off blocks new requests while existing work finishes.",
+            _ if effective => "Currently enabled for eligible users under organization policy.",
+            _ => "Currently disabled by organization policy.",
+        };
+        let mut sidecars = Vec::with_capacity(meta.sidecars.len());
+        for sidecar in meta.sidecars {
+            let name = match sidecar {
+                Sidecar::LiveKit => dto::SwitchSidecarName::LiveKit,
+                Sidecar::Egress => dto::SwitchSidecarName::Egress,
+                Sidecar::Valkey => dto::SwitchSidecarName::Valkey,
+                Sidecar::FunAsr => dto::SwitchSidecarName::FunASR,
+                Sidecar::Collabora => dto::SwitchSidecarName::Collabora,
+            };
+            let status = readiness.get(sidecar.as_str()).ok_or_else(invalid)?.clone();
+            sidecars.push(dto::SwitchSidecar { name, status });
+        }
+        switches.push(dto::AdminSwitch {
+            key: meta.key.into(),
+            category: match meta.category {
+                SwitchCategory::Protocol => dto::SwitchCategory::Protocol,
+                SwitchCategory::Workload => dto::SwitchCategory::Workload,
+                SwitchCategory::SecurityPolicy => dto::SwitchCategory::SecurityPolicy,
+            },
+            display_group: meta.display_group.into(),
+            description: crate::switch_descriptions::description(meta.key)
+                .ok_or_else(invalid)?
+                .into(),
+            impact: impact.into(),
+            enabled: current.unwrap_or(meta.default_enabled),
+            stored_enabled: current,
+            default_enabled: meta.default_enabled,
+            gateway_effective: effective,
+            gateway_source: match source {
+                "environment" => dto::SwitchSource::Environment,
+                "database" => dto::SwitchSource::Database,
+                _ => dto::SwitchSource::Default,
+            },
+            change_mode: if disconnect {
+                dto::SwitchChangeMode::DisconnectLiveClients
+            } else {
+                dto::SwitchChangeMode::Live
+            },
+            disable_behavior: if drain {
+                dto::SwitchDisableBehavior::StopAdmissionDrainExisting
+            } else {
+                dto::SwitchDisableBehavior::Immediate
+            },
+            dependencies: behavior.as_ref().map_or_else(Vec::new, |b| {
+                b.dependencies.iter().map(|s| (*s).into()).collect()
+            }),
+            confirmation_required: behavior.is_some_and(|b| b.confirmation_required),
+            sidecars,
+        });
+    }
+    serde_json::to_string(&switches).map_err(|_| invalid())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn update_switch(
+    factory: &TxFactory,
+    admin: &AdminPermissionProof,
+    key: &str,
+    enabled: bool,
+    require_registered: bool,
+    ip: &str,
+    reason: &str,
+    operation: [u8; 16],
+) -> CommandOutcome<bool, StatementFailure> {
+    let env = envelope(
+        admin.actor(),
+        admin.generation(),
+        operation,
+        &format!("{key}:{enabled}:{reason}"),
+    );
+    factory
+        .run_admin_audited_reducer_contract(
+            admin,
+            &env,
+            deadline(),
+            &sql::SWITCH_UPDATE,
+            &[&key, &enabled, &ip, &reason, &require_registered],
+            Some(command("admin_switch_update")),
+            |rows, audited| {
+                if !audited && rows.is_empty() {
+                    return Ok(false);
+                }
+                if !audited {
+                    return Err(invalid());
+                }
+                one_jsonb(&rows).map(|_| true)
+            },
+        )
+        .await
 }

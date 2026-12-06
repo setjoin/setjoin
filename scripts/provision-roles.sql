@@ -367,7 +367,11 @@ BEGIN
         ('public.search_purge_enqueue(text,bigint,bigint,timestamptz,bigint)'),
         ('public.search_purge_evict_trg_fn()'),
         -- #299 (V302): webauthn_login_replays retention pruner stays strictly worker-only.
-        ('public.rust_identity_webauthn_replays_prune(integer)')
+        ('public.rust_identity_webauthn_replays_prune(integer)'),
+        -- #763: switch readiness and the audited switch writer use the admin transaction credential.
+        ('public.admin_switch_readiness()'),
+        ('public.admin_switch_update(bigint,text,boolean,text,text,boolean)'),
+        ('public.feature_toggle_set(text,boolean,bigint,inet,text)')
       ) AS exact_worker(signature)
      WHERE to_regprocedure(signature) IS NOT NULL
   LOOP
@@ -524,6 +528,19 @@ BEGIN
       END IF;
     END IF;
   END LOOP;
+END $$;
+
+-- Governance readiness is a bounded worker observation, independent of core health.
+DO $$
+BEGIN
+  IF to_regclass('public.feature_toggles') IS NOT NULL THEN
+    REVOKE ALL ON TABLE public.feature_toggles FROM PUBLIC, setjoin_app;
+    GRANT SELECT ON TABLE public.feature_toggles TO setjoin_app;
+  END IF;
+  IF to_regclass('public.switch_sidecar_observations') IS NOT NULL THEN
+    REVOKE ALL ON TABLE public.switch_sidecar_observations FROM PUBLIC, setjoin_app, setjoin_worker;
+    GRANT SELECT, INSERT, UPDATE ON TABLE public.switch_sidecar_observations TO setjoin_worker;
+  END IF;
 END $$;
 
 -- Mark-and-Sweep S3 Blob GC companion tables (V292, #550): FORCE RLS with zero policies

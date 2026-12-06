@@ -71,7 +71,7 @@ SELECT is((SELECT count(*) FROM chat_mentions)::INT, 0, 'non-member sees no ment
 SELECT is((SELECT count(*) FROM chat_messages)::INT, 0, 'non-member sees no messages on a channel they are not in');
 SELECT is((SELECT count(*) FROM chat_message_revisions)::INT, 0, 'non-member sees no revisions on a channel they are not in');
 RESET ROLE;
-SELECT is((SELECT enabled FROM feature_toggles WHERE key='feature.chat'), FALSE, 'feature.chat seeded OFF');
+SELECT is((SELECT enabled FROM feature_toggles WHERE key='feature.chat'), TRUE, 'feature.chat seeded ON');
 -- ── INSERT..RETURNING-under-FORCE-RLS regression (B1 webmail-UI gate) ──────
 -- A fresh non-public channel has NO member row at RETURNING time, so
 -- INSERT..RETURNING failed chat_channels' membership-scoped SELECT policy for

@@ -32,15 +32,7 @@ async fn run_case(case: &str, mutant: bool) -> Result<(), common::BoxError> {
     let device: String = ids.get(3);
     let idem: String = ids.get(4);
     let boot: String = ids.get(5);
-    let previous: Option<bool> = owner
-        .query_opt(
-            "SELECT enabled FROM feature_toggles WHERE key='feature.client_recovery_ingest'",
-            &[],
-        )
-        .await?
-        .map(|r| r.get(0));
     let result=async {
- owner.execute("INSERT INTO feature_toggles(key,enabled) VALUES('feature.client_recovery_ingest',true) ON CONFLICT(key) DO UPDATE SET enabled=true",&[]).await?;
  owner.execute("INSERT INTO mail_recovery_incidents(id,installation_id,minimum_timeline,maximum_timeline,reason,opened_by,step_up_binding,expires_at,idempotency_key) VALUES($1::text::uuid,$2::text::uuid,1,1,'blobs1 begin',$3,decode(repeat('aa',32),'hex'),now()+interval '1 hour',gen_random_uuid())",&[&incident,&installation,&a.user]).await?;
  owner.execute("INSERT INTO mail_recovery_incident_accounts(incident_id,mailbox_id,evidence_token_sha256) VALUES($1::text::uuid,$2,decode(repeat('aa',32),'hex'))",&[&incident,&a.mailbox]).await?;
  let now=jiff::Timestamp::now().to_zoned(jiff::tz::TimeZone::UTC).strftime("%Y-%m-%dT%H:%M:%SZ").to_string();let hash="aa".repeat(32);
@@ -53,7 +45,8 @@ async fn run_case(case: &str, mutant: bool) -> Result<(), common::BoxError> {
  let body=if case=="mixed-case"{body.replace("\"sessionId\"","\"SeSsIoNiD\"")}else if case=="duplicate-null"{body.replace(&format!("\"sessionId\":\"{session}\""),&format!("\"SESSIONID\":\"invalid\",\"sEsSiOnId\":\"{session}\",\"sessionid\":null"))}else{body};
  let endpoint=common::fake_upstream(|_|async{Response::new(common::full(""))}).await;let oracle=common::go_oracle::start(&db,endpoint).await?;let recording=oracle.is_some();
  use ring::signature::KeyPair;
- let route=BeginRoute(Arc::new({ let __tx_app = setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn),4).map_err(|e|e.0)?; let __tx_worker = setjoin_pg::WorkerPool::from_dsn(&db.dsn,4).map_err(|e|e.0)?; RecoveryCommands { tx_factory: crate::common::tx_factory_with(&__tx_app, &__tx_worker),exec: __tx_app,worker_exec: __tx_worker,keys:common::recovery_keys(),issuer:"mailserver".into(),denylist:None,control_plane_ready:true,store:Some(Arc::new(setjoin_gateway::recovery_worker::S3Store::new(&format!("http://{endpoint}"),"mailblobs","test-access","test-secret")?))} }),Some(Arc::new(ReceiptKeys::single("blobs1-test-continuity",key.public_key().as_ref().to_vec()))));
+ let denylist = common::loaded_denylist(&db).await?;
+ let route=BeginRoute(Arc::new({ let __tx_app = setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn),4).map_err(|e|e.0)?; let __tx_worker = setjoin_pg::WorkerPool::from_dsn(&db.dsn,4).map_err(|e|e.0)?; RecoveryCommands { tx_factory: crate::common::tx_factory_with(&__tx_app, &__tx_worker),exec: __tx_app,worker_exec: __tx_worker,keys:common::recovery_keys(),issuer:"mailserver".into(),denylist:Some(denylist),control_plane_ready:true,store:Some(Arc::new(setjoin_gateway::recovery_worker::S3Store::new(&format!("http://{endpoint}"),"mailblobs","test-access","test-secret")?))} }),Some(Arc::new(ReceiptKeys::single("blobs1-test-continuity",key.public_key().as_ref().to_vec()))));
  let mut inv:Value=serde_json::from_str(include_str!("../route-inventory.json"))?;let r=inv["routes"].as_array_mut().unwrap().iter_mut().find(|r|r["method"]=="POST"&&r["path"]=="/recovery/uploads").unwrap();r["state"]=json!("ON");r["upstream"]=json!("local-rust");
  let gateway=Gateway::new(Config{upstream:oracle.as_ref().map(|o|format!("http://{}",o.address).parse()).transpose()?,trusted_proxies:TrustedProxies::parse("")?,upstream_header_timeout:setjoin_gateway::proxy::DEFAULT_HEADER_TIMEOUT,edge_limit:None},if recording{RouteTable::proxy_all()}else if mutant{RouteTable::proxy_all().with(ChangedStatus(route))}else{RouteTable::proxy_all().with(route)})?.with_inventory(&inv.to_string())?;
  let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await?;let address=listener.local_addr()?;let server=tokio::spawn(gateway.serve(listener));
@@ -89,21 +82,6 @@ async fn run_case(case: &str, mutant: bool) -> Result<(), common::BoxError> {
         .await?;
     common::remove_blob_account(&owner, &a).await?;
     common::remove_blob_account(&owner, &foreign).await?;
-    if let Some(value) = previous {
-        owner
-            .execute(
-                "UPDATE feature_toggles SET enabled=$1 WHERE key='feature.client_recovery_ingest'",
-                &[&value],
-            )
-            .await?;
-    } else {
-        owner
-            .execute(
-                "DELETE FROM feature_toggles WHERE key='feature.client_recovery_ingest'",
-                &[],
-            )
-            .await?;
-    }
     result
 }
 
@@ -160,4 +138,79 @@ async fn offer_field_names_follow_go_case_insensitive_decoding() -> Result<(), c
 async fn offer_duplicate_fields_follow_wire_order_and_null_preserves_string(
 ) -> Result<(), common::BoxError> {
     run_case("duplicate-null", false).await
+}
+
+#[tokio::test]
+async fn recovery_fails_closed_when_denylist_missing_or_unloaded() -> Result<(), common::BoxError> {
+    let _serial = common::recovery::SERIAL.lock().await;
+    let Some(db) = Db::for_case("recovery-denylist-fail-closed-762") else {
+        return Ok(());
+    };
+    let owner = db.connect().await?;
+    let a = fixture::account(&owner, "rec-deny-762").await?;
+    let mut inv: Value = serde_json::from_str(include_str!("../route-inventory.json"))?;
+    let r = inv["routes"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|r| r["method"] == "POST" && r["path"] == "/recovery/uploads")
+        .unwrap();
+    r["state"] = json!("ON");
+    r["upstream"] = json!("local-rust");
+
+    let app = setjoin_pg::AppPool::from_dsn(db.app_dsn(), 4)?;
+    let worker = setjoin_pg::WorkerPool::from_dsn(db.worker_dsn(), 4)?;
+    for denylist in [
+        None,
+        Some(Arc::new(setjoin_authz::session_denylist::SessionDenylist::new(
+            worker.admin_pool(),
+        ))),
+    ] {
+        let route = BeginRoute(
+            Arc::new(RecoveryCommands {
+                tx_factory: common::tx_factory_with(&app, &worker),
+                exec: app.clone(),
+                worker_exec: worker.clone(),
+                keys: common::recovery_keys(),
+                issuer: "mailserver".into(),
+                denylist,
+                control_plane_ready: true,
+                store: None,
+            }),
+            None,
+        );
+        let gateway = Gateway::new(
+            Config {
+                upstream: None,
+                trusted_proxies: TrustedProxies::parse("")?,
+                upstream_header_timeout: setjoin_gateway::proxy::DEFAULT_HEADER_TIMEOUT,
+                edge_limit: None,
+            },
+            RouteTable::proxy_all().with(route),
+        )?
+        .with_inventory(&inv.to_string())?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let server = tokio::spawn(gateway.serve(listener));
+        let response = common::send(
+            address,
+            Request::post("/api/recovery/uploads")
+                .header("host", "mail.test")
+                .header("origin", "http://mail.test")
+                .header("content-type", "application/json")
+                .header(
+                    "authorization",
+                    format!("Bearer {}", common::recovery_token(a.user)),
+                )
+                .body(common::full("{}"))?,
+        )
+        .await;
+        server.abort();
+        assert_eq!(response.status(), 401);
+        let body = String::from_utf8(common::body_bytes(response).await.to_vec())?;
+        assert!(body.contains("Session verification unavailable"), "{body}");
+    }
+
+    common::remove_blob_account(&owner, &a).await?;
+    Ok(())
 }

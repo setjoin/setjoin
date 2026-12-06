@@ -1,6 +1,11 @@
 BEGIN;
 SELECT plan(3);
 SELECT set_config('app.encryption_key','idmfa1-key',true);
+UPDATE feature_toggles SET enabled = TRUE WHERE key = 'feature.require_mfa';
+UPDATE feature_toggles SET enabled = TRUE WHERE key = 'feature.require_mfa';
+UPDATE feature_toggles SET enabled = TRUE WHERE key = 'feature.require_mfa';
+UPDATE feature_toggles SET enabled = TRUE WHERE key = 'feature.require_mfa';
+UPDATE feature_toggles SET enabled = TRUE WHERE key = 'feature.require_mfa';
 INSERT INTO domains(name,is_local) VALUES('idmfa1-bootstrap.test',true) RETURNING id AS dom \gset
 INSERT INTO users(username,email,display_name,domain_id,password_hash,mfa_exempt)
 VALUES('idmfa1-bootstrap','bootstrap@idmfa1-bootstrap.test','bootstrap',:dom,'x',false) RETURNING id AS uid \gset

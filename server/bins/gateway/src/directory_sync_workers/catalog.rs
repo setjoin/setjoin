@@ -334,15 +334,10 @@ impl IdentitySourceRuntime {
     async fn query_active(&self) -> Result<Vec<setjoin_pg::Row>, String> {
         super::query_rw(
             &self.db,
-            "WITH gate AS (
-                SELECT COALESCE((SELECT enabled FROM feature_toggles
-                                  WHERE key='feature.identity_model_v2'),FALSE) AS enabled
-             )
-             SELECT gate.enabled,s.id,s.source_key,s.kind,s.generation,s.config_envelope
-               FROM gate
+            "SELECT TRUE AS enabled,s.id,s.source_key,s.kind,s.generation,s.config_envelope
+               FROM (VALUES (TRUE)) AS gate(enabled)
                LEFT JOIN identity_sources s
-                 ON gate.enabled
-                AND s.state='active'
+                 ON s.state='active'
                 AND s.kind IN ('ad','ldap')
               ORDER BY s.id",
             &[],

@@ -34,10 +34,7 @@ fn public(key: &SigningKey) -> setjoin_gateway::jmap::token::VerifyingKey {
 
 const KEY_ID: &str = "test-es256-1";
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-const TOGGLES: [&str; 6] = [
-    "feature.rust_mark_read",
-    "feature.rust_inbox_list",
-    "feature.cae_runtime",
+const TOGGLES: [&str; 3] = [
     "feature.device_trust_enforcement",
     "feature.conditional_access",
     "feature.device_lockdown",
@@ -621,49 +618,49 @@ async fn execute_case(
             INVALID_CHANGES_RULES,
         ),
         Pilot::Inbox => (
-            "feature.rust_inbox_list",
+            "",
             "POST /jmap Email/query",
             "inbox-list",
             "Email/query",
             RULES,
         ),
         Pilot::InboxForeign => (
-            "feature.rust_inbox_list",
+            "",
             "POST /jmap Email/query",
             "inbox-list-cross-tenant",
             "Email/query",
             FOREIGN_INBOX_RULES,
         ),
         Pilot::InboxInvalid => (
-            "feature.rust_inbox_list",
+            "",
             "POST /jmap Email/query",
             "inbox-list-invalid-limit",
             "Email/query",
             RULES,
         ),
         Pilot::MarkRead => (
-            "feature.rust_mark_read",
+            "",
             "POST /jmap Email/set",
             "mark-read",
             "Email/set",
             MARK_RULES,
         ),
         Pilot::MarkReadForeign => (
-            "feature.rust_mark_read",
+            "",
             "POST /jmap Email/set",
             "mark-read-cross-tenant",
             "Email/set",
             FOREIGN_MARK_RULES,
         ),
         Pilot::MarkReadInvalid => (
-            "feature.rust_mark_read",
+            "",
             "POST /jmap Email/set",
             "mark-read-invalid-seen",
             "Email/set",
             INVALID_MARK_RULES,
         ),
         Pilot::MarkReadRepeat => (
-            "feature.rust_mark_read",
+            "",
             "POST /jmap Email/set",
             "mark-read-repeat",
             "Email/set",
@@ -684,11 +681,12 @@ async fn execute_case(
     }));
     let exec =
         setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).map_err(|e| e.0)?;
+    let denylist = common::loaded_denylist(&db).await?;
     let route_handler = JmapRoute(Arc::new(JmapCommands {
         tx_factory: crate::common::tx_factory_with(&exec, &None::<setjoin_pg::WorkerPool>),
         services: None,
         worker: None,
-        denylist: None,
+        denylist: Some(denylist),
         exec,
         keys,
         issuer: "mailserver".into(),

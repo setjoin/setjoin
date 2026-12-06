@@ -995,6 +995,25 @@ class Preflight(unittest.TestCase):
                      "cases": [{"replay": self.GOOD}, {"replay": {**self.GOOD, "target": "second"}}]}
             self.assertEqual(module.preflight(root, [("GET /demo", suite)], []), [])
 
+    def test_retired_sender_route_requires_archived_refusal_and_every_native_control(self):
+        module = self.module()
+        catalog = json.loads((ROOT / "server/tests/conformance/route-catalog.json").read_text())
+        suite = next(row for row in catalog["routes"] if row["path"] == "/report")
+        for required in ("refusal", "cross-tenant", "invalid-input", "repeat"):
+            with self.subTest(required=required), self.assertRaisesRegex(ValueError, "missing recorded cases"):
+                module.check_suite(ROOT, suite, {**suite, "cases": [case for case in suite["cases"]
+                                                                   if case["kind"] != required]}, True)
+        cases = [dict(case) for case in suite["cases"]]
+        refusal = next(case for case in cases if case["kind"] == "refusal")
+        refusal["golden"] = "server/tests/conformance/mail-security/goldens/spam-report-success.json"
+        with self.assertRaisesRegex(ValueError, "expected a recorded conflict with unchanged state"):
+            module.check_suite(ROOT, suite, {**suite, "cases": cases}, True)
+        refusal.pop("golden")
+        refusal.pop("row_golden")
+        refusal["native_contract"] = "V311"
+        with self.assertRaisesRegex(ValueError, "invalid native contract"):
+            module.check_suite(ROOT, suite, {**suite, "cases": cases}, True)
+
     def test_the_real_manifest_passes_in_seconds(self):
         result = subprocess.run([sys.executable, str(GUARD), "--preflight-only"],
                                 capture_output=True, text=True, check=False, timeout=120)

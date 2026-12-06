@@ -537,6 +537,7 @@ async fn map_dav_denial(
         GateDenial::EdgeRateLimited => {
             crate::jmap::limit::rate_limited(r.headers().get("x-request-id"))
         }
+        GateDenial::ProtocolDisabled(_) => crate::http_gate::protocol_disabled(r, c),
         GateDenial::TlsRequired | GateDenial::Unavailable(_) => {
             crate::http_gate::problem(r.headers(), &c.identity, 503, "service unavailable")
         }
@@ -691,6 +692,7 @@ async fn map_drive_native_denial(
         GateDenial::EdgeRateLimited => {
             crate::jmap::limit::rate_limited(r.headers().get("x-request-id"))
         }
+        GateDenial::ProtocolDisabled(_) => crate::http_gate::protocol_disabled(r, c),
         GateDenial::TlsRequired | GateDenial::Unavailable(_) => {
             crate::http_gate::problem(r.headers(), &c.identity, 503, "service unavailable")
         }

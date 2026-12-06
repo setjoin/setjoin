@@ -109,6 +109,14 @@ impl<K: KeySource + 'static> Intercept for CardDavRoute<K> {
                     id,
                 );
             }
+            if path(&r).1.first().is_some_and(|p| p == "gal")
+                && !matches!(*r.method(), hyper::Method::PUT | hyper::Method::DELETE)
+                && !setjoin_calendar::flag(&tx, "feature.gal_carddav", false)
+                    .await
+                    .unwrap_or(false)
+            {
+                return reply(404, String::new(), None, c.identity.proto, id);
+            }
             if r.method() == hyper::Method::OPTIONS {
                 let mut response = reply(200, String::new(), None, c.identity.proto, id);
                 response.headers_mut().insert(

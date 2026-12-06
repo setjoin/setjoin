@@ -1,4 +1,4 @@
-import type { OfflineDbBridge, RecoveryBlobBridge } from "$lib/native/types";
+import type { NativeBatchStatement, OfflineDbBridge, RecoveryBlobBridge } from "$lib/native/types";
 import {
   fetchRecoveryBytes,
   recoveryReceiptGet,
@@ -8,8 +8,10 @@ import {
   recoveryUploadCommit,
   recoveryUploadFinalize,
   type RecoveryIncidentOffer,
+  type RecoveryReceiptResponse,
 } from "$lib/jmap/client";
 import { MAIL_APP_KEY } from "./store";
+import { DEFAULT_BATCH_BUDGET } from "./nativeBatch";
 
 export const RECOVERY_CHUNK_BYTES = 256 * 1024;
 export const MAX_RECOVERY_ARTIFACT_BYTES = 8 * 1024 * 1024 * 1024;
@@ -48,6 +50,9 @@ export interface RecoveryArtifactInput {
   retainedUntil?: number;
 }
 
+export type RecoverySource = Omit<RecoveryByteSource, "bytes">;
+export type RecoveryManifest = Omit<RecoveryArtifactInput, "sources"> & { sources: RecoverySource[] };
+
 export interface RecoveryCoverage {
   count: number;
   bytes: number;
@@ -72,7 +77,7 @@ function validDigest(value: string): boolean {
   return /^[0-9a-f]{64}$/.test(value);
 }
 
-function validate(input: RecoveryArtifactInput): void {
+export function validateRecoveryManifest(input: RecoveryManifest): void {
   if (!["received", "sent-terminal"].includes(input.kind))
     throw new Error("artifact is mutable");
   if (!input.messageId || input.messageId !== input.receipt.originalMessageId) {
@@ -187,7 +192,7 @@ export async function captureRecoveryArtifact(
   bridge: RecoveryBlobBridge,
   input: RecoveryArtifactInput,
 ): Promise<"covered" | "already-covered"> {
-  validate(input);
+  validateRecoveryManifest(input);
   const existing = await db.query<{ artifact_identity: string }>(
     MAIL_APP_KEY,
     "SELECT artifact_identity FROM recovery_artifacts WHERE artifact_identity = ?",
@@ -208,32 +213,8 @@ export async function captureRecoveryArtifact(
           throw new Error("native blob commit mismatch");
         await bridge.ref(committed);
       }
-      await db.exec(
-        MAIL_APP_KEY,
-        `INSERT INTO recovery_artifacts
-				 (artifact_identity,message_id,account_id,mailbox_id,installation_id,raw_sha256,
-				  raw_size,received_at,timeline_generation,boot_epoch,state_watermark,receipt,eligibility,
-				  verified_at,retained_until,status)
-				 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-        [
-          input.receipt.artifactIdentity,
-          input.messageId,
-          input.receipt.accountId,
-          input.receipt.mailboxId,
-          input.receipt.installationId,
-          input.receipt.rawMimeSha256,
-          Number(input.receipt.rawMimeSize),
-          input.receivedAt,
-          input.receipt.timelineGeneration,
-          input.receipt.bootEpoch,
-          input.receipt.stateWatermark,
-          JSON.stringify(input.receipt),
-          input.kind,
-          Date.now(),
-          input.retainedUntil ?? null,
-          "covered",
-        ],
-      );
+      const artifact = artifactInsert(input);
+      await db.exec(MAIL_APP_KEY, artifact.sql, artifact.params);
       for (const source of input.sources) {
         await db.exec(
           MAIL_APP_KEY,
@@ -260,6 +241,66 @@ export async function captureRecoveryArtifact(
     );
     throw error;
   }
+}
+
+function artifactInsert(input: RecoveryManifest): NativeBatchStatement {
+  return {
+    sql: `INSERT INTO recovery_artifacts
+				 (artifact_identity,message_id,account_id,mailbox_id,installation_id,raw_sha256,
+				  raw_size,received_at,timeline_generation,boot_epoch,state_watermark,receipt,eligibility,
+				  verified_at,retained_until,status)
+				 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+    params: [
+      input.receipt.artifactIdentity,
+      input.messageId,
+      input.receipt.accountId,
+      input.receipt.mailboxId,
+      input.receipt.installationId,
+      input.receipt.rawMimeSha256,
+      Number(input.receipt.rawMimeSize),
+      input.receivedAt,
+      input.receipt.timelineGeneration,
+      input.receipt.bootEpoch,
+      input.receipt.stateWatermark,
+      JSON.stringify(input.receipt),
+      input.kind,
+      Date.now(),
+      input.retainedUntil ?? null,
+      "covered",
+    ],
+  };
+}
+
+/** Pin already-verified vault bytes and publish one complete receipt in one
+ * native transaction. A missing or evicted digest violates the item table's
+ * NOT NULL constraint and rolls back every statement, including the receipt.
+ */
+export async function publishRecoveryArtifact(db: Pick<OfflineDbBridge, "transactionBatch">, input: RecoveryManifest, assertActive: () => void) {
+  validateRecoveryManifest(input);
+  if (!db.transactionBatch) throw new Error("atomic recovery publication unavailable");
+  const identity = input.receipt.artifactIdentity;
+  const statements = [
+    artifactInsert(input),
+    {
+      sql: `INSERT INTO recovery_artifact_items (artifact_identity,item_id,sha256,size,role)
+        SELECT ?, json_extract(item.value,'$.itemId'),
+          (SELECT sha256 FROM oc_recovery_blobs WHERE sha256=json_extract(item.value,'$.sha256')
+            AND size=json_extract(item.value,'$.size')),
+          json_extract(item.value,'$.size'), json_extract(item.value,'$.role')
+        FROM json_each(?) AS item`,
+      params: [identity, JSON.stringify(input.sources)],
+    },
+    {
+      sql: `UPDATE oc_recovery_blobs SET ref_count = ref_count + (
+          SELECT COUNT(*) FROM recovery_artifact_items WHERE artifact_identity=?
+            AND recovery_artifact_items.sha256=oc_recovery_blobs.sha256)
+        WHERE sha256 IN (SELECT sha256 FROM recovery_artifact_items WHERE artifact_identity=?)`,
+      params: [identity, identity],
+    },
+  ];
+  statements.push({ sql: "DELETE FROM meta_mail WHERE key=?", params: ["recovery.raw.etag:" + identity] });
+  assertActive();
+  await db.transactionBatch(MAIL_APP_KEY, statements, DEFAULT_BATCH_BUDGET);
 }
 
 export async function recoveryCoverage(
@@ -351,6 +392,59 @@ async function* responseChunks(response: Response): AsyncIterable<Uint8Array> {
   }
 }
 
+/** Older explicit captures consume a stream. File IPC carries one bounded range at a time. */
+async function* recoverySourceChunks(path: string, size: number, etag?: string): AsyncIterable<Uint8Array> {
+  if (location.protocol !== "file:") {
+    yield* responseChunks(await fetchRecoveryBytes(path));
+    return;
+  }
+  for (let start = 0; start < size; start += RECOVERY_CHUNK_BYTES) {
+    const end = Math.min(start + RECOVERY_CHUNK_BYTES, size) - 1;
+    const headers: Record<string, string> = { Range: `bytes=${start}-${end}` };
+    if (etag) headers["If-Match"] = etag;
+    const response = await fetchRecoveryBytes(path, undefined, headers);
+    const received = response.headers.get("ETag");
+    if (response.status !== 206 || !received || !/^"[!#-~]{1,250}"$/.test(received) || (etag && received !== etag) ||
+      response.headers.get("Content-Range") !== `bytes ${start}-${end}/${size}` ||
+      response.headers.get("Content-Length") !== String(end - start + 1) ||
+      ![null, "identity"].includes(response.headers.get("Content-Encoding"))) throw new Error("invalid recovery byte range");
+    etag = received;
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    if (bytes.byteLength !== end - start + 1) throw new Error("incomplete recovery byte range");
+    yield bytes;
+  }
+}
+
+export function recoveryArtifactFromReceipt<T extends RecoverySource>(
+  item: RecoveryReceiptResponse["list"][number], sources: T[],
+): Omit<RecoveryArtifactInput, "sources"> & { sources: T[] } {
+  const claims = item.receipt.claims;
+  return {
+    kind: item.eligibility,
+    messageId: item.id,
+    receivedAt: Date.parse(item.receivedAt),
+    receipt: {
+      artifactIdentity: item.artifactIdentity,
+      installationId: claims.installationId,
+      accountId: claims.accountId,
+      mailboxId: claims.accountId,
+      originalMessageId: claims.originalMessageId,
+      rawMimeSha256: claims.rawMimeSha256,
+      rawMimeSize: claims.rawMimeSize,
+      timelineGeneration: claims.timelineGeneration,
+      bootEpoch: claims.bootEpoch,
+      stateWatermark: claims.stateWatermark,
+      blobs: claims.blobs.map((blob) => ({
+        blobId: blob.blobId,
+        sha256: blob.sha256,
+        size: blob.size,
+      })),
+      token: JSON.stringify(item.receipt),
+    },
+    sources,
+  };
+}
+
 /** Fetch and capture eligible messages only after an explicit opt-in caller asks. */
 export async function captureRecoveryMessages(
   ids: string[],
@@ -363,56 +457,31 @@ export async function captureRecoveryMessages(
   const response = await recoveryReceiptGet(ids, accountId);
   const out: Array<{ id: string; status: "covered" | "already-covered" }> = [];
   for (const item of response.list) {
-    const rawResponse = await fetchRecoveryBytes(item.raw.url);
+    if (item.receipt.claims.accountId !== accountId || !ids.includes(item.id) || item.receipt.claims.originalMessageId !== item.id) {
+      throw new Error("recovery receipt scope mismatch");
+    }
     const sources: RecoveryByteSource[] = [
       {
         itemId: "raw",
         role: "raw",
         sha256: item.raw.sha256,
         size: Number(item.raw.size),
-        bytes: responseChunks(rawResponse),
+        bytes: recoverySourceChunks(location.protocol === "file:" ?
+          `/jmap/recovery-raw/${encodeURIComponent(accountId)}/${encodeURIComponent(item.id)}` : item.raw.url, Number(item.raw.size)),
       },
     ];
     for (const blob of item.blobs) {
-      const blobResponse = await fetchRecoveryBytes(
-        `/jmap/download/${encodeURIComponent(accountId)}/${encodeURIComponent(blob.blobId)}/recovery.bin?type=application/octet-stream`,
-      );
+      const path = `/jmap/download/${encodeURIComponent(accountId)}/${encodeURIComponent(blob.blobId)}/recovery.bin?type=application/octet-stream`;
       sources.push({
         itemId: blob.blobId,
         role: blob.role,
         sha256: blob.sha256,
         size: Number(blob.size),
-        bytes: responseChunks(blobResponse),
+        bytes: recoverySourceChunks(path, Number(blob.size), `"${blob.sha256}"`),
       });
     }
-    const claims = item.receipt.claims;
     const status = await captureRecoveryArtifact(
-      native.db,
-      native.recoveryBlob,
-      {
-        kind: item.eligibility,
-        messageId: item.id,
-        receivedAt: Date.parse(item.receivedAt),
-        receipt: {
-          artifactIdentity: item.artifactIdentity,
-          installationId: claims.installationId,
-          accountId: claims.accountId,
-          mailboxId: claims.accountId,
-          originalMessageId: claims.originalMessageId,
-          rawMimeSha256: claims.rawMimeSha256,
-          rawMimeSize: claims.rawMimeSize,
-          timelineGeneration: claims.timelineGeneration,
-          bootEpoch: claims.bootEpoch,
-          stateWatermark: claims.stateWatermark,
-          blobs: claims.blobs.map((blob) => ({
-            blobId: blob.blobId,
-            sha256: blob.sha256,
-            size: blob.size,
-          })),
-          token: JSON.stringify(item.receipt),
-        },
-        sources,
-      },
+      native.db, native.recoveryBlob, recoveryArtifactFromReceipt(item, sources),
     );
     out.push({ id: item.id, status });
   }

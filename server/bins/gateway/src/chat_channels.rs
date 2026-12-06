@@ -1090,6 +1090,25 @@ impl<K: KeySource + 'static> Intercept for ChannelRoute<K> {
             } else {
                 (0, None)
             };
+            let replay_budget = if since
+                || (messages && crate::chat::query(&r, "maxBytes").is_some())
+            {
+                match (
+                    strict_query_int(&r, "limit"),
+                    strict_query_int(&r, "maxBytes"),
+                ) {
+                    (Ok(None), Ok(None)) => None,
+                    (Ok(Some(limit @ 1..=64)), Ok(Some(bytes @ 3..=2_097_152)))
+                        if before.is_none() && around.is_none() =>
+                    {
+                        Some((limit, bytes))
+                    }
+                    _ => return problem(400, "invalid replay budget", &path, &c, id, &language),
+                }
+            } else {
+                None
+            };
+            let mut more = None;
             let mut cursor = None;
             let result = if changes {
                 setjoin_chat::channels::changes(
@@ -1100,6 +1119,15 @@ impl<K: KeySource + 'static> Intercept for ChannelRoute<K> {
                     changes_limit,
                 )
                 .await
+            } else if let Some((limit, bytes)) = replay_budget {
+                let start = since.then(|| seq.unwrap_or(0));
+                setjoin_chat::channels::message_page(&factory, &user, channel, start, limit, bytes)
+                    .await
+                    .map(|(body, seq, has_more)| {
+                        cursor = Some(seq);
+                        more = Some(has_more);
+                        body
+                    })
             } else if since {
                 setjoin_chat::channels::since(&factory, &user, channel, seq)
                     .await
@@ -1133,10 +1161,26 @@ impl<K: KeySource + 'static> Intercept for ChannelRoute<K> {
                     } else {
                         raw
                     };
-                    match crate::jmap::reply::go_compact(&raw) {
+                    // Bounded pages use the exact PostgreSQL JSON encoding measured by the reducer.
+                    let body = if more.is_some() {
+                        Some(raw)
+                    } else {
+                        crate::jmap::reply::go_compact(&raw)
+                    };
+                    match body {
                         Some(body) => {
                             let mut response =
                                 crate::jmap::reply::response(body + "\n", c.identity.proto, id);
+                            if let Some(more) = more {
+                                response.headers_mut().insert(
+                                    "x-setjoin-chat-more",
+                                    hyper::header::HeaderValue::from_static(if more {
+                                        "1"
+                                    } else {
+                                        "0"
+                                    }),
+                                );
+                            }
                             if let Some(cursor) = cursor {
                                 response.headers_mut().insert(
                                     "x-setjoin-chat-cursor",

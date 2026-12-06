@@ -109,7 +109,7 @@ async fn run(route: &str, case: &str, mutation: Option<&str>) -> Result<(), comm
  if case=="feature-off"{c.batch_execute("UPDATE feature_toggles SET enabled=false WHERE key='feature.office_editing'").await?;}
  let provider=if case.starts_with("proof-")&&case!="proof-missing"{Some(office_provider::start_with_document(include_bytes!("../../../tests/conformance/office/provider/discovery-rotation.xml")).await?)}else{None};
  if let Some(provider)=&provider{let config=json!({"proofMode":"required","proofDiscoveryUrl":format!("{}/hosting/discovery",provider.origin),"wopiPublicBaseUrl":if case=="proof-unicode"{"https://mail.test/ᾀß"}else{"https://mail.test"}}).to_string();c.execute("UPDATE office_provider_policies SET config=config||$1::text::jsonb WHERE provider_id='office1'",&[&config]).await?;}
- if case=="acl"{c.execute("UPDATE drive_spaces SET acl_mode='acl' WHERE id=$1",&[&seed.space]).await?;c.batch_execute("UPDATE feature_toggles SET enabled=true WHERE key IN ('feature.drive_node_acl_reads','feature.drive_node_acl_writes')").await?;}
+ if case=="acl"{c.execute("UPDATE drive_spaces SET acl_mode='acl' WHERE id=$1",&[&seed.space]).await?;}
  let io=Arc::new(Mutex::new(Vec::<Value>::new()));let observed=io.clone();let tampered=case=="tampered";
  let s3=common::fake_upstream(move|r|{let observed=observed.clone();async move{
  if r.uri().query()==Some("location="){return Response::new(common::full("<LocationConstraint>us-east-1</LocationConstraint>"));}

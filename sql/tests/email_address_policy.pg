@@ -49,22 +49,17 @@ INSERT INTO users (id, username, domain_id, email, display_name, first_name, las
   VALUES (70003, 'lwei', (SELECT id FROM domains WHERE name='corp.test'), 'lwei@corp.test', '李伟','伟','李', 5001);
 INSERT INTO mailboxes (id, user_id, domain_id, email, display_name, type, is_primary)
   VALUES (90003, 70003, (SELECT id FROM domains WHERE name='corp.test'), 'lwei@corp.test','李伟','personal',TRUE);
-UPDATE feature_toggles SET enabled = FALSE WHERE key = 'feature.email_address_policy';
-SELECT is( email_address_policy_apply_bulk(NULL), 0, 'toggle OFF: bulk apply is a no-op' );
-UPDATE feature_toggles SET enabled = TRUE WHERE key = 'feature.email_address_policy';
+SELECT is( feature_registry_classify('feature.email_address_policy'), 'unknown',
+           'feature.email_address_policy retired in V311' );
 SELECT ok( email_address_policy_apply_bulk((SELECT id FROM email_address_policies WHERE name='Sales')) >= 1,
            'bulk apply touches at least the new matching recipient' );
 
 -- ── provision_account governance wiring ───────────────────────────────────
--- toggle OFF: local provision keeps the typed address (no apply)
-UPDATE feature_toggles SET enabled = FALSE WHERE key = 'feature.email_address_policy';
-SELECT provision_account(p_email => 'plainoff@corp.test', p_sync_source => 'local',
+-- non-local provision keeps the typed address (unconditional email address policy for local)
+SELECT provision_account(p_email => 'plainldap@corp.test', p_sync_source => 'ldap',
                          p_first_name => '伟', p_last_name => '张', p_department_id => 5001);
-SELECT is( (SELECT email FROM mailboxes WHERE email='plainoff@corp.test'), 'plainoff@corp.test',
-           'toggle OFF: local provision keeps the typed address' );
-
--- toggle ON + local + matching policy: address is auto-applied (overrides the typed one)
-UPDATE feature_toggles SET enabled = TRUE WHERE key = 'feature.email_address_policy';
+SELECT is( (SELECT email FROM mailboxes WHERE email='plainldap@corp.test'), 'plainldap@corp.test',
+           'ldap provision keeps the typed address' );
 -- V249 admission: a SAME-NAMED person renders the same additional template
 -- ('shan.wei@corp.test' is already claimed by 70001), and the write is now
 -- REFUSED (BZ328) instead of silently double-claiming the address across two

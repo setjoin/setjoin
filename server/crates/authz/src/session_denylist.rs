@@ -300,15 +300,25 @@ impl SessionDenylist {
         direct_dsn: String,
         shutdown: impl Future<Output = ()>,
     ) -> Result<(), DenylistError> {
-        let listener = self.clone().listen(direct_dsn);
-        tokio::pin!(listener);
+        tokio::select! {
+            _ = self.reconcile_until(Self::REFRESH_INTERVAL, shutdown) => Ok(()),
+            _ = self.clone().listen(direct_dsn) => Err(std::io::Error::other("session listener stopped").into()),
+        }
+    }
+
+    pub(crate) const REFRESH_INTERVAL: Duration = Duration::from_secs(30);
+
+    pub(crate) async fn reconcile_until(
+        &self,
+        interval: Duration,
+        shutdown: impl Future<Output = ()>,
+    ) {
         tokio::pin!(shutdown);
-        let mut ticker = tokio::time::interval(Duration::from_secs(30));
+        let mut ticker = tokio::time::interval(interval);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
-                _ = &mut shutdown => return Ok(()),
-                _ = &mut listener => return Err(std::io::Error::other("session listener stopped").into()),
+                _ = &mut shutdown => return,
                 _ = ticker.tick() => {
                     if !matches!(tokio::time::timeout(Duration::from_secs(2), self.refresh_once()).await, Ok(Ok(()))) {
                         eprintln!("session denylist: reconcile failed; keeping prior snapshot");
@@ -325,15 +335,14 @@ impl SessionDenylist {
         shutdown: impl Future<Output = ()>,
     ) -> Result<(), DenylistError> {
         let sub = hub.subscribe("session_revoke").await?;
-        self.run_subscription(sub, shutdown).await
+        tokio::select! {
+            _ = self.reconcile_until(Self::REFRESH_INTERVAL, shutdown) => (),
+            _ = self.consume_subscription(sub) => (),
+        }
+        Ok(())
     }
 
-    pub(crate) async fn run_subscription(
-        self: Arc<Self>,
-        mut sub: setjoin_pg::ListenSubscription,
-        shutdown: impl Future<Output = ()>,
-    ) -> Result<(), DenylistError> {
-        tokio::pin!(shutdown);
+    pub(crate) async fn consume_subscription(&self, mut sub: setjoin_pg::ListenSubscription) {
         self.state
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -345,32 +354,21 @@ impl SessionDenylist {
         ) {
             eprintln!("session denylist: initial reconcile failed; keeping prior snapshot");
         }
-        let mut ticker = tokio::time::interval(Duration::from_secs(30));
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            tokio::select! {
-                _ = &mut shutdown => return Ok(()),
-                event = sub.recv() => {
-                    match event {
-                        Some(ListenEvent::Notification(notif)) => {
-                            if self.apply_notification(&notif.payload).is_err() {
-                                eprintln!("session denylist: malformed session_revoke notification");
-                            }
-                        }
-                        Some(ListenEvent::ResyncRequired { .. }) => {
-                            if !matches!(
-                                tokio::time::timeout(Duration::from_secs(2), self.refresh_once()).await,
-                                Ok(Ok(()))
-                            ) {
-                                eprintln!("session denylist: resync reconcile failed; keeping prior snapshot");
-                            }
-                        }
-                        None => return Ok(()),
+        while let Some(event) = sub.recv().await {
+            match event {
+                ListenEvent::Notification(notif) => {
+                    if self.apply_notification(&notif.payload).is_err() {
+                        eprintln!("session denylist: malformed session_revoke notification");
                     }
                 }
-                _ = ticker.tick() => {
-                    if !matches!(tokio::time::timeout(Duration::from_secs(2), self.refresh_once()).await, Ok(Ok(()))) {
-                        eprintln!("session denylist: reconcile failed; keeping prior snapshot");
+                ListenEvent::ResyncRequired { .. } => {
+                    if !matches!(
+                        tokio::time::timeout(Duration::from_secs(2), self.refresh_once()).await,
+                        Ok(Ok(()))
+                    ) {
+                        eprintln!(
+                            "session denylist: resync reconcile failed; keeping prior snapshot"
+                        );
                     }
                 }
             }

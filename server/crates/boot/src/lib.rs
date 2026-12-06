@@ -223,6 +223,26 @@ pub async fn run_for_subsystems(
     } else {
         None
     };
+    let reg_rows = db
+        .run_public_read_pipelined(
+            "SELECT s.mode, s.registry_digest, count(*) FILTER (WHERE public.feature_registry_classify(ft.key) = 'unknown') FROM public.feature_toggle_registry_state s LEFT JOIN public.feature_toggles ft ON true WHERE s.singleton GROUP BY s.mode, s.registry_digest",
+            &[],
+        )
+        .await
+        .map_err(|error| refuse_detail(1, "toggle init failed", &error.message))?;
+    let Some(reg_row) = reg_rows.first() else {
+        return Err(refuse_detail(
+            1,
+            "toggle init failed",
+            "toggle registry state missing or invalid",
+        ));
+    };
+    let reg_mode: String = reg_row.get(0);
+    let live_digest: String = reg_row.get(1);
+    let unknown_rows: i64 = reg_row.get(2);
+    let compiled_digest = compiled_registry_digest();
+    verify_registry_state(&reg_mode, &live_digest, unknown_rows, &compiled_digest, strict_schema)?;
+
     let flags = db.run_public_read_pipelined("SELECT ft.key, ft.enabled, s.mode FROM feature_toggle_registry_state s LEFT JOIN feature_toggles ft ON true WHERE s.singleton ORDER BY ft.key", &[]).await
         .map_err(|error| refuse_detail(1,"toggle init failed", &error.message))?;
     if !flags
@@ -240,7 +260,6 @@ pub async fn run_for_subsystems(
         "feature.device_trust_enforcement",
         "feature.device_lockdown",
         "dengbao.sod_mode",
-        "feature.cae_runtime",
         "feature.token_binding",
         "feature.user_risk",
         "feature.smime_verify",
@@ -265,6 +284,47 @@ pub async fn run_for_subsystems(
     }
     log("INFO", "server boot checks completed");
     Ok(boot_posture)
+}
+
+fn compiled_registry_digest() -> String {
+    let payload = setjoin_schema::feature_registry::registry_digest_payload();
+    let digest = ring::digest::digest(&ring::digest::SHA256, payload.as_bytes());
+    digest
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+fn verify_registry_state(
+    mode: &str,
+    live_digest: &str,
+    unknown_rows: i64,
+    compiled_digest: &str,
+    strict_schema: bool,
+) -> Result<(), Refusal> {
+    if !matches!(mode, "observe" | "enforce") {
+        return Err(refuse_detail(
+            1,
+            "toggle init failed",
+            "toggle registry state missing or invalid",
+        ));
+    }
+    if mode == "enforce" && (live_digest != compiled_digest || unknown_rows > 0) {
+        return Err(refuse_detail(
+            1,
+            "toggle init failed",
+            "toggle registry digest mismatch or unknown rows in enforce mode",
+        ));
+    }
+    if strict_schema && live_digest != compiled_digest {
+        return Err(refuse_detail(
+            1,
+            "toggle init failed",
+            "toggle registry digest mismatch in strict_schema mode",
+        ));
+    }
+    Ok(())
 }
 
 fn verify_schema_version(actual: i32, expected: i32, strict_schema: bool) -> Result<(), Refusal> {
@@ -552,7 +612,30 @@ fn parse_worm_retention_days(raw: Option<&str>) -> Result<i64, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_worm_retention_days, verify_schema_version};
+    use super::{
+        compiled_registry_digest, parse_worm_retention_days, verify_registry_state,
+        verify_schema_version,
+    };
+
+    #[test]
+    fn compiled_digest_matches_schema_constant() {
+        assert_eq!(
+            compiled_registry_digest(),
+            setjoin_schema::feature_registry::COMPILED_REGISTRY_DIGEST
+        );
+    }
+
+    #[test]
+    fn verify_registry_state_enforces_digest_and_unknown_rows() {
+        let d = compiled_registry_digest();
+        assert!(verify_registry_state("observe", &d, 0, &d, true).is_ok());
+        assert!(verify_registry_state("enforce", &d, 0, &d, true).is_ok());
+        assert!(verify_registry_state("observe", "other", 1, &d, false).is_ok());
+        assert!(verify_registry_state("observe", "other", 0, &d, true).is_err());
+        assert!(verify_registry_state("enforce", "other", 0, &d, false).is_err());
+        assert!(verify_registry_state("enforce", &d, 1, &d, false).is_err());
+        assert!(verify_registry_state("bad", &d, 0, &d, false).is_err());
+    }
 
     #[test]
     fn strict_schema_version_requires_exact_match() {

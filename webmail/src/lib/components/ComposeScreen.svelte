@@ -30,7 +30,7 @@
 	import Tag from './ui/Tag.svelte';
 	import Spinner from './ui/Spinner.svelte';
 	import Progress from './ui/Progress.svelte';
-	import { showToast } from './ui';
+	import { showToast } from '$lib/components/ui';
 	import Input from './ui/Input.svelte';
 	import { effectiveCaps } from '$lib/stores/session';
 	import { buildTimeSlots } from './ui/datetime';
@@ -64,7 +64,7 @@
 	// component (send/draft/GAL/mailtips/upload/UI-toggle logic + all $effects) stays
 	// here; later A6 slices continue the extraction.
 	const compose = new ComposeStore();
-	$effect(() => { compose.sharedDraftsEnabled = $effectiveCaps.sharedMailDrafts; });
+	compose.sharedDraftsEnabled = true;
 
 	// -- Core fields --
 	let sending = $state(false);
@@ -265,7 +265,6 @@
 	}
 
 	let userEmail = $derived($user?.email ?? '');
-	let featureAssist = $derived($effectiveCaps?.assist ?? false);
 
 	// -- Meeting / AvailabilityGrid state --
 	const meetingStore = new SchedulingStore();
@@ -1599,29 +1598,27 @@
 				{/if}
 
 				<!-- Task 9: Assist panel -->
-				{#if featureAssist}
-					<div class="cp-assist-section">
-						<h3 class="cp-section-head">
-							<Icon name="Sparkles" size={11} style="vertical-align:-1px;margin-right:4px;color:var(--accent)" />
-							{t('compose.assist')}
-						</h3>
-						<div class="cp-assist-btns">
-							<Button variant="secondary" size="sm" disabled={assistBusy} onclick={() => runAssist('draft')}>
-								<Icon name="PenLine" size={13} />{t('compose.draftIt')}
-							</Button>
-							<Button variant="secondary" size="sm" disabled={assistBusy} onclick={() => runAssist('polish')}>
-								<Icon name="Wand2" size={13} />{t('compose.polish')}
-							</Button>
-							<Button variant="secondary" size="sm" disabled={assistBusy} onclick={() => runAssist('translate')}>
-								<Icon name="Languages" size={13} />{t('compose.translate')}
-							</Button>
-							<Button variant="secondary" size="sm" disabled={assistBusy} onclick={() => runAssist('shorten')}>
-								<Icon name="AlignVerticalSpaceAround" size={13} />{t('compose.shorten')}
-							</Button>
-						</div>
-						<p class="cp-assist-hint">{assistHint || t('compose.assistHint')}</p>
+				<div class="cp-assist-section">
+					<h3 class="cp-section-head">
+						<Icon name="Sparkles" size={11} style="vertical-align:-1px;margin-right:4px;color:var(--accent)" />
+						{t('compose.assist')}
+					</h3>
+					<div class="cp-assist-btns">
+						<Button variant="secondary" size="sm" disabled={assistBusy} onclick={() => runAssist('draft')}>
+							<Icon name="PenLine" size={13} />{t('compose.draftIt')}
+						</Button>
+						<Button variant="secondary" size="sm" disabled={assistBusy} onclick={() => runAssist('polish')}>
+							<Icon name="Wand2" size={13} />{t('compose.polish')}
+						</Button>
+						<Button variant="secondary" size="sm" disabled={assistBusy} onclick={() => runAssist('translate')}>
+							<Icon name="Languages" size={13} />{t('compose.translate')}
+						</Button>
+						<Button variant="secondary" size="sm" disabled={assistBusy} onclick={() => runAssist('shorten')}>
+							<Icon name="AlignVerticalSpaceAround" size={13} />{t('compose.shorten')}
+						</Button>
 					</div>
-				{/if}
+					<p class="cp-assist-hint">{assistHint || t('compose.assistHint')}</p>
+				</div>
 			</div>
 		</div>
 	</div>

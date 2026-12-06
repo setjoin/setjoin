@@ -31,15 +31,15 @@ SELECT lives_ok($$INSERT INTO upgrade_schema_migration_evidence(
 ) VALUES(999,'fixture-release',repeat('aa',32),'fixture-migration',repeat('bb',32))$$,
   'schema owner can record migration evidence through FORCE RLS in the same transaction');
 
-SELECT ok((
-  SELECT bool_and(NOT enabled) FROM feature_toggles WHERE key IN (
+SELECT is((
+  SELECT count(*)::int FROM feature_toggles WHERE key IN (
     'feature.transactional_upgrades_catalog',
     'feature.transactional_upgrades_execution',
     'feature.client_recovery_receipts',
     'feature.client_recovery_cache',
     'feature.client_recovery_ingest'
   )
-), 'all five transactional-upgrade and continuity flags seed OFF');
+), 0, 'all five transactional-upgrade and continuity flags retired in V311');
 SELECT lives_ok($$INSERT INTO approval_requests(
   consumer_type,requester_user_id,subject,payload,approver_kind,approver_ref,expires_at
 ) SELECT 'system_upgrade',id,'probe','{}','user',id,now()+interval '1 minute'
@@ -87,9 +87,6 @@ SELECT ok(upgrade_actor_authorized((SELECT value::bigint FROM tuc WHERE key='act
   'a live unscoped system.upgrade assignment is authorized');
 SELECT ok(NOT upgrade_actor_authorized((SELECT value::bigint FROM tuc WHERE key='outsider')),
   'a user without persisted system.upgrade authority is denied');
-UPDATE feature_toggles SET enabled=true WHERE key IN (
-  'feature.transactional_upgrades_catalog','feature.transactional_upgrades_execution'
-);
 
 SELECT lives_ok(format($sql$SELECT upgrade_catalog_record(
   %s,'release-1','1.2.3','community','linux','amd64',%L,'{}',1,

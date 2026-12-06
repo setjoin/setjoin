@@ -691,6 +691,7 @@ async fn verify_rust_journal_inner(
         ring::signature::Ed25519KeyPair::from_seed_unchecked(&CONTINUITY_SEED)
             .map_err(|_| "continuity key")?,
     )));
+    let denylist = common::loaded_denylist(db).await?;
     let commands = Arc::new({
         let __tx_app = common::patient_exec(db.app.as_deref().unwrap_or(&db.dsn), 4)?;
         let __tx_worker = Some(common::patient_worker(&db.dsn, 1)?);
@@ -701,7 +702,7 @@ async fn verify_rust_journal_inner(
             exec: __tx_app,
             keys: common::recovery_keys(),
             issuer: "mailserver".into(),
-            denylist: None,
+            denylist: Some(denylist),
         }
     });
     let routes = RouteTable::proxy_all()
@@ -870,6 +871,7 @@ async fn observe(
         } else {
             db.app.as_deref().unwrap_or(&db.dsn)
         };
+        let denylist = common::loaded_denylist(&db).await?;
         let commands = Arc::new({
             let __tx_app = common::patient_exec(exec_dsn, 4)?;
             let __tx_worker = Some(common::patient_worker(&db.dsn, 1)?);
@@ -880,7 +882,7 @@ async fn observe(
                 exec: __tx_app,
                 keys: common::recovery_keys(),
                 issuer: "mailserver".into(),
-                denylist: None,
+                denylist: Some(denylist),
             }
         });
         let table = if mutation == Mutation::Status {

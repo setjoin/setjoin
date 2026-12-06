@@ -266,6 +266,7 @@ pub async fn run(label: &str, mutant: bool) -> Result<(), BoxError> {
                 setjoin_gateway::jmap::limit::Limiter::new(100_000, 60),
             )
         });
+        let denylist = common::loaded_denylist(&db).await?;
         let table = if recording {
             RouteTable::proxy_all()
         } else {
@@ -275,6 +276,7 @@ pub async fn run(label: &str, mutant: bool) -> Result<(), BoxError> {
                     Arc::new(common::recovery_keys()),
                     "mailserver",
                 )
+                .with_denylist(denylist)
                 .with_guest_allowlist(Arc::new(setjoin_gateway::http_gate::GatewayGuestAllowlist)),
             );
             RouteTable::proxy_all()

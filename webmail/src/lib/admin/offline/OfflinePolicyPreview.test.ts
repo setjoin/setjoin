@@ -43,10 +43,10 @@ function envelopeFor(deviceId: string, qosOverrides: Record<string, unknown> = {
 			maxOfflineDays: 30,
 			syncQoS: {
 				schemaVersion: 1,
-				mode: 'execute',
+
 				backgroundAllowed: true,
-				requested: { automaticNetwork: 'any', attachmentPrefetch: 'unmetered' },
-				effective: { automaticNetwork: 'unmetered', attachmentPrefetch: 'never', opportunisticRequiresCharging: true },
+				requested: { backgroundSyncEnabled: true, automaticNetwork: 'any', attachmentPrefetch: 'unmetered' },
+				effective: { automaticNetwork: 'unmetered', attachmentPrefetch: 'never' },
 				sources: {
 					automaticNetwork: { policyId: 'pol-7', scope: 'group' },
 					attachmentPrefetch: {},
@@ -173,9 +173,8 @@ describe('rendered states through the seeded-controller seam', () => {
 		const r = renderSeeded((c) => seedLoaded(c));
 		const facts = r.getByTestId('e5-preview-facts');
 		expect(facts.getAttribute('aria-busy')).toBe('false');
-		// Winning policy: the server's policy id, sync mode translated.
+		// Show the policy identified by the server.
 		expect(facts.querySelector('.e5-preview__policy-id')?.textContent).toBe('pol-7');
-		expect(facts.textContent).toMatch(/Active/); // sync_mode.execute
 		// Requested vs effective are distinct, verbatim server values.
 		expect(r.getByTestId('e5-preview-requested-refresh').textContent).toBe('On any network');
 		expect(r.getByTestId('e5-preview-effective-refresh').textContent).toBe('On unmetered networks');
@@ -190,19 +189,18 @@ describe('rendered states through the seeded-controller seam', () => {
 		expect(r.queryByTestId('e5-preview-loading')).toBeNull();
 	});
 
-	it('current: a DISABLED winning policy stays visible (mode off renders Off, never filtered)', () => {
+	it('current: a policy that disables background sync stays visible', () => {
 		const r = renderSeeded((c) => seedLoaded(c, {
-			mode: 'off',
+
 			backgroundAllowed: false,
-			requested: { automaticNetwork: 'unmetered', attachmentPrefetch: 'never' },
-			effective: { automaticNetwork: 'unmetered', attachmentPrefetch: 'never', opportunisticRequiresCharging: true },
+			requested: { backgroundSyncEnabled: true, automaticNetwork: 'unmetered', attachmentPrefetch: 'never' },
+			effective: { automaticNetwork: 'unmetered', attachmentPrefetch: 'never' },
 			sources: { automaticNetwork: { policyId: 'disabled-pol', scope: 'user' } },
 		}));
 		const facts = r.getByTestId('e5-preview-facts');
 		expect(facts.querySelector('.e5-preview__policy-id')?.textContent).toBe('disabled-pol');
 		expect(facts.textContent).toMatch(/Policy disabled-pol \(user\)/);
-		// sync mode Off badge + background sync Off — two exact 'Off' facts.
-		expect(r.getAllByText('Off', { exact: true })).toHaveLength(2);
+		expect(r.getByText('Off', { exact: true })).toBeVisible();
 	});
 
 	it('unauthorized (fresh): the alert state renders with role=alert — no facts, nothing stale', () => {

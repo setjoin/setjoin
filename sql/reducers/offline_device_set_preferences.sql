@@ -12,11 +12,22 @@ CREATE OR REPLACE FUNCTION offline_device_set_preferences(
 DECLARE
     v_user_id BIGINT;
     v_cap INT;
+    v_opt_in BOOLEAN;
+    v_window_days INT;
 BEGIN
-    IF p_automatic_network_pref IS NULL OR p_automatic_network_pref NOT IN ('never','unmetered','any')
-       OR p_attachment_prefetch_pref IS NULL OR p_attachment_prefetch_pref NOT IN ('never','unmetered','always')
-       OR p_opt_in IS NULL OR p_background_sync_enabled IS NULL
-       OR p_window_days IS NULL OR p_window_days<0 THEN
+    -- The opt-in switch and scheduling preferences are independent controls.
+    -- A complete legacy form can also replace the offline window.
+    IF NOT (
+        (p_opt_in IS NOT NULL AND p_window_days IS NULL AND p_background_sync_enabled IS NULL
+         AND p_automatic_network_pref IS NULL AND p_attachment_prefetch_pref IS NULL)
+        OR (
+            (p_opt_in IS NULL) = (p_window_days IS NULL)
+            AND (p_window_days IS NULL OR p_window_days >= 0)
+            AND p_background_sync_enabled IS NOT NULL
+            AND p_automatic_network_pref IS NOT NULL AND p_automatic_network_pref IN ('never','unmetered','any')
+            AND p_attachment_prefetch_pref IS NOT NULL AND p_attachment_prefetch_pref IN ('never','unmetered','always')
+        )
+    ) THEN
         RAISE EXCEPTION 'invalid offline device preferences'
           USING ERRCODE='BZ099', HINT='{"type":"bad_device_preferences"}';
     END IF;
@@ -43,12 +54,15 @@ BEGIN
     v_cap := COALESCE(v_cap,0);
 
     UPDATE user_devices SET
-      offline_opt_in=p_opt_in,
-      offline_window_days=LEAST(p_window_days,v_cap),
-      background_sync_enabled=p_background_sync_enabled,
-      automatic_network_pref=p_automatic_network_pref,
-      attachment_prefetch_pref=p_attachment_prefetch_pref
-    WHERE id=p_device_id AND user_id=v_user_id;
+      offline_opt_in=COALESCE(p_opt_in,offline_opt_in),
+      offline_window_days=CASE WHEN p_window_days IS NULL THEN offline_window_days
+                               ELSE LEAST(p_window_days,v_cap) END,
+      background_sync_enabled=COALESCE(p_background_sync_enabled,background_sync_enabled),
+      automatic_network_pref=COALESCE(p_automatic_network_pref,automatic_network_pref),
+      attachment_prefetch_pref=COALESCE(p_attachment_prefetch_pref,attachment_prefetch_pref)
+    WHERE id=p_device_id AND user_id=v_user_id
+    RETURNING offline_opt_in,offline_window_days,background_sync_enabled,automatic_network_pref,attachment_prefetch_pref
+         INTO v_opt_in,v_window_days,p_background_sync_enabled,p_automatic_network_pref,p_attachment_prefetch_pref;
     IF NOT FOUND THEN
         RAISE EXCEPTION 'device % not found for user', p_device_id
           USING ERRCODE='BZ100',
@@ -61,8 +75,8 @@ BEGIN
     PERFORM audit_write(
         v_user_id, 'offline_device_set_preferences', 'device', p_device_id,
         NULL,
-        jsonb_build_object('offline_opt_in', p_opt_in,
-                           'offline_window_days', LEAST(p_window_days, v_cap),
+        jsonb_build_object('offline_opt_in', v_opt_in,
+                           'offline_window_days', v_window_days,
                            'background_sync_enabled', p_background_sync_enabled,
                            'automatic_network_pref', p_automatic_network_pref,
                            'attachment_prefetch_pref', p_attachment_prefetch_pref),

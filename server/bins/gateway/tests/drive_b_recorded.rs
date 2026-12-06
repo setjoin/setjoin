@@ -1096,10 +1096,7 @@ async fn audit_bad_max() -> Result<(), BoxError> {
     run("audit", "bad_max", false).await
 }
 
-#[tokio::test]
-async fn history_history_off() -> Result<(), BoxError> {
-    run("history", "history_off", false).await
-}
+// history_history_off removed (#762): feature.drive_history is retired and always enabled.
 
 #[tokio::test]
 async fn office_choices_office_off() -> Result<(), BoxError> {
@@ -1470,7 +1467,7 @@ async fn run_variant(
         return Ok(());
     };
     let original = db.connect().await?;
-    let toggles=original.query("SELECT key,enabled FROM feature_toggles WHERE key IN('feature.drive','feature.drive_history','feature.drive_compliance','feature.office_editing','feature.office_local_open')",&[]).await?;
+    let toggles=original.query("SELECT key,enabled FROM feature_toggles WHERE key IN('feature.drive','feature.drive_compliance','feature.office_editing','feature.office_local_open')",&[]).await?;
     let (c, mut s) = fixture::seed(&db).await?;
     c.execute(
         "UPDATE feature_toggles SET enabled=false WHERE key='feature.office_local_open'",
@@ -1571,7 +1568,6 @@ async fn run_variant(
         if route=="audit"&&case=="bad_from"{path.push_str("&from=invalid");}
         if route=="audit"&&case=="bad_to"{path.push_str("&to=invalid");}
         if route=="audit"&&case=="bad_max"{path.push_str("&max=invalid");}
-        if route=="history"&&case=="history_off"{c.batch_execute("UPDATE feature_toggles SET enabled=false WHERE key='feature.drive_history'").await?;}
         if route=="office_choices"&&case=="office_off"{c.batch_execute("UPDATE feature_toggles SET enabled=false WHERE key IN('feature.office_editing','feature.office_local_open')").await?;}
         if route=="office_launch"&&case=="office_off"{c.batch_execute("UPDATE feature_toggles SET enabled=false WHERE key='feature.office_editing'").await?;}
         if route=="office_revoke"&&case=="office_off"{c.batch_execute("UPDATE feature_toggles SET enabled=false WHERE key='feature.office_editing'").await?;}

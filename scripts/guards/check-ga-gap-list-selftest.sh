@@ -39,7 +39,7 @@ if [ "$rc_a" -eq 0 ]; then
 else
   ok "(A) dangling-path row fails the guard (rc=$rc_a)"
 fi
-if printf '%s' "$out_a" | grep -q 'TEST-A1'; then
+if [[ "$out_a" == *TEST-A1* ]]; then
   ok "(A) names the offending row (TEST-A1)"
 else
   bad "(A) did not name TEST-A1 in the failure output:"$'\n'"$out_a"
@@ -58,7 +58,7 @@ if [ "$rc_b" -eq 0 ]; then
 else
   ok "(B) empty-owner row fails the guard (rc=$rc_b)"
 fi
-if printf '%s' "$out_b" | grep -q "TEST-B1': column 'owner' is empty"; then
+if [[ "$out_b" == *"TEST-B1': column 'owner' is empty"* ]]; then
   ok "(B) names the offending row + column (TEST-B1 / owner)"
 else
   bad "(B) did not name the empty owner column in the failure output:"$'\n'"$out_b"

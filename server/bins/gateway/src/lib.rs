@@ -256,11 +256,15 @@ impl Gateway {
     }
 
     /// Load reviewed transfer decisions (also used by recording/rehearsal tools).
-    pub fn with_inventory(mut self, json: &str) -> Result<Self, String> {
+    pub fn with_inventory(self, json: &str) -> Result<Self, String> {
+        Ok(self.with_parsed_inventory(inventory::Inventory::parse(json)?))
+    }
+
+    fn with_parsed_inventory(mut self, inventory: inventory::Inventory) -> Self {
         Arc::get_mut(&mut self.shared)
             .expect("new gateway is unshared")
-            .inventory = inventory::Inventory::parse(json)?;
-        Ok(self)
+            .inventory = inventory;
+        self
     }
 
     /// Deprecated no-op: legacy Go proxy-all kill switch has been retired (#359).
@@ -989,6 +993,7 @@ pub mod admin_sod;
 pub mod blob_retention;
 pub mod health_alerts;
 pub mod platform;
+mod switch_observer;
 mod platform_airgap;
 mod platform_deploy;
 mod platform_input;

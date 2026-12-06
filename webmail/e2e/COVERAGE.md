@@ -54,7 +54,7 @@ Reports and logs live under `webmail/test-results/browser-complete/`.
 | Booking           | owner create/edit/reload/delete, numeric and weekly availability options, required questions, live/disabled state, unauthenticated 401 and cross-owner denial, public unknown/disabled parity, slot selection, required-answer UX, honeypot, success, stale-slot 409, confirmation/cancellation/reload, invalid tokens |
 | Drive/Office/guest | secure-original/export/office fallback; Office/History OFF and mixed-toggle states; web/electron choice projection; viewer denial; WOPI info/get/lock/conflict/save/idempotent replay/stale branch; signed history pagination/tamper rejection; provider ready/draining/removed fencing with Drive bytes/history preserved; guest exclusion, member grant/revoke, invite disclosure/lifecycle |
 | MAM admin         | real `device_registry` + `mdm_device_state` list wire (platform/name/compliance/last check-in), registry-only fallback, platform/compliance filters, detail projection                                                                                                                                                 |
-| Admin             | domain/user sad path, approval CRUD/decisions, policy apply job, LDAP network/redaction, identity/updater durable states                                                                                                                                                                                               |
+| Admin             | Drive switch updates the live Webmail rail and Drive API admission, domain/user sad path, approval CRUD/decisions, policy apply job, LDAP network/redaction, identity/updater durable states                                                                                                                                                                                               |
 | Layout/a11y       | login structure, app routes, tour focus/Escape/replay, EN/ZH × light/dark × 360/768/1024/1440, narrow sheets, `forced-colors: active` high-contrast axe checks (`a11y.spec.ts`), and mocked Design System pattern checks (`design-system-patterns.spec.ts`: compact density/44px touch floor, `forced-colors`, 3-tier collapse + `Drawer`/`Dialog` Escape stack, batch `Table`, `FilterBar`/`FilterDrawer`, `CommandBar`/`SplitButton`) |
 | Runtime           | cold/warm/compressed, CacheStorage boundary, `/health`, `/ready`, CSP, isolated cleanup/repeatability                                                                                                                                                                                                                  |
 | Network resilience | `network-resilience.spec.ts` (`@user-parallel`): mid-save `internetdisconnected` drop + input preservation + retry/reload persistence, slow-network deferred-Promise duplicate-submit locking (single POST), mid-compose `401` session expiration redirect + same-user `sj-401-draft-recovery` restore + cross-user purge |
@@ -91,6 +91,13 @@ browser evidence is intentionally separated from lower-layer coverage:
   concerns. Confirmation browser coverage arranges a pending request through
   `booking_create`, then exercises the real confirm/cancel HTTP and persisted
   state without reading retained email artifacts.
+
+## Offline policy and device settings
+
+`admin-offline-policy.spec.ts` edits the seeded global policy through the admin form,
+checks the persisted network limit and sibling fields, reopens the form, and restores
+the policy through the admin API. Its user case verifies the signed-in browser sees
+the native-app requirement without device cache controls.
 
 ## Honest non-browser gate
 

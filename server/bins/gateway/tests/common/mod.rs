@@ -36,6 +36,40 @@ use tokio::net::TcpListener;
 
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
+/// Load the assigned worker database's session revocations before admitting test requests.
+pub async fn loaded_denylist(
+    db: &setjoin_conformance::harness::Db,
+) -> Result<Arc<setjoin_authz::session_denylist::SessionDenylist>, BoxError> {
+    let worker_db = setjoin_pg::AdminWorkerPool::from_dsn(db.worker_dsn(), 2)?;
+    let denylist = Arc::new(setjoin_authz::session_denylist::SessionDenylist::new(worker_db));
+    denylist.refresh_once().await?;
+    Ok(denylist)
+}
+
+/// Wire the route's DAV credential adapters to its worker-backed revocation view.
+pub fn dav_policy_gate<K: setjoin_authz::token::KeySource + 'static>(
+    tx: &setjoin_authz::principals::TxFactory,
+    keys: Arc<K>,
+    issuer: &str,
+    basic: &setjoin_gateway::dav_auth::DavBasicAuth,
+    denylist: Arc<setjoin_authz::session_denylist::SessionDenylist>,
+) -> Arc<setjoin_authz::policy_gate::PolicyGate<K>> {
+    let mut gate = setjoin_authz::policy_gate::PolicyGate::from_tx_factory(tx.clone(), keys, issuer)
+        .with_password_cache(basic.password_cache.clone())
+        .with_guest_allowlist(Arc::new(setjoin_gateway::http_gate::GatewayGuestAllowlist))
+        .with_denylist(denylist);
+    if let Some(chain) = &basic.chain {
+        gate = gate.with_auth_chain(chain.clone());
+    }
+    if let Some(kerberos) = &basic.kerberos {
+        gate = gate.with_kerberos(kerberos.clone());
+    }
+    if let Some(threat) = &basic.threat {
+        gate = gate.with_threat(Arc::new(setjoin_gateway::dav_auth::ThreatBridge(threat.clone())));
+    }
+    Arc::new(gate)
+}
+
 /// The identity source rows and `feature.identity_*` toggles as a case found them. The AD and
 /// LDAP oracles force a paused baseline for their own cases; they must hand the global rows
 /// back (the seeded `legacy:ad` is active), or every later suite sees a polluted inventory (#421).

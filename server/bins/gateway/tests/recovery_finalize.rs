@@ -33,16 +33,8 @@ async fn run_case(case: &str, mutant: bool) -> Result<(), BoxError> {
     let hash = format!("{:x}", Sha256::digest(RAW));
     let identity = format!("{:x}", Sha256::digest(&session));
     let lineage = format!("{:x}", Sha256::digest(format!("{session}:lineage")));
-    let previous: Option<bool> = owner
-        .query_opt(
-            "SELECT enabled FROM feature_toggles WHERE key='feature.client_recovery_ingest'",
-            &[],
-        )
-        .await?
-        .map(|r| r.get(0));
     let mut mutant_schema = None;
     let result=async{
- owner.execute("INSERT INTO feature_toggles(key,enabled) VALUES('feature.client_recovery_ingest',true) ON CONFLICT(key) DO UPDATE SET enabled=true",&[]).await?;
  owner.execute("INSERT INTO mail_recovery_incidents(id,installation_id,minimum_timeline,maximum_timeline,reason,opened_by,step_up_binding,expires_at,idempotency_key) VALUES($1::text::uuid,gen_random_uuid(),1,1,'blobs1 finalize',$2,decode(repeat('aa',32),'hex'),now()+interval '1 hour',gen_random_uuid())",&[&incident,&a.user]).await?;
  let receipt=json!({"claims":{"timelineGeneration":"1","bootEpoch":boot}});
  owner.execute("INSERT INTO mail_recovery_upload_sessions(id,incident_id,mailbox_id,uploading_user_id,device_id,artifact_identity,lineage_sha256,raw_mime_sha256,eligibility,declared_size,total_declared_size,receipt,consented_at,expires_at,idempotency_key) VALUES($1::text::uuid,$2::text::uuid,$3,$4,$5::text::uuid,decode($6,'hex'),decode($7,'hex'),decode($8,'hex'),'received',$9,$9,$10::text::jsonb,now(),now()+interval '1 hour',gen_random_uuid())",&[&session,&incident,&a.mailbox,&a.user,&device,&identity,&lineage,&hash,&(RAW.len() as i64),&receipt.to_string()]).await?;
@@ -77,7 +69,8 @@ async fn run_case(case: &str, mutant: bool) -> Result<(), BoxError> {
          db.dsn.clone(),
      )
  };
- let commands=Arc::new({ let __tx_app = setjoin_pg::AppPool::from_dsn(&exec_dsn,4).map_err(|e|e.0)?; let __tx_worker = setjoin_pg::WorkerPool::from_dsn(&worker_dsn,4).map_err(|e|e.0)?; RecoveryCommands { tx_factory: crate::common::tx_factory_with(&__tx_app, &__tx_worker),exec: __tx_app,worker_exec: __tx_worker,keys:common::recovery_keys(),issuer:"mailserver".into(),denylist:None,control_plane_ready:true,store:Some(Arc::new(setjoin_gateway::recovery_worker::S3Store::new(&format!("http://{endpoint}"),"mailblobs","test-access","test-secret")?))} });
+ let denylist=common::loaded_denylist(&db).await?;
+ let commands=Arc::new({ let __tx_app = setjoin_pg::AppPool::from_dsn(&exec_dsn,4).map_err(|e|e.0)?; let __tx_worker = setjoin_pg::WorkerPool::from_dsn(&worker_dsn,4).map_err(|e|e.0)?; RecoveryCommands { tx_factory: crate::common::tx_factory_with(&__tx_app, &__tx_worker),exec: __tx_app,worker_exec: __tx_worker,keys:common::recovery_keys(),issuer:"mailserver".into(),denylist:Some(denylist),control_plane_ready:true,store:Some(Arc::new(setjoin_gateway::recovery_worker::S3Store::new(&format!("http://{endpoint}"),"mailblobs","test-access","test-secret")?))} });
  let route=FinalizeRoute(commands,Some(Arc::new(ClamAV::new(clamd_address.to_string()))));
  let mut inv:Value=serde_json::from_str(include_str!("../route-inventory.json"))?;let r=inv["routes"].as_array_mut().unwrap().iter_mut().find(|r|r["path"]=="/recovery/uploads/{sessionId}/finalize").unwrap();r["state"]=json!("ON");r["upstream"]=json!("local-rust");
  let gateway=Gateway::new(Config{upstream:oracle.as_ref().map(|o|format!("http://{}",o.address).parse()).transpose()?,trusted_proxies:TrustedProxies::parse("")?,upstream_header_timeout:setjoin_gateway::proxy::DEFAULT_HEADER_TIMEOUT,edge_limit:None},if recording{RouteTable::proxy_all()}else if mutant{RouteTable::proxy_all().with(ChangedStatus(route))}else{RouteTable::proxy_all().with(route)})?.with_inventory(&inv.to_string())?;
@@ -132,21 +125,6 @@ async fn run_case(case: &str, mutant: bool) -> Result<(), BoxError> {
         .await?;
     common::remove_blob_account(&owner, &a).await?;
     common::remove_blob_account(&owner, &foreign).await?;
-    if let Some(value) = previous {
-        owner
-            .execute(
-                "UPDATE feature_toggles SET enabled=$1 WHERE key='feature.client_recovery_ingest'",
-                &[&value],
-            )
-            .await?;
-    } else {
-        owner
-            .execute(
-                "DELETE FROM feature_toggles WHERE key='feature.client_recovery_ingest'",
-                &[],
-            )
-            .await?;
-    }
     result
 }
 

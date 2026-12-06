@@ -49,6 +49,7 @@ async fn a_cross_site_idp_redirect_carrying_only_lax_cookies_completes_the_login
     let result = async {
         let email: String = env.c.query_one("SELECT email FROM users WHERE id=$1", &[&a.user]).await?.get(0);
         env.c.execute("UPDATE users SET oidc_subject='actor-subject',oidc_issuer=$2 WHERE id=$1", &[&a.user, &idp::ISSUER]).await?;
+        env.c.query_one("SELECT identity_auth_link($1,$1,'oidc',$2,'actor-subject','oidc:idfed2','IDFED2 lax fixture')", &[&a.user, &idp::ISSUER]).await?;
         let login = request(env.gw.addr, "GET", "/auth/oidc/login?provider=idfed2", String::new(), &[]).await?;
         assert_eq!(login.0, 302);
         let set = set_cookies(&login.1);

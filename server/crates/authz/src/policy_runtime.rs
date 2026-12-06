@@ -58,6 +58,7 @@ pub struct PolicyRuntimeConfig {
     pub worker_dsn: String,
     pub worker_pool_size: usize,
     pub direct_dsn: Option<String>,
+    denylist_refresh: std::time::Duration,
     pub encryption_key: Option<String>,
     pub audit_hmac_key: Option<String>,
     pub effect_concurrency: Option<usize>,
@@ -87,6 +88,7 @@ impl PolicyRuntimeConfig {
             worker_dsn: worker_dsn.into(),
             worker_pool_size: 4,
             direct_dsn: None,
+            denylist_refresh: SessionDenylist::REFRESH_INTERVAL,
             encryption_key: None,
             audit_hmac_key: None,
             effect_concurrency: None,
@@ -103,6 +105,11 @@ impl PolicyRuntimeConfig {
             edge_limiter: None,
             guest_allowlist: None,
         }
+    }
+
+    pub fn with_denylist_refresh(mut self, interval: std::time::Duration) -> Self {
+        self.denylist_refresh = interval.max(std::time::Duration::from_millis(5));
+        self
     }
 
     pub fn with_direct_dsn(mut self, direct_dsn: impl Into<String>) -> Self {
@@ -315,8 +322,9 @@ impl<K: KeySource + 'static> PolicyRuntime<K> {
             let dl = denylist.clone();
             let dl_stop = stop.clone();
             tasks.push(tokio::spawn(async move {
-                if let Err(error) = dl.run_subscription(session_sub, stopped(dl_stop)).await {
-                    eprintln!("policy runtime: session denylist hub stopped: {error}");
+                tokio::select! {
+                    _ = dl.consume_subscription(session_sub) => (),
+                    _ = stopped(dl_stop) => (),
                 }
             }));
 
@@ -334,6 +342,12 @@ impl<K: KeySource + 'static> PolicyRuntime<K> {
                 }));
             }
         }
+
+        let dl = denylist.clone();
+        tasks.push(tokio::spawn(async move {
+            dl.reconcile_until(config.denylist_refresh, stopped(stop))
+                .await;
+        }));
 
         engine.initialize().await;
 

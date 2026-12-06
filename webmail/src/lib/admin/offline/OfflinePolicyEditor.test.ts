@@ -15,6 +15,7 @@ vi.mock('$lib/admin/transport', async (importOriginal) => {
 
 const base: OfflinePolicy = { id: 1, name: 'Default (global)', scope_type: 'global',
   scope_id: null, enabled: false, max_offline_days: 30, require_approval: true,
+  background_sync_allowed: true, automatic_network_max: 'unmetered', attachment_prefetch_max: 'never',
   wipe_on_logout: 'admin_default', priority: 0 };
 
 describe('OfflinePolicyEditor', () => {
@@ -34,10 +35,10 @@ describe('OfflinePolicyEditor', () => {
   it('hides scope_id picker for global scope, reveals it for user scope', async () => {
     const { getByLabelText, queryByLabelText, getByRole } = render(OfflinePolicyEditor, { policies: [base], loading: false, error: '' });
     await fireEvent.click(getByRole('button', { name: /new policy/i }));
-    expect(queryByLabelText(/user|group/i)).toBeNull();        // global default
+    expect(queryByLabelText('Excluded users')).toBeNull();        // global default
     const scope = getByLabelText(/scope/i) as HTMLSelectElement;
     await fireEvent.change(scope, { target: { value: 'user' } });
-    expect(getByLabelText(/user/i)).toBeTruthy();
+    expect(getByLabelText('Excluded users')).toBeTruthy();
   });
   it('the global base row has no delete control AND its scope select is disabled', () => {
     const { queryByRole } = render(OfflinePolicyEditor, { policies: [base], loading: false, error: '' });
@@ -51,6 +52,19 @@ describe('OfflinePolicyEditor', () => {
     await fireEvent.click(getByRole('button', { name: /new policy/i }));
     await fireEvent.input(getByLabelText(/days|window/i), { target: { value: '0' } });
     expect(getAllByText(/no offline cache/i).length).toBeGreaterThan(0);
+  });
+  it('edits the network ceiling without resetting background or attachment policy', async () => {
+    const update = vi.spyOn(client, 'adminOfflinePolicyUpdate').mockResolvedValue({ id: 1 });
+    const policy = { ...base, background_sync_allowed: false, automatic_network_max: 'never', attachment_prefetch_max: 'always' } as const;
+    const page = render(OfflinePolicyEditor, { policies: [policy], loading: false, error: '' });
+    await fireEvent.click(page.getByRole('button', { name: /edit/i }));
+    const ceiling = page.getByRole('combobox', { name: 'Automatic refresh network limit' });
+    expect(ceiling).toHaveValue('never');
+    await fireEvent.change(ceiling, { target: { value: 'unmetered' } });
+    await fireEvent.click(page.getByRole('button', { name: /^save/i }));
+    expect(update).toHaveBeenCalledWith(1, expect.objectContaining({
+      background_sync_allowed: false, automatic_network_max: 'unmetered', attachment_prefetch_max: 'always'
+    }));
   });
   it('delete dialog names the fallback layer in its body', async () => {
     const userPol: OfflinePolicy = { ...base, id: 2, name: 'team-a', scope_type: 'user', scope_id: 7, enabled: true, priority: 100 };
@@ -95,10 +109,10 @@ describe('OfflinePolicyEditor — E5 gated server-resolved preview loader (R4)',
       maxOfflineDays: 30,
       syncQoS: {
         schemaVersion: 1,
-        mode: 'execute',
+
         backgroundAllowed: true,
-        requested: { automaticNetwork: 'any', attachmentPrefetch: 'unmetered' },
-        effective: { automaticNetwork: 'unmetered', attachmentPrefetch: 'never', opportunisticRequiresCharging: true },
+        requested: { backgroundSyncEnabled: true, automaticNetwork: 'any', attachmentPrefetch: 'unmetered' },
+        effective: { automaticNetwork: 'unmetered', attachmentPrefetch: 'never' },
         sources: {
           automaticNetwork: { policyId: 'pol-7', scope: 'group' },
           attachmentPrefetch: {},
@@ -111,8 +125,6 @@ describe('OfflinePolicyEditor — E5 gated server-resolved preview loader (R4)',
     policies: OfflinePolicy[],
     respond: { ok: boolean; status: number; json?: () => Promise<unknown> },
   ) {
-    e5ui.featureEnabled = true;
-    e5ui.mode = 'execute'; // the gate renders the preview only while active
     vi.mocked(adminFetch).mockResolvedValue({
       ok: respond.ok,
       status: respond.status,

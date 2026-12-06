@@ -3,13 +3,7 @@
 // contract: connectivity / freshness / scheduler / blocking / manual mode are
 // independent; transfer progress is separate.
 //
-// DEFAULT IS OFF: `featureEnabled` mirrors `feature.connectivity_aware_sync`
-// and `mode` mirrors the winning policy rollout mode through
-// `configureE5FromPolicy`. The shipped default (`createOffPolicySource()`)
-// reports flagEnabled:false / mode:'off', so `active` is false and every
-// wired surface renders exactly what it rendered before E5. Nothing here can
-// enable production behavior — a surface gate is display-only.
-//
+// The native cache adapter publishes its active state after validating the device projection.
 // Scheduler activity NEVER enters this state except through
 // `schedulerStateFromJobResult` applied to a `Coordinator.readJobResult`
 // outcome: an unknown read maps to idle, never to an invented completion.
@@ -20,8 +14,8 @@ import {
 	type Freshness,
 	type StatusProjection,
 } from './statusProjection';
-import type { BlockingIssue, BridgeNetworkCost, PauseReason, RolloutMode, SchedulerState } from './work-contract';
-import type { ReadJobOutcome } from './coordinator';
+import type { BlockingIssue, BridgeNetworkCost, PauseReason, SchedulerState } from './work-contract';
+import type { ReadJobOutcome } from './jobStore';
 import {
 	createAdminPreviewController,
 	type E5AdminPreviewController,
@@ -47,15 +41,12 @@ export interface E5TransferRowObservation {
 }
 
 class E5UiState {
-	// --- Gate (OFF until a policy source says otherwise; shipped source is OFF) ---
-	featureEnabled = $state(false);
-	mode = $state<RolloutMode>('off');
-	/** Durable-transfer capability truth: false until a shell proves it. */
+	active = $state(false);
 	durableTransferAvailable = $state(false);
 
-	/** Surfaces render E5 additions only while the program is observable
-	 * (observe|execute). 'off' — the shipped default — renders nothing new. */
-	active = $derived(this.featureEnabled && this.mode !== 'off');
+	setCacheActive(active: boolean): void {
+		this.active = active;
+	}
 
 	// --- Orthogonal status axes (never collapsed into one phase) ---
 	freshness = $state<Freshness>('unknown');
@@ -87,9 +78,9 @@ class E5UiState {
 	readonly adminPreview: E5AdminPreviewController = createAdminPreviewController();
 
 	/**
-	 * The authoritative preference saver. NULL (the shipped default) keeps the
+	 * The device-bound preference saver. A missing authenticated projection keeps the
 	 * save control disabled with an honest reason — no invented endpoint, no
-	 * fake success. Native/server wiring injects it when the preference path is
+	 * fake success. Settings binds it when the device preference path is
 	 * actually available.
 	 */
 	settingsSaver = $state<import('./e5Settings').E5SettingsSaver | null>(null);
@@ -101,7 +92,7 @@ class E5UiState {
 	 * the native secure store's device id (null = this client has none — a
 	 * plain browser; never a placeholder constant). Any change invalidates a
 	 * pending settings response. */
-	bindSettingsAccount(accountId: string, deviceId: string | null): void {
+	bindSettingsAccount(accountId: string | null, deviceId: string | null): void {
 		const changed = this.settings.bindAccount(accountId, deviceId);
 		if (changed) this.settingsRevision += 1;
 	}
@@ -125,15 +116,12 @@ class E5UiState {
 	async submitSettings(): Promise<boolean> {
 		const saver = this.settingsSaver;
 		if (saver === null) return false;
-		const outcome = await this.settings.submit(saver);
+		const result = this.settings.submit(saver);
+		this.settingsRevision += 1;
+		const outcome = await result;
 		this.settingsRevision += 1;
 		if (!outcome.ok && outcome.reason === 'save-failed') this.announce('offline.e5.settings.announce_failed');
 		return outcome.ok;
-	}
-
-	configureE5FromPolicy(policy: { flagEnabled: boolean; rolloutMode: RolloutMode }): void {
-		this.featureEnabled = policy.flagEnabled;
-		this.mode = policy.rolloutMode;
 	}
 
 	setDurableTransferAvailable(available: boolean): void {
@@ -183,7 +171,7 @@ class E5UiState {
 
 	/** The full E4-I status projection for the current axes. Display data is
 	 * derived convenience; the axes remain the source of truth. */
-	projection(manualMode: 'online' | 'workOffline', rolloutMode: RolloutMode = this.mode): StatusProjection {
+	projection(manualMode: 'online' | 'workOffline'): StatusProjection {
 		return projectStatus({
 			connectivity: { networkCost: this.networkCost },
 			freshness: this.freshness,
@@ -193,7 +181,7 @@ class E5UiState {
 			...(this.blockingReason === undefined ? {} : { blockingReason: this.blockingReason }),
 			manualMode,
 			automaticWork: {
-				rolloutMode,
+				enabled: this.active,
 				executionMode: 'foregroundReconnectOnly',
 				backgroundExecution: false,
 			},
@@ -269,8 +257,7 @@ class E5UiState {
 
 	/** Test isolation ONLY: the singleton persists across suites. */
 	__resetForTests(): void {
-		this.featureEnabled = false;
-		this.mode = 'off';
+		this.active = false;
 		this.durableTransferAvailable = false;
 		this.freshness = 'unknown';
 		this.cached = false;
@@ -290,15 +277,3 @@ class E5UiState {
 }
 
 export const e5ui = new E5UiState();
-
-/**
- * Production wiring: read the coordinator policy source once and mirror its
- * gate. With the shipped `createOffPolicySource()` this leaves every surface
- * inert — the OFF default is enforced by construction, not by discipline.
- */
-export async function configureE5FromPolicySource(
-	policySource: { readPolicy(): Promise<{ flagEnabled: boolean; rolloutMode: RolloutMode }> },
-): Promise<void> {
-	const policy = await policySource.readPolicy();
-	e5ui.configureE5FromPolicy(policy);
-}

@@ -29,7 +29,11 @@ async fn main() {
 
     let runner = Arc::new(setjoin_asrbot::session::Sessions::new(&cfg));
     let rooms = Arc::new(RoomRegistry::new(cfg.max_meetings, runner));
-    let server = Arc::new(Server::new(rooms, cfg.token.clone()));
+    let server = Arc::new(Server::new(
+        rooms,
+        cfg.token.clone(),
+        cfg.funasr_url.clone(),
+    ));
 
     let shutdown = CancellationToken::new();
     let listener = match bind(&cfg.listen).await {

@@ -73,12 +73,7 @@ impl Unfurl {
         };
         let (work, user, url) = (self.clone(), user.clone(), url.to_owned());
         tokio::spawn(async move {
-            if members::unfurl_enabled(&work.tx_factory)
-                .await
-                .unwrap_or(false)
-            {
-                work.process(&user, message, &url).await;
-            }
+            work.process(&user, message, &url).await;
         });
     }
     pub async fn process(&self, user: &UserPrincipal, message: i64, url: &str) {

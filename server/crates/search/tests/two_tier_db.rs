@@ -604,7 +604,8 @@ async fn live_db_two_tier_security_isolation_xinchuang_and_pg_dump_exclusion() {
     let app_pool = AppPool::from_dsn(&app_dsn, 4).expect("AppPool as setjoin_app");
     let factory = TxFactory::new(app_pool);
     let keys = Arc::new(TestKeys(vk));
-    let gate = PolicyGate::from_tx_factory(factory.clone(), keys, ISSUER);
+    let gate = PolicyGate::from_tx_factory(factory.clone(), keys, ISSUER)
+        .with_denylist(crate::loaded_denylist(&worker_dsn).await);
     let now_s = Timestamp::now().as_second();
     let header = URL_SAFE_NO_PAD.encode(r#"{"alg":"ES256","typ":"JWT","kid":"es256-test"}"#);
     let payload = URL_SAFE_NO_PAD.encode(

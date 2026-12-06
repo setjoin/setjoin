@@ -818,3 +818,111 @@ async fn totp_user_refuses_account_password_with_dummy_hash_and_accepts_app_pass
 
 /// The cases share one database and fixed fixtures: libtest's threads must take turns.
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+#[tokio::test]
+async fn protocol_disabled_denies_submission_and_flags_default_allows() {
+    use base64::Engine;
+
+    struct DefaultFlags;
+    impl setjoin_smtp::submission::Flags for DefaultFlags {
+        fn enabled(&self, _key: &str) -> bool {
+            true
+        }
+    }
+    assert!(setjoin_smtp::submission::Flags::protocol_enabled(
+        &DefaultFlags,
+        "feature.smtp_submission"
+    ));
+
+    let _serial = SERIAL.lock().await;
+    let Some(db) = setjoin_conformance::harness::Db::for_case("smtp5-protocol-disabled-762") else {
+        return;
+    };
+    let owner = db.connect().await.unwrap();
+    owner
+        .batch_execute(include_str!("../oracle/submission-cleanup.sql"))
+        .await
+        .unwrap();
+    owner
+        .batch_execute(include_str!("../oracle/submission-seed.sql"))
+        .await
+        .unwrap();
+    let prev_sub: bool = owner
+        .query_one(
+            "SELECT enabled FROM feature_toggles WHERE key = 'feature.smtp_submission'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    owner
+        .execute(
+            "UPDATE feature_toggles SET enabled = FALSE WHERE key = 'feature.smtp_submission'",
+            &[],
+        )
+        .await
+        .unwrap();
+
+    let server = Arc::new(
+        setjoin_smtp::Submission::new(setjoin_pg::WorkerPool::from_dsn(db.worker_dsn(), 4).unwrap())
+            .with_tx_factory(tx_factory(&db))
+            .with_starttls_files(fixture("server.pem"), fixture("server.p8"))
+            .unwrap(),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop, rx) = watch::channel(false);
+    let task = tokio::spawn(server.serve(listener, rx));
+
+    async fn line(socket: &mut BoxStream) -> String {
+        let mut got = Vec::new();
+        loop {
+            let mut byte = [0];
+            socket.read_exact(&mut byte).await.unwrap();
+            got.push(byte[0]);
+            if byte[0] == b'\n' {
+                return String::from_utf8(got).unwrap();
+            }
+        }
+    }
+
+    let mut socket: BoxStream = Box::new(TcpStream::connect(addr).await.unwrap());
+    line(&mut socket).await;
+    socket.write_all(b"EHLO c\r\n").await.unwrap();
+    for _ in 0..6 {
+        line(&mut socket).await;
+    }
+    socket.write_all(b"STARTTLS\r\n").await.unwrap();
+    line(&mut socket).await;
+    let mut socket = upgrade(socket).await;
+    socket.write_all(b"EHLO c\r\n").await.unwrap();
+    for _ in 0..6 {
+        line(&mut socket).await;
+    }
+    let auth_plain = format!(
+        "AUTH PLAIN {}\r\n",
+        base64::engine::general_purpose::STANDARD
+            .encode("\0alice@smtp5.test\0IMAP1-correct-password!")
+    );
+    socket.write_all(auth_plain.as_bytes()).await.unwrap();
+    let r = line(&mut socket).await;
+    assert!(
+        r.contains("5.7.0 SMTP submission disabled by administrator"),
+        "expected ProtocolDisabled denial, got: {r}"
+    );
+
+    drop(socket);
+    let _ = stop.send(true);
+    task.await.unwrap().unwrap();
+    owner
+        .execute(
+            "UPDATE feature_toggles SET enabled = $1 WHERE key = 'feature.smtp_submission'",
+            &[&prev_sub],
+        )
+        .await
+        .unwrap();
+    owner
+        .batch_execute(include_str!("../oracle/submission-cleanup.sql"))
+        .await
+        .unwrap();
+}

@@ -228,7 +228,7 @@ async fn snapshot(c: &tokio_postgres::Client) -> Result<Value, BoxError> {
     Ok(json!(rows(c, "SELECT jsonb_build_object('id',CASE WHEN id>=9000 AND id<9100 THEN id::text ELSE '<run>' END,'status',status,'blob_count',blob_count,'created',CASE WHEN created_at<'2026-10-02' THEN to_char(created_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') ELSE '<now>' END)::text FROM backup_runs ORDER BY created_at, id").await?))
 }
 
-const WRITABLE: [&str; 18] = [
+const WRITABLE: [&str; 17] = [
     "identity_source",
     "deleted_items_purge_days",
     "spam_purge_days",
@@ -246,7 +246,6 @@ const WRITABLE: [&str; 18] = [
     "worm_retention_days",
     "worm_mode",
     "worm_legal_hold_enabled",
-    "apps_caps_strict",
 ];
 
 fn group(action: &str) -> &'static str {
@@ -259,7 +258,7 @@ fn group(action: &str) -> &'static str {
 
 /// The `system_config` rows this suite owns or may touch.
 async fn config_snapshot(c: &tokio_postgres::Client) -> Result<Value, BoxError> {
-    Ok(json!(rows(c, "SELECT jsonb_build_object('key',key,'value',value,'encrypted',encrypted,'description',description)::text FROM system_config WHERE key LIKE 'plat1.%' OR key = ANY(ARRAY['identity_source','deleted_items_purge_days','spam_purge_days','smtp_retry_max','greylist_duration','max_message_bytes','dkim_selector','vacation_default_subject','password_min_length','password_require_uppercase','password_require_lowercase','password_require_digit','password_require_special','mfa_enforcement_mode','worm_retention_days','worm_mode','worm_legal_hold_enabled','apps_caps_strict','assist.api_key']) ORDER BY key").await?))
+    Ok(json!(rows(c, "SELECT jsonb_build_object('key',key,'value',value,'encrypted',encrypted,'description',description)::text FROM system_config WHERE key LIKE 'plat1.%' OR key = ANY(ARRAY['identity_source','deleted_items_purge_days','spam_purge_days','smtp_retry_max','greylist_duration','max_message_bytes','dkim_selector','vacation_default_subject','password_min_length','password_require_uppercase','password_require_lowercase','password_require_digit','password_require_special','mfa_enforcement_mode','worm_retention_days','worm_mode','worm_legal_hold_enabled','assist.api_key']) ORDER BY key").await?))
 }
 
 /// `(method, inventory pattern, concrete path)` for an action.
@@ -590,7 +589,7 @@ async fn run_inner(action: &str, kind: &str, fault: Option<&str>) -> Result<(), 
             ("config-get", "missing") => "plat1.absent",
             ("config-get", _) => "plat1.string",
             ("config-set", "not-writable") => "plat1.string",
-            ("config-set", "bool-upper" | "bool-json" | "bad-bool" | "no-bool") => "apps_caps_strict",
+            ("config-set", "bool-upper" | "bool-json" | "bad-bool" | "no-bool") => "worm_legal_hold_enabled",
             ("config-set", "overwrite") => "spam_purge_days",
             ("config-set", _) => "deleted_items_purge_days",
             _ => "",
@@ -761,7 +760,12 @@ async fn run_inner(action: &str, kind: &str, fault: Option<&str>) -> Result<(), 
             record(&file, &json!({"format":1,"route":route_name,"case":label,"go_source":source,"observation":observation}))?;
             record(&row_file, &json!({"format":1,"route":route_name,"case":format!("{label}-row-effects"),"go_source":source,"effects":observation["effects"]}))?;
         } else {
-            let mut expected: Value = common::golden_doc(&file, "observation", &observation);
+            // Registered switch writes now require an organization-wide grant. The public
+            // denial and effects are exactly those of the frozen permission-denied case.
+            let scoped_switch = (action,label) == ("features-set","scoped");
+            let expected_file = if scoped_switch { dir.join("system-features-set-denied.json") } else { file };
+            let mut expected: Value = common::golden_doc(&expected_file, "observation", &observation);
+            switch_audit_v312(&mut expected["observation"]);
             if let Some(body) = expected["observation"]["response"]["body"].as_str() {
                 let body = if matches!(action, "sod-get" | "sod-set") {
                     b::sod_canonical(body)
@@ -792,7 +796,8 @@ async fn run_inner(action: &str, kind: &str, fault: Option<&str>) -> Result<(), 
                 return Ok(());
             }
             compared?;
-            let mut expected: Value = common::golden_doc(&row_file, "effects", &observation["effects"]);
+            let expected_file = if scoped_switch { dir.join("system-features-set-denied-row-effects.json") } else { row_file };
+            let mut expected: Value = common::golden_doc(&expected_file, "effects", &observation["effects"]);
             normalize_storage_v289_effects(action, &mut expected["effects"]);
             golden::compare(&expected["effects"], &observation["effects"])?;
             eprintln!("GOLDEN-REPLAY: {route_name} :: {label}");
@@ -933,3 +938,25 @@ pub(super) fn normalize_storage_v289_effects(action: &str, effects: &mut Value) 
 }
 
 pub mod jobs_storage;
+
+
+// V312 adds the installed sidecar snapshot to the audited transition. The oracle's
+// original recorded before/after effects specify the SoD values independently.
+fn switch_audit_v312(observation: &mut Value) {
+    let sod_before = observation["effects"][0]["before"][0].get("enabled").cloned();
+    let sod_after = observation["effects"][0]["after"][0].get("enabled").cloned();
+    if let Some(rows) = observation["audit"].as_array_mut() {
+        for row in rows {
+            match row["action"].as_str() {
+                Some("sod_mode_enable" | "sod_mode_disable") => {
+                    row["before_state"] = json!({"key":"dengbao.sod_mode","enabled":sod_before});
+                    row["after_state"]["enabled"] = json!(sod_after);
+                }
+                Some("feature_toggle.set") => {}
+                _ => continue,
+            }
+            row["after_state"]["sidecarReadiness"] = json!({"LiveKit":"unknown","Egress":"unknown",
+                "Valkey":"unknown","FunASR":"unknown","Collabora":"unknown"});
+        }
+    }
+}

@@ -1,5 +1,6 @@
 -- drive_acl_shadow.sql -- bounded compatibility observation and cutover rail.
 
+-- audit: EXEMPT Drive ACL shadow-mode observation and cutover rail outside WP3 MUST classes
 CREATE OR REPLACE FUNCTION drive_acl_shadow_start(
   p_actor_user_id bigint,p_space_id bigint
 ) RETURNS jsonb LANGUAGE plpgsql VOLATILE SECURITY DEFINER
@@ -36,6 +37,7 @@ END;
 $$;
 SELECT apply_worker_ownership('drive_acl_shadow_start(bigint,bigint)'::regprocedure);
 
+-- audit: EXEMPT Drive ACL shadow-mode observation and cutover rail outside WP3 MUST classes
 CREATE OR REPLACE FUNCTION drive_acl_shadow_compare(
   p_user_id bigint,p_node_id bigint
 ) RETURNS text LANGUAGE plpgsql VOLATILE SECURITY DEFINER
@@ -106,6 +108,7 @@ END;
 $$;
 SELECT apply_worker_ownership('drive_acl_shadow_compare(bigint,bigint)'::regprocedure);
 
+-- audit: EXEMPT Drive ACL shadow-mode observation and cutover rail outside WP3 MUST classes
 CREATE OR REPLACE FUNCTION drive_acl_shadow_classify(
   p_actor_user_id bigint,p_space_id bigint,p_user_id bigint,p_node_id bigint,
   p_classification text,p_reason text
@@ -136,6 +139,7 @@ $$;
 SELECT apply_worker_ownership(
   'drive_acl_shadow_classify(bigint,bigint,bigint,bigint,text,text)'::regprocedure);
 
+-- audit: EXEMPT Drive ACL shadow-mode observation and cutover rail outside WP3 MUST classes
 CREATE OR REPLACE FUNCTION drive_acl_cutover_evidence_record(
   p_actor_user_id bigint,p_space_id bigint,p_deterministic_passed boolean,
   p_ubuntu_passed boolean,p_evidence_digest text
@@ -173,6 +177,7 @@ $$;
 SELECT apply_worker_ownership(
   'drive_acl_cutover_evidence_record(bigint,bigint,boolean,boolean,text)'::regprocedure);
 
+-- audit: EXEMPT Drive ACL shadow-mode observation and cutover rail outside WP3 MUST classes
 CREATE OR REPLACE FUNCTION drive_acl_cutover(
   p_actor_user_id bigint,p_space_id bigint,p_expected_epoch bigint
 ) RETURNS bigint LANGUAGE plpgsql VOLATILE SECURITY DEFINER
@@ -196,9 +201,7 @@ BEGIN
     RAISE EXCEPTION 'Drive ACL epoch conflict'
       USING ERRCODE='BZ254',HINT='{"type":"drive_acl_conflict","field":"epoch"}';
   END IF;
-  IF NOT COALESCE((SELECT enabled FROM public.feature_toggles
-                    WHERE key='feature.drive_node_acl_reads'),false)
-     OR NOT EXISTS(
+  IF NOT EXISTS(
        SELECT 1 FROM public.drive_acl_cutover_evidence e
         WHERE e.space_id=p_space_id AND e.expires_at>now()
           AND e.deterministic_passed AND e.ubuntu_passed AND e.zero_open_mismatches
@@ -214,6 +217,7 @@ END;
 $$;
 SELECT apply_worker_ownership('drive_acl_cutover(bigint,bigint,bigint)'::regprocedure);
 
+-- audit: EXEMPT Drive ACL shadow-mode observation and cutover rail outside WP3 MUST classes
 CREATE OR REPLACE FUNCTION drive_acl_rollback(
   p_actor_user_id bigint,p_space_id bigint
 ) RETURNS void LANGUAGE plpgsql VOLATILE SECURITY DEFINER
@@ -237,6 +241,7 @@ END;
 $$;
 SELECT apply_worker_ownership('drive_acl_rollback(bigint,bigint)'::regprocedure);
 
+-- audit: READ_ONLY
 CREATE OR REPLACE FUNCTION drive_acl_shadow_readiness(
   p_actor_user_id bigint,p_space_id bigint
 ) RETURNS jsonb LANGUAGE plpgsql STABLE SECURITY DEFINER

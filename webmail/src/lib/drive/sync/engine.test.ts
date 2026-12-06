@@ -1,5 +1,6 @@
 // @vitest-environment node
 import { describe, it, expect } from 'vitest';
+import { boundedConflictSiblingName, MAX_NODE_NAME_CHARS } from './names.js';
 import { memDb } from './schema.test.js';
 import { applySchema, SqlMirrorIndex } from './schema.js';
 import { SyncEngine, type ChangesResult, type DriveHttpLike, type EngineDeps } from './engine.js';
@@ -31,6 +32,7 @@ class FakeHttp implements DriveHttpLike {
 	moveNodeCalls: { nodeId: number; newParentId: number | null }[] = [];
 	trashNodeCalls: number[] = [];
 	trashThrows: DriveApiError | null = null;
+	createNodeHandler?: (spaceId: number, parentId: number | null, kind: 'file' | 'folder', name: string) => Promise<number>;
 	putVersionThrows: DriveApiError | null = null;
 	branchesByNode = new Map<number, BranchMeta[]>();
 	fileBranchesCalls: number[] = [];
@@ -87,8 +89,9 @@ class FakeHttp implements DriveHttpLike {
 	async listVersions(nodeId: number): Promise<VersionMeta[]> {
 		return this.versionsByNode.get(nodeId) ?? [];
 	}
-	async createNode(spaceId: number, parentId: number | null, _kind: 'file' | 'folder', name: string): Promise<number> {
+	async createNode(spaceId: number, parentId: number | null, kind: 'file' | 'folder', name: string): Promise<number> {
 		this.createNodeCalls.push({ spaceId, parentId, name });
+		if (this.createNodeHandler) return this.createNodeHandler(spaceId, parentId, kind, name);
 		return this.nextCreatedId++;
 	}
 	async renameNode(nodeId: number, newName: string): Promise<void> {
@@ -158,8 +161,26 @@ class MemContentStore implements MirrorContentStore {
 		}
 		return this.revokeOutcome;
 	}
-	async moveLocal(nodeId: number, oldRelPath: string, newRelPath: string): Promise<void> {
+	moveLocalThrows: Error | null = null;
+	deferLocalChange?: (change: { kind: 'upsert' | 'delete'; relPath: string }) => void;
+	localFiles = new Set<string>();
+	hasLocalFileOverride: boolean | null = null;
+	moveLocalExclusiveHandler?: (oldRelPath: string, newRelPath: string) => Promise<'moved' | 'source-missing' | 'dest-exists' | { kind: 'dest-exists'; preservedRelPath: string } | { kind: 'quarantined'; relPath: string }>;
+	async hasLocalFile(relPath: string): Promise<boolean> {
+		if (this.hasLocalFileOverride !== null) return this.hasLocalFileOverride;
+		return this.localFiles.size === 0 ? true : this.localFiles.has(relPath);
+	}
+	async moveLocalExclusive(oldRelPath: string, newRelPath: string): Promise<'moved' | 'source-missing' | 'dest-exists' | { kind: 'dest-exists'; preservedRelPath: string } | { kind: 'quarantined'; relPath: string }> {
+		this.movedCalls.push({ nodeId: 0, oldRel: oldRelPath, newRel: newRelPath });
+		if (this.moveLocalThrows) throw this.moveLocalThrows;
+		if (this.moveLocalExclusiveHandler) return this.moveLocalExclusiveHandler(oldRelPath, newRelPath);
+		return 'moved';
+	}
+	moveLocalOutcome: 'moved' | 'blocked' | 'source-missing' = 'moved';
+	async moveLocal(nodeId: number, oldRelPath: string, newRelPath: string): Promise<'moved' | 'blocked' | 'source-missing'> {
 		this.movedCalls.push({ nodeId, oldRel: oldRelPath, newRel: newRelPath });
+		if (this.moveLocalThrows) throw this.moveLocalThrows;
+		return this.moveLocalOutcome;
 	}
 	async renameToSibling(nodeId: number, siblingName: string): Promise<void> {
 		this.renamedToSibling.push({ nodeId, siblingName });
@@ -257,6 +278,475 @@ describe('SyncEngine — local upsert -> chunk dedup -> putVersion', () => {
 		const mirror = await index.getMirror(nodeId);
 		expect(mirror?.baseVersionId).toBe(http.putVersionResult.versionId);
 		expect(mirror?.diskSha256).toBe('sha1');
+	});
+
+	it.each([
+		{ code: 'BZ260', type: 'https://setjoin.com/problems/drive/name-unavailable' },
+		{ code: 'BZ147', type: 'https://setjoin.com/problems/drive/duplicate-name' },
+	])('onLocalChange reconciles a 409 $code name collision into a conflict sibling without throwing', async ({ code, type }) => {
+		const { engine, http, store, index } = await makeHarness();
+		await index.setCursor(1, '0');
+		http.createNodeHandler = async (_s, _p, _k, name) => {
+			if (name === 'a.txt') throw new DriveApiError(409, type, code);
+			return http.nextCreatedId++;
+		};
+
+		await engine.onLocalChange({ kind: 'upsert', relPath: 'a.txt' });
+
+		expect(http.createNodeCalls.map((c) => c.name)).toEqual([
+			'a.txt',
+			'a (conflict bobs-laptop 2026-07-09).txt',
+		]);
+		expect(store.movedCalls).toEqual([
+			{ nodeId: 0, oldRel: 'a.txt', newRel: 'a (conflict bobs-laptop 2026-07-09).txt' },
+		]);
+		expect(await index.getMirror(100)).toMatchObject({
+			nodeId: 100,
+			relPath: 'a (conflict bobs-laptop 2026-07-09).txt',
+		});
+		expect(await index.due(Number.MAX_SAFE_INTEGER, 10)).toHaveLength(1);
+		expect((await index.issues(1)).map((i) => i.code)).toEqual(['name-collision']);
+	});
+
+	it('onLocalChange dedupes conflict sibling names when the first conflict name also collides with BZ260', async () => {
+		const { engine, http, store, index } = await makeHarness();
+		await index.setCursor(1, '0');
+		http.createNodeHandler = async (_s, _p, _k, name) => {
+			if (name === 'a.txt' || name === 'a (conflict bobs-laptop 2026-07-09).txt') {
+				throw new DriveApiError(409, 'https://setjoin.com/problems/drive/name-unavailable', 'BZ260');
+			}
+			return http.nextCreatedId++;
+		};
+
+		await engine.onLocalChange({ kind: 'upsert', relPath: 'a.txt' });
+
+		expect(http.createNodeCalls.map((c) => c.name)).toEqual([
+			'a.txt',
+			'a (conflict bobs-laptop 2026-07-09).txt',
+			'a (conflict bobs-laptop 2026-07-09) -2.txt',
+		]);
+		expect(store.movedCalls).toEqual([
+			{ nodeId: 0, oldRel: 'a.txt', newRel: 'a (conflict bobs-laptop 2026-07-09).txt' },
+			{ nodeId: 0, oldRel: 'a (conflict bobs-laptop 2026-07-09).txt', newRel: 'a (conflict bobs-laptop 2026-07-09) -2.txt' },
+		]);
+	});
+
+	it('onLocalChange stops cleanly and records name-collision after 20 consecutive BZ260 conflict-name collisions', async () => {
+		const { engine, http, store, index } = await makeHarness();
+		await index.setCursor(1, '0');
+		http.createNodeHandler = async () => {
+			throw new DriveApiError(409, 'https://setjoin.com/problems/drive/name-unavailable', 'BZ260');
+		};
+
+		await engine.onLocalChange({ kind: 'upsert', relPath: 'a.txt' });
+
+		expect(http.createNodeCalls).toHaveLength(21);
+		expect(store.movedCalls).toHaveLength(20);
+		expect(store.movedCalls[0]).toEqual({ nodeId: 0, oldRel: 'a.txt', newRel: 'a (conflict bobs-laptop 2026-07-09).txt' });
+		expect(store.movedCalls.at(-1)?.newRel).toBe('a (conflict bobs-laptop 2026-07-09) -20.txt');
+		expect(store.removedPaths).toEqual(['a (conflict bobs-laptop 2026-07-09) -20.txt']);
+		expect(await index.due(Number.MAX_SAFE_INTEGER, 10)).toEqual([]);
+		expect((await index.issues(1)).map((i) => i.code)).toEqual(['name-collision']);
+	});
+
+	it('onLocalChange defers and records locked-file without creating a server node or wedging on EBUSY', async () => {
+		const { engine, http, store, index } = await makeHarness();
+		await index.setCursor(1, '0');
+		const deferred: Array<{ kind: string; relPath: string }> = [];
+		store.deferLocalChange = (c) => { deferred.push(c); };
+		http.createNodeHandler = async (_s, _p, _k, name) => {
+			if (name === 'a.txt') {
+				throw new DriveApiError(409, 'https://setjoin.com/problems/drive/name-unavailable', 'BZ260');
+			}
+			return http.nextCreatedId++;
+		};
+		const err = new Error('EBUSY: resource busy') as Error & { code?: string };
+		err.code = 'EBUSY';
+		store.moveLocalThrows = err;
+
+		await engine.onLocalChange({ kind: 'upsert', relPath: 'a.txt' });
+		expect(http.createNodeCalls).toHaveLength(1);
+		expect(http.trashNodeCalls).toEqual([]);
+		expect(deferred).toEqual([{ kind: 'upsert', relPath: 'a.txt' }]);
+		expect((await index.issues(1)).map((i) => i.code)).toEqual(['locked-file']);
+	});
+
+	it('onLocalChange handles EMLINK and thrown rollback relocation without deferring a concurrent save', async () => {
+		const h1 = await makeHarness();
+		await h1.index.setCursor(1, '0');
+		const d1: Array<{ kind: 'upsert' | 'delete'; relPath: string }> = [];
+		h1.store.deferLocalChange = (c) => d1.push(c);
+		h1.http.createNodeHandler = async () => {
+			throw new DriveApiError(409, 'https://setjoin.com/problems/drive/name-unavailable', 'BZ260');
+		};
+		h1.store.moveLocalExclusiveHandler = async () => {
+			const err = new Error('EMLINK') as Error & { code?: string; rollback?: { kind: string; relPath: string } };
+			err.code = 'EMLINK';
+			err.rollback = { kind: 'restored-sibling', relPath: 'a -2.txt' };
+			throw err;
+		};
+		await h1.engine.onLocalChange({ kind: 'upsert', relPath: 'a.txt' });
+		expect(d1).toEqual([{ kind: 'upsert', relPath: 'a -2.txt' }]);
+		expect((await h1.index.issues(1)).map((i) => i.code)).toEqual(['transfer-failed']);
+
+		const h2 = await makeHarness();
+		await h2.index.setCursor(1, '0');
+		const d2: Array<{ kind: 'upsert' | 'delete'; relPath: string }> = [];
+		h2.store.deferLocalChange = (c) => d2.push(c);
+		h2.http.createNodeHandler = async () => {
+			throw new DriveApiError(409, 'https://setjoin.com/problems/drive/name-unavailable', 'BZ260');
+		};
+		h2.store.moveLocalExclusiveHandler = async () => {
+			const err = new Error('ENOTSUP') as Error & { code?: string; rollback?: { kind: string; relPath: string } };
+			err.code = 'ENOTSUP';
+			err.rollback = { kind: 'quarantined', relPath: '.setjoin-quarantine/1-a.txt' };
+			throw err;
+		};
+		await h2.engine.onLocalChange({ kind: 'upsert', relPath: 'a.txt' });
+		expect(d2).toEqual([]);
+
+		// Second recovery move quarantines -> skips deferredRel AND preserves quarantine path in issue detail.
+		const h3 = await makeHarness();
+		await h3.index.setCursor(1, '0');
+		const d3: Array<{ kind: 'upsert' | 'delete'; relPath: string }> = [];
+		h3.store.deferLocalChange = (c) => d3.push(c);
+		h3.http.createNodeHandler = async (_s, _p, _k, name) => {
+			if (name === 'a.txt' || name === 'a (conflict bobs-laptop 2026-07-09).txt') {
+				throw new DriveApiError(409, 'https://setjoin.com/problems/drive/name-unavailable', 'BZ260');
+			}
+			return h3.http.nextCreatedId++;
+		};
+		h3.store.moveLocalExclusiveHandler = async (oldRel, newRel) => {
+			if (oldRel === 'a.txt') return 'moved';
+			if (oldRel === 'a (conflict bobs-laptop 2026-07-09).txt' && newRel === 'a (conflict bobs-laptop 2026-07-09) -2.txt') {
+				const err = new Error('EBUSY') as Error & { code?: string };
+				err.code = 'EBUSY';
+				throw err;
+			}
+			return { kind: 'quarantined', relPath: '.setjoin-quarantine/2-a.txt' };
+		};
+		await h3.engine.onLocalChange({ kind: 'upsert', relPath: 'a.txt' });
+		expect(d3).toEqual([]);
+		expect((await h3.index.issues(1))[0].detail).toContain('.setjoin-quarantine/2-a.txt');
+	});
+
+	it('onLocalChange POST-error rollback skips false issue on source-missing and preserves full quarantine path', async () => {
+		const h1 = await makeHarness();
+		await h1.index.setCursor(1, '0');
+		h1.http.createNodeHandler = async (_s, _p, _k, name) => {
+			if (name === 'a.txt') throw new DriveApiError(409, 'https://setjoin.com/problems/drive/name-unavailable', 'BZ260');
+			throw new DriveApiError(500, 'https://setjoin.com/problems/server', 'ERR');
+		};
+		h1.store.moveLocalExclusiveHandler = async (oldRel, _newRel) =>
+			oldRel === 'a.txt' ? 'moved' : 'source-missing';
+		await expect(h1.engine.onLocalChange({ kind: 'upsert', relPath: 'a.txt' })).rejects.toThrow('drive api error 500');
+		expect(await h1.index.issues(1)).toEqual([]);
+
+		const h2 = await makeHarness();
+		await h2.index.setCursor(1, '0');
+		h2.http.createNodeHandler = async (_s, _p, _k, name) => {
+			if (name === 'a.txt') throw new DriveApiError(409, 'https://setjoin.com/problems/drive/name-unavailable', 'BZ260');
+			throw new DriveApiError(500, 'https://setjoin.com/problems/server', 'ERR');
+		};
+		h2.store.moveLocalExclusiveHandler = async (oldRel, _newRel) => {
+			if (oldRel === 'a.txt') return 'moved';
+			const err = new Error('ENOTSUP') as Error & { code?: string; rollback?: { kind: string; relPath: string } };
+			err.code = 'ENOTSUP';
+			err.rollback = { kind: 'quarantined', relPath: '.setjoin-quarantine/9-a.txt' };
+			throw err;
+		};
+		await expect(h2.engine.onLocalChange({ kind: 'upsert', relPath: 'a.txt' })).rejects.toThrow('drive api error 500');
+		expect((await h2.index.issues(1))[0].detail).toContain('.setjoin-quarantine/9-a.txt');
+	});
+
+	it('applyFile and applyFolder keep dc_mirror at old relPath when store.moveLocal returns blocked', async () => {
+		const { engine, http, store, index } = await makeHarness();
+		await index.upsertNode(meta({ nodeId: 10, name: 'old-folder', kind: 'folder', contentSha256: null, sizeBytes: null, headVersionId: null }));
+		await index.upsertMirror({ nodeId: 10, spaceId: 1, relPath: 'old-folder', diskSha256: null, diskSize: null, diskMtimeMs: null, baseVersionId: null, materializedOfVersion: null });
+		await index.upsertNode(meta({ nodeId: 11, name: 'old.txt', contentSha256: 'sha1', sizeBytes: 4, headVersionId: 1 }));
+		await index.upsertMirror({ nodeId: 11, spaceId: 1, relPath: 'old.txt', diskSha256: 'sha1', diskSize: 4, diskMtimeMs: 1, baseVersionId: 1, materializedOfVersion: null });
+		store.manifests.set(11, { contentSha256: 'sha1', size: 4, chunks: [] });
+		store.moveLocalOutcome = 'blocked';
+		await index.setCursor(1, '5');
+		http.changesBySince.set('5', {
+			resync: false,
+			newState: '6',
+			changed: [
+				{ nodeId: 10, op: 'update', seq: 6 },
+				{ nodeId: 11, op: 'update', seq: 6 },
+			],
+			hasMore: false,
+		});
+		http.nodesMetaMap.set(10, meta({ nodeId: 10, name: 'blocked-folder', kind: 'folder', contentSha256: null, sizeBytes: null, headVersionId: null }));
+		http.nodesMetaMap.set(11, meta({ nodeId: 11, name: 'blocked.txt', contentSha256: 'sha1', sizeBytes: 4, headVersionId: 1 }));
+
+		const res = await engine.syncOnce();
+		expect(res.issues).toBe(2);
+		expect((await index.getMirror(10))?.relPath).toBe('old-folder');
+		expect((await index.getMirror(11))?.relPath).toBe('old.txt');
+		expect(store.putLocalCalls).toEqual([]);
+	});
+
+	it('onLocalChange handles missing-destination-parent ENOENT via rollback without wedging replay', async () => {
+		const { engine, http, store, index } = await makeHarness();
+		await index.setCursor(1, '0');
+		const deferred: Array<{ kind: 'upsert' | 'delete'; relPath: string }> = [];
+		store.deferLocalChange = (c) => deferred.push(c);
+		http.createNodeHandler = async () => {
+			throw new DriveApiError(409, 'https://setjoin.com/problems/drive/name-unavailable', 'BZ260');
+		};
+		store.moveLocalExclusiveHandler = async () => {
+			const err = new Error('ENOENT dest parent') as Error & { code?: string; rollback?: { kind: string; relPath: string } };
+			err.code = 'ENOENT';
+			err.rollback = { kind: 'restored-sibling', relPath: 'a -2.txt' };
+			throw err;
+		};
+
+		await engine.onLocalChange({ kind: 'upsert', relPath: 'a.txt' });
+		expect(deferred).toEqual([{ kind: 'upsert', relPath: 'a -2.txt' }]);
+		expect((await index.issues(1)).map((i) => i.code)).toEqual(['transfer-failed']);
+	});
+
+	it('applyFile and applyFolder clear stale dc_mirror and re-download when moveLocal reports source-missing', async () => {
+		const { engine, http, store, index } = await makeHarness();
+		await index.upsertNode(meta({ nodeId: 20, name: 'old-dir', kind: 'folder', contentSha256: null, sizeBytes: null, headVersionId: null }));
+		await index.upsertMirror({ nodeId: 20, spaceId: 1, relPath: 'old-dir', diskSha256: null, diskSize: null, diskMtimeMs: null, baseVersionId: null, materializedOfVersion: null });
+		await index.upsertNode(meta({ nodeId: 21, name: 'old.txt', contentSha256: 'sha21', sizeBytes: 4, headVersionId: 1 }));
+		await index.upsertMirror({ nodeId: 21, spaceId: 1, relPath: 'old.txt', diskSha256: 'sha21', diskSize: 4, diskMtimeMs: 1, baseVersionId: 1, materializedOfVersion: null });
+		store.moveLocalOutcome = 'source-missing';
+		await index.setCursor(1, '7');
+		http.changesBySince.set('7', {
+			resync: false,
+			newState: '8',
+			changed: [
+				{ nodeId: 20, op: 'update', seq: 8 },
+				{ nodeId: 21, op: 'update', seq: 8 },
+			],
+			hasMore: false,
+		});
+		http.nodesMetaMap.set(20, meta({ nodeId: 20, name: 'new-dir', kind: 'folder', contentSha256: null, sizeBytes: null, headVersionId: null }));
+		http.nodesMetaMap.set(21, meta({ nodeId: 21, name: 'new.txt', contentSha256: 'sha21', sizeBytes: 4, headVersionId: 1 }));
+
+		const res = await engine.syncOnce();
+		expect(res.downloaded).toBe(1);
+		expect(await index.getMirror(20)).toBeNull();
+		expect(await index.getMirror(21)).toMatchObject({ relPath: 'new.txt', diskSha256: 'sha21' });
+		expect(store.putLocalCalls).toHaveLength(1);
+	});
+
+	it('onLocalChange restores the original local path if conflict createNode fails with a transient 500', async () => {
+		const { engine, http, store, index } = await makeHarness();
+		await index.setCursor(1, '0');
+		http.createNodeHandler = async (_s, _p, _k, name) => {
+			if (name === 'a.txt') throw new DriveApiError(409, 'https://setjoin.com/problems/drive/name-unavailable', 'BZ260');
+			throw new DriveApiError(500, 'about:blank');
+		};
+
+		await expect(engine.onLocalChange({ kind: 'upsert', relPath: 'a.txt' })).rejects.toThrow('drive api error 500');
+		expect(store.movedCalls).toEqual([
+			{ nodeId: 0, oldRel: 'a.txt', newRel: 'a (conflict bobs-laptop 2026-07-09).txt' },
+			{ nodeId: 0, oldRel: 'a (conflict bobs-laptop 2026-07-09).txt', newRel: 'a.txt' },
+		]);
+		expect(await index.issues(1)).toEqual([]);
+	});
+
+	it('onLocalChange records a name-collision issue when transient-error restore sees dest-exists', async () => {
+		const { engine, http, store, index } = await makeHarness();
+		await index.setCursor(1, '0');
+		http.createNodeHandler = async (_s, _p, _k, name) => {
+			if (name === 'a.txt') throw new DriveApiError(409, 'https://setjoin.com/problems/drive/name-unavailable', 'BZ260');
+			throw new DriveApiError(500, 'about:blank');
+		};
+		store.moveLocalExclusiveHandler = async (_oldRel, newRel) => (newRel === 'a.txt' ? 'dest-exists' : 'moved');
+
+		await expect(engine.onLocalChange({ kind: 'upsert', relPath: 'a.txt' })).rejects.toThrow('drive api error 500');
+		const issues = await index.issues(1);
+		expect(issues.map((i) => i.code)).toEqual(['name-collision']);
+		expect(issues[0].detail).toContain('a (conflict bobs-laptop 2026-07-09).txt');
+	});
+
+	it('legacy store fallback trashes the conflict node and rethrows if moveLocal fails after creation', async () => {
+		const { engine, http, store, index } = await makeHarness();
+		await index.setCursor(1, '0');
+		(store as Partial<MirrorContentStore>).moveLocalExclusive = undefined;
+		http.createNodeHandler = async (_s, _p, _k, name) => {
+			if (name === 'a.txt') {
+				throw new DriveApiError(409, 'https://setjoin.com/problems/drive/name-unavailable', 'BZ260');
+			}
+			return http.nextCreatedId++;
+		};
+		store.moveLocalThrows = new Error('disk move failed');
+
+		await expect(engine.onLocalChange({ kind: 'upsert', relPath: 'a.txt' })).rejects.toThrow('disk move failed');
+		expect(http.trashNodeCalls).toEqual([100]);
+		expect(await index.getMirror(100)).toBeNull();
+	});
+
+	it('onLocalChange still throws on transient 500 or AbortError so callers keep the observation', async () => {
+		const { engine, http, index } = await makeHarness();
+		await index.setCursor(1, '0');
+		http.createNodeHandler = async () => {
+			throw new DriveApiError(500, 'about:blank');
+		};
+		await expect(engine.onLocalChange({ kind: 'upsert', relPath: 'a.txt' })).rejects.toThrow('drive api error 500');
+
+		const abortErr = new Error('aborted');
+		abortErr.name = 'AbortError';
+		http.createNodeHandler = async () => {
+			throw abortErr;
+		};
+		await expect(engine.onLocalChange({ kind: 'upsert', relPath: 'a.txt' })).rejects.toThrow('aborted');
+	});
+
+	it('onLocalChange retries from preservedRelPath when moveLocalExclusive relocates captured bytes during a race', async () => {
+		const { engine, http, store, index } = await makeHarness();
+		await index.setCursor(1, '0');
+		http.createNodeHandler = async (_s, _p, _k, name) => {
+			if (name === 'a.txt') throw new DriveApiError(409, 'https://setjoin.com/problems/drive/name-unavailable', 'BZ260');
+			return http.nextCreatedId++;
+		};
+		store.moveLocalExclusiveHandler = async (oldRel, newRel) => {
+			if (oldRel === 'a.txt' && newRel === 'a (conflict bobs-laptop 2026-07-09).txt') {
+				return { kind: 'dest-exists', preservedRelPath: 'a -2.txt' };
+			}
+			return 'moved';
+		};
+
+		await engine.onLocalChange({ kind: 'upsert', relPath: 'a.txt' });
+		expect(store.movedCalls).toEqual([
+			{ nodeId: 0, oldRel: 'a.txt', newRel: 'a (conflict bobs-laptop 2026-07-09).txt' },
+			{ nodeId: 0, oldRel: 'a -2.txt', newRel: 'a (conflict bobs-laptop 2026-07-09) -2.txt' },
+		]);
+		expect(await index.getMirror(100)).toMatchObject({ relPath: 'a (conflict bobs-laptop 2026-07-09) -2.txt' });
+	});
+
+	it('onLocalChange busy rollback defers preservedRelPath when restoring collided file hits recreated original path', async () => {
+		const { engine, http, store, index } = await makeHarness();
+		await index.setCursor(1, '0');
+		const deferred: Array<{ kind: 'upsert' | 'delete'; relPath: string }> = [];
+		store.deferLocalChange = (c) => deferred.push(c);
+		http.createNodeHandler = async (_s, _p, _k, name) => {
+			if (name === 'a.txt' || name === 'a (conflict bobs-laptop 2026-07-09).txt') {
+				throw new DriveApiError(409, 'https://setjoin.com/problems/drive/name-unavailable', 'BZ260');
+			}
+			return http.nextCreatedId++;
+		};
+		store.moveLocalExclusiveHandler = async (oldRel, newRel) => {
+			if (oldRel === 'a.txt') return 'moved';
+			if (oldRel === 'a (conflict bobs-laptop 2026-07-09).txt' && newRel === 'a (conflict bobs-laptop 2026-07-09) -2.txt') {
+				const err = new Error('EBUSY') as Error & { code?: string };
+				err.code = 'EBUSY';
+				throw err;
+			}
+			if (oldRel === 'a (conflict bobs-laptop 2026-07-09).txt' && newRel === 'a.txt') {
+				return { kind: 'dest-exists', preservedRelPath: 'a (conflict bobs-laptop 2026-07-09) -2.txt' };
+			}
+			return 'moved';
+		};
+
+		await engine.onLocalChange({ kind: 'upsert', relPath: 'a.txt' });
+		expect(deferred).toEqual([
+			{ kind: 'upsert', relPath: 'a (conflict bobs-laptop 2026-07-09) -2.txt' },
+		]);
+		expect((await index.issues(1)).map((i) => i.code)).toEqual(['locked-file']);
+	});
+
+	it('onLocalChange rolls back and retries with -2 when moveLocalExclusive reports dest-exists', async () => {
+		const { engine, http, store, index } = await makeHarness();
+		await index.setCursor(1, '0');
+		http.createNodeHandler = async (_s, _p, _k, name) => {
+			if (name === 'a.txt') throw new DriveApiError(409, 'https://setjoin.com/problems/drive/name-unavailable', 'BZ260');
+			return http.nextCreatedId++;
+		};
+		store.moveLocalExclusiveHandler = async (_oldRel, newRel) =>
+			newRel === 'a (conflict bobs-laptop 2026-07-09).txt' ? 'dest-exists' : 'moved';
+
+		await engine.onLocalChange({ kind: 'upsert', relPath: 'a.txt' });
+
+		expect(http.trashNodeCalls).toEqual([]);
+		expect(http.createNodeCalls.map((c) => c.name)).toEqual([
+			'a.txt',
+			'a (conflict bobs-laptop 2026-07-09) -2.txt',
+		]);
+		expect(await index.getMirror(100)).toMatchObject({ relPath: 'a (conflict bobs-laptop 2026-07-09) -2.txt' });
+	});
+
+	it('onLocalChange avoids creating an orphan node or false issue when source is missing before or during move', async () => {
+		const h1 = await makeHarness();
+		await h1.index.setCursor(1, '0');
+		h1.http.createNodeHandler = async (_s, _p, _k, name) => {
+			if (name === 'a.txt') throw new DriveApiError(409, 'https://setjoin.com/problems/drive/name-unavailable', 'BZ260');
+			return h1.http.nextCreatedId++;
+		};
+		h1.store.hasLocalFileOverride = false;
+		await h1.engine.onLocalChange({ kind: 'upsert', relPath: 'a.txt' });
+		expect(h1.http.createNodeCalls).toHaveLength(1);
+		expect(await h1.index.issues(1)).toEqual([]);
+
+		const h2 = await makeHarness();
+		await h2.index.setCursor(1, '0');
+		h2.http.createNodeHandler = async (_s, _p, _k, name) => {
+			if (name === 'a.txt') throw new DriveApiError(409, 'https://setjoin.com/problems/drive/name-unavailable', 'BZ260');
+			return h2.http.nextCreatedId++;
+		};
+		h2.store.moveLocalExclusiveHandler = async () => 'source-missing';
+		await h2.engine.onLocalChange({ kind: 'upsert', relPath: 'a.txt' });
+		expect(h2.http.createNodeCalls).toHaveLength(1);
+		expect(h2.http.trashNodeCalls).toEqual([]);
+		expect(await h2.index.issues(1)).toEqual([]);
+	});
+
+	it('legacy store fallback surfaces a cleanup issue when rollback trashNode fails (e.g. 403)', async () => {
+		const { engine, http, store, index } = await makeHarness();
+		await index.setCursor(1, '0');
+		(store as Partial<MirrorContentStore>).moveLocalExclusive = undefined;
+		http.createNodeHandler = async (_s, _p, _k, name) => {
+			if (name === 'a.txt') throw new DriveApiError(409, 'https://setjoin.com/problems/drive/name-unavailable', 'BZ260');
+			return http.nextCreatedId++;
+		};
+		store.moveLocalThrows = new Error('disk move failed');
+		http.trashThrows = new DriveApiError(403, 'https://setjoin.com/problems/drive/forbidden');
+
+		await expect(engine.onLocalChange({ kind: 'upsert', relPath: 'a.txt' })).rejects.toThrow('disk move failed');
+		const issues = await index.issues(1);
+		expect(issues).toHaveLength(1);
+		expect(issues[0].code).toBe('transfer-failed');
+		expect(issues[0].detail).toContain('100');
+	});
+
+	it('onLocalChange keeps <=255 UTF-8 bytes even when >=100 local siblings trigger 3-digit dedupe suffixes', async () => {
+		const { engine, http, store, index } = await makeHarness();
+		await index.setCursor(1, '0');
+		const baseName = `${'报'.repeat(80)}.txt`;
+		// Pre-populate existsCI so dedupeName jumps past -100.
+		store.existingPathsCI.add('报'.repeat(70));
+		const origExists = store.existsCI.bind(store);
+		let seen = 0;
+		store.existsCI = (p) => (seen++ < 105 ? true : origExists(p));
+		http.createNodeHandler = async (_s, _p, _k, name) => {
+			if (name === baseName) throw new DriveApiError(409, 'https://setjoin.com/problems/drive/name-unavailable', 'BZ260');
+			return http.nextCreatedId++;
+		};
+
+		await engine.onLocalChange({ kind: 'upsert', relPath: baseName });
+		expect(http.createNodeCalls).toHaveLength(2);
+		const created = http.createNodeCalls[1].name;
+		expect(Array.from(created).length).toBeLessThanOrEqual(255);
+		expect(Buffer.byteLength(created, 'utf8')).toBeLessThanOrEqual(255);
+	});
+
+	it('onLocalChange bounds conflict sibling names to <=255 chars on max-length filenames', async () => {
+		const { engine, http, index } = await makeHarness();
+		await index.setCursor(1, '0');
+		const longName = `${'x'.repeat(251)}.txt`;
+		http.createNodeHandler = async (_s, _p, _k, name) => {
+			if (name === longName) throw new DriveApiError(409, 'https://setjoin.com/problems/drive/name-unavailable', 'BZ260');
+			return http.nextCreatedId++;
+		};
+
+		await engine.onLocalChange({ kind: 'upsert', relPath: longName });
+		expect(http.createNodeCalls).toHaveLength(2);
+		expect(Array.from(http.createNodeCalls[1].name).length).toBeLessThanOrEqual(255);
 	});
 
 	it('an existing file uploads with baseVersionId = the index base, and skips a chunk the server already has', async () => {
@@ -1429,6 +1919,25 @@ describe('SyncEngine — P4 Task 17: branch-sibling materialization', () => {
 });
 
 describe('SyncEngine — bounded issue ledger (unbounded-retry-ledger hardening)', () => {
+	it('drainOutbound maps 409 BZ260 on putVersion to name-collision without retry looping', async () => {
+		const { engine, http, store, index } = await makeHarness();
+		await index.setCursor(1, '0');
+		http.changesBySince.set('0', { resync: false, newState: '0', changed: [], hasMore: false });
+		await index.upsertMirror({
+			nodeId: 1, spaceId: 1, relPath: 'dup.txt', diskSha256: 'old',
+			diskSize: 1, diskMtimeMs: 1, baseVersionId: 1, materializedOfVersion: null,
+		});
+		await index.enqueue(1, 'upsert', { nodeId: 1 });
+		store.manifests.set(1, { contentSha256: 'new', size: 3, chunks: [{ sha256: 'c1', size: 3 }] });
+		http.presentChunks.add('c1');
+		http.putVersionThrows = new DriveApiError(409, 'https://setjoin.com/problems/drive/name-unavailable', 'BZ260');
+
+		const res = await engine.syncOnce();
+		expect(res.issues).toBe(1);
+		expect(await index.due(Number.MAX_SAFE_INTEGER, 10)).toEqual([]);
+		expect((await index.issues(1)).map((i) => i.code)).toEqual(['name-collision']);
+	});
+
 	it('an identical (code, relPath) failure on a later pass reports the failure but does not grow dc_issues', async () => {
 		const { engine, http, store, index } = await makeHarness();
 		const seedFailure = async () => {
@@ -1461,5 +1970,240 @@ describe('SyncEngine — bounded issue ledger (unbounded-retry-ledger hardening)
 		expect(second.issues).toBe(1);
 		// ...but the ledger holds one open entry, not one per pass.
 		expect(await index.issues(1)).toHaveLength(1);
+	});
+
+	it('onLocalChange scopes hasPendingUpsert by main vs branch so a queued branch upload does not suppress a main edit', async () => {
+		const { engine, index } = await makeHarness();
+		await index.setCursor(1, '0');
+		await index.upsertNode(meta({ nodeId: 30, name: 'doc.md', contentSha256: 's', sizeBytes: 1, headVersionId: 1, capabilities: ['view', 'modify_content'] }));
+		await index.upsertMirror({ nodeId: 30, spaceId: 1, relPath: 'doc.md', diskSha256: 's', diskSize: 1, diskMtimeMs: 1, baseVersionId: 1, materializedOfVersion: null });
+		await index.upsertBranchMirror({ nodeId: 30, branchId: 7, relPath: 'doc (branch b).md', diskSha256: 'bs', diskSize: 1, diskMtimeMs: 1, baseVersionId: 2 });
+
+		await engine.onLocalChange({ kind: 'upsert', relPath: 'doc (branch b).md' });
+		expect(await index.hasPendingUpsert(30, 7)).toBe(true);
+		expect(await index.hasPendingUpsert(30, null)).toBe(false);
+
+		await engine.onLocalChange({ kind: 'upsert', relPath: 'doc.md' });
+		expect(await index.hasPendingUpsert(30, null)).toBe(true);
+		expect(await index.due(Number.MAX_SAFE_INTEGER, 10)).toHaveLength(2);
+
+		await engine.onLocalChange({ kind: 'upsert', relPath: 'doc.md' });
+		expect(await index.due(Number.MAX_SAFE_INTEGER, 10)).toHaveLength(2);
+	});
+
+	it('onLocalChange defers EACCES from hasLocalFile probe after BZ260 without wedging later changes', async () => {
+		const { engine, http, store, index } = await makeHarness();
+		await index.setCursor(1, '0');
+		const deferred: Array<{ kind: 'upsert' | 'delete'; relPath: string }> = [];
+		store.deferLocalChange = (c) => deferred.push(c);
+		http.createNodeHandler = async (_s, _p, _k, name) => {
+			if (name === 'locked-probe.txt') {
+				throw new DriveApiError(409, 'https://setjoin.com/problems/drive/name-unavailable', 'BZ260');
+			}
+			return http.nextCreatedId++;
+		};
+		store.hasLocalFile = async (rel) => {
+			if (rel === 'locked-probe.txt') {
+				const err = new Error('EACCES') as Error & { code?: string };
+				err.code = 'EACCES';
+				throw err;
+			}
+			return true;
+		};
+
+		await engine.onLocalChange({ kind: 'upsert', relPath: 'locked-probe.txt' });
+		await engine.onLocalChange({ kind: 'upsert', relPath: 'next.txt' });
+		expect(deferred).toEqual([{ kind: 'upsert', relPath: 'locked-probe.txt' }]);
+		expect((await index.issues(1)).map((i) => i.code)).toEqual(['locked-file']);
+		expect(await index.getMirror(100)).toMatchObject({ relPath: 'next.txt' });
+	});
+
+	it('handles BZ260 after a crashed conflict-copy POST by bumping -2 cleanly without nesting conflict suffixes', async () => {
+		const { engine, http, store, index } = await makeHarness();
+		await index.setCursor(1, '0');
+		const serverNames = new Set<string>(['report.txt']);
+		const manifest = { contentSha256: 'orig-sha', size: 12, chunks: [{ sha256: 'orig-sha', size: 12 }] };
+		store.localFiles.add('report.txt');
+		store.manifestsByPath.set('report.txt', manifest);
+		let crashOnFirstConflictPost = true;
+		http.createNodeHandler = async (_s, _p, _k, name) => {
+			if (serverNames.has(name)) {
+				throw new DriveApiError(409, 'https://setjoin.com/problems/drive/name-unavailable', 'BZ260');
+			}
+			serverNames.add(name);
+			const assignedId = http.nextCreatedId++;
+			if (crashOnFirstConflictPost && name.includes('(conflict ')) {
+				crashOnFirstConflictPost = false;
+				// Server committed empty node at conflict name, but Electron died before handling response.
+				throw new Error('SIMULATED_PROCESS_EXIT');
+			}
+			return assignedId;
+		};
+		store.moveLocalExclusiveHandler = async (oldRel, newRel) => {
+			store.localFiles.delete(oldRel);
+			store.localFiles.add(newRel);
+			const m = store.manifestsByPath.get(oldRel);
+			if (m) {
+				store.manifestsByPath.delete(oldRel);
+				store.manifestsByPath.set(newRel, m);
+			}
+			return 'moved';
+		};
+
+		const abortedPass = engine.onLocalChange({ kind: 'upsert', relPath: 'report.txt' });
+		await expect(abortedPass).rejects.toThrow('SIMULATED_PROCESS_EXIT');
+		// During Pass 1 rollback didn't run before crash in real life; simulate the on-disk state where
+		// the moved conflict copy remains at conflictName while server holds empty node #100 at conflictName.
+		const firstConflictRel = 'report (conflict bobs-laptop 2026-07-09).txt';
+		store.localFiles.clear();
+		store.localFiles.add(firstConflictRel);
+		store.manifestsByPath.clear();
+		store.manifestsByPath.set(firstConflictRel, manifest);
+		const expectedRel = 'report (conflict bobs-laptop 2026-07-09) -2.txt';
+		store.manifests.set(101, manifest);
+		store.manifests.set(102, manifest);
+
+		await engine.onLocalChange({ kind: 'upsert', relPath: firstConflictRel });
+
+		expect(expectedRel.match(/\(conflict /g)?.length).toBe(1);
+		expect(http.createNodeCalls.map((c) => c.name)).toEqual([
+			'report.txt',
+			firstConflictRel,
+			firstConflictRel,
+			expectedRel,
+		]);
+		expect(await index.getMirror(101)).toMatchObject({ relPath: expectedRel });
+		expect(await index.hasPendingUpsert(101, null)).toBe(true);
+		http.changesBySince.set('0', { resync: false, newState: '1', changed: [], hasMore: false });
+		await engine.syncOnce();
+		expect(http.putVersionCalls.map((c) => ({ nodeId: c.nodeId, sha256: c.body.contentSha256 }))).toEqual([{
+			nodeId: 101,
+			sha256: 'orig-sha',
+		}]);
+		expect(await index.hasPendingUpsert(101, null)).toBe(false);
+	});
+
+	it('handles BZ260 after a crashed conflict-copy POST on an extensionless file with dotted deviceLabel', async () => {
+		const { engine, http, store, index } = await makeHarness({ deviceLabel: 'dev.host' });
+		await index.setCursor(1, '0');
+		const firstConflictRel = 'report (conflict dev.host 2026-07-09)';
+		const expectedRel = 'report (conflict dev.host 2026-07-09) -2';
+		const manifest = { contentSha256: 'extless-sha', size: 7, chunks: [{ sha256: 'extless-sha', size: 7 }] };
+		store.localFiles.add(firstConflictRel);
+		store.manifestsByPath.set(firstConflictRel, manifest);
+		http.createNodeHandler = async (_s, _p, _k, name) => {
+			if (name === firstConflictRel) {
+				throw new DriveApiError(409, 'https://setjoin.com/problems/drive/name-unavailable', 'BZ260');
+			}
+			return http.nextCreatedId++;
+		};
+		store.moveLocalExclusiveHandler = async (oldRel, newRel) => {
+			store.localFiles.delete(oldRel);
+			store.localFiles.add(newRel);
+			store.manifests.set(100, manifest);
+			return 'moved';
+		};
+
+		await engine.onLocalChange({ kind: 'upsert', relPath: firstConflictRel });
+
+		expect(expectedRel.match(/\(conflict /g)?.length).toBe(1);
+		expect(http.createNodeCalls.map((c) => c.name)).toEqual([firstConflictRel, expectedRel]);
+		expect(await index.getMirror(100)).toMatchObject({ relPath: expectedRel });
+		http.changesBySince.set('0', { resync: false, newState: '1', changed: [], hasMore: false });
+		await engine.syncOnce();
+		expect(http.putVersionCalls.map((c) => ({ nodeId: c.nodeId, sha256: c.body.contentSha256 }))).toEqual([{
+			nodeId: 100,
+			sha256: 'extless-sha',
+		}]);
+	});
+
+	it('handles BZ260 after a crashed conflict-copy POST on report.v(1 with dotted deviceLabel', async () => {
+		const { engine, http, store, index } = await makeHarness({ deviceLabel: 'dev.host' });
+		await index.setCursor(1, '0');
+		const firstConflictRel = 'report.v(1 (conflict dev.host 2026-07-09)';
+		const expectedRel = 'report.v(1 (conflict dev.host 2026-07-09) -2';
+		const manifest = { contentSha256: 'paren-sha', size: 9, chunks: [{ sha256: 'paren-sha', size: 9 }] };
+		store.localFiles.add(firstConflictRel);
+		store.manifestsByPath.set(firstConflictRel, manifest);
+		http.createNodeHandler = async (_s, _p, _k, name) => {
+			if (name === firstConflictRel) {
+				throw new DriveApiError(409, 'https://setjoin.com/problems/drive/name-unavailable', 'BZ260');
+			}
+			return http.nextCreatedId++;
+		};
+		store.moveLocalExclusiveHandler = async (oldRel, newRel) => {
+			store.localFiles.delete(oldRel);
+			store.localFiles.add(newRel);
+			store.manifests.set(100, manifest);
+			return 'moved';
+		};
+
+		await engine.onLocalChange({ kind: 'upsert', relPath: firstConflictRel });
+
+		expect(expectedRel.match(/\(conflict /g)?.length).toBe(1);
+		expect(http.createNodeCalls.map((c) => c.name)).toEqual([firstConflictRel, expectedRel]);
+		expect(await index.getMirror(100)).toMatchObject({ relPath: expectedRel });
+	});
+
+	it('handles BZ260 after a crashed conflict-copy POST when base truncation drops a trailing parenthesis', async () => {
+		const longLabel = 'l'.repeat(300);
+		const { engine, http, store, index } = await makeHarness({ deviceLabel: longLabel });
+		await index.setCursor(1, '0');
+		const rawName = `a.${'x'.repeat(30)}(`;
+		const firstConflictRel = boundedConflictSiblingName(rawName, longLabel, '2026-07-09', MAX_NODE_NAME_CHARS, 8);
+		const expectedRel = `${firstConflictRel} -2`;
+		const manifest = { contentSha256: 'trunc-sha', size: 7, chunks: [{ sha256: 'trunc-sha', size: 7 }] };
+		store.localFiles.add(firstConflictRel);
+		store.manifestsByPath.set(firstConflictRel, manifest);
+		http.createNodeHandler = async (_s, _p, _k, name) => {
+			if (name === firstConflictRel) {
+				throw new DriveApiError(409, 'https://setjoin.com/problems/drive/name-unavailable', 'BZ260');
+			}
+			return http.nextCreatedId++;
+		};
+		store.moveLocalExclusiveHandler = async (oldRel, newRel) => {
+			store.localFiles.delete(oldRel);
+			store.localFiles.add(newRel);
+			store.manifests.set(100, manifest);
+			return 'moved';
+		};
+
+		await engine.onLocalChange({ kind: 'upsert', relPath: firstConflictRel });
+
+		expect(expectedRel.match(/\(conflict /g)?.length).toBe(1);
+		expect(Buffer.byteLength(expectedRel, 'utf8')).toBeLessThanOrEqual(MAX_NODE_NAME_CHARS);
+		expect(http.createNodeCalls.map((c) => c.name)).toEqual([firstConflictRel, expectedRel]);
+		expect(await index.getMirror(100)).toMatchObject({ relPath: expectedRel });
+	});
+
+	it('handles BZ260 after a crashed conflict-copy POST when Greek uppercase sigma truncates at label boundary', async () => {
+		const sigmaLabel = `${'a'.repeat(190)}\u03A3${'a'.repeat(150)}`;
+		const { engine, http, store, index } = await makeHarness({ deviceLabel: sigmaLabel });
+		await index.setCursor(1, '0');
+		const rawName = 'a'.repeat(40);
+		const firstConflictRel = boundedConflictSiblingName(rawName, sigmaLabel, '2026-07-09', MAX_NODE_NAME_CHARS, 8);
+		const expectedRel = `${firstConflictRel} -2`;
+		const manifest = { contentSha256: 'sigma-sha', size: 7, chunks: [{ sha256: 'sigma-sha', size: 7 }] };
+		store.localFiles.add(firstConflictRel);
+		store.manifestsByPath.set(firstConflictRel, manifest);
+		http.createNodeHandler = async (_s, _p, _k, name) => {
+			if (name === firstConflictRel) {
+				throw new DriveApiError(409, 'https://setjoin.com/problems/drive/name-unavailable', 'BZ260');
+			}
+			return http.nextCreatedId++;
+		};
+		store.moveLocalExclusiveHandler = async (oldRel, newRel) => {
+			store.localFiles.delete(oldRel);
+			store.localFiles.add(newRel);
+			store.manifests.set(100, manifest);
+			return 'moved';
+		};
+
+		await engine.onLocalChange({ kind: 'upsert', relPath: firstConflictRel });
+
+		expect(expectedRel.match(/\(conflict /g)?.length).toBe(1);
+		expect(Buffer.byteLength(expectedRel, 'utf8')).toBeLessThanOrEqual(MAX_NODE_NAME_CHARS);
+		expect(http.createNodeCalls.map((c) => c.name)).toEqual([firstConflictRel, expectedRel]);
+		expect(await index.getMirror(100)).toMatchObject({ relPath: expectedRel });
 	});
 });

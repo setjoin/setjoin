@@ -64,6 +64,10 @@
                 "replayed": 0,
                 "unchanged": 0,
                 "updated": 0
+              },
+              "thread_reconcile": {
+                "processed": 5,
+                "remaining": 0
               }
             },
             "source": "imap",

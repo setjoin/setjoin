@@ -292,3 +292,91 @@ async fn threat_decisions_gate_login_in_gos_order() {
         .await
         .unwrap();
 }
+
+#[tokio::test]
+async fn org_enabled_drop_and_protocol_disabled_denial() {
+    let Some(db) = setjoin_conformance::harness::Db::for_case("imap-org-switch-762") else {
+        return;
+    };
+    let owner = db.connect().await.unwrap();
+    owner
+        .batch_execute(include_str!("../oracle/cleanup.sql"))
+        .await
+        .unwrap();
+    owner
+        .batch_execute(include_str!("../oracle/seed.sql"))
+        .await
+        .unwrap();
+    let hashes: serde_json::Value =
+        serde_json::from_str(include_str!("../oracle/password-hashes.json")).unwrap();
+    reset_fixture(&owner, &hashes).await;
+    let prev_imap: bool = owner
+        .query_one(
+            "SELECT enabled FROM feature_toggles WHERE key = 'feature.imap'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    owner
+        .execute(
+            "UPDATE feature_toggles SET enabled = FALSE WHERE key = 'feature.imap'",
+            &[],
+        )
+        .await
+        .unwrap();
+
+    let org_enabled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let server = Arc::new(
+        Server::new(
+            tx_factory(&db),
+            ThreatPolicy::Enforced(Arc::new(Gate::default())),
+            WebhookPolicy::Wired(Arc::new(Hooks::default())),
+        )
+        .with_org_enabled(org_enabled.clone()),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop, rx) = watch::channel(false);
+    let task = tokio::spawn(server.serve(listener, rx));
+
+    // 1. org_enabled = false drops accepted connection before greeting.
+    let mut dropped = TcpStream::connect(addr).await.unwrap();
+    let mut buf = [0u8; 32];
+    let n = tokio::time::timeout(Duration::from_secs(2), dropped.read(&mut buf))
+        .await
+        .expect("accept drop read")
+        .unwrap();
+    assert_eq!(n, 0, "IMAP org_enabled=false must drop before greeting");
+    drop(dropped);
+
+    // 2. org_enabled = true admits TCP, then PolicyGate denies with NO IMAP disabled by administrator.
+    org_enabled.store(true, std::sync::atomic::Ordering::Release);
+    let mut socket = TcpStream::connect(addr).await.unwrap();
+    exchange(&mut socket, "", "*").await;
+    let reply = exchange(
+        &mut socket,
+        "a1 LOGIN \"alice@imap1.test\" \"IMAP1-correct-password!\"\r\n",
+        "a1",
+    )
+    .await;
+    assert!(
+        reply.contains("a1 NO IMAP disabled by administrator"),
+        "expected ProtocolDisabled denial, got: {reply}"
+    );
+    drop(socket);
+
+    stop.send(true).unwrap();
+    task.await.unwrap().unwrap();
+    owner
+        .execute(
+            "UPDATE feature_toggles SET enabled = $1 WHERE key = 'feature.imap'",
+            &[&prev_imap],
+        )
+        .await
+        .unwrap();
+    owner
+        .batch_execute(include_str!("../oracle/cleanup.sql"))
+        .await
+        .unwrap();
+}

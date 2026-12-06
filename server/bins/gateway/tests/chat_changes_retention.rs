@@ -139,6 +139,31 @@ async fn chat_changes_http_delta_resync_tombstone_and_schedule_registration() ->
         let member_auth = bearer_for(member.user);
         let outsider_auth = bearer_for(outsider.user);
 
+        // The smallest budget excludes this row. A fresh budget returns the measured array
+        // and committed sequence on both incremental and latest-root snapshot reads.
+        for (path, budget, expected_more, expected_cursor, count) in [
+            ("messages/since?seq=0&", 3, "1", "0", 0),
+            ("messages/since?seq=0&", 2097152, "0", "3", 1),
+            ("messages?", 3, "1", "0", 0),
+            ("messages?", 2097152, "0", "3", 1),
+        ] {
+            let resp = common::send(
+                addr,
+                Request::builder()
+                    .uri(format!("/api/chat/channels/{ch_id}/{path}limit=64&maxBytes={budget}"))
+                    .header("host", "mail.test")
+                    .header("authorization", &member_auth)
+                    .body(common::full(""))?,
+            ).await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            assert_eq!(resp.headers()["x-setjoin-chat-more"], expected_more);
+            assert_eq!(resp.headers()["x-setjoin-chat-cursor"], expected_cursor);
+            let body = common::body_bytes(resp).await;
+            assert!(body.len() <= budget);
+            let messages: Vec<Value> = serde_json::from_slice(&body)?;
+            assert_eq!(messages.len(), count);
+        }
+
         // 2. Delta replay over HTTP: GET /api/chat/channels/{id}/changes?since=0&limit=2
         let resp = common::send(
             addr,

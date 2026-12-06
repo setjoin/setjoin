@@ -206,6 +206,18 @@ const LEGACY_CURSOR_KEY = (spaceId: number) => `cursor:${spaceId}`;
 const SYNC_STATE_KEY = (spaceId: number) => `sync-v2:${spaceId}`;
 const ROOT_CAPS_KEY = (spaceId: number) => `root-caps:${spaceId}`;
 
+export interface WatchScope {
+	serverOrigin: string;
+	userId: number;
+	spaceId: number;
+	root: string;
+}
+
+function watchKey(scope: WatchScope, includeRoot: boolean): string {
+	const space = `watch:${encodeURIComponent(scope.serverOrigin)}:${scope.userId}:${scope.spaceId}:`;
+	return includeRoot ? `${space}${encodeURIComponent(scope.root)}:` : space;
+}
+
 export class SqlMirrorIndex {
 	constructor(private db: DbLike) {}
 
@@ -242,6 +254,49 @@ export class SqlMirrorIndex {
 		const rows = await this.db.query<{ v: string }>(`SELECT v FROM dc_meta WHERE k = ?`, [ROOT_CAPS_KEY(spaceId)]);
 		return rows.length > 0 ? (JSON.parse(rows[0].v) as string[]) : [];
 	}
+	/** Unfinished desktop watcher paths at orderly shutdown. Each path is
+	 * independent so replay can acknowledge it after ACL-aware intake succeeds. */
+	async saveStoppedWatchPaths(scope: WatchScope, paths: string[]): Promise<void> {
+		if (paths.length) {
+			await this.db.exec('INSERT OR IGNORE INTO dc_meta(k,v) SELECT ? || value,value FROM json_each(?)',
+				[watchKey(scope, true), JSON.stringify(paths)]);
+		}
+	}
+
+	async stoppedWatchPaths(scope: WatchScope): Promise<string[]> {
+		const rows = await this.db.query<{ v: string }>('SELECT v FROM dc_meta WHERE instr(k,?)=1 ORDER BY k', [watchKey(scope, true)]);
+		return rows.map(row => row.v);
+	}
+
+	async forgetStoppedWatchPath(scope: WatchScope, relPath: string): Promise<void> {
+		await this.db.exec('DELETE FROM dc_meta WHERE k=?', [watchKey(scope, true) + relPath]);
+	}
+
+	async discardStoppedWatchPaths(scope: WatchScope): Promise<void> {
+		await this.db.exec('DELETE FROM dc_meta WHERE instr(k,?)=1', [watchKey(scope, false)]);
+	}
+
+	private moveJournalPrefix(spaceId: number, root: string): string {
+		return `mvj:${spaceId}:${encodeURIComponent(root)}:`;
+	}
+
+	async saveMoveJournal(spaceId: number, root: string, moveId: string, json: string): Promise<void> {
+		await this.db.exec(`INSERT OR REPLACE INTO dc_meta (k, v) VALUES (?, ?)`, [
+			this.moveJournalPrefix(spaceId, root) + moveId,
+			json,
+		]);
+	}
+
+	async deleteMoveJournal(spaceId: number, root: string, moveId: string): Promise<void> {
+		await this.db.exec(`DELETE FROM dc_meta WHERE k = ?`, [this.moveJournalPrefix(spaceId, root) + moveId]);
+	}
+
+	async listMoveJournals(spaceId: number, root: string): Promise<Array<{ moveId: string; json: string }>> {
+		const prefix = this.moveJournalPrefix(spaceId, root);
+		const rows = await this.db.query<{ k: string; v: string }>(`SELECT k, v FROM dc_meta WHERE instr(k, ?) = 1 ORDER BY k`, [prefix]);
+		return rows.map((r) => ({ moveId: r.k.slice(prefix.length), json: r.v }));
+	}
+
 	private txTail: Promise<void> = Promise.resolve();
 
 	async begin(): Promise<void> { await this.db.exec('BEGIN'); }
@@ -506,11 +561,15 @@ export class SqlMirrorIndex {
 	 *  engine's delete-vs-edit rule (§4.4 "edit wins" — a remote trash/destroy
 	 *  must not clobber a local edit this device has not uploaded yet). Scans
 	 *  the JSON payload via sqlite's json_extract (json1, bundled by default). */
-	async hasPendingUpsert(nodeId: number): Promise<boolean> {
-		const rows = await this.db.query<{ n: number }>(
-			`SELECT count(*) as n FROM dc_outbound WHERE kind = 'upsert' AND json_extract(payload, '$.nodeId') = ?`,
-			[nodeId]
-		);
+	async hasPendingUpsert(nodeId: number, branchId?: number | null): Promise<boolean> {
+		const sql =
+			branchId === undefined
+				? `SELECT count(*) as n FROM dc_outbound WHERE kind = 'upsert' AND json_extract(payload, '$.nodeId') = ?`
+				: branchId === null
+					? `SELECT count(*) as n FROM dc_outbound WHERE kind = 'upsert' AND json_extract(payload, '$.nodeId') = ? AND json_extract(payload, '$.branchId') IS NULL`
+					: `SELECT count(*) as n FROM dc_outbound WHERE kind = 'upsert' AND json_extract(payload, '$.nodeId') = ? AND json_extract(payload, '$.branchId') = ?`;
+		const params = typeof branchId === 'number' ? [nodeId, branchId] : [nodeId];
+		const rows = await this.db.query<{ n: number }>(sql, params);
 		return rows.length > 0 && Number(rows[0].n) > 0;
 	}
 

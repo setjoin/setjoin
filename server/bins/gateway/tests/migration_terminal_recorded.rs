@@ -31,8 +31,6 @@ async fn run(name: &str, outbox: bool) -> Result<(), BoxError> {
     ];
     let seen: Seen = Seen::default();
     let hook = hooks::receiver(seen.clone()).await;
-    // The toggle's stored state before the case (`None`: no row, as in a fresh schema).
-    let mut prior: Option<bool> = None;
     let result = async {
         hooks::clear(&owner).await?;
         owner.execute("DELETE FROM migration_jobs WHERE user_id=ANY($1)", &[&accounts.iter().map(|a| a.user).collect::<Vec<_>>()]).await?;
@@ -49,10 +47,6 @@ async fn run(name: &str, outbox: bool) -> Result<(), BoxError> {
             ("/inactive", a.user, "organization", false, both),
         ] {
             hooks::subscribe(&owner, user, hook, path, types, scope, active).await?;
-        }
-        if outbox {
-            prior = owner.query_opt("SELECT enabled FROM feature_toggles WHERE key='feature.webhook_publication_outbox'", &[]).await?.map(|r| r.get(0));
-            owner.execute("INSERT INTO feature_toggles(key,enabled) VALUES('feature.webhook_publication_outbox',true) ON CONFLICT(key) DO UPDATE SET enabled=true", &[]).await?;
         }
         // One live job per user: a (mailbox) completes, b (no mailbox) fails, c (paused,
         // mailbox) and d (no mailbox) are failed by startup recovery; a's earlier
@@ -105,6 +99,9 @@ async fn run(name: &str, outbox: bool) -> Result<(), BoxError> {
                     let _ = orchestrator.orchestrate(id.parse()?, phase, None).await;
                 }
             }
+            if !outbox {
+                setjoin_gateway::webhook::PublicationWorker::new(dispatcher.clone()).tick().await;
+            }
             dispatcher.shutdown().await;
         }
         // Job ids are run-specific: name each by its seed position in every body.
@@ -129,36 +126,42 @@ async fn run(name: &str, outbox: bool) -> Result<(), BoxError> {
             .map(|r| json!([r.get::<_, String>(0), r.get::<_, String>(1), r.get::<_, String>(2), r.get::<_, bool>(3), r.get::<_, bool>(4)]))
             .collect();
         let relabel = |value: Value| serde_json::from_str::<Value>(&label(value.to_string())).unwrap();
-        settle(
-            name,
-            json!({
-                "jobs": jobs, "publications": publications,
-                "deliveries": relabel(hooks::deliveries(&owner).await?),
-                "requests": relabel(hooks::requests(&seen)),
-            }),
-            std::env::var_os("GOFREE_RECORD_DRAIN").is_some(),
-        )
+        let deliveries = relabel(hooks::deliveries(&owner).await?);
+        let requests = relabel(hooks::requests(&seen));
+        if outbox {
+            settle(
+                name,
+                json!({
+                    "jobs": jobs, "publications": publications,
+                    "deliveries": deliveries,
+                    "requests": requests,
+                }),
+                std::env::var_os("GOFREE_RECORD_DRAIN").is_some(),
+            )
+        } else {
+            // #762 retired feature.webhook_publication_outbox (always ON): all 5 publications
+            // enroll into webhook_publications, and PublicationWorker::tick() drains them to
+            // /org (5), /self-a..d (4), and /self-e (1, fallback user audience when target_mailbox
+            // does not belong to user e).
+            assert_eq!(publications.len(), 5, "all 5 publications drained via outbox: {publications:?}");
+            assert!(publications.iter().all(|p| p[2] == "delivered"), "expected all delivered: {publications:?}");
+            let del_arr = deliveries.as_array().ok_or("deliveries array")?;
+            let req_arr = requests.as_array().ok_or("requests array")?;
+            assert_eq!(del_arr.len(), 10, "expected 10 outbox deliveries: {deliveries}");
+            assert_eq!(req_arr.len(), 10, "expected 10 outbox HTTP requests: {requests}");
+            let paths: Vec<&str> = req_arr.iter().filter_map(|r| r["path"].as_str()).collect();
+            assert_eq!(paths.iter().filter(|&&p| p == "/org").count(), 5);
+            for self_path in ["/self-a", "/self-b", "/self-c", "/self-d", "/self-e"] {
+                assert!(paths.contains(&self_path), "missing {self_path} in {paths:?}");
+            }
+            assert!(req_arr.iter().all(|r| r["signature"] == "<valid>"));
+            Ok(())
+        }
     }
     .await;
     let _ = hooks::clear(&owner).await;
-    let _ = owner
-        .execute(
-            "DELETE FROM webhook_publications WHERE subject_user_id=ANY($1)",
-            &[&accounts.iter().map(|a| a.user).collect::<Vec<_>>()],
-        )
-        .await;
-    let _ = owner
-        .execute(
-            "DELETE FROM migration_jobs WHERE user_id=ANY($1)",
-            &[&accounts.iter().map(|a| a.user).collect::<Vec<_>>()],
-        )
-        .await;
-    if outbox {
-        let _ = match prior {
-            None => owner.execute("DELETE FROM feature_toggles WHERE key='feature.webhook_publication_outbox'", &[]).await,
-            Some(enabled) => owner.execute("UPDATE feature_toggles SET enabled=$1 WHERE key='feature.webhook_publication_outbox'", &[&enabled]).await,
-        };
-    }
+    let _ = owner.execute("DELETE FROM webhook_publications WHERE subject_user_id=ANY($1)", &[&accounts.iter().map(|a| a.user).collect::<Vec<_>>()]).await;
+    let _ = owner.execute("DELETE FROM migration_jobs WHERE user_id=ANY($1)", &[&accounts.iter().map(|a| a.user).collect::<Vec<_>>()]).await;
     for account in &accounts {
         fixture::remove(&owner, account).await?;
     }
@@ -177,7 +180,7 @@ impl setjoin_gateway::recovery_worker::ObjectStore for NoStore {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn migration_terminal_events_direct_dispatch() -> Result<(), BoxError> {
+async fn migration_terminal_events_delivered_from_outbox() -> Result<(), BoxError> {
     run("migration-terminal-events", false).await
 }
 

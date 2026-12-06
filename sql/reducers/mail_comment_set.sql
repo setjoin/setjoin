@@ -1,4 +1,5 @@
 -- Append-only private comment/edit with optional atomic full-access handoff.
+-- audit: EXEMPT mailbox-scoped private comment/edit reducer outside WP3 MUST classes
 CREATE OR REPLACE FUNCTION mail_comment_set(
   p_mailbox_id bigint,
   p_actor_user_id bigint,
@@ -19,10 +20,6 @@ DECLARE v_mailbox mailboxes%ROWTYPE; v_existing mail_work_operations%ROWTYPE;
   v_is_full boolean; v_mention bigint; v_capability text; v_display text;
   v_new_work boolean:=false; v_policy jsonb; v_first_activity timestamptz;
 BEGIN
-  IF NOT COALESCE((SELECT enabled FROM feature_toggles WHERE key='feature.shared_mail_work'),false)
-     OR NOT COALESCE((SELECT enabled FROM feature_toggles WHERE key='feature.shared_mail_comments'),false) THEN
-    RAISE EXCEPTION 'shared mail comments are disabled' USING ERRCODE='BZ300';
-  END IF;
   IF p_operation_id IS NULL OR p_expected_generation<0 OR p_request_digest!~'^[0-9a-f]{64}$'
      OR p_thread_id IS NULL OR octet_length(p_thread_id) NOT BETWEEN 1 AND 256
      OR p_body IS NULL OR octet_length(p_body) NOT BETWEEN 1 AND 8192 OR p_body~E'[\\x00]' THEN

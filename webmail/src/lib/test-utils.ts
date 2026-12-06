@@ -39,13 +39,39 @@ export async function renderAsUser<Props extends Record<string, any>>(
 				'urn:setjoin:params:jmap:mail': {
 					admin: { consoles: ['mail', 'system', 'logs', 'auth'] }
 				}
+			},
+			effectiveCapabilities: {
+				apps: {
+					mail: true,
+					calendar: true,
+					contacts: true,
+					tasks: true,
+					files: true,
+					drive: true,
+					meet: true,
+					chat: true
+				},
+				features: {}
 			}
 		} as any);
 	} else {
 		jmapSession.set({
 			accounts: { a1: { name: authUser.email, isPrimary: true } },
 			primaryAccounts: { 'urn:ietf:params:jmap:mail': 'a1' },
-			capabilities: { 'urn:ietf:params:jmap:core': {} }
+			capabilities: { 'urn:ietf:params:jmap:core': {} },
+			effectiveCapabilities: {
+				apps: {
+					mail: true,
+					calendar: true,
+					contacts: true,
+					tasks: true,
+					files: true,
+					drive: true,
+					meet: true,
+					chat: true
+				},
+				features: {}
+			}
 		} as any);
 	}
 

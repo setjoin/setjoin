@@ -154,10 +154,7 @@ status_mutant!(
     "/response/status"
 );
 replay!(email_nudges_replays_a_list_without_go, "email-nudges");
-replay!(
-    email_nudges_replays_the_toggle_off_answer_without_go,
-    "email-nudges-off"
-);
+// email_nudges_replays_the_toggle_off_answer_without_go removed (#762): feature.stale_nudges retired.
 replay!(
     email_nudges_replays_cross_tenant_denial_without_go,
     "email-nudges-cross-tenant"
@@ -174,10 +171,7 @@ replay!(
     email_nudge_dismiss_replays_a_repeat_without_go,
     "email-nudge-dismiss-repeat"
 );
-replay!(
-    email_nudge_dismiss_replays_the_toggle_off_answer_without_go,
-    "email-nudge-dismiss-off"
-);
+// email_nudge_dismiss_replays_the_toggle_off_answer_without_go removed (#762): feature.stale_nudges retired.
 replay!(
     email_nudge_dismiss_replays_cross_tenant_denial_without_go,
     "email-nudge-dismiss-cross-tenant"
@@ -196,7 +190,15 @@ status_mutant!(
     "email-nudge-dismiss",
     "/response/status"
 );
-replay!(email_recovery_receipt_replays_the_disabled_answer_without_go, "email-recovery-receipt-disabled");
+// A deployment without a continuity signer still returns the historical refusal.
+replay!(
+    email_recovery_receipt_replays_missing_signer_without_go,
+    "email-recovery-receipt-disabled"
+);
+status_mutant!(
+    email_recovery_receipt_replay_reports_a_changed_rust_http_response,
+    "email-recovery-receipt-disabled",
+    "/response/status"
+);
 replay!(email_recovery_receipt_replays_cross_tenant_denial_without_go, "email-recovery-receipt-cross-tenant");
 replay!(email_recovery_receipt_replays_invalid_arguments_without_go, "email-recovery-receipt-invalid");
-status_mutant!(email_recovery_receipt_replay_reports_a_changed_rust_http_response, "email-recovery-receipt-disabled", "/response/status");

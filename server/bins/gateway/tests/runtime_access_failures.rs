@@ -33,7 +33,6 @@ async fn toggle_lookup_failure_refuses_the_request() -> Result<(), common::BoxEr
 #[tokio::test]
 async fn unverifiable_credentials_cannot_skip_any_enabled_gate() -> Result<(), common::BoxError> {
     for flag in [
-        "feature.cae_runtime",
         "feature.conditional_access",
         "feature.device_trust_enforcement",
         "feature.device_lockdown",
@@ -159,6 +158,7 @@ async fn run_fault(fault: &str, flag: &str) -> Result<(), common::BoxError> {
                     cache.into_revocation_view(app_pool.clone(), Some(worker.admin_pool())),
                 );
         }
+        gate = gate.with_denylist(common::loaded_denylist(&db).await?);
         let gateway = Gateway::new(
             Config {
                 upstream: None,
@@ -285,11 +285,7 @@ async fn lockdown_preserves_bound_device_for_conditional_access_and_verifies_ext
     };
     let owner = db.connect().await?;
     let account = fixture::account(&owner, "authz-lockdown-ca").await?;
-    let toggles = vec![
-        "feature.cae_runtime",
-        "feature.device_lockdown",
-        "feature.conditional_access",
-    ];
+    let toggles = vec!["feature.device_lockdown", "feature.conditional_access"];
     let prev_toggles = owner
         .query(
             "SELECT key, enabled FROM feature_toggles WHERE key = ANY($1)",
@@ -543,7 +539,7 @@ async fn conditional_access_limited_web_projects_extension_and_invokes_hook(
     };
     let owner = db.connect().await?;
     let account = fixture::account(&owner, "authz-limited-web").await?;
-    let toggles = vec!["feature.cae_runtime", "feature.conditional_access"];
+    let toggles = vec!["feature.conditional_access"];
     let prev_toggles = owner
         .query(
             "SELECT key, enabled FROM feature_toggles WHERE key = ANY($1)",

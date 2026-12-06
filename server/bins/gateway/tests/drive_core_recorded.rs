@@ -1185,7 +1185,6 @@ async fn run(route: &str, case: &str, mutant: bool) -> Result<(), BoxError> {
     };
     let mut cut_task = None;
     let mut fixture_role = None;
-    let acl_flags=c.query("SELECT key,enabled FROM feature_toggles WHERE key IN('feature.drive_node_acl_reads','feature.drive_node_acl_writes')",&[]).await?;
     let toggle: bool = c
         .query_one(
             "SELECT enabled FROM feature_toggles WHERE key='feature.drive'",
@@ -1283,7 +1282,7 @@ async fn run(route: &str, case: &str, mutant: bool) -> Result<(), BoxError> {
             "empty-patch-state"=>body="{}".into(),
             "resync-state"=>{c.execute("DELETE FROM drive_changes WHERE space_id=$1",&[&space]).await?;},
             "rate-state"=>{c.query("SELECT rate_limit_check('drive:name-mutation:'||$1::bigint::text,120,1,5) FROM generate_series(1,121)",&[&a.user]).await?;},
-            "bound-state"=>{c.execute("UPDATE feature_toggles SET enabled=true WHERE key IN('feature.drive_node_acl_reads','feature.drive_node_acl_writes')",&[]).await?;c.execute("UPDATE drive_spaces SET acl_mode='acl' WHERE id=$1 AND owner_user_id=$2",&[&space,&a.user]).await?;let epoch:i64=c.query_one("SELECT epoch FROM drive_acl_generations WHERE space_id=$1",&[&space]).await?.get(0);path.push_str(&format!("&target={node}&aclEpoch={epoch}"));if route=="head_chunk"{c.query_one("SELECT drive_chunk_register_bound($1,$2,$3,$4,$5,$6)",&[&a.user,&space,&node,&epoch,&chunk_sha,&(CHUNK.len() as i32)]).await?;}},
+            "bound-state"=>{c.execute("UPDATE drive_spaces SET acl_mode='acl' WHERE id=$1 AND owner_user_id=$2",&[&space,&a.user]).await?;let epoch:i64=c.query_one("SELECT epoch FROM drive_acl_generations WHERE space_id=$1",&[&space]).await?.get(0);path.push_str(&format!("&target={node}&aclEpoch={epoch}"));if route=="head_chunk"{c.query_one("SELECT drive_chunk_register_bound($1,$2,$3,$4,$5,$6)",&[&a.user,&space,&node,&epoch,&chunk_sha,&(CHUNK.len() as i32)]).await?;}},
             "quota-admin-state"=>body=json!({"quotaBytes":1000000}).to_string(),
             "bad-quota-state"=>body=json!({"quotaBytes":"bad"}).to_string(),
             "move-failure-state"=>body=json!({"newName":"Must roll back","newParentId":-1}).to_string(),
@@ -1475,15 +1474,6 @@ async fn run(route: &str, case: &str, mutant: bool) -> Result<(), BoxError> {
     if let Some(role) = fixture_role {
         c.execute("DELETE FROM admin_role_groups WHERE id=$1", &[&role])
             .await?;
-    }
-    for flag in acl_flags {
-        let key: String = flag.get(0);
-        let value: bool = flag.get(1);
-        c.execute(
-            "UPDATE feature_toggles SET enabled=$2 WHERE key=$1",
-            &[&key, &value],
-        )
-        .await?;
     }
     fixture::remove(&c, &a).await?;
     fixture::remove(&c, &b).await?;
@@ -1949,4 +1939,161 @@ fn response_body(bytes: &[u8], h: &Value) -> Result<Value, BoxError> {
     } else {
         Ok(serde_json::from_slice(bytes)?)
     }
+}
+
+#[tokio::test]
+async fn drive_core_bounded_paging_http_routes() -> Result<(), BoxError> {
+    let _serial = SERIAL.lock().await;
+    let Some(db) = Db::for_case("drive2-paging") else {
+        return Ok(());
+    };
+    let c = db.connect().await?;
+    let a = fixture::account(&c, "drive2-paging-owner").await?;
+    let prev_toggle: bool = c
+        .query_one(
+            "SELECT enabled FROM feature_toggles WHERE key='feature.drive'",
+            &[],
+        )
+        .await?
+        .get(0);
+    let res = std::panic::AssertUnwindSafe(async {
+        c.execute(
+            "UPDATE feature_toggles SET enabled=true WHERE key='feature.drive'",
+            &[],
+        )
+        .await?;
+        let space: i64 = c
+            .query_one(
+                "SELECT drive_space_create($1,'Paging','regular')",
+                &[&a.user],
+            )
+            .await?
+            .get(0);
+        let _: i64 = c
+            .query_one(
+                "SELECT drive_node_create($1,$2,NULL,'folder','Docs')",
+                &[&a.user, &space],
+            )
+            .await?
+            .get(0);
+        let _: i64 = c
+            .query_one(
+                "SELECT drive_node_create($1,$2,NULL,'folder','Notes')",
+                &[&a.user, &space],
+            )
+            .await?
+            .get(0);
+
+        let app = patient_exec(db.app_dsn(), 2)?;
+        let worker = common::patient_worker(db.worker_dsn(), 2)?;
+        let adapter = setjoin_gateway::drive::core::CoreRoute {
+            tx_factory: crate::common::tx_factory_with(&app, &worker),
+            exec: app,
+            worker,
+            keys: std::sync::Arc::new(common::recovery_keys()),
+            issuer: "mailserver".into(),
+            store: None,
+        };
+        let mut inventory: Value = serde_json::from_str(setjoin_gateway::inventory::BUNDLED)?;
+        for row in inventory["routes"].as_array_mut().unwrap() {
+            if row["family"] == "F14" && row["slice"] == "sub-router-a" {
+                row["state"] = "ON".into();
+                row["upstream"] = "local-rust".into();
+            }
+        }
+        let gateway = Gateway::new(
+            Config {
+                upstream: None,
+                trusted_proxies: TrustedProxies::parse("")?,
+                upstream_header_timeout: setjoin_gateway::proxy::DEFAULT_HEADER_TIMEOUT,
+                edge_limit: None,
+            },
+            RouteTable::proxy_all().with(adapter),
+        )?
+        .with_inventory(&inventory.to_string())?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let srv = tokio::spawn(gateway.serve(listener));
+        let tok = common::recovery_token(a.user);
+
+        for (uri, expect_status) in [
+            (
+                format!("/api/drive/changes?space={space}&since=0&limit=1"),
+                400u16,
+            ),
+            (
+                format!("/api/drive/changes?space={space}&since=0&limit=10&maxBytes=65536"),
+                200,
+            ),
+            (format!("/api/drive/spaces/{space}/tree?limit=1"), 400),
+            (
+                format!("/api/drive/spaces/{space}/tree?limit=10&maxBytes=65536&offset=-1"),
+                400,
+            ),
+            (
+                format!("/api/drive/spaces/{space}/tree?limit=10&maxBytes=65536&offset=0"),
+                200,
+            ),
+            (
+                format!("/api/drive/spaces/{space}/tree?limit=1&maxBytes=65536&offset=0"),
+                200,
+            ),
+        ] {
+            let req = Request::builder()
+                .method("GET")
+                .uri(&uri)
+                .header("host", "mail.test")
+                .header("authorization", format!("Bearer {tok}"))
+                .body(common::full(""))?;
+            let resp = common::send(addr, req).await;
+            assert_eq!(resp.status().as_u16(), expect_status, "GET {uri}");
+            if expect_status == 200 {
+                let body: Value = serde_json::from_slice(&common::body_bytes(resp).await)?;
+                if uri.contains("/changes?") {
+                    assert!(
+                        body["changed"]
+                            .as_array()
+                            .is_some_and(|rows| !rows.is_empty()),
+                        "GET {uri}: {body}"
+                    );
+                    assert_eq!(body["hasMore"], json!(false), "GET {uri}: {body}");
+                } else if uri.contains("limit=1&") {
+                    assert_eq!(
+                        body["nodes"].as_array().map(|rows| rows.len()),
+                        Some(1),
+                        "GET {uri}: {body}"
+                    );
+                    assert_eq!(body["hasMore"], json!(true), "GET {uri}: {body}");
+                } else {
+                    let nodes = body["nodes"].as_array().expect("tree nodes array");
+                    assert_eq!(nodes.len(), 2, "GET {uri}: {body}");
+                    let names: Vec<_> = nodes.iter().filter_map(|n| n["name"].as_str()).collect();
+                    assert!(
+                        names.contains(&"Docs") && names.contains(&"Notes"),
+                        "GET {uri}: {body}"
+                    );
+                    assert_eq!(body["hasMore"], json!(false), "GET {uri}: {body}");
+                }
+            }
+        }
+        srv.abort();
+        let _ = srv.await;
+        Ok::<_, BoxError>(())
+    })
+    .await;
+
+    let _ = c
+        .execute(
+            "UPDATE feature_toggles SET enabled=$1 WHERE key='feature.drive'",
+            &[&prev_toggle],
+        )
+        .await;
+    let _ = c
+        .execute(
+            "DELETE FROM drive_spaces WHERE owner_user_id=$1",
+            &[&a.user],
+        )
+        .await;
+    let _ = fixture::remove(&c, &a).await;
+    res
 }

@@ -57,7 +57,6 @@ test.describe('Office foundation and Drive History continuity @admin', () => {
 	const featureKeys = [
 		'feature.office_local_open',
 		'feature.office_editing',
-		'feature.drive_history',
 		'feature.drive',
 	] as const;
 
@@ -65,9 +64,9 @@ test.describe('Office foundation and Drive History continuity @admin', () => {
 		if (adminToken) {
 			await removeProvider(request, adminToken, fakeProvider).catch(() => null);
 			await removeProvider(request, adminToken, drainProvider).catch(() => null);
-			for (const key of featureKeys) {
-				await setFeature(request, adminToken, key, false).catch(() => null);
-			}
+			await setFeature(request, adminToken, 'feature.office_local_open', false).catch(() => null);
+			await setFeature(request, adminToken, 'feature.office_editing', false).catch(() => null);
+			await setFeature(request, adminToken, 'feature.drive', true).catch(() => null);
 		}
 		const providerList = `${sqlLiteral(fakeProvider)},${sqlLiteral(drainProvider)}`;
 		psql(`BEGIN;
@@ -85,10 +84,8 @@ test.describe('Office foundation and Drive History continuity @admin', () => {
 		await loginAsAdmin(page);
 		await page.goto('/admin/office');
 		await expect(page.getByRole('heading', { name: 'Office', exact: true })).toBeVisible();
-		await expect(page.getByText('Drive History', { exact: true })).toBeVisible();
 		await expect(page.getByText('Web editing', { exact: true })).toBeVisible();
 		await expect(page.getByText('App local open', { exact: true })).toBeVisible();
-		await expect(page.getByText('Off', { exact: true })).toHaveCount(3);
 
 		await setFeature(request, adminToken, 'feature.drive', true);
 		await new Promise((resolve) => setTimeout(resolve, 1200));
@@ -120,10 +117,9 @@ test.describe('Office foundation and Drive History continuity @admin', () => {
 		expect(versionResponse.status(), `create version: ${await versionResponse.text()}`).toBe(201);
 		const baseVersionId = ((await versionResponse.json()) as { versionId: number }).versionId;
 
-		expect((await page.request.get(`/api/drive/files/${fileId}/history`)).status(), 'history OFF').toBe(404);
+		expect((await page.request.get(`/api/drive/files/${fileId}/history`)).ok(), 'history ON with Drive').toBeTruthy();
 		expect((await page.request.get(`/api/drive/files/${fileId}/office/choices?platform=web`)).status(), 'Office OFF').toBe(404);
 
-		await setFeature(request, adminToken, 'feature.drive_history', true);
 		await setFeature(request, adminToken, 'feature.office_editing', true);
 		await setFeature(request, adminToken, 'feature.office_local_open', true);
 		await new Promise((resolve) => setTimeout(resolve, 1200));
@@ -284,9 +280,6 @@ test.describe('Office foundation and Drive History continuity @admin', () => {
 		await new Promise((resolve) => setTimeout(resolve, 1200));
 		expect((await page.request.get(`/api/drive/files/${fileId}/office/choices?platform=web`)).status()).toBe(404);
 		expect((await page.request.get(`/api/drive/files/${fileId}/history`)).ok(), 'history remains independent of editing').toBeTruthy();
-		await setFeature(request, adminToken, 'feature.drive_history', false);
-		await new Promise((resolve) => setTimeout(resolve, 1200));
-		expect((await page.request.get(`/api/drive/files/${fileId}/history`)).status()).toBe(404);
 		expect((await page.request.get(`/api/drive/files/${fileId}/versions`)).ok(), 'ordinary Drive versioning survives every Office flag OFF').toBeTruthy();
 
 		await apiLogin(page, TEST_USERS.admin.email, TEST_USERS.admin.password);

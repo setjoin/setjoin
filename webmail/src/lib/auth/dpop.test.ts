@@ -71,6 +71,9 @@ describe('dpop', () => {
 			.replace(/\//g, '_')
 			.replace(/=+$/, '');
 		expect(payload.ath).toBe(expected);
+		const nativeProof = await sign('POST', 'https://x/jmap', { hash: expected });
+		const nativePayload = JSON.parse(atob(nativeProof.split('.')[1].replace(/-/g, '+').replace(/_/g, '/')));
+		expect(nativePayload.ath).toBe(expected);
 	});
 
 	it('resetDpopKey drops the cached key so the next create generates a fresh one', async () => {

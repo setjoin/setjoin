@@ -98,6 +98,12 @@ impl Server {
         self
     }
 
+    pub fn evict_all_sessions(&self) {
+        if let Some(registry) = &self.registry {
+            registry.evict_all();
+        }
+    }
+
     pub fn with_threat_policy(mut self, policy: ThreatPolicy) -> Self {
         self.threat = policy;
         self
@@ -228,7 +234,7 @@ impl Server {
         email: &str,
         password: String,
         peer: &str,
-    ) -> Option<BoundPrincipal> {
+    ) -> Result<BoundPrincipal, LdapResultCode> {
         let email = self.normalize(email);
         let outcome = self.authenticate_inner(&email, password, peer).await;
         if let Some(tx_factory) = self.tx_factory.as_ref() {
@@ -245,7 +251,7 @@ impl Server {
                     )
                     .await;
                 }
-                Err(uid) => {
+                Err((uid, _)) => {
                     setjoin_authz::basic::record_event(
                         app,
                         *uid,
@@ -258,14 +264,14 @@ impl Server {
                 }
             }
         }
-        outcome.ok()
+        outcome.map_err(|(_, code)| code)
     }
     async fn authenticate_inner(
         &self,
         email: &str,
         password: String,
         peer: &str,
-    ) -> Result<BoundPrincipal, Option<i64>> {
+    ) -> Result<BoundPrincipal, (Option<i64>, LdapResultCode)> {
         use setjoin_threat::{ConnectionMeta, ThreatAction};
         let mut meta = ConnectionMeta {
             source_ip: peer.into(),
@@ -281,7 +287,7 @@ impl Server {
                 {
                     tokio::time::sleep(delay).await;
                 }
-                return Err(None);
+                return Err((None, LdapResultCode::InvalidCredentials));
             }
         }
         let result = self.credential(email, password).await;
@@ -295,41 +301,49 @@ impl Server {
             if let Some((user, _)) = result {
                 meta.user_id = user;
                 if gate.evaluate_post_auth(&mut meta).await.0 == ThreatAction::Reject {
-                    return Err(Some(user));
+                    return Err((Some(user), LdapResultCode::InvalidCredentials));
                 }
             }
         }
         let Some((user, _)) = result else {
-            return Err(None);
+            return Err((None, LdapResultCode::InvalidCredentials));
         };
         let Some(tx_factory) = self.tx_factory.as_ref() else {
-            return Err(Some(user));
+            return Err((Some(user), LdapResultCode::InvalidCredentials));
         };
-        setjoin_authz::policy_gate::check_protocol_post_auth(
+        if let Err(denial) = setjoin_authz::policy_gate::check_protocol_post_auth(
             tx_factory.app_pool(),
             setjoin_authz::policy_gate::ProtocolSurface::Ldap,
             user,
         )
         .await
-        .map_err(|_| Some(user))?;
+        {
+            let code = match denial {
+                setjoin_authz::policy_gate::GateDenial::ProtocolDisabled(_) => {
+                    LdapResultCode::Unavailable
+                }
+                _ => LdapResultCode::InvalidCredentials,
+            };
+            return Err((Some(user), code));
+        }
         let authorized = setjoin_authz::authorize_basic_member_on_pool(
             tx_factory.app_pool(),
             user,
             email.to_owned(),
         )
         .await
-        .map_err(|_| Some(user))?;
+        .map_err(|_| (Some(user), LdapResultCode::InvalidCredentials))?;
         let user_principal = tx_factory
             .mint_user_from_authorized(&authorized, peer)
             .await
-            .map_err(|_| Some(user))?;
+            .map_err(|_| (Some(user), LdapResultCode::InvalidCredentials))?;
         let mailbox = match tx_factory
             .mint_primary_mailbox_from_authorized(&authorized, peer)
             .await
         {
             Ok(mb) => Some(mb),
             Err(PrincipalError::Forbidden("no primary mailbox")) => None,
-            Err(_) => return Err(Some(user)),
+            Err(_) => return Err((Some(user), LdapResultCode::InvalidCredentials)),
         };
         Ok(BoundPrincipal {
             user: user_principal,
@@ -522,11 +536,14 @@ impl Server {
                 };
                 let code = if request.dn.is_empty() && password.is_empty() || !secure {
                     LdapResultCode::InappropriateAuthentication
-                } else if let Some(bp) = self.authenticate(&request.dn, password, peer).await {
-                    *bound.write().unwrap_or_else(|e| e.into_inner()) = Some(bp);
-                    LdapResultCode::Success
                 } else {
-                    LdapResultCode::InvalidCredentials
+                    match self.authenticate(&request.dn, password, peer).await {
+                        Ok(bp) => {
+                            *bound.write().unwrap_or_else(|e| e.into_inner()) = Some(bp);
+                            LdapResultCode::Success
+                        }
+                        Err(code) => code,
+                    }
                 };
                 LdapOp::BindResponse(LdapBindResponse {
                     res: result(code),

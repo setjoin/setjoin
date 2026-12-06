@@ -3856,7 +3856,11 @@ async fn purge_349b_user_rows(c: &Client, user: i64) -> Result<(), Err> {
 #[tokio::test]
 async fn native_349b_with_user_id_and_unwrapped_rate_limit_parity() {
     let _serial = SERIAL.lock().await;
-    let Some(n) = native_open("GOFREE349B-userid-parity", true, &[])
+    let Some(n) = native_open(
+        "GOFREE349B-userid-parity",
+        true,
+        &[("feature.require_mfa", true)],
+    )
         .await
         .unwrap()
     else {
