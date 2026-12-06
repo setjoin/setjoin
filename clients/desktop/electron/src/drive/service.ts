@@ -24,7 +24,7 @@ import {
 } from '../../../../../webmail/src/lib/sync/core/validate.js';
 import type { NativeBinding } from '../native.js';
 import { appKeyDbFile } from '../handlers/db.js';
-import { FolderMirror } from './mirror.js';
+import { FolderMirror, type FolderMirrorDeps } from './mirror.js';
 import type { HandlerMap } from '../handlers/db.js';
 import type { LocalOfficeApp, LocalOfficeAppId, LocalOfficeLauncher } from '../office/local.js';
 
@@ -96,6 +96,7 @@ export interface MirrorServiceDeps {
 	openPath: (p: string) => Promise<void> | void;
 	localOffice?: LocalOfficeLauncher;
 	onStateChange?: (s: DriveMirrorStatus) => void;
+	mirrorReaddirFn?: FolderMirrorDeps['readdirFn'];
 }
 
 interface SpaceRuntime {
@@ -640,7 +641,7 @@ export class MirrorService {
 			const root = path.join(this.deps.mirrorBase, sanitizeFolderName(name));
 			await fsp.mkdir(root, { recursive: true });
 			const http = this.makeHttp();
-			const mirror = new FolderMirror({ root, spaceId: cfg.spaceId, http, index: this.index });
+			const mirror = new FolderMirror({ root, spaceId: cfg.spaceId, http, index: this.index, readdirFn: this.deps.mirrorReaddirFn });
 			await mirror.start();
 			const excludes = cfg.excludes;
 			const engine = new SyncEngine({
@@ -892,10 +893,25 @@ export class MirrorService {
 			const scope = this.currentWatchScope(rt);
 			if (rt.replayStoppedChanges && scope) {
 				await rt.mirror.replayStoppedChanges(scope, intake);
-				rt.replayStoppedChanges = false;
+				rt.replayStoppedChanges = rt.mirror.hasPendingStoppedWatchReplay();
 			}
 			const changesBeforeScan = await rt.mirror.consumeLocalChanges(intake);
 			await rt.mirror.scanLocal();
+			if (rt.mirror.hasUnresolvedInboundMoves()) {
+				rt.replayStoppedChanges = true;
+				rt.state = 'error';
+				this.notify();
+				return { processed, bytesProcessed, hasMore: true };
+			}
+			if (rt.replayStoppedChanges && scope) {
+				await rt.mirror.replayStoppedChanges(scope, intake);
+				rt.replayStoppedChanges = rt.mirror.hasPendingStoppedWatchReplay();
+				if (rt.mirror.hasUnresolvedInboundMoves()) {
+					rt.state = 'error';
+					this.notify();
+					return { processed, bytesProcessed, hasMore: true };
+				}
+			}
 			const changesAfterScan = await rt.mirror.consumeLocalChanges(intake);
 			await this.maybeSoftCheckout(rt, [...changesBeforeScan, ...changesAfterScan]);
 			const res = await rt.engine.syncOnce(exec);
