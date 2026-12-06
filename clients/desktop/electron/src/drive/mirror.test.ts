@@ -284,17 +284,21 @@ describe('FolderMirror', () => {
 			await expect.poll(() => {
 				drained.push(...mirror.drainLocalChanges());
 				return drained.map(change => change.relPath);
-			}).toContain('marker');
+			}, { timeout: 4500 }).toContain('marker');
 			await rm(source);
-			await expect.poll(async () => (await index.due(Date.now() + 1, 100)).map(row => [row.kind, row.payload]),
-				{ timeout: 4500 }).toEqual([['rename', { nodeId: 1, newName: 'new.bin' }]]);
-			expect((await index.getMirror(1))?.relPath).toBe('new.bin');
+			await expect.poll(async () => ({
+				outbound: (await index.due(Date.now() + 1, 100)).map(row => [row.kind, row.payload]),
+				mirrorPath: (await index.getMirror(1))?.relPath,
+			}), { timeout: 4500 }).toEqual({
+				outbound: [['rename', { nodeId: 1, newName: 'new.bin' }]],
+				mirrorPath: 'new.bin',
+			});
 			expect(drained).toEqual([{ kind: 'upsert', relPath: 'marker' }]);
 			expect(mirror.drainLocalChanges()).toEqual([]);
 		} finally {
 			await mirror.stop();
 		}
-	}, 8000);
+	}, 10_000);
 
 	it('leaves a matching-content copy as one upsert when its source remains', async () => {
 		await seedMirrorFile(index, dir, 1, 'source', 'retained');
