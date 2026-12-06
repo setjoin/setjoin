@@ -136,7 +136,10 @@ async fn run_fault(fault: &str, flag: &str) -> Result<(), common::BoxError> {
             "mailserver".into(),
         );
         if fault == "device-flags" {
-            runtime = runtime.with_workers(ScopedExecutor::from_dsn(&db.dsn,2).map_err(|e|e.0)?,setjoin_pg::workers::WorkerDatabase::new(&db.dsn)?);
+            runtime = runtime.with_workers(
+                ScopedExecutor::from_dsn(&db.dsn, 2).map_err(|e| e.0)?,
+                setjoin_pg::WorkerPool::from_dsn(&db.dsn, 2).map_err(|e| e.0)?,
+            );
         }
         let gateway = Gateway::new(
             Config {
@@ -227,7 +230,9 @@ async fn run_fault(fault: &str, flag: &str) -> Result<(), common::BoxError> {
         let detail = match fault {
             "device-flags" => "This device's access has been revoked. Contact your administrator.",
             "cross-site-lockdown" => "device not enrolled — contact your administrator",
-            "cross-site-trust" => "Device is quarantined. Check compliance status in device settings.",
+            "cross-site-trust" => {
+                "Device is quarantined. Check compliance status in device settings."
+            }
             _ if expected == 503 => "Runtime access verification unavailable.",
             _ => "Authentication required.",
         };
@@ -334,7 +339,7 @@ async fn lockdown_preserves_bound_device_for_conditional_access_and_verifies_ext
             )
             .with_workers(
                 ScopedExecutor::from_dsn(db.worker_dsn(), 2).map_err(|e| e.0)?,
-                setjoin_pg::workers::WorkerDatabase::new(db.worker_dsn())?,
+                setjoin_pg::WorkerPool::from_dsn(db.worker_dsn(), 2).map_err(|e| e.0)?,
             )
             .with_device_secret(
                 b"blobs1-test-jwt-secret-for-recording".to_vec(),
@@ -371,7 +376,10 @@ async fn lockdown_preserves_bound_device_for_conditional_access_and_verifies_ext
         };
 
         // 1. Stripped /api path must be rejected (403) because clients sign external /api URI.
-        let (ts1, hash1, sig1) = sign("/admin/conditional-access/break-glass", "nonce-stripped-281");
+        let (ts1, hash1, sig1) = sign(
+            "/admin/conditional-access/break-glass",
+            "nonce-stripped-281",
+        );
         let req1 = Request::get("/api/admin/conditional-access/break-glass")
             .header("authorization", format!("Bearer {token}"))
             .header("x-device-id", device_id.to_string())
@@ -381,7 +389,11 @@ async fn lockdown_preserves_bound_device_for_conditional_access_and_verifies_ext
             .header("x-device-hmac", sig1)
             .body(common::full(""))?;
         let resp1 = common::send(address, req1).await;
-        assert_eq!(resp1.status().as_u16(), 403, "stripped-/api proof must fail (#281)");
+        assert_eq!(
+            resp1.status().as_u16(),
+            403,
+            "stripped-/api proof must fail (#281)"
+        );
         common::body_bytes(resp1).await;
 
         // 2. External /api URI must pass lockdown AND satisfy CA require_compliant_device (200).
@@ -417,16 +429,25 @@ async fn lockdown_preserves_bound_device_for_conditional_access_and_verifies_ext
         let _ = server.await;
     }
     owner
-        .execute("DELETE FROM device_auth_nonces WHERE device_id=$1", &[&device_id])
+        .execute(
+            "DELETE FROM device_auth_nonces WHERE device_id=$1",
+            &[&device_id],
+        )
         .await?;
     owner
-        .execute("DELETE FROM conditional_access_policies WHERE id=$1", &[&policy_id])
+        .execute(
+            "DELETE FROM conditional_access_policies WHERE id=$1",
+            &[&policy_id],
+        )
         .await?;
     owner
         .execute("DELETE FROM devices WHERE id=$1", &[&device_id])
         .await?;
     owner
-        .execute("DELETE FROM feature_toggles WHERE key = ANY($1)", &[&toggles])
+        .execute(
+            "DELETE FROM feature_toggles WHERE key = ANY($1)",
+            &[&toggles],
+        )
         .await?;
     for row in prev_toggles {
         owner
@@ -527,7 +548,7 @@ async fn conditional_access_limited_web_projects_extension_and_invokes_hook(
             )
             .with_workers(
                 ScopedExecutor::from_dsn(db.worker_dsn(), 2).map_err(|e| e.0)?,
-                setjoin_pg::workers::WorkerDatabase::new(db.worker_dsn())?,
+                setjoin_pg::WorkerPool::from_dsn(db.worker_dsn(), 2).map_err(|e| e.0)?,
             )
             .with_limited_web_hook(Arc::new(move |r, limited| {
                 if limited {
@@ -579,10 +600,16 @@ async fn conditional_access_limited_web_projects_extension_and_invokes_hook(
         let _ = server.await;
     }
     owner
-        .execute("DELETE FROM conditional_access_policies WHERE id=$1", &[&policy_id])
+        .execute(
+            "DELETE FROM conditional_access_policies WHERE id=$1",
+            &[&policy_id],
+        )
         .await?;
     owner
-        .execute("DELETE FROM feature_toggles WHERE key = ANY($1)", &[&toggles])
+        .execute(
+            "DELETE FROM feature_toggles WHERE key = ANY($1)",
+            &[&toggles],
+        )
         .await?;
     for row in prev_toggles {
         owner

@@ -151,7 +151,7 @@ async fn env_with_denylist(
     let sessions = if component_only {
         None
     } else {
-        let worker_db = setjoin_pg::workers::WorkerDatabase::new(&db.dsn).unwrap();
+        let worker_db = setjoin_pg::WorkerPool::from_dsn(&db.dsn, 2).unwrap();
         let runtime = setjoin_gateway::runtime_access::RuntimeAccess::new(
             exec.clone(),
             jwks,
@@ -190,7 +190,7 @@ async fn worker_cache_gates_the_actual_jmap_http_route() -> Result<(), BoxError>
     };
     let _serial = SERIAL.lock().await;
     let worker = Arc::new(setjoin_gateway::workers::SessionDenylist::new(
-        setjoin_pg::workers::WorkerDatabase::new(&db.dsn).unwrap(),
+        setjoin_pg::WorkerPool::from_dsn(&db.dsn, 2).unwrap(),
     ));
     let e = env_with_denylist(&db, Some(worker.clone())).await;
     let result = std::panic::AssertUnwindSafe(async {

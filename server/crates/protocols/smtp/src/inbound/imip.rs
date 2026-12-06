@@ -1,6 +1,6 @@
 //! Best-effort post-commit iMIP. Calendar business transactions stay in reducers.
 use serde_json::json;
-use setjoin_pg::{workers::WorkerConnection, Type};
+use setjoin_pg::{Type, WorkerPool};
 
 pub(crate) struct Transport<'a> {
     pub envelope: &'a str,
@@ -30,7 +30,7 @@ fn equal(a: &str, b: &str) -> bool {
 }
 pub(crate) async fn process(
     pipeline: &super::Pipeline,
-    conn: &WorkerConnection,
+    pool_db: &WorkerPool,
     msg: &[u8],
     transport: Transport<'_>,
 ) {
@@ -52,13 +52,13 @@ pub(crate) async fn process(
             let Some((_, domain)) = to.rsplit_once('@') else {
                 continue;
             };
-            if conn
-                .query(
-                    "SELECT id FROM domains WHERE lower(name)=lower($1)",
-                    &[(&domain, Type::TEXT)],
-                )
-                .await
-                .is_ok_and(|r| !r.is_empty())
+            if crate::worker_query(
+                pool_db,
+                "SELECT id FROM domains WHERE lower(name)=lower($1)",
+                &[(&domain, Type::TEXT)],
+            )
+            .await
+            .is_ok_and(|r| !r.is_empty())
             {
                 recipient = to;
                 break;
@@ -66,7 +66,7 @@ pub(crate) async fn process(
         }
         let Some((v, content)) = pipeline
             .smime_checked(
-                conn,
+                pool_db,
                 recipient,
                 transport.from,
                 if crate::mutants::on("inbound-imip-lossy-signed-content") {
@@ -86,7 +86,7 @@ pub(crate) async fn process(
         if v.status != "valid" {
             return;
         }
-        let scope = scope(conn, &v.anchor).await;
+        let scope = scope(pool_db, &v.anchor).await;
         verified_bytes = content;
         smime = Some((v, scope));
     }
@@ -119,17 +119,17 @@ pub(crate) async fn process(
             s @ ("accepted" | "tentative" | "declined") => s,
             _ => "needs-action",
         };
-        let _ = conn
-            .query(
-                "SELECT calendar_process_itip_reply($1,$2,$3,$4,0,NULL)",
-                &[
-                    (&event.uid, Type::TEXT),
-                    (&email, Type::TEXT),
-                    (&name, Type::TEXT),
-                    (&status, Type::TEXT),
-                ],
-            )
-            .await;
+        let _ = crate::worker_query(
+            pool_db,
+            "SELECT calendar_process_itip_reply($1,$2,$3,$4,0,NULL)",
+            &[
+                (&event.uid, Type::TEXT),
+                (&email, Type::TEXT),
+                (&name, Type::TEXT),
+                (&status, Type::TEXT),
+            ],
+        )
+        .await;
         return;
     }
     if method == "CANCEL" {
@@ -145,7 +145,8 @@ pub(crate) async fn process(
         let mut mailbox = 0i64;
         if recurrence.is_some() {
             for to in transport.recipients {
-                if let Some((mb_id, _)) = crate::delivery::resolve_recipient_mailbox(conn, to).await
+                if let Some((mb_id, _)) =
+                    crate::delivery::resolve_recipient_mailbox(pool_db, to).await
                 {
                     mailbox = mb_id;
                     break;
@@ -156,13 +157,16 @@ pub(crate) async fn process(
             }
         }
         let query = if recurrence.is_some() {
-            "SELECT ce.organizer_email,lower(d.name) FROM calendar_events ce JOIN calendars c ON c.id=ce.calendar_id JOIN mailboxes m ON m.id=c.mailbox_id LEFT JOIN domains d ON d.id=m.domain_id WHERE ce.uid=$1 AND c.mailbox_id=$2 AND ce.recurrence_override IS NULL LIMIT 1"
+            "SELECT ce.organizer_email,lower(d.name) FROM calendar_events ce JOIN calendars c ON c.id=ce.calendar_id JOIN mailboxes mb ON mb.id=c.mailbox_id LEFT JOIN domains d ON d.id=mb.domain_id WHERE ce.uid=$1 AND c.mailbox_id=$2 AND ce.recurrence_override IS NULL LIMIT 1"
         } else {
             "SELECT organizer_email,''::text FROM calendar_events WHERE uid=$1 AND status<>'cancelled' AND $2::bigint=0 LIMIT 1"
         };
-        let Ok(rows) = conn
-            .query(query, &[(&event.uid, Type::TEXT), (&mailbox, Type::INT8)])
-            .await
+        let Ok(rows) = crate::worker_query(
+            pool_db,
+            query,
+            &[(&event.uid, Type::TEXT), (&mailbox, Type::INT8)],
+        )
+        .await
         else {
             return;
         };
@@ -182,9 +186,9 @@ pub(crate) async fn process(
         let accepts = |domain: &str| dns || signed.is_some_and(|(_, s)| s.covers(domain));
         if let Some(recurrence)=recurrence {
    let domain=rows[0].get::<_,Option<String>>(1).unwrap_or_default();if !accepts(&domain){return}
-   let _=conn.query("SELECT rust_smtp_imip_cancel_occurrence($1,$2,$3,$4::text::timestamptz)",&[(&event.uid,Type::TEXT),(&mailbox,Type::INT8),(&db_organizer,Type::TEXT),(&recurrence,Type::TEXT)]).await;
-  } else if let Ok(domains)=conn.query("SELECT DISTINCT lower(d.name) FROM calendar_events ce JOIN calendars c ON c.id=ce.calendar_id JOIN mailboxes mb ON mb.id=c.mailbox_id JOIN domains d ON d.id=mb.domain_id WHERE ce.uid=$1 AND lower(ce.organizer_email)=lower($2) AND ce.status<>'cancelled'",&[(&event.uid,Type::TEXT),(&db_organizer,Type::TEXT)]).await {
-   for domain in domains {let domain:String=domain.get(0);if !accepts(&domain) {continue} let _=conn.query("SELECT calendar_process_itip_cancel($1,NULL,$2,$3)",&[(&event.uid,Type::TEXT),(&db_organizer,Type::TEXT),(&domain,Type::TEXT)]).await;}
+   let _=crate::worker_query(pool_db, "SELECT rust_smtp_imip_cancel_occurrence($1,$2,$3,$4::text::timestamptz)",&[(&event.uid,Type::TEXT),(&mailbox,Type::INT8),(&db_organizer,Type::TEXT),(&recurrence,Type::TEXT)]).await;
+  } else if let Ok(domains)=crate::worker_query(pool_db, "SELECT DISTINCT lower(d.name) FROM calendar_events ce JOIN calendars c ON c.id=ce.calendar_id JOIN mailboxes mb ON mb.id=c.mailbox_id JOIN domains d ON d.id=mb.domain_id WHERE ce.uid=$1 AND lower(ce.organizer_email)=lower($2) AND ce.status<>'cancelled'",&[(&event.uid,Type::TEXT),(&db_organizer,Type::TEXT)]).await {
+   for domain in domains {let domain:String=domain.get(0);if !accepts(&domain) {continue} let _=crate::worker_query(pool_db, "SELECT calendar_process_itip_cancel($1,NULL,$2,$3)",&[(&event.uid,Type::TEXT),(&db_organizer,Type::TEXT),(&domain,Type::TEXT)]).await;}
   }
         return;
     }
@@ -204,12 +208,12 @@ pub(crate) async fn process(
     } else {
         transport.to
     };
-    let Ok(rows) = conn
-        .query(
-            "SELECT rust_smtp_imip_request_gate($1::jsonb,$2)::text",
-            &[(&attendees, Type::TEXT), (&recipient, Type::TEXT)],
-        )
-        .await
+    let Ok(rows) = crate::worker_query(
+        pool_db,
+        "SELECT rust_smtp_imip_request_gate($1::jsonb,$2)::text",
+        &[(&attendees, Type::TEXT), (&recipient, Type::TEXT)],
+    )
+    .await
     else {
         return;
     };
@@ -259,16 +263,16 @@ pub(crate) async fn process(
         .filter(|v| *v != -62_135_596_800)
         .map(|v| timestamp(Some(v)));
     let obj = obj.to_string();
-    let _ = conn
-        .query(
-            "SELECT rust_smtp_imip_request_apply($1::jsonb,$2::jsonb,$3::text::timestamptz)",
-            &[
-                (&context, Type::TEXT),
-                (&obj, Type::TEXT),
-                (&recurrence, Type::TEXT),
-            ],
-        )
-        .await;
+    let _ = crate::worker_query(
+        pool_db,
+        "SELECT rust_smtp_imip_request_apply($1::jsonb,$2::jsonb,$3::text::timestamptz)",
+        &[
+            (&context, Type::TEXT),
+            (&obj, Type::TEXT),
+            (&recurrence, Type::TEXT),
+        ],
+    )
+    .await;
 }
 fn timestamp(value: Option<i64>) -> String {
     jiff::Timestamp::from_second(value.unwrap_or(-62_135_596_800))
@@ -403,12 +407,20 @@ fn smime_role(v: &super::smime::Verdict, scope: &Scope, role: &str, cancel: bool
             }
     })
 }
-async fn scope(conn: &WorkerConnection, anchor: &[u8]) -> Scope {
+async fn scope(pool_db: &WorkerPool, anchor: &[u8]) -> Scope {
     if anchor.is_empty() {
         return Scope::None;
     }
     let fp = setjoin_certificates::fingerprint(anchor);
-    let Ok(rows)=conn.query("SELECT coalesce(bool_or(t.domain_id IS NULL),false),coalesce(array_agg(DISTINCT lower(d.name)) FILTER(WHERE d.name IS NOT NULL),'{}') FROM smime_trust_anchors t LEFT JOIN domains d ON d.id=t.domain_id WHERE t.fingerprint=$1",&[(&fp,Type::TEXT)]).await else{return Scope::None};
+    let Ok(rows) = crate::worker_query(
+        pool_db,
+        "SELECT coalesce(bool_or(t.domain_id IS NULL),false),coalesce(array_agg(DISTINCT lower(d.name)) FILTER(WHERE d.name IS NOT NULL),'{}') FROM smime_trust_anchors t LEFT JOIN domains d ON d.id=t.domain_id WHERE t.fingerprint=$1",
+        &[(&fp, Type::TEXT)],
+    )
+    .await
+    else {
+        return Scope::None;
+    };
     if rows[0].get::<_, bool>(0) {
         return Scope::Unrestricted;
     }

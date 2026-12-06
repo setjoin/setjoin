@@ -924,6 +924,41 @@ async fn admin_write_and_sensitive_read_commit_core_audit_under_lean_policy_and_
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
+async fn worker_scan_delivers_rows_before_a_later_database_error() {
+    use futures_util::TryStreamExt;
+
+    let Some(fx) = setup_fixture("worker_stream_failure").await else {
+        return;
+    };
+    let pool = WorkerPool::from_dsn(&fx.worker_dsn, 1).unwrap();
+    let mut tx = pool.begin_repeatable_read_only().await.unwrap();
+    let mut rows = tx
+        .query_stream(
+            "SELECT i, repeat('x', 16384), 1 / (4 - i) FROM generate_series(1, 4) AS i",
+            &[],
+        )
+        .await
+        .unwrap();
+    for expected in 1..=3 {
+        assert_eq!(
+            rows.try_next().await.unwrap().unwrap().get::<_, i32>(0),
+            expected
+        );
+    }
+    let err = rows.try_next().await.unwrap_err();
+    assert_eq!(err.sqlstate.as_deref(), Some("22012"));
+    drop(rows);
+    tx.rollback().await.unwrap();
+    let mut next = pool.begin_repeatable_read_only().await.unwrap();
+    assert_eq!(
+        next.query("SELECT 7", &[]).await.unwrap()[0].get::<_, i32>(0),
+        7
+    );
+    next.commit().await.unwrap();
+    fx.cleanup().await;
+}
+
+#[tokio::test]
 async fn worker_pool_and_worker_tx_use_bypassrls_and_clear_tenant_gucs() {
     let Some(fx) = setup_fixture("worker_pool_bypassrls").await else {
         return;

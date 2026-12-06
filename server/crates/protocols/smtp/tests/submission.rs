@@ -138,7 +138,7 @@ async fn replay(corpus: &str) {
         }
         let blobs = Arc::new(auth_blobs::Blobs::default());
         let mut server = setjoin_smtp::Submission::new(
-            setjoin_pg::workers::WorkerDatabase::new(&db.dsn).unwrap(),
+            setjoin_pg::WorkerPool::from_dsn(db.worker_dsn(), 4).unwrap(),
         )
         .with_tx_factory(tx_factory(&db));
         if case["cert"] == true {
@@ -350,7 +350,7 @@ async fn unknown_and_disabled_accounts_spend_a_password_hash() {
         .await
         .unwrap();
     let server = Arc::new(
-        setjoin_smtp::Submission::new(setjoin_pg::workers::WorkerDatabase::new(&db.dsn).unwrap())
+        setjoin_smtp::Submission::new(setjoin_pg::WorkerPool::from_dsn(db.worker_dsn(), 4).unwrap())
             .with_tx_factory(tx_factory(&db))
             .with_starttls_files(fixture("server.pem"), fixture("server.p8"))
             .unwrap(),
@@ -430,7 +430,7 @@ async fn reauth_releases_previous_conn_tracker_slot() {
         .await
         .unwrap();
     let server = Arc::new(
-        setjoin_smtp::Submission::new(setjoin_pg::workers::WorkerDatabase::new(&db.dsn).unwrap())
+        setjoin_smtp::Submission::new(setjoin_pg::WorkerPool::from_dsn(db.worker_dsn(), 4).unwrap())
             .with_tx_factory(tx_factory(&db))
             .with_starttls_files(fixture("server.pem"), fixture("server.p8"))
             .unwrap()
@@ -554,7 +554,7 @@ async fn auth_plain_parsing_and_mail_from_reset() {
         .await
         .unwrap();
     let server = Arc::new(
-        setjoin_smtp::Submission::new(setjoin_pg::workers::WorkerDatabase::new(&db.dsn).unwrap())
+        setjoin_smtp::Submission::new(setjoin_pg::WorkerPool::from_dsn(db.worker_dsn(), 4).unwrap())
             .with_tx_factory(tx_factory(&db))
             .with_starttls_files(fixture("server.pem"), fixture("server.p8"))
             .unwrap(),
@@ -693,7 +693,7 @@ async fn totp_user_refuses_account_password_with_dummy_hash_and_accepts_app_pass
         .await
         .unwrap();
     let server = Arc::new(
-        setjoin_smtp::Submission::new(setjoin_pg::workers::WorkerDatabase::new(&db.dsn).unwrap())
+        setjoin_smtp::Submission::new(setjoin_pg::WorkerPool::from_dsn(db.worker_dsn(), 4).unwrap())
             .with_tx_factory(tx_factory(&db))
             .with_starttls_files(fixture("server.pem"), fixture("server.p8"))
             .unwrap(),

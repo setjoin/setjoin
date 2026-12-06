@@ -2,15 +2,15 @@
 use crate::common;
 use crate::drain_oracle;
 use crate::meet_peripherals;
+use common::webhook_receiver::{self as hooks, unguarded, Seen};
 use drain_oracle::{BoxError, GoTick};
 use serde_json::json;
 use setjoin_conformance::{fixture, harness::Db};
 use setjoin_gateway::mail_workers::{MailWork, MailboxLifecycle};
-use setjoin_pg::workers::WorkerDatabase;
-use common::webhook_receiver::{self as hooks, unguarded, Seen};
+use setjoin_pg::WorkerPool;
 const HMAC: &str = "gofree-mbox4-audit-hmac";
-fn worker_db(dsn: &str) -> Result<WorkerDatabase, BoxError> {
-    Ok(WorkerDatabase::new(dsn)?.with_audit_keys(String::new(), HMAC.into()))
+fn worker_db(dsn: &str) -> Result<WorkerPool, BoxError> {
+    Ok(WorkerPool::from_dsn(dsn, 2)?.with_audit_keys(String::new(), HMAC.into()))
 }
 fn settle(name: &str, observation: serde_json::Value, recording: bool) -> Result<(), BoxError> {
     if recording {
@@ -621,7 +621,12 @@ async fn mail_workers_webhook_delivery_tick() -> Result<(), BoxError> {
         settle("mail-workers-webhook-delivery", serde_json::Value::Object(obs), recording)
     }.await;
     let _ = hooks::clear(&owner).await;
-    owner.execute("DELETE FROM mailbox_lifecycle_operations WHERE actor_user_id=$1",&[&a.user]).await?;
+    owner
+        .execute(
+            "DELETE FROM mailbox_lifecycle_operations WHERE actor_user_id=$1",
+            &[&a.user],
+        )
+        .await?;
     fixture::remove(&owner, &a).await?;
     result
 }

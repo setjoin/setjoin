@@ -16,7 +16,7 @@ pub use setjoin_directory_sync::ad::config::{
     decrypt_env_password, enabled_from_env, resolve_ad_config, EnvConfig,
 };
 use setjoin_directory_sync::ldap::{new_uuid, SyncResult};
-use setjoin_pg::workers::WorkerDatabase;
+use setjoin_pg::WorkerPool;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Notify;
@@ -27,7 +27,7 @@ pub const SOURCE_KEY: &str = "legacy:ad";
 #[derive(Clone)]
 pub struct AdWorker {
     pub client: AdClient,
-    pub db: WorkerDatabase,
+    pub db: WorkerPool,
     pub interval_min: i64,
     /// Lease owner for the pipeline; stable for the worker's life.
     pub instance: String,
@@ -40,7 +40,7 @@ pub struct Loaded {
 }
 
 pub struct AdRuntime {
-    pub db: WorkerDatabase,
+    pub db: WorkerPool,
     codec: tokio::sync::OnceCell<Option<Arc<ConfigSecretCodec>>>,
     from_env: bool,
     enabled: bool,
@@ -55,7 +55,7 @@ pub struct AdRuntime {
 impl AdRuntime {
     /// Secrets keyed from the process environment, the system resolver, and the
     /// startup settings from `AD_SYNC_*`.
-    pub fn from_env(db: WorkerDatabase) -> Self {
+    pub fn from_env(db: WorkerPool) -> Self {
         Self {
             db,
             codec: tokio::sync::OnceCell::new(),
@@ -69,7 +69,7 @@ impl AdRuntime {
     }
 
     pub fn with_parts(
-        db: WorkerDatabase,
+        db: WorkerPool,
         codec: Option<Arc<ConfigSecretCodec>>,
         enabled: bool,
         env: EnvConfig,
@@ -330,7 +330,7 @@ mod tests {
         .expect("client");
         let worker = AdWorker {
             client,
-            db: WorkerDatabase::new("postgres://localhost/mailserver_test").expect("db"),
+            db: WorkerPool::from_dsn("postgres://localhost/mailserver_test", 1).expect("db"),
             interval_min: 15,
             instance: "00000000-0000-0000-0000-000000000001".into(),
             source_key: SOURCE_KEY.into(),

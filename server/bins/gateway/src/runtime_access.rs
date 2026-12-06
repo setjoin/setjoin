@@ -14,10 +14,7 @@ use setjoin_conditional_access::policy::{
     eval::{text, Context, Engine},
     store,
 };
-use setjoin_pg::{
-    workers::{DirectListener, WorkerDatabase},
-    ScopedExecutor, Type,
-};
+use setjoin_pg::{workers::DirectListener, ScopedExecutor, Type, WorkerPool};
 use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
 use tokio::sync::{watch, Mutex};
 
@@ -88,7 +85,7 @@ impl<T: RuntimeGate + ?Sized> RuntimeGate for Arc<T> {
 pub struct RuntimeAccess<K: KeySource + 'static> {
     exec: ScopedExecutor,
     worker: Option<ScopedExecutor>,
-    worker_db: Option<WorkerDatabase>,
+    worker_db: Option<WorkerPool>,
     keys: Arc<K>,
     issuer: String,
     attachment_secret: Vec<u8>,
@@ -141,7 +138,7 @@ impl<K: KeySource + 'static> RuntimeAccess<K> {
         self.limited_web_hook = hook;
         self
     }
-    pub fn with_workers(mut self, exec: ScopedExecutor, db: WorkerDatabase) -> Self {
+    pub fn with_workers(mut self, exec: ScopedExecutor, db: WorkerPool) -> Self {
         self.sessions = Some(Arc::new(crate::workers::SessionDenylist::new(db.clone())));
         self.own_sessions = true;
         if let Some(dev) = self.device.take() {

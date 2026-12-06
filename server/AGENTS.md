@@ -41,6 +41,7 @@ Canonical Rust server workspace for Setjoin (Go-free spec `#25` completed; Go se
 - Oracle adequacy gate and coverage: [DOX.md](DOX.md#oracle-adequacy).
 - Historical Go-deletion rehearsal (#141, retired `#142`, [ARCH-031](../docs/adr/ARCH-031-go-is-deleted.md)): [DOX.md](DOX.md#go-deletion-rehearsal-141); `scripts/dev/test-samlacs-mutants.py` stays in CI `roots` (`REQUIRE_DB=1`).
 - `setjoin-pg` DB tests (`crates/pg/tests/db_scope.rs`) require `TEST_DB_DSN`/`DB_DSN`, `DB_APP_DSN` (`setjoin_app`), and `DB_WORKER_DSN` (`setjoin_worker`, Release N+1 `#547`); absent → `SETJOIN-PG-DB-SKIP`, `REQUIRE_DB=1` → FAIL.
+- Runtime cron, blob GC and recovery use supervisor schedule leases and the dedicated worker pool.
 - `crates/pg/tests/workers.rs` and `bins/gateway/tests/workers.rs` cover cron/interval scheduling, locks, cancellation, and denylist oracle.
 - Conformance, JMAP DB tests, guard self-test, gateway coverage, RP07/stalled-read, and image qualification: [DOX.md](DOX.md#conformance-and-jmap-db-tests), [DOX.md](DOX.md#verification-detail), [DOX.md](DOX.md#manual-evidence-and-image-qualification).
 - `bins/gateway/tests/jmap_db.rs` verifies shared authz ignores request-supplied identity/scope and enforces guest belts.

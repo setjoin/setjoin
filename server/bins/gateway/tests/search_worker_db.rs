@@ -16,7 +16,6 @@ use setjoin_gateway::supervisor::search_worker::{
     ObjectStoreByteReader, SearchEdiscoveryConsumer, SearchExtractConsumer, SearchIndexConsumer,
     SearchPurgeConsumer, WorkerPoolSearchDb,
 };
-use setjoin_pg::workers::WorkerDatabase;
 use setjoin_pg::WorkerPool;
 use setjoin_search::{
     enqueue_outbox, extract_bytes, CandidateQuery, ContentExtractionService, ContentExtractor,
@@ -602,8 +601,7 @@ async fn workqueue_extract_index_continuation_fence_lease_loss_and_blob_gc_e2e()
         .await
         .expect("seed orphan");
 
-    let db = WorkerDatabase::from_dsns(&dsn, Some(&worker_dsn)).expect("worker db");
-    let gc = BlobGcWorker::new(db, Arc::clone(&store))
+    let gc = BlobGcWorker::new(pool.clone(), Arc::clone(&store))
         .with_mode(GcMode::Live)
         .with_worm_config(setjoin_gateway::blob_retention::Config::Off);
     let tick = gc.tick().await.expect("blob gc live tick");

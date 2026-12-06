@@ -1,7 +1,7 @@
 # Enabled inbound security pipeline (#526)
 
 Parent: [SMTP](../../DOX.md). The listener owns SMTP intake; inbound delivery runs
-cross-tenant on `WorkerDatabase`, with every recipient/user resolved server-side.
+cross-tenant on `WorkerPool`, with every recipient/user resolved server-side.
 No sender-supplied mailbox/user identifier grants authority. Go runtime is frozen;
 only tagged recording adapters change.
 

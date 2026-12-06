@@ -375,8 +375,9 @@ async fn init_in_process_auth(
     };
 
     let auth_runtime = if shared_runtime {
-        let tasks = setjoin_threat::RuntimeTasks::new(&config.dsn, config.worker_dsn.as_deref())
-            .map_err(|e| e.to_string())?;
+        let tasks =
+            setjoin_threat::RuntimeTasks::new(config.worker_dsn.as_deref().unwrap_or_default())
+                .map_err(|e| e.to_string())?;
         eprintln!("auth-runtime armed: feed=30m token_gc=1m");
         Some(tasks)
     } else {
@@ -528,21 +529,15 @@ pub async fn run_subsystems(
         // `--subsystems=auth` mode using the resolved auth/YAML config DSN so
         // session_revoke / identity_link intents are never stranded even on
         // YAML-only setups when `workers` is stopped or on another host.
-        let resolved_dsn = if !auth.config_dsn.is_empty() {
-            Some(auth.config_dsn.clone())
-        } else {
-            let s = configuration.startup_settings().string("db.dsn");
-            (!s.is_empty()).then_some(s)
-        };
         let resolved_worker = auth.config_worker_dsn.clone().or_else(|| {
             let s = configuration.startup_settings().string("db.worker_dsn");
             (!s.is_empty()).then_some(s)
         });
-        let auth_notify_drain = resolved_dsn
-            .and_then(|dsn| {
-                setjoin_pg::workers::WorkerDatabase::from_dsns(&dsn, resolved_worker.as_deref())
-                    .ok()
-            })
+        let auth_notify_drain = resolved_worker
+            .as_deref()
+            .map(|dsn| setjoin_pg::WorkerPool::from_dsn(dsn, 4))
+            .transpose()
+            .map_err(|e| format!("open notify worker pool: {e}"))?
             .map(|db| {
                 let stop = shutdown.clone();
                 let worker = setjoin_gateway::notify_drain::NotifyIntentDrain::new(db);
@@ -685,20 +680,6 @@ pub async fn run_subsystems(
                 .ok()
                 .filter(|s| !s.is_empty())
         });
-    if !subsystems.workers {
-        if let Some(dsn) = resolved_dsn.as_ref() {
-            if let Ok(db) =
-                setjoin_pg::workers::WorkerDatabase::from_dsns(dsn, resolved_worker.as_deref())
-            {
-                let stop = shutdown.clone();
-                let drainer = setjoin_gateway::notify_drain::NotifyIntentDrain::new(db);
-                extra_tasks.push(tokio::spawn(async move {
-                    drainer.run_until(stop.cancelled_owned()).await;
-                }));
-            }
-        }
-    }
-
     let enc_key = std::env::var("DB_ENCRYPTION_KEY").unwrap_or_default();
     let hmac_key = std::env::var("AUDIT_HMAC_KEY").unwrap_or_default();
     let pool_size = || {
@@ -720,6 +701,15 @@ pub async fn run_subsystems(
             })
         })
         .transpose()?;
+    if !subsystems.workers {
+        if let Some(pool) = injected_worker_pool.clone() {
+            let stop = shutdown.clone();
+            let drainer = setjoin_gateway::notify_drain::NotifyIntentDrain::new(pool);
+            extra_tasks.push(tokio::spawn(async move {
+                drainer.run_until(stop.cancelled_owned()).await;
+            }));
+        }
+    }
     let injected_tx_factory = if let Some(dsn) = resolved_dsn
         .as_deref()
         .filter(|_| subsystems.http || subsystems.protocols)
@@ -749,13 +739,6 @@ pub async fn run_subsystems(
     } else {
         None
     };
-    let schedule_leases = !matches!(
-        std::env::var("SETJOIN_SCHEDULE_LEASES")
-            .ok()
-            .as_deref()
-            .map(str::trim),
-        Some("off" | "false" | "0")
-    );
     let options = RuntimeOptions {
         subsystems,
         auth_authority,
@@ -772,8 +755,6 @@ pub async fn run_subsystems(
         boot_posture,
         always_run_notify_drain: subsystems.workers,
         enable_work_queue: false,
-        use_schedule_leases: subsystems.workers && schedule_leases,
-        require_worker_bypassrls: subsystems.workers,
         tx_factory: injected_tx_factory,
         worker_pool: injected_worker_pool,
     };

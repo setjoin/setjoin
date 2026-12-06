@@ -4,10 +4,7 @@
 use futures_util::{future::BoxFuture, stream::FuturesUnordered, StreamExt};
 use serde_json::{json, Value};
 use setjoin_mime as mime;
-use setjoin_pg::{
-    workers::{WorkerConnection, WorkerDatabase},
-    Type,
-};
+use setjoin_pg::{Type, WorkerPool, WorkerSkipGuc};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
@@ -15,7 +12,7 @@ use std::sync::Arc;
 /// precedence as `deliver()`: alias -> direct mailbox -> domain catch-all
 /// (#271 item 6, #325 item 3).
 pub(crate) async fn resolve_recipient_mailbox(
-    conn: &WorkerConnection,
+    db: &WorkerPool,
     to: &str,
 ) -> Option<(i64, Option<i64>)> {
     for sql in [
@@ -29,7 +26,7 @@ pub(crate) async fn resolve_recipient_mailbox(
          WHERE lower(d.name)=lower(split_part($1,'@',2)) \
          AND mailbox_lifecycle_delivery_mode(m.id)<>'rejecting' LIMIT 1",
     ] {
-        if let Ok(rows) = conn.query(sql, &[(&to, Type::TEXT)]).await {
+        if let Ok(rows) = crate::worker_query(db, sql, &[(&to, Type::TEXT)]).await {
             if let Some(row) = rows.first() {
                 if let Ok(mb_id) = row.try_get::<_, i64>(0) {
                     let user_id = row.try_get::<_, Option<i64>>(1).ok().flatten();
@@ -76,7 +73,7 @@ pub(crate) struct Delivery {
     pub inbound: Arc<crate::inbound::Pipeline>,
     pub recipients: Vec<String>,
     pub spf: &'static str,
-    pub db: Option<WorkerDatabase>,
+    pub db: Option<WorkerPool>,
     pub features: DeliveryFeatures,
     pub events: Option<Arc<dyn DeliveryEvents>>,
     pub blobs: Option<Arc<dyn RawBlobs>>,
@@ -174,47 +171,43 @@ impl Delivery {
             .db
             .as_ref()
             .ok_or("SMTP worker database is not configured")?;
-        let conn = db.connect_session().await.map_err(|e| e.to_string())?;
-        conn.batch("BEGIN").await?;
+        let mut tx = db
+            .begin_read_write_bounded(std::time::Duration::from_secs(30))
+            .await
+            .map_err(|_| Failure::Other)?;
         let mut raw_refs: Vec<&str> = prepared.iter().map(|p| p.raw_ref.as_str()).collect();
         raw_refs.sort_unstable();
         raw_refs.dedup();
         for raw_ref in raw_refs {
-            if let Err(err) = conn
+            if tx
                 .query(
                     "SELECT pg_catalog.pg_advisory_xact_lock_shared(public.blob_gc_lock_key($1))",
                     &[(&raw_ref, Type::TEXT)],
                 )
                 .await
+                .is_err()
             {
-                let _ = conn.batch("ROLLBACK").await;
-                return Err(err.into());
+                let _ = tx.rollback().await;
+                return Err(Failure::Other);
             }
         }
         let features = &self.features;
-        for (name, enabled) in [
-            ("app.skip_rules", features.rules),
-            ("app.skip_vacation", features.vacation),
-            ("app.skip_journaling", features.journaling),
-            ("app.skip_retention", features.retention),
-            ("app.skip_fts", features.full_text_search),
-            ("app.skip_audit", features.audit),
+        for (guc, enabled) in [
+            (WorkerSkipGuc::Rules, features.rules),
+            (WorkerSkipGuc::Vacation, features.vacation),
+            (WorkerSkipGuc::Journaling, features.journaling),
+            (WorkerSkipGuc::Retention, features.retention),
+            (WorkerSkipGuc::Fts, features.full_text_search),
+            (WorkerSkipGuc::Audit, features.audit),
             (
-                "app.skip_external_sender_first_time",
+                WorkerSkipGuc::ExternalSenderFirstTime,
                 features.external_first_time,
             ),
         ] {
-            if !enabled || name == "app.skip_fts" {
-                let value = if enabled { "false" } else { "true" };
-                if let Err(err) = conn
-                    .query(
-                        "SELECT set_config($1,$2,true)",
-                        &[(&name, Type::TEXT), (&value, Type::TEXT)],
-                    )
-                    .await
-                {
-                    let _ = conn.batch("ROLLBACK").await;
-                    return Err(err.into());
+            if !enabled || guc == WorkerSkipGuc::Fts {
+                if tx.set_skip_guc(guc, !enabled).await.is_err() {
+                    let _ = tx.rollback().await;
+                    return Err(Failure::Other);
                 }
             }
         }
@@ -228,7 +221,7 @@ impl Delivery {
         let mut committed = Vec::with_capacity(prepared.len());
         for p in prepared {
             let rows = if !p.condemned.is_empty() || p.moderation {
-                conn.query_detailed(
+                tx.query(
                     "SELECT message_id,subject_user_id,subject_mailbox_id,publication_enrolled,outcome \
                      FROM rust_smtp_inbound_security($1::jsonb,$2,$3,$4,convert_from($5::bytea,'UTF8'))",
                     &[
@@ -242,7 +235,7 @@ impl Delivery {
                 .await
                 .map_err(Failure::Database)
             } else {
-                conn.query_detailed(
+                tx.query(
                     "SELECT message_id,subject_user_id,subject_mailbox_id,publication_enrolled,'delivered'::text \
                      FROM smtp_inbound_deliver($1::jsonb,$2,$3)",
                     &[(&p.params, Type::TEXT), (&p.from, Type::TEXT), (&p.to, Type::TEXT)],
@@ -253,12 +246,12 @@ impl Delivery {
             let rows = match rows {
                 Ok(rows) => rows,
                 Err(err) => {
-                    let _ = conn.batch("ROLLBACK").await;
+                    let _ = tx.rollback().await;
                     return Err(err);
                 }
             };
             let Some(row) = rows.first() else {
-                let _ = conn.batch("ROLLBACK").await;
+                let _ = tx.rollback().await;
                 return Err(Failure::Other);
             };
             let outcome = row
@@ -266,11 +259,11 @@ impl Delivery {
                 .unwrap_or_else(|_| "deferred".to_owned());
             match outcome.as_str() {
                 "rejected" => {
-                    let _ = conn.batch("ROLLBACK").await;
+                    let _ = tx.rollback().await;
                     return Err(Failure::GroupRejected);
                 }
                 "deferred" => {
-                    let _ = conn.batch("ROLLBACK").await;
+                    let _ = tx.rollback().await;
                     return Err(Failure::Other);
                 }
                 _ => {}
@@ -284,7 +277,7 @@ impl Delivery {
             });
         }
         // Never acknowledge a lost commit. Connection drop rolls back pre-commit errors.
-        conn.batch("COMMIT").await?;
+        tx.commit().await.map_err(|_| Failure::Other)?;
         for item in committed {
             let p = item.prepared;
             // Post-commit fence (#551): if an orphan cleaner raced between initial PUT and
@@ -315,7 +308,7 @@ impl Delivery {
             if item.delivered_id.is_some() {
                 crate::inbound::imip::process(
                     &self.inbound,
-                    &conn,
+                    db,
                     &p.body_message,
                     crate::inbound::imip::Transport {
                         envelope: &p.from,
@@ -408,13 +401,12 @@ impl Delivery {
                 .map_err(|_| "randomness unavailable")?;
             message_id = format!("<{}@mailserver>", hex(&id))
         }
-        let conn = db.connect_session().await.map_err(|e| e.to_string())?;
         let enabled = |key: &str| self.flags.as_ref().is_some_and(|f| f.enabled(key));
-        let resolved_rcpt = resolve_recipient_mailbox(&conn, to).await;
+        let resolved_rcpt = resolve_recipient_mailbox(db, to).await;
         let resolved_mailbox_id = resolved_rcpt.map_or(0, |(mb, _)| mb);
         let resolved_user_id = resolved_rcpt.and_then(|(_, u)| u);
         let smime = if enabled("feature.smime_verify") && !crate::mutants::on("inbound-no-smime") {
-            self.inbound.smime(&conn, to, &sender, &message, true).await
+            self.inbound.smime(db, to, &sender, &message, true).await
         } else {
             None
         };
@@ -423,7 +415,7 @@ impl Delivery {
         let (phish, evidence) = self
             .inbound
             .phish(
-                &conn,
+                db,
                 self.flags.as_deref(),
                 resolved_mailbox_id,
                 &sender_name,
@@ -450,22 +442,22 @@ impl Delivery {
             external = if let Some((_, domain)) =
                 sender.rsplit_once('@').filter(|(_, d)| !d.is_empty())
             {
-                conn.query("SELECT NOT EXISTS(SELECT 1 FROM domains WHERE is_local=TRUE AND lower(name)=lower($1))", &[(&domain, Type::TEXT)]).await
+                crate::worker_query(db, "SELECT NOT EXISTS(SELECT 1 FROM domains WHERE is_local=TRUE AND lower(name)=lower($1))", &[(&domain, Type::TEXT)]).await
                     .ok().and_then(|r| r.first().map(|r| r.get::<_, bool>(0))).unwrap_or(false)
             } else {
                 true
             };
             if external && !sender_name.is_empty() && enabled("feature.external_sender_name_spoof")
             {
-                spoof = conn
-                    .query(
-                        "SELECT EXISTS(SELECT 1 FROM users WHERE lower(display_name)=lower($1))",
-                        &[(&sender_name, Type::TEXT)],
-                    )
-                    .await
-                    .ok()
-                    .and_then(|r| r.first().map(|r| r.get::<_, bool>(0)))
-                    .unwrap_or(false);
+                spoof = crate::worker_query(
+                    db,
+                    "SELECT EXISTS(SELECT 1 FROM users WHERE lower(display_name)=lower($1))",
+                    &[(&sender_name, Type::TEXT)],
+                )
+                .await
+                .ok()
+                .and_then(|r| r.first().map(|r| r.get::<_, bool>(0)))
+                .unwrap_or(false);
             }
         }
         let (mut spam_score, mut spam_symbols) = (0.0f64, Vec::<String>::new());
@@ -580,12 +572,12 @@ impl Delivery {
             && !crate::mutants::on("inbound-no-sandbox")
         {
             if let (Some(cape), Some((_, domain))) = (&self.inbound.sandbox, to.rsplit_once('@')) {
-                let rows = conn
-                    .query(
-                        "SELECT sandbox_enabled,sandbox_action FROM domains WHERE name=$1",
-                        &[(&domain, Type::TEXT)],
-                    )
-                    .await;
+                let rows = crate::worker_query(
+                    db,
+                    "SELECT sandbox_enabled,sandbox_action FROM domains WHERE name=$1",
+                    &[(&domain, Type::TEXT)],
+                )
+                .await;
                 if let Ok(rows) = rows {
                     if let Some(row) = rows.first().filter(|row| row.get::<_, bool>(0)) {
                         if let Some((malicious, name)) = cape.analyze(data).await {
@@ -673,12 +665,12 @@ impl Delivery {
         if let Some(user) = resolved_user_id {
             let mut listed = false;
             for (kind, symbol) in [("blocked", "USER_BLOCKED"), ("safe", "USER_SAFE")] {
-                let entries = conn
-                    .query(
-                        "SELECT EXISTS(SELECT 1 FROM user_sender_list WHERE user_id=$1 AND sender=$2 AND list_type=$3)",
-                        &[(&user, Type::INT8), (&sender, Type::TEXT), (&kind, Type::TEXT)],
-                    )
-                    .await;
+                let entries = crate::worker_query(
+                    db,
+                    "SELECT EXISTS(SELECT 1 FROM user_sender_list WHERE user_id=$1 AND sender=$2 AND list_type=$3)",
+                    &[(&user, Type::INT8), (&sender, Type::TEXT), (&kind, Type::TEXT)],
+                )
+                .await;
                 if entries.ok().is_some_and(|rows| {
                     rows.first()
                         .is_some_and(|r| r.try_get::<_, bool>(0).unwrap_or(false))

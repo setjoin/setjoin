@@ -16,16 +16,16 @@ pub use gate::{
 };
 pub use suppressed::note_suppressed_refusal;
 // Shared authentication runtime tasks and protocol threat admission (#420).
-use setjoin_pg::{workers::WorkerDatabase, Type};
+use setjoin_pg::{Type, WorkerPool};
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
 
 pub struct RuntimeTasks {
-    db: WorkerDatabase,
+    pool: WorkerPool,
 }
 impl RuntimeTasks {
-    pub fn new(request_dsn: &str, worker_dsn: Option<&str>) -> Result<Self, Error> {
+    pub fn new(worker_dsn: &str) -> Result<Self, Error> {
         Ok(Self {
-            db: WorkerDatabase::from_dsns(request_dsn, worker_dsn)?,
+            pool: WorkerPool::from_dsn(worker_dsn, 4).map_err(|e| e.0)?,
         })
     }
     /// Go's fixed-source HTTP refresh: gzip/system roots, then one atomic swap.
@@ -65,32 +65,62 @@ impl RuntimeTasks {
         if cidrs.is_empty() {
             return Ok(());
         }
-        self.db
-            .connect()
-            .await?
+        let mut tx = self
+            .pool
+            .begin_read_write()
+            .await
+            .map_err(|e| std::io::Error::other(e.message))?;
+        if let Err(err) = tx
             .query(
                 "SELECT rust_threat_feed_replace($1)",
                 &[(&cidrs, Type::TEXT_ARRAY)],
             )
-            .await?;
+            .await
+        {
+            let _ = tx.rollback().await;
+            return Err(std::io::Error::other(err.message).into());
+        }
+        tx.commit()
+            .await
+            .map_err(|e| std::io::Error::other(e.message))?;
         Ok(())
     }
     /// Independent Go autocommit statements; a broken first connection must
-    /// not prevent later pool calls from trying a fresh connection.
+    /// not prevent later pool calls from trying a fresh transaction.
     pub async fn cleanup_tick(&self) -> Result<(), Error> {
-        let rotated = async { self.db.connect().await?.execute("DELETE FROM oauth_tokens WHERE rotated_at IS NOT NULL AND rotated_at < now() - make_interval(secs => $1)", &[(&60_i64, Type::INT8)]).await.map_err(Error::from) }.await;
-        let oidc = async { self.db.connect().await?.execute("DELETE FROM oidc_tokens WHERE expires_at < now() - interval '5 minutes' AND (refresh_expires_at IS NULL OR refresh_expires_at < now()) AND (revoked_at IS NULL OR revoked_at < now() - interval '5 minutes')", &[]).await.map_err(Error::from) }.await;
-        let webauthn_replays = async {
-            self.db
-                .connect()
-                .await?
-                .execute(
-                    "SELECT rust_identity_webauthn_replays_prune($1)",
-                    &[(&3600_i32, Type::INT4)],
-                )
-                .await
-                .map_err(Error::from)
-        }
+        let exec_one =
+            |sql: &'static str, param: Option<(&'static (dyn setjoin_pg::ToSql + Sync), Type)>| async move {
+                let mut tx = self
+                    .pool
+                    .begin_read_write()
+                    .await
+                    .map_err(|e| std::io::Error::other(e.message))?;
+                let res = match param {
+                    Some(p) => tx.execute(sql, &[p]).await,
+                    None => tx.execute(sql, &[]).await,
+                };
+                if let Err(err) = res {
+                    let _ = tx.rollback().await;
+                    return Err(Error::from(std::io::Error::other(err.message)));
+                }
+                tx.commit()
+                    .await
+                    .map_err(|e| Error::from(std::io::Error::other(e.message)))
+            };
+        let rotated = exec_one(
+            "DELETE FROM oauth_tokens WHERE rotated_at IS NOT NULL AND rotated_at < now() - make_interval(secs => $1)",
+            Some((&60_i64, Type::INT8)),
+        )
+        .await;
+        let oidc = exec_one(
+            "DELETE FROM oidc_tokens WHERE expires_at < now() - interval '5 minutes' AND (refresh_expires_at IS NULL OR refresh_expires_at < now()) AND (revoked_at IS NULL OR revoked_at < now() - interval '5 minutes')",
+            None,
+        )
+        .await;
+        let webauthn_replays = exec_one(
+            "SELECT rust_identity_webauthn_replays_prune($1)",
+            Some((&3600_i32, Type::INT4)),
+        )
         .await;
         rotated?;
         oidc?;

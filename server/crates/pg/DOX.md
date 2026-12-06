@@ -56,15 +56,14 @@ an operator command. Driver tasks are aborted when a connection is dropped.
     under current scope; the receipt must commit with the command. Lookup waits
     for the operation lock, then reads at READ COMMITTED; timeout is an error.
     Operation IDs must be unique per command attempt.
-    `workers::WorkerDatabase` opens worker-credential connections and holds
-    Go's `cron:scheduler-single-flight` advisory lock on a dedicated backend
-    until the lease is released or the backend dies. Session-affine connections
-    are required for this lock; it must not use the request transaction pool.
-    `try_cron_task_lock(name)` takes the separate `cron-task:<name>` lock for
-    per-task cron handover (#365); `run_cron_statement(&'static str)` runs one
-    fixed reducer statement like Go's cron executor (audit keys when set).
-    Worker connections use `DB_WORKER_DSN` when set, otherwise `DB_DSN`;
-    `workers::DirectListener` takes a separate explicit direct DSN for LISTEN.
+    Large storage inventories and chat exports stream SELECT results through
+    `WorkerTx::query_stream`. The stream borrows the transaction through the last row
+    and reports database errors after previously delivered rows.
+    Background workers use the feature-gated `WorkerPool` on `DB_WORKER_DSN`.
+    `WorkerTx` applies audit keys transaction-locally. SMTP's single-statement
+    operations use the pooled unnamed protocol. A migration job holds its
+    session advisory lock on a dedicated worker backend. `workers::DirectListener`
+    takes the separate direct DSN for LISTEN.
 
 ## Disaster recovery (#355)
 
@@ -75,10 +74,8 @@ surface is local-owner-only; HTTP callers cannot invoke it. No user authority is
 inferred from a request or from the archive. Archive ownership/grants are retained
 by external pg_restore against the provisioned standard roles.
 
-`workers::WorkerConnection` exposes the same unnamed query protocol through a
-WorkerDatabase-selected credential. Backup uses it for explicitly global live-blob
-and config inventories and operator run bookkeeping; no tenant HTTP adapter can
-obtain this connection from request fields.
+Backup uses `WorkerPool` for global live-blob and configuration inventories
+and run bookkeeping.
 
 Operator recovery snapshots use a dedicated owner connection and a read-only
 repeatable-read transaction. The exported snapshot remains alive until external
@@ -144,7 +141,7 @@ atomic mailbox/user deletion. This also removes membership UID-ledger children,
 so subsequent standalone CLI dump/restore sees a valid schema and dataset.
 Provisioning's receipt ownership footer tolerates the loader's pre-baseline pass.
 
-`WorkerDatabase::with_audit_keys` uses that same named allowlist for recovery
+`WorkerPool::with_audit_keys` uses that same named allowlist for recovery
 expiration's core audit. Keys are trusted worker deployment configuration;
 expiration commits before selecting/deleting cleanup objects, matching Go's
 separate transactions. No request role or mailbox is fabricated for a worker.
@@ -188,7 +185,7 @@ calendar meanings, as Go does. Only a known classified code may use a structured
 remediation. Synthetic failures set `hint: None`; existing Blobs/JMAP literals
 only receive that mechanical field addition and keep their behavior/contracts.
 
-`WorkerDatabase::guest_expire_due` (#272) invokes only the canonical bounded
+The pooled guest worker (#272) invokes only the canonical bounded
 expiry reducer, using trusted transaction-local audit keys and the worker DSN.
 The recorded guest-worker expiry tick compares its full committed effects with
 Go while admission is OFF. No request/mailbox identity is fabricated.

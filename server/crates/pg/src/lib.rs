@@ -72,7 +72,7 @@ pub use capability::{
 #[cfg(any(feature = "mint", feature = "worker-pool"))]
 pub use capability::{AdminWorkerPool, PreAuthReadTx};
 #[cfg(feature = "worker-pool")]
-pub use capability::{WorkerPool, WorkerTx};
+pub use capability::{WorkerPool, WorkerRowStream, WorkerSkipGuc, WorkerTx};
 pub use command::{
     lookup_command, lookup_operation, operation_hex, run_receipted_command, run_receipted_effect,
     OperationLookup, ReceiptCommand,

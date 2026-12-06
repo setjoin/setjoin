@@ -70,7 +70,7 @@ async fn inbound_badges_follow_the_shared_trust_listener_cache() {
     }));
     let smtp = Arc::new(
         setjoin_smtp::Server::new()
-            .with_database(setjoin_pg::workers::WorkerDatabase::new(&db.dsn).unwrap())
+            .with_database(setjoin_pg::WorkerPool::from_dsn(&db.dsn, 8).unwrap())
             .with_flags(Arc::new(Flags))
             .with_inbound_config(setjoin_smtp::inbound::Config {
                 trust_cache: cache.clone(),

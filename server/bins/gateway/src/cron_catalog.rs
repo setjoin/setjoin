@@ -1,13 +1,9 @@
 //! The Rust cron catalog: frozen Go's `AllTasks()` (`mailserver/internal/cron/tasks.go`)
 //! plus Rust-only maintenance tasks (`prune-rust-operation-receipts`, #473).
 //!
-//! Frozen Go tasks run one fixed statement through
-//! `WorkerDatabase::run_cron_statement`, exactly as Go's executor runs it. The
-//! statements are copied verbatim, including the three `system_config` COALESCE
-//! calls and the inline `prune-bulk-role-jobs` DELETE; the reducers stay the
-//! business authority. Schedules and timeouts live in `workers::task_spec`.
-//! A task runs in Rust only when it is registered through
-//! `CronScheduler::register_transferred` (per-task advisory lock).
+//! The supervisor registers configured catalog tasks as durable schedules.
+//! Each task keeps its fixed SQL, credential, schedule and deadline. The legacy
+//! advisory-lock adapter below remains available to migration parity tests.
 use crate::workers::{Action, CronScheduler, WorkerError};
 use setjoin_pg::workers::WorkerDatabase;
 use std::sync::Arc;

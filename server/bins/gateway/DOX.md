@@ -20,21 +20,18 @@ business logic: `src/routes.rs` installs local adapters only after parity;
 a route that cannot handle a whole request forwards it to Go. Env:
 `src/main.rs`. Socket activation: [DOX.md](../../DOX.md#socket-activation).
 See [route budgets](../../DOX.md#rate-limits-and-threat).
-`src/workers.rs` provides the cron scheduler: families explicitly register
-their own task callbacks by frozen Go task name, schedule and timeout; no
-cron task transfers merely by being present in the catalog, and the
-executable starts only tasks named `RUST_WORKERS_ON=cron:<task>` (see
-[cron handover](../../DOX.md#cron-handover-per-task-locks)). Checks every second,
-catches up missed cron minutes, and cancels and joins work on lock loss or
-shutdown. With `setjoind` schedule leases enabled, `ScheduleRunner` registers configured
-cron tasks and automatically drains expired operation receipts in batches of 5,000.
+`WorkerSupervisor` runs periodic jobs through `ScheduleRunner`. A worker-bearing
+process registers the selected `RUST_WORKERS_ON=cron:<task>` entries in
+`worker_schedules`. Competing processes claim due tasks with `SKIP LOCKED` and
+renew their leases while a task runs. The scheduler drains expired operation
+receipts in batches of 5,000 when cron entries are configured.
 Explicit `chat-unfurl-reap` and `mail-recovery-cleanup` entries run hourly on the
 supervisor's worker pool. Task failures during shutdown grace and a deadline that interrupts supervisor settlement propagate to the process exit status. The work-queue promoter takes precedence for
 `dispatch-scheduled-actions` when active.
 `RUST_WORKERS_ON=session-denylist-refresh` starts the Rust refresh/cache
 and direct listener in the gateway for the shared protocol-session registry. HTTP runtime
 admission (#405) always has a process-local cache; it reuses this explicitly configured
-cache or starts its own copy when the flag is unset. Its cross-tenant reads use `DB_WORKER_DSN` (fallback `DB_DSN`), and LISTEN
+cache or starts its own copy when the flag is unset. Its cross-tenant reads use `DB_WORKER_DSN`, and LISTEN
 requires `DB_DIRECT_DSN`. HTTP CAE refuses a cold cache locally and positive revocations
 are authoritative even with CAE OFF. Adapter-only tests retain the older cold-cache seam;
 production routes also retain their existing per-request DB check.
@@ -116,7 +113,7 @@ The MAM slice (#311) also defaults ON through this adapter after its recorded or
 `RUST_WORKERS_ON=notify-intent-drain` and `RUST_WORKERS_ON=push-intent-drain`
 (`src/notify_drain.rs`, `src/push_drain.rs`) take Go's two foundation queue
 drains. Each refuses to start unless `GO_WORKERS_OFF` lists the same name, uses
-only `DB_WORKER_DSN` (fallback `DB_DSN`; the queues are cross-tenant) and drains
+only `DB_WORKER_DSN` for these cross-tenant queues and drains
 until `GO_WORKERS_OFF` is lifted. They are not process-local: leave neither Go
 copy on beside the Rust one.
 
@@ -168,8 +165,7 @@ connection is down, cache cleared on reconnect (`tests/smime_trust_reconnect.rs`
   guest digest (per-guest transaction spanning the object-store write and the
   `outbound_queue` insert). Payload JSON is built with Go's key order and
   HTML-escaping; the digest `%q` is a `strconv.Quote` port. Device tokens decrypt
-  in SQL, so `DB_ENCRYPTION_KEY`/`AUDIT_HMAC_KEY` set the session GUCs
-  (`WorkerDatabase::connect_session`). Provider transports and capability-URL
+  in SQL, so `DB_ENCRYPTION_KEY`/`AUDIT_HMAC_KEY` configure transaction-local worker GUCs. Provider transports and capability-URL
   scrubbing stay in `crates/push`; the executable refuses without an object store.
   `HOSTNAME` (default `localhost`) feeds the digest sender and webmail URL; the
   gateway resolves the same YAML/environment value before worker wiring (#414).
@@ -267,8 +263,7 @@ conflicts.
 
 `RUST_WORKERS_ON=drive-maintenance` and `RUST_WORKERS_ON=drive-preview`
 (`src/drive_workers.rs`) take Go's two Drive loops. Each refuses to start unless
-`GO_WORKERS_OFF` lists the same name, uses `DB_WORKER_DSN` (fallback `DB_DSN`;
-every step is cross-tenant) and needs the object store (`S3_*`), as Go does. They
+`GO_WORKERS_OFF` lists the same name, uses `DB_WORKER_DSN` for each cross-tenant step and needs the object store (`S3_*`), as Go does. They
 have shared effects (row deletes, S3 deletes and puts): never leave both copies on.
 
 - **drive-maintenance** (5 min): per tick, error-isolated, in Go's order:
@@ -301,7 +296,7 @@ have shared effects (row deletes, S3 deletes and puts): never leave both copies 
 `RUST_WORKERS_ON=blob-cleanup` (alias `blob-gc`, `src/blob_cleanup.rs` + `src/blob_gc.rs`)
 runs as a distributed `WorkerSupervisor` periodic schedule (`@every 300s`,
 `timeout_secs = 300`, `safe_to_release = false`, decoupled from `cron_specs`) on
-`DB_WORKER_DSN` (`setjoin_worker`, `BYPASSRLS`, fallback `DB_DSN`) with `S3_*`.
+`DB_WORKER_DSN` (`setjoin_worker`, `BYPASSRLS`) with `S3_*`.
 Legacy `blobs.ref_count` and `blob_cleanup_queue` were retired in `V293`. Per
 tick (bounded by a wall-clock tick budget and cooperative cancellation between
 items, never aborting mid-Tx 2B):
@@ -479,7 +474,7 @@ counters (#418), alongside the live WS/SSE lifecycle recordings.
 
 Push requires an explicit `DB_DIRECT_DSN`; a missing value cannot fall through
 to libpq defaults or use the request pool. Its process-local device snapshot
-uses `DB_WORKER_DSN` (fallback `DB_DSN`) for global reads, refreshes on demand
+uses `DB_WORKER_DSN` for global reads, refreshes on demand
 at five seconds and fails closed before its first successful snapshot. Keep Go's
 process-local caches running until Go is deleted; no shared-effect worker is
 transferred here. Production origin policy mirrors Go's `TLS_CERT_FILE` and `HTTP_MODE=proxy` test
@@ -651,7 +646,7 @@ ALPN selects the HTTP engine. Direct TLS overrides a trusted plaintext scheme he
 HTTP/2 `:authority` becomes Host before forwarding. TLS handshakes have a single 30s budget.
 
 `tls_runtime` starts `cert-monitor` only when explicitly selected, its Go copy is off,
-and the HTTPS listener is present. It uses `DB_WORKER_DSN` (fallback `DB_DSN`), never an
+and the HTTPS listener is present. It uses `DB_WORKER_DSN`, never an
 owner credential, probes the actual `ReloadingPem` served chain immediately then every 24h
 (picking up atomic PEM swaps on the next check), and cancels/drains on shutdown. TLS
 session resumption uses `rustls`'s built-in in-process `Ticketer` (`tls-ticket-keys` and
@@ -1211,7 +1206,7 @@ TOTP refusal, and `RuntimeGate::enforce_kerberos` (`Proof::kerberos`). Tests:
 
 ## Mark-and-Sweep S3 Blob GC (`src/blob_gc.rs`, #550)
 
-`src/blob_gc.rs` implements the `off|shadow|live` Mark-and-Sweep S3 Blob GC worker (`BLOB_GC_MODE` env override > worker-only `blob_gc_config.mode`, default `off`), fail-closed `BYPASSRLS` and `WORM_MODE` checks, Audit V3 `app.audit_hmac_key` propagation via `WorkerDatabase::connect_session()` / `SET LOCAL`, Shadow zero-deletion reconciliation (`blob_gc_shadow_reconcile`), and Live Two-Transaction Sweep (Tx 2A `blob_gc_claim_purging` + Tx 2B dedicated session with `8s` idle-in-tx timeout, per-`sha256` advisory lock, `<= 4s` bounded HTTP S3 DELETE, concurrency 1, circuit breaker, and graceful S3 403 Object Lock reversion). `src/blob_cleanup.rs` samples `GcMode` once per tick, drops its connection before invoking `BlobGcWorker::tick_with_mode`, runs Shadow before legacy cleanup, and disables legacy `process_cleanup_queue`/`retry_failed_reaps` while fencing bare 64-hex keys under `live`. Canonical S3 uploaders (`blobs.rs`, `jmap/upload.rs`, `chat_unfurl.rs`, `recovery.rs`, `platform_storage.rs`, `jmap/smime_outbound.rs`, `mailbox_io.rs`, `migration_runner/mod.rs`) serialize via `blob_gc_reactivate` / `blob_gc_register_and_reactivate`. See [blobs DOX](../../crates/domains/blobs/DOX.md) and `tests/blob_mark_and_sweep_gc.rs`.
+`src/blob_gc.rs` implements the `off|shadow|live` Mark-and-Sweep S3 Blob GC worker (`BLOB_GC_MODE` env override > worker-only `blob_gc_config.mode`, default `off`), fail-closed `BYPASSRLS` and `WORM_MODE` checks, Audit V3 `app.audit_hmac_key` propagation via the transaction preamble on `WorkerPool`, Shadow zero-deletion reconciliation (`blob_gc_shadow_reconcile`), and Live Two-Transaction Sweep (Tx 2A `blob_gc_claim_purging` + Tx 2B on a pooled worker transaction with `8s` idle-in-tx timeout, per-`sha256` advisory lock, `<= 4s` bounded HTTP S3 DELETE, concurrency 1, circuit breaker, and graceful S3 403 Object Lock reversion). `src/blob_cleanup.rs` samples `GcMode` once per tick, drops its connection before invoking `BlobGcWorker::tick_with_mode`, runs Shadow before legacy cleanup, and disables legacy `process_cleanup_queue`/`retry_failed_reaps` while fencing bare 64-hex keys under `live`. Canonical S3 uploaders (`blobs.rs`, `jmap/upload.rs`, `chat_unfurl.rs`, `recovery.rs`, `platform_storage.rs`, `jmap/smime_outbound.rs`, `mailbox_io.rs`, `migration_runner/mod.rs`) serialize via `blob_gc_reactivate` / `blob_gc_register_and_reactivate`. See [blobs DOX](../../crates/domains/blobs/DOX.md) and `tests/blob_mark_and_sweep_gc.rs`.
 
 ## Scope-keyed `SyncWakeupHub` and live `scope_revoked` detachment (#552)
 

@@ -819,7 +819,7 @@ pub fn source_config(
 }
 
 /// Go's `probeIdentitySourceRuntime` for the identity source dry run (#400).
-pub struct DirectoryProbe(pub setjoin_pg::workers::WorkerDatabase);
+pub struct DirectoryProbe(pub setjoin_pg::WorkerPool);
 
 impl crate::admin_identity_v2::SourceProbe for DirectoryProbe {
     fn probe<'a>(

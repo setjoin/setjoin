@@ -32,6 +32,9 @@ WORKER_POOL_FEATURE_ALLOWLIST = {
     "setjoin-pg",
     "setjoin-threat",
     "setjoin-workqueue",
+    "setjoin-backup",
+    "setjoin-smtp",
+    "setjoin-federation",
 }
 WORKQUEUE_WORKER_ALLOWLIST = {
     "setjoin-gateway",

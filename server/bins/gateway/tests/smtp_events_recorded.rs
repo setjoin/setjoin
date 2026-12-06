@@ -36,7 +36,7 @@ async fn smtp_received_webhooks() -> Result<(), BoxError> {
    GoTick{package:"internal/smtp",overlay:"smtp_received_tick_test.go.txt",test:"TestGoFreeSMTPReceived",file:"gofree_smtp_received_test.go",env:vec![("GOFREE_DRAIN_DSN".into(),db.dsn.clone()),("GOFREE_WEBHOOK_MASTER".into(),hooks::MASTER.into()),("SMTP_ORACLE_DIR".into(),"/src/server-rust/crates/protocols/smtp/oracle".into())],docker}.run_with(&[("internal/webhook","gofree_unguarded_export.go","webhook_unguarded_export.go.txt")])?;
   }else{
    let listener=TcpListener::bind("127.0.0.1:0").await?;let addr=listener.local_addr()?;let(stop,rx)=watch::channel(false);
-   let server=setjoin_smtp::Server::new().with_database(setjoin_pg::workers::WorkerDatabase::new(&db.dsn)?).with_delivery_events(Arc::new(setjoin_gateway::smtp_events::DeliveryEvents(dispatcher.clone())));
+   let server=setjoin_smtp::Server::new().with_database(setjoin_pg::WorkerPool::from_dsn(&db.dsn, 8)?).with_delivery_events(Arc::new(setjoin_gateway::smtp_events::DeliveryEvents(dispatcher.clone())));
    let task=tokio::spawn(Arc::new(server).serve(listener,rx));
    let mut socket=TcpStream::connect(addr).await?;
    let corpus:Value=serde_json::from_str(&read("delivery-go.json")?)?;

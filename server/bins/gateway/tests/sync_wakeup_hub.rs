@@ -61,7 +61,9 @@ struct DrainGuard {
 impl DrainGuard {
     fn start(worker_dsn: &str) -> Result<Self, BoxError> {
         let (tx, rx) = oneshot::channel::<()>();
-        let worker = NotifyIntentDrain::new(setjoin_pg::workers::WorkerDatabase::new(worker_dsn)?);
+        let worker = NotifyIntentDrain::new(
+            setjoin_pg::WorkerPool::from_dsn(worker_dsn, 4).map_err(|e| e.0)?,
+        );
         let task = tokio::spawn(async move {
             worker
                 .run_until(async move {

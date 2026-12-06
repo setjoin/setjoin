@@ -12,7 +12,7 @@
 //! Deletes that domain's session rows only after a URI succeeds; keeps rows if all fail.
 //! Launches only when `feature.tls_rpt` is enabled (default ON).
 use serde_json::{json, Value};
-use setjoin_pg::{workers::WorkerDatabase, Type};
+use setjoin_pg::{Type, WorkerPool};
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
@@ -25,23 +25,38 @@ pub const INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 const POST_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Go's `featureToggles.IsEnabled(toggle.FeatureTlsRpt)`: a stored row wins, the default is ON.
-pub async fn enabled(db: &WorkerDatabase) -> bool {
-    let Ok(connection) = db.connect().await else {
+pub async fn enabled(pool: &WorkerPool) -> bool {
+    let Ok(mut tx) = pool.begin_repeatable_read_only().await else {
         return false;
     };
-    connection
+    let res = tx
         .query(
             "SELECT COALESCE((SELECT enabled FROM feature_toggles WHERE key='feature.tls_rpt'), true)",
             &[],
         )
-        .await
-        .ok()
-        .and_then(|rows| rows.first().and_then(|r| r.try_get::<_, bool>(0).ok()))
-        .unwrap_or(false)
+        .await;
+    let out = match res {
+        Ok(rows) => rows
+            .first()
+            .and_then(|r| r.try_get::<_, bool>(0).ok())
+            .unwrap_or(false),
+        Err(_) => {
+            let _ = tx.rollback().await;
+            return false;
+        }
+    };
+    if let Err(e) = tx.commit().await {
+        eprintln!(
+            "tls-rpt: feature toggle read failed to commit: {}",
+            e.message
+        );
+        return false;
+    }
+    out
 }
 
 pub struct TlsRptReport {
-    db: WorkerDatabase,
+    pool: WorkerPool,
     hostname: String,
     client: reqwest::Client,
     guard_literals: bool,
@@ -208,9 +223,9 @@ Content-Transfer-Encoding: base64\r\n\
 
 impl TlsRptReport {
     /// Production worker: SSRF-guarded client (Go's `ssrf.SafeHTTPClient(10s)`).
-    pub fn new(db: WorkerDatabase, hostname: String) -> Self {
+    pub fn new(pool: WorkerPool, hostname: String) -> Self {
         Self::with_client(
-            db,
+            pool,
             hostname,
             crate::webhook::safe_http_client(POST_TIMEOUT),
             true,
@@ -218,7 +233,7 @@ impl TlsRptReport {
     }
 
     /// Test seam: the client may dial loopback receivers (the oracle's fakes).
-    pub fn unguarded_for_tests(db: WorkerDatabase, hostname: String) -> Self {
+    pub fn unguarded_for_tests(pool: WorkerPool, hostname: String) -> Self {
         setjoin_tls::install_default_provider();
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
@@ -227,17 +242,17 @@ impl TlsRptReport {
             .timeout(POST_TIMEOUT)
             .build()
             .expect("tls-rpt client");
-        Self::with_client(db, hostname, client, false)
+        Self::with_client(pool, hostname, client, false)
     }
 
     fn with_client(
-        db: WorkerDatabase,
+        pool: WorkerPool,
         hostname: String,
         client: reqwest::Client,
         guard_literals: bool,
     ) -> Self {
         Self {
-            db,
+            pool,
             hostname,
             client,
             guard_literals,
@@ -247,7 +262,7 @@ impl TlsRptReport {
 
     /// Go's `Run`: first report after ten minutes, then daily; stop cancels the wait.
     pub async fn run_until(self: Arc<Self>, stop: impl Future<Output = ()> + Send) {
-        if !enabled(&self.db).await {
+        if !enabled(&self.pool).await {
             // Go does not launch the worker at all when `feature.tls_rpt` is off.
             eprintln!("tls-rpt: disabled by feature toggle");
             stop.await;
@@ -278,14 +293,14 @@ impl TlsRptReport {
             .to_zoned(jiff::tz::TimeZone::UTC)
             .strftime("%Y-%m-%d")
             .to_string();
-        let connection = match self.db.connect().await {
-            Ok(connection) => connection,
+        let mut tx = match self.pool.begin_repeatable_read_only().await {
+            Ok(tx) => tx,
             Err(err) => {
-                eprintln!("tls-rpt: failed to connect to database: {err}");
+                eprintln!("tls-rpt: failed to connect to database: {}", err.message);
                 return;
             }
         };
-        let pairs: Vec<(String, String)> = match connection
+        let pairs: Vec<(String, String)> = match tx
             .query(
                 "SELECT DISTINCT policy_domain, COALESCE(report_uri, '') FROM tls_rpt_sessions \
                  WHERE report_date = $1::text::date",
@@ -298,33 +313,46 @@ impl TlsRptReport {
                 .filter_map(|r| Some((r.try_get(0).ok()?, r.try_get(1).ok()?)))
                 .collect(),
             Err(err) => {
-                eprintln!("tls-rpt: failed to query tls_rpt_sessions: {err}");
+                let _ = tx.rollback().await;
+                eprintln!("tls-rpt: failed to query tls_rpt_sessions: {}", err.message);
                 return;
             }
         };
+        if let Err(err) = tx.commit().await {
+            eprintln!("tls-rpt: failed to commit query: {}", err.message);
+            return;
+        }
         for (domain, uri) in pairs {
-            let Some(report) = self.build_report(&connection, &domain, &yesterday).await else {
+            let Some(report) = self.build_report(&domain, &yesterday).await else {
                 continue;
             };
-            self.submit(&connection, &domain, &uri, report, &yesterday)
-                .await;
+            self.submit(&domain, &uri, report, &yesterday).await;
         }
     }
 
-    async fn build_report(
-        &self,
-        connection: &setjoin_pg::workers::WorkerConnection,
-        domain: &str,
-        date: &str,
-    ) -> Option<String> {
-        let rows = connection
+    async fn build_report(&self, domain: &str, date: &str) -> Option<String> {
+        let mut tx = self.pool.begin_repeatable_read_only().await.ok()?;
+        let rows = match tx
             .query(
                 "SELECT mx_host, COALESCE(mx_ip,''), result, COALESCE(failure_reason,''), session_count \
                  FROM tls_rpt_sessions WHERE policy_domain = $1 AND report_date = $2::text::date",
                 &[(&domain, Type::TEXT), (&date, Type::TEXT)],
             )
             .await
-            .ok()?;
+        {
+            Ok(rows) => rows,
+            Err(_) => {
+                let _ = tx.rollback().await;
+                return None;
+            }
+        };
+        if let Err(e) = tx.commit().await {
+            eprintln!(
+                "tls-rpt: sessions for {domain} failed to commit: {}",
+                e.message
+            );
+            return None;
+        }
         let sessions: Vec<Session> = rows
             .iter()
             .filter_map(|r| {
@@ -388,14 +416,7 @@ impl TlsRptReport {
         ))
     }
 
-    async fn submit(
-        &self,
-        connection: &setjoin_pg::workers::WorkerConnection,
-        domain: &str,
-        uri: &str,
-        data: String,
-        date: &str,
-    ) {
+    async fn submit(&self, domain: &str, uri: &str, data: String, date: &str) {
         if uri.is_empty() {
             return;
         }
@@ -417,7 +438,7 @@ impl TlsRptReport {
                 match parse_mailto_target(rest) {
                     Ok((to, max_bytes)) => {
                         match self
-                            .enqueue_mailto(connection, domain, &to, max_bytes, &data, date)
+                            .enqueue_mailto(domain, &to, max_bytes, &data, date)
                             .await
                         {
                             Ok(()) => {
@@ -440,12 +461,22 @@ impl TlsRptReport {
         if !delivered {
             return;
         }
-        let _ = connection
-            .execute(
-                "DELETE FROM tls_rpt_sessions WHERE policy_domain = $1 AND report_date = $2::text::date",
-                &[(&domain, Type::TEXT), (&date, Type::TEXT)],
-            )
-            .await;
+        if let Ok(mut tx) = self.pool.begin_read_write().await {
+            match tx
+                .execute(
+                    "DELETE FROM tls_rpt_sessions WHERE policy_domain = $1 AND report_date = $2::text::date",
+                    &[(&domain, Type::TEXT), (&date, Type::TEXT)],
+                )
+                .await
+            {
+                Ok(_) => {
+                    if let Err(e) = tx.commit().await { eprintln!("tls-rpt: report cleanup for {domain} failed to commit: {}", e.message);  }
+                }
+                Err(_) => {
+                    let _ = tx.rollback().await;
+                }
+            }
+        }
     }
 
     async fn post_https(&self, uri: &str, data: &str) -> Result<(), String> {
@@ -482,7 +513,6 @@ impl TlsRptReport {
 
     async fn enqueue_mailto(
         &self,
-        connection: &setjoin_pg::workers::WorkerConnection,
         domain: &str,
         to: &str,
         max_bytes: Option<usize>,
@@ -499,7 +529,8 @@ impl TlsRptReport {
             max_bytes,
         )?;
         let rcpts = vec![to.to_owned()];
-        connection
+        let mut tx = self.pool.begin_read_write().await.map_err(|e| e.message)?;
+        let res = tx
             .execute(
                 "INSERT INTO outbound_queue (message_id, from_addr, rcpt_addrs, raw_ref, status) \
                  VALUES ($1, $2, $3, $4, 'pending')",
@@ -510,8 +541,14 @@ impl TlsRptReport {
                     (&raw, Type::TEXT),
                 ],
             )
-            .await
-            .map(|_| ())
+            .await;
+        match res {
+            Ok(_) => tx.commit().await.map_err(|e| e.message),
+            Err(err) => {
+                let _ = tx.rollback().await;
+                Err(err.message)
+            }
+        }
     }
 }
 

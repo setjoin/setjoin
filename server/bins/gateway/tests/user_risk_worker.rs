@@ -5,10 +5,10 @@
 //! `GOFREE_GO_SOURCE=<sha>`; replay runs one tick of the Rust worker.
 mod common;
 use common::BoxError;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use setjoin_conformance::{fixture, harness::Db};
 use setjoin_gateway::user_risk_worker::UserRisk;
-use setjoin_pg::workers::WorkerDatabase;
+use setjoin_pg::WorkerPool;
 
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
@@ -133,7 +133,7 @@ async fn user_risk_seed_plus_one_tick() -> Result<(), BoxError> {
             if recording {
                 record_go_tick(&db)?;
             } else {
-                UserRisk::new(WorkerDatabase::new(&db.dsn)?).tick().await?;
+                UserRisk::new(WorkerPool::from_dsn(&db.dsn, 2)?).tick().await?;
             }
             let after = observe(&owner, &users).await?;
             phases.push(json!({"phase":phase,"before":before,"after":after}));
@@ -223,13 +223,7 @@ fn record_go_tick(db: &Db) -> Result<(), BoxError> {
     let output = std::process::Command::new("docker")
         .args(["run", "--rm", "--name", &name, "--network", "host", "-v"])
         .arg(format!("{}:/src", root.display()))
-        .args([
-            "-v",
-            &gofree_go_mod_mount(),
-            "-w",
-            "/src/mailserver",
-            "-e",
-        ])
+        .args(["-v", &gofree_go_mod_mount(), "-w", "/src/mailserver", "-e"])
         .arg(format!("GOFREE_RISK_DSN={}", db.dsn))
         .args([
             "-e",

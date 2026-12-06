@@ -450,8 +450,7 @@ impl AuthServer {
         let has_worker_pool = shared_worker.is_some() || resolved_worker_dsn.is_some();
         let admin_pool = match shared_worker {
             Some(w) => {
-                let w = if !config.db_encryption_key.is_empty()
-                    || !config.audit_hmac_key.is_empty()
+                let w = if !config.db_encryption_key.is_empty() || !config.audit_hmac_key.is_empty()
                 {
                     w.with_audit_keys(
                         config.db_encryption_key.clone(),
@@ -509,7 +508,8 @@ impl AuthServer {
                 None
             };
         let revocations =
-            revocations::Revocations::load(&config.dsn, config.worker_dsn.as_deref()).await;
+            revocations::Revocations::load(config.worker_dsn.as_deref().or(worker_env.as_deref()))
+                .await;
         let native_push = if config.vapid_private_key.is_empty() {
             Default::default()
         } else {
@@ -1276,7 +1276,11 @@ impl AuthServer {
                         body(format!(r#"{{"status":"{overall}"}}"#)),
                     )
                 }
-                "/ready" => match self.app_pool.run_public_read_pipelined("SELECT 1", &[]).await {
+                "/ready" => match self
+                    .app_pool
+                    .run_public_read_pipelined("SELECT 1", &[])
+                    .await
+                {
                     Ok(_) => Response::new(body("")),
                     Err(_) => finish_response(
                         Response::builder()
@@ -2411,8 +2415,8 @@ mod unit_tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_secs_f64();
-        let sm2_keys = setjoin_authz::profile_jwt::ProfileKeys::from_pem(Some(&pem), None)
-            .expect("sm2 keys");
+        let sm2_keys =
+            setjoin_authz::profile_jwt::ProfileKeys::from_pem(Some(&pem), None).expect("sm2 keys");
         let claims = sm2_keys
             .validate(&token, "mailserver", "mailserver-gateway", now, false)
             .expect("SM2 token verifies");

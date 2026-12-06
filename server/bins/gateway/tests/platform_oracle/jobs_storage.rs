@@ -809,7 +809,7 @@ pub async fn run(action: &str, kind: &str) -> Result<(), BoxError> {
             let runtime=setjoin_gateway::platform_storage::Runtime::new(
                 Arc::new(setjoin_gateway::recovery_worker::S3Store::new(&format!("http://{s3}"), "mailblobs", "test-access", "test-secret")?),
                 master_url,
-            )?.with_database(setjoin_pg::workers::WorkerDatabase::new(&db.dsn).map_err(|e| e.to_string())?);
+            )?.with_database(setjoin_pg::WorkerPool::from_dsn(&db.dsn, 4).map_err(|e| e.to_string())?);
             Ok::<_,String>(Arc::new(if let Some(config)=migration_config {runtime.with_migration_config(config)}else{runtime}))
         }.map_err(|e| e.to_string())?);
         *runtime_to_stop.lock().unwrap() = storage_runtime.clone();

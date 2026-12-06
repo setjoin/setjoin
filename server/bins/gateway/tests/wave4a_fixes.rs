@@ -115,7 +115,7 @@ async fn booking_omitted_answers_stores_empty_object() -> Result<(), BoxError> {
         let route = CalendarRoute { tx_factory: crate::common::tx_factory_with(&exec, &worker),
             exec,
             worker,
-            queue: Some(setjoin_pg::workers::WorkerDatabase::new(&db.dsn)?),
+            queue: Some(setjoin_pg::WorkerPool::from_dsn(&db.dsn, 2)?),
             keys: Arc::new(common::recovery_keys()),
             issuer: "mailserver".into(),
             store: None,
@@ -283,7 +283,8 @@ async fn migration_delete_stops_running_job_and_imap_source_decrypts() -> Result
             |_| Box::pin(std::future::pending()),
         );
         let orch = Orchestrator::new(RunnerConfig {
-            db: setjoin_pg::workers::WorkerDatabase::new(&db.dsn)?
+            db: setjoin_pg::WorkerPool::from_dsn(&db.dsn, 4)
+                .map_err(|e| e.0)?
                 .with_audit_keys(root_key.into(), String::new()),
             store: Arc::new(S3Store::new("http://127.0.0.1:1", "mailblobs", "a", "b")?),
             root: root_key.into(),

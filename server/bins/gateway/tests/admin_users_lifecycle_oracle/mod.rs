@@ -459,7 +459,7 @@ async fn run_inner(action: &str, kind: &str, fault: Option<&str>) -> Result<(), 
                 internal_key: INTERNAL_KEY.into(),
                 authority: None,
                 dispatcher: setjoin_gateway::webhook::Dispatcher::unguarded_for_tests(
-                    setjoin_pg::workers::WorkerDatabase::new(&db.dsn).map_err(|e| e.to_string())?,
+                    setjoin_pg::WorkerPool::from_dsn(&db.dsn, 4).map_err(|e| e.to_string())?,
                     None,
                 ),
             } },

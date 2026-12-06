@@ -1,5 +1,4 @@
 //! Cleanup of expired and terminal client-assisted recovery uploads.
-use setjoin_pg::workers::WorkerDatabase;
 use std::{future::Future, pin::Pin, sync::Arc};
 
 /// Current S3 Object Lock retention metadata returned by `GetObjectRetention`.
@@ -196,7 +195,7 @@ pub trait ObjectStore: Send + Sync {
 }
 
 pub struct RecoveryCleanup<S> {
-    db: WorkerDatabase,
+    pool: setjoin_pg::WorkerPool,
     store: Arc<S>,
 }
 
@@ -286,46 +285,19 @@ async fn recovery_cleanup_statement(
 }
 
 impl<S: ObjectStore> RecoveryCleanup<S> {
-    pub fn new(db: WorkerDatabase, store: Arc<S>) -> Self {
-        Self { db, store }
-    }
-
-    /// Go runs immediately, then hourly, independently of the intake flag.
-    /// Dropping the tick on shutdown cancels pending database and storage I/O.
-    pub async fn run_until(self, stop: impl Future<Output = ()>) {
-        let mut ticks = tokio::time::interval(std::time::Duration::from_secs(3600));
-        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        tokio::pin!(stop);
-        loop {
-            tokio::select! {
-                biased;
-                _ = &mut stop => return,
-                _ = ticks.tick() => {},
-            }
-            tokio::select! {
-                biased;
-                _ = &mut stop => return,
-                result = self.tick() => {
-                    if let Err(error) = result {
-                        eprintln!("recovery upload cleanup failed: {error}");
-                    }
-                }
-            }
-        }
+    pub fn new(pool: setjoin_pg::WorkerPool, store: Arc<S>) -> Self {
+        Self { pool, store }
     }
 
     /// One bounded pass; failed deletes remain in PostgreSQL for the next pass.
     pub async fn tick(&self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        for item in self.db.recovery_cleanup_batch().await? {
-            if let Err(error) = self.store.remove(&item.key).await {
-                eprintln!("recovery chunk cleanup deferred: {error}");
-                continue;
-            }
-            if let Err(error) = self.db.acknowledge_recovery_chunk(&item).await {
-                eprintln!("recovery chunk cleanup acknowledgement failed: {error}");
-            }
-        }
-        Ok(())
+        run_supervised_tick_with_pool(
+            &self.pool,
+            self.store.clone(),
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .map_err(|e| std::io::Error::other(e).into())
     }
 }
 

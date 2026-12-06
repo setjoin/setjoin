@@ -28,7 +28,7 @@ use setjoin_gateway::{
     runtime_access::{RuntimeAccess, RuntimeGate},
     Config, Gateway, RouteTable, TrustedProxies,
 };
-use setjoin_pg::{workers::WorkerDatabase, ScopedExecutor};
+use setjoin_pg::ScopedExecutor;
 use setjoin_threat::{
     Config as ThreatConfig, ConnectionMeta, Gate as ThreatGateImpl, ThreatAction, ThreatGate,
     WorkerPools,
@@ -497,7 +497,7 @@ async fn spawn_dav_gateway(
 ) -> Result<RunningServer, BoxError> {
     let worker_exec = ScopedExecutor::from_dsn(&db.dsn, 4).map_err(|e| e.0)?;
     let tx_factory = common::tx_factory(exec, Some(&worker_exec));
-    let worker_db = WorkerDatabase::new(&db.dsn)?;
+    let worker_db = setjoin_pg::WorkerPool::from_dsn(db.worker_dsn(), 4)?;
     let runtime = Arc::new(
         RuntimeAccess::new(exec.clone(), keys.clone(), "mailserver".into())
             .with_workers(worker_exec, worker_db)

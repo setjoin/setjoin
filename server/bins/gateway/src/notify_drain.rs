@@ -5,10 +5,7 @@
 //!
 //! The queue is cross-tenant (no RLS), so it runs on the worker credential.
 //! `SKIP LOCKED` keeps a second replica from double-notifying.
-use setjoin_pg::{
-    workers::{WorkerConnection, WorkerDatabase},
-    Type,
-};
+use setjoin_pg::{Type, WorkerPool};
 use std::{future::Future, time::Duration};
 
 pub const NAME: &str = "notify-intent-drain";
@@ -58,63 +55,45 @@ const PRUNE_STALE: &str = "
 		 )";
 
 pub struct NotifyIntentDrain {
-    db: WorkerDatabase,
-    connection: tokio::sync::Mutex<Option<WorkerConnection>>,
+    pool: WorkerPool,
 }
 
 impl NotifyIntentDrain {
-    pub fn new(db: WorkerDatabase) -> Self {
-        Self {
-            db,
-            connection: tokio::sync::Mutex::new(None),
-        }
+    pub fn new(pool: WorkerPool) -> Self {
+        Self { pool }
     }
 
     /// One batch: returns the total number of rows deleted from `notify_intents`.
-    /// A failed statement drops the session so the next tick reconnects.
     pub async fn drain_once(&self) -> Result<u64, String> {
-        let mut slot = self.connection.lock().await;
-        let conn = match slot.as_ref() {
-            Some(c) => c,
-            None => {
-                let c = self.db.connect().await.map_err(|e| e.to_string())?;
-                slot.insert(c)
+        let mut tx = self.pool.begin_read_write().await.map_err(|e| e.message)?;
+        let rows = match tx.query(DRAIN, &[(&BATCH, Type::INT8)]).await {
+            Ok(rows) => rows,
+            Err(err) => {
+                let _ = tx.rollback().await;
+                return Err(err.message);
             }
         };
-        let result = conn.query(DRAIN, &[(&BATCH, Type::INT8)]).await;
-        match result {
-            Ok(rows) => {
-                let deleted = rows
-                    .first()
-                    .and_then(|r| r.try_get::<_, i64>(0).ok())
-                    .unwrap_or(0)
-                    .max(0) as u64;
-                Ok(deleted)
-            }
-            Err(err) => {
-                *slot = None;
-                Err(err)
-            }
-        }
+        let deleted = rows
+            .first()
+            .and_then(|r| r.try_get::<_, i64>(0).ok())
+            .unwrap_or(0)
+            .max(0) as u64;
+        tx.commit().await.map_err(|e| e.message)?;
+        Ok(deleted)
     }
 
     /// Prune one bounded batch of undrained `notify_intents` older than 24 hours.
     pub async fn prune_stale_once(&self) -> Result<u64, String> {
-        let mut slot = self.connection.lock().await;
-        let conn = match slot.as_ref() {
-            Some(c) => c,
-            None => {
-                let c = self.db.connect().await.map_err(|e| e.to_string())?;
-                slot.insert(c)
+        let mut tx = self.pool.begin_read_write().await.map_err(|e| e.message)?;
+        let count = match tx.execute(PRUNE_STALE, &[(&PRUNE_BATCH, Type::INT8)]).await {
+            Ok(n) => n,
+            Err(err) => {
+                let _ = tx.rollback().await;
+                return Err(err.message);
             }
         };
-        let result = conn
-            .execute(PRUNE_STALE, &[(&PRUNE_BATCH, Type::INT8)])
-            .await;
-        if result.is_err() {
-            *slot = None;
-        }
-        result
+        tx.commit().await.map_err(|e| e.message)?;
+        Ok(count)
     }
 
     /// One tick: full batches are drained immediately before waiting for the next tick.

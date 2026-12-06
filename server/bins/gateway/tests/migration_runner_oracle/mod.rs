@@ -427,7 +427,8 @@ async fn exercise(
     );
     let orchestrator = Orchestrator::with_provider_client(
         RunnerConfig {
-            db: setjoin_pg::workers::WorkerDatabase::new(&db.dsn)?
+            db: setjoin_pg::WorkerPool::from_dsn(&db.dsn, 4)
+                .map_err(|e| e.0)?
                 .with_audit_keys(plan::root(), String::new()),
             store: Arc::new(store),
             root: plan::root(),

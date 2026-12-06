@@ -158,7 +158,7 @@ async fn multi_recipient_data_rolls_back_atomically_on_failure() {
     let addr = listener.local_addr().unwrap();
     let (stop, rx) = watch::channel(false);
     let server = setjoin_smtp::Server::new()
-        .with_database(setjoin_pg::workers::WorkerDatabase::new(&db.dsn).unwrap())
+        .with_database(setjoin_pg::WorkerPool::from_dsn(&db.dsn, 8).unwrap())
         .with_blob_store(Arc::new(auth_blobs::Blobs::default()));
     let task = tokio::spawn(Arc::new(server).serve(listener, rx));
 
@@ -211,7 +211,7 @@ async fn null_reverse_path_proceeds_to_rcpt_and_delivers() {
     let addr = listener.local_addr().unwrap();
     let (stop, rx) = watch::channel(false);
     let server = setjoin_smtp::Server::new()
-        .with_database(setjoin_pg::workers::WorkerDatabase::new(&db.dsn).unwrap())
+        .with_database(setjoin_pg::WorkerPool::from_dsn(&db.dsn, 8).unwrap())
         .with_blob_store(Arc::new(auth_blobs::Blobs::default()));
     let task = tokio::spawn(Arc::new(server).serve(listener, rx));
 
@@ -271,7 +271,7 @@ async fn bare_lf_blank_line_does_not_hide_dot_terminator() {
     let addr = listener.local_addr().unwrap();
     let (stop, rx) = watch::channel(false);
     let server = setjoin_smtp::Server::new()
-        .with_database(setjoin_pg::workers::WorkerDatabase::new(&db.dsn).unwrap())
+        .with_database(setjoin_pg::WorkerPool::from_dsn(&db.dsn, 8).unwrap())
         .with_blob_store(Arc::new(auth_blobs::Blobs::default()));
     let task = tokio::spawn(Arc::new(server).serve(listener, rx));
 
@@ -313,7 +313,7 @@ async fn implicit_tls_hides_starttls_satisfies_enforce_and_starttls_resets_ehlo(
     let addr = listener.local_addr().unwrap();
     let (stop, rx) = watch::channel(false);
     let server = setjoin_smtp::Server::new()
-        .with_database(setjoin_pg::workers::WorkerDatabase::new(&db.dsn).unwrap())
+        .with_database(setjoin_pg::WorkerPool::from_dsn(&db.dsn, 8).unwrap())
         .with_blob_store(Arc::new(auth_blobs::Blobs::default()))
         .with_tls_files(tls_fixture("server.pem"), tls_fixture("server.p8"))
         .unwrap()
@@ -353,7 +353,7 @@ async fn implicit_tls_hides_starttls_satisfies_enforce_and_starttls_resets_ehlo(
     let addr = listener.local_addr().unwrap();
     let (stop, rx) = watch::channel(false);
     let server = setjoin_smtp::Server::new()
-        .with_database(setjoin_pg::workers::WorkerDatabase::new(&db.dsn).unwrap())
+        .with_database(setjoin_pg::WorkerPool::from_dsn(&db.dsn, 8).unwrap())
         .with_blob_store(Arc::new(auth_blobs::Blobs::default()))
         .with_starttls_files(tls_fixture("server.pem"), tls_fixture("server.p8"))
         .unwrap();
@@ -439,7 +439,7 @@ async fn expired_rate_window_resets_counter() {
     let addr = listener.local_addr().unwrap();
     let (stop, rx) = watch::channel(false);
     let server = setjoin_smtp::Server::new()
-        .with_database(setjoin_pg::workers::WorkerDatabase::new(&db.dsn).unwrap())
+        .with_database(setjoin_pg::WorkerPool::from_dsn(&db.dsn, 8).unwrap())
         .with_blob_store(Arc::new(auth_blobs::Blobs::default()));
     let task = tokio::spawn(Arc::new(server).serve(listener, rx));
 
@@ -476,7 +476,7 @@ async fn inbound_audit_flag_writes_baseline_delivery_rows() {
     let addr = listener.local_addr().unwrap();
     let (stop, rx) = watch::channel(false);
     let server = setjoin_smtp::Server::new()
-        .with_database(setjoin_pg::workers::WorkerDatabase::new(&db.dsn).unwrap())
+        .with_database(setjoin_pg::WorkerPool::from_dsn(&db.dsn, 8).unwrap())
         .with_blob_store(Arc::new(auth_blobs::Blobs::default()))
         .with_delivery_features(setjoin_smtp::DeliveryFeatures {
             audit: true,
@@ -528,7 +528,7 @@ async fn session_monitoring_tracks_state_and_bytes_received() {
     let addr = listener.local_addr().unwrap();
     let (stop, rx) = watch::channel(false);
     let server = setjoin_smtp::Server::new()
-        .with_database(setjoin_pg::workers::WorkerDatabase::new(&db.dsn).unwrap())
+        .with_database(setjoin_pg::WorkerPool::from_dsn(&db.dsn, 8).unwrap())
         .with_blob_store(Arc::new(auth_blobs::Blobs::default()));
     let task = tokio::spawn(Arc::new(server).serve(listener, rx));
 
@@ -623,7 +623,7 @@ async fn direct_mailbox_recipient_applies_sender_lists_and_security_pipeline() {
     let addr = listener.local_addr().unwrap();
     let (stop, rx) = watch::channel(false);
     let server = setjoin_smtp::Server::new()
-        .with_database(setjoin_pg::workers::WorkerDatabase::new(&db.dsn).unwrap())
+        .with_database(setjoin_pg::WorkerPool::from_dsn(&db.dsn, 8).unwrap())
         .with_mail_auth(MailAuth::new(
             AuthFeatures::default(),
             Arc::new(auth_dns::FixtureDns(json!({}))),
@@ -695,7 +695,7 @@ async fn all_caps_subject_fires_spam_rule() {
     let addr = listener.local_addr().unwrap();
     let (stop, rx) = watch::channel(false);
     let server = setjoin_smtp::Server::new()
-        .with_database(setjoin_pg::workers::WorkerDatabase::new(&db.dsn).unwrap())
+        .with_database(setjoin_pg::WorkerPool::from_dsn(&db.dsn, 8).unwrap())
         .with_flags(Arc::new(MapFlags(json!({ "feature.spam_scoring": true }))))
         .with_blob_store(Arc::new(auth_blobs::Blobs::default()));
     let task = tokio::spawn(Arc::new(server).serve(listener, rx));
@@ -765,7 +765,7 @@ async fn contact_graph_and_lf_anti_phish_warning_work() {
     let addr = listener.local_addr().unwrap();
     let (stop, rx) = watch::channel(false);
     let server = setjoin_smtp::Server::new()
-        .with_database(setjoin_pg::workers::WorkerDatabase::new(&db.dsn).unwrap())
+        .with_database(setjoin_pg::WorkerPool::from_dsn(&db.dsn, 8).unwrap())
         .with_flags(Arc::new(MapFlags(flags)))
         .with_inbound_config(peers.config.clone())
         .with_blob_store(blobs.clone());
@@ -837,7 +837,7 @@ async fn clamav_retries_once_after_remotely_closed_cached_ping() {
     let addr = listener.local_addr().unwrap();
     let (stop, rx) = watch::channel(false);
     let server = setjoin_smtp::Server::new()
-        .with_database(setjoin_pg::workers::WorkerDatabase::new(&db.dsn).unwrap())
+        .with_database(setjoin_pg::WorkerPool::from_dsn(&db.dsn, 8).unwrap())
         .with_flags(Arc::new(MapFlags(json!({ "feature.clamav": true }))))
         .with_inbound_config(peers.config.clone())
         .with_blob_store(Arc::new(auth_blobs::Blobs::default()));
@@ -908,7 +908,7 @@ async fn sandbox_reject_returns_550_and_non_2xx_view_fails_closed() {
     let addr = listener.local_addr().unwrap();
     let (stop, rx) = watch::channel(false);
     let server = setjoin_smtp::Server::new()
-        .with_database(setjoin_pg::workers::WorkerDatabase::new(&db.dsn).unwrap())
+        .with_database(setjoin_pg::WorkerPool::from_dsn(&db.dsn, 8).unwrap())
         .with_flags(Arc::new(MapFlags(json!({ "feature.clamav": true }))))
         .with_inbound_config(peers.config.clone())
         .with_blob_store(Arc::new(auth_blobs::Blobs::default()));
@@ -962,7 +962,7 @@ async fn sandbox_reject_returns_550_and_non_2xx_view_fails_closed() {
     let addr = listener.local_addr().unwrap();
     let (stop, rx) = watch::channel(false);
     let server = setjoin_smtp::Server::new()
-        .with_database(setjoin_pg::workers::WorkerDatabase::new(&db.dsn).unwrap())
+        .with_database(setjoin_pg::WorkerPool::from_dsn(&db.dsn, 8).unwrap())
         .with_flags(Arc::new(MapFlags(json!({ "feature.clamav": true }))))
         .with_inbound_config(peers.config.clone())
         .with_blob_store(Arc::new(auth_blobs::Blobs::default()));
@@ -1015,7 +1015,7 @@ async fn cte_encoded_bodies_are_decoded_on_storage() {
     let addr = listener.local_addr().unwrap();
     let (stop, rx) = watch::channel(false);
     let server = setjoin_smtp::Server::new()
-        .with_database(setjoin_pg::workers::WorkerDatabase::new(&db.dsn).unwrap())
+        .with_database(setjoin_pg::WorkerPool::from_dsn(&db.dsn, 8).unwrap())
         .with_blob_store(Arc::new(auth_blobs::Blobs::default()));
     let task = tokio::spawn(Arc::new(server).serve(listener, rx));
 
@@ -1075,7 +1075,7 @@ async fn imip_request_preserves_organizer_attendees_exdate_and_charset() {
     let addr = listener.local_addr().unwrap();
     let (stop, rx) = watch::channel(false);
     let server = setjoin_smtp::Server::new()
-        .with_database(setjoin_pg::workers::WorkerDatabase::new(&db.dsn).unwrap())
+        .with_database(setjoin_pg::WorkerPool::from_dsn(&db.dsn, 8).unwrap())
         .with_flags(Arc::new(MapFlags(json!({ "feature.calendar_itip": true }))))
         .with_blob_store(Arc::new(auth_blobs::Blobs::default()));
     let task = tokio::spawn(Arc::new(server).serve(listener, rx));
@@ -1192,7 +1192,7 @@ async fn smime_x_pkcs7_trailing_cms_and_second_san_imip() {
         let addr = listener.local_addr().unwrap();
         let (stop, rx) = watch::channel(false);
         let server = setjoin_smtp::Server::new()
-            .with_database(setjoin_pg::workers::WorkerDatabase::new(&db.dsn).unwrap())
+            .with_database(setjoin_pg::WorkerPool::from_dsn(&db.dsn, 8).unwrap())
             .with_mail_auth(MailAuth::new(
                 AuthFeatures::default(),
                 Arc::new(auth_dns::FixtureDns(case["dns"].clone())),
@@ -1332,7 +1332,7 @@ async fn contact_graph_negative_cache_cannot_be_poisoned_by_benign_probe() {
     let addr = listener.local_addr().unwrap();
     let (stop, rx) = watch::channel(false);
     let server = setjoin_smtp::Server::new()
-        .with_database(setjoin_pg::workers::WorkerDatabase::new(&db.dsn).unwrap())
+        .with_database(setjoin_pg::WorkerPool::from_dsn(&db.dsn, 8).unwrap())
         .with_flags(Arc::new(MapFlags(flags)))
         .with_inbound_config(peers.config.clone())
         .with_blob_store(blobs.clone());
@@ -1408,7 +1408,7 @@ async fn imip_multipart_base64_cte_before_ct_with_trailing_part() {
     let addr = listener.local_addr().unwrap();
     let (stop, rx) = watch::channel(false);
     let server = setjoin_smtp::Server::new()
-        .with_database(setjoin_pg::workers::WorkerDatabase::new(&db.dsn).unwrap())
+        .with_database(setjoin_pg::WorkerPool::from_dsn(&db.dsn, 8).unwrap())
         .with_flags(Arc::new(MapFlags(json!({ "feature.calendar_itip": true }))))
         .with_blob_store(Arc::new(auth_blobs::Blobs::default()));
     let task = tokio::spawn(Arc::new(server).serve(listener, rx));
@@ -1499,7 +1499,7 @@ async fn bare_lf_dot_crlf_smtp_smuggling_is_rejected() {
     let addr = listener.local_addr().unwrap();
     let (stop, rx) = watch::channel(false);
     let server = setjoin_smtp::Server::new()
-        .with_database(setjoin_pg::workers::WorkerDatabase::new(&db.dsn).unwrap())
+        .with_database(setjoin_pg::WorkerPool::from_dsn(&db.dsn, 8).unwrap())
         .with_blob_store(Arc::new(auth_blobs::Blobs::default()));
     let task = tokio::spawn(Arc::new(server).serve(listener, rx));
 

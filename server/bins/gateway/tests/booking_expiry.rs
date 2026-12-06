@@ -7,7 +7,6 @@ use common::BoxError;
 use serde_json::{json, Value};
 use setjoin_conformance::{fixture, harness::Db};
 use setjoin_gateway::booking_worker::BookingExpiry;
-use setjoin_pg::workers::WorkerDatabase;
 
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
@@ -66,7 +65,7 @@ async fn booking_expiry_seed_plus_one_tick() -> Result<(), BoxError> {
         if recording {
             record_go_tick(&db)?;
         } else {
-            let worker = WorkerDatabase::new(&db.dsn)?;
+            let worker = setjoin_pg::WorkerPool::from_dsn(&db.dsn, 2)?;
             BookingExpiry::new(worker).tick().await?;
         }
         let after = observe(&owner).await?;
@@ -133,13 +132,7 @@ fn record_go_tick(db: &Db) -> Result<(), BoxError> {
     let output = std::process::Command::new("docker")
         .args(["run", "--rm", "--name", &name, "--network", "host", "-v"])
         .arg(format!("{}:/src", root.display()))
-        .args([
-            "-v",
-            &gofree_go_mod_mount(),
-            "-w",
-            "/src/mailserver",
-            "-e",
-        ])
+        .args(["-v", &gofree_go_mod_mount(), "-w", "/src/mailserver", "-e"])
         .arg(format!("GOFREE_SWEEP_DSN={}", db.dsn))
         .args([
             "-e",

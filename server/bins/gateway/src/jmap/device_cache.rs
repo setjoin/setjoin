@@ -1,6 +1,6 @@
 //! Go's process-local 5 s device denylist. Global reads use only the explicitly
 //! supplied worker credential; the request pool is used only for the toggle.
-use setjoin_pg::{workers::WorkerDatabase, ScopedExecutor};
+use setjoin_pg::{ScopedExecutor, WorkerPool};
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
@@ -10,7 +10,7 @@ impl DeviceCache {
     pub async fn revoked(
         &self,
         exec: &ScopedExecutor,
-        worker: Option<&WorkerDatabase>,
+        worker: Option<&WorkerPool>,
         fingerprint: &str,
     ) -> bool {
         if fingerprint.is_empty() {
@@ -22,11 +22,7 @@ impl DeviceCache {
 
     /// The caller already checked device-trust enforcement for this request.
     /// Reuse that decision: a second toggle lookup must not erase it on error.
-    pub async fn revoked_enabled(
-        &self,
-        worker: Option<&WorkerDatabase>,
-        fingerprint: &str,
-    ) -> bool {
+    pub async fn revoked_enabled(&self, worker: Option<&WorkerPool>, fingerprint: &str) -> bool {
         if fingerprint.is_empty() {
             return false;
         }
@@ -36,11 +32,27 @@ impl DeviceCache {
             .is_none_or(|(at, _)| at.elapsed() >= Duration::from_secs(5))
         {
             if let Some(worker) = worker {
-                let loaded=async {
-                    let connection=worker.connect().await?;
-                    let rows=connection.query("SELECT fingerprint_hash FROM user_devices WHERE fingerprint_hash IS NOT NULL AND (wipe_requested=true OR offline_approval='revoked')",&[]).await?;
-                    Ok::<_,Box<dyn std::error::Error+Send+Sync>>(rows.into_iter().map(|r|r.get::<_,Vec<u8>>(0)).collect())
-                }.await;
+                let loaded = async {
+                    let mut tx = worker.begin_repeatable_read_only().await?;
+                    let rows = match tx
+                        .query(
+                            "SELECT fingerprint_hash FROM user_devices WHERE fingerprint_hash IS NOT NULL AND (wipe_requested=true OR offline_approval='revoked')",
+                            &[],
+                        )
+                        .await
+                    {
+                        Ok(rows) => rows,
+                        Err(e) => {
+                            let _ = tx.rollback().await;
+                            return Err(e);
+                        }
+                    };
+                    tx.commit().await?;
+                    Ok::<_, setjoin_pg::StatementFailure>(
+                        rows.into_iter().map(|r| r.get::<_, Vec<u8>>(0)).collect(),
+                    )
+                }
+                .await;
                 if let Ok(set) = loaded {
                     *cached = Some((Instant::now(), set));
                 }

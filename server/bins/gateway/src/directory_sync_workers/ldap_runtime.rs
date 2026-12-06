@@ -5,11 +5,11 @@
 //! that Go still handles is seen by the next request or tick; `reload` is Go's
 //! `ReloadConfig` and fails the same way (the worker is then absent).
 use super::ldap_engine::{Res, Worker};
-use super::log_warn_ldap as log_warn;
+use super::{log_warn_ldap as log_warn, query_rw};
 use setjoin_config_secret::ConfigSecretCodec;
 pub(crate) use setjoin_directory_sync::ad::config::{decode_prefixed_rows, escape_like_prefix};
 use setjoin_directory_sync::ldap::{admit_filter, atoi_lenient, new_uuid, parse_bool, LdapClient};
-use setjoin_pg::workers::WorkerDatabase;
+use setjoin_pg::WorkerPool;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Notify;
@@ -18,15 +18,14 @@ pub const SOURCE_KEY: &str = "legacy:ldap";
 
 /// The identity-connector secret codec keyed from the process environment and
 /// `identity.deployment_id` (Go builds it at startup; Rust on first use).
-pub async fn load_env_codec(db: &WorkerDatabase) -> Option<Arc<ConfigSecretCodec>> {
-    let conn = db.connect().await.ok()?;
-    let rows = conn
-        .query(
-            "SELECT value #>> '{}' FROM system_config WHERE key = 'identity.deployment_id'",
-            &[],
-        )
-        .await
-        .ok()?;
+pub async fn load_env_codec(db: &WorkerPool) -> Option<Arc<ConfigSecretCodec>> {
+    let rows = query_rw(
+        db,
+        "SELECT value #>> '{}' FROM system_config WHERE key = 'identity.deployment_id'",
+        &[],
+    )
+    .await
+    .ok()?;
     let deployment: String = rows.first()?.get::<_, Option<String>>(0)?;
     let keyring = setjoin_config_secret::keyring_from_env(&deployment)
         .map_err(|e| log_warn(&format!("identity connector secret keyring: {e}")))
@@ -41,18 +40,17 @@ pub async fn load_env_codec(db: &WorkerDatabase) -> Option<Arc<ConfigSecretCodec
 /// (escaping `_` and `%` with `ESCAPE '\'` so `ad_sync_` / `ldap_sync_` never over-match,
 /// #159, #183), opening secrets with `codec`. `None` means no rows at all.
 pub(crate) async fn read_prefixed(
-    db: &WorkerDatabase,
+    db: &WorkerPool,
     codec: &Option<Arc<ConfigSecretCodec>>,
     prefix: &str,
 ) -> Res<Option<std::collections::HashMap<String, String>>> {
     let pattern = escape_like_prefix(prefix);
-    let conn = db.connect().await.map_err(|e| e.to_string())?;
-    let rows = conn
-        .query(
-            "SELECT key, value::text, encrypted FROM system_config WHERE key LIKE $1 ESCAPE '\\' ORDER BY key",
-            &[(&pattern, setjoin_pg::Type::TEXT)],
-        )
-        .await?;
+    let rows = query_rw(
+        db,
+        "SELECT key, value::text, encrypted FROM system_config WHERE key LIKE $1 ESCAPE '\\' ORDER BY key",
+        &[(&pattern, setjoin_pg::Type::TEXT)],
+    )
+    .await?;
     if rows.is_empty() {
         return Ok(None);
     }
@@ -69,7 +67,7 @@ pub struct Loaded {
 }
 
 pub struct LdapRuntime {
-    pub db: WorkerDatabase,
+    pub db: WorkerPool,
     codec: tokio::sync::OnceCell<Option<Arc<ConfigSecretCodec>>>,
     from_env: bool,
     /// Wakes the periodic loop (config saved, manual restart).
@@ -81,7 +79,7 @@ pub struct LdapRuntime {
 impl LdapRuntime {
     /// Secrets keyed from the process environment and `identity.deployment_id`,
     /// resolved on first use (Go builds the codec at startup).
-    pub fn from_env(db: WorkerDatabase) -> Self {
+    pub fn from_env(db: WorkerPool) -> Self {
         Self {
             db,
             codec: tokio::sync::OnceCell::new(),
@@ -91,7 +89,7 @@ impl LdapRuntime {
         }
     }
 
-    pub fn with_codec(db: WorkerDatabase, codec: Option<Arc<ConfigSecretCodec>>) -> Self {
+    pub fn with_codec(db: WorkerPool, codec: Option<Arc<ConfigSecretCodec>>) -> Self {
         let cell = tokio::sync::OnceCell::new();
         let _ = cell.set(codec);
         Self {

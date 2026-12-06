@@ -13,7 +13,6 @@ use std::time::Duration;
 
 use setjoin_authz::auth_authority::AuthAuthority;
 use setjoin_boot::Subsystems;
-use setjoin_pg::workers::WorkerDatabase;
 use setjoin_pg::{ListenHub, ScopedExecutor};
 use tokio::net::TcpListener;
 use tokio::task::JoinSet;
@@ -53,12 +52,6 @@ pub struct RuntimeOptions {
     /// `subsystems.workers` (false in legacy `setjoin-server` unless opted in via
     /// `RUST_WORKERS_ON=work-queue`).
     pub enable_work_queue: bool,
-    /// Use distributed `SKIP LOCKED` `worker_schedules` leases instead of legacy
-    /// session advisory locks (`SETJOIN_SCHEDULE_LEASES=on|off`).
-    pub use_schedule_leases: bool,
-    /// Run fail-closed `WorkerSupervisor::boot` `BYPASSRLS` check BEFORE `READY=1`
-    /// whenever `subsystems.workers` is active with a database DSN (#549).
-    pub require_worker_bypassrls: bool,
     /// Optional long-lived capability `TxFactory` injected by `setjoind`.
     pub tx_factory: Option<setjoin_authz::principals::TxFactory>,
     /// Optional long-lived `WorkerPool` injected by `setjoind`.
@@ -72,13 +65,6 @@ impl RuntimeOptions {
         sd_notify: SdNotify,
         boot_posture: Arc<setjoin_boot::BootPosture>,
     ) -> Self {
-        let schedule_leases = matches!(
-            std::env::var("SETJOIN_SCHEDULE_LEASES")
-                .ok()
-                .as_deref()
-                .map(str::trim),
-            Some("on" | "true" | "1")
-        );
         Self {
             subsystems: Subsystems::ALL,
             auth_authority: None,
@@ -99,8 +85,6 @@ impl RuntimeOptions {
             always_run_notify_drain: !(std::env::var("RUST_WORKERS_ON").as_deref() == Ok("")
                 && workers::listed("GO_WORKERS_OFF", crate::notify_drain::NAME)),
             enable_work_queue: false,
-            use_schedule_leases: schedule_leases,
-            require_worker_bypassrls: schedule_leases || workers::blob_cleanup_enabled(),
             tx_factory: None,
             worker_pool: None,
         }
@@ -379,27 +363,14 @@ pub async fn run_with_options(
     } else {
         None
     };
-    let recovery = if subsystems.workers && !options.use_schedule_leases {
-        workers::recovery_worker()?
-    } else {
-        None
-    };
-    let recovery_cleanup_store = if subsystems.workers
-        && options.use_schedule_leases
-        && workers::listed("RUST_WORKERS_ON", crate::recovery_worker::NAME)
-    {
-        Some(Arc::new(crate::recovery_worker::S3Store::from_env()?))
-    } else {
-        None
-    };
-    let chat_reaper = if subsystems.workers && !options.use_schedule_leases {
-        workers::chat_reaper()?
-    } else {
-        None
-    };
-    let chat_unfurl_reap_supervised = subsystems.workers
-        && options.use_schedule_leases
-        && workers::listed("RUST_WORKERS_ON", "chat-unfurl-reap");
+    let recovery_cleanup_store =
+        if subsystems.workers && workers::listed("RUST_WORKERS_ON", crate::recovery_worker::NAME) {
+            Some(Arc::new(crate::recovery_worker::S3Store::from_env()?))
+        } else {
+            None
+        };
+    let chat_unfurl_reap_supervised =
+        subsystems.workers && workers::listed("RUST_WORKERS_ON", "chat-unfurl-reap");
     let booking_expiry = if subsystems.workers {
         workers::booking_expiry()?
     } else {
@@ -549,22 +520,9 @@ pub async fn run_with_options(
         }
     }
     let configured_workers = std::env::var("RUST_WORKERS_ON").unwrap_or_default();
-    let need_supervisor = subsystems.workers
-        && (options.require_worker_bypassrls
-            || options.use_schedule_leases
-            || work_queue.is_some()
-            || promote_store.is_some()
-            || recovery_cleanup_store.is_some()
-            || chat_unfurl_reap_supervised
-            || push_drain.is_some()
-            || tier2_search_enabled
-            || admin_jobs
-                .as_ref()
-                .is_some_and(|a| a.bulk.is_some() || a.eap.is_some()));
-
     // Wave 2.2 (#549): fail-closed WorkerSupervisor::boot() BYPASSRLS check
     // BEFORE spawning any worker task or signalling READY=1.
-    let mut supervisor = if need_supervisor {
+    let mut supervisor = if subsystems.workers {
         let worker_dsn = std::env::var("DB_WORKER_DSN").unwrap_or_default();
         if options.worker_pool.is_some() || !worker_dsn.is_empty() {
             let owner_dsn = std::env::var("DB_OWNER_DSN").ok().filter(|s| !s.is_empty());
@@ -605,13 +563,15 @@ pub async fn run_with_options(
         && supervisor.is_none()
         && subsystems.http
     {
-        let pool = options.worker_pool.clone().or_else(|| {
-            let fallback_dsn = std::env::var("DB_WORKER_DSN")
+        let pool = match &options.worker_pool {
+            Some(pool) => Some(pool.clone()),
+            None => std::env::var("DB_WORKER_DSN")
                 .ok()
-                .filter(|s| !s.is_empty())
-                .or_else(|| std::env::var("DB_DSN").ok().filter(|s| !s.is_empty()));
-            fallback_dsn.and_then(|dsn| setjoin_pg::WorkerPool::from_dsn(&dsn, 2).ok())
-        });
+                .filter(|dsn| !dsn.is_empty())
+                .map(|dsn| setjoin_pg::WorkerPool::from_dsn(&dsn, 2))
+                .transpose()
+                .map_err(|e| format!("DB_WORKER_DSN: {e}"))?,
+        };
         match pool {
             Some(pool) => match pool.verify_bypassrls().await {
                 Ok(_) => Some(pool),
@@ -743,24 +703,17 @@ pub async fn run_with_options(
         None
     };
 
-    let cron = if subsystems.workers && !options.use_schedule_leases {
-        workers::cron_scheduler(work_queue.is_some()).await?
-    } else {
-        None
-    };
     if let Some(sup) = supervisor.as_mut() {
         let mut wq_consumer_spawned = false;
         let mut scheduled_tasks = build_supervised_schedule_tasks_with_extras(
-            options.use_schedule_leases,
+            true,
             &configured_workers,
             work_queue.is_some(),
             blob_cleanup_store.clone(),
             recovery_cleanup_store,
             chat_unfurl_reap_supervised,
         )?;
-        if options.use_schedule_leases {
-            scheduled_tasks.extend(crate::supervisor::schedule::agent_maintenance_tasks("UTC"));
-        }
+        scheduled_tasks.extend(crate::supervisor::schedule::agent_maintenance_tasks("UTC"));
         if !scheduled_tasks.is_empty() {
             let runner = crate::supervisor::schedule::ScheduleRunner::new(
                 scheduled_tasks,
@@ -903,15 +856,10 @@ pub async fn run_with_options(
         std::env::var("DB_DSN")
             .ok()
             .filter(|dsn| !dsn.is_empty())
-            .map(|dsn| {
+            .map(|_| {
                 Ok::<_, String>(Arc::new(
-                    crate::platform_storage::Runtime::from_env()?.with_database(
-                        WorkerDatabase::from_dsns(
-                            &dsn,
-                            std::env::var("DB_WORKER_DSN").ok().as_deref(),
-                        )
-                        .map_err(|e| e.to_string())?,
-                    ),
+                    crate::platform_storage::Runtime::from_env()?
+                        .with_database(workers::worker_pool(4)?),
                 ))
             })
             .transpose()?
@@ -1148,13 +1096,7 @@ pub async fn run_with_options(
     let setup_control_ready = if subsystems.workers
         && workers::listed("RUST_WORKERS_ON", crate::setup_control::NAME)
     {
-        let request = std::env::var("DB_DSN")
-            .ok()
-            .filter(|s| !s.is_empty())
-            .ok_or("DB_DSN is required for setup-control")?;
-        let worker = std::env::var("DB_WORKER_DSN").ok();
-        let db = WorkerDatabase::from_dsns(&request, worker.as_deref())
-            .map_err(|e| format!("DB_WORKER_DSN: {e}"))?;
+        let pool = workers::worker_pool(2)?;
         let path = std::env::var("SETJOIN_CONTROL_SOCKET")
             .map(|s| s.trim().to_owned())
             .ok()
@@ -1177,7 +1119,11 @@ pub async fn run_with_options(
         let path = std::path::PathBuf::from(path);
         let socket = crate::setup_control::bind(&path)
             .map_err(|e| format!("setup control socket unavailable: {e}"))?;
-        let control = Arc::new(crate::setup_control::Control { db, primary, token });
+        let control = Arc::new(crate::setup_control::Control {
+            pool,
+            primary,
+            token,
+        });
         eprintln!(
             "setjoin-gateway: local setup control socket ready path={}",
             path.display()
@@ -1309,13 +1255,6 @@ pub async fn run_with_options(
         bg_tasks.spawn(async move {
             let res = engine.run(stop.cancelled_owned()).await;
             ("backup-worker", res.map_err(|e| e.to_string()))
-        });
-    }
-    if let Some(worker) = recovery {
-        let stop = root_stop.clone();
-        bg_tasks.spawn(async move {
-            worker.run_until(stop.cancelled_owned()).await;
-            ("recovery-worker", Ok(()))
         });
     }
     if subsystems.workers {
@@ -1479,13 +1418,6 @@ pub async fn run_with_options(
             ("calendar-subscription-sync", Ok(()))
         });
     }
-    if let Some(worker) = chat_reaper {
-        let stop = root_stop.clone();
-        bg_tasks.spawn(async move {
-            worker.run_until(stop.cancelled_owned()).await;
-            ("chat-reaper", Ok(()))
-        });
-    }
     if let Some((worker, direct)) = approval {
         let stop = root_stop.clone();
         let hub = hub_opt.clone();
@@ -1604,13 +1536,6 @@ pub async fn run_with_options(
                 });
             }
         }
-    }
-    if let Some(scheduler) = cron {
-        let stop = root_stop.clone();
-        bg_tasks.spawn(async move {
-            let res = scheduler.run_until(stop.cancelled_owned()).await;
-            ("cron-scheduler", res.map_err(|e| e.to_string()))
-        });
     }
     if let Some(admin_jobs) = admin_jobs {
         if let Some(worker) = admin_jobs.bulk {

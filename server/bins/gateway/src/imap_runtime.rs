@@ -97,8 +97,8 @@ pub fn start_with_tx_factory(
     let pool: usize = number(get, "IMAP_DB_POOL", 16)?;
     let registry = Arc::new(setjoin_imap::ProtocolSessionRegistry::default());
     let worker =
-        setjoin_pg::workers::WorkerDatabase::from_dsns(&dsn, get("DB_WORKER_DSN").as_deref())
-            .map_err(|e| e.to_string())?;
+        setjoin_pg::WorkerPool::from_dsn(get("DB_WORKER_DSN").as_deref().unwrap_or_default(), 4)
+            .map_err(|e| e.0)?;
     let revocations = Arc::new(crate::workers::SessionDenylist::new(worker));
     revocations.attach_imap(registry.clone());
     let direct = get("DB_DIRECT_DSN")

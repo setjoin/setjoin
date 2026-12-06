@@ -12,7 +12,7 @@ use tokio::{
 
 fn hooks() -> Option<setjoin_gateway::webhook::Dispatcher> {
     Some(setjoin_gateway::webhook::Dispatcher::new(
-        setjoin_pg::workers::WorkerDatabase::new("postgres://nobody@127.0.0.1:9/none").unwrap(),
+        setjoin_pg::WorkerPool::from_dsn("postgres://nobody@127.0.0.1:9/none", 1).unwrap(),
         None,
     ))
 }

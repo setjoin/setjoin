@@ -466,30 +466,21 @@ impl<S: ObjectStore + 'static> BlobReapRetryConsumer<S> {
             // Serialize under per-sha256 advisory lock with explicit READ COMMITTED
             // isolation and bounded lock_timeout so a concurrent re-upload cannot race
             // with residual S3 object deletion and a stuck lock never stalls the worker.
-            let db_err = |msg: String| {
-                WorkQueueError::Statement(setjoin_pg::StatementFailure {
-                    sqlstate: None,
-                    hint: None,
-                    message: msg,
-                })
-            };
-            let db = queue.pool().worker_database().map_err(db_err)?;
-            let tx_conn = db
-                .connect_session()
-                .await
-                .map_err(|e| db_err(e.to_string()))?;
-            let exists_res: Result<bool, String> = async {
-                tx_conn.batch("BEGIN ISOLATION LEVEL READ COMMITTED").await?;
-                tx_conn
-                    .batch("SET LOCAL idle_in_transaction_session_timeout = '8s'; SET LOCAL lock_timeout = '3s'")
-                    .await?;
-                tx_conn
-                    .query(
-                        "SELECT pg_catalog.pg_advisory_xact_lock(public.blob_gc_lock_key($1))",
-                        &[(&sha, Type::TEXT)],
-                    )
-                    .await?;
-                let rows = tx_conn
+            let mut tx = queue
+                .pool()
+                .begin_read_write_bounded_with(
+                    Duration::from_secs(15),
+                    Some(Duration::from_secs(8)),
+                    Some(Duration::from_secs(3)),
+                )
+                .await?;
+            let exists_res: Result<bool, WorkQueueError> = async {
+                tx.query(
+                    "SELECT pg_catalog.pg_advisory_xact_lock(public.blob_gc_lock_key($1))",
+                    &[(&sha, Type::TEXT)],
+                )
+                .await?;
+                let rows = tx
                     .query(
                         "SELECT EXISTS(SELECT 1 FROM public.blobs WHERE sha256 = $1)",
                         &[(&sha, Type::TEXT)],
@@ -504,13 +495,13 @@ impl<S: ObjectStore + 'static> BlobReapRetryConsumer<S> {
             let exists = match exists_res {
                 Ok(v) => v,
                 Err(err) => {
-                    let _ = tx_conn.batch("ROLLBACK").await;
+                    let _ = tx.rollback().await;
                     let _ = queue
                         .fail_transient(
                             item.id,
                             item.claim_generation,
                             worker_id,
-                            &err,
+                            &err.to_string(),
                             retry_delay,
                         )
                         .await?;
@@ -519,7 +510,7 @@ impl<S: ObjectStore + 'static> BlobReapRetryConsumer<S> {
             };
             if exists {
                 // Re-uploaded: Mark-and-Sweep GC owns this live blob row now.
-                let _ = tx_conn.batch("ROLLBACK").await;
+                let _ = tx.rollback().await;
                 let _ = queue
                     .complete(item.id, item.claim_generation, worker_id)
                     .await?;
@@ -532,7 +523,7 @@ impl<S: ObjectStore + 'static> BlobReapRetryConsumer<S> {
             .await
             {
                 Ok(Ok(BlobDeleteOutcome::Deleted)) => {
-                    if let Err(err) = tx_conn
+                    if let Err(err) = tx
                         .query(
                             "SELECT public.work_queue_complete($1, $2, $3)",
                             &[
@@ -543,13 +534,13 @@ impl<S: ObjectStore + 'static> BlobReapRetryConsumer<S> {
                         )
                         .await
                     {
-                        let _ = tx_conn.batch("ROLLBACK").await;
-                        return Err(db_err(err));
+                        let _ = tx.rollback().await;
+                        return Err(WorkQueueError::Statement(err));
                     }
-                    tx_conn.batch("COMMIT").await.map_err(db_err)?;
+                    tx.commit().await?;
                 }
                 Ok(Ok(BlobDeleteOutcome::WormLocked403 { detail, .. })) => {
-                    let _ = tx_conn.batch("ROLLBACK").await;
+                    let _ = tx.rollback().await;
                     let _ = queue
                         .fail_transient(
                             item.id,
@@ -561,7 +552,7 @@ impl<S: ObjectStore + 'static> BlobReapRetryConsumer<S> {
                         .await?;
                 }
                 Ok(Err(err)) => {
-                    let _ = tx_conn.batch("ROLLBACK").await;
+                    let _ = tx.rollback().await;
                     eprintln!("blob cleanup retry: minio remove still failing sha256={sha}: {err}");
                     let _ = queue
                         .fail_transient(
@@ -574,7 +565,7 @@ impl<S: ObjectStore + 'static> BlobReapRetryConsumer<S> {
                         .await?;
                 }
                 Err(_) => {
-                    let _ = tx_conn.batch("ROLLBACK").await;
+                    let _ = tx.rollback().await;
                     let _ = queue
                         .fail_transient(
                             item.id,

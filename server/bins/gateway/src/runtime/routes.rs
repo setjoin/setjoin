@@ -11,7 +11,6 @@ use crate::workers::SessionDenylist;
 use crate::RouteTable;
 use setjoin_authz::auth_authority::{AuthAuthority, AuthKeySource};
 use setjoin_authz::token::KeySource;
-use setjoin_pg::workers::WorkerDatabase;
 use setjoin_pg::{ListenHub, ScopedExecutor};
 
 pub struct RouteDeps {
@@ -82,10 +81,10 @@ pub async fn build(
         );
     if let Some(authority) = deps.auth_authority.clone() {
         let keys = Arc::new(AuthKeySource::new(authority));
-        return build_with_keys(settings, deps, table, edge, website, dsn, pool, exec, keys).await;
+        return build_with_keys(settings, deps, table, edge, website, pool, exec, keys).await;
     }
     let keys = build_legacy_jwks(&env, deps.allow_private_keys)?;
-    build_with_keys(settings, deps, table, edge, website, dsn, pool, exec, keys).await
+    build_with_keys(settings, deps, table, edge, website, pool, exec, keys).await
 }
 
 fn build_legacy_jwks(
@@ -179,7 +178,6 @@ async fn build_with_keys<K: KeySource + 'static>(
     table: RouteTable,
     edge: EdgeLimit,
     website: Option<Arc<setjoin_static::website::Website>>,
-    dsn: String,
     pool: usize,
     exec: ScopedExecutor,
     keys: Arc<K>,
@@ -233,8 +231,7 @@ async fn build_with_keys<K: KeySource + 'static>(
         worker: worker_exec.clone(),
         jobs: {
             let jobs = crate::compliance::SearchJobs::new(
-                setjoin_pg::workers::WorkerDatabase::new(&compliance_worker_dsn)
-                    .map_err(|e| e.to_string())?,
+                setjoin_pg::WorkerPool::from_dsn(&compliance_worker_dsn, 4).map_err(|e| e.0)?,
                 pool,
             );
             match search_work_queue {
@@ -262,8 +259,11 @@ async fn build_with_keys<K: KeySource + 'static>(
             .with_attachment_secrets(attachment_secret, attachment_previous_secret)
             .with_workers(
                 compliance.worker.clone(),
-                WorkerDatabase::from_dsns(&dsn, env("DB_WORKER_DSN").as_deref())
-                    .map_err(|e| e.to_string())?,
+                setjoin_pg::WorkerPool::from_dsn(
+                    env("DB_WORKER_DSN").as_deref().unwrap_or_default(),
+                    4,
+                )
+                .map_err(|e| e.0)?,
             )
             .with_sessions(denylist.clone())
             .with_direct(
@@ -316,7 +316,7 @@ async fn build_with_keys<K: KeySource + 'static>(
     let chat_compliance = crate::chat_compliance::ChatComplianceRoute {
         exec: exec.clone(),
         worker: compliance.worker.clone(),
-        database: WorkerDatabase::new(&compliance_worker_dsn).map_err(|e| e.to_string())?,
+        database: setjoin_pg::WorkerPool::from_dsn(&compliance_worker_dsn, 4).map_err(|e| e.0)?,
         store: compliance.store.clone(),
         keys: keys.clone(),
         issuer: issuer.clone(),
@@ -414,8 +414,15 @@ async fn build_with_keys<K: KeySource + 'static>(
         exec: exec.clone(),
         worker: worker_exec.clone(),
         queue: Some(
-            WorkerDatabase::from_dsns(&dsn, env("DB_WORKER_DSN").as_deref())
-                .map_err(|e| format!("DB_WORKER_DSN: {e}"))?,
+            setjoin_pg::WorkerPool::from_dsn(
+                env("DB_WORKER_DSN").as_deref().unwrap_or_default(),
+                2,
+            )
+            .map_err(|e| format!("DB_WORKER_DSN: {e}"))?
+            .with_audit_keys(
+                env("DB_ENCRYPTION_KEY").unwrap_or_default(),
+                env("AUDIT_HMAC_KEY").unwrap_or_default(),
+            ),
         ),
         keys: keys.clone(),
         issuer: issuer.clone(),
@@ -623,8 +630,11 @@ async fn build_with_keys<K: KeySource + 'static>(
         issuer: issuer.clone(),
         secrets: crate::admin_identity_v2::SourceSecrets::from_process_env().with_probe(Arc::new(
             crate::directory_sync::DirectoryProbe(
-                WorkerDatabase::from_dsns(&dsn, env("DB_WORKER_DSN").as_deref())
-                    .map_err(|e| format!("DB_WORKER_DSN: {e}"))?,
+                setjoin_pg::WorkerPool::from_dsn(
+                    env("DB_WORKER_DSN").as_deref().unwrap_or_default(),
+                    4,
+                )
+                .map_err(|e| format!("DB_WORKER_DSN: {}", e.0))?,
             ),
         )),
         tx_factory: tx_factory.clone(),
@@ -820,8 +830,8 @@ async fn build_with_keys<K: KeySource + 'static>(
         push = push.with_listen_hub(hub);
     }
     push.worker = Some(
-        WorkerDatabase::from_dsns(&dsn, env("DB_WORKER_DSN").as_deref())
-            .map_err(|e| format!("push DB_WORKER_DSN: {e}"))?,
+        setjoin_pg::WorkerPool::from_dsn(env("DB_WORKER_DSN").as_deref().unwrap_or_default(), 4)
+            .map_err(|e| format!("push DB_WORKER_DSN: {}", e.0))?,
     );
     push.production = env("TLS_CERT_FILE").is_some()
         || env("TLS_CERT").is_some()

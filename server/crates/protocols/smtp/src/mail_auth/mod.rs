@@ -33,7 +33,7 @@ impl MailAuth {
     }
     pub(crate) async fn delivery_dmarc(
         &self,
-        db: &setjoin_pg::workers::WorkerDatabase,
+        db: &setjoin_pg::WorkerPool,
         from: &str,
         message_id: &str,
         spf: &str,
@@ -59,7 +59,7 @@ impl MailAuth {
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn delivery_arc(
         &self,
-        db: &setjoin_pg::workers::WorkerDatabase,
+        db: &setjoin_pg::WorkerPool,
         raw: &[u8],
         from: &str,
         envelope: &str,
