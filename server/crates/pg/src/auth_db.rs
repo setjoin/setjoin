@@ -134,8 +134,9 @@ fn validate_params(
 ///
 /// - [`SqlScope::UserScoped`] runs exclusively on the `setjoin_app` pool
 ///   (`NOBYPASSRLS`) with `SET LOCAL app.current_user_id`.
-/// - [`SqlScope::AuthPreScope`] and [`SqlScope::WorkerBypass`] run exclusively
-///   on the private `setjoin_worker` pool (`BYPASSRLS`).
+/// - The dual-pool adapter runs [`SqlScope::AuthPreScope`] and [`SqlScope::WorkerBypass`]
+///   on the private `setjoin_worker` pool (`BYPASSRLS`). The app-only adapter
+///   uses the request credential for every contract and stays subject to its grants and RLS.
 #[derive(Clone)]
 pub struct AuthDb {
     app: AppPool,

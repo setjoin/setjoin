@@ -524,9 +524,9 @@ detect a reconnect even when they missed the intervening offline state.
   `setjoin-identity` routing `SqlScope::UserScoped` statements onto `AppPool` (`setjoin_app`,
   `NOBYPASSRLS`) with `SET LOCAL app.current_user_id`, `SqlScope::AuthPreScope` reads inside
   `BEGIN READ ONLY` on the private worker read seam (`setjoin_worker`, `BYPASSRLS`), and
-  `SqlScope::WorkerBypass` statements onto `AdminWorkerPool` (`setjoin_worker`), with
-  `from_pools` / `app_only` constructors gated behind `mint | worker-pool` so domain crates
-  cannot mint credentials or obtain `WorkerTx`.
+  `SqlScope::WorkerBypass` statements onto `AdminWorkerPool` (`setjoin_worker`).
+  The explicit `app_only` adapter uses the request credential for every contract, subject to its
+  grants and RLS. Both constructors require `mint | worker-pool`.
 - **Deepening A1.4 (`#677`):** `setjoin-pg/mint` is restricted strictly to `setjoin-authz` (plus
   `setjoin-pg` `[dev-dependencies]`); binaries (`bins/gateway`, `bins/auth`, `bins/setjoind`)
   enable only `worker-pool`. Deleted `ScopedExecutor`, `ScopedTx`, `ScopedReadTx`, legacy
