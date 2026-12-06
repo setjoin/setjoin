@@ -74,9 +74,9 @@ the same pool); an `ip_rules` timeout or error rejects (`ip_rules_unavailable`,
 #367). Cancelling a query must leave the pool reusable;
 `tasks::ip_rule_lookup_uses_go_three_second_query_budget` exercises that boundary.
 
-Worker pools (#367): `WorkerPools` holds two bounded `ScopedExecutor`s on
-DB_WORKER_DSN (fallback DB_DSN): `check` (8) for lockout_check, detect_spray and
-the spray side effects, and a reserved `record` (2) for lockout_clear/escalate so
+Worker pools (#367): `WorkerPools` holds two bounded `WorkerPool` instances on the required
+`DB_WORKER_DSN` credential. It uses `check` (8) for lockout_check, detect_spray and
+the spray side effects, and reserves `record` (2) for lockout_clear/escalate so
 pre-auth floods cannot starve failure accounting. Checkout waits 1 s, creation
 2 s, statement 2 s (server-side cancel on timeout). Fail closed on any error:
 `lockout_unavailable`, `spray_unavailable`, `rate_limit_unavailable`,
