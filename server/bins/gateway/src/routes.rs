@@ -25,6 +25,18 @@ use crate::Body;
 
 pub type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 
+/// Attach the route's worker credential and retain its runtime membership listener.
+pub(crate) fn with_admin_worker(
+    factory: &setjoin_authz::principals::TxFactory,
+    worker: &setjoin_pg::WorkerPool,
+) -> setjoin_authz::principals::TxFactory {
+    setjoin_authz::principals::TxFactory::with_admin_pool(
+        factory.app_pool().clone(),
+        worker.admin_pool(),
+        Arc::clone(factory.group_resolver()),
+    )
+}
+
 /// What a route receives besides the request.
 #[derive(Clone)]
 pub struct RequestContext {

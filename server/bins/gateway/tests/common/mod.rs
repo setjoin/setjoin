@@ -480,14 +480,10 @@ pub fn tx_factory(
     app: &setjoin_pg::AppPool,
     worker: Option<&setjoin_pg::WorkerPool>,
 ) -> setjoin_authz::principals::TxFactory {
-    let app_pool = app.clone();
-    let groups = Arc::new(setjoin_authz::groups::GroupResolver::new(app_pool.clone()));
-    match worker {
-        Some(wp) => {
-            setjoin_authz::principals::TxFactory::with_admin_pool(app_pool, wp.admin_pool(), groups)
-        }
-        None => setjoin_authz::principals::TxFactory::with_group_resolver(app_pool, groups),
-    }
+    setjoin_authz::principals::TxFactory::without_listener(
+        app.clone(),
+        worker.map(setjoin_pg::WorkerPool::admin_pool),
+    )
 }
 
 #[allow(dead_code)]

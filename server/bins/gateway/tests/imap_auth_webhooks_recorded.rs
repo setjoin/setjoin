@@ -145,12 +145,9 @@ async fn imap_auth_webhooks() -> Result<(), BoxError> {
                 .map_err(|e| e.to_string())?;
                 let worker_pool = setjoin_pg::WorkerPool::from_dsn(db.worker_dsn(), 4)
                     .map_err(|e| e.to_string())?;
-                let groups =
-                    std::sync::Arc::new(setjoin_authz::groups::GroupResolver::new(app_pool.clone()));
-                let tx_factory = setjoin_authz::principals::TxFactory::with_admin_pool(
+                let tx_factory = setjoin_authz::principals::TxFactory::without_listener(
                     app_pool,
-                    worker_pool.admin_pool(),
-                    groups,
+                    Some(worker_pool.admin_pool()),
                 );
                 let server = Server::new(
                     tx_factory,

@@ -48,9 +48,7 @@ impl Default for HealthState {
 
 impl<K: KeySource + 'static> PlatformRoute<K> {
     pub fn new(exec: AppPool, keys: Arc<K>, issuer: String) -> Self {
-        let groups = Arc::new(setjoin_authz::groups::GroupResolver::new(exec.clone()));
-        let tx_factory =
-            setjoin_authz::principals::TxFactory::with_group_resolver(exec.clone(), groups);
+        let tx_factory = setjoin_authz::principals::TxFactory::new(exec.clone());
         Self {
             exec,
             worker: None,
@@ -77,13 +75,7 @@ impl<K: KeySource + 'static> PlatformRoute<K> {
         self
     }
     pub fn with_worker(mut self, worker: WorkerPool) -> Self {
-        let app_pool = self.tx_factory.app_pool().clone();
-        let groups = Arc::new(setjoin_authz::groups::GroupResolver::new(app_pool.clone()));
-        self.tx_factory = setjoin_authz::principals::TxFactory::with_admin_pool(
-            app_pool,
-            worker.admin_pool(),
-            groups,
-        );
+        self.tx_factory = crate::routes::with_admin_worker(&self.tx_factory, &worker);
         self.worker = Some(worker);
         self
     }

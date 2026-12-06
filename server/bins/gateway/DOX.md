@@ -666,6 +666,9 @@ Gateway and protocol route construction receives the long-lived admission transa
 factory from the runtime (#675). Each authenticated request uses its request pool and
 shared group membership subscription. Database-backed standalone startup obtains
 worker credentials from `DB_WORKER_DSN` and subscribes via `DB_DIRECT_DSN`.
+Attaching a worker to a route or its deploy wizard retains the factory's group
+resolver. Routes constructed without a subscribed factory read memberships on
+each request.
 
 
 The global CSRF rejection is native before route budgets/authentication, including

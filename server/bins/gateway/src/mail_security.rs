@@ -32,11 +32,9 @@ pub struct MailSecurityRoute<K: KeySource + 'static> {
 
 impl<K: KeySource + 'static> MailSecurityRoute<K> {
     pub fn new(exec: AppPool, worker: WorkerPool, keys: Arc<K>, issuer: String) -> Self {
-        let groups = Arc::new(setjoin_authz::groups::GroupResolver::new(exec.clone()));
-        let tx_factory = setjoin_authz::principals::TxFactory::with_admin_pool(
+        let tx_factory = setjoin_authz::principals::TxFactory::without_listener(
             exec.clone(),
-            worker.admin_pool(),
-            groups,
+            Some(worker.admin_pool()),
         );
         Self {
             exec,
