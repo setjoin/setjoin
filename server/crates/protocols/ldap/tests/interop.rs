@@ -55,8 +55,10 @@ async fn test_ldap_container_clients() {
     let app = setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).unwrap();
     let worker = setjoin_pg::AdminWorkerPool::from_dsn(db.worker_dsn(), 4).unwrap();
     let groups = std::sync::Arc::new(setjoin_authz::groups::GroupResolver::new(app.clone()));
-    let tx = setjoin_authz::principals::TxFactory::with_admin_pool(app, worker, groups);
-    let server = fixture_server(tx, "ldap1.test").with_tls(Arc::new(tls));
+    let tx = setjoin_authz::principals::TxFactory::with_admin_pool(app, worker.clone(), groups);
+    let server = Server::new(tx, Some(worker), "ldap1.test")
+        .with_threat_gate(Arc::new(FixtureGate))
+        .with_tls(Arc::new(tls));
     let task = tokio::spawn(Arc::new(server).serve(l, rx));
     let outcome = std::panic::AssertUnwindSafe(async {
         let ca = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -184,7 +186,4 @@ impl setjoin_threat::ThreatGate for FixtureGate {
     ) -> futures_util::future::BoxFuture<'a, (setjoin_threat::ThreatAction, String)> {
         Box::pin(async { (setjoin_threat::ThreatAction::Allow, String::new()) })
     }
-}
-fn fixture_server(tx: setjoin_authz::principals::TxFactory, domain: impl Into<String>) -> Server {
-    Server::new(tx, domain).with_threat_gate(Arc::new(FixtureGate))
 }

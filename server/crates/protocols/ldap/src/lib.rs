@@ -8,6 +8,7 @@ mod wire;
 use futures_util::{SinkExt, StreamExt};
 use ldap3_proto::{proto::*, LdapCodec};
 use setjoin_authz::principals::{MailboxPrincipal, PrincipalError, TxFactory, UserPrincipal};
+use setjoin_pg::AdminWorkerPool;
 use std::{io, sync::Arc};
 pub use tls::{server_config as production_tls, server_config_with_pqc as production_tls_with_pqc};
 use tokio_util::codec::Framed;
@@ -39,6 +40,7 @@ pub struct Server {
     tls: Option<Arc<tokio_rustls::rustls::ServerConfig>>,
     threat: ThreatPolicy,
     tx_factory: Option<TxFactory>,
+    gal_worker: Option<AdminWorkerPool>,
     domain: String,
     starttls: bool,
     max_connections: Option<usize>,
@@ -52,6 +54,7 @@ impl Default for Server {
             tls: None,
             threat: ThreatPolicy::Disabled,
             tx_factory: None,
+            gal_worker: None,
             domain: String::new(),
             starttls: false,
             max_connections: None,
@@ -67,8 +70,13 @@ impl Server {
         self
     }
 
-    pub fn with_tx_factory(mut self, tx_factory: TxFactory) -> Self {
+    pub fn with_tx_factory(
+        mut self,
+        tx_factory: TxFactory,
+        gal_worker: Option<AdminWorkerPool>,
+    ) -> Self {
         self.tx_factory = Some(tx_factory);
+        self.gal_worker = gal_worker;
         self
     }
 
@@ -127,12 +135,16 @@ impl Server {
         Ok(self)
     }
 
-    pub fn new(tx_factory: TxFactory, domain: impl Into<String>) -> Self {
+    pub fn new(
+        tx_factory: TxFactory,
+        gal_worker: Option<AdminWorkerPool>,
+        domain: impl Into<String>,
+    ) -> Self {
         Self {
-            tx_factory: Some(tx_factory),
             domain: domain.into(),
             ..Self::default()
         }
+        .with_tx_factory(tx_factory, gal_worker)
     }
     pub fn with_tls(mut self, tls: Arc<tokio_rustls::rustls::ServerConfig>) -> Self {
         self.tls = Some(tls);

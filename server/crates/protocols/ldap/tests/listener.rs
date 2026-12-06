@@ -227,6 +227,10 @@ async fn recorded_successful_bind() {
 }
 
 async fn replay_cases(names: &[&str]) {
+    replay_cases_with_gal_worker(names, true).await
+}
+
+async fn replay_cases_with_gal_worker(names: &[&str], gal_worker: bool) {
     use futures_util::FutureExt;
     use setjoin_conformance::harness::Db;
     let _serial = SERIAL.lock().await;
@@ -249,11 +253,22 @@ async fn replay_cases(names: &[&str]) {
         .unwrap()
         .iter()
         .any(|c| c["name"] == names[0]);
-    if extra {
+    if extra || !gal_worker {
         owner
             .batch_execute(include_str!("../oracle/seed-extra.sql"))
             .await
             .unwrap();
+    }
+    if names.contains(&"contacts-search") {
+        // Alice and Bob each own a shared address book. Only Alice's contact belongs in the response.
+        owner.batch_execute(
+            "WITH book AS (
+                INSERT INTO addressbooks(mailbox_id, name, is_shared) VALUES (9342022, 'Shared', true)
+                RETURNING id
+             )
+             INSERT INTO contacts(addressbook_id, vcard_uid, display_name)
+             SELECT id, 'ldap1-bob-contact', 'Bob Contact' FROM book"
+        ).await.unwrap();
     }
     owner
         .execute(
@@ -265,7 +280,8 @@ async fn replay_cases(names: &[&str]) {
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = l.local_addr().unwrap();
     let (stop, rx) = watch::channel(false);
-    let server = fixture_server_for_db(&db, "ldap1.test").with_tls(tls_server());
+    let server = fixture_server(db.app_dsn(), db.worker_dsn(), "ldap1.test", gal_worker)
+        .with_tls(tls_server());
     let task = tokio::spawn(Arc::new(server).serve(l, rx));
     let outcome = std::panic::AssertUnwindSafe(async {
         let corpus:serde_json::Value=serde_json::from_str(if extra {
@@ -608,8 +624,7 @@ async fn disconnect_cancels_a_blocked_directory_query() {
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = l.local_addr().unwrap();
     let (stop, rx) = watch::channel(false);
-    let server =
-        fixture_server(tx_factory(&dsn, db.worker_dsn()), "ldap1.test").with_tls(tls_server());
+    let server = fixture_server(&dsn, db.worker_dsn(), "ldap1.test", true).with_tls(tls_server());
     let task = tokio::spawn(Arc::new(server).serve(l, rx));
     let corpus: serde_json::Value =
         serde_json::from_str(include_str!("../oracle/go-sessions.json")).unwrap();
@@ -739,7 +754,7 @@ async fn global_operation_budget_sheds_before_authentication() {
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = l.local_addr().unwrap();
     let (stop, rx) = watch::channel(false);
-    let server = fixture_server(tx_factory(&dsn, db.worker_dsn()), "ldap1.test")
+    let server = fixture_server(&dsn, db.worker_dsn(), "ldap1.test", true)
         .with_tls(tls_server())
         .with_max_inflight(1);
     let task = tokio::spawn(Arc::new(server).serve(l, rx));
@@ -861,8 +876,7 @@ async fn cancel_stops_an_active_directory_query() {
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = l.local_addr().unwrap();
     let (stop, rx) = watch::channel(false);
-    let server =
-        fixture_server(tx_factory(&dsn, db.worker_dsn()), "ldap1.test").with_tls(tls_server());
+    let server = fixture_server(&dsn, db.worker_dsn(), "ldap1.test", true).with_tls(tls_server());
     let task = tokio::spawn(Arc::new(server).serve(l, rx));
     let corpus: serde_json::Value =
         serde_json::from_str(include_str!("../oracle/go-sessions.json")).unwrap();
@@ -949,6 +963,16 @@ async fn cancel_stops_an_active_directory_query() {
 #[tokio::test]
 async fn recorded_empty_directory_ous() {
     replay_cases(&["groups-empty", "resources-empty", "contacts-empty"]).await
+}
+#[tokio::test]
+async fn app_scoped_directory_reads_without_a_gal_worker() {
+    // The extra fixture includes Team and Room. Their mailboxes do not belong to Alice.
+    replay_cases_with_gal_worker(&["groups-empty", "resources-empty"], false).await;
+    replay_cases_with_gal_worker(
+        &["contacts-search", "contacts-base", "contacts-compare"],
+        false,
+    )
+    .await;
 }
 #[tokio::test]
 async fn recorded_other_ou_matching_filters() {
@@ -1281,25 +1305,24 @@ impl setjoin_threat::ThreatGate for FixtureGate {
         Box::pin(async { (setjoin_threat::ThreatAction::Allow, String::new()) })
     }
 }
-fn tx_factory(app_dsn: &str, worker_dsn: &str) -> setjoin_authz::principals::TxFactory {
+fn fixture_server(
+    app_dsn: &str,
+    worker_dsn: &str,
+    domain: impl Into<String>,
+    gal_worker: bool,
+) -> Server {
     let app = setjoin_pg::AppPool::from_dsn(app_dsn, 4).unwrap();
     let worker = setjoin_pg::AdminWorkerPool::from_dsn(worker_dsn, 4).unwrap();
     let groups = Arc::new(setjoin_authz::groups::GroupResolver::new(app.clone()));
-    setjoin_authz::principals::TxFactory::with_admin_pool(app, worker, groups)
-}
-
-fn fixture_server(tx: setjoin_authz::principals::TxFactory, domain: impl Into<String>) -> Server {
-    Server::new(tx, domain).with_threat_gate(Arc::new(FixtureGate))
+    let tx = setjoin_authz::principals::TxFactory::with_admin_pool(app, worker.clone(), groups);
+    Server::new(tx, gal_worker.then_some(worker), domain).with_threat_gate(Arc::new(FixtureGate))
 }
 
 fn fixture_server_for_db(
     db: &setjoin_conformance::harness::Db,
     domain: impl Into<String>,
 ) -> Server {
-    fixture_server(
-        tx_factory(db.app.as_deref().unwrap_or(&db.dsn), db.worker_dsn()),
-        domain,
-    )
+    fixture_server(db.app_dsn(), db.worker_dsn(), domain, true)
 }
 
 #[tokio::test]

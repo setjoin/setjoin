@@ -2,7 +2,7 @@
 //! keyed by the authenticated principal's primary mailbox (never the base DN).
 use super::{result, BoundPrincipal, Server};
 use ldap3_proto::{control::LdapControl, proto::*};
-use setjoin_pg::{Param, Row, Type};
+use setjoin_pg::{AdminWorkerPool, Param, Row, StatementFailure, Type};
 
 pub fn base(domain: &str) -> String {
     domain
@@ -521,6 +521,12 @@ impl Server {
 }
 
 impl Server {
+    fn gal_worker_for(&self, kind: &str) -> Option<&AdminWorkerPool> {
+        self.gal_worker
+            .as_ref()
+            .filter(|_| matches!(kind, "groups" | "resources"))
+    }
+
     async fn compare_other(
         &self,
         principal: &BoundPrincipal,
@@ -537,32 +543,16 @@ impl Server {
    "contacts"=>"SELECT LOWER(c.display_name),'',COALESCE(LOWER(c.last_name),''),COALESCE(LOWER(c.first_name),''),COALESCE(LOWER(c.company),''),COALESCE(LOWER(c.job_title),'') FROM contacts c JOIN addressbooks ab ON ab.id=c.addressbook_id WHERE c.display_name ILIKE $1 AND ab.is_shared=TRUE LIMIT 1",
    _=>return LdapResultCode::NoSuchObject,
   };
-        let rows = if matches!(kind, "groups" | "resources") {
-            if tx_factory.has_admin_worker_pool() {
-                let Ok(rows) = tx_factory
-                    .run_gal_worker_read(query, &[(&cn, Type::TEXT)])
-                    .await
-                else {
-                    return LdapResultCode::NoSuchAttribute;
-                };
-                rows
-            } else {
-                let Ok(rows) = tx_factory
-                    .run_user_read_pipelined(&principal.user, query, &[(&cn, Type::TEXT)])
-                    .await
-                else {
-                    return LdapResultCode::NoSuchAttribute;
-                };
-                rows
-            }
+        let params: &[Param<'_>] = &[(&cn, Type::TEXT)];
+        let rows = if let Some(worker) = self.gal_worker_for(kind) {
+            gal_worker_read(worker, query, params).await
         } else {
-            let Ok(rows) = tx_factory
-                .run_user_read_pipelined(&principal.user, query, &[(&cn, Type::TEXT)])
+            tx_factory
+                .run_user_read_pipelined(&principal.user, query, params)
                 .await
-            else {
-                return LdapResultCode::NoSuchAttribute;
-            };
-            rows
+        };
+        let Ok(rows) = rows else {
+            return LdapResultCode::NoSuchAttribute;
         };
         let Some(row) = rows.first() else {
             return LdapResultCode::NoSuchAttribute;
@@ -639,21 +629,10 @@ impl Server {
             params.push((&fetch, Type::INT8));
             params.push((&offset, Type::INT8));
         }
-        let rows = if matches!(kind, "groups" | "resources") {
-            if tx_factory.has_admin_worker_pool() {
-                tx_factory
-                    .run_gal_worker_read(&query, &params)
-                    .await
-                    .map_err(|_| ())?
-            } else {
-                let mut tx = tx_factory
-                    .begin_user_read(&principal.user)
-                    .await
-                    .map_err(|_| ())?;
-                let rows = tx.query(&query, &params).await.map_err(|_| ())?;
-                tx.finish().await.map_err(|_| ())?;
-                rows
-            }
+        let rows = if let Some(worker) = self.gal_worker_for(kind) {
+            gal_worker_read(worker, &query, &params)
+                .await
+                .map_err(|_| ())?
         } else {
             let mut tx = tx_factory
                 .begin_user_read(&principal.user)
@@ -665,4 +644,18 @@ impl Server {
         };
         Ok((rows, cap))
     }
+}
+
+// Groups and Resources are organization-wide. The caller builds the directory query here.
+async fn gal_worker_read(
+    worker: &AdminWorkerPool,
+    sql: &str,
+    params: &[Param<'_>],
+) -> Result<Vec<Row>, StatementFailure> {
+    let mut tx = worker.begin_pre_auth_read().await?;
+    let rows = tx.query(sql, params).await;
+    let finish = tx.finish().await;
+    let rows = rows?;
+    finish?;
+    Ok(rows)
 }

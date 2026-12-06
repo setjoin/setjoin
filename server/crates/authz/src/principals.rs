@@ -1228,22 +1228,6 @@ impl TxFactory {
             .await
     }
 
-    /// Execute a read-only cross-tenant GAL directory query via `AdminWorkerPool`
-    /// (`setjoin_worker`, `BYPASSRLS`) when wired.
-    pub async fn run_gal_worker_read(
-        &self,
-        sql: &str,
-        params: &[Param<'_>],
-    ) -> Result<Vec<Row>, StatementFailure> {
-        let admin = self.require_admin_pool()?;
-        let mut tx = admin.begin_pre_auth_read().await?;
-        let res = tx.query(sql, params).await;
-        let finish = tx.finish().await;
-        let rows = res?;
-        finish?;
-        Ok(rows)
-    }
-
     /// Record a best-effort authentication event in `auth_event_log` on the long-lived `AppPool`.
     pub async fn record_auth_event(
         &self,
