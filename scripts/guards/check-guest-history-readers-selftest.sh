@@ -15,6 +15,7 @@ fi
 
 manifest='chat_messages_list sql/reducers/chat_message.sql
 chat_messages_since sql/reducers/chat_message.sql
+chat_messages_page sql/reducers/chat_message.sql
 chat_thread_list sql/reducers/chat_message.sql
 chat_search sql/reducers/chat_search.sql
 chat_conversation_list sql/reducers/chat_read.sql
@@ -75,4 +76,4 @@ if [ "$fail" -ne 0 ]; then
   echo "check-guest-history-readers selftest: FAILED"
   exit 1
 fi
-echo "check-guest-history-readers selftest OK (18/18 mutations caught + clean copy passes)"
+echo "check-guest-history-readers selftest OK (19/19 mutations caught + clean copy passes)"

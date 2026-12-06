@@ -21,16 +21,14 @@ function sessionWith(apps: Partial<Record<string, boolean>>): JmapSession {
     capabilities: {},
     branding: { name: 'SetJoin', logoUrl: '' },
     effectiveCapabilities: {
-      // Every AppId defaults false here (an absent key is treated as enabled
-      // by effectiveCaps' own default-allow filter — this fixture predates
-      // approvals/drive/chat/meet, so those four silently rendered as
-      // "enabled" in every test until they were listed explicitly).
+      // Every AppId defaults false here so tests explicitly opt in to the
+      // apps they want enabled (matching strict capability hydration).
       apps: {
         mail: false, calendar: false, contacts: false, tasks: false,
         approvals: false, drive: false, chat: false, meet: false,
         ...apps,
       },
-      features: { assist: false, bundles: false },
+      features: {},
     },
   } as JmapSession;
 }

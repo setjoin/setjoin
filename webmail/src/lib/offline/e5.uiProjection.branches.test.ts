@@ -32,7 +32,7 @@ function base(overrides: Partial<StatusProjectionInput> = {}): StatusProjectionI
 		blockingIssue: 'none',
 		manualMode: 'online',
 		automaticWork: {
-			rolloutMode: 'execute',
+			enabled: true,
 			executionMode: 'foregroundReconnectOnly',
 			backgroundExecution: false,
 		},

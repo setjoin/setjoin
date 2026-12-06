@@ -575,9 +575,7 @@ impl Session {
                 "SELECT t.id, t.mailbox_id, COALESCE(t.total_count, 0)::bigint, \
                  COALESCE(t.unread_count, 0)::bigint, \
                  COALESCE(t.imap_uid_validity, 0)::bigint, COALESCE(t.imap_uid_next, 1)::bigint, \
-                 COALESCE((SELECT enabled FROM feature_toggles \
-                           WHERE key='feature.imap_membership_uid'),FALSE) \
-                 AND COALESCE((imap_membership_uid_readiness(t.id)->>'ready')::boolean,FALSE), \
+                 COALESCE((imap_membership_uid_readiness(t.id)->>'ready')::boolean,FALSE), \
                  (COALESCE(m.jmap_email_state, 0) + 1)::bigint \
                  FROM tags t JOIN mailboxes m ON m.id = t.mailbox_id \
                  WHERE m.user_id = $1 AND (t.name = $2 OR NULLIF(t.imap_name, '') = $2) \
@@ -729,9 +727,7 @@ impl Session {
                     "SELECT COALESCE(t.total_count, 0)::bigint, \
                      COALESCE(t.imap_uid_validity, 0)::bigint, \
                      COALESCE(t.imap_uid_next, 1)::bigint, \
-                     COALESCE((SELECT enabled FROM feature_toggles \
-                               WHERE key='feature.imap_membership_uid'),FALSE) \
-                     AND COALESCE((imap_membership_uid_readiness(t.id)->>'ready')::boolean,FALSE), \
+                     COALESCE((imap_membership_uid_readiness(t.id)->>'ready')::boolean,FALSE), \
                      (COALESCE(m.jmap_email_state, 0) + 1)::bigint, \
                      GREATEST( \
                        COALESCE((SELECT MAX(t2.imap_uid_next) FROM tags t2 WHERE t2.mailbox_id = m.id), 1) - 1, \

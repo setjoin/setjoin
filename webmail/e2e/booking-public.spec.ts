@@ -34,7 +34,7 @@ test.describe("Booking public page @user", () => {
     }
     createdIds.clear();
     if (adminToken) {
-      await setBookingFeature(request, false, adminToken, ownerToken).catch(
+      await setBookingFeature(request, true, adminToken, ownerToken).catch(
         () => undefined,
       );
     }

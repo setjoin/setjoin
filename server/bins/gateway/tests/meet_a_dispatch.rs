@@ -79,11 +79,20 @@ async fn run(kill: bool, rollback: bool) -> Result<(), BoxError> {
         )
         .await?
         .map(|r| r.get(0));
-    c.execute(
-        "INSERT INTO feature_toggles(key,enabled) VALUES('feature.meet',true) ON CONFLICT (key) DO UPDATE SET enabled=true",
-        &[],
-    )
-    .await?;
+    let guest_toggle: Option<bool> = c
+        .query_opt(
+            "SELECT enabled FROM feature_toggles WHERE key='meet.guest_access'",
+            &[],
+        )
+        .await?
+        .map(|r| r.get(0));
+    for key in ["feature.meet", "meet.guest_access"] {
+        c.execute(
+            "INSERT INTO feature_toggles(key,enabled) VALUES($1,true) ON CONFLICT (key) DO UPDATE SET enabled=true",
+            &[&key],
+        )
+        .await?;
+    }
     let result = std::panic::AssertUnwindSafe(async {
         let hits = Arc::new(AtomicUsize::new(0));
         let observed = hits.clone();
@@ -361,6 +370,22 @@ async fn run(kill: bool, rollback: bool) -> Result<(), BoxError> {
         None => {
             c.execute("DELETE FROM feature_toggles WHERE key='feature.meet'", &[])
                 .await?;
+        }
+    }
+    match guest_toggle {
+        Some(v) => {
+            c.execute(
+                "UPDATE feature_toggles SET enabled=$1 WHERE key='meet.guest_access'",
+                &[&v],
+            )
+            .await?;
+        }
+        None => {
+            c.execute(
+                "DELETE FROM feature_toggles WHERE key='meet.guest_access'",
+                &[],
+            )
+            .await?;
         }
     }
     match result {

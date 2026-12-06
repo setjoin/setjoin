@@ -270,10 +270,12 @@ checks this fallback without querying or mutating a database.
 
 Schema-oracle parameterization: the immutable #354 recordings use V275 and its
 predecessor. `direct_db.py` now retargets expected schema-version and migration-name
-tokens from the canonical source catalog, and the behind fixture removes that
-catalog's latest version. Actual stdout/stderr, pending names, exit and committed
-version deltas remain exact. Adding V276 therefore preserves the recorded CLI
-contract without editing goldens or hiding a wrong reported version.
+tokens from the canonical source catalog. Behind cases stage the pending migration's
+preconditions on the assigned disposable database. For V313 they recreate the two
+V209 offline-policy columns and check that both survive rollback and cancellation
+and disappear after successful apply. Teardown restores the affected ledger rows
+with their original timestamps. The recorded CLI output, exit and committed
+version deltas remain exact.
 
 Bootstrap-oracle teardown reuses backup_oracle.py's bounded fixture reset before
 restoring every saved table, sequence and grant. Each generated drop runs in its

@@ -11,7 +11,7 @@
 // intake, not at drain time) so every `dc_outbound` 'upsert' row always
 // carries a real, already-created node_id -- matching ContentStore's
 // nodeId-keyed contract (`readLocalManifest`/`putLocal` take no relPath).
-import { branchSiblingName, conflictSiblingName, dedupeName } from './names.js';
+import { boundedConflictSiblingName, branchSiblingName, conflictSiblingName, dedupeName, fitConflictSiblingParts, MAX_NODE_NAME_CHARS, parseOwnConflictSuffix, splitExt } from './names.js';
 import { DriveApiError, type PutVersionBody, type PutVersionResult, type VersionMeta } from './protocol.js';
 import type { SqlMirrorIndex } from './schema.js';
 import type {
@@ -171,10 +171,12 @@ export class SyncEngine {
 				);
 				return;
 			}
-			await this.d.index.enqueue(this.d.spaceId, 'upsert', {
-				nodeId: branchMirror.nodeId,
-				branchId: branchMirror.branchId,
-			} satisfies UpsertPayload);
+			if (!(await this.d.index.hasPendingUpsert(branchMirror.nodeId, branchMirror.branchId))) {
+				await this.d.index.enqueue(this.d.spaceId, 'upsert', {
+					nodeId: branchMirror.nodeId,
+					branchId: branchMirror.branchId,
+				} satisfies UpsertPayload);
+			}
 			return;
 		}
 
@@ -196,7 +198,9 @@ export class SyncEngine {
 				await this.quarantineExistingChange(change, existing.nodeId, 'modify_content');
 				return;
 			}
-			await this.d.index.enqueue(this.d.spaceId, 'upsert', { nodeId: existing.nodeId } satisfies UpsertPayload);
+			if (!(await this.d.index.hasPendingUpsert(existing.nodeId, null))) {
+				await this.d.index.enqueue(this.d.spaceId, 'upsert', { nodeId: existing.nodeId } satisfies UpsertPayload);
+			}
 			return;
 		}
 
@@ -223,7 +227,16 @@ export class SyncEngine {
 			await this.recordIssue('traverse-only',change.relPath,'local change kept in quarantine; create permission is required');
 			return;
 		}
-		const nodeId = await this.d.http.createNode(this.d.spaceId, parent.parentId, 'file', parent.name);
+		let nodeId: number;
+		try {
+			nodeId = await this.d.http.createNode(this.d.spaceId, parent.parentId, 'file', parent.name);
+		} catch (err) {
+			if (isNameCollisionError(err)) {
+				await this.createConflictCopyForCollision(change.relPath, parent);
+				return;
+			}
+			throw err;
+		}
 		await this.d.index.upsertMirror({
 			nodeId,
 			spaceId: this.d.spaceId,
@@ -235,6 +248,277 @@ export class SyncEngine {
 			materializedOfVersion: null,
 		});
 		await this.d.index.enqueue(this.d.spaceId, 'upsert', { nodeId } satisfies UpsertPayload);
+	}
+
+	private async rollbackCreatedNode(nodeId: number, relPath: string): Promise<void> {
+		try {
+			await this.d.http.trashNode(nodeId);
+		} catch (trashErr) {
+			await this.recordIssue(
+				'transfer-failed',
+				relPath,
+				`could not clean up temporary conflict node ${nodeId}: ${errorDetail(trashErr)}`,
+			);
+		}
+	}
+
+	private nextConflictCandidate(
+		relPath: string,
+		parentName: string,
+		deviceLabel: string,
+		dateYmd: string,
+		tried: Set<string>,
+		conflictParts?: { rawBase: string; ext: string },
+	): { conflictName: string; conflictRelPath: string } {
+		const buildBase = (reserve: number) =>
+			conflictParts
+				? fitConflictSiblingParts(conflictParts.rawBase, conflictParts.ext, deviceLabel, dateYmd, MAX_NODE_NAME_CHARS, reserve)
+				: boundedConflictSiblingName(parentName, deviceLabel, dateYmd, MAX_NODE_NAME_CHARS, reserve);
+		const encoder = new TextEncoder();
+		let reserve = 8;
+		for (let pass = 0; pass < 4; pass++) {
+			const baseConflict = buildBase(reserve);
+			const conflictName = dedupeName(
+				baseConflict,
+				(n) => tried.has(n.toLowerCase()) || this.d.store.existsCI(siblingPathFor(relPath, n)),
+			);
+			const charLen = Array.from(conflictName).length;
+			const byteLen = encoder.encode(conflictName).length;
+			if (charLen <= MAX_NODE_NAME_CHARS && byteLen <= MAX_NODE_NAME_CHARS) {
+				return { conflictName, conflictRelPath: siblingPathFor(relPath, conflictName) };
+			}
+			reserve += Math.max(charLen - MAX_NODE_NAME_CHARS, byteLen - MAX_NODE_NAME_CHARS) + 4;
+		}
+		const fallbackName = buildBase(reserve);
+		return { conflictName: fallbackName, conflictRelPath: siblingPathFor(relPath, fallbackName) };
+	}
+
+	/** Reconcile a 409 nameUnavailable / duplicate-name collision during createNode:
+	 *  never overwrite or hijack the unproven remote node at `relPath`. Moves local
+	 *  bytes locally first (atomically, without overwriting) before creating the
+	 *  conflict server node so persistent local errors never churn empty nodes on
+	 *  the server, and rolls the local move back on transient network errors. */
+	private async createConflictCopyForCollision(
+		relPath: string,
+		parent: { parentId: number | null; name: string },
+	): Promise<void> {
+		if (this.d.store.hasLocalFile) {
+			try {
+				if (!(await this.d.store.hasLocalFile(relPath))) return;
+			} catch (probeErr) {
+				const fsCode = localFsErrorCode(probeErr);
+				if (isDeferrableCollisionFsCode(fsCode)) {
+					this.d.store.deferLocalChange?.({ kind: 'upsert', relPath });
+					await this.recordCollisionFsIssue(relPath, fsCode, null);
+					return;
+				}
+				throw probeErr;
+			}
+		}
+		const deviceLabel = sanitizeLabel(this.d.deviceLabel);
+		const dateYmd = this.d.todayYmd();
+		const tried = new Set<string>([parent.name.toLowerCase()]);
+		const existingConflict = parseOwnConflictSuffix(parent.name, deviceLabel);
+		const conflictBaseName = existingConflict ? existingConflict.baseName : parent.name;
+		const conflictParts = existingConflict ? { rawBase: existingConflict.rawBase, ext: existingConflict.ext } : undefined;
+		if (existingConflict && existingConflict.dateYmd === dateYmd) {
+			const sameDayBase = fitConflictSiblingParts(
+				existingConflict.rawBase, existingConflict.ext, deviceLabel, dateYmd, MAX_NODE_NAME_CHARS, 8,
+			);
+			tried.add(sameDayBase.toLowerCase());
+			const [sameBase, sameExt] = splitExt(sameDayBase);
+			for (let ord = 2; ord <= Math.min(existingConflict.ordinal, 100); ord++) {
+				tried.add(`${sameBase} -${ord}${sameExt}`.toLowerCase());
+			}
+		}
+
+		if (!this.d.store.moveLocalExclusive) {
+			// Legacy MirrorContentStore path (no moveLocalExclusive): fall back cleanly.
+			for (let attempt = 0; attempt < MAX_CONFLICT_CREATE_ATTEMPTS; attempt++) {
+				const { conflictName, conflictRelPath } = this.nextConflictCandidate(
+					relPath, conflictBaseName, deviceLabel, dateYmd, tried, conflictParts,
+				);
+				let candidateId: number;
+				try {
+					candidateId = await this.d.http.createNode(this.d.spaceId, parent.parentId, 'file', conflictName);
+				} catch (conflictErr) {
+					if (isNameCollisionError(conflictErr)) {
+						tried.add(conflictName.toLowerCase());
+						continue;
+					}
+					throw conflictErr;
+				}
+				try {
+					const legacyMove = await this.d.store.moveLocal(candidateId, relPath, conflictRelPath);
+					if (legacyMove === 'source-missing') {
+						await this.rollbackCreatedNode(candidateId, relPath);
+						return;
+					}
+					if (legacyMove === 'blocked') {
+						await this.rollbackCreatedNode(candidateId, relPath);
+						await this.recordIssue('name-collision', relPath, 'name unavailable on server; destination blocked locally');
+						return;
+					}
+				} catch (moveErr) {
+					await this.rollbackCreatedNode(candidateId, relPath);
+					throw moveErr;
+				}
+				await this.d.index.upsertMirror({
+					nodeId: candidateId, spaceId: this.d.spaceId, relPath: conflictRelPath,
+					diskSha256: null, diskSize: null, diskMtimeMs: null,
+					baseVersionId: null, materializedOfVersion: null,
+				});
+				await this.d.index.enqueue(this.d.spaceId, 'upsert', { nodeId: candidateId } satisfies UpsertPayload);
+				await this.recordIssue('name-collision', relPath, `name unavailable on server; kept local file as ${conflictName}`);
+				return;
+			}
+			await this.recordIssue('name-collision', relPath, 'name unavailable on server; could not allocate conflict copy');
+			return;
+		}
+
+		let currentRelPath = relPath;
+		let currentName: string;
+		for (let attempt = 0; attempt < MAX_CONFLICT_CREATE_ATTEMPTS; attempt++) {
+			const { conflictName, conflictRelPath } = this.nextConflictCandidate(
+				relPath, conflictBaseName, deviceLabel, dateYmd, tried, conflictParts,
+			);
+			let outcome: 'moved' | 'source-missing' | 'dest-exists' | { kind: 'dest-exists'; preservedRelPath: string } | { kind: 'quarantined'; relPath: string };
+			try {
+				outcome = await this.d.store.moveLocalExclusive(currentRelPath, conflictRelPath);
+			} catch (moveErr) {
+				const fsCode = localFsErrorCode(moveErr);
+				const rollback = moveRollbackOf(moveErr);
+				if (isDeferrableCollisionFsCode(fsCode)) {
+					let deferredRel: string | null = currentRelPath;
+					let preservedInQuarantine: string | null =
+						rollback?.kind === 'quarantined' || rollback?.kind === 'preserved-temp' ? rollback.relPath : null;
+					if (rollback?.kind === 'quarantined' || rollback?.kind === 'preserved-temp') {
+						// Bytes are already preserved safely outside the mirror namespace; never
+						// defer relPath/currentRelPath in case a concurrent edit lives there now.
+						deferredRel = null;
+					} else if (rollback?.kind === 'restored-sibling') {
+						deferredRel = rollback.relPath;
+					} else if (currentRelPath !== relPath) {
+						try {
+							const restored = await this.d.store.moveLocalExclusive(currentRelPath, relPath);
+							if (restored === 'moved') {
+								deferredRel = relPath;
+							} else if (restored === 'source-missing') {
+								return;
+							} else if (typeof restored === 'object') {
+								if (restored.kind === 'dest-exists') {
+									deferredRel = restored.preservedRelPath;
+								} else {
+									deferredRel = null;
+									preservedInQuarantine = restored.relPath;
+								}
+							}
+						} catch (restoreErr) {
+							const rr = moveRollbackOf(restoreErr);
+							if (rr?.kind === 'source-missing') {
+								return;
+							}
+							if (rr?.kind === 'restored-sibling') {
+								deferredRel = rr.relPath;
+							} else if (rr?.kind === 'quarantined' || rr?.kind === 'preserved-temp') {
+								deferredRel = null;
+								preservedInQuarantine = rr.relPath;
+							} else {
+								deferredRel = currentRelPath;
+							}
+						}
+					}
+					if (deferredRel !== null) {
+						this.d.store.deferLocalChange?.({ kind: 'upsert', relPath: deferredRel });
+					}
+					await this.recordCollisionFsIssue(relPath, fsCode, preservedInQuarantine);
+					return;
+				}
+				throw moveErr;
+			}
+			if (outcome === 'source-missing') {
+				return;
+			}
+			if (typeof outcome === 'object' && outcome.kind === 'quarantined') {
+				return;
+			}
+			if (outcome === 'dest-exists' || (typeof outcome === 'object' && outcome.kind === 'dest-exists')) {
+				if (typeof outcome === 'object' && outcome.kind === 'dest-exists') {
+					currentRelPath = outcome.preservedRelPath;
+				}
+				tried.add(conflictName.toLowerCase());
+				continue;
+			}
+			currentRelPath = conflictRelPath;
+			currentName = conflictName;
+
+			let candidateId: number;
+			try {
+				candidateId = await this.d.http.createNode(this.d.spaceId, parent.parentId, 'file', currentName);
+			} catch (conflictErr) {
+				if (isNameCollisionError(conflictErr)) {
+					tried.add(currentName.toLowerCase());
+					continue;
+				}
+				// Transient error (AbortError, 500, etc.): restore original local path before rethrowing
+				// so stoppedWatchPaths recovery stays consistent with disk. If relPath is already occupied,
+				// leave bytes safely at currentRelPath and record the conflict sibling so it isn't hidden.
+				if (currentRelPath !== relPath) {
+					const restored = await this.d.store
+						.moveLocalExclusive(currentRelPath, relPath)
+						.catch((re) => {
+							const rr = moveRollbackOf(re);
+							if (rr?.kind === 'source-missing') return 'source-missing' as const;
+							if (rr?.kind === 'restored-sibling') return { kind: 'dest-exists' as const, preservedRelPath: rr.relPath };
+							if (rr?.kind === 'quarantined' || rr?.kind === 'preserved-temp') return { kind: 'quarantined' as const, relPath: rr.relPath };
+							return 'dest-exists' as const;
+						});
+					if (restored !== 'moved' && restored !== 'source-missing') {
+						const isQuarantined = typeof restored === 'object' && restored.kind === 'quarantined';
+						const keptRelPath =
+							typeof restored === 'object'
+								? restored.kind === 'dest-exists'
+									? restored.preservedRelPath
+									: restored.relPath
+								: currentRelPath;
+						const keptDisplay = isQuarantined ? keptRelPath : keptRelPath.slice(keptRelPath.lastIndexOf('/') + 1);
+						await this.recordIssue('name-collision', relPath, `name unavailable on server; kept local file as ${keptDisplay}`);
+					}
+				}
+				throw conflictErr;
+			}
+
+			await this.d.index.upsertMirror({
+				nodeId: candidateId,
+				spaceId: this.d.spaceId,
+				relPath: currentRelPath,
+				diskSha256: null,
+				diskSize: null,
+				diskMtimeMs: null,
+				baseVersionId: null,
+				materializedOfVersion: null,
+			});
+			await this.d.index.enqueue(this.d.spaceId, 'upsert', { nodeId: candidateId } satisfies UpsertPayload);
+			await this.recordIssue('name-collision', relPath, `name unavailable on server; kept local file as ${currentName}`);
+			return;
+		}
+
+		// Exhausted server create attempts: quarantine into the watcher-ignored directory so
+		// repeated watcher cycles cannot trigger an unbounded createNode storm.
+		const targetPath = currentRelPath !== relPath ? currentRelPath : relPath;
+		const revokeOutcome = await this.d.store.revokePath(targetPath, true);
+		if (revokeOutcome === 'busy') {
+			this.d.store.deferLocalChange?.({ kind: 'upsert', relPath: targetPath });
+			await this.recordIssue('revocation-busy', relPath, 'close the file so collided local work can be quarantined');
+			return;
+		}
+		await this.recordIssue(
+			'name-collision',
+			relPath,
+			revokeOutcome === 'quarantined' || revokeOutcome === 'purged'
+				? 'name unavailable on server; quarantined local file after repeated collisions'
+				: 'name unavailable on server; could not allocate conflict copy',
+		);
 	}
 
 	private async nodeAllows(nodeId: number, capability: string): Promise<boolean> {
@@ -291,6 +575,25 @@ export class SyncEngine {
 			parentId = child.nodeId;
 		}
 		return { parentId, name };
+	}
+
+	private async recordCollisionFsIssue(
+		relPath: string,
+		fsCode: string | undefined,
+		preservedInQuarantine: string | null,
+	): Promise<void> {
+		const isLocked = fsCode === 'EBUSY' || fsCode === 'EPERM' || fsCode === 'EACCES';
+		await this.recordIssue(
+			isLocked ? 'locked-file' : 'transfer-failed',
+			relPath,
+			preservedInQuarantine !== null
+				? `could not move local file (${fsCode}); preserved local file in ${preservedInQuarantine}`
+				: fsCode === 'ENOSPC'
+					? 'not enough disk space to resolve the name collision locally'
+					: isLocked
+						? 'close the file to resolve the name collision'
+						: `filesystem could not complete exclusive link move (${fsCode})`,
+		);
 	}
 
 	private async recordIssue(code: SyncIssue['code'], relPath: string, detail: string): Promise<void> {
@@ -843,11 +1146,16 @@ export class SyncEngine {
 		return meta.kind === 'folder' ? this.applyFolder(meta) : this.applyFile(meta);
 	}
 
-	private async applyFolder(meta: NodeMeta): Promise<'ok'> {
+	private async applyFolder(meta: NodeMeta): Promise<'ok' | 'issue'> {
 		const mirror = await this.d.index.getMirror(meta.nodeId);
 		const relPath = await this.d.index.relPath(meta.nodeId);
 		if (mirror && relPath && mirror.relPath !== relPath) {
-			await this.d.store.moveLocal(meta.nodeId, mirror.relPath, relPath);
+			const moveRes = await this.d.store.moveLocal(meta.nodeId, mirror.relPath, relPath);
+			if (moveRes === 'blocked') return 'issue';
+			if (moveRes === 'source-missing') {
+				await this.d.index.removeMirror(meta.nodeId);
+				return 'ok';
+			}
 			await this.d.index.upsertMirror({ ...mirror, relPath });
 		}
 		return 'ok';
@@ -862,9 +1170,15 @@ export class SyncEngine {
 		let mirror = await this.d.index.getMirror(meta.nodeId);
 
 		if (mirror && mirror.relPath !== relPath) {
-			await this.d.store.moveLocal(meta.nodeId, mirror.relPath, relPath);
-			mirror = { ...mirror, relPath };
-			await this.d.index.upsertMirror(mirror);
+			const moveRes = await this.d.store.moveLocal(meta.nodeId, mirror.relPath, relPath);
+			if (moveRes === 'blocked') return 'issue';
+			if (moveRes === 'source-missing') {
+				await this.d.index.removeMirror(meta.nodeId);
+				mirror = null;
+			} else {
+				mirror = { ...mirror, relPath };
+				await this.d.index.upsertMirror(mirror);
+			}
 		}
 
 		let result: 'downloaded' | 'ok';
@@ -1308,10 +1622,61 @@ function errorDetail(err: unknown): string {
 	return err instanceof Error ? err.message : String(err);
 }
 
+const MAX_CONFLICT_CREATE_ATTEMPTS = 20;
+
+type MoveRollbackInfo =
+	| { kind: 'restored-original' }
+	| { kind: 'source-missing' }
+	| { kind: 'restored-sibling'; relPath: string }
+	| { kind: 'quarantined'; relPath: string }
+	| { kind: 'preserved-temp'; relPath: string };
+
+function moveRollbackOf(err: unknown): MoveRollbackInfo | undefined {
+	if (typeof err !== 'object' || err === null || !('rollback' in err)) return undefined;
+	const r = (err as { rollback?: unknown }).rollback;
+	if (typeof r !== 'object' || r === null || !('kind' in r)) return undefined;
+	return r as MoveRollbackInfo;
+}
+
+const DEFERRABLE_COLLISION_FS_CODES = new Set([
+	'EBUSY',
+	'EPERM',
+	'EACCES',
+	'ENOSPC',
+	'ENOTSUP',
+	'EOPNOTSUPP',
+	'ENOSYS',
+	'EISDIR',
+	'EMLINK',
+	'ENOENT',
+	'EIO',
+]);
+
+function isDeferrableCollisionFsCode(fsCode: string | undefined): boolean {
+	return fsCode !== undefined && DEFERRABLE_COLLISION_FS_CODES.has(fsCode);
+}
+
+function localFsErrorCode(err: unknown): string | undefined {
+	return typeof err === 'object' && err !== null && 'code' in err ? String((err as { code?: unknown }).code) : undefined;
+}
+
+function isNameCollisionError(err: unknown): err is DriveApiError {
+	return (
+		err instanceof DriveApiError &&
+		err.status === 409 &&
+		(err.code === 'BZ260' ||
+			err.code === 'BZ147' ||
+			err.type.endsWith('/name-unavailable') ||
+			err.type.endsWith('/duplicate-name') ||
+			err.type.endsWith('/name-collision'))
+	);
+}
+
 function mapErrorToIssueCode(err: DriveApiError): SyncIssue['code'] {
 	switch (err.code) {
 		case 'BZ148':
 			return 'quota';
+		case 'BZ260':
 		case 'BZ147':
 			return 'name-collision';
 		case 'BZ149': // P4 Task 16: hard-locked-by-another-user (423) — ack, no retry loop

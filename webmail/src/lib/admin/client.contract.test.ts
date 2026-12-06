@@ -106,7 +106,7 @@ const contracts: Contract[] = [
 	['adminOfflinePolicyDelete', [3], '/api/admin/offline/policies/3', 'DELETE'],
 	['adminOfflineGetEnabled', [], '/api/admin/offline/enabled'],
 	['adminOfflineSetEnabled', [true], '/api/admin/offline/enabled', 'PUT'],
-	['offlineOptIn', [true], '/api/user/offline/opt-in', 'POST'],
+	['offlineOptIn', [true], '/api/user/offline/sync-preferences', 'PUT'],
 	['adminOfflineListPendingDevices', [], '/api/admin/offline/devices/pending'],
 	['getBulkRoleJob', [18], '/api/admin/jobs/bulk_role/18'],
 	['getAuditPolicy', [], '/api/admin/audit/policy'],

@@ -17,16 +17,12 @@ DECLARE
     v_background_sync_allowed BOOLEAN := true;
     v_automatic_network_max TEXT := 'unmetered';
     v_attachment_prefetch_max TEXT := 'never';
-    v_opportunistic_requires_charging BOOLEAN := true;
-    v_connectivity_sync_mode TEXT := 'off';
 BEGIN
     IF p_id IS NOT NULL THEN
         SELECT background_sync_allowed, automatic_network_max,
-               attachment_prefetch_max, opportunistic_requires_charging,
-               connectivity_sync_mode
+               attachment_prefetch_max
           INTO v_background_sync_allowed, v_automatic_network_max,
-               v_attachment_prefetch_max, v_opportunistic_requires_charging,
-               v_connectivity_sync_mode
+               v_attachment_prefetch_max
           FROM offline_policies
          WHERE id=p_id
          FOR UPDATE;
@@ -37,8 +33,6 @@ BEGIN
         p_max_offline_days,p_require_approval,p_wipe_on_logout,p_priority,
         COALESCE(v_background_sync_allowed,true),
         COALESCE(v_automatic_network_max,'unmetered'),
-        COALESCE(v_attachment_prefetch_max,'never'),
-        COALESCE(v_opportunistic_requires_charging,true),
-        COALESCE(v_connectivity_sync_mode,'off'));
+        COALESCE(v_attachment_prefetch_max,'never'));
 END;
 $$ LANGUAGE plpgsql VOLATILE;

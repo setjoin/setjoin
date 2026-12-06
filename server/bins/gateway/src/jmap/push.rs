@@ -880,7 +880,7 @@ pub(super) fn cache_denies<K: KeySource>(
     commands: &JmapCommands<K>,
     identity: &PushIdentity,
 ) -> bool {
-    commands.denylist.as_ref().is_some_and(|d| {
+    commands.denylist.as_ref().is_none_or(|d| {
         !d.loaded()
             || match jiff::Timestamp::from_second(identity.issued_at()) {
                 Err(_) => true,

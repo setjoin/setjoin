@@ -15,7 +15,6 @@ use super::seam::{resolve, write, write_sql, ContinuitySigner, Scope, Type};
 use super::{always, go_compact, go_map, Answer, Cx, Gate, Method, MethodError, Reply};
 
 const CAPABILITY: &str = "urn:ietf:params:jmap:mail";
-const FEATURE_FLAG: &str = "feature.client_recovery_receipts";
 
 const VERSION: i64 = 1;
 const MAX_COMPACT_BYTES: usize = 16 << 10;
@@ -291,12 +290,6 @@ fn get<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
         let (signer, boot_epoch) = cx.continuity().ok_or_else(|| {
             MethodError::new("forbidden", "client continuity receipts are disabled")
         })?;
-        if cx.toggle(FEATURE_FLAG).await != Some(true) {
-            return Err(MethodError::new(
-                "forbidden",
-                "client continuity receipts are disabled",
-            ));
-        }
         const FIELDS: &[(&str, Kind)] = &[("accountId", Kind::Str)];
         let args = args::decode(cx.args(), "continuityGetArgs", FIELDS)
             .map_err(|_| MethodError::new("invalidArguments", "invalid continuity request"))?;
@@ -334,12 +327,6 @@ fn present<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
         let (signer, boot_epoch) = cx.continuity().ok_or_else(|| {
             MethodError::new("forbidden", "client continuity receipts are disabled")
         })?;
-        if cx.toggle(FEATURE_FLAG).await != Some(true) {
-            return Err(MethodError::new(
-                "forbidden",
-                "client continuity receipts are disabled",
-            ));
-        }
         const FIELDS: &[(&str, Kind)] = &[("accountId", Kind::Str), ("token", Kind::Str)];
         let args = args::decode(cx.args(), "continuityPresentArgs", FIELDS)
             .map_err(|_| MethodError::new("invalidArguments", "invalid continuity witness"))?;

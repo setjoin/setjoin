@@ -54,21 +54,7 @@ pub(crate) async fn serve(
             id,
         );
     }
-    match feature_on(exec, "feature.assist").await {
-        Some(true) => {}
-        Some(false) | None => {
-            return typed_problem(
-                503,
-                "service-unavailable",
-                "Service Unavailable",
-                "AI assist is not enabled.",
-                path,
-                language,
-                c,
-                id,
-            )
-        }
-    }
+    // feature.assist retired in V311 (#762): translation assist is always enabled.
     let Some(factory) = crate::policy_composition::tx_factory_from_executors(exec, None) else {
         return typed_problem(
             503,

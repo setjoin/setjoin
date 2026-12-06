@@ -13,8 +13,8 @@ SELECT ok((SELECT proconfig::text FROM pg_proc WHERE proname='meeting_member_rol
           LIKE '%search_path%', 'scope helper pins search_path (DEFINER foot-gun guard)');
 SELECT is((SELECT enabled FROM feature_toggles WHERE key='feature.meet'), false,
           'feature.meet seeded OFF');
-SELECT is((SELECT enabled FROM feature_toggles WHERE key='meet.guest_access'), true,
-          'meet.guest_access seeded ON');
+SELECT is((SELECT enabled FROM feature_toggles WHERE key='meet.guest_access'), false,
+          'meet.guest_access seeded OFF');
 SELECT col_is_unique('public','meetings','room_name','room_name unique');
 SELECT col_is_unique('public','meetings','slug','slug unique');
 -- msg_type widened for the §3.3 bridge:

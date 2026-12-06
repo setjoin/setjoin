@@ -1,8 +1,5 @@
 -- pgTAP: I2 connector lease, inbox, generation, and cursor durability.
 BEGIN;
-UPDATE feature_toggles
-   SET enabled=TRUE
- WHERE key='feature.identity_model_v2';
 SELECT plan(75);
 SET LOCAL app.capture_notify = 'on';
 
@@ -743,19 +740,8 @@ SELECT is(
     6,'each completed page has one append-only cursor event'
 );
 
-UPDATE feature_toggles
-   SET enabled=FALSE
- WHERE key='feature.identity_model_v2';
-SELECT throws_ok(
-    format(
-        $$SELECT identity_source_entry_apply(%s,%s,%L::uuid,'object-stale')$$,
-        (SELECT value FROM i2_fixture WHERE key='source_id'),
-        (SELECT value FROM i2_fixture WHERE key='generation'),
-        (SELECT value FROM i2_fixture WHERE key='batch_5')
-    ),
-    'BZ224','identity model writes are disabled',
-    'database master disable fences a stale worker before any person mutation'
-);
+SELECT is(feature_registry_classify('feature.identity_model_v2'), 'unknown',
+    'feature.identity_model_v2 retired in V311');
 
 SELECT * FROM finish();
 ROLLBACK;

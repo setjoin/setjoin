@@ -30,13 +30,9 @@ SELECT drive_node_create(:uo,:sid,:root,'folder','Restricted') AS folder \gset
 SELECT drive_node_create(:uo,:sid,:folder,'file','Budget') AS file \gset
 UPDATE drive_spaces SET acl_mode='acl' WHERE id=:sid;
 
-SELECT throws_ok(format($q$SELECT drive_acl_grant_preview(
-  %s,%s,'user',%s,'custom',ARRAY['traverse','read_metadata','preview'],'subtree',
-  NULL,NULL,NULL,'review')$q$,:uo,:folder,:ud),
-  'BZ253',NULL,'DEFAULT-OFF write gate denies grant preview');
-UPDATE feature_toggles SET enabled=true WHERE key IN (
-  'feature.drive_node_acl_reads','feature.drive_node_acl_writes',
-  'feature.directory_group_authority');
+SELECT is(feature_registry_classify('feature.drive_node_acl_writes'), 'unknown',
+  'Drive ACL write rollout gate retired in V311');
+UPDATE feature_toggles SET enabled=true WHERE key = 'feature.directory_group_authority';
 
 SELECT is(drive_acl_grant_preview(
   :uo,:folder,'user',:ud,'custom',

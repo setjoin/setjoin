@@ -21,7 +21,6 @@
 	import { printMessage } from '$lib/mail/printMessage';
 	import { t, locale } from '$lib/i18n';
 	import { assistComplete } from '$lib/jmap/client';
-	import { effectiveCaps } from '$lib/stores/session';
 	import type { Email, Mailbox, QuickStep } from '$lib/types/jmap';
 	import WatermarkOverlay from '$lib/components/WatermarkOverlay.svelte';
 	import { isNative } from '$lib/native';
@@ -180,9 +179,8 @@
 	// MAM watermark: show iff the native shell is present AND the policy requires it.
 	const watermarkOn = $derived(isNative() && offline.watermarkEnabled);
 
-	// ── Copilot assist (feature.assist): ONE Sparkles menu — Summarize + Translate ──
-	// Gated on the per-user effective capability, same source as compose's assist panel.
-	const featureAssist = $derived($effectiveCaps?.assist ?? false);
+	// ── Copilot assist: ONE Sparkles menu — Summarize + Translate (always enabled) ──
+	const featureAssist = true;
 	type AssistMode = 'summary' | 'translation';
 	let assistMode = $state<AssistMode>('summary');
 	let assistResult = $state('');
@@ -497,10 +495,10 @@
 				accountId={accountId}
 				threadId={email.threadId}
 				canCollaborate={mailWorkCanCollaborate}
-				commentsEnabled={$effectiveCaps.sharedMailComments}
-				notificationsEnabled={$effectiveCaps.sharedMailNotifications}
-				analyticsEnabled={$effectiveCaps.sharedMailAnalytics}
-				integrationsEnabled={$effectiveCaps.sharedMailIntegrations}
+				commentsEnabled={true}
+				notificationsEnabled={true}
+				analyticsEnabled={true}
+				integrationsEnabled={true}
 				onClose={() => (showMailWork = false)}
 			/>
 		{/if}
@@ -540,10 +538,10 @@
 				...(onCreateTask
 					? [{ id: 'create-task', label: t('triage.create_task'), kind: 'icon' as const, priority: 3, width: 26, icon: iconTask, onclick: onCreateTask }]
 					: []),
-				...(mailWorkEnabled && $effectiveCaps.sharedMailWork && accountId && email.threadId
+				...(mailWorkEnabled && accountId && email.threadId
 					? [{ id: 'mail-work', label: t('inbox.work.title'), kind: 'icon' as const, priority: 3, width: 26, active: showMailWork, expanded: showMailWork, popover: mailWorkPopover, icon: iconWork, onclick: () => (showMailWork = !showMailWork) }]
 					: []),
-				...(senderControlEnabled && $effectiveCaps.senderControlCenter && accountId && email.receivedAt
+				...(senderControlEnabled && accountId && email.receivedAt
 					? [{ id: 'sender-control', label: t('inbox.sender_control.title'), kind: 'icon' as const, priority: 2, width: 26, active: showSenderControl, expanded: showSenderControl, popover: senderControlPopover, icon: iconShieldCheck, onclick: () => (showSenderControl = !showSenderControl) }]
 					: onBlockSender
 						? [{ id: 'block-sender', label: t('triage.block_sender'), kind: 'icon' as const, priority: 2, width: 26, icon: iconShieldBan, onclick: onBlockSender }]
@@ -585,9 +583,9 @@
 			</div>
 		{/if}
 
-		<!-- Copilot assist panel (feature.assist): summary OR translation.
+		<!-- Copilot assist panel: summary OR translation.
 		     PLAIN TEXT only — never {@html}. -->
-		{#if featureAssist && (assistLoading || assistResult || assistError)}
+		{#if assistLoading || assistResult || assistError}
 			{@const panelTitle = assistMode === 'translation' ? t('mail.translate_title') : t('mail.summarize_title')}
 			<div class="sj-reading-body__summary" role="region" aria-label={panelTitle}>
 				<div class="sj-reading-body__summary-head">

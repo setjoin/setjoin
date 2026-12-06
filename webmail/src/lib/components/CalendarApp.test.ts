@@ -10,6 +10,7 @@ import {
 import { selectedDate, viewMode } from '$lib/stores/calendar';
 import { calendarEvents } from '$lib/stores/calendarEvents.svelte';
 import { createMeeting } from '$lib/meet/api';
+import { jmapSession } from '$lib/stores/session';
 
 vi.mock('$lib/meet/api', async () => {
 	const actual = await vi.importActual<typeof import('$lib/meet/api')>('$lib/meet/api');
@@ -126,6 +127,12 @@ describe('CalendarApp', () => {
 		calendarEvents.events = [];
 		calendarSubscriptionsMock.subscriptions = [];
 		tasksStoreMock.set([]);
+		jmapSession.set({
+			effectiveCapabilities: {
+				apps: { calendar: true, meet: true },
+				features: {}
+			}
+		} as never);
 	});
 
 	it('renders the calendar-app root element', () => {

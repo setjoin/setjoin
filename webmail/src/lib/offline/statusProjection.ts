@@ -2,12 +2,10 @@ import {
 	BRIDGE_EXECUTION_MODES,
 	BRIDGE_NETWORK_COSTS,
 	isPauseReason,
-	isRolloutMode,
 	type BlockingIssue,
 	type BridgeExecutionMode,
 	type BridgeNetworkCost,
 	type PauseReason,
-	type RolloutMode,
 	type SchedulerState,
 } from './work-contract';
 
@@ -38,7 +36,7 @@ export type UserActionHint =
 	| { kind: 'resolve' };
 
 export interface AutomaticWorkInput {
-	rolloutMode: RolloutMode;
+	enabled: boolean;
 	executionMode: BridgeExecutionMode;
 	backgroundExecution: boolean;
 }
@@ -58,12 +56,11 @@ export interface StatusProjectionInput {
 
 export type AutomaticWorkStatus =
 	| 'disabled'
-	| 'observeOnly'
 	| 'foregroundReconnectOnly'
 	| 'background';
 
 export interface AutomaticWorkProjection {
-	rolloutMode: RolloutMode;
+	enabled: boolean;
 	executionMode: BridgeExecutionMode;
 	backgroundExecution: boolean;
 	backgroundSupport: 'available' | 'unsupported';
@@ -199,8 +196,8 @@ function parseScheduler(value: unknown): SchedulerState | null {
 function parseAutomaticWork(value: unknown): AutomaticWorkInput | null {
 	if (
 		!isRecord(value) ||
-		!hasExactKeys(value, ['rolloutMode', 'executionMode', 'backgroundExecution']) ||
-		!isRolloutMode(value.rolloutMode) ||
+		!hasExactKeys(value, ['enabled', 'executionMode', 'backgroundExecution']) ||
+		typeof value.enabled !== 'boolean' ||
 		!isStringEnum(BRIDGE_EXECUTION_MODES, value.executionMode) ||
 		typeof value.backgroundExecution !== 'boolean'
 	) return null;
@@ -211,7 +208,7 @@ function parseAutomaticWork(value: unknown): AutomaticWorkInput | null {
 	) return null;
 
 	return {
-		rolloutMode: value.rolloutMode,
+		enabled: value.enabled,
 		executionMode: value.executionMode,
 		backgroundExecution: value.backgroundExecution,
 	};
@@ -278,13 +275,12 @@ export const normalizeStatusProjectionInput = parseStatusProjectionInput;
 
 function automaticWorkProjection(input: AutomaticWorkInput): AutomaticWorkProjection {
 	let status: AutomaticWorkStatus;
-	if (input.rolloutMode === 'off') status = 'disabled';
-	else if (input.rolloutMode === 'observe') status = 'observeOnly';
+	if (!input.enabled) status = 'disabled';
 	else if (input.executionMode === 'background') status = 'background';
 	else status = 'foregroundReconnectOnly';
 
 	return {
-		rolloutMode: input.rolloutMode,
+		enabled: input.enabled,
 		executionMode: input.executionMode,
 		backgroundExecution: input.backgroundExecution,
 		backgroundSupport: input.executionMode === 'background' ? 'available' : 'unsupported',

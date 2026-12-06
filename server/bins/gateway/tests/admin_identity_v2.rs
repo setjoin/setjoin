@@ -1562,20 +1562,6 @@ async fn wave2b_185_transition_report_stable_etag_304_and_nil_uuid() -> Result<(
             &[&a.user, &role_id],
         )
         .await?;
-    let saved_toggles: Vec<(String, bool)> = owner
-        .query(
-            "SELECT key, enabled FROM feature_toggles WHERE key IN ('feature.identity_model_v2','feature.identity_transitions','feature.cae_runtime')",
-            &[],
-        )
-        .await?
-        .iter()
-        .map(|r| (r.get(0), r.get(1)))
-        .collect();
-    owner
-        .batch_execute(
-            "UPDATE feature_toggles SET enabled=true WHERE key IN ('feature.identity_model_v2','feature.identity_transitions','feature.cae_runtime')",
-        )
-        .await?;
     let domain: String = owner
         .query_one("SELECT name FROM domains WHERE id=$1", &[&t.domain])
         .await?
@@ -1769,14 +1755,6 @@ async fn wave2b_185_transition_report_stable_etag_304_and_nil_uuid() -> Result<(
     }
     .await;
 
-    for (key, enabled) in &saved_toggles {
-        let _ = owner
-            .execute(
-                "UPDATE feature_toggles SET enabled=$2 WHERE key=$1",
-                &[key, enabled],
-            )
-            .await;
-    }
     let _ = owner
         .batch_execute(&format!(
             "BEGIN; SET LOCAL session_replication_role=replica; \

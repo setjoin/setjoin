@@ -156,6 +156,17 @@ impl DavBasicAuth {
         r: &mut Request<Body>,
         c: &RequestContext,
     ) -> Result<Verified, Response<Body>> {
+        self.authenticate_surface(exec, ProtocolSurface::Http, r, c)
+            .await
+    }
+
+    pub async fn authenticate_surface(
+        &self,
+        exec: &ScopedExecutor,
+        surface: ProtocolSurface,
+        r: &mut Request<Body>,
+        c: &RequestContext,
+    ) -> Result<Verified, Response<Body>> {
         let Some((email, secret)) = parse_basic_header(r.headers()) else {
             return Err(crate::deny::unauthorized(r.headers(), c));
         };
@@ -183,7 +194,7 @@ impl DavBasicAuth {
             &self.password_cache,
             self.chain.as_deref(),
             &bridge,
-            ProtocolSurface::CalDav,
+            surface,
             &email,
             &secret,
             &client_ip,
@@ -196,6 +207,24 @@ impl DavBasicAuth {
             }
             _ => crate::deny::unauthorized(r.headers(), c),
         })?;
+        if let Some(key) = surface.org_switch_key() {
+            let unavailable = || {
+                crate::admission::problem(r.headers(), &c.identity, 503, "service unavailable")
+            };
+            let tx = crate::policy_composition::tx_factory_from_executors(exec, None)
+                .ok_or_else(unavailable)?;
+            if !setjoin_calendar::flag(&tx, key, false)
+                .await
+                .map_err(|_| unavailable())?
+            {
+                return Err(crate::admission::problem(
+                    r.headers(),
+                    &c.identity,
+                    404,
+                    "protocol disabled by administrator",
+                ));
+            }
+        }
         if let Some(runtime) = &self.runtime {
             if let Some(resp) = runtime.enforce_basic(r, c, user.user_id).await {
                 return Err(resp);

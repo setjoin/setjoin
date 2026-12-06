@@ -68,7 +68,13 @@ export type RevocationOutcome = 'purged' | 'quarantined' | 'busy' | 'absent';
  * a second file) — documented here, not a mode conditional in the engine.
  */
 export interface MirrorContentStore extends ContentStore {
-	moveLocal(nodeId: number, oldRelPath: string, newRelPath: string): Promise<void>;
+	moveLocal(nodeId: number, oldRelPath: string, newRelPath: string): Promise<void | 'moved' | 'blocked' | 'source-missing'>;
+	/** Checks whether `relPath` currently exists as a regular local file. */
+	hasLocalFile?(relPath: string): Promise<boolean>;
+	/** Atomically moves `oldRelPath` to `newRelPath` without overwriting an existing destination. */
+	moveLocalExclusive?(oldRelPath: string, newRelPath: string): Promise<'moved' | 'source-missing' | 'dest-exists' | { kind: 'dest-exists'; preservedRelPath: string } | { kind: 'quarantined'; relPath: string }>;
+	/** Defers a local change for a subsequent sync pass without wedging the current pass. */
+	deferLocalChange?(change: LocalChange): void;
 	renameToSibling(nodeId: number, siblingName: string): Promise<void>;
 	/** Case-insensitive existence check in the store's own namespace (disk dir listing). */
 	existsCI(relPath: string): boolean;

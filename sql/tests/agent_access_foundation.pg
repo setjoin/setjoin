@@ -8,8 +8,8 @@ SELECT plan(38);
 -- 1. Feature toggle & registry classification
 SELECT is(
   (SELECT enabled FROM feature_toggles WHERE key = 'feature.agent_access'),
-  FALSE,
-  'feature.agent_access is seeded default OFF'
+  TRUE,
+  'feature.agent_access is seeded default ON'
 );
 SELECT is(
   feature_registry_classify('feature.agent_access'),
@@ -99,6 +99,7 @@ BEGIN
 END $$;
 
 -- 6. Check BZ330 when feature.agent_access is OFF
+UPDATE feature_toggles SET enabled = FALSE WHERE key = 'feature.agent_access';
 SELECT throws_ok(
   format($$SELECT agent_grant_create(%s, '{"jti":"j1"}'::jsonb, 'h1', 'My Agent', NULL, FALSE, NULL, repeat('c', 64), 'sja_cccc', '127.0.0.1'::inet)$$,
     (SELECT uid_a FROM _ag_fx)),

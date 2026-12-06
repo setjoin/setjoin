@@ -1111,5 +1111,59 @@
     "reviewed": true,
     "reviewer": "wave8a bug-fix divergence 2026-11-29",
     "sha256": "077839f9abbea6f1c7c0273e3791d72765b805992209aa895f7a84c711b575d4"
+  },
+  {
+    "baseline": "goldens/resume-paused.json",
+    "expectation": "reviewed/resume-paused.json",
+    "issue": "#762",
+    "reason": "Admin Switches 1 (#762): feature.mail_migration_source_identity retired (always ON), so thread_reconcile progress is emitted unconditionally.",
+    "reviewed": true,
+    "reviewer": "admin-switches-1 #762",
+    "sha256": "5987c6f132c3df2375d340807f02d412e94e16f24c0ff1d13b9d643ec72c1e98"
+  },
+  {
+    "baseline": "goldens/resume-paused-row-effects.json",
+    "expectation": "reviewed/resume-paused-row-effects.json",
+    "issue": "#762",
+    "reason": "Admin Switches 1 (#762): feature.mail_migration_source_identity retired (always ON), so thread_reconcile progress is emitted unconditionally.",
+    "reviewed": true,
+    "reviewer": "admin-switches-1 #762",
+    "sha256": "7bfd06526262b5716c9da823abec942046c4f7c55938dccd7b1217a81f9d3f74"
+  },
+  {
+    "baseline": "goldens/resume-pending.json",
+    "expectation": "reviewed/resume-pending.json",
+    "issue": "#762",
+    "reason": "Admin Switches 1 (#762): feature.mail_migration_source_identity retired (always ON), so thread_reconcile progress is emitted unconditionally.",
+    "reviewed": true,
+    "reviewer": "admin-switches-1 #762",
+    "sha256": "43244523f107c5e2b2771d7c25067ba7f8790fb08c459db6e70721175fa69160"
+  },
+  {
+    "baseline": "goldens/resume-pending-row-effects.json",
+    "expectation": "reviewed/resume-pending-row-effects.json",
+    "issue": "#762",
+    "reason": "Admin Switches 1 (#762): feature.mail_migration_source_identity retired (always ON), so thread_reconcile progress is emitted unconditionally.",
+    "reviewed": true,
+    "reviewer": "admin-switches-1 #762",
+    "sha256": "fa4526c54b53c80330ad69568fd215911b0b18399dd20ab9719739491bd3ae0e"
+  },
+  {
+    "baseline": "goldens/retry-pending.json",
+    "expectation": "reviewed/retry-pending.json",
+    "issue": "#762",
+    "reason": "Admin Switches 1 (#762): feature.mail_migration_source_identity retired (always ON), so thread_reconcile progress is emitted unconditionally.",
+    "reviewed": true,
+    "reviewer": "admin-switches-1 #762",
+    "sha256": "d9a2315c2f1628012cb2744b23261a1904720347d227efc217f767b9acba79ec"
+  },
+  {
+    "baseline": "goldens/retry-pending-row-effects.json",
+    "expectation": "reviewed/retry-pending-row-effects.json",
+    "issue": "#762",
+    "reason": "Admin Switches 1 (#762): feature.mail_migration_source_identity retired (always ON), so thread_reconcile progress is emitted unconditionally.",
+    "reviewed": true,
+    "reviewer": "admin-switches-1 #762",
+    "sha256": "8486e17d57339dc1f28da0f52612b5584ab37ec07007e63f1eb651e8e60bc76a"
   }
 ]

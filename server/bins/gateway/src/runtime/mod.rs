@@ -270,16 +270,23 @@ pub async fn run_with_options(
     if let Some(err) = crate::acme::retirement_error_from_env() {
         return Err(err);
     }
-    if !options.allow_route_inventory_env
-        && std::env::var("GATEWAY_ROUTE_INVENTORY")
-            .ok()
-            .is_some_and(|v| !v.is_empty())
-    {
-        return Err(
-            "GATEWAY_ROUTE_INVENTORY is retired in setjoind; unified routing is always active"
-                .into(),
-        );
-    }
+    let route_inventory = match std::env::var("GATEWAY_ROUTE_INVENTORY") {
+        Ok(path) if !options.allow_route_inventory_env && !path.is_empty() => {
+            return Err(
+                "GATEWAY_ROUTE_INVENTORY is retired in setjoind; unified routing is always active"
+                    .into(),
+            );
+        }
+        Ok(path) if options.allow_route_inventory_env && subsystems.http => {
+            let json = std::fs::read_to_string(path)
+                .map_err(|e| format!("GATEWAY_ROUTE_INVENTORY: {e}"))?;
+            let candidate = crate::inventory::Inventory::parse(&json)?;
+            let qualified = crate::inventory::Inventory::parse(crate::inventory::BUNDLED)?;
+            candidate.require_qualified(&qualified)?;
+            Some(candidate)
+        }
+        _ => None,
+    };
 
     let mut reload_signal = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
         .map_err(|e| format!("SIGHUP registration: {e}"))?;
@@ -363,8 +370,16 @@ pub async fn run_with_options(
     } else {
         None
     };
-    let session_worker = if subsystems.workers {
-        workers::session_worker()?
+    let session_worker = if subsystems.workers || subsystems.http || subsystems.protocols {
+        let sw = workers::session_worker()?;
+        if let Some((ref denylist, _)) = sw {
+            if let Err(err) = denylist.refresh_once().await {
+                eprintln!(
+                    "setjoin-gateway: initial session denylist load failed (failing closed): {err}"
+                );
+            }
+        }
+        sw
     } else {
         None
     };
@@ -531,9 +546,14 @@ pub async fn run_with_options(
             );
         }
     }
+    let switch_observer = subsystems
+        .workers
+        .then(crate::switch_observer::Observer::from_env)
+        .flatten();
     let need_supervisor = subsystems.workers
         && (options.require_worker_bypassrls
             || options.use_schedule_leases
+            || switch_observer.is_some()
             || work_queue.is_some()
             || promote_store.is_some()
             || push_drain.is_some()
@@ -719,6 +739,9 @@ pub async fn run_with_options(
         None
     };
     if let Some(sup) = supervisor.as_mut() {
+        if let Some(observer) = switch_observer {
+            sup.spawn("switch-readiness", move |ctx| observer.run(ctx));
+        }
         let mut wq_consumer_spawned = false;
         let configured_workers = std::env::var("RUST_WORKERS_ON").unwrap_or_default();
         let mut scheduled_tasks = build_supervised_schedule_tasks(
@@ -1038,15 +1061,8 @@ pub async fn run_with_options(
                     .with_rust_auth_upstream(auth.parse().map_err(|e| format!("{var}: {e}"))?)?;
             }
         }
-        if options.allow_route_inventory_env {
-            if let Ok(path) = std::env::var("GATEWAY_ROUTE_INVENTORY") {
-                let json = std::fs::read_to_string(path)
-                    .map_err(|e| format!("GATEWAY_ROUTE_INVENTORY: {e}"))?;
-                let candidate = crate::inventory::Inventory::parse(&json)?;
-                let qualified = crate::inventory::Inventory::parse(crate::inventory::BUNDLED)?;
-                candidate.require_qualified(&qualified)?;
-                gateway = gateway.with_inventory(&json)?;
-            }
+        if let Some(inventory) = route_inventory {
+            gateway = gateway.with_parsed_inventory(inventory);
         }
         gateway_opt = Some(gateway);
     }

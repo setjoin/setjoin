@@ -117,16 +117,11 @@ pub struct Missing<'a> {
     assertion: &'a Assertion,
     /// The source serves normalized reads (the new user is created with its link and fence).
     normalized: bool,
-    /// `feature.identity_model_v2` is on: settlement reconciles normalized grants and needs
-    /// the link even where the source is not (yet) serving (#547).
-    feature: bool,
 }
 #[derive(Clone)]
 pub struct Resolution {
     pub(super) user: crate::totp::CompletionUser,
     pub(super) fence: Option<Value>,
-    /// The feature flag at resolution time, including when the source does not serve normalized reads.
-    feature: bool,
 }
 impl Resolution {
     pub fn user(&self) -> &crate::totp::CompletionUser {
@@ -148,19 +143,12 @@ impl Assertion {
     /// cross-tenant identity reducers; candidate identity never comes from HTTP.
     pub async fn resolve(
         &self,
-        exec: &AuthDb,
+        _exec: &AuthDb,
         worker: &AuthDb,
     ) -> Result<Lookup<'_>, StatementFailure> {
-        let feature = crate::login::enabled(exec, "feature.identity_model_v2")
-            .await
-            .map_err(|_| failed("normalized identity resolution unavailable"))?;
-        let mut evidence = Value::Null;
-        let mut serve = false;
-        let mut user = None;
-        let mut fence = None;
-        if feature {
+        let (evidence, serve, mut user, fence) = {
             let rows = worker
-                .read_contract(
+                .protocol_query_contract(
                     &crate::sql::RP_ACCOUNT_L164,
                     &[
                         (&self.issuer, Type::TEXT),
@@ -170,12 +158,14 @@ impl Assertion {
                 )
                 .await
                 .map_err(|_| failed("normalized identity resolution unavailable"))?;
-            evidence = rows
+            let evidence = rows
                 .first()
                 .and_then(|r| r.try_get::<_, String>(0).ok())
                 .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
                 .ok_or_else(|| failed("normalized identity resolution unavailable"))?;
-            serve = evidence["serveNormalized"] == true;
+            let serve = evidence["serveNormalized"] == true;
+            let mut user = None;
+            let mut fence = None;
             if serve && evidence["found"] == true {
                 user = Some(
                     evidence["userId"]
@@ -187,7 +177,8 @@ impl Assertion {
                     json!({"source_id":number(&evidence,"sourceId")?,"source_generation":number(&evidence,"sourceGeneration")?,"link_id":number(&evidence,"linkId")?,"link_generation":number(&evidence,"linkGeneration")?}),
                 );
             }
-        }
+            (evidence, serve, user, fence)
+        };
         if !serve {
             // Credential lookup is the authentication boundary, as password lookup.
             let exact = if self.kind == "saml" {
@@ -271,7 +262,6 @@ impl Assertion {
             return Ok(Lookup::Missing(Missing {
                 assertion: self,
                 normalized: serve,
-                feature,
             }));
         };
         let rows = worker
@@ -301,7 +291,6 @@ impl Assertion {
                     .map_err(|_| failed("normalized identity resolution unavailable"))?,
             },
             fence,
-            feature,
         }))
     }
 }
@@ -322,7 +311,7 @@ impl Assertion {
         resolution: &Resolution,
         allow_super: bool,
     ) -> Result<crate::totp::CompletionUser, StatementFailure> {
-        let normalized = resolution.feature;
+        let normalized = true;
         let key = provider.key();
         let bind = worker
             .protocol_statement_contract(
@@ -498,13 +487,11 @@ impl Missing<'_> {
         let (local, domain) = email
             .split_once('@')
             .ok_or_else(|| failed("user creation failed"))?;
-        // Owner-approved security fix 2026-11-05 (#547): with `feature.identity_model_v2` on, the
+        // Owner-approved security fix 2026-11-05 (#547): identity model v2 is always active, so the
         // settlement that follows reconciles with normalized=true and needs the authentication
-        // link. A source in shadow (or legacy) read mode used to create a legacy user without one,
-        // so every retry failed 409 against an orphan. Create user and link together through the
-        // same reducer whenever the feature is on; only a serving source keeps the mint fence.
-        let through_link =
-            self.normalized || (self.feature && !crate::mutants::on("rp-jit-shadow-orphan"));
+        // link. Create user and link together through the same reducer; only a serving source keeps
+        // the mint fence.
+        let through_link = self.normalized || !crate::mutants::on("rp-jit-shadow-orphan");
         let (user, fence) = if through_link {
             let rows = worker
                 .protocol_query_contract(
@@ -579,7 +566,6 @@ impl Missing<'_> {
                 admin: r.try_get(1).map_err(|_| failed("user creation failed"))?,
             },
             fence,
-            feature: self.feature,
         })
     }
 }

@@ -44,8 +44,7 @@ use std::time::Duration;
 
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-const RUNTIME_FLAGS: [&str; 5] = [
-    "feature.cae_runtime",
+const RUNTIME_FLAGS: [&str; 4] = [
     "feature.conditional_access",
     "feature.device_trust_enforcement",
     "feature.device_lockdown",
@@ -977,11 +976,7 @@ async fn dav_and_drive_negotiate_native_auth_threat_and_runtime_gates() -> Resul
 
         //     (b) CA policy targeting auth_method="basic_auth" allows Kerberos;
         //         CA policy targeting auth_method="kerberos" blocks Kerberos (403)
-        set_runtime_flags(
-            &owner,
-            &["feature.cae_runtime", "feature.conditional_access"],
-        )
-        .await?;
+        set_runtime_flags(&owner, &["feature.conditional_access"]).await?;
         owner
             .execute(
                 "INSERT INTO conditional_access_policies(name,priority,enabled,state,scope_type,scope_target,conditions,actions) \
@@ -1058,11 +1053,7 @@ async fn dav_and_drive_negotiate_native_auth_threat_and_runtime_gates() -> Resul
             .await?;
         set_runtime_flags(
             &owner,
-            &[
-                "feature.cae_runtime",
-                "feature.conditional_access",
-                "feature.device_lockdown",
-            ],
+            &["feature.conditional_access", "feature.device_lockdown"],
         )
         .await?;
         let srv_ld = spawn_dav_gateway(
@@ -1104,7 +1095,7 @@ async fn dav_and_drive_negotiate_native_auth_threat_and_runtime_gates() -> Resul
         }
 
         //     (c) CAE scope='all' revocation -> 401 session_revoked
-        set_runtime_flags(&owner, &["feature.cae_runtime"]).await?;
+        set_runtime_flags(&owner, &[]).await?;
         owner
             .execute(
                 "INSERT INTO session_revocations(user_id, scope, not_before, expires_at, reason) \

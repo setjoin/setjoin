@@ -13,10 +13,8 @@ use sha2::{Digest as _, Sha256};
 use crate::routes::{BoxFuture, Intercept, RequestContext};
 use crate::Body;
 
-const FEATURE: &str = "feature.client_recovery_ingest";
-
 /// Dependencies of the staged read. `control_plane_ready` is true only when
-/// the caller has established Go's storage, continuity and flag prerequisites.
+/// the caller has established Go's storage and continuity prerequisites.
 pub struct RecoveryCommands<K: KeySource> {
     pub exec: ScopedExecutor,
     /// The reducer is executable by the worker credential, not the app pool.
@@ -101,58 +99,36 @@ impl<K: KeySource> RecoveryCommands<K> {
             Ok(authorized) => authorized,
             Err(refusal) => return Err(crate::deny::answer(refusal, req, ctx).await),
         };
-        if let Some(denylist) = &self.denylist {
-            let identity = authorized.context();
-            let issued = jiff::Timestamp::from_second(authorized.issued_at())
-                .unwrap_or(jiff::Timestamp::MIN);
-            if denylist.is_revoked(
-                identity.user_id(),
-                authorized.token_id(),
-                authorized.token_family(),
-                issued,
-            ) {
-                return Err(crate::admission::revoked_problem(
-                    req.headers(),
-                    &ctx.identity,
-                    "Session has been revoked. Sign in again.",
-                ));
-            }
-            if !denylist.loaded() {
-                let cae = tokio::time::timeout(
-                    setjoin_authz::precheck_timeout(),
-                    self.exec.read(
-                        "SELECT coalesce((SELECT enabled FROM feature_toggles WHERE key='feature.cae_runtime'),false)",
-                        &[],
-                    ),
-                )
-                .await;
-                match cae {
-                    Ok(Ok(rows)) if rows.first().is_some_and(|r| r.get::<_, bool>(0)) => {
-                        return Err(crate::admission::revoked_problem(
-                            req.headers(),
-                            &ctx.identity,
-                            "Session verification unavailable — re-authenticate.",
-                        ));
-                    }
-                    Ok(Ok(_)) => {}
-                    _ => {
-                        return Err(crate::admission::problem(
-                            req.headers(),
-                            &ctx.identity,
-                            503,
-                            "service unavailable",
-                        ));
-                    }
-                }
-            }
+        let Some(denylist) = &self.denylist else {
+            return Err(crate::admission::revoked_problem(
+                req.headers(),
+                &ctx.identity,
+                "Session verification unavailable — re-authenticate.",
+            ));
+        };
+        let identity = authorized.context();
+        let issued =
+            jiff::Timestamp::from_second(authorized.issued_at()).unwrap_or(jiff::Timestamp::MIN);
+        if denylist.is_revoked(
+            identity.user_id(),
+            authorized.token_id(),
+            authorized.token_family(),
+            issued,
+        ) {
+            return Err(crate::admission::revoked_problem(
+                req.headers(),
+                &ctx.identity,
+                "Session has been revoked. Sign in again.",
+            ));
         }
-        let feature_on = tokio::time::timeout(
-            setjoin_authz::precheck_timeout(),
-            setjoin_authz::gates::route_enabled(&self.exec, FEATURE),
-        )
-        .await
-        .unwrap_or(false);
-        if !self.control_plane_ready || !extra_ready || !feature_on {
+        if !denylist.loaded() {
+            return Err(crate::admission::revoked_problem(
+                req.headers(),
+                &ctx.identity,
+                "Session verification unavailable — re-authenticate.",
+            ));
+        }
+        if !self.control_plane_ready || !extra_ready {
             let request_id = crate::jmap::reply::request_id(
                 req.headers().get("x-request-id"),
                 crate::jmap::random().unwrap_or([0; 16]),

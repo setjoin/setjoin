@@ -30,13 +30,10 @@ use common::{full, BoxError};
 
 static SERIAL: Mutex<()> = Mutex::const_new(());
 const KID: &str = "test-es256-wave1";
-const TOGGLES: [&str; 6] = [
-    "feature.cae_runtime",
+const TOGGLES: [&str; 3] = [
     "feature.device_trust_enforcement",
     "feature.conditional_access",
     "feature.device_lockdown",
-    "feature.client_recovery_receipts",
-    "feature.stale_nudges",
 ];
 
 fn now() -> i64 {
@@ -128,11 +125,12 @@ async fn env(db: &Db) -> Env {
         "mail.test".into(),
         52_428_800,
     ));
+    let denylist = common::loaded_denylist(db).await.unwrap();
     let route = JmapRoute(Arc::new(JmapCommands {
         services: Some(services),
         exec: exec.clone(),
         worker: Some(worker),
-        denylist: None,
+        denylist: Some(denylist),
         keys: jwks.clone(),
         issuer: "mailserver".into(),
     }));
@@ -144,6 +142,9 @@ async fn env(db: &Db) -> Env {
     )
     .with_workers(ScopedExecutor::from_dsn(&db.dsn, 2).unwrap(), worker_db)
     .with_direct(db.direct.clone());
+    if let Some(ref dl) = runtime.session_cache() {
+        dl.refresh_once().await.unwrap();
+    }
     let routes = RouteTable::proxy_all().with(route).with_runtime(runtime);
     let gateway = common::gateway_limited(
         upstream,
@@ -1317,28 +1318,13 @@ wave1_case!(wave2a_email_recovery_receipt_end_to_end, |e| {
     use sha2::{Digest as _, Sha256};
     use std::collections::BTreeMap;
 
-    // 1. Feature toggle OFF -> forbidden before arg decode.
+    // 1. Missing continuity_signer/continuity_boot -> forbidden before arg decode.
     let token = e.token(e.a.user);
     let req_invalid = json!({
         "using": ["urn:ietf:params:jmap:mail"],
         "methodCalls": [["Email/recoveryReceipt", {"accountId": "not-an-id", "ids": []}, "r0"]]
     })
     .to_string();
-    let (status, body, hit) = e.post(&token, &req_invalid).await;
-    assert_eq!((status, hit), (200, false));
-    assert_eq!(
-        serde_json::from_str::<Value>(&body).unwrap()["methodResponses"][0][1]["type"],
-        "urn:ietf:params:jmap:error:forbidden"
-    );
-
-    // 2. Toggle ON without continuity_signer/continuity_boot -> still forbidden.
-    e.owner
-        .execute(
-            "UPDATE feature_toggles SET enabled = TRUE WHERE key = 'feature.client_recovery_receipts'",
-            &[],
-        )
-        .await
-        .unwrap();
     let (status, body, hit) = e.post(&token, &req_invalid).await;
     assert_eq!((status, hit), (200, false));
     assert_eq!(
@@ -1407,11 +1393,14 @@ wave1_case!(wave2a_email_recovery_receipt_end_to_end, |e| {
         )
         .unwrap(),
     ));
+    let worker_db = setjoin_pg::workers::WorkerDatabase::new(&e.dsn).unwrap();
+    let denylist = Arc::new(setjoin_gateway::workers::SessionDenylist::new(worker_db));
+    denylist.refresh_once().await.unwrap();
     let route = JmapRoute(Arc::new(JmapCommands {
         services: Some(Arc::new(services)),
         exec,
         worker: Some(worker),
-        denylist: None,
+        denylist: Some(denylist),
         keys: jwks,
         issuer: "mailserver".into(),
     }));
@@ -1701,6 +1690,8 @@ wave1_case!(wave2a_email_recovery_receipt_end_to_end, |e| {
         "urn:ietf:params:jmap:error:serverFail"
     );
 
+    println!("RUST-CONTRACT: POST /jmap Email/recoveryReceipt :: success");
+
     // Cleanup test-only attachment & blob rows.
     let _ = e
         .owner
@@ -1790,13 +1781,16 @@ wave1_case!(wave2b_smime_attachments_and_decrypt_on_read, |e| {
         .unwrap(),
     );
 
+    let worker_db = setjoin_pg::workers::WorkerDatabase::new(&e.dsn).unwrap();
+    let denylist = Arc::new(setjoin_gateway::workers::SessionDenylist::new(worker_db));
+    denylist.refresh_once().await.unwrap();
     let mut services_no_store = JmapServices::new(worker.clone(), "mail.test".into(), 52_428_800);
     services_no_store.store = None;
     let route_no_store = JmapRoute(Arc::new(JmapCommands {
         services: Some(Arc::new(services_no_store)),
         exec: exec.clone(),
         worker: Some(worker.clone()),
-        denylist: None,
+        denylist: Some(denylist.clone()),
         keys: jwks.clone(),
         issuer: "mailserver".into(),
     }));
@@ -1861,7 +1855,7 @@ wave1_case!(wave2b_smime_attachments_and_decrypt_on_read, |e| {
         services: Some(Arc::new(services)),
         exec,
         worker: Some(worker),
-        denylist: None,
+        denylist: Some(denylist),
         keys: jwks,
         issuer: "mailserver".into(),
     }));

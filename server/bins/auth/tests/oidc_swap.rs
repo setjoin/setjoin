@@ -9,14 +9,42 @@ mod grants;
 mod tokens;
 #[tokio::test]
 async fn tokens_verify_across_the_go_rust_swap() {
-    let Ok(upstream)=std::env::var("GOFREE_SWAP_UPSTREAM") else{
-        let _serial=SERIAL.lock().await;let env=grants::Env::start(false).await.unwrap();
-        let result=async{
-            let vector:Value=serde_json::from_slice(&std::fs::read(corpus().join("interop-go-tokens.json"))?)?;
-            let key=setjoin_identity::oidc::SigningKey::load(corpus().join("op-private.pem").to_str().unwrap(),corpus().join("op-public.pem").to_str().unwrap())?;
-            for kind in ["access","id"]{let claims=key.verify(vector[kind].as_str().ok_or("missing Go artifact")?).ok_or("Go signature no longer verifies")?;if claims["iss"]!=vector["issuer"]{return Err("Go issuer changed".into());}}
-            let native=tokens::fresh(&env).await?;let r=request(env.gw.addr,"GET","/userinfo",String::new(),&[("authorization",&format!("Bearer {}",native.access))]).await?;if r.0!=200{return Err("native replay failed".into());}Ok::<(),Err>(())
-        }.await;env.close().await.unwrap();result.unwrap();return;
+    let Ok(upstream) = std::env::var("GOFREE_SWAP_UPSTREAM") else {
+        let _serial = SERIAL.lock().await;
+        let env = grants::Env::start(false).await.unwrap();
+        let result = async {
+            let vector: Value =
+                serde_json::from_slice(&std::fs::read(corpus().join("interop-go-tokens.json"))?)?;
+            let key = setjoin_identity::oidc::SigningKey::load(
+                corpus().join("op-private.pem").to_str().unwrap(),
+                corpus().join("op-public.pem").to_str().unwrap(),
+            )?;
+            for kind in ["access", "id"] {
+                let claims = key
+                    .verify(vector[kind].as_str().ok_or("missing Go artifact")?)
+                    .ok_or("Go signature no longer verifies")?;
+                if claims["iss"] != vector["issuer"] {
+                    return Err("Go issuer changed".into());
+                }
+            }
+            let native = tokens::fresh(&env).await?;
+            let r = request(
+                env.gw.addr,
+                "GET",
+                "/userinfo",
+                String::new(),
+                &[("authorization", &format!("Bearer {}", native.access))],
+            )
+            .await?;
+            if r.0 != 200 {
+                return Err("native replay failed".into());
+            }
+            Ok::<(), Err>(())
+        }
+        .await;
+        env.close().await.unwrap();
+        result.unwrap();
+        return;
     };
     let go: hyper::Uri = upstream.parse().unwrap();
     let addr: std::net::SocketAddr = format!("{}:{}", go.host().unwrap(), go.port_u16().unwrap())

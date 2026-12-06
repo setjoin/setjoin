@@ -84,6 +84,7 @@ BEGIN
 END $$;
 
 -- 3. Feature OFF gate fails closed before feature is enabled
+UPDATE feature_toggles SET enabled = FALSE WHERE key = 'feature.agent_access';
 SELECT throws_ok(
   format($$SELECT agent_oauth_authorize_issue(%s, 'allowlisted-cli', 'Allowlisted CLI', 'http://127.0.0.1:4100/callback', 'https://mail.test/mcp', repeat('x', 43), 'S256', repeat('9', 64), ARRAY['mail:read']::TEXT[], FALSE, 's1', 300, '127.0.0.1'::inet)$$,
     (SELECT uid_a FROM _ao_fx)),

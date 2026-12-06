@@ -593,6 +593,36 @@ pub struct AdminRoleUpdateRequest {
     pub domain_scope: Option<Option<i64>>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminSwitch {
+    pub key: String,
+    pub category: SwitchCategory,
+    #[serde(rename = "displayGroup")]
+    pub display_group: String,
+    pub description: String,
+    pub impact: String,
+    pub enabled: bool,
+    #[serde(
+        rename = "storedEnabled",
+        deserialize_with = "deserialize_required_nullable"
+    )]
+    pub stored_enabled: Option<bool>,
+    #[serde(rename = "defaultEnabled")]
+    pub default_enabled: bool,
+    #[serde(rename = "gatewayEffective")]
+    pub gateway_effective: bool,
+    #[serde(rename = "gatewaySource")]
+    pub gateway_source: SwitchSource,
+    #[serde(rename = "changeMode")]
+    pub change_mode: SwitchChangeMode,
+    #[serde(rename = "disableBehavior")]
+    pub disable_behavior: SwitchDisableBehavior,
+    pub dependencies: Vec<String>,
+    #[serde(rename = "confirmationRequired")]
+    pub confirmation_required: bool,
+    pub sidecars: Vec<SwitchSidecar>,
+}
+
 /// Metadata-only Agent Access audit entry (zero message/file body content).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentAuditEntry {
@@ -3350,6 +3380,15 @@ pub struct DriveTrashListResponse {
     pub items: Vec<DriveTrashItem>,
 }
 
+/// One bounded, ACL-filtered folder listing at the space journal head.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DriveTreePage {
+    pub nodes: Vec<DriveNode>,
+    pub head: String,
+    #[serde(rename = "hasMore")]
+    pub has_more: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DriveVersion {
     pub id: i64,
@@ -4604,6 +4643,72 @@ pub struct SodViolation {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SwitchCategory {
+    #[serde(rename = "protocol")]
+    Protocol,
+    #[serde(rename = "workload")]
+    Workload,
+    #[serde(rename = "security_policy")]
+    SecurityPolicy,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SwitchChangeMode {
+    #[serde(rename = "live")]
+    Live,
+    #[serde(rename = "disconnect-live-clients")]
+    DisconnectLiveClients,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SwitchDisableBehavior {
+    #[serde(rename = "immediate")]
+    Immediate,
+    #[serde(rename = "stop-admission-drain-existing")]
+    StopAdmissionDrainExisting,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SwitchReadiness {
+    #[serde(rename = "ready")]
+    Ready,
+    #[serde(rename = "unavailable")]
+    Unavailable,
+    #[serde(rename = "unknown")]
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SwitchSidecar {
+    pub name: SwitchSidecarName,
+    pub status: SwitchReadiness,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SwitchSidecarName {
+    LiveKit,
+    Egress,
+    Valkey,
+    FunASR,
+    Collabora,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SwitchSource {
+    #[serde(rename = "database")]
+    Database,
+    #[serde(rename = "environment")]
+    Environment,
+    #[serde(rename = "default")]
+    Default,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SwitchUpdate {
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TotpConfirmRequest {
     pub code: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -4944,6 +5049,7 @@ pub const CONTRACTED_OPERATIONS: &[(&str, &str)] = &[
     ("GET", "/api/admin/guests/{id}/sponsor-options"),
     ("POST", "/api/admin/guests/{id}/transfer"),
     ("DELETE", "/api/admin/guests/{userId}/invite"),
+    ("PUT", "/api/admin/offline/enabled"),
     ("GET", "/api/admin/outbound-tls-policy"),
     ("PUT", "/api/admin/outbound-tls-policy"),
     ("GET", "/api/admin/permissions"),
@@ -4954,6 +5060,8 @@ pub const CONTRACTED_OPERATIONS: &[(&str, &str)] = &[
     ("DELETE", "/api/admin/roles/{id}"),
     ("POST", "/api/admin/roles/{id}/members"),
     ("DELETE", "/api/admin/roles/{id}/members/{userId}"),
+    ("GET", "/api/admin/switches"),
+    ("PUT", "/api/admin/switches/{key}"),
     ("GET", "/api/admin/users/{id}/effective-permissions"),
     ("DELETE", "/api/drive/acl-grants/{id}"),
     ("GET", "/api/drive/acl-subjects"),

@@ -601,11 +601,8 @@ async fn mailboxless_jmap_http_messages_and_handlers_match_go() -> Result<(), Bo
         )
         .await?;
 
-    // Save & enable feature flags needed for attachment-transfer-token, recovery-raw, booking, caldav.
+    // Save & enable feature flags needed for booking and caldav.
     let toggle_keys = [
-        "feature.offline_mail",
-        "feature.connectivity_aware_sync",
-        "feature.client_recovery_receipts",
         "feature.booking_pages",
         "feature.caldav",
     ];
@@ -637,13 +634,14 @@ async fn mailboxless_jmap_http_messages_and_handlers_match_go() -> Result<(), Bo
         services.attachment_signer = Some(Arc::new(
             AttachmentSigner::from_master(SECRET).expect("attachment signer"),
         ));
+        let denylist = common::loaded_denylist(&db).await?;
         let jmap = JmapRoute(Arc::new(JmapCommands {
             services: Some(Arc::new(services)),
             exec: exec.clone(),
             worker: Some(worker.clone()),
             keys: keys(),
             issuer: ISSUER.into(),
-            denylist: None,
+            denylist: Some(denylist),
         }));
         let bearer = format!("Bearer {}", token(nomb, json!({})));
 
@@ -1087,6 +1085,7 @@ async fn drive_b_guest_defense_in_depth_and_malformed_act() -> Result<(), BoxErr
             keys: keys(),
             issuer: ISSUER.into(),
         };
+        let denylist = common::loaded_denylist(&db).await?;
         let jmap = JmapRoute(Arc::new(JmapCommands {
             services: Some(Arc::new(JmapServices::new(
                 worker.clone(),
@@ -1097,7 +1096,7 @@ async fn drive_b_guest_defense_in_depth_and_malformed_act() -> Result<(), BoxErr
             worker: Some(worker),
             keys: keys(),
             issuer: ISSUER.into(),
-            denylist: None,
+            denylist: Some(denylist),
         }));
         let guest_bearer = format!("Bearer {}", token(guest, json!({"acct": "guest"})));
 
@@ -1234,6 +1233,7 @@ async fn impersonation_suspended_and_alternative_credential_native_answers() -> 
     let outcome = std::panic::AssertUnwindSafe(async {
         let exec = common::patient_exec(db.app.as_deref().unwrap_or(&db.dsn), 4)?;
         let worker = common::patient_exec(&db.dsn, 4)?;
+        let denylist = common::loaded_denylist(&db).await?;
         let jmap = JmapRoute(Arc::new(JmapCommands {
             services: Some(Arc::new(JmapServices::new(
                 worker.clone(),
@@ -1244,7 +1244,7 @@ async fn impersonation_suspended_and_alternative_credential_native_answers() -> 
             worker: Some(worker.clone()),
             keys: keys(),
             issuer: ISSUER.into(),
-            denylist: None,
+            denylist: Some(denylist),
         }));
         let rules = RulesRoute {
             exec: exec.clone(),

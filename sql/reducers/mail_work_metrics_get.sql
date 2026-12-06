@@ -1,3 +1,4 @@
+-- audit: READ_ONLY
 CREATE OR REPLACE FUNCTION mail_work_metrics_get(
   p_mailbox_id bigint,
   p_actor_user_id bigint,
@@ -8,9 +9,6 @@ CREATE OR REPLACE FUNCTION mail_work_metrics_get(
 SET search_path=pg_catalog,public AS $$
 DECLARE v_actors integer; v_conversations integer; v_rows jsonb;
 BEGIN
-  IF NOT COALESCE((SELECT enabled FROM feature_toggles WHERE key='feature.shared_mail_analytics'),false) THEN
-    RAISE EXCEPTION 'shared mail analytics are disabled' USING ERRCODE='BZ300';
-  END IF;
   IF p_from IS NULL OR p_to IS NULL OR p_to<p_from OR p_to-p_from>366 OR p_policy_version<1 THEN
     RAISE EXCEPTION 'invalid metric range' USING ERRCODE='BZ301';
   END IF;

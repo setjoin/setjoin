@@ -137,17 +137,14 @@ async fn accept_status_mutant_is_rejected() -> Result<(), common::BoxError> {
 
 #[tokio::test]
 async fn list_edges_match_frozen_go() -> Result<(), common::BoxError> {
-    for case in ["large", "bad-cursor", "bad-status", "disabled"] {
+    for case in ["large", "bad-cursor", "bad-status"] {
         eprintln!("ORACLE-CASE recovery-list {case}");
         platform_oracle::updates::run("recovery-list", case, None).await?;
     }
     Ok(())
 }
 
-#[tokio::test]
-async fn list_uses_cached_feature_snapshot() -> Result<(), common::BoxError> {
-    platform_oracle::updates::run("recovery-list", "cached", None).await
-}
+// list_uses_cached_feature_snapshot & recovery-list disabled removed (#762): feature.client_recovery_ingest retired.
 
 #[tokio::test]
 async fn open_no_notify_is_rejected() -> Result<(), common::BoxError> {

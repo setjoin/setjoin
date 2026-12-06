@@ -1,3 +1,4 @@
+-- audit: EXEMPT mailbox-scoped draft collaboration reducer outside WP3 MUST classes
 CREATE OR REPLACE FUNCTION mail_draft_lease_action(
   p_mailbox_id bigint,
   p_actor_user_id bigint,
@@ -13,9 +14,6 @@ SET search_path=pg_catalog,public AS $$
 DECLARE v_existing mail_work_operations%ROWTYPE; v_draft mail_draft_collaboration%ROWTYPE;
   v_result jsonb; v_kind text; v_state bigint; v_full boolean;
 BEGIN
-  IF NOT COALESCE((SELECT enabled FROM feature_toggles WHERE key='feature.shared_mail_drafts'),false) THEN
-    RAISE EXCEPTION 'shared mail drafts are disabled' USING ERRCODE='BZ300';
-  END IF;
   IF p_operation_id IS NULL OR p_draft_session_id IS NULL OR p_action NOT IN ('renew','release','handoff','takeover')
      OR p_expected_epoch<1 OR p_reason IS NULL OR octet_length(p_reason) NOT BETWEEN 1 AND 1024
      OR p_request_digest!~'^[0-9a-f]{64}$' THEN

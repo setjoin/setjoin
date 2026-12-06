@@ -29,6 +29,7 @@ while read -r reducer path; do
 done <<'MANIFEST'
 chat_messages_list sql/reducers/chat_message.sql
 chat_messages_since sql/reducers/chat_message.sql
+chat_messages_page sql/reducers/chat_message.sql
 chat_thread_list sql/reducers/chat_message.sql
 chat_search sql/reducers/chat_search.sql
 chat_conversation_list sql/reducers/chat_read.sql
@@ -47,8 +48,8 @@ chat_poll_close sql/reducers/chat_poll.sql
 chat_poll_results sql/reducers/chat_poll.sql
 MANIFEST
 
-if [ "$count" -ne 18 ]; then
-  echo "GUEST-HISTORY: manifest cardinality drifted (got $count, want 18)"
+if [ "$count" -ne 19 ]; then
+  echo "GUEST-HISTORY: manifest cardinality drifted (got $count, want 19)"
   fail=1
 fi
 

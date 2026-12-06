@@ -201,15 +201,7 @@ wait_stack() {
 }
 
 set_recovery_flags() {
-  local enabled="$1"
-  psql_a "
-    UPDATE feature_toggles SET enabled=$enabled
-     WHERE key IN ('feature.client_recovery_receipts','feature.client_recovery_cache','feature.client_recovery_ingest');
-  " >/dev/null
-  local want
-  if [ "$enabled" = "true" ]; then want="true,true,true"; else want="false,false,false"; fi
-  [ "$(psql_a "SELECT string_agg(enabled::text,',' ORDER BY key) FROM feature_toggles WHERE key IN ('feature.client_recovery_receipts','feature.client_recovery_cache','feature.client_recovery_ingest')")" = "$want" ] ||
-    die "client recovery flags failed to reach $enabled"
+  # Continuity recovery capabilities are unconditionally enabled in V311; keep A healthy across restarts.
   docker exec "$A" systemctl restart setjoin
   for _ in $(seq 1 30); do
     if docker exec "$A" curl -skf --max-time 3 https://127.0.0.1/ready >/dev/null 2>&1; then
@@ -217,7 +209,7 @@ set_recovery_flags() {
     fi
     sleep 1
   done
-  die "gateway did not reload client recovery flags"
+  die "gateway did not restart cleanly"
 }
 
 prepare_scanner() {
@@ -339,8 +331,7 @@ state_snapshot() {
     'verifiedIntents',(SELECT count(*) FROM upgrade_intents WHERE state='verified'),
     'rolledBackIntents',(SELECT count(*) FROM upgrade_intents WHERE state='rolled_back'),
     'recoverySets',(SELECT count(*) FROM upgrade_recovery_sets),
-    'laterMessageCount',(SELECT count(*) FROM messages WHERE message_id='<setjoin-u8-rewind@$RUN_PREFIX.test>'),
-    'flags',(SELECT jsonb_object_agg(key,enabled ORDER BY key) FROM feature_toggles WHERE key IN ('feature.client_recovery_receipts','feature.client_recovery_cache','feature.client_recovery_ingest'))
+    'laterMessageCount',(SELECT count(*) FROM messages WHERE message_id='<setjoin-u8-rewind@$RUN_PREFIX.test>')
   )::text"
 }
 

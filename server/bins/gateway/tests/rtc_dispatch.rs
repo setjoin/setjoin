@@ -1,9 +1,6 @@
-//! Executable `/rtc` registration (#410): with LiveKit configured the SFU
-//! signal proxy answers natively at Go's fixed `127.0.0.1:7880` with Go out of
-//! the path. Without LiveKit configuration Go registers no `/rtc` handler, so
-//! the root mux answers natively (`404 page not found` without a website, #357).
-//! The global kill switch and the inventory rollback hand the unchanged request
-//! to Go; an unverified credential still proxies natively to Go's SFU.
+//! Executable `/rtc` registration (#410). The signal proxy uses the configured LiveKit
+//! address, defaulting to `127.0.0.1:7880`. Without LiveKit, the root mux answers.
+//! The legacy global kill switch and inventory rollback must fail at startup.
 use crate::common;
 use crate::common::boot::Child;
 use crate::common::boot::CommandBootExt;
@@ -34,6 +31,26 @@ enum Mode {
     Unconfigured,
     ForeignCredential,
     ActiveGuest,
+}
+
+// The executable's readiness worker and signal proxy share the configured LiveKit address.
+fn sfu_response(
+    req: Request<hyper::body::Incoming>,
+    signal_hits: &AtomicUsize,
+    signal_body: &'static str,
+) -> Response<common::TestBody> {
+    match (req.method(), req.uri().path()) {
+        (&hyper::Method::POST, "/twirp/livekit.RoomService/ListRooms") => {
+            Response::new(common::full(r#"{"rooms":[]}"#))
+        }
+        (&hyper::Method::POST, "/twirp/livekit.Egress/ListEgress") => {
+            Response::new(common::full(r#"{"items":[]}"#))
+        }
+        _ => {
+            signal_hits.fetch_add(1, Ordering::SeqCst);
+            Response::new(common::full(signal_body))
+        }
+    }
 }
 
 #[tokio::test]
@@ -84,17 +101,10 @@ async fn executable_proxies_rtc_to_configured_livekit_url_port() -> Result<(), B
             };
             let seen = seen.clone();
             tokio::spawn(async move {
-                let svc = hyper::service::service_fn(move |_req| {
-                    let seen = seen.clone();
-                    async move {
-                        seen.fetch_add(1, Ordering::SeqCst);
-                        Ok::<_, std::convert::Infallible>(
-                            Response::builder()
-                                .status(200)
-                                .body(common::full("custom-sfu"))
-                                .unwrap(),
-                        )
-                    }
+                let svc = hyper::service::service_fn(move |req| {
+                    std::future::ready(Ok::<_, std::convert::Infallible>(sfu_response(
+                        req, &seen, "custom-sfu",
+                    )))
                 });
                 let _ = hyper::server::conn::http1::Builder::new()
                     .serve_connection(hyper_util::rt::TokioIo::new(stream), svc)
@@ -665,6 +675,8 @@ async fn run(mode: Mode) -> Result<(), BoxError> {
         // Go's hard-coded SFU signal address; a busy port is a test failure.
         let sfu_hits = Arc::new(AtomicUsize::new(0));
         let seen = sfu_hits.clone();
+        let sfu_requests = Arc::new(AtomicUsize::new(0));
+        let requests = sfu_requests.clone();
         // The previous case's SFU task may still be unwinding its listener: wait briefly for
         // the port, then fail (a port held by something else stays a failure).
         let mut attempts = 0;
@@ -682,15 +694,13 @@ async fn run(mode: Mode) -> Result<(), BoxError> {
             loop {
                 let Ok((stream, _)) = listener.accept().await else { return };
                 let seen = seen.clone();
+                let requests = requests.clone();
                 tokio::spawn(async move {
-                    let svc = hyper::service::service_fn(move |_req| {
-                        let seen = seen.clone();
-                        async move {
-                            seen.fetch_add(1, Ordering::SeqCst);
-                            Ok::<_, std::convert::Infallible>(
-                                Response::builder().status(200).body(common::full("success")).unwrap(),
-                            )
-                        }
+                    let svc = hyper::service::service_fn(move |req| {
+                        requests.fetch_add(1, Ordering::SeqCst);
+                        std::future::ready(Ok::<_, std::convert::Infallible>(sfu_response(
+                            req, &seen, "success",
+                        )))
                     });
                     let _ = hyper::server::conn::http1::Builder::new()
                         .serve_connection(hyper_util::rt::TokioIo::new(stream), svc)
@@ -810,7 +820,7 @@ async fn run(mode: Mode) -> Result<(), BoxError> {
             if !exited.is_some_and(|s| !s.success()) {
                 return Err(format!("gateway rollback/kill should have been rejected: {exited:?}").into());
             }
-            if go_hits.load(Ordering::SeqCst) != 0 || sfu_hits.load(Ordering::SeqCst) != 0 {
+            if go_hits.load(Ordering::SeqCst) != 0 || sfu_requests.load(Ordering::SeqCst) != 0 {
                 return Err("unexpected Go or SFU request count".into());
             }
             return Ok::<_, BoxError>(());

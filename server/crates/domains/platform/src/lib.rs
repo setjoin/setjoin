@@ -24,6 +24,7 @@ mod registry_data;
 pub mod sod;
 pub mod sql;
 pub mod storage;
+mod switch_descriptions;
 pub mod system;
 pub mod terms;
 pub mod updates;

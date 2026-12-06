@@ -3,6 +3,7 @@
 -- origin and the legacy envelope payload.  Subject authority is always derived
 -- from messages -> mailboxes inside this function.  Ownerless shared/group
 -- mailboxes are deliberately suppressed because V211 requires a user subject.
+-- audit: EXEMPT internal webhook outbox publication helper invoked inside owning audited mutation
 CREATE OR REPLACE FUNCTION webhook_mail_committed_publish(
   p_message_pk bigint,
   p_event_type text,
@@ -68,12 +69,6 @@ BEGIN
   ) THEN
     RAISE EXCEPTION 'mail.sent publication requires a Sent message'
       USING ERRCODE='BZ301';
-  END IF;
-
-  IF NOT COALESCE((SELECT enabled FROM feature_toggles
-                    WHERE key='feature.webhook_publication_outbox'),false) THEN
-    RETURN QUERY SELECT false,v_user_id,v_mailbox_id;
-    RETURN;
   END IF;
 
   IF p_event_type='mail.received' THEN

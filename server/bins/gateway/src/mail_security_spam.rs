@@ -151,8 +151,8 @@ pub(crate) async fn handle(
     id: &str,
     operation: [u8; 16],
     factory: &TxFactory,
-    auth: &Authorized,
-    client_ip: &str,
+    _auth: &Authorized,
+    _client_ip: &str,
     user: &UserPrincipal,
     admin: Option<&AdminPermissionProof>,
     worker: &ScopedExecutor,
@@ -231,46 +231,20 @@ pub(crate) async fn handle(
                 CommandOutcome::Unknown { operation } => unknown(operation),
             }
         }
-        A::SendersGet => {
-            let on = db::sender_control_on(factory).await.unwrap_or(false);
-            if on {
-                match db::sender_list_read(factory, user).await {
-                    Ok(raw) => out.send(raw.body, 200, Some(&raw.generation)),
-                    Err(e) => classified(
-                        e.sqlstate.as_deref().unwrap_or(""),
-                        "sender list read failed",
-                        &stripped,
-                        &lang,
-                        &out,
-                    ),
-                }
-            } else {
-                match db::senders_legacy(factory, user).await {
-                    Ok(body) => out.json(body, 200),
-                    Err(_) => out.bare(500, "database error"),
-                }
-            }
-        }
+        A::SendersGet => match db::sender_list_read(factory, user).await {
+            Ok(raw) => out.send(raw.body, 200, Some(&raw.generation)),
+            Err(e) => classified(
+                e.sqlstate.as_deref().unwrap_or(""),
+                "sender list read failed",
+                &stripped,
+                &lang,
+                &out,
+            ),
+        },
         A::SendersPut => {
-            let on = db::sender_control_on(factory).await.unwrap_or(false);
             let Ok(body) = input::lenient::<input::SenderList>(&mut r).await else {
                 return out.bare(400, "invalid json");
             };
-            if !on {
-                let (safe, blocked) = (
-                    body.safe.clone().unwrap_or_default(),
-                    body.blocked.clone().unwrap_or_default(),
-                );
-                return match db::sender_list_replace_legacy(
-                    factory, user, &safe, &blocked, operation,
-                )
-                .await
-                {
-                    CommandOutcome::Committed(_) => out.json("{\"status\":\"ok\"}\n".into(), 200),
-                    CommandOutcome::RolledBack(_) => out.bare(500, "database error"),
-                    CommandOutcome::Unknown { operation } => unknown(operation),
-                };
-            }
             let operation_id = real_uuid(&body.operation_id);
             let generation = int(&body.expected_generation);
             if operation_id.is_none()
@@ -324,29 +298,7 @@ pub(crate) async fn handle(
                 CommandOutcome::Unknown { operation } => unknown(operation),
             }
         }
-        A::SendersNeverBlock => {
-            let on = db::sender_control_on(factory).await.unwrap_or(false);
-            if on {
-                return out.bare(409, "use the message-bound sender control action");
-            }
-            let Ok(body) = input::lenient::<input::Sender>(&mut r).await else {
-                return out.bare(400, "invalid json");
-            };
-            if body.sender.is_empty() {
-                return out.bare(400, "sender is required");
-            }
-            match db::never_block(factory, user, &body.sender, operation).await {
-                CommandOutcome::Committed(_) => out.json(
-                    format!(
-                        "{{\"list\":\"safe\",\"sender\":{},\"status\":\"ok\"}}\n",
-                        setjoin_mail_security::s(&body.sender)
-                    ),
-                    200,
-                ),
-                CommandOutcome::RolledBack(_) => out.bare(500, "database error"),
-                CommandOutcome::Unknown { operation } => unknown(operation),
-            }
-        }
+        A::SendersNeverBlock => out.bare(409, "use the message-bound sender control action"),
         A::ControlGet => {
             let value = |name: &str| query(r.uri(), name).unwrap_or_default();
             let (mailbox, message, at) = match target(
@@ -477,55 +429,7 @@ pub(crate) async fn handle(
                 CommandOutcome::Unknown { operation } => unknown(operation),
             }
         }
-        A::Report => {
-            let on = db::sender_control_on(factory).await.unwrap_or(false);
-            if on {
-                return out.bare(409, "use the message-bound sender control report action");
-            }
-            let Ok(body) = input::lenient::<input::Report>(&mut r).await else {
-                return out.bare(400, "invalid JSON");
-            };
-            if body.email_id.is_empty() {
-                return out.bare(400, "emailId is required");
-            }
-            if !matches!(body.kind.as_str(), "spam" | "phishing" | "concern") {
-                return out.json(
-                    setjoin_mail_security::done(
-                        "{\"error\":\"invalid type; must be spam, phishing, or concern\"}".into(),
-                    ),
-                    400,
-                );
-            }
-            let Some(message) = int(&body.email_id) else {
-                return out.bare(400, "invalid emailId");
-            };
-            let note = if body.note.is_empty() {
-                format!("User-reported {}", body.kind)
-            } else {
-                body.note.clone()
-            };
-            let Ok(mb) = factory
-                .mint_primary_mailbox_from_authorized(auth, client_ip)
-                .await
-            else {
-                return out.bare(500, "database error");
-            };
-            let Ok(cap) = mb.require_mutate() else {
-                return out.bare(403, "Forbidden");
-            };
-            match db::report(factory, &cap, message, &body.kind, &note, operation).await {
-                CommandOutcome::Committed(true) => out.json(
-                    setjoin_mail_security::done(format!(
-                        "{{\"status\":\"reported\",\"type\":{}}}",
-                        setjoin_mail_security::s(&body.kind)
-                    )),
-                    201,
-                ),
-                CommandOutcome::Committed(false) => out.bare(404, "message not found"),
-                CommandOutcome::RolledBack(_) => out.bare(500, "database error"),
-                CommandOutcome::Unknown { operation } => unknown(operation),
-            }
-        }
+        A::Report => out.bare(409, "use the message-bound sender control report action"),
         _ => unreachable!("not a spam action"),
     }
 }

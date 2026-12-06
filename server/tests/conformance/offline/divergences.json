@@ -1,7 +1,7 @@
 [
   {
     "baseline": "goldens/approve-foreign.json",
-    "sha256": "d31c8ab34c1b42a49c3d352cba9dfba10a493c700b095bbffc97d38ca36b795c",
+    "sha256": "e119d0e7866cf8348ac91377e2584d1a3aa9a65b38d7f4d3003bab58c1a99f9e",
     "expectation": "security/approve-foreign.json",
     "reason": "owner-approved security fix 2026-11-05 (#440: offline device approve/deny/revoke/wipe and the pending queue are confined to devices of users inside the caller's mam.write/mam.read reach; a foreign device answers like a missing one and is not changed)",
     "issue": "#440",
@@ -13,7 +13,7 @@
   },
   {
     "baseline": "goldens/approve-foreign-row-effects.json",
-    "sha256": "38bf10a6691684d2efa3c93bdccc703241dd944c40e06c2ba597b0244aa19043",
+    "sha256": "cf98b78857dd3208f60e2106c1f9863d5a908e57791f03a2b11d7b521e2e2274",
     "expectation": "security/approve-foreign-row-effects.json",
     "reason": "owner-approved security fix 2026-11-05 (#440: offline device approve/deny/revoke/wipe and the pending queue are confined to devices of users inside the caller's mam.write/mam.read reach; a foreign device answers like a missing one and is not changed)",
     "issue": "#440",
@@ -25,7 +25,7 @@
   },
   {
     "baseline": "goldens/deny-foreign.json",
-    "sha256": "702974f99d2795372df08b11b3ac9474247a82fcdefca89e4d0eeedabbb9ab46",
+    "sha256": "fcd266f6314bf5951934893adaceabd0e671a68683b1b9ed7b8b9bf57df1ced5",
     "expectation": "security/deny-foreign.json",
     "reason": "owner-approved security fix 2026-11-05 (#440: offline device approve/deny/revoke/wipe and the pending queue are confined to devices of users inside the caller's mam.write/mam.read reach; a foreign device answers like a missing one and is not changed)",
     "issue": "#440",
@@ -37,7 +37,7 @@
   },
   {
     "baseline": "goldens/deny-foreign-row-effects.json",
-    "sha256": "833c3077541f8898a26a0accf7a4da1eb27164637a256cd08f7a8a118aeaedff",
+    "sha256": "91bf081f2c8af9fdca951424fe0abee973ce23880f5c8883ebd53218b1822a0c",
     "expectation": "security/deny-foreign-row-effects.json",
     "reason": "owner-approved security fix 2026-11-05 (#440: offline device approve/deny/revoke/wipe and the pending queue are confined to devices of users inside the caller's mam.write/mam.read reach; a foreign device answers like a missing one and is not changed)",
     "issue": "#440",
@@ -49,7 +49,7 @@
   },
   {
     "baseline": "goldens/pending-foreign.json",
-    "sha256": "3f016306746367a9ee359561f079ac4c43dd01569d19562f54e8980025cc2804",
+    "sha256": "e6adec610eb2709ec73471fac92ca65fe2b2e4d66a1de3f00c26ba28eaa146c0",
     "expectation": "security/pending-foreign.json",
     "reason": "owner-approved security fix 2026-11-05 (#440: offline device approve/deny/revoke/wipe and the pending queue are confined to devices of users inside the caller's mam.write/mam.read reach; a foreign device answers like a missing one and is not changed)",
     "issue": "#440",
@@ -61,7 +61,7 @@
   },
   {
     "baseline": "goldens/revoke-foreign.json",
-    "sha256": "f5c64e997c510a006336a07d2e946e040c64287b3f29844f4ae269c3748020ef",
+    "sha256": "20677bfad505272e8dfa59bba1a64209073adc44177ad967f067d4a8c320cba5",
     "expectation": "security/revoke-foreign.json",
     "reason": "owner-approved security fix 2026-11-05 (#440: offline device approve/deny/revoke/wipe and the pending queue are confined to devices of users inside the caller's mam.write/mam.read reach; a foreign device answers like a missing one and is not changed)",
     "issue": "#440",
@@ -73,7 +73,7 @@
   },
   {
     "baseline": "goldens/revoke-foreign-row-effects.json",
-    "sha256": "f08fbc2c5967c6a7a65902c791b1e371144f8c821690142a1b93da434e5e6250",
+    "sha256": "47bf0d2c04027fcff8886a669511e8b744873d32b04f2ab6a3861c244656384e",
     "expectation": "security/revoke-foreign-row-effects.json",
     "reason": "owner-approved security fix 2026-11-05 (#440: offline device approve/deny/revoke/wipe and the pending queue are confined to devices of users inside the caller's mam.write/mam.read reach; a foreign device answers like a missing one and is not changed)",
     "issue": "#440",
@@ -85,7 +85,7 @@
   },
   {
     "baseline": "goldens/wipe-foreign.json",
-    "sha256": "7ac1ed3a30ee58957addd1096c22730fe555d5f6ac9df59650ac662ffee6cb36",
+    "sha256": "064c004b6d465f561bc362778657502764fd76352ba1284b4d8ac33568ea8e34",
     "expectation": "security/wipe-foreign.json",
     "reason": "owner-approved security fix 2026-11-05 (#440: offline device approve/deny/revoke/wipe and the pending queue are confined to devices of users inside the caller's mam.write/mam.read reach; a foreign device answers like a missing one and is not changed)",
     "issue": "#440",
@@ -97,7 +97,7 @@
   },
   {
     "baseline": "goldens/wipe-foreign-row-effects.json",
-    "sha256": "c421f2f1fb60e52179201aa268b745b50117496b80950df672cf9455c12061cb",
+    "sha256": "20547139678f07b070d55da41b5dc3aef2cbf3574af4709177cabce032d31961",
     "expectation": "security/wipe-foreign-row-effects.json",
     "reason": "owner-approved security fix 2026-11-05 (#440: offline device approve/deny/revoke/wipe and the pending queue are confined to devices of users inside the caller's mam.write/mam.read reach; a foreign device answers like a missing one and is not changed)",
     "issue": "#440",
@@ -109,7 +109,7 @@
   },
   {
     "baseline": "goldens/approve-rls.json",
-    "sha256": "7ccce1ba9beb3ab1dcf5e87f9cbba3211abef2c0191d52f765b2bb9612466a44",
+    "sha256": "bdfff14c2eb1c241d7b23e045f8ad72a82a4c82ff86daa1d8b3609c20e4cd3a8",
     "expectation": "security/approve-rls.json",
     "reason": "owner-approved security fix 2026-11-26 (#546e Wave 1.8e V289: dropped legacy open TO PUBLIC user_devices_admin_read SELECT policy; rust_offline_command clears app.current_user_id so under setjoin_app the initial SELECT fails closed as 409 BZ100 device not found instead of leaking device existence and failing later on UPDATE with transition race or RLS filter)",
     "issue": "#546",
@@ -119,7 +119,7 @@
   },
   {
     "baseline": "goldens/deny-rls.json",
-    "sha256": "60d802c6664ec1055700ce5083b4d7612efce2b72c6fbc6dd52f3ef68c2ef9d4",
+    "sha256": "a728742eb64759d4f873cd94fab3bd9358bff751b83de92d49d24c820e00b60f",
     "expectation": "security/deny-rls.json",
     "reason": "owner-approved security fix 2026-11-26 (#546e Wave 1.8e V289: dropped legacy open TO PUBLIC user_devices_admin_read SELECT policy; rust_offline_command clears app.current_user_id so under setjoin_app the initial SELECT fails closed as 409 BZ100 device not found instead of leaking device existence and failing later on UPDATE with transition race or RLS filter)",
     "issue": "#546",
@@ -129,7 +129,7 @@
   },
   {
     "baseline": "goldens/revoke-rls.json",
-    "sha256": "594513360431d2b3b1542acca27157dd17b4266646ebb2b4673c749180b518d8",
+    "sha256": "69fb478653a904890f6fe374dfdcf0d5d068a793f5937aaa17a3018a40531eb6",
     "expectation": "security/revoke-rls.json",
     "reason": "owner-approved security fix 2026-11-26 (#546e Wave 1.8e V289: dropped legacy open TO PUBLIC user_devices_admin_read SELECT policy; rust_offline_command clears app.current_user_id so under setjoin_app the initial SELECT fails closed as 409 BZ100 device not found instead of leaking device existence and failing later on UPDATE with transition race or RLS filter)",
     "issue": "#546",
@@ -139,7 +139,7 @@
   },
   {
     "baseline": "goldens/wipe-rls.json",
-    "sha256": "51a1448ba0f1f96956eb86aa0c0ce3a61b18fb56ce4896c98b28e927358f950f",
+    "sha256": "93cc13056b86f737386e5b4118b074cdacff46e144a13a67e3fcf3eb0ef83fdb",
     "expectation": "security/wipe-rls.json",
     "reason": "owner-approved security fix 2026-11-26 (#546e Wave 1.8e V289: dropped legacy open TO PUBLIC user_devices_admin_read SELECT policy; rust_offline_command clears app.current_user_id so under setjoin_app the initial SELECT fails closed as 409 BZ100 device not found instead of leaking device existence and failing later on UPDATE with transition race or RLS filter)",
     "issue": "#546",

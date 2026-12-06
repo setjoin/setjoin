@@ -23,7 +23,7 @@ fn base(method: &'static str, pattern: &'static str, perm: &'static str, status:
         headers: vec![],
         seed: vec![],
         cleanup: vec![
-            "UPDATE feature_toggles SET enabled=true WHERE key='feature.office_managed_delivery'".into(),
+            "UPDATE feature_toggles SET enabled=false WHERE key='feature.office_managed_delivery'".into(),
             "UPDATE audit_policy SET reason_required_areas=array_remove(reason_required_areas,'apps') WHERE id=1".into(),
             "DELETE FROM office_app_revisions WHERE app_id='collabora-code'".into(),
             "DELETE FROM office_app_operations WHERE app_id='collabora-code'".into(),
@@ -198,6 +198,11 @@ pub fn specs(action: &str, label: &str) -> Option<Case> {
         }
         _ => return None,
     }
+    c.seed.insert(
+        0,
+        "UPDATE feature_toggles SET enabled=true WHERE key='feature.office_managed_delivery'"
+            .into(),
+    );
     c.status = if label == "denied" { 403 } else { 0 };
     Some(c)
 }

@@ -8,11 +8,6 @@ use super::args::{decode, Kind};
 use super::seam::{read, read_sql, resolve, write, write_sql, Type};
 use super::{always, Answer, Cx, Gate, Method, MethodError, Reply};
 
-const DRAFT_TOGGLE: &str = "feature.shared_mail_drafts";
-const DRAFT_DISABLED: &str = "shared mail drafts are not enabled";
-const COMMENT_TOGGLE: &str = "feature.shared_mail_comments";
-const COMMENT_DISABLED: &str = "shared mail comments are not enabled";
-
 pub(super) const METHODS: &[Method] = &[
     Method {
         name: "MailDraft/get",
@@ -92,14 +87,6 @@ pub(super) const METHODS: &[Method] = &[
         run: comment_set,
     },
 ];
-
-async fn require_toggle(cx: &Cx<'_>, key: &str, disabled: &str) -> Result<(), MethodError> {
-    match cx.toggle(key).await {
-        Some(true) => Ok(()),
-        Some(false) => Err(MethodError::new("serverUnavailable", disabled)),
-        None => Err(MethodError::server_fail()),
-    }
-}
 
 fn parse_uuid(raw: &str) -> Option<String> {
     if !raw.is_ascii() {
@@ -262,7 +249,6 @@ struct CommentSetDigest<'a> {
 
 fn get<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     Box::pin(async move {
-        require_toggle(cx, DRAFT_TOGGLE, DRAFT_DISABLED).await?;
         let args = decode(
             cx.args(),
             "",
@@ -308,7 +294,6 @@ fn get<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
 
 fn open<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     Box::pin(async move {
-        require_toggle(cx, DRAFT_TOGGLE, DRAFT_DISABLED).await?;
         let args = decode(
             cx.args(),
             "",
@@ -365,7 +350,6 @@ fn open<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
 
 fn lease<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     Box::pin(async move {
-        require_toggle(cx, DRAFT_TOGGLE, DRAFT_DISABLED).await?;
         let args = decode(
             cx.args(),
             "",
@@ -442,7 +426,6 @@ fn lease<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
 
 fn save<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     Box::pin(async move {
-        require_toggle(cx, DRAFT_TOGGLE, DRAFT_DISABLED).await?;
         let args = decode(
             cx.args(),
             "",
@@ -521,7 +504,6 @@ fn save<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
 
 fn replace<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     Box::pin(async move {
-        require_toggle(cx, DRAFT_TOGGLE, DRAFT_DISABLED).await?;
         let args = decode(
             cx.args(),
             "",
@@ -603,7 +585,6 @@ fn replace<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
 
 fn comment_get<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     Box::pin(async move {
-        require_toggle(cx, COMMENT_TOGGLE, COMMENT_DISABLED).await?;
         let args = decode(
             cx.args(),
             "",
@@ -655,7 +636,6 @@ fn comment_get<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
 
 fn comment_set<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     Box::pin(async move {
-        require_toggle(cx, COMMENT_TOGGLE, COMMENT_DISABLED).await?;
         let args = decode(
             cx.args(),
             "",

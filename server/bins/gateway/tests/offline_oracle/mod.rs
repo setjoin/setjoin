@@ -123,7 +123,7 @@ async fn rows(c: &tokio_postgres::Client, sql: &str) -> Result<Vec<Value>, BoxEr
 async fn snapshot(c: &tokio_postgres::Client, fx: &Fx, _since: &str) -> Result<Value, BoxError> {
     Ok(json!({
         "policies": rows(c,"SELECT to_jsonb(p)::text FROM offline_policies p ORDER BY id").await?,
-        "toggle": rows(c,"SELECT to_jsonb(t)::text FROM feature_toggles t WHERE key='feature.offline_mail'").await?,
+        "toggle": [],
         "devices": rows(c,&format!("SELECT to_jsonb(d)::text FROM user_devices d WHERE user_id IN ({},{}) ORDER BY id",fx.a.user,fx.b.user)).await?
     }))
 }
@@ -131,19 +131,15 @@ async fn snapshot(c: &tokio_postgres::Client, fx: &Fx, _since: &str) -> Result<V
 async fn prepare_read_fault(
     c: &tokio_postgres::Client,
     schema: &str,
-    action: &str,
+    _action: &str,
 ) -> Result<(), BoxError> {
     c.batch_execute(&format!(
         "CREATE SCHEMA {schema}; GRANT USAGE ON SCHEMA {schema} TO PUBLIC;"
     ))
     .await?;
-    if action == "enabled" {
-        c.batch_execute(&format!("CREATE FUNCTION {schema}.fail_bool(v boolean) RETURNS boolean LANGUAGE plpgsql AS $$BEGIN RETURN v; END$$; CREATE VIEW {schema}.feature_toggles AS SELECT key,CASE WHEN key='feature.offline_mail' THEN {schema}.fail_bool(enabled) ELSE enabled END AS enabled FROM public.feature_toggles; GRANT SELECT ON {schema}.feature_toggles TO PUBLIC")).await?;
-    } else {
-        c.batch_execute(&format!("CREATE FUNCTION {schema}.fail_text(v text) RETURNS text LANGUAGE plpgsql AS $$BEGIN RETURN v; END$$")).await?;
-        let columns=c.query("SELECT attname FROM pg_attribute WHERE attrelid='public.messages'::regclass AND attnum>0 AND NOT attisdropped ORDER BY attnum",&[]).await?.iter().map(|r|r.get::<_,String>(0)).map(|n|if n=="body_text"{format!("{schema}.fail_text(m.body_text) AS body_text")}else{format!("m.\"{}\"",n.replace('"',"\"\""))}).collect::<Vec<_>>().join(",");
-        c.batch_execute(&format!("CREATE VIEW {schema}.messages AS SELECT {columns} FROM public.messages m; GRANT SELECT ON {schema}.messages TO PUBLIC")).await?;
-    }
+    c.batch_execute(&format!("CREATE FUNCTION {schema}.fail_text(v text) RETURNS text LANGUAGE plpgsql AS $$BEGIN RETURN v; END$$")).await?;
+    let columns=c.query("SELECT attname FROM pg_attribute WHERE attrelid='public.messages'::regclass AND attnum>0 AND NOT attisdropped ORDER BY attnum",&[]).await?.iter().map(|r|r.get::<_,String>(0)).map(|n|if n=="body_text"{format!("{schema}.fail_text(m.body_text) AS body_text")}else{format!("m.\"{}\"",n.replace('"',"\"\""))}).collect::<Vec<_>>().join(",");
+    c.batch_execute(&format!("CREATE VIEW {schema}.messages AS SELECT {columns} FROM public.messages m; GRANT SELECT ON {schema}.messages TO PUBLIC")).await?;
     Ok(())
 }
 
@@ -492,7 +488,8 @@ async fn run_inner(action: &str, kind: &str, fault: Option<&str>) -> Result<(), 
 
             let effect=&observation["effects"][0];
             if committed {
-                let success:Value=serde_json::from_slice(&std::fs::read(dir.join(format!("{action}-success.json")))?)?;
+                let mut success:Value=serde_json::from_slice(&std::fs::read(dir.join(format!("{action}-success.json")))?)?;
+                project_offline_policy_contract(&mut success["observation"]);
                 golden::compare(&success["observation"]["effects"][0]["after"],&effect["after"])?;
                 golden::compare(&success["observation"]["audit"],&observation["audit"])?;golden::compare(&success["observation"]["notify"],&observation["notify"])?;
             } else {golden::compare(&effect["before"],&effect["after"])?;golden::compare(&json!([]),&observation["audit"])?;golden::compare(&json!([]),&observation["notify"])?;}
@@ -505,6 +502,7 @@ async fn run_inner(action: &str, kind: &str, fault: Option<&str>) -> Result<(), 
             record(&row_file, &json!({"format":1,"route":route_name,"case":format!("{label}-row-effects"),"go_source":source,"effects":observation["effects"]}))?;
         } else {
             let mut expected: Value = common::golden_doc(&file, "observation", &observation);
+            project_offline_policy_contract(&mut expected["observation"]);
             normalize_wave4b_offline_expected(action, label, &mut expected["observation"]);
             let compared = golden::compare(&expected["observation"], &observation);
             if mutant {
@@ -526,6 +524,7 @@ async fn run_inner(action: &str, kind: &str, fault: Option<&str>) -> Result<(), 
             }
             compared?;
             let mut expected: Value = common::golden_doc(&row_file, "effects", &observation["effects"]);
+            project_policy_effects(&mut expected["effects"]);
             normalize_wave4b_offline_effects(action, label, &mut expected["effects"]);
             golden::compare(&expected["effects"], &observation["effects"])?;
             eprintln!("GOLDEN-REPLAY: {route_name} :: {label}");
@@ -550,6 +549,71 @@ async fn run_inner(action: &str, kind: &str, fault: Option<&str>) -> Result<(), 
         .batch_execute(&format!("BEGIN; SET LOCAL session_replication_role=replica; DELETE FROM admin_audit_log WHERE id>{audit_start}; COMMIT;"))
         .await?;
     result
+}
+
+/// ARCH-042 removes two policy columns and their corresponding wire fields.
+/// Apply only these contract changes to the immutable historical expectation.
+fn project_policy_row(row: &mut Value) {
+    if let Some(fields) = row.as_object_mut() {
+        fields.remove("connectivity_sync_mode");
+        fields.remove("opportunistic_requires_charging");
+    }
+}
+
+fn project_policy_effects(effects: &mut Value) {
+    for effect in effects.as_array_mut().into_iter().flatten() {
+        for image in ["before", "after"] {
+            if let Some(rows) = effect[image]
+                .get_mut("policies")
+                .and_then(Value::as_array_mut)
+            {
+                for row in rows {
+                    project_policy_row(row);
+                }
+            }
+        }
+    }
+}
+
+fn project_offline_policy_contract(obs: &mut Value) {
+    project_policy_effects(&mut obs["effects"]);
+    for audit in obs["audit"].as_array_mut().into_iter().flatten() {
+        if audit["target_type"] == "offline_policy" {
+            project_policy_row(&mut audit["before_state"]);
+            project_policy_row(&mut audit["after_state"]);
+        }
+    }
+
+    // PostgreSQL jsonb text order/spacing also forms part of these frozen bodies.
+    if let Some(body) = obs["response"]["body"].as_str() {
+        let revised = body
+            .replace(r#", "connectivity_sync_mode": "off""#, "")
+            .replace(r#", "opportunistic_requires_charging": true"#, "")
+            .replace(r#""mode": "off", "#, "")
+            .replace(r#", "opportunisticRequiresCharging": true"#, "");
+        let revised = if obs["request"]["path"] == "/admin/offline/policy-preview" {
+            // The preview fixture registers its device with background sync enabled.
+            revised.replace(r#""requested": {"automaticNetwork": "unmetered", "attachmentPrefetch": "never"}"#,
+                r#""requested": {"optIn": false, "automaticNetwork": "unmetered", "attachmentPrefetch": "never", "backgroundSyncEnabled": true}"#)
+        } else {
+            revised
+        };
+        if revised != body {
+            if let Some(length) = obs["response"]["headers"].get_mut("content-length") {
+                *length = json!([revised.len().to_string()]);
+            }
+            obs["response"]["body"] = json!(revised);
+        }
+    }
+    if let Some(body) = obs["request"]["body"].as_str() {
+        let revised = body.replace(
+            r#""opportunistic_requires_charging":false,"connectivity_sync_mode":"observe","#,
+            "",
+        );
+        if revised != body {
+            obs["request"]["body"] = json!(revised);
+        }
+    }
 }
 
 /// Wave 4B (#222) deterministic expectation normalization for immutable frozen-Go

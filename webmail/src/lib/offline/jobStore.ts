@@ -60,6 +60,8 @@ export interface OptionalJobRecord {
 	leaseExpiresAtMs: number | null;
 }
 
+export type ReadJobOutcome = { kind: 'committed'; result: JobResult } | { kind: 'unknown' };
+
 export interface StoredJobResult {
 	resultState: (typeof JOB_RESULT_STATES)[number];
 	result: JobResult;

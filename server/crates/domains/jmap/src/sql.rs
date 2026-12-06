@@ -794,17 +794,6 @@ pub const SESSION_HELP_EMAIL: SqlContract = SqlContract {
     audit: SqlAuditPosture::Standard,
 };
 
-pub const SESSION_APPS_CAPS_STRICT: SqlContract = SqlContract {
-    id: "jmap.session_apps_caps_strict",
-    domain: "jmap",
-    sql: "SELECT COALESCE((SELECT lower(value #>> '{}') FROM system_config WHERE key='apps_caps_strict'),'') IN ('1','true')",
-    params: &[],
-    columns: &[ColumnSpec::unnamed(Type::BOOL)],
-    scope: SqlScope::MailboxReadOnly,
-    rls_check: RlsCheck::PrepareAndExplain,
-    audit: SqlAuditPosture::Standard,
-};
-
 pub const SESSION_FEATURE_TOGGLES: SqlContract = SqlContract {
     id: "jmap.session_feature_toggles",
     domain: "jmap",
@@ -1149,7 +1138,6 @@ pub const SQL_CONTRACTS: &[SqlContract] = &[
     SESSION_PURGE_DAYS,
     SESSION_BRANDING,
     SESSION_HELP_EMAIL,
-    SESSION_APPS_CAPS_STRICT,
     SESSION_FEATURE_TOGGLES,
     SESSION_SOD_CLASS,
     SESSION_REGISTER_DEVICE,

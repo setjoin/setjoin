@@ -51,6 +51,7 @@ pub struct Server {
     pub(crate) users: tracker::ConnTracker,
     /// Go's 60 s verification cache, bounded and per listener (#355-0).
     pub(crate) passwords: setjoin_authz::basic::PasswordCache,
+    org_enabled: Option<Arc<std::sync::atomic::AtomicBool>>,
     max_connections: usize,
 }
 
@@ -76,6 +77,7 @@ impl Server {
             registry: None,
             users: tracker::ConnTracker::default(),
             passwords: setjoin_authz::basic::PasswordCache::new(),
+            org_enabled: None,
             max_connections: 0,
         }
     }
@@ -152,6 +154,12 @@ impl Server {
         self
     }
 
+    /// Live org-level `feature.imap` gate checked on accept (#762).
+    pub fn with_org_enabled(mut self, enabled: Arc<std::sync::atomic::AtomicBool>) -> Self {
+        self.org_enabled = Some(enabled);
+        self
+    }
+
     /// Live verification-cache entries (test observation of the per-listener cache).
     #[doc(hidden)]
     pub fn cached_passwords(&self) -> usize {
@@ -196,6 +204,14 @@ impl Server {
                     Err(_) => continue,
                 },
             };
+            if self
+                .org_enabled
+                .as_ref()
+                .is_some_and(|e| !e.load(std::sync::atomic::Ordering::Acquire))
+            {
+                drop(socket);
+                continue;
+            }
             let server = self.clone();
             sessions.spawn(async move {
                 let _permit = permit;

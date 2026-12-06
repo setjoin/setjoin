@@ -19,9 +19,8 @@ INSERT INTO mailbox_delegates(mailbox_id,user_id,permission,granted_by) VALUES
   (:shared_mb,:a3,'send_as',:full_user),(:shared_mb,:a4,'send_as',:full_user),
   (:shared_mb,:a5,'send_as',:full_user),(:shared_mb,:read_user,'read',:full_user);
 
-SELECT throws_ok(format($q$SELECT mail_work_notification_preferences_set(%s,%s,%L,'assignment','digest','UTC',9,0,%L)$q$,
-  :shared_mb,:full_user,gen_random_uuid(),repeat('a',64)),'BZ300',NULL,'notification preferences fail closed while OFF');
-UPDATE feature_toggles SET enabled=true WHERE key='feature.shared_mail_notifications';
+SELECT is(feature_registry_classify('feature.shared_mail_notifications'),'unknown',
+  'feature.shared_mail_notifications retired in V311');
 SELECT gen_random_uuid() AS pref_op \gset
 SELECT is(mail_work_notification_preferences_set(:shared_mb,:full_user,:'pref_op','assignment','digest','Asia/Shanghai',9,0,repeat('b',64))->>'generation',
   '1','initial notification preference has generation one');
@@ -64,11 +63,10 @@ INSERT INTO mail_thread_work_events(id,mailbox_id,thread_id,generation,event_typ
 SELECT gen_random_uuid(),:shared_mb,'metric-'||g,1,'completed',
   (ARRAY[:full_user,:a2,:a3,:a4,:a5]::bigint[])[1+((g-1)%5)],'actor','{}','{}','completed',statement_timestamp()
 FROM generate_series(1,20) g;
-SELECT throws_ok(format($q$SELECT mail_work_metrics_rebuild(%s,%s,current_date,current_date,1)$q$,:shared_mb,:full_user),
-  'BZ300',NULL,'analytics rebuild fails closed while OFF');
-SELECT throws_ok(format($q$SELECT mail_work_metrics_get(%s,%s,current_date,current_date,1)$q$,:shared_mb,:full_user),
-  'BZ300',NULL,'analytics reads fail closed while OFF');
-UPDATE feature_toggles SET enabled=true WHERE key='feature.shared_mail_analytics';
+SELECT is(feature_registry_classify('feature.shared_mail_analytics'),'unknown',
+  'feature.shared_mail_analytics retired in V311');
+SELECT is(feature_registry_classify('feature.shared_mail_work'),'unknown',
+  'feature.shared_mail_work retired in V311');
 SELECT (statement_timestamp() AT TIME ZONE 'UTC')::date AS metric_day \gset
 SELECT throws_ok(format($q$SELECT mail_work_metrics_rebuild(%s,%s,%L::date,%L::date,1)$q$,
   :shared_mb,:read_user,:'metric_day',:'metric_day'),
@@ -86,8 +84,7 @@ SELECT ok(mail_work_metrics_get(:shared_mb,:full_user,:'metric_day'::date,:'metr
 SELECT is((SELECT first_response_count FROM mail_work_metric_daily WHERE mailbox_id=:shared_mb AND metric_day=:'metric_day'::date),
   0,'missing first-response events remain explicit zero rather than inferred');
 
-SELECT is((mail_work_sla_scan(10)->>'disabled')::boolean,true,'SLA scanner is inert while work is OFF');
-UPDATE feature_toggles SET enabled=true WHERE key IN ('feature.shared_mail_work','feature.shared_mail_integrations');
+SELECT is((mail_work_sla_scan(10)->>'scanned')::integer,0,'SLA scanner runs cleanly when nothing overdue');
 INSERT INTO mail_thread_work(mailbox_id,thread_id,status,assignee_user_id,due_at)
 VALUES(:shared_mb,'overdue-thread','owned',:a2,statement_timestamp()-interval '1 minute');
 SELECT is((mail_work_sla_scan(10)->>'scanned')::integer,1,'SLA scanner marks one bounded overdue row');

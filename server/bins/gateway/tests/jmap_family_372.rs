@@ -5,12 +5,9 @@ use crate::jmap_family_oracle;
 use jmap_family_oracle::{run, Case, Mutation};
 
 const FAMILY: &str = "mail-draft";
-const DRAFT_TOGGLES: &[(&str, bool)] = &[("feature.shared_mail_drafts", true)];
-const COMMENT_TOGGLES: &[(&str, bool)] = &[("feature.shared_mail_comments", true)];
-const COMMENT_SET_TOGGLES: &[(&str, bool)] = &[
-    ("feature.shared_mail_work", true),
-    ("feature.shared_mail_comments", true),
-];
+const DRAFT_TOGGLES: &[(&str, bool)] = &[];
+const COMMENT_TOGGLES: &[(&str, bool)] = &[];
+const COMMENT_SET_TOGGLES: &[(&str, bool)] = &[];
 
 const SEED_SHARED_MAILBOX_A: &str =
     "INSERT INTO mailboxes (user_id, domain_id, email, display_name, type, is_primary) \

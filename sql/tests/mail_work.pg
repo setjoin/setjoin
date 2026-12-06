@@ -19,11 +19,10 @@ INSERT INTO messages(id,mailbox_id,folder_id,message_id,subject,from_addr,size_b
 VALUES(898001,:shared_mb,get_tag_id('Inbox',:shared_mb),'<work-1@mk.test>',
   'Work item','sender@example.test',100,'work-thread-1','s3://work-1',statement_timestamp(),false);
 
-SELECT is((SELECT enabled FROM feature_toggles WHERE key='feature.shared_mail_work'),false,
-  'shared mail work defaults OFF');
-SELECT throws_ok(format($q$SELECT mail_work_get(%s,%s,NULL)$q$,:shared_mb,:full_user),
-  'BZ300',NULL,'reads fail closed while feature is OFF');
-UPDATE feature_toggles SET enabled=true WHERE key='feature.shared_mail_work';
+SELECT is(feature_registry_classify('feature.shared_mail_work'),'unknown',
+  'feature.shared_mail_work retired in V311');
+SELECT lives_ok(format($q$SELECT mail_work_get(%s,%s,NULL)$q$,:shared_mb,:full_user),
+  'reads succeed unconditionally for authorized delegates');
 
 SELECT ok(mail_work_can_read(:shared_mb,:read_user),'read delegate can read work');
 SELECT ok(mail_work_can_collaborate(:shared_mb,:send_user),'send-capable delegate can collaborate');
@@ -50,7 +49,7 @@ SELECT is((SELECT count(*) FROM mail_thread_work WHERE mailbox_id=:shared_mb AND
 SELECT is((SELECT count(*) FROM mail_thread_work_events WHERE mailbox_id=:shared_mb AND thread_id='work-thread-1')::integer,
   1,'claim appends one immutable event');
 SELECT is((SELECT count(*) FROM mail_work_outbox WHERE event_id=(:'claim_result'::jsonb->>'eventId')::uuid)::integer,
-  3,'claim emits bounded push/digest/metric outbox intents');
+  4,'claim emits bounded push/digest/metric/webhook outbox intents');
 SELECT * FROM assert_reducer_pushed(:shared_mb,:'state_before','MailWork state bump pushes on the mailbox channel');
 
 SELECT is((mail_work_set(:shared_mb,:send_user,'work-thread-1',:'claim_op','claim',0,

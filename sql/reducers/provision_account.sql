@@ -54,6 +54,7 @@ DROP FUNCTION IF EXISTS provision_account(TEXT,TEXT,TEXT,TEXT,BOOLEAN,BOOLEAN,TE
 -- (fresh loads never see the old row). Every prior signature is retired so
 -- exactly one provision_account exists after this file runs.
 DROP FUNCTION IF EXISTS provision_account(TEXT,TEXT,TEXT,TEXT,BOOLEAN,BOOLEAN,TEXT,TEXT,TEXT,TEXT,TEXT,BIGINT,BIGINT,UUID,BIGINT,TEXT,TEXT,TEXT,TEXT[],BOOLEAN,BIGINT,TIMESTAMPTZ,BOOLEAN);
+-- audit: MUST
 CREATE OR REPLACE FUNCTION provision_account(
   p_email            TEXT,
   p_display_name     TEXT    DEFAULT NULL,
@@ -401,7 +402,6 @@ BEGIN
   -- (R8). No-sync sources apply unconditionally (engine still honors opt-out
   -- and no-match); ad/ldap apply only when an enabled override policy exists.
   IF v_created
-     AND EXISTS (SELECT 1 FROM feature_toggles WHERE key = 'feature.email_address_policy' AND enabled)
      AND ( v_sync_source IN ('local','scim','scim-jit','sso-jit')
            OR (v_sync_source IN ('ad','ldap')
                AND EXISTS (SELECT 1 FROM email_address_policies WHERE enabled AND overwrite_directory_address)) )

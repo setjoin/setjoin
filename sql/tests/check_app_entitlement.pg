@@ -54,23 +54,22 @@ SELECT is(
   'calendar re-enabled after update returns true'
 );
 
--- 5/6. chat mirrors feature.chat (V119 seeds it OFF, same posture as drive;
--- Task 9 apps.chat capability).
-SELECT is(
-  check_app_entitlement((SELECT mb FROM _a), 'chat'),
-  FALSE,
-  'chat is false while feature.chat is seeded OFF'
-);
-
-UPDATE feature_toggles SET enabled = TRUE WHERE key = 'feature.chat';
-
+-- 5/6. chat mirrors feature.chat (default ON in V311).
 SELECT is(
   check_app_entitlement((SELECT mb FROM _a), 'chat'),
   TRUE,
-  'chat flips true when feature.chat is enabled'
+  'chat is true while feature.chat is seeded ON'
 );
 
 UPDATE feature_toggles SET enabled = FALSE WHERE key = 'feature.chat';
+
+SELECT is(
+  check_app_entitlement((SELECT mb FROM _a), 'chat'),
+  FALSE,
+  'chat flips false when feature.chat is disabled'
+);
+
+UPDATE feature_toggles SET enabled = TRUE WHERE key = 'feature.chat';
 
 -- 7/8. meet mirrors feature.meet (V125 seeds it OFF, same posture as drive/chat).
 SELECT is(

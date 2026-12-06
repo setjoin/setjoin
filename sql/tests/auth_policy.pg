@@ -85,7 +85,7 @@ INSERT INTO passkey_credentials(id,user_id,public_key)
 INSERT INTO system_config (key, value) VALUES ('mfa_enforcement_mode', '"required"')
   ON CONFLICT (key) DO NOTHING;
 INSERT INTO feature_toggles (key, enabled) VALUES ('feature.require_mfa', TRUE)
-  ON CONFLICT (key) DO NOTHING;
+  ON CONFLICT (key) DO UPDATE SET enabled = TRUE;
 
 -- Test 9: enrolled user (totp=true) returns 'enrolled'
 SELECT results_eq(

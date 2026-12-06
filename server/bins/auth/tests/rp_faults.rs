@@ -83,9 +83,8 @@ async fn lost(kind: &str, cut: wire::CommitCut) -> Result<(), Err> {
         let other:String=env.c.query_one("SELECT email FROM users WHERE id=$1",&[&b.user]).await?.get(0);
         env.c.execute("UPDATE users SET oidc_subject='actor-subject',oidc_issuer=$2 WHERE id=$1",&[&a.user,&idp::ISSUER]).await?;
         env.c.execute("UPDATE users SET oidc_subject='foreign-subject',oidc_issuer=$2 WHERE id=$1",&[&b.user,&idp::ISSUER]).await?;
+        env.c.query_one("SELECT identity_auth_link($1,$1,'oidc',$2,'actor-subject','oidc:idfed2','IDFED2 commit fixture')",&[&a.user,&idp::ISSUER]).await?;
         if normalized{
-            env.c.execute("INSERT INTO feature_toggles(key,enabled) VALUES('feature.identity_model_v2',true) ON CONFLICT(key) DO UPDATE SET enabled=true",&[]).await?;
-            env.c.query_one("SELECT identity_auth_link($1,$1,'oidc',$2,'actor-subject','oidc:idfed2','IDFED2 commit fixture')",&[&a.user,&idp::ISSUER]).await?;
             env.c.execute("UPDATE identity_sources SET read_mode='normalized' WHERE provider_key='oidc:idfed2'",&[]).await?;
         }
         let response=request(env.gw.addr,"GET","/auth/oidc/login?provider=idfed2",String::new(),&[]).await?;let (_,flow)=flows::normalize_flow(response)?;
@@ -123,12 +122,6 @@ async fn lost(kind: &str, cut: wire::CommitCut) -> Result<(), Err> {
         println!("RP-COMMIT: {marker} {cut:?} withheld credentials; fresh owner-only lookup verified");Ok::<(),Err>(())
     }.await;
     if normalized {
-        env.c
-            .execute(
-                "UPDATE feature_toggles SET enabled=false WHERE key='feature.identity_model_v2'",
-                &[],
-            )
-            .await?;
         if let Some(mode) = &old_mode {
             env.c
                 .execute(
@@ -140,6 +133,7 @@ async fn lost(kind: &str, cut: wire::CommitCut) -> Result<(), Err> {
     }
     common::restore_receipts(&env.c, &receipts).await;
     settlement::cleanup_identity(&env.c, a.user).await?;
+    settlement::cleanup_identity(&env.c, b.user).await?;
     fixture::remove(&env.c, &a).await?;
     fixture::remove(&env.c, &b).await?;
     // #431: shared oidc:idfed2 source rows are left for the throwaway CI database; the sweep
@@ -257,6 +251,8 @@ async fn link_finish_after_commit() {
 /// Fable 353-2: no N7 case may run against a replaced is_guest_account. Restore
 /// from the reducer source, or fail hard.
 async fn guest_function_pristine(c: &tokio_postgres::Client) -> Result<(), Err> {
+    c.batch_execute("ALTER FUNCTION public.identity_auth_resolve(text,text,text) STABLE")
+        .await?;
     async fn def(c: &tokio_postgres::Client) -> Result<String, tokio_postgres::Error> {
         c.query_one(
             "SELECT pg_get_functiondef('is_guest_account(bigint)'::regprocedure)",
@@ -288,6 +284,7 @@ async fn guest_function_pristine(c: &tokio_postgres::Client) -> Result<(), Err> 
 /// call number is stored in `n` (1-based).
 async fn install_counting_guest(c: &tokio_postgres::Client, branch: &str) -> Result<(), Err> {
     c.batch_execute("DROP SEQUENCE IF EXISTS gofree_guest353_calls;CREATE SEQUENCE gofree_guest353_calls;GRANT USAGE ON SEQUENCE gofree_guest353_calls TO setjoin_app, setjoin_worker").await?;
+    c.batch_execute("ALTER FUNCTION public.identity_auth_resolve(text,text,text) VOLATILE").await?;
     c.batch_execute(&format!("CREATE OR REPLACE FUNCTION is_guest_account(p_user_id bigint) RETURNS boolean LANGUAGE plpgsql AS $$DECLARE n bigint; BEGIN n := nextval('gofree_guest353_calls'); {branch} END$$")).await?;
     Ok(())
 }
@@ -374,6 +371,12 @@ async fn n7_sso_guest_scope() -> Result<(), Err> {
         env.c
             .execute(
                 "UPDATE users SET oidc_subject='guest353-n7-subject',oidc_issuer=$2 WHERE id=$1",
+                &[&a.user, &idp::ISSUER],
+            )
+            .await?;
+        env.c
+            .query_one(
+                "SELECT identity_auth_link($1,$1,'oidc',$2,'guest353-n7-subject','oidc:idfed2','IDFED2 n7 fixture')",
                 &[&a.user, &idp::ISSUER],
             )
             .await?;
@@ -502,6 +505,12 @@ async fn failclosed_sso_risk() -> Result<(), Err> {
             )
             .await?;
         env.c
+            .query_one(
+                "SELECT identity_auth_link($1,$1,'oidc',$2,'failclosed-rp-subject','oidc:idfed2','IDFED2 failclosed fixture')",
+                &[&user, &idp::ISSUER],
+            )
+            .await?;
+        env.c
             .execute(
                 "INSERT INTO feature_toggles(key,enabled) VALUES('feature.user_risk',true) ON CONFLICT(key) DO UPDATE SET enabled=true",
                 &[],
@@ -571,7 +580,7 @@ async fn identity_model_flag_fault_refuses_jit_before_any_account_write() -> Res
     let app =
         setjoin_pg::ScopedExecutor::from_dsn(db.app.as_deref().ok_or("DB_APP_DSN required")?, 2)
             .map_err(|e| e.0)?;
-    let worker = setjoin_pg::ScopedExecutor::from_dsn(&db.dsn, 2).map_err(|e| e.0)?;
+    let worker = setjoin_pg::ScopedExecutor::from_dsn(db.worker_dsn(), 2).map_err(|e| e.0)?;
     let app_db = setjoin_pg::AuthDb::from_executors(app.clone(), app.clone());
     let worker_db = setjoin_pg::AuthDb::from_executors(worker.clone(), worker.clone());
     let env = flows::Env::start(false).await?;
@@ -592,6 +601,12 @@ async fn identity_model_flag_fault_refuses_jit_before_any_account_write() -> Res
                 &[&a.user, &subject, &idp::ISSUER],
             )
             .await?;
+        env.c
+            .query_one(
+                "SELECT identity_auth_link($1,$1,'oidc',$2,$3,'oidc:idfed2','IDFED2 flag fault fixture')",
+                &[&a.user, &idp::ISSUER, &subject],
+            )
+            .await?;
         let (existing, provider) = assertion(&env, &subject, &email).await?;
         let Lookup::Existing(resolution) = existing
             .resolve(&app_db, &worker_db)
@@ -605,19 +620,17 @@ async fn identity_model_flag_fault_refuses_jit_before_any_account_write() -> Res
         let jit_subject = uuid::Uuid::new_v4().to_string();
         let (jit, _) = assertion(&env, &jit_subject, &jit_email).await?;
         jit_identity = Some((jit_email, jit_subject));
-        env.c
-            .execute(
-                "UPDATE feature_toggles SET enabled=true WHERE key='feature.identity_model_v2'",
-                &[],
-            )
-            .await?;
-        // This legacy account has no normalized link, so re-reading the enabled flag would
-        // send it into normalized reconciliation and refuse settlement.
+        // #762 retired feature.identity_model_v2 (normalized model is always active);
+        // revoking normalized identity resolution still fails closed before any JIT write.
         let after_toggle = existing
             .settle(&app_db, &worker_db, &*provider, &resolution, false)
             .await;
-        let guard = revoke::table(&db.dsn, &env.c, &app, "feature_toggles").await?;
-        // Settlement of an admitted account uses the flag captured before the revoke.
+        env.c
+            .batch_execute(
+                "REVOKE EXECUTE ON FUNCTION public.identity_auth_resolve(text,text,text) FROM setjoin_worker",
+            )
+            .await?;
+        // Settlement of an admitted account stays independent of resolution availability.
         let settled = existing
             .settle(&app_db, &worker_db, &*provider, &resolution, false)
             .await;
@@ -635,7 +648,11 @@ async fn identity_model_flag_fault_refuses_jit_before_any_account_write() -> Res
             }
             Ok(Lookup::Existing(_)) => Err("flag fault admitted an account".into()),
         };
-        guard.restore(&env.c).await?;
+        env.c
+            .batch_execute(
+                "GRANT EXECUTE ON FUNCTION public.identity_auth_resolve(text,text,text) TO setjoin_worker",
+            )
+            .await?;
         after_toggle.map_err(|e| e.message)?;
         let completion = settled.map_err(|e| e.message)?;
         if completion.user() != a.user {
@@ -645,6 +662,12 @@ async fn identity_model_flag_fault_refuses_jit_before_any_account_write() -> Res
     }
     .await;
 
+    let _ = env
+        .c
+        .batch_execute(
+            "GRANT EXECUTE ON FUNCTION public.identity_auth_resolve(text,text,text) TO setjoin_worker",
+        )
+        .await;
     let mut cleanup = Ok(());
     if let (Some(a), Some((email, subject))) = (&account, &jit_identity) {
         let jit_cleanup: Result<(), Err> = async {
@@ -656,6 +679,7 @@ async fn identity_model_flag_fault_refuses_jit_before_any_account_write() -> Res
                 created.user = row.try_get(0)?;
                 created.mailbox = row.try_get(1)?;
                 created.domain = 0;
+                settlement::cleanup_identity(&env.c, created.user).await?;
                 fixture::remove(&env.c, &created).await?;
                 return Err("flag fault created a JIT account".into());
             }
@@ -664,6 +688,7 @@ async fn identity_model_flag_fault_refuses_jit_before_any_account_write() -> Res
         cleanup = settle(cleanup, jit_cleanup);
     }
     if let Some(a) = &account {
+        cleanup = settle(cleanup, settlement::cleanup_identity(&env.c, a.user).await);
         cleanup = settle(cleanup, fixture::remove(&env.c, a).await);
     }
     cleanup = settle(cleanup, env.close().await);
@@ -679,7 +704,7 @@ async fn failclosed_454_legacy_lookup_faults_refuse_jit() -> Result<(), Err> {
     let app =
         setjoin_pg::ScopedExecutor::from_dsn(db.app.as_deref().ok_or("DB_APP_DSN required")?, 2)
             .map_err(|e| e.0)?;
-    let worker = setjoin_pg::ScopedExecutor::from_dsn(&db.dsn, 2).map_err(|e| e.0)?;
+    let worker = setjoin_pg::ScopedExecutor::from_dsn(db.worker_dsn(), 2).map_err(|e| e.0)?;
     let app_db = setjoin_pg::AuthDb::from_executors(app.clone(), app.clone());
     let worker_db = setjoin_pg::AuthDb::from_executors(worker.clone(), worker.clone());
     let env = flows::Env::configured(false, idp::ISSUER, json!({"jit_enabled":true})).await?;
@@ -794,6 +819,7 @@ async fn failclosed_454_legacy_lookup_faults_refuse_jit() -> Result<(), Err> {
                         .map_err(Into::into);
                     removed = settle(removed, events);
                 }
+                removed = settle(removed, settlement::cleanup_identity(&env.c, created.user).await);
                 removed = settle(removed, fixture::remove(&env.c, &created).await);
             }
             if unexpected_jit {
@@ -804,6 +830,7 @@ async fn failclosed_454_legacy_lookup_faults_refuse_jit() -> Result<(), Err> {
         }
         .await;
         cleanup = settle(cleanup, jit_cleanup);
+        cleanup = settle(cleanup, settlement::cleanup_identity(&env.c, a.user).await);
         cleanup = settle(cleanup, fixture::remove(&env.c, a).await);
     }
     // Env's RP advisory lock keeps these receipt commands serialized through cleanup.

@@ -51,13 +51,13 @@ SELECT throws_ok(
 SELECT is((SELECT count(*)::int FROM chat_push_intents WHERE message_id = :msg_id), 1,
   'exactly one intent row survives per message');
 
--- ── toggle seeded OFF ─────────────────────────────────────────────────
+-- ── feature.chat_push retired in V311 (always ON) ────────────────────
 SELECT is(
-  (SELECT enabled FROM feature_toggles WHERE key = 'feature.chat_push'),
-  FALSE, 'feature.chat_push seeded FALSE');
+  feature_registry_classify('feature.chat_push'),
+  'unknown', 'feature.chat_push retired in V311');
 
 -- ════════════════════════════════════════════════════════════════════════
--- Task 2a: chat_message_send's toggle-gated enqueue.
+-- Task 2a: chat_message_send's unconditional enqueue.
 -- ════════════════════════════════════════════════════════════════════════
 SELECT mk_account('a35s2') AS mb_sender2 \gset
 SELECT user_id AS sender2_uid FROM mailboxes WHERE id = :mb_sender2 \gset
@@ -65,20 +65,17 @@ INSERT INTO chat_channels (kind, name, created_by) VALUES ('channel', 'push-enqu
   RETURNING id AS chan2_id \gset
 INSERT INTO chat_channel_members (channel_id, user_id, role) VALUES (:chan2_id, :sender2_uid, 'owner');
 
--- toggle OFF (seeded default): send produces NO intent row.
-SELECT (chat_message_send(:sender2_uid, :chan2_id, 'toggle-off body'))->>'messageId' AS msg_off_id \gset
+-- unconditional enqueue even without toggle row.
+SELECT (chat_message_send(:sender2_uid, :chan2_id, 'unconditional body'))->>'messageId' AS msg_off_id \gset
 SELECT is(
   (SELECT count(*)::int FROM chat_push_intents WHERE message_id = (:msg_off_id)::bigint),
-  0, 'feature.chat_push OFF (seeded default) → chat_message_send enqueues nothing');
+  1, 'feature.chat_push retired → chat_message_send enqueues unconditionally');
 
--- toggle ON: send writes exactly one intent row, correct columns.
-UPDATE feature_toggles SET enabled = TRUE WHERE key = 'feature.chat_push';
 SELECT (chat_message_send(:sender2_uid, :chan2_id, 'toggle-on body'))->>'messageId' AS msg_on_id \gset
 SELECT results_eq(
   format($$ SELECT channel_id, message_id, sender_user_id FROM chat_push_intents WHERE message_id = %s $$, :msg_on_id),
   format($$ VALUES (%s::bigint, %s::bigint, %s::bigint) $$, :chan2_id, :msg_on_id, :sender2_uid),
   'feature.chat_push ON → chat_message_send enqueues exactly one correct intent row');
-UPDATE feature_toggles SET enabled = FALSE WHERE key = 'feature.chat_push'; -- restore seeded-OFF for the rest of the suite
 
 -- ════════════════════════════════════════════════════════════════════════
 -- Task 2b: chat_push_should_notify — the drain-time decision-matrix gate.

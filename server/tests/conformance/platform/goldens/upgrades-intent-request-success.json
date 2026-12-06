@@ -19,7 +19,7 @@
       "path": "/admin/system/upgrades/intents"
     },
     "response": {
-      "body": "{\"type\":\"https://setjoin.com/problems/reducer/bz242\",\"title\":\"Conflict\",\"status\":409,\"detail\":\"conflict\",\"instance\":\"/admin/system/upgrades/intents\",\"remediation\":\"Refresh current state, resolve the conflict, and retry.\",\"code\":\"BZ242\",\"retryable\":false}\n",
+      "body": "{\"type\":\"https://setjoin.com/problems/reducer/bz245\",\"title\":\"Unprocessable Entity\",\"status\":422,\"detail\":\"unprocessable\",\"instance\":\"/admin/system/upgrades/intents\",\"remediation\":\"Correct the requested operation using the documented runbook and retry.\",\"code\":\"BZ245\",\"retryable\":false}\n",
       "headers": {
         "cache-control": [
           "no-store"
@@ -28,7 +28,7 @@
           "en"
         ],
         "content-length": [
-          "255"
+          "288"
         ],
         "content-security-policy": [
           "default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self'; connect-src 'self' wss: https: http:; media-src 'self' blob: http://127.0.0.1:*; object-src 'self' blob:; base-uri 'self'; form-action 'self'; frame-src 'self'; frame-ancestors 'none';"
@@ -58,7 +58,7 @@
           "gofree-plat2-oracle"
         ]
       },
-      "status": 409
+      "status": 422
     }
   },
   "route": "POST /admin/system/upgrades/intents"

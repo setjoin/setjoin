@@ -24,12 +24,12 @@ SELECT ok((SELECT relrowsecurity AND relforcerowsecurity FROM pg_class WHERE oid
 SELECT ok((SELECT relrowsecurity AND relforcerowsecurity FROM pg_class WHERE oid='mail_recovery_ledger'::regclass),
   'recovery ledger enforces native RLS');
 
-SELECT ok(NOT (SELECT enabled FROM feature_toggles WHERE key='feature.client_recovery_receipts'),
-  'recovery receipt issuance seeds OFF');
-SELECT ok(NOT (SELECT enabled FROM feature_toggles WHERE key='feature.client_recovery_cache'),
-  'native recovery cache seeds OFF');
-SELECT ok(NOT (SELECT enabled FROM feature_toggles WHERE key='feature.client_recovery_ingest'),
-  'recovery intake seeds OFF');
+SELECT is(feature_registry_classify('feature.client_recovery_receipts'),'unknown',
+  'client_recovery_receipts retired in V311');
+SELECT is(feature_registry_classify('feature.client_recovery_cache'),'unknown',
+  'client_recovery_cache retired in V311');
+SELECT is(feature_registry_classify('feature.client_recovery_ingest'),'unknown',
+  'client_recovery_ingest retired in V311');
 SELECT is((SELECT is_sensitive FROM admin_permissions WHERE permission_key='system.recovery'),true,
   'system.recovery is sensitive authority');
 
@@ -81,7 +81,6 @@ SELECT ok(NOT mail_recovery_user_can_upload((SELECT value::bigint FROM mrc WHERE
   (SELECT value::bigint FROM mrc WHERE key='guest_mb')),
   'mailbox-bearing legacy Guest cannot upload a recovery copy');
 
-UPDATE feature_toggles SET enabled=true WHERE key='feature.client_recovery_ingest';
 SELECT set_config('app.current_mailbox_id',(SELECT value FROM mrc WHERE key='affected_mb'),true);
 SELECT value AS witness_mailbox FROM mrc WHERE key='affected_mb' \gset
 SELECT installation_id AS witness_installation,

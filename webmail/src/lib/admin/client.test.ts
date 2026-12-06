@@ -120,7 +120,6 @@ describe("admin client", () => {
       health: [],
       operations: [],
       features: {
-        driveHistory: false,
         officeEditing: false,
         officeLocalOpen: false,
         officeManagedDelivery: false,

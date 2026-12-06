@@ -1,3 +1,4 @@
+-- audit: EXEMPT mailbox work-queue/SLA workflow reducer outside WP3 MUST classes
 CREATE OR REPLACE FUNCTION mail_work_action_enqueue(
   p_mailbox_id bigint,p_actor_user_id bigint,p_thread_id text,p_operation_id uuid,
   p_expected_generation bigint,p_action_kind text,p_target_id bigint,p_request_digest text
@@ -6,10 +7,6 @@ SET search_path=pg_catalog,public AS $$
 DECLARE v_work mail_thread_work%ROWTYPE; v_existing mail_work_operations%ROWTYPE;
   v_event uuid:=gen_random_uuid(); v_outbox bigint; v_state bigint; v_result jsonb; v_display text;
 BEGIN
-  IF NOT COALESCE((SELECT enabled FROM feature_toggles WHERE key='feature.shared_mail_work'),false)
-     OR NOT COALESCE((SELECT enabled FROM feature_toggles WHERE key='feature.shared_mail_integrations'),false) THEN
-    RAISE EXCEPTION 'shared mail integrations are disabled' USING ERRCODE='BZ300';
-  END IF;
   IF p_operation_id IS NULL OR p_expected_generation<1 OR p_action_kind NOT IN ('task','chat','drive')
      OR p_thread_id IS NULL OR octet_length(p_thread_id) NOT BETWEEN 1 AND 256
      OR p_request_digest!~'^[0-9a-f]{64}$'

@@ -1705,6 +1705,15 @@ const en: Record<string, string> = {
 
   // admin.features
   "admin.features": "Features",
+  "admin.features.categories": "Switch categories",
+  "admin.features.category_unknown": "Unrecognized settings",
+  "admin.features.category_protocol": "Protocols",
+  "admin.features.category_workload": "Workloads",
+  "admin.features.category_security_policy": "Security Policies",
+  "admin.features.readiness_ready": "Ready",
+  "admin.features.readiness_unavailable": "Unavailable",
+  "admin.features.readiness_unknown": "Unknown",
+  "admin.features.sidecar_status": "{name} · {status}",
   "admin.features.title": "Feature Toggles",
   "admin.features.subtitle": "Enable or disable system features",
   "admin.features.toggle": "Toggle",
@@ -1713,7 +1722,7 @@ const en: Record<string, string> = {
   "admin.features.no_features": "No feature toggles available",
   "admin.features.config": "Config",
   "admin.features.runtime_scope":
-    "Stored state and this gateway's effective value. Authentication service state is reported separately.",
+    "Review how each switch affects access and which services it depends on.",
   "admin.features.loading": "Loading features…",
   "admin.features.load_failed": "Failed to load features",
   "admin.features.presets": "Feature presets",
@@ -3386,9 +3395,6 @@ const en: Record<string, string> = {
   "offline.e5.admin.source_policy": "Policy {policy} ({scope})",
   "offline.e5.admin.on": "On",
   "offline.e5.admin.off": "Off",
-  "offline.e5.admin.sync_mode.off": "Off",
-  "offline.e5.admin.sync_mode.observe": "Observe only",
-  "offline.e5.admin.sync_mode.execute": "Active",
 
   // ── CA-1 F1: Policy editor — grant-array builder + PromoteDialog + ImpactCard + trash ──
   // Promote dialog — tri-arc (safe / caution / danger)
@@ -3762,6 +3768,9 @@ const en: Record<string, string> = {
   "admin.offline.field.enabled": "Enabled",
   "admin.offline.enabled_caption":
     'When off, this layer never grants offline — it can still deny via "require approval".',
+  "admin.offline.field.background_allowed": "Allow background sync",
+  "admin.offline.field.network_limit": "Automatic refresh network limit",
+  "admin.offline.field.attachment_limit": "Attachment prefetch limit",
   "admin.offline.field.max_days": "Max offline days",
   "admin.offline.max_days_hint":
     "0 = no offline cache. The per-device window is capped to this.",
@@ -3793,9 +3802,9 @@ const en: Record<string, string> = {
   "admin.offline.explainer.gate_master": "Org master",
   "admin.offline.explainer.gate_policy": "Policy enabled",
   "admin.offline.explainer.gate_optin": "User opted-in",
-  "admin.offline.explainer.gate_device": "Device approved",
+  "admin.offline.explainer.gate_device": "Approval when required",
   "admin.offline.explainer.gate_caption":
-    "All four must be true for a device to cache mail.",
+    "The device must meet the requirements of the winning policy.",
   "admin.offline.explainer.effective": "Effective",
   "admin.offline.explainer.off_org": "Offline OFF org-wide",
   "admin.offline.explainer.window_math":

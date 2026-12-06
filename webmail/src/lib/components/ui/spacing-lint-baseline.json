@@ -54,7 +54,6 @@
 		"gap: 4px",
 		"gap: 6px",
 		"gap: 8px",
-		"margin-bottom: 4px",
 		"padding: 10px 14px",
 		"padding: 12px 14px",
 		"padding: 6px 8px"
@@ -2621,10 +2620,7 @@
 		"padding: 0.65rem 1rem"
 	],
 	"routes/admin/offline/+page.svelte": [
-		"gap: 12px",
-		"margin: 0 0 4px",
-		"min-height: 44px",
-		"padding: 8px 12px"
+		"margin: 0 0 4px"
 	],
 	"routes/agent/confirm/[actionId]/+page.svelte": [
 		"max-width: 720px"

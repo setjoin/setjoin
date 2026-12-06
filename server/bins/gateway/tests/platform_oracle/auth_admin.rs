@@ -277,12 +277,13 @@ pub async fn run(label: &str, mutant: bool) -> Result<(), BoxError> {
                 setjoin_gateway::jmap::limit::Limiter::new(100_000, 60),
             )
         });
+        let denylist = common::loaded_denylist(&db).await?;
         let table = if recording {
             RouteTable::proxy_all()
         } else {
             RouteTable::proxy_all()
                 .with(adapter)
-                .with_admission(worker, Arc::new(common::recovery_keys()), "mailserver".into(), None)
+                .with_admission(worker, Arc::new(common::recovery_keys()), "mailserver".into(), Some(denylist))
                 .with_catchall(CatchallRoute::new())
         };
         let gateway = Gateway::new(

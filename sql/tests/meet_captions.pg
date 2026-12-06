@@ -4,6 +4,7 @@
 -- meeting_join_request_poll admitted-grant captionsOn rider (DN3).
 -- Spec: retired-docs:superpowers/plans/archive/2026-07-15-meet-B3-qol.md Task 13.
 BEGIN;
+UPDATE feature_toggles SET enabled = true WHERE key = 'meet.guest_access';
 SELECT plan(33);
 SELECT set_config('app.capture_notify', 'on', true);
 

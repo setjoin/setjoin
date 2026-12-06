@@ -56,7 +56,6 @@ describe('Office admin wire decoders', () => {
 			health: [],
 			operations: [{ ...officeOperation, appId: 'collabora-code' }],
 			features: {
-				driveHistory: true,
 				officeEditing: false,
 				officeLocalOpen: false,
 				officeManagedDelivery: true

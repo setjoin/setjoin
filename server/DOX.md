@@ -164,6 +164,16 @@ Ticket #257 shares one-statement scoped execution and receipt lookup in `setjoin
   (including unchanged state). Zero observations print a not-applicable receipt
   with corpus counts. Cross-tenant cases still require `no-tenant-filter`;
   every declared mutant executes and must emit its rejection receipt.
+- V311 permanently enabled the sender-control center and recovery receipts. The
+  catalogue keeps the frozen recordings for behavior still reachable under these
+  settings. Its explicit `native_contract` cases require a `RUST-CONTRACT`
+  receipt from the named Rust test and contribute a handler coverage profile.
+  The two retired sender write endpoints return 409 for well-formed requests.
+  Their archived refusal and row snapshots cover that response. Rust also
+  exercises foreign input, malformed input and repeats against both tenants.
+  The route inventory can bind a Rust-native endpoint directly to its contract
+  test. `PUT /admin/offline/enabled` uses this binding to measure its HTTP 410
+  retirement response and require the test receipt in the same lane.
 - Coverage builds each distinct test binary once, then measures entries
   `LANE_COVERAGE_JOBS` (default: CPU count) at a time. A route whose replays
   sit in several test binaries is measured over all of them: each replay runs in
@@ -274,12 +284,10 @@ worker_oracle_test.go -run '^TestWorkerOracle'`; `DB_DSN` and `REQUIRE_DB=1`
 must name a disposable full-schema DB. To record a new file, set
 `GOFREE_RECORD_WORKER` to its previously nonexistent absolute path and run
 only `TestWorkerOracleSessionDenylistOneTick`; recording uses exclusive create.
-Per #260's orchestrator clarification, this process-local refresh runs in
-both Go and Rust until Go is deleted: each refreshes its own cache and live
-session registry. Enable Rust with `RUST_WORKERS_ON=session-denylist-refresh`
-and leave Go's refresh enabled. `GO_WORKERS_OFF` transfers workers with
-shared effects; the launcher test above proves the switch, not a denylist
-handover requirement. This worker's acceptance gate is recorded-Go parity.
+After the Go retirement and #762, the Rust gateway refreshes its process-local
+cache and live session registry whenever the database runtime is configured.
+The old `RUST_WORKERS_ON=session-denylist-refresh` entry is accepted for existing
+deployments. The recorded-Go fixture remains the parity reference.
 
 The certificate-monitor oracle in `mailserver/internal/tlsutil/cert_monitor_oracle_test.go`
 records frozen Go's `health_history` rows for no certificate, expiry thresholds,
@@ -772,15 +780,14 @@ WebAuthn's verification-only RSA advisory scope (#335): [reviewed call surface](
 
 ### Gated domain rails
 
-Client-assisted recovery is an independent OFF-gated U5–U8 rail. V180 and
+Client-assisted recovery requires a configured continuity signer for receipts and explicit opt-in for native retention. V180 and
 `internal/continuity` issue/present installation-, account-, timeline-, state-,
 boot-, and digest-bound witnesses and receipts using a dedicated signing key.
 V181 and `internal/mailrecovery` translate bounded incident/upload/quarantine
 requests to reducers; Go never decides ingest authority. ClamAV is mandatory
 and fails closed. Exact raw MIME/blob hashes, current user/delegate scope,
 fresh admin authority, user consent, fork consent, state/audit/notify, and blob
-refcounts are reducer/trigger-owned. The cleanup worker drains expired chunks
-even while intake is OFF. See `docs/guides/CLIENT_ASSISTED_MAIL_RECOVERY.md`.
+lifecycle are reducer/trigger-owned. The cleanup worker drains expired chunks after an incident closes. See `docs/guides/CLIENT_ASSISTED_MAIL_RECOVERY.md`.
 
 Drive node ACL and access governance is the V184–V193 gated rail. PL/pgSQL owns
 closure, exact capabilities, grants/breaks, directory-group generations, epoch
@@ -1519,7 +1526,7 @@ The account-slot argument every reducer receives is ALWAYS a **mailbox id** (the
 - Gated by `feature.email_address_policy` toggle (DEFAULT OFF); per-recipient opt-out via `users.address_policy_enabled`
 
 **Feature toggles**
-- Live enable/disable of feature flags stored in `feature_toggles` DB table
+- The Admin Portal reads `GET /api/admin/switches` and updates registered switches with `PUT /api/admin/switches/{key}`. The [platform contract](crates/domains/platform/DOX.md#groups-added-by-443-all-27-system-features-routes-are-on) covers authorization, readiness and audit.
 - `GET /admin/features`, `PUT /admin/features/{key}`; changes propagated via `config_changed` NOTIFY. Each list row additively projects the shared operator semantics (`changeMode`, `disableBehavior`, non-null `dependencies`, `confirmationRequired`) without changing the behavior registry digest or generated SQL. Unknown/unannotated keys project no warning semantics. Webmail and mailctl consume this server-owned metadata rather than maintaining key-name heuristics.
 - **Exception — `dengbao.sod_mode` (等保三级 SoD):** the generic `PUT /admin/features/{key}` **refuses** this key (4xx). It is flipped only via the dedicated gated route `PUT /admin/dengbao/sod-mode` (`admin.SodModeHandler`, gated on `security.write` not a role), which runs `admin_sod_precheck()` + the toggle UPDATE in **one transaction** — any precheck violation rolls back and returns 409 (toggle stays OFF); a clean precheck commits + writes an `admin_audit_log` row. Turning OFF is unconditional + audited. (Historical note: the legacy `is_admin`→`AllPermissions` bridge and the SSO `users.admin_role` write path the SoD gate once tightened are both GONE — the RBAC cut-over deleted the bridge and `V017` dropped `users.admin_role`; authorization is now pure permission-set membership, and SSO group→role writes target governed `admin_role_assignments`.) Toggle key constant: `toggle.FeatureDengbaoSodMode` / `admin.SodModeToggleKey` (DEFAULT OFF).
 

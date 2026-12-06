@@ -213,12 +213,10 @@ fn base_spec(case: &str) -> Spec {
         "jmap-recovery-raw-cross-tenant"=>Spec::new("GET /jmap/recovery-raw/{accountId}/{messageId}","jmap-recovery-raw-cross-tenant","recovery account access denied", |_| String::new()).http("GET",|f|format!("/jmap/recovery-raw/{}/{}",f.f.as_ref().unwrap().mailbox,f.f.as_ref().unwrap().inbox_only),403).foreign().seed(Seed::RecoveryRaw).mutator(),
         "jmap-recovery-raw-invalid"=>Spec::new("GET /jmap/recovery-raw/{accountId}/{messageId}","jmap-recovery-raw-invalid","recovery account access denied", |_| String::new()).http("GET",|_|"/jmap/recovery-raw/invalid/invalid".into(),403).seed(Seed::RecoveryRaw).mutator(),
         "jmap-recovery-raw-missing"=>Spec::new("GET /jmap/recovery-raw/{accountId}/{messageId}","jmap-recovery-raw-missing","recoverable message not found", |_| String::new()).http("GET",|f|format!("/jmap/recovery-raw/{}/{}",f.a.mailbox,f.f.as_ref().unwrap().inbox_only),404).foreign().seed(Seed::RecoveryRaw).mutator(),
-        "jmap-recovery-raw-hidden"=>Spec::new("GET /jmap/recovery-raw/{accountId}/{messageId}","jmap-recovery-raw-hidden","recovery raw endpoint is disabled", |_| String::new()).http("GET",|f|format!("/jmap/recovery-raw/{}/{}",f.a.mailbox,f.a.inbox_only),404).mutator(),
         "jmap-attachment-token-cross-tenant"=>Spec::new("POST /mail/attachment-transfer-token","jmap-attachment-token-cross-tenant","404 page not found", |f|format!(r#"{{"accountId":"{}","sha256":"{FOREIGN_BLOB}"}}"#,f.f.as_ref().unwrap().mailbox)).http("POST", |_| "/api/mail/attachment-transfer-token".into(),404).foreign().seed(Seed::Transfer),
         "jmap-attachment-token-invalid"=>Spec::new("POST /mail/attachment-transfer-token","jmap-attachment-token-invalid","invalid attachment transfer request", |f|format!(r#"{{"accountId":"{}","sha256":"invalid","userId":123}}"#,f.a.mailbox)).http("POST", |_| "/api/mail/attachment-transfer-token".into(),400).seed(Seed::Transfer),
         "jmap-attachment-token-policy-denied"=>Spec::new("POST /mail/attachment-transfer-token","jmap-attachment-token-policy-denied","not allowed by current policy", |f|format!(r#"{{"accountId":"{}","sha256":"{OWN_BLOB}"}}"#,f.a.mailbox)).http("POST", |_| "/api/mail/attachment-transfer-token".into(),403).seed(Seed::Transfer),
         "jmap-attachment-token-browser"=>Spec::new("POST /mail/attachment-transfer-token","jmap-attachment-token-browser","normal native access session required", |f|format!(r#"{{"accountId":"{}","sha256":"{OWN_BLOB}"}}"#,f.a.mailbox)).http("POST", |_| "/api/mail/attachment-transfer-token".into(),403).seed(Seed::Transfer),
-        "jmap-attachment-token-hidden"=>Spec::new("POST /mail/attachment-transfer-token","jmap-attachment-token-hidden","404 page not found", |_| "invalid".into()).http("POST", |_| "/api/mail/attachment-transfer-token".into(),404),
         "jmap-attachment-token"=>Spec::new("POST /mail/attachment-transfer-token","jmap-attachment-token","token", |f|format!(r#"{{"accountId":"{}","sha256":"{OWN_BLOB}"}}"#,f.a.mailbox)).http("POST", |_| "/api/mail/attachment-transfer-token".into(),200).seed(Seed::Transfer).repeat(),
         "jmap-download-range"=>Spec::new("GET /jmap/download/{accountId}/{blobId}/{name}","jmap-download-range","attachment", |_| String::new()).http("GET",|f|format!("/jmap/download/{}/{OWN_BLOB}/proof.txt",f.a.mailbox),206).headers(&[("range","bytes=6-15")]).seed(Seed::Blobs),
         "jmap-download-invalid-range"=>Spec::new("GET /jmap/download/{accountId}/{blobId}/{name}","jmap-download-invalid-range","invalid range", |_| String::new()).http("GET",|f|format!("/jmap/download/{}/{OWN_BLOB}/proof.txt",f.a.mailbox),416).headers(&[("range","bytes=999-")]).seed(Seed::Blobs),
@@ -432,8 +430,6 @@ fn base_spec(case: &str) -> Spec {
             .action("/messages/{id}/recall", |_|"/api/messages/abc/recall".into(),400).foreign().seed(Seed::Recall).recall().mutator(),
         "submission-recall-repeat" => Spec::new("POST /messages/{id}/recall","submission-recall-repeat","", |_|String::new())
             .action("/messages/{id}/recall", |fx|format!("/api/messages/{}/recall",fx.a.inbox_only),200).foreign().seed(Seed::Recall).recall().mutator().repeat(),
-        "submission-recall-disabled" => Spec::new("POST /messages/{id}/recall","submission-recall-disabled","", |_|String::new())
-            .action("/messages/{id}/recall", |fx|format!("/api/messages/{}/recall",fx.a.inbox_only),404).foreign().seed(Seed::Recall).mutator(),
         "submission-recall-sender-denied" => Spec::new("POST /messages/{id}/recall","submission-recall-sender-denied","", |_|String::new())
             .action("/messages/{id}/recall", |fx|format!("/api/messages/{}/recall",fx.a.inbox_only),403).recall().mutator(),
         "submission-recall-alias" => Spec::new("POST /messages/{id}/recall","submission-recall-alias","", |_|String::new())
@@ -963,8 +959,8 @@ pub async fn seed(c: &Client, fx: &mut Fx, seed: Seed) -> Result<(), BoxError> {
         Seed::Transfer => {
             let id = register_native(c, fx).await?;
             seed_blobs(c, fx).await?;
-            c.query_typed("UPDATE user_devices SET offline_opt_in=true,offline_approval='approved',automatic_network_pref='any',background_sync_enabled=true WHERE id=$1 AND user_id=$2",&[(&id,Type::INT8),(&fx.a.user,Type::INT8)]).await?;
-            let rows=c.query_typed("INSERT INTO offline_policies(name,scope_type,scope_id,enabled,max_offline_days,require_approval,automatic_network_max,attachment_prefetch_max,connectivity_sync_mode,background_sync_allowed) VALUES('JMAP2 transfer policy','user',$1,true,30,true,'any','always','execute',true) RETURNING id",&[(&fx.a.user,Type::INT8)]).await?;
+            c.query_typed("UPDATE user_devices SET offline_opt_in=true,offline_approval='approved',automatic_network_pref='any',attachment_prefetch_pref='always',background_sync_enabled=true WHERE id=$1 AND user_id=$2",&[(&id,Type::INT8),(&fx.a.user,Type::INT8)]).await?;
+            let rows=c.query_typed("INSERT INTO offline_policies(name,scope_type,scope_id,enabled,max_offline_days,require_approval,automatic_network_max,attachment_prefetch_max,background_sync_allowed) VALUES('JMAP2 transfer policy','user',$1,true,30,true,'any','always',true) RETURNING id",&[(&fx.a.user,Type::INT8)]).await?;
             fx.names.insert(rows[0].get(0), "<offline-policy>".into());
             Ok(())
         }
@@ -988,7 +984,7 @@ pub async fn seed(c: &Client, fx: &mut Fx, seed: Seed) -> Result<(), BoxError> {
             Ok(())
         }
         Seed::SessionConfigured => {
-            c.batch_execute("INSERT INTO system_config(key,value) VALUES ('brand_name','\"Go <Team>\"'),('brand_logo_url','\"https://example.test/logo?a=1&b=2\"'),('help_email','\"help@example.test\"'),('apps_caps_strict','\"TrUe\"') ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value; INSERT INTO feature_toggles(key,enabled) VALUES ('feature.shared_task_lists',true),('dengbao.sod_mode',true) ON CONFLICT(key) DO UPDATE SET enabled=EXCLUDED.enabled;").await?;
+            c.batch_execute("INSERT INTO system_config(key,value) VALUES ('brand_name','\"Go <Team>\"'),('brand_logo_url','\"https://example.test/logo?a=1&b=2\"'),('help_email','\"help@example.test\"') ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value; INSERT INTO feature_toggles(key,enabled) VALUES ('dengbao.sod_mode',true) ON CONFLICT(key) DO UPDATE SET enabled=EXCLUDED.enabled;").await?;
             c.query_typed(
                 "UPDATE mailboxes SET deleted_purge_days=7,spam_purge_days=11 WHERE id=$1",
                 &[(&fx.a.mailbox, Type::INT8)],

@@ -560,7 +560,7 @@ fn mail_security_slice_ownership_is_exhaustive_and_disjoint() {
     assert_eq!(keys.len(), 56);
 }
 
-/// F08 Platform has eight slices (#299..#305, #414); every route belongs to exactly one, in the
+/// F08 Platform has nine slices (#299..#305, #414, #798); every route belongs to exactly one, in the
 /// ON/OFF state its slice has reached. `secevents` is a worker-only slice with no routes.
 #[test]
 fn platform_slice_ownership_is_exhaustive_and_disjoint() {
@@ -578,6 +578,7 @@ fn platform_slice_ownership_is_exhaustive_and_disjoint() {
         let slice = route["slice"].as_str().unwrap();
         assert!(
             [
+                "admin-switches",
                 "system-features",
                 "updates-deploy",
                 "jobs-storage",
@@ -597,6 +598,18 @@ fn platform_slice_ownership_is_exhaustive_and_disjoint() {
             route["path"].as_str().unwrap(),
         );
         assert!(keys.insert(key), "duplicate F08 registration");
+        if slice == "admin-switches" {
+            assert!(
+                matches!(
+                    key,
+                    ("gateway", "GET", "/admin/switches")
+                        | ("gateway", "PUT", "/admin/switches/{key}")
+                ),
+                "{key:?}"
+            );
+            assert_eq!(route["state"], "ON", "{key:?}");
+            assert_eq!(route["upstream"], "local-rust", "{key:?}");
+        }
         if slice == "configuration" {
             assert_eq!(key, ("gateway", "POST", "/admin/reload"));
             assert_eq!(route["state"], "ON", "{key:?}");
@@ -606,7 +619,8 @@ fn platform_slice_ownership_is_exhaustive_and_disjoint() {
             assert!(
                 matches!(
                     slice,
-                    "system-features"
+                    "admin-switches"
+                        | "system-features"
                         | "updates-deploy"
                         | "webhooks"
                         | "jobs-storage"
@@ -622,6 +636,7 @@ fn platform_slice_ownership_is_exhaustive_and_disjoint() {
         counts,
         BTreeMap::from([
             ("acme-control", 8),
+            ("admin-switches", 2),
             ("configuration", 1),
             ("jobs-storage", 14),
             ("system-features", 27),
@@ -630,7 +645,7 @@ fn platform_slice_ownership_is_exhaustive_and_disjoint() {
             ("webhooks", 6),
         ])
     );
-    assert_eq!(keys.len(), 120);
+    assert_eq!(keys.len(), 122);
 }
 
 /// F19 User mail settings and profile has four slices (#306..#309); every route belongs to

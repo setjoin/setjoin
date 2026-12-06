@@ -47,6 +47,9 @@ vi.mock('$lib/jmap/client', async (importOriginal) => {
 
 import SettingsPage from '../../routes/settings/+page.svelte';
 import { user } from '$lib/stores/auth';
+import { jmapSession } from '$lib/stores/session';
+import { get } from 'svelte/store';
+import type { JmapSession } from '$lib/types/jmap';
 import { offline } from '$lib/offline/state.svelte';
 import { e5ui } from '$lib/offline/e5ui.svelte';
 import { clearToasts, toasts } from '$lib/components/ui/toasts.svelte';
@@ -82,6 +85,7 @@ afterEach(() => {
 	vi.restoreAllMocks();
 	e5ui.__resetForTests();
 	user.set(null);
+	jmapSession.set(null);
 });
 
 const approvedCaps = (): OfflineCaps => ({
@@ -89,9 +93,22 @@ const approvedCaps = (): OfflineCaps => ({
 	wipeOnLogout: 'admin_default', requireApproval: false,
 });
 
-function activateE5(): void {
-	e5ui.featureEnabled = true;
-	e5ui.mode = 'execute';
+function project(snapshot: E5AcknowledgeSnapshot) {
+	return {
+		...approvedCaps(),
+		syncQoS: {
+			schemaVersion: 1, backgroundAllowed: snapshot.effective.backgroundAllowed,
+			requested: snapshot.requested, effective: {
+				automaticNetwork: snapshot.effective.automaticNetwork, attachmentPrefetch: snapshot.effective.attachmentPrefetch
+			}, sources: snapshot.sources
+		}
+	};
+}
+
+function sessionWith(snapshot: E5AcknowledgeSnapshot) {
+	jmapSession.set({
+		username: get(user)!.email, effectiveCapabilities: { offline: project(snapshot) }
+	} as unknown as JmapSession);
 }
 
 /** Bridge whose secure store provisions device_id 4242 (the CA-2 identity). */
@@ -128,7 +145,7 @@ function bridgeWithDeferredDeviceReads(): Array<(deviceId: string | null) => voi
 
 const OTHER_ACCOUNT_SNAPSHOT: E5AcknowledgeSnapshot = {
 	requested: { backgroundSyncEnabled: true, automaticNetwork: 'any', attachmentPrefetch: 'always' },
-	effective: { backgroundAllowed: true, automaticNetwork: 'any', attachmentPrefetch: 'always', opportunisticRequiresCharging: false },
+	effective: { backgroundAllowed: true, automaticNetwork: 'any', attachmentPrefetch: 'always' },
 	sources: {},
 };
 
@@ -139,10 +156,37 @@ function deferred<T>(): { promise: Promise<T>; resolve: (v: T) => void } {
 }
 
 describe('CAS-E5-PREFERENCE-ACCOUNT-RACE — rendered settings page through the real identity seam', () => {
+	it('edits stored device preferences and publishes the acknowledged offline limits', async () => {
+		bridgeWithDeviceId('4242');
+		user.set({ email: 'alice@example.com', userId: 42, isAdmin: false, hasMailbox: true });
+		const caps = (network: 'unmetered' | 'any') => ({
+			...approvedCaps(), syncQoS: {
+				schemaVersion: 1, backgroundAllowed: false,
+				requested: { backgroundSyncEnabled: true, automaticNetwork: network, attachmentPrefetch: 'always' },
+				effective: { automaticNetwork: 'unmetered', attachmentPrefetch: 'never' }, sources: {}
+			}
+		});
+		jmapSession.set({ username: 'alice@example.com', effectiveCapabilities: { offline: caps('unmetered') } } as unknown as JmapSession);
+		const writes: unknown[] = [];
+		vi.stubGlobal('fetch', vi.fn(async (path: string, init: RequestInit) => {
+			if (path === '/api/user/offline/sync-preferences') {
+				writes.push(JSON.parse(String(init.body)));
+				return Response.json({ effectiveCapabilities: { offline: caps('any') } });
+			}
+			return Response.json({});
+		}));
+		const page = render(SettingsPage, { __bridgePresent: true } as never);
+		const network = await page.findByRole('combobox', { name: /automatic mail refresh/i });
+		expect(network).toHaveValue('unmetered');
+		await fireEvent.change(network, { target: { value: 'any' } });
+		await fireEvent.click(page.getByTestId('e5-save-prefs'));
+		await vi.waitFor(() => expect(writes).toEqual([{ backgroundSyncEnabled: true, automaticNetwork: 'any', attachmentPrefetch: 'always' }]));
+		await vi.waitFor(() => expect(get(jmapSession)?.effectiveCapabilities).toMatchObject({ offline: caps('any') }));
+	});
+
 	it('binds the auth identity + the canonical device id from the secure store', async () => {
 		bridgeWithDeviceId('4242');
 		user.set({ email: 'alice@example.com', userId: 42, isAdmin: false, hasMailbox: true });
-		activateE5();
 		render(SettingsPage, { __offlineCaps: approvedCaps(), __bridgePresent: true } as never);
 		await tick();
 		await flush();
@@ -155,7 +199,6 @@ describe('CAS-E5-PREFERENCE-ACCOUNT-RACE — rendered settings page through the 
 	it('falls back to the email identity only when the gateway provides no user id', async () => {
 		bridgeWithDeviceId('4242');
 		user.set({ email: 'Carol@Example.COM', isAdmin: false, hasMailbox: true });
-		activateE5();
 		render(SettingsPage, { __offlineCaps: approvedCaps(), __bridgePresent: true } as never);
 		await tick();
 		await flush();
@@ -175,7 +218,6 @@ describe('CAS-E5-PREFERENCE-ACCOUNT-RACE — rendered settings page through the 
 			removeItem: vi.fn(),
 		});
 		user.set({ email: 'alice@example.com', userId: 42, isAdmin: false, hasMailbox: true });
-		activateE5();
 		render(SettingsPage, { __offlineCaps: approvedCaps(), __bridgePresent: true } as never);
 		await tick();
 		await flush();
@@ -199,7 +241,6 @@ describe('CAS-E5-PREFERENCE-ACCOUNT-RACE — rendered settings page through the 
 			removeItem: vi.fn(),
 		});
 		user.set({ email: 'alice@example.com', userId: 42, isAdmin: false, hasMailbox: true });
-		activateE5();
 		render(SettingsPage, { __offlineCaps: approvedCaps(), __bridgePresent: true } as never);
 		await tick();
 		await flush();
@@ -210,10 +251,12 @@ describe('CAS-E5-PREFERENCE-ACCOUNT-RACE — rendered settings page through the 
 	it('an identity change mid-flight invalidates the pending response; it can never land', async () => {
 		bridgeWithDeviceId('4242');
 		user.set({ email: 'alice@example.com', userId: 42, isAdmin: false, hasMailbox: true });
-		activateE5();
 
-		const gate = deferred<E5AcknowledgeSnapshot>();
-		e5ui.settingsSaver = async () => gate.promise;
+		sessionWith(OTHER_ACCOUNT_SNAPSHOT);
+		const gate = deferred<Response>();
+		vi.stubGlobal('fetch', vi.fn(async (url: string) =>
+			url === '/api/user/offline/sync-preferences' ? gate.promise : Response.json({})
+		));
 
 		const { getByTestId, queryByTestId } = render(
 			SettingsPage,
@@ -223,7 +266,8 @@ describe('CAS-E5-PREFERENCE-ACCOUNT-RACE — rendered settings page through the 
 		await flush();
 		expect(e5ui.settings.accountId).toBe('user:42');
 
-		// Save goes pending (acknowledged is null → dirty → button enabled).
+		e5ui.editSettings({ attachmentPrefetch: 'never' });
+		await tick();
 		const save = getByTestId('e5-save-prefs') as HTMLButtonElement;
 		expect(save.disabled).toBe(false);
 		await fireEvent.click(save);
@@ -231,6 +275,7 @@ describe('CAS-E5-PREFERENCE-ACCOUNT-RACE — rendered settings page through the 
 		expect(e5ui.settings.view().pending).toBe(true);
 
 		// The account lifecycle moves mid-flight (sign-out / switch / impersonation).
+		jmapSession.set(null);
 		user.set({ email: 'alice@example.com', userId: 43, isAdmin: false, hasMailbox: true });
 		await tick();
 		await flush();
@@ -238,13 +283,14 @@ describe('CAS-E5-PREFERENCE-ACCOUNT-RACE — rendered settings page through the 
 		expect(e5ui.settings.view().pending).toBe(false);
 
 		// The stale response for user 42 resolves afterwards — it must not land.
-		gate.resolve(OTHER_ACCOUNT_SNAPSHOT);
+		gate.resolve(Response.json({ effectiveCapabilities: { offline: project(OTHER_ACCOUNT_SNAPSHOT) } }));
 		await tick();
 		await flush();
 
 		const view = e5ui.settings.view();
 		expect(view.acknowledged).toBeNull();
 		expect(view.pending).toBe(false);
+		expect(get(jmapSession)).toBeNull();
 		// The other account's effective values never render.
 		expect(queryByTestId('e5-effective-prefs')).toBeNull();
 	});
@@ -255,7 +301,6 @@ describe('CAS-E5-PREFERENCE-ACCOUNT-RACE — rendered settings page through the 
 		// the delayed stale read re-bound the singleton back to the old account.
 		const deviceReads = bridgeWithDeferredDeviceReads();
 		user.set({ email: 'alice@example.com', userId: 42, isAdmin: false, hasMailbox: true });
-		activateE5();
 
 		render(SettingsPage, { __offlineCaps: approvedCaps(), __bridgePresent: true } as never);
 		await tick();
@@ -291,17 +336,11 @@ describe('single-announcer contract — rendered settings page (r2 duplicate-emi
 	it('a successful E5 save announces exactly once: the page live region only — no toast, no e5ui global (r3)', async () => {
 		bridgeWithDeviceId('4242');
 		user.set({ email: 'alice@example.com', userId: 42, isAdmin: false, hasMailbox: true });
-		activateE5();
-		e5ui.settingsSaver = async () => ({
-			requested: { backgroundSyncEnabled: true, automaticNetwork: 'unmetered', attachmentPrefetch: 'never' },
-			effective: {
-				backgroundAllowed: true,
-				automaticNetwork: 'unmetered',
-				attachmentPrefetch: 'never',
-				opportunisticRequiresCharging: false,
-			},
-			sources: {},
-		});
+		sessionWith(OTHER_ACCOUNT_SNAPSHOT);
+		vi.stubGlobal('fetch', vi.fn(async (url: string) => Response.json(
+			url === '/api/user/offline/sync-preferences'
+				? { effectiveCapabilities: { offline: project(OTHER_ACCOUNT_SNAPSHOT) } } : {}
+		)));
 		clearToasts();
 
 		const { getByTestId, container } = render(
@@ -311,6 +350,8 @@ describe('single-announcer contract — rendered settings page (r2 duplicate-emi
 		await tick();
 		await flush();
 
+		e5ui.editSettings({ automaticNetwork: 'unmetered' });
+		await tick();
 		const save = getByTestId('e5-save-prefs') as HTMLButtonElement;
 		expect(save.disabled).toBe(false);
 		await fireEvent.click(save);
@@ -339,17 +380,17 @@ describe('CAS-E5-CROSSED-NETWORK-ATTACHMENT — rendered settings page (effectiv
 	it('explains the EFFECTIVE background policy, not the draft switch', async () => {
 		bridgeWithDeviceId('4242');
 		user.set({ email: 'alice@example.com', userId: 42, isAdmin: false, hasMailbox: true });
-		activateE5();
 		// Server-resolved: the user's REQUESTED background sync is ON, but the
 		// EFFECTIVE policy forbids it, with both stored preferences permissive.
-		e5ui.settings.acknowledge({
+		sessionWith({
 			requested: { backgroundSyncEnabled: true, automaticNetwork: 'any', attachmentPrefetch: 'always' },
-			effective: { backgroundAllowed: false, automaticNetwork: 'any', attachmentPrefetch: 'always', opportunisticRequiresCharging: false },
+			effective: { backgroundAllowed: false, automaticNetwork: 'any', attachmentPrefetch: 'always' },
 			sources: {},
 		});
 		e5ui.networkCost = 'unmetered';
 		const { getByTestId } = render(SettingsPage, { __offlineCaps: approvedCaps(), __bridgePresent: true } as never);
 		await tick();
+		await flush();
 		const explanation = getByTestId('e5-crossed-explanation');
 		// Effective background off — even though the DRAFT switch is on.
 		expect(explanation.textContent).toMatch(/Background sync is off/i);
@@ -362,15 +403,15 @@ describe('CAS-E5-CROSSED-NETWORK-ATTACHMENT — rendered settings page (effectiv
 	it('the copy tracks the LIVE metering snapshot', async () => {
 		bridgeWithDeviceId('4242');
 		user.set({ email: 'alice@example.com', userId: 42, isAdmin: false, hasMailbox: true });
-		activateE5();
-		e5ui.settings.acknowledge({
+		sessionWith({
 			requested: { backgroundSyncEnabled: true, automaticNetwork: 'unmetered', attachmentPrefetch: 'unmetered' },
-			effective: { backgroundAllowed: true, automaticNetwork: 'unmetered', attachmentPrefetch: 'unmetered', opportunisticRequiresCharging: false },
+			effective: { backgroundAllowed: true, automaticNetwork: 'unmetered', attachmentPrefetch: 'unmetered' },
 			sources: {},
 		});
 		e5ui.networkCost = 'metered';
 		const { getByTestId } = render(SettingsPage, { __offlineCaps: approvedCaps(), __bridgePresent: true } as never);
 		await tick();
+		await flush();
 		let explanation = getByTestId('e5-crossed-explanation');
 		expect(explanation.textContent).toMatch(/waits for an unmetered network/i);
 		expect(explanation.textContent).toMatch(/metered network right now/i);

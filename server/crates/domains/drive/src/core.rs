@@ -235,6 +235,7 @@ pub async fn tree(
     space: i64,
     parent: Option<i64>,
     deleted: bool,
+    page: Option<(i32, i64)>,
     operation: [u8; 16],
 ) -> CommandOutcome<Value, StatementFailure> {
     let actor = user.user().get();
@@ -243,7 +244,14 @@ pub async fn tree(
         user,
         "drive_tree",
         &sql::SPACE_TREE,
-        &[&actor, &space, &parent, &deleted],
+        &[
+            &actor,
+            &space,
+            &parent,
+            &deleted,
+            &page.map(|(limit, _)| limit),
+            &page.map_or(0, |(_, offset)| offset),
+        ],
         operation,
     )
     .await
@@ -273,6 +281,7 @@ pub async fn changes(
     user: &UserPrincipal,
     space: i64,
     since: i64,
+    limit: i32,
     operation: [u8; 16],
 ) -> CommandOutcome<Value, StatementFailure> {
     let actor = user.user().get();
@@ -281,7 +290,7 @@ pub async fn changes(
         user,
         "drive_changes",
         &sql::CHANGES,
-        &[&actor, &space, &since],
+        &[&actor, &space, &since, &limit],
         operation,
     )
     .await

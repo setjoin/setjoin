@@ -3,10 +3,10 @@ BEGIN;
 SELECT plan(59);
 
 SELECT ok(
-  NOT (SELECT enabled FROM feature_toggles WHERE key='feature.identity_model_v2')
-  AND NOT (SELECT enabled FROM feature_toggles WHERE key='feature.identity_normalized_reads')
-  AND NOT (SELECT enabled FROM feature_toggles WHERE key='feature.identity_transitions'),
-  'identity rollout flags remain seeded off'
+  feature_registry_classify('feature.identity_model_v2') = 'unknown'
+  AND feature_registry_classify('feature.identity_normalized_reads') = 'unknown'
+  AND feature_registry_classify('feature.identity_transitions') = 'unknown',
+  'identity rollout flags retired in V311'
 );
 
 SELECT set_eq(
@@ -63,11 +63,6 @@ SELECT has_index(
   'identity metrics action counts use the bounded partial action index'
 );
 
-UPDATE feature_toggles SET enabled=true
- WHERE key IN (
-   'feature.identity_model_v2','feature.identity_transitions',
-   'feature.cae_runtime'
- );
 INSERT INTO domains(name,is_local) VALUES('transition-protocol.test',true)
 ON CONFLICT(name) DO UPDATE SET is_local=true;
 

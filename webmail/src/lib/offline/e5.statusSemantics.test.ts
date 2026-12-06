@@ -75,8 +75,7 @@ beforeEach(() => {
 });
 
 function activateE5(): void {
-	e5ui.featureEnabled = true;
-	e5ui.mode = 'execute';
+	e5ui.setCacheActive(true);
 }
 
 function projectionFor(
@@ -91,7 +90,7 @@ function projectionFor(
 		blockingIssue: 'none',
 		manualMode: 'online',
 		automaticWork: {
-			rolloutMode: 'execute',
+			enabled: true,
 			executionMode: 'foregroundReconnectOnly',
 			backgroundExecution: false,
 		},
@@ -150,8 +149,6 @@ describe('CAS-E5-NEVER-UNKNOWN', () => {
 		// and OfflineStatus.test.ts (existing behavior). Here the GATE OBJECT is
 		// pinned: shipped defaults are OFF/observe-inert.
 		const { e5ui } = await import('./e5ui.svelte');
-		expect(e5ui.featureEnabled).toBe(false);
-		expect(e5ui.mode).toBe('off');
 		expect(e5ui.active).toBe(false);
 	});
 

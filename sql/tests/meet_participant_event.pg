@@ -3,6 +3,7 @@
 -- webhooks are facts, never authorization).
 -- Spec: retired-docs:superpowers/plans/archive/2026-07-12-meet-B1-core.md Task 6.
 BEGIN;
+UPDATE feature_toggles SET enabled = true WHERE key = 'meet.guest_access';
 SELECT plan(25);
 SELECT set_config('app.capture_notify', 'on', true);
 

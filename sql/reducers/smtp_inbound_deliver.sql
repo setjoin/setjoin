@@ -2,6 +2,7 @@
 -- enrolls the direct mailbox fact in the same transaction and returns the exact
 -- OFF compatibility subject to the Go gateway.  A distribution-group delivery
 -- returns NULL and therefore preserves the historical zero-event contract.
+-- audit: EXEMPT inbound SMTP delivery fact enrollment inside mail delivery transaction
 CREATE OR REPLACE FUNCTION smtp_inbound_deliver(
   p_params jsonb,
   p_envelope_from text,
@@ -22,9 +23,8 @@ BEGIN
     RETURN;
   END IF;
 
-  -- #271 item 7: record baseline mailbox delivery audit when audit is enabled
-  -- (delivery.rs sets app.skip_audit='true' when feature.mailbox_audit_log is off).
-  IF current_setting('app.skip_audit', true) IS DISTINCT FROM 'true' THEN
+  -- Record baseline mailbox delivery audit unless caller sets app.skip_audit='true' (feature.mailbox_audit_log retired).
+  IF COALESCE(current_setting('app.skip_audit', true), '') <> 'true' THEN
     INSERT INTO mailbox_audit_log (mailbox_id, actor_user_id, action, message_id, details)
     SELECT m.mailbox_id,
            NULL,

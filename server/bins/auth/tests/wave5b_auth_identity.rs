@@ -993,6 +993,11 @@ async fn wave5b_331_oidc_providers_single_default_and_303_return_to() {
             &[&a.user, &issuer],
         )
         .await?;
+        c.query_one(
+            "SELECT identity_auth_link($1,$1,'oidc',$2,'wave5b-rp-sub','oidc:okta-wave5b','wave5b-331 fixture')",
+            &[&a.user, &issuer],
+        )
+        .await?;
 
         let app_dsn = db.app.as_deref().unwrap_or(&db.dsn);
         let exec = setjoin_pg::ScopedExecutor::from_dsn(app_dsn, 4).map_err(|e| e.0)?;
@@ -1131,6 +1136,28 @@ async fn wave5b_331_oidc_providers_single_default_and_303_return_to() {
         .await;
     let _ = c
         .execute("DELETE FROM oauth_tokens WHERE user_id=$1", &[&a.user])
+        .await;
+    let _ = c
+        .batch_execute(&format!(
+            "BEGIN;ALTER TABLE identity_link_events DISABLE TRIGGER identity_link_events_append_only;\
+             DELETE FROM identity_auth_shadow_link_evidence WHERE user_id={0};\
+             DELETE FROM identity_shadow_divergences WHERE user_id={0};\
+             DELETE FROM identity_read_cohort WHERE user_id={0};\
+             DELETE FROM identity_entitlement_grants WHERE user_id={0};\
+             DELETE FROM identity_attribute_authority WHERE user_id={0};\
+             DELETE FROM user_lifecycle_authorities WHERE user_id={0};\
+             DELETE FROM identity_auth_link_elevations WHERE user_id={0};\
+             DELETE FROM identity_link_events WHERE user_id={0};\
+             DELETE FROM user_identity_links WHERE user_id={0};\
+             ALTER TABLE identity_link_events ENABLE TRIGGER identity_link_events_append_only;COMMIT",
+            a.user
+        ))
+        .await;
+    let _ = c
+        .execute(
+            "WITH s AS (SELECT x.id FROM identity_sources x WHERE x.provider_key='oidc:okta-wave5b' AND NOT EXISTS (SELECT 1 FROM user_identity_links l WHERE l.source_id=x.id)), a AS (DELETE FROM identity_auth_shadow_hours WHERE source_id IN (SELECT id FROM s)), b AS (DELETE FROM identity_auth_shadow_link_evidence WHERE source_id IN (SELECT id FROM s)), d AS (DELETE FROM identity_shadow_divergences WHERE source_id IN (SELECT id FROM s)) DELETE FROM identity_sources WHERE id IN (SELECT id FROM s)",
+            &[],
+        )
         .await;
     let _ = fixture::remove(&c, &a).await;
     res.unwrap();

@@ -205,9 +205,7 @@ async fn build_with_keys<K: KeySource + 'static>(
         http_listen_addr,
     } = deps;
     let issuer = env("JWT_ISSUER").unwrap_or_else(|| "mailserver".into());
-    eprintln!(
-        "setjoin-gateway: mark-read route installed (serves only while feature.rust_mark_read is ON)"
-    );
+    eprintln!("setjoin-gateway: native JMAP mark-read route installed");
     let family = crate::f16::F16Config::from_env(
         exec.clone(),
         keys.clone(),
@@ -451,14 +449,9 @@ async fn build_with_keys<K: KeySource + 'static>(
                 as Arc<dyn crate::calendar::SubscriptionKick>
         }),
     };
-    // Go snapshots feature.caldav while mounting the listener. The process-local
-    // timezone cache stays active in both processes until Go is deleted.
-    let cal_tx = crate::policy_composition::tx_factory_from_executors(&exec, None)
-        .ok_or_else(|| "CalDAV boot TxFactory unavailable".to_owned())?;
-    let caldav = if setjoin_calendar::caldav_enabled(&cal_tx)
-        .await
-        .map_err(|_| "CalDAV boot feature unavailable".to_owned())?
-    {
+    // Always mount CalDAV and CardDAV dispatchers so live toggle changes on
+    // feature.caldav / feature.carddav take effect in both directions (#762).
+    let caldav = {
         let route = crate::caldav::CalDavRoute::new(exec.clone(), keys.clone(), issuer.clone())
             .await
             .with_basic_auth(dav_basic.clone());
@@ -467,23 +460,11 @@ async fn build_with_keys<K: KeySource + 'static>(
         } else if let Some(direct) = env("DB_DIRECT_DSN") {
             route.start_timezone_listener(direct);
         }
-        Some(route)
-    } else {
-        None
+        route
     };
-    // Like Go, snapshot the bridge registration flag at process startup.
-    let carddav = if setjoin_calendar::flag(&cal_tx, "feature.carddav", true)
-        .await
-        .map_err(|_| "CardDAV boot feature unavailable".to_owned())?
-    {
-        Some(
-            crate::carddav::CardDavRoute::new(exec.clone(), keys.clone(), issuer.clone())
-                .with_worker(compliance.worker.clone())
-                .with_basic_auth(dav_basic.clone()),
-        )
-    } else {
-        None
-    };
+    let carddav = crate::carddav::CardDavRoute::new(exec.clone(), keys.clone(), issuer.clone())
+        .with_worker(compliance.worker.clone())
+        .with_basic_auth(dav_basic.clone());
     let contacts = crate::contacts::ContactsRoute {
         exec: exec.clone(),
         keys: keys.clone(),
@@ -1002,9 +983,7 @@ async fn build_with_keys<K: KeySource + 'static>(
         .with(drive_core)
         .with(drive)
         .with(meet);
-    if let Some(caldav) = caldav {
-        table = table.with(caldav);
-    }
+    table = table.with(caldav);
     let mut catchall = crate::catchall::CatchallRoute::new().with_terminal_auth(
         assist_exec.clone(),
         assist_keys.clone(),
@@ -1013,12 +992,7 @@ async fn build_with_keys<K: KeySource + 'static>(
     catchall.meet_configured = crate::meet_livekit::LiveKit::from_env().configured();
     catchall.website = website;
     table = table.with(rtc.with_fallback(Arc::new(catchall.clone())));
-    table = match carddav {
-        Some(route) => table.with(route),
-        None => table.with(crate::carddav::Unregistered {
-            fallback: catchall.clone(),
-        }),
-    };
+    table = table.with(carddav);
     table = table
         .with(crate::surface::ReloadingSurfaceRoute {
             configuration: configuration.clone(),

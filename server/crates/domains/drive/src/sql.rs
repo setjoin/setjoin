@@ -423,7 +423,9 @@ pub const SPACE_TREE: SqlContract = SqlContract {
     sql: r#"SELECT CASE WHEN CASE WHEN $3::bigint IS NULL
  THEN drive_user_has_space_access($1,$2)
  ELSE drive_runtime_has_node_capability($1,$3,'list_children') OR drive_runtime_has_node_capability($1,$3,'traverse') END
- THEN coalesce((SELECT jsonb_agg(
+ THEN (SELECT CASE WHEN $5::int IS NULL THEN items ELSE jsonb_build_object(
+ 'nodes',items,'head',(SELECT change_seq::text FROM drive_spaces s WHERE s.id=$2 AND drive_user_has_space_access($1,s.id)),
+ 'hasMore',jsonb_array_length(items)=$5) END FROM (SELECT coalesce((SELECT jsonb_agg(
  jsonb_build_object('id',n.id,'parentId',n.parent_id,'kind',n.kind,'name',n.name,'branchCount',coalesce(bc.branch_count,0),
  'lock',CASE WHEN l.holder_id IS NULL THEN NULL ELSE jsonb_build_object('holderId',l.holder_id,'holderName',coalesce(l.holder_name,''),'mode',coalesce(l.mode,''),'branchId',l.branch_id,'acquiredAt',to_char(l.acquired_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS"Z"'),'expiresAt',to_char(l.expires_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS"Z"')) END,
  'capabilities',ARRAY(SELECT capability FROM drive_runtime_capability_sources($1,n.space_id,n.id) ORDER BY capability),
@@ -432,14 +434,23 @@ pub const SPACE_TREE: SqlContract = SqlContract {
  || CASE WHEN f.content_type IS NULL THEN '{}'::jsonb ELSE jsonb_build_object('contentType',f.content_type) END
  || CASE WHEN f.head_version_id IS NULL THEN '{}'::jsonb ELSE jsonb_build_object('headVersionId',f.head_version_id) END
  || CASE WHEN n.deleted_at IS NULL THEN '{}'::jsonb ELSE jsonb_build_object('deletedAt',to_char(n.deleted_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS"Z"')) END
- ORDER BY n.kind DESC,n.name)
- FROM drive_nodes n LEFT JOIN drive_files f ON f.node_id=n.id
+ ORDER BY n.kind DESC,n.name,n.id)
+ FROM (SELECT * FROM drive_nodes n WHERE n.space_id=$2
+ AND n.parent_id IS NOT DISTINCT FROM $3::bigint AND (n.deleted_at IS NOT NULL)=$4
+ AND(drive_runtime_has_node_capability($1,n.id,'read_metadata') OR drive_runtime_has_node_capability($1,n.id,'traverse'))
+ ORDER BY n.kind DESC,n.name,n.id LIMIT $5 OFFSET $6) n LEFT JOIN drive_files f ON f.node_id=n.id
  LEFT JOIN LATERAL(SELECT count(*) AS branch_count FROM drive_file_branches b WHERE b.file_node_id=n.id AND b.status IN('open','review'))bc ON true
  LEFT JOIN LATERAL(SELECT lk.user_id AS holder_id,m.display_name AS holder_name,lk.mode,lk.branch_id,lk.acquired_at,lk.expires_at FROM drive_file_locks lk LEFT JOIN mailboxes m ON m.user_id=lk.user_id AND m.is_primary WHERE lk.node_id=n.id AND lk.expires_at>now())l ON true
- WHERE n.space_id=$2 AND n.parent_id IS NOT DISTINCT FROM $3::bigint AND (n.deleted_at IS NOT NULL)=$4
- AND(drive_runtime_has_node_capability($1,n.id,'read_metadata') OR drive_runtime_has_node_capability($1,n.id,'traverse'))),'[]'::jsonb)
+ ),'[]'::jsonb) AS items) page)
  ELSE 'null'::jsonb END::text"#,
-    params: &[Type::INT8, Type::INT8, Type::INT8, Type::BOOL],
+    params: &[
+        Type::INT8,
+        Type::INT8,
+        Type::INT8,
+        Type::BOOL,
+        Type::INT4,
+        Type::INT8,
+    ],
     columns: &[ColumnSpec::unnamed(Type::TEXT)],
     scope: SqlScope::UserScoped,
     rls_check: RlsCheck::PrepareAndExplain,
@@ -471,8 +482,8 @@ pub const NODES_META: SqlContract = SqlContract {
 pub const CHANGES: SqlContract = SqlContract {
     id: "drive.changes",
     domain: "drive",
-    sql: "SELECT drive_changes_since($1,$2,$3)::text",
-    params: &[Type::INT8, Type::INT8, Type::INT8],
+    sql: "SELECT drive_changes_since($1,$2,$3,$4)::text",
+    params: &[Type::INT8, Type::INT8, Type::INT8, Type::INT4],
     columns: &[ColumnSpec::unnamed(Type::TEXT)],
     scope: SqlScope::UserScoped,
     rls_check: RlsCheck::PrepareAndExplain,

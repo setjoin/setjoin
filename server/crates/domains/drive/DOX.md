@@ -93,6 +93,8 @@ Its receipt is system metadata; all business effects stay reducer-owned.
 Public HTTP recordings and replay live in `drive_core_recorded` and
 `tests/conformance/drive/core/`; Go runs only in opt-in recording mode.
 
+The active Webmail Drive coordinator passes `limit` (1–64) and `maxBytes` (1–2 MiB) to changes and tree reads. The changes reducer limits the scanned journal before ACL filtering. Folder pages use a stable folder-kind/name/ID order and include the space journal head from the same statement. The gateway fits serialized entries to the byte allowance and returns HTTP 413 if the next entry cannot fit. Unpaged requests retain their original response shapes.
+
 Core membership, tree, batch metadata and managed-client sync adapters bind the
 verified user in the statement and call the existing Drive capability helpers.
 All run under the user's transaction-local GUC. The core oracle also retains

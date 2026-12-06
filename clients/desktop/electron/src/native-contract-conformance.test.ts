@@ -21,6 +21,8 @@ import type { NativeBinding } from "./native";
 import { makeVaultHandlers } from "./handlers/vault";
 import { makeSecureStoreHandlers } from "./handlers/securestore";
 import { makeDbHandlers } from "./handlers/db";
+import type { Session } from "electron";
+import { makeAttachmentTransferHandlers } from "./handlers/attachmentTransfer";
 import { makeRecoveryBlobHandlers } from "./handlers/recoveryBlob";
 import { makeDriveHandlers } from "./handlers/drive";
 import { makeOsHandlers } from "./handlers/os";
@@ -54,6 +56,7 @@ const groupProperty: Record<string, string> = {
   SecureStore: "secureStore",
   VaultBridge: "vault",
   OfflineDbBridge: "db",
+  AttachmentTransferBridge: "attachmentTransfer",
   RecoveryBlobBridge: "recoveryBlob",
   DriveMirrorBridge: "driveMirror",
   DriveBridge: "drive",
@@ -84,6 +87,7 @@ function registerProductionHandlerMaps(): Set<string> {
   registerHandlers(makeSecureStoreHandlers(native));
   registerHandlers(makeDbHandlers(native, "/tmp/setjoin-contract"));
   registerHandlers(makeRecoveryBlobHandlers(native));
+  registerHandlers(makeAttachmentTransferHandlers(native, {} as Session));
   registerHandlers(makeDriveHandlers(native));
   registerHandlers(
     makeOsHandlers({

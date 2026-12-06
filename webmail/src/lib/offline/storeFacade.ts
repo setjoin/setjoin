@@ -67,16 +67,9 @@ export async function clearOfflineCache(): Promise<void> {
 	await bridge.wipe(MAIL_APP_KEY);
 }
 
-/** Trigger a manual sync via #1a's mail-sync engine; no-op when unavailable. */
+/** Wait for the selected mailbox's committed delta before reporting completion. */
 export async function syncNow(): Promise<void> {
 	if (!isOfflineAvailable()) return;
-	// #1a's mail-sync engine (TS, JMAP over the offline-core 'mail' store) exposes a
-	// manual-sync entrypoint; imported dynamically so #1b builds standalone. Until
-	// #1a merges this is a safe no-op.
-	try {
-		const mod = (await import('./sync')) as { requestSync?: () => void };
-		mod.requestSync?.();
-	} catch {
-		// #1a mail-sync engine not present yet — no-op.
-	}
+	const { requestSync } = await import('./sync');
+	if (!await requestSync()) throw new Error('Offline mail sync did not complete');
 }

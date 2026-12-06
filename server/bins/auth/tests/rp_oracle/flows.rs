@@ -9,7 +9,6 @@ pub(super) struct Env {
     pub idp: idp::Idp,
     old: Option<String>,
     old_rate: Option<bool>,
-    old_identity: Option<bool>,
     old_sentinel: Option<(String, bool)>,
     pub recording: bool,
 }
@@ -49,14 +48,6 @@ impl Env {
             .await?
             .map(|r| r.get(0));
         c.execute("INSERT INTO feature_toggles(key,enabled) VALUES('feature.rate_limit',false) ON CONFLICT(key) DO UPDATE SET enabled=false",&[]).await?;
-        let old_identity = c
-            .query_opt(
-                "SELECT enabled FROM feature_toggles WHERE key='feature.identity_model_v2'",
-                &[],
-            )
-            .await?
-            .map(|r| r.get::<_, bool>(0));
-        c.execute("INSERT INTO feature_toggles(key,enabled) VALUES('feature.identity_model_v2',false) ON CONFLICT(key) DO UPDATE SET enabled=false",&[]).await?;
         let idp = idp::Idp::start().await?;
         let old = c
             .query_opt(
@@ -155,7 +146,6 @@ impl Env {
             idp,
             old,
             old_rate,
-            old_identity,
             old_sentinel,
             recording,
             listener,
@@ -225,19 +215,6 @@ impl Env {
             None => {
                 self.c
                     .execute("DELETE FROM system_config WHERE key=$1", &[&sentinel_key])
-                    .await?;
-            }
-        }
-        match self.old_identity {
-            Some(old) => {
-                self.c.execute("UPDATE feature_toggles SET enabled=$1 WHERE key='feature.identity_model_v2'",&[&old]).await?;
-            }
-            None => {
-                self.c
-                    .execute(
-                        "DELETE FROM feature_toggles WHERE key='feature.identity_model_v2'",
-                        &[],
-                    )
                     .await?;
             }
         }
