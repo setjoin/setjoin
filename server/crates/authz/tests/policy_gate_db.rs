@@ -5268,3 +5268,105 @@ async fn slice1_t679_optional_guest_belt_dav_device_bound_and_ws_guest_mailbox()
     fixture::remove(&owner, &guest).await.unwrap();
     fixture::remove(&owner, &alice).await.unwrap();
 }
+
+#[tokio::test]
+async fn shared_policy_runtime_reads_current_groups_after_membership_listener_stops() {
+    use setjoin_authz::policy_runtime::{PolicyRuntime, PolicyRuntimeConfig};
+    use setjoin_pg::ListenHub;
+
+    let Some(db) = Db::for_case("675-membership-listener-lifetime") else {
+        return;
+    };
+    let owner = db.connect().await.unwrap();
+    let account = fixture::account(&owner, "675-group-listener-lifetime")
+        .await
+        .unwrap();
+    let group_id = 967509_i64;
+    let config =
+        PolicyRuntimeConfig::new(db.app_dsn(), db.worker_dsn(), ISSUER).with_pool_sizes(2, 2);
+    for stop_hub in [true, false] {
+        let (_hub_stop, hub_shutdown) = tokio::sync::watch::channel(false);
+        let hub = ListenHub::spawn_with_watch(&db.direct, hub_shutdown).unwrap();
+        hub.wait_connected().await.unwrap();
+        let (stop, shutdown) = tokio::sync::watch::channel(false);
+        let runtime = PolicyRuntime::build(
+            config.clone(),
+            Arc::new(StaticKeys::new()),
+            Some(hub.clone()),
+            shutdown,
+        )
+        .await
+        .unwrap();
+        let groups = runtime.group_resolver().clone();
+        let before = groups.resolve(account.user).await.unwrap();
+        assert!(Arc::ptr_eq(
+            &before,
+            &groups.resolve(account.user).await.unwrap()
+        ));
+        if stop_hub {
+            hub.shutdown().await;
+        } else {
+            stop.send(true).unwrap();
+        }
+        owner
+            .execute(
+                "INSERT INTO user_group_members(user_id, group_id) VALUES ($1, $2)",
+                &[&account.user, &group_id],
+            )
+            .await
+            .unwrap();
+        assert!(
+            groups
+                .resolve(account.user)
+                .await
+                .unwrap()
+                .has_ca_group(CaGroupId::new(group_id).unwrap()),
+            "a group added after listener shutdown must be visible on the next read"
+        );
+        owner
+            .execute(
+                "DELETE FROM user_group_members WHERE user_id = $1 AND group_id = $2",
+                &[&account.user, &group_id],
+            )
+            .await
+            .unwrap();
+        assert!(
+            !groups
+                .resolve(account.user)
+                .await
+                .unwrap()
+                .has_ca_group(CaGroupId::new(group_id).unwrap()),
+            "subsequent reads must remain uncached"
+        );
+        assert_eq!(groups.cached_len(), 0);
+        runtime.shutdown().await;
+        hub.shutdown().await;
+    }
+    // Register the subscription while the hub has never connected. The fixture
+    // uses an absent local socket so the initial offline state is deterministic.
+    let (_hub_stop, shutdown) = tokio::sync::watch::channel(false);
+    let hub = ListenHub::spawn_with_watch(
+        "host=/nonexistent/setjoin-675-member-socket dbname=setjoin",
+        shutdown,
+    )
+    .unwrap();
+    let (_stop, shutdown) = tokio::sync::watch::channel(false);
+    let runtime = PolicyRuntime::build(
+        config,
+        Arc::new(StaticKeys::new()),
+        Some(hub.clone()),
+        shutdown,
+    )
+    .await
+    .unwrap();
+    let groups = runtime.group_resolver();
+    let first = groups.resolve(account.user).await.unwrap();
+    assert!(!Arc::ptr_eq(
+        &first,
+        &groups.resolve(account.user).await.unwrap()
+    ));
+    assert_eq!(groups.cached_len(), 0);
+    runtime.shutdown().await;
+    hub.shutdown().await;
+    fixture::remove(&owner, &account).await.unwrap();
+}

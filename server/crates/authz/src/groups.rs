@@ -26,8 +26,8 @@
 
 use setjoin_contracts::ids::{ActorId, Generation};
 use setjoin_pg::{
-    workers::DirectListener, AppPool, ListenEvent, ListenHub, ListenHubError, StatementFailure,
-    Type,
+    workers::DirectListener, AppPool, ListenEvent, ListenHub, ListenHubError, ListenSubscription,
+    StatementFailure, Type,
 };
 use std::{
     collections::{BTreeMap, HashMap},
@@ -35,6 +35,8 @@ use std::{
     sync::{Arc, Mutex, PoisonError},
     time::{Duration, Instant},
 };
+
+use tokio::sync::watch;
 
 /// Default upper bound on cached verified-user entries.
 pub const DEFAULT_CACHE_CAPACITY: usize = 4096;
@@ -193,7 +195,29 @@ struct CacheEntry {
     order: u64,
 }
 
+struct MembershipSubscription {
+    connection: watch::Receiver<Option<u64>>,
+    listening: watch::Receiver<bool>,
+    stop: watch::Receiver<bool>,
+    observed_epoch: Option<u64>,
+}
+
+impl MembershipSubscription {
+    fn connected_epoch(&self) -> Option<u64> {
+        if *self.stop.borrow()
+            || self.stop.has_changed().is_err()
+            || !*self.listening.borrow()
+            || self.listening.has_changed().is_err()
+            || self.connection.has_changed().is_err()
+        {
+            return None;
+        }
+        *self.connection.borrow()
+    }
+}
+
 struct LruCache {
+    subscription: Option<MembershipSubscription>,
     capacity: usize,
     ttl: Duration,
     seq: u64,
@@ -205,6 +229,7 @@ struct LruCache {
 impl LruCache {
     fn new(capacity: usize, ttl: Duration) -> Self {
         Self {
+            subscription: None,
             capacity,
             ttl,
             seq: 0,
@@ -212,6 +237,20 @@ impl LruCache {
             entries: HashMap::new(),
             lru: BTreeMap::new(),
         }
+    }
+
+    // Synchronize on both sides of the database read. A query started on one
+    // connection must never refill entries after its notifications were lost.
+    fn usable_epoch(&mut self) -> Option<u64> {
+        if let Some(subscription) = &mut self.subscription {
+            let current = subscription.connected_epoch();
+            if current != subscription.observed_epoch {
+                subscription.observed_epoch = current;
+                self.invalidate_all();
+            }
+            current?;
+        }
+        Some(self.epoch)
     }
 
     fn get(&mut self, user_id: i64, now: Instant) -> Option<Arc<GroupMembership>> {
@@ -262,6 +301,17 @@ impl LruCache {
         self.lru.insert(order, user_id);
     }
 
+    fn insert_if_current(
+        &mut self,
+        expected: Option<u64>,
+        user_id: i64,
+        value: Arc<GroupMembership>,
+    ) {
+        if self.usable_epoch() == expected && expected.is_some() {
+            self.insert(user_id, value, Instant::now());
+        }
+    }
+
     fn invalidate_user(&mut self, user_id: i64) {
         self.epoch = self.epoch.wrapping_add(1);
         if let Some(old) = self.entries.remove(&user_id) {
@@ -310,7 +360,12 @@ impl GroupResolver {
 
     /// Current number of cached verified-user entries.
     pub fn cached_len(&self) -> usize {
-        self.lock().len()
+        let mut cache = self.lock();
+        if cache.usable_epoch().is_some() {
+            cache.len()
+        } else {
+            0
+        }
     }
 
     /// Invalidate one user's cached group memberships.
@@ -366,20 +421,19 @@ impl GroupResolver {
         let actor = ActorId::new(user_id).map_err(|_| GroupResolveError::InvalidUserId)?;
         let epoch_before = {
             let mut cache = self.lock();
-            if let Some(hit) = cache.get(user_id, Instant::now()) {
-                return Ok(hit);
+            let epoch = cache.usable_epoch();
+            if epoch.is_some() {
+                if let Some(hit) = cache.get(user_id, Instant::now()) {
+                    return Ok(hit);
+                }
             }
-            cache.epoch
+            epoch
         };
 
         let membership = Arc::new(self.load_live(actor).await?);
 
-        {
-            let mut cache = self.lock();
-            if cache.epoch == epoch_before {
-                cache.insert(user_id, Arc::clone(&membership), Instant::now());
-            }
-        }
+        self.lock()
+            .insert_if_current(epoch_before, user_id, membership.clone());
         Ok(membership)
     }
 
@@ -443,73 +497,61 @@ impl GroupResolver {
         hub: setjoin_pg::ListenHub,
         mut stop: tokio::sync::watch::Receiver<bool>,
     ) {
-        let Ok(mut sub) = hub.subscribe(NOTIFY_CHANNEL).await else {
-            while !*stop.borrow() {
-                if stop.changed().await.is_err() {
-                    break;
-                }
-            }
-            return;
-        };
-        self.invalidate_all();
-        loop {
-            if *stop.borrow() {
-                return;
-            }
-            tokio::select! {
-                changed = stop.changed() => {
-                    if changed.is_err() || *stop.borrow() {
-                        return;
-                    }
-                }
-                event = sub.recv() => {
-                    match event {
-                        Some(setjoin_pg::ListenEvent::Notification(notif)) => {
-                            self.on_notification(&notif.payload);
-                        }
-                        Some(setjoin_pg::ListenEvent::ResyncRequired { .. }) => {
-                            self.invalidate_all();
-                        }
-                        None => return,
-                    }
-                }
-            }
+        match self.prepare_subscription(&hub, &stop).await {
+            Ok((sub, listening)) => self.run_subscription(sub, listening, stop).await,
+            Err(_) => while !*stop.borrow() && stop.changed().await.is_ok() {},
         }
     }
 
-    /// Subscribe to `group_membership_changed` through the shared single-backend
-    /// `#543a` [`ListenHub`] multiplexer (zero additional `DB_DIRECT_DSN`
-    /// backend connection), invalidating the cache on subscribe and on every
-    /// [`ListenEvent::ResyncRequired`] reconnect/overflow event (#546a).
+    /// Register before returning so the first admission sees either a live
+    /// membership read or a cache maintained by the active subscription.
     pub async fn subscribe_listen_hub(
         self: Arc<Self>,
         hub: &ListenHub,
-        mut stop: tokio::sync::watch::Receiver<bool>,
+        stop: watch::Receiver<bool>,
     ) -> Result<tokio::task::JoinHandle<()>, ListenHubError> {
-        let mut sub = hub.subscribe(NOTIFY_CHANNEL).await?;
-        // Subscribe-before-refresh: clear any entries cached prior to subscription.
-        self.invalidate_all();
-        let handle = tokio::spawn(async move {
-            loop {
-                if *stop.borrow() {
-                    break;
+        let (sub, listening) = self.prepare_subscription(hub, &stop).await?;
+        Ok(tokio::spawn(self.run_subscription(sub, listening, stop)))
+    }
+
+    async fn prepare_subscription(
+        &self,
+        hub: &ListenHub,
+        stop: &watch::Receiver<bool>,
+    ) -> Result<(ListenSubscription, watch::Sender<bool>), ListenHubError> {
+        let (listening, state) = watch::channel(false);
+        {
+            let mut cache = self.lock();
+            cache.invalidate_all();
+            cache.subscription = Some(MembershipSubscription {
+                connection: hub.connection_epochs(),
+                listening: state,
+                stop: stop.clone(),
+                observed_epoch: None,
+            });
+        }
+        let sub = hub.subscribe(NOTIFY_CHANNEL).await?;
+        listening.send_replace(true);
+        Ok((sub, listening))
+    }
+
+    async fn run_subscription(
+        self: Arc<Self>,
+        mut sub: ListenSubscription,
+        _listening: watch::Sender<bool>,
+        mut stop: watch::Receiver<bool>,
+    ) {
+        while !*stop.borrow() {
+            tokio::select! {
+                changed = stop.changed() => {
+                    if changed.is_err() { break; }
                 }
-                tokio::select! {
-                    changed = stop.changed() => {
-                        if changed.is_err() || *stop.borrow() {
-                            break;
-                        }
-                    }
-                    event = sub.recv() => {
-                        let Some(event) = event else {
-                            break;
-                        };
-                        self.on_listen_event(event);
-                    }
-                }
+                event = sub.recv() => match event {
+                    Some(event) => self.on_listen_event(event),
+                    None => break,
+                },
             }
-        });
-        Ok(handle)
+        }
     }
 
     async fn listen_until<F: std::future::Future<Output = ()>>(
@@ -670,6 +712,38 @@ mod tests {
         assert!(cache.get(3, t0 + Duration::from_secs(4)).is_some());
         // After TTL, entries expire.
         assert!(cache.get(1, t0 + Duration::from_secs(61)).is_none());
+    }
+
+    #[test]
+    fn disconnected_reads_and_prior_connection_refills_cannot_seed_membership_cache() {
+        let (connection, epochs) = watch::channel(None);
+        let (_listener, listening) = watch::channel(true);
+        let (_stop, shutdown) = watch::channel(false);
+        let mut cache = LruCache::new(2, Duration::from_secs(60));
+        cache.subscription = Some(MembershipSubscription {
+            connection: epochs,
+            listening,
+            stop: shutdown,
+            observed_epoch: None,
+        });
+        let value = Arc::new(GroupMembership::default());
+        let offline_query = cache.usable_epoch();
+        assert!(offline_query.is_none());
+        connection.send_replace(Some(1));
+        cache.insert_if_current(offline_query, 1, value.clone());
+        assert_eq!(cache.len(), 0);
+
+        let first_connection = cache.usable_epoch();
+        cache.insert_if_current(first_connection, 1, value.clone());
+        assert_eq!(cache.len(), 1);
+        // A disconnect and reconnect can both complete between resolver calls.
+        connection.send_replace(None);
+        connection.send_replace(Some(2));
+        cache.insert_if_current(first_connection, 2, value.clone());
+        assert_eq!(cache.len(), 0);
+        let second_connection = cache.usable_epoch();
+        cache.insert_if_current(second_connection, 2, value);
+        assert_eq!(cache.len(), 1);
     }
 
     #[test]

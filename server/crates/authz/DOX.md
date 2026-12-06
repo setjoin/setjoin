@@ -481,7 +481,9 @@ public-only SM2 verification without `JWT_SECRET` or an SM2 private key.
   (`begin_pre_auth_read` / `run_pre_auth_read_contract`, exposed strictly on `PolicyGate`
   via `PolicyGate::with_tx_factory` and banned in `crates/domains/*`).
 - `GroupResolver::subscribe_listen_hub` subscribes to `group_membership_changed` over
-  `#543a`'s single-backend `ListenHub` (subscribe-before-refresh + `ResyncRequired` invalidation).
+  `#543a`'s single-backend `ListenHub`. It caches only while the membership listener
+  and its PostgreSQL connection are live. Disconnects, reconnects and listener shutdown
+  invalidate entries and fence in-flight cache fills. Offline reads use the request pool.
 
 ## Agent Access Door `ProtocolSurface::Agent` & `AgentPrincipal` (#719)
 

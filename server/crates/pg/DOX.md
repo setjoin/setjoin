@@ -491,6 +491,10 @@ never block other channels, never lose `ResyncRequired`, and never surface stale
 pre-watermark notifications; `UNLISTEN` errors transition cleanly to reconnect,
 and root `CancellationToken` cancellation tears down cleanly without `Drop::abort`.
 
+`ListenHub::connection_epochs` publishes the current connection epoch after active
+channels have re-subscribed and clears it on disconnect. Cache consumers can
+detect a reconnect even when they missed the intervening offline state.
+
 ### Wave 1.8 Phase `546a` foundation seams (#546)
 
 - **Unforgeable `ReducerWritesCoreAudit` proof:** `audit_write.sql` sets transaction-local
