@@ -400,7 +400,7 @@ async fn admitted_http_typing_crosses_native_peer_once_and_denies_foreign_users(
         "FEDERATION_LOCAL_DOMAIN" => Some("zulu.test".into()),
         "FEDERATION_CERT" => Some(cert.to_str().unwrap().into()),
         "FEDERATION_KEY" => Some(key.to_str().unwrap().into()),
-        "DB_DSN" => Some(db.dsn.clone()),
+        "DB_WORKER_DSN" => Some(db.worker_dsn().into()),
         "DB_DIRECT_DSN" => Some(db.direct.clone()),
         "GO_WORKERS_OFF" => Some("federation-service".into()),
         _ => None,
@@ -409,7 +409,7 @@ async fn admitted_http_typing_crosses_native_peer_once_and_denies_foreign_users(
     let typing = Arc::new(setjoin_gateway::federation_typing::Typing::new(
         runtime.service.clone(),
     ));
-    let exec = common::patient_exec(db.app.as_deref().unwrap_or(&db.dsn), 4)?;
+    let exec = common::patient_exec(db.app_dsn(), 4)?;
     let adapter = setjoin_gateway::chat_channels::ChannelRoute {
         tx_factory: crate::common::tx_factory_with(&exec, &None::<setjoin_pg::WorkerPool>),
         unfurl: None,

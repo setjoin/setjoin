@@ -349,7 +349,8 @@ async fn deploy_remote_fence_persists_mailboxless_admin_user_id() -> Result<(), 
             ("test-access".into(), "test-secret".into()),
         );
         let route = PlatformUpdatesRoute::new(exec, keys(), ISSUER.into())
-            .with_deploy(common::patient_worker(&db.dsn, 4)?, deploy)
+            .with_worker(common::patient_worker(&db.worker_dsn(), 4)?)
+            .with_deploy(common::patient_worker(&db.worker_dsn(), 4)?, deploy)
             .await;
 
         let bearer = format!("Bearer {}", token(admin, json!({"admin": true})));

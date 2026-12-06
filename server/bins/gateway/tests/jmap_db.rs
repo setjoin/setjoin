@@ -129,12 +129,13 @@ async fn env_with_denylist(
         Some(existing) => existing,
         None => common::loaded_denylist(db).await.unwrap(),
     };
+    let worker = setjoin_pg::WorkerPool::from_dsn(db.worker_dsn(), 2).unwrap();
     let route = JmapRoute(Arc::new({
         let __tx_app = exec.clone();
         JmapCommands {
-            tx_factory: crate::common::tx_factory_with(&__tx_app, &None::<setjoin_pg::WorkerPool>),
+            tx_factory: crate::common::tx_factory_with(&__tx_app, &Some(worker.clone())),
             services: None,
-            worker: None,
+            worker: Some(worker.clone()),
             denylist: Some(sessions.clone()),
             exec: __tx_app,
             keys: jwks.clone(),
@@ -142,7 +143,6 @@ async fn env_with_denylist(
         }
     }));
     let mut routes = RouteTable::proxy_all().with(route);
-    let worker = setjoin_pg::WorkerPool::from_dsn(db.worker_dsn(), 2).unwrap();
     let gate = Arc::new(
         setjoin_authz::policy_gate::PolicyGate::from_tx_factory(
             setjoin_authz::principals::TxFactory::without_listener(exec.clone(), Some(worker.admin_pool())),
@@ -1165,7 +1165,12 @@ db_case!(
         let took = t.elapsed();
         tx.rollback().await.unwrap();
         assert_eq!((status, hit), (503, false));
-        assert!(body.contains("service unavailable"), "{body}");
+        let doc: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(doc["title"], "Service Unavailable", "{body}");
+        assert_eq!(
+            doc["detail"], "Runtime access verification unavailable.",
+            "{body}"
+        );
         // The bound is 1 s in production; the DB-backed harness widens it for starved hosts.
         let bound = setjoin_authz::precheck_timeout() + std::time::Duration::from_secs(2);
         assert!(took < bound, "took {took:?}, bound {bound:?}");

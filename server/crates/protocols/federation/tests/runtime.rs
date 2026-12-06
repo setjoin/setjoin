@@ -19,7 +19,7 @@ async fn federation_activation_requires_sole_ownership_and_complete_static_confi
         ("FEDERATION_LOCAL_DOMAIN", " ZULU.TEST "),
         ("FEDERATION_CERT", cert.to_str().unwrap()),
         ("FEDERATION_KEY", key.to_str().unwrap()),
-        ("DB_DSN", "postgres://nobody@127.0.0.1:9/none"),
+        ("DB_WORKER_DSN", "postgres://worker@127.0.0.1:9/none"),
         ("DB_DIRECT_DSN", "postgres://nobody@127.0.0.1:9/none"),
     ];
     assert!(Runtime::prepare(None, &env(&[])).unwrap().is_none());
@@ -42,8 +42,8 @@ fn reaper_requires_both_worker_switches_even_without_a_listener() {
     assert!(reaper_from_env(&env(&pairs))
         .err()
         .unwrap()
-        .contains("DB_DSN"));
-    pairs.push(("DB_DSN", "postgres://nobody@127.0.0.1:9/none"));
+        .contains("DB_WORKER_DSN"));
+    pairs.push(("DB_WORKER_DSN", "postgres://worker@127.0.0.1:9/none"));
     assert!(reaper_from_env(&env(&pairs)).unwrap().is_some());
 }
 
@@ -93,7 +93,7 @@ async fn production_cache_reloads_authoritatively_and_revokes_live_delivery() {
             ("FEDERATION_LOCAL_DOMAIN", "zulu.test"),
             ("FEDERATION_CERT", cert.to_str().unwrap()),
             ("FEDERATION_KEY", key.to_str().unwrap()),
-            ("DB_DSN", &db.dsn),
+            ("DB_WORKER_DSN", db.worker_dsn()),
             ("DB_DIRECT_DSN", &db.direct),
             ("GO_WORKERS_OFF", "federation-service"),
         ]),
@@ -192,7 +192,7 @@ async fn invalid_leaf_material_leaves_only_federation_inert_like_go() {
             ("FEDERATION_CERT", "/no/fed2.crt"),
             ("FEDERATION_KEY", "/no/fed2.key"),
             ("GO_WORKERS_OFF", "federation-service"),
-            ("DB_DSN", "postgres://nobody@127.0.0.1:9/none"),
+            ("DB_WORKER_DSN", "postgres://worker@127.0.0.1:9/none"),
             ("DB_DIRECT_DSN", "postgres://nobody@127.0.0.1:9/none")
         ])
     )
@@ -275,7 +275,7 @@ async fn losing_only_notify_connection_preserves_the_last_go_feature_snapshot() 
             ("FEDERATION_LOCAL_DOMAIN", "zulu.test"),
             ("FEDERATION_CERT", cert.to_str().unwrap()),
             ("FEDERATION_KEY", key.to_str().unwrap()),
-            ("DB_DSN", &db.dsn),
+            ("DB_WORKER_DSN", db.worker_dsn()),
             ("DB_DIRECT_DSN", direct.as_str()),
             ("GO_WORKERS_OFF", "federation-service"),
         ]),

@@ -30,7 +30,10 @@ The recorded binary source is stored in every golden; the Rules, Templates,
 authentication and response dependencies were unchanged from that source.
 
 Each route has a changed-status mutant. Family faults suppress a real audit,
-introduce an extra mailbox-state bump, or expose the planted foreign rule.
+introduce an extra mailbox-state bump, or check the `no-tenant-filter` SQL
+mutant via `check_tenant_list_mutant` after the real route matches the scoped
+golden (verifying the narrow selector matches the normal response and the
+broad selector changes `/response/body` to expose the planted foreign rule).
 COMMIT wire cuts exercise absent and committed operations for personal rules,
 audited admin writes, retro scheduling, templates and visibility; the HTTP
 response must expose an ambiguous operation ID whose receipt resolves the

@@ -42,10 +42,10 @@ async fn activated_sockets_are_served_by_the_runtime_on_the_shared_gate() {
     let Some(db) = setjoin_conformance::harness::Db::for_case("smtp5-activation") else {
         return;
     };
-    let pool = setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).unwrap();
+    let pool = setjoin_pg::AppPool::from_dsn(db.app_dsn(), 4).unwrap();
     let gate = setjoin_threat::Gate::load(
         pool,
-        setjoin_threat::WorkerPools::from_dsn(&db.dsn).unwrap(),
+        setjoin_threat::WorkerPools::from_dsns(db.app_dsn(), Some(db.worker_dsn())).unwrap(),
         setjoin_threat::Config::default(),
         None,
     )
@@ -55,7 +55,8 @@ async fn activated_sockets_are_served_by_the_runtime_on_the_shared_gate() {
         .join("../../tests/conformance/directory-sync/ldap-fixture");
     let map: HashMap<String, String> = [
         ("GO_LISTENERS_OFF", "smtp,submission"),
-        ("DB_DSN", db.dsn.as_str()),
+        ("DB_DSN", db.app_dsn()),
+        ("DB_WORKER_DSN", db.worker_dsn()),
         ("S3_ACCESS_KEY", "fixture"),
         ("S3_SECRET_KEY", "fixture"),
         ("TLS_CERT", fixture.join("server.pem").to_str().unwrap()),
@@ -136,10 +137,10 @@ async fn disabled_admin_toggles_close_the_listeners() {
         .batch_execute("UPDATE feature_toggles SET enabled=false WHERE key IN ('feature.smtp_inbound','feature.smtp_submission')")
         .await
         .unwrap();
-    let pool = setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).unwrap();
+    let pool = setjoin_pg::AppPool::from_dsn(db.app_dsn(), 4).unwrap();
     let gate = setjoin_threat::Gate::load(
         pool,
-        setjoin_threat::WorkerPools::from_dsn(&db.dsn).unwrap(),
+        setjoin_threat::WorkerPools::from_dsns(db.app_dsn(), Some(db.worker_dsn())).unwrap(),
         setjoin_threat::Config::default(),
         None,
     )
@@ -151,7 +152,8 @@ async fn disabled_admin_toggles_close_the_listeners() {
     let gate = gate.unwrap();
     let map: HashMap<String, String> = [
         ("GO_LISTENERS_OFF", "smtp,submission"),
-        ("DB_DSN", db.dsn.as_str()),
+        ("DB_DSN", db.app_dsn()),
+        ("DB_WORKER_DSN", db.worker_dsn()),
         ("S3_ACCESS_KEY", "fixture"),
         ("S3_SECRET_KEY", "fixture"),
     ]
@@ -259,7 +261,7 @@ async fn live_config_changed_reloads_inbound_and_submission_switches() {
     let exec = setjoin_pg::AppPool::from_dsn(db.app_dsn(), 4).unwrap();
     let gate = setjoin_threat::Gate::load(
         exec,
-        setjoin_threat::WorkerPools::from_dsn(&db.dsn).unwrap(),
+        setjoin_threat::WorkerPools::from_dsns(db.app_dsn(), Some(db.worker_dsn())).unwrap(),
         setjoin_threat::Config::default(),
         None,
     )

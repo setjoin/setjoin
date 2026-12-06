@@ -1569,8 +1569,24 @@ async fn absent_registry_refuses_startup_as_go_does() -> Result<(), BoxError> {
     }
 }
 
+async fn assert_cold_denylist_boot_refusal(db: &Db, extra: &[(&str, String)]) {
+    let err = match Process::start_with(db, extra).await {
+        Ok(_) => panic!("gateway must refuse startup when initial session_revocations load fails"),
+        Err(err) => err,
+    };
+    let msg = err.to_string();
+    assert!(
+        msg.contains("gateway exited exit status: 1:"),
+        "expected exit status 1 on cold denylist boot refusal, got: {msg}"
+    );
+    assert!(
+        msg.contains("load initial session revocations: permission denied for table session_revocations"),
+        "expected initial session_revocations permission error, got: {msg}"
+    );
+}
+
 #[tokio::test]
-async fn cold_denylist_with_cae_matches_go() -> Result<(), BoxError> {
+async fn cold_denylist_with_cae_refuses_boot() -> Result<(), BoxError> {
     let _serial = SERIAL.lock().await;
     use futures_util::FutureExt;
     use setjoin_conformance::fixture;
@@ -1605,45 +1621,42 @@ async fn cold_denylist_with_cae_matches_go() -> Result<(), BoxError> {
             ("DB_WORKER_DSN", tmp_worker_dsn.clone()),
             ("RUST_WORKERS_ON", "session-denylist-refresh".into()),
         ];
-        let s3 = common::fake_upstream(|_| async { hyper::Response::new(full("")) }).await;
-        let go =
-            common::go_oracle::start_named_with_env(&db, s3, "gofree-authzdefer-oracle", &extra)
-                .await?;
-        let native = if record {
-            None
-        } else {
-            Some(Process::start_with(&db, &extra).await?)
-        };
-        let address = if let Some(go) = &go {
-            common::gateway(go.address, "", RouteTable::proxy_all()).await
-        } else {
-            native.as_ref().unwrap().address
-        };
-        let token = member_token(actor.user, false, &[], None);
-        let mut cases = serde_json::Map::new();
-        for (family, method, uri) in FAMILIES {
-            cases.insert(
-                (*family).into(),
-                observe(
-                    send(
-                        address,
-                        Request::builder()
-                            .method(*method)
-                            .uri(*uri)
-                            .header("host", "mail.test")
-                            .header("authorization", format!("Bearer {token}"))
-                            .header("x-request-id", "authzdefer-oracle")
-                            .body(full("{}"))
-                            .unwrap(),
+        if record {
+            let s3 = common::fake_upstream(|_| async { hyper::Response::new(full("")) }).await;
+            let go = common::go_oracle::start_named_with_env(
+                &db,
+                s3,
+                "gofree-authzdefer-oracle",
+                &extra,
+            )
+            .await?
+            .expect("go oracle required when GOFREE_RECORD_GO_BINARY is set");
+            let address = common::gateway(go.address, "", RouteTable::proxy_all()).await;
+            let token = member_token(actor.user, false, &[], None);
+            let mut cases = serde_json::Map::new();
+            for (family, method, uri) in FAMILIES {
+                cases.insert(
+                    (*family).into(),
+                    observe(
+                        send(
+                            address,
+                            Request::builder()
+                                .method(*method)
+                                .uri(*uri)
+                                .header("host", "mail.test")
+                                .header("authorization", format!("Bearer {token}"))
+                                .header("x-request-id", "authzdefer-oracle")
+                                .body(full("{}"))
+                                .unwrap(),
+                        )
+                        .await,
                     )
                     .await,
-                )
-                .await,
-            );
-        }
-        check_corpus("denylist-cold", record, cases)?;
-        if !record {
-            assert_zero_proxy(address).await?;
+                );
+            }
+            check_corpus("denylist-cold", record, cases)?;
+        } else {
+            assert_cold_denylist_boot_refusal(&db, &extra).await;
         }
         Ok::<_, BoxError>(())
     })
@@ -1664,10 +1677,10 @@ async fn cold_denylist_with_cae_matches_go() -> Result<(), BoxError> {
     }
 }
 
-/// #354 B0 + #762 unconditional CAE: unreadable durable revocation state leaves
-/// `SessionDenylist` unloaded and fails closed natively (401, no Go hop).
+/// W2 `PolicyRuntime` boot contract: native gateway refuses startup (exit 1)
+/// if loading initial `session_revocations` fails, independent of CAE.
 #[tokio::test]
-async fn unreadable_revocations_with_cae_off_is_503_without_go() -> Result<(), BoxError> {
+async fn unreadable_revocations_with_cae_off_refuses_boot() -> Result<(), BoxError> {
     let _serial = SERIAL.lock().await;
     use futures_util::FutureExt;
     use setjoin_conformance::fixture;
@@ -1713,24 +1726,7 @@ async fn unreadable_revocations_with_cae_off_is_503_without_go() -> Result<(), B
         drop(worker_client);
         let _ = worker_driver.await;
         let extra = vec![("DB_WORKER_DSN", tmp_worker_dsn.clone())];
-        let native = Process::start_with(&db, &extra).await?;
-        let token = member_token(actor.user, false, &[], None);
-        let response = send(
-            native.address,
-            Request::builder()
-                .method("GET")
-                .uri("/api/me/approvals")
-                .header("host", "mail.test")
-                .header("authorization", format!("Bearer {token}"))
-                .header("x-request-id", "authzdefer-rev503")
-                .body(full("{}"))
-                .unwrap(),
-        )
-        .await;
-        assert_eq!(response.status(), 401);
-        let body = String::from_utf8(body_bytes(response).await.to_vec())?;
-        assert!(body.contains("Session verification unavailable"), "{body}");
-        assert_zero_proxy(native.address).await?;
+        assert_cold_denylist_boot_refusal(&db, &extra).await;
         Ok::<_, BoxError>(())
     })
     .catch_unwind()

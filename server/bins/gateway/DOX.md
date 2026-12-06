@@ -704,10 +704,11 @@ and requires the total Go proxy counter to remain zero. F21 is the standalone
 identity process. Corpus: `tests/conformance/authz-defer/invalid.json`.
 
 A signature-valid session is also checked against `guest_account_status` on the
-worker credential before any native adapter or route budget. A claimed guest with
-no satellite row, or an inactive/expired satellite, gets Go's unchallenged 401;
-a failed/bounded-out satellite read gets the gate's 503. The guest mismatch corpus
-pins this distinction from RequireAuth's challenged 401 across all gateway families.
+actor-bound request pool before any native adapter or route budget. A claimed guest
+with no satellite row (verified on JMAP as well), or an inactive/expired satellite,
+gets Go's unchallenged 401; a failed/bounded-out satellite read gets the gate's
+503. The guest mismatch corpus pins this distinction from RequireAuth's challenged
+401 across all gateway families.
 
 The satellite belt also runs on public matched adapters: a live guest is hidden
 with Go's plain-text 404 while the guest program is OFF, regardless of the token's
@@ -754,15 +755,17 @@ Positive cached or durable session revocations answer Go's sorted-map
 `session_revoked` problem after route budgeting. The durable predicate uses the
 verified uid/iat/jti/fam only and covers every gateway family (`denylist.json`).
 
-Deployment startup validates the feature-registry singleton before listening,
-matching frozen Go's toggle initialization refusal. Cold/nil session denylist
-state answers the exact runtime 401 only with CAE enabled; positive revocations
-remain authoritative first. Process-local refresh runs in both languages during
-migration. Other CA/device runtime work remains owned by #405.
+Deployment startup validates the feature-registry singleton and loads initial
+`session_revocations` before listening, refusing native startup on failure
+independent of CAE. In direct HTTP gate evaluation, cold/nil session denylist
+state answers the exact runtime 401; positive revocations remain authoritative
+first. Process-local refresh runs in both languages during migration. Other
+CA/device runtime work remains owned by #405.
 
 Fault corpora cover a worker guest probe blocked beyond one second (503 and
 same-process recovery), unavailable JWKS (challenged 401), missing registry
-(startup refusal), and a permission-failed startup denylist (CAE cold 401).
+(startup refusal), and a permission-failed startup denylist (native startup
+refusal independent of CAE; Go corpus records CAE cold 401).
 The crypto profile corpus exercises ES256, SM2, and retired-HS256 signatures on every gateway
 family plus a member read: all profiles reject `authserver-hmac-1` (`401`), standard accepts ES256/ignores SM2, and configured hybrid/smx accept SM2.
 

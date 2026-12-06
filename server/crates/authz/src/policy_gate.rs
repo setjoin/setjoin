@@ -1215,7 +1215,7 @@ impl<K: KeySource + 'static> PolicyGate<K> {
                 true
             }
             None if verified.claimed_guest => {
-                if !surface.allows_guest() {
+                if surface != ProtocolSurface::Jmap && !surface.allows_guest() {
                     return Err(GateDenial::GuestRefused);
                 }
                 return Err(GateDenial::GuestInactive);
@@ -2676,7 +2676,7 @@ impl<K: KeySource + 'static> PolicyGate<K> {
                 true
             }
             None if claimed_guest => {
-                if !req.surface.allows_guest() {
+                if req.surface != ProtocolSurface::Jmap && !req.surface.allows_guest() {
                     return Err(GateDenial::GuestRefused);
                 }
                 return Err(GateDenial::GuestInactive);

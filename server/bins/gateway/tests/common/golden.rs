@@ -6,6 +6,9 @@
 //! golden at its own fixture by swapping the values Go wrote for the case's
 //! values, key by key; every other byte (key order, separators, escaping,
 //! the trailing newline) stays Go's.
+//!
+//! The tenant-list negative controls replay the normal scoped HTTP observation,
+//! then apply a PostgreSQL scope selector to rows from frozen two-account recordings.
 
 /// One replacement: the value after `"key":` (a JSON string, number or
 /// array, written in place without re-encoding).
@@ -63,3 +66,93 @@ pub const SET_INVALID: &str = include_str!("../golden/go-set-invalid.json");
 pub const SET_UPDATED: &str = include_str!("../golden/go-set-updated.json");
 pub const SET_NOTFOUND: &str = include_str!("../golden/go-set-notfound.json");
 pub const LIST_PAGE: &str = include_str!("../golden/go-list-1.json");
+
+#[derive(Clone, Copy)]
+pub enum TenantList {
+    Rules,
+    Devices,
+}
+
+/// All input rows come from a synthetic recording. The relation gives two users the
+/// same domain, so device scope can distinguish domain membership from row ownership.
+async fn select_fixture_rows(
+    db: &tokio_postgres::Client,
+    rows: &serde_json::Value,
+    family: TenantList,
+    broad: bool,
+) -> Result<Vec<serde_json::Value>, super::BoxError> {
+    let (field, scope) = match family {
+        TenantList::Rules => ("mailboxId", "mailbox A"),
+        TenantList::Devices => ("user_id", "domain A"),
+    };
+    let rows = rows.to_string();
+    db.query(
+        "WITH membership(principal, scope) AS (VALUES
+             ('<mailbox-actor>', 'mailbox A'), ('<mailbox-other>', 'mailbox B'),
+             ('<admin>', 'domain A'), ('<same-domain-peer>', 'domain A'), ('<other>', 'domain B'))
+         SELECT item::text FROM jsonb_array_elements($1::text::jsonb) WITH ORDINALITY AS t(item, pos)
+         JOIN membership ON principal = item->>($2::text)
+         WHERE $3::boolean OR scope = $4 ORDER BY pos",
+        &[&rows, &field, &broad, &scope],
+    ).await?.into_iter().map(|row| {
+        serde_json::from_str(row.get::<_, &str>(0)).map_err(Into::into)
+    }).collect()
+}
+
+pub async fn check_tenant_list_mutant(
+    db: &tokio_postgres::Client,
+    scoped_body: &str,
+    all_fixture: &str,
+    family: TenantList,
+) -> Result<(), super::BoxError> {
+    use serde_json::{json, Value as Json};
+    let actual: Json = serde_json::from_str(scoped_body)?;
+    let doc: Json = serde_json::from_str(all_fixture)?;
+    let recorded: Json = serde_json::from_str(
+        doc["observation"]["response"]["body"]
+            .as_str()
+            .ok_or("missing recorded body")?,
+    )?;
+    let fixture_rows = match family {
+        TenantList::Rules => &recorded,
+        TenantList::Devices => {
+            let peers = json!([{"user_id":"<same-domain-peer>"}, {"user_id":"<other>"}]);
+            assert_eq!(
+                select_fixture_rows(db, &peers, family, false).await?,
+                [peers[0].clone()]
+            );
+            &recorded["devices"]
+        }
+    };
+    let narrow = select_fixture_rows(db, fixture_rows, family, false).await?;
+    let broad = select_fixture_rows(db, fixture_rows, family, true).await?;
+    assert_eq!(
+        fixture_rows.as_array().ok_or("missing recorded list")?,
+        &broad
+    );
+    let is_other = |row: &Json| match family {
+        TenantList::Rules => {
+            row["id"] == 961002
+                && row["name"] == "Other rule"
+                && row["mailboxId"] == "<mailbox-other>"
+        }
+        TenantList::Devices => {
+            row["device_id"] == "00000000-0000-4000-8000-00000000d002"
+                && row["user_id"] == "<other>"
+        }
+    };
+    assert_eq!(broad.iter().filter(|row| is_other(row)).count(), 1);
+    assert!(broad.iter().filter(|row| !is_other(row)).eq(narrow.iter()));
+    let body = |rows: Vec<Json>| match family {
+        TenantList::Rules => Json::Array(rows),
+        TenantList::Devices => json!({"total":rows.len(),"devices":rows}),
+    };
+    let observation = |body: Json| json!({"response":{"body":body}});
+    let expected = observation(actual);
+    setjoin_conformance::golden::compare(&expected, &observation(body(narrow)))?;
+    let diff = setjoin_conformance::golden::compare(&expected, &observation(body(broad)))
+        .err()
+        .ok_or("the scope mutant matched the ordinary response")?;
+    assert!(diff.contains("/response/body"), "{diff}");
+    Ok(())
+}

@@ -21,8 +21,12 @@ REQUIRE_DB=1 cargo test --locked -p setjoin-gateway --test devices_startup -- --
 ```
 
 Replay sets no Go upstream and asserts the F07 proxy counter stays zero. Eleven
-HTTP status mutants and four real database mutants (tenant predicate, audit,
-notify, duplicate event) must be rejected. Startup tests run the executable with
+HTTP status mutants, three database trigger/function mutants (audit, notify,
+duplicate event), and the tenant-predicate mutant (`no-tenant-filter`) must be
+rejected. `no-tenant-filter` runs the genuine DB-backed scoped route against the
+pristine two-tenant golden first and then verifies the PG tenant predicate on
+immutable synthetic records without secret, role, or schema/`search_path`
+manipulation. Startup tests run the executable with
 the bundled inventory, global kill switch and per-route rollback; later F07
 slices still forward to Go.
 
@@ -41,14 +45,14 @@ the live grant's domain scope. The lockdown console and policy reads are
 org-wide even for domain-scoped administrators. Read routes without validated
 query fields record ignored malformed input or a permission denial. Policy
 create/update/delete/reorder each record repeated calls, including duplicate
-create and missing-after-delete behavior. The two `transition_rls*` cases keep
-`setjoin_app`: Go's missing user GUC makes even an admin's own-device transition
-fail with 500 and no committed effects. Rust preserves this through an
-invoker-rights scope wrapper. Explicit `foreign-target` cases use a domain-scoped
-administrator against another domain's user/device; the lockdown console allows
-them in Go, including mutation. These replace own-target `foreign` fixtures as
-the catalog's cross-domain cases; the original immutable recordings remain.
-No accepted divergences.
+create and missing-after-delete behavior. Both native `transition_rls` cases use
+the app and worker roles under FORCE RLS. The frozen Go requests failed with
+500. Since #645, an authorized administrator can approve their own enrolled
+device and revoke an approved device within their reach. The latter case uses
+the independent successful revoke recording to verify the response, committed
+device state, audit, enrollment event and revocation notification. The
+`secfix5` suite exercises the production denial for a scoped administrator
+targeting another domain.
 
 SQL seam: `rust_mdm_policy.pg`, `rust_device_enroll_transition.pg` and the existing
 device lifecycle/wipe/RLS suites. MAM (#311), offline and MDM notify (#312), and

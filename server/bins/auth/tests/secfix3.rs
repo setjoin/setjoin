@@ -18,6 +18,8 @@ struct Env {
     c: Client,
     secret: String,
     pool: setjoin_pg::AppPool,
+    worker: setjoin_pg::AdminWorkerPool,
+    worker_dsn: String,
 }
 async fn env(case: &str) -> Option<Env> {
     let db = Db::for_case(case)?;
@@ -34,10 +36,14 @@ async fn env(case: &str) -> Option<Env> {
     ))
     .unwrap();
     let pool = setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).unwrap();
+    let worker_dsn = db.worker_dsn().to_owned();
+    let worker = setjoin_pg::AdminWorkerPool::from_dsn(&worker_dsn, 4).unwrap();
     Some(Env {
         c,
         secret: f["secret"].as_str().unwrap().into(),
         pool,
+        worker,
+        worker_dsn,
     })
 }
 fn now() -> i64 {
@@ -66,11 +72,10 @@ async fn send(server: &AuthServer, req: Request<setjoin_auth::Body>) -> (u16, St
 }
 async fn server(e: &Env, dsn: Option<&str>) -> AuthServer {
     let mut cfg = Config::for_secret(e.secret.clone());
-    cfg.worker_dsn = None;
-    if let Some(d) = dsn {
-        cfg.dsn = d.into();
-    }
-    AuthServer::load(e.pool.clone(), cfg).await.unwrap()
+    cfg.worker_dsn = Some(dsn.unwrap_or(&e.worker_dsn).into());
+    AuthServer::load_shared(e.pool.clone(), Some(e.worker.clone()), cfg, false)
+        .await
+        .unwrap()
 }
 fn post(
     path: &str,
