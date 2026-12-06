@@ -369,16 +369,6 @@
             "target": "suite_jmap_family",
             "test": "jmap_family_377::continuity_get_suspended"
           }
-        },
-        {
-          "kind": "disabled",
-          "golden": "server/tests/conformance/jmap/families/continuity/continuity-get-disabled.json",
-          "row_golden": "server/tests/conformance/jmap/families/continuity/continuity-get-disabled-row-effects.json",
-          "replay": {
-            "package": "setjoin-gateway",
-            "target": "suite_jmap_family",
-            "test": "jmap_family_377::continuity_get_disabled"
-          }
         }
       ],
       "mutant": {
@@ -521,16 +511,6 @@
             "package": "setjoin-gateway",
             "target": "suite_jmap_family",
             "test": "jmap_family_377::continuity_present_suspended"
-          }
-        },
-        {
-          "kind": "disabled",
-          "golden": "server/tests/conformance/jmap/families/continuity/continuity-present-disabled.json",
-          "row_golden": "server/tests/conformance/jmap/families/continuity/continuity-present-disabled-row-effects.json",
-          "replay": {
-            "package": "setjoin-gateway",
-            "target": "suite_jmap_family",
-            "test": "jmap_family_377::continuity_present_disabled"
           }
         }
       ],
