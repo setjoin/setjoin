@@ -540,10 +540,9 @@ pub async fn run_with_options(
                 .with_drain_timeout(sup_drain)
                 .with_worker_pool(options.worker_pool.clone());
             Some(crate::supervisor::WorkerSupervisor::boot(sup_cfg).await?)
-        } else if (options.use_schedule_leases
-            && requested_cron_tasks(&configured_workers, work_queue.is_some())
-                .next()
-                .is_some())
+        } else if requested_cron_tasks(&configured_workers, work_queue.is_some())
+            .next()
+            .is_some()
             || recovery_cleanup_store.is_some()
             || chat_unfurl_reap_supervised
             || !settings.string("db.dsn").is_empty()
