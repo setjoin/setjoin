@@ -23,9 +23,9 @@ use setjoin_conformance::{fixture, harness::Db};
 use setjoin_gateway::{
     caldav::CalDavRoute,
     carddav::CardDavRoute,
-    dav_auth::DavBasicAuth,
+    dav_auth::{DavBasicAuth, ThreatBridge},
     drive_native::NativeTokenRoute,
-    runtime_access::{RuntimeAccess, RuntimeGate},
+    http_gate::{GatewayGuestAllowlist, PolicyGateHttpAdapter},
     Config, Gateway, RouteTable, TrustedProxies,
 };
 use setjoin_pg::AppPool;
@@ -497,38 +497,63 @@ async fn spawn_dav_gateway(
 ) -> Result<RunningServer, BoxError> {
     let worker_exec = setjoin_pg::WorkerPool::from_dsn(&db.dsn, 4).map_err(|e| e.0)?;
     let tx_factory = common::tx_factory(exec, Some(&worker_exec));
-    let worker_db = setjoin_pg::WorkerPool::from_dsn(db.worker_dsn(), 4)?;
-    let runtime = Arc::new(
-        RuntimeAccess::new(exec.clone(), keys.clone(), "mailserver".into())
-            .with_workers(worker_db)
-            .with_direct(db.direct.clone())
-            .with_device_secret(drive_secret.as_bytes().to_vec(), CryptoProfile::Standard),
+    let worker_db = setjoin_pg::WorkerPool::from_dsn(db.worker_dsn(), 2).map_err(|e| e.0)?;
+    let denylist = Arc::new(setjoin_authz::session_denylist::SessionDenylist::new(
+        worker_db.admin_pool(),
+    ));
+    denylist.refresh_once().await?;
+    let resolver = Arc::new(
+        setjoin_authz::device::DeviceResolver::new(
+            exec.clone(),
+            drive_secret.as_bytes().to_vec(),
+            CryptoProfile::Standard,
+        )
+        .with_worker(worker_db.admin_pool()),
     );
-    runtime.initialize().await;
+    let mut gate = setjoin_authz::policy_gate::PolicyGate::from_tx_factory(
+        tx_factory.clone(),
+        keys.clone(),
+        "mailserver",
+    )
+    .with_threat(Arc::new(ThreatBridge(threat.clone())))
+    .with_denylist(denylist)
+    .with_device_resolver(resolver)
+    .with_guest_allowlist(Arc::new(GatewayGuestAllowlist));
+    if let Some(ch) = &chain {
+        gate = gate.with_auth_chain(ch.clone());
+    }
+    if let Some(k) = &kerberos {
+        gate = gate.with_kerberos(k.clone());
+    }
+    let gate = Arc::new(gate);
+    gate.engine().initialize().await;
 
     let basic = DavBasicAuth {
         chain,
         password_cache: Arc::new(setjoin_authz::basic::PasswordCache::new()),
         threat: Some(threat),
-        runtime: Some(runtime.clone()),
+        runtime: None,
         kerberos,
     };
     let caldav = CalDavRoute::new(exec.clone(), keys.clone(), "mailserver".into())
         .await
         .with_tx_factory(tx_factory.clone())
-        .with_basic_auth(basic.clone());
+        .with_basic_auth(basic.clone())
+        .with_policy_gate(gate.clone());
     let carddav = CardDavRoute::new(exec.clone(), keys.clone(), "mailserver".into())
         .with_tx_factory(tx_factory.clone())
-        .with_basic_auth(basic.clone());
+        .with_basic_auth(basic.clone())
+        .with_policy_gate(gate.clone());
     let drive = NativeTokenRoute::new(exec.clone(), keys, "mailserver".into(), Some(drive_secret))
         .with_tx_factory(tx_factory)
-        .with_basic_auth(basic);
+        .with_basic_auth(basic)
+        .with_policy_gate(gate.clone());
 
     let routes = RouteTable::proxy_all()
         .with(caldav)
         .with(carddav)
         .with(drive)
-        .with_runtime(runtime);
+        .with_policy_gate(PolicyGateHttpAdapter::new(gate));
     let upstream = go_upstream
         .map(|a| format!("http://{a}").parse())
         .transpose()?;
@@ -1141,7 +1166,7 @@ async fn dav_and_drive_negotiate_native_auth_threat_and_runtime_gates() -> Resul
         // 11. Real setjoin_threat::Gate: 1x rate_limit_counters burn + ip: lockout escalation
         set_runtime_flags(&owner, &[]).await?;
         owner
-            .execute("DELETE FROM rate_limit_counters WHERE key='auth:http:127.0.0.1'", &[])
+            .execute("DELETE FROM rate_limit_counters WHERE key='auth:caldav:127.0.0.1'", &[])
             .await?;
         owner
             .execute(
@@ -1188,7 +1213,7 @@ async fn dav_and_drive_negotiate_native_auth_threat_and_runtime_gates() -> Resul
         assert_eq!(st, 200);
         let rl_count: i32 = owner
             .query_one(
-                "SELECT count FROM rate_limit_counters WHERE key='auth:http:127.0.0.1'",
+                "SELECT count FROM rate_limit_counters WHERE key='auth:caldav:127.0.0.1'",
                 &[],
             )
             .await?

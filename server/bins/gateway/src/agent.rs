@@ -71,7 +71,7 @@ pub struct AgentRoute<K: KeySource + 'static> {
     pub keys: Arc<K>,
     pub issuer: String,
     pub production: bool,
-    pub denylist: Option<Arc<crate::workers::SessionDenylist>>,
+    pub denylist: Option<Arc<dyn DenylistView>>,
     pub auth_authority: Option<Arc<dyn AuthAuthority>>,
     pub drive_store: Option<Arc<crate::recovery_worker::S3Store>>,
 }
@@ -141,22 +141,6 @@ impl DriveBlobWriter for GatewayDriveBlobReader {
     }
 }
 
-struct AgentDenylistBridge(Arc<crate::workers::SessionDenylist>);
-
-impl DenylistView for AgentDenylistBridge {
-    fn loaded(&self) -> bool {
-        self.0.loaded()
-    }
-    fn is_revoked(&self, user_id: i64, jti: &str, family: &str, issued_at: i64) -> bool {
-        self.0.is_revoked(
-            user_id,
-            jti,
-            family,
-            jiff::Timestamp::from_second(issued_at).unwrap_or(jiff::Timestamp::UNIX_EPOCH),
-        )
-    }
-}
-
 fn is_agent_surface_path(path: &str) -> bool {
     path == "/mcp"
         || path == "/api/v1/agent/me"
@@ -179,6 +163,10 @@ fn is_public_oauth_or_discovery_path(path: &str) -> bool {
 }
 
 impl<K: KeySource + 'static> Intercept for AgentRoute<K> {
+    fn owns_policy_gate(&self, req: &Request<Body>) -> bool {
+        is_agent_surface_path(req.uri().path())
+    }
+
     fn skips_outer_guest_belt(&self, req: &Request<Body>) -> bool {
         let p = req.uri().path();
         is_agent_surface_path(p) || is_public_oauth_or_discovery_path(p)
@@ -500,7 +488,7 @@ impl<K: KeySource + 'static> Intercept for AgentRoute<K> {
                     let mut gate =
                         PolicyGate::from_tx_factory(tx.clone(), keys.clone(), issuer.clone());
                     if let Some(dl) = denylist.clone() {
-                        gate = gate.with_denylist(Arc::new(AgentDenylistBridge(dl)));
+                        gate = gate.with_denylist(dl);
                     }
                     let allowed_host = req
                         .headers()
@@ -1243,7 +1231,7 @@ async fn handle_agent_surface<K: KeySource + 'static>(
     keys: Arc<K>,
     issuer: String,
     production: bool,
-    denylist: Option<Arc<crate::workers::SessionDenylist>>,
+    denylist: Option<Arc<dyn DenylistView>>,
     drive_store: Option<Arc<crate::recovery_worker::S3Store>>,
     mut req: Request<Body>,
     ctx: RequestContext,
@@ -1254,7 +1242,7 @@ async fn handle_agent_surface<K: KeySource + 'static>(
 ) -> Response<Body> {
     let mut gate = PolicyGate::from_tx_factory(tx.clone(), keys, issuer);
     if let Some(dl) = denylist {
-        gate = gate.with_denylist(Arc::new(AgentDenylistBridge(dl)));
+        gate = gate.with_denylist(dl);
     }
 
     let raw_token = extract_bearer_token(req.headers()).unwrap_or("");

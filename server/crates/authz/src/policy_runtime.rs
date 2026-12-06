@@ -233,9 +233,26 @@ impl<K: KeySource + 'static> PolicyRuntime<K> {
             app_pool = app_pool.with_effect_concurrency(limit);
         }
 
-        let groups = Arc::new(GroupResolver::new(app_pool.clone()));
-        let tx_factory =
-            TxFactory::with_admin_pool(app_pool.clone(), admin_pool.clone(), groups.clone());
+        Self::build_with_pools(config, app_pool, admin_pool, keys, existing_hub, stop).await
+    }
+
+    /// Build [`PolicyRuntime`] reusing caller-supplied `AppPool` and `AdminWorkerPool`
+    /// instances instead of opening duplicate connection pools.
+    pub async fn build_with_pools(
+        config: PolicyRuntimeConfig,
+        app_pool: AppPool,
+        admin_pool: AdminWorkerPool,
+        keys: Arc<K>,
+        existing_hub: Option<ListenHub>,
+        stop: watch::Receiver<bool>,
+    ) -> Result<Self, String> {
+        let tx_factory = if existing_hub.is_some() || config.direct_dsn.is_some() {
+            let groups = Arc::new(GroupResolver::new(app_pool.clone()));
+            TxFactory::with_admin_pool(app_pool.clone(), admin_pool.clone(), groups)
+        } else {
+            TxFactory::without_listener(app_pool.clone(), Some(admin_pool.clone()))
+        };
+        let groups = tx_factory.group_resolver().clone();
         let engine = Arc::new(Engine::with_group_resolver(
             app_pool.clone(),
             groups.clone(),
@@ -442,6 +459,21 @@ impl<K: KeySource + 'static> PolicyRuntime<K> {
             }
         }
     }
+}
+
+/// Run a 1-RTT `BEGIN READ ONLY` pre-authentication / org-policy query via
+/// `AdminWorkerPool::run_pre_auth_read_pipelined` (`DB_WORKER_DSN` / `setjoin_worker`).
+pub async fn pre_auth_read(
+    pool: Option<&AdminWorkerPool>,
+    sql: &'static str,
+    params: &[setjoin_pg::Param<'_>],
+) -> Result<Vec<setjoin_pg::Row>, setjoin_pg::StatementFailure> {
+    let admin_pool = pool.ok_or_else(|| setjoin_pg::StatementFailure {
+        sqlstate: None,
+        message: "AdminWorkerPool unavailable".into(),
+        hint: None,
+    })?;
+    admin_pool.run_pre_auth_read_pipelined(sql, params).await
 }
 
 async fn stopped(mut stop: watch::Receiver<bool>) {

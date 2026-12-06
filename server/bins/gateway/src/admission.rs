@@ -229,7 +229,7 @@ pub(crate) fn not_found(headers: &HeaderMap, identity: &ClientIdentity) -> Respo
 }
 
 /// Native data mirrors every rule of frozen Go's guest allowlist.
-fn guest_allowed(method: &Method, path: &str) -> bool {
+pub(crate) fn guest_allowed(method: &Method, path: &str) -> bool {
     struct Rule {
         method: &'static str,
         kind: &'static str,

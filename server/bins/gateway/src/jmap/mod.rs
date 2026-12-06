@@ -185,7 +185,7 @@ pub struct JmapCommands<K: KeySource = jwks::Jwks> {
     /// Go's `JWT_ISSUER` (default `mailserver`).
     pub issuer: String,
     /// Optional process-local worker mirror; absence retains per-request DB admission.
-    pub denylist: Option<Arc<crate::workers::SessionDenylist>>,
+    pub denylist: Option<Arc<setjoin_authz::session_denylist::SessionDenylist>>,
     pub tx_factory: setjoin_authz::principals::TxFactory,
 }
 
@@ -400,6 +400,34 @@ impl<K: KeySource> JmapCommands<K> {
         ctx: &RequestContext,
         scope: crate::deny::Scope,
     ) -> Result<(Request<Body>, setjoin_authz::Authorized), Response<Body>> {
+        if let Some(admission) = req
+            .extensions()
+            .get::<setjoin_authz::policy_gate::GateAdmission>()
+            .cloned()
+        {
+            if scope == crate::deny::Scope::Member && admission.is_guest() {
+                return Err(crate::deny::native(
+                    crate::deny::Refusal::Guest,
+                    req.headers(),
+                    ctx,
+                ));
+            }
+            let authorized = match admission
+                .to_authorized(self.tx_factory.app_pool(), false)
+                .await
+            {
+                Ok(auth) => auth,
+                Err(_) => {
+                    return Err(crate::admission::problem(
+                        req.headers(),
+                        &ctx.identity,
+                        503,
+                        "service unavailable",
+                    ));
+                }
+            };
+            return Ok((req, authorized));
+        }
         let authorized =
             match crate::deny::admit(&self.exec, &self.keys, &self.issuer, &req, scope).await {
                 Ok(authorized) => authorized,
@@ -426,34 +454,6 @@ impl<K: KeySource> JmapCommands<K> {
                     req.headers(),
                     ctx,
                 ));
-            }
-            if !denylist.loaded() {
-                let cae = tokio::time::timeout(
-                    PRECHECK_TIMEOUT,
-                    self.exec.run_public_read_pipelined(
-                        "SELECT coalesce((SELECT enabled FROM feature_toggles WHERE key='feature.cae_runtime'),false)",
-                        &[],
-                    ),
-                )
-                .await;
-                match cae {
-                    Ok(Ok(rows)) if rows.first().is_some_and(|r| r.get::<_, bool>(0)) => {
-                        return Err(crate::admission::revoked_problem(
-                            req.headers(),
-                            &ctx.identity,
-                            "Session verification unavailable — re-authenticate.",
-                        ));
-                    }
-                    Ok(Ok(_)) => {}
-                    _ => {
-                        return Err(crate::admission::problem(
-                            req.headers(),
-                            &ctx.identity,
-                            503,
-                            "service unavailable",
-                        ));
-                    }
-                }
             }
         }
         Ok((req, authorized))

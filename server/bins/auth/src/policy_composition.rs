@@ -181,21 +181,6 @@ impl<K: KeySource + 'static> PolicyRuntime<K> {
     }
 }
 
-/// Run a 1-RTT `BEGIN READ ONLY` pre-authentication / org-policy query via
-/// `AdminWorkerPool::run_pre_auth_read_pipelined` (`DB_WORKER_DSN` / `setjoin_worker`).
-pub(crate) async fn pre_auth_read(
-    pool: Option<&setjoin_pg::AdminWorkerPool>,
-    sql: &'static str,
-    params: &[setjoin_pg::Param<'_>],
-) -> Result<Vec<setjoin_pg::Row>, setjoin_pg::StatementFailure> {
-    let admin_pool = pool.ok_or_else(|| setjoin_pg::StatementFailure {
-        sqlstate: None,
-        message: "AdminWorkerPool unavailable".into(),
-        hint: None,
-    })?;
-    admin_pool.run_pre_auth_read_pipelined(sql, params).await
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

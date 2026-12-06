@@ -141,15 +141,22 @@ async fn env(db: &Db) -> Env {
             issuer: "mailserver".into(),
         }
     }));
-    let worker_db = setjoin_pg::WorkerPool::from_dsn(db.worker_dsn(), 4).unwrap();
-    let runtime = setjoin_gateway::runtime_access::RuntimeAccess::new(
-        exec.clone(),
-        jwks,
-        "mailserver".into(),
-    )
-    .with_workers(worker_db)
-    .with_direct(db.direct.clone());
-    let routes = RouteTable::proxy_all().with(route).with_runtime(runtime);
+    let worker_db = setjoin_pg::WorkerPool::from_dsn(db.worker_dsn(), 2).unwrap();
+    let gate = Arc::new(
+        setjoin_authz::policy_gate::PolicyGate::from_tx_factory(
+            setjoin_authz::principals::TxFactory::without_listener(
+                exec.clone(),
+                Some(worker_db.admin_pool()),
+            ),
+            jwks,
+            "mailserver",
+        )
+        .with_guest_allowlist(Arc::new(setjoin_gateway::http_gate::GatewayGuestAllowlist)),
+    );
+    gate.engine().initialize().await;
+    let routes = RouteTable::proxy_all()
+        .with(route)
+        .with_policy_gate(setjoin_gateway::http_gate::PolicyGateHttpAdapter::new(gate));
     let gateway = common::gateway_limited(
         upstream,
         routes,

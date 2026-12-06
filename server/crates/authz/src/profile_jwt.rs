@@ -12,6 +12,7 @@ use sm3::{Digest, Sm3};
 pub const DRIVE_NATIVE_KID: &str = "mailserver-drive-native-1";
 pub const SM2_KID: &str = "authserver-sm2-1";
 
+#[derive(Clone)]
 pub struct ProfileKeys {
     drive_native_hmac: Option<hmac::Key>,
     sm2: Option<VerifyingKey>,

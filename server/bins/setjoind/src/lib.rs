@@ -390,10 +390,16 @@ async fn init_in_process_auth(
     let tls_key = config.tls_key.clone();
 
     let server = Arc::new(
-        AuthServer::load_shared(app_pool, Some(admin_pool), config, unified_with_http)
-            .await?
-            .with_gate(gate.clone())
-            .with_boot_posture(boot_posture),
+        AuthServer::load_shared_with_hub(
+            app_pool,
+            Some(admin_pool),
+            config,
+            unified_with_http,
+            listen_hub.cloned(),
+        )
+        .await?
+        .with_gate(gate.clone())
+        .with_boot_posture(boot_posture),
     );
     let (saml_listener, rp_listener, ca_listener) = match listen_hub {
         Some(hub) => (

@@ -184,6 +184,24 @@ fn body_cap() -> usize {
         1 << 20
     }
 }
+/// Shared `KeySource` combining `setjoin-auth`'s rotating ES256 [`KeySet`] with
+/// optional SM2 profile keys for [`setjoin_authz::policy_runtime::PolicyRuntime`].
+#[derive(Clone)]
+pub struct AuthKeySource {
+    pub keys: Arc<setjoin_authz::signing_keys::KeySet>,
+    pub profile: Option<setjoin_authz::profile_jwt::ProfileKeys>,
+}
+
+impl setjoin_authz::token::KeySource for AuthKeySource {
+    fn profile_keys(&self) -> Option<&setjoin_authz::profile_jwt::ProfileKeys> {
+        self.profile.as_ref()
+    }
+
+    async fn key(&self, kid: &str) -> Option<setjoin_authz::es256::VerifyingKey> {
+        setjoin_authz::token::KeySource::key(self.keys.as_ref(), kid).await
+    }
+}
+
 pub struct AuthServer {
     saml: Option<Arc<setjoin_identity::saml::Registry>>,
     rp: Option<Arc<setjoin_identity::rp::Registry>>,
@@ -199,6 +217,8 @@ pub struct AuthServer {
     /// device check-in parity).
     app_db: setjoin_pg::AuthDb,
     pre_auth_pool: Option<setjoin_pg::AdminWorkerPool>,
+    policy_runtime: Option<Arc<setjoin_authz::policy_runtime::PolicyRuntime<AuthKeySource>>>,
+    _policy_stop: Option<tokio::sync::watch::Sender<bool>>,
     device_resolver: setjoin_authz::device::DeviceResolver,
     keys: Option<Arc<setjoin_authz::signing_keys::KeySet>>,
     legacy: Option<setjoin_authz::profile_jwt::ProfileKeys>,
@@ -216,7 +236,7 @@ pub struct AuthServer {
     /// answer 503 without one.
     gate: Option<Arc<setjoin_threat::Gate>>,
     /// Fallback CA policy engine when `ThreatGate` is absent (#351).
-    ca_engine: setjoin_authz::policy::eval::Engine,
+    ca_engine: Arc<setjoin_authz::policy::eval::Engine>,
     /// Captcha tokens already accepted by this process (#349 single-use).
     captcha_used: captcha::UsedSet,
     /// True when running in-process alongside `http` inside `setjoind` (#543).
@@ -320,7 +340,7 @@ impl AuthServer {
             Vec::new(),
             setjoin_config_secret::CryptoProfile::Standard,
         );
-        let ca_engine = setjoin_authz::policy::eval::Engine::new(app_pool.clone());
+        let ca_engine = Arc::new(setjoin_authz::policy::eval::Engine::new(app_pool.clone()));
         Self {
             saml: None,
             rp: None,
@@ -332,6 +352,8 @@ impl AuthServer {
             auth_db,
             app_db,
             pre_auth_pool,
+            policy_runtime: None,
+            _policy_stop: None,
             device_resolver,
             keys: None,
             legacy: None,
@@ -373,6 +395,25 @@ impl AuthServer {
     pub fn app_pool(&self) -> &setjoin_pg::AppPool {
         &self.app_pool
     }
+
+    /// Unified [`setjoin_authz::policy_runtime::PolicyRuntime`] when loaded with
+    /// an `AdminWorkerPool` (#679).
+    pub fn policy_runtime(
+        &self,
+    ) -> Option<&Arc<setjoin_authz::policy_runtime::PolicyRuntime<AuthKeySource>>> {
+        self.policy_runtime.as_ref()
+    }
+
+    /// Unified [`setjoin_authz::policy_gate::PolicyGate`] constructed from the
+    /// shared `PolicyRuntime` when loaded with an `AdminWorkerPool` (#679).
+    pub fn policy_gate(
+        &self,
+    ) -> Option<&Arc<setjoin_authz::policy_gate::PolicyGate<AuthKeySource>>> {
+        self.policy_runtime
+            .as_ref()
+            .map(|runtime| runtime.policy_gate())
+    }
+
     pub async fn load(app_pool: setjoin_pg::AppPool, config: Config) -> Result<Self, String> {
         setjoin_tls::install_default_provider();
         Self::load_with_rp_http(
@@ -389,8 +430,19 @@ impl AuthServer {
         config: Config,
         unified: bool,
     ) -> Result<Self, String> {
+        Self::load_shared_with_hub(app_pool, admin_pool, config, unified, None).await
+    }
+
+    /// Subscribe the policy runtime before the server starts admitting requests.
+    pub async fn load_shared_with_hub(
+        app_pool: setjoin_pg::AppPool,
+        admin_pool: Option<setjoin_pg::AdminWorkerPool>,
+        config: Config,
+        unified: bool,
+        hub: Option<setjoin_pg::ListenHub>,
+    ) -> Result<Self, String> {
         let http = Arc::new(setjoin_identity::rp::SafeHttp::new()?);
-        boxed(|| Self::load_inner(app_pool, admin_pool, config, http, unified)).await
+        boxed(|| Self::load_inner(app_pool, admin_pool, config, http, unified, hub)).await
     }
     /// Embedding boundary for external IdP HTTPS only; it carries no identity authority.
     pub async fn load_with_rp_http(
@@ -399,7 +451,7 @@ impl AuthServer {
         http: Arc<dyn setjoin_identity::rp::Http>,
     ) -> Result<Self, String> {
         setjoin_tls::install_default_provider();
-        boxed(|| Self::load_inner(app_pool, None, config, http, false)).await
+        boxed(|| Self::load_inner(app_pool, None, config, http, false, None)).await
     }
     async fn load_inner(
         app_pool: setjoin_pg::AppPool,
@@ -407,6 +459,7 @@ impl AuthServer {
         config: Config,
         http: Arc<dyn setjoin_identity::rp::Http>,
         unified: bool,
+        hub: Option<setjoin_pg::ListenHub>,
     ) -> Result<Self, String> {
         if config.secret.is_empty() || config.issuer.is_empty() {
             return Err("JWT secret and issuer required".into());
@@ -579,8 +632,42 @@ impl AuthServer {
         } else {
             None
         };
-        let ca_engine = setjoin_authz::policy::eval::Engine::new(app_pool.clone());
-        ca_engine.initialize().await;
+        let keys_arc = Arc::new(keys);
+        let (policy_stop, pr_stop_rx) = tokio::sync::watch::channel(false);
+        let (policy_runtime, ca_engine) = match &pre_auth_pool {
+            Some(admin) => {
+                let mut pr_cfg = setjoin_authz::policy_runtime::PolicyRuntimeConfig::new(
+                    &config.dsn,
+                    config.worker_dsn.as_deref().unwrap_or(""),
+                    &config.issuer,
+                )
+                .with_direct_dsn(&config.direct_dsn)
+                .with_managed_auth_chain(false)
+                .with_device_secret(config.secret.as_bytes().to_vec(), config.profile);
+                if let Some(ref geo_db) = geo {
+                    pr_cfg = pr_cfg.with_geo(geo_db.clone());
+                }
+                let runtime = setjoin_authz::policy_runtime::PolicyRuntime::build_with_pools(
+                    pr_cfg,
+                    app_pool.clone(),
+                    admin.clone(),
+                    Arc::new(AuthKeySource {
+                        keys: Arc::clone(&keys_arc),
+                        profile: legacy.clone(),
+                    }),
+                    hub,
+                    pr_stop_rx,
+                )
+                .await?;
+                let engine = runtime.engine().clone();
+                (Some(Arc::new(runtime)), engine)
+            }
+            None => {
+                let engine = Arc::new(setjoin_authz::policy::eval::Engine::new(app_pool.clone()));
+                engine.initialize().await;
+                (None, engine)
+            }
+        };
         Ok(Self {
             saml,
             rp,
@@ -618,8 +705,10 @@ impl AuthServer {
             auth_db,
             app_db,
             pre_auth_pool,
+            policy_runtime,
+            _policy_stop: Some(policy_stop),
             device_resolver,
-            keys: Some(Arc::new(keys)),
+            keys: Some(keys_arc),
             legacy,
             config,
             unified,

@@ -837,12 +837,15 @@ async fn observe_and_compare(
         }
     };
     let table = if !record && case.route.contains("/api/openapi.full.") {
-        table.with_admission(
-            setjoin_pg::AppPool::from_dsn(&db.dsn, 2).map_err(|e| e.0)?,
-            Arc::new(common::recovery_keys()),
-            "mailserver".into(),
-            None,
-        )
+        let gate = Arc::new(
+            setjoin_authz::policy_gate::PolicyGate::new(
+                setjoin_pg::AppPool::from_dsn(db.app_dsn(), 2).map_err(|e| e.0)?,
+                Arc::new(common::recovery_keys()),
+                "mailserver",
+            )
+            .with_guest_allowlist(Arc::new(setjoin_gateway::http_gate::GatewayGuestAllowlist)),
+        );
+        table.with_policy_gate(setjoin_gateway::http_gate::PolicyGateHttpAdapter::new(gate))
     } else {
         table
     };

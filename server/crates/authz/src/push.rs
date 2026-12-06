@@ -22,6 +22,44 @@ impl PushIdentity {
             guest: false,
         }
     }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_gate(
+        user_id: i64,
+        email: &str,
+        is_guest: bool,
+        issued_at: i64,
+        expires_at: Option<i64>,
+        jti: &str,
+        family: &str,
+        impersonator: Option<i64>,
+    ) -> Self {
+        let mut claims = Map::new();
+        claims.insert("uid".into(), Value::from(user_id));
+        claims.insert("email".into(), Value::from(email));
+        if is_guest {
+            claims.insert("acct".into(), Value::from("guest"));
+        }
+        if issued_at != crate::policy_gate::SENTINEL_NON_JWT_IAT {
+            claims.insert("iat".into(), Value::from(issued_at));
+        }
+        if let Some(exp) = expires_at {
+            claims.insert("exp".into(), Value::from(exp));
+        }
+        if !jti.is_empty() {
+            claims.insert("jti".into(), Value::from(jti));
+        }
+        if !family.is_empty() {
+            claims.insert("fam".into(), Value::from(family));
+        }
+        if let Some(act) = impersonator.filter(|&id| id > 0) {
+            claims.insert("act".into(), Value::from(act));
+        }
+        Self {
+            claims,
+            guest: is_guest,
+        }
+    }
     /// Signed metadata retained by the narrow Drive mirror issuer (#333).
     pub fn email(&self) -> &str {
         self.text("email")

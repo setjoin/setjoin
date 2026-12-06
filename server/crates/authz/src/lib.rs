@@ -167,6 +167,29 @@ pub struct Authorized {
 }
 
 impl Authorized {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_gate(
+        context: AuthContext,
+        state: gates::SessionState,
+        issued_at: i64,
+        token_id: String,
+        token_family: String,
+        acr: String,
+        amr: Vec<String>,
+        device_id: String,
+    ) -> Self {
+        Self {
+            context,
+            state,
+            issued_at,
+            token_id,
+            token_family,
+            acr,
+            amr,
+            device_id,
+        }
+    }
+
     pub fn context(&self) -> &AuthContext {
         &self.context
     }

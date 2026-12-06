@@ -269,9 +269,17 @@ pub async fn run(label: &str, mutant: bool) -> Result<(), BoxError> {
         let table = if recording {
             RouteTable::proxy_all()
         } else {
+            let gate = Arc::new(
+                setjoin_authz::policy_gate::PolicyGate::new(
+                    exec,
+                    Arc::new(common::recovery_keys()),
+                    "mailserver",
+                )
+                .with_guest_allowlist(Arc::new(setjoin_gateway::http_gate::GatewayGuestAllowlist)),
+            );
             RouteTable::proxy_all()
                 .with(adapter)
-                .with_admission(exec, Arc::new(common::recovery_keys()), "mailserver".into(), None)
+                .with_policy_gate(setjoin_gateway::http_gate::PolicyGateHttpAdapter::new(gate))
                 .with_catchall(CatchallRoute::new())
         };
         let gateway = Gateway::new(
@@ -494,18 +502,21 @@ pub async fn verify_routing_and_guest() -> Result<(), BoxError> {
 
     let result = async {
         let exec = common::patient_exec(db.app.as_deref().unwrap_or(&db.dsn), 4)?;
+        let gate = Arc::new(
+            setjoin_authz::policy_gate::PolicyGate::new(
+                exec.clone(),
+                Arc::new(common::recovery_keys()),
+                "mailserver",
+            )
+            .with_guest_allowlist(Arc::new(setjoin_gateway::http_gate::GatewayGuestAllowlist)),
+        );
         let table = RouteTable::proxy_all()
             .with(AuthAdminRoute::new(
                 exec.clone(),
                 Arc::new(common::recovery_keys()),
                 "mailserver".into(),
             ))
-            .with_admission(
-                exec,
-                Arc::new(common::recovery_keys()),
-                "mailserver".into(),
-                None,
-            )
+            .with_policy_gate(setjoin_gateway::http_gate::PolicyGateHttpAdapter::new(gate))
             .with_catchall(CatchallRoute::new());
         let gateway = Gateway::new(
             Config {

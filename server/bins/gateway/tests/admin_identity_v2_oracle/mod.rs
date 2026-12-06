@@ -608,9 +608,16 @@ async fn run_inner(action: &str, kind: &str) -> Result<(), BoxError> {
         let worker = setjoin_pg::WorkerPool::from_dsn_with(&db.dsn, 4, timeouts())
             .map_err(|e| e.0)?
             .with_audit_keys("22".repeat(32), String::new());
-        let runtime=setjoin_gateway::runtime_access::RuntimeAccess::new(exec.clone(),Arc::new(common::recovery_keys()),"mailserver".into())
-            .with_workers(setjoin_pg::WorkerPool::from_dsn(&db.dsn, 2).map_err(|e| e.0)?)
-            .with_direct(db.direct.clone());
+        let rt_worker = setjoin_pg::WorkerPool::from_dsn(db.worker_dsn(), 2).map_err(|e| e.0)?;
+        let gate = Arc::new(
+            setjoin_authz::policy_gate::PolicyGate::from_tx_factory(
+                setjoin_authz::principals::TxFactory::without_listener(exec.clone(), Some(rt_worker.admin_pool())),
+                Arc::new(common::recovery_keys()),
+                "mailserver",
+            )
+            .with_guest_allowlist(Arc::new(setjoin_gateway::http_gate::GatewayGuestAllowlist)),
+        );
+        gate.engine().initialize().await;
         let adapter = Probe {
             inner: AdminIdentityV2Route { tx_factory: crate::common::tx_factory_with(&exec, &worker), exec, worker, keys: Arc::new(common::recovery_keys()), issuer: "mailserver".into(), secrets: setjoin_gateway::admin_identity_v2::SourceSecrets::new(secret_env).with_probe(Arc::new(setjoin_gateway::directory_sync::DirectoryProbe(setjoin_pg::WorkerPool::from_dsn(db.worker_dsn(), 4)?))) },
             changed_status: mutant,
@@ -630,7 +637,9 @@ async fn run_inner(action: &str, kind: &str) -> Result<(), BoxError> {
                 upstream_header_timeout: setjoin_gateway::proxy::DEFAULT_HEADER_TIMEOUT,
                 edge_limit: None,
             },
-            RouteTable::proxy_all().with(adapter).with_runtime(runtime),
+            RouteTable::proxy_all()
+                .with(adapter)
+                .with_policy_gate(setjoin_gateway::http_gate::PolicyGateHttpAdapter::new(gate)),
         )?
         .with_inventory(&inventory.to_string())?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
