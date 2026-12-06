@@ -57,23 +57,41 @@ impl AppPool {
         }
         .to_step()
         .map_err(|e| e.message)?;
-        let upgraded = tokio::time::timeout(pool.timeouts.statement, async {
-            let tx = lease.managed_mut().client.transaction().await.map_err(|e| e.to_string())?;
-            preamble.execute(tx.client()).await.map_err(|e| e.to_string())?;
+        let apply = async {
+            let tx = lease
+                .managed_mut()
+                .client
+                .transaction()
+                .await
+                .map_err(|e| e.to_string())?;
+            preamble
+                .execute(tx.client())
+                .await
+                .map_err(|e| e.to_string())?;
             let query = if named {
                 "SELECT key,value::text,encrypted FROM system_config WHERE key='assist.api_key' ORDER BY key FOR UPDATE"
             } else {
                 "SELECT key,value::text,encrypted FROM system_config WHERE encrypted OR right(key,4)='_enc' ORDER BY key FOR UPDATE"
             };
-            let rows = tx.query_typed(query, &[]).await.map_err(|e| e.to_string())?;
+            let rows = tx
+                .query_typed(query, &[])
+                .await
+                .map_err(|e| e.to_string())?;
             let (upgraded, changes) = seal(rows)?;
             if let Some(changes) = changes {
-                tx.query_typed("SELECT boot_config_secret_apply($1::text::jsonb)", &[(&changes, Type::TEXT)])
-                    .await.map_err(|e| e.to_string())?;
+                tx.query_typed(
+                    "SELECT boot_config_secret_apply($1::text::jsonb)",
+                    &[(&changes, Type::TEXT)],
+                )
+                .await
+                .map_err(|e| e.to_string())?;
             }
             tx.commit().await.map_err(|e| e.to_string())?;
-            Ok::<_,String>(upgraded)
-        }).await.map_err(|_| "boot configuration upgrade timed out".to_owned())??;
+            Ok::<_, String>(upgraded)
+        };
+        let upgraded = tokio::time::timeout(pool.timeouts.statement, apply)
+            .await
+            .map_err(|_| "boot configuration upgrade timed out".to_owned())??;
         lease.keep();
         Ok(upgraded)
     }

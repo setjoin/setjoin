@@ -102,10 +102,7 @@ pub async fn run_for_subsystems(
     let worker_dsn = std::env::var("DB_WORKER_DSN")
         .ok()
         .filter(|s| !s.is_empty());
-    let worker = if subsystems.workers {
-        let worker_dsn = worker_dsn
-            .as_deref()
-            .ok_or_else(|| refuse(1, "worker database pool failed"))?;
+    let worker = if let (true, Some(worker_dsn)) = (subsystems.workers, worker_dsn.as_deref()) {
         let pool = WorkerPool::from_dsn(worker_dsn, 1)
             .map_err(|_| refuse(1, "worker database pool failed"))?
             .with_audit_keys(encryption, audit_hmac);
@@ -127,10 +124,8 @@ pub async fn run_for_subsystems(
         ),
         _ => None,
     };
-    // Pass effective `worker_dsn` (so omitting DB_WORKER_DSN fails closed
-    // loudly instead of silently reusing DB_DSN) and `raw_owner_dsn` (so
-    // production units intentionally omitting DB_OWNER_DSN per DEPLOY-004
-    // are allowed while an explicitly shared DB_OWNER_DSN fails closed).
+    // Preserve the startup posture diagnostic for a missing or shared worker
+    // credential without constructing a worker pool from the request DSN.
     let dsn_roles = DsnRoleSummary::from_dsns(
         Some(&dsn),
         Some(worker_dsn.as_deref().unwrap_or(&dsn)),

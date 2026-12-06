@@ -33,6 +33,7 @@ class FamilyIsolation(unittest.TestCase):
             )
             result = subprocess.run(
                 ["python3", str(GUARD), str(root)],
+                check=False,
                 capture_output=True,
                 text=True,
             )
@@ -69,6 +70,7 @@ class FamilyIsolation(unittest.TestCase):
                 )
                 result = subprocess.run(
                     ["python3", str(GUARD), str(root)],
+                    check=False,
                     capture_output=True,
                     text=True,
                 )
@@ -105,6 +107,7 @@ class FamilyIsolation(unittest.TestCase):
             )
             result = subprocess.run(
                 ["python3", str(GUARD), str(root)],
+                check=False,
                 capture_output=True,
                 text=True,
             )
@@ -140,6 +143,7 @@ class FamilyIsolation(unittest.TestCase):
             )
             result = subprocess.run(
                 ["python3", str(GUARD), str(root)],
+                check=False,
                 capture_output=True,
                 text=True,
             )
@@ -164,6 +168,7 @@ class FamilyIsolation(unittest.TestCase):
                 )
             result = subprocess.run(
                 ["python3", str(GUARD), str(workspace)],
+                check=False,
                 capture_output=True,
                 text=True,
             )
@@ -185,6 +190,7 @@ class FamilyIsolation(unittest.TestCase):
             )
             result = subprocess.run(
                 ["python3", str(GUARD), str(root)],
+                check=False,
                 capture_output=True,
                 text=True,
             )
@@ -214,6 +220,7 @@ class FamilyIsolation(unittest.TestCase):
             result = subprocess.run(
                 ["python3", str(GUARD), str(workspace)],
                 cwd=workspace,
+                check=False,
                 capture_output=True,
                 text=True,
             )
@@ -243,6 +250,7 @@ class FamilyIsolation(unittest.TestCase):
             result = subprocess.run(
                 ["python3", str(GUARD), str(root)],
                 cwd=root,
+                check=False,
                 capture_output=True,
                 text=True,
             )
@@ -250,7 +258,7 @@ class FamilyIsolation(unittest.TestCase):
             self.assertIn("alpha -> beta", result.stderr)
 
     def test_domain_crate_cannot_enable_setjoin_pg_mint_or_worker_pool_features(self):
-        for feature in ("mint", "worker-pool"):
+        for feature in ("mint", "worker-pool", "operator"):
             with (
                 self.subTest(feature=feature),
                 tempfile.TemporaryDirectory(prefix="gofree-t1-pg-feat-") as tmp,
@@ -261,7 +269,7 @@ class FamilyIsolation(unittest.TestCase):
                 (pg / "src/lib.rs").write_text("")
                 (pg / "Cargo.toml").write_text(
                     '[package]\nname = "setjoin-pg"\nversion = "0.1.0"\n'
-                    "[features]\nmint = []\nworker-pool = []\n"
+                    "[features]\nmint = []\nworker-pool = []\noperator = []\n"
                 )
                 dom = root / "crates/domains/alpha"
                 (dom / "src").mkdir(parents=True)
@@ -277,6 +285,7 @@ class FamilyIsolation(unittest.TestCase):
                 )
                 result = subprocess.run(
                     ["python3", str(GUARD), str(root)],
+                    check=False,
                     capture_output=True,
                     text=True,
                 )
@@ -290,6 +299,7 @@ class FamilyIsolation(unittest.TestCase):
         cases = [
             ("mint", 'sneak = ["pg_alias/mint"]'),
             ("worker-pool", 'sneak = ["pg_alias?/worker-pool"]'),
+            ("operator", 'sneak = ["pg_alias?/operator"]'),
         ]
         for feature, feat_line in cases:
             with (
@@ -302,7 +312,7 @@ class FamilyIsolation(unittest.TestCase):
                 (pg / "src/lib.rs").write_text("")
                 (pg / "Cargo.toml").write_text(
                     '[package]\nname = "setjoin-pg"\nversion = "0.1.0"\n'
-                    "[features]\nmint = []\nworker-pool = []\n"
+                    "[features]\nmint = []\nworker-pool = []\noperator = []\n"
                 )
                 dom = root / "crates/domains/alpha"
                 (dom / "src").mkdir(parents=True)
@@ -320,6 +330,7 @@ class FamilyIsolation(unittest.TestCase):
                 )
                 result = subprocess.run(
                     ["python3", str(GUARD), str(root)],
+                    check=False,
                     capture_output=True,
                     text=True,
                 )
@@ -362,6 +373,7 @@ class FamilyIsolation(unittest.TestCase):
             )
             result = subprocess.run(
                 ["python3", str(GUARD), str(root)],
+                check=False,
                 capture_output=True,
                 text=True,
             )
@@ -400,6 +412,7 @@ class FamilyIsolation(unittest.TestCase):
                 )
                 result = subprocess.run(
                     ["python3", str(GUARD), str(root)],
+                    check=False,
                     capture_output=True,
                     text=True,
                 )
@@ -435,7 +448,10 @@ class FamilyIsolation(unittest.TestCase):
                 "pub use setjoin_pg_mint::AUTHORITY as token;"
             )
             result = subprocess.run(
-                ["python3", str(GUARD), str(root)], capture_output=True, text=True
+                ["python3", str(GUARD), str(root)],
+                check=False,
+                capture_output=True,
+                text=True,
             )
             self.assertNotEqual(result.returncode, 0)
             self.assertIn(
@@ -484,6 +500,7 @@ class FamilyIsolation(unittest.TestCase):
                 )
                 result = subprocess.run(
                     ["python3", str(GUARD), str(root)],
+                    check=False,
                     capture_output=True,
                     text=True,
                 )
@@ -531,6 +548,7 @@ class FamilyIsolation(unittest.TestCase):
                 )
                 result = subprocess.run(
                     ["python3", str(GUARD), str(root)],
+                    check=False,
                     capture_output=True,
                     text=True,
                 )
@@ -576,6 +594,7 @@ class FamilyIsolation(unittest.TestCase):
                 )
                 result = subprocess.run(
                     ["python3", str(GUARD), str(root)],
+                    check=False,
                     capture_output=True,
                     text=True,
                 )
@@ -628,6 +647,7 @@ class FamilyIsolation(unittest.TestCase):
                 )
                 result = subprocess.run(
                     ["python3", str(GUARD), str(root)],
+                    check=False,
                     capture_output=True,
                     text=True,
                 )
@@ -657,6 +677,7 @@ class FamilyIsolation(unittest.TestCase):
             )
             result = subprocess.run(
                 ["python3", str(GUARD), str(root)],
+                check=False,
                 capture_output=True,
                 text=True,
             )
@@ -665,8 +686,10 @@ class FamilyIsolation(unittest.TestCase):
     def test_setjoin_identity_default_feature_cannot_enable_in_process_authority(self):
         for features_toml in (
             'default = ["in-process-authority"]\nin-process-authority = []\n',
-            'default = ["alias"]\nalias = ["in-process-authority"]\n'
-            "in-process-authority = []\n",
+            (
+                'default = ["alias"]\nalias = ["in-process-authority"]\n'
+                "in-process-authority = []\n"
+            ),
         ):
             with (
                 self.subTest(features_toml=features_toml),
@@ -686,6 +709,7 @@ class FamilyIsolation(unittest.TestCase):
                 )
                 result = subprocess.run(
                     ["python3", str(GUARD), str(root)],
+                    check=False,
                     capture_output=True,
                     text=True,
                 )
@@ -720,6 +744,7 @@ class FamilyIsolation(unittest.TestCase):
             )
             result = subprocess.run(
                 ["python3", str(GUARD), str(root)],
+                check=False,
                 capture_output=True,
                 text=True,
             )
@@ -750,6 +775,7 @@ class FamilyIsolation(unittest.TestCase):
                 )
                 result = subprocess.run(
                     ["python3", str(GUARD), str(root)],
+                    check=False,
                     capture_output=True,
                     text=True,
                 )
@@ -793,6 +819,7 @@ class FamilyIsolation(unittest.TestCase):
                 )
                 result = subprocess.run(
                     ["python3", str(GUARD), str(root)],
+                    check=False,
                     capture_output=True,
                     text=True,
                 )
@@ -859,6 +886,7 @@ class FamilyIsolation(unittest.TestCase):
                 )
                 result = subprocess.run(
                     ["python3", str(GUARD), str(root)],
+                    check=False,
                     capture_output=True,
                     text=True,
                 )
