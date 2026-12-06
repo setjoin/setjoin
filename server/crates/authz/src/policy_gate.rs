@@ -421,7 +421,8 @@ pub struct GateRequest<'a> {
     pub method: &'a str,
     pub path: &'a str,
     pub headers: Option<&'a HeaderMap>,
-    pub body: &'a [u8],
+    /// Captured device-proof bytes. An unavailable body cannot establish a binding.
+    pub body: Option<&'a [u8]>,
     /// Whether transport encryption (TLS / STARTTLS) is active.
     pub tls_active: bool,
     /// Whether surface requires TLS before authentication.
@@ -1179,14 +1180,14 @@ impl<K: KeySource + 'static> PolicyGate<K> {
             allowed_origin_host: "",
             production: false,
             headers: Some(headers),
-            body: &[],
+            body: Some(&[]),
             tls_active: true,
             require_tls: false,
             drive_path: false,
             required_app: None,
             now_secs: Some(now),
         };
-        let verified = match self.verify_jwt_claims(&req, &raw, false, now).await {
+        let verified = match self.verify_jwt_claims(&req, &raw, now).await {
             Ok(v) => v,
             Err(GateDenial::InvalidCredential | GateDenial::DeviceBoundRefused) => return Ok(()),
             Err(err) => return Err(err),
@@ -1385,7 +1386,7 @@ impl<K: KeySource + 'static> PolicyGate<K> {
             verified.auth_kind,
             AuthKind::JwtBearer | AuthKind::AttachmentToken
         ) {
-            self.check_dpop_and_sif(req, &verified.claims, verified.raw_bearer, now, &flags)
+            self.check_dpop_and_sif(req, &verified.claims, verified.access_token, now, &flags)
                 .map_err(|e| (e, None))?;
         }
 
@@ -1749,7 +1750,6 @@ impl<K: KeySource + 'static> PolicyGate<K> {
     fn verify_attachment_token<'a>(
         &self,
         raw: &'a str,
-        raw_bearer: Option<&'a str>,
         now: f64,
     ) -> Result<VerifiedStep<'a>, GateDenial> {
         let secret_slices: Vec<&[u8]> = self.attachment_secrets.iter().map(Vec::as_slice).collect();
@@ -1780,7 +1780,7 @@ impl<K: KeySource + 'static> PolicyGate<K> {
             impersonator: None,
             auth_time,
             claims,
-            raw_bearer,
+            access_token: Some(raw),
             device_bound_possible: true,
             agent: None,
         })
@@ -1790,7 +1790,6 @@ impl<K: KeySource + 'static> PolicyGate<K> {
         &self,
         req: &GateRequest<'a>,
         token: &'a str,
-        from_cookie: bool,
         now: f64,
     ) -> Result<VerifiedStep<'a>, GateDenial> {
         let drive_allowed = req.drive_path || req.surface.allows_drive_scope();
@@ -1884,7 +1883,7 @@ impl<K: KeySource + 'static> PolicyGate<K> {
             impersonator,
             auth_time,
             claims: Value::Object(claims),
-            raw_bearer: (!from_cookie).then_some(token),
+            access_token: Some(token),
             device_bound_possible: true,
             agent: None,
         })
@@ -1904,13 +1903,13 @@ impl<K: KeySource + 'static> PolicyGate<K> {
                 if req.surface == ProtocolSurface::WebSocket && !*from_cookie {
                     return Err(GateDenial::InvalidCredential);
                 }
-                match self.verify_jwt_claims(req, token, *from_cookie, now).await {
+                match self.verify_jwt_claims(req, token, now).await {
                     Ok(step) => Ok(step),
                     Err(GateDenial::InvalidCredential)
                         if req.surface == ProtocolSurface::AttachmentTransfer
                             && is_attachment_transfer_path(req.method, req.path) =>
                     {
-                        self.verify_attachment_token(token, (!*from_cookie).then_some(*token), now)
+                        self.verify_attachment_token(token, now)
                     }
                     Err(err) => Err(err),
                 }
@@ -1920,7 +1919,7 @@ impl<K: KeySource + 'static> PolicyGate<K> {
                 if req.surface != ProtocolSurface::AttachmentTransfer {
                     return Err(GateDenial::InvalidCredential);
                 }
-                self.verify_attachment_token(raw, Some(*raw), now)
+                self.verify_attachment_token(raw, now)
             }
 
             GateCredential::Password {
@@ -2007,7 +2006,7 @@ impl<K: KeySource + 'static> PolicyGate<K> {
                     impersonator: None,
                     auth_time: None,
                     claims: Proof::basic(verified.user_id).claims().clone(),
-                    raw_bearer: None,
+                    access_token: None,
                     device_bound_possible: req.headers.is_some(),
                     agent: None,
                 })
@@ -2183,7 +2182,7 @@ impl<K: KeySource + 'static> PolicyGate<K> {
                     impersonator: None,
                     auth_time: None,
                     claims: Proof::kerberos(user.user_id).claims().clone(),
-                    raw_bearer: None,
+                    access_token: None,
                     device_bound_possible: req.headers.is_some(),
                     agent: None,
                 })
@@ -2498,7 +2497,7 @@ impl<K: KeySource + 'static> PolicyGate<K> {
             impersonator: None,
             auth_time: Some(created_at),
             claims: Proof::basic(user_id).claims().clone(),
-            raw_bearer: None,
+            access_token: None,
             device_bound_possible: false,
             agent: Some(AgentAdmissionMeta {
                 grant_id,
@@ -2763,7 +2762,7 @@ impl<K: KeySource + 'static> PolicyGate<K> {
         &self,
         req: &GateRequest<'_>,
         claims: &Value,
-        raw_bearer: Option<&str>,
+        access_token: Option<&str>,
         now: f64,
         flags: &RuntimeFlags,
     ) -> Result<(), GateDenial> {
@@ -2789,7 +2788,7 @@ impl<K: KeySource + 'static> PolicyGate<K> {
                     jkt,
                     now,
                     &self.replay,
-                    raw_bearer.unwrap_or(""),
+                    access_token.unwrap_or(""),
                 ) {
                     return Err(GateDenial::TokenBindingFailed);
                 }
@@ -2816,7 +2815,9 @@ impl<K: KeySource + 'static> PolicyGate<K> {
         if !verified.device_bound_possible {
             return Default::default();
         }
-        let (Some(resolver), Some(headers)) = (&self.device_resolver, req.headers) else {
+        let (Some(resolver), Some(headers), Some(body)) =
+            (&self.device_resolver, req.headers, req.body)
+        else {
             return Default::default();
         };
         if !has_all_device_proof_headers(headers) {
@@ -2830,7 +2831,7 @@ impl<K: KeySource + 'static> PolicyGate<K> {
                     headers,
                     method: req.method,
                     uri: req.path,
-                    body: req.body,
+                    body,
                 },
             )
             .await
@@ -2998,7 +2999,7 @@ struct VerifiedStep<'a> {
     impersonator: Option<ActorId>,
     auth_time: Option<i64>,
     claims: Value,
-    raw_bearer: Option<&'a str>,
+    access_token: Option<&'a str>,
     device_bound_possible: bool,
     agent: Option<AgentAdmissionMeta>,
 }
@@ -3475,7 +3476,7 @@ mod tests {
                 method: "POST",
                 path: "/api/test",
                 headers: Some(&headers),
-                body: b"",
+                body: Some(b""),
                 tls_active: true,
                 require_tls: true,
                 production: true,
@@ -3504,7 +3505,7 @@ mod tests {
                 method: "POST",
                 path: "/mcp",
                 headers: Some(&headers),
-                body: b"",
+                body: Some(b""),
                 tls_active: true,
                 require_tls: true,
                 production: true,
@@ -3530,7 +3531,7 @@ mod tests {
             method: "GET",
             path: "/mcp",
             headers: Some(&headers),
-            body: b"",
+            body: Some(b""),
             tls_active: true,
             require_tls: true,
             production: true,
@@ -3572,7 +3573,7 @@ mod tests {
                 method: "POST",
                 path: "/api/test",
                 headers: Some(&headers),
-                body: b"",
+                body: Some(b""),
                 tls_active: true,
                 require_tls: true,
                 production: true,

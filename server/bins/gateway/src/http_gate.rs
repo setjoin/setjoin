@@ -44,10 +44,10 @@ pub(crate) fn has_all_device_proof_headers(headers: &HeaderMap) -> bool {
         .all(|h| headers.contains_key(*h))
 }
 
-/// Restores already-buffered frames ahead of an unconsumed remainder stream so
-/// an over-limit `proof_body` probe never silently truncates a downstream body (B6).
+/// Restores already-observed frames and errors ahead of an unconsumed remainder
+/// stream so a `proof_body` probe never truncates or drops trailers/errors (B6).
 struct ChainedBody {
-    prefix: std::collections::VecDeque<hyper::body::Frame<bytes::Bytes>>,
+    prefix: std::collections::VecDeque<Result<hyper::body::Frame<bytes::Bytes>, crate::BoxError>>,
     rest: Body,
 }
 
@@ -59,8 +59,8 @@ impl hyper::body::Body for ChainedBody {
         mut self: Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
-        if let Some(frame) = self.prefix.pop_front() {
-            return std::task::Poll::Ready(Some(Ok(frame)));
+        if let Some(item) = self.prefix.pop_front() {
+            return std::task::Poll::Ready(Some(item));
         }
         Pin::new(&mut self.rest).poll_frame(cx)
     }
@@ -68,6 +68,19 @@ impl hyper::body::Body for ChainedBody {
     fn is_end_stream(&self) -> bool {
         self.prefix.is_empty() && self.rest.is_end_stream()
     }
+}
+
+fn restore_body(
+    r: &mut Request<Body>,
+    prefix: std::collections::VecDeque<Result<hyper::body::Frame<bytes::Bytes>, crate::BoxError>>,
+) {
+    let rest = std::mem::replace(
+        r.body_mut(),
+        http_body_util::Empty::<bytes::Bytes>::new()
+            .map_err(|never| match never {})
+            .boxed(),
+    );
+    *r.body_mut() = ChainedBody { prefix, rest }.boxed();
 }
 
 pub(crate) async fn proof_body(r: &mut Request<Body>) -> Option<Vec<u8>> {
@@ -84,34 +97,38 @@ pub(crate) async fn proof_body(r: &mut Request<Body>) -> Option<Vec<u8>> {
     let mut bytes = Vec::new();
     let mut frames = std::collections::VecDeque::new();
     while let Some(frame) = r.body_mut().frame().await {
-        let frame = frame.ok()?;
-        let over_limit = frame
-            .data_ref()
-            .is_some_and(|data| bytes.len() + data.len() > DEVICE_PROOF_MAX_BODY);
-        if over_limit {
-            frames.push_back(frame);
-            let rest = std::mem::replace(
-                r.body_mut(),
-                http_body_util::Empty::<bytes::Bytes>::new()
-                    .map_err(|never| match never {})
-                    .boxed(),
-            );
-            *r.body_mut() = ChainedBody {
-                prefix: frames,
-                rest,
+        match frame {
+            Ok(frame) => {
+                if let Some(data) = frame.data_ref() {
+                    if data.len() > DEVICE_PROOF_MAX_BODY - bytes.len() {
+                        frames.push_back(Ok(frame));
+                        restore_body(r, frames);
+                        return None;
+                    }
+                    bytes.extend_from_slice(data);
+                }
+                frames.push_back(Ok(frame));
             }
-            .boxed();
-            return None;
+            Err(err) => {
+                frames.push_back(Err(err));
+                restore_body(r, frames);
+                return None;
+            }
         }
-        if let Some(data) = frame.data_ref() {
-            bytes.extend_from_slice(data);
-        }
-        frames.push_back(frame);
     }
-    *r.body_mut() = http_body_util::Full::new(bytes::Bytes::from(bytes.clone()))
-        .map_err(|never| match never {})
-        .boxed();
+    restore_body(r, frames);
     Some(bytes)
+}
+
+/// Captures the request body (up to `DEVICE_PROOF_MAX_BODY`) when all device
+/// proof headers are present. Returns `None` when proof headers are absent or
+/// the body is unavailable (e.g., exceeds `DEVICE_PROOF_MAX_BODY` or errors).
+pub(crate) async fn capture_device_proof_body(r: &mut Request<Body>) -> Option<Vec<u8>> {
+    if has_all_device_proof_headers(r.headers()) {
+        proof_body(r).await
+    } else {
+        None
+    }
 }
 
 pub(crate) fn protected(r: &Request<Body>) -> bool {
@@ -343,11 +360,7 @@ impl<K: KeySource + 'static> HttpPolicyGate for PolicyGateHttpAdapter<K> {
 
             // Preserve streaming body safety (B6): only buffer <= 1 MiB when all 5 device
             // proof headers are present; over-limit streams are restored via ChainedBody.
-            let body_bytes = if has_all_device_proof_headers(req.headers()) {
-                proof_body(req).await.unwrap_or_default()
-            } else {
-                Vec::new()
-            };
+            let body_bytes = capture_device_proof_body(req).await;
 
             let path_only = req.uri().path().to_owned();
             let full_path_query = req
@@ -381,7 +394,7 @@ impl<K: KeySource + 'static> HttpPolicyGate for PolicyGateHttpAdapter<K> {
                 allowed_origin_host: "",
                 production: false,
                 headers: Some(&headers),
-                body: &body_bytes,
+                body: body_bytes.as_deref(),
                 tls_active: ctx.identity.proto == "https",
                 require_tls: false,
                 drive_path,
@@ -763,5 +776,117 @@ mod tests {
             partial.insert(h, "v".parse().unwrap());
         }
         assert!(has_all_device_proof_headers(&partial));
+    }
+
+    struct FrameStream(std::collections::VecDeque<Result<Frame<Bytes>, crate::BoxError>>);
+    impl hyper::body::Body for FrameStream {
+        type Data = Bytes;
+        type Error = crate::BoxError;
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+            std::task::Poll::Ready(self.0.pop_front())
+        }
+    }
+
+    #[tokio::test]
+    async fn proof_body_preserves_prefix_error_and_remainder_on_read_error() {
+        let stream = FrameStream(std::collections::VecDeque::from([
+            Ok(Frame::data(Bytes::from_static(b"hello "))),
+            Err(std::io::Error::new(std::io::ErrorKind::Other, "injected read error").into()),
+            Ok(Frame::data(Bytes::from_static(b"world"))),
+        ]));
+        let mut req = Request::post("/api/upload").body(stream.boxed()).unwrap();
+        assert!(proof_body(&mut req).await.is_none());
+
+        let mut body = req.into_body();
+        let first = body.frame().await.unwrap().unwrap();
+        assert_eq!(first.into_data().unwrap().as_ref(), b"hello ");
+        assert!(body.frame().await.unwrap().is_err());
+        let third = body.frame().await.unwrap().unwrap();
+        assert_eq!(third.into_data().unwrap().as_ref(), b"world");
+        assert!(body.frame().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn proof_body_preserves_data_and_trailers_on_success() {
+        let mut trailers = HeaderMap::new();
+        trailers.insert("x-checksum", "abc123".parse().unwrap());
+        let stream = FrameStream(std::collections::VecDeque::from([
+            Ok(Frame::data(Bytes::from_static(b"part1-"))),
+            Ok(Frame::data(Bytes::from_static(b"part2"))),
+            Ok(Frame::trailers(trailers)),
+        ]));
+        let mut req = Request::post("/api/upload").body(stream.boxed()).unwrap();
+        let captured = proof_body(&mut req).await.expect("body should be captured");
+        assert_eq!(captured, b"part1-part2");
+
+        let collected = req.into_body().collect().await.unwrap();
+        assert_eq!(
+            collected
+                .trailers()
+                .and_then(|t| t.get("x-checksum"))
+                .and_then(|v| v.to_str().ok()),
+            Some("abc123")
+        );
+        assert_eq!(collected.to_bytes().as_ref(), b"part1-part2");
+    }
+
+    #[tokio::test]
+    async fn capture_device_proof_body_distinguishes_empty_from_unavailable() {
+        let mut empty_req = Request::post("/api/drive/item")
+            .body(
+                http_body_util::Empty::<Bytes>::new()
+                    .map_err(|never| match never {})
+                    .boxed(),
+            )
+            .unwrap();
+        for h in DEVICE_PROOF_HEADERS {
+            empty_req.headers_mut().insert(h, "v".parse().unwrap());
+        }
+        assert_eq!(
+            capture_device_proof_body(&mut empty_req).await,
+            Some(Vec::new()),
+            "legitimate empty body with device proof headers must capture as Some(empty)"
+        );
+
+        let payload = vec![b'Z'; DEVICE_PROOF_MAX_BODY + 16];
+        let mut over_limit_req = Request::post("/api/upload")
+            .header(header::CONTENT_LENGTH, payload.len().to_string())
+            .body(
+                http_body_util::Full::new(Bytes::from(payload.clone()))
+                    .map_err(|never| match never {})
+                    .boxed(),
+            )
+            .unwrap();
+        for h in DEVICE_PROOF_HEADERS {
+            over_limit_req.headers_mut().insert(h, "v".parse().unwrap());
+        }
+        assert_eq!(
+            capture_device_proof_body(&mut over_limit_req).await,
+            None,
+            "unavailable/over-limit body must capture as None rather than empty"
+        );
+        let collected = over_limit_req
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes();
+        assert_eq!(collected.as_ref(), payload.as_slice());
+
+        let mut no_headers_req = Request::post("/api/drive/item")
+            .body(
+                http_body_util::Empty::<Bytes>::new()
+                    .map_err(|never| match never {})
+                    .boxed(),
+            )
+            .unwrap();
+        assert_eq!(
+            capture_device_proof_body(&mut no_headers_req).await,
+            None,
+            "missing device proof headers must not capture body"
+        );
     }
 }

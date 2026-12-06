@@ -134,7 +134,7 @@ impl<K: KeySource + 'static> Intercept for EventSourceRoute<K> {
             }
         }
     }
-    fn handle(&self, r: Request<Body>, c: RequestContext) -> BoxFuture<Response<Body>> {
+    fn handle(&self, mut r: Request<Body>, c: RequestContext) -> BoxFuture<Response<Body>> {
         let commands = self.commands.clone();
         let hub = self.hub.clone();
         let sync_hub = self.resolve_sync_hub();
@@ -202,6 +202,7 @@ impl<K: KeySource + 'static> Intercept for EventSourceRoute<K> {
             }
             // #356a: only the selected credential is verified (ES256, HS256 or
             // SM2); an unused ambient cookie never influences a Bearer request.
+            let proof_body = crate::http_gate::capture_device_proof_body(&mut r).await;
             let admission = match gate
                 .admit(&GateRequest {
                     surface: ProtocolSurface::Sse,
@@ -217,7 +218,7 @@ impl<K: KeySource + 'static> Intercept for EventSourceRoute<K> {
                     allowed_origin_host: &allowed_host,
                     production,
                     headers: Some(r.headers()),
-                    body: &[],
+                    body: proof_body.as_deref(),
                     tls_active: c.identity.proto == "https",
                     require_tls: false,
                     drive_path: false,

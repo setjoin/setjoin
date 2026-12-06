@@ -210,7 +210,7 @@ fn base_req<'a>(
         method: "GET",
         path: "/jmap",
         headers: hdrs,
-        body: &[],
+        body: Some(&[]),
         tls_active: true,
         require_tls: false,
         production: true,
@@ -2761,7 +2761,7 @@ async fn agent_access_policy_gate_surface_matrix() {
         method: "POST",
         path: "/mcp",
         headers: Some(&headers),
-        body: b"",
+        body: Some(b""),
         tls_active: true,
         require_tls: true,
         production: true,
@@ -3053,7 +3053,7 @@ async fn agent_oauth_jwt_policy_gate_isolation() {
             method: "POST",
             path: "/mcp",
             headers: Some(headers),
-            body: b"",
+            body: Some(b""),
             tls_active: true,
             require_tls: true,
             production: true,
@@ -3743,6 +3743,12 @@ async fn policy_gate_device_bound_external_api_path_terms_acceptance_and_limited
         Some(&full_hdrs),
     );
     full_req.path = "/api/v1/resource?page=2";
+    full_req.body = None;
+    assert!(matches!(
+        gate.admit(&full_req).await,
+        Err(GateDenial::PolicyBlocked { .. })
+    ));
+    full_req.body = Some(b"");
     let adm_dev = gate
         .admit(&full_req)
         .await
@@ -4047,36 +4053,76 @@ async fn policy_gate_attachment_transfer_jwt_first_fallback_previous_secret_and_
     );
 
     // Valid DPoP proof (htu excludes ?dl=1 query string, matching runtime_access.rs:312)
+    let member_dpop = StaticKeys::new().sign_es256(&json!({
+        "iss": ISSUER, "aud": "mailserver-gateway", "typ": "access",
+        "uid": alice.user, "email": "alice@att678.test",
+        "cnf": {"jkt": jkt},
+        "iat": now - 5, "exp": now + 300
+    }));
     let dpop_h =
         URL_SAFE_NO_PAD.encode(json!({"typ": "dpop+jwt", "alg": "ES256", "jwk": jwk}).to_string());
-    let ath = URL_SAFE_NO_PAD.encode(Sha256::digest(att_dpop.as_bytes()));
-    let dpop_p = URL_SAFE_NO_PAD.encode(
-        json!({
-            "htm": "GET",
-            "htu": "https://mail.test/api/mail-attachment/blob-dpop",
-            "iat": now,
-            "jti": "dpop-att-678",
-            "ath": ath,
-        })
-        .to_string(),
-    );
-    let dpop_sig: Signature = dpop_key.sign(format!("{dpop_h}.{dpop_p}").as_bytes());
-    let dpop_proof = format!(
-        "{dpop_h}.{dpop_p}.{}",
-        URL_SAFE_NO_PAD.encode(dpop_sig.to_bytes())
-    );
-    let dpop_hdrs = headers(&[("host", "mail.test"), ("dpop", &dpop_proof)]);
-    let mut valid_dpop_req = base_req(
-        ProtocolSurface::AttachmentTransfer,
-        GateCredential::Jwt {
-            token: &att_dpop,
-            from_cookie: false,
-        },
-        Some(&dpop_hdrs),
-    );
-    valid_dpop_req.path = "/api/mail-attachment/blob-dpop?dl=1";
-    valid_dpop_req.now_secs = Some(now as f64);
-    assert!(gate.admit(&valid_dpop_req).await.is_ok());
+    let valid_dpop_cases: [(&str, ProtocolSurface, &str, &str, bool, &str); 4] = [
+        (
+            "attachment header",
+            ProtocolSurface::AttachmentTransfer,
+            &att_dpop,
+            "/api/mail-attachment/blob-dpop?dl=1",
+            false,
+            "dpop-att-678",
+        ),
+        (
+            "attachment cookie",
+            ProtocolSurface::AttachmentTransfer,
+            &att_dpop,
+            "/api/mail-attachment/blob-dpop?dl=1",
+            true,
+            "dpop-att-678-cookie",
+        ),
+        (
+            "http access jwt header",
+            ProtocolSurface::Http,
+            &member_dpop,
+            "/api/mail/inbox",
+            false,
+            "dpop-http-678",
+        ),
+        (
+            "http access jwt cookie",
+            ProtocolSurface::Http,
+            &member_dpop,
+            "/api/mail/inbox",
+            true,
+            "dpop-http-678-cookie",
+        ),
+    ];
+    for (label, surface, token, path, from_cookie, jti) in valid_dpop_cases {
+        let htu = format!("https://mail.test{}", path.split('?').next().unwrap());
+        let ath = URL_SAFE_NO_PAD.encode(Sha256::digest(token.as_bytes()));
+        let dpop_p = URL_SAFE_NO_PAD.encode(
+            json!({
+                "htm": "GET",
+                "htu": htu,
+                "iat": now,
+                "jti": jti,
+                "ath": ath,
+            })
+            .to_string(),
+        );
+        let dpop_sig: Signature = dpop_key.sign(format!("{dpop_h}.{dpop_p}").as_bytes());
+        let dpop_proof = format!(
+            "{dpop_h}.{dpop_p}.{}",
+            URL_SAFE_NO_PAD.encode(dpop_sig.to_bytes())
+        );
+        let dpop_hdrs = headers(&[("host", "mail.test"), ("dpop", &dpop_proof)]);
+        let mut req = base_req(
+            surface,
+            GateCredential::Jwt { token, from_cookie },
+            Some(&dpop_hdrs),
+        );
+        req.path = path;
+        req.now_secs = Some(now as f64);
+        assert!(gate.admit(&req).await.is_ok(), "{label} should be admitted");
+    }
 
     // Expired `sif` on attachment proof -> SignInFrequencyExpired
     let att_sif = sign_attachment_token(

@@ -636,7 +636,7 @@ async fn live_db_two_tier_security_isolation_xinchuang_and_pg_dump_exclusion() {
             method: "GET",
             path: "/api/search",
             headers: None,
-            body: &[],
+            body: Some(&[]),
             tls_active: true,
             require_tls: false,
             production: false,

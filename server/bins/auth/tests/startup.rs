@@ -500,7 +500,7 @@ async fn auth_server_load_shared_wires_policy_runtime_and_gate() {
             allowed_origin_host: "",
             production: false,
             headers: None,
-            body: &[],
+            body: Some(&[]),
             tls_active: true,
             require_tls: false,
             drive_path: false,

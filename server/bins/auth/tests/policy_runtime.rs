@@ -142,7 +142,7 @@ async fn check_durable_revocation(
         method: "GET",
         path: "/api/user/me",
         headers: Some(&headers),
-        body: b"",
+        body: Some(b""),
         tls_active: true,
         require_tls: true,
         production: true,

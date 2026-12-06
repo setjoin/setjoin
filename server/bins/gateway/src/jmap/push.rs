@@ -391,6 +391,7 @@ impl<K: KeySource + 'static> Intercept for WebSocketRoute<K> {
                     "missing access_token\n",
                 );
             };
+            let proof_body = crate::http_gate::capture_device_proof_body(&mut request).await;
             let admission = match gate
                 .admit(&GateRequest {
                     surface: ProtocolSurface::WebSocket,
@@ -406,7 +407,7 @@ impl<K: KeySource + 'static> Intercept for WebSocketRoute<K> {
                     allowed_origin_host: &allowed_host,
                     production,
                     headers: Some(request.headers()),
-                    body: &[],
+                    body: proof_body.as_deref(),
                     tls_active: context.identity.proto == "https",
                     require_tls: false,
                     drive_path: false,

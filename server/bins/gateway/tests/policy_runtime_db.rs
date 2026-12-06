@@ -149,7 +149,7 @@ async fn gateway_policy_runtime_boots_listens_and_mints_all_capability_txs() {
         method: "GET",
         path: "/api/v1/profile",
         headers: None,
-        body: &[],
+        body: Some(&[]),
         tls_active: true,
         require_tls: false,
         production: true,

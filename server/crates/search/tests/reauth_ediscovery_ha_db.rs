@@ -403,7 +403,7 @@ async fn wave33_reauth_admin_ediscovery_purge_compaction_and_ha_leader_rpc() {
             method: "GET",
             path: "/api/search",
             headers: None,
-            body: &[],
+            body: Some(&[]),
             tls_active: true,
             require_tls: false,
             production: false,

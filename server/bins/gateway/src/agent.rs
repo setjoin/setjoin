@@ -1227,7 +1227,7 @@ async fn handle_agent_surface<K: KeySource + 'static>(
         method: method.as_str(),
         path,
         headers: Some(req.headers()),
-        body: b"",
+        body: None,
         tls_active: ctx.identity.proto == "https" || !production,
         require_tls: production,
         production,

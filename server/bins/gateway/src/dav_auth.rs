@@ -1,9 +1,6 @@
 //! Shared HTTP Basic (#355a) and Kerberos/SPNEGO Negotiate (#355b) credential
 //! verification for DAV and native Drive token routes.
-use crate::{
-    http_gate::{has_all_device_proof_headers, proof_body},
-    Body, RequestContext,
-};
+use crate::{http_gate::capture_device_proof_body, Body, RequestContext};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use hyper::{header, HeaderMap, Request, Response};
 use setjoin_authz::{
@@ -242,11 +239,7 @@ impl DavBasicAuth {
         r: &mut Request<Body>,
         c: &RequestContext,
     ) -> Result<GateAdmission, (GateDenial, Option<UserPrincipal>)> {
-        let body_bytes = if has_all_device_proof_headers(r.headers()) {
-            proof_body(r).await.unwrap_or_default()
-        } else {
-            Vec::new()
-        };
+        let body_bytes = capture_device_proof_body(r).await;
         let full_path = r
             .uri()
             .path_and_query()
@@ -282,7 +275,7 @@ impl DavBasicAuth {
                 allowed_origin_host: "",
                 production: false,
                 headers: Some(&headers),
-                body: &body_bytes,
+                body: body_bytes.as_deref(),
                 tls_active,
                 require_tls: false,
                 drive_path,
@@ -321,7 +314,7 @@ impl DavBasicAuth {
                 allowed_origin_host: "",
                 production: false,
                 headers: Some(&headers),
-                body: &body_bytes,
+                body: body_bytes.as_deref(),
                 tls_active,
                 require_tls: false,
                 drive_path,
@@ -359,7 +352,7 @@ impl DavBasicAuth {
                 allowed_origin_host: "",
                 production: false,
                 headers: Some(&headers),
-                body: &body_bytes,
+                body: body_bytes.as_deref(),
                 tls_active,
                 require_tls: false,
                 drive_path,
