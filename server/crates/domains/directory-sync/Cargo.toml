@@ -14,7 +14,7 @@ setjoin-db = { path = "../../db" }
 setjoin-pg = { path = "../../pg" }
 setjoin-sql-catalog = { path = "../../sql-catalog" }
 setjoin-tls = { path = "../../tls", default-features = false }
-serde_json = { version = "=1.0.145", features = ["raw_value"] }
+serde_json = { version = "=1.0.157", features = ["raw_value"] }
 sha2 = "=0.10.9"
 base64 = "=0.22.1"
 mailparse = "=0.16.1"

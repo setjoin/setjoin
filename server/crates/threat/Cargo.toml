@@ -11,7 +11,7 @@ setjoin-pg = { path = "../pg", features = ["worker-pool"] }
 setjoin-authz = { path = "../authz" }
 setjoin-contracts = { path = "../contracts" }
 tokio = { version = "=1.54.1", features = ["macros", "rt-multi-thread", "time", "sync", "net"] }
-serde_json = "=1.0.145"
+serde_json = "=1.0.157"
 reqwest = { version = "=0.12.28", default-features = false, features = ["rustls-tls-native-roots-no-provider", "gzip"] }
 setjoin-tls = { path = "../tls", default-features = false }
 sha2 = "=0.10.9"

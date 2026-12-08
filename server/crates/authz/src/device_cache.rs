@@ -139,7 +139,8 @@ mod tests {
     async fn device_cache_new_and_unreachable_db_fail_closed() {
         let cache = Arc::new(DeviceCache::new());
         let app = AppPool::from_dsn("postgres://u:p@127.0.0.1:1/db?connect_timeout=1", 1).unwrap();
-        let admin = AdminWorkerPool::from_dsn("postgres://u:p@127.0.0.1:1/db?connect_timeout=1", 1).unwrap();
+        let admin = AdminWorkerPool::from_dsn("postgres://u:p@127.0.0.1:1/db?connect_timeout=1", 1)
+            .unwrap();
         // No admin pool -> fail-closed true.
         assert!(cache.revoked_enabled(None, "fp-1").await);
         // Unreachable DB -> fail-closed true via view.

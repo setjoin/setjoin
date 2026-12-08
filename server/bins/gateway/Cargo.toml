@@ -89,7 +89,7 @@ setjoin-imap = { path = "../../crates/protocols/imap" }
 # Push-intent drain (#408): provider transports shared with mailctl.
 setjoin-push = { path = "../../crates/push" }
 # JMAP body/response JSON. Exact pins, reviewed with Cargo.lock.
-serde_json = { version = "=1.0.145", features = ["raw_value"] }
+serde_json = { version = "=1.0.157", features = ["raw_value"] }
 base64 = "=0.22.1"
 x509-parser = "=0.18.1"
 getrandom = "=0.2.17"

@@ -9,7 +9,7 @@ publish.workspace = true
 base64 = "=0.22.1"
 jiff = "=0.2.39"
 encoding_rs = "=0.8.35"
-serde_json = "=1.0.145"
+serde_json = "=1.0.157"
 
 [dev-dependencies]
 proptest.workspace = true

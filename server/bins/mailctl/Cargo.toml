@@ -32,7 +32,7 @@ setjoin-search = { path = "../../crates/search" }
 setjoin-tls = { path = "../../crates/tls", default-features = false }
 setjoin-workqueue = { path = "../../crates/workqueue", features = ["operator"] }
 tokio = { version = "1.54", features = ["rt", "net", "time", "process"] }
-serde_json = { version = "=1.0.145", features = ["raw_value"] }
+serde_json = { version = "=1.0.157", features = ["raw_value"] }
 serde = { version = "=1.0.229", features = ["derive"] }
 serde-saphyr = { version = "=2.0.0", default-features = false, features = ["deserialize"] }
 csv = "=1.4.0"

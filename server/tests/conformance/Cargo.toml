@@ -18,7 +18,7 @@ tokio = { version = "1.54", features = ["rt", "macros", "time", "sync", "net", "
 # In-process fake LDAP directory (#380), TLS server side only.
 tokio-rustls = { version = "=0.26.6", default-features = false, features = ["aws_lc_rs", "tls12"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
-serde_json = "=1.0.145"
+serde_json = "=1.0.157"
 
 # The Rust command under test (#214) links only into tests/, never into the
 # oracle library, so the cases stay independent of the implementation they judge.

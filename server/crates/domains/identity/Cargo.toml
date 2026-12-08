@@ -18,7 +18,7 @@ setjoin-pg = { path = "../../pg" }
 setjoin-sql-catalog = { path = "../../sql-catalog" }
 setjoin-contracts = { path = "../../contracts" }
 setjoin-db = { path = "../../db" }
-serde_json = "=1.0.145"
+serde_json = "=1.0.157"
 sha2 = "=0.10.9"
 ring = "=0.17.14"
 uuid = { version = "=1.29.0", features = ["v4"] }

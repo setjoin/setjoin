@@ -9,7 +9,7 @@ publish.workspace = true
 aes-gcm = { version = "=0.10.3", default-features = false, features = ["alloc", "zeroize"] }
 base64 = "=0.22.1"
 ring = "=0.17.14"
-serde_json = "=1.0.145"
+serde_json = "=1.0.157"
 sm4 = { version = "=0.5.1", default-features = false, features = ["zeroize"] }
 zeroize = "=1.9.1"
 

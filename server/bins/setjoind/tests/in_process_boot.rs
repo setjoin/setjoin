@@ -109,15 +109,8 @@ async fn setjoind_run_subsystems_boots_and_shuts_down_in_process() {
     let notify1 = SdNotify::from_socket(Some(sock_path1.to_string_lossy().into_owned()));
     let stop1 = CancellationToken::new();
     let ready1_task = tokio::spawn(cancel_on_sd_ready(sock1, stop1.clone(), "auth+http"));
-    let res1 = setjoind::run_subsystems(
-        sub_both,
-        cfg,
-        activated,
-        notify1,
-        stop1,
-        posture.clone(),
-    )
-    .await;
+    let res1 =
+        setjoind::run_subsystems(sub_both, cfg, activated, notify1, stop1, posture.clone()).await;
     ready1_task.await.expect("ready1 watcher");
     assert!(res1.is_ok(), "run_subsystems(auth+http) failed: {res1:?}");
 
@@ -137,15 +130,7 @@ async fn setjoind_run_subsystems_boots_and_shuts_down_in_process() {
     let notify2 = SdNotify::from_socket(Some(sock_path2.to_string_lossy().into_owned()));
     let stop2 = CancellationToken::new();
     let ready2_task = tokio::spawn(cancel_on_sd_ready(sock2, stop2.clone(), "auth-only"));
-    let res2 = setjoind::run_subsystems(
-        sub_auth,
-        cfg2,
-        activated2,
-        notify2,
-        stop2,
-        posture,
-    )
-    .await;
+    let res2 = setjoind::run_subsystems(sub_auth, cfg2, activated2, notify2, stop2, posture).await;
     ready2_task.await.expect("ready2 watcher");
     assert!(res2.is_ok(), "run_subsystems(auth-only) failed: {res2:?}");
 }

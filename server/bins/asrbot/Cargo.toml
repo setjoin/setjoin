@@ -26,7 +26,7 @@ hyper-util = { version = "=0.1.21", features = ["tokio", "server", "http1"] }
 http-body-util = "=0.1.5"
 bytes = "=1.12.1"
 serde = { version = "=1.0.229", features = ["derive"] }
-serde_json = { version = "=1.0.145" }
+serde_json = { version = "=1.0.157" }
 subtle = "=2.6.1"
 futures-util = "=0.3.34"
 jiff = "=0.2.39"

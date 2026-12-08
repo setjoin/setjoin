@@ -568,7 +568,9 @@ mod tests {
         assert!(!denylist.listening());
 
         let now = utc_nanos(Timestamp::now());
-        let future = Timestamp::now().checked_add(jiff::Span::new().hours(2)).unwrap();
+        let future = Timestamp::now()
+            .checked_add(jiff::Span::new().hours(2))
+            .unwrap();
         let not_before = Timestamp::now();
         let closed = Arc::new(AtomicUsize::new(0));
         let close_fn = {
@@ -577,8 +579,15 @@ mod tests {
                 closed.fetch_add(1, Ordering::SeqCst);
             }) as CloseSession
         };
-        let reg = denylist.register_session(42, Timestamp::UNIX_EPOCH, "jti-1", "fam-1", close_fn.clone());
-        let _invalid_reg = denylist.register_session(0, Timestamp::UNIX_EPOCH, "j", "f", close_fn.clone());
+        let reg = denylist.register_session(
+            42,
+            Timestamp::UNIX_EPOCH,
+            "jti-1",
+            "fam-1",
+            close_fn.clone(),
+        );
+        let _invalid_reg =
+            denylist.register_session(0, Timestamp::UNIX_EPOCH, "j", "f", close_fn.clone());
 
         let notif_all = serde_json::json!({
             "user_id": 42,

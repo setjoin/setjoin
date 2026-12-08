@@ -584,19 +584,33 @@ mod tests {
 
     struct DummyThreat;
     impl ThreatAdapter for DummyThreat {
-        fn intercept<'a>(&'a self, _meta: &'a GateThreatMeta) -> BoxFuture<'a, (GateThreatAction, Duration)> {
+        fn intercept<'a>(
+            &'a self,
+            _meta: &'a GateThreatMeta,
+        ) -> BoxFuture<'a, (GateThreatAction, Duration)> {
             Box::pin(async { (GateThreatAction::Allow, Duration::ZERO) })
         }
-        fn check_account_lockout<'a>(&'a self, _meta: &'a GateThreatMeta) -> BoxFuture<'a, (GateThreatAction, Duration)> {
+        fn check_account_lockout<'a>(
+            &'a self,
+            _meta: &'a GateThreatMeta,
+        ) -> BoxFuture<'a, (GateThreatAction, Duration)> {
             Box::pin(async { (GateThreatAction::Allow, Duration::ZERO) })
         }
-        fn record_result<'a>(&'a self, _meta: &'a GateThreatMeta, _success: bool, _user_id: i64) -> BoxFuture<'a, ()> {
+        fn record_result<'a>(
+            &'a self,
+            _meta: &'a GateThreatMeta,
+            _success: bool,
+            _user_id: i64,
+        ) -> BoxFuture<'a, ()> {
             Box::pin(async {})
         }
         fn record_ip_failure<'a>(&'a self, _meta: &'a GateThreatMeta) -> BoxFuture<'a, ()> {
             Box::pin(async {})
         }
-        fn evaluate_post_auth<'a>(&'a self, _meta: &'a mut GateThreatMeta) -> BoxFuture<'a, (GateThreatAction, String)> {
+        fn evaluate_post_auth<'a>(
+            &'a self,
+            _meta: &'a mut GateThreatMeta,
+        ) -> BoxFuture<'a, (GateThreatAction, String)> {
             Box::pin(async { (GateThreatAction::Allow, String::new()) })
         }
     }
@@ -628,7 +642,9 @@ mod tests {
         ];
         let saved: Vec<_> = keys.iter().map(|k| (*k, std::env::var(k).ok())).collect();
         for k in keys {
-            unsafe { std::env::remove_var(k); }
+            unsafe {
+                std::env::remove_var(k);
+            }
         }
 
         assert_eq!(attachment_secrets_from_env(), (Vec::new(), None));
@@ -655,23 +671,29 @@ mod tests {
         );
         assert_eq!(device_hmac_key_from_env(), b"dev-primary".to_vec());
 
-        unsafe { std::env::set_var("MAIL_ATTACHMENT_TOKEN_SECRET", "att-primary"); }
+        unsafe {
+            std::env::set_var("MAIL_ATTACHMENT_TOKEN_SECRET", "att-primary");
+        }
         assert_eq!(
             attachment_secrets_from_env(),
             (b"att-primary".to_vec(), Some(b"prev-mail".to_vec()))
         );
 
-        let cfg = PolicyRuntimeConfig::new("postgres://u:p@127.0.0.1:1/db", "postgres://u:p@127.0.0.1:1/db", "https://iss.test")
-            .with_denylist_refresh(Duration::from_secs(5))
-            .with_audit_keys("enc-key", "hmac-key")
-            .with_effect_concurrency(0)
-            .with_attachment_secrets_from_env()
-            .with_device_secret_from_env(CryptoProfile::Hybrid)
-            .with_auth_chain(Arc::new(Chain::default()))
-            .with_kerberos(Arc::new(DummyKrb))
-            .with_threat(Arc::new(DummyThreat))
-            .with_edge_limiter(Arc::new(DummyLimiter))
-            .with_guest_allowlist(Arc::new(DummyAllow));
+        let cfg = PolicyRuntimeConfig::new(
+            "postgres://u:p@127.0.0.1:1/db",
+            "postgres://u:p@127.0.0.1:1/db",
+            "https://iss.test",
+        )
+        .with_denylist_refresh(Duration::from_secs(5))
+        .with_audit_keys("enc-key", "hmac-key")
+        .with_effect_concurrency(0)
+        .with_attachment_secrets_from_env()
+        .with_device_secret_from_env(CryptoProfile::Hybrid)
+        .with_auth_chain(Arc::new(Chain::default()))
+        .with_kerberos(Arc::new(DummyKrb))
+        .with_threat(Arc::new(DummyThreat))
+        .with_edge_limiter(Arc::new(DummyLimiter))
+        .with_guest_allowlist(Arc::new(DummyAllow));
         assert_eq!(cfg.effect_concurrency, Some(1));
         assert_eq!(cfg.attachment_secret, b"att-primary".to_vec());
         assert_eq!(cfg.attachment_previous_secret, Some(b"prev-mail".to_vec()));
@@ -693,18 +715,31 @@ mod tests {
 
     #[tokio::test]
     async fn build_rejects_bad_dsns_and_pre_auth_read_without_pool() {
-        let bad_app = PolicyRuntimeConfig::new("postgres://[::1", "postgres://u:p@127.0.0.1:1/db", "https://iss.test");
+        let bad_app = PolicyRuntimeConfig::new(
+            "postgres://[::1",
+            "postgres://u:p@127.0.0.1:1/db",
+            "https://iss.test",
+        );
         let err = PolicyRuntime::build(bad_app, Arc::new(DummyKeys), None, watch::channel(false).1)
             .await
             .err()
             .unwrap();
         assert!(err.contains("open AppPool"), "{err}");
 
-        let bad_worker = PolicyRuntimeConfig::new("postgres://u:p@127.0.0.1:1/db", "postgres://[::1", "https://iss.test");
-        let err = PolicyRuntime::build(bad_worker, Arc::new(DummyKeys), None, watch::channel(false).1)
-            .await
-            .err()
-            .unwrap();
+        let bad_worker = PolicyRuntimeConfig::new(
+            "postgres://u:p@127.0.0.1:1/db",
+            "postgres://[::1",
+            "https://iss.test",
+        );
+        let err = PolicyRuntime::build(
+            bad_worker,
+            Arc::new(DummyKeys),
+            None,
+            watch::channel(false).1,
+        )
+        .await
+        .err()
+        .unwrap();
         assert!(err.contains("open AdminWorkerPool"), "{err}");
 
         let unreachable = PolicyRuntimeConfig::new(
@@ -714,10 +749,15 @@ mod tests {
         )
         .with_audit_keys("enc", "hmac")
         .with_effect_concurrency(2);
-        let err = PolicyRuntime::build(unreachable, Arc::new(DummyKeys), None, watch::channel(false).1)
-            .await
-            .err()
-            .unwrap();
+        let err = PolicyRuntime::build(
+            unreachable,
+            Arc::new(DummyKeys),
+            None,
+            watch::channel(false).1,
+        )
+        .await
+        .err()
+        .unwrap();
         assert!(err.contains("load initial session revocations"), "{err}");
 
         let err = pre_auth_read(None, "SELECT 1", &[]).await.unwrap_err();

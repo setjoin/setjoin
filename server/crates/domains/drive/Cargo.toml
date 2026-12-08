@@ -9,7 +9,7 @@ publish.workspace = true
 setjoin-pg = { path = "../../pg" }
 setjoin-sql-catalog = { path = "../../sql-catalog" }
 setjoin-authz = { path = "../../authz" }
-serde_json = "=1.0.145"
+serde_json = "=1.0.157"
 setjoin-contracts = { path = "../../contracts" }
 setjoin-db = { path = "../../db" }
 sha2 = "=0.10.9"
