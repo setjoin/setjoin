@@ -897,3 +897,131 @@ pub(super) fn spam_trainer_worker(
     let store = crate::recovery_worker::S3Store::from_env()?;
     Ok(Some((SpamTrainer::new(pool, Some(store)), direct)))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn worker_builders_validate_required_env_vars() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let keys = [
+            "DB_WORKER_DSN",
+            "DB_DSN",
+            "DB_DIRECT_DSN",
+            "RUST_WORKERS_ON",
+            "WEBHOOK_SECRET_KEY",
+            "JWT_SECRET",
+            "AD_SYNC_ENABLED",
+        ];
+        let saved: Vec<_> = keys.iter().map(|k| (*k, std::env::var(k).ok())).collect();
+        for k in keys {
+            unsafe { std::env::remove_var(k); }
+        }
+
+        assert!(worker_pool(2).is_err());
+        assert!(!listed("RUST_WORKERS_ON", "booking-expiry"));
+        assert!(ldap_runtime().unwrap().is_none());
+        assert!(ad_runtime().unwrap().is_none());
+        assert!(guest_lifecycle().unwrap().is_none());
+        assert!(booking_expiry().unwrap().is_none());
+        assert!(user_risk_worker().unwrap().is_none());
+        assert!(webhook_dispatcher().unwrap().is_none());
+        assert!(matches!(webhook_workers(None).unwrap(), (None, None)));
+        assert!(exchange_deletion_worker().unwrap().is_none());
+        assert!(spam_trainer_worker().unwrap().is_none());
+
+        unsafe {
+            std::env::set_var("JWT_SECRET", "jwt-sec");
+            std::env::set_var("RUST_WORKERS_ON", "ldap-sync,ad-sync,guest-lifecycle,booking-expiry,user-risk,webhook-publications,exchange-assessment-deletion,spam-trainer");
+        }
+        let _ = webhook_codec();
+        assert!(ldap_runtime().is_err());
+        assert!(ad_runtime().is_err());
+        assert!(guest_lifecycle().is_err());
+        assert!(booking_expiry().is_err());
+        assert!(user_risk_worker().is_err());
+        assert!(webhook_workers(None).is_err());
+        assert!(exchange_deletion_worker().is_err());
+        assert!(spam_trainer_worker().is_err());
+
+        let extra_keys = ["DB_ENCRYPTION_KEY", "AUDIT_HMAC_KEY", "HOSTNAME"];
+        let saved_extra: Vec<_> = extra_keys.iter().map(|k| (*k, std::env::var(k).ok())).collect();
+        unsafe {
+            std::env::set_var("DB_DSN", "postgres://u:p@127.0.0.1:1/db");
+        }
+        assert!(ldap_runtime().is_err());
+        assert!(webhook_dispatcher().is_err());
+        assert!(guest_lifecycle().is_err());
+
+        unsafe {
+            std::env::set_var("DB_WORKER_DSN", "postgres://u:p@127.0.0.1:1/db");
+            std::env::set_var("DB_DIRECT_DSN", "postgres://u:p@127.0.0.1:1/db");
+            std::env::set_var("HOSTNAME", "mail.unit.test");
+            std::env::set_var(
+                "RUST_WORKERS_ON",
+                "identity-source-runtime,bulk-role-jobs,email-address-policy-jobs,                 identity-operations,identity-transitions,booking-expiry,user-risk,                 security-event-delivery,tls-rpt-report,meet-reconcile,push-drain,                 drive-maintenance,drive-preview,calendar-subscription-sync,notify-drain,                 approval-notify,webhook-publications",
+            );
+        }
+        assert!(identity_source_runtime().is_ok());
+        assert!(admin_job_workers().is_ok());
+        assert!(identity_workers().is_ok());
+        assert!(approval_worker().is_ok());
+        assert!(booking_expiry().is_ok());
+        assert!(user_risk_worker().is_ok());
+        assert!(secevents_worker().is_ok());
+        assert!(tls_rpt_worker().is_ok());
+        assert!(subscription_sync().is_ok());
+        assert!(meet_reconcile_worker().is_ok());
+        assert!(push_drain_worker().is_ok());
+        let _ = notify_drain_worker(false);
+        let _ = drive_maintenance_worker();
+        let _ = drive_preview_worker();
+        let _ = drive_watch_worker();
+        let _ = session_worker();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let disp = webhook_dispatcher().unwrap();
+            let _ = webhook_workers(disp.as_ref());
+            let _ = mail_worker_adapters(disp.as_ref()).await;
+            let _ = migration_runner(disp.as_ref()).await;
+            let _ = work_queue_worker(false, None).await;
+        });
+
+        unsafe {
+            std::env::set_var("DB_WORKER_DSN", "postgres://u:p@127.0.0.1:1/db?connect_timeout=1");
+            std::env::set_var(
+                "RUST_WORKERS_ON",
+                "dmarc-report,mail-work,mailbox-lifecycle,migration-runner,drive-watch,blob-cleanup,session-denylist-refresh,mail-work-queue",
+            );
+        }
+        let _ = blob_cleanup_enabled();
+        let _ = blob_cleanup_store();
+        let _ = drive_watch_worker();
+        let _ = session_worker();
+        rt.block_on(async {
+            let disp = webhook_dispatcher().unwrap();
+            let _ = webhook_workers(disp.as_ref());
+            let _ = mail_worker_adapters(disp.as_ref()).await;
+            let _ = migration_runner(disp.as_ref()).await;
+            let _ = dmarc_report_worker().await;
+            let _ = work_queue_worker(false, None).await;
+        });
+
+        for (k, v) in saved_extra {
+            match v {
+                Some(val) => unsafe { std::env::set_var(k, val) },
+                None => unsafe { std::env::remove_var(k) },
+            }
+        }
+        for (k, v) in saved {
+            match v {
+                Some(val) => unsafe { std::env::set_var(k, val) },
+                None => unsafe { std::env::remove_var(k) },
+            }
+        }
+    }
+}

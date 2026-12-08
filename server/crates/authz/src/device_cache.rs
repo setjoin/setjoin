@@ -130,3 +130,21 @@ impl DeviceRevocationView for DeviceCacheRevocationView {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn device_cache_new_and_unreachable_db_fail_closed() {
+        let cache = Arc::new(DeviceCache::new());
+        let app = AppPool::from_dsn("postgres://u:p@127.0.0.1:1/db?connect_timeout=1", 1).unwrap();
+        let admin = AdminWorkerPool::from_dsn("postgres://u:p@127.0.0.1:1/db?connect_timeout=1", 1).unwrap();
+        // No admin pool -> fail-closed true.
+        assert!(cache.revoked_enabled(None, "fp-1").await);
+        // Unreachable DB -> fail-closed true via view.
+        let view = cache.clone().into_revocation_view(app, Some(admin));
+        assert!(view.is_device_revoked_when_enabled("fp-1").await);
+        assert!(view.is_device_revoked("fp-1").await);
+    }
+}

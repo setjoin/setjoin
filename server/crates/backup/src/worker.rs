@@ -922,4 +922,44 @@ mod tests {
             Some(&prev_keys)
         ));
     }
+
+    #[tokio::test]
+    async fn engine_retention_fail_and_process_fail_closed() {
+        use super::Engine;
+        use crate::store::Store;
+        use ring::signature::Ed25519KeyPair;
+        use setjoin_pg::{Timeouts, WorkerPool};
+        use std::time::Duration;
+
+        let fast = WorkerPool::from_dsn_with(
+            "postgres://u:p@127.0.0.1:1/db",
+            1,
+            Timeouts {
+                pool_wait: Duration::from_millis(20),
+                create: Duration::from_millis(20),
+                statement: Duration::from_millis(20),
+            },
+        )
+        .unwrap();
+        let tmp = std::env::temp_dir().join(format!("setjoin-backup-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let store = Store::driver("posix", "", "", tmp.to_str().unwrap(), "", "").unwrap();
+        let rng = ring::rand::SystemRandom::new();
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let signer = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let engine = Engine {
+            pool: fast,
+            direct: String::new(),
+            primary: store.clone(),
+            backup: store,
+            signer,
+            replica: None,
+        };
+        assert!(engine.retention().await.is_err());
+        assert!(engine.fail(1, vec!["err".into()], 0, 0, 0).await.is_err());
+        let mut replicas = tokio::task::JoinSet::new();
+        assert!(engine.process_inner(1, &mut replicas).await.is_err());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

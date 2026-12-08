@@ -1395,4 +1395,25 @@ mod tests {
         assert_eq!(id.len(), 36);
         assert_eq!(&id[14..15], "4");
     }
+
+    #[tokio::test]
+    async fn load_subscription_secret_fails_closed_without_codec_or_db() {
+        let pool = WorkerPool::from_dsn("postgres://u:p@127.0.0.1:1/db?connect_timeout=1", 1).unwrap();
+        assert!(load_subscription_secret(&pool, None, 1).await.is_err());
+        let codec = setjoin_platform::webhook_secret::SecretCodec::new(
+            b"secret-key",
+            setjoin_config_secret::CryptoProfile::Standard,
+        );
+        assert!(load_subscription_secret(&pool, Some(&codec), 1).await.is_err());
+
+        let raw_ev = CloudEvent::with_raw_data("evt_r", "s", "k", "2026-10-01T00:00:00Z", Some(r#"{"b":2}"#));
+        assert!(raw_ev.marshal().contains(r#""data":{"b":2}"#));
+        let null_ev = CloudEvent::with_raw_data("evt_n", "s", "k", "2026-10-01T00:00:00Z", None);
+        assert!(null_ev.marshal().contains(r#""data":null"#));
+
+        let disp = Dispatcher::new(pool.clone(), Some(codec));
+        disp.retry_pending().await;
+        PublicationWorker::new(disp.clone()).tick().await;
+        RetryWorker::new(disp).tick().await;
+    }
 }

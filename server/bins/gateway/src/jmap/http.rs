@@ -446,3 +446,23 @@ async fn guest_session(
     );
     response
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn matches_all_jmap_http_peripheral_paths() {
+        assert!(matches(&Method::GET, "/.well-known/jmap"));
+        assert!(matches(&Method::HEAD, "/.well-known/jmap"));
+        assert!(!matches(&Method::POST, "/.well-known/jmap"));
+        assert!(matches(&Method::POST, "/api/mail/attachment-transfer-token"));
+        assert!(matches(&Method::POST, "/mail/attachment-transfer-token"));
+        assert!(matches(&Method::POST, "/jmap/upload/acc1"));
+        assert!(!matches(&Method::POST, "/jmap/upload/acc1/extra"));
+        assert!(matches(&Method::GET, "/jmap/download/acc1/blob1/name.txt"));
+        assert!(!matches(&Method::GET, "/jmap/download/acc1//name.txt"));
+        assert!(matches(&Method::GET, "/jmap/recovery-raw/acc1/blob1"));
+        assert!(!matches(&Method::POST, "/jmap/recovery-raw/acc1/blob1"));
+    }
+}

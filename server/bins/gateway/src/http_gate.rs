@@ -889,4 +889,82 @@ mod tests {
             "missing device proof headers must not capture body"
         );
     }
+
+    #[tokio::test]
+    async fn map_http_gate_denial_and_adapter_helpers_cover_variants() {
+        struct NoKeys;
+        impl KeySource for NoKeys {
+            async fn key(&self, _kid: &str) -> Option<setjoin_authz::token::VerifyingKey> {
+                None
+            }
+        }
+        let pool = setjoin_pg::AppPool::from_dsn("postgres://u:p@127.0.0.1:1/db?connect_timeout=1", 1).unwrap();
+        let gate = Arc::new(PolicyGate::new(pool, Arc::new(NoKeys), "https://iss.test"));
+        let adapter = PolicyGateHttpAdapter::new(gate.clone());
+        assert!(Arc::ptr_eq(adapter.policy_gate(), &gate));
+        adapter.shutdown().await;
+
+        let allow = GatewayGuestAllowlist;
+        assert!(!allow.allows("INVALID METHOD!", "/api/x"));
+
+        let ctx = RequestContext {
+            identity: crate::ClientIdentity {
+                client_ip: "127.0.0.1".parse().unwrap(),
+                proto: "https",
+            },
+            upstream: crate::proxy::Upstream::disabled(),
+        };
+        let req = Request::get("/api/v1/mail")
+            .header(header::AUTHORIZATION, "Basic dXNlcjpzZWNyZXQ=")
+            .body(http_body_util::Empty::<Bytes>::new().map_err(|n| match n {}).boxed())
+            .unwrap();
+        assert_eq!(protocol_disabled(&req, &ctx).status(), hyper::StatusCode::NOT_FOUND);
+
+        for d in [
+            GateDenial::InvalidCredential,
+            GateDenial::CsrfOrOriginRejected,
+            GateDenial::EdgeRateLimited,
+            GateDenial::ThreatRejected { delay: std::time::Duration::ZERO },
+            GateDenial::TlsRequired,
+            GateDenial::GuestNotFound,
+            GateDenial::GuestRefused,
+            GateDenial::GuestInactive,
+            GateDenial::SessionRevoked,
+            GateDenial::DenylistUnavailable,
+            GateDenial::TokenBindingFailed,
+            GateDenial::SignInFrequencyExpired,
+            GateDenial::DeviceComplianceFailed { title: "t", detail: "d" },
+            GateDenial::DeviceRevoked,
+            GateDenial::DeviceLockdown,
+            GateDenial::PolicyBlocked {
+                reason: "r".into(),
+                remediation: "rem".into(),
+                terms_id: 0,
+                correlation_id: None,
+            },
+            GateDenial::StepUpRequired { reason: "s".into(), correlation_id: None },
+            GateDenial::EntitlementDenied("mail".into()),
+            GateDenial::MailboxBlocked,
+            GateDenial::NoPrimaryMailbox,
+            GateDenial::TotpRefused,
+            GateDenial::ProtocolDisabled("feature.imap"),
+            GateDenial::AuthMethodDisabled("oidc"),
+            GateDenial::DeviceBoundRefused,
+            GateDenial::Unavailable("down".into()),
+        ] {
+            let res = map_http_gate_denial(&gate, &req, &ctx, d, true).await;
+            assert!(res.is_err());
+        }
+        let _ = map_http_gate_denial(&gate, &req, &ctx, GateDenial::InvalidCredential, false).await;
+
+        use hyper::body::Body as _;
+        let mut chained = ChainedBody {
+            prefix: std::collections::VecDeque::from([Ok(hyper::body::Frame::data(Bytes::from_static(b"hi")))]),
+            rest: http_body_util::Empty::<Bytes>::new().map_err(|n| match n {}).boxed(),
+        };
+        assert!(!chained.is_end_stream());
+        assert!(http_body_util::BodyExt::frame(&mut chained).await.is_some());
+        assert!(chained.is_end_stream());
+        assert!(adapter.check_optional_guest_belt(req.headers(), "GET", "/api/x", ProtocolSurface::Http, &ctx.identity).await.is_none());
+    }
 }

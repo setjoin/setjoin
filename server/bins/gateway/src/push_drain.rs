@@ -1274,3 +1274,28 @@ async fn send_system_mail(
     .map(|_| ())
     .map_err(|_| "enqueue".to_string())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn push_drain_fails_closed_on_unreachable_pool() {
+        let fast = WorkerPool::from_dsn_with(
+            "postgres://u:p@127.0.0.1:1/db",
+            1,
+            setjoin_pg::Timeouts {
+                pool_wait: Duration::from_millis(20),
+                create: Duration::from_millis(20),
+                statement: Duration::from_millis(20),
+            },
+        )
+        .unwrap();
+        let (providers, _) = setjoin_push::build();
+        let d = PushIntentDrain::new(fast, providers, None);
+        assert!(d.query_ro("SELECT 1", &[]).await.is_err());
+        assert!(d.query_rw("SELECT 1", &[]).await.is_err());
+        assert!(d.exec_rw("SELECT 1", &[]).await.is_err());
+        d.tick().await;
+    }
+}

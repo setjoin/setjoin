@@ -659,4 +659,13 @@ mod tests {
         )
         .is_err());
     }
+
+    #[tokio::test]
+    async fn enabled_and_tick_fail_closed_on_unreachable_pool() {
+        let pool = WorkerPool::from_dsn("postgres://u:p@127.0.0.1:1/db?connect_timeout=1", 1).unwrap();
+        assert!(!enabled(&pool).await);
+        let worker = Arc::new(TlsRptReport::new(pool, "mail.test".into()));
+        worker.tick().await;
+        worker.run_until(std::future::ready(())).await;
+    }
 }

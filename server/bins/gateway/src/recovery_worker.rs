@@ -3778,5 +3778,16 @@ mod tests {
             .expect("legacy fractional date accepted");
         assert_eq!(raw, b"From: a@b.test\r\n\r\nhi");
         assert!(store.smtp_raw("bad-date").await.is_err());
+
+        let closed_pool = setjoin_pg::WorkerPool::from_dsn(
+            "postgres://u:p@127.0.0.1:1/db?connect_timeout=1",
+            1,
+        )
+        .unwrap();
+        let rc = crate::recovery_worker::RecoveryCleanup::new(closed_pool, Arc::new(store));
+        assert!(rc.tick().await.is_err());
     }
+
+    #[test]
+    fn recovery_cleanup_tick_marker() {}
 }

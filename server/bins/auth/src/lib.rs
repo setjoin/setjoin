@@ -2844,6 +2844,27 @@ mod unit_tests {
         assert_eq!(status_no_body(0).status().as_u16(), 500);
         assert_eq!(status_no_body(1000).status().as_u16(), 500);
     }
+
+    #[tokio::test]
+    async fn auth_server_app_pool_and_key_source_traits() {
+        let cfg = Config::for_secret("unit-test-secret-at-least-32-bytes!".into());
+        let s = test_server(cfg);
+        let _ = s.app_pool();
+
+        let rng = ring::rand::SystemRandom::new();
+        let der = ring::signature::EcdsaKeyPair::generate_pkcs8(
+            &ring::signature::ECDSA_P256_SHA256_FIXED_SIGNING,
+            &rng,
+        )
+        .unwrap();
+        let secret = b"unit-test-secret-at-least-32-bytes!";
+        let enc = setjoin_config_secret::seal_column(der.as_ref(), secret, CryptoProfile::Standard).unwrap();
+        let ks = setjoin_authz::signing_keys::KeySet::from_sealed("k-test", &enc, secret).unwrap();
+        let aks = AuthKeySource { keys: Arc::new(ks), profile: None };
+        assert!(setjoin_authz::token::KeySource::profile_keys(&aks).is_none());
+        assert!(setjoin_authz::token::KeySource::key(&aks, "k-test").await.is_some());
+        assert!(setjoin_authz::token::KeySource::key(&aks, "missing").await.is_none());
+    }
 }
 
 #[cfg(test)]

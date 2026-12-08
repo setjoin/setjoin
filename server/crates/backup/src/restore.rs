@@ -494,4 +494,12 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    #[tokio::test]
+    async fn restore_queries_fail_closed_on_unreachable_pool() {
+        let pool = WorkerPool::from_dsn("postgres://u:p@127.0.0.1:1/db?connect_timeout=1", 1).unwrap();
+        assert!(user_count(&pool).await.is_err());
+        assert!(domain_count(&pool).await.is_err());
+        assert!(start_job(&pool, "full").await.is_err());
+    }
 }

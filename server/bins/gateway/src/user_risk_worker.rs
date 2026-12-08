@@ -147,3 +147,15 @@ impl UserRisk {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn user_risk_tick_fails_closed_when_pool_unreachable() {
+        let pool = WorkerPool::from_dsn("postgres://u:p@127.0.0.1:1/db?connect_timeout=1", 1).unwrap();
+        let w = UserRisk::new(pool);
+        w.tick().await.unwrap();
+    }
+}

@@ -137,3 +137,26 @@ impl NotifyIntentDrain {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn notify_drain_fails_closed_on_unreachable_pool() {
+        let fast = WorkerPool::from_dsn_with(
+            "postgres://u:p@127.0.0.1:1/db",
+            1,
+            setjoin_pg::Timeouts {
+                pool_wait: Duration::from_millis(20),
+                create: Duration::from_millis(20),
+                statement: Duration::from_millis(20),
+            },
+        )
+        .unwrap();
+        let d = NotifyIntentDrain::new(fast);
+        assert!(d.drain_once().await.is_err());
+        assert!(d.prune_stale_once().await.is_err());
+        d.tick().await;
+    }
+}

@@ -535,3 +535,206 @@ impl Drop for SessionRegistration {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::policy_gate::DenylistView;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct MockSink {
+        reconciled: AtomicUsize,
+        applied: AtomicUsize,
+    }
+    impl ProtocolSessionSink for MockSink {
+        fn reconcile(&self, rows: &[ProtocolRevocationRow]) {
+            self.reconciled.store(rows.len(), Ordering::SeqCst);
+        }
+        fn apply(&self, _row: &ProtocolRevocationRow) {
+            self.applied.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn compaction_protocol_rows_and_notification_cover_scopes() {
+        let pool = AdminWorkerPool::from_dsn("postgres://u:p@127.0.0.1:1/db", 1).unwrap();
+        let denylist = SessionDenylist::new(pool);
+        let sink = Arc::new(MockSink {
+            reconciled: AtomicUsize::new(0),
+            applied: AtomicUsize::new(0),
+        });
+        denylist.attach_protocol(sink.clone());
+        assert!(!denylist.loaded());
+        assert!(!denylist.listening());
+
+        let now = utc_nanos(Timestamp::now());
+        let future = Timestamp::now().checked_add(jiff::Span::new().hours(2)).unwrap();
+        let not_before = Timestamp::now();
+        let closed = Arc::new(AtomicUsize::new(0));
+        let close_fn = {
+            let closed = closed.clone();
+            Arc::new(move || {
+                closed.fetch_add(1, Ordering::SeqCst);
+            }) as CloseSession
+        };
+        let reg = denylist.register_session(42, Timestamp::UNIX_EPOCH, "jti-1", "fam-1", close_fn.clone());
+        let _invalid_reg = denylist.register_session(0, Timestamp::UNIX_EPOCH, "j", "f", close_fn.clone());
+
+        let notif_all = serde_json::json!({
+            "user_id": 42,
+            "scope": "all",
+            "not_before": not_before.to_string(),
+            "expires_at": null,
+        })
+        .to_string();
+        denylist.apply_notification(&notif_all).unwrap();
+        assert_eq!(closed.load(Ordering::SeqCst), 1);
+        assert_eq!(sink.applied.load(Ordering::SeqCst), 1);
+        assert!(DenylistView::is_revoked(&denylist, 42, "x", "y", 100));
+        drop(reg);
+
+        // Registering while already matching protocol_rows closes immediately.
+        let _reg2 = denylist.register_session(42, Timestamp::UNIX_EPOCH, "j", "f", close_fn);
+        assert_eq!(closed.load(Ordering::SeqCst), 2);
+
+        // Duplicate older `all` and invalid/expired/unknown scopes are ignored cleanly.
+        let mut st = DenylistState::default();
+        apply_protocol_row(
+            &mut st,
+            SessionRevocation {
+                user_id: 0,
+                scope: "all".into(),
+                jti: String::new(),
+                family: String::new(),
+                not_before_nanos: now,
+                expires_at_nanos: None,
+            },
+            now,
+        );
+        apply_protocol_row(
+            &mut st,
+            SessionRevocation {
+                user_id: 7,
+                scope: "unknown".into(),
+                jti: String::new(),
+                family: String::new(),
+                not_before_nanos: now,
+                expires_at_nanos: None,
+            },
+            now,
+        );
+        apply_protocol_row(
+            &mut st,
+            SessionRevocation {
+                user_id: 7,
+                scope: "all".into(),
+                jti: String::new(),
+                family: String::new(),
+                not_before_nanos: now + 100,
+                expires_at_nanos: None,
+            },
+            now,
+        );
+        apply_protocol_row(
+            &mut st,
+            SessionRevocation {
+                user_id: 7,
+                scope: "all".into(),
+                jti: String::new(),
+                family: String::new(),
+                not_before_nanos: now + 50,
+                expires_at_nanos: None,
+            },
+            now,
+        );
+        assert_eq!(st.protocol_rows.len(), 1);
+
+        let compacted = compact_rows(
+            vec![
+                SessionRevocation {
+                    user_id: 7,
+                    scope: "jti".into(),
+                    jti: "j1".into(),
+                    family: String::new(),
+                    not_before_nanos: now,
+                    expires_at_nanos: Some(utc_nanos(future)),
+                },
+                SessionRevocation {
+                    user_id: 7,
+                    scope: "family".into(),
+                    jti: String::new(),
+                    family: "f1".into(),
+                    not_before_nanos: now,
+                    expires_at_nanos: None,
+                },
+                SessionRevocation {
+                    user_id: 7,
+                    scope: "bogus".into(),
+                    jti: String::new(),
+                    family: String::new(),
+                    not_before_nanos: now,
+                    expires_at_nanos: None,
+                },
+                SessionRevocation {
+                    user_id: 7,
+                    scope: "all".into(),
+                    jti: String::new(),
+                    family: String::new(),
+                    not_before_nanos: now,
+                    expires_at_nanos: Some(now - 10),
+                },
+            ],
+            now,
+        );
+        assert_eq!(compacted.len(), 2);
+        assert!(protocol_row(&compacted[0]).is_none());
+
+        // Malformed notifications, unknown scope & DenylistView catch-up
+        assert!(denylist.apply_notification("not-json").is_err());
+        assert!(denylist
+            .apply_notification(r#"{"scope":123,"user_id":1,"not_before":"2026-01-01T00:00:00Z"}"#)
+            .is_err());
+        assert!(denylist
+            .apply_notification(
+                r#"{"kind":"all","user_id":"bad","not_before":"2026-01-01T00:00:00Z"}"#
+            )
+            .is_err());
+        assert!(denylist
+            .apply_notification(
+                r#"{"kind":"all","user_id":null,"not_before":"2026-01-01T00:00:00Z"}"#
+            )
+            .is_ok());
+
+        let dup_compacted = compact_rows(
+            vec![
+                SessionRevocation {
+                    user_id: 9,
+                    scope: "all".into(),
+                    jti: String::new(),
+                    family: String::new(),
+                    not_before_nanos: now + 10,
+                    expires_at_nanos: None,
+                },
+                SessionRevocation {
+                    user_id: 9,
+                    scope: "all".into(),
+                    jti: String::new(),
+                    family: String::new(),
+                    not_before_nanos: now + 20,
+                    expires_at_nanos: None,
+                },
+            ],
+            now,
+        );
+        assert_eq!(dup_compacted.len(), 1);
+        let unknown_row = SessionRevocation {
+            user_id: 7,
+            scope: "other".into(),
+            jti: String::new(),
+            family: String::new(),
+            not_before_nanos: now + 1000,
+            expires_at_nanos: None,
+        };
+        assert!(!matches_session(&unknown_row, 7, now, "j1", "f1"));
+    }
+}

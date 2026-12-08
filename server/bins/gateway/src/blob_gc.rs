@@ -1341,3 +1341,81 @@ impl<S: ObjectStore> BlobGcWorker<S> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    #[tokio::test]
+    async fn effective_mode_env_override_and_unreachable_pool_paths() {
+        let _guard = ENV_LOCK.lock().await;
+        let saved = std::env::var("BLOB_GC_MODE").ok();
+        let pool = WorkerPool::from_dsn("postgres://u:p@127.0.0.1:1/db?connect_timeout=1", 1).unwrap();
+
+        unsafe { std::env::set_var("BLOB_GC_MODE", "shadow"); }
+        assert_eq!(effective_mode(&pool).await.unwrap(), GcMode::Shadow);
+
+        unsafe { std::env::set_var("BLOB_GC_MODE", "bogus_mode"); }
+        assert!(effective_mode(&pool).await.is_err());
+
+        unsafe { std::env::remove_var("BLOB_GC_MODE"); }
+        let err = effective_mode(&pool).await.unwrap_err();
+        assert!(err.contains("blob_gc_config begin failed"), "{err}");
+
+        let prom = METRICS.render_prometheus();
+        assert!(prom.contains("shadow_runs_total"));
+
+        match saved {
+            Some(v) => unsafe { std::env::set_var("BLOB_GC_MODE", v) },
+            None => unsafe { std::env::remove_var("BLOB_GC_MODE") },
+        }
+    }
+
+    #[tokio::test]
+    async fn blob_gc_worker_unreachable_pool_paths() {
+        let fast = WorkerPool::from_dsn_with(
+            "postgres://u:p@127.0.0.1:1/db",
+            1,
+            setjoin_pg::Timeouts {
+                pool_wait: Duration::from_millis(20),
+                create: Duration::from_millis(20),
+                statement: Duration::from_millis(20),
+            },
+        )
+        .unwrap();
+        let store = Arc::new(S3Store::new("http://127.0.0.1:1", "b", "ak", "sk").unwrap());
+        let w = BlobGcWorker::new(fast, store)
+            .with_grace_minutes(1)
+            .with_cooldown_minutes(1)
+            .with_batch_size(5)
+            .with_s3_delete_timeout(Duration::from_millis(50))
+            .with_max_consecutive_errors(2)
+            .with_tick_budget(Duration::from_secs(1))
+            .with_staging_ttl(Duration::from_secs(60));
+        assert!(w.tick().await.is_err());
+        assert!(w.tick_with_mode(GcMode::Shadow).await.is_err());
+        assert!(w.tick_with_mode(GcMode::Live).await.is_err());
+        assert!(w.claim_purging(&"0".repeat(64), 1, 1, 0).await.is_err());
+        assert!(w.purge_one(&"0".repeat(64), 0).await.is_err());
+        assert_eq!(w.sweep_orphaned_extracted_text(1, 1).await, 0);
+        assert_eq!(w.sweep_orphaned_message_blobs(0, Instant::now()).await, 0);
+        let _ = w.sweep_abandoned_staging(Instant::now()).await;
+        assert!(w.resolve_config(None).await.is_err());
+
+        let invalid_w = w.with_worm_config(crate::blob_retention::Config::Invalid);
+        assert!(invalid_w.resolve_worm_days().is_err());
+        let zero_days_w = BlobGcWorker::new(
+            WorkerPool::from_dsn("postgres://u:p@127.0.0.1:1/db", 1).unwrap(),
+            Arc::new(S3Store::new("http://127.0.0.1:1", "b", "ak", "sk").unwrap()),
+        )
+        .with_worm_config(crate::blob_retention::Config::On(
+            crate::blob_retention::Worm {
+                mode: "GOVERNANCE".into(),
+                days: 0,
+            },
+        ));
+        assert!(zero_days_w.resolve_worm_days().is_err());
+    }
+}

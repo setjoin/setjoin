@@ -720,6 +720,7 @@ fn parse_basic_header(headers: &HeaderMap) -> Option<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use http_body_util::BodyExt;
     use hyper::header::{HeaderValue, AUTHORIZATION};
 
     fn auth_headers(value: &[u8]) -> HeaderMap {
@@ -749,5 +750,81 @@ mod tests {
         );
         assert_eq!(parse_basic_header(&auth_headers(b"Basic dXNlcg==")), None);
         assert_eq!(parse_basic_header(&auth_headers(b"Basic //86YWI=")), None);
+    }
+
+    #[tokio::test]
+    async fn map_dav_and_drive_native_denials_cover_all_variants() {
+        let pool = setjoin_pg::AppPool::from_dsn("postgres://u:p@127.0.0.1:1/db", 1).unwrap();
+        let tx = TxFactory::without_listener(pool, None);
+        let ctx = RequestContext {
+            identity: crate::ClientIdentity {
+                client_ip: "127.0.0.1".parse().unwrap(),
+                proto: "https",
+            },
+            upstream: crate::proxy::Upstream::disabled(),
+        };
+        let req = Request::get("/dav/cal")
+            .header(hyper::header::AUTHORIZATION, "Basic dXNlcjpzZWNyZXQ=")
+            .body(http_body_util::Empty::<bytes::Bytes>::new().map_err(|n| match n {}).boxed())
+            .unwrap();
+        let denials = vec![
+            GateDenial::ThreatRejected { delay: std::time::Duration::ZERO },
+            GateDenial::InvalidCredential,
+            GateDenial::SessionRevoked,
+            GateDenial::DenylistUnavailable,
+            GateDenial::TokenBindingFailed,
+            GateDenial::SignInFrequencyExpired,
+            GateDenial::DeviceComplianceFailed { title: "noncompliant", detail: "update" },
+            GateDenial::DeviceRevoked,
+            GateDenial::DeviceLockdown,
+            GateDenial::PolicyBlocked {
+                reason: "blocked".into(),
+                remediation: "contact admin".into(),
+                terms_id: 1,
+                correlation_id: None,
+            },
+            GateDenial::StepUpRequired { reason: "mfa".into(), correlation_id: None },
+            GateDenial::EntitlementDenied("calendar".into()),
+            GateDenial::CsrfOrOriginRejected,
+            GateDenial::EdgeRateLimited,
+            GateDenial::ProtocolDisabled("feature.caldav"),
+            GateDenial::TlsRequired,
+            GateDenial::Unavailable("down".into()),
+            GateDenial::DeviceBoundRefused,
+            GateDenial::GuestNotFound,
+            GateDenial::GuestInactive,
+            GateDenial::GuestRefused,
+        ];
+        for d in denials {
+            let r1 = map_dav_denial(ProtocolSurface::CalDav, &tx, &req, &ctx, d.clone(), None).await;
+            assert!(r1.status().as_u16() >= 400);
+            let r2 = map_drive_native_denial(&req, &ctx, d.clone(), true).await;
+            assert!(r2.status().as_u16() >= 400);
+            let r3 = map_drive_native_denial(&req, &ctx, d, false).await;
+            assert!(r3.status().as_u16() >= 400);
+        }
+
+        struct NoKeys;
+        impl KeySource for NoKeys {
+            async fn key(&self, _kid: &str) -> Option<setjoin_authz::token::VerifyingKey> {
+                None
+            }
+        }
+        struct NoKrb;
+        impl KerberosValidator for NoKrb {
+            fn validate_spnego<'a>(
+                &'a self,
+                _token: &'a [u8],
+            ) -> setjoin_authz::kerberos::ValidateFuture<'a> {
+                Box::pin(async { Err(setjoin_authz::kerberos::KerberosError::MalformedToken("x")) })
+            }
+        }
+        let dav = DavBasicAuth {
+            chain: Some(Arc::new(Chain::default())),
+            password_cache: Arc::new(PasswordCache::new()),
+            threat: None,
+            kerberos: Some(Arc::new(NoKrb)),
+        };
+        let _gate = dav.build_gate(&tx, Arc::new(NoKeys), "https://iss.test");
     }
 }

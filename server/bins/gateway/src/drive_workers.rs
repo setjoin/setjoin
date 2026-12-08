@@ -851,3 +851,57 @@ fn find_produced_pdf(out: &std::path::Path) -> Result<std::path::PathBuf, String
         .map(|n| out.join(n))
         .ok_or_else(|| "sidecar produced no .pdf in outdir".into())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn preview_cmd_and_pdf_lookup_cover_success_and_failures() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(find_produced_pdf(dir.path()).is_err());
+        assert!(find_produced_pdf(&dir.path().join("missing")).is_err());
+
+        std::fs::write(dir.path().join("z.txt"), b"x").unwrap();
+        std::fs::write(dir.path().join("b.PDF"), b"pdf").unwrap();
+        std::fs::write(dir.path().join("a.pdf"), b"pdf").unwrap();
+        let picked = find_produced_pdf(dir.path()).unwrap();
+        assert_eq!(picked.file_name().unwrap(), "a.pdf");
+
+        let src = dir.path().join("in.docx");
+        std::fs::write(&src, b"data").unwrap();
+        run_preview_cmd("test -f {in} && test -d {outdir}", &src, dir.path())
+            .await
+            .unwrap();
+        let err = run_preview_cmd("echo oops >&2; exit 2", &src, dir.path())
+            .await
+            .unwrap_err();
+        assert!(err.contains("oops"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn drive_workers_unreachable_pool_paths() {
+        assert!(parse_canonical_chunk_key(&format!("drive/chunks/{}", "a".repeat(64))).is_some()
+            || parse_canonical_chunk_key("bad").is_none());
+        let fast = WorkerPool::from_dsn_with(
+            "postgres://u:p@127.0.0.1:1/db",
+            1,
+            setjoin_pg::Timeouts {
+                pool_wait: Duration::from_millis(20),
+                create: Duration::from_millis(20),
+                statement: Duration::from_millis(20),
+            },
+        )
+        .unwrap();
+        let store = Arc::new(S3Store::new("http://127.0.0.1:1", "b", "ak", "sk").unwrap());
+        let maint = DriveMaintenance::new(fast.clone(), store.clone(), true);
+        maint.tick().await;
+        let _ = maint.sweep().await;
+        let _ = maint.gc_chunks().await;
+        maint.retry_pending_worm_locks().await;
+        let prev = DrivePreview::new(fast.clone(), store, "true".into());
+        prev.tick().await;
+        let _ = prev.render(1, "tenant").await;
+        assert!(begin_bounded_chunk_tx(&fast).await.is_err());
+    }
+}

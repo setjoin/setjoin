@@ -2068,4 +2068,119 @@ mod tests {
         assert_eq!(v["detail"], "step_up_required");
         assert_eq!(v["instance"], "/api/v1/agent/grants");
     }
+
+    #[tokio::test]
+    async fn agent_route_traits_and_confirm_denials_cover_handlers() {
+        use crate::Intercept;
+        struct NoKeys;
+        impl KeySource for NoKeys {
+            async fn key(&self, _kid: &str) -> Option<setjoin_authz::token::VerifyingKey> {
+                None
+            }
+        }
+        let exec = AppPool::from_dsn("postgres://u:p@127.0.0.1:1/db?connect_timeout=1", 1).unwrap();
+        let worker = WorkerPool::from_dsn("postgres://u:p@127.0.0.1:1/db?connect_timeout=1", 1).unwrap();
+        let tx_factory = setjoin_authz::principals::TxFactory::without_listener(exec.clone(), None);
+        let keys = Arc::new(NoKeys);
+        let policy_gate = Arc::new(PolicyGate::from_tx_factory(tx_factory.clone(), keys.clone(), "https://iss.test"));
+        let route = AgentRoute {
+            exec,
+            worker,
+            tx_factory,
+            keys,
+            issuer: "https://iss.test".into(),
+            production: false,
+            policy_gate,
+            auth_authority: None,
+            drive_store: None,
+        };
+
+
+        let empty_body = || http_body_util::Empty::<bytes::Bytes>::new().map_err(|n| match n {}).boxed();
+        let req_mcp = Request::post("/mcp").body(empty_body()).unwrap();
+        assert!(route.owns_policy_gate(&req_mcp));
+        assert!(route.skips_outer_guest_belt(&req_mcp));
+        assert!(!route.requires_session(&req_mcp));
+        assert!(route.matches(&req_mcp));
+
+        let ctx = RequestContext {
+            identity: crate::ClientIdentity {
+                client_ip: "127.0.0.1".parse().unwrap(),
+                proto: "https",
+            },
+            upstream: crate::proxy::Upstream::disabled(),
+        };
+        // /api/v1/agent/confirm/act-1 without GateAdmission fails closed with 401
+        let req_confirm = Request::post("/api/v1/agent/confirm/act-1")
+            .body(empty_body())
+            .unwrap();
+        let resp = route.handle(req_confirm, ctx.clone()).await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        // /mcp without live DB fails closed via handle_agent_surface (503/403)
+        let resp_mcp = route.handle(req_mcp, ctx).await;
+        assert!(resp_mcp.status().as_u16() >= 400);
+    }
+
+    #[tokio::test]
+    async fn oauth_discovery_register_token_and_surface_routes_fail_closed_or_reply() {
+        use crate::Intercept;
+        struct NoKeys;
+        impl KeySource for NoKeys {
+            async fn key(&self, _kid: &str) -> Option<setjoin_authz::token::VerifyingKey> {
+                None
+            }
+        }
+        let exec = AppPool::from_dsn("postgres://u:p@127.0.0.1:1/db?connect_timeout=1", 1).unwrap();
+        let worker = WorkerPool::from_dsn("postgres://u:p@127.0.0.1:1/db?connect_timeout=1", 1).unwrap();
+        let tx_factory = setjoin_authz::principals::TxFactory::without_listener(exec.clone(), None);
+        let keys = Arc::new(NoKeys);
+        let policy_gate = Arc::new(PolicyGate::from_tx_factory(tx_factory.clone(), keys.clone(), "https://iss.test"));
+        let route = AgentRoute {
+            exec,
+            worker,
+            tx_factory,
+            keys,
+            issuer: "https://iss.test".into(),
+            production: false,
+            policy_gate,
+            auth_authority: None,
+            drive_store: None,
+        };
+        let empty_body = || http_body_util::Empty::<bytes::Bytes>::new().map_err(|n| match n {}).boxed();
+        let ctx = RequestContext {
+            identity: crate::ClientIdentity {
+                client_ip: "127.0.0.1".parse().unwrap(),
+                proto: "https",
+            },
+            upstream: crate::proxy::Upstream::disabled(),
+        };
+        let req_conf = Request::builder()
+            .method(Method::GET)
+            .uri("/api/v1/agent/confirm/act-1")
+            .header(hyper::header::HOST, "mail.test")
+            .body(empty_body())
+            .unwrap();
+        let conf_resp = route.handle(req_conf, ctx.clone()).await;
+        assert_eq!(conf_resp.status(), StatusCode::UNAUTHORIZED);
+        for (method, path, expected_status) in [
+            (Method::GET, "/.well-known/oauth-protected-resource", StatusCode::SERVICE_UNAVAILABLE),
+            (Method::GET, "/.well-known/oauth-protected-resource/mcp", StatusCode::SERVICE_UNAVAILABLE),
+            (Method::GET, "/.well-known/oauth-authorization-server/api/v1/agent/oauth", StatusCode::SERVICE_UNAVAILABLE),
+            (Method::POST, "/api/v1/agent/oauth/register", StatusCode::FORBIDDEN),
+            (Method::POST, "/api/v1/agent/oauth/token", StatusCode::INTERNAL_SERVER_ERROR),
+            (Method::GET, "/api/v1/agent/oauth/authorize?response_type=token", StatusCode::UNAUTHORIZED),
+            (Method::GET, "/api/v1/agent/oauth/authorize?response_type=code&code_challenge_method=plain", StatusCode::UNAUTHORIZED),
+            (Method::POST, "/api/v1/agent/mail/search", StatusCode::SERVICE_UNAVAILABLE),
+        ] {
+            let req = Request::builder()
+                .method(method.clone())
+                .uri(path)
+                .header(hyper::header::HOST, "mail.test")
+                .body(empty_body())
+                .unwrap();
+            let resp = route.handle(req, ctx.clone()).await;
+            assert_eq!(resp.status(), expected_status, "{method} {path}");
+        }
+    }
 }

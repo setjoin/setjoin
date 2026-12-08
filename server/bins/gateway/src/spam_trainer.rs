@@ -342,3 +342,30 @@ async fn load(pool: &WorkerPool, user: i64) -> Result<Option<(Model, Vec<u8>)>, 
     }
     Ok(Some((Model::load(user, &bytes)?, bytes)))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn spam_trainer_tick_and_load_fail_closed_on_unreachable_pool() {
+        let fast = WorkerPool::from_dsn_with(
+            "postgres://u:p@127.0.0.1:1/db",
+            1,
+            setjoin_pg::Timeouts {
+                pool_wait: Duration::from_millis(20),
+                create: Duration::from_millis(20),
+                statement: Duration::from_millis(20),
+            },
+        )
+        .unwrap();
+        assert!(load(&fast, 1).await.is_err());
+        let mut st = SpamTrainer::new(fast, None);
+        st.collect(SpamTrain {
+            user_id: 1,
+            message_id: 10,
+            is_spam: true,
+        });
+        st.tick().await;
+    }
+}

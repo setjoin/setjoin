@@ -688,3 +688,93 @@ async fn feed_tick_and_reducer_skip_invalid_cidrs_without_aborting_or_wiping() {
     drop(db);
     driver.await.unwrap().unwrap();
 }
+
+
+#[tokio::test]
+async fn threat_watchers_with_listen_hub_receives_flag_policy_and_group_events() {
+    let _serial = SERIAL.lock().await;
+    let dsn = std::env::var("TEST_DB_DSN").expect("TEST_DB_DSN");
+    let (db, driver) = tokio_postgres::connect(&dsn, tokio_postgres::NoTls)
+        .await
+        .unwrap();
+    let driver = tokio::spawn(driver);
+
+    let app = setjoin_pg::AppPool::from_dsn(&dsn, 2).unwrap();
+    let worker = setjoin_pg::WorkerPool::from_dsn(&dsn, 2).unwrap();
+    let gate = setjoin_threat::Gate::load(
+        app,
+        setjoin_threat::WorkerPools {
+            check: worker.clone(),
+            record: worker,
+        },
+        setjoin_threat::Config::default(),
+        None,
+    )
+    .await
+    .unwrap();
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let hub = setjoin_pg::ListenHub::spawn_with_watch(&dsn, stop_rx).unwrap();
+    hub.wait_connected().await.unwrap();
+    let watchers = setjoin_threat::Watchers::start_with_hub(gate.clone(), &hub)
+        .await
+        .expect("Watchers::start_with_hub");
+
+    db.execute("SELECT pg_notify('conditional_access', 'reload')", &[])
+        .await
+        .unwrap();
+    db.execute(
+        r#"SELECT pg_notify('group_membership_changed', '{"all":true}')"#,
+        &[],
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+
+    drop(watchers);
+
+    // Also cover Watchers::start direct listener & RuntimeTasks feed_tick/cleanup_tick DB-error paths.
+    let direct_watchers = setjoin_threat::Watchers::start(gate, &dsn, "w2-cov-direct")
+        .await
+        .expect("Watchers::start");
+    db.execute(
+        r#"SELECT pg_notify('group_membership_changed', '{"all":true}')"#,
+        &[],
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+    drop(direct_watchers);
+
+    let feed_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let feed_addr = feed_listener.local_addr().unwrap();
+    let feed_srv = tokio::spawn(async move {
+        for _ in 0..2 {
+            if let Ok((mut sock, _)) = feed_listener.accept().await {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let mut buf = [0u8; 512];
+                let _ = sock.read(&mut buf).await;
+                let body = "198.51.100.0/24\n";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        }
+    });
+    let feed_url = format!("http://{feed_addr}/feed.txt");
+    let bad_tasks = RuntimeTasks::new("postgres://postgres@127.0.0.1:1/setjoin").unwrap();
+    assert!(bad_tasks.feed_tick(&feed_url).await.is_err());
+    assert!(bad_tasks.cleanup_tick().await.is_err());
+
+    if let Ok(app_dsn) = std::env::var("TEST_APP_DSN").or_else(|_| std::env::var("DB_DSN")) {
+        let app_tasks = RuntimeTasks::new(&app_dsn).unwrap();
+        let _ = app_tasks.feed_tick(&feed_url).await;
+        let _ = app_tasks.cleanup_tick().await;
+    }
+    feed_srv.abort();
+    let _ = stop_tx.send(true);
+    hub.shutdown().await;
+    drop(db);
+    driver.await.unwrap().unwrap();
+}

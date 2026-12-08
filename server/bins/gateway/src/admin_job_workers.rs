@@ -1239,3 +1239,40 @@ fn is_uuid(text: &str) -> bool {
             _ => c.is_ascii_hexdigit(),
         })
 }
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn admin_job_workers_fail_closed_on_unreachable_pool() {
+        let fast = WorkerPool::from_dsn_with(
+            "postgres://u:p@127.0.0.1:1/db",
+            1,
+            setjoin_pg::Timeouts {
+                pool_wait: Duration::from_millis(20),
+                create: Duration::from_millis(20),
+                statement: Duration::from_millis(20),
+            },
+        )
+        .unwrap();
+        let bulk = BulkRoleJobs { db: fast.clone() };
+        assert!(bulk.reclaim().await.is_err());
+        assert!(bulk.process_job_by_id(1).await.is_err());
+        assert!(bulk.process_once().await.is_err());
+        assert!(bulk.process_once_bounded(Duration::from_millis(20)).await.is_err());
+        let _ = bulk.tick().await;
+
+        let eap = EapJobs::new(fast.clone());
+        assert!(eap.reclaim().await.is_err());
+        assert!(eap.process_job_by_id(1).await.is_err());
+        let _ = eap.tick().await;
+
+        let ops = IdentityOperations::new(fast.clone());
+        let _ = ops.tick().await;
+
+        let trans = IdentityTransitions::new(fast, None);
+        trans.tick().await;
+    }
+}

@@ -205,3 +205,22 @@ fn removal_transport_error(request: &str, error: &reqwest::Error) -> String {
     }
     "twirp error unavailable: transport failure".into()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn guest_lifecycle_fails_closed_on_unreachable_pool() {
+        let pool = WorkerPool::from_dsn("postgres://u:p@127.0.0.1:1/db?connect_timeout=1", 1).unwrap();
+        let worker = GuestLifecycle {
+            pool,
+            endpoint: Some("http://127.0.0.1:1".into()),
+            key: "k".into(),
+            secret: "s".into(),
+        };
+        assert!(worker.expire().await.is_err());
+        assert!(worker.drain(Some(0)).await.is_err());
+        assert!(worker.drain(Some(1)).await.is_err());
+    }
+}

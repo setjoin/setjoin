@@ -651,4 +651,21 @@ mod tests {
         assert_eq!(extract_ip("2001:db8::5"), Some("2001:db8::5".into()));
         assert_eq!(extract_ip("mail.example.test"), None);
     }
+
+    #[tokio::test]
+    async fn dmarc_report_tick_handles_unreachable_pool() {
+        let fast = WorkerPool::from_dsn_with(
+            "postgres://u:p@127.0.0.1:1/db",
+            1,
+            setjoin_pg::Timeouts {
+                pool_wait: Duration::from_millis(20),
+                create: Duration::from_millis(20),
+                statement: Duration::from_millis(20),
+            },
+        )
+        .unwrap();
+        let rep = DmarcReport::new(fast, "mail.test".into());
+        rep.tick().await;
+        assert!(rep.build("example.test").await.is_none());
+    }
 }

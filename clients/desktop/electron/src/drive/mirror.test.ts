@@ -268,6 +268,146 @@ describe('FolderMirror', () => {
 		expect(mirror.drainLocalChanges()).toHaveLength(0); // consumed by the pairing path, not a plain upsert/delete
 	});
 
+	it('move/rename detection waits for in-flight watch hashing before settling a window', async () => {
+		await seedNode(index, { nodeId: 1, name: 'x.bin', parentId: null });
+		await mkdir(path.join(dir, 'a'));
+		await mkdir(path.join(dir, 'b'));
+		const data = Buffer.from('paired-slow-hash');
+		await writeFile(path.join(dir, 'a', 'x.bin'), data);
+		const manifest = await hashFile(path.join(dir, 'a', 'x.bin'));
+		await index.upsertMirror({
+			nodeId: 1,
+			spaceId: SPACE,
+			relPath: 'a/x.bin',
+			diskSha256: manifest.contentSha256,
+			diskSize: manifest.size,
+			diskMtimeMs: Date.now(),
+			baseVersionId: 5,
+			materializedOfVersion: null,
+		});
+		await index.upsertNode({
+			nodeId: 100,
+			spaceId: SPACE,
+			parentId: null,
+			kind: 'folder',
+			name: 'b',
+			deletedAt: null,
+			headVersionId: null,
+			contentSha256: null,
+			sizeBytes: null,
+			contentType: null,
+		});
+
+		let markSourceDelete!: () => void;
+		const sourceDeleteObserved = new Promise<void>((r) => {
+			markSourceDelete = r;
+		});
+		const origFindByPathCI = index.findByPathCI.bind(index);
+		index.findByPathCI = async (spaceId, relPath) => {
+			const res = await origFindByPathCI(spaceId, relPath);
+			if (relPath === 'a/x.bin') markSourceDelete();
+			return res;
+		};
+
+		let markDestLookupStarted!: () => void;
+		const destLookupStarted = new Promise<void>((r) => {
+			markDestLookupStarted = r;
+		});
+		let releaseLookup!: () => void;
+		const lookupGate = new Promise<void>((r) => {
+			releaseLookup = r;
+		});
+		const origFindByContent = index.findByContent.bind(index);
+		let blockedOnce = false;
+		index.findByContent = async (spaceId, sha256, size) => {
+			if (!blockedOnce) {
+				blockedOnce = true;
+				markDestLookupStarted();
+				await lookupGate;
+			}
+			return origFindByContent(spaceId, sha256, size);
+		};
+
+		const mirror = new FolderMirror({ root: dir, spaceId: SPACE, http: fakeHttp(), index, movePairMs: 120 });
+		await mirror.start();
+		try {
+			await rm(path.join(dir, 'a', 'x.bin'));
+			await writeFile(path.join(dir, 'b', 'x.bin'), data);
+			// Ensure both the source delete window and in-flight destination lookup are active.
+			await Promise.all([sourceDeleteObserved, destLookupStarted]);
+			// Wait past movePairMs (120ms) while destination lookup is still held: window must not settle prematurely.
+			await new Promise((r) => setTimeout(r, 180));
+			expect(await index.due(Date.now() + 1, 100)).toEqual([]);
+			releaseLookup();
+			await expect.poll(async () => (await index.due(Date.now() + 1, 100)).map((row) => row.kind),
+				{ timeout: 4500 }).toContain('move');
+		} finally {
+			releaseLookup();
+			await mirror.stop();
+		}
+
+		const due = await index.due(Date.now() + 1, 100);
+		expect(due.map((r) => r.kind)).toEqual(['move']);
+		expect(due[0].payload as { nodeId: number; newParentId: number }).toMatchObject({ nodeId: 1, newParentId: 100 });
+		expect(mirror.drainLocalChanges()).toHaveLength(0);
+	});
+
+	it('stop() waits cleanly when an in-flight watch lookup is still blocked', async () => {
+		await seedNode(index, { nodeId: 1, name: 'x.bin', parentId: null });
+		await mkdir(path.join(dir, 'a'));
+		await mkdir(path.join(dir, 'b'));
+		const data = Buffer.from('stop-while-blocked');
+		await writeFile(path.join(dir, 'a', 'x.bin'), data);
+		const manifest = await hashFile(path.join(dir, 'a', 'x.bin'));
+		await index.upsertMirror({
+			nodeId: 1,
+			spaceId: SPACE,
+			relPath: 'a/x.bin',
+			diskSha256: manifest.contentSha256,
+			diskSize: manifest.size,
+			diskMtimeMs: Date.now(),
+			baseVersionId: 5,
+			materializedOfVersion: null,
+		});
+
+		let markLookupStarted!: () => void;
+		const lookupStarted = new Promise<void>((r) => {
+			markLookupStarted = r;
+		});
+		let releaseLookup!: () => void;
+		const lookupGate = new Promise<void>((r) => {
+			releaseLookup = r;
+		});
+		const origFindByContent = index.findByContent.bind(index);
+		let blockedOnce = false;
+		index.findByContent = async (spaceId, sha256, size) => {
+			if (!blockedOnce) {
+				blockedOnce = true;
+				markLookupStarted();
+				await lookupGate;
+			}
+			return origFindByContent(spaceId, sha256, size);
+		};
+
+		const mirror = new FolderMirror({ root: dir, spaceId: SPACE, http: fakeHttp(), index, movePairMs: 120 });
+		await mirror.start();
+		await rm(path.join(dir, 'a', 'x.bin'));
+		await writeFile(path.join(dir, 'b', 'x.bin'), data);
+		await lookupStarted;
+
+		let stopResolved = false;
+		const stopPromise = mirror.stop().then((paths) => {
+			stopResolved = true;
+			return paths;
+		});
+		await new Promise((r) => setTimeout(r, 40));
+		expect(stopResolved).toBe(false);
+
+		releaseLookup();
+		await stopPromise;
+		expect(stopResolved).toBe(true);
+	});
+
 	it('preserves the node for an atomic rename whose destination sorts before the source', async () => {
 		await seedMirrorFile(index, dir, 1, 'z.bin', 'same bytes');
 		const mirror = new FolderMirror({ root: dir, spaceId: SPACE, http: fakeHttp(), index, movePairMs: 400 });

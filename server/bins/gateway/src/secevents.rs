@@ -509,4 +509,29 @@ mod tests {
         let minutes: Vec<u64> = (0..8).map(|a| backoff_for(a).as_secs() / 60).collect();
         assert_eq!(minutes, vec![2, 2, 4, 8, 16, 32, 60, 60]);
     }
+
+    #[tokio::test]
+    async fn secevents_ticks_and_sweeps_handle_unreachable_pool_and_cancellation() {
+        let fast = WorkerPool::from_dsn_with(
+            "postgres://u:p@127.0.0.1:1/db",
+            1,
+            setjoin_pg::Timeouts {
+                pool_wait: Duration::from_millis(20),
+                create: Duration::from_millis(20),
+                statement: Duration::from_millis(20),
+            },
+        )
+        .unwrap();
+        let d = SecurityEventDelivery::new(fast, None)
+            .with_deliver_deadline(Duration::from_millis(50))
+            .with_drain_batch(4)
+            .with_retention_interval(Duration::from_secs(1));
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        d.tick(&rx).await;
+        assert!(d.terminalize_exhausted(&rx).await);
+        assert!(d.prune_delivered(&rx).await);
+        let _ = tx.send(true);
+        assert!(d.terminalize_exhausted(&rx).await);
+        assert!(!d.prune_delivered(&rx).await);
+    }
 }

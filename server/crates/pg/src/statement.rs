@@ -181,3 +181,15 @@ impl ProvenStatement {
         self
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn proven_statement_bind_records_param() {
+        let stmt = ProvenStatement::new("SELECT $1::int8").bind(7_i64, Type::INT8);
+        assert_eq!(stmt.sql, "SELECT $1::int8");
+        assert_eq!(stmt.params.len(), 1);
+    }
+}

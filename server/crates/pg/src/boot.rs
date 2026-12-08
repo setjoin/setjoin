@@ -96,3 +96,18 @@ impl AppPool {
         Ok(upgraded)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn boot_helpers_fail_closed_on_bad_or_unreachable_dsn() {
+        assert!(MonthlyPartitions::connect("postgres://[::1").await.is_err());
+        assert!(MonthlyPartitions::connect("postgres://u:p@127.0.0.1:1/db?connect_timeout=1")
+            .await
+            .is_err());
+        let app = AppPool::from_dsn("postgres://u:p@127.0.0.1:1/db?connect_timeout=1", 1).unwrap();
+        assert!(app.upgrade_boot_secrets(true, |_| Ok((0, None))).await.is_err());
+    }
+}

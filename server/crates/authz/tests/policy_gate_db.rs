@@ -5592,3 +5592,1103 @@ async fn shared_policy_runtime_reads_current_groups_after_membership_listener_st
     hub.shutdown().await;
     fixture::remove(&owner, &account).await.unwrap();
 }
+
+#[tokio::test]
+async fn policy_runtime_full_builder_and_optional_guest_belt_db() {
+    use setjoin_authz::policy_runtime::{pre_auth_read, PolicyRuntime, PolicyRuntimeConfig};
+
+    let _serial = SERIAL.lock().await;
+    let db = Db::for_case("policy_runtime_full_builder_and_optional_guest_belt_db")
+        .expect("database fixture required (set TEST_DB_DSN or DB_DSN)");
+    let owner = db.connect().await.unwrap();
+    let alice = fixture::account(&owner, "prt-alice").await.unwrap();
+    let app_dsn = db.app_dsn();
+    let worker_dsn = db.worker_dsn();
+
+    struct StubLimiter;
+    impl EdgeLimiter for StubLimiter {
+        fn allow(&self, _client_ip: &str, _surface: ProtocolSurface) -> bool {
+            true
+        }
+    }
+    struct StubAllowlist;
+    impl GuestAllowlist for StubAllowlist {
+        fn allows(&self, _method: &str, _path: &str) -> bool {
+            false
+        }
+    }
+
+    let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let mut cfg = PolicyRuntimeConfig::new(app_dsn, worker_dsn, ISSUER)
+        .with_audit_keys("enc-key-test", "hmac-key-test")
+        .with_effect_concurrency(2)
+        .with_edge_limiter(Arc::new(StubLimiter))
+        .with_guest_allowlist(Arc::new(StubAllowlist));
+    cfg.manage_auth_chain = true;
+    cfg.direct_dsn = Some(db.direct.clone());
+
+    let runtime = PolicyRuntime::build(cfg, Arc::new(StaticKeys::new()), None, stop_rx)
+        .await
+        .expect("PolicyRuntime::build");
+    assert!(runtime.auth_chain().is_some());
+    assert!(runtime.listen_hub().is_some());
+    assert!(runtime.tx_factory().app_pool().has_audit_keys());
+
+    let rows = pre_auth_read(
+        Some(runtime.admin_pool()),
+        "SELECT 1::int4",
+        &[],
+    )
+    .await
+    .expect("pre_auth_read");
+    assert_eq!(rows[0].get::<_, i32>(0), 1);
+
+    // check_optional_guest_belt with valid active member JWT returns Ok(())
+    let keys = StaticKeys::new();
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
+    let tok = keys.sign_es256(
+        &json!({
+            "iss": ISSUER,
+            "sub": alice.user.to_string(),
+            "uid": alice.user,
+            "email": "prt-alice@example.test",
+            "typ": "access",
+            "aud": ["mailserver-gateway"],
+            "jti": "jti-prt-1",
+            "fam": "fam-prt-1",
+            "iat": now,
+            "nbf": now,
+            "exp": now + 300,
+        }),
+    );
+    let mut h = HeaderMap::new();
+    h.insert(
+        hyper::header::AUTHORIZATION,
+        HeaderValue::from_str(&format!("Bearer {tok}")).unwrap(),
+    );
+    runtime
+        .policy_gate()
+        .check_optional_guest_belt(&h, "GET", "/api/v1/mail", ProtocolSurface::Http)
+        .await
+        .expect("active member passes check_optional_guest_belt");
+
+    runtime.shutdown().await;
+    fixture::remove(&owner, &alice).await.unwrap();
+}
+
+#[tokio::test]
+async fn policy_gate_tls_csrf_protocol_switch_and_device_cache_db() {
+    use setjoin_authz::device_cache::DeviceCache;
+    use setjoin_authz::policy_runtime::{PolicyRuntime, PolicyRuntimeConfig};
+
+    let _serial = SERIAL.lock().await;
+    let db = Db::for_case("policy_gate_tls_csrf_protocol_switch_and_device_cache_db")
+        .expect("database fixture required (set TEST_DB_DSN or DB_DSN)");
+    let owner = db.connect().await.unwrap();
+    let alice = fixture::account(&owner, "pg-edge-alice").await.unwrap();
+    let keys = Arc::new(StaticKeys::new());
+    let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let cfg = PolicyRuntimeConfig::new(db.app_dsn(), db.worker_dsn(), ISSUER);
+    let runtime = PolicyRuntime::build(cfg, keys.clone(), None, stop_rx)
+        .await
+        .expect("PolicyRuntime::build");
+    let gate = runtime.policy_gate();
+
+    let ip: IpAddr = "127.0.0.1".parse().unwrap();
+    let mut h = HeaderMap::new();
+    h.insert(hyper::header::HOST, HeaderValue::from_static("mail.test"));
+    // 1. TlsRequired
+    let req_tls = GateRequest {
+        surface: ProtocolSurface::Http,
+        credential: GateCredential::Jwt { token: "bad", from_cookie: false },
+        client_ip: ip,
+        user_agent: "ua",
+        scheme: "https",
+        method: "GET",
+        path: "/api/v1/mail",
+        headers: Some(&h),
+        body: Some(b""),
+        tls_active: false,
+        require_tls: true,
+        production: true,
+        allowed_origin_host: "mail.test",
+        required_app: None,
+        drive_path: false,
+        now_secs: None,
+    };
+    assert!(matches!(gate.admit(&req_tls).await, Err(GateDenial::TlsRequired)));
+
+    // 2. CsrfOrOriginRejected on Agent POST with bad origin
+    let mut bad_origin_h = HeaderMap::new();
+    bad_origin_h.insert(hyper::header::HOST, HeaderValue::from_static("mail.test"));
+    bad_origin_h.insert("origin", HeaderValue::from_static("https://evil.test"));
+    let req_csrf = GateRequest {
+        surface: ProtocolSurface::Agent,
+        credential: GateCredential::AgentToken("sja_invalid"),
+        headers: Some(&bad_origin_h),
+        method: "POST",
+        path: "/mcp",
+        tls_active: true,
+        ..req_tls
+    };
+    assert!(matches!(gate.admit(&req_csrf).await, Err(GateDenial::CsrfOrOriginRejected)));
+
+    // 3. AgentAccessDisabled when feature.agent_access = false
+    let orig_agent: Option<bool> = owner
+        .query_opt("SELECT enabled FROM feature_toggles WHERE key = 'feature.agent_access'", &[])
+        .await
+        .unwrap()
+        .map(|r| r.get(0));
+    owner
+        .execute(
+            "INSERT INTO feature_toggles (key, enabled) VALUES ('feature.agent_access', false)              ON CONFLICT (key) DO UPDATE SET enabled = false",
+            &[],
+        )
+        .await
+        .unwrap();
+    let mut ok_h = HeaderMap::new();
+    ok_h.insert(hyper::header::HOST, HeaderValue::from_static("mail.test"));
+    ok_h.insert("origin", HeaderValue::from_static("https://mail.test"));
+    let req_agent = GateRequest {
+        headers: Some(&ok_h),
+        ..req_csrf
+    };
+    assert!(matches!(gate.admit(&req_agent).await, Err(GateDenial::AgentAccessDisabled)));
+    if let Some(v) = orig_agent {
+        owner.execute("UPDATE feature_toggles SET enabled = $1 WHERE key = 'feature.agent_access'", &[&v]).await.unwrap();
+    } else {
+        owner.execute("DELETE FROM feature_toggles WHERE key = 'feature.agent_access'", &[]).await.unwrap();
+    }
+
+    // 4. DeviceCache::revoked_enabled against real AdminWorkerPool
+    let dc = DeviceCache::new();
+    assert!(!dc.revoked_enabled(Some(runtime.admin_pool()), "nonexistent-fp").await);
+
+    // 5. ProtocolDisabled("feature.caldav") when feature.caldav = false
+    let orig_caldav: Option<bool> = owner
+        .query_opt("SELECT enabled FROM feature_toggles WHERE key = 'feature.caldav'", &[])
+        .await
+        .unwrap()
+        .map(|r| r.get(0));
+    owner
+        .execute(
+            "INSERT INTO feature_toggles (key, enabled) VALUES ('feature.caldav', false)              ON CONFLICT (key) DO UPDATE SET enabled = false",
+            &[],
+        )
+        .await
+        .unwrap();
+    let now = now_unix();
+    let tok = keys.sign_es256(&json!({
+        "iss": ISSUER,
+        "sub": alice.user.to_string(),
+        "uid": alice.user,
+        "email": "pg-edge-alice@example.test",
+        "typ": "access",
+        "aud": ["mailserver-gateway"],
+        "jti": "jti-caldav-off",
+        "fam": "fam-caldav-off",
+        "iat": now,
+        "nbf": now,
+        "exp": now + 300,
+    }));
+    let mut cal_h = HeaderMap::new();
+    cal_h.insert(hyper::header::HOST, HeaderValue::from_static("mail.test"));
+    let req_cal = GateRequest {
+        surface: ProtocolSurface::CalDav,
+        credential: GateCredential::Jwt { token: &tok, from_cookie: false },
+        method: "PROPFIND",
+        path: "/dav/cal",
+        headers: Some(&cal_h),
+        tls_active: true,
+        ..req_tls
+    };
+    assert!(matches!(gate.admit(&req_cal).await, Err(GateDenial::ProtocolDisabled("feature.caldav"))));
+    if let Some(v) = orig_caldav {
+        owner.execute("UPDATE feature_toggles SET enabled = $1 WHERE key = 'feature.caldav'", &[&v]).await.unwrap();
+    } else {
+        owner.execute("DELETE FROM feature_toggles WHERE key = 'feature.caldav'", &[]).await.unwrap();
+    }
+
+    runtime.shutdown().await;
+    fixture::remove(&owner, &alice).await.unwrap();
+}
+
+
+#[tokio::test]
+async fn policy_gate_denylist_subscription_and_edge_branches_db() {
+    use setjoin_authz::session_denylist::SessionDenylist;
+    use setjoin_pg::{AdminWorkerPool, AppPool, ListenHub, Timeouts};
+    use tokio::sync::watch;
+
+    let _serial = SERIAL.lock().await;
+    let db = Db::for_case("policy_gate_denylist_edge_branches_db")
+        .expect("database fixture required (set TEST_DB_DSN or DB_DSN)");
+    let owner = db.connect().await.unwrap();
+    let alice = fixture::account(&owner, "pg-edge2-alice").await.unwrap();
+    let app = AppPool::from_dsn(&db.app_dsn(), 4).unwrap();
+    let admin = AdminWorkerPool::from_dsn(&db.worker_dsn(), 2).unwrap();
+
+    // 1. Live SessionDenylist ListenHub subscription + valid & malformed NOTIFY
+    let (stop_tx, _stop_rx) = watch::channel(false);
+    let hub = ListenHub::spawn_with_watch(&db.direct, stop_tx.subscribe()).unwrap();
+    hub.wait_connected().await.unwrap();
+    let dl = Arc::new(SessionDenylist::new(admin.clone()));
+    let (dl_stop_tx, dl_stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let dl_task = tokio::spawn({
+        let dl = dl.clone();
+        let hub = hub.clone();
+        async move {
+            let _ = dl.run_with_hub(hub, async { let _ = dl_stop_rx.await; }).await;
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !dl.listening() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("SessionDenylist listening");
+    owner
+        .execute("SELECT pg_notify('session_revoke', 'not-valid-json')", &[])
+        .await
+        .unwrap();
+    owner
+        .execute(
+            "SELECT pg_notify('session_revoke', $1)",
+            &[&serde_json::json!({
+                "user_id": alice.user,
+                "scope": "all",
+                "not_before": jiff::Timestamp::now().to_string(),
+            })
+            .to_string()],
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let _ = dl_stop_tx.send(());
+
+    // 2. Top-level authorize_* / admit_attachment convenience wrappers in authz::lib
+    let keys = Arc::new(StaticKeys::new());
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
+    let tok = keys.sign_es256(&json!({
+        "iss": ISSUER,
+        "sub": alice.user.to_string(),
+        "uid": alice.user,
+        "email": format!("pg-edge2-alice-{}@test.example", alice.user),
+        "typ": "access",
+        "aud": ["mailserver-gateway"],
+        "jti": "jti-edge2-1",
+        "fam": "fam-edge2-1",
+        "iat": now,
+        "nbf": now,
+        "exp": now + 300,
+    }));
+    let h = headers(&[("authorization", &format!("Bearer {tok}"))]);
+    let _ = setjoin_authz::authorize_drive_request(&app, keys.as_ref(), ISSUER, &h, "https", "/drive/files").await;
+    let _ = setjoin_authz::authorize_console_request(&app, keys.as_ref(), ISSUER, &h, "https").await;
+    let _ = setjoin_authz::admit_attachment(&app, &h, ISSUER, &[b"secret"]).await;
+    let _ = setjoin_authz::authorize_drive_user_request(
+        &app,
+        keys.as_ref(),
+        ISSUER,
+        &h,
+        "https",
+        "/drive/files",
+    )
+    .await;
+    let _ = setjoin_authz::authorize_drive_user_request(
+        &app,
+        keys.as_ref(),
+        ISSUER,
+        &h,
+        "https",
+        "/api/v1/mail",
+    )
+    .await;
+
+    // 3. PolicyGate::admit Negotiate non-negotiate & DriveNativeToken CSRF & Guest branches
+    let (_rt_stop_tx, rt_stop_rx) = watch::channel(false);
+    let runtime = setjoin_authz::policy_runtime::PolicyRuntime::build(
+        setjoin_authz::policy_runtime::PolicyRuntimeConfig::new(db.app_dsn(), db.worker_dsn(), ISSUER),
+        keys.clone(),
+        None,
+        rt_stop_rx,
+    )
+    .await
+    .expect("PolicyRuntime::build");
+    let gate = runtime.policy_gate();
+    let ip: IpAddr = "127.0.0.1".parse().unwrap();
+    let req_base = GateRequest {
+        surface: ProtocolSurface::WebSocket,
+        credential: GateCredential::Negotiate { headers: &h },
+        client_ip: ip,
+        user_agent: "ua",
+        scheme: "https",
+        method: "GET",
+        path: "/jmap",
+        headers: Some(&h),
+        body: Some(b""),
+        tls_active: true,
+        require_tls: false,
+        production: true,
+        allowed_origin_host: "mail.test",
+        required_app: None,
+        drive_path: false,
+        now_secs: Some(now as f64),
+    };
+    assert!(matches!(gate.admit(&req_base).await, Err(GateDenial::InvalidCredential)));
+
+    let mut bad_ori = HeaderMap::new();
+    bad_ori.insert(hyper::header::HOST, HeaderValue::from_static("mail.test"));
+    bad_ori.insert("origin", HeaderValue::from_static("https://evil.test"));
+    let req_drive_no_hdrs = GateRequest {
+        surface: ProtocolSurface::DriveNativeToken,
+        credential: GateCredential::Jwt { token: "bad", from_cookie: false },
+        method: "POST",
+        headers: None,
+        ..req_base
+    };
+    assert!(matches!(gate.admit(&req_drive_no_hdrs).await, Err(GateDenial::CsrfOrOriginRejected)));
+    let req_drive_bad_ori = GateRequest {
+        headers: Some(&bad_ori),
+        ..req_drive_no_hdrs
+    };
+    assert!(matches!(gate.admit(&req_drive_bad_ori).await, Err(GateDenial::CsrfOrOriginRejected)));
+
+    // 4. runtime_tx_factory(..., None, ...) + hub shutdown cleanup
+    let (tx_stop_tx, tx_stop_rx) = watch::channel(false);
+    let (_txf, handle) = setjoin_authz::policy_runtime::runtime_tx_factory(
+        app.clone(),
+        None,
+        Some(&hub),
+        tx_stop_rx,
+    )
+    .await
+    .unwrap();
+    assert!(handle.is_some());
+    let _ = tx_stop_tx.send(true);
+    let _ = stop_tx.send(true);
+    hub.shutdown().await;
+    let _ = dl_task.await;
+    if let Some(h_task) = handle {
+        let _ = h_task.await;
+    }
+
+    // 5. revalidate_push_session disabled protocol toggle branch
+    let orig_caldav: Option<bool> = owner
+        .query_opt("SELECT enabled FROM feature_toggles WHERE key = 'feature.caldav'", &[])
+        .await
+        .unwrap()
+        .map(|r| r.get(0));
+    owner
+        .execute(
+            "INSERT INTO feature_toggles(key, enabled) VALUES('feature.caldav', true)              ON CONFLICT (key) DO UPDATE SET enabled = true",
+            &[],
+        )
+        .await
+        .unwrap();
+    let req_caldav = GateRequest {
+        surface: ProtocolSurface::CalDav,
+        credential: GateCredential::Jwt { token: &tok, from_cookie: false },
+        headers: Some(&h),
+        path: "/dav/cal",
+        ..req_base
+    };
+    let adm = gate.admit(&req_caldav).await.expect("admit valid CalDAV JWT");
+    owner
+        .execute(
+            "INSERT INTO feature_toggles(key, enabled) VALUES('feature.caldav', false)              ON CONFLICT (key) DO UPDATE SET enabled = false",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        gate.revalidate_push_session(&adm, &[], now).await,
+        Err(GateDenial::ProtocolDisabled("feature.caldav"))
+    ));
+    match orig_caldav {
+        Some(v) => {
+            owner
+                .execute("UPDATE feature_toggles SET enabled = $1 WHERE key = 'feature.caldav'", &[&v])
+                .await
+                .unwrap();
+        }
+        None => {
+            owner
+                .execute("DELETE FROM feature_toggles WHERE key = 'feature.caldav'", &[])
+                .await
+                .unwrap();
+        }
+    }
+
+    // 6. PolicyGate on closed pool to exercise timeout/unavailable paths in revalidate
+    let bad_app = AppPool::from_dsn_with(
+        "postgres://postgres@127.0.0.1:1/setjoin",
+        1,
+        Timeouts {
+            pool_wait: Duration::from_millis(20),
+            create: Duration::from_millis(20),
+            statement: Duration::from_millis(20),
+        },
+    )
+    .unwrap();
+    let bad_gate = PolicyGate::new(bad_app, keys, ISSUER);
+    assert!(bad_gate.revalidate_push_session(&adm, &["mail"], now).await.is_err());
+
+    runtime.shutdown().await;
+    fixture::remove(&owner, &alice).await.unwrap();
+}
+
+
+#[tokio::test]
+async fn policy_gate_guest_threat_and_kerberos_branches_db() {
+    use setjoin_authz::policy_runtime::{PolicyRuntime, PolicyRuntimeConfig};
+    use tokio::sync::watch;
+
+    struct RejectPostThreat;
+    impl ThreatAdapter for RejectPostThreat {
+        fn intercept<'a>(
+            &'a self,
+            _meta: &'a GateThreatMeta,
+        ) -> BoxFuture<'a, (GateThreatAction, Duration)> {
+            Box::pin(async { (GateThreatAction::Allow, Duration::ZERO) })
+        }
+        fn check_account_lockout<'a>(
+            &'a self,
+            _meta: &'a GateThreatMeta,
+        ) -> BoxFuture<'a, (GateThreatAction, Duration)> {
+            Box::pin(async { (GateThreatAction::Allow, Duration::ZERO) })
+        }
+        fn record_result<'a>(
+            &'a self,
+            _meta: &'a GateThreatMeta,
+            _success: bool,
+            _user_id: i64,
+        ) -> BoxFuture<'a, ()> {
+            Box::pin(async {})
+        }
+        fn record_ip_failure<'a>(&'a self, _meta: &'a GateThreatMeta) -> BoxFuture<'a, ()> {
+            Box::pin(async {})
+        }
+        fn evaluate_post_auth<'a>(
+            &'a self,
+            _meta: &'a mut GateThreatMeta,
+        ) -> BoxFuture<'a, (GateThreatAction, String)> {
+            Box::pin(async { (GateThreatAction::Reject, "threat-blocked".into()) })
+        }
+    }
+
+    let _serial = SERIAL.lock().await;
+    let db = Db::for_case("policy_gate_guest_threat_kerb_db")
+        .expect("database fixture required (set TEST_DB_DSN or DB_DSN)");
+    let owner = db.connect().await.unwrap();
+    let alice = fixture::account(&owner, "pg-edge3-alice").await.unwrap();
+    let guest = fixture::account(&owner, "pg-edge3-guest").await.unwrap();
+    let domain_id: i64 = owner
+        .query_one("SELECT domain_id FROM users WHERE id = $1", &[&alice.user])
+        .await
+        .unwrap()
+        .get(0);
+    let alice_email: String = owner
+        .query_one("SELECT email FROM users WHERE id = $1", &[&alice.user])
+        .await
+        .unwrap()
+        .get(0);
+    let guest_email: String = owner
+        .query_one("SELECT email FROM users WHERE id = $1", &[&guest.user])
+        .await
+        .unwrap()
+        .get(0);
+    let pw = "TestPass123!";
+    let pw_hash = bcrypt::hash_with_result(pw, 4)
+        .unwrap()
+        .format_for_version(bcrypt::Version::TwoA);
+    owner
+        .execute(
+            "UPDATE users SET password_hash = $1, krb5_principal = $2 WHERE id = $3",
+            &[&pw_hash, &alice_email, &alice.user],
+        )
+        .await
+        .unwrap();
+    owner
+        .execute(
+            "UPDATE users SET krb5_principal = $1 WHERE id = $2",
+            &[&guest_email, &guest.user],
+        )
+        .await
+        .unwrap();
+    owner
+        .execute(
+            "INSERT INTO guest_accounts(user_id, invited_email, invited_by_email, host_domain_id, status) \
+             VALUES($1, $2, $3, $4, 'active') \
+             ON CONFLICT (user_id) DO UPDATE SET status = 'active'",
+            &[&guest.user, &guest_email, &alice_email, &domain_id],
+        )
+        .await
+        .unwrap();
+
+    let orig_imap: Option<bool> = owner
+        .query_opt("SELECT enabled FROM feature_toggles WHERE key = 'feature.imap'", &[])
+        .await
+        .unwrap()
+        .map(|r| r.get(0));
+    let orig_caldav: Option<bool> = owner
+        .query_opt("SELECT enabled FROM feature_toggles WHERE key = 'feature.caldav'", &[])
+        .await
+        .unwrap()
+        .map(|r| r.get(0));
+    owner
+        .execute(
+            "INSERT INTO feature_toggles(key, enabled) VALUES ('feature.imap', true), ('feature.caldav', true) \
+             ON CONFLICT (key) DO UPDATE SET enabled = true",
+            &[],
+        )
+        .await
+        .unwrap();
+
+    let keys = Arc::new(StaticKeys::new());
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
+    let alice_tok = keys.sign_es256(&json!({
+        "iss": ISSUER,
+        "sub": alice.user.to_string(),
+        "uid": alice.user,
+        "email": alice_email,
+        "typ": "access",
+        "adm": true,
+        "aud": ["mailserver-gateway"],
+        "jti": "jti-p3-a",
+        "fam": "fam-p3-a",
+        "iat": now,
+        "nbf": now,
+        "exp": now + 300,
+    }));
+    let guest_tok = keys.sign_es256(&json!({
+        "iss": ISSUER,
+        "sub": guest.user.to_string(),
+        "uid": guest.user,
+        "email": guest_email,
+        "acct": "guest",
+        "typ": "access",
+        "aud": ["mailserver-gateway"],
+        "jti": "jti-p3-g",
+        "fam": "fam-p3-g",
+        "iat": now,
+        "nbf": now,
+        "exp": now + 300,
+    }));
+
+    // 1. PolicyRuntime with RejectPostThreat: Password auth with headers=None triggers PolicyBlocked (L1987-1992)
+    let (_tx1, rx1) = watch::channel(false);
+    let cfg1 = PolicyRuntimeConfig::new(db.app_dsn(), db.worker_dsn(), ISSUER)
+        .with_kerberos(Arc::new(MockKerberos(alice_email.clone())))
+        .with_threat(Arc::new(RejectPostThreat));
+    let rt1 = PolicyRuntime::build(cfg1, keys.clone(), None, rx1)
+        .await
+        .expect("rt1");
+    let gate1 = rt1.policy_gate();
+
+    let ip: IpAddr = "127.0.0.1".parse().unwrap();
+    let h_alice = headers(&[("authorization", &format!("Bearer {alice_tok}"))]);
+    let req_alice = GateRequest {
+        surface: ProtocolSurface::Http,
+        credential: GateCredential::Jwt { token: &alice_tok, from_cookie: false },
+        client_ip: ip,
+        user_agent: "ua",
+        scheme: "https",
+        method: "GET",
+        path: "/api/v1/mail",
+        headers: Some(&h_alice),
+        body: Some(b""),
+        tls_active: true,
+        require_tls: false,
+        production: true,
+        allowed_origin_host: "mail.test",
+        required_app: None,
+        drive_path: false,
+        now_secs: Some(now as f64),
+    };
+    let req_imap_pw = GateRequest {
+        surface: ProtocolSurface::Imap,
+        credential: GateCredential::Password {
+            email: &alice_email,
+            secret: pw,
+            run_dummy_hash: true,
+        },
+        headers: None,
+        path: "/imap",
+        ..req_alice
+    };
+    assert!(matches!(gate1.admit(&req_imap_pw).await, Err(GateDenial::PolicyBlocked { .. })));
+
+    // Guest on IMAP hits GuestRefused
+    let req_guest_imap = GateRequest {
+        surface: ProtocolSurface::Imap,
+        credential: GateCredential::Jwt { token: &guest_tok, from_cookie: false },
+        path: "/imap",
+        ..req_alice
+    };
+    assert!(matches!(gate1.admit(&req_guest_imap).await, Err(GateDenial::GuestRefused)));
+    rt1.shutdown().await;
+
+    // 2. PolicyRuntime with MockKerberos(guest_email): CalDav Negotiate hits GuestRefused (L2112); admin JWT hits to_authorized(true)
+    let (_tx2, rx2) = watch::channel(false);
+    let cfg2 = PolicyRuntimeConfig::new(db.app_dsn(), db.worker_dsn(), ISSUER)
+        .with_kerberos(Arc::new(MockKerberos(guest_email.clone())))
+        .with_guest_allowlist(Arc::new(MockAllowlist));
+    let rt2 = PolicyRuntime::build(cfg2, keys.clone(), None, rx2)
+        .await
+        .expect("rt2");
+    let gate2 = rt2.policy_gate();
+
+    let adm_alice = gate2.admit(&req_alice).await.expect("admit admin alice");
+    let _ = adm_alice.to_authorized(rt2.app_pool(), true).await;
+
+    let neg_hdrs = headers(&[("authorization", "Negotiate YII="), ("host", "mail.test")]);
+    let req_caldav_krb_guest = GateRequest {
+        surface: ProtocolSurface::CalDav,
+        credential: GateCredential::Negotiate { headers: &neg_hdrs },
+        headers: Some(&neg_hdrs),
+        path: "/dav/cal",
+        ..req_alice
+    };
+    let orig_krb_method: Option<bool> = owner
+        .query_opt("SELECT enabled FROM auth_methods WHERE slug = 'kerberos'", &[])
+        .await
+        .unwrap()
+        .map(|r| r.get(0));
+    owner
+        .execute(
+            "INSERT INTO auth_methods(slug, name, enabled, priority, config_json)              VALUES('kerberos', 'Kerberos', TRUE, 10, '{}'::jsonb)              ON CONFLICT(slug) DO UPDATE SET enabled = TRUE",
+            &[],
+        )
+        .await
+        .unwrap();
+    let chain = Arc::new(Chain::default());
+    let _ = chain.reload(rt2.app_pool()).await;
+
+    assert!(matches!(
+        gate2.admit(&req_caldav_krb_guest).await,
+        Err(GateDenial::AuthMethodDisabled("kerberos"))
+    ));
+    let krb_gate = PolicyGate::from_tx_factory(
+        rt2.tx_factory().clone(),
+        keys.clone(),
+        ISSUER,
+    )
+    .with_denylist(rt2.denylist().clone())
+    .with_auth_chain(chain.clone())
+    .with_threat(Arc::new(RecordingThreat::default()))
+    .with_kerberos(Arc::new(MockKerberos(guest_email.clone())));
+    let krb_res = krb_gate.admit(&req_caldav_krb_guest).await;
+    assert!(
+        matches!(krb_res, Err(GateDenial::GuestRefused)),
+        "expected GuestRefused for CalDAV guest Negotiate, got {krb_res:?}"
+    );
+
+    let krb_missing_gate = PolicyGate::from_tx_factory(
+        rt2.tx_factory().clone(),
+        keys.clone(),
+        ISSUER,
+    )
+    .with_denylist(rt2.denylist().clone())
+    .with_auth_chain(chain)
+    .with_threat(Arc::new(RecordingThreat::default()))
+    .with_kerberos(Arc::new(MockKerberos("missing-krb-user@example.test".into())));
+    assert!(matches!(
+        krb_missing_gate.admit(&req_caldav_krb_guest).await,
+        Err(GateDenial::InvalidCredential)
+    ));
+    match orig_krb_method {
+        Some(v) => {
+            owner
+                .execute("UPDATE auth_methods SET enabled = $1 WHERE slug = 'kerberos'", &[&v])
+                .await
+                .unwrap();
+        }
+        None => {
+            owner
+                .execute("DELETE FROM auth_methods WHERE slug = 'kerberos'", &[])
+                .await
+                .unwrap();
+        }
+    }
+
+    // Guest HTTP admission while active, then DELETE -> revalidate_push_session hits GuestInactive (L1653), then GuestNotFound (L1631)
+    let orig_guest: Option<bool> = owner
+        .query_opt("SELECT enabled FROM feature_toggles WHERE key = 'feature.guest_accounts'", &[])
+        .await
+        .unwrap()
+        .map(|r| r.get(0));
+    owner
+        .execute(
+            "INSERT INTO feature_toggles(key, enabled) VALUES('feature.guest_accounts', true) \
+             ON CONFLICT (key) DO UPDATE SET enabled = true",
+            &[],
+        )
+        .await
+        .unwrap();
+    let h_guest = headers(&[("authorization", &format!("Bearer {guest_tok}"))]);
+    let req_guest_http = GateRequest {
+        surface: ProtocolSurface::Http,
+        credential: GateCredential::Jwt { token: &guest_tok, from_cookie: false },
+        headers: Some(&h_guest),
+        path: "/api/guest/ping",
+        ..req_alice
+    };
+    let adm_guest = gate2
+        .admit(&req_guest_http)
+        .await
+        .expect("active guest HTTP admission on allowlisted path must succeed");
+    owner
+        .execute("DELETE FROM guest_accounts WHERE user_id = $1", &[&guest.user])
+        .await
+        .unwrap();
+    assert!(matches!(
+        gate2.revalidate_push_session(&adm_guest, &[], now).await,
+        Err(GateDenial::GuestInactive)
+    ));
+    owner
+        .execute("UPDATE feature_toggles SET enabled = false WHERE key = 'feature.guest_accounts'", &[])
+        .await
+        .unwrap();
+    assert!(matches!(
+        gate2.revalidate_push_session(&adm_guest, &[], now).await,
+        Err(GateDenial::GuestNotFound)
+    ));
+    let _ = adm_guest.to_authorized(rt2.app_pool(), false).await;
+
+    rt2.shutdown().await;
+    for (k, orig) in [
+        ("feature.guest_accounts", orig_guest),
+        ("feature.imap", orig_imap),
+        ("feature.caldav", orig_caldav),
+    ] {
+        match orig {
+            Some(v) => { owner.execute("UPDATE feature_toggles SET enabled = $1 WHERE key = $2", &[&v, &k]).await.unwrap(); }
+            None => { owner.execute("DELETE FROM feature_toggles WHERE key = $1", &[&k]).await.unwrap(); }
+        }
+    }
+    owner.execute("DELETE FROM guest_accounts WHERE user_id = $1", &[&guest.user]).await.unwrap();
+    fixture::remove(&owner, &guest).await.unwrap();
+    fixture::remove(&owner, &alice).await.unwrap();
+}
+
+#[tokio::test]
+async fn p4_authz_critical_branches_db() {
+    use hmac::{Hmac, Mac};
+    use setjoin_authz::device::DeviceResolver;
+    use setjoin_authz::policy_gate::{
+        BoxFuture, DeviceRevocationView, GateCredential, GateDenial, GateRequest, PolicyGate,
+        ProtocolSurface,
+    };
+    use setjoin_authz::policy_runtime::{PolicyRuntime, PolicyRuntimeConfig};
+    use setjoin_config_secret::CryptoProfile;
+    use sha2::{Digest, Sha256};
+    use tokio::sync::watch;
+
+    struct DummyRevView;
+    impl DeviceRevocationView for DummyRevView {
+        fn is_device_revoked<'a>(&'a self, device_id: &'a str) -> BoxFuture<'a, bool> {
+            Box::pin(async move { device_id == "revoked-dev" })
+        }
+    }
+
+    let _serial = SERIAL.lock().await;
+    let db = Db::for_case("p4_authz_critical")
+        .expect("database fixture required (set TEST_DB_DSN or DB_DSN)");
+    let owner = db.connect().await.unwrap();
+    let app_pool = AppPool::from_dsn(db.app_dsn(), 4).unwrap();
+
+    let alice = fixture::account(&owner, "p4-az-alice").await.unwrap();
+    let bob = fixture::account(&owner, "p4-az-bob").await.unwrap();
+    let guest = fixture::account(&owner, "p4-az-guest").await.unwrap();
+    let dom_id: i64 = owner
+        .query_one("SELECT domain_id FROM users WHERE id = $1", &[&alice.user])
+        .await
+        .unwrap()
+        .get(0);
+    let alice_email: String = owner
+        .query_one("SELECT email FROM users WHERE id = $1", &[&alice.user])
+        .await
+        .unwrap()
+        .get(0);
+    let guest_email: String = owner
+        .query_one("SELECT email FROM users WHERE id = $1", &[&guest.user])
+        .await
+        .unwrap()
+        .get(0);
+
+    // Activate guest + ensure guest_accounts & feature toggles
+    owner
+        .execute(
+            "INSERT INTO guest_accounts(user_id, invited_email, invited_by_email, host_domain_id, status)              VALUES($1, $2, $3, $4, 'active')              ON CONFLICT (user_id) DO UPDATE SET status = 'active'",
+            &[&guest.user, &guest_email, &alice_email, &dom_id],
+        )
+        .await
+        .unwrap();
+    let orig_ga: Option<bool> = owner
+        .query_opt("SELECT enabled FROM feature_toggles WHERE key = 'feature.guest_accounts'", &[])
+        .await
+        .unwrap()
+        .map(|r| r.get(0));
+    let orig_agent: Option<bool> = owner
+        .query_opt("SELECT enabled FROM feature_toggles WHERE key = 'feature.agent_access'", &[])
+        .await
+        .unwrap()
+        .map(|r| r.get(0));
+    let orig_ca: Option<bool> = owner
+        .query_opt("SELECT enabled FROM feature_toggles WHERE key = 'feature.conditional_access'", &[])
+        .await
+        .unwrap()
+        .map(|r| r.get(0));
+    owner
+        .execute(
+            "INSERT INTO feature_toggles(key, enabled)              VALUES('feature.guest_accounts', true), ('feature.agent_access', true), ('feature.conditional_access', true)              ON CONFLICT (key) DO UPDATE SET enabled = EXCLUDED.enabled",
+            &[],
+        )
+        .await
+        .unwrap();
+
+    // Remove drive entitlement from alice so drive:read yields empty effective_scopes
+    owner
+        .execute(
+            "INSERT INTO user_app_entitlements(user_id, app, enabled) VALUES($1, 'drive', FALSE)              ON CONFLICT (user_id, app) DO UPDATE SET enabled = FALSE",
+            &[&alice.user],
+        )
+        .await
+        .unwrap();
+
+    // User without primary mailbox (member)
+    let nomb_email = format!("p4-nomb-{}@test.example", bob.user);
+    let nomb_user: i64 = owner
+        .query_one(
+            "INSERT INTO users(domain_id, username, display_name, email, password_hash, enabled)              VALUES($1, $2, 'NoMB', $3, 'x', TRUE) RETURNING id",
+            &[&dom_id, &format!("p4-nomb-{}", bob.user), &nomb_email],
+        )
+        .await
+        .unwrap()
+        .get(0);
+
+    let keys = Arc::new(StaticKeys::new());
+    let now = now_unix();
+
+    // 1. authorize_attachment (authz/src/lib.rs:742, 748, 761)
+    let att_secret: &[u8] = b"p4-att-sec-32-bytes-minimum-key!";
+    let att_hdr = URL_SAFE_NO_PAD.encode(r#"{"alg":"HS256","typ":"JWT","kid":"mailserver-mail-attachment-1"}"#);
+    let att_pay = URL_SAFE_NO_PAD.encode(
+        json!({
+            "iss": ISSUER,
+            "aud": "mailserver-gateway",
+            "typ": "access",
+            "scp": "mail-attachment",
+            "uid": alice.user,
+            "email": alice_email,
+            "jti": "p4-att-jti",
+            "fam": "p4-att-fam",
+            "iat": now - 5,
+            "exp": now + 300
+        })
+        .to_string(),
+    );
+    let mut extract = Hmac::<Sha256>::new_from_slice(b"mailserver-mail-attachment-token-v1").unwrap();
+    extract.update(att_secret);
+    let prk = extract.finalize().into_bytes();
+    let mut expand = Hmac::<Sha256>::new_from_slice(&prk).unwrap();
+    expand.update(&[1]);
+    let att_key = expand.finalize().into_bytes();
+    let att_input = format!("{att_hdr}.{att_pay}");
+    let mut mac = Hmac::<Sha256>::new_from_slice(&att_key).unwrap();
+    mac.update(att_input.as_bytes());
+    let att_tok = format!("{att_input}.{}", URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes()));
+    let h_att = headers(&[("authorization", &format!("Bearer {att_tok}"))]);
+    let att_res = setjoin_authz::authorize_attachment(&app_pool, &h_att, "https", ISSUER, &[att_secret]).await;
+    assert!(att_res.is_some());
+
+    // 2. authorize_user_request & authorize_drive_user_request with guest JWT (authz/src/lib.rs:881,884,920,923)
+    let guest_tok = keys.sign_es256(&json!({
+        "iss": ISSUER,
+        "sub": guest.user.to_string(),
+        "uid": guest.user,
+        "email": guest_email,
+        "acct": "guest",
+        "typ": "access",
+        "aud": ["mailserver-gateway"],
+        "jti": "p4-guest-jti",
+        "fam": "p4-guest-fam",
+        "iat": now - 5,
+        "exp": now + 300
+    }));
+    let h_guest = headers(&[("authorization", &format!("Bearer {guest_tok}"))]);
+    assert!(setjoin_authz::authorize_user_request(&app_pool, keys.as_ref(), ISSUER, &h_guest, "https").await.is_some());
+    assert!(setjoin_authz::authorize_drive_user_request(&app_pool, keys.as_ref(), ISSUER, &h_guest, "https", "/drive/files").await.is_some());
+
+    // 3. PolicyRuntimeConfig::with_attachment_secrets(..., Some(...)) + DeviceResolver
+    let master = b"p4-master-secret-32-bytes-long!!";
+    let resolver = Arc::new(DeviceResolver::new(app_pool.clone(), master.to_vec(), CryptoProfile::Standard));
+    let (_tx, rx) = watch::channel(false);
+    let cfg = PolicyRuntimeConfig::new(db.app_dsn(), db.worker_dsn(), ISSUER)
+        .with_attachment_secrets(att_secret.to_vec(), Some(b"p4-prev-secret".to_vec()));
+    let rt = PolicyRuntime::build(cfg, keys.clone(), None, rx).await.unwrap();
+
+    // Default trait method on DeviceRevocationView (L326-328)
+    assert!(DummyRevView.is_device_revoked_when_enabled("revoked-dev").await);
+    assert!(!DummyRevView.is_device_revoked_when_enabled("other-dev").await);
+
+    // 4. PolicyGate::new without tx_factory -> pre-authentication pool unavailable on AgentToken (L2393-2397)
+    let raw_agent = format!("sja_p4_agent_tok_{}", alice.user);
+    let agent_hash = format!("{:x}", Sha256::digest(raw_agent.as_bytes()));
+    owner
+        .execute(
+            "INSERT INTO agent_grants (user_id, name, token_hash, token_prefix, scopes, expires_at)              VALUES ($1, 'P4 Drive Agent', $2, 'sja_p4_a', ARRAY['drive:read']::text[], now() + interval '1 day')",
+            &[&alice.user, &agent_hash],
+        )
+        .await
+        .unwrap();
+    let gate_no_factory = PolicyGate::new(app_pool.clone(), keys.clone(), ISSUER)
+        .with_denylist(rt.denylist().clone())
+        .with_device_resolver(resolver);
+    let alice_tok = keys.sign_es256(&json!({
+        "iss": ISSUER,
+        "sub": alice.user.to_string(),
+        "uid": alice.user,
+        "email": alice_email,
+        "typ": "access",
+        "aud": ["mailserver-gateway"],
+        "jti": "p4-alice-jti",
+        "fam": "p4-alice-fam",
+        "iat": now - 5,
+        "exp": now + 300
+    }));
+    let req_agent_no_factory = GateRequest {
+        surface: ProtocolSurface::Agent,
+        credential: GateCredential::AgentToken(&raw_agent),
+        client_ip: "127.0.0.1".parse().unwrap(),
+        user_agent: "p4-ua",
+        scheme: "https",
+        method: "POST",
+        path: "/mcp",
+        headers: Some(&h_att),
+        body: Some(b"{}"),
+        tls_active: true,
+        require_tls: true,
+        production: true,
+        allowed_origin_host: "localhost",
+        required_app: None,
+        drive_path: false,
+        now_secs: Some(now as f64),
+    };
+    assert!(matches!(gate_no_factory.admit(&req_agent_no_factory).await, Err(GateDenial::Unavailable(_))));
+
+    // With partial device headers on PolicyGate with resolver -> has_all_device_proof_headers false (L2824)
+    let partial_dev_h = headers(&[
+        ("authorization", &format!("Bearer {alice_tok}")),
+        ("x-device-id", "1"),
+    ]);
+    let req_partial_dev = GateRequest {
+        surface: ProtocolSurface::Http,
+        credential: GateCredential::Jwt { token: &alice_tok, from_cookie: false },
+        headers: Some(&partial_dev_h),
+        method: "GET",
+        path: "/api/v1/mail",
+        ..req_agent_no_factory
+    };
+    let _ = gate_no_factory.admit(&req_partial_dev).await;
+
+    // 5. AgentToken empty effective_scopes -> EntitlementDenied("agent_scopes") (L1433)
+    let gate = rt.policy_gate();
+    assert!(matches!(
+        gate.admit(&req_agent_no_factory).await,
+        Err(GateDenial::EntitlementDenied(ref a)) if a == "agent_scopes"
+    ));
+
+    // 6. Member NoPrimaryMailbox on WebSocket (L1494) & MailboxBlocked on Http/WebSocket + revalidate_push_session (L1488, L1660, L1670)
+    let nomb_tok = keys.sign_es256(&json!({
+        "iss": ISSUER, "sub": nomb_user.to_string(), "uid": nomb_user, "email": nomb_email,
+        "typ": "access", "aud": ["mailserver-gateway"], "jti": "p4-nomb", "fam": "p4-nomb",
+        "iat": now - 5, "exp": now + 300
+    }));
+    let h_nomb = headers(&[("authorization", &format!("Bearer {nomb_tok}")), ("origin", "https://localhost")]);
+    let req_nomb_ws = GateRequest {
+        surface: ProtocolSurface::WebSocket,
+        credential: GateCredential::Jwt { token: &nomb_tok, from_cookie: true },
+        headers: Some(&h_nomb),
+        method: "GET",
+        path: "/jmap/ws",
+        ..req_agent_no_factory
+    };
+    owner.execute("INSERT INTO user_app_entitlements(user_id, app, enabled) VALUES($1, 'mail', TRUE) ON CONFLICT (user_id, app) DO UPDATE SET enabled = TRUE", &[&nomb_user]).await.unwrap();
+    let r_nomb = gate.admit(&req_nomb_ws).await;
+    assert!(matches!(r_nomb, Err(GateDenial::NoPrimaryMailbox)), "r_nomb = {r_nomb:?}");
+
+    let bob_email: String = owner.query_one("SELECT email FROM users WHERE id = $1", &[&bob.user]).await.unwrap().get(0);
+    let bob_tok = keys.sign_es256(&json!({
+        "iss": ISSUER, "sub": bob.user.to_string(), "uid": bob.user, "email": bob_email,
+        "typ": "access", "aud": ["mailserver-gateway"], "jti": "p4-bob", "fam": "p4-bob",
+        "iat": now - 5, "exp": now + 300
+    }));
+    let h_bob = headers(&[("authorization", &format!("Bearer {bob_tok}")), ("origin", "https://localhost")]);
+    let req_bob_ws = GateRequest {
+        surface: ProtocolSurface::WebSocket,
+        credential: GateCredential::Jwt { token: &bob_tok, from_cookie: true },
+        headers: Some(&h_bob),
+        method: "GET",
+        path: "/jmap/ws",
+        ..req_agent_no_factory
+    };
+    let adm_bob_ws = gate.admit(&req_bob_ws).await.expect("bob ws");
+
+    let h_guest_ws = headers(&[("authorization", &format!("Bearer {guest_tok}")), ("origin", "https://localhost")]);
+    let req_guest_ws = GateRequest {
+        surface: ProtocolSurface::WebSocket,
+        credential: GateCredential::Jwt { token: &guest_tok, from_cookie: true },
+        headers: Some(&h_guest_ws),
+        method: "GET",
+        path: "/jmap/ws",
+        ..req_agent_no_factory
+    };
+    let adm_guest_ws = gate.admit(&req_guest_ws).await.expect("guest ws");
+
+    // Suspend bob and guest mailboxes -> MailboxBlocked
+    owner.execute("UPDATE mailboxes SET enabled = FALSE WHERE id IN ($1, $2)", &[&bob.mailbox, &guest.mailbox]).await.unwrap();
+    let _ = owner.execute("UPDATE mailbox_lifecycle SET access_state = 'suspended' WHERE mailbox_id IN ($1, $2)", &[&bob.mailbox, &guest.mailbox]).await;
+
+    assert!(matches!(gate.admit(&req_bob_ws).await, Err(GateDenial::MailboxBlocked)));
+    assert!(matches!(gate.revalidate_push_session(&adm_bob_ws, &[], now).await, Err(GateDenial::MailboxBlocked)));
+    assert!(matches!(gate.revalidate_push_session(&adm_guest_ws, &[], now).await, Err(GateDenial::MailboxBlocked)));
+
+    // 7. check_optional_guest_belt when guest row deleted on disallowed non-JMAP surface -> GuestRefused (L1219)
+    owner.execute("DELETE FROM guest_accounts WHERE user_id = $1", &[&guest.user]).await.unwrap();
+    assert!(matches!(
+        gate.check_optional_guest_belt(&h_guest, "GET", "/api/v1/mail", ProtocolSurface::Imap).await,
+        Err(GateDenial::GuestRefused)
+    ));
+
+    let req_nomb_http = GateRequest {
+        surface: ProtocolSurface::Http,
+        credential: GateCredential::Jwt { token: &nomb_tok, from_cookie: false },
+        headers: Some(&h_nomb),
+        path: "/api/v1/user",
+        ..req_agent_no_factory
+    };
+    if let Ok(adm_nomb_http) = gate.admit(&req_nomb_http).await {
+        let _ = adm_nomb_http.to_authorized(&app_pool, true).await;
+    }
+
+    rt.shutdown().await;
+    // Cleanup
+    owner.execute("DELETE FROM agent_grants WHERE user_id = $1", &[&alice.user]).await.unwrap();
+    owner.execute("DELETE FROM users WHERE id = $1", &[&nomb_user]).await.unwrap();
+    for (k, orig) in [
+        ("feature.guest_accounts", orig_ga),
+        ("feature.agent_access", orig_agent),
+        ("feature.conditional_access", orig_ca),
+    ] {
+        match orig {
+            Some(v) => { owner.execute("UPDATE feature_toggles SET enabled = $1 WHERE key = $2", &[&v, &k]).await.unwrap(); }
+            None => { owner.execute("DELETE FROM feature_toggles WHERE key = $1", &[&k]).await.unwrap(); }
+        }
+    }
+    fixture::remove(&owner, &guest).await.unwrap();
+    fixture::remove(&owner, &bob).await.unwrap();
+    fixture::remove(&owner, &alice).await.unwrap();
+}

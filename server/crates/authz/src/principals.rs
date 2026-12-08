@@ -2835,4 +2835,35 @@ mod tests {
             Err(PrincipalError::SodViolation("cross_class"))
         );
     }
+
+    #[tokio::test]
+    async fn agent_user_mint_and_record_auth_event_error_path() {
+        let pool = AppPool::from_dsn("postgres://u:p@127.0.0.1:1/db?connect_timeout=1", 1).unwrap();
+        let factory = TxFactory::without_listener(pool, None);
+        assert!(factory
+            .record_auth_event(None, "login", "password", None, None, None)
+            .await
+            .is_err());
+        let vu = setjoin_pg::mint::agent_user(
+            setjoin_pg_mint::AUTHORITY,
+            ActorId::new(9).unwrap(),
+            Generation(1),
+            "grant-9".into(),
+        );
+        assert_eq!(vu.agent_grant_id(), Some("grant-9"));
+        let up = UserPrincipal {
+            user: ActorId::new(9).unwrap(),
+            is_guest: false,
+            generation: Generation(1),
+            impersonator: None,
+            domain_id: None,
+            groups: std::sync::Arc::new(crate::groups::GroupMembership::default()),
+            entitlements: std::collections::BTreeSet::new(),
+            audit_meta: AuditMeta::new("u@test", "127.0.0.1"),
+            agent_grant_id: Some("grant-9".into()),
+        };
+        assert_eq!(up.verified_user().agent_grant_id(), Some("grant-9"));
+        let up_none = UserPrincipal { agent_grant_id: None, ..up };
+        assert_eq!(up_none.verified_user().agent_grant_id(), None);
+    }
 }

@@ -486,6 +486,7 @@ const FAULT_OFF: u8 = 0;
 const FAULT_ALL_DB_ERR: u8 = 1;
 const FAULT_AUTOCOMMIT_HAZARD: u8 = 2;
 const FAULT_TRANSPORT_DROP: u8 = 3;
+const FAULT_COMMIT_REFUSED: u8 = 4;
 
 struct BeginFaultProxy {
     addr: SocketAddr,
@@ -512,6 +513,10 @@ impl BeginFaultProxy {
                 let _ = client.set_nodelay(true);
                 let _ = server.set_nodelay(true);
                 let mode = Arc::clone(&mode_c);
+                let swap_rb = Arc::new(AtomicBool::new(false));
+                let swap_rb_s2c = Arc::clone(&swap_rb);
+                let mut c2s_pending: Vec<u8> = Vec::new();
+                let mut s2c_pending: Vec<u8> = Vec::new();
 
                 tokio::spawn(async move {
                     let (mut cr, mut cw) = client.split();
@@ -524,7 +529,59 @@ impl BeginFaultProxy {
                                 let Ok(n) = n else { break };
                                 if n == 0 { break; }
                                 let active_mode = mode.load(Ordering::SeqCst);
-                                if active_mode != FAULT_OFF && cbuf[..n].windows(16).any(|w| w == b"BEGIN READ WRITE") {
+                                if active_mode == FAULT_COMMIT_REFUSED {
+                                    const COMMIT_Q: &[u8] = b"Q\x00\x00\x00\x0bCOMMIT\x00";
+                                    c2s_pending.extend_from_slice(&cbuf[..n]);
+                                    let mut failed_write = false;
+                                    while c2s_pending.len() >= 5 {
+                                        let msg_len = i32::from_be_bytes([
+                                            c2s_pending[1],
+                                            c2s_pending[2],
+                                            c2s_pending[3],
+                                            c2s_pending[4],
+                                        ]);
+                                        if msg_len < 4 {
+                                            if sw.write_all(&c2s_pending).await.is_err() {
+                                                failed_write = true;
+                                            }
+                                            c2s_pending.clear();
+                                            break;
+                                        }
+                                        let frame_len = 1usize + (msg_len as usize);
+                                        if c2s_pending.len() < frame_len {
+                                            break;
+                                        }
+                                        let frame: Vec<u8> = c2s_pending.drain(..frame_len).collect();
+                                        if frame.as_slice() == COMMIT_Q {
+                                            mode.store(FAULT_OFF, Ordering::SeqCst);
+                                            swap_rb.store(true, Ordering::SeqCst);
+                                            if sw.write_all(b"Q\x00\x00\x00\x0dROLLBACK\x00").await.is_err() {
+                                                failed_write = true;
+                                                break;
+                                            }
+                                            if !c2s_pending.is_empty() {
+                                                if sw.write_all(&c2s_pending).await.is_err() {
+                                                    failed_write = true;
+                                                }
+                                                c2s_pending.clear();
+                                            }
+                                            break;
+                                        }
+                                        if sw.write_all(&frame).await.is_err() {
+                                            failed_write = true;
+                                            break;
+                                        }
+                                    }
+                                    if failed_write { break; }
+                                    continue;
+                                }
+                                let chunk = if c2s_pending.is_empty() {
+                                    cbuf[..n].to_vec()
+                                } else {
+                                    c2s_pending.extend_from_slice(&cbuf[..n]);
+                                    std::mem::take(&mut c2s_pending)
+                                };
+                                if active_mode != FAULT_OFF && chunk.windows(16).any(|w| w == b"BEGIN READ WRITE") {
                                     // Consume the fault once.
                                     mode.store(FAULT_OFF, Ordering::SeqCst);
                                     if active_mode == FAULT_TRANSPORT_DROP {
@@ -532,7 +589,7 @@ impl BeginFaultProxy {
                                     }
                                     // Buffer until the full pipelined burst through
                                     // the trailing Q("COMMIT\0") frame has arrived.
-                                    let mut burst = cbuf[..n].to_vec();
+                                    let mut burst = chunk;
                                     while !burst_has_trailing_commit(&burst) {
                                         match tokio::time::timeout(
                                             Duration::from_secs(2),
@@ -590,11 +647,25 @@ impl BeginFaultProxy {
                                     let _ = cw.write_all(&responses).await;
                                     continue;
                                 }
-                                if sw.write_all(&cbuf[..n]).await.is_err() { break; }
+                                if sw.write_all(&chunk).await.is_err() { break; }
                             }
                             n = sr.read(&mut sbuf) => {
                                 let Ok(n) = n else { break };
                                 if n == 0 { break; }
+                                if swap_rb_s2c.load(Ordering::SeqCst) {
+                                    s2c_pending.extend_from_slice(&sbuf[..n]);
+                                    const RB_C: &[u8] = b"C\x00\x00\x00\x0dROLLBACK\x00";
+                                    if let Some(pos) = s2c_pending.windows(RB_C.len()).position(|w| w == RB_C) {
+                                        let mut out = Vec::with_capacity(s2c_pending.len() + 64);
+                                        out.extend_from_slice(&s2c_pending[..pos]);
+                                        out.extend_from_slice(&pg_error_response("40001", "synthetic commit refusal"));
+                                        out.extend_from_slice(&s2c_pending[pos + RB_C.len()..]);
+                                        s2c_pending.clear();
+                                        swap_rb_s2c.store(false, Ordering::SeqCst);
+                                        if cw.write_all(&out).await.is_err() { break; }
+                                    }
+                                    continue;
+                                }
                                 if cw.write_all(&sbuf[..n]).await.is_err() { break; }
                             }
                         }
@@ -2962,6 +3033,955 @@ async fn pool_public_read_auth_event_and_autocommit_helpers_enforce_contracts() 
         .run_autocommit_statement("SELECT 1", &[])
         .await
         .expect("admin_worker autocommit statement");
+
+    fx.cleanup().await;
+}
+
+#[tokio::test]
+async fn worker_session_lock_skip_gucs_and_contract_helpers() {
+    use setjoin_pg::{AuthDb, RlsCheck, SqlAuditPosture, SqlContract, SqlScope, WorkerSkipGuc};
+
+    static TEST_WORKER_BYPASS_SELECT: SqlContract = SqlContract {
+        id: "test_worker_bypass_select",
+        domain: "test",
+        sql: "SELECT $1::int8",
+        params: &[Type::INT8],
+        columns: &[],
+        scope: SqlScope::WorkerBypass,
+        rls_check: RlsCheck::PrepareAndExplain,
+        audit: SqlAuditPosture::Standard,
+    };
+    static TEST_AUTH_PRE_SELECT: SqlContract = SqlContract {
+        id: "test_auth_pre_select",
+        domain: "test",
+        sql: "SELECT $1::int8",
+        params: &[Type::INT8],
+        columns: &[],
+        scope: SqlScope::AuthPreScope,
+        rls_check: RlsCheck::PrepareAndExplain,
+        audit: SqlAuditPosture::Standard,
+    };
+    static TEST_USER_SCOPED_SELECT: SqlContract = SqlContract {
+        id: "test_user_scoped_select",
+        domain: "test",
+        sql: "SELECT $1::int8",
+        params: &[Type::INT8],
+        columns: &[],
+        scope: SqlScope::UserScoped,
+        rls_check: RlsCheck::PrepareAndExplain,
+        audit: SqlAuditPosture::Standard,
+    };
+
+    let fx = setup_fixture("lock_skip_and_contracts")
+        .await
+        .expect("database fixture required (set TEST_DB_DSN or DB_DSN)");
+    let app = AppPool::from_dsn(&fx.app_dsn, 2).expect("AppPool");
+    let worker = WorkerPool::from_dsn(&fx.worker_dsn, 2).expect("WorkerPool");
+    let admin = worker.admin_pool();
+    assert!(!app.has_audit_keys());
+    assert!(!worker.has_audit_keys());
+    assert!(!admin.has_audit_keys());
+
+    let app_keys = app.with_audit_keys("enc-k".into(), "hmac-k".into());
+    let worker_keys = worker.with_audit_keys("enc-k".into(), "hmac-k".into());
+    let admin_keys = worker_keys.admin_pool();
+    assert!(app_keys.has_audit_keys());
+    assert!(worker_keys.has_audit_keys());
+    assert!(admin_keys.has_audit_keys());
+
+    // 1. WorkerSessionLock lifecycle (connect, contended None, clone-refusal, release + connection_lost)
+    let lock_key = format!("cap-tx-lock-{}", fx.user_a);
+    let lock = worker_keys
+        .try_session_lock(&lock_key)
+        .await
+        .expect("try_session_lock")
+        .expect("lock acquired");
+    lock.ensure_connected().await.expect("ensure_connected");
+    assert!(
+        worker_keys
+            .try_session_lock(&lock_key)
+            .await
+            .expect("contended try_session_lock")
+            .is_none(),
+        "contended session lock must return None"
+    );
+    let clone = lock.clone();
+    let clone_err = clone.release().await.expect_err("clone release must fail");
+    assert!(clone_err.contains("while workers hold clones"), "{clone_err}");
+    lock.release().await.expect("release");
+
+    // Verify connection_lost() resolves when ONLY lock2's advisory-lock backend terminates,
+    // leaving unrelated advisory locks (including harness/peer locks) intact.
+    let lock_keep = worker_keys
+        .try_session_lock(&format!("cap-tx-lock-keep-{}", fx.user_a))
+        .await
+        .expect("try_session_lock keep")
+        .expect("lock_keep acquired");
+    let lock2_key = format!("cap-tx-lock-lost-{}", fx.user_a);
+    let lock2 = worker_keys
+        .try_session_lock(&lock2_key)
+        .await
+        .expect("try_session_lock 2")
+        .expect("lock2 acquired");
+    let term_rows = fx
+        .owner
+        .query(
+            "SELECT pg_terminate_backend(l.pid) FROM pg_locks l              JOIN pg_stat_activity a ON a.pid = l.pid              WHERE a.datname = current_database()                AND l.locktype = 'advisory'                AND l.objsubid = 1                AND l.classid = ((hashtextextended($1, 0) >> 32) & x'ffffffff'::bigint)::oid                AND l.objid = (hashtextextended($1, 0) & x'ffffffff'::bigint)::oid                AND l.pid <> pg_backend_pid()",
+            &[&lock2_key],
+        )
+        .await
+        .expect("terminate lock2 backend");
+    assert_eq!(term_rows.len(), 1, "expected exactly 1 backend terminated for lock2");
+    assert!(term_rows[0].get::<_, bool>(0), "pg_terminate_backend(lock2) returned false");
+    tokio::time::timeout(Duration::from_secs(5), lock2.connection_lost())
+        .await
+        .expect("connection_lost resolves");
+    lock_keep
+        .ensure_connected()
+        .await
+        .expect("unrelated advisory lock_keep must survive");
+    lock_keep.release().await.expect("release lock_keep");
+
+    // 2. WorkerSkipGuc::Dlp and read-only refusal
+    let mut ro = worker_keys.begin_repeatable_read_only().await.expect("ro");
+    let ro_err = ro.set_skip_guc(WorkerSkipGuc::Dlp, true).await.expect_err("ro refuses skip");
+    assert!(ro_err.message.contains("read-only"), "{ro_err:?}");
+    ro.rollback().await.expect("ro rollback");
+
+    let mut rw = worker_keys.begin_read_write().await.expect("rw");
+    for guc in [
+        WorkerSkipGuc::Dlp,
+        WorkerSkipGuc::Vacation,
+        WorkerSkipGuc::Rules,
+        WorkerSkipGuc::Journaling,
+        WorkerSkipGuc::Retention,
+        WorkerSkipGuc::Fts,
+        WorkerSkipGuc::Audit,
+        WorkerSkipGuc::ExternalSenderFirstTime,
+    ] {
+        rw.set_skip_guc(guc, true).await.expect("set_skip_guc");
+    }
+    rw.commit().await.expect("rw commit");
+
+    // 3. AdminWorkerPool & PreAuthReadTx iterated/protocol contracts
+    let v: i64 = 77;
+    let r1 = admin_keys
+        .run_worker_read_iterated_contract(&TEST_WORKER_BYPASS_SELECT, &[&v])
+        .await
+        .expect("run_worker_read_iterated_contract");
+    assert_eq!(r1[0].get::<_, i64>(0), 77);
+
+    let r2 = admin_keys
+        .protocol_query_contract(&TEST_WORKER_BYPASS_SELECT, &[&v])
+        .await
+        .expect("protocol_query_contract");
+    assert_eq!(r2[0].get::<_, i64>(0), 77);
+    admin_keys
+        .protocol_statement_contract(&TEST_WORKER_BYPASS_SELECT, &[&v])
+        .await
+        .expect("protocol_statement_contract");
+
+    let mut pre = admin_keys.begin_pre_auth_read().await.expect("pre_auth_read");
+    let r3 = pre
+        .query_iterated_contract(&TEST_AUTH_PRE_SELECT, &[&v])
+        .await
+        .expect("query_iterated_contract");
+    assert_eq!(r3[0].get::<_, i64>(0), 77);
+    pre.finish().await.expect("pre finish");
+
+    // 4. AuthDb iterated user-scoped reads and scope mismatch refusals
+    let auth_db = AuthDb::from_pools(app_keys, admin_keys);
+    let actor = ActorId::new(fx.user_a).unwrap();
+    let r4 = auth_db
+        .read_user_scoped_iterated_contract(actor, &TEST_USER_SCOPED_SELECT, &[(&v, Type::INT8)])
+        .await
+        .expect("auth_db user iterated");
+    assert_eq!(r4[0].get::<_, i64>(0), 77);
+    let r5 = auth_db
+        .read_user_scoped_iterated_contract(actor, &TEST_WORKER_BYPASS_SELECT, &[(&v, Type::INT8)])
+        .await
+        .expect("auth_db worker_bypass iterated");
+    assert_eq!(r5[0].get::<_, i64>(0), 77);
+
+    let bad_cmd = auth_db
+        .run_protocol_command_contract(
+            "test",
+            next_op(),
+            ReceiptCommand { family: "test", command: "op" },
+            &TEST_USER_SCOPED_SELECT,
+            &[(&v, Type::INT8)],
+            |_| Ok(()),
+        )
+        .await;
+    assert!(matches!(bad_cmd, CommandOutcome::RolledBack(Rejection::Statement(_))));
+    let bad_tx = auth_db
+        .run_protocol_tx_contract(&TEST_USER_SCOPED_SELECT, &[(&v, Type::INT8)], |_| Ok(()))
+        .await;
+    assert!(bad_tx.is_err());
+
+    fx.cleanup().await;
+}
+
+#[tokio::test]
+async fn protocol_command_rollback_and_scope_mismatches() {
+    use setjoin_pg::{
+        workers::DirectListener, AuthDb, RlsCheck, SqlAuditPosture, SqlContract, SqlScope,
+        StatementFailure,
+    };
+
+    assert!(DirectListener::validate_dsn("postgres://[::1").is_err());
+    assert!(DirectListener::validate_dsn("postgres://u:p@127.0.0.1:1/db").is_ok());
+
+    static BAD_DDL: SqlContract = SqlContract {
+        id: "test_bad_ddl",
+        domain: "test",
+        sql: "DROP TABLE nonexistent_table_x",
+        params: &[],
+        columns: &[],
+        scope: SqlScope::WorkerBypass,
+        rls_check: RlsCheck::PrepareAndExplain,
+        audit: SqlAuditPosture::Standard,
+    };
+    static DIV_ZERO: SqlContract = SqlContract {
+        id: "test_div_zero",
+        domain: "test",
+        sql: "SELECT 1 / $1::int4",
+        params: &[Type::INT4],
+        columns: &[],
+        scope: SqlScope::WorkerBypass,
+        rls_check: RlsCheck::PrepareAndExplain,
+        audit: SqlAuditPosture::Standard,
+    };
+    static PROTO_OK: SqlContract = SqlContract {
+        id: "test_proto_ok",
+        domain: "test",
+        sql: "SELECT $1::int8",
+        params: &[Type::INT8],
+        columns: &[],
+        scope: SqlScope::WorkerBypass,
+        rls_check: RlsCheck::PrepareAndExplain,
+        audit: SqlAuditPosture::Standard,
+    };
+    static USER_ONLY: SqlContract = SqlContract {
+        id: "test_user_only",
+        domain: "test",
+        sql: "SELECT $1::int8",
+        params: &[Type::INT8],
+        columns: &[],
+        scope: SqlScope::UserScoped,
+        rls_check: RlsCheck::PrepareAndExplain,
+        audit: SqlAuditPosture::Standard,
+    };
+    static ADMIN_ONLY: SqlContract = SqlContract {
+        id: "test_admin_only",
+        domain: "test",
+        sql: "SELECT $1::int8",
+        params: &[Type::INT8],
+        columns: &[],
+        scope: SqlScope::AdminRead,
+        rls_check: RlsCheck::PrepareAndExplain,
+        audit: SqlAuditPosture::Standard,
+    };
+
+    let fx = setup_fixture("proto_cmd_and_scopes")
+        .await
+        .expect("database fixture required (set TEST_DB_DSN or DB_DSN)");
+    let app = AppPool::from_dsn(&fx.app_dsn, 2).expect("AppPool");
+    let worker = WorkerPool::from_dsn(&fx.worker_dsn, 2).expect("WorkerPool");
+    let admin = worker.admin_pool();
+    let v: i64 = 55;
+    let zero: i32 = 0;
+
+    // Scope mismatches on AdminWorkerPool
+    assert!(admin.run_worker_read_iterated_contract(&USER_ONLY, &[&v]).await.is_err());
+    assert!(admin.protocol_query_contract(&USER_ONLY, &[&v]).await.is_err());
+    assert!(admin.protocol_statement_contract(&USER_ONLY, &[&v]).await.is_err());
+
+    let auth_db = AuthDb::from_pools(app, admin);
+    let actor = ActorId::new(fx.user_a).unwrap();
+    assert!(auth_db
+        .read_user_scoped_contract(actor, &ADMIN_ONLY, &[(&v, Type::INT8)])
+        .await
+        .is_err());
+    assert!(auth_db
+        .read_user_scoped_iterated_contract(actor, &ADMIN_ONLY, &[(&v, Type::INT8)])
+        .await
+        .is_err());
+
+    let rcpt = ReceiptCommand { family: "test", command: "proto" };
+    // 1. admit() refusal
+    let out1 = auth_db
+        .run_protocol_command_contract("t", next_op(), rcpt, &BAD_DDL, &[], |_| Ok(()))
+        .await;
+    assert!(matches!(out1, CommandOutcome::RolledBack(Rejection::Statement(_))));
+    // 2. SQL error inside tx -> rollback
+    let out2 = auth_db
+        .run_protocol_command_contract("t", next_op(), rcpt, &DIV_ZERO, &[(&zero, Type::INT4)], |_| Ok(()))
+        .await;
+    assert!(matches!(out2, CommandOutcome::RolledBack(Rejection::Statement(_))));
+    // 3. decode() error -> rollback
+    let out3: CommandOutcome<(), _> = auth_db
+        .run_protocol_command_contract("t", next_op(), rcpt, &PROTO_OK, &[(&v, Type::INT8)], |_| {
+            Err(StatementFailure { sqlstate: None, hint: None, message: "decode failed".into() })
+        })
+        .await;
+    assert!(matches!(out3, CommandOutcome::RolledBack(Rejection::Statement(_))));
+    // 4. success + receipt lookup
+    let op_ok = next_op();
+    let out4 = auth_db
+        .run_protocol_command_contract("t", op_ok, rcpt, &PROTO_OK, &[(&v, Type::INT8)], |rows| {
+            Ok(rows[0].get::<_, i64>(0))
+        })
+        .await;
+    assert!(matches!(out4, CommandOutcome::Committed(55)));
+    assert!(auth_db.lookup_protocol_operation("t", op_ok, rcpt).await.unwrap());
+
+    fx.cleanup().await;
+}
+
+
+#[tokio::test]
+async fn auth_db_contracts_and_admin_worker_pool_timeout_faults() {
+    use setjoin_contracts::authority::ResourceScope;
+    use setjoin_pg::{
+        AuthDb, ProvenContract, RlsCheck, SqlAuditPosture, SqlContract, SqlScope, Timeouts, Type,
+        WorkerPool,
+    };
+
+    static PROTO_SLEEP: SqlContract = SqlContract {
+        id: "test_proto_sleep",
+        domain: "test",
+        sql: "SELECT pg_sleep(0.25)::text",
+        params: &[],
+        columns: &[],
+        scope: SqlScope::WorkerBypass,
+        rls_check: RlsCheck::PrepareAndExplain,
+        audit: SqlAuditPosture::Standard,
+    };
+    static PROTO_DIV: SqlContract = SqlContract {
+        id: "test_proto_div",
+        domain: "test",
+        sql: "SELECT 1 / $1::int4",
+        params: &[Type::INT4],
+        columns: &[],
+        scope: SqlScope::WorkerBypass,
+        rls_check: RlsCheck::PrepareAndExplain,
+        audit: SqlAuditPosture::Standard,
+    };
+    static PROTO_INT: SqlContract = SqlContract {
+        id: "test_proto_int",
+        domain: "test",
+        sql: "SELECT $1::int4",
+        params: &[Type::INT4],
+        columns: &[],
+        scope: SqlScope::WorkerBypass,
+        rls_check: RlsCheck::PrepareAndExplain,
+        audit: SqlAuditPosture::Standard,
+    };
+    static USER_DIV: SqlContract = SqlContract {
+        id: "test_user_div",
+        domain: "test",
+        sql: "SELECT 1 / $1::int4",
+        params: &[Type::INT4],
+        columns: &[],
+        scope: SqlScope::UserScoped,
+        rls_check: RlsCheck::PrepareAndExplain,
+        audit: SqlAuditPosture::Standard,
+    };
+    static USER_OK: SqlContract = SqlContract {
+        id: "test_user_ok",
+        domain: "test",
+        sql: "SELECT $1::int8",
+        params: &[Type::INT8],
+        columns: &[],
+        scope: SqlScope::UserScoped,
+        rls_check: RlsCheck::PrepareAndExplain,
+        audit: SqlAuditPosture::Standard,
+    };
+    static USER_SLEEP: SqlContract = SqlContract {
+        id: "test_user_sleep",
+        domain: "test",
+        sql: "SELECT pg_sleep(0.25)::text",
+        params: &[],
+        columns: &[],
+        scope: SqlScope::UserScoped,
+        rls_check: RlsCheck::PrepareAndExplain,
+        audit: SqlAuditPosture::Standard,
+    };
+    static ADMIN_WRONG: SqlContract = SqlContract {
+        id: "test_admin_wrong",
+        domain: "test",
+        sql: "SELECT $1::int8",
+        params: &[Type::INT8],
+        columns: &[],
+        scope: SqlScope::AdminRead,
+        rls_check: RlsCheck::PrepareAndExplain,
+        audit: SqlAuditPosture::Standard,
+    };
+    static BAD_SQL_DDL: SqlContract = SqlContract {
+        id: "test_bad_sql_ddl",
+        domain: "test",
+        sql: "DROP TABLE nonexistent_tx_x",
+        params: &[],
+        columns: &[],
+        scope: SqlScope::UserScoped,
+        rls_check: RlsCheck::PrepareAndExplain,
+        audit: SqlAuditPosture::Standard,
+    };
+
+    let fx = setup_fixture("auth_db_timeouts_faults")
+        .await
+        .expect("database fixture required (set TEST_DB_DSN or DB_DSN)");
+    let fast_timeouts = Timeouts {
+        pool_wait: Duration::from_millis(1500),
+        create: Duration::from_millis(2000),
+        statement: Duration::from_millis(80),
+    };
+    let actor = ActorId::new(fx.user_a).unwrap();
+    let v: i64 = 42;
+    let two: i32 = 2;
+    let zero: i32 = 0;
+
+    // 1. AuthDb contract param & scope rejections across all user command variants
+    let app = AppPool::from_dsn_with(&fx.app_dsn, 2, fast_timeouts).expect("AppPool");
+    let worker = WorkerPool::from_dsn_with(&fx.worker_dsn, 2, fast_timeouts).expect("WorkerPool");
+    let auth_db = AuthDb::from_pools(app.clone(), worker.admin_pool());
+
+    let out = auth_db
+        .run_user_command_contract_with_tail(
+            actor,
+            next_op(),
+            &USER_OK,
+            &[],
+            |_| Ok(()),
+            |_| std::future::ready(()),
+        )
+        .await;
+    assert!(matches!(out, CommandOutcome::RolledBack(Rejection::Statement(_))), "unexpected outcome: {out:?}");
+
+    let out = auth_db
+        .run_user_proof_command_contract(
+            actor,
+            next_op(),
+            &ADMIN_WRONG,
+            &[(&v, Type::INT8)],
+            |_| Ok(ProvenContract::new(&USER_OK).bind(v, Type::INT8)),
+            |_| Ok(()),
+        )
+        .await;
+    assert!(matches!(out, CommandOutcome::RolledBack(Rejection::Statement(_))), "unexpected outcome: {out:?}");
+
+    let out = auth_db
+        .run_user_async_proof_command_contract_with_tail(
+            actor,
+            next_op(),
+            &ADMIN_WRONG,
+            &[(&v, Type::INT8)],
+            |_| async { Ok(ProvenContract::new(&USER_OK).bind(v, Type::INT8)) },
+            |_| Ok(()),
+            |_| std::future::ready(()),
+        )
+        .await;
+    assert!(matches!(out, CommandOutcome::RolledBack(Rejection::Statement(_))), "unexpected outcome: {out:?}");
+
+    let out = auth_db
+        .run_user_async_proof_command_contract_with_proof_timeout_and_tail(
+            actor,
+            next_op(),
+            &ADMIN_WRONG,
+            &[(&v, Type::INT8)],
+            Duration::from_millis(20),
+            |_| async { Ok(ProvenContract::new(&USER_OK).bind(v, Type::INT8)) },
+            |_| Ok(()),
+            |_| std::future::ready(()),
+        )
+        .await;
+    assert!(matches!(out, CommandOutcome::RolledBack(Rejection::Statement(_))), "unexpected outcome: {out:?}");
+
+    // admit() refusal & SQL error rollback & proof timeout in run_pool_user_command_inner
+    let out = auth_db
+        .run_user_command_contract(actor, next_op(), &BAD_SQL_DDL, &[], |_| Ok(()))
+        .await;
+    assert!(matches!(out, CommandOutcome::RolledBack(Rejection::Statement(_))), "unexpected outcome: {out:?}");
+
+    let out = auth_db
+        .run_user_command_contract(
+            actor,
+            next_op(),
+            &USER_DIV,
+            &[(&zero, Type::INT4)],
+            |_| Ok(()),
+        )
+        .await;
+    assert!(matches!(out, CommandOutcome::RolledBack(Rejection::Statement(_))), "unexpected outcome: {out:?}");
+
+    let out = auth_db
+        .run_user_async_proof_command_contract_with_proof_timeout_and_tail(
+            actor,
+            next_op(),
+            &USER_OK,
+            &[(&v, Type::INT8)],
+            Duration::from_millis(15),
+            |_| async {
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                Ok(ProvenContract::new(&USER_OK).bind(v, Type::INT8))
+            },
+            |_| Ok(()),
+            |_| std::future::ready(()),
+        )
+        .await;
+    assert!(matches!(out, CommandOutcome::RolledBack(Rejection::Statement(_))), "unexpected outcome: {out:?}");
+
+    let out = auth_db
+        .run_user_command_contract(actor, next_op(), &USER_SLEEP, &[], |_| Ok(()))
+        .await;
+    assert!(matches!(out, CommandOutcome::RolledBack(Rejection::Statement(_))), "unexpected outcome: {out:?}");
+
+    // 2. AuthDb::run_protocol_tx_contract + AdminWorkerPool autocommit timeouts + statement errors
+    let admin = worker.admin_pool();
+    let rcpt = ReceiptCommand {
+        family: "test",
+        command: "timeout",
+    };
+    assert!(auth_db
+        .run_protocol_tx_contract(&PROTO_SLEEP, &[], |_| Ok(()))
+        .await
+        .is_err());
+    assert!(auth_db
+        .run_protocol_tx_contract(&PROTO_DIV, &[(&zero, Type::INT4)], |_| Ok(()))
+        .await
+        .is_err());
+
+    let out_cmd = auth_db
+        .run_protocol_command_contract("t_to", next_op(), rcpt, &PROTO_SLEEP, &[], |_| Ok(()))
+        .await;
+    assert!(matches!(out_cmd, CommandOutcome::RolledBack(Rejection::Statement(_))));
+
+    assert!(admin.protocol_query_contract(&PROTO_SLEEP, &[]).await.is_err());
+    assert!(admin
+        .run_autocommit_query("SELECT 1 / $1::int4", &[(&zero, Type::INT4)])
+        .await
+        .is_err());
+    assert!(admin.protocol_statement_contract(&PROTO_SLEEP, &[]).await.is_err());
+    assert!(admin
+        .run_autocommit_statement("SELECT 1 / $1::int4", &[(&zero, Type::INT4)])
+        .await
+        .is_err());
+
+    // 3. WorkerPool timeouts, invalid authority & closed-port paths
+    assert!(worker
+        .run_read_only_pipelined(None, None, "SELECT pg_sleep(0.25)::text", &[])
+        .await
+        .is_err());
+    let expected_ak = AuthorityKey {
+        actor,
+        scope: ResourceScope::User(actor),
+        generation: Generation(1),
+    };
+    let wrong_ak = AuthorityKey {
+        actor: ActorId::new(fx.user_b).unwrap(),
+        scope: ResourceScope::User(ActorId::new(fx.user_b).unwrap()),
+        generation: Generation(2),
+    };
+    let bad_env = make_envelope(wrong_ak);
+    let bad_auth_out = worker
+        .run_receipted_write(
+            &bad_env,
+            expected_ak,
+            rcpt,
+            actor,
+            Instant::now() + Duration::from_secs(2),
+            "SELECT 1::int4",
+            &[],
+            |_| Ok(()),
+        )
+        .await;
+    assert!(matches!(bad_auth_out, CommandOutcome::RolledBack(Rejection::Authority(_))));
+
+    let closed_timeouts = Timeouts {
+        pool_wait: Duration::from_millis(30),
+        create: Duration::from_millis(30),
+        statement: Duration::from_millis(30),
+    };
+    let closed_worker = WorkerPool::from_dsn_with(
+        "postgres://postgres@127.0.0.1:1/setjoin",
+        1,
+        closed_timeouts,
+    )
+    .unwrap();
+    assert!(closed_worker.verify_bypassrls().await.is_err());
+    let closed_app =
+        AppPool::from_dsn_with("postgres://postgres@127.0.0.1:1/setjoin", 1, closed_timeouts)
+            .unwrap();
+    let closed_auth_db = AuthDb::from_pools(closed_app, closed_worker.admin_pool());
+    assert!(closed_auth_db
+        .run_protocol_tx_contract(&PROTO_INT, &[(&two, Type::INT4)], |_| Ok(()))
+        .await
+        .is_err());
+    let closed_out = closed_auth_db
+        .run_protocol_command_contract("t_closed", next_op(), rcpt, &PROTO_SLEEP, &[], |_| Ok(()))
+        .await;
+    assert!(matches!(closed_out, CommandOutcome::RolledBack(_)));
+
+    // 4. CountingProxy transport drop mid-command -> lease.quarantine()
+    let proxy = CountingProxy::start(parse_target_addr(&fx.worker_dsn)).await;
+    let p_dsn = replace_host_port(&fx.worker_dsn, proxy.addr);
+    let p_worker = WorkerPool::from_dsn_with(&p_dsn, 1, fast_timeouts).unwrap();
+    let p_app = AppPool::from_dsn_with(&fx.app_dsn, 1, fast_timeouts).unwrap();
+    let p_auth_db = AuthDb::from_pools(p_app, p_worker.admin_pool());
+    let _ = p_auth_db
+        .run_protocol_tx_contract(&PROTO_INT, &[(&two, Type::INT4)], |r| Ok(r[0].get::<_, i32>(0)))
+        .await;
+    proxy.arm_drop_on_next_c2s();
+    let _ = p_auth_db
+        .run_protocol_tx_contract(&PROTO_INT, &[(&two, Type::INT4)], |r| Ok(r[0].get::<_, i32>(0)))
+        .await;
+
+    fx.cleanup().await;
+}
+
+
+#[tokio::test]
+async fn auth_db_proof_success_worker_proven_receipt_and_boot_helpers() {
+    use setjoin_pg::{
+        boot::MonthlyPartitions, AuthDb, ProvenContract, RlsCheck, SqlAuditPosture, SqlContract,
+        SqlScope, Timeouts, Type, WorkerPool,
+    };
+
+    static PROTO_OK: SqlContract = SqlContract {
+        id: "test_p3_proto_ok",
+        domain: "test",
+        sql: "SELECT $1::int8",
+        params: &[Type::INT8],
+        columns: &[],
+        scope: SqlScope::WorkerBypass,
+        rls_check: RlsCheck::PrepareAndExplain,
+        audit: SqlAuditPosture::Standard,
+    };
+    static PROTO_BAD_PARAM: SqlContract = SqlContract {
+        id: "test_p3_proto_bad",
+        domain: "test",
+        sql: "SELECT 1::int8",
+        params: &[Type::INT8],
+        columns: &[],
+        scope: SqlScope::WorkerBypass,
+        rls_check: RlsCheck::PrepareAndExplain,
+        audit: SqlAuditPosture::Standard,
+    };
+    static USER_OK: SqlContract = SqlContract {
+        id: "test_p3_user_ok",
+        domain: "test",
+        sql: "SELECT $1::int8",
+        params: &[Type::INT8],
+        columns: &[],
+        scope: SqlScope::UserScoped,
+        rls_check: RlsCheck::PrepareAndExplain,
+        audit: SqlAuditPosture::Standard,
+    };
+
+    let fx = setup_fixture("auth_db_p3_boot")
+        .await
+        .expect("database fixture required (set TEST_DB_DSN or DB_DSN)");
+    let actor = ActorId::new(fx.user_a).unwrap();
+    let v: i64 = 77;
+    let rcpt = ReceiptCommand {
+        family: "test",
+        command: "p3",
+    };
+
+    let app = AppPool::from_dsn(&fx.app_dsn, 2).expect("AppPool");
+    let worker = WorkerPool::from_dsn(&fx.worker_dsn, 2).expect("WorkerPool");
+    let admin = worker.admin_pool();
+    let auth_db = AuthDb::from_pools(app.clone(), admin.clone());
+
+    // 1. Committed run_user_proof_command_contract + async_proof_command_contract_with_tail + proof_timeout
+    let out1 = auth_db
+        .run_user_proof_command_contract(
+            actor,
+            next_op(),
+            &USER_OK,
+            &[(&v, Type::INT8)],
+            |_| Ok(ProvenContract::new(&USER_OK).bind(v, Type::INT8)),
+            |rows| Ok(rows[0].get::<_, i64>(0)),
+        )
+        .await;
+    assert!(matches!(out1, CommandOutcome::Committed(77)));
+
+    let out2 = auth_db
+        .run_user_async_proof_command_contract_with_tail(
+            actor,
+            next_op(),
+            &USER_OK,
+            &[(&v, Type::INT8)],
+            |_| async { Ok(ProvenContract::new(&USER_OK).bind(v, Type::INT8)) },
+            |rows| Ok(rows[0].get::<_, i64>(0)),
+            |_| std::future::ready(()),
+        )
+        .await;
+    assert!(matches!(out2, CommandOutcome::Committed(77)));
+
+    let out3 = auth_db
+        .run_user_async_proof_command_contract_with_proof_timeout_and_tail(
+            actor,
+            next_op(),
+            &USER_OK,
+            &[(&v, Type::INT8)],
+            Duration::from_millis(500),
+            |_| async { Ok(ProvenContract::new(&USER_OK).bind(v, Type::INT8)) },
+            |rows| Ok(rows[0].get::<_, i64>(0)),
+            |_| std::future::ready(()),
+        )
+        .await;
+    assert!(matches!(out3, CommandOutcome::Committed(77)));
+
+    // decode error rollback -> clean lease keep
+    let out_dec: CommandOutcome<(), _> = auth_db
+        .run_user_command_contract(actor, next_op(), &USER_OK, &[(&v, Type::INT8)], |_| {
+            Err(setjoin_pg::StatementFailure {
+                sqlstate: None,
+                hint: None,
+                message: "decode err".into(),
+            })
+        })
+        .await;
+    assert!(matches!(out_dec, CommandOutcome::RolledBack(Rejection::Body(_)) | CommandOutcome::RolledBack(Rejection::Statement(_))));
+
+    // 2. AdminWorkerPool::run_worker_read_contract, run_worker_read_iterated_contract, run_worker_proven_contract
+    let r1 = admin.run_worker_read_contract(&PROTO_OK, &[&v]).await.unwrap();
+    assert_eq!(r1[0].get::<_, i64>(0), 77);
+    let r2 = admin.run_worker_read_iterated_contract(&PROTO_OK, &[&v]).await.unwrap();
+    assert_eq!(r2[0].get::<_, i64>(0), 77);
+
+    // run_worker_proven_contract: scope mismatch, param count mismatch in into_statement, and commit
+    let wrong_proven = ProvenContract::new(&USER_OK).bind(v, Type::INT8);
+    let p_wrong = admin
+        .run_worker_proven_contract(actor, next_op(), None, wrong_proven, |_| Ok(()))
+        .await;
+    assert!(matches!(p_wrong, CommandOutcome::RolledBack(Rejection::Statement(_))));
+
+    let bad_param_proven = ProvenContract::new(&PROTO_BAD_PARAM);
+    let p_badp = admin
+        .run_worker_proven_contract(actor, next_op(), None, bad_param_proven, |_| Ok(()))
+        .await;
+    assert!(matches!(p_badp, CommandOutcome::RolledBack(Rejection::Statement(_))));
+
+    let ok_proven = ProvenContract::new(&PROTO_OK).bind(v, Type::INT8);
+    let p_ok = admin
+        .run_worker_proven_contract(actor, next_op(), Some(rcpt), ok_proven, |rows| {
+            Ok(rows[0].get::<_, i64>(0))
+        })
+        .await;
+    assert!(matches!(p_ok, CommandOutcome::Committed(77)));
+
+    // 3. WorkerPool::run_receipted_write duplicate receipt failure rollback (L5189-5199)
+    let dup_env = make_envelope(mint::user(setjoin_pg_mint::AUTHORITY, actor, Generation(1)).authority());
+    let w_first = worker
+        .run_receipted_write(
+            &dup_env,
+            dup_env.authority,
+            rcpt,
+            actor,
+            Instant::now() + Duration::from_secs(2),
+            "SELECT 1::int4",
+            &[],
+            |_| Ok(()),
+        )
+        .await;
+    assert!(matches!(w_first, CommandOutcome::Committed(())));
+    let w_dup = worker
+        .run_receipted_write(
+            &dup_env,
+            dup_env.authority,
+            rcpt,
+            actor,
+            Instant::now() + Duration::from_secs(2),
+            "SELECT 1::int4",
+            &[],
+            |_| Ok(()),
+        )
+        .await;
+    assert!(matches!(w_dup, CommandOutcome::RolledBack(Rejection::Statement(_))));
+
+    // 4. boot.rs helpers against live DB
+    if let Ok(mp) = MonthlyPartitions::connect(&fx.app_dsn).await {
+        let _ = mp.ensure().await;
+    }
+    if let Some(ref odsn) = owner_dsn() {
+        if let Ok(mp_owner) = MonthlyPartitions::connect(odsn).await {
+            let _ = mp_owner.ensure().await;
+        }
+    }
+    let _ = app.upgrade_boot_secrets(true, |_| Err("intentional abort".into())).await;
+    let _ = app.upgrade_boot_secrets(false, |_| Ok((0, None))).await;
+
+    // Close-port timeout on PreAuthReadTx
+    let closed_worker = WorkerPool::from_dsn_with(
+        "postgres://postgres@127.0.0.1:1/setjoin",
+        1,
+        Timeouts {
+            pool_wait: Duration::from_millis(20),
+            create: Duration::from_millis(20),
+            statement: Duration::from_millis(20),
+        },
+    )
+    .unwrap();
+    let _ = closed_worker.run_read_only_pipelined(None, None, "SELECT 1", &[]).await;
+
+    fx.cleanup().await;
+}
+
+#[tokio::test]
+async fn p4_commit_refused_session_lock_preauth_and_revocation_errors() {
+    use setjoin_pg::{
+        AppPool, AuthDb, ColumnSpec, CommandOutcome, ReceiptCommand, Rejection, RlsCheck,
+        SqlAuditPosture, SqlContract, SqlScope, Timeouts, Type, WorkerPool,
+    };
+
+    let fx = setup_fixture("p4_commit_refused_and_locks")
+        .await
+        .expect("database fixture required (set TEST_DB_DSN or DB_DSN)");
+    let fast_timeouts = Timeouts {
+        pool_wait: Duration::from_secs(2),
+        create: Duration::from_secs(2),
+        statement: Duration::from_secs(2),
+    };
+    static PROTO_INT_P4: SqlContract = SqlContract {
+        id: "test_p4_proto_int",
+        domain: "test",
+        sql: "SELECT $1::int4",
+        params: &[Type::INT4],
+        columns: &[ColumnSpec::unnamed(Type::INT4)],
+        scope: SqlScope::WorkerBypass,
+        rls_check: RlsCheck::PrepareAndExplain,
+        audit: SqlAuditPosture::Standard,
+    };
+    static USER_NOOP_P4: SqlContract = SqlContract {
+        id: "test_p4_user_noop",
+        domain: "test",
+        sql: "SELECT current_setting('app.current_user_id', true)",
+        params: &[],
+        columns: &[ColumnSpec::unnamed(Type::TEXT)],
+        scope: SqlScope::UserScoped,
+        rls_check: RlsCheck::PrepareAndExplain,
+        audit: SqlAuditPosture::Standard,
+    };
+
+    // 1. FAULT_COMMIT_REFUSED on run_protocol_command_contract & run_protocol_tx_contract
+    let w_proxy = BeginFaultProxy::start(parse_target_addr(&fx.worker_dsn)).await;
+    let pw_dsn = replace_host_port(&fx.worker_dsn, w_proxy.addr);
+    let pw_worker = WorkerPool::from_dsn_with(&pw_dsn, 1, fast_timeouts).unwrap();
+    let p_app = AppPool::from_dsn_with(&fx.app_dsn, 1, fast_timeouts).unwrap();
+    let pw_auth = AuthDb::from_pools(p_app.clone(), pw_worker.admin_pool());
+    let two: i32 = 2;
+    assert_eq!(
+        pw_auth
+            .run_protocol_tx_contract(&PROTO_INT_P4, &[(&two, Type::INT4)], |r| Ok(r[0].get::<_, i32>(0)))
+            .await
+            .unwrap(),
+        2
+    );
+    let rcpt = ReceiptCommand {
+        family: "test_p4",
+        command: "commit_refused",
+    };
+    w_proxy.mode.store(FAULT_COMMIT_REFUSED, Ordering::SeqCst);
+    let pcmd_refused = pw_auth
+        .run_protocol_command_contract("p4_scope", next_op(), rcpt, &PROTO_INT_P4, &[(&two, Type::INT4)], |r| Ok(r[0].get::<_, i32>(0)))
+        .await;
+    assert!(matches!(pcmd_refused, CommandOutcome::RolledBack(Rejection::CommitRefused(ref c)) if c == "40001"));
+
+    w_proxy.mode.store(FAULT_COMMIT_REFUSED, Ordering::SeqCst);
+    let ptx_refused = pw_auth
+        .run_protocol_tx_contract(&PROTO_INT_P4, &[(&two, Type::INT4)], |r| Ok(r[0].get::<_, i32>(0)))
+        .await;
+    assert!(ptx_refused.is_err());
+
+    // Duplicate OperationId in run_protocol_command_contract (covers receipt INSERT failure -> rollback)
+    let dup_op = next_op();
+    let first = pw_auth
+        .run_protocol_command_contract("p4_dup", dup_op, rcpt, &PROTO_INT_P4, &[(&two, Type::INT4)], |r| Ok(r[0].get::<_, i32>(0)))
+        .await;
+    assert!(matches!(first, CommandOutcome::Committed(2)));
+    let second = pw_auth
+        .run_protocol_command_contract("p4_dup", dup_op, rcpt, &PROTO_INT_P4, &[(&two, Type::INT4)], |r| Ok(r[0].get::<_, i32>(0)))
+        .await;
+    assert!(matches!(second, CommandOutcome::RolledBack(Rejection::Statement(_))));
+
+    // 2. FAULT_COMMIT_REFUSED on run_user_command_contract
+    let a_proxy = BeginFaultProxy::start(parse_target_addr(&fx.app_dsn)).await;
+    let pa_dsn = replace_host_port(&fx.app_dsn, a_proxy.addr);
+    let pa_app = AppPool::from_dsn_with(&pa_dsn, 1, fast_timeouts).unwrap();
+    let pa_auth = AuthDb::from_pools(pa_app.clone(), pw_worker.admin_pool());
+    let actor_id = ActorId::new(fx.user_a).unwrap();
+    let verified = mint::user(setjoin_pg_mint::AUTHORITY, actor_id, Generation(1));
+    // Warm up app pool connection
+    let _ = pa_app.run_user_read_pipelined(&verified, "SELECT 1::int4", &[]).await.unwrap();
+    a_proxy.mode.store(FAULT_COMMIT_REFUSED, Ordering::SeqCst);
+    let receipted = pa_auth.with_user_receipt(rcpt);
+    let ucmd_refused = receipted
+        .run_user_command_contract(actor_id, next_op(), &USER_NOOP_P4, &[], |r| Ok(r[0].get::<_, String>(0)))
+        .await;
+    assert!(matches!(ucmd_refused, CommandOutcome::RolledBack(Rejection::CommitRefused(ref c)) if c == "40001"));
+
+    // 3. PreAuthReadTx::finish error & WorkerSessionLock error paths via CountingProxy
+    let cproxy = CountingProxy::start(parse_target_addr(&fx.worker_dsn)).await;
+    let cw_dsn = replace_host_port(&fx.worker_dsn, cproxy.addr);
+    let c_worker = WorkerPool::from_dsn_with(&cw_dsn, 1, fast_timeouts).unwrap();
+    let pre = c_worker.admin_pool().begin_pre_auth_read().await.unwrap();
+    cproxy.arm_drop_on_next_c2s();
+    assert!(pre.finish().await.is_err());
+
+    let lock = c_worker
+        .try_session_lock("p4-session-lock-err")
+        .await
+        .unwrap()
+        .expect("lock acquired");
+    lock.ensure_connected().await.unwrap();
+    let lock_clone = lock.clone();
+    assert!(lock_clone.release().await.is_err());
+    cproxy.arm_drop_on_next_c2s();
+    assert!(lock.ensure_connected().await.is_err());
+    assert!(lock.release().await.is_err());
+
+    // 4. WorkerPool::active_session_revocations query failure -> rollback
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let rev_addr = listener.local_addr().unwrap();
+    let upstream = parse_target_addr(&fx.worker_dsn);
+    let rev_task = tokio::spawn(async move {
+        while let Ok((mut client, _)) = listener.accept().await {
+            let Ok(mut server) = TcpStream::connect(upstream).await else { continue; };
+            tokio::spawn(async move {
+                let (mut cr, mut cw) = client.split();
+                let (mut sr, mut sw) = server.split();
+                let mut cb = vec![0u8; 65536];
+                let mut sb = vec![0u8; 65536];
+                loop {
+                    tokio::select! {
+                        n = cr.read(&mut cb) => {
+                            let Ok(n) = n else { break };
+                            if n == 0 { break; }
+                            if cb[..n].windows(19).any(|w| w == b"session_revocations") {
+                                let mut resp = pg_error_response("42P01", "synthetic revocations fail");
+                                resp.extend_from_slice(&pg_ready_for_query(b'E'));
+                                let _ = cw.write_all(&resp).await;
+                                continue;
+                            }
+                            if sw.write_all(&cb[..n]).await.is_err() { break; }
+                        }
+                        n = sr.read(&mut sb) => {
+                            let Ok(n) = n else { break };
+                            if n == 0 { break; }
+                            if cw.write_all(&sb[..n]).await.is_err() { break; }
+                        }
+                    }
+                }
+            });
+        }
+    });
+    let rw_dsn = replace_host_port(&fx.worker_dsn, rev_addr);
+    let rw_pool = WorkerPool::from_dsn_with(&rw_dsn, 1, fast_timeouts).unwrap();
+    assert!(rw_pool.active_session_revocations().await.is_err());
+    rev_task.abort();
 
     fx.cleanup().await;
 }

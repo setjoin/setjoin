@@ -3588,6 +3588,129 @@ mod tests {
             );
         }
     }
+
+    struct RejectLimiter;
+    impl EdgeLimiter for RejectLimiter {
+        fn allow(&self, _client_ip: &str, _surface: ProtocolSurface) -> bool {
+            false
+        }
+    }
+
+    struct StubKrb;
+    impl crate::kerberos::KerberosValidator for StubKrb {
+        fn validate_spnego<'a>(&'a self, _token: &'a [u8]) -> crate::kerberos::ValidateFuture<'a> {
+            Box::pin(async { Err(crate::kerberos::KerberosError::MalformedToken("bad")) })
+        }
+    }
+
+    #[tokio::test]
+    async fn stage0_denials_and_guest_belt_cover_unreachable_branches() {
+        let exec = AppPool::from_dsn("postgres://u:p@127.0.0.1:1/db?connect_timeout=1", 1).unwrap();
+        let gate = PolicyGate::new(exec.clone(), Arc::new(DummyKeys), "https://mail.test")
+            .with_group_resolver(Arc::new(GroupResolver::new(exec.clone())));
+        assert!(std::ptr::eq(gate.app_pool(), gate.app_pool()));
+        assert!(gate.begin_pre_auth_read().await.is_err());
+        static PRE_AUTH_TEST: setjoin_pg::SqlContract = setjoin_pg::SqlContract {
+            id: "test_pre_auth",
+            domain: "test",
+            sql: "SELECT 1",
+            params: &[],
+            columns: &[],
+            scope: setjoin_pg::SqlScope::AuthPreScope,
+            rls_check: setjoin_pg::RlsCheck::PrepareAndExplain,
+            audit: setjoin_pg::SqlAuditPosture::Standard,
+        };
+        assert!(gate.run_pre_auth_read_contract(&PRE_AUTH_TEST, &[]).await.is_err());
+
+        // check_optional_guest_belt with no header returns Ok(()), and with invalid JWT returns Ok(())
+        let mut h = HeaderMap::new();
+        assert!(gate
+            .check_optional_guest_belt(&h, "GET", "/api/x", ProtocolSurface::Http)
+            .await
+            .is_ok());
+        h.insert(
+            hyper::header::AUTHORIZATION,
+            hyper::header::HeaderValue::from_static("Bearer not-a-jwt"),
+        );
+        assert!(gate
+            .check_optional_guest_belt(&h, "GET", "/api/x", ProtocolSurface::Http)
+            .await
+            .is_ok());
+
+        // Negotiate missing header + missing kerberos validator + disabled chain
+        let ip: IpAddr = "127.0.0.1".parse().unwrap();
+        let empty_h = HeaderMap::new();
+        let req_missing_neg = GateRequest {
+            surface: ProtocolSurface::CalDav,
+            credential: GateCredential::Negotiate { headers: &empty_h },
+            client_ip: ip,
+            user_agent: "dav",
+            scheme: "https",
+            method: "PROPFIND",
+            path: "/dav",
+            headers: Some(&empty_h),
+            body: Some(b""),
+            tls_active: true,
+            require_tls: true,
+            production: true,
+            allowed_origin_host: "",
+            required_app: None,
+            drive_path: false,
+            now_secs: Some(1_700_000_000.0),
+        };
+        assert!(matches!(
+            gate.admit(&req_missing_neg).await,
+            Err(GateDenial::MalformedSyntax("missing Negotiate header"))
+        ));
+
+        let mut neg_h = HeaderMap::new();
+        neg_h.insert(
+            hyper::header::AUTHORIZATION,
+            hyper::header::HeaderValue::from_static("Negotiate YII="),
+        );
+        let req_neg = GateRequest {
+            credential: GateCredential::Negotiate { headers: &neg_h },
+            headers: Some(&neg_h),
+            ..req_missing_neg
+        };
+        assert!(matches!(
+            gate.admit(&req_neg).await,
+            Err(GateDenial::AuthMethodDisabled("kerberos"))
+        ));
+
+        let chain_off = Arc::new(Chain::default());
+        let gate_krb = PolicyGate::new(exec.clone(), Arc::new(DummyKeys), "https://mail.test")
+            .with_auth_chain(chain_off)
+            .with_kerberos(Arc::new(StubKrb))
+            .with_edge_limiter(Arc::new(RejectLimiter));
+        assert!(matches!(
+            gate_krb.admit(&req_neg).await,
+            Err(GateDenial::AuthMethodDisabled("kerberos"))
+        ));
+
+        // EdgeLimiter denial on Http
+        let mut csrf_h = HeaderMap::new();
+        csrf_h.insert(hyper::header::HOST, hyper::header::HeaderValue::from_static("mail.test"));
+        let req_http = GateRequest {
+            surface: ProtocolSurface::Http,
+            credential: GateCredential::Jwt { token: "bad", from_cookie: false },
+            client_ip: ip,
+            user_agent: "ua",
+            scheme: "https",
+            method: "GET",
+            path: "/api/v1/mail",
+            headers: Some(&csrf_h),
+            body: Some(b""),
+            tls_active: true,
+            require_tls: true,
+            production: true,
+            allowed_origin_host: "mail.test",
+            required_app: None,
+            drive_path: false,
+            now_secs: Some(1_700_000_000.0),
+        };
+        assert!(matches!(gate_krb.admit(&req_http).await, Err(GateDenial::EdgeRateLimited)));
+    }
 }
 
 fn is_uuid_syntax(s: &str) -> bool {

@@ -555,3 +555,172 @@ fn spawn_device_watcher(
         }
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kerberos::KerberosError;
+    use crate::policy_gate::{
+        BoxFuture, GateThreatAction, GateThreatMeta, GuestAllowlist, ProtocolSurface, ThreatAdapter,
+    };
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    struct DummyKeys;
+    impl KeySource for DummyKeys {
+        async fn key(&self, _kid: &str) -> Option<crate::token::VerifyingKey> {
+            None
+        }
+    }
+
+    struct DummyKrb;
+    impl KerberosValidator for DummyKrb {
+        fn validate_spnego<'a>(&'a self, _token: &'a [u8]) -> crate::kerberos::ValidateFuture<'a> {
+            Box::pin(async { Err(KerberosError::MalformedToken("stub")) })
+        }
+    }
+
+    struct DummyThreat;
+    impl ThreatAdapter for DummyThreat {
+        fn intercept<'a>(&'a self, _meta: &'a GateThreatMeta) -> BoxFuture<'a, (GateThreatAction, Duration)> {
+            Box::pin(async { (GateThreatAction::Allow, Duration::ZERO) })
+        }
+        fn check_account_lockout<'a>(&'a self, _meta: &'a GateThreatMeta) -> BoxFuture<'a, (GateThreatAction, Duration)> {
+            Box::pin(async { (GateThreatAction::Allow, Duration::ZERO) })
+        }
+        fn record_result<'a>(&'a self, _meta: &'a GateThreatMeta, _success: bool, _user_id: i64) -> BoxFuture<'a, ()> {
+            Box::pin(async {})
+        }
+        fn record_ip_failure<'a>(&'a self, _meta: &'a GateThreatMeta) -> BoxFuture<'a, ()> {
+            Box::pin(async {})
+        }
+        fn evaluate_post_auth<'a>(&'a self, _meta: &'a mut GateThreatMeta) -> BoxFuture<'a, (GateThreatAction, String)> {
+            Box::pin(async { (GateThreatAction::Allow, String::new()) })
+        }
+    }
+
+    struct DummyLimiter;
+    impl EdgeLimiter for DummyLimiter {
+        fn allow(&self, _client_ip: &str, _surface: ProtocolSurface) -> bool {
+            true
+        }
+    }
+
+    struct DummyAllow;
+    impl GuestAllowlist for DummyAllow {
+        fn allows(&self, _method: &str, _path: &str) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn env_secret_helpers_and_builder_methods_cover_precedence() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let keys = [
+            "MAIL_ATTACHMENT_TOKEN_SECRET",
+            "JWT_MAIL_ATTACHMENT_SECRET",
+            "JWT_SECRET",
+            "MAIL_ATTACHMENT_TOKEN_PREVIOUS_SECRET",
+            "JWT_MAIL_ATTACHMENT_PREVIOUS_SECRET",
+            "DEVICE_HMAC_KEY",
+        ];
+        let saved: Vec<_> = keys.iter().map(|k| (*k, std::env::var(k).ok())).collect();
+        for k in keys {
+            unsafe { std::env::remove_var(k); }
+        }
+
+        assert_eq!(attachment_secrets_from_env(), (Vec::new(), None));
+        assert_eq!(device_hmac_key_from_env(), Vec::<u8>::new());
+
+        unsafe {
+            std::env::set_var("JWT_SECRET", "jwt-fallback");
+            std::env::set_var("JWT_MAIL_ATTACHMENT_PREVIOUS_SECRET", "prev-jwt");
+        }
+        assert_eq!(
+            attachment_secrets_from_env(),
+            (b"jwt-fallback".to_vec(), Some(b"prev-jwt".to_vec()))
+        );
+        assert_eq!(device_hmac_key_from_env(), b"jwt-fallback".to_vec());
+
+        unsafe {
+            std::env::set_var("JWT_MAIL_ATTACHMENT_SECRET", "att-alt");
+            std::env::set_var("MAIL_ATTACHMENT_TOKEN_PREVIOUS_SECRET", "prev-mail");
+            std::env::set_var("DEVICE_HMAC_KEY", "dev-primary");
+        }
+        assert_eq!(
+            attachment_secrets_from_env(),
+            (b"att-alt".to_vec(), Some(b"prev-mail".to_vec()))
+        );
+        assert_eq!(device_hmac_key_from_env(), b"dev-primary".to_vec());
+
+        unsafe { std::env::set_var("MAIL_ATTACHMENT_TOKEN_SECRET", "att-primary"); }
+        assert_eq!(
+            attachment_secrets_from_env(),
+            (b"att-primary".to_vec(), Some(b"prev-mail".to_vec()))
+        );
+
+        let cfg = PolicyRuntimeConfig::new("postgres://u:p@127.0.0.1:1/db", "postgres://u:p@127.0.0.1:1/db", "https://iss.test")
+            .with_denylist_refresh(Duration::from_secs(5))
+            .with_audit_keys("enc-key", "hmac-key")
+            .with_effect_concurrency(0)
+            .with_attachment_secrets_from_env()
+            .with_device_secret_from_env(CryptoProfile::Hybrid)
+            .with_auth_chain(Arc::new(Chain::default()))
+            .with_kerberos(Arc::new(DummyKrb))
+            .with_threat(Arc::new(DummyThreat))
+            .with_edge_limiter(Arc::new(DummyLimiter))
+            .with_guest_allowlist(Arc::new(DummyAllow));
+        assert_eq!(cfg.effect_concurrency, Some(1));
+        assert_eq!(cfg.attachment_secret, b"att-primary".to_vec());
+        assert_eq!(cfg.attachment_previous_secret, Some(b"prev-mail".to_vec()));
+        assert_eq!(cfg.device_hmac_key, b"dev-primary".to_vec());
+        assert_eq!(cfg.crypto_profile, CryptoProfile::Hybrid);
+        assert!(cfg.auth_chain.is_some());
+        assert!(cfg.kerberos.is_some());
+        assert!(cfg.threat.is_some());
+        assert!(cfg.edge_limiter.is_some());
+        assert!(cfg.guest_allowlist.is_some());
+
+        for (k, val) in saved {
+            match val {
+                Some(v) => unsafe { std::env::set_var(k, v) },
+                None => unsafe { std::env::remove_var(k) },
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn build_rejects_bad_dsns_and_pre_auth_read_without_pool() {
+        let bad_app = PolicyRuntimeConfig::new("postgres://[::1", "postgres://u:p@127.0.0.1:1/db", "https://iss.test");
+        let err = PolicyRuntime::build(bad_app, Arc::new(DummyKeys), None, watch::channel(false).1)
+            .await
+            .err()
+            .unwrap();
+        assert!(err.contains("open AppPool"), "{err}");
+
+        let bad_worker = PolicyRuntimeConfig::new("postgres://u:p@127.0.0.1:1/db", "postgres://[::1", "https://iss.test");
+        let err = PolicyRuntime::build(bad_worker, Arc::new(DummyKeys), None, watch::channel(false).1)
+            .await
+            .err()
+            .unwrap();
+        assert!(err.contains("open AdminWorkerPool"), "{err}");
+
+        let unreachable = PolicyRuntimeConfig::new(
+            "postgres://u:p@127.0.0.1:1/db?connect_timeout=1",
+            "postgres://u:p@127.0.0.1:1/db?connect_timeout=1",
+            "https://iss.test",
+        )
+        .with_audit_keys("enc", "hmac")
+        .with_effect_concurrency(2);
+        let err = PolicyRuntime::build(unreachable, Arc::new(DummyKeys), None, watch::channel(false).1)
+            .await
+            .err()
+            .unwrap();
+        assert!(err.contains("load initial session revocations"), "{err}");
+
+        let err = pre_auth_read(None, "SELECT 1", &[]).await.unwrap_err();
+        assert_eq!(err.message, "AdminWorkerPool unavailable");
+    }
+}

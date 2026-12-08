@@ -419,4 +419,39 @@ mod tests {
         };
         assert_eq!(s.encode(), "1-2-3-4-5-6-7-1761700000");
     }
+
+    #[tokio::test]
+    async fn route_enabled_and_load_session_state_fail_closed_without_db() {
+        let pool = AppPool::from_dsn("postgres://u:p@127.0.0.1:1/db?connect_timeout=1", 1).unwrap();
+        assert!(!route_enabled(&pool, "feature.agent_access").await);
+        assert!(load_session_state(&pool, setjoin_contracts::ids::ActorId::new(1).unwrap(), None)
+            .await
+            .is_none());
+        let bad_sess = Session {
+            user_id: 0,
+            email: String::new(),
+            issued_at: 0,
+            jti: String::new(),
+            family: String::new(),
+            domain_scope: None,
+            admin: false,
+            permissions: Vec::new(),
+            auth_time: None,
+            acr: String::new(),
+            amr: Vec::new(),
+            device_id: String::new(),
+            actor_id: None,
+        };
+        assert!(matches!(caller(&pool, &bad_sess).await, Caller::Unavailable));
+        let mut active_sess = bad_sess;
+        active_sess.user_id = 1;
+        assert!(matches!(caller(&pool, &active_sess).await, Caller::Unavailable));
+        assert!(load_session_state(
+            &pool,
+            setjoin_contracts::ids::ActorId::new(1).unwrap(),
+            Some(setjoin_contracts::ids::MailboxId::new(1).unwrap()),
+        )
+        .await
+        .is_none());
+    }
 }
