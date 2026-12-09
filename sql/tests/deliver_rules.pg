@@ -4,7 +4,7 @@
 -- from a real delivery. Positive + negative control (a rule that flagged every
 -- message would pass the positive but fail the negative).
 BEGIN;
-SELECT plan(2);
+SELECT plan(41);
 
 INSERT INTO domains (name, is_local) VALUES ('dr.test', TRUE);
 INSERT INTO users (username, domain_id, email, display_name)
@@ -43,6 +43,104 @@ SELECT is(
      AND mailbox_id = (SELECT id FROM mailboxes WHERE email = 'alice@dr.test')),
   FALSE,
   'deliver() rule does NOT fire for a non-matching sender (condition evaluated)');
+
+-- Production delivery and saved-rule dry-run read the same stored message fields.
+SELECT id AS rule_mailbox_id FROM mailboxes WHERE email = 'alice@dr.test' \gset
+
+INSERT INTO rules (mailbox_id, name, conditions, actions)
+VALUES (:rule_mailbox_id, 'Visible list mail',
+  '{"operator":"AND","conditions":[
+      {"field":"list_id","op":"equals","value":" Lists <NEWS.Example> "},
+      {"operator":"OR","conditions":[
+        {"field":"to_or_cc","op":"equals","value":" ALICE@dr.test "},
+        {"field":"to_or_cc","op":"equals","value":"alias@dr.test"}
+      ]}
+  ]}', '[{"type":"flag"}]')
+RETURNING id AS visible_list_rule_id \gset
+
+CREATE TEMP TABLE rule_deliveries AS
+SELECT example, expected,
+       deliver('ref-' || example, '<' || example || '>', 'news@sender.test',
+         'News', 'alice@dr.test', visible_to::jsonb, visible_cc::jsonb, hidden_bcc::jsonb,
+         'Issue', NULL, NULL, 'body', NULL, 100, FALSE, now(), 'pass', 'pass', 'pass',
+         0.0, NULL, p_list_id => list_header) AS message_id
+  FROM (VALUES
+    ('Cc match last', 'News <News.Example>', '[{"email":"first@dr.test"}]',
+        '[{"email":"second@dr.test"},{"email":"ALICE@Dr.Test"}]', '[]', TRUE),
+    ('To alias', 'news.example', '[{"email":"alias@dr.test"}]', '[]', '[]', TRUE),
+    ('Bcc only', 'News <News.Example>', '[{"email":"other@dr.test"}]',
+        '[]', '[{"email":"alice@dr.test"}]', FALSE),
+    ('display name only', 'news.example', '[{"name":"alice@dr.test","email":"other@dr.test"}]',
+        '[]', '[]', FALSE),
+    ('envelope only', 'news.example', '[]', '[]', '[]', FALSE),
+    ('malformed headers', 'news.example', '{"email":"alice@dr.test"}',
+        '{"email":"alias@dr.test"}', '[]', FALSE),
+    ('malformed To with valid Cc', 'news.example', '"invalid"', '[{"email":"alice@dr.test"}]', '[]', TRUE),
+    ('malformed Cc with valid To', 'news.example', '[{"email":"alias@dr.test"}]', 'null', '[]', TRUE),
+    ('malformed To holds target', 'news.example', '{"email":"alice@dr.test"}',
+        '[{"email":"other@dr.test"}]', '[]', FALSE),
+    ('tab-only List-ID', E'News <\t>', '[{"email":"alice@dr.test"}]', '[]', '[]', FALSE),
+    ('different List-ID', 'other.example', '[{"email":"alice@dr.test"}]', '[]', '[]', FALSE),
+    ('missing List-ID', NULL, '[{"email":"alice@dr.test"}]', '[]', '[]', FALSE)
+  ) AS cases(example, list_header, visible_to, visible_cc, hidden_bcc, expected);
+
+SELECT is((SELECT m.is_flagged FROM messages m
+            WHERE m.id = d.message_id AND m.mailbox_id = :rule_mailbox_id),
+          d.expected, 'delivery flag: ' || d.example)
+  FROM rule_deliveries d
+ ORDER BY d.example;
+
+SELECT rule_dry_run(:visible_list_rule_id) AS header_preview \gset
+SELECT is((SELECT (item->>'wouldMatch')::bool
+             FROM jsonb_array_elements(:'header_preview'::jsonb->'matches') AS preview(item)
+            WHERE (item->>'messageId')::bigint = d.message_id),
+          d.expected, 'saved rule preview: ' || d.example)
+  FROM rule_deliveries d
+ WHERE d.example IN ('Cc match last', 'Bcc only', 'malformed headers', 'malformed To with valid Cc',
+                     'malformed Cc with valid To', 'malformed To holds target')
+ ORDER BY d.example;
+
+-- Preview each operator on the same delivered rows. Bind each expected result
+-- to its message ID, so a missing row cannot masquerade as a negative match.
+CREATE TEMP TABLE header_conditions AS
+SELECT * FROM (VALUES
+  ('List-ID empty positive',       'To alias',       'list_id',  'contains',     '', FALSE),
+  ('List-ID blank negative',       'To alias',       'list_id',  'not_contains', E'\t ', FALSE),
+  ('recipient empty positive',     'To alias',       'to_or_cc', 'starts_with',  '', FALSE),
+  ('recipient blank negative',     'To alias',       'to_or_cc', 'not_equals',   E' \t\n', FALSE),
+  ('missing operand',              'To alias',       'to_or_cc', 'not_equals',   NULL, FALSE),
+  ('missing List-ID negative',     'missing List-ID','list_id',  'not_equals',   'other.example', FALSE),
+  ('tab-only stored List-ID',      'tab-only List-ID','list_id', 'not_equals',   'other.example', FALSE),
+  ('malformed headers negative',   'malformed headers','to_or_cc','not_equals',  'other@dr.test', FALSE),
+  ('empty token in header',        'To alias',       'list_id',  'not_equals',   'News < >', FALSE),
+  ('List-ID negative',             'To alias',       'list_id',  'not_equals',   'other.example', TRUE),
+  ('empty recipients negative',    'envelope only',  'to_or_cc', 'not_contains', 'missing', FALSE),
+  ('mixed recipients negative',    'Cc match last',  'to_or_cc', 'not_equals',   'alice@dr.test', FALSE),
+  ('all recipients miss',          'Cc match last',  'to_or_cc', 'not_contains', 'missing', TRUE),
+  ('literal substring punctuation','To alias',       'list_id',  'contains',     '%', FALSE),
+  ('literal prefix punctuation',   'To alias',       'to_or_cc', 'starts_with',  'ali_s', FALSE),
+  ('case-insensitive substring',   'Cc match last',  'to_or_cc', 'contains',     'ICE@DR', TRUE),
+  ('case-insensitive prefix',      'To alias',       'list_id',  'starts_with',  'NeWs.', TRUE),
+  ('case-insensitive regex',       'To alias',       'list_id',  'matches_regex','^NEWS[.]EXAMPLE$', TRUE),
+  ('visible address in list',      'Cc match last',  'to_or_cc', 'in_list',      'other, ALICE@DR.TEST', TRUE),
+  ('labeled List-ID in list',      'To alias',       'list_id',  'in_list',      'other, News <NEWS.EXAMPLE>', TRUE),
+  ('numeric operator on header',   'To alias',       'list_id',  'gt',           '1', FALSE)
+) AS cases(description, example, field, op, operand, expected);
+
+INSERT INTO rules (mailbox_id, name, conditions)
+SELECT :rule_mailbox_id, description,
+       jsonb_build_array(jsonb_strip_nulls(jsonb_build_object(
+         'field', field, 'op', op, 'value', operand)))
+  FROM header_conditions;
+
+SELECT is((SELECT (item->>'wouldMatch')::bool
+             FROM jsonb_array_elements(rule_dry_run(r.id)->'matches') AS preview(item)
+            WHERE (item->>'messageId')::bigint = d.message_id),
+          c.expected, c.description)
+  FROM header_conditions c
+  JOIN rule_deliveries d ON d.example = c.example
+  JOIN rules r ON r.name = c.description AND r.mailbox_id = :rule_mailbox_id
+ ORDER BY c.description;
 
 SELECT * FROM finish();
 ROLLBACK;
