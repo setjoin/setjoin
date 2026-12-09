@@ -37,15 +37,8 @@ async fn main() {
     ));
 
     // A listener can accept connections as soon as bind returns.
-    let (mut term, mut interrupt) = match shutdown_signals() {
-        Ok(signals) => signals,
-        Err(err) => {
-            log::error(
-                "control server failed",
-                &[("err", s(format!("register shutdown signals: {err}")))],
-            );
-            std::process::exit(1);
-        }
+    let Some((term, interrupt)) = init_shutdown_signals_with(shutdown_signals) else {
+        std::process::exit(1);
     };
     let shutdown = CancellationToken::new();
     let listener = match bind(&cfg.listen).await {
@@ -72,10 +65,7 @@ async fn main() {
         })
     };
 
-    tokio::select! {
-        _ = term.recv() => {}
-        _ = interrupt.recv() => {}
-    }
+    wait_for_shutdown(term, interrupt).await;
     log::info("shutting down", &[]);
     shutdown.cancel();
     let _ = serving.await;
@@ -119,4 +109,41 @@ fn shutdown_signals() -> std::io::Result<(Signal, Signal)> {
         signal(SignalKind::terminate())?,
         signal(SignalKind::interrupt())?,
     ))
+}
+
+fn init_shutdown_signals_with<T>(register: impl FnOnce() -> std::io::Result<T>) -> Option<T> {
+    match register() {
+        Ok(signals) => Some(signals),
+        Err(err) => {
+            log::error(
+                "control server failed",
+                &[("err", s(format!("register shutdown signals: {err}")))],
+            );
+            None
+        }
+    }
+}
+
+async fn wait_for_shutdown(mut term: Signal, mut interrupt: Signal) {
+    tokio::select! {
+        _ = term.recv() => {}
+        _ = interrupt.recv() => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn init_shutdown_signals_logs_error_and_returns_none_on_failure() {
+        let out = init_shutdown_signals_with::<()>(|| Err(std::io::Error::other("injected")));
+        assert!(out.is_none());
+    }
+
+    #[tokio::test]
+    async fn init_shutdown_signals_registers_unix_handlers() {
+        let signals = init_shutdown_signals_with(shutdown_signals);
+        assert!(signals.is_some());
+    }
 }

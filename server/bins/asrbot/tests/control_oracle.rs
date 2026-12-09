@@ -745,6 +745,37 @@ async fn graceful_stop_logs_match_recorded_go() {
     let _ = strip_time("{}");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn graceful_stop_on_sigint() {
+    let backend = Backend::from_env();
+    let port = free_port();
+    let env = vec![
+        ("ASR_LISTEN".to_owned(), format!("127.0.0.1:{port}")),
+        ("ASR_TOKEN".to_owned(), "t".to_owned()),
+        (
+            "LIVEKIT_URL".to_owned(),
+            "ws://livekit.example:7880".to_owned(),
+        ),
+        (
+            "FUNASR_URL".to_owned(),
+            "ws://funasr.example:10096".to_owned(),
+        ),
+    ];
+    let mut proc = spawn(&backend, &env);
+    wait_ready(port).await;
+    proc.interrupt().await;
+    let (code, lines) = proc.finish(Duration::from_secs(30)).await;
+    assert_eq!(code, 0, "expected clean SIGINT exit, got lines={lines:?}");
+    assert!(
+        lines.iter().any(|l| l.contains("\"asrbotd listening\"")),
+        "expected listening log line, got {lines:?}"
+    );
+    assert!(
+        lines.iter().any(|l| l.contains("\"shutting down\"")),
+        "expected shutting down log line, got {lines:?}"
+    );
+}
+
 // ---- mutant self-tests: the replay comparison must reject a wrong status per route ----
 
 /// Flip the status of the first recorded success of `method path` and require the comparison to fail.
