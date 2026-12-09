@@ -11,6 +11,10 @@ describe('forwarding list', () => {
 		vi.stubGlobal('fetch', fetchMock);
 
 		await expect(adminForwardingList()).resolves.toEqual({ rules: [], canManage: granted });
-		expect(fetchMock).toHaveBeenCalledWith('/api/admin/rules?forwarding=1', expect.objectContaining({ method: 'GET' }));
+		expect(fetchMock).toHaveBeenCalledTimes(1);
+		const [url, options] = fetchMock.mock.calls[0];
+		expect(url).toBe('/api/admin/rules?forwarding=1');
+		expect(options.method ?? 'GET').toBe('GET');
+		expect(options.cache).toBe('no-store');
 	});
 });

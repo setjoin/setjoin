@@ -697,7 +697,8 @@ async fn forwarding_editor_requires_unrestricted_pipeline_assignment() -> Result
     owner
         .batch_execute(&format!(
             "BEGIN; SET LOCAL session_replication_role=replica; \
-             DELETE FROM admin_audit_log WHERE user_id={}; COMMIT;",
+             DELETE FROM admin_audit_log WHERE user_id={0} OR \
+             (action='console.denied' AND before_state->>'actor'='final359-{0}@example.test'); COMMIT;",
             account.user
         ))
         .await?;
