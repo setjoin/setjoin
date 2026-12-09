@@ -519,6 +519,55 @@ async fn rule_template_apply_allows_mailboxless_admin_with_null_mailbox() -> Res
             mailbox_id, None,
             "mailbox-less admin rule must have rules.mailbox_id IS NULL"
         );
+        let forwarding = r#"{"address":"desk@internal","keepOriginal":false}"#;
+        assert_eq!(
+            invoke(
+                &route,
+                "POST",
+                "/api/admin/rules?forwarding=1",
+                Some(&bearer),
+                forwarding
+            )
+            .await
+            .0,
+            403
+        );
+        assert_eq!(
+            invoke(
+                &route,
+                "PATCH",
+                &format!("/api/admin/rules/{rule_id}"),
+                Some(&bearer),
+                r#"{"address":"desk@internal","keepOriginal":false,"observedActions":[]}"#
+            )
+            .await
+            .0,
+            403
+        );
+        assert_eq!(
+            invoke(
+                &route,
+                "PUT",
+                &format!("/api/admin/rules/{rule_id}"),
+                Some(&bearer),
+                "{}"
+            )
+            .await
+            .0,
+            404
+        );
+        let transport: bool = owner
+            .query_one(
+                "SELECT is_transport_rule FROM rules WHERE id=$1",
+                &[&rule_id],
+            )
+            .await?
+            .get(0);
+        assert!(
+            !transport,
+            "a mailboxless nontransport rule must remain nontransport"
+        );
+
         Ok::<(), BoxError>(())
     })
     .catch_unwind()

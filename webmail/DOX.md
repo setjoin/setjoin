@@ -645,6 +645,8 @@ Capability-gated the same way as mail/calendar/contacts/tasks/drive/chat (the `a
 
 ### Admin console (`src/routes/admin/`)
 
+The mail rules console offers an org-wide pipeline admin a forwarding form for their primary mailbox. Keep original defaults on. The edit form round-trips a single bound forward and its optional discard. Mixed or unbound programs remain inspectable. Personal Settings uses its organize-only editor and allows owners to stop or delete a privileged rule without resubmitting its actions.
+
 Two-layer access control: (1) rail icon renders only if the user holds the console's permissions; (2) every admin API call is guarded by `RequirePerm` on the gateway — hiding the icon is never the security boundary.
 
 **Admin unavailable states (`$lib/components/admin/AdminUnavailableState.svelte`, `$lib/admin/unavailable.ts`, #696):** default-stack and feature-gated admin routes (`storage`, `migration`, `system`, `logs`, `recovery`, `guests`, `chat-compliance`, `drive`) map 404 (Feature-OFF, with a `system.config`-gated link to `/admin/features`) and 503 (Service-Unavailable with Retry) via `classifyAdminUnavailable` / `isUnavailableError` instead of raw `Request failed` errors, preserving copyable `x-request-id` diagnostics. Primary admin list/table routes render `<ListSkeleton>` on initial load rather than layout-shifting centered spinners.

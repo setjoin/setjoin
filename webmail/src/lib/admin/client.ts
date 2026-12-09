@@ -663,6 +663,8 @@ export async function adminUserSetAppAccess(
 // ── Rules ──
 
 export interface AdminRule {
+  mailboxId?: number;
+  forwardingKeepOriginal?: boolean;
   id: number;
   name: string;
   enabled: boolean;
@@ -797,20 +799,36 @@ export async function adminDomainDelete(id: number): Promise<void> {
 
 // ── Rules ──
 
-export async function adminRuleList(): Promise<AdminRule[]> {
-  const res = await adminFetch("/admin/rules");
+export async function adminRuleList(forwarding = false): Promise<AdminRule[]> {
+  const res = await adminFetch(forwarding ? "/admin/rules?forwarding=1" : "/admin/rules");
   return (await res.json()) as AdminRule[];
+}
+
+export async function adminForwardingCreate(address: string, keepOriginal: boolean): Promise<{ id: number }> {
+  const res = await adminFetch("/admin/rules?forwarding=1", {
+    method: "POST",
+    body: JSON.stringify({ address, keepOriginal }),
+  });
+  return res.json();
+}
+
+export async function adminForwardingEdit(id: number, observedActions: unknown, address: string, keepOriginal: boolean): Promise<void> {
+  if (!Array.isArray(observedActions)) throw new Error("Expected saved forwarding actions");
+  const { error, response } = await adminEdgeClient.PATCH("/api/admin/rules/{id}", {
+    params: { path: { id } },
+    body: { address, keepOriginal, observedActions },
+  });
+  if (!response.ok) throw toEdgeProblemError(error, response);
 }
 
 export async function adminRuleUpdate(
   id: number,
   data: Partial<AdminRule>,
-): Promise<unknown> {
-  const res = await adminFetch(`/admin/rules/${id}`, {
+): Promise<void> {
+  await adminFetch(`/admin/rules/${id}`, {
     method: "PUT",
     body: JSON.stringify(data),
   });
-  return res.json();
 }
 
 export async function adminRuleDelete(id: number): Promise<void> {

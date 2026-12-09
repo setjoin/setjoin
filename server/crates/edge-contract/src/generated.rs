@@ -3502,6 +3502,16 @@ pub struct ExportRequestResult {
     pub token: String,
 }
 
+/// Lossless update to an already-bound incoming forwarding rule in the authenticated administrator's primary mailbox.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForwardingEdit {
+    pub address: String,
+    #[serde(rename = "keepOriginal")]
+    pub keep_original: bool,
+    #[serde(rename = "observedActions")]
+    pub observed_actions: Vec<RuleAction>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GrantDelegateRequest {
     #[serde(rename = "granteeEmail")]
@@ -5060,6 +5070,7 @@ pub const CONTRACTED_OPERATIONS: &[(&str, &str)] = &[
     ("DELETE", "/api/admin/roles/{id}"),
     ("POST", "/api/admin/roles/{id}/members"),
     ("DELETE", "/api/admin/roles/{id}/members/{userId}"),
+    ("PATCH", "/api/admin/rules/{id}"),
     ("GET", "/api/admin/switches"),
     ("PUT", "/api/admin/switches/{key}"),
     ("GET", "/api/admin/users/{id}/effective-permissions"),

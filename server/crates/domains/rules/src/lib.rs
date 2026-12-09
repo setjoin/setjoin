@@ -49,8 +49,15 @@ fn rule(r: &Row) -> Result<String, StatementFailure> {
     let mailbox = mb
         .map(|m| format!(",\"mailboxId\":{m}"))
         .unwrap_or_default();
+    let forwarding = if r.len() > 12 {
+        let keep: Option<bool> = r.try_get(12).map_err(|_| invalid())?;
+        keep.map(|v| format!(",\"forwardingKeepOriginal\":{v}"))
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
     Ok(format!(
-        "{{\"id\":{id}{mailbox},\"name\":{},\"enabled\":{},\"priority\":{},\"runOn\":{},\"isTransportRule\":{},\"conditions\":{},\"actions\":{},\"stopProcessing\":{},\"createdAt\":{},\"updatedAt\":{}}}",
+        "{{\"id\":{id}{mailbox}{forwarding},\"name\":{},\"enabled\":{},\"priority\":{},\"runOn\":{},\"isTransportRule\":{},\"conditions\":{},\"actions\":{},\"stopProcessing\":{},\"createdAt\":{},\"updatedAt\":{}}}",
         s(r.try_get(2).map_err(|_| invalid())?),
         r.try_get::<_, bool>(3).map_err(|_| invalid())?,
         r.try_get::<_, i32>(4).map_err(|_| invalid())?,
@@ -383,9 +390,13 @@ pub async fn admin_list(
     tx_factory: &TxFactory,
     proof: &AdminPermissionProof,
     mailbox: Option<i64>,
+    forwarding: bool,
 ) -> Result<String, StatementFailure> {
     let mut tx = tx_factory.begin_admin_read(proof).await?;
-    let rows = if let Some(mb) = mailbox {
+    let rows = if forwarding {
+        tx.query_iterated_contract(&sql::ADMIN_FORWARDING_LIST, &[&mailbox])
+            .await?
+    } else if let Some(mb) = mailbox {
         tx.query_iterated_contract(&sql::ADMIN_LIST_BY_MAILBOX, &[&mb])
             .await?
     } else {
@@ -414,6 +425,35 @@ pub async fn mailbox_exists(tx_factory: &TxFactory, proof: &AdminPermissionProof
         .ok()
         .and_then(|r| r.first().and_then(|r| r.try_get::<_, bool>(0).ok()))
         .unwrap_or(false)
+}
+
+/// The narrow forwarding form binds the primary mailbox from signed context.
+pub async fn admin_forwarding_save(
+    tx_factory: &TxFactory,
+    proof: &AdminPermissionProof,
+    mailbox: i64,
+    edit: Option<(i64, String)>,
+    address: &str,
+    keep: bool,
+    op: [u8; 16],
+) -> CommandOutcome<String, StatementFailure> {
+    let (id, observed) = edit.unzip();
+    let digest = format!("{mailbox}:{id:?}:{observed:?}:{address}:{keep}");
+    let envelope = admin_envelope(proof, op, "admin.forwarding_save", &digest);
+    tx_factory
+        .run_admin_audited_reducer_contract(
+            proof,
+            &envelope,
+            deadline(),
+            &sql::ADMIN_FORWARDING_SAVE,
+            &[&mailbox, &id, &observed, &address, &keep],
+            Some(ReceiptCommand {
+                family: "F09",
+                command: "admin.forwarding_save",
+            }),
+            |rows, _| project_text0(rows),
+        )
+        .await
 }
 
 pub async fn admin_create(

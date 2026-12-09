@@ -20,7 +20,8 @@ macro_rules! template_columns {
     };
 }
 
-const RULE_ROW_COLUMNS: &[ColumnSpec] = &[
+macro_rules! rule_row_columns {
+    ($($extra:expr),*) => { &[
     ColumnSpec::named("id", Type::INT8),
     ColumnSpec::named("mailbox_id", Type::INT8),
     ColumnSpec::named("name", Type::TEXT),
@@ -33,7 +34,10 @@ const RULE_ROW_COLUMNS: &[ColumnSpec] = &[
     ColumnSpec::named("stop_processing", Type::BOOL),
     ColumnSpec::unnamed(Type::TEXT),
     ColumnSpec::unnamed(Type::TEXT),
-];
+        $($extra),*
+    ] };
+}
+const RULE_ROW_COLUMNS: &[ColumnSpec] = rule_row_columns!();
 
 const TEMPLATE_ROW_COLUMNS: &[ColumnSpec] = &[
     ColumnSpec::named("id", Type::INT8),
@@ -236,6 +240,35 @@ pub const MAILBOX_EXISTS: SqlContract = SqlContract {
     scope: SqlScope::AdminRead,
     rls_check: RlsCheck::PrepareAndExplain,
     audit: SqlAuditPosture::Standard,
+};
+
+pub const ADMIN_FORWARDING_LIST: SqlContract = SqlContract {
+    id: "rules.admin_forwarding_list",
+    domain: "rules",
+    sql: concat!("SELECT ", rule_columns!(), ",rule_forwarding_keep(actions) FROM rules WHERE ($1::bigint IS NULL OR mailbox_id=$1) ORDER BY is_transport_rule DESC,priority,id"),
+    params: &[Type::INT8],
+    columns: rule_row_columns!(ColumnSpec::unnamed(Type::BOOL)),
+    scope: SqlScope::AdminRead,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const ADMIN_FORWARDING_SAVE: SqlContract = SqlContract {
+    id: "rules.admin_forwarding_save",
+    domain: "rules",
+    sql: "SELECT rule_config_forwarding_save($1,$2,$3,$4::text::jsonb,$5,$6)",
+    params: &[
+        Type::INT8,
+        Type::INT8,
+        Type::INT8,
+        Type::TEXT,
+        Type::TEXT,
+        Type::BOOL,
+    ],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::AdminWrite,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::ReducerWritesCoreAudit,
 };
 
 pub const ADMIN_CREATE: SqlContract = SqlContract {
@@ -524,6 +557,8 @@ pub const SQL_CONTRACTS: &[SqlContract] = &[
     ADMIN_GET,
     MAILBOX_EXISTS,
     ADMIN_CREATE,
+    ADMIN_FORWARDING_LIST,
+    ADMIN_FORWARDING_SAVE,
     ADMIN_UPDATE,
     ADMIN_DELETE,
     ADMIN_TEST_DRY_RUN,

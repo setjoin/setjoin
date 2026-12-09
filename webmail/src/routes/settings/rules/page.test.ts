@@ -56,6 +56,21 @@ describe('/settings/rules', () => {
 		vi.unstubAllGlobals();
 	});
 
+
+	it('lets the owner stop and delete an advanced forward without reauthoring it', async () => {
+		api.listRules.mockResolvedValue([{ ...sampleRule, actions: [{ type: 'forward_to', params: { address: 'desk@internal' } }, { type: 'discard' }] }]);
+		render(RulesPage);
+		await screen.findByText(sampleRule.name);
+		expect(screen.queryByRole('button', { name: 'Edit rule' })).not.toBeInTheDocument();
+		await fireEvent.click(screen.getByRole('switch'));
+		await waitFor(() => expect(api.updateRule).toHaveBeenCalledWith(7, {
+			name: sampleRule.name, priority: 10, runOn: 'server', enabled: false, stopProcessing: false
+		}));
+		await fireEvent.click(screen.getByRole('button', { name: 'Delete rule' }));
+		await waitFor(() => expect(api.deleteRule).toHaveBeenCalledWith(7));
+		expect(toasts.find(item => item.message === 'Rule deleted')?.actionLabel).toBeUndefined();
+	});
+
 	it('deletes a rule directly with act-then-undo toast (never window.confirm)', async () => {
 		const confirmSpy = vi.spyOn(window, 'confirm').mockImplementation(() => {
 			throw new Error('window.confirm must not be called');

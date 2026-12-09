@@ -3,8 +3,8 @@ import { fireEvent, screen, waitFor } from '@testing-library/svelte/svelte5';
 import { renderAsUser, resetStores } from '$lib/test-utils';
 import { jmapSession } from '$lib/stores/session';
 
-const api = vi.hoisted(() => ({ list: vi.fn(), remove: vi.fn(), update: vi.fn(), fetch: vi.fn() }));
-vi.mock('$lib/admin/client', () => ({ adminRuleList: api.list, adminRuleDelete: api.remove, adminRuleUpdate: api.update, adminFetch: api.fetch }));
+const api = vi.hoisted(() => ({ list: vi.fn(), remove: vi.fn(), update: vi.fn(), fetch: vi.fn(), createForward: vi.fn(), editForward: vi.fn() }));
+vi.mock('$lib/admin/client', () => ({ adminRuleList: api.list, adminRuleDelete: api.remove, adminRuleUpdate: api.update, adminFetch: api.fetch, adminForwardingCreate: api.createForward, adminForwardingEdit: api.editForward }));
 import Page from './+page.svelte';
 
 function grant() {
@@ -55,6 +55,60 @@ describe('admin mail rules and DLP workflows', () => {
 
 		await fireEvent.click(screen.getByRole('button', { name: 'Remove pattern' }));
 		await waitFor(() => expect(api.fetch.mock.calls.filter(([, init]) => init?.method === 'PUT').length).toBeGreaterThan(1));
+	});
+
+
+	it('saves a new incoming forward with keep selected by default and reopens the saved remove choice', async () => {
+		const actions = [{ type: 'discard' }, { type: 'forward_to', params: { address: '"Desk Ops"@internal' } }];
+		api.list.mockResolvedValueOnce([]).mockResolvedValue([{ id: 5, mailboxId: 7, name: 'Forward incoming mail', enabled: true,
+			runOn: 'server', isTransportRule: false, conditions: [], actions, forwardingKeepOriginal: false }]);
+		await renderPage();
+		jmapSession.update(s => ({ ...s!, primaryAccounts: { 'urn:ietf:params:jmap:mail': '7' }, accounts: { '7': { name: 'owner@local' } } }) as never);
+		await fireEvent.click(await screen.findByRole('button', { name: 'Forward incoming mail' }));
+		const keep = screen.getByRole('checkbox', { name: 'Keep the original message' });
+		expect(keep).toBeChecked();
+		await fireEvent.input(screen.getByLabelText('Forward to'), { target: { value: '"Desk Ops"@internal' } });
+		await fireEvent.click(keep);
+		await fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+		await waitFor(() => expect(api.createForward).toHaveBeenCalledWith('"Desk Ops"@internal', false));
+		await fireEvent.click(await screen.findByRole('button', { name: 'Edit forwarding' }));
+		expect(screen.getByRole('checkbox', { name: 'Keep the original message' })).not.toBeChecked();
+		expect(screen.getByLabelText('Forward to')).toHaveValue('"Desk Ops"@internal');
+		await fireEvent.click(screen.getByRole('checkbox', { name: 'Keep the original message' }));
+		await fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+		await waitFor(() => expect(api.editForward).toHaveBeenCalledWith(5, actions, '"Desk Ops"@internal', true));
+	});
+
+
+	it('requires a live primary mailbox and keeps mixed forwarding programs inspectable', async () => {
+		api.list.mockResolvedValue([{ id: 11, mailboxId: 7, name: 'Categorized forwarding', enabled: true, conditions: [],
+			actions: [{ type: 'forward_to', params: { address: 'desk@internal' } }, { type: 'categorize', params: { category: 'Forwarded' } }] }]);
+		await renderPage();
+		expect(screen.queryByRole('button', { name: 'Forward incoming mail' })).not.toBeInTheDocument();
+		jmapSession.update(s => ({ ...s!, primaryAccounts: {}, accounts: { '7': { name: 'Delegated' } } }) as never);
+		expect(screen.queryByRole('button', { name: 'Forward incoming mail' })).not.toBeInTheDocument();
+		await fireEvent.click(screen.getByText('Forwarding details'));
+		expect(screen.getByText(/"category": "Forwarded"/)).toBeInTheDocument();
+		expect(screen.queryByRole('button', { name: 'Edit forwarding' })).not.toBeInTheDocument();
+		jmapSession.update(s => ({ ...s!, primaryAccounts: { 'urn:ietf:params:jmap:mail': '7' }, capabilities: {
+			'urn:setjoin:params:jmap:mail': { admin: { consoles: ['mail'], permissions: ['reports.read'] } }
+		} }) as never);
+		expect(screen.queryByRole('button', { name: 'Forward incoming mail' })).not.toBeInTheDocument();
+	});
+
+
+	it('refreshes a conflicting edit and never automatically submits it again', async () => {
+		api.list.mockResolvedValue([{ id: 17, mailboxId: 7, name: 'Incoming', enabled: true, conditions: [],
+			actions: [{ type: 'forward_to', params: { address: 'desk@internal' } }], forwardingKeepOriginal: true }]);
+		api.editForward.mockRejectedValueOnce(Object.assign(new Error('stale'), { status: 409 }));
+		await renderPage();
+		jmapSession.update(s => ({ ...s!, primaryAccounts: { 'urn:ietf:params:jmap:mail': '7' }, accounts: { '7': { name: 'Owner' } } }) as never);
+		await fireEvent.click(await screen.findByRole('button', { name: 'Edit forwarding' }));
+		await fireEvent.click(screen.getByRole('checkbox', { name: 'Keep the original message' }));
+		await fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+		await screen.findByText('This rule changed. Reopen it to see its current settings.');
+		expect(api.editForward).toHaveBeenCalledTimes(1);
+		expect(api.list).toHaveBeenCalledTimes(2);
 	});
 
 	it('renders empty and failure states without inventing rule data', async () => {

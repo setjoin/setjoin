@@ -34,6 +34,7 @@ impl<K: KeySource + 'static> Intercept for RulesRoute<K> {
             ("GET", "/api/admin/rules/{id}"),
             ("POST", "/api/admin/rules"),
             ("PUT", "/api/admin/rules/{id}"),
+            ("PATCH", "/api/admin/rules/{id}"),
             ("DELETE", "/api/admin/rules/{id}"),
             ("POST", "/api/admin/rules/{id}/test"),
             ("GET", "/api/admin/rule-templates"),
@@ -275,6 +276,86 @@ impl<K: KeySource + 'static> Intercept for RulesRoute<K> {
                 let Ok(proof) = admin_principal.require_permission(matched_perm) else {
                     return crate::mailboxes::bare(403, "Forbidden", &c, &id);
                 };
+                let forwarding_mode = crate::admin_identity_input::query(r.uri(), "forwarding");
+                let create_forward = *r.method() == Method::POST
+                    && external_path == "/api/admin/rules"
+                    && forwarding_mode.is_some();
+                if create_forward || *r.method() == Method::PATCH {
+                    if auth.context().mailbox_id() <= 0 {
+                        return crate::mailboxes::bare(403, "primary mailbox required", &c, &id);
+                    }
+                    if (create_forward && forwarding_mode.as_deref() != Some("1"))
+                        || crate::admin_identity_input::query(r.uri(), "from_template").is_some()
+                    {
+                        return crate::mailboxes::bare(400, "invalid forwarding mode", &c, &id);
+                    }
+                    let bytes = match crate::caldav::read_body(&mut r, 64 << 10).await {
+                        Ok(v) => v,
+                        Err(status) => {
+                            return crate::mailboxes::bare(status, "invalid request body", &c, &id)
+                        }
+                    };
+                    let (edit, address, keep) = if create_forward {
+                        let Ok(form) = serde_json::from_slice::<ForwardingCreate>(&bytes) else {
+                            return crate::mailboxes::bare(400, "invalid forwarding form", &c, &id);
+                        };
+                        (None, form.address, form.keep_original)
+                    } else {
+                        let Some(target) = numeric_target(&r).filter(|n| *n > 0) else {
+                            return crate::mailboxes::bare(400, "invalid rule id", &c, &id);
+                        };
+                        let Ok(form) = serde_json::from_slice::<ForwardingEdit>(&bytes) else {
+                            return crate::mailboxes::bare(400, "invalid forwarding form", &c, &id);
+                        };
+                        (
+                            Some((
+                                target,
+                                serde_json::Value::Array(form.observed_actions).to_string(),
+                            )),
+                            form.address,
+                            form.keep_original,
+                        )
+                    };
+                    let target = edit.as_ref().map(|(id, _)| *id);
+                    use setjoin_pg::CommandOutcome;
+                    return match setjoin_rules::admin_forwarding_save(
+                        &tx,
+                        &proof,
+                        auth.context().mailbox_id(),
+                        edit,
+                        &address,
+                        keep,
+                        op,
+                    )
+                    .await
+                    {
+                        CommandOutcome::Committed(v) => match v.as_str() {
+                            "invalid" => crate::mailboxes::bare(
+                                400,
+                                "invalid forwarding destination",
+                                &c,
+                                &id,
+                            ),
+                            "missing" => {
+                                crate::mailboxes::bare(404, "mailbox or rule not found", &c, &id)
+                            }
+                            "conflict" => {
+                                crate::mailboxes::bare(409, "forwarding rule changed", &c, &id)
+                            }
+                            _ => match v.parse::<i64>() {
+                                Ok(n) if create_forward => {
+                                    reply(format!("{{\"id\":{n}}}\n"), 201, &c, &id)
+                                }
+                                Ok(n) if Some(n) == target => reply(String::new(), 204, &c, &id),
+                                _ => crate::mailboxes::bare(500, "invalid writer result", &c, &id),
+                            },
+                        },
+                        CommandOutcome::Unknown { operation } => {
+                            crate::mailboxes::unknown_outcome(operation, &c, &id)
+                        }
+                        _ => crate::mailboxes::bare(500, "database error", &c, &id),
+                    };
+                }
                 if *r.method() == Method::POST && external_path.as_str() == "/api/admin/rules" {
                     if let Some(value) =
                         crate::admin_identity_input::query(r.uri(), "from_template")
@@ -410,7 +491,14 @@ impl<K: KeySource + 'static> Intercept for RulesRoute<K> {
                 let mailbox = crate::admin_identity_input::query(r.uri(), "mailboxId")
                     .filter(|v| !v.is_empty())
                     .map(|v| crate::admin_identity_input::atoi(&v));
-                return match setjoin_rules::admin_list(&tx, &proof, mailbox).await {
+                return match setjoin_rules::admin_list(
+                    &tx,
+                    &proof,
+                    mailbox,
+                    forwarding_mode.as_deref() == Some("1"),
+                )
+                .await
+                {
                     Ok(body) => reply(body, 200, &c, &id),
                     Err(_) => crate::mailboxes::bare(500, "database error", &c, &id),
                 };
@@ -641,6 +729,26 @@ impl<K: KeySource + 'static> Intercept for RulesRoute<K> {
             }
         })
     }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ForwardingCreate {
+    address: String,
+    #[serde(default = "keep_original_default")]
+    keep_original: bool,
+}
+
+fn keep_original_default() -> bool {
+    true
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ForwardingEdit {
+    address: String,
+    keep_original: bool,
+    observed_actions: Vec<serde_json::Value>,
 }
 
 fn decoded(path: &str) -> String {

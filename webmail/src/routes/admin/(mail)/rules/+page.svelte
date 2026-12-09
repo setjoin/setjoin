@@ -1,18 +1,20 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
-	import { onMount } from 'svelte';
+	import { onMount, tick } from 'svelte';
+	import { t } from '$lib/i18n';
+	import { jmapSession } from '$lib/stores/session';
 	import {
 		adminRuleList,
-		adminRuleDelete,
+		adminRuleDelete, adminForwardingCreate, adminForwardingEdit,
 		adminRuleUpdate,
 		adminFetch,
 		type AdminRule
 	} from '$lib/admin/client';
-	import { parseError } from '$lib/errors';
+	import { extractSafeErrorDetails, parseError } from '$lib/errors';
 	import { adminPermissions, hasPermission } from '$lib/stores/auth';
 	import {
-		Card, Table, Tabs, Badge, Button, IconButton, Switch, Input, Select,
+		Card, Table, Tabs, Badge, Button, IconButton, Switch, Checkbox, Input, Select,
 		EmptyState, ListSkeleton, showToast,
 		type TableColumn, type TabItem,
 	} from '$lib/components/ui';
@@ -24,6 +26,59 @@
 	let loading = $state(true);
 	let error = $state('');
 	let toggling = $state<Set<number>>(new Set());
+
+
+	let authorizedList = $state(false);
+	const primary = $derived($jmapSession?.primaryAccounts?.['urn:ietf:params:jmap:mail'] ?? '');
+	const primaryAccount = $derived($jmapSession?.accounts?.[primary]);
+	const canForward = $derived(authorizedList && /^[1-9][0-9]*$/.test(primary) && !!primaryAccount
+		&& hasPermission($adminPermissions, 'mail.pipeline'));
+	let forwarding = $state(false);
+	let editingRule = $state<AdminRule | null>(null);
+	let forwardAddress = $state('');
+	let keepOriginal = $state(true);
+	let forwardSaving = $state(false);
+	let forwardError = $state('');
+	let forwardErrorNode: HTMLElement;
+
+	function openForward(row: AdminRule | null) {
+		if (!canForward) return;
+		const action = Array.isArray(row?.actions) ? row.actions.find(a => a?.type === 'forward_to') : null;
+		editingRule = row;
+		forwardAddress = action?.params?.address ?? '';
+		keepOriginal = row?.forwardingKeepOriginal ?? true;
+		forwarding = true;
+		forwardError = '';
+	}
+
+	async function saveForward(event: SubmitEvent) {
+		event.preventDefault();
+		if (!canForward || !forwarding || forwardSaving) return;
+		const row = editingRule;
+		forwardSaving = true;
+		forwardError = '';
+		try {
+			if (row) await adminForwardingEdit(row.id, row.actions, forwardAddress, keepOriginal);
+			else await adminForwardingCreate(forwardAddress, keepOriginal);
+			forwarding = false;
+			showToast(t('rules.updated'));
+			await refreshRules();
+		} catch (e) {
+			const { status } = extractSafeErrorDetails(e, { surface: 'admin' });
+			if (status === 400) {
+				forwardError = t('rules.forwardInvalid');
+				await tick();
+				forwardErrorNode?.focus();
+			} else {
+				forwarding = false;
+				error = status === 409 ? t('rules.forwardConflict') :
+					(status && status < 500 ? parseError(e).message : t('rules.forwardUncertain'));
+				await refreshRules();
+			}
+		} finally {
+			forwardSaving = false;
+		}
+	}
 
 	// DLP tab state
 	let tab = $state<'rules' | 'dlp'>('rules');
@@ -82,8 +137,10 @@
 	async function refreshRules() {
 		loading = true;
 		try {
-			rules = await adminRuleList();
+			rules = await adminRuleList(true);
+			authorizedList = true;
 		} catch (e) {
+			authorizedList = false;
 			error = parseError(e).message;
 		} finally {
 			loading = false;
@@ -172,7 +229,9 @@
 		if (toggling.has(r.id)) return;
 		toggling = new Set([...toggling, r.id]);
 		try {
-			await adminRuleUpdate(r.id, { enabled: !r.enabled });
+			const forwardingRule = Array.isArray(r.actions) && r.actions.some(a => a?.type === 'forward_to');
+			const fields = forwardingRule ? { priority: r.priority, runOn: r.runOn, stopProcessing: r.stopProcessing, isTransportRule: r.isTransportRule } : {};
+			await adminRuleUpdate(r.id, { ...fields, enabled: !r.enabled });
 			await refreshRules();
 		} catch (e) {
 			error = parseError(e).message;
@@ -221,6 +280,27 @@
 {/if}
 
 {#if tab === 'rules'}
+	{#if canForward && !forwarding}
+		<Button size="sm" onclick={() => openForward(null)}>{t('rules.forwardIncoming')}</Button>
+	{/if}
+	{#if canForward && forwarding}
+		<Card title={editingRule ? t('rules.forwardEdit') : t('rules.forwardIncoming')}>
+			{#snippet children()}
+				<form class="forward-form" onsubmit={saveForward}>
+					<p>{t('rules.forwardMailbox', { mailbox: primaryAccount?.name || $jmapSession?.username || primary })}</p>
+					{#if !editingRule}<p>{t('rules.forwardNewMail')}</p>{/if}
+					<Input label={t('rules.forwardTo')} type="text" inputmode="email" required bind:value={forwardAddress} disabled={forwardSaving}/>
+					<Checkbox label={t('rules.forwardKeep')} checked={keepOriginal} onchange={e => keepOriginal = e.currentTarget.checked} disabled={forwardSaving}/>
+					<p>{t('rules.forwardRemoval')}</p>
+					{#if forwardError}<p role="alert" tabindex="-1" bind:this={forwardErrorNode}>{forwardError}</p>{/if}
+					<div>
+						<Button type="submit" size="sm" disabled={forwardSaving}>{t('common.save')}</Button>
+						<Button type="button" variant="ghost" size="sm" onclick={() => forwarding = false} disabled={forwardSaving}>{t('common.cancel')}</Button>
+					</div>
+				</form>
+			{/snippet}
+		</Card>
+	{/if}
 	{#if loading}
 		<ListSkeleton rows={5} variant="table" label="Loading rules…" />
 	{:else if rules.length === 0}
@@ -233,6 +313,13 @@
 						{@const r = row as unknown as AdminRule}
 						{#if col.key === 'name'}
 							{r.name}
+							{#if Array.isArray(r.actions) && r.actions.some(a => a?.type === 'forward_to')}
+								<details>
+									<summary>{t('rules.forwardDetails')}</summary>
+									{#if typeof r.forwardingKeepOriginal === 'boolean'}<p>{r.forwardingKeepOriginal ? t('rules.forwardKept') : t('rules.forwardRemoved')}</p>{/if}
+									<pre>{JSON.stringify({ conditions: r.conditions, actions: r.actions }, null, 2)}</pre>
+								</details>
+							{/if}
 						{:else if col.key === 'type'}
 							<Badge variant={r.isTransportRule ? 'accent' : 'info'} label={r.isTransportRule ? 'Transport' : 'Mailbox'} />
 						{:else if col.key === 'runOn'}
@@ -244,6 +331,9 @@
 						{:else if col.key === 'conditions'}
 							<code class="cond-code">{formatConditions(r.conditions)}</code>
 						{:else if col.key === 'actions'}
+							{#if canForward && !r.isTransportRule && String(r.mailboxId) === primary && typeof r.forwardingKeepOriginal === 'boolean'}
+								<Button size="sm" variant="ghost" onclick={() => openForward(r)}>{t('rules.forwardEdit')}</Button>
+							{/if}
 							<IconButton label="Delete rule" variant="ghost" size="sm" disabled={!hasPermission($adminPermissions, 'mail.pipeline')} onclick={() => removeRule(r.id)}>
 								<Icon name="Trash2" size={14} strokeWidth={1.75} />
 							</IconButton>
@@ -322,6 +412,9 @@
 {/if}
 
 <style>
+	.forward-form { display: grid; gap: var(--space-3); max-width: 38rem; }
+	.forward-form p { margin: 0; }
+	pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 	.page-header {
 		margin-bottom: 16px;
 	}

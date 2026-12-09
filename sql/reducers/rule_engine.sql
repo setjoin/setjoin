@@ -231,20 +231,7 @@ BEGIN
 
     WHEN 'forward_to' THEN
       v_forward_to := v_params->>'address';
-      -- The SMTP worker consumes one bare envelope mailbox, never a header list.
-      -- The outbound client uses ASCII SMTP, including wire-ready IDNA A-labels.
-      -- Keep literal braces valid, but reject a saved, unbound template parameter.
-      IF jsonb_typeof(v_params->'address') IS DISTINCT FROM 'string'
-         OR v_forward_to COLLATE "C" ~ '[^[:print:]]'
-         OR v_forward_to ~ '\{\{[^{}]+\}\}'
-         OR octet_length(v_forward_to) > 254
-         OR octet_length(regexp_replace(v_forward_to, '@[^@]+$', '')) > 64
-         OR v_forward_to !~ $addr$(?x)^
-           ( [[:alnum:]!#$%&'*+/=?^_`{|}~-]+ ( \. [[:alnum:]!#$%&'*+/=?^_`{|}~-]+ )*
-             | " ( [^"\\[:cntrl:]] | \\ [[:print:]] )* " )
-           @ [[:alnum:]] ( [[:alnum:]-]{0,61} [[:alnum:]] )?
-             ( \. [[:alnum:]] ( [[:alnum:]-]{0,61} [[:alnum:]] )? )*
-           $ $addr$ THEN
+      IF NOT rule_forwarding_address_valid(v_params->'address') THEN
         RAISE invalid_parameter_value USING MESSAGE = 'invalid forwarding recipient';
       END IF;
 
