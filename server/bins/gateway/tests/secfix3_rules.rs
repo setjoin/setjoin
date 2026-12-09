@@ -48,6 +48,40 @@ fn op() -> [u8; 16] {
     out
 }
 
+fn op_hex(op: [u8; 16]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(32);
+    for b in op {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+fn ensure_eq<T: PartialEq + std::fmt::Debug>(got: T, want: T, msg: &str) -> Result<(), BoxError> {
+    if got != want {
+        return Err(format!("{msg}: expected {want:?}, got {got:?}").into());
+    }
+    Ok(())
+}
+
+async fn count_receipts(
+    owner: &tokio_postgres::Client,
+    command: &str,
+    ops: &[String],
+) -> Result<i64, BoxError> {
+    if ops.is_empty() {
+        return Ok(0);
+    }
+    Ok(owner
+        .query_one(
+            "SELECT count(*) FROM public.rust_operation_receipts \
+             WHERE family = 'F09' AND command = $1 AND operation_id = ANY($2::text[]::uuid[])",
+            &[&command, &ops],
+        )
+        .await?
+        .get(0))
+}
+
 #[tokio::test]
 async fn concurrent_personal_creates_cannot_exceed_the_rule_cap() -> Result<(), BoxError> {
     let Some(db) = Db::for_case("secfix3-rule-cap") else {
@@ -57,6 +91,7 @@ async fn concurrent_personal_creates_cannot_exceed_the_rule_cap() -> Result<(), 
     let a = fixture::account(&owner, "secfix3-cap").await?;
     let exec = common::patient_exec(db.app.as_deref().unwrap_or(&db.dsn), 8)?
         .with_audit_keys("22".repeat(32), String::new());
+    let mut all_ops = Vec::new();
     let result = async {
         let auth = actor(&exec, a.user, serde_json::json!({})).await?;
         let tx = Arc::new(common::tx_factory(&exec, None));
@@ -68,15 +103,44 @@ async fn concurrent_personal_creates_cannot_exceed_the_rule_cap() -> Result<(), 
         let tasks: Vec<_> = (0..130)
             .map(|i| {
                 let (tx, mutate) = (tx.clone(), mutate.clone());
+                let op_id = op();
                 tokio::spawn(async move {
-                    setjoin_rules::personal_create(&tx, &mutate, &rule(&format!("cap-{i}")), op())
-                        .await
+                    let outcome = setjoin_rules::personal_create(
+                        &tx,
+                        &mutate,
+                        &rule(&format!("cap-{i}")),
+                        op_id,
+                    )
+                    .await;
+                    (op_hex(op_id), outcome)
                 })
             })
             .collect();
+        let mut committed_ops = Vec::new();
+        let mut capped_ops = Vec::new();
+        let mut other = 0usize;
         for t in tasks {
-            t.await?;
+            let (hex, outcome) = t.await?;
+            all_ops.push(hex.clone());
+            match outcome {
+                setjoin_pg::CommandOutcome::Committed(_) => committed_ops.push(hex),
+                setjoin_pg::CommandOutcome::RolledBack(setjoin_pg::Rejection::Body(
+                    setjoin_rules::CappedError::CapReached,
+                )) => capped_ops.push(hex),
+                _ => other += 1,
+            }
         }
+        ensure_eq(other, 0, "unexpected non-cap failure on personal_create")?;
+        ensure_eq(
+            committed_ops.len(),
+            100,
+            "personal_create should commit exactly 100 operations",
+        )?;
+        ensure_eq(
+            capped_ops.len(),
+            30,
+            "personal_create should reject exactly 30 excess operations with CapReached",
+        )?;
         let n: i64 = owner
             .query_one(
                 "SELECT count(*) FROM rules WHERE mailbox_id=$1",
@@ -84,10 +148,29 @@ async fn concurrent_personal_creates_cannot_exceed_the_rule_cap() -> Result<(), 
             )
             .await?
             .get(0);
-        assert_eq!(n, 100, "personal rule cap exceeded or under-filled");
+        ensure_eq(n, 100, "personal rule cap exceeded or under-filled")?;
+        ensure_eq(
+            count_receipts(&owner, "personal.create", &committed_ops).await?,
+            100,
+            "expected one operation receipt per committed personal_create",
+        )?;
+        ensure_eq(
+            count_receipts(&owner, "personal.create", &capped_ops).await?,
+            0,
+            "cap-rejected personal_create must roll back without an operation receipt",
+        )?;
         Ok::<_, BoxError>(())
     }
     .await;
+    if !all_ops.is_empty() {
+        owner
+            .execute(
+                "DELETE FROM public.rust_operation_receipts \
+                 WHERE family = 'F09' AND command = 'personal.create' AND operation_id = ANY($1::text[]::uuid[])",
+                &[&all_ops],
+            )
+            .await?;
+    }
     owner
         .execute("DELETE FROM rules WHERE mailbox_id=$1", &[&a.mailbox])
         .await?;
@@ -104,6 +187,7 @@ async fn concurrent_sweeps_cannot_exceed_the_active_sweep_cap() -> Result<(), Bo
     let a = fixture::account(&owner, "secfix3-sweep").await?;
     let exec = common::patient_exec(db.app.as_deref().unwrap_or(&db.dsn), 8)?
         .with_audit_keys("22".repeat(32), String::new());
+    let mut all_ops = Vec::new();
     let result = async {
         let auth = actor(&exec, a.user, serde_json::json!({})).await?;
         let tx = Arc::new(common::tx_factory(&exec, None));
@@ -118,16 +202,61 @@ async fn concurrent_sweeps_cannot_exceed_the_active_sweep_cap() -> Result<(), Bo
             .into_iter()
             .map(|id| {
                 let (tx, mutate) = (tx.clone(), mutate.clone());
-                tokio::spawn(async move { setjoin_rules::apply(&tx, &mutate, id, "90d", op()).await })
+                let op_id = op();
+                tokio::spawn(async move {
+                    let outcome = setjoin_rules::apply(&tx, &mutate, id, "90d", op_id).await;
+                    (op_hex(op_id), outcome)
+                })
             })
             .collect();
+        let mut committed_ops = Vec::new();
+        let mut capped_ops = Vec::new();
+        let mut other = 0usize;
         for t in tasks {
-            t.await?;
+            let (hex, outcome) = t.await?;
+            all_ops.push(hex.clone());
+            match outcome {
+                setjoin_pg::CommandOutcome::Committed(_) => committed_ops.push(hex),
+                setjoin_pg::CommandOutcome::RolledBack(setjoin_pg::Rejection::Body(
+                    setjoin_rules::CappedError::CapReached,
+                )) => capped_ops.push(hex),
+                _ => other += 1,
+            }
         }
+        ensure_eq(other, 0, "unexpected non-cap failure on apply")?;
+        ensure_eq(
+            committed_ops.len(),
+            3,
+            "apply should commit exactly 3 sweep operations",
+        )?;
+        ensure_eq(
+            capped_ops.len(),
+            5,
+            "apply should reject exactly 5 excess operations with CapReached",
+        )?;
         let n: i64 = owner.query_one("SELECT count(*) FROM scheduled_actions WHERE mailbox_id=$1 AND action_kind='rules_retro' AND status IN('pending','processing')", &[&a.mailbox]).await?.get(0);
-        assert_eq!(n, 3, "active sweep cap exceeded");
+        ensure_eq(n, 3, "active sweep cap exceeded")?;
+        ensure_eq(
+            count_receipts(&owner, "personal.apply", &committed_ops).await?,
+            3,
+            "expected one operation receipt per committed personal.apply",
+        )?;
+        ensure_eq(
+            count_receipts(&owner, "personal.apply", &capped_ops).await?,
+            0,
+            "cap-rejected personal.apply must roll back without an operation receipt",
+        )?;
         Ok::<_, BoxError>(())
     }.await;
+    if !all_ops.is_empty() {
+        owner
+            .execute(
+                "DELETE FROM public.rust_operation_receipts \
+                 WHERE family = 'F09' AND command = 'personal.apply' AND operation_id = ANY($1::text[]::uuid[])",
+                &[&all_ops],
+            )
+            .await?;
+    }
     owner
         .execute(
             "DELETE FROM scheduled_actions WHERE mailbox_id=$1",
