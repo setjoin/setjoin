@@ -760,19 +760,13 @@ fn problem(
     let text = crate::problem::Problem::new(status.as_u16(), detail)
         .instance(path.unwrap_or(""))
         .body();
-    let mut r = crate::jmap::reply::response(text, c.identity.proto, id);
-    *r.status_mut() = status;
-    r.headers_mut().insert(
-        "content-type",
-        hyper::header::HeaderValue::from_static("application/problem+json"),
-    );
-    if path.is_some() {
-        r.headers_mut().insert(
-            "content-language",
-            hyper::header::HeaderValue::from_static("en"),
-        );
-    }
-    r
+    setjoin_http_wire::response::problem_response(
+        text,
+        status,
+        path.map(|_| "en"),
+        c.identity.proto,
+        &id,
+    )
 }
 fn rejected(
     e: &setjoin_pg::Rejection<setjoin_pg::StatementFailure>,
@@ -883,74 +877,8 @@ fn decode_body(bytes: &[u8], known: &[(&str, bool)]) -> Result<Value, ()> {
     Ok(Value::Object(out))
 }
 
-fn go_json_text(input: &[u8]) -> String {
-    let text = go_utf8(input);
-    let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let (mut i, mut quoted) = (0, false);
-    let unit = |at: usize| -> Option<u16> {
-        if bytes.get(at..at + 2)? != b"\\u" {
-            return None;
-        }
-        let hex = bytes.get(at + 2..at + 6)?;
-        let mut n = 0u16;
-        for b in hex {
-            n = (n << 4) | (*b as char).to_digit(16)? as u16;
-        }
-        Some(n)
-    };
-    while i < bytes.len() {
-        if quoted && bytes[i] == b'\\' {
-            if let Some(n) = unit(i) {
-                if (0xd800..=0xdbff).contains(&n)
-                    && unit(i + 6).is_some_and(|m| (0xdc00..=0xdfff).contains(&m))
-                {
-                    out.extend_from_slice(&bytes[i..i + 12]);
-                    i += 12;
-                    continue;
-                }
-                if (0xd800..=0xdfff).contains(&n) {
-                    out.extend_from_slice(b"\\ufffd");
-                    i += 6;
-                    continue;
-                }
-            }
-            out.push(bytes[i]);
-            i += 1;
-            if i < bytes.len() {
-                out.push(bytes[i]);
-                i += 1;
-            }
-            continue;
-        }
-        if bytes[i] == b'"' {
-            quoted = !quoted;
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8(out).expect("UTF-8 preserving JSON escape replacement")
-}
+use setjoin_http_wire::{go_utf8, input::go_json_text};
 
-fn go_utf8(mut input: &[u8]) -> String {
-    let mut out = String::with_capacity(input.len());
-    loop {
-        match std::str::from_utf8(input) {
-            Ok(valid) => {
-                out.push_str(valid);
-                return out;
-            }
-            Err(error) => {
-                let prefix = error.valid_up_to();
-                out.push_str(
-                    std::str::from_utf8(&input[..prefix]).expect("validated UTF-8 prefix"),
-                );
-                out.push('\u{fffd}');
-                input = &input[prefix + 1..];
-            }
-        }
-    }
-}
 
 fn locale(headers: &hyper::HeaderMap) -> String {
     let raw = headers
@@ -1010,25 +938,7 @@ fn query(r: &Request<Body>, key: &str) -> Option<String> {
     }
     None
 }
-fn decode_query(value: &str) -> Option<String> {
-    let mut out = Vec::new();
-    let bytes = value.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'+' => out.push(b' '),
-            b'%' => {
-                let hi = (*bytes.get(i + 1)? as char).to_digit(16)?;
-                let lo = (*bytes.get(i + 2)? as char).to_digit(16)?;
-                out.push((hi * 16 + lo) as u8);
-                i += 2
-            }
-            b => out.push(b),
-        }
-        i += 1;
-    }
-    Some(go_utf8(&out))
-}
+use setjoin_http_wire::query::decode_query_component as decode_query;
 
 #[path = "drive_core.rs"]
 pub mod core;

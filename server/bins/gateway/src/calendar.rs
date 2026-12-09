@@ -102,43 +102,7 @@ fn decode(segment: &str) -> String {
 /// Go's `r.URL.Query().Get(name)`: first match; a pair with a bad escape or a
 /// semicolon is dropped.
 fn query_get(raw: Option<&str>, name: &str) -> String {
-    fn unquote(text: &str) -> Option<String> {
-        let bytes = text.as_bytes();
-        let mut out = Vec::new();
-        let mut i = 0;
-        while i < bytes.len() {
-            match bytes[i] {
-                b'%' => {
-                    let hex = |b: Option<&u8>| b.and_then(|b| (*b as char).to_digit(16));
-                    let (a, b) = (hex(bytes.get(i + 1)), hex(bytes.get(i + 2)));
-                    out.push((a? * 16 + b?) as u8);
-                    i += 3;
-                }
-                b'+' => {
-                    out.push(b' ');
-                    i += 1;
-                }
-                b => {
-                    out.push(b);
-                    i += 1;
-                }
-            }
-        }
-        Some(crate::guests_input::go_utf8(&out))
-    }
-    for pair in raw.unwrap_or("").split('&') {
-        if pair.is_empty() || pair.contains(';') {
-            continue;
-        }
-        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
-        let (Some(key), Some(value)) = (unquote(key), unquote(value)) else {
-            continue;
-        };
-        if key == name {
-            return value;
-        }
-    }
-    String::new()
+    setjoin_http_wire::query::query_param(raw, name).unwrap_or_default()
 }
 
 // ---- Go's `json.NewDecoder(...).Decode(&struct)` ----
@@ -535,10 +499,7 @@ impl<K: KeySource + 'static> Intercept for CalendarRoute<K> {
                     };
                     match setjoin_calendar::unsubscribe(&tx, &user, subscription, operation).await {
                         CommandOutcome::Committed(true) => {
-                            let mut response = out.ok(String::new());
-                            *response.status_mut() = hyper::StatusCode::NO_CONTENT;
-                            response.headers_mut().remove("content-type");
-                            response
+                            setjoin_http_wire::response::no_content(out.c.identity.proto, &out.id)
                         }
                         CommandOutcome::Committed(false) => out.bare(404, "subscription not found"),
                         CommandOutcome::RolledBack(_) => out.bare(500, "database error"),

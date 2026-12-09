@@ -364,13 +364,7 @@ impl<K: KeySource + 'static> Intercept for ConditionalAccessRoute<K> {
                 }
                 response
             };
-            let no_content = || {
-                let mut response =
-                    crate::jmap::reply::response(String::new(), c.identity.proto, id.clone());
-                *response.status_mut() = hyper::StatusCode::NO_CONTENT;
-                response.headers_mut().remove("content-type");
-                response
-            };
+            let no_content = || setjoin_http_wire::response::no_content(c.identity.proto, &id);
             let failed = |p: db::Projected| bare(p.status, &p.detail, &c, &id);
             let refused = |e: &setjoin_pg::Rejection<setjoin_pg::StatementFailure>| {
                 failed(db::project_rejection(e))

@@ -678,23 +678,14 @@ fn render(
     id: &str,
 ) -> Response<Body> {
     let code = hyper::StatusCode::from_u16(status).expect("status");
-    let mut r = crate::jmap::reply::response(
-        setjoin_admin_identity::go_escape(&body) + "\n",
+    let encoded = setjoin_admin_identity::go_escape(&body) + "\n";
+    setjoin_http_wire::response::problem_response(
+        encoded,
+        code,
+        language.then_some("en"),
         c.identity.proto,
-        id.to_owned(),
-    );
-    *r.status_mut() = code;
-    r.headers_mut().insert(
-        "content-type",
-        hyper::header::HeaderValue::from_static("application/problem+json"),
-    );
-    if language {
-        r.headers_mut().insert(
-            "content-language",
-            hyper::header::HeaderValue::from_static("en"),
-        );
-    }
-    r
+        id,
+    )
 }
 fn title(status: u16) -> &'static str {
     crate::problem::title(status)
@@ -793,8 +784,5 @@ fn reducer(
     )
 }
 fn no_content(c: &RequestContext, id: &str) -> Response<Body> {
-    let mut r = crate::jmap::reply::response(String::new(), c.identity.proto, id.to_owned());
-    *r.status_mut() = hyper::StatusCode::NO_CONTENT;
-    r.headers_mut().remove("content-type");
-    r
+    setjoin_http_wire::response::no_content(c.identity.proto, id)
 }

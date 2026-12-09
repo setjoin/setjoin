@@ -339,9 +339,7 @@ impl<K: KeySource + 'static> Intercept for PlatformWebhooksRoute<K> {
                     .await
                     {
                         CommandOutcome::Committed(true) => {
-                            let mut response = reply(String::new(), 204);
-                            response.headers_mut().remove("content-type");
-                            response
+                            setjoin_http_wire::response::no_content(c.identity.proto, &id)
                         }
                         CommandOutcome::Committed(false) => bare(404, "not found", &c, &id),
                         CommandOutcome::RolledBack(_) => bare(500, "database error", &c, &id),

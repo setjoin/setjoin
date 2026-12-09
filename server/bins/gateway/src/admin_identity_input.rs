@@ -5,31 +5,7 @@ use std::fmt;
 
 pub use crate::guests_input::fold;
 
-/// First JSON value of the body; trailing bytes are never examined, as Go's.
-pub async fn first<T: serde::de::DeserializeOwned>(
-    r: &mut hyper::Request<crate::Body>,
-    cap: usize,
-) -> Result<T, ()> {
-    use http_body_util::BodyExt;
-    let mut bytes = Vec::new();
-    while let Some(frame) = r.body_mut().frame().await {
-        let frame = frame.map_err(|_| ())?;
-        if let Ok(data) = frame.into_data() {
-            if data.len() > cap.saturating_sub(bytes.len()) {
-                return Err(());
-            }
-            bytes.extend_from_slice(&data);
-        }
-    }
-    let fixed = crate::guests_input::go_json_bytes(&bytes);
-    match serde_json::Deserializer::from_slice(&fixed)
-        .into_iter::<T>()
-        .next()
-    {
-        Some(Ok(value)) => Ok(value),
-        _ => Err(()),
-    }
-}
+pub use setjoin_http_wire::input::read_first_json as first;
 
 macro_rules! body {
     ($name:ident { $($field:ident : $ty:ty = $key:literal),+ $(,)? }) => {
@@ -114,38 +90,7 @@ pub fn atoi(text: &str) -> i64 {
 
 /// Go `r.URL.Query().Get(name)`: pairs with `;` or bad escapes are dropped.
 pub fn query(uri: &hyper::Uri, name: &str) -> Option<String> {
-    fn decode(value: &str) -> Option<String> {
-        let input = value.as_bytes();
-        let mut out = Vec::new();
-        let mut index = 0;
-        while index < input.len() {
-            match input[index] {
-                b'+' => out.push(b' '),
-                b'%' => {
-                    let a = (*input.get(index + 1)? as char).to_digit(16)?;
-                    let b = (*input.get(index + 2)? as char).to_digit(16)?;
-                    out.push((a * 16 + b) as u8);
-                    index += 2;
-                }
-                b => out.push(b),
-            }
-            index += 1;
-        }
-        Some(crate::guests_input::go_utf8(&out))
-    }
-    for pair in uri.query()?.split('&') {
-        if pair.is_empty() || pair.contains(';') {
-            continue;
-        }
-        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
-        let (Some(key), Some(value)) = (decode(key), decode(value)) else {
-            continue;
-        };
-        if key == name {
-            return Some(value);
-        }
-    }
-    None
+    setjoin_http_wire::query::query_param(uri.query(), name)
 }
 
 /// Go's `identity.ValidateAndCanonicalizeEmail`: structural validation, then the

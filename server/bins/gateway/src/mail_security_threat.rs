@@ -208,14 +208,7 @@ pub(crate) async fn handle(
             let ip = c.identity.client_ip.to_string();
             match db::ip_rule_delete(factory, admin, &ip, target, operation).await {
                 CommandOutcome::Committed(true) => {
-                    let mut response = crate::jmap::reply::response(
-                        String::new(),
-                        c.identity.proto,
-                        id.to_owned(),
-                    );
-                    *response.status_mut() = hyper::StatusCode::NO_CONTENT;
-                    response.headers_mut().remove("content-type");
-                    response
+                    setjoin_http_wire::response::no_content(c.identity.proto, id)
                 }
                 CommandOutcome::Committed(false) => problem(
                     Problem::new(404, &format!("ip_rule {target} not found"))

@@ -692,14 +692,7 @@ impl<K: KeySource + 'static> Intercept for MailSecurityRoute<K> {
                     };
                     match worker_bool_command(&worker, contract, &[target], cmd, operation).await {
                         CommandOutcome::Committed(true) => {
-                            let mut response = crate::jmap::reply::response(
-                                String::new(),
-                                c.identity.proto,
-                                id.clone(),
-                            );
-                            *response.status_mut() = hyper::StatusCode::NO_CONTENT;
-                            response.headers_mut().remove("content-type");
-                            response
+                            setjoin_http_wire::response::no_content(c.identity.proto, &id)
                         }
                         CommandOutcome::Committed(false) => problem(
                             404,

@@ -351,11 +351,7 @@ impl<K: KeySource + 'static> Intercept for ChatRoute<K> {
             };
             match outcome {
                 setjoin_pg::CommandOutcome::Committed(()) => {
-                    let mut response =
-                        crate::jmap::reply::response(String::new(), c.identity.proto, request_id);
-                    *response.status_mut() = StatusCode::NO_CONTENT;
-                    response.headers_mut().remove("content-type");
-                    response
+                    setjoin_http_wire::response::no_content(c.identity.proto, &request_id)
                 }
                 setjoin_pg::CommandOutcome::RolledBack(ref e) => {
                     eprintln!("chat rejected: {}", e.log_summary());
@@ -572,28 +568,7 @@ pub(super) fn query_bytes(r: &Request<Body>, key: &str) -> Option<Vec<u8>> {
         .find(|(k, _)| k == key.as_bytes())
         .map(|(_, v)| v)
 }
-fn form(s: &str) -> Option<Vec<u8>> {
-    let mut out = Vec::new();
-    let bytes = s.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'+' => out.push(b' '),
-            b'%' => {
-                if i + 2 >= bytes.len() {
-                    return None;
-                }
-                let a = (bytes[i + 1] as char).to_digit(16)?;
-                let b = (bytes[i + 2] as char).to_digit(16)?;
-                out.push((a * 16 + b) as u8);
-                i += 2
-            }
-            b => out.push(b),
-        }
-        i += 1
-    }
-    Some(out)
-}
+use setjoin_http_wire::query::decode_query_component_bytes as form;
 fn page(r: &Request<Body>, default: i64, max: i64) -> (i64, i64) {
     let limit = query(r, "limit")
         .and_then(|v| v.parse::<i64>().ok())
@@ -783,54 +758,7 @@ fn decode_mutation(action: &str, bytes: &[u8]) -> Result<MutationBody, ()> {
 
 // encoding/json replaces malformed UTF-8 and unpaired UTF-16 escapes inside
 // strings. Preserve paired escapes and escaped backslashes before Serde parses.
-pub(crate) fn go_json_text(input: &[u8]) -> String {
-    let text = go_utf8(input);
-    let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let (mut i, mut quoted) = (0, false);
-    let unit = |at: usize| -> Option<u16> {
-        if bytes.get(at..at + 2)? != b"\\u" {
-            return None;
-        }
-        let hex = bytes.get(at + 2..at + 6)?;
-        let mut n = 0u16;
-        for b in hex {
-            n = (n << 4) | (*b as char).to_digit(16)? as u16;
-        }
-        Some(n)
-    };
-    while i < bytes.len() {
-        if quoted && bytes[i] == b'\\' {
-            if let Some(n) = unit(i) {
-                if (0xd800..=0xdbff).contains(&n)
-                    && unit(i + 6).is_some_and(|m| (0xdc00..=0xdfff).contains(&m))
-                {
-                    out.extend_from_slice(&bytes[i..i + 12]);
-                    i += 12;
-                    continue;
-                }
-                if (0xd800..=0xdfff).contains(&n) {
-                    out.extend_from_slice(b"\\ufffd");
-                    i += 6;
-                    continue;
-                }
-            }
-            out.push(bytes[i]);
-            i += 1;
-            if i < bytes.len() {
-                out.push(bytes[i]);
-                i += 1;
-            }
-            continue;
-        }
-        if bytes[i] == b'"' {
-            quoted = !quoted;
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8(out).expect("UTF-8 preserving JSON escape replacement")
-}
+pub(crate) use setjoin_http_wire::input::go_json_text;
 
 pub(super) fn unknown(
     operation: setjoin_contracts::ids::OperationId,
@@ -872,22 +800,4 @@ fn go_atoi(value: &str) -> i64 {
 
 // Go consumes one invalid UTF-8 byte per replacement rune; Rust's standard
 // lossy conversion can collapse a malformed multi-byte prefix into one rune.
-pub(crate) fn go_utf8(mut input: &[u8]) -> String {
-    let mut out = String::with_capacity(input.len());
-    loop {
-        match std::str::from_utf8(input) {
-            Ok(valid) => {
-                out.push_str(valid);
-                return out;
-            }
-            Err(error) => {
-                let prefix = error.valid_up_to();
-                out.push_str(
-                    std::str::from_utf8(&input[..prefix]).expect("validated UTF-8 prefix"),
-                );
-                out.push('\u{fffd}');
-                input = &input[prefix + 1..];
-            }
-        }
-    }
-}
+pub(crate) use setjoin_http_wire::go_utf8;

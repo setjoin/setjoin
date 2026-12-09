@@ -63,48 +63,7 @@ const CHUNKING: usize = 2048;
 const RECHECK_EVERY: usize = 50;
 
 /// Go's `url.ParseQuery`: pairs in order, bad pairs dropped, and whether any was.
-pub(crate) fn parse_query(raw: Option<&str>) -> (Vec<(String, String)>, bool) {
-    fn unquote(text: &str) -> Option<String> {
-        let bytes = text.as_bytes();
-        let mut out = Vec::new();
-        let mut i = 0;
-        while i < bytes.len() {
-            match bytes[i] {
-                b'%' => {
-                    let hex = |b: Option<&u8>| b.and_then(|b| (*b as char).to_digit(16));
-                    let (a, b) = (hex(bytes.get(i + 1)), hex(bytes.get(i + 2)));
-                    out.push((a? * 16 + b?) as u8);
-                    i += 3;
-                }
-                b'+' => {
-                    out.push(b' ');
-                    i += 1;
-                }
-                b => {
-                    out.push(b);
-                    i += 1;
-                }
-            }
-        }
-        Some(crate::guests_input::go_utf8(&out))
-    }
-    let (mut pairs, mut bad) = (Vec::new(), false);
-    for pair in raw.unwrap_or("").split('&') {
-        if pair.is_empty() {
-            continue;
-        }
-        if pair.contains(';') {
-            bad = true;
-            continue;
-        }
-        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
-        match (unquote(key), unquote(value)) {
-            (Some(key), Some(value)) => pairs.push((key, value)),
-            _ => bad = true,
-        }
-    }
-    (pairs, bad)
-}
+pub(crate) use setjoin_http_wire::query::parse_query;
 
 /// What Go's `ParseMultipartForm` + `FormFile("file")` + `FormValue` see.
 struct Upload {

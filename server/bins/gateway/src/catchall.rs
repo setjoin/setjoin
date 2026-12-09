@@ -517,13 +517,7 @@ fn mux_redirect(
         )
     })
 }
-fn html(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&#34;")
-        .replace('\'', "&#39;")
-}
+use setjoin_http_wire::html_escape as html;
 pub(crate) fn redirect(
     r: &Request<Body>,
     c: &RequestContext,
@@ -560,13 +554,8 @@ fn plain(r: &Request<Body>, c: &RequestContext, status: u16, body: &str) -> Resp
         r.headers().get("x-request-id"),
         crate::jmap::random().unwrap_or([0; 16]),
     );
-    let mut response = crate::jmap::reply::response(body.into(), c.identity.proto, id);
-    *response.status_mut() = StatusCode::from_u16(status).expect("HTTP status");
-    response.headers_mut().insert(
-        "content-type",
-        hyper::header::HeaderValue::from_static("text/plain; charset=utf-8"),
-    );
-    response
+    let status = StatusCode::from_u16(status).expect("HTTP status");
+    setjoin_http_wire::response::plain_response(body.into(), status, c.identity.proto, &id)
 }
 
 #[cfg(test)]

@@ -1268,38 +1268,7 @@ fn optional_int(r: &Request<Body>, key: &str) -> Result<Option<i64>, ()> {
         .transpose()
 }
 
-fn decode_query_component_strict(raw: &str) -> Result<String, ()> {
-    let bytes = raw.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'+' => {
-                out.push(b' ');
-                i += 1;
-            }
-            b'%' => {
-                let hi = bytes.get(i + 1).copied().ok_or(())?;
-                let lo = bytes.get(i + 2).copied().ok_or(())?;
-                let hex = |b: u8| -> Result<u8, ()> {
-                    match b {
-                        b'0'..=b'9' => Ok(b - b'0'),
-                        b'a'..=b'f' => Ok(b - b'a' + 10),
-                        b'A'..=b'F' => Ok(b - b'A' + 10),
-                        _ => Err(()),
-                    }
-                };
-                out.push((hex(hi)? << 4) | hex(lo)?);
-                i += 3;
-            }
-            b => {
-                out.push(b);
-                i += 1;
-            }
-        }
-    }
-    String::from_utf8(out).map_err(|_| ())
-}
+use setjoin_http_wire::query::decode_query_component_strict;
 
 fn strict_query_int(r: &Request<Body>, key: &str) -> Result<Option<i64>, ()> {
     let Some(query) = r.uri().query() else {
@@ -1453,10 +1422,7 @@ fn void_response(
 ) -> Response<Body> {
     match result {
         setjoin_pg::CommandOutcome::Committed(()) => {
-            let mut response = crate::jmap::reply::response(String::new(), c.identity.proto, id);
-            *response.status_mut() = hyper::StatusCode::NO_CONTENT;
-            response.headers_mut().remove("content-type");
-            response
+            setjoin_http_wire::response::no_content(c.identity.proto, &id)
         }
         setjoin_pg::CommandOutcome::Unknown { operation, .. } => {
             unknown(operation, path, c, id, language)

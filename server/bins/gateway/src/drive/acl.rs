@@ -1164,8 +1164,7 @@ fn rfc3339(raw: &str) -> Option<String> {
 
 // ---- Go-compatible response encoding ------------------------------------
 
-use setjoin_http_wire::go_string;
-use setjoin_http_wire::go_escape;
+use setjoin_http_wire::{go_escape, go_string};
 /// `json.Marshal` of a `json.RawMessage`: whitespace outside strings removed.
 fn go_compact(text: &str) -> String {
     let mut out = String::with_capacity(text.len());

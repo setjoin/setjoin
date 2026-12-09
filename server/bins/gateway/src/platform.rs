@@ -1408,9 +1408,7 @@ impl<K: KeySource + 'static> Intercept for PlatformRoute<K> {
                     .await
                     {
                         CommandOutcome::Committed(()) => {
-                            let mut response = reply(String::new(), 204);
-                            response.headers_mut().remove("content-type");
-                            response
+                            setjoin_http_wire::response::no_content(c.identity.proto, &id)
                         }
                         CommandOutcome::RolledBack(_) => bare(500, "database error", &c, &id),
                         CommandOutcome::Unknown { operation } => {

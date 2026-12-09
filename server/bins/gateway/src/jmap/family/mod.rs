@@ -299,9 +299,7 @@ pub(crate) fn error_status(kind: &str) -> u16 {
 }
 
 /// Go's `json.RawMessage` output: compacted, HTML-escaped strings.
-pub(crate) fn go_compact(raw: &str) -> Option<String> {
-    crate::jmap::reply::go_compact(raw)
-}
+pub(crate) use crate::jmap::reply::go_compact;
 
 /// Go's `json.Marshal(map[string]any)`: sorted keys, HTML-escaped strings.
 pub(crate) fn go_map(entries: Vec<(&str, Value)>) -> String {
