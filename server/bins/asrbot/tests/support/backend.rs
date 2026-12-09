@@ -51,6 +51,9 @@ pub fn spawn(backend: &Backend, env: &[(String, String)]) -> Proc {
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null())
                 .kill_on_drop(true);
+            if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
+                cmd.env("LLVM_PROFILE_FILE", profile);
+            }
             for (k, v) in env {
                 cmd.env(k, v);
             }
@@ -93,6 +96,15 @@ pub fn spawn(backend: &Backend, env: &[(String, String)]) -> Proc {
 impl Proc {
     /// SIGTERM, as systemd stops the unit.
     pub async fn terminate(&mut self) {
+        self.send_signal(libc::SIGTERM).await;
+    }
+
+    /// SIGINT, matching interactive Ctrl+C termination.
+    pub async fn interrupt(&mut self) {
+        self.send_signal(libc::SIGINT).await;
+    }
+
+    async fn send_signal(&mut self, sig: libc::c_int) {
         match &self.container {
             Some(name) => {
                 let _ = Command::new("docker")
@@ -107,7 +119,7 @@ impl Proc {
                     // SAFETY: plain kill(2) on our own child.
                     #[allow(unsafe_code)]
                     unsafe {
-                        libc::kill(pid as i32, libc::SIGTERM);
+                        libc::kill(pid as i32, sig);
                     }
                 }
             }
