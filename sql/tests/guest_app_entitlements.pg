@@ -1,6 +1,6 @@
 -- guest_app_entitlements.pg -- Guest G2 Task 4 user-id entitlement core.
 BEGIN;
-SELECT plan(15);
+SELECT plan(19);
 
 INSERT INTO domains (name, is_local) VALUES ('g2-ent-host.example', TRUE);
 
@@ -78,6 +78,15 @@ SELECT throws_ok(format(
   'direct guest entitlement mutation raises BZ226');
 
 UPDATE feature_toggles SET enabled = TRUE WHERE key = 'feature.chat';
+-- Use two channel owners whose user rows belong to different host domains.
+SELECT admin_id AS preview_owner, member_id AS other_owner, guest_id AS preview_guest FROM _ids \gset
+INSERT INTO chat_channels(kind,name,created_by) VALUES ('channel','g2-preview',:preview_owner)
+RETURNING id AS local_channel \gset
+INSERT INTO chat_channels(kind,name,created_by) VALUES ('channel','g2-foreign-preview',:other_owner)
+RETURNING id AS foreign_channel \gset
+INSERT INTO chat_channel_members(channel_id,user_id,role)
+VALUES (:local_channel,:preview_owner,'owner'),(:foreign_channel,:other_owner,'owner');
+
 SELECT set_config('g2ent.guest_id', (SELECT guest_id::text FROM _ids), true);
 SELECT set_config('app.current_user_id', (SELECT member_id::text FROM _ids), true);
 SET LOCAL ROLE setjoin_app;
@@ -91,6 +100,19 @@ SELECT is(
   check_user_app_entitlement(current_setting('g2ent.guest_id')::bigint, 'chat'),
   TRUE,
   'worker-owned entitlement authority returns the explicit guest Chat grant');
+
+SELECT throws_ok(format('SELECT chat_guest_preview(%s,%s,%L)',
+  :other_owner,:local_channel,'g2-ent-guest@external.example'),
+  'BZ161', NULL, 'a non-member cannot preview a guest in the channel');
+SELECT is(chat_guest_preview(:other_owner,:foreign_channel,'g2-ent-guest@external.example'),
+  '{"kind":"inviteRequired"}'::jsonb, 'another host cannot discover the guest');
+SELECT set_config('app.current_user_id', :'preview_owner', true);
+SELECT is(chat_guest_preview(:preview_owner,:local_channel,'absent@external.example'),
+  '{"kind":"inviteRequired"}'::jsonb, 'an absent guest has the same preview');
+SELECT is(chat_guest_preview(:preview_owner,:local_channel,' G2-ent-guest@external.example '),
+  jsonb_build_object('kind','activeGuest','userId',:preview_guest::bigint,
+                     'displayName','Guest','historyFromJoin',true),
+  'the channel owner sees the active guest for the same host');
 
 SELECT * FROM finish();
 ROLLBACK;

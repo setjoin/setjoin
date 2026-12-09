@@ -1,0 +1,14 @@
+-- #764: deployed databases and fresh reducer reloads expose only the live signatures.
+BEGIN;
+SELECT plan(4);
+
+SELECT ok(to_regprocedure(signature) IS NULL, signature || ' is retired')
+  FROM (VALUES
+    ('public.guest_active_preview(bigint,text)'),
+    ('public.rust_vip_sender_set(bigint,text,boolean)'),
+    ('public.rust_vip_senders_list(bigint)'),
+    ('public.rust_offline_device_set_preferences(bigint,bigint,boolean,integer,boolean,text,text)')
+  ) AS retired(signature);
+
+SELECT * FROM finish();
+ROLLBACK;
