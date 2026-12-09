@@ -1,56 +1,97 @@
--- rule_engine_or.sql: Phase 5 — OR-grouping conditions for the rule engine.
--- Adds eval_conditions() which supports nested AND/OR condition groups.
-
--- Evaluate a single condition or a condition group recursively.
--- Simple condition:  {"field":"subject","op":"contains","value":"test"}
--- Condition group:   {"operator":"OR","conditions":[...]}
-CREATE OR REPLACE FUNCTION eval_conditions(
-  v_msg     RECORD,
-  v_conds   JSONB
-) RETURNS BOOL AS $$
+-- Validate the stored syntax of every child. Once a group result is decided,
+-- its remaining children need no message lookup, conversion or comparison.
+CREATE OR REPLACE FUNCTION rule_condition_node(
+  p_message RECORD, p_node JSONB, p_compare BOOLEAN
+) RETURNS BOOLEAN AS $$
 DECLARE
+  v_field TEXT := p_node->>'field';
+  v_op TEXT := p_node->>'op';
+  v_value TEXT := p_node->>'value';
+  v_header BOOLEAN := v_field IN ('list_id', 'to_or_cc');
+  v_trim CONSTANT TEXT := E' \t\r\n\f\013';
   v_operator TEXT;
-  v_item     JSONB;
+  v_item JSONB;
+  v_result BOOLEAN;
+  v_compare_child BOOLEAN;
+  v_child BOOLEAN;
 BEGIN
-  -- If this is a simple condition (has 'field'), evaluate it directly
-  IF v_conds ? 'field' THEN
-    RETURN eval_condition(v_msg, v_conds);
+  IF jsonb_typeof(p_node) IS DISTINCT FROM 'object' THEN
+    RAISE invalid_text_representation USING MESSAGE = 'rule group child must be a condition or group';
+  END IF;
+  IF p_node ? 'field' THEN
+    IF p_node ? 'conditions' OR p_node ? 'operator'
+       OR v_field IS NULL OR v_field NOT IN ('list_id','to_or_cc','from_addr','subject','body',
+                                            'spam_score','size_bytes','has_attachments','sender_domain')
+       OR v_op IS NULL OR v_op NOT IN ('equals','not_equals','contains','not_contains','starts_with',
+                                      'matches_regex','in_list','gt','lt','gt_bytes','lt_bytes','is_true')
+       OR (v_op <> 'is_true' AND (v_value IS NULL OR jsonb_typeof(p_node->'value') NOT IN ('string','number','boolean'))) THEN
+      RAISE invalid_text_representation USING MESSAGE = 'invalid rule condition field, operator or operand';
+    END IF;
+    IF v_header THEN
+      v_value := btrim(v_value, v_trim);
+      IF v_field = 'list_id' AND v_op IN ('equals','not_equals') THEN
+        v_value := btrim(normalize_list_id(v_value), v_trim);
+      END IF;
+      IF jsonb_typeof(p_node->'value') IS DISTINCT FROM 'string' OR NULLIF(v_value,'') IS NULL
+         OR v_op NOT IN ('equals','not_equals','contains','not_contains','starts_with','matches_regex','in_list') THEN
+        RAISE invalid_text_representation USING MESSAGE = 'invalid rule header comparison';
+      END IF;
+    END IF;
+    -- These casts/compilations concern only the stored operand. The selected
+    -- comparison below may separately need to convert this message's value.
+    IF v_op IN ('gt','lt') THEN
+      PERFORM v_value::NUMERIC;
+    ELSIF v_op IN ('gt_bytes','lt_bytes') THEN
+      PERFORM v_value::BIGINT;
+    ELSIF v_op = 'matches_regex' THEN
+      IF v_header THEN
+        PERFORM '' ~* v_value;
+      ELSE
+        PERFORM '' ~ lower(v_value);
+      END IF;
+    END IF;
+    IF p_compare THEN
+      RETURN eval_condition(p_message, p_node);
+    END IF;
+    RETURN FALSE;
   END IF;
 
-  -- Otherwise it's a group
-  v_operator := upper(coalesce(v_conds->>'operator', 'AND'));
-
-  IF v_operator = 'AND' THEN
-    FOR v_item IN SELECT * FROM jsonb_array_elements(coalesce(v_conds->'conditions', '[]')) LOOP
-      IF NOT eval_conditions(v_msg, v_item) THEN
-        RETURN FALSE;
-      END IF;
-    END LOOP;
-    RETURN TRUE;
-  ELSIF v_operator = 'OR' THEN
-    FOR v_item IN SELECT * FROM jsonb_array_elements(coalesce(v_conds->'conditions', '[]')) LOOP
-      IF eval_conditions(v_msg, v_item) THEN
-        RETURN TRUE;
-      END IF;
-    END LOOP;
-    RETURN FALSE;
-  ELSIF v_operator = 'NOT' THEN
-    FOR v_item IN SELECT * FROM jsonb_array_elements(coalesce(v_conds->'conditions', '[]')) LOOP
-      IF eval_conditions(v_msg, v_item) THEN
-        RETURN FALSE;
-      END IF;
-    END LOOP;
-    RETURN TRUE;
-  ELSE
-    RETURN FALSE;
+  v_operator := CASE WHEN p_node ? 'operator' THEN upper(p_node->>'operator') ELSE 'AND' END;
+  IF v_operator IS NULL OR v_operator NOT IN ('AND','OR','NOT')
+     OR jsonb_typeof(p_node->'conditions') IS DISTINCT FROM 'array' OR p_node ? 'op' THEN
+    RAISE invalid_text_representation USING MESSAGE = 'invalid rule condition group';
   END IF;
+  v_result := v_operator <> 'OR';
+  FOR v_item IN SELECT * FROM jsonb_array_elements(p_node->'conditions') LOOP
+    v_compare_child := p_compare AND CASE WHEN v_operator = 'OR' THEN NOT v_result ELSE v_result END;
+    v_child := rule_condition_node(p_message, v_item, v_compare_child);
+    IF v_compare_child THEN
+      v_result := CASE WHEN v_operator = 'NOT' THEN NOT v_child ELSE v_child END;
+    END IF;
+  END LOOP;
+  RETURN v_result;
 END;
 $$ LANGUAGE plpgsql STABLE;
 
--- Update apply_rules() to use eval_conditions() instead of flat AND loop.
--- This is backward-compatible: old flat arrays still work because
--- jsonb_array_elements on a flat array yields individual conditions,
--- and eval_conditions handles both simple conditions and groups.
+-- Adapt the persisted flat-array and grouped forms at the common execution and
+-- preview boundary. Only the top level can be a flat implicit conjunction.
+CREATE OR REPLACE FUNCTION rule_conditions_match(p_message RECORD, p_program JSONB) RETURNS BOOL AS $$
+BEGIN
+  CASE jsonb_typeof(p_program)
+    WHEN 'array' THEN RETURN rule_condition_node(p_message, jsonb_build_object('conditions', p_program), TRUE);
+    WHEN 'object' THEN RETURN rule_condition_node(p_message, p_program, TRUE);
+    ELSE RETURN FALSE;
+  END CASE;
+END;
+$$ LANGUAGE plpgsql STABLE;
+
+-- Earlier caller bodies evaluate one top-level leaf/group at a time.
+CREATE OR REPLACE FUNCTION eval_conditions(v_msg RECORD, v_conds JSONB) RETURNS BOOL AS $$
+BEGIN
+  RETURN rule_conditions_match(v_msg, v_conds);
+END;
+$$ LANGUAGE plpgsql STABLE;
+
 -- Historical sweeps skip the whole forwarding rule, including companion actions
 -- and stop_processing. apply_action suppresses other send-time actions during sweeps.
 -- p_rule_id (single-rule apply): when non-NULL, only that one rule is evaluated;
@@ -69,9 +110,7 @@ DECLARE
   v_orig_from  TEXT;
   v_discarded  BOOL := FALSE;
   v_rule       RECORD;
-  v_item       JSONB;
   v_action     JSONB;
-  v_matched    BOOL;
 BEGIN
   -- Bound delivery-path latency only. The retro sweep (p_organize_only=TRUE)
   -- runs up to c_cap statements in ONE transaction as a background scheduled
@@ -122,24 +161,7 @@ BEGIN
     ORDER BY r.is_transport_rule DESC, r.priority ASC, r.id ASC
   LOOP
     BEGIN
-      -- Evaluate conditions using the new group-aware function.
-      -- If conditions is a flat array, eval_conditions handles each element.
-      -- If conditions is a single group object, it handles that too.
-      v_matched := TRUE;
-      IF jsonb_typeof(v_rule.conditions) = 'array' THEN
-        -- Flat array of conditions — implicit AND
-        FOR v_item IN SELECT * FROM jsonb_array_elements(v_rule.conditions) LOOP
-          IF NOT eval_conditions(v_msg, v_item) THEN
-            v_matched := FALSE;
-            EXIT;
-          END IF;
-        END LOOP;
-      ELSIF jsonb_typeof(v_rule.conditions) = 'object' THEN
-        -- Single condition or group object
-        v_matched := eval_conditions(v_msg, v_rule.conditions);
-      END IF;
-
-      IF NOT v_matched THEN
+      IF rule_conditions_match(v_msg, v_rule.conditions) IS NOT TRUE THEN
         CONTINUE;
       END IF;
 
@@ -169,7 +191,7 @@ BEGIN
       CONTINUE;
 
     EXCEPTION
-      WHEN invalid_text_representation OR invalid_regular_expression THEN
+      WHEN invalid_text_representation OR invalid_regular_expression OR numeric_value_out_of_range THEN
         PERFORM trace(COALESCE(v_msg.message_id, v_orig_msgid), 'rule_applied', COALESCE(v_msg.from_addr, v_orig_from), '',
           NULL, jsonb_build_object('rule_id', v_rule.id, 'status', 'skipped_invalid_condition'));
       WHEN OTHERS THEN

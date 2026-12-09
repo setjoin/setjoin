@@ -1,0 +1,142 @@
+-- An unbound V304 newsletter rule has no keyword and cannot match a message.
+BEGIN;
+SELECT plan(46);
+
+SELECT mk_account('rule-765-newsletter') AS mb \gset
+SELECT email AS recipient FROM mailboxes WHERE id = :mb \gset
+SELECT deliver('ref-retro', '<retro@765.test>', 'writer@765.test', 'Writer', :'recipient',
+               '[]', '[]', '[]', 'Older mail', NULL, NULL, 'body', NULL, 100, FALSE,
+               now(), 'pass', 'pass', 'pass', 0.0, NULL) AS older \gset
+
+-- Keep the historical saved program even if the factory definition changes later.
+INSERT INTO rules (mailbox_id, name, conditions, actions, priority, stop_processing)
+VALUES (:mb, 'Renamed newsletter filter',
+        '[{"field":"subject","op":"contains"}]',
+        '[{"type":"mark_read"},{"type":"categorize"}]', 0, TRUE)
+RETURNING id AS newsletter \gset
+INSERT INTO rules (mailbox_id, name, conditions, actions, priority)
+VALUES (:mb, 'Flag invoices', '[{"field":"subject","op":"equals","value":"Invoice"}]',
+        '[{"type":"flag"}]', 1);
+
+SELECT deliver('ref-new', '<new@765.test>', 'writer@765.test', 'Writer', :'recipient',
+               '[]', '[]', '[]', 'Invoice', NULL, NULL, 'body', NULL, 100, FALSE,
+               now(), 'pass', 'pass', 'pass', NULL, NULL) AS recent \gset
+SELECT is((SELECT is_read FROM messages WHERE mailbox_id = :mb AND id = :recent),
+          FALSE, 'new mail stays unread when the newsletter rule lacks a keyword');
+SELECT is((SELECT is_flagged FROM messages WHERE mailbox_id = :mb AND id = :recent),
+          TRUE, 'an invalid stop-processing rule lets the later invoice filter run');
+
+SELECT is((SELECT (item->>'wouldMatch')::boolean
+             FROM jsonb_array_elements(rule_dry_run(:newsletter)->'matches') AS hit(item)
+            WHERE (item->>'messageId')::bigint = :recent),
+          FALSE, 'saved newsletter preview reports the delivered invoice as a nonmatch');
+
+SELECT jmap_email_state AS before_replay FROM mailboxes WHERE id = :mb \gset
+SELECT apply_rules(id, received_at, mailbox_id, 'server', TRUE, :newsletter)
+  FROM messages WHERE mailbox_id = :mb AND id = :older;
+SELECT is((SELECT is_read FROM messages WHERE mailbox_id = :mb AND id = :older),
+          FALSE, 'replaying the old newsletter rule keeps previously delivered mail unread');
+
+SELECT is((SELECT jmap_email_state FROM mailboxes WHERE id = :mb), :before_replay::bigint,
+          'a nonmatching historical newsletter replay emits no email-state bump');
+
+-- Exercise persisted condition programs through read-only preview. Include both
+-- orders for group siblings so a short-circuit cannot hide invalid syntax.
+CREATE TEMP TABLE condition_cases (scenario text PRIMARY KEY, program jsonb, expected boolean);
+INSERT INTO condition_cases VALUES
+  ('implicit AND', '{"conditions":[{"field":"subject","op":"equals","value":"invoice"}]}', TRUE),
+  ('match all', '[]', TRUE),
+  ('empty AND', '{"operator":"AND","conditions":[]}', TRUE),
+  ('empty OR', '{"operator":"OR","conditions":[]}', FALSE),
+  ('empty NOT', '{"operator":"NOT","conditions":[]}', TRUE),
+  ('operand-free is_true', '[{"field":"has_attachments","op":"is_true"}]', FALSE),
+  ('numeric scalar threshold', '[{"field":"size_bytes","op":"gt","value":99}]', TRUE),
+  ('boolean scalar comparison', '[{"field":"has_attachments","op":"equals","value":false}]', TRUE),
+  ('missing header is a valid nonmatch',
+     '{"operator":"NOT","conditions":[{"field":"list_id","op":"equals","value":"example"}]}', TRUE),
+  ('OR skips unnecessary message numeric conversion',
+     '{"operator":"OR","conditions":[{"field":"subject","op":"equals","value":"Invoice"},{"field":"subject","op":"gt","value":10}]}', TRUE),
+  ('NOT of AND skips unnecessary message numeric conversion',
+     '{"operator":"NOT","conditions":[{"operator":"AND","conditions":[{"field":"subject","op":"equals","value":"Absent"},{"field":"subject","op":"gt","value":10}]}]}', TRUE),
+  ('OR still validates skipped numeric operand',
+     '{"operator":"OR","conditions":[{"field":"subject","op":"equals","value":"Invoice"},{"field":"subject","op":"gt","value":"many"}]}', FALSE),
+  ('OR still validates skipped regex operand',
+     '{"operator":"OR","conditions":[{"field":"subject","op":"equals","value":"Invoice"},{"field":"subject","op":"matches_regex","value":"["}]}', FALSE),
+  ('OR validates trimmed List-ID regex in skipped child',
+     '{"operator":"OR","conditions":[{"field":"subject","op":"equals","value":"Invoice"},{"field":"list_id","op":"matches_regex","value":"tail\\ "}]}', FALSE),
+  ('OR validates trimmed To/Cc regex in skipped child',
+     '{"operator":"OR","conditions":[{"field":"subject","op":"equals","value":"Invoice"},{"field":"to_or_cc","op":"matches_regex","value":"tail\\ "}]}', FALSE),
+  ('necessary message numeric conversion fails closed',
+     '{"operator":"OR","conditions":[{"field":"subject","op":"equals","value":"Absent"},{"field":"subject","op":"gt","value":10}]}', FALSE),
+  ('unknown field under NOT', '{"operator":"NOT","conditions":[{"field":"who","op":"equals","value":"x"}]}', FALSE),
+  ('unknown operator under NOT', '{"operator":"NOT","conditions":[{"field":"subject","op":"wrong","value":"x"}]}', FALSE),
+  ('invalid operator on header under NOT', '{"operator":"NOT","conditions":[{"field":"to_or_cc","op":"gt","value":1}]}', FALSE),
+  ('bad regex without recipients', '{"operator":"NOT","conditions":[{"field":"to_or_cc","op":"matches_regex","value":"["}]}', FALSE),
+  ('unmeasured score is a valid nonmatch',
+     '{"operator":"NOT","conditions":[{"field":"spam_score","op":"gt","value":2}]}', TRUE),
+  ('bad threshold with unmeasured score',
+     '{"operator":"NOT","conditions":[{"field":"spam_score","op":"gt","value":"many"}]}', FALSE),
+  ('bad numeric threshold', '{"operator":"NOT","conditions":[{"field":"size_bytes","op":"gt","value":"large"}]}', FALSE),
+  ('group missing conditions', '{"operator":"AND"}', FALSE),
+  ('group with null conditions', '{"operator":"AND","conditions":null}', FALSE),
+  ('missing field', '[{"op":"equals","value":"invoice"}]', FALSE),
+  ('missing operator', '{"operator":"NOT","conditions":[{"field":"subject","value":"x"}]}', FALSE),
+  ('JSON-null operand', '[{"field":"subject","op":"contains","value":null}]', FALSE),
+  ('object operand', '{"operator":"NOT","conditions":[{"field":"subject","op":"equals","value":{"word":"x"}}]}', FALSE),
+  ('array operand', '{"operator":"NOT","conditions":[{"field":"subject","op":"equals","value":["x"]}]}', FALSE);
+
+-- Each group contains one decisive valid leaf and one invalid leaf. Wrapping
+-- AND/NOT in NOT makes a false result distinguishable from an invalid group.
+WITH leaves AS (
+  SELECT '{"field":"subject","op":"equals","value":"invoice"}'::jsonb AS yes,
+         '{"field":"subject","op":"equals","value":"absent"}'::jsonb AS no,
+         '{"field":"subject","op":"contains"}'::jsonb AS invalid
+), groups AS (
+  SELECT op, reverse, jsonb_build_object('operator', op, 'conditions',
+           CASE WHEN reverse THEN jsonb_build_array(invalid, decisive)
+                ELSE jsonb_build_array(decisive, invalid) END) AS g
+    FROM leaves CROSS JOIN LATERAL (VALUES ('OR', yes), ('AND', no), ('NOT', yes)) AS operators(op, decisive)
+    CROSS JOIN (VALUES (FALSE), (TRUE)) AS positions(reverse)
+)
+INSERT INTO condition_cases
+SELECT op || ' with invalid sibling ' || CASE WHEN reverse THEN 'first' ELSE 'last' END,
+       CASE WHEN op = 'OR' THEN g ELSE jsonb_build_object('operator','NOT','conditions',jsonb_build_array(g)) END,
+       FALSE FROM groups;
+
+INSERT INTO rules (mailbox_id, name, conditions, enabled)
+SELECT :mb, scenario, program, FALSE FROM condition_cases;
+
+SELECT is((SELECT (item->>'wouldMatch')::boolean
+             FROM jsonb_array_elements(rule_dry_run(r.id)->'matches') AS hit(item)
+            WHERE (item->>'messageId')::bigint = :recent),
+          c.expected, c.scenario)
+  FROM condition_cases c JOIN rules r ON r.name = c.scenario AND r.mailbox_id = :mb
+ ORDER BY c.scenario;
+
+-- rules_conditions_check prevents storing these invalid roots.
+SELECT ok(eval_conditions(m, invalid.program) IS NOT TRUE, invalid.scenario)
+  FROM messages m CROSS JOIN (VALUES
+      ('JSON-null root', 'null'::jsonb), ('scalar root', '42'::jsonb)
+  ) invalid(scenario, program) WHERE m.mailbox_id = :mb AND m.id = :recent;
+
+-- A deliberate correction can mark an actual newsletter read in this mailbox.
+UPDATE rules SET conditions = '[{"field":"subject","op":"contains","value":"invoice"}]',
+                 actions = '[{"type":"mark_read"},{"type":"categorize","params":{"category":"Bills"}}]'
+ WHERE mailbox_id = :mb AND id = :newsletter;
+SELECT apply_rules(m.id, m.received_at, m.mailbox_id, 'server', TRUE, :newsletter)
+  FROM messages m WHERE m.mailbox_id = :mb AND m.id IN (:recent, :older);
+SELECT is((SELECT is_read AND 'Bills' = ANY(categories) FROM messages WHERE mailbox_id = :mb AND id = :recent),
+          TRUE, 'repairing the keyword and label marks and categorizes the matching invoice');
+SELECT is((SELECT is_read OR 'Bills' = ANY(categories) FROM messages WHERE mailbox_id = :mb AND id = :older),
+          FALSE, 'the repaired newsletter filter leaves unrelated historical mail alone');
+SELECT mk_account('rule-765-other') AS other_mb \gset
+SELECT email AS other_recipient FROM mailboxes WHERE id = :other_mb \gset
+SELECT deliver('ref-other', '<other@765.test>', 'writer@765.test', 'Writer', :'other_recipient',
+               '[]', '[]', '[]', 'Invoice', NULL, NULL, 'body', NULL, 100, FALSE,
+               now(), 'pass', 'pass', 'pass', NULL, NULL) AS foreign_message \gset
+SELECT is((SELECT is_read OR 'Bills' = ANY(categories)
+             FROM messages WHERE mailbox_id = :other_mb AND id = :foreign_message),
+          FALSE, 'a matching invoice in a different mailbox stays unread and unlabelled');
+
+SELECT * FROM finish();
+ROLLBACK;

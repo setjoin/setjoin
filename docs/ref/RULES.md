@@ -68,7 +68,8 @@ Indexes: `(mailbox_id, enabled, priority)` for user rules, a partial on
 | `in_list` | comma-separated literal set |
 
 List-ID and recipient fields accept the text operators above. Both trim the
-operand and return false for a missing or blank value. Their substring and
+stored operand and require a nonblank string. A missing or blank operand
+invalidates the rule, including inside a NOT group. Their substring and
 prefix comparisons treat punctuation literally. A negative comparison requires
 a present List-ID or at least one visible address, and every candidate must
 miss the corresponding positive comparison.
@@ -76,7 +77,14 @@ miss the corresponding positive comparison.
 Delivery and saved-rule dry-run evaluate conditions recursively. An array of
 leaves is an implicit AND. A group object carries an `operator` (`AND`, `OR`
 or `NOT`) and a `conditions` array. A NOT group matches when none of its
-children matches.
+children matches. A missing operator or required value, an unknown field or
+operator, an invalid numeric or regex operand, or a malformed group makes the
+whole rule ineligible for that message. This includes malformed children in an
+otherwise matching OR. The engine checks the syntax of every child, and stops
+comparing message values as soon as the group result is decided.
+Delivery and retroactive application continue with the
+next rule, and dry-run reports a nonmatch. A valid condition on an absent
+header still evaluates to false and participates normally in a NOT group.
 
 ### Missing today, planned for 5.1
 
