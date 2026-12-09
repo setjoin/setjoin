@@ -19,9 +19,7 @@
 #      authenticated person by a mailbox id). Allowlisted: `p_viewer_id` /
 #      `p_user_id` (genuinely user-keyed inputs — a different concept, ADR-003 §2).
 #
-#   B. A NEW `p_account_id` reducer PARAMETER — the retired legacy name. The only
-#      two survivors are `calendar_free_busy` / `calendar_free_busy_multi`, pinned
-#      by frozen migration V061 (documented ADR-003 exception, allowlisted here).
+#   B. A reducer parameter named `p_account_id`. Use the mailbox or user identity currency.
 #
 #   C. Mailbox-id against the USERS table — a `WHERE id = p_mailbox_id` /
 #      `WHERE id = p_account_id` whose statement targets `users` (matching a
@@ -102,9 +100,6 @@ source "$(dirname "$0")/../_base.sh"
 REDUCERS="${REDUCERS_DIR:-$ROOT/sql/reducers}"
 TESTS="${TESTS_DIR:-$ROOT/sql/tests}"
 
-# Files allowed to keep the legacy `p_account_id` param (frozen V061; ADR-003 §B).
-ACCOUNT_ID_ALLOWLIST="calendar_freebusy.sql calendar_freebusy_multi.sql"
-
 # Files allowed to BOTH bump a jmap_*_state column inline AND pg_notify (Check E).
 # notify_state_change.sql is the single owner of the EMAIL/TAG/THREAD push domain;
 # notify_calendar_state.sql / notify_contact_state.sql are the calendar / contact
@@ -136,12 +131,6 @@ CALENDAR_GLOB_RE='^(calendar_|jmap_calendar)'
 
 fail=0
 report() { echo "  $1"; fail=1; }
-
-is_allowlisted_account_file() {
-  local base; base="$(basename "$1")"
-  for a in $ACCOUNT_ID_ALLOWLIST; do [ "$base" = "$a" ] && return 0; done
-  return 1
-}
 
 is_state_notify_allowlisted() {
   local base; base="$(basename "$1")"
@@ -215,23 +204,10 @@ for f in "$REDUCERS"/*.sql; do
 done
 
 # ── Check B: any NEW `p_account_id` parameter declaration ────────────────────
-# A param declaration is `p_account_id <TYPE>` (not a comment, not a call site).
-for f in "$REDUCERS"/*.sql; do
-  is_allowlisted_account_file "$f" && continue
-  out=$(awk '
-    { line = $0; sub(/--.*/, "", line) }
-    line ~ /(^|[^A-Za-z0-9_])p_account_id[ \t]+(BIGINT|INT|INTEGER|SMALLINT|TEXT|BOOLEAN|BOOL|JSONB|JSON|TIMESTAMPTZ|TIMESTAMP|DATE|UUID|NUMERIC|BIGINT[ \t]*\[\])/ {
-      print NR "\t" $0
-    }
-  ' "$f")
-  [ -z "$out" ] && continue
-  while IFS=$'\t' read -r lineno text; do
-    [ -z "$lineno" ] && continue
-    report "[B] $(basename "$f"):$lineno  new 'p_account_id' parameter (retired name — use 'p_mailbox_id'):"
-    report "      ${text#"${text%%[![:space:]]*}"}"
-    report "      → rename the parameter to p_mailbox_id (ADR-003). Only calendar_free_busy[_multi] keep the legacy name (frozen V061)."
-  done <<< "$out"
-done
+# The identity name is retired for every SQL type, including domains and aliases.
+if ! python3 "$ROOT/scripts/guards/check-account-parameter.py" "$REDUCERS"; then
+  fail=1
+fi
 
 # ── Check D: coincident-id pgTAP fixtures (mailbox.id == user_id) ─────────────
 # Flags INSERT INTO mailboxes (id, user_id, …) VALUES (A, B, …) where A == B.
@@ -456,7 +432,6 @@ done
 # account_scope(p_mailbox_id) — a per-statement check would false-fire on all of
 # them). The finer per-statement gap stays on the NEGATIVE checks A/C + review.
 for f in "$REDUCERS"/*.sql; do
-  is_allowlisted_account_file "$f" && continue   # frozen calendar_free_busy[_multi]
   out=$(awk '
     { line = $0; sub(/--.*/, "", line) }
     # A declaration: p_mailbox_id / p_account_id immediately followed by a TYPE

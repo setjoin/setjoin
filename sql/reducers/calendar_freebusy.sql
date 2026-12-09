@@ -1011,15 +1011,8 @@ $$ LANGUAGE sql STABLE;
 -- An org that flips the toggle recreates the open behavior with an org-scope
 -- freebusy-for-everyone default.
 --
--- NOTE (ADR-003 exception): param 1 stays `p_account_id`, not `p_mailbox_id`.
--- Frozen migration V061__calendar_transp_exdate.sql does an inline
--- `CREATE OR REPLACE FUNCTION calendar_free_busy(p_account_id ...)`. Because V001
--- \i-includes this reducer first, renaming the param here makes V061's replay fail
--- with "cannot change name of input parameter" (Postgres forbids a param rename via
--- CREATE OR REPLACE). Migrations are frozen, so this one account-scope param keeps the
--- legacy name. It is still a mailbox id (parseAccountID); see calendar_free_busy_multi.
 CREATE OR REPLACE FUNCTION calendar_free_busy(
-  p_account_id BIGINT,
+  p_mailbox_id BIGINT,
   p_user_ids   BIGINT[],
   p_start      TIMESTAMPTZ,
   p_end        TIMESTAMPTZ
@@ -1033,7 +1026,7 @@ DECLARE
   v_owner_uid  BIGINT;
 BEGIN
   IF NOT public.rls_caller_is_privileged() THEN
-    IF NOT public.rls_mailbox_in_scope(p_account_id) THEN
+    IF NOT public.rls_mailbox_in_scope(p_mailbox_id) THEN
       RAISE EXCEPTION 'Forbidden' USING ERRCODE = '42501';
     END IF;
   END IF;
@@ -1042,7 +1035,7 @@ BEGIN
   -- calendar_effective_acl; OFF ⇒ org-open, byte-identical to the pre-toggle path.
   v_gate := COALESCE((SELECT enabled FROM feature_toggles WHERE key = 'sharing.defaults'), FALSE);
   IF v_gate THEN
-    SELECT user_id INTO v_viewer_uid FROM account_scope(p_account_id);
+    SELECT user_id INTO v_viewer_uid FROM account_scope(p_mailbox_id);
   END IF;
 
   FOREACH v_uid IN ARRAY p_user_ids

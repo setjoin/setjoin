@@ -1,0 +1,17 @@
+-- #764 names are part of the SQL call interface. Type signatures remain stable.
+BEGIN;
+SELECT plan(3);
+
+SELECT is(p.proargnames, f.expected, f.signature || ' declares its identity currency')
+FROM (VALUES
+  ('public.calendar_free_busy(bigint,bigint[],timestamptz,timestamptz)',
+   ARRAY['p_mailbox_id','p_user_ids','p_start','p_end']),
+  ('public.calendar_free_busy_multi(bigint,bigint[],timestamptz,timestamptz)',
+   ARRAY['p_mailbox_id','p_cal_ids','p_start','p_end']),
+  ('public.record_tou_acceptance(bigint,bigint,integer,inet)',
+   ARRAY['p_user_id','p_tou_id','p_version','p_source_ip'])
+) AS f(signature, expected)
+LEFT JOIN pg_proc p ON p.oid = to_regprocedure(f.signature);
+
+SELECT * FROM finish();
+ROLLBACK;

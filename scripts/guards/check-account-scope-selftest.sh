@@ -77,6 +77,48 @@ SQL
 expect_catch "B: new p_account_id param" "B"
 rm -f "$TMP/reducers/case_b.sql"
 
+# A former calendar exception must reject the retired name with a lower-case SQL type.
+cat > "$TMP/reducers/calendar_freebusy_multi.sql" <<'SQL'
+CREATE OR REPLACE FUNCTION case_b_lower(p_account_id bigint) RETURNS bigint AS $$
+  SELECT p_account_id;
+$$ LANGUAGE sql;
+SQL
+expect_catch "B: former calendar exception, lower-case bigint" "B"
+rm -f "$TMP/reducers/calendar_freebusy_multi.sql"
+# Every integer alias and an application-defined type retain the same name rule.
+for type in INT2 INT4 INT8 public.example_domain; do
+  cat > "$TMP/reducers/case_b_alias.sql" <<SQL
+CREATE OR REPLACE FUNCTION case_b_alias(p_account_id $type) RETURNS text
+LANGUAGE sql AS 'SELECT p_account_id::text';
+SQL
+  expect_catch "B: retired argument with $type" "B"
+done
+rm -f "$TMP/reducers/case_b_alias.sql"
+
+# The identifier can legitimately appear outside the actual input declarations.
+cat > "$TMP/reducers/case_b_body.sql" <<'SQL'
+/* CREATE FUNCTION example(p_account_id INT8) */
+CREATE FUNCTION case_b_body(
+    p_count numeric(8,2), -- p_account_id bigint
+    p_label text DEFAULT 'p_account_id bigint'
+) RETURNS integer AS $body$
+DECLARE p_account_id bigint := 0;
+BEGIN RETURN p_account_id; END;
+$body$ LANGUAGE plpgsql;
+SQL
+if run_guard; then pass "B: ignores SQL bodies, defaults and comments"; else bad "B: flagged a non-argument"; cat "$TMP/out"; fi
+rm -f "$TMP/reducers/case_b_body.sql"
+
+# Dollar-quote tags are case-sensitive, even inside an SQL function body.
+cat > "$TMP/reducers/case_b_dollar_tag.sql" <<'SQL'
+CREATE FUNCTION case_b_dollar_tag() RETURNS text LANGUAGE sql AS $Body$
+  SELECT '$body$ CREATE FUNCTION example(p_account_id bigint)';
+$Body$;
+SQL
+if run_guard; then pass "B: dollar-quoted body closes only on its exact tag"; else bad "B: flagged text inside a dollar-quoted body"; cat "$TMP/out"; fi
+rm -f "$TMP/reducers/case_b_dollar_tag.sql"
+
+
 # C — mailbox id matched against the users table.
 cat > "$TMP/reducers/case_c.sql" <<'SQL'
 CREATE OR REPLACE FUNCTION case_c(p_mailbox_id BIGINT) RETURNS BIGINT AS $$

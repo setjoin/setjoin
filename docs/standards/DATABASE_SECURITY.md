@@ -49,7 +49,7 @@ WHERE id = p_message_id AND mailbox_id = p_mailbox_id;
 SELECT * INTO v_row FROM messages WHERE id = p_message_id;
 ```
 
-**Rule of thumb:** If a function receives `p_mailbox_id`, grep the function body — the parameter must appear in every SELECT FROM a user-data table. `check-account-scope.sh` Check H enforces the floor of this (param-is-used); the per-statement scoping is a review item (ARCH-006 §residual). The legacy `p_account_id` name is retired (Check B); only the frozen `calendar_free_busy[_multi]` keep it.
+**Rule of thumb:** If a function receives `p_mailbox_id`, grep the function body — the parameter must appear in every SELECT FROM a user-data table. `check-account-scope.sh` Check H enforces the floor of this (param-is-used); the per-statement scoping is a review item (ARCH-006 §residual). Check B inspects function argument declarations and rejects the retired `p_account_id` name for every SQL type, including aliases and domains.
 
 ### Global/admin queries — the exception that proves the rule
 
@@ -101,12 +101,12 @@ Even when the SELECT verified ownership earlier in the function, the final DELET
 
 ```sql
 -- GOOD (SELECT verified ownership)
-SELECT id INTO v_id FROM messages WHERE id = p_id AND mailbox_id = p_account_id;
+SELECT id INTO v_id FROM messages WHERE id = p_id AND mailbox_id = p_mailbox_id;
 DELETE FROM messages WHERE id = v_id;  -- id was verified, but no re-check
 
 -- BETTER (defense in depth)
-SELECT id INTO v_id FROM messages WHERE id = p_id AND mailbox_id = p_account_id;
-DELETE FROM messages WHERE id = v_id AND mailbox_id = p_account_id;
+SELECT id INTO v_id FROM messages WHERE id = p_id AND mailbox_id = p_mailbox_id;
+DELETE FROM messages WHERE id = v_id AND mailbox_id = p_mailbox_id;
 ```
 
 ## Rule 4: Per-User Isolation — Application Layer + Mandatory Fail-Closed Native `FORCE RLS`
