@@ -1262,9 +1262,9 @@ fallbacks remain fail closed. It also adds the root-controlled
 URLs and the updater independently requires one-shot app-only execution. Office lifecycle,
 admission, atomic install commit and recovery remain
 reducer-authoritative and are pinned by `tests/office_delivery_control.pg` and
-`tests/office_foundation.pg`.
-
-Next migration: **V228**.
+`tests/office_foundation.pg`. V314 removes the former split revision writer and direct
+provider policy setter. `office_app_install_commit` records the revision atomically, and
+provider activation requires `office_provider_qualify` and `office_provider_activate`.
 
 The single-node installer also seeds `system_config['authserver.public_url']`
 to `https://$HOSTNAME` with `ON CONFLICT DO NOTHING`: invitation links use the

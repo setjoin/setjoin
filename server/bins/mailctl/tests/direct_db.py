@@ -171,22 +171,37 @@ def cases():
     ]))
     return items
 
-def prepare_schema(case, v313_preimage):
+OFFICE_SHIMS = (
+    "public.office_app_revision_record(uuid,bigint,text,uuid,text,text,jsonb,jsonb)",
+    "public.office_provider_policy_set(bigint,text,boolean,boolean,text,text,jsonb,text)",
+)
+
+
+def office_shims():
+    identities = ", ".join(f"to_regprocedure('{signature}')" for signature in OFFICE_SHIMS)
+    return sql(f"""SELECT oid, proowner::regrole FROM pg_proc
+        WHERE oid IN ({identities}) ORDER BY oid""").splitlines()
+
+
+def assert_worker_shims(rows):
+    assert [row.split("|")[1] for row in rows] == ["setjoin_worker", "setjoin_worker"], rows
+
+
+def prepare_schema(case, v314_preimage):
     ledger = "public.schema_migrations"
     where = f"WHERE version = {SCHEMA_LATEST}" if case["schema"] == "behind" else ""
     saved = sql(f"SELECT json_agg(t ORDER BY version) FROM {ledger} t {where}")
     assert saved, f"missing schema migration fixture rows: {where}"
     setup = []
     restore = []
-    if v313_preimage:
-        # V209 added these columns. V313 drops both before recording its version.
-        setup.append("""ALTER TABLE public.offline_policies
-            ADD COLUMN opportunistic_requires_charging boolean NOT NULL DEFAULT true,
-            ADD COLUMN connectivity_sync_mode text NOT NULL DEFAULT 'off'
-                CHECK (connectivity_sync_mode IN ('off', 'observe', 'execute'))""")
-        restore.append("""ALTER TABLE public.offline_policies
-            DROP COLUMN IF EXISTS opportunistic_requires_charging,
-            DROP COLUMN IF EXISTS connectivity_sync_mode""")
+    if v314_preimage:
+        # An installed V313 has both worker-owned tombstones before V314 is applied.
+        for signature in OFFICE_SHIMS:
+            setup.append(f"""CREATE FUNCTION {signature} RETURNS jsonb LANGUAGE plpgsql
+                SECURITY DEFINER SET search_path=pg_catalog,public AS $$
+                BEGIN RAISE EXCEPTION 'retired' USING ERRCODE='BZ324'; END; $$""")
+            setup.append(f"SELECT public.apply_worker_ownership('{signature}'::regprocedure)")
+            restore.append(f"DROP FUNCTION IF EXISTS {signature}")
     if case.get("schema_fault"):
         setup.extend([
             """CREATE FUNCTION gofree_mctl3_schema_fail() RETURNS trigger LANGUAGE plpgsql
@@ -247,11 +262,14 @@ def fixture(case):
         config_saved = sql("SELECT COALESCE(json_agg(t),'[]') FROM system_config t WHERE key LIKE 'assist.%'")
         endpoint = 'https://user:secret@assist.example:8443/v1?token=secret' if case["assist"] is True else 'file:///etc/passwd'
         sql("INSERT INTO system_config(key,value) VALUES ('assist.provider_url',to_jsonb('"+endpoint+"'::text)),('assist.model','\"fixture-model\"'),('assist.api_key','\"synthetic-secret\"') ON CONFLICT(key) DO UPDATE SET value=excluded.value")
-    v313_preimage = case.get("schema") == "behind" and SCHEMA_LATEST == 313
+    v314_preimage = case.get("schema") == "behind" and SCHEMA_LATEST == 314
     restore_schema = None
     try:
         if case.get("schema"):
-            restore_schema = prepare_schema(case, v313_preimage)
+            restore_schema = prepare_schema(case, v314_preimage)
+        if v314_preimage:
+            old_shims = office_shims()
+            assert_worker_shims(old_shims)
         with contextlib.ExitStack() as stack:
             service = stack.enter_context(Service(case)) if case.get("service") else None
             case["service_object"] = service
@@ -267,15 +285,10 @@ def fixture(case):
             if service and case.get("extra_apns"):
                 sql("INSERT INTO push_devices(id,user_id,push_provider,push_token_enc) VALUES (9900308,9900201,'apns',pgp_sym_encrypt('fixture-device-apns2','mctl3-fixture-encryption'))")
             yield
-            if v313_preimage:
-                columns = sql("""SELECT attname FROM pg_attribute
-                    WHERE attrelid = 'public.offline_policies'::regclass AND NOT attisdropped
-                    AND attname IN ('connectivity_sync_mode', 'opportunistic_requires_charging')
-                    ORDER BY attname""").splitlines()
-                expected = [] if case["name"] in ("schema-apply", "schema-yes") else [
-                    "connectivity_sync_mode", "opportunistic_requires_charging"
-                ]
-                assert columns == expected, f"{case['name']}: expected offline columns {expected}, got {columns}"
+            if v314_preimage:
+                expected = [] if case["name"] in ("schema-apply", "schema-yes") else old_shims
+                actual = office_shims()
+                assert actual == expected, f"{case['name']}: expected Office shims {expected}, got {actual}"
     finally:
         # Finish restoring the disposable DB before delivering another stop signal.
         pending = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT,signal.SIGTERM})
@@ -383,19 +396,87 @@ def self_test(binary):
             assert actual!=expected, mutation+" mutant escaped oracle"
             print("PASS direct DB oracle rejects "+mutation,flush=True)
 
+def verify_v314_upgrade(binary, database_name):
+    """Run with the V314 mailctl and the owner URL for a disposable, provisioned V313 DB."""
+    if sql("SELECT current_database()") != database_name:
+        raise SystemExit("connected database differs from the assigned disposable database")
+    assert sql("""SELECT current_user, rolsuper, rolbypassrls,
+        pg_has_role(current_user, 'setjoin_worker', 'USAGE')
+        FROM pg_roles WHERE rolname = current_user""") == "setjoin_owner|f|f|t"
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("DB_", "MAILCTL_"))}
+    env["DB_DIRECT_OWNER_DSN"] = DSN
+
+    def mailctl(*args):
+        return subprocess.run([str(Path(binary).resolve()), "schema", *args], env=env,
+                              capture_output=True, text=True, timeout=30)
+
+    check = mailctl("check", "--json")
+    # A valid schema check reports a pending migration with exit status 1.
+    assert check.returncode == 1, check.stderr
+    assert json.loads(check.stdout) == {
+        "current": 313, "expected": 314, "up_to_date": False,
+        "pending": ["V314__retire_office_compatibility_shims.sql"],
+    }, check.stdout
+
+    ledger = """SELECT version, applied_at FROM public.schema_migrations
+        WHERE version >= 313 ORDER BY version"""
+    before = sql(ledger).splitlines()
+    assert len(before) == 1 and before[0].startswith("313|"), before
+    old_shims = office_shims()
+    assert_worker_shims(old_shims)
+
+    view = "public.gofree_mctl3_v314_dependency"
+    sql(f"""CREATE VIEW {view} AS SELECT public.office_provider_policy_set(
+        NULL::bigint, NULL::text, false, false, NULL::text, NULL::text,
+        NULL::jsonb, NULL::text) AS retired""")
+    try:
+        dependency = f"""SELECT v.oid, d.refobjid FROM pg_class v
+            JOIN pg_rewrite r ON r.ev_class = v.oid
+            JOIN pg_depend d ON d.classid = 'pg_rewrite'::regclass AND d.objid = r.oid
+            WHERE v.oid = to_regclass('{view}') AND d.refclassid = 'pg_proc'::regclass
+              AND d.refobjid = to_regprocedure('{OFFICE_SHIMS[1]}')"""
+        old_dependency = sql(dependency)
+        assert old_dependency, "fixture view must depend on the V313 policy setter"
+        blocked = mailctl("apply", "--yes")
+        assert blocked.returncode != 0 and "(SQLSTATE 2BP01)" in blocked.stderr, blocked.stderr
+        assert sql(ledger).splitlines() == before
+        assert office_shims() == old_shims
+        assert sql(dependency) == old_dependency
+    finally:
+        sql(f"DROP VIEW {view}")
+
+    applied = mailctl("apply", "--yes")
+    assert applied.returncode == 0, applied.stderr
+    after = sql(ledger).splitlines()
+    assert len(after) == 2 and after[:1] == before and after[1].startswith("314|"), after
+    assert office_shims() == []
+    current = mailctl("apply", "--yes")
+    assert current.returncode == 0, current.stderr
+    assert current.stdout.strip() == "database schema is up to date (version 314)", current.stdout
+    assert sql(ledger).splitlines() == after
+    assert office_shims() == []
+    print("PASS V313 owner migration dependency rollback and V314 retry", flush=True)
+
+
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("mode", choices=["record", "replay", "self-test"])
+    ap.add_argument("mode", choices=["record", "replay", "self-test", "v314-upgrade"])
     ap.add_argument("binary")
     ap.add_argument("--output", type=Path)
     a = ap.parse_args()
-    DSN = os.environ.get("TEST_DB_DSN", os.environ.get("DB_DSN", ""))
+    fallback_dsn = "" if a.mode == "v314-upgrade" else os.environ.get("DB_DSN", "")
+    DSN = os.environ.get("TEST_DB_DSN", fallback_dsn)
     name = urllib.parse.urlparse(DSN).path.lstrip("/")
+    if a.mode == "v314-upgrade":
+        name = urllib.parse.unquote(name, errors="strict")
     if not DSN or not (name.startswith("gofree_") or name.endswith("_test")):
         raise SystemExit("explicit disposable TEST_DB_DSN required")
     # Serialize this disposable database across concurrent local replay processes.
     lock = open("/tmp/gofree-mctl3-oracle-" + hashlib.sha256(DSN.encode()).hexdigest()[:16] + ".lock", "a")
     fcntl.flock(lock, fcntl.LOCK_EX)
+    if a.mode == "v314-upgrade":
+        verify_v314_upgrade(a.binary, name)
+        raise SystemExit(0)
     if a.mode == "self-test":
         self_test(a.binary)
         raise SystemExit(0)
