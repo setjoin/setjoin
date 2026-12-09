@@ -52,6 +52,8 @@ Indexes: `(mailbox_id, enabled, priority)` for user rules, a partial on
 | `size_bytes` | `messages.size_bytes` | numeric |
 | `has_attachments` | `messages.has_attachments` | boolean |
 | `sender_domain` | `split_part(from_addr,'@',2)` | lowercased |
+| `list_id` | `messages.list_id` | normalized RFC 2919 List-ID. Exact comparisons accept a bare token or a labeled header value |
+| `to_or_cc` | `messages.to_addrs` and `messages.cc_addrs` | matches individual visible email addresses case-insensitively. Excludes display names, Bcc and the envelope recipient |
 
 **Operators** (`v_cond->>'op'`):
 
@@ -62,34 +64,26 @@ Indexes: `(mailbox_id, enabled, priority)` for user rules, a partial on
 | `starts_with` | prefix, case-insensitive |
 | `gt` / `lt` | numeric compare (cast from text) |
 | `is_true` | boolean match against `'true'` |
-| `matches_regex` | POSIX regex via `~` |
+| `matches_regex` | PostgreSQL POSIX regex. List-ID and To/Cc use case-insensitive `~*` with the supplied pattern. Other fields use `~` with the lowercased pattern. |
 | `in_list` | comma-separated literal set |
+
+List-ID and recipient fields accept the text operators above. Both trim the
+operand and return false for a missing or blank value. Their substring and
+prefix comparisons treat punctuation literally. A negative comparison requires
+a present List-ID or at least one visible address, and every candidate must
+miss the corresponding positive comparison.
+
+Delivery and saved-rule dry-run evaluate conditions recursively. An array of
+leaves is an implicit AND. A group object carries an `operator` (`AND`, `OR`
+or `NOT`) and a `conditions` array. A NOT group matches when none of its
+children matches.
 
 ### Missing today, planned for 5.1
 
-- **`to_addr`** and **`cc_addr`** — messages.to_addrs / cc_addrs are
-  JSONB arrays, not scalars; `eval_condition()` needs a
-  `jsonb_array_elements + ->>'email'` path. Common Outlook rule
-  ("to me specifically") is impossible without this.
+- Separate To-only and Cc-only fields.
 - **`recipient_count`** — folder-list-noise filtering.
 - **`header_{name}`** — we don't parse arbitrary headers yet; plumb
   through `spam_headers` + inbound header capture.
-- **`list_id`** — derive from `List-ID` header; important for mailing
-  list filtering.
-- **OR-grouping** — evaluator is AND-only (`v_matched := FALSE; EXIT`).
-  Outlook wizard requires `(A OR B) AND (C OR D)` at minimum. Proposed
-  JSONB shape (matches JMAP `FilterOperator` for consistency):
-
-  ```json
-  { "operator": "AND",
-    "conditions": [
-      { "operator": "OR", "conditions": [ {...A}, {...B} ] },
-      { "operator": "OR", "conditions": [ {...C}, {...D} ] }
-    ] }
-  ```
-
-  An array-of-leaf is the degenerate case `{operator:"AND", conditions:leaves}`
-  — existing rows keep working without migration.
 
 ## Action catalog
 
@@ -134,8 +128,7 @@ ORDER BY r.is_transport_rule DESC,   -- admin transport rules first
 
 Within a single rule:
 
-1. Evaluate every condition (AND). Any falsehood short-circuits to the
-   next rule.
+1. Evaluate the rule's condition tree. Skip the rule if its condition is false.
 2. For each matched rule, loop through `actions[]` and apply each. The
    message record is reloaded between actions so later actions see
    earlier edits (e.g. `mark_read` → tag counter change is visible
@@ -196,20 +189,17 @@ OS-level mail category colour). Clients MUST NOT attempt server-side
 actions — `move_to`, `flag`, etc. round-trip through JMAP even if they
 appear in `both` rules, so server state remains authoritative.
 
-## Test-rule-against-existing-mail
+## Preview a saved rule
 
-A UX requirement from 5.3 ("test rule against existing mail") needs a
-dry-run mode on the evaluator:
+`POST /api/admin/rules/{id}/test` calls `rule_dry_run(p_rule_id)` in a
+read-only admin transaction. The reducer evaluates the
+stored condition tree against up to 20 recent tagged messages from the past
+seven days, newest first. A mailbox-scoped rule samples that mailbox. A
+transport rule without a mailbox samples across mailboxes.
 
-```sql
-CREATE FUNCTION test_rule(p_rule_id BIGINT, p_limit INT)
-RETURNS TABLE (message_id BIGINT, would_match BOOL, would_apply JSONB)
-```
-
-Implementation: select the newest N messages for the rule's mailbox,
-run the same `eval_condition()` loop, but instead of calling
-`apply_action()`, serialize each action to JSONB and return it. The
-JMAP client renders "Would move 12 messages to 'Projects'".
+The response includes `ruleId`, `conditions`, `actions` and a `matches` array.
+Each sampled message contributes its `messageId`, `receivedAt`, `fromAddr`,
+`subject` and `wouldMatch` result. Preview leaves the messages untouched.
 
 ## Open questions
 
