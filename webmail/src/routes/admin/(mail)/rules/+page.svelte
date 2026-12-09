@@ -413,7 +413,7 @@
 {/if}
 
 <style>
-	.forward-form { display: grid; gap: var(--space-3); max-width: 38rem; }
+	.forward-form { display: grid; gap: var(--space-3); }
 	.forward-form p { margin: 0; }
 	pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 	.page-header {
