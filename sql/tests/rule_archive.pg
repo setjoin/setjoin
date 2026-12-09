@@ -1,0 +1,180 @@
+-- Saved rule delivery and the direct, idempotent archive action.
+BEGIN;
+SELECT plan(30);
+
+INSERT INTO domains (name, is_local) VALUES ('rule-archive.test', TRUE) RETURNING id AS domain_id \gset
+INSERT INTO users (id, username, domain_id, email, display_name)
+VALUES (970501, 'alice', :domain_id, 'alice@rule-archive.test', 'Alice'),
+       (970502, 'bob', :domain_id, 'bob@rule-archive.test', 'Bob');
+INSERT INTO mailboxes (id, user_id, domain_id, email, type, is_primary, display_name)
+VALUES (970511, 970501, :domain_id, 'alice@rule-archive.test', 'personal', TRUE, 'Alice'),
+       (970512, 970502, :domain_id, 'bob@rule-archive.test', 'personal', TRUE, 'Bob');
+INSERT INTO rules (mailbox_id, name, conditions, actions)
+VALUES (970511, 'Archive notices', '[{"field":"subject","op":"equals","value":"notice"}]',
+        '[{"type":"archive"}]') RETURNING id AS rule_id \gset
+
+
+SELECT get_tag_id('Inbox', 970511) AS inbox \gset
+INSERT INTO tags (mailbox_id, name) VALUES (970511, 'Work') RETURNING id AS label \gset
+INSERT INTO messages (id, mailbox_id, folder_id, message_id, subject, from_addr, size_bytes,
+                      thread_id, raw_ref, received_at, body_text)
+SELECT m.id, m.mailbox, get_tag_id('Inbox', m.mailbox), '<' || m.id || '>', m.subject,
+       'post@rule-archive.test', 50, 'shared-thread-id', 'stored-mail', now(), 'body'
+  FROM (VALUES (970521, 970511, 'Notice'), (970522, 970511, 'Other subject'),
+               (970523, 970512, 'Notice'), (970524, 970511, 'Notice')) m(id, mailbox, subject);
+SELECT tag_message(id, received_at, 'Inbox', mailbox_id, 'deliver', TRUE)
+  FROM messages WHERE id BETWEEN 970521 AND 970524 AND received_at = now();
+SELECT tag_message(970521, now(), 'Work', 970511, 'rule', FALSE);
+SELECT tag_message(970521, now(), 'Snoozed', 970511, 'user', FALSE, now() + interval '1 day');
+
+CREATE TEMP VIEW archive_labels AS
+SELECT mt.tag_id, mt.imap_uid, mt.added_at, mt.added_by, mt.snooze_until, mt.scheduled_at,
+       t.total_count, t.unread_count, t.size_bytes
+  FROM message_tags mt JOIN tags t ON t.id = mt.tag_id
+ WHERE mt.message_id = 970521 AND mt.received_at = now()
+   AND t.mailbox_id = 970511 AND t.exclusive_group IS DISTINCT FROM 'location';
+CREATE TEMP TABLE original_labels AS TABLE archive_labels;
+CREATE TEMP VIEW archive_state AS
+SELECT mb.jmap_email_state AS email, mb.jmap_tag_state AS tag, mb.used_bytes AS quota,
+       t.total_count AS inbox_count, t.unread_count AS inbox_unread,
+       notify_count('tag:970511') AS pushes,
+       (SELECT count(*) FROM jmap_changes_journal j WHERE j.mailbox_id = mb.id AND j.datatype = 'email') AS journal
+  FROM mailboxes mb JOIN tags t ON t.mailbox_id = mb.id AND t.name = 'Inbox' WHERE mb.id = 970511;
+SET LOCAL app.capture_notify = 'on';
+CREATE TEMP TABLE archive_start AS TABLE archive_state;
+SELECT imap_uid AS removed_uid FROM message_tags WHERE message_id=970521 AND tag_id=:inbox AND received_at=now() \gset
+
+SELECT rule_dry_run(:rule_id) AS preview \gset
+SELECT is(:'preview'::jsonb->'actions', '[{"type":"archive"}]'::jsonb, 'dry-run returns the saved action');
+SELECT is((SELECT jsonb_object_agg(m->>'messageId', m->'wouldMatch')
+             FROM jsonb_array_elements(:'preview'::jsonb->'matches') m),
+          '{"970521":true,"970522":false,"970524":true}'::jsonb, 'preview samples tagged owner mail and evaluates matches');
+SELECT results_eq('TABLE archive_state', 'TABLE archive_start', 'preview preserves state, journal, counters and pushes');
+
+-- The same worker function must respect the mailbox and partition key with RLS bypassed.
+SELECT apply_action(970523, now(), 970511, '{"type":"archive"}', :rule_id);
+SELECT apply_action(970521, now() - interval '1 day', 970511, '{"type":"archive"}', :rule_id);
+SELECT apply_action(-1, now(), 970511, '{"type":"archive"}', :rule_id);
+SELECT results_eq('TABLE archive_state', 'TABLE archive_start', 'wrong mailbox, timestamp and missing message are no-ops');
+
+SAVEPOINT first_archive;
+SELECT apply_action(970521, now(), 970511, '{"type":"archive"}', :rule_id);
+ROLLBACK TO first_archive;
+SELECT results_eq('TABLE archive_state', 'TABLE archive_start', 'rollback reverses all archive effects');
+
+SELECT apply_action(970521, now(), 970511,
+  '{"type":"archive","params":{"mailboxId":970512,"messageId":970523,"tag":"Snoozed","threadId":"shared-thread-id"}}',
+  :rule_id, TRUE);
+SELECT results_eq('TABLE archive_labels ORDER BY tag_id', 'TABLE original_labels ORDER BY tag_id',
+                  'all surviving memberships retain their UIDs, attribution, snooze times and counters');
+SELECT is((SELECT array_agg(mt.message_id ORDER BY mt.message_id) FROM message_tags mt
+             JOIN tags t ON t.id = mt.tag_id
+            WHERE mt.message_id BETWEEN 970521 AND 970524 AND mt.received_at = now()
+              AND t.exclusive_group = 'location'),
+          ARRAY[970522,970523,970524]::bigint[], 'archive removes only the selected message location');
+SELECT is((SELECT mt.tag_id FROM message_tags mt WHERE mt.message_id = 970521 AND mt.received_at = now() AND mt.is_primary),
+          (SELECT min(tag_id) FROM original_labels), 'the first surviving label becomes primary in place');
+SELECT is((SELECT m.folder_id FROM messages m WHERE m.id = 970521 AND m.received_at = now() AND m.mailbox_id = 970511),
+          (SELECT min(tag_id) FROM original_labels), 'legacy primary folder follows the promoted membership');
+SELECT results_eq('SELECT email,tag,quota,inbox_count,inbox_unread,pushes,journal FROM archive_state',
+                  'SELECT email+1,tag+1,quota,inbox_count-1,inbox_unread-1,pushes+1,journal+1 FROM archive_start',
+                  'archive accounts for the removed Inbox membership and exactly one visible change');
+SELECT is((SELECT j.op FROM jmap_changes_journal j, archive_start s WHERE j.mailbox_id = 970511
+             AND j.datatype = 'email' AND j.entity_id = 970521 AND j.state_seq = s.email + 1 AND j.collection_id = :inbox),
+          'updated', 'precise journal delta identifies the message and removed location');
+SELECT is((SELECT imap_modseq FROM messages WHERE id = 970521 AND received_at = now() AND mailbox_id = 970511),
+          (SELECT email + 1 FROM archive_state), 'message IMAP modseq reflects the archive change');
+SELECT is(imap_vanished_uids_since(970511, :inbox, (SELECT email+1 FROM archive_start), TRUE),
+          jsonb_build_object('highestModseq', (SELECT email+1 FROM archive_state),
+                             'vanished', jsonb_build_array(:removed_uid::bigint), 'resyncRequired', FALSE),
+          'the previous Inbox cursor reports exactly the retired membership UID');
+SELECT ok(EXISTS (SELECT 1 FROM messages WHERE id = 970521 AND received_at = now() AND mailbox_id = 970511
+                   AND NOT is_read AND NOT is_deleted AND raw_ref = 'stored-mail' AND body_text = 'body'),
+          'archive preserves the unread message, its original content and blob reference');
+SELECT ok(jmap_email_query(970511, '{"inArchive":true}')->'ids' ? '970521',
+          'Email/query discovers an archived message that retains labels');
+
+CREATE TEMP TABLE archive_once AS TABLE archive_state;
+SELECT apply_action(970521, now(), 970511, '{"type":"archive"}', :rule_id);
+SELECT results_eq('TABLE archive_state', 'TABLE archive_once', 'repeating archive has no effect');
+SELECT is(notify_count('tag:970512'), 0, 'wrong-scope action emits no foreign notification');
+
+-- Replay one saved rule on a history row with no label other than its location.
+SELECT apply_rules(970524, now(), 970511, 'server', TRUE, :rule_id);
+SELECT ok(jmap_email_query(970511, '{"inArchive":true}')->'ids' ? '970524',
+          'Email/query discovers an archived message without any surviving tag');
+SELECT ok(NOT EXISTS (SELECT 1 FROM message_tags WHERE message_id = 970524 AND received_at = now()),
+          'archive does not manufacture an Archive folder or tag');
+SELECT is((SELECT jsonb_object_agg(m->>'messageId', m->'wouldMatch')
+             FROM jsonb_array_elements(rule_dry_run(:rule_id)->'matches') m),
+          '{"970521":true,"970522":false}'::jsonb, 'preview retains labelled archived mail and excludes untagged mail');
+
+SELECT email AS pre_delivery FROM archive_state \gset
+
+SELECT deliver('archive-raw', '<archive@rule-archive.test>', 'post@rule-archive.test', 'Post',
+    'alice@rule-archive.test', '[]', '[]', '[]', 'Notice', NULL, NULL, 'body', NULL,
+    100, FALSE, now(), 'pass', 'pass', 'pass', 0.0, NULL) AS delivered \gset
+SELECT is((SELECT count(*) FROM message_tags mt JOIN tags t ON t.id = mt.tag_id
+             WHERE mt.message_id = :delivered AND mt.received_at = now()
+               AND t.mailbox_id = 970511 AND t.exclusive_group = 'location'),
+          0::bigint, 'matching inbound rule removes the location membership');
+SELECT ok(jmap_email_query(970511, '{"inArchive":true}')->'ids' ? :'delivered',
+          'archive rule makes the delivered message discoverable through Email/query');
+SELECT ok(EXISTS (SELECT 1 FROM push_intents WHERE mailbox_id = 970511 AND message_id = :delivered),
+          'archiving alone preserves the normal delivery push intent');
+
+
+SELECT is((SELECT array_agg(j.op ORDER BY j.state_seq) FROM jmap_changes_journal j
+            WHERE j.mailbox_id = 970511 AND j.entity_id = :delivered AND j.datatype = 'email'),
+          ARRAY['updated','created']::text[], 'delivery adds its created change after the rule updated the tags');
+SELECT ok((jmap_email_changes(970511, :'pre_delivery')->'created') @> jsonb_build_array(:delivered::bigint),
+          'Email/changes reports the newly delivered archived message as created');
+SELECT deliver('other-raw', '<other@rule-archive.test>', 'post@rule-archive.test', 'Post',
+    'alice@rule-archive.test', '[]', '[]', '[]', 'Different', NULL, NULL, 'body', NULL,
+    100, FALSE, now(), 'pass', 'pass', 'pass', 0.0, NULL) AS missed \gset
+SELECT ok(EXISTS (SELECT 1 FROM message_tags WHERE message_id = :missed AND tag_id = :inbox AND received_at = now()),
+          'a non-matching incoming message stays in Inbox');
+
+
+-- Create an inherited inconsistent pair by changing a label's group after assignment.
+SAVEPOINT inconsistent_membership;
+INSERT INTO tags (mailbox_id, name) VALUES (970511, 'Old label') RETURNING id AS corrupt_tag \gset
+SELECT tag_message(970522, now(), 'Old label', 970511, 'user', FALSE);
+UPDATE tags SET exclusive_group = 'location' WHERE id = :corrupt_tag AND mailbox_id = 970511;
+CREATE TEMP TABLE archive_error (hint jsonb);
+DO $case$
+DECLARE
+  v_hint text;
+BEGIN
+  PERFORM apply_action(970522, now(), 970511, '{"type":"archive"}', 0);
+EXCEPTION WHEN SQLSTATE 'BZ035' THEN
+  GET STACKED DIAGNOSTICS v_hint = PG_EXCEPTION_HINT;
+  INSERT INTO archive_error VALUES (v_hint::jsonb);
+END;
+$case$;
+SELECT is((SELECT hint FROM archive_error),
+          '{"type":"location_invariant_violation","message_id":970522,"count":2}'::jsonb,
+          'BZ035 reports the exact message and number of conflicting memberships');
+SELECT is((SELECT count(*) FROM message_tags mt JOIN tags t ON t.id = mt.tag_id
+            WHERE mt.message_id = 970522 AND mt.received_at = now()
+              AND t.mailbox_id = 970511 AND t.exclusive_group = 'location'),
+          2::bigint, 'failed archive retains both original memberships');
+ROLLBACK TO inconsistent_membership;
+
+-- The request role must preserve sibling and foreign data with its normal scope.
+SET LOCAL app.capture_notify = 'off';
+SET LOCAL ROLE setjoin_app;
+SET LOCAL app.current_user_id = '970501';
+SET LOCAL app.current_mailbox_id = '970511';
+SELECT apply_action(970523, now(), 970512, '{"type":"archive"}', :rule_id);
+SELECT apply_action(970522, now(), 970511, '{"type":"archive"}', :rule_id);
+RESET ROLE;
+SELECT ok(EXISTS (SELECT 1 FROM message_tags mt JOIN tags t ON t.id = mt.tag_id
+                   WHERE mt.message_id = 970523 AND mt.received_at = now()
+                     AND t.name = 'Inbox' AND t.mailbox_id = 970512),
+          'RLS prevents the request role from archiving a foreign message');
+SELECT ok(jmap_email_query(970511, '{"inArchive":true}')->'ids' ? '970522',
+          'the request role can archive its own message');
+
+SELECT * FROM finish();
+ROLLBACK;

@@ -67,7 +67,7 @@ machine-checked source of the HTTP/JMAP status each code yields.
 | **BZ031** | `snooze_past` | Snooze time must be in the future | `message_snooze.sql` | `until` |
 | **BZ033** | `entitlement_user_not_found` | Target user not found when setting entitlement | `set_app_entitlement.sql` | `target_user_id` |
 | **BZ034** | `missing_mailbox` | notify_state_change called with a NULL mailbox | `notify_state_change.sql` | — |
-| **BZ035** | `location_invariant_violation` | Message carries >1 location-group tag (corrupt state) when transitioning location | `transition_message_location.sql` | `message_id`, `count` |
+| **BZ035** | `location_invariant_violation` | Message carries >1 location-group tag (corrupt state) when transitioning location | `transition_message_location.sql`, `rule_engine.sql` | `message_id`, `count` |
 | **BZ036** | `unknown_action_kind` | `action_kind` is NULL or not one of send/snooze/remind (enqueue validation + dispatcher router) | `scheduled_action_enqueue.sql`, `scheduled_actions_dispatch.sql` | `action_kind` |
 | **BZ037** | `missing_fire_at` | `fire_at` is required when enqueuing a scheduled action | `scheduled_action_enqueue.sql` | — |
 | **BZ038** | `reminder_not_found` | Reminder not found or not owned by the calling account (Reminders-window action) | `reminders_actions.sql` | `reminder_id` |

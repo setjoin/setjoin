@@ -98,14 +98,14 @@ DECLARE
   v_type      TEXT := v_action->>'type';
   v_params    JSONB := v_action->'params';
   v_folder_id BIGINT;
-  v_old_folder BIGINT;
-  v_is_read BOOL;
+  v_was_primary BOOLEAN;
+  v_location_count BIGINT;
 BEGIN
   -- Retro sweep (organize_only) must NOT re-fire send-time actions: forward_to /
   -- redirect / bcc queue or mutate the outbound recipient set, add_header /
   -- append_footer inject into outbound MIME — replaying any of them over
   -- historical mail would mass re-send. Organize actions (move_to / flag /
-  -- mark_read / categorize / delete / discard) reshape only the local mailbox
+  -- mark_read / categorize / archive / delete / discard) reshape only the local mailbox
   -- and still run. Single root-cause guard in the shared reducer (all callers
   -- route through here), not a fork.
   IF p_organize_only AND v_type IN ('forward_to','redirect','bcc','append_footer','add_header') THEN
@@ -128,6 +128,50 @@ BEGIN
         PERFORM transition_message_location(
           p_message_id, p_received_at, (SELECT name FROM tags WHERE id = v_folder_id), p_mailbox_id, 'rule');
       END IF;
+
+    WHEN 'archive' THEN
+      -- The shared KEY SHARE above remains compatible with a second archiver.
+      -- Serialize membership changes before locking the exact message.
+      PERFORM 1 FROM mailboxes WHERE id = p_mailbox_id FOR NO KEY UPDATE;
+      PERFORM 1 FROM messages
+       WHERE id = p_message_id AND received_at = p_received_at AND mailbox_id = p_mailbox_id
+       FOR NO KEY UPDATE;
+      IF NOT FOUND THEN
+        RETURN;
+      END IF;
+
+      WITH removed AS (
+        DELETE FROM message_tags mt USING tags t, messages m
+         WHERE mt.tag_id = t.id AND t.mailbox_id = p_mailbox_id AND t.exclusive_group = 'location'
+           AND m.id = p_message_id AND m.received_at = p_received_at AND m.mailbox_id = p_mailbox_id
+           AND mt.message_id = m.id AND mt.received_at = m.received_at
+        RETURNING mt.tag_id, mt.is_primary
+      )
+      SELECT count(*), min(tag_id), bool_or(is_primary)
+        INTO v_location_count, v_folder_id, v_was_primary FROM removed;
+      IF v_location_count = 0 THEN
+        RETURN;
+      ELSIF v_location_count > 1 THEN
+        RAISE EXCEPTION 'message % carries % location tags (expected <=1)', p_message_id, v_location_count
+          USING ERRCODE = 'BZ035',
+                HINT = jsonb_build_object('type', 'location_invariant_violation',
+                                          'message_id', p_message_id, 'count', v_location_count)::text;
+      END IF;
+
+      -- Match Email/set's choice among surviving labels without reallocating
+      -- their IMAP membership UIDs or replacing snooze and provenance fields.
+      IF v_was_primary THEN
+        UPDATE message_tags mt SET is_primary = TRUE
+         WHERE (mt.message_id, mt.received_at, mt.tag_id) = (
+           SELECT s.message_id, s.received_at, s.tag_id
+             FROM message_tags s
+             JOIN tags t ON t.id = s.tag_id AND t.mailbox_id = p_mailbox_id
+             JOIN messages m ON m.id = s.message_id AND m.received_at = s.received_at
+            WHERE m.id = p_message_id AND m.received_at = p_received_at AND m.mailbox_id = p_mailbox_id
+            ORDER BY s.is_primary DESC, s.tag_id LIMIT 1
+         ) AND NOT mt.is_primary;
+      END IF;
+      PERFORM notify_state_change(p_mailbox_id, v_folder_id, p_message_id, 'updated');
 
     WHEN 'flag' THEN
       UPDATE messages SET is_flagged = TRUE

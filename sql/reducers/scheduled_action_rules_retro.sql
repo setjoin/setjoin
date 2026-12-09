@@ -26,7 +26,9 @@ BEGIN
         RETURN jsonb_build_object('status','ok','note','no mailbox','processed',0,'truncated',false);
     END IF;
 
-    PERFORM 1 FROM mailboxes WHERE id = v_mailbox_id FOR KEY SHARE;
+    -- Acquire the writer lock before any action can lock a message. Location
+    -- actions also require FOR UPDATE, so take that mode at sweep entry.
+    PERFORM 1 FROM mailboxes WHERE id = v_mailbox_id FOR UPDATE;
 
     v_rule_id := NULLIF(p_action.payload->>'rule_id','')::BIGINT;
     v_window  := COALESCE(p_action.payload->>'window','90d');
@@ -40,7 +42,7 @@ BEGIN
 
     -- Sweep newest-first; pull one past the cap to detect truncation honestly.
     -- Every organizing action in apply_action (move_to, flag, mark_read,
-    -- categorize, delete, discard) already emits its own precise journal row
+    -- categorize, archive, delete, discard) already emits its own precise journal row
     -- ('updated' or 'destroyed') + state bump via notify_state_change (#554).
     -- Non-matching candidates therefore emit ZERO spurious journal rows.
     FOR v_msg IN
