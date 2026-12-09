@@ -98,6 +98,7 @@ DECLARE
   v_type      TEXT := v_action->>'type';
   v_params    JSONB := v_action->'params';
   v_folder_id BIGINT;
+  v_forward_to TEXT;
   v_was_primary BOOLEAN;
   v_location_count BIGINT;
 BEGIN
@@ -229,12 +230,30 @@ BEGIN
       END IF;
 
     WHEN 'forward_to' THEN
+      v_forward_to := v_params->>'address';
+      -- The SMTP worker consumes one bare envelope mailbox, never a header list.
+      -- The outbound client uses ASCII SMTP, including wire-ready IDNA A-labels.
+      -- Keep literal braces valid, but reject a saved, unbound template parameter.
+      IF jsonb_typeof(v_params->'address') IS DISTINCT FROM 'string'
+         OR v_forward_to COLLATE "C" ~ '[^[:print:]]'
+         OR v_forward_to ~ '\{\{[^{}]+\}\}'
+         OR octet_length(v_forward_to) > 254
+         OR octet_length(regexp_replace(v_forward_to, '@[^@]+$', '')) > 64
+         OR v_forward_to !~ $addr$(?x)^
+           ( [[:alnum:]!#$%&'*+/=?^_`{|}~-]+ ( \. [[:alnum:]!#$%&'*+/=?^_`{|}~-]+ )*
+             | " ( [^"\\[:cntrl:]] | \\ [[:print:]] )* " )
+           @ [[:alnum:]] ( [[:alnum:]-]{0,61} [[:alnum:]] )?
+             ( \. [[:alnum:]] ( [[:alnum:]-]{0,61} [[:alnum:]] )? )*
+           $ $addr$ THEN
+        RAISE invalid_parameter_value USING MESSAGE = 'invalid forwarding recipient';
+      END IF;
+
       -- Queue a copy for forwarding via the outbound SMTP pipeline.
       -- LINK-PROTECT rail (security correctness): the stored raw_ref body of an
       -- inbound message has had external URLs rewritten to the RECIPIENT's
       -- /link-protect?token=… redirects, which (a) are broken for the forward
       -- target and (b) leak the recipient mailbox_id + message_id encoded in the
-      -- HMAC token. forward_unwrap_links=TRUE makes the Go egress un-rewrite those
+      -- HMAC token. forward_unwrap_links=TRUE makes SMTP egress un-rewrite those
       -- tokens back to the original URLs before signing/transmission, so the
       -- forwarded copy never re-emits the recipient's protected redirects.
       INSERT INTO outbound_queue (message_id, from_addr, rcpt_addrs, raw_ref, status, forward_unwrap_links)
@@ -244,11 +263,16 @@ BEGIN
                (SELECT name FROM domains WHERE is_local = TRUE LIMIT 1),
                'localhost'
              ),
-             ARRAY[v_params->>'address'],
+             ARRAY[v_forward_to],
              raw_ref,
              'pending',
              TRUE
-      FROM messages WHERE id = p_message_id AND received_at = p_received_at;
+      FROM messages
+      WHERE id = p_message_id AND received_at = p_received_at AND mailbox_id = p_mailbox_id
+        AND raw_ref ~ '[^[:space:]]';
+      IF NOT FOUND THEN
+        RAISE no_data_found USING MESSAGE = 'forwarding source message or raw data unavailable';
+      END IF;
 
     WHEN 'add_header' THEN
       -- Stored as metadata; Go SMTP layer injects into outbound messages.

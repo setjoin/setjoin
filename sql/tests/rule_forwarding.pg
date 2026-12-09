@@ -1,0 +1,235 @@
+-- Automatic forwarding through actual delivery and both historical sweep modes.
+BEGIN;
+SELECT plan(40);
+
+SELECT mk_account('forward-owner') AS owner_id, mk_account('forward-other') AS other_id \gset
+SELECT email AS owner_email, user_id AS owner_user FROM mailboxes WHERE id = :owner_id \gset
+SELECT email AS other_email FROM mailboxes WHERE id = :other_id \gset
+
+CREATE FUNCTION pg_temp.receive(p_recipient TEXT, p_id TEXT, p_raw TEXT DEFAULT
+    E'From: Origin <origin@sender.test>\r\nSubject: Receipt\r\n\r\nOriginal content',
+    p_sender TEXT DEFAULT 'origin@sender.test') RETURNS BIGINT LANGUAGE sql AS $$
+  SELECT deliver(p_raw, p_id, p_sender, 'Origin', p_recipient,
+      '[]', '[]', '[]', 'Receipt', NULL, NULL, 'Original content', NULL, 50, FALSE,
+      now(), 'pass', 'pass', 'pass', 0.0, NULL);
+$$;
+
+-- Existing mail predates the forwarding rule.
+SELECT pg_temp.receive(:'owner_email', '<history@forward.test>') AS historic \gset
+INSERT INTO rules(mailbox_id, name, priority, conditions, actions, stop_processing)
+VALUES (:owner_id, 'Forward with local actions', 1,
+    '[{"field":"from_addr","op":"equals","value":"origin@sender.test"}]',
+    '[{"type":"forward_to","params":{"address":"Desk+tag@sub.target.test"}},
+      {"type":"mark_read"},{"type":"categorize","params":{"category":"Forwarded"}},{"type":"discard"}]', TRUE)
+RETURNING id AS forward_rule \gset
+INSERT INTO rules(mailbox_id, name, priority, conditions, actions)
+VALUES (:owner_id, 'Independent follow-up', 2, '[]', '[{"type":"flag"}]');
+
+SELECT rules_apply_retroactive(:owner_id, :forward_rule, 'all') AS single_job \gset
+SELECT is((SELECT scheduled_action_rules_retro(sa)->>'status' FROM scheduled_actions sa WHERE id=:'single_job'),
+    'ok', 'single-rule scheduled sweep completes');
+SELECT results_eq(
+    format('SELECT is_read, is_flagged, cardinality(categories) FROM messages WHERE id=%s', :historic),
+    'VALUES (FALSE, FALSE, 0)', 'single-rule sweep keeps the original and all local flags');
+SELECT rules_apply_retroactive(:owner_id, NULL, 'all') AS all_job \gset
+SELECT is((SELECT scheduled_action_rules_retro(sa)->>'status' FROM scheduled_actions sa WHERE id=:'all_job'),
+    'ok', 'all-rule scheduled sweep completes');
+SELECT is((SELECT scheduled_action_rules_retro(sa)->>'status' FROM scheduled_actions sa WHERE id=:'all_job'),
+    'ok', 'repeating an all-rule sweep completes');
+SELECT results_eq(
+    format('SELECT is_read, is_flagged, cardinality(categories) FROM messages WHERE id=%s', :historic),
+    'VALUES (FALSE, TRUE, 0)', 'skipped forward does not stop a later organizing rule');
+SELECT is((SELECT count(*) FROM outbound_queue WHERE message_id='<history@forward.test>'), 0::bigint,
+    'both sweep modes leave the historical message unqueued');
+SELECT is((SELECT count(*) FROM message_trace WHERE message_id='<history@forward.test>' AND event='rule_applied'
+    AND details->>'rule_id'=:'forward_rule'), 0::bigint, 'historical sweeps do not trace this forwarding rule as applied');
+
+UPDATE rules SET actions='[{"type":"forward_to","params":{"address":"Desk+tag@sub.target.test"}}]' WHERE id=:forward_rule;
+SELECT pg_temp.receive(:'owner_email', '<keep@forward.test>') AS kept \gset
+SELECT is((SELECT count(*) FROM messages WHERE id=:kept AND mailbox_id=:owner_id), 1::bigint,
+    'forward alone keeps the local copy');
+SELECT results_eq(
+    $$SELECT rcpt_addrs, status::text, forward_unwrap_links, raw_ref FROM outbound_queue WHERE message_id='<keep@forward.test>'$$,
+    $$VALUES (ARRAY['Desk+tag@sub.target.test'], 'pending'::text, TRUE,
+         E'From: Origin <origin@sender.test>\r\nSubject: Receipt\r\n\r\nOriginal content'::text)$$,
+    'one pending forwarding job preserves exact recipient, original visible From, raw bytes and unwrap flag');
+SELECT is((SELECT from_addr FROM outbound_queue WHERE message_id='<keep@forward.test>'),
+    'noreply-forward@' || COALESCE((SELECT name FROM domains WHERE is_primary LIMIT 1),
+        (SELECT name FROM domains WHERE is_local LIMIT 1), 'localhost'), 'outbound envelope uses the forwarding identity');
+
+SELECT pg_temp.receive(:'other_email', '<other@forward.test>');
+SELECT pg_temp.receive(:'owner_email', '<unmatched@forward.test>', 'raw/unmatched', 'other@sender.test');
+SELECT is((SELECT count(*) FROM outbound_queue WHERE message_id IN ('<other@forward.test>', '<unmatched@forward.test>')),
+    0::bigint, 'a different mailbox or unmatched sender does not forward');
+
+UPDATE rules SET actions='[{"type":"forward_to","params":{"address":"keep@target.test"}},
+    {"type":"categorize","params":{"category":"Forwarded"}}]' WHERE id=:forward_rule;
+SELECT pg_temp.receive(:'owner_email', '<categorized@forward.test>') AS categorized \gset
+SELECT ok((SELECT 'Forwarded'=ANY(categories) FROM messages WHERE id=:categorized), 'existing keep-and-categorize choice is preserved');
+
+UPDATE rules SET actions='[{"type":"discard"},{"type":"forward_to","params":{"address":"a@target.test"}},
+    {"type":"forward_to","params":{"address":"b@target.test"}}]' WHERE id=:forward_rule;
+SELECT pg_temp.receive(:'owner_email', '<remove@forward.test>') AS removed \gset
+SELECT is((SELECT count(*) FROM messages WHERE id=:removed AND mailbox_id=:owner_id), 0::bigint,
+    'explicit removal deletes the incoming copy');
+SELECT results_eq($$SELECT rcpt_addrs FROM outbound_queue WHERE message_id='<remove@forward.test>' ORDER BY id$$,
+    $$VALUES (ARRAY['a@target.test']), (ARRAY['b@target.test'])$$, 'all intended forwards commit even in a remove-first rule');
+SELECT is((SELECT count(*) FROM outbound_queue WHERE message_id='<remove@forward.test>' AND raw_ref LIKE '%Original content'),
+    2::bigint, 'both queue rows retain the original raw data after removal');
+UPDATE mailboxes SET litigation_hold=TRUE WHERE id=:owner_id;
+SELECT pg_temp.receive(:'owner_email', '<held@forward.test>') AS held \gset
+SELECT ok((SELECT held FROM messages WHERE id=:held AND mailbox_id=:owner_id), 'litigation hold preserves the original');
+SELECT is((SELECT count(*) FROM outbound_queue WHERE message_id='<held@forward.test>'), 2::bigint,
+    'hold preserves both valid forwarding jobs');
+UPDATE mailboxes SET litigation_hold=FALSE WHERE id=:owner_id;
+
+UPDATE rules SET actions='[{"type":"mark_read"},{"type":"forward_to","params":{"address":"a@target.test"}},
+    {"type":"forward_to"},{"type":"discard"}]' WHERE id=:forward_rule;
+SELECT pg_temp.receive(:'owner_email', '<missing@forward.test>') AS missing \gset
+SELECT results_eq(format('SELECT is_read, is_flagged FROM messages WHERE id=%s', :missing),
+    'VALUES (FALSE, TRUE)', 'invalid saved destination rolls back companion effects and permits the next rule');
+SELECT is((SELECT count(*) FROM outbound_queue WHERE message_id='<missing@forward.test>'), 0::bigint,
+    'invalid second destination rolls back the first job');
+SELECT results_eq($$SELECT details->>'status' FROM message_trace WHERE message_id='<missing@forward.test>'
+    AND details->>'rule_id'=$$ || quote_literal(:'forward_rule'), $$VALUES ('skipped_error'::text)$$,
+    'an unsuccessful forward only records the sanitized failure');
+
+UPDATE rules SET actions='[{"type":"forward_to","params":{"address":"a@target.test"}},{"type":"discard"}]'
+    WHERE id=:forward_rule;
+SELECT pg_temp.receive(:'owner_email', '<no-raw@forward.test>', '') AS missing_raw \gset
+SELECT is((SELECT count(*) FROM messages WHERE id=:missing_raw AND mailbox_id=:owner_id), 1::bigint,
+    'empty raw input retains the source');
+SELECT is((SELECT count(*) FROM outbound_queue WHERE message_id='<no-raw@forward.test>'), 0::bigint,
+    'empty raw input creates no forwarding job');
+
+-- Exercise the saved JSON destination via actual incoming delivery.
+CREATE TEMP TABLE address_cases(label TEXT, address JSONB, accepted BOOLEAN);
+INSERT INTO address_cases VALUES
+    ('quoted', to_jsonb('"Desk Ops"@internal'::text), TRUE),
+    ('punctuation', to_jsonb('team.o''neill+orders@sub.target.test'::text), TRUE),
+    ('empty-quoted', to_jsonb('""@target.test'::text), TRUE),
+    ('literal-braces', to_jsonb('team{ops}@xn--bcher-kva.test'::text), TRUE),
+    ('unexpanded-local', to_jsonb('desk+{{address}}@target.test'::text), FALSE),
+    ('utf8-local', to_jsonb('"收件"@target.test'::text), FALSE),
+    ('utf8-domain', to_jsonb('desk@bücher.test'::text), FALSE),
+    ('double-dot', to_jsonb('team..desk@target.test'::text), FALSE),
+    ('two-mailboxes', to_jsonb('one@target.test,two@target.test'::text), FALSE),
+    ('bad-domain', to_jsonb('desk@-label.target.test'::text), FALSE),
+    ('unbound', to_jsonb('{{address}}'::text), FALSE),
+    ('array', '["desk@target.test"]'::jsonb, FALSE),
+    ('long-local', to_jsonb(repeat('x', 65) || '@target.test'), FALSE);
+CREATE FUNCTION pg_temp.check_address(p_rule BIGINT, p_recipient TEXT, p_label TEXT, p_address JSONB)
+RETURNS VOID LANGUAGE plpgsql AS $$
+BEGIN
+    UPDATE rules SET actions=jsonb_build_array(
+        jsonb_build_object('type', 'forward_to', 'params', jsonb_build_object('address', p_address)),
+        jsonb_build_object('type', 'discard')) WHERE id=p_rule;
+    PERFORM pg_temp.receive(p_recipient, '<address-' || p_label || '@forward.test>');
+END;
+$$;
+SELECT pg_temp.check_address(:forward_rule, :'owner_email', label, address) FROM address_cases;
+SELECT results_eq(
+    $$SELECT q.message_id, q.rcpt_addrs[1] FROM outbound_queue q WHERE q.message_id LIKE '<address-%' ORDER BY 1$$,
+    $$SELECT '<address-' || label || '@forward.test>', address #>> '{}' FROM address_cases WHERE accepted ORDER BY 1$$,
+    'only valid single envelope mailboxes queue and preserve their saved recipient');
+SELECT results_eq(
+    $$SELECT message_id FROM messages WHERE message_id LIKE '<address-%' ORDER BY 1$$,
+    $$SELECT '<address-' || label || '@forward.test>' FROM address_cases WHERE NOT accepted ORDER BY 1$$,
+    'rejected destinations retain their copies and accepted explicit removals take effect');
+SELECT is((SELECT count(*) FROM outbound_queue WHERE message_id='<address-unexpanded-local@forward.test>'),
+    0::bigint, 'an embedded unresolved template parameter is never a forwarding destination');
+SELECT is((SELECT count(*) FROM outbound_queue WHERE message_id IN
+    ('<address-utf8-local@forward.test>', '<address-utf8-domain@forward.test>')), 0::bigint,
+    'the SMTP envelope remains ASCII for both the local part and the domain');
+SELECT results_eq($$SELECT rcpt_addrs[1] FROM outbound_queue WHERE message_id IN
+    ('<address-empty-quoted@forward.test>', '<address-literal-braces@forward.test>') ORDER BY message_id$$,
+    $$VALUES ('""@target.test'::text), ('team{ops}@xn--bcher-kva.test'::text)$$,
+    'empty quoted locals, literal single braces and ASCII IDNA labels keep their original bytes');
+
+UPDATE rules SET actions='[{"type":"forward_to","params":{"address":"a@target.test"}},{"type":"discard"}]'
+    WHERE id=:forward_rule;
+
+-- Deliberately fail only the selected synthetic writes in this isolated transaction.
+CREATE FUNCTION pg_temp.refuse_test_forward() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    IF (TG_OP='INSERT' AND NEW.message_id='<queue-failure@forward.test>')
+       OR (TG_OP='UPDATE' AND NEW.message_id='<late-failure@forward.test>') THEN
+        RAISE EXCEPTION 'synthetic queue rejection';
+    END IF;
+    RETURN NEW;
+END;
+$$;
+CREATE TRIGGER forward_test_rejection BEFORE INSERT ON outbound_queue
+    FOR EACH ROW EXECUTE FUNCTION pg_temp.refuse_test_forward();
+SELECT pg_temp.receive(:'owner_email', '<queue-failure@forward.test>') AS rejected \gset
+SELECT is((SELECT count(*) FROM messages WHERE id=:rejected AND is_flagged AND mailbox_id=:owner_id), 1::bigint,
+    'a real queue INSERT rejection keeps the source and permits the next rule');
+SELECT is((SELECT count(*) FROM outbound_queue WHERE message_id='<queue-failure@forward.test>'), 0::bigint,
+    'a rejected queue insert produces no forwarding job');
+
+-- After a valid forward and a body edit, reject a companion category write.
+CREATE TRIGGER forward_test_category_rejection BEFORE UPDATE OF categories ON messages
+    FOR EACH ROW EXECUTE FUNCTION pg_temp.refuse_test_forward();
+UPDATE rules SET actions='[{"type":"forward_to","params":{"address":"a@target.test"}},
+    {"type":"append_footer","params":{"text":"Temporary footer"}},
+    {"type":"categorize","params":{"category":"Forwarded"}},{"type":"discard"}]' WHERE id=:forward_rule;
+INSERT INTO rules(mailbox_id, name, priority, conditions, actions) VALUES
+    (:owner_id, 'Inspect body after previous rule', 3, '[{"field":"body","op":"contains","value":"Temporary footer"}]',
+     '[{"type":"mark_read"}]');
+SELECT pg_temp.receive(:'owner_email', '<late-failure@forward.test>') AS late_failure \gset
+SELECT results_eq(format('SELECT body_text, is_read, is_flagged FROM messages WHERE id=%s', :late_failure),
+    $$VALUES ('Original content'::text, FALSE, TRUE)$$,
+    'later rules see the restored original body after a companion action fails');
+SELECT is((SELECT count(*) FROM outbound_queue WHERE message_id='<late-failure@forward.test>'), 0::bigint,
+    'a later failed action rolls back the previously accepted queue row');
+UPDATE rules SET actions='[{"type":"forward_to","params":{"address":"a@target.test"}},{"type":"discard"}]'
+    WHERE id=:forward_rule;
+
+-- A row-suppressing insert trigger returns successfully with zero accepted jobs.
+CREATE FUNCTION pg_temp.skip_test_forward() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    RETURN NULL;
+END;
+$$;
+CREATE TRIGGER forward_test_suppressed BEFORE INSERT ON outbound_queue FOR EACH ROW
+    WHEN (NEW.message_id='<suppressed@forward.test>') EXECUTE FUNCTION pg_temp.skip_test_forward();
+SELECT pg_temp.receive(:'owner_email', '<suppressed@forward.test>') AS suppressed \gset
+SELECT is((SELECT count(*) FROM messages WHERE id=:suppressed AND mailbox_id=:owner_id), 1::bigint,
+    'a zero-row queue insert does not remove the source');
+SELECT is((SELECT count(*) FROM outbound_queue WHERE message_id='<suppressed@forward.test>'), 0::bigint,
+    'a suppressed insert has no durable pending job');
+
+SAVEPOINT before_delivery;
+SELECT pg_temp.receive(:'owner_email', '<retry@forward.test>');
+ROLLBACK TO SAVEPOINT before_delivery;
+SELECT is((SELECT count(*) FROM outbound_queue WHERE message_id='<retry@forward.test>'), 0::bigint,
+    'rolling back delivery rolls back the queued forward');
+SELECT pg_temp.receive(:'owner_email', '<retry@forward.test>');
+SELECT is((SELECT count(*) FROM outbound_queue WHERE message_id='<retry@forward.test>'), 1::bigint,
+    'retry after rollback creates exactly one job');
+
+UPDATE mailboxes SET quota_bytes=used_bytes+1 WHERE id=:owner_id;
+SELECT throws_ok(format('SELECT pg_temp.receive(%L, %L)', :'owner_email', '<quota@forward.test>'), 'BZ001', NULL,
+    'over-quota delivery declines the new message');
+SELECT is((SELECT count(*) FROM outbound_queue WHERE message_id='<quota@forward.test>'), 0::bigint,
+    'over-quota delivery leaves no forwarded job');
+
+-- send() deliberately uses global admin transport rules. Mailbox forwarding does
+-- not run on the sender's Sent copy. The separate send_rules suite pins BCC/redirect.
+UPDATE mailboxes SET quota_bytes=used_bytes+10000 WHERE id=:owner_id;
+UPDATE rules SET conditions='[]' WHERE id=:forward_rule;
+INSERT INTO rules(name, is_transport_rule, conditions, actions) VALUES ('Explicit global outgoing forward', TRUE,
+    '[{"field":"subject","op":"equals","value":"outgoing forwarding test"}]',
+    '[{"type":"forward_to","params":{"address":"transport@dest.test"}}]');
+SELECT send(:owner_user, :owner_id, 'raw/outbound', '<outbound@forward.test>', :'owner_email',
+    '[{"email":"external@target.test"}]', '[]','[]', 'outgoing forwarding test', NULL, NULL, 'Body', NULL, 50, FALSE, NULL);
+SELECT results_eq($$SELECT rcpt_addrs FROM outbound_queue WHERE message_id='<outbound@forward.test>'
+                    AND forward_unwrap_links ORDER BY id$$, $$VALUES (ARRAY['transport@dest.test'])$$,
+    'intentional global transport policy forwards the outgoing mail with no mailbox automation');
+SELECT is((SELECT count(*) FROM messages WHERE mailbox_id=:owner_id AND message_id='<outbound@forward.test>'), 1::bigint,
+    'mailbox forward-and-remove leaves the sender Sent copy intact');
+SELECT ok(EXISTS(SELECT 1 FROM messages WHERE id=:historic AND mailbox_id=:owner_id),
+    'the historical original still exists after subsequent deliveries and sends');
+
+SELECT * FROM finish();
+ROLLBACK;
