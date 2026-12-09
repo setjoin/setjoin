@@ -1736,7 +1736,7 @@ Moved verbatim from `server/AGENTS.md` to keep the hot rail concise while preser
 - `crates/spam` (`setjoin-spam`, #526) — shared keyed FTRL model and inbound batch scorer; [contract](crates/spam/DOX.md).
 - `crates/certificates` — shared Go certificate/PEM profile and recipient trust cache; [contract](crates/certificates/DOX.md).
 - `crates/calendar-format` — shared Go calendar parser; [contract](crates/calendar-format/DOX.md).
-- `crates/workqueue` (#548/#549) — durable WorkQueue, `worker_schedules` leases, DLQ (`operator`), privileged `worker` (family-isolated). `bins/gateway/src/supervisor/` owns `WorkerSupervisor`, boot `BYPASSRLS`, WORM arming, drain-then-retire.
+- [`crates/workqueue`](crates/workqueue/DOX.md) (#548/#549/#681) — durable WorkQueue, per-item heartbeat guard, `worker_schedules` leases, DLQ (`operator`), privileged `worker` (family-isolated). `bins/gateway/src/supervisor/` owns `WorkerSupervisor`, boot `BYPASSRLS`, WORM arming, drain-then-retire.
 - `SyncWakeupHub` (`bins/gateway/src/jmap/sync_hub.rs`, #552), `chat_changes` (`#553`), IMAP CONDSTORE/QRESYNC (`#554`): [gateway DOX](bins/gateway/DOX.md), [IMAP DOX](crates/protocols/imap/DOX.md).
 - `crates/search` (`setjoin-search`, #556/#557/#558) — foundation two-tier search, pure-MIT `tantivy` + extraction/indexing + PG re-auth/eDiscovery/purge compaction/HA RPC; [contract](crates/search/DOX.md).
 - `crates/edge-contract` (`setjoin-edge-contract`, #561) — edge-only plain `serde` DTOs generated from `contracts/edge/openapi/edge.v1.yaml` (zero OpenAPI proc-macros; `scripts/guards/check-openapi-proc-macro-ban.sh` + `scripts/guards/check-edge-contract-drift.sh`); [contract](crates/edge-contract/DOX.md).

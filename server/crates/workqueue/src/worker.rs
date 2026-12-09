@@ -1,5 +1,7 @@
 //! Privileged worker execution API for `setjoin-workqueue` (`feature = "worker"`).
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use setjoin_pg::{ListenEvent, ListenHub, Row, StatementFailure, Type, WorkerPool, WorkerTx};
@@ -642,6 +644,70 @@ impl WorkQueue {
             .await?;
         tx.commit().await?;
         parse_stats_row(&rows)
+    }
+}
+
+/// Renews one claimed work item until this guard is dropped or the lease is lost.
+#[must_use = "dropping the guard stops lease renewal"]
+pub struct WorkHeartbeatGuard {
+    handle: tokio::task::JoinHandle<()>,
+    lease_lost: Arc<AtomicBool>,
+    cancel: CancellationToken,
+}
+
+impl WorkHeartbeatGuard {
+    pub fn spawn(
+        queue: WorkQueue,
+        item_id: i64,
+        claim_generation: i32,
+        worker_id: String,
+        lease_secs: i32,
+    ) -> Self {
+        let period = Duration::from_secs(lease_secs.max(3) as u64 / 3);
+        let lease_lost = Arc::new(AtomicBool::new(false));
+        let cancel = CancellationToken::new();
+        let lost = Arc::clone(&lease_lost);
+        let token = cancel.clone();
+        let handle = tokio::spawn(async move {
+            let mut ticks = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+            ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                ticks.tick().await;
+                // A database error leaves ownership unknown. Retry at the next tick.
+                if let Ok(false) = queue
+                    .heartbeat(item_id, claim_generation, &worker_id, lease_secs)
+                    .await
+                {
+                    lost.store(true, Ordering::Release);
+                    token.cancel();
+                    return;
+                }
+            }
+        });
+        Self {
+            handle,
+            lease_lost,
+            cancel,
+        }
+    }
+
+    pub fn lease_lost_flag(&self) -> &Arc<AtomicBool> {
+        &self.lease_lost
+    }
+
+    pub fn is_lease_lost(&self) -> bool {
+        self.lease_lost.load(Ordering::Acquire)
+    }
+
+    /// Wakes pending work when the reducer confirms the lease is lost.
+    pub fn cancel_token(&self) -> &CancellationToken {
+        &self.cancel
+    }
+}
+
+impl Drop for WorkHeartbeatGuard {
+    fn drop(&mut self) {
+        self.handle.abort();
     }
 }
 
