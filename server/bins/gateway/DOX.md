@@ -6,19 +6,14 @@ Parent: [server/AGENTS.md](../../AGENTS.md). Canonical Rust server binary `setjo
 
 Historical front-door and per-family qualification details below document how each surface transferred into `bins/gateway/`:
 
-Rust front door (#255). Dispatches by `bins/gateway/route-inventory.json`
-to local Rust, `setjoin-auth`, Go mailserver or Go authserver. OFF entries
-select Go; ON entries select their Rust adapter. The inventory includes
-family F01–F22, slice, method/path, listener, upstream, state and Go source
-provenance; auxiliary listeners are listed but never publicly mounted.
-Reverse-proxies unported requests unchanged
-(streamed bodies, WebSocket tunnel, unbuffered SSE); strips client
-`Forwarded`/`X-Forwarded-*`/`X-Real-IP` and sets its own by the
-`shared/clientip` rules (library default none; the executable starts with Go's
-loopback defaults and refreshes `system_config`, as described below). No
-business logic: `src/routes.rs` installs local adapters only after parity;
-a route that cannot handle a whole request forwards it to Go. Env:
-`src/main.rs`. Socket activation: [DOX.md](../../DOX.md#socket-activation).
+The gateway chooses local Rust adapters or the Rust auth authority using the
+[compiled HTTP registrations](../../crates/edge-contract/DOX.md). The public
+listener preserves method, path and mount precedence. The final catchall owns
+SPA and subtree fallbacks. The `recorded-routes` Cargo feature exposes historical subsets to conformance tests. Production builds use compiled registrations. Request admission retains the adapter's active
+PolicyGate, session and credential requirements. Only recording adapters receive the historical mail upstream in their request context. The direct Rust auth proxy
+supports streamed bodies, upgrades and server-sent events. It replaces
+client-supplied forwarding headers using its configured trusted proxies.
+See [socket activation](../../DOX.md#socket-activation).
 See [route budgets](../../DOX.md#rate-limits-and-threat).
 `WorkerSupervisor` runs periodic jobs through `ScheduleRunner`. A worker-bearing
 process registers the selected `RUST_WORKERS_ON=cron:<task>` entries in
@@ -54,10 +49,9 @@ The HTTP listener accepts HTTP/1.1 (including upgrades) and HTTP/2 prior knowled
 stops acceptance and drains active requests for up to 30 s.
 Native TLS and the live certificate/ticket consumers are wired in #413;
 see [HTTPS runtime](#https-runtime-413) and the [transport contract](../../crates/tls/DOX.md).
-`GATEWAY_ENABLED` defaults true; false bypasses Rust
-adapters, probes and limiting, forwarding all traffic to Go mailserver.
+`GATEWAY_ENABLED` defaults to true. An explicit false value fails startup.
 `--version` prints the Cargo package version without starting the server.
-`GATEWAY_AUTH_UPSTREAM` is required while enabled for unported auth shapes.
+Split deployments route identity traffic to the configured Rust auth upstream.
 Qualified `/auth/*` entries reach the Rust identity process; unported and
 unknown/invalid method requests keep the same proxy identity/streaming rules.
 Exclusive authserver paths outside `/auth/` also dispatch directly;
@@ -78,10 +72,7 @@ the wildcard subtree. `src/auth_admin.rs` (#365) owns `gateway * /auth/admin/`
 `307` -> `/auth/admin/` before auth; subtree requests authenticate as `Scope::Member` via
 `deny::admit` + `deny::native_or_unauthorized`, require live `IDENTITY_WRITE` via
 `setjoin_platform::authority` (writing durable `console.denied` on 403), and return
-Go's bare `404 page not found\n` when authorized. Optional
-`GATEWAY_ROUTE_INVENTORY` loads reviewed JSON instead of the bundled file;
-the executable rejects ON entries absent or OFF in the bundled inventory,
-but accepts turning a bundled ON entry OFF for rollback.
+Go's bare `404 page not found\n` when authorized. The standalone and unified executables reject a nonempty `GATEWAY_ROUTE_INVENTORY` before startup. Unset it to use the compiled routes. The conformance harness can still construct explicit registration subsets for isolated replays.
 `GET /_gateway/metrics` exports Prometheus
 `setjoin_gateway_proxied_to_go_total` and
 `setjoin_gateway_proxied_to_go_by_family_total{family="F01"…"F22"}`
@@ -977,10 +968,9 @@ snapshot; `smtp.env` carries the allow-listed settings (`SMTP_INBOUND_MAX_CONNS`
 `SMTP_TLS_CERT_FILE`/`SMTP_TLS_KEY_FILE` or TLS_CERT/TLS_KEY, and the derived link-protect keys; no master secret, so HS256 auth/device/attachment secrets stay unset and the /link-protect click route and forward un-rewrite use the derived keys). Submission revocation reuses `SessionDenylist::attach_protocol`.
 Contract: [SMTP crate](../../crates/protocols/smtp/DOX.md#submission-and-the-listener-swap-501).
 OIDC OP completion POST (#523, owner-approved security fix 2026-11-05):
-`Inventory::find` maps `POST /auth/oidc/op/complete` onto the census's single
-`GET /auth/oidc/op/complete` registration, so the CSRF-protected bind is served by
-the same owner (rust-auth). The inventory/census is unchanged: frozen Go never
-registered a POST, and the route-inventory guard forbids an extra entry.
+The native auth listener registers both `GET /auth/oidc/op/complete` and
+`POST /auth/oidc/op/complete`. The gateway forwards the CSRF-protected POST
+to the Rust auth owner with its method and query intact.
 
 ## Message REST routes (#469, JMAP1B)
 

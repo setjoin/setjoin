@@ -23,12 +23,6 @@ impl Drop for Process {
         let _ = self.0.wait();
     }
 }
-struct Inventory(std::path::PathBuf);
-impl Drop for Inventory {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
-}
 
 fn admin_token(user: i64) -> String {
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
@@ -52,7 +46,6 @@ fn spawn(
     go: std::net::SocketAddr,
     keys: std::net::SocketAddr,
     db: &Db,
-    inventory: &std::path::Path,
     enabled: bool,
     workers: &[(&str, &str)],
 ) -> Result<Process, BoxError> {
@@ -64,7 +57,14 @@ fn spawn(
         .env("GATEWAY_UPSTREAM", format!("http://{go}"))
         .env("GATEWAY_AUTH_UPSTREAM", format!("http://{go}"))
         .env("GATEWAY_ENABLED", if enabled { "true" } else { "false" })
-        .env("GATEWAY_ROUTE_INVENTORY", inventory)
+        .env(
+            "GATEWAY_ROUTE_INVENTORY",
+            if name == "routes-off" {
+                "retired.json"
+            } else {
+                ""
+            },
+        )
         .env("DB_DSN", db.app_dsn())
         .env("DB_WORKER_DSN", db.worker_dsn())
         .env("DB_DIRECT_DSN", &db.dsn)
@@ -91,10 +91,6 @@ async fn ldap_worker_starts_without_go_workers_off() -> Result<(), BoxError> {
     };
     let go = common::fake_upstream(|_| async { Response::new(full("go")) }).await;
     let keys = common::fake_upstream(|_| async { Response::new(full("{}")) }).await;
-    let inventory = Inventory(
-        std::env::temp_dir().join(format!("gofree-dirsync5-guard-{}.json", std::process::id())),
-    );
-    std::fs::write(&inventory.0, include_str!("../route-inventory.json"))?;
     for (label, go_off) in [("no-go-off", ""), ("go-off", "ldap-sync")] {
         let socket = setjoin_conformance::ports::listener().await;
         let address = socket.local_addr()?;
@@ -105,7 +101,6 @@ async fn ldap_worker_starts_without_go_workers_off() -> Result<(), BoxError> {
             go,
             keys,
             &db,
-            &inventory.0,
             true,
             &[("RUST_WORKERS_ON", "ldap-sync"), ("GO_WORKERS_OFF", go_off)],
         )?;
@@ -190,30 +185,7 @@ async fn bundled_ldap_routes_are_native_and_every_kill_switch_forwards() -> Resu
             let socket = setjoin_conformance::ports::listener().await;
             let address = socket.local_addr()?;
             drop(socket);
-            let inventory = Inventory(std::env::temp_dir().join(format!(
-                "gofree-dirsync5-inventory-{}-{mode}.json",
-                std::process::id()
-            )));
-            let mut config: Value = serde_json::from_str(include_str!("../route-inventory.json"))?;
-            if mode == "routes-off" {
-                for route in config["routes"].as_array_mut().ok_or("routes")? {
-                    if route["family"] == "F02" && route["slice"] == "ldap-runtime" {
-                        route["state"] = "OFF".into();
-                        route["upstream"] = "go-mail".into();
-                    }
-                }
-            }
-            std::fs::write(&inventory.0, config.to_string())?;
-            let mut process = spawn(
-                mode,
-                address,
-                go,
-                keys,
-                &db,
-                &inventory.0,
-                mode != "all-go",
-                &[],
-            )?;
+            let mut process = spawn(mode, address, go, keys, &db, mode != "all-go", &[])?;
             if mode != "native" {
                 let mut exited = None;
                 for _ in 0..500 {

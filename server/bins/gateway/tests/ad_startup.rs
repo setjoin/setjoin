@@ -19,12 +19,6 @@ impl Drop for Process {
         let _ = self.0.wait();
     }
 }
-struct Inventory(std::path::PathBuf);
-impl Drop for Inventory {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
-}
 
 fn spawn(
     label: &str,
@@ -32,7 +26,6 @@ fn spawn(
     go: std::net::SocketAddr,
     keys: std::net::SocketAddr,
     db: &Db,
-    inventory: &std::path::Path,
     workers: &[(&str, &str)],
 ) -> Result<Process, BoxError> {
     let mut command = Command::new(env!("CARGO_BIN_EXE_setjoin-server"));
@@ -43,7 +36,6 @@ fn spawn(
         .env("GATEWAY_UPSTREAM", format!("http://{go}"))
         .env("GATEWAY_AUTH_UPSTREAM", format!("http://{go}"))
         .env("GATEWAY_ENABLED", "true")
-        .env("GATEWAY_ROUTE_INVENTORY", inventory)
         .env("DB_DSN", db.app_dsn())
         .env("DB_WORKER_DSN", db.worker_dsn())
         .env("DB_DIRECT_DSN", &db.dsn)
@@ -70,10 +62,6 @@ async fn ad_workers_start_without_go_off_and_still_require_ad_sync_enabled() -> 
     };
     let go = common::fake_upstream(|_| async { Response::new(common::full("go")) }).await;
     let keys = common::fake_upstream(|_| async { Response::new(common::full("{}")) }).await;
-    let inventory = Inventory(
-        std::env::temp_dir().join(format!("gofree-dirsync6-guard-{}.json", std::process::id())),
-    );
-    std::fs::write(&inventory.0, include_str!("../route-inventory.json"))?;
     // (label, RUST_WORKERS_ON, GO_WORKERS_OFF, AD_SYNC_ENABLED, must run)
     let cases = [
         ("ad-no-go-off", "ad-sync", "", "true", true),
@@ -116,7 +104,7 @@ async fn ad_workers_start_without_go_off_and_still_require_ad_sync_enabled() -> 
         if !ad_enabled.is_empty() {
             env.push(("AD_SYNC_ENABLED", ad_enabled));
         }
-        let mut process = spawn(label, address, go, keys, &db, &inventory.0, &env)?;
+        let mut process = spawn(label, address, go, keys, &db, &env)?;
         let mut bound = false;
         let mut exited = None;
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);

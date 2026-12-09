@@ -247,8 +247,7 @@ async fn run_case(case: &Case, mutant: bool) -> Result<(), common::BoxError> {
             store:Arc::new(S3Store::new(&format!("http://{endpoint}"),"mailblobs","test-access","test-secret")?),
         } }));
         let routes=if recording{RouteTable::proxy_all()}else if mutant{RouteTable::proxy_all().with(IgnoreCondition(adapter))}else{RouteTable::proxy_all().with(adapter)};
-        let gateway=Gateway::new(Config{upstream:oracle.as_ref().map(|o|format!("http://{}",o.address).parse()).transpose()?,trusted_proxies:TrustedProxies::parse("")?,upstream_header_timeout:setjoin_gateway::proxy::DEFAULT_HEADER_TIMEOUT,edge_limit:None},routes)?
-            .with_inventory(include_str!("../route-inventory.json"))?;
+        let gateway=Gateway::new(Config{upstream:oracle.as_ref().map(|o|format!("http://{}",o.address).parse()).transpose()?,trusted_proxies:TrustedProxies::parse("")?,upstream_header_timeout:setjoin_gateway::proxy::DEFAULT_HEADER_TIMEOUT,edge_limit:None},routes)?;
         let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let address=listener.local_addr()?;
         let task=tokio::spawn(gateway.serve(listener));
@@ -546,8 +545,7 @@ async fn cold_small_blob_honors_if_none_match_and_if_modified_since() -> Result<
                     edge_limit: None,
                 },
                 RouteTable::proxy_all().with(adapter),
-            )?
-            .with_inventory(include_str!("../route-inventory.json"))?;
+            )?;
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
             let address = listener.local_addr()?;
             let task = tokio::spawn(gateway.serve(listener));

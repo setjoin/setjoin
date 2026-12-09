@@ -672,8 +672,6 @@ mod basic_tests {
             },
             routes,
         )
-        .unwrap()
-        .with_inventory(setjoin_gateway::inventory::BUNDLED)
         .unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();

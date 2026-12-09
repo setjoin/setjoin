@@ -18,12 +18,6 @@ impl Drop for Process {
         let _ = self.0.wait();
     }
 }
-struct Inventory(std::path::PathBuf);
-impl Drop for Inventory {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
-}
 
 fn spawn(
     label: &str,
@@ -31,7 +25,6 @@ fn spawn(
     go: std::net::SocketAddr,
     keys: std::net::SocketAddr,
     db: &Db,
-    inventory: &std::path::Path,
     workers: &[(&str, &str)],
 ) -> Result<Process, BoxError> {
     let mut command = Command::new(env!("CARGO_BIN_EXE_setjoin-server"));
@@ -42,7 +35,6 @@ fn spawn(
         .env("GATEWAY_UPSTREAM", format!("http://{go}"))
         .env("GATEWAY_AUTH_UPSTREAM", format!("http://{go}"))
         .env("GATEWAY_ENABLED", "true")
-        .env("GATEWAY_ROUTE_INVENTORY", inventory)
         .env("DB_DSN", db.app_dsn())
         .env("DB_WORKER_DSN", db.worker_dsn())
         .env("DB_DIRECT_DSN", &db.dsn)
@@ -69,10 +61,6 @@ async fn identity_source_runtime_starts_without_go_workers_off() -> Result<(), B
     };
     let go = common::fake_upstream(|_| async { Response::new(common::full("go")) }).await;
     let keys = common::fake_upstream(|_| async { Response::new(common::full("{}")) }).await;
-    let inventory = Inventory(
-        std::env::temp_dir().join(format!("gofree-dirsync7-guard-{}.json", std::process::id())),
-    );
-    std::fs::write(&inventory.0, include_str!("../route-inventory.json"))?;
     let cases = [
         ("no-go-off", "identity-source-runtime", ""),
         (
@@ -91,7 +79,7 @@ async fn identity_source_runtime_starts_without_go_workers_off() -> Result<(), B
         let address = socket.local_addr()?;
         drop(socket);
         let env = vec![("RUST_WORKERS_ON", rust_on), ("GO_WORKERS_OFF", go_off)];
-        let mut process = spawn(label, address, go, keys, &db, &inventory.0, &env)?;
+        let mut process = spawn(label, address, go, keys, &db, &env)?;
         let mut bound = false;
         let mut exited = None;
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);

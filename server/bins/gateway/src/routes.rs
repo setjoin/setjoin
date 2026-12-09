@@ -1,17 +1,5 @@
-//! The route table: the one seam where a Rust command takes over a request.
-//!
-//! Requests assigned to local Rust by the inventory are matched in order;
-//! the first route whose [`Intercept::matches`] returns true handles it, and anything
-//! unmatched is reverse-proxied to Go unchanged. The default table
-//! ([`RouteTable::proxy_all`]) is empty, so the gateway has no business
-//! logic of its own (#220).
-//!
-//! ARCH-029 supersedes ARCH-026/027's rollout defaults: a route enters after
-//! parity and defaults ON with a kill switch. The pilot retains its existing
-//! command-level flags. A route that decides,
-//! after inspecting the request, that it cannot handle it completely must
-//! hand the whole request to Go through [`RequestContext::upstream`] — never
-//! answer part of it.
+//! Ordered Rust adapters for HTTP requests owned by the gateway. The first matching
+//! registration handles a concrete route; a structural subtree selects the final catchall.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -20,6 +8,7 @@ use std::sync::Arc;
 use hyper::{Request, Response};
 
 use crate::forwarded::ClientIdentity;
+#[cfg(any(test, feature = "recorded-routes"))]
 use crate::proxy::Upstream;
 use crate::Body;
 
@@ -42,7 +31,8 @@ pub(crate) fn with_admin_worker(
 pub struct RequestContext {
     /// Client identity resolved through the trusted-proxy rules.
     pub identity: ClientIdentity,
-    /// The Go upstream, for routes that decline after inspecting the body.
+    /// Upstream supplied by an explicit recording adapter.
+    #[cfg(any(test, feature = "recorded-routes"))]
     pub upstream: Upstream,
 }
 

@@ -206,8 +206,7 @@ async fn admin_switches_list_and_update_cover_registry() -> Result<(), common::B
                 edge_limit: None,
             },
             RouteTable::proxy_all().with(route),
-        )?
-        .with_inventory(setjoin_gateway::inventory::BUNDLED)?;
+        )?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
         let srv = tokio::spawn(gateway.serve(listener));

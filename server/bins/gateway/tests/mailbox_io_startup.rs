@@ -20,12 +20,6 @@ impl Drop for Process {
         let _ = self.0.wait();
     }
 }
-struct Inventory(std::path::PathBuf);
-impl Drop for Inventory {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
-}
 #[tokio::test]
 async fn bundled_mailbox_import_export_are_native_and_both_kill_switches_forward(
 ) -> Result<(), BoxError> {
@@ -78,27 +72,11 @@ async fn bundled_mailbox_import_export_are_native_and_both_kill_switches_forward
             let socket = setjoin_conformance::ports::listener().await;
             let address = socket.local_addr()?;
             drop(socket);
-            let inventory = Inventory(std::env::temp_dir().join(format!(
-                "gofree-mbox5-inventory-{}-{mode}.json",
-                std::process::id()
-            )));
-            let mut config: serde_json::Value =
-                serde_json::from_str(include_str!("../route-inventory.json"))?;
-            if mode == "routes-off" {
-                for route in config["routes"].as_array_mut().ok_or("routes")? {
-                    if route["family"] == "F05" {
-                        route["state"] = "OFF".into();
-                        route["upstream"] = "go-mail".into();
-                    }
-                }
-            }
-            std::fs::write(&inventory.0, config.to_string())?;
             if let Ok(path) = std::env::var("GOFREE_RESOURCE_LEDGER") {
                 use std::io::Write;
                 writeln!(
                     std::fs::OpenOptions::new().append(true).open(path)?,
-                    "Planned owned gofree-mbox5-gateway-{mode}; temporary inventory {}",
-                    inventory.0.display()
+                    "Planned owned gofree-mbox5-gateway-{mode}"
                 )?;
             }
             let mut process = Process(
@@ -112,7 +90,14 @@ async fn bundled_mailbox_import_export_are_native_and_both_kill_switches_forward
                         "GATEWAY_ENABLED",
                         if mode == "all-go" { "false" } else { "true" },
                     )
-                    .env("GATEWAY_ROUTE_INVENTORY", &inventory.0)
+                    .env(
+                        "GATEWAY_ROUTE_INVENTORY",
+                        if mode == "routes-off" {
+                            "retired.json"
+                        } else {
+                            ""
+                        },
+                    )
                     .env("DB_DSN", db.app_dsn())
                     .env("DB_WORKER_DSN", db.worker_dsn())
                     .env("DB_DIRECT_DSN", &db.dsn)

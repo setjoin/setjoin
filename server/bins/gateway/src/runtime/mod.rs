@@ -32,7 +32,6 @@ pub struct RuntimeOptions {
     pub activated: Activated,
     pub sd_notify: SdNotify,
     pub shutdown: CancellationToken,
-    pub allow_route_inventory_env: bool,
     /// Permit reading `JWT_SECRET` / `SM2_PRIVATE_KEY_FILE` in legacy JWKS mode.
     /// Set to `false` on non-`auth` `setjoind` nodes (#543).
     pub allow_private_keys: bool,
@@ -72,7 +71,6 @@ impl RuntimeOptions {
             activated,
             sd_notify,
             shutdown: CancellationToken::new(),
-            allow_route_inventory_env: true,
             allow_private_keys: true,
             shared_threat_gate: None,
             reload_auth_on_sighup: false,
@@ -100,6 +98,10 @@ pub fn run_legacy_cli() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     let sd_notify = SdNotify::from_env_and_scrub();
+    if let Some(error) = crate::inventory::override_error_from_env() {
+        eprintln!("setjoin-gateway: {error}");
+        return ExitCode::FAILURE;
+    }
     if let Some(err) = crate::acme::retirement_error_from_env() {
         eprintln!("setjoin-gateway: {err}");
         return ExitCode::FAILURE;
@@ -260,24 +262,6 @@ pub async fn run_with_options(
     if let Some(err) = crate::acme::retirement_error_from_env() {
         return Err(err);
     }
-    let route_inventory = match std::env::var("GATEWAY_ROUTE_INVENTORY") {
-        Ok(path) if !options.allow_route_inventory_env && !path.is_empty() => {
-            return Err(
-                "GATEWAY_ROUTE_INVENTORY is retired in setjoind; unified routing is always active"
-                    .into(),
-            );
-        }
-        Ok(path) if options.allow_route_inventory_env && subsystems.http => {
-            let json = std::fs::read_to_string(path)
-                .map_err(|e| format!("GATEWAY_ROUTE_INVENTORY: {e}"))?;
-            let candidate = crate::inventory::Inventory::parse(&json)?;
-            let qualified = crate::inventory::Inventory::parse(crate::inventory::BUNDLED)?;
-            candidate.require_qualified(&qualified)?;
-            Some(candidate)
-        }
-        _ => None,
-    };
-
     let mut reload_signal = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
         .map_err(|e| format!("SIGHUP registration: {e}"))?;
     let mut settings = configuration.startup_settings();
@@ -1023,6 +1007,7 @@ pub async fn run_with_options(
         }
 
         let config = Config {
+            #[cfg(any(test, feature = "recorded-routes"))]
             upstream: None,
             trusted_proxies: TrustedProxies::parse(&trusted)
                 .map_err(|e| format!("GATEWAY_TRUSTED_PROXIES: {e}"))?,
@@ -1071,9 +1056,6 @@ pub async fn run_with_options(
                 gateway = gateway
                     .with_rust_auth_upstream(auth.parse().map_err(|e| format!("{var}: {e}"))?)?;
             }
-        }
-        if let Some(inventory) = route_inventory {
-            gateway = gateway.with_parsed_inventory(inventory);
         }
         gateway_opt = Some(gateway);
     }

@@ -529,7 +529,6 @@ pub async fn verify_routing_and_guest() -> Result<(), BoxError> {
             },
             table,
         )?
-        .with_inventory(setjoin_gateway::inventory::BUNDLED)?
         .with_rust_auth_upstream(format!("http://{rust_auth}").parse()?)?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;

@@ -113,7 +113,7 @@
     },
     "server/bins/gateway/src/catchall.rs": {
       "unwrap": 0,
-      "expect": 3,
+      "expect": 2,
       "panic": 0
     },
     "server/bins/gateway/src/chat.rs": {
@@ -262,11 +262,6 @@
       "panic": 0
     },
     "server/bins/gateway/src/jmap/hub.rs": {
-      "unwrap": 0,
-      "expect": 1,
-      "panic": 0
-    },
-    "server/bins/gateway/src/jmap/limit.rs": {
       "unwrap": 0,
       "expect": 1,
       "panic": 0

@@ -1,15 +1,30 @@
-//! Reviewed HTTP transfer inventory. ON selects a Rust adapter; OFF selects Go.
-//! The pilot adapter still owns its existing body-level flags and decline path.
+//! Native gateway route view and the compatibility loader for recorded test subsets.
 
 use hyper::Method;
+#[cfg(any(test, feature = "recorded-routes"))]
 use serde_json::Value;
+pub use setjoin_edge_contract::routes::Target;
+use setjoin_edge_contract::routes::{match_score, method_score, Mount, ROUTE_GROUPS};
+pub(crate) use setjoin_edge_contract::routes::path_score;
+pub(crate) use setjoin_http_wire::query::unescape_percent as unescape;
+#[cfg(any(test, feature = "recorded-routes"))]
 use std::collections::HashSet;
+use std::sync::{Arc, LazyLock};
 
+/// Both executables refuse obsolete operator configuration before loading services.
+pub fn override_error_from_env() -> Option<&'static str> {
+    std::env::var_os("GATEWAY_ROUTE_INVENTORY")
+        .is_some_and(|value| !value.is_empty())
+        .then_some("GATEWAY_ROUTE_INVENTORY is retired; unset it to use native HTTP routes")
+}
+
+#[cfg(any(test, feature = "recorded-routes"))]
 pub const BUNDLED: &str = include_str!("../route-inventory.json");
 
 /// Registrations Go pins at the root that its `/api` mount also serves (`StripPrefix`): a
 /// native gateway row claims both spellings, and a subtree row its bare spelling (the mux's
 /// redirect), so neither reaches Go (#363, #364, #365, #410).
+#[cfg(any(test, feature = "recorded-routes"))]
 const PINNED_AND_MOUNTED: [&str; 7] = [
     "/setup/status",
     "/terms/pending",
@@ -20,18 +35,14 @@ const PINNED_AND_MOUNTED: [&str; 7] = [
     "/rtc/",
 ];
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Target {
-    LocalRust,
-    RustAuth,
-}
-
+#[derive(Clone)]
 pub struct Route {
     listener: String,
     method: String,
     pub(crate) path: String,
     outer: bool,
-    _slice: String,
+    mount: Mount,
+    api_pattern: Option<String>,
     pub family: usize,
     pub target: Target,
 }
@@ -39,6 +50,31 @@ pub struct Route {
 pub struct Inventory(Vec<Route>);
 
 impl Inventory {
+    /// All production listeners and fallback handlers use the same immutable registrations.
+    pub fn native() -> Arc<Self> {
+        static NATIVE: LazyLock<Arc<Inventory>> = LazyLock::new(|| {
+            let mut routes = Vec::new();
+            for group in ROUTE_GROUPS {
+                for &(method, path) in group.registrations {
+                    routes.push(Route {
+                        listener: group.listener.into(),
+                        method: method.into(),
+                        path: path.into(),
+                        outer: group.outer,
+                        mount: group.mount,
+                        api_pattern: (group.mount == Mount::Api).then(|| format!("/api{path}")),
+                        family: group.family,
+                        target: group.target,
+                    });
+                }
+            }
+            Arc::new(Inventory(routes))
+        });
+        Arc::clone(&NATIVE)
+    }
+
+    /// Read a legacy subset for explicit recording and conformance harnesses.
+    #[cfg(any(test, feature = "recorded-routes"))]
     pub fn parse(json: &str) -> Result<Self, String> {
         let data: Value = serde_json::from_str(json).map_err(|e| e.to_string())?;
         if data["version"] != 1 {
@@ -88,7 +124,10 @@ impl Inventory {
                 "go-mail" if !on && listener == "fedharness" => continue,
                 _ => return Err("invalid inventory upstream/state".into()),
             };
+            let mount = fixture_mount(listener, family, path, target);
             routes.push(Route {
+                mount,
+                api_pattern: (mount == Mount::Api).then(|| format!("/api{path}")),
                 listener: listener.into(),
                 method: method.into(),
                 path: path.into(),
@@ -97,40 +136,48 @@ impl Inventory {
                         .iter()
                         .any(|s| s.as_str().is_some_and(|s| s.contains("cmd/mailserverd/")))
                 }),
-                _slice: field("slice")?.into(),
                 family,
                 target,
             });
         }
+        // Frozen recordings select an owner by its historical registration. Add
+        // that owner's native operation only when the subset actually includes it.
+        for (listener, owner_path, method, path) in [
+            (
+                "auth",
+                "/auth/oidc/op/complete",
+                "POST",
+                "/auth/oidc/op/complete",
+            ),
+            (
+                "gateway",
+                "/chat/channels/{id}/messages/since",
+                "GET",
+                "/chat/channels/{id}/changes",
+            ),
+        ] {
+            if let Some(owner) = routes
+                .iter()
+                .find(|r| r.listener == listener && r.method == "GET" && r.path == owner_path)
+            {
+                if !routes
+                    .iter()
+                    .any(|r| r.listener == listener && r.method == method && r.path == path)
+                {
+                    routes.push(Route {
+                        method: method.into(),
+                        path: path.into(),
+                        api_pattern: (owner.mount == Mount::Api).then(|| format!("/api{path}")),
+                        ..owner.clone()
+                    });
+                }
+            }
+        }
         Ok(Self(routes))
     }
 
-    /// A deployment override may turn a qualified entry off, but cannot
-    /// promote an entry that was not qualified in the bundled inventory.
-    pub fn require_qualified(&self, qualified: &Self) -> Result<(), String> {
-        for route in &self.0 {
-            if !matches!(route.target, Target::LocalRust | Target::RustAuth) {
-                continue;
-            }
-            let approved = qualified.0.iter().any(|entry| {
-                entry.listener == route.listener
-                    && entry.method == route.method
-                    && entry.path == route.path
-                    && entry.family == route.family
-                    && entry.target == route.target
-            });
-            if !approved {
-                return Err(format!(
-                    "unqualified ON route in custom inventory: {} {} {}",
-                    route.listener, route.method, route.path
-                ));
-            }
-        }
-        Ok(())
-    }
-
     pub(crate) fn is_pinned_and_mounted(route: &Route) -> bool {
-        route.listener == "gateway" && PINNED_AND_MOUNTED.contains(&route.path.as_str())
+        route.mount.dual()
     }
 
     /// The wildcard-method SPA/mux subtree rows (`/`, `/api/`, `/chat/`, `/drive/`,
@@ -156,17 +203,7 @@ impl Inventory {
             .iter()
             .filter(|r| self.in_mux(r, inner))
             .filter_map(|r| {
-                let m = if r.method == method.as_str() {
-                    2
-                } else if *method == Method::HEAD && r.method == "GET" {
-                    1
-                } else if r.method == "*" {
-                    0
-                } else {
-                    return None;
-                };
-                let mut score = path_score(&r.path, path)?;
-                score.push(m);
+                let score = match_score(&r.method, &r.path, method.as_str(), path)?;
                 Some((score, r))
             })
             .max_by(|a, b| a.0.cmp(&b.0))
@@ -216,35 +253,12 @@ impl Inventory {
     /// Match Go's method, segment wildcard, subtree and GET→HEAD semantics.
     /// Auxiliary listeners never become routes on the public front door.
     pub fn find(&self, method: &Method, path: &str) -> Option<&Route> {
-        // #523 (owner-approved security fix): Rust binds an OP authorization
-        // request through a CSRF-protected POST that frozen Go never registered.
-        // It is served by the GET registration's owner; the census stays Go's.
-        let method = if method == Method::POST && path == "/auth/oidc/op/complete" {
-            &Method::GET
-        } else {
-            method
-        };
-        // #553 (Wave 2.6): Rust serves GET/HEAD /api/chat/channels/{id}/changes
-        // through ChannelRoute alongside GET /chat/channels/{id}/messages/since;
-        // keep the frozen Go census in route-inventory.json untouched while
-        // routing the delta-journal endpoint to the same F12 owner.
-        let path_alias;
-        let path = if matches!(*method, Method::GET | Method::HEAD)
-            && path_score("/api/chat/channels/{id}/changes", path).is_some()
-        {
-            if let Some(prefix) = path.strip_suffix("/changes") {
-                path_alias = format!("{prefix}/messages/since");
-                path_alias.as_str()
-            } else {
-                path
-            }
-        } else {
-            path
-        };
+        let auth_path = crate::unmatched::is_auth_path(path);
+        let public_listener = self.0.iter().any(|r| r.listener == "gateway");
         self.0
             .iter()
             .filter_map(|route| {
-                if crate::unmatched::is_auth_path(path) && route.family != 21 {
+                if auth_path && route.family != 21 {
                     return None;
                 }
                 if route.listener != "gateway" && route.listener != "auth" {
@@ -253,95 +267,14 @@ impl Inventory {
                 // Auth's /admin/reload belongs to its direct listener. An
                 // auth-only recording/replay inventory must still select it;
                 // with a gateway listener, preserve the public /api alias.
-                if route.listener == "auth"
-                    && route.path == "/admin/reload"
-                    && self.0.iter().any(|r| r.listener == "gateway")
-                {
+                if route.listener == "auth" && route.path == "/admin/reload" && public_listener {
                     return None;
                 }
-                let method_score = if route.method == method.as_str() {
-                    2
-                } else if method == Method::HEAD && route.method == "GET" {
-                    1
-                } else if route.method == "*" {
-                    0
-                } else {
-                    return None;
-                };
-                // Go mounts non-pinned F10/F11/F12/F13/F14/F15/F16 handlers at /api. Bare GETs
-                // belong to the SPA; bare mutations use Go's 308 alias. F10
-                // F01/F11/F12/F14 rollback retain their external paths and family counters.
-                // F15/F16's OFF census stays at registration paths.
-                let mounted_api = route.listener == "gateway"
-                    && (matches!(
-                        route.family,
-                        1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 19 | 20
-                    ) || (route.family == 22
-                        && (route.path == "/telemetry"
-                            || route.path.starts_with("/v1/agent/")
-                            || route.path.starts_with("/admin/agent/")))
-                        || (route.family == 18 && (route.path == "/mail/attachment-transfer-token" || route.path.starts_with("/messages/"))))
-                    // Go pins the public link-protect click at the root. The
-                    // LocalRust fallback below must not remount it under /api.
-                    && !(route.family == 6 && route.path == "/link-protect")
-                    // F13's SFU signal proxy stays at the root even when ON.
-                    && !(route.family == 13 && route.path.starts_with("/rtc"))
-                    // DAV roots stay pinned even when the LocalRust fallback below applies.
-                    && !(route.family == 17
-                        && (route.path.starts_with("/caldav") || route.path.starts_with("/carddav")))
-                    && !route.path.starts_with("/scim/")
-                    && !route.path.starts_with("/mail-attachment/")
-                    && !route.path.starts_with("/approvals/email/")
-                    && route.path != "/mcp"
-                    && (route.family == 1
-                        || route.family == 2
-                        // F03: every Conditional access console route mounts at /api.
-                        || route.family == 3
-                        // F04: all Compliance console routes mount at /api.
-                        || route.family == 4
-                        // F05: every registration is an /admin console route mounted at /api.
-                        || route.family == 5
-                        // F07: both admin and end-user JSON registrations mount at /api,
-                        // including when rolled back to Go.
-                        || route.family == 7
-                        // F06: every registration mounts at /api except the unauthenticated
-                        // `/link-protect` click handler, which Go pins at the root.
-                        || (route.family == 6 && route.path != "/link-protect")
-                        // F08: the admin console mounts at /api; /setup, /updates, /terms and
-                        // the `.well-known` ACME root are pinned in Go and stay at the root.
-                        || (route.family == 8 && route.path.starts_with("/admin/"))
-                        // F19: every `/settings/*` and `/user/*` registration mounts at /api.
-                        // F18 message REST actions use Go's API mux; JMAP itself stays pinned.
-                        || (route.family == 18 && route.path.starts_with("/messages/"))
-                        || route.family == 19
-                        || route.family == 9
-                        || route.family == 10
-                        || route.family == 20
-                        || route.path == "/telemetry"
-                        || route.path.starts_with("/v1/agent/")
-                        || route.path.starts_with("/admin/agent/")
-                        || (route.family == 18 && route.path == "/mail/attachment-transfer-token")
-                        || route.family == 11
-                        || route.family == 12
-                        // F17: calendar, booking and contacts mount at /api; the DAV
-                        // protocol roots stay pinned at /caldav and /carddav.
-                        || (route.family == 17
-                            && !route.path.starts_with("/caldav")
-                            && !route.path.starts_with("/carddav"))
-                        // F13: every registration but the SFU `/rtc` proxy mounts at /api.
-                        || (route.family == 13 && !route.path.starts_with("/rtc"))
-                        || (route.family == 14
-                            && (route.path.contains("/sharing")
-                                || route.path.starts_with("/drive")))
-                        || route.target == Target::LocalRust);
-                let both = route.listener == "gateway"
-                    && matches!(route.target, Target::LocalRust | Target::RustAuth)
-                    && PINNED_AND_MOUNTED.contains(&route.path.as_str());
-                let external = (mounted_api && !both).then(|| format!("/api{}", route.path));
-                let pattern = external.as_deref().unwrap_or(&route.path);
+                let method_score = method_score(&route.method, method.as_str())?;
+                let pattern = route.api_pattern.as_deref().unwrap_or(&route.path);
                 let mut score = match path_score(pattern, path) {
                     Some(score) => score,
-                    None if both => {
+                    None if route.mount.dual() => {
                         // The literal /api mount only: an escaped `a%70i` fails StripPrefix.
                         let rest = path
                             .strip_prefix("/api")
@@ -360,15 +293,11 @@ impl Inventory {
                 score.push(method_score);
                 // A literal /api registration beats a mounted API route,
                 // matching buildRootDispatch's unstripped lookup.
-                score.push(u8::from(!mounted_api));
+                score.push(u8::from(!route.mount.api_primary()));
                 // Auth's real /auth route wins over a proxy stub. On shared
                 // paths (health, discovery, admin reload), preserve gateway
                 // ownership; exclusive auth paths still beat its SPA subtree.
-                let preferred = if crate::unmatched::is_auth_path(path) {
-                    "auth"
-                } else {
-                    "gateway"
-                };
+                let preferred = if auth_path { "auth" } else { "gateway" };
                 score.push(u8::from(route.listener == preferred));
                 Some((score, route))
             })
@@ -377,48 +306,235 @@ impl Inventory {
     }
 }
 
-pub(crate) use setjoin_http_wire::query::unescape_percent as unescape;
-
-pub(crate) fn path_score(pattern: &str, path: &str) -> Option<Vec<u8>> {
-    // CONNECT authority form has an empty URL path; Go's root fallback still owns it.
-    if pattern == "/" && path.is_empty() {
-        return Some(vec![0]);
+/// Compatibility for selected legacy recording rows, including synthetic test routes.
+#[cfg(any(test, feature = "recorded-routes"))]
+fn fixture_mount(listener: &str, family: usize, path: &str, target: Target) -> Mount {
+    if listener != "gateway" {
+        return Mount::Root;
     }
-    let want: Vec<_> = pattern.split('/').skip(1).collect();
-    let got: Vec<_> = path.split('/').skip(1).collect();
-    let mut score = Vec::new();
-    for (i, part) in want.iter().enumerate() {
-        if (part.is_empty() && i == want.len() - 1) || part.ends_with("...}") {
-            if i >= got.len() {
-                return None;
+    let agent_or_telemetry =
+        path == "/telemetry" || path.starts_with("/v1/agent/") || path.starts_with("/admin/agent/");
+    let root_only = path.starts_with("/scim/")
+        || path.starts_with("/mail-attachment/")
+        || path.starts_with("/approvals/email/")
+        || path == "/mcp";
+    let mounted_api = !root_only
+        && match family {
+            6 => path != "/link-protect",
+            8 => target == Target::LocalRust || path.starts_with("/admin/") || agent_or_telemetry,
+            13 => !path.starts_with("/rtc"),
+            14 => {
+                target == Target::LocalRust
+                    || path.contains("/sharing")
+                    || path.starts_with("/drive")
+                    || agent_or_telemetry
             }
-            score.push(0);
-            return Some(score);
-        }
-        let value = got.get(i)?;
-        if *part == "{$}" {
-            if !value.is_empty() {
-                return None;
-            }
-            score.push(3);
-        } else if part.starts_with('{') && part.ends_with('}') {
-            if value.is_empty() {
-                return None;
-            }
-            score.push(1);
-        } else {
-            if unescape(part) != unescape(value) {
-                return None;
-            }
-            score.push(2);
-        }
+            17 => !path.starts_with("/caldav") && !path.starts_with("/carddav"),
+            18 => path == "/mail/attachment-transfer-token" || path.starts_with("/messages/"),
+            22 => agent_or_telemetry,
+            1..=5 | 7 | 9..=12 | 15 | 16 | 19 | 20 => true,
+            _ => false,
+        };
+    let both = PINNED_AND_MOUNTED.contains(&path);
+    match (both, mounted_api) {
+        (false, false) => Mount::Root,
+        (false, true) => Mount::Api,
+        (true, false) => Mount::DualRoot,
+        (true, true) => Mount::DualApi,
     }
-    (want.len() == got.len()).then_some(score)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_registrations_cover_each_recorded_listener_and_its_middleware() {
+        use setjoin_edge_contract::routes::{registrations, RouteLimit};
+        use std::collections::BTreeMap;
+
+        let historical = Inventory::parse(BUNDLED).expect("historical registrations");
+        let key = |r: &Route| (r.listener.clone(), r.method.clone(), r.path.clone());
+        let historical: BTreeMap<_, _> = historical
+            .0
+            .iter()
+            .filter(|r| matches!(r.listener.as_str(), "gateway" | "auth"))
+            .map(|r| (key(r), (r.family, r.target, r.outer, r.mount)))
+            .collect();
+        let mut native = BTreeMap::new();
+        let mut shapes = HashSet::new();
+        let mut new_policies = HashSet::new();
+        let mut policies = BTreeMap::new();
+        let census_name = |limit| match limit {
+            RouteLimit::BookingWrite => "bookingWriteLimit",
+            RouteLimit::Admin => "adminLimit",
+            RouteLimit::Auth => "authLimit",
+            RouteLimit::BookingRead => "bookingReadLimit",
+            RouteLimit::MeetGuestRead => "meetGuestReadLimit",
+            RouteLimit::MeetGuestWrite => "meetGuestWriteLimit",
+            RouteLimit::Setup => "setupLimit",
+            RouteLimit::Recovery => "recoveryLimit",
+            RouteLimit::Telemetry => "telemetryLimit",
+            RouteLimit::LinkProtect => "linkProtectLimit",
+        };
+        for (group, method, path) in registrations() {
+            let key = (
+                group.listener.to_owned(),
+                method.to_owned(),
+                path.to_owned(),
+            );
+            let shape = path
+                .split('/')
+                .map(|part| {
+                    if part.ends_with("...}") {
+                        "{...}"
+                    } else if part.starts_with('{') && part != "{$}" {
+                        "{}"
+                    } else {
+                        part
+                    }
+                })
+                .collect::<Vec<_>>();
+            assert!(
+                shapes.insert((group.listener, method, shape)),
+                "ambiguous {} {method} {path}",
+                group.listener
+            );
+            if !historical.contains_key(&key) {
+                let api_path = format!("/api{path}");
+                assert!(
+                    setjoin_edge_contract::CONTRACTED_OPERATIONS
+                        .iter()
+                        .any(|&(verb, pattern)| {
+                            verb == method
+                                && (pattern == path
+                                    || (group.mount.api_primary() || group.mount.dual())
+                                        && pattern == api_path)
+                        }),
+                    "new {} {method} {path} needs an EdgeContract operation",
+                    group.listener
+                );
+                if group.listener == "gateway" {
+                    new_policies.insert(if method == "*" {
+                        path.to_owned()
+                    } else {
+                        format!("{method} {path}")
+                    });
+                }
+            }
+            assert!(
+                native
+                    .insert(key, (group.family, group.target, group.outer, group.mount))
+                    .is_none(),
+                "duplicate registration: {} {method} {path}",
+                group.listener
+            );
+            if let Some(policy) = group.middleware {
+                assert_eq!(group.listener, "gateway");
+                let key = if method == "*" {
+                    path.to_owned()
+                } else {
+                    format!("{method} {path}")
+                };
+                assert!(policies
+                    .insert(key, (policy.session, policy.limiter.map(census_name)))
+                    .is_none());
+            }
+        }
+        for (key, recorded) in historical {
+            assert_eq!(
+                native.get(&key),
+                Some(&recorded),
+                "recorded registration {key:?}"
+            );
+        }
+        let recorded: BTreeMap<_, _> = include_str!("../data/route_inventory.golden")
+            .lines()
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .map(|l| {
+                let (pattern, chain) = l.split_once('\t').expect("recorded middleware chain");
+                let first = chain.split(" > ").next().expect("first middleware");
+                (
+                    pattern.to_owned(),
+                    (
+                        chain.split(" > ").any(|step| step == "requireAuth"),
+                        first.ends_with("Limit").then_some(first),
+                    ),
+                )
+            })
+            .collect();
+        policies.retain(|pattern, _| !new_policies.contains(pattern));
+        assert_eq!(policies, recorded);
+    }
+
+    #[test]
+    fn contracted_http_operations_have_a_concrete_native_owner() {
+        let catalog = Inventory::native();
+        for &(method, path) in setjoin_edge_contract::CONTRACTED_OPERATIONS {
+            // These exact front-door probes run before route dispatch.
+            if matches!(path, "/_gateway/healthz" | "/healthz") {
+                continue;
+            }
+            let request = path
+                .split('/')
+                .map(|segment| {
+                    if segment.starts_with('{') {
+                        "7"
+                    } else {
+                        segment
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("/");
+            let method = Method::from_bytes(method.as_bytes()).expect("HTTP contract method");
+            let route = catalog.find(&method, &request).expect(path);
+            assert!(
+                !Inventory::is_subtree_row(route),
+                "{method} {path} selected {}",
+                route.path
+            );
+        }
+    }
+
+    #[test]
+    fn rust_routes_have_their_own_registration_and_allowed_methods() {
+        let inventory = Inventory::native();
+        for (method, path, pattern, owner) in [
+            (
+                Method::POST,
+                "/auth/oidc/op/complete",
+                "/auth/oidc/op/complete",
+                Target::RustAuth,
+            ),
+            (
+                Method::GET,
+                "/api/chat/channels/7/changes",
+                "/chat/channels/{id}/changes",
+                Target::LocalRust,
+            ),
+            (
+                Method::HEAD,
+                "/api/chat/channels/7/changes",
+                "/chat/channels/{id}/changes",
+                Target::LocalRust,
+            ),
+        ] {
+            let route = inventory.find(&method, path).expect(path);
+            assert_eq!(
+                route.method.as_str(),
+                if method == Method::HEAD {
+                    "GET"
+                } else {
+                    method.as_str()
+                }
+            );
+            assert_eq!((route.path.as_str(), route.target), (pattern, owner));
+        }
+        assert_eq!(
+            inventory.go_allowed("/chat/channels/7/changes", Some(12)),
+            "GET, HEAD"
+        );
+    }
 
     #[test]
     fn pinned_and_mounted_routes_claim_root_and_api_mount() {

@@ -58,18 +58,23 @@ fn workers_standalone_binds_no_listeners_and_drains_cleanly() {
 
 #[test]
 fn no_database_public_http_ignores_unused_pool_size() {
-    let tmp = tempfile::tempdir().unwrap();
-    let (notify_path, socket) = common::bind_notify_socket(tmp.path());
-    let mut cmd = Command::new(common::setjoind_bin());
-    cmd.env_clear()
-        .arg("--subsystems=http")
-        .env("NOTIFY_SOCKET", notify_path)
-        .env("GATEWAY_LISTEN", common::free_addr().to_string())
-        .env("GATEWAY_DB_POOL", "unused");
-    let mut proc = common::OwnedChild::spawn(&mut cmd);
-    common::wait_notify(&socket, &mut proc, "READY=1", Duration::from_secs(10));
-    proc.send_sigterm();
-    assert!(proc.wait_exit(Duration::from_secs(10)).unwrap().success());
+    for override_value in [None, Some("")] {
+        let tmp = tempfile::tempdir().unwrap();
+        let (notify_path, socket) = common::bind_notify_socket(tmp.path());
+        let mut cmd = Command::new(common::setjoind_bin());
+        cmd.env_clear()
+            .arg("--subsystems=http")
+            .env("NOTIFY_SOCKET", notify_path)
+            .env("GATEWAY_LISTEN", common::free_addr().to_string())
+            .env("GATEWAY_DB_POOL", "unused");
+        if let Some(value) = override_value {
+            cmd.env("GATEWAY_ROUTE_INVENTORY", value);
+        }
+        let mut proc = common::OwnedChild::spawn(&mut cmd);
+        common::wait_notify(&socket, &mut proc, "READY=1", Duration::from_secs(10));
+        proc.send_sigterm();
+        assert!(proc.wait_exit(Duration::from_secs(10)).unwrap().success());
+    }
 }
 
 #[test]

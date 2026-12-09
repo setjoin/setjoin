@@ -22,12 +22,6 @@ impl Drop for Process {
         let _ = self.0.wait();
     }
 }
-struct Inventory(std::path::PathBuf);
-impl Drop for Inventory {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
-}
 const ROUTES: [(&str, &str); 12] = [
     ("GET", "/scim/v2/Users"),
     ("POST", "/scim/v2/Users"),
@@ -74,27 +68,11 @@ async fn bundled_scim_is_native_and_every_kill_switch_forwards() -> Result<(), B
         let socket = setjoin_conformance::ports::listener().await;
         let address = socket.local_addr()?;
         drop(socket);
-        let inventory = Inventory(std::env::temp_dir().join(format!(
-            "gofree-dirsync3-inventory-{}-{mode}.json",
-            std::process::id()
-        )));
-        let mut config: serde_json::Value =
-            serde_json::from_str(include_str!("../route-inventory.json"))?;
-        if mode == "routes-off" {
-            for route in config["routes"].as_array_mut().ok_or("routes")? {
-                if route["family"] == "F02" && route["slice"] == "scim" {
-                    route["state"] = "OFF".into();
-                    route["upstream"] = "go-mail".into();
-                }
-            }
-        }
-        std::fs::write(&inventory.0, config.to_string())?;
         if let Ok(path) = std::env::var("GOFREE_RESOURCE_LEDGER") {
             use std::io::Write;
             writeln!(
                 std::fs::OpenOptions::new().append(true).open(path)?,
-                "Planned owned gofree-dirsync3-gateway-{mode}; temporary inventory {}",
-                inventory.0.display()
+                "Planned owned gofree-dirsync3-gateway-{mode}"
             )?;
         }
         let mut process = Process(
@@ -108,7 +86,14 @@ async fn bundled_scim_is_native_and_every_kill_switch_forwards() -> Result<(), B
                     "GATEWAY_ENABLED",
                     if mode == "all-go" { "false" } else { "true" },
                 )
-                .env("GATEWAY_ROUTE_INVENTORY", &inventory.0)
+                .env(
+                    "GATEWAY_ROUTE_INVENTORY",
+                    if mode == "routes-off" {
+                        "retired.json"
+                    } else {
+                        ""
+                    },
+                )
                 .env(
                     "SCIM_ENABLED",
                     if mode == "scim-disabled" {

@@ -1,4 +1,4 @@
-//! Reverse proxy to the Go upstream.
+//! HTTP reverse proxy to the configured upstream.
 //!
 //! End-to-end request and response parts (method, path, query, `Host`,
 //! headers, body, status) pass through unchanged; bodies stream in both
@@ -36,7 +36,7 @@ const HOP_BY_HOP: [&str; 8] = [
 /// take longer to start, so waiting past it only holds the client.
 pub const DEFAULT_HEADER_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// Handle to the Go upstream; cheap to clone.
+/// Handle to the configured upstream. Clones share the connection pool.
 #[derive(Clone)]
 pub struct Upstream {
     base: Option<Uri>,
@@ -58,7 +58,8 @@ impl Upstream {
         Ok(Self::with_base(Some(base)))
     }
 
-    /// Disable proxying: a declined or unclaimed request gets a 502.
+    /// An offline recording has no destination and returns 502 on forwarding.
+    #[cfg(any(test, feature = "recorded-routes"))]
     pub fn disabled() -> Self {
         Self::with_base(None)
     }
