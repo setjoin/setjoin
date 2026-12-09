@@ -121,12 +121,9 @@ The MAM slice (#311) also defaults ON through this adapter after its recorded or
 
 ## Drain workers (#408)
 
-`RUST_WORKERS_ON=notify-intent-drain` and `RUST_WORKERS_ON=push-intent-drain`
-(`src/notify_drain.rs`, `src/push_drain.rs`) take Go's two foundation queue
-drains. Each refuses to start unless `GO_WORKERS_OFF` lists the same name, uses
-only `DB_WORKER_DSN` for these cross-tenant queues and drains
-until `GO_WORKERS_OFF` is lifted. They are not process-local: leave neither Go
-copy on beside the Rust one.
+With a database configured, legacy `setjoin-server` enables `notify-intent-drain` by default, including when `RUST_WORKERS_ON` is unset. It stays idle only when `RUST_WORKERS_ON` is explicitly empty and `GO_WORKERS_OFF` lists `notify-intent-drain`. The unified worker subsystem also enables notification delivery. Gateway and unified hosts use the [shared boot drain](../../crates/boot/DOX.md#notification-intent-drain) on `DB_WORKER_DSN`, delay the first poll by 50 ms, and retain periodic stale-row pruning.
+
+`RUST_WORKERS_ON=push-intent-drain` selects the push delivery worker in `src/push_drain.rs`.
 
 `RUST_WORKERS_ON=security-event-delivery` (#304, `src/secevents.rs`) takes Go's
 `secevents.Worker` the same way (refuses without `GO_WORKERS_OFF=security-event-delivery`,

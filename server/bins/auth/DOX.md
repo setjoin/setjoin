@@ -1,5 +1,7 @@
 # Standalone setjoin-auth (#331)
 
+The standalone auth process runs the [boot notification drain](../../crates/boot/DOX.md#notification-intent-drain) with its immediate first poll and cancellation-aware worker transaction.
+
 Thin HTTP process over the F21 `setjoin-identity` crate and shared authz key
 custody. `Config::from_env` reads SETJOIN_CONFIG YAML then environment overrides.
 DB_DSN is the request pool; no worker/direct credentials are substituted.

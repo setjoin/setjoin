@@ -62,6 +62,14 @@ Fixture-only `BOOT_DECRYPT` observations open selected known
 secrets after boot; no production path reads these probe flags. Random file
 keys and timestamps are normalized; the secret fixture is restored per case.
 
+## Notification intent drain
+
+`notify_drain::NotifyIntentDrain` deletes up to 500 ordered intent rows and emits each channel/payload pair once, in first-seen order, in the same worker-role transaction. Locked rows remain available to another pass. Both schedules immediately redrain a full batch and skip missed ticks.
+
+Standalone auth polls immediately and never prunes. Shutdown stops awaiting pool acquisition or the active batch query. For an active query it sends `ROLLBACK` on that connection, which PostgreSQL processes once the blocked statement completes or hits its statement timeout. An already-started commit finishes.
+
+Gateway and unified hosts start polling after 50 ms and run a bounded 24-hour prune every 300 s. Shutdown waits for an active prune. Verification uses the gateway `suite_serial_drain` notification cases and the boot unreachable-pool regression.
+
 ## Subsystem-gated preflight & strict schema (#543)
 
 `subsystems::Subsystems` (`http`, `auth`, `protocols`, `workers`; `ALL`, `NONE`,

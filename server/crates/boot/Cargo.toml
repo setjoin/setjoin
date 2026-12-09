@@ -23,7 +23,7 @@ p256 = { version = "=0.14.0", default-features = false, features = ["ecdsa", "st
 libc = "=0.2.191"
 zeroize = "=1.9.1"
 setjoin-config-secret = { path = "../config-secret" }
-tokio = { version = "=1.54.1", features = ["rt-multi-thread", "macros", "sync"] }
+tokio = { version = "=1.54.1", features = ["rt-multi-thread", "macros", "sync", "time"] }
 quick-xml = { version = "=0.41.0", features = ["serialize"] }
 
 [lints]
