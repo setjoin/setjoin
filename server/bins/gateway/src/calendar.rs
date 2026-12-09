@@ -12,6 +12,7 @@ use crate::{Body, BoxFuture, Intercept, RequestContext};
 use hyper::{Method, Request, Response};
 use serde::de::{MapAccess, Visitor};
 use setjoin_authz::token::KeySource;
+use setjoin_contracts::go_time;
 use setjoin_pg::{AppPool, CommandOutcome, Rejection, StatementFailure, WorkerPool};
 use std::collections::BTreeMap;
 use std::fmt;
@@ -646,7 +647,7 @@ impl<K: KeySource + 'static> CalendarRoute<K> {
                 if !body.website.is_empty() {
                     return out.ok(SUCCESS.into());
                 }
-                if crate::go_time::parse_rfc3339(&body.start).is_err() {
+                if go_time::parse_rfc3339(&body.start).is_err() {
                     return out.bare(400, "invalid start");
                 }
                 if !crate::booking_mail::valid_address(&body.email) {
@@ -847,11 +848,11 @@ impl<K: KeySource + 'static> CalendarRoute<K> {
         if body.end.is_empty() {
             return error(400, "end is required");
         }
-        let start = match crate::go_time::parse_rfc3339(&body.start) {
+        let start = match go_time::parse_rfc3339(&body.start) {
             Ok(t) => t,
             Err(e) => return error(400, &format!("invalid start: {e}")),
         };
-        let end = match crate::go_time::parse_rfc3339(&body.end) {
+        let end = match go_time::parse_rfc3339(&body.end) {
             Ok(t) => t,
             Err(e) => return error(400, &format!("invalid end: {e}")),
         };
@@ -916,9 +917,8 @@ impl<K: KeySource + 'static> CalendarRoute<K> {
                         let time = |name: &str| -> Result<String, ()> {
                             match item.get(name) {
                                 Some(serde_json::Value::String(s)) => {
-                                    let parsed =
-                                        crate::go_time::parse_rfc3339(s).map_err(|_| ())?;
-                                    Ok(crate::go_time::format_rfc3339_nano(&parsed))
+                                    let parsed = go_time::parse_rfc3339(s).map_err(|_| ())?;
+                                    Ok(go_time::format_rfc3339_nano(&parsed))
                                 }
                                 // A JSON null leaves Go's zero time.
                                 None | Some(serde_json::Value::Null) => {

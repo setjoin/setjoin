@@ -41571,7 +41571,7 @@
       "handler_sources": [
         "server/bins/gateway/src/calendar.rs",
         "server/crates/domains/calendar/src/lib.rs",
-        "server/bins/gateway/src/go_time.rs"
+        "server/crates/contracts/src/go_time.rs"
       ],
       "cases": [
         {

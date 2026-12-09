@@ -8,6 +8,7 @@ use serde_json::value::RawValue;
 use setjoin_compliance::chat_export::{
     Begin, ChainHead, Channel, Epoch, Federation, Interval, ManifestChannel, Member, Room,
 };
+use setjoin_contracts::go_time;
 use setjoin_pg::{Type, WorkerPool, WorkerTx};
 use sha2::{Digest, Sha256};
 
@@ -472,8 +473,8 @@ async fn archive(
 }
 
 fn coverage_time(raw: &str) -> Result<String, String> {
-    let time = crate::go_time::parse_rfc3339(raw)?;
-    let mut text = time.to_rfc3339_opts(crate::go_time::SecondsFormat::Nanos, true);
+    let time = go_time::parse_rfc3339(raw)?;
+    let mut text = time.to_rfc3339_opts(go_time::SecondsFormat::Nanos, true);
     if let Some(dot) = text.find('.') {
         let end = dot + 10;
         let fraction = text[dot + 1..end].trim_end_matches('0').to_owned();

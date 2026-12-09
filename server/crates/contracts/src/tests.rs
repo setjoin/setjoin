@@ -721,3 +721,28 @@ fn con02_infrastructure_catalog_exact_and_local() {
     );
     assert_eq!(InfrastructureStatement::ChunkLock.sql(),"SELECT pg_advisory_xact_lock(hashtextextended('drive-chunk:' || $1::text || ':' || $2::text, 0))");
 }
+
+#[test]
+fn public_time_parsers_preserve_offsets_and_distinct_formats() {
+    use crate::go_time::{format_rfc3339_nano, parse_rfc3339, parse_rfc3339_jiff, SecondsFormat};
+
+    let input = "1969-12-31T19:15:10.125-05:00";
+    let time = parse_rfc3339(input).unwrap();
+    let (local, offset, instant) = parse_rfc3339_jiff(input).unwrap();
+    assert_eq!(local.year(), 1969);
+    assert_eq!(offset.seconds(), -18_000);
+    assert_eq!(instant, time.utc());
+    assert_eq!(format_rfc3339_nano(&time), input);
+    assert_eq!(
+        time.to_rfc3339_opts(SecondsFormat::Micros, false),
+        "1969-12-31T19:15:10.125000-05:00"
+    );
+    assert!(parse_rfc3339_jiff("2026-02-03T04:05:06+24:00").is_none());
+    for offset in ["+AM:00", "+01:PM", "+é:00"] {
+        let invalid = format!("2026-02-03T04:05:06{offset}");
+        assert_eq!(
+            parse_rfc3339(&invalid).unwrap_err(),
+            format!("parsing time \"{invalid}\" as \"2006-01-02T15:04:05Z07:00\": cannot parse \"{offset}\" as \"Z07:00\"")
+        );
+    }
+}

@@ -1692,7 +1692,7 @@ Moved verbatim from `server/AGENTS.md` to keep the hot rail concise while preser
 - Direct-DB oracle restoration releases partition locks between DDL statements; see the [mailctl contract](bins/mailctl/DOX.md#direct-database-commands-354).
 - `crates/domains/approvals` (`setjoin-approvals`, #269) — F10; read its [DOX.md](crates/domains/approvals/DOX.md).
 - `crates/domains/chat` (`setjoin-chat`, #266) — F12 slices and compliance adapters; [contract](crates/domains/chat/DOX.md).
-- Shared CSV format: [contracts DOX](crates/contracts/DOX.md) (#266).
+- Shared [CSV and timestamp formats](crates/contracts/DOX.md) (#266, #682).
 - Conformance fixture boundaries: [contract](tests/conformance/DOX.md) (#266).
 - F12 user channel scope and HTTP oracle: [Chat contract](crates/domains/chat/DOX.md#user-channel-scope-267) (#267).
 - `crates/domains/guests` (`setjoin-guests`, #272) — F11; [contract](crates/domains/guests/DOX.md).

@@ -16,6 +16,7 @@ pub mod han;
 mod tests;
 
 pub mod go_quote;
+pub mod go_time;
 pub mod rfc3339;
 
 #[cfg(test)]

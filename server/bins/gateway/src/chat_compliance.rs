@@ -2,6 +2,7 @@
 use crate::{Body, BoxFuture, Intercept, RequestContext};
 use hyper::{Request, Response};
 use setjoin_authz::token::KeySource;
+use setjoin_contracts::go_time;
 use setjoin_pg::{AppPool, WorkerPool};
 use std::sync::Arc;
 pub struct ChatComplianceRoute<K: KeySource + 'static> {
@@ -591,7 +592,7 @@ fn search_input(f: &crate::chat::Fields) -> Result<serde_json::Value, &'static s
                 && value.as_bytes().get(4) == Some(&b'-')
                 && value.as_bytes().get(7) == Some(&b'-')
                 && value.parse::<jiff::civil::Date>().is_ok();
-            if crate::go_time::parse_rfc3339(&value).is_err() && !bare {
+            if go_time::parse_rfc3339(&value).is_err() && !bare {
                 return Err(detail);
             }
             query[key] = serde_json::json!(value);
