@@ -62,7 +62,9 @@ test.describe('Incoming mailbox forwarding @admin', () => {
 			const keepBox = page.getByRole('checkbox', { name: 'Keep the original message' });
 			await expect(keepBox).toBeChecked();
 			await page.getByLabel('Forward to', { exact: true }).fill(address);
-			await keepBox.setChecked(keep);
+			const keepLabel = page.getByText('Keep the original message', { exact: true });
+			if (!keep) await keepLabel.click();
+			await expect(keepBox).toBeChecked({ checked: keep });
 			const created = page.waitForResponse(r => new URL(r.url()).pathname === '/api/admin/rules' && r.request().method() === 'POST');
 			await page.getByRole('button', { name: 'Save', exact: true }).click();
 			const response = await created;
@@ -75,7 +77,8 @@ test.describe('Incoming mailbox forwarding @admin', () => {
 				await expect(page.getByLabel('Forward to', { exact: true })).toHaveValue(address);
 				await expect(keepBox).toBeChecked({ checked: keep });
 				checkDelivery(id, address, keep);
-				await keepBox.setChecked(!keep);
+				await keepLabel.click();
+				await expect(keepBox).toBeChecked({ checked: !keep });
 				const updated = page.waitForResponse(r => new URL(r.url()).pathname === `/api/admin/rules/${id}` && r.request().method() === 'PATCH');
 				await page.getByRole('button', { name: 'Save', exact: true }).click();
 				expect((await updated).status()).toBe(204);
@@ -101,8 +104,6 @@ test.describe('Incoming mailbox forwarding @admin', () => {
 					});
 					expect(denied.status()).toBe(403);
 				}
-
-
 			} finally {
 				const removed = await page.request.delete(`/api/admin/rules/${id}`);
 				expect(removed.status()).toBe(204);
