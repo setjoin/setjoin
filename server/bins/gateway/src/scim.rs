@@ -170,11 +170,7 @@ impl Out<'_> {
         self.send(status, body + "\n")
     }
     fn no_content(&self) -> Response<Body> {
-        let mut r =
-            crate::jmap::reply::response(String::new(), self.c.identity.proto, self.id.clone());
-        *r.status_mut() = hyper::StatusCode::NO_CONTENT;
-        r.headers_mut().remove("content-type");
-        r
+        setjoin_http_wire::response::no_content(self.c.identity.proto, &self.id)
     }
 }
 

@@ -267,10 +267,7 @@ pub(crate) async fn handle(
         if runner.orchestrator.cancel_job(job).is_err() {
             return crate::mailboxes::bare(500, "failed to cancel job", c, &id);
         }
-        let mut response = crate::jmap::reply::response(String::new(), c.identity.proto, id);
-        *response.status_mut() = hyper::StatusCode::NO_CONTENT;
-        response.headers_mut().remove("content-type");
-        return response;
+        return setjoin_http_wire::response::no_content(c.identity.proto, &id);
     }
     if r.method() == Method::POST
         && crate::inventory::path_score("/auth/me/migration/resume", r.uri().path()).is_some()

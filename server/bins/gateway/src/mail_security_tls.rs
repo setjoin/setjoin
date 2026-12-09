@@ -109,13 +109,7 @@ pub(crate) async fn handle(
         }
         response
     };
-    let no_content = || {
-        let mut response =
-            crate::jmap::reply::response(String::new(), c.identity.proto, id.to_owned());
-        *response.status_mut() = hyper::StatusCode::NO_CONTENT;
-        response.headers_mut().remove("content-type");
-        response
-    };
+    let no_content = || setjoin_http_wire::response::no_content(c.identity.proto, id);
     let ip = c.identity.client_ip.to_string();
     match what {
         Action::TlsStatus => {

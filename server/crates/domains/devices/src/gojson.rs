@@ -312,15 +312,7 @@ pub fn one(body: &[u8]) -> Result<J, String> {
 
 /// Go's `foldName` for the ASCII field names used here (the Kelvin sign and the
 /// long s fold into `k` and `s`).
-pub(crate) fn fold(key: &str) -> String {
-    key.chars()
-        .map(|c| match c {
-            '\u{212a}' => 'k',
-            '\u{17f}' => 's',
-            c => c.to_ascii_lowercase(),
-        })
-        .collect()
-}
+pub(crate) use setjoin_http_wire::input::fold;
 
 /// A decoded scalar of a struct field.
 #[derive(Debug, Clone, PartialEq)]

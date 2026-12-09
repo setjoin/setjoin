@@ -25,15 +25,7 @@ impl Field for Raw {
         ))
     }
 }
-fn fold(s: &str) -> String {
-    s.chars()
-        .map(|c| match c {
-            'ſ' => 's',
-            'K' => 'k',
-            _ => c.to_ascii_lowercase(),
-        })
-        .collect()
-}
+use setjoin_http_wire::input::fold;
 macro_rules! body {($name:ident {$($field:ident:$ty:ty=$key:literal),+$(,)?})=>{
     #[derive(Default)] pub struct $name {$(pub $field:$ty),+}
     impl<'de> serde::Deserialize<'de> for $name {

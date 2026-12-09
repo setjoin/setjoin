@@ -63,12 +63,7 @@ impl AuthServer {
         };
         let text = format!(
             "<a href=\"{}\">Found</a>.\n\n",
-            flow.url
-                .replace('&', "&amp;")
-                .replace('\'', "&#39;")
-                .replace('"', "&#34;")
-                .replace('<', "&lt;")
-                .replace('>', "&gt;")
+            setjoin_http_wire::html_escape(&flow.url)
         );
         let mut reply = Response::builder()
             .status(302)

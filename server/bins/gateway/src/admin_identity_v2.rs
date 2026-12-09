@@ -859,14 +859,7 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2Route<K> {
                     .await
                     {
                         CommandOutcome::Committed(v) if v.status == 204 => {
-                            let mut response = crate::jmap::reply::response(
-                                String::new(),
-                                c.identity.proto,
-                                id.clone(),
-                            );
-                            *response.status_mut() = hyper::StatusCode::NO_CONTENT;
-                            response.headers_mut().remove("content-type");
-                            response
+                            setjoin_http_wire::response::no_content(c.identity.proto, &id)
                         }
                         CommandOutcome::Committed(v) => bare(v.status, &v.detail, &c, &id),
                         CommandOutcome::RolledBack(_) => bare(500, "update failed", &c, &id),

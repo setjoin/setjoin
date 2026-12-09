@@ -78,13 +78,7 @@ fn redirect(r: &Request<Body>, proto: &'static str, location: &str) -> Response<
     response
 }
 
-fn html(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&#34;")
-        .replace('\'', "&#39;")
-}
+use setjoin_http_wire::html_escape as html;
 
 #[cfg(test)]
 mod tests {

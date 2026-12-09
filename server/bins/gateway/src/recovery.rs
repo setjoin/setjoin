@@ -789,11 +789,7 @@ impl<K: KeySource> RecoveryCommands<K> {
                             eprintln!("aborted recovery chunk cleanup deferred");
                         }
                     }
-                    let mut response =
-                        crate::jmap::reply::response(String::new(), ctx.identity.proto, request_id);
-                    *response.status_mut() = hyper::StatusCode::NO_CONTENT;
-                    response.headers_mut().remove("content-type");
-                    response
+                    setjoin_http_wire::response::no_content(ctx.identity.proto, &request_id)
                 }
                 setjoin_pg::CommandOutcome::RolledBack(rejection) => {
                     eprintln!("recovery abort rejected: {}", rejection.log_summary());
@@ -980,10 +976,7 @@ fn decoded_uuid(raw: &str) -> Option<String> {
     setjoin_blobs::recovery_uuid(&String::from_utf8(crate::inventory::unescape(raw)).ok()?)
 }
 fn empty_204(ctx: &RequestContext, request_id: String) -> Response<Body> {
-    let mut response = crate::jmap::reply::response(String::new(), ctx.identity.proto, request_id);
-    *response.status_mut() = hyper::StatusCode::NO_CONTENT;
-    response.headers_mut().remove("content-type");
-    response
+    setjoin_http_wire::response::no_content(ctx.identity.proto, &request_id)
 }
 
 fn commit_target(path: &str) -> Option<(&str, &str)> {

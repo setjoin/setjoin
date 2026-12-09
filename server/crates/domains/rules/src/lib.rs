@@ -31,12 +31,7 @@ fn s(v: &str) -> String {
 }
 
 fn done(v: String) -> String {
-    v.replace('&', "\\u0026")
-        .replace('<', "\\u003c")
-        .replace('>', "\\u003e")
-        .replace('\u{2028}', "\\u2028")
-        .replace('\u{2029}', "\\u2029")
-        + "\n"
+    setjoin_http_wire::go_escape(&v) + "\n"
 }
 
 fn deadline() -> std::time::Instant {

@@ -1729,7 +1729,7 @@ Moved verbatim from `server/AGENTS.md` to keep the hot rail concise while preser
 - `bins/release` (`setjoin-release`, #357) — CI-only release publisher; [contract](crates/release/DOX.md).
 - `bins/updater` (`setjoin-updater`, #358–#359) — privileged updater/recovery process; [contract](bins/updater/DOX.md), [security divergences](bins/updater/SECURITY.md).
 - `crates/threat` (`setjoin-threat`, #202) — shared auth runtime, protocol admission and fallible HTTP IP-rule lookup; [contract](crates/threat/DOX.md).
-- `crates/http-wire` (`setjoin-http-wire`, #681) — shared Problem bodies and JSON escaping for HTTP transports. [Contract](crates/http-wire/DOX.md).
+- `crates/http-wire` (`setjoin-http-wire`, #681) — shared HTTP response framing, Problem bodies, Go JSON encoding and bounded request decoding, query handling and HTML escaping. [Contract](crates/http-wire/DOX.md).
 - `crates/boot` (`setjoin-boot`, #415) — pre-listener startup checks; [contract](crates/boot/DOX.md).
 - Shared mailbox mail-read grants (#419): [authz contract](crates/authz/DOX.md#mailbox-mail-read-grants-419).
 - Mailserver-local F21 self-service (#494): [identity contract](crates/domains/identity/SELF_SERVICE.md).

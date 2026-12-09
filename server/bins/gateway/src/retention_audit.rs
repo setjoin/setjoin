@@ -422,10 +422,7 @@ impl<K: KeySource + 'static> Intercept for RetentionAuditRoute<K> {
                     .await
                     {
                         setjoin_pg::CommandOutcome::Committed(()) => {
-                            let mut r =
-                                crate::compliance::json_response(204, String::new(), &c, id);
-                            r.headers_mut().remove("content-type");
-                            r
+                            setjoin_http_wire::response::no_content(c.identity.proto, &id)
                         }
                         setjoin_pg::CommandOutcome::Unknown { .. } => {
                             crate::compliance::unknown(op, &c, &id)
@@ -494,9 +491,7 @@ impl<K: KeySource + 'static> Intercept for RetentionAuditRoute<K> {
                 .await
                 {
                     setjoin_pg::CommandOutcome::Committed(true) => {
-                        let mut r = crate::compliance::json_response(204, String::new(), &c, id);
-                        r.headers_mut().remove("content-type");
-                        r
+                        setjoin_http_wire::response::no_content(c.identity.proto, &id)
                     }
                     setjoin_pg::CommandOutcome::Committed(false) => {
                         request_problem(404, "policy not found", &r, &c, &id)
@@ -563,9 +558,7 @@ impl<K: KeySource + 'static> Intercept for RetentionAuditRoute<K> {
                 .await
                 {
                     setjoin_pg::CommandOutcome::Committed(true) => {
-                        let mut r = crate::compliance::json_response(204, String::new(), &c, id);
-                        r.headers_mut().remove("content-type");
-                        r
+                        setjoin_http_wire::response::no_content(c.identity.proto, &id)
                     }
                     setjoin_pg::CommandOutcome::Committed(false) => {
                         request_problem(404, "policy not found", &r, &c, &id)

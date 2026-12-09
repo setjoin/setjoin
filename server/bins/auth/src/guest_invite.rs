@@ -224,47 +224,7 @@ impl AuthServer {
 }
 
 /// Go's r.URL.Query().Get: '&' pairs, ';' pairs skipped, QueryUnescape, first match.
-fn go_query_first(query: &str, name: &str) -> Option<Vec<u8>> {
-    fn unescape(s: &str) -> Option<Vec<u8>> {
-        let b = s.as_bytes();
-        let mut out = Vec::with_capacity(b.len());
-        let mut i = 0;
-        while i < b.len() {
-            match b[i] {
-                b'%' => {
-                    let h = b.get(i + 1..i + 3)?;
-                    if !h.iter().all(u8::is_ascii_hexdigit) {
-                        return None;
-                    }
-                    out.push(u8::from_str_radix(std::str::from_utf8(h).ok()?, 16).ok()?);
-                    i += 3;
-                }
-                b'+' => {
-                    out.push(b' ');
-                    i += 1;
-                }
-                c => {
-                    out.push(c);
-                    i += 1;
-                }
-            }
-        }
-        Some(out)
-    }
-    for pair in query.split('&') {
-        if pair.is_empty() || pair.contains(';') {
-            continue;
-        }
-        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-        let (Some(k), Some(v)) = (unescape(k), unescape(v)) else {
-            continue;
-        };
-        if k == name.as_bytes() {
-            return Some(v);
-        }
-    }
-    None
-}
+use setjoin_http_wire::query::query_param_bytes as go_query_first;
 
 /// Go's guestDisclosureLanguage.
 fn language(header: &str) -> &'static str {

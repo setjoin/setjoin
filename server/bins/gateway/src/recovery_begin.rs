@@ -196,17 +196,8 @@ impl Claims {
             }
         }
         canonical.blobs = if blobs.is_empty() { None } else { Some(blobs) };
-        serde_json::to_vec(&canonical)
-            .map(|v| {
-                String::from_utf8(v)
-                    .expect("JSON UTF8")
-                    .replace('<', "\\u003c")
-                    .replace('>', "\\u003e")
-                    .replace('&', "\\u0026")
-                    .replace('\u{2028}', "\\u2028")
-                    .replace('\u{2029}', "\\u2029")
-                    .into_bytes()
-            })
+        serde_json::to_string(&canonical)
+            .map(|raw| setjoin_http_wire::go_escape(&raw).into_bytes())
             .map_err(|_| ())
     }
 }

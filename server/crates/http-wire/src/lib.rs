@@ -1,7 +1,20 @@
 //! Shared HTTP wire representations.
 #![forbid(unsafe_code)]
 
+pub mod input;
 pub mod problem;
+pub mod query;
+pub mod response;
+
+/// Go's encoding/json replaces each malformed UTF-8 byte with one replacement character.
+pub fn go_utf8(input: &[u8]) -> String {
+    let mut text = String::with_capacity(input.len());
+    for chunk in input.utf8_chunks() {
+        text.push_str(chunk.valid());
+        text.extend(std::iter::repeat_n('\u{fffd}', chunk.invalid().len()));
+    }
+    text
+}
 
 /// Apply Go encoding/json's HTML and line separator escapes to serialized JSON.
 pub fn go_escape(text: &str) -> String {

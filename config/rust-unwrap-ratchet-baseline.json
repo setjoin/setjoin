@@ -78,7 +78,7 @@
     },
     "server/bins/gateway/src/approvals.rs": {
       "unwrap": 0,
-      "expect": 27,
+      "expect": 24,
       "panic": 0
     },
     "server/bins/gateway/src/blobs.rs": {
@@ -118,7 +118,7 @@
     },
     "server/bins/gateway/src/chat.rs": {
       "unwrap": 0,
-      "expect": 6,
+      "expect": 4,
       "panic": 0
     },
     "server/bins/gateway/src/chat_b.rs": {
@@ -178,7 +178,7 @@
     },
     "server/bins/gateway/src/directory_sync.rs": {
       "unwrap": 0,
-      "expect": 5,
+      "expect": 3,
       "panic": 0
     },
     "server/bins/gateway/src/discovery.rs": {
@@ -193,7 +193,7 @@
     },
     "server/bins/gateway/src/drive.rs": {
       "unwrap": 0,
-      "expect": 6,
+      "expect": 4,
       "panic": 0
     },
     "server/bins/gateway/src/drive/acl.rs": {
@@ -233,7 +233,7 @@
     },
     "server/bins/gateway/src/guests_input.rs": {
       "unwrap": 0,
-      "expect": 2,
+      "expect": 1,
       "panic": 0
     },
     "server/bins/gateway/src/health_alerts.rs": {
@@ -448,7 +448,7 @@
     },
     "server/bins/gateway/src/recovery_begin.rs": {
       "unwrap": 0,
-      "expect": 4,
+      "expect": 3,
       "panic": 0
     },
     "server/bins/gateway/src/recovery_finalize.rs": {

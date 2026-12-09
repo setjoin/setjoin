@@ -949,14 +949,7 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2UpgradeRoute<K> {
                         .await
                     {
                         CommandOutcome::Committed(_) => {
-                            let mut response = crate::jmap::reply::response(
-                                String::new(),
-                                c.identity.proto,
-                                id.clone(),
-                            );
-                            *response.status_mut() = hyper::StatusCode::NO_CONTENT;
-                            response.headers_mut().remove("content-type");
-                            response
+                            setjoin_http_wire::response::no_content(c.identity.proto, &id)
                         }
                         CommandOutcome::RolledBack(e) => {
                             rejection(&e, "identity diagnostic deletion failed", &go_path, &c, &id)

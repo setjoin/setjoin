@@ -776,28 +776,11 @@ fn code(error: &Rejection<setjoin_pg::StatementFailure>) -> Option<&str> {
 /// Go's `WriteError`: a minimal problem document, empty instance, no language.
 fn fail(status: u16, detail: &str, c: &RequestContext, id: &str) -> Response<Body> {
     let code = hyper::StatusCode::from_u16(status).expect("status");
-    let body = format!(
-        "{{\"type\":\"about:blank\",\"title\":{},\"status\":{status},\"detail\":{},\"instance\":\"\"}}",
-        serde_json::to_string(crate::problem::title(status)).expect("title"),
-        serde_json::to_string(detail).expect("detail"),
-    );
-    let mut r = crate::jmap::reply::response(
-        setjoin_directory_sync::go_escape(&body) + "\n",
-        c.identity.proto,
-        id.to_owned(),
-    );
-    *r.status_mut() = code;
-    r.headers_mut().insert(
-        "content-type",
-        hyper::header::HeaderValue::from_static("application/problem+json"),
-    );
-    r
+    let body = crate::problem::Problem::new(status, detail).body();
+    setjoin_http_wire::response::problem_response(body, code, None, c.identity.proto, id)
 }
 fn no_content(c: &RequestContext, id: &str) -> Response<Body> {
-    let mut r = crate::jmap::reply::response(String::new(), c.identity.proto, id.to_owned());
-    *r.status_mut() = hyper::StatusCode::NO_CONTENT;
-    r.headers_mut().remove("content-type");
-    r
+    setjoin_http_wire::response::no_content(c.identity.proto, id)
 }
 
 /// The identity-admin family's runtime projection of an AD/LDAP source as the

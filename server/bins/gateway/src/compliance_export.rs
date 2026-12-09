@@ -210,38 +210,7 @@ pub(crate) async fn response(
 /// Go Query().Get semantics, retaining invalid UTF-8 for the custody digest.
 /// Audit JSON separately uses Go's per-byte replacement through go_utf8.
 pub(crate) fn query_bytes(uri: &hyper::Uri, name: &str) -> Option<Vec<u8>> {
-    fn decode(value: &str) -> Option<Vec<u8>> {
-        let bytes = value.as_bytes();
-        let mut out = Vec::new();
-        let mut i = 0;
-        while i < bytes.len() {
-            match bytes[i] {
-                b'+' => out.push(b' '),
-                b'%' => {
-                    let hi = (*bytes.get(i + 1)? as char).to_digit(16)?;
-                    let lo = (*bytes.get(i + 2)? as char).to_digit(16)?;
-                    out.push((hi * 16 + lo) as u8);
-                    i += 2;
-                }
-                b => out.push(b),
-            }
-            i += 1;
-        }
-        Some(out)
-    }
-    for pair in uri.query()?.split('&') {
-        if pair.is_empty() || pair.contains(';') {
-            continue;
-        }
-        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
-        let (Some(key), Some(value)) = (decode(key), decode(value)) else {
-            continue;
-        };
-        if key == name.as_bytes() {
-            return Some(value);
-        }
-    }
-    None
+    setjoin_http_wire::query::query_param_bytes(uri.query()?, name)
 }
 
 /// Shared Go 2 KiB framing for bounded artifact producers. Cancellation drops

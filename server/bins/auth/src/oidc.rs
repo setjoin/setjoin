@@ -741,12 +741,7 @@ impl AuthServer {
         let mut reply = Response::builder().status(302).header("location", location);
         let text = if matches!(method, &Method::GET | &Method::HEAD) {
             reply = reply.header("content-type", "text/html; charset=utf-8");
-            let escaped = location
-                .replace('&', "&amp;")
-                .replace('<', "&lt;")
-                .replace('>', "&gt;")
-                .replace('"', "&#34;")
-                .replace('\'', "&#39;");
+            let escaped = setjoin_http_wire::html_escape(location);
             format!("<a href=\"{escaped}\">Found</a>.\n\n")
         } else {
             String::new()

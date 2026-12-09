@@ -969,9 +969,7 @@ impl<K: KeySource + 'static> Intercept for UserSettingsRoute<K> {
                     };
                     match db::signature_delete(&factory, &user, target, operation).await {
                         CommandOutcome::Committed(true) => {
-                            let mut response = json(String::new(), 204);
-                            response.headers_mut().remove("content-type");
-                            response
+                            setjoin_http_wire::response::no_content(c.identity.proto, &id)
                         }
                         CommandOutcome::Committed(false) => {
                             bare(404, "signature not found", &c, &id)

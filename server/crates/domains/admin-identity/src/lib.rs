@@ -155,15 +155,7 @@ pub async fn console_denied(
 pub use setjoin_http_wire::go_escape;
 
 /// Go's `encoding/json` key folding for the characters that fold across ASCII.
-pub(crate) fn fold(s: &str) -> String {
-    s.chars()
-        .map(|c| match c {
-            'ſ' => 's',
-            '\u{212a}' => 'k',
-            _ => c.to_ascii_lowercase(),
-        })
-        .collect()
-}
+pub(crate) use setjoin_http_wire::input::fold;
 
 pub(crate) fn s(text: &str) -> String {
     serde_json::to_string(text).unwrap_or_else(|_| "\"\"".into())

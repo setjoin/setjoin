@@ -786,9 +786,7 @@ fn case_id(r: &Request<Body>) -> Option<i64> {
         .filter(|n| *n > 0)
 }
 fn empty(c: &RequestContext, id: String) -> Response<Body> {
-    let mut r = json_response(204, String::new(), c, id);
-    r.headers_mut().remove("content-type");
-    r
+    setjoin_http_wire::response::no_content(c.identity.proto, &id)
 }
 
 /// Bounded process-local jobs; the routed request chooses the single writer.

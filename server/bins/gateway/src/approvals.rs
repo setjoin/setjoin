@@ -872,24 +872,11 @@ fn problem(
     id: String,
 ) -> Response<Body> {
     let code = hyper::StatusCode::from_u16(status).expect("status");
-    let title = crate::problem::title(status);
     let instance = path.strip_prefix("/api").unwrap_or(path);
-    let body=format!("{{\"type\":\"about:blank\",\"title\":{},\"status\":{status},\"detail\":{},\"instance\":{}}}\n",serde_json::to_string(title).expect("title"),serde_json::to_string(detail).expect("detail"),serde_json::to_string(instance).expect("path"));
-    let mut r = crate::jmap::reply::response(
-        setjoin_approvals::go_json(&body) + "\n",
-        ctx.identity.proto,
-        id,
-    );
-    *r.status_mut() = code;
-    r.headers_mut().insert(
-        "content-type",
-        hyper::header::HeaderValue::from_static("application/problem+json"),
-    );
-    r.headers_mut().insert(
-        "content-language",
-        hyper::header::HeaderValue::from_static("en"),
-    );
-    r
+    let body = crate::problem::Problem::new(status, detail)
+        .instance(instance)
+        .body();
+    setjoin_http_wire::response::problem_response(body, code, Some("en"), ctx.identity.proto, &id)
 }
 
 fn rejection(
@@ -1276,10 +1263,7 @@ fn policy_target(path: &str) -> Option<&str> {
         .filter(|s| !s.is_empty() && !s.contains('/') && *s != "reorder")
 }
 fn no_content(c: &RequestContext, id: String) -> Response<Body> {
-    let mut r = crate::jmap::reply::response(String::new(), c.identity.proto, id);
-    *r.status_mut() = hyper::StatusCode::NO_CONTENT;
-    r.headers_mut().remove("content-type");
-    r
+    setjoin_http_wire::response::no_content(c.identity.proto, &id)
 }
 fn unknown(
     operation: setjoin_contracts::ids::OperationId,
@@ -1376,13 +1360,7 @@ fn email_target(path: &str) -> Option<&str> {
     path.strip_prefix("/approvals/email/")
         .filter(|s| !s.is_empty() && !s.contains('/'))
 }
-fn escape_html(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('\"', "&#34;")
-        .replace('\'', "&#39;")
-}
+use setjoin_http_wire::html_escape as escape_html;
 fn html(status: u16, body: String, c: &RequestContext, id: String) -> Response<Body> {
     let mut r = crate::jmap::reply::response(body, c.identity.proto, id);
     *r.status_mut() = hyper::StatusCode::from_u16(status).expect("status");
@@ -1394,17 +1372,12 @@ fn html(status: u16, body: String, c: &RequestContext, id: String) -> Response<B
 }
 
 fn email_error(c: &RequestContext, id: String) -> Response<Body> {
-    let mut r = crate::jmap::reply::response(
+    setjoin_http_wire::response::plain_response(
         "An error occurred. Please try again.\n".into(),
+        hyper::StatusCode::INTERNAL_SERVER_ERROR,
         c.identity.proto,
-        id,
-    );
-    *r.status_mut() = hyper::StatusCode::INTERNAL_SERVER_ERROR;
-    r.headers_mut().insert(
-        "content-type",
-        hyper::header::HeaderValue::from_static("text/plain; charset=utf-8"),
-    );
-    r
+        &id,
+    )
 }
 
 /// Cross-tenant mail-delivery approval decisions (`mail.external_send`,

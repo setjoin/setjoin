@@ -46,9 +46,7 @@ impl Out<'_> {
         self.send(body, status, None)
     }
     fn no_content(&self) -> Response<Body> {
-        let mut response = self.send(String::new(), 204, None);
-        response.headers_mut().remove("content-type");
-        response
+        setjoin_http_wire::response::no_content(self.c.identity.proto, self.id)
     }
     fn bare(&self, status: u16, detail: &str) -> Response<Body> {
         bare(status, detail, self.c, self.id)

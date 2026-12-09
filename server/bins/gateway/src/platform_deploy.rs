@@ -131,11 +131,7 @@ pub(crate) async fn serve(
 ) -> Response<Body> {
     if !start {
         wizard.reset().await;
-        let mut response =
-            crate::jmap::reply::response(String::new(), c.identity.proto, id.to_owned());
-        *response.status_mut() = hyper::StatusCode::NO_CONTENT;
-        response.headers_mut().remove("content-type");
-        return response;
+        return setjoin_http_wire::response::no_content(c.identity.proto, id);
     }
     // #542 (owner-approved security fix 2026-11-05): frozen Go decoded the request without a
     // size bound and the port re-parsed the growing buffer on every frame (quadratic). Read at

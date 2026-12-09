@@ -12,13 +12,7 @@ impl AuthServer {
                 Response::builder()
                     .status(200)
                     .header("content-type", "application/json"),
-                body(
-                    raw.replace('&', "\\u0026")
-                        .replace('<', "\\u003c")
-                        .replace('>', "\\u003e")
-                        .replace('\u{2028}', "\\u2028")
-                        .replace('\u{2029}', "\\u2029"),
-                ),
+                body(setjoin_http_wire::go_escape(&raw)),
             ),
             Err(_) => Self::failure(500, "database error", req.uri().path()),
         };

@@ -523,13 +523,7 @@ pub(super) async fn bounded(
     }
     Ok(out)
 }
-fn escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&#34;")
-        .replace('\'', "&#39;")
-}
+use setjoin_http_wire::html_escape as escape;
 fn raw_attr(block: &str, name: &str) -> String {
     let needle = format!("{name}=\"");
     block

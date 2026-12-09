@@ -535,12 +535,7 @@ fn redirect(
     }
     let get = method == Method::GET;
     let body = if get {
-        let escaped = location
-            .replace('&', "&amp;")
-            .replace('\'', "&#39;")
-            .replace('<', "&lt;")
-            .replace('>', "&gt;")
-            .replace('"', "&#34;");
+        let escaped = setjoin_http_wire::html_escape(&location);
         Bytes::from(format!("<a href=\"{escaped}\">Temporary Redirect</a>.\n\n"))
     } else {
         Bytes::new()

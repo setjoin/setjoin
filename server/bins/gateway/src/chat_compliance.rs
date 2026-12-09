@@ -477,9 +477,7 @@ fn command(
                 };
             }
             if status == 204 {
-                let mut r = crate::compliance::json_response(204, String::new(), c, id);
-                r.headers_mut().remove("content-type");
-                return r;
+                return setjoin_http_wire::response::no_content(c.identity.proto, &id);
             }
             crate::compliance::json_response(
                 status,

@@ -1068,13 +1068,7 @@ pub(super) fn plain(
     let mut nonce = [0; 16];
     let _ = getrandom::getrandom(&mut nonce);
     let id = super::reply::request_id(request.headers().get("x-request-id"), nonce);
-    let mut response = super::reply::response(body.into(), context.identity.proto, id);
-    *response.status_mut() = status;
-    response.headers_mut().insert(
-        "content-type",
-        hyper::header::HeaderValue::from_static("text/plain; charset=utf-8"),
-    );
-    response
+    setjoin_http_wire::response::plain_response(body.into(), status, context.identity.proto, &id)
 }
 
 pub(super) async fn state_frames(

@@ -3,7 +3,7 @@
 Frozen Go is the behaviour contract (ARCH-029/030). `rules.go`, `user_rules.go`
 and `admin_templates.go` are the reference; all 21 registrations mount at `/api`.
 The HTTP seam and committed effects are tested by gateway target `rules`, using
-immutable Go observations under `tests/conformance/rules/goldens`.
+immutable Go observations under `tests/conformance/rules/goldens`. The request decoder uses the shared `http-wire` field-name fold.
 
 Personal rules take the actor and primary mailbox only from authenticated context;
 reads and mutations constrain ownership and refuse transport rules. Admin rule

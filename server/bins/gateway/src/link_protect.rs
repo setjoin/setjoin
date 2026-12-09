@@ -479,14 +479,8 @@ fn escape_html(s: &str) -> String {
 
 /// `http.Error`: text/plain, nosniff, the message and a newline.
 fn text_error(status: u16, message: &str, c: &RequestContext, id: &str) -> Response<Body> {
-    let mut r =
-        crate::jmap::reply::response(format!("{message}\n"), c.identity.proto, id.to_owned());
-    *r.status_mut() = hyper::StatusCode::from_u16(status).expect("status");
-    r.headers_mut().insert(
-        "content-type",
-        hyper::header::HeaderValue::from_static("text/plain; charset=utf-8"),
-    );
-    r
+    let code = hyper::StatusCode::from_u16(status).expect("status");
+    setjoin_http_wire::response::plain_response(format!("{message}\n"), code, c.identity.proto, id)
 }
 
 /// A 200 page written by the handler: the type is sniffed from the content, and a body past
@@ -580,12 +574,7 @@ fn redirect(
     } else {
         format!(
             "<a href=\"{}\">Found</a>.\n\n",
-            target
-                .replace('&', "&amp;")
-                .replace('<', "&lt;")
-                .replace('>', "&gt;")
-                .replace('"', "&#34;")
-                .replace('\'', "&#39;")
+            setjoin_http_wire::html_escape(&target)
         )
     };
     let mut r = crate::jmap::reply::response(body, c.identity.proto, id.to_owned());

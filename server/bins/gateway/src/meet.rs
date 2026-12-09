@@ -675,10 +675,7 @@ fn void(
 ) -> Response<Body> {
     match result {
         setjoin_pg::CommandOutcome::Committed(()) => {
-            let mut response = crate::jmap::reply::response(String::new(), c.identity.proto, id);
-            *response.status_mut() = hyper::StatusCode::NO_CONTENT;
-            response.headers_mut().remove("content-type");
-            response
+            setjoin_http_wire::response::no_content(c.identity.proto, &id)
         }
         setjoin_pg::CommandOutcome::Unknown { operation, .. } => {
             let mut response = problem(503, "meet command outcome unknown", path, c, id, language);
