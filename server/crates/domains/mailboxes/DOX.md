@@ -1,6 +1,6 @@
 # Mailboxes and migration (F05, #292)
 
-`setjoin-mailboxes` depends only on foundation crates (`authz`, `contracts`, `db`, `pg`, `sql-catalog`).
+`setjoin-mailboxes` depends only on foundation crates (`http-wire`, `authz`, `contracts`, `db`, `pg`, `sql-catalog`).
 The gateway translates HTTP (`bins/gateway/src/mailboxes.rs`, `mailbox_io.rs`, `exchange.rs`, `migration.rs`);
 PL/pgSQL reducers keep business authority. All SQL statements live in `src/sql.rs` (`SQL_CONTRACTS`) with
 zero `format!` SQL; database calls run through `TxFactory` with sealed `AdminPermissionProof`/`UserPrincipal`

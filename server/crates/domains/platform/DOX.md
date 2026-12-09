@@ -1,6 +1,6 @@
 # Platform (F08, #299)
 
-`setjoin-platform` depends only on foundation crates (`authz`, `contracts`, `db`, `pg`,
+`setjoin-platform` depends only on foundation crates (`http-wire`, `authz`, `contracts`, `db`, `pg`,
 `schema`) and no other family crate. The gateway adapter `bins/gateway/src/platform.rs`
 translates HTTP; business authority stays in reducers. The actor and mailbox come from the
 sealed auth context; path ids and bodies name targets and never grant authority. Later

@@ -579,7 +579,7 @@ F21 profile JWT verification (#331/#758): the existing shared JWKS source carrie
 `ES256` keys and optional `SM2_PRIVATE_KEY_FILE` (`smx`/`hybrid`) + `DRIVE_NATIVE_TOKEN_SECRET`
 (`ProfileKeys`, Drive surface only); `HS256` user session JWTs are retired (`authserver-hmac-1` rejected).
 [authz contract](../../crates/authz/DOX.md#first-party-key-custody-and-legacy-jwts-331).
-The standalone auth process reuses `src/problem.rs`, including the distinct
+The gateway and standalone auth process share `setjoin_http_wire::problem`, including the distinct
 sorted-map CSRF response used by Go's shared middleware.
 Qualified `rust-auth` entries now reach setjoin-auth under the front-door rate
 budget. The retired blanket Go-auth deferral no longer bypasses that process;

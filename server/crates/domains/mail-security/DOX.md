@@ -1,6 +1,6 @@
 # Mail security (F06, #320..#328)
 
-`setjoin-mail-security` depends only on foundation crates (`authz`, `contracts`, `db`, `pg`, `sql-catalog`, `mime`, `spam`, `certificates`)
+`setjoin-mail-security` depends only on foundation crates (`http-wire`, `authz`, `contracts`, `db`, `pg`, `sql-catalog`, `mime`, `spam`, `certificates`)
 and no other family crate. The gateway adapter `bins/gateway/src/mail_security.rs`
 translates HTTP (one `Intercept`, a method/pattern `action()` table, a `gate()` per route);
 business authority stays in reducers. The actor and mailbox come from sealed principals

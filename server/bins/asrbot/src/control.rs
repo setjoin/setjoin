@@ -289,13 +289,7 @@ fn redirect(method: &Method, cleaned: &str, query: Option<&str>) -> Resp {
     resp
 }
 
-fn html_escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('\'', "&#39;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&#34;")
-}
+use setjoin_http_wire::html_escape;
 
 /// `net/http.cleanPath`: `path.Clean` keeping a trailing slash.
 pub fn clean_path(p: &str) -> String {

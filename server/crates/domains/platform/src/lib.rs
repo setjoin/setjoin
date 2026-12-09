@@ -234,13 +234,7 @@ pub async fn console_denied(
 }
 
 /// encoding/json HTML escaping of an already rendered document.
-pub fn go_escape(text: &str) -> String {
-    text.replace('&', "\\u0026")
-        .replace('<', "\\u003c")
-        .replace('>', "\\u003e")
-        .replace('\u{2028}', "\\u2028")
-        .replace('\u{2029}', "\\u2029")
-}
+pub use setjoin_http_wire::go_escape;
 
 pub(crate) fn s(text: &str) -> String {
     serde_json::to_string(text).unwrap_or_else(|_| "\"\"".into())

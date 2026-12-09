@@ -6,6 +6,8 @@
 //! strings and a trailing newline. The title defaults to Go's
 //! `http.StatusText`, which differs from hyper's table for 413, 414 and 416.
 
+pub use super::go_string;
+
 /// Go's `http.StatusText` (net/http/status.go, Go 1.26); empty when unknown.
 pub fn title(status: u16) -> &'static str {
     match status {
@@ -89,17 +91,6 @@ pub const KEY_ORDER: [&str; 11] = [
     "retryable",
     "holderId",
 ];
-
-/// A JSON string as `encoding/json` writes it (HTML escapes included).
-pub fn go_string(value: &str) -> String {
-    serde_json::to_string(value)
-        .expect("string JSON")
-        .replace('<', "\\u003c")
-        .replace('>', "\\u003e")
-        .replace('&', "\\u0026")
-        .replace('\u{2028}', "\\u2028")
-        .replace('\u{2029}', "\\u2029")
-}
 
 /// Frozen JMAP's ProblemDetails projection. Its struct omits an empty detail
 /// and carries no title or instance. The caller adds the transport newline.
@@ -199,11 +190,42 @@ impl<'a> Problem<'a> {
 }
 
 /// Replace a response's body (keeps the status and headers it carries).
-pub fn set_body(response: &mut hyper::Response<crate::Body>, text: String) {
+pub fn set_body<E>(
+    response: &mut hyper::Response<http_body_util::combinators::BoxBody<bytes::Bytes, E>>,
+    text: String,
+) {
     use http_body_util::BodyExt;
     *response.body_mut() = http_body_util::Full::new(bytes::Bytes::from(text))
         .map_err(|never| match never {})
         .boxed();
+}
+
+/// shared/middleware.denyJSON uses a sorted map, unlike httputil.Problem.
+/// Preserve that distinct frozen wire contract for credential-route CSRF.
+pub fn middleware(status: u16, title: &str, detail: &str) -> String {
+    format!(
+        "{{\"detail\":{},\"status\":{status},\"title\":{},\"type\":\"about:blank\"}}\n",
+        go_string(detail),
+        go_string(title)
+    )
+}
+
+/// `shared/middleware.denyJSONRemediation` is a sorted map, and always carries
+/// remediation (including the empty string). It is distinct from Problem.
+pub fn runtime_block(detail: &str, remediation: &str, terms_id: i64) -> String {
+    let mut body = format!(
+        "{{\"detail\":{},\"remediation\":{}",
+        go_string(detail),
+        go_string(remediation)
+    );
+    if terms_id != 0 {
+        body += &format!(",\"remediation_tou_id\":{terms_id}");
+    }
+    body + ",\"status\":403,\"title\":\"access_blocked\",\"type\":\"about:blank\"}\n"
+}
+
+pub fn runtime_binding() -> String {
+    format!("{{\"code\":\"dpop_admission\",\"detail\":{},\"status\":401,\"title\":\"token_binding_failed\",\"type\":\"about:blank\"}}\n",go_string("Token binding verification failed."))
 }
 
 #[cfg(test)]
@@ -253,32 +275,4 @@ mod tests {
             "{\"type\":\"https://setjoin.com/problems/reducer/bz192\",\"title\":\"Conflict\",\"status\":409,\"detail\":\"a\\u003cb\\u0026c\",\"instance\":\"/p\",\"remediation\":\"retry\",\"code\":\"BZ192\",\"retryable\":false,\"holderId\":7}\n"
         );
     }
-}
-
-/// shared/middleware.denyJSON uses a sorted map, unlike httputil.Problem.
-/// Preserve that distinct frozen wire contract for credential-route CSRF.
-pub fn middleware(status: u16, title: &str, detail: &str) -> String {
-    format!(
-        "{{\"detail\":{},\"status\":{status},\"title\":{},\"type\":\"about:blank\"}}\n",
-        go_string(detail),
-        go_string(title)
-    )
-}
-
-/// `shared/middleware.denyJSONRemediation` is a sorted map, and always carries
-/// remediation (including the empty string). It is distinct from Problem.
-pub fn runtime_block(detail: &str, remediation: &str, terms_id: i64) -> String {
-    let mut body = format!(
-        "{{\"detail\":{},\"remediation\":{}",
-        go_string(detail),
-        go_string(remediation)
-    );
-    if terms_id != 0 {
-        body += &format!(",\"remediation_tou_id\":{terms_id}");
-    }
-    body + ",\"status\":403,\"title\":\"access_blocked\",\"type\":\"about:blank\"}\n"
-}
-
-pub fn runtime_binding() -> String {
-    format!("{{\"code\":\"dpop_admission\",\"detail\":{},\"status\":401,\"title\":\"token_binding_failed\",\"type\":\"about:blank\"}}\n",go_string("Token binding verification failed."))
 }

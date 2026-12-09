@@ -712,7 +712,7 @@ Email/set and Email/query service is independent of their values.
 
 ## Problem bodies (#364, #394)
 
-Every Rust `application/problem+json` body is built by `bins/gateway/src/problem.rs`
+Every Rust `application/problem+json` body is built by `crates/http-wire/src/problem.rs`
 (`Problem` builder, `title`, `set_body`), never from `serde_json::json!` (it sorts keys).
 It writes Go's `httputil.Problem` bytes: key order `type,title,status,detail,instance,
 invalid-params,remediation,remediation_tou_id,code,retryable,holderId`, HTML-escaped
@@ -1729,6 +1729,7 @@ Moved verbatim from `server/AGENTS.md` to keep the hot rail concise while preser
 - `bins/release` (`setjoin-release`, #357) — CI-only release publisher; [contract](crates/release/DOX.md).
 - `bins/updater` (`setjoin-updater`, #358–#359) — privileged updater/recovery process; [contract](bins/updater/DOX.md), [security divergences](bins/updater/SECURITY.md).
 - `crates/threat` (`setjoin-threat`, #202) — shared auth runtime, protocol admission and fallible HTTP IP-rule lookup; [contract](crates/threat/DOX.md).
+- `crates/http-wire` (`setjoin-http-wire`, #681) — shared Problem bodies and JSON escaping for HTTP transports. [Contract](crates/http-wire/DOX.md).
 - `crates/boot` (`setjoin-boot`, #415) — pre-listener startup checks; [contract](crates/boot/DOX.md).
 - Shared mailbox mail-read grants (#419): [authz contract](crates/authz/DOX.md#mailbox-mail-read-grants-419).
 - Mailserver-local F21 self-service (#494): [identity contract](crates/domains/identity/SELF_SERVICE.md).

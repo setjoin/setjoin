@@ -16,6 +16,7 @@ path = "src/main.rs"
 
 # Exact pins like the gateway: the sidecar is protocol plumbing, reviewed with Cargo.lock.
 [dependencies]
+setjoin-http-wire = { path = "../../crates/http-wire" }
 webrtc = "=0.21.1"
 rtc = "=0.21.1"
 unsafe-libopus = "=0.2.0"

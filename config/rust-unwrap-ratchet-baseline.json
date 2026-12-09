@@ -441,14 +441,9 @@
       "expect": 2,
       "panic": 0
     },
-    "server/bins/gateway/src/problem.rs": {
-      "unwrap": 0,
-      "expect": 1,
-      "panic": 0
-    },
     "server/bins/gateway/src/recovery.rs": {
       "unwrap": 0,
-      "expect": 11,
+      "expect": 10,
       "panic": 0
     },
     "server/bins/gateway/src/recovery_begin.rs": {
@@ -746,11 +741,6 @@
       "expect": 0,
       "panic": 0
     },
-    "server/crates/calendar-format/src/lib.rs": {
-      "unwrap": 0,
-      "expect": 1,
-      "panic": 0
-    },
     "server/crates/certificates/src/certificate.rs": {
       "unwrap": 0,
       "expect": 1,
@@ -912,11 +902,6 @@
       "panic": 0
     },
     "server/crates/domains/mailboxes/src/lib.rs": {
-      "unwrap": 0,
-      "expect": 1,
-      "panic": 0
-    },
-    "server/crates/domains/mailboxes/src/lifecycle.rs": {
       "unwrap": 0,
       "expect": 1,
       "panic": 0

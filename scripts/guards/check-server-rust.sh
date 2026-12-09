@@ -10,6 +10,7 @@
 #                                            db, domains/jmap, domains/recording, pg, push, schema,
 #                                            sql-catalog (#541), tests/conformance (DB-backed parity
 #                                            oracles), tests/sql-contracts (#541 verifier)
+#      Includes shared HTTP Problem and escaping regressions in crates/http-wire (#681).
 #      Includes shared certificate/PEM/trust foundation in crates/certificates (#526).
 #      Includes shared spam model and inbound scoring in crates/spam (#526).
 #      Includes edge-only plain serde DTOs in crates/edge-contract (#561).

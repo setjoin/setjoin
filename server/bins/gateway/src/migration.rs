@@ -229,13 +229,7 @@ fn query_escape(s: &str) -> String {
     out
 }
 
-fn html_escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&#34;")
-        .replace('\'', "&#39;")
-}
+use setjoin_http_wire::html_escape;
 
 /// Go's `http.Error`: plain text with a newline.
 fn text_error(status: u16, message: &str, c: &RequestContext, id: &str) -> Response<Body> {

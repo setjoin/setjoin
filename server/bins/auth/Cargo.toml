@@ -12,6 +12,7 @@ in-process-authority = ["setjoin-identity/in-process-authority"]
 oracle-mutants = ["setjoin-contracts/oracle-mutants", "setjoin-authz/oracle-mutants", "setjoin-identity/oracle-mutants"]
 
 [dependencies]
+setjoin-http-wire = { path = "../../crates/http-wire" }
 setjoin-threat = { path = "../../crates/threat" }
 setjoin-tls = { path = "../../crates/tls", default-features = false }
 base64 = "=0.22.1"

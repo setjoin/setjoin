@@ -10,6 +10,7 @@ publish.workspace = true
 oracle-mutants = ["setjoin-contracts/oracle-mutants"]
 
 [dependencies]
+setjoin-http-wire = { path = "../../http-wire" }
 setjoin-edge-contract = { path = "../../edge-contract" }
 setjoin-authz = { path = "../../authz" }
 setjoin-contracts = { path = "../../contracts" }

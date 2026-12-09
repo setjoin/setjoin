@@ -5408,6 +5408,7 @@ dependencies = [
  "setjoin-config-secret",
  "setjoin-contracts",
  "setjoin-db",
+ "setjoin-http-wire",
  "setjoin-pg",
  "setjoin-sql-catalog",
  "sha2 0.10.9",
@@ -5473,6 +5474,7 @@ dependencies = [
  "rustls-native-certs",
  "serde",
  "serde_json",
+ "setjoin-http-wire",
  "setjoin-tls",
  "subtle",
  "tokio",
@@ -5519,6 +5521,7 @@ dependencies = [
  "setjoin-contracts",
  "setjoin-directory-sync",
  "setjoin-gateway",
+ "setjoin-http-wire",
  "setjoin-identity",
  "setjoin-pg",
  "setjoin-schema",
@@ -5647,6 +5650,7 @@ dependencies = [
  "jiff",
  "proptest",
  "serde_json",
+ "setjoin-http-wire",
  "setjoin-mime",
  "tz-rs",
 ]
@@ -5708,6 +5712,7 @@ dependencies = [
  "setjoin-conformance",
  "setjoin-contracts",
  "setjoin-db",
+ "setjoin-http-wire",
  "setjoin-pg",
  "setjoin-sql-catalog",
  "sha2 0.10.9",
@@ -5768,6 +5773,7 @@ dependencies = [
  "setjoin-authz",
  "setjoin-contracts",
  "setjoin-db",
+ "setjoin-http-wire",
  "setjoin-pg",
  "setjoin-sql-catalog",
  "sha2 0.10.9",
@@ -5790,6 +5796,7 @@ dependencies = [
  "setjoin-conformance",
  "setjoin-contracts",
  "setjoin-db",
+ "setjoin-http-wire",
  "setjoin-pg",
  "setjoin-sql-catalog",
  "setjoin-tls",
@@ -5911,6 +5918,7 @@ dependencies = [
  "setjoin-drive",
  "setjoin-federation",
  "setjoin-guests",
+ "setjoin-http-wire",
  "setjoin-identity",
  "setjoin-imap",
  "setjoin-jmap",
@@ -5961,6 +5969,18 @@ dependencies = [
  "setjoin-sql-catalog",
  "sha2 0.10.9",
  "url",
+]
+
+[[package]]
+name = "setjoin-http-wire"
+version = "0.0.0"
+dependencies = [
+ "bytes",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]
@@ -6078,6 +6098,7 @@ dependencies = [
  "setjoin-config-secret",
  "setjoin-contracts",
  "setjoin-db",
+ "setjoin-http-wire",
  "setjoin-mime",
  "setjoin-pg",
  "setjoin-spam",
@@ -6099,6 +6120,7 @@ dependencies = [
  "setjoin-authz",
  "setjoin-contracts",
  "setjoin-db",
+ "setjoin-http-wire",
  "setjoin-mime",
  "setjoin-pg",
  "setjoin-sql-catalog",
@@ -6219,6 +6241,7 @@ dependencies = [
  "setjoin-contracts",
  "setjoin-db",
  "setjoin-edge-contract",
+ "setjoin-http-wire",
  "setjoin-pg",
  "setjoin-release-format",
  "setjoin-schema",
@@ -6513,6 +6536,7 @@ dependencies = [
  "setjoin-authz",
  "setjoin-contracts",
  "setjoin-db",
+ "setjoin-http-wire",
  "setjoin-pg",
  "setjoin-sql-catalog",
  "sha2 0.10.9",
