@@ -37,7 +37,8 @@ SELECT throws_ok(
 
 -- Test 9: current version (2) accepted.
 SELECT lives_ok(
-  $$ SELECT record_tou_acceptance(90001, 70001, 2, '10.0.0.1'::inet) $$,
+  $$ SELECT record_tou_acceptance(p_user_id => 90001, p_tou_id => 70001,
+      p_version => 2, p_source_ip => '10.0.0.1'::inet) $$,
   'current ToU version accepted');
 
 -- Test 10: acceptance row landed with correct version, scoped to the user.

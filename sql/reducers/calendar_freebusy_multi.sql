@@ -1,5 +1,5 @@
 -- calendar_free_busy_multi: batch free/busy query for multiple calendars (Roadmap 3.4).
--- Used by the scheduling assistant POST /caldav/freebusy/batch endpoint.
+-- Used by the scheduling assistant POST /api/calendar/free-busy endpoint.
 -- Returns a JSONB array of {entity_id, email, type, intervals} for all requested calendars.
 --
 -- SHARING DEFAULTS (D11): when sharing.defaults is ON, personal-calendar
@@ -8,17 +8,12 @@
 -- fail-closed D10); rooms/equipment stay org-open (booking needs their busy
 -- blocks). OFF ⇒ byte-identical to the pre-toggle path.
 --
--- p_account_id: caller's account mailbox id (parseAccountID); validated as a real user
+-- p_mailbox_id: caller's account mailbox id (parseAccountID); validated as a real user
 -- p_cal_ids: array of calendar IDs (user mailboxes + room calendars)
 -- p_start, p_end: time range to query
 --
--- NOTE (ADR-003 exception): param 1 stays `p_account_id`, not `p_mailbox_id`. Frozen
--- migration V061__calendar_transp_exdate.sql redefines this function inline with
--- `p_account_id`; V001 \i-includes this reducer first, so renaming the param makes V061's
--- replay fail ("cannot change name of input parameter"). Migrations are frozen, so this
--- one account-scope param keeps the legacy name (still a mailbox id).
 CREATE OR REPLACE FUNCTION calendar_free_busy_multi(
-    p_account_id BIGINT,
+    p_mailbox_id BIGINT,
     p_cal_ids    BIGINT[],
     p_start      TIMESTAMPTZ,
     p_end        TIMESTAMPTZ
@@ -35,25 +30,25 @@ DECLARE
     v_viewer_uid BIGINT;
 BEGIN
     IF NOT public.rls_caller_is_privileged() THEN
-        IF NOT public.rls_mailbox_in_scope(p_account_id) THEN
+        IF NOT public.rls_mailbox_in_scope(p_mailbox_id) THEN
             RAISE EXCEPTION 'Forbidden' USING ERRCODE = '42501';
         END IF;
     END IF;
 
     -- Defaults gate (computed once; see header). OFF ⇒ org-open, byte-identical.
     v_gate := COALESCE((SELECT enabled FROM feature_toggles WHERE key = 'sharing.defaults'), FALSE);
-    -- Verify the caller is a real account. p_account_id is the caller's primary
-    -- MAILBOX id (parseAccountID — never a users.id; see the ADR-003 NOTE above),
+    -- Verify the caller is a real account. p_mailbox_id is the caller's primary
+    -- MAILBOX id (parseAccountID — never a users.id; see ADR-003),
     -- so this is a mailbox-existence check, mirroring calendar_free_busy's siblings
     -- (calendar_check_conflict / calendar_book_resource). A `users WHERE id =
-    -- p_account_id` predicate would match zero rows in production (user_id !=
+    -- p_mailbox_id` predicate would match zero rows in production (user_id !=
     -- mailbox_id) and spuriously raise — silently breaking batch free/busy.
-    PERFORM 1 FROM mailboxes WHERE id = p_account_id;
+    PERFORM 1 FROM mailboxes WHERE id = p_mailbox_id;
     IF NOT FOUND THEN
         RAISE EXCEPTION 'Calendar not found' USING ERRCODE = 'BZ001';
     END IF;
     IF v_gate THEN
-        SELECT user_id INTO v_viewer_uid FROM account_scope(p_account_id);
+        SELECT user_id INTO v_viewer_uid FROM account_scope(p_mailbox_id);
     END IF;
 
     FOREACH v_cal_id IN ARRAY p_cal_ids

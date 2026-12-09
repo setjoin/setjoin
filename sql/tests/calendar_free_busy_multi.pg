@@ -1,17 +1,7 @@
 -- pgTAP: calendar_freebusy_multi.sql — the access (ownership) gate.
 --
--- ADR-003 regression guard. calendar_free_busy_multi keeps the legacy param name
--- p_account_id (frozen V061 — Postgres forbids renaming a CREATE-OR-REPLACE input
--- param), but the VALUE is the caller's primary MAILBOX id (parseAccountID), never
--- a users.id. The access check must therefore probe the `mailboxes` table.
---
--- mk_account() gives DIVERGENT ids (user_id in 70000+, mailbox id in 90000+), so the
--- mailbox id passed as p_account_id is NOT a valid users.id. Under the OLD buggy
--- predicate (`PERFORM 1 FROM users WHERE id = p_account_id`) this call would match
--- zero rows and raise BZ006 — silently breaking batch free/busy for every real
--- account. With the fix (`mailboxes WHERE id = p_account_id`) it succeeds and returns
--- the requested calendar's busy intervals. This test PASSES with the fix and would
--- have raised BZ006 without it, so it genuinely guards the change.
+-- ADR-003: the first input is the authenticated user's mailbox ID. Divergent
+-- mailbox and user fixture IDs catch a mistaken users.id lookup.
 BEGIN;
 SELECT plan(5);
 
@@ -28,14 +18,14 @@ VALUES (94001, 94001, 'fbm-evt-1', 'Standup',
 
 -- (1) The ownership path: a valid mailbox id resolves (no spurious raise) and the
 --     batch query returns a JSONB array entry for the requested calendar. Under the
---     old `users WHERE id = p_account_id` predicate this would raise BZ006 instead.
+--     old users.id predicate this would raise BZ006 instead.
 SELECT is(
   jsonb_array_length(
     calendar_free_busy_multi(
-      (SELECT mb_id FROM _a),
-      ARRAY[94001]::BIGINT[],
-      '2026-06-15 00:00:00+00'::TIMESTAMPTZ,
-      '2026-06-16 00:00:00+00'::TIMESTAMPTZ)),
+      p_mailbox_id => (SELECT mb_id FROM _a),
+      p_cal_ids => ARRAY[94001]::BIGINT[],
+      p_start => '2026-06-15 00:00:00+00'::TIMESTAMPTZ,
+      p_end => '2026-06-16 00:00:00+00'::TIMESTAMPTZ)),
   1,
   'valid mailbox-id account resolves and returns one calendar entry (mailbox check, not users)'
 );

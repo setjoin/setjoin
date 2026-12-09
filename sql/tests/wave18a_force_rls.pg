@@ -526,14 +526,15 @@ SELECT throws_ok(
   'DEFINER GUC bind: jmap_calendar_share_set rejects forged p_mailbox_id under setjoin_app'
 );
 SELECT throws_ok(
-  $$SELECT calendar_free_busy((SELECT v FROM _w18a WHERE k = 'mb_a'), ARRAY[(SELECT v FROM _w18a WHERE k = 'mb_b')], now(), now() + interval '1 hour')$$,
+  $$SELECT calendar_free_busy(p_mailbox_id => (SELECT v FROM _w18a WHERE k = 'mb_a'),
+    p_user_ids => ARRAY[(SELECT v FROM _w18a WHERE k = 'mb_b')], p_start => now(), p_end => now() + interval '1 hour')$$,
   '42501', NULL,
-  'DEFINER GUC bind: calendar_free_busy rejects forged p_account_id under setjoin_app'
+  'DEFINER GUC bind: calendar_free_busy rejects forged p_mailbox_id under setjoin_app'
 );
 SELECT throws_ok(
   $$SELECT calendar_free_busy_multi((SELECT v FROM _w18a WHERE k = 'mb_a'), ARRAY[(SELECT v FROM _w18a WHERE k = 'cal_b')], now(), now() + interval '1 hour')$$,
   '42501', NULL,
-  'DEFINER GUC bind: calendar_free_busy_multi rejects forged p_account_id under setjoin_app'
+  'DEFINER GUC bind: calendar_free_busy_multi rejects forged p_mailbox_id under setjoin_app'
 );
 SELECT throws_ok(
   $$SELECT calendar_check_conflict((SELECT v FROM _w18a WHERE k = 'mb_a'), (SELECT v FROM _w18a WHERE k = 'cal_b'), now(), now() + interval '1 hour')$$,
