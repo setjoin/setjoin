@@ -74,8 +74,10 @@ INSERT INTO users (id, username, domain_id, email, display_name, totp_enabled, m
   VALUES (9004, 'no_webauthn', (SELECT id FROM domains WHERE name = 'pg.test'), 'nowa@pg.test', 'No WA User', FALSE, FALSE);
 INSERT INTO users (id, username, domain_id, email, display_name, totp_enabled, push_mfa_enabled, mfa_exempt)
   VALUES (9005, 'push_mfa_user', (SELECT id FROM domains WHERE name = 'pg.test'), 'push@pg.test', 'Push MFA User', FALSE, TRUE, FALSE);
-INSERT INTO users (id, username, domain_id, email, display_name, totp_enabled, webauthn_credentials, mfa_exempt)
-  VALUES (9006, 'legacy_webauthn', (SELECT id FROM domains WHERE name = 'pg.test'), 'legacywa@pg.test', 'Legacy WA User', FALSE, '[{"id":"legacy"}]'::jsonb, FALSE);
+INSERT INTO users (id, username, domain_id, email, display_name, totp_enabled, mfa_exempt)
+  VALUES (9006, 'revoked_passkey', (SELECT id FROM domains WHERE name = 'pg.test'), 'revoked@pg.test', 'Revoked Passkey User', FALSE, FALSE);
+INSERT INTO passkey_credentials(id,user_id,public_key,revoked_at)
+  VALUES (digest('revoked-id','sha256'),9006,digest('revoked-key','sha256'),now());
 INSERT INTO users (id, username, domain_id, email, display_name, totp_enabled, mfa_exempt)
   VALUES (9007, 'passkey_only', (SELECT id FROM domains WHERE name = 'pg.test'), 'passkey@pg.test', 'Passkey User', FALSE, FALSE);
 INSERT INTO passkey_credentials(id,user_id,public_key)
@@ -134,11 +136,11 @@ SELECT results_eq(
     'push-only user returns enrolled'
 );
 
--- Test 16: the legacy JSON WebAuthn column cannot bypass required MFA.
+-- Test 16: a revoked passkey does not satisfy required MFA.
 SELECT results_eq(
     $$ SELECT mfa_status(9006)->>'status' $$,
     $$ SELECT 'enrollment_required' $$,
-    'legacy WebAuthn-only user must enroll a password-step-up factor'
+    'user with a revoked passkey must enroll a password-step-up factor'
 );
 
 -- Test 17: a normalized passkey remains a separate passwordless login method.
@@ -155,11 +157,11 @@ SELECT is(
     'mfa_status reports active normalized passkeys'
 );
 
--- Test 19: legacy JSON credentials are not counted as active passkeys.
+-- Test 19: revoked credentials are not counted as active passkeys.
 SELECT is(
     (SELECT (mfa_status(9006)->>'webauthn_count')::INT),
     0,
-    'enrollment-required response does not present legacy JSON as active MFA'
+    'enrollment-required response does not count revoked passkeys as active MFA'
 );
 
 SELECT * FROM finish();

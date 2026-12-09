@@ -99,9 +99,7 @@ BEGIN
   END IF;
 
   -- Password-first login can challenge only TOTP or push. Passkeys are a
-  -- separate passwordless login entry point, never a password step-up method;
-  -- the legacy users.webauthn_credentials JSON must therefore not satisfy this
-  -- admission gate either.
+  -- separate passwordless login entry point, never a password step-up method.
   IF v_totp_enabled OR v_push_enabled THEN
     RETURN jsonb_build_object('status', 'enrolled',
       'totp', v_totp_enabled,

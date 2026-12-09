@@ -194,6 +194,10 @@ def prepare_schema(case, v314_preimage):
     assert saved, f"missing schema migration fixture rows: {where}"
     setup = []
     restore = []
+    if case["schema"] == "behind" and SCHEMA_LATEST == 318:
+        # A V317 preimage still has this column, including on a retry after rollback.
+        setup.append("ALTER TABLE public.users ADD COLUMN webauthn_credentials jsonb NOT NULL DEFAULT '[]'")
+        restore.append("ALTER TABLE public.users DROP COLUMN IF EXISTS webauthn_credentials RESTRICT")
     if v314_preimage:
         # An installed V313 has both worker-owned tombstones before V314 is applied.
         for signature in OFFICE_SHIMS:
@@ -333,6 +337,21 @@ def run(binary, case):
     all_before = snapshot(sql) if case["args"][0]=="bootstrap-admin" or (case.get("users") or case.get("snapshot")) else None
     before = sql("SELECT COALESCE(json_agg(version ORDER BY version),'[]') FROM schema_migrations")
     proc = subprocess.run([str(Path(binary).resolve()), *[arg.replace("{ROOT}",case["root"]) for arg in case["args"]]], env=env, input=case.get("stdin", ""), text=True, capture_output=True, timeout=30)
+    if SCHEMA_LATEST >= 318 and case["args"][:2] in (["schema", "check"], ["schema", "apply"]):
+        expected_column = (
+            SCHEMA_LATEST == 318
+            and case.get("schema") == "behind"
+            and case["name"] not in ("schema-apply", "schema-yes")
+        )
+        column = sql("""SELECT EXISTS (
+            SELECT 1 FROM pg_catalog.pg_attribute
+            WHERE attrelid = 'public.users'::regclass
+              AND attname = 'webauthn_credentials' AND NOT attisdropped
+        )""")
+        assert column == ("t" if expected_column else "f"), (
+            f"{case['name']}: expected public.users.webauthn_credentials "
+            f"{'present' if expected_column else 'absent'}, got catalog result {column!r}"
+        )
     proc.stdout = proc.stdout.replace(case["root"],"{ROOT}")
     proc.stderr = proc.stderr.replace(case["root"],"{ROOT}")
     if case.get("service_object"):
@@ -495,6 +514,10 @@ if __name__ == "__main__":
             path.write_text(json.dumps(result, indent=2) + "\n")
         else:
             expected = schema_expectation(case, expected_normalization(json.loads(path.read_text())))
+            if case["args"][0] == "bootstrap-admin":
+                for row in expected["database_effects"]["tables"].get("users", {}).get("added", []):
+                    if "webauthn_credentials" in row:
+                        assert row.pop("webauthn_credentials") == [], "nonempty legacy passkey in recorded user"
             if case["name"] == "schema-current-human":
                 # Recorded Wave 1.9 (#547) divergence: fail-closed RLS preflight
                 # stderr line when running schema check on superuser TEST_DB_DSN.

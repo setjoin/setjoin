@@ -795,7 +795,7 @@ Mailbox forwarding runs on new arrivals. A single-rule or all-rule historical sw
 ### Auth policy
 
 - **`validate_password()`** (`reducers/auth_policy.sql`) — first enforces the shared 72-byte UTF-8 credential-writer ceiling, then configurable complexity (length, uppercase, lowercase, digit, special) read from `system_config`. Above-bound input is a validation result, never a late bcrypt 500. `STABLE`; called by authserver and gateway.
-- **`mfa_status()`** (`reducers/auth_policy.sql`) — reads `system_config.mfa_enforcement_mode` + `feature_toggles.feature.require_mfa`; returns `exempt`, `enrolled`, `enrollment_required`, or `optional` for a user. Password-first `enrolled` means TOTP or Push is challengeable; normalized passkeys are informational/passwordless-only and legacy `users.webauthn_credentials` JSON is ignored. `STABLE`.
+- **`mfa_status()`** (`reducers/auth_policy.sql`) — reads `system_config.mfa_enforcement_mode` + `feature_toggles.feature.require_mfa`; returns `exempt`, `enrolled`, `enrollment_required`, or `optional` for a user. Password-first `enrolled` means TOTP or Push is challengeable; normalized passkeys are informational/passwordless-only. V318 retires the empty legacy `users.webauthn_credentials` column. A database containing any other JSON value must reconcile its historical data before the upgrade can proceed. The migration preserves `users.webauthn_user_handle` and the active and revoked rows in `passkey_credentials`. `STABLE`.
 
 ### Health check & alerting
 

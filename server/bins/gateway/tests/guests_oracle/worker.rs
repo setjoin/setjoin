@@ -68,7 +68,9 @@ pub async fn run(kind: &str) -> Result<(), BoxError> {
   let mut effects=vec![];for table in before.keys().cloned().collect::<Vec<_>>(){let mut old=json!(before.remove(&table).unwrap());let mut new=json!(after.remove(&table).unwrap());normalize(&mut old,&table,&f)?;normalize(&mut new,&table,&f)?;worker_normalize(&mut old,"",intent,guest)?;worker_normalize(&mut new,"",intent,guest)?;effects.push(json!({"table":table,"before":old,"after":new}));}
   for v in &mut audit{normalize(v,"audit",&f)?;}for v in &mut notify{normalize(v,"notify",&f)?;}
   let mut observation=json!({"effects":effects,"audit":audit,"notify":notify,"sfu":calls.lock().unwrap().clone()});super::mail::replace(&mut observation,&f.domain_names[0],"host.test");
-  let file=std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("../../tests/conformance/guests/goldens/worker-{kind}.json"));if recording{super::record(&file,&json!({"format":1,"worker":"guest-lifecycle","case":kind,"go_source":std::env::var("GOFREE_GO_SOURCE")?,"observation":observation}))?;}else{let expected:Value=serde_json::from_slice(&std::fs::read(file)?)?;golden::compare(&expected["observation"],&observation)?;eprintln!("GOLDEN-WORKER-REPLAY: guest-lifecycle :: {kind}");}Ok::<_,BoxError>(())
+  let file=std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("../../tests/conformance/guests/goldens/worker-{kind}.json"));if recording{super::record(&file,&json!({"format":1,"worker":"guest-lifecycle","case":kind,"go_source":std::env::var("GOFREE_GO_SOURCE")?,"observation":observation}))?;}else{let mut expected:Value=serde_json::from_slice(&std::fs::read(file)?)?;
+      super::project_guest_user_rows(&mut expected["observation"]["effects"])?;
+      golden::compare(&expected["observation"],&observation)?;eprintln!("GOLDEN-WORKER-REPLAY: guest-lifecycle :: {kind}");}Ok::<_,BoxError>(())
  }.await;
     c.batch_execute("BEGIN;SET LOCAL session_replication_role=replica")
         .await?;
