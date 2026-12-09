@@ -58,15 +58,7 @@ pub async fn parity(
 }
 
 /// Go's `json.Marshal` string: HTML-escaped, ` `/` ` escaped.
-fn go_string(value: &str) -> String {
-    serde_json::to_string(value)
-        .expect("string")
-        .replace('<', "\\u003c")
-        .replace('>', "\\u003e")
-        .replace('&', "\\u0026")
-        .replace('\u{2028}', "\\u2028")
-        .replace('\u{2029}', "\\u2029")
-}
+use setjoin_http_wire::go_string;
 
 fn digest(json: &str) -> String {
     Sha256::digest(json.as_bytes())

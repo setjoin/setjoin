@@ -21,6 +21,7 @@ path = "src/main.rs"
 oracle-mutants = ["setjoin-mail-security/oracle-mutants", "setjoin-contracts/oracle-mutants", "setjoin-authz/oracle-mutants", "setjoin-rules/oracle-mutants", "setjoin-devices/oracle-mutants", "setjoin-calendar/oracle-mutants", "setjoin-compliance/oracle-mutants", "setjoin-imap/oracle-mutants", "setjoin-platform/oracle-mutants"]
 
 [dependencies]
+setjoin-http-wire = { path = "../../crates/http-wire" }
 percent-encoding = "=2.3.2"
 setjoin-calendar-format = { path = "../../crates/calendar-format" }
 setjoin-search = { path = "../../crates/search" }

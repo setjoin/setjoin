@@ -76,7 +76,7 @@ pub mod metrics;
 pub mod office;
 pub mod office_provider;
 pub mod offline;
-pub mod problem;
+pub use setjoin_http_wire::problem;
 pub mod proxy;
 pub mod recovery;
 pub mod recovery_begin;

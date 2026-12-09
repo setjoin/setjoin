@@ -1,6 +1,6 @@
 # Conditional access (F03, #313/#314)
 
-`setjoin-conditional-access` depends only on foundation crates (`authz`, `contracts`, `db`,
+`setjoin-conditional-access` depends only on foundation crates (`http-wire`, `authz`, `contracts`, `db`,
 `pg`) and no other family crate. The gateway adapter `bins/gateway/src/conditional_access.rs`
 translates HTTP (one `Intercept`, a method/pattern `action()` table, one `gate()`); business
 authority stays in reducers. The actor comes from the sealed auth context; path ids, query

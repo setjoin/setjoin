@@ -7,6 +7,7 @@ publish.workspace = true
 autotests = false
 
 [dependencies]
+setjoin-http-wire = { path = "../../http-wire" }
 setjoin-authz = { path = "../../authz" }
 setjoin-contracts = { path = "../../contracts" }
 setjoin-config-secret = { path = "../../config-secret" }

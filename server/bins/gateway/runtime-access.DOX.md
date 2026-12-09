@@ -39,7 +39,7 @@ listeners are acquired before initialization, invalidate on NOTIFY and again aft
 last-good break-glass. Raw metadata has a 30 s TTL; user memberships 60 s. Shutdown signals and
 joins `PolicyRuntime` tasks cleanly.
 
-All runtime problem/map bodies are built in `problem.rs`, including Go's machine titles,
+All runtime problem/map bodies are built in `setjoin_http_wire::problem`, including Go's machine titles,
 sorted map keys, empty remediation and newline. Device denial maps keep Go's JSON media type.
 DPoP uses the external path without query; device HMAC verifies the external request URI
 path+query without stripping `/api` (`#281`).
@@ -60,7 +60,7 @@ The adapter still owns origin-session, device, policy-generation and blob owners
 Flag lookup precedes proof selection. A presented credential that cannot produce a
 runtime proof is refused locally with 401 when any runtime gate flag is enabled;
 unsupported credentials cannot silently bypass a gate. Guest-status and flag read
-errors refuse locally with 503, using the canonical `problem.rs` struct encoder.
+errors refuse locally with 503, using the shared `Problem` struct encoder.
 These refusals never dispatch the adapter or add a Go fallback. HTTP fault/control
 coverage is `runtime_access_failures`; gated attachment recordings and the skipped-gate
 mutant live in `attachment_transfer` and are described in the corpus README above.

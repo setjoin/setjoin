@@ -10,6 +10,7 @@ autotests = false
 oracle-mutants = ["setjoin-contracts/oracle-mutants", "setjoin-authz/oracle-mutants"]
 
 [dependencies]
+setjoin-http-wire = { path = "../../http-wire" }
 setjoin-authz = { path = "../../authz" }
 setjoin-contracts = { path = "../../contracts" }
 setjoin-db = { path = "../../db" }

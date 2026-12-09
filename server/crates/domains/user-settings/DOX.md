@@ -2,7 +2,7 @@
 
 All 29 F19 routes are ON; F19 has no workers. `inventory_guard` asserts every F19 route is ON.
 
-`setjoin-user-settings` depends only on foundation crates (`authz`, `contracts`, `db`, `pg`)
+`setjoin-user-settings` depends only on foundation crates (`http-wire`, `authz`, `contracts`, `db`, `pg`)
 and no other family crate. The gateway adapter `bins/gateway/src/user_settings.rs`
 translates HTTP (one `Intercept`, a method/pattern `action()` table); business authority
 stays in reducers or Go's own single statement. Every F19 route is gated by Go's
