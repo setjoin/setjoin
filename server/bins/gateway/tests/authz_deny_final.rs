@@ -519,6 +519,55 @@ async fn rule_template_apply_allows_mailboxless_admin_with_null_mailbox() -> Res
             mailbox_id, None,
             "mailbox-less admin rule must have rules.mailbox_id IS NULL"
         );
+        let forwarding = r#"{"address":"desk@internal","keepOriginal":false}"#;
+        assert_eq!(
+            invoke(
+                &route,
+                "POST",
+                "/api/admin/rules?forwarding=1",
+                Some(&bearer),
+                forwarding
+            )
+            .await
+            .0,
+            403
+        );
+        assert_eq!(
+            invoke(
+                &route,
+                "PATCH",
+                &format!("/api/admin/rules/{rule_id}"),
+                Some(&bearer),
+                r#"{"address":"desk@internal","keepOriginal":false,"observedActions":[]}"#
+            )
+            .await
+            .0,
+            403
+        );
+        assert_eq!(
+            invoke(
+                &route,
+                "PUT",
+                &format!("/api/admin/rules/{rule_id}"),
+                Some(&bearer),
+                "{}"
+            )
+            .await
+            .0,
+            404
+        );
+        let transport: bool = owner
+            .query_one(
+                "SELECT is_transport_rule FROM rules WHERE id=$1",
+                &[&rule_id],
+            )
+            .await?
+            .get(0);
+        assert!(
+            !transport,
+            "a mailboxless nontransport rule must remain nontransport"
+        );
+
         Ok::<(), BoxError>(())
     })
     .catch_unwind()
@@ -550,6 +599,112 @@ async fn rule_template_apply_allows_mailboxless_admin_with_null_mailbox() -> Res
         .await;
     match outcome {
         Ok(res) => res,
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
+}
+
+#[tokio::test]
+async fn forwarding_editor_requires_unrestricted_pipeline_assignment() -> Result<(), BoxError> {
+    let _serial = SERIAL.lock().await;
+    let Some(db) = Db::for_case("forwarding-editor-scope") else {
+        return Ok(());
+    };
+    let owner = db.connect().await?;
+    let account = fixture::account(&owner, "forwarding-scope").await?;
+    let name = format!("forwarding-scope-{}", account.user);
+    let outcome = std::panic::AssertUnwindSafe(async {
+        let role: i64 = owner
+            .query_one(
+                "INSERT INTO admin_role_groups(name,permissions) VALUES($1,ARRAY['mail.pipeline']) RETURNING id",
+                &[&name],
+            )
+            .await?
+            .get(0);
+        owner
+            .execute(
+                "INSERT INTO admin_role_assignments(user_id,role_group_id,granted_by,eligible) VALUES($1,$2,$1,false)",
+                &[&account.user, &role],
+            )
+            .await?;
+        let ou: i64 = owner
+            .query_one(
+                "INSERT INTO departments(name,path,ldap_ou) VALUES($1,$1,$1) RETURNING id",
+                &[&name],
+            )
+            .await?
+            .get(0);
+        let set: i64 = owner
+            .query_one("INSERT INTO admin_scope_sets(name) VALUES($1) RETURNING id", &[&name])
+            .await?
+            .get(0);
+        let exec = common::patient_exec(db.app.as_deref().unwrap_or(&db.dsn), 4)?;
+        let worker = common::patient_worker(&db.dsn, 4)?;
+        let route = RulesRoute {
+            tx_factory: common::tx_factory_with(&exec, &worker),
+            exec,
+            worker,
+            keys: keys(),
+            issuer: ISSUER.into(),
+        };
+        let bearer = format!("Bearer {}", token(account.user, json!({"admin": true})));
+        let list_path = "/api/admin/rules?forwarding=1";
+        let capability = "x-setjoin-manage-forwarding";
+        let (status, headers, _) = invoke(&route, "GET", list_path, Some(&bearer), "").await;
+        assert_eq!(status, 200);
+        assert_eq!(headers.get(capability).and_then(|v| v.to_str().ok()), Some("true"));
+        for (scope, id) in [("ou", ou), ("set", set)] {
+            owner
+                .execute(
+                    "UPDATE admin_role_assignments SET scope_type=$3,scope_id=$4 WHERE user_id=$1 AND role_group_id=$2",
+                    &[&account.user, &role, &scope, &id],
+                )
+                .await?;
+            let (status, headers, _) = invoke(&route, "GET", list_path, Some(&bearer), "").await;
+            assert_eq!(status, 200, "{scope} reader");
+            assert!(!headers.contains_key(capability), "{scope} reader");
+            assert_eq!(
+                invoke(&route, "POST", list_path, Some(&bearer), r#"{"address":"desk@internal"}"#).await.0,
+                403,
+                "{scope} create"
+            );
+            assert_eq!(
+                invoke(&route, "PATCH", "/api/admin/rules/1", Some(&bearer),
+                    r#"{"address":"desk@internal","keepOriginal":true,"observedActions":[]}"#).await.0,
+                403,
+                "{scope} edit"
+            );
+        }
+        Ok::<(), BoxError>(())
+    })
+    .catch_unwind()
+    .await;
+
+    owner
+        .execute(
+            "DELETE FROM admin_role_assignments WHERE user_id=$1",
+            &[&account.user],
+        )
+        .await?;
+    owner
+        .execute("DELETE FROM admin_role_groups WHERE name=$1", &[&name])
+        .await?;
+    owner
+        .execute("DELETE FROM departments WHERE name=$1", &[&name])
+        .await?;
+    owner
+        .execute("DELETE FROM admin_scope_sets WHERE name=$1", &[&name])
+        .await?;
+    owner
+        .batch_execute(&format!(
+            "BEGIN; SET LOCAL session_replication_role=replica; \
+             DELETE FROM admin_audit_log WHERE user_id={0} OR \
+             (action='console.denied' AND before_state->>'actor'='final359-{0}@example.test'); COMMIT;",
+            account.user
+        ))
+        .await?;
+    fixture::remove(&owner, &account).await?;
+    match outcome {
+        Ok(result) => result,
         Err(panic) => std::panic::resume_unwind(panic),
     }
 }

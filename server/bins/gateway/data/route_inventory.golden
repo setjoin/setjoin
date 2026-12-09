@@ -407,6 +407,7 @@ GET /v1/agent/grants	requireAuth
 GET /v1/agent/mail/threads/{threadId}	(none)
 GET /v1/agent/me	(none)
 GET /v1/agent/oauth/authorize	requireAuth
+PATCH /admin/rules/{id}	adminLimit > requireAuth > requireMailPipeline > requireOrgWideSurface
 PATCH /v1/agent/grants/{grantId}	requireAuth
 POST /admin/access-reviews	adminLimit > requireAuth > requireRolesManage
 POST /admin/access-reviews/{id}/close	adminLimit > requireAuth > requireRolesManage

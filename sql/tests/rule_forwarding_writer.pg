@@ -1,0 +1,45 @@
+-- The narrow writer derives the mailbox from signed context and saves the same actions delivery uses.
+BEGIN;
+SELECT plan(17);
+SELECT mk_account('fw-editor') AS mb, mk_account('fw-foreign') AS other_mb \gset
+SELECT user_id AS actor FROM mailboxes WHERE id=:mb \gset
+SELECT rule_config_forwarding_save(:actor,:mb,NULL,NULL,'"Desk Ops"@internal',TRUE) AS saved \gset
+SELECT results_eq(format('SELECT mailbox_id,conditions,actions FROM rules WHERE id=%s', :'saved'),
+    format($$VALUES (%s::bigint, '[]'::jsonb, '[{"type":"forward_to","params":{"address":"\"Desk Ops\"@internal"}}]'::jsonb)$$, :mb),
+    'a checked incoming rule binds the signed primary and retains the original');
+UPDATE rules SET priority=8,stop_processing=true,conditions='[{"field":"subject","op":"equals","value":"Case"}]' WHERE id=:'saved';
+SELECT actions AS original FROM rules WHERE id=:'saved' \gset
+SELECT is(rule_config_forwarding_save(:actor,:mb,:'saved',:'original','team{ops}@xn--bcher-kva.test',FALSE), :'saved', 'unchecked update succeeds');
+SELECT results_eq(format('SELECT priority,stop_processing,conditions,actions FROM rules WHERE id=%s', :'saved'),
+    $$VALUES (8,TRUE,'[{"field":"subject","op":"equals","value":"Case"}]'::jsonb,
+        '[{"type":"forward_to","params":{"address":"team{ops}@xn--bcher-kva.test"}},{"type":"discard"}]'::jsonb)$$,
+    'only the observed actions change');
+SELECT is(rule_config_forwarding_save(:actor,:mb,:'saved',:'original','desk@internal',TRUE),'conflict','stale editor preserves the current program');
+SELECT is(rule_config_forwarding_save(:actor,:other_mb,NULL,NULL,'desk@internal',FALSE),'missing','another user mailbox cannot be targeted');
+SELECT is(rule_config_forwarding_save(:actor,0,NULL,NULL,'desk@internal',TRUE),'missing','mailboxless form cannot create a rule');
+SELECT is(rule_config_forwarding_save(:actor,:mb,NULL,NULL,'desk+{{address}}@mx.test',FALSE),'invalid','unresolved address cannot be saved');
+UPDATE rules SET actions='[{"type":"discard"},{"type":"forward_to","params":{"address":"desk@internal"}}]' WHERE id=:'saved';
+SELECT actions AS reversed FROM rules WHERE id=:'saved' \gset
+SELECT is(rule_config_forwarding_save(:actor,:mb,:'saved',:'reversed','desk@internal',FALSE),:'saved','saved remove-first preference can be edited');
+SELECT is((SELECT actions FROM rules WHERE id=:'saved'),:'reversed'::jsonb,'remove-first order survives an unchanged preference');
+SELECT is(rule_forwarding_keep('[{"type":"forward_to","params":{"address":"desk@internal"}},{"type":"categorize","params":{"category":"Forwarded"}}]'),
+    NULL::boolean, 'a categorized keep is inspectable but cannot be represented by the basic editor');
+UPDATE rules SET actions='[{"type":"forward_to"},{"type":"discard"}]' WHERE id=:'saved';
+SELECT actions AS unbound FROM rules WHERE id=:'saved' \gset
+SELECT is(rule_config_forwarding_save(:actor,:mb,:'saved',:'unbound','desk@internal',FALSE),'conflict','the form does not activate an unbound remove-copy program');
+SELECT is((SELECT actions FROM rules WHERE id=:'saved'),:'unbound'::jsonb,'unbound original stays intact');
+SELECT is(rule_forwarding_keep('[{"type":"forward_to","params":{"address":"desk@internal","policy":"custom"}}]'),NULL::boolean,'custom forward parameters remain read-only');
+SELECT is(rule_forwarding_keep('[{"type":"forward_to","params":{"address":"desk@internal"}},{"type":"forward_to","params":{"address":"more@internal"}}]'),
+    NULL::boolean, 'multiple recipients cannot be reduced to one by editing');
+SELECT ok(rule_forwarding_address_valid(to_jsonb(repeat('a',64)||'@'||repeat('b',63)||'.'||repeat('c',63)||'.'||repeat('d',61)))
+    AND NOT rule_forwarding_address_valid(to_jsonb(repeat('a',64)||'@'||repeat('b',63)||'.'||repeat('c',63)||'.'||repeat('d',62))),
+    'wire-ready address boundary accepts 254 and rejects 255 octets');
+SELECT ok(rule_forwarding_address_valid(to_jsonb(repeat('a',64)||'@internal'))
+    AND NOT rule_forwarding_address_valid(to_jsonb(repeat('a',65)||'@internal')), 'local-part limit is 64 octets');
+INSERT INTO mailboxes (user_id,domain_id,email,display_name,type,is_primary)
+    SELECT user_id,domain_id,'secondary-' || email,'Secondary','personal',FALSE FROM mailboxes WHERE id=:mb
+    RETURNING id AS secondary \gset
+SELECT is(rule_config_forwarding_save(:actor,:secondary,NULL,NULL,'desk@internal',TRUE),'missing',
+    'the same actor cannot use the primary-mailbox form on a secondary mailbox');
+SELECT * FROM finish();
+ROLLBACK;

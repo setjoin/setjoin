@@ -79,7 +79,7 @@ export async function createRule(input: RuleInput): Promise<number> {
 	return data.id;
 }
 
-export async function updateRule(id: number, input: RuleInput): Promise<void> {
+export async function updateRule(id: number, input: Omit<RuleInput, 'actions' | 'conditions'> & Partial<Pick<RuleInput, 'actions' | 'conditions'>>): Promise<void> {
 	const { error, response } = await rulesEdgeClient.PUT('/api/settings/rules/{id}', {
 		params: { path: { id } },
 		body: input

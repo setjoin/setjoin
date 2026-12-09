@@ -22,7 +22,7 @@
 	// ── Rule-engine vocab (mirrors eval_condition + apply_action in rule_engine.sql) ──
 	const FIELDS = ['from_addr', 'subject', 'body', 'spam_score', 'size_bytes', 'has_attachments', 'sender_domain'] as const;
 	const OPS = ['contains', 'not_contains', 'equals', 'not_equals', 'starts_with', 'gt', 'lt', 'gt_bytes', 'lt_bytes', 'is_true', 'matches_regex', 'in_list'] as const;
-	const ACTIONS = ['move_to', 'flag', 'mark_read', 'categorize', 'delete', 'forward_to', 'add_header', 'bcc', 'append_footer', 'redirect'] as const;
+	const ACTIONS = ['move_to', 'flag', 'mark_read', 'categorize', 'delete'] as const;
 	const RUN_ON: RunOn[] = ['server', 'client', 'both'];
 
 	// action type → single param key (null = no parameter)
@@ -126,7 +126,51 @@
 		error = '';
 	}
 
+	// Only offer this flat organizer when saving can reproduce the stored program.
+	function canEdit(r: UserRule): boolean {
+		return Array.isArray(r.conditions) && r.conditions.every(c =>
+			c && (FIELDS as readonly string[]).includes(c.field) && (OPS as readonly string[]).includes(c.op)
+			&& typeof c.value === 'string' && Object.keys(c).every(k => ['field', 'op', 'value'].includes(k))
+		) && Array.isArray(r.actions) && r.actions.every(a => {
+			if (!a || !(ACTIONS as readonly string[]).includes(a.type)) return false;
+			const k = paramKeyFor(a.type);
+			if (!k) return Object.keys(a).every(key => key === 'type');
+			return Object.keys(a).every(key => key === 'type' || key === 'params')
+				&& a.params && Object.keys(a.params).length === 1 && typeof a.params[k] === 'string';
+		});
+	}
+
+	// Personal create decodes object entries with a case-insensitive "type" key.
+	// Nested condition objects pass through unchanged, even when the editor cannot edit them.
+	function personalEntryAllowed(entry: unknown, action: boolean): boolean {
+		if (entry === null) return true;
+		if (typeof entry !== 'object' || Array.isArray(entry)) return false;
+		let kind = '';
+		for (const [key, value] of Object.entries(entry)) {
+			if (key.toLowerCase() !== 'type' || value === null) continue;
+			if (typeof value !== 'string') return false;
+			kind = value;
+		}
+		return !action || !['forward_to', 'redirect', 'bcc', 'add_header', 'append_footer'].includes(kind);
+	}
+
+	function canAuthorActions(r: UserRule): boolean {
+		return Array.isArray(r.actions) && r.actions.every(a => personalEntryAllowed(a, true));
+	}
+
+	function canRestore(r: UserRule): boolean {
+		const bytes = (text: string) => new TextEncoder().encode(text).length;
+		return r.name.length > 0 && bytes(r.name) <= 200
+			&& ['server', 'client', 'both'].includes(r.runOn)
+			&& canAuthorActions(r)
+			&& Array.isArray(r.conditions) && r.conditions.every(c => personalEntryAllowed(c, false))
+			&& [r.conditions, r.actions].every(program =>
+				program.length <= 20 && bytes(JSON.stringify(program)) <= 16 * 1024
+			);
+	}
+
 	function startEdit(r: UserRule) {
+		if (!canEdit(r)) return;
 		const next: FormModel = {
 			id: r.id,
 			name: r.name,
@@ -134,8 +178,6 @@
 			priority: String(r.priority),
 			runOn: r.runOn,
 			stopProcessing: r.stopProcessing,
-			// Only flat simple conditions round-trip through the builder; grouped
-			// conditions (created elsewhere) degrade to an empty condition list.
 			conditions: (Array.isArray(r.conditions) ? r.conditions : [])
 				.filter((c) => c && typeof c.field === 'string')
 				.map((c) => ({ field: c.field, op: c.op, value: c.value ?? '' })),
@@ -216,8 +258,7 @@
 				enabled: !r.enabled,
 				priority: r.priority,
 				runOn: r.runOn,
-				conditions: r.conditions,
-				actions: r.actions,
+				...(canEdit(r) ? { conditions: r.conditions, actions: r.actions } : {}),
 				stopProcessing: r.stopProcessing
 			});
 			await load();
@@ -239,6 +280,10 @@
 		try {
 			await deleteRule(r.id);
 			await load();
+			if (!canRestore(r)) {
+				showToast(t('rules.deleted'));
+				return;
+			}
 			showToast(t('rules.deleted'), {
 				actionLabel: t('common.undo'),
 				onAction: async () => {
@@ -309,6 +354,7 @@
 			.join(` ${t('rules.and')} `);
 		const acts = (Array.isArray(r.actions) ? r.actions : [])
 			.map((a) => {
+				if (!a) return '';
 				const label = t(`rules.action.${a.type}`);
 				const k = paramKeyFor(a.type);
 				const p = k ? a.params?.[k] : '';
@@ -408,7 +454,7 @@
 			{#each rules as r (r.id)}
 				<div class="sj-rules-entry">
 					<div class="sj-rules-item">
-						<Switch checked={r.enabled} onchange={() => toggle(r)} />
+						<Switch checked={r.enabled} disabled={!r.enabled && !canAuthorActions(r)} onchange={() => toggle(r)} />
 						<div class="sj-rules-item__body">
 							<span class="sj-rules-item__name">{r.name}</span>
 							<span class="sj-rules-item__summary">{summarize(r)}</span>
@@ -416,9 +462,13 @@
 						<IconButton label={t('rules.applyExisting')} variant="ghost" size="sm" onclick={() => openApply(r)}>
 							<Icon name="RefreshCw" size={14} strokeWidth={1.75} />
 						</IconButton>
+						{#if canEdit(r)}
 						<IconButton label={t('rules.edit')} variant="ghost" size="sm" onclick={() => startEdit(r)}>
 							<Icon name="Pencil" size={14} strokeWidth={1.75} />
 						</IconButton>
+						{:else}
+							<details><summary>{t('rules.actions')}</summary><pre>{JSON.stringify({ conditions: r.conditions, actions: r.actions }, null, 2)}</pre></details>
+						{/if}
 						<IconButton label={t('rules.delete')} variant="ghost" size="sm" onclick={() => remove(r)}>
 							<Icon name="Trash2" size={14} strokeWidth={1.75} />
 						</IconButton>

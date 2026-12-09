@@ -2788,6 +2788,82 @@ paths:
                 $ref: '#/components/schemas/Common.ProblemDetails'
       tags:
         - AdminRoles
+  /api/admin/rules/{id}:
+    patch:
+      operationId: AdminForwardingOperations_editForwarding
+      summary: Change a forwarding destination or local copy preference
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+      responses:
+        '204':
+          description: 'There is no content to send for this request, but the headers may be useful. '
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '404':
+          description: The server cannot find the requested resource.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '409':
+          description: The request conflicts with the current state of the server.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '413':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - Rules
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Rules.ForwardingEdit'
   /api/admin/switches:
     get:
       operationId: AdminSwitchesApi_listSwitches
@@ -17290,6 +17366,22 @@ components:
           type: integer
           format: int64
       description: Identifier of a newly created rule.
+    Rules.ForwardingEdit:
+      type: object
+      required:
+        - address
+        - keepOriginal
+        - observedActions
+      properties:
+        address:
+          type: string
+        keepOriginal:
+          type: boolean
+        observedActions:
+          type: array
+          items:
+            $ref: '#/components/schemas/Rules.RuleAction'
+      description: Lossless update to an already-bound incoming forwarding rule in the authenticated administrator's primary mailbox.
     Rules.RetroWindow:
       type: string
       enum:

@@ -225,3 +225,28 @@ interface RulesOperations {
     | TooManyRequestsProblem
     | ServiceUnavailableProblem;
 }
+
+@doc("Lossless update to an already-bound incoming forwarding rule in the authenticated administrator's primary mailbox.")
+model ForwardingEdit {
+  address: string;
+  keepOriginal: boolean;
+  observedActions: RuleAction[];
+}
+
+@tag("Rules")
+interface AdminForwardingOperations {
+  @patch(#{ implicitOptionality: false })
+  @route("/api/admin/rules/{id}")
+  @summary("Change a forwarding destination or local copy preference")
+  editForwarding(@path id: int64, @body body: ForwardingEdit):
+    | RuleNoContentResponse
+    | BadRequestProblem
+    | UnauthorizedProblem
+    | ForbiddenProblem
+    | NotFoundProblem
+    | ConflictProblem
+    | PayloadTooLargeProblem
+    | TooManyRequestsProblem
+    | InternalServerProblem
+    | ServiceUnavailableProblem;
+}

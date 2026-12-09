@@ -1,7 +1,7 @@
 # Rules and rule templates (F09, #329)
 
 Frozen Go is the behaviour contract (ARCH-029/030). `rules.go`, `user_rules.go`
-and `admin_templates.go` are the reference; all 21 registrations mount at `/api`.
+and `admin_templates.go` are the reference; the original 21 registrations mount at `/api`.
 The HTTP seam and committed effects are tested by gateway target `rules`, using
 immutable Go observations under `tests/conformance/rules/goldens`.
 
@@ -33,6 +33,8 @@ Admin create/update/delete call the canonical `rule_config_*` reducers in receip
 commands, preserving their atomic audit rows and actor-containment predicates
 (`rule_config_update`/`rule_config_delete` also permit org-wide `mail.pipeline`
 admins to update/delete NULL-mailbox transport rules, #267).
+The admin rules tab uses `GET /api/admin/rules?forwarding=1` for a nullable saved keep-copy preference. The key is present only on programs that the editor can round-trip. The enhanced response sets `X-Setjoin-Manage-Forwarding: true` only for a primary-mailbox actor with an unrestricted live `mail.pipeline` assignment. OU and scope-set assignments grant no forwarding write capability. The ordinary list response retains its established shape. To create, the org-wide pipeline admin sends `POST /api/admin/rules?forwarding=1` with `address` and optional `keepOriginal` (default true). The server binds the signed primary mailbox. `PATCH /api/admin/rules/{id}` accepts `address`, `keepOriginal`, and the previously observed actions. A changed or unsupported program yields 409, and a rule outside the actor's nontransport primary mailbox yields 404. A mailboxless administrator receives 403 for this form. The existing native and template APIs retain their own semantics. The configuration writer shares the delivery address predicate, existing audited create/update reducers and receipt handling.
+
 Read routes and dry-run use the worker credential after the org-wide gate.
 Dry-run (`POST /admin/rules/{id}/test`) calls `rule_dry_run` (#267), evaluating
 conditions against up to 20 recent messages from the last 7 days under a 5 s

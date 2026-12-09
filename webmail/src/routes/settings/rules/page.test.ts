@@ -56,6 +56,59 @@ describe('/settings/rules', () => {
 		vi.unstubAllGlobals();
 	});
 
+
+	it('lets the owner stop and delete an advanced forward without reauthoring it', async () => {
+		api.listRules.mockResolvedValue([{ ...sampleRule, actions: [{ type: 'forward_to', params: { address: 'desk@internal' } }, { type: 'discard' }] }]);
+		render(RulesPage);
+		await screen.findByText(sampleRule.name);
+		expect(screen.queryByRole('button', { name: 'Edit rule' })).not.toBeInTheDocument();
+		await fireEvent.click(screen.getByRole('switch'));
+		await waitFor(() => expect(api.updateRule).toHaveBeenCalledWith(7, {
+			name: sampleRule.name, priority: 10, runOn: 'server', enabled: false, stopProcessing: false
+		}));
+		await fireEvent.click(screen.getByRole('button', { name: 'Delete rule' }));
+		await waitFor(() => expect(api.deleteRule).toHaveBeenCalledWith(7));
+		expect(toasts.find(item => item.message === 'Rule deleted')?.actionLabel).toBeUndefined();
+	});
+
+	it('deletes a grouped rule without offering an Undo that personal create would reject', async () => {
+		const group = { operator: 'OR', conditions: sampleRule.conditions };
+		api.listRules.mockResolvedValue([{ ...sampleRule, conditions: group }]);
+		render(RulesPage);
+		await screen.findByText(sampleRule.name);
+		expect(screen.queryByRole('button', { name: 'Edit rule' })).not.toBeInTheDocument();
+		await fireEvent.click(screen.getByRole('button', { name: 'Delete rule' }));
+		await waitFor(() => expect(toasts.find(item => item.message === 'Rule deleted')).toBeDefined());
+		expect(api.deleteRule).toHaveBeenCalledWith(7);
+		expect(toasts.find(item => item.message === 'Rule deleted')!.onAction).toBeUndefined();
+	});
+
+	it.each([
+		{ conditions: Array(21).fill({ field: 'subject', op: 'equals', value: 'draft' }) },
+		{ conditions: [{ field: 'subject', op: 'equals', value: '界'.repeat(5500) }] },
+		{ name: '界'.repeat(67) },
+	])('omits Undo for stored programs over the personal write limits', async (fields) => {
+		const rule = { ...sampleRule, ...fields };
+		api.listRules.mockResolvedValue([rule]);
+		render(RulesPage);
+		await screen.findByText(rule.name);
+		await fireEvent.click(screen.getByRole('button', { name: 'Delete rule' }));
+		await waitFor(() => expect(toasts.find(item => item.message === 'Rule deleted')).toBeDefined());
+		expect(toasts.find(item => item.message === 'Rule deleted')!.onAction).toBeUndefined();
+	});
+
+	it('restores raw condition arrays the flat editor cannot edit', async () => {
+		const conditions = [{ operator: 'OR', conditions: sampleRule.conditions }];
+		api.listRules.mockResolvedValue([{ ...sampleRule, conditions }]);
+		render(RulesPage);
+		await screen.findByText(sampleRule.name);
+		expect(screen.queryByRole('button', { name: 'Edit rule' })).not.toBeInTheDocument();
+		await fireEvent.click(screen.getByRole('button', { name: 'Delete rule' }));
+		await waitFor(() => expect(toasts.find(item => item.message === 'Rule deleted')?.onAction).toBeTypeOf('function'));
+		await toasts.find(item => item.message === 'Rule deleted')!.onAction!();
+		expect(api.createRule).toHaveBeenCalledWith(expect.objectContaining({ conditions, actions: sampleRule.actions }));
+	});
+
 	it('deletes a rule directly with act-then-undo toast (never window.confirm)', async () => {
 		const confirmSpy = vi.spyOn(window, 'confirm').mockImplementation(() => {
 			throw new Error('window.confirm must not be called');

@@ -3733,6 +3733,14 @@
     },
     {
       "method": "PATCH",
+      "path": "/admin/rules/{id}",
+      "pattern": "PATCH /admin/rules/{id}",
+      "owner": "gateway",
+      "middleware": "adminLimit > requireAuth > requireMailPipeline > requireOrgWideSurface",
+      "visibility": "admin"
+    },
+    {
+      "method": "PATCH",
       "path": "/chat/channels/{id}",
       "pattern": "PATCH /chat/channels/{id}",
       "owner": "chat",

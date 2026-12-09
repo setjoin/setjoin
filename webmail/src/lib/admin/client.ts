@@ -663,6 +663,8 @@ export async function adminUserSetAppAccess(
 // ── Rules ──
 
 export interface AdminRule {
+  mailboxId?: number;
+  forwardingKeepOriginal?: boolean;
   id: number;
   name: string;
   enabled: boolean;
@@ -805,12 +807,11 @@ export async function adminRuleList(): Promise<AdminRule[]> {
 export async function adminRuleUpdate(
   id: number,
   data: Partial<AdminRule>,
-): Promise<unknown> {
-  const res = await adminFetch(`/admin/rules/${id}`, {
+): Promise<void> {
+  await adminFetch(`/admin/rules/${id}`, {
     method: "PUT",
     body: JSON.stringify(data),
   });
-  return res.json();
 }
 
 export async function adminRuleDelete(id: number): Promise<void> {
