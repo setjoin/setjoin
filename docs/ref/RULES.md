@@ -10,7 +10,7 @@ Every rule carries a `run_on` column that decides where it evaluates:
 
 | `run_on` | Evaluates where | Suitable actions |
 |---|---|---|
-| `server` | `apply_rules()` PL/pgSQL at delivery, before the message lands in the user's inbox | `move_to`, `archive`, `copy_to`, `forward_to`, `redirect_to`, `flag`, `categorize`, `mark_read`, `delete`, `discard`, `add_header`, `remove_header`, `set_spam_score`, `notify_admin`, `bcc_to`, `stop_processing` |
+| `server` | `apply_rules()` PL/pgSQL at delivery, before the message lands in the user's inbox | `move_to`, `archive`, `mute_thread`, `copy_to`, `forward_to`, `redirect_to`, `flag`, `categorize`, `mark_read`, `delete`, `discard`, `add_header`, `remove_header`, `set_spam_score`, `notify_admin`, `bcc_to`, `stop_processing` |
 | `client` | Client engine (JS / Swift / Kotlin) after JMAP sync | `highlight_color`, `play_sound`, `desktop_notification`, `local_move` |
 | `both` | Server handles the delivery-side actions, client handles the presentation-side actions on the same rule | union of the two lists above |
 
@@ -101,6 +101,7 @@ header still evaluates to false and participates normally in a NOT group.
 |---|---|---|
 | `move_to` | `{folder: "..."}` OR `{role: "inbox|sent|drafts|..."}` | Calls `set_message_location()` — replaces all location-group tags, trigger enforces exclusivity |
 | `archive` | — | Removes the location tag from the matched message. Other labels and snooze times survive. A repeated archive leaves state unchanged. The API accepts this action in a saved rule. The Webmail picker currently omits it. |
+| `mute_thread` | — | Removes the location tag from the matched message and adds the `Muted` tag (`added_by = 'rule'`) idempotently so future thread replies auto-archive via delivery's muted-thread gate unless To/Cc addresses the recipient. |
 | `mark_read` | — | Sets `is_read = TRUE`, decrements unread count on ALL tags via trigger |
 | `delete` | — | Calls `set_message_location('Trash')` — trigger removes current location |
 | `discard` | — | Hard-delete; skipped if mailbox is on `litigation_hold` |
