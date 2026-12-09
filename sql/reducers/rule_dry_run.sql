@@ -10,7 +10,6 @@ DECLARE
     v_conditions JSONB;
     v_actions    JSONB;
     v_msg        RECORD;
-    v_item       JSONB;
     v_matched    BOOLEAN;
     v_matches    JSONB := '[]'::jsonb;
 BEGIN
@@ -39,20 +38,8 @@ BEGIN
          ORDER BY m.received_at DESC, m.id DESC
          LIMIT 20
     LOOP
-        v_matched := TRUE;
         BEGIN
-            IF jsonb_typeof(v_conditions) = 'array' THEN
-                FOR v_item IN SELECT * FROM jsonb_array_elements(v_conditions) LOOP
-                    IF NOT eval_conditions(v_msg, v_item) THEN
-                        v_matched := FALSE;
-                        EXIT;
-                    END IF;
-                END LOOP;
-            ELSIF jsonb_typeof(v_conditions) = 'object' THEN
-                v_matched := eval_conditions(v_msg, v_conditions);
-            ELSE
-                v_matched := FALSE;
-            END IF;
+            v_matched := rule_conditions_match(v_msg, v_conditions) IS TRUE;
         EXCEPTION
             WHEN invalid_text_representation
               OR invalid_regular_expression
