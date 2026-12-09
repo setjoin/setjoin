@@ -63,9 +63,9 @@ export function mailPageStatements(
 		const availableParams = [...fence.params, id];
 		if (op.kind === 'delete') {
 			// An absent snapshot must not delete a row created meanwhile, even at watermark zero.
-			const safe = `${available} AND NOT EXISTS (SELECT 1 FROM messages WHERE id = ?${
+			const safe = op.expiredBefore !== undefined ? `${fence.sql} AND EXISTS (SELECT 1 FROM messages WHERE id = ? AND received_at < ?)` : `${available} AND NOT EXISTS (SELECT 1 FROM messages WHERE id = ?${
 				op.expectedVersion == null ? '' : ` AND (dirty_fields != '[]' OR version > ?)`})`;
-			const params = [...availableParams, id, ...(op.expectedVersion == null ? [] : [op.expectedVersion])];
+			const params = op.expiredBefore !== undefined ? [...fence.params, id, op.expiredBefore] : [...availableParams, id, ...(op.expectedVersion == null ? [] : [op.expectedVersion])];
 			// The message predicate stays stable until the last delete. These four tables
 			// have no schema triggers or foreign-key effects that can change the job fence.
 			for (const [table, column] of [['message_tags', 'message_id'], ['bodies', 'id'], ['messages_fts', 'id'], ['messages', 'id']]) {
@@ -110,8 +110,8 @@ export function mailPageStatements(
 				THEN ? ELSE ${COLUMNS[key]} END`);
 			statements.push({
 				sql: `UPDATE messages SET ${[...assignments, 'version = ?'].join(', ')}
-					WHERE id = ? AND version <= ? AND ${available}`,
-				params: [...keys.map((key) => encode(key, op.changed[key])), op.serverVersion, id, op.serverVersion, ...availableParams],
+					WHERE id = ? AND (version <= ?${op.legacyWatermark === undefined ? '' : ' OR (version = ? AND version = received_at)'}) AND ${available}`,
+				params: [...keys.map((key) => encode(key, op.changed[key])), op.serverVersion, id, op.serverVersion, ...(op.legacyWatermark === undefined ? [] : [op.legacyWatermark]), ...availableParams],
 			});
 		}
 		// Rebuild from the committed row, including fields protected by a concurrent local edit.

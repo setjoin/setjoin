@@ -3,8 +3,8 @@ BEGIN;
 SELECT plan(44);
 
 SELECT is((SELECT count(*)::int FROM feature_toggles
-            WHERE key IN ('feature.drive_node_acl_reads','feature.drive_node_acl_writes')
-              AND NOT enabled), 2, 'both Drive ACL behavior toggles seed OFF');
+            WHERE key IN ('feature.drive_node_acl_reads','feature.drive_node_acl_writes')),
+          0, 'both Drive ACL rollout toggles retired in V311');
 SELECT is((
   SELECT count(*)::int
     FROM pg_proc p JOIN pg_roles r ON r.oid = p.proowner

@@ -10,22 +10,7 @@ const EVIDENCE_DIR = resolve(
 test.describe('Identity model modernization @admin', () => {
   test.beforeAll(() => mkdirSync(EVIDENCE_DIR, { recursive: true }));
 
-  test('renders normalized evidence responsively while all behavior flags remain off', async ({ page }) => {
-    const flags = JSON.parse(psql(`
-      SELECT jsonb_object_agg(key, enabled)::text
-        FROM feature_toggles
-       WHERE key IN (
-         'feature.identity_model_v2',
-         'feature.identity_normalized_reads',
-         'feature.identity_transitions'
-       )
-    `)) as Record<string, boolean>;
-    expect(flags).toEqual({
-      'feature.identity_model_v2': false,
-      'feature.identity_normalized_reads': false,
-      'feature.identity_transitions': false,
-    });
-
+  test('renders normalized evidence responsively with canonical identity cutover active', async ({ page }) => {
     await loginAsAdmin(page);
     const listResponses = [
       'sources', 'people', 'conflicts', 'transitions', 'events',
@@ -39,11 +24,11 @@ test.describe('Identity model modernization @admin', () => {
 
     await expect(page.getByRole('tab', { name: 'Identity model' })).toHaveAttribute('aria-selected', 'true');
     await expect(page.getByRole('heading', { name: 'Identity', level: 1 })).toBeVisible();
-    await expect(page.getByText('Production admission off')).toBeVisible();
+    await expect(page.getByText('Review feature state')).toBeVisible();
     const flagState = page.getByRole('status', { name: 'Identity feature and read-path status' });
-    await expect(flagState).toContainText('Identity model OFF');
-    await expect(flagState).toContainText('Normalized reads OFF');
-    await expect(flagState).toContainText('Transitions OFF');
+    await expect(flagState).toContainText('Identity model ON');
+    await expect(flagState).toContainText('Normalized reads ON');
+    await expect(flagState).toContainText('Transitions ON');
     await expect(page.getByRole('row', { name: /Alice Test alice@test\.local.*[0-9]+ active.*[0-9]+ detached/i })).toBeVisible();
     await expect(page.getByText('No unresolved identity conflicts')).toBeVisible();
     await expect(page.getByRole('button', { name: 'Preview' })).toBeDisabled();
@@ -141,14 +126,14 @@ test.describe('Identity model modernization @admin', () => {
     });
   });
 
-  test('transition preview is fail-closed while admission is off', async ({ page }) => {
+  test('transition preview fails closed with BZ234 for non-source-owned person', async ({ page }) => {
     const aliceID = psql(`SELECT id::text FROM users WHERE email='alice@test.local'`);
     expect(aliceID).toMatch(/^[1-9][0-9]*$/);
 
     await loginAsAdmin(page);
     await page.goto('/admin/identity/transitions');
     await page.getByLabel('Person ID for new preview').fill(aliceID);
-    await page.getByLabel('Audited reason').fill('E2E verify transition admission remains off');
+    await page.getByLabel('Audited reason').fill('E2E verify non-source transition preview fails closed');
 
     const previewResponse = page.waitForResponse(
       (response) => response.url().endsWith('/api/admin/identity/v2/transitions/preview')
@@ -160,7 +145,6 @@ test.describe('Identity model modernization @admin', () => {
     expect(await response.json()).toMatchObject({
       code: 'BZ234',
       retryable: false,
-      remediation: 'enable and verify identity model, transition admission, and live revocation enforcement',
     });
     await expect(page.getByRole('button', { name: 'Execute exact preview' })).toHaveCount(0);
   });

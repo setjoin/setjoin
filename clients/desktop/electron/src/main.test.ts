@@ -1,5 +1,7 @@
 import { describe, it, expect, vi, type Mock } from "vitest";
 import fs from "node:fs";
+import { createHash } from "node:crypto";
+import { buildBridge } from "./bridge";
 import { fileURLToPath } from "node:url";
 
 // C6 (2026-07-11 codebase review): main.ts re-registered every IPC handler on
@@ -15,6 +17,7 @@ import { fileURLToPath } from "node:url";
 // service) so the composition root in main.ts can run outside a real Electron
 // process; ipc.ts is deliberately left real since it is what the bug lives in.
 
+const loadedFile = vi.hoisted(() => vi.fn());
 const appListeners: Record<string, Array<(...args: unknown[]) => void>> = {};
 const mamOwner = vi.hoisted(() => ({
   start: vi.fn(),
@@ -25,20 +28,24 @@ const mamOwner = vi.hoisted(() => ({
 // Astra desktop-drive-bridge-unconfined r2 item 1: the composition root calls
 // the trusted-policy seam on the REAL binding surface — the mock carries the
 // (now required) driveSetConfinement member so the wiring can be asserted.
+const enrollment = new Map<string, string>();
 const nativeBindingMock = vi.hoisted(() => ({
   driveSetConfinement: vi.fn(),
+  secureStoreGet: (key: string) => enrollment.get(key) ?? null,
+  secureStoreSet: (key: string, value: string) => enrollment.set(key, value),
+  mamClearWiped: vi.fn(), mamStoreDeviceId: vi.fn(), mamIsWiped: () => false,
 }));
 
 vi.mock("electron", () => {
   class BrowserWindowMock {
     webContents = {};
-    loadFile = vi.fn();
+    loadFile = loadedFile;
     loadURL = vi.fn();
     static getAllWindows = vi.fn(() => [] as unknown[]);
   }
   return {
     app: {
-      isPackaged: false,
+      get isPackaged() { return false; },
       whenReady: () => Promise.resolve(),
       on: vi.fn((event: string, cb: (...args: unknown[]) => void) => {
         (appListeners[event] ??= []).push(cb);
@@ -62,6 +69,7 @@ vi.mock("electron", () => {
     nativeImage: { createEmpty: () => ({}) },
     session: {
       defaultSession: {
+        cookies: { get: vi.fn() }, fetch: vi.fn(),
         clearStorageData: vi.fn(async () => {}),
         clearCache: vi.fn(async () => {}),
       },
@@ -89,9 +97,6 @@ vi.mock("./handlers/recoveryBlob", () => ({
 }));
 vi.mock("./handlers/os", () => ({
   makeOsHandlers: () => ({ "os:notify": () => {} }),
-}));
-vi.mock("./mam", () => ({
-  makeMamHandlers: () => ({ "mam:checkin": () => {} }),
 }));
 vi.mock("./mamLifecycleOwner", () => ({
   DEFAULT_MAM_ROLLOUT_MODE: "off",
@@ -166,7 +171,17 @@ describe("main.ts IPC registration on macOS reactivation (C6)", () => {
     expect(mamOwner.pause).toHaveBeenCalledTimes(1);
     expect(mamOwner.resume).toHaveBeenCalledTimes(1);
 
-    (appListeners["before-quit"] ?? [])[0]?.();
+    const beforeQuit = appListeners["before-quit"][0];
+    const pending = { preventDefault: vi.fn() };
+    beforeQuit(pending);
+    beforeQuit(pending);
+    expect(pending.preventDefault).toHaveBeenCalledTimes(2);
+    expect(app.quit).not.toHaveBeenCalled();
+    await flushMicrotasks();
+    expect(app.quit).toHaveBeenCalledOnce();
+    const ready = { preventDefault: vi.fn() };
+    beforeQuit(ready);
+    expect(ready.preventDefault).not.toHaveBeenCalled();
     expect(mamOwner.stop).toHaveBeenCalledTimes(1);
   });
 });
@@ -206,4 +221,79 @@ describe("main.ts drive confinement composition (Astra r2 item 1)", () => {
     expect(source).not.toMatch(/driveSetConfinement\s*\?\./);
     expect(source).not.toContain("confinementCapable");
   });
+});
+
+it("pairs the bundled file sender with the enrolled HTTPS gateway for both transfer requests", async () => {
+  vi.resetModules();
+  const { app, ipcMain, session } = await import("electron");
+  const resources = Object.getOwnPropertyDescriptor(process, "resourcesPath");
+  Object.defineProperty(process, "resourcesPath", { configurable: true, value: "/packaged/resources" });
+  vi.spyOn(app, "isPackaged", "get").mockReturnValue(true);
+  vi.stubEnv("ELECTRON_DEV_SERVER_URL", "");
+  vi.mocked(ipcMain.handle).mockClear();
+  enrollment.clear();
+  try {
+    await import("./main");
+    await flushMicrotasks();
+    const entry = "/packaged/resources/webmail/index.html";
+    expect(loadedFile).toHaveBeenCalledWith(entry);
+    const dispatch = (sender: string, channel: string, ...args: unknown[]) => {
+      const handler = vi.mocked(ipcMain.handle).mock.calls.find(([name]) => name === channel)?.[1];
+      if (!handler) throw new Error("missing IPC handler " + channel);
+      return handler({ senderFrame: { url: sender } } as Electron.IpcMainInvokeEvent, ...args);
+    };
+    const invoke = (channel: string, ...args: unknown[]) => dispatch("file://" + entry, channel, ...args);
+    const transfer = buildBridge(invoke).attachmentTransfer;
+    await expect(transfer.context()).rejects.toThrow(/enrollment/);
+    const origin = "https://gateway.example:9443";
+    await invoke("mam_enroll", origin, 5, "fixture-secret");
+    const sha = "a".repeat(64);
+    const etag = '"' + sha + '"';
+    const path = "/mail-attachment/" + sha;
+    const range = { accountId: "7", sha, size: 4, start: 1, length: 2 };
+    const id = crypto.randomUUID();
+    const cookie = { value: "native-session" } as Electron.Cookie;
+    vi.mocked(session.defaultSession.cookies.get).mockResolvedValue([cookie]);
+    const context = await transfer.context();
+    expect(context).toEqual({ origin, ath: createHash("sha256").update(cookie.value).digest("base64url") });
+    const mintUrl = origin + "/api/mail/attachment-transfer-token";
+    expect(session.defaultSession.cookies.get).toHaveBeenCalledWith({ name: "access_token", url: mintUrl });
+    const wire = vi.mocked(session.defaultSession.fetch);
+    wire.mockReset();
+    await expect(transfer.read(id, "https://other.example", range)).rejects.toThrow(/server changed/);
+    await expect(dispatch("https://other.example", "attachment_transfer_read", id, origin, range)).rejects.toThrow(/sender origin/);
+    expect(wire).not.toHaveBeenCalled();
+    const minted = { token: "scoped", path, sha256: sha, etag, size: "4" };
+    wire.mockResolvedValueOnce(Response.json({ ...minted, path: "/wrong" }));
+    await expect(transfer.read(id, origin, range)).rejects.toThrow(/binding/);
+    expect(wire).toHaveBeenCalledTimes(1);
+    wire.mockClear();
+    wire.mockResolvedValueOnce(Response.json(minted)).mockResolvedValueOnce(
+      new Response(new Uint8Array([1, 2]), { status: 206, headers: { ETag: etag, "Content-Range": "bytes 1-2/4" } }),
+    );
+    await expect(transfer.read(id, origin, range, "signed-mint-proof")).resolves.toEqual(new Uint8Array([1, 2]));
+    const [[mint, mintInit], [get, getInit]] = wire.mock.calls;
+    expect(mint).toBe(mintUrl);
+    expect(mintInit).toMatchObject({ method: "POST", redirect: "error", credentials: "include" });
+    expect(new Headers(mintInit?.headers).get("DPoP")).toBe("signed-mint-proof");
+    expect(get).toBe(origin + path);
+    expect(getInit).toMatchObject({ redirect: "error", credentials: "omit", cache: "no-store" });
+    expect(Object.fromEntries(new Headers(getInit?.headers))).toEqual({
+      authorization: "Bearer scoped", "if-range": etag, range: "bytes=1-2",
+    });
+    let running!: AbortSignal;
+    wire.mockImplementationOnce((_url, init) => new Promise((_resolve, reject) => {
+      running = init!.signal!;
+      running.addEventListener("abort", () => reject(running.reason));
+    }));
+    const cancelled = transfer.read(id, origin, range);
+    await transfer.cancel(id);
+    await expect(cancelled).rejects.toThrow();
+    expect(running.aborted).toBe(true);
+  } finally {
+    if (resources) Object.defineProperty(process, "resourcesPath", resources);
+    else Reflect.deleteProperty(process, "resourcesPath");
+    vi.unstubAllEnvs();
+    vi.restoreAllMocks();
+  }
 });

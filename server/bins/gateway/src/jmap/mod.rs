@@ -65,7 +65,7 @@ use setjoin_contracts::ids::{ActorId, Digest, Generation, MailboxId, MessageId, 
 use setjoin_jmap::{
     email_batch, email_changes, email_get, email_set_batch, nudge_dismiss, query_email,
     query_email_list, read_paged, set_message_seen, set_message_seen_empty, snooze_message,
-    ChangesError, EmailBatch, EmailGet, EmailSet, EmptySeen, GetOutcome, Paged, SeenEffect,
+    ChangesError, EmailBatch, EmailGet, EmailSet, EmptySeen, GetOutcome, SeenEffect,
     SetBatch, SetBatchOutcome, SetOutcome, SnoozeOutcome,
 };
 use setjoin_pg::{MailboxAuthContext, ScopedExecutor};
@@ -413,55 +413,39 @@ impl<K: KeySource> JmapCommands<K> {
                 Err(refusal) => return Err(crate::deny::answer(refusal, req, ctx).await),
             };
         let identity = authorized.context();
-        if let Some(denylist) = &self.denylist {
-            let Ok(issued) = jiff::Timestamp::from_second(authorized.issued_at()) else {
-                return Err(crate::admission::problem(
-                    req.headers(),
-                    &ctx.identity,
-                    503,
-                    "service unavailable",
-                ));
-            };
-            if denylist.is_revoked(
-                identity.user_id(),
-                authorized.token_id(),
-                authorized.token_family(),
-                issued,
-            ) {
-                return Err(crate::deny::native_or_unauthorized(
-                    crate::deny::Refusal::Revoked,
-                    req.headers(),
-                    ctx,
-                ));
-            }
-            if !denylist.loaded() {
-                let cae = tokio::time::timeout(
-                    PRECHECK_TIMEOUT,
-                    self.exec.read(
-                        "SELECT coalesce((SELECT enabled FROM feature_toggles WHERE key='feature.cae_runtime'),false)",
-                        &[],
-                    ),
-                )
-                .await;
-                match cae {
-                    Ok(Ok(rows)) if rows.first().is_some_and(|r| r.get::<_, bool>(0)) => {
-                        return Err(crate::admission::revoked_problem(
-                            req.headers(),
-                            &ctx.identity,
-                            "Session verification unavailable — re-authenticate.",
-                        ));
-                    }
-                    Ok(Ok(_)) => {}
-                    _ => {
-                        return Err(crate::admission::problem(
-                            req.headers(),
-                            &ctx.identity,
-                            503,
-                            "service unavailable",
-                        ));
-                    }
-                }
-            }
+        let Some(denylist) = &self.denylist else {
+            return Err(crate::admission::revoked_problem(
+                req.headers(),
+                &ctx.identity,
+                "Session verification unavailable — re-authenticate.",
+            ));
+        };
+        let Ok(issued) = jiff::Timestamp::from_second(authorized.issued_at()) else {
+            return Err(crate::admission::problem(
+                req.headers(),
+                &ctx.identity,
+                503,
+                "service unavailable",
+            ));
+        };
+        if denylist.is_revoked(
+            identity.user_id(),
+            authorized.token_id(),
+            authorized.token_family(),
+            issued,
+        ) {
+            return Err(crate::deny::native_or_unauthorized(
+                crate::deny::Refusal::Revoked,
+                req.headers(),
+                ctx,
+            ));
+        }
+        if !denylist.loaded() {
+            return Err(crate::admission::revoked_problem(
+                req.headers(),
+                &ctx.identity,
+                "Session verification unavailable — re-authenticate.",
+            ));
         }
         Ok((req, authorized))
     }
@@ -1246,13 +1230,6 @@ impl<K: KeySource> JmapCommands<K> {
                 let Ok(mutate_cap) = resolved.principal.require_mutate() else {
                     return ("error".into(), ws_request::server_fail());
                 };
-                let Some(enabled) = gates::toggle_state(&self.exec, gates::NUDGES_FLAG).await
-                else {
-                    return ("error".into(), ws_request::server_fail());
-                };
-                if !enabled {
-                    return ("Email/nudgeDismiss".into(), request.off());
-                }
                 let envelope = CommandEnvelope {
                     operation: OperationId(operation),
                     authority: resolved.auth.authority(),
@@ -1317,15 +1294,6 @@ impl<K: KeySource> JmapCommands<K> {
                 let Ok(read_cap) = resolved.principal.require_read() else {
                     return ("error".into(), ws_request::server_fail());
                 };
-                if request.which == Paged::Nudges {
-                    let Some(enabled) = gates::toggle_state(&self.exec, gates::NUDGES_FLAG).await
-                    else {
-                        return ("error".into(), ws_request::server_fail());
-                    };
-                    if !enabled {
-                        return ("Email/nudges".into(), request.nudges_off());
-                    }
-                }
                 return match read_paged(&tx, &read_cap, request.which, limit, position).await {
                     Ok(raw) => {
                         let Some(result) = request.result(&raw, position) else {

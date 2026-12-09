@@ -1,3 +1,4 @@
+import { writeFileSync } from 'node:fs';
 import { mkdir, mkdtemp, rm, rename, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
@@ -65,7 +66,8 @@ describe('MirrorWatcher', () => {
 
 	it('rapid writes to one path within the window collapse to ONE upsert', async () => {
 		const p = path.join(dir, 'b.txt');
-		for (let i = 0; i < 5; i++) await writeFile(p, `v${i}`);
+		// Issue the whole burst in one event-loop turn so the settle timer cannot fire between writes.
+		for (let i = 0; i < 5; i++) writeFileSync(p, `v${i}`);
 		await waitFor(() => changes.some((c) => c.relPath === 'b.txt'));
 		await new Promise((r) => setTimeout(r, SETTLE_MS * 2));
 		expect(changes.filter((c) => c.relPath === 'b.txt')).toHaveLength(1);

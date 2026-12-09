@@ -16,10 +16,9 @@
     "response": {
       "body": {
         "features": {
-          "driveHistory": true,
           "officeEditing": true,
-          "officeLocalOpen": true,
-          "officeManagedDelivery": true
+          "officeLocalOpen": false,
+          "officeManagedDelivery": false
         },
         "health": [
           {

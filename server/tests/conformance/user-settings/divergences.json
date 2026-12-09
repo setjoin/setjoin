@@ -164,7 +164,7 @@
                       "alias": "work@sig.test",
                       "created_at": "2026-10-01T10:00:01+00:00",
                       "default_for": "new",
-                      "html": "<p>Work & co  </p>",
+                      "html": "<p>Work & co \u2028</p>",
                       "is_default": true,
                       "text": "Work <co>",
                       "updated_at": "2026-10-01T10:00:01+00:00"
@@ -289,7 +289,7 @@
                       "alias": "work@sig.test",
                       "created_at": "2026-10-01T10:00:01+00:00",
                       "default_for": "new",
-                      "html": "<p>Work & co  </p>",
+                      "html": "<p>Work & co \u2028</p>",
                       "is_default": true,
                       "text": "Work <co>",
                       "updated_at": "2026-10-01T10:00:01+00:00"
@@ -432,7 +432,7 @@
                       "alias": "work@sig.test",
                       "created_at": "2026-10-01T10:00:01+00:00",
                       "default_for": "new",
-                      "html": "<p>Work & co  </p>",
+                      "html": "<p>Work & co \u2028</p>",
                       "is_default": true,
                       "text": "Work <co>",
                       "updated_at": "2026-10-01T10:00:01+00:00"
@@ -557,7 +557,7 @@
                       "alias": "work@sig.test",
                       "created_at": "2026-10-01T10:00:01+00:00",
                       "default_for": "new",
-                      "html": "<p>Work & co  </p>",
+                      "html": "<p>Work & co \u2028</p>",
                       "is_default": true,
                       "text": "Work <co>",
                       "updated_at": "2026-10-01T10:00:01+00:00"
@@ -759,7 +759,7 @@
                       "alias": "work@sig.test",
                       "created_at": "2026-10-01T10:00:01+00:00",
                       "default_for": "new",
-                      "html": "<p>Work & co  </p>",
+                      "html": "<p>Work & co \u2028</p>",
                       "is_default": false,
                       "text": "Work <co>",
                       "updated_at": "2026-10-01T10:00:01+00:00"
@@ -884,7 +884,7 @@
                       "alias": "work@sig.test",
                       "created_at": "2026-10-01T10:00:01+00:00",
                       "default_for": "new",
-                      "html": "<p>Work & co  </p>",
+                      "html": "<p>Work & co \u2028</p>",
                       "is_default": true,
                       "text": "Work <co>",
                       "updated_at": "2026-10-01T10:00:01+00:00"
@@ -1036,7 +1036,7 @@
                       "alias": "work@sig.test",
                       "created_at": "2026-10-01T10:00:01+00:00",
                       "default_for": "new",
-                      "html": "<p>Work & co  </p>",
+                      "html": "<p>Work & co \u2028</p>",
                       "is_default": false,
                       "text": "Work <co>",
                       "updated_at": "2026-10-01T10:00:01+00:00"
@@ -1161,7 +1161,7 @@
                       "alias": "work@sig.test",
                       "created_at": "2026-10-01T10:00:01+00:00",
                       "default_for": "new",
-                      "html": "<p>Work & co  </p>",
+                      "html": "<p>Work & co \u2028</p>",
                       "is_default": true,
                       "text": "Work <co>",
                       "updated_at": "2026-10-01T10:00:01+00:00"
@@ -1268,7 +1268,7 @@
       },
       {
         "pointer": "/observation/response/body",
-        "value": "{\"effectiveCapabilities\":{\"apps\":{\"calendar\":true,\"chat\":false,\"contacts\":true,\"drive\":true,\"mail\":true,\"meet\":false,\"tasks\":true},\"features\":{\"assist\":false,\"bundles\":true,\"device_lockdown\":false,\"external_labels\":true,\"guest_accounts\":false,\"guest_invite\":false,\"mail_search_builder\":false,\"sender_control_center\":false,\"shared_mail_analytics\":false,\"shared_mail_comments\":false,\"shared_mail_drafts\":false,\"shared_mail_integrations\":false,\"shared_mail_notifications\":false,\"shared_mail_work\":false},\"offline\":{\"allowed\":true,\"approvalState\":\"approved\",\"biometricUnlock\":false,\"maxOfflineDays\":14,\"requireApproval\":false,\"syncQoS\":{\"backgroundAllowed\":true,\"effective\":{\"attachmentPrefetch\":\"always\",\"automaticNetwork\":\"any\",\"opportunisticRequiresCharging\":true},\"mode\":\"execute\",\"requested\":{\"attachmentPrefetch\":\"always\",\"automaticNetwork\":\"any\"},\"schemaVersion\":1,\"sources\":{\"attachmentPrefetch\":{\"policyId\":\"<policy>\",\"scope\":\"user\"},\"automaticNetwork\":{\"policyId\":\"<policy>\",\"scope\":\"user\"}}},\"windowsSsoUnlock\":false,\"wipeOnLogout\":\"admin_default\"}}}\n"
+        "value": "{\"effectiveCapabilities\":{\"apps\":{\"calendar\":true,\"chat\":true,\"contacts\":true,\"drive\":true,\"mail\":true,\"meet\":false,\"tasks\":true},\"features\":{\"device_lockdown\":false,\"external_labels\":true,\"guest_accounts\":false,\"guest_invite\":false},\"offline\":{\"allowed\":true,\"approvalState\":\"approved\",\"biometricUnlock\":false,\"maxOfflineDays\":14,\"requireApproval\":false,\"syncQoS\":{\"backgroundAllowed\":true,\"effective\":{\"attachmentPrefetch\":\"always\",\"automaticNetwork\":\"any\",\"opportunisticRequiresCharging\":true},\"mode\":\"execute\",\"requested\":{\"attachmentPrefetch\":\"always\",\"automaticNetwork\":\"any\"},\"schemaVersion\":1,\"sources\":{\"attachmentPrefetch\":{\"policyId\":\"<policy>\",\"scope\":\"user\"},\"automaticNetwork\":{\"policyId\":\"<policy>\",\"scope\":\"user\"}}},\"windowsSsoUnlock\":false,\"wipeOnLogout\":\"admin_default\"}}}\n"
       },
       {
         "pointer": "/observation/response/headers",
@@ -1277,7 +1277,7 @@
             "no-store"
           ],
           "content-length": [
-            "1058"
+            "791"
           ],
           "content-security-policy": [
             "default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self'; connect-src 'self' wss: https: http:; media-src 'self' blob: http://127.0.0.1:*; object-src 'self' blob:; base-uri 'self'; form-action 'self'; frame-src 'self'; frame-ancestors 'none';"
@@ -2049,7 +2049,7 @@
       },
       {
         "pointer": "/observation/response/body",
-        "value": "{\"effectiveCapabilities\":{\"apps\":{\"calendar\":true,\"chat\":false,\"contacts\":true,\"drive\":true,\"mail\":true,\"meet\":false,\"tasks\":true},\"features\":{\"assist\":false,\"bundles\":true,\"device_lockdown\":false,\"external_labels\":true,\"guest_accounts\":false,\"guest_invite\":false,\"mail_search_builder\":false,\"sender_control_center\":false,\"shared_mail_analytics\":false,\"shared_mail_comments\":false,\"shared_mail_drafts\":false,\"shared_mail_integrations\":false,\"shared_mail_notifications\":false,\"shared_mail_work\":false},\"offline\":{\"allowed\":true,\"approvalState\":\"approved\",\"biometricUnlock\":false,\"maxOfflineDays\":3,\"requireApproval\":false,\"syncQoS\":{\"backgroundAllowed\":true,\"effective\":{\"attachmentPrefetch\":\"unmetered\",\"automaticNetwork\":\"any\",\"opportunisticRequiresCharging\":true},\"mode\":\"execute\",\"requested\":{\"attachmentPrefetch\":\"unmetered\",\"automaticNetwork\":\"any\"},\"schemaVersion\":1,\"sources\":{\"attachmentPrefetch\":{\"policyId\":\"<policy>\",\"scope\":\"user\"},\"automaticNetwork\":{\"policyId\":\"<policy>\",\"scope\":\"user\"}}},\"windowsSsoUnlock\":false,\"wipeOnLogout\":\"admin_default\"}}}\n"
+        "value": "{\"effectiveCapabilities\":{\"apps\":{\"calendar\":true,\"chat\":true,\"contacts\":true,\"drive\":true,\"mail\":true,\"meet\":false,\"tasks\":true},\"features\":{\"device_lockdown\":false,\"external_labels\":true,\"guest_accounts\":false,\"guest_invite\":false},\"offline\":{\"allowed\":true,\"approvalState\":\"approved\",\"biometricUnlock\":false,\"maxOfflineDays\":3,\"requireApproval\":false,\"syncQoS\":{\"backgroundAllowed\":true,\"effective\":{\"attachmentPrefetch\":\"unmetered\",\"automaticNetwork\":\"any\",\"opportunisticRequiresCharging\":true},\"mode\":\"execute\",\"requested\":{\"attachmentPrefetch\":\"unmetered\",\"automaticNetwork\":\"any\"},\"schemaVersion\":1,\"sources\":{\"attachmentPrefetch\":{\"policyId\":\"<policy>\",\"scope\":\"user\"},\"automaticNetwork\":{\"policyId\":\"<policy>\",\"scope\":\"user\"}}},\"windowsSsoUnlock\":false,\"wipeOnLogout\":\"admin_default\"}}}\n"
       },
       {
         "pointer": "/observation/response/headers",
@@ -2058,7 +2058,7 @@
             "no-store"
           ],
           "content-length": [
-            "1063"
+            "796"
           ],
           "content-security-policy": [
             "default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self'; connect-src 'self' wss: https: http:; media-src 'self' blob: http://127.0.0.1:*; object-src 'self' blob:; base-uri 'self'; form-action 'self'; frame-src 'self'; frame-ancestors 'none';"
@@ -2830,7 +2830,7 @@
       },
       {
         "pointer": "/observation/response/body",
-        "value": "{\"effectiveCapabilities\":{\"apps\":{\"calendar\":true,\"chat\":false,\"contacts\":true,\"drive\":true,\"mail\":true,\"meet\":false,\"tasks\":true},\"features\":{\"assist\":false,\"bundles\":true,\"device_lockdown\":false,\"external_labels\":true,\"guest_accounts\":false,\"guest_invite\":false,\"mail_search_builder\":false,\"sender_control_center\":false,\"shared_mail_analytics\":false,\"shared_mail_comments\":false,\"shared_mail_drafts\":false,\"shared_mail_integrations\":false,\"shared_mail_notifications\":false,\"shared_mail_work\":false},\"offline\":{\"allowed\":false,\"approvalState\":\"approved\",\"biometricUnlock\":false,\"maxOfflineDays\":0,\"requireApproval\":false,\"syncQoS\":{\"backgroundAllowed\":false,\"effective\":{\"attachmentPrefetch\":\"never\",\"automaticNetwork\":\"never\",\"opportunisticRequiresCharging\":true},\"mode\":\"execute\",\"requested\":{\"attachmentPrefetch\":\"never\",\"automaticNetwork\":\"never\"},\"schemaVersion\":1,\"sources\":{\"attachmentPrefetch\":{\"policyId\":\"<policy>\",\"scope\":\"user\"},\"automaticNetwork\":{\"policyId\":\"<policy>\",\"scope\":\"user\"}}},\"windowsSsoUnlock\":false,\"wipeOnLogout\":\"admin_default\"}}}\n"
+        "value": "{\"effectiveCapabilities\":{\"apps\":{\"calendar\":true,\"chat\":true,\"contacts\":true,\"drive\":true,\"mail\":true,\"meet\":false,\"tasks\":true},\"features\":{\"device_lockdown\":false,\"external_labels\":true,\"guest_accounts\":false,\"guest_invite\":false},\"offline\":{\"allowed\":false,\"approvalState\":\"approved\",\"biometricUnlock\":false,\"maxOfflineDays\":0,\"requireApproval\":false,\"syncQoS\":{\"backgroundAllowed\":false,\"effective\":{\"attachmentPrefetch\":\"never\",\"automaticNetwork\":\"never\",\"opportunisticRequiresCharging\":true},\"mode\":\"execute\",\"requested\":{\"attachmentPrefetch\":\"never\",\"automaticNetwork\":\"never\"},\"schemaVersion\":1,\"sources\":{\"attachmentPrefetch\":{\"policyId\":\"<policy>\",\"scope\":\"user\"},\"automaticNetwork\":{\"policyId\":\"<policy>\",\"scope\":\"user\"}}},\"windowsSsoUnlock\":false,\"wipeOnLogout\":\"admin_default\"}}}\n"
       },
       {
         "pointer": "/observation/response/headers",
@@ -2839,7 +2839,7 @@
             "no-store"
           ],
           "content-length": [
-            "1061"
+            "794"
           ],
           "content-security-policy": [
             "default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self'; connect-src 'self' wss: https: http:; media-src 'self' blob: http://127.0.0.1:*; object-src 'self' blob:; base-uri 'self'; form-action 'self'; frame-src 'self'; frame-ancestors 'none';"
@@ -3611,7 +3611,7 @@
       },
       {
         "pointer": "/observation/response/body",
-        "value": "{\"effectiveCapabilities\":{\"apps\":{\"calendar\":true,\"chat\":false,\"contacts\":true,\"drive\":true,\"mail\":true,\"meet\":false,\"tasks\":true},\"features\":{\"assist\":false,\"bundles\":true,\"device_lockdown\":false,\"external_labels\":true,\"guest_accounts\":false,\"guest_invite\":false,\"mail_search_builder\":false,\"sender_control_center\":false,\"shared_mail_analytics\":false,\"shared_mail_comments\":false,\"shared_mail_drafts\":false,\"shared_mail_integrations\":false,\"shared_mail_notifications\":false,\"shared_mail_work\":false},\"offline\":{\"allowed\":true,\"approvalState\":\"approved\",\"biometricUnlock\":false,\"maxOfflineDays\":10,\"requireApproval\":false,\"syncQoS\":{\"backgroundAllowed\":false,\"effective\":{\"attachmentPrefetch\":\"never\",\"automaticNetwork\":\"unmetered\",\"opportunisticRequiresCharging\":true},\"mode\":\"execute\",\"requested\":{\"attachmentPrefetch\":\"never\",\"automaticNetwork\":\"unmetered\"},\"schemaVersion\":1,\"sources\":{\"attachmentPrefetch\":{\"policyId\":\"<policy>\",\"scope\":\"user\"},\"automaticNetwork\":{\"policyId\":\"<policy>\",\"scope\":\"user\"}}},\"windowsSsoUnlock\":false,\"wipeOnLogout\":\"admin_default\"}}}\n"
+        "value": "{\"effectiveCapabilities\":{\"apps\":{\"calendar\":true,\"chat\":true,\"contacts\":true,\"drive\":true,\"mail\":true,\"meet\":false,\"tasks\":true},\"features\":{\"device_lockdown\":false,\"external_labels\":true,\"guest_accounts\":false,\"guest_invite\":false},\"offline\":{\"allowed\":true,\"approvalState\":\"approved\",\"biometricUnlock\":false,\"maxOfflineDays\":10,\"requireApproval\":false,\"syncQoS\":{\"backgroundAllowed\":false,\"effective\":{\"attachmentPrefetch\":\"never\",\"automaticNetwork\":\"unmetered\",\"opportunisticRequiresCharging\":true},\"mode\":\"execute\",\"requested\":{\"attachmentPrefetch\":\"never\",\"automaticNetwork\":\"unmetered\"},\"schemaVersion\":1,\"sources\":{\"attachmentPrefetch\":{\"policyId\":\"<policy>\",\"scope\":\"user\"},\"automaticNetwork\":{\"policyId\":\"<policy>\",\"scope\":\"user\"}}},\"windowsSsoUnlock\":false,\"wipeOnLogout\":\"admin_default\"}}}\n"
       },
       {
         "pointer": "/observation/response/headers",
@@ -3620,7 +3620,7 @@
             "no-store"
           ],
           "content-length": [
-            "1069"
+            "802"
           ],
           "content-security-policy": [
             "default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self'; connect-src 'self' wss: https: http:; media-src 'self' blob: http://127.0.0.1:*; object-src 'self' blob:; base-uri 'self'; form-action 'self'; frame-src 'self'; frame-ancestors 'none';"
@@ -4392,7 +4392,7 @@
       },
       {
         "pointer": "/observation/response/body",
-        "value": "{\"effectiveCapabilities\":{\"apps\":{\"calendar\":true,\"chat\":false,\"contacts\":true,\"drive\":true,\"mail\":true,\"meet\":false,\"tasks\":true},\"features\":{\"assist\":false,\"bundles\":true,\"device_lockdown\":false,\"external_labels\":true,\"guest_accounts\":false,\"guest_invite\":false,\"mail_search_builder\":false,\"sender_control_center\":false,\"shared_mail_analytics\":false,\"shared_mail_comments\":false,\"shared_mail_drafts\":false,\"shared_mail_integrations\":false,\"shared_mail_notifications\":false,\"shared_mail_work\":false},\"offline\":{\"allowed\":true,\"approvalState\":\"approved\",\"biometricUnlock\":false,\"maxOfflineDays\":10,\"requireApproval\":false,\"syncQoS\":{\"backgroundAllowed\":false,\"effective\":{\"attachmentPrefetch\":\"never\",\"automaticNetwork\":\"unmetered\",\"opportunisticRequiresCharging\":true},\"mode\":\"execute\",\"requested\":{\"attachmentPrefetch\":\"never\",\"automaticNetwork\":\"unmetered\"},\"schemaVersion\":1,\"sources\":{\"attachmentPrefetch\":{\"policyId\":\"<policy>\",\"scope\":\"user\"},\"automaticNetwork\":{\"policyId\":\"<policy>\",\"scope\":\"user\"}}},\"windowsSsoUnlock\":false,\"wipeOnLogout\":\"admin_default\"}}}\n"
+        "value": "{\"effectiveCapabilities\":{\"apps\":{\"calendar\":true,\"chat\":true,\"contacts\":true,\"drive\":true,\"mail\":true,\"meet\":false,\"tasks\":true},\"features\":{\"device_lockdown\":false,\"external_labels\":true,\"guest_accounts\":false,\"guest_invite\":false},\"offline\":{\"allowed\":true,\"approvalState\":\"approved\",\"biometricUnlock\":false,\"maxOfflineDays\":10,\"requireApproval\":false,\"syncQoS\":{\"backgroundAllowed\":false,\"effective\":{\"attachmentPrefetch\":\"never\",\"automaticNetwork\":\"unmetered\",\"opportunisticRequiresCharging\":true},\"mode\":\"execute\",\"requested\":{\"attachmentPrefetch\":\"never\",\"automaticNetwork\":\"unmetered\"},\"schemaVersion\":1,\"sources\":{\"attachmentPrefetch\":{\"policyId\":\"<policy>\",\"scope\":\"user\"},\"automaticNetwork\":{\"policyId\":\"<policy>\",\"scope\":\"user\"}}},\"windowsSsoUnlock\":false,\"wipeOnLogout\":\"admin_default\"}}}\n"
       },
       {
         "pointer": "/observation/response/headers",
@@ -4401,7 +4401,7 @@
             "no-store"
           ],
           "content-length": [
-            "1069"
+            "802"
           ],
           "content-security-policy": [
             "default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self'; connect-src 'self' wss: https: http:; media-src 'self' blob: http://127.0.0.1:*; object-src 'self' blob:; base-uri 'self'; form-action 'self'; frame-src 'self'; frame-ancestors 'none';"
@@ -5449,7 +5449,7 @@
                   "rows": [
                     "zed@vip.test",
                     "amy@vip.test",
-                    "new.user@vip.test  "
+                    "new.user@vip.test \u00a0"
                   ],
                   "who": "actor"
                 },
@@ -5772,7 +5772,7 @@
                   "rows": [
                     "zed@vip.test",
                     "amy@vip.test",
-                    "new.user@vip.test  "
+                    "new.user@vip.test \u00a0"
                   ],
                   "who": "actor"
                 },
@@ -10491,7 +10491,7 @@
                   "rows": [
                     "zed@vip.test",
                     "amy@vip.test",
-                    "äö@vip.test"
+                    "\u00e4\u00f6@vip.test"
                   ],
                   "who": "actor"
                 },
@@ -10814,7 +10814,7 @@
                   "rows": [
                     "zed@vip.test",
                     "amy@vip.test",
-                    "äö@vip.test"
+                    "\u00e4\u00f6@vip.test"
                   ],
                   "who": "actor"
                 },

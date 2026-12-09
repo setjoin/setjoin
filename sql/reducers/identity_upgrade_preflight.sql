@@ -1,3 +1,4 @@
+-- audit: READ_ONLY
 CREATE OR REPLACE FUNCTION identity_upgrade_preflight(
     p_expected_schema_version INTEGER,
     p_worker_dsn_ready BOOLEAN,
@@ -131,12 +132,9 @@ BEGIN
         'blockers',v_blockers,
         'safeToBackfill',jsonb_array_length(v_blockers) = 0,
         'featureFlags',jsonb_build_object(
-            'identityModelV2',COALESCE((SELECT enabled FROM public.feature_toggles
-                WHERE key='feature.identity_model_v2'),FALSE),
-            'normalizedReads',COALESCE((SELECT enabled FROM public.feature_toggles
-                WHERE key='feature.identity_normalized_reads'),FALSE),
-            'transitions',COALESCE((SELECT enabled FROM public.feature_toggles
-                WHERE key='feature.identity_transitions'),FALSE)
+            'identityModelV2',TRUE,
+            'normalizedReads',TRUE,
+            'transitions',TRUE
         ),
         'estimates',jsonb_build_object(
             'people',(SELECT count(*) FROM public.users),

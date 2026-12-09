@@ -148,7 +148,8 @@ async fn mint_personal_grant(
     )
 }
 
-#[tokio::test]
+// The fake media service must serve probes while wait_notify synchronously waits for startup.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn agent_admin_governance_and_audit_export_end_to_end() {
     let _agent_guard = common::AGENT_E2E_LOCK.lock().await;
     let owner_dsn = common::test_db_dsn();
@@ -306,9 +307,51 @@ async fn agent_admin_governance_and_audit_export_end_to_end() {
     let (notify_path, notify_sock) = common::bind_notify_socket(tmp.path());
     let http_addr = common::free_addr();
 
+    // Exercise the configured LiveKit/Egress adapters independently through their public
+    // HTTP boundaries. Leave ASR unconfigured to distinguish an absent observation.
+    let installed: bool = owner
+        .query_one(
+            "SELECT enabled FROM feature_toggles WHERE key='feature.agent_access'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    owner
+        .batch_execute(
+            "CREATE TEMP TABLE switch_samples_before AS SELECT * FROM switch_sidecar_observations
+             WHERE name IN ('LiveKit','Egress','FunASR');
+             DELETE FROM switch_sidecar_observations WHERE name IN ('LiveKit','Egress','FunASR')",
+        )
+        .await
+        .unwrap();
+    let media = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let media_addr = media.local_addr().unwrap();
+    let media_task = tokio::spawn(async move {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        loop {
+            let (mut socket, _) = media.accept().await.unwrap();
+            let mut request_line = String::new();
+            BufReader::new(&mut socket)
+                .read_line(&mut request_line)
+                .await
+                .unwrap();
+            let status = if request_line.contains("/twirp/livekit.RoomService/ListRooms") {
+                "200 OK"
+            } else {
+                "503 Service Unavailable"
+            };
+            let reply = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}");
+            socket.write_all(reply.as_bytes()).await.unwrap();
+        }
+    });
     let mut cmd = Command::new(common::setjoind_bin());
     cmd.env_clear()
         .arg("--subsystems=all")
+        .env("LIVEKIT_URL", format!("ws://{media_addr}"))
+        .env("LIVEKIT_API_KEY", "test-key")
+        .env("LIVEKIT_API_SECRET", "test-secret")
+        .env("MEET_EGRESS_ENABLED", "true")
         .env("DB_DSN", &app_dsn)
         .env("DB_WORKER_DSN", &worker_dsn)
         .env("DB_OWNER_DSN", &owner_dsn)
@@ -337,6 +380,106 @@ async fn agent_admin_governance_and_audit_export_end_to_end() {
     let user_a_jwt = login(&client, &base, user_a_email, password).await;
     let user_b_jwt = login(&client, &base, user_b_email, password).await;
     let plain_jwt = login(&client, &base, plain_email, password).await;
+
+    // READY=1 covers the listeners. Wait for the first committed media sample, regardless
+    // of its status, before checking the public projection and its unconfigured ASR entry.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let observed: bool = owner
+                .query_one(
+                    "SELECT count(*) = 2 FROM switch_sidecar_observations
+                     WHERE name IN ('LiveKit','Egress')",
+                    &[],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            if observed {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("first LiveKit and Egress switch observations");
+
+    // The typed governance surface has a closed registry even in observe mode.
+    let switches = client
+        .get(format!("{base}/api/admin/switches"))
+        .bearer_auth(&org_admin_jwt)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(switches.status(), 200);
+    let switches: Vec<Value> = switches.json().await.unwrap();
+    let switch = |key: &str| switches.iter().find(|row| row["key"] == key).unwrap();
+    assert_eq!(switch("feature.drive")["category"], "workload");
+    assert_eq!(switch("feature.agent_access")["category"], "protocol");
+    assert_eq!(switch("dengbao.sod_mode")["category"], "security_policy");
+    assert!(switch("feature.meet_recording")["sidecars"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|sidecar| sidecar["name"] == "Egress" && sidecar["status"] == "unavailable"));
+    assert!(switch("feature.meet")["sidecars"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|sidecar| sidecar["name"] == "LiveKit" && sidecar["status"] == "ready"));
+    assert!(switch("feature.meet_captions")["sidecars"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|sidecar| sidecar["name"] == "FunASR" && sidecar["status"] == "unknown"));
+    let update = |jwt: &str, key: &str, body: Value| {
+        client
+            .put(format!("{base}/api/admin/switches/{key}"))
+            .bearer_auth(jwt)
+            .header("x-audit-reason", "typed governance test")
+            .header("sec-fetch-site", "same-origin")
+            .json(&body)
+    };
+    for (jwt, key, status) in [
+        (&org_admin_jwt, "feature.unregistered", 404),
+        (&org_admin_jwt, "dengbao.sod_mode", 403),
+        (&dom_admin_jwt, "feature.drive", 403),
+        (&plain_jwt, "feature.drive", 403),
+    ] {
+        assert_eq!(
+            update(jwt, key, json!({"enabled":false}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            status
+        );
+    }
+    assert_eq!(
+        update(
+            &org_admin_jwt,
+            "feature.drive",
+            json!({"enabled":false,"sidecarReadiness":{}})
+        )
+        .send()
+        .await
+        .unwrap()
+        .status(),
+        400
+    );
+
+    assert_eq!(
+        client
+            .put(format!("{base}/api/admin/features/feature.drive"))
+            .bearer_auth(&dom_admin_jwt)
+            .header("x-audit-reason", "legacy authority test")
+            .header("sec-fetch-site", "same-origin")
+            .json(&json!({"enabled":false}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
 
     // 1. Unauthenticated and plain-user rejection on /api/admin/agent/*
     let unauth = client
@@ -1083,6 +1226,80 @@ async fn agent_admin_governance_and_audit_export_end_to_end() {
         .unwrap();
     assert_eq!(mcp_disabled.status(), 403);
 
+    // Concurrent changes must present the exact stored transition in commit order.
+    let first = update(&org_admin_jwt, "feature.agent_access", json!({"enabled":true}));
+    let second = update(&org_admin_jwt, "feature.agent_access", json!({"enabled":false}));
+    let start: i64 = owner
+        .query_one("SELECT COALESCE(max(id),0) FROM admin_audit_log", &[])
+        .await
+        .unwrap()
+        .get(0);
+    let (first, second) = tokio::join!(first.send(), second.send());
+    for result in [first, second] {
+        assert_eq!(result.unwrap().status(), 204);
+    }
+    let chain = owner
+        .query(
+            "SELECT before_state->>'enabled',after_state->>'enabled' FROM admin_audit_log
+        WHERE id>$1 AND notes='typed governance test' ORDER BY id",
+            &[&start],
+        )
+        .await
+        .unwrap();
+    assert_eq!(chain.len(), 2);
+    assert_eq!(chain[0].get::<_, String>(0), "false");
+    assert_eq!(chain[0].get::<_, String>(1), chain[1].get::<_, String>(0));
+    assert_ne!(chain[0].get::<_, String>(1), chain[1].get::<_, String>(1));
+
+    // A typed update applies to the same already-issued credential.
+    for enabled in [true, false] {
+        let changed = update(
+            &org_admin_jwt,
+            "feature.agent_access",
+            json!({"enabled":enabled}),
+        )
+        .send()
+        .await
+        .unwrap();
+        assert_eq!(changed.status(), 204, "{}", changed.text().await.unwrap());
+        let mcp = client
+            .post(format!("{base}/mcp"))
+            .bearer_auth(&sja_b)
+            .header("content-type", "application/json")
+            .json(&json!({"jsonrpc":"2.0","id":2,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{}}}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(mcp.status().as_u16(), if enabled { 200 } else { 403 });
+        if enabled {
+            assert_eq!(
+                mcp.json::<Value>().await.unwrap()["result"]["protocolVersion"],
+                "2025-03-26"
+            );
+        }
+    }
+    let audit = owner.query_one("SELECT user_id,before_state->>'enabled',after_state->>'enabled',after_state->'sidecarReadiness'->>'Collabora'
+      FROM admin_audit_log WHERE notes='typed governance test' ORDER BY id DESC LIMIT 1", &[]).await.unwrap();
+    assert_eq!(audit.get::<_, i64>(0), org_admin_id);
+    assert_eq!(audit.get::<_, String>(1), "true");
+    assert_eq!(audit.get::<_, String>(2), "false");
+    assert_eq!(audit.get::<_, String>(3), "unknown");
+
+    let restore = update(
+        &org_admin_jwt,
+        "feature.agent_access",
+        json!({"enabled":installed}),
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(restore.status(), 204);
+    drop(proc);
+    owner.batch_execute(
+        "DELETE FROM switch_sidecar_observations WHERE name IN ('LiveKit','Egress','FunASR');
+         INSERT INTO switch_sidecar_observations SELECT * FROM switch_samples_before",
+    ).await.unwrap();
+    media_task.abort();
     // Restore baseline audit_policy and agent_org_policies so sibling suite_misc tests
     // sharing TEST_DB_DSN see pristine defaults.
     owner

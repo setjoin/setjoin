@@ -1,3 +1,4 @@
+-- audit: EXEMPT identity transition execution audited by transition protocol journal
 CREATE OR REPLACE FUNCTION identity_transition_execute(
     p_actor BIGINT,
     p_transition_id UUID,
@@ -81,22 +82,6 @@ BEGIN
                || '{"replayed":true}'::jsonb;
     END IF;
 
-    IF NOT COALESCE((
-        SELECT enabled FROM feature_toggles
-         WHERE key='feature.identity_model_v2'
-    ),false)
-       OR NOT COALESCE((
-           SELECT enabled FROM feature_toggles
-            WHERE key='feature.identity_transitions'
-       ),false)
-       OR NOT COALESCE((
-           SELECT enabled FROM feature_toggles
-            WHERE key='feature.cae_runtime'
-       ),false) THEN
-        RAISE EXCEPTION 'identity transition admission prerequisites are disabled'
-            USING ERRCODE='BZ234',
-                  HINT='{"type":"identity_transition_preflight"}';
-    END IF;
     IF v_t.state<>'authorized'
        OR v_t.transition_generation<>v_t.authorized_generation
        OR v_t.preview_expires_at<=statement_timestamp() THEN

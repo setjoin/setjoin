@@ -45,6 +45,8 @@ mod oidc_secfix10;
 mod oidc_secfix7;
 #[path = "oidc_swap.rs"]
 mod oidc_swap;
+#[path = "policy_runtime.rs"]
+mod policy_runtime;
 #[path = "push_delivery.rs"]
 mod push_delivery;
 #[path = "reload_process.rs"]

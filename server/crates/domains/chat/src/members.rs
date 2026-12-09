@@ -30,15 +30,6 @@ pub async fn app_entitled(
         .is_some_and(|r| r.try_get::<_, bool>(0).unwrap_or(false)))
 }
 
-pub async fn unfurl_enabled(factory: &TxFactory) -> Result<bool, StatementFailure> {
-    let rows = factory
-        .run_public_read_contract(&sql::UNFURL_ENABLED, &[])
-        .await?;
-    Ok(rows
-        .first()
-        .is_some_and(|r| r.try_get::<_, bool>(0).unwrap_or(false)))
-}
-
 pub async fn saves(factory: &TxFactory, user: &UserPrincipal) -> Result<String, StatementFailure> {
     let actor = user.user().get();
     let rows = factory

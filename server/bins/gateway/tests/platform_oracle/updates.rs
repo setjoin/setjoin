@@ -738,14 +738,6 @@ fn specs(action: &str, label: &str, user: i64, other: i64) -> Option<Case> {
         if label == "scoped" {
             c.status = 403;
         }
-        if label == "disabled" {
-            c.query = "?limit=bad".into();
-            c.status = 404;
-        }
-        if label == "cached" {
-            c.status = 200;
-            c.seed.push("BEGIN; SET LOCAL session_replication_role='replica'; UPDATE feature_toggles SET enabled=false WHERE key='feature.client_recovery_ingest'; COMMIT".into());
-        }
         if action == "recovery-list" {
             match label {
                 "bad-cursor" => {
@@ -1273,8 +1265,8 @@ fn upgrades(c: &mut Case, action: &str, label: &str) {
         }
         ("challenge-complete", "no-id") => c.body = "{}".into(),
         ("preview", "ready") => {
-            c.seed.push(format!("UPDATE feature_toggles SET enabled=true WHERE key='feature.transactional_upgrades_catalog'; INSERT INTO upgrade_release_catalog(release_id,version,channel,platform,architecture,manifest_digest,manifest,metadata_version,catalog_generation,verified_by_key_ids,verified_at,metadata_expires_at) VALUES('rel-1','2.2.0','community','linux','amd64',decode('{DIGEST}','hex'),'{{}}'::jsonb,1,1,ARRAY['k1'],now()-interval '1 hour',now()+interval '1 day'); INSERT INTO upgrade_readiness(release_id,manifest_digest,readiness_generation,status,source_version,source_schema_version,target_schema_version,checks,blocker_count,expires_at,checked_by_user_id) VALUES('rel-1',decode('{DIGEST}','hex'),1,'ready','2.1.3',7,8,'{{}}'::jsonb,0,now()+interval '10 minutes',(SELECT min(id) FROM users)); INSERT INTO upgrade_recovery_sets(recovery_set_id,installation_id,timeline_id,source_release_id,schema_version,manifest_digest,status,checks,created_at,expires_at,recorded_by_user_id) SELECT '{SET_ID}',installation_id,timeline_id,'rel-0',7,decode('{DIGEST}','hex'),'verified','{CHECKS}'::jsonb,now(),now()+interval '2 hours',(SELECT min(id) FROM users) FROM upgrade_control_state"));
-            c.cleanup.push("DELETE FROM upgrade_readiness WHERE release_id='rel-1'; DELETE FROM upgrade_release_catalog WHERE release_id='rel-1'; UPDATE feature_toggles SET enabled=false WHERE key='feature.transactional_upgrades_catalog'".into());
+            c.seed.push(format!("INSERT INTO upgrade_release_catalog(release_id,version,channel,platform,architecture,manifest_digest,manifest,metadata_version,catalog_generation,verified_by_key_ids,verified_at,metadata_expires_at) VALUES('rel-1','2.2.0','community','linux','amd64',decode('{DIGEST}','hex'),'{{}}'::jsonb,1,1,ARRAY['k1'],now()-interval '1 hour',now()+interval '1 day'); INSERT INTO upgrade_readiness(release_id,manifest_digest,readiness_generation,status,source_version,source_schema_version,target_schema_version,checks,blocker_count,expires_at,checked_by_user_id) VALUES('rel-1',decode('{DIGEST}','hex'),1,'ready','2.1.3',7,8,'{{}}'::jsonb,0,now()+interval '10 minutes',(SELECT min(id) FROM users)); INSERT INTO upgrade_recovery_sets(recovery_set_id,installation_id,timeline_id,source_release_id,schema_version,manifest_digest,status,checks,created_at,expires_at,recorded_by_user_id) SELECT '{SET_ID}',installation_id,timeline_id,'rel-0',7,decode('{DIGEST}','hex'),'verified','{CHECKS}'::jsonb,now(),now()+interval '2 hours',(SELECT min(id) FROM users) FROM upgrade_control_state"));
+            c.cleanup.push("DELETE FROM upgrade_readiness WHERE release_id='rel-1'; DELETE FROM upgrade_release_catalog WHERE release_id='rel-1'".into());
         }
         (_, "bad-json") => c.body = "{\"reason\":".into(),
         (_, "unknown-field") => c.body = "{\"surprise\":1}".into(),
@@ -1637,22 +1629,6 @@ pub async fn run(action: &str, kind: &str, fault: Option<&str>) -> Result<(), Bo
         .map(|r| r.get::<_, String>(0))
         .collect::<Vec<_>>();
     let users: Vec<(i64, &str)> = vec![(a.user, "<admin>"), (b.user, "<other>")];
-    let recovery_flag = if action.starts_with("recovery-") {
-        let old = owner
-            .query_opt(
-                "SELECT enabled FROM feature_toggles WHERE key='feature.client_recovery_ingest'",
-                &[],
-            )
-            .await?
-            .map(|r| r.get::<_, bool>(0));
-        owner.batch_execute("INSERT INTO feature_toggles(key,enabled) VALUES('feature.client_recovery_ingest',true) ON CONFLICT(key) DO UPDATE SET enabled=true").await?;
-        if label == "disabled" {
-            owner.batch_execute("UPDATE feature_toggles SET enabled=false WHERE key='feature.client_recovery_ingest'").await?;
-        }
-        Some(old)
-    } else {
-        None
-    };
     let airgap = if action.starts_with("airgap-") {
         Some(super::airgap::Fixture::new(a.user, label)?)
     } else {
@@ -2065,17 +2041,6 @@ pub async fn run(action: &str, kind: &str, fault: Option<&str>) -> Result<(), Bo
         if fault == Some("no-notify") {
             owner
                 .batch_execute("DROP FUNCTION public.gofree_plat2b_no_notify(text,text)")
-                .await?;
-        }
-    }
-    if let Some(old) = recovery_flag {
-        if let Some(enabled) = old {
-            owner.execute("UPDATE feature_toggles SET enabled=$1 WHERE key='feature.client_recovery_ingest'", &[&enabled]).await?;
-        } else {
-            owner
-                .batch_execute(
-                    "DELETE FROM feature_toggles WHERE key='feature.client_recovery_ingest'",
-                )
                 .await?;
         }
     }

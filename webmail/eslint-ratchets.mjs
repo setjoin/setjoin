@@ -499,7 +499,7 @@ export const REQUIRE_EACH_KEY_BASELINE = {
 assertRatchetBaselineWellFormed(REQUIRE_EACH_KEY_BASELINE, 'require-each-key');
 assertRatchetBaselineFilesExist(REQUIRE_EACH_KEY_BASELINE, webmailRootDir, 'require-each-key');
 
-// ── Frozen prefer-svelte-reactivity baseline (65 files / 187 legacy sites) ──
+// ── Frozen prefer-svelte-reactivity baseline (65 files / 186 legacy sites) ──
 export const PREFER_SVELTE_REACTIVITY_BASELINE = {
 	"src/lib/chat/store.svelte.ts": {
 		"occurrences": [
@@ -512,7 +512,6 @@ export const PREFER_SVELTE_REACTIVITY_BASELINE = {
 			"new Map<string, Promise<void>>()",
 			"new Map<string, AbortController>()",
 			"new Map<number, number>()",
-			"new Map<number, Promise<void>>()",
 			"new Map<number, number>()",
 			"new Map<number, number>()",
 			"new Set<number>()",

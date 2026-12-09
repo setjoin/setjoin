@@ -5,6 +5,7 @@ import { jmapSession } from '$lib/stores/session';
 
 const api = vi.hoisted(() => ({
 	list: vi.fn(),
+	switches: vi.fn(),
 	set: vi.fn(),
 	getSodMode: vi.fn(),
 	setSodMode: vi.fn(),
@@ -14,8 +15,7 @@ const api = vi.hoisted(() => ({
 
 vi.mock('$lib/admin/client', () => ({
 	adminFeatureList: api.list,
-	adminFeatureSet: api.set,
-	adminFeatureDeleteUnknown: api.deleteUnknown,
+		adminFeatureDeleteUnknown: api.deleteUnknown,
 	adminFeatureRegistryModeSet: api.setMode
 }));
 
@@ -24,9 +24,17 @@ vi.mock('$lib/admin/roles', () => ({
 	adminSetSodMode: api.setSodMode
 }));
 
+vi.mock('$lib/admin/switches', () => ({
+	adminSwitchList: api.switches,
+	adminSwitchSet: api.set
+}));
+
 import Page from './+page.svelte';
 
 type TestToggle = {
+	category: 'protocol' | 'workload' | 'security_policy';
+	impact: string;
+	sidecars: { name: string; status: string }[];
 	key: string;
 	enabled: boolean;
 	storedEnabled: boolean | null;
@@ -48,6 +56,9 @@ function toggle(overrides: Partial<TestToggle> & Pick<TestToggle, 'key'>): TestT
 	const { key, ...rest } = overrides;
 	return {
 		key,
+		category: 'security_policy',
+		impact: '',
+		sidecars: [],
 		enabled: false,
 		storedEnabled: false,
 		defaultEnabled: false,
@@ -69,6 +80,7 @@ function toggle(overrides: Partial<TestToggle> & Pick<TestToggle, 'key'>): TestT
 const baseRows: TestToggle[] = [
 	toggle({
 		key: 'feature.imap',
+		category: 'protocol',
 		enabled: true,
 		storedEnabled: true,
 		defaultEnabled: true,
@@ -134,6 +146,7 @@ describe('admin feature registry UI', () => {
 		resetStores();
 		mockSessionLoad();
 		rows = baseRows.map((row) => ({ ...row }));
+		api.switches.mockImplementation(async () => rows.filter(row => row.classification === 'known').map(row => ({ ...row })));
 		api.list.mockImplementation(async () => rows.map((row) => ({ ...row })));
 		api.set.mockImplementation(async (key: string, enabled: boolean) => {
 			rows = rows.map((row) =>
@@ -159,6 +172,24 @@ describe('admin feature registry UI', () => {
 	});
 
 	afterEach(() => vi.unstubAllGlobals());
+
+	it('shows capability impact and dependency readiness within the correct governance panels', async () => {
+		rows.push(toggle({
+			key: 'feature.meet', category: 'workload', description: 'Meetings',
+			impact: 'Meeting rooms are available in Webmail.',
+			sidecars: [{ name: 'LiveKit', status: 'unavailable' }, { name: 'Valkey', status: 'unknown' }]
+		}));
+		await renderConfigured();
+		expect(within(screen.getByRole('region', { name: 'Protocols' })).getByText('IMAP listener')).toBeVisible();
+		expect(within(screen.getByRole('region', { name: 'Security Policies' })).getByText('Sender policy checks')).toBeVisible();
+		const workloadsRegion = screen.getByRole('region', { name: 'Workloads' });
+		const jump = within(screen.getByRole('navigation', { name: 'Switch categories' })).getByRole('link', { name: 'Workloads' });
+		expect(document.getElementById(jump.getAttribute('href')!.slice(1))).toBe(workloadsRegion.querySelector('h2'));
+		const workloads = within(workloadsRegion);
+		expect(workloads.getByText('Meeting rooms are available in Webmail.')).toBeVisible();
+		expect(workloads.getByText('LiveKit · Unavailable')).toBeVisible();
+		expect(workloads.getByText('Valkey · Unknown')).toBeVisible();
+	});
 
 	it('uses a reasoned dialog for listener shutdown and verifies reloaded state', async () => {
 		await renderConfigured();
@@ -231,12 +262,12 @@ describe('admin feature registry UI', () => {
 				description: 'Meet recording'
 			}),
 			toggle({
-				key: 'feature.webhook_publication_outbox',
+				key: 'feature.federation',
 				enabled: true,
 				storedEnabled: true,
-				defaultEnabled: true,
+				defaultEnabled: false,
 				disableBehavior: 'stop-admission-drain-existing',
-				description: 'Durable webhook publication'
+				description: 'Cross-organization federation'
 			})
 		];
 		await renderConfigured();
@@ -247,7 +278,7 @@ describe('admin feature registry UI', () => {
 		expect(within(dialog).getByText('This change affects the organization security posture and requires explicit confirmation.')).toBeInTheDocument();
 		await fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
 
-		await fireEvent.click(screen.getByRole('switch', { name: 'Disable webhook publication outbox (feature.webhook_publication_outbox)' }));
+		await fireEvent.click(screen.getByRole('switch', { name: 'Disable federation (feature.federation)' }));
 		dialog = screen.getByRole('dialog', { name: 'Change feature setting?' });
 		expect(within(dialog).getByText('Disabling stops new admissions; already accepted work continues draining.')).toBeInTheDocument();
 	});

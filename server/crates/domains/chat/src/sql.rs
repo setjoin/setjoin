@@ -49,21 +49,6 @@ pub const FEDERATION_ENABLED: SqlContract = SqlContract {
     audit: SqlAuditPosture::Standard,
 };
 
-pub const UNFURL_ENABLED: SqlContract = SqlContract {
-    id: "chat.unfurl_enabled",
-    domain: "chat",
-    sql: "SELECT coalesce((SELECT enabled FROM feature_toggles WHERE key='chat.unfurl'),false)",
-    params: &[],
-    columns: &[ColumnSpec::unnamed(Type::BOOL)],
-    scope: SqlScope::AuthPreScope,
-    rls_check: RlsCheck::PrepareAndExplain,
-    audit: SqlAuditPosture::Standard,
-};
-
-// ---------------------------------------------------------------------------
-// Compliance administration (F12 golden-routes)
-// ---------------------------------------------------------------------------
-
 pub const CONSOLE_DENIED: SqlContract = SqlContract {
     id: "chat.console_denied",
     domain: "chat",
@@ -466,6 +451,21 @@ pub const MESSAGES_SINCE: SqlContract = SqlContract {
     columns: &[
         ColumnSpec::unnamed(Type::TEXT),
         ColumnSpec::unnamed(Type::INT8),
+    ],
+    scope: SqlScope::UserScoped,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const MESSAGES_PAGE: SqlContract = SqlContract {
+    id: "chat.messages_page",
+    domain: "chat",
+    sql: "SELECT messages::text,replay_cursor,has_more FROM chat_messages_page($1,$2,$3,$4,$5)",
+    params: &[Type::INT8, Type::INT8, Type::INT8, Type::INT8, Type::INT8],
+    columns: &[
+        ColumnSpec::unnamed(Type::TEXT),
+        ColumnSpec::unnamed(Type::INT8),
+        ColumnSpec::unnamed(Type::BOOL),
     ],
     scope: SqlScope::UserScoped,
     rls_check: RlsCheck::PrepareAndExplain,
@@ -995,7 +995,6 @@ pub const SQL_CONTRACTS: &[SqlContract] = &[
     CHAT_ENABLED,
     DRIVE_ENABLED,
     FEDERATION_ENABLED,
-    UNFURL_ENABLED,
     CONSOLE_DENIED,
     AUDIT_READ,
     CHANNEL_SET_HOLD,
@@ -1018,6 +1017,7 @@ pub const SQL_CONTRACTS: &[SqlContract] = &[
     CHANNEL_READERS,
     MESSAGES_LIST,
     MESSAGES_SINCE,
+    MESSAGES_PAGE,
     CHANNEL_CREATE,
     CHANNEL_JOIN,
     TYPING_SIGNAL,

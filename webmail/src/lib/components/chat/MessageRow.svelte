@@ -35,7 +35,6 @@
 	import { Avatar, Badge, Dialog, Button, showToast, type LocalPresence } from '$lib/components/ui';
 	import Icon from '$lib/components/Icon.svelte';
 	import { t, formatRelativeTime, formatDateTime, localeCode, locale } from '$lib/i18n';
-	import { effectiveCaps } from '$lib/stores/session';
 	import MessageBodyPoll from './MessageBodyPoll.svelte';
 	import MessageBodyCall from './MessageBodyCall.svelte';
 	import MessageAttachments from './MessageAttachments.svelte';
@@ -104,8 +103,7 @@
 	let convKind = $derived(chatStore.conversations.find((c) => c.channelId === channelId)?.kind ?? 'channel');
 	let canPin = $derived(isLive && (convKind === 'channel' ? canModerate : true));
 	let canSave = $derived(isLive);
-	let assistEnabled = $derived($effectiveCaps?.assist ?? false);
-	let canTranslate = $derived(isLive && assistEnabled);
+	let canTranslate = $derived(isLive);
 	let hasOverflow = $derived(canPin || canSave || canTranslate || canEdit || canDelete);
 	let saved = $state(false);
 

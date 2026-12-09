@@ -3,13 +3,11 @@
 -- so re-running Apply-now is idempotent. p_policy_id is accepted for the API
 -- contract; v1 re-evaluates the winning policy per recipient. Returns the count
 -- of mailboxes whose primary address changed.
+-- audit: READ_ONLY
 CREATE OR REPLACE FUNCTION email_address_policy_apply_bulk(p_policy_id BIGINT DEFAULT NULL)
 RETURNS INTEGER LANGUAGE plpgsql AS $$
 DECLARE v_count INT := 0; v_rec RECORD; v_res TEXT; v_before TEXT;
 BEGIN
-  IF NOT EXISTS (SELECT 1 FROM feature_toggles WHERE key = 'feature.email_address_policy' AND enabled) THEN
-    RETURN 0;
-  END IF;
   FOR v_rec IN
     SELECT m.id AS mailbox_id, m.user_id
       FROM mailboxes m

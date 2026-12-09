@@ -51,7 +51,7 @@ async fn inbound_model_gauges_reach_the_admin_dashboard_and_release_on_quit() {
     struct Flags;
     impl setjoin_smtp::submission::Flags for Flags {
         fn enabled(&self, key: &str) -> bool {
-            matches!(key, "feature.ml_spam" | "feature.spam_model_batch_load")
+            key == "feature.ml_spam"
         }
     }
     let smtp = Arc::new(

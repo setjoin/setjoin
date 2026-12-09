@@ -1,6 +1,7 @@
 -- Atomically replace the mutable JMAP draft row while preserving one stable
 -- collaboration session. Message content remains owned by the existing Email
 -- reducers; this reducer owns only the lease/revision/retarget transaction.
+-- audit: EXEMPT mailbox-scoped draft collaboration reducer outside WP3 MUST classes
 CREATE OR REPLACE FUNCTION mail_draft_replace(
   p_mailbox_id bigint,p_actor_user_id bigint,p_operation_id uuid,p_draft_session_id uuid,
   p_expected_epoch bigint,p_base_revision bigint,p_draft jsonb,p_request_digest text
@@ -11,9 +12,6 @@ DECLARE v_existing mail_work_operations%ROWTYPE; v_session mail_draft_collaborat
   v_attachment_digest text; v_result jsonb; v_state bigint; v_sender text;
   v_old_imap_uid bigint; v_old_folder_id bigint; v_old_primary_tag bigint; v_email_state bigint;
 BEGIN
-  IF NOT COALESCE((SELECT enabled FROM feature_toggles WHERE key='feature.shared_mail_drafts'),false) THEN
-    RAISE EXCEPTION 'shared mail drafts are disabled' USING ERRCODE='BZ300';
-  END IF;
   IF p_operation_id IS NULL OR p_draft_session_id IS NULL OR p_expected_epoch<1
      OR p_base_revision<1 OR jsonb_typeof(p_draft)<>'object'
      OR octet_length(p_draft::text)>1048576 OR p_request_digest!~'^[0-9a-f]{64}$' THEN

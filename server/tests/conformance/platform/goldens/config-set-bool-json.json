@@ -10,12 +10,6 @@
           {
             "description": null,
             "encrypted": false,
-            "key": "apps_caps_strict",
-            "value": false
-          },
-          {
-            "description": null,
-            "encrypted": false,
             "key": "plat1.big",
             "value": 12345678901234567890
           },
@@ -29,7 +23,7 @@
             "description": null,
             "encrypted": false,
             "key": "plat1.huge",
-            "value": 1e25
+            "value": 1e+25
           },
           {
             "description": "nested <desc>",
@@ -69,13 +63,19 @@
             "description": null,
             "encrypted": false,
             "key": "plat1.small",
-            "value": 1e-7
+            "value": 1e-07
           },
           {
             "description": "a string",
             "encrypted": false,
             "key": "plat1.string",
             "value": "hello <b> &   \b é"
+          },
+          {
+            "description": null,
+            "encrypted": false,
+            "key": "worm_legal_hold_enabled",
+            "value": false
           }
         ],
         "before": [
@@ -95,7 +95,7 @@
             "description": null,
             "encrypted": false,
             "key": "plat1.huge",
-            "value": 1e25
+            "value": 1e+25
           },
           {
             "description": "nested <desc>",
@@ -135,7 +135,7 @@
             "description": null,
             "encrypted": false,
             "key": "plat1.small",
-            "value": 1e-7
+            "value": 1e-07
           },
           {
             "description": "a string",
@@ -152,14 +152,14 @@
         "channel": "config_changed",
         "payload": {
           "encrypted": false,
-          "key": "apps_caps_strict",
+          "key": "worm_legal_hold_enabled",
           "operation": "insert"
         }
       }
     ],
     "request": {
       "body": "{\"value\":false}",
-      "external_path": "/api/admin/system/config/apps_caps_strict",
+      "external_path": "/api/admin/system/config/worm_legal_hold_enabled",
       "method": "PUT",
       "path": "/admin/system/config/{key}"
     },

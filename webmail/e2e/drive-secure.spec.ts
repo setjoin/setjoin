@@ -21,7 +21,7 @@ import { TEST_USERS } from './fixtures/test-data';
  * three-way mapping before considering the security story covered (the code
  * review checklist note the plan calls for).
  *
- * feature.drive is DEFAULT OFF (V114) — enabled/disabled inline (the
+ * feature.drive is DEFAULT ON (V311) — toggled/restored inline (the
  * mail-features.spec.ts "summarize" pattern: an admin-minted bearer flips the
  * toggle while `page` stays alice's session, so the UI flow below runs as a
  * normal user, not the admin project).
@@ -74,15 +74,15 @@ test.describe('Drive authenticated journeys @user', () => {
 		// No product delete-space endpoint exists. Retain the uniquely named,
 		// now-empty space because its append-only audit evidence deliberately
 		// prevents raw-SQL deletion.
-		// Belt-and-suspenders: leave the toggle OFF even if the test failed
-		// before reaching its own setFeature(..., false) call.
+		// Belt-and-suspenders: restore feature.drive to V311 default ON even if the
+		// test failed before reaching its cleanup call.
 		if (toggleOn) {
-			await setFeature(request, adminToken, 'feature.drive', false).catch(() => {});
+			await setFeature(request, adminToken, 'feature.drive', true).catch(() => {});
 			toggleOn = false;
 		}
 	});
 
-	test('secure original gate, governed export fallback, office rendition fallback', async ({ page, request }) => {
+	test('secure original gate, governed export fallback, office rendition fallback', async ({ page, request, allowExpectedErrors }) => {
 		adminToken = await apiToken(request, TEST_USERS.admin.email, TEST_USERS.admin.password);
 		await setFeature(request, adminToken, 'feature.drive', true);
 		toggleOn = true;
@@ -156,6 +156,25 @@ test.describe('Drive authenticated journeys @user', () => {
 		});
 		expect(docxVersionRes.status(), `put docx version: ${await docxVersionRes.text()}`).toBe(201);
 		docxVersionId = ((await docxVersionRes.json()) as { versionId: number }).versionId;
+
+		allowExpectedErrors(
+			{
+				reason: 'Office is disabled in this stack and these fixture nodes have no editing choices',
+				http: {
+					status: 404,
+					method: 'GET',
+					url: new RegExp(String.raw`/api/drive/files/(?:${pngNodeId}|${docxNodeId})/office/choices\?platform=web$`),
+				},
+			},
+			{
+				reason: 'The fixture document has no rendition while the preview worker is absent',
+				http: {
+					status: 404,
+					method: 'GET',
+					url: new RegExp(`/api/drive/versions/${docxVersionId}/preview$`),
+				},
+			},
+		);
 
 		// ── Secure gate: non-regular originals never accept a client-selected
 		// render-header bypass; preview/export is the only governed path. ──
@@ -240,7 +259,7 @@ test.describe('Drive authenticated journeys @user', () => {
 		expect(scriptSrc, 'script-src still hash-locked, no unsafe-inline').not.toContain('unsafe-inline');
 		expect(mediaSrc, 'media-src still carries the Drive loopback').toContain('http://127.0.0.1:*');
 
-		await setFeature(request, adminToken, 'feature.drive', false);
+		await setFeature(request, adminToken, 'feature.drive', true);
 		toggleOn = false;
 	});
 

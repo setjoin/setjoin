@@ -3547,6 +3547,12 @@
       "rls_posture": "enforced",
       "read_contracts": []
     },
+    "switch_sidecar_observations": {
+      "owner": "platform",
+      "security_class": "system_only",
+      "rls_posture": "enforced",
+      "read_contracts": []
+    },
     "system_config": {
       "owner": "platform",
       "security_class": "org_global",

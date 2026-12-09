@@ -72,10 +72,10 @@ describe('storeFacade', () => {
 
 	it('syncNow calls requestSync on the sync module when offline is available', async () => {
 		setNativeDb({});
-		const requestSync = vi.fn();
+		const requestSync = vi.fn().mockResolvedValue(true);
 		vi.doMock('./sync', () => ({ requestSync }));
 		await syncNow();
-		// requestSync is the debounced user-trigger exported by sync.ts; not syncNow.
+		// The settings action reports completion after the shared coordinator finishes.
 		expect(requestSync).toHaveBeenCalledOnce();
 		vi.doUnmock('./sync');
 	});

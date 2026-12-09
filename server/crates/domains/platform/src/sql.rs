@@ -593,15 +593,33 @@ pub const FEATURES_LIST: SqlContract = SqlContract {
     audit: SqlAuditPosture::Standard,
 };
 
-pub const FEATURE_TOGGLE_SET: SqlContract = SqlContract {
-    id: "platform.feature_toggle_set",
+pub const SWITCHES_LIST: SqlContract = SqlContract {
+    id: "platform.switches_list",
     domain: "platform",
-    sql: "SELECT public.feature_toggle_set($1::text, $2::bool, $3::bigint, $4::text::inet, $5::text)::text",
-    params: &[Type::TEXT, Type::BOOL, Type::INT8, Type::TEXT, Type::TEXT],
-    columns: &[ColumnSpec::unnamed(Type::TEXT)],
-    scope: SqlScope::UserScoped,
+    sql: "SELECT coalesce(jsonb_object_agg(key,enabled),'{}'::jsonb)::text, admin_switch_readiness()::text FROM feature_toggles WHERE feature_registry_classify(key)='known'",
+    params: &[],
+    columns: &[ColumnSpec::unnamed(Type::TEXT), ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::AdminRead,
     rls_check: RlsCheck::PrepareAndExplain,
     audit: SqlAuditPosture::Standard,
+};
+
+pub const SWITCH_UPDATE: SqlContract = SqlContract {
+    id: "platform.switch_update",
+    domain: "platform",
+    sql: "SELECT public.admin_switch_update($1, $2, $3, $4, $5, $6)::text",
+    params: &[
+        Type::INT8,
+        Type::TEXT,
+        Type::BOOL,
+        Type::TEXT,
+        Type::TEXT,
+        Type::BOOL,
+    ],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::AdminWrite,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::ReducerWritesCoreAudit,
 };
 
 pub const FEATURE_TOGGLE_DELETE_UNKNOWN: SqlContract = SqlContract {
@@ -1819,7 +1837,8 @@ pub const WEBHOOKS_DELETE: SqlContract = SqlContract {
 pub const WEBHOOKS_ROTATE_READ: SqlContract = SqlContract {
     id: "platform.webhooks_rotate_read",
     domain: "platform",
-    sql: "SELECT secret_enc, secret_key_id FROM webhook_subscriptions WHERE id = $1 AND user_id = $2",
+    sql:
+        "SELECT secret_enc, secret_key_id FROM webhook_subscriptions WHERE id = $1 AND user_id = $2",
     params: &[Type::INT8, Type::INT8],
     columns: &[
         ColumnSpec::named("secret_enc", Type::BYTEA),
@@ -1928,7 +1947,8 @@ pub const SQL_CONTRACTS: &[SqlContract] = &[
     DOMAINS_UPDATE,
     DOMAINS_DELETE,
     FEATURES_LIST,
-    FEATURE_TOGGLE_SET,
+    SWITCHES_LIST,
+    SWITCH_UPDATE,
     FEATURE_TOGGLE_DELETE_UNKNOWN,
     FEATURE_TOGGLE_REGISTRY_MODE_SET,
     FEDERATION_LIST,

@@ -691,13 +691,14 @@ async fn verify_rust_journal_inner(
         ring::signature::Ed25519KeyPair::from_seed_unchecked(&CONTINUITY_SEED)
             .map_err(|_| "continuity key")?,
     )));
+    let denylist = common::loaded_denylist(db).await?;
     let commands = Arc::new(JmapCommands {
         services: Some(Arc::new(services)),
         worker: Some(common::patient_exec(&db.dsn, 1)?),
         exec: common::patient_exec(db.app.as_deref().unwrap_or(&db.dsn), 4)?,
         keys: common::recovery_keys(),
         issuer: "mailserver".into(),
-        denylist: None,
+        denylist: Some(denylist),
     });
     let routes = RouteTable::proxy_all()
         .with(JmapRoute(commands.clone()))
@@ -865,13 +866,14 @@ async fn observe(
         } else {
             db.app.as_deref().unwrap_or(&db.dsn)
         };
+        let denylist = common::loaded_denylist(&db).await?;
         let commands = Arc::new(JmapCommands {
             services: Some(Arc::new(services)),
             worker: Some(common::patient_exec(&db.dsn, 1)?),
             exec: common::patient_exec(exec_dsn, 4)?,
             keys: common::recovery_keys(),
             issuer: "mailserver".into(),
-            denylist: None,
+            denylist: Some(denylist),
         });
         let table = if mutation == Mutation::Status {
             RouteTable::proxy_all().with(StatusMutant(JmapRoute(commands.clone())))

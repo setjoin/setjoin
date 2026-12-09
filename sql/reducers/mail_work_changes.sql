@@ -1,3 +1,4 @@
+-- audit: READ_ONLY
 CREATE OR REPLACE FUNCTION mail_work_changes(
   p_mailbox_id bigint,
   p_actor_user_id bigint,
@@ -8,9 +9,6 @@ SET search_path=pg_catalog,public AS $$
 DECLARE v_since bigint; v_current bigint; v_limit integer; v_page_max bigint;
   v_has_more boolean; v_min bigint;
 BEGIN
-  IF NOT COALESCE((SELECT enabled FROM feature_toggles WHERE key='feature.shared_mail_work'),false) THEN
-    RAISE EXCEPTION 'shared mail work is disabled' USING ERRCODE='BZ300';
-  END IF;
   BEGIN v_since:=p_since_state::bigint; EXCEPTION WHEN OTHERS THEN
     RAISE EXCEPTION 'invalid mail-work state' USING ERRCODE='BZ011';
   END;

@@ -5,7 +5,7 @@ BEGIN;
 SELECT plan(46);
 
 UPDATE feature_toggles SET enabled = true
- WHERE key IN ('feature.guest_accounts', 'feature.meet', 'feature.chat');
+ WHERE key IN ('feature.guest_accounts', 'feature.meet', 'feature.chat', 'meet.guest_access');
 
 INSERT INTO domains (name, is_local) VALUES ('gmb-host.example', TRUE);
 INSERT INTO users (username, domain_id, email, display_name, enabled)

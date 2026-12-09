@@ -119,12 +119,12 @@ prepare_action() {
     die "Guest entered person lifecycle authority during composition"
   [ "$(psql_env "$A" "
     SELECT count(*) FROM feature_toggles
-     WHERE key IN ('feature.guest_accounts','feature.identity_model_v2','feature.federation')
+     WHERE key IN ('feature.guest_accounts','feature.federation')
        AND enabled
-  ")" = "3" ] || die "Guest, Identity model and Federation are not jointly enabled on A"
+  ")" = "2" ] || die "Guest and Federation are not jointly enabled on A"
 
   {
-    printf 'composition_features=guest+identity_model_v2+federation\n'
+    printf 'composition_features=guest+identity+federation\n'
     printf 'guest_user_id=%s\n' "$guest_id"
     printf 'guest_collaboration_channel=%s\n' "$channel_id"
     printf 'guest_chat_message=PASS\n'
@@ -145,9 +145,6 @@ status_action() {
                    FROM feature_toggles
                   WHERE key IN (
                     'feature.guest_accounts',
-                    'feature.identity_model_v2',
-                    'feature.identity_normalized_reads',
-                    'feature.identity_transitions',
                     'feature.federation'
                   )),
       'guestIdentityLinks',(SELECT count(*) FROM user_identity_links l

@@ -8,7 +8,7 @@ mode="${1:-quick}"
 case "$mode" in
   list)
     printf '%s\n' \
-      'quick    Rust + web + database deterministic gate; all feature flags remain OFF' \
+      'quick    Rust + web + database deterministic gate; verifies retired micro-UX flags absent' \
       'db       fresh-schema reducer/pgTAP and OFF-flag gate' \
       'web      focused browser-unit/component/type/localization gate' \
       'security authorization, egress, registry/error, and namespace contract gate' \
@@ -54,9 +54,9 @@ run_db() {
   for key in feature.mail_search_builder feature.sender_control_center feature.shared_mail_work \
     feature.shared_mail_comments feature.shared_mail_notifications feature.shared_mail_analytics \
     feature.shared_mail_integrations feature.shared_mail_drafts; do
-    value="$(psql -h "${PGHOST:-127.0.0.1}" -p "${PGPORT:-5432}" -U "${PGUSER:-mail}" \
-      -d "${PGDATABASE:-mailserver_test}" -Atqc "SELECT enabled FROM feature_toggles WHERE key='$key'")"
-    [[ "$value" == f ]] || { echo "$key must remain OFF" >&2; exit 1; }
+    count="$(psql -h "${PGHOST:-127.0.0.1}" -p "${PGPORT:-5432}" -U "${PGUSER:-mail}" \
+      -d "${PGDATABASE:-mailserver_test}" -Atqc "SELECT count(*) FROM feature_toggles WHERE key='$key'")"
+    [[ "$count" == 0 ]] || { echo "retired micro-UX flag $key must not exist in feature_toggles" >&2; exit 1; }
   done
 }
 

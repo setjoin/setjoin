@@ -17,6 +17,7 @@
 -- auto-excludes policy-less tables — no app-role write is structurally
 -- possible, so only this denial file is owed).
 BEGIN;
+UPDATE feature_toggles SET enabled = true WHERE key = 'meet.guest_access';
 SELECT plan(11);
 
 -- ── Fixtures as superuser: two disjoint meetings (two tenants). ──

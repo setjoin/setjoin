@@ -12,7 +12,6 @@ const ONE: &str = "aaaaaaaa-0000-4000-8000-000000000001";
 const TWO: &str = "aaaaaaaa-0000-4000-8000-000000000002";
 const THREE: &str = "aaaaaaaa-0000-4000-8000-000000000003";
 const SENT: &str = "2026-10-01T10:00:00Z";
-const FLAG: &str = "feature.sender_control_center";
 
 pub fn route(action: &str) -> (&'static str, &'static str) {
     match action {
@@ -88,10 +87,6 @@ pub fn wanted(action: &str, label: &str) -> Option<u16> {
     })
 }
 
-fn flag_on(action: &str, label: &str) -> bool {
-    label.starts_with("flag-on") || (action == "control-action" && label != "flag-off")
-}
-
 async fn message_at(
     owner: &tokio_postgres::Client,
     account: &Account,
@@ -151,21 +146,6 @@ pub async fn seed(
     names.push(("id", a.user, "<actor>".into()));
     names.push(("id", b.user, "<other>".into()));
     names.push(("user_id", 999_999_999, "<missing>".into()));
-    // The feature flag: record its state and force the case's.
-    let original: bool = owner
-        .query_one(
-            "SELECT COALESCE((SELECT enabled FROM feature_toggles WHERE key=$1),false)",
-            &[&FLAG],
-        )
-        .await?
-        .get(0);
-    vars.insert("flag_original", original as i64);
-    owner
-        .execute(
-            "UPDATE feature_toggles SET enabled=$2 WHERE key=$1",
-            &[&FLAG, &flag_on(action, label)],
-        )
-        .await?;
     if is_model(action) {
         // The model table is global: move every foreign row aside.
         stash = owner
@@ -349,20 +329,13 @@ pub async fn seed(
     Ok(Seed { stash, names, vars })
 }
 
-/// Restores the flag, the global tables a case touched and removes its operation rows.
+/// Restores the global tables a case touched and removes its operation rows.
 pub async fn teardown(
     owner: &tokio_postgres::Client,
     action: &str,
     label: &str,
     seed: &Seed,
 ) -> Result<(), BoxError> {
-    let original = seed.vars.get("flag_original").copied().unwrap_or(0) != 0;
-    owner
-        .execute(
-            "UPDATE feature_toggles SET enabled=$2 WHERE key=$1",
-            &[&FLAG, &original],
-        )
-        .await?;
     if is_model(action) {
         owner.execute("DELETE FROM user_spam_model", &[]).await?;
         for row in &seed.stash {
@@ -476,6 +449,7 @@ pub fn request(action: &str, label: &str, seed: &Seed) -> Req {
         }
         "never-block" => {
             req.body = match label {
+                "foreign" => r#"{"sender":"b-bad@bad.test"}"#.into(),
                 "absent" => r#"{"sender":"new@ok.test"}"#.into(),
                 "already-safe" => r#"{"sender":"x@ok.test"}"#.into(),
                 "empty-sender" => r#"{"sender":""}"#.into(),
@@ -779,5 +753,28 @@ pub fn normalize_wave3c_expected(action: &str, doc: &mut Value) {
                 *ct = vec![json!("application/json")];
             }
         }
+    }
+}
+
+/// Additional V311 inputs exercise the permanent sender-center contract. Their response,
+/// both tenants' row snapshots, audit and notifications come from the unchanged flag-on
+/// recording. These inputs were not individually recorded against Go.
+pub fn native_kind(action: &str, label: &str) -> Option<&'static str> {
+    match (action, label) {
+        ("senders-get", "ignored-query") | ("never-block" | "report", "invalid-json") => Some("invalid-input"),
+        ("never-block" | "report", "foreign") => Some("cross-tenant"),
+        ("never-block" | "report", "repeat") => Some("repeat"),
+        _ => None,
+    }
+}
+
+pub fn native_request(action: &str, label: &str, request: &mut Value) {
+    match (action, label) {
+        ("senders-get", "ignored-query") => request["query"] = json!("?x=1&limit=-1&y=%zz"),
+        ("never-block", "foreign") => request["body"] = json!(r#"{"sender":"b-bad@bad.test"}"#),
+        ("never-block" | "report", "invalid-json") => request["body"] = json!("["),
+        ("report", "foreign") => request["body"] = json!(r#"{"emailId":"<msg-other>","type":"spam"}"#),
+        (_, "repeat") => {}
+        _ => unreachable!(),
     }
 }

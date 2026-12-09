@@ -140,8 +140,6 @@ impl World {
         let mut old = Vec::new();
         for (key, value) in [
             ("feature.rate_limit", false),
-            ("feature.identity_model_v2", o.normalized),
-            ("feature.identity_normalized_reads", o.normalized),
             ("feature.conditional_access", false),
             ("feature.device_trust_enforcement", false),
         ] {
@@ -404,7 +402,7 @@ async fn sp_initiated_login_mints_a_session_and_is_audited() {
     let mut w = World::start(Opts::default()).await.unwrap();
     let result = async {
         let user = w.account("samlacs-alice").await?;
-        w.link_legacy(user.user, "alice-subject-1").await?;
+        w.link_normalized(user.user, "alice-subject-1").await?;
         let s = start_login(&w).await?;
         let r = acs(&w, &answer(&s, "alice-subject-1", "_a-login-1"), &s.relay, &[tracking(&s)]).await?;
         assert_eq!(r.0, 303, "{}", r.2);
@@ -459,7 +457,7 @@ async fn replays_of_an_assertion_or_of_its_request_are_refused_and_audited() {
     let mut w = World::start(Opts::default()).await.unwrap();
     let result = async {
         let user = w.account("samlacs-replay").await?;
-        w.link_legacy(user.user, "replay-subject").await?;
+        w.link_normalized(user.user, "replay-subject").await?;
         let s = start_login(&w).await?;
         let xml = answer(&s, "replay-subject", "_a-replay-1");
         assert_eq!(acs(&w, &xml, &s.relay, &[tracking(&s)]).await?.0, 303);
@@ -676,7 +674,7 @@ async fn idp_initiated_sso_is_off_by_default() {
     let mut w = World::start(Opts::default()).await.unwrap();
     let result = async {
         let user = w.account("samlacs-idpinit-off").await?;
-        w.link_legacy(user.user, "idp-subject").await?;
+        w.link_normalized(user.user, "idp-subject").await?;
         let r = acs(&w, &unsolicited("idp-subject", "_a-idp-off"), "/mail", &[]).await?;
         assert_eq!(r.0, 401, "{}", r.2);
         assert_eq!(w.audit().await?, ["saml.acs.idp_initiated_refused"]);
@@ -700,7 +698,7 @@ async fn idp_initiated_sso_works_when_the_registration_enables_it_and_relay_stat
     .unwrap();
     let result = async {
         let user = w.account("samlacs-idpinit-on").await?;
-        w.link_legacy(user.user, "idp-subject").await?;
+        w.link_normalized(user.user, "idp-subject").await?;
         for (n, (relay, location)) in [
             ("/mail/inbox?x=1", "/mail/inbox?x=1"),
             ("//evil.example/x", "/"),
@@ -1032,7 +1030,7 @@ async fn the_replay_cache_is_worker_only_and_expires_with_the_assertion() {
     let mut w = World::start(Opts::default()).await.unwrap();
     let result = async {
         let user = w.account("samlacs-ttl").await?;
-        w.link_legacy(user.user, "ttl-subject").await?;
+        w.link_normalized(user.user, "ttl-subject").await?;
         let s = start_login(&w).await?;
         let xml = answer(&s, "ttl-subject", "_a-ttl");
         let r = acs(&w, &xml, &s.relay, &[tracking(&s)]).await?;

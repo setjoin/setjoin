@@ -11,10 +11,6 @@ use super::seam::{ics, read, read_sql, resolve, since_state, write, write_sql, T
 use super::{always, go_compact, Answer, Cx, Gate, Method, MethodError, Reply};
 
 const MAIL_CAP: &str = "urn:ietf:params:jmap:mail";
-const TOGGLE_WORK: &str = "feature.shared_mail_work";
-const TOGGLE_NOTIFICATIONS: &str = "feature.shared_mail_notifications";
-const TOGGLE_ANALYTICS: &str = "feature.shared_mail_analytics";
-const TOGGLE_INTEGRATIONS: &str = "feature.shared_mail_integrations";
 
 pub(super) const METHODS: &[Method] = &[
     Method {
@@ -129,29 +125,8 @@ pub(super) const METHODS: &[Method] = &[
     },
 ];
 
-fn disabled() -> MethodError {
-    MethodError::new("serverUnavailable", "shared mail work is not enabled")
-}
-
 fn invalid(detail: &str) -> MethodError {
     MethodError::new("invalidArguments", detail)
-}
-
-async fn require_work(cx: &Cx<'_>) -> Result<(), MethodError> {
-    if cx.toggle(TOGGLE_WORK).await == Some(true) {
-        Ok(())
-    } else {
-        Err(disabled())
-    }
-}
-
-async fn require_work_and(cx: &Cx<'_>, extra: &str) -> Result<(), MethodError> {
-    require_work(cx).await?;
-    if cx.toggle(extra).await == Some(true) {
-        Ok(())
-    } else {
-        Err(disabled())
-    }
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -321,7 +296,6 @@ struct NotificationPreferencesSetCanonical<'a> {
 
 fn run_get<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     Box::pin(async {
-        require_work(cx).await?;
         const FIELDS: &[(&str, Kind)] = &[("accountId", Kind::Str), ("ids", Kind::Strings)];
         let args = decode(cx.args(), "", FIELDS)?;
         let ids = args.strings("ids");
@@ -349,7 +323,6 @@ fn run_get<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
 
 fn run_changes<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     Box::pin(async {
-        require_work(cx).await?;
         const FIELDS: &[(&str, Kind)] = &[
             ("accountId", Kind::Str),
             ("sinceState", Kind::Str),
@@ -381,7 +354,6 @@ fn run_changes<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
 
 fn run_set<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     Box::pin(async {
-        require_work(cx).await?;
         const FIELDS: &[(&str, Kind)] = &[
             ("accountId", Kind::Str),
             ("threadId", Kind::Str),
@@ -456,7 +428,6 @@ fn run_set<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
 
 fn run_action<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     Box::pin(async {
-        require_work_and(cx, TOGGLE_INTEGRATIONS).await?;
         const FIELDS: &[(&str, Kind)] = &[
             ("accountId", Kind::Str),
             ("threadId", Kind::Str),
@@ -524,7 +495,6 @@ fn run_action<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
 
 fn run_collaborators_get<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     Box::pin(async {
-        require_work(cx).await?;
         const FIELDS: &[(&str, Kind)] = &[
             ("accountId", Kind::Str),
             ("query", Kind::Str),
@@ -560,7 +530,6 @@ fn run_collaborators_get<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
 
 fn run_policy_get<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     Box::pin(async {
-        require_work(cx).await?;
         const FIELDS: &[(&str, Kind)] = &[("accountId", Kind::Str)];
         let args = decode(cx.args(), "", FIELDS)?;
         let scope = resolve(cx, args.str("accountId")).await?;
@@ -580,7 +549,6 @@ fn run_policy_get<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
 
 fn run_policy_set<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     Box::pin(async {
-        require_work(cx).await?;
         const FIELDS: &[(&str, Kind)] = &[
             ("accountId", Kind::Str),
             ("operationId", Kind::Str),
@@ -673,7 +641,6 @@ fn run_policy_set<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
 
 fn run_notification_preferences_get<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     Box::pin(async {
-        require_work_and(cx, TOGGLE_NOTIFICATIONS).await?;
         const FIELDS: &[(&str, Kind)] = &[("accountId", Kind::Str)];
         let args = decode(cx.args(), "", FIELDS)?;
         let scope = resolve(cx, args.str("accountId")).await?;
@@ -693,7 +660,6 @@ fn run_notification_preferences_get<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
 
 fn run_notification_preferences_set<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     Box::pin(async {
-        require_work_and(cx, TOGGLE_NOTIFICATIONS).await?;
         const FIELDS: &[(&str, Kind)] = &[
             ("accountId", Kind::Str),
             ("operationId", Kind::Str),
@@ -751,7 +717,6 @@ fn run_notification_preferences_set<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
 
 fn run_metrics_get<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     Box::pin(async {
-        require_work_and(cx, TOGGLE_ANALYTICS).await?;
         const FIELDS: &[(&str, Kind)] = &[
             ("accountId", Kind::Str),
             ("from", Kind::Str),

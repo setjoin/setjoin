@@ -39,10 +39,9 @@
 		onSignOut,
 	}: Props = $props();
 
-	// A guest's rail is fail-closed CLIENT-side too — the server
-	// caps intersection alone isn't enough (an absent-caps gateway enables
-	// every app, FALLBACK_CAPS). GUEST_APPS contains only the guest-capable
-	// Chat and Meet surfaces; the resolved capability set narrows it further.
+	// A guest's rail is fail-closed CLIENT-side too — GUEST_APPS contains only
+	// the guest-capable Chat and Meet surfaces; the resolved capability set
+	// narrows it further.
 	let guestSession = $derived(guest || $user?.accountType === 'guest');
 	let visibleApps = $derived(
 		RAIL_APPS.filter(

@@ -15,7 +15,7 @@ const baseInput: StatusProjectionInput = {
 	blockingIssue: 'none',
 	manualMode: 'online',
 	automaticWork: {
-		rolloutMode: 'execute',
+		enabled: true,
 		executionMode: 'foregroundReconnectOnly',
 		backgroundExecution: false,
 	},
@@ -92,21 +92,21 @@ describe('status projection — required Phase 2 states', () => {
 		expect(projection.display.action).toEqual({ kind: 'freeStorage' });
 	});
 
-	it('represents observe-only policy without claiming automatic execution or asking for action', () => {
+	it('represents a disabled cache without claiming automatic execution or asking for action', () => {
 		const projection = projectStatus(input({
 			automaticWork: {
-				rolloutMode: 'observe',
+				enabled: false,
 				executionMode: 'foregroundReconnectOnly',
 				backgroundExecution: false,
 			},
 		}));
 
 		expect(projection.automaticWork).toEqual({
-			rolloutMode: 'observe',
+			enabled: false,
 			executionMode: 'foregroundReconnectOnly',
 			backgroundExecution: false,
 			backgroundSupport: 'unsupported',
-			status: 'observeOnly',
+			status: 'disabled',
 		});
 		expect('action' in projection.display).toBe(false);
 	});
@@ -185,22 +185,20 @@ describe('status projection — exhaustive axis tables and pairwise actions', ()
 	});
 
 	it.each([
-		['off', 'foregroundReconnectOnly', false, 'disabled', 'unsupported'] as const,
-		['off', 'background', true, 'disabled', 'available'] as const,
-		['observe', 'foregroundReconnectOnly', false, 'observeOnly', 'unsupported'] as const,
-		['observe', 'background', true, 'observeOnly', 'available'] as const,
-		['execute', 'foregroundReconnectOnly', false, 'foregroundReconnectOnly', 'unsupported'] as const,
-		['execute', 'background', true, 'background', 'available'] as const,
-	])('policy %s × execution %s stays explicit', (rolloutMode, executionMode, backgroundExecution, status, support) => {
+		[false, 'foregroundReconnectOnly', false, 'disabled', 'unsupported'] as const,
+		[false, 'background', true, 'disabled', 'available'] as const,
+		[true, 'foregroundReconnectOnly', false, 'foregroundReconnectOnly', 'unsupported'] as const,
+		[true, 'background', true, 'background', 'available'] as const,
+	])('policy %s × execution %s stays explicit', (enabled, executionMode, backgroundExecution, status, support) => {
 		const parsed = parseStatusProjectionInput({
 			...input(),
-			automaticWork: { rolloutMode, executionMode, backgroundExecution },
+			automaticWork: { enabled, executionMode, backgroundExecution },
 		});
 		expect(parsed).not.toBeNull();
 		const projection = projectStatus(parsed as StatusProjectionInput);
 		expect(projection.automaticWork.status).toBe(status);
 		expect(projection.automaticWork.backgroundSupport).toBe(support);
-		expect(projection.automaticWork.rolloutMode).toBe(rolloutMode);
+		expect(projection.automaticWork.enabled).toBe(enabled);
 		expect(projection.automaticWork.executionMode).toBe(executionMode);
 	});
 });
@@ -268,10 +266,10 @@ describe('status projection — exact runtime boundary and privacy', () => {
 });
 
 describe('status projection — action hints are sparse and stable', () => {
-	it('does not emit an action for current, observe-only, or unsupported background states', () => {
+	it('does not emit an action for current, disabled, or unsupported background states', () => {
 		for (const automaticWork of [
-			{ rolloutMode: 'observe', executionMode: 'foregroundReconnectOnly', backgroundExecution: false },
-			{ rolloutMode: 'execute', executionMode: 'foregroundReconnectOnly', backgroundExecution: false },
+			{ enabled: false, executionMode: 'foregroundReconnectOnly', backgroundExecution: false },
+			{ enabled: true, executionMode: 'foregroundReconnectOnly', backgroundExecution: false },
 		] as const) {
 			const projection = projectStatus(input({ automaticWork }));
 			expect('action' in projection.display).toBe(false);

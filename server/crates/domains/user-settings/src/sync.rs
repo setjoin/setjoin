@@ -4,27 +4,38 @@ use serde_json::{json, Value};
 use setjoin_authz::principals::{MutateCapability, ReadCapability, TxFactory, UserPrincipal};
 use setjoin_pg::{CommandOutcome, StatementFailure};
 
+#[derive(Default)]
 pub struct SyncPut {
-    pub opt_in: bool,
-    pub window_days: i64,
-    pub background: bool,
-    pub network: String,
-    pub prefetch: String,
+    pub opt_in: Option<bool>,
+    pub window_days: Option<i64>,
+    pub background: Option<bool>,
+    pub network: Option<String>,
+    pub prefetch: Option<String>,
 }
 
-pub fn valid(p: &SyncPut) -> bool {
-    p.window_days >= 0
-        && matches!(p.network.as_str(), "never" | "unmetered" | "any")
-        && matches!(p.prefetch.as_str(), "never" | "unmetered" | "always")
+impl SyncPut {
+    pub fn valid(&self) -> bool {
+        if self.network.is_none() && self.prefetch.is_none() && self.background.is_none() {
+            return self.opt_in.is_some() && self.window_days.is_none();
+        }
+        self.opt_in.is_some() == self.window_days.is_some()
+            && self.window_days.is_none_or(|days| days >= 0)
+            && self.background.is_some()
+            && matches!(self.network.as_deref(), Some("never" | "unmetered" | "any"))
+            && matches!(
+                self.prefetch.as_deref(),
+                Some("never" | "unmetered" | "always")
+            )
+    }
 }
 
-pub async fn toggles(factory: &TxFactory) -> Result<[bool; 4], StatementFailure> {
+pub async fn unlock_methods(factory: &TxFactory) -> Result<[bool; 2], StatementFailure> {
     let rows = factory
         .run_public_read_contract(&crate::sql::SYNC_TOGGLES, &[])
         .await?;
     let row = rows.first().ok_or_else(invalid)?;
     let get = |i| row.try_get::<_, bool>(i).map_err(|_| invalid());
-    Ok([get(0)?, get(1)?, get(2)?, get(3)?])
+    Ok([get(0)?, get(1)?])
 }
 
 pub async fn primary_mailbox(factory: &TxFactory, user: &UserPrincipal) -> Option<i64> {
@@ -58,10 +69,8 @@ fn default_capabilities() -> Value {
     json!({
         "apps": {"mail": false, "calendar": false, "contacts": false, "tasks": false,
                  "approvals": false, "drive": false, "chat": false, "meet": false},
-        "features": {"assist": false, "bundles": false, "external_labels": false,
-                     "guest_accounts": false, "guest_invite": false, "mail_search_builder": false,
-                     "sender_control_center": false, "shared_mail_work": false,
-                     "shared_mail_comments": false, "agent_access": false},
+        "features": {"external_labels": false, "guest_accounts": false,
+                     "guest_invite": false, "agent_access": false},
         "offline": {"allowed": false, "approvalState": "pending", "maxOfflineDays": 0,
                     "wipeOnLogout": "admin_default", "requireApproval": true,
                     "biometricUnlock": false, "windowsSsoUnlock": false}
@@ -94,12 +103,6 @@ pub async fn capabilities(
     }
 }
 
-pub fn mode(capabilities: &Value) -> &str {
-    capabilities["offline"]["syncQoS"]["mode"]
-        .as_str()
-        .unwrap_or("")
-}
-
 pub async fn put(
     factory: &TxFactory,
     cap: &MutateCapability,
@@ -108,13 +111,21 @@ pub async fn put(
     operation: [u8; 16],
 ) -> CommandOutcome<(), StatementFailure> {
     let mailbox = cap.mailbox().get();
-    let window_days = p.window_days as i32;
+    let window_days = p.window_days.map(|days| days as i32);
     let env = mailbox_envelope(
         cap,
         operation,
         &format!(
             "sync.put:{device}:{}:{}:{}:{}:{}",
-            p.opt_in, p.window_days, p.background, p.network, p.prefetch
+            p.opt_in.map(|value| value.to_string()).unwrap_or_default(),
+            p.window_days
+                .map(|value| value.to_string())
+                .unwrap_or_default(),
+            p.background
+                .map(|value| value.to_string())
+                .unwrap_or_default(),
+            p.network.as_deref().unwrap_or_default(),
+            p.prefetch.as_deref().unwrap_or_default()
         ),
     );
     factory

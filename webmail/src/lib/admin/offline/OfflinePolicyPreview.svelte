@@ -1,8 +1,5 @@
 <!--
-  OfflinePolicyPreview — E5 gated server-resolved policy preview (R4).
-  Renders ONLY when the connectivity-aware-sync program is active (observe or
-  execute): the parent gates this component behind `e5ui.active`, so the
-  default-OFF posture renders nothing here at all.
+  Device-specific offline policy preview for administrators.
 
   Contract (R4 settings/admin amendments):
   - The preview is a SERVER authority read for a selected user/device; the
@@ -19,7 +16,7 @@
 
 <script lang="ts">
 	import { t } from '$lib/i18n';
-	import { Button, Badge, Spinner } from '$lib/components/ui';
+	import { Button, Spinner } from '$lib/components/ui';
 	import {
 		createAdminPreviewController,
 		type E5PreviewPayload,
@@ -86,9 +83,6 @@
 
 	// Wire enums are stable machine values; the UI renders them translated.
 	// Unknown values fail visible as the raw key (never silently mislabeled).
-	function syncModeLabel(mode: string): string {
-		return t(`offline.e5.admin.sync_mode.${mode}`);
-	}
 	function networkPrefLabel(value: string): string {
 		return t(`offline.e5.settings.net.${value}`);
 	}
@@ -165,10 +159,6 @@
 			<dt>{t('offline.e5.admin.winning_policy')}</dt>
 			<dd>
 				<span class="e5-preview__policy-id">{projection.sources.automaticNetwork?.policyId ?? t('offline.e5.admin.source_default')}</span>
-				<Badge
-					variant={projection.syncMode === 'off' ? 'neutral' : 'success'}
-					label={syncModeLabel(projection.syncMode)}
-				/>
 			</dd>
 			<dt>{t('offline.e5.admin.requested_refresh')}</dt>
 			<dd data-testid="e5-preview-requested-refresh">{networkPrefLabel(projection.requested.automaticNetwork)}</dd>

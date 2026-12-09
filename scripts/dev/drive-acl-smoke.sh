@@ -91,8 +91,6 @@ SELECT drive_space_create(:owner_user,'Drive ACL synthetic smoke','regular') AS 
 SELECT drive_node_create(:owner_user,:space_id,NULL,'folder','Synthetic root') AS root_id \gset
 SELECT drive_node_create(:owner_user,:space_id,:root_id,'file','Synthetic file') AS file_id \gset
 UPDATE drive_spaces SET acl_mode='acl' WHERE id=:space_id;
-UPDATE feature_toggles SET enabled=true
- WHERE key IN ('feature.drive_node_acl_reads','feature.drive_node_acl_writes');
 INSERT INTO drive_acl_smoke_state(key,value) VALUES
   ('owner_user',:owner_user),('reader_user',:reader_user),('space_id',:space_id),
   ('root_id',:root_id),('file_id',:file_id);

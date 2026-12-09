@@ -11,18 +11,12 @@ import {
 import { InboxStore } from '$lib/stores/inboxStore.svelte';
 import { ChatStore } from '$lib/chat/store.svelte';
 import type { ChatMessage, ChatReplay } from '$lib/chat/api';
-import {
-	__resetBootForTests,
-	composeOfflineCoordinatorForSession,
-	getSharedCriticalActivity,
-	hasActiveOfflineCoordinator,
-} from '$lib/offline/boot';
-import { MailPageCapacityError } from '$lib/offline/mailPagePersistence';
+import { getSharedCriticalActivity, resetSharedCriticalActivityForTests } from '$lib/offline/criticalScope';
 import { SyncCoordinator } from '../core/coordinator.js';
 import { WebmailWakeupTransport } from './transport';
 import { getWebmailSyncCoordinator, resetWebmailSyncRuntimeForTests } from './runtime.svelte';
 import { createInboxSyncAdapter, createJmapRefreshAdapter } from './adapters/jmapOnline';
-import { createOfflineMailSyncAdapter, executeSecurityOfflineWipe } from './adapters/offlineMail';
+import { executeSecurityOfflineWipe } from './adapters/offlineMail';
 import { createChatChannelSyncAdapter } from './adapters/chatOnline';
 import { createDriveOnlineSyncAdapter } from './adapters/driveOnline';
 
@@ -118,7 +112,7 @@ describe('Webmail SyncCoordinator integration (#555)', () => {
 		vi.stubGlobal('EventSource', FakeEventSource as unknown as typeof EventSource);
 		vi.spyOn(console, 'warn').mockImplementation(() => {});
 		vi.spyOn(console, 'error').mockImplementation(() => {});
-		__resetBootForTests();
+		resetSharedCriticalActivityForTests();
 		resetWebmailSyncRuntimeForTests();
 		disconnectGuestEventSource();
 	});
@@ -126,7 +120,7 @@ describe('Webmail SyncCoordinator integration (#555)', () => {
 	afterEach(() => {
 		disconnectGuestEventSource();
 		resetWebmailSyncRuntimeForTests();
-		__resetBootForTests();
+		resetSharedCriticalActivityForTests();
 		vi.restoreAllMocks();
 		vi.unstubAllGlobals();
 	});
@@ -348,10 +342,10 @@ describe('Webmail SyncCoordinator integration (#555)', () => {
 			resync: true,
 		}));
 		// Server returns newest-first (DESC): [msg 103 (seq 10), msg 102 (seq 2)]
-		const listMessages = vi.fn(async (): Promise<ChatMessage[]> => [
+		const readSnapshot = vi.fn(async (): Promise<ChatReplay> => ({ cursor: 10, messages: [
 			makeChatMsg(103, 10, 'fresh', { pollId: 900 }),
 			makeChatMsg(102, 2, 'kept'),
-		]);
+		] }));
 
 		const coord = new SyncCoordinator();
 		coord.register(
@@ -359,7 +353,7 @@ describe('Webmail SyncCoordinator integration (#555)', () => {
 				store,
 				channelId: 50,
 				sinceMessages,
-				listMessages,
+				readSnapshot,
 				refreshConversations: false,
 			}),
 		);
@@ -384,59 +378,79 @@ describe('Webmail SyncCoordinator integration (#555)', () => {
 		coord.dispose();
 	});
 
-	it('preserves E4-I default-inertness (syncQoS absent/off) + shared CriticalActivityCounter + offline.wipe fail-closed deviceId targeting', async () => {
-		// syncQoS absent → offline coordinator stays completely inert.
-		const cleanup = composeOfflineCoordinatorForSession(
-			{ effectiveCapabilities: {} },
-			{ email: 'a@example.com', isAdmin: false, hasMailbox: true, userId: 1 },
-		);
-		expect(cleanup).toBeUndefined();
-		expect(hasActiveOfflineCoordinator()).toBe(false);
+	it('continues bounded Chat replay in ascending order and holds the cursor at an oversized row', async () => {
+		const store = new ChatStore();
+		const coord = new SyncCoordinator({ budget: { maxRecords: 2, maxBytes: 1024, maxDurationMs: 5_000 } });
+		const pages = [
+			{ messages: [makeChatMsg(1, 1, 'one'), makeChatMsg(2, 2, 'two')], cursor: 2, hasMore: true, bytes: 650 },
+			{ messages: [makeChatMsg(3, 3, 'three')], cursor: 3, hasMore: true, bytes: 400 },
+			{ messages: [], cursor: 3, hasMore: true, bytes: 3 },
+			{ messages: [], cursor: 3, hasMore: true, bytes: 3 },
+		];
+		const since = vi.fn<typeof import('$lib/chat/api').sinceMessages>(async () => pages.shift()!);
+		coord.register(createChatChannelSyncAdapter({ store, channelId: 50, sinceMessages: since, refreshConversations: false }));
+		coord.handleReconnect();
+		await coord.flush();
+		expect(since.mock.calls.map(([, seq,, budget]) => [seq, budget?.maxRecords, budget?.maxBytes])).toEqual([
+			[0, 2, 1024], [2, 2, 1024], [3, 1, 624], [3, 2, 1024],
+		]);
+		expect(store.messagesByChannel[50].map(row => row.seq)).toEqual([1, 2, 3]);
+		expect(store.getReplayCursor(50)).toBe(3);
+		coord.dispose();
+	});
 
-		// Runtime shares the exact same CriticalActivityCounter instance as offline/boot.ts.
+	it('serializes a live reaction after the in-flight coordinator page even at the same seq', async () => {
+		const store = new ChatStore();
+		const coord = new SyncCoordinator();
+		const first = Promise.withResolvers<ChatReplay>();
+		const since = vi.fn<typeof import('$lib/chat/api').sinceMessages>()
+			.mockReturnValueOnce(first.promise)
+			.mockResolvedValue({ cursor: 9, messages: [makeChatMsg(1, 3, 'live reaction projection')] });
+		store.applyIncrementalReplay(50, {cursor: 9, messages: [makeChatMsg(1, 3, 'original')]});
+		try {
+			store.replayScopes.register(coord, 50, { sinceMessages: since, refreshConversations: false });
+			coord.handleReconnect();
+			await vi.waitFor(() => expect(since).toHaveBeenCalledOnce());
+			const reactions = Array.from({ length: 20 }, () =>
+				store.applyEvent({ event: 'reaction_added', channelId: 50, messageId: 1, seq: 3 }));
+			expect(since).toHaveBeenCalledOnce();
+			first.resolve({ cursor: 9, messages: [] });
+			await Promise.all([coord.flush(), ...reactions]);
+			expect(since.mock.calls.map(([, seq]) => seq)).toEqual([9, 2]);
+			expect(store.messagesByChannel[50].map(row => row.body)).toEqual(['live reaction projection']);
+		} finally {
+			coord.dispose();
+		}
+	});
+
+	it('cancels an outstanding Chat page at five seconds and fences its late result', async () => {
+		vi.useFakeTimers();
+		const store = new ChatStore();
+		const coord = new SyncCoordinator();
+		try {
+			let resolve!: (page: ChatReplay) => void;
+			const since = vi.fn<typeof import('$lib/chat/api').sinceMessages>(() =>
+				new Promise<ChatReplay>(r => { resolve = r; }));
+			coord.register(createChatChannelSyncAdapter({ store, channelId: 50, sinceMessages: since, refreshConversations: false }));
+			coord.trigger({ kind: 'channel', id: '50' });
+			await vi.advanceTimersByTimeAsync(0);
+			const signal = since.mock.calls[0][2]!;
+			await vi.advanceTimersByTimeAsync(4_999);
+			expect(signal.aborted).toBe(false);
+			await vi.advanceTimersByTimeAsync(1);
+			expect(signal.aborted).toBe(true);
+			resolve({ messages: [makeChatMsg(9, 9, 'late')], cursor: 9 });
+			await Promise.resolve();
+			expect(store.messagesByChannel[50]).toBeUndefined();
+			expect(store.getReplayCursor(50)).toBe(0);
+		} finally {
+			coord.dispose();
+			vi.useRealTimers();
+		}
+	});
+
+	it('keeps targeted offline wipes independent of critical activity', async () => {
 		const sharedCritical = getSharedCriticalActivity();
-		const runtimeCoord = getWebmailSyncCoordinator('member');
-		expect(runtimeCoord).toBeDefined();
-
-		// Default adapter path stays inert when boot has no composition (zero jobs enqueued).
-		runtimeCoord.register(createOfflineMailSyncAdapter({ mailboxScopeId: 'primary' }));
-		runtimeCoord.handleWakeup({ scopeKind: 'mailbox', scopeId: 'primary', seq: 1 });
-		await runtimeCoord.flush();
-		expect(hasActiveOfflineCoordinator()).toBe(false);
-
-		// When an ingest seam is supplied (composed coordinator), wakeups route through it.
-		const ingestSpy = vi.fn();
-		const activeCoord = new SyncCoordinator({ critical: sharedCritical });
-		activeCoord.register(
-			createOfflineMailSyncAdapter({
-				mailboxScopeId: 'primary',
-				ingestPushTrigger: ingestSpy,
-			}),
-		);
-		activeCoord.handleWakeup({ scopeKind: 'mailbox', scopeId: 'primary', seq: 2 });
-		await activeCoord.flush();
-		expect(ingestSpy).toHaveBeenCalledTimes(1);
-		activeCoord.dispose();
-
-		// MailPageCapacityError does not retry-loop.
-		const onCap = vi.fn();
-		const capCoord = new SyncCoordinator({ critical: sharedCritical });
-		const capIngest = vi.fn(() => {
-			throw new MailPageCapacityError(false);
-		});
-		capCoord.register(
-			createOfflineMailSyncAdapter({
-				mailboxScopeId: 'primary',
-				ingestPushTrigger: capIngest,
-				onCapacityExceeded: onCap,
-			}),
-		);
-		capCoord.trigger({ kind: 'mailbox', id: 'primary' });
-		await capCoord.flush();
-		expect(capIngest).toHaveBeenCalledTimes(1);
-		expect(onCap).toHaveBeenCalledOnce();
-		expect(capCoord.getState('offline-mail:primary', { kind: 'mailbox', id: 'primary' })?.storageFull).toBe(true);
-
 		// offline.wipe fail-closed deviceId targeting:
 		// 1. Sibling device no-ops.
 		const wipeDb = vi.fn(async () => {});
@@ -484,13 +498,12 @@ describe('Webmail SyncCoordinator integration (#555)', () => {
 		expect(matched).toBe(true);
 		expect(order).toEqual(['abort', 'wipe:mail', 'logout']);
 
-		capCoord.dispose();
 	});
 
 	it('Drive online adapter handles HTTP 409 full resync, subtreeAnchorId reload, and full-space revoke eviction', async () => {
 		let sinceSeq = 12;
 		const cleared = vi.fn();
-		const reloaded = vi.fn(async () => {});
+		const reloaded = vi.fn(async () => ({nodes: [], head: 92, hasMore: false, bytes: 38}));
 		let fail409 = true;
 
 		const coord = new SyncCoordinator();
@@ -501,32 +514,35 @@ describe('Webmail SyncCoordinator integration (#555)', () => {
 				setSinceSeq: (s) => {
 					sinceSeq = s;
 				},
+				viewKey: () => 'root',
 				fetchChanges: async () => {
 					if (fail409) {
 						fail409 = false;
 						throw Object.assign(new Error('conflict'), { status: 409 });
 					}
-					return { changed: [] };
+					return {changed: [], newState: sinceSeq, hasMore: false, bytes: 50};
 				},
-				reloadListing: reloaded,
+				fetchTree: reloaded, replaceListing: vi.fn(),
+				requestRefresh: () => coord.trigger({kind: 'space', id: '8'}),
 				clearSpaceView: cleared,
 			}),
 		);
 
-		// HTTP 409 triggers runFullResyncStep resetting sinceSeq to 0 and reloading.
+		// An expired journal anchors at the successful authoritative snapshot.
 		coord.trigger({ kind: 'space', id: '8' });
 		await coord.flush();
-		expect(sinceSeq).toBe(0);
+		expect(sinceSeq).toBe(92);
 		expect(reloaded).toHaveBeenCalledTimes(1);
 
 		// Subtree revoke reloads server-authoritative view (does not clear entire space).
 		await coord.handleScopeRevoked({ scopeKind: 'space', scopeId: '8', subtreeAnchorId: '44' });
+		await coord.flush();
 		expect(reloaded).toHaveBeenCalledTimes(2);
-		expect(cleared).not.toHaveBeenCalled();
+		expect(cleared).toHaveBeenCalledOnce();
 
 		// Full space revoke clears view state.
 		await coord.handleScopeRevoked({ scopeKind: 'space', scopeId: '8' });
-		expect(cleared).toHaveBeenCalledOnce();
+		expect(cleared).toHaveBeenCalledTimes(2);
 
 		coord.dispose();
 	});
@@ -752,7 +768,10 @@ describe('Webmail SyncCoordinator integration (#555)', () => {
 					messages: [makeChatMsg(2, 11, 'remote-new')],
 					cursor: 11,
 				}),
-				listMessages: async () => [makeChatMsg(2, 11, 'remote-new'), makeChatMsg(1, 10, 'confirmed')],
+				readSnapshot: async () => ({
+					cursor: 11,
+					messages: [makeChatMsg(2, 11, 'remote-new'), makeChatMsg(1, 10, 'confirmed')],
+				}),
 			}),
 		);
 

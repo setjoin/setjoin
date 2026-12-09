@@ -212,34 +212,6 @@ pub async fn seed(
     let mut text_masks = vec![];
     if action == "sync-put" {
         vars.insert("sync", 1);
-        let rows = owner
-            .query(
-                "SELECT key, enabled FROM feature_toggles WHERE key = ANY($1)",
-                &[&vec![
-                    "feature.offline_mail",
-                    "feature.connectivity_aware_sync",
-                ]],
-            )
-            .await?;
-        for row in &rows {
-            let (key, was): (String, bool) = (row.get(0), row.get(1));
-            undo.push(format!(
-                "UPDATE feature_toggles SET enabled = {was} WHERE key = '{key}'"
-            ));
-        }
-        let on = |key: &str| match (key, label) {
-            ("feature.offline_mail", "toggle-off") => false,
-            ("feature.connectivity_aware_sync", "connectivity-off") => false,
-            _ => true,
-        };
-        for key in ["feature.offline_mail", "feature.connectivity_aware_sync"] {
-            owner
-                .execute(
-                    "UPDATE feature_toggles SET enabled = $2 WHERE key = $1",
-                    &[&key, &on(key)],
-                )
-                .await?;
-        }
         for (user, fp, mine) in [(a.user, ACTOR_DEVICE, true), (b.user, OTHER_DEVICE, false)] {
             if mine && matches!(label, "foreign" | "unregistered") {
                 continue;
@@ -253,15 +225,10 @@ pub async fn seed(
             }
         }
         if label != "no-policy" {
-            let mode = if label == "mode-off" {
-                "off"
-            } else {
-                "execute"
-            };
             let policy_id: i64 = owner
                 .query_one(
-                    "INSERT INTO offline_policies(name,scope_type,scope_id,enabled,max_offline_days,require_approval,priority,background_sync_allowed,automatic_network_max,attachment_prefetch_max,connectivity_sync_mode) VALUES('settings2-user','user',$1,TRUE,14,FALSE,5,TRUE,'any','always',$2) RETURNING id",
-                    &[&a.user, &mode],
+                    "INSERT INTO offline_policies(name,scope_type,scope_id,enabled,max_offline_days,require_approval,priority,background_sync_allowed,automatic_network_max,attachment_prefetch_max) VALUES('settings2-user','user',$1,TRUE,14,FALSE,5,TRUE,'any','always') RETURNING id",
+                    &[&a.user],
                 )
                 .await?
                 .get(0);

@@ -2,6 +2,7 @@
 import { httpRequest, typedFetch } from "$lib/http";
 import { attachDeviceProofHeaders } from "$lib/native/deviceProof";
 import { hasCapability } from "$lib/native";
+import { isRecoverySourcePath } from "$lib/native/mailRead";
 import { deviceBlock } from "$lib/stores/deviceBlock";
 import type {
   JmapSession,
@@ -600,10 +601,11 @@ export interface ContinuityTokenResponse {
 
 export async function continuityGet(
   acct?: string | null,
+  signal?: AbortSignal,
 ): Promise<ContinuityTokenResponse> {
   const data = await jmapCall([
     ["Continuity/get", { accountId: mailAccount(acct) }, "0"],
-  ]);
+  ], undefined, signal);
   return assertOk(
     data.methodResponses[0][1] as JmapMethodResponse,
   ) as ContinuityTokenResponse;
@@ -612,6 +614,7 @@ export async function continuityGet(
 export async function continuityPresent(
   token: string,
   acct?: string | null,
+  signal?: AbortSignal,
 ): Promise<{
   signalClass: string;
   verificationStatus: string;
@@ -619,7 +622,7 @@ export async function continuityPresent(
 }> {
   const data = await jmapCall([
     ["Continuity/present", { accountId: mailAccount(acct), token }, "0"],
-  ]);
+  ], undefined, signal);
   return assertOk(data.methodResponses[0][1] as JmapMethodResponse) as {
     signalClass: string;
     verificationStatus: string;
@@ -664,10 +667,11 @@ export interface RecoveryReceiptResponse {
 export async function recoveryReceiptGet(
   ids: string[],
   acct?: string | null,
+  signal?: AbortSignal,
 ): Promise<RecoveryReceiptResponse> {
   const data = await jmapCall([
     ["Email/recoveryReceipt", { accountId: mailAccount(acct), ids }, "0"],
-  ]);
+  ], undefined, signal);
   return assertOk(
     data.methodResponses[0][1] as JmapMethodResponse,
   ) as RecoveryReceiptResponse;
@@ -676,6 +680,7 @@ export async function recoveryReceiptGet(
 export async function fetchRecoveryBytes(
   url: string,
   signal?: AbortSignal,
+  headers?: Record<string, string>,
 ): Promise<Response> {
   // Source-of-URL guard: `url` originates from a gateway response body, so the
   // credentialed fetch is pinned to THIS origin — root-relative or absolute
@@ -688,6 +693,19 @@ export async function fetchRecoveryBytes(
   if (typeof location === "undefined") {
     throw new Error("Recovery download failed");
   }
+  if (location.protocol === "file:") {
+    // Compare the supplied text before URL normalization. The capture adapter
+    // builds canonical paths; older receipts may carry the enrolled absolute URL.
+    let path = url;
+    let nativeReceiptOrigin: string | undefined;
+    if (!url.startsWith("/")) {
+      nativeReceiptOrigin = new URL(url).origin;
+      if (!url.startsWith(nativeReceiptOrigin + "/")) throw new Error("Recovery download failed");
+      path = url.slice(nativeReceiptOrigin.length);
+    }
+    if (!isRecoverySourcePath(path)) throw new Error("Recovery download failed");
+    return httpRequest(path, { nativeReceiptOrigin, signal, headers, redirect: "error", allowStatuses: [412, 416], credentials: "include" });
+  }
   const resolved = new URL(url, location.origin);
   if (resolved.origin !== location.origin) {
     throw new Error("Recovery download failed");
@@ -695,7 +713,8 @@ export async function fetchRecoveryBytes(
   // Normalized to a root-relative path so the request keeps the directory's
   // root-relative invariant (and the http seam's htu derivation) intact.
   return httpRequest(resolved.pathname + resolved.search + resolved.hash, {
-    signal,
+    signal, headers, redirect: "error",
+    allowStatuses: [412, 416],
     credentials: "include",
   });
 }
@@ -1559,9 +1578,7 @@ export async function emailBundles(
 
 /**
  * Email/nudges (#13) — the computed stale-thread / no-reply nudge list for the
- * caller's mailbox. Returns an empty list when feature.stale_nudges is OFF (the
- * gateway gates it), so the banner just renders nothing without any extra
- * capability plumbing.
+ * caller's mailbox.
  */
 export async function emailNudges(
   limit = 50,
@@ -1686,7 +1703,7 @@ export interface AssistMessage {
 }
 
 /**
- * Calls the B4 assist endpoint (POST /assist/complete) gated on feature.assist.
+ * Calls the B4 assist endpoint (POST /assist/complete).
  * Returns the generated completion text; throws on non-2xx with the parsed detail.
  */
 export async function assistComplete(

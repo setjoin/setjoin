@@ -156,20 +156,20 @@ ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value;
 -- Conditional-Access / offline E2E fixtures  (gated specs; E2E_CA_LIVE=1).
 --
 -- Toggle posture baked here is the SAFE base:
---   cae_runtime ON         → RequireRuntimeAccess re-evaluates per request.
---   conditional_access ON  → PolicyEngine.Evaluate actually runs (it short-circuits
---                            to ALLOW when this is OFF, regardless of cae_runtime).
---   user_risk ON           → login embeds the JWT Risk claim from user_risk.
---   device_lockdown OFF    → the DEVICE-lockdown hard gate needs BOTH
---                            conditional_access AND device_lockdown, so it stays
---                            inert; otherwise every non-break-glass user without an
---                            approved device would be 403'd on /jmap, breaking the
---                            default suite. The device-lockdown + banner specs flip
---                            device_lockdown ON themselves (admin API →
---                            trg_feature_notify → live hot-reload) and restore.
+--   CAE runtime              → Always active; re-evaluates per request.
+--   conditional_access ON    → PolicyEngine.Evaluate actually runs (it short-circuits
+--                              to ALLOW when this is OFF).
+--   user_risk ON             → login embeds the JWT Risk claim from user_risk.
+--   device_lockdown OFF      → the DEVICE-lockdown hard gate needs BOTH
+--                              conditional_access AND device_lockdown, so it stays
+--                              inert; otherwise every non-break-glass user without an
+--                              approved device would be 403'd on /jmap, breaking the
+--                              default suite. The device-lockdown + banner specs flip
+--                              device_lockdown ON themselves (admin API →
+--                              trg_feature_notify → live hot-reload) and restore.
 --
 -- The terms/risk policies are USER-SCOPED to dedicated users (terms@/risky@) so
--- alice/admin are never blocked even with cae_runtime ON.
+-- alice/admin are never blocked with CAE active.
 -- ════════════════════════════════════════════════════════════════════════════
 
 -- Idempotency: drop prior CA fixtures (devices/user_risk cascade from users on
@@ -191,7 +191,7 @@ FROM users u WHERE u.email LIKE '%@test.local';
 
 -- Base toggle posture (rows pre-exist from the baseline; flip the safe ones ON,
 -- keep device_lockdown OFF — see the block comment above).
-UPDATE feature_toggles SET enabled = TRUE  WHERE key IN ('feature.cae_runtime', 'feature.user_risk', 'feature.conditional_access', 'feature.email_address_policy');
+UPDATE feature_toggles SET enabled = TRUE  WHERE key IN ('feature.user_risk', 'feature.conditional_access');
 UPDATE feature_toggles SET enabled = FALSE WHERE key = 'feature.device_lockdown';
 
 -- Super Admin (admin_role_groups id 1) in the collapsed baseline predates the CA

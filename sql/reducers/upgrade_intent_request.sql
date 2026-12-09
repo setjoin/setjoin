@@ -1,3 +1,4 @@
+-- audit: MUST
 CREATE OR REPLACE FUNCTION upgrade_intent_request(
     p_actor BIGINT,
     p_release_id TEXT,
@@ -29,13 +30,6 @@ BEGIN
        OR p_elevation_id IS NULL OR p_idempotency_key IS NULL THEN
         RAISE EXCEPTION 'invalid upgrade intent request'
             USING ERRCODE='BZ251',HINT='{"type":"upgrade_argument_invalid"}';
-    END IF;
-    IF NOT COALESCE((
-        SELECT enabled FROM feature_toggles
-         WHERE key='feature.transactional_upgrades_execution'
-    ),false) THEN
-        RAISE EXCEPTION 'transactional upgrade execution is disabled'
-            USING ERRCODE='BZ242',HINT='{"type":"upgrade_intent_state_conflict","reason":"execution_disabled"}';
     END IF;
     v_preview := upgrade_preview_payload(
         p_actor,p_release_id,p_reason,p_schedule_at

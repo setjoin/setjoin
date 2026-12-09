@@ -130,9 +130,9 @@ SELECT is(
     'person link table is owned by isolated DDL role'
 );
 SELECT is(
-    (SELECT enabled FROM feature_toggles WHERE key = 'feature.identity_model_v2'),
-    FALSE,
-    'identity v2 remains seeded off'
+    feature_registry_classify('feature.identity_model_v2'),
+    'unknown',
+    'identity v2 retired in V311'
 );
 SELECT ok(
     EXISTS (SELECT 1 FROM schema_migrations WHERE version = 172),

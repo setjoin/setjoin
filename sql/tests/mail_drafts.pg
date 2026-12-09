@@ -19,9 +19,8 @@ SELECT 898201,:shared_mb,get_tag_id('Drafts',:shared_mb),'<draft-1@mk.test>',
   'Shared draft',email,'draft body',100,'draft-thread-1','s3://draft-1',:'draft_received',false,true
 FROM mailboxes WHERE id=:shared_mb;
 
-SELECT throws_ok(format($q$SELECT mail_draft_get(%s,%s,NULL)$q$,:shared_mb,:full_user),
-  'BZ300',NULL,'shared drafts fail closed while OFF');
-UPDATE feature_toggles SET enabled=true WHERE key='feature.shared_mail_drafts';
+SELECT is(feature_registry_classify('feature.shared_mail_drafts'),'unknown',
+  'feature.shared_mail_drafts retired in V311');
 SELECT throws_ok(format($q$SELECT mail_draft_session_open(%s,%s,%L,898201,%L,
   (SELECT email FROM mailboxes WHERE id=%s),%L)$q$,:shared_mb,:read_user,gen_random_uuid(),
   :'draft_received',:shared_mb,repeat('a',64)),'BZ005',NULL,'read-only delegate cannot open an edit lease');

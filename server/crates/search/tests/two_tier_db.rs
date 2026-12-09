@@ -605,7 +605,9 @@ async fn live_db_two_tier_security_isolation_xinchuang_and_pg_dump_exclusion() {
     let app_exec = ScopedExecutor::from_dsn(&app_dsn, 4).expect("ScopedExecutor as setjoin_app");
     let factory = TxFactory::new(app_pool);
     let keys = Arc::new(TestKeys(vk));
-    let gate = PolicyGate::new(app_exec, keys, ISSUER).with_tx_factory(factory.clone());
+    let gate = PolicyGate::new(app_exec, keys, ISSUER)
+        .with_tx_factory(factory.clone())
+        .with_denylist(crate::loaded_denylist(&worker_dsn).await);
     let now_s = Timestamp::now().as_second();
     let header = URL_SAFE_NO_PAD.encode(r#"{"alg":"ES256","typ":"JWT","kid":"es256-test"}"#);
     let payload = URL_SAFE_NO_PAD.encode(

@@ -25,6 +25,16 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 FLOOR = {"success", "cross-tenant", "invalid-input"}
+# V311 froze these switches after Go retirement. Keep recorded cases wherever the
+# frozen corpus has the shipped behavior. The remaining obligations run a named,
+# receipt-producing Rust control under the same coverage and sharding gates.
+SENDER_REFUSALS = {("gateway", "POST", path, "F06", "") for path in
+                   ("/report", "/settings/senders/never-block")}
+V311_NATIVE_CASES = {
+    **{key: {"cross-tenant", "invalid-input", "repeat"} for key in SENDER_REFUSALS},
+    ("gateway", "GET", "/settings/senders", "F06", ""): {"invalid-input"},
+    ("gateway", "POST", "/jmap", "F18", "Email/recoveryReceipt"): {"success"},
+}
 FAMILY_MUTANTS = {"no-audit", "no-notify", "no-tenant-filter", "double-bump"}
 FRAGMENT_NAME = re.compile(r"jmap-[0-9]+\.json")
 JMAP_ROUTE = ("gateway", "POST", "/jmap", "F18")
@@ -234,6 +244,15 @@ def check(root, inventory, catalog):
             continue
         if "origin" in route:
             check_rust_native_route(root, route, suites.keys())
+            if "native_contract" in route:
+                case = route["native_contract"]
+                if (not isinstance(case, dict) or set(case) != {"kind", "replay"}
+                        or not isinstance(case["kind"], str) or not SELECTOR_NAME.fullmatch(case["kind"])
+                        or not valid_selector(case["replay"])):
+                    raise ValueError(f"{route_key(route)}: invalid native contract")
+                name = f"{route['method']} {route['path']}"
+                executable.append((case["replay"], f"RUST-CONTRACT: {name} :: {case['kind']}"))
+                coverage_suites.append((name, {**route, "handler_sources": route["sources"], "cases": [case]}))
             rust_native_count += 1
             continue
         on = route["state"] == "ON"
@@ -262,7 +281,13 @@ def check(root, inventory, catalog):
             check_suite(root, route, suite, on)
             if not suite.get("cases"):
                 continue
+            route_name = f"{route['method']} {route['path']}"
+            if suite.get("command"):
+                route_name += f" {suite['command']}"
             for case in suite["cases"]:
+                if "native_contract" in case:
+                    executable.append((case["replay"], f"RUST-CONTRACT: {route_name} :: {case['kind']}"))
+                    continue
                 document = json.loads((root / case["golden"]).read_text())
                 if on:
                     effects = family_effects.setdefault(route["family"], {"goldens": 0, "notify": 0, "audit": 0, "state": 0})
@@ -280,9 +305,6 @@ def check(root, inventory, catalog):
                     effects["state"] += bool(document["observation"]["effects"])
                 receipt = f"GOLDEN-REPLAY: {document['route']} :: {document['case']}"
                 executable.append((case["replay"], receipt))
-            route_name = f"{route['method']} {route['path']}"
-            if suite.get("command"):
-                route_name += f" {suite['command']}"
             if "mutant" in suite:
                 executable.append((suite["mutant"],
                                    f"MUTANT-REJECTED: {route_name} :: {suite['mutant'].get('name', 'mutant')}"))
@@ -1212,6 +1234,8 @@ def check_suite(root, route, suite, on):
         raise ValueError(f"{key}: invalid handler coverage sources: expected nonempty path strings")
     present = {case["kind"] for case in suite.get("cases", [])}
     required = (FLOOR | ({"repeat"} if suite.get("mutator") is True else set())) if on else set()
+    if on and key in SENDER_REFUSALS:
+        required = (required - {"success"}) | {"refusal"}
     if on and suite.get("fragment"):
         if not suite["account"]:
             required = (required - {"cross-tenant"}) | {"foreign-object"}
@@ -1228,6 +1252,11 @@ def check_suite(root, route, suite, on):
         raise ValueError(f"{key}: missing recorded cases: {', '.join(missing)}")
     recordings = set()
     for case in suite["cases"]:
+        if "native_contract" in case:
+            if (case["native_contract"] != "V311" or set(case) != {"kind", "native_contract", "replay"}
+                    or case["kind"] not in V311_NATIVE_CASES.get(key, set())):
+                raise ValueError(f"{key}: invalid native contract for {case['kind']}")
+            continue
         recording = (root / case["golden"]).resolve()
         if not recording.is_relative_to(root.resolve()) or not recording.is_file():
             raise ValueError(f"{key}: missing recording for {case['kind']}: {recording}")
@@ -1258,6 +1287,11 @@ def check_suite(root, route, suite, on):
                     raise ValueError(f"{key}: divergence recorded on denial case {document['case']}")
         request = observation.get("request", {})
         response = observation.get("response", {})
+        if key in SENDER_REFUSALS and case["kind"] == "refusal":
+            if (response.get("status") != 409 or not observation.get("effects")
+                    or any(e["before"] != e["after"] for e in observation["effects"])
+                    or observation.get("audit") != [] or observation.get("notify") != []):
+                raise ValueError(f"{key}: expected a recorded conflict with unchanged state")
         request_method = case.get("request_method", route["method"])
         # A HEAD edge case may exercise the GET registration without changing its identity.
         if request_method != route["method"] and not (

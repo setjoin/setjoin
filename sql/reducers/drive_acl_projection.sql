@@ -6,6 +6,7 @@
 -- and inheritance impact.  IDs are emitted as decimal strings so browser
 -- clients never lose bigint precision.
 
+-- audit: READ_ONLY
 CREATE OR REPLACE FUNCTION drive_acl_node_detail(
   p_actor_user_id bigint,p_node_id bigint
 ) RETURNS jsonb LANGUAGE plpgsql STABLE SECURITY DEFINER
@@ -88,8 +89,7 @@ BEGIN
     'epoch',v_epoch::text,'capabilities',to_jsonb(v_caps),
     'traverseOnly','traverse'=ANY(v_caps) AND NOT ('read_metadata'=ANY(v_caps)),
     'canManage',v_can_manage,
-    'writesEnabled',COALESCE((SELECT enabled FROM public.feature_toggles
-      WHERE key='feature.drive_node_acl_writes'),false),
+    'writesEnabled',true,
     'governanceEnabled',COALESCE((SELECT enabled FROM public.feature_toggles
       WHERE key='feature.drive_access_governance'),false),
     'inheritanceBroken',EXISTS(SELECT 1 FROM public.drive_acl_breaks b
@@ -101,6 +101,7 @@ END;
 $$;
 SELECT apply_worker_ownership('drive_acl_node_detail(bigint,bigint)'::regprocedure);
 
+-- audit: READ_ONLY
 CREATE OR REPLACE FUNCTION drive_acl_inheritance_preview(
   p_actor_user_id bigint,p_node_id bigint,p_break boolean
 ) RETURNS jsonb LANGUAGE plpgsql STABLE SECURITY DEFINER
@@ -144,6 +145,7 @@ END;
 $$;
 SELECT apply_worker_ownership('drive_acl_inheritance_preview(bigint,bigint,boolean)'::regprocedure);
 
+-- audit: READ_ONLY
 CREATE OR REPLACE FUNCTION drive_acl_quick_view(
   p_actor_user_id bigint,p_view text,p_max integer
 ) RETURNS jsonb LANGUAGE plpgsql STABLE SECURITY DEFINER

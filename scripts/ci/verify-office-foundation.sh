@@ -89,7 +89,7 @@ const [providerPath, acceptancePath] = process.argv.slice(2);
 const provider = JSON.parse(fs.readFileSync(providerPath, 'utf8'));
 const acceptance = JSON.parse(fs.readFileSync(acceptancePath, 'utf8'));
 const fail = (message) => { console.error(`E_OFFICE_MANIFEST_INVALID ${message}`); process.exit(1); };
-const defaults = ['feature.drive', 'feature.drive_history', 'feature.office_editing', 'feature.office_local_open'];
+const defaults = ['feature.drive', 'feature.office_editing', 'feature.office_local_open'];
 if (provider.schemaVersion !== 'setjoin.office.provider-manifest/v1') fail('unexpected provider schemaVersion');
 if (acceptance.schemaVersion !== 'setjoin.office.acceptance-manifest/v1') fail('unexpected acceptance schemaVersion');
 for (const key of defaults) {

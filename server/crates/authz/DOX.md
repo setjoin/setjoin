@@ -150,6 +150,11 @@ uses `DAV_POLICY` (`Accept::AppPassword`, `GuestAppPasswords::Refuse`,
   submission (fixing the `std::mem::forget` `ConnTracker` re-AUTH leak), and
   LDAP. Legacy `admit`/`authorize_*` shims remain intact until Wave 1.8 (`#546`).
 
+The CalDAV and CardDAV Basic-auth paths check their org switch after
+credential verification and before device or conditional-access evaluation.
+The switch is read from the request database, and an unavailable read refuses
+the request.
+
 ## First-party key custody, SM2, and Drive-native JWTs (#331, #758)
 
 `profile_jwt::ProfileKeys` verifies the fixed `authserver-sm2-1` SM2 kid (for

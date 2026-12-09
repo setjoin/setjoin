@@ -1,6 +1,6 @@
 # clients/ — AGENTS.md
 
-Owns Electron desktop shell and shared client Rust crates; webmail remains the single UI. Keep native modules engine-agnostic; current Desktop contract owns N-API versus optional sidecar status. `guard-core` is security-only; `offline-core` is app-agnostic; JS never receives keys. Native separation/SQL allowlists cannot rely on renderer checks. ABI changes update affected bindings/versions. Preserve Electron fuses, origin-validated IPC, session lockdown and patch cadence. Office local-open remains gated: IDs not paths, main revalidation, allowlisted editors, shell:false, no tokens. Read affected ARCH-012/013/014/015 and platform contracts.
+Owns Electron desktop shell and shared client Rust crates; webmail remains the single UI. Keep native modules engine-agnostic; current Desktop contract owns N-API versus optional sidecar status. `guard-core` is security-only; `offline-core` is app-agnostic; JS never receives keys. Native mail cache work shares the Webmail SyncCoordinator and observes OS link cost for device policy. Native separation/SQL allowlists cannot rely on renderer checks. ABI changes update affected bindings/versions. Preserve Electron fuses, origin-validated IPC, session lockdown and patch cadence. Office local-open remains gated: IDs not paths, main revalidation, allowlisted editors, shell:false, no tokens. Read affected ARCH-012/013/014/015 and platform contracts.
 
 ## DOX sections
 

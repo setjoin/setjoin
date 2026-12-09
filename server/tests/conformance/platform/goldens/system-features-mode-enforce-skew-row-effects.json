@@ -14,9 +14,9 @@
           "key": "feature.imap"
         },
         {
-          "description": "Background-detected stale-thread / no-reply-in-3-days inbox nudges. Seeded OFF.",
+          "description": "Sender-constrained access tokens (DPoP / mTLS cnf). DEFAULT OFF; ships report_only when first enabled.",
           "enabled": false,
-          "key": "feature.stale_nudges"
+          "key": "feature.token_binding"
         }
       ],
       "before": [
@@ -31,9 +31,9 @@
           "key": "feature.imap"
         },
         {
-          "description": "Background-detected stale-thread / no-reply-in-3-days inbox nudges. Seeded OFF.",
+          "description": "Sender-constrained access tokens (DPoP / mTLS cnf). DEFAULT OFF; ships report_only when first enabled.",
           "enabled": false,
-          "key": "feature.stale_nudges"
+          "key": "feature.token_binding"
         }
       ],
       "table": "feature_toggles"

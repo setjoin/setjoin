@@ -1700,7 +1700,7 @@
     ],
     "responses": [
       {
-        "body": "[{\"key\":\"feature.office_editing\",\"enabled\":true},{\"key\":\"feature.office_local_open\",\"enabled\":false},{\"key\":\"feature.drive_history\",\"enabled\":false},{\"key\":\"feature.drive\",\"enabled\":false}]"
+        "body": "[{\"key\":\"feature.office_editing\",\"enabled\":true},{\"key\":\"feature.office_local_open\",\"enabled\":false},{\"key\":\"feature.drive\",\"enabled\":false}]"
       }
     ]
   },

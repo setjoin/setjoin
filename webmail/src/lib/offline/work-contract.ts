@@ -8,14 +8,6 @@ export const OPTIONAL_WORK_CLASSES = [
 ] as const;
 export type OptionalWorkClass = (typeof OPTIONAL_WORK_CLASSES)[number];
 
-/** Scheduler cost units per turn, in the fixed total priority order. */
-export const WORK_CLASS_QUANTA = {
-	interactive: 8,
-	background: 4,
-	opportunistic: 1,
-} as const satisfies Record<OptionalWorkClass, number>;
-export const OPTIONAL_WORK_QUANTA = WORK_CLASS_QUANTA;
-
 export const MAX_RECORDS_PER_STEP = 64 as const;
 export const MAX_STEP_RECORDS = MAX_RECORDS_PER_STEP;
 export const MAX_QUEUE_AGE_DAYS = 7 as const;
@@ -41,44 +33,8 @@ export const CRITICAL_QUIET_PERIOD_MS = CRITICAL_QUIET_RESUME_MS;
 export const RETRY_INITIAL_DELAY_MS = 1_000 as const;
 export const RETRY_MAX_DELAY_MS = 5 * 60 * 1_000;
 
-export const ROLLOUT_MODES = ['off', 'observe', 'execute'] as const;
-export type RolloutMode = (typeof ROLLOUT_MODES)[number];
-
-/** The only rollout order: off < observe < execute. Narrowing is the meet. */
-export const ROLLOUT_MODE_ORDER = ROLLOUT_MODES;
-export const ROLLOUT_MODE_RANK: Readonly<Record<RolloutMode, number>> = {
-	off: 0,
-	observe: 1,
-	execute: 2,
-};
-
 export function isOptionalWorkClass(value: unknown): value is OptionalWorkClass {
 	return typeof value === 'string' && (OPTIONAL_WORK_CLASSES as readonly string[]).includes(value);
-}
-
-export function isRolloutMode(value: unknown): value is RolloutMode {
-	return typeof value === 'string' && (ROLLOUT_MODES as readonly string[]).includes(value);
-}
-
-/**
- * Return the narrowest mode. Invalid runtime values fail closed to `off`; the
- * typed signature keeps normal callers on the exact three-value contract.
- */
-export function narrowRolloutMode(...modes: RolloutMode[]): RolloutMode;
-export function narrowRolloutMode(modes: readonly RolloutMode[]): RolloutMode;
-export function narrowRolloutMode(
-	...input: [readonly RolloutMode[]] | RolloutMode[]
-): RolloutMode {
-	const modes = input.length === 1 && Array.isArray(input[0])
-		? input[0]
-		: input;
-	if (modes.length === 0) return 'off';
-	let narrowest: RolloutMode = 'execute';
-	for (const mode of modes) {
-		if (!isRolloutMode(mode)) return 'off';
-		if (ROLLOUT_MODE_RANK[mode] < ROLLOUT_MODE_RANK[narrowest]) narrowest = mode;
-	}
-	return narrowest;
 }
 
 export const PAUSE_REASONS = [
@@ -182,6 +138,7 @@ export function makeInitialSyncCheckpoint(): SyncCheckpoint {
 
 export interface SyncStepProgress {
 	done: number;
+	visited?: number;
 	total?: number;
 	chargedUnits: number;
 }
@@ -198,6 +155,7 @@ export interface SyncStepResult {
 	checkpoint: SyncCheckpoint;
 	progress: {
 		done: number;
+		visited?: number;
 		total?: number;
 		chargedUnits: number;
 		/**
@@ -218,7 +176,7 @@ export interface SyncStepOptions {
 	accountId: string;
 	signal: AbortSignal;
 	budget: {
-		maxRecords: 64;
+		maxRecords: number;
 		maxBytes: number;
 		deadlineMonoMs: number;
 	};
@@ -248,35 +206,6 @@ export interface OptionalWorkJob {
 	deadlineUtc: string;
 	checkpoint: SyncCheckpoint | null;
 }
-
-export interface EligibilitySnapshot {
-	workClass: OptionalWorkClass;
-	rolloutMode: RolloutMode;
-	capability: BridgeCapabilitySnapshot;
-	criticalActivity: number;
-	queueAgeMs: number;
-	nowMonoMs: number;
-}
-
-export type EligibilityDecision =
-	| {
-		kind: 'eligible';
-		mode: 'execute';
-		workClass: OptionalWorkClass;
-		budget: WorkBudget;
-	}
-	| {
-		kind: 'observed';
-		mode: 'observe';
-		workClass: OptionalWorkClass;
-		reason: 'observeOnly';
-	}
-	| {
-		kind: 'blocked';
-		mode: RolloutMode;
-		workClass: OptionalWorkClass;
-		reason: PauseReason;
-	};
 
 export type JobResult =
 	| { state: 'complete'; checkpoint: SyncCheckpoint; progress: SyncStepProgress }
@@ -406,8 +335,10 @@ export function isSyncCheckpoint(value: unknown): value is SyncCheckpoint {
 function validateProgress(value: unknown): SyncStepProgress | null {
 	if (!isRecord(value)) return null;
 	const keys = Object.keys(value);
-	if (keys.some((key) => key !== 'done' && key !== 'total' && key !== 'chargedUnits' && key !== 'appliedBytes')) return null;
+	if (keys.some((key) => key !== 'done' && key !== 'visited' && key !== 'total' && key !== 'chargedUnits' && key !== 'appliedBytes')) return null;
 	const done = value.done;
+	const visited = value.visited;
+	if (visited !== undefined && (typeof visited !== 'number' || !Number.isSafeInteger(visited) || visited < 0)) return null;
 	const total = value.total;
 	const chargedUnits = value.chargedUnits;
 	if (
@@ -425,9 +356,9 @@ function validateProgress(value: unknown): SyncStepProgress | null {
 	const bytes = hasAppliedBytes ? { appliedBytes: value.appliedBytes as number } : {};
 	if (Object.prototype.hasOwnProperty.call(value, 'total')) {
 		if (typeof total !== 'number' || !Number.isSafeInteger(total) || total < done) return null;
-		return { done, total, chargedUnits, ...bytes };
+		return { done, total, chargedUnits, ...(visited === undefined ? {} : { visited }), ...bytes };
 	}
-	return { done, chargedUnits, ...bytes };
+	return { done, chargedUnits, ...(visited === undefined ? {} : { visited }), ...bytes };
 }
 
 export function validateSyncStepResult(value: unknown): SyncStepResult | null {

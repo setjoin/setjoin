@@ -1,11 +1,13 @@
-import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, rm, rename, stat, symlink, writeFile } from 'node:fs/promises';
 import { DatabaseSync } from 'node:sqlite';
+import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { FetchLike } from '../../../../../webmail/src/lib/drive/sync/types.js';
 import type { NativeBinding } from '../native.js';
 import { MirrorService, TRAY_STRINGS, makeDriveMirrorHandlers, normalizeLocale } from './service.js';
+import { FakeDriveServer } from './testing/fakeDriveServer.js';
 
 function jsonResponse(body: unknown, status = 200): Response {
 	return new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
@@ -367,7 +369,7 @@ describe('MirrorService — P4 hard-lock read-only bit (Task 16, LR-6)', () => {
 		await rm(userDataDir, { recursive: true, force: true });
 	});
 
-	async function bootSpace(native: NativeBinding & { db: DatabaseSync }, fetchFn: FetchLike) {
+	async function bootSpace(native: NativeBinding & { db: DatabaseSync }, fetchFn: FetchLike, uid = 1, serverOrigin = 'http://gw') {
 		const svc = new MirrorService({
 			native,
 			userDataDir,
@@ -378,11 +380,553 @@ describe('MirrorService — P4 hard-lock read-only bit (Task 16, LR-6)', () => {
 			openPath: () => {},
 			pollMs: 10_000_000,
 		});
-		await svc.configure({ serverOrigin: 'http://gw', spaces: [{ spaceId: 1, excludes: [], acceptUnmanagedAclRisk: true }] });
-		await svc.refreshToken(fakeJwt(1), new Date(Date.now() + 3_600_000).toISOString());
+		await svc.configure({ serverOrigin, spaces: [{ spaceId: 1, excludes: [], acceptUnmanagedAclRisk: true }] });
+		await svc.refreshToken(fakeJwt(uid), new Date(Date.now() + 3_600_000).toISOString());
 		await flush();
 		return svc;
 	}
+
+	it.each([false, true])('recovers an observed copy after restart and discards it on confirmed revocation (%s)', async confirmedRevocation => {
+		const native = sqliteBackedNative();
+		const created: string[] = [];
+		let spaceName = 'Team Space';
+		let admitted = true;
+		const fetch: FetchLike = async (input, init) => {
+			if (new URL(input).pathname.endsWith('/nodes') && init?.method === 'POST') {
+				created.push(JSON.parse(init.body as string).name as string);
+				return jsonResponse({ id: 200 + created.length });
+			}
+			return fakeFetchWithLocks(admitted ? [{ id: 1, name: spaceName }] : [], { locks: [] }, [])(input, init);
+		};
+		const root = path.join(mirrorBase, 'Team Space');
+		await mkdir(root, { recursive: true });
+		await writeFile(path.join(root, 'untouched.txt'), 'equal content');
+		await writeFile(path.join(root, 'source.txt'), 'equal content');
+		const first = await bootSpace(native, fetch);
+		await first.flushSyncCoordinator();
+		await first.setPaused(true);
+		try {
+			const digest = createHash('sha256').update('equal content').digest('hex');
+			native.db.prepare('INSERT INTO dc_mirror(node_id,space_id,rel_path,disk_sha256,disk_size) VALUES(7,1,?,?,13)')
+				.run('source.txt', digest);
+			await writeFile(path.join(root, 'copy.txt'), 'equal content');
+			await mkdir(path.join(root, '.setjoin-quarantine'));
+			await writeFile(path.join(root, '.setjoin-quarantine', 'private.txt'), 'equal content');
+			await symlink(path.join(root, 'source.txt'), path.join(root, 'observed-link'));
+			await expect.poll(() => native.db.prepare("SELECT 1 AS seen FROM dc_issues WHERE rel_path='observed-link'").get(),
+				{ timeout: 4500 }).toEqual({ seen: 1 });
+		} finally {
+			await first.stop();
+		}
+		// A reconfigured root may contain an unrelated file with exactly the
+		// journaled relative name. Its contents were never observed.
+		spaceName = 'Renamed Space';
+		await mkdir(path.join(mirrorBase, spaceName));
+		await writeFile(path.join(mirrorBase, spaceName, 'copy.txt'), 'other root');
+		const relocated = await bootSpace(native, fetch);
+		try {
+			await relocated.resync(1);
+			expect(created).toEqual([]);
+		} finally {
+			await relocated.stop();
+		}
+		spaceName = 'Team Space';
+		for (const [uid, origin] of [[2, 'http://gw'], [1, 'http://other']] as const) {
+			const foreign = await bootSpace(native, fetch, uid, origin);
+			try {
+				await foreign.resync(1);
+				expect(created).toEqual([]);
+			} finally {
+				await foreign.stop();
+			}
+		}
+		admitted = false;
+		const denied = await bootSpace(native, fetch);
+		try {
+			await denied.flushSyncCoordinator();
+			if (confirmedRevocation) {
+				expect(await denied.notifyScopeRevoked({ scopeKind: 'space', scopeId: '1' })).toBe(true);
+			}
+			expect(created).toEqual([]);
+		} finally {
+			await denied.stop();
+		}
+		admitted = true;
+		const resumed = await bootSpace(native, fetch);
+		try {
+			await resumed.resync(1);
+			expect(created).toEqual(confirmedRevocation ? [] : ['copy.txt']);
+			const copy = native.db.prepare("SELECT node_id FROM dc_mirror WHERE rel_path='copy.txt'").get();
+			expect(copy).toEqual(confirmedRevocation ? undefined : { node_id: 201 });
+		} finally {
+			await resumed.stop();
+			native.db.close();
+		}
+	});
+
+	it('keeps the remote node ID for an observed atomic rename across quit inside the pairing window', async () => {
+		const native = sqliteBackedNative();
+		const root = path.join(mirrorBase, 'Team Space');
+		await mkdir(root);
+		await writeFile(path.join(root, 'before'), 'content');
+		const requests: string[] = [];
+		const base = fakeFetchWithLocks([{ id: 1, name: 'Team Space' }], { locks: [] }, []);
+		const fetch: FetchLike = (input, init) => {
+			const url = new URL(input);
+			if (url.pathname.endsWith('/nodes') && init?.method === 'POST') requests.push('create');
+			return base(input, init);
+		};
+		const first = await bootSpace(native, fetch);
+		await first.setPaused(true);
+		try {
+			const digest = createHash('sha256').update('content').digest('hex');
+			native.db.prepare("INSERT INTO dc_mirror(node_id,space_id,rel_path,disk_sha256,disk_size) VALUES(7,1,'before',?,7)").run(digest);
+			await rename(path.join(root, 'before'), path.join(root, 'after'));
+			await symlink(path.join(root, 'after'), path.join(root, 'observed-link'));
+			await expect.poll(() => native.db.prepare("SELECT 1 AS seen FROM dc_issues WHERE rel_path='observed-link'").get(),
+				{ timeout: 4500 }).toEqual({ seen: 1 });
+		} finally {
+			await first.stop();
+		}
+		const resumed = await bootSpace(native, fetch);
+		try {
+			await resumed.resync(1);
+			expect(native.db.prepare('SELECT node_id,rel_path FROM dc_mirror').all()).toEqual([{ node_id: 7, rel_path: 'after' }]);
+			expect(requests).toEqual([]);
+		} finally {
+			await resumed.stop();
+			native.db.close();
+		}
+	});
+
+	it('aborts an in-flight create on quit and retries the observed path on restart', async () => {
+		const native = sqliteBackedNative();
+		const base = fakeFetchWithLocks([{ id: 1, name: 'Team Space' }], { locks: [] }, []);
+		let requestEntered!: () => void;
+		const entered = new Promise<void>(resolve => { requestEntered = resolve; });
+		let rejectFetch!: (error: unknown) => void;
+		const stalled = new Promise<Response>((_, reject) => { rejectFetch = reject; });
+		let signal: AbortSignal | null | undefined;
+		const first = await bootSpace(native, async (input, init) => {
+			if (new URL(input).pathname.endsWith('/nodes') && init?.method === 'POST') {
+				signal = init.signal;
+				signal?.addEventListener('abort', () => rejectFetch(signal?.reason), { once: true });
+				requestEntered();
+				return stalled;
+			}
+			return base(input, init);
+		});
+		const root = path.join(mirrorBase, 'Team Space');
+		await writeFile(path.join(root, 'retry.txt'), 'pending');
+		await symlink(path.join(root, 'retry.txt'), path.join(root, 'observed-link'));
+		await expect.poll(() => native.db.prepare("SELECT 1 AS seen FROM dc_issues WHERE rel_path='observed-link'").get(),
+			{ timeout: 4500 }).toEqual({ seen: 1 });
+		const sync = first.resync(1);
+		await entered;
+		const stopping = first.stop();
+		try {
+			expect(signal?.aborted).toBe(true);
+			await stopping;
+		} finally {
+			rejectFetch(new Error('test cleanup'));
+			await Promise.all([sync, stopping]);
+		}
+		const names: string[] = [];
+		const resumed = await bootSpace(native, (input, init) => {
+			if (new URL(input).pathname.endsWith('/nodes') && init?.method === 'POST') {
+				names.push(JSON.parse(init.body as string).name as string);
+				return Promise.resolve(jsonResponse({ id: 201 }));
+			}
+			return base(input, init);
+		});
+		try {
+			await resumed.resync(1);
+			expect(names).toEqual(['retry.txt']);
+		} finally {
+			await resumed.stop();
+			native.db.close();
+		}
+	});
+
+	function wrapFakeDriveForService(
+		server: FakeDriveServer,
+		onPostNode?: (
+			body: { spaceId: number; parentId: number | null; kind: string; name: string },
+			init: RequestInit | undefined,
+			forward: () => Promise<Response>,
+		) => Promise<Response>,
+	): FetchLike {
+		return async (input, init) => {
+			const url = new URL(input);
+			if (/\/spaces\/\d+\/locks$/.test(url.pathname)) {
+				return jsonResponse({ locks: [] });
+			}
+			const stripped = url.pathname.replace(/^\/api\/drive/, '') + url.search;
+			const forward = async () => {
+				const res = await server.fetch(stripped, init);
+				if (res.status === 409 && stripped === '/nodes' && (init?.method ?? 'GET').toUpperCase() === 'POST') {
+					return jsonResponse(
+						{
+							type: 'https://setjoin.com/problems/drive/name-unavailable',
+							title: 'Conflict',
+							status: 409,
+							detail: 'conflict',
+							code: 'BZ260',
+						},
+						409,
+					);
+				}
+				return res;
+			};
+			if (stripped === '/nodes' && (init?.method ?? 'GET').toUpperCase() === 'POST' && onPostNode) {
+				const body = JSON.parse(String(init?.body ?? '{}')) as {
+					spaceId: number;
+					parentId: number | null;
+					kind: string;
+					name: string;
+				};
+				return onPostNode(body, init, forward);
+			}
+			return forward();
+		};
+	}
+
+	it('reconciles a lost-response create returning BZ260 without overwriting the server node or wedging later files', async () => {
+		const native = sqliteBackedNative();
+		const server = new FakeDriveServer();
+		server.addSpace(1, 'Team Space');
+		let postEntered!: () => void;
+		const entered = new Promise<void>((resolve) => {
+			postEntered = resolve;
+		});
+		let rejectAborted!: (error: unknown) => void;
+		const stalled = new Promise<Response>((_, reject) => {
+			rejectAborted = reject;
+		});
+		let committedStatus = 0;
+
+		const firstFetch = wrapFakeDriveForService(server, async (body, init, forward) => {
+			if (body.name === 'retry.txt') {
+				// Server commits the empty node, but the response never reaches the client before quit.
+				committedStatus = (await forward()).status;
+				init?.signal?.addEventListener('abort', () => rejectAborted(init.signal?.reason), { once: true });
+				postEntered();
+				return stalled;
+			}
+			return forward();
+		});
+
+		const first = await bootSpace(native, firstFetch);
+		const root = path.join(mirrorBase, 'Team Space');
+		await writeFile(path.join(root, 'retry.txt'), 'pending local bytes');
+		await symlink(path.join(root, 'retry.txt'), path.join(root, 'observed-link-1'));
+		await expect.poll(
+			() => native.db.prepare("SELECT 1 AS seen FROM dc_issues WHERE rel_path='observed-link-1'").get(),
+			{ timeout: 4500 },
+		).toEqual({ seen: 1 });
+
+		const sync = first.resync(1);
+		await entered;
+		await first.stop();
+		rejectAborted(new Error('test cleanup'));
+		await sync;
+		expect(committedStatus).toBe(200);
+
+		const createdOnRestart: string[] = [];
+		const resumedFetch = wrapFakeDriveForService(server, async (body, _init, forward) => {
+			createdOnRestart.push(body.name);
+			return forward();
+		});
+		const resumed = await bootSpace(native, resumedFetch);
+		try {
+			await resumed.resync(1);
+			const statusAfterRestart = await resumed.status();
+			expect(statusAfterRestart.perSpace.find((s) => s.spaceId === 1)?.state).toBe('idle');
+
+			// Write another file in the same space and verify sync continues cleanly.
+			await writeFile(path.join(root, 'other.txt'), 'other local bytes');
+			await symlink(path.join(root, 'other.txt'), path.join(root, 'observed-link-2'));
+			await expect.poll(
+				() => native.db.prepare("SELECT 1 AS seen FROM dc_issues WHERE rel_path='observed-link-2'").get(),
+				{ timeout: 4500 },
+			).toEqual({ seen: 1 });
+			await resumed.resync(1);
+
+			const conflictRow = native.db
+				.prepare("SELECT node_id, rel_path FROM dc_mirror WHERE rel_path LIKE 'retry (conflict bobs-laptop %).txt'")
+				.get() as { node_id: number; rel_path: string } | undefined;
+			expect(conflictRow).toBeDefined();
+			expect(conflictRow?.rel_path).toMatch(/^retry \(conflict bobs-laptop \d{4}-\d{2}-\d{2}\)\.txt$/);
+			expect(conflictRow?.node_id).not.toBe(1);
+			expect(await readFile(path.join(root, conflictRow!.rel_path), 'utf8')).toBe('pending local bytes');
+
+			// Original empty server node 1 must NOT be overwritten; conflict copy and other.txt both uploaded.
+			const node1Meta = await (await server.fetch('/nodes?ids=1')).json() as Array<{ headVersionId: number | null; name: string }>;
+			expect(node1Meta[0]).toMatchObject({ name: 'retry.txt', headVersionId: null });
+
+			const otherRow = native.db
+				.prepare("SELECT node_id, disk_sha256 FROM dc_mirror WHERE rel_path = 'other.txt'")
+				.get() as { node_id: number; disk_sha256: string } | undefined;
+			expect(otherRow).toBeDefined();
+			expect(otherRow?.disk_sha256).toBe(createHash('sha256').update('other local bytes').digest('hex'));
+
+			expect(
+				native.db.prepare("SELECT code FROM dc_issues WHERE rel_path = 'retry.txt'").all(),
+			).toEqual([{ code: 'name-collision' }]);
+
+			const postsBeforeRepeat = createdOnRestart.length;
+			await resumed.resync(1);
+			expect(createdOnRestart).toHaveLength(postsBeforeRepeat);
+		} finally {
+			await resumed.stop();
+			native.db.close();
+		}
+	});
+
+	it('reconciles a concurrent remote create returning BZ260 without overwriting the remote file or wedging later files', async () => {
+		const native = sqliteBackedNative();
+		const server = new FakeDriveServer();
+		server.addSpace(1, 'Team Space');
+		let postEntered!: () => void;
+		const entered = new Promise<void>((resolve) => {
+			postEntered = resolve;
+		});
+		let rejectAborted!: (error: unknown) => void;
+		const stalled = new Promise<Response>((_, reject) => {
+			rejectAborted = reject;
+		});
+
+		const firstFetch = wrapFakeDriveForService(server, async (body, init, forward) => {
+			if (body.name === 'shared.txt') {
+				init?.signal?.addEventListener('abort', () => rejectAborted(init.signal?.reason), { once: true });
+				postEntered();
+				return stalled;
+			}
+			return forward();
+		});
+
+		const first = await bootSpace(native, firstFetch);
+		const root = path.join(mirrorBase, 'Team Space');
+		await writeFile(path.join(root, 'shared.txt'), 'local writer bytes');
+		await symlink(path.join(root, 'shared.txt'), path.join(root, 'observed-link-1'));
+		await expect.poll(
+			() => native.db.prepare("SELECT 1 AS seen FROM dc_issues WHERE rel_path='observed-link-1'").get(),
+			{ timeout: 4500 },
+		).toEqual({ seen: 1 });
+
+		const sync = first.resync(1);
+		await entered;
+		await first.stop();
+		rejectAborted(new Error('test cleanup'));
+		await sync;
+
+		// Another writer concurrently creates shared.txt with content on the server.
+		const remoteBytes = new TextEncoder().encode('remote writer bytes');
+		const remoteSha = createHash('sha256').update(remoteBytes).digest('hex');
+		const createdRes = await server.fetch('/nodes', {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ spaceId: 1, parentId: null, kind: 'file', name: 'shared.txt' }),
+		});
+		const { id: remoteNodeId } = (await createdRes.json()) as { id: number };
+		expect(remoteNodeId).toBe(1);
+		await server.fetch(`/chunks/${remoteSha}?space=1`, { method: 'PUT', body: remoteBytes });
+		await server.fetch(`/files/${remoteNodeId}/versions`, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({
+				contentSha256: remoteSha,
+				size: remoteBytes.length,
+				baseVersionId: null,
+				manifest: [{ sha256: remoteSha, size: remoteBytes.length }],
+				deviceLabel: 'other-device',
+			}),
+		});
+
+		const createdOnRestart: string[] = [];
+		const resumedFetch = wrapFakeDriveForService(server, async (body, _init, forward) => {
+			createdOnRestart.push(body.name);
+			return forward();
+		});
+		const resumed = await bootSpace(native, resumedFetch);
+		try {
+			await resumed.resync(1);
+			expect((await resumed.status()).perSpace.find((s) => s.spaceId === 1)?.state).toBe('idle');
+
+			// Remote file is mirrored locally at shared.txt without overwriting remote node 1.
+			expect(await readFile(path.join(root, 'shared.txt'), 'utf8')).toBe('remote writer bytes');
+			expect(
+				native.db.prepare("SELECT node_id, disk_sha256 FROM dc_mirror WHERE rel_path = 'shared.txt'").get(),
+			).toEqual({ node_id: remoteNodeId, disk_sha256: remoteSha });
+			const remoteVersions = await (await server.fetch(`/files/${remoteNodeId}/versions`)).json() as Array<{ sha256: string }>;
+			expect(remoteVersions.map((v) => v.sha256)).toEqual([remoteSha]);
+
+			// Local content is preserved as a conflict sibling and uploaded to its own node.
+			const conflictRow = native.db
+				.prepare("SELECT node_id, rel_path, disk_sha256 FROM dc_mirror WHERE rel_path LIKE 'shared (conflict bobs-laptop %).txt'")
+				.get() as { node_id: number; rel_path: string; disk_sha256: string } | undefined;
+			expect(conflictRow).toBeDefined();
+			expect(conflictRow?.node_id).not.toBe(remoteNodeId);
+			expect(conflictRow?.disk_sha256).toBe(createHash('sha256').update('local writer bytes').digest('hex'));
+			expect(await readFile(path.join(root, conflictRow!.rel_path), 'utf8')).toBe('local writer bytes');
+
+			// Sibling file syncs cleanly afterward, and a repeat resync creates nothing further.
+			await writeFile(path.join(root, 'sibling.txt'), 'sibling bytes');
+			await symlink(path.join(root, 'sibling.txt'), path.join(root, 'observed-link-2'));
+			await expect.poll(
+				() => native.db.prepare("SELECT 1 AS seen FROM dc_issues WHERE rel_path='observed-link-2'").get(),
+				{ timeout: 4500 },
+			).toEqual({ seen: 1 });
+			await resumed.resync(1);
+			expect(
+				native.db.prepare("SELECT disk_sha256 FROM dc_mirror WHERE rel_path = 'sibling.txt'").get(),
+			).toEqual({ disk_sha256: createHash('sha256').update('sibling bytes').digest('hex') });
+
+			const postsBeforeRepeat = createdOnRestart.length;
+			await resumed.resync(1);
+			expect(createdOnRestart).toHaveLength(postsBeforeRepeat);
+		} finally {
+			await resumed.stop();
+			native.db.close();
+		}
+	});
+
+	it('slow conflict-copy upload past watcher settle window never trashes the concurrent remote node or re-uploads', async () => {
+		const native = sqliteBackedNative();
+		const server = new FakeDriveServer();
+		server.addSpace(1, 'Team Space');
+		let postEntered!: () => void;
+		const entered = new Promise<void>((resolve) => { postEntered = resolve; });
+		let rejectAborted!: (error: unknown) => void;
+		const stalled = new Promise<Response>((_, reject) => { rejectAborted = reject; });
+
+		const firstFetch = wrapFakeDriveForService(server, async (body, init, forward) => {
+			if (body.name === 'slow.txt') {
+				init?.signal?.addEventListener('abort', () => rejectAborted(init.signal?.reason), { once: true });
+				postEntered();
+				return stalled;
+			}
+			return forward();
+		});
+
+		const first = await bootSpace(native, firstFetch);
+		const root = path.join(mirrorBase, 'Team Space');
+		await writeFile(path.join(root, 'slow.txt'), 'local slow bytes');
+		await symlink(path.join(root, 'slow.txt'), path.join(root, 'observed-link-1'));
+		await expect.poll(
+			() => native.db.prepare("SELECT 1 AS seen FROM dc_issues WHERE rel_path='observed-link-1'").get(),
+			{ timeout: 4500 },
+		).toEqual({ seen: 1 });
+
+		const sync = first.resync(1);
+		await entered;
+		await first.stop();
+		rejectAborted(new Error('test cleanup'));
+		await sync;
+
+		const remoteBytes = new TextEncoder().encode('remote concurrent bytes');
+		const remoteSha = createHash('sha256').update(remoteBytes).digest('hex');
+		const createdRes = await server.fetch('/nodes', {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ spaceId: 1, parentId: null, kind: 'file', name: 'slow.txt' }),
+		});
+		const { id: remoteNodeId } = (await createdRes.json()) as { id: number };
+		await server.fetch(`/chunks/${remoteSha}?space=1`, { method: 'PUT', body: remoteBytes });
+		await server.fetch(`/files/${remoteNodeId}/versions`, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({
+				contentSha256: remoteSha,
+				size: remoteBytes.length,
+				baseVersionId: null,
+				manifest: [{ sha256: remoteSha, size: remoteBytes.length }],
+				deviceLabel: 'other-device',
+			}),
+		});
+
+		let conflictPutVersionCalls = 0;
+		let trashCalls = 0;
+		const baseResumedFetch = wrapFakeDriveForService(server);
+		const resumedFetch: FetchLike = async (input, init) => {
+			const url = new URL(input);
+			if (url.pathname.endsWith('/trash')) trashCalls++;
+			if (url.pathname.includes('/chunks/') && (init?.method ?? 'GET').toUpperCase() === 'PUT') {
+				// Hold upload past the 750ms watcher settle window so the self-move delete event settles mid-pass.
+				await new Promise((r) => setTimeout(r, 1000));
+			}
+			if (url.pathname.endsWith('/versions') && (init?.method ?? 'GET').toUpperCase() === 'POST') {
+				conflictPutVersionCalls++;
+			}
+			return baseResumedFetch(input, init);
+		};
+
+		const resumed = await bootSpace(native, resumedFetch);
+		try {
+			await resumed.resync(1);
+			// Allow watcher settle + any echo timers to flush, then run another sync pass.
+			await new Promise((r) => setTimeout(r, 950));
+			await resumed.resync(1);
+
+			const node1 = (await (await server.fetch(`/nodes?ids=${remoteNodeId}`)).json()) as Array<{ deletedAt: string | null }>;
+			expect(node1[0].deletedAt).toBeNull();
+			expect(trashCalls).toBe(0);
+			expect(native.db.prepare("SELECT * FROM dc_outbound WHERE kind = 'delete'").all()).toEqual([]);
+			expect(await readFile(path.join(root, 'slow.txt'), 'utf8')).toBe('remote concurrent bytes');
+			expect(conflictPutVersionCalls).toBe(1);
+		} finally {
+			await resumed.stop();
+			native.db.close();
+		}
+	}, 15_000);
+
+	it('a locked local file hitting BZ260 records locked-file without wedging other files in the same space', async () => {
+		const native = sqliteBackedNative();
+		const server = new FakeDriveServer();
+		server.addSpace(1, 'Team Space');
+		const root = path.join(mirrorBase, 'Team Space');
+
+		// Pre-create locked.xlsx on the server so local create hits BZ260.
+		await server.fetch('/nodes', {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ spaceId: 1, parentId: null, kind: 'file', name: 'locked.xlsx' }),
+		});
+
+		// Simulate an OS-locked local file (e.g. held open in Excel) during conflict move.
+		const { FolderMirror } = await import('./mirror.js');
+		const origMove = FolderMirror.prototype.moveLocalExclusive;
+		const spy = vi.spyOn(FolderMirror.prototype, 'moveLocalExclusive').mockImplementation(async function (this: InstanceType<typeof FolderMirror>, oldRel, newRel) {
+			if (oldRel === 'locked.xlsx') {
+				const err = new Error('EBUSY') as NodeJS.ErrnoException;
+				err.code = 'EBUSY';
+				throw err;
+			}
+			return origMove.call(this, oldRel, newRel);
+		});
+
+		const svc = await bootSpace(native, wrapFakeDriveForService(server));
+		try {
+			await writeFile(path.join(root, 'locked.xlsx'), 'open in excel');
+			await writeFile(path.join(root, 'other.txt'), 'unlocked sibling');
+			await symlink(path.join(root, 'other.txt'), path.join(root, 'observed-link'));
+			await expect.poll(
+				() => native.db.prepare("SELECT 1 AS seen FROM dc_issues WHERE rel_path='observed-link'").get(),
+				{ timeout: 4500 },
+			).toEqual({ seen: 1 });
+
+			await svc.resync(1);
+			expect((await svc.status()).perSpace.find((s) => s.spaceId === 1)?.state).toBe('idle');
+			expect(native.db.prepare("SELECT code FROM dc_issues WHERE rel_path = 'locked.xlsx'").all()).toEqual([{ code: 'locked-file' }]);
+			expect(
+				native.db.prepare("SELECT disk_sha256 FROM dc_mirror WHERE rel_path = 'other.txt'").get(),
+			).toEqual({ disk_sha256: createHash('sha256').update('unlocked sibling').digest('hex') });
+		} finally {
+			spy.mockRestore();
+			await svc.stop();
+			native.db.close();
+		}
+	});
 
 	it('a hard lock held by ANOTHER user chmods the synced path 0o444; clearing the lock restores 0o644', async () => {
 		const native = sqliteBackedNative();
@@ -670,6 +1214,306 @@ describe('MirrorService — P4 office auto-soft-checkout (Task 16)', () => {
 		expect(opened).toEqual([{ appId: 'libreoffice', filePath: expected }]);
 		await svc.stop();
 		native.db.close();
+	});
+
+	it('runPass preserves replayStoppedChanges until scanLocal commits an unresolved inbound move and retires its stopped-watch row', async () => {
+		const native = sqliteBackedNative();
+		const spaceDir = path.join(mirrorBase, 'Team Space');
+		await mkdir(spaceDir, { recursive: true });
+		const sibBytes = Buffer.from('captured sib');
+		const sibSha = createHash('sha256').update(sibBytes).digest('hex');
+		const afterBytes = Buffer.from('after recover');
+		const afterSha = createHash('sha256').update(afterBytes).digest('hex');
+		const createNodeCalls: string[] = [];
+		const baseFetch = fakeFetchWithLocks([{ id: 1, name: 'Team Space' }], { locks: [] }, []);
+		const fetchFn: FetchLike = async (input, init) => {
+			const url = new URL(input);
+			if (url.pathname.endsWith('/nodes') && init?.method === 'POST') {
+				const body = JSON.parse(String(init.body)) as { name: string };
+				createNodeCalls.push(body.name);
+				return jsonResponse({ id: 500 + createNodeCalls.length }, 201);
+			}
+			if (url.pathname.endsWith('/chunks/presign-batch')) {
+				return jsonResponse({ urls: {} });
+			}
+			if (/\/nodes\/\d+\/versions$/.test(url.pathname) && init?.method === 'PUT') {
+				return jsonResponse({ versionId: 2, conflict: false, branchId: null, headVersionId: 2, wormPending: false });
+			}
+			return baseFetch(input, init);
+		};
+		native.driveImportFile = vi.fn(async (p) => {
+			const content = await readFile(p);
+			const sha = createHash('sha256').update(content).digest('hex');
+			return JSON.stringify({ contentSha256: sha, size: content.length, chunks: [{ sha256: sha, size: content.length }] });
+		});
+
+		// Boot once to initialize SQLite schema + cursor, then stop and plant an interrupted inbound move + stopped-watch rows.
+		const svcBoot = new MirrorService({
+			native, userDataDir, fetchFn, mirrorBase, deviceLabel: 'd', locale: 'en', openPath: () => {}, pollMs: 10_000_000,
+		});
+		await svcBoot.configure({ serverOrigin: 'http://gw', spaces: [{ spaceId: 1, excludes: [], acceptUnmanagedAclRisk: true }] });
+		await svcBoot.refreshToken(fakeJwt(1), new Date(Date.now() + 3_600_000).toISOString());
+		await svcBoot.resync(1);
+		await svcBoot.stop();
+
+		const idCommitFail = '94949494-9494-4949-8949-949494949494';
+		await writeFile(path.join(spaceDir, 'sib-commit-orig.txt'), 'concurrent edit');
+		await writeFile(path.join(spaceDir, `.setjoin-tmp-mv-${idCommitFail}`), sibBytes);
+		await writeFile(
+			path.join(spaceDir, `.setjoin-tmp-meta-${idCommitFail}.json`),
+			JSON.stringify({
+				oldRelPath: 'sib-commit-orig.txt',
+				newRelPath: 'sib-commit-dest.txt',
+				attemptedRelPaths: ['sib-commit-dest.txt', 'sib-commit-orig.txt'],
+				stagedTargets: [],
+				inboundNodeId: 47,
+			}),
+		);
+		await writeFile(path.join(spaceDir, 'after-recover.txt'), afterBytes);
+		native.db.prepare(
+			`INSERT OR REPLACE INTO dc_mirror (node_id, space_id, rel_path, disk_sha256, disk_size, disk_mtime_ms, base_version_id, materialized_of_version)
+			 VALUES (47, 1, 'sib-commit-orig.txt', ?, ?, 1, 1, NULL)`,
+		).run(sibSha, sibBytes.length);
+		const stoppedPrefix = `watch:${encodeURIComponent('http://gw')}:1:1:${encodeURIComponent(spaceDir)}:`;
+		native.db.prepare(`INSERT OR REPLACE INTO dc_meta (k, v) VALUES (?, ?)`).run(stoppedPrefix + 'sib-commit-orig -2.txt', 'sib-commit-orig -2.txt');
+		native.db.prepare(`INSERT OR REPLACE INTO dc_meta (k, v) VALUES (?, ?)`).run(stoppedPrefix + 'sib-commit-orig.txt', 'sib-commit-orig.txt');
+		native.db.prepare(`INSERT OR REPLACE INTO dc_meta (k, v) VALUES (?, ?)`).run(stoppedPrefix + 'after-recover.txt', 'after-recover.txt');
+		expect(afterSha.length).toBeGreaterThan(0);
+
+		// Inject TWO SQLite busy failures on node 47 upsertMirror (mirror.start() + initial replayStoppedChanges());
+		// the subsequent scanLocal() in the SAME runPass must commit dc_mirror and retire all stopped-watch rows.
+		const origDbExec = native.dbExec;
+		let busyFailures = 0;
+		native.dbExec = (appKey, sql, paramsJson) => {
+			if (busyFailures < 2 && sql.includes('dc_mirror')) {
+				const params = JSON.parse(paramsJson) as unknown[];
+				if (params[0] === 47 && params.includes('sib-commit-orig -2.txt')) {
+					busyFailures += 1;
+					throw new Error('sqlite busy');
+				}
+			}
+			return origDbExec(appKey, sql, paramsJson);
+		};
+
+		const svc = new MirrorService({
+			native, userDataDir, fetchFn, mirrorBase, deviceLabel: 'd', locale: 'en', openPath: () => {}, pollMs: 10_000_000,
+		});
+		await svc.configure({ serverOrigin: 'http://gw', spaces: [{ spaceId: 1, excludes: [], acceptUnmanagedAclRisk: true }] });
+		await svc.refreshToken(fakeJwt(1), new Date(Date.now() + 3_600_000).toISOString());
+		await svc.resync(1);
+		expect(busyFailures).toBe(2);
+		expect(createNodeCalls).toContain('after-recover.txt');
+		expect(createNodeCalls).toContain('sib-commit-orig.txt');
+		const mirrorRow = native.db.prepare(`SELECT rel_path FROM dc_mirror WHERE node_id = 47`).get() as { rel_path: string } | undefined;
+		expect(mirrorRow?.rel_path).toBe('sib-commit-orig -2.txt');
+		expect(createNodeCalls).not.toContain('sib-commit-orig -2.txt');
+		const leftoverStopped = native.db.prepare(`SELECT k FROM dc_meta WHERE instr(k, ?) = 1`).all(stoppedPrefix);
+		expect(leftoverStopped).toEqual([]);
+		const remainingMeta = await readFile(path.join(spaceDir, 'sib-commit-orig -2.txt'), 'utf8');
+		expect(remainingMeta).toBe('captured sib');
+		await svc.stop();
+		native.db.close();
+	});
+
+	it('runPass refuses syncOnce outbound uploads while unresolved inbound moves leave dc_mirror pointing at oldRelPath', async () => {
+		const native = sqliteBackedNative();
+		const spaceDir = path.join(mirrorBase, 'Team Space');
+		await mkdir(spaceDir, { recursive: true });
+		const sibBytes = Buffer.from('captured sib');
+		const sibSha = createHash('sha256').update(sibBytes).digest('hex');
+		const versionBodies: Array<{ nodeId: number; contentSha256: string }> = [];
+		const baseFetch = fakeFetchWithLocks([{ id: 1, name: 'Team Space' }], { locks: [] }, []);
+		const fetchFn: FetchLike = async (input, init) => {
+			const url = new URL(input);
+			if (url.pathname.includes('/chunks/') && (init?.method === 'HEAD' || init?.method === undefined)) {
+				return new Response(null, { status: 200 });
+			}
+			const verMatch = url.pathname.match(/\/files\/(\d+)\/versions$/);
+			if (verMatch && init?.method === 'POST') {
+				const body = JSON.parse(String(init.body)) as { contentSha256: string };
+				versionBodies.push({ nodeId: Number(verMatch[1]), contentSha256: body.contentSha256 });
+				return jsonResponse({ versionId: 2, conflict: false, branchId: null, headVersionId: 2, wormPending: false });
+			}
+			return baseFetch(input, init);
+		};
+		native.driveImportFile = vi.fn(async (p) => {
+			const content = await readFile(p);
+			const sha = createHash('sha256').update(content).digest('hex');
+			return JSON.stringify({ contentSha256: sha, size: content.length, chunks: [{ sha256: sha, size: content.length }] });
+		});
+
+		const svcBoot = new MirrorService({
+			native, userDataDir, fetchFn, mirrorBase, deviceLabel: 'd', locale: 'en', openPath: () => {}, pollMs: 10_000_000,
+		});
+		await svcBoot.configure({ serverOrigin: 'http://gw', spaces: [{ spaceId: 1, excludes: [], acceptUnmanagedAclRisk: true }] });
+		await svcBoot.refreshToken(fakeJwt(1), new Date(Date.now() + 3_600_000).toISOString());
+		await svcBoot.resync(1);
+		await svcBoot.stop();
+
+		const idHold = '9c9c9c9c-9c9c-49c9-89c9-9c9c9c9c9c9c';
+		await writeFile(path.join(spaceDir, 'sib-commit-orig.txt'), 'concurrent edit should never upload to 47');
+		await writeFile(path.join(spaceDir, `.setjoin-tmp-mv-${idHold}`), sibBytes);
+		await writeFile(
+			path.join(spaceDir, `.setjoin-tmp-meta-${idHold}.json`),
+			JSON.stringify({
+				oldRelPath: 'sib-commit-orig.txt',
+				newRelPath: 'sib-commit-dest.txt',
+				attemptedRelPaths: ['sib-commit-dest.txt', 'sib-commit-orig.txt'],
+				stagedTargets: [],
+				inboundNodeId: 47,
+			}),
+		);
+		native.db.prepare(
+			`INSERT OR REPLACE INTO dc_mirror (node_id, space_id, rel_path, disk_sha256, disk_size, disk_mtime_ms, base_version_id, materialized_of_version)
+			 VALUES (47, 1, 'sib-commit-orig.txt', ?, ?, 1, 1, NULL)`,
+		).run(sibSha, sibBytes.length);
+		native.db.prepare(
+			`INSERT OR REPLACE INTO dc_nodes (node_id, space_id, parent_id, kind, name, head_version_id, content_sha256, size_bytes, deleted_at)
+			 VALUES (47, 1, NULL, 'file', 'sib-commit-dest.txt', 1, ?, ?, NULL)`,
+		).run(sibSha, sibBytes.length);
+		native.db.prepare(
+			`INSERT OR REPLACE INTO dc_node_access (node_id, capabilities_json, traverse_only) VALUES (47, '["view","modify_content"]', 0)`,
+		).run();
+		native.db.prepare(
+			`INSERT INTO dc_outbound (space_id, kind, payload, attempts, next_attempt_ms)
+			 VALUES (1, 'upsert', ?, 0, 0)`,
+		).run(JSON.stringify({ nodeId: 47 }));
+
+		let blockCommit = true;
+		const origDbExec = native.dbExec;
+		native.dbExec = (appKey, sql, paramsJson) => {
+			if (blockCommit && sql.includes('dc_mirror')) {
+				const params = JSON.parse(paramsJson) as unknown[];
+				if (params[0] === 47 && params.includes('sib-commit-orig -2.txt')) {
+					throw new Error('sqlite busy');
+				}
+			}
+			return origDbExec(appKey, sql, paramsJson);
+		};
+
+		const svc = new MirrorService({
+			native, userDataDir, fetchFn, mirrorBase, deviceLabel: 'd', locale: 'en', openPath: () => {}, pollMs: 10_000_000,
+		});
+		await svc.configure({ serverOrigin: 'http://gw', spaces: [{ spaceId: 1, excludes: [], acceptUnmanagedAclRisk: true }] });
+		await svc.refreshToken(fakeJwt(1), new Date(Date.now() + 3_600_000).toISOString());
+		await svc.resync(1);
+		// While recovery is unresolved, syncOnce MUST NOT upload oldRelPath bytes to node 47.
+		expect(versionBodies).toEqual([]);
+		expect((await svc.status()).perSpace.find((s) => s.spaceId === 1)?.state).toBe('error');
+
+		// Clear DB failure -> next pass commits dc_mirror(47) to sib-commit-orig -2.txt and uploads captured sib bytes.
+		blockCommit = false;
+		await svc.resync(1);
+		expect(versionBodies).toEqual([{ nodeId: 47, contentSha256: sibSha }]);
+		const mirrorRow = native.db.prepare(`SELECT rel_path FROM dc_mirror WHERE node_id = 47`).get() as { rel_path: string } | undefined;
+		expect(mirrorRow?.rel_path).toBe('sib-commit-orig -2.txt');
+		await svc.stop();
+		native.db.close();
+	});
+
+	it('runPass does not wedge syncOnce when a descendant directory raises persistent readdir EACCES', async () => {
+		const native = sqliteBackedNative();
+		const spaceDir = path.join(mirrorBase, 'Team Space');
+		const createdNames: string[] = [];
+		const trashedNodeIds: number[] = [];
+		const baseFetch = fakeFetchWithLocks([{ id: 1, name: 'Team Space' }], { locks: [] }, []);
+		const fetchFn: FetchLike = async (input, init) => {
+			const url = new URL(input);
+			if (url.pathname.endsWith('/nodes') && init?.method === 'POST') {
+				const body = JSON.parse(String(init.body)) as { name: string };
+				createdNames.push(body.name);
+				return jsonResponse({ id: 90 }, 201);
+			}
+			if (url.pathname.endsWith('/chunks/presign-batch')) {
+				return jsonResponse({ urls: {} });
+			}
+			if (/\/nodes\/\d+\/versions$/.test(url.pathname) && init?.method === 'PUT') {
+				return jsonResponse({ versionId: 1, conflict: false, branchId: null, headVersionId: 1, wormPending: false });
+			}
+			const trashMatch = url.pathname.match(/\/nodes\/(\d+)\/trash$/);
+			if (trashMatch && init?.method === 'POST') {
+				trashedNodeIds.push(Number(trashMatch[1]));
+				return jsonResponse({});
+			}
+			return baseFetch(input, init);
+		};
+		native.driveImportFile = vi.fn(async (p) => {
+			const content = await readFile(p);
+			const sha = createHash('sha256').update(content).digest('hex');
+			return JSON.stringify({ contentSha256: sha, size: content.length, chunks: [{ sha256: sha, size: content.length }] });
+		});
+
+		const svcBoot = new MirrorService({
+			native, userDataDir, fetchFn, mirrorBase, deviceLabel: 'd', locale: 'en', openPath: () => {}, pollMs: 10_000_000,
+		});
+		await svcBoot.configure({ serverOrigin: 'http://gw', spaces: [{ spaceId: 1, excludes: [], acceptUnmanagedAclRisk: true }] });
+		await svcBoot.refreshToken(fakeJwt(1), new Date(Date.now() + 3_600_000).toISOString());
+		await svcBoot.resync(1);
+		await svcBoot.stop();
+
+		await mkdir(path.join(spaceDir, 'restricted'), { recursive: true });
+		await writeFile(path.join(spaceDir, 'ok.txt'), 'ok body');
+		const delSha = createHash('sha256').update('deleted body').digest('hex');
+		native.db.prepare(
+			`INSERT OR REPLACE INTO dc_nodes (node_id, space_id, parent_id, kind, name, head_version_id, content_sha256, size_bytes, deleted_at)
+			 VALUES (91, 1, NULL, 'file', 'deleted.txt', 1, ?, 12, NULL)`,
+		).run(delSha);
+		native.db.prepare(
+			`INSERT OR REPLACE INTO dc_node_access (node_id, capabilities_json, traverse_only) VALUES (91, '["view","modify_content","delete"]', 0)`,
+		).run();
+		native.db.prepare(
+			`INSERT OR REPLACE INTO dc_mirror (node_id, space_id, rel_path, disk_sha256, disk_size, disk_mtime_ms, base_version_id, materialized_of_version)
+			 VALUES (91, 1, 'restricted/deleted.txt', ?, 12, 1, 1, NULL)`,
+		).run(delSha);
+		const stoppedPrefix = `watch:${encodeURIComponent('http://gw')}:1:1:${encodeURIComponent(spaceDir)}:`;
+		native.db.prepare(`INSERT OR REPLACE INTO dc_meta (k, v) VALUES (?, ?)`).run(`${stoppedPrefix}ok.txt`, 'ok.txt');
+		native.db.prepare(`INSERT OR REPLACE INTO dc_meta (k, v) VALUES (?, ?)`).run(
+			`${stoppedPrefix}restricted/deleted.txt`,
+			'restricted/deleted.txt',
+		);
+
+		let blockRestricted = true;
+		const svc = new MirrorService({
+			native,
+			userDataDir,
+			fetchFn,
+			mirrorBase,
+			deviceLabel: 'd',
+			locale: 'en',
+			openPath: () => {},
+			pollMs: 10_000_000,
+			mirrorReaddirFn: async (dirPath) => {
+				if (blockRestricted && path.basename(dirPath) === 'restricted') {
+					const err = new Error('EACCES') as NodeJS.ErrnoException;
+					err.code = 'EACCES';
+					throw err;
+				}
+				return readdir(dirPath, { withFileTypes: true });
+			},
+		});
+		try {
+			await svc.configure({ serverOrigin: 'http://gw', spaces: [{ spaceId: 1, excludes: [], acceptUnmanagedAclRisk: true }] });
+			await svc.refreshToken(fakeJwt(1), new Date(Date.now() + 3_600_000).toISOString());
+			await svc.resync(1);
+			expect(createdNames).toContain('ok.txt');
+			expect(trashedNodeIds).toEqual([]);
+			expect((await svc.status()).perSpace.find((s) => s.spaceId === 1)?.state).toBe('idle');
+			const retainedDeleted = native.db
+				.prepare(`SELECT k FROM dc_meta WHERE k = ?`)
+				.all(`${stoppedPrefix}restricted/deleted.txt`);
+			expect(retainedDeleted).toHaveLength(1);
+
+			blockRestricted = false;
+			await svc.resync(1);
+			expect(trashedNodeIds).toEqual([91]);
+			const clearedDeleted = native.db
+				.prepare(`SELECT k FROM dc_meta WHERE k = ?`)
+				.all(`${stoppedPrefix}restricted/deleted.txt`);
+			expect(clearedDeleted).toEqual([]);
+		} finally {
+			await svc.stop();
+			native.db.close();
+		}
 	});
 });
 

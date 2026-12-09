@@ -446,34 +446,7 @@ impl<K: KeySource + 'static> Intercept for OfflineRoute<K> {
                     }
                 }
                 Action::Toggle => {
-                    let Some(bytes) = read_body(&mut r, usize::MAX).await else {
-                        return bare(400, "invalid JSON", &c, &id);
-                    };
-                    let payload = match offline::toggle_input(&bytes) {
-                        Ok(v) => v,
-                        Err(_) => return bare(400, "invalid JSON", &c, &id),
-                    };
-                    let value = payload["enabled"].as_bool().unwrap_or(false);
-                    match offline::command(
-                        &factory,
-                        &user,
-                        actor.mailbox_id(),
-                        "toggle",
-                        payload,
-                        operation,
-                    )
-                    .await
-                    {
-                        CommandOutcome::Committed(_) => {
-                            return reply(200, format!("{{\"enabled\":{value}}}\n"))
-                        }
-                        CommandOutcome::RolledBack(_) => {
-                            return bare(500, "toggle failed", &c, &id)
-                        }
-                        CommandOutcome::Unknown { operation } => {
-                            return unknown_outcome(operation, &c, &id)
-                        }
-                    }
+                    return bare(410, "offline master switch retired", &c, &id);
                 }
                 Action::Create | Action::Update | Action::Delete => {
                     let target = if matches!(what, Action::Create) {

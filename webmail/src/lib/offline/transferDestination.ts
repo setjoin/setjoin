@@ -110,7 +110,7 @@ export function buildAttachmentTransferUrl(input: {
 	}
 	const origin = parseApprovedOrigin(input.approvedOrigin);
 	if (!origin) return { kind: 'rejected', reason: 'invalid-origin' };
-	if (!SHA256_RE.test(input.blobSha256)) return { kind: 'rejected', reason: 'invalid-sha256' };
+	if (typeof input.blobSha256 !== 'string' || !SHA256_RE.test(input.blobSha256)) return { kind: 'rejected', reason: 'invalid-sha256' };
 	const pathname = normalizePathname(`${ATTACHMENT_TRANSFER_PATH}${input.blobSha256}`);
 	if (pathname === null) return { kind: 'rejected', reason: 'encoded-path' };
 	const url = `${origin.origin}${pathname}`;

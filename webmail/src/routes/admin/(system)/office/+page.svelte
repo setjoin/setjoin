@@ -45,7 +45,6 @@
 		{ number: 5, label: t('admin.office.step_name_finish') }
 	]);
 	let featureControls = $derived([
-		{ key: 'feature.drive_history', label: t('admin.office.drive_history'), on: officeState?.features.driveHistory ?? false },
 		{ key: 'feature.office_editing', label: t('admin.office.web_editing'), on: officeState?.features.officeEditing ?? false },
 		{ key: 'feature.office_local_open', label: t('admin.office.local_open'), on: officeState?.features.officeLocalOpen ?? false },
 		{ key: 'feature.office_managed_delivery', label: t('admin.office.managed_delivery'), on: officeState?.features.officeManagedDelivery ?? false }

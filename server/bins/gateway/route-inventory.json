@@ -16410,15 +16410,21 @@
       "upstream": "local-rust",
       "state": "ON",
       "sources": [
-        "mailserver/cmd/mailserverd/main.go",
-        "mailserver/cmd/mailserverd/testdata/route_inventory.golden"
+        "server/bins/gateway/src/offline.rs"
       ],
       "oracle_commands": [
         ""
       ],
-      "oracle_mutators": [
-        ""
-      ]
+      "oracle_mutators": [],
+      "origin": "rust-native",
+      "native_contract": {
+        "kind": "retired",
+        "replay": {
+          "package": "setjoin-gateway",
+          "target": "suite_calendar_mail",
+          "test": "offline::put_admin_offline_enabled_returns_410_retired"
+        }
+      }
     },
     {
       "listener": "gateway",
@@ -18020,6 +18026,40 @@
       "state": "ON",
       "sources": [
         "server/bins/gateway/src/admin_agent.rs"
+      ],
+      "oracle_commands": [
+        ""
+      ],
+      "oracle_mutators": [],
+      "origin": "rust-native"
+    },
+    {
+      "listener": "gateway",
+      "method": "GET",
+      "path": "/admin/switches",
+      "family": "F08",
+      "slice": "admin-switches",
+      "upstream": "local-rust",
+      "state": "ON",
+      "sources": [
+        "server/bins/gateway/src/platform.rs"
+      ],
+      "oracle_commands": [
+        ""
+      ],
+      "oracle_mutators": [],
+      "origin": "rust-native"
+    },
+    {
+      "listener": "gateway",
+      "method": "PUT",
+      "path": "/admin/switches/{key}",
+      "family": "F08",
+      "slice": "admin-switches",
+      "upstream": "local-rust",
+      "state": "ON",
+      "sources": [
+        "server/bins/gateway/src/platform.rs"
       ],
       "oracle_commands": [
         ""

@@ -594,6 +594,9 @@ pub async fn confirm_decide<K: KeySource + 'static>(
         .await
     {
         Ok(_) => {}
+        Err(GateDenial::AgentAccessDisabled) => {
+            return Err(AgentError::FeatureDisabled);
+        }
         Err(GateDenial::EntitlementDenied(ent)) if ent == "feature.agent_access" => {
             return Err(AgentError::FeatureDisabled);
         }

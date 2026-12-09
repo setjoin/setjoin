@@ -14,7 +14,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { fireEvent, render, waitFor, within } from '@testing-library/svelte/svelte5';
 import { get } from 'svelte/store';
 import { authenticated, user, authInitializing, authResolution, impersonating } from '$lib/stores/auth';
-import { jmapSession, effectiveCaps, firstEnabledApp } from '$lib/stores/session';
+import { jmapSession, effectiveCaps, firstEnabledApp, sessionResolved } from '$lib/stores/session';
 import { composeStore } from '$lib/stores/compose';
 import { DRAFT_RECOVERY_STORAGE_KEY } from '$lib/stores/draftRecovery';
 import { touRemediation } from '$lib/stores/touRemediation';
@@ -53,6 +53,7 @@ function resetStores() {
 	authInitializing.set(true);
 	authResolution.set({ state: 'probing', attempt: 0 });
 	jmapSession.set(null);
+	sessionResolved.set(false);
 	setLocale('en');
 	localStorage.removeItem('locale');
 }
@@ -120,7 +121,18 @@ describe('Post-login redirect', () => {
 
 	it('redirects to /inbox when authenticated and pathname is "/" with mail as first enabled app', async () => {
 		setPathname('/');
-		// Default fallback caps have mail first
+		jmapSession.set({
+			apiUrl: '/jmap',
+			downloadUrl: '/blobs/{blobId}',
+			uploadUrl: '/upload',
+			eventSourceUrl: '/events',
+			state: 'abc',
+			accounts: {},
+			primaryAccounts: {},
+			username: 'alice@test.local',
+			capabilities: {},
+			effectiveCapabilities: { apps: { mail: true }, features: {} },
+		});
 		expect(get(firstEnabledApp)).toBe('/inbox');
 
 		setAuthenticated();
@@ -130,6 +142,18 @@ describe('Post-login redirect', () => {
 		await vi.runAllTimersAsync().catch(() => {});
 		// Effect fires synchronously in Svelte 5 runes on first render
 		expect(mockGoto).toHaveBeenCalledWith('/inbox', { replaceState: true });
+	});
+
+	it('redirects to /apps when authenticated on "/" with resolved session and no caps (strict fail-closed)', async () => {
+		setPathname('/');
+		sessionResolved.set(true);
+		expect(get(firstEnabledApp)).toBe('/apps');
+
+		setAuthenticated();
+		render(Layout);
+
+		await vi.runAllTimersAsync().catch(() => {});
+		expect(mockGoto).toHaveBeenCalledWith('/apps', { replaceState: true });
 	});
 
 	it('redirects to /tasks when authenticated and pathname is "/" and only tasks is enabled', async () => {
@@ -146,7 +170,7 @@ describe('Post-login redirect', () => {
 			capabilities: {},
 			effectiveCapabilities: {
 				apps: { mail: false, calendar: false, contacts: false, tasks: true, approvals: false, drive: false, chat: false },
-				features: { assist: false, bundles: false }
+				features: {}
 			}
 		});
 
@@ -180,6 +204,9 @@ describe('Post-login redirect', () => {
 	it('rejects an unrelated post-login continuation', async () => {
 		setPathname('/');
 		setSearch('continue=https%3A%2F%2Fevil.example%2F');
+		jmapSession.set({
+			effectiveCapabilities: { apps: { mail: true }, features: {} },
+		} as never);
 		setAuthenticated();
 
 		render(Layout);
@@ -297,7 +324,7 @@ describe('App route guard', () => {
 			capabilities: {},
 			effectiveCapabilities: {
 				apps: { mail: true, calendar: false, contacts: false, tasks: false, approvals: false, drive: false, chat: false, meet: false },
-				features: { assist: false, bundles: false }
+				features: {}
 			}
 		});
 
@@ -312,8 +339,7 @@ describe('App route guard', () => {
 		expect(mockGoto).toHaveBeenCalledWith('/inbox', { replaceState: true });
 	});
 
-	it('does NOT redirect when B8 effectiveCapabilities is absent (fallback mode)', async () => {
-		// No effectiveCapabilities on session — guard should be skipped
+	it('does NOT redirect while session is unresolved and effectiveCapabilities is absent', async () => {
 		setPathname('/calendar');
 		jmapSession.set({
 			apiUrl: '/jmap',
@@ -325,17 +351,23 @@ describe('App route guard', () => {
 			primaryAccounts: {},
 			username: 'alice@test.local',
 			capabilities: {}
-			// no effectiveCapabilities key
 		});
 
 		setAuthenticated();
 		render(Layout);
 
 		await vi.runAllTimersAsync().catch(() => {});
-		// Route guard must not fire when the capabilities key is absent:
-		// goto('/inbox', {replaceState:true}) must not be called due to the guard
-		// (the post-login redirect won't fire either, since pathname !== '/').
-		expect(mockGoto).not.toHaveBeenCalledWith('/inbox', { replaceState: true });
+		expect(mockGoto).not.toHaveBeenCalled();
+	});
+
+	it('redirects to /apps when sessionResolved is true and effectiveCapabilities is absent (fail closed)', async () => {
+		setPathname('/calendar');
+		sessionResolved.set(true);
+		setAuthenticated();
+		render(Layout);
+
+		await vi.runAllTimersAsync().catch(() => {});
+		expect(mockGoto).toHaveBeenCalledWith('/apps', { replaceState: true });
 	});
 
 	it('guards Approvals from the same catalog as every other capability app', async () => {
@@ -345,7 +377,7 @@ describe('App route guard', () => {
 			state: 'abc', accounts: {}, primaryAccounts: {}, username: 'alice@test.local', capabilities: {},
 			effectiveCapabilities: {
 				apps: { mail: true, approvals: false },
-				features: { assist: false, bundles: false },
+				features: {},
 			},
 		});
 		setAuthenticated();
@@ -362,7 +394,7 @@ describe('App route guard', () => {
 			state: 'abc', accounts: {}, primaryAccounts: {}, username: 'alice@test.local', capabilities: {},
 			effectiveCapabilities: {
 				apps: { mail: true, chat: false },
-				features: { assist: false, bundles: false },
+				features: {},
 			},
 		});
 		setAuthenticated();
@@ -383,7 +415,7 @@ describe('App route guard', () => {
 				apps: Object.fromEntries(
 					['mail', 'calendar', 'contacts', 'tasks', 'approvals', 'drive', 'chat', 'meet'].map((app) => [app, false]),
 				) as never,
-				features: { assist: false, bundles: false },
+				features: {},
 			},
 		});
 		expect(get(firstEnabledApp)).toBe('/apps');
@@ -419,7 +451,7 @@ describe('Guest route allowlist (P11c / C-6)', () => {
 			isGuest: true,
 			effectiveCapabilities: {
 				apps: { mail: false, calendar: false, contacts: false, tasks: false, approvals: false, drive: false, chat: true, meet: true },
-				features: { assist: false, bundles: false },
+				features: {},
 			},
 		} as never);
 		setGuestAuthenticated();
@@ -438,7 +470,7 @@ describe('Guest route allowlist (P11c / C-6)', () => {
 			state: 'guest', accounts: {}, primaryAccounts: {}, username: 'pat@partner.example', capabilities: {}, isGuest: true,
 			effectiveCapabilities: {
 				apps: { mail: false, calendar: false, contacts: false, tasks: false, approvals: false, drive: false, chat: true, meet: true },
-				features: { assist: false, bundles: false },
+				features: {},
 			},
 		} as never);
 		setGuestAuthenticated();
@@ -455,7 +487,7 @@ describe('Guest route allowlist (P11c / C-6)', () => {
 			state: 'guest', accounts: {}, primaryAccounts: {}, username: 'pat@partner.example', capabilities: {}, isGuest: true,
 			effectiveCapabilities: {
 				apps: { mail: false, calendar: false, contacts: false, tasks: false, approvals: false, drive: false, chat: true, meet: false },
-				features: { assist: false, bundles: false },
+				features: {},
 			},
 		} as never);
 		setGuestAuthenticated();
@@ -929,6 +961,30 @@ describe('Command Palette & Keyboard Shortcuts integration (#699)', () => {
 
 	it('opens Keyboard Shortcuts dialog on ? outside text inputs and ignores ? inside inputs', async () => {
 		setPathname('/inbox');
+		jmapSession.set({
+			apiUrl: '/jmap',
+			downloadUrl: '/blobs/{blobId}',
+			uploadUrl: '/upload',
+			eventSourceUrl: '/events',
+			state: 'abc',
+			accounts: {},
+			primaryAccounts: {},
+			username: 'alice@test.local',
+			capabilities: {},
+			effectiveCapabilities: {
+				apps: {
+					mail: true,
+					calendar: false,
+					contacts: false,
+					tasks: false,
+					approvals: false,
+					drive: false,
+					chat: false,
+					meet: true,
+				},
+				features: {},
+			},
+		} as never);
 		setAuthenticated();
 		const { findByRole, queryByRole } = render(Layout);
 
@@ -973,7 +1029,7 @@ describe('Command Palette & Keyboard Shortcuts integration (#699)', () => {
 					chat: false,
 					meet: true,
 				},
-				features: { assist: false, bundles: false },
+				features: {},
 			},
 		} as never);
 		setAuthenticated(true);
@@ -1012,7 +1068,7 @@ describe('Command Palette & Keyboard Shortcuts integration (#699)', () => {
 			isGuest: true,
 			effectiveCapabilities: {
 				apps: { mail: false, calendar: false, contacts: false, tasks: false, approvals: false, drive: false, chat: true, meet: true },
-				features: { assist: false, bundles: false },
+				features: {},
 			},
 		} as never);
 		setGuestAuthenticated();

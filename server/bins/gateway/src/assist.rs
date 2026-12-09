@@ -187,21 +187,7 @@ impl<K: KeySource + 'static> Intercept for AssistRoute<K> {
                     id,
                 );
             }
-            match feature_on(&exec, "feature.assist").await {
-                Some(true) => {}
-                Some(false) | None => {
-                    return typed_problem(
-                        403,
-                        "forbidden",
-                        "Forbidden",
-                        "AI assist is not enabled for your account.",
-                        &instance,
-                        &language,
-                        &c,
-                        id,
-                    )
-                }
-            }
+            // feature.assist retired in V311 (#762): assist is always enabled.
             let invalid = |c: &RequestContext, id: String, detail: &str| {
                 typed_problem(
                     422,

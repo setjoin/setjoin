@@ -53,8 +53,12 @@ function initialRows(): FeatureRow[] {
       gatewaySource: "default",
       description: "Authenticated message submission listener",
     }),
-    row("feature.identity_transitions", {
-      description: "Guarded identity transition authority",
+    row("feature.agent_access", {
+      enabled: true,
+      storedEnabled: true,
+      defaultEnabled: true,
+      gatewayEffective: true,
+      description: "Programmatic MCP & OAuth 2.1 agent access",
     }),
     row(unknownKey, {
       enabled: true,
@@ -169,6 +173,22 @@ async function installMocks(
       }
       return json(route, {}, 405);
     },
+  );
+  await page.route(/\/api\/admin\/switches(?:\?|$)/, (route) =>
+    json(route, state.rows.filter(feature => feature.classification === "known").map(feature => ({
+      ...feature,
+      category: feature.key === "feature.agent_access" ? "security_policy" : "protocol",
+      impact: feature.key === "feature.imap"
+        ? "Disabling IMAP disconnects active mail clients."
+        : feature.key === "feature.smtp_submission"
+          ? "Mail clients can submit outgoing messages."
+          : "Permits authorized clients to use the agent API.",
+      sidecars: [],
+      dependencies: [],
+      changeMode: feature.key === "feature.imap" ? "disconnect-live-clients" : "live",
+      disableBehavior: "immediate",
+      confirmationRequired: false,
+    }))),
   );
   await page.route(/\/api\/admin\/features(?:\?|$)/, (route) =>
     json(route, state.rows),

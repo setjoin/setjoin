@@ -9,8 +9,8 @@
  *       (http.ts interceptor → riskRemediation store → layout interstitial).
  *
  * Seed: risky@test.local + user_risk(level=high) + an 'on'
- * require_risk_remediation policy scoped to that user; feature.cae_runtime +
- * feature.conditional_access + feature.user_risk ON.
+ * require_risk_remediation policy scoped to that user; feature.conditional_access +
+ * feature.user_risk ON (CAE runtime is always enabled).
  *
  * Gate: E2E_CA_LIVE=1 (self-skips otherwise so the default suite stays green).
  */

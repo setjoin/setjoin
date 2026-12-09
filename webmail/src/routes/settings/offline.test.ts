@@ -2,10 +2,28 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, fireEvent } from '@testing-library/svelte/svelte5';
 import SettingsPage from './+page.svelte';
 import type { OfflineCaps } from '$lib/offline/caps';
+import { user } from '$lib/stores/auth';
+import { jmapSession } from '$lib/stores/session';
+import type { JmapSession } from '$lib/types/jmap';
+import { get } from 'svelte/store';
 import * as client from '$lib/admin/client';
+
+function deviceCaps(allowed: boolean, optIn: boolean) {
+	return {
+		...caps({ allowed, approvalState: 'approved', requireApproval: false }),
+		syncQoS: { schemaVersion: 1, backgroundAllowed: allowed,
+			requested: { optIn, backgroundSyncEnabled: true, automaticNetwork: 'any', attachmentPrefetch: 'never' },
+			effective: { automaticNetwork: allowed ? 'unmetered' : 'never', attachmentPrefetch: 'never' }, sources: {} }
+	};
+}
 
 // Minimal stubs so the settings page's other onMount calls don't throw
 beforeEach(() => {
+	user.set({ email: 'alice@example.com', userId: 42, isAdmin: false, hasMailbox: true });
+	jmapSession.set({ username: 'alice@example.com', effectiveCapabilities: { offline: deviceCaps(true, true) } } as unknown as JmapSession);
+	Object.defineProperty(window, 'setjoinNative', { configurable: true, value: {
+		version: 1, capabilities: ['secureStore'], secureStore: { get: async () => '4242' }
+	} });
 	vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
 		ok: false, status: 404,
 		json: async () => ({}),
@@ -19,6 +37,9 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+	user.set(null);
+	jmapSession.set(null);
+	Reflect.deleteProperty(window, 'setjoinNative');
 	vi.unstubAllGlobals();
 	vi.restoreAllMocks();
 });
@@ -39,6 +60,14 @@ describe('settings offline storage card', () => {
 		expect(getByText(/caching the last 7 days/i)).toBeTruthy();
 	});
 
+	it('shows the cache controls when the policy allows access without approval', async () => {
+		const { getByRole } = render(SettingsPage, {
+			__offlineCaps: caps({ allowed: true, approvalState: 'pending', requireApproval: false }),
+			__bridgePresent: true
+		} as never);
+		await vi.waitFor(() => expect(getByRole('switch', { name: /cache mail on this device/i })).toBeEnabled());
+	});
+
 	it('PENDING: shows the reason + a "Request approval" action (not an error)', () => {
 		const { getByText, getByRole } = render(SettingsPage, {
 			__offlineCaps: caps({ approvalState: 'pending' }),
@@ -49,11 +78,12 @@ describe('settings offline storage card', () => {
 	});
 
 	it('PENDING: requesting approval toasts + announces, never red', async () => {
-		vi.spyOn(client, 'offlineOptIn').mockResolvedValue(undefined);
+		vi.spyOn(client, 'offlineOptIn').mockResolvedValue({ effectiveCapabilities: { apps: {}, features: {}, offline: deviceCaps(false, true) } });
 		const { getByRole, queryByRole } = render(SettingsPage, {
 			__offlineCaps: caps({ approvalState: 'pending' }),
 			__bridgePresent: true,
 		} as never);
+		await vi.waitFor(() => expect(getByRole('button', { name: /request approval/i })).toBeEnabled());
 		await fireEvent.click(getByRole('button', { name: /request approval/i }));
 		expect(queryByRole('alert')).toBeNull(); // pending is hopeful, not an error
 	});
@@ -78,26 +108,31 @@ describe('settings offline storage card', () => {
 	it('PLAIN BROWSER: honest capability statement + get-app link (not an error)', () => {
 		// Both the reason text and the get-app link contain "desktop or mobile app";
 		// use getAllByText since there are legitimately two matching elements.
-		const { getAllByText, queryByRole } = render(SettingsPage, {
-			__offlineCaps: caps({ allowed: true, approvalState: 'approved' }),
-			__bridgePresent: false,
-		} as never);
+		Reflect.deleteProperty(window, 'setjoinNative');
+		const { getAllByText, queryByRole } = render(SettingsPage);
+		expect(queryByRole('switch', { name: /cache mail on this device/i })).toBeNull();
 		expect(getAllByText(/desktop or mobile app/i).length).toBeGreaterThan(0);
 		expect(queryByRole('alert')).toBeNull();
 	});
 
-	it('ALLOWED: opt-in switch is functional — clicking calls offlineOptIn (not a no-op)', async () => {
-		const spy = vi.spyOn(client, 'offlineOptIn').mockResolvedValue(undefined);
-		const { getByRole } = render(SettingsPage, {
-			__offlineCaps: caps({ allowed: true, approvalState: 'approved' }),
-			__bridgePresent: true,
-		} as never);
-		const sw = getByRole('switch', { name: /cache mail on this device/i });
-		expect(sw).toBeTruthy();
-		await fireEvent.click(sw);
-		expect(spy).toHaveBeenCalled();
+	it('turns on a registered opted-out device and publishes the allowed policy immediately', async () => {
+		jmapSession.set({ username: 'alice@example.com', effectiveCapabilities: { offline: deviceCaps(false, false) } } as unknown as JmapSession);
+		const writes: unknown[] = [];
+		vi.stubGlobal('fetch', vi.fn(async (url: string, init: RequestInit) => {
+			if (url === '/api/user/offline/sync-preferences') {
+				writes.push(JSON.parse(String(init.body)));
+				return Response.json({ effectiveCapabilities: { offline: deviceCaps(true, true) } });
+			}
+			return Response.json({});
+		}));
+		const page = render(SettingsPage, { __bridgePresent: true } as never);
+		const toggle = await page.findByRole('switch', { name: /cache mail on this device/i });
+		expect(toggle).not.toBeChecked();
+		await fireEvent.click(toggle);
+		await vi.waitFor(() => expect(writes).toEqual([{ optIn: true }]));
+		await vi.waitFor(() => expect(get(jmapSession)?.effectiveCapabilities?.offline).toEqual(deviceCaps(true, true)));
+		expect(page.getByText(/offline mail on/i)).toBeVisible();
 	});
-
 	it('ALLOWED: BZ100/409 opt-in error surfaces inline alert + reverts switch', async () => {
 		vi.spyOn(client, 'offlineOptIn').mockRejectedValue(new Error('conflict'));
 		const { getByRole, findByRole } = render(SettingsPage, {
@@ -106,11 +141,12 @@ describe('settings offline storage card', () => {
 		} as never);
 		const sw = getByRole('switch', { name: /cache mail on this device/i });
 		// Switch starts checked (offlineOptedIn = true); click to opt-out triggers error
+		await vi.waitFor(() => expect(sw).toBeEnabled());
 		await fireEvent.click(sw);
 		// Inline role="alert" must appear with the error message
 		const alert = await findByRole('alert');
 		expect(alert.textContent).toBeTruthy();
 		// Switch should be reverted — still present (not removed from DOM)
-		expect(getByRole('switch', { name: /cache mail on this device/i })).toBeTruthy();
+		expect(getByRole('switch', { name: /cache mail on this device/i })).toBeChecked();
 	});
 });

@@ -358,3 +358,5 @@ agent_oauth_refresh_tokens	COVERED	agent_oauth21.pg	agent_oauth_refresh_tokens: 
 
 # ── V309 Agent Access PendingAgentAction confirmation (#724). ────────────────
 agent_pending_actions	COVERED	agent_pending_actions.pg	agent_pending_actions: Bob''s row is invisible to Alice under setjoin_app	V309 (#724): user_scoped ENABLE+FORCE RLS on app.current_user_id; SET LOCAL ROLE setjoin_app proves cross-tenant SELECT/UPDATE/INSERT denied and empty GUC / divergent mailbox_id GUC return 0 rows.
+
+switch_sidecar_observations	COVERED	admin_switch_readiness.pg	application role cannot read switch sidecar observations	V312 worker-only observations used by the admin readiness reducer.

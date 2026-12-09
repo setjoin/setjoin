@@ -58,7 +58,6 @@ struct World {
     email: String,
     domain: String,
     receipts: Vec<String>,
-    old_identity: Option<bool>,
     old_mode: Option<String>,
     mode: Mode,
     created: Vec<String>,
@@ -71,11 +70,6 @@ impl World {
         let a = fx::account(c, "idfed2-actor").await.unwrap();
         let b = fx::account(c, "idfed2-foreign").await.unwrap();
         let receipts = common::receipt_ids(c).await;
-        let old_identity = c
-            .query_opt("SELECT enabled FROM feature_toggles WHERE key='feature.identity_model_v2'", &[])
-            .await
-            .unwrap()
-            .map(|r| r.get::<_, bool>(0));
         let old_mode = c
             .query_opt("SELECT read_mode FROM identity_sources WHERE provider_key='oidc:idfed2'", &[])
             .await
@@ -86,13 +80,12 @@ impl World {
         c.execute("UPDATE users SET oidc_subject='actor-subject',oidc_issuer=$2 WHERE id=$1", &[&a.user, &idp::ISSUER])
             .await
             .unwrap();
+        c.query_one("SELECT identity_auth_link($1,$1,'oidc',$2,'actor-subject','oidc:idfed2','IDFED2 fixture')", &[&a.user, &idp::ISSUER]).await.unwrap();
         if mode != Mode::Legacy {
-            c.execute("INSERT INTO feature_toggles(key,enabled) VALUES('feature.identity_model_v2',true) ON CONFLICT(key) DO UPDATE SET enabled=true", &[]).await.unwrap();
-            c.query_one("SELECT identity_auth_link($1,$1,'oidc',$2,'actor-subject','oidc:idfed2','IDFED2 fixture')", &[&a.user, &idp::ISSUER]).await.unwrap();
             let read_mode = if mode == Mode::Normalized { "normalized" } else { "shadow" };
             c.execute("UPDATE identity_sources SET read_mode=$1 WHERE provider_key='oidc:idfed2'", &[&read_mode]).await.unwrap();
         }
-        World { env, a, b, email, domain, receipts, old_identity, old_mode, mode, created: Vec::new() }
+        World { env, a, b, email, domain, receipts, old_mode, mode, created: Vec::new() }
     }
     async fn callback(&self, extra: Value) -> (u16, Value, String) {
         let response = request(self.env.gw.addr, "GET", "/auth/oidc/login?provider=idfed2", String::new(), &[]).await.unwrap();
@@ -131,10 +124,6 @@ impl World {
             if let Some(mode) = &self.old_mode {
                 c.execute("UPDATE identity_sources SET read_mode=$1 WHERE provider_key='oidc:idfed2'", &[mode]).await.unwrap();
             }
-            match self.old_identity {
-                Some(old) => c.execute("UPDATE feature_toggles SET enabled=$1 WHERE key='feature.identity_model_v2'", &[&old]).await.unwrap(),
-                None => c.execute("DELETE FROM feature_toggles WHERE key='feature.identity_model_v2'", &[]).await.unwrap(),
-            };
         }
         common::restore_receipts(c, &self.receipts).await;
         c.execute("DELETE FROM identity_match_candidates WHERE candidate_user_id=ANY($1)", &[&vec![self.a.user, self.b.user]]).await.unwrap();

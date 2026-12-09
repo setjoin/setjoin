@@ -180,3 +180,36 @@ describe("recoverable offline artifacts", () => {
     );
   });
 });
+
+it('publishes verified byte references and receipt atomically, including repeated identical parts', async () => {
+  const { DatabaseSync } = await import('node:sqlite');
+  const { MAIL_MIGRATION_MANIFEST } = await import('./migrations');
+  const { publishRecoveryArtifact } = await import('./recovery');
+  const sqlite = new DatabaseSync(':memory:');
+  try {
+    for (const step of MAIL_MIGRATION_MANIFEST.steps) for (const sql of step.statements) sqlite.exec(sql);
+    sqlite.exec('CREATE TABLE oc_recovery_blobs(sha256 TEXT PRIMARY KEY, size INTEGER NOT NULL, ref_count INTEGER NOT NULL DEFAULT 0)');
+    const bridge = {
+      transactionBatch: async (_app: string, statements: readonly import('$lib/native/types').NativeBatchStatement[]) => {
+        sqlite.exec('BEGIN IMMEDIATE');
+        try {
+          for (const statement of statements) sqlite.prepare(statement.sql).run(...(statement.params ?? []) as import('node:sqlite').SQLInputValue[]);
+          sqlite.exec('COMMIT');
+        } catch (error) { sqlite.exec('ROLLBACK'); throw error; }
+        return statements.length;
+      },
+    } satisfies Pick<OfflineDbBridge, "transactionBatch">;
+    const bytes = new Uint8Array([10, 20]);
+    const artifact = input(bytes, bytes);
+    const sources = artifact.sources.map(({ itemId, role, size, sha256 }) => ({itemId, role, size, sha256}));
+    const manifest = {...artifact, sources};
+    const publish = () => publishRecoveryArtifact(bridge, manifest, () => {});
+    await expect(publish()).rejects.toThrow();
+    expect(sqlite.prepare('SELECT COUNT(*) n FROM recovery_artifacts').get()).toEqual({n: 0});
+    sqlite.prepare('INSERT INTO oc_recovery_blobs(sha256,size) VALUES(?,?)').run(digest(bytes), 2);
+    await publish();
+    expect(sqlite.prepare('SELECT ref_count FROM oc_recovery_blobs').get()).toEqual({ref_count: 2});
+    expect(sqlite.prepare('SELECT COUNT(*) n FROM recovery_artifact_items').get()).toEqual({n: 2});
+    expect(sqlite.prepare('SELECT status FROM recovery_artifacts').get()).toEqual({status: 'covered'});
+  } finally { sqlite.close(); }
+});

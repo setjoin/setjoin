@@ -82,9 +82,9 @@ SELECT col_has_check(
 );
 
 SELECT is(
-    (SELECT enabled FROM public.feature_toggles WHERE key = 'feature.identity_model_v2'),
-    FALSE,
-    'identity model v2 is seeded off'
+    public.feature_registry_classify('feature.identity_model_v2'),
+    'unknown',
+    'identity model v2 retired in V311'
 );
 SELECT is(
     (SELECT count(*)::integer FROM public.schema_migrations WHERE version = 153),

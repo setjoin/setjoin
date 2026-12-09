@@ -115,7 +115,6 @@ export interface OfficeAdminState {
 	}>;
 	operations: OfficeAppOperation[];
 	features: {
-		driveHistory: boolean;
 		officeEditing: boolean;
 		officeLocalOpen: boolean;
 		officeManagedDelivery: boolean;
@@ -387,14 +386,13 @@ export function decodeOfficeAdminState(value: unknown): OfficeAdminState {
 		};
 	});
 	const features = object(raw.features, contract, '$.features');
-	exact(features, ['driveHistory', 'officeEditing', 'officeLocalOpen', 'officeManagedDelivery'], contract, '$.features');
+	exact(features, ['officeEditing', 'officeLocalOpen', 'officeManagedDelivery'], contract, '$.features');
 	return {
 		providers: array(raw.providers, contract, '$.providers', decodeProvider),
 		qualifications,
 		health,
 		operations: array(raw.operations, contract, '$.operations', (entry, path) => decodeOperation(entry, contract, path, false)),
 		features: {
-			driveHistory: boolean(features.driveHistory, contract, '$.features.driveHistory'),
 			officeEditing: boolean(features.officeEditing, contract, '$.features.officeEditing'),
 			officeLocalOpen: boolean(features.officeLocalOpen, contract, '$.features.officeLocalOpen'),
 			officeManagedDelivery: boolean(features.officeManagedDelivery, contract, '$.features.officeManagedDelivery')

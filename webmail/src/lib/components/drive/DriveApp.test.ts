@@ -3,7 +3,7 @@ import { fireEvent, render, screen } from '@testing-library/svelte/svelte5';
 import DriveApp from './DriveApp.svelte';
 
 const h = vi.hoisted(() => ({
-	listSpaces: vi.fn(), tree: vi.fn(), listVersions: vi.fn(), changes: vi.fn(), createSpace: vi.fn(), createNode: vi.fn(),
+	listSpaces: vi.fn(), tree: vi.fn(), changesPage: vi.fn(), treePage: vi.fn(), listVersions: vi.fn(), changes: vi.fn(), createSpace: vi.fn(), createNode: vi.fn(),
 	renameNode: vi.fn(), trashNode: vi.fn(), restoreNode: vi.fn(), destroyNode: vi.fn(), spaceAsOf: vi.fn(),
 	fetchVersionContent: vi.fn(), searchNodes: vi.fn(), listBranches: vi.fn(), lockFile: vi.fn(), unlockFile: vi.fn(),
 	watch: vi.fn(), unwatch: vi.fn(), loadWatches: vi.fn(), showToast: vi.fn(), subscribeEvent: vi.fn(),
@@ -12,7 +12,7 @@ const h = vi.hoisted(() => ({
 
 vi.mock('$lib/drive/api', async () => ({
 	...(await vi.importActual<typeof import('$lib/drive/api')>('$lib/drive/api')),
-	listSpaces: h.listSpaces, tree: h.tree, listVersions: h.listVersions, changes: h.changes,
+	listSpaces: h.listSpaces, tree: h.tree, changesPage: h.changesPage, treePage: h.treePage, listVersions: h.listVersions, changes: h.changes,
 	createSpace: h.createSpace, createNode: h.createNode, renameNode: h.renameNode, trashNode: h.trashNode,
 	restoreNode: h.restoreNode, destroyNode: h.destroyNode, spaceAsOf: h.spaceAsOf,
 	fetchVersionContent: h.fetchVersionContent, searchNodes: h.searchNodes, listBranches: h.listBranches,
@@ -53,6 +53,58 @@ describe('DriveApp', () => {
 		h.subscribeEvent.mockImplementation((_type, handler) => { h.watchHandler = handler; return vi.fn(); });
 	});
 	afterEach(() => vi.useRealTimers());
+
+	it('continues ACL-filtered changes pages and installs one complete folder snapshot on a coordinator wakeup', async () => {
+		const { getWebmailSyncCoordinator } = await import('$lib/sync/webmail/runtime.svelte');
+		const view = render(DriveApp);
+		await vi.waitFor(() => expect(screen.getByText('Roadmap.docx')).toBeTruthy());
+		h.changesPage.mockResolvedValueOnce({ changed: [], newState: 65, hasMore: true, bytes: 90 })
+			.mockResolvedValueOnce({ changed: [{seq: 66}], newState: 66, hasMore: false, bytes: 110 });
+		const second = Promise.withResolvers<{nodes: typeof file[]; hasMore: boolean; head: number; bytes: number}>();
+		h.treePage.mockResolvedValueOnce({nodes: [{...file, id: 20, name: 'first part'}], hasMore: true, head: 66, bytes: 150})
+			.mockImplementationOnce(() => second.promise);
+		const coordinator = getWebmailSyncCoordinator('member');
+		coordinator.handleWakeup({scopeKind: 'space', scopeId: '7', seq: 66});
+		try {
+			await vi.waitFor(() => expect(h.treePage).toHaveBeenCalledTimes(2));
+			expect(h.changesPage.mock.calls[1][1]).toBe(65);
+			expect(screen.queryByText('first part')).toBeNull();
+			second.resolve({nodes: [{...file, id: 21, name: 'second part'}], hasMore: false, head: 66, bytes: 160});
+			await coordinator.flush();
+			await vi.waitFor(() => expect(screen.getByText('second part')).toBeTruthy());
+			expect(screen.getByText('first part')).toBeTruthy();
+			expect(screen.queryByText('Roadmap.docx')).toBeNull();
+			expect(h.changes).not.toHaveBeenCalled();
+		} finally { await view.unmount(); }
+	});
+
+	it('aborts an active listing on critical activity and discards the late folder response', async () => {
+		const { getWebmailSyncCoordinator } = await import('$lib/sync/webmail/runtime.svelte');
+		const { getSharedCriticalActivity } = await import('$lib/offline/criticalScope');
+		const view = render(DriveApp);
+		await vi.waitFor(() => expect(screen.getByText('Roadmap.docx')).toBeTruthy());
+		const late = Promise.withResolvers<{nodes: typeof file[]; head: number; hasMore: boolean; bytes: number}>();
+		h.changesPage.mockResolvedValue({changed: [{seq: 8}], newState: 8, hasMore: false, bytes: 60});
+		h.treePage.mockImplementationOnce(() => late.promise)
+			.mockResolvedValue({nodes: [{...file, name: 'resumed folder'}], head: 8, hasMore: false, bytes: 80});
+		const coord = getWebmailSyncCoordinator('member');
+		coord.handleWakeup({scopeKind: 'space', scopeId: '7', seq: 8});
+		await vi.waitFor(() => expect(h.treePage).toHaveBeenCalledOnce());
+		const signal = h.treePage.mock.calls[0][5] as AbortSignal;
+		const critical = getSharedCriticalActivity().begin();
+		try {
+			expect(signal.aborted).toBe(true);
+			late.resolve({nodes: [{...file, name: 'late result'}], head: 8, hasMore: false, bytes: 80});
+			await coord.flush();
+			expect(screen.queryByText('late result')).toBeNull();
+			expect(coord.getState('drive-online:7', {kind:'space',id:'7'})?.lastAppliedSeq).toBe(0);
+		} finally { critical.end(); }
+		try {
+			await coord.flush();
+			await vi.waitFor(() => expect(screen.getByText('resumed folder')).toBeTruthy());
+			expect(h.changes).not.toHaveBeenCalled();
+		} finally { await view.unmount(); }
+	});
 
 	it('loads a writable space and performs folder, rename, trash, and watch journeys', async () => {
 		render(DriveApp);

@@ -1,6 +1,7 @@
 -- Enroll one migration terminal fact in the same transaction as its status
 -- transition. The target mailbox is accepted only when database ownership binds
 -- it to the job user; otherwise the fact deliberately falls back to user audience.
+-- audit: EXEMPT internal webhook outbox publication helper invoked inside owning audited mutation
 CREATE OR REPLACE FUNCTION webhook_migration_terminal_publish(
   p_job_id bigint,
   p_event_type text
@@ -16,10 +17,6 @@ BEGIN
   IF p_event_type NOT IN ('migration.completed','migration.failed') THEN
     RAISE EXCEPTION 'unsupported migration webhook event type'
       USING ERRCODE='BZ301';
-  END IF;
-  IF NOT COALESCE((SELECT enabled FROM feature_toggles
-                    WHERE key='feature.webhook_publication_outbox'),false) THEN
-    RETURN false;
   END IF;
 
   SELECT j.user_id,j.target_mailbox_id,j.status

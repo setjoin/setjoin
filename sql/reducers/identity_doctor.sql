@@ -1,3 +1,4 @@
+-- audit: READ_ONLY
 CREATE OR REPLACE FUNCTION identity_doctor(
     p_expected_schema_version INTEGER,
     p_worker_dsn_ready BOOLEAN,
@@ -162,12 +163,9 @@ BEGIN
             'name','feature_flags_safe','severity','info',
             'passed',TRUE,
             'facts',jsonb_build_object(
-                'identityModelV2',COALESCE((SELECT enabled FROM public.feature_toggles
-                    WHERE key='feature.identity_model_v2'),FALSE),
-                'normalizedReads',COALESCE((SELECT enabled FROM public.feature_toggles
-                    WHERE key='feature.identity_normalized_reads'),FALSE),
-                'transitions',COALESCE((SELECT enabled FROM public.feature_toggles
-                    WHERE key='feature.identity_transitions'),FALSE)
+                'identityModelV2',TRUE,
+                'normalizedReads',TRUE,
+                'transitions',TRUE
             ),
             'nextAction','none'
         )

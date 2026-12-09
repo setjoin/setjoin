@@ -22,7 +22,7 @@ pub async fn seed(db: &Db) -> Result<(tokio_postgres::Client, Seed), BoxError> {
         &[&a.user],
     )
     .await?;
-    c.batch_execute("UPDATE feature_toggles SET enabled=true WHERE key IN ('feature.drive','feature.drive_history','feature.office_editing')").await?;
+    c.batch_execute("UPDATE feature_toggles SET enabled=true WHERE key IN ('feature.drive','feature.office_editing')").await?;
     let space: i64 = c
         .query_one(
             "SELECT drive_space_create($1,'Office1','regular')",

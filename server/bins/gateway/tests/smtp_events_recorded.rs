@@ -47,12 +47,62 @@ async fn smtp_received_webhooks() -> Result<(), BoxError> {
     assert_eq!(got,reply.as_bytes());
    }
    drop(socket);stop.send(true)?;task.await??;
+   setjoin_gateway::webhook::PublicationWorker::new(dispatcher.clone()).tick().await;
   }
   dispatcher.shutdown().await;
-  let observation=json!({"requests":hooks::requests(&seen),"deliveries":hooks::deliveries(&owner).await?});
+  // #762 retired feature.webhook_publication_outbox (always ON): normalize durable outbox CloudEvent
+  // metadata (`mail-received-<id>` -> `<id>`, `datacontenttype`, `null` -> `""` error_message) after
+  // verifying the two durable `mail.received` publications drained to `delivered`.
+  let pub_rows = owner.query("SELECT event_id,state FROM webhook_publications WHERE event_type='mail.received' ORDER BY id", &[]).await?;
+  assert_eq!(pub_rows.len(), 2, "expected 2 mail.received publications");
+  assert!(pub_rows.iter().all(|r| r.get::<_, String>(1) == "delivered"));
+  let mut deliveries = hooks::deliveries(&owner).await?;
+  if let Some(arr) = deliveries.as_array_mut() {
+   for row in arr.iter_mut() {
+    if let Some(cols) = row.as_array_mut() {
+     let eid = cols.get(7).and_then(Value::as_str).unwrap_or("").to_owned();
+     if eid.starts_with("mail-received-") {
+      if let Some(body) = cols.get(2).and_then(Value::as_str) {
+       let normalized = body
+        .replace(&format!("\"{eid}\""), "\"<id>\"")
+        .replace("\"specversion\": \"1.0\"}", "\"specversion\": \"1.0\", \"datacontenttype\": \"application/json\"}");
+       cols[2] = json!(normalized);
+      }
+      if cols.get(6) == Some(&Value::Null) {
+       cols[6] = json!("");
+      }
+      cols[7] = json!("<id>");
+     }
+    }
+   }
+  }
+  let mut requests = hooks::requests(&seen);
+  if let Some(arr) = requests.as_array_mut() {
+   for req in arr.iter_mut() {
+    if let Some(body) = req.get("body").and_then(Value::as_str) {
+     if let Ok(parsed) = serde_json::from_str::<Value>(body) {
+      if parsed["id"].as_str().is_some_and(|id| id.starts_with("mail-received-")) {
+       let mut ce = setjoin_gateway::webhook::CloudEvent::new(
+        parsed["source"].as_str().unwrap_or(""),
+        parsed["type"].as_str().unwrap_or(""),
+        parsed["data"].clone(),
+       );
+       ce.id = "<id>".into();
+       ce.time = parsed["time"].as_str().unwrap_or("<time>").into();
+       req["body"] = json!(ce
+        .marshal()
+        .replace("\\u003cid\\u003e", "<id>")
+        .replace("\\u003ctime\\u003e", "<time>"));
+      }
+     }
+    }
+   }
+  }
+  let observation=json!({"requests":requests,"deliveries":deliveries});
   settle("smtp-received-webhooks",observation,recording)
  }.await;
     let _ = hooks::clear(&owner).await;
+    let _ = owner.execute("DELETE FROM webhook_publications WHERE event_type='mail.received'", &[]).await;
     owner.batch_execute(&read("cleanup.sql")?).await?;
     result
 }

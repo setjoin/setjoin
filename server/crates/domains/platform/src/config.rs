@@ -9,7 +9,7 @@ use setjoin_pg::{CommandOutcome, StatementFailure};
 pub const REDACTED: &str = "[ENCRYPTED]";
 
 /// Go's `allowedConfigKeys`: the keys the admin API may write.
-pub const WRITABLE: [&str; 18] = [
+pub const WRITABLE: [&str; 17] = [
     "identity_source",
     "deleted_items_purge_days",
     "spam_purge_days",
@@ -27,7 +27,6 @@ pub const WRITABLE: [&str; 18] = [
     "worm_retention_days",
     "worm_mode",
     "worm_legal_hold_enabled",
-    "apps_caps_strict",
 ];
 
 /// Go's `isSecretConfigKey`: named bearer credentials and the `_enc` suffix.
@@ -38,7 +37,7 @@ pub fn is_secret_key(key: &str) -> bool {
 /// Go's `validConfigValue`: boolean keys admit the JSON strings `1|true|0|false` in any case
 /// and JSON booleans; every other writable key is unconstrained.
 pub fn valid_value(key: &str, raw: &str) -> bool {
-    if key != "apps_caps_strict" {
+    if key != "worm_legal_hold_enabled" {
         return true;
     }
     match serde_json::from_str::<Value>(raw) {

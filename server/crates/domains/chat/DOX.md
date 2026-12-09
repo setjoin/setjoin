@@ -78,6 +78,14 @@ Part B's HTTP case table and recording environment: [case contract](../../../tes
 well as the mailbox GUC (#269); Chat's user identity remains independent of
 its primary mailbox. Never use a worker credential for end-user reducer calls.
 
+The coordinator opts into bounded message replay with `limit` (1–64) and `maxBytes` (3–2097152)
+on `GET /api/chat/channels/{id}/messages/since`. The body contains an ascending prefix of visible
+rows. `X-Setjoin-Chat-More: 1` limits the cursor to the last returned row or the input cursor for
+an oversized first row. The final page carries the same-snapshot high-water mark, including guest-hidden
+changes. Supplying both budgets on the latest `/messages` list requests a newest-first root snapshot.
+Older roots outside that window remain available through ordinary history pagination.
+Unpaged callers retain their existing array and high-water response.
+
 ## Part B worker ownership (#268)
 
 `chat-unfurl-reap` runs hourly without an immediate startup tick. Frozen Go's

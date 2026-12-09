@@ -1,3 +1,4 @@
+-- audit: MUST
 CREATE OR REPLACE FUNCTION mail_work_sla_policy_set(
   p_mailbox_id bigint,
   p_actor_user_id bigint,
@@ -15,9 +16,6 @@ SET search_path=pg_catalog,public AS $$
 DECLARE v_existing mail_work_operations%ROWTYPE; v_current mail_work_sla_policies%ROWTYPE;
   v_result jsonb; v_before jsonb; v_policy jsonb;
 BEGIN
-  IF NOT COALESCE((SELECT enabled FROM feature_toggles WHERE key='feature.shared_mail_work'),false) THEN
-    RAISE EXCEPTION 'shared mail work is disabled' USING ERRCODE='BZ300';
-  END IF;
   IF p_operation_id IS NULL OR p_expected_generation<0 OR p_timezone IS NULL
      OR octet_length(p_timezone) NOT BETWEEN 1 AND 64 OR p_weekday_mask NOT BETWEEN 1 AND 127
      OR p_workday_start IS NULL OR p_workday_end IS NULL OR p_workday_start>=p_workday_end

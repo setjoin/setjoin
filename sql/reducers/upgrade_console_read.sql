@@ -1,3 +1,4 @@
+-- audit: READ_ONLY
 CREATE OR REPLACE FUNCTION upgrade_console_read(
     p_actor BIGINT
 ) RETURNS JSONB
@@ -13,10 +14,8 @@ BEGIN
     RETURN jsonb_build_object(
         'schemaVersion',1,
         'flags',jsonb_build_object(
-            'catalog',COALESCE((SELECT enabled FROM feature_toggles
-                WHERE key='feature.transactional_upgrades_catalog'),false),
-            'execution',COALESCE((SELECT enabled FROM feature_toggles
-                WHERE key='feature.transactional_upgrades_execution'),false)
+            'catalog',true,
+            'execution',true
         ),
         'releases',COALESCE((
             SELECT jsonb_agg(jsonb_build_object(
@@ -51,6 +50,7 @@ SELECT apply_upgrade_ownership(
     'upgrade_console_read(bigint)'::regprocedure,true,false
 );
 
+-- audit: READ_ONLY
 CREATE OR REPLACE FUNCTION upgrade_intent_diagnostics(
     p_actor BIGINT,
     p_intent_id BIGINT
