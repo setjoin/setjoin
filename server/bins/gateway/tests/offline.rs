@@ -243,9 +243,12 @@ async fn put_admin_offline_enabled_returns_410_retired() -> Result<(), common::B
         .await?;
 
     let app_dsn = db.app.as_deref().unwrap_or(&db.dsn);
+    let exec = setjoin_pg::AppPool::from_dsn(app_dsn, 2)?;
+    let worker = setjoin_pg::WorkerPool::from_dsn(db.worker_dsn(), 2)?;
     let route = setjoin_gateway::offline::OfflineRoute {
-        worker: setjoin_pg::ScopedExecutor::from_dsn(&db.dsn, 2).map_err(|e| e.0)?,
-        exec: setjoin_pg::ScopedExecutor::from_dsn(app_dsn, 2).map_err(|e| e.0)?,
+        tx_factory: common::tx_factory_with(&exec, &worker),
+        exec,
+        worker,
         keys: std::sync::Arc::new(common::recovery_keys()),
         issuer: "mailserver".into(),
     };

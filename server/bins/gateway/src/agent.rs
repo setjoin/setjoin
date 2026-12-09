@@ -44,12 +44,13 @@ use setjoin_agent::{
 use setjoin_authz::{
     auth_authority::AuthAuthority,
     policy_gate::{
-        DenylistView, GateCredential, GateDenial, GateRequest, PolicyGate, ProtocolSurface,
+        AuthKind, GateAdmission, GateCredential, GateDenial, GateRequest, PolicyGate,
+        ProtocolSurface,
     },
     token::KeySource,
 };
 use setjoin_contracts::ids::ActorId;
-use setjoin_pg::ScopedExecutor;
+use setjoin_pg::{AppPool, WorkerPool};
 use std::sync::{Arc, OnceLock};
 
 const MAX_BODY_BYTES: usize = 1 << 20;
@@ -65,12 +66,13 @@ fn shared_cimd_client() -> Result<Arc<CimdClient>, String> {
 }
 
 pub struct AgentRoute<K: KeySource + 'static> {
-    pub exec: ScopedExecutor,
-    pub worker: ScopedExecutor,
+    pub exec: AppPool,
+    pub worker: WorkerPool,
+    pub tx_factory: setjoin_authz::principals::TxFactory,
     pub keys: Arc<K>,
     pub issuer: String,
     pub production: bool,
-    pub denylist: Option<Arc<crate::workers::SessionDenylist>>,
+    pub policy_gate: Arc<PolicyGate<K>>,
     pub auth_authority: Option<Arc<dyn AuthAuthority>>,
     pub drive_store: Option<Arc<crate::recovery_worker::S3Store>>,
 }
@@ -140,22 +142,6 @@ impl DriveBlobWriter for GatewayDriveBlobReader {
     }
 }
 
-struct AgentDenylistBridge(Arc<crate::workers::SessionDenylist>);
-
-impl DenylistView for AgentDenylistBridge {
-    fn loaded(&self) -> bool {
-        self.0.loaded()
-    }
-    fn is_revoked(&self, user_id: i64, jti: &str, family: &str, issued_at: i64) -> bool {
-        self.0.is_revoked(
-            user_id,
-            jti,
-            family,
-            jiff::Timestamp::from_second(issued_at).unwrap_or(jiff::Timestamp::UNIX_EPOCH),
-        )
-    }
-}
-
 fn is_agent_surface_path(path: &str) -> bool {
     path == "/mcp"
         || path == "/api/v1/agent/me"
@@ -178,6 +164,10 @@ fn is_public_oauth_or_discovery_path(path: &str) -> bool {
 }
 
 impl<K: KeySource + 'static> Intercept for AgentRoute<K> {
+    fn owns_policy_gate(&self, req: &Request<Body>) -> bool {
+        is_agent_surface_path(req.uri().path())
+    }
+
     fn skips_outer_guest_belt(&self, req: &Request<Body>) -> bool {
         let p = req.uri().path();
         is_agent_surface_path(p) || is_public_oauth_or_discovery_path(p)
@@ -253,10 +243,11 @@ impl<K: KeySource + 'static> Intercept for AgentRoute<K> {
     fn handle(&self, mut req: Request<Body>, ctx: RequestContext) -> BoxFuture<Response<Body>> {
         let exec = self.exec.clone();
         let worker = self.worker.clone();
+        let tx = self.tx_factory.clone();
         let keys = self.keys.clone();
         let issuer = self.issuer.clone();
         let production = self.production;
-        let denylist = self.denylist.clone();
+        let gate = self.policy_gate.clone();
         let auth_authority = self.auth_authority.clone();
         let drive_store = self.drive_store.clone();
 
@@ -268,12 +259,9 @@ impl<K: KeySource + 'static> Intercept for AgentRoute<K> {
 
             if is_agent_surface_path(&path) {
                 return handle_agent_surface(
-                    exec,
-                    worker,
-                    keys,
-                    issuer,
+                    tx,
+                    gate,
                     production,
-                    denylist,
                     drive_store,
                     req,
                     ctx,
@@ -292,15 +280,8 @@ impl<K: KeySource + 'static> Intercept for AgentRoute<K> {
                     | "/.well-known/oauth-authorization-server/api/v1/agent/oauth"
             ) && matches!(method, Method::GET | Method::HEAD)
             {
-                return handle_oauth_discovery(
-                    &exec,
-                    &worker,
-                    &path,
-                    &method,
-                    &origin,
-                    ctx.identity.proto,
-                )
-                .await;
+                return handle_oauth_discovery(tx, &path, &method, &origin, ctx.identity.proto)
+                    .await;
             }
 
             if path == "/api/v1/agent/oauth/register" && method == Method::POST {
@@ -314,16 +295,115 @@ impl<K: KeySource + 'static> Intercept for AgentRoute<K> {
             }
 
             if path == "/api/v1/agent/oauth/token" && method == Method::POST {
-                return handle_oauth_token(
-                    exec,
-                    worker,
-                    auth_authority,
-                    req,
-                    ctx,
-                    &client_ip,
-                    &origin,
-                )
-                .await;
+                return handle_oauth_token(tx, auth_authority, req, ctx, &client_ip, &origin).await;
+            }
+
+            if let Some(action_id) = path.strip_prefix("/api/v1/agent/confirm/") {
+                if !action_id.is_empty() && !action_id.contains('/') {
+                    let Some(admission) =
+                        req.extensions_mut().remove::<GateAdmission>().filter(|a| {
+                            a.surface() == ProtocolSurface::Http
+                                && a.auth_kind() == AuthKind::JwtBearer
+                        })
+                    else {
+                        return json_error(
+                            401,
+                            "unauthorized",
+                            "Human session required",
+                            &path,
+                            ctx.identity.proto,
+                        );
+                    };
+                    if admission.is_guest() {
+                        return json_error(
+                            403,
+                            "guest_refused",
+                            "Guests cannot manage agent grants",
+                            &path,
+                            ctx.identity.proto,
+                        );
+                    }
+                    if matches!(method, Method::GET | Method::HEAD) {
+                        return match setjoin_agent::actions::confirm_preview(
+                            &tx, &gate, &admission, action_id,
+                        )
+                        .await
+                        {
+                            Ok(resp) => json_ok(200, &resp, ctx.identity.proto),
+                            Err(e) => map_agent_error(e, &path, ctx.identity.proto),
+                        };
+                    }
+                    if method == Method::POST {
+                        let payload: AgentConfirmDecisionRequest =
+                            match read_agent_json(&mut req, &path, ctx.identity.proto).await {
+                                Ok(p) => p,
+                                Err(resp) => return resp,
+                            };
+                        let outcome = match setjoin_agent::actions::confirm_decide(
+                            &tx,
+                            &gate,
+                            &admission,
+                            action_id,
+                            &payload.decision,
+                            payload.reason.as_deref(),
+                            &client_ip,
+                        )
+                        .await
+                        {
+                            Ok(setjoin_agent::actions::ConfirmExecution::Done(outcome)) => {
+                                Ok(outcome)
+                            }
+                            Ok(
+                                setjoin_agent::actions::ConfirmExecution::ExecuteMailSendWorker {
+                                    action_id: clean_id,
+                                    submit_cap,
+                                },
+                            ) => {
+                                worker_claim_and_execute_mail_send(
+                                    &worker,
+                                    &submit_cap,
+                                    &clean_id,
+                                    &client_ip,
+                                )
+                                .await
+                            }
+                            Err(e) => Err(e),
+                        };
+                        return match outcome {
+                            Ok(outcome) => {
+                                if let (Some(imip_val), Some(store)) =
+                                    (outcome.imip_payload.as_ref(), drive_store.clone())
+                                {
+                                    if let Ok(imip_str) = serde_json::to_string(imip_val) {
+                                        if let Some(imip) =
+                                            crate::jmap::family::calendar_event::build_invite_imip(
+                                                &imip_str,
+                                            )
+                                        {
+                                            crate::jmap::imip::spawn(
+                                                tx.clone(),
+                                                store,
+                                                admission.actor(),
+                                                admission.user_id(),
+                                                "CalendarEvent/set",
+                                                imip,
+                                            );
+                                        }
+                                    }
+                                }
+                                json_ok(200, &outcome.response, ctx.identity.proto)
+                            }
+                            Err(e) => map_agent_error(e, &path, ctx.identity.proto),
+                        };
+                    }
+                    return json_error(
+                        405,
+                        "method_not_allowed",
+                        "Method not allowed",
+                        &path,
+                        ctx.identity.proto,
+                    );
+                }
             }
 
             // Human management & OAuth authorize endpoints MUST authenticate
@@ -344,17 +424,6 @@ impl<K: KeySource + 'static> Intercept for AgentRoute<K> {
                     ctx.identity.proto,
                 );
             }
-            let Some(tx) =
-                crate::policy_composition::tx_factory_from_executors(&exec, Some(&worker))
-            else {
-                return json_error(
-                    503,
-                    "unavailable",
-                    "Database unavailable",
-                    &path,
-                    ctx.identity.proto,
-                );
-            };
             let Ok(user) = tx.mint_user_from_authorized(&auth, &client_ip).await else {
                 return json_error(
                     500,
@@ -511,167 +580,18 @@ impl<K: KeySource + 'static> Intercept for AgentRoute<K> {
                 };
             }
 
-            if let Some(action_id) = path.strip_prefix("/api/v1/agent/confirm/") {
-                if !action_id.is_empty() && !action_id.contains('/') {
-                    let from_cookie = !req.headers().contains_key(AUTHORIZATION);
-                    let Some(raw_token) = setjoin_authz::token::extract(req.headers()) else {
-                        return json_error(
-                            401,
-                            "unauthorized",
-                            "Human session required",
-                            &path,
-                            ctx.identity.proto,
-                        );
-                    };
-                    let mut gate = PolicyGate::new(exec.clone(), keys.clone(), issuer.clone())
-                        .with_tx_factory(tx.clone());
-                    if let Some(dl) = denylist.clone() {
-                        gate = gate.with_denylist(Arc::new(AgentDenylistBridge(dl)));
-                    }
-                    let allowed_host = req
-                        .headers()
-                        .get(hyper::header::HOST)
-                        .and_then(|v| v.to_str().ok())
-                        .map(|h| h.split(':').next().unwrap_or(h).trim())
-                        .unwrap_or("");
-                    let ua = req
-                        .headers()
-                        .get(hyper::header::USER_AGENT)
-                        .and_then(|v| v.to_str().ok())
-                        .unwrap_or("");
-                    let gate_req = GateRequest {
-                        surface: ProtocolSurface::Http,
-                        credential: GateCredential::Jwt {
-                            token: &raw_token,
-                            from_cookie,
-                        },
-                        client_ip: ctx.identity.client_ip,
-                        user_agent: ua,
-                        scheme: ctx.identity.proto,
-                        method: method.as_str(),
-                        path: &path,
-                        headers: Some(req.headers()),
-                        body: b"",
-                        tls_active: ctx.identity.proto == "https" || !production,
-                        require_tls: production,
-                        production,
-                        allowed_origin_host: allowed_host,
-                        required_app: None,
-                        drive_path: false,
-                        now_secs: None,
-                    };
-                    let admission = match gate.admit(&gate_req).await {
-                        Ok(adm) => adm,
-                        Err(denial) => {
-                            return map_gate_denial(
-                                denial,
-                                &path,
-                                ctx.identity.proto,
-                                &origin,
-                                false,
-                            );
-                        }
-                    };
-                    if matches!(method, Method::GET | Method::HEAD) {
-                        return match setjoin_agent::actions::confirm_preview(
-                            &tx, &gate, &admission, action_id,
-                        )
-                        .await
-                        {
-                            Ok(resp) => json_ok(200, &resp, ctx.identity.proto),
-                            Err(e) => map_agent_error(e, &path, ctx.identity.proto),
-                        };
-                    }
-                    if method == Method::POST {
-                        let payload: AgentConfirmDecisionRequest =
-                            match read_agent_json(&mut req, &path, ctx.identity.proto).await {
-                                Ok(p) => p,
-                                Err(resp) => return resp,
-                            };
-                        let outcome = match setjoin_agent::actions::confirm_decide(
-                            &tx,
-                            &gate,
-                            &admission,
-                            action_id,
-                            &payload.decision,
-                            payload.reason.as_deref(),
-                            &client_ip,
-                        )
-                        .await
-                        {
-                            Ok(setjoin_agent::actions::ConfirmExecution::Done(outcome)) => {
-                                Ok(outcome)
-                            }
-                            Ok(
-                                setjoin_agent::actions::ConfirmExecution::ExecuteMailSendWorker {
-                                    action_id: clean_id,
-                                    submit_cap,
-                                },
-                            ) => {
-                                worker_claim_and_execute_mail_send(
-                                    &worker,
-                                    &submit_cap,
-                                    &clean_id,
-                                    &client_ip,
-                                )
-                                .await
-                            }
-                            Err(e) => Err(e),
-                        };
-                        return match outcome {
-                            Ok(outcome) => {
-                                if let (Some(imip_val), Some(store)) =
-                                    (outcome.imip_payload.as_ref(), drive_store.clone())
-                                {
-                                    if let Ok(imip_str) = serde_json::to_string(imip_val) {
-                                        if let Some(imip) =
-                                            crate::jmap::family::calendar_event::build_invite_imip(
-                                                &imip_str,
-                                            )
-                                        {
-                                            crate::jmap::imip::spawn(
-                                                exec.clone(),
-                                                store,
-                                                admission.actor(),
-                                                admission.user_id(),
-                                                "CalendarEvent/set",
-                                                imip,
-                                            );
-                                        }
-                                    }
-                                }
-                                json_ok(200, &outcome.response, ctx.identity.proto)
-                            }
-                            Err(e) => map_agent_error(e, &path, ctx.identity.proto),
-                        };
-                    }
-                    return json_error(
-                        405,
-                        "method_not_allowed",
-                        "Method not allowed",
-                        &path,
-                        ctx.identity.proto,
-                    );
-                }
-            }
-
             json_error(404, "not_found", "Not found", &path, ctx.identity.proto)
         })
     }
 }
 
 async fn worker_claim_and_execute_mail_send(
-    worker: &ScopedExecutor,
+    worker: &WorkerPool,
     submit_cap: &setjoin_authz::principals::SubmitCapability,
     action_id: &str,
     client_ip: &str,
 ) -> Result<setjoin_agent::actions::ConfirmDecisionOutcome, AgentError> {
-    let Some(pool) = worker.try_worker_pool() else {
-        return Err(AgentError::Unavailable(
-            "worker database unavailable".into(),
-        ));
-    };
-    let mut wtx = pool
+    let mut wtx = worker
         .begin_read_write()
         .await
         .map_err(AgentError::from_failure)?;
@@ -701,16 +621,12 @@ async fn worker_claim_and_execute_mail_send(
 }
 
 async fn handle_oauth_discovery(
-    exec: &ScopedExecutor,
-    worker: &ScopedExecutor,
+    tx: setjoin_authz::principals::TxFactory,
     path: &str,
     method: &Method,
     origin: &str,
     proto: &'static str,
 ) -> Response<Body> {
-    let Some(tx) = crate::policy_composition::tx_factory_from_executors(exec, Some(worker)) else {
-        return json_error(503, "unavailable", "Database unavailable", path, proto);
-    };
     match setjoin_agent::is_feature_enabled(&tx).await {
         Ok(true) => {}
         Ok(false) => {
@@ -1041,8 +957,7 @@ fn parse_authorize_post_params(
 }
 
 async fn handle_oauth_token(
-    exec: ScopedExecutor,
-    worker: ScopedExecutor,
+    tx: setjoin_authz::principals::TxFactory,
     auth_authority: Option<Arc<dyn AuthAuthority>>,
     mut req: Request<Body>,
     ctx: RequestContext,
@@ -1050,10 +965,6 @@ async fn handle_oauth_token(
     origin: &str,
 ) -> Response<Body> {
     let proto = ctx.identity.proto;
-    let Some(tx) = crate::policy_composition::tx_factory_from_executors(&exec, Some(&worker))
-    else {
-        return oauth_error_response(OAuthError::server_error("Database unavailable"), proto);
-    };
     let Some(authority) = auth_authority else {
         return oauth_error_response(
             OAuthError::server_error("auth authority unavailable for agent token issuance"),
@@ -1279,12 +1190,9 @@ fn parse_token_pairs(
 
 #[allow(clippy::too_many_arguments)]
 async fn handle_agent_surface<K: KeySource + 'static>(
-    exec: ScopedExecutor,
-    worker: ScopedExecutor,
-    keys: Arc<K>,
-    issuer: String,
+    tx: setjoin_authz::principals::TxFactory,
+    gate: Arc<PolicyGate<K>>,
     production: bool,
-    denylist: Option<Arc<crate::workers::SessionDenylist>>,
     drive_store: Option<Arc<crate::recovery_worker::S3Store>>,
     mut req: Request<Body>,
     ctx: RequestContext,
@@ -1293,21 +1201,6 @@ async fn handle_agent_surface<K: KeySource + 'static>(
     client_ip: &str,
     origin: &str,
 ) -> Response<Body> {
-    let Some(tx) = crate::policy_composition::tx_factory_from_executors(&exec, Some(&worker))
-    else {
-        return json_error(
-            503,
-            "unavailable",
-            "Database unavailable",
-            path,
-            ctx.identity.proto,
-        );
-    };
-    let mut gate = PolicyGate::new(exec, keys, issuer).with_tx_factory(tx.clone());
-    if let Some(dl) = denylist {
-        gate = gate.with_denylist(Arc::new(AgentDenylistBridge(dl)));
-    }
-
     let raw_token = extract_bearer_token(req.headers()).unwrap_or("");
     let expected_resource = canonical_mcp_resource(origin);
     let credential = if raw_token.is_empty() || raw_token.starts_with("sja_") {
@@ -1334,7 +1227,7 @@ async fn handle_agent_surface<K: KeySource + 'static>(
         method: method.as_str(),
         path,
         headers: Some(req.headers()),
-        body: b"",
+        body: None,
         tls_active: ctx.identity.proto == "https" || !production,
         require_tls: production,
         production,
@@ -2174,5 +2067,120 @@ mod tests {
         assert_eq!(v["status"], 403);
         assert_eq!(v["detail"], "step_up_required");
         assert_eq!(v["instance"], "/api/v1/agent/grants");
+    }
+
+    #[tokio::test]
+    async fn agent_route_traits_and_confirm_denials_cover_handlers() {
+        use crate::Intercept;
+        struct NoKeys;
+        impl KeySource for NoKeys {
+            async fn key(&self, _kid: &str) -> Option<setjoin_authz::token::VerifyingKey> {
+                None
+            }
+        }
+        let exec = AppPool::from_dsn("postgres://u:p@127.0.0.1:1/db?connect_timeout=1", 1).unwrap();
+        let worker = WorkerPool::from_dsn("postgres://u:p@127.0.0.1:1/db?connect_timeout=1", 1).unwrap();
+        let tx_factory = setjoin_authz::principals::TxFactory::without_listener(exec.clone(), None);
+        let keys = Arc::new(NoKeys);
+        let policy_gate = Arc::new(PolicyGate::from_tx_factory(tx_factory.clone(), keys.clone(), "https://iss.test"));
+        let route = AgentRoute {
+            exec,
+            worker,
+            tx_factory,
+            keys,
+            issuer: "https://iss.test".into(),
+            production: false,
+            policy_gate,
+            auth_authority: None,
+            drive_store: None,
+        };
+
+
+        let empty_body = || http_body_util::Empty::<bytes::Bytes>::new().map_err(|n| match n {}).boxed();
+        let req_mcp = Request::post("/mcp").body(empty_body()).unwrap();
+        assert!(route.owns_policy_gate(&req_mcp));
+        assert!(route.skips_outer_guest_belt(&req_mcp));
+        assert!(!route.requires_session(&req_mcp));
+        assert!(route.matches(&req_mcp));
+
+        let ctx = RequestContext {
+            identity: crate::ClientIdentity {
+                client_ip: "127.0.0.1".parse().unwrap(),
+                proto: "https",
+            },
+            upstream: crate::proxy::Upstream::disabled(),
+        };
+        // /api/v1/agent/confirm/act-1 without GateAdmission fails closed with 401
+        let req_confirm = Request::post("/api/v1/agent/confirm/act-1")
+            .body(empty_body())
+            .unwrap();
+        let resp = route.handle(req_confirm, ctx.clone()).await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        // /mcp without live DB fails closed via handle_agent_surface (503/403)
+        let resp_mcp = route.handle(req_mcp, ctx).await;
+        assert!(resp_mcp.status().as_u16() >= 400);
+    }
+
+    #[tokio::test]
+    async fn oauth_discovery_register_token_and_surface_routes_fail_closed_or_reply() {
+        use crate::Intercept;
+        struct NoKeys;
+        impl KeySource for NoKeys {
+            async fn key(&self, _kid: &str) -> Option<setjoin_authz::token::VerifyingKey> {
+                None
+            }
+        }
+        let exec = AppPool::from_dsn("postgres://u:p@127.0.0.1:1/db?connect_timeout=1", 1).unwrap();
+        let worker = WorkerPool::from_dsn("postgres://u:p@127.0.0.1:1/db?connect_timeout=1", 1).unwrap();
+        let tx_factory = setjoin_authz::principals::TxFactory::without_listener(exec.clone(), None);
+        let keys = Arc::new(NoKeys);
+        let policy_gate = Arc::new(PolicyGate::from_tx_factory(tx_factory.clone(), keys.clone(), "https://iss.test"));
+        let route = AgentRoute {
+            exec,
+            worker,
+            tx_factory,
+            keys,
+            issuer: "https://iss.test".into(),
+            production: false,
+            policy_gate,
+            auth_authority: None,
+            drive_store: None,
+        };
+        let empty_body = || http_body_util::Empty::<bytes::Bytes>::new().map_err(|n| match n {}).boxed();
+        let ctx = RequestContext {
+            identity: crate::ClientIdentity {
+                client_ip: "127.0.0.1".parse().unwrap(),
+                proto: "https",
+            },
+            upstream: crate::proxy::Upstream::disabled(),
+        };
+        let req_conf = Request::builder()
+            .method(Method::GET)
+            .uri("/api/v1/agent/confirm/act-1")
+            .header(hyper::header::HOST, "mail.test")
+            .body(empty_body())
+            .unwrap();
+        let conf_resp = route.handle(req_conf, ctx.clone()).await;
+        assert_eq!(conf_resp.status(), StatusCode::UNAUTHORIZED);
+        for (method, path, expected_status) in [
+            (Method::GET, "/.well-known/oauth-protected-resource", StatusCode::SERVICE_UNAVAILABLE),
+            (Method::GET, "/.well-known/oauth-protected-resource/mcp", StatusCode::SERVICE_UNAVAILABLE),
+            (Method::GET, "/.well-known/oauth-authorization-server/api/v1/agent/oauth", StatusCode::SERVICE_UNAVAILABLE),
+            (Method::POST, "/api/v1/agent/oauth/register", StatusCode::FORBIDDEN),
+            (Method::POST, "/api/v1/agent/oauth/token", StatusCode::INTERNAL_SERVER_ERROR),
+            (Method::GET, "/api/v1/agent/oauth/authorize?response_type=token", StatusCode::UNAUTHORIZED),
+            (Method::GET, "/api/v1/agent/oauth/authorize?response_type=code&code_challenge_method=plain", StatusCode::UNAUTHORIZED),
+            (Method::POST, "/api/v1/agent/mail/search", StatusCode::SERVICE_UNAVAILABLE),
+        ] {
+            let req = Request::builder()
+                .method(method.clone())
+                .uri(path)
+                .header(hyper::header::HOST, "mail.test")
+                .body(empty_body())
+                .unwrap();
+            let resp = route.handle(req, ctx.clone()).await;
+            assert_eq!(resp.status(), expected_status, "{method} {path}");
+        }
     }
 }

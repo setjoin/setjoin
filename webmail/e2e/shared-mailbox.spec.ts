@@ -59,6 +59,23 @@ async function composeAndSend(
   await page.mouse.move(0, 0); // toast hygiene (e2e/AGENTS.md rule 6)
 }
 
+async function aliceComposeAndSend(
+  parentPage: Page,
+  opts: Parameters<typeof composeAndSend>[1],
+): Promise<void> {
+  // Isolate Alice's inbox in its own page and close it before switching the
+  // shared context's auth cookies, so an old inbox tab cannot poll after logout.
+  const alicePage = await parentPage.context().newPage();
+  try {
+    await loginAsUser(alicePage); // alice (project storageState — cheap no-op re-check)
+    await alicePage.getByRole('navigation', { name: 'Main navigation' }).getByRole('button', { name: 'Mail' }).click();
+    await expect(alicePage).toHaveURL(/inbox/);
+    await composeAndSend(alicePage, opts);
+  } finally {
+    await alicePage.close();
+  }
+}
+
 /** Grant `granteeEmail` `permission` on the caller (alice)'s own mailbox via
  *  the real /api/me/sharing/delegates API — the #13 binding contract's "API
  *  arrange" step. Returns the grantee's userId (mailbox_delegates row key,
@@ -110,17 +127,23 @@ test.describe('Shared-mailbox use surface @user', () => {
   test('full_access: sidebar → read → download attachment → send-as → shared Sent → revoke → access removed', async ({
     page,
     request,
+    baseURL,
   }) => {
+    // Exercise both real send-undo flows using the supported five-second preference
+    // across both Alice's isolated arrange page and the delegate's page.
+    const appOrigin = new URL('/', baseURL).origin;
+    await page.context().addInitScript((origin) => {
+      if (location.origin === origin) {
+        localStorage.setItem('sj-undo-window', '5');
+      }
+    }, appOrigin);
     const readSubject = `E2E shared-mailbox read ${ts}`;
     const sendAsSubject = `E2E shared-mailbox send-as ${ts}`;
     const fileName = `shared-e2e-${ts}.txt`;
 
     // ── Arrange: alice sends herself→admin a message WITH a real attachment
     // (lands in alice's Sent — one of the 4 shared-context views admin will see). ──
-    await loginAsUser(page); // alice (project storageState — cheap no-op re-check)
-    await page.getByRole('navigation', { name: 'Main navigation' }).getByRole('button', { name: 'Mail' }).click();
-    await expect(page).toHaveURL(/inbox/);
-    await composeAndSend(page, {
+    await aliceComposeAndSend(page, {
       to: TEST_USERS.admin.email,
       subject: readSubject,
       body: 'Attachment round-trip for the shared-mailbox e2e.',
@@ -174,30 +197,56 @@ test.describe('Shared-mailbox use surface @user', () => {
     // mounted behind the compose overlay.
     await page.getByTestId('compose-screen').getByRole('button', { name: 'Send', exact: true }).click();
     await expect(page.getByRole('button', { name: /undo/i })).toBeVisible({ timeout: 10000 });
-    await page.mouse.move(0, 0);
+    await expect(page.getByTestId('compose-screen')).toBeHidden({ timeout: 10000 });
 
     await sidebar.getByRole('button', { name: 'Sent', exact: true }).click();
     await expect(page.getByText(sendAsSubject)).toBeVisible({ timeout: 15000 });
 
-    // ── Revoke via API — the NEXT action (manual refresh; no push in shared
-    // context) must show the full-pane "access removed" danger state, never a
-    // toast loop. ──
+    // A live ScopeRevoked frame must evict the open shared mailbox without
+    // requiring another click or a denied JMAP read.
     await revokeDelegate(request, aliceToken, delegateId);
-    leakedDelegateId = 0; // revoked in-test; afterEach has nothing to do
-
-    await infoStrip.getByRole('button', { name: 'Refresh' }).click();
+    leakedDelegateId = 0;
     await expect(page.getByText('You no longer have access to this mailbox')).toBeVisible({ timeout: 10000 });
+    await expect(page.getByText(sendAsSubject)).toHaveCount(0);
     await page.getByRole('button', { name: 'Back to my mail' }).click();
     await expect(page).toHaveURL(/\/inbox$/);
+  });
+
+  test('manual refresh reports access removed after a missed revocation push', async ({ page, request }) => {
+    const aliceToken = await apiToken(request, TEST_USERS.alice.email, TEST_USERS.alice.password);
+    const delegateId = await grantDelegate(request, aliceToken, TEST_USERS.admin.email, 'read');
+    leakedDelegateId = delegateId;
+
+    // Leave push unavailable for this session. The grant, reads and revoke
+    // still go through the live gateway.
+    await page.routeWebSocket('**/jmap/ws', () => {});
+    await loginAs(page, TEST_USERS.admin.email, TEST_USERS.admin.password);
+    await page.goto('/inbox');
+    await page.locator('.sj-mail-sidebar').getByRole('button', { name: TEST_USERS.alice.email }).click();
+    await expect(page).toHaveURL(/mbx=/);
+    const message = page.getByRole('button', { name: /E2E seeded message 1/ });
+    await expect(message).toBeVisible();
+
+    await revokeDelegate(request, aliceToken, delegateId);
+    leakedDelegateId = 0;
+    const refresh = page.locator('.sj-inbox__shared-strip').getByRole('button', { name: 'Refresh' });
+    const read = page.waitForResponse((response) =>
+      new URL(response.url()).pathname === '/jmap' &&
+      (response.request().postData() ?? '').includes('"Email/query"'));
+    await refresh.click();
+    const response = await read;
+    expect(response.ok()).toBe(true);
+    expect((await response.json()).methodResponses).toContainEqual([
+      'error', expect.objectContaining({ type: 'urn:ietf:params:jmap:error:accountNotFound' }), expect.any(String),
+    ]);
+    await expect(page.getByText('You no longer have access to this mailbox')).toBeVisible();
+    await expect(message).toHaveCount(0);
   });
 
   test('read-only grant: compose/reply/forward render disabled with a tooltip', async ({ page, request }) => {
     const subject = `E2E shared-mailbox read-only ${ts}`;
 
-    await loginAsUser(page); // alice
-    await page.getByRole('navigation', { name: 'Main navigation' }).getByRole('button', { name: 'Mail' }).click();
-    await expect(page).toHaveURL(/inbox/);
-    await composeAndSend(page, {
+    await aliceComposeAndSend(page, {
       to: TEST_USERS.alice.email, // arbitrary peer (self); keeps this spec bob-free
       subject,
       body: 'Read-only shared-mailbox danger-state check.',
@@ -218,7 +267,8 @@ test.describe('Shared-mailbox use surface @user', () => {
     // tooltip explaining why.
     const composeBtn = sidebar.getByRole('button', { name: 'Compose' });
     await expect(composeBtn).toBeDisabled();
-    await expect(composeBtn).toHaveAttribute('title', /read-only access/i);
+    await sidebar.locator('.sj-mail-sidebar__compose-wrap').hover();
+    await expect(sidebar.getByRole('tooltip')).toHaveText(/read-only access/i);
 
     // Per-message Reply/Forward render disabled too (never hidden).
     await sidebar.getByRole('button', { name: 'Sent', exact: true }).click();

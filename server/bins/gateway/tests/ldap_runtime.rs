@@ -109,7 +109,7 @@ async fn worker_uses_worker_dsn_coalesces_wakeups_and_orders_updates_determinist
     use setjoin_directory_sync::ldap::SyncResult;
     use setjoin_gateway::directory_sync_workers::ldap_engine::{apply_user_update, sync_attrs};
     use setjoin_gateway::directory_sync_workers::ldap_runtime::LdapRuntime;
-    use setjoin_pg::workers::WorkerDatabase;
+    use setjoin_pg::WorkerPool;
     use std::collections::{BTreeMap, HashSet};
     use std::sync::atomic::Ordering;
     use std::sync::Arc;
@@ -159,7 +159,8 @@ async fn worker_uses_worker_dsn_coalesces_wakeups_and_orders_updates_determinist
         ],
     )]);
 
-    let worker_db = WorkerDatabase::from_dsns(db.app_dsn(), Some(db.worker_dsn()))?;
+    let worker_db =
+        WorkerPool::from_dsn(db.worker_dsn(), 4).map_err(|e| e.0)?;
     let result = async {
         // 1. Deterministic conflict-row and SET-column ordering via apply_user_update on worker DSN.
         let bob_email = format!("bob@{domain}");
@@ -171,7 +172,6 @@ async fn worker_uses_worker_dsn_coalesces_wakeups_and_orders_updates_determinist
             )
             .await?
             .get(0);
-        let worker_conn = worker_db.connect().await?;
         let u = LdapUser {
             email: bob_email.clone(),
             display_name: "Bob Dir".into(),
@@ -187,7 +187,7 @@ async fn worker_uses_worker_dsn_coalesces_wakeups_and_orders_updates_determinist
         )?;
         let mut sync_res = SyncResult::default();
         apply_user_update(
-            &worker_conn,
+            &worker_db,
             bob_id,
             &attrs,
             &HashSet::new(),

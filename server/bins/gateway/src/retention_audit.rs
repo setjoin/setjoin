@@ -2,13 +2,14 @@
 use crate::{Body, BoxFuture, Intercept, RequestContext};
 use hyper::{Request, Response};
 use setjoin_authz::token::KeySource;
-use setjoin_pg::ScopedExecutor;
+use setjoin_pg::{AppPool, WorkerPool};
 use std::sync::Arc;
 pub struct RetentionAuditRoute<K: KeySource + 'static> {
-    pub exec: ScopedExecutor,
-    pub worker: ScopedExecutor,
+    pub exec: AppPool,
+    pub worker: WorkerPool,
     pub keys: Arc<K>,
     pub issuer: String,
+    pub tx_factory: setjoin_authz::principals::TxFactory,
 }
 impl<K: KeySource + 'static> Intercept for RetentionAuditRoute<K> {
     fn requires_session(&self, _req: &Request<Body>) -> bool {
@@ -28,11 +29,12 @@ impl<K: KeySource + 'static> Intercept for RetentionAuditRoute<K> {
         })
     }
     fn handle(&self, mut r: Request<Body>, c: RequestContext) -> BoxFuture<Response<Body>> {
-        let (exec, keys, issuer, worker) = (
+        let (exec, keys, issuer, _worker, factory) = (
             self.exec.clone(),
             self.keys.clone(),
             self.issuer.clone(),
             self.worker.clone(),
+            self.tx_factory.clone(),
         );
         Box::pin(async move {
             let verdict =
@@ -45,11 +47,6 @@ impl<K: KeySource + 'static> Intercept for RetentionAuditRoute<K> {
                 return crate::compliance::problem(503, "service unavailable", &c, "");
             };
             let id = crate::jmap::reply::request_id(r.headers().get("x-request-id"), op);
-            let Some(factory) =
-                crate::policy_composition::tx_factory_from_executors(&exec, Some(&worker))
-            else {
-                return crate::compliance::problem(503, "service unavailable", &c, &id);
-            };
             let ip = c.identity.client_ip.to_string();
             let Ok(user_principal) = factory.mint_user_from_authorized(&auth, &ip).await else {
                 return crate::compliance::problem(500, "database error", &c, &id);

@@ -9,7 +9,6 @@ use setjoin_gateway::{
     admin_scope_sets::AdminScopeSetsRoute, Body, BoxFuture, Config, Gateway, Intercept,
     RequestContext, RouteTable, TrustedProxies,
 };
-use setjoin_pg::ScopedExecutor;
 use std::sync::Arc;
 
 struct Probe {
@@ -419,14 +418,14 @@ async fn run_inner(action: &str, kind: &str, fault: Option<&str>) -> Result<(), 
         let s3 = common::fake_upstream(|_| async { Response::new(common::full("")) }).await;
         let go = common::go_oracle::start_named(&db, s3, None, "gofree-admin3-http").await?;
         let recording = go.is_some();
-        let exec = ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4)
+        let exec = setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4)
             .map_err(|e| e.0)?
             .with_audit_keys("22".repeat(32), String::new());
-        let worker = ScopedExecutor::from_dsn(&db.dsn, 4)
+        let worker = setjoin_pg::WorkerPool::from_dsn(&db.dsn, 4)
             .map_err(|e| e.0)?
             .with_audit_keys("22".repeat(32), String::new());
         let adapter = Probe {
-            inner: AdminScopeSetsRoute { exec, worker: Some(worker), keys: Arc::new(common::recovery_keys()), issuer: "mailserver".into() },
+            inner: AdminScopeSetsRoute { tx_factory: crate::common::tx_factory_with(&exec, &Some(&worker)), exec, keys: Arc::new(common::recovery_keys()), issuer: "mailserver".into() },
             changed_status: mutant,
         };
         let mut inventory: Value = serde_json::from_str(include_str!("../../route-inventory.json"))?;

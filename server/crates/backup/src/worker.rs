@@ -2,10 +2,7 @@
 use crate::{digest, json, store::Store};
 use base64::{engine::general_purpose::STANDARD_NO_PAD, Engine as _};
 use ring::signature::{Ed25519KeyPair, KeyPair};
-use setjoin_pg::{
-    workers::{DirectListener, WorkerConnection, WorkerDatabase},
-    Type,
-};
+use setjoin_pg::{workers::DirectListener, Type, WorkerPool};
 use std::{
     collections::{BTreeMap, BTreeSet},
     future::Future,
@@ -47,7 +44,7 @@ struct Index {
     signature: String,
 }
 pub struct Engine {
-    db: WorkerDatabase,
+    pool: WorkerPool,
     direct: String,
     primary: Store,
     backup: Store,
@@ -157,7 +154,7 @@ impl Engine {
             return Err("DB_DIRECT_DSN is required for backup-engine LISTEN".into());
         }
         let worker = env("DB_WORKER_DSN");
-        let db = WorkerDatabase::from_dsns(&request, Some(&worker)).map_err(|e| e.to_string())?;
+        let pool = WorkerPool::from_dsn(&worker, 2).map_err(|e| e.to_string())?;
         let primary_endpoint =
             fallback("S3_ENDPOINT", &fallback("MINIO_ENDPOINT", "127.0.0.1:9000"));
         let primary_endpoint = if primary_endpoint.contains("://") {
@@ -214,7 +211,7 @@ impl Engine {
             None
         };
         Ok(Some(Self {
-            db,
+            pool,
             direct,
             primary,
             backup,
@@ -257,19 +254,42 @@ impl Engine {
         initialized: &mut bool,
         replicas: &mut tokio::task::JoinSet<()>,
     ) -> Result<(), String> {
-        let db = self.db.connect().await.map_err(|e| e.to_string())?;
         if !*initialized {
-            if let Err(e)=db.query("UPDATE backup_runs SET status='pending',started_at=NULL WHERE status='running'",&[]).await{eprintln!("backup stale-running reclaim: {e}");}
-            match db
+            let mut tx = self.pool.begin_read_write().await.map_err(|e| e.message)?;
+            if let Err(e) = tx
                 .query(
-                    "SELECT id FROM backup_runs WHERE status='pending' ORDER BY id",
+                    "UPDATE backup_runs SET status='pending',started_at=NULL WHERE status='running'",
                     &[],
                 )
                 .await
             {
+                let _ = tx.rollback().await;
+                eprintln!("backup stale-running reclaim: {}", e.message);
+            } else if let Err(e) = tx.commit().await {
+                eprintln!("backup stale-running reclaim: {}", e.message);
+            }
+            let pending_rows = match self.pool.begin_repeatable_read_only().await {
+                Ok(mut tx) => {
+                    let res = tx
+                        .query(
+                            "SELECT id FROM backup_runs WHERE status='pending' ORDER BY id",
+                            &[],
+                        )
+                        .await;
+                    match res {
+                        Ok(rows) => tx.commit().await.map(|()| rows).map_err(|e| e.message),
+                        Err(e) => {
+                            let _ = tx.rollback().await;
+                            Err(e.message)
+                        }
+                    }
+                }
+                Err(e) => Err(e.message),
+            };
+            match pending_rows {
                 Ok(rows) => {
                     for row in rows {
-                        self.process(&db, row.get(0), replicas).await;
+                        self.process(row.get(0), replicas).await;
                     }
                 }
                 Err(e) => eprintln!("backup pending drain: {e}"),
@@ -279,40 +299,61 @@ impl Engine {
         while let Some(n) = listener.recv().await {
             while replicas.try_join_next().is_some() {}
             if let Ok(id) = n.payload().parse::<i64>() {
-                self.process(&db, id, replicas).await;
+                self.process(id, replicas).await;
             }
         }
         Err("backup_run LISTEN connection closed".into())
     }
-    async fn process(
-        &self,
-        db: &WorkerConnection,
-        id: i64,
-        replicas: &mut tokio::task::JoinSet<()>,
-    ) {
-        if let Err(e) = self.process_inner(db, id, replicas).await {
+    async fn process(&self, id: i64, replicas: &mut tokio::task::JoinSet<()>) {
+        if let Err(e) = self.process_inner(id, replicas).await {
             eprintln!("backup run {id}: {e}");
         }
     }
     async fn process_inner(
         &self,
-        db: &WorkerConnection,
         id: i64,
         replicas: &mut tokio::task::JoinSet<()>,
     ) -> Result<(), String> {
-        let claim=db.query("UPDATE backup_runs SET status='running',started_at=now() WHERE id=$1 AND status='pending' RETURNING id",&[(&id,Type::INT8)]).await?;
-        if claim.is_empty() {
-            return Ok(());
-        }
-        let rows = match db
+        let mut tx = self.pool.begin_read_write().await.map_err(|e| e.message)?;
+        let claim = match tx
             .query(
-                "SELECT sha256, minio_ref, size_bytes FROM public.blob_live_catalog()",
-                &[],
+                "UPDATE backup_runs SET status='running',started_at=now() WHERE id=$1 AND status='pending' RETURNING id",
+                &[(&id, Type::INT8)],
             )
             .await
         {
             Ok(rows) => rows,
-            Err(e) => return self.fail(db, id, vec![e], 0, 0, 0).await,
+            Err(e) => {
+                let _ = tx.rollback().await;
+                return Err(e.message);
+            }
+        };
+        tx.commit().await.map_err(|e| e.message)?;
+        if claim.is_empty() {
+            return Ok(());
+        }
+        let rows = {
+            let mut tx = self
+                .pool
+                .begin_repeatable_read_only()
+                .await
+                .map_err(|e| e.message)?;
+            match tx
+                .query(
+                    "SELECT sha256, minio_ref, size_bytes FROM public.blob_live_catalog()",
+                    &[],
+                )
+                .await
+            {
+                Ok(rows) => {
+                    tx.commit().await.map_err(|e| e.message)?;
+                    rows
+                }
+                Err(e) => {
+                    let _ = tx.rollback().await;
+                    return self.fail(id, vec![e.message], 0, 0, 0).await;
+                }
+            }
         };
         let mut blobs = Vec::with_capacity(rows.len());
         for r in &rows {
@@ -441,16 +482,33 @@ impl Engine {
         }
         if !errors.is_empty() {
             return self
-                .fail(db, id, errors, blobs.len() as i32, copied, skipped)
+                .fail(id, errors, blobs.len() as i32, copied, skipped)
                 .await;
         }
-        let config = match db
-            .query(
-                "SELECT key,value::text,encrypted FROM system_config ORDER BY key",
-                &[],
-            )
-            .await
-        {
+        let config_rows = {
+            let mut tx = self
+                .pool
+                .begin_repeatable_read_only()
+                .await
+                .map_err(|e| e.message)?;
+            match tx
+                .query(
+                    "SELECT key,value::text,encrypted FROM system_config ORDER BY key",
+                    &[],
+                )
+                .await
+            {
+                Ok(rows) => {
+                    tx.commit().await.map_err(|e| e.message)?;
+                    Ok(rows)
+                }
+                Err(e) => {
+                    let _ = tx.rollback().await;
+                    Err(e.message)
+                }
+            }
+        };
+        let config = match config_rows {
             Ok(rows) => rows
                 .into_iter()
                 .map(|r| {
@@ -465,7 +523,7 @@ impl Engine {
                 .collect::<BTreeMap<_, _>>(),
             Err(e) => {
                 return self
-                    .fail(db, id, vec![e], blobs.len() as i32, copied, skipped)
+                    .fail(id, vec![e], blobs.len() as i32, copied, skipped)
                     .await
             }
         };
@@ -523,7 +581,6 @@ impl Engine {
             if let Err(e) = self.backup.put(&key, data).await {
                 return self
                     .fail(
-                        db,
                         id,
                         vec![format!("{context}: {e}")],
                         blobs.len() as i32,
@@ -536,7 +593,39 @@ impl Engine {
         let count = blobs.len() as i32;
         let size = config.len() as i64;
         let total = index.blob_total_size_bytes;
-        if let Err(e)=db.query("UPDATE backup_runs SET status='completed',completed_at=now(),blob_count=$1,blobs_copied=$2,blobs_skipped=$3,config_size=$4,blob_total_size=$5,manifest_timestamp=$6 WHERE id=$7",&[(&count,Type::INT4),(&copied,Type::INT4),(&skipped,Type::INT4),(&size,Type::INT8),(&total,Type::INT8),(&stamp,Type::TEXT),(&id,Type::INT8)]).await{eprintln!("backup terminal completed-UPDATE failed: {e}");}
+        match self.pool.begin_read_write().await {
+            Ok(mut tx) => {
+                let res = tx
+                    .query(
+                        "UPDATE backup_runs SET status='completed',completed_at=now(),blob_count=$1,blobs_copied=$2,blobs_skipped=$3,config_size=$4,blob_total_size=$5,manifest_timestamp=$6 WHERE id=$7",
+                        &[
+                            (&count, Type::INT4),
+                            (&copied, Type::INT4),
+                            (&skipped, Type::INT4),
+                            (&size, Type::INT8),
+                            (&total, Type::INT8),
+                            (&stamp, Type::TEXT),
+                            (&id, Type::INT8),
+                        ],
+                    )
+                    .await;
+                match res {
+                    Ok(_) => {
+                        if let Err(e) = tx.commit().await {
+                            eprintln!(
+                                "backup terminal completed-UPDATE commit failed: {}",
+                                e.message
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        let _ = tx.rollback().await;
+                        eprintln!("backup terminal completed-UPDATE failed: {}", e.message);
+                    }
+                }
+            }
+            Err(e) => eprintln!("backup terminal completed-UPDATE failed: {}", e.message),
+        }
         if let Some(replica) = &self.replica {
             let backup = self.backup.clone();
             let replica = replica.clone();
@@ -544,14 +633,13 @@ impl Engine {
                 replicate(backup, replica, blobs, stamp).await;
             });
         }
-        if let Err(e) = self.retention(db).await {
+        if let Err(e) = self.retention().await {
             eprintln!("backup retention: {e}");
         }
         Ok(())
     }
     async fn fail(
         &self,
-        db: &WorkerConnection,
         id: i64,
         errors: Vec<String>,
         count: i32,
@@ -559,23 +647,54 @@ impl Engine {
         skipped: i32,
     ) -> Result<(), String> {
         let errors = json(&errors);
-        db.query("UPDATE backup_runs SET status='failed',completed_at=now(),blob_count=$1,blobs_copied=$2,blobs_skipped=$3,error_log=$4::jsonb WHERE id=$5",&[(&count,Type::INT4),(&copied,Type::INT4),(&skipped,Type::INT4),(&errors,Type::TEXT),(&id,Type::INT8)]).await?;
-        Ok(())
-    }
-    async fn retention(&self, db: &WorkerConnection) -> Result<(), String> {
-        let mut scheme = "7d4w12m".to_owned();
-        if let Ok(rows) = db
+        let mut tx = self.pool.begin_read_write().await.map_err(|e| e.message)?;
+        let res = tx
             .query(
-                "SELECT value::text FROM system_config WHERE key='backup.retention_policy'",
-                &[],
+                "UPDATE backup_runs SET status='failed',completed_at=now(),blob_count=$1,blobs_copied=$2,blobs_skipped=$3,error_log=$4::jsonb WHERE id=$5",
+                &[
+                    (&count, Type::INT4),
+                    (&copied, Type::INT4),
+                    (&skipped, Type::INT4),
+                    (&errors, Type::TEXT),
+                    (&id, Type::INT8),
+                ],
             )
-            .await
-        {
-            if let Some(row) = rows.first() {
-                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&row.get::<_, String>(0)) {
-                    if let Some(s) = v["gfs"].as_str().filter(|s| !s.is_empty()) {
-                        scheme = s.into();
+            .await;
+        match res {
+            Ok(_) => {
+                tx.commit().await.map_err(|e| e.message)?;
+                Ok(())
+            }
+            Err(e) => {
+                let _ = tx.rollback().await;
+                Err(e.message)
+            }
+        }
+    }
+    async fn retention(&self) -> Result<(), String> {
+        let mut scheme = "7d4w12m".to_owned();
+        if let Ok(mut tx) = self.pool.begin_repeatable_read_only().await {
+            match tx
+                .query(
+                    "SELECT value::text FROM system_config WHERE key='backup.retention_policy'",
+                    &[],
+                )
+                .await
+            {
+                Ok(rows) => {
+                    tx.commit().await.map_err(|err| err.message)?;
+                    if let Some(row) = rows.first() {
+                        if let Ok(v) =
+                            serde_json::from_str::<serde_json::Value>(&row.get::<_, String>(0))
+                        {
+                            if let Some(s) = v["gfs"].as_str().filter(|s| !s.is_empty()) {
+                                scheme = s.into();
+                            }
+                        }
                     }
+                }
+                Err(_) => {
+                    let _ = tx.rollback().await;
                 }
             }
         }
@@ -599,7 +718,29 @@ impl Engine {
                 }
             }
         }
-        let rows=db.query("SELECT id,manifest_timestamp FROM backup_runs WHERE status='completed' AND manifest_timestamp IS NOT NULL ORDER BY created_at DESC,id DESC",&[]).await?;
+        let rows = {
+            let mut tx = self
+                .pool
+                .begin_repeatable_read_only()
+                .await
+                .map_err(|e| e.message)?;
+            match tx
+                .query(
+                    "SELECT id,manifest_timestamp FROM backup_runs WHERE status='completed' AND manifest_timestamp IS NOT NULL ORDER BY created_at DESC,id DESC",
+                    &[],
+                )
+                .await
+            {
+                Ok(rows) => {
+                    tx.commit().await.map_err(|e| e.message)?;
+                    rows
+                }
+                Err(e) => {
+                    let _ = tx.rollback().await;
+                    return Err(e.message);
+                }
+            }
+        };
         let mut seen: [BTreeSet<String>; 3] = Default::default();
         for row in rows {
             let id: i64 = row.get(0);
@@ -637,11 +778,24 @@ impl Engine {
                 }
             }
             if removed {
-                if let Err(e) = db
-                    .query("DELETE FROM backup_runs WHERE id=$1", &[(&id, Type::INT8)])
-                    .await
-                {
-                    eprintln!("backup retention row delete: {e}");
+                match self.pool.begin_read_write().await {
+                    Ok(mut tx) => {
+                        match tx
+                            .query("DELETE FROM backup_runs WHERE id=$1", &[(&id, Type::INT8)])
+                            .await
+                        {
+                            Ok(_) => {
+                                if let Err(e) = tx.commit().await {
+                                    eprintln!("backup retention row delete commit: {}", e.message);
+                                }
+                            }
+                            Err(e) => {
+                                let _ = tx.rollback().await;
+                                eprintln!("backup retention row delete: {}", e.message);
+                            }
+                        }
+                    }
+                    Err(e) => eprintln!("backup retention row delete: {}", e.message),
                 }
             }
         }
@@ -767,5 +921,45 @@ mod tests {
             Some(&hashes),
             Some(&prev_keys)
         ));
+    }
+
+    #[tokio::test]
+    async fn engine_retention_fail_and_process_fail_closed() {
+        use super::Engine;
+        use crate::store::Store;
+        use ring::signature::Ed25519KeyPair;
+        use setjoin_pg::{Timeouts, WorkerPool};
+        use std::time::Duration;
+
+        let fast = WorkerPool::from_dsn_with(
+            "postgres://u:p@127.0.0.1:1/db",
+            1,
+            Timeouts {
+                pool_wait: Duration::from_millis(20),
+                create: Duration::from_millis(20),
+                statement: Duration::from_millis(20),
+            },
+        )
+        .unwrap();
+        let tmp = std::env::temp_dir().join(format!("setjoin-backup-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let store = Store::driver("posix", "", "", tmp.to_str().unwrap(), "", "").unwrap();
+        let rng = ring::rand::SystemRandom::new();
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let signer = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let engine = Engine {
+            pool: fast,
+            direct: String::new(),
+            primary: store.clone(),
+            backup: store,
+            signer,
+            replica: None,
+        };
+        assert!(engine.retention().await.is_err());
+        assert!(engine.fail(1, vec!["err".into()], 0, 0, 0).await.is_err());
+        let mut replicas = tokio::task::JoinSet::new();
+        assert!(engine.process_inner(1, &mut replicas).await.is_err());
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

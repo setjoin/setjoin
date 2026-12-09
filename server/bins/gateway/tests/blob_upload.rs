@@ -10,7 +10,6 @@ use setjoin_gateway::{
     recovery_worker::S3Store,
     Config, Gateway, RouteTable, TrustedProxies,
 };
-use setjoin_pg::ScopedExecutor;
 use sha2::{Digest, Sha256};
 use std::sync::{Arc, Mutex};
 
@@ -69,7 +68,7 @@ async fn run_case(case: &str, mutant: bool) -> Result<(), BoxError> {
  let worm_env=[("WORM_MODE",if case=="worm-compliance"{"compliance".to_owned()}else{"governance".to_owned()}),("WORM_RETENTION_DAYS","30".to_owned())];
  let oracle=if worm {common::go_oracle::start_named_with_env(&db,endpoint,"gofree-plat3-worm",&worm_env).await?} else {common::go_oracle::start(&db,endpoint).await?};let recording=oracle.is_some();
  if worm&&!recording {for (k,v) in &worm_env {std::env::set_var(k,v);}}
- let adapter=BlobRoute(Arc::new(BlobCommands{exec:ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn),4).map_err(|e|e.0)?,worker_exec:ScopedExecutor::from_dsn(&db.dsn,4).map_err(|e|e.0)?,keys:common::recovery_keys(),issuer:"mailserver".into(),store:Arc::new(S3Store::new(&format!("http://{endpoint}"),"mailblobs","test-access","test-secret")?)}));
+ let adapter=BlobRoute(Arc::new({ let __tx_app = setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn),4).map_err(|e|e.0)?; let __tx_worker = setjoin_pg::WorkerPool::from_dsn(&db.dsn,4).map_err(|e|e.0)?; BlobCommands { tx_factory: crate::common::tx_factory_with(&__tx_app, &__tx_worker),exec: __tx_app,worker_exec: __tx_worker,keys:common::recovery_keys(),issuer:"mailserver".into(),store:Arc::new(S3Store::new(&format!("http://{endpoint}"),"mailblobs","test-access","test-secret")?)} }));
  let mut inventory:Value=serde_json::from_str(include_str!("../route-inventory.json"))?;let route=inventory["routes"].as_array_mut().unwrap().iter_mut().find(|r|r["method"]=="PUT" && r["path"]=="/blobs/{sha256}").unwrap();route["state"]="ON".into();route["upstream"]="local-rust".into();
  let gateway=Gateway::new(Config{upstream:oracle.as_ref().map(|o|format!("http://{}",o.address).parse()).transpose()?,trusted_proxies:TrustedProxies::parse("")?,upstream_header_timeout:setjoin_gateway::proxy::DEFAULT_HEADER_TIMEOUT,edge_limit:None},if recording{RouteTable::proxy_all()}else if mutant{RouteTable::proxy_all().with(ChangedStatus(adapter))}else{RouteTable::proxy_all().with(adapter)})?.with_inventory(&inventory.to_string())?;
  let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await?;let address=listener.local_addr()?;let task=tokio::spawn(gateway.serve(listener));

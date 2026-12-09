@@ -9,7 +9,7 @@ use setjoin_authz::token::KeySource;
 pub(crate) use setjoin_authz::{Refusal, Scope};
 
 pub(crate) async fn admit(
-    exec: &setjoin_pg::ScopedExecutor,
+    exec: &setjoin_pg::AppPool,
     keys: &impl KeySource,
     issuer: &str,
     r: &Request<Body>,
@@ -28,7 +28,7 @@ pub(crate) async fn admit(
 }
 
 pub(crate) async fn admit_console(
-    exec: &setjoin_pg::ScopedExecutor,
+    exec: &setjoin_pg::AppPool,
     keys: &impl KeySource,
     issuer: &str,
     r: &Request<Body>,
@@ -48,7 +48,7 @@ pub(crate) async fn admit_console(
 
 /// Go's RequireAuth 401 (`mailserver/internal/middleware/auth.go:23-28`).
 pub(crate) fn unauthorized(headers: &HeaderMap, c: &RequestContext) -> Response<Body> {
-    let mut response = crate::admission::problem(headers, &c.identity, 401, "Unauthorized");
+    let mut response = crate::http_gate::problem(headers, &c.identity, 401, "Unauthorized");
     response.headers_mut().insert(
         "www-authenticate",
         hyper::header::HeaderValue::from_static("Negotiate, Bearer realm=\"mailserver\""),
@@ -69,22 +69,22 @@ pub(crate) fn native(refusal: Refusal, headers: &HeaderMap, c: &RequestContext) 
         // Fail-closed if ever constructed (ordinary `admit` admits positive `act` and mailbox-less members).
         Refusal::Impersonation | Refusal::NoPrimaryMailbox => unauthorized(headers, c),
         // Go guestgate.Middleware returns 404 plain text for disallowed guest routes.
-        Refusal::Guest => crate::admission::not_found(headers, &c.identity),
+        Refusal::Guest => crate::http_gate::not_found(headers, &c.identity),
         // Go httputil.WriteProblem 403 about:blank for suspended mailboxes.
         Refusal::MailboxBlocked => {
-            crate::admission::problem(headers, &c.identity, 403, "mailbox access is suspended")
+            crate::http_gate::problem(headers, &c.identity, 403, "mailbox access is suspended")
         }
         Refusal::GuestInactive => {
-            crate::admission::problem(headers, &c.identity, 401, "Unauthorized")
+            crate::http_gate::problem(headers, &c.identity, 401, "Unauthorized")
         }
-        Refusal::Revoked => crate::admission::revoked_problem(
+        Refusal::Revoked => crate::http_gate::revoked_problem(
             headers,
             &c.identity,
             "Session has been revoked. Sign in again.",
         ),
         // Approved divergence: Go has no such read; fail closed with guestgate's 503.
         Refusal::Unavailable => {
-            crate::admission::problem(headers, &c.identity, 503, "service unavailable")
+            crate::http_gate::problem(headers, &c.identity, 503, "service unavailable")
         }
     }
 }

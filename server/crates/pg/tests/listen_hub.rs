@@ -142,7 +142,9 @@ async fn pg_terminate_backend_reconnects_relistens_emits_resync_and_delivers_sub
 
     let ch = unique_tag("lh_ch_reconn");
     let mut sub = hub.subscribe(&ch).await.unwrap();
+    let epochs = hub.connection_epochs();
     let initial_epoch = hub.epoch();
+    assert_eq!(*epochs.borrow(), Some(initial_epoch));
     assert!(initial_epoch >= 1);
 
     let (ctrl, driver) = connect_control().await;
@@ -180,6 +182,8 @@ async fn pg_terminate_backend_reconnects_relistens_emits_resync_and_delivers_sub
         "resync epoch ({resync_epoch}) must exceed initial epoch ({initial_epoch})"
     );
 
+    assert_eq!(*epochs.borrow(), Some(resync_epoch));
+
     // Immediately after ResyncRequired is delivered, LISTEN is ALREADY active again:
     // sending NOTIFY right now must be delivered with zero extra delay.
     ctrl.query_one("SELECT pg_notify($1, $2)", &[&ch, &"after_reconnect"])
@@ -209,6 +213,7 @@ async fn pg_terminate_backend_reconnects_relistens_emits_resync_and_delivers_sub
     assert_ne!(rows[0].get::<_, i32>(0), pid);
 
     hub.shutdown().await;
+    assert_eq!(*epochs.borrow(), None);
     drop(ctrl);
     driver.await.unwrap().unwrap();
 }

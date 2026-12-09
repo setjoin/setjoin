@@ -12,7 +12,6 @@ use setjoin_conformance::{fixture, golden, harness::Db};
 use setjoin_gateway::jmap::jwks::{jwk, Jwks};
 use setjoin_gateway::recovery::{RecoveryCommands, RecoveryRoute};
 use setjoin_gateway::{Config, Gateway, RouteTable, TrustedProxies};
-use setjoin_pg::ScopedExecutor;
 use tokio_postgres::types::Type;
 
 /// The gateway's verifying key for a RustCrypto test signer (production
@@ -142,15 +141,15 @@ async fn run_case(case: Case) -> Result<(), common::BoxError> {
             Box::pin(async move { Ok(doc) })
         }));
         let denylist = common::loaded_denylist(&db).await?;
-        let route = RecoveryRoute(Arc::new(RecoveryCommands {
-            exec: ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).map_err(|e| e.0)?,
-            worker_exec: ScopedExecutor::from_dsn(&db.dsn, 4).map_err(|e| e.0)?,
+        let route = RecoveryRoute(Arc::new({ let __tx_app = setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).map_err(|e| e.0)?; let __tx_worker = setjoin_pg::WorkerPool::from_dsn(&db.dsn, 4).map_err(|e| e.0)?; RecoveryCommands { tx_factory: crate::common::tx_factory_with(&__tx_app, &__tx_worker),
+            exec: __tx_app,
+            worker_exec: __tx_worker,
             keys: jwks,
             issuer: "mailserver".into(),
             denylist: Some(denylist),
             control_plane_ready: true,
             store: None,
-        }));
+        } }));
         let mut inventory: serde_json::Value = serde_json::from_str(include_str!("../route-inventory.json"))?;
         let entry = inventory["routes"].as_array_mut().unwrap().iter_mut().find(|row|
             row["listener"] == "gateway" && row["method"] == "GET" && row["path"] == "/recovery/incidents"

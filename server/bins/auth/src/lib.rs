@@ -11,7 +11,6 @@ mod http_threat;
 mod ingress;
 mod issuance;
 mod oidc;
-pub mod policy_composition;
 mod possession;
 mod push;
 mod recovery;
@@ -184,6 +183,24 @@ fn body_cap() -> usize {
         1 << 20
     }
 }
+/// Shared `KeySource` combining `setjoin-auth`'s rotating ES256 [`KeySet`] with
+/// optional SM2 profile keys for [`setjoin_authz::policy_runtime::PolicyRuntime`].
+#[derive(Clone)]
+pub struct AuthKeySource {
+    pub keys: Arc<setjoin_authz::signing_keys::KeySet>,
+    pub profile: Option<setjoin_authz::profile_jwt::ProfileKeys>,
+}
+
+impl setjoin_authz::token::KeySource for AuthKeySource {
+    fn profile_keys(&self) -> Option<&setjoin_authz::profile_jwt::ProfileKeys> {
+        self.profile.as_ref()
+    }
+
+    async fn key(&self, kid: &str) -> Option<setjoin_authz::es256::VerifyingKey> {
+        setjoin_authz::token::KeySource::key(self.keys.as_ref(), kid).await
+    }
+}
+
 pub struct AuthServer {
     saml: Option<Arc<setjoin_identity::saml::Registry>>,
     rp: Option<Arc<setjoin_identity::rp::Registry>>,
@@ -191,7 +208,7 @@ pub struct AuthServer {
     oidc_cipher: Option<setjoin_identity::oidc::CodeCipher>,
     webauthn: Option<setjoin_identity::webauthn::RelyingParty>,
     internal_key: std::sync::RwLock<String>,
-    pub exec: setjoin_pg::ScopedExecutor,
+    app_pool: setjoin_pg::AppPool,
     auth_db: setjoin_pg::AuthDb,
     /// Strictly request-role (`setjoin_app`, `NOBYPASSRLS`) database handle for
     /// paths that require zero `BYPASSRLS` authority (org-global feature flags,
@@ -199,6 +216,8 @@ pub struct AuthServer {
     /// device check-in parity).
     app_db: setjoin_pg::AuthDb,
     pre_auth_pool: Option<setjoin_pg::AdminWorkerPool>,
+    policy_runtime: Option<Arc<setjoin_authz::policy_runtime::PolicyRuntime<AuthKeySource>>>,
+    _policy_stop: Option<tokio::sync::watch::Sender<bool>>,
     device_resolver: setjoin_authz::device::DeviceResolver,
     keys: Option<Arc<setjoin_authz::signing_keys::KeySet>>,
     legacy: Option<setjoin_authz::profile_jwt::ProfileKeys>,
@@ -216,7 +235,7 @@ pub struct AuthServer {
     /// answer 503 without one.
     gate: Option<Arc<setjoin_threat::Gate>>,
     /// Fallback CA policy engine when `ThreatGate` is absent (#351).
-    ca_engine: setjoin_authz::policy::eval::Engine,
+    ca_engine: Arc<setjoin_authz::policy::eval::Engine>,
     /// Captcha tokens already accepted by this process (#349 single-use).
     captcha_used: captcha::UsedSet,
     /// True when running in-process alongside `http` inside `setjoind` (#543).
@@ -310,17 +329,17 @@ impl AuthServer {
         }
         reply
     }
-    pub fn new(exec: setjoin_pg::ScopedExecutor) -> Self {
+    pub fn new(app_pool: setjoin_pg::AppPool) -> Self {
         setjoin_tls::install_default_provider();
-        let auth_db = setjoin_pg::AuthDb::from_executors(exec.clone(), exec.clone());
-        let app_db = auth_db.clone();
-        let pre_auth_pool = exec.try_worker_pool().map(|w| w.admin_pool());
+        let app_db = setjoin_pg::AuthDb::app_only(app_pool.clone());
+        let auth_db = app_db.clone();
+        let pre_auth_pool = None;
         let device_resolver = setjoin_authz::device::DeviceResolver::new(
-            exec.clone(),
+            app_pool.clone(),
             Vec::new(),
             setjoin_config_secret::CryptoProfile::Standard,
         );
-        let ca_engine = setjoin_authz::policy::eval::Engine::new(exec.clone());
+        let ca_engine = Arc::new(setjoin_authz::policy::eval::Engine::new(app_pool.clone()));
         Self {
             saml: None,
             rp: None,
@@ -328,10 +347,12 @@ impl AuthServer {
             oidc_cipher: None,
             webauthn: None,
             internal_key: std::sync::RwLock::new(String::new()),
-            exec,
+            app_pool,
             auth_db,
             app_db,
             pre_auth_pool,
+            policy_runtime: None,
+            _policy_stop: None,
             device_resolver,
             keys: None,
             legacy: None,
@@ -353,14 +374,49 @@ impl AuthServer {
             ad_writeback: None,
         }
     }
+    /// Construct an [`AuthServer`] with explicit request and worker pools.
+    pub fn new_with_worker(
+        app_pool: setjoin_pg::AppPool,
+        admin_pool: setjoin_pg::AdminWorkerPool,
+    ) -> Self {
+        let mut s = Self::new(app_pool.clone());
+        s.auth_db = setjoin_pg::AuthDb::from_pools(app_pool, admin_pool.clone());
+        s.pre_auth_pool = Some(admin_pool);
+        s
+    }
+
     /// Contract-gated dual-pool database authority for `setjoin-identity`.
     pub fn auth_db(&self) -> &setjoin_pg::AuthDb {
         &self.auth_db
     }
-    pub async fn load(exec: setjoin_pg::ScopedExecutor, config: Config) -> Result<Self, String> {
+
+    /// Borrow the underlying long-lived request `AppPool`.
+    pub fn app_pool(&self) -> &setjoin_pg::AppPool {
+        &self.app_pool
+    }
+
+    /// Unified [`setjoin_authz::policy_runtime::PolicyRuntime`] when loaded with
+    /// an `AdminWorkerPool` (#679).
+    pub fn policy_runtime(
+        &self,
+    ) -> Option<&Arc<setjoin_authz::policy_runtime::PolicyRuntime<AuthKeySource>>> {
+        self.policy_runtime.as_ref()
+    }
+
+    /// Unified [`setjoin_authz::policy_gate::PolicyGate`] constructed from the
+    /// shared `PolicyRuntime` when loaded with an `AdminWorkerPool` (#679).
+    pub fn policy_gate(
+        &self,
+    ) -> Option<&Arc<setjoin_authz::policy_gate::PolicyGate<AuthKeySource>>> {
+        self.policy_runtime
+            .as_ref()
+            .map(|runtime| runtime.policy_gate())
+    }
+
+    pub async fn load(app_pool: setjoin_pg::AppPool, config: Config) -> Result<Self, String> {
         setjoin_tls::install_default_provider();
         Self::load_with_rp_http(
-            exec,
+            app_pool,
             config,
             Arc::new(setjoin_identity::rp::SafeHttp::new()?),
         )
@@ -368,40 +424,53 @@ impl AuthServer {
     }
     /// Load `AuthServer` with shared `DB_DSN` and `DB_WORKER_DSN` pools (#543).
     pub async fn load_shared(
-        exec: setjoin_pg::ScopedExecutor,
-        worker_exec: Option<setjoin_pg::ScopedExecutor>,
+        app_pool: setjoin_pg::AppPool,
+        admin_pool: Option<setjoin_pg::AdminWorkerPool>,
         config: Config,
         unified: bool,
     ) -> Result<Self, String> {
+        Self::load_shared_with_hub(app_pool, admin_pool, config, unified, None).await
+    }
+
+    /// Subscribe the policy runtime before the server starts admitting requests.
+    pub async fn load_shared_with_hub(
+        app_pool: setjoin_pg::AppPool,
+        admin_pool: Option<setjoin_pg::AdminWorkerPool>,
+        config: Config,
+        unified: bool,
+        hub: Option<setjoin_pg::ListenHub>,
+    ) -> Result<Self, String> {
         let http = Arc::new(setjoin_identity::rp::SafeHttp::new()?);
-        boxed(|| Self::load_inner(exec, worker_exec, config, http, unified)).await
+        boxed(|| Self::load_inner(app_pool, admin_pool, config, http, unified, hub)).await
     }
     /// Embedding boundary for external IdP HTTPS only; it carries no identity authority.
     pub async fn load_with_rp_http(
-        exec: setjoin_pg::ScopedExecutor,
+        app_pool: setjoin_pg::AppPool,
         config: Config,
         http: Arc<dyn setjoin_identity::rp::Http>,
     ) -> Result<Self, String> {
         setjoin_tls::install_default_provider();
-        boxed(|| Self::load_inner(exec, None, config, http, false)).await
+        boxed(|| Self::load_inner(app_pool, None, config, http, false, None)).await
     }
     async fn load_inner(
-        exec: setjoin_pg::ScopedExecutor,
-        shared_worker: Option<setjoin_pg::ScopedExecutor>,
+        app_pool: setjoin_pg::AppPool,
+        shared_worker: Option<setjoin_pg::AdminWorkerPool>,
         config: Config,
         http: Arc<dyn setjoin_identity::rp::Http>,
         unified: bool,
+        hub: Option<setjoin_pg::ListenHub>,
     ) -> Result<Self, String> {
         if config.secret.is_empty() || config.issuer.is_empty() {
             return Err("JWT secret and issuer required".into());
         }
-        let exec = if !config.db_encryption_key.is_empty() || !config.audit_hmac_key.is_empty() {
-            exec.with_audit_keys(
+        let app_pool = if !config.db_encryption_key.is_empty() || !config.audit_hmac_key.is_empty()
+        {
+            app_pool.with_audit_keys(
                 config.db_encryption_key.clone(),
                 config.audit_hmac_key.clone(),
             )
         } else {
-            exec
+            app_pool
         };
         let pem = if matches!(
             config.profile,
@@ -421,7 +490,7 @@ impl AuthServer {
             None
         };
         let keys = setjoin_authz::signing_keys::KeySet::load(
-            &exec,
+            &app_pool,
             config.secret.as_bytes(),
             config.profile,
         )
@@ -435,28 +504,47 @@ impl AuthServer {
             .filter(|s| !s.is_empty())
             .or(worker_env.as_deref())
             .or_else(|| (!config.dsn.is_empty()).then_some(config.dsn.as_str()));
-        let auth_worker = match resolved_worker_dsn {
-            Some(dsn) => {
-                let mut w = setjoin_pg::ScopedExecutor::from_dsn(dsn, 8).map_err(|e| e.0)?;
+        let has_worker_pool = shared_worker.is_some() || resolved_worker_dsn.is_some();
+        let admin_pool = match shared_worker {
+            Some(w) => {
                 if !config.db_encryption_key.is_empty() || !config.audit_hmac_key.is_empty() {
-                    w = w.with_audit_keys(
+                    Some(w.with_audit_keys(
                         config.db_encryption_key.clone(),
                         config.audit_hmac_key.clone(),
-                    );
+                    ))
+                } else {
+                    Some(w)
                 }
-                w
             }
-            None => exec.clone(),
+            None => match resolved_worker_dsn {
+                Some(dsn) => {
+                    let p = setjoin_pg::AdminWorkerPool::from_dsn(dsn, 8).map_err(|e| e.0)?;
+                    if !config.db_encryption_key.is_empty() || !config.audit_hmac_key.is_empty() {
+                        Some(p.with_audit_keys(
+                            config.db_encryption_key.clone(),
+                            config.audit_hmac_key.clone(),
+                        ))
+                    } else {
+                        Some(p)
+                    }
+                }
+                None => None,
+            },
         };
-        let pre_auth_pool = auth_worker.try_worker_pool().map(|w| w.admin_pool());
-        let device_resolver = setjoin_authz::device::DeviceResolver::new(
-            exec.clone(),
+        let mut device_resolver = setjoin_authz::device::DeviceResolver::new(
+            app_pool.clone(),
             config.secret.as_bytes().to_vec(),
             config.profile,
-        )
-        .with_worker(auth_worker.clone());
-        let auth_db = setjoin_pg::AuthDb::from_executors(exec.clone(), auth_worker);
-        let app_db = setjoin_pg::AuthDb::from_executors(exec.clone(), exec.clone());
+        );
+        if let Some(ref admin) = admin_pool {
+            device_resolver = device_resolver.with_worker(admin.clone());
+        }
+        let app_db = setjoin_pg::AuthDb::app_only(app_pool.clone());
+        let auth_db = match &admin_pool {
+            Some(admin) => setjoin_pg::AuthDb::from_pools(app_pool.clone(), admin.clone()),
+            None => app_db.clone(),
+        };
+        let pre_auth_pool = admin_pool;
         // #458: fail closed at boot if `feature.forgot_password` cannot be read.
         let forgot_password = login::enabled(&auth_db, "feature.forgot_password")
             .await
@@ -471,49 +559,16 @@ impl AuthServer {
                 None
             };
         let revocations =
-            revocations::Revocations::load(&config.dsn, config.worker_dsn.as_deref()).await;
+            revocations::Revocations::load(config.worker_dsn.as_deref().or(worker_env.as_deref()))
+                .await;
         let native_push = if config.vapid_private_key.is_empty() {
             Default::default()
         } else {
             setjoin_identity::push_delivery::Dispatch::from_env()
         };
-        let recovery_worker = match shared_worker.clone() {
-            Some(w) => Some(setjoin_pg::AuthDb::from_executors(w.clone(), w)),
-            None => config
-                .worker_dsn
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .or_else(|| (!config.dsn.is_empty()).then_some(config.dsn.as_str()))
-                .map(|dsn| {
-                    setjoin_pg::ScopedExecutor::from_dsn(dsn, 4)
-                        .map(|w| setjoin_pg::AuthDb::from_executors(w.clone(), w))
-                        .map_err(|e| e.0)
-                })
-                .transpose()?,
-        };
-        // #342: Go's guest-invite workerPool on its own two-connection pool
-        // (or shared worker pool in unified setjoind mode).
-        let guest_worker = match shared_worker {
-            Some(w) => Some(w),
-            None => config
-                .worker_dsn
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .or_else(|| (!config.dsn.is_empty()).then_some(config.dsn.as_str()))
-                .map(|dsn| setjoin_pg::ScopedExecutor::from_dsn(dsn, 2).map_err(|e| e.0))
-                .transpose()?,
-        }
-        .map(|w| {
-            let w = if !config.db_encryption_key.is_empty() || !config.audit_hmac_key.is_empty() {
-                w.with_audit_keys(
-                    config.db_encryption_key.clone(),
-                    config.audit_hmac_key.clone(),
-                )
-            } else {
-                w
-            };
-            setjoin_pg::AuthDb::from_executors(w.clone(), w)
-        });
+        let recovery_worker = has_worker_pool.then(|| auth_db.clone());
+        // #342: share the single long-lived AuthDb (`app_pool` + `admin_pool`).
+        let guest_worker = has_worker_pool.then(|| auth_db.clone());
         match &guest_worker {
             Some(w) => {
                 if let Err(e) = setjoin_identity::guest_invite::readiness(w).await {
@@ -576,8 +631,42 @@ impl AuthServer {
         } else {
             None
         };
-        let ca_engine = setjoin_authz::policy::eval::Engine::new(exec.clone());
-        ca_engine.initialize().await;
+        let keys_arc = Arc::new(keys);
+        let (policy_stop, pr_stop_rx) = tokio::sync::watch::channel(false);
+        let (policy_runtime, ca_engine) = match &pre_auth_pool {
+            Some(admin) => {
+                let mut pr_cfg = setjoin_authz::policy_runtime::PolicyRuntimeConfig::new(
+                    &config.dsn,
+                    config.worker_dsn.as_deref().unwrap_or(""),
+                    &config.issuer,
+                )
+                .with_direct_dsn(&config.direct_dsn)
+                .with_managed_auth_chain(false)
+                .with_device_secret(config.secret.as_bytes().to_vec(), config.profile);
+                if let Some(ref geo_db) = geo {
+                    pr_cfg = pr_cfg.with_geo(geo_db.clone());
+                }
+                let runtime = setjoin_authz::policy_runtime::PolicyRuntime::build_with_pools(
+                    pr_cfg,
+                    app_pool.clone(),
+                    admin.clone(),
+                    Arc::new(AuthKeySource {
+                        keys: Arc::clone(&keys_arc),
+                        profile: legacy.clone(),
+                    }),
+                    hub,
+                    pr_stop_rx,
+                )
+                .await?;
+                let engine = runtime.engine().clone();
+                (Some(Arc::new(runtime)), engine)
+            }
+            None => {
+                let engine = Arc::new(setjoin_authz::policy::eval::Engine::new(app_pool.clone()));
+                engine.initialize().await;
+                (None, engine)
+            }
+        };
         Ok(Self {
             saml,
             rp,
@@ -611,12 +700,14 @@ impl AuthServer {
             captcha_used: Default::default(),
             boot_posture: None,
             ad_writeback,
-            exec,
+            app_pool,
             auth_db,
             app_db,
             pre_auth_pool,
+            policy_runtime,
+            _policy_stop: Some(policy_stop),
             device_resolver,
-            keys: Some(Arc::new(keys)),
+            keys: Some(keys_arc),
             legacy,
             config,
             unified,
@@ -624,7 +715,7 @@ impl AuthServer {
     }
     /// Embedding/test seam (#342): replace the guest-invite worker executor; the
     /// configured audit keys are applied. Grants no identity authority.
-    pub fn with_guest_worker(mut self, worker: setjoin_pg::ScopedExecutor) -> Self {
+    pub fn with_guest_worker(mut self, worker: setjoin_pg::AdminWorkerPool) -> Self {
         let w = if !self.config.db_encryption_key.is_empty()
             || !self.config.audit_hmac_key.is_empty()
         {
@@ -635,7 +726,7 @@ impl AuthServer {
         } else {
             worker
         };
-        self.guest_worker = Some(setjoin_pg::AuthDb::from_executors(w.clone(), w));
+        self.guest_worker = Some(setjoin_pg::AuthDb::from_pools(self.app_pool.clone(), w));
         self
     }
     /// Attach the shared threat gate (#349). main.rs passes the gate that the
@@ -673,7 +764,7 @@ impl AuthServer {
         request_dsn: &str,
         worker_dsn: &str,
     ) -> Result<Self, Error> {
-        let request = setjoin_pg::ScopedExecutor::from_dsn(request_dsn, 4).map_err(|e| e.0)?;
+        let request = setjoin_pg::AppPool::from_dsn(request_dsn, 4).map_err(|e| e.0)?;
         let worker = setjoin_threat::WorkerPools::from_dsn(worker_dsn)?;
         let geo = if self.config.geoip_path.is_empty() {
             None
@@ -1271,7 +1362,11 @@ impl AuthServer {
                         body(format!(r#"{{"status":"{overall}"}}"#)),
                     )
                 }
-                "/ready" => match self.exec.read("SELECT 1", &[]).await {
+                "/ready" => match self
+                    .app_pool
+                    .run_public_read_pipelined("SELECT 1", &[])
+                    .await
+                {
                     Ok(_) => Response::new(body("")),
                     Err(_) => finish_response(
                         Response::builder()
@@ -2347,9 +2442,9 @@ mod unit_tests {
         if config.secret.is_empty() {
             config.secret = "unit-test-secret-at-least-32-bytes!".into();
         }
-        let exec = setjoin_pg::ScopedExecutor::from_dsn("postgres://nobody@127.0.0.1:1/none", 1)
+        let pool = setjoin_pg::AppPool::from_dsn("postgres://nobody@127.0.0.1:1/none", 1)
             .expect("lazy pool");
-        let mut s = AuthServer::new(exec);
+        let mut s = AuthServer::new(pool);
         s.config = config;
         s
     }
@@ -2406,8 +2501,8 @@ mod unit_tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_secs_f64();
-        let sm2_keys = setjoin_authz::profile_jwt::ProfileKeys::from_pem(Some(&pem), None)
-            .expect("sm2 keys");
+        let sm2_keys =
+            setjoin_authz::profile_jwt::ProfileKeys::from_pem(Some(&pem), None).expect("sm2 keys");
         let claims = sm2_keys
             .validate(&token, "mailserver", "mailserver-gateway", now, false)
             .expect("SM2 token verifies");
@@ -2748,6 +2843,27 @@ mod unit_tests {
         assert_eq!(status_no_body(204).status().as_u16(), 204);
         assert_eq!(status_no_body(0).status().as_u16(), 500);
         assert_eq!(status_no_body(1000).status().as_u16(), 500);
+    }
+
+    #[tokio::test]
+    async fn auth_server_app_pool_and_key_source_traits() {
+        let cfg = Config::for_secret("unit-test-secret-at-least-32-bytes!".into());
+        let s = test_server(cfg);
+        let _ = s.app_pool();
+
+        let rng = ring::rand::SystemRandom::new();
+        let der = ring::signature::EcdsaKeyPair::generate_pkcs8(
+            &ring::signature::ECDSA_P256_SHA256_FIXED_SIGNING,
+            &rng,
+        )
+        .unwrap();
+        let secret = b"unit-test-secret-at-least-32-bytes!";
+        let enc = setjoin_config_secret::seal_column(der.as_ref(), secret, CryptoProfile::Standard).unwrap();
+        let ks = setjoin_authz::signing_keys::KeySet::from_sealed("k-test", &enc, secret).unwrap();
+        let aks = AuthKeySource { keys: Arc::new(ks), profile: None };
+        assert!(setjoin_authz::token::KeySource::profile_keys(&aks).is_none());
+        assert!(setjoin_authz::token::KeySource::key(&aks, "k-test").await.is_some());
+        assert!(setjoin_authz::token::KeySource::key(&aks, "missing").await.is_none());
     }
 }
 

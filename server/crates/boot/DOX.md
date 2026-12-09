@@ -20,7 +20,7 @@ multipart cleanup; MinIO connectivity/health row; WORM policy; config.env;
 security seed tripwire; connector secrets then named secrets in separate
 transactions. No worker transfer flags select boot steps.
 
-Credentials: request DSN for schema/RLS, health/config/toggles; owner DSN for
+Credentials: `AppPool` handles schema/RLS, health/config/toggles. `WorkerPool` handles recovery and report transactions. The fixed `MonthlyPartitions` operation uses the optional owner DSN for
 partition DDL (skipped when `DB_OWNER_DSN` is unset per DEPLOY-004 so runtime units
 never attempt DDL as `setjoin_app`, #297); worker DSN for cross-tenant recovery/report.
 No SET ROLE. Recovery and report call existing reducers. Config upgrades lock Go's

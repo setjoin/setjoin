@@ -16,7 +16,6 @@ pub(super) mod account;
 pub mod batch;
 pub mod blob;
 pub mod changes;
-pub mod device_cache;
 mod download;
 pub mod envelope;
 pub mod family;
@@ -68,7 +67,7 @@ use setjoin_jmap::{
     ChangesError, EmailBatch, EmailGet, EmailSet, EmptySeen, GetOutcome, SeenEffect,
     SetBatch, SetBatchOutcome, SetOutcome, SnoozeOutcome,
 };
-use setjoin_pg::{MailboxAuthContext, ScopedExecutor};
+use setjoin_pg::{AppPool, MailboxAuthContext, WorkerPool};
 use sha2::{Digest as _, Sha256};
 
 use crate::routes::{BoxFuture, Intercept, RequestContext};
@@ -99,7 +98,7 @@ pub const PRECHECK_TIMEOUT: Duration = setjoin_authz::PRECHECK_TIMEOUT;
 const REQUEST_AUTHORITY_GENERATION: Generation = Generation(1);
 
 pub struct JmapServices {
-    pub worker: ScopedExecutor,
+    pub worker: WorkerPool,
     pub store: Option<Arc<crate::recovery_worker::S3Store>>,
     pub continuity_boot: Option<String>,
     /// Continuity/get|present signer, loaded together with `continuity_boot` (#377).
@@ -114,7 +113,7 @@ pub struct JmapServices {
     pub search_facade: Option<Arc<crate::search_facade::GatewaySearchFacade>>,
 }
 impl JmapServices {
-    pub fn new(worker: ScopedExecutor, hostname: String, max_upload: i64) -> Self {
+    pub fn new(worker: WorkerPool, hostname: String, max_upload: i64) -> Self {
         Self {
             worker,
             hostname,
@@ -137,7 +136,7 @@ impl JmapServices {
         self.search_facade = Some(facade);
         self
     }
-    pub fn from_env(worker: ScopedExecutor) -> Self {
+    pub fn from_env(worker: WorkerPool) -> Self {
         let mut services = Self::new(
             worker,
             std::env::var("HOSTNAME").unwrap_or_else(|_| "localhost".into()),
@@ -178,14 +177,30 @@ impl JmapServices {
 
 pub struct JmapCommands<K: KeySource = jwks::Jwks> {
     pub services: Option<Arc<JmapServices>>,
-    pub exec: ScopedExecutor,
+    pub exec: AppPool,
     /// Cross-mailbox submission fan-out uses DB_WORKER_DSN (fallback DB_DSN).
-    pub worker: Option<ScopedExecutor>,
+    pub worker: Option<WorkerPool>,
     pub keys: K,
     /// Go's `JWT_ISSUER` (default `mailserver`).
     pub issuer: String,
     /// Optional process-local worker mirror; absence retains per-request DB admission.
-    pub denylist: Option<Arc<crate::workers::SessionDenylist>>,
+    pub denylist: Option<Arc<setjoin_authz::session_denylist::SessionDenylist>>,
+    pub tx_factory: setjoin_authz::principals::TxFactory,
+}
+
+/// Run a 1-RTT `BEGIN READ ONLY` query on `WorkerPool` (`DB_WORKER_DSN` /
+/// `setjoin_worker`, `BYPASSRLS`) carrying the authenticated mailbox/actor
+/// GUCs and deployment encryption/audit keys (for cross-user S/MIME directory
+/// and key lookups).
+pub(super) async fn worker_mailbox_read(
+    worker_pool: &WorkerPool,
+    auth: &setjoin_pg::MailboxAuthContext,
+    sql: &'static str,
+    params: &[setjoin_pg::Param<'_>],
+) -> Result<Vec<setjoin_pg::Row>, setjoin_pg::StatementFailure> {
+    worker_pool
+        .run_read_only_pipelined(Some(auth.actor()), Some(auth.mailbox()), sql, params)
+        .await
 }
 
 /// The route-table entry; cheap to clone.
@@ -359,14 +374,6 @@ enum Buffered {
 }
 
 impl<K: KeySource> JmapCommands<K> {
-    pub(super) fn tx_factory(&self) -> Option<setjoin_authz::principals::TxFactory> {
-        let worker = self
-            .worker
-            .as_ref()
-            .or_else(|| self.services.as_ref().map(|s| &s.worker));
-        crate::policy_composition::tx_factory_from_executors(&self.exec, worker)
-    }
-
     async fn serve(&self, req: Request<Body>, ctx: RequestContext) -> Response<Body> {
         if http::matches(req.method(), req.uri().path()) {
             return self.try_http(req, &ctx).await;
@@ -407,6 +414,34 @@ impl<K: KeySource> JmapCommands<K> {
         ctx: &RequestContext,
         scope: crate::deny::Scope,
     ) -> Result<(Request<Body>, setjoin_authz::Authorized), Response<Body>> {
+        if let Some(admission) = req
+            .extensions()
+            .get::<setjoin_authz::policy_gate::GateAdmission>()
+            .cloned()
+        {
+            if scope == crate::deny::Scope::Member && admission.is_guest() {
+                return Err(crate::deny::native(
+                    crate::deny::Refusal::Guest,
+                    req.headers(),
+                    ctx,
+                ));
+            }
+            let authorized = match admission
+                .to_authorized(self.tx_factory.app_pool(), false)
+                .await
+            {
+                Ok(auth) => auth,
+                Err(_) => {
+                    return Err(crate::http_gate::problem(
+                        req.headers(),
+                        &ctx.identity,
+                        503,
+                        "service unavailable",
+                    ));
+                }
+            };
+            return Ok((req, authorized));
+        }
         let authorized =
             match crate::deny::admit(&self.exec, &self.keys, &self.issuer, &req, scope).await {
                 Ok(authorized) => authorized,
@@ -414,14 +449,14 @@ impl<K: KeySource> JmapCommands<K> {
             };
         let identity = authorized.context();
         let Some(denylist) = &self.denylist else {
-            return Err(crate::admission::revoked_problem(
+            return Err(crate::http_gate::revoked_problem(
                 req.headers(),
                 &ctx.identity,
                 "Session verification unavailable — re-authenticate.",
             ));
         };
         let Ok(issued) = jiff::Timestamp::from_second(authorized.issued_at()) else {
-            return Err(crate::admission::problem(
+            return Err(crate::http_gate::problem(
                 req.headers(),
                 &ctx.identity,
                 503,
@@ -441,7 +476,7 @@ impl<K: KeySource> JmapCommands<K> {
             ));
         }
         if !denylist.loaded() {
-            return Err(crate::admission::revoked_problem(
+            return Err(crate::http_gate::revoked_problem(
                 req.headers(),
                 &ctx.identity,
                 "Session verification unavailable — re-authenticate.",
@@ -677,9 +712,7 @@ impl<K: KeySource> JmapCommands<K> {
                 MailboxAuthContext::from_authenticated_user(actor_id, REQUEST_AUTHORITY_GENERATION)
             }
         };
-        let Some(tx) = self.tx_factory() else {
-            return ("error".into(), ws_request::server_fail());
-        };
+        let tx = &self.tx_factory;
         let digest_bytes: [u8; 32] = Sha256::digest(raw_args.as_bytes()).into();
         let digest = Digest(digest_bytes);
 
@@ -722,7 +755,7 @@ impl<K: KeySource> JmapCommands<K> {
             }
             Claimed::Family(request) => {
                 let cx = family::Cx::new(
-                    &self.exec,
+                    self.tx_factory.clone(),
                     self.services.as_deref(),
                     &primary_auth,
                     user_id,
@@ -924,12 +957,15 @@ impl<K: KeySource> JmapCommands<K> {
                 ) else {
                     return ("error".into(), ws_request::server_fail());
                 };
+                let Some(worker) = self.worker.as_ref() else {
+                    return ("error".into(), ws_request::server_fail());
+                };
                 let (m, json) = submission::response_call(
                     &tx,
                     &read_cap,
                     &submit_cap,
                     &resolved.auth,
-                    self.worker.as_ref().unwrap_or(&self.exec),
+                    worker,
                     self.services.as_deref(),
                     request,
                     operation,
@@ -1443,10 +1479,10 @@ impl<K: KeySource> JmapCommands<K> {
                     .services
                     .as_ref()
                     .map(|s| &s.worker)
-                    .or(self.worker.as_ref())
-                    .unwrap_or(&self.exec);
+                    .or(self.worker.as_ref());
                 let raw = smime_decrypt::decrypt_email_result(
-                    &self.exec,
+                    &tx,
+                    &read_cap,
                     key_worker,
                     self.services.as_ref().and_then(|s| s.store.as_deref()),
                     self.services
@@ -1675,18 +1711,11 @@ pub(crate) fn random() -> Option<[u8; 16]> {
 /// Execute a `SqlScope::WorkerBypass` read contract on `worker`'s `WorkerPool`
 /// in a read-only transaction (matching `bins/gateway/src/recovery.rs`).
 pub(super) async fn worker_read_contract(
-    worker: &ScopedExecutor,
+    worker: &WorkerPool,
     contract: &'static setjoin_pg::SqlContract,
     values: &[&(dyn setjoin_pg::ToSql + Sync)],
 ) -> Result<Vec<setjoin_pg::Row>, setjoin_pg::StatementFailure> {
-    let wp = worker
-        .try_worker_pool()
-        .ok_or_else(|| setjoin_pg::StatementFailure {
-            hint: None,
-            sqlstate: None,
-            message: "worker pool unavailable".into(),
-        })?;
-    let mut tx = wp.begin_repeatable_read_only().await?;
+    let mut tx = worker.begin_repeatable_read_only().await?;
     let rows = tx.query_contract(contract, values).await;
     let _ = tx.rollback().await;
     rows
@@ -1695,7 +1724,7 @@ pub(super) async fn worker_read_contract(
 /// Cross-mailbox blob download ownership check: verifies delegated account
 /// read grant via `TxFactory`, then runs `HTTP_BLOB_DOWNLOAD_ALLOWED` on `WorkerPool`.
 pub(super) async fn download_allowed(
-    worker: &ScopedExecutor,
+    worker: &WorkerPool,
     tx_factory: &setjoin_authz::principals::TxFactory,
     user: &setjoin_authz::principals::UserPrincipal,
     primary_mailbox: Option<i64>,
@@ -1729,10 +1758,10 @@ pub(super) async fn download_allowed(
 }
 
 /// Read-only push state tokens for WS/SSE via capability-gated [`setjoin_authz::principals::TxFactory`].
-pub(super) async fn push_tokens(exec: &ScopedExecutor, scope: &MailboxAuthContext) -> [String; 6] {
-    let Some(tx) = crate::policy_composition::tx_factory_from_executors(exec, None) else {
-        return std::array::from_fn(|_| "unavailable".to_owned());
-    };
+pub(super) async fn push_tokens(
+    tx: &setjoin_authz::principals::TxFactory,
+    scope: &MailboxAuthContext,
+) -> [String; 6] {
     let Ok(mb) = tx
         .mint_capability_primary_mailbox(scope.actor(), "", "")
         .await
@@ -1742,7 +1771,7 @@ pub(super) async fn push_tokens(exec: &ScopedExecutor, scope: &MailboxAuthContex
     let Ok(read_cap) = mb.require_read() else {
         return std::array::from_fn(|_| "unavailable".to_owned());
     };
-    setjoin_jmap::push_state::tokens(&tx, &read_cap).await
+    setjoin_jmap::push_state::tokens(tx, &read_cap).await
 }
 
 #[cfg(test)]

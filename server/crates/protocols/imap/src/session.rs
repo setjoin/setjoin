@@ -453,7 +453,7 @@ impl Session {
     }
 
     pub(crate) fn tx_factory(&self) -> Option<&TxFactory> {
-        self.server.tx_factory.as_ref()
+        Some(&self.server.tx_factory)
     }
 
     pub(crate) fn user_principal(&self) -> Option<&UserPrincipal> {

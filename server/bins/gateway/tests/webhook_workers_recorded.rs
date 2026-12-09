@@ -16,7 +16,6 @@ use serde_json::{json, Value};
 use setjoin_config_secret::{seal_column, CryptoProfile};
 use setjoin_conformance::{fixture, harness::Db};
 use setjoin_gateway::webhook::{Dispatcher, PublicationWorker, RetryWorker};
-use setjoin_pg::workers::WorkerDatabase;
 use setjoin_platform::webhook_secret::SecretCodec;
 use std::sync::{Arc, Mutex};
 
@@ -771,7 +770,11 @@ async fn run_case(
         .run()?;
     } else {
         let dispatcher = Dispatcher::unguarded_for_tests(
-            WorkerDatabase::new(&db.dsn)?,
+            setjoin_pg::WorkerPool::from_dsn_with(
+                &db.dsn,
+                8,
+                setjoin_gateway::webhook::pool_timeouts(),
+            )?,
             Some(SecretCodec::new(MASTER.as_bytes(), CryptoProfile::Standard)),
         );
         if case.worker == "retry" {

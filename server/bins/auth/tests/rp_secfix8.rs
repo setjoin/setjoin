@@ -25,9 +25,9 @@ fn fixture() -> Value {
 async fn registry() -> Arc<Registry> {
     let app_dsn = std::env::var("DB_APP_DSN").unwrap();
     let worker_dsn = std::env::var("DB_WORKER_DSN").unwrap_or_else(|_| app_dsn.clone());
-    let app = setjoin_pg::ScopedExecutor::from_dsn(&app_dsn, 4).unwrap();
-    let worker = setjoin_pg::ScopedExecutor::from_dsn(&worker_dsn, 4).unwrap();
-    let exec = setjoin_pg::AuthDb::from_executors(app, worker);
+    let app = setjoin_pg::AppPool::from_dsn(&app_dsn, 4).unwrap();
+    let worker = setjoin_pg::AdminWorkerPool::from_dsn(&worker_dsn, 4).unwrap();
+    let exec = setjoin_pg::AuthDb::from_pools(app, worker);
     Registry::load(
         exec,
         fixture()["secret"].as_str().unwrap().as_bytes(),

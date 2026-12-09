@@ -9,16 +9,17 @@ use hyper::{Method, Request, Response};
 use serde::de::{MapAccess, Visitor};
 use setjoin_authz::token::KeySource;
 use setjoin_mailboxes::mailboxes as db;
-use setjoin_pg::{CommandOutcome, Rejection, ScopedExecutor, StatementFailure};
+use setjoin_pg::{AppPool, CommandOutcome, Rejection, StatementFailure, WorkerPool};
 use std::fmt;
 use std::sync::Arc;
 
 pub struct MailboxesRoute<K: KeySource + 'static> {
-    pub exec: ScopedExecutor,
+    pub exec: AppPool,
     /// The `setjoin_worker` credential: delete and the lifecycle reducers.
-    pub worker: ScopedExecutor,
+    pub worker: WorkerPool,
     pub keys: Arc<K>,
     pub issuer: String,
+    pub tx_factory: setjoin_authz::principals::TxFactory,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -595,7 +596,7 @@ pub(crate) fn unknown_outcome(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn worker_write_contract<T, P>(
-    worker: &ScopedExecutor,
+    worker: &WorkerPool,
     proof: &setjoin_authz::principals::AdminPermissionProof,
     command_name: &'static str,
     contract: &'static setjoin_pg::SqlContract,
@@ -621,7 +622,7 @@ where
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn worker_write_contract_family<T, P>(
-    worker: &ScopedExecutor,
+    worker: &WorkerPool,
     _proof: &setjoin_authz::principals::AdminPermissionProof,
     family: &'static str,
     command_name: &'static str,
@@ -634,10 +635,7 @@ where
     P: FnOnce(&[setjoin_pg::Row]) -> Result<T, StatementFailure>,
 {
     let op = setjoin_contracts::ids::OperationId(operation);
-    let Some(pool) = worker.try_worker_pool() else {
-        return CommandOutcome::RolledBack(Rejection::Unavailable);
-    };
-    let mut tx = match pool.begin_read_write().await {
+    let mut tx = match worker.begin_read_write().await {
         Ok(tx) => tx,
         Err(e) => return CommandOutcome::RolledBack(Rejection::Statement(e)),
     };
@@ -697,11 +695,12 @@ impl<K: KeySource + 'static> Intercept for MailboxesRoute<K> {
         })
     }
     fn handle(&self, mut r: Request<Body>, c: RequestContext) -> BoxFuture<Response<Body>> {
-        let (exec, worker, keys, issuer) = (
+        let (exec, worker, keys, issuer, factory) = (
             self.exec.clone(),
             self.worker.clone(),
             self.keys.clone(),
             self.issuer.clone(),
+            self.tx_factory.clone(),
         );
         Box::pin(async move {
             let what = action(r.method(), r.uri().path()).expect("matched route");
@@ -710,11 +709,6 @@ impl<K: KeySource + 'static> Intercept for MailboxesRoute<K> {
             let auth = match verdict {
                 Ok(auth) => auth,
                 Err(refusal) => return crate::deny::answer(refusal, r, &c).await,
-            };
-            let Some(factory) =
-                crate::policy_composition::tx_factory_from_executors(&exec, Some(&worker))
-            else {
-                return bare(503, "service unavailable", &c, "");
             };
             let Some(operation) = crate::jmap::random() else {
                 return bare(503, "service unavailable", &c, "");

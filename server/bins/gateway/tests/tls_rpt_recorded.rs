@@ -15,7 +15,7 @@ use drain_oracle::{settle, BoxError, GoTick};
 use serde_json::{json, Value};
 use setjoin_conformance::harness::Db;
 use setjoin_gateway::tls_rpt::TlsRptReport;
-use setjoin_pg::workers::WorkerDatabase;
+use setjoin_pg::WorkerPool;
 use std::sync::{Arc, Mutex};
 
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -386,7 +386,7 @@ async fn run_case(
             let sep = if db.dsn.contains('?') { '&' } else { '?' };
             format!("{}{sep}options=-csearch_path%3Dpg_catalog", db.dsn)
         };
-        let database = WorkerDatabase::new(&worker_dsn)?;
+        let database = WorkerPool::from_dsn(&worker_dsn, 2)?;
         let worker = if case.guard {
             TlsRptReport::new(database, HOST.into())
         } else {
@@ -536,7 +536,7 @@ async fn toggle_default_is_on_and_a_stored_row_wins() -> Result<(), BoxError> {
     owner
         .batch_execute("DELETE FROM feature_toggles WHERE key='feature.tls_rpt'")
         .await?;
-    let database = WorkerDatabase::new(&db.dsn)?;
+    let database = WorkerPool::from_dsn(&db.dsn, 2)?;
     let default = setjoin_gateway::tls_rpt::enabled(&database).await;
     owner
         .batch_execute(
@@ -587,7 +587,7 @@ async fn rua_comma_separated_prefers_https_and_falls_back_only_on_failure() -> R
             )
             .await?;
     }
-    let worker = TlsRptReport::unguarded_for_tests(WorkerDatabase::new(&db.dsn)?, HOST.into());
+    let worker = TlsRptReport::unguarded_for_tests(WorkerPool::from_dsn(&db.dsn, 2)?, HOST.into());
     worker.tick().await;
 
     let remaining: i64 = owner

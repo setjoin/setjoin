@@ -315,53 +315,32 @@ HTTPS swap; HTTP shutdown has no worker switch, and Rust's `http_lifecycle.rs` o
 listener closure, completion of active requests, and the 30-second drain limit over HTTP
 sockets.
 
-Cron's lifetime advisory lock is also held by the Go scheduler. Disabling a
-single Go cron task does not release that lock, so a Rust scheduler built with
-`CronScheduler::acquire` cannot run beside live Go cron; #365's per-task mode
-below is how tasks leave Go one at a time. The scheduler catalog registers no
-callbacks on its own. Frozen Go's current scheduler does not write
-`cron_run_log`.
-
 ### Cron handover: per-task locks
 
-`CronScheduler::per_task` never takes Go's `cron:scheduler-single-flight`. Each
-task is added with `register_transferred(name, action, GO_WORKERS_OFF)`, which
-(1) refuses unless Go's copy is off (`cron:<name>` or the whole-scheduler
-`cron`, the same guard as the other workers), and (2) holds the session
-advisory lock `cron-task:<name>` on its own backend for as long as the task is
-registered, so a second Rust scheduler cannot run it either. Go keeps its
-scheduler lock for the tasks it still runs and skips names in `GO_WORKERS_OFF`
-(#259), so a task never runs in both. Every tick checks each task connection;
-losing one aborts running jobs and stops the scheduler. Shutdown joins the
-jobs, then releases the locks. The executable maps
-`RUST_WORKERS_ON=cron:<task>` to this, needing `DB_DSN` (worker credential via
-`DB_WORKER_DSN`; audit keys `DB_ENCRYPTION_KEY`/`AUDIT_HMAC_KEY` when set, as
-Go's pool does), and refuses a task without a Rust callback
-(`cron_catalog::cron_action`; since #407 every Go task has one). To move a family's cron task: add its callback
-(one fixed reducer statement through `WorkerDatabase::run_cron_statement`),
-record a Go seed-plus-one-tick oracle (the `cron_tick_test.go.txt` overlay runs
-Go's real `Worker.runDueTasks`), then deploy Go with `GO_WORKERS_OFF=cron:<task>`
-and Rust with `RUST_WORKERS_ON=cron:<task>`; roll back by removing both.
-Tests: `cron_handover` (no double run, guard, lock loss, executable startup);
-`chat_cron_recorded` (Chat oracle, #365). Chat's `chat-chain-anchor` and
-`chat-purge-expired` are the first tasks moved.
+Worker-bearing gateways register selected cron tasks with the supervisor's
+`ScheduleRunner`. Replicas claim due rows in `worker_schedules` with
+`FOR UPDATE SKIP LOCKED`. Fencing tokens protect renewal and completion.
+The runner respects per-task advisory locks for rolling handover, renews
+active leases, and stops accepting jobs on shutdown. An expired lease allows
+another node to recover a job after process loss. Tasks declaring safe release
+can hand off earlier during graceful drain. The old `SETJOIN_SCHEDULE_LEASES`
+switch has no effect. See the gateway's `cron_handover` and `worker_supervisor`
+tests for competing claimants, restart and bounded shutdown.
 
 ### Cron catalog (#407)
 
 `bins/gateway/src/cron_catalog.rs` holds all 31 frozen Go statements (`AllTasks()`
 order) copied verbatim, with the `system_config` COALESCE arguments and the inline
-`prune-bulk-role-jobs` DELETE, each run through `run_cron_statement` (Chat's two keep
-their `chat_workers` callbacks), plus the Rust-only retention task
+`prune-bulk-role-jobs` DELETE, executed by the supervisor on their designated credential, plus the Rust-only retention task
 `prune-rust-operation-receipts` (#473, `@every 1h`, 30 s timeout, `Credential::Worker`,
 running `prune_rust_operation_receipts(5000)` in bounded per-batch transactions up to
 20 batches / 20 s soft budget with `SET LOCAL statement_timeout` bounded to
 `1..=10_000` ms). When `RUST_WORKERS_ON` enables any `cron:*` task and does not
 explicitly list `prune-rust-operation-receipts`, the gateway auto-registers it with
-non-fatal lock-contention skip (still failing on DB/config errors); explicitly listing
-it remains fail-fast. Schedules and timeouts are `workers::task_spec`
+a durable schedule lease. Schedules and timeouts are `workers::task_spec`
 (`go_task_spec` renders Go's spelling). Credential per task: worker DSN, except
 `refresh-antiphish-contact-graph` and `create-monthly-partitions` on `DB_OWNER_DSN`
-(falls back to the worker/request DSN; Go itself runs every task on its worker pool).
+(claimed only by nodes configured with the owner credential).
 `RUST_WORKERS_ON=cron:<task>` accepts every Go task name and `prune-rust-operation-receipts`. Tests: `cron_catalog`
 (parses Go's `tasks.go`: 31 Go tasks + 1 Rust-only task; names, statements, schedules,
 timeouts; startup guard; credential split; multi-batch receipt drain and
@@ -749,8 +728,7 @@ checker). A new family builds problems through the helper and reads bodies with 
 `identity-transitions` (`bins/gateway/src/admin_job_workers.rs`) are explicitly named
 shared-effect workers: `RUST_WORKERS_ON=<name>` starts one, and the gateway refuses to
 start unless `GO_WORKERS_OFF` lists that exact name (`tests/admin_job_workers_startup.rs`).
-They run on `DB_WORKER_DSN` with the deployment audit keys set per session
-(`WorkerDatabase::connect_session`, Go's `AfterConnect`), call Go's reducers and
+They run on `DB_WORKER_DSN` with deployment audit keys applied by `WorkerTx`, call the existing reducers and
 statements unchanged (`bulk-role-jobs` leaves the job `'queued'` on PostgreSQL
 SQLSTATE `57014` instead of stamping `'error'`, matching Go's
 `applyFailureIsCancellation`, #194) and keep Go's cadence (3 s, 3 s, 2 s with
@@ -1689,8 +1667,8 @@ Moved verbatim from `server/AGENTS.md` to keep the hot rail concise while preser
   - `crates/domains/static` (`setjoin-static`, #271) — F20/F22 public surface and Assist; read [DOX.md](crates/domains/static/DOX.md).
   - `crates/domains/recording` (`setjoin-recording`) — recording publication
     adapter over injected trusted stores; see its [DOX.md](crates/domains/recording/DOX.md).
-  - `crates/pg` (`setjoin-pg`) — scoped executor, workers and standalone
-    operator connections; [contract](crates/pg/DOX.md).
+  - `crates/pg` (`setjoin-pg`) — capability pools, direct listeners and standalone
+    operator connections. Authz and pg tests use the private `crates/pg-mint` witness; [contract](crates/pg/DOX.md).
   - `crates/sql-catalog` (`setjoin-sql-catalog`, #541) — zero-proc-macro typed
     SQL contract catalog (`SqlContract`, `SqlScope`, `pg_rfc3339!`);
     [contract](crates/sql-catalog/DOX.md).

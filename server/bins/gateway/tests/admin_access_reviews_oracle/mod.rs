@@ -9,7 +9,7 @@ use setjoin_gateway::{
     admin_access_reviews::AdminAccessReviewsRoute, Body, BoxFuture, Config, Gateway, Intercept,
     RequestContext, RouteTable, TrustedProxies,
 };
-use setjoin_pg::ScopedExecutor;
+use setjoin_pg::AppPool;
 use std::sync::Arc;
 
 struct Probe {
@@ -171,9 +171,9 @@ pub static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// The adapter's default 1 s pool and 2 s statement waits turn into a Go forward
 /// on a loaded host; only the deadlines are widened, never an assertion.
-fn loaded_host_exec(dsn: &str) -> Result<ScopedExecutor, BoxError> {
+fn loaded_host_exec(dsn: &str) -> Result<AppPool, BoxError> {
     let patient = std::time::Duration::from_secs(30);
-    Ok(ScopedExecutor::from_dsn_with(
+    Ok(setjoin_pg::AppPool::from_dsn_with(
         dsn,
         4,
         setjoin_pg::Timeouts {
@@ -542,10 +542,19 @@ pub async fn run(action: &str, kind: &str, fault: Option<&str>) -> Result<(), Bo
         let recording = go.is_some();
         let exec = loaded_host_exec(db.app.as_deref().unwrap_or(&db.dsn))?
             .with_audit_keys("22".repeat(32), String::new());
-        let worker = loaded_host_exec(&worker_dsn)?
-            .with_audit_keys("22".repeat(32), String::new());
+        let worker = setjoin_pg::WorkerPool::from_dsn_with(
+            &worker_dsn,
+            4,
+            setjoin_pg::Timeouts {
+                pool_wait: std::time::Duration::from_secs(30),
+                create: std::time::Duration::from_secs(30),
+                statement: std::time::Duration::from_secs(30),
+            },
+        )
+        .map_err(|e| e.0)?
+        .with_audit_keys("22".repeat(32), String::new());
         let adapter = Probe {
-            inner: AdminAccessReviewsRoute { exec, worker: Some(worker), keys: Arc::new(common::recovery_keys()), issuer: "mailserver".into() },
+            inner: AdminAccessReviewsRoute { tx_factory: crate::common::tx_factory_with(&exec, &Some(&worker)), exec, keys: Arc::new(common::recovery_keys()), issuer: "mailserver".into() },
             changed_status: mutant,
         };
         let mut inventory: Value = serde_json::from_str(include_str!("../../route-inventory.json"))?;

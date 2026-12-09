@@ -16,7 +16,7 @@
 //! Go's global middleware wraps the answer (`SecurityHeaders`, the single
 //! `Cache-Control` authority, `X-Request-ID`) and its `ServeMux` redirects an
 //! unclean path with `307` before any handler runs. Go's guest belt is enforced
-//! natively via `admission::check_guest_belt`: active guests follow `guest_allowlist`,
+//! natively via `PolicyGate::check_optional_guest_belt`: active guests follow `guest_allowlist`,
 //! disallowed or off-program guests return 404, inactive guests return 401, and
 //! unavailable state returns 503. Unauthenticated or invalid JWTs proxy to the SFU.
 //! Without LiveKit configuration Go registers no `/rtc` handler and its root mux
@@ -30,7 +30,7 @@ use hyper::{Method, Request, Response, StatusCode, Uri};
 use hyper_util::client::legacy::{connect::HttpConnector, Client};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use setjoin_authz::token::KeySource;
-use setjoin_pg::ScopedExecutor;
+use setjoin_pg::AppPool;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -115,7 +115,7 @@ const HOP_BY_HOP: [&str; 8] = [
 ];
 
 pub struct RtcRoute<K: KeySource + 'static> {
-    pub exec: ScopedExecutor,
+    pub exec: AppPool,
     pub keys: Arc<K>,
     pub issuer: String,
     configured: bool,
@@ -129,7 +129,7 @@ impl<K: KeySource + 'static> RtcRoute<K> {
     /// `configured` is Go's `meetCfg.Configured()`; `upstream` defaults to
     /// [`SFU_SIGNAL`] unless overridden with [`Self::with_signal_upstream`].
     pub fn new(
-        exec: ScopedExecutor,
+        exec: AppPool,
         keys: Arc<K>,
         issuer: String,
         configured: bool,
@@ -166,7 +166,7 @@ impl<K: KeySource + 'static> RtcRoute<K> {
         self
     }
 
-    /// Skip the adapter-local guest belt when front-door `SessionAdmission`
+    /// Skip the adapter-local guest belt when front-door `PolicyGateHttpAdapter`
     /// already enforces it on `/rtc` and `/rtc/`.
     pub fn without_guest_belt(mut self) -> Self {
         self.check_guest = false;
@@ -250,44 +250,30 @@ impl<K: KeySource + 'static> Intercept for RtcRoute<K> {
                 .path()
                 .strip_prefix("/api")
                 .is_some_and(|rest| rest.starts_with('/'));
-            if !configured {
-                if is_api_mount {
-                    if check_guest {
-                        if let Some(response) = crate::admission::check_guest_belt(
-                            &exec,
-                            &*keys,
-                            &issuer,
-                            req.headers(),
-                            req.method(),
-                            req.uri().path(),
-                            &c.identity,
-                        )
-                        .await
-                        {
-                            return response;
-                        }
-                    }
-                    return crate::surface::unregistered(&req, c.identity.proto);
-                }
+            if !configured && !is_api_mount {
                 return match fallback {
                     Some(fallback) => fallback.serve_spa_or_404(req, c).await,
                     None => crate::surface::unregistered(&req, c.identity.proto),
                 };
             }
             if check_guest {
-                if let Some(response) = crate::admission::check_guest_belt(
-                    &exec,
-                    &*keys,
-                    &issuer,
+                let gate = setjoin_authz::policy_gate::PolicyGate::new(exec, keys, issuer)
+                    .with_guest_allowlist(Arc::new(crate::http_gate::GatewayGuestAllowlist));
+                if let Some(response) = crate::http_gate::HttpPolicyGate::check_optional_guest_belt(
+                    &crate::http_gate::PolicyGateHttpAdapter::new(Arc::new(gate)),
                     req.headers(),
-                    req.method(),
+                    req.method().as_str(),
                     req.uri().path(),
+                    setjoin_authz::policy_gate::ProtocolSurface::Http,
                     &c.identity,
                 )
                 .await
                 {
                     return response;
                 }
+            }
+            if !configured {
+                return crate::surface::unregistered(&req, c.identity.proto);
             }
             serve(req, &c, id, &decoded, &upstream, &client).await
         })
@@ -879,10 +865,7 @@ mod tests {
             signal_upstream_from_url("https://user:pass@livekit.example:7882"),
             "livekit.example:7882"
         );
-        assert_eq!(
-            signal_upstream_from_url("127.0.0.1:9999"),
-            "127.0.0.1:9999"
-        );
+        assert_eq!(signal_upstream_from_url("127.0.0.1:9999"), "127.0.0.1:9999");
         assert_eq!(signal_upstream_from_url("ws://127.0.0.1:0"), SFU_SIGNAL);
         assert_eq!(signal_upstream_from_url("127.0.0.1:0"), SFU_SIGNAL);
         assert_eq!(signal_upstream_from_url("ws://127.0.0.1:"), SFU_SIGNAL);

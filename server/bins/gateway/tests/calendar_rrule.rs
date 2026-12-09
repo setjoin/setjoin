@@ -62,19 +62,24 @@ where
         .get(0);
 
     let exec = common::patient_exec(db.app.as_deref().unwrap_or(&db.dsn), 4)?;
-    let worker = common::patient_exec(&db.dsn, 2)?;
+    let worker = common::patient_worker(&db.dsn, 2)?;
     let keys = Arc::new(common::recovery_keys());
 
     let denylist = common::loaded_denylist(&db).await?;
-    let jmap_route = JmapRoute(Arc::new(JmapCommands {
-        services: None,
-        worker: None,
-        denylist: Some(denylist),
-        exec: exec.clone(),
-        keys: keys.clone(),
-        issuer: "mailserver".into(),
+    let jmap_route = JmapRoute(Arc::new({
+        let __tx_app = exec.clone();
+        JmapCommands {
+            tx_factory: crate::common::tx_factory_with(&__tx_app, &None::<setjoin_pg::WorkerPool>),
+            services: None,
+            worker: None,
+            denylist: Some(denylist),
+            exec: __tx_app,
+            keys: keys.clone(),
+            issuer: "mailserver".into(),
+        }
     }));
     let cal_route = CalendarRoute {
+        tx_factory: crate::common::tx_factory_with(&exec, &worker),
         exec,
         worker,
         queue: None,

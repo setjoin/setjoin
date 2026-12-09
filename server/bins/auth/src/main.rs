@@ -16,10 +16,16 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     )?;
     #[cfg(unix)]
     let mut hup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
-    let exec = setjoin_pg::ScopedExecutor::from_dsn(&config.dsn, 25)
+    let mut app_pool = setjoin_pg::AppPool::from_dsn(&config.dsn, 25)
         .map_err(|_| "open auth request pool")?;
-    let version: i32 = exec
-        .read(
+    if !config.db_encryption_key.is_empty() || !config.audit_hmac_key.is_empty() {
+        app_pool = app_pool.with_audit_keys(
+            config.db_encryption_key.clone(),
+            config.audit_hmac_key.clone(),
+        );
+    }
+    let version: i32 = app_pool
+        .run_public_read_pipelined(
             "SELECT COALESCE(MAX(version),0)::int4 FROM schema_migrations",
             &[],
         )
@@ -33,14 +39,17 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     if version != expected {
         return Err("schema version mismatch".into());
     }
-    let effective_worker_dsn = config.worker_dsn.as_deref().unwrap_or(&config.dsn);
+    let effective_worker_dsn = config
+        .worker_dsn
+        .as_deref()
+        .ok_or("DB_WORKER_DSN required")?;
     let dsn_roles = setjoin_pg::rls_preflight::DsnRoleSummary::from_dsns(
         Some(&config.dsn),
         Some(effective_worker_dsn),
         None,
     );
-    let rls_report = setjoin_pg::rls_preflight::inspect_rls_posture_executor(
-        &exec,
+    let rls_report = setjoin_pg::rls_preflight::inspect_rls_posture_app_pool(
+        &app_pool,
         setjoin_pg::rls_preflight::PostureContext::RuntimeApp,
         Some(dsn_roles),
     )
@@ -79,7 +88,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             }
         }
     };
-    let gate = setjoin_threat::Gate::load(exec.clone(), worker, config.threat.clone(), geo).await?;
+    let gate =
+        setjoin_threat::Gate::load(app_pool.clone(), worker, config.threat.clone(), geo).await?;
     let _watchers = setjoin_threat::Watchers::start(
         gate.clone(),
         &config.direct_dsn,
@@ -87,7 +97,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     )
     .await?;
     let _runtime = if shared_runtime {
-        let tasks = setjoin_threat::RuntimeTasks::new(&config.dsn, config.worker_dsn.as_deref())?;
+        let tasks =
+            setjoin_threat::RuntimeTasks::new(config.worker_dsn.as_deref().unwrap_or_default())?;
         eprintln!("auth-runtime armed: feed=30m token_gc=1m; authserverd retired by process swap");
         Some(setjoin_threat::RuntimeHandle(tokio::spawn(async move {
             tasks.run().await
@@ -95,10 +106,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     } else {
         None
     };
-    let drain_dsn = config.dsn.clone();
     let drain_worker_dsn = config.worker_dsn.clone();
     let server = Arc::new(
-        AuthServer::load(exec, config)
+        AuthServer::load(app_pool, config)
             .await?
             .with_gate(gate)
             .with_boot_posture(boot_posture),
@@ -108,10 +118,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // worker/DB DSN is available so standalone setjoin-auth never strands
     // session_revoke / identity_link notifications when workers are stopped.
     let (drain_stop_tx, drain_stop_rx) = tokio::sync::oneshot::channel::<()>();
-    let drain_task =
-        setjoin_pg::workers::WorkerDatabase::from_dsns(&drain_dsn, drain_worker_dsn.as_deref())
-            .ok()
-            .map(|db| tokio::spawn(run_auth_notify_drain(db, drain_stop_rx)));
+    let drain_task = drain_worker_dsn
+        .as_deref()
+        .map(|dsn| setjoin_pg::WorkerPool::from_dsn(dsn, 4))
+        .transpose()?
+        .map(|pool| tokio::spawn(run_auth_notify_drain(pool, drain_stop_rx)));
     setjoin_auth::serve_until(server, listener, tls, async move {
         #[cfg(unix)]
         {
@@ -145,7 +156,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 }
 
 async fn run_auth_notify_drain(
-    db: setjoin_pg::workers::WorkerDatabase,
+    pool: setjoin_pg::WorkerPool,
     mut stop: tokio::sync::oneshot::Receiver<()>,
 ) {
     const DRAIN_SQL: &str = "WITH batch AS (
@@ -159,7 +170,6 @@ async fn run_auth_notify_drain(
     )
     SELECT (SELECT count(*) FROM batch)::bigint, (SELECT count(*) FROM emitted)::bigint";
     const BATCH: i64 = 500;
-    let mut conn: Option<setjoin_pg::workers::WorkerConnection> = None;
     let mut ticks = tokio::time::interval(std::time::Duration::from_millis(50));
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
@@ -169,24 +179,21 @@ async fn run_auth_notify_drain(
             _ = ticks.tick() => {}
         }
         loop {
-            let active = match conn.as_ref() {
-                Some(c) => c,
-                None => {
-                    let connected = tokio::select! {
-                        biased;
-                        _ = &mut stop => return,
-                        res = db.connect() => res,
-                    };
-                    match connected {
-                        Ok(c) => conn.insert(c),
-                        Err(_) => break,
-                    }
-                }
+            let mut tx = tokio::select! {
+                biased;
+                _ = &mut stop => return,
+                res = pool.begin_read_write() => match res {
+                    Ok(tx) => tx,
+                    Err(_) => break,
+                },
             };
             let queried = tokio::select! {
                 biased;
-                _ = &mut stop => return,
-                res = active.query(DRAIN_SQL, &[(&BATCH, setjoin_pg::Type::INT8)]) => res,
+                _ = &mut stop => {
+                    let _ = tx.rollback().await;
+                    return;
+                }
+                res = tx.query(DRAIN_SQL, &[(&BATCH, setjoin_pg::Type::INT8)]) => res,
             };
             match queried {
                 Ok(rows) => {
@@ -194,12 +201,12 @@ async fn run_auth_notify_drain(
                         .first()
                         .and_then(|r| r.try_get::<_, i64>(0).ok())
                         .unwrap_or(0);
-                    if deleted < BATCH {
+                    if tx.commit().await.is_err() || deleted < BATCH {
                         break;
                     }
                 }
                 Err(_) => {
-                    conn = None;
+                    let _ = tx.rollback().await;
                     break;
                 }
             }

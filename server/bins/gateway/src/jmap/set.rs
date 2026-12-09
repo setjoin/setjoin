@@ -18,7 +18,7 @@ use std::collections::{BTreeMap, HashSet};
 
 use serde_json::value::RawValue;
 use serde_json::Value;
-use setjoin_pg::ScopedExecutor;
+use setjoin_pg::WorkerPool;
 
 use super::envelope::{go_string_array_field, go_string_field, struct_arguments};
 use super::get::parse_id;
@@ -196,7 +196,7 @@ fn extract_creation_blob_ids(raw: &str) -> Option<Vec<String>> {
 /// BYPASSRLS worker pool before the capability transaction. Fails closed on missing worker
 /// or DB error when any attachment blob is referenced.
 pub(super) async fn gate_attachment_blob_ownership(
-    worker: Option<&ScopedExecutor>,
+    worker: Option<&WorkerPool>,
     actor: i64,
     raw_create: &str,
 ) -> Result<GatedCreate, ()> {

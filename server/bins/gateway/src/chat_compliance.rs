@@ -2,15 +2,16 @@
 use crate::{Body, BoxFuture, Intercept, RequestContext};
 use hyper::{Request, Response};
 use setjoin_authz::token::KeySource;
-use setjoin_pg::ScopedExecutor;
+use setjoin_pg::{AppPool, WorkerPool};
 use std::sync::Arc;
 pub struct ChatComplianceRoute<K: KeySource + 'static> {
-    pub exec: ScopedExecutor,
-    pub worker: ScopedExecutor,
+    pub exec: AppPool,
+    pub worker: WorkerPool,
     pub keys: Arc<K>,
     pub issuer: String,
-    pub database: setjoin_pg::workers::WorkerDatabase,
+    pub database: setjoin_pg::WorkerPool,
     pub store: Option<Arc<crate::recovery_worker::S3Store>>,
+    pub tx_factory: setjoin_authz::principals::TxFactory,
 }
 impl<K: KeySource + 'static> Intercept for ChatComplianceRoute<K> {
     fn requires_session(&self, _req: &Request<Body>) -> bool {
@@ -52,7 +53,12 @@ impl<K: KeySource + 'static> Intercept for ChatComplianceRoute<K> {
         })
     }
     fn handle(&self, mut r: Request<Body>, c: RequestContext) -> BoxFuture<Response<Body>> {
-        let (exec, keys, issuer) = (self.exec.clone(), self.keys.clone(), self.issuer.clone());
+        let (exec, keys, issuer, factory) = (
+            self.exec.clone(),
+            self.keys.clone(),
+            self.issuer.clone(),
+            self.tx_factory.clone(),
+        );
         let worker = self.worker.clone();
         let database = self.database.clone();
         let store = self.store.clone();
@@ -84,11 +90,6 @@ impl<K: KeySource + 'static> Intercept for ChatComplianceRoute<K> {
             let auth = match verdict {
                 Ok(auth) => auth,
                 Err(refusal) => return crate::deny::answer(refusal, r, &c).await,
-            };
-            let Some(factory) =
-                crate::policy_composition::tx_factory_from_executors(&exec, Some(&worker))
-            else {
-                return crate::mailboxes::bare(503, "service unavailable", &c, &id);
             };
             let ip = c.identity.client_ip.to_string();
             let Ok(user_principal) = factory.mint_user_from_authorized(&auth, &ip).await else {
@@ -140,7 +141,7 @@ impl<K: KeySource + 'static> Intercept for ChatComplianceRoute<K> {
             };
             let signed_non_admin = !auth.context().signed_admin();
             match exec
-                .read(
+                .run_public_read_pipelined(
                     "SELECT COALESCE((SELECT enabled FROM feature_toggles WHERE key='feature.chat_compliance'),false)",
                     &[],
                 )

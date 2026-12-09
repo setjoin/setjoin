@@ -119,7 +119,7 @@ async fn bare_name_and_logo_persist_and_errors_propagate() -> Result<(), common:
         .await;
 
         let exec = common::patient_exec(db.app.as_deref().unwrap_or(&db.dsn), 4)?;
-        let worker = common::patient_exec(db.worker_dsn(), 4)?;
+        let worker = common::patient_worker(db.worker_dsn(), 4)?;
         let route =
             PlatformTermsRoute::new(exec, Arc::new(common::recovery_keys()), "mailserver".into())
                 .with_worker(worker)

@@ -10,7 +10,7 @@
 //! `NOBYPASSRLS`). Only the cross-mailbox `smtp_submission_send` reducer
 //! (which is explicitly `REVOKE ALL FROM setjoin_app; GRANT EXECUTE TO
 //! setjoin_worker` for cross-mailbox local recipient delivery) and pre-auth
-//! credential/rate-limit bookkeeping run on `WorkerDatabase`.
+//! credential/rate-limit bookkeeping run on `WorkerPool`.
 use crate::{framing, reducer_reply};
 use futures_util::future::BoxFuture;
 use serde_json::Value;
@@ -20,10 +20,7 @@ use setjoin_authz::{
     Authorized, Refusal,
 };
 use setjoin_mime as mime;
-use setjoin_pg::{
-    workers::{WorkerConnection, WorkerDatabase},
-    ScopedExecutor, Type,
-};
+use setjoin_pg::{Type, WorkerPool, WorkerSkipGuc};
 use setjoin_threat::{
     registry::{Closer, ProtocolSessionRegistry},
     tracker::{ConnTracker, UserSlot},
@@ -73,9 +70,7 @@ const COMMAND_TIMEOUT: Duration = Duration::from_secs(300);
 const CONTINUATION_CAP: usize = 8192;
 
 pub struct Submission {
-    db: WorkerDatabase,
-    auth_exec: Option<ScopedExecutor>,
-    app_exec: Option<ScopedExecutor>,
+    db: WorkerPool,
     tx_factory: Option<TxFactory>,
     gate: Option<Arc<dyn ThreatGate>>,
     webhooks: Option<Arc<dyn AuthWebhooks>>,
@@ -92,13 +87,10 @@ pub struct Submission {
 impl Submission {
     /// `Unwired` threat policy mirrors Go's nil interceptor (fixtures only); the
     /// gateway refuses to activate a listener without the shared gate and
-    /// `TxFactory` (`with_app_executor` / `with_tx_factory`).
-    pub fn new(db: WorkerDatabase) -> Self {
-        let auth_exec = db.to_scoped_executor(8).ok();
+    /// `TxFactory` (`with_tx_factory`).
+    pub fn new(db: WorkerPool) -> Self {
         Self {
             db,
-            auth_exec,
-            app_exec: None,
             tx_factory: None,
             gate: None,
             webhooks: None,
@@ -112,24 +104,17 @@ impl Submission {
             passwords: setjoin_authz::basic::PasswordCache::new(),
         }
     }
-    /// Attach the constrained `DB_DSN` (`setjoin_app`) executor for `PolicyGate`
-    /// post-auth checks and derive `TxFactory` from its `AppPool` if not yet set.
-    pub fn with_app_executor(mut self, exec: ScopedExecutor) -> Self {
-        if self.tx_factory.is_none() {
-            self.tx_factory = exec.try_app_pool().map(TxFactory::new);
-        }
-        self.app_exec = Some(exec);
-        self
-    }
     /// Attach a shared capability-gated [`TxFactory`] backed by `AppPool`
-    /// (`setjoin_app`, `NOBYPASSRLS`) for principal minting and `SubmitCapability`.
+    /// (`setjoin_app`, `NOBYPASSRLS`) and encapsulated `AdminWorkerPool`
+    /// (`setjoin_worker`, `BYPASSRLS`) for pre-auth verification, principal
+    /// minting, and `SubmitCapability`.
     pub fn with_tx_factory(mut self, tx_factory: TxFactory) -> Self {
         self.tx_factory = Some(tx_factory);
         self
     }
-    /// Whether both the constrained app executor and `TxFactory` are wired.
+    /// Whether `TxFactory` is wired.
     pub fn tx_factory_wired(&self) -> bool {
-        self.app_exec.is_some() && self.tx_factory.is_some()
+        self.tx_factory.is_some()
     }
     /// The fixed hash an unknown/disabled account is verified against, in the
     /// crypto profile's algorithm (`setjoin_identity::login::dummy_hash`).
@@ -255,7 +240,6 @@ impl Submission {
             submit_cap: None,
             from: Vec::new(),
             to: Vec::new(),
-            db: None,
             slot: None,
             registry_release: None,
             closer: Arc::new(close_tx),
@@ -549,10 +533,10 @@ impl Submission {
             return c.reply(454, "4.7.0 Temporary authentication failure").await;
         };
         let run_dummy = !crate::mutants::on("smtp-no-dummy-hash");
-        let verdict = match self.auth_exec.as_ref().or(self.app_exec.as_ref()) {
-            Some(exec) => {
+        let verdict = match self.tx_factory.as_ref() {
+            Some(tx) => {
                 setjoin_authz::basic::verify_with_dummy(
-                    exec,
+                    tx,
                     &self.passwords,
                     email,
                     password,
@@ -689,17 +673,21 @@ impl Submission {
         user: i64,
         email: &str,
     ) -> Result<(Authorized, UserPrincipal), &'static str> {
-        let (Some(app_exec), Some(tx_factory)) = (self.app_exec.as_ref(), self.tx_factory.as_ref())
-        else {
+        let Some(tx_factory) = self.tx_factory.as_ref() else {
             return Err("5.7.0 Authentication verification unavailable");
         };
-        if let Err(denial) =
-            policy_gate::check_protocol_post_auth(app_exec, ProtocolSurface::SmtpSubmission, user)
-                .await
+        if let Err(denial) = policy_gate::check_protocol_post_auth(
+            tx_factory.app_pool(),
+            ProtocolSurface::SmtpSubmission,
+            user,
+        )
+        .await
         {
             return Err(match denial {
                 GateDenial::SessionRevoked => "5.7.0 Session revoked",
-                GateDenial::ProtocolDisabled(_) => "5.7.0 SMTP submission disabled by administrator",
+                GateDenial::ProtocolDisabled(_) => {
+                    "5.7.0 SMTP submission disabled by administrator"
+                }
                 GateDenial::DeviceLockdown => "5.7.0 Device not enrolled",
                 GateDenial::EntitlementDenied(_) => "5.7.0 Mail access disabled by policy",
                 GateDenial::NoPrimaryMailbox | GateDenial::MailboxBlocked => {
@@ -708,16 +696,18 @@ impl Submission {
                 _ => "5.7.0 Authentication verification unavailable",
             });
         }
-        let authorized = setjoin_authz::authorize_basic_member(app_exec, user, email.to_owned())
-            .await
-            .map_err(|refusal| match refusal {
-                Refusal::Revoked => "5.7.0 Session revoked",
-                Refusal::NoPrimaryMailbox | Refusal::MailboxBlocked => {
-                    "5.7.0 Mailbox access suspended"
-                }
-                Refusal::Guest | Refusal::GuestInactive => "5.7.0 Mail access disabled by policy",
-                _ => "5.7.0 Authentication verification unavailable",
-            })?;
+        let authorized = setjoin_authz::authorize_basic_member_on_pool(
+            tx_factory.app_pool(),
+            user,
+            email.to_owned(),
+        )
+        .await
+        .map_err(|refusal| match refusal {
+            Refusal::Revoked => "5.7.0 Session revoked",
+            Refusal::NoPrimaryMailbox | Refusal::MailboxBlocked => "5.7.0 Mailbox access suspended",
+            Refusal::Guest | Refusal::GuestInactive => "5.7.0 Mail access disabled by policy",
+            _ => "5.7.0 Authentication verification unavailable",
+        })?;
         let user_principal = tx_factory
             .mint_user_from_authorized(&authorized, client_ip)
             .await
@@ -963,18 +953,18 @@ impl Submission {
                 return Ok(false);
             }
         }
-        let Ok(conn) = self.db.connect_session().await else {
+        let Ok(mut tx) = self
+            .db
+            .begin_read_write_bounded(Duration::from_secs(30))
+            .await
+        else {
             c.reply(554, "5.3.0 Internal error").await?;
             return Ok(false);
         };
-        if conn.batch("BEGIN").await.is_err() {
-            c.reply(554, "5.3.0 Internal error").await?;
-            return Ok(false);
-        }
         // Lock-safe raw_ref publish protocol (#551): take a shared advisory lock so
         // concurrent publishers of the same raw_ref do not serialize on each other
         // while still mutually excluding the orphan cleaner's exclusive lock.
-        if conn
+        if tx
             .query(
                 "SELECT pg_catalog.pg_advisory_xact_lock_shared(public.blob_gc_lock_key($1))",
                 &[(&raw_ref, Type::TEXT)],
@@ -982,32 +972,28 @@ impl Submission {
             .await
             .is_err()
         {
-            let _ = conn.batch("ROLLBACK").await;
+            let _ = tx.rollback().await;
             c.reply(554, "5.3.0 Internal error").await?;
             return Ok(false);
         }
         for (key, guc) in [
-            ("feature.dlp", "app.skip_dlp"),
-            ("feature.journaling", "app.skip_journaling"),
-            ("feature.retention", "app.skip_retention"),
+            ("feature.dlp", WorkerSkipGuc::Dlp),
+            ("feature.journaling", WorkerSkipGuc::Journaling),
+            ("feature.retention", WorkerSkipGuc::Retention),
         ] {
             if !self.feature(key) {
-                let _ = conn
-                    .query("SELECT set_config($1,'true',true)", &[(&guc, Type::TEXT)])
-                    .await;
+                let _ = tx.set_skip_guc(guc, true).await;
             }
         }
-        let _ = conn
-            .query("SELECT set_config('app.skip_fts','false',true)", &[])
-            .await;
+        let _ = tx.set_skip_guc(WorkerSkipGuc::Fts, false).await;
         let rcpts: Vec<String> = c.to.iter().map(|r| mime::go_lossy(r)).collect();
         let envelope = Value::from(rcpts.clone()).to_string();
         let body_text = mime::go_lossy(&mime::extract_body_text(&msg));
         let body_html = mime::go_lossy(&mime::extract_body_html(&msg));
         let size = msg.len() as i64;
         let none: Option<&str> = None;
-        let rows = conn
-            .query_detailed(
+        let rows = tx
+            .query(
                 "SELECT message_id,subject_user_id,subject_mailbox_id,publication_enrolled \
                  FROM smtp_submission_send($1,$2,$3,$4,$5,$6::text::jsonb,$7::text::jsonb,$8::text::jsonb,$9,$10,$11,$12,$13,$14,$15,$16::text::timestamptz,$17::text::jsonb)",
                 &[
@@ -1034,14 +1020,14 @@ impl Submission {
         let rows = match rows {
             Ok(rows) => rows,
             Err(error) => {
-                let _ = conn.batch("ROLLBACK").await;
+                let _ = tx.rollback().await;
                 let reply = reducer_reply::submission(&error);
                 c.write(reply.as_bytes()).await?;
                 return Ok(false);
             }
         };
         // Never acknowledge a lost commit; a dropped connection rolls back.
-        if conn.batch("COMMIT").await.is_err() {
+        if tx.commit().await.is_err() {
             c.reply(554, "5.3.0 Internal error").await?;
             return Ok(false);
         }
@@ -1092,7 +1078,6 @@ struct State {
     submit_cap: Option<SubmitCapability>,
     from: Vec<u8>,
     to: Vec<Vec<u8>>,
-    db: Option<WorkerConnection>,
     slot: Option<UserSlot>,
     registry_release: Option<setjoin_threat::registry::SessionRelease>,
     closer: Closer,
@@ -1133,25 +1118,14 @@ impl State {
             _ => None,
         })
     }
-    /// One session-bound worker connection; a failed statement discards it.
+    /// Worker-pool query helper for pre-auth and submission bookkeeping.
     async fn query(
         &mut self,
-        db: &WorkerDatabase,
+        db: &WorkerPool,
         sql: &str,
         params: &[setjoin_pg::Param<'_>],
     ) -> Result<Vec<setjoin_pg::Row>, String> {
-        let conn = match self.db.as_ref() {
-            Some(conn) => conn,
-            None => {
-                let connected = db.connect_session().await.map_err(|e| e.to_string())?;
-                self.db.insert(connected)
-            }
-        };
-        let result = conn.query(sql, params).await;
-        if result.is_err() {
-            self.db = None;
-        }
-        result
+        crate::worker_query(db, sql, params).await
     }
 }
 

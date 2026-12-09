@@ -5,7 +5,7 @@ use setjoin_authz::{
     geoip::CountryDb,
     policy::eval::{Context, Engine},
 };
-use setjoin_pg::{ScopedExecutor, Type};
+use setjoin_pg::{AppPool, Type, WorkerPool};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
@@ -187,8 +187,8 @@ pub const RECORD_POOL_SIZE: usize = 2;
 /// The two bounded worker-credential pools a [`Gate`] uses (#367).
 #[derive(Clone)]
 pub struct WorkerPools {
-    pub check: ScopedExecutor,
-    pub record: ScopedExecutor,
+    pub check: WorkerPool,
+    pub record: WorkerPool,
 }
 
 impl WorkerPools {
@@ -200,14 +200,14 @@ impl WorkerPools {
     /// Both pools on one worker DSN, with `Timeouts::resolved()`.
     pub fn from_dsn(dsn: &str) -> Result<Self, Error> {
         Ok(Self {
-            check: ScopedExecutor::from_dsn(dsn, WORKER_POOL_SIZE).map_err(|e| e.0)?,
-            record: ScopedExecutor::from_dsn(dsn, RECORD_POOL_SIZE).map_err(|e| e.0)?,
+            check: WorkerPool::from_dsn(dsn, WORKER_POOL_SIZE).map_err(|e| e.0)?,
+            record: WorkerPool::from_dsn(dsn, RECORD_POOL_SIZE).map_err(|e| e.0)?,
         })
     }
 }
 
 pub struct Gate {
-    pub(crate) exec: ScopedExecutor,
+    pub(crate) pool: AppPool,
     pub(crate) worker: WorkerPools,
     pub(crate) config: Config,
     pub(crate) flags: RwLock<HashMap<String, bool>>,
@@ -237,14 +237,14 @@ impl Decision {
 }
 impl Gate {
     pub async fn load(
-        exec: ScopedExecutor,
+        pool: AppPool,
         worker: WorkerPools,
         config: Config,
         geo: Option<CountryDb>,
     ) -> Result<Arc<Self>, Error> {
         let gate = Arc::new(Self {
-            engine: Engine::new(exec.clone()),
-            exec,
+            engine: Engine::new(pool.clone()),
+            pool,
             worker,
             config,
             flags: Default::default(),
@@ -277,7 +277,7 @@ impl Gate {
     }
     pub async fn reload_flags(&self) -> Result<(), Error> {
         let snapshot: Result<HashMap<String, bool>, Error> = async {
-            let rows = self.exec.read(
+            let rows = self.pool.run_public_read_pipelined(
                 "SELECT ft.key,ft.enabled,s.mode::text FROM feature_toggle_registry_state s LEFT JOIN feature_toggles ft ON true WHERE s.singleton",
                 &[],
             ).await.map_err(|e| -> Error { e.message.into() })?;
@@ -364,7 +364,7 @@ impl Gate {
     /// SQLSTATE 42501 or a denied privilege only; an unreachable database still
     /// boots and fails closed per request.
     async fn probe_worker(&self) -> Result<(), Error> {
-        let mut probes: Vec<(&ScopedExecutor, &'static str)> = vec![
+        let mut probes: Vec<(&WorkerPool, &'static str)> = vec![
             (&self.worker.check, "SELECT locked FROM lockout_check('{}'::text[])"),
             (&self.worker.record, "SELECT lockout_clear('{}'::text[])"),
             (
@@ -379,7 +379,7 @@ impl Gate {
             ));
         }
         for (pool, sql) in probes {
-            let denied = match pool.protocol_query(sql, &[]).await {
+            let denied = match pool.run_autocommit_query(sql, &[]).await {
                 Err(e) => e.sqlstate.as_deref() == Some("42501"),
                 Ok(rows) => {
                     sql.contains("has_function_privilege")
@@ -401,7 +401,7 @@ impl Gate {
         let rows = self
             .worker
             .check
-            .protocol_query(
+            .run_autocommit_query(
                 "SELECT locked, remaining_seconds FROM lockout_check($1)",
                 &[(&self.check_keys(meta), Type::TEXT_ARRAY)],
             )
@@ -431,11 +431,11 @@ impl Gate {
         let mut hits = 0_i64;
         if self.enabled("feature.threat_feed") {
             // Go parity (interceptor.go:619-624): a failed feed lookup scores 0 hits; see DOX (#367).
-            hits=tokio::time::timeout(Duration::from_secs(3),self.exec.read("SELECT COUNT(*) FROM (SELECT 1 FROM threat_feed_blocks WHERE cidr >>= $1::inet LIMIT 2) AS hits",&[(&meta.source_ip,Type::TEXT)])).await.ok().and_then(Result::ok).and_then(|r|r.first().map(|r|r.get(0))).unwrap_or(0);
+            hits=tokio::time::timeout(Duration::from_secs(3),self.pool.run_public_read_pipelined("SELECT COUNT(*) FROM (SELECT 1 FROM threat_feed_blocks WHERE cidr >>= $1::inet LIMIT 2) AS hits",&[(&meta.source_ip,Type::TEXT)])).await.ok().and_then(Result::ok).and_then(|r|r.first().map(|r|r.get(0))).unwrap_or(0);
         }
         let rule = tokio::time::timeout(
             Duration::from_secs(3),
-            self.exec.read(
+            self.pool.run_public_read_pipelined(
                 "SELECT action FROM ip_rules WHERE cidr >>= $1::inet ORDER BY action ASC LIMIT 1",
                 &[(&meta.source_ip, Type::TEXT)],
             ),
@@ -491,7 +491,7 @@ impl Gate {
             let detected = self
                 .worker
                 .check
-                .protocol_query(
+                .run_autocommit_query(
                     "SELECT detect_spray($1::inet,$2,$3)",
                     &[
                         (&meta.source_ip, Type::TEXT),
@@ -513,7 +513,7 @@ impl Gate {
                     let _ = self
                         .worker
                         .check
-                        .protocol_statement(
+                        .run_autocommit_statement(
                             "SELECT lockout_arm($1,$2)",
                             &[
                                 (&format!("ip:{}", meta.source_ip), Type::TEXT),
@@ -529,7 +529,7 @@ impl Gate {
                     let _ = self
                         .worker
                         .check
-                        .protocol_statement(
+                        .run_autocommit_statement(
                             "INSERT INTO audit_log(source_ip,event_type,metadata) VALUES($1::inet,'spray_detected',$2::jsonb)",
                             &[(&meta.source_ip, Type::TEXT), (&metadata, Type::TEXT)],
                         )
@@ -537,7 +537,7 @@ impl Gate {
                     let _ = self
                         .worker
                         .check
-                        .protocol_statement(
+                        .run_autocommit_statement(
                             "SELECT pg_notify('alert:spray',$1)",
                             &[(&meta.source_ip, Type::TEXT)],
                         )
@@ -554,7 +554,7 @@ impl Gate {
         if step != CaptchaStep::Skip
             && (self.enabled("feature.captcha") || self.enabled("feature.tarpit"))
         {
-            let counts = self.exec.read("SELECT COUNT(*) FILTER (WHERE outcome='failure' AND occurred_at>now()-make_interval(mins=>$2)),COUNT(*) FILTER (WHERE outcome IN ('failure','captcha_needed') AND occurred_at>now()-make_interval(mins=>$3)) FROM auth_attempts WHERE source_ip=$1::inet",&[(&meta.source_ip,Type::TEXT),(&self.config.captcha_window_mins,Type::INT4),(&self.config.tarpit_window_mins,Type::INT4)]).await
+            let counts = self.pool.run_public_read_pipelined("SELECT COUNT(*) FILTER (WHERE outcome='failure' AND occurred_at>now()-make_interval(mins=>$2)),COUNT(*) FILTER (WHERE outcome IN ('failure','captcha_needed') AND occurred_at>now()-make_interval(mins=>$3)) FROM auth_attempts WHERE source_ip=$1::inet",&[(&meta.source_ip,Type::TEXT),(&self.config.captcha_window_mins,Type::INT4),(&self.config.tarpit_window_mins,Type::INT4)]).await
                 .map_err(|e| sqlstate_of(&e).to_owned())
                 .and_then(|rows| {
                     let row = rows.first().ok_or_else(|| "empty_row".to_owned())?;
@@ -590,7 +590,7 @@ impl Gate {
         }
         if self.enabled("feature.rate_limit") {
             let key = format!("auth:{}:{}", self.protocol(meta), meta.source_ip);
-            let count = self.exec.protocol_query("INSERT INTO rate_limit_counters(key,count,window_start) VALUES($1,1,now()) ON CONFLICT(key) DO UPDATE SET count=CASE WHEN rate_limit_counters.window_start+INTERVAL '1 minute'<now() THEN 1 ELSE rate_limit_counters.count+1 END, window_start=CASE WHEN rate_limit_counters.window_start+INTERVAL '1 minute'<now() THEN now() ELSE rate_limit_counters.window_start END RETURNING count",&[(&key,Type::TEXT)]).await
+            let count = self.pool.run_autocommit_query("INSERT INTO rate_limit_counters(key,count,window_start) VALUES($1,1,now()) ON CONFLICT(key) DO UPDATE SET count=CASE WHEN rate_limit_counters.window_start+INTERVAL '1 minute'<now() THEN 1 ELSE rate_limit_counters.count+1 END, window_start=CASE WHEN rate_limit_counters.window_start+INTERVAL '1 minute'<now() THEN now() ELSE rate_limit_counters.window_start END RETURNING count",&[(&key,Type::TEXT)]).await
                 .map_err(|e| sqlstate_of(&e).to_owned())
                 .and_then(|r| {
                     r.first()
@@ -650,8 +650,8 @@ impl Gate {
                 "password"
             };
             let _ = self
-                .exec
-                .protocol_statement(
+                .pool
+                .run_autocommit_statement(
                     "SELECT rust_threat_signin($1,$2,$3,$4,$5,$6)",
                     &[
                         (&user, Type::INT8),
@@ -673,7 +673,10 @@ impl Gate {
                 if let Err(e) = self
                     .worker
                     .record
-                    .protocol_statement("SELECT lockout_clear($1)", &[(&keys, Type::TEXT_ARRAY)])
+                    .run_autocommit_statement(
+                        "SELECT lockout_clear($1)",
+                        &[(&keys, Type::TEXT_ARRAY)],
+                    )
                     .await
                 {
                     LOG_LOCKOUT_CLEAR.emit("lockout clear failed", sqlstate_of(&e));
@@ -683,7 +686,10 @@ impl Gate {
                     if let Err(e) = self
                         .worker
                         .record
-                        .protocol_statement("SELECT lockout_escalate($1)", &[(key, Type::TEXT)])
+                        .run_autocommit_statement(
+                            "SELECT lockout_escalate($1)",
+                            &[(key, Type::TEXT)],
+                        )
                         .await
                     {
                         LOG_LOCKOUT_ESCALATE.emit("lockout escalate failed", sqlstate_of(&e));
@@ -695,8 +701,8 @@ impl Gate {
             let fp = fingerprint(&meta.user_agent, &meta.source_ip);
             let hash = format!("{:x}", Sha256::digest(fp.as_bytes()));
             if let Ok(rows) = self
-                .exec
-                .protocol_query(
+                .pool
+                .run_autocommit_query(
                     "SELECT rust_threat_device($1,$2,$3,$4,$5)::text",
                     &[
                         (&user, Type::INT8),
@@ -723,14 +729,14 @@ impl Gate {
                     } else {
                         "device_new"
                     };
-                    let _=self.exec.protocol_statement("INSERT INTO audit_log(user_id,source_ip,event_type,metadata) VALUES($1,$2::inet,$3,$4::jsonb)",&[(&user,Type::INT8),(&meta.source_ip,Type::TEXT),(&event,Type::TEXT),(&metadata.to_string(),Type::TEXT)]).await;
+                    let _ = self.pool.run_autocommit_statement("INSERT INTO audit_log(user_id,source_ip,event_type,metadata) VALUES($1,$2::inet,$3,$4::jsonb)",&[(&user,Type::INT8),(&meta.source_ip,Type::TEXT),(&event,Type::TEXT),(&metadata.to_string(),Type::TEXT)]).await;
                 }
             }
         }
     }
     pub async fn attempt(&self, meta: &ConnectionMeta, outcome: &str) {
         let username: &str = &bounded_name(&meta.username);
-        let _=self.exec.protocol_statement("INSERT INTO auth_attempts(source_ip,target_username,protocol,outcome,geo_country,device_fingerprint) VALUES($1::inet,$2,$3,$4,$5,$6)",&[(&meta.source_ip,Type::TEXT),(&username,Type::TEXT),(&self.protocol(meta),Type::TEXT),(&outcome,Type::TEXT),(&self.country(meta),Type::TEXT),(&stored_fingerprint(&meta.user_agent,&meta.source_ip),Type::TEXT)]).await;
+        let _ = self.pool.run_autocommit_statement("INSERT INTO auth_attempts(source_ip,target_username,protocol,outcome,geo_country,device_fingerprint) VALUES($1::inet,$2,$3,$4,$5,$6)",&[(&meta.source_ip,Type::TEXT),(&username,Type::TEXT),(&self.protocol(meta),Type::TEXT),(&outcome,Type::TEXT),(&self.country(meta),Type::TEXT),(&stored_fingerprint(&meta.user_agent,&meta.source_ip),Type::TEXT)]).await;
     }
     /// A refused request's attempt row under its budget (divergence `http-refusal-rows-bounded`).
     /// Best-effort like `attempt`; no statement when `refusal_budget` is `None`.
@@ -742,8 +748,8 @@ impl Gate {
         // Zero rows affected means the budget suppressed this row (summarized, not logged).
         // A database error keeps the best-effort behaviour and is not counted.
         if let Ok(0) = self
-            .exec
-            .protocol_statement_count(
+            .pool
+            .run_autocommit_count(
                 REFUSAL_INSERT,
                 &[
                     (&meta.source_ip, Type::TEXT),
@@ -833,7 +839,10 @@ impl ThreatGate for Gate {
                 if let Err(e) = self
                     .worker
                     .record
-                    .protocol_statement("SELECT lockout_escalate($1)", &[(&ip_key, Type::TEXT)])
+                    .run_autocommit_statement(
+                        "SELECT lockout_escalate($1)",
+                        &[(&ip_key, Type::TEXT)],
+                    )
                     .await
                 {
                     LOG_IP_ESCALATE.emit("ip lockout escalate failed", sqlstate_of(&e));
@@ -846,10 +855,10 @@ impl ThreatGate for Gate {
 /// bound; `expires_at` is ignored exactly as Go does. Errors require rejection
 /// with `ip_rules_unavailable`, matching Gate::decide's approved divergence.
 #[allow(clippy::result_unit_err)]
-pub async fn ip_rule_blocked(exec: &ScopedExecutor, source_ip: &str) -> Result<bool, ()> {
+pub async fn ip_rule_blocked(pool: &AppPool, source_ip: &str) -> Result<bool, ()> {
     let rows = tokio::time::timeout(
         Duration::from_secs(3),
-        exec.read(
+        pool.run_public_read_pipelined(
             "SELECT action FROM ip_rules WHERE cidr >>= $1::inet ORDER BY action ASC LIMIT 1",
             &[(&source_ip, Type::TEXT)],
         ),
@@ -1192,8 +1201,21 @@ mod tests {
     }
 
     /// Port 1 refuses at once: these paths need no database.
-    fn unreachable() -> ScopedExecutor {
-        ScopedExecutor::from_dsn_with(
+    fn unreachable_app() -> AppPool {
+        AppPool::from_dsn_with(
+            "host=127.0.0.1 port=1 user=gate dbname=gate",
+            1,
+            setjoin_pg::Timeouts {
+                pool_wait: Duration::from_millis(100),
+                create: Duration::from_millis(500),
+                statement: Duration::from_millis(500),
+            },
+        )
+        .unwrap()
+    }
+
+    fn unreachable_worker() -> WorkerPool {
+        WorkerPool::from_dsn_with(
             "host=127.0.0.1 port=1 user=gate dbname=gate",
             1,
             setjoin_pg::Timeouts {
@@ -1219,13 +1241,13 @@ mod tests {
         ] {
             config.overrides.insert(format!("feature.{key}"), false);
         }
-        let exec = unreachable();
+        let pool = unreachable_app();
         Gate {
-            engine: Engine::new(exec.clone()),
-            exec,
+            engine: Engine::new(pool.clone()),
+            pool,
             worker: WorkerPools {
-                check: unreachable(),
-                record: unreachable(),
+                check: unreachable_worker(),
+                record: unreachable_worker(),
             },
             config,
             flags: Default::default(),
@@ -1333,7 +1355,7 @@ mod tests {
     async fn shared_ip_rule_helper_reports_unanswered_lookups() {
         let answer = tokio::time::timeout(
             Duration::from_secs(5),
-            ip_rule_blocked(&unreachable(), "198.51.100.7"),
+            ip_rule_blocked(&unreachable_app(), "198.51.100.7"),
         )
         .await
         .expect("ip rule lookup is bounded");
@@ -1386,7 +1408,7 @@ mod tests {
         let mut http = meta("");
         http.protocol = "http".into();
         let gate = Gate {
-            exec: ScopedExecutor::from_dsn(&dsn, 1).unwrap(),
+            pool: AppPool::from_dsn(&dsn, 1).unwrap(),
             ..gate()
         };
         let decision = tokio::time::timeout(Duration::from_secs(10), gate.decide(&http, true))

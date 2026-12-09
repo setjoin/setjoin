@@ -3,7 +3,7 @@
 use crate::{digest, store::Store};
 use base64::{engine::general_purpose::STANDARD_NO_PAD, Engine};
 use serde::{Deserialize, Serialize};
-use setjoin_pg::{workers::WorkerConnection, Type};
+use setjoin_pg::{Type, WorkerPool};
 use std::collections::{BTreeMap, HashSet};
 
 pub const MAX_METADATA_BYTES: usize = 64 << 20;
@@ -94,7 +94,7 @@ struct ConfigEntry {
 }
 
 /// Apply only reducer-classified safe configuration; returns how many keys were safe.
-pub async fn restore_config(conn: &WorkerConnection, backup: &Store) -> Result<i64, String> {
+pub async fn restore_config(pool: &WorkerPool, backup: &Store) -> Result<i64, String> {
     let data = backup
         .get("config.json", MAX_METADATA_BYTES)
         .await
@@ -107,12 +107,13 @@ pub async fn restore_config(conn: &WorkerConnection, backup: &Store) -> Result<i
     if manifest.config_size_bytes != data.len() as i64 || manifest.config_sha256 != digest(&data) {
         return Err("config.json does not match the signed backup manifest".into());
     }
-    conn.batch("BEGIN")
+    let mut tx = pool
+        .begin_read_write()
         .await
-        .map_err(|e| format!("begin config restore: {e}"))?;
+        .map_err(|e| format!("begin config restore: {}", e.message))?;
     let mut applied = 0;
     for (key, entry) in &config {
-        let result = conn
+        let result = tx
             .query(
                 "SELECT restore_config_apply($1,$2::jsonb,$3,$4)",
                 &[
@@ -133,93 +134,119 @@ pub async fn restore_config(conn: &WorkerConnection, backup: &Store) -> Result<i
                 }
             }
             Err(e) => {
-                let _ = conn.batch("ROLLBACK").await;
-                return Err(format!("restore config key {key:?}: {e}"));
+                let _ = tx.rollback().await;
+                return Err(format!("restore config key {key:?}: {}", e.message));
             }
         }
     }
-    conn.batch("COMMIT")
+    tx.commit()
         .await
-        .map_err(|e| format!("commit config restore: {e}"))?;
+        .map_err(|e| format!("commit config restore: {}", e.message))?;
     Ok(applied)
 }
 
-pub async fn user_count(conn: &WorkerConnection) -> Result<i64, String> {
-    let rows = conn.query("SELECT COUNT(*) FROM users", &[]).await?;
+pub async fn user_count(pool: &WorkerPool) -> Result<i64, String> {
+    let mut tx = pool
+        .begin_repeatable_read_only()
+        .await
+        .map_err(|e| e.message)?;
+    let rows = match tx.query("SELECT COUNT(*) FROM users", &[]).await {
+        Ok(rows) => rows,
+        Err(e) => {
+            let _ = tx.rollback().await;
+            return Err(e.message);
+        }
+    };
+    tx.commit().await.map_err(|e| e.message)?;
     Ok(rows.first().map_or(0, |r| r.get::<_, i64>(0)))
 }
 
-pub async fn domain_count(conn: &WorkerConnection) -> Result<i64, String> {
-    let rows = conn.query("SELECT COUNT(*) FROM domains", &[]).await?;
+pub async fn domain_count(pool: &WorkerPool) -> Result<i64, String> {
+    let mut tx = pool
+        .begin_repeatable_read_only()
+        .await
+        .map_err(|e| e.message)?;
+    let rows = match tx.query("SELECT COUNT(*) FROM domains", &[]).await {
+        Ok(rows) => rows,
+        Err(e) => {
+            let _ = tx.rollback().await;
+            return Err(e.message);
+        }
+    };
+    tx.commit().await.map_err(|e| e.message)?;
     Ok(rows.first().map_or(0, |r| r.get::<_, i64>(0)))
 }
 
 /// Claim the single restore slot (advisory lock, then one `running` row if none is live).
-pub async fn start_job(conn: &WorkerConnection, restore_type: &str) -> Result<i64, String> {
-    conn.batch("BEGIN")
+pub async fn start_job(pool: &WorkerPool, restore_type: &str) -> Result<i64, String> {
+    let mut tx = pool
+        .begin_read_write()
         .await
-        .map_err(|e| format!("begin: {e}"))?;
+        .map_err(|e| format!("begin: {}", e.message))?;
     let claim = async {
-        conn.query("SELECT pg_advisory_xact_lock($1)", &[(&LOCK_KEY, Type::INT8)])
+        tx.query("SELECT pg_advisory_xact_lock($1)", &[(&LOCK_KEY, Type::INT8)])
             .await
-            .map_err(|e| format!("acquire restore lock: {e}"))?;
-        let rows = conn
+            .map_err(|e| format!("acquire restore lock: {}", e.message))?;
+        let rows = tx
             .query(
                 "SELECT EXISTS(SELECT 1 FROM restore_jobs WHERE status IN ('pending', 'running'))",
                 &[],
             )
             .await
-            .map_err(|e| format!("check in-progress: {e}"))?;
+            .map_err(|e| format!("check in-progress: {}", e.message))?;
         if rows.first().is_some_and(|r| r.get::<_, bool>(0)) {
             return Err("a restore is already in progress".to_string());
         }
-        let rows = conn
+        let rows = tx
             .query(
                 "INSERT INTO restore_jobs (status, restore_type, started_at) VALUES ('running', $1, now()) RETURNING id",
                 &[(&restore_type, Type::TEXT)],
             )
             .await
-            .map_err(|e| format!("insert restore_jobs: {e}"))?;
+            .map_err(|e| format!("insert restore_jobs: {}", e.message))?;
         Ok(rows[0].get::<_, i64>(0))
     }
     .await;
     match claim {
         Ok(id) => {
-            conn.batch("COMMIT")
+            tx.commit()
                 .await
-                .map_err(|e| format!("commit: {e}"))?;
+                .map_err(|e| format!("commit: {}", e.message))?;
             Ok(id)
         }
         Err(e) => {
-            let _ = conn.batch("ROLLBACK").await;
+            let _ = tx.rollback().await;
             Err(e)
         }
     }
 }
 
-pub async fn finish_job(
-    conn: &WorkerConnection,
-    id: i64,
-    error: Option<&str>,
-) -> Result<(), String> {
-    match error {
+pub async fn finish_job(pool: &WorkerPool, id: i64, error: Option<&str>) -> Result<(), String> {
+    let mut tx = pool.begin_read_write().await.map_err(|e| e.message)?;
+    let res = match error {
         Some(message) => {
             let log = serde_json::to_string(&[message]).unwrap();
-            conn.execute(
+            tx.execute(
                 "UPDATE restore_jobs SET status = 'failed', completed_at = now(), error_log = $1::jsonb WHERE id = $2",
                 &[(&log, Type::TEXT), (&id, Type::INT8)],
             )
-            .await?;
+            .await
         }
         None => {
-            conn.execute(
+            tx.execute(
                 "UPDATE restore_jobs SET status = 'completed', completed_at = now() WHERE id = $1",
                 &[(&id, Type::INT8)],
             )
-            .await?;
+            .await
+        }
+    };
+    match res {
+        Ok(_) => tx.commit().await.map_err(|e| e.message),
+        Err(e) => {
+            let _ = tx.rollback().await;
+            Err(e.message)
         }
     }
-    Ok(())
 }
 
 /// A canonical lowercase hex SHA-256: the only shape a blob key may take.
@@ -466,5 +493,13 @@ mod tests {
         assert_eq!(restored_again, 0);
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn restore_queries_fail_closed_on_unreachable_pool() {
+        let pool = WorkerPool::from_dsn("postgres://u:p@127.0.0.1:1/db?connect_timeout=1", 1).unwrap();
+        assert!(user_count(&pool).await.is_err());
+        assert!(domain_count(&pool).await.is_err());
+        assert!(start_job(&pool, "full").await.is_err());
     }
 }

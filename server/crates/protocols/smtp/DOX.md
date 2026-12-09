@@ -27,7 +27,7 @@ components. Shared gateway webhook dispatch must receive delivery events.
 `oracle/commands-go.json` pins the bounded command reader and Go's sequence
 checks; `recipients-go.json` pins mailbox, alias, catch-all and remote-relay
 admission and the 1000-recipient cap. These queries deliberately run on
-`WorkerDatabase`: inbound SMTP has no authenticated mailbox, and Go's
+`WorkerPool`: inbound SMTP has no authenticated mailbox, and Go's
 `mailbox_lifecycle_delivery_mode` authorizes each locally addressed destination.
 A connection uses one unnamed-query worker session, discarded on a query error;
 the next recipient retries a fresh connection. No role or tenant GUC is invented.
@@ -308,4 +308,4 @@ SMTP submission (`src/submission.rs`) uses `setjoin_authz::basic::verify_with_du
 
 ## Wave 1.8 Phase `546c` Submission `PolicyGate` + `TxFactory` + `SubmitCapability`
 
-Inbound MTA (`delivery.rs`, `inbound/*`) and outbound MTA (`outbound/*`) remain cross-tenant transport workers on `WorkerDatabase` (`setjoin_worker`). SMTP Submission (`src/submission.rs`, wired via `with_app_executor` / `with_tx_factory` from `DB_DSN` in `smtp_runtime.rs`) routes post-auth enforcement through `setjoin_authz::policy_gate::check_protocol_post_auth`, mints sealed `UserPrincipal` and `MailboxPrincipal` via `TxFactory`, proves live `SubmitCapability` (`require_submit()`) at `AUTH` and `MAIL FROM:`, and runs authenticated sender/user lookups on `UserTx<ReadOnly>` (`setjoin_app`); only the cross-mailbox `smtp_submission_send` reducer (`REVOKE ALL FROM setjoin_app; GRANT EXECUTE TO setjoin_worker`) executes on `WorkerDatabase`.
+Inbound MTA (`delivery.rs`, `inbound/*`) and outbound MTA (`outbound/*`) remain cross-tenant transport workers on `WorkerPool` (`setjoin_worker`). SMTP Submission (`src/submission.rs`, wired via `with_tx_factory` from `DB_DSN` in `smtp_runtime.rs`) routes post-auth enforcement through `setjoin_authz::policy_gate::check_protocol_post_auth`, mints sealed `UserPrincipal` and `MailboxPrincipal` via `TxFactory`, proves live `SubmitCapability` (`require_submit()`) at `AUTH` and `MAIL FROM:`, and runs authenticated sender/user lookups on `UserTx<ReadOnly>` (`setjoin_app`); only the cross-mailbox `smtp_submission_send` reducer (`REVOKE ALL FROM setjoin_app; GRANT EXECUTE TO setjoin_worker`) executes on `WorkerPool`.

@@ -22,15 +22,15 @@ setjoin-schema = { path = "../../crates/schema" }
 setjoin-identity = { path = "../../crates/domains/identity", features = ["in-process-authority"] }
 setjoin-directory-sync = { path = "../../crates/domains/directory-sync" }
 setjoin-authz = { path = "../../crates/authz" }
-setjoin-pg = { path = "../../crates/pg", features = ["mint", "worker-pool"] }
+setjoin-pg = { path = "../../crates/pg", features = ["worker-pool"] }
 setjoin-config-secret = { path = "../../crates/config-secret" }
 uuid = { version = "=1.29.0", features = ["v4"] }
 bytes = "=1.12.1"
 hyper = { version = "=1.12.0", features = ["client", "http1", "http2", "server"] }
 hyper-util = { version = "=0.1.21", features = ["client-legacy", "http1", "http2", "server-auto", "tokio"] }
 http-body-util = "=0.1.5"
-serde = { version = "=1.0.229", features = ["derive"] }
-serde_json = "=1.0.145"
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.157"
 tokio = { version = "=1.54.1", features = ["macros", "rt-multi-thread", "net", "signal", "time", "sync"] }
 
 serde-saphyr = { version = "=2.0.0", default-features = false, features = ["deserialize"] }

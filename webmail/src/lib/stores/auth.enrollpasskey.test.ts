@@ -18,7 +18,10 @@ const mocks = await vi.hoisted(async () => {
 	};
 });
 
-vi.mock('$lib/http', () => ({ httpRequest: mocks.httpRequest }));
+vi.mock('$lib/http', async (importOriginal) => ({
+	...(await importOriginal<typeof import('$lib/http')>()),
+	httpRequest: mocks.httpRequest
+}));
 vi.mock('$lib/auth/dpop', () => ({
 	getOrCreateDpopKey: mocks.getOrCreateDpopKey,
 	rememberAccessTokenForProofs: mocks.rememberAccessTokenForProofs,

@@ -12,22 +12,24 @@ use crate::{Body, BoxFuture, Intercept, RequestContext};
 use hyper::{Method, Request, Response};
 use serde::de::{MapAccess, Visitor};
 use setjoin_authz::token::KeySource;
-use setjoin_pg::{CommandOutcome, ScopedExecutor};
+use setjoin_pg::{AppPool, CommandOutcome, WorkerPool};
 use setjoin_platform::updates;
 use std::sync::Arc;
 
 pub struct PlatformUpdatesRoute<K: KeySource + 'static> {
-    pub exec: ScopedExecutor,
-    pub worker: Option<ScopedExecutor>,
+    pub exec: AppPool,
+    pub worker: Option<WorkerPool>,
     pub keys: Arc<K>,
     pub issuer: String,
     recovery: Option<crate::platform_recovery_admin::RecoveryAdmin>,
     airgap: Option<Arc<setjoin_platform::airgap::Store>>,
     deploy: Option<Arc<setjoin_platform::deploy::Wizard>>,
+    tx_factory: setjoin_authz::principals::TxFactory,
 }
 
 impl<K: KeySource + 'static> PlatformUpdatesRoute<K> {
-    pub fn new(exec: ScopedExecutor, keys: Arc<K>, issuer: String) -> Self {
+    pub fn new(exec: AppPool, keys: Arc<K>, issuer: String) -> Self {
+        let tx_factory = setjoin_authz::principals::TxFactory::new(exec.clone());
         Self {
             exec,
             worker: None,
@@ -36,24 +38,27 @@ impl<K: KeySource + 'static> PlatformUpdatesRoute<K> {
             recovery: None,
             airgap: None,
             deploy: None,
+            tx_factory,
         }
     }
-    pub fn with_worker(mut self, worker: ScopedExecutor) -> Self {
+    pub fn with_tx_factory(mut self, tx_factory: setjoin_authz::principals::TxFactory) -> Self {
+        self.tx_factory = tx_factory;
+        self
+    }
+    pub fn with_worker(mut self, worker: WorkerPool) -> Self {
+        self.tx_factory = crate::routes::with_admin_worker(&self.tx_factory, &worker);
         self.worker = Some(worker);
         self
     }
     pub async fn with_deploy(
         mut self,
-        worker: ScopedExecutor,
+        worker: WorkerPool,
         config: setjoin_platform::deploy::Config,
     ) -> Self {
-        if let Some(factory) =
-            crate::policy_composition::tx_factory_from_executors(&worker, Some(&worker))
-        {
-            self.deploy = Some(Arc::new(
-                setjoin_platform::deploy::Wizard::load(factory, config).await,
-            ));
-        }
+        let deploy_tx = crate::routes::with_admin_worker(&self.tx_factory, &worker);
+        self.deploy = Some(Arc::new(
+            setjoin_platform::deploy::Wizard::load(deploy_tx, config).await,
+        ));
         self
     }
     pub fn with_airgap(mut self, store: Option<Arc<setjoin_platform::airgap::Store>>) -> Self {
@@ -62,7 +67,7 @@ impl<K: KeySource + 'static> PlatformUpdatesRoute<K> {
     }
     pub async fn with_recovery(
         mut self,
-        worker: ScopedExecutor,
+        worker: WorkerPool,
         ready: bool,
         direct: Option<String>,
     ) -> Self {
@@ -72,7 +77,7 @@ impl<K: KeySource + 'static> PlatformUpdatesRoute<K> {
     }
     pub async fn with_recovery_hub(
         mut self,
-        worker: ScopedExecutor,
+        worker: WorkerPool,
         ready: bool,
         hub: setjoin_pg::ListenHub,
     ) -> Self {
@@ -271,6 +276,8 @@ impl<K: KeySource + 'static> Intercept for PlatformUpdatesRoute<K> {
         let recovery = self.recovery.clone();
         let airgap = self.airgap.clone();
         let deploy = self.deploy.clone();
+        let factory = self.tx_factory.clone();
+        let _ = &worker;
         Box::pin(async move {
             let what = action(r.method(), r.uri().path()).expect("matched route");
             if matches!(what, Action::Appcast | Action::AirgapFile) {
@@ -299,12 +306,6 @@ impl<K: KeySource + 'static> Intercept for PlatformUpdatesRoute<K> {
                 return bare(503, "service unavailable", &c, "");
             };
             let id = crate::jmap::reply::request_id(r.headers().get("x-request-id"), operation);
-            let worker_exec = worker.as_ref().unwrap_or(&exec);
-            let Some(factory) =
-                crate::policy_composition::tx_factory_from_executors(&exec, Some(worker_exec))
-            else {
-                return bare(503, "service unavailable", &c, &id);
-            };
             let ip = c.identity.client_ip.to_string();
             let Ok(user_principal) = factory.mint_user_from_authorized(&auth, &ip).await else {
                 return bare(500, "database error", &c, &id);
@@ -516,6 +517,9 @@ impl<K: KeySource + 'static> Intercept for PlatformUpdatesRoute<K> {
                     }
                     let actor_id = user_principal.user().get();
                     let count_str = body.device_ids.len().to_string();
+                    let Some(worker_exec) = worker.as_ref() else {
+                        return bare(500, "database error", &c, &id);
+                    };
                     match crate::mailboxes::worker_write_contract_family(
                         worker_exec,
                         &admin,
@@ -669,5 +673,107 @@ async fn json_body<T: serde::de::DeserializeOwned>(r: &mut Request<Body>) -> Res
     {
         Some(Ok(value)) => Ok(value),
         _ => Err(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use setjoin_authz::{groups::GroupResolver, jwks::Jwks, policy_runtime::runtime_tx_factory};
+    use setjoin_conformance::{fixture, harness::Db};
+    use std::time::Duration;
+
+    async fn member(groups: &GroupResolver, user: i64, group: i64) -> bool {
+        groups
+            .resolve(user)
+            .await
+            .unwrap()
+            .ca_group_ids()
+            .contains(&group)
+    }
+
+    #[tokio::test]
+    async fn installing_worker_and_deploy_preserves_membership_updates() {
+        let Some(db) = Db::for_case("gateway_platform_worker_membership") else {
+            return;
+        };
+        let owner = db.connect().await.unwrap();
+        let app = AppPool::from_dsn(db.app_dsn(), 3).unwrap();
+        let worker = WorkerPool::from_dsn(db.worker.as_deref().unwrap(), 2).unwrap();
+        let (stop, rx) = tokio::sync::watch::channel(false);
+        let hub = setjoin_pg::ListenHub::spawn_with_watch(&db.direct, rx.clone()).unwrap();
+        let (shared, listener) =
+            runtime_tx_factory(app.clone(), Some(worker.admin_pool()), Some(&hub), rx)
+                .await
+                .unwrap();
+        hub.wait_connected().await.unwrap();
+        let keys = Arc::new(Jwks::new("http://localhost/jwks".parse().unwrap()).unwrap());
+        let route =
+            || PlatformUpdatesRoute::new(app.clone(), keys.clone(), "https://issuer.test".into());
+        let standalone = route().with_worker(worker.clone());
+        let configured = route()
+            .with_tx_factory(shared.clone())
+            .with_worker(worker.clone())
+            .with_deploy(
+                worker,
+                setjoin_platform::deploy::Config::fixed(
+                    String::new(),
+                    String::new(),
+                    Default::default(),
+                ),
+            )
+            .await;
+        let watched = configured.tx_factory.group_resolver();
+        let live = standalone.tx_factory.group_resolver();
+        let account = fixture::account(&owner, "platform-worker-membership")
+            .await
+            .unwrap();
+        let user = account.user;
+        let group = 954603_i64;
+        let payload = serde_json::json!({"user_id": user}).to_string();
+        assert!(!member(watched, user, group).await);
+        assert!(!member(live, user, group).await);
+        for (expected, mutation) in [
+            (
+                true,
+                "INSERT INTO user_group_members (group_id,user_id) VALUES ($1,$2)",
+            ),
+            (
+                false,
+                "DELETE FROM user_group_members WHERE group_id=$1 AND user_id=$2",
+            ),
+        ] {
+            owner.execute(mutation, &[&group, &user]).await.unwrap();
+            assert_ne!(
+                member(watched, user, group).await,
+                expected,
+                "subscribed route stays warm before delivery"
+            );
+            owner
+                .execute(
+                    "SELECT pg_notify('group_membership_changed', $1)",
+                    &[&payload],
+                )
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while member(shared.group_resolver(), user, group).await != expected {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                while member(watched, user, group).await != expected {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("the composed route must receive membership changes");
+            assert_eq!(
+                member(live, user, group).await,
+                expected,
+                "standalone route must read current memberships"
+            );
+        }
+        fixture::remove(&owner, &account).await.unwrap();
+        stop.send(true).unwrap();
+        listener.unwrap().await.unwrap();
     }
 }

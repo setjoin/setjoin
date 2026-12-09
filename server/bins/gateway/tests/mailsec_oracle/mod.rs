@@ -25,7 +25,7 @@ use setjoin_gateway::{
     mail_security::MailSecurityRoute, Body, BoxFuture, Config, Gateway, Intercept, RequestContext,
     RouteTable, TrustedProxies,
 };
-use setjoin_pg::ScopedExecutor;
+use setjoin_pg::AppPool;
 use std::sync::Arc;
 
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -527,10 +527,10 @@ async fn run_inner(
         // The adapter and Go must both be given time on a loaded shared host.
         let patient = std::time::Duration::from_secs(30);
         let timeouts = || setjoin_pg::Timeouts { pool_wait: patient, create: patient, statement: patient };
-        let exec = ScopedExecutor::from_dsn_with(db.app.as_deref().unwrap_or(&db.dsn), 4, timeouts())
+        let exec = setjoin_pg::AppPool::from_dsn_with(db.app.as_deref().unwrap_or(&db.dsn), 4, timeouts())
             .map_err(|e| e.0)?
             .with_audit_keys("22".repeat(32), String::new());
-        let worker = ScopedExecutor::from_dsn_with(&db.dsn, 4, timeouts())
+        let worker = setjoin_pg::WorkerPool::from_dsn_with(&db.dsn, 4, timeouts())
             .map_err(|e| e.0)?
             .with_audit_keys("22".repeat(32), String::new());
         let mut route = MailSecurityRoute::new(exec, worker, Arc::new(common::recovery_keys()), "mailserver".into());

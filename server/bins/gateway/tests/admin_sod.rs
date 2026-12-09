@@ -142,7 +142,10 @@ async fn wave2b_175_approval_gated_jit_activation_end_to_end() -> Result<(), com
     let req_user = fixture::account(&owner, "w2b175-req").await?;
     let approver = fixture::account(&owner, "w2b175-apr").await?;
     let jit_prev: bool = owner
-        .query_one("SELECT enabled FROM feature_toggles WHERE key='rbac.jit'", &[])
+        .query_one(
+            "SELECT enabled FROM feature_toggles WHERE key='rbac.jit'",
+            &[],
+        )
         .await?
         .get(0);
     let apr_prev: bool = owner
@@ -195,7 +198,7 @@ async fn wave2b_175_approval_gated_jit_activation_end_to_end() -> Result<(), com
     let result = async {
         let exec = common::patient_exec(db.app.as_deref().unwrap_or(&db.dsn), 4)?
             .with_audit_keys("22".repeat(32), String::new());
-        let worker = common::patient_exec(&db.dsn, 4)?
+        let worker = common::patient_worker(&db.dsn, 4)?
             .with_audit_keys("22".repeat(32), String::new());
         let upstream = common::fake_upstream(|_| async {
             hyper::Response::builder()
@@ -207,9 +210,9 @@ async fn wave2b_175_approval_gated_jit_activation_end_to_end() -> Result<(), com
         let gw = common::gateway(
             upstream,
             "",
-            RouteTable::proxy_all().with(AdminSodRoute {
+            RouteTable::proxy_all().with(AdminSodRoute { tx_factory: crate::common::tx_factory_with(&exec, &Some(&worker)),
                 exec,
-                worker: Some(worker),
+
                 keys: Arc::new(common::recovery_keys()),
                 issuer: "mailserver".into(),
             }),

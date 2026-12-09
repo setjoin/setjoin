@@ -407,14 +407,14 @@ async fn run_with_mutant(case: &str, mutant: bool) -> Result<(), BoxError> {
         if recording && mutant{return Err("cannot record mutant".into())}
         let routes = if recording { RouteTable::proxy_all() } else {
             let denylist = common::loaded_denylist(&db).await?;
-            let commands = Arc::new(JmapCommands {
+            let commands = Arc::new({ let __tx_app = common::patient_exec(db.app.as_deref().unwrap_or(&db.dsn), 4)?; let __tx_worker = Some(common::patient_worker(db.worker_dsn(), 4)?); JmapCommands { tx_factory: crate::common::tx_factory_with(&__tx_app, &__tx_worker),
                 services: None,
-                worker: Some(common::patient_exec(db.worker_dsn(), 4)?),
-                exec: common::patient_exec(db.app.as_deref().unwrap_or(&db.dsn), 4)?,
+                worker: __tx_worker,
+                exec: __tx_app,
                 keys: common::recovery_keys(),
                 issuer: "mailserver".into(),
                 denylist: Some(denylist),
-            });
+            } });
             let ws = WebSocketRoute::new(commands.clone(), db.direct.clone());
             let registry = ws.registry.clone();
             let presence=setjoin_gateway::jmap::presence::PresenceRoute { commands, registry };
@@ -442,7 +442,7 @@ async fn run_with_mutant(case: &str, mutant: bool) -> Result<(), BoxError> {
         let (drain_stop_tx, drain_stop_rx) = tokio::sync::oneshot::channel::<()>();
         let drain_task = if case.starts_with("write-repeat") && !recording {
             let worker = setjoin_gateway::notify_drain::NotifyIntentDrain::new(
-                setjoin_pg::workers::WorkerDatabase::new(&db.dsn)?,
+                setjoin_pg::WorkerPool::from_dsn(&db.dsn, 4).map_err(|e| e.0)?,
             );
             Some(tokio::spawn(async move {
                 worker

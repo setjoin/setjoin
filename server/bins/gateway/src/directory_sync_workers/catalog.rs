@@ -15,7 +15,7 @@ use super::ldap_runtime::load_env_codec;
 use setjoin_config_secret::ConfigSecretCodec;
 use setjoin_directory_sync::ad::{AdClient, ClientConfig};
 use setjoin_directory_sync::ldap::{admit_filter, new_uuid, LdapClient};
-use setjoin_pg::workers::WorkerDatabase;
+use setjoin_pg::WorkerPool;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -200,7 +200,7 @@ struct Running {
 }
 
 pub struct IdentitySourceRuntime {
-    db: WorkerDatabase,
+    db: WorkerPool,
     codec: tokio::sync::OnceCell<Option<Arc<ConfigSecretCodec>>>,
     from_env: bool,
     decode: Decode,
@@ -218,7 +218,7 @@ impl IdentitySourceRuntime {
     /// Secrets keyed from the process environment, sync intervals from
     /// `AD_SYNC_INTERVAL_MIN` / `LDAP_SYNC_INTERVAL_MIN` (Go's `ad.sync_interval_min`
     /// and `ldap.sync_interval_min`, default 15).
-    pub fn from_env(db: WorkerDatabase, decode: Decode) -> Self {
+    pub fn from_env(db: WorkerPool, decode: Decode) -> Self {
         let minutes = |name: &str| {
             std::env::var(name)
                 .ok()
@@ -237,7 +237,7 @@ impl IdentitySourceRuntime {
     }
 
     pub fn with_parts(
-        db: WorkerDatabase,
+        db: WorkerPool,
         codec: Option<Arc<ConfigSecretCodec>>,
         decode: Decode,
         ad_interval_min: i64,
@@ -248,12 +248,7 @@ impl IdentitySourceRuntime {
         runtime
     }
 
-    fn new(
-        db: WorkerDatabase,
-        decode: Decode,
-        ad_interval_min: i64,
-        ldap_interval_min: i64,
-    ) -> Self {
+    fn new(db: WorkerPool, decode: Decode, ad_interval_min: i64, ldap_interval_min: i64) -> Self {
         Self {
             db,
             codec: tokio::sync::OnceCell::new(),
@@ -337,12 +332,8 @@ impl IdentitySourceRuntime {
     }
 
     async fn query_active(&self) -> Result<Vec<setjoin_pg::Row>, String> {
-        let conn = self
-            .db
-            .connect()
-            .await
-            .map_err(|e| format!("query active identity sources: {e}"))?;
-        conn.query(
+        super::query_rw(
+            &self.db,
             "SELECT TRUE AS enabled,s.id,s.source_key,s.kind,s.generation,s.config_envelope
                FROM (VALUES (TRUE)) AS gate(enabled)
                LEFT JOIN identity_sources s
@@ -391,20 +382,18 @@ impl IdentitySourceRuntime {
             to_record.push((source_id, generation, key));
         }
         if !to_record.is_empty() {
-            if let Ok(conn) = self.db.connect().await {
-                for (source_id, generation, key) in to_record {
-                    if let Err(rec_err) = super::ldap_normalized::record_source_failure(
-                        &conn,
-                        source_id,
-                        generation,
-                        "SOURCE_BUILD_FAILED",
-                    )
-                    .await
-                    {
-                        log(&format!(
-                            "record build failure for source {source_id} ({key:?}): {rec_err}"
-                        ));
-                    }
+            for (source_id, generation, key) in to_record {
+                if let Err(rec_err) = super::ldap_normalized::record_source_failure(
+                    &self.db,
+                    source_id,
+                    generation,
+                    "SOURCE_BUILD_FAILED",
+                )
+                .await
+                {
+                    log(&format!(
+                        "record build failure for source {source_id} ({key:?}): {rec_err}"
+                    ));
                 }
             }
         }
@@ -583,7 +572,7 @@ pub struct ProbeFailure {
 /// catalog source without a single database write (AD reads everything, LDAP
 /// at most five entries per page). `db` only satisfies the worker type; the dry
 /// run never opens it.
-pub async fn probe(db: &WorkerDatabase, cfg: &SourceConfig) -> Result<(), ProbeFailure> {
+pub async fn probe(db: &WorkerPool, cfg: &SourceConfig) -> Result<(), ProbeFailure> {
     use setjoin_directory_sync::ldap::client::ClientError;
     let other = |_: String| ProbeFailure {
         credential_rejected: false,

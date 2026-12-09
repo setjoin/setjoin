@@ -7,22 +7,10 @@ const direct = vi.hoisted(() =>
 	}))
 );
 
-vi.mock('$lib/http', () => {
-	class ProblemError extends Error {
-		status: number;
-		code: string;
-		detail: string;
-		extensions: Record<string, unknown>;
-		constructor(shape: { status: number; code: string; detail: string; extensions?: Record<string, unknown> }) {
-			super(shape.detail);
-			this.status = shape.status;
-			this.code = shape.code;
-			this.detail = shape.detail;
-			this.extensions = shape.extensions ?? {};
-		}
-	}
+vi.mock('$lib/http', async (importOriginal) => {
+	const actual = await importOriginal<typeof import('$lib/http')>();
 	return {
-		ProblemError,
+		...actual,
 		httpRequest: direct,
 		typedFetch: vi.fn(),
 		problemFetch: () => ({ fetch: vi.fn(), fetchVoid: vi.fn() }),

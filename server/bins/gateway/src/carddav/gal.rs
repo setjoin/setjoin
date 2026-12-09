@@ -5,17 +5,14 @@ use hyper::Response;
 use serde_json::Value;
 use setjoin_authz::principals::{TxFactory, UserPrincipal};
 use setjoin_calendar::{carddav, sql as cal_sql};
-use setjoin_pg::{CommandOutcome, ScopedExecutor};
+use setjoin_pg::{CommandOutcome, WorkerPool};
 fn string<'a>(v: &'a Value, name: &str) -> &'a str {
     v[name].as_str().unwrap_or("")
 }
 /// Strict GAL member name parser: requires exact `u<positive-integer>.vcf` (#304).
 fn member(segment: &str) -> Option<i64> {
     let digits = segment.strip_suffix(".vcf")?.strip_prefix('u')?;
-    if digits.is_empty()
-        || digits.starts_with('0')
-        || !digits.bytes().all(|b| b.is_ascii_digit())
-    {
+    if digits.is_empty() || digits.starts_with('0') || !digits.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
     let id = digits.parse::<i64>().ok()?;
@@ -80,12 +77,15 @@ fn render(v: &Value) -> String {
     body
 }
 async fn rows(
-    worker: &ScopedExecutor,
+    worker: Option<&WorkerPool>,
     user: &UserPrincipal,
     id: Option<i64>,
     text: &str,
     limit: Option<i64>,
 ) -> Vec<Value> {
+    let Some(worker) = worker else {
+        return Vec::new();
+    };
     let uid = user.user().get();
     let pattern = format!("%{text}%");
     let contract = if setjoin_contracts::mutants::on("gal-manager-disclosed") {
@@ -93,10 +93,7 @@ async fn rows(
     } else {
         &cal_sql::CARDDAV_GAL_USERS
     };
-    let Some(wp) = worker.try_worker_pool() else {
-        return Vec::new();
-    };
-    let Ok(mut tx) = wp.begin_repeatable_read_only().await else {
+    let Ok(mut tx) = worker.begin_repeatable_read_only().await else {
         return Vec::new();
     };
     let res = tx
@@ -142,7 +139,7 @@ async fn enabled(tx: &TxFactory) -> bool {
 }
 pub(super) async fn get(
     tx: &TxFactory,
-    worker: &ScopedExecutor,
+    worker: Option<&WorkerPool>,
     user: &UserPrincipal,
     parts: &[String],
     c: &RequestContext,
@@ -173,7 +170,7 @@ pub(super) async fn get(
 }
 pub(super) async fn propfind(
     tx: &TxFactory,
-    worker: &ScopedExecutor,
+    worker: Option<&WorkerPool>,
     user: &UserPrincipal,
     parts: &[String],
     req: Option<&[&str]>,
@@ -227,7 +224,7 @@ pub(super) fn read_only(c: &RequestContext, id: String) -> Response<Body> {
 }
 pub(super) async fn report(
     tx: &TxFactory,
-    worker: &ScopedExecutor,
+    worker: Option<&WorkerPool>,
     user: &UserPrincipal,
     bytes: &[u8],
     c: &RequestContext,

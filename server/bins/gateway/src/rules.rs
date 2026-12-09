@@ -2,14 +2,15 @@
 use crate::{Body, BoxFuture, Intercept, RequestContext};
 use hyper::{Method, Request, Response};
 use setjoin_authz::token::KeySource;
-use setjoin_pg::ScopedExecutor;
+use setjoin_pg::{AppPool, WorkerPool};
 use std::sync::Arc;
 
 pub struct RulesRoute<K: KeySource + 'static> {
-    pub exec: ScopedExecutor,
-    pub worker: ScopedExecutor,
+    pub exec: AppPool,
+    pub worker: WorkerPool,
     pub keys: Arc<K>,
     pub issuer: String,
+    pub tx_factory: setjoin_authz::principals::TxFactory,
 }
 
 impl<K: KeySource + 'static> Intercept for RulesRoute<K> {
@@ -57,11 +58,12 @@ impl<K: KeySource + 'static> Intercept for RulesRoute<K> {
         })
     }
     fn handle(&self, mut r: Request<Body>, c: RequestContext) -> BoxFuture<Response<Body>> {
-        let (e, w, k, i) = (
+        let (e, _w, k, i, tx) = (
             self.exec.clone(),
             self.worker.clone(),
             self.keys.clone(),
             self.issuer.clone(),
+            self.tx_factory.clone(),
         );
         Box::pin(async move {
             let external_path = decoded(r.uri().path());
@@ -75,10 +77,6 @@ impl<K: KeySource + 'static> Intercept for RulesRoute<K> {
                 return crate::mailboxes::bare(503, "service unavailable", &c, "");
             };
             let id = crate::jmap::reply::request_id(r.headers().get("x-request-id"), op);
-            let Some(tx) = crate::policy_composition::tx_factory_from_executors(&e, Some(&w))
-            else {
-                return crate::mailboxes::bare(500, "database unavailable", &c, &id);
-            };
             let client_ip = c.identity.client_ip.to_string();
             let Ok(user) = tx.mint_user_from_authorized(&auth, &client_ip).await else {
                 return crate::mailboxes::bare(500, "database error", &c, &id);

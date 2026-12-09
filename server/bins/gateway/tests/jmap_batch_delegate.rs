@@ -21,7 +21,7 @@ use setjoin_gateway::jmap::jwks::{jwk, Jwks};
 use setjoin_gateway::jmap::limit::{EdgeLimit, Limiter};
 use setjoin_gateway::jmap::{JmapCommands, JmapRoute, JmapServices};
 use setjoin_gateway::RouteTable;
-use setjoin_pg::ScopedExecutor;
+use setjoin_pg::AppPool;
 use tokio::sync::Mutex;
 use tokio_postgres::types::Type;
 use tokio_postgres::Client;
@@ -62,9 +62,10 @@ fn sign(key: &SigningKey, header: &Value, claims: &Value) -> String {
 
 struct Env {
     owner: Client,
-    exec: ScopedExecutor,
+    exec: AppPool,
     dsn: String,
     app_dsn: Option<String>,
+    worker_dsn: String,
     gateway: std::net::SocketAddr,
     upstream_hits: Arc<AtomicUsize>,
     key: SigningKey,
@@ -118,34 +119,44 @@ async fn env(db: &Db) -> Env {
         let doc = doc.clone();
         Box::pin(async move { Ok(doc) })
     })));
-    let exec = ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).expect("pool");
-    let worker = ScopedExecutor::from_dsn(&db.dsn, 2).expect("worker pool");
+    let exec =
+        setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).expect("pool");
+    let worker = setjoin_pg::WorkerPool::from_dsn(&db.dsn, 2).expect("worker pool");
     let services = Arc::new(JmapServices::new(
         worker.clone(),
         "mail.test".into(),
         52_428_800,
     ));
     let denylist = common::loaded_denylist(db).await.unwrap();
-    let route = JmapRoute(Arc::new(JmapCommands {
-        services: Some(services),
-        exec: exec.clone(),
-        worker: Some(worker),
-        denylist: Some(denylist),
-        keys: jwks.clone(),
-        issuer: "mailserver".into(),
+    let route = JmapRoute(Arc::new({
+        let __tx_app = exec.clone();
+        JmapCommands {
+            tx_factory: crate::common::tx_factory_with(&__tx_app, &Some(&worker)),
+            services: Some(services),
+            exec: __tx_app,
+            worker: Some(worker),
+            denylist: Some(denylist.clone()),
+            keys: jwks.clone(),
+            issuer: "mailserver".into(),
+        }
     }));
-    let worker_db = setjoin_pg::workers::WorkerDatabase::new(&db.dsn).unwrap();
-    let runtime = setjoin_gateway::runtime_access::RuntimeAccess::new(
-        exec.clone(),
-        jwks,
-        "mailserver".into(),
-    )
-    .with_workers(ScopedExecutor::from_dsn(&db.dsn, 2).unwrap(), worker_db)
-    .with_direct(db.direct.clone());
-    if let Some(ref dl) = runtime.session_cache() {
-        dl.refresh_once().await.unwrap();
-    }
-    let routes = RouteTable::proxy_all().with(route).with_runtime(runtime);
+    let worker_db = setjoin_pg::WorkerPool::from_dsn(db.worker_dsn(), 2).unwrap();
+    let gate = Arc::new(
+        setjoin_authz::policy_gate::PolicyGate::from_tx_factory(
+            setjoin_authz::principals::TxFactory::without_listener(
+                exec.clone(),
+                Some(worker_db.admin_pool()),
+            ),
+            jwks,
+            "mailserver",
+        )
+        .with_denylist(denylist)
+        .with_guest_allowlist(Arc::new(setjoin_gateway::http_gate::GatewayGuestAllowlist)),
+    );
+    gate.engine().initialize().await;
+    let routes = RouteTable::proxy_all()
+        .with(route)
+        .with_policy_gate(setjoin_gateway::http_gate::PolicyGateHttpAdapter::new(gate));
     let gateway = common::gateway_limited(
         upstream,
         routes,
@@ -157,6 +168,7 @@ async fn env(db: &Db) -> Env {
         exec,
         dsn: db.dsn.clone(),
         app_dsn: db.app.clone(),
+        worker_dsn: db.worker_dsn().to_owned(),
         gateway,
         upstream_hits: hits,
         key,
@@ -1017,8 +1029,7 @@ wave1_case!(wave2a_email_set_multiphase_and_ownership_gate, |e| {
     let token = e.token(e.a.user);
     let mb = e.a.mailbox.to_string();
     let inbox_tag = e.a.inbox.to_string();
-    let tx_factory = setjoin_gateway::policy_composition::tx_factory_from_executors(&e.exec, None)
-        .expect("app pool");
+    let tx_factory = common::tx_factory(&e.exec, None);
     let principal = tx_factory
         .mint_capability_primary_mailbox(
             setjoin_contracts::ids::ActorId::new(e.a.user).unwrap(),
@@ -1379,8 +1390,8 @@ wave1_case!(wave2a_email_recovery_receipt_end_to_end, |e| {
         let doc = doc.clone();
         Box::pin(async move { Ok(doc) })
     })));
-    let exec = ScopedExecutor::from_dsn(e.app_dsn.as_deref().unwrap_or(&e.dsn), 4).unwrap();
-    let worker = ScopedExecutor::from_dsn(&e.dsn, 2).unwrap();
+    let exec = setjoin_pg::AppPool::from_dsn(e.app_dsn.as_deref().unwrap_or(&e.dsn), 4).unwrap();
+    let worker = setjoin_pg::WorkerPool::from_dsn(&e.worker_dsn, 2).unwrap();
     let mut services = JmapServices::new(worker.clone(), "mail.test".into(), 64);
     services.continuity_boot = Some(boot.to_owned());
     services.continuity_signer = Some(signer.clone());
@@ -1393,10 +1404,10 @@ wave1_case!(wave2a_email_recovery_receipt_end_to_end, |e| {
         )
         .unwrap(),
     ));
-    let worker_db = setjoin_pg::workers::WorkerDatabase::new(&e.dsn).unwrap();
-    let denylist = Arc::new(setjoin_gateway::workers::SessionDenylist::new(worker_db));
+    let denylist = Arc::new(setjoin_authz::session_denylist::SessionDenylist::new(worker.admin_pool()));
     denylist.refresh_once().await.unwrap();
     let route = JmapRoute(Arc::new(JmapCommands {
+        tx_factory: crate::common::tx_factory_with(&exec, &Some(&worker)),
         services: Some(Arc::new(services)),
         exec,
         worker: Some(worker),
@@ -1764,11 +1775,11 @@ wave1_case!(wave2b_smime_attachments_and_decrypt_on_read, |e| {
         let doc = doc.clone();
         Box::pin(async move { Ok(doc) })
     })));
-    let exec = ScopedExecutor::from_dsn(e.app_dsn.as_deref().unwrap_or(&e.dsn), 4).unwrap();
+    let exec = setjoin_pg::AppPool::from_dsn(e.app_dsn.as_deref().unwrap_or(&e.dsn), 4).unwrap();
     // Pool size 1 forces connection reuse across actor transitions, verifying
     // transaction-local AUDIT_SCOPE and actor-scoped key isolation.
     let worker_dsn = std::env::var("DB_WORKER_DSN").unwrap_or_else(|_| e.dsn.clone());
-    let worker = ScopedExecutor::from_dsn(&worker_dsn, 1)
+    let worker = setjoin_pg::WorkerPool::from_dsn(&worker_dsn, 1)
         .unwrap()
         .with_audit_keys(ENC_KEY.into(), String::new());
     let store = Arc::new(
@@ -1781,18 +1792,22 @@ wave1_case!(wave2b_smime_attachments_and_decrypt_on_read, |e| {
         .unwrap(),
     );
 
-    let worker_db = setjoin_pg::workers::WorkerDatabase::new(&e.dsn).unwrap();
-    let denylist = Arc::new(setjoin_gateway::workers::SessionDenylist::new(worker_db));
+    let denylist = Arc::new(setjoin_authz::session_denylist::SessionDenylist::new(worker.admin_pool()));
     denylist.refresh_once().await.unwrap();
     let mut services_no_store = JmapServices::new(worker.clone(), "mail.test".into(), 52_428_800);
     services_no_store.store = None;
-    let route_no_store = JmapRoute(Arc::new(JmapCommands {
-        services: Some(Arc::new(services_no_store)),
-        exec: exec.clone(),
-        worker: Some(worker.clone()),
-        denylist: Some(denylist.clone()),
-        keys: jwks.clone(),
-        issuer: "mailserver".into(),
+    let route_no_store = JmapRoute(Arc::new({
+        let __tx_app = exec.clone();
+        let __tx_worker = Some(worker.clone());
+        JmapCommands {
+            tx_factory: crate::common::tx_factory_with(&__tx_app, &__tx_worker),
+            services: Some(Arc::new(services_no_store)),
+            exec: __tx_app,
+            worker: __tx_worker,
+            denylist: Some(denylist.clone()),
+            keys: jwks.clone(),
+            issuer: "mailserver".into(),
+        }
     }));
     let unused_upstream_1 = common::fake_upstream(|_| async {
         hyper::Response::builder()
@@ -1852,6 +1867,7 @@ wave1_case!(wave2b_smime_attachments_and_decrypt_on_read, |e| {
     services.store = Some(store);
     services.decrypt_limiter = Some(Arc::new(Limiter::new(2, 60)));
     let route = JmapRoute(Arc::new(JmapCommands {
+        tx_factory: crate::common::tx_factory_with(&exec, &Some(&worker)),
         services: Some(Arc::new(services)),
         exec,
         worker: Some(worker),

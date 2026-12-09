@@ -41,7 +41,7 @@ impl ThreatGate for TestGate {
 /// The shared webhook dispatcher the daemon builds; nothing here delivers.
 fn hooks() -> Option<setjoin_gateway::webhook::Dispatcher> {
     Some(setjoin_gateway::webhook::Dispatcher::new(
-        setjoin_pg::workers::WorkerDatabase::new("postgres://nobody@127.0.0.1:9/none").unwrap(),
+        setjoin_pg::WorkerPool::from_dsn("postgres://nobody@127.0.0.1:9/none", 1).unwrap(),
         None,
     ))
 }
@@ -70,7 +70,8 @@ static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 async fn activation_is_refused_without_the_threat_gate() {
     let _serial = SERIAL.lock().await;
     let dsn = "postgres://nobody@127.0.0.1:9/none";
-    let base = [("DB_DSN", dsn)];
+    let worker_dsn = "postgres://worker@127.0.0.1:9/none";
+    let base = [("DB_DSN", dsn), ("DB_WORKER_DSN", worker_dsn)];
     // No sockets handed over: nothing starts.
     assert!(imap_runtime::start(None, None, &env(&base), None, hooks())
         .unwrap()
@@ -110,6 +111,7 @@ async fn activation_is_refused_without_the_threat_gate() {
         None,
         &env(&[
             ("DB_DSN", dsn),
+            ("DB_WORKER_DSN", worker_dsn),
             ("GO_LISTENERS_OFF", "imap"),
             ("IMAP_TLS_CERT_FILE", "/x"),
         ]),

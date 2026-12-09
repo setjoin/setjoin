@@ -3,6 +3,7 @@ import { get } from 'svelte/store';
 const disconnectMock = vi.hoisted(() => vi.fn());
 const rotationObservers = vi.hoisted(() => new Set<() => void>());
 vi.mock('$lib/jmap/websocket', () => ({ disconnect: disconnectMock }));
+import { ProblemError } from '$lib/http';
 import {
 	authenticated,
 	user,
@@ -43,7 +44,7 @@ import {
 	registerAuthSessionTeardown,
 	reset,
 } from './auth';
-import { Base64UrlDecodeError } from '$lib/util/base64url';
+import { Base64UrlDecodeError } from '$lib/utils/base64url';
 import {
 	DRAFT_RECOVERY_STORAGE_KEY,
 	captureDraftSnapshotBeforeRedirect
@@ -1336,9 +1337,32 @@ describe('auth store — first-factor re-auth contract', () => {
 	it('a 403 WITHOUT the reauth_required code keeps the plain problem-detail error path', async () => {
 		vi.stubGlobal(
 			'fetch',
-			vi.fn().mockResolvedValue(jsonResponse({ detail: 'invalid password' }, 403))
+			vi.fn().mockResolvedValue(jsonResponse({ detail: 'invalid password', code: 'bad_password' }, 403))
 		);
-		await expect(beginMFAReauth('wrong', 'recovery.regenerate')).rejects.toThrow('invalid password');
+		let caught: unknown;
+		try {
+			await beginMFAReauth('wrong', 'recovery.regenerate');
+		} catch (err) {
+			caught = err;
+		}
+		expect(caught).toBeInstanceOf(ProblemError);
+		expect((caught as ProblemError).message).toBe('invalid password');
+		expect((caught as ProblemError).status).toBe(403);
+		expect((caught as ProblemError).code).toBe('bad_password');
+	});
+
+	it('only a 403 can request first-factor reauthentication', async () => {
+		vi.stubGlobal('fetch', vi.fn().mockResolvedValue(jsonResponse({ code: 'reauth_required', detail: 'Service busy' }, 503)));
+		await expect(setupTOTP()).rejects.toMatchObject({ status: 503, detail: 'Service busy' });
+	});
+
+	it('403 without detail/title falls back to the caller message and non-allowReauth endpoints mask reauth_required', async () => {
+		vi.stubGlobal('fetch', vi.fn().mockResolvedValue(jsonResponse({}, 403)));
+		await expect(beginMFAReauth('wrong', 'recovery.regenerate')).rejects.toThrow('Re-authentication failed');
+
+		vi.stubGlobal('fetch', vi.fn(async () => jsonResponse({ code: 'reauth_required' }, 403)));
+		await expect(beginMFAReauth('wrong', 'recovery.regenerate')).rejects.toThrow('Re-authentication failed');
+		await expect(setupTOTP()).rejects.toBeInstanceOf(ReauthRequiredError);
 	});
 });
 

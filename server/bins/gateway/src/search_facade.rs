@@ -17,8 +17,8 @@ use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use hyper::{Method, Request, Response, StatusCode};
 use serde_json::{json, Value};
-use setjoin_authz::AuthContext;
-use setjoin_contracts::ids::{ActorId, Generation};
+use setjoin_authz::{principals::TxFactory, AuthContext};
+use setjoin_contracts::ids::ActorId;
 use setjoin_pg::{AppPool, MailboxAuthContext, Param, Type};
 use setjoin_search::{
     reauthorize_drive_candidates, reauthorize_mail_candidates, verify_rpc_request, BoxFuture,
@@ -299,13 +299,16 @@ async fn drain_complete_tier2_candidates(
 #[derive(Clone)]
 pub struct GatewaySearchFacade {
     runtime: Arc<SearchRuntime>,
-    app_pool: AppPool,
+    tx_factory: TxFactory,
 }
 
 impl GatewaySearchFacade {
     #[must_use]
     pub fn new(runtime: Arc<SearchRuntime>, app_pool: AppPool) -> Self {
-        Self { runtime, app_pool }
+        Self {
+            runtime,
+            tx_factory: TxFactory::new(app_pool),
+        }
     }
 
     #[must_use]
@@ -401,14 +404,19 @@ impl GatewaySearchFacade {
 
         // Re-authorize ALL candidates AND read authoritative `mailboxes.jmap_email_state`
         // inside ONE `MailboxTx<ReadOnly>` (`setjoin_app`, `NOBYPASSRLS`).
-        let principal = setjoin_pg::mint::mailbox(auth.actor(), auth.mailbox(), Generation(1));
+        let principal = self
+            .tx_factory
+            .mint_capability_mailbox(auth.actor(), auth.mailbox(), "", "")
+            .await
+            .ok()?;
+        let cap = principal.require_read().ok()?;
         let reauth_filter = MailReauthFilter {
             folder_id: None,
             tag_id,
             enforce_jmap_snooze_exclusion: true,
             exclude_held: false,
         };
-        let mut tx = self.app_pool.begin_mailbox_read(&principal).await.ok()?;
+        let mut tx = self.tx_factory.begin_mailbox_read(&cap).await.ok()?;
         let state_rows = tx
             .query(
                 "SELECT jmap_email_state::text FROM public.mailboxes WHERE id = $1",
@@ -519,12 +527,16 @@ impl GatewaySearchFacade {
         }
         let terms = NormalizedQuery::parse(raw_query).ok()?;
         let user_id = actor_id.get();
-        let principal = setjoin_pg::mint::user(actor_id, Generation(1));
+        let principal = self
+            .tx_factory
+            .mint_capability_user(actor_id, "", "")
+            .await
+            .ok()?;
 
         // Resolve coarse member channel scope inside UserTx<ReadOnly>.
         // If the user belongs to >= 256 channels, defer to Tier-1 `chat_search` rather than truncating.
         let channel_ids: Vec<i64> = {
-            let mut tx = self.app_pool.begin_user_read(&principal).await.ok()?;
+            let mut tx = self.tx_factory.begin_user_read(&principal).await.ok()?;
             let rows = tx
                 .query(
                     "SELECT channel_id FROM public.chat_channel_members \
@@ -571,7 +583,7 @@ impl GatewaySearchFacade {
 
         // Single-transaction ACL re-authorization + canonical `chat_message_to_json(m, $1)`
         // hydration inside ONE `UserTx<ReadOnly>` (eliminates TOCTOU and matches `chat_search.sql`).
-        let mut tx = self.app_pool.begin_user_read(&principal).await.ok()?;
+        let mut tx = self.tx_factory.begin_user_read(&principal).await.ok()?;
         let sql = "SELECT COALESCE( \
                      (SELECT jsonb_agg(public.chat_message_to_json(m, $1) ORDER BY m.id DESC) \
                         FROM ( \
@@ -635,7 +647,11 @@ impl GatewaySearchFacade {
         }
         let terms = NormalizedQuery::parse(raw_query).ok()?;
         let user_id = actor_id.get();
-        let principal = setjoin_pg::mint::user(actor_id, Generation(1));
+        let principal = self
+            .tx_factory
+            .mint_capability_user(actor_id, "", "")
+            .await
+            .ok()?;
         // Exact page-size clamping matching `drive_search_nodes.sql:53`.
         let limit = usize::try_from(max.unwrap_or(100).clamp(1, 500)).unwrap_or(100);
 
@@ -644,7 +660,7 @@ impl GatewaySearchFacade {
             None => {
                 // Collect ALL spaces reachable via space membership, ownership, OR active
                 // node-level ACL grants (direct user or directory group per `drive_effective_access.sql`).
-                let mut tx = self.app_pool.begin_user_read(&principal).await.ok()?;
+                let mut tx = self.tx_factory.begin_user_read(&principal).await.ok()?;
                 let rows = tx
                     .query(
                         "SELECT space_id FROM ( \
@@ -698,7 +714,7 @@ impl GatewaySearchFacade {
             return Some(Value::Array(Vec::new()));
         }
 
-        let mut tx = self.app_pool.begin_user_read(&principal).await.ok()?;
+        let mut tx = self.tx_factory.begin_user_read(&principal).await.ok()?;
         let mut hits = reauthorize_drive_candidates(&mut tx, &candidates, space)
             .await
             .ok()?;

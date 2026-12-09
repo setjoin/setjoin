@@ -11,7 +11,7 @@ use setjoin_gateway::{
     platform_updates::PlatformUpdatesRoute, Body, BoxFuture, Config, Gateway, Intercept,
     RequestContext, RouteTable, TrustedProxies,
 };
-use setjoin_pg::ScopedExecutor;
+use setjoin_pg::AppPool;
 use std::sync::Arc;
 
 struct Probe {
@@ -1681,7 +1681,7 @@ pub async fn run(action: &str, kind: &str, fault: Option<&str>) -> Result<(), Bo
         if let Some(peer)=&peer {sent_body=peer.body(&sent_body)?;}
         if let Some(fixture)=&airgap {sent_body=sent_body.replace("{{offline-metadata}}",&fixture.upload_metadata);}
         let patient = std::time::Duration::from_secs(30);
-        let exec = ScopedExecutor::from_dsn_with(
+        let exec = setjoin_pg::AppPool::from_dsn_with(
             db.app.as_deref().unwrap_or(&db.dsn),
             4,
             setjoin_pg::Timeouts { pool_wait: patient, create: patient, statement: patient },
@@ -1707,8 +1707,8 @@ pub async fn run(action: &str, kind: &str, fault: Option<&str>) -> Result<(), Bo
         } else { db.dsn.clone() };
         let adapter = Probe {
             inner: PlatformUpdatesRoute::new(exec, Arc::new(common::recovery_keys()), "mailserver".into())
-                .with_worker(common::patient_exec(&db.dsn, 4)?.with_audit_keys("22".repeat(32), String::new()))
-                .with_recovery(common::patient_exec(&recovery_dsn, if commit_wire.is_some(){1}else{4})?.with_audit_keys("22".repeat(32), String::new()), true, Some(db.dsn.clone())).await.with_deploy(common::patient_exec(&db.dsn,4)?,peer.as_ref().map(|p|setjoin_platform::deploy::Config::fixed(p.host_key.clone(),"a".repeat(64),("test-access".into(),"test-secret".into()))).unwrap_or_else(setjoin_platform::deploy::Config::environment)).await.with_airgap(airgap.as_ref().map(|f|setjoin_platform::airgap::Store::load(f.root.join("store"),f.root.join("trust.json")).map(Arc::new)).transpose()?),
+                .with_worker(common::patient_worker(&db.dsn, 4)?.with_audit_keys("22".repeat(32), String::new()))
+                .with_recovery(common::patient_worker(&recovery_dsn, if commit_wire.is_some(){1}else{4})?.with_audit_keys("22".repeat(32), String::new()), true, Some(db.dsn.clone())).await.with_deploy(common::patient_worker(&db.dsn,4)?,peer.as_ref().map(|p|setjoin_platform::deploy::Config::fixed(p.host_key.clone(),"a".repeat(64),("test-access".into(),"test-secret".into()))).unwrap_or_else(setjoin_platform::deploy::Config::environment)).await.with_airgap(airgap.as_ref().map(|f|setjoin_platform::airgap::Store::load(f.root.join("store"),f.root.join("trust.json")).map(Arc::new)).transpose()?),
             changed_status: mutant,
             wrong_schema: fault==Some("wrong-schema"),
             target_method:case.method,

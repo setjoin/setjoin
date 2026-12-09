@@ -4,7 +4,6 @@ use hyper::{Request, Response};
 use serde_json::{json, Value};
 use setjoin_conformance::{fixture, golden, harness::Db};
 use setjoin_gateway::{approvals::ApprovalsRoute, Config, Gateway, RouteTable, TrustedProxies};
-use setjoin_pg::ScopedExecutor;
 use std::sync::Arc;
 
 /// Per-file serial guard (#362). Every case except the read-only list cases
@@ -41,7 +40,7 @@ async fn list_probe(kind: &str, mutant: bool) -> Result<(), common::BoxError> {
  let endpoint=common::fake_upstream(|_|async{Response::new(common::full(""))}).await;
  let oracle=common::go_oracle::start_named(&db,endpoint,None,"gofree-appr1-http").await?;
  let recording=oracle.is_some();
- let adapter=ApprovalsRoute{exec:ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn),4).map_err(|e|e.0)?,worker_exec:ScopedExecutor::from_dsn(&db.dsn,4).map_err(|e|e.0)?,keys:Arc::new(common::recovery_keys()),issuer:"mailserver".into(),secret:b"blobs1-test-jwt-secret-for-recording".to_vec()};
+ let adapter={ let __tx_app = setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn),4).map_err(|e|e.0)?; let __tx_worker = setjoin_pg::WorkerPool::from_dsn(&db.dsn,4).map_err(|e|e.0)?; ApprovalsRoute { tx_factory: crate::common::tx_factory_with(&__tx_app, &__tx_worker),exec: __tx_app,worker_exec: __tx_worker,keys:Arc::new(common::recovery_keys()),issuer:"mailserver".into(),secret:b"blobs1-test-jwt-secret-for-recording".to_vec()} };
  let mut inventory:Value=serde_json::from_str(include_str!("../route-inventory.json"))?;
  for r in inventory["routes"].as_array_mut().ok_or("routes")?{if r["family"]=="F10"{r["state"]=json!(if recording{"OFF"}else{"ON"});r["upstream"]=json!(if recording{"go-mail"}else{"local-rust"});r["oracle_commands"]=json!([""]);}}
  let g=Gateway::new(Config{upstream:oracle.as_ref().map(|o|format!("http://{}",o.address).parse()).transpose()?,trusted_proxies:TrustedProxies::parse("")?,upstream_header_timeout:setjoin_gateway::proxy::DEFAULT_HEADER_TIMEOUT,edge_limit:None},RouteTable::proxy_all().with(common::approval_probe::Probe{inner:adapter,changed_status:mutant}))?.with_inventory(&inventory.to_string())?;

@@ -10,7 +10,7 @@ use setjoin_gateway::{
     scim::ScimRoute, Body, BoxFuture, Config, Gateway, Intercept, RequestContext, RouteTable,
     TrustedProxies,
 };
-use setjoin_pg::ScopedExecutor;
+use setjoin_pg::AppPool;
 use sha2::{Digest, Sha256};
 use std::sync::{Arc, Mutex};
 
@@ -483,13 +483,13 @@ async fn run_inner(action: &str, kind: &str) -> Result<(), BoxError> {
         .await?;
         let recording = go.is_some();
         let dsn = if label == "rls-members" { db.app.as_deref().unwrap_or(&db.dsn).to_owned() } else { db.dsn.clone() };
-        let mk = |dsn: &str| -> Result<ScopedExecutor, BoxError> {
-            Ok(ScopedExecutor::from_dsn(dsn, 4).map_err(|e| e.0)?.with_audit_keys("22".repeat(32), String::new()))
+        let mk = |dsn: &str| -> Result<AppPool, BoxError> {
+            Ok(setjoin_pg::AppPool::from_dsn(dsn, 4).map_err(|e| e.0)?.with_audit_keys("22".repeat(32), String::new()))
         };
         let adapter = Probe {
             inner: ScimRoute {
                 exec: mk(&dsn)?,
-                worker: mk(&db.dsn)?,
+                worker: setjoin_pg::WorkerPool::from_dsn(&db.dsn, 4).map_err(|e| e.0)?.with_audit_keys("22".repeat(32), String::new()),
                 keys: Arc::new(common::recovery_keys()),
                 issuer: "mailserver".into(),
                 authserver_url: format!("http://{authserver}"),

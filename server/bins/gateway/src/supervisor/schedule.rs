@@ -30,13 +30,19 @@ pub const DEFAULT_CLAIM_LIMIT: i32 = 4;
 /// Default scheduler poll interval.
 pub const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
+/// Whether to complete the current schedule or leave it due for handover.
+pub enum CallbackOutcome {
+    Completed,
+    Release,
+}
+
 /// Async callback for custom Rust periodic tasks supervised via `worker_schedules`.
 pub type ScheduleCallback = Arc<
     dyn Fn(
             TaskCtx,
             ScheduleRow,
             CancellationToken,
-        ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send>>
+        ) -> Pin<Box<dyn Future<Output = Result<CallbackOutcome, String>> + Send>>
         + Send
         + Sync,
 >;
@@ -88,28 +94,115 @@ impl Default for ScheduleRunnerConfig {
     }
 }
 
-/// Build the full 30-task cron catalog for [`ScheduleRunner`] (excluding
+/// Build a supervised [`ScheduledTask`] for any `cron_catalog` task name,
+/// preserving batched multi-transaction loop semantics for
+/// `prune-rust-operation-receipts` (#473) and bounded `WorkerPool` SQL
+/// execution for all other catalog tasks.
+pub fn scheduled_task_for_cron(name: &str, schedule_tz: &str) -> Result<ScheduledTask, String> {
+    let Some((spec_str, timeout_secs)) = crate::workers::go_task_spec(name) else {
+        return Err(format!("cron:{name} has no Rust implementation yet"));
+    };
+    let Some(&(_, sql, credential)) = crate::cron_catalog::CATALOG
+        .iter()
+        .find(|(task, ..)| *task == name)
+    else {
+        return Err(format!("cron:{name} has no Rust implementation yet"));
+    };
+    let cred = match credential {
+        Credential::Worker => ScheduleCredential::Worker,
+        Credential::Owner => ScheduleCredential::Owner,
+    };
+    let handler = if name == crate::cron_catalog::PRUNE_RECEIPTS_TASK {
+        let callback: ScheduleCallback = Arc::new(|task_ctx, row, cancel| {
+            Box::pin(async move {
+                crate::cron_catalog::drain_rust_operation_receipts_pool(
+                    &task_ctx.pool,
+                    &row,
+                    crate::cron_catalog::PRUNE_RECEIPTS_BATCH_SIZE,
+                    crate::cron_catalog::PRUNE_RECEIPTS_MAX_BATCHES,
+                    crate::cron_catalog::PRUNE_RECEIPTS_BUDGET,
+                    &cancel,
+                )
+                .await
+                .map(|deleted| match deleted {
+                    Some(_) => CallbackOutcome::Completed,
+                    None => CallbackOutcome::Release,
+                })
+            })
+        });
+        ScheduleHandler::Callback {
+            handler: callback,
+            safe_to_release: true,
+        }
+    } else {
+        ScheduleHandler::Sql {
+            sql,
+            credential: cred,
+        }
+    };
+    Ok(ScheduledTask {
+        spec: ScheduleSpec {
+            task_name: name.to_owned(),
+            schedule_spec: spec_str,
+            timeout_secs: timeout_secs.clamp(1, 600) as i32,
+            schedule_tz: schedule_tz.to_owned(),
+            credential: cred,
+        },
+        handler,
+    })
+}
+
+/// Supervised `mail-recovery-cleanup` schedule hook running over [`WorkerPool`].
+pub fn recovery_cleanup_scheduled_task<S: crate::recovery_worker::ObjectStore + 'static>(
+    store: Arc<S>,
+    schedule_tz: &str,
+) -> ScheduledTask {
+    let handler: ScheduleCallback = Arc::new(move |task_ctx, _row, cancel| {
+        let store = store.clone();
+        Box::pin(async move {
+            crate::recovery_worker::run_supervised_tick_with_pool(&task_ctx.pool, store, cancel)
+                .await
+                .map(|()| CallbackOutcome::Completed)
+        })
+    });
+    ScheduledTask {
+        spec: ScheduleSpec {
+            task_name: crate::recovery_worker::NAME.to_owned(),
+            schedule_spec: "@every 1h".to_owned(),
+            timeout_secs: crate::recovery_worker::SCHEDULE_TIMEOUT_SECS,
+            schedule_tz: schedule_tz.to_owned(),
+            credential: ScheduleCredential::Worker,
+        },
+        handler: ScheduleHandler::Callback {
+            handler,
+            safe_to_release: true,
+        },
+    }
+}
+
+/// Supervised `chat-unfurl-reap` schedule hook running over [`WorkerPool`].
+pub fn chat_unfurl_reap_scheduled_task(schedule_tz: &str) -> ScheduledTask {
+    ScheduledTask {
+        spec: ScheduleSpec {
+            task_name: "chat-unfurl-reap".to_owned(),
+            schedule_spec: "@every 1h".to_owned(),
+            timeout_secs: 60,
+            schedule_tz: schedule_tz.to_owned(),
+            credential: ScheduleCredential::Worker,
+        },
+        handler: ScheduleHandler::Sql {
+            sql: crate::chat_workers::REAP_EXPIRED_SQL,
+            credential: ScheduleCredential::Worker,
+        },
+    }
+}
+
+/// Build the full 31-task cron catalog for [`ScheduleRunner`] (excluding
 /// `dispatch-scheduled-actions`, which runs via the Wave 2.1 `WorkQueue` promoter).
 pub fn catalog_tasks(schedule_tz: &str) -> Vec<ScheduledTask> {
     crate::cron_catalog::supervised_tasks()
         .into_iter()
-        .filter_map(|(name, sql, cred)| {
-            let (spec_str, timeout_secs) = crate::workers::go_task_spec(name)?;
-            let credential = match cred {
-                Credential::Worker => ScheduleCredential::Worker,
-                Credential::Owner => ScheduleCredential::Owner,
-            };
-            Some(ScheduledTask {
-                spec: ScheduleSpec {
-                    task_name: name.to_owned(),
-                    schedule_spec: spec_str,
-                    timeout_secs: timeout_secs.clamp(1, 600) as i32,
-                    schedule_tz: schedule_tz.to_owned(),
-                    credential,
-                },
-                handler: ScheduleHandler::Sql { sql, credential },
-            })
-        })
+        .filter_map(|(name, _, _)| scheduled_task_for_cron(name, schedule_tz).ok())
         .collect()
 }
 
@@ -541,18 +634,8 @@ async fn run_claimed_task(ctx: TaskCtx, task: ScheduledTask, row: ScheduleRow, l
                     }
                     return;
                 }
-                Ok(AtomicSqlOutcome::AdvisoryBusy) => {
-                    hb_guard.stop().await;
-                    let _ = ctx
-                        .schedule_store
-                        .release(&row.task_name, row.fencing_token, &ctx.node_id)
-                        .await;
-                    if let Some(guard) = lease_guard {
-                        guard.disarm();
-                    }
-                    return;
-                }
-                Err(pair) => pair,
+                Ok(AtomicSqlOutcome::AdvisoryBusy) => None,
+                Err(pair) => Some(pair),
             }
         }
         ScheduleHandler::Sql {
@@ -643,7 +726,7 @@ async fn run_claimed_task(ctx: TaskCtx, task: ScheduledTask, row: ScheduleRow, l
                 }
             };
             match exec_res {
-                Ok(AtomicSqlOutcome::Completed) => (ScheduleOutcome::Ok, String::new()),
+                Ok(AtomicSqlOutcome::Completed) => Some((ScheduleOutcome::Ok, String::new())),
                 Ok(AtomicSqlOutcome::LeaseLost) => {
                     hb_guard.stop().await;
                     if let Some(guard) = lease_guard {
@@ -651,18 +734,8 @@ async fn run_claimed_task(ctx: TaskCtx, task: ScheduledTask, row: ScheduleRow, l
                     }
                     return;
                 }
-                Ok(AtomicSqlOutcome::AdvisoryBusy) => {
-                    hb_guard.stop().await;
-                    let _ = ctx
-                        .schedule_store
-                        .release(&row.task_name, row.fencing_token, &ctx.node_id)
-                        .await;
-                    if let Some(guard) = lease_guard {
-                        guard.disarm();
-                    }
-                    return;
-                }
-                Err(pair) => pair,
+                Ok(AtomicSqlOutcome::AdvisoryBusy) => None,
+                Err(pair) => Some(pair),
             }
         }
         ScheduleHandler::Callback { handler, .. } => {
@@ -676,22 +749,35 @@ async fn run_claimed_task(ctx: TaskCtx, task: ScheduledTask, row: ScheduleRow, l
                 }
                 res = tokio::time::timeout(timeout, fut) => {
                     match res {
-                        Ok(Ok(())) => Ok(()),
+                        Ok(Ok(outcome)) => Ok(outcome),
                         Ok(Err(msg)) => Err((ScheduleOutcome::Error, msg)),
                         Err(_) => Err((ScheduleOutcome::Timeout, format!("timed out after {}s", row.timeout_secs))),
                     }
                 }
             };
             match exec_res {
-                Ok(()) => (ScheduleOutcome::Ok, String::new()),
-                Err(pair) => pair,
+                Ok(CallbackOutcome::Completed) => Some((ScheduleOutcome::Ok, String::new())),
+                Ok(CallbackOutcome::Release) => None,
+                Err(pair) => Some(pair),
             }
         }
     };
 
     hb_guard.stop().await;
 
-    let (outcome, err_msg) = finish_via_complete;
+    let Some((outcome, err_msg)) = finish_via_complete else {
+        if let Err(error) = ctx
+            .schedule_store
+            .release(&row.task_name, row.fencing_token, &ctx.node_id)
+            .await
+        {
+            eprintln!("release busy schedule {}: {error}", row.task_name);
+        }
+        if let Some(guard) = lease_guard {
+            guard.disarm();
+        }
+        return;
+    };
     let duration_ms = started.elapsed().as_millis().min(i32::MAX as u128) as i32;
     let next_due = compute_next_due_rfc3339(&ctx.schedule_store, &row.schedule_spec).await;
     let err_opt = (!err_msg.is_empty()).then_some(err_msg.as_str());
@@ -867,6 +953,20 @@ mod tests {
             tasks.len(),
             31,
             "all 31 non-dispatch catalog tasks registered"
+        );
+        let prune_receipts = tasks
+            .iter()
+            .find(|t| t.spec.task_name == crate::cron_catalog::PRUNE_RECEIPTS_TASK)
+            .expect("prune-rust-operation-receipts in catalog_tasks");
+        assert!(
+            matches!(
+                prune_receipts.handler,
+                ScheduleHandler::Callback {
+                    safe_to_release: true,
+                    ..
+                }
+            ),
+            "prune-rust-operation-receipts must use batched Callback handler"
         );
         for task in &tasks {
             assert!(

@@ -9,10 +9,7 @@
 //!
 //! Delivery is at-least-once. Every settlement is fenced on the `claim_generation`
 //! the claim returned, so a lapsed lease cannot overwrite a newer claimant.
-use setjoin_pg::{
-    workers::{WorkerConnection, WorkerDatabase},
-    Type,
-};
+use setjoin_pg::{Type, WorkerPool};
 use std::{
     future::Future,
     pin::Pin,
@@ -106,26 +103,24 @@ UPDATE security_event_outbox
 const PRUNE: &str = "SELECT security_event_outbox_prune()";
 
 pub struct SecurityEventDelivery {
-    db: WorkerDatabase,
+    pool: WorkerPool,
     sink: Option<Arc<dyn Sink>>,
     deliver_deadline: Duration,
     drain_batch: usize,
     retention_interval: Duration,
-    connection: tokio::sync::Mutex<Option<WorkerConnection>>,
     /// When the retention sweep last succeeded; `None` sweeps on the first tick.
     last_retention: std::sync::Mutex<Option<Instant>>,
 }
 
 impl SecurityEventDelivery {
     /// `sink` is `None` in production: the drain is then inert, as in Go.
-    pub fn new(db: WorkerDatabase, sink: Option<Arc<dyn Sink>>) -> Self {
+    pub fn new(pool: WorkerPool, sink: Option<Arc<dyn Sink>>) -> Self {
         Self {
-            db,
+            pool,
             sink,
             deliver_deadline: DEFAULT_DELIVER_DEADLINE,
             drain_batch: DEFAULT_DRAIN_BATCH,
             retention_interval: RETENTION_SWEEP_INTERVAL,
-            connection: tokio::sync::Mutex::new(None),
             last_retention: std::sync::Mutex::new(None),
         }
     }
@@ -202,20 +197,9 @@ impl SecurityEventDelivery {
         if self.sink.is_none() || *cancelled.borrow() {
             return;
         }
-        let mut slot = self.connection.lock().await;
-        if slot.is_none() {
-            match self.db.connect().await {
-                Ok(c) => *slot = Some(c),
-                Err(_) => {
-                    eprintln!("secevents: process failed");
-                    return;
-                }
-            }
-        }
-        let conn = slot.as_ref().expect("connected above");
         let mut broken = false;
         for _ in 0..self.drain_batch {
-            match self.process_one(conn, cancelled).await {
+            match self.process_one(cancelled).await {
                 Ok(true) => {}
                 Ok(false) => break,
                 Err(_) => {
@@ -228,29 +212,33 @@ impl SecurityEventDelivery {
             }
         }
         if !broken {
-            broken = self.terminalize_exhausted(conn, cancelled).await;
+            broken = self.terminalize_exhausted(cancelled).await;
         }
         if !broken {
-            broken = self.prune_delivered(conn, cancelled).await;
-        }
-        if broken {
-            // Go's pool replaces a broken connection; do the same next tick.
-            *slot = None;
+            let _ = self.prune_delivered(cancelled).await;
         }
     }
 
     async fn process_one(
         &self,
-        conn: &WorkerConnection,
         cancelled: &tokio::sync::watch::Receiver<bool>,
     ) -> Result<bool, String> {
         let lease = LEASE_WINDOW.as_secs_f64();
-        let rows = conn
+        let mut tx = self.pool.begin_read_write().await.map_err(|e| e.message)?;
+        let rows = match tx
             .query(
                 CLAIM,
                 &[(&lease, Type::FLOAT8), (&MAX_ATTEMPTS, Type::INT4)],
             )
-            .await?;
+            .await
+        {
+            Ok(rows) => rows,
+            Err(err) => {
+                let _ = tx.rollback().await;
+                return Err(err.message);
+            }
+        };
+        tx.commit().await.map_err(|e| e.message)?;
         let Some(row) = rows.first() else {
             return Ok(false);
         };
@@ -270,13 +258,13 @@ impl SecurityEventDelivery {
                 _ = cancelled.wait_for(|c| *c) => Outcome::Cancelled,
             }
         };
-        self.settle(conn, &event, generation, outcome).await;
+        self.settle(&event, generation, outcome).await;
         Ok(true)
     }
 
     /// Settles fenced: done on success; on failure a capped-backoff retry or,
     /// at the attempt cap, terminal failed. Cancellation does not skip it.
-    async fn settle(&self, conn: &WorkerConnection, ev: &Event, generation: i32, outcome: Outcome) {
+    async fn settle(&self, ev: &Event, generation: i32, outcome: Outcome) {
         let error = match outcome {
             Outcome::Returned(Ok(())) => None,
             other => Some(settle_cause(self.deliver_deadline, other)),
@@ -288,13 +276,14 @@ impl SecurityEventDelivery {
             );
         }
         let work = async {
-            match &error {
+            let mut tx = self.pool.begin_read_write().await.map_err(|e| e.message)?;
+            let res = match &error {
                 None => {
-                    conn.execute(DONE, &[(&ev.id, Type::INT8), (&generation, Type::INT4)])
+                    tx.execute(DONE, &[(&ev.id, Type::INT8), (&generation, Type::INT4)])
                         .await
                 }
                 Some(cause) if ev.attempts >= MAX_ATTEMPTS => {
-                    conn.execute(
+                    tx.execute(
                         FAIL,
                         &[
                             (&ev.id, Type::INT8),
@@ -306,7 +295,7 @@ impl SecurityEventDelivery {
                 }
                 Some(cause) => {
                     let backoff = backoff_for(ev.attempts).as_secs_f64();
-                    conn.execute(
+                    tx.execute(
                         RETRY,
                         &[
                             (&ev.id, Type::INT8),
@@ -316,6 +305,16 @@ impl SecurityEventDelivery {
                         ],
                     )
                     .await
+                }
+            };
+            match res {
+                Ok(n) => {
+                    tx.commit().await.map_err(|e| e.message)?;
+                    Ok::<u64, String>(n)
+                }
+                Err(err) => {
+                    let _ = tx.rollback().await;
+                    Err(err.message)
                 }
             }
         };
@@ -332,13 +331,15 @@ impl SecurityEventDelivery {
         }
     }
 
-    /// Returns whether the session should be dropped.
-    async fn terminalize_exhausted(
-        &self,
-        conn: &WorkerConnection,
-        cancelled: &tokio::sync::watch::Receiver<bool>,
-    ) -> bool {
-        match conn
+    /// Returns whether the sweep failed.
+    async fn terminalize_exhausted(&self, cancelled: &tokio::sync::watch::Receiver<bool>) -> bool {
+        let Ok(mut tx) = self.pool.begin_read_write().await else {
+            if !*cancelled.borrow() {
+                eprintln!("secevents: exhausted-claim sweep failed");
+            }
+            return true;
+        };
+        match tx
             .execute(
                 EXHAUSTED,
                 &[
@@ -348,12 +349,20 @@ impl SecurityEventDelivery {
             )
             .await
         {
-            Ok(0) => false,
             Ok(rows) => {
-                eprintln!("secevents: terminalized claims exhausted without settlement (crash cycles) rows={rows}");
+                if tx.commit().await.is_err() {
+                    if !*cancelled.borrow() {
+                        eprintln!("secevents: exhausted-claim sweep failed");
+                    }
+                    return true;
+                }
+                if rows > 0 {
+                    eprintln!("secevents: terminalized claims exhausted without settlement (crash cycles) rows={rows}");
+                }
                 false
             }
             Err(_) => {
+                let _ = tx.rollback().await;
                 if !*cancelled.borrow() {
                     eprintln!("secevents: exhausted-claim sweep failed");
                 }
@@ -362,11 +371,7 @@ impl SecurityEventDelivery {
         }
     }
 
-    async fn prune_delivered(
-        &self,
-        conn: &WorkerConnection,
-        cancelled: &tokio::sync::watch::Receiver<bool>,
-    ) -> bool {
+    async fn prune_delivered(&self, cancelled: &tokio::sync::watch::Receiver<bool>) -> bool {
         if *cancelled.borrow() {
             return false;
         }
@@ -378,8 +383,20 @@ impl SecurityEventDelivery {
         if !due {
             return false;
         }
-        match conn.query(PRUNE, &[]).await {
+        let Ok(mut tx) = self.pool.begin_read_write().await else {
+            if !*cancelled.borrow() {
+                eprintln!("secevents: retention sweep failed");
+            }
+            return true;
+        };
+        match tx.query(PRUNE, &[]).await {
             Ok(rows) => {
+                if tx.commit().await.is_err() {
+                    if !*cancelled.borrow() {
+                        eprintln!("secevents: retention sweep failed");
+                    }
+                    return true;
+                }
                 *self
                     .last_retention
                     .lock()
@@ -391,6 +408,7 @@ impl SecurityEventDelivery {
                 false
             }
             Err(_) => {
+                let _ = tx.rollback().await;
                 if !*cancelled.borrow() {
                     eprintln!("secevents: retention sweep failed");
                 }
@@ -490,5 +508,30 @@ mod tests {
     fn backoff_is_capped_exponential() {
         let minutes: Vec<u64> = (0..8).map(|a| backoff_for(a).as_secs() / 60).collect();
         assert_eq!(minutes, vec![2, 2, 4, 8, 16, 32, 60, 60]);
+    }
+
+    #[tokio::test]
+    async fn secevents_ticks_and_sweeps_handle_unreachable_pool_and_cancellation() {
+        let fast = WorkerPool::from_dsn_with(
+            "postgres://u:p@127.0.0.1:1/db",
+            1,
+            setjoin_pg::Timeouts {
+                pool_wait: Duration::from_millis(20),
+                create: Duration::from_millis(20),
+                statement: Duration::from_millis(20),
+            },
+        )
+        .unwrap();
+        let d = SecurityEventDelivery::new(fast, None)
+            .with_deliver_deadline(Duration::from_millis(50))
+            .with_drain_batch(4)
+            .with_retention_interval(Duration::from_secs(1));
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        d.tick(&rx).await;
+        assert!(d.terminalize_exhausted(&rx).await);
+        assert!(d.prune_delivered(&rx).await);
+        let _ = tx.send(true);
+        assert!(d.terminalize_exhausted(&rx).await);
+        assert!(!d.prune_delivered(&rx).await);
     }
 }

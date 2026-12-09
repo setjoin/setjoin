@@ -479,7 +479,7 @@ async fn login_device_proof_cases_reseal_and_foreign_ownership() -> Result<(), E
             .app
             .as_deref()
             .ok_or("DB_APP_DSN is required for setjoin_app RLS reseal oracle")?;
-        let exec = setjoin_pg::ScopedExecutor::from_dsn(app_dsn, 4).map_err(|e| e.0)?;
+        let exec = setjoin_pg::AppPool::from_dsn(app_dsn, 4).map_err(|e| e.0)?;
         let server = AuthServer::load(exec.clone(), cfg)
             .await?
             .with_threat_gate(&db.dsn)
@@ -604,7 +604,11 @@ async fn login_device_proof_cases_reseal_and_foreign_ownership() -> Result<(), E
         check_eq!(r_valid.status().as_u16(), 200);
         check_eq!(nonce_count(&c, dev_a, &nonce_valid).await?, 1);
 
-        let resolver = DeviceResolver::new(exec, secret.as_bytes().to_vec(), CryptoProfile::Standard);
+        let resolver = DeviceResolver::new(
+            exec,
+            secret.as_bytes().to_vec(),
+            CryptoProfile::Standard,
+        );
         let mut hmap = HeaderMap::new();
         for (k, v) in &valid_hdrs {
             hmap.insert(
@@ -744,7 +748,7 @@ async fn mfa_completions_and_webpush_device_proof_parity() -> Result<(), Err> {
         cfg.signing_alg = "ES256".into();
         cfg.db_encryption_key = ENC.into();
         cfg.vapid_private_key = VAPID.into();
-        let exec = setjoin_pg::ScopedExecutor::from_dsn(
+        let exec = setjoin_pg::AppPool::from_dsn(
             db.app.as_deref().unwrap_or(&db.dsn),
             4,
         )
@@ -1152,7 +1156,7 @@ async fn sso_oidc_callback_and_saml_acs_device_proof_parity() -> Result<(), Err>
         cfg.saml_cert_file = saml_dir.join("sp-cert.pem").display().to_string();
         cfg.saml_key_file = saml_dir.join("sp-key.pem").display().to_string();
         cfg.db_encryption_key = SAML_ENC.into();
-        let exec = setjoin_pg::ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4)
+        let exec = setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4)
             .map_err(|e| e.0)?;
         let server = AuthServer::load_with_rp_http(exec, cfg, fake_idp.clone()).await?;
         let ts = now_secs().to_string();

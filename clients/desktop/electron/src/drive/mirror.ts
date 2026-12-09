@@ -98,7 +98,7 @@ export class FolderMirror implements MirrorContentStore {
 	private stoppedPaths?: string[];
 	private watchJobs = new Map<string, Promise<void>>();
 	private pendingMoves = new Map<string, MoveCandidate>();
-	private moveWindows = new Map<string, { seen: Map<string, MoveCandidate>; timer: NodeJS.Timeout }>();
+	private moveWindows = new Map<string, { seen: Map<string, MoveCandidate>; timer: NodeJS.Timeout; gen: number }>();
 	private settling = new Set<Promise<void>>();
 	private selfRemovedAtMs = new Map<string, number>();
 	private activeMoveIds = new Set<string>();
@@ -1411,17 +1411,31 @@ export class FolderMirror implements MirrorContentStore {
 		const open = this.moveWindows.get(key);
 		if (open) {
 			open.seen.set(event.relPath, event);
+			open.gen += 1;
 			open.timer.refresh();
 			return;
 		}
 		const seen = new Map([[event.relPath, event]]);
-		const timer = setTimeout(() => {
-			this.moveWindows.delete(key);
-			const job = this.finishMoves(seen);
+		const entry = { seen, gen: 0, timer: undefined as unknown as NodeJS.Timeout };
+		entry.timer = setTimeout(() => {
+			const firedGen = entry.gen;
+			const job = this.settleMoveWindow(key, entry, firedGen);
 			this.settling.add(job);
 			void job.finally(() => this.settling.delete(job));
 		}, this.deps.movePairMs ?? 5000);
-		this.moveWindows.set(key, { seen, timer });
+		this.moveWindows.set(key, entry);
+	}
+
+	private async settleMoveWindow(
+		key: string,
+		entry: { seen: Map<string, MoveCandidate>; timer: NodeJS.Timeout; gen: number },
+		expectedGen: number,
+	): Promise<void> {
+		const inFlight = [...this.watchJobs.values()];
+		if (inFlight.length > 0) await Promise.allSettled(inFlight);
+		if (this.moveWindows.get(key) !== entry || entry.gen !== expectedGen) return;
+		this.moveWindows.delete(key);
+		await this.finishMoves(entry.seen);
 	}
 
 	private async finishMoves(seen: Map<string, MoveCandidate>): Promise<void> {

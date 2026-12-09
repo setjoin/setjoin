@@ -1239,7 +1239,7 @@ async fn run(case: &'static str, mutant: Mutant) -> Result<(), BoxError> {
                 LiveKit::new(KEY, SECRET, &format!("ws://{sfu}"), true, true).with_asr(&format!("http://{asr_addr}"), ASR_TOKEN)
             };
             let worker = MeetReconcile::new(
-                setjoin_pg::workers::WorkerDatabase::new(&db.dsn)?.with_audit_keys("22".repeat(32), String::new()),
+                setjoin_pg::WorkerPool::from_dsn(&db.dsn, 2)?.with_audit_keys("22".repeat(32), String::new()),
                 livekit,
                 Some(S3Store::new(&format!("http://{s3_addr}"), BUCKET, "test-access", "test-secret")?),
             );
@@ -1337,7 +1337,7 @@ async fn reconcile_captions_tolerates_null_captions_since() -> Result<(), BoxErr
         let livekit = LiveKit::new(KEY, SECRET, &format!("ws://{sfu}"), true, true)
             .with_asr(&format!("http://{asr_addr}"), ASR_TOKEN);
         let worker = MeetReconcile::new(
-            setjoin_pg::workers::WorkerDatabase::new(&db.dsn)?
+            setjoin_pg::WorkerPool::from_dsn(&db.dsn, 2)?
                 .with_audit_keys("22".repeat(32), String::new()),
             livekit,
             Some(S3Store::new(&format!("http://{s3_addr}"), BUCKET, "test-access", "test-secret")?),

@@ -11,7 +11,6 @@ use setjoin_gateway::{
     migration::MigrationRoute, Body, BoxFuture, Config, Gateway, Intercept, RequestContext,
     RouteTable, TrustedProxies,
 };
-use setjoin_pg::ScopedExecutor;
 use std::sync::Arc;
 
 pub mod expected;
@@ -210,14 +209,14 @@ async fn run_inner(action: &str, kind: &str) -> Result<(), BoxError> {
         let recording = go.is_some();
         let patient = std::time::Duration::from_secs(30);
         let timeouts = setjoin_pg::Timeouts { pool_wait: patient, create: patient, statement: patient };
-        let exec = ScopedExecutor::from_dsn_with(db.app.as_deref().unwrap_or(&db.dsn), 4, timeouts)
+        let exec = setjoin_pg::AppPool::from_dsn_with(db.app.as_deref().unwrap_or(&db.dsn), 4, timeouts)
             .map_err(|e| e.0)?
             .with_audit_keys("22".repeat(32), String::new());
-        let worker = ScopedExecutor::from_dsn_with(&db.dsn, 4, timeouts)
+        let worker = setjoin_pg::WorkerPool::from_dsn_with(&db.dsn, 4, timeouts)
             .map_err(|e| e.0)?
             .with_audit_keys("22".repeat(32), String::new());
         let adapter = Probe {
-            inner: MigrationRoute {
+            inner: MigrationRoute { tx_factory: crate::common::tx_factory_with(&exec, &worker),
                 exec,
                 worker,
                 keys: Arc::new(common::recovery_keys()),

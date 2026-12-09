@@ -16,16 +16,17 @@ use setjoin_admin_identity::idv2_ops as ops;
 use setjoin_admin_identity::idv2_upgrade as up;
 use setjoin_admin_identity::idv2_writes as wr;
 use setjoin_authz::token::KeySource;
-use setjoin_pg::{CommandOutcome, ScopedExecutor, StatementFailure};
+use setjoin_pg::{AppPool, CommandOutcome, StatementFailure, WorkerPool};
 use std::sync::Arc;
 
 pub struct AdminIdentityV2UpgradeRoute<K: KeySource + 'static> {
-    pub exec: ScopedExecutor,
-    pub worker: ScopedExecutor,
+    pub exec: AppPool,
+    pub worker: WorkerPool,
     pub keys: Arc<K>,
     pub issuer: String,
     pub secrets: SourceSecrets,
     pub runtime: up::Runtime,
+    pub tx_factory: setjoin_authz::principals::TxFactory,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -213,7 +214,11 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2UpgradeRoute<K> {
             self.keys.clone(),
             self.issuer.clone(),
         );
-        let (secrets, runtime) = (self.secrets.clone(), self.runtime.clone());
+        let (secrets, runtime, factory) = (
+            self.secrets.clone(),
+            self.runtime.clone(),
+            self.tx_factory.clone(),
+        );
         Box::pin(async move {
             let Some(what) = action(r.method(), r.uri().path()) else {
                 return bare(404, "not found", &c, "");
@@ -229,11 +234,6 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2UpgradeRoute<K> {
             };
             let id = crate::jmap::reply::request_id(r.headers().get("x-request-id"), operation);
             let actor = auth.context();
-            let Some(factory) =
-                crate::policy_composition::tx_factory_from_executors(&exec, Some(&worker))
-            else {
-                return bare(503, "service unavailable", &c, &id);
-            };
             let ip = c.identity.client_ip.to_string();
             let Ok(user_principal) = factory.mint_user_from_authorized(&auth, &ip).await else {
                 return bare(503, "service unavailable", &c, &id);

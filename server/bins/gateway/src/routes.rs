@@ -25,6 +25,18 @@ use crate::Body;
 
 pub type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 
+/// Attach the route's worker credential and retain its runtime membership listener.
+pub(crate) fn with_admin_worker(
+    factory: &setjoin_authz::principals::TxFactory,
+    worker: &setjoin_pg::WorkerPool,
+) -> setjoin_authz::principals::TxFactory {
+    setjoin_authz::principals::TxFactory::with_admin_pool(
+        factory.app_pool().clone(),
+        worker.admin_pool(),
+        Arc::clone(factory.group_resolver()),
+    )
+}
+
 /// What a route receives besides the request.
 #[derive(Clone)]
 pub struct RequestContext {
@@ -47,6 +59,13 @@ pub trait Intercept: Send + Sync + 'static {
     fn skips_outer_guest_belt(&self, _req: &Request<Body>) -> bool {
         false
     }
+    /// Whether this route owns its own [`setjoin_authz::policy_gate::PolicyGate`]
+    /// admission (e.g. DAV Basic/Negotiate, Drive native token, WS/SSE upgrades).
+    /// When true, the outer HTTP adapter skips calling `PolicyGate::admit` so
+    /// replay caches, nonces, and threat counters are never double-spent.
+    fn owns_policy_gate(&self, _req: &Request<Body>) -> bool {
+        false
+    }
     /// Head-only match (method, URI, headers); the body is not read here.
     fn matches(&self, req: &Request<Body>) -> bool;
     /// Prove Go's guest belt admits this caller before spending a route budget.
@@ -62,9 +81,7 @@ pub trait Intercept: Send + Sync + 'static {
 #[derive(Clone, Default)]
 pub struct RouteTable {
     routes: Vec<Arc<dyn Intercept>>,
-    pub(crate) runtime: Option<Arc<dyn crate::runtime_access::RuntimeGate>>,
-
-    pub(crate) admission: Option<Arc<dyn crate::admission::Admission>>,
+    pub(crate) policy_gate: Option<Arc<dyn crate::http_gate::HttpPolicyGate>>,
     pub(crate) catchall: bool,
 }
 
@@ -79,25 +96,8 @@ impl RouteTable {
         Self::default()
     }
 
-    pub fn with_runtime(mut self, runtime: impl crate::runtime_access::RuntimeGate) -> Self {
-        self.runtime = Some(Arc::new(runtime));
-        self
-    }
-
-    /// Install the deployment-owned verifier for final native HTTP denials.
-    pub fn with_admission<K: setjoin_authz::token::KeySource + 'static>(
-        mut self,
-        guest: setjoin_pg::ScopedExecutor,
-        keys: Arc<K>,
-        issuer: String,
-        denylist: Option<Arc<crate::workers::SessionDenylist>>,
-    ) -> Self {
-        self.admission = Some(Arc::new(crate::admission::SessionAdmission {
-            guest,
-            keys,
-            issuer,
-            denylist,
-        }));
+    pub fn with_policy_gate(mut self, gate: impl crate::http_gate::HttpPolicyGate) -> Self {
+        self.policy_gate = Some(Arc::new(gate));
         self
     }
 

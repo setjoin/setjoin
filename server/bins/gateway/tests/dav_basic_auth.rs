@@ -12,12 +12,12 @@ use setjoin_conformance::{fixture, harness::Db};
 use setjoin_gateway::{
     caldav::CalDavRoute,
     carddav::CardDavRoute,
-    dav_auth::DavBasicAuth,
+    dav_auth::{DavBasicAuth, ThreatBridge},
     drive_native::NativeTokenRoute,
-    runtime_access::{RuntimeAccess, RuntimeGate},
+    http_gate::{GatewayGuestAllowlist, PolicyGateHttpAdapter},
     Body, BoxFuture, Config, Gateway, Intercept, RequestContext, RouteTable, TrustedProxies,
 };
-use setjoin_pg::{workers::WorkerDatabase, ScopedExecutor};
+use setjoin_pg::AppPool;
 use setjoin_threat::{ConnectionMeta, ThreatAction, ThreatGate};
 use sha2::{Digest, Sha256};
 use std::net::SocketAddr;
@@ -173,7 +173,7 @@ async fn set_runtime_flags(
 
 async fn spawn_gateway_with_runtime(
     db: &Db,
-    exec: &ScopedExecutor,
+    exec: &AppPool,
     keys: Arc<setjoin_authz::jwks::Jwks>,
     chain: Arc<setjoin_authz::auth_chain::Chain>,
     threat: Arc<AllowThreat>,
@@ -182,37 +182,64 @@ async fn spawn_gateway_with_runtime(
     upstream: Option<SocketAddr>,
     non_dav_hits: Arc<AtomicUsize>,
 ) -> Result<RunningServer, BoxError> {
-    let worker_exec = common::patient_exec(&db.dsn, 2)?;
-    let mut runtime = RuntimeAccess::new(exec.clone(), keys.clone(), "mailserver".into())
-        .with_workers(worker_exec, WorkerDatabase::new(&db.dsn)?)
-        .with_direct(db.direct.clone());
+    let worker_exec = common::patient_worker(&db.dsn, 2)?;
+    let tx_factory = common::tx_factory(exec, Some(&worker_exec));
+    let rt_worker = setjoin_pg::WorkerPool::from_dsn(db.worker_dsn(), 2).map_err(|e| e.0)?;
+    let denylist = Arc::new(setjoin_authz::session_denylist::SessionDenylist::new(
+        rt_worker.admin_pool(),
+    ));
+    denylist.refresh_once().await?;
+    let mut gate = setjoin_authz::policy_gate::PolicyGate::from_tx_factory(
+        tx_factory.clone(),
+        keys.clone(),
+        "mailserver",
+    )
+    .with_auth_chain(chain.clone())
+    .with_threat(Arc::new(
+        ThreatBridge(threat.clone() as Arc<dyn ThreatGate>),
+    ))
+    .with_denylist(denylist)
+    .with_guest_allowlist(Arc::new(GatewayGuestAllowlist));
     if let Some(master) = device_master {
-        runtime = runtime.with_device_secret(master, CryptoProfile::Standard);
+        let resolver = Arc::new(
+            setjoin_authz::device::DeviceResolver::new(
+                exec.clone(),
+                master,
+                CryptoProfile::Standard,
+            )
+            .with_worker(rt_worker.admin_pool()),
+        );
+        gate = gate.with_device_resolver(resolver);
     }
-    let runtime = Arc::new(runtime);
-    runtime.initialize().await;
+    let gate = Arc::new(gate);
+    gate.engine().initialize().await;
 
     let basic = DavBasicAuth {
         chain: Some(chain),
         password_cache: Arc::new(setjoin_authz::basic::PasswordCache::new()),
         threat: Some(threat),
-        runtime: Some(runtime.clone()),
         kerberos: None,
     };
     let caldav = CalDavRoute::new(exec.clone(), keys.clone(), "mailserver".into())
         .await
-        .with_basic_auth(basic.clone());
+        .with_tx_factory(tx_factory.clone())
+        .with_basic_auth(basic.clone())
+        .with_policy_gate(gate.clone());
     let carddav = CardDavRoute::new(exec.clone(), keys.clone(), "mailserver".into())
-        .with_basic_auth(basic.clone());
+        .with_tx_factory(tx_factory.clone())
+        .with_basic_auth(basic.clone())
+        .with_policy_gate(gate.clone());
     let drive = NativeTokenRoute::new(exec.clone(), keys, "mailserver".into(), Some(drive_secret))
-        .with_basic_auth(basic);
+        .with_tx_factory(tx_factory)
+        .with_basic_auth(basic)
+        .with_policy_gate(gate.clone());
 
     let routes = RouteTable::proxy_all()
         .with(caldav)
         .with(carddav)
         .with(drive)
         .with(NonDavProbe { hits: non_dav_hits })
-        .with_runtime(runtime);
+        .with_policy_gate(PolicyGateHttpAdapter::new(gate));
 
     let gateway = Gateway::new(
         Config {
@@ -530,7 +557,7 @@ async fn dav_and_drive_native_basic_auth_runtime_gates() -> Result<(), BoxError>
 
         // 5, 6, 7: All runtime flags ON ->
         //   5) wrong Basic password on DAV/Drive still returns route 401 with WWW-Authenticate;
-        //   6) Basic on non-DAV protected route still gets RuntimeAccess 401 "Authentication required.";
+        //   6) Basic on non-DAV protected route still gets PolicyGateHttpAdapter 401 "Authentication required.";
         //   7) Negotiate on DAV/Drive still forwards to Go upstream.
         set_runtime_flags(&owner, &RUNTIME_FLAGS).await?;
         let go_hits = Arc::new(AtomicUsize::new(0));

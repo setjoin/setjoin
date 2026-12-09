@@ -76,11 +76,6 @@
       "expect": 6,
       "panic": 0
     },
-    "server/bins/gateway/src/admission.rs": {
-      "unwrap": 0,
-      "expect": 1,
-      "panic": 0
-    },
     "server/bins/gateway/src/approvals.rs": {
       "unwrap": 0,
       "expect": 27,
@@ -108,7 +103,7 @@
     },
     "server/bins/gateway/src/calendar.rs": {
       "unwrap": 0,
-      "expect": 9,
+      "expect": 8,
       "panic": 0
     },
     "server/bins/gateway/src/carddav/write.rs": {
@@ -173,7 +168,7 @@
     },
     "server/bins/gateway/src/contacts.rs": {
       "unwrap": 0,
-      "expect": 2,
+      "expect": 1,
       "panic": 0
     },
     "server/bins/gateway/src/devices.rs": {
@@ -229,6 +224,11 @@
     "server/bins/gateway/src/exchange_input.rs": {
       "unwrap": 0,
       "expect": 2,
+      "panic": 0
+    },
+    "server/bins/gateway/src/guest_allowlist.rs": {
+      "unwrap": 0,
+      "expect": 1,
       "panic": 0
     },
     "server/bins/gateway/src/guests_input.rs": {
@@ -383,7 +383,7 @@
     },
     "server/bins/gateway/src/migration_runner/mod.rs": {
       "unwrap": 0,
-      "expect": 7,
+      "expect": 6,
       "panic": 0
     },
     "server/bins/gateway/src/office_provider.rs": {
@@ -446,11 +446,6 @@
       "expect": 1,
       "panic": 0
     },
-    "server/bins/gateway/src/push_drain.rs": {
-      "unwrap": 0,
-      "expect": 1,
-      "panic": 0
-    },
     "server/bins/gateway/src/recovery.rs": {
       "unwrap": 0,
       "expect": 11,
@@ -486,11 +481,6 @@
       "expect": 1,
       "panic": 0
     },
-    "server/bins/gateway/src/runtime_access.rs": {
-      "unwrap": 0,
-      "expect": 1,
-      "panic": 0
-    },
     "server/bins/gateway/src/scim.rs": {
       "unwrap": 0,
       "expect": 2,
@@ -498,7 +488,7 @@
     },
     "server/bins/gateway/src/secevents.rs": {
       "unwrap": 0,
-      "expect": 2,
+      "expect": 1,
       "panic": 0
     },
     "server/bins/gateway/src/smtp_runtime.rs": {
@@ -543,12 +533,7 @@
     },
     "server/bins/gateway/src/webhook.rs": {
       "unwrap": 0,
-      "expect": 17,
-      "panic": 0
-    },
-    "server/bins/gateway/src/workers.rs": {
-      "unwrap": 0,
-      "expect": 18,
+      "expect": 11,
       "panic": 0
     },
     "server/bins/mailctl/src/backup.rs": {
@@ -1004,11 +989,6 @@
     "server/crates/pg/src/cert_monitor.rs": {
       "unwrap": 0,
       "expect": 1,
-      "panic": 0
-    },
-    "server/crates/pg/src/executor.rs": {
-      "unwrap": 0,
-      "expect": 4,
       "panic": 0
     },
     "server/crates/pg/src/pipeline.rs": {

@@ -23,8 +23,7 @@ async fn public(route: &str, kind: &str, mutant: bool) -> Result<(), Err> {
     let server = auth_server(
         Arc::new(
             AuthServer::load(
-                setjoin_pg::ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4)
-                    .unwrap(),
+                setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).unwrap(),
                 cfg,
             )
             .await?,
@@ -528,16 +527,69 @@ fn recorded_go_tokens_verify_with_the_unchanged_op_key(){
 }
 
 #[tokio::test]
-async fn bundled_inventory_serves_op_with_go_upstreams_unset(){
- let _serial=SERIAL.lock().await;let mut env=grants::Env::start(false).await.unwrap();
- let front=gateway_mode(env.auth.addr,None,true,None).await;let original=std::mem::replace(&mut env.gw,front);original.close().await;
- let result=async{
-  let issued=tokens::fresh(&env).await?;
-  for path in ["/.well-known/openid-configuration","/.well-known/oauth-authorization-server","/keys"]{let r=request(env.gw.addr,"GET",path,String::new(),&[]).await?;if r.0!=200{return Err(format!("bundled public path {path}: {} {}",r.0,r.2).into());}}
-  let r=request(env.gw.addr,"GET","/userinfo",String::new(),&[("authorization",&format!("Bearer {}",issued.access))]).await?;if r.0!=200{return Err("bundled userinfo failed".into());}
-  for path in ["/oauth","/oauth/unknown","/authorize/unknown"]{if request(env.gw.addr,"GET",path,String::new(),&[]).await?.0!=404{return Err(format!("bundled namespace {path} failed").into());}}
-  let r=request(env.gw.addr,"POST","/revoke",format!("client_id={}&token={}",grants::CLIENT,issued.access),&[("content-type","application/x-www-form-urlencoded")]).await?;if r.0!=200{return Err("bundled revocation failed".into());}
-  let r=request(env.gw.addr,"GET","/userinfo",String::new(),&[("authorization",&format!("Bearer {}",issued.access))]).await?;if r.0!=403{return Err("revoked OP token remained usable".into());}
-  Ok::<(),Err>(())
- }.await;env.close().await.unwrap();result.unwrap();
+async fn bundled_inventory_serves_op_with_go_upstreams_unset() {
+    let _serial = SERIAL.lock().await;
+    let mut env = grants::Env::start(false).await.unwrap();
+    let front = gateway_mode(env.auth.addr, None, true, None).await;
+    let original = std::mem::replace(&mut env.gw, front);
+    original.close().await;
+    let result = async {
+        let issued = tokens::fresh(&env).await?;
+        for path in [
+            "/.well-known/openid-configuration",
+            "/.well-known/oauth-authorization-server",
+            "/keys",
+        ] {
+            let r = request(env.gw.addr, "GET", path, String::new(), &[]).await?;
+            if r.0 != 200 {
+                return Err(format!("bundled public path {path}: {} {}", r.0, r.2).into());
+            }
+        }
+        let r = request(
+            env.gw.addr,
+            "GET",
+            "/userinfo",
+            String::new(),
+            &[("authorization", &format!("Bearer {}", issued.access))],
+        )
+        .await?;
+        if r.0 != 200 {
+            return Err("bundled userinfo failed".into());
+        }
+        for path in ["/oauth", "/oauth/unknown", "/authorize/unknown"] {
+            if request(env.gw.addr, "GET", path, String::new(), &[])
+                .await?
+                .0
+                != 404
+            {
+                return Err(format!("bundled namespace {path} failed").into());
+            }
+        }
+        let r = request(
+            env.gw.addr,
+            "POST",
+            "/revoke",
+            format!("client_id={}&token={}", grants::CLIENT, issued.access),
+            &[("content-type", "application/x-www-form-urlencoded")],
+        )
+        .await?;
+        if r.0 != 200 {
+            return Err("bundled revocation failed".into());
+        }
+        let r = request(
+            env.gw.addr,
+            "GET",
+            "/userinfo",
+            String::new(),
+            &[("authorization", &format!("Bearer {}", issued.access))],
+        )
+        .await?;
+        if r.0 != 403 {
+            return Err("revoked OP token remained usable".into());
+        }
+        Ok::<(), Err>(())
+    }
+    .await;
+    env.close().await.unwrap();
+    result.unwrap();
 }

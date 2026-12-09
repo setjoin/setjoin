@@ -53,7 +53,8 @@ feature_toggles listener) and `conditional_access`. Subscribe before reload,
 notifications are authoritative-reload hints, reconnect waits 1–30 seconds and
 reconciles gaps. Feature subscription/reload is boot-critical; CA setup retries.
 Auth CA reload clears stale break-glass on errors; gateway keeps its own posture.
-Dropping Watchers aborts its owned tasks and direct connections.
+Dropping Watchers aborts its owned tasks and direct connections. Membership changes
+share the policy connection. Reconnection invalidates cached memberships.
 
 `AuthDenylist` is the auth process's positive-match snapshot, reconciled at boot
 and every 30 seconds, with failed reads retaining existing rows. No auth-process
@@ -73,9 +74,9 @@ the same pool); an `ip_rules` timeout or error rejects (`ip_rules_unavailable`,
 #367). Cancelling a query must leave the pool reusable;
 `tasks::ip_rule_lookup_uses_go_three_second_query_budget` exercises that boundary.
 
-Worker pools (#367): `WorkerPools` holds two bounded `ScopedExecutor`s on
-DB_WORKER_DSN (fallback DB_DSN): `check` (8) for lockout_check, detect_spray and
-the spray side effects, and a reserved `record` (2) for lockout_clear/escalate so
+Worker pools (#367): `WorkerPools` holds two bounded `WorkerPool` instances on the required
+`DB_WORKER_DSN` credential. It uses `check` (8) for lockout_check, detect_spray and
+the spray side effects, and reserves `record` (2) for lockout_clear/escalate so
 pre-auth floods cannot starve failure accounting. Checkout waits 1 s, creation
 2 s, statement 2 s (server-side cancel on timeout). Fail closed on any error:
 `lockout_unavailable`, `spray_unavailable`, `rate_limit_unavailable`,

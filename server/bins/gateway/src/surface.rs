@@ -10,7 +10,7 @@ use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use hyper::{Method, Request, Response, StatusCode};
 use setjoin_authz::token::KeySource;
-use setjoin_pg::ScopedExecutor;
+use setjoin_pg::{AppPool, WorkerPool};
 use setjoin_static::{downloads, health::HealthGate, metrics, openapi, wellknown};
 use std::sync::Arc;
 
@@ -76,8 +76,8 @@ impl SurfaceConfig {
 }
 
 pub struct SurfaceRoute<K: KeySource + 'static> {
-    pub exec: ScopedExecutor,
-    pub worker: Option<ScopedExecutor>,
+    pub exec: AppPool,
+    pub worker: Option<WorkerPool>,
     pub keys: Arc<K>,
     pub issuer: String,
     pub config: Arc<SurfaceConfig>,
@@ -86,6 +86,7 @@ pub struct SurfaceRoute<K: KeySource + 'static> {
     pub discovery: Option<Arc<crate::discovery::Discovery>>,
     /// Go registrations absent at startup fall through to this same root mux.
     pub fallback: Option<Arc<crate::catchall::CatchallRoute>>,
+    pub tx_factory: setjoin_authz::principals::TxFactory,
 }
 
 /// Wraps [`SurfaceRoute`] so profile-dependent handlers (`/.well-known/setjoin`,
@@ -118,6 +119,7 @@ impl<K: KeySource + 'static> Intercept for ReloadingSurfaceRoute<K> {
             health: self.inner.health.clone(),
             discovery: self.inner.discovery.clone(),
             fallback: self.inner.fallback.clone(),
+            tx_factory: self.inner.tx_factory.clone(),
         };
         route.handle(r, c)
     }
@@ -467,18 +469,29 @@ impl<K: KeySource + 'static> SurfaceRoute<K> {
                     }
                 };
                 if !allowed {
-                    let Ok(actor_id) = setjoin_contracts::ids::ActorId::new(actor.user_id()) else {
+                    let Ok(_actor_id) = setjoin_contracts::ids::ActorId::new(actor.user_id())
+                    else {
                         return Err(ReplyRejection::Response(crate::deny::unauthorized(
                             r.headers(),
                             c,
                         )));
                     };
-                    let target = decoded();
-                    let before=serde_json::json!({"actor":actor.email(),"target":target,"missingPermission":"system.config"}).to_string();
-                    let _ = self
-                        .exec
-                        .audit_console_denied(actor_id, &before, &target)
+                    if let (Some(operation), Ok(user_principal)) = (
+                        crate::jmap::random(),
+                        self.tx_factory
+                            .mint_user_from_authorized(&auth, &c.identity.client_ip.to_string())
+                            .await,
+                    ) {
+                        let target = decoded();
+                        let _ = setjoin_platform::console_denied(
+                            &self.tx_factory,
+                            &user_principal,
+                            &target,
+                            "system.config",
+                            operation,
+                        )
                         .await;
+                    }
                     return Ok(problem_status(403, "Forbidden", "Forbidden"));
                 }
                 if kind == Kind::FullYaml {
@@ -546,11 +559,7 @@ impl<K: KeySource + 'static> SurfaceRoute<K> {
                 )
             }
             Kind::Health => {
-                let outcome =
-                    match crate::policy_composition::tx_factory_from_executors(&self.exec, None) {
-                        Some(factory) => self.health.public(&factory).await,
-                        None => setjoin_static::health::Outcome::Internal,
-                    };
+                let outcome = self.health.public(&self.tx_factory).await;
                 match outcome {
                     setjoin_static::health::Outcome::Json { status, overall } => json(
                         status,
@@ -564,11 +573,7 @@ impl<K: KeySource + 'static> SurfaceRoute<K> {
                 }
             }
             Kind::Ready => {
-                let is_ready =
-                    match crate::policy_composition::tx_factory_from_executors(&self.exec, None) {
-                        Some(factory) => setjoin_static::health::ready(&factory).await,
-                        None => false,
-                    };
+                let is_ready = setjoin_static::health::ready(&self.tx_factory).await;
                 if is_ready {
                     json(200, "{\"status\":\"ok\"}\n", "no-store")
                 } else {
@@ -584,40 +589,36 @@ impl<K: KeySource + 'static> SurfaceRoute<K> {
                 if !cfg.metrics.admits(authorization) {
                     Reply::new(401, None, "no-store", Bytes::new())
                 } else {
-                    let (identity, work_queue) =
-                        match self.worker.as_ref().unwrap_or(&self.exec).try_worker_pool() {
-                            Some(pool) => match pool.begin_repeatable_read_only().await {
-                                Ok(mut tx) => {
-                                    let identity = match tx
-                                        .query_contract(&setjoin_static::sql::METRICS_IDENTITY, &[])
-                                        .await
-                                    {
-                                        Ok(rows) => metrics::decode_identity(&rows),
-                                        Err(_) => metrics::Identity::default(),
-                                    };
-                                    let work_queue = match tx
-                                        .query_contract(
-                                            &setjoin_static::sql::METRICS_WORK_QUEUE,
-                                            &[],
-                                        )
-                                        .await
-                                    {
-                                        Ok(rows) => metrics::decode_work_queue(&rows),
-                                        Err(_) => metrics::WorkQueueMetrics::default(),
-                                    };
-                                    let _ = tx.rollback().await;
-                                    (identity, work_queue)
-                                }
-                                Err(_) => (
-                                    metrics::Identity::default(),
-                                    metrics::WorkQueueMetrics::default(),
-                                ),
-                            },
-                            None => (
+                    let (identity, work_queue) = match self.worker.as_ref() {
+                        Some(pool) => match pool.begin_repeatable_read_only().await {
+                            Ok(mut tx) => {
+                                let identity = match tx
+                                    .query_contract(&setjoin_static::sql::METRICS_IDENTITY, &[])
+                                    .await
+                                {
+                                    Ok(rows) => metrics::decode_identity(&rows),
+                                    Err(_) => metrics::Identity::default(),
+                                };
+                                let work_queue = match tx
+                                    .query_contract(&setjoin_static::sql::METRICS_WORK_QUEUE, &[])
+                                    .await
+                                {
+                                    Ok(rows) => metrics::decode_work_queue(&rows),
+                                    Err(_) => metrics::WorkQueueMetrics::default(),
+                                };
+                                let _ = tx.rollback().await;
+                                (identity, work_queue)
+                            }
+                            Err(_) => (
                                 metrics::Identity::default(),
                                 metrics::WorkQueueMetrics::default(),
                             ),
-                        };
+                        },
+                        None => (
+                            metrics::Identity::default(),
+                            metrics::WorkQueueMetrics::default(),
+                        ),
+                    };
                     Reply::new(
                         200,
                         Some("text/plain; version=0.0.4"),
@@ -644,11 +645,7 @@ impl<K: KeySource + 'static> SurfaceRoute<K> {
                     .or_else(|| r.uri().authority().map(|a| a.as_str()))
                     .unwrap_or_default();
                 let domain = wellknown::autoconfig_domain(host);
-                let exists =
-                    match crate::policy_composition::tx_factory_from_executors(&self.exec, None) {
-                        Some(factory) => wellknown::local_domain_exists(&factory, &domain).await,
-                        None => false,
-                    };
+                let exists = wellknown::local_domain_exists(&self.tx_factory, &domain).await;
                 if exists {
                     Reply::new(
                         200,
@@ -725,6 +722,7 @@ impl<K: KeySource + 'static> Intercept for SurfaceRoute<K> {
             health: self.health.clone(),
             discovery: self.discovery.clone(),
             fallback: self.fallback.clone(),
+            tx_factory: self.tx_factory.clone(),
         };
         Box::pin(async move {
             // The nonce only seeds a fallback request ID; Go's middleware never fails here.

@@ -8,20 +8,17 @@ use crate::{Body, RequestContext};
 use hyper::{Request, Response};
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory, UserPrincipal};
 use setjoin_mail_security::{dlp as db, sql as mailsec_sql};
-use setjoin_pg::{CommandOutcome, Rejection, ScopedExecutor, StatementFailure};
+use setjoin_pg::{CommandOutcome, Rejection, StatementFailure, WorkerPool};
 
 async fn worker_antiphish_put(
-    worker: &ScopedExecutor,
+    worker: &WorkerPool,
     _admin: &AdminPermissionProof,
     keys: &[String],
     values: &[String],
     operation: [u8; 16],
 ) -> CommandOutcome<(), StatementFailure> {
     let op = setjoin_contracts::ids::OperationId(operation);
-    let Some(pool) = worker.try_worker_pool() else {
-        return CommandOutcome::RolledBack(Rejection::Unavailable);
-    };
-    let mut tx = match pool.begin_read_write().await {
+    let mut tx = match worker.begin_read_write().await {
         Ok(tx) => tx,
         Err(e) => return CommandOutcome::RolledBack(Rejection::Statement(e)),
     };
@@ -100,7 +97,7 @@ pub(crate) async fn handle(
     factory: &TxFactory,
     user: &UserPrincipal,
     admin: &AdminPermissionProof,
-    worker: &ScopedExecutor,
+    worker: &WorkerPool,
 ) -> Response<Body> {
     let domain_scope = admin.enforced_domain_scope().unwrap_or(0);
     let head = r.method() == hyper::Method::HEAD;

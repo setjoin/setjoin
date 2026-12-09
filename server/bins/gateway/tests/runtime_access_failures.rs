@@ -5,10 +5,9 @@ use hyper::{Request, Response};
 use serde_json::json;
 use setjoin_conformance::{fixture, harness::Db};
 use setjoin_gateway::{
-    runtime_access::RuntimeAccess, Body, BoxFuture, Config, Gateway, Intercept, RequestContext,
-    RouteTable, TrustedProxies,
+    http_gate::{GatewayGuestAllowlist, PolicyGateHttpAdapter},
+    Body, BoxFuture, Config, Gateway, Intercept, RequestContext, RouteTable, TrustedProxies,
 };
-use setjoin_pg::ScopedExecutor;
 use std::sync::Arc;
 
 struct HealthyAdapter;
@@ -89,10 +88,11 @@ async fn run_fault(fault: &str, flag: &str) -> Result<(), common::BoxError> {
         owner.execute("INSERT INTO user_devices(user_id,device_name,platform,fingerprint_hash,offline_approval) VALUES($1,'Revoked device','desktop',sha256('runtime-fingerprint'::bytea),'revoked')", &[&account.user]).await?;
         // Model a lookup that succeeds once, then becomes unavailable. The
         // refusal is observed through HTTP; no query text or call count is asserted.
-        owner.batch_execute("CREATE SEQUENCE authzgates_runtime_fault.flag_reads;
-            GRANT USAGE ON SEQUENCE authzgates_runtime_fault.flag_reads TO setjoin_app;
-            CREATE FUNCTION authzgates_runtime_fault.enabled() RETURNS boolean LANGUAGE plpgsql AS $$
-            BEGIN IF nextval('authzgates_runtime_fault.flag_reads')>1 THEN RAISE EXCEPTION 'toggle lookup unavailable'; END IF; RETURN true; END $$;
+        owner.batch_execute("CREATE FUNCTION authzgates_runtime_fault.enabled() RETURNS boolean LANGUAGE plpgsql AS $$
+            DECLARE n int := coalesce(nullif(current_setting('authzgates.flag_reads', true), ''), '0')::int + 1;
+            BEGIN PERFORM set_config('authzgates.flag_reads', n::text, false); IF n>1 THEN RAISE EXCEPTION 'toggle lookup unavailable'; END IF; RETURN true; END $$;
+            CREATE VIEW authzgates_runtime_fault.feature_toggle_registry_state AS SELECT true AS singleton, 'enforce'::text AS mode;
+            GRANT SELECT ON authzgates_runtime_fault.feature_toggle_registry_state TO setjoin_app;
             CREATE VIEW authzgates_runtime_fault.feature_toggles AS SELECT 'feature.device_trust_enforcement'::text AS key,authzgates_runtime_fault.enabled() AS enabled;
             GRANT SELECT ON authzgates_runtime_fault.feature_toggles TO setjoin_app;").await?;
         Some(account)
@@ -104,7 +104,9 @@ async fn run_fault(fault: &str, flag: &str) -> Result<(), common::BoxError> {
         if fault != "flags" && fault != "device-flags" {
             owner
                 .batch_execute(
-                    "CREATE TABLE authzgates_runtime_fault.feature_toggles(key text,enabled boolean);
+                    "CREATE VIEW authzgates_runtime_fault.feature_toggle_registry_state AS SELECT true AS singleton, 'enforce'::text AS mode;
+                    GRANT SELECT ON authzgates_runtime_fault.feature_toggle_registry_state TO setjoin_app;
+                    CREATE TABLE authzgates_runtime_fault.feature_toggles(key text,enabled boolean);
                     GRANT SELECT ON authzgates_runtime_fault.feature_toggles TO setjoin_app;",
                 )
                 .await?;
@@ -122,23 +124,41 @@ async fn run_fault(fault: &str, flag: &str) -> Result<(), common::BoxError> {
                 GRANT SELECT ON authzgates_runtime_fault.system_config TO setjoin_app;").await?;
         }
         if fault != "guest" {
-            owner.batch_execute("CREATE FUNCTION authzgates_runtime_fault.guest_account_status(bigint) RETURNS TABLE(user_id bigint) LANGUAGE sql AS 'SELECT $1 WHERE false';").await?;
+            owner.batch_execute("CREATE FUNCTION authzgates_runtime_fault.guest_account_status(bigint) RETURNS TABLE(status text, expires_at timestamptz) LANGUAGE sql AS 'SELECT ''active''::text, now() WHERE false';").await?;
         }
         let app = db.app.as_deref().ok_or("DB_APP_DSN required")?;
         let separator = if app.contains('?') { '&' } else { '?' };
-        let dsn = format!(
-            "{app}{separator}options=-csearch_path%3Dauthzgates_runtime_fault%2Cpg_catalog"
+        let include_public = matches!(
+            fault,
+            "allow" | "cross-site-lockdown" | "cross-site-trust" | "device-flags"
         );
-        let mut runtime = RuntimeAccess::new(
-            ScopedExecutor::from_dsn(&dsn, 2).map_err(|e| e.0)?,
-            Arc::new(common::recovery_keys()),
-            "mailserver".into(),
-        );
-        if fault == "device-flags" {
-            runtime = runtime.with_workers(ScopedExecutor::from_dsn(&db.dsn,2).map_err(|e|e.0)?,setjoin_pg::workers::WorkerDatabase::new(&db.dsn)?);
+        let dsn = if include_public {
+            format!(
+                "{app}{separator}options=-csearch_path%3Dauthzgates_runtime_fault%2Cpublic%2Cpg_catalog"
+            )
         } else {
-            runtime = runtime.with_sessions(Some(common::loaded_denylist(&db).await?));
+            format!(
+                "{app}{separator}options=-csearch_path%3Dauthzgates_runtime_fault%2Cpg_catalog"
+            )
+        };
+        let app_pool = setjoin_pg::AppPool::from_dsn(&dsn, if fault == "device-flags" { 1 } else { 2 })
+            .map_err(|e| e.0)?;
+        let mut gate = setjoin_authz::policy_gate::PolicyGate::new(
+            app_pool.clone(),
+            Arc::new(common::recovery_keys()),
+            "mailserver",
+        )
+        .with_guest_allowlist(Arc::new(GatewayGuestAllowlist));
+        if fault == "device-flags" {
+            let worker = setjoin_pg::WorkerPool::from_dsn(db.worker_dsn(), 2).map_err(|e| e.0)?;
+            let cache = Arc::new(setjoin_authz::device_cache::DeviceCache::default());
+            gate = gate
+                .with_tx_factory(setjoin_authz::principals::TxFactory::without_listener(app_pool.clone(), Some(worker.admin_pool())))
+                .with_device_revocation(
+                    cache.into_revocation_view(app_pool.clone(), Some(worker.admin_pool())),
+                );
         }
+        gate = gate.with_denylist(common::loaded_denylist(&db).await?);
         let gateway = Gateway::new(
             Config {
                 upstream: None,
@@ -148,7 +168,7 @@ async fn run_fault(fault: &str, flag: &str) -> Result<(), common::BoxError> {
             },
             RouteTable::proxy_all()
                 .with(HealthyAdapter)
-                .with_runtime(runtime),
+                .with_policy_gate(PolicyGateHttpAdapter::new(Arc::new(gate))),
         )?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
@@ -228,7 +248,9 @@ async fn run_fault(fault: &str, flag: &str) -> Result<(), common::BoxError> {
         let detail = match fault {
             "device-flags" => "This device's access has been revoked. Contact your administrator.",
             "cross-site-lockdown" => "device not enrolled — contact your administrator",
-            "cross-site-trust" => "Device is quarantined. Check compliance status in device settings.",
+            "cross-site-trust" => {
+                "Device is quarantined. Check compliance status in device settings."
+            }
             _ if expected == 503 => "Runtime access verification unavailable.",
             _ => "Authentication required.",
         };
@@ -323,22 +345,35 @@ async fn lockdown_preserves_bound_device_for_conditional_access_and_verifies_ext
 
     let mut server = None;
     let result = std::panic::AssertUnwindSafe(async {
-        let runtime = Arc::new(
-            RuntimeAccess::new(
-                ScopedExecutor::from_dsn(db.app_dsn(), 2).map_err(|e| e.0)?,
-                Arc::new(common::recovery_keys()),
-                "mailserver".into(),
-            )
-            .with_workers(
-                ScopedExecutor::from_dsn(db.worker_dsn(), 2).map_err(|e| e.0)?,
-                setjoin_pg::workers::WorkerDatabase::new(db.worker_dsn())?,
-            )
-            .with_device_secret(
+        let app_pool = setjoin_pg::AppPool::from_dsn(db.app_dsn(), 2).map_err(|e| e.0)?;
+        let worker = setjoin_pg::WorkerPool::from_dsn(db.worker_dsn(), 2).map_err(|e| e.0)?;
+        let tx_factory = setjoin_authz::principals::TxFactory::without_listener(
+            app_pool.clone(),
+            Some(worker.admin_pool()),
+        );
+        let denylist = Arc::new(setjoin_authz::session_denylist::SessionDenylist::new(
+            worker.admin_pool(),
+        ));
+        denylist.refresh_once().await?;
+        let resolver = Arc::new(
+            setjoin_authz::device::DeviceResolver::new(
+                app_pool.clone(),
                 b"blobs1-test-jwt-secret-for-recording".to_vec(),
                 setjoin_config_secret::CryptoProfile::Standard,
-            ),
+            )
+            .with_worker(worker.admin_pool()),
         );
-        setjoin_gateway::runtime_access::RuntimeGate::initialize(runtime.as_ref()).await;
+        let gate = Arc::new(
+            setjoin_authz::policy_gate::PolicyGate::from_tx_factory(
+                tx_factory,
+                Arc::new(common::recovery_keys()),
+                "mailserver",
+            )
+            .with_denylist(denylist)
+            .with_device_resolver(resolver)
+            .with_guest_allowlist(Arc::new(GatewayGuestAllowlist)),
+        );
+        gate.engine().initialize().await;
         let gateway = Gateway::new(
             Config {
                 upstream: None,
@@ -348,7 +383,7 @@ async fn lockdown_preserves_bound_device_for_conditional_access_and_verifies_ext
             },
             RouteTable::proxy_all()
                 .with(HealthyAdapter)
-                .with_runtime(runtime),
+                .with_policy_gate(PolicyGateHttpAdapter::new(gate)),
         )?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
@@ -368,7 +403,10 @@ async fn lockdown_preserves_bound_device_for_conditional_access_and_verifies_ext
         };
 
         // 1. Stripped /api path must be rejected (403) because clients sign external /api URI.
-        let (ts1, hash1, sig1) = sign("/admin/conditional-access/break-glass", "nonce-stripped-281");
+        let (ts1, hash1, sig1) = sign(
+            "/admin/conditional-access/break-glass",
+            "nonce-stripped-281",
+        );
         let req1 = Request::get("/api/admin/conditional-access/break-glass")
             .header("authorization", format!("Bearer {token}"))
             .header("x-device-id", device_id.to_string())
@@ -378,7 +416,11 @@ async fn lockdown_preserves_bound_device_for_conditional_access_and_verifies_ext
             .header("x-device-hmac", sig1)
             .body(common::full(""))?;
         let resp1 = common::send(address, req1).await;
-        assert_eq!(resp1.status().as_u16(), 403, "stripped-/api proof must fail (#281)");
+        assert_eq!(
+            resp1.status().as_u16(),
+            403,
+            "stripped-/api proof must fail (#281)"
+        );
         common::body_bytes(resp1).await;
 
         // 2. External /api URI must pass lockdown AND satisfy CA require_compliant_device (200).
@@ -414,16 +456,25 @@ async fn lockdown_preserves_bound_device_for_conditional_access_and_verifies_ext
         let _ = server.await;
     }
     owner
-        .execute("DELETE FROM device_auth_nonces WHERE device_id=$1", &[&device_id])
+        .execute(
+            "DELETE FROM device_auth_nonces WHERE device_id=$1",
+            &[&device_id],
+        )
         .await?;
     owner
-        .execute("DELETE FROM conditional_access_policies WHERE id=$1", &[&policy_id])
+        .execute(
+            "DELETE FROM conditional_access_policies WHERE id=$1",
+            &[&policy_id],
+        )
         .await?;
     owner
         .execute("DELETE FROM devices WHERE id=$1", &[&device_id])
         .await?;
     owner
-        .execute("DELETE FROM feature_toggles WHERE key = ANY($1)", &[&toggles])
+        .execute(
+            "DELETE FROM feature_toggles WHERE key = ANY($1)",
+            &[&toggles],
+        )
         .await?;
     for row in prev_toggles {
         owner
@@ -469,7 +520,13 @@ async fn conditional_access_limited_web_projects_extension_and_invokes_hook(
             r.uri().path() == "/api/admin/conditional-access/break-glass"
         }
         fn handle(&self, r: Request<Body>, _: RequestContext) -> BoxFuture<Response<Body>> {
-            let limited = setjoin_gateway::runtime_access::is_limited_web(&r);
+            if r.extensions()
+                .get::<setjoin_authz::policy_gate::GateAdmission>()
+                .is_none()
+            {
+                return Box::pin(async { Response::new(common::full("missing admission")) });
+            }
+            let limited = setjoin_gateway::http_gate::is_limited_web(&r);
             Box::pin(async move {
                 Response::new(common::full(if limited { "limited" } else { "full" }))
             })
@@ -515,26 +572,37 @@ async fn conditional_access_limited_web_projects_extension_and_invokes_hook(
     let hook_called = Arc::new(AtomicBool::new(false));
     let hook_flag = hook_called.clone();
     let mut server = None;
+    let (drain, drained) = tokio::sync::oneshot::channel();
     let result = std::panic::AssertUnwindSafe(async {
-        let runtime = Arc::new(
-            RuntimeAccess::new(
-                ScopedExecutor::from_dsn(db.app_dsn(), 2).map_err(|e| e.0)?,
-                Arc::new(common::recovery_keys()),
-                "mailserver".into(),
-            )
-            .with_workers(
-                ScopedExecutor::from_dsn(db.worker_dsn(), 2).map_err(|e| e.0)?,
-                setjoin_pg::workers::WorkerDatabase::new(db.worker_dsn())?,
-            )
-            .with_limited_web_hook(Arc::new(move |r, limited| {
-                if limited {
-                    hook_flag.store(true, Ordering::SeqCst);
-                    r.extensions_mut()
-                        .insert(setjoin_gateway::runtime_access::LimitedWeb(true));
-                }
-            })),
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let config = setjoin_authz::policy_runtime::PolicyRuntimeConfig::new(
+            db.app_dsn(),
+            db.worker_dsn(),
+            "mailserver",
+        )
+        .with_pool_sizes(2, 2)
+        .with_direct_dsn(&db.direct)
+        .with_guest_allowlist(Arc::new(GatewayGuestAllowlist));
+        let runtime = setjoin_authz::policy_runtime::PolicyRuntime::build(
+            config,
+            Arc::new(common::recovery_keys()),
+            None,
+            stop_rx,
+        )
+        .await?;
+        runtime
+            .listen_hub()
+            .expect("direct listener configured")
+            .wait_connected()
+            .await?;
+        let adapter = PolicyGateHttpAdapter::from_runtime(runtime, stop_tx).with_limited_web_hook(
+            Arc::new(move |r, limited| {
+                hook_flag.store(
+                    limited && setjoin_gateway::http_gate::is_limited_web(r),
+                    Ordering::SeqCst,
+                );
+            }),
         );
-        setjoin_gateway::runtime_access::RuntimeGate::initialize(runtime.as_ref()).await;
         let gateway = Gateway::new(
             Config {
                 upstream: None,
@@ -544,11 +612,13 @@ async fn conditional_access_limited_web_projects_extension_and_invokes_hook(
             },
             RouteTable::proxy_all()
                 .with(LimitedWebProbe)
-                .with_runtime(runtime),
+                .with_policy_gate(adapter),
         )?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
-        server = Some(tokio::spawn(gateway.serve(listener)));
+        server = Some(tokio::spawn(gateway.serve_until(listener, async {
+            let _ = drained.await;
+        })));
 
         let token = common::recovery_token_with(account.user, json!({"jti": "limited-web-jti"}));
         let req = Request::get("/api/admin/conditional-access/break-glass")
@@ -566,20 +636,50 @@ async fn conditional_access_limited_web_projects_extension_and_invokes_hook(
             hook_called.load(Ordering::SeqCst),
             "limited_web projection hook must be invoked (#281)"
         );
+        owner
+            .execute(
+                "DELETE FROM conditional_access_policies WHERE id=$1",
+                &[&policy_id],
+            )
+            .await?;
+        owner
+            .execute("SELECT pg_notify('conditional_access', '{}')", &[])
+            .await?;
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let req = Request::get("/api/admin/conditional-access/break-glass")
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(common::full(""))?;
+                let resp = common::send(address, req).await;
+                assert_eq!(resp.status().as_u16(), 200);
+                match common::body_bytes(resp).await.as_ref() {
+                    b"full" => return Ok::<_, common::BoxError>(()),
+                    b"limited" => tokio::time::sleep(std::time::Duration::from_millis(20)).await,
+                    body => panic!("unexpected HTTP extension projection {body:?}"),
+                }
+            }
+        })
+        .await??;
         Ok::<_, common::BoxError>(())
     })
     .catch_unwind()
     .await;
 
     if let Some(server) = server {
-        server.abort();
-        let _ = server.await;
+        let _ = drain.send(());
+        server.await?;
     }
     owner
-        .execute("DELETE FROM conditional_access_policies WHERE id=$1", &[&policy_id])
+        .execute(
+            "DELETE FROM conditional_access_policies WHERE id=$1",
+            &[&policy_id],
+        )
         .await?;
     owner
-        .execute("DELETE FROM feature_toggles WHERE key = ANY($1)", &[&toggles])
+        .execute(
+            "DELETE FROM feature_toggles WHERE key = ANY($1)",
+            &[&toggles],
+        )
         .await?;
     for row in prev_toggles {
         owner

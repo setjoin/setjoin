@@ -13,7 +13,6 @@ use setjoin_gateway::{
     calendar::{CalendarRoute, SubscriptionKick},
     Body, BoxFuture, Config, Gateway, Intercept, RequestContext, RouteTable, TrustedProxies,
 };
-use setjoin_pg::ScopedExecutor;
 use sha2::{Digest, Sha256};
 use std::sync::{Arc, Mutex};
 
@@ -801,7 +800,7 @@ async fn run_inner(route: &str, label: &str, fault: Option<&str>) -> Result<(), 
         let recording = go.is_some();
         let patient = std::time::Duration::from_secs(30);
         let make = |dsn: &str| {
-            ScopedExecutor::from_dsn_with(
+            setjoin_pg::AppPool::from_dsn_with(
                 dsn,
                 4,
                 setjoin_pg::Timeouts { pool_wait: patient, create: patient, statement: patient },
@@ -810,11 +809,17 @@ async fn run_inner(route: &str, label: &str, fault: Option<&str>) -> Result<(), 
             .map_err(|e| e.0)
         };
         let exec = make(db.app.as_deref().unwrap_or(&db.dsn))?;
-        let worker = make(&db.dsn)?;
-        let route_impl = CalendarRoute {
+        let worker = setjoin_pg::WorkerPool::from_dsn_with(
+            &db.dsn,
+            4,
+            setjoin_pg::Timeouts { pool_wait: patient, create: patient, statement: patient },
+        )
+        .map(|e| e.with_audit_keys("22".repeat(32), String::new()))
+        .map_err(|e| e.0)?;
+        let route_impl = CalendarRoute { tx_factory: crate::common::tx_factory_with(&exec, &worker),
             exec,
             worker,
-            queue: Some(setjoin_pg::workers::WorkerDatabase::new(&db.dsn)?),
+            queue: Some(setjoin_pg::WorkerPool::from_dsn(&db.dsn, 4)?),
             keys: Arc::new(common::recovery_keys()),
             issuer: "mailserver".into(),
             store: Some(Arc::new(setjoin_gateway::recovery_worker::S3Store::new(

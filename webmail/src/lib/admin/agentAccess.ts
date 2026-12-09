@@ -1,4 +1,4 @@
-import { createEdgeClient, toEdgeProblemError } from '$lib/edge/client';
+import { adminEdgeClient, toEdgeProblemError } from '$lib/edge/client';
 import type { components } from '$lib/edge/schema';
 
 export type AdminAgentOverviewResponse = components['schemas']['Agent.AdminAgentOverviewResponse'];
@@ -25,19 +25,13 @@ export type AdminAgentGrantRevokeResponse =
 export type AdminAgentAuditEntry = components['schemas']['Agent.AdminAgentAuditEntry'];
 export type AdminAgentAuditResponse = components['schemas']['Agent.AdminAgentAuditResponse'];
 
-const agentAdminEdge = createEdgeClient({
-	cache: 'no-store',
-	loginRedirect: '/login',
-	forbiddenMessage: 'Admin access required'
-});
-
 function reasonHeaders(reason?: string): { 'X-Audit-Reason'?: string } | undefined {
 	const trimmed = reason?.trim();
 	return trimmed ? { 'X-Audit-Reason': trimmed } : undefined;
 }
 
 export async function adminGetAgentOverview(): Promise<AdminAgentOverviewResponse> {
-	const { data, error, response } = await agentAdminEdge.GET('/api/admin/agent/overview');
+	const { data, error, response } = await adminEdgeClient.GET('/api/admin/agent/overview');
 	if (!response.ok || error !== undefined || data === undefined) {
 		throw toEdgeProblemError(error, response);
 	}
@@ -47,7 +41,7 @@ export async function adminGetAgentOverview(): Promise<AdminAgentOverviewRespons
 export async function adminSetAgentFeature(
 	input: AdminAgentFeatureSetRequest
 ): Promise<AdminAgentFeatureSetResponse> {
-	const { data, error, response } = await agentAdminEdge.PUT('/api/admin/agent/feature', {
+	const { data, error, response } = await adminEdgeClient.PUT('/api/admin/agent/feature', {
 		headers: reasonHeaders(input.reason),
 		body: input
 	});
@@ -60,7 +54,7 @@ export async function adminSetAgentFeature(
 export async function adminSetAgentPolicy(
 	input: AdminAgentPolicySetRequest
 ): Promise<AdminAgentPolicySetResponse> {
-	const { data, error, response } = await agentAdminEdge.PUT('/api/admin/agent/policy', {
+	const { data, error, response } = await adminEdgeClient.PUT('/api/admin/agent/policy', {
 		headers: reasonHeaders(input.reason),
 		body: input
 	});
@@ -73,7 +67,7 @@ export async function adminSetAgentPolicy(
 export async function adminUpsertAgentOAuthClient(
 	input: AdminAgentOAuthClientUpsertRequest
 ): Promise<AdminAgentOAuthClientResponse> {
-	const { data, error, response } = await agentAdminEdge.POST('/api/admin/agent/clients', {
+	const { data, error, response } = await adminEdgeClient.POST('/api/admin/agent/clients', {
 		headers: reasonHeaders(input.reason),
 		body: input
 	});
@@ -86,7 +80,7 @@ export async function adminUpsertAgentOAuthClient(
 export async function adminRevokeAgentOAuthClient(
 	input: AdminAgentOAuthClientRevokeRequest
 ): Promise<AdminAgentOAuthClientRevokeResponse> {
-	const { data, error, response } = await agentAdminEdge.POST('/api/admin/agent/clients/revoke', {
+	const { data, error, response } = await adminEdgeClient.POST('/api/admin/agent/clients/revoke', {
 		headers: reasonHeaders(input.reason),
 		body: input
 	});
@@ -103,7 +97,7 @@ export async function adminListAgentGrants(params?: {
 	limit?: number;
 	offset?: number;
 }): Promise<AdminAgentGrantsResponse> {
-	const { data, error, response } = await agentAdminEdge.GET('/api/admin/agent/grants', {
+	const { data, error, response } = await adminEdgeClient.GET('/api/admin/agent/grants', {
 		params: { query: params }
 	});
 	if (!response.ok || error !== undefined || data === undefined) {
@@ -117,7 +111,7 @@ export async function adminRevokeAgentGrant(
 	reason?: string
 ): Promise<AdminAgentGrantRevokeResponse> {
 	const trimmed = reason?.trim() || undefined;
-	const { data, error, response } = await agentAdminEdge.POST(
+	const { data, error, response } = await adminEdgeClient.POST(
 		'/api/admin/agent/grants/{grantId}/revoke',
 		{
 			params: { path: { grantId } },
@@ -147,7 +141,7 @@ export interface AdminAgentAuditFilter {
 export async function adminQueryAgentAudit(
 	params?: AdminAgentAuditFilter
 ): Promise<AdminAgentAuditResponse> {
-	const { data, error, response } = await agentAdminEdge.GET('/api/admin/agent/audit', {
+	const { data, error, response } = await adminEdgeClient.GET('/api/admin/agent/audit', {
 		params: { query: params }
 	});
 	if (!response.ok || error !== undefined || data === undefined) {
@@ -159,7 +153,7 @@ export async function adminQueryAgentAudit(
 export async function adminExportAgentAuditText(
 	params: AdminAgentAuditFilter & { format: 'json' | 'csv'; reason?: string }
 ): Promise<string> {
-	const { data, error, response } = await agentAdminEdge.GET('/api/admin/agent/audit/export', {
+	const { data, error, response } = await adminEdgeClient.GET('/api/admin/agent/audit/export', {
 		params: { query: params },
 		headers: reasonHeaders(params.reason),
 		parseAs: 'text'

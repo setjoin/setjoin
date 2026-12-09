@@ -7,7 +7,7 @@ use http_body_util::BodyExt;
 use hyper::{Method, Request, Response};
 use serde::Deserialize;
 use setjoin_authz::token::KeySource;
-use setjoin_pg::ScopedExecutor;
+use setjoin_pg::{AppPool, WorkerPool};
 use sha2::{Digest as _, Sha256};
 
 use crate::routes::{BoxFuture, Intercept, RequestContext};
@@ -16,15 +16,16 @@ use crate::Body;
 /// Dependencies of the staged read. `control_plane_ready` is true only when
 /// the caller has established Go's storage and continuity prerequisites.
 pub struct RecoveryCommands<K: KeySource> {
-    pub exec: ScopedExecutor,
+    pub exec: AppPool,
     /// The reducer is executable by the worker credential, not the app pool.
-    pub worker_exec: ScopedExecutor,
+    pub worker_exec: WorkerPool,
     pub keys: K,
     pub issuer: String,
-    pub denylist: Option<Arc<crate::workers::SessionDenylist>>,
+    pub denylist: Option<Arc<setjoin_authz::session_denylist::SessionDenylist>>,
     pub control_plane_ready: bool,
     /// Required before claiming a staged abort. No mutation can fall back to Go.
     pub store: Option<Arc<dyn crate::recovery_worker::ObjectStore>>,
+    pub tx_factory: setjoin_authz::principals::TxFactory,
 }
 
 pub struct RecoveryRoute<K: KeySource + 'static>(pub Arc<RecoveryCommands<K>>);
@@ -100,7 +101,7 @@ impl<K: KeySource> RecoveryCommands<K> {
             Err(refusal) => return Err(crate::deny::answer(refusal, req, ctx).await),
         };
         let Some(denylist) = &self.denylist else {
-            return Err(crate::admission::revoked_problem(
+            return Err(crate::http_gate::revoked_problem(
                 req.headers(),
                 &ctx.identity,
                 "Session verification unavailable — re-authenticate.",
@@ -115,14 +116,14 @@ impl<K: KeySource> RecoveryCommands<K> {
             authorized.token_family(),
             issued,
         ) {
-            return Err(crate::admission::revoked_problem(
+            return Err(crate::http_gate::revoked_problem(
                 req.headers(),
                 &ctx.identity,
                 "Session has been revoked. Sign in again.",
             ));
         }
         if !denylist.loaded() {
-            return Err(crate::admission::revoked_problem(
+            return Err(crate::http_gate::revoked_problem(
                 req.headers(),
                 &ctx.identity,
                 "Session verification unavailable — re-authenticate.",
@@ -148,22 +149,14 @@ impl<K: KeySource> RecoveryCommands<K> {
         contract: &'static setjoin_pg::SqlContract,
         values: &[&(dyn setjoin_pg::ToSql + Sync)],
     ) -> Result<Vec<setjoin_pg::Row>, setjoin_pg::StatementFailure> {
-        let wp =
-            self.worker_exec
-                .try_worker_pool()
-                .ok_or_else(|| setjoin_pg::StatementFailure {
-                    hint: None,
-                    sqlstate: None,
-                    message: "worker pool unavailable".into(),
-                })?;
-        let mut tx = wp.begin_repeatable_read_only().await?;
+        let mut tx = self.worker_exec.begin_repeatable_read_only().await?;
         let rows = tx.query_contract(contract, values).await;
         let _ = tx.rollback().await;
         rows
     }
 
     pub(crate) fn tx_factory(&self) -> Option<setjoin_authz::principals::TxFactory> {
-        crate::policy_composition::tx_factory_from_executors(&self.exec, Some(&self.worker_exec))
+        Some(self.tx_factory.clone())
     }
 
     async fn try_commit(
@@ -303,7 +296,7 @@ impl<K: KeySource> RecoveryCommands<K> {
         let staging_opt = Some(staging_key.as_str());
         let Ok(react_rows) = self
             .worker_exec
-            .protocol_query(
+            .run_autocommit_query(
                 "SELECT public.blob_gc_reactivate_v2($1, $2)::text",
                 &[
                     (&meta.digest, setjoin_pg::Type::TEXT),
@@ -347,7 +340,7 @@ impl<K: KeySource> RecoveryCommands<K> {
         if !was_purging {
             let still_fenced = self
                 .worker_exec
-                .protocol_query(
+                .run_autocommit_query(
                     "SELECT EXISTS ( \
                         SELECT 1 FROM public.work_items \
                          WHERE kind = $1 \

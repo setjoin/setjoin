@@ -17,9 +17,7 @@ impl<K: KeySource> JmapCommands<K> {
         let Some(services) = self.services.as_ref() else {
             return fail();
         };
-        let Some(tx) = self.tx_factory() else {
-            return fail();
-        };
+        let tx = &self.tx_factory;
         let Ok(user) = tx
             .mint_user_from_authorized(authorized, &ctx.identity.client_ip.to_string())
             .await

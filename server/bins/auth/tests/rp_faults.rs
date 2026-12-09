@@ -37,9 +37,9 @@ async fn assertion(
 > {
     let app_dsn = std::env::var("DB_APP_DSN")?;
     let worker_dsn = std::env::var("DB_WORKER_DSN").unwrap_or_else(|_| app_dsn.clone());
-    let exec = setjoin_pg::AuthDb::from_executors(
-        setjoin_pg::ScopedExecutor::from_dsn(&app_dsn, 4).unwrap(),
-        setjoin_pg::ScopedExecutor::from_dsn(&worker_dsn, 4).unwrap(),
+    let exec = setjoin_pg::AuthDb::from_pools(
+        setjoin_pg::AppPool::from_dsn(&app_dsn, 4).unwrap(),
+        setjoin_pg::AdminWorkerPool::from_dsn(&worker_dsn, 4).unwrap(),
     );
     let registry = setjoin_identity::rp::Registry::load(
         exec,
@@ -96,7 +96,7 @@ async fn lost(kind: &str, cut: wire::CommitCut) -> Result<(), Err> {
         let (dsn,task)=wire::multiplex_commit_cut_proxy(if work{&db.dsn}else{db.app.as_deref().unwrap_or(&db.dsn)},cut,marker).await;let mut proxy=Proxy(task);
         let mut cfg=Config::for_secret(fixture()["secret"].as_str().unwrap().into());cfg.signing_alg="ES256".into();cfg.dsn=db.dsn.clone();cfg.direct_dsn=db.dsn.clone();cfg.worker_dsn=Some(if work{dsn.clone()}else{db.dsn.clone()});cfg.oidc_rp_enabled=true;
         let duration=std::time::Duration::from_secs(3);
-        let exec=setjoin_pg::ScopedExecutor::from_dsn_with(if work{db.app.as_deref().unwrap_or(&db.dsn)}else{&dsn},4,setjoin_pg::Timeouts{pool_wait:duration,create:duration,statement:duration}).map_err(|e|e.0)?;
+        let exec=setjoin_pg::AppPool::from_dsn_with(if work{db.app.as_deref().unwrap_or(&db.dsn)}else{&dsn},4,setjoin_pg::Timeouts{pool_wait:duration,create:duration,statement:duration}).map_err(|e|e.0)?;
         let auth=auth_server(Arc::new(AuthServer::load_with_rp_http(exec,cfg,idp::http()?).await?),false).await;let gw=gateway(auth.addr,None).await;
         let path=setjoin_identity::oidc::query_response("/auth/oidc/callback",&[("state",&flow["oidc_state"]),("code",&code)],false);
         let response=request(gw.addr,"GET",&path,String::new(),&[("cookie",&cookie)]).await;
@@ -104,9 +104,11 @@ async fn lost(kind: &str, cut: wire::CommitCut) -> Result<(), Err> {
         if tokio::time::timeout(std::time::Duration::from_secs(10),&mut proxy.0).await???!=cut{return Err("wrong COMMIT cut".into());}
         if response.0!=503||response.2.contains("access_token")||response.2.contains("refresh_token")||response.1.get("location").is_some()||flows::cookies(&response.1).contains_key("access_token"){return Err(format!("unknown commit published success/credentials: {} {}",response.0,response.2).into());}
         let operation=setjoin_contracts::ids::OperationId(*uuid::Uuid::parse_str(response.1["x-operation-id"].as_str().ok_or("missing operation ID")?)?.as_bytes());
-        let clean_exec=setjoin_pg::ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn),4).map_err(|e|e.0)?;let worker_exec=setjoin_pg::ScopedExecutor::from_dsn(&db.dsn,4).map_err(|e|e.0)?;
-        let clean=setjoin_pg::AuthDb::from_executors(clean_exec,worker_exec.clone());
-        let worker=setjoin_pg::AuthDb::from_executors(worker_exec.clone(),worker_exec);
+        let clean_exec=setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn),4).map_err(|e|e.0)?;
+        let worker_app=setjoin_pg::AppPool::from_dsn(&db.dsn,4).map_err(|e|e.0)?;
+        let worker_exec=setjoin_pg::AdminWorkerPool::from_dsn(&db.dsn,4).map_err(|e|e.0)?;
+        let clean=setjoin_pg::AuthDb::from_pools(clean_exec,worker_exec.clone());
+        let worker=setjoin_pg::AuthDb::from_pools(worker_app,worker_exec);
         let kind=if kind=="settle"{setjoin_identity::rp::Operation::Settle}else{setjoin_identity::rp::Operation::Mint};
         let (fresh,_)=assertion(&env,"actor-subject",&email).await?;let (foreign,_)=assertion(&env,"foreign-subject",&other).await?;
         let committed=cut==wire::CommitCut::AfterCommit;
@@ -189,16 +191,16 @@ async fn lost_link(kind: &str, cut: wire::CommitCut) -> Result<(), Err> {
         let db=Db::for_case("IDFED2-link-commit").unwrap();let mut listener=db.listen("identity_link").await?;
         let (dsn,task)=wire::multiplex_commit_cut_proxy(&db.dsn,cut,marker).await;let mut proxy=Proxy(task);
         let mut cfg=Config::for_secret(fixture()["secret"].as_str().unwrap().into());cfg.signing_alg="ES256".into();cfg.dsn=db.dsn.clone();cfg.direct_dsn=db.dsn.clone();cfg.worker_dsn=Some(dsn);cfg.oidc_rp_enabled=true;
-        let exec=setjoin_pg::ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn),4).map_err(|e|e.0)?;
+        let exec=setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn),4).map_err(|e|e.0)?;
         let auth=auth_server(Arc::new(AuthServer::load_with_rp_http(exec,cfg,idp::http()?).await?),false).await;let gw=gateway(auth.addr,None).await;
         let response=request(gw.addr,method,&path,String::new(),&[("cookie",&cookie)]).await;
         gw.close().await;auth.close().await;let response=response?;
         if tokio::time::timeout(std::time::Duration::from_secs(10),&mut proxy.0).await???!=cut{return Err("wrong link COMMIT cut".into());}
         if response.0!=503||response.1.get("location").is_some()||flows::cookies(&response.1).get("identity_link_flow").is_some_and(|v|!v.is_empty())||flows::cookies(&response.1).get("oidc_verifier").is_some_and(|v|!v.is_empty()){return Err("unknown link commit published flow or success".into());}
         let operation=setjoin_contracts::ids::OperationId(*uuid::Uuid::parse_str(response.1["x-operation-id"].as_str().ok_or("missing link operation ID")?)?.as_bytes());
-        let clean=setjoin_pg::ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn),4).map_err(|e|e.0)?;
-        let clean_worker=setjoin_pg::ScopedExecutor::from_dsn(&db.dsn,4).map_err(|e|e.0)?;
-        let clean_db=setjoin_pg::AuthDb::from_executors(clean.clone(),clean_worker);
+        let clean=setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn),4).map_err(|e|e.0)?;
+        let clean_worker=setjoin_pg::AdminWorkerPool::from_dsn(&db.dsn,4).map_err(|e|e.0)?;
+        let clean_db=setjoin_pg::AuthDb::from_pools(clean.clone(),clean_worker);
         let keys=setjoin_authz::signing_keys::KeySet::load(&clean,fixture()["secret"].as_str().unwrap().as_bytes(),setjoin_config_secret::CryptoProfile::Standard).await?;
         let proof=setjoin_identity::session::Session::verify(&env.token,Some(&keys),None,"mailserver").ok_or("fresh link session verification")?;
         let operation_kind=if kind=="begin"{setjoin_identity::rp::Operation::LinkBegin}else{setjoin_identity::rp::Operation::LinkFinish};
@@ -269,10 +271,8 @@ async fn guest_function_pristine(c: &tokio_postgres::Client) -> Result<(), Err> 
     if ok(&def(c).await?) {
         return Ok(());
     }
-    c.batch_execute(include_str!(
-        "../../../../sql/reducers/guest_account.sql"
-    ))
-    .await?;
+    c.batch_execute(include_str!("../../../../sql/reducers/guest_account.sql"))
+        .await?;
     c.batch_execute("DROP SEQUENCE IF EXISTS gofree_idmfa1_guest_calls; DROP SEQUENCE IF EXISTS gofree_guest353_calls").await?;
     if ok(&def(c).await?) {
         Ok(())
@@ -479,7 +479,7 @@ async fn failclosed_sso_risk() -> Result<(), Err> {
     let result: Result<(), Err> = async {
         settlement::cleanup_leftovers(&env.c).await?;
         let db = Db::for_case("IDFED2-failclosed").ok_or("assigned DB required")?;
-        let app = setjoin_pg::ScopedExecutor::from_dsn(
+        let app = setjoin_pg::AppPool::from_dsn(
             db.app.as_deref().ok_or("DB_APP_DSN required")?,
             2,
         )
@@ -577,12 +577,12 @@ async fn identity_model_flag_fault_refuses_jit_before_any_account_write() -> Res
 
     let _serial = SERIAL.lock().await;
     let db = Db::for_case("IDFED2-flag-fault").ok_or("assigned DB required")?;
-    let app =
-        setjoin_pg::ScopedExecutor::from_dsn(db.app.as_deref().ok_or("DB_APP_DSN required")?, 2)
-            .map_err(|e| e.0)?;
-    let worker = setjoin_pg::ScopedExecutor::from_dsn(db.worker_dsn(), 2).map_err(|e| e.0)?;
-    let app_db = setjoin_pg::AuthDb::from_executors(app.clone(), app.clone());
-    let worker_db = setjoin_pg::AuthDb::from_executors(worker.clone(), worker.clone());
+    let app = setjoin_pg::AppPool::from_dsn(db.app.as_deref().ok_or("DB_APP_DSN required")?, 2)
+        .map_err(|e| e.0)?;
+    let worker_app = app.clone();
+    let worker_admin = setjoin_pg::AdminWorkerPool::from_dsn(db.worker_dsn(), 2).map_err(|e| e.0)?;
+    let app_db = setjoin_pg::AuthDb::app_only(app.clone());
+    let worker_db = setjoin_pg::AuthDb::from_pools(worker_app, worker_admin);
     let env = flows::Env::start(false).await?;
     let mut account = None;
     let mut jit_identity = None;
@@ -701,12 +701,12 @@ async fn failclosed_454_legacy_lookup_faults_refuse_jit() -> Result<(), Err> {
 
     let _serial = SERIAL.lock().await;
     let db = Db::for_case("IDFED2-legacy-lookup-fault").ok_or("assigned DB required")?;
-    let app =
-        setjoin_pg::ScopedExecutor::from_dsn(db.app.as_deref().ok_or("DB_APP_DSN required")?, 2)
-            .map_err(|e| e.0)?;
-    let worker = setjoin_pg::ScopedExecutor::from_dsn(db.worker_dsn(), 2).map_err(|e| e.0)?;
-    let app_db = setjoin_pg::AuthDb::from_executors(app.clone(), app.clone());
-    let worker_db = setjoin_pg::AuthDb::from_executors(worker.clone(), worker.clone());
+    let app = setjoin_pg::AppPool::from_dsn(db.app.as_deref().ok_or("DB_APP_DSN required")?, 2)
+        .map_err(|e| e.0)?;
+    let worker_app = app.clone();
+    let worker_admin = setjoin_pg::AdminWorkerPool::from_dsn(db.worker_dsn(), 2).map_err(|e| e.0)?;
+    let app_db = setjoin_pg::AuthDb::app_only(app.clone());
+    let worker_db = setjoin_pg::AuthDb::from_pools(worker_app, worker_admin);
     let env = flows::Env::configured(false, idp::ISSUER, json!({"jit_enabled":true})).await?;
     let mut account = None;
     let mut jit_control_user = None;

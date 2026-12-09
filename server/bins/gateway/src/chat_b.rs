@@ -4,14 +4,15 @@ use http_body_util::BodyExt;
 use hyper::{Method, Request, Response};
 use setjoin_authz::token::KeySource;
 use setjoin_contracts::han;
-use setjoin_pg::ScopedExecutor;
+use setjoin_pg::AppPool;
 use std::sync::Arc;
 
 pub struct ChatBRoute<K: KeySource + 'static> {
-    pub exec: ScopedExecutor,
+    pub exec: AppPool,
     pub keys: Arc<K>,
     pub issuer: String,
     pub store: Option<Arc<crate::recovery_worker::S3Store>>,
+    pub tx_factory: setjoin_authz::principals::TxFactory,
 }
 impl<K: KeySource + 'static> Intercept for ChatBRoute<K> {
     fn requires_session(&self, _req: &Request<Body>) -> bool {
@@ -91,7 +92,12 @@ impl<K: KeySource + 'static> Intercept for ChatBRoute<K> {
         })
     }
     fn handle(&self, mut r: Request<Body>, c: RequestContext) -> BoxFuture<Response<Body>> {
-        let (exec, keys, issuer) = (self.exec.clone(), self.keys.clone(), self.issuer.clone());
+        let (exec, keys, issuer, factory) = (
+            self.exec.clone(),
+            self.keys.clone(),
+            self.issuer.clone(),
+            self.tx_factory.clone(),
+        );
         let store = self.store.clone();
         let language = crate::chat_channels::problem_language(r.headers());
         let work = async move {
@@ -123,10 +129,6 @@ impl<K: KeySource + 'static> Intercept for ChatBRoute<K> {
             let auth = match verdict {
                 Ok(auth) => auth,
                 Err(refusal) => return crate::deny::answer(refusal, r, &c).await,
-            };
-            let Some(factory) = crate::policy_composition::tx_factory_from_executors(&exec, None)
-            else {
-                return crate::mailboxes::bare(503, "service unavailable", &c, &id);
             };
             match setjoin_chat::channels::enabled(&factory).await {
                 Ok(true) => {}
@@ -169,6 +171,7 @@ impl<K: KeySource + 'static> Intercept for ChatBRoute<K> {
                 let language = crate::chat_channels::problem_language(r.headers());
                 return crate::translate::serve(
                     &exec,
+                    &factory,
                     &auth,
                     r,
                     instance.as_str(),

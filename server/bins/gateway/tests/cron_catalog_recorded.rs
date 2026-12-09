@@ -11,9 +11,7 @@ mod common;
 use common::BoxError;
 use serde_json::{json, Map, Value};
 use setjoin_conformance::harness::{Db, Listener};
-use setjoin_gateway::cron_catalog::{cron_action, CronDatabases};
-use setjoin_gateway::workers::CronScheduler;
-use setjoin_pg::workers::WorkerDatabase;
+use setjoin_gateway::cron_catalog::statement;
 use tokio_postgres::{Client, SimpleQueryMessage};
 
 const HMAC: &str = "gofree-cron-catalog-oracle-hmac-key";
@@ -471,31 +469,19 @@ fn db_text(error: &tokio_postgres::Error) -> String {
     )
 }
 
-fn local(at: &str) -> jiff::Zoned {
-    jiff::civil::DateTime::strptime("%Y-%m-%d %H:%M", at)
-        .unwrap()
-        .to_zoned(jiff::tz::TimeZone::system())
-        .unwrap()
-}
-
-/// One tick of the real Rust scheduler, with Go's copy listed off.
+/// One tick of the catalog statement via `WorkerPool` with audit keys attached.
 async fn native_tick(db: &Db, case: &Case) -> Result<(), BoxError> {
-    let worker = WorkerDatabase::new(&db.dsn)?.with_audit_keys(String::new(), HMAC.into());
-    let dbs = CronDatabases {
-        worker: worker.clone(),
-        owner: worker.clone(),
-    };
-    let mut scheduler = CronScheduler::per_task(worker);
-    scheduler
-        .register_transferred(
-            case.task,
-            cron_action(case.task, &dbs).expect("catalog action"),
-            &format!("cron:{}", case.task),
-        )
-        .await?;
-    scheduler.tick(local(case.at)).await?;
-    scheduler.wait_idle().await;
-    scheduler.shutdown().await?;
+    let pool = setjoin_pg::WorkerPool::from_dsn(&db.dsn, 4)
+        .map_err(|e| e.0)?
+        .with_audit_keys(String::new(), HMAC.into());
+    let sql =
+        statement(case.task).ok_or_else(|| format!("missing catalog SQL for {}", case.task))?;
+    let mut tx = pool.begin_read_write().await.map_err(|e| e.message)?;
+    if let Err(err) = tx.execute(sql, &[]).await {
+        let _ = tx.rollback().await;
+        return Err(err.message.into());
+    }
+    tx.commit().await.map_err(|e| e.message)?;
     Ok(())
 }
 

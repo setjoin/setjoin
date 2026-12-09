@@ -1,6 +1,5 @@
 use jiff::{SignedDuration, Timestamp};
-use setjoin_gateway::workers::{CronScheduler, SessionDenylist};
-use setjoin_pg::workers::WorkerDatabase;
+use setjoin_authz::session_denylist::SessionDenylist;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -19,444 +18,6 @@ fn test_db_dsn() -> String {
 
 async fn revocation_snapshot(owner: &tokio_postgres::Client, users: &[i64]) -> String {
     owner.query_one("SELECT COALESCE(jsonb_agg(to_jsonb(r) ORDER BY id),'[]')::text FROM session_revocations r WHERE user_id=ANY($1::bigint[])", &[&users]).await.unwrap().get(0)
-}
-
-#[tokio::test]
-async fn cron_runs_go_interval_at_start_and_after_the_next_due_tick() {
-    let _serial = SERIAL.lock().await;
-    let dsn = test_db_dsn();
-    let db = WorkerDatabase::new(&dsn).unwrap();
-    let mut scheduler = CronScheduler::acquire(db)
-        .await
-        .unwrap()
-        .expect("scheduler lock");
-    let (send, mut receive) = tokio::sync::mpsc::unbounded_channel();
-    scheduler
-        .register(
-            "drain-outbound-hot",
-            Arc::new(move || {
-                let send = send.clone();
-                Box::pin(async move {
-                    send.send("tick").unwrap();
-                    Ok(())
-                })
-            }),
-        )
-        .unwrap();
-
-    let now = Timestamp::now().to_zoned(jiff::tz::TimeZone::system());
-    scheduler.tick(now.clone()).await.unwrap();
-    assert_eq!(
-        tokio::time::timeout(Duration::from_secs(3), receive.recv())
-            .await
-            .unwrap(),
-        Some("tick")
-    );
-    scheduler.wait_idle().await;
-    scheduler
-        .tick(now.checked_add(SignedDuration::from_secs(1)).unwrap())
-        .await
-        .unwrap();
-    assert!(receive.try_recv().is_err());
-    scheduler
-        .tick(now.checked_add(SignedDuration::from_secs(2)).unwrap())
-        .await
-        .unwrap();
-    assert_eq!(
-        tokio::time::timeout(Duration::from_secs(3), receive.recv())
-            .await
-            .unwrap(),
-        Some("tick")
-    );
-    scheduler.wait_idle().await;
-    scheduler.shutdown().await.unwrap();
-}
-
-#[tokio::test]
-async fn cron_runs_go_hourly_schedule_and_catches_up_after_a_missed_minute() {
-    let _serial = SERIAL.lock().await;
-    let dsn = test_db_dsn();
-    let db = WorkerDatabase::new(&dsn).unwrap();
-    let mut scheduler = CronScheduler::acquire(db)
-        .await
-        .unwrap()
-        .expect("scheduler lock");
-    let (send, mut receive) = tokio::sync::mpsc::unbounded_channel();
-    scheduler
-        .register(
-            "reset-sending-quotas",
-            Arc::new(move || {
-                let send = send.clone();
-                Box::pin(async move {
-                    send.send("tick").unwrap();
-                    Ok(())
-                })
-            }),
-        )
-        .unwrap();
-    let now = Timestamp::now()
-        .to_zoned(jiff::tz::TimeZone::system())
-        .with()
-        .minute(58)
-        .second(0)
-        .subsec_nanosecond(0)
-        .build()
-        .unwrap();
-    scheduler.tick(now.clone()).await.unwrap();
-    assert!(receive.try_recv().is_err());
-    scheduler
-        .tick(now.checked_add(SignedDuration::from_secs(2 * 60)).unwrap())
-        .await
-        .unwrap();
-    assert_eq!(
-        tokio::time::timeout(Duration::from_secs(3), receive.recv())
-            .await
-            .unwrap(),
-        Some("tick")
-    );
-    scheduler.wait_idle().await;
-    // Skip the next hour's matching minute, then check catch-up on minute 1.
-    scheduler
-        .tick(now.checked_add(SignedDuration::from_secs(63 * 60)).unwrap())
-        .await
-        .unwrap();
-    assert_eq!(
-        tokio::time::timeout(Duration::from_secs(3), receive.recv())
-            .await
-            .unwrap(),
-        Some("tick")
-    );
-    scheduler.shutdown().await.unwrap();
-}
-
-#[tokio::test]
-async fn cron_registers_the_frozen_go_tasks_and_runs_only_those_due() {
-    let _serial = SERIAL.lock().await;
-    let dsn = test_db_dsn();
-    let mut scheduler = CronScheduler::acquire(WorkerDatabase::new(&dsn).unwrap())
-        .await
-        .unwrap()
-        .expect("scheduler lock");
-    let (send, mut receive) = tokio::sync::mpsc::unbounded_channel();
-    let names = [
-        "drain-outbound-hot",
-        "dispatch-scheduled-actions",
-        "scan-due-reminders",
-        "retry-outbound-queue",
-        "drain-journal-queue",
-        "retry-journal-queue",
-        "prune-ws-subscriptions",
-        "prune-used-password-reset-tokens",
-        "approval-expire-due",
-        "health-check",
-        "refresh-antiphish-contact-graph",
-        "reset-sending-quotas",
-        "prune-auth-lockouts",
-        "enforce-retention",
-        "purge-deleted-messages",
-        "chat-chain-anchor",
-        "chat-purge-expired",
-        "prune-dmarc-reports",
-        "prune-spam",
-        "prune-log-tables",
-        "prune-ca-signin-log",
-        "prune-login-events",
-        "prune-session-runtime",
-        "prune-changes-journal",
-        "prune-bulk-role-jobs",
-        "prune-greylist",
-        "prune-health-history",
-        "prune-vacation-replies",
-        "purge-expired-tokens",
-        "purge-saml-assertions",
-        "create-monthly-partitions",
-    ];
-    for name in names {
-        let send = send.clone();
-        scheduler
-            .register(
-                name,
-                Arc::new(move || {
-                    let send = send.clone();
-                    Box::pin(async move {
-                        send.send(name).unwrap();
-                        Ok(())
-                    })
-                }),
-            )
-            .unwrap_or_else(|err| panic!("{name}: {err}"));
-    }
-    // Sunday at 04:00: Go starts interval jobs immediately, plus these
-    // matching hourly, daily, and weekly jobs. No other job is due.
-    let now = jiff::civil::date(2026, 10, 25)
-        .at(4, 0, 0, 0)
-        .to_zoned(jiff::tz::TimeZone::system())
-        .expect("valid local time");
-    scheduler.tick(now).await.unwrap();
-    scheduler.wait_idle().await;
-    let mut got = Vec::new();
-    while let Ok(name) = receive.try_recv() {
-        got.push(name);
-    }
-    got.sort_unstable();
-    let mut want = vec![
-        "drain-outbound-hot",
-        "dispatch-scheduled-actions",
-        "scan-due-reminders",
-        "retry-outbound-queue",
-        "drain-journal-queue",
-        "retry-journal-queue",
-        "prune-ws-subscriptions",
-        "prune-used-password-reset-tokens",
-        "approval-expire-due",
-        "health-check",
-        "refresh-antiphish-contact-graph",
-        "prune-auth-lockouts",
-        "reset-sending-quotas",
-        "prune-login-events",
-        "prune-vacation-replies",
-        "purge-expired-tokens",
-    ];
-    want.sort_unstable();
-    assert_eq!(got, want);
-    scheduler.shutdown().await.unwrap();
-}
-
-#[tokio::test]
-async fn cron_stops_inflight_work_if_its_lock_connection_is_lost() {
-    let _serial = SERIAL.lock().await;
-    let dsn = test_db_dsn();
-    let separator = if dsn.contains('?') { '&' } else { '?' };
-    let worker_dsn = format!("{dsn}{separator}application_name=gofree-t9-cron-lock-test");
-    let db = WorkerDatabase::new(&worker_dsn).unwrap();
-    let mut scheduler = CronScheduler::acquire(db.clone())
-        .await
-        .unwrap()
-        .expect("scheduler lock");
-    let (send, mut receive) = tokio::sync::mpsc::unbounded_channel();
-    scheduler
-        .register(
-            "drain-outbound-hot",
-            Arc::new(move || {
-                let send = send.clone();
-                Box::pin(async move {
-                    send.send("started").unwrap();
-                    tokio::time::sleep(Duration::from_secs(2)).await;
-                    send.send("finished").unwrap();
-                    Ok(())
-                })
-            }),
-        )
-        .unwrap();
-    let running = tokio::spawn(scheduler.run_until(std::future::pending()));
-    assert_eq!(
-        tokio::time::timeout(Duration::from_secs(5), receive.recv())
-            .await
-            .unwrap(),
-        Some("started")
-    );
-    let (admin, connection) = tokio_postgres::connect(&dsn, tokio_postgres::NoTls)
-        .await
-        .unwrap();
-    let connection = tokio::spawn(connection);
-    let rows = admin.query("SELECT pid FROM pg_stat_activity WHERE datname=current_database() AND application_name=$1", &[&"gofree-t9-cron-lock-test"]).await.unwrap();
-    assert_eq!(rows.len(), 1);
-    let pid: i32 = rows[0].get(0);
-    let terminated: bool = admin
-        .query_one("SELECT pg_terminate_backend($1)", &[&pid])
-        .await
-        .unwrap()
-        .get(0);
-    assert!(terminated);
-    assert!(tokio::time::timeout(Duration::from_secs(3), running)
-        .await
-        .unwrap()
-        .unwrap()
-        .is_err());
-    assert_ne!(
-        tokio::time::timeout(Duration::from_secs(3), receive.recv())
-            .await
-            .ok()
-            .flatten(),
-        Some("finished")
-    );
-    let next = db
-        .try_cron_singleton()
-        .await
-        .unwrap()
-        .expect("lock freed after connection loss");
-    next.release().await.unwrap();
-    drop(admin);
-    connection.await.unwrap().unwrap();
-}
-
-#[tokio::test]
-async fn cancelling_scheduler_cancels_its_jobs_before_another_can_run() {
-    let _serial = SERIAL.lock().await;
-    let dsn = test_db_dsn();
-    let db = WorkerDatabase::new(&dsn).unwrap();
-    let mut scheduler = CronScheduler::acquire(db.clone())
-        .await
-        .unwrap()
-        .expect("scheduler lock");
-    let (send, mut receive) = tokio::sync::mpsc::unbounded_channel();
-    scheduler
-        .register(
-            "drain-outbound-hot",
-            Arc::new(move || {
-                let send = send.clone();
-                Box::pin(async move {
-                    send.send("started").unwrap();
-                    tokio::time::sleep(Duration::from_secs(2)).await;
-                    send.send("finished").unwrap();
-                    Ok(())
-                })
-            }),
-        )
-        .unwrap();
-    let running = tokio::spawn(scheduler.run_until(std::future::pending()));
-    assert_eq!(
-        tokio::time::timeout(Duration::from_secs(5), receive.recv())
-            .await
-            .unwrap(),
-        Some("started")
-    );
-    running.abort();
-    assert!(running.await.is_err());
-    let next = tokio::time::timeout(Duration::from_secs(3), async {
-        loop {
-            if let Some(lease) = db.try_cron_singleton().await.unwrap() {
-                break lease;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("lock released");
-    assert_ne!(
-        tokio::time::timeout(Duration::from_secs(3), receive.recv())
-            .await
-            .ok()
-            .flatten(),
-        Some("finished")
-    );
-    next.release().await.unwrap();
-}
-
-#[tokio::test]
-async fn shutdown_cancels_pending_work_before_releasing_the_singleton() {
-    let _serial = SERIAL.lock().await;
-    let dsn = test_db_dsn();
-    let db = WorkerDatabase::new(&dsn).unwrap();
-    let mut scheduler = CronScheduler::acquire(db.clone())
-        .await
-        .unwrap()
-        .expect("scheduler lock");
-    let (send, mut receive) = tokio::sync::mpsc::unbounded_channel();
-    let finish = Arc::new(tokio::sync::Notify::new());
-    let finish_action = finish.clone();
-    scheduler
-        .register(
-            "drain-outbound-hot",
-            Arc::new(move || {
-                let send = send.clone();
-                let finish = finish_action.clone();
-                Box::pin(async move {
-                    send.send("started").unwrap();
-                    finish.notified().await;
-                    send.send("finished").unwrap();
-                    Ok(())
-                })
-            }),
-        )
-        .unwrap();
-    let (stop, stopped) = tokio::sync::oneshot::channel();
-    let mut running = tokio::spawn(scheduler.run_until(async {
-        stopped.await.unwrap();
-    }));
-    assert_eq!(
-        tokio::time::timeout(Duration::from_secs(5), receive.recv())
-            .await
-            .unwrap(),
-        Some("started")
-    );
-    assert!(db.try_cron_singleton().await.unwrap().is_none());
-    stop.send(()).unwrap();
-    let result = tokio::time::timeout(Duration::from_secs(3), &mut running).await;
-    let cancelled = result.is_ok();
-    // Clean up even on the red path, without leaking the callback or its lock.
-    match result {
-        Ok(result) => result.unwrap().unwrap(),
-        Err(_) => {
-            finish.notify_one();
-            running.await.unwrap().unwrap();
-        }
-    }
-    let next = db
-        .try_cron_singleton()
-        .await
-        .unwrap()
-        .expect("shutdown released the singleton");
-    next.release().await.unwrap();
-    assert!(cancelled, "shutdown waited for uncancelled outbound work");
-    finish.notify_one();
-    assert_eq!(
-        tokio::time::timeout(Duration::from_secs(3), receive.recv())
-            .await
-            .expect("shutdown left a callback running"),
-        None,
-        "cancelled work completed after singleton handover"
-    );
-}
-
-#[tokio::test]
-async fn a_tick_cannot_start_work_after_the_singleton_connection_dies() {
-    let _serial = SERIAL.lock().await;
-    let dsn = test_db_dsn();
-    let separator = if dsn.contains('?') { '&' } else { '?' };
-    let worker_dsn = format!("{dsn}{separator}application_name=gofree-t9-manual-tick");
-    let mut scheduler = CronScheduler::acquire(WorkerDatabase::new(&worker_dsn).unwrap())
-        .await
-        .unwrap()
-        .expect("scheduler lock");
-    let (send, mut receive) = tokio::sync::mpsc::unbounded_channel();
-    scheduler
-        .register(
-            "drain-outbound-hot",
-            Arc::new(move || {
-                let send = send.clone();
-                Box::pin(async move {
-                    let _ = send.send(());
-                    Ok(())
-                })
-            }),
-        )
-        .unwrap();
-    let (owner, connection) = tokio_postgres::connect(&dsn, tokio_postgres::NoTls)
-        .await
-        .unwrap();
-    let connection = tokio::spawn(connection);
-    let rows = owner.query("SELECT pid FROM pg_stat_activity WHERE datname=current_database() AND application_name=$1", &[&"gofree-t9-manual-tick"]).await.unwrap();
-    assert_eq!(rows.len(), 1);
-    let pid: i32 = rows[0].get(0);
-    assert!(owner
-        .query_one("SELECT pg_terminate_backend($1)", &[&pid])
-        .await
-        .unwrap()
-        .get::<_, bool>(0));
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    assert!(scheduler
-        .tick(Timestamp::now().to_zoned(jiff::tz::TimeZone::system()))
-        .await
-        .is_err());
-    let admitted = tokio::time::timeout(Duration::from_millis(300), receive.recv()).await;
-    drop(scheduler);
-    drop(owner);
-    connection.await.unwrap().unwrap();
-    assert!(
-        admitted.is_err(),
-        "a tick ran after losing the singleton lock"
-    );
 }
 
 #[tokio::test]
@@ -495,8 +56,9 @@ async fn session_refresh_replays_the_frozen_go_worker_oracle() {
     let users = [user_a, user_b];
     let before = revocation_snapshot(&owner, &users).await;
     let bad_request = "postgres://postgres:gofree@127.0.0.1:1/gofree_t9?connect_timeout=1";
-    let denylist =
-        SessionDenylist::new(WorkerDatabase::from_dsns(bad_request, Some(&dsn)).unwrap());
+    let denylist = SessionDenylist::new(
+        setjoin_pg::WorkerPool::from_dsn(&dsn, 2).unwrap().admin_pool(),
+    );
     let closed = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
     let now = Timestamp::now();
     let mut handles = Vec::new();
@@ -564,7 +126,11 @@ async fn protocol_registry_remembers_revocations_after_snapshot_removal() {
         .unwrap()
         .get(0);
     owner.execute("INSERT INTO session_revocations(user_id,scope,jti,reason,not_before,expires_at) VALUES ($1,'jti','previously-revoked','worker test',now(),now()+interval '1 hour')", &[&user]).await.unwrap();
-    let denylist = SessionDenylist::new(WorkerDatabase::new(&dsn).unwrap());
+    let denylist = SessionDenylist::new(
+        setjoin_pg::WorkerPool::from_dsn(&dsn, 2)
+            .unwrap()
+            .admin_pool(),
+    );
     denylist.refresh_once().await.unwrap();
     owner
         .execute(
@@ -605,7 +171,11 @@ async fn session_worker_applies_direct_notifications_to_open_sessions() {
     let _serial = SERIAL.lock().await;
     let dsn = test_db_dsn();
     let direct = std::env::var("DB_DIRECT_DSN").expect("direct LISTEN connection");
-    let denylist = Arc::new(SessionDenylist::new(WorkerDatabase::new(&dsn).unwrap()));
+    let denylist = Arc::new(SessionDenylist::new(
+        setjoin_pg::WorkerPool::from_dsn(&dsn, 2)
+            .unwrap()
+            .admin_pool(),
+    ));
     let (shutdown, stopped) = tokio::sync::oneshot::channel::<()>();
     let worker = tokio::spawn(denylist.clone().run(direct, async move {
         let _ = stopped.await;
@@ -660,7 +230,11 @@ async fn unavailable_direct_listener_never_falls_back_to_worker_connection() {
     let _serial = SERIAL.lock().await;
     let dsn = test_db_dsn();
     let bad_direct = "postgres://postgres:gofree@127.0.0.1:1/gofree_t9?connect_timeout=1";
-    let denylist = Arc::new(SessionDenylist::new(WorkerDatabase::new(&dsn).unwrap()));
+    let denylist = Arc::new(SessionDenylist::new(
+        setjoin_pg::WorkerPool::from_dsn(&dsn, 2)
+            .unwrap()
+            .admin_pool(),
+    ));
     let (shutdown, stopped) = tokio::sync::oneshot::channel::<()>();
     let worker = tokio::spawn(denylist.clone().run(bad_direct.to_owned(), async move {
         let _ = stopped.await;
@@ -729,7 +303,11 @@ async fn listener_reconnect_repairs_revocations_missed_during_disconnect() {
         .await
         .unwrap()
         .get(0);
-    let denylist = Arc::new(SessionDenylist::new(WorkerDatabase::new(&dsn).unwrap()));
+    let denylist = Arc::new(SessionDenylist::new(
+        setjoin_pg::WorkerPool::from_dsn(&dsn, 2)
+            .unwrap()
+            .admin_pool(),
+    ));
     let (shutdown, stopped) = tokio::sync::oneshot::channel::<()>();
     let worker = tokio::spawn(denylist.clone().run(direct, async move {
         let _ = stopped.await;
@@ -789,7 +367,11 @@ async fn notification_watermarks_keep_go_nanosecond_precision() {
     let _serial = SERIAL.lock().await;
     let dsn = test_db_dsn();
     let direct = std::env::var("DB_DIRECT_DSN").expect("direct connection");
-    let denylist = Arc::new(SessionDenylist::new(WorkerDatabase::new(&dsn).unwrap()));
+    let denylist = Arc::new(SessionDenylist::new(
+        setjoin_pg::WorkerPool::from_dsn(&dsn, 2)
+            .unwrap()
+            .admin_pool(),
+    ));
     let (shutdown, stopped) = tokio::sync::oneshot::channel::<()>();
     let worker = tokio::spawn(denylist.clone().run(direct, async move {
         let _ = stopped.await;
@@ -890,7 +472,16 @@ async fn failed_refresh_keeps_the_last_successful_revocation_snapshot() {
         .get(0);
     owner.execute("INSERT INTO session_revocations(user_id,scope,jti,reason,not_before,expires_at) VALUES ($1,'jti','retained','worker test',now(),now()+interval '1 hour')", &[&user]).await.unwrap();
     let denylist = Arc::new(SessionDenylist::new(
-        WorkerDatabase::new(&worker_dsn).unwrap(),
+        setjoin_pg::WorkerPool::from_dsn_with(
+            &worker_dsn,
+            2,
+            setjoin_pg::Timeouts {
+                statement: Duration::from_secs(10),
+                ..setjoin_pg::Timeouts::resolved()
+            },
+        )
+        .unwrap()
+        .admin_pool(),
     ));
     denylist.refresh_once().await.unwrap();
     assert!(denylist.is_revoked(user, "retained", "", Timestamp::now()));

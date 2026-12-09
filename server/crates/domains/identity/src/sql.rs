@@ -138,7 +138,7 @@ pub const IDENTITY_LINKS_L69: SqlContract = SqlContract {
     sql: "SELECT l.id::text,s.kind,s.display_name,l.state,to_char(l.last_seen_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US') FROM user_identity_links l JOIN identity_sources s ON s.id=l.source_id WHERE l.user_id=$1 AND 'authenticate'=ANY(l.purposes) ORDER BY s.kind,s.display_name,l.id LIMIT 8",
     params: &[Type::INT8],
     columns: &[ColumnSpec::unnamed(Type::TEXT), ColumnSpec::unnamed(Type::TEXT), ColumnSpec::unnamed(Type::TEXT), ColumnSpec::unnamed(Type::TEXT), ColumnSpec::unnamed(Type::TEXT)],
-    scope: SqlScope::UserScoped,
+    scope: SqlScope::WorkerBypass,
     rls_check: RlsCheck::PrepareAndExplain,
     audit: SqlAuditPosture::Standard,
 };

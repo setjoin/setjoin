@@ -4,13 +4,14 @@ use crate::{Body, BoxFuture, Intercept, RequestContext};
 use hyper::{Method, Request, Response};
 use setjoin_authz::token::KeySource;
 use setjoin_devices::offline;
-use setjoin_pg::{CommandOutcome, Rejection, ScopedExecutor, StatementFailure};
+use setjoin_pg::{AppPool, CommandOutcome, Rejection, StatementFailure, WorkerPool};
 use std::sync::Arc;
 pub struct OfflineRoute<K: KeySource + 'static> {
-    pub exec: ScopedExecutor,
-    pub worker: ScopedExecutor,
+    pub exec: AppPool,
+    pub worker: WorkerPool,
     pub keys: Arc<K>,
     pub issuer: String,
+    pub tx_factory: setjoin_authz::principals::TxFactory,
 }
 #[derive(Clone, Copy)]
 enum Action {
@@ -181,11 +182,12 @@ impl<K: KeySource + 'static> Intercept for OfflineRoute<K> {
         })
     }
     fn handle(&self, mut r: Request<Body>, c: RequestContext) -> BoxFuture<Response<Body>> {
-        let (exec, worker, keys, issuer) = (
+        let (exec, worker, keys, issuer, factory) = (
             self.exec.clone(),
             self.worker.clone(),
             self.keys.clone(),
             self.issuer.clone(),
+            self.tx_factory.clone(),
         );
         Box::pin(async move {
             let what = action(r.method(), r.uri().path()).expect("matched route");
@@ -194,11 +196,6 @@ impl<K: KeySource + 'static> Intercept for OfflineRoute<K> {
             let auth = match verdict {
                 Ok(auth) => auth,
                 Err(refusal) => return crate::deny::answer(refusal, r, &c).await,
-            };
-            let Some(factory) =
-                crate::policy_composition::tx_factory_from_executors(&exec, Some(&worker))
-            else {
-                return bare(503, "service unavailable", &c, "");
             };
             let Some(operation) = crate::jmap::random() else {
                 return bare(503, "service unavailable", &c, "");
@@ -338,31 +335,24 @@ impl<K: KeySource + 'static> Intercept for OfflineRoute<K> {
                 }
                 Action::Size => {
                     let uid = user.user().get();
-                    match worker.try_worker_pool() {
-                        Some(wp) => match wp.begin_repeatable_read_only().await {
-                            Ok(mut tx) => {
-                                let res = tx
-                                    .query_contract(&setjoin_devices::sql::OFFLINE_SIZE, &[&uid])
-                                    .await
-                                    .and_then(|rows| {
-                                        rows.first()
-                                            .ok_or_else(|| StatementFailure {
-                                                sqlstate: None,
-                                                hint: None,
-                                                message: "invalid devices result".into(),
-                                            })
-                                            .and_then(offline::format_size_buckets)
-                                    });
-                                let _ = tx.rollback().await;
-                                res
-                            }
-                            Err(e) => Err(e),
-                        },
-                        None => Err(StatementFailure {
-                            sqlstate: None,
-                            hint: None,
-                            message: "worker pool unavailable".into(),
-                        }),
+                    match worker.begin_repeatable_read_only().await {
+                        Ok(mut tx) => {
+                            let res = tx
+                                .query_contract(&setjoin_devices::sql::OFFLINE_SIZE, &[&uid])
+                                .await
+                                .and_then(|rows| {
+                                    rows.first()
+                                        .ok_or_else(|| StatementFailure {
+                                            sqlstate: None,
+                                            hint: None,
+                                            message: "invalid devices result".into(),
+                                        })
+                                        .and_then(offline::format_size_buckets)
+                                });
+                            let _ = tx.rollback().await;
+                            res
+                        }
+                        Err(e) => Err(e),
                     }
                 }
                 Action::Ack => {

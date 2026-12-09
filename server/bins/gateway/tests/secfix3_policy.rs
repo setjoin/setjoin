@@ -6,7 +6,6 @@ use setjoin_conformance::{
     fixture,
     harness::{BoxError, Db},
 };
-use setjoin_pg::ScopedExecutor;
 
 // The tests share one schema, fixed ids and priorities: libtest's threads take turns.
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -17,7 +16,7 @@ async fn faulted(db: &Db, owner: &tokio_postgres::Client) -> Result<Engine, BoxE
     let sep = if app.contains('?') { "&" } else { "?" };
     let dsn = format!("{app}{sep}options=-csearch_path%3D{SCHEMA}%2Cpublic");
     Ok(Engine::new(
-        ScopedExecutor::from_dsn(&dsn, 2).map_err(|e| e.0)?,
+        setjoin_pg::AppPool::from_dsn(&dsn, 2).map_err(|e| e.to_string())?,
     ))
 }
 async fn break_table(owner: &tokio_postgres::Client, table: &str) -> Result<(), BoxError> {

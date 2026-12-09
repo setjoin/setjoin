@@ -459,7 +459,10 @@ mod tests {
             Some(b"First".as_slice())
         );
         assert_eq!(h_dup, h_clean);
-        assert_eq!(features(with_dup, feature_key(8)), features(without_dup, feature_key(8)));
+        assert_eq!(
+            features(with_dup, feature_key(8)),
+            features(without_dup, feature_key(8))
+        );
 
         // Non-duplicate continuation still folds onto its own header.
         let folded_first = b"Subject: First\r\n\tcontinued\r\nSubject: SECOND\r\n\tignored\r\n\r\n";

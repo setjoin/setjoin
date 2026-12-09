@@ -17,7 +17,7 @@ use peers::{FakeS3, PushPeer};
 use serde_json::{json, Map, Value};
 use setjoin_conformance::harness::Db;
 use setjoin_gateway::push_drain::{GuestDigest, PushIntentDrain};
-use setjoin_pg::workers::WorkerDatabase;
+use setjoin_pg::WorkerPool;
 use std::{collections::BTreeMap, sync::Arc};
 use tokio_postgres::{Client, SimpleQueryMessage};
 
@@ -415,7 +415,7 @@ async fn run_case(
         let (providers, _) = setjoin_push::build();
         let store = setjoin_gateway::recovery_worker::S3Store::from_env()?;
         let worker = PushIntentDrain::new(
-            WorkerDatabase::new(&db.dsn)?.with_audit_keys(KEY.into(), HMAC.into()),
+            WorkerPool::from_dsn(&db.dsn, 2)?.with_audit_keys(KEY.into(), HMAC.into()),
             providers,
             Some(GuestDigest {
                 store: Arc::new(store),

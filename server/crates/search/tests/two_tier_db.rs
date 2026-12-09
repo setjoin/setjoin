@@ -19,7 +19,7 @@ use setjoin_authz::policy_gate::{GateCredential, GateRequest, PolicyGate, Protoc
 use setjoin_authz::principals::TxFactory;
 use setjoin_authz::token::KeySource;
 use setjoin_conformance::db_gate::{resolve as resolve_db_gate, DbGate};
-use setjoin_pg::{AppPool, ScopedExecutor};
+use setjoin_pg::AppPool;
 use setjoin_search::{
     execute_overfetch_page, probe_pg_capabilities_client, reauthorize_chat_candidates,
     reauthorize_drive_candidates, reauthorize_mail_candidates, tier1_chat_candidates,
@@ -602,11 +602,9 @@ async fn live_db_two_tier_security_isolation_xinchuang_and_pg_dump_exclusion() {
         .expect("kp");
     let vk = setjoin_authz::es256::VerifyingKey::from_sec1(kp.public_key().as_ref()).expect("vk");
     let app_pool = AppPool::from_dsn(&app_dsn, 4).expect("AppPool as setjoin_app");
-    let app_exec = ScopedExecutor::from_dsn(&app_dsn, 4).expect("ScopedExecutor as setjoin_app");
     let factory = TxFactory::new(app_pool);
     let keys = Arc::new(TestKeys(vk));
-    let gate = PolicyGate::new(app_exec, keys, ISSUER)
-        .with_tx_factory(factory.clone())
+    let gate = PolicyGate::from_tx_factory(factory.clone(), keys, ISSUER)
         .with_denylist(crate::loaded_denylist(&worker_dsn).await);
     let now_s = Timestamp::now().as_second();
     let header = URL_SAFE_NO_PAD.encode(r#"{"alg":"ES256","typ":"JWT","kid":"es256-test"}"#);
@@ -638,7 +636,7 @@ async fn live_db_two_tier_security_isolation_xinchuang_and_pg_dump_exclusion() {
             method: "GET",
             path: "/api/search",
             headers: None,
-            body: &[],
+            body: Some(&[]),
             tls_active: true,
             require_tls: false,
             production: false,

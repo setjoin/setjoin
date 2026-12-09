@@ -31,3 +31,6 @@ mod socket_activation;
 mod split_remote_auth;
 #[path = "workers_standalone.rs"]
 mod workers_standalone;
+
+#[path = "in_process_boot.rs"]
+mod in_process_boot;

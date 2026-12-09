@@ -2,14 +2,22 @@
 #![forbid(unsafe_code)]
 pub mod model;
 use model::{Model, SIZE};
-use setjoin_pg::{workers::WorkerDatabase, Type};
 use std::{
     collections::HashMap,
+    future::Future,
+    pin::Pin,
     sync::{
         atomic::{AtomicI64, Ordering},
         Arc, LazyLock,
     },
 };
+
+pub trait SpamModelDb: Send + Sync {
+    fn load_model<'a>(
+        &'a self,
+        user: i64,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<(Vec<u8>, bool)>, String>> + Send + 'a>>;
+}
 
 const RESIDENT_BYTES: i64 = 8 + SIZE as i64 * 24;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -43,11 +51,11 @@ pub fn process_stats() -> Arc<Stats> {
     STATS.clone()
 }
 pub struct Store {
-    db: WorkerDatabase,
+    db: Arc<dyn SpamModelDb>,
     stats: Arc<Stats>,
 }
 impl Store {
-    pub fn new(db: WorkerDatabase) -> Self {
+    pub fn new(db: Arc<dyn SpamModelDb>) -> Self {
         Self {
             db,
             stats: Arc::new(Stats::default()),
@@ -68,20 +76,12 @@ impl Store {
         }
     }
     async fn load(&self, user: i64) -> Result<Model, String> {
-        let connection = self.db.connect().await.map_err(|e| e.to_string())?;
-        let rows = connection
-            .query(
-                "SELECT model_bytes,disabled FROM user_spam_model WHERE user_id=$1",
-                &[(&user, Type::INT8)],
-            )
-            .await?;
-        let Some(row) = rows.first() else {
+        let Some((bytes, disabled)) = self.db.load_model(user).await? else {
             return Ok(Model::new(user));
         };
-        if row.get::<_, bool>(1) {
+        if disabled {
             return Err("spam scoring disabled".into());
         }
-        let bytes: Vec<u8> = row.get(0);
         if bytes.is_empty() {
             return Ok(Model::new(user));
         }
@@ -148,11 +148,21 @@ mod tests {
     use super::*;
     use std::future::Future;
 
+    struct DummyDb;
+    impl SpamModelDb for DummyDb {
+        fn load_model<'a>(
+            &'a self,
+            _user: i64,
+        ) -> Pin<Box<dyn Future<Output = Result<Option<(Vec<u8>, bool)>, String>> + Send + 'a>>
+        {
+            Box::pin(async { Ok(None) })
+        }
+    }
+
     #[test]
     fn batch_stats_tracks_hits_and_multi_model_release() {
-        let db = WorkerDatabase::new("postgres://postgres@127.0.0.1:1/unused").unwrap();
         let stats = Arc::new(Stats::default());
-        let store = Arc::new(Store::new(db).with_stats(stats.clone()));
+        let store = Arc::new(Store::new(Arc::new(DummyDb)).with_stats(stats.clone()));
         let mut batch = store.batch();
 
         // Simulate loading 3 distinct models into the batch.

@@ -8,7 +8,7 @@ use http_body_util::{BodyExt, Full, Limited};
 use hyper::{body::Incoming, header, Method, Request, Response, StatusCode};
 use serde_json::{json, Map, Value};
 use setjoin_backup::{restore, store::Store};
-use setjoin_pg::workers::{WorkerConnection, WorkerDatabase};
+use setjoin_pg::WorkerPool;
 use std::{
     os::unix::fs::{FileTypeExt, PermissionsExt},
     path::{Path, PathBuf},
@@ -25,7 +25,7 @@ const BODY_LIMIT: usize = 1 << 20;
 const FINALIZE_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub struct Control {
-    pub db: WorkerDatabase,
+    pub pool: WorkerPool,
     /// The primary blob store restore writes to; `None` answers 503 like Go's nil driver.
     pub primary: Option<Store>,
     pub token: String,
@@ -305,15 +305,8 @@ impl Control {
                 "Invalid restore configuration. Check the required fields.",
             );
         }
-        let conn = match self.db.connect().await {
-            Ok(conn) => conn,
-            Err(e) => {
-                eprintln!("setjoin-gateway: restore: database unavailable: {e}");
-                return problem(500, "internal error");
-            }
-        };
         // A restore or preflight must never run against a populated system.
-        match restore::user_count(&conn).await {
+        match restore::user_count(&self.pool).await {
             Err(e) => {
                 eprintln!("setjoin-gateway: restore: user count check failed: {e}");
                 return problem(500, "internal error");
@@ -339,13 +332,13 @@ impl Control {
             }
         };
         if preflight {
-            self.preflight(&conn, &backup).await
+            self.preflight(&backup).await
         } else {
-            self.restore(&conn, primary, &backup, &request).await
+            self.restore(primary, &backup, &request).await
         }
     }
 
-    async fn preflight(&self, conn: &WorkerConnection, backup: &Store) -> Resp {
+    async fn preflight(&self, backup: &Store) -> Resp {
         let manifest = match restore::download_manifest(backup).await {
             Ok(m) => m,
             Err(e) => {
@@ -353,7 +346,7 @@ impl Control {
                 return problem(400, "backup manifest missing or unreadable");
             }
         };
-        let domains = restore::domain_count(conn).await.unwrap_or(0);
+        let domains = restore::domain_count(&self.pool).await.unwrap_or(0);
         json_response(
             200,
             &json!({
@@ -368,14 +361,8 @@ impl Control {
         )
     }
 
-    async fn restore(
-        &self,
-        conn: &WorkerConnection,
-        primary: &Store,
-        backup: &Store,
-        request: &RestoreRequest,
-    ) -> Resp {
-        let job = match restore::start_job(conn, &request.kind).await {
+    async fn restore(&self, primary: &Store, backup: &Store, request: &RestoreRequest) -> Resp {
+        let job = match restore::start_job(&self.pool, &request.kind).await {
             Ok(id) => id,
             Err(e) => {
                 eprintln!("setjoin-gateway: restore: could not claim restore slot: {e}");
@@ -387,7 +374,7 @@ impl Control {
         let mut blobs = 0;
         let mut hard: Option<String> = None;
         if matches!(request.kind.as_str(), "config" | "full") {
-            match restore::restore_config(conn, backup).await {
+            match restore::restore_config(&self.pool, backup).await {
                 Ok(n) => keys = n,
                 Err(e) => hard = Some(format!("restore config: {e}")),
             }
@@ -407,20 +394,34 @@ impl Control {
                 let mut items = Vec::with_capacity(request.hashes.len());
                 for hash in &request.hashes {
                     let target_key = if restore::valid_hash(hash) {
-                        match conn
-                            .query(
-                                "SELECT minio_ref FROM public.blobs WHERE sha256 = $1",
-                                &[(&hash, setjoin_pg::Type::TEXT)],
-                            )
-                            .await
-                        {
-                            Ok(rows) => rows
-                                .first()
-                                .and_then(|r| r.try_get::<_, String>(0).ok())
-                                .map(|mref| {
-                                    setjoin_backup::worker::resolve_primary_source_key(hash, &mref)
-                                })
-                                .unwrap_or_else(|| format!("blobs/{hash}")),
+                        match self.pool.begin_repeatable_read_only().await {
+                            Ok(mut tx) => {
+                                let res = tx
+                                    .query(
+                                        "SELECT minio_ref FROM public.blobs WHERE sha256 = $1",
+                                        &[(&hash, setjoin_pg::Type::TEXT)],
+                                    )
+                                    .await;
+                                match res {
+                                    Ok(rows) => {
+                                        if let Err(e) = tx.commit().await {
+                                            eprintln!("setup-control: source reference read commit failed: {}", e.message);
+                                        }
+                                        rows.first()
+                                            .and_then(|r| r.try_get::<_, String>(0).ok())
+                                            .map(|mref| {
+                                                setjoin_backup::worker::resolve_primary_source_key(
+                                                    hash, &mref,
+                                                )
+                                            })
+                                            .unwrap_or_else(|| format!("blobs/{hash}"))
+                                    }
+                                    Err(_) => {
+                                        let _ = tx.rollback().await;
+                                        format!("blobs/{hash}")
+                                    }
+                                }
+                            }
                             Err(_) => format!("blobs/{hash}"),
                         }
                     } else {
@@ -444,7 +445,7 @@ impl Control {
         // Always release the slot and record the outcome, on a context that survives the caller.
         if let Ok(Err(e)) | Err(e) = tokio::time::timeout(
             FINALIZE_TIMEOUT,
-            restore::finish_job(conn, job, outcome.as_deref()),
+            restore::finish_job(&self.pool, job, outcome.as_deref()),
         )
         .await
         .map_err(|_| "finish timed out".to_string())

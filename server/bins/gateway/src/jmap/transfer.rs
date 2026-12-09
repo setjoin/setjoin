@@ -229,9 +229,7 @@ impl<K: KeySource> JmapCommands<K> {
         if authorized.context().mailbox_id() == 0 {
             return plain404(ctx, id);
         }
-        let Some(tx) = self.tx_factory() else {
-            return fail(500, "attachment transfer unavailable");
-        };
+        let tx = &self.tx_factory;
         let client_ip = ctx.identity.client_ip.to_string();
         let Ok(user) = tx.mint_user_from_authorized(authorized, &client_ip).await else {
             return fail(500, "attachment transfer unavailable");

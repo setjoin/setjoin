@@ -8,7 +8,7 @@ use crate::{Body, BoxFuture, Intercept, RequestContext};
 use hyper::{Method, Request, Response};
 use serde::de::{MapAccess, Visitor};
 use setjoin_authz::token::KeySource;
-use setjoin_pg::{CommandOutcome, ScopedExecutor};
+use setjoin_pg::{AppPool, CommandOutcome, WorkerPool};
 use setjoin_platform::terms::{self, Document, Done};
 use std::sync::Arc;
 
@@ -83,20 +83,22 @@ impl Env<'_> {
 }
 
 pub struct PlatformTermsRoute<K: KeySource + 'static> {
-    pub exec: ScopedExecutor,
+    pub exec: AppPool,
     /// The cross-tenant credential for the organization-wide counters (`DB_WORKER_DSN`);
     /// the request pool serves when none is installed.
-    pub worker: Option<ScopedExecutor>,
+    pub worker: Option<WorkerPool>,
     pub local_domain: String,
     pub resolver: setjoin_platform::dns::Resolver,
     /// Object storage for the brand logo.
     pub store: Option<Arc<crate::recovery_worker::S3Store>>,
     pub keys: Arc<K>,
     pub issuer: String,
+    tx_factory: setjoin_authz::principals::TxFactory,
 }
 
 impl<K: KeySource + 'static> PlatformTermsRoute<K> {
-    pub fn new(exec: ScopedExecutor, keys: Arc<K>, issuer: String) -> Self {
+    pub fn new(exec: AppPool, keys: Arc<K>, issuer: String) -> Self {
+        let tx_factory = setjoin_authz::principals::TxFactory::new(exec.clone());
         Self {
             exec,
             worker: None,
@@ -108,7 +110,12 @@ impl<K: KeySource + 'static> PlatformTermsRoute<K> {
                 .to_lowercase(),
             keys,
             issuer,
+            tx_factory,
         }
+    }
+    pub fn with_tx_factory(mut self, tx_factory: setjoin_authz::principals::TxFactory) -> Self {
+        self.tx_factory = tx_factory;
+        self
     }
     /// A fixed name server for DNS verification (tests); production reads `resolv.conf`.
     pub fn with_resolver(mut self, resolver: setjoin_platform::dns::Resolver) -> Self {
@@ -119,7 +126,8 @@ impl<K: KeySource + 'static> PlatformTermsRoute<K> {
         self.store = Some(store);
         self
     }
-    pub fn with_worker(mut self, worker: ScopedExecutor) -> Self {
+    pub fn with_worker(mut self, worker: WorkerPool) -> Self {
+        self.tx_factory = crate::routes::with_admin_worker(&self.tx_factory, &worker);
         self.worker = Some(worker);
         self
     }
@@ -289,15 +297,16 @@ pub(crate) fn pinned_score(pattern: &str, path: &str) -> bool {
 /// `{"initialized":true}` when a user appeared or that count failed, else
 /// `{"initialized":false}`.
 async fn setup_status(
-    worker: &ScopedExecutor,
+    worker: Option<&WorkerPool>,
+    exec: &AppPool,
     r: &Request<Body>,
     c: &RequestContext,
 ) -> Response<Body> {
-    if user_count(worker).await != Some(0) {
+    if user_count(worker, exec).await != Some(0) {
         return crate::catchall::not_found(r, c);
     }
     // `SetupStatus`: a failed count reads as initialized (fail closed), as does any user.
-    let initialized = user_count(worker).await != Some(0);
+    let initialized = user_count(worker, exec).await != Some(0);
     let id = crate::jmap::reply::request_id(
         r.headers().get("x-request-id"),
         crate::jmap::random().unwrap_or([0; 16]),
@@ -311,11 +320,18 @@ async fn setup_status(
 }
 
 /// `SELECT COUNT(*) FROM users`; `None` when the query fails.
-async fn user_count(worker: &ScopedExecutor) -> Option<i64> {
-    worker
-        .read("SELECT COUNT(*) FROM users", &[])
-        .await
-        .ok()
+async fn user_count(worker: Option<&WorkerPool>, exec: &AppPool) -> Option<i64> {
+    let rows = match worker {
+        Some(wp) => {
+            wp.run_read_only_pipelined(None, None, "SELECT COUNT(*) FROM users", &[])
+                .await
+        }
+        None => {
+            exec.run_public_read_pipelined("SELECT COUNT(*) FROM users", &[])
+                .await
+        }
+    };
+    rows.ok()
         .and_then(|rows| rows.first().and_then(|row| row.try_get::<_, i64>(0).ok()))
 }
 
@@ -379,14 +395,15 @@ impl<K: KeySource + 'static> Intercept for PlatformTermsRoute<K> {
     }
     fn handle(&self, mut r: Request<Body>, c: RequestContext) -> BoxFuture<Response<Body>> {
         let (exec, keys, issuer) = (self.exec.clone(), self.keys.clone(), self.issuer.clone());
-        let worker = self.worker.clone().unwrap_or_else(|| exec.clone());
+        let worker = self.worker.clone();
         let local_domain = self.local_domain.clone();
         let resolver = self.resolver.clone();
         let store = self.store.clone();
+        let factory = self.tx_factory.clone();
         Box::pin(async move {
             let what = action(r.method(), r.uri().path()).expect("matched route");
             if what == Action::SetupStatus {
-                return setup_status(&worker, &r, &c).await;
+                return setup_status(worker.as_ref(), &exec, &r, &c).await;
             }
             let verdict =
                 crate::deny::admit(&exec, &keys, &issuer, &r, crate::deny::Scope::Member).await;
@@ -398,11 +415,6 @@ impl<K: KeySource + 'static> Intercept for PlatformTermsRoute<K> {
                 return bare(503, "service unavailable", &c, "");
             };
             let id = crate::jmap::reply::request_id(r.headers().get("x-request-id"), operation);
-            let Some(factory) =
-                crate::policy_composition::tx_factory_from_executors(&exec, Some(&worker))
-            else {
-                return bare(503, "service unavailable", &c, &id);
-            };
             let ip = c.identity.client_ip.to_string();
             let Ok(user_principal) = factory.mint_user_from_authorized(&auth, &ip).await else {
                 return bare(500, "database error", &c, &id);

@@ -467,9 +467,9 @@ impl<K: setjoin_authz::token::KeySource + 'static> setjoin_gateway::Intercept fo
     }
 }
 
-fn patient(dsn: &str) -> Result<setjoin_pg::ScopedExecutor, BoxError> {
+fn patient(dsn: &str) -> Result<setjoin_pg::AppPool, BoxError> {
     let wait = std::time::Duration::from_secs(30);
-    Ok(setjoin_pg::ScopedExecutor::from_dsn_with(
+    Ok(setjoin_pg::AppPool::from_dsn_with(
         dsn,
         2,
         setjoin_pg::Timeouts {
@@ -1292,7 +1292,7 @@ async fn run(route: &str, case: &str, mutant: Mutant) -> Result<(), BoxError> {
             "mailserver".into(),
             livekit,
         )
-        .with_worker(patient(&worker)?);
+        .with_worker(common::patient_worker(&worker, 4)?);
         let routes = if recording {
             RouteTable::proxy_all()
         } else {

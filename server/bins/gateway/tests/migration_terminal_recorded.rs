@@ -11,7 +11,6 @@ use drain_oracle::{settle, BoxError, GoTick};
 use serde_json::{json, Value};
 use setjoin_conformance::{fixture, harness::Db};
 use setjoin_gateway::migration_runner::{Config, Dialer, Orchestrator};
-use setjoin_pg::workers::WorkerDatabase;
 use std::sync::Arc;
 
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -86,7 +85,7 @@ async fn run(name: &str, outbox: bool) -> Result<(), BoxError> {
         } else {
             let dispatcher = hooks::unguarded(&db.dsn)?;
             let orchestrator = Orchestrator::new(Config {
-                db: WorkerDatabase::new(&db.dsn)?,
+                db: setjoin_pg::WorkerPool::from_dsn(&db.dsn, 4).map_err(|e| e.0)?,
                 store: Arc::new(NoStore),
                 root: ROOT.into(),
                 dialer: Dialer::system(),

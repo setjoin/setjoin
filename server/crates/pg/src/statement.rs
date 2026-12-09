@@ -1,5 +1,5 @@
-//! Lexical admission of command statements sent through a [`crate::ScopedTx`]
-//! or typed capability transaction handle.
+//! Lexical admission of command statements sent through typed capability
+//! transaction handles.
 //!
 //! The executor alone owns BEGIN, the tenant scope GUC and COMMIT/ROLLBACK.
 //! A command statement may not change role, session or transaction state, or
@@ -148,4 +148,48 @@ fn strip_literals_and_comments(sql: &str, strip_double_quotes: bool) -> String {
         }
     }
     out
+}
+
+use tokio_postgres::types::{ToSql, Type};
+
+/// A typed statement parameter. The explicit type is what lets the driver
+/// send Parse/Bind/Execute on the unnamed statement in one round trip.
+pub type Param<'a> = (&'a (dyn ToSql + Sync), Type);
+
+/// The one reducer statement selected after a credential read under its fence.
+/// Values are server-derived proof results, never a new privilege context.
+pub struct ProvenStatement {
+    pub(crate) sql: &'static str,
+    pub(crate) params: Vec<(Box<dyn ToSql + Sync + Send>, Type)>,
+}
+
+impl ProvenStatement {
+    pub fn new(sql: &'static str) -> Self {
+        Self {
+            sql,
+            params: Vec::new(),
+        }
+    }
+
+    pub fn bind<T: ToSql + Sync + Send + 'static>(mut self, value: T, typ: Type) -> Self {
+        self.params.push((Box::new(value), typ));
+        self
+    }
+
+    pub(crate) fn bind_boxed(mut self, value: Box<dyn ToSql + Sync + Send>, typ: Type) -> Self {
+        self.params.push((value, typ));
+        self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn proven_statement_bind_records_param() {
+        let stmt = ProvenStatement::new("SELECT $1::int8").bind(7_i64, Type::INT8);
+        assert_eq!(stmt.sql, "SELECT $1::int8");
+        assert_eq!(stmt.params.len(), 1);
+    }
 }

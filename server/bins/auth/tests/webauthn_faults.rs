@@ -183,7 +183,7 @@ async fn lost_reply(kind: &str, cut: commit::CommitCut) {
         cfg.worker_dsn = Some(dsn.clone());
     }
     let server = AuthServer::load(
-        setjoin_pg::ScopedExecutor::from_dsn(if work { app_base } else { &dsn }, 1).unwrap(),
+        setjoin_pg::AppPool::from_dsn(if work { app_base } else { &dsn }, 1).unwrap(),
         cfg,
     )
     .await
@@ -222,12 +222,12 @@ async fn lost_reply(kind: &str, cut: commit::CommitCut) {
         cut
     );
     let exec =
-        setjoin_pg::ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 2).unwrap();
+        setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 2).unwrap();
     let keys = common::fixture_keyset();
     let proof = setjoin_identity::session::Session::verify(&token, Some(&keys), None, "mailserver")
         .unwrap();
     let committed = cut == commit::CommitCut::AfterCommit;
-    let auth_db = setjoin_pg::AuthDb::from_executors(exec.clone(), exec.clone());
+    let auth_db = setjoin_pg::AuthDb::app_only(exec);
     assert_eq!(
         setjoin_identity::webauthn::lookup_operation(&auth_db, &proof, op, operation)
             .await

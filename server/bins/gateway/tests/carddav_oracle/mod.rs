@@ -3,16 +3,44 @@ use hyper::{Request, Response};
 use serde_json::{json, Value};
 use setjoin_conformance::{fixture, golden, harness::Db};
 use setjoin_gateway::{Config, Gateway, RouteTable, TrustedProxies};
+use std::sync::Arc;
 pub mod accounting;
 mod faults;
 mod session;
 mod spec;
 mod wire;
+pub(super) async fn fixture_route(
+    db: &Db,
+    exec: setjoin_pg::AppPool,
+    keys: Arc<setjoin_authz::jwks::Jwks>,
+    basic: setjoin_gateway::dav_auth::DavBasicAuth,
+) -> Result<setjoin_gateway::carddav::CardDavRoute<setjoin_authz::jwks::Jwks>, BoxError> {
+    let worker = common::patient_worker(db.worker_dsn(), 4)?;
+    let tx = common::tx_factory(&exec, Some(&worker));
+    let gate = common::dav_policy_gate(
+        &tx,
+        keys.clone(),
+        "mailserver",
+        &basic,
+        common::loaded_denylist(db).await?,
+    );
+    Ok(
+        setjoin_gateway::carddav::CardDavRoute::new(exec, keys, "mailserver".into())
+            .with_tx_factory(tx)
+            .with_policy_gate(gate)
+            .with_basic_auth(basic)
+            .with_worker(worker),
+    )
+}
+
 struct Probe {
     inner: setjoin_gateway::carddav::CardDavRoute<setjoin_gateway::jmap::jwks::Jwks>,
     mutant: Option<&'static str>,
 }
 impl setjoin_gateway::Intercept for Probe {
+    fn owns_policy_gate(&self, r: &Request<setjoin_gateway::Body>) -> bool {
+        self.inner.owns_policy_gate(r)
+    }
     fn requires_session(&self, r: &Request<setjoin_gateway::Body>) -> bool {
         self.inner.requires_session(r)
     }
@@ -183,7 +211,9 @@ pub async fn run(route: &str, label: &str, mutant: Option<&'static str>) -> Resu
         let mut commit_wire=if let Some(cut)=cut{Some(common::commit::commit_cut_proxy(app,cut).await)}else{None};
         let wire=if mutant==Some("no-tenant-filter"){Some(wire::no_tenant_filter(&db.dsn).await?)}else{None};
         let target=wire.as_ref().map(|w|w.dsn.as_str()).or_else(||commit_wire.as_ref().map(|(dsn,_)|dsn.as_str())).unwrap_or(app);
-        let table=RouteTable::proxy_all().with(Probe{inner:setjoin_gateway::carddav::CardDavRoute::new(common::patient_exec(target,if cut.is_some(){1}else{4})?,std::sync::Arc::new(common::recovery_keys()),"mailserver".into()).with_worker(common::patient_exec(&db.dsn,4)?),mutant}).with_catchall(setjoin_gateway::catchall::CatchallRoute::new());
+        let exec = common::patient_exec(target, if cut.is_some(){1}else{4})?;
+        let inner = fixture_route(&db, exec, Arc::new(common::recovery_keys()), Default::default()).await?;
+        let table=RouteTable::proxy_all().with(Probe{inner,mutant}).with_catchall(setjoin_gateway::catchall::CatchallRoute::new());
         let table=if recording {RouteTable::proxy_all()}else{table};
         let mut inventory:Value=serde_json::from_str(include_str!("../../route-inventory.json"))?;
         for row in inventory["routes"].as_array_mut().ok_or("routes")? {if row["path"]=="/carddav/" {row["state"]=json!(if recording {"OFF"}else{"ON"});row["upstream"]=json!(if recording {"go-mail"}else{"local-rust"});}}
@@ -224,7 +254,7 @@ pub async fn run(route: &str, label: &str, mutant: Option<&'static str>) -> Resu
             let operation=setjoin_contracts::ids::OperationId(raw);
             let (_,task)=commit_wire.take().ok_or("cut proxy missing")?;
             if tokio::time::timeout(std::time::Duration::from_secs(30),task).await???!=cut{return Err("wrong COMMIT barrier".into());}
-            let fresh=common::patient_exec(app,1)?;let fresh_tx=setjoin_gateway::policy_composition::tx_factory_from_executors(&fresh,None).ok_or("fresh tx factory unavailable")?;let keys=std::sync::Arc::new(common::recovery_keys());
+            let fresh=common::patient_exec(app,1)?;let fresh_tx=crate::common::tx_factory(&fresh,None);let keys=std::sync::Arc::new(common::recovery_keys());
             use setjoin_calendar::carddav::OutcomeKind;
             let kind=match route{"put"=>OutcomeKind::Create,"put-update"=>OutcomeKind::Update,"delete"=>OutcomeKind::Delete,_=>OutcomeKind::GalSync};
             for (user,expected) in [(a.user,cut==common::commit::CommitCut::AfterCommit),(b.user,false)]{

@@ -121,14 +121,20 @@ uses `DAV_POLICY` (`Accept::AppPassword`, `GuestAppPasswords::Refuse`,
 
 - **`groups::GroupResolver` (`crates/authz/src/groups.rs`)** resolves all three
   strictly disjoint group namespaces (`CaGroupId`, `DirectoryGroupId`,
-  `DistributionGroupId` + `admin_scope_groups`) inside `UserTx<ReadOnly>` /
-  `read_user_scoped` (`app.current_user_id = user_id`), satisfying `FORCE RLS`
+  `DistributionGroupId` + `admin_scope_groups`) inside an `AppPool` user read
+  transaction (`app.current_user_id = user_id`), satisfying `FORCE RLS`
   on `user_group_members`, `directory_groups`, and `directory_group_members`
   (fixing `policy/store.rs:64`'s zero-row bug under `setjoin_app`). Uses a
   bounded LRU cache (4096 users, 60s TTL) with a short sync mutex never held
   across `.await`, fails closed (`GroupResolveError::Unavailable`), and
   subscribes to `V285`'s `group_membership_changed` channel (`user_id` or
   `all:true` -> `invalidate_all()`, subscribe-before-refresh on reconnect).
+- Gateway requests and IMAP/SMTP admission share the composition root's `TxFactory`.
+  `PolicyGate::from_tx_factory` uses its subscribed resolver and request pool.
+  Each request mints a fresh principal. A membership notification expires the cached
+  user, and reconnecting to the shared `ListenHub` clears all cached memberships.
+  Without a listener, auth, gateway and standalone IMAP/SMTP use
+  `TxFactory::without_listener` to read memberships on every admission.
 - **`policy::store::resolve_scope`** routes CA groups through `GroupResolver`
   and filters `admin_role_assignments` by `admin_assignment_active(eligible, activated_until)`
   (fixing `policy/store.rs:71`'s dormant JIT bug).
@@ -480,7 +486,9 @@ public-only SM2 verification without `JWT_SECRET` or an SM2 private key.
   (`begin_pre_auth_read` / `run_pre_auth_read_contract`, exposed strictly on `PolicyGate`
   via `PolicyGate::with_tx_factory` and banned in `crates/domains/*`).
 - `GroupResolver::subscribe_listen_hub` subscribes to `group_membership_changed` over
-  `#543a`'s single-backend `ListenHub` (subscribe-before-refresh + `ResyncRequired` invalidation).
+  `#543a`'s single-backend `ListenHub`. It caches only while the membership listener
+  and its PostgreSQL connection are live. Disconnects, reconnects and listener shutdown
+  invalidate entries and fence in-flight cache fills. Offline reads use the request pool.
 
 ## Agent Access Door `ProtocolSurface::Agent` & `AgentPrincipal` (#719)
 
@@ -499,3 +507,17 @@ public-only SM2 verification without `JWT_SECRET` or an SM2 private key.
 - `AuthAuthority::mint_agent_token` signs 15-min ES256 agent access JWTs via `KeySet::sign`;
   `TxFactory::resolve_agent_oauth_code_user` / `resolve_agent_oauth_refresh_user` map OAuth credentials
   to owning `(user_id, email)` via private `AdminWorkerPool` `PreAuthReadTx`.
+
+## Shared policy runtime (#678)
+
+`policy_runtime::PolicyRuntime` composes `PolicyGate` and `TxFactory` with one group resolver. The session denylist reconciles against the worker database every 30 seconds for the lifetime of the policy runtime. A connected listener also applies revocations as they arrive. Durable revocations continue to take effect if the listener stops. The request pool performs actor-scoped policy reads. The worker pool loads cross-tenant session and device revocations. `ListenHub` delivers session, device, group, conditional-access and managed authentication-chain updates. A runtime with a direct DSN creates a hub. Startup requires an initial session revocation snapshot. A failed device snapshot refresh denies access to the device.
+
+`PolicyGate::admit` verifies device HMACs over the full external path and query and projects conditional-access grants onto `GateAdmission::limited_web()`. The gate checks the authenticated user's current terms acceptance. Attachment GET and HEAD requests additionally accept a narrow proof signed with the current or retiring attachment key and enforce DPoP and sign-in frequency. Ordinary first-party tokens use the configured session verifier. Agent credentials and scoped Drive-native tokens retain their existing surfaces. DAV Negotiate uses the transport's protocol name, and the caller applies any returned tarpit delay.
+
+`revalidate_push_session` checks token lifetime, revocation, live guest status or member mailbox lifecycle, and subscribed application entitlements. Password-protocol registries consume account-wide revocation through `session_denylist::ProtocolSessionSink`. The `policy_gate_db` suite exercises all twelve surfaces.
+
+## Transport admission (#679)
+
+`PolicyRuntime::build_with_pools` accepts the process request and worker pools and an optional shared listener. A runtime with no invalidation listener resolves groups from the database on each read. `PolicyGate::check_optional_guest_belt` enforces live guest restrictions before HTTP rate limiting. `admit_with_denied_user` can return the authenticated principal for a DAV entitlement-denial audit.
+
+A WebSocket guest needs an active primary mailbox. An EventSource guest may connect without one. Push revalidation checks the session, device, mailbox and subscribed applications. Incoming frames and scope attachments check revocation before dispatch. The periodic recheck also enforces token expiry.

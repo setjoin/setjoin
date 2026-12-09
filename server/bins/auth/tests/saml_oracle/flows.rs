@@ -116,8 +116,7 @@ impl Env {
         config.direct_dsn = db.direct.clone();
         let native = Arc::new(
             AuthServer::load(
-                setjoin_pg::ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4)
-                    .unwrap(),
+                setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).unwrap(),
                 config,
             )
             .await?,
@@ -521,7 +520,7 @@ pub async fn access_age(
         .query_one("SELECT email FROM users WHERE id=$1", &[&user])
         .await?
         .get(0);
-    let exec = setjoin_pg::ScopedExecutor::from_dsn(&std::env::var("DB_APP_DSN")?, 4).unwrap();
+    let exec = setjoin_pg::AppPool::from_dsn(&std::env::var("DB_APP_DSN")?, 4).unwrap();
     let keys = setjoin_authz::signing_keys::KeySet::load(
         &exec,
         fixture()["secret"].as_str().unwrap().as_bytes(),

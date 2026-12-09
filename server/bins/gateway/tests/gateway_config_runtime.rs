@@ -1,7 +1,7 @@
 //! The executable must resolve YAML without any Go upstream.
+use crate::common;
 use crate::common::boot::Child;
 use crate::common::boot::CommandBootExt;
-use crate::common;
 use common::BoxError;
 use hyper::{Request, Response};
 use setjoin_conformance::harness::Db;
@@ -921,7 +921,7 @@ async fn reload_status_mutant_is_rejected() -> Result<(), BoxError> {
         settings,
     )?);
     let exec = common::patient_exec(db.app.as_deref().unwrap_or(&db.dsn), 2)?;
-    let worker = common::patient_exec(db.worker_dsn(), 2)?;
+    let worker = common::patient_worker(db.worker_dsn(), 2)?;
     let token =
         common::recovery_token_with(actor.user, json!({"admin":true,"perms":["system.config"]}));
     let golden: Value = serde_json::from_str(include_str!(
@@ -1052,8 +1052,8 @@ async fn gateway_serves_public_config_without_jwks_url_and_rejects_hs256() -> Re
 }
 
 #[tokio::test]
-async fn reload_updates_surface_crypto_profile_login_fields_and_network_mode() -> Result<(), BoxError>
-{
+async fn reload_updates_surface_crypto_profile_login_fields_and_network_mode(
+) -> Result<(), BoxError> {
     let _serial = SERIAL.lock().await;
     let db = Db::for_case("gwconfig-live-surface").expect("required disposable database");
     let owner = db.connect().await?;
@@ -1116,8 +1116,7 @@ auth:\n  login_field: upn\n  login_domain_hint: after.test\n",
         .await?;
         assert_eq!(dl_after["status"], 302);
         assert_ne!(
-            dl_after["headers"]["location"],
-            "/updates/SetJoin_latest_linux-x86_64.deb",
+            dl_after["headers"]["location"], "/updates/SetJoin_latest_linux-x86_64.deb",
             "china mode must stop redirecting to airgap /updates"
         );
         Ok::<_, BoxError>(())

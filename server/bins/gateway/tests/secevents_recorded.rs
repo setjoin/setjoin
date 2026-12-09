@@ -14,7 +14,7 @@ use drain_oracle::{settle, BoxError, GoTick};
 use serde_json::{json, Value};
 use setjoin_conformance::harness::Db;
 use setjoin_gateway::secevents::{Event, SecurityEventDelivery, Sink, SinkFuture};
-use setjoin_pg::workers::WorkerDatabase;
+use setjoin_pg::WorkerPool;
 use std::{
     sync::{Arc, Mutex},
     time::Duration,
@@ -306,7 +306,7 @@ async fn run_case(db: &Db, owner: &Client, case: &Case, recording: bool) -> Resu
             dsn: db.dsn.clone(),
         });
         let mut worker = SecurityEventDelivery::new(
-            WorkerDatabase::new(&db.dsn)?,
+            WorkerPool::from_dsn(&db.dsn, 2)?,
             case.sink.then(|| sink.clone() as Arc<dyn Sink>),
         );
         if case.deadline_ms > 0 {

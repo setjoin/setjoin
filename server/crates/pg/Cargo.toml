@@ -12,16 +12,17 @@ path = "src/lib.rs"
 
 [features]
 default = []
-mint = []
+mint = ["dep:setjoin-pg-mint"]
 worker-pool = []
+operator = []
 
 [dependencies]
+setjoin-pg-mint = { path = "../pg-mint", optional = true }
 setjoin-contracts = { path = "../contracts" }
 setjoin-db = { path = "../db" }
 setjoin-sql-catalog = { path = "../sql-catalog" }
 setjoin-schema = { path = "../schema" }
-serde = { version = "=1.0.229", features = ["derive"] }
-serde_json = "=1.0.145"
+serde = { version = "=1.0.230", features = ["derive"] }
 tokio-postgres = "0.7.18"
 deadpool = { version = "0.13.1", default-features = false, features = ["managed", "rt_tokio_1"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }

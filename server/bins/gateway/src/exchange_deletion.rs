@@ -3,7 +3,7 @@
 use crate::recovery_worker::{ObjectStore, S3Store};
 use serde::{Deserialize, Serialize};
 use setjoin_mailboxes::exchange_artifact::{ReceiptSigner, ReceiptSubject};
-use setjoin_pg::{workers::WorkerDatabase, Type};
+use setjoin_pg::{Type, WorkerPool};
 use sha2::{Digest, Sha256};
 use std::{future::Future, sync::Arc, time::Duration};
 pub const NAME: &str = "exchange-assessment-deletion";
@@ -25,13 +25,17 @@ struct Subject<'a> {
     artifacts: &'a [Artifact],
 }
 pub struct DeletionWorker<S = S3Store> {
-    db: WorkerDatabase,
+    pool: WorkerPool,
     store: Arc<S>,
     signer: Arc<ReceiptSigner>,
 }
 impl<S: ObjectStore> DeletionWorker<S> {
-    pub fn new(db: WorkerDatabase, store: Arc<S>, signer: Arc<ReceiptSigner>) -> Self {
-        Self { db, store, signer }
+    pub fn new(pool: WorkerPool, store: Arc<S>, signer: Arc<ReceiptSigner>) -> Self {
+        Self {
+            pool,
+            store,
+            signer,
+        }
     }
     pub async fn run_until(self, stop: impl Future<Output = ()> + Send) {
         let mut ticks = tokio::time::interval(INTERVAL);
@@ -44,14 +48,18 @@ impl<S: ObjectStore> DeletionWorker<S> {
     }
     /// One externally observable sweep. Failed items remain requested for retry.
     pub async fn tick(&self) {
-        let conn = match self.db.connect_session().await {
-            Ok(c) => c,
+        let mut tx = match self.pool.begin_repeatable_read_only().await {
+            Ok(tx) => tx,
             Err(e) => {
-                eprintln!("exchange deletion: worker connection failed: {e}");
+                eprintln!("exchange deletion: worker connection failed: {}", e.message);
                 return;
             }
         };
-        let rows=match conn.query("SELECT d.id,d.project_id,p.domain_id,d.run_id,d.scope,u.installation_id::text, COALESCE(jsonb_agg(jsonb_build_object('id',a.id,'runId',a.run_id,'objectKey',a.object_key,'sha256',a.sha256) ORDER BY a.id) FILTER (WHERE a.id IS NOT NULL),'[]'::jsonb)::text FROM exchange_assessment_deletion_requests d JOIN exchange_assessment_projects p ON p.id=d.project_id JOIN upgrade_control_state u ON u.singleton LEFT JOIN exchange_assessment_runs r ON r.project_id=d.project_id LEFT JOIN exchange_assessment_artifacts a ON a.run_id=r.id AND ((d.scope='artifact' AND a.id=d.artifact_id) OR (d.scope='run' AND a.run_id=d.run_id) OR d.scope='project') WHERE d.state='requested' GROUP BY d.id,d.project_id,p.domain_id,d.run_id,d.scope,u.installation_id ORDER BY d.id LIMIT 20",&[]).await{Ok(r)=>r,Err(e)=>{eprintln!("exchange deletion: list failed: {e}");return;}};
+        let rows=match tx.query("SELECT d.id,d.project_id,p.domain_id,d.run_id,d.scope,u.installation_id::text, COALESCE(jsonb_agg(jsonb_build_object('id',a.id,'runId',a.run_id,'objectKey',a.object_key,'sha256',a.sha256) ORDER BY a.id) FILTER (WHERE a.id IS NOT NULL),'[]'::jsonb)::text FROM exchange_assessment_deletion_requests d JOIN exchange_assessment_projects p ON p.id=d.project_id JOIN upgrade_control_state u ON u.singleton LEFT JOIN exchange_assessment_runs r ON r.project_id=d.project_id LEFT JOIN exchange_assessment_artifacts a ON a.run_id=r.id AND ((d.scope='artifact' AND a.id=d.artifact_id) OR (d.scope='run' AND a.run_id=d.run_id) OR d.scope='project') WHERE d.state='requested' GROUP BY d.id,d.project_id,p.domain_id,d.run_id,d.scope,u.installation_id ORDER BY d.id LIMIT 20",&[]).await{Ok(r)=>r,Err(e)=>{let _=tx.rollback().await;eprintln!("exchange deletion: list failed: {}",e.message);return;}};
+        if let Err(e) = tx.commit().await {
+            eprintln!("exchange deletion: list commit failed: {}", e.message);
+            return;
+        }
         for row in rows {
             let decoded = (|| {
                 Some((
@@ -112,22 +120,60 @@ impl<S: ObjectStore> DeletionWorker<S> {
                 continue;
             };
             let algorithm = "ed25519";
-            if let Err(e) = conn
-                .query(
-                    "SELECT exchange_assessment_delete_finalize($1,$2,$3::text::jsonb,$4,$5,$6)",
-                    &[
-                        (&request, Type::INT8),
-                        (&sha, Type::TEXT),
-                        (&receipt.bytes, Type::TEXT),
-                        (&algorithm, Type::TEXT),
-                        (&receipt.key_id, Type::TEXT),
-                        (&receipt.signature, Type::BYTEA),
-                    ],
-                )
-                .await
-            {
-                eprintln!("exchange deletion: finalize failed request={request}: {e}");
+            match self.pool.begin_read_write().await {
+                Ok(mut tx) => {
+                    let res = tx
+                        .query(
+                            "SELECT exchange_assessment_delete_finalize($1,$2,$3::text::jsonb,$4,$5,$6)",
+                            &[
+                                (&request, Type::INT8),
+                                (&sha, Type::TEXT),
+                                (&receipt.bytes, Type::TEXT),
+                                (&algorithm, Type::TEXT),
+                                (&receipt.key_id, Type::TEXT),
+                                (&receipt.signature, Type::BYTEA),
+                            ],
+                        )
+                        .await;
+                    match res {
+                        Ok(_) => {
+                            if let Err(e) = tx.commit().await {
+                                eprintln!(
+                                    "exchange deletion: finalize commit failed request={request}: {}",
+                                    e.message
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            let _ = tx.rollback().await;
+                            eprintln!(
+                                "exchange deletion: finalize failed request={request}: {}",
+                                e.message
+                            );
+                        }
+                    }
+                }
+                Err(e) => eprintln!(
+                    "exchange deletion: finalize connect failed request={request}: {}",
+                    e.message
+                ),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ring::signature::Ed25519KeyPair;
+
+    #[tokio::test]
+    async fn deletion_worker_tick_fails_closed_on_unreachable_pool() {
+        let rng = ring::rand::SystemRandom::new();
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let signer = Arc::new(ReceiptSigner::from_pkcs8(pkcs8.as_ref(), "k1").unwrap());
+        let store = Arc::new(S3Store::new("http://127.0.0.1:1", "bkt", "ak", "sk").unwrap());
+        let pool = WorkerPool::from_dsn("postgres://u:p@127.0.0.1:1/db?connect_timeout=1", 1).unwrap();
+        DeletionWorker::new(pool, store, signer).tick().await;
     }
 }

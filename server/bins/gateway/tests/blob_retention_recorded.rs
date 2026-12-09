@@ -12,7 +12,7 @@ use setjoin_gateway::{
     supervisor::worm::WormArmConsumer,
     Config, Gateway, RouteTable, TrustedProxies,
 };
-use setjoin_pg::{ScopedExecutor, WorkerPool};
+use setjoin_pg::WorkerPool;
 use setjoin_workqueue::WorkQueue;
 use sha2::{Digest, Sha256};
 use std::{
@@ -167,7 +167,7 @@ async fn run_case(skip_ticks: bool) -> Result<(), common::BoxError> {
             ],docker:vec![]}.run()?;
             let put:Value=serde_json::from_slice(&std::fs::read(&output)?)?;std::fs::remove_file(output)?;put
         }else{
-            let route=BlobRoute(Arc::new(BlobCommands{exec:ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn),4).map_err(|e|e.0)?,worker_exec:ScopedExecutor::from_dsn(&db.dsn,4).map_err(|e|e.0)?,keys:common::recovery_keys(),issuer:"mailserver".into(),store:store.clone()}));
+            let route=BlobRoute(Arc::new({ let __tx_app = setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn),4).map_err(|e|e.0)?; let __tx_worker = setjoin_pg::WorkerPool::from_dsn(&db.dsn,4).map_err(|e|e.0)?; BlobCommands { tx_factory: crate::common::tx_factory_with(&__tx_app, &__tx_worker),exec: __tx_app,worker_exec: __tx_worker,keys:common::recovery_keys(),issuer:"mailserver".into(),store:store.clone()} }));
             let gateway=Gateway::new(Config{upstream:None,trusted_proxies:TrustedProxies::parse("")?,upstream_header_timeout:setjoin_gateway::proxy::DEFAULT_HEADER_TIMEOUT,edge_limit:None},RouteTable::proxy_all().with(route))?.with_inventory(include_str!("../route-inventory.json"))?;
             let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await?;let address=listener.local_addr()?;let task=tokio::spawn(gateway.serve(listener));
             let response=common::send(address,Request::put(format!("/api/blobs/{hash}")).header("host","mail.test").header("origin","http://mail.test").header("content-type","text/plain").header("authorization",format!("Bearer {}",common::recovery_token(account.user))).body(common::full(PAYLOAD))?).await;

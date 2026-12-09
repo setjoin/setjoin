@@ -10,11 +10,27 @@
 //! on an owned HTTPS descriptor. ALPN selects h2 or HTTP/1.1. Upgrades and
 //! streaming responses remain supported within Go's listener deadlines;
 //! upgraded sessions retain their application-owned lifetime.
+//!
+//! The gateway cannot mint an administrator from raw identity fields even
+//! when its authz dependency enables pg principal construction.
+//! ```compile_fail
+//! use setjoin_contracts::ids::{ActorId, Generation};
+//! fn issue(actor: ActorId) -> setjoin_pg::VerifiedAdmin {
+//!     setjoin_pg::mint::admin(actor, Generation(1))
+//! }
+//! ```
+//!
+//! The mint witness is private to the packages that establish authority.
+//! ```compile_fail,E0433
+//! use setjoin_contracts::ids::{ActorId, Generation};
+//! fn issue(actor: ActorId) -> setjoin_pg::VerifiedAdmin {
+//!     setjoin_pg::mint::admin(setjoin_pg_mint::AUTHORITY, actor, Generation(1))
+//! }
+//! ```
 
 pub mod acme;
 pub mod activation;
 pub mod admin_agent;
-mod admission;
 pub mod agent;
 pub mod attachment;
 pub mod auth_admin;
@@ -31,6 +47,7 @@ pub mod dav_auth;
 mod deny;
 pub mod directory_sync_workers;
 mod guest_allowlist;
+pub mod http_gate;
 pub mod notify_drain;
 pub mod oidc_namespace;
 pub mod push_drain;
@@ -59,7 +76,6 @@ pub mod metrics;
 pub mod office;
 pub mod office_provider;
 pub mod offline;
-pub mod policy_composition;
 pub mod problem;
 pub mod proxy;
 pub mod recovery;
@@ -283,16 +299,10 @@ impl Gateway {
         shutdown: impl Future<Output = ()>,
     ) {
         tokio::pin!(shutdown);
-        if let Some(runtime) = &self.shared.routes.runtime {
-            runtime.initialize().await;
+        if let Some(gate) = &self.shared.routes.policy_gate {
+            gate.initialize().await;
         }
         let (draining, _) = tokio::sync::watch::channel(false);
-        let mut runtime_task = RuntimeTask(self.shared.routes.runtime.clone().map(|runtime| {
-            let stop = draining.subscribe();
-            tokio::spawn(async move {
-                runtime.run(stop).await;
-            })
-        }));
         let mut connections = tokio::task::JoinSet::new();
         loop {
             let accepted = tokio::select! {
@@ -349,14 +359,8 @@ impl Gateway {
         drop(listener);
         self.shared.routes.shutdown();
         let _ = draining.send(true);
-        if let Some(mut task) = runtime_task.0.take() {
-            if tokio::time::timeout(Duration::from_secs(5), &mut task)
-                .await
-                .is_err()
-            {
-                task.abort();
-                let _ = task.await;
-            }
+        if let Some(gate) = &self.shared.routes.policy_gate {
+            gate.shutdown().await;
         }
         if tokio::time::timeout(HTTP_DRAIN_TIMEOUT, async {
             while connections.join_next().await.is_some() {}
@@ -607,14 +611,28 @@ async fn handle(
                     || concrete
                     || legacy)
             {
-                if let Some(admission) = &shared.routes.admission {
-                    if let Some(response) = admission
-                        .check(
-                            req.headers().clone(),
-                            req.method().clone(),
-                            req.uri().path().to_owned(),
-                            identity.clone(),
-                            false,
+                if let Some(policy_gate) = &shared.routes.policy_gate {
+                    let stripped = req
+                        .uri()
+                        .path()
+                        .strip_prefix("/api")
+                        .unwrap_or(req.uri().path());
+                    let surface = if stripped == "/jmap"
+                        || (stripped.starts_with("/jmap/")
+                            && stripped != "/jmap/ws"
+                            && stripped != "/jmap/eventsource")
+                    {
+                        setjoin_authz::policy_gate::ProtocolSurface::Jmap
+                    } else {
+                        setjoin_authz::policy_gate::ProtocolSurface::Http
+                    };
+                    if let Some(response) = policy_gate
+                        .check_optional_guest_belt(
+                            req.headers(),
+                            req.method().as_str(),
+                            req.uri().path(),
+                            surface,
+                            &identity,
                         )
                         .await
                     {
@@ -646,7 +664,7 @@ async fn handle(
             // verified precheck; unresolved callers remain with Go.
             if limit.has_route_limit(req.method(), req.uri().path())
                 && !route.is_some_and(|r| r.target == inventory::Target::RustAuth)
-                && shared.routes.admission.is_none()
+                && shared.routes.policy_gate.is_none()
                 && may_carry_guest_token(req.headers())
             {
                 let admitted = if route.is_some_and(|r| r.target == inventory::Target::LocalRust) {
@@ -665,7 +683,7 @@ async fn handle(
                     // D-357a-1: without the deployment verifier (no DB_DSN, or a custom
                     // embedding) Go's guest belt cannot run here; fail closed with
                     // guestgate's lookup-failure answer (middleware.go:75).
-                    return admission::problem(
+                    return http_gate::problem(
                         req.headers(),
                         &identity,
                         503,
@@ -801,35 +819,38 @@ async fn handle(
     } else {
         shared.routes.find(&req)
     };
-    if let Some(runtime) =
-        shared.routes.runtime.as_ref().filter(|_| {
-            adapter.is_some() && route.is_some_and(|r| r.path != "/" && r.path != "/api/")
-        })
-    {
-        let ctx = RequestContext {
-            identity: identity.clone(),
-            upstream: go_mail.clone(),
-        };
-        if let Some(response) = runtime.check(&mut req, &ctx).await {
-            return response;
-        }
-    }
+    let check_protected = crate::http_gate::protected(&req)
+        && route.is_some_and(|r| r.path != "/" && r.path != "/api/");
     match adapter {
         Some(route) => {
-            // RequireAuth follows the route bucket; the guest belt precedes it.
-            if route.requires_session(&req) {
-                if let Some(admission) = &shared.routes.admission {
-                    if let Some(response) = admission
-                        .check(
-                            req.headers().clone(),
-                            req.method().clone(),
-                            req.uri().path().to_owned(),
-                            identity.clone(),
-                            true,
-                        )
+            // RequireAuth + 9-stage PolicyGate admission in a single pass.
+            let needs_session = route.requires_session(&req);
+            if !route.owns_policy_gate(&req) && (needs_session || check_protected) {
+                if let Some(policy_gate) = &shared.routes.policy_gate {
+                    let path_only = req.uri().path();
+                    let stripped = path_only.strip_prefix("/api").unwrap_or(path_only);
+                    let surface = if matches!(*req.method(), Method::GET | Method::HEAD)
+                        && stripped.starts_with("/mail-attachment/")
+                    {
+                        setjoin_authz::policy_gate::ProtocolSurface::AttachmentTransfer
+                    } else if stripped == "/jmap" || stripped.starts_with("/jmap/") {
+                        setjoin_authz::policy_gate::ProtocolSurface::Jmap
+                    } else {
+                        setjoin_authz::policy_gate::ProtocolSurface::Http
+                    };
+                    let ctx = RequestContext {
+                        identity: identity.clone(),
+                        upstream: go_mail.clone(),
+                    };
+                    match policy_gate
+                        .admit_http(&mut req, &ctx, surface, needs_session)
                         .await
                     {
-                        return response;
+                        Ok(Some(admission)) => {
+                            req.extensions_mut().insert(admission);
+                        }
+                        Ok(None) => {}
+                        Err(response) => return response,
                     }
                 }
             }
@@ -1051,19 +1072,6 @@ pub mod rules;
 pub mod drive_native;
 pub mod smtp_events;
 pub mod smtp_outbound;
-
-pub mod runtime_access;
-
-// Abort on cancellation as well as normal shutdown (test/front-door owners may
-// drop serve_until). Direct listener drivers then drop with the runtime future.
-struct RuntimeTask(Option<tokio::task::JoinHandle<()>>);
-impl Drop for RuntimeTask {
-    fn drop(&mut self) {
-        if let Some(task) = self.0.take() {
-            task.abort();
-        }
-    }
-}
 
 /// Layered operator configuration and native reload.
 pub mod configuration;

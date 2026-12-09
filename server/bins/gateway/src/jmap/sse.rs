@@ -3,8 +3,12 @@ use super::{push::WebSocketRoute, token::KeySource, JmapCommands};
 use crate::{Body, BoxFuture, Intercept, RequestContext};
 use http_body_util::{BodyExt, StreamBody};
 use hyper::{Method, Request, Response, StatusCode};
+use setjoin_authz::policy_gate::{
+    check_push_app_entitlement, GateCredential, GateDenial, GateRequest, PolicyGate,
+    ProtocolSurface,
+};
 use setjoin_contracts::ids::{ActorId, Generation, MailboxId};
-use setjoin_pg::{MailboxAuthContext, Type};
+use setjoin_pg::MailboxAuthContext;
 use std::{
     collections::HashSet,
     sync::{
@@ -40,6 +44,9 @@ pub struct EventSourceRoute<K: KeySource + 'static> {
     allowed_host: String,
     keepalive_interval: Option<Duration>,
     stream_write_deadline: Option<Duration>,
+    devices: Arc<setjoin_authz::device_cache::DeviceCache>,
+    worker: Option<setjoin_pg::WorkerPool>,
+    policy_gate: Option<Arc<dyn super::push::PushPolicyGate>>,
 }
 impl<K: KeySource + 'static> EventSourceRoute<K> {
     pub fn new(ws: &WebSocketRoute<K>) -> Self {
@@ -57,7 +64,28 @@ impl<K: KeySource + 'static> EventSourceRoute<K> {
             allowed_host: ws.allowed_host.clone(),
             keepalive_interval: Some(DEFAULT_KEEPALIVE_INTERVAL),
             stream_write_deadline: None,
+            devices: ws.devices.clone(),
+            worker: ws.worker.clone(),
+            policy_gate: ws.policy_gate.clone(),
         }
+    }
+
+    pub fn with_policy_gate<G: setjoin_authz::token::KeySource + 'static>(
+        mut self,
+        policy_gate: Arc<PolicyGate<G>>,
+    ) -> Self {
+        self.policy_gate = Some(policy_gate);
+        self
+    }
+
+    fn resolve_policy_gate(&self) -> Arc<dyn super::push::PushPolicyGate> {
+        self.policy_gate.clone().unwrap_or_else(|| {
+            super::push::build_fallback_policy_gate(
+                &self.commands,
+                &self.devices,
+                self.worker.as_ref(),
+            )
+        })
     }
 
     pub fn with_keepalive_interval(mut self, interval: Option<Duration>) -> Self {
@@ -89,6 +117,9 @@ impl<K: KeySource + 'static> EventSourceRoute<K> {
     }
 }
 impl<K: KeySource + 'static> Intercept for EventSourceRoute<K> {
+    fn owns_policy_gate(&self, _req: &Request<Body>) -> bool {
+        true
+    }
     fn matches(&self, r: &Request<Body>) -> bool {
         matches!(*r.method(), Method::GET | Method::HEAD) && r.uri().path() == "/jmap/eventsource"
     }
@@ -103,11 +134,12 @@ impl<K: KeySource + 'static> Intercept for EventSourceRoute<K> {
             }
         }
     }
-    fn handle(&self, r: Request<Body>, c: RequestContext) -> BoxFuture<Response<Body>> {
+    fn handle(&self, mut r: Request<Body>, c: RequestContext) -> BoxFuture<Response<Body>> {
         let commands = self.commands.clone();
         let hub = self.hub.clone();
         let sync_hub = self.resolve_sync_hub();
         let registry = self.registry.clone();
+        let gate = self.resolve_policy_gate();
         let clients = self.clients.clone();
         let max = if self.max_clients == 0 {
             1000
@@ -136,66 +168,115 @@ impl<K: KeySource + 'static> Intercept for EventSourceRoute<K> {
                     "missing access_token\n",
                 );
             };
+            let req_method = r.method().as_str().to_owned();
+            let req_path = r
+                .uri()
+                .path_and_query()
+                .map_or("/", |pq| pq.as_str())
+                .to_owned();
+            let user_agent = r
+                .headers()
+                .get("user-agent")
+                .and_then(|h| h.to_str().ok())
+                .unwrap_or("")
+                .to_owned();
+            // Step 5 outer guest belt via PolicyGate before cookie-origin checks (#679).
+            if let Err(denial) = gate
+                .check_optional_guest_belt(
+                    r.headers(),
+                    &req_method,
+                    &req_path,
+                    ProtocolSurface::Sse,
+                )
+                .await
+            {
+                return match denial {
+                    GateDenial::GuestNotFound | GateDenial::GuestRefused => {
+                        super::push::plain(&r, &c, StatusCode::NOT_FOUND, "404 page not found\n")
+                    }
+                    GateDenial::GuestInactive => {
+                        super::push::problem_response(&r, &c, 401, "Unauthorized", "")
+                    }
+                    _ => super::push::problem_response(&r, &c, 503, "service unavailable", ""),
+                };
+            }
             // #356a: only the selected credential is verified (ES256, HS256 or
             // SM2); an unused ambient cookie never influences a Bearer request.
-            let authenticated = setjoin_authz::push::authenticate_detailed(
-                &commands.exec,
-                &commands.keys,
-                &commands.issuer,
-                &token,
-            )
-            .await;
-            match &authenticated {
-                Err(setjoin_authz::push::PushAuthError::GuestInactive) => {
-                    return super::push::problem_response(&r, &c, 401, "Unauthorized", "")
-                }
-                Err(setjoin_authz::push::PushAuthError::GuestUnavailable) => {
-                    return super::push::problem_response(&r, &c, 503, "service unavailable", "")
-                }
-                Ok(identity)
-                    if identity.is_guest()
-                        && !super::push::enabled(&commands.exec, "feature.guest_accounts")
-                            .await =>
-                {
-                    return super::push::plain(
-                        &r,
-                        &c,
-                        StatusCode::NOT_FOUND,
-                        "404 page not found\n",
-                    )
-                }
-                _ => {}
-            }
-            if from_cookie {
-                let host = r
-                    .headers()
-                    .get("host")
-                    .and_then(|h| h.to_str().ok())
-                    .unwrap_or("");
-                let allowed = match r.headers().get("origin").and_then(|h| h.to_str().ok()) {
-                    None | Some("") => !production,
-                    Some(origin) => super::push::origin_host(origin).is_some_and(|h| {
-                        h == host
-                            || (!allowed_host.is_empty() && h.eq_ignore_ascii_case(&allowed_host))
-                    }),
-                };
-                if !allowed {
-                    return super::push::plain(
-                        &r,
-                        &c,
-                        StatusCode::FORBIDDEN,
-                        "origin not allowed\n",
-                    );
-                }
-            }
-            let Ok(auth) = authenticated else {
-                return super::push::plain(&r, &c, StatusCode::UNAUTHORIZED, "invalid token\n");
-            };
-            if super::push::cache_denies(&commands, &auth)
-                || setjoin_authz::push::revoked(&commands.exec, &auth).await
+            let proof_body = crate::http_gate::capture_device_proof_body(&mut r).await;
+            let admission = match gate
+                .admit(&GateRequest {
+                    surface: ProtocolSurface::Sse,
+                    credential: GateCredential::Jwt {
+                        token: &token,
+                        from_cookie,
+                    },
+                    client_ip: c.identity.client_ip,
+                    user_agent: &user_agent,
+                    method: &req_method,
+                    path: &req_path,
+                    scheme: c.identity.proto,
+                    allowed_origin_host: &allowed_host,
+                    production,
+                    headers: Some(r.headers()),
+                    body: proof_body.as_deref(),
+                    tls_active: c.identity.proto == "https",
+                    require_tls: false,
+                    drive_path: false,
+                    required_app: None,
+                    now_secs: None,
+                })
+                .await
             {
-                return super::push::plain(&r, &c, StatusCode::UNAUTHORIZED, "invalid token\n");
-            }
+                Ok(adm) => adm,
+                Err(denial) => {
+                    return match denial {
+                        GateDenial::GuestNotFound | GateDenial::GuestRefused => super::push::plain(
+                            &r,
+                            &c,
+                            StatusCode::NOT_FOUND,
+                            "404 page not found\n",
+                        ),
+                        GateDenial::GuestInactive => {
+                            super::push::problem_response(&r, &c, 401, "Unauthorized", "")
+                        }
+                        GateDenial::CsrfOrOriginRejected => super::push::plain(
+                            &r,
+                            &c,
+                            StatusCode::FORBIDDEN,
+                            "origin not allowed\n",
+                        ),
+                        GateDenial::MailboxBlocked => super::push::plain(
+                            &r,
+                            &c,
+                            StatusCode::FORBIDDEN,
+                            "mailbox access suspended\n",
+                        ),
+                        GateDenial::NoPrimaryMailbox => super::push::plain(
+                            &r,
+                            &c,
+                            StatusCode::FORBIDDEN,
+                            "no primary mailbox\n",
+                        ),
+                        GateDenial::DeviceRevoked
+                        | GateDenial::DeviceLockdown
+                        | GateDenial::PolicyBlocked { .. }
+                        | GateDenial::EntitlementDenied(_)
+                        | GateDenial::StepUpRequired { .. }
+                        | GateDenial::AuthMethodDisabled(_)
+                        | GateDenial::TlsRequired
+                        | GateDenial::DeviceBoundRefused => {
+                            super::push::plain(&r, &c, StatusCode::FORBIDDEN, "forbidden\n")
+                        }
+                        GateDenial::Unavailable(_) | GateDenial::EdgeRateLimited => {
+                            super::push::problem_response(&r, &c, 503, "service unavailable", "")
+                        }
+                        _ => {
+                            super::push::plain(&r, &c, StatusCode::UNAUTHORIZED, "invalid token\n")
+                        }
+                    };
+                }
+            };
+            let auth = admission.to_push_identity();
             let over = clients.fetch_add(1, Ordering::SeqCst) >= max;
             let permit = super::push::Permit(clients);
             if over {
@@ -206,34 +287,23 @@ impl<K: KeySource + 'static> Intercept for EventSourceRoute<K> {
                     "too many connections\n",
                 );
             }
-            let user = auth.user_id();
+            let user = admission.user_id();
             let Ok(actor) = ActorId::new(user) else {
                 return super::push::plain(&r, &c, StatusCode::FORBIDDEN, "no primary mailbox\n");
             };
-            let mailbox = if auth.is_guest() {
+            let mailbox = if admission.is_guest() {
                 None
             } else {
-                match setjoin_authz::policy_gate::lookup_primary_mailbox_lifecycle(
-                    &commands.exec,
-                    user,
-                )
-                .await
-                {
-                    Ok(Some((mb, true))) => Some(mb),
-                    Ok(Some((_, false))) => {
-                        return super::push::plain(
-                            &r,
-                            &c,
-                            StatusCode::FORBIDDEN,
-                            "mailbox access suspended\n",
-                        );
-                    }
-                    _ => None,
-                }
+                let Some(mb) = admission.primary_mailbox().map(MailboxId::get) else {
+                    return super::push::plain(
+                        &r,
+                        &c,
+                        StatusCode::FORBIDDEN,
+                        "no primary mailbox\n",
+                    );
+                };
+                Some(mb)
             };
-            if !auth.is_guest() && mailbox.is_none() {
-                return super::push::plain(&r, &c, StatusCode::FORBIDDEN, "no primary mailbox\n");
-            }
             let scope = mailbox
                 .and_then(|m| MailboxId::new(m).ok())
                 .map(|m| MailboxAuthContext::from_authenticated_session(actor, m, Generation(1)));
@@ -244,15 +314,34 @@ impl<K: KeySource + 'static> Intercept for EventSourceRoute<K> {
                 );
             }
             channels.push("session_revoke".into());
+            let pool = commands.tx_factory.app_pool();
             for (app, prefix) in [("drive", "drive-watch"), ("chat", "chat"), ("meet", "meet")] {
-                if super::push::app_allowed(&commands.exec, &auth, app).await {
+                if check_push_app_entitlement(pool, user, admission.is_guest(), app)
+                    .await
+                    .unwrap_or(false)
+                {
                     channels.push(format!("{prefix}:{user}"));
                 }
             }
-            if super::push::app_allowed(&commands.exec, &auth, "drive").await
-                && drive_admin(&commands.exec, actor).await
-            {
+            let drive_alarm = check_push_app_entitlement(pool, user, admission.is_guest(), "drive")
+                .await
+                .unwrap_or(false)
+                && super::push::drive_admin(&commands.tx_factory, actor).await;
+            if drive_alarm {
                 channels.push("drive-alarm".into());
+            }
+            let mut subscribed_apps: Vec<&'static str> = Vec::new();
+            if channels.iter().any(|c| c.starts_with("chat:")) {
+                subscribed_apps.push("chat");
+            }
+            if channels.iter().any(|c| c.starts_with("meet:")) {
+                subscribed_apps.push("meet");
+            }
+            if channels
+                .iter()
+                .any(|c| c.starts_with("drive-") || c == "drive-alarm")
+            {
+                subscribed_apps.push("drive");
             }
             let subscription = hub.subscribe(channels.clone()).await;
             let (close, mut closed) = tokio::sync::watch::channel(false);
@@ -272,10 +361,7 @@ impl<K: KeySource + 'static> Intercept for EventSourceRoute<K> {
                         d.register_session(user, iat, auth.token_id(), auth.token_family(), close)
                     })
             });
-            if *closed.borrow()
-                || super::push::cache_denies(&commands, &auth)
-                || setjoin_authz::push::revoked(&commands.exec, &auth).await
-            {
+            if *closed.borrow() || gate.revalidate_push_frame(&admission).await.is_err() {
                 return super::push::plain(&r, &c, StatusCode::UNAUTHORIZED, "invalid token\n");
             }
             let filter_raw = query(r.uri().query().unwrap_or(""), "types");
@@ -296,7 +382,7 @@ impl<K: KeySource + 'static> Intercept for EventSourceRoute<K> {
             let ping_secs = ping_duration.map_or(0, |d| d.as_secs());
             let mut initial = String::new();
             if let Some(scope) = &scope {
-                let tokens = super::push_tokens(&commands.exec, scope).await;
+                let tokens = super::push_tokens(&commands.tx_factory, scope).await;
                 let data = serde_json::json!({"@type":"StateChange","changed":{scope.mailbox().decimal():{"Email":tokens[0],"Mailbox":tokens[1],"Thread":tokens[2],"Calendar":tokens[3],"CalendarEvent":tokens[3],"Contact":tokens[4],"Task":tokens[5]}}});
                 initial = state_event(&data.to_string(), filter.as_ref()).unwrap_or_default();
             }
@@ -432,18 +518,14 @@ impl<K: KeySource + 'static> Intercept for EventSourceRoute<K> {
                         }
                         _=tokio::time::sleep_until(revalidate_at)=>{
                             revalidate_at = tokio::time::Instant::now() + super::push::jittered_revalidate_interval();
-                            if auth.expires_at().is_none_or(|exp|jiff::Timestamp::now().as_second()>=exp){break}
-                            let mut allowed=true;
-                            if let Some(mb) = mailbox {
-                                allowed &= setjoin_authz::policy_gate::check_mailbox_lifecycle(&commands.exec, mb).await.unwrap_or(false);
-                            }
-                            for channel in &channels {
-                                let app=if channel.starts_with("chat:"){Some("chat")}else if channel.starts_with("meet:"){Some("meet")}else if channel.starts_with("drive-"){Some("drive")}else{None};
-                                if let Some(app)=app {allowed &=super::push::app_allowed(&commands.exec,&auth,app).await;}
-                            }
-                            if channels.iter().any(|c|c=="drive-alarm"){allowed &=drive_admin(&commands.exec,actor).await;}
+                            let now_secs = jiff::Timestamp::now().as_second();
+                            let mut allowed = gate
+                                .revalidate_push_session(&admission, &subscribed_apps, now_secs)
+                                .await
+                                .is_ok();
+                            if drive_alarm {allowed &=super::push::drive_admin(&commands.tx_factory,actor).await;}
                             if !allowed{break}
-                            if auth.is_guest() {
+                            if admission.is_guest() {
                                 if let Some(hc) = hub_guard.as_ref() {
                                     let _ = hc.attach_guest_default_scopes().await;
                                 }
@@ -522,7 +604,7 @@ impl<K: KeySource + 'static> Intercept for EventSourceRoute<K> {
                         }
                         if let Some(scope) = &scope {
                             for frame in
-                                super::push::state_frames(&commands.exec, scope, &batch).await
+                                super::push::state_frames(&commands.tx_factory, scope, &batch).await
                             {
                                 let formatted = if frame.starts_with("{\"@type\":\"StateChange\"") {
                                     state_event(&frame, filter.as_ref())
@@ -640,17 +722,6 @@ async fn write(
      result=output.send.send(Ok(hyper::body::Frame::data(bytes::Bytes::from(data))))=>result.is_ok(),
     }
 }
-async fn drive_admin(exec: &setjoin_pg::ScopedExecutor, actor: ActorId) -> bool {
-    crate::policy_composition::user_read(
-        exec,
-        actor,
-        "SELECT drive_has_admin_perm($1,'drive.view') OR drive_has_admin_perm($1,'drive.manage')",
-        &[(&actor.get(), Type::INT8)],
-    )
-    .await
-    .is_ok_and(|r| r.first().and_then(|row| row.try_get::<_, bool>(0).ok()) == Some(true))
-}
-
 /// Maximum SSE ping interval (24 hours). Bounds `?ping=` so duration arithmetic
 /// and `tokio::time::Instant` addition can never overflow or panic (#264).
 const MAX_PING_SECS: u64 = 86_400;
@@ -795,6 +866,98 @@ mod tests {
             crlf,
             "event: chat\ndata: line1\ndata: line2\ndata: line3\n\n"
         );
+    }
+
+    #[tokio::test]
+    async fn sse_route_maps_policy_gate_denials() {
+        use setjoin_pg::{AppPool, WorkerPool};
+
+        struct DummyKeys;
+        impl crate::jmap::token::KeySource for DummyKeys {
+            async fn key(&self, _kid: &str) -> Option<setjoin_authz::token::VerifyingKey> {
+                None
+            }
+        }
+        struct MockGate {
+            belt: Result<(), GateDenial>,
+            admit: Result<(), GateDenial>,
+        }
+        impl crate::jmap::push::PushPolicyGate for MockGate {
+            fn check_optional_guest_belt<'a>(
+                &'a self, _h: &'a hyper::HeaderMap, _m: &'a str, _p: &'a str, _s: ProtocolSurface,
+            ) -> setjoin_authz::policy_gate::BoxFuture<'a, Result<(), GateDenial>> {
+                let res = self.belt.clone();
+                Box::pin(async move { res })
+            }
+            fn admit<'a>(&'a self, _r: &'a GateRequest<'a>) -> setjoin_authz::policy_gate::BoxFuture<'a, Result<setjoin_authz::policy_gate::GateAdmission, GateDenial>> {
+                let res = match &self.admit {
+                    Ok(()) => Err(GateDenial::InvalidCredential),
+                    Err(d) => Err(d.clone()),
+                };
+                Box::pin(async move { res })
+            }
+            fn revalidate_push_session<'a>(&'a self, _a: &'a setjoin_authz::policy_gate::GateAdmission, _apps: &'a [&'a str], _now: i64) -> setjoin_authz::policy_gate::BoxFuture<'a, Result<(), GateDenial>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn revalidate_push_frame<'a>(&'a self, _a: &'a setjoin_authz::policy_gate::GateAdmission) -> setjoin_authz::policy_gate::BoxFuture<'a, Result<(), GateDenial>> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        let app = AppPool::from_dsn("postgres://u:p@127.0.0.1:1/db?connect_timeout=1", 1).unwrap();
+        let worker = WorkerPool::from_dsn("postgres://u:p@127.0.0.1:1/db?connect_timeout=1", 1).unwrap();
+        let tx_factory = setjoin_authz::principals::TxFactory::without_listener(app.clone(), None);
+        let cmds = Arc::new(JmapCommands {
+            services: None,
+            exec: app,
+            worker: Some(worker),
+            keys: DummyKeys,
+            issuer: "iss".into(),
+            denylist: None,
+            tx_factory,
+        });
+        let ws = WebSocketRoute::new(cmds, String::new());
+        let ctx = RequestContext {
+            identity: crate::ClientIdentity {
+                client_ip: "127.0.0.1".parse().unwrap(),
+                proto: "https",
+            },
+            upstream: crate::Upstream::disabled(),
+        };
+        let empty = || http_body_util::Empty::<bytes::Bytes>::new().map_err(|n| match n {}).boxed();
+
+        for (belt, expected) in [
+            (Err(GateDenial::GuestNotFound), 404),
+            (Err(GateDenial::GuestInactive), 401),
+            (Err(GateDenial::Unavailable("down".into())), 503),
+        ] {
+            let mut sse = EventSourceRoute::new(&ws);
+            sse.policy_gate = Some(Arc::new(MockGate { belt, admit: Ok(()) }));
+            let req = Request::get("/jmap/eventsource")
+                .header(hyper::header::AUTHORIZATION, "Bearer tok")
+                .body(empty())
+                .unwrap();
+            assert_eq!(sse.handle(req, ctx.clone()).await.status().as_u16(), expected);
+        }
+
+        for (admit, expected) in [
+            (Err(GateDenial::GuestNotFound), 404),
+            (Err(GateDenial::GuestInactive), 401),
+            (Err(GateDenial::CsrfOrOriginRejected), 403),
+            (Err(GateDenial::MailboxBlocked), 403),
+            (Err(GateDenial::NoPrimaryMailbox), 403),
+            (Err(GateDenial::DeviceRevoked), 403),
+            (Err(GateDenial::Unavailable("down".into())), 503),
+            (Err(GateDenial::InvalidCredential), 401),
+        ] {
+            let mut sse = EventSourceRoute::new(&ws);
+            sse.policy_gate = Some(Arc::new(MockGate { belt: Ok(()), admit }));
+            let req = Request::get("/jmap/eventsource")
+                .header(hyper::header::AUTHORIZATION, "Bearer tok")
+                .body(empty())
+                .unwrap();
+            assert_eq!(sse.handle(req, ctx.clone()).await.status().as_u16(), expected);
+        }
     }
 
     #[test]

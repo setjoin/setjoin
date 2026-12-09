@@ -1,6 +1,6 @@
 //! Process-local chain configuration for Basic and Kerberos admission (#420, #355b).
 //! This cache has no shared effects and runs alongside Go's copy until deletion.
-use setjoin_pg::{workers::DirectListener, ScopedExecutor};
+use setjoin_pg::{workers::DirectListener, AppPool};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
@@ -19,10 +19,10 @@ impl Chain {
     }
     /// Read the same two authoritative configuration statements as Go. JWT stays
     /// installed independently of this snapshot, including query and scan failures.
-    pub async fn reload(&self, db: &ScopedExecutor) -> Result<(), String> {
+    pub async fn reload(&self, db: &AppPool) -> Result<(), String> {
         let loaded = async {
             let method_rows = db
-                .read(
+                .run_public_read_pipelined(
                     "SELECT slug,priority,config_json::text FROM auth_methods WHERE enabled=TRUE ORDER BY priority ASC",
                     &[],
                 )
@@ -33,7 +33,7 @@ impl Chain {
                     .is_ok_and(|slug| slug == "kerberos")
             });
             let rows = db
-                .read(
+                .run_public_read_pipelined(
                     "SELECT enabled FROM feature_toggles WHERE key='feature.disable_basic_auth'",
                     &[],
                 )
@@ -56,7 +56,7 @@ impl Chain {
     /// a failed authoritative refresh removes password and Kerberos admission until recovery.
     pub async fn listen(
         self: Arc<Self>,
-        db: ScopedExecutor,
+        db: AppPool,
         direct: String,
         mut stop: tokio::sync::oneshot::Receiver<()>,
     ) {
@@ -88,7 +88,7 @@ impl Chain {
     /// Multiplex `config_changed` over a shared [`setjoin_pg::ListenHub`] (#543).
     pub async fn listen_with_hub(
         self: Arc<Self>,
-        db: ScopedExecutor,
+        db: AppPool,
         hub: setjoin_pg::ListenHub,
         mut stop: tokio::sync::oneshot::Receiver<()>,
     ) {

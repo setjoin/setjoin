@@ -30,14 +30,14 @@ setjoin-boot = { path = "../../crates/boot" }
 setjoin-config-secret = { path = "../../crates/config-secret" }
 setjoin-gateway = { path = "../gateway" }
 setjoin-identity = { path = "../../crates/domains/identity", features = ["in-process-authority"] }
-setjoin-pg = { path = "../../crates/pg", features = ["mint", "worker-pool"] }
+setjoin-pg = { path = "../../crates/pg", features = ["worker-pool"] }
 setjoin-schema = { path = "../../crates/schema" }
 setjoin-threat = { path = "../../crates/threat" }
 setjoin-tls = { path = "../../crates/tls", default-features = false }
 tokio = { version = "=1.54.1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-rustls = { version = "=0.26.6", default-features = false, features = ["aws_lc_rs", "tls12"] }
 tokio-util = { version = "=0.7.20", default-features = false }
-serde_json = "=1.0.145"
+serde_json = "=1.0.157"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "=0.2.191"
@@ -51,7 +51,7 @@ hyper = { version = "=1.12.0", features = ["client", "http1", "server"] }
 hyper-util = { version = "=0.1.21", features = ["client-legacy", "http1", "tokio"] }
 libc = "=0.2.191"
 reqwest = { version = "=0.12.28", default-features = false, features = ["rustls-tls-native-roots-no-provider"] }
-serde = "=1.0.229"
+serde = "=1.0.230"
 serde-saphyr = { version = "=2.0.0", default-features = false, features = ["deserialize"] }
 setjoin-conformance = { path = "../../tests/conformance" }
 setjoin-edge-contract = { path = "../../crates/edge-contract" }

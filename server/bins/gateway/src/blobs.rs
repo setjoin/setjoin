@@ -4,16 +4,17 @@ use std::sync::Arc;
 use http_body_util::BodyExt;
 use hyper::{Method, Request, Response};
 use setjoin_authz::token::KeySource;
-use setjoin_pg::ScopedExecutor;
+use setjoin_pg::{AppPool, WorkerPool};
 
 use crate::{recovery_worker::S3Store, Body, BoxFuture, Intercept, RequestContext};
 
 pub struct BlobCommands<K: KeySource> {
-    pub exec: ScopedExecutor,
-    pub worker_exec: ScopedExecutor,
+    pub exec: AppPool,
+    pub worker_exec: WorkerPool,
     pub keys: K,
     pub issuer: String,
     pub store: Arc<S3Store>,
+    pub tx_factory: setjoin_authz::principals::TxFactory,
 }
 
 pub struct BlobRoute<K: KeySource + 'static>(pub Arc<BlobCommands<K>>);
@@ -75,24 +76,17 @@ impl<K: KeySource> BlobCommands<K> {
             return text(&req, &ctx, 500, "internal error\n");
         };
         let user_id = authorized.context().user_id();
-        let owned = match self.worker_exec.try_worker_pool() {
-            Some(wp) => match wp.begin_repeatable_read_only().await {
-                Ok(mut tx) => {
-                    let params: &[&(dyn setjoin_pg::ToSql + Sync)] = &[&hash, &user_id];
-                    let res = tx
-                        .query_contract(&setjoin_blobs::sql::BLOB_OWNED, params)
-                        .await
-                        .and_then(|rows| setjoin_blobs::decode_blob_owned(&rows));
-                    let _ = tx.rollback().await;
-                    res
-                }
-                Err(e) => Err(e),
-            },
-            None => Err(setjoin_pg::StatementFailure {
-                hint: None,
-                sqlstate: None,
-                message: "worker pool unavailable".into(),
-            }),
+        let owned = match self.worker_exec.begin_repeatable_read_only().await {
+            Ok(mut tx) => {
+                let params: &[&(dyn setjoin_pg::ToSql + Sync)] = &[&hash, &user_id];
+                let res = tx
+                    .query_contract(&setjoin_blobs::sql::BLOB_OWNED, params)
+                    .await
+                    .and_then(|rows| setjoin_blobs::decode_blob_owned(&rows));
+                let _ = tx.rollback().await;
+                res
+            }
+            Err(e) => Err(e),
         };
         match owned {
             Ok(true) => {}
@@ -323,7 +317,7 @@ impl<K: KeySource> BlobCommands<K> {
             let kind = crate::blob_retention::WORK_KIND_WORM_ARM;
             let Ok(rows) = self
                 .worker_exec
-                .protocol_query(
+                .run_autocommit_query(
                     "SELECT work_item_id, coalesced \
                      FROM public.work_enqueue($1, $2::text::jsonb, $3, now() + make_interval(secs => $4), $5, $6)",
                     &[
@@ -354,25 +348,7 @@ impl<K: KeySource> BlobCommands<K> {
         } else {
             None
         };
-        let Some(factory) = crate::policy_composition::tx_factory_from_executors(
-            &self.exec,
-            Some(&self.worker_exec),
-        ) else {
-            if let Some((work_item_id, _, _)) = worm_armed {
-                let _ = self
-                    .worker_exec
-                    .protocol_query(
-                        "SELECT public.work_cancel_pending($1)",
-                        &[(&work_item_id, setjoin_pg::Type::INT8)],
-                    )
-                    .await;
-            }
-            let _ = self
-                .store
-                .delete_blob_checked(&temp_key, crate::blob_gc::DEFAULT_S3_HTTP_TIMEOUT)
-                .await;
-            return reply(500, "upload failed\n");
-        };
+        let factory = &self.tx_factory;
         let Ok(user) = factory
             .mint_user_from_authorized(&actor, &ctx.identity.client_ip.to_string())
             .await
@@ -380,7 +356,7 @@ impl<K: KeySource> BlobCommands<K> {
             if let Some((work_item_id, _, _)) = worm_armed {
                 let _ = self
                     .worker_exec
-                    .protocol_query(
+                    .run_autocommit_statement(
                         "SELECT public.work_cancel_pending($1)",
                         &[(&work_item_id, setjoin_pg::Type::INT8)],
                     )
@@ -420,7 +396,7 @@ impl<K: KeySource> BlobCommands<K> {
                 if let Some((work_item_id, _, _)) = worm_armed {
                     let _ = self
                         .worker_exec
-                        .protocol_query(
+                        .run_autocommit_statement(
                             "SELECT public.work_cancel_pending($1)",
                             &[(&work_item_id, setjoin_pg::Type::INT8)],
                         )
@@ -468,7 +444,7 @@ impl<K: KeySource> BlobCommands<K> {
                 if let Some((work_item_id, _, _)) = worm_armed {
                     let _ = self
                         .worker_exec
-                        .protocol_query(
+                        .run_autocommit_statement(
                             "SELECT public.work_cancel_pending($1)",
                             &[(&work_item_id, setjoin_pg::Type::INT8)],
                         )
@@ -498,7 +474,7 @@ impl<K: KeySource> BlobCommands<K> {
                 Ok(()) => {
                     let recorded = self
                         .worker_exec
-                        .protocol_statement(
+                        .run_autocommit_statement(
                             "SELECT public.blob_gc_record_worm_lock($1, $2::text::timestamptz, 'worm_put_apply')",
                             &[
                                 (&hash, setjoin_pg::Type::TEXT),
@@ -509,7 +485,7 @@ impl<K: KeySource> BlobCommands<K> {
                     if recorded.is_ok() {
                         let _ = self
                             .worker_exec
-                            .protocol_query(
+                            .run_autocommit_statement(
                                 "SELECT public.work_cancel_pending($1)",
                                 &[(&work_item_id, setjoin_pg::Type::INT8)],
                             )
@@ -520,7 +496,7 @@ impl<K: KeySource> BlobCommands<K> {
                         );
                         let _ = self
                             .worker_exec
-                            .protocol_query(
+                            .run_autocommit_statement(
                                 "SELECT public.work_expedite($1)",
                                 &[(&work_item_id, setjoin_pg::Type::INT8)],
                             )
@@ -531,7 +507,7 @@ impl<K: KeySource> BlobCommands<K> {
                     eprintln!("retention policy apply failed key={hash}: {e}");
                     let _ = self
                         .worker_exec
-                        .protocol_query(
+                        .run_autocommit_statement(
                             "SELECT public.work_expedite($1)",
                             &[(&work_item_id, setjoin_pg::Type::INT8)],
                         )

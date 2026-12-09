@@ -13,7 +13,7 @@
 // Callers render the result via `{@html renderChatMarkdown(body)}`. No other
 // caller must ever `{@html}` a chat body directly — always go through here.
 
-import { escapeHtml } from '$lib/util/printWindow';
+import { escapeHtml } from '$lib/utils/printWindow';
 
 
 // Opaque, order-preserving placeholders so later passes (links, bold/italic,

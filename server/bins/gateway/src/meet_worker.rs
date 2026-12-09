@@ -19,10 +19,7 @@
 //! is process-local, as in Go. Start it with `RUST_WORKERS_ON=meet-reconcile`
 //! only together with `GO_WORKERS_OFF=meet-reconcile`.
 use crate::{meet_livekit::LiveKit, recovery_worker::S3Store};
-use setjoin_pg::{
-    workers::{WorkerConnection, WorkerDatabase},
-    Type,
-};
+use setjoin_pg::{Param, Row, Type, WorkerPool};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
@@ -43,7 +40,7 @@ const BATCH: i64 = 16;
 const CHUNK: u64 = 4 * 1024 * 1024;
 
 pub struct MeetReconcile {
-    pub db: WorkerDatabase,
+    pub pool: WorkerPool,
     pub livekit: LiveKit,
     pub store: Option<S3Store>,
     absent: Mutex<HashMap<String, (i64, String)>>,
@@ -53,14 +50,55 @@ fn warn(what: &str, error: impl std::fmt::Display) {
     eprintln!("meet worker: {what}: {error}");
 }
 
+fn format_pg_error(err: setjoin_pg::StatementFailure) -> String {
+    match err.sqlstate.as_deref() {
+        Some(code) => format!("ERROR: {} (SQLSTATE {code})", err.message),
+        None => err.message,
+    }
+}
+
 impl MeetReconcile {
-    pub fn new(db: WorkerDatabase, livekit: LiveKit, store: Option<S3Store>) -> Self {
+    pub fn new(pool: WorkerPool, livekit: LiveKit, store: Option<S3Store>) -> Self {
         Self {
-            db,
+            pool,
             livekit,
             store,
             absent: Mutex::new(HashMap::new()),
         }
+    }
+
+    async fn query_ro(&self, sql: &str, params: &[Param<'_>]) -> Result<Vec<Row>, String> {
+        let mut tx = self
+            .pool
+            .begin_repeatable_read_only()
+            .await
+            .map_err(format_pg_error)?;
+        let rows = match tx.query(sql, params).await {
+            Ok(rows) => rows,
+            Err(e) => {
+                let _ = tx.rollback().await;
+                return Err(format_pg_error(e));
+            }
+        };
+        tx.commit().await.map_err(format_pg_error)?;
+        Ok(rows)
+    }
+
+    async fn query_rw(&self, sql: &str, params: &[Param<'_>]) -> Result<Vec<Row>, String> {
+        let mut tx = self
+            .pool
+            .begin_read_write()
+            .await
+            .map_err(format_pg_error)?;
+        let rows = match tx.query(sql, params).await {
+            Ok(rows) => rows,
+            Err(e) => {
+                let _ = tx.rollback().await;
+                return Err(format_pg_error(e));
+            }
+        };
+        tx.commit().await.map_err(format_pg_error)?;
+        Ok(rows)
     }
 
     pub async fn run_until(self, stop: impl Future<Output = ()> + Send) {
@@ -75,27 +113,23 @@ impl MeetReconcile {
 
     /// One sweep. Public: the oracle drives exactly one tick.
     pub async fn tick(&self) {
-        let c = match self.db.connect_session().await {
-            Ok(c) => c,
-            Err(e) => return warn("connect failed", e),
-        };
-        self.reconcile_recordings(&c).await;
+        self.reconcile_recordings().await;
         if self.store.is_some() {
-            self.ingest_recordings(&c).await;
-            self.reap_staging(&c).await;
+            self.ingest_recordings().await;
+            self.reap_staging().await;
         }
-        self.sweep_semantic_packages(&c).await;
-        self.drain_semantic_exports(&c).await;
-        self.emit_drive_history(&c).await;
-        match c
-            .query("SELECT meeting_local_capture_lease_expire(50)", &[])
+        self.sweep_semantic_packages().await;
+        self.drain_semantic_exports().await;
+        self.emit_drive_history().await;
+        match self
+            .query_rw("SELECT meeting_local_capture_lease_expire(50)", &[])
             .await
         {
             Ok(_) => {}
             Err(e) => warn("local-capture lease expiry failed", e),
         }
-        let enabled = match c
-            .query(
+        let enabled = match self
+            .query_ro(
                 "SELECT coalesce((SELECT enabled FROM feature_toggles WHERE key='feature.meet'),false)",
                 &[],
             )
@@ -107,7 +141,7 @@ impl MeetReconcile {
         if !enabled || !self.livekit.configured() {
             return;
         }
-        if let Err(e) = c.query("SELECT meeting_requests_expire()", &[]).await {
+        if let Err(e) = self.query_rw("SELECT meeting_requests_expire()", &[]).await {
             warn("lobby expiry failed", e);
         }
         let live: HashSet<String> = match self.livekit.list_rooms().await {
@@ -115,14 +149,12 @@ impl MeetReconcile {
             Err(()) => return warn("ListRooms failed", "twirp"),
         };
         self.retry_delete(
-            &c,
             &live,
             "ended-room",
             "SELECT room_name::text FROM meetings WHERE state = 'ended' AND ended_at > now() - interval '24 hours'",
         )
         .await;
         self.retry_delete(
-            &c,
             &live,
             "breakout child-room",
             "SELECT b.room_name::text FROM meeting_breakouts b JOIN meetings m ON m.id = b.meeting_id \
@@ -130,19 +162,13 @@ impl MeetReconcile {
                 OR (m.state = 'ended' AND m.ended_at > now() - interval '24 hours')",
         )
         .await;
-        self.reconcile_breakout_presence(&c).await;
-        self.gc_lost_webhooks(&c, &live).await;
-        self.reconcile_captions(&c).await;
+        self.reconcile_breakout_presence().await;
+        self.gc_lost_webhooks(&live).await;
+        self.reconcile_captions().await;
     }
 
-    async fn retry_delete(
-        &self,
-        c: &WorkerConnection,
-        live: &HashSet<String>,
-        what: &str,
-        sql: &str,
-    ) {
-        let rows = match c.query(sql, &[]).await {
+    async fn retry_delete(&self, live: &HashSet<String>, what: &str, sql: &str) {
+        let rows = match self.query_ro(sql, &[]).await {
             Ok(r) => r,
             Err(e) => return warn(&format!("{what} query failed"), e),
         };
@@ -159,9 +185,9 @@ impl MeetReconcile {
 
     // ---- recordings -----------------------------------------------------
 
-    async fn reconcile_recordings(&self, c: &WorkerConnection) {
-        if let Err(e) = c
-            .query(
+    async fn reconcile_recordings(&self) {
+        if let Err(e) = self
+            .query_rw(
                 "UPDATE meeting_recordings r SET state = 'stopping' FROM meetings m \
                  WHERE m.id = r.meeting_id AND m.state = 'ended' \
                    AND (r.state = 'active' OR (r.state = 'requested' AND r.egress_id IS NOT NULL))",
@@ -171,8 +197,8 @@ impl MeetReconcile {
         {
             warn("ended-residue flip failed", e);
         }
-        if let Err(e) = c
-            .query(
+        if let Err(e) = self
+            .query_rw(
                 "UPDATE meeting_recordings SET state = 'failed', stopped_at = COALESCE(stopped_at, now()), \
                         error = COALESCE(error, 'stopping with no egress binding (wedge-4 sweep)') \
                  WHERE state = 'stopping' AND egress_id IS NULL",
@@ -182,8 +208,8 @@ impl MeetReconcile {
         {
             warn("wedge-4 sweep failed", e);
         }
-        match c
-            .query(
+        match self
+            .query_ro(
                 "SELECT id FROM meeting_recordings WHERE state = 'requested' AND egress_id IS NULL \
                  AND started_at < now() - make_interval(secs => $1::int)",
                 &[(&(REQUESTED_GRACE as i32), Type::INT4)],
@@ -194,8 +220,8 @@ impl MeetReconcile {
             Ok(rows) => {
                 for row in rows {
                     let id: i64 = row.get(0);
-                    if let Err(e) = c
-                        .query(
+                    if let Err(e) = self
+                        .query_rw(
                             "SELECT meeting_recording_bind_egress($1, NULL, NULL, false, \
                              'egress start never bound (gateway crash before StartRoomComposite)')",
                             &[(&id, Type::INT8)],
@@ -208,18 +234,18 @@ impl MeetReconcile {
             }
         }
         if self.livekit.egress() {
-            self.reconcile_egress(c).await;
+            self.reconcile_egress().await;
         }
     }
 
-    async fn reconcile_egress(&self, c: &WorkerConnection) {
+    async fn reconcile_egress(&self) {
         let live = match self.livekit.list_egress().await {
             Ok(l) => l,
             Err(()) => return warn("ListEgress failed", "twirp"),
         };
         let active: HashSet<&str> = live.iter().filter(|e| e.1).map(|e| e.0.as_str()).collect();
-        let rows = match c
-            .query(
+        let rows = match self
+            .query_ro(
                 "SELECT r.id, r.state, r.egress_id, r.staging_key, m.room_name::text \
                  FROM meeting_recordings r JOIN meetings m ON m.id = r.meeting_id \
                  WHERE r.state IN ('active', 'stopping') AND r.egress_id IS NOT NULL \
@@ -253,8 +279,8 @@ impl MeetReconcile {
                     ),
                     None => r#"{"status":"EGRESS_FAILED","error":"egress vanished from ListEgress; no staging object found"}"#.to_owned(),
                 };
-                if let Err(e) = c
-                    .query(
+                if let Err(e) = self
+                    .query_rw(
                         "SELECT meeting_recording_event($1::text::uuid, $2, 'egress_ended', $3::jsonb)",
                         &[(&room, Type::TEXT), (&egress, Type::TEXT), (&info, Type::TEXT)],
                     )
@@ -280,9 +306,9 @@ impl MeetReconcile {
         }
     }
 
-    async fn ingest_recordings(&self, c: &WorkerConnection) {
-        let rows = match c
-            .query(
+    async fn ingest_recordings(&self) {
+        let rows = match self
+            .query_ro(
                 "SELECT r.id, r.meeting_id, m.owner_user_id, r.staging_key, r.ingest_attempts, m.title, \
                         (extract(epoch FROM r.started_at) * 1000000)::int8 \
                  FROM meeting_recordings r JOIN meetings m ON m.id = r.meeting_id \
@@ -302,8 +328,8 @@ impl MeetReconcile {
             let title: String = row.get(5);
             let started: i64 = row.get(6);
             if attempts >= MAX_INGEST_ATTEMPTS {
-                if let Err(e) = c
-                    .query(
+                if let Err(e) = self
+                    .query_rw(
                         "UPDATE meeting_recordings SET state='failed', \
                          error = 'ingest failed after '||ingest_attempts||' attempts: '||COALESCE(error,'') \
                          WHERE id = $1 AND state = 'pending_ingest'",
@@ -315,8 +341,8 @@ impl MeetReconcile {
                 }
                 continue;
             }
-            if let Err(e) = c
-                .query(
+            if let Err(e) = self
+                .query_rw(
                     "UPDATE meeting_recordings SET ingest_attempts = ingest_attempts + 1 WHERE id = $1",
                     &[(&id, Type::INT8)],
                 )
@@ -326,12 +352,12 @@ impl MeetReconcile {
                 continue;
             }
             if let Err(error) = self
-                .ingest_one(c, id, meeting, owner, &key, &title, started)
+                .ingest_one(id, meeting, owner, &key, &title, started)
                 .await
             {
                 warn("ingest failed", &error);
-                if let Err(e) = c
-                    .query(
+                if let Err(e) = self
+                    .query_rw(
                         "UPDATE meeting_recordings SET error = $2 WHERE id = $1",
                         &[(&id, Type::INT8), (&error, Type::TEXT)],
                     )
@@ -346,7 +372,6 @@ impl MeetReconcile {
     #[allow(clippy::too_many_arguments)]
     async fn ingest_one(
         &self,
-        c: &WorkerConnection,
         id: i64,
         meeting: i64,
         owner: i64,
@@ -355,8 +380,8 @@ impl MeetReconcile {
         started_micros: i64,
     ) -> Result<(), String> {
         let store = self.store.as_ref().ok_or("no object store")?;
-        let space: i64 = c
-            .query("SELECT meeting_space_ensure($1)", &[(&meeting, Type::INT8)])
+        let space: i64 = self
+            .query_rw("SELECT meeting_space_ensure($1)", &[(&meeting, Type::INT8)])
             .await?
             .first()
             .ok_or("no space")?
@@ -380,7 +405,7 @@ impl MeetReconcile {
             let temp = format!("tmp/upload/{}", hex(&random));
             store.put_temp(&temp, &block).await?;
             let committed = self
-                .commit_chunk(c, store, owner, space, &temp, &sha, block.len() as i32)
+                .commit_chunk(store, owner, space, &temp, &sha, block.len() as i32)
                 .await;
             {
                 use crate::recovery_worker::ObjectStore as _;
@@ -406,9 +431,13 @@ impl MeetReconcile {
             "Recording \u{2014} {title} \u{2014} {} (#{id}).mp4",
             started.strftime("%Y-%m-%d %H:%M")
         );
-        c.batch("BEGIN").await?;
+        let mut tx = self
+            .pool
+            .begin_read_write()
+            .await
+            .map_err(format_pg_error)?;
         let outcome = async {
-            let node: i64 = c
+            let node: i64 = tx
                 .query(
                     "SELECT drive_node_create($1, $2, NULL, 'file', $3, 'video/mp4')",
                     &[
@@ -417,13 +446,14 @@ impl MeetReconcile {
                         (&name, Type::TEXT),
                     ],
                 )
-                .await?
+                .await
+                .map_err(format_pg_error)?
                 .first()
                 .ok_or("no node")?
                 .get(0);
             let whole_hex = hex(&whole.clone().finalize());
             let total = total as i64;
-            let put: String = c
+            let put: String = tx
                 .query(
                     "SELECT drive_file_put_version($1, $2, $3, $4, 'video/mp4', NULL, $5::jsonb, \
                      'meeting recording ingest', 'meet-egress')::text",
@@ -435,7 +465,8 @@ impl MeetReconcile {
                         (&manifest_json, Type::TEXT),
                     ],
                 )
-                .await?
+                .await
+                .map_err(format_pg_error)?
                 .first()
                 .ok_or("no version")?
                 .get(0);
@@ -443,7 +474,7 @@ impl MeetReconcile {
                 .map_err(|e| e.to_string())?["versionId"]
                 .as_i64()
                 .unwrap_or(0);
-            c.query(
+            tx.query(
                 "SELECT meeting_recording_ingested($1, $2, $3)",
                 &[
                     (&id, Type::INT8),
@@ -451,14 +482,15 @@ impl MeetReconcile {
                     (&version, Type::INT8),
                 ],
             )
-            .await?;
+            .await
+            .map_err(format_pg_error)?;
             Ok::<(), String>(())
         }
         .await;
         match outcome {
-            Ok(()) => c.batch("COMMIT").await?,
+            Ok(()) => tx.commit().await.map_err(format_pg_error)?,
             Err(e) => {
-                let _ = c.batch("ROLLBACK").await;
+                let _ = tx.rollback().await;
                 return Err(e);
             }
         }
@@ -472,7 +504,6 @@ impl MeetReconcile {
     #[allow(clippy::too_many_arguments)]
     async fn commit_chunk(
         &self,
-        c: &WorkerConnection,
         store: &S3Store,
         owner: i64,
         space: i64,
@@ -480,41 +511,52 @@ impl MeetReconcile {
         sha: &str,
         size: i32,
     ) -> Result<(), String> {
-        c.batch("BEGIN").await?;
+        let mut tx = self
+            .pool
+            .begin_read_write_bounded_with(
+                Duration::from_secs(15),
+                Some(Duration::from_secs(8)),
+                Some(Duration::from_secs(3)),
+            )
+            .await
+            .map_err(format_pg_error)?;
         let outcome = async {
-            let scope: String = c
+            let scope: String = tx
                 .query(
                     "SELECT drive_chunk_upload_require($1, $2)",
                     &[(&owner, Type::INT8), (&space, Type::INT8)],
                 )
-                .await?
+                .await
+                .map_err(format_pg_error)?
                 .first()
                 .ok_or("no scope")?
                 .get(0);
-            c.query(
+            tx.query(
                 "SELECT pg_advisory_xact_lock(hashtextextended('drive-chunk:' || $1::text || ':' || $2::text, 0))",
                 &[(&scope, Type::TEXT), (&sha.to_owned(), Type::TEXT)],
             )
-            .await?;
+            .await
+            .map_err(format_pg_error)?;
             store.promote(temp, &format!("drive/{scope}/{sha}")).await?;
-            c.query(
+            tx.query(
                 "SELECT drive_chunk_register($1, $2, $3, $4)",
                 &[(&owner, Type::INT8), (&space, Type::INT8), (&sha.to_owned(), Type::TEXT), (&size, Type::INT4)],
             )
-            .await?;
+            .await
+            .map_err(format_pg_error)?;
             Ok::<(), String>(())
         }
         .await;
         match outcome {
-            Ok(()) => c.batch("COMMIT").await,
+            Ok(()) => tx.commit().await.map_err(format_pg_error),
             Err(e) => {
-                let _ = c.batch("ROLLBACK").await;
+                let _ = tx.rollback().await;
                 Err(e)
             }
         }
     }
 
-    async fn reap_staging(&self, c: &WorkerConnection) {
+    async fn reap_staging(&self) {
         let Some(store) = &self.store else { return };
         let objects = match store.list_with_modified("meet-egress/").await {
             Ok(o) => o,
@@ -525,8 +567,8 @@ impl MeetReconcile {
             .map_or(0, |d| d.as_secs() as i64);
         use crate::recovery_worker::ObjectStore as _;
         for (key, modified) in objects {
-            let rows = match c
-                .query(
+            let rows = match self
+                .query_ro(
                     "SELECT state FROM meeting_recordings WHERE staging_key = $1",
                     &[(&key, Type::TEXT)],
                 )
@@ -553,9 +595,9 @@ impl MeetReconcile {
 
     // ---- semantic recordings -------------------------------------------
 
-    async fn sweep_semantic_packages(&self, c: &WorkerConnection) {
-        let rows = match c
-            .query(
+    async fn sweep_semantic_packages(&self) {
+        let rows = match self
+            .query_ro(
                 "SELECT id, deletion_generation FROM meeting_semantic_recordings \
                  WHERE package_state = 'DELETE_PENDING' ORDER BY id LIMIT $1",
                 &[(&BATCH, Type::INT8)],
@@ -567,13 +609,13 @@ impl MeetReconcile {
         };
         for row in rows {
             let (id, generation): (i64, i64) = (row.get(0), row.get(1));
-            self.sweep_one_package(c, id, generation).await;
+            self.sweep_one_package(id, generation).await;
         }
     }
 
-    async fn sweep_one_package(&self, c: &WorkerConnection, id: i64, generation: i64) {
-        let children = match c
-            .query(
+    async fn sweep_one_package(&self, id: i64, generation: i64) {
+        let children = match self
+            .query_ro(
                 "SELECT child FROM meeting_semantic_children WHERE recording_id = $1 AND NOT released ORDER BY child",
                 &[(&id, Type::INT8)],
             )
@@ -584,8 +626,8 @@ impl MeetReconcile {
         };
         for row in children {
             let child: String = row.get(0);
-            let out = c
-                .query(
+            let out = self
+                .query_rw(
                     "WITH receipt AS (SELECT meeting_semantic_child_release($1, $2, $3) AS r) \
                      SELECT (receipt.r->>'heldBeforeRelease')::boolean, (receipt.r->>'alreadyReleased')::boolean FROM receipt",
                     &[(&id, Type::INT8), (&child, Type::TEXT), (&generation, Type::INT8)],
@@ -601,8 +643,8 @@ impl MeetReconcile {
                 }
             }
         }
-        if let Err(e) = c
-            .query(
+        if let Err(e) = self
+            .query_rw(
                 "SELECT meeting_semantic_package_finalize($1, $2)",
                 &[(&id, Type::INT8), (&generation, Type::INT8)],
             )
@@ -612,9 +654,9 @@ impl MeetReconcile {
         }
     }
 
-    async fn drain_semantic_exports(&self, c: &WorkerConnection) {
-        let rows = match c
-            .query(
+    async fn drain_semantic_exports(&self) {
+        let rows = match self
+            .query_ro(
                 "SELECT e.recording_id, e.generation FROM meeting_semantic_exports e \
                  WHERE e.state IN ('pending', 'composing') \
                    AND (e.state = 'pending' OR e.claimed_at IS NULL OR e.claimed_at < now() - interval '10 minutes') \
@@ -628,8 +670,8 @@ impl MeetReconcile {
         };
         for row in rows {
             let (id, generation): (i64, i64) = (row.get(0), row.get(1));
-            let claim = match c
-                .query(
+            let claim = match self
+                .query_rw(
                     "WITH claim AS (SELECT meeting_semantic_export_claim($1, $2) AS r) \
                      SELECT (claim.r->>'claimable')::boolean, COALESCE((claim.r->>'exhausted')::boolean, false) FROM claim",
                     &[(&id, Type::INT8), (&generation, Type::INT8)],
@@ -653,8 +695,8 @@ impl MeetReconcile {
                 "exportCompositionFailed: no qualified composition provider (server audio is evidence-pending)"
             };
             let zero = 0i64;
-            if let Err(e) = c
-                .query(
+            if let Err(e) = self
+                .query_rw(
                     "SELECT meeting_semantic_export_complete($1, $2, $3, $4, $5, NULLIF($6, ''))",
                     &[
                         (&id, Type::INT8),
@@ -672,7 +714,7 @@ impl MeetReconcile {
         }
     }
 
-    async fn emit_drive_history(&self, c: &WorkerConnection) {
+    async fn emit_drive_history(&self) {
         for (kind, sql) in [
             (
                 "recording.stopped",
@@ -693,7 +735,7 @@ impl MeetReconcile {
                  ORDER BY p.id LIMIT $1",
             ),
         ] {
-            let rows = match c.query(sql, &[(&BATCH, Type::INT8)]).await {
+            let rows = match self.query_ro(sql, &[(&BATCH, Type::INT8)]).await {
                 Ok(r) => r,
                 Err(e) => {
                     warn("drive-history candidate query failed", e);
@@ -702,8 +744,8 @@ impl MeetReconcile {
             };
             for row in rows {
                 let id: i64 = row.get(0);
-                if let Err(e) = c
-                    .query(
+                if let Err(e) = self
+                    .query_rw(
                         "SELECT drive_meet_history_emit($1, $2)",
                         &[(&kind.to_owned(), Type::TEXT), (&id, Type::INT8)],
                     )
@@ -717,9 +759,9 @@ impl MeetReconcile {
 
     // ---- live legs -------------------------------------------------------
 
-    async fn reconcile_breakout_presence(&self, c: &WorkerConnection) {
-        let children = match c
-            .query(
+    async fn reconcile_breakout_presence(&self) {
+        let children = match self
+            .query_ro(
                 "SELECT b.id, b.meeting_id, b.room_name::text, m.room_name::text FROM meeting_breakouts b \
                  JOIN meetings m ON m.id = b.meeting_id WHERE b.state = 'open' AND m.state = 'live'",
                 &[],
@@ -730,12 +772,12 @@ impl MeetReconcile {
             Err(e) => return warn("breakout open-rooms query failed", e),
         };
         let candidates: HashSet<i64> = children.iter().map(|r| r.get::<_, i64>(1)).collect();
-        self.sweep_stale_absent(c, &candidates).await;
+        self.sweep_stale_absent(&candidates).await;
         if children.is_empty() {
             return;
         }
-        let assignments = match c
-            .query(
+        let assignments = match self
+            .query_ro(
                 "SELECT meeting_id, identity, breakout_id FROM meeting_participants \
                  WHERE role = 'member' AND left_at IS NULL AND banned_at IS NULL \
                    AND meeting_id IN (SELECT DISTINCT meeting_id FROM meeting_breakouts WHERE state = 'open')",
@@ -794,7 +836,7 @@ impl MeetReconcile {
                 .cloned()
                 .unwrap_or_default();
             if rooms.is_empty() {
-                self.mark_absent_or_stamp(c, key, meeting, identity).await;
+                self.mark_absent_or_stamp(key, meeting, identity).await;
                 continue;
             }
             self.absent
@@ -815,13 +857,7 @@ impl MeetReconcile {
         }
     }
 
-    async fn mark_absent_or_stamp(
-        &self,
-        c: &WorkerConnection,
-        key: String,
-        meeting: i64,
-        identity: String,
-    ) {
+    async fn mark_absent_or_stamp(&self, key: String, meeting: i64, identity: String) {
         let seen = self
             .absent
             .lock()
@@ -834,8 +870,8 @@ impl MeetReconcile {
                 .insert(key, (meeting, identity));
             return;
         }
-        match c
-            .query(
+        match self
+            .query_rw(
                 "UPDATE meeting_participants SET left_at = now() WHERE meeting_id = $1 AND identity = $2 AND left_at IS NULL",
                 &[(&meeting, Type::INT8), (&identity, Type::TEXT)],
             )
@@ -848,7 +884,7 @@ impl MeetReconcile {
         }
     }
 
-    async fn sweep_stale_absent(&self, c: &WorkerConnection, candidates: &HashSet<i64>) {
+    async fn sweep_stale_absent(&self, candidates: &HashSet<i64>) {
         let stale: Vec<(String, (i64, String))> = self
             .absent
             .lock()
@@ -858,8 +894,8 @@ impl MeetReconcile {
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
         for (key, (meeting, identity)) in stale {
-            let rows = match c
-                .query(
+            let rows = match self
+                .query_ro(
                     "SELECT room_name::text FROM meetings WHERE id = $1",
                     &[(&meeting, Type::INT8)],
                 )
@@ -893,8 +929,8 @@ impl MeetReconcile {
                 }
             };
             if !present.contains(&identity) {
-                if let Err(e) = c
-                    .query(
+                if let Err(e) = self
+                    .query_rw(
                         "UPDATE meeting_participants SET left_at = now() WHERE meeting_id = $1 AND identity = $2 AND left_at IS NULL",
                         &[(&meeting, Type::INT8), (&identity, Type::TEXT)],
                     )
@@ -911,9 +947,9 @@ impl MeetReconcile {
         }
     }
 
-    async fn gc_lost_webhooks(&self, c: &WorkerConnection, live: &HashSet<String>) {
-        let rows = match c
-            .query(
+    async fn gc_lost_webhooks(&self, live: &HashSet<String>) {
+        let rows = match self
+            .query_ro(
                 "SELECT m.id, m.room_name::text FROM meetings m WHERE m.state = 'live' \
                  AND NOT EXISTS (SELECT 1 FROM meeting_participants p WHERE p.meeting_id = m.id AND p.left_at IS NULL) \
                  AND GREATEST(m.created_at, \
@@ -932,8 +968,8 @@ impl MeetReconcile {
             if live.contains(&room) {
                 continue;
             }
-            if let Err(e) = c
-                .query(
+            if let Err(e) = self
+                .query_rw(
                     "SELECT meeting_participant_event($1::text::uuid, 'room_finished')",
                     &[(&room, Type::TEXT)],
                 )
@@ -944,7 +980,7 @@ impl MeetReconcile {
         }
     }
 
-    async fn reconcile_captions(&self, c: &WorkerConnection) {
+    async fn reconcile_captions(&self) {
         let sessions = if self.livekit.captions_configured() {
             match self.livekit.captions_status().await {
                 Ok(s) => s,
@@ -955,8 +991,8 @@ impl MeetReconcile {
         };
         let live: HashSet<&String> = sessions.iter().collect();
         // Leg a: a captionsOn row the bot no longer lists, past the grace.
-        let rows = match c
-            .query(
+        let rows = match self
+            .query_ro(
                 "SELECT id, room_name::text, extract(epoch FROM (settings->>'captionsSince')::timestamptz)::float8 \
                  FROM meetings WHERE COALESCE((settings->>'captionsOn')::boolean, false) = true",
                 &[],
@@ -977,8 +1013,8 @@ impl MeetReconcile {
             }
         }
         for id in stale {
-            if let Err(e) = c
-                .query(
+            if let Err(e) = self
+                .query_rw(
                     "UPDATE meetings SET settings = jsonb_set(settings, '{captionsOn}', 'false') \
                      WHERE id = $1 AND COALESCE((settings->>'captionsOn')::boolean, false) = true",
                     &[(&id, Type::INT8)],
@@ -989,8 +1025,8 @@ impl MeetReconcile {
                 continue;
             }
             let bot = format!("cc:{id}");
-            if let Err(e) = c
-                .query(
+            if let Err(e) = self
+                .query_rw(
                     "SELECT notify_meet_state($1, 'captions_state', jsonb_build_object('on', false, 'botIdentity', $2::text))",
                     &[(&id, Type::INT8), (&bot, Type::TEXT)],
                 )
@@ -1003,8 +1039,8 @@ impl MeetReconcile {
         if sessions.is_empty() {
             return;
         }
-        let rows = match c
-            .query(
+        let rows = match self
+            .query_ro(
                 "SELECT id, room_name::text, state, extract(epoch FROM (settings->>'captionsSince')::timestamptz)::float8 \
                  FROM meetings WHERE room_name::text = ANY($1::text[]) \
                  AND (COALESCE((settings->>'captionsOn')::boolean, false) = false OR state = 'ended')",
@@ -1043,4 +1079,25 @@ fn now_secs() -> f64 {
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn meet_reconcile_tick_fails_closed_on_unreachable_pool() {
+        let fast = WorkerPool::from_dsn_with(
+            "postgres://u:p@127.0.0.1:1/db",
+            1,
+            setjoin_pg::Timeouts {
+                pool_wait: Duration::from_millis(20),
+                create: Duration::from_millis(20),
+                statement: Duration::from_millis(20),
+            },
+        )
+        .unwrap();
+        let r = MeetReconcile::new(fast, LiveKit::unconfigured(), None);
+        r.tick().await;
+    }
 }

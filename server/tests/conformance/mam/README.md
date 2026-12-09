@@ -9,9 +9,13 @@ bodies, headers, committed policy/event rows, audit and `device_policy` NOTIFY.
 Only generated identities and timestamps are normalized. Existing goldens are
 rechecked rather than overwritten.
 
-Run `cargo test --locked -p setjoin-gateway --test mam -- --test-threads=1` with
-the assigned disposable DB, owner/app DSNs and `REQUIRE_DB=1`. Serialize with
-other F07 suites: fixtures temporarily replace global policy configuration.
+Run `cargo test --locked -p setjoin-gateway --test suite_admin 'mam::' -- --test-threads=1`
+with `REQUIRE_DB=1` on an otherwise empty, migrated UTC database. The owner
+credential seeds and observes the fixtures. Rust requests use `DB_APP_DSN`,
+and authorized admin reads use `DB_WORKER_DSN`. Private fault views must be
+visible on the connection that executes each statement. Run the suite alone
+because the fixtures temporarily replace global policy configuration and the
+global device listing includes every registry row.
 Recording uses `GOFREE_RECORD_GO_BINARY`, `GOFREE_GO_SOURCE` and optionally
 `GOFREE_GO_COVERAGE_DIR`, as in the [MDM oracle](../devices/README.md), with owned
 container prefix `gofree-devices2`. No accepted divergences.

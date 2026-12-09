@@ -471,6 +471,12 @@ impl Listener {
     /// unconditionally writes `notify_intents`, this keeps all ~95 in-process
     /// conformance `Db::listen` + `Listener::drain` suites working without
     /// spawning a background drainer or adding any production test GUC.
+    ///
+    /// Wait on `FOR UPDATE` (without `SKIP LOCKED`) when a live background
+    /// `NotifyIntentDrain` (e.g. inside spawned `setjoin-gateway` executables)
+    /// already holds row locks on `notify_intents`, so `SENTINEL` cannot overtake
+    /// an uncommitted drain batch and miss notifications (the worker skips intent rows locked by
+    /// this listener, so no deadlock cycle can form).
     pub async fn drain(&mut self, writer: &Client) -> Result<Vec<String>, BoxError> {
         let rows = writer
             .query_typed(
@@ -480,7 +486,7 @@ impl Listener {
                         SELECT id FROM notify_intents \
                          WHERE channel = $1 AND id > $2 \
                          ORDER BY id \
-                         FOR UPDATE SKIP LOCKED \
+                         FOR UPDATE \
                     ) \
                     RETURNING id, payload \
                  ) \

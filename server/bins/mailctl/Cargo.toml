@@ -27,13 +27,13 @@ unicode-properties = { version = "=0.1.4", default-features = false, features = 
 bcrypt = "=0.17.1"
 ring = "=0.17.14"
 jiff = "=0.2.39"
-setjoin-pg = { path = "../../crates/pg" }
+setjoin-pg = { path = "../../crates/pg", features = ["operator"] }
 setjoin-search = { path = "../../crates/search" }
 setjoin-tls = { path = "../../crates/tls", default-features = false }
 setjoin-workqueue = { path = "../../crates/workqueue", features = ["operator"] }
 tokio = { version = "1.54", features = ["rt", "net", "time", "process"] }
-serde_json = { version = "=1.0.145", features = ["raw_value"] }
-serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = { version = "=1.0.157", features = ["raw_value"] }
+serde = { version = "=1.0.230", features = ["derive"] }
 serde-saphyr = { version = "=2.0.0", default-features = false, features = ["deserialize"] }
 csv = "=1.4.0"
 reqwest = { version = "=0.12.28", default-features = false, features = ["blocking", "rustls-tls-native-roots-no-provider"] }

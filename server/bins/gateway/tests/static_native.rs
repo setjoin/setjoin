@@ -44,9 +44,10 @@ async fn call(
     })
     .await;
     // The pool is lazy: a path that never reads the database never connects.
-    let exec = setjoin_pg::ScopedExecutor::from_dsn("postgres://nobody@127.0.0.1:1/none", 1)
-        .map_err(|e| e.0)?;
+    let exec =
+        setjoin_pg::AppPool::from_dsn("postgres://nobody@127.0.0.1:1/none", 1).map_err(|e| e.0)?;
     let surface = setjoin_gateway::surface::SurfaceRoute {
+        tx_factory: crate::common::tx_factory_with(&exec, &None::<setjoin_pg::WorkerPool>),
         discovery: None,
         fallback: None,
         exec,
@@ -214,20 +215,28 @@ async fn both_kill_switches_return_every_route_to_go() -> Result<(), BoxError> {
             }
         })
         .await;
-        let exec = setjoin_pg::ScopedExecutor::from_dsn("postgres://nobody@127.0.0.1:1/none", 1)
+        let exec = setjoin_pg::AppPool::from_dsn("postgres://nobody@127.0.0.1:1/none", 1)
             .map_err(|e| e.0)?;
         let config = config(|_| {});
-        let surface = setjoin_gateway::surface::SurfaceRoute {
-            discovery: None,
-            fallback: None,
-            exec: exec.clone(),
-            worker: None,
-            keys: Arc::new(common::recovery_keys()),
-            issuer: "mailserver".into(),
-            health: Arc::new(setjoin_static::health::HealthGate::new(false)),
-            config: Arc::new(config),
+        let surface = {
+            let __tx_app = exec.clone();
+            setjoin_gateway::surface::SurfaceRoute {
+                tx_factory: crate::common::tx_factory_with(
+                    &__tx_app,
+                    &None::<setjoin_pg::WorkerPool>,
+                ),
+                discovery: None,
+                fallback: None,
+                exec: __tx_app,
+                worker: None,
+                keys: Arc::new(common::recovery_keys()),
+                issuer: "mailserver".into(),
+                health: Arc::new(setjoin_static::health::HealthGate::new(false)),
+                config: Arc::new(config),
+            }
         };
         let assist = setjoin_gateway::assist::AssistRoute {
+            tx_factory: crate::common::tx_factory_with(&exec, &None::<setjoin_pg::WorkerPool>),
             exec,
             keys: Arc::new(common::recovery_keys()),
             issuer: "mailserver".into(),

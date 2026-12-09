@@ -9,7 +9,6 @@ use setjoin_gateway::{
     directory_sync::DirectorySyncRoute, Body, BoxFuture, Config, Gateway, Intercept,
     RequestContext, RouteTable, TrustedProxies,
 };
-use setjoin_pg::ScopedExecutor;
 use std::sync::Arc;
 
 const REDUCER: &str = include_str!("../../../../../sql/reducers/ad_principal_set.sql");
@@ -428,7 +427,7 @@ async fn run_inner(action: &str, kind: &str, fault: Option<&str>) -> Result<(), 
         let s3 = common::fake_upstream(|_| async { Response::new(common::full("")) }).await;
         let go = common::go_oracle::start_named(&db, s3, None, "gofree-dirsync1-http").await?;
         let recording = go.is_some();
-        let exec = ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4)
+        let exec = setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4)
             .map_err(|e| e.0)?
             .with_audit_keys("22".repeat(32), String::new());
         let worker_dsn = if private {
@@ -440,11 +439,11 @@ async fn run_inner(action: &str, kind: &str, fault: Option<&str>) -> Result<(), 
         } else {
             db.dsn.clone()
         };
-        let worker_exec = ScopedExecutor::from_dsn(&worker_dsn, 4)
+        let worker_exec = setjoin_pg::WorkerPool::from_dsn(&worker_dsn, 4)
             .map_err(|e| e.0)?
             .with_audit_keys("22".repeat(32), String::new());
         let adapter = Probe {
-            inner: DirectorySyncRoute {
+            inner: DirectorySyncRoute { tx_factory: crate::common::tx_factory_with(&exec, &Some(&worker_exec)),
                 exec,
                 worker: Some(worker_exec),
                 keys: Arc::new(common::recovery_keys()),
@@ -729,21 +728,22 @@ fn normalize_wave3c_expected(action: &str, label: &str, doc: &mut Value) {
             }
         }
     };
-    let audit_row = |action_name: &str, target_type: &str, target_id: Value, before: Value, after: Value| {
-        json!({
-            "action": action_name,
-            "after_state": after,
-            "before_state": before,
-            "checksum": "<checksum>",
-            "id": "<audit>",
-            "ip": null,
-            "notes": null,
-            "occurred_at": "<timestamp>",
-            "target_id": target_id,
-            "target_type": target_type,
-            "user_id": "<admin>"
-        })
-    };
+    let audit_row =
+        |action_name: &str, target_type: &str, target_id: Value, before: Value, after: Value| {
+            json!({
+                "action": action_name,
+                "after_state": after,
+                "before_state": before,
+                "checksum": "<checksum>",
+                "id": "<audit>",
+                "ip": null,
+                "notes": null,
+                "occurred_at": "<timestamp>",
+                "target_id": target_id,
+                "target_type": target_type,
+                "user_id": "<admin>"
+            })
+        };
 
     match (action, label) {
         ("config", "success" | "invalid") if is_obs => {

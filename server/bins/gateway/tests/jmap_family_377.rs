@@ -911,7 +911,7 @@ async fn continuity_without_signer_returns_forbidden_natively() -> Result<(), Bo
 
     let outcome = std::panic::AssertUnwindSafe(async {
         let mut services = JmapServices::new(
-            common::patient_exec(&db.dsn, 4)?,
+            common::patient_worker(&db.dsn, 4)?,
             "mail.test".into(),
             52428800,
         );
@@ -919,14 +919,14 @@ async fn continuity_without_signer_returns_forbidden_natively() -> Result<(), Bo
         if services.continuity_signer.is_some() {
             return Err("expected continuity_signer to be None".into());
         }
-        let commands = Arc::new(JmapCommands {
+        let commands = Arc::new({ let __tx_app = common::patient_exec(db.app.as_deref().unwrap_or(&db.dsn), 4)?; JmapCommands { tx_factory: crate::common::tx_factory_with(&__tx_app, &None::<setjoin_pg::WorkerPool>),
             services: Some(Arc::new(services)),
             worker: None,
-            exec: common::patient_exec(db.app.as_deref().unwrap_or(&db.dsn), 4)?,
+            exec: __tx_app,
             keys: common::recovery_keys(),
             issuer: "mailserver".into(),
             denylist: Some(common::loaded_denylist(&db).await?),
-        });
+        } });
         let gateway = Gateway::new(
             Config {
                 upstream: None,

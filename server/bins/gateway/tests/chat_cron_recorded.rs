@@ -5,7 +5,7 @@ mod common;
 use common::BoxError;
 use serde_json::{json, Value};
 use setjoin_conformance::harness::Db;
-use setjoin_pg::workers::WorkerDatabase;
+use setjoin_pg::WorkerPool;
 
 const HMAC: &str = "gofree-chat-cron-oracle-hmac-key";
 const GO_OFF: &str = "cron:chat-chain-anchor,cron:chat-purge-expired";
@@ -105,7 +105,9 @@ async fn run(
         )
         .await?
         .get(0);
-    let native = WorkerDatabase::new(&db.dsn)?.with_audit_keys(String::new(), HMAC.into());
+    let native = WorkerPool::from_dsn(&db.dsn, 4)
+        .map_err(|e| e.0)?
+        .with_audit_keys(String::new(), HMAC.into());
     let mut phases = Vec::new();
     for (name, at, go_off, action) in PHASES {
         if recording {

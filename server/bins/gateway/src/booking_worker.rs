@@ -2,25 +2,29 @@
 //! requests whose verification window has passed as expired. One fixed reducer
 //! statement on the worker credential; Go waits a full interval before its
 //! first sweep and logs-and-continues on error, as this does.
-use setjoin_pg::workers::WorkerDatabase;
+use setjoin_pg::WorkerPool;
 use std::{future::Future, time::Duration};
 
 pub const INTERVAL: Duration = Duration::from_secs(600);
 
 pub struct BookingExpiry {
-    db: WorkerDatabase,
+    pool: WorkerPool,
 }
 
 impl BookingExpiry {
-    pub fn new(db: WorkerDatabase) -> Self {
-        Self { db }
+    pub fn new(pool: WorkerPool) -> Self {
+        Self { pool }
     }
 
     /// One sweep: Go's `SELECT booking_expire_due()`.
     pub async fn tick(&self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        self.db
-            .run_cron_statement(setjoin_calendar::EXPIRE_DUE)
-            .await
+        let mut tx = self.pool.begin_read_write().await.map_err(|e| e.message)?;
+        if let Err(err) = tx.query(setjoin_calendar::EXPIRE_DUE, &[]).await {
+            let _ = tx.rollback().await;
+            return Err(err.message.into());
+        }
+        tx.commit().await.map_err(|e| e.message)?;
+        Ok(())
     }
 
     pub async fn run_until(self, stop: impl Future<Output = ()> + Send) {

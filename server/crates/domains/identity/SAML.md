@@ -81,8 +81,9 @@ cookie nor redirect. The OIDC callback still rejects a SAML-kind flow; the ACS c
 
 Shared unlink requires fresh AAL2 and CSRF admission before decoding the target
 and the first JSON value (16KiB, Go field folding and trailing-value behavior).
-`identity_links::unlink` uses the verified session owner and explicit worker
-credential; the canonical reducer owns all effects. Its private receipt commits
+`identity_links::unlink` uses the verified session owner on the user-scoped
+app credential; the `SECURITY DEFINER` canonical reducer requires the verified
+actor and owns all effects. Its private receipt commits
 with the detach/revocations/audit/notifications. Only acknowledged COMMIT returns
 the unchanged PostgreSQL JSON body; UNKNOWN returns 503 and an operation ID.
 

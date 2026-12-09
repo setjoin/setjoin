@@ -82,14 +82,14 @@ setjoin-blobs = { path = "../../crates/domains/blobs" }
 setjoin-contracts = { path = "../../crates/contracts" }
 setjoin-db = { path = "../../crates/db" }
 setjoin-jmap = { path = "../../crates/domains/jmap" }
-setjoin-pg = { path = "../../crates/pg", features = ["mint", "worker-pool"] }
+setjoin-pg = { path = "../../crates/pg", features = ["worker-pool"] }
 setjoin-workqueue = { path = "../../crates/workqueue", features = ["worker"] }
 # Whole-listener IMAP swap (#345): runs in this process behind systemd sockets.
 setjoin-imap = { path = "../../crates/protocols/imap" }
 # Push-intent drain (#408): provider transports shared with mailctl.
 setjoin-push = { path = "../../crates/push" }
 # JMAP body/response JSON. Exact pins, reviewed with Cargo.lock.
-serde_json = { version = "=1.0.145", features = ["raw_value"] }
+serde_json = { version = "=1.0.157", features = ["raw_value"] }
 base64 = "=0.22.1"
 x509-parser = "=0.18.1"
 getrandom = "=0.2.17"
@@ -104,7 +104,7 @@ hyper-util = { version = "=0.1.21", features = ["client-legacy", "http1", "http2
 tokio = { version = "=1.54.1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 rust-s3 = { version = "=0.38.0", default-features = false, features = ["with-tokio"] }
 quick-xml = { version = "=0.41.0", features = ["serialize"] }
-serde = { version = "=1.0.229", features = ["derive"] }
+serde = { version = "=1.0.230", features = ["derive"] }
 reqwest = { version = "=0.12.28", default-features = false, features = ["rustls-tls-native-roots-no-provider", "gzip", "json"] }
 
 ring = "=0.17.14"

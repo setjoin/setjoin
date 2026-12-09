@@ -118,7 +118,15 @@ async fn log_event(
     ip: Option<&str>,
 ) {
     // Best effort, errors swallowed: logging never breaks authentication.
-    setjoin_authz::basic::record_event(&s.server.db, user, event, provider, email, ip).await;
+    setjoin_authz::basic::record_event(
+        s.server.tx_factory.app_pool(),
+        user,
+        event,
+        provider,
+        email,
+        ip,
+    )
+    .await;
 }
 
 async fn webhook(s: &Session, success: bool, email: &str, provider: &str, ip: &str) {
@@ -184,9 +192,14 @@ async fn credentials(s: &mut Session, tag: &str, email: &str, password: &str, st
             ThreatAction::Allow => {}
         }
     }
-    let auth_exec = s.server.auth_db.as_ref().unwrap_or(&s.server.db);
-    let verdict =
-        setjoin_authz::basic::verify(auth_exec, &s.server.passwords, email, password, POLICY).await;
+    let verdict = setjoin_authz::basic::verify(
+        &s.server.tx_factory,
+        &s.server.passwords,
+        email,
+        password,
+        POLICY,
+    )
+    .await;
     match verdict {
         Verdict::AppPassword(user) => {
             meta.app_password = true;
@@ -292,10 +305,7 @@ async fn admit(
     if app {
         webhook(s, true, email, "app_password", client_ip).await;
     }
-    let Some(tx_factory) = s.server.tx_factory.clone() else {
-        deny(s, tag, "NO internal error");
-        return;
-    };
+    let tx_factory = s.server.tx_factory.clone();
     let Ok(actor) = ActorId::new(user) else {
         deny(s, tag, "NO internal error");
         return;
@@ -402,7 +412,13 @@ async fn deny_if_imap_disabled(
 }
 
 async fn deny_if_policy_gate_blocks(s: &mut Session, tag: &str, user: i64) -> bool {
-    match policy_gate::check_protocol_post_auth(&s.server.db, ProtocolSurface::Imap, user).await {
+    match policy_gate::check_protocol_post_auth(
+        s.server.tx_factory.app_pool(),
+        ProtocolSurface::Imap,
+        user,
+    )
+    .await
+    {
         Ok(()) => false,
         Err(GateDenial::SessionRevoked) => deny(s, tag, "NO Session revoked"),
         Err(GateDenial::ProtocolDisabled(_)) => deny(s, tag, "NO IMAP disabled by administrator"),

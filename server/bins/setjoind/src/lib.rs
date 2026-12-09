@@ -20,7 +20,7 @@ use setjoin_boot::Subsystems;
 use setjoin_gateway::activation::{Activated, SdNotify};
 use setjoin_gateway::configuration::{Runtime as ConfigRuntime, Settings};
 use setjoin_gateway::runtime::{run_with_options, RuntimeOptions, DEFAULT_DRAIN_TIMEOUT};
-use setjoin_pg::{ListenHub, ScopedExecutor};
+use setjoin_pg::{AdminWorkerPool, AppPool, ListenHub};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 
@@ -329,16 +329,15 @@ async fn init_in_process_auth(
         &std::env::var("RUST_WORKERS_ON").unwrap_or_default(),
         &std::env::var("GO_WORKERS_OFF").unwrap_or_default(),
     )?;
-    let exec = ScopedExecutor::from_dsn(&config.dsn, 25)
-        .map_err(|e| format!("open auth request pool: {}", e.0))?;
+    let app_pool =
+        AppPool::from_dsn(&config.dsn, 25).map_err(|e| format!("open auth request pool: {e}"))?;
     let worker_dsn = config
         .worker_dsn
         .as_deref()
         .filter(|s| !s.is_empty())
         .unwrap_or(&config.dsn);
-    let worker_exec = ScopedExecutor::from_dsn(worker_dsn, 8)
-        .map_err(|e| format!("open auth worker pool: {}", e.0))?;
-
+    let admin_pool = AdminWorkerPool::from_dsn(worker_dsn, 8)
+        .map_err(|e| format!("open auth worker pool: {e}"))?;
     let worker_pools =
         setjoin_threat::WorkerPools::from_dsns(&config.dsn, config.worker_dsn.as_deref())
             .map_err(|e| e.to_string())?;
@@ -356,9 +355,10 @@ async fn init_in_process_auth(
             }
         }
     };
-    let gate = setjoin_threat::Gate::load(exec.clone(), worker_pools, config.threat.clone(), geo)
-        .await
-        .map_err(|e| format!("auth threat gate init failed: {e}"))?;
+    let gate =
+        setjoin_threat::Gate::load(app_pool.clone(), worker_pools, config.threat.clone(), geo)
+            .await
+            .map_err(|e| format!("auth threat gate init failed: {e}"))?;
     let watchers = if let Some(hub) = listen_hub {
         setjoin_threat::Watchers::start_with_hub(gate.clone(), hub)
             .await
@@ -374,8 +374,9 @@ async fn init_in_process_auth(
     };
 
     let auth_runtime = if shared_runtime {
-        let tasks = setjoin_threat::RuntimeTasks::new(&config.dsn, config.worker_dsn.as_deref())
-            .map_err(|e| e.to_string())?;
+        let tasks =
+            setjoin_threat::RuntimeTasks::new(config.worker_dsn.as_deref().unwrap_or_default())
+                .map_err(|e| e.to_string())?;
         eprintln!("auth-runtime armed: feed=30m token_gc=1m");
         Some(tasks)
     } else {
@@ -389,10 +390,16 @@ async fn init_in_process_auth(
     let tls_key = config.tls_key.clone();
 
     let server = Arc::new(
-        AuthServer::load_shared(exec, Some(worker_exec), config, unified_with_http)
-            .await?
-            .with_gate(gate.clone())
-            .with_boot_posture(boot_posture),
+        AuthServer::load_shared_with_hub(
+            app_pool,
+            Some(admin_pool),
+            config,
+            unified_with_http,
+            listen_hub.cloned(),
+        )
+        .await?
+        .with_gate(gate.clone())
+        .with_boot_posture(boot_posture),
     );
     let (saml_listener, rp_listener, ca_listener) = match listen_hub {
         Some(hub) => (
@@ -527,21 +534,15 @@ pub async fn run_subsystems(
         // `--subsystems=auth` mode using the resolved auth/YAML config DSN so
         // session_revoke / identity_link intents are never stranded even on
         // YAML-only setups when `workers` is stopped or on another host.
-        let resolved_dsn = if !auth.config_dsn.is_empty() {
-            Some(auth.config_dsn.clone())
-        } else {
-            let s = configuration.startup_settings().string("db.dsn");
-            (!s.is_empty()).then_some(s)
-        };
         let resolved_worker = auth.config_worker_dsn.clone().or_else(|| {
             let s = configuration.startup_settings().string("db.worker_dsn");
             (!s.is_empty()).then_some(s)
         });
-        let auth_notify_drain = resolved_dsn
-            .and_then(|dsn| {
-                setjoin_pg::workers::WorkerDatabase::from_dsns(&dsn, resolved_worker.as_deref())
-                    .ok()
-            })
+        let auth_notify_drain = resolved_worker
+            .as_deref()
+            .map(|dsn| setjoin_pg::WorkerPool::from_dsn(dsn, 4))
+            .transpose()
+            .map_err(|e| format!("open notify worker pool: {e}"))?
             .map(|db| {
                 let stop = shutdown.clone();
                 let worker = setjoin_gateway::notify_drain::NotifyIntentDrain::new(db);
@@ -662,49 +663,87 @@ pub async fn run_subsystems(
 
     // Wave 2.1 (#548): run NotifyIntentDrain unconditionally whenever any
     // subsystem that can invoke app_notify is active, using resolved config DSN.
+    let resolved_dsn = auth_bundle
+        .as_ref()
+        .map(|b| b.config_dsn.clone())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let s = configuration.startup_settings().string("db.dsn");
+            (!s.is_empty()).then_some(s)
+        })
+        .or_else(|| std::env::var("DB_DSN").ok().filter(|s| !s.is_empty()));
+    let resolved_worker = auth_bundle
+        .as_ref()
+        .and_then(|b| b.config_worker_dsn.clone())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let s = configuration.startup_settings().string("db.worker_dsn");
+            (!s.is_empty()).then_some(s)
+        })
+        .or_else(|| {
+            std::env::var("DB_WORKER_DSN")
+                .ok()
+                .filter(|s| !s.is_empty())
+        });
+    let enc_key = std::env::var("DB_ENCRYPTION_KEY").unwrap_or_default();
+    let hmac_key = std::env::var("AUDIT_HMAC_KEY").unwrap_or_default();
+    let pool_size = || {
+        std::env::var("GATEWAY_DB_POOL")
+            .ok()
+            .map_or(Ok(8), |v| v.parse::<usize>())
+            .map_err(|e| format!("GATEWAY_DB_POOL: {e}"))
+    };
+    let keyed = !enc_key.is_empty() || !hmac_key.is_empty();
+    let injected_worker_pool = resolved_worker
+        .as_deref()
+        .map(|dsn| {
+            let pool = setjoin_pg::WorkerPool::from_dsn(dsn, pool_size()?.max(2))
+                .map_err(|e| format!("open capability WorkerPool: {e}"))?;
+            Ok::<_, String>(if keyed {
+                pool.with_audit_keys(enc_key.clone(), hmac_key.clone())
+            } else {
+                pool
+            })
+        })
+        .transpose()?;
     if !subsystems.workers {
-        let resolved_dsn = auth_bundle
-            .as_ref()
-            .map(|b| b.config_dsn.clone())
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                let s = configuration.startup_settings().string("db.dsn");
-                (!s.is_empty()).then_some(s)
-            })
-            .or_else(|| std::env::var("DB_DSN").ok().filter(|s| !s.is_empty()));
-        let resolved_worker = auth_bundle
-            .as_ref()
-            .and_then(|b| b.config_worker_dsn.clone())
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                let s = configuration.startup_settings().string("db.worker_dsn");
-                (!s.is_empty()).then_some(s)
-            })
-            .or_else(|| {
-                std::env::var("DB_WORKER_DSN")
-                    .ok()
-                    .filter(|s| !s.is_empty())
-            });
-        if let Some(dsn) = resolved_dsn {
-            if let Ok(db) =
-                setjoin_pg::workers::WorkerDatabase::from_dsns(&dsn, resolved_worker.as_deref())
-            {
-                let stop = shutdown.clone();
-                let drainer = setjoin_gateway::notify_drain::NotifyIntentDrain::new(db);
-                extra_tasks.push(tokio::spawn(async move {
-                    drainer.run_until(stop.cancelled_owned()).await;
-                }));
-            }
+        if let Some(pool) = injected_worker_pool.clone() {
+            let stop = shutdown.clone();
+            let drainer = setjoin_gateway::notify_drain::NotifyIntentDrain::new(pool);
+            extra_tasks.push(tokio::spawn(async move {
+                drainer.run_until(stop.cancelled_owned()).await;
+            }));
         }
     }
-
-    let schedule_leases = !matches!(
-        std::env::var("SETJOIN_SCHEDULE_LEASES")
-            .ok()
-            .as_deref()
-            .map(str::trim),
-        Some("off" | "false" | "0")
-    );
+    let injected_tx_factory = if let Some(dsn) = resolved_dsn
+        .as_deref()
+        .filter(|_| subsystems.http || subsystems.protocols)
+    {
+        let mut app_pool = setjoin_pg::AppPool::from_dsn(dsn, pool_size()?)
+            .map_err(|e| format!("open capability AppPool: {e}"))?;
+        if keyed {
+            app_pool = app_pool.with_audit_keys(enc_key, hmac_key);
+        }
+        let (watch_tx, watch_rx) = tokio::sync::watch::channel(false);
+        let (factory, listener) = setjoin_authz::policy_runtime::runtime_tx_factory(
+            app_pool,
+            injected_worker_pool.as_ref().map(setjoin_pg::WorkerPool::admin_pool),
+            listen_hub.as_ref(),
+            watch_rx,
+        )
+        .await?;
+        if let Some(handle) = listener {
+            let stop = shutdown.clone();
+            extra_tasks.push(tokio::spawn(async move {
+                stop.cancelled().await;
+                drop(watch_tx);
+                let _ = handle.await;
+            }));
+        }
+        Some(factory)
+    } else {
+        None
+    };
     let options = RuntimeOptions {
         subsystems,
         auth_authority,
@@ -721,8 +760,8 @@ pub async fn run_subsystems(
         boot_posture,
         always_run_notify_drain: subsystems.workers,
         enable_work_queue: false,
-        use_schedule_leases: subsystems.workers && schedule_leases,
-        require_worker_bypassrls: subsystems.workers,
+        tx_factory: injected_tx_factory,
+        worker_pool: injected_worker_pool,
     };
 
     let result = run_with_options(configuration, options).await;

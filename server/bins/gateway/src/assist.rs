@@ -10,22 +10,23 @@ use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use hyper::{Method, Request, Response};
 use setjoin_authz::token::KeySource;
-use setjoin_pg::{ScopedExecutor, Type};
+use setjoin_pg::{AppPool, Type};
 use setjoin_static::assist as logic;
 use setjoin_static::wellknown::go_json_string;
 use std::sync::Arc;
 
 pub struct AssistRoute<K: KeySource + 'static> {
-    pub exec: ScopedExecutor,
+    pub exec: AppPool,
     pub keys: Arc<K>,
     pub issuer: String,
+    pub tx_factory: setjoin_authz::principals::TxFactory,
 }
 
 /// Feature toggle lookup for a default-OFF key; `None` when the read failed
 /// so the caller fails closed.
-pub(crate) async fn feature_on(exec: &ScopedExecutor, key: &str) -> Option<bool> {
+pub(crate) async fn feature_on(exec: &AppPool, key: &str) -> Option<bool> {
     let rows = exec
-        .read(
+        .run_public_read_pipelined(
             "SELECT coalesce((SELECT enabled FROM feature_toggles WHERE key=$1),false)",
             &[(&key, Type::TEXT)],
         )
@@ -137,7 +138,12 @@ impl<K: KeySource + 'static> Intercept for AssistRoute<K> {
     }
 
     fn handle(&self, mut r: Request<Body>, c: RequestContext) -> BoxFuture<Response<Body>> {
-        let (exec, keys, issuer) = (self.exec.clone(), self.keys.clone(), self.issuer.clone());
+        let (exec, keys, issuer, factory) = (
+            self.exec.clone(),
+            self.keys.clone(),
+            self.issuer.clone(),
+            self.tx_factory.clone(),
+        );
         let language = crate::chat_channels::problem_language(r.headers());
         Box::pin(async move {
             let mut nonce = [0; 16];
@@ -210,19 +216,6 @@ impl<K: KeySource + 'static> Intercept for AssistRoute<K> {
             if let Err(why) = logic::validate(&request) {
                 return invalid(&c, id, why.detail());
             }
-            let Some(factory) = crate::policy_composition::tx_factory_from_executors(&exec, None)
-            else {
-                return typed_problem(
-                    503,
-                    "service-unavailable",
-                    "Service Unavailable",
-                    "AI assist is temporarily unavailable.",
-                    &instance,
-                    &language,
-                    &c,
-                    id,
-                );
-            };
             let config = match logic::load_config(&factory).await {
                 Ok(config) => config,
                 Err(logic::ConfigError::NotConfigured) => {

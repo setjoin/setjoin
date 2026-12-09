@@ -13,12 +13,12 @@ use setjoin_mail_security::dmarc as dmarc_db;
 use setjoin_mail_security::quarantine as quarantine_db;
 use setjoin_mail_security::queue as queue_db;
 use setjoin_mail_security::sql as mailsec_sql;
-use setjoin_pg::{CommandOutcome, ScopedExecutor, StatementFailure};
+use setjoin_pg::{AppPool, CommandOutcome, StatementFailure, WorkerPool};
 use std::sync::Arc;
 
 pub struct MailSecurityRoute<K: KeySource + 'static> {
-    pub exec: ScopedExecutor,
-    pub worker: ScopedExecutor,
+    pub exec: AppPool,
+    pub worker: WorkerPool,
     pub keys: Arc<K>,
     pub issuer: String,
     /// Where `POST /admin/tls/import-cert` writes (`<tls.autocert_cache_dir>/imported`).
@@ -27,10 +27,15 @@ pub struct MailSecurityRoute<K: KeySource + 'static> {
     pub secrets: crate::admin_identity_v2::SourceSecrets,
     /// The user trace's identity hostnames and loopback JMAP base.
     pub trace: crate::mail_security_trace::TraceConfig,
+    tx_factory: setjoin_authz::principals::TxFactory,
 }
 
 impl<K: KeySource + 'static> MailSecurityRoute<K> {
-    pub fn new(exec: ScopedExecutor, worker: ScopedExecutor, keys: Arc<K>, issuer: String) -> Self {
+    pub fn new(exec: AppPool, worker: WorkerPool, keys: Arc<K>, issuer: String) -> Self {
+        let tx_factory = setjoin_authz::principals::TxFactory::without_listener(
+            exec.clone(),
+            Some(worker.admin_pool()),
+        );
         Self {
             exec,
             worker,
@@ -39,7 +44,12 @@ impl<K: KeySource + 'static> MailSecurityRoute<K> {
             import_dir: crate::mail_security_tls::import_dir_from_env(),
             secrets: crate::admin_identity_v2::SourceSecrets::from_process_env(),
             trace: crate::mail_security_trace::TraceConfig::from_env(),
+            tx_factory,
         }
+    }
+    pub fn with_tx_factory(mut self, tx_factory: setjoin_authz::principals::TxFactory) -> Self {
+        self.tx_factory = tx_factory;
+        self
     }
     pub fn with_trace(mut self, trace: crate::mail_security_trace::TraceConfig) -> Self {
         self.trace = trace;
@@ -371,17 +381,14 @@ fn parse_id(text: &str) -> Option<i64> {
 /// for FORCE-RLS admin mutations whose frozen-Go parity contract emits no
 /// `admin_audit_log` row.
 pub(crate) async fn worker_bool_command(
-    worker: &ScopedExecutor,
+    worker: &WorkerPool,
     contract: &'static setjoin_pg::SqlContract,
     args: &[i64],
     cmd: &'static str,
     operation: [u8; 16],
 ) -> CommandOutcome<bool, StatementFailure> {
     let op = setjoin_contracts::ids::OperationId(operation);
-    let Some(pool) = worker.try_worker_pool() else {
-        return CommandOutcome::RolledBack(setjoin_pg::Rejection::Unavailable);
-    };
-    let mut tx = match pool.begin_read_write().await {
+    let mut tx = match worker.begin_read_write().await {
         Ok(tx) => tx,
         Err(e) => return CommandOutcome::RolledBack(setjoin_pg::Rejection::Statement(e)),
     };
@@ -467,6 +474,7 @@ impl<K: KeySource + 'static> Intercept for MailSecurityRoute<K> {
         let import_dir = self.import_dir.clone();
         let secrets = self.secrets.clone();
         let trace = self.trace.clone();
+        let factory = self.tx_factory.clone();
         Box::pin(async move {
             let what = action(r.method(), r.uri().path()).expect("matched route");
             let verdict =
@@ -474,11 +482,6 @@ impl<K: KeySource + 'static> Intercept for MailSecurityRoute<K> {
             let auth = match verdict {
                 Ok(auth) => auth,
                 Err(refusal) => return crate::deny::answer(refusal, r, &c).await,
-            };
-            let Some(factory) =
-                crate::policy_composition::tx_factory_from_executors(&exec, Some(&worker))
-            else {
-                return bare(503, "service unavailable", &c, "");
             };
             let Some(operation) = crate::jmap::random() else {
                 return bare(503, "service unavailable", &c, "");

@@ -12,7 +12,6 @@ use setjoin_conformance::{fixture, harness::Db};
 use setjoin_gateway::{
     admin_users_lifecycle::AdminUsersLifecycleRoute, Config, Gateway, RouteTable, TrustedProxies,
 };
-use setjoin_pg::ScopedExecutor;
 use std::sync::{Arc, Mutex};
 
 const ROLE: i64 = 950101;
@@ -91,7 +90,8 @@ fn signature_ok(header: &str, body: &str) -> bool {
 }
 
 #[tokio::test]
-async fn lifecycle_events_are_delivered_by_rust_to_matching_subscriptions() -> Result<(), BoxError> {
+async fn lifecycle_events_are_delivered_by_rust_to_matching_subscriptions() -> Result<(), BoxError>
+{
     let Some(db) = Db::for_case("admin6-delivery") else {
         return Ok(());
     };
@@ -116,7 +116,11 @@ async fn lifecycle_events_are_delivered_by_rust_to_matching_subscriptions() -> R
         .await?;
     let seen: Seen = Arc::default();
     let hook = receiver(seen.clone()).await;
-    let subscribe = |path: &'static str, event: &'static str, scope: &'static str, user: Option<i64>, active: bool| {
+    let subscribe = |path: &'static str,
+                     event: &'static str,
+                     scope: &'static str,
+                     user: Option<i64>,
+                     active: bool| {
         let owner = &owner;
         let url = format!("http://{hook}{path}");
         async move {
@@ -142,8 +146,17 @@ async fn lifecycle_events_are_delivered_by_rust_to_matching_subscriptions() -> R
         subscribe("/updated-inactive", "user.updated", "organization", None, false).await?;
         subscribe("/deleted-org", "user.deleted", "organization", None, true).await?;
         let patient = std::time::Duration::from_secs(30);
-        let mk = |dsn: &str| -> Result<ScopedExecutor, BoxError> {
-            Ok(ScopedExecutor::from_dsn_with(
+        let mk = |dsn: &str| -> Result<setjoin_pg::AppPool, BoxError> {
+            Ok(setjoin_pg::AppPool::from_dsn_with(
+                dsn,
+                4,
+                setjoin_pg::Timeouts { pool_wait: patient, create: patient, statement: patient },
+            )
+            .map_err(|e| e.0)?
+            .with_audit_keys("22".repeat(32), String::new()))
+        };
+        let mk_worker = |dsn: &str| -> Result<setjoin_pg::WorkerPool, BoxError> {
+            Ok(setjoin_pg::WorkerPool::from_dsn_with(
                 dsn,
                 4,
                 setjoin_pg::Timeouts { pool_wait: patient, create: patient, statement: patient },
@@ -152,22 +165,27 @@ async fn lifecycle_events_are_delivered_by_rust_to_matching_subscriptions() -> R
             .with_audit_keys("22".repeat(32), String::new()))
         };
         let dispatcher = setjoin_gateway::webhook::Dispatcher::unguarded_for_tests(
-            setjoin_pg::workers::WorkerDatabase::new(&db.dsn)?,
+            setjoin_pg::WorkerPool::from_dsn_with(
+                &db.dsn,
+                1,
+                setjoin_gateway::webhook::pool_timeouts(),
+            )
+            .map_err(|e| e.0)?,
             Some(setjoin_platform::webhook_secret::SecretCodec::new(
                 b"gofree-delivery-master",
                 setjoin_config_secret::CryptoProfile::Standard,
             )),
         );
-        let route = AdminUsersLifecycleRoute {
-            exec: mk(db.app.as_deref().unwrap_or(&db.dsn))?,
-            worker: mk(&db.dsn)?,
+        let route = { let __tx_app = mk(db.app.as_deref().unwrap_or(&db.dsn))?; let __tx_worker = mk_worker(&db.dsn)?; AdminUsersLifecycleRoute { tx_factory: crate::common::tx_factory_with(&__tx_app, &__tx_worker),
+            exec: __tx_app,
+            worker: __tx_worker,
             keys: Arc::new(common::recovery_keys()),
             issuer: "mailserver".into(),
             authserver_url: String::new(),
             internal_key: String::new(),
             authority: None,
             dispatcher: dispatcher.clone(),
-        };
+        } };
         let pub_worker = setjoin_gateway::webhook::PublicationWorker::new(dispatcher.clone());
         let go_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counter = go_calls.clone();
@@ -303,7 +321,10 @@ async fn lifecycle_events_are_delivered_by_rust_to_matching_subscriptions() -> R
         .await?;
     owner.execute("UPDATE admin_role_assignments SET expires_at=now()-interval '1 hour' WHERE role_group_id=$1", &[&ROLE]).await?;
     owner
-        .execute("DELETE FROM admin_role_assignments WHERE role_group_id=$1", &[&ROLE])
+        .execute(
+            "DELETE FROM admin_role_assignments WHERE role_group_id=$1",
+            &[&ROLE],
+        )
         .await?;
     owner
         .execute("DELETE FROM admin_role_groups WHERE id=$1", &[&ROLE])

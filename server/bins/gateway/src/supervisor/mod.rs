@@ -34,6 +34,9 @@ pub struct SupervisorConfig {
     pub listen_hub: Option<ListenHub>,
     pub drain_timeout: Duration,
     pub pool_size: usize,
+    /// Optional pre-constructed long-lived `WorkerPool` injected by `setjoind`
+    /// (`WorkerSupervisor::boot` still runs fail-closed `verify_bypassrls()`).
+    pub worker_pool: Option<WorkerPool>,
 }
 
 impl SupervisorConfig {
@@ -54,7 +57,13 @@ impl SupervisorConfig {
             listen_hub: None,
             drain_timeout: DEFAULT_SHUTDOWN_DEADLINE,
             pool_size: 16,
+            worker_pool: None,
         }
+    }
+
+    pub fn with_worker_pool(mut self, pool: Option<WorkerPool>) -> Self {
+        self.worker_pool = pool;
+        self
     }
 
     pub fn with_owner_dsn(mut self, dsn: Option<String>) -> Self {
@@ -217,9 +226,14 @@ impl WorkerSupervisor {
     /// Verify `BYPASSRLS` / superuser privilege on `config.worker_dsn` BEFORE
     /// spawning any worker task or signalling `READY=1`.
     pub async fn boot(config: SupervisorConfig) -> Result<Self, String> {
-        let mut pool = WorkerPool::from_dsn(&config.worker_dsn, config.pool_size.max(2))
-            .map_err(|e| format!("worker supervisor pool init failed: {}", e.0))?;
-        if !config.encryption_key.is_empty() || !config.audit_hmac_key.is_empty() {
+        let mut pool = match config.worker_pool {
+            Some(p) => p,
+            None => WorkerPool::from_dsn(&config.worker_dsn, config.pool_size.max(2))
+                .map_err(|e| format!("worker supervisor pool init failed: {}", e.0))?,
+        };
+        if !pool.has_audit_keys()
+            && (!config.encryption_key.is_empty() || !config.audit_hmac_key.is_empty())
+        {
             pool =
                 pool.with_audit_keys(config.encryption_key.clone(), config.audit_hmac_key.clone());
         }
@@ -287,6 +301,21 @@ impl WorkerSupervisor {
         self.tasks.spawn(async move { (name, fut.await) });
     }
 
+    async fn join_tasks(&mut self, first_error: &mut Option<String>) {
+        while let Some(joined) = self.tasks.join_next().await {
+            match joined {
+                Ok((_, Ok(()))) => {}
+                Ok((name, Err(err))) => {
+                    first_error.get_or_insert_with(|| format!("{name}: {err}"));
+                }
+                Err(err) if !err.is_cancelled() => {
+                    first_error.get_or_insert_with(|| format!("supervised task join error: {err}"));
+                }
+                Err(_) => {}
+            }
+        }
+    }
+
     /// Execute the single-deadline graceful shutdown sequence:
     /// - `T0`: cancel `ctx.cancel` (stop new claims immediately).
     /// - `T0 → T0+25s` (proportional for shorter deadlines): cooperative settle.
@@ -297,13 +326,10 @@ impl WorkerSupervisor {
     pub async fn shutdown(mut self) -> Result<(), String> {
         let t0 = Instant::now();
         let hard_deadline = t0 + self.drain_timeout;
-        let coop_budget = if self.drain_timeout >= Duration::from_secs(30) {
-            Duration::from_secs(25)
-        } else {
-            self.drain_timeout
-                .mul_f64(25.0 / 30.0)
-                .max(Duration::from_millis(50))
-        };
+        // Database commit latency does not shrink with the configured deadline.
+        // Leave the normal five seconds for settlement, up to half a short drain.
+        let settle_budget = (self.drain_timeout / 2).min(Duration::from_secs(5));
+        let coop_budget = (self.drain_timeout - settle_budget).min(Duration::from_secs(25));
 
         // T0: Stop claiming new work/schedules immediately.
         self.ctx.cancel.cancel();
@@ -311,25 +337,7 @@ impl WorkerSupervisor {
         let mut first_error: Option<String> = None;
 
         // T0 -> T0 + coop_budget: cooperative join.
-        let coop_res = tokio::time::timeout(coop_budget, async {
-            while let Some(joined) = self.tasks.join_next().await {
-                match joined {
-                    Ok((_, Ok(()))) => {}
-                    Ok((name, Err(err))) => {
-                        if first_error.is_none() {
-                            first_error = Some(format!("{name}: {err}"));
-                        }
-                    }
-                    Err(err) if !err.is_cancelled() => {
-                        if first_error.is_none() {
-                            first_error = Some(format!("supervised task join error: {err}"));
-                        }
-                    }
-                    Err(_) => {}
-                }
-            }
-        })
-        .await;
+        let coop_res = tokio::time::timeout(coop_budget, self.join_tasks(&mut first_error)).await;
 
         // T0 + coop_budget: cancel abort_inflight first (giving in-flight tasks a
         // bounded grace slice to exit cleanly BEFORE abort_all). Only release
@@ -341,21 +349,16 @@ impl WorkerSupervisor {
                 .saturating_duration_since(Instant::now())
                 .min(Duration::from_secs(2));
             let grace = (reap_budget / 2).min(Duration::from_secs(1));
-            let grace_done = tokio::time::timeout(grace, async {
-                while self.tasks.join_next().await.is_some() {}
-            })
-            .await
-            .is_ok();
+            let grace_done = tokio::time::timeout(grace, self.join_tasks(&mut first_error))
+                .await
+                .is_ok();
             if !grace_done {
                 self.tasks.abort_all();
                 let rem_reap = hard_deadline
                     .saturating_duration_since(Instant::now())
                     .min(reap_budget.saturating_sub(grace))
                     .max(Duration::from_millis(50));
-                let _ = tokio::time::timeout(rem_reap, async {
-                    while self.tasks.join_next().await.is_some() {}
-                })
-                .await;
+                let _ = tokio::time::timeout(rem_reap, self.join_tasks(&mut first_error)).await;
                 false
             } else {
                 true
@@ -373,19 +376,33 @@ impl WorkerSupervisor {
                 let release_budget = hard_deadline
                     .saturating_duration_since(Instant::now())
                     .min(Duration::from_secs(3));
-                if !release_budget.is_zero() {
-                    let store = self.ctx.schedule_store.clone();
-                    let queue = self.ctx.work_queue.clone();
-                    let node_id = self.ctx.node_id.clone();
-                    let _ = tokio::time::timeout(release_budget, async move {
-                        for (task_name, token) in schedule_leases {
-                            let _ = store.release(&task_name, token, &node_id).await;
+                let release = async {
+                    for (task_name, token) in schedule_leases {
+                        if let Err(e) = self
+                            .ctx
+                            .schedule_store
+                            .release(&task_name, token, &self.ctx.node_id)
+                            .await
+                        {
+                            first_error.get_or_insert_with(|| {
+                                format!("release schedule {task_name}: {e}")
+                            });
                         }
-                        for (id, gen) in work_leases {
-                            let _ = queue.release(id, gen, &node_id).await;
+                    }
+                    for (id, generation) in work_leases {
+                        if let Err(e) = self
+                            .ctx
+                            .work_queue
+                            .release(id, generation, &self.ctx.node_id)
+                            .await
+                        {
+                            first_error
+                                .get_or_insert_with(|| format!("release work item {id}: {e}"));
                         }
-                    })
-                    .await;
+                    }
+                };
+                if tokio::time::timeout(release_budget, release).await.is_err() {
+                    first_error.get_or_insert_with(|| "worker lease release timed out".into());
                 }
             }
         }

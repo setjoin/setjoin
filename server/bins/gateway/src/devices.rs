@@ -10,14 +10,15 @@ use hyper::{Method, Request, Response};
 use setjoin_authz::token::KeySource;
 use setjoin_devices::gojson::{self, Kind, V};
 use setjoin_devices::{lockdown, mam, mdm};
-use setjoin_pg::{CommandOutcome, ScopedExecutor};
+use setjoin_pg::{AppPool, CommandOutcome, WorkerPool};
 use std::sync::Arc;
 
 pub struct DevicesRoute<K: KeySource + 'static> {
-    pub exec: ScopedExecutor,
-    pub worker: ScopedExecutor,
+    pub exec: AppPool,
+    pub worker: WorkerPool,
     pub keys: Arc<K>,
     pub issuer: String,
+    pub tx_factory: setjoin_authz::principals::TxFactory,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -172,11 +173,12 @@ impl<K: KeySource + 'static> Intercept for DevicesRoute<K> {
         })
     }
     fn handle(&self, mut r: Request<Body>, c: RequestContext) -> BoxFuture<Response<Body>> {
-        let (exec, worker, keys, issuer) = (
+        let (exec, _worker, keys, issuer, factory) = (
             self.exec.clone(),
             self.worker.clone(),
             self.keys.clone(),
             self.issuer.clone(),
+            self.tx_factory.clone(),
         );
         Box::pin(async move {
             let what = action(r.method(), r.uri().path()).expect("matched route");
@@ -185,11 +187,6 @@ impl<K: KeySource + 'static> Intercept for DevicesRoute<K> {
             let auth = match verdict {
                 Ok(auth) => auth,
                 Err(refusal) => return crate::deny::answer(refusal, r, &c).await,
-            };
-            let Some(factory) =
-                crate::policy_composition::tx_factory_from_executors(&exec, Some(&worker))
-            else {
-                return bare(503, "service unavailable", &c, "");
             };
             let Some(operation) = crate::jmap::random() else {
                 return bare(503, "service unavailable", &c, "");
@@ -810,8 +807,10 @@ impl<K: KeySource + 'static> Intercept for DevicesRoute<K> {
                             .unwrap_or_default(),
                         None => String::new(),
                     };
-                    match lockdown::transition_admin(&factory, &proof, device, to, &reason, operation)
-                        .await
+                    match lockdown::transition_admin(
+                        &factory, &proof, device, to, &reason, operation,
+                    )
+                    .await
                     {
                         CommandOutcome::Committed(()) => reply(
                             200,

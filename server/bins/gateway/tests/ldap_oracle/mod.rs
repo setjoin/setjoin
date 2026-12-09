@@ -15,7 +15,6 @@ use setjoin_gateway::{
     directory_sync::DirectorySyncRoute, Body, BoxFuture, Config, Gateway, Intercept,
     RequestContext, RouteTable, TrustedProxies,
 };
-use setjoin_pg::ScopedExecutor;
 use std::sync::Arc;
 
 pub use scenarios::CASES;
@@ -405,18 +404,18 @@ async fn run_inner(
         std::env::set_var("GOFREE_ORACLE_EXTRA_ENV", ca);
         let go = common::go_oracle::start_named(&db, s3, None, "gofree-dirsync5-ldap").await?;
         let recording = go.is_some();
-        let exec = ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4)
+        let exec = setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4)
             .map_err(|e| e.0)?
             .with_audit_keys(KEY.repeat(32), String::new());
-        let worker_exec = ScopedExecutor::from_dsn(&db.dsn, 4)
+        let worker_exec = setjoin_pg::WorkerPool::from_dsn(&db.dsn, 4)
             .map_err(|e| e.0)?
             .with_audit_keys(KEY.repeat(32), String::new());
         let runtime = Arc::new(setjoin_gateway::directory_sync_workers::LdapRuntime::with_codec(
-            setjoin_pg::workers::WorkerDatabase::new(&db.dsn)?,
+            setjoin_pg::WorkerPool::from_dsn(&db.dsn, 4).map_err(|e| e.0)?,
             Some(codec.clone()),
         ));
         let adapter = Probe {
-            inner: DirectorySyncRoute {
+            inner: DirectorySyncRoute { tx_factory: crate::common::tx_factory_with(&exec, &Some(&worker_exec)),
                 exec,
                 worker: Some(worker_exec),
                 keys: Arc::new(common::recovery_keys()),

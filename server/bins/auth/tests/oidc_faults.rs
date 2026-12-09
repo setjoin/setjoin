@@ -46,16 +46,16 @@ async fn lost(kind: &str, cut: wire::CommitCut) -> Result<(), Err> {
   let (dsn,task)=wire::multiplex_commit_cut_proxy(if work{&worker_base}else{app_base},cut,marker).await;let mut proxy=Proxy(task);
   let fixture:Value=serde_json::from_str(include_str!("../../../tests/conformance/identity-login/keys.json"))?;
   let mut cfg=Config::for_secret(fixture["secret"].as_str().unwrap().into());cfg.dsn=db.dsn.clone();if work{cfg.worker_dsn=Some(dsn.clone());}cfg.oidc_enabled=true;cfg.oidc_hostname="auth.idfed1.test".into();cfg.oidc_private_key=corpus().join("op-private.pem").to_str().unwrap().into();cfg.oidc_public_key=corpus().join("op-public.pem").to_str().unwrap().into();
-  let duration=std::time::Duration::from_secs(3);let exec=setjoin_pg::ScopedExecutor::from_dsn_with(if work{app_base}else{&dsn},4,setjoin_pg::Timeouts{pool_wait:duration,create:duration,statement:duration}).map_err(|e|e.0)?;
+  let duration=std::time::Duration::from_secs(3);let exec=setjoin_pg::AppPool::from_dsn_with(if work{app_base}else{&dsn},4,setjoin_pg::Timeouts{pool_wait:duration,create:duration,statement:duration}).map_err(|e|e.0)?;
   let auth=auth_server(Arc::new(AuthServer::load(exec,cfg).await?.with_threat_gate(&db.dsn).await?),false).await;let gw=gateway(auth.addr,None).await;
   let response=request(gw.addr,method,&path,payload,&headers).await;
   gw.close().await;auth.close().await;let response=response?;
   let observed=tokio::time::timeout(std::time::Duration::from_secs(10),&mut proxy.0).await???;if observed!=cut{return Err("wrong COMMIT cut".into());}
   if response.2.contains("access_token")||response.2.contains("refresh_token")||response.1["location"].as_str().is_some_and(|s|s.contains("code=")){return Err("OIDC credential escaped an unknown COMMIT".into());}
   let id=response.1["x-operation-id"].as_str().ok_or_else(||format!("missing unknown operation: {} {}",response.0,response.2))?;let operation=setjoin_contracts::ids::OperationId(*uuid::Uuid::parse_str(id)?.as_bytes());
-  let clean_app=setjoin_pg::ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn),2).map_err(|e|e.0)?;
-  let clean_worker=setjoin_pg::ScopedExecutor::from_dsn(&db.dsn,2).map_err(|e|e.0)?;
-  let clean=setjoin_pg::AuthDb::from_executors(clean_app,clean_worker);let committed=cut==wire::CommitCut::AfterCommit;
+  let clean_app=setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn),2).map_err(|e|e.0)?;
+  let clean_worker=setjoin_pg::AdminWorkerPool::from_dsn(&db.dsn,2).map_err(|e|e.0)?;
+  let clean=setjoin_pg::AuthDb::from_pools(clean_app,clean_worker);let committed=cut==wire::CommitCut::AfterCommit;
   if let Some(kind)=operation_kind{
    let keys=common::fixture_keyset();
    let proof=setjoin_identity::session::Session::verify(session.strip_prefix("Bearer ").unwrap(),Some(&keys),None,"mailserver").ok_or("fresh session verification")?;
@@ -114,11 +114,10 @@ async fn decode_db() -> Result<(tokio_postgres::Client, setjoin_pg::AuthDb), Err
         &[],
     )
     .await?;
-    let app =
-        setjoin_pg::ScopedExecutor::from_dsn(db.app.as_deref().ok_or("DB_APP_DSN required")?, 2)
-            .map_err(|e| e.0)?;
-    let worker = setjoin_pg::ScopedExecutor::from_dsn(&db.dsn, 2).map_err(|e| e.0)?;
-    Ok((c, setjoin_pg::AuthDb::from_executors(app, worker)))
+    let app = setjoin_pg::AppPool::from_dsn(db.app.as_deref().ok_or("DB_APP_DSN required")?, 2)
+        .map_err(|e| e.0)?;
+    let worker = setjoin_pg::AdminWorkerPool::from_dsn(&db.dsn, 2).map_err(|e| e.0)?;
+    Ok((c, setjoin_pg::AuthDb::from_pools(app, worker)))
 }
 
 #[tokio::test]

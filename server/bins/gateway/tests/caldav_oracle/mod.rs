@@ -14,11 +14,41 @@ pub(super) static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new
 const CAL: i64 = 994261;
 const OTHER: i64 = 994262;
 
+pub(super) async fn fixture_route(
+    db: &Db,
+    exec: setjoin_pg::AppPool,
+    keys: Arc<setjoin_authz::jwks::Jwks>,
+    basic: setjoin_gateway::dav_auth::DavBasicAuth,
+) -> Result<setjoin_gateway::caldav::CalDavRoute<setjoin_authz::jwks::Jwks>, BoxError> {
+    let worker = common::patient_worker(db.worker_dsn(), 4)?;
+    let tx = common::tx_factory(&exec, Some(&worker));
+    let gate = common::dav_policy_gate(
+        &tx,
+        keys.clone(),
+        "mailserver",
+        &basic,
+        common::loaded_denylist(db).await?,
+    );
+    Ok(
+        setjoin_gateway::caldav::CalDavRoute::new(exec, keys, "mailserver".into())
+            .await
+            .with_tx_factory(tx)
+            .with_policy_gate(gate)
+            .with_basic_auth(basic),
+    )
+}
+
 struct Probe {
     inner: setjoin_gateway::caldav::CalDavRoute<setjoin_gateway::jmap::jwks::Jwks>,
     mutant: Option<&'static str>,
 }
 impl Intercept for Probe {
+    fn owns_policy_gate(&self, r: &Request<Body>) -> bool {
+        self.inner.owns_policy_gate(r)
+    }
+    fn requires_session(&self, r: &Request<Body>) -> bool {
+        self.inner.requires_session(r)
+    }
     fn matches(&self, r: &Request<Body>) -> bool {
         self.inner.matches(r)
     }
@@ -413,7 +443,7 @@ pub async fn run(route: &str, label: &str, mutant: Option<&'static str>) -> Resu
         let wire=if mutant==Some("no-tenant-filter") {Some(wire::no_tenant_filter(&db.dsn).await?)} else {None};
         let target=wire.as_ref().map(|w|w.dsn.as_str()).or_else(||commit_wire.as_ref().map(|(dsn,_)|dsn.as_str())).unwrap_or(app);
         let exec=common::patient_exec(target,if cut.is_some(){1}else{4})?;
-        let inner=setjoin_gateway::caldav::CalDavRoute::new(exec,Arc::new(common::recovery_keys()),"mailserver".into()).await;
+        let inner = fixture_route(&db, exec, Arc::new(common::recovery_keys()), Default::default()).await?;
         if !recording && label=="timezone-cache" {
             inner.start_timezone_listener(std::env::var("DB_DIRECT_DSN")?);
             let deadline=tokio::time::Instant::now()+std::time::Duration::from_secs(30);
@@ -465,7 +495,7 @@ pub async fn run(route: &str, label: &str, mutant: Option<&'static str>) -> Resu
             let (_,task)=commit_wire.take().ok_or("missing cut proxy")?;
             let observed=tokio::time::timeout(std::time::Duration::from_secs(30),task).await???;
             if observed!=cut {return Err("wrong COMMIT barrier".into());}
-            let fresh=common::patient_exec(app,1)?;let fresh_tx=setjoin_gateway::policy_composition::tx_factory_from_executors(&fresh,None).ok_or("fresh tx factory unavailable")?;let keys=Arc::new(common::recovery_keys());
+            let fresh=common::patient_exec(app,1)?;let fresh_tx=crate::common::tx_factory(&fresh,None);let keys=Arc::new(common::recovery_keys());
             for (user,expected) in [(a.user,cut==common::commit::CommitCut::AfterCommit),(b.user,false)] {
                 let mut h=hyper::HeaderMap::new();h.insert("authorization",format!("Bearer {}",common::recovery_token(user)).parse()?);
                 let auth=setjoin_authz::authorize_user_request(&fresh,&keys,"mailserver",&h,"http").await.ok_or("fresh lookup authority unavailable")?;

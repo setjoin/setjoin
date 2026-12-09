@@ -230,3 +230,8 @@ mod webhook_workers_startup;
 mod worker_supervisor;
 #[path = "workers.rs"]
 mod workers;
+#[path = "policy_runtime_db.rs"]
+mod policy_runtime_db;
+
+#[path = "w2_cov_workers.rs"]
+mod w2_cov_workers;

@@ -2,7 +2,7 @@
 use base64::{engine::general_purpose::STANDARD, Engine};
 use futures_util::future::BoxFuture;
 use serde_json::{json, Value};
-use setjoin_pg::workers::WorkerDatabase;
+use setjoin_pg::WorkerPool;
 use setjoin_smtp::outbound::{Network, OutboundWorker, RawSource};
 use std::{collections::HashMap, sync::Arc};
 use tokio::{
@@ -229,7 +229,7 @@ async fn replay_fixture(
         }
     }
     let worker = OutboundWorker::new(
-        WorkerDatabase::new(&db.dsn).unwrap(),
+        WorkerPool::from_dsn(&db.dsn, 8).unwrap(),
         source
             .map(|factory| factory(s3_addr))
             .unwrap_or_else(|| Arc::new(NoBlobs)),

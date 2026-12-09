@@ -233,7 +233,7 @@ pub async fn run(action: &str, label: &str, mutant: &str) -> Result<(), BoxError
  let s3_calls=std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));let calls=s3_calls.clone();let corrupt=label=="attachments-corrupt";let missing=label=="attachments-missing";let no_modified=label=="attachments-no-modified";
  let s3=common::fake_upstream(move |r|{let calls=calls.clone();async move{if r.uri().query().unwrap_or("").starts_with("location"){return Response::builder().header("content-type","application/xml").body(common::full("<LocationConstraint xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">us-east-1</LocationConstraint>")).unwrap();}if r.uri().path().starts_with("/mailblobs/compl3-chunk-"){common::s3::observe(&r,&[]).expect("valid signed object request");calls.lock().unwrap().push(format!("{} {}",r.method(),r.uri().path()));}if missing && r.uri().path().ends_with("compl3-chunk-A"){return Response::builder().status(404).body(common::full("<Error><Code>NoSuchKey</Code></Error>")).unwrap();}let data=if r.uri().path().ends_with("compl3-chunk-A"){if corrupt {b"corrupt".as_slice()}else{export_fixture::A}}else if r.uri().path().ends_with("compl3-chunk-B"){export_fixture::B}else{b"evidence"};let builder=Response::builder().header("etag","\"compl3-object\"");let builder=if no_modified{builder}else{builder.header("last-modified","Wed, 01 Jan 2020 00:00:00 GMT")};builder.body(common::full(data)).unwrap()}}).await;
  let go=common::go_oracle::start_named(&db,s3,None,"gofree-compl3").await?;let recording=go.is_some();
- let patient=std::time::Duration::from_secs(30);let ex=|dsn:&str|setjoin_pg::ScopedExecutor::from_dsn_with(dsn,1,setjoin_pg::Timeouts{pool_wait:patient,create:patient,statement:patient}).map(|e|e.with_audit_keys("22".repeat(32),String::new())).map_err(|e|e.0);
+ let patient=std::time::Duration::from_secs(30);let ex=|dsn:&str|setjoin_pg::AppPool::from_dsn_with(dsn,1,setjoin_pg::Timeouts{pool_wait:patient,create:patient,statement:patient}).map(|e|e.with_audit_keys("22".repeat(32),String::new())).map_err(|e|e.0);
  let mut request_dsn=db.app.clone().unwrap_or_else(||db.dsn.clone());let mut worker_dsn=db.dsn.clone();let mut commit_wire=None;
  if mutant.starts_with("commit-"){
   if recording{return Err("COMMIT tests require native replay".into());}
@@ -242,11 +242,11 @@ pub async fn run(action: &str, label: &str, mutant: &str) -> Result<(), BoxError
   let (dsn,task)=common::commit::commit_cut_proxy(if request{&request_dsn}else{&worker_dsn},cut).await;
   if request{request_dsn=dsn;}else{worker_dsn=dsn;}commit_wire=Some(qualification::Wire{task});
  }
- let exec=ex(&request_dsn)?;let worker=ex(&worker_dsn)?;
+ let exec=ex(&request_dsn)?;let worker=setjoin_pg::WorkerPool::from_dsn_with(&worker_dsn,1,setjoin_pg::Timeouts{pool_wait:patient,create:patient,statement:patient}).map(|e|e.with_audit_keys("22".repeat(32),String::new())).map_err(|e|e.0)?;
  let _=(&exec,&worker);
  let mut inventory:Value=serde_json::from_str(include_str!("../../route-inventory.json"))?;
  for r in inventory["routes"].as_array_mut().unwrap(){if r["family"]=="F04" && r["slice"]=="chat-compliance"{if recording{r["state"]=json!("OFF");r["upstream"]=json!("go-mail");}else{assert_eq!(r["state"],"ON");assert_eq!(r["upstream"],"local-rust");}}}
- let adapter=setjoin_gateway::chat_compliance::ChatComplianceRoute {store:Some(std::sync::Arc::new(setjoin_gateway::recovery_worker::S3Store::new(&format!("http://{s3}"),"mailblobs","test-access","test-secret")?)),database:setjoin_pg::workers::WorkerDatabase::new(&db.dsn).unwrap(),exec,worker,keys:std::sync::Arc::new(common::recovery_keys()),issuer:"mailserver".into()};
+ let adapter=setjoin_gateway::chat_compliance::ChatComplianceRoute { tx_factory: crate::common::tx_factory_with(&exec, &worker),store:Some(std::sync::Arc::new(setjoin_gateway::recovery_worker::S3Store::new(&format!("http://{s3}"),"mailblobs","test-access","test-secret")?)),database:setjoin_pg::WorkerPool::from_dsn(db.worker_dsn(), 4).unwrap(),exec,worker,keys:std::sync::Arc::new(common::recovery_keys()),issuer:"mailserver".into()};
  let routes=RouteTable::proxy_all().with(qualification::Status{inner:adapter,change:mutant=="status"});
  // Production adapter; ordinary replay has no Go upstream.
  let gateway=Gateway::new(Config{upstream:go.as_ref().map(|g|format!("http://{}",g.address).parse()).transpose()?,trusted_proxies:TrustedProxies::parse("")?,upstream_header_timeout:setjoin_gateway::proxy::DEFAULT_HEADER_TIMEOUT,edge_limit:None},routes)?.with_inventory(&inventory.to_string())?;

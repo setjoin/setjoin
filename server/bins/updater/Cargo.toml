@@ -9,8 +9,8 @@ autotests = false
 [dependencies]
 anyhow = "=1.0.104"
 jiff = "=0.2.39"
-serde = { version = "=1.0.229", features = ["derive"] }
-serde_json = { version = "=1.0.145", features = ["raw_value"] }
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = { version = "=1.0.157", features = ["raw_value"] }
 setjoin-release-format = { path = "../../crates/release-format" }
 
 setjoin-schema = { path = "../../crates/schema" }

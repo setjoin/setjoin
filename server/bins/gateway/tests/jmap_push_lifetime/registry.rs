@@ -42,17 +42,22 @@ async fn routes(
     db: &Db,
 ) -> Result<(RouteTable, setjoin_jmap::connections::ConnectionRegistry), BoxError> {
     let denylist = common::loaded_denylist(db).await?;
-    let commands = Arc::new(JmapCommands {
-        services: Some(Arc::new(setjoin_gateway::jmap::JmapServices::new(
-            common::patient_exec(&db.dsn, 4)?,
-            "localhost".into(),
-            52428800,
-        ))),
-        worker: Some(common::patient_exec(&db.dsn, 4)?),
-        exec: common::patient_exec(db.app.as_deref().unwrap_or(&db.dsn), 4)?,
-        keys: common::recovery_keys(),
-        issuer: "mailserver".into(),
-        denylist: Some(denylist),
+    let commands = Arc::new({
+        let __tx_app = common::patient_exec(db.app.as_deref().unwrap_or(&db.dsn), 4)?;
+        let __tx_worker = Some(common::patient_worker(&db.dsn, 4)?);
+        JmapCommands {
+            tx_factory: crate::common::tx_factory_with(&__tx_app, &__tx_worker),
+            services: Some(Arc::new(setjoin_gateway::jmap::JmapServices::new(
+                common::patient_worker(&db.dsn, 4)?,
+                "localhost".into(),
+                52428800,
+            ))),
+            worker: __tx_worker,
+            exec: __tx_app,
+            keys: common::recovery_keys(),
+            issuer: "mailserver".into(),
+            denylist: Some(denylist),
+        }
     });
     let ws = WebSocketRoute::new(commands.clone(), db.direct.clone());
     let registry = ws.registry.clone();
@@ -297,7 +302,10 @@ async fn legacy_algorithm_shapes_are_verified_natively_never_forwarded() -> Resu
                     if response.status().as_u16() == 401
                         && response.body().as_deref() == Some(b"invalid token\n".as_slice()) => {}
                 result => {
-                    return Err(format!("{alg} push credential was not refused natively: {result:?}").into())
+                    return Err(format!(
+                        "{alg} push credential was not refused natively: {result:?}"
+                    )
+                    .into())
                 }
             }
             let response = common::send(
@@ -395,6 +403,175 @@ async fn executable_installs_native_push_and_the_same_presence_registry() -> Res
             &[&chat],
         )
         .await?;
+    fixture::remove(&owner, &a).await?;
+    result
+}
+
+#[tokio::test]
+async fn per_frame_revocation_closes_websocket_with_policy_instead_of_dropping(
+) -> Result<(), BoxError> {
+    let _serial = SERIAL.lock().await;
+    let Some(db) = Db::for_case("push-frame-revoke-policy") else {
+        return Ok(());
+    };
+    let owner = db.connect().await?;
+    let a = fixture::account(&owner, "jmap-ws-frame-rev").await?;
+    let result = async {
+        let commands = Arc::new({
+            let __tx_app = common::patient_exec(db.app.as_deref().unwrap_or(&db.dsn), 4)?;
+            JmapCommands {
+                tx_factory: crate::common::tx_factory(&__tx_app, None),
+                services: None,
+                worker: None,
+                exec: __tx_app,
+                keys: common::recovery_keys(),
+                issuer: "mailserver".into(),
+                denylist: Some(common::loaded_denylist(&db).await?),
+            }
+        });
+        // Direct table INSERT does not send `session_revoke` NOTIFY, isolating per-frame revocation.
+        let ws = WebSocketRoute::new(commands, db.direct.clone()).without_sync_hub();
+        let routes = RouteTable::proxy_all().with(ws);
+        let gateway = Gateway::new(
+            Config {
+                upstream: None,
+                trusted_proxies: TrustedProxies::parse("")?,
+                upstream_header_timeout: Duration::from_secs(10),
+                edge_limit: None,
+            },
+            routes,
+        )?
+        .with_inventory(&inventory())?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let server = tokio::spawn(gateway.serve(listener));
+        let observed = async {
+            let mut request = format!("ws://{address}/jmap/ws").into_client_request()?;
+            request.headers_mut().insert(
+                "cookie",
+                format!(
+                    "access_token={}",
+                    common::recovery_token_with(a.user, json!({"jti": "t679-ws-frame-rev"}))
+                )
+                .parse()?,
+            );
+            let mut socket = tokio_tungstenite::connect_async(request).await?.0;
+            ready(&mut socket).await?;
+            owner
+                .execute(
+                    "INSERT INTO session_revocations(user_id, scope, jti, not_before, expires_at, reason) \
+                     VALUES($1, 'jti', 't679-ws-frame-rev', now(), now() + interval '1 hour', 'test-revoke')",
+                    &[&a.user],
+                )
+                .await?;
+            socket
+                .send(Message::Text(r#"{"@type":"ready"}"#.into()))
+                .await?;
+            let reply = tokio::time::timeout(Duration::from_secs(3), socket.next())
+                .await
+                .map_err(|_| "socket stayed open instead of closing with CloseCode::Policy")?;
+            match reply {
+                Some(Ok(Message::Close(Some(frame))))
+                    if frame.code
+                        == tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Policy =>
+                {
+                    Ok::<_, BoxError>(())
+                }
+                other => Err(format!("expected CloseCode::Policy frame, got {other:?}").into()),
+            }
+        }
+        .await;
+        server.abort();
+        let _ = server.await;
+        observed
+    }
+    .await;
+    fixture::remove(&owner, &a).await?;
+    result
+}
+
+#[tokio::test]
+async fn non_guest_chat_entitlement_denial_blocks_ws_presence() -> Result<(), BoxError> {
+    let _serial = SERIAL.lock().await;
+    let Some(db) = Db::for_case("push-member-app-entitlement") else {
+        return Ok(());
+    };
+    let owner = db.connect().await?;
+    let a = fixture::account(&owner, "jmap-ws-member-chat").await?;
+    let viewer = fixture::account(&owner, "jmap-ws-member-view").await?;
+    let chat: bool = owner
+        .query_one(
+            "SELECT enabled FROM feature_toggles WHERE key='feature.chat'",
+            &[],
+        )
+        .await?
+        .get(0);
+    let result = async {
+        owner
+            .execute(
+                "UPDATE feature_toggles SET enabled=true WHERE key='feature.chat'",
+                &[],
+            )
+            .await?;
+        owner
+            .execute(
+                "INSERT INTO user_app_entitlements(user_id, app, enabled) VALUES($1, 'chat', false) \
+                 ON CONFLICT(user_id, app) DO UPDATE SET enabled=false",
+                &[&a.user],
+            )
+            .await?;
+        let (routes, _registry) = routes(&db).await?;
+        let gateway = Gateway::new(
+            Config {
+                upstream: None,
+                trusted_proxies: TrustedProxies::parse("")?,
+                upstream_header_timeout: Duration::from_secs(10),
+                edge_limit: None,
+            },
+            routes,
+        )?
+        .with_inventory(&inventory())?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let server = tokio::spawn(gateway.serve(listener));
+        let observed = async {
+            let mut socket = connect(address, a.user).await?;
+            let response = common::send(
+                address,
+                hyper::Request::builder()
+                    .uri(format!("http://{address}/api/chat/presence?userIds={}", a.user))
+                    .header(
+                        "authorization",
+                        format!("Bearer {}", common::recovery_token(viewer.user)),
+                    )
+                    .body(common::full(""))?,
+            )
+            .await;
+            let status = response.status();
+            let body: Value = serde_json::from_slice(&common::body_bytes(response).await)?;
+            if !status.is_success() {
+                return Err(format!("presence {status}: {body}").into());
+            }
+            let present = body.get(a.user.to_string()).and_then(Value::as_bool) == Some(true);
+            let _ = socket.close(None).await;
+            if present {
+                return Err("member with chat entitlement denied must not become chat-present".into());
+            }
+            Ok::<_, BoxError>(())
+        }
+        .await;
+        server.abort();
+        let _ = server.await;
+        observed
+    }
+    .await;
+    owner
+        .execute(
+            "UPDATE feature_toggles SET enabled=$1 WHERE key='feature.chat'",
+            &[&chat],
+        )
+        .await?;
+    fixture::remove(&owner, &viewer).await?;
     fixture::remove(&owner, &a).await?;
     result
 }

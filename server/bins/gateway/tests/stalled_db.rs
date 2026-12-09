@@ -19,7 +19,6 @@ use setjoin_gateway::jmap::jwks::{jwk, Jwks};
 use setjoin_gateway::jmap::token::VerifyingKey;
 use setjoin_gateway::jmap::{JmapCommands, JmapRoute};
 use setjoin_gateway::RouteTable;
-use setjoin_pg::ScopedExecutor;
 use tokio::net::TcpListener;
 
 async fn black_hole() -> std::net::SocketAddr {
@@ -52,7 +51,7 @@ async fn a_stalled_database_forwards_to_go_within_the_bound() {
     .await;
     let db = black_hole().await;
     // Production defaults: the route must not need tuned test values.
-    let exec = ScopedExecutor::from_dsn(
+    let exec = setjoin_pg::AppPool::from_dsn(
         &format!(
             "host={} port={} user=x password=y dbname=z",
             db.ip(),
@@ -85,6 +84,7 @@ async fn a_stalled_database_forwards_to_go_within_the_bound() {
     let token = format!("{h}.{p}.{}", URL_SAFE_NO_PAD.encode(sig.to_bytes()));
 
     let route = JmapRoute(Arc::new(JmapCommands {
+        tx_factory: crate::common::tx_factory_with(&exec, &None::<setjoin_pg::WorkerPool>),
         services: None,
         worker: None,
         denylist: None,

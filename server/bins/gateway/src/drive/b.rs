@@ -15,8 +15,9 @@ pub(super) fn matches(r: &Request<Body>) -> bool {
 pub(super) async fn handle<K: KeySource + 'static>(
     mut r: Request<Body>,
     c: RequestContext,
-    exec: ScopedExecutor,
-    worker: ScopedExecutor,
+    exec: AppPool,
+    worker: WorkerPool,
+    factory: setjoin_authz::principals::TxFactory,
     keys: Arc<K>,
     issuer: String,
     store: Option<Arc<crate::recovery_worker::S3Store>>,
@@ -43,10 +44,6 @@ pub(super) async fn handle<K: KeySource + 'static>(
         .strip_prefix("/api")
         .unwrap_or("")
         .to_owned();
-    let Some(factory) = crate::policy_composition::tx_factory_from_executors(&exec, Some(&worker))
-    else {
-        return problem(503, "service unavailable", None, &c, id);
-    };
     match setjoin_drive::feature_enabled(&factory, "feature.drive").await {
         Ok(true) => {}
         Ok(false) | Err(_) => return problem(404, "not found", None, &c, id),
@@ -546,7 +543,7 @@ async fn simple(
     mut r: Request<Body>,
     path: &str,
     factory: &setjoin_authz::principals::TxFactory,
-    worker: &ScopedExecutor,
+    worker: &WorkerPool,
     store: Option<Arc<crate::recovery_worker::S3Store>>,
     user: &setjoin_authz::principals::UserPrincipal,
     operation: [u8; 16],
@@ -1227,7 +1224,7 @@ fn audit_csv(
 
 async fn apply_worm(
     factory: &setjoin_authz::principals::TxFactory,
-    worker: &ScopedExecutor,
+    worker: &WorkerPool,
     store: Option<Arc<crate::recovery_worker::S3Store>>,
     user: &setjoin_authz::principals::UserPrincipal,
     node: i64,
@@ -1260,24 +1257,21 @@ async fn apply_worm(
             pending = true;
             continue;
         }
-        let recorded = match worker.try_worker_pool() {
-            Some(wp) => match wp.begin_read_write().await {
-                Ok(mut tx) => match tx
-                    .execute_contract(
-                        &setjoin_drive::sql::WORM_APPLIED,
-                        &[&actor, &node, &scope, &sha, &until],
-                    )
-                    .await
-                {
-                    Ok(_) => tx.commit().await.is_ok(),
-                    Err(_) => {
-                        let _ = tx.rollback().await;
-                        false
-                    }
-                },
-                Err(_) => false,
+        let recorded = match worker.begin_read_write().await {
+            Ok(mut tx) => match tx
+                .execute_contract(
+                    &setjoin_drive::sql::WORM_APPLIED,
+                    &[&actor, &node, &scope, &sha, &until],
+                )
+                .await
+            {
+                Ok(_) => tx.commit().await.is_ok(),
+                Err(_) => {
+                    let _ = tx.rollback().await;
+                    false
+                }
             },
-            None => false,
+            Err(_) => false,
         };
         if !recorded {
             pending = true;

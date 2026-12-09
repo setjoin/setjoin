@@ -485,7 +485,7 @@ async fn standalone_rtc_route_enforces_guest_belt_natively() -> Result<(), BoxEr
             }
         }));
         let patient = Duration::from_secs(30);
-        let exec = setjoin_pg::ScopedExecutor::from_dsn_with(
+        let exec = setjoin_pg::AppPool::from_dsn_with(
             db.app.as_deref().unwrap_or(&db.dsn),
             2,
             setjoin_pg::Timeouts {
@@ -558,7 +558,7 @@ async fn standalone_rtc_route_enforces_guest_belt_natively() -> Result<(), BoxEr
             )
             .into());
         }
-        let broken_exec = setjoin_pg::ScopedExecutor::from_dsn_with(
+        let broken_exec = setjoin_pg::AppPool::from_dsn_with(
             "postgres://setjoin:x@127.0.0.1:1/x",
             1,
             setjoin_pg::Timeouts {

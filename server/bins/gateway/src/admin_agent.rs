@@ -18,7 +18,7 @@ use setjoin_agent::admin::{
 };
 use setjoin_agent::AgentError;
 use setjoin_authz::token::KeySource;
-use setjoin_pg::ScopedExecutor;
+use setjoin_pg::AppPool;
 
 use crate::{Body, BoxFuture, Intercept, RequestContext};
 
@@ -26,8 +26,8 @@ const MAX_ADMIN_BODY_BYTES: usize = 256 * 1024;
 
 #[derive(Clone)]
 pub struct AdminAgentRoute<K: KeySource + 'static> {
-    pub exec: ScopedExecutor,
-    pub worker: ScopedExecutor,
+    pub exec: AppPool,
+    pub tx_factory: setjoin_authz::principals::TxFactory,
     pub keys: Arc<K>,
     pub issuer: String,
 }
@@ -241,9 +241,9 @@ impl<K: KeySource + 'static> Intercept for AdminAgentRoute<K> {
     }
 
     fn handle(&self, mut r: Request<Body>, c: RequestContext) -> BoxFuture<Response<Body>> {
-        let (exec, worker, keys, issuer) = (
+        let (exec, factory, keys, issuer) = (
             self.exec.clone(),
-            self.worker.clone(),
+            self.tx_factory.clone(),
             self.keys.clone(),
             self.issuer.clone(),
         );
@@ -264,12 +264,6 @@ impl<K: KeySource + 'static> Intercept for AdminAgentRoute<K> {
             };
             let id = crate::jmap::reply::request_id(r.headers().get("x-request-id"), operation);
             let actor = auth.context();
-
-            let Some(factory) =
-                crate::policy_composition::tx_factory_from_executors(&exec, Some(&worker))
-            else {
-                return crate::compliance::problem(503, "service unavailable", &c, &id);
-            };
 
             let ip = c.identity.client_ip.to_string();
             let Ok(user_principal) = factory.mint_user_from_authorized(&auth, &ip).await else {

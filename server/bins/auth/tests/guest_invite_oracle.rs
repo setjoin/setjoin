@@ -460,12 +460,11 @@ async fn load(ctx: &Ctx, client_proxy: bool, default_deadlines: bool) -> Result<
         cfg.client_proxy = "127.0.0.1".into();
     }
     let exec =
-        setjoin_pg::ScopedExecutor::from_dsn(ctx.db.app.as_deref().unwrap_or(&ctx.db.dsn), 4)
-            .unwrap();
+        setjoin_pg::AppPool::from_dsn(ctx.db.app.as_deref().unwrap_or(&ctx.db.dsn), 4).unwrap();
     let server = AuthServer::load(exec, cfg).await?;
     let server = if default_deadlines {
         server.with_guest_worker(
-            setjoin_pg::ScopedExecutor::from_dsn_with(
+            setjoin_pg::AdminWorkerPool::from_dsn_with(
                 &ctx.db.dsn,
                 2,
                 setjoin_pg::Timeouts::default(),
@@ -1652,8 +1651,7 @@ async fn native_server_with_tarpit_window(ctx: &Ctx, minutes: i32) -> Result<Ser
     cfg.dsn = ctx.db.dsn.clone();
     cfg.threat.tarpit_window_mins = minutes;
     let exec =
-        setjoin_pg::ScopedExecutor::from_dsn(ctx.db.app.as_deref().unwrap_or(&ctx.db.dsn), 4)
-            .unwrap();
+        setjoin_pg::AppPool::from_dsn(ctx.db.app.as_deref().unwrap_or(&ctx.db.dsn), 4).unwrap();
     let server = AuthServer::load(exec, cfg)
         .await?
         .with_threat_gate(&ctx.db.dsn)
@@ -2044,7 +2042,7 @@ async fn post_wins(ctx: &Ctx) -> Result<(), Err> {
 async fn deadline(ctx: &Ctx) -> Result<(), Err> {
     let fx = seed(ctx, "valid").await?;
     let worker =
-        setjoin_pg::ScopedExecutor::from_dsn_with(&ctx.db.dsn, 2, setjoin_pg::Timeouts::default())
+        setjoin_pg::AdminWorkerPool::from_dsn_with(&ctx.db.dsn, 2, setjoin_pg::Timeouts::default())
             .unwrap();
     let server = auth_server(
         Arc::new(load(ctx, false, false).await?.with_guest_worker(worker)),
@@ -2285,8 +2283,9 @@ async fn username_keys(ctx: &Ctx) -> Result<(), Err> {
 async fn reducers_absent(ctx: &Ctx) -> Result<(), Err> {
     let fx = seed(ctx, "valid").await?;
     let server = native_server(ctx).await?;
-    let probe = setjoin_pg::ScopedExecutor::from_dsn(&ctx.db.dsn, 1).unwrap();
-    let probe = setjoin_pg::AuthDb::from_executors(probe.clone(), probe);
+    let probe_app = setjoin_pg::AppPool::from_dsn(&ctx.db.dsn, 1).unwrap();
+    let probe_worker = setjoin_pg::AdminWorkerPool::from_dsn(&ctx.db.dsn, 1).unwrap();
+    let probe = setjoin_pg::AuthDb::from_pools(probe_app, probe_worker);
     ctx.c.batch_execute(HIDE_REDUCERS).await?;
     let outcome = async {
         let ready = setjoin_identity::guest_invite::readiness(&probe).await;
@@ -2336,8 +2335,9 @@ async fn without_bypassrls(ctx: &Ctx) -> Result<(), Err> {
         return Ok(());
     };
     let fx = seed(ctx, "valid").await?;
-    let worker = setjoin_pg::ScopedExecutor::from_dsn(&app, 2).unwrap();
-    let worker_db = setjoin_pg::AuthDb::from_executors(worker.clone(), worker.clone());
+    let worker_app = setjoin_pg::AppPool::from_dsn(&app, 2).unwrap();
+    let worker = setjoin_pg::AdminWorkerPool::from_dsn(&app, 2).unwrap();
+    let worker_db = setjoin_pg::AuthDb::from_pools(worker_app, worker.clone());
     let ready = setjoin_identity::guest_invite::readiness(&worker_db).await;
     let server = auth_server(
         Arc::new(load(ctx, false, false).await?.with_guest_worker(worker)),
@@ -2459,9 +2459,12 @@ async fn production_profiles_under_default_timeouts(ctx: &Ctx) -> Result<(), Err
     use setjoin_config_secret::CryptoProfile;
 
     let worker =
-        setjoin_pg::ScopedExecutor::from_dsn_with(&ctx.db.dsn, 2, setjoin_pg::Timeouts::default())
+        setjoin_pg::AdminWorkerPool::from_dsn_with(&ctx.db.dsn, 2, setjoin_pg::Timeouts::default())
             .unwrap();
-    let worker_db = setjoin_pg::AuthDb::from_executors(worker.clone(), worker);
+    let worker_app =
+        setjoin_pg::AppPool::from_dsn_with(&ctx.db.dsn, 2, setjoin_pg::Timeouts::default())
+            .unwrap();
+    let worker_db = setjoin_pg::AuthDb::from_pools(worker_app, worker);
 
     for (idx, (profile, prefix)) in [
         (CryptoProfile::Standard, "$2a$10$"),

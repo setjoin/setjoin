@@ -2,93 +2,109 @@
 use crate::{Body, RequestContext};
 use async_zip::{base::write::ZipFileWriter, Compression, ZipEntryBuilder};
 use futures_lite::io::AsyncWriteExt;
+use futures_util::TryStreamExt;
 use serde::Serialize;
 use serde_json::value::RawValue;
 use setjoin_compliance::chat_export::{
     Begin, ChainHead, Channel, Epoch, Federation, Interval, ManifestChannel, Member, Room,
 };
-use setjoin_pg::{
-    workers::{WorkerConnection, WorkerDatabase, WorkerRows},
-    Type,
-};
+use setjoin_pg::{Type, WorkerPool, WorkerTx};
 use sha2::{Digest, Sha256};
 
 /// Explicitly authorized, organization-wide worker snapshot for chat eDiscovery export.
 struct Snapshot {
-    connection: WorkerConnection,
+    tx: WorkerTx,
     case_name: String,
 }
 
 impl Snapshot {
-    async fn open(database: &WorkerDatabase, case: i64) -> Result<Self, String> {
-        let connection = database.connect().await.map_err(|e| e.to_string())?;
-        connection
-            .batch("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
-            .await?;
-        let rows = connection
+    async fn open(database: &WorkerPool, case: i64) -> Result<Self, String> {
+        let mut tx = database
+            .begin_repeatable_read_only()
+            .await
+            .map_err(|e| e.message)?;
+        let rows = match tx
             .query(
                 "SELECT name FROM ediscovery_cases WHERE id=$1",
                 &[(&case, Type::INT8)],
             )
-            .await?;
-        let name = rows
-            .first()
-            .ok_or("case disappeared")?
-            .try_get(0)
-            .map_err(|e| e.to_string())?;
+            .await
+        {
+            Ok(rows) => rows,
+            Err(e) => {
+                let _ = tx.rollback().await;
+                return Err(e.message);
+            }
+        };
+        let Some(first) = rows.first() else {
+            let _ = tx.rollback().await;
+            return Err("case disappeared".into());
+        };
+        let name = match first.try_get(0) {
+            Ok(n) => n,
+            Err(e) => {
+                let _ = tx.rollback().await;
+                return Err(e.to_string());
+            }
+        };
         Ok(Self {
-            connection,
+            tx,
             case_name: name,
         })
     }
 
-    async fn messages(&self, channel: i64) -> Result<WorkerRows, String> {
-        self.connection
-            .rows(
+    async fn messages(&mut self, channel: i64) -> Result<setjoin_pg::WorkerRowStream<'_>, String> {
+        self.tx
+            .query_stream(
                 "SELECT chat_ediscovery_message_json(m.id)::text FROM chat_messages m WHERE m.channel_id=$1 ORDER BY m.id",
                 &[(&channel, Type::INT8)],
             )
             .await
+            .map_err(|e| e.message)
     }
 
-    async fn scheduled(&self, channel: i64) -> Result<WorkerRows, String> {
-        self.connection
-            .rows(
+    async fn scheduled(&mut self, channel: i64) -> Result<setjoin_pg::WorkerRowStream<'_>, String> {
+        self.tx
+            .query_stream(
                 "SELECT sa.id::text,(sa.payload->>'userId')::bigint,sa.status,rtrim(rtrim(to_char(sa.fire_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US'),'0'),'.')||'Z',sa.payload->>'body' FROM scheduled_actions sa WHERE sa.action_kind='chat_send' AND sa.status IN ('pending','enqueued','failed') AND (sa.payload->>'channelId')::bigint=$1 ORDER BY sa.id",
                 &[(&channel, Type::INT8)],
             )
             .await
+            .map_err(|e| e.message)
     }
 
     async fn manifest_channel(
-        &self,
+        &mut self,
         ch: &Channel,
         messages: usize,
         scheduled: usize,
     ) -> Result<ManifestChannel, String> {
         let r = self
-            .connection
+            .tx
             .query(
                 "SELECT (SELECT count(*) FROM chat_message_revisions rv JOIN chat_messages m ON m.id=rv.message_id WHERE m.channel_id=$1),(SELECT count(*) FROM chat_message_attachments a JOIN chat_messages m ON m.id=a.message_id WHERE m.channel_id=$1),last_purged_seq FROM chat_channels WHERE id=$1",
                 &[(&ch.channel_id, Type::INT8)],
             )
-            .await?;
+            .await
+            .map_err(|e| e.message)?;
         let r = r.first().ok_or("channel disappeared")?;
         let head = self
-            .connection
+            .tx
             .query(
                 "SELECT a.id,a.after_state->>'_checksum' FROM chat_audit_log a WHERE a.channel_id=$1 ORDER BY a.id DESC LIMIT 1",
                 &[(&ch.channel_id, Type::INT8)],
             )
-            .await?;
+            .await
+            .map_err(|e| e.message)?;
         let head = head.first().ok_or("missing export chain")?;
         let acts = self
-            .connection
+            .tx
             .query(
                 "SELECT COALESCE(jsonb_agg(jsonb_build_object('actId',pa.id,'idFrom',(pa.after_state->>'idFrom')::bigint,'idTo',(pa.after_state->>'idTo')::bigint,'purgedCount',(pa.after_state->>'purgedCount')::int) ORDER BY pa.id),'[]'::jsonb)::text FROM chat_audit_log pa WHERE pa.channel_id=$1 AND pa.action='purge.execute'",
                 &[(&ch.channel_id, Type::INT8)],
             )
-            .await?;
+            .await
+            .map_err(|e| e.message)?;
         let acts_raw: String = acts
             .first()
             .ok_or("missing purge acts")?
@@ -111,17 +127,18 @@ impl Snapshot {
     }
 
     async fn federation(
-        &self,
+        &mut self,
         channel: i64,
         parse: fn(&str) -> Result<String, String>,
     ) -> Result<Federation, String> {
         let binding = self
-            .connection
+            .tx
             .query(
                 "SELECT federated_room_id,federated_peer_domain FROM chat_channels WHERE id=$1",
                 &[(&channel, Type::INT8)],
             )
-            .await?;
+            .await
+            .map_err(|e| e.message)?;
         let binding = binding.first().ok_or("channel disappeared")?;
         let peer: Option<String> = binding.try_get(1).map_err(|e| e.to_string())?;
         let Some(room) = binding
@@ -134,24 +151,26 @@ impl Snapshot {
             });
         };
         let hub = self
-            .connection
+            .tx
             .query(
                 "SELECT hub_domain FROM federation_rooms WHERE room_id=$1",
                 &[(&room, Type::TEXT)],
             )
-            .await?;
+            .await
+            .map_err(|e| e.message)?;
         let hub: String = hub
             .first()
             .ok_or("room disappeared")?
             .try_get(0)
             .map_err(|e| e.to_string())?;
         let rows = self
-            .connection
+            .tx
             .query(
                 "SELECT member_domain,rtrim(rtrim(to_char(invited_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US'),'0'),'.')||'Z',rtrim(rtrim(to_char(left_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US'),'0'),'.')||'Z',left_reason,coverage_epochs::text FROM federation_room_members WHERE room_id=$1 ORDER BY member_domain",
                 &[(&room, Type::TEXT)],
             )
-            .await?;
+            .await
+            .map_err(|e| e.message)?;
         let mut members = Vec::new();
         for row in rows {
             let raw: String = row.try_get(4).map_err(|e| e.to_string())?;
@@ -195,15 +214,16 @@ impl Snapshot {
         })
     }
 
-    async fn attachments(&self, channels: &[Channel]) -> Result<Vec<(String, i64)>, String> {
+    async fn attachments(&mut self, channels: &[Channel]) -> Result<Vec<(String, i64)>, String> {
         let ids: Vec<i64> = channels.iter().map(|ch| ch.channel_id).collect();
         let rows = self
-            .connection
+            .tx
             .query(
                 "SELECT DISTINCT ON(v.content_sha256) v.content_sha256,v.id FROM chat_message_attachments a JOIN chat_messages m ON m.id=a.message_id JOIN drive_file_versions v ON v.id=a.version_id WHERE m.channel_id=ANY($1) ORDER BY v.content_sha256,v.id",
                 &[(&ids, Type::INT8_ARRAY)],
             )
-            .await?;
+            .await
+            .map_err(|e| e.message)?;
         rows.iter()
             .map(|r| {
                 Ok((
@@ -214,21 +234,22 @@ impl Snapshot {
             .collect()
     }
 
-    async fn chunks(&self, version: i64) -> Result<Vec<String>, String> {
+    async fn chunks(&mut self, version: i64) -> Result<Vec<String>, String> {
         let rows = self
-            .connection
+            .tx
             .query(
                 "SELECT c.storage_ref FROM drive_version_chunks vc JOIN drive_chunks c ON c.scope_key=vc.scope_key AND c.sha256=vc.chunk_sha256 WHERE vc.version_id=$1 AND vc.stream='content' ORDER BY vc.ordinal",
                 &[(&version, Type::INT8)],
             )
-            .await?;
+            .await
+            .map_err(|e| e.message)?;
         rows.iter()
             .map(|r| r.try_get(0).map_err(|e| e.to_string()))
             .collect()
     }
 
     async fn close(self) -> Result<(), String> {
-        self.connection.batch("ROLLBACK").await
+        self.tx.rollback().await.map_err(|e| e.message)
     }
 }
 const DISCLAIMERS:[&str;3]=[
@@ -251,7 +272,7 @@ struct Manifest<'a> {
     federated_rooms: Vec<setjoin_compliance::chat_export::Room>,
 }
 pub(crate) async fn response(
-    database: WorkerDatabase,
+    database: WorkerPool,
     store: Option<std::sync::Arc<crate::recovery_worker::S3Store>>,
     head: bool,
     case: i64,
@@ -312,7 +333,7 @@ pub(crate) async fn response(
 }
 async fn archive(
     write: tokio::io::DuplexStream,
-    snapshot: Snapshot,
+    mut snapshot: Snapshot,
     store: Option<std::sync::Arc<crate::recovery_worker::S3Store>>,
     case: i64,
     actor: i64,
@@ -335,7 +356,7 @@ async fn archive(
     for channel in &begin.channels {
         let mut rows = snapshot.messages(channel.channel_id).await?;
         let mut count = 0;
-        while let Some(row) = rows.next().await? {
+        while let Some(row) = rows.try_next().await.map_err(|e| e.message)? {
             let raw: String = row.try_get(0).map_err(|e| e.to_string())?;
             messages
                 .write_all(raw.as_bytes())
@@ -349,7 +370,7 @@ async fn archive(
         drop(rows);
         let mut scheduled = snapshot.scheduled(channel.channel_id).await?;
         let mut scheduled_count = 0;
-        while let Some(row) = scheduled.next().await? {
+        while let Some(row) = scheduled.try_next().await.map_err(|e| e.message)? {
             let raw = setjoin_compliance::chat_export::scheduled_line(&row, channel.channel_id)?;
             let raw = crate::jmap::reply::go_compact(&raw).ok_or("invalid scheduled line")? + "\n";
             messages

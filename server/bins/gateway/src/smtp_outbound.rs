@@ -20,12 +20,8 @@ pub async fn from_environment() -> Result<Option<setjoin_smtp::outbound::Outboun
     if !listed("RUST_WORKERS_ON") {
         return Ok(None);
     }
-    let request = std::env::var("DB_DSN")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .ok_or("DB_DSN is required for outbound-mail")?;
     let worker = std::env::var("DB_WORKER_DSN").ok();
-    let db = setjoin_pg::workers::WorkerDatabase::from_dsns(&request, worker.as_deref())
+    let db = setjoin_pg::WorkerPool::from_dsn(worker.as_deref().unwrap_or_default(), 8)
         .map_err(|_| "invalid DB_WORKER_DSN for outbound-mail")?
         .with_audit_keys(
             std::env::var("DB_ENCRYPTION_KEY").unwrap_or_default(),
