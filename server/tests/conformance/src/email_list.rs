@@ -190,7 +190,7 @@ impl ListFixture {
 }
 
 /// Insert a message with an explicit `received_at` (`minutes_ago` whole
-/// minutes before now), so the listing order is fixed by the fixture.
+/// minutes before mailbox creation), so all rows share one clock reference.
 async fn message_at(
     c: &Client,
     a: &Account,
@@ -203,8 +203,8 @@ async fn message_at(
             "INSERT INTO messages (mailbox_id, folder_id, message_id, subject, from_addr, size_bytes, \
              thread_id, raw_ref, received_at, is_read) \
              SELECT $1, $2, '<' || u || '@oracle.test>', 'oracle', 'oracle@example.test', 10, \
-                    'thr-' || u, 'raw-' || u, date_trunc('minute', now()) - make_interval(mins => $3), $4 \
-             FROM (SELECT gen_random_uuid()::text AS u) g \
+                    'thr-' || u, 'raw-' || u, m.created_at - make_interval(mins => $3), $4 \
+             FROM mailboxes m CROSS JOIN (SELECT gen_random_uuid()::text AS u) g WHERE m.id = $1 \
              RETURNING id",
             &[
                 (&a.mailbox, Type::INT8),
