@@ -1,6 +1,6 @@
 -- Office qualification/activation and managed-CODE operation authority.
 BEGIN;
-SELECT plan(48);
+SELECT plan(49);
 
 SELECT has_table('public','office_provider_qualifications','qualification receipts are durable');
 SELECT has_table('public','office_provider_health_observations','provider health observations are durable');
@@ -59,10 +59,12 @@ INSERT INTO office_save_receipts(
   repeat('5',64),:vid,'accepted') RETURNING id AS receipt_id \gset
 
 UPDATE feature_toggles SET enabled=true WHERE key='feature.office_managed_delivery';
-SELECT throws_ok(format($sql$SELECT office_provider_policy_set(%s,'legacy-bypass',true,false,
-  'valid','legacy','{"proofDiscoveryUrl":"https://office.example/hosting/discovery","wopiPublicBaseUrl":"https://setjoin.example","editorUrl":"https://office.example/browser"}',
-  'legacy bypass')$sql$,:u),'BZ324',NULL,
-  'managed-delivery mode closes the legacy direct-enable bypass');
+SELECT hasnt_function('public', 'office_provider_policy_set',
+  ARRAY['bigint','text','boolean','boolean','text','text','jsonb','text'],
+  'the direct provider policy writer is removed');
+SELECT hasnt_function('public', 'office_app_revision_record',
+  ARRAY['uuid','bigint','text','uuid','text','text','jsonb','jsonb'],
+  'the split revision writer is removed');
 
 SELECT office_app_operation_request(:u,'install','collabora-managed',1,gen_random_uuid(),
   '{"profile":"managed-wildcard","ingress":{"hostname":"office.example"},"catalogRevision":"code-v1"}',

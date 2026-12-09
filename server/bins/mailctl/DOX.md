@@ -268,14 +268,22 @@ operator's default .pgpass, matching external PostgreSQL tools. The credential
 file stays in the environment; no password is added to argv. A protocol peer
 checks this fallback without querying or mutating a database.
 
-Schema-oracle parameterization: the immutable #354 recordings use V275 and its
-predecessor. `direct_db.py` now retargets expected schema-version and migration-name
-tokens from the canonical source catalog. Behind cases stage the pending migration's
-preconditions on the assigned disposable database. For V313 they recreate the two
-V209 offline-policy columns and check that both survive rollback and cancellation
-and disappear after successful apply. Teardown restores the affected ledger rows
-with their original timestamps. The recorded CLI output, exit and committed
-version deltas remain exact.
+The #354 schema recordings use V275 and its predecessor. `tests/direct_db.py`
+substitutes the expected versions and migration filename from the canonical
+catalog and compares CLI output, exit status and committed version changes.
+When V314 is pending, the fixture installs the two worker-owned Office shims.
+Both must survive a check, cancellation and a version-insert failure, and both
+must disappear after a successful apply. Teardown restores the saved ledger
+rows with their original timestamps.
+
+For the V313 upgrade rehearsal, run `python3 tests/direct_db.py v314-upgrade <mailctl>`
+from the mailctl crate with the V314 binary and an explicit `TEST_DB_DSN` for
+the provisioned `setjoin_owner` role on a disposable V313 database. The rehearsal
+checks that the connected database matches the decoded database name in the URL.
+A view dependency must cause `schema apply --yes` to return SQLSTATE 2BP01 and preserve
+the view, both functions and the V313 ledger row. After the fixture removes the
+view, the same command must retire both functions and record V314 exactly once.
+Another apply must report the database is current and preserve both ledger rows.
 
 Bootstrap-oracle teardown reuses backup_oracle.py's bounded fixture reset before
 restoring every saved table, sequence and grant. Each generated drop runs in its

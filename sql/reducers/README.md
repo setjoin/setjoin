@@ -34,7 +34,6 @@ All business logic for the mail server lives in these PostgreSQL stored procedur
 | `office_app_operation_advance` | office_app_operation_advance.sql | Generation-fenced lifecycle transition with bounded public/private facts. | operation, executor, generation, state, facts | audit + notify |
 | `office_app_install_commit` | office_app_install_commit.sql | Atomically records the immutable revision and terminal install state after exact execution proof. | operation, executor, generation, artifact/runtime receipts | audit + notify |
 | `office_app_operation_recover_request` | office_app_operation_recover_request.sql | Authorizes explicit recovery of a paused operation and advances its generation. | actor, operation, generation, reason | audit + notify |
-| `office_app_revision_record` | office_app_revision_record.sql | Fail-closed N-1 shim; direct revision mutation is retired in favor of atomic commit. | legacy signature | none; always BZ324 |
 | `office_app_admin_list` | office_app_admin_list.sql | Secret-free app/revision/operation/readiness/allowed-action admin projection. | actor | none |
 
 ### Account provisioning (identity lifecycle)
