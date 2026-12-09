@@ -7,7 +7,52 @@ DECLARE
   v_op     TEXT := v_cond->>'op';
   v_value  TEXT := v_cond->>'value';
   v_actual TEXT;
+  v_choices TEXT[];
+  v_negative BOOL := v_op IN ('not_equals', 'not_contains');
+  v_trim_chars CONSTANT TEXT := E' \t\r\n\f\013';
 BEGIN
+  IF v_field IN ('list_id', 'to_or_cc') THEN
+    v_value := btrim(v_value, v_trim_chars);
+    IF v_field = 'list_id' AND v_op IN ('equals', 'not_equals') THEN
+      v_value := btrim(normalize_list_id(v_value), v_trim_chars);
+    END IF;
+    IF jsonb_typeof(v_cond->'value') IS DISTINCT FROM 'string' OR NULLIF(v_value, '') IS NULL THEN
+      RETURN FALSE;
+    END IF;
+
+    IF v_op = 'in_list' THEN
+      SELECT array_agg(CASE WHEN v_field = 'list_id' THEN btrim(normalize_list_id(item), v_trim_chars)
+                            ELSE lower(btrim(item, v_trim_chars)) END)
+        INTO v_choices
+        FROM unnest(string_to_array(v_value, ',')) AS choices(item);
+    END IF;
+
+    -- A negative comparison needs a visible candidate and no positive match.
+    -- With no candidates bool_or returns NULL, which makes either polarity false.
+    RETURN (
+      WITH candidates(value) AS (
+        SELECT btrim(v_msg.list_id, v_trim_chars) WHERE v_field = 'list_id'
+        UNION ALL
+        SELECT lower(btrim(address->>'email', v_trim_chars))
+          FROM (VALUES (v_msg.to_addrs), (v_msg.cc_addrs)) AS headers(items)
+          CROSS JOIN LATERAL jsonb_array_elements(
+            CASE WHEN jsonb_typeof(items) = 'array' THEN items ELSE '[]'::jsonb END
+          ) AS recipients(address)
+         WHERE v_field = 'to_or_cc' AND jsonb_typeof(address->'email') = 'string'
+      )
+      SELECT coalesce(bool_or(CASE
+               WHEN v_op IN ('equals', 'not_equals') THEN value = lower(v_value)
+               WHEN v_op IN ('contains', 'not_contains') THEN strpos(value, lower(v_value)) > 0
+               WHEN v_op = 'starts_with' THEN starts_with(value, lower(v_value))
+               WHEN v_op = 'matches_regex' THEN value ~* v_value
+               WHEN v_op = 'in_list' THEN value = ANY(v_choices)
+               ELSE FALSE
+             END) <> v_negative, FALSE)
+        FROM candidates
+       WHERE value <> ''
+    );
+  END IF;
+
   -- Resolve the field value from the message record
   v_actual := CASE v_field
     WHEN 'from_addr'    THEN lower(v_msg.from_addr)
