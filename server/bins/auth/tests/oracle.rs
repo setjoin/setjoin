@@ -1230,7 +1230,8 @@ async fn run_case(
         if record.is_some() && !credential_path.exists() {
             golden::record(&credential_path, &value)?;
         } else {
-            let expected: Value = serde_json::from_slice(&std::fs::read(credential_path)?)?;
+            let mut expected: Value = serde_json::from_slice(&std::fs::read(credential_path)?)?;
+            golden::project_v318_user_rows(&mut expected["effects"][0]["users"])?;
             golden::compare(&expected, &value)?;
         }
     }

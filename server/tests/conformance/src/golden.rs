@@ -59,6 +59,24 @@ pub fn normalize(observation: &Value, rules: &Value) -> Result<Value, String> {
     Ok(normalized)
 }
 
+/// Project a frozen, whole-row users snapshot onto the schema after V318.
+/// Only the retired, empty array is equivalent to the absence of the column.
+pub fn project_v318_user_rows(expected: &mut Value) -> Result<(), String> {
+    let rows = expected
+        .as_array_mut()
+        .ok_or("expected a users row array")?;
+    for user in rows {
+        let row = user.as_object_mut().ok_or("expected a users row object")?;
+        if let Some(old) = row.get("webauthn_credentials") {
+            if !old.as_array().is_some_and(Vec::is_empty) {
+                return Err("nonempty legacy passkey value in a frozen users row".into());
+            }
+            row.remove("webauthn_credentials");
+        }
+    }
+    Ok(())
+}
+
 /// Compare every field and array entry, returning all differing paths.
 pub fn compare(expected: &Value, actual: &Value) -> Result<(), String> {
     let mut differences = Vec::new();
@@ -131,7 +149,11 @@ pub fn compare_reviewed(
             } else {
                 r.get("to") == d.actual.as_ref()
             };
-            r["route"] == route && r["case"] == case && r["field"] == d.path && from_match && to_match
+            r["route"] == route
+                && r["case"] == case
+                && r["field"] == d.path
+                && from_match
+                && to_match
         })
     });
     report(differences)

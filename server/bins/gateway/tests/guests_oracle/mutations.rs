@@ -282,7 +282,11 @@ pub async fn run_fault(action: &str, kind: &str, fault: Option<&str>) -> Result<
   if !recording{super::probe::no_go(address).await?;}server.abort();
   let route=format!("{method} {pattern}");let dir=std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/conformance/guests/goldens");let file=dir.join(format!("guest-{action}-{label}.json"));let row_file=dir.join(format!("guest-{action}-{label}-row-effects.json"));
   if recording{let source=std::env::var("GOFREE_GO_SOURCE")?;super::record(&file,&json!({"format":1,"route":route,"case":label,"go_source":source,"observation":observation}))?;super::record(&row_file,&json!({"format":1,"route":route,"case":format!("{label}-row-effects"),"go_source":source,"effects":observation["effects"]}))?;}
-  else{let expected:Value=serde_json::from_slice(&std::fs::read(file)?)?;if mutant{super::probe::rejected(golden::compare(&expected["observation"],&observation).map_err(Into::into),&route)?;}else{golden::compare(&expected["observation"],&observation)?;}let rows:Value=serde_json::from_slice(&std::fs::read(row_file)?)?;golden::compare(&rows["effects"],&observation["effects"])?;eprintln!("GOLDEN-REPLAY: {route} :: {label}");}
+  else{let mut expected:Value=serde_json::from_slice(&std::fs::read(file)?)?;
+      super::project_guest_user_rows(&mut expected["observation"]["effects"])?;
+      if mutant{super::probe::rejected(golden::compare(&expected["observation"],&observation).map_err(Into::into),&route)?;}else{golden::compare(&expected["observation"],&observation)?;}let mut rows:Value=serde_json::from_slice(&std::fs::read(row_file)?)?;
+      super::project_guest_user_rows(&mut rows["effects"])?;
+      golden::compare(&rows["effects"],&observation["effects"])?;eprintln!("GOLDEN-REPLAY: {route} :: {label}");}
   Ok::<_,BoxError>(())
  }.await;
     if fault == Some("no-notify") {

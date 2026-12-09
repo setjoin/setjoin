@@ -348,6 +348,20 @@ async fn run_security(route: &str, kind: &str, mutant: bool, bug: bool) -> Resul
         let vectors:Value=serde_json::from_str(if kind.starts_with("packed-"){include_str!("../../../tests/conformance/identity-webauthn/packed-vectors.json")}else if kind=="safetynet"{include_str!("../../../tests/conformance/identity-webauthn/safetynet-vectors.json")}else if kind=="backup-eligible"{include_str!("../../../tests/conformance/identity-webauthn/backup-vectors.json")}else{include_str!("../../../tests/conformance/identity-webauthn/vectors.json")})?;
         let index=match kind.strip_prefix("packed-").unwrap_or(kind){"es384"=>1,"es512"=>2,"rs256"=>3,"eddsa"=>4,"ps256"=>5,"ps384"=>6,"ps512"=>7,_=>0};
         let vector=&vectors["cases"][index];
+        let vector_handle = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(vector["handle"].as_str().unwrap())?;
+        let mut seeded_handles: Vec<(i64, &[u8])> = Vec::new();
+        if matches!(route, "register-finish" | "login-finish") {
+            let actor_handle = if kind == "decimal-handle" { &[] } else { vector_handle.as_slice() };
+            seeded_handles.push((a.user, actor_handle));
+        }
+        if route == "login-finish" && kind != "success" {
+            seeded_handles.push((b.user, &[3; 32]));
+        }
+        for &(user, handle) in &seeded_handles {
+            c.execute("UPDATE users SET webauthn_user_handle=$2 WHERE id=$1", &[&user, &handle])
+                .await?;
+        }
         if route=="login-finish" {
             if kind.starts_with("pending-push") {
                 c.execute("UPDATE users SET push_mfa_enabled=true,totp_enabled=$2 WHERE id=$1",&[&a.user,&(!kind.contains("only"))]).await?;
@@ -355,11 +369,7 @@ async fn run_security(route: &str, kind: &str, mutant: bool, bug: bool) -> Resul
             }
             if kind=="pending-totp"{c.execute("UPDATE users SET totp_enabled=true WHERE id=$1",&[&a.user]).await?;}
             let id=base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(vector["id"].as_str().unwrap())?;
-            let handle=base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(vector["handle"].as_str().unwrap())?;
             c.execute("DELETE FROM passkey_credentials WHERE user_id=$1",&[&a.user]).await?;
-            c.execute("UPDATE users SET webauthn_user_handle=$2 WHERE id=$1",&[&a.user,&handle]).await?;
-            if kind!="success"{c.execute("UPDATE users SET webauthn_user_handle=$2 WHERE id=$1",&[&b.user,&vec![3u8;32]]).await?;}
-            if kind=="decimal-handle"{c.execute("UPDATE users SET webauthn_user_handle=''::bytea WHERE id=$1",&[&a.user]).await?;}
             c.execute("INSERT INTO passkey_credentials(id,user_id,public_key,attestation_type,sign_count,device_name,created_at,uv_capable) VALUES($1,$2,$3,'none',7,'My key','2026-10-01T02:03:04Z',true)",&[&id,&a.user,&unhex(vector["key"].as_str().unwrap())]).await?;
         }
         let mode=match kind{"counter-regression"=>"regression","zero-count"=>"zero",_=>"success"};
@@ -420,8 +430,6 @@ async fn run_security(route: &str, kind: &str, mutant: bool, bug: bool) -> Resul
         let registration=registration.to_string();
         if route=="register-finish"{
             use sha2::{Digest,Sha256};
-            let handle=base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(vector["handle"].as_str().unwrap())?;
-            c.execute("UPDATE users SET webauthn_user_handle=$2 WHERE id=$1",&[&a.user,&handle]).await?;
             c.execute("UPDATE passkey_credentials SET public_key=$2 WHERE user_id=$1",&[&a.user,&unhex(vector["key"].as_str().unwrap())]).await?;
             let hash=format!("{:x}",Sha256::digest(vector["challenge"].as_str().unwrap().as_bytes()));
             c.execute("UPDATE mfa_reauth_step_ups SET target_ref=$2 WHERE user_id=$1",&[&a.user,&hash]).await?;
@@ -438,7 +446,7 @@ async fn run_security(route: &str, kind: &str, mutant: bool, bug: bool) -> Resul
             }
         }
         let cookie_codec=setjoin_identity::webauthn::CookieCipher::new(keys["secret"].as_str().unwrap().as_bytes());
-        let mut session=json!({"challenge":vector["challenge"],"rpId":"localhost","user_id":base64::engine::general_purpose::STANDARD.encode(base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(vector["handle"].as_str().unwrap())?),"allowed_credentials":[base64::engine::general_purpose::STANDARD.encode(base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(vector["id"].as_str().unwrap())?)],"expires":"2099-01-01T00:00:00Z"});
+        let mut session=json!({"challenge":vector["challenge"],"rpId":"localhost","user_id":base64::engine::general_purpose::STANDARD.encode(&vector_handle),"allowed_credentials":[base64::engine::general_purpose::STANDARD.encode(base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(vector["id"].as_str().unwrap())?)],"expires":"2099-01-01T00:00:00Z"});
         if kind=="decimal-handle"{session["user_id"]=json!(base64::engine::general_purpose::STANDARD.encode(a.user.to_string()));}
         let mut cookies=format!("wa_login_sess={}; wa_login_uid={}",cookie_codec.seal(session.to_string().as_bytes())?,cookie_codec.seal((if kind=="cross-tenant"{b.user}else{a.user}).to_string().as_bytes())?);
         if route=="register-finish"{
@@ -477,7 +485,7 @@ async fn run_security(route: &str, kind: &str, mutant: bool, bug: bool) -> Resul
         let mut foreign_notifications=db.listen(&format!("tag:{}",b.mailbox)).await?;
         if let Some((table,event,predicate))=&fault{c.batch_execute(&format!("CREATE FUNCTION gofree_idmfa2_fault() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN IF {predicate} THEN RAISE EXCEPTION 'gofree-idmfa2 injected statement failure'; END IF; IF TG_OP='DELETE' THEN RETURN OLD; ELSE RETURN NEW; END IF; END$$;CREATE TRIGGER gofree_idmfa2_fault BEFORE {event} ON {table} FOR EACH ROW EXECUTE FUNCTION gofree_idmfa2_fault()")).await?;}
         let push_before=if kind.starts_with("pending-push"){Some(push_rows(&c,a.user).await?)}else{None};
-        let before=full_stores(&c,&a,&b).await?;
+        let before = full_stores(&c, &a, &b, &seeded_handles).await?;
         let (status,mut headers,mut raw)=request(gw.addr,method,path,payload.into(),&[("authorization",authorization),("cookie",cookies.as_str()),("x-mfa-reauth",reauth)]).await?;
         let transport=if route=="login-begin"&&status==200{Some(begin_transport(&c,if kind=="invalid-input"{0}else{a.user},&keys,&mut headers,&mut raw).await?)}else{None};
         if route=="register-begin"&&status==200{register_begin_transport(&c,a.user,&keys,&mut headers,&mut raw).await?;}
@@ -510,7 +518,7 @@ async fn run_security(route: &str, kind: &str, mutant: bool, bug: bool) -> Resul
             if route=="login-begin"&&status==200{let repeat=begin_transport(&c,a.user,&keys,&mut headers,&mut raw).await?;assert_eq!(actual["observation"]["transport"],repeat);}
             actual["observation"]["repeat_response"]=json!({"status":status,"headers":headers,"body":raw});
         }
-        let after=full_stores(&c,&a,&b).await?;
+        let after = full_stores(&c, &a, &b, &seeded_handles).await?;
         actual["observation"]["effects"]=json!({"before":before,"after":after});
         if let Some(before)=push_before{actual["observation"]["push_challenges"]=json!({"before":before,"after":push_rows(&c,a.user).await?});}
         actual["observation"]["audit"]=after["admin_audit_log"].clone();
@@ -529,10 +537,18 @@ async fn run_security(route: &str, kind: &str, mutant: bool, bug: bool) -> Resul
         if record.is_some()&&!anonymous_file.exists(){golden::record(&anonymous_file,&anonymous_doc)?;}
         if !mutant{let expected=if protected&&!bug{common::expected(&anonymous_file,true,&anonymous_doc)}else{serde_json::from_str::<Value>(&std::fs::read_to_string(anonymous_file)?)?};golden::compare(&expected,&anonymous_doc)?;}
         let mut expected:Value=if protected&&!bug{common::expected(&file,true,&actual)}else{serde_json::from_str(&std::fs::read_to_string(&file)?)?};normalize_checksums(&mut expected);
+        project_webauthn_user_rows(&mut expected["observation"]["effects"])?;
         if kind=="decimal-handle"{for doc in [&mut expected,&mut actual]{let mut request:Value=serde_json::from_str(doc["observation"]["request"]["body"].as_str().unwrap())?;request["response"]["userHandle"]=json!("<decimal-handle>");doc["observation"]["request"]["body"]=json!(request.to_string());}}
-        if bug{assert!(golden::compare(&common::security_expectation(&file),&actual).is_err(),"bug-restoring mutant survived");}
+        if bug {
+            let mut secure = common::security_expectation(&file);
+            project_webauthn_user_rows(&mut secure["observation"]["effects"])?;
+            normalize_checksums(&mut secure);
+            assert!(golden::compare(&secure, &actual).is_err(), "bug-restoring mutant survived");
+        }
         if mutant {assert!(golden::compare(&expected,&actual).unwrap_err().contains("/observation/response/status"));if route=="subtree"{println!("MUTANT-REJECTED: * /auth/webauthn/ :: status");}else{println!("MUTANT-REJECTED: {method} {registered} :: status");}}
-        else {golden::compare(&expected,&actual)?;let mut expected_rows:Value=if protected&&!bug{common::expected(&rowfile,true,&rowdoc)}else{serde_json::from_str(&std::fs::read_to_string(rowfile)?)?};normalize_checksums(&mut expected_rows);golden::compare(&expected_rows,&rowdoc)?;if route=="subtree"{println!("GOLDEN-REPLAY: * /auth/webauthn/ :: {route}-{kind}");}else{println!("GOLDEN-REPLAY: {method} {registered} :: {route}-{kind}");}}
+        else {golden::compare(&expected,&actual)?;let mut expected_rows:Value=if protected&&!bug{common::expected(&rowfile,true,&rowdoc)}else{serde_json::from_str(&std::fs::read_to_string(rowfile)?)?};normalize_checksums(&mut expected_rows);
+            project_webauthn_user_rows(&mut expected_rows["effects"][0])?;
+            golden::compare(&expected_rows,&rowdoc)?;if route=="subtree"{println!("GOLDEN-REPLAY: * /auth/webauthn/ :: {route}-{kind}");}else{println!("GOLDEN-REPLAY: {method} {registered} :: {route}-{kind}");}}
         if record.is_none(){let (_,_,metrics)=request(gw.addr,"GET","/_gateway/metrics",String::new(),&[]).await?;assert!(metrics.contains("setjoin_gateway_proxied_to_go_total 0"));}
         Ok::<(),Err>(())
     }.await;
@@ -627,7 +643,11 @@ async fn full_stores(
     c: &tokio_postgres::Client,
     a: &fixture::Account,
     b: &fixture::Account,
+    seeded_handles: &[(i64, &[u8])],
 ) -> Result<Value, Err> {
+    for &(user, expected) in seeded_handles {
+        assert_seeded_handle(c, user, expected).await?;
+    }
     let mut out = json!({});
     for table in [
         "users",
@@ -707,6 +727,27 @@ async fn full_stores(
     }
     Ok(out)
 }
+
+async fn assert_seeded_handle(
+    c: &tokio_postgres::Client,
+    user: i64,
+    expected: &[u8],
+) -> Result<(), Err> {
+    let actual: Option<Vec<u8>> = c
+        .query_one(
+            "SELECT webauthn_user_handle FROM users WHERE id=$1",
+            &[&user],
+        )
+        .await?
+        .get(0);
+    if actual.as_deref() != Some(expected) {
+        return Err(
+            format!("user {user}: expected WebAuthn handle {expected:?}, got {actual:?}").into(),
+        );
+    }
+    Ok(())
+}
+
 fn normalize(v: &mut Value, a: &fixture::Account, b: &fixture::Account) {
     match v {
         Value::Array(v) => {
@@ -1119,6 +1160,12 @@ async fn register_begin_status_mutant() {
     run("register-begin", "success", true).await.unwrap();
 }
 
+fn project_webauthn_user_rows(effects: &mut Value) -> Result<(), Err> {
+    golden::project_v318_user_rows(&mut effects["before"]["users"])?;
+    golden::project_v318_user_rows(&mut effects["after"]["users"])?;
+    Ok(())
+}
+
 fn normalize_checksums(value: &mut Value) {
     match value {
         Value::Array(a) => {
@@ -1300,9 +1347,8 @@ fn issued_pending(
     assert!(headers.get("set-cookie").is_none());
     let token = reply["mfa_token"].as_str().ok_or("pending token")?;
     let _ = fixture;
-    let proof =
-        setjoin_identity::session::Session::verify(token, Some(keys), None, "mailserver")
-            .ok_or("invalid pending signature")?;
+    let proof = setjoin_identity::session::Session::verify(token, Some(keys), None, "mailserver")
+        .ok_or("invalid pending signature")?;
     assert_eq!(proof.user(), a.user);
     assert_eq!(proof.text("typ"), "mfa_pending");
     assert_eq!(proof.text("sub"), a.user.to_string());
@@ -1823,6 +1869,7 @@ async fn dpop_webauthn_bound_management_and_login_finish_issuance() {
         }
 
         srv.close().await;
+        assert_seeded_handle(&c, a.user, &handle).await?;
         Ok(())
     }
     .await;

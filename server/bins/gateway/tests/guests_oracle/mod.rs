@@ -162,10 +162,26 @@ pub mod submit;
 pub mod probe;
 pub mod worker;
 
+/// Project historical snapshots of the users table before comparing effects.
+pub(super) fn project_guest_user_rows(effects: &mut Value) -> Result<(), BoxError> {
+    for effect in effects.as_array_mut().ok_or("expected guest effects")? {
+        if effect["table"] == "users" {
+            golden::project_v318_user_rows(&mut effect["before"])?;
+            golden::project_v318_user_rows(&mut effect["after"])?;
+        }
+    }
+    Ok(())
+}
+
 /// Verification mode compares immutable Go observations instead of rewriting them.
 pub fn record(path: &std::path::Path, value: &Value) -> Result<(), BoxError> {
     if std::env::var_os("GOFREE_VERIFY_GO").is_some() {
-        let expected: Value = serde_json::from_slice(&std::fs::read(path)?)?;
+        let mut expected: Value = serde_json::from_slice(&std::fs::read(path)?)?;
+        if let Some(observation) = expected.get_mut("observation") {
+            project_guest_user_rows(&mut observation["effects"])?;
+        } else {
+            project_guest_user_rows(&mut expected["effects"])?;
+        }
         golden::compare(&expected, value)?;
         Ok(())
     } else {

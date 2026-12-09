@@ -1,0 +1,30 @@
+-- Current passkey authority after retiring the legacy users JSON column.
+BEGIN;
+SELECT plan(6);
+
+SELECT hasnt_column('public', 'users', 'webauthn_credentials',
+    'V318 removes the legacy credential array');
+SELECT has_column('public', 'users', 'webauthn_user_handle',
+    'the per-user WebAuthn handle remains available');
+SELECT has_column('public', 'passkey_credentials', 'revoked_at',
+    'normalized credentials retain their revocation state');
+
+SELECT mk_auth_user('passkey-schema@test.local', 'x', 'Passkey test') AS uid \gset
+UPDATE users SET webauthn_user_handle = decode('01020304', 'hex') WHERE id = :uid;
+INSERT INTO passkey_credentials (id, user_id, public_key, sign_count, revoked_at) VALUES
+    (decode('0101', 'hex'), :uid, decode('a101', 'hex'), 5, NULL),
+    (decode('0202', 'hex'), :uid, decode('a202', 'hex'), 7, now());
+
+SELECT is((SELECT encode(webauthn_user_handle, 'hex') FROM users WHERE id = :uid),
+    '01020304', 'user handle retains its own bytes');
+SELECT results_eq(
+    format('SELECT encode(id, ''hex''), encode(public_key, ''hex''), sign_count FROM passkey_credentials WHERE user_id = %s AND revoked_at IS NULL', :uid),
+    $$VALUES ('0101'::text, 'a101'::text, 5)$$,
+    'active normalized passkey retains ID, key and sign count');
+SELECT results_eq(
+    format('SELECT encode(id, ''hex''), encode(public_key, ''hex''), sign_count FROM passkey_credentials WHERE user_id = %s AND revoked_at IS NOT NULL', :uid),
+    $$VALUES ('0202'::text, 'a202'::text, 7)$$,
+    'the revoked normalized credential is retained separately');
+
+SELECT * FROM finish();
+ROLLBACK;
