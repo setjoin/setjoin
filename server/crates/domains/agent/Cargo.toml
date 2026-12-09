@@ -17,7 +17,7 @@ setjoin-sql-catalog = { path = "../../sql-catalog" }
 reqwest = { version = "=0.12.28", default-features = false, features = ["rustls-tls-native-roots-no-provider"] }
 setjoin-tls = { path = "../../tls", default-features = false }
 ring = "=0.17.14"
-serde = { version = "=1.0.229", features = ["derive"] }
+serde = { version = "=1.0.230", features = ["derive"] }
 serde_json = { version = "=1.0.157", features = ["raw_value"] }
 sha2 = "=0.10.9"
 subtle = "=2.6.1"

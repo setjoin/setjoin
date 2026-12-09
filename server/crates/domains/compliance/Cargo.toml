@@ -16,7 +16,7 @@ setjoin-db = { path = "../../db" }
 setjoin-pg = { path = "../../pg" }
 setjoin-sql-catalog = { path = "../../sql-catalog" }
 serde_json = { version = "=1.0.157", features = ["raw_value"] }
-serde = { version = "=1.0.229", features = ["derive"] }
+serde = { version = "=1.0.230", features = ["derive"] }
 sha2 = "=0.10.9"
 
 [lints]

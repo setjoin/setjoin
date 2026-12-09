@@ -37,7 +37,7 @@ rand = "=0.10.3"
 setjoin-push = { path = "../../push" }
 webauthn-rs-core = "=0.6.2"
 serde_cbor_2 = {version="=0.13.0",features=["tags"]}
-serde = "=1.0.229"
+serde = "=1.0.230"
 p521 = { version = "=0.14.0", default-features = false, features = ["ecdsa", "sha512", "std"] }
 rsa = { version = "=0.10.0-rc.19", default-features = false, features = ["std", "sha2"] }
 url = "=2.5.9"

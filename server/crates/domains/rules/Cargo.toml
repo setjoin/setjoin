@@ -16,7 +16,7 @@ serde_json = { version = "=1.0.157", features = ["raw_value"] }
 setjoin-contracts = { path = "../../contracts" }
 setjoin-db = { path = "../../db" }
 sha2 = "=0.10.9"
-serde = { version = "=1.0.229", features = ["derive"] }
+serde = { version = "=1.0.230", features = ["derive"] }
 
 [lints]
 workspace = true
