@@ -85,14 +85,9 @@ async fn executable_holds_only_the_per_task_locks_once_go_is_off() -> Result<(),
     let Some(db) = Db::for_case("cron-handover-startup-lock") else {
         return Ok(());
     };
-    let c = db.connect().await?;
+    let mut c = db.connect().await?;
     // Verify ScheduleRunner registers the requested tasks in public.worker_schedules
     // (rather than holding legacy per-task session advisory locks or Go's scheduler lock).
-    let probe = "WITH k AS (SELECT hashtextextended($1, 0) AS h) \
-        SELECT EXISTS (SELECT 1 FROM pg_locks, k \
-        WHERE locktype = 'advisory' AND objsubid = 1 AND granted AND pid <> pg_backend_pid() \
-        AND database = (SELECT oid FROM pg_database WHERE datname = current_database()) \
-        AND classid = ((k.h >> 32) & 4294967295)::oid AND objid = (k.h & 4294967295)::oid)";
     c.execute(
         "DELETE FROM public.worker_schedules WHERE task_name IN ('chat-purge-expired', 'chat-chain-anchor')",
         &[],
@@ -135,14 +130,24 @@ async fn executable_holds_only_the_per_task_locks_once_go_is_off() -> Result<(),
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    let go_lock_free: bool = !c
-        .query_one(probe, &[&"cron:scheduler-single-flight"])
+    let tx = c.transaction().await?;
+    let go_lock_free: bool = tx
+        .query_one(
+            "SELECT pg_try_advisory_xact_lock(hashtextextended('cron:scheduler-single-flight', 0))",
+            &[],
+        )
         .await?
-        .get::<_, bool>(0);
-    let legacy_purge_lock_free: bool = !c
-        .query_one(probe, &[&"cron-task:chat-purge-expired"])
-        .await?
-        .get::<_, bool>(0);
+        .get(0);
+    // The first purge is due immediately and legitimately holds this key until
+    // its transaction commits. A session lock held by the live gateway would
+    // still prevent acquisition after that work completes.
+    tx.batch_execute("SET LOCAL lock_timeout = '30s'").await?;
+    let purge_lock = tx
+        .batch_execute(
+            "SELECT pg_advisory_xact_lock(hashtextextended('cron-task:chat-purge-expired', 0))",
+        )
+        .await;
+    tx.rollback().await?;
     let exited_before_shutdown = child.try_wait()?.is_some();
     if !exited_before_shutdown {
         unsafe {
@@ -153,12 +158,12 @@ async fn executable_holds_only_the_per_task_locks_once_go_is_off() -> Result<(),
     let stderr = stderr.await??;
     let stderr = String::from_utf8_lossy(&stderr);
     assert!(
-        held && anchor_held,
+        held && anchor_held && !exited_before_shutdown,
         "both schedules registered by ScheduleRunner (purge={held}, anchor={anchor_held}, gateway {status}, exited before shutdown={exited_before_shutdown})\ngateway stderr:\n{stderr}"
     );
     assert!(
-        go_lock_free && legacy_purge_lock_free,
-        "Rust takes neither Go's scheduler lock nor legacy session advisory locks (gateway {status})\ngateway stderr:\n{stderr}"
+        go_lock_free && purge_lock.is_ok(),
+        "live gateway must release both keys (Go lock free={go_lock_free}, purge lock={purge_lock:?}, gateway {status})\ngateway stderr:\n{stderr}"
     );
     Ok(())
 }

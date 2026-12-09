@@ -12,6 +12,7 @@ use setjoin_asrbot::serve::serve;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpListener;
+use tokio::signal::unix::{signal, Signal, SignalKind};
 use tokio_util::sync::CancellationToken;
 
 #[tokio::main]
@@ -35,6 +36,17 @@ async fn main() {
         cfg.funasr_url.clone(),
     ));
 
+    // A listener can accept connections as soon as bind returns.
+    let (mut term, mut interrupt) = match shutdown_signals() {
+        Ok(signals) => signals,
+        Err(err) => {
+            log::error(
+                "control server failed",
+                &[("err", s(format!("register shutdown signals: {err}")))],
+            );
+            std::process::exit(1);
+        }
+    };
     let shutdown = CancellationToken::new();
     let listener = match bind(&cfg.listen).await {
         Ok(listener) => listener,
@@ -60,7 +72,10 @@ async fn main() {
         })
     };
 
-    wait_for_signal(&shutdown).await;
+    tokio::select! {
+        _ = term.recv() => {}
+        _ = interrupt.recv() => {}
+    }
     log::info("shutting down", &[]);
     shutdown.cancel();
     let _ = serving.await;
@@ -99,18 +114,9 @@ async fn bind(addr: &str) -> Result<TcpListener, ListenError> {
     })
 }
 
-async fn wait_for_signal(shutdown: &CancellationToken) {
-    use tokio::signal::unix::{signal, SignalKind};
-    let (Ok(mut term), Ok(mut int)) = (
-        signal(SignalKind::terminate()),
-        signal(SignalKind::interrupt()),
-    ) else {
-        shutdown.cancelled().await;
-        return;
-    };
-    tokio::select! {
-        _ = term.recv() => {}
-        _ = int.recv() => {}
-        _ = shutdown.cancelled() => {}
-    }
+fn shutdown_signals() -> std::io::Result<(Signal, Signal)> {
+    Ok((
+        signal(SignalKind::terminate())?,
+        signal(SignalKind::interrupt())?,
+    ))
 }
