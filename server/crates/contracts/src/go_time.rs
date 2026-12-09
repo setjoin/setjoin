@@ -7,7 +7,6 @@
 //! `: <field> out of range`, and trailing text `: extra text: "<rest>"`.
 use jiff::{SignedDuration, Timestamp};
 
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SecondsFormat {
     Secs,
@@ -61,10 +60,10 @@ impl GoTime {
 }
 
 /// Parse strict RFC 3339 text into `(civil DateTime, fixed Offset, UTC Timestamp)`.
-pub(crate) fn parse_rfc3339_jiff(
+pub fn parse_rfc3339_jiff(
     raw: &str,
 ) -> Option<(jiff::civil::DateTime, jiff::tz::Offset, Timestamp)> {
-    let parts = setjoin_contracts::rfc3339::parse_strict(raw)?;
+    let parts = crate::rfc3339::parse_strict(raw)?;
     let offset = jiff::tz::Offset::from_seconds(parts.offset_secs).ok()?;
     let dt = jiff::civil::DateTime::new(
         parts.year,
@@ -115,23 +114,21 @@ fn digit(s: &[u8], i: usize) -> bool {
     s.get(i).is_some_and(u8::is_ascii_digit)
 }
 
+fn two_leading_digits(bytes: &[u8]) -> Option<i64> {
+    let [tens, ones, ..] = *bytes else {
+        return None;
+    };
+    (tens.is_ascii_digit() && ones.is_ascii_digit())
+        .then(|| i64::from(tens - b'0') * 10 + i64::from(ones - b'0'))
+}
+
 /// Go's `getnum`: one or two digits (two when `fixed`).
 fn number(s: &str, fixed: bool) -> Option<(i64, &str)> {
-    let b = s.as_bytes();
-    if !digit(b, 0) {
-        return None;
+    let bytes = s.as_bytes();
+    if let Some(value) = two_leading_digits(bytes) {
+        return Some((value, &s[2..]));
     }
-    if !digit(b, 1) {
-        return if fixed {
-            None
-        } else {
-            Some((i64::from(b[0] - b'0'), &s[1..]))
-        };
-    }
-    Some((
-        i64::from(b[0] - b'0') * 10 + i64::from(b[1] - b'0'),
-        &s[2..],
-    ))
+    (!fixed && digit(bytes, 0)).then(|| (i64::from(bytes[0] - b'0'), &s[1..]))
 }
 
 pub fn parse_rfc3339(value: &str) -> Result<GoTime, String> {
@@ -194,13 +191,12 @@ pub fn parse_rfc3339(value: &str) -> Result<GoTime, String> {
         0
     } else {
         let b = rest.as_bytes();
-        if rest.len() < 6 || b[3] != b':' {
+        if b.len() < 6 || b[3] != b':' {
             return Err(failure(value, "Z07:00", rest));
         }
-        let (sign, hh, mm) = (b[0], &rest[1..3], &rest[4..6]);
-        let (hr, mi) = match (number(hh, true), number(mm, true)) {
-            (Some((h, _)), Some((m, _))) => (h, m),
-            _ => return Err(failure(value, "Z07:00", rest)),
+        let (Some(hr), Some(mi)) = (two_leading_digits(&b[1..3]), two_leading_digits(&b[4..6]))
+        else {
+            return Err(failure(value, "Z07:00", rest));
         };
         if hr > 24 {
             return Err(range("time zone offset hour"));
@@ -209,18 +205,13 @@ pub fn parse_rfc3339(value: &str) -> Result<GoTime, String> {
             return Err(range("time zone offset minute"));
         }
         let seconds = (hr * 60 + mi) * 60;
-        rest = &rest[6..];
-        match sign {
+        let signed = match b[0] {
             b'+' => seconds,
             b'-' => -seconds,
-            _ => {
-                return Err(failure(
-                    value,
-                    "Z07:00",
-                    &value[value.len() - rest.len() - 6..],
-                ))
-            }
-        }
+            _ => return Err(failure(value, "Z07:00", rest)),
+        };
+        rest = &rest[6..];
+        signed
     };
     if !rest.is_empty() {
         return Err(format!(
@@ -325,6 +316,15 @@ pub fn format_rfc3339_nano(time: &GoTime) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn digit_pairs_require_two_ascii_digits() {
+        assert_eq!(two_leading_digits(b"07"), Some(7));
+        assert_eq!(two_leading_digits(b"59:"), Some(59));
+        for bytes in [b"".as_slice(), b"0", b"A0", b"0B", "四".as_bytes()] {
+            assert_eq!(two_leading_digits(bytes), None);
+        }
+    }
 
     #[test]
     fn go_error_text_for_the_common_failures() {

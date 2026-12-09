@@ -7,6 +7,7 @@ use crate::mailboxes::{bare, unknown_outcome};
 use crate::{Body, RequestContext};
 use hyper::{Request, Response};
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory, UserPrincipal};
+use setjoin_contracts::go_time;
 use setjoin_mail_security::{dlp as db, sql as mailsec_sql};
 use setjoin_pg::{CommandOutcome, Rejection, StatementFailure, WorkerPool};
 
@@ -196,7 +197,7 @@ pub(crate) async fn handle(
             let since_text = get("since");
             let mut since = None;
             if !since_text.is_empty() {
-                let Ok(parsed) = crate::go_time::parse_rfc3339(&since_text) else {
+                let Ok(parsed) = go_time::parse_rfc3339(&since_text) else {
                     return reply(
                         setjoin_mail_security::done(
                             "{\"error\":\"invalid since format, use RFC 3339\"}".into(),

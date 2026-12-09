@@ -6,6 +6,7 @@
 //! Every message is stored as a content-addressed object and queued with one
 //! plain `INSERT` on the worker credential, the single statement Go issues.
 use crate::recovery_worker::ObjectStore;
+use setjoin_contracts::go_time;
 use setjoin_pg::{Type, WorkerPool};
 use sha2::{Digest, Sha256};
 
@@ -536,7 +537,7 @@ pub fn invite(payload: &str) -> Result<Option<Invite>, String> {
     }
     let parse =
         |value: &Option<String>| -> Result<(jiff::civil::DateTime, jiff::Timestamp), String> {
-            let (dt, _, ts) = crate::go_time::parse_rfc3339_jiff(value.as_deref().unwrap_or(""))
+            let (dt, _, ts) = go_time::parse_rfc3339_jiff(value.as_deref().unwrap_or(""))
                 .ok_or_else(|| "parse time: invalid RFC 3339".to_owned())?;
             Ok((dt, ts))
         };

@@ -1014,7 +1014,6 @@ pub mod carddav;
 pub mod contacts;
 pub mod contacts_csv;
 pub mod contacts_vcard;
-mod go_time;
 pub mod ics;
 mod ssrf;
 pub mod subscription_sync;

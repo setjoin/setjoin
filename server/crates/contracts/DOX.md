@@ -32,3 +32,7 @@ grants no authority and performs no I/O; recovery-admin HTTP goldens exercise it
 ## Strict RFC 3339 validation
 
 `rfc3339::parse_strict` validates strict ASCII RFC 3339 date-times without accepting Temporal annotations, short/sub-minute offsets, or space separators.
+
+## Shared timestamp formats
+
+`go_time::parse_rfc3339` preserves the original offset and parsing diagnostics used by gateway clients. `format_rfc3339_nano` formats the stored offset and trims trailing fractional zeros. Booking and JMAP use `parse_rfc3339_jiff` for strict RFC 3339 fields and a representable Jiff offset.
