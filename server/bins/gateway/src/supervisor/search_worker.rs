@@ -26,10 +26,10 @@ use setjoin_search::{
     WORK_KIND_SEARCH_EXTRACT, WORK_KIND_SEARCH_INDEX_BATCH, WORK_KIND_SEARCH_PURGE_EVICT,
 };
 use setjoin_workqueue::{
-    BackoffPolicy, ClaimSpec, WorkItem, WorkQueue, WorkQueueError, WorkRequest, WORK_WAKEUP_CHANNEL,
+    BackoffPolicy, ClaimSpec, WorkHeartbeatGuard, WorkItem, WorkQueue, WorkQueueError, WorkRequest,
+    WORK_WAKEUP_CHANNEL,
 };
 use tokio::task::JoinSet;
-use tokio_util::sync::CancellationToken;
 
 use crate::recovery_worker::ObjectStore;
 use crate::supervisor::TaskCtx;
@@ -44,75 +44,6 @@ pub const SEARCH_INDEX_MAX_CONCURRENCY: i32 = 1;
 /// Backoff policy for search extraction/indexing retries: 5s base -> 15m cap.
 pub fn search_backoff_policy() -> BackoffPolicy {
     BackoffPolicy::new(Duration::from_secs(5), Duration::from_secs(900))
-}
-
-/// Drop-guarded per-item WorkQueue lease heartbeat with explicit lease-loss
-/// signaling so workers stop publishing state if their lease is reclaimed.
-struct WorkHeartbeatGuard {
-    handle: Option<tokio::task::JoinHandle<()>>,
-    lease_lost: Arc<AtomicBool>,
-    cancel: CancellationToken,
-}
-
-impl WorkHeartbeatGuard {
-    fn spawn(
-        queue: WorkQueue,
-        item_id: i64,
-        claim_generation: i32,
-        worker_id: String,
-        lease_secs: i32,
-    ) -> Self {
-        let interval_dur = Duration::from_secs(((lease_secs.max(3) as u64) / 3).max(1));
-        let lease_lost = Arc::new(AtomicBool::new(false));
-        let cancel = CancellationToken::new();
-        let lost_bg = Arc::clone(&lease_lost);
-        let cancel_bg = cancel.clone();
-        let handle = tokio::spawn(async move {
-            let mut interval = tokio::time::interval(interval_dur);
-            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            interval.tick().await;
-            loop {
-                interval.tick().await;
-                match queue
-                    .heartbeat(item_id, claim_generation, &worker_id, lease_secs)
-                    .await
-                {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        lost_bg.store(true, Ordering::Release);
-                        cancel_bg.cancel();
-                        return;
-                    }
-                    Err(_) => {}
-                }
-            }
-        });
-        Self {
-            handle: Some(handle),
-            lease_lost,
-            cancel,
-        }
-    }
-
-    fn lease_lost_flag(&self) -> &Arc<AtomicBool> {
-        &self.lease_lost
-    }
-
-    fn is_lease_lost(&self) -> bool {
-        self.lease_lost.load(Ordering::Acquire)
-    }
-
-    fn cancel_token(&self) -> &CancellationToken {
-        &self.cancel
-    }
-}
-
-impl Drop for WorkHeartbeatGuard {
-    fn drop(&mut self) {
-        if let Some(handle) = self.handle.take() {
-            handle.abort();
-        }
-    }
 }
 
 /// Adapter bridging boot-verified [`WorkerPool`] to [`SearchPipelineDb`].

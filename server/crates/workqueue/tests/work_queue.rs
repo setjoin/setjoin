@@ -638,3 +638,269 @@ async fn listen_hub_wakeup_bells_reconnect_recovery_and_fallback_poll() {
         .expect("cleanup fixture");
     clean_tables(&owner).await;
 }
+
+mod heartbeat {
+    use std::future::Future;
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, SystemTime};
+
+    use serde_json::json;
+    use setjoin_conformance::harness::Db;
+    use setjoin_pg::WorkerPool;
+    use setjoin_workqueue::{ClaimSpec, WorkHeartbeatGuard, WorkItem, WorkQueue, WorkRequest};
+    use tokio_postgres::{Client, Transaction};
+
+    use super::SERIAL;
+
+    const WORKER: &str = "heartbeat-worker";
+    const PEER: &str = "heartbeat-peer";
+
+    async fn observe<T, F: Future<Output = Option<T>>>(
+        description: &str,
+        mut poll: impl FnMut() -> F,
+    ) -> T {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                if let Some(result) = poll().await {
+                    return result;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect(description)
+    }
+
+    struct Fixture {
+        owner: Client,
+        queue: WorkQueue,
+        item: WorkItem,
+        lease_secs: i32,
+    }
+
+    impl Fixture {
+        async fn claim(db: &Db, case: &str, lease_secs: i32) -> Self {
+            let owner = db.connect().await.expect("fixture owner");
+            let queue =
+                WorkQueue::new(WorkerPool::from_dsn(db.worker_dsn(), 2).expect("worker pool"));
+            let kind = format!("test.heartbeat.{case}.{}", std::process::id());
+            let receipt = queue
+                .enqueue(&WorkRequest::new(&kind, json!({})))
+                .await
+                .expect("enqueue");
+            let spec = ClaimSpec::new(WORKER, vec![kind]).with_lease_secs(lease_secs);
+            let [item]: [WorkItem; 1] = queue
+                .claim(&spec)
+                .await
+                .expect("claim")
+                .try_into()
+                .expect("one fixture");
+            assert_eq!(item.id, receipt.id);
+            Self {
+                owner,
+                queue,
+                item,
+                lease_secs,
+            }
+        }
+
+        fn guard(&self) -> WorkHeartbeatGuard {
+            WorkHeartbeatGuard::spawn(
+                self.queue.clone(),
+                self.item.id,
+                self.item.claim_generation,
+                WORKER.to_owned(),
+                self.lease_secs,
+            )
+        }
+
+        async fn deadline(&self) -> SystemTime {
+            self.owner
+                .query_one(
+                    "SELECT lease_expires_at FROM public.work_items WHERE id = $1",
+                    &[&self.item.id],
+                )
+                .await
+                .expect("read fixture deadline")
+                .get(0)
+        }
+
+        async fn await_renewal(&self, initial: SystemTime) {
+            observe("guard must advance the lease deadline", || async {
+                (self.deadline().await > initial).then_some(())
+            })
+            .await;
+        }
+
+        async fn lock_kind(&self, tx: &Transaction<'_>) -> i32 {
+            tx.query_one(
+                "SELECT pg_backend_pid(), pg_advisory_xact_lock(hashtextextended('workqueue:cap:' || $1, 0))",
+                &[&self.item.kind],
+            ).await.expect("lock fixture kind").get(0)
+        }
+
+        async fn reclaim_for_peer(&self) -> WorkItem {
+            let count = self
+                .queue
+                .reclaim_expired(1)
+                .await
+                .expect("reclaim expired fixture");
+            assert_eq!(count.reclaimed, 1);
+            let spec = ClaimSpec::new(PEER, vec![self.item.kind.clone()]).with_lease_secs(60);
+            let [item]: [WorkItem; 1] = self
+                .queue
+                .claim(&spec)
+                .await
+                .expect("peer claim")
+                .try_into()
+                .expect("one peer claim");
+            assert_eq!(item.id, self.item.id);
+            assert!(item.claim_generation > self.item.claim_generation);
+            item
+        }
+
+        async fn complete(&self, item: &WorkItem, worker: &str) {
+            assert!(self
+                .queue
+                .complete(item.id, item.claim_generation, worker)
+                .await
+                .expect("complete current claim"));
+        }
+    }
+
+    #[tokio::test]
+    async fn confirmed_lease_loss_wakes_search_and_fences_the_old_generation() {
+        let _serial = SERIAL.lock().await;
+        let Some(db) = Db::for_case("workqueue-heartbeat-loss") else {
+            return;
+        };
+        let fixture = Fixture::claim(&db, "loss", 3).await;
+        let initial = fixture.deadline().await;
+        let guard = fixture.guard();
+        fixture.await_renewal(initial).await;
+        assert!(!guard.is_lease_lost());
+        assert!(!guard.cancel_token().is_cancelled());
+
+        // Hold off the old heartbeat until the replacement generation is already live.
+        let mut locker = db.connect().await.expect("lock connection");
+        let tx = locker.transaction().await.expect("begin kind lock");
+        fixture.lock_kind(&tx).await;
+        fixture
+            .owner
+            .execute(
+                "UPDATE public.work_items SET lease_expires_at = clock_timestamp() WHERE id = $1",
+                &[&fixture.item.id],
+            )
+            .await
+            .expect("expire fixture");
+        let peer = fixture.reclaim_for_peer().await;
+        let peer_deadline = fixture.deadline().await;
+        tx.commit().await.expect("release kind lock");
+
+        tokio::time::timeout(Duration::from_secs(10), guard.cancel_token().cancelled())
+            .await
+            .expect("guard must signal stolen lease");
+        assert!(guard.is_lease_lost());
+        assert!(guard.lease_lost_flag().load(Ordering::Acquire));
+        assert_eq!(fixture.deadline().await, peer_deadline);
+        fixture.complete(&peer, PEER).await;
+    }
+
+    #[tokio::test]
+    async fn drop_stops_renewals_without_reporting_lease_loss() {
+        let _serial = SERIAL.lock().await;
+        let Some(db) = Db::for_case("workqueue-heartbeat-drop") else {
+            return;
+        };
+        let fixture = Fixture::claim(&db, "drop", 3).await;
+        let initial = fixture.deadline().await;
+        let guard = fixture.guard();
+        fixture.await_renewal(initial).await;
+        let token = guard.cancel_token().clone();
+        let flag = std::sync::Arc::clone(guard.lease_lost_flag());
+        drop(guard);
+
+        observe("dropped guard must let the lease expire", || async {
+            let expired: bool = fixture.owner.query_one(
+                "SELECT lease_expires_at <= clock_timestamp() FROM public.work_items WHERE id = $1",
+                &[&fixture.item.id],
+            ).await.expect("read fixture expiry").get(0);
+            expired.then_some(())
+        })
+        .await;
+        let peer = fixture.reclaim_for_peer().await;
+        assert!(!token.is_cancelled());
+        assert!(!flag.load(Ordering::Acquire));
+        fixture.complete(&peer, PEER).await;
+    }
+
+    #[tokio::test]
+    async fn interrupted_heartbeat_retries_without_reporting_lease_loss() {
+        let _serial = SERIAL.lock().await;
+        let Some(db) = Db::for_case("workqueue-heartbeat-retry") else {
+            return;
+        };
+        let fixture = Fixture::claim(&db, "retry", 12).await;
+        let initial = fixture.deadline().await;
+        let mut locker = db.connect().await.expect("lock connection");
+        let tx = locker.transaction().await.expect("begin kind lock");
+        let holder = fixture.lock_kind(&tx).await;
+        let guard = fixture.guard();
+
+        // The holder owns only this fixture kind's lock. Identify the particular
+        // statement as well as the backend, which can later be reused by the pool.
+        const WAITING: &str = "FROM pg_stat_activity WHERE datname = current_database() \
+            AND state = 'active' AND wait_event_type = 'Lock' AND wait_event = 'advisory' \
+            AND starts_with(query, 'SELECT public.work_queue_heartbeat(') AND $1 = ANY(pg_blocking_pids(pid))";
+        let waiting = format!("SELECT pid, query_start {WAITING}");
+        let (pid, started): (i32, SystemTime) =
+            observe("fixture heartbeat must wait on its kind lock", || async {
+                fixture
+                    .owner
+                    .query_opt(&waiting, &[&holder])
+                    .await
+                    .expect("at most one fixture heartbeat")
+                    .map(|row| (row.get(0), row.get(1)))
+            })
+            .await;
+        let exact = format!("{WAITING} AND pid = $2 AND query_start = $3");
+        let cancel = format!("SELECT pg_cancel_backend(pid) {exact}");
+        let signalled: bool = fixture
+            .owner
+            .query_one(&cancel, &[&holder, &pid, &started])
+            .await
+            .expect("cancel only the identified wait")
+            .get(0);
+        assert!(signalled);
+
+        let still_waiting = format!("SELECT EXISTS(SELECT 1 {exact})");
+        observe(
+            "the canceled statement must leave the lock wait",
+            || async {
+                let blocked: bool = fixture
+                    .owner
+                    .query_one(&still_waiting, &[&holder, &pid, &started])
+                    .await
+                    .expect("check exact wait")
+                    .get(0);
+                (!blocked).then_some(())
+            },
+        )
+        .await;
+        let row = fixture.owner.query_one(
+            "SELECT lease_expires_at, lease_expires_at > clock_timestamp() FROM public.work_items WHERE id = $1",
+            &[&fixture.item.id],
+        ).await.expect("check interrupted claim");
+        assert_eq!(row.get::<_, SystemTime>(0), initial);
+        assert!(row.get::<_, bool>(1));
+        tx.commit()
+            .await
+            .expect("allow the next heartbeat to proceed");
+
+        fixture.await_renewal(initial).await;
+        assert!(!guard.is_lease_lost());
+        assert!(!guard.cancel_token().is_cancelled());
+        drop(guard);
+        fixture.complete(&fixture.item, WORKER).await;
+    }
+}

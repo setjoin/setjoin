@@ -32,7 +32,7 @@ pub mod worker;
 pub use schedule::{ScheduleCredential, ScheduleOutcome, ScheduleRow, ScheduleSpec, ScheduleStore};
 #[cfg(feature = "worker")]
 pub use worker::{
-    ClaimSpec, KindCap, ScheduledActionOutcome, WorkConsumerConfig, WorkQueue,
+    ClaimSpec, KindCap, ScheduledActionOutcome, WorkConsumerConfig, WorkHeartbeatGuard, WorkQueue,
     WorkScheduledActionConsumer,
 };
 
