@@ -43,35 +43,36 @@ SELECT is(
       AND p.proowner <> 'setjoin_worker'::regrole),
   0, 'every SECURITY DEFINER drive_ reducer is worker-owned');
 
-CREATE TEMP TABLE _entitlement_worker_manifest(signature regprocedure PRIMARY KEY);
-INSERT INTO _entitlement_worker_manifest VALUES
+CREATE TEMP TABLE _auth_worker_manifest(signature regprocedure PRIMARY KEY);
+INSERT INTO _auth_worker_manifest VALUES
   ('check_user_app_entitlement(bigint,text)'::regprocedure),
-  ('check_app_entitlement(bigint,text)'::regprocedure);
+  ('check_app_entitlement(bigint,text)'::regprocedure),
+  ('guest_active_preview(bigint,bigint,text)'::regprocedure);
 
 SELECT is(
   (SELECT count(*)::int
-     FROM _entitlement_worker_manifest m JOIN pg_proc p ON p.oid = m.signature
+     FROM _auth_worker_manifest m JOIN pg_proc p ON p.oid = m.signature
     WHERE NOT p.prosecdef),
   0,
-  'both entitlement authorities are SECURITY DEFINER');
+  'the entitlement and channel-bound guest preview authorities are SECURITY DEFINER');
 
 SELECT is(
   (SELECT count(*)::int
-     FROM _entitlement_worker_manifest m JOIN pg_proc p ON p.oid = m.signature
+     FROM _auth_worker_manifest m JOIN pg_proc p ON p.oid = m.signature
     WHERE p.proowner <> 'setjoin_worker'::regrole),
   0,
-  'both entitlement authorities are owned by setjoin_worker');
+  'the entitlement and channel-bound guest preview authorities are owned by setjoin_worker');
 
 SELECT is(
   (SELECT count(*)::int
-     FROM _entitlement_worker_manifest m JOIN pg_proc p ON p.oid = m.signature
+     FROM _auth_worker_manifest m JOIN pg_proc p ON p.oid = m.signature
     WHERE p.proconfig IS DISTINCT FROM ARRAY['search_path=pg_catalog, public']::text[]),
   0,
-  'both entitlement authorities pin search_path to pg_catalog, public');
+  'the entitlement and channel-bound guest preview authorities pin search_path to pg_catalog, public');
 
 SELECT is(
   (SELECT count(*)::int
-     FROM _entitlement_worker_manifest m JOIN pg_proc p ON p.oid = m.signature
+     FROM _auth_worker_manifest m JOIN pg_proc p ON p.oid = m.signature
     WHERE (
       SELECT array_agg(format('%s:%s:%s:%s', grantee.rolname, grantor.rolname,
                               acl.privilege_type, acl.is_grantable) ORDER BY grantee.rolname)
@@ -84,7 +85,7 @@ SELECT is(
       'setjoin_worker:setjoin_worker:EXECUTE:f'
     ]::text[]),
   0,
-  'both entitlement authorities expose EXECUTE only to runtime roles');
+  'the entitlement and channel-bound guest preview authorities expose EXECUTE only to runtime roles');
 
 SELECT * FROM finish();
 ROLLBACK;

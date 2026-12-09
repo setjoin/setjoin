@@ -13,7 +13,8 @@ SELECT user_id AS ub FROM mailboxes WHERE id = (SELECT b FROM _mb) \gset
 SELECT is(jsonb_array_length(vip_senders_list(:ua)), 0, 'no VIP senders yet');
 
 -- ── set on: adds, lowercases ──
-SELECT lives_ok(format($$ SELECT vip_sender_set(%s, 'Boss@Corp.Test', true) $$, :ua), 'vip_sender_set on lives');
+SELECT is(vip_sender_set(:ua, ' Boss@Corp.Test ', true)->>'email',
+  'boss@corp.test', 'adding a VIP returns its normalized address');
 SELECT is(vip_senders_list(:ua), '["boss@corp.test"]'::jsonb, 'list is lowercased');
 
 -- ── idempotent re-add (ON CONFLICT DO NOTHING) ──

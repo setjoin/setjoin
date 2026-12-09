@@ -224,18 +224,6 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, public AS $$
 $$;
 SELECT apply_worker_ownership('guest_dm_policy_allows(bigint)'::regprocedure);
 
--- Compatibility tombstone for the pre-review signature. A caller-supplied
--- host-domain id carries no actor/channel authority, so this overload must
--- never disclose a guest. New callers use the actor/channel-bound overload
--- below.
-CREATE OR REPLACE FUNCTION guest_active_preview(
-    p_host_domain_id bigint, p_email text
-) RETURNS TABLE(user_id bigint, display_name text, history_from_join boolean)
-LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, public AS $$
-    SELECT NULL::bigint, NULL::text, NULL::boolean WHERE FALSE;
-$$;
-SELECT apply_worker_ownership('guest_active_preview(bigint,text)'::regprocedure);
-
 -- G2 exact-email lookup authority. The SECURITY-DEFINER target read is
 -- inseparable from the actor's channel owner/admin check and host-domain
 -- derivation. Missing, inactive, member, and foreign-host targets return no
