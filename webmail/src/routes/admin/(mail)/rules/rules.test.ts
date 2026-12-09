@@ -4,7 +4,11 @@ import { renderAsUser, resetStores } from '$lib/test-utils';
 import { jmapSession } from '$lib/stores/session';
 
 const api = vi.hoisted(() => ({ list: vi.fn(), remove: vi.fn(), update: vi.fn(), fetch: vi.fn(), createForward: vi.fn(), editForward: vi.fn() }));
-vi.mock('$lib/admin/client', () => ({ adminRuleList: api.list, adminRuleDelete: api.remove, adminRuleUpdate: api.update, adminFetch: api.fetch, adminForwardingCreate: api.createForward, adminForwardingEdit: api.editForward }));
+vi.mock('$lib/admin/client', () => ({ adminRuleDelete: api.remove, adminRuleUpdate: api.update, adminFetch: api.fetch }));
+vi.mock('$lib/admin/forwarding', () => ({
+	adminForwardingList: api.list, adminForwardingCreate: api.createForward, adminForwardingEdit: api.editForward
+}));
+const listResponse = (rules: unknown[], canManage = true) => ({ rules, canManage });
 import Page from './+page.svelte';
 
 function grant() {
@@ -19,7 +23,7 @@ async function renderPage() {
 describe('admin mail rules and DLP workflows', () => {
 	beforeEach(() => {
 		resetStores(); vi.clearAllMocks();
-		api.list.mockResolvedValue([{ id: 2, name: 'Quarantine secrets', isTransportRule: true, runOn: 'received', priority: 10, enabled: true, conditions: { subject: 'secret' } }]);
+		api.list.mockResolvedValue(listResponse([{ id: 2, name: 'Quarantine secrets', isTransportRule: true, runOn: 'received', priority: 10, enabled: true, conditions: { subject: 'secret' } }]));
 		api.update.mockResolvedValue({}); api.remove.mockResolvedValue({});
 		api.fetch.mockImplementation(async (_path: string, init?: RequestInit) => ({ ok: true, json: async () => init ? [] : [{ name: 'Credit card', regex: '\\d{4}', severity: 'critical', enabled: true }] }));
 	});
@@ -60,8 +64,8 @@ describe('admin mail rules and DLP workflows', () => {
 
 	it('saves a new incoming forward with keep selected by default and reopens the saved remove choice', async () => {
 		const actions = [{ type: 'discard' }, { type: 'forward_to', params: { address: '"Desk Ops"@internal' } }];
-		api.list.mockResolvedValueOnce([]).mockResolvedValue([{ id: 5, mailboxId: 7, name: 'Forward incoming mail', enabled: true,
-			runOn: 'server', isTransportRule: false, conditions: [], actions, forwardingKeepOriginal: false }]);
+		api.list.mockResolvedValueOnce(listResponse([])).mockResolvedValue(listResponse([{ id: 5, mailboxId: 7, name: 'Forward incoming mail', enabled: true,
+			runOn: 'server', isTransportRule: false, conditions: [], actions, forwardingKeepOriginal: false }]));
 		await renderPage();
 		jmapSession.update(s => ({ ...s!, primaryAccounts: { 'urn:ietf:params:jmap:mail': '7' }, accounts: { '7': { name: 'owner@local' } } }) as never);
 		await fireEvent.click(await screen.findByRole('button', { name: 'Forward incoming mail' }));
@@ -81,8 +85,8 @@ describe('admin mail rules and DLP workflows', () => {
 
 
 	it('requires a live primary mailbox and keeps mixed forwarding programs inspectable', async () => {
-		api.list.mockResolvedValue([{ id: 11, mailboxId: 7, name: 'Categorized forwarding', enabled: true, conditions: [],
-			actions: [{ type: 'forward_to', params: { address: 'desk@internal' } }, { type: 'categorize', params: { category: 'Forwarded' } }] }]);
+		api.list.mockResolvedValue(listResponse([{ id: 11, mailboxId: 7, name: 'Categorized forwarding', enabled: true, conditions: [],
+			actions: [{ type: 'forward_to', params: { address: 'desk@internal' } }, { type: 'categorize', params: { category: 'Forwarded' } }] }]));
 		await renderPage();
 		expect(screen.queryByRole('button', { name: 'Forward incoming mail' })).not.toBeInTheDocument();
 		jmapSession.update(s => ({ ...s!, primaryAccounts: {}, accounts: { '7': { name: 'Delegated' } } }) as never);
@@ -97,22 +101,36 @@ describe('admin mail rules and DLP workflows', () => {
 	});
 
 
-	it('refreshes a conflicting edit and never automatically submits it again', async () => {
-		api.list.mockResolvedValue([{ id: 17, mailboxId: 7, name: 'Incoming', enabled: true, conditions: [],
-			actions: [{ type: 'forward_to', params: { address: 'desk@internal' } }], forwardingKeepOriginal: true }]);
-		api.editForward.mockRejectedValueOnce(Object.assign(new Error('stale'), { status: 409 }));
+	it('keeps a scoped pipeline reader in read-only forwarding mode', async () => {
+		api.list.mockResolvedValue(listResponse([{ id: 18, mailboxId: 7, name: 'Scoped view', enabled: true, conditions: [],
+			actions: [{ type: 'forward_to', params: { address: 'desk@internal' } }], forwardingKeepOriginal: true }], false));
+		await renderPage();
+		jmapSession.update(s => ({ ...s!, primaryAccounts: { 'urn:ietf:params:jmap:mail': '7' }, accounts: { '7': { name: 'Owner' } } }) as never);
+		await fireEvent.click(screen.getByText('Forwarding details'));
+		expect(screen.getByText(/desk@internal/)).toBeInTheDocument();
+		expect(screen.queryByRole('button', { name: 'Forward incoming mail' })).not.toBeInTheDocument();
+		expect(screen.queryByRole('button', { name: 'Edit forwarding' })).not.toBeInTheDocument();
+	});
+
+	it.each([
+		[409, 'This rule changed. Reopen it to see its current settings.'],
+		[503, 'The save could not be confirmed. Check the refreshed list before trying again.'],
+	])('refreshes after HTTP %i and never automatically submits the edit again', async (status, message) => {
+		api.list.mockResolvedValue(listResponse([{ id: 17, mailboxId: 7, name: 'Incoming', enabled: true, conditions: [],
+			actions: [{ type: 'forward_to', params: { address: 'desk@internal' } }], forwardingKeepOriginal: true }]));
+		api.editForward.mockRejectedValueOnce(Object.assign(new Error('save failed'), { status }));
 		await renderPage();
 		jmapSession.update(s => ({ ...s!, primaryAccounts: { 'urn:ietf:params:jmap:mail': '7' }, accounts: { '7': { name: 'Owner' } } }) as never);
 		await fireEvent.click(await screen.findByRole('button', { name: 'Edit forwarding' }));
 		await fireEvent.click(screen.getByRole('checkbox', { name: 'Keep the original message' }));
 		await fireEvent.click(screen.getByRole('button', { name: 'Save' }));
-		await screen.findByText('This rule changed. Reopen it to see its current settings.');
+		await screen.findByText(String(message));
 		expect(api.editForward).toHaveBeenCalledTimes(1);
 		expect(api.list).toHaveBeenCalledTimes(2);
 	});
 
 	it('renders empty and failure states without inventing rule data', async () => {
-		api.list.mockResolvedValueOnce([]);
+		api.list.mockResolvedValueOnce(listResponse([]));
 		await renderPage();
 		expect(screen.getByText('No rules configured.')).toBeInTheDocument();
 	});

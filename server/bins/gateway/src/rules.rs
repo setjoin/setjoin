@@ -273,14 +273,25 @@ impl<K: KeySource + 'static> Intercept for RulesRoute<K> {
                 else {
                     return crate::mailboxes::bare(403, "Forbidden", &c, &id);
                 };
-                let Ok(proof) = admin_principal.require_permission(matched_perm) else {
-                    return crate::mailboxes::bare(403, "Forbidden", &c, &id);
-                };
                 let forwarding_mode = crate::admin_identity_input::query(r.uri(), "forwarding");
                 let create_forward = *r.method() == Method::POST
                     && external_path == "/api/admin/rules"
                     && forwarding_mode.is_some();
                 if create_forward || *r.method() == Method::PATCH {
+                    let Ok(proof) = admin_principal
+                        .require_global_permission(&setjoin_rules::authority::PIPELINE)
+                    else {
+                        setjoin_rules::authority::denied(
+                            &tx,
+                            &user,
+                            auth.context().email(),
+                            path,
+                            "unrestricted mail.pipeline required",
+                            op,
+                        )
+                        .await;
+                        return crate::mailboxes::bare(403, "Forbidden", &c, &id);
+                    };
                     if auth.context().mailbox_id() <= 0 {
                         return crate::mailboxes::bare(403, "primary mailbox required", &c, &id);
                     }
@@ -356,6 +367,9 @@ impl<K: KeySource + 'static> Intercept for RulesRoute<K> {
                         _ => crate::mailboxes::bare(500, "database error", &c, &id),
                     };
                 }
+                let Ok(proof) = admin_principal.require_permission(matched_perm) else {
+                    return crate::mailboxes::bare(403, "Forbidden", &c, &id);
+                };
                 if *r.method() == Method::POST && external_path.as_str() == "/api/admin/rules" {
                     if let Some(value) =
                         crate::admin_identity_input::query(r.uri(), "from_template")
@@ -491,15 +505,24 @@ impl<K: KeySource + 'static> Intercept for RulesRoute<K> {
                 let mailbox = crate::admin_identity_input::query(r.uri(), "mailboxId")
                     .filter(|v| !v.is_empty())
                     .map(|v| crate::admin_identity_input::atoi(&v));
-                return match setjoin_rules::admin_list(
-                    &tx,
-                    &proof,
-                    mailbox,
-                    forwarding_mode.as_deref() == Some("1"),
-                )
-                .await
+                let forwarding_list = forwarding_mode.as_deref() == Some("1");
+                return match setjoin_rules::admin_list(&tx, &proof, mailbox, forwarding_list).await
                 {
-                    Ok(body) => reply(body, 200, &c, &id),
+                    Ok(body) => {
+                        let mut response = reply(body, 200, &c, &id);
+                        if forwarding_list
+                            && auth.context().mailbox_id() > 0
+                            && admin_principal
+                                .require_global_permission(&setjoin_rules::authority::PIPELINE)
+                                .is_ok()
+                        {
+                            response.headers_mut().insert(
+                                "x-setjoin-manage-forwarding",
+                                hyper::header::HeaderValue::from_static("true"),
+                            );
+                        }
+                        response
+                    }
                     Err(_) => crate::mailboxes::bare(500, "database error", &c, &id),
                 };
             }

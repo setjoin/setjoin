@@ -5,12 +5,12 @@
 	import { t } from '$lib/i18n';
 	import { jmapSession } from '$lib/stores/session';
 	import {
-		adminRuleList,
-		adminRuleDelete, adminForwardingCreate, adminForwardingEdit,
+		adminRuleDelete,
 		adminRuleUpdate,
 		adminFetch,
 		type AdminRule
 	} from '$lib/admin/client';
+	import { adminForwardingCreate, adminForwardingEdit, adminForwardingList } from '$lib/admin/forwarding';
 	import { extractSafeErrorDetails, parseError } from '$lib/errors';
 	import { adminPermissions, hasPermission } from '$lib/stores/auth';
 	import {
@@ -28,10 +28,10 @@
 	let toggling = $state<Set<number>>(new Set());
 
 
-	let authorizedList = $state(false);
+	let canManageForwarding = $state(false);
 	const primary = $derived($jmapSession?.primaryAccounts?.['urn:ietf:params:jmap:mail'] ?? '');
 	const primaryAccount = $derived($jmapSession?.accounts?.[primary]);
-	const canForward = $derived(authorizedList && /^[1-9][0-9]*$/.test(primary) && !!primaryAccount
+	const canForward = $derived(canManageForwarding && /^[1-9][0-9]*$/.test(primary) && !!primaryAccount
 		&& hasPermission($adminPermissions, 'mail.pipeline'));
 	let forwarding = $state(false);
 	let editingRule = $state<AdminRule | null>(null);
@@ -39,7 +39,7 @@
 	let keepOriginal = $state(true);
 	let forwardSaving = $state(false);
 	let forwardError = $state('');
-	let forwardErrorNode: HTMLElement;
+	let forwardErrorNode = $state<HTMLElement>();
 
 	function openForward(row: AdminRule | null) {
 		if (!canForward) return;
@@ -137,10 +137,11 @@
 	async function refreshRules() {
 		loading = true;
 		try {
-			rules = await adminRuleList(true);
-			authorizedList = true;
+			const list = await adminForwardingList();
+			rules = list.rules;
+			canManageForwarding = list.canManage;
 		} catch (e) {
-			authorizedList = false;
+			canManageForwarding = false;
 			error = parseError(e).message;
 		} finally {
 			loading = false;

@@ -140,8 +140,33 @@
 		});
 	}
 
+	// Personal create decodes object entries with a case-insensitive "type" key.
+	// Nested condition objects pass through unchanged, even when the editor cannot edit them.
+	function personalEntryAllowed(entry: unknown, action: boolean): boolean {
+		if (entry === null) return true;
+		if (typeof entry !== 'object' || Array.isArray(entry)) return false;
+		let kind = '';
+		for (const [key, value] of Object.entries(entry)) {
+			if (key.toLowerCase() !== 'type' || value === null) continue;
+			if (typeof value !== 'string') return false;
+			kind = value;
+		}
+		return !action || !['forward_to', 'redirect', 'bcc', 'add_header', 'append_footer'].includes(kind);
+	}
+
 	function canAuthorActions(r: UserRule): boolean {
-		return Array.isArray(r.actions) && r.actions.every(a => a && !['forward_to', 'redirect', 'bcc', 'add_header', 'append_footer'].includes(a.type));
+		return Array.isArray(r.actions) && r.actions.every(a => personalEntryAllowed(a, true));
+	}
+
+	function canRestore(r: UserRule): boolean {
+		const bytes = (text: string) => new TextEncoder().encode(text).length;
+		return r.name.length > 0 && bytes(r.name) <= 200
+			&& ['server', 'client', 'both'].includes(r.runOn)
+			&& canAuthorActions(r)
+			&& Array.isArray(r.conditions) && r.conditions.every(c => personalEntryAllowed(c, false))
+			&& [r.conditions, r.actions].every(program =>
+				program.length <= 20 && bytes(JSON.stringify(program)) <= 16 * 1024
+			);
 	}
 
 	function startEdit(r: UserRule) {
@@ -255,7 +280,7 @@
 		try {
 			await deleteRule(r.id);
 			await load();
-			if (!canAuthorActions(r)) {
+			if (!canRestore(r)) {
 				showToast(t('rules.deleted'));
 				return;
 			}
