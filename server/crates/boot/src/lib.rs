@@ -5,6 +5,7 @@ use setjoin_pg::rls_preflight::{inspect_rls_posture_app_pool, DsnRoleSummary, Po
 pub use setjoin_pg::rls_preflight::{BootPosture, EnforcementMode};
 use setjoin_pg::{boot::MonthlyPartitions, AppPool, WorkerPool};
 pub mod geoip;
+pub mod notify_drain;
 mod secrets;
 mod storage;
 pub mod subsystems;

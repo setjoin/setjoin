@@ -5,6 +5,9 @@
 //!
 //! Record: `GOFREE_RECORD_DRAIN=all|case,case` (+ `GOFREE_GO_SOURCE`); delete a
 //! golden to re-record it. Replay needs no Go.
+#[path = "notify_drain_lifecycle.rs"]
+mod lifecycle;
+
 use crate::drain_oracle;
 use drain_oracle::{settle, BoxError, GoTick};
 use serde_json::{json, Map, Value};
@@ -119,8 +122,11 @@ async fn run_case(db: &Db, owner: &Client, case: &Case, recording: bool) -> Resu
         }
         .run()?;
     } else {
-        let worker =
-            NotifyIntentDrain::new(setjoin_pg::WorkerPool::from_dsn(&db.dsn, 4).map_err(|e| e.0)?);
+        let worker_dsn = db
+            .worker
+            .as_deref()
+            .ok_or("DB_WORKER_DSN required for drain replay")?;
+        let worker = NotifyIntentDrain::new(setjoin_pg::WorkerPool::from_dsn(worker_dsn, 4)?);
         worker.tick().await;
     }
     let observation = observe(owner, &mut listeners).await?;
@@ -150,7 +156,7 @@ async fn observe(owner: &Client, listeners: &mut [Listener]) -> Result<Value, Bo
     }
     let mut notifies = Map::new();
     for (channel, listener) in CHANNELS.iter().zip(listeners.iter_mut()) {
-        let payloads = listener.drain(owner).await?;
+        let payloads = listener.drain_raw(owner).await?;
         notifies.insert((*channel).into(), json!(payloads));
     }
     Ok(json!({"remaining":remaining,"notifies":notifies}))

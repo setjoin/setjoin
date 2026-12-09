@@ -5516,6 +5516,7 @@ dependencies = [
  "serde_cbor_2",
  "serde_json",
  "setjoin-authz",
+ "setjoin-boot",
  "setjoin-config-secret",
  "setjoin-conformance",
  "setjoin-contracts",
