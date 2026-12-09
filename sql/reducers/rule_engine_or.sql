@@ -51,9 +51,8 @@ $$ LANGUAGE plpgsql STABLE;
 -- This is backward-compatible: old flat arrays still work because
 -- jsonb_array_elements on a flat array yields individual conditions,
 -- and eval_conditions handles both simple conditions and groups.
--- p_organize_only (retro sweep): when TRUE, apply_action no-ops send-time actions
---   (forward_to/redirect/bcc/append_footer/add_header) so a retroactive re-run over
---   historical mail cannot mass re-send. Default FALSE = normal delivery/send path.
+-- Historical sweeps skip the whole forwarding rule, including companion actions
+-- and stop_processing. apply_action suppresses other send-time actions during sweeps.
 -- p_rule_id (single-rule apply): when non-NULL, only that one rule is evaluated;
 --   NULL (default) = all enabled rules, the original behaviour.
 CREATE OR REPLACE FUNCTION apply_rules(
@@ -112,6 +111,7 @@ BEGIN
     WHERE r.enabled = TRUE
       AND r.run_on IN ('server', 'both')
       AND (p_rule_id IS NULL OR r.id = p_rule_id)
+      AND (NOT p_organize_only OR NOT (r.actions @> '[{"type":"forward_to"}]'::JSONB))
       AND (
         (r.is_transport_rule = TRUE)
         OR
@@ -143,7 +143,13 @@ BEGIN
         CONTINUE;
       END IF;
 
-      FOR v_action IN SELECT * FROM jsonb_array_elements(v_rule.actions) LOOP
+      -- Forward each copy before a local action can remove its source. Preserve
+      -- the saved order within each group. The enclosing subtransaction commits
+      -- or rolls back the queue entries together with all companion actions.
+      FOR v_action IN
+        SELECT action FROM jsonb_array_elements(v_rule.actions) WITH ORDINALITY AS a(action, position)
+        ORDER BY (action->>'type' IS DISTINCT FROM 'forward_to'), position
+      LOOP
         PERFORM apply_action(p_message_id, p_received_at, p_mailbox_id, v_action, v_rule.id, p_organize_only);
         SELECT * INTO v_msg FROM messages
         WHERE id = p_message_id AND received_at = p_received_at
@@ -160,17 +166,22 @@ BEGIN
       IF v_discarded OR v_rule.stop_processing THEN
         EXIT;
       END IF;
+      CONTINUE;
 
     EXCEPTION
       WHEN invalid_text_representation OR invalid_regular_expression THEN
         PERFORM trace(COALESCE(v_msg.message_id, v_orig_msgid), 'rule_applied', COALESCE(v_msg.from_addr, v_orig_from), '',
           NULL, jsonb_build_object('rule_id', v_rule.id, 'status', 'skipped_invalid_condition'));
-        CONTINUE;
       WHEN OTHERS THEN
         PERFORM trace(COALESCE(v_msg.message_id, v_orig_msgid), 'rule_applied', COALESCE(v_msg.from_addr, v_orig_from), '',
           NULL, jsonb_build_object('rule_id', v_rule.id, 'status', 'skipped_error', 'error', 'rule evaluation failed'));
-        CONTINUE;
     END;
+
+    -- PL/pgSQL rolls back table writes on a rule error, but retains variable values.
+    -- Evaluate subsequent rules against the stored copy after rollback.
+    v_discarded := FALSE;
+    SELECT * INTO v_msg FROM messages
+    WHERE id = p_message_id AND received_at = p_received_at AND mailbox_id = p_mailbox_id;
   END LOOP;
 END;
 $$ LANGUAGE plpgsql;

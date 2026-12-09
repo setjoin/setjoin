@@ -96,7 +96,7 @@ children matches.
 | `mark_read` | — | Sets `is_read = TRUE`, decrements unread count on ALL tags via trigger |
 | `delete` | — | Calls `set_message_location('Trash')` — trigger removes current location |
 | `discard` | — | Hard-delete; skipped if mailbox is on `litigation_hold` |
-| `forward_to` | `{address: "..."}` | Inserts a copy into `outbound_queue` from a `noreply-forward@<primary-domain>` sender |
+| `forward_to` | `{address: "..."}` | Queues a copy of the source MIME for one recipient, using the forwarding envelope sender `noreply-forward@<primary-domain>` and the original visible From. A forwarding action alone keeps the source message. |
 | `add_header` | `{value: "..."}` | Stores into `spam_headers` under key `X-Rule-{rule_id}` |
 
 **Planned for 5.1** (not yet implemented):
@@ -127,10 +127,12 @@ ORDER BY r.is_transport_rule DESC,   -- admin transport rules first
          r.id ASC                     -- stable tiebreak
 ```
 
+Mailbox forwarding runs on new incoming mail. A historical sweep skips the entire forwarding rule, including accompanying actions and its `stop_processing` setting. Explicit Quick Steps can still forward a selected stored message. Administrators can also configure transport rules on outbound submission.
+
 Within a single rule:
 
 1. Evaluate the rule's condition tree. Skip the rule if its condition is false.
-2. For each matched rule, loop through `actions[]` and apply each. The
+2. Queue all forwards first, in their saved order, then apply the remaining actions in order. An explicit `discard` removes the local copy after the queue accepts each forward and when litigation hold permits removal. If the queue rejects a forward, the rule rolls back its side effects and later eligible rules can run. The
    message record is reloaded between actions so later actions see
    earlier edits (e.g. `mark_read` → tag counter change is visible
    to the next action's tag lookup).
