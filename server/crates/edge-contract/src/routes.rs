@@ -1,6 +1,8 @@
 //! Registration metadata and matching shared by the Setjoin HTTP listeners.
 //! The gateway applies admission, budgets and feature configuration after matching.
 
+use setjoin_http_wire::query::unescape_percent;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Target {
     LocalRust,
@@ -71,28 +73,6 @@ pub fn registrations() -> impl Iterator<Item = (&'static RouteGroup, &'static st
     })
 }
 
-/// Decode escaped bytes without losing invalid escapes or non-UTF-8 data.
-pub fn unescape(segment: &str) -> Vec<u8> {
-    let bytes = segment.as_bytes();
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let (Some(a), Some(b)) = (
-                (bytes[i + 1] as char).to_digit(16),
-                (bytes[i + 2] as char).to_digit(16),
-            ) {
-                out.push((a * 16 + b) as u8);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    out
-}
-
 /// Segment specificity in registration order: subtree, parameter, literal, then exact end.
 pub fn path_score(pattern: &str, path: &str) -> Option<Vec<u8>> {
     // CONNECT authority form has an empty URL path; Go's root fallback still owns it.
@@ -122,7 +102,7 @@ pub fn path_score(pattern: &str, path: &str) -> Option<Vec<u8>> {
             }
             score.push(1);
         } else {
-            if unescape(part) != unescape(value) {
+            if unescape_percent(part) != unescape_percent(value) {
                 return None;
             }
             score.push(2);

@@ -22,15 +22,40 @@ fn executable_rejects_every_nonempty_inventory_override_before_loading_it() {
         bundled.as_path(),
         std::path::Path::new("no-such-inventory.json"),
     ] {
-        let output = Command::new(env!("CARGO_BIN_EXE_setjoin-server"))
-            .env_clear()
-            .env("GATEWAY_LISTEN", "127.0.0.1:0")
-            .env("GATEWAY_ROUTE_INVENTORY", path)
-            .output_boot()
-            .unwrap();
-        assert!(!output.status.success(), "accepted override {path:?}");
-        assert!(String::from_utf8_lossy(&output.stderr)
-            .contains("GATEWAY_ROUTE_INVENTORY is retired; unset it"));
+        let mut process = Process(
+            Command::new(env!("CARGO_BIN_EXE_setjoin-server"))
+                .env_clear()
+                .env("GATEWAY_LISTEN", "127.0.0.1:0")
+                .env("GATEWAY_ROUTE_INVENTORY", path)
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn_boot()
+                .unwrap(),
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let status = loop {
+            if let Some(status) = process.0.try_wait().unwrap() {
+                break Some(status);
+            }
+            if std::time::Instant::now() >= deadline {
+                break None;
+            }
+            #[allow(
+                clippy::disallowed_methods,
+                reason = "synchronous test harness polling/teardown"
+            )]
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        assert!(
+            status.is_some_and(|status| !status.success()),
+            "accepted override {path:?}"
+        );
+        let mut stderr = String::new();
+        std::io::Read::read_to_string(process.0.stderr.as_mut().unwrap(), &mut stderr).unwrap();
+        assert!(
+            stderr.contains("GATEWAY_ROUTE_INVENTORY is retired; unset it"),
+            "{stderr}"
+        );
     }
 }
 

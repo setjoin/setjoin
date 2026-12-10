@@ -5826,6 +5826,7 @@ version = "0.0.0"
 dependencies = [
  "serde",
  "serde_json",
+ "setjoin-http-wire",
 ]
 
 [[package]]
@@ -5916,11 +5917,11 @@ dependencies = [
  "setjoin-db",
  "setjoin-devices",
  "setjoin-directory-sync",
- "setjoin-edge-contract",
  "setjoin-drive",
+ "setjoin-edge-contract",
  "setjoin-federation",
- "setjoin-guests",
  "setjoin-gateway",
+ "setjoin-guests",
  "setjoin-http-wire",
  "setjoin-identity",
  "setjoin-imap",
