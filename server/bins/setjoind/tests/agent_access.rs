@@ -3787,6 +3787,16 @@ async fn agent_pending_action_confirmation_flow_724() {
     assert_eq!(reject_done["status"], "rejected");
 
     // 7. calendar:act create attendee meeting (202) -> approve -> cancel (202) -> approve.
+    let calendar_times = owner
+        .query_one(
+            "SELECT to_char((now() + interval '2 days') AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'),
+                    to_char((now() + interval '2 days 1 hour') AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')",
+            &[],
+        )
+        .await
+        .unwrap();
+    let calendar_start: String = calendar_times.get(0);
+    let calendar_end: String = calendar_times.get(1);
     let cal_create_stage = client
         .post(format!("{base}/api/v1/agent/calendar/events"))
         .header("authorization", format!("Bearer {alice_act_sja}"))
@@ -3795,8 +3805,8 @@ async fn agent_pending_action_confirmation_flow_724() {
             json!({
                 "action": "create",
                 "title": "Team Sync 724",
-                "start": "2026-12-12T10:00:00Z",
-                "end": "2026-12-12T11:00:00Z",
+                "start": calendar_start,
+                "end": calendar_end,
                 "attendees": [{"email": bob_email, "name": "Bob"}]
             })
             .to_string(),

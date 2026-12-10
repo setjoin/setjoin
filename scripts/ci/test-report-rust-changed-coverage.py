@@ -1318,10 +1318,107 @@ class RustChangedCoverageTests(unittest.TestCase):
         self.assertNotIn("test_only", stripped)
         self.assertNotIn("pub b", stripped)
 
+        inner = "mod tests { #![cfg(test)] fn test_only() {} }\nfn production() {}\n"
+        self.assertEqual(scanner.find_cfg_test_lines(inner), {1})
+        self.assertNotIn("test_only", scanner.strip_cfg_test(inner))
+        self.assertIn("fn production()", scanner.strip_cfg_test(inner))
+
+        generic = "#[cfg(test)]\nfn test<T, U>() { fn inner() {} }\nfn production() {}\n"
+        self.assertEqual(scanner.find_cfg_test_lines(generic), {1, 2})
+        self.assertNotIn("fn inner()", scanner.strip_cfg_test(generic))
+        self.assertIn("fn production()", scanner.strip_cfg_test(generic))
+
+        for tokens in ("(...)", "[...]", "macro_rules! example { ... }"):
+            source = tokens.replace("...", "#![cfg(test)]") + "\nfn production() {}"
+            self.assertEqual(scanner.find_cfg_test_lines(source), set())
+
         # Large file linear-time sanity check (no O(n^2) source_text[i:] slicing).
         big = ('let s = r#"hello"#;\n' * 10000) + "#[cfg(test)]\nfn t() {}\n"
         big_lines = scanner.find_cfg_test_lines(big)
         self.assertEqual(big_lines, {10001, 10002})
+
+    def test_missing_profile_distinguishes_data_files_from_functions(self):
+        with tempfile.TemporaryDirectory(prefix="rust-cov-data-") as d:
+            tmp = Path(d)
+            filename = "server/crates/contracts/src/catalog.rs"
+            source = tmp / filename
+            source.parent.mkdir(parents=True)
+            diff = tmp / "changes.diff"
+            cov = tmp / "cov.json"
+            cov.write_text(json.dumps(llvm_cov_doc([])), encoding="utf-8")
+            out = tmp / "out.json"
+            args = [
+                "--root",
+                str(tmp),
+                "--diff-file",
+                str(diff),
+                "--coverage",
+                str(cov),
+                "--config",
+                str(ROOT / "config/rust-coverage-exclusions.json"),
+                "--mode",
+                "enforce",
+                "--output",
+                str(out),
+            ]
+            data = (
+                'pub const EXAMPLE: &str = "fn in_a_string() {}";\n'
+                "/* fn in_a_comment() {} */\n"
+                "pub type Callback = fn(u8) -> u8;\n"
+                "pub trait Declared { fn signature(&self) -> [u8; { 1 }]; }\n"
+                "#[cfg(test)]\nmod tests { fn test_only() {} }\n"
+            )
+            for contents, has_functions in (
+                ("pub const LIMIT: u8 = 42;\n", False),
+                ("pub const EXAMPLE: &str = stringify!(fn sample() {});\n", False),
+                ("pub const EXAMPLE: &str = stringify! [fn sample() {}];\n", False),
+                ("pub const EXAMPLE: &str = stringify! {fn sample() {}};\n", False),
+                (
+                    "pub const EXAMPLE: &str = stringify!(fn sample() {});\n"
+                    "pub fn production() {}\n",
+                    True,
+                ),
+                (
+                    "pub const FLAG: bool = if !{ fn sample() {} true } "
+                    "{ true } else { false };\n",
+                    True,
+                ),
+                (data, False),
+                (data + "pub fn body<F: Fn() -> u8>(f: F) -> u8 { f() }\n", True),
+                (data + "trait DefaultBody { fn body() {} }\n", True),
+                ("mod tests { #![cfg(test)] fn test_only() {} }\n", False),
+                (
+                    "mod tests { #![cfg(test)] fn test_only() {} }\nfn production() {}\n",
+                    True,
+                ),
+                ("#[cfg(test)] fn test<T, U>() { fn inner() {} }\n", False),
+                ("stringify!(#![cfg(test)]); pub fn prod() -> u8 { 1 }\n", True),
+                ("stringify![#![cfg(test)]]; pub fn prod() -> u8 { 1 }\n", True),
+                ("stringify!{#![cfg(test)]} pub fn prod() -> u8 { 1 }\n", True),
+            ):
+                with self.subTest(contents=contents):
+                    source.write_text(contents, encoding="utf-8")
+                    diff.write_text(
+                        f"+++ b/{filename}\n@@ -0,0 +1,{len(contents.splitlines())} @@\n",
+                        encoding="utf-8",
+                    )
+                    result = run_reporter(args)
+                    self.assertEqual(
+                        result.returncode,
+                        int(has_functions),
+                        result.stdout + result.stderr,
+                    )
+                    doc = json.loads(out.read_text(encoding="utf-8"))
+                    self.assertEqual(
+                        doc["status"], "not-ready" if has_functions else "pass"
+                    )
+                    self.assertEqual(
+                        doc["unattributedFiles"], [filename] if has_functions else []
+                    )
+                    self.assertEqual(
+                        doc["nonExecutableFiles"], [] if has_functions else [filename]
+                    )
+                    self.assertEqual(doc["noExecutableChanges"], not has_functions)
 
     def test_declaration_only_cfg_test_addition_is_not_unattributed(self):
         real_cfg = ROOT / "config/rust-coverage-exclusions.json"

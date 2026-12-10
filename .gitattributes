@@ -2,3 +2,9 @@
 contracts/edge/openapi/edge.v1.yaml text eol=lf
 webmail/src/lib/edge/schema.d.ts text eol=lf
 server/crates/edge-contract/src/generated.rs text eol=lf
+*.rs text eol=lf
+*.sql text eol=lf
+*.json text eol=lf
+*.eml text eol=lf
+*.ics text eol=lf
+server/fuzz/corpus/** -text !eol

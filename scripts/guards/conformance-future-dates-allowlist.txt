@@ -1,6 +1,9 @@
-# Pre-existing near-future dates (2027-2036) in server/tests/conformance/ (#335).
+# Pre-existing near-future dates in conformance and Rust integration tests (#335).
+# Conformance keys are relative to server/tests/conformance; Rust test keys are repo-relative.
 #
-# Strictly-shrinking ratchet: delete entries as suites move to 2100.
+# A "path @ YYYY-MM-DD" entry can age out while its exact ISO date remains.
+# Entries are sorted by path.
+# Remove entries when fixtures are deleted or switch to relative or far-future dates.
 # New, duplicate, unsorted, or stale entries fail check-conformance-future-dates.sh.
 calendar/goldens/free-busy-bad-end.json
 calendar/goldens/free-busy-bad-start.json
@@ -8,6 +11,7 @@ calendar/goldens/free-busy-end-day.json
 calendar/goldens/free-busy-missing-end.json
 calendar/goldens/free-busy-missing-start.json
 calendar/goldens/free-busy-reversed.json
+calendar/goldens/public-slots-bad-date.json @ 2026-12-31
 calendar/goldens/public-slots-range.json
 calendar/goldens/public-slots-reversed.json
 calendar/goldens/worker-subscription-sync-tick.json
@@ -19,6 +23,7 @@ compliance/goldens/start-kql-row-effects.json
 compliance/goldens/start-kql.json
 drain/goldens/drive-maint-no-retention.json
 drain/goldens/drive-maint-worm.json
+drain/goldens/mail-workers-webhook-delivery.json @ 2026-12-31
 identity-token/goldens/revoke-client-other-rows.json
 identity-token/goldens/revoke-client-own-rows.json
 identity-token/goldens/revoke-cross-tenant-rows.json
@@ -50,3 +55,25 @@ identity-token/goldens/scim-repeat.json
 identity-token/goldens/scim-success-rows.json
 identity-token/goldens/scim-success.json
 retention-audit/goldens/search-date-from.json
+server/bins/auth/tests/token_faults.rs
+server/bins/auth/tests/token_oracle.rs
+server/bins/auth/tests/token_oracle/stores.rs
+server/bins/gateway/tests/blob_mark_and_sweep_gc.rs
+server/bins/gateway/tests/calendar_oracle/mod.rs @ 2026-12-31
+server/bins/gateway/tests/chat_compliance_oracle/mod.rs
+server/bins/gateway/tests/compliance_oracle/mod.rs
+server/bins/gateway/tests/drive_workers_recorded.rs
+server/bins/gateway/tests/exchange_oracle/plan.rs
+server/bins/gateway/tests/mail_workers_recorded.rs @ 2026-12-31
+server/bins/gateway/tests/mailsec_oracle/threat.rs @ 2026-12-31
+server/bins/gateway/tests/platform_oracle/updates.rs
+server/bins/gateway/tests/retention_audit_oracle/mod.rs
+server/bins/gateway/tests/rules_oracle/profiles.rs
+server/bins/gateway/tests/subscription_sync.rs
+server/bins/mailctl/tests/cases-b.json
+server/bins/mailctl/tests/direct-goldens/smime-write-0.json
+server/bins/mailctl/tests/direct-goldens/smime-write-1.json
+server/bins/mailctl/tests/direct-goldens/smime-write-2.json
+server/bins/mailctl/tests/goldens/b-json-role-grant.json
+server/bins/mailctl/tests/goldens/b-quiet-role-grant.json
+server/bins/mailctl/tests/goldens/b-role-grant.json

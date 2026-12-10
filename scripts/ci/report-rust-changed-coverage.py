@@ -22,7 +22,7 @@ _CI_DIR = str(Path(__file__).resolve().parent)
 if _CI_DIR not in sys.path:
     sys.path.insert(0, _CI_DIR)
 
-from rust_source_scanner import find_cfg_test_lines
+from rust_source_scanner import find_cfg_test_lines, has_function_definitions
 
 DEFAULT_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_CONFIG = "config/rust-coverage-exclusions.json"
@@ -360,6 +360,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1 if (args.mode == "enforce" or args.fail_missing) else 0
 
     excluded_files: list[str] = []
+    non_executable_files: list[str] = []
     unattributed_files: list[str] = []
     file_results: list[dict] = []
     exec_lines = 0
@@ -377,9 +378,28 @@ def main(argv: list[str] | None = None) -> int:
             excluded_files.append(filename)
             continue
         lines = set(changed[filename])
+        if not lines:
+            continue
+
+        hits = coverage_by_file.get(filename)
         disk_path = args.root / filename
-        if disk_path.is_file():
-            src_text = disk_path.read_text(encoding="utf-8", errors="replace")
+        src_text = (
+            disk_path.read_text(encoding="utf-8", errors="replace")
+            if disk_path.is_file()
+            else None
+        )
+        if hits is None:
+            if (
+                disk_path.suffix == ".rs"
+                and src_text is not None
+                and not has_function_definitions(src_text)
+            ):
+                non_executable_files.append(filename)
+            else:
+                unattributed_files.append(filename)
+            continue
+
+        if src_text is not None:
             cfg_test_lines = find_cfg_test_lines(src_text)
             if cfg_test_lines:
                 lines -= cfg_test_lines
@@ -396,10 +416,6 @@ def main(argv: list[str] | None = None) -> int:
                 )
             }
         if not lines:
-            continue
-        hits = coverage_by_file.get(filename)
-        if hits is None:
-            unattributed_files.append(filename)
             continue
         executable = sorted(ln for ln in lines if ln in hits)
         covered = [ln for ln in executable if hits[ln] > 0]
@@ -448,6 +464,7 @@ def main(argv: list[str] | None = None) -> int:
         "criticalCoveredLines": crit_cov,
         "files": file_results,
         "excludedFiles": sorted(excluded_files),
+        "nonExecutableFiles": sorted(non_executable_files),
         "unattributedFiles": sorted(unattributed_files),
     }
     write_report(args.output, report)
