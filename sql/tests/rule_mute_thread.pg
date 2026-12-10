@@ -1,6 +1,6 @@
 -- Saved rule mute_thread action: delivery, retroactive sweeps, idempotency, and thread muting.
 BEGIN;
-SELECT plan(24);
+SELECT plan(26);
 
 INSERT INTO domains (name, is_local) VALUES ('rule-mute.test', TRUE) RETURNING id AS domain_id \gset
 INSERT INTO users (id, username, domain_id, email, display_name)
@@ -120,14 +120,18 @@ SELECT ok(EXISTS (SELECT 1 FROM messages WHERE id = 970621 AND received_at = now
           AND (jmap_email_query(970611, '{"inArchive":true}')->'ids' ? '970621'),
           'mute_thread preserves message state and leaves it archived');
 
--- 16-17: Repeating mute_thread is idempotent; Muted imap_uid is unchanged; foreign notify stays 0.
+-- 16-18: Repeating mute_thread is idempotent; Muted imap_uid, UIDNEXT, and ledger readiness stay healthy; foreign notify stays 0.
 SELECT imap_uid AS first_muted_uid FROM message_tags
  WHERE message_id = 970621 AND tag_id = :muted AND received_at = now() \gset
+SELECT imap_uid_next AS first_muted_uid_next FROM tags WHERE id = :muted \gset
 CREATE TEMP TABLE mute_once AS TABLE mute_state;
 SELECT apply_action(970621, now(), 970611, '{"type":"mute_thread"}', :rule_id);
 SELECT ok((SELECT count(*) = 1 FROM (SELECT * FROM mute_state INTERSECT SELECT * FROM mute_once) same)
-          AND (SELECT imap_uid FROM message_tags WHERE message_id = 970621 AND tag_id = :muted AND received_at = now()) = :first_muted_uid,
-          'repeating mute_thread has no effect and preserves Muted imap_uid');
+          AND (SELECT imap_uid FROM message_tags WHERE message_id = 970621 AND tag_id = :muted AND received_at = now()) = :first_muted_uid
+          AND (SELECT imap_uid_next FROM tags WHERE id = :muted) = :first_muted_uid_next,
+          'repeating mute_thread has no effect and preserves Muted imap_uid and UIDNEXT');
+SELECT is((imap_membership_uid_readiness(:muted)->>'ready')::boolean, TRUE,
+          'Muted UID ledger readiness survives repeat mute_thread');
 SELECT is(notify_count('tag:970612'), 0, 'wrong-scope action emits no foreign notification');
 
 -- 18: Already-archived (not yet muted) rule match adds Muted and bumps state once.
@@ -176,7 +180,7 @@ SELECT deliver('mute-breakout-raw', '<mute-breakout@rule-mute.test>', 'post@rule
 SELECT ok(EXISTS (SELECT 1 FROM message_tags WHERE message_id = :delivered_breakout AND tag_id = :inbox AND received_at = now()),
           'explicit To recipient breaks out of rule-muted thread into Inbox');
 
--- 24: Non-owner request role cannot mutate foreign mailbox 970612.
+-- 25: Non-owner request role cannot mutate foreign mailbox 970612.
 SET LOCAL app.capture_notify = 'on';
 SET LOCAL ROLE setjoin_app;
 SET LOCAL app.current_user_id = '970601';
@@ -189,6 +193,17 @@ SELECT ok(notify_count('tag:970612') = 0
           AND NOT EXISTS (SELECT 1 FROM message_tags mt JOIN tags t ON t.id = mt.tag_id
                            WHERE mt.message_id = 970623 AND mt.received_at = now() AND t.name = 'Muted'),
           'app role cannot mute a foreign mailbox message');
+
+-- 26: Owner request role can mute its own mailbox message and preserve UID ledger readiness.
+SET LOCAL ROLE setjoin_app;
+SET LOCAL app.current_user_id = '970601';
+SET LOCAL app.current_mailbox_id = '970611';
+SELECT apply_action(:delivered_breakout, now(), 970611, '{"type":"mute_thread"}', :rule_id);
+RESET ROLE;
+SELECT ok(EXISTS (SELECT 1 FROM message_tags WHERE message_id = :delivered_breakout AND tag_id = :muted AND received_at = now())
+          AND NOT EXISTS (SELECT 1 FROM message_tags WHERE message_id = :delivered_breakout AND tag_id = :inbox AND received_at = now())
+          AND (imap_membership_uid_readiness(:muted)->>'ready')::boolean,
+          'app role can mute its own mailbox message and keep Muted ledger ready');
 
 SELECT * FROM finish();
 ROLLBACK;

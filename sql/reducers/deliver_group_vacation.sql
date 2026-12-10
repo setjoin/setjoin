@@ -197,11 +197,10 @@ BEGIN
   END IF;
 
   -- 5a. Mute / Ignore Conversation (Gmail "Mute"): a muted thread carries the
-  -- Muted tag on ≥1 of its messages. A reply to such a thread skips the Inbox
+  -- Muted tag on ≥1 of its messages, applied via Email/set or the mute_thread
+  -- rule action in rule_engine.sql. A reply to such a thread skips the Inbox
   -- (auto-archived — step 7 tags it Muted only, no Inbox location), so the
-  -- conversation stays quiet but remains in All Mail / search. Muting is a pure
-  -- tag operation via Email/set — there is no mute_thread rule (that gate was
-  -- dead code keyed on a rule template nothing creates; removed 2026-07-01).
+  -- conversation stays quiet but remains in All Mail / search.
   v_muted_tag_id := get_tag_id('Muted', v_mailbox.id);
   IF v_muted_tag_id IS NOT NULL THEN
     v_is_muted := EXISTS(

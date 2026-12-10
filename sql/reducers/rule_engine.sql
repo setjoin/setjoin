@@ -171,10 +171,19 @@ BEGIN
       END IF;
 
       IF v_type = 'mute_thread' THEN
-        INSERT INTO message_tags (message_id, received_at, tag_id, added_by, is_primary)
-        VALUES (p_message_id, p_received_at, v_muted_tag_id, 'rule', FALSE)
-        ON CONFLICT (message_id, received_at, tag_id) DO NOTHING;
-        v_muted_added := FOUND;
+        -- Skip INSERT when Muted already exists under the mailbox lock so the
+        -- BEFORE INSERT UID trigger never creates an orphan UID ledger row.
+        IF NOT EXISTS (
+          SELECT 1 FROM message_tags mt
+           WHERE mt.message_id = p_message_id
+             AND mt.received_at = p_received_at
+             AND mt.tag_id = v_muted_tag_id
+        ) THEN
+          INSERT INTO message_tags (message_id, received_at, tag_id, added_by, is_primary)
+          VALUES (p_message_id, p_received_at, v_muted_tag_id, 'rule', FALSE)
+          ON CONFLICT (message_id, received_at, tag_id) DO NOTHING;
+          v_muted_added := FOUND;
+        END IF;
         IF v_location_count = 0 AND NOT v_muted_added THEN
           RETURN;
         END IF;
