@@ -144,7 +144,10 @@ exports (`scripts/ci/export-rust-shard-coverage.py` in
 `.github/workflows/server-rust-lane.yml`). Non-`merge_group` runs (`schedule`,
 `workflow_dispatch`) run in calibrated `report` mode and retain
 `results/rust-changed-coverage.json`, while `merge_group` runs enforce the
-90%/95% thresholds (`--mode enforce --fail-missing`). These structural gates
+90%/95% thresholds (`--mode enforce --fail-missing`). For Rust files absent
+from the coverage export, the report lists files with no production function
+bodies in `nonExecutableFiles`. Missing profiles for changed production
+code with function bodies fail the gate. These structural gates
 are a ratchet and not a substitute for exact named behavioral evidence at
 critical boundaries.
 

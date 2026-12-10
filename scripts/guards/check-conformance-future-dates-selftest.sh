@@ -13,6 +13,7 @@ trap 'rm -rf "$TMP"' EXIT
 mkdir -p "$TMP/conf/suite"
 ALLOW="$TMP/allowlist.txt"
 : >"$ALLOW"
+SCAN_ARGS=(--root "$TMP/conf")
 
 fail=0
 pass() { echo "    ok   $1"; }
@@ -23,7 +24,7 @@ bad() {
 
 run_guard() {
   local today="${1:-2026-11-29}"
-  bash "$GUARD" --root "$TMP/conf" --allowlist "$ALLOW" --today "$today" >"$TMP/out" 2>&1
+  bash "$GUARD" "${SCAN_ARGS[@]}" --allowlist "$ALLOW" --today "$today" >"$TMP/out" 2>&1
   return $?
 }
 
@@ -95,8 +96,26 @@ JSON
 printf 'suite/allow-me.json\n' >"$ALLOW"
 expect_pass "allowlisted file passes"
 
+cat >"$TMP/conf/suite/allow-me.json" <<'JSON'
+{"created":"2026-12-11","at":"2026-12-31T00:00:00Z"}
+JSON
+expect_fail "unpinned past date leaves a stale entry" "stale allowlist entry" "2027-01-01"
+printf 'suite/allow-me.json @ 2026-12-31\n' >"$ALLOW"
+expect_pass "pinned date can age out" "2027-01-01"
+cat >"$TMP/conf/suite/allow-me.json" <<'JSON'
+{"created":"2026-12-11","at":"2100-01-01T00:00:00Z"}
+JSON
+expect_fail "unrelated past date cannot keep an updated fixture allowlisted" "stale allowlist entry" "2027-01-01"
+cat >"$TMP/conf/suite/allow-me.json" <<'JSON'
+{"at":"2026-12-31T00:00:00Z","other":"2030-01-01"}
+JSON
+expect_pass "pinned date and another near-future date pass" "2027-01-01"
+cat >"$TMP/conf/suite/allow-me.json" <<'JSON'
+{"other":"2030-01-01"}
+JSON
+expect_fail "another near-future date cannot replace the pin" "stale allowlist entry (missing file or pinned date 2026-12-31)" "2027-01-01"
 rm -f "$TMP/conf/suite/allow-me.json"
-expect_fail "stale allowlist entry fails" "stale allowlist entry"
+expect_fail "deleted fixture leaves a stale entry" "stale allowlist entry" "2027-01-01"
 : >"$ALLOW"
 
 # 4. Duplicate and unsorted allowlist entries fail.
@@ -108,21 +127,48 @@ cat >"$TMP/conf/suite/b.json" <<'JSON'
 JSON
 printf 'suite/b.json\nsuite/a.json\n' >"$ALLOW"
 expect_fail "unsorted allowlist fails" "sorted lexicographically"
-printf 'suite/a.json\nsuite/a.json\nsuite/b.json\n' >"$ALLOW"
+printf 'suite/a.json\nsuite/a.json @ 2030-01-01\nsuite/b.json\n' >"$ALLOW"
 expect_fail "duplicate allowlist entry fails" "duplicate allowlist entry"
+printf 'suite/a.json @ 2030-02-29\nsuite/b.json\n' >"$ALLOW"
+expect_fail "invalid allowlist date pin fails" "invalid date pin"
 rm -f "$TMP/conf/suite/a.json" "$TMP/conf/suite/b.json"
 : >"$ALLOW"
 
-# 5. --today horizon boundary (N=10): 2036 fails on 2026-11-29, passes on 2025-12-31;
-# current year (2026) passes on 2026-11-29.
+# 5. The exact calendar horizon includes both endpoints.
 cat >"$TMP/conf/suite/boundary.json" <<'JSON'
-{"at":"2036-06-01T00:00:00Z"}
+{"at":"2036-11-29T00:00:00Z"}
 JSON
-expect_fail "horizon upper bound 2036 fails on 2026-11-29" "suite/boundary.json" "2026-11-29"
-expect_pass "horizon upper bound 2036 passes on 2025-12-31" "2025-12-31"
+expect_fail "date on horizon upper bound fails" "suite/boundary.json"
 cat >"$TMP/conf/suite/boundary.json" <<'JSON'
-{"now":"2026-12-31T00:00:00Z"}
+{"at":"2036-11-30T00:00:00Z"}
 JSON
-expect_pass "current year 2026 passes on 2026-11-29" "2026-11-29"
+expect_pass "date one day beyond horizon passes"
+cat >"$TMP/conf/suite/boundary.json" <<'JSON'
+{"at":"2026-11-29T00:00:00Z"}
+JSON
+expect_fail "same-year date on today fails" "suite/boundary.json"
+cat >"$TMP/conf/suite/boundary.json" <<'JSON'
+{"at":"2026-12-01T00:00:00Z"}
+JSON
+expect_fail "same-year date two days ahead fails" "suite/boundary.json"
+cat >"$TMP/conf/suite/boundary.json" <<'JSON'
+{"at":"2026-11-27T00:00:00Z","ics":"DTSTART:20310230T000000Z\r\nDUE;VALUE=DATE:20310431","hdr":"Date: 30 Feb 2031 00:00:00 +0000","invalid":"2031-02-29"}
+JSON
+expect_pass "same-year date two days ago and invalid dates pass"
+
+# 6. Default discovery includes Rust integration fixtures with repo-relative keys.
+mkdir -p "$TMP/server/tests/conformance" "$TMP/server/bins/example/tests" "$TMP/server/crates/example/tests"
+SCAN_ARGS=(--repo-root "$TMP")
+for kind in bins crates; do
+  fixture="server/$kind/example/tests/calendar.rs"
+  cat >"$TMP/$fixture" <<'RS'
+const START: &str = "2026-12-01T10:00:00Z";
+RS
+  expect_fail "detect Rust $kind integration fixture" "$fixture"
+  printf '%s\n' "$fixture" >"$ALLOW"
+  expect_pass "allowlisted Rust $kind integration fixture passes"
+  rm -f "$TMP/$fixture"
+  : >"$ALLOW"
+done
 
 exit "$fail"
