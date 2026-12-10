@@ -97,18 +97,21 @@ CREATE OR REPLACE FUNCTION apply_action(
 DECLARE
   v_type      TEXT := v_action->>'type';
   v_params    JSONB := v_action->'params';
-  v_folder_id BIGINT;
-  v_forward_to TEXT;
-  v_was_primary BOOLEAN;
+  v_folder_id      BIGINT;
+  v_forward_to     TEXT;
+  v_was_primary    BOOLEAN;
   v_location_count BIGINT;
+  v_muted_tag_id   BIGINT;
+  v_muted_added    BOOLEAN := FALSE;
+  v_email_state    BIGINT;
 BEGIN
   -- Retro sweep (organize_only) must NOT re-fire send-time actions: forward_to /
   -- redirect / bcc queue or mutate the outbound recipient set, add_header /
   -- append_footer inject into outbound MIME — replaying any of them over
   -- historical mail would mass re-send. Organize actions (move_to / flag /
-  -- mark_read / categorize / archive / delete / discard) reshape only the local mailbox
-  -- and still run. Single root-cause guard in the shared reducer (all callers
-  -- route through here), not a fork.
+  -- mark_read / categorize / archive / mute_thread / delete / discard) reshape only
+  -- the local mailbox and still run. Single root-cause guard in the shared reducer
+  -- (all callers route through here), not a fork.
   IF p_organize_only AND v_type IN ('forward_to','redirect','bcc','append_footer','add_header') THEN
     RETURN;
   END IF;
@@ -130,7 +133,17 @@ BEGIN
           p_message_id, p_received_at, (SELECT name FROM tags WHERE id = v_folder_id), p_mailbox_id, 'rule');
       END IF;
 
-    WHEN 'archive' THEN
+    WHEN 'archive', 'mute_thread' THEN
+      -- Check target tag existence before locking/removing the location tag so a
+      -- missing Muted tag fails closed without partial archival.
+      IF v_type = 'mute_thread' THEN
+        SELECT id INTO v_muted_tag_id FROM tags
+        WHERE mailbox_id = p_mailbox_id AND name = 'Muted';
+        IF v_muted_tag_id IS NULL THEN
+          RETURN;
+        END IF;
+      END IF;
+
       -- The shared KEY SHARE above remains compatible with a second archiver.
       -- Serialize membership changes before locking the exact message.
       PERFORM 1 FROM mailboxes WHERE id = p_mailbox_id FOR NO KEY UPDATE;
@@ -150,13 +163,32 @@ BEGIN
       )
       SELECT count(*), min(tag_id), bool_or(is_primary)
         INTO v_location_count, v_folder_id, v_was_primary FROM removed;
-      IF v_location_count = 0 THEN
-        RETURN;
-      ELSIF v_location_count > 1 THEN
+      IF v_location_count > 1 THEN
         RAISE EXCEPTION 'message % carries % location tags (expected <=1)', p_message_id, v_location_count
           USING ERRCODE = 'BZ035',
                 HINT = jsonb_build_object('type', 'location_invariant_violation',
                                           'message_id', p_message_id, 'count', v_location_count)::text;
+      END IF;
+
+      IF v_type = 'mute_thread' THEN
+        -- Skip INSERT when Muted already exists under the mailbox lock so the
+        -- BEFORE INSERT UID trigger never creates an orphan UID ledger row.
+        IF NOT EXISTS (
+          SELECT 1 FROM message_tags mt
+           WHERE mt.message_id = p_message_id
+             AND mt.received_at = p_received_at
+             AND mt.tag_id = v_muted_tag_id
+        ) THEN
+          INSERT INTO message_tags (message_id, received_at, tag_id, added_by, is_primary)
+          VALUES (p_message_id, p_received_at, v_muted_tag_id, 'rule', FALSE)
+          ON CONFLICT (message_id, received_at, tag_id) DO NOTHING;
+          v_muted_added := FOUND;
+        END IF;
+        IF v_location_count = 0 AND NOT v_muted_added THEN
+          RETURN;
+        END IF;
+      ELSIF v_location_count = 0 THEN
+        RETURN;
       END IF;
 
       -- Match Email/set's choice among surviving labels without reallocating
@@ -172,7 +204,14 @@ BEGIN
             ORDER BY s.is_primary DESC, s.tag_id LIMIT 1
          ) AND NOT mt.is_primary;
       END IF;
-      PERFORM notify_state_change(p_mailbox_id, v_folder_id, p_message_id, 'updated');
+      v_email_state := notify_state_change(
+        p_mailbox_id, COALESCE(v_folder_id, v_muted_tag_id), p_message_id, 'updated');
+      IF v_folder_id IS NOT NULL AND v_muted_added AND v_email_state IS NOT NULL THEN
+        UPDATE tags
+           SET imap_modseq = GREATEST(COALESCE(imap_modseq, 0), GREATEST(v_email_state, 0) + 1)
+         WHERE id = v_muted_tag_id
+           AND mailbox_id = p_mailbox_id;
+      END IF;
 
     WHEN 'flag' THEN
       UPDATE messages SET is_flagged = TRUE
