@@ -1934,3 +1934,13 @@ pub static ROUTE_GROUPS: &[RouteGroup] = &[
         ],
     },
 ];
+
+/// Iterate each HTTP registration once with its inherited group metadata.
+pub fn registrations() -> impl Iterator<Item = (&'static RouteGroup, &'static str, &'static str)> {
+    ROUTE_GROUPS.iter().flat_map(|group| {
+        group
+            .registrations
+            .iter()
+            .map(move |&(method, path)| (group, method, path))
+    })
+}

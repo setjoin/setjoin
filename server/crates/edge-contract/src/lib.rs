@@ -273,4 +273,9 @@ mod tests {
         );
         Ok(())
     }
+
+    #[test]
+    fn route_catalog_registrations_are_covered() {
+        assert!(crate::routes::registrations().count() > 0);
+    }
 }

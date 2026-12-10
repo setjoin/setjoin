@@ -61,17 +61,7 @@ pub struct RouteGroup {
     pub registrations: &'static [(&'static str, &'static str)],
 }
 
-pub use crate::route_catalog::ROUTE_GROUPS;
-
-/// Iterate each HTTP registration once with its inherited group metadata.
-pub fn registrations() -> impl Iterator<Item = (&'static RouteGroup, &'static str, &'static str)> {
-    ROUTE_GROUPS.iter().flat_map(|group| {
-        group
-            .registrations
-            .iter()
-            .map(move |&(method, path)| (group, method, path))
-    })
-}
+pub use crate::route_catalog::{registrations, ROUTE_GROUPS};
 
 /// Segment specificity in registration order: subtree, parameter, literal, then exact end.
 pub fn path_score(pattern: &str, path: &str) -> Option<Vec<u8>> {
