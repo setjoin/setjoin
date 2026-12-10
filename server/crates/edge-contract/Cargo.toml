@@ -16,7 +16,7 @@ path = "src/lib.rs"
 [dependencies]
 serde = { version = "=1.0.230", features = ["derive"] }
 serde_json = { version = "=1.0.157" }
-setjoin-http-wire = { path = "../http-wire" }
+setjoin-http-wire = { path = "../http-wire", default-features = false }
 
 [lints]
 workspace = true
