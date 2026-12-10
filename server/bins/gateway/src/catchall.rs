@@ -82,9 +82,7 @@ impl Default for CatchallRoute {
 impl CatchallRoute {
     pub fn new() -> Self {
         Self {
-            inventory: Arc::new(
-                Inventory::parse(crate::inventory::BUNDLED).expect("bundled inventory"),
-            ),
+            inventory: Inventory::native(),
             exec: None,
             tx_factory: None,
             admission: None,

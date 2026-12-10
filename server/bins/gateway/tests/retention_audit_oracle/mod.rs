@@ -700,8 +700,7 @@ pub async fn retention_policy_create_archive() -> Result<(), BoxError> {
                 edge_limit: None,
             },
             RouteTable::proxy_all().with(adapter),
-        )?
-        .with_inventory(include_str!("../../route-inventory.json"))?;
+        )?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
         let server = tokio::spawn(gateway.serve(listener));

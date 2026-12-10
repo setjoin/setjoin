@@ -18,7 +18,9 @@
 
 use std::collections::HashMap;
 use std::net::IpAddr;
-use std::sync::{Mutex, OnceLock, PoisonError};
+use std::sync::{Mutex, PoisonError};
+
+use setjoin_edge_contract::routes::{match_score, method_score, registrations, RouteLimit};
 
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
@@ -112,12 +114,12 @@ impl EdgeLimit {
             return self.scim.allow(ip, now);
         }
         match route_bucket(method, path) {
-            Some("bookingWriteLimit") => self.booking_write.allow(ip, now),
-            Some("adminLimit") => self.admin.allow(ip, now),
-            Some("authLimit") => self.auth.allow(ip, now),
-            Some("bookingReadLimit") => self.booking_read.allow(ip, now),
-            Some("meetGuestReadLimit") => self.meet_read.allow(ip, now),
-            Some("meetGuestWriteLimit") => {
+            Some(RouteLimit::BookingWrite) => self.booking_write.allow(ip, now),
+            Some(RouteLimit::Admin) => self.admin.allow(ip, now),
+            Some(RouteLimit::Auth) => self.auth.allow(ip, now),
+            Some(RouteLimit::BookingRead) => self.booking_read.allow(ip, now),
+            Some(RouteLimit::MeetGuestRead) => self.meet_read.allow(ip, now),
+            Some(RouteLimit::MeetGuestWrite) => {
                 let path = path.strip_prefix("/api").unwrap_or(path);
                 let slug = path.split('/').nth(3).unwrap_or_default();
                 let mut key = ip.to_string().into_bytes();
@@ -125,11 +127,11 @@ impl EdgeLimit {
                 key.extend(crate::inventory::unescape(slug));
                 self.meet_write.allow_key(&key, now)
             }
-            Some("setupLimit") => self.setup.allow(ip, now),
-            Some("recoveryLimit") => self.recovery.allow(ip, now),
-            Some("telemetryLimit") => self.telemetry.allow(ip, now),
-            Some("linkProtectLimit") => self.link_protect.allow(ip, now),
-            _ => true,
+            Some(RouteLimit::Setup) => self.setup.allow(ip, now),
+            Some(RouteLimit::Recovery) => self.recovery.allow(ip, now),
+            Some(RouteLimit::Telemetry) => self.telemetry.allow(ip, now),
+            Some(RouteLimit::LinkProtect) => self.link_protect.allow(ip, now),
+            None => true,
         }
     }
 
@@ -152,77 +154,37 @@ fn env_limiter(name: &str, default: u64, window_secs: u64) -> Limiter {
 
 /// SCIM registrations are outside mailserverd's main middleware golden.
 fn scim_route(method: &hyper::Method, path: &str) -> bool {
-    static RULES: OnceLock<Vec<(String, String)>> = OnceLock::new();
-    let rules = RULES.get_or_init(|| {
-        let inventory: serde_json::Value = serde_json::from_str(crate::inventory::BUNDLED)
-            .expect("bundled inventory is validated at gateway startup");
-        inventory["routes"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|row| {
-                row["sources"].as_array().is_some_and(|sources| {
-                    sources
-                        .iter()
-                        .any(|source| source == "mailserver/internal/scim/server.go")
-                })
-            })
-            .filter_map(|row| Some((row["method"].as_str()?.into(), row["path"].as_str()?.into())))
-            .collect()
-    });
     let path = if path.starts_with("/api/") {
         &path[4..]
     } else {
         path
     };
-    rules.iter().any(|(m, pattern)| {
-        (m == method.as_str() || (method == hyper::Method::HEAD && m == "GET"))
+    registrations().any(|(group, registered, pattern)| {
+        group.family == 2
+            && pattern.starts_with("/scim/")
+            && method_score(registered, method.as_str()).is_some()
             && crate::inventory::path_score(pattern, path).is_some()
     })
 }
 
 /// Select the middleware of the actual Go ServeMux match, including routes
 /// without a limiter (which can override a less-specific limited subtree).
-fn route_bucket(method: &hyper::Method, path: &str) -> Option<&'static str> {
-    const ROUTES: &str = include_str!("../../data/route_inventory.golden");
-    type Rule = (&'static str, &'static str, &'static str);
-    static RULES: OnceLock<Vec<Rule>> = OnceLock::new();
-    let rules = RULES.get_or_init(|| {
-        ROUTES
-            .lines()
-            .filter(|line| !line.starts_with('#'))
-            .filter_map(|line| {
-                let (pattern, chain) = line.split_once('\t')?;
-                let (method, path) = pattern.split_once(' ').unwrap_or(("*", pattern));
-                Some((method, path, chain.split(" > ").next()?))
-            })
-            .collect()
-    });
+fn route_bucket(method: &hyper::Method, path: &str) -> Option<RouteLimit> {
     let select = |path: &str| {
-        rules
-            .iter()
-            .filter_map(|(route_method, pattern, bucket)| {
-                let method_score = if *route_method == method.as_str() {
-                    2
-                } else if method == hyper::Method::HEAD && *route_method == "GET" {
-                    1
-                } else if *route_method == "*" {
-                    0
-                } else {
-                    return None;
-                };
-                let mut score = crate::inventory::path_score(pattern, path)?;
-                score.push(method_score);
-                Some((score, *bucket))
+        registrations()
+            .filter_map(|(group, registered, pattern)| {
+                let policy = group.middleware?;
+                let score = match_score(registered, pattern, method.as_str(), path)?;
+                Some((score, policy.limiter))
             })
             .max_by(|a, b| a.0.cmp(&b.0))
-            .map(|(_, bucket)| bucket)
+            .map(|(_, limiter)| limiter)
     };
 
     if path.starts_with("/api/") {
         // Literal /api routes take precedence; all other API handlers receive
         // a path with the mount prefix stripped by mailserver's root mux.
-        return select(path).or_else(|| select(&path[4..]));
+        return select(path).or_else(|| select(&path[4..])).flatten();
     }
     const PINNED: &str = include_str!("../../../../../scripts/api-pinned-prefixes.txt");
     let pinned = PINNED.lines().filter_map(|line| {
@@ -239,7 +201,7 @@ fn route_bucket(method: &hyper::Method, path: &str) -> Option<&'static str> {
                 .strip_prefix(prefix.as_bytes())
                 .is_some_and(|rest| rest.starts_with(b"/"))
     }) {
-        select(path)
+        select(path).flatten()
     } else {
         // Unpinned bare paths are redirects or SPA fallbacks, not API calls.
         None
@@ -247,21 +209,7 @@ fn route_bucket(method: &hyper::Method, path: &str) -> Option<&'static str> {
 }
 
 pub(crate) fn has_route_limit(method: &hyper::Method, path: &str) -> bool {
-    matches!(
-        route_bucket(method, path),
-        Some(
-            "bookingWriteLimit"
-                | "bookingReadLimit"
-                | "adminLimit"
-                | "authLimit"
-                | "meetGuestReadLimit"
-                | "meetGuestWriteLimit"
-                | "setupLimit"
-                | "recoveryLimit"
-                | "telemetryLimit"
-                | "linkProtectLimit"
-        )
-    )
+    route_bucket(method, path).is_some()
 }
 
 /// What Go's `coreLimit` writes (`httputil.WriteProblemStatus(w, 429,

@@ -151,10 +151,8 @@ pub fn run_cli() -> ExitCode {
     // Capture and scrub NOTIFY_SOCKET immediately so child processes never inherit it.
     let sd_notify = SdNotify::from_env_and_scrub();
 
-    if std::env::var_os("GATEWAY_ROUTE_INVENTORY").is_some_and(|v| !v.is_empty()) {
-        eprintln!(
-            "setjoind: GATEWAY_ROUTE_INVENTORY is retired in setjoind; unified routing is always active"
-        );
+    if let Some(error) = setjoin_gateway::inventory::override_error_from_env() {
+        eprintln!("setjoind: {error}");
         return ExitCode::FAILURE;
     }
 
@@ -751,7 +749,6 @@ pub async fn run_subsystems(
         activated,
         sd_notify,
         shutdown,
-        allow_route_inventory_env: false,
         allow_private_keys: subsystems.auth,
         shared_threat_gate: shared_gate,
         reload_auth_on_sighup: subsystems.auth,

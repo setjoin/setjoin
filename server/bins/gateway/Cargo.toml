@@ -17,10 +17,13 @@ path = "src/main.rs"
 # Exact pins (#220): the front door is protocol plumbing only, so every direct
 # dependency is fixed and reviewed together with Cargo.lock.
 [features]
+# Historical route subsets are only available to the conformance test harnesses.
+recorded-routes = []
 # Test-only: restores the frozen-Go S/MIME listener defects (SETJOIN_MAILSEC_MUTANT).
 oracle-mutants = ["setjoin-mail-security/oracle-mutants", "setjoin-contracts/oracle-mutants", "setjoin-authz/oracle-mutants", "setjoin-rules/oracle-mutants", "setjoin-devices/oracle-mutants", "setjoin-calendar/oracle-mutants", "setjoin-compliance/oracle-mutants", "setjoin-imap/oracle-mutants", "setjoin-platform/oracle-mutants"]
 
 [dependencies]
+setjoin-edge-contract = { path = "../../crates/edge-contract" }
 setjoin-http-wire = { path = "../../crates/http-wire" }
 percent-encoding = "=2.3.2"
 setjoin-calendar-format = { path = "../../crates/calendar-format" }
@@ -123,6 +126,7 @@ mailparse = "=0.16.1"
 encoding_rs = "=0.8.35"
 
 [dev-dependencies]
+setjoin-gateway = { path = ".", features = ["recorded-routes"] }
 rcgen = { version = "=0.14.10", default-features = false, features = ["crypto", "pem", "ring"] }
 # Independent consumer of Exchange's Go-recorded SM4 artifact envelope.
 aes-gcm = { version = "=0.10.3", default-features = false, features = ["alloc", "zeroize"] }

@@ -15,112 +15,73 @@ impl Drop for Process {
     }
 }
 
-struct TempInventory(std::path::PathBuf);
-impl Drop for TempInventory {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
-}
-
 #[test]
-fn executable_rejects_unqualified_routes_in_a_custom_inventory() {
-    let path = TempInventory(std::env::temp_dir().join(format!(
-        "gofree-oracle-inventory-{}.json",
-        std::process::id()
-    )));
-    let data = r#"{"version":1,"routes":[{"listener":"gateway","method":"GET","path":"/unqualified","family":"F16","slice":"routes","upstream":"local-rust","state":"ON"}]}"#;
-    std::fs::write(&path.0, data).unwrap();
-    let mut process = Process(
-        Command::new(env!("CARGO_BIN_EXE_setjoin-server"))
-            .env_clear()
-            .env("GATEWAY_LISTEN", "127.0.0.1:0")
-            .env("GATEWAY_ROUTE_INVENTORY", &path.0)
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn_boot()
-            .unwrap(),
-    );
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    let status = loop {
-        if let Some(status) = process.0.try_wait().unwrap() {
-            break Some(status);
-        }
-        if std::time::Instant::now() >= deadline {
-            break None;
-        }
-        #[allow(
-            clippy::disallowed_methods,
-            reason = "synchronous test harness polling/teardown"
-        )]
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    };
-    assert!(
-        status.is_some_and(|status| !status.success()),
-        "unqualified ON route started the executable"
-    );
-    let mut stderr = String::new();
-    std::io::Read::read_to_string(process.0.stderr.as_mut().unwrap(), &mut stderr).unwrap();
-    assert!(stderr.contains("unqualified"), "{stderr}");
-}
-
-#[tokio::test]
-async fn executable_accepts_qualified_custom_inventory_and_rejects_go_rollback() {
-    for demote in [false, true] {
-        let mut inventory: serde_json::Value =
-            serde_json::from_str(include_str!("../route-inventory.json")).unwrap();
-        if demote {
-            let route = inventory["routes"]
-                .as_array_mut()
-                .unwrap()
-                .iter_mut()
-                .find(|route| {
-                    route["listener"] == "gateway"
-                        && route["method"] == "POST"
-                        && route["path"] == "/jmap"
-                })
-                .unwrap();
-            route["state"] = "OFF".into();
-        }
-        let path = TempInventory(std::env::temp_dir().join(format!(
-            "gofree-oracle-inventory-{}-{demote}.json",
-            std::process::id()
-        )));
-        std::fs::write(&path.0, inventory.to_string()).unwrap();
-        let reserved = setjoin_conformance::ports::listener().await;
-        let addr = reserved.local_addr().unwrap();
-        drop(reserved);
+fn executable_rejects_every_nonempty_inventory_override_before_loading_it() {
+    let bundled = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("route-inventory.json");
+    for path in [
+        bundled.as_path(),
+        std::path::Path::new("no-such-inventory.json"),
+    ] {
         let mut process = Process(
             Command::new(env!("CARGO_BIN_EXE_setjoin-server"))
                 .env_clear()
-                .env("GATEWAY_LISTEN", addr.to_string())
-                .env("GATEWAY_ROUTE_INVENTORY", &path.0)
+                .env("GATEWAY_LISTEN", "127.0.0.1:0")
+                .env("GATEWAY_ROUTE_INVENTORY", path)
                 .stdout(Stdio::null())
                 .stderr(Stdio::piped())
                 .spawn_boot()
                 .unwrap(),
         );
-        if demote {
-            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-            let status = loop {
-                if let Some(status) = process.0.try_wait().unwrap() {
-                    break Some(status);
-                }
-                if tokio::time::Instant::now() >= deadline {
-                    break None;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            };
-            assert!(
-                status.is_some_and(|s| !s.success()),
-                "Go rollback OFF route started the executable"
-            );
-            continue;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let status = loop {
+            if let Some(status) = process.0.try_wait().unwrap() {
+                break Some(status);
+            }
+            if std::time::Instant::now() >= deadline {
+                break None;
+            }
+            #[allow(
+                clippy::disallowed_methods,
+                reason = "synchronous test harness polling/teardown"
+            )]
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        assert!(
+            status.is_some_and(|status| !status.success()),
+            "accepted override {path:?}"
+        );
+        let mut stderr = String::new();
+        std::io::Read::read_to_string(process.0.stderr.as_mut().unwrap(), &mut stderr).unwrap();
+        assert!(
+            stderr.contains("GATEWAY_ROUTE_INVENTORY is retired; unset it"),
+            "{stderr}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn executable_serves_native_routes_with_unset_or_empty_override() {
+    for value in [None, Some("")] {
+        let reserved = setjoin_conformance::ports::listener().await;
+        let addr = reserved.local_addr().unwrap();
+        drop(reserved);
+        let mut command = Command::new(env!("CARGO_BIN_EXE_setjoin-server"));
+        command.env_clear().env("GATEWAY_LISTEN", addr.to_string());
+        if let Some(value) = value {
+            command.env("GATEWAY_ROUTE_INVENTORY", value);
         }
+        let mut process = Process(
+            command
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn_boot()
+                .unwrap(),
+        );
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
             assert!(
                 process.0.try_wait().unwrap().is_none(),
-                "qualified inventory was rejected"
+                "native gateway exited"
             );
             if tokio::net::TcpStream::connect(addr).await.is_ok() {
                 break;

@@ -145,8 +145,7 @@ async fn booking_omitted_answers_stores_empty_object() -> Result<(), BoxError> {
                 edge_limit: None,
             },
             RouteTable::proxy_all().with(route),
-        )?
-        .with_inventory(include_str!("../route-inventory.json"))?;
+        )?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
         let server = tokio::spawn(gw.serve(listener));
@@ -330,8 +329,7 @@ async fn migration_delete_stops_running_job_and_imap_source_decrypts() -> Result
                 edge_limit: None,
             },
             RouteTable::proxy_all().with(route),
-        )?
-        .with_inventory(include_str!("../route-inventory.json"))?;
+        )?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
         let server = tokio::spawn(gw.serve(listener));

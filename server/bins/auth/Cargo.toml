@@ -55,7 +55,7 @@ aes = "=0.8.4"
 cfb-mode = "=0.8.2"
 p256 = { version = "=0.14.0", default-features = false, features = ["arithmetic", "std", "ecdh", "pkcs8", "ecdsa"] }
 jiff = "=0.2.39"
-setjoin-gateway = { path = "../gateway" }
+setjoin-gateway = { path = "../gateway", features = ["recorded-routes"] }
 setjoin-conformance = { path = "../../tests/conformance" }
 bcrypt = "=0.17.1"
 tokio-postgres = "=0.7.18"

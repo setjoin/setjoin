@@ -1,9 +1,12 @@
 //! Shared HTTP wire representations.
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "wire")]
 pub mod input;
+#[cfg(feature = "wire")]
 pub mod problem;
 pub mod query;
+#[cfg(feature = "wire")]
 pub mod response;
 
 /// Go's encoding/json replaces each malformed UTF-8 byte with one replacement character.
@@ -26,11 +29,13 @@ pub fn go_escape(text: &str) -> String {
 }
 
 /// Encode a JSON string with Go's HTML and line separator escaping.
+#[cfg(feature = "wire")]
 pub fn go_string(value: &str) -> String {
     go_escape(&serde_json::Value::from(value).to_string())
 }
 
 /// Encode a JSON value with the trailing newline emitted by Go's json.Encoder.
+#[cfg(feature = "wire")]
 pub fn go_json(value: &serde_json::Value) -> String {
     go_escape(&value.to_string()) + "\n"
 }

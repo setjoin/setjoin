@@ -253,8 +253,7 @@ async fn config_put_secret_without_codec_fails_closed_500() -> Result<(), common
             edge_limit: None,
         },
         RouteTable::proxy_all().with(route),
-    )?
-    .with_inventory(include_str!("../route-inventory.json"))?;
+    )?;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;
     let server = tokio::spawn(gateway.serve(listener));
@@ -369,8 +368,7 @@ async fn import_cert_audit_rollback_returns_500_and_enforces_0600_mode(
             edge_limit: None,
         },
         RouteTable::proxy_all().with(route),
-    )?
-    .with_inventory(include_str!("../route-inventory.json"))?;
+    )?;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;
     let server = tokio::spawn(gateway.serve(listener));
@@ -500,8 +498,7 @@ async fn outbound_tls_policy_pqc_toggle_roundtrip_validation_and_preserve(
             edge_limit: None,
         },
         RouteTable::proxy_all().with(route),
-    )?
-    .with_inventory(include_str!("../route-inventory.json"))?;
+    )?;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;
     let server = tokio::spawn(gateway.serve(listener));

@@ -17,12 +17,6 @@ impl Drop for Process {
         let _ = self.0.wait();
     }
 }
-struct Inventory(std::path::PathBuf);
-impl Drop for Inventory {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
-}
 
 fn spawn(
     name: &str,
@@ -30,7 +24,6 @@ fn spawn(
     go: std::net::SocketAddr,
     keys: std::net::SocketAddr,
     db: &Db,
-    inventory: &std::path::Path,
     enabled: bool,
     workers: &[(&str, &str)],
 ) -> Result<Process, BoxError> {
@@ -42,7 +35,6 @@ fn spawn(
         .env("GATEWAY_UPSTREAM", format!("http://{go}"))
         .env("GATEWAY_AUTH_UPSTREAM", format!("http://{go}"))
         .env("GATEWAY_ENABLED", if enabled { "true" } else { "false" })
-        .env("GATEWAY_ROUTE_INVENTORY", inventory)
         .env("DB_DSN", db.app_dsn())
         .env("DB_WORKER_DSN", db.worker_dsn())
         .env("DB_DIRECT_DSN", &db.dsn)
@@ -69,10 +61,6 @@ async fn admin_job_workers_start_without_go_workers_off() -> Result<(), BoxError
     };
     let go = common::fake_upstream(|_| async { Response::new(full("go")) }).await;
     let keys = common::fake_upstream(|_| async { Response::new(full("{}")) }).await;
-    let inventory = Inventory(
-        std::env::temp_dir().join(format!("gofree-admin11-guard-{}.json", std::process::id())),
-    );
-    std::fs::write(&inventory.0, include_str!("../route-inventory.json"))?;
     for name in [
         "bulk-role-jobs",
         "identity-operations",
@@ -92,7 +80,6 @@ async fn admin_job_workers_start_without_go_workers_off() -> Result<(), BoxError
                 go,
                 keys,
                 &db,
-                &inventory.0,
                 true,
                 &[("RUST_WORKERS_ON", name), ("GO_WORKERS_OFF", &go_off)],
             )?;

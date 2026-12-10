@@ -249,8 +249,7 @@ async fn spawn_gateway_with_runtime(
             edge_limit: None,
         },
         routes,
-    )?
-    .with_inventory(setjoin_gateway::inventory::BUNDLED)?;
+    )?;
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
@@ -677,8 +676,7 @@ async fn dav_and_drive_native_basic_auth_runtime_gates() -> Result<(), BoxError>
                 edge_limit: None,
             },
             RouteTable::proxy_all().with(caldav_route),
-        )?
-        .with_inventory(setjoin_gateway::inventory::BUNDLED)?;
+        )?;
         let caldav_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let caldav_addr = caldav_listener.local_addr()?;
         let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
@@ -704,8 +702,7 @@ async fn dav_and_drive_native_basic_auth_runtime_gates() -> Result<(), BoxError>
                 edge_limit: None,
             },
             RouteTable::proxy_all().with(carddav_route),
-        )?
-        .with_inventory(setjoin_gateway::inventory::BUNDLED)?;
+        )?;
         let carddav_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let carddav_addr = carddav_listener.local_addr()?;
         let (c_stop_tx, c_stop_rx) = tokio::sync::oneshot::channel();

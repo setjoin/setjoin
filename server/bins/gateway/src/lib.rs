@@ -126,9 +126,10 @@ pub const PUBLIC_HEALTHZ_PATH: &str = "/healthz";
 const HTTP_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub struct Config {
-    /// Go mailserver base, `http://host:port`, or none for an offline replay.
+    /// Destination for explicit historical recording adapters.
+    #[cfg(any(test, feature = "recorded-routes"))]
     pub upstream: Option<Uri>,
-    /// How long Go may take to send response headers before the client
+    /// How long the auth upstream may take to send response headers before the client
     /// gets `504` ([`proxy::DEFAULT_HEADER_TIMEOUT`] by default). Bodies
     /// (SSE, downloads) are not bounded once headers arrived.
     pub upstream_header_timeout: Duration,
@@ -141,10 +142,11 @@ pub struct Config {
 }
 
 struct Shared {
-    upstream: Upstream,
+    #[cfg(any(test, feature = "recorded-routes"))]
+    replay_upstream: Upstream,
     rust_auth_upstream: Option<Upstream>,
     auth_authority: Option<Arc<dyn setjoin_authz::auth_authority::AuthAuthority>>,
-    inventory: inventory::Inventory,
+    inventory: Arc<inventory::Inventory>,
     go_proxies: Arc<metrics::GoProxies>,
     upstream_header_timeout: Duration,
     trusted: Arc<std::sync::RwLock<TrustedProxies>>,
@@ -164,17 +166,19 @@ pub struct Gateway {
 impl Gateway {
     pub fn new(config: Config, routes: RouteTable) -> Result<Self, String> {
         setjoin_tls::install_default_provider();
-        let upstream = match config.upstream {
+        #[cfg(any(test, feature = "recorded-routes"))]
+        let replay_upstream = match config.upstream {
             Some(uri) => Upstream::new(uri)?,
             None => Upstream::disabled(),
         }
         .with_header_timeout(config.upstream_header_timeout);
         Ok(Self {
             shared: Arc::new(Shared {
-                upstream,
+                #[cfg(any(test, feature = "recorded-routes"))]
+                replay_upstream,
                 rust_auth_upstream: None,
                 auth_authority: None,
-                inventory: inventory::Inventory::parse(inventory::BUNDLED)?,
+                inventory: inventory::Inventory::native(),
                 go_proxies: Arc::new(metrics::GoProxies::default()),
                 upstream_header_timeout: config.upstream_header_timeout,
                 trusted: Arc::new(std::sync::RwLock::new(config.trusted_proxies)),
@@ -255,15 +259,17 @@ impl Gateway {
         self
     }
 
-    /// Load reviewed transfer decisions (also used by recording/rehearsal tools).
+    /// Install a legacy registration subset for recording and conformance harnesses.
+    #[cfg(any(test, feature = "recorded-routes"))]
     pub fn with_inventory(self, json: &str) -> Result<Self, String> {
         Ok(self.with_parsed_inventory(inventory::Inventory::parse(json)?))
     }
 
+    #[cfg(any(test, feature = "recorded-routes"))]
     fn with_parsed_inventory(mut self, inventory: inventory::Inventory) -> Self {
         Arc::get_mut(&mut self.shared)
             .expect("new gateway is unshared")
-            .inventory = inventory;
+            .inventory = Arc::new(inventory);
         self
     }
 
@@ -499,13 +505,6 @@ async fn handle(
     if secure {
         identity.proto = "https";
     }
-    let route = shared.inventory.find(req.method(), req.uri().path());
-    let auth_path = unmatched::is_auth_path(req.uri().path());
-    // Direct authserver recordings retain its per-route CSRF ordering/headers.
-    // Gateway traffic, including both auth upstreams, has mailserver's outer CSRF.
-    let auth_listener = shared.inventory.auth_only();
-    let auth_target = route.map_or(auth_path, |r| r.target == inventory::Target::RustAuth);
-    let go_mail = shared.upstream.clone();
     if req.uri().path() == HEALTH_PATH || req.uri().path() == PUBLIC_HEALTHZ_PATH {
         return match *req.method() {
             Method::GET | Method::HEAD => proxy::status(StatusCode::OK, "ok\n"),
@@ -526,10 +525,20 @@ async fn handle(
         return search_facade::handle_internal_search_rpc(shared.search_runtime.as_deref(), req)
             .await;
     }
+    let route = shared.inventory.find(req.method(), req.uri().path());
+    let auth_path = unmatched::is_auth_path(req.uri().path());
+    // Direct authserver recordings retain its per-route CSRF ordering/headers.
+    // Gateway traffic, including both auth upstreams, has mailserver's outer CSRF.
+    let auth_listener = shared.inventory.auth_only();
+    let auth_target = route.map_or(auth_path, |r| r.target == inventory::Target::RustAuth);
+    let request_context = |identity| RequestContext {
+        identity,
+        #[cfg(any(test, feature = "recorded-routes"))]
+        upstream: shared.replay_upstream.clone(),
+    };
+    let matched = shared.routes.find(&req);
     // Go's net/http request-line unescape runs before CSRF and edge rate limiting.
-    if route.is_some_and(|r| r.target == inventory::Target::LocalRust)
-        && shared.routes.find(&req).is_some()
-    {
+    if route.is_some_and(|r| r.target == inventory::Target::LocalRust) && matched.is_some() {
         if let Some(response) = rtc::bad_escape_check(&req) {
             return response;
         }
@@ -565,30 +574,22 @@ async fn handle(
                 csrf_verified = true;
             }
             // Go's net/http request-line unescape and ServeMux canonicalization precede buildRootDispatch's belt.
-            if route.is_some_and(|r| r.target == inventory::Target::LocalRust)
-                && shared.routes.find(&req).is_some()
+            if route.is_some_and(|r| r.target == inventory::Target::LocalRust) && matched.is_some()
             {
-                let ctx = RequestContext {
-                    identity: identity.clone(),
-                    upstream: go_mail.clone(),
-                };
+                let ctx = request_context(identity.clone());
                 if let Some(response) = rtc::pre_admission_check(&req, &ctx) {
                     return response;
                 }
             }
             // ServeMux canonicalization precedes buildRootDispatch's belt.
             if shared.routes.catchall && shared.inventory.root_on() {
-                let ctx = RequestContext {
-                    identity: identity.clone(),
-                    upstream: go_mail.clone(),
-                };
+                let ctx = request_context(identity.clone());
                 if let Some(response) = catchall::root_redirect(&req, &ctx) {
                     return response;
                 }
             }
-            let skip_outer_guest = shared
-                .routes
-                .find(&req)
+            let skip_outer_guest = matched
+                .as_ref()
                 .is_some_and(|h| h.skips_outer_guest_belt(&req));
             let path = req.uri().path();
             let concrete = route.is_some_and(|r| r.path != "/" && r.path != "/api/");
@@ -647,15 +648,7 @@ async fn handle(
                 && route.is_some_and(|r| r.target == inventory::Target::LocalRust)
             {
                 if let Some(fallback) = shared.routes.mux_fallback() {
-                    return fallback
-                        .handle(
-                            req,
-                            RequestContext {
-                                identity,
-                                upstream: go_mail,
-                            },
-                        )
-                        .await;
+                    return fallback.handle(req, request_context(identity)).await;
                 }
                 return surface::unregistered(&req, identity.proto);
             }
@@ -668,7 +661,7 @@ async fn handle(
                 && may_carry_guest_token(req.headers())
             {
                 let admitted = if route.is_some_and(|r| r.target == inventory::Target::LocalRust) {
-                    match shared.routes.find(&req) {
+                    match &matched {
                         Some(adapter) => {
                             adapter
                                 .admits_member(req.headers().clone(), identity.proto)
@@ -699,20 +692,14 @@ async fn handle(
             }
         }
     }
-    if !auth_listener
-        && shared.edge_limit.is_none()
-        && (auth_target || shared.routes.find(&req).is_some())
-    {
+    if !auth_listener && shared.edge_limit.is_none() && (auth_target || matched.is_some()) {
         if let Some(response) = csrf_denial(&req, &identity) {
             return response;
         }
         csrf_verified = true;
     }
     if shared.routes.catchall && shared.inventory.root_on() {
-        let ctx = RequestContext {
-            identity: identity.clone(),
-            upstream: go_mail.clone(),
-        };
+        let ctx = request_context(identity.clone());
         if let Some(reply) = catchall::root_redirect(&req, &ctx) {
             return reply;
         }
@@ -726,15 +713,7 @@ async fn handle(
             {
                 return reply;
             }
-            return fallback
-                .handle(
-                    req,
-                    RequestContext {
-                        identity,
-                        upstream: go_mail,
-                    },
-                )
-                .await;
+            return fallback.handle(req, request_context(identity)).await;
         }
     }
     let target = route.map_or(
@@ -817,7 +796,7 @@ async fn handle(
     let adapter = if route.is_some_and(inventory::Inventory::is_subtree_row) {
         shared.routes.find_catchall(&req)
     } else {
-        shared.routes.find(&req)
+        matched
     };
     let check_protected = crate::http_gate::protected(&req)
         && route.is_some_and(|r| r.path != "/" && r.path != "/api/");
@@ -838,10 +817,7 @@ async fn handle(
                     } else {
                         setjoin_authz::policy_gate::ProtocolSurface::Http
                     };
-                    let ctx = RequestContext {
-                        identity: identity.clone(),
-                        upstream: go_mail.clone(),
-                    };
+                    let ctx = request_context(identity.clone());
                     match policy_gate
                         .admit_http(&mut req, &ctx, surface, needs_session)
                         .await
@@ -854,20 +830,14 @@ async fn handle(
                     }
                 }
             }
-            let ctx = RequestContext {
-                identity,
-                upstream: go_mail,
-            };
+            let ctx = request_context(identity);
             if let Some(facade) = &shared.search_facade {
                 req.extensions_mut().insert(Arc::clone(facade));
             }
             route.handle(req, ctx).await
         }
         None => {
-            let ctx = RequestContext {
-                identity,
-                upstream: go_mail,
-            };
+            let ctx = request_context(identity);
             catchall::root_redirect(&req, &ctx).unwrap_or_else(|| catchall::not_found(&req, &ctx))
         }
     }

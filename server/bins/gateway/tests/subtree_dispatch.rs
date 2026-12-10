@@ -123,3 +123,87 @@ async fn rolled_back_f15_f16_requests_count_under_their_owning_family() {
     assert!(text.contains("family=\"F22\"} 0\n"), "{text}");
     assert!(text.contains("family=\"F16\"} 0\n") && text.contains("family=\"F15\"} 0\n"), "{text}");
 }
+
+/// Exercise the normal constructor and HTTP listener without a custom route inventory.
+#[tokio::test]
+async fn native_owners_keep_methods_and_special_paths_in_order() {
+    let auth = common::fake_upstream(|req| async move {
+        Response::new(common::full(format!("{} {}", req.method(), req.uri())))
+    })
+    .await;
+    let routes = RouteTable::proxy_all()
+        .with(Loose)
+        .with_catchall(setjoin_gateway::catchall::CatchallRoute::new());
+    let gateway = Gateway::new(
+        Config {
+            upstream: None,
+            trusted_proxies: TrustedProxies::parse("").unwrap(),
+            upstream_header_timeout: setjoin_gateway::proxy::DEFAULT_HEADER_TIMEOUT,
+            edge_limit: None,
+        },
+        routes,
+    )
+    .unwrap()
+    .with_rust_auth_upstream(format!("http://{auth}").parse().unwrap())
+    .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(gateway.serve(listener));
+    for (method, path, status, location, body) in [
+        (
+            "POST",
+            "/auth/oidc/op/complete?id=1",
+            200,
+            "",
+            "POST /auth/oidc/op/complete?id=1",
+        ),
+        (
+            "GET",
+            "/api/chat/channels/7/changes?since=1",
+            200,
+            "",
+            "rust",
+        ),
+        ("HEAD", "/api/chat/channels/7/changes", 200, "", ""),
+        ("GET", "/healthz", 200, "", "ok\n"),
+        ("POST", "/_gateway/healthz", 405, "", "method not allowed\n"),
+        ("HEAD", "/_gateway/metrics", 200, "", ""),
+        (
+            "PUT",
+            "/_internal/search/candidates",
+            404,
+            "",
+            "{\"error\":\"not found\"}",
+        ),
+        (
+            "GET",
+            "/_internal/search/health",
+            404,
+            "",
+            "{\"error\":\"not found\"}",
+        ),
+        ("HEAD", "/api?x=1", 307, "/api/?x=1", ""),
+        ("POST", "/admin/roles?x=1", 308, "/api/admin/roles?x=1", ""),
+    ] {
+        let response = common::send(
+            address,
+            Request::builder()
+                .method(method)
+                .uri(path)
+                .body(common::full(""))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(response.status().as_u16(), status, "{method} {path}");
+        assert_eq!(
+            response
+                .headers()
+                .get("location")
+                .map(|v| v.to_str().unwrap())
+                .unwrap_or(""),
+            location,
+            "{method} {path}"
+        );
+        assert_eq!(common::body_bytes(response).await, body, "{method} {path}");
+    }
+}

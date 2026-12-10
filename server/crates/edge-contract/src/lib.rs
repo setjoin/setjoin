@@ -7,6 +7,8 @@
 #![forbid(unsafe_code)]
 
 pub mod generated;
+mod route_catalog;
+pub mod routes;
 
 pub use generated::*;
 
@@ -270,5 +272,10 @@ mod tests {
             serde_json::from_str::<serde_json::Value>(&serde_json::to_string(&sharing)?)?
         );
         Ok(())
+    }
+
+    #[test]
+    fn route_catalog_registrations_are_covered() {
+        assert!(crate::routes::registrations().count() > 0);
     }
 }

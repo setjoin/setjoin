@@ -22,12 +22,6 @@ impl Drop for Process {
         let _ = self.0.wait();
     }
 }
-struct Inventory(std::path::PathBuf);
-impl Drop for Inventory {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
-}
 
 fn listens_here(pid: u32, addr: std::net::SocketAddr) -> bool {
     setjoin_conformance::ports::listens_here(pid, addr)
@@ -38,7 +32,6 @@ fn gateway(
     keys: std::net::SocketAddr,
     listen: std::net::SocketAddr,
     db: &Db,
-    inventory: &std::path::Path,
     enabled: bool,
     rust_on: &str,
     go_off: &str,
@@ -52,7 +45,6 @@ fn gateway(
             .env("GATEWAY_UPSTREAM", format!("http://{go}"))
             .env("GATEWAY_AUTH_UPSTREAM", format!("http://{go}"))
             .env("GATEWAY_ENABLED", if enabled { "true" } else { "false" })
-            .env("GATEWAY_ROUTE_INVENTORY", inventory)
             .env("DB_DSN", db.app_dsn())
             .env("DB_WORKER_DSN", db.worker_dsn())
             .env("DB_DIRECT_DSN", &db.dsn)
@@ -120,11 +112,6 @@ async fn runner_needs_go_off_and_serves_native_provider_shapes() -> Result<(), B
         })
         .await;
         let s3 = common::fake_upstream(|_| async { Response::new(full("")) }).await;
-        let inventory = Inventory(std::env::temp_dir().join(format!(
-            "gofree-mbox7-inventory-{}.json",
-            std::process::id()
-        )));
-        std::fs::write(&inventory.0, include_str!("../route-inventory.json"))?;
         // Reserved ports (below the ephemeral range, one process each): see setjoin_conformance::ports.
         let free = || async { setjoin_conformance::ports::address() };
         // #359 cutover: GATEWAY_ENABLED=false and OFF/go-mail inventory rows are rejected.
@@ -133,7 +120,6 @@ async fn runner_needs_go_off_and_serves_native_provider_shapes() -> Result<(), B
             keys,
             free().await,
             &db,
-            &inventory.0,
             false,
             "migration-runner",
             "",
@@ -163,25 +149,12 @@ async fn runner_needs_go_off_and_serves_native_provider_shapes() -> Result<(), B
         let native_callbacks = [("GET", "/api/admin/migration/m365/callback")];
         for mode in ["native", "runner-off"] {
             let listen = free().await;
-            let config: serde_json::Value =
-                serde_json::from_str(include_str!("../route-inventory.json"))?;
-            std::fs::write(&inventory.0, config.to_string())?;
             let (rust_on, go_off) = if mode == "runner-off" {
                 ("", "")
             } else {
                 ("migration-runner", "")
             };
-            let mut process = gateway(
-                go,
-                keys,
-                listen,
-                &db,
-                &inventory.0,
-                true,
-                rust_on,
-                go_off,
-                s3,
-            )?;
+            let mut process = gateway(go, keys, listen, &db, true, rust_on, go_off, s3)?;
             let mut ready = false;
             for _ in 0..3000 {
                 // Ready only when this child holds the listening socket: a connect alone also
