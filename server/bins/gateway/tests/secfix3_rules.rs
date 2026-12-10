@@ -234,7 +234,7 @@ async fn concurrent_sweeps_cannot_exceed_the_active_sweep_cap() -> Result<(), Bo
             5,
             "apply should reject exactly 5 excess operations with CapReached",
         )?;
-        let n: i64 = owner.query_one("SELECT count(*) FROM scheduled_actions WHERE mailbox_id=$1 AND action_kind='rules_retro' AND status IN('pending','processing')", &[&a.mailbox]).await?.get(0);
+        let n: i64 = owner.query_one("SELECT count(*) FROM scheduled_actions WHERE mailbox_id=$1 AND action_kind='rules_retro' AND status IN('pending','enqueued','processing')", &[&a.mailbox]).await?.get(0);
         ensure_eq(n, 3, "active sweep cap exceeded")?;
         ensure_eq(
             count_receipts(&owner, "personal.apply", &committed_ops).await?,
@@ -248,6 +248,115 @@ async fn concurrent_sweeps_cannot_exceed_the_active_sweep_cap() -> Result<(), Bo
         )?;
         Ok::<_, BoxError>(())
     }.await;
+    if !all_ops.is_empty() {
+        owner
+            .execute(
+                "DELETE FROM public.rust_operation_receipts \
+                 WHERE family = 'F09' AND command = 'personal.apply' AND operation_id = ANY($1::text[]::uuid[])",
+                &[&all_ops],
+            )
+            .await?;
+    }
+    owner
+        .execute(
+            "DELETE FROM scheduled_actions WHERE mailbox_id=$1",
+            &[&a.mailbox],
+        )
+        .await?;
+    owner
+        .execute("DELETE FROM rules WHERE mailbox_id=$1", &[&a.mailbox])
+        .await?;
+    fixture::remove(&owner, &a).await?;
+    result
+}
+
+#[tokio::test]
+async fn enqueued_sweeps_count_toward_active_sweep_cap() -> Result<(), BoxError> {
+    let Some(db) = Db::for_case("secfix3-enqueued-sweep-cap") else {
+        return Ok(());
+    };
+    let owner = db.connect().await?;
+    let a = fixture::account(&owner, "secfix3-enqueued-sweep").await?;
+    let exec = common::patient_exec(db.app.as_deref().unwrap_or(&db.dsn), 8)?
+        .with_audit_keys("22".repeat(32), String::new());
+    let mut all_ops = Vec::new();
+    let result = async {
+        let auth = actor(&exec, a.user, serde_json::json!({})).await?;
+        let tx = common::tx_factory(&exec, None);
+        let mb = tx
+            .mint_primary_mailbox_from_authorized(&auth, "127.0.0.1")
+            .await
+            .map_err(|e| format!("{e:?}"))?;
+        let mutate = mb.require_mutate().map_err(|e| format!("{e:?}"))?;
+        let mut ids = Vec::new();
+        for i in 0..4 {
+            let id: i64 = owner
+                .query_one(
+                    "INSERT INTO rules(mailbox_id,name,enabled,priority,run_on,conditions,actions) VALUES($1,$2,true,1,'server','[]','[]') RETURNING id",
+                    &[&a.mailbox, &format!("enqueued-sweep-{i}")],
+                )
+                .await?
+                .get(0);
+            ids.push(id);
+        }
+        let mut committed_ops = Vec::new();
+        for id in ids[..3].iter().copied() {
+            let op_id = op();
+            let hex = op_hex(op_id);
+            all_ops.push(hex.clone());
+            match setjoin_rules::apply(&tx, &mutate, id, "90d", op_id).await {
+                setjoin_pg::CommandOutcome::Committed(_) => committed_ops.push(hex),
+                other => return Err(format!("expected commit for rule {id}: {other:?}").into()),
+            }
+        }
+        let promoted = owner
+            .execute(
+                "UPDATE scheduled_actions SET status='enqueued', updated_at=now() \
+                 WHERE mailbox_id=$1 AND action_kind='rules_retro' AND status='pending'",
+                &[&a.mailbox],
+            )
+            .await?;
+        ensure_eq(promoted, 3, "expected 3 sweeps promoted to enqueued")?;
+
+        let rejected_op_id = op();
+        let rejected_hex = op_hex(rejected_op_id);
+        all_ops.push(rejected_hex.clone());
+        match setjoin_rules::apply(&tx, &mutate, ids[3], "90d", rejected_op_id).await {
+            setjoin_pg::CommandOutcome::RolledBack(setjoin_pg::Rejection::Body(
+                setjoin_rules::CappedError::CapReached,
+            )) => {}
+            other => return Err(format!("expected CapReached on 4th sweep: {other:?}").into()),
+        }
+
+        let active: i64 = owner
+            .query_one(
+                "SELECT count(*) FROM scheduled_actions WHERE mailbox_id=$1 AND action_kind='rules_retro' AND status IN('pending','enqueued','processing')",
+                &[&a.mailbox],
+            )
+            .await?
+            .get(0);
+        ensure_eq(active, 3, "expected exactly 3 active/enqueued sweeps")?;
+        let total: i64 = owner
+            .query_one(
+                "SELECT count(*) FROM scheduled_actions WHERE mailbox_id=$1 AND action_kind='rules_retro'",
+                &[&a.mailbox],
+            )
+            .await?
+            .get(0);
+        ensure_eq(total, 3, "expected 4th sweep not inserted")?;
+        ensure_eq(
+            count_receipts(&owner, "personal.apply", &committed_ops).await?,
+            3,
+            "expected 3 receipts for committed sweeps",
+        )?;
+        ensure_eq(
+            count_receipts(&owner, "personal.apply", &[rejected_hex]).await?,
+            0,
+            "cap-rejected 4th sweep must roll back with 0 receipts",
+        )?;
+        Ok::<_, BoxError>(())
+    }
+    .await;
     if !all_ops.is_empty() {
         owner
             .execute(
