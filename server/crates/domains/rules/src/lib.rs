@@ -6,9 +6,7 @@ pub mod sql;
 pub mod templates;
 pub use sql::SQL_CONTRACTS;
 
-use setjoin_authz::principals::{
-    AdminPermissionProof, MutateCapability, ReadCapability, TxFactory, UserPrincipal,
-};
+use setjoin_authz::principals::{AdminPermissionProof, MutateCapability, TxFactory, UserPrincipal};
 use setjoin_contracts::{
     authority::{AuthorityKey, ResourceScope},
     command::CommandEnvelope,
@@ -153,21 +151,20 @@ pub async fn personal_list(
     Ok(format_rules_json(&rows))
 }
 
-pub async fn personal_count(
-    tx_factory: &TxFactory,
-    read: &ReadCapability,
-) -> Result<i64, StatementFailure> {
-    let mb = read.mailbox().get();
-    tx_factory
-        .run_mailbox_read_contract(read, &sql::PERSONAL_COUNT, &[&mb])
-        .await?
-        .first()
-        .and_then(|r| r.try_get(0).ok())
-        .ok_or_else(invalid)
-}
-
 pub const PERSONAL_RULE_CAP: i64 = 100;
 pub const ACTIVE_SWEEP_CAP: i64 = 3;
+
+#[derive(Debug)]
+pub enum CappedError {
+    CapReached,
+    Statement(StatementFailure),
+}
+
+impl From<StatementFailure> for CappedError {
+    fn from(err: StatementFailure) -> Self {
+        Self::Statement(err)
+    }
+}
 
 #[allow(clippy::too_many_arguments)]
 async fn write_capped(
@@ -180,7 +177,7 @@ async fn write_capped(
     write_contract: &'static SqlContract,
     values: &[&(dyn ToSql + Sync)],
     digest_input: &str,
-) -> CommandOutcome<String, StatementFailure> {
+) -> CommandOutcome<String, CappedError> {
     let mb = mutate.mailbox().get();
     let envelope = mailbox_envelope(mutate, op, name, digest_input);
     tx_factory
@@ -191,12 +188,11 @@ async fn write_capped(
                 .first()
                 .and_then(|r| r.try_get(0).ok())
                 .ok_or_else(invalid)?;
-            let value = if n >= cap {
-                "cap".to_owned()
-            } else {
-                let rows = tx.query_contract(write_contract, values).await?;
-                project_text0(rows)?
-            };
+            if n >= cap {
+                return Err(CappedError::CapReached);
+            }
+            let rows = tx.query_contract(write_contract, values).await?;
+            let value = project_text0(rows)?;
             tx.record_receipt(
                 OperationId(op),
                 ReceiptCommand {
@@ -210,15 +206,16 @@ async fn write_capped(
         .await
 }
 
-/// `Committed("cap")` means the mailbox is at its personal-rule cap and nothing was
-/// written. Owner-approved security fix 2026-11-05 (#484): the cap is enforced in the
-/// database under a mailbox row lock (Go counted in a separate, unlocked statement).
+/// `RolledBack(Rejection::Body(CappedError::CapReached))` means the mailbox is at
+/// its personal-rule cap and nothing (rule or operation receipt) was written.
+/// Owner-approved security fix 2026-11-05 (#484): the cap is enforced in the database
+/// under a mailbox row lock without an unlocked pre-read.
 pub async fn personal_create(
     tx_factory: &TxFactory,
     mutate: &MutateCapability,
     r: &input::Rule,
     op: [u8; 16],
-) -> CommandOutcome<String, StatementFailure> {
+) -> CommandOutcome<String, CappedError> {
     let cap = if setjoin_contracts::mutants::on("rules-cap-count-then-insert") {
         i64::MAX
     } else {
@@ -315,29 +312,17 @@ pub async fn personal_delete(
         .await
 }
 
-pub async fn active_sweeps(
-    tx_factory: &TxFactory,
-    read: &ReadCapability,
-) -> Result<i64, StatementFailure> {
-    let mb = read.mailbox().get();
-    tx_factory
-        .run_mailbox_read_contract(read, &sql::ACTIVE_SWEEPS, &[&mb])
-        .await?
-        .first()
-        .and_then(|r| r.try_get(0).ok())
-        .ok_or_else(invalid)
-}
-
-/// `Committed("cap")` means the mailbox already has [`ACTIVE_SWEEP_CAP`] sweeps in
-/// progress and nothing was enqueued (security fix 2026-11-05, #484: counted under the
-/// mailbox row lock in the same transaction as the enqueue).
+/// `RolledBack(Rejection::Body(CappedError::CapReached))` means the mailbox already
+/// has [`ACTIVE_SWEEP_CAP`] sweeps in progress and nothing (sweep or operation receipt)
+/// was written (security fix 2026-11-05, #484: counted under the mailbox row lock in
+/// the same transaction as the enqueue, without an unlocked pre-read).
 pub async fn apply(
     tx_factory: &TxFactory,
     mutate: &MutateCapability,
     id: i64,
     window: &str,
     op: [u8; 16],
-) -> CommandOutcome<String, StatementFailure> {
+) -> CommandOutcome<String, CappedError> {
     let cap = if setjoin_contracts::mutants::on("rules-cap-count-then-insert") {
         i64::MAX
     } else {

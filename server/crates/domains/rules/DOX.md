@@ -16,8 +16,9 @@ The source map's claim that Rules has no reducers predates the frozen tree:
 Reuse their exact effects; do not add state bumps or notifications absent in Go.
 
 Personal create is Go's single INSERT in a scoped, receipted command. It forces
-the authenticated primary mailbox and `is_transport_rule=false`, keeps Go's
-100-rule admission read, and emits no audit/state/notification. Decode preserves
+the authenticated primary mailbox and `is_transport_rule=false`, enforces the
+100-rule cap inside the locked transaction without an unlocked admission pre-read,
+and emits no audit/state/notification. Decode preserves
 field folding, duplicate/null semantics and raw program bytes; personal programs
 are capped at 16 KiB/20 entries, names at 200 UTF-8 bytes, body at 64 KiB.
 Personal update/delete keep the authenticated user in the mutation predicate and
@@ -25,8 +26,9 @@ exclude transport rules. Update retains Go's zero-value overwrites for omitted
 scalars; absent programs retain their stored values. Explicit JSON null programs
 are jsonb null. The foreign mailbox and transport fields in requests are ignored.
 Retro apply reuses `rules_apply_retroactive` with the verified primary mailbox.
-It keeps Go's separate three-active-sweep admission read, dedup behavior and typed
-problem bodies (including the 429 title). Scheduler execution belongs to the
+It enforces the three-active-sweep cap inside the locked transaction without an
+unlocked admission pre-read, preserving Go's dedup behavior and typed problem
+bodies (including the 429 title). Scheduler execution belongs to the
 already ported scheduled-actions dispatcher; F09 adds no worker or cron task.
 
 Admin create/update/delete call the canonical `rule_config_*` reducers in receipted
@@ -42,7 +44,7 @@ conditions against up to 20 recent messages from the last 7 days under a 5 s
 On live authority-resolution failure frozen Go retained the verified JWT's signed
 grants; owner-approved security fix 2026-11-05 (#484) drops them (`authority::lookup_failed`,
 fail closed). Personal-rule and sweep caps (100 / 3) are enforced in the database:
-exceed the caps (#484/#758): a mailbox-scoped locked write (`TxFactory::run_mailbox_locked_tx`) locks the mailbox row `FOR UPDATE`, counts and writes as separate statements of one transaction, and `personal_create`/`apply` answer `Committed("cap")` when full. Tests: gateway `secfix3_rules`; mutants via `scripts/dev/test-secfix3-mutants.py`.
+exceed the caps (#484/#758): a mailbox-scoped locked write (`TxFactory::run_mailbox_locked_tx`) locks the mailbox row `FOR UPDATE`, counts and writes as separate statements of one transaction, and returns `RolledBack(Rejection::Body(CappedError::CapReached))` when full so no row or `rust_operation_receipts` entry is persisted. Tests: gateway `secfix3_rules`; mutants via `scripts/dev/test-secfix3-mutants.py`.
 
 Both template tables (`rule_templates` and `rule_template_visibility`, with
 expression unique index and `FORCE RLS` on `rule_template_visibility`) are part

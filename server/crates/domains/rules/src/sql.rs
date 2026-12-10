@@ -156,7 +156,7 @@ pub const PERSONAL_DELETE: SqlContract = SqlContract {
 pub const ACTIVE_SWEEPS: SqlContract = SqlContract {
     id: "rules.active_sweeps",
     domain: "rules",
-    sql: "SELECT count(*) FROM scheduled_actions WHERE mailbox_id=$1 AND action_kind='rules_retro' AND status IN('pending','processing')",
+    sql: "SELECT count(*) FROM scheduled_actions WHERE mailbox_id=$1 AND action_kind='rules_retro' AND status IN('pending','enqueued','processing')",
     params: &[Type::INT8],
     columns: &[ColumnSpec::unnamed(Type::INT8)],
     scope: SqlScope::MailboxReadOnly,

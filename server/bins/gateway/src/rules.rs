@@ -584,38 +584,11 @@ impl<K: KeySource + 'static> Intercept for RulesRoute<K> {
                 else {
                     return typed(&r, &c, &id, 500, "internal-error", "database error", None);
                 };
-                let (Ok(read_cap), Ok(mutate_cap)) = (mb.require_read(), mb.require_mutate())
-                else {
+                let Ok(mutate_cap) = mb.require_mutate() else {
                     return typed(&r, &c, &id, 403, "forbidden", "forbidden", None);
                 };
-                match setjoin_rules::active_sweeps(&tx, &read_cap).await {
-                    Ok(n) if n >= 3 => {
-                        return typed(
-                            &r,
-                            &c,
-                            &id,
-                            429,
-                            "rate-limited",
-                            "this mailbox already has the maximum number of rule sweeps in progress; wait for one to finish",
-                            Some("Too many active rule sweeps"),
-                        )
-                    }
-                    Err(_) => {
-                        return typed(&r, &c, &id, 500, "internal-error", "database error", None)
-                    }
-                    _ => {}
-                }
                 return match setjoin_rules::apply(&tx, &mutate_cap, target, &body.window, op).await
                 {
-                    setjoin_pg::CommandOutcome::Committed(v) if v == "cap" => typed(
-                        &r,
-                        &c,
-                        &id,
-                        429,
-                        "rate-limited",
-                        "this mailbox already has the maximum number of rule sweeps in progress; wait for one to finish",
-                        Some("Too many active rule sweeps"),
-                    ),
                     setjoin_pg::CommandOutcome::Committed(v) => reply(
                         format!(
                             "{{\"actionId\":{},\"status\":\"queued\"}}\n",
@@ -628,10 +601,23 @@ impl<K: KeySource + 'static> Intercept for RulesRoute<K> {
                     setjoin_pg::CommandOutcome::Unknown { operation } => {
                         crate::mailboxes::unknown_outcome(operation, &c, &id)
                     }
+                    setjoin_pg::CommandOutcome::RolledBack(setjoin_pg::Rejection::Body(
+                        setjoin_rules::CappedError::CapReached,
+                    )) => typed(
+                        &r,
+                        &c,
+                        &id,
+                        429,
+                        "rate-limited",
+                        "this mailbox already has the maximum number of rule sweeps in progress; wait for one to finish",
+                        Some("Too many active rule sweeps"),
+                    ),
                     setjoin_pg::CommandOutcome::RolledBack(reason) => {
                         let state = match &reason {
-                            setjoin_pg::Rejection::Statement(e)
-                            | setjoin_pg::Rejection::Body(e) => e.sqlstate.as_deref(),
+                            setjoin_pg::Rejection::Statement(e) => e.sqlstate.as_deref(),
+                            setjoin_pg::Rejection::Body(
+                                setjoin_rules::CappedError::Statement(e),
+                            ) => e.sqlstate.as_deref(),
                             _ => None,
                         };
                         match state {
@@ -704,46 +690,41 @@ impl<K: KeySource + 'static> Intercept for RulesRoute<K> {
                 else {
                     return crate::mailboxes::bare(500, "database error", &c, &id);
                 };
-                let (Ok(read_cap), Ok(mutate_cap)) = (mb.require_read(), mb.require_mutate())
-                else {
+                let Ok(mutate_cap) = mb.require_mutate() else {
                     return crate::mailboxes::bare(403, "Forbidden", &c, &id);
                 };
-                if creating {
-                    match setjoin_rules::personal_count(&tx, &read_cap).await {
-                        Ok(n) if n >= 100 => {
-                            return crate::mailboxes::bare(
-                                400,
-                                "rule limit reached for this mailbox",
-                                &c,
-                                &id,
-                            )
+                return if creating {
+                    match setjoin_rules::personal_create(&tx, &mutate_cap, &body, op).await {
+                        setjoin_pg::CommandOutcome::Committed(v) => {
+                            reply(format!("{{\"id\":{v}}}\n"), 201, &c, &id)
                         }
-                        Err(_) => return crate::mailboxes::bare(500, "database error", &c, &id),
-                        _ => {}
+                        setjoin_pg::CommandOutcome::RolledBack(setjoin_pg::Rejection::Body(
+                            setjoin_rules::CappedError::CapReached,
+                        )) => crate::mailboxes::bare(
+                            400,
+                            "rule limit reached for this mailbox",
+                            &c,
+                            &id,
+                        ),
+                        setjoin_pg::CommandOutcome::Unknown { operation } => {
+                            crate::mailboxes::unknown_outcome(operation, &c, &id)
+                        }
+                        _ => crate::mailboxes::bare(500, "database error", &c, &id),
                     }
-                }
-                let outcome = if creating {
-                    setjoin_rules::personal_create(&tx, &mutate_cap, &body, op).await
                 } else {
-                    setjoin_rules::personal_update(&tx, &mutate_cap, target, &body, op).await
-                };
-                return match outcome {
-                    setjoin_pg::CommandOutcome::Committed(v) if creating && v == "cap" => {
-                        crate::mailboxes::bare(400, "rule limit reached for this mailbox", &c, &id)
+                    match setjoin_rules::personal_update(&tx, &mutate_cap, target, &body, op).await
+                    {
+                        setjoin_pg::CommandOutcome::Committed(v) if v == "true" => {
+                            reply(String::new(), 204, &c, &id)
+                        }
+                        setjoin_pg::CommandOutcome::Committed(_) => {
+                            crate::mailboxes::bare(404, "rule not found", &c, &id)
+                        }
+                        setjoin_pg::CommandOutcome::Unknown { operation } => {
+                            crate::mailboxes::unknown_outcome(operation, &c, &id)
+                        }
+                        _ => crate::mailboxes::bare(500, "database error", &c, &id),
                     }
-                    setjoin_pg::CommandOutcome::Committed(v) if creating => {
-                        reply(format!("{{\"id\":{v}}}\n"), 201, &c, &id)
-                    }
-                    setjoin_pg::CommandOutcome::Committed(v) if v == "true" => {
-                        reply(String::new(), 204, &c, &id)
-                    }
-                    setjoin_pg::CommandOutcome::Committed(_) => {
-                        crate::mailboxes::bare(404, "rule not found", &c, &id)
-                    }
-                    setjoin_pg::CommandOutcome::Unknown { operation } => {
-                        crate::mailboxes::unknown_outcome(operation, &c, &id)
-                    }
-                    _ => crate::mailboxes::bare(500, "database error", &c, &id),
                 };
             }
             match setjoin_rules::personal_list(&tx, &user).await {
