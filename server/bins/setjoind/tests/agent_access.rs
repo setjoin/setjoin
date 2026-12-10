@@ -2921,6 +2921,14 @@ async fn agent_write_local_and_audit_attribution_end_to_end() {
     assert_eq!(deleg_audit_grant, alice_delegated_grant_id);
 
     // 4. mail_organize: clean organize succeeds + attributes mailbox_audit_log; rejects Trash, Spam, Quarantined.
+    let snooze_until: String = owner
+        .query_one(
+            "SELECT to_char((now() + interval '1 day') AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
     let org_ok = client
         .post(format!("{base}/api/v1/agent/mail/organize"))
         .header("authorization", format!("Bearer {alice_write_sja}"))
@@ -2932,7 +2940,7 @@ async fn agent_write_local_and_audit_attribution_end_to_end() {
                 "flagged": true,
                 "addTags": ["Work723"],
                 "archive": true,
-                "snoozeUntil": "2026-12-10T09:00:00Z"
+                "snoozeUntil": snooze_until
             })
             .to_string(),
         )
