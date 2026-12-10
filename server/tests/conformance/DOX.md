@@ -4,6 +4,14 @@ F21 SAML SP HTTP/binding, shared-link/COMMIT and worker seams (#341): [identity-
 
 The recorded-oracle contract remains in `../../DOX.md`. Fixture identities have
 separate user/mailbox IDs and belong only to their disposable database.
+
+`scripts/guards/check-conformance-future-dates.sh` scans these fixtures and
+`server/{bins,crates}/*/tests` from today through the same calendar day in ten
+years. Use relative dates for live validation. Pin an immutable recording as
+`path @ YYYY-MM-DD` to retain its exception after that exact ISO date passes.
+Pinned entries require their exact date. Unpinned entries require a date in
+the scan window. Remove an entry when its fixture or required date is gone.
+
 `src/fixture.rs::account` runs its domain, user, mailbox, tag, and seed message
 inserts inside an explicit `BEGIN`/`COMMIT` transaction (`ROLLBACK` on error) so
 mid-setup failures cannot leave partial rows behind.

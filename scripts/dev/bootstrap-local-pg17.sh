@@ -77,6 +77,16 @@ SQL
   fi
 fi
 
+if command -v cargo >/dev/null 2>&1; then
+  echo "==> checking local Rust CI tools"
+  if ! deny_version="$(cargo deny --version 2>/dev/null)" || [[ "$deny_version" != "cargo-deny 0.19.0" ]]; then
+    echo "  WARN: cargo-deny 0.19.0 required for CI parity. Run: cargo install --locked cargo-deny --version 0.19.0" >&2
+  fi
+  if ! cargo llvm-cov --version >/dev/null 2>&1; then
+    echo "  WARN: cargo-llvm-cov unavailable. Run: cargo install --locked cargo-llvm-cov" >&2
+  fi
+fi
+
 cat <<INNER_EOF
 
 ==> Recommended shell exports (WSL2 / Linux ext4 checkout):

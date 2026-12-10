@@ -4,10 +4,12 @@
 from __future__ import annotations
 
 import json
+import os
 import pathlib
 import re
 import subprocess
 import sys
+from collections.abc import Callable, Iterator
 
 try:
     import tomllib  # Python 3.11+
@@ -91,6 +93,15 @@ LEGACY_PATTERNS = [
 ]
 
 WAVE_1_8_LEGACY_ALLOWLIST: dict[str, set[str]] = {}
+EDGE_CONTRACT_BANNED_DEPS = {
+    "http-body",
+    "hyper",
+    "setjoin-pg",
+    "sqlx",
+    "tokio",
+    "tokio-postgres",
+}
+CFG_TOKEN = re.compile(r'r#\w+|\w+|"(?:[^"\\]|\\.)*"|[=(),]')
 
 
 def strip_rust_comments(text: str) -> str:
@@ -156,6 +167,246 @@ def scan_domain_sources(root: pathlib.Path, errors: list[str]) -> None:
                         f"new legacy pg entrypoint {label} in {rel} "
                         "(not in Wave 1.8 allowlist)"
                     )
+
+
+def parse_target_cfg(selector: str) -> Callable[[set[str]], bool]:
+    """Parse a Cargo cfg selector into a test over rustc's cfg flags."""
+    tokens = iter(CFG_TOKEN.findall(selector))
+    current = next(tokens, "")
+
+    def take() -> str:
+        nonlocal current
+        token = current
+        current = next(tokens, "")
+        return token
+
+    def predicate() -> Callable[[set[str]], bool]:
+        name = take().removeprefix("r#")
+        if not name or name in "=(),":
+            raise ValueError(f"invalid Cargo target selector: {selector}")
+        if current == "=":
+            take()
+            atom = f"{name}={take()}"
+            return lambda flags: atom in flags
+        if current != "(":
+            return lambda flags: name in flags
+
+        take()
+        terms = []
+        while current != ")":
+            terms.append(predicate())
+            if current != ",":
+                break
+            take()
+        if take() != ")":
+            raise ValueError(f"invalid Cargo target selector: {selector}")
+        if name == "all":
+            return lambda flags: all(term(flags) for term in terms)
+        if name == "any":
+            return lambda flags: any(term(flags) for term in terms)
+        if name == "not" and len(terms) == 1:
+            return lambda flags: not terms[0](flags)
+        if name == "cfg" and len(terms) == 1:
+            return terms[0]
+        raise ValueError(f"invalid Cargo target selector: {selector}")
+
+    matches = predicate()
+    if current:
+        raise ValueError(f"invalid Cargo target selector: {selector}")
+    return matches
+
+
+def target_configurations(
+    selectors: set[str], root: pathlib.Path, allowed_triples: set[str] | None = None
+) -> Iterator[frozenset[str]]:
+    """Yield distinct sets of selectors satisfied by a single target."""
+    predicates = {
+        selector: parse_target_cfg(selector)
+        for selector in selectors
+        if selector.startswith("cfg(")
+    }
+    triples = selectors - predicates.keys()
+    rustc = os.environ.get("RUSTC", "rustc")
+    if allowed_triples is not None:
+        targets = sorted(allowed_triples)
+    elif predicates:
+        available = subprocess.check_output(
+            [rustc, "--print", "target-list"], cwd=root, text=True
+        ).splitlines()
+        targets = list(dict.fromkeys([*sorted(triples), *available]))
+    else:
+        yield frozenset()
+        for triple in sorted(triples):
+            yield frozenset({triple})
+        return
+
+    seen: set[frozenset[str]] = set()
+    for triple in targets:
+        flags: set[str] = set()
+        if predicates:
+            cfg = subprocess.check_output(
+                [rustc, "--print", "cfg", "--target", triple], cwd=root, text=True
+            )
+            flags.update(cfg.splitlines())
+        active = frozenset(
+            selector for selector, matches in predicates.items() if matches(flags)
+        ) | (triples & {triple})
+        if active not in seen:
+            seen.add(active)
+            yield active
+
+
+def compiler_host_triples(root: pathlib.Path) -> set[str]:
+    """Read compiler distributions from the installed toolchain's release manifest."""
+    rustc = os.environ.get("RUSTC", "rustc")
+    if tomllib is not None:
+        sysroot = subprocess.check_output(
+            [rustc, "--print", "sysroot"], cwd=root, text=True
+        ).strip()
+        manifest = pathlib.Path(sysroot) / "lib/rustlib/multirust-channel-manifest.toml"
+        if manifest.is_file():
+            with manifest.open("rb") as source:
+                packages = tomllib.load(source)["pkg"]
+            hosts = {
+                triple
+                for triple, distribution in packages["rustc"]["target"].items()
+                if distribution["available"]
+            }
+            if hosts:
+                return hosts
+    # A standalone compiler establishes support for its own host.
+    return {
+        subprocess.check_output(
+            [rustc, "--print", "host-tuple"], cwd=root, text=True
+        ).strip()
+    }
+
+
+def compilation_configurations(
+    target_selectors: set[str], host_selectors: set[str], root: pathlib.Path
+) -> Iterator[tuple[frozenset[str], frozenset[str]]]:
+    """Pair target and host configurations independently for cross-compilation."""
+    hosts = (
+        tuple(target_configurations(host_selectors, root, compiler_host_triples(root)))
+        if host_selectors
+        else (frozenset(),)
+    )
+    for target in target_configurations(target_selectors, root):
+        for host in hosts:
+            yield target, host
+
+
+def walk_edge_contract(
+    origin: str,
+    nodes: dict,
+    packages: dict,
+    target_platforms: frozenset[str] | None,
+    host_platforms: frozenset[str] | None,
+) -> tuple[set[str], set[str], set[str]]:
+    """Walk normal dependencies and collect their target and host selectors."""
+    # Workspace metadata unifies features from unrelated members. In particular,
+    # setjoin-http-wire's optional transport dependencies are enabled elsewhere.
+    # Cargo features are additive. Enabling every edge-contract feature covers
+    # every subset, including features requested or forwarded by consumers.
+    entry = (origin, False)
+    requested = {entry: set(packages[origin]["features"])}
+    target_selectors: set[str] = set()
+    host_selectors: set[str] = set()
+    pending = [entry]
+    while pending:
+        current, on_host = pending.pop()
+        package = packages[current]
+        features = requested[current, on_host].copy()
+        platforms = host_platforms if on_host else target_platforms
+        selectors = host_selectors if on_host else target_selectors
+        expand = list(features)
+        while expand:
+            for feature in package["features"].get(expand.pop(), []):
+                if feature not in features:
+                    features.add(feature)
+                    expand.append(feature)
+
+        enabled_optional = {f[4:] for f in features if f.startswith("dep:")}
+        forwarded: dict[str, set[str]] = {}
+        for feature in features:
+            alias, sep, child_feature = feature.partition("/")
+            if sep:
+                forwarded.setdefault(alias.removesuffix("?"), set()).add(child_feature)
+                if not alias.endswith("?"):
+                    enabled_optional.add(alias)
+
+        for edge in nodes[current]["deps"]:
+            target = edge["pkg"]
+            target_package = packages[target]
+            library = next(
+                (
+                    item
+                    for item in target_package["targets"]
+                    if {"lib", "proc-macro"}.intersection(item["kind"])
+                ),
+                None,
+            )
+            library_name = library["name"] if library else target_package["name"]
+            # Cargo runs proc macros and their dependency trees on the host.
+            target_context = (
+                target,
+                on_host or (library is not None and "proc-macro" in library["kind"]),
+            )
+            normal_targets = {
+                kind["target"] for kind in edge["dep_kinds"] if kind["kind"] is None
+            }
+            for dependency in package["dependencies"]:
+                if (
+                    dependency["kind"] is not None
+                    or dependency["target"] not in normal_targets
+                    or dependency["name"] != target_package["name"]
+                ):
+                    continue
+                rename = dependency["rename"]
+                crate_name = rename or library_name
+                if crate_name.replace("-", "_") != edge["name"].replace("-", "_"):
+                    continue
+                alias = rename or dependency["name"]
+                if dependency["optional"] and alias not in enabled_optional:
+                    continue
+                platform = dependency["target"]
+                if platform is not None:
+                    if platforms is not None and platform not in platforms:
+                        continue
+                    selectors.add(platform)
+                target_features = set(dependency["features"]) | forwarded.get(
+                    alias, set()
+                )
+                if dependency["uses_default_features"]:
+                    target_features.add("default")
+                if (
+                    target_context not in requested
+                    or not target_features <= requested[target_context]
+                ):
+                    requested.setdefault(target_context, set()).update(target_features)
+                    pending.append(target_context)
+    reachable = {package for package, _ in requested} - {origin}
+    return reachable, target_selectors, host_selectors
+
+
+def edge_contract_dependencies(
+    origin: str, nodes: dict, packages: dict, forbidden: set[str], root: pathlib.Path
+) -> set[str]:
+    """Find forbidden dependencies reachable for at least one target and host."""
+    reachable, target_selectors, host_selectors = walk_edge_contract(
+        origin, nodes, packages, None, None
+    )
+    candidates = reachable & forbidden
+    if not candidates or not (target_selectors or host_selectors):
+        return candidates
+
+    confirmed: set[str] = set()
+    for target, host in compilation_configurations(target_selectors, host_selectors, root):
+        reachable, _, _ = walk_edge_contract(origin, nodes, packages, target, host)
+        confirmed.update(reachable & candidates)
+        if confirmed == candidates:
+            break
+    return confirmed
 
 
 root = pathlib.Path(
@@ -401,6 +652,34 @@ try:
 
     families = {package["id"]: package for package in domains.values()}
     nodes = {node["id"]: node for node in metadata["resolve"]["nodes"]}
+    edge_contract = next(
+        (package for package in packages if package["name"] == "setjoin-edge-contract"),
+        None,
+    )
+    if edge_contract is not None:
+        edge_nodes = nodes
+        edge_packages = {package["id"]: package for package in metadata["packages"]}
+        if set(edge_contract["features"]) - {"default"}:
+            # Resolve optional edges absent from the default graph. Keep the
+            # existing family checks on their original resolution.
+            edge_metadata = json.loads(
+                subprocess.check_output([*command, "--all-features"], cwd=root, text=True)
+            )
+            edge_nodes = {node["id"]: node for node in edge_metadata["resolve"]["nodes"]}
+            edge_packages = {
+                package["id"]: package for package in edge_metadata["packages"]
+            }
+        forbidden = {
+            key
+            for key, package in edge_packages.items()
+            if package["name"] in EDGE_CONTRACT_BANNED_DEPS or key in families
+        }
+        for target in edge_contract_dependencies(
+            edge_contract["id"], edge_nodes, edge_packages, forbidden, root
+        ):
+            errors.append(
+                f"forbidden edge-contract dependency: {edge_packages[target]['name']}"
+            )
     for origin in families:
         seen, pending = {origin}, [origin]
         while pending:

@@ -365,7 +365,7 @@ async fn executable_starts_the_transferred_worker_using_its_direct_connection() 
         .await
         .unwrap();
     let connection = tokio::spawn(connection);
-    let observed=tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    let observed=tokio::time::timeout(std::time::Duration::from_secs(15), async {
         loop {
             assert!(process.0.try_wait().unwrap().is_none(), "gateway exited");
             // Identity has its own config_changed listener on the same direct

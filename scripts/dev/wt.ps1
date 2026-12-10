@@ -61,12 +61,15 @@ switch ($Action) {
 		if (-not (Test-Path -LiteralPath $Root)) {
 			New-Item -ItemType Directory -Path $Root | Out-Null
 		}
-		if ($SparsePaths -and $SparsePaths.Count -gt 0) {
-			Invoke-Git @('worktree', 'add', '--no-checkout', '-b', $Branch, $wtPath, $Base)
-			Invoke-Git (@('-C', $wtPath, 'sparse-checkout', 'set', '--cone') + $SparsePaths)
-			Invoke-Git @('-C', $wtPath, 'checkout', $Branch)
-		} else {
-			Invoke-Git @('worktree', 'add', '-b', $Branch, $wtPath, $Base)
+		$useSparseCheckout = $SparsePaths -and $SparsePaths.Count -gt 0
+		$addArgs = @('-c', 'core.autocrlf=false', 'worktree', 'add')
+		if ($useSparseCheckout) {
+			$addArgs += '--no-checkout'
+		}
+		Invoke-Git ($addArgs + @('-b', $Branch, $wtPath, $Base))
+		if ($useSparseCheckout) {
+			Invoke-Git (@('-C', $wtPath, '-c', 'core.autocrlf=false', 'sparse-checkout', 'set', '--cone') + $SparsePaths)
+			Invoke-Git (@('-C', $wtPath, '-c', 'core.autocrlf=false', 'checkout', $Branch))
 		}
 		$rootNm = Join-Path $repoRoot 'webmail\node_modules'
 		$wtWebmail = Join-Path $wtPath 'webmail'
