@@ -272,28 +272,32 @@ impl Inventory {
                 }
                 let method_score = method_score(&route.method, method.as_str())?;
                 let pattern = route.api_pattern.as_deref().unwrap_or(&route.path);
-                let mut score = match path_score(pattern, path) {
-                    Some(score) => score,
+                let (mut score, mounted_api_match) = match path_score(pattern, path) {
+                    Some(score) => (score, route.mount.api_primary()),
                     None if route.mount.dual() => {
                         // The literal /api mount only: an escaped `a%70i` fails StripPrefix.
-                        let rest = path
+                        let stripped = path
                             .strip_prefix("/api")
-                            .filter(|rest| rest.starts_with('/'))
-                            .unwrap_or(path);
-                        path_score(&route.path, rest).or_else(|| {
+                            .filter(|rest| rest.starts_with('/'));
+                        let rest = stripped.unwrap_or(path);
+                        let mut rest_score = path_score(&route.path, rest).or_else(|| {
                             if route.path.ends_with('/') && !rest.ends_with('/') {
                                 path_score(&route.path, &format!("{rest}/"))
                             } else {
                                 None
                             }
-                        })?
+                        })?;
+                        if stripped.is_some() {
+                            rest_score.insert(0, 2);
+                        }
+                        (rest_score, stripped.is_some())
                     }
                     None => return None,
                 };
                 score.push(method_score);
                 // A literal /api registration beats a mounted API route,
                 // matching buildRootDispatch's unstripped lookup.
-                score.push(u8::from(!route.mount.api_primary()));
+                score.push(u8::from(!mounted_api_match));
                 // Auth's real /auth route wins over a proxy stub. On shared
                 // paths (health, discovery, admin reload), preserve gateway
                 // ownership; exclusive auth paths still beat its SPA subtree.
@@ -538,128 +542,153 @@ mod tests {
 
     #[test]
     fn pinned_and_mounted_routes_claim_root_and_api_mount() {
-        let inventory = Inventory::parse(BUNDLED).expect("bundled inventory");
-        for (method, path, want_path, want_target) in [
-            (
-                Method::GET,
-                "/terms/pending",
-                "/terms/pending",
-                Target::RustAuth,
-            ),
-            (
-                Method::HEAD,
-                "/terms/pending",
-                "/terms/pending",
-                Target::RustAuth,
-            ),
-            (
-                Method::GET,
-                "/api/terms/pending",
-                "/terms/pending",
-                Target::RustAuth,
-            ),
-            (
-                Method::HEAD,
-                "/api/terms/pending",
-                "/terms/pending",
-                Target::RustAuth,
-            ),
-            (
-                Method::POST,
-                "/terms/accept",
-                "/terms/accept",
-                Target::RustAuth,
-            ),
-            (
-                Method::POST,
-                "/api/terms/accept",
-                "/terms/accept",
-                Target::RustAuth,
-            ),
-            (
-                Method::POST,
-                "/auth/admin/users/1/impersonate",
-                "/auth/admin/users/{id}/impersonate",
-                Target::RustAuth,
-            ),
-            (
-                Method::POST,
-                "/api/auth/admin/users/1/impersonate",
-                "/auth/admin/users/{id}/impersonate",
-                Target::RustAuth,
-            ),
-            (
-                Method::GET,
-                "/auth/admin/unknown",
-                "/auth/admin/",
-                Target::LocalRust,
-            ),
-            (
-                Method::GET,
-                "/api/auth/admin/unknown",
-                "/auth/admin/",
-                Target::LocalRust,
-            ),
-            (
-                Method::POST,
-                "/api/auth/admin/unknown",
-                "/auth/admin/",
-                Target::LocalRust,
-            ),
-            (
-                Method::GET,
-                "/auth/admin",
-                "/auth/admin/",
-                Target::LocalRust,
-            ),
-            (
-                Method::GET,
-                "/api/auth/admin",
-                "/auth/admin/",
-                Target::LocalRust,
-            ),
-            (
-                Method::GET,
-                "/auth/%61dmin/unknown",
-                "/auth/admin/",
-                Target::LocalRust,
-            ),
-            (
-                Method::GET,
-                "/auth/admin/users/1/impersonate",
-                "/auth/admin/",
-                Target::LocalRust,
-            ),
-            (
-                Method::GET,
-                "/api/auth/admin/users/1/impersonate",
-                "/auth/admin/",
-                Target::LocalRust,
-            ),
-        ] {
-            let route = inventory
-                .find(&method, path)
-                .unwrap_or_else(|| panic!("no route for {method} {path}"));
+        let bundled = Inventory::parse(BUNDLED).expect("bundled inventory");
+        let native = Inventory::native();
+        for (name, inventory) in [("bundled", &bundled), ("native", native.as_ref())] {
+            for (method, path, want_path, want_target) in [
+                (
+                    Method::GET,
+                    "/terms/pending",
+                    "/terms/pending",
+                    Target::RustAuth,
+                ),
+                (
+                    Method::HEAD,
+                    "/terms/pending",
+                    "/terms/pending",
+                    Target::RustAuth,
+                ),
+                (
+                    Method::GET,
+                    "/api/terms/pending",
+                    "/terms/pending",
+                    Target::RustAuth,
+                ),
+                (
+                    Method::HEAD,
+                    "/api/terms/pending",
+                    "/terms/pending",
+                    Target::RustAuth,
+                ),
+                (
+                    Method::POST,
+                    "/terms/accept",
+                    "/terms/accept",
+                    Target::RustAuth,
+                ),
+                (
+                    Method::POST,
+                    "/api/terms/accept",
+                    "/terms/accept",
+                    Target::RustAuth,
+                ),
+                (
+                    Method::POST,
+                    "/auth/admin/users/1/impersonate",
+                    "/auth/admin/users/{id}/impersonate",
+                    Target::RustAuth,
+                ),
+                (
+                    Method::POST,
+                    "/api/auth/admin/users/1/impersonate",
+                    "/auth/admin/users/{id}/impersonate",
+                    Target::RustAuth,
+                ),
+                (
+                    Method::GET,
+                    "/auth/admin/unknown",
+                    "/auth/admin/",
+                    Target::LocalRust,
+                ),
+                (
+                    Method::GET,
+                    "/api/auth/admin/unknown",
+                    "/auth/admin/",
+                    Target::LocalRust,
+                ),
+                (
+                    Method::POST,
+                    "/api/auth/admin/unknown",
+                    "/auth/admin/",
+                    Target::LocalRust,
+                ),
+                (
+                    Method::GET,
+                    "/auth/admin",
+                    "/auth/admin/",
+                    Target::LocalRust,
+                ),
+                (
+                    Method::GET,
+                    "/api/auth/admin",
+                    "/auth/admin/",
+                    Target::LocalRust,
+                ),
+                (
+                    Method::GET,
+                    "/auth/%61dmin/unknown",
+                    "/auth/admin/",
+                    Target::LocalRust,
+                ),
+                (
+                    Method::GET,
+                    "/auth/admin/users/1/impersonate",
+                    "/auth/admin/",
+                    Target::LocalRust,
+                ),
+                (
+                    Method::GET,
+                    "/api/auth/admin/users/1/impersonate",
+                    "/auth/admin/",
+                    Target::LocalRust,
+                ),
+                (Method::GET, "/rtc", "/rtc", Target::LocalRust),
+                (
+                    Method::GET,
+                    "/rtc/rtc/validate",
+                    "/rtc/",
+                    Target::LocalRust,
+                ),
+                (Method::GET, "/api/rtc", "/rtc", Target::LocalRust),
+                (
+                    Method::GET,
+                    "/api/rtc/rtc/validate",
+                    "/rtc/",
+                    Target::LocalRust,
+                ),
+                (
+                    Method::GET,
+                    "/api/%72tc/rtc/validate",
+                    "/rtc/",
+                    Target::LocalRust,
+                ),
+            ] {
+                let route = inventory
+                    .find(&method, path)
+                    .unwrap_or_else(|| panic!("{name}: no route for {method} {path}"));
+                assert_eq!(
+                    (route.path.as_str(), route.target),
+                    (want_path, want_target),
+                    "{name}: {method} {path}"
+                );
+            }
+            // Literal /api mount only: escaped `/a%70i` must not match mounted auth/terms rows;
+            // F22 `/api/` claims it so CatchallRoute returns 404.
             assert_eq!(
-                (route.path.as_str(), route.target),
-                (want_path, want_target),
-                "{method} {path}"
+                inventory
+                    .find(&Method::GET, "/a%70i/terms/pending")
+                    .map(|r| r.path.as_str()),
+                Some("/api/"),
+                "{name}"
+            );
+            assert_eq!(
+                inventory
+                    .find(&Method::GET, "/a%70i/auth/admin/unknown")
+                    .map(|r| r.path.as_str()),
+                Some("/api/"),
+                "{name}"
             );
         }
-        // Literal /api mount only: escaped `/a%70i` must not match mounted auth/terms rows;
-        // F22 `/api/` claims it so CatchallRoute returns 404.
-        assert_eq!(
-            inventory
-                .find(&Method::GET, "/a%70i/terms/pending")
-                .map(|r| r.path.as_str()),
-            Some("/api/")
-        );
-        assert_eq!(
-            inventory
-                .find(&Method::GET, "/a%70i/auth/admin/unknown")
-                .map(|r| r.path.as_str()),
-            Some("/api/")
-        );
         let mut rolled_back: Value = serde_json::from_str(BUNDLED).expect("bundled json");
         for r in rolled_back["routes"].as_array_mut().expect("routes") {
             if r["listener"] == "gateway" && r["path"] == "/auth/admin/" {
