@@ -37,7 +37,7 @@ The same guard enforces this.
 ## server-rust lane (GitHub-hosted)
 
 `.github/workflows/server-rust-lane.yml` (its `pgtap` job runs the mailserver/authserver reducer pgTAP suites and its `guards` job runs `scripts/run-guards.sh --known-red scripts/guards-known-red.txt`; both gate `aggregate`) runs only on GitHub-hosted `ubuntu-latest` runners (no
-self-hosted label) and, on the `main` merge queue, runs the FULL lane on `merge_group` and `workflow_dispatch`.
+self-hosted label; this public org hits the GitHub Free 20-job concurrency limit and does not offer larger hosted runners) and, on the `main` merge queue (`merge_group`), defaults to `16` shards with `[profile.dev.package."*"] opt-level = 2` and `DEBUG=0` instrumented builds, or `mode=guards-only` (skipping `build`/`roots`/`pgtap`/`shard`) when no Rust/SQL/contract/lane paths changed.
 Each queue entry has its own run. Without batching (the default) every entry runs the full lane on its own commit.
 With `LANE_QUEUE_BATCHING=1` (repo variable) and the ruleset on HEADGREEN, the `queue` job lets the entry with no
 later queued entry (the batch head) run the full lane on its commit, which contains every earlier entry, while each
@@ -75,7 +75,7 @@ passes fails the run until its line is removed; a name with no guard file is an 
 ## quick check (agent branches)
 
 `.github/workflows/quick-check.yml` is one `ubuntu-latest` job (pinned lane image, `scripts/ci/quick-check.sh`) on `workflow_dispatch` only (`packages`, `tests`; pull requests get the same script from `pr-precheck.yml`): `cargo clippy --all-targets` (errors fail, lints are warnings) + `cargo test --lib` for changed packages, cheap guards, rustfmt on added files.
-It stays one job so it never competes with the 19-job full lane for the 20-job concurrency limit; pull requests run only `pr-precheck` and the merge queue runs the full lane (per batch head when batching is on; waiting entries run none).
+It stays one job so it leaves headroom alongside the full lane's 16 shards + helper jobs under the 20-job concurrency limit; pull requests run only `pr-precheck` and the merge queue runs the full lane (per batch head when batching is on; waiting entries run none).
 
 ## PR pre-check (`pr-precheck.yml`)
 

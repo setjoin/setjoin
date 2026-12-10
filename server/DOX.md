@@ -489,11 +489,11 @@ A push to `main` runs CACHE REFRESH ONLY
 coverage, replay or guard job; step summary "cache refresh only, no tests"; not a test pass, the queue already tested it).
 A nightly `schedule` (`30 2 * * *`, main) runs the full lane plus coverage as the backstop (`mode=full`) and skips
 cleanly (`mode=skip`) when main has no commit in the last 26 hours. The rules live in `scripts/ci/lane-job-gate.py` (tests: `python3 scripts/ci/test-lane-job-gate.py`, run by `aggregate` and `pre-ci.sh`). `aggregate` accepts `cache` only on push and
-`full`/`skip` only on schedule, and is red on `merge_group`/`workflow_dispatch` unless `mode=full`. Pull
+`full`/`skip` only on schedule, is red on `workflow_dispatch` unless `mode=full`, and accepts `mode=guards-only` on `merge_group` when no `server/`, `api/`, `sql/`, `contracts/`, `config/`, `scripts/`, `.github/`, `deploy/`, Cargo, or golden files changed. Pull
 requests run only `pr-precheck.yml` (gate job `aggregate` over `light`: `scripts/ci/quick-check.sh`, changed-package
 clippy/`--lib` tests and cheap guards, and `integration`: the `tests/*.rs` targets `scripts/ci/precheck-integration.py`
 selects, run by `server-rust-parallel-lane.sh` with `SERVER_RUST_STAGES=workspace` and `SERVER_RUST_NEXTEST_SELECT`,
-30-minute cap, see `.github/CI-RUNNERS.md`); the ruleset requires `aggregate` on both, so the full lane gates every merge. The concurrency group falls back to `github.ref` (unique per queue entry). `workflow_dispatch` takes `shards` (default 8), `jobs` (4) and the
+30-minute cap, see `.github/CI-RUNNERS.md`); the ruleset requires `aggregate` on both, so the full lane gates every merge. The concurrency group falls back to `github.ref` (unique per queue entry). `workflow_dispatch` takes `shards` (default 16, range 1–16), `jobs` (4) and the
 debug inputs `filter`/`adequacy_only`/`adequacy_entries`, which run one `debug` job and are never a
 lane result. Jobs: `queue` (merge-queue batching decision, head or gone; prints head on every run unless batching is on); `plan` (mode, shard list; debug or full); `build` (one instrumented `cargo nextest archive` of every
 workspace test binary plus the expected test list `nextest list`, saved under `shared-key: lane-coverage`); `roots` (static guards,
