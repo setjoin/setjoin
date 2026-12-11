@@ -23,7 +23,7 @@ async function renderPage() {
 describe('admin mail rules and DLP workflows', () => {
 	beforeEach(() => {
 		resetStores(); vi.clearAllMocks();
-		api.list.mockResolvedValue(listResponse([{ id: 2, name: 'Quarantine secrets', isTransportRule: true, runOn: 'received', priority: 10, enabled: true, conditions: { subject: 'secret' } }]));
+		api.list.mockResolvedValue(listResponse([{ id: 2, name: 'Quarantine secrets', isTransportRule: true, runOn: 'server', priority: 10, enabled: true, conditions: { subject: 'secret' } }]));
 		api.update.mockResolvedValue({}); api.remove.mockResolvedValue({});
 		api.fetch.mockImplementation(async (_path: string, init?: RequestInit) => ({ ok: true, json: async () => init ? [] : [{ name: 'Credit card', regex: '\\d{4}', severity: 'critical', enabled: true }] }));
 	});

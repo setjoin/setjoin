@@ -104,7 +104,7 @@ describe('/settings/rules', () => {
 		api.listRules.mockResolvedValue([{ ...sampleRule, conditions }]);
 		render(RulesPage);
 		await screen.findByText(sampleRule.name);
-		expect(screen.getByText(/OR.*NOT.*5.5/)).toBeInTheDocument();
+		expect(screen.getByText(/OR NOT \(Spam score greater than 5\.5\)/, { selector: '.sj-rules-item__summary' })).toBeInTheDocument();
 		expect(screen.queryByRole('button', { name: 'Edit rule' })).not.toBeInTheDocument();
 		await fireEvent.click(screen.getByRole('switch'));
 		await waitFor(() => expect(api.updateRule).toHaveBeenCalledWith(7, { enabled: false }));

@@ -322,7 +322,7 @@
 						{:else if col.key === 'type'}
 							<Badge variant={r.isTransportRule ? 'accent' : 'info'} label={r.isTransportRule ? 'Transport' : 'Mailbox'} />
 						{:else if col.key === 'runOn'}
-							<Badge variant={r.runOn === 'received' ? 'success' : 'warning'} label={r.runOn} />
+							<Badge variant={r.runOn === 'server' ? 'success' : 'warning'} label={r.runOn} />
 						{:else if col.key === 'priority'}
 							{r.priority}
 						{:else if col.key === 'enabled'}
