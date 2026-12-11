@@ -324,7 +324,17 @@ async fn snapshot(
     action: &str,
     label: &str,
 ) -> Result<Value, BoxError> {
-    let rules:Vec<Value>=c.query("SELECT to_jsonb(r)::text FROM rules r WHERE mailbox_id IN($1,$2) OR mailbox_id IS NULL ORDER BY id",&[&a.mailbox,&b.mailbox]).await?.iter().map(|r|serde_json::from_str(&r.get::<_,String>(0))).collect::<Result<_,_>>()?;
+    // Frozen snapshots include the retired column, which was NULL in every fixture row.
+    let rules = c
+        .query(
+            "SELECT (jsonb_build_object('user_id', NULL) || to_jsonb(r))::text \
+             FROM rules r WHERE mailbox_id IN ($1,$2) OR mailbox_id IS NULL ORDER BY id",
+            &[&a.mailbox, &b.mailbox],
+        )
+        .await?
+        .iter()
+        .map(|r| serde_json::from_str::<Value>(&r.get::<_, String>(0)))
+        .collect::<Result<Vec<_>, _>>()?;
     let state:Vec<Value>=c.query("SELECT jsonb_build_object('mailbox_id',id,'email',jmap_email_state,'tag',jmap_mailbox_state)::text FROM mailboxes WHERE id IN($1,$2) ORDER BY id",&[&a.mailbox,&b.mailbox]).await?.iter().map(|r|serde_json::from_str(&r.get::<_,String>(0))).collect::<Result<_,_>>()?;
     let mut snapshot = json!({"rules":rules,"states":state});
     if action.starts_with("retro-") {

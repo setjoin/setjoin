@@ -197,9 +197,8 @@ SELECT is(
   'scheduled_action_rules_retro with no matching rules emits zero spurious state bumps or journal rows'
 );
 
-INSERT INTO rules (user_id, mailbox_id, name, priority, enabled, run_on, conditions, actions)
+INSERT INTO rules (mailbox_id, name, priority, enabled, run_on, conditions, actions)
 VALUES (
-  (SELECT user_id FROM mailboxes WHERE id = :mb),
   :mb, 'RetroCatRule', 5, TRUE, 'server',
   '[{"field":"subject","op":"equals","value":"Deliver 1"}]'::JSONB,
   '[{"type":"categorize","params":{"category":"Retro"}}]'::JSONB
@@ -435,9 +434,8 @@ SELECT deliver(
   'Discard Subject', NULL, NULL, 'body discard', NULL, 120, FALSE, now(),
   'pass', 'pass', 'pass', 0.0, NULL
 ) AS m_disc \gset
-INSERT INTO rules (user_id, mailbox_id, name, priority, enabled, run_on, conditions, actions)
+INSERT INTO rules (mailbox_id, name, priority, enabled, run_on, conditions, actions)
 VALUES (
-  (SELECT user_id FROM mailboxes WHERE id = :mb),
   :mb, 'DiscardRule', 1, TRUE, 'server',
   '[{"field":"from_addr","op":"equals","value":"discardme@example.com"}]'::JSONB,
   '[{"type":"discard"}]'::JSONB

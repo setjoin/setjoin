@@ -29,9 +29,9 @@ INSERT INTO mailboxes (id, user_id, domain_id, email, display_name, type, is_pri
 
 -- ── Fixture 1: an org-wide transport rule that BCCs an (external) compliance
 -- archive address on any outbound message whose subject contains "Archive". ──
-INSERT INTO rules (mailbox_id, user_id, name, enabled, priority, run_on, is_transport_rule, conditions, actions)
+INSERT INTO rules (mailbox_id, name, enabled, priority, run_on, is_transport_rule, conditions, actions)
 VALUES (
-  NULL, NULL, 'bcc archive', TRUE, 0, 'server', TRUE,
+  NULL, 'bcc archive', TRUE, 0, 'server', TRUE,
   '[{"field":"subject", "op":"contains", "value":"Archive"}]'::JSONB,
   '[{"type":"bcc","params":{"address":"archive@extsro.test"}}]'::JSONB);
 
@@ -57,9 +57,9 @@ SELECT is(
 -- ── Fixture 2: an org-wide transport rule that REDIRECTS (Exchange parity —
 -- replaces, does not notify the original addressee) any outbound message
 -- whose subject contains "RedirectMe" to an external address. ──
-INSERT INTO rules (mailbox_id, user_id, name, enabled, priority, run_on, is_transport_rule, conditions, actions)
+INSERT INTO rules (mailbox_id, name, enabled, priority, run_on, is_transport_rule, conditions, actions)
 VALUES (
-  NULL, NULL, 'redirect to compliance', TRUE, 1, 'server', TRUE,
+  NULL, 'redirect to compliance', TRUE, 1, 'server', TRUE,
   '[{"field":"subject", "op":"contains", "value":"RedirectMe"}]'::JSONB,
   '[{"type":"redirect","params":{"address":"redirect-target@extsro.test"}}]'::JSONB);
 

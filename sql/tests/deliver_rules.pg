@@ -15,9 +15,8 @@ INSERT INTO mailboxes (user_id, domain_id, email, display_name, type, is_primary
           'alice@dr.test', 'Alice', 'personal', TRUE);
 
 -- Server rule: flag any inbound message whose From contains 'vip@'.
-INSERT INTO rules (user_id, mailbox_id, name, enabled, priority, run_on, conditions, actions)
+INSERT INTO rules (mailbox_id, name, enabled, priority, run_on, conditions, actions)
 VALUES (
-  (SELECT id FROM users WHERE email = 'alice@dr.test'),
   (SELECT id FROM mailboxes WHERE email = 'alice@dr.test'),
   'flag VIP', TRUE, 0, 'server',
   '[{"field":"from_addr","op":"contains","value":"vip@"}]'::JSONB,
