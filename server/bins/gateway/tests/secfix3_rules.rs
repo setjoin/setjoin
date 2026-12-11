@@ -27,10 +27,12 @@ async fn actor(
     .await
     .ok_or("verified actor")?)
 }
-fn rule(name: &str) -> setjoin_rules::input::Rule {
-    let mut r: setjoin_rules::input::Rule = serde_json::from_str(&format!(r#"{{"name":"{name}","enabled":true,"priority":1,"runOn":"server","conditions":[],"actions":[{{"type":"mark_read"}}]}}"#)).unwrap();
-    setjoin_rules::input::validate(&mut r, true).unwrap();
-    r
+fn rule(name: &str) -> setjoin_edge_contract::RuleInput {
+    serde_json::from_value(serde_json::json!({
+        "name": name, "enabled": true, "priority": 1, "runOn": "server",
+        "conditions": [], "actions": [{"type": "mark_read"}]
+    }))
+    .unwrap()
 }
 fn op() -> [u8; 16] {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -91,6 +93,22 @@ async fn concurrent_personal_creates_cannot_exceed_the_rule_cap() -> Result<(), 
     let a = fixture::account(&owner, "secfix3-cap").await?;
     let exec = common::patient_exec(db.app.as_deref().unwrap_or(&db.dsn), 8)?
         .with_audit_keys("22".repeat(32), String::new());
+    // The cap belongs to the database. Apply this mutant only to the private test
+    // database and restore the exact reducer definition before fixture cleanup.
+    let original = if setjoin_contracts::mutants::on("rules-cap-count-then-insert") {
+        let sql: String = owner.query_one(
+            "SELECT pg_get_functiondef('public.rule_personal_create(bigint,bigint,text,boolean,integer,text,jsonb,jsonb,boolean)'::regprocedure)",
+            &[],
+        ).await?.get(0);
+        ensure_eq(sql.matches(">= 100 THEN").count(), 1, "cap mutant anchor")?;
+        owner
+            .batch_execute(&sql.replace(">= 100 THEN", ">= 2147483647 THEN"))
+            .await?;
+        Some(sql)
+    } else {
+        None
+    };
+    let cap = setjoin_rules::PERSONAL_RULE_CAP;
     let mut all_ops = Vec::new();
     let result = async {
         let auth = actor(&exec, a.user, serde_json::json!({})).await?;
@@ -100,7 +118,7 @@ async fn concurrent_personal_creates_cannot_exceed_the_rule_cap() -> Result<(), 
             .await
             .map_err(|e| format!("{e:?}"))?;
         let mutate = Arc::new(mb.require_mutate().map_err(|e| format!("{e:?}"))?);
-        let tasks: Vec<_> = (0..130)
+        let tasks: Vec<_> = (0..cap + 30)
             .map(|i| {
                 let (tx, mutate) = (tx.clone(), mutate.clone());
                 let op_id = op();
@@ -133,7 +151,7 @@ async fn concurrent_personal_creates_cannot_exceed_the_rule_cap() -> Result<(), 
         ensure_eq(other, 0, "unexpected non-cap failure on personal_create")?;
         ensure_eq(
             committed_ops.len(),
-            100,
+            cap.try_into()?,
             "personal_create should commit exactly 100 operations",
         )?;
         ensure_eq(
@@ -148,10 +166,10 @@ async fn concurrent_personal_creates_cannot_exceed_the_rule_cap() -> Result<(), 
             )
             .await?
             .get(0);
-        ensure_eq(n, 100, "personal rule cap exceeded or under-filled")?;
+        ensure_eq(n, cap, "personal rule cap exceeded or under-filled")?;
         ensure_eq(
             count_receipts(&owner, "personal.create", &committed_ops).await?,
-            100,
+            cap,
             "expected one operation receipt per committed personal_create",
         )?;
         ensure_eq(
@@ -162,6 +180,15 @@ async fn concurrent_personal_creates_cannot_exceed_the_rule_cap() -> Result<(), 
         Ok::<_, BoxError>(())
     }
     .await;
+    if let Some(original) = original {
+        owner.batch_execute(&original).await?;
+    }
+    owner
+        .execute(
+            "DELETE FROM notify_intents WHERE channel='sync' AND payload=$1",
+            &[&format!("mailbox:{}:0:Rule", a.mailbox)],
+        )
+        .await?;
     if !all_ops.is_empty() {
         owner
             .execute(

@@ -1713,7 +1713,7 @@ Moved verbatim from `server/AGENTS.md` to keep the hot rail concise while preser
 - `crates/domains/user-settings` (`setjoin-user-settings`, #306) — F19 User mail settings and profile: four-slice map (all ON); [contract](crates/domains/user-settings/DOX.md).
 - `crates/domains/conditional-access` (`setjoin-conditional-access`, #313) — F03 Conditional access: two-slice map, policy model, policies; [contract](crates/domains/conditional-access/DOX.md).
 - `crates/protocols/federation` (`setjoin-federation`, #346) — native socket-activated peer protocol and residue reaper; [contract](crates/protocols/federation/DOX.md).
-- `crates/domains/rules` (`setjoin-rules`, #329) — F09 rules and templates; [contract](crates/domains/rules/DOX.md).
+- `crates/domains/rules` (`setjoin-rules`, #329) — F09 EdgeContract rule and template routes, scoped reducers and atomic audit/state; [contract](crates/domains/rules/DOX.md).
 - `crates/protocols/smtp` (`setjoin-smtp`, #348–#351) — native listener, enabled inbound security, mail authentication and outbound delivery; [contract](crates/protocols/smtp/DOX.md).
 - `crates/mime` (`setjoin-mime`, #348) — shared Go-compatible MIME byte parser; [contract](crates/mime/DOX.md).
 - Typed worker error projection: [PG contract](crates/pg/DOX.md#typed-worker-query-failures-348).

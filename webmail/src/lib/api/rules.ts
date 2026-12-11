@@ -7,31 +7,14 @@
 import { createEdgeClient, toEdgeProblemError, type components } from '$lib/edge/client';
 import { problemDetail } from '$lib/errors';
 
-/** A simple rule-engine condition (mirrors eval_condition in rule_engine.sql). */
-export type RuleCondition = components['schemas']['Rules.RuleCondition'];
-
-/** A rule-engine action (mirrors apply_action in rule_engine.sql). */
+export type RuleCondition = components['schemas']['Rules.RuleConditionLeaf'];
+export type RuleConditionNode = components['schemas']['Rules.RuleConditionNode'];
+export type RuleConditionProgram = components['schemas']['Rules.RuleConditionProgram'];
 export type RuleAction = components['schemas']['Rules.RuleAction'];
-
 export type RunOn = components['schemas']['Rules.RunOn'];
-
-type WireUserRule = components['schemas']['Rules.UserRule'];
-
-export interface UserRule extends Omit<WireUserRule, 'conditions' | 'actions'> {
-	conditions: RuleCondition[];
-	actions: RuleAction[];
-}
-
-/** The write shape the server accepts (mailboxId + isTransportRule are ignored server-side). */
-export interface RuleInput {
-	name: string;
-	enabled: boolean;
-	priority: number;
-	runOn: RunOn;
-	conditions: RuleCondition[];
-	actions: RuleAction[];
-	stopProcessing: boolean;
-}
+export type UserRule = components['schemas']['Rules.UserRule'];
+export type RuleInput = components['schemas']['Rules.RuleInput'];
+export type RuleUpdateInput = components['schemas']['Rules.RuleUpdateInput'];
 
 /** How far back an "apply to existing mail" sweep reaches. */
 export type RetroWindow = components['schemas']['Rules.RetroWindow'];
@@ -49,14 +32,6 @@ function ruleFailure(error: unknown, response: Response): Error {
 	return toEdgeProblemError(error, response, `Rule request failed (${response.status})`);
 }
 
-function normalizeRule(rule: WireUserRule): UserRule {
-	return {
-		...rule,
-		conditions: rule.conditions ?? [],
-		actions: rule.actions ?? []
-	};
-}
-
 export async function listRules(signal?: AbortSignal): Promise<UserRule[]> {
 	// -list suffix: the SPA page is at /settings/rules, so the GET list API must use a
 	// disjoint path or it shadows the SPA on deep-link/refresh.
@@ -66,7 +41,7 @@ export async function listRules(signal?: AbortSignal): Promise<UserRule[]> {
 	if (!response.ok || error !== undefined || data === undefined) {
 		throw ruleFailure(error, response);
 	}
-	return data.map(normalizeRule);
+	return data;
 }
 
 export async function createRule(input: RuleInput): Promise<number> {
@@ -79,7 +54,7 @@ export async function createRule(input: RuleInput): Promise<number> {
 	return data.id;
 }
 
-export async function updateRule(id: number, input: Omit<RuleInput, 'actions' | 'conditions'> & Partial<Pick<RuleInput, 'actions' | 'conditions'>>): Promise<void> {
+export async function updateRule(id: number, input: RuleUpdateInput): Promise<void> {
 	const { error, response } = await rulesEdgeClient.PUT('/api/settings/rules/{id}', {
 		params: { path: { id } },
 		body: input

@@ -529,8 +529,10 @@ mailbox-scoped `size_bytes` update) before `jmap_email_submission_set`. Go
 error-branch reachability is recorded in the
 [JMAP harness](../../tests/conformance/jmap/README.md).
 
-F09 Rules (#329): `src/rules.rs` mounts rules and template handlers at `/api`;
-[family contract](../../crates/domains/rules/DOX.md), oracle target `rules`.
+F09 Rules (#329, #833) mounts 22 EdgeContract operations through the native
+route catalog. The gateway applies write-body limits and RFC 9457 responses.
+The sync hub delivers Rule wakeups to primary mailbox owners.
+[Family contract](../../crates/domains/rules/DOX.md).
 
 Federation whole-listener swap (#347): `main.rs` starts the native inherited
 `federation` socket, product-feature snapshot, admitted Chat typing producer,

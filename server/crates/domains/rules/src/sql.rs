@@ -90,31 +90,11 @@ pub const PERSONAL_LIST: SqlContract = SqlContract {
     audit: SqlAuditPosture::Standard,
 };
 
-pub const PERSONAL_COUNT: SqlContract = SqlContract {
-    id: "rules.personal_count",
-    domain: "rules",
-    sql: "SELECT count(*) FROM rules WHERE mailbox_id=$1",
-    params: &[Type::INT8],
-    columns: &[ColumnSpec::unnamed(Type::INT8)],
-    scope: SqlScope::MailboxReadOnly,
-    rls_check: RlsCheck::PrepareAndExplain,
-    audit: SqlAuditPosture::Standard,
-};
-
 pub const PERSONAL_CREATE: SqlContract = SqlContract {
     id: "rules.personal_create",
     domain: "rules",
-    sql: "INSERT INTO rules(mailbox_id,name,enabled,priority,run_on,is_transport_rule,conditions,actions,stop_processing) VALUES($1,$2,$3,$4::bigint::int,$5,FALSE,$6::text::jsonb,$7::text::jsonb,$8) RETURNING id::text",
-    params: &[
-        Type::INT8,
-        Type::TEXT,
-        Type::BOOL,
-        Type::INT8,
-        Type::TEXT,
-        Type::TEXT,
-        Type::TEXT,
-        Type::BOOL,
-    ],
+    sql: "SELECT public.rule_personal_create($1,$2,$3,$4,$5,$6,$7::text::jsonb,$8::text::jsonb,$9)::text",
+    params: &[Type::INT8, Type::INT8, Type::TEXT, Type::BOOL, Type::INT4, Type::TEXT, Type::TEXT, Type::TEXT, Type::BOOL],
     columns: &[ColumnSpec::unnamed(Type::TEXT)],
     scope: SqlScope::MailboxReadWrite,
     rls_check: RlsCheck::PrepareAndExplain,
@@ -124,18 +104,8 @@ pub const PERSONAL_CREATE: SqlContract = SqlContract {
 pub const PERSONAL_UPDATE: SqlContract = SqlContract {
     id: "rules.personal_update",
     domain: "rules",
-    sql: "WITH changed AS(UPDATE rules SET name=COALESCE(NULLIF($3,''),name),enabled=$4,priority=$5::bigint::int,run_on=$6,conditions=COALESCE($7::text::jsonb,conditions),actions=COALESCE($8::text::jsonb,actions),stop_processing=$9,updated_at=now() WHERE id=$1 AND mailbox_id IN(SELECT id FROM mailboxes WHERE user_id=$2) AND is_transport_rule=FALSE RETURNING id) SELECT EXISTS(SELECT 1 FROM changed)::text",
-    params: &[
-        Type::INT8,
-        Type::INT8,
-        Type::TEXT,
-        Type::BOOL,
-        Type::INT8,
-        Type::TEXT,
-        Type::TEXT,
-        Type::TEXT,
-        Type::BOOL,
-    ],
+    sql: "SELECT public.rule_personal_update($1,$2,$3,$4,$5,$6,$7,$8::text::jsonb,$9::text::jsonb,$10)::text",
+    params: &[Type::INT8, Type::INT8, Type::INT8, Type::TEXT, Type::BOOL, Type::INT4, Type::TEXT, Type::TEXT, Type::TEXT, Type::BOOL],
     columns: &[ColumnSpec::unnamed(Type::TEXT)],
     scope: SqlScope::MailboxReadWrite,
     rls_check: RlsCheck::PrepareAndExplain,
@@ -145,8 +115,8 @@ pub const PERSONAL_UPDATE: SqlContract = SqlContract {
 pub const PERSONAL_DELETE: SqlContract = SqlContract {
     id: "rules.personal_delete",
     domain: "rules",
-    sql: "WITH changed AS(DELETE FROM rules WHERE id=$1 AND mailbox_id IN(SELECT id FROM mailboxes WHERE user_id=$2) AND is_transport_rule=FALSE RETURNING id) SELECT EXISTS(SELECT 1 FROM changed)::text",
-    params: &[Type::INT8, Type::INT8],
+    sql: "SELECT public.rule_personal_delete($1,$2,$3)::text",
+    params: &[Type::INT8, Type::INT8, Type::INT8],
     columns: &[ColumnSpec::unnamed(Type::TEXT)],
     scope: SqlScope::MailboxReadWrite,
     rls_check: RlsCheck::PrepareAndExplain,
@@ -231,17 +201,6 @@ pub const ADMIN_GET: SqlContract = SqlContract {
     audit: SqlAuditPosture::Standard,
 };
 
-pub const MAILBOX_EXISTS: SqlContract = SqlContract {
-    id: "rules.mailbox_exists",
-    domain: "rules",
-    sql: "SELECT EXISTS(SELECT 1 FROM mailboxes WHERE id=$1)",
-    params: &[Type::INT8],
-    columns: &[ColumnSpec::unnamed(Type::BOOL)],
-    scope: SqlScope::AdminRead,
-    rls_check: RlsCheck::PrepareAndExplain,
-    audit: SqlAuditPosture::Standard,
-};
-
 pub const ADMIN_FORWARDING_LIST: SqlContract = SqlContract {
     id: "rules.admin_forwarding_list",
     domain: "rules",
@@ -274,13 +233,14 @@ pub const ADMIN_FORWARDING_SAVE: SqlContract = SqlContract {
 pub const ADMIN_CREATE: SqlContract = SqlContract {
     id: "rules.admin_create",
     domain: "rules",
-    sql: "SELECT rule_config_create($1,$2,$3,$4,$5::bigint::int,$6,$7,$8::text::jsonb,$9::text::jsonb,$10)::text",
+    sql:
+        "SELECT rule_config_create($1,$2,$3,$4,$5,$6,$7,$8::text::jsonb,$9::text::jsonb,$10)::text",
     params: &[
         Type::INT8,
         Type::INT8,
         Type::TEXT,
         Type::BOOL,
-        Type::INT8,
+        Type::INT4,
         Type::TEXT,
         Type::BOOL,
         Type::TEXT,
@@ -296,20 +256,8 @@ pub const ADMIN_CREATE: SqlContract = SqlContract {
 pub const ADMIN_UPDATE: SqlContract = SqlContract {
     id: "rules.admin_update",
     domain: "rules",
-    sql: "SELECT rule_config_update($1,$2,$3,$4,$5,$6::bigint::int,$7,$8,$9::text::jsonb,$10::text::jsonb,$11)::text",
-    params: &[
-        Type::INT8,
-        Type::INT8,
-        Type::INT8,
-        Type::TEXT,
-        Type::BOOL,
-        Type::INT8,
-        Type::TEXT,
-        Type::BOOL,
-        Type::TEXT,
-        Type::TEXT,
-        Type::BOOL,
-    ],
+    sql: "SELECT rule_config_update($1,$2,$3,$4,$5,$6,$7,$8,$9::text::jsonb,$10::text::jsonb,$11)::text",
+    params: &[Type::INT8, Type::INT8, Type::INT8, Type::TEXT, Type::BOOL, Type::INT4, Type::TEXT, Type::BOOL, Type::TEXT, Type::TEXT, Type::BOOL],
     columns: &[ColumnSpec::unnamed(Type::TEXT)],
     scope: SqlScope::AdminWrite,
     rls_check: RlsCheck::PrepareAndExplain,
@@ -445,53 +393,34 @@ pub const TEMPLATE_LOAD_USER: SqlContract = SqlContract {
 pub const TEMPLATE_CREATE: SqlContract = SqlContract {
     id: "rules.template_create",
     domain: "rules",
-    sql: "INSERT INTO rule_templates(name,description,category,conditions,actions,parameters,enabled,sort_order) VALUES($1,$2,$3,$4::text::jsonb,$5::text::jsonb,$6::text::jsonb,$7,$8::bigint::int) RETURNING id::text",
-    params: &[
-        Type::TEXT,
-        Type::TEXT,
-        Type::TEXT,
-        Type::TEXT,
-        Type::TEXT,
-        Type::TEXT,
-        Type::BOOL,
-        Type::INT8,
-    ],
+    sql: "SELECT public.rule_template_create($1,$2,$3,$4,$5::text::jsonb,$6::text::jsonb,$7::text::jsonb,$8,$9)::text",
+    params: &[Type::INT8, Type::TEXT, Type::TEXT, Type::TEXT, Type::TEXT, Type::TEXT, Type::TEXT, Type::BOOL, Type::INT4],
     columns: &[ColumnSpec::unnamed(Type::TEXT)],
-    scope: SqlScope::UserScoped,
+    scope: SqlScope::AdminWrite,
     rls_check: RlsCheck::PrepareAndExplain,
-    audit: SqlAuditPosture::Standard,
+    audit: SqlAuditPosture::ReducerWritesCoreAudit,
 };
 
 pub const TEMPLATE_UPDATE: SqlContract = SqlContract {
     id: "rules.template_update",
     domain: "rules",
-    sql: "WITH changed AS(UPDATE rule_templates SET name=CASE WHEN is_system THEN name ELSE COALESCE(NULLIF($2,''),name) END,description=CASE WHEN is_system THEN description ELSE COALESCE($3,description) END,category=CASE WHEN is_system THEN category ELSE COALESCE(NULLIF($4,''),category) END,conditions=CASE WHEN is_system THEN conditions ELSE COALESCE($5::text::jsonb,conditions) END,actions=CASE WHEN is_system THEN actions ELSE COALESCE($6::text::jsonb,actions) END,parameters=CASE WHEN is_system THEN parameters ELSE COALESCE($7::text::jsonb,parameters) END,enabled=COALESCE($8,enabled),sort_order=COALESCE($9::bigint::int,sort_order),updated_at=now() WHERE id=$1 RETURNING id) SELECT EXISTS(SELECT 1 FROM changed)::text",
-    params: &[
-        Type::INT8,
-        Type::TEXT,
-        Type::TEXT,
-        Type::TEXT,
-        Type::TEXT,
-        Type::TEXT,
-        Type::TEXT,
-        Type::BOOL,
-        Type::INT8,
-    ],
+    sql: "SELECT public.rule_template_update($1,$2,$3,$4,$5,$6,$7::text::jsonb,$8::text::jsonb,$9::text::jsonb,$10,$11)::text",
+    params: &[Type::INT8, Type::INT8, Type::TEXT, Type::TEXT, Type::BOOL, Type::TEXT, Type::TEXT, Type::TEXT, Type::TEXT, Type::BOOL, Type::INT4],
     columns: &[ColumnSpec::unnamed(Type::TEXT)],
-    scope: SqlScope::UserScoped,
+    scope: SqlScope::AdminWrite,
     rls_check: RlsCheck::PrepareAndExplain,
-    audit: SqlAuditPosture::Standard,
+    audit: SqlAuditPosture::ReducerWritesCoreAudit,
 };
 
 pub const TEMPLATE_DELETE: SqlContract = SqlContract {
     id: "rules.template_delete",
     domain: "rules",
-    sql: "WITH changed AS(DELETE FROM rule_templates WHERE id=$1 AND NOT is_system RETURNING id) SELECT EXISTS(SELECT 1 FROM changed)::text",
-    params: &[Type::INT8],
+    sql: "SELECT public.rule_template_delete($1,$2)::text",
+    params: &[Type::INT8, Type::INT8],
     columns: &[ColumnSpec::unnamed(Type::TEXT)],
-    scope: SqlScope::UserScoped,
+    scope: SqlScope::AdminWrite,
     rls_check: RlsCheck::PrepareAndExplain,
-    audit: SqlAuditPosture::Standard,
+    audit: SqlAuditPosture::ReducerWritesCoreAudit,
 };
 
 pub const TEMPLATE_VISIBILITY_LIST: SqlContract = SqlContract {
@@ -508,26 +437,15 @@ pub const TEMPLATE_VISIBILITY_LIST: SqlContract = SqlContract {
     audit: SqlAuditPosture::Standard,
 };
 
-pub const TEMPLATE_VISIBILITY_HIDE: SqlContract = SqlContract {
-    id: "rules.template_visibility_hide",
+pub const TEMPLATE_VISIBILITY_SET: SqlContract = SqlContract {
+    id: "rules.template_visibility_set",
     domain: "rules",
-    sql: "INSERT INTO rule_template_visibility(template_id,user_id,hidden) VALUES($1,$2,TRUE) ON CONFLICT(template_id,COALESCE(user_id,-1)) DO UPDATE SET hidden=TRUE RETURNING 'true'::text",
-    params: &[Type::INT8, Type::INT8],
+    sql: "SELECT public.rule_template_visibility_set($1,$2,$3,$4)::text",
+    params: &[Type::INT8, Type::INT8, Type::INT8, Type::BOOL],
     columns: &[ColumnSpec::unnamed(Type::TEXT)],
-    scope: SqlScope::UserScoped,
+    scope: SqlScope::AdminWrite,
     rls_check: RlsCheck::PrepareAndExplain,
-    audit: SqlAuditPosture::Standard,
-};
-
-pub const TEMPLATE_VISIBILITY_SHOW: SqlContract = SqlContract {
-    id: "rules.template_visibility_show",
-    domain: "rules",
-    sql: "WITH changed AS(DELETE FROM rule_template_visibility WHERE template_id=$1 AND user_id IS NOT DISTINCT FROM $2 RETURNING template_id) SELECT 'true'::text",
-    params: &[Type::INT8, Type::INT8],
-    columns: &[ColumnSpec::unnamed(Type::TEXT)],
-    scope: SqlScope::UserScoped,
-    rls_check: RlsCheck::PrepareAndExplain,
-    audit: SqlAuditPosture::Standard,
+    audit: SqlAuditPosture::ReducerWritesCoreAudit,
 };
 
 pub const TEMPLATE_INSTANTIATE: SqlContract = SqlContract {
@@ -545,7 +463,6 @@ pub const TEMPLATE_INSTANTIATE: SqlContract = SqlContract {
 pub const SQL_CONTRACTS: &[SqlContract] = &[
     LOCK_MAILBOX,
     PERSONAL_LIST,
-    PERSONAL_COUNT,
     PERSONAL_CREATE,
     PERSONAL_UPDATE,
     PERSONAL_DELETE,
@@ -555,7 +472,6 @@ pub const SQL_CONTRACTS: &[SqlContract] = &[
     ADMIN_LIST_BY_MAILBOX,
     ADMIN_LIST_ALL,
     ADMIN_GET,
-    MAILBOX_EXISTS,
     ADMIN_CREATE,
     ADMIN_FORWARDING_LIST,
     ADMIN_FORWARDING_SAVE,
@@ -573,7 +489,6 @@ pub const SQL_CONTRACTS: &[SqlContract] = &[
     TEMPLATE_UPDATE,
     TEMPLATE_DELETE,
     TEMPLATE_VISIBILITY_LIST,
-    TEMPLATE_VISIBILITY_HIDE,
-    TEMPLATE_VISIBILITY_SHOW,
+    TEMPLATE_VISIBILITY_SET,
     TEMPLATE_INSTANTIATE,
 ];

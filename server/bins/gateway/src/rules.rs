@@ -1,856 +1,754 @@
-//! F09 transport and admission; business operations live in setjoin-rules.
+//! Family 9 EdgeContract transport and admission. Reducers own rule mutations.
 use crate::{Body, BoxFuture, Intercept, RequestContext};
-use hyper::{Method, Request, Response};
-use setjoin_authz::token::KeySource;
-use setjoin_pg::{AppPool, WorkerPool};
-use std::sync::Arc;
+use hyper::{Method, Request, Response, StatusCode};
+use setjoin_authz::{
+    principals::{AdminPermissionProof, MutateCapability, TxFactory, UserPrincipal},
+    token::KeySource,
+    AuthContext, Authorized,
+};
+use setjoin_edge_contract::{
+    generated::{
+        AdminRuleInput, AdminRuleUpdateInput, ApplyRetroRequest, ApplyRetroResult,
+        CreateRuleResponse, ForwardingCreate, ForwardingEdit, InstantiatedRuleResponse,
+        RetroWindowInput, RuleInput, RuleTemplateInput, RuleTemplateUpdateInput,
+        RuleTemplateVisibilityInput, RuleUpdateInput, TemplateBindings,
+    },
+    routes::{match_score, rule_registrations},
+};
+use setjoin_pg::{AppPool, CommandOutcome, Rejection, StatementFailure, WorkerPool};
+use setjoin_rules::{authority, input, templates, CappedError};
+use std::{collections::BTreeMap, sync::Arc};
+
+const BODY_CAP: usize = 64 << 10;
 
 pub struct RulesRoute<K: KeySource + 'static> {
     pub exec: AppPool,
     pub worker: WorkerPool,
     pub keys: Arc<K>,
     pub issuer: String,
-    pub tx_factory: setjoin_authz::principals::TxFactory,
+    pub tx_factory: TxFactory,
+}
+
+fn registered_path(r: &Request<Body>) -> Option<&'static str> {
+    let external = r.uri().path().strip_prefix("/api")?;
+    rule_registrations()
+        .filter_map(|(method, path)| {
+            match_score(method, path, r.method().as_str(), external).map(|score| (score, path))
+        })
+        .max_by(|(left, _), (right, _)| left.cmp(right))
+        .map(|(_, path)| path)
 }
 
 impl<K: KeySource + 'static> Intercept for RulesRoute<K> {
     fn requires_session(&self, _req: &Request<Body>) -> bool {
         true
     }
+
     fn matches(&self, r: &Request<Body>) -> bool {
-        let method = if *r.method() == Method::HEAD {
-            "GET"
-        } else {
-            r.method().as_str()
-        };
-        [
-            ("GET", "/api/settings/rules-list"),
-            ("POST", "/api/settings/rules"),
-            ("PUT", "/api/settings/rules/{id}"),
-            ("DELETE", "/api/settings/rules/{id}"),
-            ("POST", "/api/settings/rules/{id}/apply"),
-            ("GET", "/api/settings/rules/apply/{actionId}"),
-            ("GET", "/api/admin/rules"),
-            ("GET", "/api/admin/rules/{id}"),
-            ("POST", "/api/admin/rules"),
-            ("PUT", "/api/admin/rules/{id}"),
-            ("PATCH", "/api/admin/rules/{id}"),
-            ("DELETE", "/api/admin/rules/{id}"),
-            ("POST", "/api/admin/rules/{id}/test"),
-            ("GET", "/api/admin/rule-templates"),
-            ("GET", "/api/admin/rule-templates/{id}"),
-            ("GET", "/api/admin/rule-templates/{id}/resolve"),
-            ("POST", "/api/admin/rule-templates"),
-            ("PUT", "/api/admin/rule-templates/{id}"),
-            ("DELETE", "/api/admin/rule-templates/{id}"),
-            ("GET", "/api/admin/rule-templates/{id}/visibility"),
-            ("POST", "/api/admin/rule-templates/{id}/visibility"),
-            ("GET", "/api/settings/rule-templates"),
-        ]
-        .iter()
-        .any(|(m, p)| method == *m && crate::inventory::path_score(p, r.uri().path()).is_some())
+        registered_path(r).is_some()
     }
+
     fn admits_member(&self, h: hyper::HeaderMap, s: &'static str) -> BoxFuture<bool> {
-        let (e, k, i) = (self.exec.clone(), self.keys.clone(), self.issuer.clone());
+        let (exec, keys, issuer) = (self.exec.clone(), self.keys.clone(), self.issuer.clone());
         Box::pin(async move {
-            setjoin_authz::authorize_request(&e, &k, &i, &h, s)
+            setjoin_authz::authorize_request(&exec, &keys, &issuer, &h, s)
                 .await
                 .is_some()
         })
     }
-    fn handle(&self, mut r: Request<Body>, c: RequestContext) -> BoxFuture<Response<Body>> {
-        let (e, _w, k, i, tx) = (
+
+    fn handle(&self, r: Request<Body>, context: RequestContext) -> BoxFuture<Response<Body>> {
+        let (exec, keys, issuer, tx) = (
             self.exec.clone(),
-            self.worker.clone(),
             self.keys.clone(),
             self.issuer.clone(),
             self.tx_factory.clone(),
         );
         Box::pin(async move {
-            let external_path = decoded(r.uri().path());
-            // Shared admission still defers security shapes owned by #420/#405.
-            let verdict = crate::deny::admit(&e, &k, &i, &r, crate::deny::Scope::Member).await;
+            let verdict =
+                crate::deny::admit(&exec, &keys, &issuer, &r, crate::deny::Scope::Member).await;
             let auth = match verdict {
                 Ok(auth) => auth,
-                Err(refusal) => return crate::deny::answer(refusal, r, &c).await,
+                // Shared admission owns authentication challenges and the guest route belt.
+                Err(refusal) => return crate::deny::answer(refusal, r, &context).await,
             };
             let Some(op) = crate::jmap::random() else {
-                return crate::mailboxes::bare(503, "service unavailable", &c, "");
+                return typed(
+                    &r,
+                    &context,
+                    "",
+                    503,
+                    "service-unavailable",
+                    "service unavailable",
+                    None,
+                );
             };
             let id = crate::jmap::reply::request_id(r.headers().get("x-request-id"), op);
-            let client_ip = c.identity.client_ip.to_string();
-            let Ok(user) = tx.mint_user_from_authorized(&auth, &client_ip).await else {
-                return crate::mailboxes::bare(500, "database error", &c, &id);
+            let mut request = RuleRequest {
+                r,
+                context,
+                id,
+                op,
+                tx,
             };
-            if external_path.as_str() == "/api/settings/rule-templates" {
-                return match setjoin_rules::templates::list(
-                    &tx,
-                    &user,
-                    auth.context().signed_admin(),
-                )
-                .await
-                {
-                    Ok(body) => reply(body, 200, &c, &id),
-                    Err(_) => crate::mailboxes::bare(500, "database error", &c, &id),
-                };
-            }
-            if external_path.as_str().starts_with("/api/admin/") {
-                let required: &[&str] = if matches!(*r.method(), Method::GET | Method::HEAD)
-                    || external_path.as_str().ends_with("/test")
-                {
-                    &setjoin_rules::authority::MAIL_CONSOLE
-                } else {
-                    &setjoin_rules::authority::PIPELINE
-                };
-                let authority =
-                    match setjoin_rules::authority::resolve(&tx, &user, auth.context()).await {
-                        Ok(v) => v,
-                        // Owner-approved security fix 2026-11-05 (#484): a failed authority
-                        // lookup drops the signed grants (fail closed) instead of keeping them.
-                        Err(_) => setjoin_rules::authority::lookup_failed(auth.context()),
-                    };
-                let path = external_path
-                    .as_str()
-                    .strip_prefix("/api")
-                    .unwrap_or(external_path.as_str());
-                if !authority.allows(required) {
-                    setjoin_rules::authority::denied(
-                        &tx,
-                        &user,
-                        auth.context().email(),
-                        path,
-                        &required.join("|"),
-                        op,
-                    )
-                    .await;
-                    return crate::mailboxes::bare(403, "Forbidden", &c, &id);
-                }
-                if let Some(domain) = authority
-                    .domain
-                    .filter(|_| external_path.as_str().starts_with("/api/admin/rules"))
-                {
-                    setjoin_rules::authority::denied(
-                        &tx,
-                        &user,
-                        auth.context().email(),
-                        path,
-                        &format!(
-                            "org-wide-only surface (domain-scoped principal; domain={domain})"
-                        ),
-                        op,
-                    )
-                    .await;
-                    return crate::mailboxes::bare(403, "Forbidden", &c, &id);
-                }
-                if external_path
-                    .as_str()
-                    .starts_with("/api/admin/rule-templates/")
-                    && external_path.as_str().ends_with("/visibility")
-                {
-                    let Some(target) = numeric_target(&r) else {
-                        return crate::mailboxes::bare(400, "invalid template id", &c, &id);
-                    };
-                    if *r.method() == Method::POST {
-                        let Some(body) =
-                            decode::<setjoin_rules::input::Visibility>(&mut r, usize::MAX).await
-                        else {
-                            return crate::mailboxes::bare(400, "invalid JSON", &c, &id);
-                        };
-                        return match setjoin_rules::templates::set_visibility(
-                            &tx, &user, target, &body, op,
-                        )
-                        .await
-                        {
-                            setjoin_pg::CommandOutcome::Committed(_) => {
-                                reply(String::new(), 204, &c, &id)
-                            }
-                            setjoin_pg::CommandOutcome::Unknown { operation } => {
-                                crate::mailboxes::unknown_outcome(operation, &c, &id)
-                            }
-                            _ => crate::mailboxes::bare(500, "database error", &c, &id),
-                        };
-                    }
-                    return match setjoin_rules::templates::visibility(&tx, &user, target).await {
-                        Ok(body) => reply(body, 200, &c, &id),
-                        Err(_) => crate::mailboxes::bare(500, "database error", &c, &id),
-                    };
-                }
-                if external_path
-                    .as_str()
-                    .starts_with("/api/admin/rule-templates/")
-                    && external_path.as_str().ends_with("/resolve")
-                {
-                    let Some(target) = numeric_target(&r) else {
-                        return crate::mailboxes::bare(400, "invalid template id", &c, &id);
-                    };
-                    return match setjoin_rules::templates::resolve(&tx, &user, target).await {
-                        Ok(Some(body)) => reply(body, 200, &c, &id),
-                        _ => crate::mailboxes::bare(404, "template not found", &c, &id),
-                    };
-                }
-                if crate::inventory::path_score("/api/admin/rule-templates/{id}", r.uri().path())
-                    .is_some()
-                {
-                    let Some(target) = numeric_target(&r) else {
-                        return crate::mailboxes::bare(400, "invalid template id", &c, &id);
-                    };
-                    if *r.method() == Method::DELETE {
-                        return match setjoin_rules::templates::delete(&tx, &user, target, op).await
-                        {
-                            setjoin_pg::CommandOutcome::Committed(v) if v == "true" => {
-                                reply(String::new(), 204, &c, &id)
-                            }
-                            setjoin_pg::CommandOutcome::Committed(_) => crate::mailboxes::bare(
-                                403,
-                                "cannot delete system template or template not found",
-                                &c,
-                                &id,
-                            ),
-                            setjoin_pg::CommandOutcome::Unknown { operation } => {
-                                crate::mailboxes::unknown_outcome(operation, &c, &id)
-                            }
-                            _ => crate::mailboxes::bare(500, "database error", &c, &id),
-                        };
-                    }
-                    if *r.method() == Method::PUT {
-                        let Some(body) =
-                            decode::<setjoin_rules::input::Template>(&mut r, usize::MAX).await
-                        else {
-                            return crate::mailboxes::bare(400, "invalid JSON", &c, &id);
-                        };
-                        return match setjoin_rules::templates::update(&tx, &user, target, &body, op)
-                            .await
-                        {
-                            setjoin_pg::CommandOutcome::Committed(v) if v == "true" => {
-                                reply(String::new(), 204, &c, &id)
-                            }
-                            setjoin_pg::CommandOutcome::Committed(_) => {
-                                crate::mailboxes::bare(404, "template not found", &c, &id)
-                            }
-                            setjoin_pg::CommandOutcome::Unknown { operation } => {
-                                crate::mailboxes::unknown_outcome(operation, &c, &id)
-                            }
-                            _ => crate::mailboxes::bare(500, "database error", &c, &id),
-                        };
-                    }
-                    return match setjoin_rules::templates::get(&tx, &user, target).await {
-                        Ok(Some(body)) => reply(body, 200, &c, &id),
-                        _ => crate::mailboxes::bare(404, "template not found", &c, &id),
-                    };
-                }
-                if external_path.as_str() == "/api/admin/rule-templates" {
-                    if *r.method() == Method::POST {
-                        let Some(body) =
-                            decode::<setjoin_rules::input::Template>(&mut r, usize::MAX).await
-                        else {
-                            return crate::mailboxes::bare(400, "invalid JSON", &c, &id);
-                        };
-                        return match setjoin_rules::templates::create(&tx, &user, &body, op).await {
-                            setjoin_pg::CommandOutcome::Committed(v) => {
-                                reply(format!("{{\"id\":{v}}}\n"), 201, &c, &id)
-                            }
-                            setjoin_pg::CommandOutcome::Unknown { operation } => {
-                                crate::mailboxes::unknown_outcome(operation, &c, &id)
-                            }
-                            _ => crate::mailboxes::bare(500, "database error", &c, &id),
-                        };
-                    }
-                    return match setjoin_rules::templates::list(
-                        &tx,
-                        &user,
-                        auth.context().signed_admin(),
-                    )
-                    .await
-                    {
-                        Ok(body) => reply(body, 200, &c, &id),
-                        Err(_) => crate::mailboxes::bare(500, "database error", &c, &id),
-                    };
-                }
-                let matched_perm = authority
-                    .first_matching(required)
-                    .unwrap_or("mail.pipeline");
-                let Ok(admin_principal) = tx.mint_admin_from_authorized(&auth, &client_ip).await
-                else {
-                    return crate::mailboxes::bare(403, "Forbidden", &c, &id);
-                };
-                let forwarding_mode = crate::admin_identity_input::query(r.uri(), "forwarding");
-                let create_forward = *r.method() == Method::POST
-                    && external_path == "/api/admin/rules"
-                    && forwarding_mode.is_some();
-                if create_forward || *r.method() == Method::PATCH {
-                    let Ok(proof) = admin_principal
-                        .require_global_permission(&setjoin_rules::authority::PIPELINE)
-                    else {
-                        setjoin_rules::authority::denied(
-                            &tx,
-                            &user,
-                            auth.context().email(),
-                            path,
-                            "unrestricted mail.pipeline required",
-                            op,
-                        )
-                        .await;
-                        return crate::mailboxes::bare(403, "Forbidden", &c, &id);
-                    };
-                    if auth.context().mailbox_id() <= 0 {
-                        return crate::mailboxes::bare(403, "primary mailbox required", &c, &id);
-                    }
-                    if (create_forward && forwarding_mode.as_deref() != Some("1"))
-                        || crate::admin_identity_input::query(r.uri(), "from_template").is_some()
-                    {
-                        return crate::mailboxes::bare(400, "invalid forwarding mode", &c, &id);
-                    }
-                    let bytes = match crate::caldav::read_body(&mut r, 64 << 10).await {
-                        Ok(v) => v,
-                        Err(status) => {
-                            return crate::mailboxes::bare(status, "invalid request body", &c, &id)
-                        }
-                    };
-                    let (edit, address, keep) = if create_forward {
-                        let Ok(form) = serde_json::from_slice::<ForwardingCreate>(&bytes) else {
-                            return crate::mailboxes::bare(400, "invalid forwarding form", &c, &id);
-                        };
-                        (None, form.address, form.keep_original)
-                    } else {
-                        let Some(target) = numeric_target(&r).filter(|n| *n > 0) else {
-                            return crate::mailboxes::bare(400, "invalid rule id", &c, &id);
-                        };
-                        let Ok(form) = serde_json::from_slice::<ForwardingEdit>(&bytes) else {
-                            return crate::mailboxes::bare(400, "invalid forwarding form", &c, &id);
-                        };
-                        (
-                            Some((
-                                target,
-                                serde_json::Value::Array(form.observed_actions).to_string(),
-                            )),
-                            form.address,
-                            form.keep_original,
-                        )
-                    };
-                    let target = edit.as_ref().map(|(id, _)| *id);
-                    use setjoin_pg::CommandOutcome;
-                    return match setjoin_rules::admin_forwarding_save(
-                        &tx,
-                        &proof,
-                        auth.context().mailbox_id(),
-                        edit,
-                        &address,
-                        keep,
-                        op,
-                    )
-                    .await
-                    {
-                        CommandOutcome::Committed(v) => match v.as_str() {
-                            "invalid" => crate::mailboxes::bare(
-                                400,
-                                "invalid forwarding destination",
-                                &c,
-                                &id,
-                            ),
-                            "missing" => {
-                                crate::mailboxes::bare(404, "mailbox or rule not found", &c, &id)
-                            }
-                            "conflict" => {
-                                crate::mailboxes::bare(409, "forwarding rule changed", &c, &id)
-                            }
-                            _ => match v.parse::<i64>() {
-                                Ok(n) if create_forward => {
-                                    reply(format!("{{\"id\":{n}}}\n"), 201, &c, &id)
-                                }
-                                Ok(n) if Some(n) == target => reply(String::new(), 204, &c, &id),
-                                _ => crate::mailboxes::bare(500, "invalid writer result", &c, &id),
-                            },
-                        },
-                        CommandOutcome::Unknown { operation } => {
-                            crate::mailboxes::unknown_outcome(operation, &c, &id)
-                        }
-                        _ => crate::mailboxes::bare(500, "database error", &c, &id),
-                    };
-                }
-                let Ok(proof) = admin_principal.require_permission(matched_perm) else {
-                    return crate::mailboxes::bare(403, "Forbidden", &c, &id);
-                };
-                if *r.method() == Method::POST && external_path.as_str() == "/api/admin/rules" {
-                    if let Some(value) =
-                        crate::admin_identity_input::query(r.uri(), "from_template")
-                            .filter(|s| !s.is_empty())
-                    {
-                        let Some(target) = value.parse::<i64>().ok() else {
-                            return crate::mailboxes::bare(400, "invalid template id", &c, &id);
-                        };
-                        let template = match setjoin_rules::templates::load(&tx, &proof, target)
-                            .await
-                        {
-                            Ok(Some(t)) => t,
-                            _ => return crate::mailboxes::bare(404, "template not found", &c, &id),
-                        };
-                        let Some(params) = decode::<
-                            Option<std::collections::HashMap<String, Option<String>>>,
-                        >(&mut r, usize::MAX)
-                        .await
-                        else {
-                            return crate::mailboxes::bare(400, "invalid parameters JSON", &c, &id);
-                        };
-                        return match setjoin_rules::templates::instantiate(
-                            &tx,
-                            &proof,
-                            auth.context().mailbox_id(),
-                            &template,
-                            &params.unwrap_or_default(),
-                            op,
-                        )
-                        .await
-                        {
-                            Ok(setjoin_pg::CommandOutcome::Committed(v)) => reply(
-                                format!(
-                                    "{{\"category\":{},\"id\":{v},\"name\":{}}}\n",
-                                    crate::problem::go_string(&template.category),
-                                    crate::problem::go_string(&template.name)
-                                ),
-                                201,
-                                &c,
-                                &id,
-                            ),
-                            Ok(setjoin_pg::CommandOutcome::Unknown { operation }) => {
-                                crate::mailboxes::unknown_outcome(operation, &c, &id)
-                            }
-                            Ok(_) => crate::mailboxes::bare(500, "database error", &c, &id),
-                            Err(message) => crate::mailboxes::bare(400, message, &c, &id),
-                        };
-                    }
-                    let Some(mut body) =
-                        decode::<setjoin_rules::input::Rule>(&mut r, usize::MAX).await
-                    else {
-                        return crate::mailboxes::bare(400, "invalid JSON", &c, &id);
-                    };
-                    if body.name.is_empty() {
-                        return crate::mailboxes::bare(400, "name is required", &c, &id);
-                    }
-                    if body.run_on.is_empty() {
-                        body.run_on = "server".into()
-                    }
-                    if let Some(mb) = body.mailbox_id {
-                        if !setjoin_rules::mailbox_exists(&tx, &proof, mb).await {
-                            return crate::mailboxes::bare(400, "mailbox not found", &c, &id);
-                        }
-                    } else if !body.transport {
-                        return crate::mailboxes::bare(
-                            400,
-                            "mailbox_id required for non-transport rules",
-                            &c,
-                            &id,
-                        );
-                    }
-                    return match setjoin_rules::admin_create(&tx, &proof, &body, op).await {
-                        setjoin_pg::CommandOutcome::Committed(v) => {
-                            reply(format!("{{\"id\":{v}}}\n"), 201, &c, &id)
-                        }
-                        setjoin_pg::CommandOutcome::Unknown { operation } => {
-                            crate::mailboxes::unknown_outcome(operation, &c, &id)
-                        }
-                        _ => crate::mailboxes::bare(500, "database error", &c, &id),
-                    };
-                }
-                if external_path.as_str() != "/api/admin/rules" {
-                    let Some(target) = numeric_target(&r) else {
-                        return crate::mailboxes::bare(400, "invalid rule id", &c, &id);
-                    };
-                    if *r.method() == Method::POST && external_path.as_str().ends_with("/test") {
-                        return match setjoin_rules::admin_test(&tx, &proof, target).await {
-                            Ok(Some(body)) => reply(body, 200, &c, &id),
-                            Ok(None) => crate::mailboxes::bare(404, "rule not found", &c, &id),
-                            Err(_) => crate::mailboxes::bare(500, "database error", &c, &id),
-                        };
-                    }
-                    if *r.method() == Method::DELETE {
-                        return match setjoin_rules::admin_delete(&tx, &proof, target, op).await {
-                            setjoin_pg::CommandOutcome::Committed(v) if v == "true" => {
-                                reply(String::new(), 204, &c, &id)
-                            }
-                            setjoin_pg::CommandOutcome::Committed(_) => {
-                                crate::mailboxes::bare(404, "rule not found", &c, &id)
-                            }
-                            setjoin_pg::CommandOutcome::Unknown { operation } => {
-                                crate::mailboxes::unknown_outcome(operation, &c, &id)
-                            }
-                            _ => crate::mailboxes::bare(500, "database error", &c, &id),
-                        };
-                    }
-                    if *r.method() == Method::PUT {
-                        let Some(body) =
-                            decode::<setjoin_rules::input::Rule>(&mut r, usize::MAX).await
-                        else {
-                            return crate::mailboxes::bare(400, "invalid JSON", &c, &id);
-                        };
-                        return match setjoin_rules::admin_update(&tx, &proof, target, &body, op)
-                            .await
-                        {
-                            setjoin_pg::CommandOutcome::Committed(v) if v == "true" => {
-                                reply(String::new(), 204, &c, &id)
-                            }
-                            setjoin_pg::CommandOutcome::Committed(_) => {
-                                crate::mailboxes::bare(404, "rule not found", &c, &id)
-                            }
-                            setjoin_pg::CommandOutcome::Unknown { operation } => {
-                                crate::mailboxes::unknown_outcome(operation, &c, &id)
-                            }
-                            _ => crate::mailboxes::bare(500, "database error", &c, &id),
-                        };
-                    }
-                    return match setjoin_rules::admin_get(&tx, &proof, target).await {
-                        Ok(Some(body)) => reply(body, 200, &c, &id),
-                        Ok(None) => crate::mailboxes::bare(404, "rule not found", &c, &id),
-                        Err(_) => crate::mailboxes::bare(500, "database error", &c, &id),
-                    };
-                }
-                let mailbox = crate::admin_identity_input::query(r.uri(), "mailboxId")
-                    .filter(|v| !v.is_empty())
-                    .map(|v| crate::admin_identity_input::atoi(&v));
-                let forwarding_list = forwarding_mode.as_deref() == Some("1");
-                return match setjoin_rules::admin_list(&tx, &proof, mailbox, forwarding_list).await
-                {
-                    Ok(body) => {
-                        let mut response = reply(body, 200, &c, &id);
-                        if forwarding_list
-                            && auth.context().mailbox_id() > 0
-                            && admin_principal
-                                .require_global_permission(&setjoin_rules::authority::PIPELINE)
-                                .is_ok()
-                        {
-                            response.headers_mut().insert(
-                                "x-setjoin-manage-forwarding",
-                                hyper::header::HeaderValue::from_static("true"),
-                            );
-                        }
-                        response
-                    }
-                    Err(_) => crate::mailboxes::bare(500, "database error", &c, &id),
-                };
-            }
-            if matches!(*r.method(), Method::GET | Method::HEAD)
-                && external_path
-                    .as_str()
-                    .starts_with("/api/settings/rules/apply/")
-            {
-                let target = segment(&r, 5);
-                return match setjoin_rules::apply_status(&tx, &user, &target).await {
-                    Ok(Some(body)) => reply(body, 200, &c, &id),
-                    _ => typed(&r, &c, &id, 404, "not-found", "apply job not found", None),
-                };
-            }
-            if *r.method() == Method::POST && external_path.as_str().ends_with("/apply") {
-                let Some(target) = numeric_target(&r) else {
-                    return typed(
-                        &r,
-                        &c,
-                        &id,
-                        400,
-                        "validation-failed",
-                        "invalid rule id",
-                        None,
-                    );
-                };
-                let Some(mut body) = decode::<setjoin_rules::input::Retro>(&mut r, 4 << 10).await
-                else {
-                    return typed(&r, &c, &id, 400, "invalid-json", "invalid JSON", None);
-                };
-                if body.window.is_empty() {
-                    body.window = "90d".into()
-                }
-                if !["90d", "1y", "all"].contains(&body.window.as_str()) {
-                    return typed(
-                        &r,
-                        &c,
-                        &id,
-                        400,
-                        "validation-failed",
-                        "window must be 90d, 1y, or all",
-                        None,
-                    );
-                }
-                if auth.context().mailbox_id() == 0 {
-                    return typed(
-                        &r,
-                        &c,
-                        &id,
-                        500,
-                        "internal-error",
-                        "mailbox not found",
-                        None,
-                    );
-                }
-                let Ok(mb) = tx
-                    .mint_primary_mailbox_from_authorized(&auth, &client_ip)
-                    .await
-                else {
-                    return typed(&r, &c, &id, 500, "internal-error", "database error", None);
-                };
-                let Ok(mutate_cap) = mb.require_mutate() else {
-                    return typed(&r, &c, &id, 403, "forbidden", "forbidden", None);
-                };
-                return match setjoin_rules::apply(&tx, &mutate_cap, target, &body.window, op).await
-                {
-                    setjoin_pg::CommandOutcome::Committed(v) => reply(
-                        format!(
-                            "{{\"actionId\":{},\"status\":\"queued\"}}\n",
-                            crate::problem::go_string(&v)
-                        ),
-                        202,
-                        &c,
-                        &id,
-                    ),
-                    setjoin_pg::CommandOutcome::Unknown { operation } => {
-                        crate::mailboxes::unknown_outcome(operation, &c, &id)
-                    }
-                    setjoin_pg::CommandOutcome::RolledBack(setjoin_pg::Rejection::Body(
-                        setjoin_rules::CappedError::CapReached,
-                    )) => typed(
-                        &r,
-                        &c,
-                        &id,
-                        429,
-                        "rate-limited",
-                        "this mailbox already has the maximum number of rule sweeps in progress; wait for one to finish",
-                        Some("Too many active rule sweeps"),
-                    ),
-                    setjoin_pg::CommandOutcome::RolledBack(reason) => {
-                        let state = match &reason {
-                            setjoin_pg::Rejection::Statement(e) => e.sqlstate.as_deref(),
-                            setjoin_pg::Rejection::Body(
-                                setjoin_rules::CappedError::Statement(e),
-                            ) => e.sqlstate.as_deref(),
-                            _ => None,
-                        };
-                        match state {
-                            Some("BZ121") => {
-                                typed(&r, &c, &id, 404, "not-found", "rule not found", None)
-                            }
-                            Some("BZ120") => typed(
-                                &r,
-                                &c,
-                                &id,
-                                400,
-                                "validation-failed",
-                                "invalid request",
-                                None,
-                            ),
-                            _ => typed(&r, &c, &id, 500, "internal-error", "database error", None),
-                        }
-                    }
-                };
-            }
-            if *r.method() == Method::DELETE {
-                let Some(target) = numeric_target(&r) else {
-                    return crate::mailboxes::bare(400, "invalid rule id", &c, &id);
-                };
-                let Ok(mb) = tx
-                    .mint_primary_mailbox_from_authorized(&auth, &client_ip)
-                    .await
-                else {
-                    return crate::mailboxes::bare(500, "database error", &c, &id);
-                };
-                let Ok(mutate_cap) = mb.require_mutate() else {
-                    return crate::mailboxes::bare(403, "Forbidden", &c, &id);
-                };
-                return match setjoin_rules::personal_delete(&tx, &mutate_cap, target, op).await {
-                    setjoin_pg::CommandOutcome::Committed(v) if v == "true" => {
-                        reply(String::new(), 204, &c, &id)
-                    }
-                    setjoin_pg::CommandOutcome::Committed(_) => {
-                        crate::mailboxes::bare(404, "rule not found", &c, &id)
-                    }
-                    setjoin_pg::CommandOutcome::Unknown { operation } => {
-                        crate::mailboxes::unknown_outcome(operation, &c, &id)
-                    }
-                    _ => crate::mailboxes::bare(500, "database error", &c, &id),
-                };
-            }
-            if matches!(*r.method(), Method::POST | Method::PUT) {
-                let creating = *r.method() == Method::POST;
-                let target = if creating {
-                    0
-                } else {
-                    match numeric_target(&r) {
-                        Some(v) => v,
-                        None => return crate::mailboxes::bare(400, "invalid rule id", &c, &id),
-                    }
-                };
-                let Some(mut body) = decode::<setjoin_rules::input::Rule>(&mut r, 64 << 10).await
-                else {
-                    return crate::mailboxes::bare(400, "invalid JSON", &c, &id);
-                };
-                if let Err(detail) = setjoin_rules::input::validate(&mut body, creating) {
-                    return crate::mailboxes::bare(400, &detail, &c, &id);
-                }
-                if creating && auth.context().mailbox_id() == 0 {
-                    return crate::mailboxes::bare(500, "mailbox not found", &c, &id);
-                }
-                let Ok(mb) = tx
-                    .mint_primary_mailbox_from_authorized(&auth, &client_ip)
-                    .await
-                else {
-                    return crate::mailboxes::bare(500, "database error", &c, &id);
-                };
-                let Ok(mutate_cap) = mb.require_mutate() else {
-                    return crate::mailboxes::bare(403, "Forbidden", &c, &id);
-                };
-                return if creating {
-                    match setjoin_rules::personal_create(&tx, &mutate_cap, &body, op).await {
-                        setjoin_pg::CommandOutcome::Committed(v) => {
-                            reply(format!("{{\"id\":{v}}}\n"), 201, &c, &id)
-                        }
-                        setjoin_pg::CommandOutcome::RolledBack(setjoin_pg::Rejection::Body(
-                            setjoin_rules::CappedError::CapReached,
-                        )) => crate::mailboxes::bare(
-                            400,
-                            "rule limit reached for this mailbox",
-                            &c,
-                            &id,
-                        ),
-                        setjoin_pg::CommandOutcome::Unknown { operation } => {
-                            crate::mailboxes::unknown_outcome(operation, &c, &id)
-                        }
-                        _ => crate::mailboxes::bare(500, "database error", &c, &id),
-                    }
-                } else {
-                    match setjoin_rules::personal_update(&tx, &mutate_cap, target, &body, op).await
-                    {
-                        setjoin_pg::CommandOutcome::Committed(v) if v == "true" => {
-                            reply(String::new(), 204, &c, &id)
-                        }
-                        setjoin_pg::CommandOutcome::Committed(_) => {
-                            crate::mailboxes::bare(404, "rule not found", &c, &id)
-                        }
-                        setjoin_pg::CommandOutcome::Unknown { operation } => {
-                            crate::mailboxes::unknown_outcome(operation, &c, &id)
-                        }
-                        _ => crate::mailboxes::bare(500, "database error", &c, &id),
-                    }
-                };
-            }
-            match setjoin_rules::personal_list(&tx, &user).await {
-                Ok(body) => crate::jmap::reply::response(body, c.identity.proto, id),
-                Err(_) => crate::mailboxes::bare(500, "database error", &c, &id),
-            }
+            let result = request.dispatch(&auth).await;
+            result.unwrap_or_else(|error| request.render(error))
         })
     }
 }
 
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct ForwardingCreate {
-    address: String,
-    #[serde(default = "keep_original_default")]
-    keep_original: bool,
+struct Error {
+    status: u16,
+    kind: &'static str,
+    detail: &'static str,
+    title: Option<&'static str>,
+    operation: Option<setjoin_contracts::ids::OperationId>,
 }
 
-fn keep_original_default() -> bool {
-    true
+impl Error {
+    fn new(status: u16, kind: &'static str, detail: &'static str) -> Self {
+        Self {
+            status,
+            kind,
+            detail,
+            title: None,
+            operation: None,
+        }
+    }
+
+    fn invalid(detail: &'static str) -> Self {
+        Self::new(400, "validation-failed", detail)
+    }
+
+    fn missing(detail: &'static str) -> Self {
+        Self::new(404, "not-found", detail)
+    }
+
+    fn forbidden(detail: &'static str) -> Self {
+        Self::new(403, "forbidden", detail)
+    }
+
+    fn database() -> Self {
+        Self::new(500, "internal-error", "database error")
+    }
+
+    fn unknown(operation: setjoin_contracts::ids::OperationId) -> Self {
+        Self {
+            operation: Some(operation),
+            ..Self::new(
+                503,
+                "operation-outcome-unknown",
+                "operation outcome unknown",
+            )
+        }
+    }
+
+    fn write(reason: Rejection<StatementFailure>) -> Self {
+        match reason {
+            Rejection::Statement(error) | Rejection::Body(error) => Self::statement(&error),
+            Rejection::Unavailable => Self::new(503, "service-unavailable", "service unavailable"),
+            _ => Self::database(),
+        }
+    }
+
+    fn statement(error: &StatementFailure) -> Self {
+        // PostgreSQL text may contain program data or catalog details.
+        match error.sqlstate.as_deref() {
+            Some("2201B") => Self::invalid("invalid rule regular expression"),
+            Some("22003") => Self::invalid("rule numeric operand is out of range"),
+            Some("22P02" | "22P05" | "22021") => Self::invalid("invalid rule program or operand"),
+            Some("BZ162") if error.message == "mailbox not found" => {
+                Self::invalid("mailbox not found")
+            }
+            Some("BZ162" | "23503" | "23514") => Self::invalid("invalid rule configuration"),
+            Some("42501") => Self::forbidden("forbidden"),
+            _ => Self::database(),
+        }
+    }
 }
 
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct ForwardingEdit {
-    address: String,
-    keep_original: bool,
-    observed_actions: Vec<serde_json::Value>,
+impl From<&'static str> for Error {
+    fn from(detail: &'static str) -> Self {
+        Self::invalid(detail)
+    }
+}
+
+struct RuleRequest {
+    r: Request<Body>,
+    context: RequestContext,
+    id: String,
+    op: [u8; 16],
+    tx: TxFactory,
+}
+
+type Reply = Result<Response<Body>, Error>;
+
+impl RuleRequest {
+    async fn dispatch(&mut self, auth: &Authorized) -> Reply {
+        let path = registered_path(&self.r).ok_or_else(|| Error::missing("route not found"))?;
+        let client_ip = self.context.identity.client_ip.to_string();
+        let user = self
+            .tx
+            .mint_user_from_authorized(auth, &client_ip)
+            .await
+            .map_err(|_| Error::database())?;
+        if path.starts_with("/admin/") {
+            return self.admin(path, auth, &user, &client_ip).await;
+        }
+        match path {
+            "/settings/rule-templates" => {
+                self.read(templates::list(&self.tx, &user, auth.context().signed_admin()).await)
+            }
+            "/settings/rules-list" => {
+                self.read(setjoin_rules::personal_list(&self.tx, &user).await)
+            }
+            "/settings/rules/apply/{actionId}" => {
+                let target = self.segment(5);
+                let body = setjoin_rules::apply_status(&self.tx, &user, &target)
+                    .await
+                    .ok()
+                    .flatten()
+                    .ok_or_else(|| Error::missing("apply job not found"))?;
+                Ok(self.reply(body, StatusCode::OK))
+            }
+            _ => self.personal(path, auth, &client_ip).await,
+        }
+    }
+
+    async fn personal(&mut self, path: &str, auth: &Authorized, client_ip: &str) -> Reply {
+        if auth.context().mailbox_id() == 0 {
+            return Err(Error::new(500, "internal-error", "mailbox not found"));
+        }
+        let mailbox = self
+            .tx
+            .mint_primary_mailbox_from_authorized(auth, client_ip)
+            .await
+            .map_err(|_| Error::database())?;
+        let mutate = mailbox
+            .require_mutate()
+            .map_err(|_| Error::forbidden("forbidden"))?;
+        if path == "/settings/rules/{id}/apply" {
+            let target = self.target("invalid rule id")?;
+            return self.apply(&mutate, target).await;
+        }
+        if path == "/settings/rules" {
+            let body: RuleInput = self.decode_personal().await?;
+            input::validate_name(Some(&body.name), true)?;
+            input::validate_programs(Some(&body.conditions), Some(&body.actions), true)?;
+            let id = self.capped(
+                setjoin_rules::personal_create(&self.tx, &mutate, &body, self.op).await,
+                Error::invalid("rule limit reached for this mailbox"),
+            )?;
+            return self.created(&id);
+        }
+        let target = self.target("invalid rule id")?;
+        let outcome = if self.r.method() == Method::DELETE {
+            self.check_delete_body().await?;
+            setjoin_rules::personal_delete(&self.tx, &mutate, target, self.op).await
+        } else {
+            let body: RuleUpdateInput = self.decode_personal().await?;
+            input::validate_name(body.name.as_deref(), true)?;
+            input::validate_programs(body.conditions.as_ref(), body.actions.as_deref(), true)?;
+            setjoin_rules::personal_update(&self.tx, &mutate, target, &body, self.op).await
+        };
+        self.changed(outcome, Error::missing("rule not found"))
+    }
+
+    async fn apply(&mut self, mutate: &MutateCapability, target: i64) -> Reply {
+        let bytes = self
+            .bytes(4 << 10)
+            .await
+            .map_err(|_| Error::new(400, "invalid-json", "invalid JSON"))?;
+        let body: Option<ApplyRetroRequest> = parse(&bytes).map_err(|error| {
+            if serde_json::from_slice::<serde_json::Value>(&bytes)
+                .ok()
+                .and_then(|value| {
+                    value
+                        .get("window")
+                        .and_then(|window| window.as_str())
+                        .map(str::to_owned)
+                })
+                .is_some()
+            {
+                Error::invalid("window must be 90d, 1y, or all")
+            } else {
+                error
+            }
+        })?;
+        let window = match body.and_then(|body| body.window) {
+            Some(RetroWindowInput::V1y) => "1y",
+            Some(RetroWindowInput::All) => "all",
+            _ => "90d",
+        };
+        let action_id = self.capped(
+            setjoin_rules::apply(&self.tx, mutate, target, window, self.op).await,
+            Error {
+                title: Some("Too many active rule sweeps"),
+                ..Error::new(429, "rate-limited", "this mailbox already has the maximum number of rule sweeps in progress; wait for one to finish")
+            },
+        )?;
+        self.json(
+            &ApplyRetroResult {
+                action_id,
+                status: "queued".into(),
+            },
+            StatusCode::ACCEPTED,
+        )
+    }
+
+    async fn admin(
+        &mut self,
+        path: &str,
+        auth: &Authorized,
+        user: &UserPrincipal,
+        ip: &str,
+    ) -> Reply {
+        let required: &[&str] = if matches!(*self.r.method(), Method::GET | Method::HEAD)
+            || path == "/admin/rules/{id}/test"
+        {
+            &authority::MAIL_CONSOLE
+        } else {
+            &authority::PIPELINE
+        };
+        let grants = authority::resolve(&self.tx, user, auth.context())
+            .await
+            .unwrap_or_else(|_| authority::lookup_failed(auth.context()));
+        let admin = self.tx.mint_admin_from_authorized(auth, ip).await.ok();
+        let forwarding_write = self.r.method() == Method::PATCH
+            || (path == "/admin/rules"
+                && self.r.method() == Method::POST
+                && self.query("forwarding").is_some());
+        let template_route = path.starts_with("/admin/rule-templates");
+        let proof = admin.as_ref().and_then(|admin| {
+            let permission = grants.first_matching(required)?;
+            if forwarding_write || template_route {
+                admin.require_global_permission(required).ok()
+            } else if grants.domain.is_none() {
+                admin.require_permission(permission).ok()
+            } else {
+                None
+            }
+        });
+        let Some(proof) = proof else {
+            let external_path = decoded(self.r.uri().path());
+            let path = external_path.strip_prefix("/api").unwrap_or(&external_path);
+            let detail =
+                if let Some(domain) = grants.domain.filter(|_| path.starts_with("/admin/rules")) {
+                    format!("org-wide-only surface (domain-scoped principal; domain={domain})")
+                } else if forwarding_write {
+                    "unrestricted mail.pipeline required".into()
+                } else {
+                    required.join("|")
+                };
+            authority::denied(
+                &self.tx,
+                user,
+                auth.context().email(),
+                path,
+                &detail,
+                self.op,
+            )
+            .await;
+            return Err(Error::forbidden("Forbidden"));
+        };
+
+        if path.starts_with("/admin/rule-templates") {
+            return self.admin_template(path, user, &proof).await;
+        }
+        if path == "/admin/rules" && matches!(*self.r.method(), Method::GET | Method::HEAD) {
+            let mailbox = self
+                .query("mailboxId")
+                .filter(|value| !value.is_empty())
+                .map(|value| crate::admin_identity_input::atoi(&value));
+            let forwarding = self.query("forwarding").as_deref() == Some("1");
+            let mut response =
+                self.read(setjoin_rules::admin_list(&self.tx, &proof, mailbox, forwarding).await)?;
+            if forwarding
+                && auth.context().mailbox_id() > 0
+                && admin.is_some_and(|admin| {
+                    admin
+                        .require_global_permission(&authority::PIPELINE)
+                        .is_ok()
+                })
+            {
+                response.headers_mut().insert(
+                    "x-setjoin-manage-forwarding",
+                    hyper::header::HeaderValue::from_static("true"),
+                );
+            }
+            return Ok(response);
+        }
+        if path == "/admin/rules" {
+            return self.admin_create(&proof, auth.context()).await;
+        }
+        let target = self.target("invalid rule id")?;
+        match *self.r.method() {
+            Method::GET | Method::HEAD => self.found(
+                setjoin_rules::admin_get(&self.tx, &proof, target).await,
+                "rule not found",
+            ),
+            Method::POST => self.found(
+                setjoin_rules::admin_test(&self.tx, &proof, target).await,
+                "rule not found",
+            ),
+            Method::DELETE => {
+                self.check_delete_body().await?;
+                self.changed(
+                    setjoin_rules::admin_delete(&self.tx, &proof, target, self.op).await,
+                    Error::missing("rule not found"),
+                )
+            }
+            Method::PATCH => self.forwarding(&proof, auth.context(), Some(target)).await,
+            _ => {
+                let body: AdminRuleUpdateInput = self.decode(BODY_CAP).await?;
+                input::validate_name(body.name.as_deref(), false)?;
+                input::validate_programs(body.conditions.as_ref(), body.actions.as_deref(), false)?;
+                if body
+                    .mailbox_id
+                    .flatten()
+                    .is_some_and(|mailbox| mailbox <= 0)
+                {
+                    return Err(Error::invalid("invalid mailbox id"));
+                }
+                self.changed(
+                    setjoin_rules::admin_update(&self.tx, &proof, target, &body, self.op).await,
+                    Error::missing("rule not found"),
+                )
+            }
+        }
+    }
+
+    async fn admin_create(&mut self, proof: &AdminPermissionProof, auth: &AuthContext) -> Reply {
+        let template = self.query("from_template");
+        if let Some(mode) = self.query("forwarding") {
+            if mode != "1" || template.is_some() {
+                return Err(Error::invalid("invalid forwarding mode"));
+            }
+            return self.forwarding(proof, auth, None).await;
+        }
+        if let Some(template) = template.filter(|value| !value.is_empty()) {
+            let target = template
+                .parse()
+                .map_err(|_| Error::invalid("invalid template id"))?;
+            let body: Option<TemplateBindings> = self.decode(BODY_CAP).await?;
+            let template = templates::load(&self.tx, proof, target)
+                .await
+                .map_err(|_| Error::database())?
+                .ok_or_else(|| Error::missing("template not found"))?;
+            let params =
+                body.map_or_else(Default::default, |body| body.extra.into_iter().collect());
+            let outcome = templates::instantiate(
+                &self.tx,
+                proof,
+                auth.mailbox_id(),
+                &template,
+                &params,
+                self.op,
+            )
+            .await?;
+            let id = Self::committed(outcome)?
+                .parse()
+                .map_err(|_| Error::database())?;
+            return self.json(
+                &InstantiatedRuleResponse {
+                    id,
+                    name: template.name,
+                    category: template.category,
+                },
+                StatusCode::CREATED,
+            );
+        }
+
+        let body: AdminRuleInput = self.decode(BODY_CAP).await?;
+        input::validate_name(Some(&body.name), false)?;
+        input::validate_programs(Some(&body.conditions), Some(&body.actions), false)?;
+        let mailbox = body.mailbox_id.flatten();
+        if body.is_transport_rule.unwrap_or(false) != mailbox.is_none() {
+            return Err(Error::invalid("mailbox scope does not match rule type"));
+        }
+        if mailbox.is_some_and(|mailbox| mailbox <= 0) {
+            return Err(Error::invalid("invalid mailbox id"));
+        }
+        let id =
+            Self::committed(setjoin_rules::admin_create(&self.tx, proof, &body, self.op).await)?;
+        self.created(&id)
+    }
+
+    async fn forwarding(
+        &mut self,
+        proof: &AdminPermissionProof,
+        auth: &AuthContext,
+        target: Option<i64>,
+    ) -> Reply {
+        if auth.mailbox_id() <= 0 {
+            return Err(Error::forbidden("primary mailbox required"));
+        }
+        let (edit, address, keep) = if let Some(target) = target {
+            if target <= 0 || self.query("from_template").is_some() {
+                return Err(Error::invalid("invalid forwarding edit"));
+            }
+            let form: ForwardingEdit = self.decode(BODY_CAP).await?;
+            let observed = serde_json::Value::Array(form.observed_actions).to_string();
+            (Some((target, observed)), form.address, form.keep_original)
+        } else {
+            let form: ForwardingCreate = self.decode(BODY_CAP).await?;
+            (None, form.address, form.keep_original.unwrap_or(true))
+        };
+        let value = Self::committed(
+            setjoin_rules::admin_forwarding_save(
+                &self.tx,
+                proof,
+                auth.mailbox_id(),
+                edit,
+                &address,
+                keep,
+                self.op,
+            )
+            .await,
+        )?;
+        match value.as_str() {
+            "invalid" => Err(Error::invalid("invalid forwarding destination")),
+            "missing" => Err(Error::missing("mailbox or rule not found")),
+            "conflict" => Err(Error::new(409, "conflict", "forwarding rule changed")),
+            _ if target.is_none() => self.created(&value),
+            _ if value.parse::<i64>().ok() == target => Ok(self.no_content()),
+            _ => Err(Error::database()),
+        }
+    }
+
+    async fn admin_template(
+        &mut self,
+        path: &str,
+        user: &UserPrincipal,
+        proof: &AdminPermissionProof,
+    ) -> Reply {
+        if path == "/admin/rule-templates" {
+            if self.r.method() != Method::POST {
+                return self.read(templates::list(&self.tx, user, true).await);
+            }
+            let body: RuleTemplateInput = self.decode(BODY_CAP).await?;
+            input::validate_template(
+                Some(&body.name),
+                Some(&body.category),
+                body.parameters.as_deref(),
+                Some(&body.conditions),
+                Some(&body.actions),
+            )?;
+            let id = Self::committed(templates::create(&self.tx, proof, &body, self.op).await)?;
+            return self.created(&id);
+        }
+        let target = self.target("invalid template id")?;
+        match (path, self.r.method().clone()) {
+            ("/admin/rule-templates/{id}/resolve", _) => self.found(
+                templates::resolve(&self.tx, user, target).await,
+                "template not found",
+            ),
+            ("/admin/rule-templates/{id}/visibility", Method::POST) => {
+                let body: Option<RuleTemplateVisibilityInput> = self.decode(BODY_CAP).await?;
+                let body = body.unwrap_or(RuleTemplateVisibilityInput {
+                    user_id: None,
+                    hidden: None,
+                });
+                let outcome =
+                    templates::set_visibility(&self.tx, proof, target, &body, self.op).await;
+                if let CommandOutcome::RolledBack(Rejection::Statement(ref failure)) = outcome {
+                    if failure.sqlstate.as_deref() == Some("23503") {
+                        return Err(Error::database());
+                    }
+                }
+                Self::committed(outcome)?;
+                Ok(self.no_content())
+            }
+            ("/admin/rule-templates/{id}/visibility", _) => {
+                self.read(templates::visibility(&self.tx, user, target).await)
+            }
+            (_, Method::DELETE) => {
+                self.check_delete_body().await?;
+                self.changed(
+                    templates::delete(&self.tx, proof, target, self.op).await,
+                    Error::forbidden("cannot delete system template or template not found"),
+                )
+            }
+            (_, Method::PUT) => {
+                let body: RuleTemplateUpdateInput = self.decode(BODY_CAP).await?;
+                input::validate_template(
+                    body.name.as_deref(),
+                    body.category.as_deref(),
+                    body.parameters.as_deref(),
+                    body.conditions.as_ref(),
+                    body.actions.as_deref(),
+                )?;
+                self.changed(
+                    templates::update(&self.tx, proof, target, &body, self.op).await,
+                    Error::missing("template not found"),
+                )
+            }
+            _ => self.found(
+                templates::get(&self.tx, user, target).await,
+                "template not found",
+            ),
+        }
+    }
+
+    fn query(&self, key: &str) -> Option<String> {
+        crate::admin_identity_input::query(self.r.uri(), key)
+    }
+
+    fn segment(&self, index: usize) -> String {
+        decoded(
+            self.r
+                .uri()
+                .path()
+                .split('/')
+                .nth(index)
+                .unwrap_or_default(),
+        )
+    }
+
+    fn target(&self, detail: &'static str) -> Result<i64, Error> {
+        self.segment(4).parse().map_err(|_| Error::invalid(detail))
+    }
+
+    async fn bytes(&mut self, cap: usize) -> Result<Vec<u8>, Error> {
+        crate::caldav::read_body(&mut self.r, cap)
+            .await
+            .map_err(|status| {
+                if status == 413 {
+                    Error::new(413, "too-large", "request body exceeds the allowed size")
+                } else {
+                    Error::new(400, "invalid-json", "could not read request body")
+                }
+            })
+    }
+
+    async fn check_delete_body(&mut self) -> Result<(), Error> {
+        let bytes = self.bytes(BODY_CAP).await?;
+        if bytes.iter().any(|byte| !byte.is_ascii_whitespace()) {
+            parse::<serde::de::IgnoredAny>(&bytes)?;
+        }
+        Ok(())
+    }
+
+    async fn decode<T: serde::de::DeserializeOwned>(&mut self, cap: usize) -> Result<T, Error> {
+        parse(&self.bytes(cap).await?)
+    }
+
+    async fn decode_personal<T: serde::de::DeserializeOwned>(&mut self) -> Result<T, Error> {
+        let bytes = self.bytes(BODY_CAP).await?;
+        // Measure the supplied JSON bytes, including whitespace inside programs.
+        let programs: BTreeMap<String, &serde_json::value::RawValue> = parse(&bytes)?;
+        let size = |key| programs.get(key).map_or(0, |value| value.get().len());
+        input::validate_personal_program_size(size("conditions"), size("actions"))?;
+        parse(&bytes)
+    }
+
+    fn read(&self, result: Result<String, StatementFailure>) -> Reply {
+        result
+            .map(|body| self.reply(body, StatusCode::OK))
+            .map_err(|_| Error::database())
+    }
+
+    fn found(
+        &self,
+        result: Result<Option<String>, StatementFailure>,
+        missing: &'static str,
+    ) -> Reply {
+        let body = result
+            .map_err(|_| Error::database())?
+            .ok_or_else(|| Error::missing(missing))?;
+        Ok(self.reply(body, StatusCode::OK))
+    }
+
+    fn committed(outcome: CommandOutcome<String, StatementFailure>) -> Result<String, Error> {
+        match outcome {
+            CommandOutcome::Committed(value) => Ok(value),
+            CommandOutcome::Unknown { operation } => Err(Error::unknown(operation)),
+            CommandOutcome::RolledBack(reason) => Err(Error::write(reason)),
+        }
+    }
+
+    fn capped(
+        &self,
+        outcome: CommandOutcome<String, CappedError>,
+        limit: Error,
+    ) -> Result<String, Error> {
+        match outcome {
+            CommandOutcome::Committed(value) => Ok(value),
+            CommandOutcome::Unknown { operation } => Err(Error::unknown(operation)),
+            CommandOutcome::RolledBack(Rejection::Body(CappedError::CapReached)) => Err(limit),
+            CommandOutcome::RolledBack(
+                Rejection::Statement(error) | Rejection::Body(CappedError::Statement(error)),
+            ) => Err(match error.sqlstate.as_deref() {
+                Some("BZ121") => Error::missing("rule not found"),
+                Some("BZ120") => Error::invalid("invalid request"),
+                _ => Error::statement(&error),
+            }),
+            CommandOutcome::RolledBack(Rejection::Unavailable) => Err(Error::new(
+                503,
+                "service-unavailable",
+                "service unavailable",
+            )),
+            _ => Err(Error::database()),
+        }
+    }
+
+    fn changed(&self, outcome: CommandOutcome<String, StatementFailure>, missing: Error) -> Reply {
+        if Self::committed(outcome)? == "true" {
+            Ok(self.no_content())
+        } else {
+            Err(missing)
+        }
+    }
+
+    fn created(&self, id: &str) -> Reply {
+        let id = id.parse().map_err(|_| Error::database())?;
+        self.json(&CreateRuleResponse { id }, StatusCode::CREATED)
+    }
+
+    fn no_content(&self) -> Response<Body> {
+        self.reply(String::new(), StatusCode::NO_CONTENT)
+    }
+
+    fn json(&self, body: &impl serde::Serialize, status: StatusCode) -> Reply {
+        let body = serde_json::to_string(body).map_err(|_| Error::database())?;
+        Ok(self.reply(body + "\n", status))
+    }
+
+    fn reply(&self, body: String, status: StatusCode) -> Response<Body> {
+        let mut response =
+            crate::jmap::reply::response(body, self.context.identity.proto, self.id.clone());
+        *response.status_mut() = status;
+        if status == StatusCode::NO_CONTENT {
+            response.headers_mut().remove("content-type");
+        }
+        response
+    }
+
+    fn render(&self, error: Error) -> Response<Body> {
+        let mut response = typed(
+            &self.r,
+            &self.context,
+            &self.id,
+            error.status,
+            error.kind,
+            error.detail,
+            error.title,
+        );
+        if let Some(operation) = error.operation {
+            if let Ok(value) = setjoin_pg::operation_hex(operation).parse() {
+                response.headers_mut().insert("x-operation-id", value);
+            }
+        }
+        response
+    }
+}
+
+fn parse<'a, T: serde::Deserialize<'a>>(bytes: &'a [u8]) -> Result<T, Error> {
+    serde_json::from_slice(bytes).map_err(|_| Error::new(400, "invalid-json", "invalid JSON"))
 }
 
 fn decoded(path: &str) -> String {
     String::from_utf8_lossy(&crate::inventory::unescape(path)).into_owned()
-}
-fn segment(r: &Request<Body>, index: usize) -> String {
-    decoded(r.uri().path().split('/').nth(index).unwrap_or_default())
-}
-fn numeric_target(r: &Request<Body>) -> Option<i64> {
-    segment(r, 4).parse().ok()
-}
-
-fn reply(body: String, status: u16, c: &RequestContext, id: &str) -> Response<Body> {
-    let mut response = crate::jmap::reply::response(body, c.identity.proto, id.into());
-    *response.status_mut() = hyper::StatusCode::from_u16(status).expect("status");
-    if status == 204 {
-        response.headers_mut().remove("content-type");
-    }
-    response
-}
-// Go decodes ordinary strings with replacement runes but retains RawMessage bytes.
-trait Input: serde::de::DeserializeOwned {
-    fn restore(&mut self, _: Vec<(String, String)>) {}
-}
-impl Input for setjoin_rules::input::Retro {}
-impl Input for setjoin_rules::input::Visibility {}
-impl Input for Option<std::collections::HashMap<String, Option<String>>> {}
-macro_rules! raw_input {($t:ty,$($field:ident),+)=>{impl Input for $t {
-    fn restore(&mut self,fields:Vec<(String,String)>){$(self.$field.1=self.$field.0.clone();)+ for(key,raw)in fields{match crate::guests_input::fold(&key).as_str(){
-        $(stringify!($field)=>{self.$field.0=Some(raw);},)+ _=>{}
-    }}}
-}};}
-raw_input!(setjoin_rules::input::Rule, conditions, actions);
-raw_input!(
-    setjoin_rules::input::Template,
-    conditions,
-    actions,
-    parameters
-);
-struct RawFields(Vec<(String, String)>);
-impl<'de> serde::Deserialize<'de> for RawFields {
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        struct Fields;
-        impl<'de> serde::de::Visitor<'de> for Fields {
-            type Value = RawFields;
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("JSON object")
-            }
-            fn visit_map<M: serde::de::MapAccess<'de>>(
-                self,
-                mut m: M,
-            ) -> Result<RawFields, M::Error> {
-                let mut out = Vec::new();
-                while let Some(key) = m.next_key::<String>()? {
-                    out.push((
-                        key,
-                        m.next_value::<Box<serde_json::value::RawValue>>()?
-                            .get()
-                            .to_owned(),
-                    ));
-                }
-                Ok(RawFields(out))
-            }
-        }
-        d.deserialize_map(Fields)
-    }
-}
-async fn decode<T: Input>(r: &mut Request<Body>, cap: usize) -> Option<T> {
-    use http_body_util::BodyExt;
-    let mut bytes = Vec::new();
-    while bytes.len() <= cap {
-        match r.body_mut().frame().await {
-            Some(Ok(frame)) => {
-                if let Ok(data) = frame.into_data() {
-                    let room = cap.saturating_sub(bytes.len());
-                    bytes.extend_from_slice(&data[..data.len().min(room)]);
-                    if data.len() > room {
-                        break;
-                    }
-                }
-            }
-            Some(Err(_)) => return None,
-            None => break,
-        }
-    }
-    let fixed = crate::guests_input::go_json_bytes(&bytes);
-    let mut value = serde_json::Deserializer::from_slice(&fixed)
-        .into_iter::<T>()
-        .next()?
-        .ok()?;
-    if let Some(Ok(fields)) = serde_json::Deserializer::from_slice(&bytes)
-        .into_iter::<RawFields>()
-        .next()
-    {
-        value.restore(fields.0);
-    }
-    Some(value)
 }
 
 fn typed(
@@ -869,7 +767,7 @@ fn typed(
         .kind(&kind)
         .instance(path);
     if let Some(title) = title {
-        p = p.title(title)
+        p = p.title(title);
     }
     crate::mailboxes::render(p, Some(&crate::mailboxes::language(r)), c, id)
 }

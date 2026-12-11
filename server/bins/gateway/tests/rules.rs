@@ -174,3 +174,8 @@ mutant!(
     "template-visibility-set",
     "commit-after"
 );
+
+#[tokio::test]
+async fn edge_contract_rule_writes() -> Result<(), common::BoxError> {
+    rules_oracle::cutover::run().await
+}

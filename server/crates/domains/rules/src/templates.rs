@@ -1,9 +1,12 @@
 //! Rule template queries, parameter binding, and audited instantiation.
-use super::{admin_envelope, deadline, done, invalid, project_text0, s, user_envelope};
+use super::{admin_write, done, input, invalid, s, sql};
 use serde::Deserialize;
 use serde_json::Value;
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory, UserPrincipal};
-use setjoin_pg::{CommandOutcome, ReceiptCommand, Row, StatementFailure};
+use setjoin_edge_contract::generated::{
+    RuleTemplateInput, RuleTemplateUpdateInput, RuleTemplateVisibilityInput,
+};
+use setjoin_pg::{CommandOutcome, Row, StatementFailure};
 use std::collections::HashMap;
 
 pub(super) fn raw(text: &str) -> String {
@@ -144,108 +147,83 @@ pub async fn resolve(
 
 pub async fn create(
     tx_factory: &TxFactory,
-    user: &UserPrincipal,
-    t: &super::input::Template,
+    proof: &AdminPermissionProof,
+    t: &RuleTemplateInput,
     op: [u8; 16],
 ) -> CommandOutcome<String, StatementFailure> {
-    let enabled = t.enabled.unwrap_or(true);
-    let sort = t.sort.unwrap_or(0);
-    let digest = format!(
-        "{}:{:?}:{}:{:?}:{:?}:{:?}:{enabled}:{sort}",
-        t.name, t.description, t.category, t.conditions.0, t.actions.0, t.parameters.0
-    );
-    let envelope = user_envelope(user, op, "template.create", &digest);
-    tx_factory
-        .run_user_write_contract_pipelined(
-            user,
-            &envelope,
-            deadline(),
-            &crate::sql::TEMPLATE_CREATE,
-            &[
-                &t.name,
-                &t.description,
-                &t.category,
-                &t.conditions.0,
-                &t.actions.0,
-                &t.parameters.0,
-                &enabled,
-                &sort,
-            ],
-            Some(ReceiptCommand {
-                family: "F09",
-                command: "template.create",
-            }),
-            project_text0,
-        )
-        .await
+    let conditions = encode_or_rollback!(input::json(&t.conditions));
+    let actions = encode_or_rollback!(input::json(&t.actions));
+    let parameters = encode_or_rollback!(input::optional_json(t.parameters.as_deref()));
+    admin_write(
+        tx_factory,
+        proof,
+        op,
+        "template.create",
+        &sql::TEMPLATE_CREATE,
+        &[
+            &t.name,
+            &t.description.as_ref().and_then(Option::as_deref),
+            &t.category,
+            &conditions,
+            &actions,
+            &parameters,
+            &t.enabled,
+            &t.sort_order,
+        ],
+        &format!("{t:?}"),
+    )
+    .await
 }
 
 pub async fn update(
     tx_factory: &TxFactory,
-    user: &UserPrincipal,
+    proof: &AdminPermissionProof,
     id: i64,
-    t: &super::input::Template,
+    t: &RuleTemplateUpdateInput,
     op: [u8; 16],
 ) -> CommandOutcome<String, StatementFailure> {
-    let digest = format!(
-        "{id}:{}:{:?}:{}:{:?}:{:?}:{:?}:{:?}:{:?}",
-        t.name,
-        t.description,
-        t.category,
-        t.conditions.0,
-        t.actions.0,
-        t.parameters.0,
-        t.enabled,
-        t.sort
-    );
-    let envelope = user_envelope(user, op, "template.update", &digest);
-    tx_factory
-        .run_user_write_contract_pipelined(
-            user,
-            &envelope,
-            deadline(),
-            &crate::sql::TEMPLATE_UPDATE,
-            &[
-                &id,
-                &t.name,
-                &t.description,
-                &t.category,
-                &t.conditions.0,
-                &t.actions.0,
-                &t.parameters.0,
-                &t.enabled,
-                &t.sort,
-            ],
-            Some(ReceiptCommand {
-                family: "F09",
-                command: "template.update",
-            }),
-            project_text0,
-        )
-        .await
+    let conditions = encode_or_rollback!(input::optional_json(t.conditions.as_ref()));
+    let actions = encode_or_rollback!(input::optional_json(t.actions.as_deref()));
+    let parameters = encode_or_rollback!(input::optional_json(t.parameters.as_deref()));
+    admin_write(
+        tx_factory,
+        proof,
+        op,
+        "template.update",
+        &sql::TEMPLATE_UPDATE,
+        &[
+            &id,
+            &t.name,
+            &t.description.as_ref().and_then(Option::as_deref),
+            &t.description.is_some(),
+            &t.category,
+            &conditions,
+            &actions,
+            &parameters,
+            &t.enabled,
+            &t.sort_order,
+        ],
+        &format!("{id}:{t:?}"),
+    )
+    .await
 }
 
 pub async fn delete(
     tx_factory: &TxFactory,
-    user: &UserPrincipal,
+    proof: &AdminPermissionProof,
     id: i64,
     op: [u8; 16],
 ) -> CommandOutcome<String, StatementFailure> {
-    let envelope = user_envelope(user, op, "template.delete", &id.to_string());
-    tx_factory
-        .run_user_write_contract_pipelined(
-            user,
-            &envelope,
-            deadline(),
-            &crate::sql::TEMPLATE_DELETE,
-            &[&id],
-            Some(ReceiptCommand {
-                family: "F09",
-                command: "template.delete",
-            }),
-            project_text0,
-        )
-        .await
+    admin_write(
+        tx_factory,
+        proof,
+        op,
+        "template.delete",
+        &sql::TEMPLATE_DELETE,
+        &[&id],
+        &id.to_string(),
+    )
+    .await
 }
 
 pub async fn visibility(
@@ -275,36 +253,21 @@ pub async fn visibility(
 
 pub async fn set_visibility(
     tx_factory: &TxFactory,
-    user: &UserPrincipal,
+    proof: &AdminPermissionProof,
     id: i64,
-    t: &super::input::Visibility,
+    t: &RuleTemplateVisibilityInput,
     op: [u8; 16],
 ) -> CommandOutcome<String, StatementFailure> {
-    let contract = if t.hidden {
-        &crate::sql::TEMPLATE_VISIBILITY_HIDE
-    } else {
-        &crate::sql::TEMPLATE_VISIBILITY_SHOW
-    };
-    let envelope = user_envelope(
-        user,
+    admin_write(
+        tx_factory,
+        proof,
         op,
         "template.visibility",
-        &format!("{id}:{:?}:{}", t.user_id, t.hidden),
-    );
-    tx_factory
-        .run_user_write_contract_pipelined(
-            user,
-            &envelope,
-            deadline(),
-            contract,
-            &[&id, &t.user_id],
-            Some(ReceiptCommand {
-                family: "F09",
-                command: "template.visibility",
-            }),
-            project_text0,
-        )
-        .await
+        &sql::TEMPLATE_VISIBILITY_SET,
+        &[&id, &t.user_id.flatten(), &t.hidden.unwrap_or(false)],
+        &format!("{id}:{t:?}"),
+    )
+    .await
 }
 
 #[derive(Deserialize)]
@@ -422,21 +385,16 @@ pub async fn instantiate(
     let (conditions, actions) = bind_programs(mailbox_id, t, params)?;
     let (conditions, actions) = (conditions.to_string(), actions.to_string());
     let digest = format!("{mailbox_id}:{}:{conditions}:{actions}", t.name);
-    let envelope = admin_envelope(proof, op, "admin.from-template", &digest);
-    let outcome = tx_factory
-        .run_admin_audited_reducer_contract(
-            proof,
-            &envelope,
-            deadline(),
-            &crate::sql::TEMPLATE_INSTANTIATE,
-            &[&mailbox_id, &t.name, &conditions, &actions],
-            Some(ReceiptCommand {
-                family: "F09",
-                command: "admin.from-template",
-            }),
-            |rows, _| project_text0(rows),
-        )
-        .await;
+    let outcome = admin_write(
+        tx_factory,
+        proof,
+        op,
+        "admin.from-template",
+        &sql::TEMPLATE_INSTANTIATE,
+        &[&mailbox_id, &t.name, &conditions, &actions],
+        &digest,
+    )
+    .await;
     Ok(outcome)
 }
 

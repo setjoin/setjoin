@@ -39,6 +39,9 @@ BEGIN
             USING ERRCODE='BZ162', HINT='{"type":"invalidArguments","detail":"mailbox not found"}';
     END IF;
 
+    PERFORM public.rule_validate_conditions(p_conditions, false);
+    PERFORM public.rule_validate_actions(p_actions, false);
+
     INSERT INTO rules (mailbox_id, name, enabled, priority, run_on, is_transport_rule,
                        conditions, actions, stop_processing)
     VALUES (p_mailbox_id, p_name, COALESCE(p_enabled, TRUE), COALESCE(p_priority, 0),

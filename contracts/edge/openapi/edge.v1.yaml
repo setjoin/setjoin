@@ -2788,7 +2788,822 @@ paths:
                 $ref: '#/components/schemas/Common.ProblemDetails'
       tags:
         - AdminRoles
+  /api/admin/rule-templates:
+    get:
+      operationId: RuleTemplateOperations_listAdminTemplates
+      parameters: []
+      responses:
+        '200':
+          description: The request has succeeded.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Rules.RuleTemplate'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - Rules
+    post:
+      operationId: RuleTemplateOperations_createTemplate
+      parameters: []
+      responses:
+        '201':
+          description: The request has succeeded and a new resource has been created as a result.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Rules.CreateRuleResponse'
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '413':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - Rules
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Rules.RuleTemplateInput'
+  /api/admin/rule-templates/{id}:
+    get:
+      operationId: RuleTemplateOperations_getTemplate
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+      responses:
+        '200':
+          description: The request has succeeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Rules.RuleTemplate'
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '404':
+          description: The server cannot find the requested resource.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - Rules
+    put:
+      operationId: RuleTemplateOperations_updateTemplate
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+      responses:
+        '204':
+          description: 'There is no content to send for this request, but the headers may be useful. '
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '404':
+          description: The server cannot find the requested resource.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '413':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - Rules
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Rules.RuleTemplateUpdateInput'
+    delete:
+      operationId: RuleTemplateOperations_deleteTemplate
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+      responses:
+        '204':
+          description: 'There is no content to send for this request, but the headers may be useful. '
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '413':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - Rules
+  /api/admin/rule-templates/{id}/resolve:
+    get:
+      operationId: RuleTemplateOperations_resolveTemplate
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+      responses:
+        '200':
+          description: The request has succeeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Rules.ResolvedRuleTemplate'
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '404':
+          description: The server cannot find the requested resource.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - Rules
+  /api/admin/rule-templates/{id}/visibility:
+    get:
+      operationId: RuleTemplateOperations_listTemplateVisibility
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+      responses:
+        '200':
+          description: The request has succeeded.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Rules.RuleTemplateVisibility'
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - Rules
+    post:
+      operationId: RuleTemplateOperations_setTemplateVisibility
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+      responses:
+        '204':
+          description: 'There is no content to send for this request, but the headers may be useful. '
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '413':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - Rules
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              anyOf:
+                - $ref: '#/components/schemas/Rules.RuleTemplateVisibilityInput'
+                - type: 'null'
+  /api/admin/rules:
+    get:
+      operationId: AdminRulesOperations_listAdminRules
+      parameters:
+        - name: mailboxId
+          in: query
+          required: false
+          schema:
+            type: integer
+            format: int64
+          explode: false
+        - name: forwarding
+          in: query
+          required: false
+          schema:
+            type: string
+          explode: false
+      responses:
+        '200':
+          description: The request has succeeded.
+          headers:
+            x-setjoin-manage-forwarding:
+              required: false
+              schema:
+                type: string
+                enum:
+                  - 'true'
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Rules.AdminRule'
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - Rules
+    post:
+      operationId: AdminRulesOperations_createAdminRule
+      description: Select ordinary creation, forwarding=1, or from_template with parameter bindings. The two query modes are mutually exclusive.
+      parameters:
+        - name: forwarding
+          in: query
+          required: false
+          schema:
+            type: string
+          explode: false
+        - name: from_template
+          in: query
+          required: false
+          schema:
+            type: integer
+            format: int64
+          explode: false
+      responses:
+        '201':
+          description: The request has succeeded and a new resource has been created as a result.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Rules.AdminRuleCreateResult'
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '404':
+          description: The server cannot find the requested resource.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '413':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - Rules
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              anyOf:
+                - $ref: '#/components/schemas/Rules.AdminRuleCreateBody'
+                - type: 'null'
   /api/admin/rules/{id}:
+    get:
+      operationId: AdminRulesOperations_getAdminRule
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+      responses:
+        '200':
+          description: The request has succeeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Rules.AdminRule'
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '404':
+          description: The server cannot find the requested resource.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - Rules
+    put:
+      operationId: AdminRulesOperations_updateAdminRule
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+      responses:
+        '204':
+          description: 'There is no content to send for this request, but the headers may be useful. '
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '404':
+          description: The server cannot find the requested resource.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '413':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - Rules
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Rules.AdminRuleUpdateInput'
+    delete:
+      operationId: AdminRulesOperations_deleteAdminRule
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+      responses:
+        '204':
+          description: 'There is no content to send for this request, but the headers may be useful. '
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '404':
+          description: The server cannot find the requested resource.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '413':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - Rules
     patch:
       operationId: AdminForwardingOperations_editForwarding
       summary: Change a forwarding destination or local copy preference
@@ -2864,6 +3679,67 @@ paths:
           application/json:
             schema:
               $ref: '#/components/schemas/Rules.ForwardingEdit'
+  /api/admin/rules/{id}/test:
+    post:
+      operationId: AdminRulesOperations_testAdminRule
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+      responses:
+        '200':
+          description: The request has succeeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Rules.AdminRuleTestResult'
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '404':
+          description: The server cannot find the requested resource.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - Rules
   /api/admin/switches:
     get:
       operationId: AdminSwitchesApi_listSwitches
@@ -7410,6 +8286,51 @@ paths:
                 $ref: '#/components/schemas/Common.ProblemDetails'
       tags:
         - Offline
+  /api/settings/rule-templates:
+    get:
+      operationId: RuleTemplateOperations_listPersonalTemplates
+      parameters: []
+      responses:
+        '200':
+          description: The request has succeeded.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Rules.RuleTemplate'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - Rules
   /api/settings/rules:
     post:
       operationId: RulesOperations_createRule
@@ -7436,6 +8357,12 @@ paths:
                 $ref: '#/components/schemas/Common.ProblemDetails'
         '403':
           description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '413':
+          description: Client error
           content:
             application/problem+json:
               schema:
@@ -7600,6 +8527,12 @@ paths:
             application/problem+json:
               schema:
                 $ref: '#/components/schemas/Common.ProblemDetails'
+        '413':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
         '429':
           description: Client error
           content:
@@ -7659,6 +8592,12 @@ paths:
                 $ref: '#/components/schemas/Common.ProblemDetails'
         '404':
           description: The server cannot find the requested resource.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '413':
+          description: Client error
           content:
             application/problem+json:
               schema:
@@ -7750,7 +8689,9 @@ paths:
         content:
           application/json:
             schema:
-              $ref: '#/components/schemas/Rules.ApplyRetroRequest'
+              anyOf:
+                - $ref: '#/components/schemas/Rules.ApplyRetroRequest'
+                - type: 'null'
   /api/settings/view:
     get:
       operationId: OfflineOperations_getViewPreferences
@@ -17319,6 +18260,174 @@ components:
             - type: 'null'
       additionalProperties: {}
       description: User view preferences JSON document (preserves additional sibling preference keys and explicit nulls).
+    Rules.AdminRule:
+      type: object
+      required:
+        - id
+        - name
+        - enabled
+        - priority
+        - runOn
+        - isTransportRule
+        - conditions
+        - actions
+        - stopProcessing
+        - createdAt
+        - updatedAt
+      properties:
+        id:
+          type: integer
+          format: int64
+        name:
+          type: string
+        enabled:
+          type: boolean
+        priority:
+          type: integer
+          format: int32
+        runOn:
+          $ref: '#/components/schemas/Rules.RunOn'
+        isTransportRule:
+          type: boolean
+        conditions:
+          anyOf:
+            - $ref: '#/components/schemas/Rules.RuleConditionProgram'
+            - type: 'null'
+        actions:
+          anyOf:
+            - type: array
+              items:
+                $ref: '#/components/schemas/Rules.RuleAction'
+            - type: 'null'
+        stopProcessing:
+          type: boolean
+        createdAt:
+          type: string
+        updatedAt:
+          type: string
+        mailboxId:
+          type: integer
+          format: int64
+        forwardingKeepOriginal:
+          type: boolean
+    Rules.AdminRuleCreateBody:
+      anyOf:
+        - $ref: '#/components/schemas/Rules.AdminRuleInput'
+        - $ref: '#/components/schemas/Rules.ForwardingCreate'
+        - $ref: '#/components/schemas/Rules.TemplateBindings'
+    Rules.AdminRuleCreateResult:
+      anyOf:
+        - $ref: '#/components/schemas/Rules.InstantiatedRuleResponse'
+        - $ref: '#/components/schemas/Rules.CreateRuleResponse'
+    Rules.AdminRuleInput:
+      type: object
+      required:
+        - name
+        - conditions
+        - actions
+      properties:
+        name:
+          type: string
+        enabled:
+          type: boolean
+        priority:
+          type: integer
+          format: int32
+          minimum: 0
+          maximum: 100
+        runOn:
+          $ref: '#/components/schemas/Rules.RunOn'
+        conditions:
+          $ref: '#/components/schemas/Rules.RuleConditionProgram'
+        actions:
+          type: array
+          items:
+            $ref: '#/components/schemas/Rules.RuleAction'
+        stopProcessing:
+          type: boolean
+        mailboxId:
+          anyOf:
+            - type: integer
+              format: int64
+            - type: 'null'
+        isTransportRule:
+          type: boolean
+      x-setjoin-non-null-optionals: true
+    Rules.AdminRuleMatch:
+      type: object
+      required:
+        - messageId
+        - receivedAt
+        - fromAddr
+        - subject
+        - wouldMatch
+      properties:
+        messageId:
+          type: integer
+          format: int64
+        receivedAt:
+          type: string
+        fromAddr:
+          type: string
+        subject:
+          type: string
+        wouldMatch:
+          type: boolean
+    Rules.AdminRuleTestResult:
+      type: object
+      required:
+        - ruleId
+        - conditions
+        - actions
+        - matches
+      properties:
+        ruleId:
+          type: integer
+          format: int64
+        conditions:
+          anyOf:
+            - $ref: '#/components/schemas/Rules.RuleConditionProgram'
+            - type: 'null'
+        actions:
+          anyOf:
+            - type: array
+              items:
+                $ref: '#/components/schemas/Rules.RuleAction'
+            - type: 'null'
+        matches:
+          type: array
+          items:
+            $ref: '#/components/schemas/Rules.AdminRuleMatch'
+    Rules.AdminRuleUpdateInput:
+      type: object
+      properties:
+        name:
+          type: string
+        enabled:
+          type: boolean
+        priority:
+          type: integer
+          format: int32
+          minimum: 0
+          maximum: 100
+        runOn:
+          $ref: '#/components/schemas/Rules.RunOn'
+        conditions:
+          $ref: '#/components/schemas/Rules.RuleConditionProgram'
+        actions:
+          type: array
+          items:
+            $ref: '#/components/schemas/Rules.RuleAction'
+        stopProcessing:
+          type: boolean
+        mailboxId:
+          anyOf:
+            - type: integer
+              format: int64
+            - type: 'null'
+        isTransportRule:
+          type: boolean
+      x-setjoin-non-null-optionals: true
     Rules.ApplyJobStatus:
       type: string
       enum:
@@ -17366,6 +18475,16 @@ components:
           type: integer
           format: int64
       description: Identifier of a newly created rule.
+    Rules.ForwardingCreate:
+      type: object
+      required:
+        - address
+      properties:
+        address:
+          type: string
+        keepOriginal:
+          type: boolean
+      x-setjoin-strict: true
     Rules.ForwardingEdit:
       type: object
       required:
@@ -17381,7 +18500,50 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/Rules.RuleAction'
+          x-setjoin-opaque-items: true
       description: Lossless update to an already-bound incoming forwarding rule in the authenticated administrator's primary mailbox.
+      x-setjoin-strict: true
+    Rules.InstantiatedRuleResponse:
+      type: object
+      required:
+        - id
+        - name
+        - category
+      properties:
+        id:
+          type: integer
+          format: int64
+        name:
+          type: string
+        category:
+          type: string
+    Rules.ResolvedRuleTemplate:
+      type: object
+      required:
+        - id
+        - name
+        - category
+        - conditions
+        - actions
+        - parameters
+      properties:
+        id:
+          type: integer
+          format: int64
+        name:
+          type: string
+        category:
+          type: string
+        conditions:
+          $ref: '#/components/schemas/Rules.RuleConditionProgram'
+        actions:
+          type: array
+          items:
+            $ref: '#/components/schemas/Rules.RuleAction'
+        parameters:
+          type: array
+          items:
+            $ref: '#/components/schemas/Rules.RuleTemplateParameter'
     Rules.RetroWindow:
       type: string
       enum:
@@ -17409,30 +18571,65 @@ components:
           additionalProperties:
             type: string
       description: A rule-engine action executed when conditions match.
-    Rules.RuleCondition:
+      x-setjoin-strict: true
+    Rules.RuleConditionGroup:
+      type: object
+      required:
+        - conditions
+      properties:
+        operator:
+          $ref: '#/components/schemas/Rules.RuleConditionOperator'
+        conditions:
+          type: array
+          items:
+            $ref: '#/components/schemas/Rules.RuleConditionNode'
+      x-setjoin-strict: true
+    Rules.RuleConditionLeaf:
       type: object
       required:
         - field
         - op
-        - value
       properties:
         field:
           type: string
         op:
           type: string
         value:
-          type: string
-      description: A rule-engine condition matching message attributes.
+          $ref: '#/components/schemas/Rules.RuleConditionValue'
+      unevaluatedProperties:
+        not: {}
+      x-setjoin-strict: true
+    Rules.RuleConditionNode:
+      anyOf:
+        - $ref: '#/components/schemas/Rules.RuleConditionGroup'
+        - $ref: '#/components/schemas/Rules.RuleConditionLeaf'
+    Rules.RuleConditionOperator:
+      type: string
+      enum:
+        - AND
+        - OR
+        - NOT
+    Rules.RuleConditionProgram:
+      anyOf:
+        - type: array
+          items:
+            $ref: '#/components/schemas/Rules.RuleConditionNode'
+        - $ref: '#/components/schemas/Rules.RuleConditionGroup'
+        - $ref: '#/components/schemas/Rules.RuleConditionLeaf'
+    Rules.RuleConditionValue:
+      anyOf:
+        - type: string
+        - type: boolean
+        - type: integer
+          format: int64
+        - type: number
+          format: double
     Rules.RuleInput:
       type: object
       required:
         - name
-        - enabled
-        - priority
-        - runOn
         - conditions
         - actions
-        - stopProcessing
       properties:
         name:
           type: string
@@ -17441,23 +18638,157 @@ components:
         priority:
           type: integer
           format: int32
+          minimum: 0
+          maximum: 100
         runOn:
           $ref: '#/components/schemas/Rules.RunOn'
         conditions:
-          anyOf:
-            - type: array
-              items:
-                $ref: '#/components/schemas/Rules.RuleCondition'
-            - type: 'null'
+          $ref: '#/components/schemas/Rules.RuleConditionProgram'
         actions:
-          anyOf:
-            - type: array
-              items:
-                $ref: '#/components/schemas/Rules.RuleAction'
-            - type: 'null'
+          type: array
+          items:
+            $ref: '#/components/schemas/Rules.RuleAction'
         stopProcessing:
           type: boolean
       description: Payload to create a personal mail rule.
+      x-setjoin-non-null-optionals: true
+    Rules.RuleTemplate:
+      type: object
+      required:
+        - id
+        - name
+        - category
+        - conditions
+        - actions
+        - parameters
+        - description
+        - isSystem
+        - sortOrder
+      properties:
+        id:
+          type: integer
+          format: int64
+        name:
+          type: string
+        category:
+          type: string
+        conditions:
+          $ref: '#/components/schemas/Rules.RuleConditionProgram'
+        actions:
+          type: array
+          items:
+            $ref: '#/components/schemas/Rules.RuleAction'
+        parameters:
+          type: array
+          items:
+            $ref: '#/components/schemas/Rules.RuleTemplateParameter'
+        description:
+          type: string
+        isSystem:
+          type: boolean
+        sortOrder:
+          type: integer
+          format: int32
+        enabled:
+          type: boolean
+    Rules.RuleTemplateInput:
+      type: object
+      required:
+        - name
+        - category
+        - conditions
+        - actions
+      properties:
+        name:
+          type: string
+        description:
+          anyOf:
+            - type: string
+            - type: 'null'
+        category:
+          type: string
+        conditions:
+          $ref: '#/components/schemas/Rules.RuleConditionProgram'
+        actions:
+          type: array
+          items:
+            $ref: '#/components/schemas/Rules.RuleAction'
+        parameters:
+          type: array
+          items:
+            $ref: '#/components/schemas/Rules.RuleTemplateParameter'
+        enabled:
+          type: boolean
+        sortOrder:
+          type: integer
+          format: int32
+      x-setjoin-non-null-optionals: true
+    Rules.RuleTemplateParameter:
+      type: object
+      required:
+        - key
+        - label
+        - type
+      properties:
+        key:
+          type: string
+        label:
+          type: string
+        type:
+          type: string
+        required:
+          type: boolean
+    Rules.RuleTemplateUpdateInput:
+      type: object
+      properties:
+        name:
+          type: string
+        description:
+          anyOf:
+            - type: string
+            - type: 'null'
+        category:
+          type: string
+        conditions:
+          $ref: '#/components/schemas/Rules.RuleConditionProgram'
+        actions:
+          type: array
+          items:
+            $ref: '#/components/schemas/Rules.RuleAction'
+        parameters:
+          type: array
+          items:
+            $ref: '#/components/schemas/Rules.RuleTemplateParameter'
+        enabled:
+          type: boolean
+        sortOrder:
+          type: integer
+          format: int32
+      x-setjoin-non-null-optionals: true
+    Rules.RuleTemplateVisibility:
+      type: object
+      required:
+        - userId
+        - hidden
+      properties:
+        userId:
+          anyOf:
+            - type: integer
+              format: int64
+            - type: 'null'
+        hidden:
+          type: boolean
+    Rules.RuleTemplateVisibilityInput:
+      type: object
+      properties:
+        userId:
+          anyOf:
+            - type: integer
+              format: int64
+            - type: 'null'
+        hidden:
+          type: boolean
+      x-setjoin-non-null-optionals: true
     Rules.RuleUpdateInput:
       type: object
       properties:
@@ -17468,23 +18799,20 @@ components:
         priority:
           type: integer
           format: int32
+          minimum: 0
+          maximum: 100
         runOn:
           $ref: '#/components/schemas/Rules.RunOn'
         conditions:
-          anyOf:
-            - type: array
-              items:
-                $ref: '#/components/schemas/Rules.RuleCondition'
-            - type: 'null'
+          $ref: '#/components/schemas/Rules.RuleConditionProgram'
         actions:
-          anyOf:
-            - type: array
-              items:
-                $ref: '#/components/schemas/Rules.RuleAction'
-            - type: 'null'
+          type: array
+          items:
+            $ref: '#/components/schemas/Rules.RuleAction'
         stopProcessing:
           type: boolean
-      description: Payload to update a personal mail rule (partial fields accepted server-side).
+      description: Omitted fields retain their stored values.
+      x-setjoin-non-null-optionals: true
     Rules.RunOn:
       type: string
       enum:
@@ -17492,6 +18820,12 @@ components:
         - client
         - both
       description: Where a mail rule executes.
+    Rules.TemplateBindings:
+      type: object
+      additionalProperties:
+        anyOf:
+          - type: string
+          - type: 'null'
     Rules.UserRule:
       type: object
       required:
@@ -17527,9 +18861,7 @@ components:
           type: boolean
         conditions:
           anyOf:
-            - type: array
-              items:
-                $ref: '#/components/schemas/Rules.RuleCondition'
+            - $ref: '#/components/schemas/Rules.RuleConditionProgram'
             - type: 'null'
         actions:
           anyOf:

@@ -662,21 +662,8 @@ export async function adminUserSetAppAccess(
 
 // ── Rules ──
 
-export interface AdminRule {
-  mailboxId?: number;
-  forwardingKeepOriginal?: boolean;
-  id: number;
-  name: string;
-  enabled: boolean;
-  priority: number;
-  runOn: string;
-  isTransportRule: boolean;
-  conditions: unknown;
-  actions: unknown;
-  stopProcessing: boolean;
-  createdAt: string;
-  updatedAt: string;
-}
+export type AdminRule = components["schemas"]["Rules.AdminRule"];
+export type AdminRuleUpdateInput = components["schemas"]["Rules.AdminRuleUpdateInput"];
 
 // ── Retention Policies ──
 
@@ -800,22 +787,27 @@ export async function adminDomainDelete(id: number): Promise<void> {
 // ── Rules ──
 
 export async function adminRuleList(): Promise<AdminRule[]> {
-  const res = await adminFetch("/admin/rules");
-  return (await res.json()) as AdminRule[];
+  const { data, error, response } = await adminEdgeClient.GET("/api/admin/rules");
+  if (!response.ok || data === undefined) throw toEdgeProblemError(error, response);
+  return data;
 }
 
 export async function adminRuleUpdate(
   id: number,
-  data: Partial<AdminRule>,
+  data: AdminRuleUpdateInput,
 ): Promise<void> {
-  await adminFetch(`/admin/rules/${id}`, {
-    method: "PUT",
-    body: JSON.stringify(data),
+  const { error, response } = await adminEdgeClient.PUT("/api/admin/rules/{id}", {
+    params: { path: { id } },
+    body: data,
   });
+  if (!response.ok) throw toEdgeProblemError(error, response);
 }
 
 export async function adminRuleDelete(id: number): Promise<void> {
-  await adminFetch(`/admin/rules/${id}`, { method: "DELETE" });
+  const { error, response } = await adminEdgeClient.DELETE("/api/admin/rules/{id}", {
+    params: { path: { id } },
+  });
+  if (!response.ok) throw toEdgeProblemError(error, response);
 }
 
 // ── System Config ──

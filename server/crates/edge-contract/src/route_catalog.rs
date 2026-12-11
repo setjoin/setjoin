@@ -1935,6 +1935,13 @@ pub static ROUTE_GROUPS: &[RouteGroup] = &[
     },
 ];
 
+/// Family 9 uses the same native registrations for gateway dispatch and EdgeContract coverage.
+pub fn rule_registrations() -> impl Iterator<Item = (&'static str, &'static str)> {
+    registrations().filter_map(|(group, method, path)| {
+        (group.listener == "gateway" && group.family == 9).then_some((method, path))
+    })
+}
+
 /// Iterate each HTTP registration once with its inherited group metadata.
 pub fn registrations() -> impl Iterator<Item = (&'static RouteGroup, &'static str, &'static str)> {
     ROUTE_GROUPS.iter().flat_map(|group| {

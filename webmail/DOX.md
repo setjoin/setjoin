@@ -97,6 +97,10 @@ Spec-writing contract lives in **`e2e/AGENTS.md`** (tag routing, network-ACK per
 
 Migrated admin modules share `adminEdgeClient` for `no-store` requests, the `/login` redirect and plain 403 access-denied messages. User offline requests use a separate client with redirects disabled and operation-specific errors.
 
+Family 9 rule clients use the generated EdgeContract types. Personal and admin
+toggles send only the enabled field. Personal rule lists retain recursive condition
+programs for display and undo, and offer the flat editor for representable rules.
+
 All app JSON is served under **`/api/…`** (the gateway mounts its API mux there via StripPrefix; registrations in `main.go` keep root-relative literals). The SPA and the API can no longer collide: an old-path GET falls through to the SPA page, an old-path non-GET gets a one-release 308 to `/api/…`. Client rules: direct `fetch`/`httpRequest`/`typedFetch` literals start with `/api` (or a pinned prefix); `adminFetch` prepends `/api` itself (its `API_BASE` seam) so its callers keep `/admin/…` paths. The only root-served surfaces are the pinned prefixes in `scripts/api-pinned-prefixes.txt` (protocol, IdP-registered, links in sent mail, pre-auth bootstrap, ops probes) — `scripts/guards/check-api-namespace.sh` (run-guards manifest) enforces the pinned-file↔`main.go` sync, pinned-vs-SPA-page collisions, and that webmail source never fetches app JSON at a root path. The service worker is deny-by-default: only exact generated public-asset paths are cache-first; `/api/` and every pinned/user-derived request are network-only (`sw-strategy.ts`).
 
 `/guest-invite/accept` is the pre-authenticated browser landing for the pinned

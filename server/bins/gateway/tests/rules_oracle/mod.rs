@@ -1,4 +1,6 @@
 //! F09 frozen-Go HTTP observations; ordinary replay has no Go upstream.
+pub mod cutover;
+mod edge_expectations;
 mod mask;
 mod profiles;
 mod templates;
@@ -147,7 +149,7 @@ async fn run_at(
         let mut cut_task=None;
         if matches!(fault,Some("commit-before"|"commit-after")) {
             let cut=if fault==Some("commit-after"){common::commit::CommitCut::AfterCommit}else{common::commit::CommitCut::BeforeCommit};
-            let worker=action.starts_with("admin-");
+            let worker=action.starts_with("admin-") || matches!(action, "template-create" | "template-visibility-set");
             let (dsn,task)=common::commit::commit_cut_proxy(if worker{&worker_dsn}else{&request_dsn},cut).await;
             if worker{worker_dsn=dsn}else{request_dsn=dsn};cut_task=Some(task);
         }
@@ -186,7 +188,7 @@ async fn run_at(
             if !metrics.lines().any(|l|l=="setjoin_gateway_proxied_to_go_total 0")||!metrics.lines().any(|l|l=="setjoin_gateway_proxied_to_go_by_family_total{family=\"F09\"} 0"){return Err(format!("replay attempted Go: {metrics}").into());}
         }
         server.abort(); let _=server.await;
-        let ids=vec![("MAILBOXID",a.mailbox,"<mailbox-actor>".into()),("MAILBOXID",b.mailbox,"<mailbox-other>".into()),("mailboxId",a.mailbox,"<mailbox-actor>".into()),("mailboxId",b.mailbox,"<mailbox-other>".into()),("mailbox_id",a.mailbox,"<mailbox-actor>".into()),("mailbox_id",b.mailbox,"<mailbox-other>".into()),("user_id",a.user,"<actor>".into()),("actor_id",a.user,"<actor>".into()),("userId",a.user,"<actor>".into()),("user_id",b.user,"<other>".into()),("userId",b.user,"<other>".into())];
+        let ids=vec![("MAILBOXID",a.mailbox,"<mailbox-actor>".into()),("MAILBOXID",b.mailbox,"<mailbox-other>".into()),("mailboxId",a.mailbox,"<mailbox-actor>".into()),("mailboxId",b.mailbox,"<mailbox-other>".into()),("mailbox_id",a.mailbox,"<mailbox-actor>".into()),("mailbox_id",b.mailbox,"<mailbox-other>".into()),("user_id",a.user,"<actor>".into()),("actor_id",a.user,"<actor>".into()),("userId",a.user,"<actor>".into()),("user_id",b.user,"<other>".into()),("userId",a.user,"<actor>".into()),("userId",b.user,"<other>".into())];
         let tidy=|t:&str| {
             let base=mask::mask_timestamps(&mask::mask_ids(t,&ids)).replace(&format!("domain={}",b.domain),"domain=<scope-domain>").replace(&format!("\"mailboxId\":\"{}\"",b.mailbox),"\"mailboxId\":\"<mailbox-other>\"");
             if action.starts_with("retro-") {mask::mask_strings(&base.replace(&format!("rules_retro:{}:",a.mailbox),"rules_retro:<mailbox-actor>:"),&["actionId","id"])}else{base}
@@ -199,10 +201,11 @@ async fn run_at(
         let normalized_body=tidy(&body);
         let shown_body=if body.len()>1024{format!("<{} normalized bytes; sha256={:x}>",normalized_body.len(),sha2::Sha256::digest(normalized_body.as_bytes()))}else{normalized_body};
         let mut shown_request=if body.is_empty(){json!({"method":method,"path":pattern})}else{json!({"method":method,"path":pattern,"body":shown_body})};
-        if !query.is_empty(){shown_request["query"]=json!(query.replace(&format!("mailboxId={}",a.mailbox),"mailboxId=<mailbox-actor>").replace(&format!("mailboxId={}",b.mailbox),"mailboxId=<mailbox-other>").replace(&format!("userId={}",b.user),"userId=<other>"));}
+        if !query.is_empty(){shown_request["query"]=json!(query.replace(&format!("mailboxId={}",a.mailbox),"mailboxId=<mailbox-actor>").replace(&format!("mailboxId={}",b.mailbox),"mailboxId=<mailbox-other>").replace(&format!("userId={}",b.user),"userId=<other>").replace(&format!("userId={}",a.user),"userId=<actor>"));}
         if action.starts_with("template-")||label.starts_with("from-template"){shown_request["fixture"]=json!(if legacy{"legacy-tables"}else{"active-schema"});}
         let observation=json!({"request":shown_request,"response":{"status":status,"headers":headers,"body":text},"effects":[{"table":"rules","before":serde_json::from_str::<Value>(&tidy(&before.to_string()))?,"after":serde_json::from_str::<Value>(&tidy(&after.to_string()))?}],"audit":audit,"notify":serde_json::from_str::<Value>(&tidy(&json!(events).to_string()))?});
         if fault.is_none() && action == "personal-list" && label == "success" && status != 200 { return Err(format!("personal list must answer 200, got {status}: {raw}").into()); }
+        let instance = decoded_instance(&path);
         let path=std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("../../tests/conformance/rules/goldens/{action}-{label}.json"));
         if let Some(mut task)=cut_task {
             let cut=tokio::time::timeout(std::time::Duration::from_secs(5),&mut task).await???;
@@ -216,6 +219,7 @@ async fn run_at(
                 let mut expected:Value=serde_json::from_slice(&std::fs::read(path)?)?;
                 let mut observation = observation;
                 normalize_issue267_expected(action, label, &mut expected, &mut observation);
+                edge_expectations::apply(action, label, &instance, &mut expected, &mut observation)?;
                 for field in ["effects","audit","notify"] {golden::compare(&expected["observation"][field],&observation[field])?;}
             } else {
                 assert_eq!(observation["effects"][0]["before"],observation["effects"][0]["after"],"uncommitted command changed data/state");
@@ -250,6 +254,7 @@ async fn run_at(
             if rows.exists(){let rows:Value=serde_json::from_slice(&std::fs::read(rows)?)?;golden::compare(&expected["observation"]["effects"],&rows["effects"])?;}
             let mut observation = observation;
             normalize_issue267_expected(action, label, &mut expected, &mut observation);
+                edge_expectations::apply(action, label, &instance, &mut expected, &mut observation)?;
             let compared=golden::compare(&expected["observation"],&observation);
             if fault==Some("no-tenant-filter"){
                 compared?;
@@ -310,11 +315,24 @@ async fn run_at(
             &[],
         )
         .await?;
+    owner
+        .execute(
+            "DELETE FROM notify_intents WHERE channel='sync' AND payload IN ($1,$2)",
+            &[
+                &format!("mailbox:{}:0:Rule", a.mailbox),
+                &format!("mailbox:{}:0:Rule", b.mailbox),
+            ],
+        )
+        .await?;
     for account in [&a, &b] {
         common::remove_blob_account(&owner, account).await?;
     }
     owner.batch_execute(&format!("BEGIN; SET LOCAL session_replication_role=replica; DELETE FROM admin_audit_log WHERE id>{audit_start}; COMMIT;")).await?;
     result
+}
+
+fn decoded_instance(path: &str) -> String {
+    String::from_utf8_lossy(&setjoin_http_wire::query::unescape_percent(path)).into_owned()
 }
 
 async fn snapshot(
