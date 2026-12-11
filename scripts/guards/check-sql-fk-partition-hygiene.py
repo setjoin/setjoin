@@ -208,7 +208,7 @@ def load_baseline(path: Path) -> list[str]:
             f"baseline 'unindexed_fks' must be sorted lexicographically: {path}"
         )
     declared_count = data.get("unindexed_fk_count")
-    if declared_count is not None and declared_count != len(entries):
+    if type(declared_count) is not int or declared_count != len(entries):
         raise ValueError(
             f"baseline 'unindexed_fk_count' ({declared_count}) != len(unindexed_fks) ({len(entries)}): {path}"
         )
@@ -301,6 +301,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--dbname", default=None)
     parser.add_argument("--baseline", type=Path, default=default_baseline)
     parser.add_argument(
+        "--check-baseline-only",
+        action="store_true",
+        help="Validate --baseline without contacting PostgreSQL.",
+    )
+    parser.add_argument(
         "--write-baseline",
         action="store_true",
         help="Write the current unindexed FK set to --baseline and exit.",
@@ -311,6 +316,21 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Print all currently unindexed FKs and exit.",
     )
     args = parser.parse_args(argv)
+
+    if args.check_baseline_only or not (args.print_unindexed or args.write_baseline):
+        try:
+            baseline_unindexed = load_baseline(args.baseline)
+        except (OSError, TypeError, ValueError) as exc:
+            print(
+                f"✗ check-sql-fk-partition-hygiene: INVALID_BASELINE: {exc}",
+                file=sys.stderr,
+            )
+            return 1
+        if args.check_baseline_only:
+            print(
+                f"check-sql-fk-baseline-json: PASS ({len(baseline_unindexed)} entries)"
+            )
+            return 0
 
     psql_cmd = build_psql_base_cmd(
         dsn=args.dsn,
@@ -338,15 +358,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             f"Wrote {len(current_unindexed)} unindexed FK fingerprint(s) to {args.baseline}"
         )
         return 0
-
-    try:
-        baseline_unindexed = load_baseline(args.baseline)
-    except (OSError, TypeError, ValueError, json.JSONDecodeError) as exc:
-        print(
-            f"✗ check-sql-fk-partition-hygiene: INVALID_BASELINE: {exc}",
-            file=sys.stderr,
-        )
-        return 1
 
     new_fks, stale_fks = evaluate_ratchet(current_unindexed, baseline_unindexed)
     leaked_parts = [p for p in default_parts if p[3] > 0]

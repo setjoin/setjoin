@@ -59,6 +59,57 @@ if command -v node >/dev/null 2>&1 && [ -x "$EDGE_DIR/node_modules/.bin/tsp" ] &
   if [ "$fail" != 0 ]; then
     exit 1
   fi
+
+  # Verify deny_unknown_fields <-> additionalProperties: false parity in Node (no python3 dependency).
+  abs_openapi="$(cd "$(dirname "$COMMITTED_OPENAPI")" && pwd)/$(basename "$COMMITTED_OPENAPI")"
+  abs_rs="$(cd "$(dirname "$COMMITTED_RS")" && pwd)/$(basename "$COMMITTED_RS")"
+  (
+    cd "$EDGE_DIR"
+    node --input-type=module - "$abs_openapi" "$abs_rs" <<'JS'
+import fs from 'node:fs';
+import yaml from 'js-yaml';
+
+const [, , openapiPath, rsPath] = process.argv;
+const doc = yaml.load(fs.readFileSync(openapiPath, 'utf8'));
+const rsText = fs.readFileSync(rsPath, 'utf8');
+const schemas = (doc && doc.components && doc.components.schemas) || {};
+
+function rustName(schemaKey) {
+  const shortName = schemaKey.includes('.') ? schemaKey.split('.').pop() : schemaKey;
+  const parts = shortName.match(/[a-zA-Z0-9]+/g) || [];
+  return parts
+    .map((p) => (/^[0-9]/.test(p) ? `V${p}` : p.charAt(0).toUpperCase() + p.slice(1)))
+    .join('');
+}
+
+const byRustName = new Map();
+for (const [key, schema] of Object.entries(schemas)) {
+  const name = rustName(key);
+  if (!byRustName.has(name)) byRustName.set(name, []);
+  byRustName.get(name).push(schema);
+}
+
+const errors = [];
+const structRe = /^((?:[ \t]*#\[[^\n]*\][ \t]*\r?\n)+)[ \t]*pub struct (\w+)/gm;
+for (const m of rsText.matchAll(structRe)) {
+  const attrs = m[1];
+  const name = m[2];
+  if (!/#\[serde\(\s*deny_unknown_fields\s*\)\]/.test(attrs)) continue;
+  const matches = byRustName.get(name) || [];
+  if (matches.length !== 1 || typeof matches[0] !== 'object' || matches[0] === null || matches[0].additionalProperties !== false) {
+    errors.push(
+      `generated.rs ${name} uses deny_unknown_fields and requires a matching OpenAPI schema with additionalProperties: false`
+    );
+  }
+}
+
+if (errors.length > 0) {
+  for (const e of errors) console.error(`EDGE-CONTRACT-DRIFT-FAIL: ${e}`);
+  process.exit(1);
+}
+JS
+  )
+
   echo "edge-contract-drift: PASS (byte-identical OpenAPI 3.1, webmail schema.d.ts, and Rust generated.rs)"
   exit 0
 fi
@@ -68,9 +119,9 @@ if [ "${EDGE_CONTRACT_REQUIRE_TOOLS:-0}" = "1" ]; then
   exit 1
 fi
 
-# Static structural fallback when running inside a Rust-only container without node_modules.
-python3 - "$COMMITTED_OPENAPI" "$COMMITTED_TS" "$COMMITTED_RS" "$ROOT/scripts/guards/check-edge-contract-breaking.py" <<'PY'
-import importlib.util, pathlib, sys
+# Static structural and Serde parity fallback when running inside a Rust-only container without node_modules.
+python3 -B - "$COMMITTED_OPENAPI" "$COMMITTED_TS" "$COMMITTED_RS" "$ROOT/scripts/guards/check-edge-contract-breaking.py" <<'PY'
+import importlib.util, pathlib, re, sys
 
 openapi_path, ts_path, rs_path, helper_path = [pathlib.Path(p) for p in sys.argv[1:5]]
 spec = importlib.util.spec_from_file_location("breaking", str(helper_path))
@@ -94,10 +145,30 @@ for p, item in sorted((doc.get("paths") or {}).items()):
             if pair not in rs_text:
                 errors.append(f"generated.rs missing operation {pair}")
 
-if errors:
-    for e in errors:
-        print(f"EDGE-CONTRACT-DRIFT-FAIL: {e}", file=sys.stderr)
-    sys.exit(1)
 
-print(f"edge-contract-drift: PASS (static structural check; {len(doc.get('paths') or {})} paths aligned)")
+def rust_name(schema_key):
+    # Mirrors schemaRustName/toPascalCase in gen-rust-dtos.mjs.
+    parts = re.findall(r"[a-zA-Z0-9]+", schema_key.rsplit(".", 1)[-1])
+    return "".join("V" + part if part[0].isdigit() else part[0].upper() + part[1:] for part in parts)
+
+
+schemas = (doc.get("components") or {}).get("schemas") or {}
+schemas_by_rust_name = {}
+for key, schema in schemas.items():
+    schemas_by_rust_name.setdefault(rust_name(key), []).append(schema)
+
+structs = re.finditer(r"(?m)^((?:[ \t]*#\[[^\n]*\][ \t]*\n)+)[ \t]*pub struct (\w+)", rs_text)
+for attrs, name in (struct.groups() for struct in structs):
+    if not re.search(r"#\[serde\(\s*deny_unknown_fields\s*\)\]", attrs):
+        continue
+    matches = schemas_by_rust_name.get(name, [])
+    if len(matches) != 1 or not isinstance(matches[0], dict) or matches[0].get("additionalProperties") is not False:
+        errors.append(f"generated.rs {name} uses deny_unknown_fields and requires a matching OpenAPI schema with additionalProperties: false")
+
+if errors:
+    for error in errors:
+        print(f"EDGE-CONTRACT-DRIFT-FAIL: {error}", file=sys.stderr)
+    sys.exit(1)
 PY
+
+echo "edge-contract-drift: PASS (static structural and Serde parity checks)"
