@@ -1,6 +1,6 @@
 -- #764: deployed databases and fresh reducer reloads expose only the live signatures.
 BEGIN;
-SELECT plan(9);
+SELECT plan(16);
 
 SELECT ok(to_regprocedure(signature) IS NULL, signature || ' is retired')
   FROM (VALUES
@@ -11,7 +11,14 @@ SELECT ok(to_regprocedure(signature) IS NULL, signature || ' is retired')
     ('public.fold_stored_address(text)'),
     ('public.greylist_prune()'),
     ('public.prune_saml_assertions()'),
-    ('public.get_mailbox_delegates(bigint)')
+    ('public.get_mailbox_delegates(bigint)'),
+    ('public.drive_acl_shadow_start(bigint,bigint)'),
+    ('public.drive_acl_shadow_compare(bigint,bigint)'),
+    ('public.drive_acl_shadow_classify(bigint,bigint,bigint,bigint,text,text)'),
+    ('public.drive_acl_cutover_evidence_record(bigint,bigint,boolean,boolean,text)'),
+    ('public.drive_acl_cutover(bigint,bigint,bigint)'),
+    ('public.drive_acl_rollback(bigint,bigint)'),
+    ('public.drive_acl_shadow_readiness(bigint,bigint)')
   ) AS retired(signature);
 
 SELECT ok(to_regprocedure('public.rate_limit_prune()') IS NOT NULL, 'stale rate-limit cleanup remains available');

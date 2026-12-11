@@ -588,9 +588,15 @@ canonical node access.
   ledger and `worker_ownership.pg` are required gates.
 - V187 shadow state, mismatch, and cutover evidence tables retain FORCE RLS.
   `tests/drive_acl_shadow_cutover.pg` seeds retained rows in the privileged test
-  session and verifies non-admin denial as `setjoin_app`. The
+  session and verifies non-admin denial as `setjoin_app`.
+- V319 (#831) retires the seven Drive ACL shadow reducers. Under an exclusive
+  table lock, a temporary validated CHECK scans all `drive_spaces` rows under
+  FORCE RLS and aborts the migration if any remain in `shadow` mode. V319 removes
+  the CHECK before dropping the exact signatures and recording the version in the
+  same transaction. Replay verifies the signatures are still absent.
+  `tests/retired_reducer_signatures.pg` pins their removal. The
   [operator runbook](../docs/guides/DRIVE_ACL_OPERATIONS.md#v319-upgrade-preflight)
-  covers disposition of remaining shadow spaces before V319.
+  covers disposition of remaining shadow spaces before upgrade.
 
 Primary tests are `drive_acl_foundation.pg`, `drive_acl_effective_access.pg`,
 `drive_acl_mutation.pg`, `drive_acl_projection.pg`,
