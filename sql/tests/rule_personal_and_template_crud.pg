@@ -1,5 +1,5 @@
 BEGIN;
-SELECT plan(59);
+SELECT plan(63);
 
 SELECT mk_account('rule-crud-owner') AS mb, mk_account('rule-crud-other') AS other_mb \gset
 SELECT user_id AS actor FROM public.mailboxes WHERE id = :mb \gset
@@ -14,6 +14,9 @@ VALUES (:other_mb, 'Foreign rule') RETURNING id AS other_id \gset
 INSERT INTO public.rules(mailbox_id, name, enabled, run_on, actions)
 VALUES (:mb, 'Client forwarding', true, 'client', '[{"type":"forward_to","params":{"address":"desk@internal"}}]')
 RETURNING id AS client_rule, to_jsonb(rules) AS client_before \gset
+INSERT INTO public.rules(mailbox_id, name, enabled, run_on, actions)
+VALUES (:mb, 'Disabled client forwarding', false, 'client', '[{"type":"forward_to","params":{"address":"desk@internal"}}]')
+RETURNING id AS disabled_client_rule \gset
 
 SET LOCAL ROLE setjoin_app;
 SET LOCAL app.current_user_id = :'actor';
@@ -40,6 +43,12 @@ SELECT throws_ok(format(
     'enabling a legacy forwarding rule checks the effective program');
 SELECT is((SELECT enabled FROM public.rules WHERE id = :forwarding_id), false, 'rejected enable leaves the rule disabled');
 SELECT throws_ok(format(
+    'SELECT public.rule_personal_update(%s,%s,%s,NULL,true,NULL,NULL,NULL,NULL,NULL)', :mb, :actor, :disabled_client_rule),
+    '22P02', 'action type "forward_to" is not allowed on personal rules (organize-only)',
+    'explicitly enabling a disabled client-only forwarding rule checks the effective program');
+SELECT is((SELECT enabled FROM public.rules WHERE id = :disabled_client_rule), false,
+    'rejected client-only enable leaves the rule disabled');
+SELECT throws_ok(format(
     $$SELECT public.rule_personal_update(%s,%s,%s,NULL,NULL,NULL,%L,NULL,NULL,NULL)$$,
     :mb, :actor, :client_rule, run_on),
     '22P02', 'action type "forward_to" is not allowed on personal rules (organize-only)',
@@ -61,7 +70,7 @@ RESET ROLE;
 SELECT is((SELECT count(*) FROM public.mailbox_audit_log
     WHERE mailbox_id=:mb AND details->>'rule_id'=:'client_rule'), 0::bigint,
     'rejected runOn edits leave no mailbox audit');
-DELETE FROM public.rules WHERE id=:client_rule AND mailbox_id=:mb;
+DELETE FROM public.rules WHERE id IN (:client_rule, :disabled_client_rule) AND mailbox_id=:mb;
 SELECT results_eq(
     format($$SELECT action,count(*) FROM public.mailbox_audit_log WHERE mailbox_id=%s AND actor_user_id=%s
         AND message_id IS NULL AND details->>'rule_id'=%L GROUP BY action ORDER BY action$$, :mb, :actor, :'rule_id'),
@@ -175,6 +184,15 @@ SELECT is((SELECT count(*) FROM public.mailbox_audit_log WHERE mailbox_id=:mb AN
 SELECT is(public.entity_state(:mb, 'Rule'), 5::bigint, 'instantiation bumps Rule state exactly once');
 SELECT is((SELECT count(*) FROM public.notify_intents WHERE channel='sync' AND payload='mailbox:' || :mb || ':0:Rule'),
     5::bigint, 'instantiation emits one owner-only Rule bell');
+
+SET LOCAL ROLE setjoin_app;
+SET LOCAL app.current_user_id = :'actor';
+SET LOCAL app.current_mailbox_id = :'mb';
+SELECT is(public.rule_personal_update(:mb, :actor, :instantiated, 'Renamed forwarding', NULL, NULL, NULL, NULL, NULL, NULL),
+    true, 'name-only edit on an already-enabled admin-created forwarding rule succeeds');
+SELECT is((SELECT name FROM public.rules WHERE id = :instantiated), 'Renamed forwarding',
+    'name-only edit updates the admin-created forwarding rule name');
+RESET ROLE;
 
 SELECT public.rule_template_create(:actor, 'Custom', 'Description', 'general',
     '{"field":"has_attachments","op":"is_true"}', '[{"type":"mark_read"}]', '[]', true, 3) AS template_id \gset

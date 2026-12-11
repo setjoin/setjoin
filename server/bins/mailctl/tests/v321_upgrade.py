@@ -1,5 +1,8 @@
 """V318 upgrade rehearsal against an explicitly assigned disposable database."""
 
+if not __debug__:
+    raise RuntimeError("v321_upgrade.py must not run with Python optimization (-O / PYTHONOPTIMIZE)")
+
 import argparse
 import json
 import os
@@ -57,8 +60,11 @@ def assert_source_parity():
 
 
 class Rehearsal:
-    def __init__(self, binary, database):
+    def __init__(self, binary, database, superuser_dsn=None):
+        if not __debug__:
+            raise RuntimeError("v321_upgrade.py requires assertions enabled (do not pass -O)")
         self.binary = binary.resolve()
+        self.superuser_dsn = superuser_dsn
         self.dsns = {
             OWNER: os.environ["TEST_DB_DSN"],
             APP: os.environ["DB_APP_DSN"],
@@ -263,7 +269,10 @@ class Rehearsal:
         _, other_actor = self.account("v321-other")
         self.v319_failures(ledger, actor)
         self.v320_failures(mailbox, actor, other_actor)
-        assert "database schema is now at version 321" in self.apply()
+        if self.superuser_dsn:
+            self.v320_worker_drift(mailbox, other_actor)
+        upgrade_out = self.apply()
+        assert "database schema is now at version 321" in upgrade_out, upgrade_out
         applied = self.ledger()
         assert [line.split("|")[0] for line in applied] == ["318", "319", "320", "321"]
         assert self.sql(LEGACY_USER_COLUMN) == "f"
@@ -281,16 +290,44 @@ class Rehearsal:
         self.v320_tampered_replay()
         for version in (319, 320, 321):
             self.replay(version)
-        assert self.apply() == "database schema is up to date (version 321)"
+        replay_out = self.apply()
+        assert replay_out == "database schema is up to date (version 321)", replay_out
         assert self.ledger() == applied
         assert self.sql("SELECT has_schema_privilege('setjoin_worker','public','CREATE')") == "f"
         print("PASS V318 owner upgrade, V319/V320 rollback and replay, and V321 chunk execution")
+
+    def v320_worker_drift(self, mailbox, other_actor):
+        rule = int(self.sql(
+            "INSERT INTO public.rules(mailbox_id,user_id,is_transport_rule,name) "
+            f"VALUES ({mailbox},{other_actor},false,'v320-worker-drift') RETURNING id", role=WORKER
+        ))
+        original_query = f"SELECT to_jsonb(r) FROM public.rules r WHERE id={rule}"
+        original = json.loads(self.sql(original_query, role=WORKER))
+        try:
+            check_result(subprocess.run(
+                ["psql", "-XwqAt", "-v", "ON_ERROR_STOP=1", "-d", self.superuser_dsn,
+                 "-c", "ALTER ROLE setjoin_worker NOBYPASSRLS"],
+                capture_output=True, text=True, timeout=30,
+            ))
+            self.apply("V320 preflight refused: row security is still active")
+            assert [line.split("|")[0] for line in self.ledger()] == ["318", "319"]
+            assert self.sql(LEGACY_USER_COLUMN) == "t"
+        finally:
+            check_result(subprocess.run(
+                ["psql", "-XwqAt", "-v", "ON_ERROR_STOP=1", "-d", self.superuser_dsn,
+                 "-c", "ALTER ROLE setjoin_worker BYPASSRLS"],
+                capture_output=True, text=True, timeout=30,
+            ))
+            assert json.loads(self.sql(original_query, role=WORKER)) == original
+            self.sql(f"DELETE FROM public.rules WHERE id={rule}", role=WORKER)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mailctl", type=Path)
     parser.add_argument("--database", required=True, help="assigned disposable V318 database name")
+    parser.add_argument("--superuser-dsn", default=os.environ.get("DB_SUPERUSER_DSN"),
+                        help="optional superuser DSN to also exercise setjoin_worker NOBYPASSRLS drift")
     args = parser.parse_args()
     assert_source_parity()
-    Rehearsal(args.mailctl, args.database).run()
+    Rehearsal(args.mailctl, args.database, superuser_dsn=args.superuser_dsn).run()

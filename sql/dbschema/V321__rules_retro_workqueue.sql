@@ -681,7 +681,8 @@ BEGIN
     v_effective_enabled := COALESCE(p_enabled, v_existing.enabled);
     v_effective_run_on := COALESCE(NULLIF(p_run_on, ''), v_existing.run_on);
     IF p_conditions IS NOT NULL OR p_actions IS NOT NULL
-       OR (v_effective_enabled AND v_effective_run_on IN ('server', 'both')) THEN
+       OR p_enabled IS TRUE
+       OR (v_effective_enabled AND v_existing.run_on = 'client' AND v_effective_run_on IN ('server', 'both')) THEN
         PERFORM public.rule_validate_conditions(v_conditions, true);
         PERFORM public.rule_validate_actions(v_actions, true);
     END IF;

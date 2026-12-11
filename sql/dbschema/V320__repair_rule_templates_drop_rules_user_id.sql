@@ -100,6 +100,11 @@ BEGIN
             v_switched := TRUE;
         END IF;
 
+        IF pg_catalog.row_security_active('public.rules'::regclass)
+           OR pg_catalog.row_security_active('public.mailboxes'::regclass) THEN
+            RAISE EXCEPTION 'V320 preflight refused: row security is still active on public.rules or public.mailboxes';
+        END IF;
+
         SELECT EXISTS (
             SELECT 1
             FROM public.rules r
