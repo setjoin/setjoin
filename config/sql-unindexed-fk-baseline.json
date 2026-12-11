@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "policy": "Exact-occurrence ratchet for legacy unindexed PostgreSQL foreign keys (#715). New unindexed FKs fail the guard; fixed or dropped legacy FKs must be removed from unindexed_fks.",
-  "unindexed_fk_count": 314,
+  "unindexed_fk_count": 313,
   "unindexed_fks": [
     "access_review_campaigns.access_review_campaigns_closed_by_fkey (closed_by) -> users",
     "access_review_campaigns.access_review_campaigns_created_by_fkey (created_by) -> users",
