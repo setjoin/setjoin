@@ -98,9 +98,9 @@ is cached. Cleanup remains exact-prefix only.
 
 ## V319 upgrade preflight
 
-Before applying V319, inventory spaces still in `shadow` under approved
-privileged read-only access. Keep opaque space IDs in the restricted change
-record.
+V319 aborts if any space remains in `shadow` mode. Before applying it, inventory
+those spaces under approved privileged read-only access. Keep opaque space IDs
+in the restricted change record.
 
 ```sql
 SELECT id FROM drive_spaces WHERE acl_mode='shadow' ORDER BY id;
@@ -127,9 +127,9 @@ SELECT mismatch_kind,count(*) AS open_mismatches
   mode. Confirm runtime allow and deny results and require a full managed-client
   visibility reconcile before reopening the space.
 - If a space fails any preflight check, keep it in read-only quarantine. Block
-  client access wherever reads cannot be proven safe. Hold the upgrade if
-  quarantine cannot be enforced or any shadow space is missing a recorded
-  disposition. Verify quarantine still holds after upgrading.
+  client access wherever reads cannot be proven safe. Hold the upgrade until
+  every shadow space has an approved disposition and the inventory is empty.
+  Verify any required quarantine still holds after upgrading.
 
 ## Rollback and OFF-state proof
 
