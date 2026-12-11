@@ -533,7 +533,7 @@ pub const TEMPLATE_VISIBILITY_SHOW: SqlContract = SqlContract {
 pub const TEMPLATE_INSTANTIATE: SqlContract = SqlContract {
     id: "rules.template_instantiate",
     domain: "rules",
-    sql: "SELECT rule_config_template_create($1,NULLIF($2,0),$3,$4::text::jsonb,$5::text::jsonb)::text",
+    sql: "SELECT rule_config_template_create($1,$2,$3,$4::text::jsonb,$5::text::jsonb)::text",
     params: &[Type::INT8, Type::INT8, Type::TEXT, Type::TEXT, Type::TEXT],
     columns: &[ColumnSpec::unnamed(Type::TEXT)],
     scope: SqlScope::AdminWrite,

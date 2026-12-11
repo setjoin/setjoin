@@ -64,9 +64,12 @@ Delete retains system-row refusal and FK-cascaded visibility deletion.
 Visibility uses the nullable target user (NULL = global override): one upsert or
 one null-safe delete, always 204 on an acknowledged success. Personal template
 list filters both per-user and global (`user_id IS NULL`) hidden overrides (#267).
-Template instantiation substitutes complete quoted placeholders,
-resolves the authenticated primary mailbox, and calls `rule_config_template_create`
-with its audit row. Parameter-map iteration order remains unspecified like Go.
+Template instantiation validates required and email parameters, binds declared
+placeholders in complete JSON string values in one traversal, and rejects any
+remaining placeholder. The gateway returns HTTP 400 for validation failures.
+The authenticated primary mailbox must have a positive ID before the request
+calls `rule_config_template_create` and writes its audit row. V320 repairs the
+built-in programs and enforces the persisted personal and transport rule scopes.
 
 The qualification corpus and recording workflow are documented in
 [`tests/conformance/rules/README.md`](../../../tests/conformance/rules/README.md).

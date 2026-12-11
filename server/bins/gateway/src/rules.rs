@@ -401,7 +401,7 @@ impl<K: KeySource + 'static> Intercept for RulesRoute<K> {
                         )
                         .await
                         {
-                            setjoin_pg::CommandOutcome::Committed(v) => reply(
+                            Ok(setjoin_pg::CommandOutcome::Committed(v)) => reply(
                                 format!(
                                     "{{\"category\":{},\"id\":{v},\"name\":{}}}\n",
                                     crate::problem::go_string(&template.category),
@@ -411,10 +411,11 @@ impl<K: KeySource + 'static> Intercept for RulesRoute<K> {
                                 &c,
                                 &id,
                             ),
-                            setjoin_pg::CommandOutcome::Unknown { operation } => {
+                            Ok(setjoin_pg::CommandOutcome::Unknown { operation }) => {
                                 crate::mailboxes::unknown_outcome(operation, &c, &id)
                             }
-                            _ => crate::mailboxes::bare(500, "database error", &c, &id),
+                            Ok(_) => crate::mailboxes::bare(500, "database error", &c, &id),
+                            Err(message) => crate::mailboxes::bare(400, message, &c, &id),
                         };
                     }
                     let Some(mut body) =
