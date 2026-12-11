@@ -8442,7 +8442,7 @@ paths:
   /api/settings/rules/apply/{actionId}:
     get:
       operationId: RulesOperations_getApplyStatus
-      summary: Poll retroactive rule sweep status (unknown or invalid UUID lookup errors map to 404)
+      summary: Poll retroactive rule sweep status (unknown or invalid UUIDs map to 404)
       parameters:
         - name: actionId
           in: path
@@ -8660,6 +8660,12 @@ paths:
                 $ref: '#/components/schemas/Common.ProblemDetails'
         '404':
           description: The server cannot find the requested resource.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '413':
+          description: Client error
           content:
             application/problem+json:
               schema:
@@ -18586,6 +18592,9 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/Rules.RuleConditionNode'
+      unevaluatedProperties:
+        not: {}
+      additionalProperties: false
       x-setjoin-strict: true
     Rules.RuleConditionLeaf:
       type: object

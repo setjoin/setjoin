@@ -2,6 +2,19 @@
 use crate::common::BoxError;
 use serde_json::{json, Value};
 
+pub fn assert_raw_framing(headers: &serde_json::Map<String, Value>, raw: &str) {
+    if !raw.is_empty() {
+        assert!(raw.ends_with('\n'), "JSON response must end with a newline");
+        assert_eq!(
+            headers.get("content-length"),
+            Some(&json!([raw.len().to_string()])),
+            "Content-Length must match the unredacted wire body"
+        );
+    } else if let Some(length) = headers.get("content-length") {
+        assert_eq!(length, &json!(["0"]), "an empty body has zero bytes");
+    }
+}
+
 pub fn apply(
     action: &str,
     label: &str,
@@ -119,6 +132,9 @@ fn project_retro_workqueue(effects: &mut Value) -> Result<(), BoxError> {
 }
 
 fn rejected(action: &str, label: &str) -> Option<(u16, &'static str, &'static str)> {
+    if action == "retro-status" && label == "bad-payload" {
+        return Some((503, "service-unavailable", "service unavailable"));
+    }
     if action.starts_with("template-") && label == "scoped" {
         return Some((403, "forbidden", "Forbidden"));
     }

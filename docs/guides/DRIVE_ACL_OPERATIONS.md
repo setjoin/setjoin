@@ -120,16 +120,46 @@ SELECT mismatch_kind,count(*) AS open_mismatches
  GROUP BY mismatch_kind ORDER BY mismatch_kind;
 ```
 
-- For a verified space with zero open mismatches and no Chat or Meet binding,
-  transition it from `shadow` to `acl` in an approved maintenance transaction.
-  Lock the space and recheck its mode, ACL epoch, and open-mismatch count before
-  changing its mode. Scope the update to that space ID and current `shadow`
-  mode. Confirm runtime allow and deny results and require a full managed-client
-  visibility reconcile before reopening the space.
-- If a space fails any preflight check, keep it in read-only quarantine. Block
-  client access wherever reads cannot be proven safe. Hold the upgrade until
-  every shadow space has an approved disposition and the inventory is empty.
-  Verify any required quarantine still holds after upgrading.
+For a space that passes the canonical evaluator check, run the final cutover
+in an approved maintenance transaction. Keep writes and shadow/evidence updates
+frozen until it commits. Bind `$1` to the reviewed space ID and `$2` to the
+reviewed ACL epoch. These locks and the guarded update must run in the same
+transaction.
+
+```sql
+SELECT id FROM public.drive_spaces WHERE id = $1 FOR UPDATE;
+SELECT epoch FROM public.drive_acl_generations WHERE space_id = $1 FOR UPDATE;
+SELECT space_id FROM public.drive_acl_shadow_state WHERE space_id = $1 FOR UPDATE;
+SELECT space_id FROM public.drive_acl_cutover_evidence WHERE space_id = $1 FOR UPDATE;
+
+UPDATE public.drive_spaces AS s
+SET acl_mode = 'acl'
+FROM public.drive_acl_generations AS g,
+     public.drive_acl_shadow_state AS sh,
+     public.drive_acl_cutover_evidence AS e
+WHERE s.id = $1 AND s.acl_mode = 'shadow'
+  AND s.chat_channel_id IS NULL AND s.meeting_id IS NULL
+  AND g.space_id = s.id AND g.epoch = $2
+  AND sh.space_id = s.id AND sh.comparisons > 0
+  AND sh.expires_at > clock_timestamp()
+  AND e.space_id = s.id AND e.expires_at > clock_timestamp()
+  AND e.deterministic_passed = true AND e.ubuntu_passed = true
+  AND e.zero_open_mismatches = true
+  AND NOT EXISTS (
+      SELECT 1 FROM public.drive_acl_shadow_mismatches AS m
+      WHERE m.space_id = s.id AND m.resolved_at IS NULL
+  )
+RETURNING s.id;
+```
+
+Commit only if the update returns the reviewed space ID. A space that fails any
+predicate must stay in read-only quarantine and must never be promoted using
+that evidence. Block client access wherever reads cannot be proven safe. Hold
+the upgrade until every shadow space has an approved disposition and the
+inventory is empty. Keep narrowed spaces in `acl` and preserve all V187
+evidence. After an approved transition, confirm runtime allow and deny results
+and require a full managed-client visibility reconcile before reopening the
+space. Verify any required quarantine still holds after upgrading.
 
 ## Rollback and OFF-state proof
 

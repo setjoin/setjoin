@@ -821,7 +821,8 @@ AS $$
 DECLARE
     v_dlq       public.work_dead_letters;
     v_action_id UUID;
-    v_sa_status TEXT;
+    v_action    public.scheduled_actions;
+    v_mailbox_id BIGINT;
     v_idem      TEXT;
     v_new_id    BIGINT;
     v_coalesced BOOLEAN;
@@ -870,9 +871,22 @@ BEGIN
                       HINT = '{"type":"invalid_scheduled_action_payload"}';
         END IF;
 
-        SELECT status INTO v_sa_status
+        IF v_dlq.kind = 'scheduled_action.rules_retro' THEN
+            -- Match enqueue and chunk replay: lock the mailbox before either sweep store.
+            SELECT mailbox_id INTO v_mailbox_id
+              FROM public.scheduled_actions
+             WHERE id = v_action_id AND action_kind = 'rules_retro';
+            PERFORM 1 FROM public.mailboxes WHERE id = v_mailbox_id FOR UPDATE;
+            IF NOT FOUND THEN
+                RAISE EXCEPTION 'work_queue_dlq_replay: scheduled_action % not found', v_action_id
+                    USING ERRCODE = 'BZ040', HINT = '{"type":"scheduled_action_not_found"}';
+            END IF;
+        END IF;
+
+        SELECT * INTO v_action
           FROM public.scheduled_actions
-         WHERE id = v_action_id
+         WHERE id = v_action_id AND 'scheduled_action.' || action_kind = v_dlq.kind
+           AND (v_mailbox_id IS NULL OR mailbox_id = v_mailbox_id)
          FOR UPDATE;
 
         IF NOT FOUND THEN
@@ -881,11 +895,34 @@ BEGIN
                       HINT = '{"type":"scheduled_action_not_found"}';
         END IF;
 
-        IF v_sa_status <> 'failed' THEN
+        IF v_action.status <> 'failed' THEN
             RAISE EXCEPTION 'work_queue_dlq_replay: refusing to replay scheduled_action % in status % (only failed actions may be replayed)',
-                v_action_id, v_sa_status
+                v_action_id, v_action.status
                 USING ERRCODE = 'BZ040',
                       HINT = '{"type":"scheduled_action_not_failed"}';
+        END IF;
+
+        IF v_dlq.kind = 'scheduled_action.rules_retro' THEN
+            IF v_action.dedup_key IS NULL THEN
+                RAISE EXCEPTION 'legacy rule sweep has no deduplication key'
+                    USING ERRCODE = 'BZ040', HINT = '{"type":"invalid_scheduled_action_payload"}';
+            END IF;
+            IF EXISTS (
+                SELECT 1 FROM public.rules_retro_sweeps
+                 WHERE mailbox_id = v_mailbox_id AND dedup_key = v_action.dedup_key
+                   AND status IN ('pending','processing')
+                UNION ALL
+                SELECT 1 FROM public.scheduled_actions
+                 WHERE mailbox_id = v_mailbox_id AND action_kind = 'rules_retro'
+                   AND dedup_key = v_action.dedup_key AND status IN ('pending','enqueued','processing')
+            ) THEN
+                RAISE EXCEPTION 'a replacement rule sweep is already active'
+                    USING ERRCODE = 'BZ040', HINT = '{"type":"rules_retro_replacement_active"}';
+            END IF;
+            IF public.rules_retro_active_count(v_mailbox_id) >= 3 THEN
+                RAISE EXCEPTION 'mailbox has three active rule sweeps'
+                    USING ERRCODE = 'BZ122', HINT = '{"type":"rules_retro_cap"}';
+            END IF;
         END IF;
     END IF;
 

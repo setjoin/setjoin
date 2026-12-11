@@ -25,7 +25,14 @@ SELECT is((SELECT count(*) FROM schema_migrations WHERE version = 320), 1::bigin
           'V320 is recorded and replays against the post-migration schema');
 
 SELECT mk_account('v320-owner') AS owner_mailbox, mk_account('v320-other') AS other_mailbox \gset
-SELECT user_id AS actor, email AS owner_email FROM mailboxes WHERE id = :owner_mailbox \gset
+SELECT user_id AS actor, email AS owner_email,
+       initcap(split_part(email, '@', 1)) || '@' || upper(split_part(email, '@', 2)) AS mixed_case_email
+FROM mailboxes WHERE id = :owner_mailbox \gset
+INSERT INTO public.admin_role_groups(name, permissions)
+VALUES ('v320-template-admin', ARRAY['mail.pipeline']) RETURNING id AS role_id \gset
+INSERT INTO public.admin_role_assignments(user_id, role_group_id, granted_by, eligible)
+VALUES (:actor, :role_id, :actor, false);
+
 
 SELECT throws_ok($$INSERT INTO rules (name, is_transport_rule) VALUES ('Orphan rule', FALSE)$$,
                  '23514', 'new row for relation "rules" violates check constraint "rules_scope_shape_chk"',
@@ -165,18 +172,18 @@ SELECT pg_temp.apply_template('Smart Mute', :owner_mailbox, 'mute-list', p_list_
     p_to => '[{"email":"news@list.test"}]') AS list_mail \gset
 SELECT pg_temp.apply_template('Smart Mute', :owner_mailbox, 'mute-to', p_list_id => 'news.list.test',
     p_in_reply_to => '<mute-list@v320.test>',
-    p_to => jsonb_build_array(jsonb_build_object('email', :'owner_email'))) AS direct_to \gset
+    p_to => jsonb_build_array(jsonb_build_object('email', :'mixed_case_email'))) AS direct_to \gset
 SELECT pg_temp.apply_template('Smart Mute', :owner_mailbox, 'mute-cc', p_list_id => 'news.list.test',
     p_in_reply_to => '<mute-list@v320.test>',
-    p_cc => jsonb_build_array(jsonb_build_object('email', :'owner_email'))) AS direct_cc \gset
+    p_cc => jsonb_build_array(jsonb_build_object('email', :'mixed_case_email'))) AS direct_cc \gset
 SELECT pg_temp.apply_template('Smart Mute', :owner_mailbox, 'mute-unrelated',
     p_list_id => 'other.news.list.test') AS unrelated \gset
 SELECT ok((SELECT location IS NULL AND 'Muted' = ANY(tags) FROM template_messages WHERE id = :list_mail),
           'list mail addressed to the list is archived and tagged Muted');
 SELECT ok((SELECT location = 'Inbox' AND 'Muted' <> ALL(tags) FROM template_messages WHERE id = :direct_to),
-          'the same List-ID with the user in To stays in Inbox and unmuted');
+          'the same List-ID with the mixed-case user address in To stays in Inbox and unmuted');
 SELECT ok((SELECT location = 'Inbox' AND 'Muted' <> ALL(tags) FROM template_messages WHERE id = :direct_cc),
-          'the same List-ID with the user in Cc stays in Inbox and unmuted');
+          'the same List-ID with the mixed-case user address in Cc stays in Inbox and unmuted');
 SELECT ok((SELECT location = 'Inbox' AND 'Muted' <> ALL(tags) FROM template_messages WHERE id = :unrelated),
           'a different List-ID that contains the target text stays in Inbox and unmuted');
 

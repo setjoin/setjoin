@@ -1844,7 +1844,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Poll retroactive rule sweep status (unknown or invalid UUID lookup errors map to 404) */
+        /** Poll retroactive rule sweep status (unknown or invalid UUIDs map to 404) */
         get: operations["RulesOperations_getApplyStatus"];
         put?: never;
         post?: never;
@@ -16538,6 +16538,15 @@ export interface operations {
             };
             /** @description The server cannot find the requested resource. */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Client error */
+            413: {
                 headers: {
                     [name: string]: unknown;
                 };

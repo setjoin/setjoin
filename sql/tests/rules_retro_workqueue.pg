@@ -1,5 +1,5 @@
 BEGIN;
-SELECT plan(66);
+SELECT plan(71);
 
 SELECT mk_account('retro-chunks') AS mb, mk_account('retro-bulk') AS bulk_mb,
        mk_account('retro-cap') AS cap_mb \gset
@@ -126,11 +126,31 @@ UPDATE public.scheduled_actions SET dedup_key = 'rules_retro:' || :cap_mb || ':'
 WHERE id = :'legacy';
 SELECT throws_ok(format('SELECT public.work_queue_dlq_replay(%s)', :original_dlq),
     'BZ040', 'a replacement rule sweep is already active', 'DLQ replay rejects a replacement legacy sweep');
-UPDATE public.scheduled_actions SET status = 'done' WHERE id = :'legacy';
+UPDATE public.scheduled_actions SET status = 'done', dedup_key = NULL WHERE id = :'legacy';
+INSERT INTO public.scheduled_actions (mailbox_id, action_kind, fire_at, status, dedup_key)
+VALUES (:cap_mb, 'rules_retro', now(), 'failed', 'rules_retro:' || :cap_mb || ':all')
+RETURNING id AS failed_legacy \gset
+INSERT INTO public.work_dead_letters (work_item_id, kind, payload, attempts, max_attempts, last_error, enqueued_at)
+VALUES (0, 'scheduled_action.rules_retro', jsonb_build_object('scheduled_action_id', :'failed_legacy'), 1, 1, 'failed', now())
+RETURNING id AS legacy_dlq \gset
+
 SELECT public.rules_apply_retroactive(:cap_mb, :rule1, '90d') AS replacement \gset
 SELECT throws_ok(format('SELECT public.work_queue_dlq_replay(%s)', :original_dlq),
     'BZ040', 'a replacement rule sweep is already active', 'DLQ replay rejects a replacement sweep');
+SELECT throws_ok(format('SELECT public.work_queue_dlq_replay(%s)', :legacy_dlq),
+    'BZ122', 'mailbox has three active rule sweeps', 'legacy DLQ replay cannot open a fourth sweep');
 SELECT is(pg_temp.run_retro_chunk(2), 'done', 'finishing a second sweep releases its slot');
+UPDATE public.scheduled_actions SET dedup_key = 'rules_retro:' || :cap_mb || ':' || :rule1
+WHERE id = :'failed_legacy';
+SELECT throws_ok(format('SELECT public.work_queue_dlq_replay(%s)', :legacy_dlq),
+    'BZ040', 'a replacement rule sweep is already active',
+    'legacy DLQ replay rejects a current-store replacement even with a free slot');
+SELECT is((SELECT status FROM public.scheduled_actions WHERE id = :'failed_legacy'), 'failed',
+    'denied legacy replay leaves the action failed');
+SELECT ok((SELECT replayed_at IS NULL AND replayed_work_item_id IS NULL
+    FROM public.work_dead_letters WHERE id = :legacy_dlq), 'denied replay leaves the dead letter unchanged');
+SELECT is((SELECT count(*) FROM public.work_items WHERE payload->>'scheduled_action_id' = :'failed_legacy'),
+    0::bigint, 'denied replay enqueues no work');
 SELECT throws_ok(format('SELECT public.work_queue_dlq_replay(%s)', :original_dlq),
     'BZ040', 'a replacement rule sweep is already active', 'DLQ replay rejects replacement even with a free slot');
 SELECT is(pg_temp.run_retro_chunk(2), 'done', 'third sweep finishes');

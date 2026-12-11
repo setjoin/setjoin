@@ -47,6 +47,9 @@ BEGIN
     IF v_transport IS DISTINCT FROM (v_mailbox IS NULL) THEN
         RAISE invalid_text_representation USING MESSAGE = 'mailbox scope does not match rule type';
     END IF;
+    IF v_transport THEN
+        PERFORM public.rule_template_require_pipeline(p_actor);
+    END IF;
     IF p_conditions IS NOT NULL THEN
         PERFORM public.rule_validate_conditions(p_conditions, false);
     END IF;
@@ -67,6 +70,7 @@ BEGIN
     WHERE r.id = p_rule_id
       AND (r.mailbox_id IS NULL AND r.is_transport_rule AND public.rule_has_global_pipeline(p_actor)
            OR r.mailbox_id IN (SELECT id FROM public.mailboxes WHERE user_id = p_actor))
+      AND (NOT v_transport OR public.rule_has_global_pipeline(p_actor))
     RETURNING jsonb_build_object('name', r.name, 'mailbox_id', r.mailbox_id,
         'is_transport_rule', r.is_transport_rule, 'enabled', r.enabled, 'priority', r.priority)
     INTO v_after;

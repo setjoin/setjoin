@@ -60,7 +60,9 @@ model RuleConditionLeaf {
 }
 
 @extension("x-setjoin-strict", true)
+@extension("additionalProperties", false)
 model RuleConditionGroup {
+  ...Record<never>;
   operator?: RuleConditionOperator;
   conditions: RuleConditionNode[];
 }
@@ -242,13 +244,14 @@ interface RulesOperations {
     | UnauthorizedProblem
     | ForbiddenProblem
     | NotFoundProblem
+    | PayloadTooLargeProblem
     | TooManyRequestsProblem
     | InternalServerProblem
     | ServiceUnavailableProblem;
 
   @get
   @route("/api/settings/rules/apply/{actionId}")
-  @summary("Poll retroactive rule sweep status (unknown or invalid UUID lookup errors map to 404)")
+  @summary("Poll retroactive rule sweep status (unknown or invalid UUIDs map to 404)")
   getApplyStatus(
     @path @format("uuid") actionId: string,
   ):

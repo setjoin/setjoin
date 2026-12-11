@@ -119,4 +119,33 @@ BEGIN
 END;
 $$;
 
-SELECT public.apply_worker_ownership('public.rules_apply_retroactive(bigint,bigint,text)'::regprocedure);
+-- PG 15+ requires the new owner to have CREATE on the containing schema.
+DO $$
+DECLARE
+    v_granted_create BOOLEAN := FALSE;
+BEGIN
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'setjoin_worker') THEN
+        IF NOT has_schema_privilege('setjoin_worker', 'public', 'CREATE') THEN
+            GRANT CREATE ON SCHEMA public TO setjoin_worker;
+            v_granted_create := TRUE;
+        END IF;
+
+        ALTER FUNCTION public.rules_apply_retroactive(bigint, bigint, text) OWNER TO setjoin_worker;
+
+        IF v_granted_create THEN
+            REVOKE CREATE ON SCHEMA public FROM setjoin_worker;
+        END IF;
+    END IF;
+
+    REVOKE ALL ON FUNCTION public.rules_apply_retroactive(bigint, bigint, text) FROM PUBLIC;
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'setjoin_app') THEN
+        GRANT EXECUTE ON FUNCTION public.rules_apply_retroactive(bigint, bigint, text) TO setjoin_app;
+    END IF;
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'setjoin_owner') THEN
+        GRANT EXECUTE ON FUNCTION public.rules_apply_retroactive(bigint, bigint, text) TO setjoin_owner;
+    END IF;
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'setjoin_worker') THEN
+        GRANT EXECUTE ON FUNCTION public.rules_apply_retroactive(bigint, bigint, text) TO setjoin_worker;
+    END IF;
+END;
+$$;

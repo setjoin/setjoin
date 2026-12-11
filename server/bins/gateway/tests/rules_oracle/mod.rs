@@ -182,6 +182,9 @@ async fn run_at(
             for payload in items {events.push(json!({"channel":channel,"payload":serde_json::from_str::<Value>(&payload).unwrap_or(json!(payload))}));}
         }
         let raw=String::from_utf8(common::body_bytes(response).await.to_vec())?;
+        if !recording {
+            edge_expectations::assert_raw_framing(&headers, &raw);
+        }
         if !recording && action == "retro-apply" && status == 202 {
             let body: Value = serde_json::from_str(&raw)?;
             let id = body["actionId"].as_str().ok_or("missing sweep handle")?;

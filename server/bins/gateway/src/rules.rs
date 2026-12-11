@@ -132,6 +132,10 @@ impl Error {
         Self::new(500, "internal-error", "database error")
     }
 
+    fn unavailable() -> Self {
+        Self::new(503, "service-unavailable", "service unavailable")
+    }
+
     fn unknown(operation: setjoin_contracts::ids::OperationId) -> Self {
         Self {
             operation: Some(operation),
@@ -146,7 +150,7 @@ impl Error {
     fn write(reason: Rejection<StatementFailure>) -> Self {
         match reason {
             Rejection::Statement(error) | Rejection::Body(error) => Self::statement(&error),
-            Rejection::Unavailable => Self::new(503, "service-unavailable", "service unavailable"),
+            Rejection::Unavailable => Self::unavailable(),
             _ => Self::database(),
         }
     }
@@ -159,6 +163,9 @@ impl Error {
             Some("22P02" | "22P05" | "22021") => Self::invalid("invalid rule program or operand"),
             Some("BZ162") if error.message == "mailbox not found" => {
                 Self::invalid("mailbox not found")
+            }
+            Some("23514") if error.hint.as_deref() == Some("personal_rule_cap") => {
+                Self::invalid("rule limit reached for this mailbox")
             }
             Some("BZ162" | "23503" | "23514") => Self::invalid("invalid rule configuration"),
             Some("42501") => Self::forbidden("forbidden"),
@@ -187,6 +194,9 @@ impl RuleRequest {
     async fn dispatch(&mut self, auth: &Authorized) -> Reply {
         let path = registered_path(&self.r).ok_or_else(|| Error::missing("route not found"))?;
         let client_ip = self.context.identity.client_ip.to_string();
+        if path == "/settings/rules/apply/{actionId}" {
+            return self.apply_status(auth, &client_ip).await;
+        }
         let user = self
             .tx
             .mint_user_from_authorized(auth, &client_ip)
@@ -201,15 +211,6 @@ impl RuleRequest {
             }
             "/settings/rules-list" => {
                 self.read(setjoin_rules::personal_list(&self.tx, &user).await)
-            }
-            "/settings/rules/apply/{actionId}" => {
-                let target = self.segment(5);
-                let body = setjoin_rules::apply_status(&self.tx, &user, &target)
-                    .await
-                    .ok()
-                    .flatten()
-                    .ok_or_else(|| Error::missing("apply job not found"))?;
-                Ok(self.reply(body, StatusCode::OK))
             }
             _ => self.personal(path, auth, &client_ip).await,
         }
@@ -254,11 +255,23 @@ impl RuleRequest {
         self.changed(outcome, Error::missing("rule not found"))
     }
 
-    async fn apply(&mut self, mutate: &MutateCapability, target: i64) -> Reply {
-        let bytes = self
-            .bytes(4 << 10)
+    async fn apply_status(&self, auth: &Authorized, client_ip: &str) -> Reply {
+        let target = setjoin_contracts::ids::go_uuid(&self.segment(5))
+            .ok_or_else(|| Error::missing("apply job not found"))?;
+        let user = self
+            .tx
+            .mint_user_from_authorized(auth, client_ip)
             .await
-            .map_err(|_| Error::new(400, "invalid-json", "invalid JSON"))?;
+            .map_err(|_| Error::unavailable())?;
+        let body = setjoin_rules::apply_status(&self.tx, &user, &target)
+            .await
+            .map_err(|_| Error::unavailable())?
+            .ok_or_else(|| Error::missing("apply job not found"))?;
+        Ok(self.reply(body, StatusCode::OK))
+    }
+
+    async fn apply(&mut self, mutate: &MutateCapability, target: i64) -> Reply {
+        let bytes = self.bytes(BODY_CAP).await?;
         let body: Option<ApplyRetroRequest> = parse(&bytes).map_err(|error| {
             if serde_json::from_slice::<serde_json::Value>(&bytes)
                 .ok()
@@ -318,16 +331,9 @@ impl RuleRequest {
             || (path == "/admin/rules"
                 && self.r.method() == Method::POST
                 && self.query("forwarding").is_some());
-        let template_route = path.starts_with("/admin/rule-templates");
         let proof = admin.as_ref().and_then(|admin| {
-            let permission = grants.first_matching(required)?;
-            if forwarding_write || template_route {
-                admin.require_global_permission(required).ok()
-            } else if grants.domain.is_none() {
-                admin.require_permission(permission).ok()
-            } else {
-                None
-            }
+            grants.first_matching(required)?;
+            admin.require_global_permission(required).ok()
         });
         let Some(proof) = proof else {
             let external_path = decoded(self.r.uri().path());

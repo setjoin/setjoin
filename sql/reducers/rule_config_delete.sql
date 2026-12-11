@@ -10,10 +10,12 @@ CREATE OR REPLACE FUNCTION rule_config_delete(
 DECLARE
     v_before jsonb;
 BEGIN
-    DELETE FROM rules
+    DELETE FROM public.rules
      WHERE id = p_rule_id
        AND (
-         mailbox_id IN (SELECT id FROM mailboxes WHERE user_id = p_actor)
+         (NOT is_transport_rule AND mailbox_id IN (
+              SELECT id FROM public.mailboxes WHERE user_id = p_actor
+          ))
          OR (is_transport_rule AND mailbox_id IS NULL AND public.rule_has_global_pipeline(p_actor))
        )
     RETURNING jsonb_build_object('name', name, 'mailbox_id', mailbox_id,

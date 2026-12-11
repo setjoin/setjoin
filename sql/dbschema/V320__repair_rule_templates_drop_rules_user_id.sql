@@ -74,19 +74,48 @@ BEGIN
     ) AS v(name, description, conditions, actions, parameters)
     WHERE t.is_system = TRUE AND t.name = v.name;
 
-    -- Validated constraints preflight all rows, including rows hidden from the
-    -- migration owner by FORCE RLS. MATCH SIMPLE skips pairs with a NULL user_id.
+    -- Validated CHECK constraints scan heap tuples directly under FORCE RLS.
     ALTER TABLE public.rules ADD CONSTRAINT rules_scope_shape_chk
         CHECK ((is_transport_rule AND mailbox_id IS NULL) OR (NOT is_transport_rule AND mailbox_id IS NOT NULL));
     ALTER TABLE public.rules ADD CONSTRAINT rules_transport_no_legacy_user_chk
         CHECK (NOT is_transport_rule OR user_id IS NULL);
     ALTER TABLE public.rules DROP CONSTRAINT rules_transport_no_legacy_user_chk;
 
-    ALTER TABLE public.mailboxes ADD CONSTRAINT mailboxes_v320_id_user_uniq UNIQUE (id, user_id);
-    ALTER TABLE public.rules ADD CONSTRAINT rules_v320_mailbox_user_fkey
-        FOREIGN KEY (mailbox_id, user_id) REFERENCES public.mailboxes (id, user_id);
-    ALTER TABLE public.rules DROP CONSTRAINT rules_v320_mailbox_user_fkey;
-    ALTER TABLE public.mailboxes DROP CONSTRAINT mailboxes_v320_id_user_uniq;
+    -- PostgreSQL FK initial validation uses an internal SPI query subject to FORCE RLS
+    -- under a NOBYPASSRLS table owner. Under our ACCESS EXCLUSIVE locks, perform the
+    -- read-only cross-table preflight with BYPASSRLS visibility and fail closed otherwise.
+    DECLARE
+        v_prev_role TEXT := current_user;
+        v_switched  BOOLEAN := FALSE;
+        v_mismatch  BOOLEAN;
+    BEGIN
+        IF NOT EXISTS (
+            SELECT 1 FROM pg_catalog.pg_roles
+            WHERE rolname = current_user AND (rolbypassrls OR rolsuper)
+        ) THEN
+            IF NOT pg_catalog.pg_has_role(current_user, 'setjoin_worker', 'MEMBER') THEN
+                RAISE EXCEPTION 'V320 requires BYPASSRLS or setjoin_worker membership to preflight rules.user_id under FORCE RLS';
+            END IF;
+            SET LOCAL ROLE setjoin_worker;
+            v_switched := TRUE;
+        END IF;
+
+        SELECT EXISTS (
+            SELECT 1
+            FROM public.rules r
+            JOIN public.mailboxes m ON m.id = r.mailbox_id
+            WHERE r.user_id IS NOT NULL
+              AND r.user_id IS DISTINCT FROM m.user_id
+        ) INTO v_mismatch;
+
+        IF v_switched THEN
+            EXECUTE format('SET LOCAL ROLE %I', v_prev_role);
+        END IF;
+
+        IF v_mismatch THEN
+            RAISE EXCEPTION 'V320 preflight failed (rules_v320_mailbox_user_fkey): legacy rules.user_id disagrees with mailboxes.user_id';
+        END IF;
+    END;
 
     ALTER TABLE public.rules DROP COLUMN user_id RESTRICT;
     INSERT INTO public.schema_migrations (version, applied_at) VALUES (320, now());

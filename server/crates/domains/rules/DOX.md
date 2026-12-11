@@ -2,7 +2,7 @@
 
 Family 9 has 22 EdgeContract operations mounted at API paths from the compiled
 route catalog. The gateway decodes generated DTOs and returns RFC 9457 errors.
-Rule and template writes have a 64 KiB streaming body cap. Personal programs
+Rule and template writes, including retroactive apply, have a 64 KiB streaming body cap. Overflow returns a 413 Problem Details response. Personal programs
 have a separate 16 KiB per-program cap, 20 conditions and 20 actions, and
 200-byte names. JSON condition programs support a root leaf, a flat conjunction,
 and nested AND/OR/NOT groups of up to eight levels. PostgreSQL checks operands
@@ -11,8 +11,9 @@ with the same casts and POSIX regex engine used by delivery.
 Personal rule reads use the authenticated user scope and exclude transport rules.
 The personal CRUD reducers bind the authenticated actor and primary mailbox.
 Create counts and inserts while holding the mailbox row lock at the 100-rule
-cap. Updates merge only supplied fields and check the effective program under the
-mailbox and rule row locks when enabling or changing a program. Send-time actions
+cap. Updates merge supplied fields and check the effective program under the
+mailbox and rule row locks whenever a program is supplied or the resulting rule
+is enabled for server execution. Send-time actions
 are reserved for admin rules. Each personal mutation writes a mailbox audit row,
 bumps the Rule token and enqueues one owner-only sync bell in the same transaction.
 Retroactive apply calls `rules_apply_retroactive` in a mailbox write transaction
@@ -21,10 +22,12 @@ deduplicates before enforcing the three-active-sweep limit across current and
 legacy sweeps. A duplicate returns 202 with its existing handle. A new request at
 the limit returns 429. Status reads prefer `rules_retro_sweeps` and include the
 initial bounded `totalEstimate`. Legacy scheduled actions keep their handles,
-and their `enqueued` state is exposed as `pending`.
+and their `enqueued` state is exposed as `pending`. Invalid or invisible handles
+return 404. Read failures return a 503 Problem Details response.
 
-Admin rule routes require live MAIL_CONSOLE or PIPELINE grants and reject
-domain-scoped principals. The rule_config reducers retain actor containment
+Admin rule routes require a global live MAIL_CONSOLE or PIPELINE grant. Domain,
+OU and scope-set assignments cannot authorize these routes. The rule_config
+reducers recheck the global pipeline grant for transport writes and retain actor containment
 and audit in the write transaction. Admin PUT merges supplied values and a null
 mailbox clears the binding when the effective rule is a transport rule. Admin
 dry-run uses the worker transaction and tests up to 20 recent messages from the
@@ -45,7 +48,10 @@ editable. Personal listing applies availability and per-user before global
 visibility. Admin templates preserve nullable descriptions in storage and render
 them as empty strings on read. Template instantiation binds declared placeholders
 into JSON string values, checks the expanded program and assigns it to the
-authenticated primary mailbox through rule_config_template_create. V320 enforces
+authenticated primary mailbox through rule_config_template_create. Instantiation
+takes the same mailbox lock and applies the same 100-rule cap as personal create.
+The transaction records core admin audit, mailbox audit, the Rule token increment
+and the owner's sync bell. V320 enforces
 the persisted personal and transport scope shape and repairs the built-in programs.
 
 Gateway tests include the legacy oracle with explicit #833 wire and #834

@@ -7,7 +7,10 @@ RETURNS boolean LANGUAGE sql STABLE SECURITY INVOKER AS $$
         WHERE ra.user_id = p_actor
           AND (ra.expires_at IS NULL OR ra.expires_at > statement_timestamp())
           AND public.admin_assignment_active(ra.eligible, ra.activated_until)
-          AND ra.scope_type IS NULL AND ra.domain_override IS NULL AND rg.domain_scope IS NULL
+          -- OU and scope-set assignments carry scope_type/scope_id even
+          -- when both domain fields are NULL.
+          AND ra.scope_type IS NULL AND ra.scope_id IS NULL
+          AND ra.domain_override IS NULL AND rg.domain_scope IS NULL
           AND ('mail.pipeline' = ANY(rg.permissions) OR '*' = ANY(rg.permissions))
     )
 $$;

@@ -11,9 +11,9 @@ CREATE OR REPLACE FUNCTION rule_config_template_create(
 DECLARE
     v_id BIGINT;
 BEGIN
-    IF p_mailbox_id IS NULL OR p_mailbox_id <= 0 OR NOT EXISTS (
-        SELECT 1 FROM public.mailboxes WHERE id = p_mailbox_id AND user_id = p_actor AND is_primary
-    ) THEN
+    PERFORM public.rule_template_require_pipeline(p_actor);
+    IF p_mailbox_id IS NULL OR p_mailbox_id <= 0
+       OR NOT public.rule_personal_can_create(p_mailbox_id, p_actor) THEN
         RAISE EXCEPTION 'mailbox_id required for template instantiation'
             USING ERRCODE='BZ162', HINT='{"type":"invalidArguments"}';
     END IF;
@@ -34,6 +34,7 @@ BEGIN
                            'source', 'template'),
         NULL, NULL, 'core');
 
+    PERFORM public.rule_personal_changed(p_mailbox_id, p_actor, 'rule.create', v_id);
     RETURN v_id;
 END;
 $$ LANGUAGE plpgsql;

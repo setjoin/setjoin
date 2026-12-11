@@ -10,6 +10,23 @@ BEGIN
 END;
 $$;
 
+-- audit: READ_ONLY
+CREATE OR REPLACE FUNCTION public.rule_personal_can_create(p_mailbox_id bigint, p_actor_user_id bigint)
+RETURNS boolean LANGUAGE plpgsql SECURITY INVOKER AS $$
+BEGIN
+    PERFORM 1 FROM public.mailboxes WHERE id = p_mailbox_id AND user_id = p_actor_user_id
+        AND is_primary FOR UPDATE;
+    IF NOT FOUND THEN
+        RETURN false;
+    END IF;
+    IF (SELECT count(*) FROM public.rules WHERE mailbox_id = p_mailbox_id AND NOT is_transport_rule)
+       >= 100 THEN
+        RAISE check_violation USING MESSAGE = 'rule limit reached for this mailbox', HINT = 'personal_rule_cap';
+    END IF;
+    RETURN true;
+END;
+$$;
+
 -- audit: EXEMPT Personal rule changes write mailbox audit through rule_personal_changed.
 CREATE OR REPLACE FUNCTION public.rule_personal_create(
     p_mailbox_id bigint, p_actor_user_id bigint, p_name text, p_enabled boolean,
@@ -18,14 +35,8 @@ CREATE OR REPLACE FUNCTION public.rule_personal_create(
 DECLARE
     v_id bigint;
 BEGIN
-    PERFORM 1 FROM public.mailboxes WHERE id = p_mailbox_id AND user_id = p_actor_user_id
-        AND is_primary FOR UPDATE;
-    IF NOT FOUND THEN
+    IF NOT public.rule_personal_can_create(p_mailbox_id, p_actor_user_id) THEN
         RAISE insufficient_privilege USING MESSAGE = 'primary mailbox required';
-    END IF;
-    IF (SELECT count(*) FROM public.rules WHERE mailbox_id = p_mailbox_id AND NOT is_transport_rule)
-       >= 100 THEN
-        RAISE check_violation USING MESSAGE = 'rule limit reached for this mailbox', HINT = 'personal_rule_cap';
     END IF;
     PERFORM public.rule_validate_conditions(p_conditions, true);
     PERFORM public.rule_validate_actions(p_actions, true);
@@ -46,30 +57,37 @@ CREATE OR REPLACE FUNCTION public.rule_personal_update(
     p_priority integer, p_run_on text, p_conditions jsonb, p_actions jsonb, p_stop boolean
 ) RETURNS boolean LANGUAGE plpgsql SECURITY INVOKER AS $$
 DECLARE
+    v_existing public.rules%ROWTYPE;
     v_conditions jsonb;
     v_actions jsonb;
+    v_effective_enabled boolean;
+    v_effective_run_on text;
 BEGIN
     PERFORM 1 FROM public.mailboxes WHERE id = p_mailbox_id AND user_id = p_actor_user_id
         AND is_primary FOR UPDATE;
     IF NOT FOUND THEN
         RETURN false;
     END IF;
-    SELECT COALESCE(p_conditions, conditions), COALESCE(p_actions, actions)
-    INTO v_conditions, v_actions
+    SELECT * INTO v_existing
     FROM public.rules WHERE id = p_id AND mailbox_id = p_mailbox_id AND NOT is_transport_rule
     FOR UPDATE;
     IF NOT FOUND THEN
         RETURN false;
     END IF;
 
-    IF p_enabled IS TRUE OR p_conditions IS NOT NULL OR p_actions IS NOT NULL THEN
+    v_conditions := COALESCE(p_conditions, v_existing.conditions);
+    v_actions := COALESCE(p_actions, v_existing.actions);
+    v_effective_enabled := COALESCE(p_enabled, v_existing.enabled);
+    v_effective_run_on := COALESCE(NULLIF(p_run_on, ''), v_existing.run_on);
+    IF p_conditions IS NOT NULL OR p_actions IS NOT NULL
+       OR (v_effective_enabled AND v_effective_run_on IN ('server', 'both')) THEN
         PERFORM public.rule_validate_conditions(v_conditions, true);
         PERFORM public.rule_validate_actions(v_actions, true);
     END IF;
 
     UPDATE public.rules SET
-        name = COALESCE(p_name, name), enabled = COALESCE(p_enabled, enabled),
-        priority = COALESCE(p_priority, priority), run_on = COALESCE(p_run_on, run_on),
+        name = COALESCE(p_name, name), enabled = v_effective_enabled,
+        priority = COALESCE(p_priority, priority), run_on = v_effective_run_on,
         conditions = v_conditions, actions = v_actions,
         stop_processing = COALESCE(p_stop, stop_processing), updated_at = now()
     WHERE id = p_id AND mailbox_id = p_mailbox_id AND NOT is_transport_rule;

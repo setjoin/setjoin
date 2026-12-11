@@ -553,7 +553,7 @@ async fn rule_template_apply_rejects_mailboxless_admin() -> Result<(), BoxError>
 }
 
 #[tokio::test]
-async fn forwarding_editor_requires_unrestricted_pipeline_assignment() -> Result<(), BoxError> {
+async fn organization_rule_routes_require_unrestricted_assignments() -> Result<(), BoxError> {
     let _serial = SERIAL.lock().await;
     let Some(db) = Db::for_case("forwarding-editor-scope") else {
         return Ok(());
@@ -609,8 +609,25 @@ async fn forwarding_editor_requires_unrestricted_pipeline_assignment() -> Result
                 )
                 .await?;
             let (status, headers, _) = invoke(&route, "GET", list_path, Some(&bearer), "").await;
-            assert_eq!(status, 200, "{scope} reader");
-            assert!(!headers.contains_key(capability), "{scope} reader");
+            assert_eq!(status, 403, "{scope} forwarding list");
+            assert!(!headers.contains_key(capability), "{scope} forwarding list");
+            for (method, path, body) in [
+                ("GET", "/api/admin/rules", ""),
+                ("POST", "/api/admin/rules",
+                    r#"{"name":"Transport","isTransportRule":true,"conditions":[],"actions":[]}"#),
+                ("GET", "/api/admin/rules/1", ""),
+                ("POST", "/api/admin/rules/1/test", ""),
+                ("PUT", "/api/admin/rules/1", r#"{"enabled":false}"#),
+                ("DELETE", "/api/admin/rules/1", ""),
+                ("GET", "/api/admin/rule-templates", ""),
+                ("POST", "/api/admin/rules?from_template=1", "{}"),
+            ] {
+                assert_eq!(
+                    invoke(&route, method, path, Some(&bearer), body).await.0,
+                    403,
+                    "{scope} {method} {path}"
+                );
+            }
             assert_eq!(
                 invoke(&route, "POST", list_path, Some(&bearer), r#"{"address":"desk@internal"}"#).await.0,
                 403,

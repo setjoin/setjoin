@@ -144,6 +144,30 @@ pub async fn run() -> Result<(), BoxError> {
         assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
         let id = created.body["id"].as_i64().ok_or("missing rule id")?;
         let path = format!("/api/settings/rules/{id}");
+        let apply = format!("{path}/apply");
+        let padded_apply = format!(r#"{{"window":"90d"}}{}"#, " ".repeat(5 << 10));
+        let frames = [padded_apply.clone(), " ".repeat(cap)].map(|chunk| {
+            Ok::<_, BoxError>(Frame::data(Bytes::from(chunk)))
+        });
+        let chunked = StreamBody::new(stream::iter(frames)).boxed();
+        personal.send("POST", &apply, chunked).await?.problem(413)?;
+        let applied = personal.send("POST", &apply, common::full(padded_apply)).await?;
+        assert_eq!(applied.status, StatusCode::ACCEPTED, "{}", applied.body);
+        let handle = applied.body["actionId"].as_str().ok_or("missing sweep handle")?;
+        let status_path = "/api/settings/rules/apply";
+        let status = personal.send("GET", &format!("{status_path}/{handle}"), common::full("")).await?;
+        assert_eq!(status.status, StatusCode::OK);
+        personal.send("GET", &format!("{status_path}/invalid"), common::full("")).await?.problem(404)?;
+        personal.send("GET", &format!("{status_path}/00000000-0000-0000-0000-000000000000"),
+            common::full("")).await?.problem(404)?;
+
+        // Retained actions can fail SQL projection even when the database is reachable.
+        let bad_status: String = owner.query_one(
+            "INSERT INTO public.scheduled_actions(mailbox_id,action_kind,fire_at,status,payload)
+             VALUES ($1,'rules_retro',now(),'done','{\"processed\":\"invalid\"}') RETURNING id::text",
+            &[&account.mailbox],
+        ).await?.get(0);
+        personal.send("GET", &format!("{status_path}/{bad_status}"), common::full("")).await?.problem(503)?;
 
         let oversized = format!("{padded} ");
         personal.send("POST", "/api/settings/rules", common::full(oversized.clone())).await?.problem(413)?;
@@ -188,8 +212,8 @@ pub async fn run() -> Result<(), BoxError> {
                  AND message_id IS NULL ORDER BY action)",
             &[&account.mailbox, &account.user, &id],
         ).await?;
-        assert_eq!(row.get::<_, i64>(0), 5);
-        assert_eq!(row.get::<_, Vec<String>>(1), ["rule.create", "rule.delete", "rule.update", "rule.update", "rule.update"]);
+        assert_eq!(row.get::<_, i64>(0), 6, "the sweep advances Rule state once");
+        assert_eq!(row.get::<_, Vec<String>>(1), ["rule.create", "rule.delete", "rule.retro_apply", "rule.update", "rule.update", "rule.update"]);
 
         let fwd = "/api/admin/rules?forwarding=1";
         admin.json("POST", &format!("{fwd}&from_template=1"), json!({"address":"desk@internal"}))
@@ -247,6 +271,17 @@ pub async fn run() -> Result<(), BoxError> {
         let bound = admin.send("GET", &format!("/api/admin/rules/{}", instantiated.body["id"]), common::full("")).await?;
         assert_eq!(bound.body["mailboxId"], account.mailbox);
         assert_eq!(bound.body["conditions"]["conditions"][0]["value"], "invoice");
+        owner.execute(
+            "INSERT INTO public.rules(mailbox_id,name)
+             SELECT $1,'Template cap fixture ' || n FROM generate_series(
+                 1, 100 - (SELECT count(*) FROM public.rules WHERE mailbox_id=$1)
+             ) n",
+            &[&account.mailbox],
+        ).await?;
+        let capped = admin.json("POST",
+            &format!("/api/admin/rules?from_template={}", created.body["id"]),
+            json!({"word":"second invoice"})).await?.problem(400)?;
+        assert_eq!(capped.detail.as_deref(), Some("rule limit reached for this mailbox"));
         let template_id = created.body["id"].as_i64().ok_or("missing template id")?;
         let visibility = format!("{target}/visibility");
         assert_eq!(admin.json("POST", &visibility, json!({"hidden":true})).await?.status, StatusCode::NO_CONTENT);
@@ -283,6 +318,13 @@ pub async fn run() -> Result<(), BoxError> {
         .execute(
             "DELETE FROM public.rule_templates WHERE name=$1",
             &[&template_name],
+        )
+        .await?;
+    owner
+        .execute(
+            "DELETE FROM public.work_items w USING public.rules_retro_sweeps s
+             WHERE s.mailbox_id=$1 AND w.kind='rules.retro_chunk' AND w.payload->>'sweep_id'=s.id::text",
+            &[&account.mailbox],
         )
         .await?;
     owner
