@@ -1,5 +1,4 @@
--- scheduled_action_rules_retro.sql: the `rules_retro` handler. Runs the deferred
--- "apply rule(s) to existing mail" sweep enqueued by rules_apply_retroactive.
+-- Legacy `rules_retro` handler for sweeps enqueued before V321.
 -- Batches the mailbox's historical messages in the requested window through
 -- apply_rules with p_organize_only=TRUE (send-time actions are suppressed there,
 -- so no historical mail is ever re-sent) and, when a single rule was requested,
@@ -7,7 +6,7 @@
 --
 -- payload = {rule_id (nullable), window '90d'|'1y'|'all'}; mailbox is the owner column.
 -- The processed count + truncated flag are written back onto the action's own
--- payload so the Go status endpoint can surface "applied to N messages".
+-- payload so the status endpoint can surface "applied to N messages".
 -- Returns the dispatcher status JSON {status:'ok'|..., note, processed, truncated}.
 CREATE OR REPLACE FUNCTION scheduled_action_rules_retro(p_action scheduled_actions)
 RETURNS JSONB AS $$
@@ -22,6 +21,7 @@ DECLARE
     v_truncated     BOOLEAN  := FALSE;
     c_cap CONSTANT INT := 5000;  -- ponytail: fixed cap; make it a system_config knob if a tenant needs deeper sweeps
 BEGIN
+    PERFORM public.work_queue_require_worker();
     IF v_mailbox_id IS NULL THEN
         RETURN jsonb_build_object('status','ok','note','no mailbox','processed',0,'truncated',false);
     END IF;
@@ -66,7 +66,7 @@ BEGIN
     -- Persist the outcome onto the action so the status read path can report it.
     UPDATE scheduled_actions
        SET payload = payload || jsonb_build_object('processed', v_processed, 'truncated', v_truncated)
-     WHERE id = p_action.id;
+     WHERE id = p_action.id AND mailbox_id = v_mailbox_id AND action_kind = 'rules_retro';
 
     RETURN jsonb_build_object(
         'status','ok',

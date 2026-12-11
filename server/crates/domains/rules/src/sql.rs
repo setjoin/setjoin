@@ -64,17 +64,6 @@ const TEMPLATE_DETAIL_COLUMNS: &[ColumnSpec] = &[
     ColumnSpec::named("enabled", Type::BOOL),
 ];
 
-pub const LOCK_MAILBOX: SqlContract = SqlContract {
-    id: "rules.lock_mailbox",
-    domain: "rules",
-    sql: "SELECT id FROM public.mailboxes WHERE id=$1 FOR UPDATE",
-    params: &[Type::INT8],
-    columns: &[ColumnSpec::named("id", Type::INT8)],
-    scope: SqlScope::MailboxReadWrite,
-    rls_check: RlsCheck::PrepareAndExplain,
-    audit: SqlAuditPosture::Standard,
-};
-
 pub const PERSONAL_LIST: SqlContract = SqlContract {
     id: "rules.personal_list",
     domain: "rules",
@@ -123,21 +112,10 @@ pub const PERSONAL_DELETE: SqlContract = SqlContract {
     audit: SqlAuditPosture::Standard,
 };
 
-pub const ACTIVE_SWEEPS: SqlContract = SqlContract {
-    id: "rules.active_sweeps",
-    domain: "rules",
-    sql: "SELECT count(*) FROM scheduled_actions WHERE mailbox_id=$1 AND action_kind='rules_retro' AND status IN('pending','enqueued','processing')",
-    params: &[Type::INT8],
-    columns: &[ColumnSpec::unnamed(Type::INT8)],
-    scope: SqlScope::MailboxReadOnly,
-    rls_check: RlsCheck::PrepareAndExplain,
-    audit: SqlAuditPosture::Standard,
-};
-
 pub const APPLY_RETROACTIVE: SqlContract = SqlContract {
     id: "rules.apply_retroactive",
     domain: "rules",
-    sql: "SELECT rules_apply_retroactive($1,$2,$3)::text",
+    sql: "SELECT public.rules_apply_retroactive($1,$2,$3)::text",
     params: &[Type::INT8, Type::INT8, Type::TEXT],
     columns: &[ColumnSpec::unnamed(Type::TEXT)],
     scope: SqlScope::MailboxReadWrite,
@@ -148,12 +126,25 @@ pub const APPLY_RETROACTIVE: SqlContract = SqlContract {
 pub const APPLY_STATUS: SqlContract = SqlContract {
     id: "rules.apply_status",
     domain: "rules",
-    sql: "SELECT status,(payload->>'processed')::bigint,(payload->>'truncated')::boolean FROM scheduled_actions WHERE id=$1::text::uuid AND action_kind='rules_retro' AND mailbox_id IN(SELECT id FROM mailboxes WHERE user_id=$2)",
+    sql: "SELECT status, processed, truncated, total_estimate
+          FROM (
+              SELECT status, processed, truncated, total_estimate, 0 AS source_rank
+              FROM public.rules_retro_sweeps
+              WHERE id=$1::text::uuid AND mailbox_id IN (SELECT id FROM public.mailboxes WHERE user_id=$2)
+              UNION ALL
+              SELECT CASE WHEN status='enqueued' THEN 'pending' ELSE status END,
+                     (payload->>'processed')::bigint, (payload->>'truncated')::boolean, NULL::bigint, 1
+              FROM public.scheduled_actions
+              WHERE id=$1::text::uuid AND action_kind='rules_retro'
+                AND mailbox_id IN (SELECT id FROM public.mailboxes WHERE user_id=$2)
+          ) AS candidates
+          ORDER BY source_rank LIMIT 1",
     params: &[Type::TEXT, Type::INT8],
     columns: &[
         ColumnSpec::named("status", Type::TEXT),
         ColumnSpec::unnamed(Type::INT8),
         ColumnSpec::unnamed(Type::BOOL),
+        ColumnSpec::unnamed(Type::INT8),
     ],
     scope: SqlScope::UserScoped,
     rls_check: RlsCheck::PrepareAndExplain,
@@ -461,12 +452,10 @@ pub const TEMPLATE_INSTANTIATE: SqlContract = SqlContract {
 
 // All rules and template contracts are verified against the active schema (V304, #267).
 pub const SQL_CONTRACTS: &[SqlContract] = &[
-    LOCK_MAILBOX,
     PERSONAL_LIST,
     PERSONAL_CREATE,
     PERSONAL_UPDATE,
     PERSONAL_DELETE,
-    ACTIVE_SWEEPS,
     APPLY_RETROACTIVE,
     APPLY_STATUS,
     ADMIN_LIST_BY_MAILBOX,

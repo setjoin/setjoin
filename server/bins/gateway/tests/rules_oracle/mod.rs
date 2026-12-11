@@ -166,7 +166,7 @@ async fn run_at(
             let first=send().await?;let status=first.status();let bytes=common::body_bytes(first).await;
             if !status.is_success(){return Err(format!("repeat initial call failed: {status}: {bytes:?}").into());}
         }
-        let before=snapshot(&owner,&a,&b,action,label).await?;
+        let before=snapshot(&owner,&a,&b,action,label,recording).await?;
         let last:i64=owner.query_one("SELECT coalesce(max(id),0) FROM admin_audit_log",&[]).await?.get(0);
         let mut notifications=db.listen("config_changed").await?;
         let mut tag_a=db.listen(&format!("tag:{}",a.mailbox)).await?;
@@ -176,12 +176,24 @@ async fn run_at(
         let status=response.status().as_u16();
         let mut headers=serde_json::Map::new();
         for name in response.headers().keys() { headers.insert(name.to_string(),json!(response.headers().get_all(name).iter().map(|v|v.to_str().unwrap().to_owned()).collect::<Vec<_>>())); }
-        let after=snapshot(&owner,&a,&b,action,label).await?;
+        let after=snapshot(&owner,&a,&b,action,label,recording).await?;
         let mut events=Vec::new();
         for (channel,items) in [("config_changed",notifications.drain(&owner).await?),("tag:<mailbox-actor>",tag_a.drain(&owner).await?),("tag:<mailbox-other>",tag_b.drain(&owner).await?),("admin:alert",alerts.drain(&owner).await?)] {
             for payload in items {events.push(json!({"channel":channel,"payload":serde_json::from_str::<Value>(&payload).unwrap_or(json!(payload))}));}
         }
         let raw=String::from_utf8(common::body_bytes(response).await.to_vec())?;
+        if !recording && action == "retro-apply" && status == 202 {
+            let body: Value = serde_json::from_str(&raw)?;
+            let id = body["actionId"].as_str().ok_or("missing sweep handle")?;
+            let response = common::send(address, Request::get(format!("/api/settings/rules/apply/{id}"))
+                .header("host", "mail.test")
+                .header("origin", "http://mail.test")
+                .header("authorization", format!("Bearer {token}"))
+                .body(common::full(""))?).await;
+            assert_eq!(response.status(), hyper::StatusCode::OK);
+            let body: Value = serde_json::from_slice(&common::body_bytes(response).await)?;
+            assert_eq!(body, json!({"status":"pending","processed":0,"truncated":false,"totalEstimate":2}));
+        }
         if !recording {
             let metrics=common::send(address,Request::get("/_gateway/metrics").body(common::full(""))?).await;
             let metrics=String::from_utf8(common::body_bytes(metrics).await.to_vec())?;
@@ -288,6 +300,15 @@ async fn run_at(
     if let Some(stash) = template_stash {
         templates::restore(&owner, &stash).await?;
     }
+    if action == "retro-apply" {
+        owner
+            .execute(
+                "DELETE FROM public.work_items WHERE kind='rules.retro_chunk' AND payload->>'sweep_id' IN
+                 (SELECT id::text FROM public.rules_retro_sweeps WHERE mailbox_id IN ($1,$2))",
+                &[&a.mailbox, &b.mailbox],
+            )
+            .await?;
+    }
     owner
         .execute(
             "DELETE FROM scheduled_actions WHERE mailbox_id IN($1,$2)",
@@ -341,6 +362,7 @@ async fn snapshot(
     b: &fixture::Account,
     action: &str,
     label: &str,
+    recording: bool,
 ) -> Result<Value, BoxError> {
     // Frozen snapshots include the retired column, which was NULL in every fixture row.
     let rules = c
@@ -359,6 +381,9 @@ async fn snapshot(
         let jobs:Vec<Value>=c.query("SELECT to_jsonb(j)::text FROM scheduled_actions j WHERE mailbox_id IN($1,$2) ORDER BY id",&[&a.mailbox,&b.mailbox]).await?.iter().map(|r|serde_json::from_str(&r.get::<_,String>(0))).collect::<Result<_,_>>()?;
         snapshot["scheduled_actions"] = json!(jobs);
     }
+    if action == "retro-apply" && !recording {
+        snapshot["rules_retro_sweeps"] = json!(retro_sweeps(c, a, b).await?);
+    }
     if label == "all-states" {
         let all:Vec<Value>=c.query("SELECT (jsonb_build_object('mailbox_id',m.id)||(SELECT jsonb_object_agg(key,value) FROM jsonb_each(to_jsonb(m)) WHERE key ~ '^jmap_.*_state$'))::text FROM mailboxes m WHERE id IN($1,$2) ORDER BY id",&[&a.mailbox,&b.mailbox]).await?.iter().map(|r|serde_json::from_str(&r.get::<_,String>(0))).collect::<Result<_,_>>()?;
         snapshot["all_states"] = json!(all);
@@ -367,6 +392,34 @@ async fn snapshot(
         templates::snapshot(c, &mut snapshot).await?;
     }
     Ok(snapshot)
+}
+
+async fn retro_sweeps(
+    c: &tokio_postgres::Client,
+    a: &fixture::Account,
+    b: &fixture::Account,
+) -> Result<Vec<Value>, BoxError> {
+    let rows = c.query(
+        "SELECT jsonb_build_object(
+             'id', s.id, 'mailbox_id', s.mailbox_id, 'target_rule_id', s.target_rule_id,
+             'window', s.window_name, 'dedup_key', s.dedup_key, 'status', s.status,
+             'processed', s.processed, 'total_estimate', s.total_estimate,
+             'rule_state', (SELECT seq FROM public.jmap_entity_state WHERE mailbox_id=s.mailbox_id AND datatype='Rule'),
+             'audit_rows', (SELECT count(*) FROM public.mailbox_audit_log
+                 WHERE mailbox_id=s.mailbox_id AND action='rule.retro_apply' AND details->>'sweep_id'=s.id::text),
+             'initial_chunks', (SELECT count(*) FROM public.work_items
+                 WHERE kind='rules.retro_chunk' AND status='pending'
+                   AND payload=jsonb_build_object('sweep_id',s.id,'chunk_seq',0)
+                   AND idempotency_key='rules_retro:' || s.id || ':0')
+         )::text
+         FROM public.rules_retro_sweeps s WHERE mailbox_id IN ($1,$2)
+         ORDER BY s.mailbox_id, s.created_at, s.id",
+        &[&a.mailbox, &b.mailbox],
+    ).await?;
+    Ok(rows
+        .iter()
+        .map(|r| serde_json::from_str::<Value>(&r.get::<_, String>(0)))
+        .collect::<Result<Vec<_>, _>>()?)
 }
 
 /// #267 divergences (tests/conformance/rules/divergences.json): keep frozen-Go goldens

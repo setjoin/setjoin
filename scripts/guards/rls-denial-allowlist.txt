@@ -280,6 +280,7 @@ quarantined_messages	COVERED	wave18b_force_rls.pg	tenant A: sees only own quaran
 quick_steps	COVERED	wave18b_force_rls.pg	tenant A: sees only own quick_steps	V287: two-tenant divergent-ID proof under SET LOCAL ROLE setjoin_app + cross-tenant INSERT 42501 + strict mailbox GUC.
 read_receipts	COVERED	wave18b_force_rls.pg	tenant A: sees only own read_receipts	V287: two-tenant divergent-ID proof under SET LOCAL ROLE setjoin_app + cross-tenant DELETE 0 rows.
 rules	COVERED	wave18b_force_rls.pg	tenant A: sees only own rules (NULL transport rule hidden)	V287: two-tenant divergent-ID proof under SET LOCAL ROLE setjoin_app + NULL transport rule hidden/INSERT 42501.
+rules_retro_sweeps	COVERED	rules_retro_workqueue.pg	setjoin_app cannot see a foreign rules_retro_sweeps row	V321: mailbox-scoped SELECT and direct app write denial.
 scheduled_actions	COVERED	wave18b_force_rls.pg	tenant A: sees only own scheduled_actions (NULL org job hidden)	V287: two-tenant divergent-ID proof under SET LOCAL ROLE setjoin_app + NULL org job hidden/INSERT 42501.
 tags	COVERED	wave18b_force_rls.pg	tenant A: sees only own tags	V287: two-tenant divergent-ID proof under SET LOCAL ROLE setjoin_app + cross-tenant INSERT 42501 + divergent ID trap.
 task_activity	COVERED	wave18b_force_rls.pg	tenant A: sees only own task_activity	V287: two-tenant divergent-ID proof under SET LOCAL ROLE setjoin_app + V112 shared list isolation + cross-tenant INSERT 42501.

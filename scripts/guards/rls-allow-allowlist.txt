@@ -209,3 +209,6 @@ agent_oauth_refresh_tokens	COVERED	agent_oauth21.pg	agent_oauth_refresh_rotate s
 
 # ── V309 Agent Access PendingAgentAction confirmation (#724). ────────────────
 agent_pending_actions	COVERED	agent_pending_actions.pg	Alice has 10 open pending actions after staging 9 more	V309 (#724): agent_pending_action_stage, agent_pending_action_get, agent_pending_action_reject, and agent_pending_action_claim_and_execute operate as setjoin_app under user_scoped FORCE RLS.
+
+# ── V304 Rule template visibility admin allow-flow (#833). ────────────────────
+rule_template_visibility	COVERED	rule_personal_and_template_crud.pg	ALLOW rule_template_visibility: setjoin_app admin write succeeds	V304 (#833): admin-authorized setjoin_app write and read-back on rule_template_visibility under FORCE RLS.

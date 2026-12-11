@@ -169,7 +169,6 @@ pub async fn personal_list(
 
 /// Published limit for clients and checks. The personal create reducer enforces it.
 pub const PERSONAL_RULE_CAP: i64 = 100;
-pub const ACTIVE_SWEEP_CAP: i64 = 3;
 
 #[derive(Debug)]
 pub enum CappedError {
@@ -181,46 +180,6 @@ impl From<StatementFailure> for CappedError {
     fn from(err: StatementFailure) -> Self {
         Self::Statement(err)
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn write_capped(
-    tx_factory: &TxFactory,
-    mutate: &MutateCapability,
-    op: [u8; 16],
-    name: &'static str,
-    count_contract: &'static SqlContract,
-    cap: i64,
-    write_contract: &'static SqlContract,
-    values: &[&(dyn ToSql + Sync)],
-    digest_input: &str,
-) -> CommandOutcome<String, CappedError> {
-    let mb = mutate.mailbox().get();
-    let envelope = mailbox_envelope(mutate, op, name, digest_input);
-    tx_factory
-        .run_mailbox_locked_tx(mutate, &envelope, deadline(), async move |tx| {
-            tx.query_contract(&sql::LOCK_MAILBOX, &[&mb]).await?;
-            let counted = tx.query_contract(count_contract, &[&mb]).await?;
-            let n: i64 = counted
-                .first()
-                .and_then(|r| r.try_get(0).ok())
-                .ok_or_else(invalid)?;
-            if n >= cap {
-                return Err(CappedError::CapReached);
-            }
-            let rows = tx.query_contract(write_contract, values).await?;
-            let value = project_text0(rows)?;
-            tx.record_receipt(
-                OperationId(op),
-                ReceiptCommand {
-                    family: "F09",
-                    command: name,
-                },
-            )
-            .await?;
-            Ok(value)
-        })
-        .await
 }
 
 pub async fn personal_create(
@@ -251,12 +210,19 @@ pub async fn personal_create(
         &format!("{r:?}"),
     )
     .await;
+    map_cap(outcome, "23514", "personal_rule_cap")
+}
+
+fn map_cap(
+    outcome: CommandOutcome<String, StatementFailure>,
+    code: &str,
+    hint: &str,
+) -> CommandOutcome<String, CappedError> {
     match outcome {
         CommandOutcome::Committed(value) => CommandOutcome::Committed(value),
         CommandOutcome::Unknown { operation } => CommandOutcome::Unknown { operation },
         CommandOutcome::RolledBack(Rejection::Statement(e))
-            if e.sqlstate.as_deref() == Some("23514")
-                && e.hint.as_deref() == Some("personal_rule_cap") =>
+            if e.sqlstate.as_deref() == Some(code) && e.hint.as_deref() == Some(hint) =>
         {
             CommandOutcome::RolledBack(Rejection::Body(CappedError::CapReached))
         }
@@ -346,10 +312,8 @@ async fn mailbox_write(
         .await
 }
 
-/// `RolledBack(Rejection::Body(CappedError::CapReached))` means the mailbox already
-/// has [`ACTIVE_SWEEP_CAP`] sweeps in progress and nothing (sweep or operation receipt)
-/// was written (security fix 2026-11-05, #484: counted under the mailbox row lock in
-/// the same transaction as the enqueue, without an unlocked pre-read).
+/// The reducer returns the existing sweep before enforcing the three-active-sweep
+/// limit under the mailbox lock. Cap rejection rolls back the operation receipt.
 pub async fn apply(
     tx_factory: &TxFactory,
     mutate: &MutateCapability,
@@ -357,24 +321,18 @@ pub async fn apply(
     window: &str,
     op: [u8; 16],
 ) -> CommandOutcome<String, CappedError> {
-    let cap = if setjoin_contracts::mutants::on("rules-cap-count-then-insert") {
-        i64::MAX
-    } else {
-        ACTIVE_SWEEP_CAP
-    };
     let mb = mutate.mailbox().get();
-    write_capped(
+    let outcome = mailbox_write(
         tx_factory,
         mutate,
         op,
         "personal.apply",
-        &sql::ACTIVE_SWEEPS,
-        cap,
         &sql::APPLY_RETROACTIVE,
         &[&mb, &id, &window],
         &format!("{mb}:{id}:{window}"),
     )
-    .await
+    .await;
+    map_cap(outcome, "BZ122", r#"{"type":"rules_retro_cap"}"#)
 }
 
 pub async fn apply_status(
@@ -396,6 +354,9 @@ pub async fn apply_status(
     }
     if let Some(v) = row.try_get::<_, Option<bool>>(2).map_err(|_| invalid())? {
         out["truncated"] = serde_json::json!(v)
+    }
+    if let Some(v) = row.try_get::<_, Option<i64>>(3).map_err(|_| invalid())? {
+        out["totalEstimate"] = serde_json::json!(v)
     }
     Ok(Some(done(out.to_string())))
 }

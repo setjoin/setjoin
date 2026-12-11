@@ -26,16 +26,20 @@ INSERT INTO rules(mailbox_id, name, priority, conditions, actions)
 VALUES (:owner_id, 'Independent follow-up', 2, '[]', '[{"type":"flag"}]');
 
 SELECT rules_apply_retroactive(:owner_id, :forward_rule, 'all') AS single_job \gset
-SELECT is((SELECT scheduled_action_rules_retro(sa)->>'status' FROM scheduled_actions sa WHERE id=:'single_job'),
-    'ok', 'single-rule scheduled sweep completes');
+SELECT is((SELECT public.rules_retro_execute_chunk(id, claim_generation, 'forward-retro')->>'status'
+    FROM public.work_queue_claim('forward-retro', ARRAY['rules.retro_chunk'], 1, 60, NULL)),
+    'done', 'single-rule WorkQueue sweep completes');
 SELECT results_eq(
     format('SELECT is_read, is_flagged, cardinality(categories) FROM messages WHERE id=%s', :historic),
     'VALUES (FALSE, FALSE, 0)', 'single-rule sweep keeps the original and all local flags');
 SELECT rules_apply_retroactive(:owner_id, NULL, 'all') AS all_job \gset
-SELECT is((SELECT scheduled_action_rules_retro(sa)->>'status' FROM scheduled_actions sa WHERE id=:'all_job'),
-    'ok', 'all-rule scheduled sweep completes');
-SELECT is((SELECT scheduled_action_rules_retro(sa)->>'status' FROM scheduled_actions sa WHERE id=:'all_job'),
-    'ok', 'repeating an all-rule sweep completes');
+SELECT is((SELECT public.rules_retro_execute_chunk(id, claim_generation, 'forward-retro')->>'status'
+    FROM public.work_queue_claim('forward-retro', ARRAY['rules.retro_chunk'], 1, 60, NULL)),
+    'done', 'all-rule WorkQueue sweep completes');
+SELECT rules_apply_retroactive(:owner_id, NULL, 'all');
+SELECT is((SELECT public.rules_retro_execute_chunk(id, claim_generation, 'forward-retro')->>'status'
+    FROM public.work_queue_claim('forward-retro', ARRAY['rules.retro_chunk'], 1, 60, NULL)),
+    'done', 'repeating an all-rule sweep completes');
 SELECT results_eq(
     format('SELECT is_read, is_flagged, cardinality(categories) FROM messages WHERE id=%s', :historic),
     'VALUES (FALSE, TRUE, 0)', 'skipped forward does not stop a later organizing rule');

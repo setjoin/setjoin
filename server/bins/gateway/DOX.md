@@ -27,6 +27,15 @@ Explicit `chat-unfurl-reap` and `mail-recovery-cleanup` entries run hourly on th
 supervisor's worker pool. Task failures during shutdown grace and a deadline that interrupts supervisor settlement propagate to the process exit status. The work-queue promoter takes precedence for
 `dispatch-scheduled-actions` when active.
 
+The supervisor starts `RulesRetroWorker` on every worker-bearing process with a
+verified worker pool, including `setjoind --subsystems=workers`. It claims one
+`rules.retro_chunk` lease at a time, heartbeats the claim and runs the fenced SQL
+executor in a bounded worker transaction. The worker wakes on the `work` bus and
+polls every five seconds as a fallback. Shutdown stops new claims and gives the
+active transaction time to settle. The supervisor can release its fenced lease
+if the drain deadline interrupts execution. A standalone reclaimer runs when
+the scheduled-action WorkQueue consumer is absent.
+
 `src/workers.rs` provides the cron scheduler: families explicitly register
 their own task callbacks by frozen Go task name, schedule and timeout; no
 cron task transfers merely by being present in the catalog, and the

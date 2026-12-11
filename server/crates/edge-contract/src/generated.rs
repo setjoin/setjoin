@@ -1991,6 +1991,12 @@ pub struct ApplyStatus {
     pub processed: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub truncated: Option<bool>,
+    #[serde(
+        rename = "totalEstimate",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub total_estimate: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

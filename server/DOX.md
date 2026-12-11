@@ -1430,7 +1430,7 @@ The account-slot argument every reducer receives is ALWAYS a **mailbox id** (the
 - Rule templates with visibility control; test endpoint
 - `/admin/rules`, `/admin/rule-templates`; `user/rules.go`
 - End-user own-rule CRUD at `/settings/rules*` (`user/user_rules.go`, non-transport, own-mailbox-scoped)
-- **Apply rule retroactively (QoL #5)**: `POST /settings/rules/{id}/apply {window: 90d|1y|all}` → 202 + action id; `GET /settings/rules/apply/{actionId}` polls progress. Async via a `rules_retro` scheduled_action (`rules_apply_retroactive` enqueuer → `scheduled_action_rules_retro` handler, dispatched by the 1-min `dispatch-scheduled-actions` cron). The handler batches the mailbox's messages in the window through `apply_rules(p_organize_only=>TRUE, p_rule_id)` — **organize-only suppresses send-time actions (forward_to/redirect/bcc/append_footer/add_header) so no historical mail is re-sent** — caps at 5000 with a `truncated` flag, R1-scoped throughout. `apply_rules`/`apply_action` gained `p_organize_only` + (apply_rules) `p_rule_id` params, defaulted so the delivery/send call sites are unchanged.
+- **Apply rule retroactively (#834).** `POST /settings/rules/{id}/apply` accepts a `90d`, `1y` or `all` window and returns 202 with a sweep handle. `GET /settings/rules/apply/{actionId}` reports progress and the initial message estimate. The WorkQueue consumer evaluates at most 200 messages per transaction and 5,000 per sweep. Organize-only execution suppresses forwarding rules and send-time actions. The scheduled-action dispatcher handles outstanding pre-V321 sweeps. See the [rules contract](crates/domains/rules/DOX.md).
 
 **DNS wizard**
 - Generate and verify SPF/DKIM/DMARC/MX/TLSA DNS records
@@ -1713,7 +1713,7 @@ Moved verbatim from `server/AGENTS.md` to keep the hot rail concise while preser
 - `crates/domains/user-settings` (`setjoin-user-settings`, #306) — F19 User mail settings and profile: four-slice map (all ON); [contract](crates/domains/user-settings/DOX.md).
 - `crates/domains/conditional-access` (`setjoin-conditional-access`, #313) — F03 Conditional access: two-slice map, policy model, policies; [contract](crates/domains/conditional-access/DOX.md).
 - `crates/protocols/federation` (`setjoin-federation`, #346) — native socket-activated peer protocol and residue reaper; [contract](crates/protocols/federation/DOX.md).
-- `crates/domains/rules` (`setjoin-rules`, #329) — F09 EdgeContract rule and template routes, scoped reducers and atomic audit/state; [contract](crates/domains/rules/DOX.md).
+- `crates/domains/rules` (`setjoin-rules`, #329) — F09 EdgeContract rule and template routes, scoped reducers, atomic audit/state and retroactive sweep admission and polling. [Contract](crates/domains/rules/DOX.md).
 - `crates/protocols/smtp` (`setjoin-smtp`, #348–#351) — native listener, enabled inbound security, mail authentication and outbound delivery; [contract](crates/protocols/smtp/DOX.md).
 - `crates/mime` (`setjoin-mime`, #348) — shared Go-compatible MIME byte parser; [contract](crates/mime/DOX.md).
 - Typed worker error projection: [PG contract](crates/pg/DOX.md#typed-worker-query-failures-348).

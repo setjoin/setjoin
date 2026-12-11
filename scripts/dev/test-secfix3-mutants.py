@@ -37,6 +37,11 @@ PASSWORD_SQL = (
     "FROM users WHERE id=p_user_id FOR UPDATE;",
     "FROM users WHERE email=p_email FOR UPDATE;",
 )
+RETRO_CAP_SQL = (
+    "sql/reducers/rules_apply_retroactive.sql",
+    "    IF v_active >= 3 THEN",
+    "    IF FALSE THEN",
+)
 # (mutant id, (package, test target), test filter, optional sql revert)
 MUTANTS = [
     ("login-no-dummy-hash", AUTH, "unknown_email_login_costs_a_password_hash_under_every_profile", None),
@@ -51,7 +56,7 @@ MUTANTS = [
     ("drive-token-drops-act", AUTH, "drive_native_token_keeps_act_provenance", None),
     ("authority-lookup-keeps-signed-grants", GATE, "failed_authority_lookup_drops_signed_grants", None),
     ("rules-cap-count-then-insert", GATE, "concurrent_personal_creates_cannot_exceed_the_rule_cap", None),
-    ("rules-cap-count-then-insert", GATE, "concurrent_sweeps_cannot_exceed_the_active_sweep_cap", None),
+    ("rules-cap-count-then-insert", GATE, "concurrent_sweeps_cannot_exceed_the_active_sweep_cap", RETRO_CAP_SQL),
     ("dpop-without-ath", AUTHZ_G, "dpop_proof_binds_access_token_uri_and_rejects_replay", None),
     ("device-nonce-before-ownership", AUTHZ_D, "foreign_device_request_does_not_burn_the_owners_nonce", None),
     ("policy-invalidate-keeps-loaded", CA, "invalidated_policy_cache_fails_closed_when_the_reload_fails", None),

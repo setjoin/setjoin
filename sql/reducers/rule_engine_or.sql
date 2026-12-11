@@ -112,11 +112,8 @@ DECLARE
   v_rule       RECORD;
   v_action     JSONB;
 BEGIN
-  -- Bound delivery-path latency only. The retro sweep (p_organize_only=TRUE)
-  -- runs up to c_cap statements in ONE transaction as a background scheduled
-  -- action; a transaction-wide 1s statement cap there just makes the sweep
-  -- flaky on large/busy databases (CI saw 'canceling statement due to
-  -- statement timeout' inside apply_rules' messages lookup).
+  -- Bound delivery-path latency here. Retro sweeps use their worker
+  -- transaction's timeout for the entire chunk or legacy scheduled action.
   IF NOT p_organize_only THEN
     PERFORM set_config('statement_timeout', '1000ms', true);
   END IF;

@@ -17,6 +17,28 @@ fn workers_standalone_binds_no_listeners_and_drains_cleanly() {
 
     let unused_http = common::free_addr();
     let unused_auth = common::free_addr();
+    let runtime = tokio::runtime::Runtime::new().expect("test runtime");
+    let (owner, account, sweep, estimate) = runtime.block_on(async {
+        let (owner, connection) = tokio_postgres::connect(&owner_dsn, tokio_postgres::NoTls)
+            .await
+            .expect("connect test owner");
+        tokio::spawn(connection);
+        let account = setjoin_conformance::fixture::account(&owner, "retro-workers-only")
+            .await
+            .expect("seed mailbox and messages");
+        let (sweep, estimate) = {
+            let row = owner
+                .query_one(
+                    "SELECT rules_apply_retroactive($1, NULL, 'all')::text,
+                        (SELECT count(*) FROM public.messages WHERE mailbox_id=$1)",
+                    &[&account.mailbox],
+                )
+                .await
+                .expect("enqueue retro sweep before workers start");
+            (row.get::<_, String>(0), row.get::<_, i64>(1))
+        };
+        (owner, account, sweep, estimate)
+    });
 
     let mut cmd = Command::new(common::setjoind_bin());
     cmd.env_clear()
@@ -43,6 +65,23 @@ fn workers_standalone_binds_no_listeners_and_drains_cleanly() {
         "workers-only node must not bind LISTEN_ADDR ({unused_auth})"
     );
 
+    let progress = runtime.block_on(async {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let mut poll = tokio::time::interval(Duration::from_millis(50));
+            loop {
+                poll.tick().await;
+                let row = owner.query_one(
+                    "SELECT status, processed, total_estimate FROM public.rules_retro_sweeps WHERE id=$1::text::uuid",
+                    &[&sweep],
+                ).await.expect("poll worker-only sweep");
+                let status = row.get::<_, String>(0);
+                if matches!(status.as_str(), "done" | "failed") {
+                    break (status, row.get::<_, i64>(1), row.get::<_, i64>(2));
+                }
+            }
+        }).await
+    });
+
     proc.send_sigterm();
     common::wait_notify(
         &notify_sock,
@@ -54,6 +93,19 @@ fn workers_standalone_binds_no_listeners_and_drains_cleanly() {
         .wait_exit(Duration::from_secs(15))
         .expect("workers clean exit");
     assert!(status.success(), "expected exit 0, got {status}");
+    runtime.block_on(async {
+        owner.execute(
+            "DELETE FROM public.work_items WHERE kind='rules.retro_chunk' AND payload->>'sweep_id'=$1",
+            &[&sweep],
+        ).await.expect("clean sweep work item if startup did not drain it");
+        setjoin_conformance::fixture::remove(&owner, &account)
+            .await
+            .expect("clean worker-only fixture");
+    });
+    assert_eq!(
+        progress.expect("workers-only node processes the queued sweep without a wakeup"),
+        ("done".into(), estimate, estimate)
+    );
 }
 
 #[test]

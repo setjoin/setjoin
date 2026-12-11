@@ -1,30 +1,37 @@
--- rules_apply_retroactive.sql: enqueue an async "apply rule(s) to existing mail"
--- sweep. The heavy work (batching historical messages through apply_rules) runs
--- later in the scheduled_actions dispatcher via the `rules_retro` handler — this
--- reducer only validates + enqueues, so the HTTP request returns immediately (202).
---
--- p_mailbox_id : the caller's OWN mailbox (resolved from auth in Go — R1/R2).
--- p_rule_id    : NULL = every enabled rule; non-NULL = that single rule, which
---                MUST belong to this mailbox and be a non-transport rule.
--- p_window     : '90d' | '1y' | 'all' — how far back to sweep.
---
--- Dedup (spec): one in-flight sweep per (mailbox, rule). A dedup_key is UNIQUE
--- (partial index scheduled_actions_dedup_idx). If a pending/enqueued/processing sweep for
--- this key already exists we return it instead of stacking a second; terminal
--- (done/failed) rows for the key are cleared first so a re-run can reuse the key.
-CREATE OR REPLACE FUNCTION rules_apply_retroactive(
+-- Caller-bound enqueue for historical mail organization. The mailbox lock
+-- serializes deduplication and admission with other enqueues and DLQ replay.
+CREATE OR REPLACE FUNCTION public.rules_apply_retroactive(
     p_mailbox_id BIGINT,
     p_rule_id    BIGINT DEFAULT NULL,
     p_window     TEXT DEFAULT '90d'
-) RETURNS UUID AS $$
+) RETURNS UUID
+LANGUAGE plpgsql SECURITY DEFINER
+SET search_path = pg_catalog, public, pg_temp
+AS $$
 DECLARE
-    v_dedup    TEXT;
+    v_privileged BOOLEAN := public.rls_caller_is_privileged();
+    v_actor_id BIGINT;
+    v_ctx_mailbox BIGINT;
+    v_owner_id BIGINT;
+    v_dedup TEXT;
     v_existing UUID;
-    v_id       UUID;
+    v_active BIGINT;
+    v_upper TIMESTAMPTZ := now();
+    v_cutoff TIMESTAMPTZ;
+    v_estimate BIGINT;
+    v_id UUID;
 BEGIN
     IF p_mailbox_id IS NULL THEN
         RAISE EXCEPTION 'mailbox is required'
-            USING ERRCODE = 'BZ120', HINT = jsonb_build_object('type','mailbox_required')::TEXT;
+            USING ERRCODE = 'BZ120', HINT = '{"type":"mailbox_required"}';
+    END IF;
+
+    IF NOT v_privileged THEN
+        v_actor_id := NULLIF(current_setting('app.current_user_id', true), '')::BIGINT;
+        v_ctx_mailbox := NULLIF(current_setting('app.current_mailbox_id', true), '')::BIGINT;
+        IF v_actor_id IS NULL OR v_ctx_mailbox IS DISTINCT FROM p_mailbox_id THEN
+            RAISE EXCEPTION 'mailbox owner context required' USING ERRCODE = 'BZ003';
+        END IF;
     END IF;
 
     IF p_window IS NULL OR p_window NOT IN ('90d','1y','all') THEN
@@ -33,46 +40,83 @@ BEGIN
                   HINT = jsonb_build_object('type','bad_window','window',p_window)::TEXT;
     END IF;
 
-    -- Single-rule apply: the rule must be owned by this mailbox (R1) and be a
-    -- per-mailbox (non-transport) rule — a user cannot retro-apply someone else's
-    -- rule nor an org-wide transport rule through this self-service path.
+    SELECT user_id INTO v_owner_id FROM public.mailboxes
+     WHERE id = p_mailbox_id FOR UPDATE;
+    IF (NOT FOUND AND NOT v_privileged)
+        OR (NOT v_privileged AND v_owner_id IS DISTINCT FROM v_actor_id) THEN
+        RAISE EXCEPTION 'mailbox owner context required' USING ERRCODE = 'BZ003';
+    END IF;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'mailbox not found' USING ERRCODE = 'BZ120';
+    END IF;
+
     IF p_rule_id IS NOT NULL THEN
-        IF NOT EXISTS (
-            SELECT 1 FROM rules
-            WHERE id = p_rule_id
-              AND mailbox_id = p_mailbox_id
-              AND is_transport_rule = FALSE
-        ) THEN
-            RAISE EXCEPTION 'rule % not found for mailbox %', p_rule_id, p_mailbox_id
-                USING ERRCODE = 'BZ121', HINT = jsonb_build_object('type','rule_not_found')::TEXT;
+        -- Verify the target under the mailbox lock. A key-share lock also
+        -- serializes with legacy paths that delete the rule directly.
+        PERFORM 1 FROM public.rules
+         WHERE id = p_rule_id AND mailbox_id = p_mailbox_id AND NOT is_transport_rule
+         FOR KEY SHARE;
+        IF NOT FOUND THEN
+            RAISE EXCEPTION 'rule not found for mailbox'
+                USING ERRCODE = 'BZ121', HINT = '{"type":"rule_not_found"}';
         END IF;
     END IF;
 
     v_dedup := 'rules_retro:' || p_mailbox_id || ':' || COALESCE(p_rule_id::TEXT, 'all');
-
-    -- Already in flight for this (mailbox, rule) → hand back the existing action.
-    SELECT id INTO v_existing
-    FROM scheduled_actions
-    WHERE dedup_key = v_dedup
-      AND mailbox_id = p_mailbox_id
-      AND status IN ('pending','enqueued','processing')
-    LIMIT 1;
-    IF v_existing IS NOT NULL THEN
+    SELECT id INTO v_existing FROM public.rules_retro_sweeps
+     WHERE mailbox_id = p_mailbox_id AND dedup_key = v_dedup
+       AND status IN ('pending','processing');
+    IF FOUND THEN
+        RETURN v_existing;
+    END IF;
+    SELECT id INTO v_existing FROM public.scheduled_actions
+     WHERE mailbox_id = p_mailbox_id AND action_kind = 'rules_retro' AND dedup_key = v_dedup
+       AND status IN ('pending','enqueued','processing');
+    IF FOUND THEN
         RETURN v_existing;
     END IF;
 
-    -- Free the unique dedup_key from any prior terminal run so a fresh sweep can enqueue.
-    DELETE FROM scheduled_actions
-    WHERE dedup_key = v_dedup
-      AND mailbox_id = p_mailbox_id
-      AND status IN ('done','failed');
+    SELECT public.rules_retro_active_count(p_mailbox_id) INTO v_active;
+    IF v_active >= 3 THEN
+        RAISE EXCEPTION 'mailbox has three active rule sweeps'
+            USING ERRCODE = 'BZ122', HINT = '{"type":"rules_retro_cap"}';
+    END IF;
 
-    INSERT INTO scheduled_actions (action_kind, fire_at, payload, mailbox_id, dedup_key)
-    VALUES ('rules_retro', now(),
-            jsonb_build_object('rule_id', p_rule_id, 'window', p_window),
-            p_mailbox_id, v_dedup)
-    RETURNING id INTO v_id;
+    v_cutoff := CASE p_window
+        WHEN '90d' THEN v_upper - interval '90 days'
+        WHEN '1y' THEN v_upper - interval '1 year'
+    END;
+    SELECT count(*) INTO v_estimate FROM (
+        SELECT 1 FROM public.messages
+         WHERE mailbox_id = p_mailbox_id
+           AND (v_cutoff IS NULL OR received_at >= v_cutoff)
+           AND received_at <= v_upper
+         LIMIT 5001
+    ) AS candidates;
+
+    INSERT INTO public.rules_retro_sweeps (
+        mailbox_id, apply_all, target_rule_id, window_name, cutoff_at, upper_bound_at,
+        status, total_estimate, dedup_key
+    ) VALUES (
+        p_mailbox_id, p_rule_id IS NULL, p_rule_id, p_window, v_cutoff, v_upper,
+        'pending', LEAST(v_estimate, 5000), v_dedup
+    ) RETURNING id INTO v_id;
+
+    INSERT INTO public.mailbox_audit_log (mailbox_id, actor_user_id, action, message_id, details)
+    VALUES (p_mailbox_id, COALESCE(v_actor_id, v_owner_id), 'rule.retro_apply', NULL,
+            jsonb_build_object('sweep_id', v_id, 'rule_id', p_rule_id, 'window', p_window));
+
+    INSERT INTO public.jmap_entity_state (mailbox_id, datatype, seq)
+    VALUES (p_mailbox_id, 'Rule', 1)
+    ON CONFLICT (mailbox_id, datatype) DO UPDATE SET seq = public.jmap_entity_state.seq + 1;
+    PERFORM public.emit_wakeup_bell('sync', 'mailbox:' || p_mailbox_id || ':0:Rule');
+
+    PERFORM public.work_enqueue('rules.retro_chunk',
+        jsonb_build_object('sweep_id', v_id, 'chunk_seq', 0),
+        'rules_retro:' || v_id || ':0', now(), p_max_attempts => 5);
 
     RETURN v_id;
 END;
-$$ LANGUAGE plpgsql;
+$$;
+
+SELECT public.apply_worker_ownership('public.rules_apply_retroactive(bigint,bigint,text)'::regprocedure);
