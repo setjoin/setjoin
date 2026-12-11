@@ -44,7 +44,8 @@ use setjoin_edge_contract::{
     MfaReauthRequest, MfaReauthResponse, OfflineSizeEstimate, OkStatus, OutboundDirection,
     PasskeyCredentialsListResponse, PasswordPolicyResponse, PermissionCatalogEntry, ProblemDetails,
     PutVersionResult, ReadyStatus, ReadyVerdict, RetroWindowInput, RoleDetail, RuleAction,
-    RuleCondition, RuleInput, RuleUpdateInput, RunOn, SharingOverview, SodModeConflictBody,
+    RuleConditionLeaf, RuleConditionNode, RuleConditionProgram, RuleConditionValue, RuleInput,
+    RuleUpdateInput, RunOn, SharingOverview, SodModeConflictBody,
     SodModeSetRequest, SodModeStatus, UserRule, ViewPreferences, CONTRACTED_OPERATIONS,
     OPENAPI_VERSION,
 };
@@ -847,22 +848,24 @@ async fn live_setjoind_conforms_to_edge_openapi_3_1_and_serde_dtos() {
 
     // 4. Rules CRUD + partial PUT + retro-apply lifecycle
     let mut action_params = BTreeMap::new();
-    action_params.insert("flag".to_owned(), "true".to_owned());
+    action_params.insert("category".to_owned(), "billing".to_owned());
     let create_input = RuleInput {
         name: "Edge Contract Rule".to_owned(),
-        enabled: true,
-        priority: 10,
-        run_on: RunOn::Server,
-        conditions: Some(vec![RuleCondition {
-            field: "subject".to_owned(),
-            op: "contains".to_owned(),
-            value: "invoice".to_owned(),
-        }]),
-        actions: Some(vec![RuleAction {
-            r#type: "mark_read".to_owned(),
+        enabled: Some(true),
+        priority: Some(10),
+        run_on: Some(RunOn::Server),
+        conditions: RuleConditionProgram::RuleConditionNodeArray(vec![
+            RuleConditionNode::RuleConditionLeaf(RuleConditionLeaf {
+                field: "subject".to_owned(),
+                op: "contains".to_owned(),
+                value: Some(RuleConditionValue::String("invoice".to_owned())),
+            }),
+        ]),
+        actions: vec![RuleAction {
+            r#type: "categorize".to_owned(),
             params: Some(action_params),
-        }]),
-        stop_processing: false,
+        }],
+        stop_processing: Some(false),
     };
 
     let created = client
