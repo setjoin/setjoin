@@ -15,7 +15,6 @@ pub use generated::*;
 #[cfg(test)]
 mod tests {
     use super::generated::*;
-    use std::collections::BTreeMap;
 
     #[test]
     fn openapi_version_is_3_1_0_and_operations_non_empty() {
@@ -87,62 +86,55 @@ mod tests {
     }
 
     #[test]
-    fn user_rule_and_optional_nullable_update_round_trip() -> Result<(), serde_json::Error> {
-        let mut params = BTreeMap::new();
-        params.insert("folder".to_owned(), "Archive".to_owned());
-        let input = RuleInput {
-            name: "Archive newsletters".to_owned(),
-            enabled: true,
-            priority: 10,
-            run_on: RunOn::Server,
-            conditions: Some(vec![RuleCondition {
-                field: "subject".to_owned(),
-                op: "contains".to_owned(),
-                value: "newsletter".to_owned(),
-            }]),
-            actions: Some(vec![RuleAction {
-                r#type: "move_to".to_owned(),
-                params: Some(params),
-            }]),
-            stop_processing: true,
-        };
-        let encoded = serde_json::to_string(&input)?;
-        assert!(encoded.contains(r#""runOn":"server""#));
-        assert!(encoded.contains(r#""stopProcessing":true"#));
-        let decoded: RuleInput = serde_json::from_str(&encoded)?;
-        assert_eq!(input, decoded);
+    fn all_family_nine_routes_are_contracted() {
+        let routes: Vec<_> = crate::routes::rule_registrations().collect();
+        assert_eq!(routes.len(), 22);
+        for (method, path) in routes {
+            assert!(CONTRACTED_OPERATIONS.contains(&(method, format!("/api{path}").as_str())));
+        }
+    }
 
-        // Optional nullable `RuleUpdateInput`: omitted vs explicit null vs value.
+    #[test]
+    fn rule_programs_round_trip_without_dropping_scalar_types_or_group_fields(
+    ) -> Result<(), serde_json::Error> {
+        use serde_json::{json, Value};
+        let leaf = json!({"field":"has_attachments","op":"is_true"});
+        let flat = json!([
+            {"field":"subject","op":"contains","value":"news"},
+            {"field":"has_attachments","op":"equals","value":false},
+            {"field":"size_bytes","op":"gt_bytes","value":9223372036854775807_i64},
+            {"field":"spam_score","op":"lt","value":0.75}
+        ]);
+        let nested = json!({"operator":"AND","conditions":[
+            {"operator":"OR","conditions":[leaf.clone(),flat[0].clone()]},
+            {"operator":"NOT","conditions":[flat[1].clone()]},
+            {"conditions":[flat[2].clone(),flat[3].clone()]}
+        ]});
+        for original in [leaf, flat, nested] {
+            let program: RuleConditionProgram = serde_json::from_value(original.clone())?;
+            let encoded: Value = serde_json::to_value(program)?;
+            assert_eq!(encoded, original);
+        }
+
+        for mixed in [
+            json!({"field":"subject","op":"contains","value":"x","conditions":[]}),
+            json!({"field":"has_attachments","op":"is_true","operator":"AND"}),
+            json!({"operator":"AND","conditions":[],"value":"discarded"}),
+            json!({"conditions":[{"field":"has_attachments","op":"is_true","conditions":[]}]}),
+        ] {
+            assert!(serde_json::from_value::<RuleConditionProgram>(mixed).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn omitted_rule_patch_fields_and_retro_defaults_round_trip() -> Result<(), serde_json::Error> {
         let omitted: RuleUpdateInput = serde_json::from_str(r#"{"enabled":false}"#)?;
         assert_eq!(omitted.enabled, Some(false));
         assert_eq!(omitted.conditions, None);
         assert_eq!(omitted.actions, None);
         assert_eq!(serde_json::to_string(&omitted)?, r#"{"enabled":false}"#);
-
-        let cleared: RuleUpdateInput =
-            serde_json::from_str(r#"{"enabled":true,"conditions":null}"#)?;
-        assert_eq!(cleared.conditions, Some(None));
-        assert_eq!(cleared.actions, None);
-        assert_eq!(
-            serde_json::from_str::<serde_json::Value>(&serde_json::to_string(&cleared)?)?,
-            serde_json::json!({"enabled": true, "conditions": null})
-        );
-
-        let with_conds: RuleUpdateInput = serde_json::from_str(
-            r#"{"conditions":[{"field":"subject","op":"contains","value":"hi"}]}"#,
-        )?;
-        assert_eq!(
-            with_conds
-                .conditions
-                .as_ref()
-                .and_then(|o| o.as_ref())
-                .map(Vec::len),
-            Some(1)
-        );
-        assert_eq!(
-            serde_json::from_str::<serde_json::Value>(&serde_json::to_string(&with_conds)?)?,
-            serde_json::json!({"conditions": [{"field": "subject", "op": "contains", "value": "hi"}]})
-        );
+        assert!(serde_json::from_str::<RuleUpdateInput>(r#"{"conditions":null}"#).is_err());
 
         let empty_window: ApplyRetroRequest = serde_json::from_str(r#"{"window":""}"#)?;
         assert_eq!(empty_window.window, Some(RetroWindowInput::Empty));

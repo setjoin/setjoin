@@ -11,10 +11,15 @@ CREATE OR REPLACE FUNCTION rule_config_template_create(
 DECLARE
     v_id BIGINT;
 BEGIN
-    IF p_mailbox_id IS NULL OR p_mailbox_id <= 0 THEN
+    IF p_mailbox_id IS NULL OR p_mailbox_id <= 0 OR NOT EXISTS (
+        SELECT 1 FROM public.mailboxes WHERE id = p_mailbox_id AND user_id = p_actor AND is_primary
+    ) THEN
         RAISE EXCEPTION 'mailbox_id required for template instantiation'
             USING ERRCODE='BZ162', HINT='{"type":"invalidArguments"}';
     END IF;
+
+    PERFORM public.rule_validate_conditions(p_conditions, false);
+    PERFORM public.rule_validate_actions(p_actions, false);
 
     INSERT INTO rules (mailbox_id, name, enabled, priority, run_on, conditions, actions, stop_processing)
     VALUES (p_mailbox_id, p_name, TRUE, 0, 'server', p_conditions, p_actions, FALSE)

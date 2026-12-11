@@ -1,7 +1,9 @@
 import "@typespec/http";
+import "@typespec/openapi";
 import "../common/problem.tsp";
 
 using TypeSpec.Http;
+using TypeSpec.OpenAPI;
 using SetjoinEdge.Common;
 
 namespace SetjoinEdge.Rules;
@@ -36,14 +38,46 @@ union ApplyJobStatus {
   failed: "failed",
 }
 
-@doc("A rule-engine condition matching message attributes.")
-model RuleCondition {
+union RuleConditionValue {
+  string,
+  boolean,
+  int64,
+  float64,
+}
+
+union RuleConditionOperator {
+  and: "AND",
+  or: "OR",
+  not: "NOT",
+}
+
+@extension("x-setjoin-strict", true)
+model RuleConditionLeaf {
+  ...Record<never>;
   field: string;
   `op`: string;
-  value: string;
+  value?: RuleConditionValue;
+}
+
+@extension("x-setjoin-strict", true)
+model RuleConditionGroup {
+  operator?: RuleConditionOperator;
+  conditions: RuleConditionNode[];
+}
+
+union RuleConditionNode {
+  RuleConditionGroup,
+  RuleConditionLeaf,
+}
+
+union RuleConditionProgram {
+  RuleConditionNode[],
+  RuleConditionGroup,
+  RuleConditionLeaf,
 }
 
 @doc("A rule-engine action executed when conditions match.")
+@extension("x-setjoin-strict", true)
 model RuleAction {
   type: string;
   params?: Record<string>;
@@ -58,7 +92,7 @@ model UserRule {
   priority: int32;
   runOn: RunOn;
   isTransportRule: boolean;
-  conditions: RuleCondition[] | null;
+  conditions: RuleConditionProgram | null;
   actions: RuleAction[] | null;
   stopProcessing: boolean;
   createdAt: string;
@@ -66,25 +100,21 @@ model UserRule {
 }
 
 @doc("Payload to create a personal mail rule.")
+@extension("x-setjoin-non-null-optionals", true)
 model RuleInput {
   name: string;
-  enabled: boolean;
-  priority: int32;
-  runOn: RunOn;
-  conditions: RuleCondition[] | null;
-  actions: RuleAction[] | null;
-  stopProcessing: boolean;
+  enabled?: boolean;
+  @minValue(0) @maxValue(100) priority?: int32;
+  runOn?: RunOn;
+  conditions: RuleConditionProgram;
+  actions: RuleAction[];
+  stopProcessing?: boolean;
 }
 
-@doc("Payload to update a personal mail rule (partial fields accepted server-side).")
+@doc("Omitted fields retain their stored values.")
+@extension("x-setjoin-non-null-optionals", true)
 model RuleUpdateInput {
-  name?: string;
-  enabled?: boolean;
-  priority?: int32;
-  runOn?: RunOn;
-  conditions?: RuleCondition[] | null;
-  actions?: RuleAction[] | null;
-  stopProcessing?: boolean;
+  ...OptionalProperties<RuleInput>;
 }
 
 @doc("Identifier of a newly created rule.")
@@ -161,6 +191,7 @@ interface RulesOperations {
     | BadRequestProblem
     | UnauthorizedProblem
     | ForbiddenProblem
+    | PayloadTooLargeProblem
     | TooManyRequestsProblem
     | InternalServerProblem
     | ServiceUnavailableProblem;
@@ -177,6 +208,7 @@ interface RulesOperations {
     | UnauthorizedProblem
     | ForbiddenProblem
     | NotFoundProblem
+    | PayloadTooLargeProblem
     | TooManyRequestsProblem
     | InternalServerProblem
     | ServiceUnavailableProblem;
@@ -192,6 +224,7 @@ interface RulesOperations {
     | UnauthorizedProblem
     | ForbiddenProblem
     | NotFoundProblem
+    | PayloadTooLargeProblem
     | TooManyRequestsProblem
     | InternalServerProblem
     | ServiceUnavailableProblem;
@@ -201,7 +234,7 @@ interface RulesOperations {
   @summary("Enqueue retroactive rule sweep against existing mail")
   applyRuleRetro(
     @path id: int64,
-    @body body: ApplyRetroRequest,
+    @body body: ApplyRetroRequest | null,
   ):
     | ApplyAcceptedResponse
     | BadRequestProblem
@@ -227,10 +260,218 @@ interface RulesOperations {
 }
 
 @doc("Lossless update to an already-bound incoming forwarding rule in the authenticated administrator's primary mailbox.")
+@extension("x-setjoin-strict", true)
 model ForwardingEdit {
   address: string;
   keepOriginal: boolean;
+  @extension("x-setjoin-opaque-items", true)
   observedActions: RuleAction[];
+}
+
+model AdminRule {
+  ...OmitProperties<UserRule, "mailboxId">;
+  mailboxId?: int64;
+  forwardingKeepOriginal?: boolean;
+}
+
+@extension("x-setjoin-non-null-optionals", true)
+model AdminRuleInput {
+  ...RuleInput;
+  mailboxId?: int64 | null;
+  isTransportRule?: boolean;
+}
+
+@extension("x-setjoin-non-null-optionals", true)
+model AdminRuleUpdateInput {
+  ...RuleUpdateInput;
+  mailboxId?: int64 | null;
+  isTransportRule?: boolean;
+}
+
+@extension("x-setjoin-strict", true)
+model ForwardingCreate {
+  address: string;
+  keepOriginal?: boolean;
+}
+
+model TemplateBindings is Record<string | null>;
+
+union AdminRuleCreateBody {
+  AdminRuleInput,
+  ForwardingCreate,
+  TemplateBindings,
+}
+
+model InstantiatedRuleResponse {
+  id: int64;
+  name: string;
+  category: string;
+}
+
+union AdminRuleCreateResult {
+  InstantiatedRuleResponse,
+  CreateRuleResponse,
+}
+
+model AdminRuleMatch {
+  messageId: int64;
+  receivedAt: string;
+  fromAddr: string;
+  subject: string;
+  wouldMatch: boolean;
+}
+
+model AdminRuleTestResult {
+  ruleId: int64;
+  conditions: RuleConditionProgram | null;
+  actions: RuleAction[] | null;
+  matches: AdminRuleMatch[];
+}
+
+model RuleTemplateParameter {
+  key: string;
+  label: string;
+  type: string;
+  required?: boolean;
+}
+
+model ResolvedRuleTemplate {
+  id: int64;
+  name: string;
+  category: string;
+  conditions: RuleConditionProgram;
+  actions: RuleAction[];
+  parameters: RuleTemplateParameter[];
+}
+
+model RuleTemplate {
+  ...ResolvedRuleTemplate;
+  description: string;
+  isSystem: boolean;
+  sortOrder: int32;
+  enabled?: boolean;
+}
+
+@extension("x-setjoin-non-null-optionals", true)
+model RuleTemplateInput {
+  name: string;
+  description?: string | null;
+  category: string;
+  conditions: RuleConditionProgram;
+  actions: RuleAction[];
+  parameters?: RuleTemplateParameter[];
+  enabled?: boolean;
+  sortOrder?: int32;
+}
+
+@extension("x-setjoin-non-null-optionals", true)
+model RuleTemplateUpdateInput {
+  ...OptionalProperties<RuleTemplateInput>;
+}
+
+@extension("x-setjoin-non-null-optionals", true)
+model RuleTemplateVisibilityInput {
+  userId?: int64 | null;
+  hidden?: boolean;
+}
+
+model RuleTemplateVisibility {
+  userId: int64 | null;
+  hidden: boolean;
+}
+
+model RulesJson<T> {
+  @statusCode statusCode: 200;
+  @header("content-type") contentType: "application/json";
+  @body body: T;
+}
+
+model AdminRulesListResponse {
+  ...RulesJson<AdminRule[]>;
+  @header("x-setjoin-manage-forwarding") manageForwarding?: "true";
+}
+
+model AdminRuleCreatedResponse {
+  @statusCode statusCode: 201;
+  @header("content-type") contentType: "application/json";
+  @body body: AdminRuleCreateResult;
+}
+
+alias RulesErrors = UnauthorizedProblem | ForbiddenProblem | TooManyRequestsProblem |
+  InternalServerProblem | ServiceUnavailableProblem;
+
+alias RulesWriteErrors = RulesErrors | BadRequestProblem | PayloadTooLargeProblem;
+
+@tag("Rules")
+interface RuleTemplateOperations {
+  @get
+  @route("/api/settings/rule-templates")
+  listPersonalTemplates(): RulesJson<RuleTemplate[]> | RulesErrors;
+
+  @get
+  @route("/api/admin/rule-templates")
+  listAdminTemplates(): RulesJson<RuleTemplate[]> | RulesErrors;
+
+  @post
+  @route("/api/admin/rule-templates")
+  createTemplate(@body body: RuleTemplateInput): RuleCreatedResponse | RulesWriteErrors;
+
+  @get
+  @route("/api/admin/rule-templates/{id}")
+  getTemplate(@path id: int64): RulesJson<RuleTemplate> | RulesErrors | BadRequestProblem | NotFoundProblem;
+
+  @put
+  @route("/api/admin/rule-templates/{id}")
+  updateTemplate(@path id: int64, @body body: RuleTemplateUpdateInput):
+    RuleNoContentResponse | RulesWriteErrors | NotFoundProblem;
+
+  @delete
+  @route("/api/admin/rule-templates/{id}")
+  deleteTemplate(@path id: int64): RuleNoContentResponse | RulesWriteErrors;
+
+  @get
+  @route("/api/admin/rule-templates/{id}/resolve")
+  resolveTemplate(@path id: int64): RulesJson<ResolvedRuleTemplate> | RulesErrors | BadRequestProblem | NotFoundProblem;
+
+  @get
+  @route("/api/admin/rule-templates/{id}/visibility")
+  listTemplateVisibility(@path id: int64): RulesJson<RuleTemplateVisibility[]> | RulesErrors | BadRequestProblem;
+
+  @post
+  @route("/api/admin/rule-templates/{id}/visibility")
+  setTemplateVisibility(@path id: int64, @body body: RuleTemplateVisibilityInput | null):
+    RuleNoContentResponse | RulesWriteErrors;
+}
+
+@tag("Rules")
+interface AdminRulesOperations {
+  @get
+  @route("/api/admin/rules")
+  listAdminRules(@query mailboxId?: int64, @query forwarding?: string):
+    AdminRulesListResponse | RulesErrors | BadRequestProblem;
+
+  @post
+  @route("/api/admin/rules")
+  @doc("Select ordinary creation, forwarding=1, or from_template with parameter bindings. The two query modes are mutually exclusive.")
+  createAdminRule(@query forwarding?: string, @query from_template?: int64, @body body: AdminRuleCreateBody | null):
+    AdminRuleCreatedResponse | RulesWriteErrors | NotFoundProblem;
+
+  @get
+  @route("/api/admin/rules/{id}")
+  getAdminRule(@path id: int64): RulesJson<AdminRule> | RulesErrors | BadRequestProblem | NotFoundProblem;
+
+  @put
+  @route("/api/admin/rules/{id}")
+  updateAdminRule(@path id: int64, @body body: AdminRuleUpdateInput):
+    RuleNoContentResponse | RulesWriteErrors | NotFoundProblem;
+
+  @delete
+  @route("/api/admin/rules/{id}")
+  deleteAdminRule(@path id: int64): RuleNoContentResponse | RulesWriteErrors | NotFoundProblem;
+
+  @post
+  @route("/api/admin/rules/{id}/test")
+  testAdminRule(@path id: int64): RulesJson<AdminRuleTestResult> | RulesErrors | BadRequestProblem | NotFoundProblem;
 }
 
 @tag("Rules")

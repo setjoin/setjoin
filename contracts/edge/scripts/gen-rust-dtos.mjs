@@ -185,6 +185,9 @@ function mapSchemaType(schema, schemas) {
     return { baseRustType: 'serde_json::Value', usesValue: true, nullable: false };
   }
   if (schema.type === 'array') {
+    if (schema['x-setjoin-opaque-items'] === true) {
+      return { baseRustType: 'Vec<serde_json::Value>', usesValue: true, nullable: false };
+    }
     const item = mapSchemaType(schema.items, schemas);
     const itemTy = item.nullable ? `Option<${item.baseRustType}>` : item.baseRustType;
     return {
@@ -217,6 +220,33 @@ function mapSchemaType(schema, schemas) {
     };
   }
   return { baseRustType: 'serde_json::Value', usesValue: true, nullable: false };
+}
+
+function unionVariants(schema) {
+  const branches = schema.anyOf ?? schema.oneOf;
+  if (!Array.isArray(branches)) return null;
+  const variants = branches.map((branch) => {
+    if (branch.$ref) {
+      const name = resolveRefName(branch.$ref);
+      return { name, type: name };
+    }
+    if (branch.type === 'array' && branch.items?.$ref) {
+      const item = resolveRefName(branch.items.$ref);
+      return { name: item + 'Array', type: 'Vec<' + item + '>' };
+    }
+    const primitive = {
+      string: ['String', 'String'],
+      boolean: ['Boolean', 'bool'],
+      integer: branch.format === 'int64' ? ['Int64', 'i64'] : ['Int32', 'i32'],
+      number: branch.format === 'float' ? ['Float32', 'f32'] : ['Float64', 'f64'],
+    }[branch.type];
+    if (!primitive || branch.enum) return null;
+    return { name: primitive[0], type: primitive[1] };
+  });
+  if (variants.some((variant) => variant === null)) return null;
+  // A float can also decode a JSON integer, so try the integer variant first.
+  const isFloat = ({ type }) => type === 'f32' || type === 'f64';
+  return variants.sort((a, b) => Number(isFloat(a)) - Number(isFloat(b)));
 }
 
 function docLines(text) {
@@ -270,6 +300,7 @@ for (const key of schemaKeys) {
       } else if (schema.additionalProperties && typeof schema.additionalProperties === 'object') {
         const mapped = mapSchemaType(schema.additionalProperties, schemas);
         if (mapped.usesValue) usesValue = true;
+        collectRefs(schema.additionalProperties, refs);
       }
     }
     const props = schema.properties || {};
@@ -280,6 +311,7 @@ for (const key of schemaKeys) {
     }
   } else if (Array.isArray(schema.anyOf) || Array.isArray(schema.oneOf)) {
     collectRefs(schema, refs);
+    usesValue = unionVariants(schema)?.some(({ type }) => type === "f32" || type === "f64") ?? false;
   }
   directUsesValue.set(rustName, usesValue);
   refsMap.set(rustName, refs);
@@ -304,6 +336,7 @@ while (changed) {
 const bodyLines = [];
 let needsRequiredNullableHelper = false;
 let needsOptionalNullableHelper = false;
+let needsOptionalNonNullHelper = false;
 
 // Emit in deterministic ASCII codepoint order by Rust type name.
 const orderedEntries = schemaKeys
@@ -343,13 +376,8 @@ for (const { rustName, schema } of orderedEntries) {
     continue;
   }
 
-  // Discriminated or untagged union of object $refs (e.g., Delivery.MessageTrace).
-  const unionBranches = Array.isArray(schema.anyOf)
-    ? schema.anyOf
-    : Array.isArray(schema.oneOf)
-      ? schema.oneOf
-      : null;
-  if (unionBranches && unionBranches.every((b) => b && typeof b.$ref === 'string')) {
+  const variants = unionVariants(schema);
+  if (variants) {
     const canEq = !transitiveUsesValue.get(rustName);
     if (canEq) {
       bodyLines.push('#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]');
@@ -358,9 +386,8 @@ for (const { rustName, schema } of orderedEntries) {
     }
     bodyLines.push('#[serde(untagged)]');
     bodyLines.push(`pub enum ${rustName} {`);
-    for (const branch of unionBranches) {
-      const targetName = resolveRefName(branch.$ref);
-      bodyLines.push(`    ${targetName}(${targetName}),`);
+    for (const { name, type } of variants) {
+      bodyLines.push(`    ${name}(${type}),`);
     }
     bodyLines.push('}');
     bodyLines.push('');
@@ -373,6 +400,9 @@ for (const { rustName, schema } of orderedEntries) {
       bodyLines.push('#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]');
     } else {
       bodyLines.push('#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]');
+    }
+    if (schema["x-setjoin-strict"] === true || schema.additionalProperties === false) {
+      bodyLines.push('#[serde(deny_unknown_fields)]');
     }
     bodyLines.push(`pub struct ${rustName} {`);
 
@@ -402,6 +432,10 @@ for (const { rustName, schema } of orderedEntries) {
         rustType = `Option<${baseType}>`;
         attrs.push('default');
         attrs.push('skip_serializing_if = "Option::is_none"');
+        if (schema["x-setjoin-strict"] === true || schema["x-setjoin-non-null-optionals"] === true) {
+          attrs.push('deserialize_with = "deserialize_optional_non_null"');
+          needsOptionalNonNullHelper = true;
+        }
       } else {
         // Optional AND nullable: distinguish omitted (`None`) vs explicit `null` (`Some(None)`) vs value (`Some(Some(v))`).
         rustType = `Option<Option<${baseType}>>`;
@@ -429,7 +463,9 @@ for (const { rustName, schema } of orderedEntries) {
 
     if (schema.additionalProperties !== undefined && schema.additionalProperties !== false) {
       bodyLines.push('    #[serde(flatten)]');
-      bodyLines.push('    pub extra: BTreeMap<String, serde_json::Value>,');
+      const mapped = mapSchemaType(schema, schemas);
+      const type = mapped.baseRustType.replaceAll('std::collections::BTreeMap', 'BTreeMap');
+      bodyLines.push(`    pub extra: ${type},`);
     }
 
     bodyLines.push('}');
@@ -468,6 +504,17 @@ if (needsOptionalNullableHelper) {
   out.push('    T: Deserialize<\'de>,');
   out.push('{');
   out.push('    Option::<T>::deserialize(deserializer).map(Some)');
+  out.push('}');
+  out.push('');
+}
+
+if (needsOptionalNonNullHelper) {
+  out.push("fn deserialize_optional_non_null<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>");
+  out.push('where');
+  out.push("    D: serde::Deserializer<'de>,");
+  out.push("    T: Deserialize<'de>,");
+  out.push('{');
+  out.push('    T::deserialize(deserializer).map(Some)');
   out.push('}');
   out.push('');
 }

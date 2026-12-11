@@ -230,9 +230,7 @@
 		if (toggling.has(r.id)) return;
 		toggling = new Set([...toggling, r.id]);
 		try {
-			const forwardingRule = Array.isArray(r.actions) && r.actions.some(a => a?.type === 'forward_to');
-			const fields = forwardingRule ? { priority: r.priority, runOn: r.runOn, stopProcessing: r.stopProcessing, isTransportRule: r.isTransportRule } : {};
-			await adminRuleUpdate(r.id, { ...fields, enabled: !r.enabled });
+			await adminRuleUpdate(r.id, { enabled: !r.enabled });
 			await refreshRules();
 		} catch (e) {
 			error = parseError(e).message;

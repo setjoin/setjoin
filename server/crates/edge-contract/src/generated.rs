@@ -22,6 +22,14 @@ where
     Option::<T>::deserialize(deserializer).map(Some)
 }
 
+fn deserialize_optional_non_null<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AccessReviewBulkDecideRequest {
     #[serde(rename = "itemIds")]
@@ -591,6 +599,184 @@ pub struct AdminRoleUpdateRequest {
         deserialize_with = "deserialize_optional_nullable"
     )]
     pub domain_scope: Option<Option<i64>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AdminRule {
+    pub id: i64,
+    pub name: String,
+    pub enabled: bool,
+    pub priority: i32,
+    #[serde(rename = "runOn")]
+    pub run_on: RunOn,
+    #[serde(rename = "isTransportRule")]
+    pub is_transport_rule: bool,
+    #[serde(deserialize_with = "deserialize_required_nullable")]
+    pub conditions: Option<RuleConditionProgram>,
+    #[serde(deserialize_with = "deserialize_required_nullable")]
+    pub actions: Option<Vec<RuleAction>>,
+    #[serde(rename = "stopProcessing")]
+    pub stop_processing: bool,
+    #[serde(rename = "createdAt")]
+    pub created_at: String,
+    #[serde(rename = "updatedAt")]
+    pub updated_at: String,
+    #[serde(rename = "mailboxId", default, skip_serializing_if = "Option::is_none")]
+    pub mailbox_id: Option<i64>,
+    #[serde(
+        rename = "forwardingKeepOriginal",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub forwarding_keep_original: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum AdminRuleCreateBody {
+    AdminRuleInput(AdminRuleInput),
+    ForwardingCreate(ForwardingCreate),
+    TemplateBindings(TemplateBindings),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum AdminRuleCreateResult {
+    InstantiatedRuleResponse(InstantiatedRuleResponse),
+    CreateRuleResponse(CreateRuleResponse),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AdminRuleInput {
+    pub name: String,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_non_null"
+    )]
+    pub enabled: Option<bool>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_non_null"
+    )]
+    pub priority: Option<i32>,
+    #[serde(
+        rename = "runOn",
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_non_null"
+    )]
+    pub run_on: Option<RunOn>,
+    pub conditions: RuleConditionProgram,
+    pub actions: Vec<RuleAction>,
+    #[serde(
+        rename = "stopProcessing",
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_non_null"
+    )]
+    pub stop_processing: Option<bool>,
+    #[serde(
+        rename = "mailboxId",
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_nullable"
+    )]
+    pub mailbox_id: Option<Option<i64>>,
+    #[serde(
+        rename = "isTransportRule",
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_non_null"
+    )]
+    pub is_transport_rule: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminRuleMatch {
+    #[serde(rename = "messageId")]
+    pub message_id: i64,
+    #[serde(rename = "receivedAt")]
+    pub received_at: String,
+    #[serde(rename = "fromAddr")]
+    pub from_addr: String,
+    pub subject: String,
+    #[serde(rename = "wouldMatch")]
+    pub would_match: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AdminRuleTestResult {
+    #[serde(rename = "ruleId")]
+    pub rule_id: i64,
+    #[serde(deserialize_with = "deserialize_required_nullable")]
+    pub conditions: Option<RuleConditionProgram>,
+    #[serde(deserialize_with = "deserialize_required_nullable")]
+    pub actions: Option<Vec<RuleAction>>,
+    pub matches: Vec<AdminRuleMatch>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AdminRuleUpdateInput {
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_non_null"
+    )]
+    pub name: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_non_null"
+    )]
+    pub enabled: Option<bool>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_non_null"
+    )]
+    pub priority: Option<i32>,
+    #[serde(
+        rename = "runOn",
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_non_null"
+    )]
+    pub run_on: Option<RunOn>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_non_null"
+    )]
+    pub conditions: Option<RuleConditionProgram>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_non_null"
+    )]
+    pub actions: Option<Vec<RuleAction>>,
+    #[serde(
+        rename = "stopProcessing",
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_non_null"
+    )]
+    pub stop_processing: Option<bool>,
+    #[serde(
+        rename = "mailboxId",
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_nullable"
+    )]
+    pub mailbox_id: Option<Option<i64>>,
+    #[serde(
+        rename = "isTransportRule",
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_non_null"
+    )]
+    pub is_transport_rule: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -3502,14 +3688,28 @@ pub struct ExportRequestResult {
     pub token: String,
 }
 
-/// Lossless update to an already-bound incoming forwarding rule in the authenticated administrator's primary mailbox.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ForwardingCreate {
+    pub address: String,
+    #[serde(
+        rename = "keepOriginal",
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_non_null"
+    )]
+    pub keep_original: Option<bool>,
+}
+
+/// Lossless update to an already-bound incoming forwarding rule in the authenticated administrator's primary mailbox.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ForwardingEdit {
     pub address: String,
     #[serde(rename = "keepOriginal")]
     pub keep_original: bool,
     #[serde(rename = "observedActions")]
-    pub observed_actions: Vec<RuleAction>,
+    pub observed_actions: Vec<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -3968,6 +4168,13 @@ pub enum InboundDirection {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstantiatedRuleResponse {
+    pub id: i64,
+    pub name: String,
+    pub category: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LockAcquireResult {
     pub status: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -4371,6 +4578,16 @@ pub struct ResolveBranchResult {
     pub new_node_id: Option<i64>,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResolvedRuleTemplate {
+    pub id: i64,
+    pub name: String,
+    pub category: String,
+    pub conditions: RuleConditionProgram,
+    pub actions: Vec<RuleAction>,
+    pub parameters: Vec<RuleTemplateParameter>,
+}
+
 /// How far back a retroactive rule sweep reaches.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RetroWindow {
@@ -4457,63 +4674,288 @@ pub struct RoleMember {
 
 /// A rule-engine action executed when conditions match.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RuleAction {
     pub r#type: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_non_null"
+    )]
     pub params: Option<BTreeMap<String, String>>,
 }
 
-/// A rule-engine condition matching message attributes.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RuleCondition {
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RuleConditionGroup {
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_non_null"
+    )]
+    pub operator: Option<RuleConditionOperator>,
+    pub conditions: Vec<RuleConditionNode>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RuleConditionLeaf {
     pub field: String,
     pub op: String,
-    pub value: String,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_non_null"
+    )]
+    pub value: Option<RuleConditionValue>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum RuleConditionNode {
+    RuleConditionGroup(RuleConditionGroup),
+    RuleConditionLeaf(RuleConditionLeaf),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RuleConditionOperator {
+    AND,
+    OR,
+    NOT,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum RuleConditionProgram {
+    RuleConditionNodeArray(Vec<RuleConditionNode>),
+    RuleConditionGroup(RuleConditionGroup),
+    RuleConditionLeaf(RuleConditionLeaf),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum RuleConditionValue {
+    String(String),
+    Boolean(bool),
+    Int64(i64),
+    Float64(f64),
 }
 
 /// Payload to create a personal mail rule.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RuleInput {
     pub name: String,
-    pub enabled: bool,
-    pub priority: i32,
-    #[serde(rename = "runOn")]
-    pub run_on: RunOn,
-    #[serde(deserialize_with = "deserialize_required_nullable")]
-    pub conditions: Option<Vec<RuleCondition>>,
-    #[serde(deserialize_with = "deserialize_required_nullable")]
-    pub actions: Option<Vec<RuleAction>>,
-    #[serde(rename = "stopProcessing")]
-    pub stop_processing: bool,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_non_null"
+    )]
+    pub enabled: Option<bool>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_non_null"
+    )]
+    pub priority: Option<i32>,
+    #[serde(
+        rename = "runOn",
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_non_null"
+    )]
+    pub run_on: Option<RunOn>,
+    pub conditions: RuleConditionProgram,
+    pub actions: Vec<RuleAction>,
+    #[serde(
+        rename = "stopProcessing",
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_non_null"
+    )]
+    pub stop_processing: Option<bool>,
 }
 
-/// Payload to update a personal mail rule (partial fields accepted server-side).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RuleUpdateInput {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RuleTemplate {
+    pub id: i64,
+    pub name: String,
+    pub category: String,
+    pub conditions: RuleConditionProgram,
+    pub actions: Vec<RuleAction>,
+    pub parameters: Vec<RuleTemplateParameter>,
+    pub description: String,
+    #[serde(rename = "isSystem")]
+    pub is_system: bool,
+    #[serde(rename = "sortOrder")]
+    pub sort_order: i32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enabled: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RuleTemplateInput {
+    pub name: String,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_nullable"
+    )]
+    pub description: Option<Option<String>>,
+    pub category: String,
+    pub conditions: RuleConditionProgram,
+    pub actions: Vec<RuleAction>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_non_null"
+    )]
+    pub parameters: Option<Vec<RuleTemplateParameter>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_non_null"
+    )]
+    pub enabled: Option<bool>,
+    #[serde(
+        rename = "sortOrder",
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_non_null"
+    )]
+    pub sort_order: Option<i32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuleTemplateParameter {
+    pub key: String,
+    pub label: String,
+    pub r#type: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RuleTemplateUpdateInput {
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_non_null"
+    )]
+    pub name: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_nullable"
+    )]
+    pub description: Option<Option<String>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_non_null"
+    )]
+    pub category: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_non_null"
+    )]
+    pub conditions: Option<RuleConditionProgram>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_non_null"
+    )]
+    pub actions: Option<Vec<RuleAction>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_non_null"
+    )]
+    pub parameters: Option<Vec<RuleTemplateParameter>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_non_null"
+    )]
+    pub enabled: Option<bool>,
+    #[serde(
+        rename = "sortOrder",
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_non_null"
+    )]
+    pub sort_order: Option<i32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuleTemplateVisibility {
+    #[serde(rename = "userId", deserialize_with = "deserialize_required_nullable")]
+    pub user_id: Option<i64>,
+    pub hidden: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuleTemplateVisibilityInput {
+    #[serde(
+        rename = "userId",
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_nullable"
+    )]
+    pub user_id: Option<Option<i64>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_non_null"
+    )]
+    pub hidden: Option<bool>,
+}
+
+/// Omitted fields retain their stored values.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RuleUpdateInput {
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_non_null"
+    )]
+    pub name: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_non_null"
+    )]
+    pub enabled: Option<bool>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_non_null"
+    )]
     pub priority: Option<i32>,
-    #[serde(rename = "runOn", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "runOn",
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_non_null"
+    )]
     pub run_on: Option<RunOn>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "deserialize_optional_nullable"
+        deserialize_with = "deserialize_optional_non_null"
     )]
-    pub conditions: Option<Option<Vec<RuleCondition>>>,
+    pub conditions: Option<RuleConditionProgram>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "deserialize_optional_nullable"
+        deserialize_with = "deserialize_optional_non_null"
     )]
-    pub actions: Option<Option<Vec<RuleAction>>>,
+    pub actions: Option<Vec<RuleAction>>,
     #[serde(
         rename = "stopProcessing",
         default,
-        skip_serializing_if = "Option::is_none"
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_non_null"
     )]
     pub stop_processing: Option<bool>,
 }
@@ -4719,6 +5161,12 @@ pub struct SwitchUpdate {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TemplateBindings {
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Option<String>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TotpConfirmRequest {
     pub code: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -4861,7 +5309,7 @@ pub struct UpdateAgentGrantRequest {
 }
 
 /// A user-owned personal mail rule.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UserRule {
     pub id: i64,
     #[serde(rename = "mailboxId")]
@@ -4874,7 +5322,7 @@ pub struct UserRule {
     #[serde(rename = "isTransportRule")]
     pub is_transport_rule: bool,
     #[serde(deserialize_with = "deserialize_required_nullable")]
-    pub conditions: Option<Vec<RuleCondition>>,
+    pub conditions: Option<RuleConditionProgram>,
     #[serde(deserialize_with = "deserialize_required_nullable")]
     pub actions: Option<Vec<RuleAction>>,
     #[serde(rename = "stopProcessing")]
@@ -5070,7 +5518,21 @@ pub const CONTRACTED_OPERATIONS: &[(&str, &str)] = &[
     ("DELETE", "/api/admin/roles/{id}"),
     ("POST", "/api/admin/roles/{id}/members"),
     ("DELETE", "/api/admin/roles/{id}/members/{userId}"),
+    ("GET", "/api/admin/rule-templates"),
+    ("POST", "/api/admin/rule-templates"),
+    ("GET", "/api/admin/rule-templates/{id}"),
+    ("PUT", "/api/admin/rule-templates/{id}"),
+    ("DELETE", "/api/admin/rule-templates/{id}"),
+    ("GET", "/api/admin/rule-templates/{id}/resolve"),
+    ("GET", "/api/admin/rule-templates/{id}/visibility"),
+    ("POST", "/api/admin/rule-templates/{id}/visibility"),
+    ("GET", "/api/admin/rules"),
+    ("POST", "/api/admin/rules"),
+    ("GET", "/api/admin/rules/{id}"),
+    ("PUT", "/api/admin/rules/{id}"),
+    ("DELETE", "/api/admin/rules/{id}"),
     ("PATCH", "/api/admin/rules/{id}"),
+    ("POST", "/api/admin/rules/{id}/test"),
     ("GET", "/api/admin/switches"),
     ("PUT", "/api/admin/switches/{key}"),
     ("GET", "/api/admin/users/{id}/effective-permissions"),
@@ -5144,6 +5606,7 @@ pub const CONTRACTED_OPERATIONS: &[(&str, &str)] = &[
     ("DELETE", "/api/me/sharing/delegates/{userId}"),
     ("GET", "/api/messages/{emailId}/trace"),
     ("GET", "/api/offline/size-estimate"),
+    ("GET", "/api/settings/rule-templates"),
     ("POST", "/api/settings/rules"),
     ("GET", "/api/settings/rules-list"),
     ("GET", "/api/settings/rules/apply/{actionId}"),

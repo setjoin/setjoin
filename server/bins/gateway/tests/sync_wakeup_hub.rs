@@ -32,7 +32,7 @@
 use crate::common;
 
 use common::BoxError;
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{FutureExt as _, SinkExt, StreamExt};
 use http_body_util::BodyExt;
 use hyper::{Request, Response};
 use serde_json::{json, Value};
@@ -1388,6 +1388,93 @@ async fn revocation_burst_and_resync_required_recovers_all() -> Result<(), BoxEr
     cleanup_account_safe(&owner, &member).await?;
     cleanup_account_safe(&owner, &host).await?;
     result
+}
+
+#[tokio::test]
+async fn personal_rule_intents_only_wake_the_mailbox_owner() -> Result<(), BoxError> {
+    let _serial = SERIAL.lock().await;
+    let Some(db) = Db::for_case("sync-wakeup-personal-rule") else {
+        return Ok(());
+    };
+    let owner = db.connect().await?;
+    let host = fixture::account(&owner, "sw-rule-owner").await?;
+    let delegate = fixture::account(&owner, "sw-rule-delegate").await?;
+    let hub = SyncWakeupHub::from_direct_dsn(
+        &db.direct,
+        setjoin_authz::principals::TxFactory::new(common::patient_exec(db.app_dsn(), 4)?),
+        Some(common::patient_worker(db.worker_dsn(), 4)?),
+    )
+    .ok_or("rule test sync hub failed")?;
+    let drain = NotifyIntentDrain::new(common::patient_worker(db.worker_dsn(), 4)?);
+    let result =
+        std::panic::AssertUnwindSafe(async {
+            if !hub.wait_ready(Duration::from_secs(5)).await {
+                return Err("rule test sync hub did not become ready".into());
+            }
+            owner
+                .execute(
+                    "INSERT INTO mailbox_delegates(mailbox_id,user_id,permission,granted_by)
+             VALUES($1,$2,'full_access',$3)",
+                    &[&host.mailbox, &delegate.user, &host.user],
+                )
+                .await?;
+            let noop: Arc<dyn Fn(&'static str) + Send + Sync> = Arc::new(|_| {});
+            let own = hub.register_connection(host.user, Some(host.mailbox), false, noop.clone());
+            let delegated =
+                hub.register_connection(delegate.user, Some(delegate.mailbox), false, noop.clone());
+            let guest = hub.register_connection(delegate.user, None, true, noop);
+            let scope = [ScopeDescriptor {
+                kind: ScopeKind::Mailbox,
+                raw_id: host.mailbox.to_string(),
+            }];
+            assert_eq!(own.attach_scopes(&scope).await.attached.len(), 1);
+            assert_eq!(delegated.attach_scopes(&scope).await.attached.len(), 1);
+            assert!(guest.attach_scopes(&scope).await.attached.is_empty());
+
+            owner.execute(
+            "SELECT rule_personal_create($1,$2,'Test wakeup',true,0,'server','[]','[]',false)",
+            &[&host.mailbox, &host.user],
+        ).await?;
+            drain.drain_once().await?;
+            let delivered =
+                tokio::time::timeout(Duration::from_secs(5), own.wakeups.next_one()).await?;
+            assert_eq!(delivered.data_types, ["Rule"]);
+
+            // Deliver a later sync event on the same scope to show the delegate's
+            // subscription is live and that the earlier Rule intent was filtered.
+            owner
+                .execute(
+                    "SELECT pg_notify('sync', 'mailbox:' || $1::bigint || ':0:Email')",
+                    &[&host.mailbox],
+                )
+                .await?;
+            let delivered =
+                tokio::time::timeout(Duration::from_secs(5), delegated.wakeups.next_one()).await?;
+            assert_eq!(delivered.data_types, ["Email", "Mailbox", "Thread"]);
+            assert!(!delivered.data_types.iter().any(|t| t == "Rule"));
+            assert!(guest.wakeups.take_all().is_empty());
+            Ok::<_, BoxError>(())
+        })
+        .catch_unwind()
+        .await;
+
+    hub.shutdown();
+    owner
+        .execute("DELETE FROM rules WHERE mailbox_id=$1", &[&host.mailbox])
+        .await?;
+    owner
+        .execute(
+            "DELETE FROM notify_intents WHERE channel='sync' AND payload=$1",
+            &[&format!("mailbox:{}:0:Rule", host.mailbox)],
+        )
+        .await?;
+    cleanup_user_refs(&owner, &[host.user, delegate.user]).await;
+    cleanup_account_safe(&owner, &delegate).await?;
+    cleanup_account_safe(&owner, &host).await?;
+    match result {
+        Ok(result) => result,
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
 }
 
 #[tokio::test]

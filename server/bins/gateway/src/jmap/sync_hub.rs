@@ -1384,8 +1384,9 @@ impl SyncWakeupHub {
             hint: None,
             message: "sync authorization requires a worker pool".to_owned(),
         })?;
-        worker.run_read_only_pipelined(None, None, sql, params).await
-
+        worker
+            .run_read_only_pipelined(None, None, sql, params)
+            .await
     }
 
     async fn authorize_batched(
@@ -1468,7 +1469,10 @@ impl SyncWakeupHub {
         if channel_reqs.is_empty() && space_reqs.is_empty() {
             return Ok(out);
         }
-        let user_principal = self.tx_factory.mint_capability_user(actor, "", "").await
+        let user_principal = self
+            .tx_factory
+            .mint_capability_user(actor, "", "")
+            .await
             .map_err(|e| e.to_string())?;
 
         // Query 2: Channel scopes (at most 1 batched query with = ANY($2::bigint[]))
@@ -1675,7 +1679,14 @@ impl SyncWakeupHub {
             }
         }
         // Explicitly drop all subscriptions on shutdown.
-        drop((sync_sub, revoke_sub, drive_sub, group_sub, ephemeral_sub, agent_pending_sub));
+        drop((
+            sync_sub,
+            revoke_sub,
+            drive_sub,
+            group_sub,
+            ephemeral_sub,
+            agent_pending_sub,
+        ));
     }
 
     fn handle_sync_bell(&self, payload: &str) {
@@ -2622,7 +2633,7 @@ fn dispatch_sync_bell(reg: &Registry, payload: &str) {
                 .unwrap_or(MailboxDataTypes::ALL)
                 .filter(&bell.data_types);
             if conn.is_guest || conn.primary_mailbox != Some(bell.key.id) {
-                allowed.retain(|dt| dt != "AgentPending");
+                allowed.retain(|dt| !matches!(dt.as_str(), "AgentPending" | "Rule"));
             }
             if allowed.is_empty() {
                 continue;
@@ -3001,7 +3012,17 @@ mod tests {
             let w = entry.wakeups.clone();
             reg.connections.insert(1, entry);
             reg.user_index.entry(101).or_default().insert(1);
-            reg.attach_scope(1, ScopeKey { kind: ScopeKind::Mailbox, id: 11 }, "primary".into(), 1, Some(MailboxDataTypes::ALL), 1);
+            reg.attach_scope(
+                1,
+                ScopeKey {
+                    kind: ScopeKind::Mailbox,
+                    id: 11,
+                },
+                "primary".into(),
+                1,
+                Some(MailboxDataTypes::ALL),
+                1,
+            );
             w
         };
         // Bob (user 102, primary mailbox 22) attaches his own primary (22) AND Alice's delegated mailbox (11).
@@ -3010,8 +3031,28 @@ mod tests {
             let w = entry.wakeups.clone();
             reg.connections.insert(2, entry);
             reg.user_index.entry(102).or_default().insert(2);
-            reg.attach_scope(2, ScopeKey { kind: ScopeKind::Mailbox, id: 22 }, "primary".into(), 2, Some(MailboxDataTypes::ALL), 1);
-            reg.attach_scope(2, ScopeKey { kind: ScopeKind::Mailbox, id: 11 }, "11".into(), 3, Some(MailboxDataTypes::ALL), 2);
+            reg.attach_scope(
+                2,
+                ScopeKey {
+                    kind: ScopeKind::Mailbox,
+                    id: 22,
+                },
+                "primary".into(),
+                2,
+                Some(MailboxDataTypes::ALL),
+                1,
+            );
+            reg.attach_scope(
+                2,
+                ScopeKey {
+                    kind: ScopeKind::Mailbox,
+                    id: 11,
+                },
+                "11".into(),
+                3,
+                Some(MailboxDataTypes::ALL),
+                2,
+            );
             w
         };
         // Guest (user 103) must never receive AgentPending wakeups.
@@ -3020,7 +3061,17 @@ mod tests {
             let w = entry.wakeups.clone();
             reg.connections.insert(3, entry);
             reg.user_index.entry(103).or_default().insert(3);
-            reg.attach_scope(3, ScopeKey { kind: ScopeKind::Mailbox, id: 11 }, "11".into(), 4, Some(MailboxDataTypes::ALL), 1);
+            reg.attach_scope(
+                3,
+                ScopeKey {
+                    kind: ScopeKind::Mailbox,
+                    id: 11,
+                },
+                "11".into(),
+                4,
+                Some(MailboxDataTypes::ALL),
+                1,
+            );
             w
         };
 
@@ -3039,6 +3090,13 @@ mod tests {
         // 2. Sync bell mailbox:11:0:AgentPending wakes ONLY owner Alice (never Bob delegate or Guest).
         dispatch_sync_bell(&reg, "mailbox:11:0:AgentPending");
         assert_eq!(alice_wakeups.take_all().len(), 1);
+        assert!(bob_wakeups.take_all().is_empty());
+        assert!(guest_wakeups.take_all().is_empty());
+
+        dispatch_sync_bell(&reg, "mailbox:11:0:Rule");
+        let owner = alice_wakeups.take_all();
+        assert_eq!(owner.len(), 1);
+        assert_eq!(owner[0].data_types, vec!["Rule"]);
         assert!(bob_wakeups.take_all().is_empty());
         assert!(guest_wakeups.take_all().is_empty());
 

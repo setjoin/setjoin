@@ -456,11 +456,6 @@
       "expect": 1,
       "panic": 0
     },
-    "server/bins/gateway/src/rules.rs": {
-      "unwrap": 0,
-      "expect": 1,
-      "panic": 0
-    },
     "server/bins/gateway/src/runtime/routes.rs": {
       "unwrap": 0,
       "expect": 1,

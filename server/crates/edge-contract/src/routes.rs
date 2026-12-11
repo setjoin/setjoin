@@ -61,7 +61,7 @@ pub struct RouteGroup {
     pub registrations: &'static [(&'static str, &'static str)],
 }
 
-pub use crate::route_catalog::{registrations, ROUTE_GROUPS};
+pub use crate::route_catalog::{registrations, rule_registrations, ROUTE_GROUPS};
 
 /// Segment specificity in registration order: subtree, parameter, literal, then exact end.
 pub fn path_score(pattern: &str, path: &str) -> Option<Vec<u8>> {

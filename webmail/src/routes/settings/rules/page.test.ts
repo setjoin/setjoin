@@ -63,24 +63,34 @@ describe('/settings/rules', () => {
 		await screen.findByText(sampleRule.name);
 		expect(screen.queryByRole('button', { name: 'Edit rule' })).not.toBeInTheDocument();
 		await fireEvent.click(screen.getByRole('switch'));
-		await waitFor(() => expect(api.updateRule).toHaveBeenCalledWith(7, {
-			name: sampleRule.name, priority: 10, runOn: 'server', enabled: false, stopProcessing: false
-		}));
+		await waitFor(() => expect(api.updateRule).toHaveBeenCalledWith(7, { enabled: false }));
 		await fireEvent.click(screen.getByRole('button', { name: 'Delete rule' }));
 		await waitFor(() => expect(api.deleteRule).toHaveBeenCalledWith(7));
 		expect(toasts.find(item => item.message === 'Rule deleted')?.actionLabel).toBeUndefined();
 	});
 
-	it('deletes a grouped rule without offering an Undo that personal create would reject', async () => {
-		const group = { operator: 'OR', conditions: sampleRule.conditions };
-		api.listRules.mockResolvedValue([{ ...sampleRule, conditions: group }]);
+	it('shows and restores a nested rule without flattening it into editor rows', async () => {
+		const conditions = {
+			operator: 'OR',
+			conditions: [
+				...sampleRule.conditions,
+				{ operator: 'NOT', conditions: [
+					{ field: 'spam_score', op: 'gt', value: 5.5 },
+					{ field: 'has_attachments', op: 'is_true' }
+				] }
+			]
+		};
+		api.listRules.mockResolvedValue([{ ...sampleRule, conditions }]);
 		render(RulesPage);
 		await screen.findByText(sampleRule.name);
+		expect(screen.getByText(/OR.*NOT.*5.5/)).toBeInTheDocument();
 		expect(screen.queryByRole('button', { name: 'Edit rule' })).not.toBeInTheDocument();
+		await fireEvent.click(screen.getByRole('switch'));
+		await waitFor(() => expect(api.updateRule).toHaveBeenCalledWith(7, { enabled: false }));
 		await fireEvent.click(screen.getByRole('button', { name: 'Delete rule' }));
-		await waitFor(() => expect(toasts.find(item => item.message === 'Rule deleted')).toBeDefined());
-		expect(api.deleteRule).toHaveBeenCalledWith(7);
-		expect(toasts.find(item => item.message === 'Rule deleted')!.onAction).toBeUndefined();
+		await waitFor(() => expect(toasts.find(item => item.message === 'Rule deleted')?.onAction).toBeTypeOf('function'));
+		await toasts.find(item => item.message === 'Rule deleted')!.onAction!();
+		expect(api.createRule).toHaveBeenCalledWith(expect.objectContaining({ conditions }));
 	});
 
 	it.each([

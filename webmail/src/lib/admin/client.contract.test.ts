@@ -25,6 +25,7 @@ const contracts: Contract[] = [
 	['adminDomainCreate', [{ name: 'example.test' }], '/api/admin/domains', 'POST'],
 	['adminDomainUpdate', [3, { dmarcPolicy: 'reject' }], '/api/admin/domains/3', 'PUT'],
 	['adminDomainDelete', [3], '/api/admin/domains/3', 'DELETE'],
+	['adminRuleList', [], '/api/admin/rules'],
 	['adminRuleUpdate', [2, { enabled: false }], '/api/admin/rules/2', 'PUT'],
 	['adminRuleDelete', [2], '/api/admin/rules/2', 'DELETE'],
 	['adminConfigGet', ['smtp.host'], '/api/admin/system/config/smtp.host'],

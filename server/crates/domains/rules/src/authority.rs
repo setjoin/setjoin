@@ -22,16 +22,14 @@ pub struct Authority {
 
 impl Authority {
     pub fn allows(&self, wanted: &[&str]) -> bool {
-        wanted
-            .iter()
-            .any(|v| self.permissions.iter().any(|p| p == v))
+        self.first_matching(wanted).is_some()
     }
 
     pub fn first_matching<'a>(&self, wanted: &[&'a str]) -> Option<&'a str> {
         wanted
             .iter()
             .copied()
-            .find(|v| self.permissions.iter().any(|p| p == v))
+            .find(|v| self.permissions.iter().any(|p| p == v || p == "*"))
     }
 }
 
