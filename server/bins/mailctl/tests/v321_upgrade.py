@@ -64,6 +64,7 @@ class Rehearsal:
         if not __debug__:
             raise RuntimeError("v321_upgrade.py requires assertions enabled (do not pass -O)")
         self.binary = binary.resolve()
+        self.database = database
         self.superuser_dsn = superuser_dsn
         self.dsns = {
             OWNER: os.environ["TEST_DB_DSN"],
@@ -297,27 +298,53 @@ class Rehearsal:
         print("PASS V318 owner upgrade, V319/V320 rollback and replay, and V321 chunk execution")
 
     def v320_worker_drift(self, mailbox, other_actor):
+        parsed_db = urllib.parse.unquote(urllib.parse.urlparse(self.superuser_dsn).path.lstrip("/"))
+        if parsed_db != self.database:
+            raise RuntimeError(
+                f"superuser DSN targets database {parsed_db!r}, expected {self.database!r}"
+            )
+        owner_cluster = self.sql("SELECT current_database() || '|' || system_identifier FROM pg_control_system()")
+        su_cluster = check_result(subprocess.run(
+            ["psql", "-XwqAt", "-v", "ON_ERROR_STOP=1", "-d", self.superuser_dsn,
+             "-c", "SELECT current_database() || '|' || system_identifier FROM pg_control_system()"],
+            capture_output=True, text=True, timeout=30,
+        ))
+        if su_cluster != owner_cluster:
+            raise RuntimeError(
+                f"superuser DSN cluster/db mismatch: got {su_cluster!r}, expected {owner_cluster!r}"
+            )
+        worker_bypass = check_result(subprocess.run(
+            ["psql", "-XwqAt", "-v", "ON_ERROR_STOP=1", "-d", self.superuser_dsn,
+             "-c", "SELECT rolbypassrls FROM pg_roles WHERE rolname = 'setjoin_worker'"],
+            capture_output=True, text=True, timeout=30,
+        ))
+        if worker_bypass != "t":
+            raise RuntimeError(f"expected setjoin_worker BYPASSRLS=t before drift test, got {worker_bypass!r}")
+
         rule = int(self.sql(
             "INSERT INTO public.rules(mailbox_id,user_id,is_transport_rule,name) "
             f"VALUES ({mailbox},{other_actor},false,'v320-worker-drift') RETURNING id", role=WORKER
         ))
         original_query = f"SELECT to_jsonb(r) FROM public.rules r WHERE id={rule}"
         original = json.loads(self.sql(original_query, role=WORKER))
+        revoked = False
         try:
             check_result(subprocess.run(
                 ["psql", "-XwqAt", "-v", "ON_ERROR_STOP=1", "-d", self.superuser_dsn,
                  "-c", "ALTER ROLE setjoin_worker NOBYPASSRLS"],
                 capture_output=True, text=True, timeout=30,
             ))
+            revoked = True
             self.apply("V320 preflight refused: row security is still active")
             assert [line.split("|")[0] for line in self.ledger()] == ["318", "319"]
             assert self.sql(LEGACY_USER_COLUMN) == "t"
         finally:
-            check_result(subprocess.run(
-                ["psql", "-XwqAt", "-v", "ON_ERROR_STOP=1", "-d", self.superuser_dsn,
-                 "-c", "ALTER ROLE setjoin_worker BYPASSRLS"],
-                capture_output=True, text=True, timeout=30,
-            ))
+            if revoked:
+                check_result(subprocess.run(
+                    ["psql", "-XwqAt", "-v", "ON_ERROR_STOP=1", "-d", self.superuser_dsn,
+                     "-c", "ALTER ROLE setjoin_worker BYPASSRLS"],
+                    capture_output=True, text=True, timeout=30,
+                ))
             assert json.loads(self.sql(original_query, role=WORKER)) == original
             self.sql(f"DELETE FROM public.rules WHERE id={rule}", role=WORKER)
 
@@ -326,8 +353,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mailctl", type=Path)
     parser.add_argument("--database", required=True, help="assigned disposable V318 database name")
-    parser.add_argument("--superuser-dsn", default=os.environ.get("DB_SUPERUSER_DSN"),
-                        help="optional superuser DSN to also exercise setjoin_worker NOBYPASSRLS drift")
+    parser.add_argument("--superuser-dsn", default=None,
+                        help="optional explicit superuser DSN on the same cluster/database to exercise worker NOBYPASSRLS drift")
     args = parser.parse_args()
     assert_source_parity()
     Rehearsal(args.mailctl, args.database, superuser_dsn=args.superuser_dsn).run()
