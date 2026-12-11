@@ -627,6 +627,9 @@ BEGIN
         )
         RETURNING id INTO v_dlq_id;
 
+        IF v_row.kind = 'rules.retro_chunk' THEN
+            PERFORM public.rules_retro_dead_letter(v_row.payload, v_err);
+        END IF;
         DELETE FROM public.work_items WHERE id = v_row.id;
         RETURN QUERY SELECT 'dead_lettered'::TEXT, v_dlq_id;
         RETURN;
@@ -672,13 +675,22 @@ BEGIN
     PERFORM public.work_queue_require_worker();
 
     FOR v_row IN
-        SELECT *
-          FROM public.work_items
-         WHERE status = 'leased'
-           AND lease_expires_at <= now()
-         ORDER BY lease_expires_at ASC, id ASC
-         FOR UPDATE SKIP LOCKED
-         LIMIT v_batch
+        -- Lock the batch before any domain rows. Reclaimers that share
+        -- mailboxes settle retro chunks in the same mailbox order.
+        WITH expired AS MATERIALIZED (
+            SELECT *
+              FROM public.work_items
+             WHERE status = 'leased' AND lease_expires_at <= now()
+             ORDER BY lease_expires_at, id
+             FOR UPDATE SKIP LOCKED
+             LIMIT v_batch
+        )
+        SELECT e.*
+          FROM expired e
+          LEFT JOIN public.rules_retro_sweeps s
+            ON e.kind = 'rules.retro_chunk' AND e.attempts >= e.max_attempts
+           AND s.id = public.rules_retro_payload_sweep_id(e.payload)
+         ORDER BY s.mailbox_id NULLS FIRST, e.lease_expires_at, e.id
     LOOP
         IF v_row.attempts >= v_row.max_attempts THEN
             v_err := public.work_truncate_utf8(
@@ -695,7 +707,9 @@ BEGIN
             );
             DELETE FROM public.work_items WHERE id = v_row.id;
 
-            IF starts_with(v_row.kind, 'scheduled_action.') THEN
+            IF v_row.kind = 'rules.retro_chunk' THEN
+                PERFORM public.rules_retro_dead_letter(v_row.payload, v_err);
+            ELSIF starts_with(v_row.kind, 'scheduled_action.') THEN
                 BEGIN
                     v_action_id := (v_row.payload->>'scheduled_action_id')::UUID;
                 EXCEPTION WHEN OTHERS THEN
@@ -842,7 +856,9 @@ BEGIN
                   HINT = '{"type":"dlq_replay_still_active"}';
     END IF;
 
-    IF starts_with(v_dlq.kind, 'scheduled_action.') THEN
+    IF v_dlq.kind = 'rules.retro_chunk' THEN
+        PERFORM public.rules_retro_reopen(v_dlq.payload);
+    ELSIF starts_with(v_dlq.kind, 'scheduled_action.') THEN
         BEGIN
             v_action_id := (v_dlq.payload->>'scheduled_action_id')::UUID;
         EXCEPTION WHEN OTHERS THEN

@@ -5,6 +5,12 @@ use std::sync::Arc;
 use setjoin_authz::session_denylist::SessionDenylist;
 use setjoin_pg::WorkerPool;
 
+pub(super) fn spawn_rules_retro(supervisor: &mut crate::supervisor::WorkerSupervisor) {
+    supervisor.spawn("rules-retro-worker", |ctx| {
+        crate::supervisor::rules_retro_worker::RulesRetroWorker.run(ctx)
+    });
+}
+
 pub(super) fn worker_pool(size: usize) -> Result<WorkerPool, String> {
     let dsn =
         std::env::var("DB_WORKER_DSN").map_err(|_| "DB_WORKER_DSN is required for workers")?;

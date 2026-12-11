@@ -74,10 +74,11 @@ export async function deleteRule(id: number): Promise<void> {
 }
 
 /** Enqueue an async sweep applying this rule to existing mail (202 → action id). */
-export async function applyRuleRetro(id: number, window: RetroWindow): Promise<ApplyRetroResult> {
+export async function applyRuleRetro(id: number, window: RetroWindow, signal?: AbortSignal): Promise<ApplyRetroResult> {
 	const { data, error, response } = await rulesEdgeClient.POST('/api/settings/rules/{id}/apply', {
 		params: { path: { id } },
-		body: { window }
+		body: { window },
+		signal
 	});
 	if (!response.ok || error !== undefined || data === undefined) {
 		throw ruleFailure(error, response);

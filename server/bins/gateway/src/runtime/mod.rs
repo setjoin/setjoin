@@ -692,7 +692,8 @@ pub async fn run_with_options(
         if let Some(observer) = switch_observer {
             sup.spawn("switch-readiness", move |ctx| observer.run(ctx));
         }
-        let mut wq_consumer_spawned = false;
+        workers::spawn_rules_retro(sup);
+        let wq_consumer_spawned = true;
         let mut scheduled_tasks = build_supervised_schedule_tasks_with_extras(
             true,
             &configured_workers,
@@ -728,7 +729,6 @@ pub async fn run_with_options(
                     reap_consumer.run(ctx)
                 });
             }
-            wq_consumer_spawned = true;
         }
         // Wave 3.2/3.3 (#557/#558): opt-in content-addressed extraction, SKIP LOCKED
         // single-writer search leader (indexing + lawful purge compaction), and
@@ -768,7 +768,6 @@ pub async fn run_with_options(
                 sup.spawn("search-ediscovery-consumer", move |ctx| {
                     ediscovery_consumer.run(ctx)
                 });
-                wq_consumer_spawned = true;
             }
         }
         // Wire durable WorkQueue + legacy SKIP LOCKED drain consumer for
@@ -781,7 +780,6 @@ pub async fn run_with_options(
             let legacy_consumer =
                 crate::supervisor::legacy::LegacyJobDrainConsumer::new(sup_bulk, sup_eap, sup_push);
             sup.spawn("legacy-job-drain", move |ctx| legacy_consumer.run(ctx));
-            wq_consumer_spawned = true;
         }
         // Reclaim expired WorkQueue leases whenever supervised WorkQueue
         // consumers are active without the standalone `work-queue` worker.

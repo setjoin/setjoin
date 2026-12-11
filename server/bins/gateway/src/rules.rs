@@ -681,6 +681,7 @@ impl RuleRequest {
             ) => Err(match error.sqlstate.as_deref() {
                 Some("BZ121") => Error::missing("rule not found"),
                 Some("BZ120") => Error::invalid("invalid request"),
+                Some("BZ003") => Error::forbidden("mailbox owner required"),
                 _ => Error::statement(&error),
             }),
             CommandOutcome::RolledBack(Rejection::Unavailable) => Err(Error::new(

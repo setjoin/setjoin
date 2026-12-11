@@ -18465,6 +18465,9 @@ components:
           format: int64
         truncated:
           type: boolean
+        totalEstimate:
+          type: integer
+          format: int64
       description: Progress and outcome of a retroactive rule sweep.
     Rules.CreateRuleResponse:
       type: object

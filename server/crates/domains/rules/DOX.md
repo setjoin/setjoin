@@ -1,4 +1,4 @@
-# Rules and rule templates (F09, #329, #833)
+# Rules and rule templates (F09, #329, #833, #834)
 
 Family 9 has 22 EdgeContract operations mounted at API paths from the compiled
 route catalog. The gateway decodes generated DTOs and returns RFC 9457 errors.
@@ -15,8 +15,13 @@ cap. Updates merge only supplied fields and check the effective program under th
 mailbox and rule row locks when enabling or changing a program. Send-time actions
 are reserved for admin rules. Each personal mutation writes a mailbox audit row,
 bumps the Rule token and enqueues one owner-only sync bell in the same transaction.
-Retroactive apply retains the separate three-active-sweep limit, existing enqueue
-and poll contract, and its own reducer and receipt.
+Retroactive apply calls `rules_apply_retroactive` in a mailbox write transaction
+with an operation receipt. The reducer authenticates the mailbox owner and
+deduplicates before enforcing the three-active-sweep limit across current and
+legacy sweeps. A duplicate returns 202 with its existing handle. A new request at
+the limit returns 429. Status reads prefer `rules_retro_sweeps` and include the
+initial bounded `totalEstimate`. Legacy scheduled actions keep their handles,
+and their `enqueued` state is exposed as `pending`.
 
 Admin rule routes require live MAIL_CONSOLE or PIPELINE grants and reject
 domain-scoped principals. The rule_config reducers retain actor containment
@@ -43,9 +48,11 @@ into JSON string values, checks the expanded program and assigns it to the
 authenticated primary mailbox through rule_config_template_create. V320 enforces
 the persisted personal and transport scope shape and repairs the built-in programs.
 
-Gateway tests include the legacy oracle with explicit #833 expectations,
+Gateway tests include the legacy oracle with explicit #833 wire and #834
+enqueue-effect expectations,
 transaction cut checks, and the EdgeContract cutover scenarios in the
-suite_calendar_mail target. The suite_misc target covers the concurrency cap.
+suite_calendar_mail target. The suite_misc target covers concurrent admission,
+duplicate requests at the cap, and status compatibility with legacy handles.
 SQL contracts are collected in SQL_CONTRACTS. The pgTAP suite
 sql/tests/rule_personal_and_template_crud.pg checks partial writes, rollback of
 audit/state/notify, template scope, and FORCE RLS.

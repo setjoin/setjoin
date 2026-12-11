@@ -14,6 +14,10 @@ pub fn apply(
         .as_u64()
         .ok_or("frozen HTTP status")? as u16;
 
+    if action == "retro-apply" {
+        project_retro_workqueue(&mut expected["effects"][0])?;
+    }
+
     if let Some((status, kind, detail)) = rejected(action, label) {
         problem(&mut expected["response"], status, kind, detail, instance);
         expected["effects"][0]["after"] = expected["effects"][0]["before"].clone();
@@ -78,6 +82,38 @@ pub fn apply(
             }
             response["body"] = json!(canonical);
         }
+    }
+    Ok(())
+}
+
+// #834: Keep the frozen response and legacy seeds. The row created by apply
+// now comes with a first chunk, mailbox audit and Rule state in the same commit.
+fn project_retro_workqueue(effects: &mut Value) -> Result<(), BoxError> {
+    for snapshot in ["before", "after"] {
+        let rows = effects[snapshot]["scheduled_actions"]
+            .as_array_mut()
+            .ok_or("frozen scheduled-action rows")?;
+        let mut sweeps = Vec::new();
+        if let Some(index) = rows
+            .iter()
+            .position(|row| row["payload"]["rule_id"] == 961001)
+        {
+            let row = rows.remove(index);
+            sweeps.push(json!({
+                "id": row["id"],
+                "mailbox_id": row["mailbox_id"],
+                "target_rule_id": row["payload"]["rule_id"],
+                "window": row["payload"]["window"],
+                "dedup_key": row["dedup_key"],
+                "status": "pending",
+                "processed": 0,
+                "total_estimate": 2,
+                "rule_state": 1,
+                "audit_rows": 1,
+                "initial_chunks": 1,
+            }));
+        }
+        effects[snapshot]["rules_retro_sweeps"] = json!(sweeps);
     }
     Ok(())
 }

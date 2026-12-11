@@ -5303,6 +5303,8 @@ export interface components {
             /** Format: int64 */
             processed?: number;
             truncated?: boolean;
+            /** Format: int64 */
+            totalEstimate?: number;
         };
         /** @description Identifier of a newly created rule. */
         "Rules.CreateRuleResponse": {

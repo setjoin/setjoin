@@ -1,5 +1,5 @@
 BEGIN;
-SELECT plan(41);
+SELECT plan(42);
 
 SELECT mk_account('rule-crud-owner') AS mb, mk_account('rule-crud-other') AS other_mb \gset
 SELECT user_id AS actor FROM public.mailboxes WHERE id = :mb \gset
@@ -162,6 +162,14 @@ SELECT id AS system_id, name AS system_name FROM public.rule_templates WHERE is_
 SELECT public.rule_template_update(:actor,:system_id,'Changed',NULL,true,'general','[]','[]','[]',NULL,NULL);
 SELECT is((SELECT name FROM public.rule_templates WHERE id=:system_id), :'system_name', 'system metadata cannot be changed');
 SELECT is(public.rule_template_delete(:actor,:system_id), false, 'system templates cannot be deleted');
+
+SET LOCAL ROLE setjoin_app;
+SET LOCAL app.current_user_id = :'actor';
+INSERT INTO public.rule_template_visibility(template_id, user_id, hidden) VALUES (:system_id, :other_actor, true);
+SELECT is((SELECT hidden FROM public.rule_template_visibility WHERE template_id=:system_id AND user_id=:other_actor),
+    true, 'ALLOW rule_template_visibility: setjoin_app admin write succeeds');
+DELETE FROM public.rule_template_visibility WHERE template_id=:system_id AND user_id=:other_actor;
+RESET ROLE;
 
 SELECT * FROM finish();
 ROLLBACK;

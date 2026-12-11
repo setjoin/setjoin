@@ -1,7 +1,7 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
-	import { onMount } from 'svelte';
+	import { onDestroy, onMount } from 'svelte';
 	import { page } from '$app/stores';
 	import { goto } from '$app/navigation';
 	import { t } from '$lib/i18n';
@@ -299,6 +299,8 @@
 	let applyWindow = $state<RetroWindow>('90d');
 	let applyBusy = $state(false);
 	let applyMsg = $state('');
+	let applyRequest: AbortController | undefined;
+	onDestroy(() => applyRequest?.abort());
 
 	function openApply(r: UserRule) {
 		applyRuleId = applyRuleId === r.id ? null : r.id;
@@ -307,16 +309,18 @@
 	}
 
 	async function runApply(r: UserRule) {
+		if (applyBusy) return;
+		applyRequest = new AbortController();
+		const { signal } = applyRequest;
 		applyBusy = true;
 		applyMsg = t('rules.applyQueued');
 		try {
-			const { actionId } = await applyRuleRetro(r.id, applyWindow);
-			// The dispatcher runs on a ~1-min cron tick; poll a bounded window.
-			for (let i = 0; i < 48; i++) {
-				await new Promise((res) => setTimeout(res, 2500));
-				const st = await getApplyStatus(actionId);
+			const { actionId } = await applyRuleRetro(r.id, applyWindow, signal);
+			while (!signal.aborted) {
+				const st = await getApplyStatus(actionId, signal);
+				if (signal.aborted) return;
+				const count = String(st.processed ?? 0);
 				if (st.status === 'done') {
-					const count = String(st.processed ?? 0);
 					applyMsg = t('rules.applyDone', { count }) + (st.truncated ? t('rules.applyTruncated') : '');
 					showToast(applyMsg);
 					return;
@@ -325,11 +329,25 @@
 					applyMsg = t('rules.applyFailed');
 					return;
 				}
+				applyMsg = st.totalEstimate === undefined
+					? t('rules.applyStillRunning')
+					: t('rules.applyProgress', { count, total: String(st.totalEstimate) });
+				await new Promise<void>((resolve) => {
+					const timer = setTimeout(() => {
+						signal.removeEventListener('abort', stop);
+						resolve();
+					}, 2500);
+					function stop() {
+						clearTimeout(timer);
+						resolve();
+					}
+					signal.addEventListener('abort', stop, { once: true });
+				});
 			}
-			applyMsg = t('rules.applyStillRunning'); // still pending after the poll window
 		} catch (e) {
-			applyMsg = parseError(e).message;
+			if (!signal.aborted) applyMsg = parseError(e).message;
 		} finally {
+			applyRequest = undefined;
 			applyBusy = false;
 		}
 	}
@@ -460,7 +478,7 @@
 							<span class="sj-rules-item__name">{r.name}</span>
 							<span class="sj-rules-item__summary">{summarize(r)}</span>
 						</div>
-						<IconButton label={t('rules.applyExisting')} variant="ghost" size="sm" onclick={() => openApply(r)}>
+						<IconButton label={t('rules.applyExisting')} variant="ghost" size="sm" onclick={() => openApply(r)} disabled={applyBusy}>
 							<Icon name="RefreshCw" size={14} strokeWidth={1.75} />
 						</IconButton>
 						{#if canEdit(r)}

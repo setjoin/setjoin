@@ -219,6 +219,11 @@ machine-checked source of the HTTP/JMAP status each code yields.
 | **BZ120** | `bad_window` / `mailbox_required` | Invalid retro window / mailbox required | `rules_apply_retroactive.sql` | `window` |
 | **BZ121** | `rule_not_found` | Rule not found for this mailbox | `rules_apply_retroactive.sql` | — |
 
+`rules_retro_execute_chunk` also uses **BZ120** for an invalid chunk size. The
+rules apply route maps **BZ122** with HINT `rules_retro_cap` to HTTP 429. Enqueue
+and DLQ replay use that HINT when a mailbox already has three active sweeps.
+The VIP senders use of BZ122 retains its invalid-arguments classification.
+
 ### BZ124–BZ126 {#BZ124}
 
 **HR leave/expense approval templates** (4th+5th approval-engine consumers — `retired-docs:superpowers/plans/archive/2026-07-08-hr-approval-templates.md`) — `BZ124` = leave/expense form validation failure (bad `leave_type`/dates/`days` mismatch/reason/currency/line-items/total, `ClassInvalidArguments` → HTTP 400, message passthrough); `BZ125` = `approval_request_cancel` (engine-level, all consumers) target not found / not the requester / not pending — deliberately **404-indistinguishable** (class fallback, no ownership oracle, mirrors BZ113/BZ114/BZ118/BZ121); `BZ126` = a `receipt_sha256` on an expense line item does not exist in `blobs` (`ClassInvalidArguments` → HTTP 400, message passthrough). BZ123 was already allocated (`jmap_calendar_event_set_occurrence`) by the time this band was cut, so it is skipped here.

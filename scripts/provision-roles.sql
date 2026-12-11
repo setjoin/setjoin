@@ -322,6 +322,11 @@ BEGIN
         ('public.work_cancel_pending(bigint)'),
         ('public.work_expedite(bigint)'),
         ('public.work_queue_fail(bigint,integer,text,text,double precision,boolean)'),
+        ('public.rules_retro_active_count(bigint)'),
+        ('public.rules_retro_payload_sweep_id(jsonb)'),
+        ('public.rules_retro_execute_chunk(bigint,bigint,text,integer)'),
+        ('public.rules_retro_dead_letter(jsonb,text)'),
+        ('public.rules_retro_reopen(jsonb)'),
         ('public.work_queue_reclaim_expired(integer)'),
         ('public.work_queue_dlq_list(text,boolean,integer,integer)'),
         ('public.work_queue_dlq_inspect(bigint)'),
@@ -530,9 +535,16 @@ BEGIN
   END LOOP;
 END $$;
 
--- Governance readiness is a bounded worker observation, independent of core health.
+-- Restore SELECT-only sweep access after blanket runtime grants.
 DO $$
 BEGIN
+  IF to_regclass('public.rules_retro_sweeps') IS NOT NULL THEN
+    REVOKE ALL ON TABLE public.rules_retro_sweeps FROM PUBLIC, setjoin_app;
+    GRANT SELECT ON TABLE public.rules_retro_sweeps TO setjoin_app;
+    GRANT ALL ON TABLE public.rules_retro_sweeps TO setjoin_worker, setjoin_owner;
+  END IF;
+
+  -- Governance readiness is a bounded worker observation, independent of core health.
   IF to_regclass('public.feature_toggles') IS NOT NULL THEN
     REVOKE ALL ON TABLE public.feature_toggles FROM PUBLIC, setjoin_app;
     GRANT SELECT ON TABLE public.feature_toggles TO setjoin_app;

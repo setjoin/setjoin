@@ -34,6 +34,7 @@ mod migration_terminal_recorded;
 mod notify_drain_recorded;
 #[path = "push_drain_recorded.rs"]
 mod push_drain_recorded;
+mod rules_retro_workqueue;
 #[path = "secevents_recorded.rs"]
 mod secevents_recorded;
 #[path = "smime_trust_recorded.rs"]

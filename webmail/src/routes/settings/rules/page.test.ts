@@ -53,9 +53,30 @@ describe('/settings/rules', () => {
 
 	afterEach(() => {
 		clearToasts();
+		vi.useRealTimers();
 		vi.unstubAllGlobals();
 	});
 
+	it('shows live sweep progress beyond two minutes and polls until completion', async () => {
+		api.applyRuleRetro.mockResolvedValue({ actionId: 'sweep-7', status: 'queued' });
+		api.getApplyStatus.mockResolvedValue({ status: 'processing', processed: 200, totalEstimate: 405 });
+		const { unmount } = render(RulesPage);
+		await screen.findByText(sampleRule.name);
+		vi.useFakeTimers();
+		await fireEvent.click(screen.getByRole('button', { name: 'Apply to existing mail' }));
+		await fireEvent.click(screen.getByRole('button', { name: 'Apply now' }));
+		await vi.advanceTimersByTimeAsync(122_500);
+		expect(screen.getByRole('status')).toHaveTextContent('Processed 200 / 405 messages');
+		expect(api.getApplyStatus.mock.calls.length).toBeGreaterThan(48);
+
+		api.getApplyStatus.mockResolvedValue({ status: 'done', processed: 405, totalEstimate: 405 });
+		await vi.advanceTimersByTimeAsync(2_500);
+		expect(screen.getByRole('status')).toHaveTextContent('Applied to 405 message(s).');
+		const calls = api.getApplyStatus.mock.calls.length;
+		await vi.advanceTimersByTimeAsync(10_000);
+		expect(api.getApplyStatus).toHaveBeenCalledTimes(calls);
+		unmount();
+	});
 
 	it('lets the owner stop and delete an advanced forward without reauthoring it', async () => {
 		api.listRules.mockResolvedValue([{ ...sampleRule, actions: [{ type: 'forward_to', params: { address: 'desk@internal' } }, { type: 'discard' }] }]);

@@ -138,6 +138,7 @@ model ApplyStatus {
   status: ApplyJobStatus;
   processed?: int64;
   truncated?: boolean;
+  totalEstimate?: int64;
 }
 
 model RulesListResponse {

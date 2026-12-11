@@ -7,6 +7,7 @@
 //! 30-second shutdown deadline with safe-effect lease release.
 
 pub mod legacy;
+pub mod rules_retro_worker;
 pub mod schedule;
 pub mod search_worker;
 pub mod worm;
