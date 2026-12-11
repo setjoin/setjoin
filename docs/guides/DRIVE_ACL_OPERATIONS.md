@@ -1,16 +1,16 @@
 # Drive ACL operations
 
 This runbook is for an isolated rehearsal or an explicitly approved ACL pilot.
-All four production behavior flags are seeded OFF. Do not enable them merely to
-diagnose an incident.
+V311 retired the ACL read and write switches. The space's `acl_mode` selects
+its enforcement mode. Governance and emergency issuance have separate switches
+that default to OFF.
 
 ## Safety boundary
 
 - Use `DB_OWNER_DSN` only for reviewed schema/owner work and `DB_WORKER_DSN`
   only for named workers. Never `SET ROLE` on a pooled request connection.
-- Freeze ACL writes before repair. Keep canonical reads on when narrowing ACLs
-  have ever been used; turning reads off must not restore legacy space-wide
-  visibility.
+- Freeze writes to the affected space before repair. Keep canonical enforcement
+  in every space where narrowing ACLs have been used.
 - Diagnostics may record counts, booleans, versions, plan hashes, correlation
   IDs, and bounded hashes of opaque IDs. Do not record paths, filenames,
   content, email/UPN, tokens, DSNs, or raw principal IDs.
@@ -19,35 +19,34 @@ diagnose an incident.
 
 ## Read-only diagnosis
 
-Confirm schema and flags without changing them:
+Confirm the schema and governance switch settings in a read-only session.
 
 ```sql
 SELECT max(version) AS schema_version FROM schema_migrations;
 SELECT key,enabled FROM feature_toggles
  WHERE key IN (
-   'feature.drive_node_acl_reads',
-   'feature.drive_node_acl_writes',
    'feature.drive_access_governance',
    'feature.drive_emergency_access'
  ) ORDER BY key;
 ```
 
-For the affected opaque space ID, collect bounded facts:
+For the approved opaque space ID bound as `$1`, collect bounded facts.
 
 ```sql
+SELECT acl_mode FROM drive_spaces WHERE id=$1;
 SELECT count(*) AS nodes FROM drive_nodes WHERE space_id=$1;
 SELECT count(*) AS closure_rows FROM drive_node_closure WHERE space_id=$1;
-SELECT epoch FROM drive_acl_generations WHERE space_id=$1;
+SELECT epoch,retained_after_cursor FROM drive_acl_generations WHERE space_id=$1;
 SELECT state,count(*) FROM drive_acl_grants WHERE space_id=$1 GROUP BY state;
+SELECT count(*) AS inheritance_breaks FROM drive_acl_breaks WHERE space_id=$1;
 SELECT reason,count(*) FROM drive_access_invalidations
  WHERE space_id=$1 GROUP BY reason ORDER BY reason;
-SELECT mismatch_class,count(*) FROM drive_acl_shadow_mismatches
- WHERE space_id=$1 GROUP BY mismatch_class ORDER BY mismatch_class;
 ```
 
-Run exact authorization only for the approved synthetic or affected opaque
-principal/node pair. Compare the legacy/canonical shadow record; do not dump an
-entire visible tree into a ticket.
+For the approved principal/node pair within that space, compare the result of
+`drive_effective_capabilities(user_id, node_id)` in `drive_effective_access.sql`
+with the expected permissions. In `acl` mode, also confirm the same allow/deny
+results through the normal Drive request path. Record only bounded results.
 
 ## Triage map
 
@@ -58,22 +57,25 @@ entire visible tree into a ticket.
 | stale native cache | invalidation cursor/floor and visibility snapshot epoch | run full reconcile; wipe unauthorized cached objects |
 | closure mismatch or cycle alarm | closure counts plus migration/repair dry run | freeze writes; rebuild only in isolated transaction and verify before unfreezing |
 | stuck approval/lease | request state, expiry, consumed uses | expire/revoke through reducers; never update terminal state directly |
-| rollback request after narrowing | cutover evidence and affected spaces | refuse widening; retain canonical reads or quarantine narrowed spaces read-only |
+| rollback request after narrowing | ACL mode, grants, breaks, and `acl_irreversible_at` | keep canonical enforcement and quarantine if needed |
 
 ## Dry run, repair, verify
 
-1. Set `feature.drive_node_acl_writes` OFF through the normal operator control.
-   Confirm new grant, revoke, and inheritance mutations fail closed.
-2. Take a recovery point using the standard backup procedure. This is not
-   permission to restore over current data.
+1. Block client and background writes to the affected space and drain in-flight
+   mutations. Confirm content, membership, grant, revoke, and inheritance writes
+   are blocked. Take the affected service offline if the write freeze cannot be
+   enforced for the space.
+2. Take a recovery point using the standard backup procedure.
 3. Run the relevant repair in dry-run mode or an isolated transaction. Record
    only row counts and hashes. Stop on any cross-space row or unexpected fan-out.
 4. Apply the one reviewed reducer/repair operation. Do not directly edit grant,
    closure, approval, lease, audit, or invalidation authority rows.
-5. Verify exact allow and deny fixtures, ACL epoch advancement, invalidation,
-   audit-chain continuity, and managed-client quarantine behavior.
-6. Re-enable writes only when shadow mismatch is zero for the reviewed pilot
-   and the client compatibility gate is satisfied.
+5. Verify exact canonical allow and deny results against the reviewed grants and
+   breaks. For changes to access, confirm the epoch advances, the matching
+   invalidation exists, the audit chain verifies, and managed clients reconcile
+   visibility and quarantine revoked bytes.
+6. Lift the write freeze only after these checks pass and all admitted clients
+   can consume ACL invalidations and reconcile at the current epoch.
 
 The deterministic local authority gate is:
 
@@ -94,21 +96,51 @@ exact pinned Egress digest from the host image cache into nested Podman. A cache
 miss falls back to the registry, and no configuration, secret, or customer data
 is cached. Cleanup remains exact-prefix only.
 
+## V319 upgrade preflight
+
+V319 aborts if any space remains in `shadow` mode. Before applying it, inventory
+those spaces under approved privileged read-only access. Keep opaque space IDs
+in the restricted change record.
+
+```sql
+SELECT id FROM drive_spaces WHERE acl_mode='shadow' ORDER BY id;
+```
+
+For each inventoried space, freeze writes and check the retained V187 evidence
+for open mismatches. An empty result means zero open mismatch rows. Review the
+comparison count in `drive_acl_shadow_state` and the retained
+`drive_acl_cutover_evidence` record. Treat missing evidence or zero recorded
+comparisons as unverified. Check current expected allow and deny results with
+the canonical evaluator before approving a transition.
+
+```sql
+SELECT mismatch_kind,count(*) AS open_mismatches
+ FROM drive_acl_shadow_mismatches
+ WHERE space_id=$1 AND resolved_at IS NULL
+ GROUP BY mismatch_kind ORDER BY mismatch_kind;
+```
+
+- For a verified space with zero open mismatches and no Chat or Meet binding,
+  transition it from `shadow` to `acl` in an approved maintenance transaction.
+  Lock the space and recheck its mode, ACL epoch, and open-mismatch count before
+  changing its mode. Scope the update to that space ID and current `shadow`
+  mode. Confirm runtime allow and deny results and require a full managed-client
+  visibility reconcile before reopening the space.
+- If a space fails any preflight check, keep it in read-only quarantine. Block
+  client access wherever reads cannot be proven safe. Hold the upgrade until
+  every shadow space has an approved disposition and the inventory is empty.
+  Verify any required quarantine still holds after upgrading.
+
 ## Rollback and OFF-state proof
 
-Safe rollout order is schema → shadow → canonical reads → writes → governance.
-Rollback reverses behavior flags only while preserving evidence and narrowed
-authorization:
+1. Turn emergency and governance issuance OFF through the normal operator control.
+2. Freeze writes and quarantine incompatible clients. Keep affected spaces
+   read-only while verifying authorization.
+3. Keep narrowed spaces in `acl` mode, including spaces with narrowing grants,
+   inheritance breaks, or ACL-governed moves. Verify that runtime checks still
+   deny access removed by the ACL.
+4. Leave governance and emergency issuance OFF after a disposable rehearsal.
 
-1. turn emergency/governance issuance OFF;
-2. turn ACL writes OFF;
-3. keep ACL reads ON for every space that has a narrowing grant, inheritance
-   break, or ACL-governed move;
-4. quarantine incompatible clients and mark affected spaces read-only;
-5. prove no legacy adapter restores broader access;
-6. leave all seed defaults OFF after the disposable rehearsal.
-
-Never drop V184+ Drive ACL tables or erase grant, epoch, invalidation, approval, audit, or
-cutover evidence as a rollback mechanism. Production enablement requires a
-separate operator-approved pilot; engineering verification alone is not rollout
-authorization.
+Preserve all V184+ Drive ACL tables and all three V187 evidence tables, including
+their FORCE RLS policies, through upgrade and rollback. Production enablement
+requires a separate operator-approved pilot.

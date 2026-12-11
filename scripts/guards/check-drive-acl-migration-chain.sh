@@ -1,24 +1,23 @@
 #!/usr/bin/env bash
 # Drive ACL migrations start at V184. The chain was a contiguous suffix
-# V184..V193; after the global V-numberspace was consumed by non-drive
-# migrations, the chain continues out-of-band at V255 (drive-space-update RLS
-# backstop, reviewed D-decision work). The pinned sequence below is that
-# reviewed chain: a drive-ACL migration with an UNLISTED number, a MISSING
-# pinned phase, a DUPLICATE, or an out-of-order file all fail — a rebase
-# collision or a skipped ACL phase is still caught, and new phases must be
-# appended here consciously.
+# V184..V193. Later phases include V255 (drive-space-update RLS backstop),
+# V269 (Meet Drive-History ledger), and V319 (shadow reducer retirement).
+# The pinned sequence rejects unlisted, missing, duplicate, or out-of-order
+# phases. Append new Drive ACL phases here after review.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 DBSCHEMA_DIR="${DBSCHEMA_DIR:-$ROOT/sql/dbschema}"
 
 # Reviewed drive-ACL chain, in order.
-PINNED_CHAIN=(184 185 186 187 188 189 190 191 192 193 255 269)  # 269: meet Drive-History receipt ledger (V269__drive_meet_history, nightly-16; FORCE RLS, drive_audit posture — consciously appended)
+PINNED_CHAIN=(184 185 186 187 188 189 190 191 192 193 255 269 319)
 
 check_chain() {
   local dir="$1" found expected v have in_chain seen
   found="$({
-    find "$dir" -maxdepth 1 -type f \( -name 'V[0-9]*__drive_*.sql' -o -name 'V[0-9]*__directory_group_authority.sql' \) -print
+    find "$dir" -maxdepth 1 -type f \( -name 'V[0-9]*__drive_*.sql' \
+      -o -name 'V[0-9]*__directory_group_authority.sql' \
+      -o -name 'V[0-9]*__drop_drive_acl_shadow_reducers.sql' \) -print
   } | sed -E 's#^.*/V([0-9]+)__.*#\1#' | awk '$1 >= 184' | sort -n)"
   if [ -z "$found" ]; then
     echo "drive ACL migration chain: missing V184 foundation" >&2
@@ -77,6 +76,7 @@ if [ "${1:-}" = "--self-test" ]; then
     for v in "${PINNED_CHAIN[@]}"; do
       : >"$dir/V${v}__drive_phase.sql"
     done
+    mv "$dir/V319__drive_phase.sql" "$dir/V319__drop_drive_acl_shadow_reducers.sql"
   }
   # Missing pinned phase: fail.
   rm -rf "$tmp/gap"
@@ -101,6 +101,6 @@ if [ "${1:-}" = "--self-test" ]; then
   exit 0
 fi
 
-echo "==> Drive ACL migration chain (pinned sequence, V184..V193 + V255)"
+echo "==> Drive ACL migration chain (pinned sequence, V184..V193 + V255, V269, V319)"
 check_chain "$DBSCHEMA_DIR"
 echo "    pinned chain complete and in order."
