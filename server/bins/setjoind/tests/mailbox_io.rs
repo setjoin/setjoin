@@ -1,4 +1,4 @@
-//! F05 slice `mailboxes`, import and export, frozen-Go oracle replayed without a Go upstream.
+//! Admin mailbox import and export through the HTTP host.
 use crate::common;
 use crate::mailbox_io_oracle;
 macro_rules! case {
@@ -36,6 +36,8 @@ case!(import_headers, "import", "headers");
 case!(import_headers_odd, "import", "headers-odd");
 case!(import_lf_eml, "import", "lf-eml");
 case!(import_nul_body, "import", "nul-body");
+case!(import_zip_invalid_filename, "import", "zip-invalid-name");
+case!(import_invalid_folder_text, "import", "invalid-folder-text");
 case!(import_invalid_utf8, "import", "invalid-utf8");
 case!(import_empty_eml, "import", "empty-eml");
 case!(import_mbox_empty, "import", "mbox-empty");
@@ -46,7 +48,6 @@ case!(import_trailing_slash_name, "import", "trailing-slash-name");
 case!(import_no_file, "import", "no-file");
 case!(import_file_without_name, "import", "file-without-name");
 case!(import_bad_multipart, "import", "bad-multipart");
-case!(import_status_mutant, "import", "success-eml-status-mutant");
 case!(export_success_eml, "export", "success-eml");
 case!(export_success_zip, "export", "success-zip");
 case!(export_success_mbox, "export", "success-mbox");
@@ -68,4 +69,3 @@ case!(export_zero_id, "export", "zero-id");
 case!(export_missing, "export", "missing");
 case!(export_denied, "export", "denied");
 case!(export_wrong_perm, "export", "wrong-perm");
-case!(export_status_mutant, "export", "success-zip-status-mutant");

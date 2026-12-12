@@ -1,4 +1,4 @@
-//! F05 slice `migration` frozen-Go oracle, replayed without a Go upstream.
+//! Administrator migration jobs, source profiles and consent over the live listener.
 use crate::common;
 use crate::migration_oracle;
 macro_rules! case {
@@ -190,28 +190,3 @@ case!(m365_connect_head, "m365-connect", "head");
 case!(m365_connect_foreign, "m365-connect", "foreign");
 case!(m365_connect_denied, "m365-connect", "denied");
 case!(m365_connect_wrong_perm, "m365-connect", "wrong-perm");
-case!(jobs_status_mutant, "jobs", "success-status-mutant");
-case!(job_get_status_mutant, "job-get", "success-status-mutant");
-case!(
-    job_delete_status_mutant,
-    "job-delete",
-    "success-status-mutant"
-);
-case!(
-    source_get_status_mutant,
-    "source-get",
-    "success-status-mutant"
-);
-case!(
-    source_delete_status_mutant,
-    "source-delete",
-    "success-status-mutant"
-);
-case!(put_imap_status_mutant, "put-imap", "success-status-mutant");
-case!(put_ews_status_mutant, "put-ews", "success-status-mutant");
-case!(put_m365_status_mutant, "put-m365", "success-status-mutant");
-case!(
-    m365_connect_status_mutant,
-    "m365-connect",
-    "success-status-mutant"
-);

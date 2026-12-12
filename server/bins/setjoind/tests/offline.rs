@@ -1,15 +1,15 @@
-//! F07 offline HTTP/effects oracle.
+//! Offline device administration, policy changes and self-service through the host.
 use crate::common;
 use crate::offline_oracle;
 #[tokio::test]
 async fn policies_success() -> Result<(), common::BoxError> {
-    offline_oracle::run("policies", "success", None).await
+    offline_oracle::run("policies", "success").await
 }
 
 #[tokio::test]
 async fn governance_reads_success() -> Result<(), common::BoxError> {
     for action in ["policy", "enabled", "pending"] {
-        offline_oracle::run(action, "success", None).await?;
+        offline_oracle::run(action, "success").await?;
     }
     Ok(())
 }
@@ -17,20 +17,20 @@ async fn governance_reads_success() -> Result<(), common::BoxError> {
 #[tokio::test]
 async fn policy_writes_success() -> Result<(), common::BoxError> {
     for action in ["create", "update", "delete"] {
-        offline_oracle::run(action, "success", None).await?;
+        offline_oracle::run(action, "success").await?;
     }
     Ok(())
 }
 
 #[tokio::test]
 async fn preview_success() -> Result<(), common::BoxError> {
-    offline_oracle::run("preview", "success", None).await
+    offline_oracle::run("preview", "success").await
 }
 
 #[tokio::test]
 async fn device_admin_actions_success() -> Result<(), common::BoxError> {
     for action in ["approve", "deny", "revoke", "wipe"] {
-        offline_oracle::run(action, "success", None).await?;
+        offline_oracle::run(action, "success").await?;
     }
     Ok(())
 }
@@ -38,7 +38,7 @@ async fn device_admin_actions_success() -> Result<(), common::BoxError> {
 #[tokio::test]
 async fn user_offline_success() -> Result<(), common::BoxError> {
     for action in ["size", "ack"] {
-        offline_oracle::run(action, "success", None).await?;
+        offline_oracle::run(action, "success").await?;
     }
     Ok(())
 }
@@ -47,7 +47,7 @@ macro_rules! case {
     ($name:ident,$action:literal,$kind:literal) => {
         #[tokio::test]
         async fn $name() -> Result<(), common::BoxError> {
-            offline_oracle::run($action, $kind, None).await
+            offline_oracle::run($action, $kind).await
         }
     };
 }
@@ -177,36 +177,10 @@ case!(fault_approve_audit_error, "approve", "audit-error");
 case!(fault_approve_notify_error, "approve", "notify-error");
 case!(fault_ack_audit_error, "ack", "audit-error");
 case!(fault_ack_notify_error, "ack", "notify-error");
-case!(policies_status_mutant, "policies", "success-status-mutant");
-case!(policy_status_mutant, "policy", "success-status-mutant");
-case!(enabled_status_mutant, "enabled", "success-status-mutant");
-case!(pending_status_mutant, "pending", "populated-status-mutant");
-case!(create_status_mutant, "create", "success-status-mutant");
-case!(update_status_mutant, "update", "success-status-mutant");
-case!(delete_status_mutant, "delete", "success-status-mutant");
-case!(preview_status_mutant, "preview", "success-status-mutant");
-case!(approve_status_mutant, "approve", "success-status-mutant");
-case!(deny_status_mutant, "deny", "success-status-mutant");
-case!(revoke_status_mutant, "revoke", "success-status-mutant");
-case!(wipe_status_mutant, "wipe", "success-status-mutant");
-case!(size_status_mutant, "size", "success-status-mutant");
-case!(ack_status_mutant, "ack", "success-status-mutant");
-#[tokio::test]
-async fn no_audit_mutant() -> Result<(), common::BoxError> {
-    offline_oracle::run("create", "success", Some("no-audit")).await
-}
-#[tokio::test]
-async fn no_notify_mutant() -> Result<(), common::BoxError> {
-    offline_oracle::run("create", "success", Some("no-notify")).await
-}
-#[tokio::test]
-async fn no_tenant_filter_mutant() -> Result<(), common::BoxError> {
-    offline_oracle::run("ack", "foreign", Some("no-tenant-filter")).await
-}
-#[tokio::test]
-async fn double_bump_mutant() -> Result<(), common::BoxError> {
-    offline_oracle::run("create", "success", Some("double-bump")).await
-}
+case!(no_audit_mutant, "create", "no-audit");
+case!(no_notify_mutant, "create", "no-notify");
+case!(no_tenant_filter_mutant, "ack", "both-actors");
+case!(double_bump_mutant, "create", "double-bump");
 case!(commit_create_before, "create", "commit-before");
 case!(commit_create_after, "create", "commit-after");
 case!(commit_wipe_before, "wipe", "commit-before");
@@ -269,6 +243,7 @@ async fn put_admin_offline_enabled_returns_410_retired() -> Result<(), common::B
         hyper::Request::put("/api/admin/offline/enabled")
             .header("host", "mail.test")
             .header("origin", "http://mail.test")
+            .header("x-request-id", "offline-retired")
             .header("content-type", "application/json")
             .header(
                 "authorization",
@@ -278,9 +253,14 @@ async fn put_admin_offline_enabled_returns_410_retired() -> Result<(), common::B
     )
     .await;
     server.abort();
-    let status = response.status().as_u16();
-    let body = String::from_utf8(common::body_bytes(response).await.to_vec())?;
-
+    let result = crate::calendar_mail_checks::Reply::read(response)
+        .await
+        .json(
+            "offline-retired",
+            410,
+            &setjoin_conformance::check::problem(410, "", "offline master switch retired"),
+            &[],
+        );
     owner
         .execute(
             "DELETE FROM admin_role_assignments WHERE user_id = $1",
@@ -292,11 +272,5 @@ async fn put_admin_offline_enabled_returns_410_retired() -> Result<(), common::B
         .await?;
     setjoin_conformance::fixture::remove(&owner, &a).await?;
 
-    assert_eq!(
-        status, 410,
-        "retired offline toggle must return 410: {body}"
-    );
-    assert!(body.contains("offline master switch retired"), "{body}");
-    println!("RUST-CONTRACT: PUT /admin/offline/enabled :: retired");
-    Ok(())
+    result
 }

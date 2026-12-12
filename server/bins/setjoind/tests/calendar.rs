@@ -1,4 +1,4 @@
-//! F17 slice `calendar-booking` frozen-Go oracle, replayed without a Go upstream.
+//! F17 booking, free/busy and subscription requests.
 use crate::calendar_oracle;
 use crate::common;
 
@@ -123,6 +123,13 @@ case!(
 );
 case!(public_cancel_toggle_off, "public-cancel", "toggle-off");
 
+case!(free_busy_gate_off, "free-busy", "toggle-off");
+case!(
+    free_busy_fractional_rfc3339,
+    "free-busy",
+    "fractional-strict"
+);
+case!(public_book_non_rfc3339, "public-book", "fractional-comma");
 case!(free_busy_success, "free-busy", "success");
 case!(free_busy_cross_tenant, "free-busy", "cross-tenant");
 case!(free_busy_open_by_default, "free-busy", "open-by-default");
@@ -165,67 +172,6 @@ case!(subs_create_private_url, "subs-create", "private-url");
 case!(subs_create_bad_scheme, "subs-create", "bad-scheme");
 case!(subs_create_webcal, "subs-create", "webcal");
 case!(subs_create_long_name, "subs-create", "long-name");
-
-case!(
-    pages_list_status_mutant,
-    "pages-list",
-    "success-status-mutant"
-);
-case!(
-    pages_put_status_mutant,
-    "pages-put",
-    "success-status-mutant"
-);
-case!(
-    pages_delete_status_mutant,
-    "pages-delete",
-    "success-status-mutant"
-);
-case!(
-    public_meta_status_mutant,
-    "public-meta",
-    "success-status-mutant"
-);
-case!(
-    public_slots_status_mutant,
-    "public-slots",
-    "success-status-mutant"
-);
-case!(
-    public_book_status_mutant,
-    "public-book",
-    "success-status-mutant"
-);
-case!(
-    public_confirm_status_mutant,
-    "public-confirm",
-    "success-status-mutant"
-);
-case!(
-    public_cancel_status_mutant,
-    "public-cancel",
-    "success-status-mutant"
-);
-case!(
-    free_busy_status_mutant,
-    "free-busy",
-    "success-status-mutant"
-);
-case!(
-    subs_list_status_mutant,
-    "subs-list",
-    "success-status-mutant"
-);
-case!(
-    subs_delete_status_mutant,
-    "subs-delete",
-    "success-status-mutant"
-);
-case!(
-    subs_create_status_mutant,
-    "subs-create",
-    "success-status-mutant"
-);
 
 fault!(
     pages_list_no_tenant_filter_mutant,

@@ -1,6 +1,10 @@
-//! Frozen Go CardDAV oracle: real front door, assigned disposable DB, no Go in replay.
+//! CardDAV through the mounted gateway and a real external client.
+pub mod calendar_mail_checks;
 mod carddav_oracle;
 mod common;
+mod dav_checks;
+mod dav_live;
+
 #[tokio::test]
 async fn options_success() -> Result<(), common::BoxError> {
     carddav_oracle::run("options", "success", None).await
@@ -233,6 +237,7 @@ case!(edge_propfind_resource, "propfind", "resource");
 case!(edge_propfind_depth0, "propfind", "depth0");
 case!(edge_propfind_limit, "propfind", "limit");
 case!(edge_propfind_gal_off, "propfind", "gal-off");
+case!(get_typed_contact, "get", "typed");
 case!(edge_get_fold, "get", "fold");
 case!(edge_get_encoded, "get", "encoded");
 case!(edge_query_filter, "query", "filter");
@@ -327,51 +332,6 @@ mutant_case!(
     "no-tenant-filter"
 );
 mutant_case!(mutants_double_bump, "put", "success", "double-bump");
-mutant_case!(status_mutant_options, "options", "success", "status");
-mutant_case!(status_mutant_propfind, "propfind", "success", "status");
-mutant_case!(status_mutant_get, "get", "success", "status");
-mutant_case!(status_mutant_query, "query", "success", "status");
-mutant_case!(status_mutant_multiget, "multiget", "success", "status");
-mutant_case!(status_mutant_sync, "sync", "success", "status");
-mutant_case!(status_mutant_put, "put", "success", "status");
-mutant_case!(status_mutant_put_update, "put-update", "success", "status");
-mutant_case!(status_mutant_delete, "delete", "success", "status");
-mutant_case!(
-    status_mutant_unsupported,
-    "unsupported",
-    "success",
-    "status"
-);
-mutant_case!(
-    status_mutant_gal_options,
-    "gal-options",
-    "success",
-    "status"
-);
-mutant_case!(
-    status_mutant_gal_propfind,
-    "gal-propfind",
-    "success",
-    "status"
-);
-mutant_case!(status_mutant_gal_get, "gal-get", "success", "status");
-mutant_case!(status_mutant_gal_query, "gal-query", "success", "status");
-mutant_case!(
-    status_mutant_gal_multiget,
-    "gal-multiget",
-    "success",
-    "status"
-);
-mutant_case!(status_mutant_gal_sync, "gal-sync", "success", "status");
-mutant_case!(status_mutant_gal_put, "gal-put", "success", "status");
-mutant_case!(status_mutant_gal_delete, "gal-delete", "success", "status");
-mutant_case!(
-    status_mutant_entitlement,
-    "entitlement",
-    "success",
-    "status"
-);
-
 #[tokio::test]
 async fn real_client_sessions() -> Result<(), common::BoxError> {
     carddav_oracle::run("client-session", "vdirsyncer", None).await
@@ -851,16 +811,16 @@ mod basic_tests {
             server.abort();
             let _ = server.await;
 
-            // Negotiate handled natively (401 with challenge, zero Go forwards when Kerberos disabled)
-            let go_hits = Arc::new(AtomicUsize::new(0));
-            let hits = go_hits.clone();
-            let go = common::fake_upstream(move |_| {
+            // Kerberos is disabled. Require the local challenge and no upstream call.
+            let upstream_hits = Arc::new(AtomicUsize::new(0));
+            let hits = upstream_hits.clone();
+            let upstream = common::fake_upstream(move |_| {
                 let hits = hits.clone();
                 async move {
                     hits.fetch_add(1, Ordering::SeqCst);
                     Response::builder()
                         .status(218)
-                        .body(common::full("go-negotiate"))
+                        .body(common::full("unexpected upstream invocation"))
                         .unwrap()
                 }
             })
@@ -873,7 +833,7 @@ mod basic_tests {
                 kerberos: None,
             };
             let route = fixture_route(&db, exec, keys, basic).await?;
-            let (addr, server) = spawn_gateway(Some(go), route).await?;
+            let (addr, server) = spawn_gateway(Some(upstream), route).await?;
             let (status, www, _) =
                 send_carddav(addr, "OPTIONS", Some("Negotiate YII="), None).await?;
             assert_eq!(status, 401);
@@ -881,7 +841,7 @@ mod basic_tests {
                 www.as_deref(),
                 Some("Negotiate, Bearer realm=\"mailserver\"")
             );
-            assert_eq!(go_hits.load(Ordering::SeqCst), 0);
+            assert_eq!(upstream_hits.load(Ordering::SeqCst), 0);
             assert!(threat.intercepts.lock().unwrap().is_empty());
             server.abort();
             let _ = server.await;

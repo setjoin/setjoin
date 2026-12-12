@@ -27,7 +27,7 @@ pub fn spec(route: &str, label: &str, user: i64, other: i64) -> Spec {
         match label {
             "cross-tenant"=>{
                 if matches!(kind,"get"|"propfind"){s.path=format!("/carddav/gal/u{other}.vcf");s.wanted=404;}
-                if kind=="query"{s.body=s.body.replace("</r:addressbook-query>",&format!("<c:filter><c:prop-filter name=\"FN\"><c:text-match>cal5-other</c:text-match></c:prop-filter></c:filter></r:addressbook-query>"));}
+                if kind=="query"{s.body=s.body.replace("</r:addressbook-query>","<c:filter><c:prop-filter name=\"FN\"><c:text-match>cal5-other</c:text-match></c:prop-filter></c:filter></r:addressbook-query>");}
                 if kind=="multiget"{s.body=s.body.replace(&format!("<d:href>/gal/u{user}.vcf</d:href>"),"");}
             }
             "invalid-input"=>match kind {

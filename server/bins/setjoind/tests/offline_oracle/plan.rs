@@ -6,16 +6,12 @@ pub struct Fx {
     pub b: Account,
     role: i64,
     saved: String,
-    a_domain: String,
-    b_domain: String,
 }
 pub struct Plan {
     pub method: &'static str,
-    pub pattern: &'static str,
     pub path: String,
     pub query: String,
     pub body: String,
-    pub recorded_body: String,
     pub repeat: bool,
     pub head: bool,
 }
@@ -23,14 +19,6 @@ impl Fx {
     pub async fn build(c: &Client, label: &str, action: &str) -> Result<Self, BoxError> {
         let a = fixture::account(c, "dev3-admin").await?;
         let b = fixture::account(c, "dev3-other").await?;
-        let a_domain = c
-            .query_one("SELECT name FROM domains WHERE id=$1", &[&a.domain])
-            .await?
-            .get(0);
-        let b_domain = c
-            .query_one("SELECT name FROM domains WHERE id=$1", &[&b.domain])
-            .await?
-            .get(0);
         let perm = if label == "denied" {
             "users.read"
         } else if action == "pending" {
@@ -55,14 +43,7 @@ impl Fx {
             .await?
             .get(0);
         c.batch_execute("DELETE FROM offline_policies").await?;
-        Ok(Self {
-            a,
-            b,
-            role,
-            saved,
-            a_domain,
-            b_domain,
-        })
+        Ok(Self { a, b, role, saved })
     }
     pub async fn seed(&self, c: &Client, action: &str, label: &str) -> Result<(), BoxError> {
         c.batch_execute("INSERT INTO offline_policies(id,name,scope_type,enabled,max_offline_days,require_approval,wipe_on_logout,priority,created_at,updated_at) VALUES(985001,'Global <offline> & policy','global',true,30,true,'admin_default',5,'2026-01-01','2026-01-01');").await?;
@@ -207,19 +188,6 @@ impl Fx {
         fixture::remove(c, &self.b).await?;
         Ok(())
     }
-    pub fn ids(&self) -> Vec<(&'static str, i64, String)> {
-        vec![
-            ("user_id", self.a.user, "<admin>".into()),
-            ("user_id", self.b.user, "<other>".into()),
-            ("actor_id", self.a.user, "<admin>".into()),
-            ("mailboxId", self.a.mailbox, "<admin-mailbox>".into()),
-            ("offline_approval_by", self.a.user, "<admin>".into()),
-        ]
-    }
-    pub fn names(&self, text: &str) -> String {
-        text.replace(&self.a_domain, "host-a.test")
-            .replace(&self.b_domain, "host-b.test")
-    }
 }
 pub fn plan(action: &str, label: &str, fx: &Fx) -> Plan {
     let (method, pattern) = match action {
@@ -263,7 +231,7 @@ pub fn plan(action: &str, label: &str, fx: &Fx) -> Plan {
    if action=="size"{query=format!("?user_id={}&mailbox_id={}",fx.b.user,fx.b.mailbox);}
  },
  "invalid"=>{if pattern.contains("{id}"){target="bad".into();}else if method=="GET"{query="?window=bad&user_id=bad&limit=bad".into();}else{body="{".into();}},
- "missing"=>{target="9999999".into();if action=="ack"{body=r#"{"device_id":9999999}"#.into();}if action=="preview"{body=format!(r#"{{"targetUserId":"{}","deviceId":"9999999"}}"#,fx.a.user);}},
+ "missing"=>{target="9999999".into();if action=="ack"{body=r#"{"device_id":9999999}"#.into();}else if action=="preview"{body=format!(r#"{{"targetUserId":"{}","deviceId":"9999999"}}"#,fx.a.user);}},
  "zero-id"=>{target="0".into();if action=="ack"{body=r#"{"device_id":0}"#.into();}},
  "negative-id"=>{target="-1".into();if action=="ack"{body=r#"{"device_id":-1}"#.into();}},
  "plus-id"=>target=format!("+{target}"),
@@ -286,25 +254,11 @@ pub fn plan(action: &str, label: &str, fx: &Fx) -> Plan {
  "spoofed-owner"=>body=r#"{"device_id":985011,"user_id":9999999,"mailbox_id":9999999,"domain_scope":0}"#.into(),
  _=>{}
  }
-    let recorded_body = if label == "unbounded" {
-        String::new()
-    } else {
-        body.replace(
-            &format!("\"targetUserId\":\"{}\"", fx.a.user),
-            "\"targetUserId\":\"<admin>\"",
-        )
-        .replace(
-            &format!("\"targetUserId\":\"{}\"", fx.b.user),
-            "\"targetUserId\":\"<other>\"",
-        )
-    };
     Plan {
         method,
-        pattern,
         path: pattern.replace("{id}", &target),
         query,
         body,
-        recorded_body,
         repeat: label == "repeat",
         head: label == "head" || label == "large-head",
     }

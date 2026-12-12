@@ -75,13 +75,9 @@ async fn template_resolve_success() -> Result<(), common::BoxError> {
     rules_oracle::run("template-resolve", "success", None).await
 }
 
-/// Ordinary CI exercises a real replay; recording a selected batch is explicit.
 #[tokio::test]
-async fn recording_driver_or_replay_smoke() -> Result<(), common::BoxError> {
-    match std::env::var("GOFREE_RULES1_CASES") {
-        Ok(cases) => rules_oracle::record_selected(&cases).await,
-        Err(_) => rules_oracle::run("personal-list", "success", None).await,
-    }
+async fn personal_list_other_account() -> Result<(), common::BoxError> {
+    rules_oracle::run("personal-list", "other-account", None).await
 }
 
 #[tokio::test]
@@ -127,7 +123,7 @@ macro_rules! case {
         }
     };
 }
-macro_rules! mutant {
+macro_rules! fault {
     ($name:ident,$action:literal,$fault:literal) => {
         #[tokio::test]
         async fn $name() -> Result<(), common::BoxError> {
@@ -136,40 +132,40 @@ macro_rules! mutant {
     };
 }
 include!("rules_oracle/cases.rs");
-mutant!(family_no_audit, "admin-create", "no-audit");
-mutant!(family_double_bump, "admin-create", "double-bump");
-mutant!(family_no_tenant_filter, "personal-list", "no-tenant-filter");
+fault!(family_no_audit, "admin-create", "no-audit");
+fault!(family_double_bump, "admin-create", "double-bump");
+fault!(family_no_tenant_filter, "personal-list", "no-tenant-filter");
 
-mutant!(
+fault!(
     commit_personal_create_before,
     "personal-create",
     "commit-before"
 );
-mutant!(
+fault!(
     commit_personal_create_after,
     "personal-create",
     "commit-after"
 );
-mutant!(commit_admin_create_before, "admin-create", "commit-before");
-mutant!(commit_admin_create_after, "admin-create", "commit-after");
-mutant!(commit_retro_apply_before, "retro-apply", "commit-before");
-mutant!(commit_retro_apply_after, "retro-apply", "commit-after");
-mutant!(
+fault!(commit_admin_create_before, "admin-create", "commit-before");
+fault!(commit_admin_create_after, "admin-create", "commit-after");
+fault!(commit_retro_apply_before, "retro-apply", "commit-before");
+fault!(commit_retro_apply_after, "retro-apply", "commit-after");
+fault!(
     commit_template_create_before,
     "template-create",
     "commit-before"
 );
-mutant!(
+fault!(
     commit_template_create_after,
     "template-create",
     "commit-after"
 );
-mutant!(
+fault!(
     commit_template_visibility_set_before,
     "template-visibility-set",
     "commit-before"
 );
-mutant!(
+fault!(
     commit_template_visibility_set_after,
     "template-visibility-set",
     "commit-after"

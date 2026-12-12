@@ -4,7 +4,6 @@ use setjoin_conformance::fixture::{self, Account};
 use tokio_postgres::Client;
 
 pub const MISSING: i64 = 999_999_999;
-/// The raw `DB_ENCRYPTION_KEY` both the frozen Go process and the replay use.
 pub fn root() -> String {
     "22".repeat(32)
 }
@@ -16,20 +15,16 @@ pub struct Fx {
     pub j2: i64,
     pub j3: i64,
     pub role: i64,
-    pub a_domain: String,
-    pub b_domain: String,
     /// `system_config` rows the case replaced, put back on removal.
     pub saved: Vec<(String, serde_json::Value, bool)>,
 }
 
 pub struct Plan {
     pub method: &'static str,
-    pub pattern: &'static str,
     pub path: String,
     pub query: String,
     pub body: String,
-    pub recorded_body: String,
-    /// Send the request once before the observed one.
+    /// Check both calls, including each transaction and notification.
     pub repeat: bool,
     pub head: bool,
 }
@@ -59,7 +54,7 @@ pub fn access(action: &str, label: &str) -> (Vec<&'static str>, bool) {
     (perms, label == "foreign")
 }
 
-const IMAP_ROW: &str = r#"{"host":"imap.example.com","port":993,"tls_mode":"tls"}"#;
+pub const IMAP_ROW: &str = r#"{"host":"imap.example.com","port":993,"tls_mode":"tls"}"#;
 pub const EWS_PLAIN: &str = r#"{"serverURL":"https://ews.example.com/EWS/Exchange.asmx","username":"svc","password":"hunter2","authMode":"impersonation","insecureSkipVerify":false,"privateHosts":["exch.corp"],"privateCIDRs":["10.0.0.0/8"]}"#;
 pub const M365_PLAIN: &str = r#"{"client_id":"app-123","client_secret":"s3cret","tenant_id":"tenant-1","cloud":"global","source_email":"src@example.com"}"#;
 
@@ -73,14 +68,6 @@ impl Fx {
     pub async fn build(c: &Client, label: &str, action: &str) -> Result<Fx, BoxError> {
         let a = fixture::account(c, "mbox2-admin").await?;
         let b = fixture::account(c, "mbox2-other").await?;
-        let name = |d: i64| async move {
-            Ok::<String, BoxError>(
-                c.query_one("SELECT name FROM domains WHERE id=$1", &[&d])
-                    .await?
-                    .get(0),
-            )
-        };
-        let (a_domain, b_domain) = (name(a.domain).await?, name(b.domain).await?);
         let mut ids = vec![];
         for (user, status, hours, progress, errors, started) in [
             (
@@ -154,8 +141,6 @@ impl Fx {
             j2: ids[1],
             j3: ids[2],
             role,
-            a_domain,
-            b_domain,
             saved,
         })
     }
@@ -320,67 +305,26 @@ impl Fx {
         fixture::remove(c, &self.b).await?;
         Ok(())
     }
-
-    /// Ids a case may mention, keyed by the JSON key that carries them.
-    pub fn ids(&self) -> Vec<(&'static str, i64, String)> {
-        let mut out: Vec<(&'static str, i64, String)> = vec![];
-        for key in [
-            "user_id",
-            "actor_id",
-            "actor_user_id",
-            "updated_by",
-            "created_by",
-        ] {
-            out.push((key, self.a.user, "<admin>".into()));
-            out.push((key, self.b.user, "<other>".into()));
-        }
-        for (id, name) in [
-            (self.j1, "<job-completed>"),
-            (self.j2, "<job-failed>"),
-            (self.j3, "<job-cancelled>"),
-        ] {
-            out.push(("id", id, name.into()));
-            out.push(("job_id", id, name.into()));
-        }
-        for (id, name) in [
-            (self.a.mailbox, "<mailbox-a>"),
-            (self.b.mailbox, "<mailbox-b>"),
-        ] {
-            out.push(("mailbox", id, name.into()));
-        }
-        out
-    }
-
-    /// Domain names carry a per-run suffix.
-    pub fn names(&self, text: &str) -> String {
-        text.replace(&self.a_domain, "host-a.test")
-            .replace(&self.b_domain, "host-b.test")
-    }
 }
 
-fn base(method: &'static str, pattern: &'static str, path: String) -> Plan {
+fn base(method: &'static str, path: String) -> Plan {
     Plan {
         method,
-        pattern,
         path,
         query: String::new(),
         body: String::new(),
-        recorded_body: String::new(),
         repeat: false,
         head: false,
     }
 }
-fn with_body(method: &'static str, pattern: &'static str, path: &str, body: &str) -> Plan {
+fn with_body(method: &'static str, path: &str, body: &str) -> Plan {
     Plan {
         body: body.to_owned(),
-        recorded_body: body.to_owned(),
-        ..base(method, pattern, path.to_owned())
+        ..base(method, path.to_owned())
     }
 }
 
 const JOBS: &str = "/admin/migration/jobs";
-const JOB: &str = "/admin/migration/jobs/{id}";
-const SOURCE: &str = "/admin/migration/source/{type}";
 const IMAP: &str = "/admin/migration/source/imap";
 const EWS: &str = "/admin/migration/source/ews";
 const M365: &str = "/admin/migration/source/m365";
@@ -390,15 +334,12 @@ const IMAP_OK: &str = r#"{"host":"imap.example.com","port":993,"tls_mode":"tls"}
 const EWS_OK: &str = r#"{"serverURL":"https://ews.example.com/EWS/Exchange.asmx","username":"svc","password":"hunter2","authMode":"impersonation"}"#;
 const M365_OK: &str = r#"{"client_id":"app-123","client_secret":"s3cret"}"#;
 
-/// The request of an (action, label) case. Paths use real ids; `{id}` tokens in the
-/// recorded form name the fixture (`<job-completed>` ...).
 pub fn plan(action: &str, label: &str, fx: &Fx) -> Plan {
     let job_path = |id: &str| format!("/admin/migration/jobs/{id}");
     let src = |t: &str| format!("/admin/migration/source/{t}");
-    let guarded = matches!(label, "foreign" | "denied" | "wrong-perm");
     match action {
         "jobs" => {
-            let mut p = base("GET", JOBS, JOBS.to_owned());
+            let mut p = base("GET", JOBS.to_owned());
             p.query = match label {
                 "status" => "?status=failed".into(),
                 "user" => format!("?user_id={}", fx.b.user),
@@ -425,7 +366,7 @@ pub fn plan(action: &str, label: &str, fx: &Fx) -> Plan {
                 "negative" => "-1".into(),
                 _ => fx.j1.to_string(),
             };
-            let mut p = base("GET", JOB, format!("/admin/migration/jobs/{id}"));
+            let mut p = base("GET", format!("/admin/migration/jobs/{id}"));
             p.head = label == "head";
             p
         }
@@ -436,7 +377,7 @@ pub fn plan(action: &str, label: &str, fx: &Fx) -> Plan {
                 "other" => fx.j2.to_string(),
                 _ => fx.j1.to_string(),
             };
-            let mut p = base("DELETE", JOB, job_path(&id));
+            let mut p = base("DELETE", job_path(&id));
             p.repeat = label == "repeat";
             p
         }
@@ -448,7 +389,7 @@ pub fn plan(action: &str, label: &str, fx: &Fx) -> Plan {
                 "invalid" => "pop3",
                 _ => "imap",
             };
-            base("GET", SOURCE, src(t))
+            base("GET", src(t))
         }
         "source-delete" => {
             let t = match label {
@@ -457,7 +398,7 @@ pub fn plan(action: &str, label: &str, fx: &Fx) -> Plan {
                 "invalid" => "pop3",
                 _ => "imap",
             };
-            let mut p = base("DELETE", SOURCE, src(t));
+            let mut p = base("DELETE", src(t));
             p.repeat = label == "repeat";
             p
         }
@@ -510,7 +451,7 @@ pub fn plan(action: &str, label: &str, fx: &Fx) -> Plan {
                 "null-body" => "null",
                 _ => IMAP_OK,
             };
-            let mut p = with_body("PUT", IMAP, IMAP, body);
+            let mut p = with_body("PUT", IMAP, body);
             p.repeat = label == "repeat";
             p
         }
@@ -566,7 +507,7 @@ pub fn plan(action: &str, label: &str, fx: &Fx) -> Plan {
                 "empty-body" => "",
                 _ => EWS_OK,
             };
-            let mut p = with_body("PUT", EWS, EWS, body);
+            let mut p = with_body("PUT", EWS, body);
             p.repeat = label == "repeat";
             p
         }
@@ -586,12 +527,12 @@ pub fn plan(action: &str, label: &str, fx: &Fx) -> Plan {
                 "unknown-keys" => r#"{"client_id":"a","client_secret":"b","x":[1,2]}"#,
                 _ => M365_OK,
             };
-            let mut p = with_body("PUT", M365, M365, body);
+            let mut p = with_body("PUT", M365, body);
             p.repeat = label == "repeat";
             p
         }
         "m365-connect" => {
-            let mut p = base("GET", CONNECT, CONNECT.to_owned());
+            let mut p = base("GET", CONNECT.to_owned());
             p.query = match label {
                 "china" => "?cloud=china".into(),
                 "global" => "?cloud=global".into(),
@@ -600,7 +541,6 @@ pub fn plan(action: &str, label: &str, fx: &Fx) -> Plan {
                 _ => String::new(),
             };
             p.head = label == "head";
-            let _ = guarded;
             p
         }
         other => panic!("unknown action {other}"),

@@ -1,12 +1,7 @@
 #!/usr/bin/env python3
-"""Actual vdirsyncer 0.20.0 sessions. Recording tooling; no Python in replay.
-
-Arguments: observing front-door URL, fixture bearer token, fresh outcomes file.
-The Rust observer records the unmodified client HTTP request/response bytes.
-"""
+"""Exercise vdirsyncer discovery, vCard 3 and 4 CRUD and the global directory."""
 import asyncio
 import json
-import os
 import sys
 
 import aiohttp
@@ -14,20 +9,20 @@ import vdirsyncer
 from vdirsyncer.storage.dav import CardDAVStorage, DAVSession
 from vdirsyncer.vobject import Item
 
-base, token, output = sys.argv[1:]
-os.environ["NO_PROXY"] = os.environ.get("NO_PROXY", "") + ",127.0.0.1,localhost"
+base = sys.argv[1]
 network_request = DAVSession.request
 
 
-async def authorized_request(self, method, path, **kwargs):
+async def fixture_request(self, method, path, **kwargs):
     headers = kwargs.setdefault("headers", {})
-    headers.update({"Authorization": "Bearer " + token, "Host": "mail.test",
-                    "Origin": "http://mail.test", "Accept-Encoding": "identity",
-                    "X-Request-ID": "gofree-cal5-oracle"})
+    headers.update({
+        "Host": "mail.test", "Origin": "http://mail.test",
+        "Accept-Encoding": "identity", "X-Request-ID": "dav-http",
+    })
     return await network_request(self, method, path, **kwargs)
 
 
-DAVSession.request = authorized_request
+DAVSession.request = fixture_request
 outcomes = []
 phase = "discovery"
 
@@ -39,13 +34,12 @@ async def collect(source):
 async def operation(name, action):
     try:
         result = await action()
-        outcomes.append({"session": phase, "operation": name, "result": "ok",
-                         "count": len(result) if isinstance(result, list) else None})
+        count = len(result) if isinstance(result, list) else None
+        outcomes.append([phase, name, "ok", count])
         return result
     except Exception as error:
-        # Preserve Go's client-visible failures, without transient ports/messages.
-        outcomes.append({"session": phase, "operation": name,
-                         "result": type(error).__name__})
+        # Rust checks the exact client operation and exception for refusals.
+        outcomes.append([phase, name, type(error).__name__, None])
         return None
 
 
@@ -82,16 +76,7 @@ async def main():
             await operation("read-directory", lambda: collect(gal.get_multi([entry[0] for entry in listing])))
         await operation("directory-is-read-only", lambda: gal.upload(Item(
             "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:cal5-client-forbidden\r\nFN:Forbidden\r\nEND:VCARD\r\n")))
-    for version in ("3.0", "4.0"):
-        for name in ("create-contact", "get-listed-contacts", "update-contact", "delete-contact"):
-            assert any(row["session"] == "configured-vcard-" + version
-                       and row["operation"] == name and row["result"] == "ok" for row in outcomes), outcomes
-    assert any(row["operation"] == "read-directory" and row["result"] == "ok"
-               and row["count"] == 2 for row in outcomes), outcomes
-    with open(output, "x", encoding="utf-8") as target:
-        json.dump({"client": "vdirsyncer", "version": vdirsyncer.__version__,
-                   "outcomes": outcomes}, target, indent=2)
-        target.write("\n")
+    print(json.dumps(outcomes))
 
 
 asyncio.run(main())

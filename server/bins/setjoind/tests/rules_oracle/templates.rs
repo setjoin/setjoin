@@ -1,5 +1,4 @@
-//! Active-schema template fixture seeder/restorer for F09 oracle (#267: V304 adds
-//! `rule_templates` and `rule_template_visibility` to the active schema).
+//! V304 rule template fixtures and table restoration.
 use crate::common::BoxError;
 use serde_json::{json, Value};
 use setjoin_conformance::fixture::Account;

@@ -107,3 +107,27 @@ mod fuzz_regressions {
         assert!(validate_rrule("RRULE:FREQ=DAILY;BYHOUR=1").is_err());
     }
 }
+
+#[test]
+fn invalid_feed_encoding_rejects_the_entire_update() {
+    let event = "BEGIN:VEVENT\r\nUID:ok\r\nSUMMARY:tea & <cake>\r\nDTSTART:20260501T120000Z\r\nEND:VEVENT\r\n";
+    let (events, errors) = split_and_parse(event.as_bytes());
+    assert_eq!(errors, 0);
+    assert_eq!(events.len(), 1);
+    let payload = events_to_json(&events);
+    assert!(payload.contains("tea & <cake>"));
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&payload).ok(),
+        Some(serde_json::json!([{
+            "uid":"ok", "title":"tea & <cake>", "start":"2026-05-01T12:00:00Z",
+            "status":"confirmed", "isAllDay":false, "timeZone":"",
+            "description":"", "location":"", "recurrenceRule":""
+        }]))
+    );
+
+    let mut malformed = event.as_bytes().to_vec();
+    malformed.extend_from_slice(b"BEGIN:VEVENT\r\nUID:bad\r\nSUMMARY:\xe2\x82\r\nDTSTART:20260501T120000Z\r\nEND:VEVENT\r\n");
+    let (events, errors) = split_and_parse(&malformed);
+    assert!(events.is_empty());
+    assert_eq!(errors, 1);
+}

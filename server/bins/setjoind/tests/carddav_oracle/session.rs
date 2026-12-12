@@ -1,328 +1,183 @@
-//! Actual vdirsyncer capture and permanent HTTP transcript replay.
-use super::{common, fixture, golden, normalize, snapshot, BoxError, Db};
-use http_body_util::BodyExt;
-use hyper::{Request, Response};
-use serde_json::{json, Value};
-use std::{net::SocketAddr, path::PathBuf, sync::Arc};
-use tokio::sync::Mutex;
+//! vdirsyncer drives both vCard revisions and the read-only directory.
+//! Also send the principal fallback and bare hrefs of older clients since
+//! successful mounted discovery no longer asks the client to use them.
+use super::{BoxError, Driver, RequestData, BOOK};
+use crate::{calendar_mail_checks::row, dav_live};
+use serde_json::json;
+use setjoin_conformance::check;
 
-#[derive(Clone, Default)]
-struct Bindings {
-    ids: Vec<(i64, String)>,
-    etags: Vec<(String, String)>,
-    domains: Vec<(String, String)>,
-}
-impl Bindings {
-    async fn learn(&mut self, c: &tokio_postgres::Client, a: i64, b: i64) -> Result<(), BoxError> {
-        for row in c.query("SELECT c.id,c.vcard_uid,c.etag FROM contacts c JOIN addressbooks ab ON ab.id=c.addressbook_id WHERE ab.mailbox_id IN ($1,$2) ORDER BY c.id",&[&a,&b]).await? {
-            let id:i64=row.get(0);let uid:String=row.get(1);let etag:String=row.get(2);
-            if !self.ids.iter().any(|(known,_)|*known==id){self.ids.push((id,format!("<contact:{uid}>")));}
-            if !self.etags.iter().any(|(known,_)|known==&etag){let prefix=format!("<etag:{uid}:");let version=self.etags.iter().filter(|(_,name)|name.starts_with(&prefix)).count();self.etags.push((etag,format!("{prefix}{version}>")));}
-        }
-        Ok(())
-    }
-    fn value(&self, value: &mut Value) {
-        let replacements = self
-            .domains
-            .iter()
-            .chain(self.etags.iter())
-            .map(|(raw, label)| (raw.clone(), label.as_str()))
-            .collect::<Vec<_>>();
-        normalize(value, &self.ids, &replacements);
-    }
-    fn retarget(&self, text: &str) -> String {
-        let mut text = text.to_owned();
-        for (id, label) in &self.ids {
-            text = text.replace(label, &id.to_string());
-        }
-        for (raw, label) in self.etags.iter().chain(self.domains.iter()) {
-            text = text.replace(label, raw);
-        }
-        text
-    }
-}
-fn ledger(line: &str) -> Result<(), BoxError> {
-    use std::io::Write;
-    if let Ok(path) = std::env::var("GOFREE_RESOURCE_LEDGER") {
-        writeln!(
-            std::fs::OpenOptions::new().append(true).open(path)?,
-            "{line}"
-        )?;
-    }
+async fn fallback(driver: &Driver<'_>) -> Result<(), BoxError> {
+    let headers = [
+        ("depth", "0".to_owned()),
+        ("content-type", "application/xml; charset=UTF-8".to_owned()),
+        ("user-agent", "vdirsyncer/0.20.0".to_owned()),
+    ];
+    let lookup="\n        <propfind xmlns=\"DAV:\">\n            <prop>\n                <current-user-principal />\n            </prop>\n        </propfind>\n        ";
+    let principal = RequestData::new("PROPFIND", "/carddav/", lookup, &headers)?;
+    driver
+        .exchange(&principal, "propfind", "principal", None)
+        .await?;
+    let lookup="\n    <propfind xmlns=\"DAV:\" xmlns:c=\"urn:ietf:params:xml:ns:carddav\">\n        <prop>\n            <c:addressbook-home-set />\n        </prop>\n    </propfind>\n    ";
+    let home = RequestData::new(
+        "PROPFIND",
+        &format!("/principals/{}/", driver.a.user),
+        lookup,
+        &headers,
+    )?;
+    driver.exchange(&home, "principal", "missing", None).await?;
     Ok(())
 }
-fn response(status: u16, headers: &hyper::HeaderMap, body: &[u8]) -> Result<Value, BoxError> {
-    let mut fields = serde_json::Map::new();
-    for key in headers.keys() {
-        fields.insert(
-            key.to_string(),
-            json!(headers
-                .get_all(key)
-                .iter()
-                .map(|v| v.to_str().map(str::to_owned))
-                .collect::<Result<Vec<_>, _>>()?),
-        );
-    }
-    if fields
-        .get("content-length")
-        .is_some_and(|v| v[0] != body.len().to_string())
-    {
-        return Err("client wire Content-Length mismatch".into());
-    }
-    Ok(json!({"status":status,"headers":fields,"body":String::from_utf8(body.to_vec())?}))
-}
-fn normalize_entry(entry: &mut Value, bindings: &Bindings) -> Result<(), BoxError> {
-    bindings.value(entry);
-    let body = entry["response"]["body"]
-        .as_str()
-        .ok_or("client response body")?;
-    let pattern = regex::Regex::new(r"REV:\d{8}T\d{6}Z")?;
-    let body = pattern.replace_all(body, "REV:<timestamp>").into_owned();
-    let length = body.len().to_string();
-    entry["response"]["body"] = json!(body);
-    if entry["response"]["headers"].get("date").is_some() {
-        entry["response"]["headers"]["date"] = json!(["<timestamp>"]);
-    }
-    if entry["response"]["headers"].get("content-length").is_some() {
-        entry["response"]["headers"]["content-length"] = json!([length]);
-    }
-    Ok(())
-}
-
-pub async fn drive(
-    db: &Db,
-    owner: Arc<tokio_postgres::Client>,
-    a: &fixture::Account,
-    b: &fixture::Account,
-    address: SocketAddr,
-    token: &str,
-    recording: bool,
-) -> Result<(), BoxError> {
-    let mut initial = Bindings {
-        ids: vec![
-            (a.user, "<user-a>".into()),
-            (b.user, "<user-b>".into()),
-            (a.mailbox, "<mailbox-a>".into()),
-            (b.mailbox, "<mailbox-b>".into()),
-        ],
-        ..Bindings::default()
-    };
-    for (id, label) in [(a.domain, 'a'), (b.domain, 'b')] {
-        let domain: String = owner
-            .query_one("SELECT name FROM domains WHERE id=$1", &[&id])
-            .await?
-            .get(0);
-        initial.domains.push((
-            domain,
-            format!("oracle-{}.test", label.to_string().repeat(32)),
-        ));
-    }
-    initial.learn(&owner, a.mailbox, b.mailbox).await?;
-    let bindings = Arc::new(Mutex::new(initial));
-    let traffic = Arc::new(Mutex::new(Vec::<Value>::new()));
-    let errors = Arc::new(Mutex::new(Vec::<String>::new()));
-    let before = snapshot(&owner, a.mailbox, b.mailbox).await?;
-    let mut na = db.listen(&format!("contact:{}", a.mailbox)).await?;
-    let mut nb = db.listen(&format!("contact:{}", b.mailbox)).await?;
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../..")
-        .canonicalize()?;
-    let file = root.join("server/tests/conformance/carddav/goldens/vdirsyncer-sessions.json");
-    let expected = if recording {
-        None
-    } else {
-        Some(serde_json::from_slice::<Value>(&std::fs::read(&file)?)?)
-    };
-    let capture = if recording {
-        let observer=common::fake_upstream({
-            let (owner,bindings,traffic,errors)=(owner.clone(),bindings.clone(),traffic.clone(),errors.clone());let (ma,mb)=(a.mailbox,b.mailbox);
-            move |request|{let (owner,bindings,traffic,errors)=(owner.clone(),bindings.clone(),traffic.clone(),errors.clone());async move{
-                let observed=async {
-                    let (parts,body)=request.into_parts();let bytes=body.collect().await?.to_bytes();
-                    let mut headers=serde_json::Map::new();for key in parts.headers.keys(){if !matches!(key.as_str(),"authorization"|"host"|"content-length"|"connection"|"accept-encoding"){headers.insert(key.to_string(),json!(parts.headers.get(key).ok_or("header")?.to_str()?));}}
-                    let mut entry=json!({"method":parts.method.as_str(),"path":parts.uri.path(),"query":parts.uri.query().unwrap_or(""),"headers":headers,"body":String::from_utf8(bytes.to_vec())?});
-                    let mut request=Request::builder().method(parts.method).uri(parts.uri.path_and_query().map_or("/",|u|u.as_str())).body(common::full(bytes))?;*request.headers_mut()=parts.headers;
-                    let received=common::send(address,request).await;let status=received.status();let headers=received.headers().clone();let bytes=common::body_bytes(received).await;
-                    entry["response"]=response(status.as_u16(),&headers,&bytes)?;
-                    let mut current=bindings.lock().await;current.learn(&owner,ma,mb).await?;normalize_entry(&mut entry,&current)?;drop(current);
-                    traffic.lock().await.push(entry);
-                    let mut reply=Response::new(common::full(bytes));*reply.status_mut()=status;*reply.headers_mut()=headers;Ok::<_,BoxError>(reply)
-                }.await;
-                match observed{Ok(reply)=>reply,Err(error)=>{errors.lock().await.push(error.to_string());Response::builder().status(500).body(common::full("client observer failed")).unwrap()}}
-            }}
-        }).await;
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)?
-            .as_nanos();
-        let path = root.join(format!(
-            "test-results/gofree-cal5/gofree-cal5-client-{stamp}.json"
-        ));
-        ledger(&format!(
-            "Planned vdirsyncer child and outcomes {} (only owned fixture/front door)",
-            path.display()
-        ))?;
-        let python = std::env::var_os("GOFREE_CARDDAV_PYTHON")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| root.join("test-results/gofree-cal5/python/bin/python"));
-        let child = tokio::process::Command::new(python)
-            .arg(root.join("server/tests/conformance/carddav/record-client.py"))
-            .arg(format!("http://{observer}"))
-            .arg(token)
-            .arg(&path)
-            .kill_on_drop(true)
-            .spawn()?;
-        ledger(&format!(
-            "gofree-cal5 vdirsyncer child pid={:?} started",
-            child.id()
-        ))?;
-        let output =
-            tokio::time::timeout(std::time::Duration::from_secs(60), child.wait_with_output())
-                .await??;
-        if !output.status.success() {
-            return Err("actual vdirsyncer session failed".into());
-        }
-        ledger("gofree-cal5 vdirsyncer child reaped")?;
-        let mut capture = serde_json::from_slice::<Value>(&std::fs::read(path)?)?;
-        capture["traffic"] = json!(traffic.lock().await.clone());
-        capture
-    } else {
-        let original =
-            &expected.as_ref().ok_or("expected client capture")?["observation"]["client"];
-        for entry in original["traffic"].as_array().ok_or("client traffic")? {
-            let current = bindings.lock().await.clone();
-            let path = current.retarget(entry["path"].as_str().ok_or("client path")?);
-            let query = current.retarget(entry["query"].as_str().unwrap_or(""));
-            let uri = if query.is_empty() {
-                path
-            } else {
-                format!("{path}?{query}")
-            };
-            let mut request = Request::builder()
-                .method(entry["method"].as_str().ok_or("client method")?)
-                .uri(uri)
-                .header("host", "mail.test")
-                .header("authorization", format!("Bearer {token}"));
-            for (key, value) in entry["headers"].as_object().ok_or("client headers")? {
-                request = request.header(
-                    key,
-                    current.retarget(value.as_str().ok_or("client header value")?),
-                );
+pub(super) async fn drive(driver: &Driver<'_>) -> Result<(), BoxError> {
+    let (count, operations) = dav_live::drive("carddav", |index, step| async move {
+        let book = format!("/carddav/{BOOK}/");
+        let (version, label) = if index < 9 {
+            ("3", "client-v3")
+        } else {
+            ("4", "client-v4")
+        };
+        let uid = format!("cal5-client-v{version}");
+        let href = format!("{book}{uid}.vcf");
+        let body = std::str::from_utf8(&step.body)?;
+        let first = format!("<href>/carddav/gal/u{}.vcf</href>", driver.a.user);
+        let second = format!("<href>/carddav/gal/u{}.vcf</href>", driver.b.user);
+        let (method, path, depth, route, label) = match index {
+            0 => ("PROPFIND", "/carddav/", Some("1"), "propfind", "discovery"),
+            1 | 9 => ("PROPFIND", book.as_str(), Some("0"), "propfind", "name"),
+            2 | 10 => ("PUT", href.as_str(), None, "put", label),
+            3 | 5 | 11 | 13 => ("REPORT", book.as_str(), None, "multiget", label),
+            4 | 12 => ("PROPFIND", book.as_str(), Some("1"), "propfind", label),
+            6 | 14 => ("PUT", href.as_str(), None, "put-update", label),
+            7 | 15 => ("DELETE", href.as_str(), None, "delete", label),
+            8 | 16 => (
+                "PROPFIND",
+                book.as_str(),
+                Some("1"),
+                "propfind",
+                "client-empty",
+            ),
+            17 => (
+                "PROPFIND",
+                "/carddav/gal/",
+                Some("1"),
+                "gal-propfind",
+                "client-list",
+            ),
+            18 => {
+                // get_multi deduplicates a set. Check that both members
+                // return in exactly the order requested in this session.
+                let a = body.find(&first).ok_or("missing owner href")?;
+                let b = body.find(&second).ok_or("missing other directory member")?;
+                (
+                    "REPORT",
+                    "/carddav/gal/",
+                    None,
+                    "gal-multiget",
+                    if a < b {
+                        "client-multi"
+                    } else {
+                        "client-reverse"
+                    },
+                )
             }
-            let reply = common::send(
-                address,
-                request.body(common::full(
-                    current.retarget(entry["body"].as_str().ok_or("client body")?),
-                ))?,
-            )
-            .await;
-            let status = reply.status().as_u16();
-            let headers = reply.headers().clone();
-            let body = common::body_bytes(reply).await;
-            let mut observed = entry.clone();
-            observed["response"] = response(status, &headers, &body)?;
-            let mut current = bindings.lock().await;
-            current.learn(&owner, a.mailbox, b.mailbox).await?;
-            normalize_entry(&mut observed, &current)?;
-            drop(current);
-            traffic.lock().await.push(observed);
+            19 => (
+                "PUT",
+                "/carddav/gal/cal5-client-forbidden.vcf",
+                None,
+                "gal-put",
+                "client",
+            ),
+            _ => return Err("unexpected vdirsyncer request".into()),
+        };
+        if step.method != method || step.path != path {
+            return Err("wrong client method or resource".into());
         }
-        let mut capture = original.clone();
-        capture["traffic"] = json!(traffic.lock().await.clone());
-        capture
-    };
-    if !errors.lock().await.is_empty() {
-        return Err(format!("client observer errors: {:?}", *errors.lock().await).into());
-    }
-    for method in ["PROPFIND", "REPORT", "PUT", "DELETE"] {
-        if !capture["traffic"]
-            .as_array()
-            .ok_or("client traffic array")?
-            .iter()
-            .any(|entry| entry["method"] == method)
-        {
-            return Err(format!("actual client did not exercise {method}").into());
-        }
-    }
-    let mut notify = vec![];
-    for (name, listener) in [("a", &mut na), ("b", &mut nb)] {
-        for payload in listener.drain(&owner).await? {
-            notify.push(json!({"mailbox":name,"payload":serde_json::from_str::<Value>(&payload)?}));
-        }
-    }
-    let after = snapshot(&owner, a.mailbox, b.mailbox).await?;
-    let current = bindings.lock().await.clone();
-    let mut observation = json!({"client":capture,"effects":[{"table":"f17-carddav","before":before,"after":after}],"audit":[],"notify":notify});
-    current.value(&mut observation["effects"]);
-    current.value(&mut observation["notify"]);
-    if recording {
-        golden::record(
-            &file,
-            &json!({"format":1,"route":"* /carddav/ client-session","case":"vdirsyncer","go_source":std::env::var("GOFREE_GO_SOURCE")?,"observation":observation}),
+        check::header(&step.headers, "depth", depth)?;
+        check::header(
+            &step.headers,
+            "if-none-match",
+            matches!(index, 2 | 10 | 19).then_some("*"),
         )?;
-    } else {
-        let expected_doc = common::golden_doc(&file, "observation", &observation);
-        golden::compare(&expected_doc["observation"], &observation)?;
-        let metrics = common::send(
-            address,
-            Request::get("/_gateway/metrics").body(common::full(""))?,
-        )
-        .await;
-        let metrics = String::from_utf8(common::body_bytes(metrics).await.to_vec())?;
-        if !setjoin_conformance::active_metrics(&metrics) {
-            return Err(format!("invalid host metrics {metrics}").into());
+        let prior = if matches!(index, 6 | 7 | 14 | 15) {
+            let state = driver.snapshot().await?;
+            let saved = row(&state["contacts"], "addressbook_id", &json!(BOOK))?;
+            Some(format!(
+                "\"{}\"",
+                saved["etag"].as_str().ok_or("missing client ETag")?
+            ))
+        } else {
+            None
+        };
+        check::header(&step.headers, "if-match", prior.as_deref())?;
+        let valid=match index{
+            0=>body.contains("resourcetype"),
+            1|9=>body.contains("displayname"),
+            2|6|10|14=>{
+                let title=if matches!(index,2|10){"Real client round trip"}else{"Real client updated"};
+                body==format!("BEGIN:VCARD\r\nVERSION:{version}.0\r\nUID:{uid}\r\nFN:{title}\r\nN:Client;Alice;;;\r\nEMAIL;TYPE=WORK:alice@example.test\r\nEND:VCARD\r\n")
+            }
+            3|5|11|13=>body.contains("addressbook-multiget")&&body.contains("address-data")&&body.contains("getetag")&&body.contains(&format!("<href>{href}</href>")),
+            7|15=>body.is_empty(),
+            18=>body.matches("<href>").count()==2&&body.contains("addressbook-multiget")&&body.contains("address-data")&&body.contains("getetag"),
+            19=>body=="BEGIN:VCARD\r\nVERSION:3.0\r\nUID:cal5-client-forbidden\r\nFN:Forbidden\r\nEND:VCARD\r\n",
+            _=>body.contains("resourcetype")&&body.contains("getcontenttype")&&body.contains("getetag"),
+        };
+        if !valid {
+            return Err("unexpected vdirsyncer request content".into());
         }
-        eprintln!("GOLDEN-REPLAY: * /carddav/ client-session :: vdirsyncer (actual discovery, vCard3/4 CRUD and GAL)");
+        let reply = driver.exchange(&step, route, label, None).await?;
+        if index == 0 {
+            fallback(driver).await?;
+        }
+        if matches!(index, 5 | 13 | 18) {
+            let body = body
+                .replace(&format!("{second}\n{first}"), &format!("{first}\n{second}"))
+                .replace("<href>/carddav/", "<href>/");
+            let mut bare = RequestData {
+                method: step.method,
+                path: step.path,
+                headers: step.headers,
+                body: body.into(),
+            };
+            bare.headers.remove("content-length");
+            driver
+                .exchange(
+                    &bare,
+                    route,
+                    if index == 18 { "client-multi" } else { label },
+                    None,
+                )
+                .await?;
+        }
+        Ok(reply)
+    }).await?;
+    if count != 20 {
+        return Err("incomplete vdirsyncer session".into());
     }
+    let mut wanted = vec![json!(["discovery", "discover-addressbooks", "ok", 2])];
+    for phase in ["configured-vcard-3.0", "configured-vcard-4.0"] {
+        for (name, items) in [
+            ("addressbook-name", None),
+            ("create-contact", None),
+            ("get-returned-href", None),
+            ("list-contacts", Some(1)),
+            ("get-listed-contacts", Some(1)),
+            ("update-contact", None),
+            ("delete-contact", None),
+            ("empty-after-delete", Some(0)),
+        ] {
+            wanted.push(json!([phase, name, "ok", items]));
+        }
+    }
+    wanted.extend([
+        json!(["configured-gal", "list-directory", "ok", 2]),
+        json!(["configured-gal", "read-directory", "ok", 2]),
+        json!([
+            "configured-gal",
+            "directory-is-read-only",
+            "ClientResponseError",
+            null
+        ]),
+    ]);
+    check::same("vdirsyncer", &json!(wanted), &operations)?;
     Ok(())
-}
-
-/// Boot the production route table with real shared admission and no Go mail upstream.
-pub(super) async fn executable(
-    address: SocketAddr,
-    app: &str,
-) -> Result<common::boot::Child, BoxError> {
-    use common::boot::CommandBootExt;
-    use std::os::unix::process::CommandExt;
-    use std::process::{Command, Stdio};
-    let jwks = common::fake_upstream(|_| async {
-        Response::new(common::full(include_str!(
-            "../../../../tests/conformance/jmap/test-jwks.json"
-        )))
-    })
-    .await;
-    let mut command = Command::new(env!("CARGO_BIN_EXE_setjoind"));
-    command.arg("--subsystems=http");
-    command
-        .arg0("gofree-cal5-gateway")
-        .env_clear()
-        .env("GATEWAY_LISTEN", address.to_string())
-        .env("AUTHSERVER_URL", "http://127.0.0.1:1")
-        .env("AUTHSERVER_JWKS_URL", format!("http://{jwks}/jwks"))
-        .env("DB_DSN", app)
-        .env("DB_DIRECT_DSN", std::env::var("DB_DIRECT_DSN")?)
-        .env("GATEWAY_DB_POOL", "4")
-        .env("CORE_RATE_LIMIT", "100000")
-        .env("SETJOIN_PG_DEADLINE_MS", "30000")
-        .env("SETJOIN_AUTHZ_PRECHECK_TIMEOUT_MS", "30000")
-        .stdout(Stdio::null())
-        .stderr(Stdio::inherit());
-    let mut child = command.spawn_boot()?;
-    ledger(&format!(
-        "gofree-cal5 production gateway pid={} started",
-        child.id()
-    ))?;
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
-    loop {
-        if let Some(status) = child.try_wait()? {
-            return Err(format!("production gateway exited: {status}").into());
-        }
-        if tokio::net::TcpStream::connect(address).await.is_ok() {
-            break;
-        }
-        if tokio::time::Instant::now() > deadline {
-            return Err("production gateway never listened".into());
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
-    Ok(child)
 }
