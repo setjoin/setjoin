@@ -88,6 +88,7 @@ This doc owns everything under `sql/`:
 
 ### Schema conventions
 
+- V327 reads Task/get assignee names and email through `directory_visible_users(p_mailbox_id)`. Personal and explicit-ID reads stay scoped to the authenticated mailbox. Unassigned, hidden and disabled assignees have null labels. See `tests/jmap_task_directory.pg` under `setjoin_app`.
 - V326 defaults the compatibility flag `conditional_access_policies.enabled` to false. A new policy with omitted state or with `state = 'off'` stays off. The trigger still derives the flag from explicit state and recognizes an explicit legacy `enabled = true` insert. Existing rows are unchanged. See `ca_state_migration.pg` and `ca_policy_write.pg`.
 - V325 keeps existing domain names valid and accepts ASCII-encoded international top-level labels such as `xn--p1ai`. The new form allows 63 bytes per label and 253 bytes overall. Callers supply ASCII labels. The database checks syntax only.
 - The whole schema lives in **`dbschema/V001__baseline.sql`** (one curated `pg_dump`, ARCH-007). New tables/columns are **forward migrations** (`V002+`), never edits to the baseline.
@@ -1850,6 +1851,8 @@ grep -rn 'CREATE OR REPLACE FUNCTION' sql/reducers/ --include='*.sql' | wc -l
 ---
 
 ## Child DOX Index
+
+- [JMAP Tasks](reducers/README.md#jmap-tasks) covers personal task reads, directory labels and task state.
 
 - [Reducer contracts](reducers/README.md#rule-engine) include action outcomes, sweep attribution, Quick Steps, reply resolution, rescue and expiry.
 - [Authentication and threat reducers](reducers/README.md#authentication-and-threat-reducers) cover account protection and sign-in processing.
