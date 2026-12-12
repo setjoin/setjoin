@@ -86,10 +86,7 @@
 			<p class="sj-subtitle">{t('admin.dashboard.subtitle')}</p>
 		</div>
 		<div class="sj-page-head-right">
-			<label class="sj-refresh-toggle">
-				<Switch checked={autoRefresh} onchange={toggleRefresh} />
-				{t('admin.dashboard.auto_refresh')}
-			</label>
+			<Switch checked={autoRefresh} label={t('admin.dashboard.auto_refresh')} onchange={toggleRefresh} />
 			<Button variant="ghost" size="sm" onclick={loadHealth}>{t('admin.common.refresh')}</Button>
 		</div>
 	</header>
@@ -247,15 +244,6 @@
 		margin-top: 0.15rem;
 	}
 
-	.sj-refresh-toggle {
-		font-size: var(--text-sm);
-		display: flex;
-		align-items: center;
-		gap: 4px;
-		cursor: pointer;
-		color: var(--text-secondary);
-	}
-
 	.sj-alert {
 		padding: 8px 12px;
 		border-radius: var(--radius-sm);
@@ -314,7 +302,7 @@
 	.sj-live-label {
 		font-size: var(--text-xs);
 		text-transform: uppercase;
-		color: var(--text-tertiary);
+		color: var(--text-caption);
 		letter-spacing: var(--tracking-caps);
 	}
 
@@ -331,6 +319,6 @@
 	.sj-checked-cell {
 		font-size: var(--text-xs);
 		font-family: var(--font-mono);
-		color: var(--text-tertiary);
+		color: var(--text-caption);
 	}
 </style>

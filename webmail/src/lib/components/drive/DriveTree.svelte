@@ -145,9 +145,13 @@
 	}
 	.chevron,
 	.chevron-placeholder {
-		width: 20px;
-		height: 20px;
 		flex-shrink: 0;
+	}
+	.chevron,
+	.chevron-placeholder,
+	.tree-label {
+		min-width: var(--space-6);
+		min-height: var(--space-6);
 	}
 	.chevron {
 		border: none;
@@ -187,6 +191,15 @@
 	.tree-label:focus-visible {
 		outline: none;
 		box-shadow: var(--focus-ring);
+	}
+
+	@media (max-width: 767px), (pointer: coarse) {
+		.chevron,
+		.chevron-placeholder,
+		.tree-label {
+			min-width: var(--touch-target-min);
+			min-height: var(--touch-target-min);
+		}
 	}
 
 	@media (max-width: 767px) {

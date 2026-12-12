@@ -111,10 +111,10 @@ async function installShellMocks(page: Page, density: 'comfortable' | 'compact')
 	);
 
 	// Admin roles
-	await page.route(/\/api\/admin\/audit-policy(?:\?|$)/, (route) =>
-		route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ reasonRequiredAreas: [] }) }),
+	await page.route(/\/api\/admin\/audit\/policy(?:\?|$)/, (route) =>
+		route.fulfill({ json: { level: 'lean', reasonRequiredAreas: [] } }),
 	);
-	await page.route(/\/api\/admin\/roles\/permissions\/catalog(?:\?|$)/, (route) =>
+	await page.route(/\/api\/admin\/permissions(?:\?|$)/, (route) =>
 		route.fulfill({ status: 200, contentType: 'application/json', body: '[]' }),
 	);
 	await page.route(/\/api\/admin\/roles(?:\?|$)/, (route) =>
@@ -457,13 +457,16 @@ async function installInboxCommandBarMocks(page: Page) {
 	await page.route(/\/api\/user\/notification-preferences(?:\?|$)/, (route) =>
 		route.fulfill({ status: 200, contentType: 'application/json', body: '{}' }),
 	);
-	await page.route(/\/api\/user\/image-trust(?:\?|$)/, (route) =>
+	await page.route(/\/api\/settings\/trusted-senders(?:\?|$)/, (route) =>
 		route.fulfill({ status: 200, contentType: 'application/json', body: '{"senders":[]}' }),
+	);
+	await page.route(/\/auth\/me\/smime\/certs(?:\?|$)/, (route) =>
+		route.fulfill({ json: { certs: [] } }),
 	);
 	await page.route(/\/api\/mail\/quick-steps(?:\?|$)/, (route) =>
 		route.fulfill({ status: 200, contentType: 'application/json', body: '[]' }),
 	);
-	await page.route(/\/api\/mail\/signatures(?:\?|$)/, (route) =>
+	await page.route(/\/api\/settings\/signatures-list(?:\?|$)/, (route) =>
 		route.fulfill({ status: 200, contentType: 'application/json', body: '[]' }),
 	);
 	await page.route(/\/api\/mail\/templates(?:\?|$)/, (route) =>

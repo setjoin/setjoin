@@ -687,7 +687,7 @@
 	.proto-label {
 		font-family: var(--font-mono);
 		font-size: var(--text-2xs);
-		color: var(--text-tertiary);
+		color: var(--text-caption);
 	}
 
 	.audit-error {

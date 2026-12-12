@@ -284,6 +284,18 @@ function contrast(a: string, b: string): number {
 
 const TAG_HUES = ['blue', 'teal', 'green', 'amber', 'orange', 'rose', 'purple', 'gray'] as const;
 
+describe('Avatar initials remain legible on every deterministic background', () => {
+	for (const [theme, decls] of [['light', lightDecls], ['dark', darkDecls]] as const) {
+		it(`meets AA on the seven tag hues and indigo in ${theme} mode`, () => {
+			for (const hue of TAG_HUES.filter((hue) => hue !== 'gray')) {
+				const background = resolve(`--tag-${hue}-dot`, decls);
+				expect(contrast(resolve('--avatar-initials', decls), background), hue).toBeGreaterThanOrEqual(4.5);
+			}
+			expect(contrast(resolve('--text-inverse', decls), resolve('--indigo-500', decls))).toBeGreaterThanOrEqual(4.5);
+		});
+	}
+});
+
 describe('setjoin token a11y contrast (WCAG AA, light theme)', () => {
 	// Page = --surface-page (gray-50 #F6F7F9); Card = --surface-card (gray-0 #FFFFFF).
 	const page = resolve('--surface-page', lightDecls);

@@ -402,7 +402,7 @@
 	}
 
 	.sidebar-user {
-		color: var(--text-tertiary);
+		color: var(--text-caption);
 		font-size: var(--text-xs);
 		overflow: hidden;
 		text-overflow: ellipsis;
@@ -471,5 +471,14 @@
 	.assist-toggle-btn:focus-visible {
 		outline: none;
 		box-shadow: var(--focus-ring);
+	}
+
+	@media (forced-colors: active) {
+		.hamburger:focus-visible,
+		.console-tab:focus-visible,
+		.assist-toggle-btn:focus-visible {
+			outline: 2px solid Highlight;
+			outline-offset: 2px;
+		}
 	}
 </style>

@@ -436,13 +436,13 @@
 					{:else if col.key === 'department'}
 						{flatDeptList.find(d => d.id === u.departmentId)?.name || '—'}
 					{:else if col.key === 'enabled'}
-						<Switch checked={u.enabled} label="" disabled={!hasPermission($adminPermissions, 'users.suspend') || !u.manageable || u.isSelf} onchange={() => toggleEnabled(u)} />
+						<Switch checked={u.enabled} aria-label={t('admin.users.account_enabled', { email: u.email })} disabled={!hasPermission($adminPermissions, 'users.suspend') || !u.manageable || u.isSelf} onchange={() => toggleEnabled(u)} />
 					{:else if col.key === 'isLocalAdmin'}
 						<!-- Gate parity (S19): the Admin switch enforces the same
 						     manageable/isSelf predicates as the enabled switch and the
 						     lifecycle action — protected rows and the admin's own
 						     account are not flippable from this table. -->
-						<Switch checked={u.isLocalAdmin} label="" disabled={!hasPermission($adminPermissions, 'users.suspend') || !u.manageable || u.isSelf} onchange={() => toggleAdmin(u)} />
+						<Switch checked={u.isLocalAdmin} aria-label={t('admin.users.local_admin', { email: u.email })} disabled={!hasPermission($adminPermissions, 'users.suspend') || !u.manageable || u.isSelf} onchange={() => toggleAdmin(u)} />
 					{:else if col.key === 'actions'}
 						<div class="sj-actions">
 							<Button variant="ghost" size="sm" onclick={() => { editingUser = u; editDisplayName = u.displayName || ''; editDeptId = u.departmentId ?? null; }} disabled={!hasPermission($adminPermissions, 'users.suspend')}>Edit</Button>
@@ -819,7 +819,7 @@
 	.sj-user-email {
 		font-size: var(--text-2xs);
 		font-family: var(--font-mono);
-		color: var(--text-tertiary);
+		color: var(--text-caption);
 	}
 	.sj-actions {
 		display: flex;

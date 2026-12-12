@@ -68,7 +68,9 @@
 	let saving = $state(false);
 	let deleting = $state(false);
 	let importing = $state(false);
-	let uploading = $state(false);
+	let pendingPhoto = $state.raw<ReturnType<typeof uploadBlob> | null>(null);
+	const uploading = $derived(pendingPhoto !== null);
+	let photoPreview = $state('');
 	let forwarding = $state(false);
 	let showModal = $state(false);
 	let modalMode = $state<'create' | 'edit' | 'detail'>('create');
@@ -135,6 +137,7 @@
 	});
 
 	onDestroy(() => {
+		resetPhotoUpload();
 		offContactsSync?.();
 		offContactsSync = null;
 	});
@@ -291,6 +294,7 @@
 	}
 
 	function closeModal() {
+		resetPhotoUpload();
 		showModal = false;
 		editingContact = null;
 	}
@@ -309,7 +313,7 @@
 	}
 
 	async function saveContact() {
-		if (saving) return;
+		if (saving || uploading) return;
 		error = '';
 		formErrors = {};
 		const result = validate({
@@ -388,19 +392,31 @@
 		}
 	}
 
+	function resetPhotoUpload() {
+		pendingPhoto = null;
+		if (photoPreview) URL.revokeObjectURL(photoPreview);
+		photoPreview = '';
+	}
+
 	async function handlePhotoUpload(e: Event) {
 		const target = e.currentTarget as HTMLInputElement;
 		const file = target.files?.[0];
-		if (!file || uploading) return;
+		if (!file || uploading || saving) return;
 		error = '';
-		uploading = true;
+		const request = uploadBlob(file);
+		pendingPhoto = request;
 		try {
-			const result = await uploadBlob(file);
+			const result = await request;
+			if (pendingPhoto !== request) return;
+			// The blob becomes readable through the contact only after save.
+			const preview = URL.createObjectURL(file);
+			resetPhotoUpload();
+			photoPreview = preview;
 			form.avatar = result.blobId;
 		} catch (err) {
-			error = parseError(err).message;
+			if (pendingPhoto === request) error = parseError(err).message;
 		} finally {
-			uploading = false;
+			if (pendingPhoto === request) pendingPhoto = null;
 		}
 	}
 
@@ -765,12 +781,12 @@
 			<form class="contacts-form" onsubmit={(e) => { e.preventDefault(); saveContact(); }}>
 				<div class="form-group">
 					<label for="contact-photo">Photo</label>
-					<input id="contact-photo" type="file" accept="image/*" onchange={handlePhotoUpload} disabled={uploading} />
+					<input id="contact-photo" type="file" accept="image/*" onchange={handlePhotoUpload} disabled={uploading || saving} />
 					{#if uploading}
 						<span class="upload-text">Uploading...</span>
 					{/if}
 					{#if form.avatar}
-						<img src="/api/blobs/{form.avatar}" class="preview" alt="preview" />
+						<img src={photoPreview || `/api/blobs/${form.avatar}`} class="preview" alt="preview" />
 					{/if}
 				</div>
 				<div class="form-row">
@@ -845,7 +861,7 @@
 		{/snippet}
 		{#snippet footer()}
 			<div class="form-actions">
-				<Button variant="primary" type="submit" disabled={saving} onclick={saveContact}>
+				<Button variant="primary" type="submit" disabled={saving || uploading} onclick={saveContact}>
 					{saving ? 'Saving...' : (modalMode === 'create' ? 'Create' : 'Save')}
 				</Button>
 				{#if modalMode === 'edit'}

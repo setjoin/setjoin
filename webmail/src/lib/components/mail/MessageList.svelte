@@ -403,7 +403,7 @@
 		void tick().then(() => {
 			if (seq !== focusSeq || !scrollEl) return;
 			const target = scrollEl.querySelector<HTMLElement>(
-				`[data-vindex="${targetIdx}"] .sj-mailrow, [data-vindex="${targetIdx}"] .sj-msglist__thread-header`,
+				`[data-vindex="${targetIdx}"] .sj-mailrow__subject, [data-vindex="${targetIdx}"] .sj-msglist__thread-header`,
 			);
 			target?.focus({ preventScroll: true });
 		});
@@ -483,12 +483,6 @@
 		return workByThread[threadId];
 	}
 
-	function handleThreadClick(e: MouseEvent, threadId: string) {
-		const target = e.target as HTMLElement;
-		if (target.closest('button')) return;
-		onToggleThread(threadId);
-	}
-
 	function handleThreadKeydown(e: KeyboardEvent, threadId: string) {
 		if (e.key === 'Enter' || e.key === ' ') {
 			e.preventDefault();
@@ -533,7 +527,7 @@
 		</div>
 	{:else}
 		<!-- WAI-ARIA 1.2 composite list: role="grid" supports aria-rowcount /
-		     aria-rowindex and lets gridcells host MailRow's role="button" without
+		     aria-rowindex and lets gridcells host independent message controls without
 		     triggering aria-allowed-attr / aria-required-children violations on
 		     the list container (verified by axe-core ARIA rules in MessageList.test.ts). -->
 		<div
@@ -581,16 +575,16 @@
 						data-vkey={item.key}
 						use:measureRow={item.key}
 					>
-						<div class="sj-msglist__cell" role="gridcell">
-							<div
+						<div class="sj-msglist__cell sj-msglist__thread-bar" role="gridcell">
+							<button
+								type="button"
 								class="sj-msglist__thread-header"
 								class:sj-msglist__thread-header--expanded={item.thread.expanded}
-								role="button"
 								tabindex={item.index === tabbableIndex ? 0 : -1}
 								aria-expanded={item.thread.expanded}
-								onclick={(e) => {
+								onclick={() => {
 									activeIndex = item.index;
-									handleThreadClick(e, item.thread.id);
+									onToggleThread(item.thread.id);
 								}}
 								onkeydown={(e) => handleThreadKeydown(e, item.thread.id)}
 							>
@@ -609,21 +603,21 @@
 								<span class="sj-msglist__thread-date">
 									{item.pinned ? t('inbox.group.pinned') : ''}
 								</span>
-								<IconButton
-									label={item.thread.muted ? 'Unmute thread' : 'Mute thread'}
-									size="sm"
-									onclick={(e) => handleMuteClick(e, item.thread.id)}
-								>
-									<Icon name={item.thread.muted ? 'BellOff' : 'Bell'} size={14} strokeWidth={1.75} />
-								</IconButton>
-								<IconButton
-									label="Archive thread"
-									size="sm"
-									onclick={(e) => handleArchiveClick(e, item.thread.id)}
-								>
-									<Icon name="Archive" size={14} strokeWidth={1.75} />
-								</IconButton>
-							</div>
+							</button>
+							<IconButton
+								label={item.thread.muted ? 'Unmute thread' : 'Mute thread'}
+								size="sm"
+								onclick={(e) => handleMuteClick(e, item.thread.id)}
+							>
+								<Icon name={item.thread.muted ? 'BellOff' : 'Bell'} size={14} strokeWidth={1.75} />
+							</IconButton>
+							<IconButton
+								label="Archive thread"
+								size="sm"
+								onclick={(e) => handleArchiveClick(e, item.thread.id)}
+							>
+								<Icon name="Archive" size={14} strokeWidth={1.75} />
+							</IconButton>
 						</div>
 					</div>
 				{:else}
@@ -754,23 +748,43 @@
 	}
 
 	/* Thread header */
-	.sj-msglist__thread-header {
+	.sj-msglist__thread-bar {
 		display: flex;
 		align-items: center;
 		gap: 6px;
 		padding: 8px 12px;
-		cursor: pointer;
 		border-bottom: 1px solid var(--border-subtle);
 		background: var(--surface-sunken);
 		user-select: none;
 	}
 
-	:global([data-density="compact"]) .sj-msglist__thread-header {
+	:global([data-density="compact"]) .sj-msglist__thread-bar {
 		padding: var(--space-1) var(--space-3);
 	}
 
-	.sj-msglist__thread-header:hover {
+	.sj-msglist__thread-bar:hover {
 		background: var(--surface-hover);
+	}
+
+	.sj-msglist__thread-header {
+		display: flex;
+		flex: 1;
+		align-items: center;
+		min-width: 0;
+		min-height: var(--control-height-sm);
+		gap: calc(var(--space-1) + var(--space-0-5));
+		padding: 0;
+		border: none;
+		background: transparent;
+		font: inherit;
+		text-align: left;
+		cursor: pointer;
+	}
+
+	@media (max-width: 767px), (pointer: coarse) {
+		.sj-msglist__thread-header {
+			min-height: var(--touch-target-min);
+		}
 	}
 
 	.sj-msglist__thread-header:focus-visible {
@@ -818,7 +832,7 @@
 
 	.sj-msglist__thread-date {
 		font-size: var(--text-2xs);
-		color: var(--text-tertiary);
+		color: var(--text-secondary);
 		flex: none;
 		width: 60px;
 		text-align: right;
