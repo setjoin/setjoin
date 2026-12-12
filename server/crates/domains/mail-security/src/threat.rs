@@ -257,7 +257,10 @@ pub async fn rows(
                     &[&query.since, &query.q, &query.limit, &query.offset],
                 )
                 .await?;
-            Ok((rows.iter().filter_map(|r| attempt(r).ok()).collect(), total))
+            Ok((
+                rows.iter().map(attempt).collect::<Result<Vec<_>, _>>()?,
+                total,
+            ))
         }
         View::FeedBlocks => {
             let total = factory
@@ -277,7 +280,7 @@ pub async fn rows(
                 .run_admin_read_contract(admin, contract, &[&query.q, &query.limit, &query.offset])
                 .await?;
             Ok((
-                rows.iter().filter_map(|r| feed_block(r).ok()).collect(),
+                rows.iter().map(feed_block).collect::<Result<Vec<_>, _>>()?,
                 total,
             ))
         }
@@ -301,7 +304,9 @@ pub async fn rows(
                 .run_admin_read_contract(admin, contract, &[&query.q, &query.limit, &query.offset])
                 .await?;
             Ok((
-                rows.iter().filter_map(|r| rate_counter(r).ok()).collect(),
+                rows.iter()
+                    .map(rate_counter)
+                    .collect::<Result<Vec<_>, _>>()?,
                 total,
             ))
         }

@@ -679,7 +679,7 @@ fn hop_json(h: &Hop, stamp: &Option<String>) -> String {
     out + "}"
 }
 
-/// The empty trace Go answers on any degrade.
+/// The complete inbound fallback for unavailable or unrenderable headers.
 pub fn empty_trace() -> String {
     crate::done(
         "{\"direction\":\"inbound\",\"hopCount\":0,\"totalTransitMs\":null,\"slowestHopIndex\":null,\"hops\":[]}"
@@ -687,8 +687,8 @@ pub fn empty_trace() -> String {
     )
 }
 
-/// `received.ParseTrace` rendered as `json.Encoder` writes it. `None` is a marshal error
-/// (a timestamp outside years 0..=9999): Go has already sent 200 and writes nothing.
+/// A timestamp outside years 0..=9999 cannot be represented in RFC 3339.
+/// Return None so HTTP callers can render a complete empty trace.
 pub fn parse_trace(raw: &[u8], identity: &Identity) -> Option<String> {
     let mut values = received_values(raw);
     let mut truncated = false;

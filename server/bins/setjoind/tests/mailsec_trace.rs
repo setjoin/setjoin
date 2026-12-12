@@ -1,4 +1,4 @@
-//! F06 slice `trace`: frozen-Go oracle replayed without a Go upstream.
+//! F06 slice `trace`: live HTTP and database behavior.
 use crate::common;
 use crate::mailsec_oracle;
 macro_rules! case {
@@ -56,8 +56,6 @@ case!(list_past_end, "list", "past-end");
 case!(list_plus_limit, "list", "plus-limit");
 case!(list_ignored_query, "list", "ignored-query");
 
-case!(list_status_mutant, "list", "success-status-mutant");
-
 // GET /admin/trace/export
 case!(export_success, "export", "success");
 case!(export_empty, "export", "empty");
@@ -78,8 +76,6 @@ case!(export_bad_utf8_subject, "export", "bad-utf8-subject");
 case!(export_bad_utf8_status, "export", "bad-utf8-status");
 case!(export_nul_byte, "export", "nul-byte");
 case!(export_ignored_query, "export", "ignored-query");
-
-case!(export_status_mutant, "export", "success-status-mutant");
 
 // GET /admin/trace/{messageId}
 case!(timeline_success, "timeline", "success");
@@ -111,8 +107,6 @@ case!(timeline_case_sensitive, "timeline", "case-sensitive");
 case!(timeline_undo, "timeline", "undo");
 case!(timeline_nothing, "timeline", "nothing");
 case!(timeline_slash_id, "timeline", "slash-id");
-
-case!(timeline_status_mutant, "timeline", "success-status-mutant");
 
 // GET /messages/{emailId}/trace
 case!(user_inbound_success, "user", "inbound-success");
@@ -150,4 +144,41 @@ case!(user_huge_id, "user", "huge-id");
 case!(user_negative_id, "user", "negative-id");
 case!(user_plus_id, "user", "plus-id");
 
-case!(user_status_mutant, "user", "inbound-success-status-mutant");
+case!(timeline_incomplete_event, "timeline", "bad-event");
+case!(timeline_incomplete_latest, "timeline", "bad-latest");
+case!(timeline_incomplete_history, "timeline", "bad-history");
+case!(user_incomplete_latest, "user", "sent-bad-latest");
+case!(user_incomplete_history, "user", "sent-bad-history");
+
+#[tokio::test]
+async fn timeline_attempt_read_error_is_not_expiry() -> Result<(), common::BoxError> {
+    mailsec_oracle::run("trace", "timeline", "success", Some("read-lock")).await
+}
+
+#[tokio::test]
+async fn user_attempt_read_error_is_not_expiry() -> Result<(), common::BoxError> {
+    mailsec_oracle::run("trace", "user", "sent-delivered", Some("read-lock")).await
+}
+
+#[tokio::test]
+async fn user_direction_read_error_is_not_inbound() -> Result<(), common::BoxError> {
+    mailsec_oracle::run("trace", "user", "sent-delivered", Some("direction-lock")).await
+}
+
+#[tokio::test]
+async fn user_queue_read_error_is_not_undo() -> Result<(), common::BoxError> {
+    mailsec_oracle::run("trace", "user", "sent-delivered", Some("queue-lock")).await
+}
+
+case!(timeline_incomplete_queue, "timeline", "bad-next");
+case!(user_incomplete_queue, "user", "sent-bad-next");
+
+#[tokio::test]
+async fn list_requires_complete_read() -> Result<(), common::BoxError> {
+    mailsec_oracle::run("trace", "list", "success", Some("read-lock")).await
+}
+
+#[tokio::test]
+async fn export_requires_complete_read() -> Result<(), common::BoxError> {
+    mailsec_oracle::run("trace", "export", "success", Some("read-lock")).await
+}

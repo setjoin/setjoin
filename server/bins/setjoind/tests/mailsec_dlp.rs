@@ -1,4 +1,4 @@
-//! F06 slice `dlp`: frozen-Go oracle replayed without a Go upstream.
+//! F06 slice `dlp`: live HTTP and database behavior.
 use crate::common;
 use crate::mailsec_oracle;
 macro_rules! case {
@@ -15,14 +15,14 @@ case!(patterns_get_empty, "patterns-get", "empty");
 case!(patterns_get_denied, "patterns-get", "denied");
 case!(patterns_get_scoped, "patterns-get", "scoped");
 case!(patterns_get_ignored_query, "patterns-get", "ignored-query");
-case!(
-    patterns_get_status_mutant,
-    "patterns-get",
-    "success-status-mutant"
-);
 
 case!(patterns_put_success, "patterns-put", "success");
 case!(patterns_put_repeat, "patterns-put", "repeat");
+case!(
+    patterns_put_all_severities_preserve_regex_spaces,
+    "patterns-put",
+    "all-severities"
+);
 case!(patterns_put_severities, "patterns-put", "severities");
 case!(patterns_put_escapes, "patterns-put", "escapes");
 case!(patterns_put_folded_keys, "patterns-put", "folded-keys");
@@ -42,11 +42,6 @@ case!(patterns_put_bad_field, "patterns-put", "bad-field");
 case!(patterns_put_bad_id, "patterns-put", "bad-id");
 case!(patterns_put_denied, "patterns-put", "denied");
 case!(patterns_put_scoped, "patterns-put", "scoped");
-case!(
-    patterns_put_status_mutant,
-    "patterns-put",
-    "success-status-mutant"
-);
 
 case!(anti_get_success, "anti-get", "success");
 case!(anti_get_defaults, "anti-get", "defaults");
@@ -55,7 +50,6 @@ case!(anti_get_bad_list, "anti-get", "bad-list");
 case!(anti_get_string_lists, "anti-get", "string-lists");
 case!(anti_get_denied, "anti-get", "denied");
 case!(anti_get_scoped, "anti-get", "scoped");
-case!(anti_get_status_mutant, "anti-get", "success-status-mutant");
 
 case!(anti_put_success, "anti-put", "success");
 case!(anti_put_repeat, "anti-put", "repeat");
@@ -72,7 +66,6 @@ case!(anti_put_wrong_type, "anti-put", "wrong-type");
 case!(anti_put_bad_list, "anti-put", "bad-list");
 case!(anti_put_denied, "anti-put", "denied");
 case!(anti_put_scoped, "anti-put", "scoped");
-case!(anti_put_status_mutant, "anti-put", "success-status-mutant");
 
 case!(audit_success, "audit", "success");
 case!(audit_empty, "audit", "empty");
@@ -95,4 +88,18 @@ case!(audit_no_match, "audit", "no-match");
 case!(audit_null_message, "audit", "null-message");
 case!(audit_null_ip, "audit", "null-ip");
 case!(audit_ignored_query, "audit", "ignored-query");
-case!(audit_status_mutant, "audit", "success-status-mutant");
+
+#[tokio::test]
+async fn patterns_get_requires_complete_read() -> Result<(), common::BoxError> {
+    mailsec_oracle::run("dlp", "patterns-get", "success", Some("read-lock")).await
+}
+
+#[tokio::test]
+async fn anti_get_requires_complete_read() -> Result<(), common::BoxError> {
+    mailsec_oracle::run("dlp", "anti-get", "success", Some("read-lock")).await
+}
+
+#[tokio::test]
+async fn audit_requires_complete_read() -> Result<(), common::BoxError> {
+    mailsec_oracle::run("dlp", "audit", "success", Some("read-lock")).await
+}

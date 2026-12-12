@@ -1,7 +1,13 @@
 //! Slice `quarantine` (#320): user self-service and admin quarantine actions.
-use super::{Req, Seed};
+use super::{
+    checks::{
+        increment, rows, scoped_rows, unique, utc, utc_seconds, Case, Effects, Reply, MAIL_READ,
+    },
+    Req, Seed,
+};
 use crate::common::BoxError;
 use serde_json::{json, Value};
+use setjoin_conformance::check::row_mut;
 use setjoin_conformance::fixture::{self, Account};
 
 /// `(method, inventory pattern)` for an action.
@@ -26,22 +32,6 @@ pub fn granted(action: &str) -> Vec<&'static str> {
         "admin-preview" => vec!["mail.export"],
         "admin-release" | "admin-reject" => vec!["security.write"],
         _ => vec!["mail.security"],
-    }
-}
-
-pub fn wanted(action: &str, label: &str) -> Option<u16> {
-    let user = action.starts_with("user-");
-    match (action, label) {
-        (_, "denied") => Some(403),
-        (_, "bad-id") => Some(400),
-        ("user-release" | "user-reject", "repeat") => Some(403),
-        ("admin-release", "repeat") => Some(404),
-        ("user-release" | "user-reject", "foreign" | "already" | "missing" | "rejected-again") => {
-            Some(403)
-        }
-        ("admin-release" | "admin-reject" | "admin-preview", "already" | "missing") => Some(404),
-        _ if user || action.starts_with("admin-") => Some(200),
-        _ => None,
     }
 }
 
@@ -137,8 +127,8 @@ async fn quarantine_one(
     .await?;
     owner
         .execute(
-            "UPDATE messages SET subject=$2, from_addr=$3, body_html=$4 WHERE id=$1",
-            &[&message, &spec.subject, &spec.from, &spec.html],
+            "UPDATE messages SET subject=$2, from_addr=$3, body_html=$4 WHERE id=$1 AND mailbox_id=$5",
+            &[&message, &spec.subject, &spec.from, &spec.html, &account.mailbox],
         )
         .await?;
     owner
@@ -155,23 +145,23 @@ async fn quarantine_one(
         .await?;
     let id: i64 = owner
         .query_one(
-            "SELECT id FROM quarantined_messages WHERE message_id=$1",
-            &[&message],
+            "SELECT id FROM quarantined_messages WHERE message_id=$1 AND mailbox_id=$2",
+            &[&message, &account.mailbox],
         )
         .await?
         .get(0);
     owner
         .execute(
-            "UPDATE quarantined_messages SET quarantined_at=$2::text::timestamptz WHERE id=$1",
-            &[&id, &spec.at],
+            "UPDATE quarantined_messages SET quarantined_at=$2::text::timestamptz WHERE id=$1 AND mailbox_id=$3",
+            &[&id, &spec.at,&account.mailbox],
         )
         .await?;
     match spec.state {
         "released" => {
-            owner.execute("UPDATE quarantined_messages SET released_at='2026-10-02T00:00:00Z', released_by=$2 WHERE id=$1", &[&id, &user]).await?;
+            owner.execute("UPDATE quarantined_messages SET released_at='2026-10-02T00:00:00Z', released_by=$2 WHERE id=$1 AND mailbox_id=$3", &[&id, &user,&account.mailbox]).await?;
         }
         "rejected" => {
-            owner.execute("UPDATE quarantined_messages SET rejected_at='2026-10-03T00:00:00Z', rejected_by=$2 WHERE id=$1", &[&id, &user]).await?;
+            owner.execute("UPDATE quarantined_messages SET rejected_at='2026-10-03T00:00:00Z', rejected_by=$2 WHERE id=$1 AND mailbox_id=$3", &[&id, &user,&account.mailbox]).await?;
         }
         _ => {}
     }
@@ -185,7 +175,6 @@ pub async fn seed(
     _action: &str,
     label: &str,
 ) -> Result<Seed, BoxError> {
-    let mut names: Vec<(&'static str, i64, String)> = vec![];
     let mut vars = std::collections::BTreeMap::new();
     for spec in &SPECS {
         // The `foreign` label gives the actor no quarantine rows at all.
@@ -193,35 +182,12 @@ pub async fn seed(
             continue;
         }
         let (account, user) = if spec.mine { (a, a.user) } else { (b, b.user) };
-        let (message, id) = quarantine_one(owner, account, spec, user).await?;
+        let (_, id) = quarantine_one(owner, account, spec, user).await?;
         vars.insert(spec.key, id);
-        names.push(("id", id, format!("<{}>", spec.key)));
-        names.push(("qm_id", id, format!("<{}>", spec.key)));
-        names.push(("messageId", message, format!("<msg-{}>", spec.key)));
-        names.push(("message_id", message, format!("<msg-{}>", spec.key)));
-    }
-    for (account, who) in [(a, "actor"), (b, "other")] {
-        names.push(("mailboxId", account.mailbox, format!("<mailbox-{who}>")));
-        names.push(("mailbox_id", account.mailbox, format!("<mailbox-{who}>")));
-        let quarantined: Option<i64> = owner
-            .query_opt(
-                "SELECT id FROM tags WHERE mailbox_id=$1 AND name='Quarantined'",
-                &[&account.mailbox],
-            )
-            .await?
-            .map(|r| r.get(0));
-        if let Some(tag) = quarantined {
-            names.push(("tag_id", tag, format!("<tag-quarantined-{who}>")));
-        }
-        names.push(("tag_id", account.inbox, format!("<tag-inbox-{who}>")));
-    }
-    for key in ["releasedBy", "released_by", "rejectedBy", "rejected_by"] {
-        names.push((key, a.user, "<actor>".into()));
-        names.push((key, b.user, "<other>".into()));
     }
     Ok(Seed {
         stash: vec![],
-        names,
+        directory: None,
         vars,
     })
 }
@@ -290,9 +256,7 @@ pub fn request(action: &str, label: &str, seed: &Seed) -> Req {
     Req {
         path: pattern.replace("{id}", &id),
         query: query.to_string(),
-        recorded_query: String::new(),
         body: String::new(),
-        recorded_body: String::new(),
         headers: vec![],
     }
 }
@@ -301,257 +265,259 @@ pub async fn snapshot(
     owner: &tokio_postgres::Client,
     a: &Account,
     b: &Account,
-    seed: &Seed,
+    _seed: &Seed,
 ) -> Result<Value, BoxError> {
-    let mut quarantine = vec![];
-    for (key, id) in &seed.vars {
-        let row = owner
-            .query_opt(
-                "SELECT jsonb_build_object('seed',$2::text,'qm_id',q.id,'message_id',q.message_id,'mailbox_id',q.mailbox_id,'released_at',q.released_at,'released_by',q.released_by,'rejected_at',q.rejected_at,'rejected_by',q.rejected_by,\
-                 'message_exists',m.id IS NOT NULL,'is_deleted',m.is_deleted,\
-                 'tags',(SELECT COALESCE(jsonb_agg(t.name ORDER BY t.name),'[]'::jsonb) FROM message_tags mt JOIN tags t ON t.id=mt.tag_id WHERE mt.message_id=q.message_id))::text \
-                 FROM quarantined_messages q LEFT JOIN messages m ON m.id=q.message_id WHERE q.id=$1",
-                &[id, &key.to_string()],
-            )
-            .await?;
-        quarantine.push(match row {
-            Some(r) => serde_json::from_str(&r.get::<_, String>(0))?,
-            None => json!({"seed":key,"row":"gone"}),
-        });
-    }
-    let mut mailboxes = vec![];
-    for (account, who) in [(a, "actor"), (b, "other")] {
-        let tags = super::rows(owner, &format!("SELECT jsonb_build_object('name',name,'total',total_count,'unread',unread_count,'state',jmap_state)::text FROM tags WHERE mailbox_id={} AND (total_count>0 OR name IN ('Inbox','Quarantined')) ORDER BY name", account.mailbox)).await?;
-        let state = super::rows(owner, &format!("SELECT jsonb_build_object('email_state',jmap_email_state,'tag_state',jmap_tag_state)::text FROM mailboxes WHERE id={}", account.mailbox)).await?;
-        let journal = super::rows(owner, &format!("SELECT jsonb_build_object('datatype',datatype,'op',op,'n',count(*))::text FROM jmap_changes_journal WHERE mailbox_id={} GROUP BY datatype,op ORDER BY datatype,op", account.mailbox)).await?;
-        mailboxes.push(json!({"who":who,"tags":tags,"state":state,"journal":journal}));
-    }
-    Ok(json!({"quarantine":quarantine,"mailboxes":mailboxes}))
+    let ids = &[a.mailbox, b.mailbox];
+    Ok(json!({
+        "quarantine":scoped_rows(owner,"SELECT to_jsonb(q)::text FROM quarantined_messages q WHERE q.mailbox_id=ANY($1) ORDER BY id",ids).await?,
+        "messages":scoped_rows(owner,"SELECT to_jsonb(m)::text FROM messages m WHERE m.mailbox_id=ANY($1) ORDER BY id,received_at",ids).await?,
+        "mailboxes":scoped_rows(owner,"SELECT to_jsonb(mb)::text FROM mailboxes mb WHERE mb.id=ANY($1) ORDER BY id",ids).await?,
+        "tags":scoped_rows(owner,"SELECT to_jsonb(t)::text FROM tags t WHERE t.mailbox_id=ANY($1) ORDER BY id",ids).await?,
+        "labels":scoped_rows(owner,"SELECT to_jsonb(mt)::text FROM message_tags mt JOIN tags t ON t.id=mt.tag_id WHERE t.mailbox_id=ANY($1) ORDER BY mt.message_id,mt.tag_id",ids).await?,
+        "ledger":scoped_rows(owner,"SELECT to_jsonb(l)::text FROM imap_membership_uid_ledger l JOIN tags t ON t.id=l.tag_id WHERE t.mailbox_id=ANY($1) ORDER BY l.tag_id,l.imap_uid",ids).await?,
+        "journal":scoped_rows(owner,"SELECT to_jsonb(j)::text FROM jmap_changes_journal j WHERE j.mailbox_id=ANY($1) ORDER BY j.mailbox_id,j.datatype,j.state_seq,j.entity_id",ids).await?,
+    }))
 }
 
-/// Wave 2.7 (#554) deterministic expectation normalization for immutable frozen-Go
-/// quarantine goldens (never copies from `actual`):
-/// - `release_quarantine_tags` retired the hot-path `'resync'` sentinel and now emits
-///   precise `{"datatype":"email","op":"updated"}` journal rows.
-/// - `rust_mailsec_quarantine_reject` now records `{"datatype":"email","op":"destroyed"}`,
-///   bumps `mailboxes.jmap_email_state`, and emits `tag:<mailbox>` `state_change` notify
-///   so JMAP/IMAP QRESYNC clients observe rejected quarantine messages immediately.
-pub fn normalize_wave27_expected(action: &str, label: &str, doc: &mut Value) {
-    let apply_release_phase = |effects: &mut Value, phase: &str| {
-        if let Some(entries) = effects
-            .pointer_mut(&format!("/0/{phase}/mailboxes/0/journal"))
-            .and_then(Value::as_array_mut)
-        {
-            for row in entries {
-                if row["datatype"] == "email" && row["op"] == "resync" {
-                    row["op"] = json!("updated");
-                }
-            }
-        }
-    };
-    let apply_reject_phase = |effects: &mut Value, phase: &str, count: i64| {
-        if let Some(mb) = effects
-            .pointer_mut(&format!("/0/{phase}/mailboxes/0"))
-            .and_then(Value::as_object_mut)
-        {
-            mb.insert(
-                "journal".into(),
-                json!([{"datatype": "email", "n": count, "op": "destroyed"}]),
-            );
-            if let Some(st) = mb
-                .get_mut("state")
-                .and_then(Value::as_array_mut)
-                .and_then(|arr| arr.first_mut())
-                .and_then(Value::as_object_mut)
-            {
-                st.insert("email_state".into(), json!(count));
-            }
-        }
-    };
-    let is_obs = doc.get("observation").is_some();
-    let effects = if is_obs {
-        &mut doc["observation"]["effects"]
-    } else {
-        &mut doc["effects"]
-    };
-    let html_s = |v: &str| {
-        setjoin_mail_security::s(v)
-            .replace('<', "\\u003c")
-            .replace('>', "\\u003e")
-            .replace('&', "\\u0026")
-    };
-    match (action, label) {
-        ("user-list", _) if is_obs => {
-            let mut rows: Vec<&Spec> = SPECS.iter().filter(|s| s.mine).collect();
-            if label == "foreign" {
-                rows.clear();
-            }
-            let (limit, offset): (usize, usize) = match label {
-                "limit" => (1, 0),
-                "offset" => (1, 1),
-                _ => (50, 0),
-            };
-            let items: Vec<String> = rows
-                .into_iter()
-                .skip(offset)
-                .take(limit)
-                .map(|sp| {
-                    let mut obj = format!(
-                        "{{\"id\":\"<{}>\",\"messageId\":\"<msg-{}>\",\"subject\":{},\"fromAddr\":{},\"reason\":{}",
-                        sp.key,
-                        sp.key,
-                        html_s(sp.subject),
-                        html_s(sp.from),
-                        html_s(sp.reason),
-                    );
-                    if let Some(v) = sp.virus {
-                        obj.push_str(&format!(",\"virusName\":{}", html_s(v)));
-                    }
-                    obj.push_str(&format!(
-                        ",\"previewToken\":\"<value>\",\"quarantinedAt\":{}",
-                        html_s(sp.at),
-                    ));
-                    if sp.state == "released" {
-                        obj.push_str(",\"releasedAt\":\"2026-10-02T00:00:00Z\"");
-                    }
-                    if sp.state == "rejected" {
-                        obj.push_str(",\"rejectedAt\":\"2026-10-03T00:00:00Z\"");
-                    }
-                    obj.push_str(",\"sizeBytes\":10}");
-                    obj
-                })
-                .collect();
-            let body = format!("{{\"items\":[{}]}}\n", items.join(","));
-            doc["observation"]["response"]["body"] = json!(body);
-            doc["observation"]["response"]["headers"]["content-length"] =
-                json!([body.len().to_string()]);
-        }
-        ("admin-list", _) if is_obs && label != "denied" => {
-            let rows: Vec<&Spec> = SPECS
-                .iter()
-                .filter(|sp| match label {
-                    "scoped" => !sp.mine,
-                    "active" => sp.state == "active",
-                    "released" => sp.state == "released",
-                    "rejected" => sp.state == "rejected",
-                    "q-subject" => sp.subject.to_ascii_lowercase().contains("invoice"),
-                    "q-from" => sp.from.to_ascii_lowercase().contains("corp.test"),
-                    _ => true,
-                })
-                .collect();
-            let (limit, offset): (usize, usize) = match label {
-                "limit" => (1, 0),
-                "offset" => (1, 1),
-                _ => (50, 0),
-            };
-            let items: Vec<String> = rows
-                .into_iter()
-                .skip(offset)
-                .take(limit)
-                .map(|sp| {
-                    let (mb, who, recip) = if sp.mine {
-                        ("<mailbox-actor>", "<actor>", "mailsec1-actor@host-a.test")
-                    } else {
-                        ("<mailbox-other>", "<other>", "mailsec1-other@host-b.test")
-                    };
-                    let mut obj = format!(
-                        "{{\"id\":\"<{}>\",\"messageId\":\"<msg-{}>\",\"mailboxId\":\"{}\",\"subject\":{},\"fromAddr\":{},\"originalTag\":\"Inbox\",\"reason\":{},\"reasonType\":{}",
-                        sp.key,
-                        sp.key,
-                        mb,
-                        html_s(sp.subject),
-                        html_s(sp.from),
-                        html_s(sp.reason),
-                        html_s(sp.kind),
-                    );
-                    if let Some(v) = sp.virus {
-                        obj.push_str(&format!(",\"virusName\":{}", html_s(v)));
-                    }
-                    obj.push_str(&format!(
-                        ",\"previewToken\":\"<value>\",\"quarantinedAt\":{}",
-                        html_s(sp.at),
-                    ));
-                    if sp.state == "released" {
-                        obj.push_str(&format!(
-                            ",\"releasedAt\":\"2026-10-02T00:00:00Z\",\"releasedBy\":\"{who}\""
-                        ));
-                    }
-                    if sp.state == "rejected" {
-                        obj.push_str(&format!(
-                            ",\"rejectedAt\":\"2026-10-03T00:00:00Z\",\"rejectedBy\":\"{who}\""
-                        ));
-                    }
-                    obj.push_str(&format!(
-                        ",\"sizeBytes\":10,\"recipient\":{}}}",
-                        html_s(recip)
-                    ));
-                    obj
-                })
-                .collect();
-            let body = format!("{{\"items\":[{}]}}\n", items.join(","));
-            let chunked = body.len() > 2048;
-            doc["observation"]["response"]["body"] = json!(body);
-            doc["observation"]["response"]["headers"]["content-length"] =
-                json!([body.len().to_string()]);
-            if chunked {
-                doc["observation"]["response"]["headers"]["transfer-encoding"] = json!(["chunked"]);
-            }
-        }
-        ("admin-release" | "user-release", "success") => {
-            apply_release_phase(effects, "after");
-        }
-        ("admin-release" | "user-release", "repeat") => {
-            apply_release_phase(effects, "before");
-            apply_release_phase(effects, "after");
-        }
-        ("admin-reject", "success") | ("user-reject", "success") => {
-            apply_reject_phase(effects, "after", 1);
-            if is_obs {
-                if let Some(notify) = doc["observation"]["notify"].as_array_mut() {
-                    notify.push(json!({
-                        "channel": "tag:<mailbox-actor>",
-                        "payload": {"event": "state_change", "state": 1, "tag_id": null}
-                    }));
-                }
-            }
-        }
-        ("user-reject", "rejected-again") => {
-            // Wave 3C (#230): user reject enforces `rejected_at IS NULL`, so an already-
-            // rejected row answers 403 and leaves the row/message unchanged.
-            if let Some(after) = effects.pointer_mut("/0/after/quarantine/3") {
-                after["is_deleted"] = json!(false);
-                after["rejected_at"] = json!("2026-10-03T00:00:00+00:00");
-            }
-            if is_obs {
-                let body = "{\"type\":\"about:blank\",\"title\":\"Forbidden\",\"status\":403,\"detail\":\"not found or already processed\",\"instance\":\"\"}\n";
-                doc["observation"]["response"]["status"] = json!(403);
-                doc["observation"]["response"]["body"] = json!(body);
-                doc["observation"]["response"]["headers"]["content-type"] =
-                    json!(["application/problem+json"]);
-                doc["observation"]["response"]["headers"]["content-length"] =
-                    json!([body.len().to_string()]);
-            }
-        }
-        ("admin-reject", "repeat") => {
-            apply_reject_phase(effects, "before", 1);
-            apply_reject_phase(effects, "after", 1);
-        }
-        ("user-reject", "repeat") => {
-            // Wave 3C (#230): the first reject marks rejected_at and emits one destroyed
-            // journal/state_change; the second reject hits `rejected_at IS NULL` and
-            // answers 403 with no further mutation or notify.
-            apply_reject_phase(effects, "before", 1);
-            apply_reject_phase(effects, "after", 1);
-            if is_obs {
-                let body = "{\"type\":\"about:blank\",\"title\":\"Forbidden\",\"status\":403,\"detail\":\"not found or already processed\",\"instance\":\"\"}\n";
-                doc["observation"]["response"]["status"] = json!(403);
-                doc["observation"]["response"]["body"] = json!(body);
-                doc["observation"]["response"]["headers"]["content-type"] =
-                    json!(["application/problem+json"]);
-                doc["observation"]["response"]["headers"]["content-length"] =
-                    json!([body.len().to_string()]);
-            }
-        }
-        _ => {}
+pub fn expect(case: &Case<'_>, effects: &mut Effects) -> Result<Reply, BoxError> {
+    let (action, label) = (case.action, case.label);
+    if label == "denied" {
+        return Ok(case.denied(
+            effects,
+            match action {
+                "admin-list" | "admin-stats" => MAIL_READ,
+                "admin-preview" => "mail.export",
+                _ => "security.write",
+            },
+        ));
     }
+    if label == "ignored-query" {
+        return Ok(Reply::problem(400, "invalid URL encoding"));
+    }
+    if label == "bad-id" {
+        return Ok(Reply::problem(400, "invalid id"));
+    }
+    match action {
+        "user-count" => Ok(Reply::json(
+            200,
+            json!({"count":if label=="foreign"{0}else{2}}),
+        )),
+        "admin-stats" => Ok(Reply::json(
+            200,
+            if label == "scoped" {
+                json!({"active":1,"released":0,"rejected":0})
+            } else {
+                json!({"active":3,"released":1,"rejected":1})
+            },
+        )),
+        "admin-preview" if matches!(label, "missing" | "scoped") => {
+            Ok(Reply::problem(404, "not found"))
+        }
+        "admin-preview" => {
+            let spec = &SPECS[usize::from(label == "no-html")];
+            Ok(Reply::json(
+                200,
+                json!({"fromAddr":spec.from,"subject":spec.subject,
+                "html":spec.html.unwrap_or(""),"quarantinedAt":spec.at}),
+            ))
+        }
+        "user-list" | "admin-list" => list(case),
+        "user-release" | "user-reject" | "admin-release" | "admin-reject" => {
+            resolve(case, effects, 1)
+        }
+        _ => Err(format!("unknown quarantine action {action}").into()),
+    }
+}
+
+fn list(case: &Case<'_>) -> Result<Reply, BoxError> {
+    let admin = case.action == "admin-list";
+    let indices: &[usize] = match (admin, case.label) {
+        (false, "foreign") => &[],
+        (false, "success" | "clamp" | "bad-limit" | "negative-offset" | "zero-limit") => {
+            &[0, 1, 2, 3]
+        }
+        (
+            true,
+            "success" | "all" | "unknown-status" | "q-wild" | "bad-limit" | "negative-offset"
+            | "big-limit",
+        ) => &[0, 1, 2, 3, 4],
+        (true, "scoped") => &[4],
+        (true, "active") => &[0, 1, 4],
+        (true, "released") => &[2],
+        (true, "rejected") => &[3],
+        (true, "q-subject") | (_, "limit") => &[0],
+        (true, "q-from") | (_, "offset") => &[1],
+        (_, label) => return Err(format!("unknown quarantine list filter {label}").into()),
+    };
+    let mut items = Vec::new();
+    for &i in indices {
+        let spec = &SPECS[i];
+        let id = case.seed.vars[spec.key];
+        let stored = unique(&case.before["quarantine"], "id", &json!(id))?;
+        let mut item = json!({"id":id,"messageId":stored["message_id"],"subject":spec.subject,"fromAddr":spec.from,
+            "previewToken":stored["preview_token"],"reason":spec.reason,"quarantinedAt":spec.at,"sizeBytes":10});
+        if let Some(virus) = spec.virus {
+            item["virusName"] = json!(virus);
+        }
+        if admin {
+            let mb = unique(&case.before["mailboxes"], "id", &stored["mailbox_id"])?;
+            item["mailboxId"] = stored["mailbox_id"].clone();
+            item["recipient"] = mb["email"].clone();
+            item["reasonType"] = json!(spec.kind);
+            item["originalTag"] = json!("Inbox");
+        }
+        for state in ["released", "rejected"] {
+            if state == spec.state {
+                item[format!("{state}At")] = json!(utc(&stored[format!("{state}_at")])?);
+                if admin {
+                    item[format!("{state}By")] = json!(case.a.user);
+                }
+            }
+        }
+        items.push(item);
+    }
+    Ok(Reply::json(200, json!({"items":items})))
+}
+
+pub fn expect_extra_bump(case: &Case<'_>, effects: &mut Effects) -> Result<Reply, BoxError> {
+    resolve(case, effects, 2)
+}
+
+fn resolve(case: &Case<'_>, effects: &mut Effects, bumps: i64) -> Result<Reply, BoxError> {
+    let admin = case.action.starts_with("admin-");
+    let release = case.action.ends_with("-release");
+    effects.receipt = Some(if release {
+        "quarantine.release"
+    } else {
+        "quarantine.reject"
+    });
+    if matches!(
+        case.label,
+        "missing" | "already" | "rejected-again" | "foreign" | "scoped"
+    ) || (case.repeat && (release || !admin))
+    {
+        return Ok(if admin {
+            Reply::problem(404, "not found or already processed")
+        } else if release {
+            Reply::problem(403, "not found or already released")
+        } else {
+            Reply::problem(403, "not found or already processed")
+        });
+    }
+    let status = if release { "released" } else { "rejected" };
+    let id = json!(case.seed.vars["qa1"]);
+    let key = format!("{status}_at");
+    let stamp = case.generated(&unique(&case.after["quarantine"], "id", &id)?[&key])?;
+    let row = row_mut(&mut effects.rows["quarantine"], "id", &id)?;
+    row[&key] = stamp.clone();
+    row[format!("{status}_by")] = json!(case.a.user);
+    let message = row["message_id"].clone();
+    // An administrator can repeat a rejection after the hard delete. The status
+    // is refreshed, but there is no surviving message to destroy a second time.
+    if !case.repeat {
+        transition(case, effects, &message, &stamp, release, admin, bumps)?;
+    }
+    Ok(Reply::json(200, json!({"status":status})))
+}
+
+fn transition(
+    case: &Case<'_>,
+    effects: &mut Effects,
+    message: &Value,
+    time: &Value,
+    release: bool,
+    admin: bool,
+    bumps: i64,
+) -> Result<(), BoxError> {
+    let mailbox = case.a.mailbox;
+    let mb = row_mut(&mut effects.rows["mailboxes"], "id", &json!(mailbox))?;
+    let state = increment(mb, "jmap_email_state", bumps)?;
+    if release {
+        increment(mb, "jmap_tag_state", 1)?;
+    }
+    let modseq = state + 1;
+    let old = unique(&case.before["labels"], "message_id", message)?;
+    let tag = &old["tag_id"];
+    let uid = unique(&case.before["messages"], "id", message)?["imap_uid"].clone();
+    let removed = admin && !release;
+
+    let quarantine = row_mut(&mut effects.rows["tags"], "id", tag)?;
+    quarantine["imap_modseq"] = json!(modseq);
+    if release || removed {
+        increment(quarantine, "total_count", -1)?;
+        increment(quarantine, "unread_count", -1)?;
+        increment(quarantine, "size_bytes", -10)?;
+        increment(quarantine, "jmap_state", 1)?;
+        let ledger = effects.rows["ledger"]
+            .as_array_mut()
+            .ok_or("missing ledger")?;
+        let previous = ledger
+            .iter_mut()
+            .find(|r| r["tag_id"] == *tag && r["imap_uid"] == old["imap_uid"])
+            .ok_or("missing quarantine ledger entry")?;
+        previous["retired_at"] = time.clone();
+        previous["retired_modseq"] = json!(modseq);
+        previous["active"] = json!(false);
+    }
+
+    if removed {
+        effects.rows["messages"]
+            .as_array_mut()
+            .ok_or("messages")?
+            .retain(|r| r["id"] != *message);
+        effects.rows["labels"]
+            .as_array_mut()
+            .ok_or("labels")?
+            .retain(|r| r["message_id"] != *message);
+    } else {
+        let stored = row_mut(&mut effects.rows["messages"], "id", message)?;
+        stored["imap_modseq"] = json!(modseq);
+        if release {
+            stored["folder_id"] = json!(case.a.inbox);
+        } else {
+            stored["is_deleted"] = json!(true);
+        }
+        let label = row_mut(&mut effects.rows["labels"], "message_id", message)?;
+        label["imap_modseq"] = json!(modseq);
+    }
+    if release {
+        let inbox = row_mut(&mut effects.rows["tags"], "id", &json!(case.a.inbox))?;
+        increment(inbox, "total_count", 1)?;
+        increment(inbox, "unread_count", 1)?;
+        increment(inbox, "size_bytes", 10)?;
+        increment(inbox, "jmap_state", 1)?;
+        inbox["updated_at"] = time.clone();
+        inbox["imap_modseq"] = json!(modseq);
+        let allocated = increment(inbox, "imap_uid_next", 1)? - 1;
+        let label = row_mut(&mut effects.rows["labels"], "message_id", message)?;
+        label["tag_id"] = json!(case.a.inbox);
+        label["imap_uid"] = json!(allocated);
+        label["added_at"] = time.clone();
+        let ledger = effects.rows["ledger"]
+            .as_array_mut()
+            .ok_or("missing ledger")?;
+        ledger.push(json!({"tag_id":case.a.inbox,"imap_uid":allocated,"message_id":message,
+            "received_at":old["received_at"],"active":true,"allocated_at":time,"retired_at":null,"retired_modseq":null}));
+        ledger.sort_by_key(|r| (r["tag_id"].as_i64(), r["imap_uid"].as_i64()));
+    }
+    let journal = effects.rows["journal"].as_array_mut().ok_or("journal")?;
+    journal.push(
+        json!({"mailbox_id":mailbox,"datatype":"email","state_seq":state,"entity_id":message,
+        "op":if release {"updated"} else {"destroyed"},"created_at":time,"collection_id":tag,
+        "imap_uid":uid,"resource_uid":null}),
+    );
+    journal.sort_by_key(|r| {
+        (
+            r["mailbox_id"].as_i64(),
+            r["datatype"].to_string(),
+            r["state_seq"].as_i64(),
+            r["entity_id"].as_i64(),
+        )
+    });
+    effects.notify(
+        &format!("tag:{mailbox}"),
+        json!({"event":"state_change","tag_id":release.then_some(tag),"state":state}),
+    );
+    effects.notify("sync", json!(format!("mailbox:{mailbox}:0:Email")));
+    Ok(())
 }

@@ -1,7 +1,6 @@
 //! F06 slice `trace`: HTTP side of the admin trace list, CSV export, timeline
 //! and user trace routes (#684).
 
-use setjoin_http_wire::response::status_problem;
 use super::{chunked_json_response, segment, Action, Body, RequestContext};
 use crate::received::{self, Identity};
 use crate::trace as db;
@@ -9,6 +8,7 @@ use hyper::{Request, Response};
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory};
 use setjoin_authz::Authorized;
 use setjoin_http_wire::query::{query_param, query_param_bytes, unescape_percent};
+use setjoin_http_wire::response::status_problem;
 
 pub const DEFAULT_JMAP_BASE: &str = "http://127.0.0.1/jmap/download";
 
@@ -261,16 +261,20 @@ pub async fn handle(
                 Ok(None) => return status_problem(404, "email not found", c.scheme, id),
                 Err(_) => return db_error(),
             };
-            if db::is_sent(factory, &cap, &om).await {
-                return reply(
-                    db::outbound(factory, &cap, &om, &config.jmap_base).await,
-                    200,
-                );
+            match db::is_sent(factory, &cap, &om).await {
+                Ok(true) => {
+                    return match db::outbound(factory, &cap, &om, &config.jmap_base).await {
+                        Ok(body) => reply(body, 200),
+                        Err(_) => db_error(),
+                    }
+                }
+                Ok(false) => {}
+                Err(_) => return db_error(),
             }
             let url = db::download_url(&config.jmap_base, &om);
             match fetch_header_bytes(config, &r, &url).await {
                 Some(raw) => reply(
-                    received::parse_trace(&raw, identity).unwrap_or_default(),
+                    received::parse_trace(&raw, identity).unwrap_or_else(received::empty_trace),
                     200,
                 ),
                 None => reply(received::empty_trace(), 200),

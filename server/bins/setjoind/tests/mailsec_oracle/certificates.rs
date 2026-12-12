@@ -1,4 +1,4 @@
-//! Published input bytes for the strict Go X.509 parsing profile (#468).
+//! Public certificate inputs for the strict X.509 parsing profile (#468).
 use serde::Deserialize;
 use std::path::PathBuf;
 #[derive(Deserialize)]
@@ -27,7 +27,7 @@ pub fn pem(name: &str) -> String {
     assert_eq!(
         format!("{:x}", Sha256::digest(&parsed.contents)),
         case.sha256,
-        "fixture changed after Go recording"
+        "unexpected certificate fixture digest"
     );
     pem
 }

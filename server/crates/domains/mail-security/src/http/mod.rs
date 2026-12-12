@@ -604,7 +604,10 @@ pub async fn handle(
                 Err(_) => status_problem(500, "database error", c.scheme, &id),
             }
         }
-        Action::QuarantineUserCount => reply(quarantine_db::user_count(factory, &user).await, 200),
+        Action::QuarantineUserCount => match quarantine_db::user_count(factory, &user).await {
+            Ok(body) => reply(body, 200),
+            Err(_) => status_problem(500, "database error", c.scheme, &id),
+        },
         Action::QuarantineUserRelease | Action::QuarantineUserReject => {
             let reject = what == Action::QuarantineUserReject;
             let Some(target) = parse_id(&segment(&path, 3)) else {
@@ -662,7 +665,10 @@ pub async fn handle(
             let Some(admin) = admin_proof.as_ref() else {
                 return status_problem(403, "Forbidden", c.scheme, &id);
             };
-            reply(quarantine_db::admin_stats(factory, admin).await, 200)
+            match quarantine_db::admin_stats(factory, admin).await {
+                Ok(body) => reply(body, 200),
+                Err(_) => status_problem(500, "database error", c.scheme, &id),
+            }
         }
         Action::QuarantineAdminPreview => {
             let Some(admin) = admin_proof.as_ref() else {

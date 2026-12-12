@@ -1,4 +1,4 @@
-//! F06 slice `dmarc`: frozen-Go oracle replayed without a Go upstream.
+//! F06 slice `dmarc`: live HTTP and database behavior.
 use crate::common;
 use crate::mailsec_oracle;
 macro_rules! case {
@@ -15,7 +15,6 @@ case!(live_empty, "live", "empty");
 case!(live_denied, "live", "denied");
 case!(live_scoped, "live", "scoped");
 case!(live_ignored_query, "live", "ignored-query");
-case!(live_status_mutant, "live", "success-status-mutant");
 
 case!(failures_success, "failures", "success");
 case!(failures_empty, "failures", "empty");
@@ -26,14 +25,12 @@ case!(failures_bad_limit, "failures", "bad-limit");
 case!(failures_big_limit, "failures", "big-limit");
 case!(failures_zero_limit, "failures", "zero-limit");
 case!(failures_negative_limit, "failures", "negative-limit");
-case!(failures_status_mutant, "failures", "success-status-mutant");
 
 case!(trend_success, "trend", "success");
 case!(trend_empty, "trend", "empty");
 case!(trend_denied, "trend", "denied");
 case!(trend_scoped, "trend", "scoped");
 case!(trend_ignored_query, "trend", "ignored-query");
-case!(trend_status_mutant, "trend", "success-status-mutant");
 
 case!(auth_log_success, "auth-log", "success");
 case!(auth_log_empty, "auth-log", "empty");
@@ -52,7 +49,6 @@ case!(auth_log_bad_limit, "auth-log", "bad-limit");
 case!(auth_log_negative_limit, "auth-log", "negative-limit");
 case!(auth_log_combined, "auth-log", "combined");
 case!(auth_log_no_match, "auth-log", "no-match");
-case!(auth_log_status_mutant, "auth-log", "success-status-mutant");
 
 /// Regression for #245: rows written by `RecordDMARCResult` have `begin_time = today 00:00Z`
 /// and `end_time = tomorrow 00:00Z`, and MUST be counted by `GET /admin/dmarc/live`
@@ -193,4 +189,14 @@ async fn live_counts_todays_active_record_dmarc_result_window() -> Result<(), co
         .await?;
     fixture::remove(&owner, &a).await?;
     result
+}
+
+#[tokio::test]
+async fn live_requires_complete_read() -> Result<(), common::BoxError> {
+    mailsec_oracle::run("dmarc", "live", "success", Some("read-lock")).await
+}
+
+#[tokio::test]
+async fn trend_requires_complete_read() -> Result<(), common::BoxError> {
+    mailsec_oracle::run("dmarc", "trend", "success", Some("read-lock")).await
 }
