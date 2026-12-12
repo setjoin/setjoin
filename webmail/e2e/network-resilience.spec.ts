@@ -87,12 +87,12 @@ async function destroyTasksViaApi(
   });
   expect(res.status()).toBe(200);
   const body = (await res.json()) as {
-    methodResponses?: Array<[string, { destroyed?: string[] }]>;
+    methodResponses?: Array<[string, { destroyed?: number[] }]>;
   };
   const destroyed = body.methodResponses?.[0]?.[1]?.destroyed ?? [];
-  for (const id of ids) {
-    expect(destroyed).toContain(id);
-  }
+  // Task/set returns created IDs as strings and destroyed IDs as integers.
+  expect(destroyed.every(Number.isSafeInteger)).toBe(true);
+  expect(destroyed.map(String).sort()).toEqual([...ids].sort());
 }
 
 async function submitComposeAndExpect401Recovery(
@@ -122,6 +122,9 @@ async function submitComposeAndExpect401Recovery(
       req.method() === 'POST' &&
       (req.postData() ?? '').includes('Email/set')
     ) {
+      // Model browser expiry in this context. Server logout is a different
+      // transition and can sign out other sessions using the worker fixture.
+      await page.context().clearCookies();
       intercepted = true;
       await route.fulfill({
         status: 401,
@@ -141,12 +144,13 @@ async function submitComposeAndExpect401Recovery(
       url.searchParams.get('reason') === 'session_expired',
     { timeout: 15000 },
   );
-  await page.unroute(isJmapUrl, handler);
-
   expect(intercepted).toBe(true);
+  // Keep routing stable while Chromium loads the login page's JS modules.
+  // The URL changes before those requests have completed.
   await expect(page.locator('.sj-session-expired-banner')).toBeVisible({
     timeout: 10000,
   });
+  await page.unroute(isJmapUrl, handler);
   const stored = await page.evaluate(() =>
     sessionStorage.getItem('sj-401-draft-recovery'),
   );
@@ -297,9 +301,9 @@ test.describe('Network resilience @user-parallel', () => {
     expect(postCount).toBe(1);
 
     releaseMutation();
+    const ack = await ackPromise;
     await page.unroute(isJmapUrl, slowHandler);
-
-    createdTaskIds.push(await extractCreatedTaskId(await ackPromise));
+    createdTaskIds.push(await extractCreatedTaskId(ack));
 
     expect(postCount).toBe(1);
     await expect(dialog).toBeHidden({ timeout: 10000 });
@@ -308,69 +312,74 @@ test.describe('Network resilience @user-parallel', () => {
     });
   });
 
-  test('mid-compose 401 captures draft for same-user restore and purges for a different user', async ({
-    page,
-    workerUser,
-    allowExpectedErrors,
-  }) => {
-    allowExpectedErrors({
-      reason:
-        'Test intercepts POST /jmap with HTTP 401 to verify 401 draft recovery across same-user and cross-user logins',
-      http: { status: 401, method: 'POST', url: /\/jmap$/ },
+  test.describe(() => {
+    // Start from a fresh browser so the session expiry belongs to this case.
+    test.use({ storageState: { cookies: [], origins: [] } });
+
+    test('mid-compose 401 captures draft for same-user restore and purges for a different user', async ({
+      page,
+      workerUser,
+      allowExpectedErrors,
+    }) => {
+      allowExpectedErrors({
+        reason:
+          'Test intercepts POST /jmap with HTTP 401 to verify 401 draft recovery across same-user and cross-user logins',
+        http: { status: 401, method: 'POST', url: /\/jmap$/ },
+      });
+
+      const ts = Date.now();
+      const draftTo = TEST_USERS.bob.email;
+      const draftSubject = `E2E 401 recovery ${workerUser.index}-${ts}`;
+      const draftBody = `Recovered body ${workerUser.index}-${ts}`;
+
+      await loginAs(page, workerUser.email, workerUser.password);
+      await submitComposeAndExpect401Recovery(
+        page,
+        draftTo,
+        draftSubject,
+        draftBody,
+      );
+
+      await signInViaForm(page, workerUser.email, workerUser.password);
+
+      const recoveryBanner = page.getByTestId('draft-recovery-banner');
+      await expect(recoveryBanner).toBeVisible({ timeout: 10000 });
+      await recoveryBanner
+        .getByRole('button', { name: 'Restore', exact: true })
+        .click();
+
+      const restoredCompose = page.getByTestId('compose-screen');
+      await expect(restoredCompose).toBeVisible({ timeout: 10000 });
+      await expect(
+        restoredCompose.getByRole('combobox', { name: 'To' }),
+      ).toHaveValue(draftTo);
+      await expect(
+        restoredCompose.getByRole('textbox', { name: 'Subject' }),
+      ).toHaveValue(draftSubject);
+      await expect(restoredCompose.locator('.ProseMirror')).toContainText(
+        draftBody,
+      );
+
+      await restoredCompose.getByRole('button', { name: 'Close' }).click();
+      await expect(restoredCompose).toBeHidden({ timeout: 10000 });
+
+      const freshTo = TEST_USERS.alice.email;
+      const freshSubject = `E2E 401 cross-user ${workerUser.index}-${ts}`;
+      const freshBody = `Cross-user secret draft ${workerUser.index}-${ts}`;
+      await submitComposeAndExpect401Recovery(
+        page,
+        freshTo,
+        freshSubject,
+        freshBody,
+      );
+
+      await signInViaForm(page, TEST_USERS.bob.email, TEST_USERS.bob.password);
+      await expect(page.getByTestId('draft-recovery-banner')).toHaveCount(0);
+      await expect
+        .poll(() =>
+          page.evaluate(() => sessionStorage.getItem('sj-401-draft-recovery')),
+        )
+        .toBeNull();
     });
-
-    const ts = Date.now();
-    const draftTo = TEST_USERS.bob.email;
-    const draftSubject = `E2E 401 recovery ${workerUser.index}-${ts}`;
-    const draftBody = `Recovered body ${workerUser.index}-${ts}`;
-
-    await loginAs(page, workerUser.email, workerUser.password);
-    await submitComposeAndExpect401Recovery(
-      page,
-      draftTo,
-      draftSubject,
-      draftBody,
-    );
-
-    await signInViaForm(page, workerUser.email, workerUser.password);
-
-    const recoveryBanner = page.getByTestId('draft-recovery-banner');
-    await expect(recoveryBanner).toBeVisible({ timeout: 10000 });
-    await recoveryBanner
-      .getByRole('button', { name: 'Restore', exact: true })
-      .click();
-
-    const restoredCompose = page.getByTestId('compose-screen');
-    await expect(restoredCompose).toBeVisible({ timeout: 10000 });
-    await expect(
-      restoredCompose.getByRole('combobox', { name: 'To' }),
-    ).toHaveValue(draftTo);
-    await expect(
-      restoredCompose.getByRole('textbox', { name: 'Subject' }),
-    ).toHaveValue(draftSubject);
-    await expect(restoredCompose.locator('.ProseMirror')).toContainText(
-      draftBody,
-    );
-
-    await restoredCompose.getByRole('button', { name: 'Close' }).click();
-    await expect(restoredCompose).toBeHidden({ timeout: 10000 });
-
-    const freshTo = TEST_USERS.alice.email;
-    const freshSubject = `E2E 401 cross-user ${workerUser.index}-${ts}`;
-    const freshBody = `Cross-user secret draft ${workerUser.index}-${ts}`;
-    await submitComposeAndExpect401Recovery(
-      page,
-      freshTo,
-      freshSubject,
-      freshBody,
-    );
-
-    await signInViaForm(page, TEST_USERS.bob.email, TEST_USERS.bob.password);
-    await expect(page.getByTestId('draft-recovery-banner')).toHaveCount(0);
-    await expect
-      .poll(() =>
-        page.evaluate(() => sessionStorage.getItem('sj-401-draft-recovery')),
-      )
-      .toBeNull();
   });
 });

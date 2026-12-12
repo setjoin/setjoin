@@ -46,6 +46,11 @@ MAILCTL_BIN="${INSTANCE_DIR}/mailctl"
 UPDATER_BIN="${INSTANCE_DIR}/setjoin-updater"
 LIVEKIT_CONTAINER="setjoin-e2e-livekit-${GATEWAY_PORT}"
 LIVEKIT_MODE="${E2E_MEET_LIVE:-0}"
+if [ "${E2E_BROWSER_COMPLETE:-0}" = "1" ]; then
+    # The ordinary matrix exercises the Meet page with its feature switch
+    # enabled only by the owning test. Guest admission stays off.
+    LIVEKIT_MODE=1
+fi
 GATEWAY_LIVEKIT_API_KEY=""
 GATEWAY_LIVEKIT_API_SECRET=""
 GATEWAY_LIVEKIT_URL=""
@@ -96,7 +101,7 @@ fi
 # After signalling, POLL each port until the OS actually releases it rather than
 # guessing with a fixed sleep — and fail loud if a NON-e2e process squats the port.
 if [ "$LIVEKIT_MODE" = "1" ]; then
-    command -v docker >/dev/null 2>&1 || { echo "ERROR: E2E_MEET_LIVE=1 requires Docker"; exit 1; }
+    command -v docker >/dev/null 2>&1 || { echo "ERROR: The complete browser and live Meet stacks require Docker"; exit 1; }
     if docker container inspect "$LIVEKIT_CONTAINER" >/dev/null 2>&1; then
         echo "ERROR: LiveKit container name already in use: $LIVEKIT_CONTAINER" >&2
         exit 1
@@ -257,7 +262,7 @@ else
     psql -d "$DB_NAME" -v ON_ERROR_STOP=1 -f "$E2E_DIR/fixtures/seed.sql" >/dev/null
     echo "[e2e] Seed: OK"
 fi
-if [ "$LIVEKIT_MODE" = "1" ]; then
+if [ "${E2E_MEET_LIVE:-0}" = "1" ]; then
     # Only the disposable live-SFU fixture exercises public guest admission.
     psql -d "$DB_NAME" -v ON_ERROR_STOP=1 -q <<'SQL'
 DO $$
@@ -394,6 +399,9 @@ run_host() {
         export S3_BUCKET="mailblobs"
         export S3_SECURE="false"
         export SETJOIN_CONTROL_SOCKET="$CONTROL_SOCKET"
+        if [ "${E2E_BROWSER_COMPLETE:-0}" = "1" ]; then
+            export RUST_WORKERS_ON=email-address-policy-jobs,migration-runner,calendar-subscription-sync
+        fi
         export GATEWAY_LISTEN="127.0.0.1:${GATEWAY_PORT}"
         export GATEWAY_TRUSTED_PROXIES="127.0.0.1"
         export LISTEN_ADDR=":${GATEWAY_PORT}"

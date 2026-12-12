@@ -37,25 +37,41 @@
 	let showManual = $state(false);
 	let discoverTimeout: ReturnType<typeof setTimeout> | null = null;
 
+	let discovery: AbortController | null = null;
+
+	function cancelDiscovery() {
+		if (discoverTimeout !== null) clearTimeout(discoverTimeout);
+		discoverTimeout = null;
+		discovery?.abort();
+		discovery = null;
+	}
+
 	async function discoverServer(mail: string) {
+		discoverTimeout = null;
 		const domain = mail.split('@')[1];
 		if (!domain) return;
+		const request = new AbortController();
+		discovery = request;
 		try {
 			const data = await typedFetch<{ url: string; login_field?: 'email' | 'upn'; login_domain_hint?: string }>(
 				`/api/discover?domain=${encodeURIComponent(domain)}`,
-				{ loginRedirect: null }
+				{ loginRedirect: null, signal: request.signal }
 			);
+			if (request.signal.aborted) return;
 			discoveredServer = data.url;
 			serverURL = data.url;
 			loginField = data.login_field || 'email';
 			loginDomainHint = data.login_domain_hint || '';
 		} catch { /* discovery failed — user can enter server manually */ }
+		finally {
+			if (discovery === request) discovery = null;
+		}
 	}
 
 	function onEmailInput(value: string) {
 		email = value;
 		discoveredServer = '';
-		if (discoverTimeout) clearTimeout(discoverTimeout);
+		cancelDiscovery();
 		if (value.includes('@')) {
 			discoverTimeout = setTimeout(() => discoverServer(value), 500);
 		}
@@ -148,6 +164,7 @@
 	let countdownTimer: ReturnType<typeof setInterval> | null = null;
 
 	onDestroy(() => {
+		cancelDiscovery();
 		if (countdownTimer) clearInterval(countdownTimer);
 	});
 
@@ -165,6 +182,7 @@
 
 	async function handleSubmit(e: SubmitEvent) {
 		e.preventDefault();
+		cancelDiscovery();
 		// The TOTP step lives inside the same <form>; an Enter-key submit there
 		// must verify the code, not re-run the password flow.
 		if (mfaEnrollmentRequired) {

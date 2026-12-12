@@ -1,13 +1,15 @@
 import { test, expect } from './fixtures/test';
 
 test('plain browser shows NO offline controls (online-only)', async ({ page }) => {
-	await page.goto('/mail/inbox');
+	await page.goto('/inbox');
+	await expect(page.getByRole('button', { name: 'Compose' })).toBeVisible();
 	// No native db bridge in a plain browser -> the affordance never renders.
 	await expect(page.getByTestId('work-offline-toggle')).toHaveCount(0);
 });
 
 test('plain browser shows NO unlock gate (online-only)', async ({ page }) => {
-	await page.goto('/mail/inbox');
+	await page.goto('/inbox');
+	await expect(page.getByRole('button', { name: 'Compose' })).toBeVisible();
 	// needsUnlock is false on a browser -> BiometricUnlock never gates the pane.
 	await expect(page.getByRole('dialog', { name: /unlock your offline mail/i })).toHaveCount(0);
 });

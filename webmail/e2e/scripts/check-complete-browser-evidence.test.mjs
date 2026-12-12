@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -135,4 +137,62 @@ test('mutant: a skipped dedicated-phase case is rejected even when its report is
     () => run(data, { ca: skipped }),
     /ca phase unexpectedly skipped tests/,
   );
+});
+
+// Exercise the entry point without spawning services. The Playwright adapter
+// records the phase, publishes one report and returns a controlled exit code.
+test('browser-complete retains all six fresh reports and a failure from any phase', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'browser-evidence-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const put = (name, content) => {
+    const file = path.join(root, name);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, content, { mode: 0o700 });
+    return file;
+  };
+  const source = fileURLToPath(new URL('../../../scripts/dev/e2e-browser-complete.sh', import.meta.url));
+  const command = put('scripts/dev/e2e-browser-complete.sh', fs.readFileSync(source));
+  put('bin/curl', '#!/usr/bin/env bash\nexit 0\n');
+  put('webmail/e2e/scripts/start-test-stack.sh', 'echo "stack $E2E_BROWSER_COMPLETE $E2E_MEET_LIVE" >> "$LOG"\nexec sleep 20\n');
+  const record = [
+    'name=$(basename "$PLAYWRIGHT_JSON_OUTPUT_FILE" .json)',
+    'echo "$name" >> "$LOG"',
+    'if [[ "$name" != "$OMIT" ]]; then echo "{}" > "$PLAYWRIGHT_JSON_OUTPUT_FILE"; fi',
+    'if [[ "$name" == "$FAIL" ]]; then exit 7; fi',
+    'test "$E2E_DB_DSN" = "user=mail host=127.0.0.1 port=15473 dbname=matrix_e2e sslmode=disable" || exit 9',
+    'if [[ "$name" == meet ]]; then test "$MEET_LIVE_UI_DSN" = "$E2E_DB_DSN" || exit 10; fi',
+    'exit 0',
+  ].join('\n');
+  put('scripts/ci/playwright-supported.sh', record);
+  put('scripts/dev/e2e-onboarding.sh', record);
+  put('webmail/e2e/scripts/check-complete-browser-evidence.mjs', [
+    'import fs from "node:fs";',
+    'fs.appendFileSync(process.env.LOG, "verify\\n");',
+    'if (process.argv.slice(2, 8).some(p => !fs.existsSync(p))) process.exit(11);',
+  ].join('\n'));
+  const log = path.join(root, 'log');
+  const run = (fail = '', omit = '') => {
+    fs.writeFileSync(log, '');
+    const result = spawnSync('bash', [command], {
+      encoding: 'utf8', timeout: 15000,
+      env: {
+        PATH: path.join(root, 'bin') + path.delimiter + process.env.PATH,
+        LOG: log, FAIL: fail, OMIT: omit,
+        E2E_DB_NAME: 'matrix_e2e', E2E_PGPORT: '15473', E2E_PGUSER: 'mail',
+        E2E_DB_DSN: 'stale', MEET_LIVE_UI_DSN: 'stale',
+      },
+    });
+    assert.ifError(result.error);
+    const events = fs.readFileSync(log, 'utf8').trim().split('\n');
+    assert.deepEqual(events.filter(line => !line.startsWith('stack ')),
+      ['main', 'user-parallel', 'ca', 'csp', 'onboarding', 'meet', 'verify']);
+    assert.deepEqual(events.filter(line => line.startsWith('stack ')), ['stack 1 0', 'stack 0 1']);
+    assert.equal(result.status === 0, !fail && !omit);
+    assert.equal(result.stdout.includes('browser-complete] PASS'), !fail && !omit);
+  };
+  run();
+  run('main');
+  run('csp');
+  run('onboarding');
+  run('', 'ca'); // the previous report must not count as fresh evidence
 });

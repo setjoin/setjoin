@@ -19,6 +19,7 @@
 	import { formatBytes } from '$lib/utils/display';
 	import { renderEmailBodyHTML, hasRemoteImages } from '$lib/sanitize';
 	import { splitQuotedHTML, splitQuotedText } from '$lib/mail/quoteSplit';
+	import { prepareInlineBody } from '$lib/mail/inlineBody';
 	import { imageTrust } from '$lib/stores/imageTrust.svelte';
 	import { isMonoBody } from '$lib/stores/inboxModel';
 	import { addressBooks, loadAddressBooks } from '$lib/stores/contacts';
@@ -267,9 +268,22 @@
 	const hasQuoted = $derived(
 		htmlMode && sanitizedHTML ? htmlSplit.quoted !== null : textSplit.quoted !== null,
 	);
-	const displayHTML = $derived(
+	const visibleHTML = $derived(
 		email.bodyHTML ? (htmlSplit.quoted !== null && !showQuoted ? htmlSplit.main : sanitizedHTML) : '',
 	);
+	const body = $derived(prepareInlineBody(htmlMode ? visibleHTML : '', email.inlineImages));
+	let loaded = $state.raw<{ body: typeof body; html: string } | null>(null);
+	const displayHTML = $derived(loaded?.body === body ? loaded.html : body.html);
+	$effect(() => {
+		const current = body;
+		loaded = null;
+		if (!current.resolve) return;
+		const controller = new AbortController();
+		void current.resolve(controller.signal).then(html => {
+			if (!controller.signal.aborted) loaded = { body: current, html };
+		});
+		return () => controller.abort();
+	});
 	const displayText = $derived(
 		textSplit.quoted !== null && !showQuoted ? textSplit.main : (email.bodyText || email.preview || ''),
 	);

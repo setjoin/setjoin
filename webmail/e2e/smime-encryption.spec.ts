@@ -20,6 +20,7 @@ const SESSION = {
   primaryAccounts: { 'urn:ietf:params:jmap:mail': ACCOUNT },
   username: 'alice@test.local',
   capabilities: {},
+  effectiveCapabilities: { apps: { mail: true }, features: {} },
 };
 
 const MAILBOXES = [

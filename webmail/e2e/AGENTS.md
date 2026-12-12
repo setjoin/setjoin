@@ -4,7 +4,8 @@ Owns Playwright specs/fixtures/helpers. New specs import `test`/`expect` from `.
 
 ## DOX sections
 
-- [Stack](DOX.md#stack)
+- [Stack and phase evidence](DOX.md#stack)
+- [Browser coverage details](DOX.md#browser-coverage-details)
 - [CI posture & graduation criteria](DOX.md#ci-posture--graduation-criteria)
 - [Project routing — tags, not skips](DOX.md#project-routing--tags-not-skips)
 - [Seeded fixtures (fixtures/seed.sql)](DOX.md#seeded-fixtures-fixturesseedsql)

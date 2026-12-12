@@ -61,8 +61,9 @@ Reports and logs live under `webmail/test-results/browser-complete/`.
 | Network resilience | `network-resilience.spec.ts` (`@user-parallel`): mid-save `internetdisconnected` drop + input preservation + retry/reload persistence, slow-network deferred-Promise duplicate-submit locking (single POST), mid-compose `401` session expiration redirect + same-user `sj-401-draft-recovery` restore + cross-user purge |
 
 `admin-route-matrix.spec.ts` derives its cases from the canonical admin console
-catalog and opens every registered admin route (52 at the current catalog
-version). Each case requires a visible heading, the canonical URL, no unexpected
+catalog and opens every registered admin route. DMARC, MAM, Terms, Drive
+and System require HTTP 200 and rendered data or an explicit empty state.
+Each case requires a visible heading, the canonical URL, no unexpected
 HTTP failure, and no unexpected console error. Default-stack dependencies and
 OFF-gated surfaces are accepted only through an exact endpoint/status/visible-
 state ledger in that spec; a generic 404/503 allow-list is not sufficient. This
