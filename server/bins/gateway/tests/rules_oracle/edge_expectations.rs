@@ -23,6 +23,17 @@ pub fn apply(
     observed: &mut Value,
 ) -> Result<(), BoxError> {
     let expected = &mut expected["observation"];
+    // These frozen cases configure or enqueue rules without applying them.
+    // Compare the entire live row, including all three V322 defaults.
+    for phase in ["before", "after"] {
+        if let Some(rules) = expected["effects"][0][phase]["rules"].as_array_mut() {
+            for rule in rules {
+                rule["match_count"] = json!(0);
+                rule["last_matched_at"] = Value::Null;
+                rule["rescue_count"] = json!(0);
+            }
+        }
+    }
     let original_status = expected["response"]["status"]
         .as_u64()
         .ok_or("frozen HTTP status")? as u16;

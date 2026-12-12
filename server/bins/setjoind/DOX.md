@@ -20,6 +20,12 @@
 
 ## Verification
 
+In `suite_misc`, `rule_rescue` starts the HTTP and auth subsystems against real app and worker credentials. It checks two mailboxes, simultaneous Inbox returns, expired evidence, a submitted reply and scoped sender replay. `workers_standalone` requires a finished sweep and cleanup of expired evidence in an idle mailbox.
+
+`agent_access::agent_write_local_and_audit_attribution_end_to_end` selects a
+reply parent over MCP and proves the REST draft endpoint preserves it on an
+unrelated edit and detaches it on explicit clear.
+
 - `cargo test --manifest-path server/Cargo.toml -p setjoind -- --test-threads=1`
 - `cargo test --manifest-path server/Cargo.toml -p setjoind --test shims -- --test-threads=1`
 - `python3 scripts/guards/check-rust-family-isolation.py`

@@ -1412,6 +1412,7 @@ The account-slot argument every reducer receives is ALWAYS a **mailbox id** (the
 - Rule templates with visibility control; test endpoint
 - `/admin/rules`, `/admin/rule-templates`; `user/rules.go`
 - End-user own-rule CRUD at `/settings/rules*` (`user/user_rules.go`, non-transport, own-mailbox-scoped)
+- **Rule rescue (#767).** Inbound delivery and sweeps record personal rule applications. A qualifying Inbox return or accepted user reply protects the message and sender in replay for the rest of the 168-hour window. See the [SQL contract](../sql/DOX.md#rule-attribution-and-rescue).
 - **Apply rule retroactively (#834).** `POST /settings/rules/{id}/apply` accepts a `90d`, `1y` or `all` window and returns 202 with a sweep handle. `GET /settings/rules/apply/{actionId}` reports progress and the initial message estimate. The WorkQueue consumer evaluates at most 200 messages per transaction and 5,000 per sweep. Organize-only execution suppresses forwarding rules and send-time actions. The scheduled-action dispatcher handles outstanding pre-V321 sweeps. See the [rules contract](crates/domains/rules/DOX.md).
 
 **DNS wizard**
@@ -1586,7 +1587,7 @@ DOX and `docs/guides/WEBMAIL_PERFORMANCE_VERIFICATION.md`.
 
 - All rules from root `AGENTS.md` apply here (DB security, PL/pgSQL conventions, webmail gates).
 - Server-side Rust code, HTTP/protocol handlers, and background workers live under `server/` (see `server/AGENTS.md` and `server/bins/gateway/DOX.md`).
-- When adding a reducer, update `sql/reducers/README.md` and the relevant pgTAP tests. Add a forward migration only for schema or seed changes; reducer-body updates are not migrations.
+- When adding a reducer, update `sql/reducers/README.md` and the relevant pgTAP tests. Ship schema, seed and changed reducer bodies through forward migrations for `mailctl schema apply`.
 - Edge contract drift and route coverage ratchet guards consume `contracts/edge/openapi/edge.v1.yaml` and `server/bins/gateway/route-inventory.json` (`scripts/guards/check-edge-contract-drift.sh`, `scripts/guards/check-edge-contract-ratchet.sh`); gateway route inventory goldens live in `server/bins/gateway/data/route_inventory.golden`.
 - The expected database-schema version is **derived** from the embedded `V<NNN>__*.sql` files in `sql/dbschema/` via `server/crates/schema/` — adding a `V<NNN>__*.sql` bumps it automatically, with no manual constant to increment.
 
@@ -1635,7 +1636,7 @@ Moved verbatim from `server/AGENTS.md` to keep the hot rail concise while preser
 
 - `Cargo.toml` — workspace (resolver 2, edition 2021, `rust-version` 1.97.1):
   - `bins/gateway` (Cargo package `setjoin-gateway`, binary `setjoin-server`, #220/#142, [ARCH-027](../docs/adr/ARCH-027-rust-front-door-gateway.md), [ARCH-031](../docs/adr/ARCH-031-go-is-deleted.md))
-    — Canonical Rust server front door and protocol/HTTP host (systemd unit `setjoin-gateway.service` unchanged): [contract](bins/gateway/DOX.md). Native route dispatch, auth upstream (`setjoin-auth`), protocols (HTTP/h2c/HTTPS, JMAP, IMAP, SMTP, CalDAV, CardDAV, LDAP, Federation), and background workers (built-in ACME and Go ticket rotation retired in `#560`).
+    — Canonical Rust server front door and protocol/HTTP host (systemd unit `setjoin-gateway.service` unchanged): [contract](bins/gateway/DOX.md). Native route dispatch, auth upstream (`setjoin-auth`), protocols (HTTP/h2c/HTTPS, JMAP, IMAP, SMTP, CalDAV, CardDAV, LDAP, Federation), and background workers including rule attribution cleanup (built-in ACME and Go ticket rotation retired in `#560`).
   - `bins/asrbot` (`setjoin-asrbot`, #356) — Rust `asrbotd`, the Meet captions room bot: [contract](bins/asrbot/DOX.md).
   - `crates/authz` (`setjoin-authz`) — shared `authorize` chain; [contract](crates/authz/DOX.md#shared-authorize-chain-moved-verbatim-from-server-rustagentsmd-385).
   - `crates/contracts` (`setjoin-contracts`) — typed command/authority
@@ -1645,7 +1646,7 @@ Moved verbatim from `server/AGENTS.md` to keep the hot rail concise while preser
   - `crates/db` (`setjoin-db`) — pure transaction-lifecycle model
     (`recover(CommitObservation)`). No database driver is linked here.
   - `crates/domains/blobs` (`setjoin-blobs`, #265) — F16 HTTP, S3, recovery, retention and supervised cleanup; read [DOX.md](crates/domains/blobs/DOX.md).
-  - `crates/domains/jmap` (`setjoin-jmap`, #214/#316) — F18 mail and mailbox methods on `setjoin-pg`; [contract](crates/domains/jmap/DOX.md).
+  - `crates/domains/jmap` (`setjoin-jmap`, #214/#316) — F18 mail and mailbox methods including Inbox returns and reply submission on `setjoin-pg`; [contract](crates/domains/jmap/DOX.md).
   - `crates/domains/static` (`setjoin-static`, #271) — F20/F22 public surface and Assist; read [DOX.md](crates/domains/static/DOX.md).
   - `crates/domains/recording` (`setjoin-recording`) — recording publication
     adapter over injected trusted stores; see its [DOX.md](crates/domains/recording/DOX.md).
@@ -1661,7 +1662,7 @@ Moved verbatim from `server/AGENTS.md` to keep the hot rail concise while preser
 
 ### Domain, binary, and foundation crate ownership index
 
-- `bins/mailctl` — operator CLI, backups and process oracles: [contract](bins/mailctl/DOX.md) (#352–#355).
+- `bins/mailctl` — operator CLI, backups, migration rehearsals and process oracles: [contract](bins/mailctl/DOX.md) (#352–#355).
 - `crates/push` (`setjoin-push`) — shared push transports; [contract](crates/push/DOX.md) (#354).
 - `crates/schema` (`setjoin-schema`) — embedded canonical SQL catalog; [contract](crates/schema/DOX.md) (#354).
 - `crates/backup` (`setjoin-backup`) — backup formats and transports; [contract](crates/backup/DOX.md) (#355).
@@ -1688,19 +1689,19 @@ Moved verbatim from `server/AGENTS.md` to keep the hot rail concise while preser
 - Go list handlers that ignore Rows.Err: see the [iterated-read contract](crates/pg/DOX.md#frozen-go-row-iteration-reads-273).
 - `crates/config-secret` — EK01 codec; [DOX](crates/config-secret/DOX.md).
 - `crates/protocols/ldap` (`setjoin-ldap`, #342) — inbound GAL listener; [contract](crates/protocols/ldap/DOX.md).
-- `crates/protocols/imap` (`setjoin-imap`, #343–#345) — IMAP listener (all commands, shared threat admission #202); [contract](crates/protocols/imap/DOX.md).
+- `crates/protocols/imap` (`setjoin-imap`, #343–#345) — IMAP listener (all commands, Inbox MOVE attribution, shared threat admission #202); [contract](crates/protocols/imap/DOX.md).
 - `crates/domains/compliance` (`setjoin-compliance`, #289) — F04 eDiscovery, retention/audit and slice ownership; [contract](crates/domains/compliance/DOX.md).
 - `crates/domains/mail-security` (`setjoin-mail-security`, #320) — F06 Mail security: nine-slice map, quarantine; [contract](crates/domains/mail-security/DOX.md), per-slice detail in `slices/*.md`.
 - `crates/domains/platform` (`setjoin-platform`, #299) — F08 Platform: seven-slice map, system and features; [contract](crates/domains/platform/DOX.md).
 - `crates/domains/user-settings` (`setjoin-user-settings`, #306) — F19 User mail settings and profile: four-slice map (all ON); [contract](crates/domains/user-settings/DOX.md).
 - `crates/domains/conditional-access` (`setjoin-conditional-access`, #313) — F03 Conditional access: two-slice map, policy model, policies; [contract](crates/domains/conditional-access/DOX.md).
 - `crates/protocols/federation` (`setjoin-federation`, #346) — native socket-activated peer protocol and residue reaper; [contract](crates/protocols/federation/DOX.md).
-- `crates/domains/rules` (`setjoin-rules`, #329) — F09 EdgeContract rule and template routes, scoped reducers, atomic audit/state and retroactive sweep admission and polling. [Contract](crates/domains/rules/DOX.md).
+- `crates/domains/rules` (`setjoin-rules`, #329) — F09 EdgeContract rule and template routes, scoped reducers, atomic audit/state, rule rescue and retroactive sweep admission and polling. [Contract](crates/domains/rules/DOX.md).
 - `crates/protocols/smtp` (`setjoin-smtp`, #348–#351) — native listener, enabled inbound security, mail authentication and outbound delivery; [contract](crates/protocols/smtp/DOX.md).
 - `crates/mime` (`setjoin-mime`, #348) — shared Go-compatible MIME byte parser; [contract](crates/mime/DOX.md).
 - Typed worker error projection: [PG contract](crates/pg/DOX.md#typed-worker-query-failures-348).
 - `bins/auth` (`setjoin-auth`, #112) — standalone identity HTTP process with fail-closed native HTTP IP-rule admission; [contract](bins/auth/DOX.md).
-- `bins/setjoind` (#543) — unified binary (`--subsystems`), `AuthAuthority`, `ListenHub`, strict schema refusal; [contract](bins/setjoind/DOX.md).
+- `bins/setjoind` (#543) — unified binary (`--subsystems`), `AuthAuthority`, `ListenHub`, strict schema refusal and rule rescue integration tests; [contract](bins/setjoind/DOX.md).
 - `crates/domains/identity` (`setjoin-identity`, #112) — F21 login/session/token, MFA and connector slices; [contract](crates/domains/identity/DOX.md).
 - Authentication-time user transactions: [pg contract](crates/pg/DOX.md#authentication-time-user-transactions-112).
 - `crates/tls` (`setjoin-tls`, #413, #559, #560) — slim pure-`rustls` TLS transport, atomic PEM hot-reloading (`ReloadingPem`), and optional HTTP mTLS `PeerCertificate`; [contract](crates/tls/DOX.md).
@@ -1723,4 +1724,4 @@ Moved verbatim from `server/AGENTS.md` to keep the hot rail concise while preser
 - `SyncWakeupHub` (`bins/gateway/src/jmap/sync_hub.rs`, #552), `chat_changes` (`#553`), IMAP CONDSTORE/QRESYNC (`#554`): [gateway DOX](bins/gateway/DOX.md), [IMAP DOX](crates/protocols/imap/DOX.md).
 - `crates/search` (`setjoin-search`, #556/#557/#558) — foundation two-tier search, pure-MIT `tantivy` + extraction/indexing + PG re-auth/eDiscovery/purge compaction/HA RPC; [contract](crates/search/DOX.md).
 - `crates/edge-contract` (`setjoin-edge-contract`, #561) — native gateway/auth route and middleware registrations plus edge-only plain `serde` DTOs generated from `contracts/edge/openapi/edge.v1.yaml` (zero OpenAPI proc-macros; `scripts/guards/check-openapi-proc-macro-ban.sh` + `scripts/guards/check-edge-contract-drift.sh`); [contract](crates/edge-contract/DOX.md).
-- `crates/domains/agent` (`setjoin-agent`, #719) — Agent Access Door (`ProtocolSurface::Agent`, `/mcp` JSON-RPC/SSE, step-up `AgentGrant` lifecycle, metadata-only `agent_audit_log`); [contract](crates/domains/agent/DOX.md).
+- `crates/domains/agent` (`setjoin-agent`, #719) — Agent Access Door (`ProtocolSurface::Agent`, `/mcp` JSON-RPC/SSE, step-up `AgentGrant` lifecycle, [reply draft confirmation](crates/domains/agent/DOX.md#reply-drafts), metadata-only `agent_audit_log`).

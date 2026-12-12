@@ -1,10 +1,10 @@
-//! Live PostgreSQL 195-table `setjoin_app` (`NOBYPASSRLS`) `FORCE RLS` proof matrix
+//! Live PostgreSQL 196-table `setjoin_app` (`NOBYPASSRLS`) `FORCE RLS` proof matrix
 //! for Wave 1.8e (#546e, completing Wave 1 #536).
 //!
 //! Reads `config/table-ownership-manifest.json` directly from the repository root at
 //! runtime, asserts zero pending RLS cutover tables and zero pending legacy cross-domain
 //! writes, verifies `relrowsecurity AND relforcerowsecurity` on every single scoped table
-//! (67 `mailbox_scoped` + 128 `user_scoped` = 195 tables), asserts exact 1:1 probe
+//! (68 `mailbox_scoped` + 128 `user_scoped` = 196 tables), asserts exact 1:1 probe
 //! coverage with zero uncovered manifest tables, and proves under real `setjoin_app`
 //! (`rolsuper = false`, `rolbypassrls = false`) with strictly divergent tenant IDs
 //! (`user_id != mailbox_id`, `DATABASE_SECURITY.md:169-171`):
@@ -326,7 +326,7 @@ impl<'a> JsonParser<'a> {
 }
 
 // ---------------------------------------------------------------------------
-// 195-table RLS probe specification
+// 196-table RLS probe specification
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -374,7 +374,7 @@ struct TableProbe {
 // H1 = 'a1...' (64 hex chars), H2 = 'b2...' (64 hex chars)
 // UUIDs: 91000100-0000-4000-8000-0000000000XX
 
-/// Non-scoped parent fixture rows required by foreign keys of the 195 scoped tables.
+/// Non-scoped parent fixture rows required by foreign keys of the 196 scoped tables.
 const NON_SCOPED_PARENT_SETUP_BEFORE_USERS: &str = r#"
 INSERT INTO domains (id, name) VALUES (900001, 'rls-matrix-546e.test') ON CONFLICT (id) DO NOTHING;
 INSERT INTO blobs (sha256, minio_ref, size_bytes) VALUES
@@ -442,7 +442,7 @@ INSERT INTO mail_work_outbox (id, event_id, consumer_kind, dedupe_key, payload) 
 "#;
 
 /// Ordered topologically by FK dependencies so every parent row is seeded before children.
-/// Exact 1:1 coverage with all 195 scoped tables (67 mailbox_scoped + 128 user_scoped) in
+/// Exact 1:1 coverage with all 196 scoped tables (68 mailbox_scoped + 128 user_scoped) in
 /// `config/table-ownership-manifest.json` is strictly asserted at runtime!
 const PROBES: &[TableProbe] = &[
     // --- 1. Root identity & mailbox tables ---
@@ -572,6 +572,15 @@ const PROBES: &[TableProbe] = &[
         where_a: "id = 930010",
         update_set: "name = name",
         insert_a_sql: "INSERT INTO rules (id, mailbox_id, name) VALUES (939010, 920001, 'rule-ins')",
+    },
+    TableProbe {
+        table: "rule_applications",
+        class: ManifestClass::MailboxScoped,
+        guc_mode: GucMode::MailboxOnly,
+        seed_sql: "INSERT INTO rule_applications (mailbox_id, message_id, received_at, rule_id) VALUES (920001, 930003, '2026-06-15T12:00:00Z', 930010)",
+        where_a: "mailbox_id = 920001 AND message_id = 930003 AND rule_id = 930010",
+        update_set: "rescued_at = now()",
+        insert_a_sql: "INSERT INTO rule_applications (mailbox_id, message_id, received_at, rule_id) VALUES (920001, 930003, now(), 930010)",
     },
     TableProbe {
         table: "rules_retro_sweeps",
@@ -2736,11 +2745,11 @@ async fn cleanup_fixtures(owner: &Client) {
 }
 
 // ---------------------------------------------------------------------------
-// Manifest verification + 195-table live `setjoin_app` proof test
+// Manifest verification + 196-table live `setjoin_app` proof test
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn rls_full_matrix_195_scoped_tables_under_setjoin_app() {
+async fn rls_full_matrix_196_scoped_tables_under_setjoin_app() {
     assert_ne!(
         USER_A, MAILBOX_A,
         "Tenant A user_id must diverge from mailbox_id"
@@ -2816,11 +2825,11 @@ async fn rls_full_matrix_195_scoped_tables_under_setjoin_app() {
             _ => {}
         }
     }
-    assert_eq!(mailbox_count, 67, "expected 67 mailbox_scoped tables");
+    assert_eq!(mailbox_count, 68, "expected 68 mailbox_scoped tables");
     assert_eq!(user_count, 128, "expected 128 user_scoped tables");
-    assert_eq!(manifest_scoped.len(), 195, "expected 195 scoped tables");
+    assert_eq!(manifest_scoped.len(), 196, "expected 196 scoped tables");
 
-    // 2. Assert exact 1:1 coverage between manifest's 195 scoped tables and PROBES.
+    // 2. Assert exact 1:1 coverage between manifest's 196 scoped tables and PROBES.
     let mut probe_set: BTreeSet<String> = BTreeSet::new();
     for p in PROBES {
         assert!(
@@ -2843,12 +2852,12 @@ async fn rls_full_matrix_195_scoped_tables_under_setjoin_app() {
         uncovered.is_empty(),
         "uncovered scoped tables in manifest (add live matrix probes): {uncovered:?}"
     );
-    assert_eq!(PROBES.len(), 195);
+    assert_eq!(PROBES.len(), 196);
 
     // 3. Connect to PostgreSQL (skip only when REQUIRE_DB unset and no DSN).
     let Some(owner_str) = owner_dsn() else {
         skip_or_fail(
-            "rls_full_matrix_195_scoped_tables_under_setjoin_app",
+            "rls_full_matrix_196_scoped_tables_under_setjoin_app",
             "no-dsn",
         );
         return;
@@ -2857,7 +2866,7 @@ async fn rls_full_matrix_195_scoped_tables_under_setjoin_app() {
         Ok(c) => c,
         Err(e) => {
             skip_or_fail(
-                "rls_full_matrix_195_scoped_tables_under_setjoin_app",
+                "rls_full_matrix_196_scoped_tables_under_setjoin_app",
                 &format!("owner-connect-failed: {e}"),
             );
             return;
@@ -2893,7 +2902,7 @@ async fn rls_full_matrix_195_scoped_tables_under_setjoin_app() {
         Ok(c) => c,
         Err(e) => {
             skip_or_fail(
-                "rls_full_matrix_195_scoped_tables_under_setjoin_app",
+                "rls_full_matrix_196_scoped_tables_under_setjoin_app",
                 &format!("app-connect-failed: {e}"),
             );
             return;
@@ -2905,7 +2914,7 @@ async fn rls_full_matrix_195_scoped_tables_under_setjoin_app() {
         Ok(c) => c,
         Err(e) => {
             skip_or_fail(
-                "rls_full_matrix_195_scoped_tables_under_setjoin_app",
+                "rls_full_matrix_196_scoped_tables_under_setjoin_app",
                 &format!("app-unset-connect-failed: {e}"),
             );
             return;
@@ -2941,8 +2950,8 @@ async fn rls_full_matrix_195_scoped_tables_under_setjoin_app() {
     assert!(!rolsuper, "setjoin_app must have rolsuper = false");
     assert!(!rolbypassrls, "setjoin_app must have rolbypassrls = false");
 
-    // 5. Verify `pg_class` has ALL 195 scoped tables with ENABLE + FORCE ROW LEVEL SECURITY
-    //    and zero USING(true)/WITH CHECK(true) policies across all 195 tables.
+    // 5. Verify `pg_class` has ALL 196 scoped tables with ENABLE + FORCE ROW LEVEL SECURITY
+    //    and zero USING(true)/WITH CHECK(true) policies across all 196 tables.
     let scoped_names: Vec<String> = manifest_scoped.keys().cloned().collect();
     let rls_rows = owner
         .query(
@@ -2956,8 +2965,8 @@ async fn rls_full_matrix_195_scoped_tables_under_setjoin_app() {
         .expect("query pg_class RLS posture");
     assert_eq!(
         rls_rows.len(),
-        195,
-        "all 195 scoped tables must exist in pg_class"
+        196,
+        "all 196 scoped tables must exist in pg_class"
     );
     for row in &rls_rows {
         let relname: String = row.get(0);
@@ -2990,13 +2999,13 @@ async fn rls_full_matrix_195_scoped_tables_under_setjoin_app() {
         .collect();
     assert!(
         open_pols.is_empty(),
-        "zero USING(true)/WITH CHECK(true) RLS policies allowed across all 195 scoped tables; found: {open_pols:?}"
+        "zero USING(true)/WITH CHECK(true) RLS policies allowed across all 196 scoped tables; found: {open_pols:?}"
     );
 
-    // 6. Clean any leftover fixtures from an interrupted prior run, then seed all 195 tables.
+    // 6. Clean any leftover fixtures from an interrupted prior run, then seed all 196 tables.
     cleanup_fixtures(&owner).await;
 
-    let matrix_result = std::panic::AssertUnwindSafe(run_live_195_matrix(&owner, &app, &app_unset));
+    let matrix_result = std::panic::AssertUnwindSafe(run_live_196_matrix(&owner, &app, &app_unset));
     let outcome = futures_util::FutureExt::catch_unwind(matrix_result).await;
 
     // 7. Roll back any open transactions on `app` / `app_unset` before owner teardown so held
@@ -3010,14 +3019,14 @@ async fn rls_full_matrix_195_scoped_tables_under_setjoin_app() {
     }
 }
 
-async fn run_live_195_matrix(owner: &Client, app: &Client, app_unset: &Client) {
+async fn run_live_196_matrix(owner: &Client, app: &Client, app_unset: &Client) {
     // Seed non-scoped parent rows before users.
     owner
         .batch_execute(NON_SCOPED_PARENT_SETUP_BEFORE_USERS)
         .await
         .expect("seed non-scoped parents before users");
 
-    // Seed all 195 scoped tables in topological FK order, inserting mid-graph non-scoped parents
+    // Seed all 196 scoped tables in topological FK order, inserting mid-graph non-scoped parents
     // right after `mailboxes` and `mail_thread_work_events`.
     for probe in PROBES {
         owner
@@ -3043,7 +3052,7 @@ async fn run_live_195_matrix(owner: &Client, app: &Client, app_unset: &Client) {
         }
     }
 
-    // Probe every single one of the 195 scoped tables under `setjoin_app` (`NOBYPASSRLS`).
+    // Probe every single one of the 196 scoped tables under `setjoin_app` (`NOBYPASSRLS`).
     let mut verified_count = 0usize;
     for probe in PROBES {
         // Precondition: owner sees Tenant A's seeded row.
@@ -3101,7 +3110,7 @@ async fn run_live_195_matrix(owner: &Client, app: &Client, app_unset: &Client) {
                 );
                 rollback_tx(app).await;
 
-                if probe.table == "rules_retro_sweeps" {
+                if matches!(probe.table, "rules_retro_sweeps" | "rule_applications") {
                     set_scope(app, Some(USER_A), Some(MAILBOX_A)).await;
                     assert_eq!(select_count(app, probe.table, probe.where_a).await, 1);
                     assert_update_denied(app, probe, "own mailbox").await;
@@ -3110,11 +3119,11 @@ async fn run_live_195_matrix(owner: &Client, app: &Client, app_unset: &Client) {
                         .await;
                     let mutation_privilege: bool = app
                         .query_one(
-                            "SELECT has_table_privilege('public.rules_retro_sweeps', 'INSERT,UPDATE,DELETE,TRUNCATE')",
-                            &[],
+                            "SELECT has_table_privilege('public.' || $1::text, 'INSERT,UPDATE,DELETE,TRUNCATE')",
+                            &[&probe.table],
                         )
                         .await
-                        .expect("inspect sweep table grants")
+                        .expect("inspect read-only rule table grants")
                         .get(0);
                     assert!(!mutation_privilege, "the app role has SELECT only");
                     rollback_tx(app).await;
@@ -3299,9 +3308,9 @@ async fn run_live_195_matrix(owner: &Client, app: &Client, app_unset: &Client) {
 
         verified_count += 1;
     }
-    assert_eq!(verified_count, 195, "must verify all 195 scoped tables");
+    assert_eq!(verified_count, 196, "must verify all 196 scoped tables");
 
-    // Verify `app_unset` still has truly NULL GUCs after all 195 table probes.
+    // Verify `app_unset` still has truly NULL GUCs after all 196 table probes.
     let still_unset: bool = app_unset
         .query_one(
             "SELECT current_setting('app.current_user_id', true) IS NULL \
@@ -3313,7 +3322,7 @@ async fn run_live_195_matrix(owner: &Client, app: &Client, app_unset: &Client) {
         .get(0);
     assert!(
         still_unset,
-        "app_unset connection must still have NULL GUCs after probing all 195 tables"
+        "app_unset connection must still have NULL GUCs after probing all 196 tables"
     );
 
     // (6) `INSERT ... ON CONFLICT DO NOTHING / DO UPDATE` anti-oracle proof (ARCH-018:51).

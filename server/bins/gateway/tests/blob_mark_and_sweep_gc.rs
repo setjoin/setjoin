@@ -1981,6 +1981,7 @@ async fn supervisor_empty_cron_blob_cleanup_schedule_and_consumers() -> Result<(
     assert_eq!(
         task_names,
         vec![
+            "prune-rule-applications",
             "prune-scope-revocations",
             "prune-chat-changes",
             task_name,

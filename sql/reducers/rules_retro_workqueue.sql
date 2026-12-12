@@ -58,7 +58,8 @@ BEGIN
     SELECT * INTO v_item FROM public.work_items WHERE id = p_work_item_id FOR UPDATE;
     IF NOT FOUND OR v_item.kind <> 'rules.retro_chunk' OR v_item.status <> 'leased'
        OR v_item.claim_generation IS DISTINCT FROM p_claim_generation
-       OR v_item.locked_by IS DISTINCT FROM p_worker_id THEN
+       OR v_item.locked_by IS DISTINCT FROM p_worker_id
+       OR v_item.lease_expires_at IS NULL OR v_item.lease_expires_at <= clock_timestamp() THEN
         RETURN jsonb_build_object('status', 'lease_lost');
     END IF;
 
@@ -112,7 +113,7 @@ BEGIN
                 EXIT;
             END IF;
             PERFORM public.apply_rules(
-                v_msg.id, v_msg.received_at, v_mailbox_id, 'server', TRUE, v_sweep.target_rule_id);
+                v_msg.id, v_msg.received_at, v_mailbox_id, 'server', TRUE, v_sweep.target_rule_id, v_sweep_id);
             v_chunk_done := v_chunk_done + 1;
             v_last_received_at := v_msg.received_at;
             v_last_id := v_msg.id;
@@ -139,7 +140,10 @@ BEGIN
         END IF;
     END IF;
 
-    IF NOT public.work_queue_complete(p_work_item_id, v_item.claim_generation, p_worker_id) THEN
+    -- The row lock fences reclamation but cannot extend the lease. Roll
+    -- back the actions, evidence, cursor and successor if time ran out.
+    IF v_item.lease_expires_at <= clock_timestamp()
+       OR NOT public.work_queue_complete(p_work_item_id, v_item.claim_generation, p_worker_id) THEN
         RAISE EXCEPTION 'rules_retro_execute_chunk: work_queue_complete fence lost';
     END IF;
     RETURN jsonb_build_object('status', v_status);

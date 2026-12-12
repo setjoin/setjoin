@@ -28,6 +28,12 @@ Explicit `chat-unfurl-reap` and `mail-recovery-cleanup` entries run hourly on th
 supervisor's worker pool. Task failures during shutdown grace and a deadline that interrupts supervisor settlement propagate to the process exit status. The work-queue promoter takes precedence for
 `dispatch-scheduled-actions` when active.
 
+The leased maintenance schedule also registers `prune-rule-applications`
+every minute on the worker credential, including on a workers-only host.
+The SQL reducer removes at most 5,000 expired rows per pass and skips
+locked rows. Its deadline is 30 seconds. The [replay predicate](../../../sql/DOX.md#rule-attribution-and-rescue)
+enforces the 168-hour cutoff independently of physical cleanup.
+
 The supervisor starts `RulesRetroWorker` on every worker-bearing process with a
 verified worker pool, including `setjoind --subsystems=workers`. It claims one
 `rules.retro_chunk` lease at a time, heartbeats the claim and runs the fenced SQL
@@ -1155,7 +1161,9 @@ and WebSocket under `urn:setjoin:params:jmap:mail` with `Gate::Personal` and no 
 `email_template_*`), preserving JSONB inner key order and Go HTML escaping (`raw_map`).
 `QuickStep/get` calls `quick_step_list`; `QuickStep/set` dispatches `quick_step_delete`
 (`destroy: true`) or `quick_step_set`; `QuickStep/apply` runs `ScopedQuery::QuickStepApply`
-and maps a missing/foreign message (`null`) to `notFound` (`message not found`). Oracle
+and maps a missing/foreign message (`null`) to `notFound` (`message not found`).
+Only an owner macro that starts outside Inbox and finishes inside it records
+a [rule rescue](../../../sql/DOX.md#rule-attribution-and-rescue). Oracle
 cases and mutants live in `tests/jmap_family_376.rs` and fragment
 `tests/conformance/route-catalog.d/jmap-376.json` (`no-tenant-filter` on `quick_step_list`).
 

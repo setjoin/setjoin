@@ -474,7 +474,7 @@ async fn rows(c: &Client, fx: &Fx, a: &Account) -> Result<Rows, BoxError> {
     {
         messages.insert(
             name_of(&fx.names, row.get(0)),
-            serde_json::from_str(&row.get::<_, String>(1))?,
+            crate::common::legacy_message_row(&row.get::<_, String>(1))?,
         );
     }
     tables.insert("messages".into(), messages);

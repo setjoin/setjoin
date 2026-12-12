@@ -8,7 +8,7 @@
 -- payload = {message_id, received_at, undo?}; mailbox_id is the owner column.
 -- Returns the dispatcher status JSON: ok | retry | permanent_fail (+ note).
 CREATE OR REPLACE FUNCTION scheduled_action_send(p_action scheduled_actions)
-RETURNS JSONB AS $$
+RETURNS JSONB SECURITY INVOKER SET search_path = pg_catalog, public, pg_temp AS $$
 DECLARE
     v_message_id  BIGINT;
     v_received_at TIMESTAMPTZ;
@@ -74,6 +74,14 @@ BEGIN
              ELSE v_recipient->>'email' END,
         v_ordinal::integer);
     END LOOP;
+
+    -- Count at successful handoff, never on draft creation or scheduling.
+    IF v_msg.reply_parent_id IS NOT NULL AND jsonb_array_length(v_msg.to_addrs) > 0 THEN
+        PERFORM public.rule_rescue(v_mailbox_id, parent.id, parent.received_at,
+            'reply', NULLIF(p_action.payload->>'actor_user_id','')::bigint)
+          FROM public.verified_reply_parent(v_mailbox_id, v_msg.reply_parent_id,
+                  v_msg.reply_parent_received_at, v_msg.in_reply_to) parent;
+    END IF;
 
     RETURN jsonb_build_object('status', 'ok', 'note', 'sent');
 EXCEPTION

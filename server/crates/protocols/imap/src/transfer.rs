@@ -206,21 +206,26 @@ async fn transfer_in_tx(
     .await?;
 
     if mov {
-        tx.execute(
-            "DELETE FROM message_tags mt \
-             USING messages m, \
-                   unnest($1::bigint[], $2::text[]::timestamptz[]) WITH ORDINALITY AS u(mid, rat, ord) \
-             WHERE mt.message_id = m.id AND mt.received_at = m.received_at \
-               AND m.mailbox_id = $3 AND mt.tag_id = $4 AND mt.is_primary = TRUE \
-               AND mt.message_id = u.mid AND mt.received_at = u.rat",
-            &[
-                (&input.ids, Type::INT8_ARRAY),
-                (&input.recvs, Type::TEXT_ARRAY),
-                (&mailbox, Type::INT8),
-                (&tag_id, Type::INT8),
-            ],
-        )
-        .await?;
+        // For a self-MOVE between identical locations the reducer itself
+        // replaces the old membership. Leave it visible until the swap so
+        // a UID change cannot look like a return to Inbox.
+        if !moved.self_move || group.as_deref() != Some("location") {
+            tx.execute(
+                "DELETE FROM message_tags mt \
+                 USING messages m, \
+                       unnest($1::bigint[], $2::text[]::timestamptz[]) WITH ORDINALITY AS u(mid, rat, ord) \
+                 WHERE mt.message_id = m.id AND mt.received_at = m.received_at \
+                   AND m.mailbox_id = $3 AND mt.tag_id = $4 AND mt.is_primary = TRUE \
+                   AND mt.message_id = u.mid AND mt.received_at = u.rat",
+                &[
+                    (&input.ids, Type::INT8_ARRAY),
+                    (&input.recvs, Type::TEXT_ARRAY),
+                    (&mailbox, Type::INT8),
+                    (&tag_id, Type::INT8),
+                ],
+            )
+            .await?;
+        }
         if group.as_deref() == Some("location") {
             let base_state: i64 = tx
                 .query(

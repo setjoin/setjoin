@@ -1925,7 +1925,7 @@ async fn schedule_runner_covers_batched_receipts_recovery_cleanup_and_chat_unfur
     }
     let _ = admin
         .execute(
-            "DELETE FROM public.worker_schedules WHERE task_name IN ('prune-greylist', 'prune-rust-operation-receipts', 'mail-recovery-cleanup', 'chat-unfurl-reap', 'prune-scope-revocations', 'prune-chat-changes')",
+            "DELETE FROM public.worker_schedules WHERE task_name IN ('prune-greylist', 'prune-rust-operation-receipts', 'mail-recovery-cleanup', 'chat-unfurl-reap', 'prune-scope-revocations', 'prune-chat-changes', 'prune-rule-applications')",
             &[],
         )
         .await;
