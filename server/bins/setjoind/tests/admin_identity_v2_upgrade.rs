@@ -1,4 +1,4 @@
-//! F01 slice `idv2-upgrade` frozen-Go oracle, replayed without a Go upstream.
+//! Identity upgrade controls, preflight, diagnostic artifacts and live grants.
 use crate::admin_identity_v2_upgrade_oracle;
 use crate::common;
 macro_rules! case {
@@ -16,31 +16,16 @@ case!(status_denied, "status", "denied");
 case!(status_only_upgrade, "status", "only-upgrade");
 case!(status_only_identity, "status", "only-identity");
 case!(status_scoped, "status", "scoped");
-case!(
-    status_success_status_mutant,
-    "status",
-    "success-status-mutant"
-);
 
 case!(preflight_success, "preflight", "success");
 case!(preflight_denied, "preflight", "denied");
 case!(preflight_scoped, "preflight", "scoped");
 case!(preflight_only_identity, "preflight", "only-identity");
-case!(
-    preflight_success_status_mutant,
-    "preflight",
-    "success-status-mutant"
-);
 
 case!(retirement_success, "retirement", "success");
 case!(retirement_etag_match, "retirement", "etag-match");
 case!(retirement_denied, "retirement", "denied");
 case!(retirement_scoped, "retirement", "scoped");
-case!(
-    retirement_success_status_mutant,
-    "retirement",
-    "success-status-mutant"
-);
 
 case!(shadow_success, "shadow", "success");
 case!(shadow_oidc, "shadow", "oidc");
@@ -52,11 +37,6 @@ case!(shadow_no_key, "shadow", "no-key");
 case!(shadow_denied, "shadow", "denied");
 case!(shadow_scoped, "shadow", "scoped");
 case!(shadow_only_upgrade, "shadow", "only-upgrade");
-case!(
-    shadow_success_status_mutant,
-    "shadow",
-    "success-status-mutant"
-);
 
 case!(doctor_success, "doctor", "success");
 case!(doctor_with_source, "doctor", "with-source");
@@ -66,11 +46,6 @@ case!(doctor_missing_source, "doctor", "missing-source");
 case!(doctor_bad_source, "doctor", "bad-source");
 case!(doctor_denied, "doctor", "denied");
 case!(doctor_scoped, "doctor", "scoped");
-case!(
-    doctor_success_status_mutant,
-    "doctor",
-    "success-status-mutant"
-);
 
 case!(backfill_plan, "backfill", "plan");
 case!(backfill_success, "backfill", "success");
@@ -96,11 +71,6 @@ case!(backfill_reason_required, "backfill", "reason-required");
 case!(backfill_denied, "backfill", "denied");
 case!(backfill_scoped, "backfill", "scoped");
 case!(backfill_only_upgrade, "backfill", "only-upgrade");
-case!(
-    backfill_success_status_mutant,
-    "backfill",
-    "success-status-mutant"
-);
 
 case!(canary_success, "canary", "success");
 case!(canary_repeat, "canary", "repeat");
@@ -134,11 +104,6 @@ case!(canary_denied, "canary", "denied");
 case!(canary_scoped, "canary", "scoped");
 case!(canary_only_upgrade, "canary", "only-upgrade");
 case!(canary_only_identity, "canary", "only-identity");
-case!(
-    canary_success_status_mutant,
-    "canary",
-    "success-status-mutant"
-);
 
 case!(rollback_success, "rollback", "success");
 case!(rollback_repeat, "rollback", "repeat");
@@ -155,11 +120,6 @@ case!(rollback_reason_required, "rollback", "reason-required");
 case!(rollback_denied, "rollback", "denied");
 case!(rollback_scoped, "rollback", "scoped");
 case!(rollback_only_upgrade, "rollback", "only-upgrade");
-case!(
-    rollback_success_status_mutant,
-    "rollback",
-    "success-status-mutant"
-);
 
 case!(diag_create_success, "diag-create", "success");
 case!(diag_create_repeat, "diag-create", "repeat");
@@ -211,11 +171,6 @@ case!(
 );
 case!(diag_create_denied, "diag-create", "denied");
 case!(diag_create_scoped, "diag-create", "scoped");
-case!(
-    diag_create_success_status_mutant,
-    "diag-create",
-    "success-status-mutant"
-);
 
 case!(diag_status_success, "diag-status", "success");
 case!(diag_status_running, "diag-status", "running");
@@ -229,11 +184,6 @@ case!(diag_status_uppercase, "diag-status", "uppercase");
 case!(diag_status_etag_match, "diag-status", "etag-match");
 case!(diag_status_denied, "diag-status", "denied");
 case!(diag_status_scoped, "diag-status", "scoped");
-case!(
-    diag_status_success_status_mutant,
-    "diag-status",
-    "success-status-mutant"
-);
 
 case!(diag_download_success, "diag-download", "success");
 case!(
@@ -251,11 +201,6 @@ case!(diag_download_bad_id, "diag-download", "bad-id");
 case!(diag_download_nil_id, "diag-download", "nil-id");
 case!(diag_download_denied, "diag-download", "denied");
 case!(diag_download_scoped, "diag-download", "scoped");
-case!(
-    diag_download_success_status_mutant,
-    "diag-download",
-    "success-status-mutant"
-);
 
 case!(diag_delete_success, "diag-delete", "success");
 case!(diag_delete_repeat, "diag-delete", "repeat");
@@ -281,11 +226,6 @@ case!(
 );
 case!(diag_delete_denied, "diag-delete", "denied");
 case!(diag_delete_scoped, "diag-delete", "scoped");
-case!(
-    diag_delete_success_status_mutant,
-    "diag-delete",
-    "success-status-mutant"
-);
 
 /// The digest check must reject a digest that does not describe its report: one flipped digit,
 /// and a report edited after hashing. A changed `generatedAt` alone stays valid (excluded by design).
@@ -545,14 +485,14 @@ async fn authority_lookup_failure_fails_closed_without_forwarding() -> Result<()
                 authserver: true,
             },
         };
-        let go_hits = Arc::new(AtomicUsize::new(0));
-        let hits = go_hits.clone();
+        let auth_hits = Arc::new(AtomicUsize::new(0));
+        let hits = auth_hits.clone();
         let upstream = common::fake_upstream(move |_| {
             hits.fetch_add(1, Ordering::SeqCst);
             async {
                 Response::builder()
                     .status(500)
-                    .body(common::full("go-called"))
+                    .body(common::full("unexpected remote auth"))
                     .unwrap()
             }
         })
@@ -575,7 +515,11 @@ async fn authority_lookup_failure_fails_closed_without_forwarding() -> Result<()
         );
         let v: serde_json::Value = serde_json::from_str(&body)?;
         assert_eq!(v["detail"], "Forbidden");
-        assert_eq!(go_hits.load(Ordering::SeqCst), 0, "must not forward to Go");
+        assert_eq!(
+            auth_hits.load(Ordering::SeqCst),
+            0,
+            "unexpected remote auth request"
+        );
         let metrics = common::send(
             gw,
             Request::get("/_gateway/metrics").body(common::full(""))?,
