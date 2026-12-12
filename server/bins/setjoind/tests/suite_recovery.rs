@@ -1,7 +1,11 @@
-//! Consolidated integration test suite `suite_recovery` (preserves exact submodule test coverage).
+//! Live HTTP, PostgreSQL, scanner and storage checks for recovery.
 
-#[allow(dead_code)]
 pub mod common;
+
+mod f16_http;
+mod f16_storage;
+mod recovery_fixture;
+mod recovery_objects;
 
 #[path = "recovery_abort.rs"]
 mod recovery_abort;

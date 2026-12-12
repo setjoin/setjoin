@@ -1,68 +1,41 @@
 //! Consent is compared through HTTP and committed PostgreSQL effects.
-use crate::common;
-use hyper::{Request, Response};
-use setjoin_conformance::{fixture, harness::Db};
-use setjoin_http_adapters::{
-    recovery::{RecoveryCommands, RecoveryRoute},
-    TrustedProxies,
+use crate::{
+    common,
+    f16_http::Server,
+    recovery_fixture::{self, Attempt, Reply},
 };
-use setjoind::{Config, Gateway, RouteTable};
-use std::sync::Arc;
+use hyper::Request;
+use serde_json::json;
+use setjoin_conformance::{fixture, harness::Db};
+use setjoin_http_adapters::recovery::RecoveryRoute;
 
 #[tokio::test]
 async fn affected_user_consents_to_a_verified_fork() -> Result<(), common::BoxError> {
-    run_case("success", false).await
+    run_case("success").await
 }
+
 #[tokio::test]
 async fn foreign_user_cannot_consent_to_the_fork() -> Result<(), common::BoxError> {
-    run_case("foreign", false).await
+    run_case("foreign").await
 }
+
 #[tokio::test]
 async fn invalid_fork_identifier_does_not_consent() -> Result<(), common::BoxError> {
-    run_case("invalid", false).await
+    run_case("invalid").await
 }
+
 #[tokio::test]
 async fn repeated_fork_consent_preserves_the_first_consent_and_audit(
 ) -> Result<(), common::BoxError> {
-    run_case("repeat", false).await
+    run_case("repeat").await
 }
 
 #[tokio::test]
-async fn fork_request_uses_gos_last_case_insensitive_field_value() -> Result<(), common::BoxError> {
-    run_case("duplicate", false).await
+async fn fork_request_rejects_ambiguous_device_fields() -> Result<(), common::BoxError> {
+    run_case("duplicate").await
 }
 
-struct ChangedStatus<K: setjoin_authz::token::KeySource + 'static>(RecoveryRoute<K>);
-impl<K: setjoin_authz::token::KeySource + 'static> setjoin_http_adapters::Intercept
-    for ChangedStatus<K>
-{
-    fn matches(&self, r: &Request<setjoin_http_adapters::Body>) -> bool {
-        self.0.matches(r)
-    }
-    fn handle(
-        &self,
-        r: Request<setjoin_http_adapters::Body>,
-        c: setjoin_http_adapters::RequestContext,
-    ) -> setjoin_http_adapters::BoxFuture<Response<setjoin_http_adapters::Body>> {
-        let future = self.0.handle(r, c);
-        Box::pin(async move {
-            let mut response = future.await;
-            *response.status_mut() = hyper::StatusCode::CREATED;
-            response
-        })
-    }
-}
-#[tokio::test]
-async fn fork_oracle_rejects_a_changed_rust_status() -> Result<(), common::BoxError> {
-    let error = run_case("success", true)
-        .await
-        .expect_err("mutant must disagree with Go");
-    assert!(error.to_string().contains("/response/status"), "{error}");
-    eprintln!("MUTANT-REJECTED: POST /recovery/artifacts/{{id}}/fork-consent :: changed-status");
-    Ok(())
-}
-
-async fn run_case(case: &str, mutant: bool) -> Result<(), common::BoxError> {
+async fn run_case(case: &str) -> Result<(), common::BoxError> {
     let _serial = common::recovery::SERIAL.lock().await;
     let Some(db) = Db::for_case("recovery-fork") else {
         return Ok(());
@@ -70,122 +43,189 @@ async fn run_case(case: &str, mutant: bool) -> Result<(), common::BoxError> {
     let owner = db.connect().await?;
     let account = fixture::account(&owner, "blobs1-fork").await?;
     let foreign = fixture::account(&owner, "blobs1-fork-foreign").await?;
-    let ids=owner.query_one("SELECT gen_random_uuid()::text,gen_random_uuid()::text,gen_random_uuid()::text,gen_random_uuid()::text",&[]).await?;
+    let ids = owner
+        .query_one(
+            "SELECT gen_random_uuid()::text,gen_random_uuid()::text,\
+             gen_random_uuid()::text,gen_random_uuid()::text",
+            &[],
+        )
+        .await?;
     let incident: String = ids.get(0);
     let session: String = ids.get(1);
     let artifact: String = ids.get(2);
     let device: String = ids.get(3);
-    let result=async {
-        owner.execute("INSERT INTO mail_recovery_incidents(id,installation_id,minimum_timeline,maximum_timeline,reason,opened_by,step_up_binding,expires_at,idempotency_key) VALUES($1::text::uuid,gen_random_uuid(),1,1,'test fork',$2,decode(repeat('aa',32),'hex'),now()+interval '1 day',gen_random_uuid())",&[&incident,&account.user]).await?;
-        owner.execute("INSERT INTO mail_recovery_upload_sessions(id,incident_id,mailbox_id,uploading_user_id,device_id,artifact_identity,lineage_sha256,raw_mime_sha256,eligibility,declared_size,total_declared_size,receipt,consented_at,expires_at,idempotency_key,status) VALUES($1::text::uuid,$2::text::uuid,$3,$4,$5::text::uuid,decode(repeat('aa',32),'hex'),decode(repeat('bb',32),'hex'),decode(repeat('cc',32),'hex'),'received',1,1,'{}',now(),now()+interval '1 day',gen_random_uuid(),'quarantined')",&[&session,&incident,&account.mailbox,&account.user,&device]).await?;
-        owner.execute("INSERT INTO mail_recovery_upload_items(session_id,item_id,role,sha256,declared_size,next_offset,status,object_ref) VALUES($1::text::uuid,'raw','raw',decode(repeat('cc',32),'hex'),1,1,'verified',repeat('c',64))",&[&session]).await?;
-        owner.execute("INSERT INTO mail_recovery_quarantine_artifacts(id,session_id,incident_id,mailbox_id,uploading_user_id,device_id,artifact_identity,lineage_sha256,raw_mime_sha256,raw_mime_size,raw_ref,receipt,signed_timeline,signed_boot_epoch,parsed_headers,blob_inventory,malware_status,status) VALUES($1::text::uuid,$2::text::uuid,$3::text::uuid,$4,$5,$6::text::uuid,decode(repeat('aa',32),'hex'),decode(repeat('bb',32),'hex'),decode(repeat('cc',32),'hex'),1,repeat('c',64),'{}',1,gen_random_uuid(),'{}','[]','clean','fork_conflict')",&[&artifact,&session,&incident,&account.mailbox,&account.user,&device]).await?;
-        let endpoint=common::fake_upstream(|request|async move {
-            if request.uri().query()==Some("location=") {Response::new(common::full("<LocationConstraint>us-east-1</LocationConstraint>"))}
-            else {Response::new(common::full(""))}
-        }).await;
-        let oracle=common::go_oracle::start(&db,endpoint).await?;
-        let recording=oracle.is_some();
-        let denylist=common::loaded_denylist(&db).await?;
-        let route=RecoveryRoute(Arc::new({ let __tx_app = setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn),4).map_err(|e|e.0)?; let __tx_worker = setjoin_pg::WorkerPool::from_dsn(&db.dsn,4).map_err(|e|e.0)?; RecoveryCommands { tx_factory: crate::common::tx_factory_with(&__tx_app, &__tx_worker),
-            exec: __tx_app,
-            worker_exec: __tx_worker,
-            keys:common::recovery_keys(),issuer:"mailserver".into(),denylist:Some(denylist),control_plane_ready:true,
-            store:Some(Arc::new(setjoin_worker_adapters::recovery_worker::S3Store::new(&format!("http://{endpoint}"),"mailblobs","test-access","test-secret")?)),
-        } }));
-        crate::common::assert_native_route(16, "POST", "/recovery/artifacts/{id}/fork-consent");
-        let routes=if recording {RouteTable::default()} else if mutant {RouteTable::default().with(ChangedStatus(route))} else {RouteTable::default().with(route)};
-        let gateway=Gateway::new(Config {
-            trusted_proxies:TrustedProxies::parse("")?,upstream_header_timeout:setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,edge_limit:None,
-        },routes)?;
-        let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await?;let address=listener.local_addr()?;
-        let server=tokio::spawn(gateway.serve(listener));
-        let caller=if case=="foreign" {foreign.user} else {account.user};
-        let target=if case=="invalid" {"not-a-uuid"} else {&artifact};
-        let path=format!("/api/recovery/artifacts/{target}/fork-consent");
-        let before=common::recovery::rows(&owner,&session,account.mailbox).await?;
-        let mut notifications=db.listen("mail_recovery_incident_changed").await?;
-        let mut responses=Vec::new();
-        let request_body=if case=="duplicate" {format!("{{\"deviceId\":\"invalid\",\"DEVICEID\":\"{device}\"}}")}
-            else {serde_json::json!({"deviceId":device}).to_string()};
-        for _ in 0..if case=="repeat" {2} else {1} {
-            let response=common::send(address,Request::post(&path).header("host","mail.test").header("origin","http://mail.test")
-                .header("x-request-id","blobs1-fork-oracle").header("content-type","application/json")
-                .header("authorization",format!("Bearer {}",common::recovery_token(caller)))
-                .body(common::full(request_body.clone()))?).await;
-            let status=response.status().as_u16();let original_headers=response.headers().clone();
-            let raw=String::from_utf8(common::body_bytes(response).await.to_vec())?;
-            let mut body=raw.clone();
-            if let Ok(value)=serde_json::from_str::<serde_json::Value>(&raw) {
-                if let Some(id)=value["id"].as_str() {
-                    assert_eq!(id,artifact);
-                    let recorded_time:String=owner.query_one("SELECT to_jsonb(fork_consented_at)::text FROM mail_recovery_quarantine_artifacts WHERE id=$1::text::uuid",&[&artifact]).await?.get(0);
-                    assert_eq!(serde_json::to_string(&value["consentedAt"])?,recorded_time);
-                    body=body.replacen(&format!("\"id\": \"{artifact}\""),"\"id\": \"<artifact>\"",1)
-                        .replacen(&format!("\"consentedAt\": {recorded_time}"),"\"consentedAt\": \"<timestamp>\"",1);
-                }
-                if value["instance"].as_str().is_some_and(|v|!v.is_empty()) {
-                    assert_eq!(value["instance"],format!("/recovery/artifacts/{target}/fork-consent"));
-                    body=body.replacen(&format!("\"instance\":\"/recovery/artifacts/{target}/fork-consent\""),"\"instance\":\"/recovery/artifacts/<artifact>/fork-consent\"",1);
-                }
-            }
-            let mut headers=serde_json::Map::new();
-            for name in original_headers.keys() {
-                let values=original_headers.get_all(name).iter().map(|v| {
-                    let value=v.to_str()?;
-                    if name=="date" {Ok("<timestamp>".to_owned())}
-                    else if name=="content-length" {assert_eq!(value.parse::<usize>().unwrap(),raw.len());Ok(body.len().to_string())}
-                    else {Ok(value.to_owned())}
-                }).collect::<Result<Vec<_>,hyper::header::ToStrError>>()?;
-                headers.insert(name.to_string(),serde_json::json!(values));
-            }
-            responses.push(serde_json::json!({"status":status,"headers":headers,"body":body}));
-        }
-        server.abort();
-        let after=common::recovery::rows(&owner,&session,account.mailbox).await?;
-        let effects=common::recovery::diff(&before,&after,caller)?;
-        let mut audit=Vec::new();
-        for row in owner.query("SELECT user_id,target_type,(after_state-'_checksum')::text FROM admin_audit_log WHERE action='mail_recovery_fork_consent' AND after_state->>'quarantineId'=$1 ORDER BY id",&[&artifact]).await? {
-            assert_eq!(row.get::<_,i64>(0),caller);
-            let state:serde_json::Value=serde_json::from_str(&row.get::<_,String>(2))?;
-            assert_eq!(state["quarantineId"],artifact);assert_eq!(state["deviceId"],device);assert_eq!(state["mailboxId"],account.mailbox.to_string());
-            audit.push(serde_json::json!({"actor":"<caller>","action":"mail_recovery_fork_consent","target_type":row.get::<_,String>(1),"state":{"quarantineId":"<artifact>","mailboxId":"<mailbox>","deviceId":"<device>"}}));
-        }
-        let mut observation=serde_json::json!({"request":{"method":"POST","path":"/recovery/artifacts/{id}/fork-consent","case":case,"body":{"deviceId":"<device>"}},"response":responses[0],"responses":responses,"effects":effects,"audit":audit,"notify":notifications.drain(&owner).await?});
-        if case=="duplicate" {observation["request"]["body_raw"]="{\"deviceId\":\"invalid\",\"DEVICEID\":\"<device>\"}".into();}
-        let base=std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/conformance/blobs/goldens");
-        let response_path=base.join(format!("recovery-fork-{case}.json"));let row_path=base.join(format!("recovery-fork-{case}-row-effects.json"));
-        if recording {
-            setjoin_conformance::golden::record(&response_path,&serde_json::json!({"format":1,"route":"POST /recovery/artifacts/{id}/fork-consent","case":case,"go_source":std::env::var("GOFREE_GO_SOURCE")?,"normalization":["fixture identifiers","checked DB consent timestamp","response date and adjusted content-length"],"observation":observation}))?;
-            setjoin_conformance::golden::record(&row_path,&serde_json::json!({"format":1,"route":"POST /recovery/artifacts/{id}/fork-consent","case":format!("{case}-row-effects"),"go_source":std::env::var("GOFREE_GO_SOURCE")?,"effects":effects}))?;
+    let result = async {
+        owner
+            .execute(
+                "INSERT INTO mail_recovery_incidents(id,installation_id,minimum_timeline,\
+                 maximum_timeline,reason,opened_by,step_up_binding,expires_at,\
+                 idempotency_key) VALUES($1::text::uuid,gen_random_uuid(),1,1,'test fork',$2,\
+                 decode(repeat('aa',32),'hex'),now()+interval '1 day',gen_random_uuid())",
+                &[&incident, &account.user],
+            )
+            .await?;
+        owner
+            .execute(
+                "INSERT INTO mail_recovery_upload_sessions(id,incident_id,mailbox_id,\
+                 uploading_user_id,device_id,artifact_identity,lineage_sha256,\
+                 raw_mime_sha256,eligibility,declared_size,total_declared_size,receipt,\
+                 consented_at,expires_at,idempotency_key,status) VALUES($1::text::uuid,\
+                 $2::text::uuid,$3,$4,$5::text::uuid,decode(repeat('aa',32),'hex'),\
+                 decode(repeat('bb',32),'hex'),decode(repeat('cc',32),'hex'),'received',1,1,\
+                 '{}',now(),now()+interval '1 day',gen_random_uuid(),'quarantined')",
+                &[
+                    &session,
+                    &incident,
+                    &account.mailbox,
+                    &account.user,
+                    &device,
+                ],
+            )
+            .await?;
+        owner
+            .execute(
+                "INSERT INTO mail_recovery_upload_items(session_id,item_id,role,sha256,\
+                 declared_size,next_offset,status,object_ref) VALUES($1::text::uuid,'raw',\
+                 'raw',decode(repeat('cc',32),'hex'),1,1,'verified',repeat('c',64))",
+                &[&session],
+            )
+            .await?;
+        owner
+            .execute(
+                "INSERT INTO mail_recovery_quarantine_artifacts(id,session_id,incident_id,\
+                 mailbox_id,uploading_user_id,device_id,artifact_identity,lineage_sha256,\
+                 raw_mime_sha256,raw_mime_size,raw_ref,receipt,signed_timeline,\
+                 signed_boot_epoch,parsed_headers,blob_inventory,malware_status,status) \
+                 VALUES($1::text::uuid,$2::text::uuid,$3::text::uuid,$4,$5,$6::text::uuid,\
+                 decode(repeat('aa',32),'hex'),decode(repeat('bb',32),'hex'),\
+                 decode(repeat('cc',32),'hex'),1,repeat('c',64),'{}',1,gen_random_uuid(),\
+                 '{}','[]','clean','fork_conflict')",
+                &[
+                    &artifact,
+                    &session,
+                    &incident,
+                    &account.mailbox,
+                    &account.user,
+                    &device,
+                ],
+            )
+            .await?;
+
+        let storage = crate::recovery_objects::Storage::new("us-east-1", None).await;
+        let endpoint = storage.address;
+        common::assert_native_route(16, "POST", "/recovery/artifacts/{id}/fork-consent");
+        let server = Server::start(RecoveryRoute(
+            recovery_fixture::commands(&db, endpoint).await?,
+        ))
+        .await?;
+        let caller = if case == "foreign" {
+            foreign.user
         } else {
-            let golden:serde_json::Value=serde_json::from_slice(&std::fs::read(response_path)?)?;
-            let row_golden:serde_json::Value=serde_json::from_slice(&std::fs::read(row_path)?)?;
-            setjoin_conformance::golden::compare(&row_golden["effects"],&effects)?;
-            setjoin_conformance::golden::compare(&golden["observation"],&observation)?;
-            eprintln!("GOLDEN-REPLAY: POST /recovery/artifacts/{{id}}/fork-consent :: {case}");
+            account.user
+        };
+        let target = if case == "invalid" {
+            "not-a-uuid"
+        } else {
+            &artifact
+        };
+        let path = format!("/recovery/artifacts/{target}/fork-consent");
+        let body = match case {
+            "duplicate" => format!("{{\"deviceId\":\"invalid\",\"DEVICEID\":\"{device}\"}}"),
+            "repeated" => format!("{{\"deviceId\":\"{device}\",\"device\\u0049d\":\"{device}\"}}"),
+            "array" => json!([device]).to_string(),
+            "unknown" => json!({"deviceId":device,"additional":true}).to_string(),
+            "unpaired" => r#"{"deviceId":"\ud800"}"#.into(),
+            "wrapped" => json!({"deviceId":format!("x{device}x")}).to_string(),
+            "compact" => json!({"deviceId":device.replace('-',"")}).to_string(),
+            "null" => r#"{"deviceId":null}"#.into(),
+            "success" | "foreign" | "invalid" | "repeat" => json!({"deviceId":device}).to_string(),
+            _ => return Err("unknown consent case".into()),
+        };
+        const ID: &str = "recovery-fork";
+        let attempts = if case == "repeat" { 2 } else { 1 };
+        for iteration in 0..attempts {
+            let mut attempt = Attempt::open(&db, &owner, &[&account, &foreign]).await?;
+            let response = common::send(
+                server.address,
+                Request::post(format!("/api{path}"))
+                    .header("host", "mail.test")
+                    .header("origin", "http://mail.test")
+                    .header("content-type", "application/json")
+                    .header("x-request-id", ID)
+                    .header(
+                        "authorization",
+                        format!("Bearer {}", common::recovery_token(caller)),
+                    )
+                    .body(common::full(body.clone()))?,
+            )
+            .await;
+            let reply = match case {
+                "foreign" => Reply::Denied("BZ003", path.clone()),
+                "invalid" => Reply::Problem(400, "invalid recovery identifier"),
+                "wrapped" => Reply::Problem(400, "invalid recovery device id"),
+                "duplicate" | "repeated" | "array" | "null" | "unknown" | "unpaired" => {
+                    Reply::Problem(400, "invalid recovery request")
+                }
+                "success" | "repeat" | "compact" => {
+                    if iteration == 0 {
+                        let rows = attempt.rows().await?;
+                        let stamp = attempt
+                            .generated(&rows["artifacts"][0]["fork_consented_at"])
+                            .await?;
+                        attempt.expected["artifacts"][0]["fork_consented_at"] = stamp;
+                        attempt.expected["artifacts"][0]["fork_consented_by"] = json!(account.user);
+                        attempt.audit(account.user,"mail_recovery_fork_consent","mail_recovery_artifact",
+                                json!({"quarantineId":artifact,"mailboxId":account.mailbox.to_string(),"deviceId":device}));
+                    }
+                    Reply::Json(
+                        200,
+                        json!({"id":artifact,"consentedAt":attempt.expected["artifacts"][0]["fork_consented_at"],
+                            "replayed":iteration==1}),
+                    )
+                }
+                _ => return Err("unhandled consent".into()),
+            };
+            reply.check(ID, response).await?;
+            attempt.check().await?;
+            storage.check(&[], None)?;
         }
-        Ok::<_,common::BoxError>(())
+        Ok::<_, common::BoxError>(())
     }.await;
-    owner
-        .execute(
-            "DELETE FROM mail_recovery_quarantine_artifacts WHERE id=$1::text::uuid",
-            &[&artifact],
-        )
-        .await?;
-    owner
-        .execute(
-            "DELETE FROM mail_recovery_upload_sessions WHERE id=$1::text::uuid",
-            &[&session],
-        )
-        .await?;
-    owner
-        .execute(
-            "DELETE FROM mail_recovery_incidents WHERE id=$1::text::uuid",
-            &[&incident],
-        )
-        .await?;
-    common::remove_blob_account(&owner, &foreign).await?;
-    common::remove_blob_account(&owner, &account).await?;
+    recovery_fixture::cleanup(&owner, &incident, &account, &foreign).await?;
     result
+}
+
+#[tokio::test]
+async fn fork_consent_rejects_duplicate_decoded_device_ids() -> Result<(), common::BoxError> {
+    run_case("repeated").await
+}
+
+#[tokio::test]
+async fn fork_consent_requires_a_named_device() -> Result<(), common::BoxError> {
+    run_case("array").await
+}
+
+#[tokio::test]
+async fn fork_consent_rejects_a_null_device() -> Result<(), common::BoxError> {
+    run_case("null").await
+}
+
+#[tokio::test]
+async fn fork_consent_rejects_unknown_fields() -> Result<(), common::BoxError> {
+    run_case("unknown").await
+}
+
+#[tokio::test]
+async fn fork_consent_rejects_unpaired_utf16_escapes() -> Result<(), common::BoxError> {
+    run_case("unpaired").await
+}
+
+#[tokio::test]
+async fn fork_consent_rejects_arbitrary_device_uuid_wrappers() -> Result<(), common::BoxError> {
+    run_case("wrapped").await
+}
+
+#[tokio::test]
+async fn fork_consent_canonicalizes_a_compact_device_uuid() -> Result<(), common::BoxError> {
+    run_case("compact").await
 }
