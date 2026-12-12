@@ -1486,35 +1486,6 @@ cases! {
     guest_post_gateway_spoofed_xff => "POST", "gateway-spoofed-xff";
 }
 
-/// Regression: all four guest-invite registrations (auth and gateway listener,
-/// GET and POST) are ON/rust-auth in the bundled inventory (#342).
-#[test]
-fn guest_invite_bundled_registrations_stay_off_go_auth() {
-    let inventory: Value = serde_json::from_str(setjoind::inventory::BUNDLED).unwrap();
-    let mut seen: Vec<(String, String)> = Vec::new();
-    for r in inventory["routes"].as_array().unwrap() {
-        if r["path"] == PATH {
-            assert_eq!(r["state"], "ON", "{r}");
-            assert_eq!(r["upstream"], "rust-auth", "{r}");
-            seen.push((
-                r["listener"].as_str().unwrap().to_owned(),
-                r["method"].as_str().unwrap().to_owned(),
-            ));
-        }
-    }
-    seen.sort();
-    let want: Vec<(String, String)> = [
-        ("auth", "GET"),
-        ("auth", "POST"),
-        ("gateway", "GET"),
-        ("gateway", "POST"),
-    ]
-    .iter()
-    .map(|(a, b)| ((*a).to_owned(), (*b).to_owned()))
-    .collect();
-    assert_eq!(seen, want, "the four bundled guest-invite registrations");
-}
-
 #[tokio::test]
 async fn guest_get_status_mutant() {
     run("GET", "success", true).await.unwrap();

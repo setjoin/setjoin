@@ -374,3 +374,33 @@ fn federation_routes_keep_public_and_direct_auth_ownership() {
     }
     assert!(expected.is_empty(), "missing registrations {expected:?}");
 }
+
+#[test]
+fn guest_invite_both_methods_dispatch_to_auth_from_either_listener() {
+    const PATH: &str = "/auth/guest-invite/accept";
+    let mut seen = Vec::new();
+    for r in edge_routes().filter(|r| r.path == PATH) {
+        assert_eq!((r.family, r.target), (21, Target::RustAuth));
+        assert!(matches!(r.scope, Scope::Auth | Scope::Outer));
+        seen.push((r.scope.gateway(), r.method));
+    }
+    seen.sort();
+    assert_eq!(
+        seen,
+        [
+            (false, "GET"),
+            (false, "POST"),
+            (true, "GET"),
+            (true, "POST")
+        ]
+    );
+    for table in [
+        RouteTable::default(),
+        RouteTable::default().with_edge_routes(|r| !r.scope.gateway()),
+    ] {
+        for method in [Method::GET, Method::POST] {
+            let route = table.match_edge(&method, PATH).unwrap();
+            assert_eq!((route.path, route.target), (PATH, Target::RustAuth));
+        }
+    }
+}

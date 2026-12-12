@@ -2297,9 +2297,11 @@ async fn terms_gateway_dpop_bound_handled_natively() -> Result<(), Err> {
                 &raw,
             );
             let requests = std::mem::take(&mut *seen.lock().unwrap());
+            // The public /api mount is removed before dispatch to the auth listener.
+            let auth_path = path.strip_prefix("/api").unwrap_or(path);
             assert_eq!(
                 requests,
-                [(method.to_owned(), path.to_owned())],
+                [(method.to_owned(), auth_path.to_owned())],
                 "{method} {path}"
             );
         }
