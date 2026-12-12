@@ -1,6 +1,6 @@
 -- pgTAP: ca_policy_write.pg — CA-0a write reducers (guard + in-txn audit + F2 notify).
 BEGIN;
-SELECT plan(16);
+SELECT plan(18);
 SET app.capture_notify = 'on';
 
 INSERT INTO domains (id, name, is_local) VALUES (95200, 'pw.test', TRUE) ON CONFLICT DO NOTHING;
@@ -12,6 +12,13 @@ SELECT lives_ok(
   $$ SELECT ca_policy_upsert(82001, '203.0.113.5'::inet, NULL,
        '{"name":"pw-1","description":"d","state":"off","scope_type":"user","scope_target":"82001","conditions":{},"actions":{"action":"block"}}'::jsonb) $$,
   'ca_policy_upsert create succeeds');
+
+SELECT ok(
+  (SELECT state = 'off' AND NOT enabled FROM conditional_access_policies WHERE name = 'pw-1'),
+  'an off policy stays off on creation');
+SELECT is(
+  (SELECT after_state->>'state' FROM admin_audit_log WHERE action = 'ca_policy_create' ORDER BY id DESC LIMIT 1),
+  'off', 'the audit row preserves the requested off state');
 
 -- audit row written, action=ca_policy_create, target_type=conditional_access_policy
 SELECT is(
