@@ -164,6 +164,14 @@ struct Assign {
     department_id: Option<i64>,
 }
 
+// An absent key keeps the saved value on PUT. A supplied key must be an
+// array, including [] to clear the value. Reject JSON null as before.
+fn policy_list<'de, D: serde::Deserializer<'de>, T: serde::Deserialize<'de>>(
+    decoder: D,
+) -> Result<Option<Vec<T>>, D::Error> {
+    serde::Deserialize::deserialize(decoder).map(Some)
+}
+
 #[derive(Default, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct Policy {
@@ -172,18 +180,18 @@ struct Policy {
     enabled: Option<bool>,
     #[serde(rename = "overwriteDirectoryAddress")]
     overwrite: Option<bool>,
-    #[serde(rename = "condDepartment")]
-    departments: Vec<String>,
-    #[serde(rename = "condDomainIds")]
-    domains: Vec<i64>,
-    #[serde(rename = "condMailboxType")]
-    mailbox_types: Vec<String>,
-    #[serde(rename = "condAdOu")]
-    ad_ous: Vec<String>,
+    #[serde(rename = "condDepartment", deserialize_with = "policy_list")]
+    departments: Option<Vec<String>>,
+    #[serde(rename = "condDomainIds", deserialize_with = "policy_list")]
+    domains: Option<Vec<i64>>,
+    #[serde(rename = "condMailboxType", deserialize_with = "policy_list")]
+    mailbox_types: Option<Vec<String>>,
+    #[serde(rename = "condAdOu", deserialize_with = "policy_list")]
+    ad_ous: Option<Vec<String>>,
     #[serde(rename = "primaryTemplate")]
     primary: String,
-    #[serde(rename = "additionalTemplates")]
-    additional: Vec<String>,
+    #[serde(rename = "additionalTemplates", deserialize_with = "policy_list")]
+    additional: Option<Vec<String>>,
     #[serde(rename = "duplicateResolution")]
     duplicate: Option<String>,
 }
@@ -225,9 +233,9 @@ struct Apply {
     policy: Option<i64>,
 }
 
-/// Empty policy filters are SQL NULL. Elements have already been type-checked.
-fn filter_values<T: Clone>(values: &[T]) -> Option<Vec<T>> {
-    (!values.is_empty()).then(|| values.to_vec())
+/// For create and match count, both absent and empty filters mean unrestricted.
+fn filter_values<T>(values: Vec<T>) -> Option<Vec<T>> {
+    (!values.is_empty()).then_some(values)
 }
 
 fn present(text: &str) -> Option<&str> {
@@ -548,12 +556,12 @@ impl<K: KeySource + 'static> Intercept for AdminOrgPoliciesRoute<K> {
                         name: Some(&body.name),
                         enabled: body.enabled,
                         overwrite: body.overwrite,
-                        departments: filter_values(&body.departments),
-                        domains: filter_values(&body.domains),
-                        mailbox_types: filter_values(&body.mailbox_types),
-                        ad_ous: filter_values(&body.ad_ous),
+                        departments: body.departments.and_then(filter_values),
+                        domains: body.domains.and_then(filter_values),
+                        mailbox_types: body.mailbox_types.and_then(filter_values),
+                        ad_ous: body.ad_ous.and_then(filter_values),
                         primary: Some(&body.primary),
-                        additional: filter_values(&body.additional),
+                        additional: body.additional.and_then(filter_values),
                         duplicate: body.duplicate.as_deref(),
                     };
                     match db::policy_create(
@@ -596,12 +604,12 @@ impl<K: KeySource + 'static> Intercept for AdminOrgPoliciesRoute<K> {
                         name: present(&body.name),
                         enabled: body.enabled,
                         overwrite: body.overwrite,
-                        departments: filter_values(&body.departments),
-                        domains: filter_values(&body.domains),
-                        mailbox_types: filter_values(&body.mailbox_types),
-                        ad_ous: filter_values(&body.ad_ous),
+                        departments: body.departments,
+                        domains: body.domains,
+                        mailbox_types: body.mailbox_types,
+                        ad_ous: body.ad_ous,
                         primary: present(&body.primary),
-                        additional: filter_values(&body.additional),
+                        additional: body.additional,
                         duplicate: body.duplicate.as_deref(),
                     };
                     match db::policy_update(
@@ -696,14 +704,14 @@ impl<K: KeySource + 'static> Intercept for AdminOrgPoliciesRoute<K> {
                     let Ok(body) = json_body::<Conditions>(&mut r, 1 << 20).await else {
                         return plain(400, "invalid JSON");
                     };
-                    let domains = filter_values(&body.domains);
+                    let domains = filter_values(body.domains);
                     if domains
                         .as_ref()
                         .is_some_and(|ids| ids.iter().any(|id| *id <= 0))
                     {
                         return plain(400, "condDomainIds must contain positive domain IDs");
                     }
-                    let mailbox_types = filter_values(&body.mailbox_types);
+                    let mailbox_types = filter_values(body.mailbox_types);
                     if mailbox_types.as_ref().is_some_and(|types| {
                         types.iter().any(|t| {
                             !matches!(
@@ -717,10 +725,10 @@ impl<K: KeySource + 'static> Intercept for AdminOrgPoliciesRoute<K> {
                     match db::match_count(
                         &factory,
                         &admin_proof,
-                        &filter_values(&body.departments),
+                        &filter_values(body.departments),
                         &domains,
                         &mailbox_types,
-                        &filter_values(&body.ad_ous),
+                        &filter_values(body.ad_ous),
                     )
                     .await
                     {

@@ -298,7 +298,7 @@ pub fn template_problem(template: &str) -> Option<String> {
     None
 }
 
-/// The request fields of create and update (`None`/empty arrays mean absent).
+/// On update, `None` preserves a list and `Some(vec![])` clears it to SQL NULL.
 pub struct PolicyInput<'a> {
     pub priority: Option<i64>,
     pub name: Option<&'a str>,

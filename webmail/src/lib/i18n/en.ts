@@ -3567,11 +3567,13 @@ const en: Record<string, string> = {
   "admin.conditional_access.auth_strength.echo_one": "Require: {factor}",
   "admin.conditional_access.auth_strength.echo_and": "Require: {factors}",
   "admin.conditional_access.auth_strength.empty_matrix":
-    "A strength needs at least one factor combination.",
+    "Select at least one factor in each combination.",
   "admin.conditional_access.auth_strength.delete_title":
     'Delete strength "{name}"?',
   "admin.conditional_access.auth_strength.delete_body":
-    "Policies referencing it will fall back to block on next evaluation.",
+    "If this strength is removed, policies that require it will block sign-ins.",
+  "admin.conditional_access.auth_strength.delete_retained":
+    "{name} is still listed. The server kept this strength.",
   "admin.conditional_access.auth_strength.delete_token": "DELETE",
   "admin.conditional_access.auth_strength.saved_toast": "Saved {name}.",
   "admin.conditional_access.auth_strength.deleted_toast": "Deleted {name}.",
@@ -3580,6 +3582,9 @@ const en: Record<string, string> = {
   "admin.conditional_access.auth_strength.form_new": "New strength",
   "admin.conditional_access.auth_strength.form_edit": "Edit strength",
   "admin.conditional_access.auth_strength.name_label": "Strength name",
+  "admin.conditional_access.auth_strength.slug_label": "Strength identifier",
+  "admin.conditional_access.auth_strength.slug_hint":
+    "Policies use this unique identifier even if you rename the strength.",
   "admin.conditional_access.auth_strength.min_acr_label": "Minimum ACR level",
   "admin.conditional_access.auth_strength.add_branch": "+ Add OR branch",
   "admin.conditional_access.auth_strength.remove_branch":

@@ -353,7 +353,7 @@ pub const LOCATIONS_LIST: SqlContract = SqlContract {
         pg_rfc3339!("updated_at"),
         ", CASE WHEN deleted_at IS NULL THEN NULL ELSE ",
         pg_rfc3339!("deleted_at"),
-        " END FROM named_locations WHERE ($1::boolean OR deleted_at IS NULL) ORDER BY name ASC"
+        " END FROM named_locations WHERE ($1::boolean OR deleted_at IS NULL) ORDER BY name ASC, id ASC"
     ),
     params: &[Type::BOOL],
     columns: &[

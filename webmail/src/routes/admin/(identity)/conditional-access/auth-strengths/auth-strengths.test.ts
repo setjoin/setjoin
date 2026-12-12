@@ -4,6 +4,7 @@
  */
 import { render, screen, fireEvent, waitFor } from '@testing-library/svelte';
 import { describe, it, expect, vi, afterEach } from 'vitest';
+import { Toast, clearToasts } from '$lib/components/ui';
 import en from '$lib/i18n/en';
 import zh from '$lib/i18n/zh';
 import de from '$lib/i18n/de';
@@ -15,17 +16,18 @@ import AuthStrengthMatrix from './AuthStrengthMatrix.svelte';
 function makeStrength(overrides: Record<string, unknown> = {}) {
 	return {
 		id: 1,
+		slug: 'custom-mfa',
 		name: 'Custom MFA',
 		builtin: false,
 		min_acr: 'aal2',
-		combinations: [['password', 'totp']],
-		deleted_at: null,
+		requirement: [['password', 'totp']],
+		description: 'Custom strength',
 		...overrides,
 	};
 }
 
 function makeBuiltin(overrides: Record<string, unknown> = {}) {
-	return makeStrength({ id: 10, name: 'phishing-resistant', builtin: true, combinations: [['webauthn']], ...overrides });
+	return makeStrength({ id: 10, slug: 'phishing-resistant', name: 'Phishing-resistant MFA', builtin: true, requirement: [['webauthn']], ...overrides });
 }
 
 function stubFetch(strengths: unknown[], status = 200) {
@@ -97,8 +99,122 @@ describe('auth-strengths page — BUILT-IN PROTECTION', () => {
 	});
 });
 
-describe('auth-strengths page — DELETE (T2 dangerous arc)', () => {
+describe('auth-strengths page — CREATE / EDIT', () => {
 	afterEach(() => vi.restoreAllMocks());
+
+	it('creates a strength with a policy identifier and reads the saved requirement', async () => {
+		const fetchMock = vi.fn<typeof fetch>()
+			.mockResolvedValueOnce(Response.json([]))
+			.mockResolvedValueOnce(Response.json({ id: 12 }))
+			.mockResolvedValueOnce(Response.json([{
+				id: 12, slug: 'branch-key', name: 'Branch key', description: '', builtin: false,
+				min_acr: 'aal2', requirement: [['webauthn']]
+			}]));
+		vi.stubGlobal('fetch', fetchMock);
+		render(AuthStrengthsPage);
+		await fireEvent.click(await screen.findByTestId('as-empty-cta'));
+		await fireEvent.input(screen.getByLabelText('Strength name'), { target: { value: 'Branch key' } });
+		const identifier = screen.getByLabelText('Strength identifier');
+		await fireEvent.change(screen.getByRole('combobox'), { target: { value: 'aal2' } });
+		await fireEvent.click(screen.getByRole('checkbox', { name: 'WebAuthn' }));
+		const save = screen.getByRole('button', { name: 'Save' }) as HTMLButtonElement;
+		expect(save.disabled).toBe(true);
+		await fireEvent.input(identifier, { target: { value: 'branch-key' } });
+		await fireEvent.click(save);
+		const [path, init] = fetchMock.mock.calls[1];
+		expect(path).toBe('/api/admin/conditional-access/auth-strengths');
+		expect(init?.method).toBe('POST');
+		expect(JSON.parse(String(init?.body))).toEqual({
+			slug: 'branch-key', name: 'Branch key', min_acr: 'aal2', combinations: [['webauthn']]
+		});
+		expect((await screen.findByTestId('as-card-12')).textContent).toContain('webauthn');
+		expect(fetchMock.mock.calls[2][0]).toBe('/api/admin/conditional-access/auth-strengths-list');
+		expect(screen.queryByRole('dialog')).toBeNull();
+	});
+
+	it('prevents duplicate edits and retains the draft when the strength no longer exists', async () => {
+		let reply!: (response: Response) => void;
+		const pending = new Promise<Response>((resolve) => { reply = resolve; });
+		const fetchMock = vi.fn<typeof fetch>()
+			.mockResolvedValueOnce(Response.json([makeStrength()]))
+			.mockReturnValueOnce(pending);
+		vi.stubGlobal('fetch', fetchMock);
+		render(AuthStrengthsPage);
+		await fireEvent.click(await screen.findByRole('button', { name: 'Edit' }));
+		const name = screen.getByLabelText('Strength name');
+		await fireEvent.input(name, { target: { value: 'My draft' } });
+		const save = screen.getByRole('button', { name: 'Save' });
+		await fireEvent.click(save);
+		expect(name).toBeDisabled();
+		expect(screen.getByRole('button', { name: 'Cancel' })).toBeDisabled();
+		expect(screen.queryByRole('button', { name: 'Close' })).toBeNull();
+		await fireEvent.click(save);
+		const detail = 'authentication strength not found';
+		reply(Response.json({ detail }, { status: 404 }));
+		expect(await screen.findByRole('alert')).toHaveTextContent(detail);
+		expect(fetchMock).toHaveBeenCalledTimes(2);
+		expect(name).toHaveValue('My draft');
+		expect(save).toBeEnabled();
+	});
+
+	it('keeps the identifier and existing factors on edit and rejects an unfinished OR branch', async () => {
+		const fetchMock = vi.fn<typeof fetch>()
+			.mockResolvedValueOnce(Response.json([makeStrength()]))
+			.mockResolvedValueOnce(Response.json({ id: 1 }))
+			.mockResolvedValueOnce(Response.json([makeStrength({
+				name: 'Renamed', requirement: [['password', 'totp'], ['webauthn']]
+			})]));
+		vi.stubGlobal('fetch', fetchMock);
+		render(AuthStrengthsPage);
+		await fireEvent.click(await screen.findByRole('button', { name: 'Edit' }));
+		const slug = screen.getByLabelText('Strength identifier') as HTMLInputElement;
+		expect(slug.value).toBe('custom-mfa');
+		expect(slug.readOnly).toBe(true);
+		expect((screen.getByRole('combobox') as HTMLSelectElement).value).toBe('aal2');
+		await fireEvent.input(screen.getByLabelText('Strength name'), { target: { value: 'Renamed' } });
+		await fireEvent.click(screen.getByTestId('as-add-branch'));
+		const save = screen.getByRole('button', { name: 'Save' });
+		await fireEvent.click(save);
+		expect(screen.getByTestId('as-empty-matrix-msg')).toBeTruthy();
+		expect(fetchMock).toHaveBeenCalledTimes(1);
+		await fireEvent.click(screen.getAllByRole('checkbox', { name: 'WebAuthn' })[1]);
+		await fireEvent.click(save);
+		const [path, init] = fetchMock.mock.calls[1];
+		expect(path).toBe('/api/admin/conditional-access/auth-strengths/1');
+		expect(init?.method).toBe('PUT');
+		expect(JSON.parse(String(init?.body))).toEqual({
+			slug: 'custom-mfa', name: 'Renamed', min_acr: 'aal2',
+			combinations: [['password', 'totp'], ['webauthn']]
+		});
+		expect(await screen.findByText('Renamed')).toBeTruthy();
+		expect(screen.getByText('password + totp')).toBeTruthy();
+		expect(screen.getByText('webauthn')).toBeTruthy();
+	});
+});
+
+describe('auth-strengths page — DELETE (T2 dangerous arc)', () => {
+	afterEach(() => {
+		vi.restoreAllMocks();
+		clearToasts();
+	});
+
+	it('keeps the strength visible when the server acknowledges deletion but retains it', async () => {
+		const fetchMock = vi.fn<typeof fetch>()
+			.mockResolvedValueOnce(Response.json([makeStrength()]))
+			.mockResolvedValueOnce(new Response(null, { status: 204 }))
+			.mockResolvedValueOnce(Response.json([makeStrength()]));
+		vi.stubGlobal('fetch', fetchMock);
+		render(Toast);
+		render(AuthStrengthsPage);
+		await fireEvent.click(await screen.findByTestId('as-delete-btn-1'));
+		await fireEvent.input(screen.getByTestId('as-delete-type-input'), { target: { value: 'DELETE' } });
+		await fireEvent.click(screen.getByTestId('as-delete-confirm-btn'));
+		expect(fetchMock.mock.calls[1][0]).toBe('/api/admin/conditional-access/auth-strengths/1');
+		expect(fetchMock.mock.calls[1][1]?.method).toBe('DELETE');
+		expect(await screen.findByRole('alert')).toHaveTextContent('Custom MFA is still listed');
+		expect(screen.getByTestId('as-card-1')).toBeTruthy();
+		expect(screen.queryByText('Deleted Custom MFA.')).toBeNull();
+	});
 
 	it('custom delete opens confirm Dialog with blast-radius message', async () => {
 		stubFetch([makeStrength()]);
@@ -298,6 +414,8 @@ describe('auth-strengths — i18n completeness', () => {
 	const REQUIRED = [
 		'admin.conditional_access.auth_strength.empty',
 		'admin.conditional_access.auth_strength.empty_cta',
+		'admin.conditional_access.auth_strength.slug_label',
+		'admin.conditional_access.auth_strength.slug_hint',
 		'admin.conditional_access.auth_strength.builtin_badge',
 		'admin.conditional_access.auth_strength.or_branch',
 		'admin.conditional_access.auth_strength.echo_one',
@@ -305,6 +423,7 @@ describe('auth-strengths — i18n completeness', () => {
 		'admin.conditional_access.auth_strength.empty_matrix',
 		'admin.conditional_access.auth_strength.delete_title',
 		'admin.conditional_access.auth_strength.delete_body',
+		'admin.conditional_access.auth_strength.delete_retained',
 		'admin.conditional_access.auth_strength.delete_token',
 		'admin.conditional_access.auth_strength.saved_toast',
 	];

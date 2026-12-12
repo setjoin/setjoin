@@ -31,6 +31,7 @@ case!(loc_update_foreign, "loc-update", "foreign");
 case!(loc_update_denied, "loc-update", "denied");
 case!(loc_update_invalid, "loc-update", "invalid");
 case!(loc_update_empty_name, "loc-update", "empty-name");
+case!(loc_update_rejects_export_trust_key, "loc-update", "unknown");
 case!(loc_update_missing, "loc-update", "missing");
 case!(loc_update_repeat, "loc-update", "repeat");
 
@@ -68,6 +69,11 @@ case!(str_update_invalid, "str-update", "invalid");
 case!(str_update_builtin, "str-update", "builtin");
 case!(str_update_missing, "str-update", "missing");
 case!(str_update_partial, "str-update", "partial");
+case!(
+    str_update_null_retains_requirement,
+    "str-update",
+    "raw-null"
+);
 case!(str_update_repeat, "str-update", "repeat");
 
 case!(str_delete_success, "str-delete", "success");

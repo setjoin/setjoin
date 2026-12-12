@@ -3626,11 +3626,13 @@ const de: Record<string, string> = {
   "admin.conditional_access.auth_strength.echo_one": "Erforderlich: {factor}",
   "admin.conditional_access.auth_strength.echo_and": "Erforderlich: {factors}",
   "admin.conditional_access.auth_strength.empty_matrix":
-    "Eine Stärke benötigt mindestens eine Faktorkombination.",
+    "Wählen Sie für jede Kombination mindestens einen Faktor aus.",
   "admin.conditional_access.auth_strength.delete_title":
     'Stärke „{name}" löschen?',
   "admin.conditional_access.auth_strength.delete_body":
-    "Richtlinien, die darauf verweisen, werden bei der nächsten Auswertung auf Sperren zurückfallen.",
+    "Wird diese Stärke gelöscht, blockieren Richtlinien, die sie erfordern, die Anmeldung.",
+  "admin.conditional_access.auth_strength.delete_retained":
+    "{name} ist weiterhin aufgelistet. Der Server hat die Stärke beibehalten.",
   "admin.conditional_access.auth_strength.delete_token": "DELETE",
   "admin.conditional_access.auth_strength.saved_toast": "{name} gespeichert.",
   "admin.conditional_access.auth_strength.deleted_toast": "{name} gelöscht.",
@@ -3639,6 +3641,9 @@ const de: Record<string, string> = {
   "admin.conditional_access.auth_strength.form_new": "Neue Stärke",
   "admin.conditional_access.auth_strength.form_edit": "Stärke bearbeiten",
   "admin.conditional_access.auth_strength.name_label": "Name der Stärke",
+  "admin.conditional_access.auth_strength.slug_label": "Kennung der Stärke",
+  "admin.conditional_access.auth_strength.slug_hint":
+    "Richtlinien verwenden diese eindeutige Kennung auch nach dem Umbenennen der Stärke.",
   "admin.conditional_access.auth_strength.min_acr_label":
     "Minimales ACR-Niveau",
   "admin.conditional_access.auth_strength.add_branch":

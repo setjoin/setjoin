@@ -156,7 +156,7 @@ fn refusal(action: &str, label: &str, path: &str, again: bool) -> Option<Value> 
         (
             _,
             "invalid" | "typed" | "folded" | "null-body" | "typed-array" | "float-priority"
-            | "nulls" | "null-entry",
+            | "nulls" | "null-entry" | "null-list",
         ) => bad("invalid JSON"),
         ("dept-create", "empty-name") => bad("name required"),
         ("dept-create", "bad-name") => bad("resource name contains forbidden character"),
@@ -409,6 +409,19 @@ async fn run_inner(action: &str, label: &str) -> Result<(), BoxError> {
             )
             .await?;
     }
+    // Start PUT cases with populated lists so an omitted key, [], and a
+    // replacement value are distinguishable in the reply and in PostgreSQL.
+    if action == "policy-update" {
+        owner
+            .execute(
+                "UPDATE email_address_policies SET cond_department=ARRAY['admin10-eng'],
+                 cond_domain_ids=ARRAY[$2::bigint], cond_mailbox_type=ARRAY['personal'],
+                 cond_ad_ou=ARRAY['ou=eng'], additional_templates=ARRAY['{user_name}@{domain}']
+                 WHERE id=$1 AND name='admin10-policy-two'",
+                &[&P2, &t.domain],
+            )
+            .await?;
+    }
     let job_floor: i64 = owner
         .query_one(
             "SELECT CASE WHEN is_called THEN last_value ELSE 0 END FROM eap_apply_jobs_id_seq",
@@ -555,6 +568,7 @@ async fn run_inner(action: &str, label: &str) -> Result<(), BoxError> {
                     }
                 }
                 ("policy-create", l) => match l {
+                    "null-list" => same(r#"{"name":"admin10-null","primaryTemplate":"{given_name}@{domain}","condDomainIds":null}"#),
                     "invalid" | "bad-json" => same("{\"name\":"),
                     "no-name" => same("{\"primaryTemplate\":\"{given_name}@{domain}\"}"),
                     "no-template" => same("{\"name\":\"admin10-bare\"}"),
@@ -573,6 +587,8 @@ async fn run_inner(action: &str, label: &str) -> Result<(), BoxError> {
      _=>                    json!({"name":"admin10-full <p> & co","priority":50,"enabled":true,"overwriteDirectoryAddress":true,"condDepartment":["admin10-eng","dept <x>"],"condDomainIds":[t.domain],"condMailboxType":["personal"],"condAdOu":["ou=eng"],"primaryTemplate":"{given_name}.{surname}@{domain}","additionalTemplates":["{first_initial}{surname}@{domain}","{user_name}@{domain}"],"duplicateResolution":"numeric_suffix"}).to_string(),
                 },
                 ("policy-update", l) => match l {
+                    "empty-arrays" => same(r#"{"condDepartment":[],"condDomainIds":[],"condMailboxType":[],"condAdOu":[],"additionalTemplates":[]}"#),
+                    "null-list" => same(r#"{"additionalTemplates":null}"#),
                     "invalid" | "bad-json" => same("{\"name\":"),
                     "dup" => same("{\"priority\":10}"),
                     "empty" => same("{}"),
@@ -604,6 +620,7 @@ async fn run_inner(action: &str, label: &str) -> Result<(), BoxError> {
      _=>                    format!("{{\"policyId\":{P1},\"userId\":{},\"mailboxId\":{}}}", t.user, t.mailbox),
                 },
                 ("policy-match-count", l) => match l {
+                    "null-list" => same(r#"{"condMailboxType":null}"#),
                     "invalid" | "bad-json" => same("{\"condDepartment\":"),
                     "none" => same("{\"condDepartment\":[\"admin10-nowhere\"]}"),
      "domain"=>                    json!({"condDomainIds":[t.domain],"condMailboxType":["personal"]}).to_string(),

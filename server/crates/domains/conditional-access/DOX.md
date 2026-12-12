@@ -59,8 +59,21 @@ grant combination, AAL and remediation.
 
 `crates/admin-adapters/src/conditional_access_more.rs` serves the console.
 Named locations, strengths, break-glass accounts, revocations, templates
-and imports use receipted reducer commands. Use arrays for location ranges
-and settings. An explicit null for strength combinations clears them.
+and imports use receipted reducer commands.
+
+- `GET .../named-locations` returns `ip_ranges`, `countries` and `is_trusted`.
+  With `include_deleted=1`, active and deleted rows can share names. Sort
+  by name then ID. POST and PUT take `cidrs`, `countries`, `is_trusted`,
+  `name` and `description`. Preserve countries and description when editing
+  only the ranges. The export uses `cidrs` and `trusted`.
+- `GET .../auth-strengths-list` returns method combinations in `requirement`.
+  POST and PUT to `.../auth-strengths` and `.../auth-strengths/{id}` accept
+  `combinations` as an array of method lists. Creation requires `slug` and
+  `name`. On PUT, an omitted or null `combinations` preserves the current
+  requirement and `[]` clears it. A custom strength DELETE currently records
+  the audit and returns 204 while retaining the row. Check the list again
+  before reporting removal.
+
 Import and comparison require a list of policy objects. Empty lists are
 valid. Do not include database diagnostics in rejection responses.
 

@@ -292,7 +292,9 @@ impl Change<'_> {
                     json!([["password", "totp"], ["webauthn"]])
                 };
             }
-            "str-update" if label == "partial" => row["name"] = json!("only-name"),
+            "str-update" if matches!(label, "partial" | "raw-null") => {
+                row["name"] = json!("only-name")
+            }
             "str-update" => {
                 row["name"] = json!("Renamed");
                 row["min_acr"] = json!("aal3");

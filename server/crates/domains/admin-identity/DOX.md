@@ -138,7 +138,12 @@ jobs, current progress and database failure distinct.
 
 Use `rust_admin_department_*` for department changes. Validate positive
 parents, self or descendant moves, empty updates and sort order before
-rewriting paths. Policy filters and templates are typed collections.
+rewriting paths. Policy filters and additional templates are typed arrays.
+On create and match count, an absent or empty filter is unrestricted. PUT
+keeps omitted lists, replaces populated lists and clears `[]` to SQL NULL.
+An empty PostgreSQL array would match no recipients. Policy reads omit
+cleared lists. Verify the response and stored values in
+`suite_admin::admin_org_policies::policy_update_*`.
 `rust_admin_eap_reorder` swaps priorities in two phases within one
 transaction. A collision with an unlisted priority is 409. Preview checks
 positive IDs and maps BZ076 to 422 and BZ075 to 409. Match count validates
