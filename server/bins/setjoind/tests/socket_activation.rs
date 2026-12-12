@@ -41,6 +41,183 @@ fn spawn_activated(
     common::OwnedChild::spawn(&mut cmd)
 }
 
+// Keep registration blocked in this test's private database. A process
+// told to stop during preflight must never become ready after release.
+#[tokio::test]
+async fn sigterm_during_schedule_registration_cannot_start_the_host() {
+    use std::os::unix::process::ExitStatusExt;
+
+    let owner = common::test_db_dsn();
+    let app = common::app_db_dsn();
+    let worker = common::worker_db_dsn();
+    let (mut db, conn) = tokio_postgres::connect(&owner, tokio_postgres::NoTls)
+        .await
+        .unwrap();
+    let driver = tokio::spawn(conn);
+    let hold = db.transaction().await.unwrap();
+    hold.batch_execute("LOCK TABLE public.worker_schedules IN SHARE MODE")
+        .await
+        .unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let config = common::temp_config_file(tmp.path());
+    let (notify_path, notify) = common::bind_notify_socket(tmp.path());
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut host = spawn_activated(
+        &listener,
+        "http",
+        "--subsystems=all",
+        &[
+            ("DB_DSN", &app),
+            ("DB_DIRECT_DSN", &app),
+            ("DB_WORKER_DSN", &worker),
+            ("DB_OWNER_DSN", &owner),
+            ("CONFIG_PATH", config.to_str().unwrap()),
+            ("NOTIFY_SOCKET", notify_path.to_str().unwrap()),
+            ("JWT_SECRET", JWT_SECRET),
+            ("JWT_SIGNING_ALG", "ES256"),
+            ("DB_ENCRYPTION_KEY", common::TEST_DB_ENC_KEY),
+        ],
+    );
+    drop(listener);
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let waiting: bool = hold
+                .query_one(
+                    "SELECT EXISTS (SELECT 1 FROM pg_locks
+                     WHERE relation = 'public.worker_schedules'::regclass AND NOT granted
+                       AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))",
+                    &[],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            if waiting {
+                break;
+            }
+            assert!(host.child.try_wait().unwrap().is_none());
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("worker schedule registration reached the lock");
+    host.send_sigterm();
+    let stopped = host.wait_exit(Duration::from_secs(1));
+    hold.rollback().await.unwrap();
+    drop(db);
+    driver.await.unwrap().unwrap();
+    let status = stopped
+        .or_else(|| host.wait_exit(Duration::from_secs(30)))
+        .expect("host must terminate");
+    let events = common::drain_notify(&notify);
+    assert!(events.is_empty(), "interrupted boot emitted {events:?}");
+    assert!(
+        stopped.is_some(),
+        "shutdown waited for schedule registration"
+    );
+    assert!(status.success() || status.signal() == Some(libc::SIGTERM));
+    TcpListener::bind(addr).expect("interrupted boot released its listener");
+}
+
+// ARCH-037 and ARCH-042 require a single readiness boundary. A failed
+// replacement must leave systemd's queued connections for the next process.
+#[tokio::test]
+async fn failed_http_bind_preserves_the_activated_auth_queue_for_restart() {
+    use std::io::{Read, Write};
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let owner = common::test_db_dsn();
+    let app = common::app_db_dsn();
+    let worker = common::worker_db_dsn();
+    let tmp = tempfile::tempdir().unwrap();
+    let config = common::temp_config_file(tmp.path());
+    let (notify_path, notify) = common::bind_notify_socket(tmp.path());
+    let auth = TcpListener::bind("127.0.0.1:0").unwrap();
+    let occupied = TcpListener::bind("127.0.0.1:0").unwrap();
+    // The supervised sidecar observer makes an initial request on start.
+    let asr = TcpListener::bind("127.0.0.1:0").unwrap();
+    asr.set_nonblocking(true).unwrap();
+    let asr_url = format!("http://{}", asr.local_addr().unwrap());
+    let mut queued = std::net::TcpStream::connect(auth.local_addr().unwrap()).unwrap();
+    queued
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    queued
+        .write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .unwrap();
+    let start = |http: &str| {
+        spawn_activated(
+            &auth,
+            "auth",
+            "--subsystems=all",
+            &[
+                ("DB_DSN", &app),
+                ("DB_DIRECT_DSN", &app),
+                ("DB_WORKER_DSN", &worker),
+                ("DB_OWNER_DSN", &owner),
+                ("CONFIG_PATH", config.to_str().unwrap()),
+                ("NOTIFY_SOCKET", notify_path.to_str().unwrap()),
+                ("GATEWAY_LISTEN", http),
+                ("ASR_URL", &asr_url),
+                ("JWT_SECRET", JWT_SECRET),
+                ("JWT_SIGNING_ALG", "ES256"),
+                ("DB_ENCRYPTION_KEY", common::TEST_DB_ENC_KEY),
+            ],
+        )
+    };
+    let addr = occupied.local_addr().unwrap().to_string();
+    let mut failed = start(&addr);
+    assert_eq!(
+        failed.wait_exit(Duration::from_secs(20)).unwrap().code(),
+        Some(1)
+    );
+    let error = failed.read_stderr();
+    assert!(error.contains(&format!("listen {addr}:")), "{error}");
+    assert!(common::drain_notify(&notify).is_empty());
+    assert!(
+        matches!(asr.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+        "supervised worker contacted the sidecar before HTTP bind succeeded"
+    );
+    queued.set_nonblocking(true).unwrap();
+    let before_restart = queued.peek(&mut [0]);
+    assert!(
+        matches!(&before_restart, Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+        "failed boot consumed an auth request before the HTTP bind: {before_restart:?}"
+    );
+    queued.set_nonblocking(false).unwrap();
+    let mut replacement = start("127.0.0.1:0");
+    common::wait_notify(
+        &notify,
+        &mut replacement,
+        "READY=1",
+        Duration::from_secs(20),
+    );
+    let mut response = String::new();
+    queued.read_to_string(&mut response).unwrap();
+    assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
+    assert!(response.ends_with(r#"{"status":"ok"}"#), "{response}");
+    let asr = tokio::net::TcpListener::from_std(asr).unwrap();
+    let mut request = String::new();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (conn, _) = asr.accept().await.unwrap();
+        BufReader::new(conn).read_line(&mut request).await.unwrap();
+    })
+    .await
+    .expect("worker probes the sidecar after successful restart");
+    assert_eq!(request, "GET /readyz HTTP/1.1\r\n");
+    replacement.send_sigterm();
+    common::wait_notify(
+        &notify,
+        &mut replacement,
+        "STOPPING=1",
+        Duration::from_secs(10),
+    );
+    assert!(replacement
+        .wait_exit(Duration::from_secs(30))
+        .unwrap()
+        .success());
+}
+
 #[tokio::test]
 async fn socket_activation_http_and_auth_slots_emit_ready_and_stopping() {
     let owner_dsn = common::test_db_dsn();

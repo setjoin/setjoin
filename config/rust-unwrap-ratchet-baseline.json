@@ -296,11 +296,6 @@
       "expect": 1,
       "panic": 0
     },
-    "server/bins/gateway/src/runtime/workers.rs": {
-      "unwrap": 0,
-      "expect": 1,
-      "panic": 0
-    },
     "server/bins/gateway/src/scim.rs": {
       "unwrap": 0,
       "expect": 2,
@@ -419,11 +414,6 @@
     "server/bins/release/src/main.rs": {
       "unwrap": 3,
       "expect": 0,
-      "panic": 0
-    },
-    "server/bins/setjoind/src/lib.rs": {
-      "unwrap": 0,
-      "expect": 1,
       "panic": 0
     },
     "server/bins/updater/src/adopt.rs": {

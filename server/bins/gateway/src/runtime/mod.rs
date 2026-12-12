@@ -24,10 +24,43 @@ use crate::{Config, Gateway, TrustedProxies};
 /// Default unified graceful shutdown drain budget across all active subsystems.
 pub const DEFAULT_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Owned by the runtime but not polled until every listener has bound and
+/// all fallible startup checks have passed.
+pub type DeferredTask = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
+
+/// Keep LISTEN available while workers settle, even when shutdown follows
+/// READY immediately. The caller holds the guard through the host's lifetime
+/// so a failed or dropped boot still closes the actor and its connection.
+pub fn spawn_listen_hub(
+    direct_dsn: String,
+) -> Result<(ListenHub, tokio_util::sync::DropGuard), setjoin_pg::ListenHubError> {
+    let stop = CancellationToken::new();
+    let hub = ListenHub::spawn(direct_dsn, stop.clone())?;
+    Ok((hub, stop.drop_guard()))
+}
+
+/// Install both handlers synchronously, before announcing readiness. Polling
+/// the returned future later cannot lose a signal sent just after READY.
+pub fn shutdown_signal() -> Result<impl std::future::Future<Output = ()>, String> {
+    use tokio::signal::unix::{signal, SignalKind};
+    let mut term =
+        signal(SignalKind::terminate()).map_err(|e| format!("SIGTERM registration: {e}"))?;
+    let mut interrupt =
+        signal(SignalKind::interrupt()).map_err(|e| format!("SIGINT registration: {e}"))?;
+    Ok(async move {
+        tokio::select! {
+            _ = term.recv() => {}
+            _ = interrupt.recv() => {}
+        }
+    })
+}
+
 /// Composition inputs for [`run_with_options`].
 pub struct RuntimeOptions {
     pub subsystems: Subsystems,
     pub auth_authority: Option<Arc<dyn AuthAuthority>>,
+    /// Use [`spawn_listen_hub`] so cancelling `shutdown` leaves LISTEN
+    /// available until this runtime has drained its peers.
     pub listen_hub: Option<ListenHub>,
     pub activated: Activated,
     pub sd_notify: SdNotify,
@@ -38,10 +71,10 @@ pub struct RuntimeOptions {
     pub shared_threat_gate: Option<Arc<setjoin_threat::Gate>>,
     pub reload_auth_on_sighup: bool,
     pub drain_timeout: Duration,
-    /// Additional caller-owned tasks (e.g. standalone auth listener) to drain
+    /// Additional tasks (e.g. a dedicated auth listener) to start and drain
     /// concurrently inside the single `drain_timeout` window before `listen_hub`
     /// tears down (#543).
-    pub extra_tasks: Vec<tokio::task::JoinHandle<()>>,
+    pub extra_tasks: Vec<DeferredTask>,
     pub boot_posture: Arc<setjoin_boot::BootPosture>,
     /// Start `NotifyIntentDrain` unconditionally when `subsystems.workers` and
     /// `DB_DSN` are configured (true in `setjoind`, false in legacy `setjoin-server`
@@ -58,6 +91,34 @@ pub struct RuntimeOptions {
 }
 
 impl RuntimeOptions {
+    /// Unified host defaults for exactly the selected subsystems.
+    pub fn new(
+        subsystems: Subsystems,
+        activated: Activated,
+        sd_notify: SdNotify,
+        shutdown: CancellationToken,
+        boot_posture: Arc<setjoin_boot::BootPosture>,
+    ) -> Self {
+        Self {
+            subsystems,
+            auth_authority: None,
+            listen_hub: None,
+            activated,
+            sd_notify,
+            shutdown,
+            allow_private_keys: subsystems.auth,
+            shared_threat_gate: None,
+            reload_auth_on_sighup: subsystems.auth,
+            drain_timeout: DEFAULT_DRAIN_TIMEOUT,
+            extra_tasks: Vec::new(),
+            boot_posture,
+            always_run_notify_drain: subsystems.workers,
+            enable_work_queue: false,
+            tx_factory: None,
+            worker_pool: None,
+        }
+    }
+
     /// Legacy `setjoin-server` defaults.
     pub fn legacy(
         activated: Activated,
@@ -65,26 +126,19 @@ impl RuntimeOptions {
         boot_posture: Arc<setjoin_boot::BootPosture>,
     ) -> Self {
         Self {
-            subsystems: Subsystems::ALL,
-            auth_authority: None,
-            listen_hub: None,
-            activated,
-            sd_notify,
-            shutdown: CancellationToken::new(),
-            allow_private_keys: true,
-            shared_threat_gate: None,
             reload_auth_on_sighup: false,
-            drain_timeout: DEFAULT_DRAIN_TIMEOUT,
-            extra_tasks: Vec::new(),
-            boot_posture,
             // Wave 2.1 (#548): run NotifyIntentDrain unconditionally in default
             // setjoin-server so app_notify never strands intents; honor the
             // legacy idle matrix (RUST_WORKERS_ON="" + GO_WORKERS_OFF=notify-intent-drain).
             always_run_notify_drain: !(std::env::var("RUST_WORKERS_ON").as_deref() == Ok("")
                 && workers::listed("GO_WORKERS_OFF", crate::notify_drain::NAME)),
-            enable_work_queue: false,
-            tx_factory: None,
-            worker_pool: None,
+            ..Self::new(
+                Subsystems::ALL,
+                activated,
+                sd_notify,
+                CancellationToken::new(),
+                boot_posture,
+            )
         }
     }
 }
@@ -227,38 +281,16 @@ pub async fn run_with_options(
     mut options: RuntimeOptions,
 ) -> Result<(), String> {
     setjoin_tls::install_default_provider();
-    // Guard caller-provided extra_tasks (e.g. setjoind auth_runtime / standalone
-    // auth listener) so any early boot failure cancels shutdown and aborts them
-    // cleanly instead of leaving detached JoinHandles running.
-    struct ExtraTasksGuard {
-        shutdown: CancellationToken,
-        handles: Vec<tokio::task::JoinHandle<()>>,
-    }
-    impl ExtraTasksGuard {
-        fn take(mut self) -> Vec<tokio::task::JoinHandle<()>> {
-            std::mem::take(&mut self.handles)
-        }
-    }
-    impl Drop for ExtraTasksGuard {
-        fn drop(&mut self) {
-            if !self.handles.is_empty() {
-                self.shutdown.cancel();
-                for h in self.handles.drain(..) {
-                    h.abort();
-                }
-            }
-        }
-    }
-    let extra_tasks_guard = ExtraTasksGuard {
-        shutdown: options.shutdown.clone(),
-        handles: std::mem::take(&mut options.extra_tasks),
-    };
-
+    // Also cancel the host on early boot failure.
+    let _cancel_on_exit = options.shutdown.clone().drop_guard();
     let subsystems = options.subsystems;
     if subsystems.is_empty() {
         return Err("at least one subsystem must be enabled".into());
     }
     options.activated.validate_for_subsystems(subsystems)?;
+    if options.shutdown.is_cancelled() {
+        return Ok(());
+    }
     if let Some(err) = crate::acme::retirement_error_from_env() {
         return Err(err);
     }
@@ -689,21 +721,9 @@ pub async fn run_with_options(
         None
     };
 
-    if let Some(sup) = supervisor.as_mut() {
-        if let Some(observer) = switch_observer {
-            sup.spawn("switch-readiness", move |ctx| observer.run(ctx));
-        }
-        workers::spawn_rules_retro(sup);
-        if let Some(store) = meet_reconcile {
-            let livekit = crate::meet_livekit::LiveKit::from_env();
-            sup.spawn(crate::meet_worker::NAME, move |ctx| async move {
-                crate::meet_worker::MeetReconcile::new(ctx.pool, livekit, Some(store))
-                    .run_until(ctx.cancel.cancelled_owned())
-                    .await;
-                Ok(())
-            });
-        }
-        let wq_consumer_spawned = true;
+    // Validate and register schedules during preflight. No supervised task may
+    // claim work or probe a sidecar until all listeners and services are ready.
+    let schedule_runner = if let Some(sup) = supervisor.as_ref() {
         let mut scheduled_tasks = build_supervised_schedule_tasks_with_extras(
             true,
             &configured_workers,
@@ -719,96 +739,14 @@ pub async fn run_with_options(
                 crate::supervisor::schedule::ScheduleRunnerConfig::default(),
             );
             runner.register_all(&sup.ctx().schedule_store).await?;
-            sup.spawn("schedule-runner", move |ctx| runner.run(ctx));
+            Some(runner)
+        } else {
+            None
         }
-        // Durable staging promote recovery/verification (`BlobPromoteConsumer`) boots
-        // whenever S3 storage is constructible (including default 127.0.0.1:9000) so
-        // committed `blob.promote_recover` and `blob.promote_verify` intents never
-        // stall unprocessed (#551). WORM arming and residual `blob.s3_reap_retry`
-        // drain boot alongside when blob-cleanup, work-queue, or WORM is enabled (#549/#551).
-        if let Some(store) = promote_store.clone() {
-            let promote_consumer = crate::supervisor::worm::BlobPromoteConsumer::new(store.clone());
-            sup.spawn("blob-promote-consumer", move |ctx| {
-                promote_consumer.run(ctx)
-            });
-            if blob_cleanup_store.is_some() || work_queue.is_some() || worm_enabled {
-                let worm_consumer = crate::supervisor::worm::WormArmConsumer::new(store.clone());
-                sup.spawn("worm-arm-consumer", move |ctx| worm_consumer.run(ctx));
-                let reap_consumer = crate::supervisor::worm::BlobReapRetryConsumer::new(store);
-                sup.spawn("blob-reap-retry-consumer", move |ctx| {
-                    reap_consumer.run(ctx)
-                });
-            }
-        }
-        // Wave 3.2/3.3 (#557/#558): opt-in content-addressed extraction, SKIP LOCKED
-        // single-writer search leader (indexing + lawful purge compaction), and
-        // watermark-complete eDiscovery consumer (strictly OFF unless
-        // SETJOIN_SEARCH_TIER2_ENABLED=true).
-        if search_runtime.config().tier2_enabled {
-            if let (Some(engine), Some(store)) = (search_runtime.tier2().cloned(), promote_store) {
-                let single_flight = Arc::new(setjoin_search::ExtractionSingleFlight::default());
-                let extract_consumer =
-                    crate::supervisor::search_worker::SearchExtractConsumer::new(store.clone())
-                        .with_single_flight(Arc::clone(&single_flight));
-                sup.spawn("search-extract-consumer", move |ctx| {
-                    extract_consumer.run(ctx)
-                });
-                let rpc_url = search_runtime
-                    .config()
-                    .node_rpc_url
-                    .clone()
-                    .unwrap_or_else(|| format!("http://{listen}"));
-                // Start strictly non-leader until SearchLeaderElector acquires the lease.
-                search_runtime.set_leader_active(false);
-                let leader_elector = crate::supervisor::search_worker::SearchLeaderElector::new(
-                    Arc::clone(&engine),
-                    store,
-                    rpc_url,
-                    search_runtime.config().leader_lease_secs,
-                )
-                .with_single_flight(single_flight)
-                .with_freshness_fence(search_runtime.freshness_fence().clone())
-                .with_leader_gate(search_runtime.leader_gate());
-                sup.spawn("search-leader-elector", move |ctx| leader_elector.run(ctx));
-                let edisc_engine: Option<Arc<dyn setjoin_search::SearchEngine>> =
-                    Some(Arc::clone(&engine) as Arc<dyn setjoin_search::SearchEngine>);
-                let ediscovery_consumer =
-                    crate::supervisor::search_worker::SearchEdiscoveryConsumer::new(edisc_engine)
-                        .with_local_tantivy(engine);
-                sup.spawn("search-ediscovery-consumer", move |ctx| {
-                    ediscovery_consumer.run(ctx)
-                });
-            }
-        }
-        // Wire durable WorkQueue + legacy SKIP LOCKED drain consumer for
-        // bulk_role_jobs, eap_apply_jobs, and guest_notification_intents,
-        // taking ownership so standalone loops are not duplicated.
-        let sup_bulk = admin_jobs.as_mut().and_then(|a| a.bulk.take());
-        let sup_eap = admin_jobs.as_mut().and_then(|a| a.eap.take());
-        let sup_push = push_drain.take();
-        if sup_bulk.is_some() || sup_eap.is_some() || sup_push.is_some() {
-            let legacy_consumer =
-                crate::supervisor::legacy::LegacyJobDrainConsumer::new(sup_bulk, sup_eap, sup_push);
-            sup.spawn("legacy-job-drain", move |ctx| legacy_consumer.run(ctx));
-        }
-        // Reclaim expired WorkQueue leases whenever supervised WorkQueue
-        // consumers are active without the standalone `work-queue` worker.
-        if wq_consumer_spawned && work_queue.is_none() {
-            sup.spawn("work-reclaim-expired", |ctx| async move {
-                let mut tick = tokio::time::interval(Duration::from_secs(10));
-                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                loop {
-                    tokio::select! {
-                        biased;
-                        _ = ctx.cancel.cancelled() => return Ok(()),
-                        _ = tick.tick() => {
-                            let _ = ctx.work_queue.reclaim_expired(100).await;
-                        }
-                    }
-                }
-            });
-        }
-    }
+    } else {
+        None
+    };
+
     let ldap = if subsystems.http || subsystems.workers {
         workers::ldap_runtime()?
     } else {
@@ -913,6 +851,7 @@ pub async fn run_with_options(
     let mut gateway_opt = None;
     let mut chain_ready: Option<(setjoin_pg::AppPool, String)> = None;
     let mut group_listener_stop = None;
+    let mut _local_hub_guard = None;
     let shared_tx_factory = match options.tx_factory.clone() {
         Some(tx) => Some(tx),
         None if (subsystems.http || subsystems.protocols) && configuration_exec.is_some() => {
@@ -945,16 +884,20 @@ pub async fn run_with_options(
                     .ok()
                     .filter(|s| !s.is_empty())
                 {
-                    options.listen_hub = Some(
-                        ListenHub::spawn(direct, options.shutdown.clone())
-                            .map_err(|e| format!("open LISTEN hub: {e}"))?,
-                    );
+                    let (hub, guard) =
+                        spawn_listen_hub(direct).map_err(|e| format!("open LISTEN hub: {e}"))?;
+                    _local_hub_guard = Some(guard);
+                    options.listen_hub = Some(hub);
                 }
             }
             let (tx, rx) = tokio::sync::watch::channel(false);
             let (factory, listener) = setjoin_authz::policy_runtime::runtime_tx_factory(
-                app_pool, Some(worker.admin_pool()), options.listen_hub.as_ref(), rx,
-            ).await?;
+                app_pool,
+                Some(worker.admin_pool()),
+                options.listen_hub.as_ref(),
+                rx,
+            )
+            .await?;
             options.worker_pool = Some(worker);
             group_listener_stop = listener.map(|handle| (tx, handle));
             Some(factory)
@@ -1179,6 +1122,119 @@ pub async fn run_with_options(
         }
         None => None,
     };
+
+    // Preserve normal process termination while async preflight can block.
+    // From here through READY, registering handlers and launching peers is
+    // synchronous, so no pending shutdown waits behind a startup operation.
+    if options.shutdown.is_cancelled() {
+        return Ok(());
+    }
+    let stop_signal = shutdown_signal()?;
+    if let Some(sup) = supervisor.as_mut() {
+        if let Some(observer) = switch_observer {
+            sup.spawn("switch-readiness", move |ctx| observer.run(ctx));
+        }
+        workers::spawn_rules_retro(sup);
+        if let Some(store) = meet_reconcile {
+            let livekit = crate::meet_livekit::LiveKit::from_env();
+            sup.spawn(crate::meet_worker::NAME, move |ctx| async move {
+                crate::meet_worker::MeetReconcile::new(ctx.pool, livekit, Some(store))
+                    .run_until(ctx.cancel.cancelled_owned())
+                    .await;
+                Ok(())
+            });
+        }
+        if let Some(runner) = schedule_runner {
+            sup.spawn("schedule-runner", move |ctx| runner.run(ctx));
+        }
+        // Durable staging promote recovery/verification (`BlobPromoteConsumer`) boots
+        // whenever S3 storage is constructible (including default 127.0.0.1:9000) so
+        // committed `blob.promote_recover` and `blob.promote_verify` intents never
+        // stall unprocessed (#551). WORM arming and residual `blob.s3_reap_retry`
+        // drain boot alongside when blob-cleanup, work-queue, or WORM is enabled (#549/#551).
+        if let Some(store) = promote_store.clone() {
+            let promote_consumer = crate::supervisor::worm::BlobPromoteConsumer::new(store.clone());
+            sup.spawn("blob-promote-consumer", move |ctx| {
+                promote_consumer.run(ctx)
+            });
+            if blob_cleanup_store.is_some() || work_queue.is_some() || worm_enabled {
+                let worm_consumer = crate::supervisor::worm::WormArmConsumer::new(store.clone());
+                sup.spawn("worm-arm-consumer", move |ctx| worm_consumer.run(ctx));
+                let reap_consumer = crate::supervisor::worm::BlobReapRetryConsumer::new(store);
+                sup.spawn("blob-reap-retry-consumer", move |ctx| {
+                    reap_consumer.run(ctx)
+                });
+            }
+        }
+        // Wave 3.2/3.3 (#557/#558): opt-in content-addressed extraction, SKIP LOCKED
+        // single-writer search leader (indexing + lawful purge compaction), and
+        // watermark-complete eDiscovery consumer (strictly OFF unless
+        // SETJOIN_SEARCH_TIER2_ENABLED=true).
+        if search_runtime.config().tier2_enabled {
+            if let (Some(engine), Some(store)) = (search_runtime.tier2().cloned(), promote_store) {
+                let single_flight = Arc::new(setjoin_search::ExtractionSingleFlight::default());
+                let extract_consumer =
+                    crate::supervisor::search_worker::SearchExtractConsumer::new(store.clone())
+                        .with_single_flight(Arc::clone(&single_flight));
+                sup.spawn("search-extract-consumer", move |ctx| {
+                    extract_consumer.run(ctx)
+                });
+                let rpc_url = search_runtime
+                    .config()
+                    .node_rpc_url
+                    .clone()
+                    .unwrap_or_else(|| format!("http://{listen}"));
+                // Start strictly non-leader until SearchLeaderElector acquires the lease.
+                search_runtime.set_leader_active(false);
+                let leader_elector = crate::supervisor::search_worker::SearchLeaderElector::new(
+                    Arc::clone(&engine),
+                    store,
+                    rpc_url,
+                    search_runtime.config().leader_lease_secs,
+                )
+                .with_single_flight(single_flight)
+                .with_freshness_fence(search_runtime.freshness_fence().clone())
+                .with_leader_gate(search_runtime.leader_gate());
+                sup.spawn("search-leader-elector", move |ctx| leader_elector.run(ctx));
+                let edisc_engine: Option<Arc<dyn setjoin_search::SearchEngine>> =
+                    Some(Arc::clone(&engine) as Arc<dyn setjoin_search::SearchEngine>);
+                let ediscovery_consumer =
+                    crate::supervisor::search_worker::SearchEdiscoveryConsumer::new(edisc_engine)
+                        .with_local_tantivy(engine);
+                sup.spawn("search-ediscovery-consumer", move |ctx| {
+                    ediscovery_consumer.run(ctx)
+                });
+            }
+        }
+        // Wire durable WorkQueue + legacy SKIP LOCKED drain consumer for
+        // bulk_role_jobs, eap_apply_jobs, and guest_notification_intents,
+        // taking ownership so standalone loops are not duplicated.
+        let sup_bulk = admin_jobs.as_mut().and_then(|a| a.bulk.take());
+        let sup_eap = admin_jobs.as_mut().and_then(|a| a.eap.take());
+        let sup_push = push_drain.take();
+        if sup_bulk.is_some() || sup_eap.is_some() || sup_push.is_some() {
+            let legacy_consumer =
+                crate::supervisor::legacy::LegacyJobDrainConsumer::new(sup_bulk, sup_eap, sup_push);
+            sup.spawn("legacy-job-drain", move |ctx| legacy_consumer.run(ctx));
+        }
+        // Reclaim expired WorkQueue leases whenever supervised WorkQueue
+        // consumers are active without the standalone `work-queue` worker.
+        if work_queue.is_none() {
+            sup.spawn("work-reclaim-expired", |ctx| async move {
+                let mut tick = tokio::time::interval(Duration::from_secs(10));
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = ctx.cancel.cancelled() => return Ok(()),
+                        _ = tick.tick() => {
+                            let _ = ctx.work_queue.reclaim_expired(100).await;
+                        }
+                    }
+                }
+            });
+        }
+    }
 
     // Unified root CancellationToken + JoinSet for all background tasks and protocol listeners.
     let root_stop = options.shutdown.clone();
@@ -1606,8 +1662,18 @@ pub async fn run_with_options(
         });
     }
 
+    // JoinSet retains ownership even when the cooperative join times out.
+    // Dropping an individually awaited JoinHandle would detach its listener.
+    for task in options.extra_tasks {
+        bg_tasks.spawn(async move {
+            task.await;
+            ("host", Ok(()))
+        });
+    }
     // All active listeners are bound and initialized; notify systemd READY=1.
-    let _ = options.sd_notify.notify_ready();
+    if !root_stop.is_cancelled() {
+        let _ = options.sd_notify.notify_ready();
+    }
 
     // Serve HTTP/HTTPS (or wait for shutdown when HTTP subsystem is disabled).
     let serve_stop = root_stop.clone();
@@ -1639,7 +1705,7 @@ pub async fn run_with_options(
             root_stop.cancel();
         },
         () = root_stop.cancelled() => {},
-        () = workers::shutdown_signal() => {
+        () = stop_signal => {
             root_stop.cancel();
         },
         error = async {
@@ -1672,7 +1738,6 @@ pub async fn run_with_options(
     let _ = options.sd_notify.notify_stopping();
     let _ = watch_stop_tx.send(true);
     let listen_hub_shutdown = options.listen_hub;
-    let mut extra_tasks = extra_tasks_guard.take();
 
     let mut first_error: Option<String> = None;
     let sup_shutdown_handle =
@@ -1685,27 +1750,17 @@ pub async fn run_with_options(
             }
         };
         let bg_drain = async {
-            let mut bg_err: Option<String> = None;
             while let Some(joined) = bg_tasks.join_next().await {
                 match joined {
                     Ok((_, Ok(()))) => {}
                     Ok((name, Err(err))) => {
-                        if bg_err.is_none() {
-                            bg_err = Some(format!("{name}: {err}"));
-                        }
+                        first_error.get_or_insert_with(|| format!("{name}: {err}"));
                     }
                     Err(err) => {
-                        if bg_err.is_none() {
-                            bg_err = Some(format!("background task join error: {err}"));
-                        }
+                        first_error
+                            .get_or_insert_with(|| format!("background task join error: {err}"));
                     }
                 }
-            }
-            bg_err
-        };
-        let extra_drain = async {
-            while let Some(handle) = extra_tasks.pop() {
-                let _ = handle.await;
             }
         };
         let storage_drain = async {
@@ -1725,41 +1780,29 @@ pub async fn run_with_options(
                 dispatcher.shutdown().await;
             }
         };
-        let (_, bg_err, _, _, _, _) = tokio::join!(
+        tokio::join!(
             http_drain,
             bg_drain,
-            extra_drain,
             storage_drain,
             tls_drain,
             webhook_drain
         );
-        bg_err
     })
     .await;
 
-    match coop_result {
-        Ok(Some(err)) => first_error = Some(err),
-        Ok(None) => {}
-        Err(_) => {
-            eprintln!(
+    if coop_result.is_err() {
+        eprintln!(
                 "setjoin-gateway: cooperative drain expired after {:?}; aborting remaining tasks within {:?} ceiling",
                 coop_budget, options.drain_timeout
             );
-            bg_tasks.abort_all();
-            let reap_budget = hard_deadline
-                .saturating_duration_since(std::time::Instant::now())
-                .min(Duration::from_secs(2));
-            let _ = tokio::time::timeout(reap_budget, async {
-                while bg_tasks.join_next().await.is_some() {}
-                for handle in extra_tasks {
-                    if !handle.is_finished() {
-                        handle.abort();
-                        let _ = handle.await;
-                    }
-                }
-            })
-            .await;
-        }
+        bg_tasks.abort_all();
+        let reap_budget = hard_deadline
+            .saturating_duration_since(std::time::Instant::now())
+            .min(Duration::from_secs(2));
+        let _ = tokio::time::timeout(reap_budget, async {
+            while bg_tasks.join_next().await.is_some() {}
+        })
+        .await;
     }
 
     // Await WorkerSupervisor shutdown (which handles its own abort + safe-lease release)

@@ -19,7 +19,10 @@ use setjoin_authz::profile_jwt::ProfileKeys;
 use setjoin_boot::Subsystems;
 use setjoin_gateway::activation::{Activated, SdNotify};
 use setjoin_gateway::configuration::{Runtime as ConfigRuntime, Settings};
-use setjoin_gateway::runtime::{run_with_options, RuntimeOptions, DEFAULT_DRAIN_TIMEOUT};
+use setjoin_gateway::runtime::{
+    run_with_options, shutdown_signal, spawn_listen_hub, DeferredTask, RuntimeOptions,
+    DEFAULT_DRAIN_TIMEOUT,
+};
 use setjoin_pg::{AdminWorkerPool, AppPool, ListenHub};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
@@ -441,15 +444,6 @@ fn build_auth_tls(
     setjoin_auth::load_reloading_tls_config(cert, key).map(Some)
 }
 
-async fn shutdown_signal() {
-    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        .expect("install SIGTERM handler");
-    tokio::select! {
-        _ = tokio::signal::ctrl_c() => {}
-        _ = term.recv() => {}
-    }
-}
-
 /// Compose and execute all enabled subsystems until shutdown.
 pub async fn run_subsystems(
     subsystems: Subsystems,
@@ -459,10 +453,15 @@ pub async fn run_subsystems(
     shutdown: CancellationToken,
     boot_posture: Arc<setjoin_boot::BootPosture>,
 ) -> Result<(), String> {
+    // Propagate every early return or dropped boot future to all child tasks.
+    let _cancel_on_exit = shutdown.clone().drop_guard();
     if subsystems.is_empty() {
         return Err("at least one subsystem must be enabled".into());
     }
     activated.validate_for_subsystems(subsystems)?;
+    if shutdown.is_cancelled() {
+        return Ok(());
+    }
 
     // Spawn ONE shared DB_DIRECT_DSN ListenHub for all subsystems in this process.
     let db_dsn = std::env::var("DB_DSN").ok().filter(|s| !s.is_empty());
@@ -470,14 +469,17 @@ pub async fn run_subsystems(
         .ok()
         .filter(|s| !s.is_empty())
         .or_else(|| db_dsn.clone());
-    let listen_hub = if let Some(direct) = direct_dsn {
-        let hub = ListenHub::spawn(direct, shutdown.clone())
-            .map_err(|e| format!("listen hub init failed: {e}"))?;
-        let _ = tokio::time::timeout(Duration::from_secs(5), hub.wait_connected()).await;
-        Some(hub)
-    } else {
-        None
-    };
+    let (listen_hub, _hub_guard) = direct_dsn
+        .map(spawn_listen_hub)
+        .transpose()
+        .map_err(|e| format!("listen hub init failed: {e}"))?
+        .unzip();
+    if let Some(hub) = &listen_hub {
+        tokio::select! {
+            _ = shutdown.cancelled() => return Ok(()),
+            _ = tokio::time::timeout(Duration::from_secs(5), hub.wait_connected()) => {}
+        }
+    }
 
     // Auth-only mode (`--subsystems=auth`): bind standalone auth listener or Slot::Auth.
     if subsystems.auth && !subsystems.http && !subsystems.protocols && !subsystems.workers {
@@ -488,12 +490,6 @@ pub async fn run_subsystems(
             boot_posture.clone(),
         )
         .await?;
-        let auth_runtime_task = auth.auth_runtime.take().map(|tasks| {
-            let stop = shutdown.clone();
-            tokio::spawn(async move {
-                tasks.run_until(stop.cancelled_owned()).await;
-            })
-        });
         let listener = match activated.auth.take() {
             Some(listener) => listener,
             None => TcpListener::bind(&auth.config_listen)
@@ -504,73 +500,79 @@ pub async fn run_subsystems(
         let bound = listener
             .local_addr()
             .map_err(|e| format!("auth listener address: {e}"))?;
-        eprintln!("setjoind: auth listening on {bound}");
-        let _ = sd_notify.notify_ready();
-
         let mut hup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
             .map_err(|e| format!("SIGHUP registration: {e}"))?;
-        let reload_server = auth.server.clone();
-        let stop_sig = shutdown.clone();
-        let signal_task = tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    _ = stop_sig.cancelled() => break,
-                    _ = shutdown_signal() => {
-                        stop_sig.cancel();
-                        break;
-                    }
-                    sig = hup.recv() => {
-                        if sig.is_none() {
-                            break;
-                        }
-                        match reload_server.reload() {
-                            Ok(()) => eprintln!("auth config reload: rearmed=[internal_api_key]"),
-                            Err(error) => eprintln!("setjoind: auth reload failed: {error}"),
-                        }
-                    }
-                }
-            }
-        });
-
-        let serve_stop = shutdown.clone();
-        let notify_stop = sd_notify.clone();
-        // Wave 2.1 (#548): spawn lightweight NotifyIntentDrain in standalone
-        // `--subsystems=auth` mode using the resolved auth/YAML config DSN so
-        // session_revoke / identity_link intents are never stranded even on
-        // YAML-only setups when `workers` is stopped or on another host.
+        // The standalone notification drain uses the resolved auth/YAML
+        // configuration even when workers are on another node (#548).
         let resolved_worker = auth.config_worker_dsn.clone().or_else(|| {
             let s = configuration.startup_settings().string("db.worker_dsn");
             (!s.is_empty()).then_some(s)
         });
-        let auth_notify_drain = resolved_worker
+        let notify_pool = resolved_worker
             .as_deref()
             .map(|dsn| setjoin_pg::WorkerPool::from_dsn(dsn, 4))
             .transpose()
-            .map_err(|e| format!("open notify worker pool: {e}"))?
-            .map(|db| {
-                let stop = shutdown.clone();
-                let worker = setjoin_gateway::notify_drain::NotifyIntentDrain::new(db);
-                tokio::spawn(async move {
-                    worker.run_until(stop.cancelled_owned()).await;
-                })
+            .map_err(|e| format!("open notify worker pool: {e}"))?;
+        if shutdown.is_cancelled() {
+            return Ok(());
+        }
+        let stop_signal = shutdown_signal()?;
+        tokio::pin!(stop_signal);
+        let mut active = tokio::task::JoinSet::new();
+        if let Some(tasks) = auth.auth_runtime.take() {
+            let stop = shutdown.clone();
+            active.spawn(async move {
+                tasks.run_until(stop.cancelled_owned()).await;
             });
-        setjoin_auth::serve_http_until(auth.server.clone(), listener, tls, async move {
-            serve_stop.cancelled().await;
-            let _ = notify_stop.notify_stopping();
+        }
+        if let Some(db) = notify_pool {
+            let stop = shutdown.clone();
+            let worker = setjoin_gateway::notify_drain::NotifyIntentDrain::new(db);
+            active.spawn(async move {
+                worker.run_until(stop.cancelled_owned()).await;
+            });
+        }
+        let serve_stop = shutdown.clone();
+        let server = auth.server.clone();
+        active.spawn(async move {
+            // A listener that exits independently also stops its peers.
+            let _on_exit = serve_stop.clone().drop_guard();
+            setjoin_auth::serve_http_until(server, listener, tls, serve_stop.cancelled_owned())
+                .await;
+        });
+        eprintln!("setjoind: auth listening on {bound}");
+        if !shutdown.is_cancelled() {
+            let _ = sd_notify.notify_ready();
+        }
+        loop {
+            tokio::select! {
+                _ = shutdown.cancelled() => break,
+                _ = &mut stop_signal => break,
+                sig = hup.recv() => {
+                    if sig.is_none() {
+                        break;
+                    }
+                    match auth.server.reload() {
+                        Ok(()) => eprintln!("auth config reload: rearmed=[internal_api_key]"),
+                        Err(error) => eprintln!("setjoind: auth reload failed: {error}"),
+                    }
+                }
+            }
+        }
+        shutdown.cancel();
+        let _ = sd_notify.notify_stopping();
+        tokio::time::timeout(DEFAULT_DRAIN_TIMEOUT, async move {
+            while let Some(result) = active.join_next().await {
+                result.map_err(|err| format!("auth task join error: {err}"))?;
+            }
+            drop(auth);
+            if let Some(hub) = listen_hub {
+                hub.shutdown().await;
+            }
+            Ok::<(), String>(())
         })
-        .await;
-        if let Some(handle) = auth_notify_drain {
-            let _ = handle.await;
-        }
-        if let Some(handle) = auth_runtime_task {
-            let _ = handle.await;
-        }
-        signal_task.abort();
-        let _ = signal_task.await;
-        drop(auth);
-        if let Some(hub) = listen_hub {
-            hub.shutdown().await;
-        }
+        .await
+        .map_err(|_| "auth shutdown deadline expired")??;
         eprintln!("setjoind: shutting down");
         return Ok(());
     }
@@ -616,43 +618,13 @@ pub async fn run_subsystems(
     // TLS BEFORE `READY=1`, then pass the serve task into `RuntimeOptions::extra_tasks`
     // so it drains concurrently within the single 30-second shutdown budget BEFORE
     // `listen_hub` shuts down.
-    // Guard spawned extra tasks (e.g. auth_runtime, standalone auth listener,
-    // notify_drain) so any early boot error cancels and aborts them cleanly
-    // instead of detaching orphan JoinHandles.
-    struct ExtraTasksGuard {
-        shutdown: CancellationToken,
-        handles: Vec<tokio::task::JoinHandle<()>>,
-    }
-    impl ExtraTasksGuard {
-        fn new(shutdown: CancellationToken) -> Self {
-            Self {
-                shutdown,
-                handles: Vec::new(),
-            }
-        }
-        fn push(&mut self, h: tokio::task::JoinHandle<()>) {
-            self.handles.push(h);
-        }
-        fn take(mut self) -> Vec<tokio::task::JoinHandle<()>> {
-            std::mem::take(&mut self.handles)
-        }
-    }
-    impl Drop for ExtraTasksGuard {
-        fn drop(&mut self) {
-            if !self.handles.is_empty() {
-                self.shutdown.cancel();
-                for h in self.handles.drain(..) {
-                    h.abort();
-                }
-            }
-        }
-    }
-
-    let mut extra_tasks = ExtraTasksGuard::new(shutdown.clone());
+    // A failed boot drops these futures without accepting queued connections
+    // or starting the drains.
+    let mut extra_tasks: Vec<DeferredTask> = Vec::new();
     // Absorb `setjoin_threat::RuntimeTasks` into supervised graceful shutdown (#549).
     if let Some(tasks) = auth_bundle.as_mut().and_then(|b| b.auth_runtime.take()) {
         let stop = shutdown.clone();
-        extra_tasks.push(tokio::spawn(async move {
+        extra_tasks.push(Box::pin(async move {
             tasks.run_until(stop.cancelled_owned()).await;
         }));
     }
@@ -664,7 +636,7 @@ pub async fn run_subsystems(
         eprintln!("setjoind: auth listening on {bound}");
         let server = bundle.server.clone();
         let stop = shutdown.clone();
-        extra_tasks.push(tokio::spawn(async move {
+        extra_tasks.push(Box::pin(async move {
             setjoin_auth::serve_http_until(server, listener, tls, stop.cancelled_owned()).await;
         }));
     }
@@ -718,7 +690,7 @@ pub async fn run_subsystems(
         if let Some(pool) = injected_worker_pool.clone() {
             let stop = shutdown.clone();
             let drainer = setjoin_gateway::notify_drain::NotifyIntentDrain::new(pool);
-            extra_tasks.push(tokio::spawn(async move {
+            extra_tasks.push(Box::pin(async move {
                 drainer.run_until(stop.cancelled_owned()).await;
             }));
         }
@@ -735,14 +707,16 @@ pub async fn run_subsystems(
         let (watch_tx, watch_rx) = tokio::sync::watch::channel(false);
         let (factory, listener) = setjoin_authz::policy_runtime::runtime_tx_factory(
             app_pool,
-            injected_worker_pool.as_ref().map(setjoin_pg::WorkerPool::admin_pool),
+            injected_worker_pool
+                .as_ref()
+                .map(setjoin_pg::WorkerPool::admin_pool),
             listen_hub.as_ref(),
             watch_rx,
         )
         .await?;
         if let Some(handle) = listener {
             let stop = shutdown.clone();
-            extra_tasks.push(tokio::spawn(async move {
+            extra_tasks.push(Box::pin(async move {
                 stop.cancelled().await;
                 drop(watch_tx);
                 let _ = handle.await;
@@ -753,22 +727,13 @@ pub async fn run_subsystems(
         None
     };
     let options = RuntimeOptions {
-        subsystems,
         auth_authority,
         listen_hub,
-        activated,
-        sd_notify,
-        shutdown,
-        allow_private_keys: subsystems.auth,
         shared_threat_gate: shared_gate,
-        reload_auth_on_sighup: subsystems.auth,
-        drain_timeout: DEFAULT_DRAIN_TIMEOUT,
-        extra_tasks: extra_tasks.take(),
-        boot_posture,
-        always_run_notify_drain: subsystems.workers,
-        enable_work_queue: false,
+        extra_tasks,
         tx_factory: injected_tx_factory,
         worker_pool: injected_worker_pool,
+        ..RuntimeOptions::new(subsystems, activated, sd_notify, shutdown, boot_posture)
     };
 
     let result = run_with_options(configuration, options).await;

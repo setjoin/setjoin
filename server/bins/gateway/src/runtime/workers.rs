@@ -259,10 +259,7 @@ pub(super) fn session_worker() -> Result<Option<(Arc<SessionDenylist>, String)>,
             "setjoin-gateway: RUST_WORKERS_ON contains retired worker `tls-ticket-keys` (#560); ignoring (rustls now manages TLS session tickets in-process; run upgrade.sh refresh-gateway-env to clean config.env)"
         );
     }
-    let Some(_) = std::env::var("DB_DSN")
-        .ok()
-        .filter(|dsn| !dsn.is_empty())
-    else {
+    let Some(_) = std::env::var("DB_DSN").ok().filter(|dsn| !dsn.is_empty()) else {
         return Ok(None);
     };
     let direct = std::env::var("DB_DIRECT_DSN")
@@ -270,16 +267,10 @@ pub(super) fn session_worker() -> Result<Option<(Arc<SessionDenylist>, String)>,
         .filter(|dsn| !dsn.is_empty())
         .ok_or("DB_DIRECT_DSN is required for the session listener")?;
     let db = worker_pool(4)?;
-    Ok(Some((Arc::new(SessionDenylist::new(db.admin_pool())), direct)))
-}
-
-pub(super) async fn shutdown_signal() {
-    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        .expect("install SIGTERM handler");
-    tokio::select! {
-        _ = tokio::signal::ctrl_c() => {}
-        _ = term.recv() => {}
-    }
+    Ok(Some((
+        Arc::new(SessionDenylist::new(db.admin_pool())),
+        direct,
+    )))
 }
 
 pub(super) fn approval_worker(
@@ -300,8 +291,7 @@ pub(super) fn approval_worker(
         .ok()
         .filter(|s| !s.is_empty())
         .ok_or("DB_DIRECT_DSN is required for approval-notify")?;
-    setjoin_pg::workers::DirectListener::validate_dsn(&direct)
-        .map_err(|_| "invalid direct DSN")?;
+    setjoin_pg::workers::DirectListener::validate_dsn(&direct).map_err(|_| "invalid direct DSN")?;
     let secret = crate::approvals::link_secret_from_env();
     let hostname = std::env::var("HOSTNAME")
         .ok()
@@ -911,7 +901,9 @@ mod tests {
         ];
         let saved: Vec<_> = keys.iter().map(|k| (*k, std::env::var(k).ok())).collect();
         for k in keys {
-            unsafe { std::env::remove_var(k); }
+            unsafe {
+                std::env::remove_var(k);
+            }
         }
 
         assert!(worker_pool(2).is_err());
@@ -941,7 +933,10 @@ mod tests {
         assert!(spam_trainer_worker().is_err());
 
         let extra_keys = ["DB_ENCRYPTION_KEY", "AUDIT_HMAC_KEY", "HOSTNAME"];
-        let saved_extra: Vec<_> = extra_keys.iter().map(|k| (*k, std::env::var(k).ok())).collect();
+        let saved_extra: Vec<_> = extra_keys
+            .iter()
+            .map(|k| (*k, std::env::var(k).ok()))
+            .collect();
         unsafe {
             std::env::set_var("DB_DSN", "postgres://u:p@127.0.0.1:1/db");
         }
@@ -974,7 +969,10 @@ mod tests {
         let _ = drive_preview_worker();
         let _ = drive_watch_worker();
         let _ = session_worker();
-        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
         rt.block_on(async {
             let disp = webhook_dispatcher().unwrap();
             let _ = webhook_workers(disp.as_ref());
@@ -984,7 +982,10 @@ mod tests {
         });
 
         unsafe {
-            std::env::set_var("DB_WORKER_DSN", "postgres://u:p@127.0.0.1:1/db?connect_timeout=1");
+            std::env::set_var(
+                "DB_WORKER_DSN",
+                "postgres://u:p@127.0.0.1:1/db?connect_timeout=1",
+            );
             std::env::set_var(
                 "RUST_WORKERS_ON",
                 "dmarc-report,mail-work,mailbox-lifecycle,migration-runner,drive-watch,blob-cleanup,session-denylist-refresh,mail-work-queue",
