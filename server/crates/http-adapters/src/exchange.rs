@@ -158,12 +158,12 @@ impl<K: KeySource + 'static> Intercept for ExchangeRoute<K> {
                 Err(refusal) => return crate::deny::answer(refusal, r, &c).await,
             };
             let Some(operation) = crate::jmap::random() else {
-                return crate::mailboxes::bare(503, "service unavailable", &c, "");
+                return c.problem(503, "service unavailable", "");
             };
             let id = crate::jmap::reply::request_id(r.headers().get("x-request-id"), operation);
             let client_ip = c.identity.client_ip.to_string();
             let Ok(user) = factory.mint_user_from_authorized(&auth, &client_ip).await else {
-                return crate::mailboxes::bare(500, "database error", &c, &id);
+                return c.problem(500, "database error", &id);
             };
             let what = action(r.method(), r.uri().path()).expect("matched route");
             let permission = if what == Action::Publish {
@@ -208,7 +208,7 @@ impl<K: KeySource + 'static> Intercept for ExchangeRoute<K> {
                     operation,
                 )
                 .await;
-                return crate::mailboxes::bare(403, "Forbidden", &c, &id);
+                return c.problem(403, "Forbidden", &id);
             };
             let scope = admin.enforced_domain_scope().unwrap_or(0);
             if !matches!(
@@ -223,14 +223,14 @@ impl<K: KeySource + 'static> Intercept for ExchangeRoute<K> {
                     &factory, &user, &client_ip, permission, operation,
                 )
                 .await;
-                return crate::mailboxes::bare(400, "reason_required", &c, &id);
+                return c.problem(400, "reason_required", &id);
             }
-            let path = crate::guests_input::go_utf8(&crate::routes::unescape(
+            let path = setjoin_http_wire::query::path_text(
                 r.uri()
                     .path()
                     .strip_prefix("/api")
                     .unwrap_or(r.uri().path()),
-            ));
+            );
             let lang = language(r.headers());
             let problem = |status, detail: &str| {
                 crate::mailboxes::render(
@@ -549,7 +549,7 @@ impl<K: KeySource + 'static> Intercept for ExchangeRoute<K> {
 }
 
 fn json_reply(raw: &str, head: bool, c: &RequestContext, id: String) -> Response<Body> {
-    let body = setjoin_mailboxes::go_escape(&setjoin_mailboxes::migration::compact(raw)) + "\n";
+    let body = setjoin_mailboxes::migration::compact(raw) + "\n";
     let large_head = body.len() > 2048 && head;
     let chunked = body.len() > 2048 && !head;
     let mut response = crate::jmap::reply::response(body, c.identity.proto, id);
@@ -701,12 +701,12 @@ async fn bundle(
 ) -> Response<Body> {
     use http_body_util::BodyExt;
     use setjoin_mailboxes::{exchange as db, exchange_artifact as crypto};
-    let path = crate::guests_input::go_utf8(&crate::routes::unescape(
+    let path = setjoin_http_wire::query::path_text(
         r.uri()
             .path()
             .strip_prefix("/api")
             .unwrap_or(r.uri().path()),
-    ));
+    );
     let lang = language(r.headers());
     let problem = |status, detail: &str| {
         crate::mailboxes::render(
@@ -886,12 +886,12 @@ async fn publish(
     id: &str,
 ) -> Response<Body> {
     use setjoin_mailboxes::{exchange as db, exchange_artifact as crypto};
-    let path = crate::guests_input::go_utf8(&crate::routes::unescape(
+    let path = setjoin_http_wire::query::path_text(
         r.uri()
             .path()
             .strip_prefix("/api")
             .unwrap_or(r.uri().path()),
-    ));
+    );
     let lang = language(r.headers());
     let problem = |status, detail: &str| {
         crate::mailboxes::render(

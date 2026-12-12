@@ -264,7 +264,7 @@ pub async fn audit_list(
     let since_text: Option<String> = since.map(str::to_owned);
     let mut tx = factory.begin_admin_read(admin).await?;
     let rows = tx
-        .query_iterated_contract(
+        .query_contract(
             &sql::LINK_PROTECT_AUDIT_LIST,
             &[&since_text, &url_hash, &limit],
         )

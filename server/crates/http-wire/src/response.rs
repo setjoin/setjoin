@@ -211,17 +211,22 @@ pub fn random_operation() -> Option<[u8; 16]> {
 }
 
 pub fn render_problem<E: Send + Sync + 'static>(
-    problem: &Problem<'_>,
+    problem: &Problem,
     language: Option<&str>,
     scheme: &str,
     request_id: &str,
 ) -> Response<BoxBody<Bytes, E>> {
-    let status = StatusCode::from_u16(problem.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-    problem_response(problem.body(), status, language, scheme, request_id)
+    problem_response(
+        problem.body(),
+        problem.status(),
+        language,
+        scheme,
+        request_id,
+    )
 }
 
-/// Go's `httputil.WriteProblemStatus`: minimal problem, empty instance, no language.
-pub fn bare_problem<E>(
+/// Generic HTTP error with the standard status title.
+pub fn status_problem<E>(
     status: u16,
     detail: &str,
     scheme: &str,
@@ -233,7 +238,7 @@ where
     render_problem(&Problem::new(status, detail), None, scheme, request_id)
 }
 
-/// Go's `httputil.WriteProblem` with an `instance` and `content-language`.
+/// Resource-specific problem with an instance and optional language.
 pub fn instance_problem<E>(
     status: u16,
     detail: &str,
@@ -253,7 +258,7 @@ where
     )
 }
 
-/// Go's `reducererr.WriteClassified` problem response.
+/// Public reducer errors retain the machine code, remediation and retry policy.
 #[allow(clippy::too_many_arguments)]
 pub fn reducer_problem<E>(
     status: u16,
@@ -362,7 +367,7 @@ fn unknown_problem<E>(
 where
     E: Send + Sync + 'static,
 {
-    let mut response = bare_problem(503, detail, scheme, request_id);
+    let mut response = status_problem(503, detail, scheme, request_id);
     if let Ok(value) = HeaderValue::from_str(operation_hex) {
         response.headers_mut().insert("x-operation-id", value);
     }

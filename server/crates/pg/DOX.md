@@ -183,17 +183,18 @@ expiry reducer, using trusted transaction-local audit keys and the worker DSN.
 The recorded guest-worker expiry tick compares its full committed effects with
 Go while admission is OFF. No request/mailbox identity is fabricated.
 
-## Frozen Go row-iteration reads (#273)
+## Complete query results (#760)
 
-`AuthDb::read_iterated_contract` is an explicit compatibility seam for list
-handlers that ignore pgx Rows.Err. It uses the same admitted SELECT, unnamed
-protocol, credential, lease and timeout bounds as `read`. A failure before
-RowDescription is an error; a later stream failure retains only rows already
-delivered. Failed or cancelled connections retain the existing discard rules.
-It must not authorize a request, resolve ownership or execute a command. F14
-uses per-row JSON projections, preserving both Go's ordering and partial-list
-behavior. `drive_recorded` query-fault HTTP cases record the frozen-Go oracle.
-The ordinary `read` and scoped/command APIs keep their fail-closed contract.
+A read either yields the complete result or returns a failure. `AuthDb`,
+the capability read pipeline and interactive `query_contract` calls propagate
+PostgreSQL errors even after rows have arrived. Decode every required row.
+Discard accumulated results on any statement, decoding or transaction-end
+failure. Complete rollback before reusing a healthy connection. Existing
+timeout and cancellation rules discard connections with uncertain state.
+
+The `capability_tx` tests exercise a late division-by-zero error and a rejected
+commit. A single-connection pool then serves a fresh, differently scoped read.
+Run with the disposable PostgreSQL credentials described in the workspace DOX.
 
 ## Authorized compliance export snapshots (#291)
 
@@ -516,12 +517,12 @@ detect a reconnect even when they missed the intervening offline state.
   `WorkerTx` or `worker-pool` to `setjoin-authz` or domain crates; serves cross-tenant `AdminReadTx`,
   `AdminSensitiveRead`, `AdminWriteTx`, `BEGIN READ ONLY` `SqlScope::AuthPreScope`
   pre-auth credential proofs, and contract-verified `SqlScope::WorkerBypass` queries/commands.
-- **Effect/lock safety & iterated reads:** `AppPool::run_{mailbox,user}_effect_write`
+- **Effect and lock safety** `AppPool::run_{mailbox,user}_effect_write`
   enforces `SET LOCAL idle_in_transaction_session_timeout = 8000`, `<= 5s` peripheral body
   timeout, bounded concurrency semaphore, preamble advisory lock, and same-tx receipt
   insert (`lookup_{mailbox,user}_command`). `MailboxTx<ReadWrite>::prelock_mailbox_hierarchy`
   enforces `#481` `users FOR KEY SHARE -> mailboxes FOR UPDATE`. All `ReadOnly` handles
-  expose `query_iterated_contract` preserving frozen-Go `Rows.Err` parity.
+  propagate query failures, including errors after the first row.
   `WorkerPool::begin_read_write_bounded_with` adds transaction-local `idle_in_transaction_session_timeout`
   and `lock_timeout` bounds alongside `statement_timeout`. Receipt pruning uses
   `begin_read_committed_write_bounded` so the ownership check sees claims committed

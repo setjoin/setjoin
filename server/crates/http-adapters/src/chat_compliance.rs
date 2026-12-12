@@ -66,7 +66,7 @@ impl<K: KeySource + 'static> Intercept for ChatComplianceRoute<K> {
             let mut nonce = [0; 16];
             if getrandom::getrandom(&mut nonce).is_err() {
                 let id = crate::jmap::reply::request_id(r.headers().get("x-request-id"), [0; 16]);
-                return crate::mailboxes::bare(503, "service unavailable", &c, &id);
+                return c.problem(503, "service unavailable", &id);
             }
             let id = crate::jmap::reply::request_id(r.headers().get("x-request-id"), nonce);
             let mount = r.uri().path().split('/').nth(1).unwrap_or("");
@@ -83,7 +83,7 @@ impl<K: KeySource + 'static> Intercept for ChatComplianceRoute<K> {
                 );
                 return reply;
             }
-            let decoded = crate::chat::go_utf8(&crate::routes::unescape(r.uri().path()));
+            let decoded = setjoin_http_wire::query::path_text(r.uri().path());
             let path = decoded.strip_prefix("/api").unwrap_or(&decoded).to_owned();
             let verdict =
                 crate::deny::admit(&exec, &keys, &issuer, &r, crate::deny::Scope::Member).await;
@@ -183,7 +183,7 @@ impl<K: KeySource + 'static> Intercept for ChatComplianceRoute<K> {
                 let mut channels=Vec::new();
                 let raw=crate::compliance_export::query_bytes(r.uri(),"channels").unwrap_or_default();
                 for part in raw.split(|b|*b==b',') {
-                    let decoded=crate::chat::go_utf8(part);
+                    let Ok(decoded) = std::str::from_utf8(part) else { return crate::chat::problem(400, "invalid channel id", &path, &c, id); };
                     let leading=decoded.len()-decoded.trim_start().len();let trailing=decoded.len()-decoded.trim_end().len();
                     if leading==part.len(){continue;}
                     let part=&part[leading..part.len()-trailing];if part.is_empty(){continue;}
@@ -244,7 +244,7 @@ impl<K: KeySource + 'static> Intercept for ChatComplianceRoute<K> {
                 return command(run_oversight("search", &data).await, &path, &c, id);
             }
             if r.method() == hyper::Method::POST && path == "/admin/chat-ediscovery/holds" {
-                let data=async {let bytes=crate::chat_channels::read_body(&mut r).await.map_err(|_|())?;let f=crate::chat_channels::decode_fields(&bytes)?;Ok::<_,()>(serde_json::json!({"caseId":crate::chat_channels::number_field(&f,"CASEID")?,"custodianUserId":crate::chat_channels::optional_field::<i64>(&f,"CUSTODIANUSERID")?,"channelId":crate::chat_channels::optional_field::<i64>(&f,"CHANNELID")?,"reason":crate::chat_channels::text_field(&f,"REASON")?}))}.await;
+                let data=async {let bytes=crate::chat_channels::read_body(&mut r).await.map_err(|_|())?;let f=crate::chat_channels::decode_fields(&bytes)?;Ok::<_,()>(serde_json::json!({"caseId":crate::chat_channels::number_field(&f,"caseId")?,"custodianUserId":crate::chat_channels::optional_field::<i64>(&f,"custodianUserId")?,"channelId":crate::chat_channels::optional_field::<i64>(&f,"channelId")?,"reason":crate::chat_channels::text_field(&f,"reason")?}))}.await;
                 let data = match data {
                     Ok(v) => v,
                     Err(_) => return crate::chat::problem(400, "invalid JSON", &path, &c, id),
@@ -262,7 +262,7 @@ impl<K: KeySource + 'static> Intercept for ChatComplianceRoute<K> {
                 else {
                     return crate::chat::problem(400, "invalid hold id", &path, &c, id);
                 };
-                let data=async{let bytes=crate::chat_channels::read_body(&mut r).await.map_err(|_|())?;let f=crate::chat_channels::decode_fields(&bytes)?;Ok::<_,()>(serde_json::json!({"holdId":hold,"reason":crate::chat_channels::text_field(&f,"REASON")?}))}.await;
+                let data=async{let bytes=crate::chat_channels::read_body(&mut r).await.map_err(|_|())?;let f=crate::chat_channels::decode_fields(&bytes)?;Ok::<_,()>(serde_json::json!({"holdId":hold,"reason":crate::chat_channels::text_field(&f,"reason")?}))}.await;
                 let data = match data {
                     Ok(v) => v,
                     Err(_) => return crate::chat::problem(400, "invalid JSON", &path, &c, id),
@@ -315,7 +315,7 @@ impl<K: KeySource + 'static> Intercept for ChatComplianceRoute<K> {
                 };
                 let parsed = (|| {
                     Ok::<_, ()>(
-                        serde_json::json!({"name":crate::chat_channels::text_field(&fields,"NAME")?,"appliesTo":crate::chat_channels::text_field(&fields,"APPLIESTO")?,"durationDays":crate::chat_channels::number_field(&fields,"DURATIONDAYS")?,"enabled":crate::chat_channels::bool_field(&fields,"ENABLED")?}),
+                        serde_json::json!({"name":crate::chat_channels::text_field(&fields,"name")?,"appliesTo":crate::chat_channels::text_field(&fields,"appliesTo")?,"durationDays":crate::chat_channels::number_field(&fields,"durationDays")?,"enabled":crate::chat_channels::bool_field(&fields,"enabled")?}),
                     )
                 })();
                 let data = match parsed {
@@ -417,7 +417,7 @@ impl<K: KeySource + 'static> Intercept for ChatComplianceRoute<K> {
                 )
                 .await;
                 return match result {
-                    Ok(raw) => match crate::jmap::reply::go_compact(&raw) {
+                    Ok(raw) => match crate::jmap::reply::compact_json(&raw) {
                         Some(raw) => crate::compliance::json_response(200, raw + "\n", &c, id),
                         None => crate::chat::problem(500, "database error", &path, &c, id),
                     },
@@ -465,7 +465,7 @@ fn command(
                 return r;
             }
             if let Some(raw) = v["raw"].as_str() {
-                return match crate::jmap::reply::go_compact(raw) {
+                return match crate::jmap::reply::compact_json(raw) {
                     Some(raw) => crate::compliance::json_response(
                         status,
                         setjoin_compliance::finish(raw),
@@ -540,11 +540,11 @@ fn rejected(
 }
 
 fn search_input(f: &crate::chat::Fields) -> Result<serde_json::Value, &'static str> {
-    use crate::chat_channels::{fold, number_field, optional_field, text_field};
+    use crate::chat_channels::{number_field, optional_field, text_field};
     let decoded = (|| {
         let mut ids = Vec::new();
         for (k, v) in &f.0 {
-            if fold(k) == "CHANNELIDS" {
+            if k == "channelIds" {
                 ids = serde_json::from_str::<Option<Vec<Option<i64>>>>(v.get())
                     .map_err(|_| ())?
                     .unwrap_or_default()
@@ -554,14 +554,14 @@ fn search_input(f: &crate::chat::Fields) -> Result<serde_json::Value, &'static s
             }
         }
         Ok::<_, ()>((
-            number_field(f, "CASEID")?,
-            text_field(f, "TERMS")?,
+            number_field(f, "caseId")?,
+            text_field(f, "terms")?,
             ids,
-            optional_field::<i64>(f, "AUTHORID")?,
-            optional_field::<String>(f, "DATEFROM")?,
-            optional_field::<String>(f, "DATETO")?,
-            optional_field::<i64>(f, "BEFOREID")?,
-            optional_field::<i64>(f, "LIMIT")?,
+            optional_field::<i64>(f, "authorId")?,
+            optional_field::<String>(f, "dateFrom")?,
+            optional_field::<String>(f, "dateTo")?,
+            optional_field::<i64>(f, "beforeId")?,
+            optional_field::<i64>(f, "limit")?,
         ))
     })();
     let (case, terms, ids, author, from, to, before, limit) =

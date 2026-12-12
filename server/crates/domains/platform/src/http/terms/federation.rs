@@ -30,13 +30,13 @@ impl<'de> serde::Deserialize<'de> for Peer {
             fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Peer, M::Error> {
                 let mut peer = Peer::default();
                 while let Some(key) = map.next_key::<String>()? {
-                    match setjoin_http_wire::input::fold(&key).as_str() {
+                    match key.as_str() {
                         "domain" => {
                             if let Some(v) = map.next_value::<Option<String>>()? {
                                 peer.domain = v;
                             }
                         }
-                        "anchorpem" => {
+                        "anchorPem" => {
                             if let Some(v) = map.next_value::<Option<String>>()? {
                                 peer.anchor = v;
                             }
@@ -165,7 +165,7 @@ pub(super) async fn run(what: Action, mut r: Request<Body>, e: &Env<'_>) -> Resp
             let Ok(peer) = super::json_body::<Peer>(&mut r, 1 << 20).await else {
                 return e.problem(400, "invalid JSON");
             };
-            let domain = setjoin_http_wire::input::lower(peer.domain.trim());
+            let domain = peer.domain.trim().to_lowercase();
             let domain = domain.trim().to_owned();
             if domain.is_empty() {
                 return e.problem(400, "domain is required");
@@ -208,7 +208,7 @@ pub(super) async fn run(what: Action, mut r: Request<Body>, e: &Env<'_>) -> Resp
         }
         _ => {
             let domain = setjoin_http_wire::query::segment(r.uri().path(), 5);
-            let domain = setjoin_http_wire::input::lower(domain.trim());
+            let domain = domain.trim().to_lowercase();
             let domain = domain.trim().to_owned();
             if domain.is_empty() {
                 return e.problem(400, "invalid domain");

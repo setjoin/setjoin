@@ -201,15 +201,7 @@ impl<'de> serde::Deserialize<'de> for Event {
             ) -> Result<Event, M::Error> {
                 let mut event = Event::default();
                 while let Some(key) = fields.next_key::<String>()? {
-                    let folded = key
-                        .chars()
-                        .map(|c| match c {
-                            'ſ' => 's',
-                            'K' => 'k',
-                            _ => c.to_ascii_lowercase(),
-                        })
-                        .collect::<String>();
-                    match folded.as_str() {
+                    match key.as_str() {
                         "request_id" => {
                             if let Some(id) = fields.next_value::<Option<i64>>()? {
                                 event.request_id = id;

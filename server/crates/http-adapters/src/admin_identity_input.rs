@@ -1,74 +1,58 @@
-//! Go `json.NewDecoder(r.Body).Decode(&struct)` semantics for the F01 admin
-//! bodies: first value only, case-folded keys, null keeps zero values.
-use serde::de::{MapAccess, Visitor};
-use std::fmt;
+//! A complete request object with exact field names. Optional fields
+//! may be omitted and explicit null is valid only for nullable properties.
+pub use setjoin_http_wire::input::read_json_object as first;
 
-pub use crate::guests_input::fold;
-
-pub use setjoin_http_wire::input::read_first_json as first;
-
-macro_rules! body {
-    ($name:ident { $($field:ident : $ty:ty = $key:literal),+ $(,)? }) => {
-        #[derive(Default)]
-        pub struct $name { $(pub $field: $ty),+ }
-        impl<'de> serde::Deserialize<'de> for $name {
-            fn deserialize<D: serde::Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
-                struct Fields;
-                impl<'de> Visitor<'de> for Fields {
-                    type Value = $name;
-                    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                        f.write_str("a JSON object")
-                    }
-                    fn visit_unit<E: serde::de::Error>(self) -> Result<$name, E> {
-                        Ok($name::default())
-                    }
-                    fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<$name, M::Error> {
-                        let mut body = $name::default();
-                        while let Some(key) = map.next_key::<String>()? {
-                            match fold(&key).as_str() {
-                                $($key => {
-                                    if let Some(value) = map.next_value::<Option<$ty>>()? {
-                                        body.$field = value;
-                                    }
-                                })+
-                                _ => {
-                                    let _: serde::de::IgnoredAny = map.next_value()?;
-                                }
-                            }
-                        }
-                        Ok(body)
-                    }
-                }
-                decoder.deserialize_any(Fields)
-            }
-        }
-    };
+#[derive(Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Alias {
+    pub email: String,
 }
-body!(Alias {
-    email: String = "email"
-});
-body!(Quota {
-    quota_bytes: Option<i64> = "quotabytes",
-    sending_quota_day: Option<i64> = "sendingquotaday"
-});
-body!(UserCreate {
-    email: String = "email",
-    display_name: String = "displayname",
-    password: String = "password",
-    is_local_admin: bool = "islocaladmin"
-});
-body!(UserUpdate {
-    display_name: Option<String> = "displayname",
-    enabled: Option<bool> = "enabled",
-    is_local_admin: Option<bool> = "islocaladmin"
-});
-body!(PasswordReset {
-    password: String = "password",
-    must_change: Option<bool> = "mustchange"
-});
-body!(Entitlement {
-    enabled: bool = "enabled"
-});
+
+#[derive(Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Quota {
+    #[serde(rename = "quotaBytes")]
+    pub quota_bytes: Option<i64>,
+    #[serde(rename = "sendingQuotaDay")]
+    pub sending_quota_day: Option<i64>,
+}
+
+#[derive(Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UserCreate {
+    pub email: String,
+    #[serde(default)]
+    #[serde(rename = "displayName")]
+    pub display_name: String,
+    pub password: String,
+    #[serde(default)]
+    #[serde(rename = "isLocalAdmin")]
+    pub is_local_admin: bool,
+}
+
+#[derive(Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UserUpdate {
+    #[serde(rename = "displayName")]
+    pub display_name: Option<String>,
+    pub enabled: Option<bool>,
+    #[serde(rename = "isLocalAdmin")]
+    pub is_local_admin: Option<bool>,
+}
+
+#[derive(Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PasswordReset {
+    pub password: String,
+    #[serde(rename = "mustChange")]
+    pub must_change: Option<bool>,
+}
+
+#[derive(Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Entitlement {
+    pub enabled: bool,
+}
 
 pub use setjoin_http_wire::query::atoi;
 
@@ -101,38 +85,59 @@ pub fn address(raw: &str) -> Result<String, &'static str> {
     Ok(value)
 }
 
-body!(RoleCreate {
-    name: String = "name",
-    description: String = "description",
-    permissions: Vec<Option<String>> = "permissions",
-    domain_scope: Option<i64> = "domainscope"
-});
-body!(RoleUpdate {
-    name: Option<String> = "name",
-    description: Option<String> = "description",
-    permissions: Vec<Option<String>> = "permissions",
-    domain_scope: Option<i64> = "domainscope",
-    sod_class: Option<String> = "sodclass"
-});
-body!(RoleAssign {
-    user_id: i64 = "userid",
-    domain_override: Option<i64> = "domainoverride",
-    expires_at: Option<String> = "expiresat",
-    scope_type: Option<String> = "scopetype",
-    scope_id: Option<i64> = "scopeid",
-    eligible: Option<bool> = "eligible"
-});
-body!(RoleBulk {
-    user_ids: Vec<Option<i64>> = "userids",
-    expires_at: Option<String> = "expiresat",
-    scope_type: Option<String> = "scopetype",
-    scope_id: Option<i64> = "scopeid",
-    eligible: Option<bool> = "eligible"
-});
+#[derive(Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RoleCreate {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub permissions: Vec<String>,
+    #[serde(rename = "domainScope")]
+    pub domain_scope: Option<i64>,
+}
 
-/// A `[]string` element: JSON `null` decodes to the zero value.
-pub fn strings(items: Vec<Option<String>>) -> Vec<String> {
-    items.into_iter().map(Option::unwrap_or_default).collect()
+#[derive(Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RoleUpdate {
+    pub name: Option<String>,
+    pub description: Option<String>,
+    #[serde(default)]
+    pub permissions: Vec<String>,
+    #[serde(rename = "domainScope")]
+    pub domain_scope: Option<i64>,
+    #[serde(rename = "sodClass")]
+    pub sod_class: Option<String>,
+}
+
+#[derive(Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RoleAssign {
+    #[serde(rename = "userId")]
+    pub user_id: i64,
+    #[serde(rename = "domainOverride")]
+    pub domain_override: Option<i64>,
+    #[serde(rename = "expiresAt")]
+    pub expires_at: Option<String>,
+    #[serde(rename = "scopeType")]
+    pub scope_type: Option<String>,
+    #[serde(rename = "scopeId")]
+    pub scope_id: Option<i64>,
+    pub eligible: Option<bool>,
+}
+
+#[derive(Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RoleBulk {
+    #[serde(rename = "userIds")]
+    pub user_ids: Vec<i64>,
+    #[serde(rename = "expiresAt")]
+    pub expires_at: Option<String>,
+    #[serde(rename = "scopeType")]
+    pub scope_type: Option<String>,
+    #[serde(rename = "scopeId")]
+    pub scope_id: Option<i64>,
+    pub eligible: Option<bool>,
 }
 
 pub use setjoin_http_wire::input::time::{rfc3339, timestamptz};

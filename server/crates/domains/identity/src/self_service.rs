@@ -664,7 +664,6 @@ pub async fn webhook_delete(
 }
 
 /// The authenticated user's active app passwords; no raw token or stored hash.
-/// Frozen Go skips row-scan failures and ignores deferred iteration errors.
 pub async fn app_passwords(
     factory: &TxFactory,
     principal: &UserPrincipal,
@@ -672,17 +671,22 @@ pub async fn app_passwords(
     let user = principal.user().get();
     let mut tx = factory.begin_user_read(principal).await?;
     let rows = tx
-        .query_iterated_contract(&sql::SELF_APP_PASSWORD_LIST, &[&user])
+        .query_contract(&sql::SELF_APP_PASSWORD_LIST, &[&user])
         .await?;
-    let _ = tx.finish().await;
+    tx.finish().await?;
+    let bad = || StatementFailure {
+        sqlstate: None,
+        hint: None,
+        message: "invalid app password row".into(),
+    };
     let values = rows
         .iter()
-        .filter_map(|row| {
-            let id: i64 = row.try_get(0).ok()?;
-            let name: String = row.try_get(1).ok()?;
-            let created: String = row.try_get(2).ok()?;
-            let used: Option<String> = row.try_get(3).ok()?;
-            let expires: Option<String> = row.try_get(4).ok()?;
+        .map(|row| {
+            let id: i64 = row.try_get(0).map_err(|_| bad())?;
+            let name: String = row.try_get(1).map_err(|_| bad())?;
+            let created: String = row.try_get(2).map_err(|_| bad())?;
+            let used: Option<String> = row.try_get(3).map_err(|_| bad())?;
+            let expires: Option<String> = row.try_get(4).map_err(|_| bad())?;
             let mut fields = vec![
                 ("id", json!(id)),
                 ("name", json!(name)),
@@ -694,9 +698,9 @@ pub async fn app_passwords(
             if let Some(expires) = expires {
                 fields.push(("expiresAt", json!(expires)));
             }
-            Some(object(&fields))
+            Ok(object(&fields))
         })
-        .collect::<Vec<_>>();
+        .collect::<Result<Vec<_>, StatementFailure>>()?;
     Ok(format!("[{}]\n", values.join(",")))
 }
 
@@ -851,11 +855,7 @@ pub fn compact_raw(raw: &str) -> String {
             out.push(ch);
         }
     }
-    out.replace('&', "\\u0026")
-        .replace('<', "\\u003c")
-        .replace('>', "\\u003e")
-        .replace('\u{2028}', "\\u2028")
-        .replace('\u{2029}', "\\u2029")
+    out
 }
 
 /// Format the org-chart JSON wire body from gateway-fetched worker rows.

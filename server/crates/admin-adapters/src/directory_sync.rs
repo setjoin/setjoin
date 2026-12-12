@@ -186,12 +186,12 @@ impl<K: KeySource + 'static> Intercept for DirectorySyncRoute<K> {
                 None
             };
             let deny_console = || async {
-                let decoded = crate::guests_input::go_utf8(&crate::routes::unescape(
+                let decoded = setjoin_http_wire::query::path_text(
                     r.uri()
                         .path()
                         .strip_prefix("/api")
                         .unwrap_or(r.uri().path()),
-                ));
+                );
                 let _ = setjoin_directory_sync::console_denied(
                     &factory,
                     &user_principal,
@@ -321,8 +321,7 @@ impl<K: KeySource + 'static> Intercept for DirectorySyncRoute<K> {
                 Action::Resolve | Action::ResolveAll => {
                     let target = if what == Action::Resolve {
                         let segment = r.uri().path().split('/').nth(5).unwrap_or("");
-                        let decoded =
-                            crate::guests_input::go_utf8(&crate::routes::unescape(segment));
+                        let decoded = setjoin_http_wire::query::path_text(segment);
                         match decoded.parse::<i64>() {
                             Ok(n) if n > 0 => Some(n),
                             _ => return fail(400, "invalid conflict id", &c, &id),
@@ -430,15 +429,11 @@ impl<K: KeySource + 'static> Intercept for DirectorySyncRoute<K> {
                         return fail(503, "service unavailable", &c, &id);
                     };
                     let Ok(body) =
-                        input::first::<Option<serde_json::Map<String, serde_json::Value>>>(
-                            &mut r,
-                            1 << 20,
-                        )
-                        .await
+                        input::first::<serde_json::Map<String, serde_json::Value>>(&mut r, 1 << 20)
+                            .await
                     else {
                         return fail(400, "invalid JSON", &c, &id);
                     };
-                    let body = body.unwrap_or_default();
                     if !ldap_admin::validate_config(&body) {
                         return fail(400, "invalid LDAP config", &c, &id);
                     }
@@ -549,15 +544,11 @@ impl<K: KeySource + 'static> Intercept for DirectorySyncRoute<K> {
                         return fail(503, "service unavailable", &c, &id);
                     };
                     let Ok(body) =
-                        input::first::<Option<serde_json::Map<String, serde_json::Value>>>(
-                            &mut r,
-                            1 << 20,
-                        )
-                        .await
+                        input::first::<serde_json::Map<String, serde_json::Value>>(&mut r, 1 << 20)
+                            .await
                     else {
                         return fail(400, "invalid JSON", &c, &id);
                     };
-                    let body = body.unwrap_or_default();
                     if !ldap_admin::validate_prefixed(&body, ldap_admin::Kind::Ad) {
                         return fail(400, "invalid AD config", &c, &id);
                     }

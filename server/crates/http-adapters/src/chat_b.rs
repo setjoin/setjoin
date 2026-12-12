@@ -101,7 +101,7 @@ impl<K: KeySource + 'static> Intercept for ChatBRoute<K> {
             let mut nonce = [0; 16];
             if getrandom::getrandom(&mut nonce).is_err() {
                 let id = crate::jmap::reply::request_id(r.headers().get("x-request-id"), [0; 16]);
-                return crate::mailboxes::bare(503, "service unavailable", &c, &id);
+                return c.problem(503, "service unavailable", &id);
             }
             let id = crate::jmap::reply::request_id(r.headers().get("x-request-id"), nonce);
             // Go StripPrefix checks the raw API mount spelling too.
@@ -118,7 +118,7 @@ impl<K: KeySource + 'static> Intercept for ChatBRoute<K> {
                 );
                 return response;
             }
-            let decoded = crate::chat::go_utf8(&crate::routes::unescape(r.uri().path()));
+            let decoded = setjoin_http_wire::query::path_text(r.uri().path());
             let instance = decoded.strip_prefix("/api").unwrap_or(&decoded).to_owned();
 
             let verdict =
@@ -147,7 +147,7 @@ impl<K: KeySource + 'static> Intercept for ChatBRoute<K> {
                     &c,
                     id,
                 );
-                let body = crate::chat::go_problem_json(
+                let body = crate::chat::problem_json(
                     "https://setjoin.com/errors/forbidden",
                     "Forbidden",
                     403,
@@ -597,7 +597,7 @@ fn message_id(path: &str, suffix: &str) -> Option<String> {
     {
         return None;
     }
-    Some(String::from_utf8_lossy(&crate::routes::unescape(p[4])).into_owned())
+    Some(setjoin_http_wire::query::path_text(p[4]))
 }
 
 fn failure(
@@ -631,36 +631,7 @@ fn no_content(c: &RequestContext, id: String) -> Response<Body> {
     setjoin_http_wire::response::no_content(c.identity.proto, &id)
 }
 fn uuid(raw: &[u8]) -> Option<String> {
-    let s = match raw.len() {
-        45 if raw[..9].eq_ignore_ascii_case(b"urn:uuid:") => &raw[9..],
-        38 => &raw[1..37],
-        32 | 36 => raw,
-        _ => return None,
-    };
-    let mut hex = Vec::new();
-    for (i, b) in s.iter().copied().enumerate() {
-        if s.len() == 36 && [8, 13, 18, 23].contains(&i) {
-            if b != b'-' {
-                return None;
-            }
-        } else if b.is_ascii_hexdigit() {
-            hex.push(b.to_ascii_lowercase())
-        } else {
-            return None;
-        }
-    }
-    if hex.len() != 32 {
-        return None;
-    }
-    let text = String::from_utf8(hex).ok()?;
-    Some(format!(
-        "{}-{}-{}-{}-{}",
-        &text[..8],
-        &text[8..12],
-        &text[12..16],
-        &text[16..20],
-        &text[20..]
-    ))
+    setjoin_contracts::ids::parse_uuid(std::str::from_utf8(raw).ok()?)
 }
 
 fn opaque_not_found(c: &RequestContext, id: String) -> Response<Body> {
@@ -670,7 +641,7 @@ fn opaque_not_found(c: &RequestContext, id: String) -> Response<Body> {
 }
 
 fn read_reply(raw: &str, path: &str, c: &RequestContext, id: String) -> Response<Body> {
-    match crate::jmap::reply::go_compact(raw) {
+    match crate::jmap::reply::compact_json(raw) {
         Some(value) => crate::jmap::reply::response(value + "\n", c.identity.proto, id),
         None => crate::chat::problem(500, "request failed", path, c, id),
     }

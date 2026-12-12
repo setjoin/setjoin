@@ -163,7 +163,7 @@ pub async fn list(
         .map_err(|_| invalid())?;
     let mut tx = factory.begin_admin_read(admin).await?;
     let rows = tx
-        .query_iterated_contract(
+        .query_contract(
             &sql::AUDIT_LIST_ROWS,
             &[&q.action, &q.user, &q.target, &pattern, &q.limit, &q.offset],
         )
@@ -211,9 +211,7 @@ pub async fn list(
             entry.push('}');
             Some(entry)
         })();
-        if let Some(entry) = entry {
-            items.push(entry);
-        }
+        items.push(entry.ok_or_else(invalid)?);
     }
     Ok(finish(format!(
         "{{\"items\":{},\"total\":{total}}}",
@@ -225,15 +223,13 @@ pub async fn list(
     )))
 }
 
-pub async fn csv(factory: &TxFactory, admin: &AdminPermissionProof) -> String {
-    let Ok(mut tx) = factory.begin_admin_read(admin).await else {
-        return String::new();
-    };
-    let Ok(rows) = tx.query_iterated_contract(&sql::AUDIT_CSV, &[]).await else {
-        let _ = tx.finish().await;
-        return String::new();
-    };
-    let _ = tx.finish().await;
+pub async fn csv(
+    factory: &TxFactory,
+    admin: &AdminPermissionProof,
+) -> Result<String, StatementFailure> {
+    let rows = factory
+        .run_admin_read_contract(admin, &sql::AUDIT_CSV, &[])
+        .await?;
     let mut out = setjoin_contracts::csv::record(
         &[
             "ID",
@@ -269,17 +265,14 @@ pub async fn csv(factory: &TxFactory, admin: &AdminPermissionProof) -> String {
                 notes,
             ])
         })();
-        if let Some(cells) = cells {
-            let cells = cells
-                .iter()
-                .map(|s| setjoin_contracts::csv::escape_formula(s))
-                .collect::<Vec<_>>();
-            out += &setjoin_contracts::csv::record(&cells);
-        } else {
-            break;
-        }
+        let cells = cells
+            .ok_or_else(invalid)?
+            .iter()
+            .map(|s| setjoin_contracts::csv::escape_formula(s))
+            .collect::<Vec<_>>();
+        out += &setjoin_contracts::csv::record(&cells);
     }
-    out
+    Ok(out)
 }
 
 pub async fn verify(
@@ -299,7 +292,7 @@ pub async fn verify(
             r.try_get::<_, String>(2),
             r.try_get::<_, String>(3),
         ) else {
-            break;
+            return Err(invalid());
         };
         chain.push(format!(
             "{{\"id\":{id},\"valid\":{valid},\"occurredAt\":{},\"action\":{}}}",

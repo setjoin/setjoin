@@ -299,12 +299,12 @@ pub(crate) fn error_status(kind: &str) -> u16 {
 }
 
 /// Go's `json.RawMessage` output: compacted, HTML-escaped strings.
-pub(crate) use crate::http::reply::go_compact;
+pub(crate) use crate::http::reply::compact_json;
 
 /// Go's `json.Marshal(map[string]any)`: sorted keys, HTML-escaped strings.
 pub(crate) fn go_map(entries: Vec<(&str, Value)>) -> String {
     let map: std::collections::BTreeMap<&str, Value> = entries.into_iter().collect();
-    go_compact(&serde_json::to_string(&map).expect("map JSON")).expect("map JSON")
+    compact_json(&serde_json::to_string(&map).expect("map JSON")).expect("map JSON")
 }
 
 /// Go `ExecuteBatch` `extractCreatedIDs` (`handler.go:742`): collect `/set` creations.
@@ -334,7 +334,7 @@ fn created_ids(name: &str, args: &str) -> Option<String> {
         .into_iter()
         .map(|(k, v)| (k, v.map_or_else(String::new, |c| c.id)))
         .collect();
-    go_compact(&serde_json::to_string(&ids).ok()?)
+    compact_json(&serde_json::to_string(&ids).ok()?)
 }
 
 /// Go's `dispatchInvocation` (handler.go:1527), returning `(name, compacted_args)`.
@@ -357,7 +357,7 @@ pub(super) async fn serve_call(cx: &Cx<'_>) -> (&'static str, String) {
         (method.run)(cx).await
     };
     match handled {
-        Ok(answer) => match go_compact(&answer.args) {
+        Ok(answer) => match compact_json(&answer.args) {
             Some(args) => (answer.name, args),
             None => ("error", MethodError::server_fail().json()),
         },
@@ -371,18 +371,18 @@ pub(super) async fn serve(cx: &Cx<'_>, client_id: &str, session: &str) -> String
     match created_ids(name, &args) {
         Some(ids) => format!(
             "{{\"sessionState\":{},\"methodResponses\":[[{},{},{}]],\"createdIds\":{}}}\n",
-            crate::problem::go_string(session),
-            crate::problem::go_string(name),
+            seam::json_string(session),
+            seam::json_string(name),
             args,
-            crate::problem::go_string(client_id),
+            seam::json_string(client_id),
             ids
         ),
         None => format!(
             "{{\"sessionState\":{},\"methodResponses\":[[{},{},{}]]}}\n",
-            crate::problem::go_string(session),
-            crate::problem::go_string(name),
+            seam::json_string(session),
+            seam::json_string(name),
             args,
-            crate::problem::go_string(client_id)
+            seam::json_string(client_id)
         ),
     }
 }
@@ -582,15 +582,15 @@ mod tests {
     }
 
     #[test]
-    fn go_map_sorts_and_escapes() {
+    fn map_sorts_keys_and_preserves_json_strings() {
         assert_eq!(
             go_map(vec![("b", json!("<")), ("a", json!(1))]),
-            r#"{"a":1,"b":"\u003c"}"#
+            r#"{"a":1,"b":"<"}"#
         );
     }
 
     #[tokio::test]
-    async fn serve_answers_go_shapes_without_a_database() {
+    async fn serve_answers_jmap_shapes_without_a_database() {
         fn run_set<'a>(_: &'a Cx<'a>) -> Reply<'a> {
             Box::pin(async {
                 Ok(Answer {
@@ -646,7 +646,7 @@ mod tests {
         let cx = Cx::new(exec.clone(), None, &auth, 1, 2, &CREATED, "{}");
         assert_eq!(
             serve(&cx, "c1", "s").await,
-            "{\"sessionState\":\"s\",\"methodResponses\":[[\"Test/set\",{\"created\":{\"b\\u003c\":{\"id\":\"2\"},\"a\":{\"id\":\"1\"}}},\"c1\"]],\"createdIds\":{\"a\":\"1\",\"b\\u003c\":\"2\"}}\n"
+            "{\"sessionState\":\"s\",\"methodResponses\":[[\"Test/set\",{\"created\":{\"b<\":{\"id\":\"2\"},\"a\":{\"id\":\"1\"}}},\"c1\"]],\"createdIds\":{\"a\":\"1\",\"b<\":\"2\"}}\n"
         );
         let cx = Cx::new(exec.clone(), None, &auth, 1, 2, &SET_METHOD, "null");
         assert_eq!(

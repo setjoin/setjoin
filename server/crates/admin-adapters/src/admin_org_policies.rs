@@ -3,13 +3,12 @@
 //! (reads), `requireUsersCreate` (department writes), `requireIdentityWrite` (policy
 //! writes) and `requireScopeSetsManage` (picker). Go audits none of the writes and
 //! applies no required-reason policy here. See the crate DOX for the contract.
+use crate::problems::{conflict, problem};
 use crate::{Body, BoxFuture, Intercept, RequestContext};
 use hyper::{Method, Request, Response};
-use serde::de::{MapAccess, Visitor};
 use setjoin_admin_identity::org_policies::{self as db, DepartmentPatch, PolicyInput};
 use setjoin_authz::token::KeySource;
 use setjoin_pg::{AppPool, CommandOutcome, Rejection, WorkerPool};
-use std::fmt;
 use std::sync::Arc;
 
 pub struct AdminOrgPoliciesRoute<K: KeySource + 'static> {
@@ -133,96 +132,101 @@ fn required(what: Action) -> &'static [&'static str] {
 
 /// Go's `r.PathValue`: the percent-decoded segment at `index` of the full path.
 fn segment(path: &str, index: usize) -> String {
-    crate::guests_input::go_utf8(&crate::routes::unescape(
-        path.split('/').nth(index).unwrap_or(""),
-    ))
+    setjoin_http_wire::query::path_text(path.split('/').nth(index).unwrap_or(""))
 }
 
-/// Go `json.NewDecoder(r.Body).Decode(&struct)`: case-folded keys, null keeps
-/// the zero value, unknown keys ignored.
-macro_rules! body {
-    ($name:ident { $($field:ident : $ty:ty = $key:literal),+ $(,)? }) => {
-        #[derive(Default)]
-        struct $name { $($field: $ty),+ }
-        impl<'de> serde::Deserialize<'de> for $name {
-            fn deserialize<D: serde::Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
-                struct Fields;
-                impl<'de> Visitor<'de> for Fields {
-                    type Value = $name;
-                    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                        f.write_str("a JSON object")
-                    }
-                    fn visit_unit<E: serde::de::Error>(self) -> Result<$name, E> {
-                        Ok($name::default())
-                    }
-                    fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<$name, M::Error> {
-                        let mut body = $name::default();
-                        while let Some(key) = map.next_key::<String>()? {
-                            match crate::guests_input::fold(&key).as_str() {
-                                $($key => {
-                                    if let Some(value) = map.next_value::<Option<$ty>>()? {
-                                        body.$field = value;
-                                    }
-                                })+
-                                _ => {
-                                    let _: serde::de::IgnoredAny = map.next_value()?;
-                                }
-                            }
-                        }
-                        Ok(body)
-                    }
-                }
-                decoder.deserialize_any(Fields)
-            }
-        }
-    };
+#[derive(Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct DeptCreate {
+    name: String,
+    #[serde(rename = "parentId")]
+    parent_id: Option<i64>,
+    #[serde(rename = "ldapOu")]
+    ldap_ou: String,
 }
-body!(DeptCreate {
-    name: String = "name",
-    parent_id: Option<i64> = "parentid",
-    ldap_ou: String = "ldapou"
-});
-body!(DeptUpdate {
-    name: String = "name",
-    parent_id: Option<i64> = "parentid",
-    ldap_ou: String = "ldapou",
-    sort_order: Option<i64> = "sortorder"
-});
-body!(Assign {
-    user_id: i64 = "userid",
-    department_id: Option<i64> = "departmentid"
-});
+
+#[derive(Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct DeptUpdate {
+    name: String,
+    #[serde(rename = "parentId")]
+    parent_id: Option<i64>,
+    #[serde(rename = "ldapOu")]
+    ldap_ou: String,
+    #[serde(rename = "sortOrder")]
+    sort_order: Option<i64>,
+}
+
+#[derive(Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct Assign {
+    #[serde(rename = "userId")]
+    user_id: i64,
+    #[serde(rename = "departmentId")]
+    department_id: Option<i64>,
+}
+
 // Go decodes a JSON null array element as the zero value.
-body!(Policy {
-    priority: Option<i64> = "priority",
-    name: String = "name",
-    enabled: Option<bool> = "enabled",
-    overwrite: Option<bool> = "overwritedirectoryaddress",
-    departments: Vec<Option<String>> = "conddepartment",
-    domains: Vec<Option<i64>> = "conddomainids",
-    mailbox_types: Vec<Option<String>> = "condmailboxtype",
-    ad_ous: Vec<Option<String>> = "condadou",
-    primary: String = "primarytemplate",
-    additional: Vec<Option<String>> = "additionaltemplates",
-    duplicate: Option<String> = "duplicateresolution"
-});
-body!(Reorder {
-    order: Vec<Option<i64>> = "order"
-});
-body!(Preview {
-    policy: i64 = "policyid",
-    user: i64 = "userid",
-    mailbox: i64 = "mailboxid"
-});
-body!(Conditions {
-    departments: Vec<Option<String>> = "conddepartment",
-    domains: Vec<Option<i64>> = "conddomainids",
-    mailbox_types: Vec<Option<String>> = "condmailboxtype",
-    ad_ous: Vec<Option<String>> = "condadou"
-});
-body!(Apply {
-    policy: Option<i64> = "policyid"
-});
+#[derive(Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct Policy {
+    priority: Option<i64>,
+    name: String,
+    enabled: Option<bool>,
+    #[serde(rename = "overwriteDirectoryAddress")]
+    overwrite: Option<bool>,
+    #[serde(rename = "condDepartment")]
+    departments: Vec<Option<String>>,
+    #[serde(rename = "condDomainIds")]
+    domains: Vec<Option<i64>>,
+    #[serde(rename = "condMailboxType")]
+    mailbox_types: Vec<Option<String>>,
+    #[serde(rename = "condAdOu")]
+    ad_ous: Vec<Option<String>>,
+    #[serde(rename = "primaryTemplate")]
+    primary: String,
+    #[serde(rename = "additionalTemplates")]
+    additional: Vec<Option<String>>,
+    #[serde(rename = "duplicateResolution")]
+    duplicate: Option<String>,
+}
+
+#[derive(Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct Reorder {
+    order: Vec<Option<i64>>,
+}
+
+#[derive(Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct Preview {
+    #[serde(rename = "policyId")]
+    policy: i64,
+    #[serde(rename = "userId")]
+    user: i64,
+    #[serde(rename = "mailboxId")]
+    mailbox: i64,
+}
+
+#[derive(Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct Conditions {
+    #[serde(rename = "condDepartment")]
+    departments: Vec<Option<String>>,
+    #[serde(rename = "condDomainIds")]
+    domains: Vec<Option<i64>>,
+    #[serde(rename = "condMailboxType")]
+    mailbox_types: Vec<Option<String>>,
+    #[serde(rename = "condAdOu")]
+    ad_ous: Vec<Option<String>>,
+}
+
+#[derive(Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct Apply {
+    #[serde(rename = "policyId")]
+    policy: Option<i64>,
+}
 
 /// Go's `nullableStrings`: an empty slice is SQL NULL.
 fn texts(values: &[Option<String>]) -> Option<Vec<String>> {
@@ -274,7 +278,7 @@ impl<K: KeySource + 'static> Intercept for AdminOrgPoliciesRoute<K> {
         );
         Box::pin(async move {
             let Some(what) = action(r.method(), r.uri().path()) else {
-                return bare(404, "not found", &c, "");
+                return c.problem(404, "not found", "");
             };
             let verdict =
                 crate::deny::admit(&exec, &keys, &issuer, &r, crate::deny::Scope::Member).await;
@@ -283,13 +287,13 @@ impl<K: KeySource + 'static> Intercept for AdminOrgPoliciesRoute<K> {
                 Err(refusal) => return crate::deny::answer(refusal, r, &c).await,
             };
             let Some(operation) = crate::jmap::random() else {
-                return bare(503, "service unavailable", &c, "");
+                return c.problem(503, "service unavailable", "");
             };
             let id = crate::jmap::reply::request_id(r.headers().get("x-request-id"), operation);
             let actor = auth.context();
             let ip = c.identity.client_ip.to_string();
             let Ok(user_principal) = factory.mint_user_from_authorized(&auth, &ip).await else {
-                return bare(503, "service unavailable", &c, &id);
+                return c.problem(503, "service unavailable", &id);
             };
             let admin_principal = if actor.signed_admin() {
                 factory.mint_admin_from_authorized(&auth, &ip).await.ok()
@@ -308,7 +312,7 @@ impl<K: KeySource + 'static> Intercept for AdminOrgPoliciesRoute<K> {
                     operation,
                 )
                 .await;
-                return bare(403, "Forbidden", &c, &id);
+                return c.problem(403, "Forbidden", &id);
             };
             let Ok(admin_proof) = admin_principal.require_any_permission(wanted) else {
                 let _ = setjoin_admin_identity::console_denied(
@@ -319,7 +323,7 @@ impl<K: KeySource + 'static> Intercept for AdminOrgPoliciesRoute<K> {
                     operation,
                 )
                 .await;
-                return bare(403, "Forbidden", &c, &id);
+                return c.problem(403, "Forbidden", &id);
             };
             // Owner-approved security fix 2026-11-05 (#510): email-address policy writes are
             // organization-wide; a domain-scoped identity.write holder is refused.
@@ -340,7 +344,7 @@ impl<K: KeySource + 'static> Intercept for AdminOrgPoliciesRoute<K> {
                     operation,
                 )
                 .await;
-                return bare(403, "Forbidden", &c, &id);
+                return c.problem(403, "Forbidden", &id);
             }
             // Go's `DomainScopeFromContext`: the actor's own domain scope, nil when global.
             let grant_domain = admin_principal.enforced_domain_scope().filter(|d| *d > 0);
@@ -365,10 +369,10 @@ impl<K: KeySource + 'static> Intercept for AdminOrgPoliciesRoute<K> {
                 response
             };
             let full = |status: u16, detail: &str| problem(status, detail, &go_path, &c, &id);
-            let plain = |status: u16, detail: &str| bare(status, detail, &c, &id);
+            let plain = |status: u16, detail: &str| c.problem(status, detail, &id);
             let database = || full(500, "database error");
             let unknown = |operation| {
-                let mut response = bare(503, "operation outcome unknown", &c, &id);
+                let mut response = c.problem(503, "operation outcome unknown", &id);
                 response.headers_mut().insert(
                     "x-operation-id",
                     setjoin_pg::operation_hex(operation)
@@ -778,50 +782,5 @@ impl<K: KeySource + 'static> Intercept for AdminOrgPoliciesRoute<K> {
 
 /// Go sees the `/api`-stripped request path, decoded.
 fn segment_path(path: &str) -> String {
-    crate::guests_input::go_utf8(&crate::routes::unescape(
-        path.strip_prefix("/api").unwrap_or(path),
-    ))
-}
-
-fn render(
-    status: u16,
-    body: String,
-    language: bool,
-    c: &RequestContext,
-    id: &str,
-) -> Response<Body> {
-    let code = hyper::StatusCode::from_u16(status).expect("status");
-    setjoin_http_wire::response::problem_response(
-        body,
-        code,
-        language.then_some("en"),
-        c.identity.proto,
-        id,
-    )
-}
-
-/// Go's `WriteProblemStatus`: a minimal problem, empty instance, no language.
-fn bare(status: u16, detail: &str, c: &RequestContext, id: &str) -> Response<Body> {
-    render(
-        status,
-        crate::problem::Problem::new(status, detail).body(),
-        false,
-        c,
-        id,
-    )
-}
-/// Go's `WriteProblem` with a bare status and detail.
-fn problem(status: u16, detail: &str, path: &str, c: &RequestContext, id: &str) -> Response<Body> {
-    let body = crate::problem::Problem::new(status, detail)
-        .instance(path)
-        .body();
-    render(status, body, true, c, id)
-}
-/// Go's `NewConflictProblem`.
-fn conflict(detail: &str, path: &str, c: &RequestContext, id: &str) -> Response<Body> {
-    let body = crate::problem::Problem::new(409, detail)
-        .kind("https://setjoin.com/errors/conflict")
-        .instance(path)
-        .body();
-    render(409, body, true, c, id)
+    setjoin_http_wire::query::path_text(path.strip_prefix("/api").unwrap_or(path))
 }

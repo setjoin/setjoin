@@ -132,43 +132,35 @@ pub fn claim_seconds(v: &serde_json::Value) -> Option<i64> {
         .or_else(|| v.as_f64().filter(|f| f.is_finite()).map(from_seconds))
 }
 
-/// `encoding/json` (decode.go:699-701, Go 1.26) field lookup for one object key against a
-/// struct field named `name`: `byExactName`, else `byFoldedName[foldName(key)]`. Every
-/// key that either finds selects the field, so the per-key exact-first rule never makes
-/// one spelling win over another: each matching member is decoded in input order and the
-/// last one wins. `foldName` maps a non-ASCII rune to the smallest rune of its
-/// `unicode.SimpleFold` orbit; no orbit of e/x/p/n/b/f/i/a/t holds a non-ASCII rune
-/// (checked with Go 1.26.6), so for these names folding is ASCII case-insensitivity.
-fn go_json_field_matches(key: &str, name: &str) -> bool {
-    key.eq_ignore_ascii_case(name)
-}
-
-/// Rewrites `exp`/`nbf`/`iat` in `claims` to what Go decodes from the signed payload of
-/// `token`: whole Unix seconds, or `null` for a nil date. Every member whose key Go maps
-/// to the field (case-folded, [`go_json_field_matches`]) is decoded in order (Go fails on
-/// the first bad one; the last one wins), from the raw JSON text so number parsing is
-/// exact. `None` = Go rejects the token.
+/// Normalize exact registered date claims from the signed payload. Reject
+/// duplicate claim names and aliases for a date before modifying the map.
+/// Otherwise a verifier could ignore an intended expiry or use a different
+/// value than the consumer of the claims.
 pub fn normalize_token_claims(
     token: &str,
     claims: &mut serde_json::Map<String, serde_json::Value>,
 ) -> Option<()> {
     let payload = crate::profile_jwt::decode_segment(token.split('.').nth(1)?)?;
     let entries = top_level_entries(&payload)?;
-    for key in ["exp", "nbf", "iat"] {
-        let mut last = None;
-        for (name, raw) in &entries {
-            if go_json_field_matches(name, key) {
-                last = Some(from_json(raw)?);
+    let mut names = std::collections::HashSet::new();
+    let mut dates = Vec::with_capacity(3);
+    for (name, raw) in &entries {
+        if !names.insert(name) {
+            return None;
+        }
+        for key in ["exp", "nbf", "iat"] {
+            if name == key {
+                dates.push((key, from_json(raw)?));
+            } else if name.eq_ignore_ascii_case(key) {
+                return None;
             }
         }
-        if let Some(date) = last {
-            // Go decodes every folded spelling into the one field: keep only the canonical key.
-            claims.retain(|name, _| name == key || !go_json_field_matches(name, key));
-            claims.insert(
-                key.into(),
-                date.map_or(serde_json::Value::Null, serde_json::Value::from),
-            );
-        }
+    }
+    for (key, date) in dates {
+        claims.insert(
+            key.into(),
+            date.map_or(serde_json::Value::Null, serde_json::Value::from),
+        );
     }
     Some(())
 }
@@ -358,9 +350,7 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_keys_decode_in_order_like_go() {
-        // Go: {"exp":"x","exp":5} fails; {"exp":5,"exp":null} is nil;
-        // {"exp":5,"exp":"7.5"} is 7 (json.Unmarshal into jwt.RegisteredClaims).
+    fn duplicate_claim_names_are_invalid() {
         let normalized = |payload: &str| {
             use base64::Engine;
             let body = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(payload);
@@ -373,14 +363,10 @@ mod tests {
                 .map(|_| claims.get("exp").cloned())
         };
         assert_eq!(normalized(r#"{"exp":"x","exp":5}"#), None);
-        assert_eq!(
-            normalized(r#"{"exp":5,"exp":null}"#),
-            Some(Some(serde_json::Value::Null))
-        );
-        assert_eq!(
-            normalized(r#"{"exp":5,"exp":"7.5"}"#),
-            Some(Some(serde_json::json!(7)))
-        );
+        assert_eq!(normalized(r#"{"exp":5,"exp":null}"#), None);
+        assert_eq!(normalized(r#"{"exp":5,"exp":"7.5"}"#), None);
+        assert_eq!(normalized(r#"{"e\u0078p":5,"exp":9}"#), None);
+        assert_eq!(normalized(r#"{"sub":"a","sub":"b"}"#), None);
         assert_eq!(
             normalized(r#"{"a":{"exp":"x"},"b":["}"],"exp":"12"}"#),
             Some(Some(serde_json::json!(12)))
@@ -389,10 +375,7 @@ mod tests {
     }
 
     #[test]
-    fn claim_keys_fold_case_like_go_encoding_json() {
-        // Go 1.26.6 json.Unmarshal into a struct with `json:"exp"`: {"EXP":5} -> 5;
-        // {"Exp":5,"exp":7} -> 7; {"exp":7,"EXP":5} -> 5; {"eXp":"x","exp":7} fails
-        // (NumericDate.UnmarshalJSON error aborts the decode).
+    fn registered_dates_require_exact_names() {
         let normalized = |payload: &str, key: &str| {
             use base64::Engine;
             let body = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(payload);
@@ -404,15 +387,18 @@ mod tests {
             normalize_token_claims(&format!("h.{body}.s"), &mut claims)
                 .map(|_| claims.get(key).cloned())
         };
-        let n = |v: i64| Some(Some(serde_json::json!(v)));
-        assert_eq!(normalized(r#"{"EXP":5}"#, "exp"), n(5));
-        assert_eq!(normalized(r#"{"Exp":5,"exp":7}"#, "exp"), n(7));
-        assert_eq!(normalized(r#"{"exp":7,"EXP":5}"#, "exp"), n(5));
+        assert_eq!(
+            normalized(r#"{"nbf":"3","iat":4.5}"#, "iat"),
+            Some(Some(serde_json::json!(4)))
+        );
+        assert_eq!(normalized(r#"{"EXP":5}"#, "exp"), None);
+        assert_eq!(normalized(r#"{"Exp":5,"exp":7}"#, "exp"), None);
+        assert_eq!(normalized(r#"{"exp":7,"EXP":5}"#, "exp"), None);
         assert_eq!(normalized(r#"{"eXp":"x","exp":7}"#, "exp"), None);
-        assert_eq!(normalized(r#"{"NBF":"3","IaT":4.5}"#, "nbf"), n(3));
-        assert_eq!(normalized(r#"{"NBF":"3","IaT":4.5}"#, "iat"), n(4));
-        assert_eq!(normalized(r#"{"exp":7,"EXP":5}"#, "EXP"), Some(None));
-        assert_eq!(normalized(r#"{"\u0045xp":6}"#, "exp"), n(6));
+        assert_eq!(normalized(r#"{"NBF":"3","IaT":4.5}"#, "nbf"), None);
+        assert_eq!(normalized(r#"{"NBF":"3","IaT":4.5}"#, "iat"), None);
+        assert_eq!(normalized(r#"{"exp":7,"EXP":5}"#, "EXP"), None);
+        assert_eq!(normalized(r#"{"\u0045xp":6}"#, "exp"), None);
         assert_eq!(
             normalized(r#"{"expx":"bad","ex":"bad"}"#, "exp"),
             Some(None)

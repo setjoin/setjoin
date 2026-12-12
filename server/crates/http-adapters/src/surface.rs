@@ -386,10 +386,10 @@ impl<K: KeySource + 'static> SurfaceRoute<K> {
         c: &RequestContext,
     ) -> Result<Reply<'static>, ReplyRejection> {
         let path = r.uri().path();
-        let decoded = || String::from_utf8_lossy(&crate::routes::unescape(path)).into_owned();
+        let decoded = || setjoin_http_wire::query::path_text(path);
         let segment = |index: usize| -> Option<String> {
             let raw = path.split('/').nth(index)?;
-            Some(String::from_utf8_lossy(&crate::routes::unescape(raw)).into_owned())
+            Some(setjoin_http_wire::query::path_text(raw))
         };
         let cfg = &self.config;
         let get = *r.method() == Method::GET;

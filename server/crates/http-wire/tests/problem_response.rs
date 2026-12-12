@@ -8,9 +8,9 @@ use setjoin_http_wire::problem::{set_body, Problem};
 use tokio::io::{duplex, AsyncReadExt, AsyncWriteExt};
 
 #[tokio::test]
-async fn replacing_a_problem_body_preserves_status_headers_and_go_bytes() {
+async fn replacing_a_problem_body_preserves_status_headers_and_framing() {
     const PREFIX: &str =
-        r#"{"type":"about:blank","title":"Request Entity Too Large","status":413,"detail":""#;
+        r#"{"type":"about:blank","title":"Payload Too Large","status":413,"detail":""#;
     const SUFFIX: &str = "\",\"instance\":\"/x\"}\n";
     for method in ["GET", "HEAD"] {
         for size in [2048, 2049] {
@@ -71,4 +71,44 @@ async fn unknown_commit_reports_the_lookup_id_without_claiming_success() {
     let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(value["status"], 503);
     assert_eq!(value["detail"], "operation outcome unknown");
+}
+
+#[tokio::test]
+async fn problem_responses_use_standard_titles_plain_json_and_keep_extensions() {
+    use setjoin_http_wire::response::render_problem;
+    let problem = Problem::new(413, "too large <&> \u{2028}公告")
+        .instance("/files/a&b")
+        .remediation("reduce")
+        .retryable(false)
+        .holder_id(5)
+        .code("quota");
+    let response = render_problem::<Infallible>(&problem, Some("en"), "https", "req-413");
+    assert_eq!(response.status(), 413);
+    for (name, value) in [
+        ("content-type", "application/problem+json"),
+        ("content-language", "en"),
+        ("cache-control", "no-store"),
+        ("x-request-id", "req-413"),
+        ("x-content-type-options", "nosniff"),
+    ] {
+        assert_eq!(response.headers()[name], value);
+    }
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let body = std::str::from_utf8(&bytes).unwrap();
+    assert!(body.contains("too large <&> \u{2028}公告"), "{body}");
+    let fields: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        fields,
+        serde_json::json!({
+            "type":"about:blank",
+            "status":413,
+            "title":hyper::StatusCode::PAYLOAD_TOO_LARGE.canonical_reason().unwrap(),
+            "detail":"too large <&> \u{2028}公告",
+            "instance":"/files/a&b",
+            "remediation":"reduce",
+            "retryable":false,
+            "holderId":5,
+            "code":"quota"
+        })
+    );
 }

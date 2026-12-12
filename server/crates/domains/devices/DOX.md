@@ -31,11 +31,9 @@ ticket owns). MAM and offline extend this crate in their own modules.
   oracle shows identical effects. Policy create and update are one statement each; delete and reorder
   call the new `rust_mdm_policy_delete` / `rust_mdm_policy_reorder` (Go's multi-statement
   transactions). Follow-up: retire Go's copies once Go is deleted.
-- Request bodies decode with `gojson`: Go's `json.Decoder` error text is echoed by the policy routes
-  (`invalid JSON: ...`), so the syntax scanner and `UnmarshalTypeError` messages are ported
-  (unit-tested against Go output and recorded as goldens). Only the first value is read.
-  `gojson::fields` preserves earlier duplicate non-pointer scalar values on `null`; `pointer_fields`
-  / `fields_with_pointers` handle nullable pointer fields explicitly (#217).
+- `src/input.rs` decodes exactly one bounded JSON object. Reject repeated
+  keys, malformed text and trailing values. Match field names exactly.
+  Nullable properties support explicit resets where the endpoint allows it.
 - Wave 4B fixes (#217): `MDM_UPDATE_POLICY` preserves `scope_id` via `COALESCE($6::bigint, scope_id)`
   when omitted; `GET /api/admin/mdm/devices` enforces `status`, `platform`, and `user_id` query
   filters (returning 400 on invalid/non-positive `user_id`); `rust_mdm_policy_delete` allows
@@ -82,9 +80,8 @@ statements. Lock/unlock commit one evidence INSERT, then notify. Per-device map
 writes use `rust_mam_device_policy_set`, then a separately checked evidence INSERT,
 then notify, preserving both committed-policy and committed-evidence failure paths.
 
-MAM policy maps use Go field-name folding (including long-s/Kelvin), first-value
-JSON decoding, map merge across duplicate fields, and null string values. Shared
-`gojson::fields` preserves earlier non-pointer scalar values on duplicate `null`.
+MAM policy maps use exact field names. Reject duplicate keys and missing
+or invalid replacement maps before changing policy.
 
 Event detail JSON preserves exact 64-bit integer precision (`i64`/`u64` above
 2^53) rather than float64 rounding (#217); it never rewrites stored details.

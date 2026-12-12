@@ -83,11 +83,7 @@ impl AuthServer {
     async fn guest_invite_get(&self, req: Request<Body>) -> Response<Body> {
         let head = req.method() == Method::HEAD;
         let ip = self.client_ip(&req).to_string();
-        let language_header = req
-            .headers()
-            .get("accept-language")
-            .map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned())
-            .unwrap_or_default();
+        let language_header = setjoin_http_wire::input::header_text(&req, "accept-language");
         let token = go_query_first(req.uri().query().unwrap_or(""), "token").unwrap_or_default();
         drop(req);
         let mut response = if !self.recovery_ip.allow(&ip) {
@@ -174,9 +170,6 @@ impl AuthServer {
         ) else {
             return invalid();
         };
-        if !ingress::exact(&ingress::go_decode_bytes(raw)) {
-            return invalid();
-        }
         let token = fields.get("token").and_then(Value::as_str).unwrap_or("");
         if token.is_empty() {
             return Self::guest_reject().await;

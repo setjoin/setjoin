@@ -1,4 +1,4 @@
-//! Identity self-knowledge and atomic alias edits, mirroring frozen Go.
+//! Identity self-knowledge and atomic alias edits.
 use crate::{sql, Failure, SetOutcome};
 use setjoin_authz::principals::{OwnerCapability, TxFactory, UserPrincipal};
 use setjoin_contracts::command::CommandEnvelope;
@@ -21,64 +21,67 @@ pub struct Entry {
     pub reply: Option<String>,
 }
 
-pub async fn primary(tx_factory: &TxFactory, user: &UserPrincipal) -> Primary {
+fn invalid() -> StatementFailure {
+    StatementFailure {
+        sqlstate: None,
+        hint: None,
+        message: "invalid identity row".into(),
+    }
+}
+
+pub async fn primary(
+    tx_factory: &TxFactory,
+    user: &UserPrincipal,
+) -> Result<Primary, StatementFailure> {
     let uid = user.user().get();
     let rows = tx_factory
         .run_user_read_contract(user, &sql::IDENTITY_PRIMARY, &[&uid])
-        .await
-        .unwrap_or_default();
-    rows.first()
-        .and_then(|r| {
-            Some(Primary {
-                email: r.try_get(0).ok()?,
-                name: r.try_get(1).ok()?,
-                given: r.try_get(2).ok()?,
-                family: r.try_get(3).ok()?,
-                avatar: r.try_get(4).ok()?,
-            })
-        })
-        .unwrap_or_default()
+        .await?;
+    let r = rows.first().ok_or_else(invalid)?;
+    Ok(Primary {
+        email: r.try_get(0).map_err(|_| invalid())?,
+        name: r.try_get(1).map_err(|_| invalid())?,
+        given: r.try_get(2).map_err(|_| invalid())?,
+        family: r.try_get(3).map_err(|_| invalid())?,
+        avatar: r.try_get(4).map_err(|_| invalid())?,
+    })
 }
 
-pub async fn aliases(tx_factory: &TxFactory, user: &UserPrincipal) -> Vec<Entry> {
+pub async fn aliases(
+    tx_factory: &TxFactory,
+    user: &UserPrincipal,
+) -> Result<Vec<Entry>, StatementFailure> {
     let uid = user.user().get();
-    let Ok(mut tx) = tx_factory.begin_user_read(user).await else {
-        return Vec::new();
-    };
-    let rows = tx
-        .query_iterated_contract(&sql::IDENTITY_ALIASES, &[&uid])
-        .await
-        .unwrap_or_default();
-    let _ = tx.finish().await;
+    let rows = tx_factory
+        .run_user_read_contract(user, &sql::IDENTITY_ALIASES, &[&uid])
+        .await?;
     rows.iter()
-        .filter_map(|r| {
-            Some(Entry {
-                id: r.try_get(0).ok()?,
-                name: r.try_get(1).ok()?,
-                email: r.try_get(2).ok()?,
-                signature: r.try_get(3).ok()?,
-                reply: r.try_get(4).ok()?,
+        .map(|r| {
+            Ok(Entry {
+                id: r.try_get(0).map_err(|_| invalid())?,
+                name: r.try_get(1).map_err(|_| invalid())?,
+                email: r.try_get(2).map_err(|_| invalid())?,
+                signature: r.try_get(3).map_err(|_| invalid())?,
+                reply: r.try_get(4).map_err(|_| invalid())?,
             })
         })
         .collect()
 }
 
-pub async fn delegated(tx_factory: &TxFactory, user: &UserPrincipal) -> Vec<Entry> {
+pub async fn delegated(
+    tx_factory: &TxFactory,
+    user: &UserPrincipal,
+) -> Result<Vec<Entry>, StatementFailure> {
     let uid = user.user().get();
-    let Ok(mut tx) = tx_factory.begin_user_read(user).await else {
-        return Vec::new();
-    };
-    let rows = tx
-        .query_iterated_contract(&sql::IDENTITY_DELEGATED, &[&uid])
-        .await
-        .unwrap_or_default();
-    let _ = tx.finish().await;
+    let rows = tx_factory
+        .run_user_read_contract(user, &sql::IDENTITY_DELEGATED, &[&uid])
+        .await?;
     rows.iter()
-        .filter_map(|r| {
-            Some(Entry {
-                id: r.try_get(0).ok()?,
-                name: r.try_get(1).ok()?,
-                email: r.try_get(2).ok()?,
+        .map(|r| {
+            Ok(Entry {
+                id: r.try_get(0).map_err(|_| invalid())?,
+                name: r.try_get(1).map_err(|_| invalid())?,
+                email: r.try_get(2).map_err(|_| invalid())?,
                 signature: None,
                 reply: None,
             })

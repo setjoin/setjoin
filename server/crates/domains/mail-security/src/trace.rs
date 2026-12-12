@@ -199,7 +199,7 @@ pub async fn admin_list(
         .ok_or_else(invalid)?;
     let mut tx = factory.begin_admin_read(admin).await?;
     let rows = tx
-        .query_iterated_contract(
+        .query_contract(
             &sql::TRACE_ADMIN_LIST,
             &[
                 &b.from_pat,
@@ -217,9 +217,8 @@ pub async fn admin_list(
     tx.finish().await?;
     let mut records = vec![];
     for row in &rows {
-        // Go skips a row whose Scan fails; every column here is scannable.
         let Ok(id) = row.try_get::<_, i64>(0) else {
-            continue;
+            return Err(invalid());
         };
         let (Ok(message), Ok(event), Ok(from), Ok(rcpt), Ok(host), Ok(details), Ok(at)) = (
             row.try_get::<_, String>(1),
@@ -230,7 +229,7 @@ pub async fn admin_list(
             row.try_get::<_, Option<String>>(6),
             row.try_get::<_, String>(7),
         ) else {
-            continue;
+            return Err(invalid());
         };
         let mut record = format!(
             "{{\"id\":{id},\"messageId\":{},\"event\":{},\"fromAddr\":{},\"rcptAddr\":{}",
@@ -264,7 +263,7 @@ pub async fn admin_export(
     let b = bind_filters(filters);
     let mut tx = factory.begin_admin_read(admin).await?;
     let rows = tx
-        .query_iterated_contract(
+        .query_contract(
             &sql::TRACE_ADMIN_EXPORT,
             &[
                 &b.from_pat,
@@ -276,24 +275,12 @@ pub async fn admin_export(
                 &b.date_to,
             ],
         )
-        .await;
-    let _ = tx.finish().await;
-    let rows = match rows {
-        Ok(rows) => rows,
-        // pgx prepares the statement before binding: a data exception (invalid UTF-8 or NUL in a
-        // filter) surfaces on the iteration Go never checks, so the download is header only.
-        Err(e) if e.sqlstate.as_deref().is_some_and(|c| c.starts_with("22")) => vec![],
-        Err(e) => return Err(e),
-    };
-    Ok(export_csv(&rows))
+        .await?;
+    tx.finish().await?;
+    export_csv(&rows)
 }
 
-/// The header-only download Go sends when the query fails during iteration.
-pub fn export_empty() -> String {
-    export_csv(&[])
-}
-
-fn export_csv(rows: &[Row]) -> String {
+fn export_csv(rows: &[Row]) -> Result<String, StatementFailure> {
     let header: Vec<String> = [
         "message_id",
         "event",
@@ -317,7 +304,7 @@ fn export_csv(rows: &[Row]) -> String {
             row.try_get::<_, Option<String>>(5),
             row.try_get::<_, String>(6),
         ) else {
-            continue;
+            return Err(invalid());
         };
         let cells: Vec<String> = [
             message,
@@ -333,7 +320,7 @@ fn export_csv(rows: &[Row]) -> String {
         .collect();
         out += &setjoin_contracts::csv::record(&cells);
     }
-    out
+    Ok(out)
 }
 
 // ---- internal/delivery ----

@@ -63,7 +63,7 @@ fn problem(
         problem = problem.kind(&kind).code(code);
     }
     problem_response(
-        problem.json_body(),
+        problem.body(),
         StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
         Some("en"),
         scheme,

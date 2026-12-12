@@ -466,7 +466,7 @@ pub fn folder_tags(name: &str, delimiter: &str, attrs: &[String]) -> Vec<String>
         };
         return vec![tag.into()];
     }
-    let lower = go_lower(name);
+    let lower = name.to_lowercase();
     let ends = |s: &[&str]| s.iter().any(|x| lower.ends_with(x));
     let tag = if lower == "inbox" {
         Some("Inbox")
@@ -506,8 +506,9 @@ pub fn folder_tags(name: &str, delimiter: &str, attrs: &[String]) -> Vec<String>
     }
 }
 
-/// `strings.ToLower` (Unicode simple case folding of each rune).
-fn go_lower(s: &str) -> String {
+/// Keep persisted source selector digests stable. Expansion would create a
+/// second identity for a previously imported mailbox.
+fn selector_host(s: &str) -> String {
     s.chars()
         .map(|c| {
             let mut l = c.to_lowercase();
@@ -593,7 +594,7 @@ impl ImapConnector {
         use sha2::{Digest, Sha256};
         let selector = format!(
             "{}\0{}",
-            go_trim(&go_lower(&self.config.host)),
+            go_trim(&selector_host(&self.config.host)),
             go_trim(&self.config.username)
         );
         if selector.trim_matches('\0').is_empty() {

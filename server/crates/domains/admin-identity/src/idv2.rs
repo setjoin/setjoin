@@ -348,7 +348,7 @@ impl<'de> serde::Deserialize<'de> for CursorWire {
             ) -> Result<CursorWire, M::Error> {
                 let mut c = Cursor::default();
                 while let Some(key) = map.next_key::<String>()? {
-                    match crate::fold(&key).as_str() {
+                    match key.as_str() {
                         "v" => {
                             if let Some(x) = map.next_value::<Option<i64>>()? {
                                 c.version = x;
@@ -424,7 +424,7 @@ pub fn encode_cursor(resource: &str, binding: &str, now: i64, c: &Cursor) -> Str
         text.push_str(&format!(",\"id\":{}", s(&c.id)));
     }
     text.push('}');
-    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(crate::go_escape(&text))
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(text)
 }
 
 /// `json.Compact` with HTML escaping, for a `json.RawMessage` inside a map.
@@ -522,10 +522,7 @@ pub fn parse_rfc3339(text: &str) -> Option<String> {
     Some(format!("{}T{}{fraction}{zone}", &text[..10], &text[11..19]))
 }
 
-/// Go's `uuid.Parse`: 36 hyphenated, 32 hex, 38-byte wrapped or `urn:uuid:` forms (#323).
-pub fn parse_uuid(text: &str) -> Option<String> {
-    setjoin_contracts::ids::go_uuid(text)
-}
+pub use setjoin_contracts::ids::parse_uuid;
 
 /// One page of a list: the encoded body and nothing else (the adapter adds the
 /// ETag). `Err` carries Go's bare problem.
@@ -971,7 +968,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parse_uuid_delegates_to_go_uuid() {
+    fn parse_uuid_normalizes_valid_spellings() {
         let canonical = "45500000-0000-4000-8000-000000000001";
         assert_eq!(parse_uuid(canonical).as_deref(), Some(canonical));
         assert_eq!(

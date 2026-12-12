@@ -1644,7 +1644,7 @@ impl SyncWakeupHub {
             return;
         }
         let compact =
-            setjoin_http_wire::input::go_compact(payload).unwrap_or_else(|| payload.to_owned());
+            setjoin_http_wire::input::compact_json(payload).unwrap_or_else(|| payload.to_owned());
         let key = ScopeKey {
             kind: ScopeKind::Channel,
             id: channel_id,

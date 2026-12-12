@@ -203,7 +203,7 @@ impl<'de> serde::Deserialize<'de> for HttpBatchRequest {
             fn visit_map<M: MapAccess<'de>>(self, mut m: M) -> Result<Self::Value, M::Error> {
                 let mut req = HttpBatchRequest::default();
                 while let Some(key) = m.next_key::<String>()? {
-                    match crate::guests_input::fold(&key).as_str() {
+                    match key.as_str() {
                         "using" => {
                             req.using = m
                                 .next_value::<Option<Vec<Option<String>>>>()?
@@ -212,12 +212,12 @@ impl<'de> serde::Deserialize<'de> for HttpBatchRequest {
                                 .map(Option::unwrap_or_default)
                                 .collect();
                         }
-                        "methodcalls" => {
+                        "methodCalls" => {
                             req.calls = m
                                 .next_value::<Option<Vec<ws_request::Call>>>()?
                                 .unwrap_or_default();
                         }
-                        "createdids" => {
+                        "createdIds" => {
                             m.next_value::<Option<BTreeMap<String, Option<String>>>>()?;
                         }
                         _ => {
@@ -368,8 +368,7 @@ impl JmapCommands {
         ctx: &RequestContext,
         authorized: &setjoin_authz::Authorized,
     ) -> Response<Body> {
-        let cleaned = crate::guests_input::go_json_bytes(bytes);
-        let req: HttpBatchRequest = match serde_json::from_slice(&cleaned) {
+        let req: HttpBatchRequest = match setjoin_http_wire::input::parse_json(bytes) {
             Ok(req) => req,
             Err(_) => {
                 let req_id = reply::request_id(
@@ -539,7 +538,7 @@ impl JmapCommands {
                     } else if call.name == "Core/echo" {
                         (
                             "Core/echo".into(),
-                            reply::go_compact(&resolved_args).unwrap_or_else(|| "null".into()),
+                            reply::compact_json(&resolved_args).unwrap_or_else(|| "null".into()),
                         )
                     } else {
                         self.execute_call(
@@ -554,7 +553,7 @@ impl JmapCommands {
                     }
                 }
             };
-            let args = reply::go_compact(&args).unwrap_or(args);
+            let args = reply::compact_json(&args).unwrap_or(args);
             responses.push(ws_request::Call {
                 name,
                 args: RawValue::from_string(args).expect("response JSON"),
@@ -629,7 +628,7 @@ impl JmapCommands {
                 return (m.into(), json);
             }
             Claimed::Echo { raw_args } => {
-                let compact = reply::go_compact(&raw_args).unwrap_or(raw_args);
+                let compact = reply::compact_json(&raw_args).unwrap_or(raw_args);
                 return ("Core/echo".into(), compact);
             }
             Claimed::Family(request) => {

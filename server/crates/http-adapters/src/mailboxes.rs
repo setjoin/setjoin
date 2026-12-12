@@ -6,11 +6,9 @@ use crate::admin_identity_input::{atoi, query};
 use crate::problem::Problem;
 use crate::{Body, BoxFuture, Intercept, RequestContext};
 use hyper::{Method, Request, Response};
-use serde::de::{MapAccess, Visitor};
 use setjoin_authz::token::KeySource;
 use setjoin_mailboxes::mailboxes as db;
 use setjoin_pg::{AppPool, CommandOutcome, Rejection, StatementFailure, WorkerPool};
-use std::fmt;
 use std::sync::Arc;
 
 pub struct MailboxesRoute<K: KeySource + 'static> {
@@ -126,220 +124,118 @@ pub(crate) fn action(method: &Method, path: &str) -> Option<Action> {
 
 pub use setjoin_http_wire::query::{segment, segment_path};
 
-/// Go `encoding/json` field merge semantics on duplicate keys (#327): `null`
-/// clears slices (`Vec<T>`) and nullable pointers (`Option<T>`), while leaving
-/// non-null scalar values intact.
-pub trait GoMergeField: Sized {
-    fn merge_opt(&mut self, incoming: Option<Self>);
+#[derive(Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct CreateBody {
+    #[serde(rename = "userId")]
+    user_id: i64,
+    email: String,
+    #[serde(rename = "displayName")]
+    display_name: String,
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(rename = "quotaBytes")]
+    quota_bytes: Option<i64>,
 }
 
-macro_rules! impl_scalar_go_merge {
-    ($($t:ty),+ $(,)?) => {
-        $(
-            impl GoMergeField for $t {
-                fn merge_opt(&mut self, incoming: Option<Self>) {
-                    if let Some(value) = incoming {
-                        *self = value;
-                    }
-                }
-            }
-        )+
-    };
+#[derive(Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct UpdateBody {
+    #[serde(rename = "displayName")]
+    display_name: Option<String>,
+    #[serde(rename = "quotaBytes")]
+    quota_bytes: Option<i64>,
+    enabled: Option<bool>,
+    #[serde(rename = "litigationHold")]
+    litigation_hold: Option<bool>,
+    #[serde(rename = "deletedPurgeDays")]
+    deleted_purge_days: Option<i64>,
+    #[serde(rename = "spamPurgeDays")]
+    spam_purge_days: Option<i64>,
 }
 
-impl_scalar_go_merge!(String, bool, i64, i32, u64, usize, f64);
-
-impl<T> GoMergeField for Vec<T> {
-    fn merge_opt(&mut self, incoming: Option<Self>) {
-        match incoming {
-            Some(value) => *self = value,
-            None => self.clear(),
-        }
-    }
+#[derive(Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct FolderBody {
+    name: String,
+    #[serde(rename = "parentId")]
+    parent_id: Option<i64>,
 }
 
-impl<T> GoMergeField for Option<T> {
-    fn merge_opt(&mut self, incoming: Option<Self>) {
-        *self = incoming.flatten();
-    }
+#[derive(Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RenameBody {
+    name: String,
 }
 
-/// Go `json.NewDecoder(r.Body).Decode(&struct)`: case-folded keys, null clears
-/// slices/pointers and keeps prior scalar values, unknown keys ignored.
-#[macro_export]
-macro_rules! mailbox_body {
-    ($name:ident { $($field:ident : $ty:ty = $key:literal),+ $(,)? }) => {
-        #[derive(Default)]
-        pub(crate) struct $name { $(pub(crate) $field: $ty),+ }
-        impl<'de> serde::Deserialize<'de> for $name {
-            fn deserialize<D: serde::Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
-                struct Fields;
-                impl<'de> Visitor<'de> for Fields {
-                    type Value = $name;
-                    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                        f.write_str("a JSON object")
-                    }
-                    fn visit_unit<E: serde::de::Error>(self) -> Result<$name, E> {
-                        Ok($name::default())
-                    }
-                    fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<$name, M::Error> {
-                        let mut body = $name::default();
-                        while let Some(key) = map.next_key::<String>()? {
-                            match $crate::guests_input::fold(&key).as_str() {
-                                $($key => {
-                                    $crate::mailboxes::GoMergeField::merge_opt(
-                                        &mut body.$field,
-                                        map.next_value::<Option<$ty>>()?,
-                                    );
-                                })+
-                                _ => {
-                                    let _: serde::de::IgnoredAny = map.next_value()?;
-                                }
-                            }
-                        }
-                        Ok(body)
-                    }
-                }
-                decoder.deserialize_any(Fields)
-            }
-        }
-    };
+#[derive(Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct TransitionBody {
+    action: String,
+    #[serde(rename = "expectedGeneration")]
+    expected_generation: String,
+    #[serde(rename = "idempotencyKey")]
+    idempotency_key: String,
+    reason: String,
+    #[serde(rename = "targetUserId")]
+    target_user_id: String,
+    #[serde(rename = "evidenceKind")]
+    evidence_kind: String,
+    #[serde(rename = "identityLinkId")]
+    identity_link_id: String,
+    #[serde(rename = "linkGeneration")]
+    link_generation: String,
+    #[serde(rename = "sourceKeyDigest")]
+    source_key_digest: String,
+    delivery: String,
+    #[serde(rename = "redirectAddress")]
+    redirect_address: String,
 }
 
-pub use crate::mailbox_body as body;
-
-body!(CreateBody {
-    user_id: i64 = "userid",
-    email: String = "email",
-    display_name: String = "displayname",
-    kind: String = "type",
-    quota_bytes: Option<i64> = "quotabytes"
-});
-body!(UpdateBody {
-    display_name: Option<String> = "displayname",
-    quota_bytes: Option<i64> = "quotabytes",
-    enabled: Option<bool> = "enabled",
-    litigation_hold: Option<bool> = "litigationhold",
-    deleted_purge_days: Option<i64> = "deletedpurgedays",
-    spam_purge_days: Option<i64> = "spampurgedays"
-});
-body!(FolderBody {
-    name: String = "name",
-    parent_id: Option<i64> = "parentid"
-});
-body!(RenameBody {
-    name: String = "name"
-});
-
-/// Go's `DisallowUnknownFields` decoder: case-folded keys, `null` keeps the
-/// zero value, any key no field matches is an error.
-macro_rules! strict {
-    ($name:ident { $($field:ident : $ty:ty = $key:literal),+ $(,)? }) => {
-        #[derive(Default)]
-        struct $name { $($field: $ty),+ }
-        impl<'de> serde::Deserialize<'de> for $name {
-            fn deserialize<D: serde::Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
-                struct Fields;
-                impl<'de> Visitor<'de> for Fields {
-                    type Value = $name;
-                    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                        f.write_str("a JSON object")
-                    }
-                    fn visit_unit<E: serde::de::Error>(self) -> Result<$name, E> {
-                        Ok($name::default())
-                    }
-                    fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<$name, M::Error> {
-                        let mut body = $name::default();
-                        while let Some(key) = map.next_key::<String>()? {
-                            match crate::guests_input::fold(&key).as_str() {
-                                $($key => {
-                                    if let Some(value) = map.next_value::<Option<$ty>>()? {
-                                        body.$field = value;
-                                    }
-                                })+
-                                _ => return Err(serde::de::Error::custom("unknown field")),
-                            }
-                        }
-                        Ok(body)
-                    }
-                }
-                decoder.deserialize_any(Fields)
-            }
-        }
-    };
+#[derive(Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct PurgeBody {
+    #[serde(rename = "expectedGeneration")]
+    expected_generation: String,
+    #[serde(rename = "previewDigest")]
+    preview_digest: String,
+    #[serde(rename = "idempotencyKey")]
+    idempotency_key: String,
+    reason: String,
+    #[serde(rename = "approverUserId")]
+    approver_user_id: String,
 }
-strict!(TransitionBody {
-    action: String = "action",
-    expected_generation: String = "expectedgeneration",
-    idempotency_key: String = "idempotencykey",
-    reason: String = "reason",
-    target_user_id: String = "targetuserid",
-    evidence_kind: String = "evidencekind",
-    identity_link_id: String = "identitylinkid",
-    link_generation: String = "linkgeneration",
-    source_key_digest: String = "sourcekeydigest",
-    delivery: String = "delivery",
-    redirect_address: String = "redirectaddress"
-});
-strict!(PurgeBody {
-    expected_generation: String = "expectedgeneration",
-    preview_digest: String = "previewdigest",
-    idempotency_key: String = "idempotencykey",
-    reason: String = "reason",
-    approver_user_id: String = "approveruserid"
-});
-strict!(ApprovalBody {
-    decision: String = "decision",
-    comment: String = "comment"
-});
-strict!(KeyedBody {
-    idempotency_key: String = "idempotencykey",
-    reason: String = "reason"
-});
 
-/// Go's `decodeMailboxLifecycleJSON`: one value of at most 64 KiB, nothing after
-/// it. `Err` carries the problem detail Go answers with.
+#[derive(Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct ApprovalBody {
+    decision: String,
+    comment: String,
+}
+
+#[derive(Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct KeyedBody {
+    #[serde(rename = "idempotencyKey")]
+    idempotency_key: String,
+    reason: String,
+}
+
 async fn strict_body<T: serde::de::DeserializeOwned>(
     r: &mut Request<Body>,
 ) -> Result<T, &'static str> {
-    use http_body_util::BodyExt;
-    const INVALID: &str = "invalid mailbox lifecycle request";
-    const CAP: usize = 64 << 10;
-    let mut bytes = Vec::new();
-    let mut over = false;
-    while let Some(frame) = r.body_mut().frame().await {
-        let frame = frame.map_err(|_| INVALID)?;
-        if let Ok(data) = frame.into_data() {
-            let room = CAP - bytes.len();
-            if data.len() > room {
-                bytes.extend_from_slice(&data[..room]);
-                over = true;
-                break;
+    setjoin_http_wire::input::read_bounded_json::<setjoin_http_wire::input::Object<T>>(r, 64 << 10)
+        .await
+        .map(|v| v.0)
+        .map_err(|error| match error {
+            setjoin_http_wire::input::JsonBodyError::Trailing => {
+                "mailbox lifecycle request must contain one JSON object"
             }
-            bytes.extend_from_slice(&data);
-        }
-    }
-    let fixed = crate::guests_input::go_json_bytes(&bytes);
-    let mut stream = serde_json::Deserializer::from_slice(&fixed).into_iter::<T>();
-    let value = match stream.next() {
-        Some(Ok(value)) => value,
-        _ => return Err(INVALID),
-    };
-    // Go decodes the first value, then a second Decode must see EOF: running into the
-    // 64 KiB cap while looking for it is an error of that second read.
-    let rest = &fixed[stream.byte_offset()..];
-    if !over
-        && rest
-            .iter()
-            .all(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
-    {
-        Ok(value)
-    } else {
-        Err("mailbox lifecycle request must contain one JSON object")
-    }
+            _ => "invalid mailbox lifecycle request",
+        })
 }
 
-pub use setjoin_contracts::ids::go_uuid as parse_uuid;
+pub use setjoin_contracts::ids::parse_uuid;
 const NIL_UUID: &str = "00000000-0000-0000-0000-000000000000";
 
 pub async fn json_body<T: serde::de::DeserializeOwned>(
@@ -489,17 +385,12 @@ pub fn language(r: &Request<Body>) -> String {
 }
 
 pub fn render(
-    problem: Problem<'_>,
+    problem: Problem,
     language: Option<&str>,
     c: &RequestContext,
     id: &str,
 ) -> Response<Body> {
     setjoin_http_wire::response::render_problem(&problem, language, c.identity.proto, id)
-}
-
-/// Go's `WriteProblemStatus`: a minimal problem, empty instance, no language.
-pub fn bare(status: u16, detail: &str, c: &RequestContext, id: &str) -> Response<Body> {
-    render(Problem::new(status, detail), None, c, id)
 }
 
 pub fn unknown_outcome(
@@ -631,12 +522,12 @@ impl<K: KeySource + 'static> Intercept for MailboxesRoute<K> {
                 Err(refusal) => return crate::deny::answer(refusal, r, &c).await,
             };
             let Some(operation) = crate::jmap::random() else {
-                return bare(503, "service unavailable", &c, "");
+                return c.problem(503, "service unavailable", "");
             };
             let id = crate::jmap::reply::request_id(r.headers().get("x-request-id"), operation);
             let client_ip = c.identity.client_ip.to_string();
             let Ok(user) = factory.mint_user_from_authorized(&auth, &client_ip).await else {
-                return bare(500, "database error", &c, &id);
+                return c.problem(500, "database error", &id);
             };
             let actor = auth.context();
             let path = r.uri().path().to_owned();
@@ -674,7 +565,7 @@ impl<K: KeySource + 'static> Intercept for MailboxesRoute<K> {
                     operation,
                 )
                 .await;
-                return bare(403, "Forbidden", &c, &id);
+                return c.problem(403, "Forbidden", &id);
             };
             let scope = admin.enforced_domain_scope().unwrap_or(0);
             let head = r.method() == Method::HEAD;
@@ -1043,14 +934,14 @@ impl<K: KeySource + 'static> Intercept for MailboxesRoute<K> {
                                 &c,
                                 &id,
                             ),
-                            None => bare(500, fallback, &c, &id),
+                            None => c.problem(500, fallback, &id),
                         }
                     };
                     let rolled = |e: &Rejection<StatementFailure>, fallback: &str| match e {
                         Rejection::Statement(f) | Rejection::Body(f) => classified(f, fallback),
-                        _ => bare(500, fallback, &c, &id),
+                        _ => c.problem(500, fallback, &id),
                     };
-                    let bad = |detail: &str| bare(400, detail, &c, &id);
+                    let bad = |detail: &str| c.problem(400, detail, &id);
                     let header = |name: &str| {
                         headers
                             .get(name)
@@ -1104,7 +995,7 @@ impl<K: KeySource + 'static> Intercept for MailboxesRoute<K> {
                             match setjoin_mailboxes::lifecycle::parity(&factory, &proof).await {
                                 Ok(body) => raw(body),
                                 Err(_) => {
-                                    bare(500, "mailbox lifecycle parity report failed", &c, &id)
+                                    c.problem(500, "mailbox lifecycle parity report failed", &id)
                                 }
                             }
                         }
@@ -1397,19 +1288,18 @@ mod tests {
     }
 
     #[test]
-    fn uuid_parse_matches_google_uuid() {
+    fn uuid_parse_checks_both_wrapper_bytes() {
         let want = Some("5f0c1a52-8d3e-4b7a-9c61-0e2d4f6a8b10".to_owned());
         for text in [
             "5f0c1a52-8d3e-4b7a-9c61-0e2d4f6a8b10",
             "urn:uuid:5F0C1A52-8D3E-4B7A-9C61-0E2D4F6A8B10",
             "URN:UUID:5f0c1a52-8d3e-4b7a-9c61-0e2d4f6a8b10",
             "{5f0c1a52-8d3e-4b7a-9c61-0e2d4f6a8b10}",
-            // Go drops only the first character of a 38-byte value and ignores the last.
-            "{5f0c1a52-8d3e-4b7a-9c61-0e2d4f6a8b10X",
             "5f0c1a528d3e4b7a9c610e2d4f6a8b10",
         ] {
             assert_eq!(parse_uuid(text), want, "{text}");
         }
+        assert_eq!(parse_uuid("{5f0c1a52-8d3e-4b7a-9c61-0e2d4f6a8b10X"), None);
         assert_eq!(parse_uuid("5f0c1a52-8d3e-4b7a-9c61-0e2d4f6a8b1"), None);
         assert_eq!(parse_uuid("5f0c1a52x8d3e-4b7a-9c61-0e2d4f6a8b10"), None);
         assert_eq!(parse_uuid("gf0c1a52-8d3e-4b7a-9c61-0e2d4f6a8b10"), None);
@@ -1546,18 +1436,25 @@ mod tests {
     }
 
     #[test]
-    fn shared_body_decoder_clears_vec_and_option_on_duplicate_null() {
-        body!(SampleBody {
-            name: String = "name",
-            items: Vec<Option<String>> = "items",
-            limit: Option<i64> = "limit",
-        });
-        let parsed: SampleBody = serde_json::from_str(
+    fn shared_body_decoder_rejects_duplicate_and_unknown_fields() {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct SampleBody {
+            name: String,
+            items: Vec<String>,
+            limit: Option<i64>,
+        }
+        for bad in [
             r#"{"name":"keep","name":null,"items":["a","b"],"items":null,"limit":7,"limit":null}"#,
-        )
-        .unwrap();
+            r#"{"name":"keep","items":["a","b"],"limit":7,"limit":null}"#,
+            r#"{"name":"keep","items":["a","b"],"Limit":7}"#,
+        ] {
+            assert!(serde_json::from_str::<SampleBody>(bad).is_err());
+        }
+        let parsed: SampleBody =
+            serde_json::from_str(r#"{"name":"keep","items":["a","b"],"limit":null}"#).unwrap();
         assert_eq!(parsed.name, "keep");
-        assert!(parsed.items.is_empty());
+        assert_eq!(parsed.items, ["a", "b"]);
         assert_eq!(parsed.limit, None);
     }
 }

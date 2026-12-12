@@ -51,8 +51,8 @@ viewer visibility predicate under user RLS, then call the consumer reducer.
 The reducer rechecks decision authority atomically. HR calls the existing
 hr_approval_decide, with receipts and Unknown handling as for cancellation.
 Go's BZ106/BZ108 conflict and BZ107 forbidden detail projection is allowlisted;
-BZ125 stays opaque. JSON decoding retains Go's case folding, null and duplicate
-field rules while rejecting unknown fields and trailing values. The gateway
+BZ125 stays opaque. JSON decoding requires exact, unique field names
+and rejects unknown keys and trailing values. The gateway
 wires guest.invite through Guests #272's atomic preparation/delivery helper;
 domain crates have no dependency on each other.
 

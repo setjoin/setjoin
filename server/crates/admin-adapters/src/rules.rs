@@ -302,7 +302,7 @@ impl RuleRequest {
     }
 
     async fn apply_status(&self, auth: &Authorized, client_ip: &str) -> Reply {
-        let target = setjoin_contracts::ids::go_uuid(&self.segment(5))
+        let target = setjoin_contracts::ids::parse_uuid(&self.segment(5))
             .ok_or_else(|| Error::missing("apply job not found"))?;
         let user = self
             .tx
@@ -822,7 +822,7 @@ fn parse<'a, T: serde::Deserialize<'a>>(bytes: &'a [u8]) -> Result<T, Error> {
 }
 
 fn decoded(path: &str) -> String {
-    String::from_utf8_lossy(&crate::routes::unescape(path)).into_owned()
+    setjoin_http_wire::query::path_text(path)
 }
 
 fn typed(

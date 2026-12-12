@@ -29,6 +29,10 @@ pub(crate) async fn response(
         original,
         raw,
     } = selection;
+    // The full selection must be available before any custody header can be flushed.
+    let Ok(messages) = setjoin_compliance::export::messages(&factory, &admin, &ids).await else {
+        return crate::compliance::problem(500, "failed to load messages", c, &request_id);
+    };
     let now = jiff::Timestamp::now().to_zoned(jiff::tz::TimeZone::UTC);
     let disposition = format!(
         "attachment; filename=ediscovery-{}.mbox",
@@ -42,9 +46,7 @@ pub(crate) async fn response(
             if w.write(Bytes::from(header)).await.is_err() {
                 return;
             }
-            for (id, key, from, subject, date) in
-                setjoin_compliance::export::messages(&factory, &admin, &ids).await
-            {
+            for (id, key, from, subject, date) in messages {
                 if w.write(Bytes::from(format!(
                     "From {from} {date}\r\nSubject: {subject}\r\nX-Custody-Message-ID: {id}\r\n"
                 )))
@@ -129,7 +131,6 @@ pub(crate) async fn response(
 }
 
 /// Go Query().Get semantics, retaining invalid UTF-8 for the custody digest.
-/// Audit JSON separately uses Go's per-byte replacement through go_utf8.
 pub(crate) fn query_bytes(uri: &hyper::Uri, name: &str) -> Option<Vec<u8>> {
     setjoin_http_wire::query::query_param_bytes(uri.query()?, name)
 }

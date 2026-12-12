@@ -106,9 +106,7 @@ pub async fn console_denied(
 }
 
 /// encoding/json output: HTML escapes applied, RawMessage fields compacted.
-pub use setjoin_http_wire::go_json;
-
-pub use setjoin_http_wire::go_escape;
+pub use setjoin_http_wire::json_line;
 
 fn compact(text: &str) -> String {
     let (mut out, mut quoted, mut escaped) = (String::with_capacity(text.len()), false, false);
@@ -180,7 +178,7 @@ pub async fn config(
         let text = config_text(&key, &value, encrypted);
         out.insert(key, Value::String(text));
     }
-    Ok(go_json(&Value::Object(out)))
+    Ok(json_line(&Value::Object(out)))
 }
 
 pub async fn sync_log(
@@ -221,7 +219,7 @@ pub async fn sync_log(
         let text = serde_json::to_string(&Value::Object(item)).map_err(|_| invalid())?;
         out.push(text.replace("\"\\u0000details\"", &compact(&details)));
     }
-    Ok(go_escape(&format!("[{}]", out.join(","))) + "\n")
+    Ok(format!("[{}]", out.join(",")) + "\n")
 }
 
 /// Test-only (feature `oracle-mutants`, mutant `dirsync-conflicts-unscoped`).
@@ -251,7 +249,7 @@ pub async fn conflicts(
             "detectedAt": row.try_get::<_, String>(6).map_err(|_| invalid())?,
         }));
     }
-    Ok(go_json(&Value::Array(items)))
+    Ok(json_line(&Value::Array(items)))
 }
 
 pub fn resolution(wire: &str) -> Option<&'static str> {
@@ -349,7 +347,7 @@ pub async fn field_policy(
         let policy: String = row.try_get(1).map_err(|_| invalid())?;
         out.insert(field, Value::String(policy));
     }
-    Ok(go_json(&Value::Object(out)))
+    Ok(json_line(&Value::Object(out)))
 }
 
 /// Go's pre-check `admin_can_reach(actor, target)`.

@@ -11,8 +11,8 @@ use setjoin_directory_sync::ldap::client::{
     normalize_dn, ClientError, ConnClass, ConnError, LdapClient, LdapUser,
 };
 use setjoin_directory_sync::ldap::{
-    build_sync_filter, canonical_address, go_duration, go_json, go_json_string, go_quote,
-    parse_rfc3339, rfc3339_now, PreviewRow, SyncResult,
+    build_sync_filter, canonical_address, go_duration, go_quote, parse_rfc3339, rfc3339_now,
+    PreviewRow, SyncResult,
 };
 use setjoin_pg::{Type, WorkerPool};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -772,8 +772,8 @@ pub async fn apply_user_update(
             continue;
         }
         if local_overrides.get(col).is_some_and(|v| !v.is_null()) {
-            let remote = go_json_string(val);
-            let local = go_json(&local_overrides[col]);
+            let remote = serde_json::Value::from(val.as_str()).to_string();
+            let local = local_overrides[col].to_string();
             query_rw(
                 db,
                 "INSERT INTO sync_conflicts (user_id, field, local_value, remote_value, source) VALUES ($1, $2, $3, $4, $5)",

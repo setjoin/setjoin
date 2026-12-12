@@ -132,7 +132,7 @@ each write.
   show), value text per `configStringForResponse` (`[ENCRYPTED]` for the `encrypted` column or an
   `_enc` key, JSON string unquoted, `null` is "", anything else raw jsonb text). `PUT` keeps only
   `tls_*` keys, renders each value as `json.Marshal` of the decoded `interface{}` (floats via
-  `go_float`, sorted keys, HTML escapes), refuses `_enc` keys (Go's TLS `ConfigStore` is built
+  `go_float`, sorted keys, ordinary JSON string escaping), refuses `_enc` keys (Go's TLS `ConfigStore` is built
   without a secrets codec, so any secret value answers 500; the console's `[ENCRYPTED]` echo
   preserves a stored secret, 500 when absent) and calls
   `rust_mailsec_tls_config_set`, which upserts and writes the `tls_config_set` core audit row in

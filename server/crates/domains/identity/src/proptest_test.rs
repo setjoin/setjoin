@@ -1,7 +1,7 @@
 use proptest::prelude::*;
 use proptest::test_runner::RngSeed;
 
-use crate::oidc::{form_last, query_response, redirect_error, valid_origins, Client, CodeCipher};
+use crate::oidc::{query_response, redirect_error, valid_origins, Client, CodeCipher};
 use crate::saml_acs::{parse_pins, process, time, xml, Expect};
 
 fn cfg() -> ProptestConfig {
@@ -80,7 +80,7 @@ proptest! {
         k in "[a-zA-Z0-9_-]{1,16}",
         v in "[a-zA-Z0-9._-]{1,32}",
     ) {
-        let _ = form_last(&raw_query);
+        let _ = crate::issuance::form(raw_query.as_bytes());
         let _ = valid_origins(&raw_query);
         let uri = query_response("https://rp.example/cb", &[(&k, &v)], false);
         prop_assert!(uri.starts_with("https://rp.example/cb?"));

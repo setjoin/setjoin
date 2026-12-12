@@ -421,12 +421,9 @@ impl AuthServer {
     }
 }
 
-/// The login handler's decode (`ingress::Login`): first JSON value, trailing data
-/// tolerated, folded names, the last non-null string wins.
+/// Use exactly the login handler's input and validation.
 pub(super) fn login_username(raw: &[u8]) -> String {
-    let decoded = ingress::go_decode_bytes(raw);
-    let mut stream = serde_json::Deserializer::from_slice(&decoded);
-    ingress::Login::deserialize(&mut stream)
+    ingress::login(raw)
         .map(|input| input.email)
         .unwrap_or_default()
 }
@@ -594,15 +591,18 @@ mod tests {
         username: "a@x",
     };
 
-    /// F1: the threat username is the handler's decode, trailing data included.
     #[test]
     fn route_usernames_use_the_handler_decode() {
         for (raw, want) in [
-            (r#"{"email":"a@x","password":"p"} x"#, "a@x"),
-            (r#"{"email":"a@x","password":"p"}{"email":"b@x"}"#, "a@x"),
-            (r#"{"email":"a@x"} {}"#, "a@x"),
-            (r#"{"EMAIL":"a@x","email":"b@x"}"#, "b@x"),
-            (r#"{"email":"a@x","email":null}"#, "a@x"),
+            (
+                r#"{"email":"a@x","password":"p","remember_device":true}"#,
+                "a@x",
+            ),
+            (r#"{"email":"a@x","password":"p"} x"#, ""),
+            (r#"{"email":"a@x","password":"p"}{"email":"b@x"}"#, ""),
+            (r#"{"email":"a@x"} {}"#, ""),
+            (r#"{"EMAIL":"a@x","email":"b@x"}"#, ""),
+            (r#"{"email":"a@x","email":null}"#, ""),
             (r#"{"password":"p"} x"#, ""),
             ("null", ""),
             ("[]", ""),
@@ -610,9 +610,10 @@ mod tests {
             assert_eq!(login_username(raw.as_bytes()), want, "{raw}");
         }
         for (raw, want) in [
-            (r#"{"email":"v@x","code":"1"} trailing"#, "v@x"),
-            (r#"{"email":"v@x","email":null}"#, "v@x"),
-            (r#"{"Email":"v@x"} {}"#, "v@x"),
+            (r#"{"email":"v@x","code":"1"}"#, "v@x"),
+            (r#"{"email":"v@x","code":"1"} trailing"#, ""),
+            (r#"{"email":"v@x","email":null}"#, ""),
+            (r#"{"Email":"v@x"} {}"#, ""),
             ("{", ""),
         ] {
             assert_eq!(field_username(raw.as_bytes()), want, "{raw}");

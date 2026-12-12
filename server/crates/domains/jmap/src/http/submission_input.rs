@@ -85,8 +85,7 @@ fn string(raw: &str, field: &str) -> Result<Option<String>, Failure> {
     if raw == "null" {
         return Ok(None);
     }
-    let bytes = crate::guests_input::go_json_bytes(raw.as_bytes());
-    serde_json::from_slice::<String>(&bytes)
+    serde_json::from_str::<String>(raw)
         .map(Some)
         .map_err(|_| type_error(raw, field, "string"))
 }
@@ -104,21 +103,21 @@ pub(super) fn decode(method: &str, raw: &str) -> Result<Input, Failure> {
         serde_json::from_str(raw).map_err(|_| Failure::invalid("args must be a JSON object"))?;
     let mut input = Input::default();
     for (name, value) in fields.0 {
-        let key = crate::guests_input::fold(&name);
+        let key = &name;
         let raw = value.get();
         match key.as_str() {
-            "accountid" => {
+            "accountId" => {
                 if let Some(v) = string(raw, "accountId")? {
                     input.account = v;
                 }
             }
-            "emailid" if method == "EmailSubmission/cancel" => {
+            "emailId" if method == "EmailSubmission/cancel" => {
                 if let Some(v) = string(raw, "emailId")? {
                     input.email = v;
                 }
             }
             "create" if method == "EmailSubmission/set" => input.create = Some(raw.into()),
-            "onsuccessupdateemail" if method == "EmailSubmission/set" => {
+            "onSuccessUpdateEmail" if method == "EmailSubmission/set" => {
                 input.on_success_update_email = (raw != "null").then(|| raw.to_owned())
             }
             "filter" if method == "EmailSubmission/query" => {

@@ -3,7 +3,7 @@
 //! writes live in `idv2_writes`. Wire shapes follow `encoding/json` (struct order or
 //! sorted maps, HTML-escaped by the caller).
 use super::idv2::Refusal;
-use super::{go_escape, s, sql};
+use super::{s, sql};
 use serde_json::Value;
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory};
 use setjoin_pg::StatementFailure;
@@ -64,15 +64,8 @@ struct Mapping {
     department: Option<i64>,
 }
 
-/// The member for `name` as `encoding/json` finds it: an exact key first, then a
-/// case-folded one.
 fn member<'a>(object: &'a serde_json::Map<String, Value>, name: &str) -> Option<&'a Value> {
-    object.get(name).or_else(|| {
-        object
-            .iter()
-            .find(|(k, _)| super::fold(k) == name)
-            .map(|(_, v)| v)
-    })
+    object.get(name)
 }
 
 fn decode_mappings(raw: &str) -> (Vec<Mapping>, bool) {
@@ -186,11 +179,11 @@ pub async fn group_mappings(factory: &TxFactory, admin: &AdminPermissionProof) -
         let items: Vec<String> = m.iter().map(|(k, v)| format!("{}:{v}", s(k))).collect();
         format!("{{{}}}", items.join(","))
     };
-    go_escape(&format!(
+    format!(
         "{{\"oidc\":{},\"saml\":{}}}\n",
         object(&oidc),
         object(&saml)
-    ))
+    )
 }
 
 fn inventory_failed() -> Refusal {
@@ -295,7 +288,7 @@ pub async fn inventory(
         s(&ldap),
         blockers.iter().map(|b| s(b)).collect::<Vec<_>>().join(",")
     );
-    Ok(go_escape(&body))
+    Ok(body)
 }
 
 /// `GET /admin/identity/v2/inventory/export`: the reducer's jsonb text.
@@ -438,7 +431,7 @@ pub fn decode_stored(
         secrets: Default::default(),
     };
     for (name, raw) in &members {
-        match super::fold(name).as_str() {
+        match name.as_str() {
             "document" => {
                 stored.document = super::idv2::compact(raw.get());
                 stored.raw = raw.get().to_owned();
@@ -521,7 +514,7 @@ pub fn source_detail_body(key: &str, row: &SourceRow, stored: &Stored) -> String
             .collect()
     };
     let opt = |v: &Option<String>| v.as_deref().map(s).unwrap_or_else(|| "null".into());
-    go_escape(&format!(
+    format!(
         "{{\"capabilities\":{},\"displayName\":{},\"document\":{},\"generation\":{},\"kind\":{},\"lastErrorCode\":{},\"lastFailureAt\":{},\"lastSuccessAt\":{},\"mappingVersion\":{},\"secretConfigured\":{{{}}},\"sourceKey\":{},\"state\":{}}}",
         super::idv2::compact(&row.capabilities),
         s(&row.display_name),
@@ -535,5 +528,5 @@ pub fn source_detail_body(key: &str, row: &SourceRow, stored: &Stored) -> String
         posture.join(","),
         s(key),
         s(&row.state)
-    ))
+    )
 }

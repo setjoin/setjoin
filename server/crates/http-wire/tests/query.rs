@@ -13,13 +13,15 @@ fn parses_ordered_pairs_and_keeps_each_consumers_decoding_contract() {
             ("x".into(), "+".into()),
             ("eq".into(), "a=b".into()),
             ("".into(), "emptykey".into()),
-            ("raw".into(), "\u{fffd}\u{fffd}".into())
         ]
     );
     assert_eq!(
         query::query_param(Some(raw), "x").as_deref(),
         Some("one two")
     );
+    assert_eq!(query::query_param(Some(raw), "raw"), None);
+    assert_eq!(query::decode_query_component("%f0%9f%92"), None);
+    assert_eq!(query::parse_query(Some("q=%ff")), (vec![], true));
     assert_eq!(query::query_param_bytes(raw, "raw"), Some(vec![0xff, 0xfe]));
     assert_eq!(query::decode_query_component_strict("%ff"), Err(()));
     assert_eq!(
@@ -32,10 +34,14 @@ fn parses_ordered_pairs_and_keeps_each_consumers_decoding_contract() {
 
 #[test]
 fn path_segments_keep_mount_and_decoding_boundaries() {
-    let path = "/api/admin/tags/a%2Fb+c/%ff";
-    assert_eq!(query::segment_path(path), "/admin/tags/a/b+c/�");
+    let path = "/api/admin/tags/a%2Fb+c/%E9%9B%AA";
+    assert!(query::valid_url_text(path));
+    assert!(!query::valid_url_text("/api/tag/%c3%c3"));
+    assert!(!query::valid_url_text("tag=a%f0%9f%92"));
+    assert!(!query::valid_url_text("q=%2"));
+    assert_eq!(query::segment_path(path), "/admin/tags/a/b+c/雪");
     assert_eq!(query::segment(path, 4), "a/b+c");
-    assert_eq!(query::segment(path, 5), "�");
+    assert_eq!(query::segment(path, 5), "雪");
     assert_eq!(query::segment(path, 6), "");
     assert_eq!(query::segment_path("/apiary/path"), "/apiary/path");
     assert_eq!(query::segment_path("/api%2Foff"), "/api/off");

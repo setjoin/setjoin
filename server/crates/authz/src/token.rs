@@ -1332,7 +1332,7 @@ mod verify_detailed_tests {
     }
 
     #[tokio::test]
-    async fn fractional_numeric_dates_are_floored_like_go() {
+    async fn fractional_numeric_dates_are_floored_and_names_are_exact() {
         // verify_detailed `NOW` is 1_800_000_000.0; claims() exp is 1_800_000_900.
         let ok = |c: Value| async move { detailed(c, es256(), false).await };
         assert_eq!(ok(with("exp", json!(1_800_000_900.9))).await, Ok(()));
@@ -1358,8 +1358,11 @@ mod verify_detailed_tests {
         assert_eq!(ok(with("exp", json!("1800000900.5"))).await, Ok(()));
         assert_eq!(ok(with("iat", json!("1799999000"))).await, Ok(()));
         assert_eq!(ok(with("nbf", json!("1.7e9"))).await, Ok(()));
-        // encoding/json folds key case: an `EXP` alias of the same date is admitted like Go.
-        assert_eq!(ok(with("EXP", json!(1_800_000_900))).await, Ok(()));
+        // A second spelling is ambiguous even if the values agree.
+        assert_eq!(
+            ok(with("EXP", json!(1_800_000_900))).await,
+            Err(Refusal::InvalidToken)
+        );
         for bad in [
             json!("abc"),
             json!(""),

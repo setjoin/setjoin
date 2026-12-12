@@ -1,9 +1,9 @@
 //! Code grants and token publication. Only a consumed credential supplies a user.
 use super::*;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
-use serde_json::{json, Value};
+use serde_json::json;
 use setjoin_contracts::ids::{ActorId, OperationId};
-use setjoin_pg::{CommandOutcome, Param, Rejection, StatementFailure};
+use setjoin_pg::{CommandOutcome, Param, StatementFailure};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
@@ -44,22 +44,6 @@ const REFRESH_FAMILY_SECS: u64 = 90 * 24 * 3600;
 fn invalid_code() -> OAuthError {
     OAuthError::new("invalid_grant", "invalid code")
 }
-fn db_error(prefix: &str, error: &StatementFailure) -> OAuthError {
-    if error.message == "refresh token no longer active: invalid_refresh_token" {
-        return OAuthError::new("server_error", &error.message);
-    }
-    let phase = error
-        .hint
-        .as_ref()
-        .and_then(|s| serde_json::from_str::<Value>(s).ok())
-        .and_then(|v| v["oidc_phase"].as_str().map(str::to_owned));
-    let prefix = phase.as_deref().unwrap_or(prefix);
-    let detail = error.sqlstate.as_ref().map_or_else(
-        || error.message.clone(),
-        |s| format!("ERROR: {} (SQLSTATE {s})", error.message),
-    );
-    OAuthError::new("server_error", format!("{prefix}: {detail}"))
-}
 pub(super) async fn write<T, D>(
     exec: &AuthDb,
     user: i64,
@@ -87,12 +71,9 @@ where
         CommandOutcome::Committed(v) => Ok(v),
         CommandOutcome::Unknown { operation } => Err(OAuthError {
             kind: "server_error",
-            description: format!("{prefix}: unexpected EOF"),
+            description: format!("{prefix}: outcome unknown"),
             operation: Some(operation),
         }),
-        CommandOutcome::RolledBack(Rejection::Statement(e) | Rejection::Body(e)) => {
-            Err(db_error(prefix, &e))
-        }
         _ => Err(OAuthError::new(
             "server_error",
             format!("{prefix}: database unavailable"),
@@ -429,25 +410,20 @@ async fn finish(
                 &[(&user, Type::INT8)],
             )
             .await
-            .map_err(|e| db_error("read OIDC subject claims", &e))?;
-        let row = rows.first().ok_or_else(|| {
-            OAuthError::new(
-                "server_error",
-                "read OIDC subject claims: no rows in result set",
-            )
-        })?;
+            .map_err(|_| OAuthError::new("server_error", "subject claims unavailable"))?;
+        let row = rows
+            .first()
+            .ok_or_else(|| OAuthError::new("server_error", "subject claims unavailable"))?;
         if email {
-            claims["email"] = json!(row.try_get::<_, String>(0).map_err(|_| OAuthError::new(
-                "server_error",
-                "read OIDC subject claims: no rows in result set"
-            ))?);
+            claims["email"] = json!(row
+                .try_get::<_, String>(0)
+                .map_err(|_| OAuthError::new("server_error", "subject claims unavailable"))?);
             claims["email_verified"] = json!(true);
         }
         if profile {
-            claims["name"] = json!(row.try_get::<_, String>(1).map_err(|_| OAuthError::new(
-                "server_error",
-                "read OIDC subject claims: no rows in result set"
-            ))?);
+            claims["name"] = json!(row
+                .try_get::<_, String>(1)
+                .map_err(|_| OAuthError::new("server_error", "subject claims unavailable"))?);
         }
     }
     let id_token = key

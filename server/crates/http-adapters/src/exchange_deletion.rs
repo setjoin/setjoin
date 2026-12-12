@@ -99,7 +99,7 @@ impl<S: ObjectStore> DeletionWorker<S> {
             let Ok(raw) = serde_json::to_string(&subject) else {
                 continue;
             };
-            let raw = setjoin_mailboxes::go_escape(&raw);
+            let raw = raw;
             let sha = format!("{:x}", Sha256::digest(raw.as_bytes()));
             let now = jiff::Timestamp::now()
                 .to_zoned(jiff::tz::TimeZone::UTC)

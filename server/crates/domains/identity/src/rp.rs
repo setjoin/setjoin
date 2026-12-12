@@ -1102,18 +1102,25 @@ mod wave5b_tests {
     use serde_json::json;
 
     #[test]
-    fn mapping_decoder_is_case_insensitive_like_go() {
+    fn mapping_decoder_requires_exact_claim_names() {
         let m: Mapping = serde_json::from_str(
             r#"{"IDP_GROUP":"Engineering","DiStRiBuTiOn_GrOuP_iD":42,"AdMiN_rOlE":"auditor","DePaRtMeNt_Id":7,"unknown_extra":{"nested":[1,2]}}"#,
         )
         .unwrap();
+        assert!(m.idp_group.is_empty());
+        assert_eq!(m.distribution_group_id, None);
+        assert_eq!(m.admin_role, None);
+        assert_eq!(m.department_id, None);
+        let m: Mapping = serde_json::from_str(
+            r#"{"idp_group":"Engineering","distribution_group_id":42,"admin_role":"auditor","department_id":7}"#,
+        ).unwrap();
         assert_eq!(m.idp_group, "Engineering");
         assert_eq!(m.distribution_group_id, Some(42));
         assert_eq!(m.admin_role.as_deref(), Some("auditor"));
         assert_eq!(m.department_id, Some(7));
 
         let null_fields: Mapping =
-            serde_json::from_str(r#"{"IDP_GROUP":"ops","ADMIN_ROLE":null,"DEPARTMENT_ID":null}"#)
+            serde_json::from_str(r#"{"idp_group":"ops","admin_role":null,"department_id":null}"#)
                 .unwrap();
         assert_eq!(null_fields.idp_group, "ops");
         assert_eq!(null_fields.admin_role, None);

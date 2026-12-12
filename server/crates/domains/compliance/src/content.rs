@@ -28,13 +28,12 @@ pub async fn search(
             .await
     } else {
         let mailboxes: Option<Vec<i64>> = q.mailboxes.as_ref().filter(|xs| !xs.is_empty()).cloned();
-        tx.query_iterated_contract(
+        tx.query_contract(
             &sql::CONTENT_SEARCH_FILTERED,
             &[&q.keywords, &q.from, &q.date_from, &q.date_to, &mailboxes],
         )
         .await
     };
-    let _ = tx.finish().await;
     // Surface PostgreSQL 22xxx data/date errors as client validation errors
     // rather than swallowing them as empty 200 results (#219).
     let rows = match rows {
@@ -45,6 +44,7 @@ pub async fn search(
         }
         Err(e) => return Err(e),
     };
+    tx.finish().await?;
     let mut results = Vec::new();
     for r in rows {
         let (Ok(id), Ok(subject), Ok(from), Ok(time), Ok(mailbox)) = (
@@ -54,7 +54,7 @@ pub async fn search(
             r.try_get::<_, String>(3),
             r.try_get::<_, String>(4),
         ) else {
-            break;
+            return Err(invalid());
         };
         results.push(format!(
             "{{\"from\":{},\"id\":{id},\"mailbox\":{},\"receivedAt\":{},\"subject\":{}}}",

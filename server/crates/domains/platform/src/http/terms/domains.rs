@@ -39,31 +39,31 @@ impl<'de> serde::Deserialize<'de> for Raw {
             fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Raw, M::Error> {
                 let mut raw = Raw::default();
                 while let Some(key) = map.next_key::<String>()? {
-                    match setjoin_http_wire::input::fold(&key).as_str() {
+                    match key.as_str() {
                         "name" => raw.name = map.next_value::<Option<String>>()?.or(raw.name),
-                        "islocal" => {
+                        "isLocal" => {
                             raw.is_local = map.next_value::<Option<bool>>()?.or(raw.is_local)
                         }
-                        "isprimary" => {
+                        "isPrimary" => {
                             raw.is_primary = map.next_value::<Option<bool>>()?.or(raw.is_primary)
                         }
-                        "catchallmailboxid" => {
+                        "catchAllMailboxId" => {
                             if let Some(n) = map.next_value::<Option<serde_json::Number>>()? {
                                 raw.catch_all = Some(integer(n)?);
                             }
                         }
-                        "dmarcpolicy" => {
+                        "dmarcPolicy" => {
                             raw.dmarc = map.next_value::<Option<String>>()?.or(raw.dmarc)
                         }
-                        "mtastspolicy" => {
+                        "mtaStsPolicy" => {
                             raw.mta_sts = map.next_value::<Option<String>>()?.or(raw.mta_sts)
                         }
-                        "maxmessagebytes" => {
+                        "maxMessageBytes" => {
                             if let Some(n) = map.next_value::<Option<serde_json::Number>>()? {
                                 raw.max_bytes = Some(integer(n)?);
                             }
                         }
-                        "quotabytes" => {
+                        "quotaBytes" => {
                             if let Some(n) = map.next_value::<Option<serde_json::Number>>()? {
                                 raw.quota = Some(integer(n)?);
                             }
@@ -82,7 +82,7 @@ impl<'de> serde::Deserialize<'de> for Raw {
 
 /// `strings.ToLower(strings.TrimSpace(..))` then Go's `validate.ValidateDomain`.
 fn canonical(name: &str) -> Result<String, &'static str> {
-    let name = setjoin_http_wire::input::lower(name.trim());
+    let name = name.trim().to_lowercase();
     setjoin_http_wire::input::domain(name.trim())?;
     Ok(name)
 }

@@ -56,7 +56,7 @@ pub fn go_marshal(value: &Value) -> String {
                 go_float(n.as_f64().unwrap_or(0.0))
             }
         }
-        Value::String(text) => super::go_escape(&s(text)),
+        Value::String(text) => s(text),
         Value::Array(items) => format!(
             "[{}]",
             items.iter().map(go_marshal).collect::<Vec<_>>().join(",")
@@ -67,7 +67,7 @@ pub fn go_marshal(value: &Value) -> String {
                 "{{{}}}",
                 sorted
                     .iter()
-                    .map(|(k, v)| format!("{}:{}", super::go_escape(&s(k)), go_marshal(v)))
+                    .map(|(k, v)| format!("{}:{}", s(k), go_marshal(v)))
                     .collect::<Vec<_>>()
                     .join(",")
             )
@@ -620,14 +620,14 @@ mod tests {
     }
 
     #[test]
-    fn marshal_sorts_keys_escapes_html_and_preserves_64bit_integers() {
+    fn marshal_sorts_keys_preserves_html_and_64bit_integers() {
         let v: Value = serde_json::from_str(
             r#"{"b":[1,"<a>"],"a":{"z":null,"y":true},"big":12345678901234567890,"neg":-9007199254740993}"#,
         )
         .unwrap();
         assert_eq!(
             go_marshal(&v),
-            r#"{"a":{"y":true,"z":null},"b":[1,"\u003ca\u003e"],"big":12345678901234567890,"neg":-9007199254740993}"#
+            r#"{"a":{"y":true,"z":null},"b":[1,"<a>"],"big":12345678901234567890,"neg":-9007199254740993}"#
         );
     }
 

@@ -5,3 +5,13 @@
 An administrative route still needs a verified actor and current scope. Keep the shared group resolver, scoped reader and audit requirements. Bind the worker pool only for an explicit worker operation. Never substitute it for a failed mailbox query. Return the existing operation receipt when an outcome is uncertain.
 
 Run `suite_admin`, `suite_serial_platform` and the `setjoind` Agent Access and policy tests. The database-backed platform library case must use the lane's isolated clone.
+
+## Input and replies (#760)
+
+Use the [shared HTTP readers](../http-wire/DOX.md#input) and declare the
+accepted names of a closed mutation. Reject malformed text, unknown names,
+duplicates and trailing values before database work. A positional array
+cannot stand in for a named object. `src/problems.rs` adapts resource and
+reducer errors to the shared HTTP responses without database diagnostics.
+[SSO group mappings](../domains/admin-identity/DOX.md#group-mapping-replacement-760)
+and [DLP rules](../domains/mail-security/slices/dlp.md) require explicit lists.

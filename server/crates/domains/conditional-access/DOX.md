@@ -37,9 +37,9 @@ seam, with condition traces, scope/exclusions, grant combination, AAL and remedi
 - Reads: `GET .../policies` repeats Go's query (`::text` timestamps and documents, documents
   compacted like a `json.RawMessage`, `deleted_at` null for live rows). `?include_deleted=1`
   includes tombstones. Always an array.
-- Create and update decode the body like Go (case-folded keys, last duplicate wins, `null` keeps
-  a plain field's zero value, `json.RawMessage` fields keep literal `null`, any wrong type is
-  400 `invalid JSON`), require a non-empty name, parse `conditions`/`actions` as objects
+- Create and update require one bounded object with exact keys. Duplicate
+  keys and invalid types fail with 400. Require a non-empty name,
+  parse `conditions`/`actions` as objects
   (`conditions: invalid JSON object`) and run `validate_document` BEFORE the reducer
   (400, Go's message). Update parses the path id first (`invalid policy ID`).
 - Writes: create/update call `rust_ca_policy_save` (new; Go's upsert plus optional

@@ -731,7 +731,7 @@ impl WebSocketRoute {
                                 continue
                             }
                             if ["tag:","calendar:","contact:","task:"].iter().any(|p|event.channel.starts_with(p)) {batch.push(event.payload);deadline.get_or_insert_with(||tokio::time::Instant::now()+Duration::from_millis(20));continue}
-                            let Some(payload)=super::reply::go_compact(&event.payload) else {continue};
+                            let Some(payload)=super::reply::compact_json(&event.payload) else {continue};
                             let kind=if event.channel.starts_with("chat:"){"ChatEvent"}else if event.channel.starts_with("meet:"){"MeetEvent"}else if event.channel=="drive-alarm"{"DriveAlarm"}else{"DriveWatch"};
                             if socket.send(Message::Text(format!("{{\"@type\":\"{kind}\",\"event\":{payload}}}\n").into())).await.is_err(){break}continue
                         },

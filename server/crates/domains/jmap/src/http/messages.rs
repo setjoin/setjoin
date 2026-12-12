@@ -2,6 +2,7 @@
 //! download, attachments zip and one-click unsubscribe. Same admission chain as
 //! the mounted undo/recall actions; identity and ownership come only from the
 //! verified token (R1-R3). Whatever this module cannot admit forwards whole.
+use setjoin_http_wire::response::status_problem;
 use super::{reply, JmapCommands};
 use crate::ports::JmapScope;
 use crate::{Body, RequestContext};
@@ -38,10 +39,7 @@ pub(super) fn target(method: &Method, path: &str) -> Option<(Route, String)> {
     if id.is_empty() {
         return None;
     }
-    Some((
-        route,
-        String::from_utf8_lossy(&setjoin_http_wire::query::unescape_percent(id)).into_owned(),
-    ))
+    Some((route, setjoin_http_wire::query::path_text(id)))
 }
 
 /// Go's `strings.Map` filename sanitiser: ASCII letters, digits, `-_.` stay,
@@ -69,73 +67,16 @@ fn positive_id(raw: &str) -> Option<i64> {
     raw.parse::<i64>().ok().filter(|id| *id > 0)
 }
 
-/// What Go's `json.NewDecoder(body).Decode(&struct{Focused bool})` accepts:
-/// the first JSON value only (trailing bytes are never read), `null` or an
-/// object, keys matched case-insensitively (ASCII and the long s), unknown
-/// fields skipped without conversion, `null` leaving the field alone and any
-/// non-boolean `focused` an error.
+/// A focus update must explicitly name the new state.
 pub(super) fn decode_focus(body: &[u8]) -> Result<bool, ()> {
-    use serde::de::{Deserialize, Deserializer, IgnoredAny, MapAccess, Visitor};
-    struct Value(Option<bool>);
-    impl<'de> Deserialize<'de> for Value {
-        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-            struct V;
-            impl<'de> Visitor<'de> for V {
-                type Value = Option<bool>;
-                fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-                    f.write_str("a boolean or null")
-                }
-                fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E> {
-                    Ok(Some(v))
-                }
-                fn visit_unit<E>(self) -> Result<Self::Value, E> {
-                    Ok(None)
-                }
-            }
-            d.deserialize_any(V).map(Value)
-        }
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Focus {
+        focused: bool,
     }
-    struct Doc(bool);
-    impl<'de> Deserialize<'de> for Doc {
-        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-            struct V;
-            impl<'de> Visitor<'de> for V {
-                type Value = bool;
-                fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-                    f.write_str("an object or null")
-                }
-                fn visit_unit<E>(self) -> Result<bool, E> {
-                    Ok(false)
-                }
-                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<bool, A::Error> {
-                    let mut focused = false;
-                    while let Some(key) = map.next_key::<String>()? {
-                        let folded: String = key
-                            .chars()
-                            .map(|c| match c {
-                                '\u{17f}' => 's',
-                                c => c.to_ascii_lowercase(),
-                            })
-                            .collect();
-                        if folded == "focused" {
-                            if let Some(v) = map.next_value::<Value>()?.0 {
-                                focused = v;
-                            }
-                        } else {
-                            map.next_value::<IgnoredAny>()?;
-                        }
-                    }
-                    Ok(focused)
-                }
-            }
-            d.deserialize_any(V).map(Doc)
-        }
-    }
-    // Go replaces invalid UTF-8 inside strings; outside strings it is a syntax
-    // error either way, which the replacement character also is.
-    let text = String::from_utf8_lossy(body);
-    let mut de = serde_json::Deserializer::from_str(&text);
-    Doc::deserialize(&mut de).map(|d| d.0).map_err(|_| ())
+    setjoin_http_wire::input::parse_json::<Focus>(body)
+        .map(|data| data.focused)
+        .map_err(|_| ())
 }
 
 /// `extractUnsubscribeURL`: the first `<http(s)://...>` entry, else the first
@@ -239,12 +180,12 @@ impl JmapCommands {
         let (parts, body) = req.into_parts();
         let Ok(rand_bytes) = super::random_bytes() else {
             let fallback_id = reply::request_id(parts.headers.get("x-request-id"), [0; 16]);
-            return crate::http::errors::bare(500, "internal error", &ctx, &fallback_id);
+            return status_problem(500, "internal error", ctx.identity.proto, &fallback_id);
         };
         let request_id = reply::request_id(parts.headers.get("x-request-id"), rand_bytes);
         let identity = authorized.context();
         if ActorId::new(identity.user_id()).is_err() {
-            return crate::http::errors::bare(500, "internal error", &ctx, &request_id);
+            return status_problem(500, "internal error", ctx.identity.proto, &request_id);
         }
         let a = Admitted {
             user: identity.user_id(),
@@ -254,23 +195,28 @@ impl JmapCommands {
         };
         let bytes = if route == Route::Focus {
             if positive_id(&raw_id).is_none() {
-                return crate::http::errors::bare(400, "invalid message id", &ctx, &a.request_id);
+                return status_problem(
+                    400,
+                    "invalid message id",
+                    ctx.identity.proto,
+                    &a.request_id,
+                );
             }
             match super::buffer_focus(body).await {
                 Ok(bytes) => bytes,
                 Err(super::FocusBodyError::TooLarge) => {
-                    return crate::http::errors::bare(
+                    return status_problem(
                         413,
                         "request body too large",
-                        &ctx,
+                        ctx.identity.proto,
                         &a.request_id,
                     );
                 }
                 Err(super::FocusBodyError::Invalid) => {
-                    return crate::http::errors::bare(
+                    return status_problem(
                         400,
                         "invalid request body",
-                        &ctx,
+                        ctx.identity.proto,
                         &a.request_id,
                     );
                 }
@@ -305,15 +251,15 @@ impl JmapCommands {
     ) -> Response<Body> {
         let rid = a.request_id.as_str();
         let Some(worker) = self.worker.as_ref() else {
-            return crate::http::errors::bare(500, "database error", ctx, rid);
+            return status_problem(500, "database error", ctx.identity.proto, rid);
         };
         match route {
             Route::Focus => {
                 let Some(id) = positive_id(raw_id) else {
-                    return crate::http::errors::bare(400, "invalid message id", ctx, rid);
+                    return status_problem(400, "invalid message id", ctx.identity.proto, rid);
                 };
                 let Ok(focused) = decode_focus(body) else {
-                    return crate::http::errors::bare(400, "invalid request body", ctx, rid);
+                    return status_problem(400, "invalid request body", ctx.identity.proto, rid);
                 };
                 let owned = match super::worker_read_contract(
                     worker,
@@ -324,10 +270,10 @@ impl JmapCommands {
                 .and_then(|rows| crate::messages::decode_owned_message(&rows))
                 {
                     Ok(Some(owned)) => owned,
-                    _ => return crate::http::errors::bare(404, "message not found", ctx, rid),
+                    _ => return status_problem(404, "message not found", ctx.identity.proto, rid),
                 };
                 let Ok(mailbox_id) = MailboxId::new(owned.mailbox) else {
-                    return crate::http::errors::bare(500, "internal error", ctx, rid);
+                    return status_problem(500, "internal error", ctx.identity.proto, rid);
                 };
                 let tx = &self.tx_factory;
                 let Ok(mb) = tx
@@ -338,10 +284,10 @@ impl JmapCommands {
                     )
                     .await
                 else {
-                    return crate::http::errors::bare(404, "message not found", ctx, rid);
+                    return status_problem(404, "message not found", ctx.identity.proto, rid);
                 };
                 let Ok(mutate_cap) = mb.require_mutate() else {
-                    return crate::http::errors::bare(403, "forbidden", ctx, rid);
+                    return status_problem(403, "forbidden", ctx.identity.proto, rid);
                 };
                 let scope = JmapScope::for_mailbox(
                     a.auth.actor(),
@@ -349,7 +295,7 @@ impl JmapCommands {
                     super::REQUEST_AUTHORITY_GENERATION,
                 );
                 let Ok(envelope) = self.envelope(&scope, parts.uri.to_string().as_bytes()) else {
-                    return crate::http::errors::bare(500, "internal error", ctx, rid);
+                    return status_problem(500, "internal error", ctx.identity.proto, rid);
                 };
                 match crate::messages::set_focus(
                     tx,
@@ -369,23 +315,21 @@ impl JmapCommands {
                     CommandOutcome::Unknown { operation } => {
                         crate::http::errors::unknown_outcome(operation, ctx, rid)
                     }
-                    CommandOutcome::RolledBack(Rejection::Statement(failure)) => {
-                        crate::http::errors::bare(
-                            super::submission_actions::reducer_status(failure.sqlstate.as_deref()),
-                            "focus update failed",
-                            ctx,
-                            rid,
-                        )
-                    }
+                    CommandOutcome::RolledBack(Rejection::Statement(failure)) => status_problem(
+                        super::submission_actions::reducer_status(failure.sqlstate.as_deref()),
+                        "focus update failed",
+                        ctx.identity.proto,
+                        rid,
+                    ),
                     CommandOutcome::RolledBack(_) => {
-                        crate::http::errors::bare(500, "focus update failed", ctx, rid)
+                        status_problem(500, "focus update failed", ctx.identity.proto, rid)
                     }
                 }
             }
             Route::Download => self.raw_download(raw_id, parts, ctx, a, authorized).await,
             Route::Zip => {
                 let Some(id) = positive_id(raw_id) else {
-                    return crate::http::errors::bare(400, "invalid message id", ctx, rid);
+                    return status_problem(400, "invalid message id", ctx.identity.proto, rid);
                 };
                 let source = match super::worker_read_contract(
                     worker,
@@ -396,13 +340,15 @@ impl JmapCommands {
                 .and_then(|rows| crate::messages::decode_zip_source(&rows))
                 {
                     Ok(source) => source,
-                    Err(_) => return crate::http::errors::bare(500, "database error", ctx, rid),
+                    Err(_) => {
+                        return status_problem(500, "database error", ctx.identity.proto, rid)
+                    }
                 };
                 if source.entries.is_empty() {
-                    return crate::http::errors::bare(404, "no attachments", ctx, rid);
+                    return status_problem(404, "no attachments", ctx.identity.proto, rid);
                 }
                 if !super::messages_zip::entries_allowed(source.entries.len()) {
-                    return crate::http::errors::bare(413, "too many attachments", ctx, rid);
+                    return status_problem(413, "too many attachments", ctx.identity.proto, rid);
                 }
                 let store = self.services.as_ref().and_then(|s| s.store.clone());
                 super::messages_zip::response(
@@ -428,13 +374,13 @@ impl JmapCommands {
     ) -> Response<Body> {
         let rid = a.request_id.as_str();
         if self.services.is_none() {
-            return crate::http::errors::bare(500, "internal error", ctx, rid);
+            return status_problem(500, "internal error", ctx.identity.proto, rid);
         }
         let Ok(id) = raw_id.parse::<i64>() else {
-            return crate::http::errors::bare(400, "invalid email ID", ctx, rid);
+            return status_problem(400, "invalid email ID", ctx.identity.proto, rid);
         };
         let Some(worker) = self.worker.as_ref() else {
-            return crate::http::errors::bare(500, "database error", ctx, rid);
+            return status_problem(500, "database error", ctx.identity.proto, rid);
         };
         let owned = match super::worker_read_contract(
             worker,
@@ -445,8 +391,8 @@ impl JmapCommands {
         .and_then(|rows| crate::messages::decode_owned_message(&rows))
         {
             Ok(Some(owned)) => owned,
-            Ok(None) => return crate::http::errors::bare(404, "email not found", ctx, rid),
-            Err(_) => return crate::http::errors::bare(500, "database error", ctx, rid),
+            Ok(None) => return status_problem(404, "email not found", ctx.identity.proto, rid),
+            Err(_) => return status_problem(500, "database error", ctx.identity.proto, rid),
         };
         let filename = format!("{}.eml", sanitize_filename(&owned.subject));
         // Go builds `<jmap>/<mailbox>/<rawRef>/<filename>` by formatting and lets
@@ -456,7 +402,7 @@ impl JmapCommands {
         // three-segment download route (404).
         let raw = owned.raw_ref.as_bytes();
         if raw.iter().any(|b| *b < 0x20 || *b == 0x7f) || bad_escape(raw) {
-            return crate::http::errors::bare(500, "internal error", ctx, rid);
+            return status_problem(500, "internal error", ctx.identity.proto, rid);
         }
         let mut reference = String::new();
         for b in raw {
@@ -469,11 +415,11 @@ impl JmapCommands {
         // `/`, `?`, `#` were escaped above; the URL the proxy would build had them
         // raw and so never reaches a three-segment route.
         if raw.iter().any(|b| matches!(b, b'/' | b'?' | b'#')) {
-            return crate::http::errors::bare(404, "email not found", ctx, rid);
+            return status_problem(404, "email not found", ctx.identity.proto, rid);
         }
         let uri = format!("/jmap/download/{}/{reference}/{filename}", owned.mailbox);
         let Ok(uri) = uri.parse::<hyper::Uri>() else {
-            return crate::http::errors::bare(500, "internal error", ctx, rid);
+            return status_problem(500, "internal error", ctx.identity.proto, rid);
         };
         // Only the Authorization header is forwarded; ranges and validators of the
         // outer request never reach the inner download.
@@ -484,11 +430,11 @@ impl JmapCommands {
         let Ok(inner) = inner.body(http_body_util::BodyExt::boxed(
             http_body_util::Empty::<Bytes>::new().map_err(|n| match n {}),
         )) else {
-            return crate::http::errors::bare(500, "internal error", ctx, rid);
+            return status_problem(500, "internal error", ctx.identity.proto, rid);
         };
         let response = self.download(&inner, ctx, &a.auth, authorized, rid).await;
         if response.status() != hyper::StatusCode::OK {
-            return crate::http::errors::bare(404, "email not found", ctx, rid);
+            return status_problem(404, "email not found", ctx.identity.proto, rid);
         }
         // Go copies the inner body through its own writer: a short body leaves
         // with a Content-Length, a longer one is chunked (2 KiB framing). The
@@ -532,23 +478,33 @@ impl JmapCommands {
         .and_then(|rows| crate::messages::decode_unsubscribe_source(&rows))
         {
             Ok(Some(found)) => found,
-            _ => return crate::http::errors::bare(404, "message not found", ctx, rid),
+            _ => return status_problem(404, "message not found", ctx.identity.proto, rid),
         };
         if header.is_empty() {
-            return crate::http::errors::bare(
+            return status_problem(
                 400,
                 "no unsubscribe URL available for this message",
-                ctx,
+                ctx.identity.proto,
                 rid,
             );
         }
         let url = extract_unsubscribe_url(&header);
         if url.is_empty() {
-            return crate::http::errors::bare(400, "invalid List-Unsubscribe header", ctx, rid);
+            return status_problem(
+                400,
+                "invalid List-Unsubscribe header",
+                ctx.identity.proto,
+                rid,
+            );
         }
         if !url.starts_with("mailto:") {
             if !go_validate_url(url) {
-                return crate::http::errors::bare(400, "unsubscribe URL is not allowed", ctx, rid);
+                return status_problem(
+                    400,
+                    "unsubscribe URL is not allowed",
+                    ctx.identity.proto,
+                    rid,
+                );
             }
             // A failed POST still records the intent: the request may have arrived.
             if let Err(error) = post_one_click(&self.unsubscribe_client(), url).await {
@@ -561,10 +517,10 @@ impl JmapCommands {
             .mint_user_from_authorized(authorized, &ctx.identity.client_ip.to_string())
             .await
         else {
-            return crate::http::errors::bare(500, "internal error", ctx, rid);
+            return status_problem(500, "internal error", ctx.identity.proto, rid);
         };
         let Ok(op_bytes) = super::random_bytes() else {
-            return crate::http::errors::bare(500, "internal error", ctx, rid);
+            return status_problem(500, "internal error", ctx.identity.proto, rid);
         };
         let envelope = super::discovery::user_envelope(
             &user,
@@ -588,7 +544,12 @@ impl JmapCommands {
             CommandOutcome::Committed(()) => {}
             // #310: do not report 200 "unsubscribed" when audit/sender-block write fails.
             CommandOutcome::RolledBack(_) => {
-                return crate::http::errors::bare(500, "failed to record unsubscribe", ctx, rid);
+                return status_problem(
+                    500,
+                    "failed to record unsubscribe",
+                    ctx.identity.proto,
+                    rid,
+                );
             }
         }
         // #310: preserve application/json Content-Type from reply::response.
@@ -618,18 +579,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn focus_body_follows_go_decoding() {
+    fn focus_body_requires_one_explicit_boolean() {
         let ok = |b: &str| decode_focus(b.as_bytes());
         assert_eq!(ok(r#"{"focused":true}"#), Ok(true));
         assert_eq!(ok(r#"{"focused":false}"#), Ok(false));
-        assert_eq!(ok(r#"{"FOCUSED":true}"#), Ok(true));
-        assert_eq!(ok("{\"focu\u{17f}ed\":true}"), Ok(true));
-        assert_eq!(ok(r#"{"focused":true,"Focused":null}"#), Ok(true));
-        assert_eq!(ok(r#"{"focused":true,"focused":false}"#), Ok(false));
-        assert_eq!(ok(r#"{"x":1e999,"focused":true} trailing"#), Ok(true));
-        assert_eq!(ok("null"), Ok(false));
-        assert_eq!(ok("{}"), Ok(false));
         for bad in [
+            r#"{"FOCUSED":true}"#,
+            "{\"focu\u{17f}ed\":true}",
+            r#"{"focused":true,"Focused":null}"#,
+            r#"{"focused":true,"focused":false}"#,
+            r#"{"x":1e999,"focused":true} trailing"#,
+            r#"{"focused":false} trailing"#,
+            r#"{"focused":null}"#,
+            "null",
+            "{}",
             "",
             "  ",
             "[]",

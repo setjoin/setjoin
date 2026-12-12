@@ -101,13 +101,10 @@ pub(super) fn matches(r: &Request<Body>) -> bool {
 }
 
 fn segment(r: &Request<Body>, index: usize) -> String {
-    go_utf8(&crate::routes::unescape(
-        r.uri().path().split('/').nth(index).unwrap_or(""),
-    ))
+    setjoin_http_wire::query::path_text(r.uri().path().split('/').nth(index).unwrap_or(""))
 }
 
-/// Go's `httputil.Problem` field order: type,title,status,detail,instance,code,holderId.
-fn ordered(
+fn acl_problem(
     status: u16,
     detail: &str,
     path: Option<&str>,
@@ -117,37 +114,21 @@ fn ordered(
     c: &RequestContext,
     id: String,
 ) -> Response<Body> {
-    let mut r = problem(status, detail, path, c, id);
-    let title = if slug.ends_with("/validation-failed") {
-        "Validation Failed"
-    } else {
-        crate::problem::title(status)
-    };
-    let kind = if slug.is_empty() {
-        "about:blank".to_owned()
-    } else if slug.starts_with("https://") {
-        slug.to_owned()
-    } else {
-        format!("https://setjoin.com/problems/drive/{slug}")
-    };
-    let mut text = format!(
-        "{{\"type\":{},\"title\":{},\"status\":{status},\"detail\":{},\"instance\":{}",
-        go_string(&kind),
-        go_string(title),
-        go_string(detail),
-        go_string(path.unwrap_or(""))
-    );
-    if !code.is_empty() {
-        text += &format!(",\"code\":{}", go_string(code));
+    let mut p = crate::problem::Problem::new(status, detail)
+        .instance(path.unwrap_or(""))
+        .code(code);
+    if slug.ends_with("/validation-failed") {
+        p = p.title("Validation Failed");
+    }
+    if slug.starts_with("https://") {
+        p = p.kind(slug);
+    } else if !slug.is_empty() {
+        p = p.kind(&format!("https://setjoin.com/problems/drive/{slug}"));
     }
     if let Some(holder) = holder {
-        text += &format!(",\"holderId\":{holder}");
+        p = p.holder_id(holder);
     }
-    text += "}\n";
-    *r.body_mut() = http_body_util::Full::new(bytes::Bytes::from(text))
-        .map_err(|e| match e {})
-        .boxed();
-    r
+    setjoin_http_wire::response::render_problem(&p, path.map(|_| "en"), c.identity.proto, &id)
 }
 
 /// Everything the response helpers need, so each arm stays short.
@@ -158,7 +139,7 @@ struct Ctx<'a> {
 }
 impl Ctx<'_> {
     fn problem(&self, status: u16, detail: &str) -> Response<Body> {
-        ordered(
+        acl_problem(
             status,
             detail,
             Some(self.path),
@@ -222,7 +203,7 @@ impl Ctx<'_> {
                     .filter(|n| *n != 0)
             })
             .flatten();
-        ordered(
+        acl_problem(
             status,
             detail,
             Some(self.path),
@@ -289,7 +270,7 @@ pub(super) async fn handle<K: KeySource + 'static>(
         return problem(503, "service unavailable", None, &c, id);
     };
     let id = crate::jmap::reply::request_id(r.headers().get("x-request-id"), random);
-    let path = String::from_utf8_lossy(&crate::routes::unescape(r.uri().path()))
+    let path = setjoin_http_wire::query::path_text(r.uri().path())
         .strip_prefix("/api")
         .unwrap_or("")
         .to_owned();
@@ -304,7 +285,7 @@ pub(super) async fn handle<K: KeySource + 'static>(
     };
     match flag("feature.drive").await {
         Ok(true) => {}
-        Ok(false) | Err(_) => return ordered(404, "not found", None, "", "", None, &c, id),
+        Ok(false) | Err(_) => return acl_problem(404, "not found", None, "", "", None, &c, id),
     }
     let client_ip = c.identity.client_ip.to_string();
     let Ok(user) = factory.mint_user_from_authorized(&auth, &client_ip).await else {
@@ -763,7 +744,7 @@ pub(super) async fn handle<K: KeySource + 'static>(
                 Err(e) => return e,
             };
             let Some(at) = query(&r, "at").and_then(|v| rfc3339(&v)) else {
-                return ordered(
+                return acl_problem(
                     422,
                     "at must be an RFC3339 timestamp",
                     Some(&path),
@@ -777,7 +758,10 @@ pub(super) async fn handle<K: KeySource + 'static>(
             match dc::read_text(&factory, &user, &dsql::SPACE_AS_OF, &[&space, &at]).await {
                 Ok(items) => ctx.status(
                     200,
-                    format!("{{\"items\":{}}}\n", go_compact(&items.unwrap_or_default())),
+                    format!(
+                        "{{\"items\":{}}}\n",
+                        compact_json(&items.unwrap_or_default())
+                    ),
                 ),
                 Err(e) => ctx.failure(&e),
             }
@@ -838,20 +822,11 @@ const REQUEST_FIELDS: &[Field] = &[
     ("idempotencyKey", false),
 ];
 
-/// Decoded top-level object: every key folded onto the Go field it names.
+/// Exact, validated top-level ACL fields.
 struct Doc {
     fields: Vec<(String, String)>,
     expected_epoch: String,
     idempotency: String,
-}
-fn fold(s: &str) -> String {
-    s.chars()
-        .map(|c| match c {
-            'ſ' => 'S',
-            '\u{212a}' => 'K',
-            c => c.to_ascii_uppercase(),
-        })
-        .collect()
 }
 impl Doc {
     fn new(fields: Vec<(String, String)>) -> Self {
@@ -865,10 +840,10 @@ impl Doc {
         body
     }
     fn raws(&self, name: &str) -> impl Iterator<Item = &str> {
-        let wanted = fold(name);
+        let wanted = name.to_owned();
         self.fields
             .iter()
-            .filter(move |(k, _)| fold(k) == wanted)
+            .filter(move |(k, _)| *k == wanted)
             .map(|(_, v)| v.as_str())
     }
     /// A `string` field: null leaves the earlier value, the last value wins.
@@ -992,17 +967,13 @@ async fn strict_fields(r: &mut Request<Body>, known: &[Field]) -> Result<Doc, ()
     if over {
         return Err(());
     }
-    let text = go_json_text(&bytes);
-    let mut decoder = serde_json::Deserializer::from_str(&text);
-    use serde::Deserialize;
-    let Fields(fields) = Fields::deserialize(&mut decoder).map_err(|_| ())?;
-    decoder.end().map_err(|_| ())?;
+    let Fields(fields) = setjoin_http_wire::input::parse_json(&bytes).map_err(|_| ())?;
     let fields: Vec<(String, String)> = fields
         .into_iter()
         .map(|(k, v)| (k, v.get().to_owned()))
         .collect();
     for (key, raw) in &fields {
-        let Some((name, _)) = known.iter().find(|(n, _)| fold(n) == fold(key)) else {
+        let Some((name, _)) = known.iter().find(|(n, _)| *n == key) else {
             return Err(());
         };
         if !typed(kind_of(name), raw) {
@@ -1012,18 +983,18 @@ async fn strict_fields(r: &mut Request<Body>, known: &[Field]) -> Result<Doc, ()
     Ok(Doc::new(fields))
 }
 
-/// `decodeOptionalJSON`: empty is fine; the first complete value wins; unknown
-/// fields are ignored but known ones must have the right type.
+/// A missing body is optional. A supplied body must be one complete object.
 async fn optional_fields(r: &mut Request<Body>) -> Result<Doc, ()> {
-    let (bytes, _) = read_prefix(r, 16 << 10).await?;
-    let text = go_json_text(&bytes);
-    if text
-        .bytes()
+    let bytes = setjoin_http_wire::input::read_body(r, 16 << 10)
+        .await
+        .map_err(|_| ())?;
+    if bytes
+        .iter()
         .all(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
     {
         return Ok(Doc::new(Vec::new()));
     }
-    let fields = fields_of(&text)?;
+    let fields = fields_of(setjoin_http_wire::input::json_text(&bytes).map_err(|_| ())?)?;
     let known = [
         "mode",
         "branchId",
@@ -1033,7 +1004,7 @@ async fn optional_fields(r: &mut Request<Body>) -> Result<Doc, ()> {
         "ops",
     ];
     for (key, raw) in &fields {
-        if let Some(name) = known.iter().find(|n| fold(n) == fold(key)) {
+        if let Some(name) = known.iter().find(|n| **n == key) {
             if !typed(kind_of(name), raw) {
                 return Err(());
             }
@@ -1164,9 +1135,9 @@ fn rfc3339(raw: &str) -> Option<String> {
 
 // ---- Go-compatible response encoding ------------------------------------
 
-use setjoin_http_wire::{go_escape, go_string};
+use setjoin_http_wire::json_string;
 /// `json.Marshal` of a `json.RawMessage`: whitespace outside strings removed.
-fn go_compact(text: &str) -> String {
+fn compact_json(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let (mut in_string, mut escaped) = (false, false);
     for c in text.chars() {
@@ -1186,7 +1157,7 @@ fn go_compact(text: &str) -> String {
             out.push(c);
         }
     }
-    go_escape(&out)
+    out
 }
 fn subjects_json(rows: &[[String; 4]]) -> String {
     let items: Vec<String> = rows
@@ -1194,12 +1165,12 @@ fn subjects_json(rows: &[[String; 4]]) -> String {
         .map(|[kind, id, label, secondary]| {
             let mut item = format!(
                 "{{\"kind\":{},\"id\":{},\"label\":{}",
-                go_string(kind),
-                go_string(id),
-                go_string(label)
+                json_string(kind),
+                json_string(id),
+                json_string(label)
             );
             if !secondary.is_empty() {
-                item += &format!(",\"secondary\":{}", go_string(secondary));
+                item += &format!(",\"secondary\":{}", json_string(secondary));
             }
             item + "}"
         })
@@ -1212,8 +1183,8 @@ fn folder_admins_json(rows: &[(i64, String, i64, String)]) -> String {
         .map(|(user, name, by, at)| {
             format!(
                 "{{\"userId\":{user},\"displayName\":{},\"grantedBy\":{by},\"grantedAt\":{}}}",
-                go_string(name),
-                go_string(at)
+                json_string(name),
+                json_string(at)
             )
         })
         .collect();
@@ -1227,13 +1198,16 @@ fn watches_json(rows: &[(i64, String, String, Option<Vec<String>>)]) -> String {
                 None => "null".to_owned(),
                 Some(v) => format!(
                     "[{}]",
-                    v.iter().map(|s| go_string(s)).collect::<Vec<_>>().join(",")
+                    v.iter()
+                        .map(|s| json_string(s))
+                        .collect::<Vec<_>>()
+                        .join(",")
                 ),
             };
             format!(
                 "{{\"nodeId\":{node},\"nodeName\":{},\"kind\":{},\"ops\":{ops}}}",
-                go_string(name),
-                go_string(kind)
+                json_string(name),
+                json_string(kind)
             )
         })
         .collect();

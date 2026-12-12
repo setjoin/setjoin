@@ -20,7 +20,7 @@ use setjoin_edge_contract::routes::path_score;
 use setjoin_http_wire::problem::Problem;
 use setjoin_http_wire::query::{atoi, query_param};
 use setjoin_http_wire::response::{
-    accept_language, bare_problem as bare, render_problem, request_id, unknown_outcome,
+    accept_language, render_problem, request_id, status_problem, unknown_outcome,
 };
 use setjoin_pg::{CommandOutcome, StatementFailure};
 use setjoin_sql_catalog::SqlContract;
@@ -380,15 +380,15 @@ pub async fn handle(
     trace: &trace::TraceConfig,
 ) -> Response<Body> {
     let Some(what) = action(r.method(), r.uri().path()) else {
-        return bare(404, "not found", c.scheme, "");
+        return status_problem(404, "not found", c.scheme, "");
     };
     let Some(operation) = random_operation() else {
-        return bare(503, "service unavailable", c.scheme, "");
+        return status_problem(503, "service unavailable", c.scheme, "");
     };
     let id = request_id(r.headers().get("x-request-id"), operation);
     let client_ip = c.client_ip.to_string();
     let Ok(user) = factory.mint_user_from_authorized(auth, &client_ip).await else {
-        return bare(500, "database error", c.scheme, &id);
+        return status_problem(500, "database error", c.scheme, &id);
     };
     let mut admin_proof = None;
     if let Some(required) = gate(what) {
@@ -409,7 +409,7 @@ pub async fn handle(
                 operation,
             )
             .await;
-            return bare(403, "Forbidden", c.scheme, &id);
+            return status_problem(403, "Forbidden", c.scheme, &id);
         };
         let domain_scope = admin.enforced_domain_scope().unwrap_or(0);
         if admin.refused_for_scope(required) {
@@ -426,7 +426,7 @@ pub async fn handle(
                 operation,
             )
             .await;
-            return bare(403, "Forbidden", c.scheme, &id);
+            return status_problem(403, "Forbidden", c.scheme, &id);
         }
         let Ok(proof) = admin.require_any_permission(required) else {
             let _ = crate::console_denied(
@@ -437,7 +437,7 @@ pub async fn handle(
                 operation,
             )
             .await;
-            return bare(403, "Forbidden", c.scheme, &id);
+            return status_problem(403, "Forbidden", c.scheme, &id);
         };
         admin_proof = Some(proof);
     }
@@ -456,7 +456,7 @@ pub async fn handle(
     }
     if what.is_dlp() {
         let Some(admin) = admin_proof.as_ref() else {
-            return bare(403, "Forbidden", c.scheme, &id);
+            return status_problem(403, "Forbidden", c.scheme, &id);
         };
         return dlp::handle(what, r, &c, &id, operation, factory, &user, admin, worker).await;
     }
@@ -476,7 +476,7 @@ pub async fn handle(
     }
     if what.is_tls() {
         let Some(admin) = admin_proof.as_ref() else {
-            return bare(403, "Forbidden", c.scheme, &id);
+            return status_problem(403, "Forbidden", c.scheme, &id);
         };
         let codec = if what == Action::TlsConfigPut {
             worker.secret_codec().await
@@ -499,7 +499,7 @@ pub async fn handle(
     }
     if what.is_threat() {
         let Some(admin) = admin_proof.as_ref() else {
-            return bare(403, "Forbidden", c.scheme, &id);
+            return status_problem(403, "Forbidden", c.scheme, &id);
         };
         return threat::handle(what, r, &c, &id, operation, factory, admin, worker).await;
     }
@@ -533,7 +533,7 @@ pub async fn handle(
     match what {
         Action::QueueSummary => {
             let Some(admin) = admin_proof.as_ref() else {
-                return bare(403, "Forbidden", c.scheme, &id);
+                return status_problem(403, "Forbidden", c.scheme, &id);
             };
             match queue_db::summary(factory, admin).await {
                 Ok(body) => reply(body, 200),
@@ -542,7 +542,7 @@ pub async fn handle(
         }
         Action::QueueList => {
             let Some(admin) = admin_proof.as_ref() else {
-                return bare(403, "Forbidden", c.scheme, &id);
+                return status_problem(403, "Forbidden", c.scheme, &id);
             };
             let mut limit = atoi(&query("limit").unwrap_or_default());
             if !(1..=200).contains(&limit) {
@@ -557,7 +557,7 @@ pub async fn handle(
         }
         Action::QueueRetry | Action::QueueBounce => {
             let Some(admin) = admin_proof.as_ref() else {
-                return bare(403, "Forbidden", c.scheme, &id);
+                return status_problem(403, "Forbidden", c.scheme, &id);
             };
             let bounce = what == Action::QueueBounce;
             let Some(target) = parse_id(&segment(&path, 4)) else {
@@ -594,37 +594,37 @@ pub async fn handle(
                 .mint_primary_mailbox_from_authorized(auth, &client_ip)
                 .await
             else {
-                return bare(500, "database error", c.scheme, &id);
+                return status_problem(500, "database error", c.scheme, &id);
             };
             let Ok(cap) = mb.require_read() else {
-                return bare(403, "Forbidden", c.scheme, &id);
+                return status_problem(403, "Forbidden", c.scheme, &id);
             };
             match quarantine_db::user_list(factory, &cap, limit, offset).await {
                 Ok(body) => reply(body, 200),
-                Err(_) => bare(500, "database error", c.scheme, &id),
+                Err(_) => status_problem(500, "database error", c.scheme, &id),
             }
         }
         Action::QuarantineUserCount => reply(quarantine_db::user_count(factory, &user).await, 200),
         Action::QuarantineUserRelease | Action::QuarantineUserReject => {
             let reject = what == Action::QuarantineUserReject;
             let Some(target) = parse_id(&segment(&path, 3)) else {
-                return bare(400, "invalid id", c.scheme, &id);
+                return status_problem(400, "invalid id", c.scheme, &id);
             };
             let Ok(mb) = factory
                 .mint_primary_mailbox_from_authorized(auth, &client_ip)
                 .await
             else {
-                return bare(500, "database error", c.scheme, &id);
+                return status_problem(500, "database error", c.scheme, &id);
             };
             let Ok(cap) = mb.require_mutate() else {
-                return bare(403, "Forbidden", c.scheme, &id);
+                return status_problem(403, "Forbidden", c.scheme, &id);
             };
             match quarantine_db::user_resolve(factory, &cap, target, reject, operation).await {
                 CommandOutcome::Committed(true) => reply(
                     quarantine_db::status_body(if reject { "rejected" } else { "released" }),
                     200,
                 ),
-                CommandOutcome::Committed(false) => bare(
+                CommandOutcome::Committed(false) => status_problem(
                     403,
                     if reject {
                         "not found or already processed"
@@ -634,7 +634,9 @@ pub async fn handle(
                     c.scheme,
                     &id,
                 ),
-                CommandOutcome::RolledBack(_) => bare(500, "database error", c.scheme, &id),
+                CommandOutcome::RolledBack(_) => {
+                    status_problem(500, "database error", c.scheme, &id)
+                }
                 CommandOutcome::Unknown { operation } => {
                     unknown_outcome(&setjoin_pg::operation_hex(operation), c.scheme, &id)
                 }
@@ -642,7 +644,7 @@ pub async fn handle(
         }
         Action::QuarantineAdminList => {
             let Some(admin) = admin_proof.as_ref() else {
-                return bare(403, "Forbidden", c.scheme, &id);
+                return status_problem(403, "Forbidden", c.scheme, &id);
             };
             let status = query("status").unwrap_or_default();
             let q = query("q").unwrap_or_default();
@@ -653,35 +655,35 @@ pub async fn handle(
             let offset = atoi(&query("offset").unwrap_or_default()).clamp(0, 1_000_000);
             match quarantine_db::admin_list(factory, admin, &status, &q, limit, offset).await {
                 Ok(body) => reply(body, 200),
-                Err(_) => bare(500, "database error", c.scheme, &id),
+                Err(_) => status_problem(500, "database error", c.scheme, &id),
             }
         }
         Action::QuarantineAdminStats => {
             let Some(admin) = admin_proof.as_ref() else {
-                return bare(403, "Forbidden", c.scheme, &id);
+                return status_problem(403, "Forbidden", c.scheme, &id);
             };
             reply(quarantine_db::admin_stats(factory, admin).await, 200)
         }
         Action::QuarantineAdminPreview => {
             let Some(admin) = admin_proof.as_ref() else {
-                return bare(403, "Forbidden", c.scheme, &id);
+                return status_problem(403, "Forbidden", c.scheme, &id);
             };
             let Some(target) = parse_id(&segment(&path, 4)) else {
-                return bare(400, "invalid id", c.scheme, &id);
+                return status_problem(400, "invalid id", c.scheme, &id);
             };
             match quarantine_db::admin_preview(factory, admin, target).await {
                 Ok(Some(body)) => reply(body, 200),
-                Ok(None) => bare(404, "not found", c.scheme, &id),
-                Err(_) => bare(500, "database error", c.scheme, &id),
+                Ok(None) => status_problem(404, "not found", c.scheme, &id),
+                Err(_) => status_problem(500, "database error", c.scheme, &id),
             }
         }
         Action::QuarantineAdminRelease | Action::QuarantineAdminReject => {
             let Some(admin) = admin_proof.as_ref() else {
-                return bare(403, "Forbidden", c.scheme, &id);
+                return status_problem(403, "Forbidden", c.scheme, &id);
             };
             let reject = what == Action::QuarantineAdminReject;
             let Some(target) = parse_id(&segment(&path, 4)) else {
-                return bare(400, "invalid id", c.scheme, &id);
+                return status_problem(400, "invalid id", c.scheme, &id);
             };
             match worker
                 .moderate(admin, Moderation::Quarantine { reject }, target, operation)
@@ -692,9 +694,11 @@ pub async fn handle(
                     200,
                 ),
                 CommandOutcome::Committed(false) => {
-                    bare(404, "not found or already processed", c.scheme, &id)
+                    status_problem(404, "not found or already processed", c.scheme, &id)
                 }
-                CommandOutcome::RolledBack(_) => bare(500, "database error", c.scheme, &id),
+                CommandOutcome::RolledBack(_) => {
+                    status_problem(500, "database error", c.scheme, &id)
+                }
                 CommandOutcome::Unknown { operation } => {
                     unknown_outcome(&setjoin_pg::operation_hex(operation), c.scheme, &id)
                 }
@@ -702,13 +706,16 @@ pub async fn handle(
         }
         Action::DmarcLive => {
             let Some(admin) = admin_proof.as_ref() else {
-                return bare(403, "Forbidden", c.scheme, &id);
+                return status_problem(403, "Forbidden", c.scheme, &id);
             };
-            reply(dmarc_db::live(factory, admin).await, 200)
+            match dmarc_db::live(factory, admin).await {
+                Ok(body) => reply(body, 200),
+                Err(_) => status_problem(500, "database error", c.scheme, &id),
+            }
         }
         Action::DmarcFailures => {
             let Some(admin) = admin_proof.as_ref() else {
-                return bare(403, "Forbidden", c.scheme, &id);
+                return status_problem(403, "Forbidden", c.scheme, &id);
             };
             let mut limit = atoi(&query("limit").unwrap_or_default());
             if !(1..=200).contains(&limit) {
@@ -716,21 +723,21 @@ pub async fn handle(
             }
             match dmarc_db::failures(factory, admin, limit).await {
                 Ok(body) => reply(body, 200),
-                Err(_) => bare(500, "database error", c.scheme, &id),
+                Err(_) => status_problem(500, "database error", c.scheme, &id),
             }
         }
         Action::DmarcTrend => {
             let Some(admin) = admin_proof.as_ref() else {
-                return bare(403, "Forbidden", c.scheme, &id);
+                return status_problem(403, "Forbidden", c.scheme, &id);
             };
             match dmarc_db::trend(factory, admin).await {
                 Ok(body) => reply(body, 200),
-                Err(_) => bare(500, "database error", c.scheme, &id),
+                Err(_) => status_problem(500, "database error", c.scheme, &id),
             }
         }
         Action::AuthLog => {
             let Some(admin) = admin_proof.as_ref() else {
-                return bare(403, "Forbidden", c.scheme, &id);
+                return status_problem(403, "Forbidden", c.scheme, &id);
             };
             let get = |name: &str| query(name).unwrap_or_default();
             match dmarc_db::auth_log(
@@ -745,8 +752,12 @@ pub async fn handle(
             .await
             {
                 Ok(body) => reply(body, 200),
-                Err(dmarc_db::AuthLogError::BadRequest(msg)) => bare(400, msg, c.scheme, &id),
-                Err(dmarc_db::AuthLogError::Db(_)) => bare(500, "query failed", c.scheme, &id),
+                Err(dmarc_db::AuthLogError::BadRequest(msg)) => {
+                    status_problem(400, msg, c.scheme, &id)
+                }
+                Err(dmarc_db::AuthLogError::Db(_)) => {
+                    status_problem(500, "query failed", c.scheme, &id)
+                }
             }
         }
         _ => unreachable!("spam and tls actions return above"),

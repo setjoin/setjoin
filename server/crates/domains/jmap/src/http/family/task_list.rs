@@ -98,7 +98,7 @@ fn raw_value(json: String) -> Result<Box<RawValue>, MethodError> {
 }
 
 fn json_string(value: &str) -> Result<Box<RawValue>, MethodError> {
-    raw_value(crate::problem::go_string(value))
+    raw_value(super::seam::json_string(value))
 }
 
 fn encode_raw_map(map: &BTreeMap<&str, Box<RawValue>>) -> Result<String, MethodError> {

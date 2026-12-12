@@ -105,17 +105,6 @@ pub const DOMAINS_WRITE: [&str; 1] = ["domains.write"];
 /// `requireFederationManage`.
 pub const FEDERATION_MANAGE: [&str; 1] = ["federation.manage"];
 
-/// Go's `encoding/json` key folding (ASCII case plus the two Unicode simple folds).
-pub(crate) fn fold_key(key: &str) -> String {
-    key.chars()
-        .map(|c| match c {
-            'ſ' => 's',
-            'K' => 'k',
-            _ => c.to_ascii_lowercase(),
-        })
-        .collect()
-}
-
 pub(crate) fn invalid() -> StatementFailure {
     StatementFailure {
         sqlstate: None,
@@ -243,14 +232,13 @@ pub async fn console_denied(
 }
 
 /// encoding/json HTML escaping of an already rendered document.
-pub use setjoin_http_wire::go_escape;
 
 pub(crate) fn s(text: &str) -> String {
     serde_json::to_string(text).unwrap_or_else(|_| "\"\"".into())
 }
 
 pub fn done(text: String) -> String {
-    go_escape(&text) + "\n"
+    text + "\n"
 }
 
 #[allow(dead_code)]

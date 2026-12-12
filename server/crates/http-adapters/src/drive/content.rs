@@ -29,9 +29,8 @@ pub(super) async fn serve(
     };
     let version = if consuming {
         use sha2::Digest;
-        let token = go_utf8(&crate::routes::unescape(
-            r.uri().path().rsplit('/').next().unwrap_or(""),
-        ));
+        let token =
+            setjoin_http_wire::query::path_text(r.uri().path().rsplit('/').next().unwrap_or(""));
         let hash = format!("{:x}", sha2::Sha256::digest(token.as_bytes()));
         let outcome = setjoin_drive::part_b::simple_write(
             &factory,
@@ -48,9 +47,8 @@ pub(super) async fn serve(
             outcome => return super::b::command_response(outcome, 200, path, &c, id),
         }
     } else {
-        let raw = go_utf8(&crate::routes::unescape(
-            r.uri().path().split('/').nth(4).unwrap_or(""),
-        ));
+        let raw =
+            setjoin_http_wire::query::path_text(r.uri().path().split('/').nth(4).unwrap_or(""));
         match raw.parse::<i64>() {
             Ok(v) => v,
             Err(_) => return problem(400, "invalid version id", Some(path), &c, id),

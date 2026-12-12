@@ -674,15 +674,7 @@ impl<'de> serde::de::DeserializeSeed<'de> for GoConfig<'_> {
             ) -> Result<Self::Value, M::Error> {
                 let mut out = BTreeMap::new();
                 while let Some(name) = map.next_key::<String>()? {
-                    let folded: String = name
-                        .chars()
-                        .map(|c| match c {
-                            'ſ' => 's',
-                            'K' => 'k',
-                            c => c.to_ascii_lowercase(),
-                        })
-                        .collect();
-                    if let Some((key, kind)) = self.0.iter().find(|(key, _)| *key == folded) {
+                    if let Some((key, kind)) = self.0.iter().find(|(key, _)| *key == name) {
                         let value = match kind {
                             ConfigType::Text => {
                                 map.next_value::<Option<String>>()?.map(Value::String)

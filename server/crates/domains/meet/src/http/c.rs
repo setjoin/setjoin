@@ -2,9 +2,7 @@
 //! stop, register), the two semantic-recording reads and the admin recordings
 //! registry. Frozen Go is the oracle. No peripheral is called: the reducers own
 //! every decision, and a local package is only ever a receipt, never bytes.
-use super::{
-    fold_upper as fold, meet_problem, random_16, read_body, Authed, Body, Fields, Kind, ReadError,
-};
+use super::{meet_problem, random_16, read_body, Authed, Body, Fields, Kind, ReadError};
 use hyper::Request;
 use hyper::Response;
 use serde::de::DeserializeOwned;
@@ -20,7 +18,7 @@ const MAX_SEGMENTS: usize = 10_000;
 fn occurrences<'a>(pairs: &'a Pairs, name: &'a str) -> impl Iterator<Item = &'a RawValue> + 'a {
     pairs
         .iter()
-        .filter(move |(k, _)| fold(k) == name)
+        .filter(move |(k, _)| k == name)
         .map(|(_, v)| &**v)
 }
 
@@ -86,8 +84,8 @@ struct Interval {
 
 fn interval(pairs: &Pairs) -> Result<Interval, ()> {
     Ok(Interval {
-        start: scalar(pairs, "STARTMS")?,
-        end: scalar(pairs, "ENDMS")?,
+        start: scalar(pairs, "startMs")?,
+        end: scalar(pairs, "endMs")?,
     })
 }
 
@@ -131,42 +129,42 @@ struct Descriptor {
 
 /// Go's `json.Unmarshal` into `localPackageDescriptor`; any failure is 400.
 fn descriptor(pairs: &Pairs) -> Result<Descriptor, ()> {
-    let producer = nested(pairs, "PRODUCER")?;
-    let coverage = nested(pairs, "COVERAGE")?;
+    let producer = nested(pairs, "producer")?;
+    let coverage = nested(pairs, "coverage")?;
     let mut segments = Vec::new();
-    for s in elements(pairs, "SEGMENTS")? {
+    for s in elements(pairs, "segments")? {
         segments.push(Segment {
-            seq: scalar(&s, "SEQ")?,
-            state: scalar(&s, "STATE")?,
-            sha: pointer(&s, "CONTENTSHA256")?,
-            bytes: pointer(&s, "BYTESIZE")?,
-            mime: pointer(&s, "MIMETYPE")?,
-            codec: pointer(&s, "CODEC")?,
-            container: pointer(&s, "CONTAINER")?,
-            interval: interval(&nested(&s, "INTERVAL")?)?,
-            wall_start: scalar(&s, "WALLSTARTUNIXMS")?,
-            wall_end: scalar(&s, "WALLENDUNIXMS")?,
-            reason: pointer(&s, "INTERRUPTREASON")?,
+            seq: scalar(&s, "seq")?,
+            state: scalar(&s, "state")?,
+            sha: pointer(&s, "contentSha256")?,
+            bytes: pointer(&s, "byteSize")?,
+            mime: pointer(&s, "mimeType")?,
+            codec: pointer(&s, "codec")?,
+            container: pointer(&s, "container")?,
+            interval: interval(&nested(&s, "interval")?)?,
+            wall_start: scalar(&s, "wallStartUnixMs")?,
+            wall_end: scalar(&s, "wallEndUnixMs")?,
+            reason: pointer(&s, "interruptReason")?,
         });
     }
     Ok(Descriptor {
-        schema: scalar(pairs, "SCHEMA")?,
-        meeting: scalar(pairs, "MEETINGID")?,
-        recording: pointer(pairs, "RECORDINGID")?,
-        package_state: scalar(pairs, "PACKAGESTATE")?,
-        capture_mode: scalar(pairs, "CAPTUREMODE")?,
-        policy_mode: scalar(pairs, "POLICYMODE")?,
-        surfaces: strings(pairs, "SURFACES")?,
-        platform: scalar(&producer, "PLATFORM")?,
-        api_version: scalar(&producer, "CAPTUREAPIVERSION")?,
-        started: scalar(pairs, "STARTEDATUNIXMS")?,
-        ended: pointer(pairs, "ENDEDATUNIXMS")?,
-        registered: pointer(pairs, "REGISTEREDATUNIXMS")?,
+        schema: scalar(pairs, "schema")?,
+        meeting: scalar(pairs, "meetingId")?,
+        recording: pointer(pairs, "recordingId")?,
+        package_state: scalar(pairs, "packageState")?,
+        capture_mode: scalar(pairs, "captureMode")?,
+        policy_mode: scalar(pairs, "policyMode")?,
+        surfaces: strings(pairs, "surfaces")?,
+        platform: scalar(&producer, "platform")?,
+        api_version: scalar(&producer, "captureApiVersion")?,
+        started: scalar(pairs, "startedAtUnixMs")?,
+        ended: pointer(pairs, "endedAtUnixMs")?,
+        registered: pointer(pairs, "registeredAtUnixMs")?,
         segments,
-        uploaded: pointer(pairs, "UPLOADEDTODRIVE")?,
-        available: intervals(&coverage, "AVAILABLE")?,
-        gaps: intervals(&coverage, "GAPS")?,
-        digest: pointer(pairs, "INTEGRITYDIGEST")?,
+        uploaded: pointer(pairs, "uploadedToDrive")?,
+        available: intervals(&coverage, "available")?,
+        gaps: intervals(&coverage, "gaps")?,
+        digest: pointer(pairs, "integrityDigest")?,
     })
 }
 
@@ -594,13 +592,13 @@ impl Authed<'_> {
         let fields = self.fields(r).await?;
         let invalid = |()| self.problem(400, "invalid JSON");
         let Fields(pairs) = fields;
-        let device: String = scalar(&pairs, "DEVICEID").map_err(invalid)?;
-        let surfaces = strings(&pairs, "SURFACES").map_err(invalid)?;
-        let producer = nested(&pairs, "PRODUCER").map_err(invalid)?;
-        let platform: String = scalar(&producer, "PLATFORM").map_err(invalid)?;
-        let version: String = scalar(&producer, "PLATFORMVERSION").map_err(invalid)?;
-        let api: String = scalar(&producer, "CAPTUREAPIVERSION").map_err(invalid)?;
-        let seconds: Option<i64> = pointer(&pairs, "HEARTBEATSECONDS").map_err(invalid)?;
+        let device: String = scalar(&pairs, "deviceId").map_err(invalid)?;
+        let surfaces = strings(&pairs, "surfaces").map_err(invalid)?;
+        let producer = nested(&pairs, "producer").map_err(invalid)?;
+        let platform: String = scalar(&producer, "platform").map_err(invalid)?;
+        let version: String = scalar(&producer, "platformVersion").map_err(invalid)?;
+        let api: String = scalar(&producer, "captureApiVersion").map_err(invalid)?;
+        let seconds: Option<i64> = pointer(&pairs, "heartbeatSeconds").map_err(invalid)?;
         if device.is_empty() || device.len() > 256 {
             return Err(self.unprocessable("deviceId must be 1..256 characters"));
         }
@@ -627,21 +625,19 @@ impl Authed<'_> {
         let surfaces_json =
             serde_json::to_string(&surfaces).map_err(|_| self.unprocessable("invalid surfaces"))?;
         // Go marshals a map: keys sorted, HTML characters escaped.
-        let producer_json = setjoin_http_wire::go_escape(
-            &serde_json::json!({
-                "platform": platform,
-                "platformVersion": version,
-                "captureApiVersion": api,
-            })
-            .to_string(),
-        );
+        let producer_json = serde_json::json!({
+            "platform": platform,
+            "platformVersion": version,
+            "captureApiVersion": api,
+        })
+        .to_string();
         let raw = self.commit(
             crate::local_lease_acquire(
                 self.factory,
                 self.user,
                 id,
                 &device,
-                &setjoin_http_wire::go_escape(&surfaces_json),
+                &surfaces_json,
                 &producer_json,
                 seconds,
                 self.new_operation()?,
@@ -659,10 +655,10 @@ impl Authed<'_> {
     ) -> Result<Response<Body>, Response<Body>> {
         let Fields(pairs) = self.fields(r).await?;
         let invalid = |()| self.problem(400, "invalid JSON");
-        let generation: i64 = scalar(&pairs, "LEASEGENERATION").map_err(invalid)?;
-        let seq: i64 = scalar(&pairs, "SEQ").map_err(invalid)?;
-        let state: String = scalar(&pairs, "CAPTURESTATE").map_err(invalid)?;
-        let disk: Option<i64> = pointer(&pairs, "DISKFREEBYTES").map_err(invalid)?;
+        let generation: i64 = scalar(&pairs, "leaseGeneration").map_err(invalid)?;
+        let seq: i64 = scalar(&pairs, "seq").map_err(invalid)?;
+        let state: String = scalar(&pairs, "captureState").map_err(invalid)?;
+        let disk: Option<i64> = pointer(&pairs, "diskFreeBytes").map_err(invalid)?;
         if !matches!(state.as_str(), "" | "capturing" | "stopping" | "stopped") {
             return Err(self.unprocessable("captureState must be capturing/stopping/stopped"));
         }
@@ -699,8 +695,8 @@ impl Authed<'_> {
     ) -> Result<Response<Body>, Response<Body>> {
         let Fields(pairs) = self.fields(r).await?;
         let invalid = |()| self.problem(400, "invalid JSON");
-        let generation: Option<i64> = pointer(&pairs, "LEASEGENERATION").map_err(invalid)?;
-        let reason: String = scalar(&pairs, "REASON").map_err(invalid)?;
+        let generation: Option<i64> = pointer(&pairs, "leaseGeneration").map_err(invalid)?;
+        let reason: String = scalar(&pairs, "reason").map_err(invalid)?;
         let reason = if reason.is_empty() {
             "user_stop".to_owned()
         } else {
@@ -735,9 +731,8 @@ impl Authed<'_> {
             Err(ReadError::TooLarge) => return Err(self.too_large()),
             Err(ReadError::Transport) => return Err(self.problem(400, "invalid JSON")),
         };
-        let text_bytes = setjoin_http_wire::input::go_json_bytes(&bytes);
-        let text =
-            std::str::from_utf8(&text_bytes).map_err(|_| self.problem(400, "invalid JSON"))?;
+        let text = setjoin_http_wire::input::json_text(&bytes)
+            .map_err(|_| self.problem(400, "invalid JSON"))?;
         let invalid = || self.problem(400, "invalid JSON");
         let mut decoder = serde_json::Deserializer::from_str(text);
         let Fields(pairs) =
@@ -839,7 +834,7 @@ pub async fn registry(
     };
     // Audited read; a failure only matters to Go's log, never to the caller.
     let _ = crate::registry_audit(factory, &user, client_ip, operation).await;
-    let text = setjoin_http_wire::go_string;
+    let text = setjoin_http_wire::json_string;
     let items: Vec<String> = rows
         .iter()
         .map(|row| {

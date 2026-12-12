@@ -29,9 +29,8 @@ pub async fn handle(
     let head = r.method() == hyper::Method::HEAD;
     let path = r.uri().path().to_owned();
     let lang = accept_language(r.headers());
-    let problem = |p: Problem<'_>| {
-        render_problem(&p.instance(&segment_path(&path)), Some(&lang), c.scheme, id)
-    };
+    let problem =
+        |p: Problem| render_problem(&p.instance(&segment_path(&path)), Some(&lang), c.scheme, id);
     let simple = |status: u16, detail: &str| problem(Problem::new(status, detail));
     let internal = || {
         problem(
@@ -102,7 +101,7 @@ pub async fn handle(
             }
         }
         Action::IpRuleCreate => {
-            let Ok(body) = input::lenient::<input::IpRule>(&mut r).await else {
+            let Ok(body) = input::request::<input::IpRule>(&mut r).await else {
                 return simple(
                     400,
                     "request body must be JSON with cidr, action, and description fields",

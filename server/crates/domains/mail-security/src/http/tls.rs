@@ -1,7 +1,8 @@
 //! F06 slice `tls`: HTTP side of the TLS status, `tls_*` configuration,
 //! certificate import and outbound TLS policy routes (#684).
 
-use super::{bare, chunked_json_response, input, unknown_outcome, Action, Body, RequestContext};
+use setjoin_http_wire::response::status_problem;
+use super::{chunked_json_response, input, unknown_outcome, Action, Body, RequestContext};
 use crate::tls as db;
 use hyper::{Request, Response};
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory, UserPrincipal};
@@ -82,43 +83,43 @@ pub async fn handle(
         }
         Action::TlsConfigGet => match db::config_get(factory, admin).await {
             Ok(body) => reply(body, 200),
-            Err(_) => bare(500, "database error", c.scheme, id),
+            Err(_) => status_problem(500, "database error", c.scheme, id),
         },
         Action::TlsConfigPut => {
-            let Ok(body) = input::lenient::<serde_json::Value>(&mut r).await else {
-                return bare(400, "invalid JSON", c.scheme, id);
+            let Ok(body) = input::request::<serde_json::Value>(&mut r).await else {
+                return status_problem(400, "invalid JSON", c.scheme, id);
             };
             let values = match body {
                 serde_json::Value::Null => serde_json::Map::new(),
                 serde_json::Value::Object(map) => map,
-                _ => return bare(400, "invalid JSON", c.scheme, id),
+                _ => return status_problem(400, "invalid JSON", c.scheme, id),
             };
             match db::config_set(factory, admin, user, &ip, &values, codec, operation).await {
                 Ok(()) => no_content(),
                 Err(db::SetError::Outcome(CommandOutcome::Unknown { operation })) => {
                     unknown_outcome(&setjoin_pg::operation_hex(operation), c.scheme, id)
                 }
-                Err(_) => bare(500, "database error", c.scheme, id),
+                Err(_) => status_problem(500, "database error", c.scheme, id),
             }
         }
         Action::TlsImportCert => {
             let Some(import_dir) = import_dir else {
-                return bare(500, "storage error", c.scheme, id);
+                return status_problem(500, "storage error", c.scheme, id);
             };
             let Ok((cert, key)) = form_files(&mut r).await else {
-                return bare(400, "failed to parse form", c.scheme, id);
+                return status_problem(400, "failed to parse form", c.scheme, id);
             };
             let Some(cert) = cert else {
-                return bare(400, "cert file required", c.scheme, id);
+                return status_problem(400, "cert file required", c.scheme, id);
             };
             let Some(key) = key else {
-                return bare(400, "key file required", c.scheme, id);
+                return status_problem(400, "key file required", c.scheme, id);
             };
             if let Err(detail) = db::validate_cert_pem(&cert) {
-                return bare(400, detail, c.scheme, id);
+                return status_problem(400, detail, c.scheme, id);
             }
             if setjoin_tls::validate_pem_pair(&cert, &key).is_err() {
-                return bare(400, "invalid certificate or private key", c.scheme, id);
+                return status_problem(400, "invalid certificate or private key", c.scheme, id);
             }
             let dir = std::path::PathBuf::from(import_dir);
             let made = {
@@ -129,13 +130,13 @@ pub async fn handle(
                     .create(&dir)
             };
             if made.is_err() {
-                return bare(500, "storage error", c.scheme, id);
+                return status_problem(500, "storage error", c.scheme, id);
             }
             let cert_path = dir.join("custom.cert.pem");
             let key_path = dir.join("custom.key.pem");
             if write_private(&cert_path, &cert).is_err() || write_private(&key_path, &key).is_err()
             {
-                return bare(500, "storage error", c.scheme, id);
+                return status_problem(500, "storage error", c.scheme, id);
             }
             let (cert_text, key_text) = (
                 cert_path.to_string_lossy().into_owned(),
@@ -143,7 +144,9 @@ pub async fn handle(
             );
             match db::import_audit(factory, user, &ip, &cert_text, &key_text, operation).await {
                 CommandOutcome::Committed(()) => reply(db::import_body(&cert_text, &key_text), 200),
-                CommandOutcome::RolledBack(_) => bare(500, "database error", c.scheme, id),
+                CommandOutcome::RolledBack(_) => {
+                    status_problem(500, "database error", c.scheme, id)
+                }
                 CommandOutcome::Unknown { operation } => {
                     unknown_outcome(&setjoin_pg::operation_hex(operation), c.scheme, id)
                 }
@@ -152,10 +155,10 @@ pub async fn handle(
         Action::PolicyGet => reply(db::policy_get(factory, admin).await, 200),
         Action::PolicyPut => {
             let Ok(body) = input::one_capped::<input::TlsPolicy>(&mut r, 1 << 20).await else {
-                return bare(400, "invalid JSON", c.scheme, id);
+                return status_problem(400, "invalid JSON", c.scheme, id);
             };
             if let Some(detail) = db::validate_policy(&body.enforce, &body.skip, &body.mode) {
-                return bare(400, &detail, c.scheme, id);
+                return status_problem(400, &detail, c.scheme, id);
             }
             let (enforce, skip) = (
                 body.enforce.unwrap_or_default(),
@@ -173,7 +176,9 @@ pub async fn handle(
             .await
             {
                 CommandOutcome::Committed(()) => no_content(),
-                CommandOutcome::RolledBack(_) => bare(500, "database error", c.scheme, id),
+                CommandOutcome::RolledBack(_) => {
+                    status_problem(500, "database error", c.scheme, id)
+                }
                 CommandOutcome::Unknown { operation } => {
                     unknown_outcome(&setjoin_pg::operation_hex(operation), c.scheme, id)
                 }

@@ -1,9 +1,7 @@
 //! Mailbox, Thread, and SearchSnippet translation (#316, #356). Account IDs
 //! are resolved against the caller or an explicit delegate grant before
 //! reaching the domain adapter.
-use super::envelope::{
-    go_i64_field, go_string_array_field, go_string_field, single_call, struct_arguments,
-};
+use super::envelope::{i64_field, single_call, string_array_field, string_field, struct_arguments};
 use crate::mailbox::Read;
 use serde_json::value::RawValue;
 
@@ -77,7 +75,7 @@ pub fn classify_call(method: &str, raw_args: &str, client_id: &str) -> Option<Ot
     };
     let raw_account_id = match fields.get("accountId") {
         None => String::new(),
-        Some(raw) => match go_string_field(raw.get()) {
+        Some(raw) => match string_field(raw.get()) {
             Ok(opt) => opt.unwrap_or_default(),
             Err(msg) => return invalid(String::new(), msg),
         },
@@ -85,19 +83,19 @@ pub fn classify_call(method: &str, raw_args: &str, client_id: &str) -> Option<Ot
     let get_string = |key: &str| -> Result<String, String> {
         match fields.get(key) {
             None => Ok(String::new()),
-            Some(raw) => Ok(go_string_field(raw.get())?.unwrap_or_default()),
+            Some(raw) => Ok(string_field(raw.get())?.unwrap_or_default()),
         }
     };
     let get_strings = |key: &str| -> Result<Option<Vec<String>>, String> {
         match fields.get(key) {
             None => Ok(None),
-            Some(raw) => go_string_array_field(raw.get()),
+            Some(raw) => string_array_field(raw.get()),
         }
     };
     let get_i64 = |key: &str| -> Result<i64, String> {
         match fields.get(key) {
             None => Ok(0),
-            Some(raw) => Ok(go_i64_field(raw.get())?.unwrap_or(0)),
+            Some(raw) => Ok(i64_field(raw.get())?.unwrap_or(0)),
         }
     };
 

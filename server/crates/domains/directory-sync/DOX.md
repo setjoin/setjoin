@@ -1,9 +1,9 @@
 # Directory sync (F02, #283)
 
 `setjoin-directory-sync` depends only on foundation crates. The gateway adapter
-`crates/admin-adapters/src/directory_sync.rs` translates HTTP; decoding follows Go's
-`json.NewDecoder(...).Decode` (`directory_sync_input.rs`: first value only,
-case-folded keys, `null` keeps zero values, unknown keys ignored).
+`crates/admin-adapters/src/directory_sync.rs` binds typed requests to the domain.
+Accept one bounded object with exact field names. Reject duplicate keys,
+unknown properties on closed requests and nulls in required values.
 
 ## Slice ownership
 

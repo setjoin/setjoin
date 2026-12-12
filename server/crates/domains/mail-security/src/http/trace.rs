@@ -1,7 +1,8 @@
 //! F06 slice `trace`: HTTP side of the admin trace list, CSV export, timeline
 //! and user trace routes (#684).
 
-use super::{bare, chunked_json_response, segment, Action, Body, RequestContext};
+use setjoin_http_wire::response::status_problem;
+use super::{chunked_json_response, segment, Action, Body, RequestContext};
 use crate::received::{self, Identity};
 use crate::trace as db;
 use hyper::{Request, Response};
@@ -181,15 +182,15 @@ pub async fn handle(
 ) -> Response<Body> {
     let head = r.method() == hyper::Method::HEAD;
     let reply = |body: String, status: u16| chunked_json_response(body, status, head, c.scheme, id);
-    let db_error = || bare(500, "database error", c.scheme, id);
+    let db_error = || status_problem(500, "database error", c.scheme, id);
     let path = r.uri().path().to_owned();
     match what {
         Action::TraceList => {
             let Some(admin) = admin else {
-                return bare(403, "Forbidden", c.scheme, id);
+                return status_problem(403, "Forbidden", c.scheme, id);
             };
             let Some(f) = filters(&r) else {
-                return db_error();
+                return status_problem(400, "invalid filter", c.scheme, id);
             };
             let get = |name: &str| query_param(r.uri().query(), name).unwrap_or_default();
             let (limit, offset) = db::page(&get("limit"), &get("offset"));
@@ -200,11 +201,11 @@ pub async fn handle(
         }
         Action::TraceExport => {
             let Some(admin) = admin else {
-                return bare(403, "Forbidden", c.scheme, id);
+                return status_problem(403, "Forbidden", c.scheme, id);
             };
             let result = match filters(&r) {
                 Some(f) => db::admin_export(factory, admin, &f).await,
-                None => Ok(db::export_empty()),
+                None => return status_problem(400, "invalid filter", c.scheme, id),
             };
             match result {
                 Ok(body) => {
@@ -227,11 +228,11 @@ pub async fn handle(
         }
         Action::TraceTimeline => {
             let Some(admin) = admin else {
-                return bare(403, "Forbidden", c.scheme, id);
+                return status_problem(403, "Forbidden", c.scheme, id);
             };
             let raw = unescape_percent(path.split('/').nth(4).unwrap_or(""));
             if std::str::from_utf8(&raw).is_err() {
-                return db_error();
+                return status_problem(400, "invalid message ID", c.scheme, id);
             }
             let message_id = segment(&path, 4);
             match db::timeline(factory, admin, &message_id).await {
@@ -241,10 +242,10 @@ pub async fn handle(
         }
         Action::MessageTrace => {
             let Some(identity) = config.identity.as_ref() else {
-                return bare(503, "service unavailable", c.scheme, id);
+                return status_problem(503, "service unavailable", c.scheme, id);
             };
             let Ok(email_id) = segment(&path, 3).parse::<i64>() else {
-                return bare(400, "invalid email ID", c.scheme, id);
+                return status_problem(400, "invalid email ID", c.scheme, id);
             };
             let Ok(mb) = factory
                 .mint_primary_mailbox_from_authorized(auth, client_ip)
@@ -253,11 +254,11 @@ pub async fn handle(
                 return db_error();
             };
             let Ok(cap) = mb.require_read() else {
-                return bare(403, "Forbidden", c.scheme, id);
+                return status_problem(403, "Forbidden", c.scheme, id);
             };
             let om = match db::owned(factory, &cap, email_id).await {
                 Ok(Some(om)) => om,
-                Ok(None) => return bare(404, "email not found", c.scheme, id),
+                Ok(None) => return status_problem(404, "email not found", c.scheme, id),
                 Err(_) => return db_error(),
             };
             if db::is_sent(factory, &cap, &om).await {

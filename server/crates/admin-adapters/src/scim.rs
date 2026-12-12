@@ -5,7 +5,6 @@
 //! guest belt run in the gateway edge before this adapter.
 use crate::directory_sync_input as input;
 use crate::{Body, BoxFuture, Intercept, RequestContext};
-use http_body_util::BodyExt;
 use hyper::{Method, Request, Response};
 use serde_json::Value;
 use setjoin_authz::token::KeySource;
@@ -109,7 +108,7 @@ fn action(method: &Method, path: &str) -> Option<Action> {
 /// `r.PathValue("id")`: the unescaped fourth segment.
 fn path_id(path: &str) -> String {
     let segment = path.split('/').nth(4).unwrap_or("");
-    crate::guests_input::go_utf8(&crate::routes::unescape(segment))
+    setjoin_http_wire::query::path_text(segment)
 }
 
 impl<K: KeySource + 'static> Intercept for ScimRoute<K> {
@@ -1329,32 +1328,15 @@ impl Bad {
     }
 }
 
-/// `json.NewDecoder(http.MaxBytesReader(w, r.Body, 1 MiB)).Decode(v)`: the first
-/// JSON value, 413 only when the limit is reached before it is complete.
 async fn body(r: &mut Request<Body>) -> Result<Value, Bad> {
-    let mut bytes: Vec<u8> = Vec::new();
-    let mut exceeded = false;
-    while let Some(frame) = r.body_mut().frame().await {
-        let Ok(frame) = frame else {
-            return Err(Bad::Syntax);
-        };
-        if let Ok(data) = frame.into_data() {
-            let room = BODY_LIMIT - bytes.len();
-            if data.len() > room {
-                bytes.extend_from_slice(&data[..room]);
-                exceeded = true;
-                break;
+    let bytes = setjoin_http_wire::input::read_body(r, BODY_LIMIT)
+        .await
+        .map_err(|status| {
+            if status == 413 {
+                Bad::TooLarge
+            } else {
+                Bad::Syntax
             }
-            bytes.extend_from_slice(&data);
-        }
-    }
-    let fixed = crate::guests_input::go_json_bytes(&bytes);
-    match serde_json::Deserializer::from_slice(&fixed)
-        .into_iter::<Value>()
-        .next()
-    {
-        Some(Ok(value)) => Ok(value),
-        Some(Err(e)) if e.is_eof() && exceeded => Err(Bad::TooLarge),
-        _ => Err(Bad::Syntax),
-    }
+        })?;
+    setjoin_http_wire::input::parse_json(&bytes).map_err(|_| Bad::Syntax)
 }

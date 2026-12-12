@@ -6,7 +6,7 @@
 //! the domain scope are resolved live from the governed grants via
 //! `AdminPrincipal` / `AdminPermissionProof`.
 #![forbid(unsafe_code)]
-pub mod gojson;
+pub mod input;
 pub mod lockdown;
 pub mod mam;
 pub mod mdm;
@@ -104,12 +104,11 @@ pub async fn console_denied(
 }
 
 /// encoding/json HTML escaping of an already rendered document.
-pub use setjoin_http_wire::go_escape;
 pub(crate) fn s(text: &str) -> String {
     serde_json::to_string(text).expect("string")
 }
 pub(crate) fn done(text: String) -> String {
-    go_escape(&text) + "\n"
+    text + "\n"
 }
 pub(crate) fn opt(v: &Option<String>) -> Option<String> {
     v.as_deref().map(s)

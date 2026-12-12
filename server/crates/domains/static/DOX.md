@@ -166,9 +166,10 @@ no upstream configured.
 
 ## Device telemetry (#417)
 
-`gateway::telemetry` preserves OFF's bare 204, the 64 KiB consumed-body limit,
-Go JSON field folding/null/duplicate rules and first-value decoding, proof before
-admission, ten reports per device per hour and Go's bare problem responses. The
+Telemetry preserves the OFF state’s empty 204, the 64 KiB body limit, proof
+before admission and ten reports per device per hour. Read one complete
+JSON object and match exact keys. Return the shared Problem Details shape.
+The
 proof signs the inner `/telemetry` URI after `/api` stripping, including query.
 The shared verifier consumes each deployment-wide nonce once before attribution.
 The legacy secret reseal is best effort and precedes HMAC comparison, as in Go.

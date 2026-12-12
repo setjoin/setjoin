@@ -39,10 +39,7 @@ pub async fn list(
             let value: Value = serde_json::from_str(&text).map_err(bad)?;
             let object = value.as_object().ok_or_else(invalid)?;
             let number = |key: &str| -> Result<i64, StatementFailure> {
-                let found = object
-                    .iter()
-                    .find(|(k, _)| crate::fold_key(k) == crate::fold_key(key))
-                    .map(|(_, v)| v);
+                let found = object.get(key);
                 match found {
                     None | Some(Value::Null) => Ok(0),
                     Some(Value::Number(n)) => n.as_i64().ok_or_else(invalid),

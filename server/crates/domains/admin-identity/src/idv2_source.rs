@@ -6,7 +6,7 @@
 use super::idv2::{compact, valid_source_key};
 use super::idv2_writes::{members, BODY_MAX};
 use super::scope_sets::go_quote;
-use super::{deadline, envelope, go_escape, invalid, s, sql, FAMILY};
+use super::{deadline, envelope, invalid, s, sql, FAMILY};
 use serde_json::value::RawValue;
 use serde_json::Value;
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory, UserPrincipal};
@@ -181,7 +181,7 @@ fn validate_endpoint<T: AsRef<RawValue>>(raw: Option<T>) -> Result<(), String> {
     };
     let (mut host, mut port, mut tls) = (String::new(), 0i64, String::new());
     for (name, value) in &object {
-        match super::fold(name).as_str() {
+        match name.as_str() {
             "host" => host = string_of(Some(value)).ok_or(FAIL)?,
             "tls" => tls = string_of(Some(value)).ok_or(FAIL)?,
             "port" => {
@@ -248,8 +248,8 @@ pub fn validate(raw: &str) -> Validation {
                         )
                     })
                 };
-                match super::fold(&name).as_str() {
-                    "apiversion" => match text_of(&value, "apiVersion") {
+                match name.as_str() {
+                    "apiVersion" => match text_of(&value, "apiVersion") {
                         Ok(v) => api_version = v,
                         Err(refusal) => return refusal,
                     },
@@ -272,9 +272,9 @@ pub fn validate(raw: &str) -> Validation {
                             return refuse("invalid identity source document: invalid JSON");
                         };
                         for (name, value) in pairs {
-                            let (slot, field) = match super::fold(&name).as_str() {
-                                "sourcekey" => (&mut key, "sourceKey"),
-                                "displayname" => (&mut display, "displayName"),
+                            let (slot, field) = match name.as_str() {
+                                "sourceKey" => (&mut key, "sourceKey"),
+                                "displayName" => (&mut display, "displayName"),
                                 _ => {
                                     return Validation::Refuse(format!(
                                         "invalid identity source document: json: unknown field {}",
@@ -338,12 +338,12 @@ pub fn validate(raw: &str) -> Validation {
     if let Err(detail) = validate_kind(&source_type, &spec) {
         return Validation::Refuse(detail);
     }
-    let canonical = go_escape(&format!(
+    let canonical = format!(
         "{{\"apiVersion\":\"setjoin.io/v1\",\"kind\":\"IdentitySource\",\"metadata\":{{\"sourceKey\":{},\"displayName\":{}}},\"spec\":{}}}",
         s(&key),
         s(&display),
         compact(spec_text)
-    ));
+    );
     Validation::Valid(Document {
         key,
         display_name: display,
@@ -367,11 +367,11 @@ pub fn stored_plaintext(document: &str, secrets: &BTreeMap<String, String>) -> S
         .iter()
         .map(|(k, v)| format!("{}:{}", s(k), s(v)))
         .collect();
-    go_escape(&format!(
+    format!(
         "{{\"document\":{},\"secrets\":{{{}}}}}",
         compact(document),
         items.join(",")
-    ))
+    )
 }
 
 fn command(name: &'static str) -> ReceiptCommand {
@@ -543,7 +543,7 @@ pub fn decode_runtime(
         .and_then(|top| {
             top.as_object().and_then(|map| {
                 map.iter()
-                    .find(|(name, _)| super::fold(name) == "spec")
+                    .find(|(name, _)| *name == "spec")
                     .map(|(_, v)| v.clone())
             })
         })

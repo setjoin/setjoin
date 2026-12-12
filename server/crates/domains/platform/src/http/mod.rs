@@ -19,7 +19,7 @@ use setjoin_contracts::ids::OperationId;
 use setjoin_http_wire::problem::Problem;
 use setjoin_http_wire::query::query_param;
 use setjoin_http_wire::response::{
-    accept_language as language, bare_problem as bare, render_problem as render, unknown_outcome,
+    accept_language as language, render_problem as render, status_problem, unknown_outcome,
 };
 use setjoin_pg::{CommandOutcome, StatementFailure};
 
@@ -48,7 +48,7 @@ pub(crate) use setjoin_http_wire::response::random_operation;
 
 pub use setjoin_http_wire::query::{segment, segment_path};
 
-use setjoin_http_wire::input::read_prefix_json as json_body;
+use setjoin_http_wire::input::read_json_object as json_body;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Action {
@@ -226,7 +226,7 @@ impl<'de> serde::Deserialize<'de> for SetBody {
             fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<SetBody, M::Error> {
                 let mut body = SetBody::default();
                 while let Some(key) = map.next_key::<String>()? {
-                    match setjoin_http_wire::input::fold(&key).as_str() {
+                    match key.as_str() {
                         "value" => {
                             let raw = map.next_value::<Box<serde_json::value::RawValue>>()?;
                             body.value = Some(raw.get().to_owned());
@@ -281,36 +281,39 @@ async fn run_import(
 ) -> Import {
     let ended = |over: bool| {
         if over {
-            bare(413, "config payload too large", c.scheme, id)
+            status_problem(413, "config payload too large", c.scheme, id)
         } else {
-            bare(400, "invalid JSON", c.scheme, id)
+            status_problem(400, "invalid JSON", c.scheme, id)
         }
     };
-    let data = setjoin_http_wire::input::go_json_bytes(raw);
-    let mut at = skip_space(&data, 0);
+    if over || setjoin_http_wire::input::json_text(raw).is_err() {
+        return Import::Refused(ended(over));
+    }
+    let data = raw;
+    let mut at = skip_space(data, 0);
     if at >= data.len() {
         return Import::Refused(ended(over));
     }
     if data[at] != b'[' {
-        return Import::Refused(bare(400, "invalid JSON", c.scheme, id));
+        return Import::Refused(status_problem(400, "invalid JSON", c.scheme, id));
     }
     at += 1;
     let (mut imported, mut skipped, mut first) = (0i64, 0i64, true);
     loop {
-        at = skip_space(&data, at);
+        at = skip_space(data, at);
         match data.get(at) {
             None => return Import::Refused(ended(over)),
             Some(b']') => break,
             Some(_) => {}
         }
         if imported + skipped + 1 > IMPORT_ITEMS as i64 {
-            return Import::Refused(bare(413, "too many config items", c.scheme, id));
+            return Import::Refused(status_problem(413, "too many config items", c.scheme, id));
         }
         if !first {
             if data[at] != b',' {
-                return Import::Refused(bare(400, "invalid JSON", c.scheme, id));
+                return Import::Refused(status_problem(400, "invalid JSON", c.scheme, id));
             }
-            at = skip_space(&data, at + 1);
+            at = skip_space(data, at + 1);
         }
         first = false;
         let mut stream =
@@ -319,13 +322,15 @@ async fn run_import(
             Some(Ok(item)) => item,
             None => return Import::Refused(ended(over)),
             Some(Err(e)) if e.is_eof() => return Import::Refused(ended(over)),
-            Some(Err(_)) => return Import::Refused(bare(400, "invalid JSON", c.scheme, id)),
+            Some(Err(_)) => {
+                return Import::Refused(status_problem(400, "invalid JSON", c.scheme, id))
+            }
         };
         at += stream.byte_offset();
         let object = match &item {
             serde_json::Value::Object(map) => map,
             serde_json::Value::Null => continue,
-            _ => return Import::Refused(bare(400, "invalid JSON", c.scheme, id)),
+            _ => return Import::Refused(status_problem(400, "invalid JSON", c.scheme, id)),
         };
         let key = object.get("key").and_then(|v| v.as_str()).unwrap_or("");
         if key.is_empty() {
@@ -491,9 +496,9 @@ impl Call<'_> {
         )
     }
     fn error(&self, status: u16, detail: &str) -> Response<Body> {
-        bare(status, detail, self.c.scheme, self.id)
+        status_problem(status, detail, self.c.scheme, self.id)
     }
-    fn problem(&self, problem: Problem<'_>) -> Response<Body> {
+    fn problem(&self, problem: Problem) -> Response<Body> {
         render(
             &problem.instance(self.path),
             Some(self.lang),
@@ -538,7 +543,9 @@ fn feature_reason(r: &Request<Body>) -> Result<String, (&'static str, &'static s
     let raw = r
         .headers()
         .get("x-audit-reason")
-        .map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned())
+        .map(|value| std::str::from_utf8(value.as_bytes()))
+        .transpose()
+        .map_err(|_| ("invalid_audit_reason", "audit reason must be valid UTF-8"))?
         .unwrap_or_default();
     let reason = raw.trim().to_owned();
     if reason.is_empty() {
@@ -724,7 +731,7 @@ async fn serve_b(
         },
         Action::SodSet => {
             let Ok(body) =
-                setjoin_http_wire::input::read_first_json::<input::Sod>(&mut r, 64 << 20).await
+                setjoin_http_wire::input::read_json_object::<input::Sod>(&mut r, 64 << 20).await
             else {
                 return call.detail(400, "request body must be JSON with an 'enabled' boolean");
             };
@@ -754,7 +761,7 @@ async fn serve_b(
                 locales: body.locales.map(|locales| {
                     locales
                         .into_iter()
-                        .map(|(k, l)| {
+                        .map(|(k, setjoin_http_wire::input::Object(l))| {
                             (
                                 k,
                                 welcome::Locale {
@@ -904,7 +911,7 @@ pub async fn handle_authorized(
                 500,
                 format!(
                     "{{\"error\":{}}}\n",
-                    setjoin_http_wire::go_string(&format!("config reload failed: {error}"))
+                    setjoin_http_wire::json_string(&format!("config reload failed: {error}"))
                 ),
             ),
         };
@@ -922,7 +929,7 @@ pub async fn handle_authorized(
                 .is_none_or(|v| v.as_bytes().is_empty())
         {
             crate::missing_reason(factory, user_principal, &ip, perm, operation).await;
-            return bare(400, "reason_required", c.scheme, id);
+            return status_problem(400, "reason_required", c.scheme, id);
         }
     }
     if is_group_b(what) {
@@ -975,13 +982,13 @@ pub async fn handle_authorized(
         },
         Action::BackupList => match db::backup_list(factory, admin_proof).await {
             Ok(body) => reply(body, 200),
-            Err(_) => bare(500, "failed to list backups", c.scheme, id),
+            Err(_) => status_problem(500, "failed to list backups", c.scheme, id),
         },
         Action::BackupEnqueue => {
             match db::backup_enqueue(factory, user_principal, admin_proof, operation).await {
                 CommandOutcome::Committed(body) => reply(body, 202),
                 CommandOutcome::RolledBack(_) => {
-                    bare(500, "failed to enqueue backup", c.scheme, id)
+                    status_problem(500, "failed to enqueue backup", c.scheme, id)
                 }
                 CommandOutcome::Unknown { operation } => {
                     unknown_outcome(&setjoin_pg::operation_hex(operation), c.scheme, id)
@@ -992,15 +999,15 @@ pub async fn handle_authorized(
             let prefix = query_param(r.uri().query(), "prefix").unwrap_or_default();
             match config::list(factory, admin_proof, &prefix).await {
                 Ok(body) => reply(body, 200),
-                Err(_) => bare(500, "database error", c.scheme, id),
+                Err(_) => status_problem(500, "database error", c.scheme, id),
             }
         }
         Action::ConfigGet => {
             let key = segment(r.uri().path(), 5);
             match config::get(factory, admin_proof, &key).await {
                 Ok(Some(body)) => reply(body, 200),
-                Ok(None) => bare(404, "config key not found", c.scheme, id),
-                Err(_) => bare(500, "database error", c.scheme, id),
+                Ok(None) => status_problem(404, "config key not found", c.scheme, id),
+                Err(_) => status_problem(500, "database error", c.scheme, id),
             }
         }
         Action::ConfigExport => match config::export(factory, admin_proof).await {
@@ -1014,18 +1021,18 @@ pub async fn handle_authorized(
                 );
                 response
             }
-            Err(_) => bare(500, "query failed", c.scheme, id),
+            Err(_) => status_problem(500, "query failed", c.scheme, id),
         },
         Action::ConfigSet => {
             let key = segment(r.uri().path(), 5);
             if !config::WRITABLE.contains(&key.as_str()) {
-                return bare(403, "config key is not writable via API", c.scheme, id);
+                return status_problem(403, "config key is not writable via API", c.scheme, id);
             }
             let Ok(body) = json_body::<SetBody>(&mut r, 1 << 20).await else {
-                return bare(400, "invalid JSON", c.scheme, id);
+                return status_problem(400, "invalid JSON", c.scheme, id);
             };
             if !config::valid_value(&key, body.value.as_deref().unwrap_or("")) {
-                return bare(
+                return status_problem(
                     400,
                     "config value must be a boolean: 1, true, 0 or false",
                     c.scheme,
@@ -1046,7 +1053,9 @@ pub async fn handle_authorized(
                 CommandOutcome::Committed(()) => {
                     setjoin_http_wire::response::no_content(c.scheme, id)
                 }
-                CommandOutcome::RolledBack(_) => bare(500, "database error", c.scheme, id),
+                CommandOutcome::RolledBack(_) => {
+                    status_problem(500, "database error", c.scheme, id)
+                }
                 CommandOutcome::Unknown { operation } => {
                     unknown_outcome(&setjoin_pg::operation_hex(operation), c.scheme, id)
                 }
@@ -1054,7 +1063,7 @@ pub async fn handle_authorized(
         }
         Action::ConfigImport => {
             let Ok((raw, over)) = read_capped(&mut r, IMPORT_BYTES).await else {
-                return bare(400, "invalid JSON", c.scheme, id);
+                return status_problem(400, "invalid JSON", c.scheme, id);
             };
             match run_import(
                 factory,
@@ -1075,8 +1084,8 @@ pub async fn handle_authorized(
                 Import::Refused(response) => response,
             }
         }
-        Action::BackupDownload => bare(501, "download not yet implemented", c.scheme, id),
-        Action::BackupDelete => bare(501, "delete not yet implemented", c.scheme, id),
-        _ => bare(500, "database error", c.scheme, id),
+        Action::BackupDownload => status_problem(501, "download not yet implemented", c.scheme, id),
+        Action::BackupDelete => status_problem(501, "delete not yet implemented", c.scheme, id),
+        _ => status_problem(500, "database error", c.scheme, id),
     }
 }

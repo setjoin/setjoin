@@ -3,7 +3,7 @@
 //! required fields, then the database) and render Go's bytes. The simulator (#405)
 //! loads a fresh snapshot and uses `setjoin_conditional_access::policy::eval`.
 use crate::admin_identity_input::{first, query};
-use crate::mailboxes::{bare, unknown_outcome};
+use crate::mailboxes::unknown_outcome;
 use crate::{Body, RequestContext};
 use hyper::{Method, Request, Response};
 use serde::de::{MapAccess, Visitor};
@@ -185,59 +185,15 @@ impl Ctx<'_> {
     fn no_content(&self) -> Response<Body> {
         setjoin_http_wire::response::no_content(self.c.identity.proto, self.id)
     }
-    fn bare(&self, status: u16, detail: &str) -> Response<Body> {
-        bare(status, detail, self.c, self.id)
-    }
     fn failed(&self, p: Projected) -> Response<Body> {
-        self.bare(p.status, &p.detail)
+        self.c.problem(p.status, &p.detail, self.id)
     }
     fn database(&self) -> Response<Body> {
-        self.bare(500, "database error")
+        self.c.problem(500, "database error", self.id)
     }
     fn unknown(&self, operation: setjoin_contracts::ids::OperationId) -> Response<Body> {
         unknown_outcome(operation, self.c, self.id)
     }
-}
-
-/// Field-by-field decoder like Go's `json.Decoder` into a struct: keys fold case, the last
-/// duplicate wins, `null` leaves a plain field at its zero value, unknown keys are ignored and a
-/// wrongly typed value is a decode error.
-macro_rules! body {
-    ($name:ident { $($field:ident : $ty:ty = $key:literal),+ $(,)? }) => {
-        #[derive(Default)]
-        struct $name { $($field: $ty),+ }
-        impl<'de> serde::Deserialize<'de> for $name {
-            fn deserialize<D: serde::Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
-                struct Fields;
-                impl<'de> Visitor<'de> for Fields {
-                    type Value = $name;
-                    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                        f.write_str("a JSON object")
-                    }
-                    fn visit_unit<E: serde::de::Error>(self) -> Result<$name, E> {
-                        Ok($name::default())
-                    }
-                    fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<$name, M::Error> {
-                        let mut body = $name::default();
-                        while let Some(key) = map.next_key::<String>()? {
-                            match crate::guests_input::fold(&key).as_str() {
-                                $($key => {
-                                    if let Some(value) = map.next_value::<Option<$ty>>()? {
-                                        body.$field = value;
-                                    }
-                                })+
-                                _ => {
-                                    let _: serde::de::IgnoredAny = map.next_value()?;
-                                }
-                            }
-                        }
-                        Ok(body)
-                    }
-                }
-                decoder.deserialize_any(Fields)
-            }
-        }
-    };
 }
 
 /// `[]string`: `null` is empty, a `null` element is the empty string.
@@ -255,13 +211,16 @@ impl<'de> serde::Deserialize<'de> for Strings {
     }
 }
 
-body!(LocationBody {
-    name: String = "name",
-    description: String = "description",
-    cidrs: Strings = "cidrs",
-    countries: Strings = "countries",
-    trusted: bool = "is_trusted"
-});
+#[derive(Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct LocationBody {
+    name: String,
+    description: String,
+    cidrs: Strings,
+    countries: Strings,
+    #[serde(rename = "is_trusted")]
+    trusted: bool,
+}
 
 /// `authStrengthRequest`: `combinations` is a `json.RawMessage`, so a literal `null` stays text.
 #[derive(Default)]
@@ -285,7 +244,7 @@ impl<'de> serde::Deserialize<'de> for StrengthBody {
             fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<StrengthBody, M::Error> {
                 let mut body = StrengthBody::default();
                 while let Some(key) = map.next_key::<String>()? {
-                    match crate::guests_input::fold(&key).as_str() {
+                    match key.as_str() {
                         "slug" => {
                             if let Some(v) = map.next_value::<Option<String>>()? {
                                 body.slug = v;
@@ -314,18 +273,8 @@ impl<'de> serde::Deserialize<'de> for StrengthBody {
     }
 }
 
-/// `[]int64`: `null` is empty, a `null` element is zero, a non-array is a decode error.
+#[derive(serde::Deserialize)]
 struct Ids(Vec<i64>);
-impl<'de> serde::Deserialize<'de> for Ids {
-    fn deserialize<D: serde::Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
-        let list = Option::<Vec<Option<i64>>>::deserialize(decoder)?;
-        Ok(Ids(list
-            .unwrap_or_default()
-            .into_iter()
-            .map(|id| id.unwrap_or(0))
-            .collect()))
-    }
-}
 
 /// Go's `importDoc` as `diff` decodes it: the types of every declared field are checked.
 #[derive(Default)]
@@ -348,7 +297,7 @@ impl<'de> serde::Deserialize<'de> for DocPolicy {
             fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<DocPolicy, M::Error> {
                 let mut body = DocPolicy::default();
                 while let Some(key) = map.next_key::<String>()? {
-                    match crate::guests_input::fold(&key).as_str() {
+                    match key.as_str() {
                         "name" => {
                             if let Some(v) = map.next_value::<Option<String>>()? {
                                 body.name = v;
@@ -411,11 +360,11 @@ impl<'de> serde::Deserialize<'de> for Doc {
             fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Doc, M::Error> {
                 let mut body = Doc::default();
                 while let Some(key) = map.next_key::<String>()? {
-                    match crate::guests_input::fold(&key).as_str() {
-                        "schemaversion" => {
+                    match key.as_str() {
+                        "schemaVersion" => {
                             let _ = map.next_value::<Option<i64>>()?;
                         }
-                        "generatedby" => {
+                        "generatedBy" => {
                             let _ = map.next_value::<Option<String>>()?;
                         }
                         "policies" => {
@@ -502,17 +451,17 @@ pub(crate) async fn serve(what: More, r: &mut Request<Body>, x: &Ctx<'_>) -> Res
             let update = what == LocationUpdate;
             let id = if update {
                 let Some(id) = path_id(5) else {
-                    return x.bare(400, "invalid location ID");
+                    return x.c.problem(400, "invalid location ID", x.id);
                 };
                 id
             } else {
                 0
             };
             let Ok(body) = first::<LocationBody>(r, 1 << 16).await else {
-                return x.bare(400, "invalid JSON");
+                return x.c.problem(400, "invalid JSON", x.id);
             };
             if body.name.is_empty() {
-                return x.bare(400, "name is required");
+                return x.c.problem(400, "name is required", x.id);
             }
             let (cidrs, countries) = (some_ids(body.cidrs.0), some_ids(body.countries.0));
             let location = ca::locations::Location {
@@ -530,7 +479,7 @@ pub(crate) async fn serve(what: More, r: &mut Request<Body>, x: &Ctx<'_>) -> Res
         }
         LocationDelete => {
             let Some(id) = path_id(5) else {
-                return x.bare(400, "invalid location ID");
+                return x.c.problem(400, "invalid location ID", x.id);
             };
             match ca::locations::soft_delete(factory, admin, ip, id, operation).await {
                 CommandOutcome::Committed(()) => x.no_content(),
@@ -540,7 +489,7 @@ pub(crate) async fn serve(what: More, r: &mut Request<Body>, x: &Ctx<'_>) -> Res
         }
         LocationRestore => {
             let Some(id) = path_id(5) else {
-                return x.bare(400, "invalid location ID");
+                return x.c.problem(400, "invalid location ID", x.id);
             };
             match ca::locations::restore(factory, admin, ip, id, operation).await {
                 CommandOutcome::Committed(id) => x.json(ca::done(format!("{{\"id\":{id}}}")), 200),
@@ -556,21 +505,21 @@ pub(crate) async fn serve(what: More, r: &mut Request<Body>, x: &Ctx<'_>) -> Res
             let update = what == StrengthUpdate;
             let id = if update {
                 let Some(id) = path_id(5) else {
-                    return x.bare(400, "invalid strength ID");
+                    return x.c.problem(400, "invalid strength ID", x.id);
                 };
                 id
             } else {
                 0
             };
             let Ok(body) = first::<StrengthBody>(r, 1 << 16).await else {
-                return x.bare(400, "invalid JSON");
+                return x.c.problem(400, "invalid JSON", x.id);
             };
             if !update {
                 if body.slug.is_empty() {
-                    return x.bare(400, "slug is required");
+                    return x.c.problem(400, "slug is required", x.id);
                 }
                 if body.name.is_empty() {
-                    return x.bare(400, "name is required");
+                    return x.c.problem(400, "name is required", x.id);
                 }
             }
             let strength = ca::strengths::Strength {
@@ -587,7 +536,7 @@ pub(crate) async fn serve(what: More, r: &mut Request<Body>, x: &Ctx<'_>) -> Res
         }
         StrengthDelete => {
             let Some(id) = path_id(5) else {
-                return x.bare(400, "invalid strength ID");
+                return x.c.problem(400, "invalid strength ID", x.id);
             };
             match ca::strengths::delete(factory, admin, ip, id, operation).await {
                 CommandOutcome::Committed(()) => x.no_content(),
@@ -612,11 +561,13 @@ pub(crate) async fn serve(what: More, r: &mut Request<Body>, x: &Ctx<'_>) -> Res
             Err(_) => x.database(),
         },
         BreakGlassSet => {
-            let Ok(ids) = first::<Ids>(r, 1 << 16).await else {
-                return x.bare(400, "invalid JSON: expected array of user IDs");
+            let Ok(ids) = setjoin_http_wire::input::read_json_body::<Ids>(r, 1 << 16).await else {
+                return x
+                    .c
+                    .problem(400, "invalid JSON: expected array of user IDs", x.id);
             };
             if ids.0.is_empty() {
-                return x.bare(400, "at least one user ID required");
+                return x.c.problem(400, "at least one user ID required", x.id);
             }
             match ca::console::set_break_glass(factory, admin, ip, &ids.0, operation).await {
                 CommandOutcome::Committed(()) => x.no_content(),
@@ -633,7 +584,7 @@ pub(crate) async fn serve(what: More, r: &mut Request<Body>, x: &Ctx<'_>) -> Res
                 .parse::<i64>()
                 .ok();
             if corr.is_empty() && user.is_none() {
-                return x.bare(400, "user_id or correlation_id required");
+                return x.c.problem(400, "user_id or correlation_id required", x.id);
             }
             // A correlation-id lookup spans every user: org-wide grant; a user lookup: reach.
             if !corr.is_empty() {
@@ -644,7 +595,11 @@ pub(crate) async fn serve(what: More, r: &mut Request<Body>, x: &Ctx<'_>) -> Res
                 match ca::policies::user_in_reach(factory, admin, user).await {
                     Ok(true) => {}
                     Ok(false) => {
-                        return x.bare(403, "target user is outside your administrative scope")
+                        return x.c.problem(
+                            403,
+                            "target user is outside your administrative scope",
+                            x.id,
+                        )
                     }
                     Err(_) => return x.database(),
                 }
@@ -664,12 +619,16 @@ pub(crate) async fn serve(what: More, r: &mut Request<Body>, x: &Ctx<'_>) -> Res
         }
         SessionRevoke => {
             let Some(target) = path_id(5) else {
-                return x.bare(400, "invalid user id");
+                return x.c.problem(400, "invalid user id", x.id);
             };
             match ca::console::can_reach(factory, admin, target).await {
                 Err(_) => return x.database(),
                 Ok(false) => {
-                    return x.bare(403, "target user is outside your administrative scope");
+                    return x.c.problem(
+                        403,
+                        "target user is outside your administrative scope",
+                        x.id,
+                    );
                 }
                 Ok(true) => {}
             }
@@ -692,7 +651,7 @@ pub(crate) async fn serve(what: More, r: &mut Request<Body>, x: &Ctx<'_>) -> Res
         TemplateInstantiate => {
             let slug = seg(5);
             if slug.is_empty() {
-                return x.bare(400, "slug is required");
+                return x.c.problem(400, "slug is required", x.id);
             }
             if let Some(refused) = org_wide_only(x, false).await {
                 return refused;
@@ -701,7 +660,7 @@ pub(crate) async fn serve(what: More, r: &mut Request<Body>, x: &Ctx<'_>) -> Res
                 CommandOutcome::Committed(id) => {
                     match ca::console::instantiated(factory, admin, id).await {
                         Ok(body) => x.raw(body, 201),
-                        Err(_) => x.bare(500, "policy created but read failed"),
+                        Err(_) => x.c.problem(500, "policy created but read failed", x.id),
                     }
                 }
                 CommandOutcome::RolledBack(e) => x.failed(project_rejection(&e)),
@@ -713,13 +672,13 @@ pub(crate) async fn serve(what: More, r: &mut Request<Body>, x: &Ctx<'_>) -> Res
             let corr = query(r.uri(), "correlation_id").unwrap_or_default();
             let since = query(r.uri(), "since").unwrap_or_default();
             if user.is_empty() && corr.is_empty() {
-                return x.bare(400, "user or correlation_id is required");
+                return x.c.problem(400, "user or correlation_id is required", x.id);
             }
             let seconds = match since.as_str() {
                 "" | "7d" => 7 * 86400,
                 "24h" => 86400,
                 "30d" => 30 * 86400,
-                _ => return x.bare(400, "since must be one of: 24h, 7d, 30d"),
+                _ => return x.c.problem(400, "since must be one of: 24h, 7d, 30d", x.id),
             };
             match ca::console::why(factory, admin, &user, &corr, seconds).await {
                 Ok(ca::console::Why::NotFound) => x.json(ca::done("{\"found\":false}".into()), 404),
@@ -729,7 +688,7 @@ pub(crate) async fn serve(what: More, r: &mut Request<Body>, x: &Ctx<'_>) -> Res
         }
         Impact => {
             let Some(policy) = path_id(5) else {
-                return x.bare(400, "invalid policy ID");
+                return x.c.problem(400, "invalid policy ID", x.id);
             };
             let window = query(r.uri(), "window")
                 .filter(|w| !w.is_empty())
@@ -746,7 +705,7 @@ pub(crate) async fn serve(what: More, r: &mut Request<Body>, x: &Ctx<'_>) -> Res
                 Err(e) => {
                     // 22023 (bad window or list) is a 400 whose detail is the generic text.
                     if e.sqlstate.as_deref() == Some("22023") {
-                        x.bare(400, "request failed")
+                        x.c.problem(400, "request failed", x.id)
                     } else {
                         x.failed(project(&e))
                     }
@@ -771,8 +730,9 @@ pub(crate) async fn serve(what: More, r: &mut Request<Body>, x: &Ctx<'_>) -> Res
             }
         }
         Import => {
-            let Ok(document) = first::<Whole>(r, 4 << 20).await else {
-                return x.bare(400, "invalid JSON");
+            let Ok(document) = setjoin_http_wire::input::read_json_body::<Whole>(r, 4 << 20).await
+            else {
+                return x.c.problem(400, "invalid JSON", x.id);
             };
             if let Some(refused) = org_wide_only(x, false).await {
                 return refused;
@@ -788,7 +748,7 @@ pub(crate) async fn serve(what: More, r: &mut Request<Body>, x: &Ctx<'_>) -> Res
         }
         Diff => {
             let Ok(doc) = first::<Doc>(r, 4 << 20).await else {
-                return x.bare(400, "invalid JSON");
+                return x.c.problem(400, "invalid JSON", x.id);
             };
             if let Some(refused) = org_wide_only(x, true).await {
                 return refused;
@@ -822,11 +782,11 @@ pub(crate) async fn serve(what: More, r: &mut Request<Body>, x: &Ctx<'_>) -> Res
         }
         RiskReset => {
             let Some(user) = path_id(4) else {
-                return x.bare(400, "invalid user id");
+                return x.c.problem(400, "invalid user id", x.id);
             };
             match ca::risk::reset(factory, admin, ip, user, operation).await {
                 CommandOutcome::Committed(true) => x.no_content(),
-                CommandOutcome::Committed(false) => x.bare(404, "user_risk not found"),
+                CommandOutcome::Committed(false) => x.c.problem(404, "user_risk not found", x.id),
                 CommandOutcome::RolledBack(_) => x.database(),
                 CommandOutcome::Unknown { operation } => x.unknown(operation),
             }
@@ -869,7 +829,7 @@ impl<'de> serde::Deserialize<'de> for SimulateBody {
                             }
                         };
                     }
-                    match crate::guests_input::fold(&key).as_str() {
+                    match key.as_str() {
                         "from_signin" => b.from_signin = map.next_value()?,
                         "user_id" => b.user_id = map.next_value()?,
                         "is_guest" => b.is_guest = map.next_value()?,
@@ -899,16 +859,20 @@ async fn simulate(r: &mut Request<Body>, x: &Ctx<'_>) -> Response<Body> {
     };
     use setjoin_pg::Type;
     let Ok(b) = first::<SimulateBody>(r, 1 << 16).await else {
-        return x.bare(400, "invalid JSON");
+        return x.c.problem(400, "invalid JSON", x.id);
     };
     let mut c = Context::default();
     if let Some(id) = b.from_signin {
         let rows=x.exec.run_public_read_pipelined("SELECT user_id,host(source_ip),protocol,client_type,country FROM ca_signin_log WHERE id=$1",&[(&id,Type::INT8)]).await;
         let Ok(rows) = rows else {
-            return x.bare(400, "from_signin: row not found or invalid");
+            return x
+                .c
+                .problem(400, "from_signin: row not found or invalid", x.id);
         };
         let Some(row) = rows.first() else {
-            return x.bare(400, "from_signin: row not found or invalid");
+            return x
+                .c
+                .problem(400, "from_signin: row not found or invalid", x.id);
         };
         c.user_id = row.get::<_, Option<i64>>(0).unwrap_or(0);
         c.source_ip = row.get::<_, Option<String>>(1).unwrap_or_default();
@@ -994,7 +958,7 @@ async fn simulate(r: &mut Request<Body>, x: &Ctx<'_>) -> Response<Body> {
 async fn org_wide_only(x: &Ctx<'_>, read: bool) -> Option<Response<Body>> {
     match ca::policies::org_wide(x.factory, x.admin, read).await {
         Ok(true) => None,
-        Ok(false) => Some(x.bare(403, "organization-wide access.policy grant required")),
+        Ok(false) => Some(x.c.problem(403, "organization-wide access.policy grant required", x.id)),
         Err(_) => Some(x.database()),
     }
 }

@@ -333,7 +333,6 @@ impl<K: KeySource + 'static> HttpPolicyGate for PolicyGateHttpAdapter<K> {
                         hyper::StatusCode::UNAUTHORIZED,
                         crate::problem::Problem::new(401, "Authentication required.").body(),
                         false,
-                        false,
                     )),
                     Ok(false) if requires_session => {
                         Err(unauthorized_challenge(req.headers(), &ctx.identity))
@@ -430,7 +429,6 @@ async fn map_http_gate_denial<K: KeySource + 'static>(
                 hyper::StatusCode::UNAUTHORIZED,
                 crate::problem::Problem::new(401, "Authentication required.").body(),
                 false,
-                false,
             )),
             Ok(false) if requires_session => {
                 Err(unauthorized_challenge(req.headers(), &ctx.identity))
@@ -459,7 +457,6 @@ async fn map_http_gate_denial<K: KeySource + 'static>(
                 hyper::StatusCode::FORBIDDEN,
                 crate::problem::Problem::new(403, "Authentication blocked.").body(),
                 false,
-                false,
             ))
         }
         GateDenial::TlsRequired => Err(policy_response(
@@ -468,14 +465,12 @@ async fn map_http_gate_denial<K: KeySource + 'static>(
             hyper::StatusCode::FORBIDDEN,
             crate::problem::Problem::new(403, "TLS required.").body(),
             false,
-            false,
         )),
         GateDenial::AuthMethodDisabled(_) => Err(policy_response(
             req,
             ctx,
             hyper::StatusCode::FORBIDDEN,
             crate::problem::Problem::new(403, "Authentication method disabled.").body(),
-            false,
             false,
         )),
         GateDenial::GuestNotFound | GateDenial::AgentAccessDisabled | GateDenial::GuestRefused => {
@@ -506,7 +501,6 @@ async fn map_http_gate_denial<K: KeySource + 'static>(
             hyper::StatusCode::UNAUTHORIZED,
             crate::problem::runtime_binding(),
             false,
-            false,
         )),
         GateDenial::SignInFrequencyExpired => Err(deny_gate(
             req,
@@ -525,33 +519,32 @@ async fn map_http_gate_denial<K: KeySource + 'static>(
             false,
         )),
         GateDenial::DeviceRevoked => {
-            let body = format!(
-                "{{\"detail\":{},\"status\":403,\"title\":\"Forbidden\"}}\n",
-                crate::problem::go_string(
-                    "This device's access has been revoked. Contact your administrator."
-                )
-            );
+            let body = crate::problem::Problem::new(
+                403,
+                "This device's access has been revoked. Contact your administrator.",
+            )
+            .body();
             Err(policy_response(
                 req,
                 ctx,
                 hyper::StatusCode::FORBIDDEN,
                 body,
                 false,
-                true,
             ))
         }
         GateDenial::DeviceLockdown => {
-            let body = format!(
-                "{{\"code\":\"BZ095\",\"detail\":{},\"status\":403,\"title\":\"Forbidden\"}}\n",
-                crate::problem::go_string("device not enrolled — contact your administrator")
-            );
+            let body = crate::problem::Problem::new(
+                403,
+                "device not enrolled — contact your administrator",
+            )
+            .code("BZ095")
+            .body();
             Err(policy_response(
                 req,
                 ctx,
                 hyper::StatusCode::FORBIDDEN,
                 body,
                 false,
-                true,
             ))
         }
         GateDenial::PolicyBlocked {
@@ -564,7 +557,6 @@ async fn map_http_gate_denial<K: KeySource + 'static>(
             ctx,
             hyper::StatusCode::FORBIDDEN,
             crate::problem::runtime_block(&reason, &remediation, terms_id),
-            false,
             false,
         )),
         GateDenial::StepUpRequired { reason, .. } => Err(deny_gate(
@@ -585,7 +577,6 @@ async fn map_http_gate_denial<K: KeySource + 'static>(
             )
             .kind("https://setjoin.com/errors/forbidden")
             .body(),
-            false,
             false,
         )),
         GateDenial::MailboxBlocked => Err(problem(
@@ -646,22 +637,13 @@ pub(crate) fn policy_response(
     status: hyper::StatusCode,
     body: String,
     reauth: bool,
-    json: bool,
 ) -> Response<Body> {
     let id = crate::jmap::reply::request_id(
         r.headers().get("x-request-id"),
         crate::jmap::random().unwrap_or([0; 16]),
     );
-    let mut response = crate::jmap::reply::response(body, c.identity.proto, id);
-    *response.status_mut() = status;
-    response.headers_mut().insert(
-        "content-type",
-        header::HeaderValue::from_static(if json {
-            "application/json"
-        } else {
-            "application/problem+json"
-        }),
-    );
+    let mut response =
+        setjoin_http_wire::response::problem_response(body, status, None, c.identity.proto, &id);
     if reauth {
         response.headers_mut().insert(
             "www-authenticate",
@@ -685,7 +667,6 @@ fn deny_gate(
         status,
         crate::problem::middleware(status.as_u16(), title, detail),
         reauth,
-        false,
     )
 }
 
@@ -695,7 +676,6 @@ fn unavailable_gate(r: &Request<Body>, c: &RequestContext) -> Response<Body> {
         c,
         hyper::StatusCode::SERVICE_UNAVAILABLE,
         crate::problem::Problem::new(503, "Runtime access verification unavailable.").body(),
-        false,
         false,
     )
 }

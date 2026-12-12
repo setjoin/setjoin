@@ -6,6 +6,16 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
+// The v1 artifact format authenticates the byte representation as AAD and
+// signs the receipt. Changing this encoding invalidates existing artifacts.
+fn artifact_json_v1(json: &str) -> String {
+    json.replace('&', "\\u0026")
+        .replace('<', "\\u003c")
+        .replace('>', "\\u003e")
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029")
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Profile {
     Standard,
@@ -131,7 +141,7 @@ pub fn seal(
     {
         return Err(SealError);
     }
-    let aad = super::go_escape(&serde_json::to_string(&binding).map_err(|_| SealError)?);
+    let aad = artifact_json_v1(&serde_json::to_string(&binding).map_err(|_| SealError)?);
     let mut dek = Zeroizing::new(vec![0u8; profile.key_len()]);
     ring::rand::SystemRandom::new()
         .fill(dek.as_mut_slice())
@@ -152,7 +162,7 @@ pub fn seal(
         ciphertext: STANDARD_NO_PAD.encode(&ciphertext),
     };
     Ok(Sealed {
-        bytes: super::go_escape(&serde_json::to_string(&envelope).map_err(|_| SealError)?)
+        bytes: artifact_json_v1(&serde_json::to_string(&envelope).map_err(|_| SealError)?)
             .into_bytes(),
         ciphertext_size: ciphertext.len() as i64,
         nonce: ciphertext[13..25].to_vec(),
@@ -243,9 +253,9 @@ impl ReceiptSigner {
             issued_at,
             disposition: s.disposition,
         };
-        let canonical = super::go_escape(&serde_json::to_string(&claims).map_err(|_| SealError)?);
+        let canonical = artifact_json_v1(&serde_json::to_string(&claims).map_err(|_| SealError)?);
         claims.receipt_id = format!("{:x}", Sha256::digest(canonical.as_bytes()));
-        let canonical = super::go_escape(&serde_json::to_string(&claims).map_err(|_| SealError)?);
+        let canonical = artifact_json_v1(&serde_json::to_string(&claims).map_err(|_| SealError)?);
         let signature = self.key.sign(canonical.as_bytes()).as_ref().to_vec();
         let receipt = Receipt {
             claims,
@@ -253,7 +263,7 @@ impl ReceiptSigner {
             signature: base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&signature),
         };
         Ok(SignedReceipt {
-            bytes: super::go_escape(&serde_json::to_string(&receipt).map_err(|_| SealError)?),
+            bytes: artifact_json_v1(&serde_json::to_string(&receipt).map_err(|_| SealError)?),
             signature,
             key_id: self.key_id.clone(),
         })

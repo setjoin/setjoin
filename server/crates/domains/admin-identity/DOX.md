@@ -1,9 +1,9 @@
 # Admin identity (F01, #277)
 
 `setjoin-admin-identity` depends only on foundation crates. The gateway adapter
-`crates/admin-adapters/src/admin_identity.rs` translates HTTP; decoding follows Go's
-`json.NewDecoder(...).Decode` (`admin_identity_input.rs`: first value only,
-case-folded keys, `null` keeps zero values, unknown keys ignored). Later F01
+`crates/admin-adapters/src/admin_identity.rs` binds typed requests to the domain.
+Accept one bounded object with exact field names. Reject duplicate keys,
+unknown properties on closed requests and nulls in required values. Later F01
 slices add their own modules to this crate; no other family crate is a dependency.
 
 ## Slice map (all 116 F01 inventory entries, exactly one slice each)
@@ -162,8 +162,8 @@ activate, deactivate) need only a verified token and always act as the token's u
 `GET /admin/me/roles` filters `ara.user_id` by that user (R1). The two policy routes need live
 `roles.manage` (audited bare 403) and, like Go, have no tenant filter (a domain-scoped
 `roles.manage` holder reads and writes any role's policy; goldens `*-foreign`).
-Edge order as Go: id (`invalid role id`), JSON capped at 4096 bytes (only the first value is
-read, `body` macro: folded keys, null keeps zero), positive minutes, then the database.
+Check the role ID, parse one object up to 4096 bytes, validate positive
+minutes and then call the database.
 Reducer errors BZ104/BZ105 answer Go's classified 400; any other failure is `database error`.
 `activatedUntil` is rendered in UTC with Go's trimmed fractions; `tokenRefreshRequired` only
 when the signed token is not an admin token.
@@ -395,3 +395,12 @@ Tests: `bins/setjoind/tests/secfix4.rs` (refused foreign / allowed own / allowed
 re-baselined goldens under `tests/conformance/admin-identity/security/`. Mutants:
 `scripts/dev/test-secfix4-mutants.py` (feature `oracle-mutants`, env `SETJOIN_SECFIX3_MUTANT`,
 reducer mutants reload a bug-restored reducer into the disposable DB).
+
+## Group mapping replacement (#760)
+
+A provider replacement requires an unscoped identity administrator. The
+1 MiB input must be a complete JSON list of objects with `idp_group` and
+optional `distribution_group_id`, `admin_role` and `department_id`. Only `[]`
+clears the list. Reject null, positional rows, duplicate keys, aliases and
+extra fields before invoking the reducer. The existing role, department
+and distribution-group checks still apply.

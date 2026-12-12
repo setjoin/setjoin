@@ -61,13 +61,11 @@ impl<'de> serde::Deserialize<'de> for Profile {
             fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Profile, M::Error> {
                 let mut body = Profile::default();
                 while let Some(key) = map.next_key::<String>()? {
-                    let folded = fold(&key);
-                    if let Some(index) = BOOLS.iter().position(|s| s.to_ascii_lowercase() == folded)
-                    {
+                    if let Some(index) = BOOLS.iter().position(|s| *s == key) {
                         body.booleans[index] = map.next_value()?;
                     } else {
-                        match folded.as_str() {
-                            "hostdomainid" => {
+                        match key.as_str() {
+                            "hostDomainId" => {
                                 if let Some(value) = map.next_value::<Option<i64>>()? {
                                     body.host = value;
                                 }
@@ -77,7 +75,7 @@ impl<'de> serde::Deserialize<'de> for Profile {
                                     body.name = value;
                                 }
                             }
-                            "defaultexpirydays" => body.days = Some(map.next_value()?),
+                            "defaultExpiryDays" => body.days = Some(map.next_value()?),
                             "apps" => body.apps = Some(map.next_value()?),
                             _ => return Err(serde::de::Error::custom("unknown field")),
                         }
@@ -89,7 +87,6 @@ impl<'de> serde::Deserialize<'de> for Profile {
         decoder.deserialize_any(Fields)
     }
 }
-pub use setjoin_http_wire::input::fold;
 pub use setjoin_http_wire::input::read_json_body as read;
 
 #[derive(Default)]
@@ -111,7 +108,7 @@ impl<'de> serde::Deserialize<'de> for Expires {
             fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Expires, M::Error> {
                 let mut body = Expires::default();
                 while let Some(key) = map.next_key::<String>()? {
-                    if fold(&key) != "expiresat" {
+                    if key != "expiresAt" {
                         return Err(serde::de::Error::custom("unknown field"));
                     }
                     if let Some(value) = map.next_value::<Option<String>>()? {
@@ -163,7 +160,7 @@ impl<'de> serde::Deserialize<'de> for Assignment {
             fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Assignment, M::Error> {
                 let mut body = Assignment::default();
                 while let Some(key) = map.next_key::<String>()? {
-                    if fold(&key) != "profileid" {
+                    if key != "profileId" {
                         return Err(serde::de::Error::custom("unknown field"));
                     }
                     body.value = Some(map.next_value()?);
@@ -193,7 +190,7 @@ impl<'de> serde::Deserialize<'de> for Sponsor {
             fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Sponsor, M::Error> {
                 let mut body = Sponsor::default();
                 while let Some(key) = map.next_key::<String>()? {
-                    if fold(&key) != "sponsoruserid" {
+                    if key != "sponsorUserId" {
                         return Err(serde::de::Error::custom("unknown field"));
                     }
                     if let Some(value) = map.next_value::<Option<i64>>()? {
@@ -225,7 +222,7 @@ impl<'de> serde::Deserialize<'de> for Domain {
             fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Domain, M::Error> {
                 let mut body = Domain::default();
                 while let Some(key) = map.next_key::<String>()? {
-                    if fold(&key) != "domain" {
+                    if key != "domain" {
                         return Err(serde::de::Error::custom("unknown field"));
                     }
                     if let Some(value) = map.next_value::<Option<String>>()? {
@@ -238,7 +235,7 @@ impl<'de> serde::Deserialize<'de> for Domain {
         decoder.deserialize_any(Fields)
     }
 }
-pub use setjoin_http_wire::input::{domain, lower};
+pub use setjoin_http_wire::input::domain;
 #[derive(Default)]
 pub struct Revoke {
     pub value: String,
@@ -257,7 +254,7 @@ impl<'de> serde::Deserialize<'de> for Revoke {
             fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Revoke, M::Error> {
                 let mut body = Revoke::default();
                 while let Some(key) = map.next_key::<String>()? {
-                    if fold(&key) != "expectedinviteid" {
+                    if key != "expectedinviteid" {
                         return Err(serde::de::Error::custom("unknown field"));
                     }
                     if let Some(value) = map.next_value::<Option<String>>()? {
@@ -289,8 +286,8 @@ impl<'de> serde::Deserialize<'de> for Submission {
             fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Submission, M::Error> {
                 let mut body = Submission::default();
                 while let Some(key) = map.next_key::<String>()? {
-                    match fold(&key).as_str() {
-                        "invitedemail" => {
+                    match key.as_str() {
+                        "invitedEmail" => {
                             if let Some(v) = map.next_value::<Option<String>>()? {
                                 body.email = v
                             }
@@ -386,19 +383,19 @@ impl<'de> serde::Deserialize<'de> for Invite {
             fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Invite, M::Error> {
                 let mut body = Invite::default();
                 while let Some(key) = map.next_key::<String>()? {
-                    match fold(&key).as_str() {
+                    match key.as_str() {
                         "email" => {
                             if let Some(v) = map.next_value::<Option<String>>()? {
                                 body.email = v
                             }
                         }
-                        "displayname" => {
+                        "displayName" => {
                             if let Some(v) = map.next_value::<Option<String>>()? {
                                 body.name = v
                             }
                         }
-                        "profileid" => body.profile = map.next_value()?,
-                        "expiresat" => {
+                        "profileId" => body.profile = map.next_value()?,
+                        "expiresAt" => {
                             body.expires = map
                                 .next_value::<Option<String>>()?
                                 .map(|v| timestamp(&v))
@@ -417,8 +414,6 @@ impl<'de> serde::Deserialize<'de> for Invite {
 
 /// encoding/json replaces each malformed UTF-8 byte and unpaired UTF-16 escape.
 /// Syntax errors still reach the strict JSON decoder unchanged.
-pub use setjoin_http_wire::go_utf8;
-pub use setjoin_http_wire::input::go_json_bytes;
 
 #[derive(Default)]
 pub struct Reinvite {
@@ -438,7 +433,7 @@ impl<'de> serde::Deserialize<'de> for Reinvite {
             fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Reinvite, M::Error> {
                 let mut body = Reinvite::default();
                 while let Some(key) = map.next_key::<String>()? {
-                    if fold(&key) != "expiresat" {
+                    if key != "expiresAt" {
                         return Err(serde::de::Error::custom("unknown field"));
                     }
                     body.value = map

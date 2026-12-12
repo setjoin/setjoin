@@ -373,7 +373,8 @@ async fn archive(
         let mut scheduled_count = 0;
         while let Some(row) = scheduled.try_next().await.map_err(|e| e.message)? {
             let raw = setjoin_compliance::chat_export::scheduled_line(&row, channel.channel_id)?;
-            let raw = crate::jmap::reply::go_compact(&raw).ok_or("invalid scheduled line")? + "\n";
+            let raw =
+                crate::jmap::reply::compact_json(&raw).ok_or("invalid scheduled line")? + "\n";
             messages
                 .write_all(raw.as_bytes())
                 .await
@@ -454,7 +455,7 @@ async fn archive(
         federated_rooms: rooms,
     };
     let bytes = serde_json::to_string(&manifest).map_err(|e| e.to_string())?;
-    let bytes = crate::jmap::reply::go_compact(&bytes).ok_or("invalid manifest")? + "\n";
+    let bytes = crate::jmap::reply::compact_json(&bytes).ok_or("invalid manifest")? + "\n";
     let mut entry = zip
         .write_entry_stream(ZipEntryBuilder::new(
             "manifest.json".into(),

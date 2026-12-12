@@ -1,5 +1,5 @@
 //! F07 offline governance; admin mounts at /api, user mounts at /offline.
-use crate::mailboxes::{bare, segment, segment_path, unknown_outcome};
+use crate::mailboxes::{segment, segment_path, unknown_outcome};
 use crate::{Body, BoxFuture, Intercept, RequestContext};
 use hyper::{Method, Request, Response};
 use setjoin_authz::token::KeySource;
@@ -158,12 +158,12 @@ pub(crate) fn classified(
         "https://setjoin.com/problems/reducer/{}",
         code.to_ascii_lowercase()
     );
-    let mut p = crate::problem::Problem::new(status, detail);
-    p.kind = &kind;
-    p.code = Some(code);
-    p.retryable = Some(false);
-    p.remediation = Some(remediation);
-    p.instance = path;
+    let p = crate::problem::Problem::new(status, detail)
+        .kind(&kind)
+        .code(code)
+        .retryable(false)
+        .remediation(remediation)
+        .instance(path);
     Some(crate::mailboxes::render(p, Some("en"), c, id))
 }
 impl<K: KeySource + 'static> Intercept for OfflineRoute<K> {
@@ -198,12 +198,12 @@ impl<K: KeySource + 'static> Intercept for OfflineRoute<K> {
                 Err(refusal) => return crate::deny::answer(refusal, r, &c).await,
             };
             let Some(operation) = crate::jmap::random() else {
-                return bare(503, "service unavailable", &c, "");
+                return c.problem(503, "service unavailable", "");
             };
             let id = crate::jmap::reply::request_id(r.headers().get("x-request-id"), operation);
             let client_ip = c.identity.client_ip.to_string();
             let Ok(user) = factory.mint_user_from_authorized(&auth, &client_ip).await else {
-                return bare(500, "database error", &c, &id);
+                return c.problem(500, "database error", &id);
             };
             let actor = auth.context();
             let admin_proof = if !matches!(what, Action::Size | Action::Ack) {
@@ -232,7 +232,7 @@ impl<K: KeySource + 'static> Intercept for OfflineRoute<K> {
                         operation,
                     )
                     .await;
-                    return bare(403, "Forbidden", &c, &id);
+                    return c.problem(403, "Forbidden", &id);
                 };
                 Some(proof)
             } else {
@@ -273,13 +273,13 @@ impl<K: KeySource + 'static> Intercept for OfflineRoute<K> {
                 }
                 Action::Policy => {
                     let Ok(policy) = segment(&path, 5).parse::<i64>() else {
-                        return bare(400, "invalid id", &c, &id);
+                        return c.problem(400, "invalid id", &id);
                     };
                     match offline::policy(&factory, admin_proof.as_ref().expect("admin"), policy)
                         .await
                     {
                         Ok(Some(body)) => Ok(body),
-                        Ok(None) => return bare(404, "policy not found", &c, &id),
+                        Ok(None) => return c.problem(404, "policy not found", &id),
                         Err(e) => Err(e),
                     }
                 }
@@ -287,14 +287,13 @@ impl<K: KeySource + 'static> Intercept for OfflineRoute<K> {
                     let target = match segment(&path, 5).parse::<i64>() {
                         Ok(n) => n,
                         Err(_) => {
-                            return bare(
+                            return c.problem(
                                 400,
                                 if name == "wipe" {
                                     "invalid device id"
                                 } else {
                                     "invalid id"
                                 },
-                                &c,
                                 &id,
                             )
                         }
@@ -320,13 +319,13 @@ impl<K: KeySource + 'static> Intercept for OfflineRoute<K> {
                             if name == "wipe" {
                                 if let Rejection::Statement(e) | Rejection::Body(e) = &e {
                                     if e.sqlstate.as_deref() == Some("BZ100") {
-                                        return bare(409, &e.message, &c, &id);
+                                        return c.problem(409, &e.message, &id);
                                     }
                                 }
-                                return bare(500, "wipe failed", &c, &id);
+                                return c.problem(500, "wipe failed", &id);
                             }
                             return classified(&e, &c, &id, &segment_path(&path))
-                                .unwrap_or_else(|| bare(500, "device action failed", &c, &id));
+                                .unwrap_or_else(|| c.problem(500, "device action failed", &id));
                         }
                         CommandOutcome::Unknown { operation } => {
                             return unknown_outcome(operation, &c, &id)
@@ -356,15 +355,15 @@ impl<K: KeySource + 'static> Intercept for OfflineRoute<K> {
                     }
                 }
                 Action::Ack => {
-                    let Some(bytes) = read_body(&mut r, usize::MAX).await else {
-                        return bare(400, "device_id required", &c, &id);
+                    let Some(bytes) = read_body(&mut r, 1 << 20).await else {
+                        return c.problem(400, "device_id required", &id);
                     };
                     let payload = match offline::ack_input(&bytes) {
                         Ok(v) => v,
-                        Err(_) => return bare(400, "device_id required", &c, &id),
+                        Err(_) => return c.problem(400, "device_id required", &id),
                     };
                     if actor.mailbox_id() == 0 {
-                        return bare(404, "mailbox not found", &c, &id);
+                        return c.problem(404, "mailbox not found", &id);
                     }
                     match offline::command(
                         &factory,
@@ -385,7 +384,7 @@ impl<K: KeySource + 'static> Intercept for OfflineRoute<K> {
                                     return reply(200, "{\"status\":\"ok\"}\n".into());
                                 }
                             }
-                            return bare(500, "ack failed", &c, &id);
+                            return c.problem(500, "ack failed", &id);
                         }
                         CommandOutcome::Unknown { operation } => {
                             return unknown_outcome(operation, &c, &id)
@@ -394,12 +393,12 @@ impl<K: KeySource + 'static> Intercept for OfflineRoute<K> {
                 }
                 Action::Preview => {
                     let Some(bytes) = read_body(&mut r, 16 << 10).await else {
-                        return bare(400, "invalid JSON", &c, &id);
+                        return c.problem(400, "invalid JSON", &id);
                     };
                     let (target, device) = match offline::preview_input(&bytes) {
                         Ok(v) => v,
                         Err(e) => {
-                            return bare(
+                            return c.problem(
                                 400,
                                 if e == "request must contain one JSON object" {
                                     &e
@@ -410,7 +409,6 @@ impl<K: KeySource + 'static> Intercept for OfflineRoute<K> {
                                 } else {
                                     "invalid JSON"
                                 },
-                                &c,
                                 &id,
                             )
                         }
@@ -431,12 +429,12 @@ impl<K: KeySource + 'static> Intercept for OfflineRoute<K> {
                                 &id,
                                 &segment_path(&path),
                             )
-                            .unwrap_or_else(|| bare(500, "preview failed", &c, &id))
+                            .unwrap_or_else(|| c.problem(500, "preview failed", &id))
                         }
                     }
                 }
                 Action::Toggle => {
-                    return bare(410, "offline master switch retired", &c, &id);
+                    return c.problem(410, "offline master switch retired", &id);
                 }
                 Action::Create | Action::Update | Action::Delete => {
                     let target = if matches!(what, Action::Create) {
@@ -444,18 +442,18 @@ impl<K: KeySource + 'static> Intercept for OfflineRoute<K> {
                     } else {
                         match segment(&path, 5).parse::<i64>() {
                             Ok(n) => Some(n),
-                            Err(_) => return bare(400, "invalid id", &c, &id),
+                            Err(_) => return c.problem(400, "invalid id", &id),
                         }
                     };
                     let mut payload = if matches!(what, Action::Delete) {
                         serde_json::json!({})
                     } else {
                         let Some(bytes) = read_body(&mut r, 16 << 10).await else {
-                            return bare(400, "invalid JSON", &c, &id);
+                            return c.problem(400, "invalid JSON", &id);
                         };
                         match offline::policy_input(&bytes) {
                             Ok(v) => v,
-                            Err(_) => return bare(400, "invalid JSON", &c, &id),
+                            Err(_) => return c.problem(400, "invalid JSON", &id),
                         }
                     };
                     payload["id"] = serde_json::json!(target);
@@ -491,7 +489,7 @@ impl<K: KeySource + 'static> Intercept for OfflineRoute<K> {
                         CommandOutcome::RolledBack(e) => {
                             return classified(&e, &c, &id, &segment_path(&path)).unwrap_or_else(
                                 || {
-                                    bare(
+                                    c.problem(
                                         if matches!(what, Action::Delete) {
                                             500
                                         } else {
@@ -502,7 +500,6 @@ impl<K: KeySource + 'static> Intercept for OfflineRoute<K> {
                                         } else {
                                             "failed to save policy"
                                         },
-                                        &c,
                                         &id,
                                     )
                                 },
@@ -516,14 +513,13 @@ impl<K: KeySource + 'static> Intercept for OfflineRoute<K> {
             };
             match result {
                 Ok(body) => reply(200, body),
-                Err(_) => bare(
+                Err(_) => c.problem(
                     500,
                     if matches!(what, Action::Enabled) {
                         "toggle read failed"
                     } else {
                         "database error"
                     },
-                    &c,
                     &id,
                 ),
             }

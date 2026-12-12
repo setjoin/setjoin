@@ -174,10 +174,10 @@ impl<K: KeySource + 'static> Intercept for RetentionAuditRoute<K> {
                 let (Ok(keywords), Ok(kql), Ok(from), Ok(date_from), Ok(date_to), Ok(mailboxes)) = (
                     crate::compliance::scalar::<String>(&fields.0, "keywords"),
                     crate::compliance::scalar::<String>(&fields.0, "kql"),
-                    crate::compliance::scalar::<String>(&fields.0, "fromaddr"),
-                    crate::compliance::scalar::<String>(&fields.0, "datefrom"),
-                    crate::compliance::scalar::<String>(&fields.0, "dateto"),
-                    crate::compliance::pointer::<Vec<Option<i64>>>(&fields.0, "mailboxids"),
+                    crate::compliance::scalar::<String>(&fields.0, "fromAddr"),
+                    crate::compliance::scalar::<String>(&fields.0, "dateFrom"),
+                    crate::compliance::scalar::<String>(&fields.0, "dateTo"),
+                    crate::compliance::pointer::<Vec<Option<i64>>>(&fields.0, "mailboxIds"),
                 ) else {
                     return crate::compliance::problem(400, "invalid request", &c, &id);
                 };
@@ -242,7 +242,9 @@ impl<K: KeySource + 'static> Intercept for RetentionAuditRoute<K> {
                 };
             }
             if r.uri().path() == "/api/admin/audit/csv" {
-                let body = setjoin_compliance::audit::csv(&factory, &admin).await;
+                let Ok(body) = setjoin_compliance::audit::csv(&factory, &admin).await else {
+                    return crate::compliance::problem(500, "audit export failed", &c, &id);
+                };
                 let mut response = crate::compliance::json_response(200, body, &c, id);
                 response.headers_mut().insert(
                     "content-type",
@@ -320,11 +322,9 @@ impl<K: KeySource + 'static> Intercept for RetentionAuditRoute<K> {
                         .await;
                         return crate::compliance::problem(400, "reason_required", &c, &id);
                     }
-                    let Ok(fields) = crate::admin_identity_input::first::<crate::chat::Fields>(
-                        &mut r,
-                        usize::MAX,
-                    )
-                    .await
+                    let Ok(fields) =
+                        crate::admin_identity_input::first::<crate::chat::Fields>(&mut r, 1 << 20)
+                            .await
                     else {
                         return crate::compliance::problem(400, "invalid JSON", &c, &id);
                     };
@@ -332,7 +332,7 @@ impl<K: KeySource + 'static> Intercept for RetentionAuditRoute<K> {
                         crate::compliance::scalar::<String>(&fields.0, "level"),
                         crate::compliance::pointer::<Vec<Option<String>>>(
                             &fields.0,
-                            "reasonrequiredareas",
+                            "reasonRequiredAreas",
                         ),
                         crate::compliance::scalar::<String>(&fields.0, "reason"),
                     ) else {
@@ -402,10 +402,10 @@ impl<K: KeySource + 'static> Intercept for RetentionAuditRoute<K> {
                     };
                     let mut values = Vec::new();
                     for key in [
-                        "messagetracedays",
-                        "mailboxauditlogdays",
-                        "autheventdays",
-                        "webhookdeliverydays",
+                        "messageTraceDays",
+                        "mailboxAuditLogDays",
+                        "authEventDays",
+                        "webhookDeliveryDays",
                     ] {
                         let Ok(value) = crate::compliance::pointer::<i64>(&fields.0, key) else {
                             return request_problem(400, "invalid JSON", &r, &c, &id);
@@ -523,10 +523,10 @@ impl<K: KeySource + 'static> Intercept for RetentionAuditRoute<K> {
                 let (Ok(name), Ok(description), Ok(days), Ok(action), Ok(default), Ok(domain)) = (
                     pointer::<String>(&fields.0, "name"),
                     pointer::<String>(&fields.0, "description"),
-                    pointer::<i64>(&fields.0, "retaindays"),
+                    pointer::<i64>(&fields.0, "retainDays"),
                     pointer::<String>(&fields.0, "action"),
-                    pointer::<bool>(&fields.0, "isdefault"),
-                    pointer::<i64>(&fields.0, "domainid"),
+                    pointer::<bool>(&fields.0, "isDefault"),
+                    pointer::<i64>(&fields.0, "domainId"),
                 ) else {
                     return request_problem(400, "invalid JSON", &r, &c, &id);
                 };
@@ -582,10 +582,10 @@ impl<K: KeySource + 'static> Intercept for RetentionAuditRoute<K> {
                 let (Ok(name), Ok(description), Ok(days), Ok(mut action), Ok(default), Ok(domain)) = (
                     scalar::<String>(&fields.0, "name"),
                     scalar::<String>(&fields.0, "description"),
-                    pointer::<i64>(&fields.0, "retaindays"),
+                    pointer::<i64>(&fields.0, "retainDays"),
                     scalar::<String>(&fields.0, "action"),
-                    scalar::<bool>(&fields.0, "isdefault"),
-                    pointer::<i64>(&fields.0, "domainid"),
+                    scalar::<bool>(&fields.0, "isDefault"),
+                    pointer::<i64>(&fields.0, "domainId"),
                 ) else {
                     return request_problem(400, "invalid JSON", &r, &c, &id);
                 };
@@ -681,11 +681,6 @@ async fn content_fields(r: &mut Request<Body>) -> Result<(crate::chat::Fields, b
         }
     }
     let original = bytes::Bytes::from(bytes);
-    let fixed = crate::guests_input::go_json_bytes(&original);
-    let fields = serde_json::Deserializer::from_slice(&fixed)
-        .into_iter::<crate::chat::Fields>()
-        .next()
-        .ok_or(())?
-        .map_err(|_| ())?;
+    let fields = setjoin_http_wire::input::parse_json(&original).map_err(|_| ())?;
     Ok((fields, original))
 }

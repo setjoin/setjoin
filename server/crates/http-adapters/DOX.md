@@ -5,3 +5,12 @@
 Derive actor and mailbox scope from verified credentials. Retain the host's membership resolver when attaching an administrative worker store. Keep trusted proxy changes behind the configuration publisher. Callers receive a read handle so in-flight connections see reloads. Never grant in-process issuance or construct raw principals here.
 
 Verify listener behavior through `setjoind` integration suites, including `suite_misc`, `suite_serial_mailsec_jmap` and `suite_calendar_mail`. Run the family-isolation guard and the library tests with their assigned database wrappers.
+
+## Request and error contracts (#760)
+
+`RequestContext::problem` passes the listener scheme and request ID to the
+[shared HTTP builder](../http-wire/DOX.md). Use the instance and reducer
+variants for errors with a public resource path or a business error code.
+Do not expose raw database messages. Preserve the method list, authentication
+challenge and operation ID where required. Validate complete JSON and request
+text before mutation and propagate all row, decode and transaction failures.

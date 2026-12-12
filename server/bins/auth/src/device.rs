@@ -5,13 +5,12 @@ use super::{body, finish_response, ingress, status_no_body, AuthServer, Body};
 use http_body_util::BodyExt;
 use hyper::body::Body as _;
 use hyper::{HeaderMap, Method, Request, Response};
-use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{json, Value};
 use setjoin_authz::device::{DeviceRequest, VerifiedDevice};
 use setjoin_identity::device_trust::{self, CheckinError, Event};
 
 /// deviceIDFromBody reads at most this prefix and restores only the prefix.
-const GUARD_PREFIX: usize = 64 << 10;
+const CHECKIN_CAP: usize = 64 << 10;
 /// shared/device.MaxChallengeBodyBytes plus the one byte proving it was exceeded.
 const CHALLENGE_READ: usize = (1 << 20) + 1;
 const WIPE_REASON: &str = "Administrator requested remote wipe";
@@ -59,7 +58,7 @@ impl AuthServer {
         let (parts, incoming) = req.into_parts();
         // verifyBodyHash: an empty read is evidence only for NoBody / Content-Length: 0.
         let provably_empty = incoming.size_hint().exact() == Some(0);
-        let Some(raw) = read_prefix(incoming, CHALLENGE_READ).await else {
+        let Some(raw) = read_body(incoming, CHALLENGE_READ).await else {
             return refused(ROUTE, id, "body-unreadable", head);
         };
         if raw.is_empty() && !provably_empty {
@@ -90,14 +89,14 @@ impl AuthServer {
             json!(device_trust::go_now()),
             policy.wipe_requested
         );
-        cached(setjoin_http_wire::go_escape(&text), version)
+        cached(text, version)
     }
 
     async fn device_checkin(&self, req: Request<Body>) -> Response<Body> {
         const ROUTE: &str = "/device/checkin";
         let uri = request_uri(&req);
         let (parts, incoming) = req.into_parts();
-        let Some(raw) = read_prefix(incoming, GUARD_PREFIX).await else {
+        let Some(raw) = read_body(incoming, CHECKIN_CAP).await else {
             return failure(400, "device_id is required", false);
         };
         let Some(id) = guard_device_id(&raw).filter(|id| *id > 0) else {
@@ -202,17 +201,16 @@ fn request_uri(req: &Request<Body>) -> String {
         .to_owned()
 }
 
-async fn read_prefix(mut incoming: Body, cap: usize) -> Option<Vec<u8>> {
+async fn read_body(mut incoming: Body, cap: usize) -> Option<Vec<u8>> {
     let mut out = Vec::new();
-    while out.len() < cap {
-        let Some(frame) = incoming.frame().await else {
-            break;
-        };
+    while let Some(frame) = incoming.frame().await {
         if let Ok(data) = frame.ok()?.into_data() {
+            if data.len() > cap - out.len() {
+                return None;
+            }
             out.extend_from_slice(&data);
         }
     }
-    out.truncate(cap);
     Some(out)
 }
 
@@ -237,128 +235,51 @@ fn scan_decimal(raw: &str) -> Option<i64> {
     s[..sign + digits].parse().ok()
 }
 
-/// deviceIDFromBody: json.Unmarshal of the prefix into {DeviceID int64}.
+/// Project only the id for proof admission. Full check-in type checks do not
+/// affect the existing proof/nonce ordering.
 fn guard_device_id(raw: &[u8]) -> Option<i64> {
-    if !ingress::exact(&ingress::go_decode_bytes(raw)) {
-        return None;
-    }
     let fields = ingress::typed_fields(raw, &[("device_id", ingress::Field::Integer)]).ok()?;
-    Some(fields.get("device_id").and_then(Value::as_i64).unwrap_or(0))
+    fields.get("device_id").and_then(Value::as_i64)
 }
 
-#[derive(Default)]
 struct Checkin {
     policy_version: i64,
     events: Vec<Event>,
 }
 
-/// Go's Decoder.Decode into CheckinRequest: folded names, unknown fields
-/// skipped unconverted, null scalars keep earlier values, null events is nil,
-/// a null element keeps the reused slot, wrong types fail.
 fn decode_checkin(raw: &[u8]) -> Result<Checkin, serde_json::Error> {
-    struct Top;
-    impl<'de> Visitor<'de> for Top {
-        type Value = Checkin;
-        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-            f.write_str("check-in object or null")
-        }
-        fn visit_unit<E: de::Error>(self) -> Result<Checkin, E> {
-            Ok(Checkin::default())
-        }
-        fn visit_map<M: MapAccess<'de>>(self, mut m: M) -> Result<Checkin, M::Error> {
-            let mut out = Checkin::default();
-            while let Some(key) = m.next_key::<String>()? {
-                match ingress::fold_name(&key).as_str() {
-                    "device_id" => {
-                        m.next_value::<Option<i64>>()?;
-                    }
-                    "policy_version" => {
-                        if let Some(v) = m.next_value::<Option<i64>>()? {
-                            out.policy_version = v;
-                        }
-                    }
-                    "events" => {
-                        let previous = std::mem::take(&mut out.events);
-                        out.events = m.next_value_seed(Events(previous))?;
-                    }
-                    _ => {
-                        m.next_value::<de::IgnoredAny>()?;
-                    }
-                }
-            }
-            Ok(out)
-        }
+    #[derive(Default, serde::Deserialize)]
+    #[serde(default, deny_unknown_fields)]
+    struct Request {
+        #[serde(rename = "device_id")]
+        _device_id: i64,
+        policy_version: i64,
+        events: Vec<CheckinEvent>,
     }
-    let view = ingress::go_decode_bytes(raw);
-    let mut d = serde_json::Deserializer::from_slice(&view);
-    serde::Deserializer::deserialize_any(&mut d, Top)
+    #[derive(Default, serde::Deserialize)]
+    #[serde(default, deny_unknown_fields)]
+    struct CheckinEvent {
+        #[serde(rename = "type")]
+        kind: String,
+        #[serde(rename = "timestamp")]
+        _timestamp: String,
+        data: String,
+    }
+
+    let request: Request = setjoin_http_wire::input::parse_json(raw)?;
+    Ok(Checkin {
+        policy_version: request.policy_version,
+        events: request
+            .events
+            .into_iter()
+            .map(|event| Event {
+                kind: event.kind,
+                data: event.data,
+            })
+            .collect(),
+    })
 }
 
-struct Events(Vec<Event>);
-impl<'de> DeserializeSeed<'de> for Events {
-    type Value = Vec<Event>;
-    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Vec<Event>, D::Error> {
-        struct V(Vec<Event>);
-        impl<'de> Visitor<'de> for V {
-            type Value = Vec<Event>;
-            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-                f.write_str("event array or null")
-            }
-            fn visit_unit<E: de::Error>(self) -> Result<Vec<Event>, E> {
-                Ok(Vec::new())
-            }
-            fn visit_seq<S: SeqAccess<'de>>(self, mut s: S) -> Result<Vec<Event>, S::Error> {
-                let mut out = Vec::new();
-                while let Some(e) =
-                    s.next_element_seed(One(self.0.get(out.len()).cloned().unwrap_or_default()))?
-                {
-                    out.push(e);
-                }
-                Ok(out)
-            }
-        }
-        d.deserialize_any(V(self.0))
-    }
-}
-
-struct One(Event);
-impl<'de> DeserializeSeed<'de> for One {
-    type Value = Event;
-    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Event, D::Error> {
-        struct V(Event);
-        impl<'de> Visitor<'de> for V {
-            type Value = Event;
-            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-                f.write_str("event object or null")
-            }
-            fn visit_unit<E: de::Error>(self) -> Result<Event, E> {
-                Ok(self.0)
-            }
-            fn visit_map<M: MapAccess<'de>>(self, mut m: M) -> Result<Event, M::Error> {
-                let mut event = self.0;
-                while let Some(key) = m.next_key::<String>()? {
-                    let field = ingress::fold_name(&key);
-                    if !matches!(field.as_str(), "type" | "timestamp" | "data") {
-                        m.next_value::<de::IgnoredAny>()?;
-                        continue;
-                    }
-                    let Some(value) = m.next_value::<Option<String>>()? else {
-                        continue;
-                    };
-                    match field.as_str() {
-                        "type" => event.kind = value,
-                        "data" => event.data = value,
-                        _ => {}
-                    }
-                }
-                Ok(event)
-            }
-        }
-        d.deserialize_any(V(self.0))
-    }
-}
-
-/// Header.Get("If-None-Match") == fmt.Sprintf("%d", version), byte-exact.
 fn not_modified(headers: &HeaderMap, version: i64) -> bool {
     headers
         .get("if-none-match")
@@ -403,47 +324,47 @@ mod tests {
         assert_eq!(scan_decimal("9223372036854775808"), None);
     }
     #[test]
-    fn guard_reads_device_id_like_json_unmarshal() {
+    fn guard_requires_one_unambiguous_device_id() {
         assert_eq!(guard_device_id(br#"{"device_id":5}"#), Some(5));
-        assert_eq!(
-            guard_device_id(br#"{"DEVICE_ID":5,"device_id":null}"#),
-            Some(5)
-        );
-        assert_eq!(
-            guard_device_id(br#"{"device_id":7,"device_id":5}"#),
-            Some(5)
-        );
-        assert_eq!(guard_device_id(b"null"), Some(0));
-        assert_eq!(guard_device_id(br#"{"device_id":"5"}"#), None);
-        assert_eq!(guard_device_id(br#"{"device_id":5} {}"#), None);
-        assert_eq!(guard_device_id(b"[5]"), None);
-        assert_eq!(guard_device_id(br#"{"device_id":1.0}"#), None);
-        assert_eq!(guard_device_id(br#"{"device_id":5,"x":1e999}"#), Some(5));
+        for raw in [
+            br#"{"DEVICE_ID":5,"device_id":null}"#.as_slice(),
+            br#"{"device_id":7,"device_id":5}"#,
+            b"null",
+            br#"{"device_id":"5"}"#,
+            br#"{"device_id":5} {}"#,
+            b"[5]",
+            br#"{"device_id":1.0}"#,
+            br#"{"device_id":5,"x":1e999}"#,
+        ] {
+            assert_eq!(guard_device_id(raw), None);
+        }
     }
     #[test]
-    fn checkin_decode_follows_encoding_json() {
-        let c = decode_checkin(br#"{"device_id":1,"Events":[null,{"TYPE":"crash","data":null,"Data":"x"}],"policy_version":7,"POLICY_VERSION":null}"#).unwrap();
+    fn checkin_decodes_exact_event_fields() {
+        let c = decode_checkin(
+            br#"{"device_id":1,"events":[{"type":"crash","data":"x"}],"policy_version":7}"#,
+        )
+        .unwrap();
         assert_eq!(c.policy_version, 7);
         assert_eq!(
             c.events,
-            vec![
-                Event::default(),
-                Event {
-                    kind: "crash".into(),
-                    data: "x".into()
-                }
-            ]
+            vec![Event {
+                kind: "crash".into(),
+                data: "x".into()
+            }]
         );
-        assert!(decode_checkin(br#"{"events":"x"}"#).is_err());
-        assert!(decode_checkin(br#"{"events":[1]}"#).is_err());
-        assert!(decode_checkin(br#"{"events":[{"timestamp":5}]}"#).is_err());
-        assert!(decode_checkin(br#"{"policy_version":"1"}"#).is_err());
-        assert!(
-            decode_checkin(br#"{"events":[{"type":"a"}],"events":null}"#)
-                .unwrap()
-                .events
-                .is_empty()
-        );
+        for raw in [
+            br#"{"events":"x"}"#.as_slice(),
+            br#"{"events":[1]}"#,
+            br#"{"events":[null]}"#,
+            br#"{"events":[{"timestamp":5}]}"#,
+            br#"{"policy_version":"1"}"#,
+            br#"{"events":[{"type":"a"}],"events":null}"#,
+            br#"{"Events":[]}"#,
+            br#"{"events":[{"TYPE":"crash"}]}"#,
+        ] {
+            assert!(decode_checkin(raw).is_err());
+        }
     }
     #[test]
     fn proof_header_precheck_matches_verify_order() {

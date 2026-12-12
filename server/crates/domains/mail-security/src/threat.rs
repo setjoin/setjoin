@@ -93,31 +93,12 @@ impl View {
     }
 }
 
-/// `strings.EqualFold` against an ASCII name: simple Unicode folding maps U+017F to `s` and
-/// U+212A to `k`.
-fn fold_eq(text: &str, ascii: &str) -> bool {
-    let fold = |c: char| match c {
-        '\u{17f}' => 's',
-        '\u{212a}' => 'k',
-        c => c.to_lowercase().next().unwrap_or(c),
-    };
-    let mut have = text.chars().map(fold);
-    let mut want = ascii.chars().map(fold);
-    loop {
-        match (have.next(), want.next()) {
-            (None, None) => return true,
-            (Some(a), Some(b)) if a == b => {}
-            _ => return false,
-        }
-    }
-}
-
 /// The allow-listed column the request names, if any (`resolveOrder` / `resolveAccessorSort`).
 fn sort_column(view: View, sort: &str) -> Option<&'static str> {
     view.sort_columns()
         .iter()
         .copied()
-        .find(|allowed| fold_eq(sort, allowed))
+        .find(|allowed| sort.eq_ignore_ascii_case(allowed))
 }
 
 /// Resolved `(column, dir)` arguments for `lockout_list`.
@@ -126,7 +107,7 @@ pub fn lockout_sort(query: &Query<'_>) -> (&'static str, &'static str) {
         None => ("", ""),
         Some(column) => (
             column,
-            if fold_eq(query.dir, "desc") {
+            if query.dir.eq_ignore_ascii_case("desc") {
                 "desc"
             } else {
                 "asc"
@@ -246,7 +227,7 @@ pub async fn rows(
     view: View,
     query: &Query<'_>,
 ) -> Result<(Vec<Item>, i64), StatementFailure> {
-    let desc = fold_eq(query.dir, "DESC");
+    let desc = query.dir.eq_ignore_ascii_case("DESC");
     let col = sort_column(view, query.sort);
     match view {
         View::Attempts => {
@@ -718,12 +699,9 @@ mod tests {
     }
 
     #[test]
-    fn sort_columns_fold_like_go() {
+    fn sort_columns_accept_only_ascii_case_variants() {
         assert_eq!(sort_column(View::Attempts, "OUTCOME"), Some("outcome"));
-        assert_eq!(
-            sort_column(View::Attempts, "\u{17f}ource_ip"),
-            Some("source_ip")
-        );
+        assert_eq!(sort_column(View::Attempts, "\u{17f}ource_ip"), None);
         assert_eq!(sort_column(View::Attempts, "id"), None);
     }
 }

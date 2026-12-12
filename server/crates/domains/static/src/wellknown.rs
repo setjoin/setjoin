@@ -2,14 +2,8 @@
 //! Thunderbird autoconfig document.
 use setjoin_authz::principals::TxFactory;
 
-/// Go's `encoding/json` string form (HTML-escaped `<`, `>`, `&`, U+2028/9).
-pub fn go_json_string(s: &str) -> String {
-    let raw = serde_json::to_string(s).expect("string JSON");
-    raw.replace('<', "\\u003c")
-        .replace('>', "\\u003e")
-        .replace('&', "\\u0026")
-        .replace('\u{2028}', "\\u2028")
-        .replace('\u{2029}', "\\u2029")
+pub(crate) fn json_string(s: &str) -> String {
+    serde_json::Value::from(s).to_string()
 }
 
 /// Process configuration the `/.well-known/setjoin` document reports.
@@ -35,15 +29,15 @@ pub fn setjoin_document(config: &SetJoinConfig) -> String {
     } else {
         &config.login_field
     };
-    let profile = go_json_string(&config.crypto_profile);
+    let profile = json_string(&config.crypto_profile);
     let mut out = format!(
         "{{\"version\":\"1.0\",\"crypto_profile\":{profile},\"crypto_algorithm\":\"{algorithm}\",\"mam_enabled\":true,\"mam_min_version\":1,\"features\":[\"jmap\",\"mam\",\"push\",{profile}],\"login_field\":{}",
-        go_json_string(login_field)
+        json_string(login_field)
     );
     if !config.login_domain_hint.is_empty() {
         out.push_str(&format!(
             ",\"login_domain_hint\":{}",
-            go_json_string(&config.login_domain_hint)
+            json_string(&config.login_domain_hint)
         ));
     }
     out.push_str("}\n");

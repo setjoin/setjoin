@@ -2,7 +2,7 @@
 //! preview and result documents. HTTP translation and worker-only config writes stay
 //! in the gateway adapter.
 use super::{is_secret_key, PreviewRow, SyncResult};
-use crate::{go_escape, go_json, sql};
+use crate::sql;
 use serde_json::{json, Map, Value};
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory};
 use setjoin_config_secret::ConfigSecretCodec;
@@ -182,14 +182,14 @@ pub fn preview_json(total: usize, rows: &[PreviewRow]) -> String {
                 .collect(),
         )
     };
-    go_escape(&format!(
+    format!(
         "{{\"total\":{total},\"rows\":{}}}",
         serde_json::to_string(&rows_json).unwrap_or_else(|_| "null".into())
-    )) + "\n"
+    ) + "\n"
 }
 
 pub fn sync_json(result: &SyncResult) -> String {
-    go_escape(&result.json())
+    result.json()
 }
 
 /// Go `Health`: last LDAP sync summary and the pending conflict count.
@@ -246,12 +246,7 @@ pub async fn health_for(
         numbers[4],
         numbers[5],
     );
-    go_json_line(&body)
-}
-
-fn go_json_line(body: &str) -> String {
-    let _ = go_json;
-    go_escape(body) + "\n"
+    body + "\n"
 }
 
 #[allow(dead_code)]

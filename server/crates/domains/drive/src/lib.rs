@@ -156,8 +156,8 @@ async fn admin_read_json(
     values: &[&(dyn ToSql + Sync)],
 ) -> Result<Value, StatementFailure> {
     let mut tx = factory.begin_admin_read(proof).await?;
-    let rows = tx.query_iterated_contract(contract, values).await?;
-    let _ = tx.finish().await;
+    let rows = tx.query_contract(contract, values).await?;
+    tx.finish().await?;
     decode_json_rows(&rows)
 }
 

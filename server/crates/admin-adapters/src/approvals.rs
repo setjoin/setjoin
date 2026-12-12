@@ -72,7 +72,7 @@ impl<K: KeySource + 'static> Intercept for ApprovalsRoute<K> {
                     r.headers().get("x-request-id"),
                     crate::jmap::random().unwrap_or([0; 16]),
                 );
-                let token = String::from_utf8_lossy(&crate::routes::unescape(token)).into_owned();
+                let token = setjoin_http_wire::query::path_text(token);
                 let Some(cap) = setjoin_approvals::email::Capability::verify(&token, &secret, now)
                 else {
                     return html(400, crate::approval_pages::BAD.into(), &c, id);
@@ -870,12 +870,13 @@ fn problem(
     ctx: &RequestContext,
     id: String,
 ) -> Response<Body> {
-    let code = hyper::StatusCode::from_u16(status).expect("status");
-    let instance = path.strip_prefix("/api").unwrap_or(path);
-    let body = crate::problem::Problem::new(status, detail)
-        .instance(instance)
-        .body();
-    setjoin_http_wire::response::problem_response(body, code, Some("en"), ctx.identity.proto, &id)
+    crate::problems::problem(
+        status,
+        detail,
+        path.strip_prefix("/api").unwrap_or(path),
+        ctx,
+        &id,
+    )
 }
 
 fn rejection(
@@ -890,13 +891,15 @@ fn rejection(
     };
     if failure.and_then(|f| f.sqlstate.as_deref()) == Some("BZ008") {
         let instance = path.strip_prefix("/api").unwrap_or(path);
-        let body=format!("{{\"type\":\"about:blank\",\"title\":\"Internal Server Error\",\"status\":500,\"detail\":\"request failed\",\"instance\":{},\"remediation\":\"Retry after the service dependency or configuration has recovered.\",\"retryable\":true}}\n",serde_json::to_string(instance).expect("path"));
-        let mut r = problem(500, "request failed", path, ctx, id);
-        *r.body_mut() =
-            http_body_util::Full::new(bytes::Bytes::from(setjoin_approvals::go_json(&body) + "\n"))
-                .map_err(|never| match never {})
-                .boxed();
-        return r;
+        return setjoin_http_wire::response::render_problem(
+            &crate::problem::Problem::new(500, "request failed")
+                .instance(instance)
+                .remediation("Retry after the service dependency or configuration has recovered.")
+                .retryable(true),
+            Some("en"),
+            ctx.identity.proto,
+            &id,
+        );
     }
     let hint = failure
         .and_then(|f| f.hint.as_deref())
@@ -1028,19 +1031,12 @@ fn rejection(
         _ => return problem(500, "database error", path, ctx, id),
     };
     let instance = path.strip_prefix("/api").unwrap_or(path);
-    let title = crate::problem::title(status);
     let remediation = hint
         .as_ref()
         .and_then(|v| v["remediation"].as_str())
         .filter(|s| !s.is_empty())
         .unwrap_or(remediation);
-    let body=format!("{{\"type\":\"https://setjoin.com/problems/reducer/{}\",\"title\":{},\"status\":{status},\"detail\":{},\"instance\":{},\"remediation\":{},\"code\":\"{code}\",\"retryable\":false}}\n",code.to_ascii_lowercase(),serde_json::to_string(title).expect("title"),serde_json::to_string(detail).expect("detail"),serde_json::to_string(instance).expect("path"),serde_json::to_string(remediation).expect("remediation"));
-    let mut response = problem(status, detail, path, ctx, id);
-    *response.body_mut() =
-        http_body_util::Full::new(bytes::Bytes::from(setjoin_approvals::go_json(&body) + "\n"))
-            .map_err(|never| match never {})
-            .boxed();
-    response
+    crate::problems::reducer(status, code, detail, remediation, instance, ctx, &id)
 }
 
 fn decision_target(path: &str) -> Option<&str> {
@@ -1075,15 +1071,7 @@ impl<'de> serde::Deserialize<'de> for Decision {
             ) -> Result<Decision, M::Error> {
                 let mut result = Decision::default();
                 while let Some(name) = fields.next_key::<String>()? {
-                    let folded: String = name
-                        .chars()
-                        .map(|c| match c {
-                            'ſ' => 's',
-                            'K' => 'k',
-                            _ => c.to_ascii_lowercase(),
-                        })
-                        .collect();
-                    match folded.as_str() {
+                    match name.as_str() {
                         // encoding/json ignores null for non-pointer strings,
                         // including a null that follows an earlier duplicate.
                         "decision" => {
@@ -1095,9 +1083,9 @@ impl<'de> serde::Deserialize<'de> for Decision {
                         "comment" => result.comment = fields.next_value()?,
                         "capabilities" => result._capabilities = fields.next_value()?,
                         "propagation" => result._propagation = fields.next_value()?,
-                        "expiresat" => result._expires_at = fields.next_value()?,
-                        "maxuses" => result._max_uses = fields.next_value()?,
-                        "expectedepoch" => result._expected_epoch = fields.next_value()?,
+                        "expiresAt" => result._expires_at = fields.next_value()?,
+                        "maxUses" => result._max_uses = fields.next_value()?,
+                        "expectedEpoch" => result._expected_epoch = fields.next_value()?,
                         _ => return Err(serde::de::Error::custom("unknown approval field")),
                     }
                 }
@@ -1182,23 +1170,15 @@ impl<'de> serde::Deserialize<'de> for CreatePolicyBody {
             ) -> Result<Self::Value, M::Error> {
                 let mut body = CreatePolicyBody::default();
                 while let Some(name) = fields.next_key::<String>()? {
-                    let folded: String = name
-                        .chars()
-                        .map(|c| match c {
-                            'ſ' => 's',
-                            'K' => 'k',
-                            _ => c.to_ascii_lowercase(),
-                        })
-                        .collect();
-                    match folded.as_str() {
+                    match name.as_str() {
                         "kind" => {
                             if let Some(v) = fields.next_value::<Option<String>>()? {
                                 body.kind = v;
                             }
                         }
                         "form" => body.form = Some(fields.next_value()?),
-                        "orderedids" => body.ordered_ids = fields.next_value()?,
-                        "consumertype" => {
+                        "orderedIds" => body.ordered_ids = fields.next_value()?,
+                        "consumerType" => {
                             if let Some(v) = fields.next_value::<Option<String>>()? {
                                 body.consumer_type = v;
                             }
@@ -1213,13 +1193,13 @@ impl<'de> serde::Deserialize<'de> for CreatePolicyBody {
                                 body.enabled = v;
                             }
                         }
-                        "requiresapproval" => {
+                        "requiresApproval" => {
                             if let Some(v) = fields.next_value::<Option<bool>>()? {
                                 body.requires_approval = v;
                             }
                         }
                         "conditions" => body.conditions = Some(fields.next_value()?),
-                        "approverspec" => body.approver_spec = Some(fields.next_value()?),
+                        "approverSpec" => body.approver_spec = Some(fields.next_value()?),
                         _ => {
                             let _: serde::de::IgnoredAny = fields.next_value()?;
                         }
@@ -1300,20 +1280,12 @@ impl<'de> serde::Deserialize<'de> for PatchPolicyBody {
             ) -> Result<Self::Value, M::Error> {
                 let mut body = PatchPolicyBody::default();
                 while let Some(key) = map.next_key::<String>()? {
-                    let key = key
-                        .chars()
-                        .map(|c| match c {
-                            'ſ' => 's',
-                            'K' => 'k',
-                            _ => c.to_ascii_lowercase(),
-                        })
-                        .collect::<String>();
                     let canonical = match key.as_str() {
                         "name" => "name",
                         "enabled" => "enabled",
-                        "requiresapproval" => "requiresApproval",
+                        "requiresApproval" => "requiresApproval",
                         "conditions" => "conditions",
-                        "approverspec" => "approverSpec",
+                        "approverSpec" => "approverSpec",
                         _ => {
                             let _: serde::de::IgnoredAny = map.next_value()?;
                             continue;
@@ -1346,13 +1318,7 @@ fn rejection_code(e: &setjoin_pg::Rejection<setjoin_pg::StatementFailure>) -> Op
     }
 }
 fn conflict(detail: &str, path: &str, c: &RequestContext, id: String) -> Response<Body> {
-    let mut r = problem(409, detail, path, c, id);
-    let body=format!("{{\"type\":\"https://setjoin.com/errors/conflict\",\"title\":\"Conflict\",\"status\":409,\"detail\":{},\"instance\":{}}}\n",serde_json::to_string(detail).expect("detail"),serde_json::to_string(path.strip_prefix("/api").unwrap_or(path)).expect("path"));
-    *r.body_mut() =
-        http_body_util::Full::new(bytes::Bytes::from(setjoin_approvals::go_json(&body) + "\n"))
-            .map_err(|never| match never {})
-            .boxed();
-    r
+    crate::problems::conflict(detail, path.strip_prefix("/api").unwrap_or(path), c, &id)
 }
 
 fn email_target(path: &str) -> Option<&str> {

@@ -235,26 +235,28 @@ impl JmapCommands {
             "state":authorized.session_state().encode(),"purgeConfig":{"deletedPurgeDays":s.deleted_days,"spamPurgeDays":s.spam_days},
             "branding":{"name":s.brand_name,"logoUrl":s.brand_logo},"effectiveCapabilities":effective,
         });
-        if let Ok(delegated) = crate::session::delegated(tx, &read_cap).await {
-            for d in delegated {
-                let has = |grant: &str| d.grants.iter().any(|g| g == grant);
-                let mut caps = json!({"urn:ietf:params:jmap:mail":{},(vendor):{"delegateGrants":d.grants,"sendAsAliases":d.aliases}});
-                if has("send_as") || has("send_on_behalf") || has("full_access") {
-                    caps["urn:ietf:params:jmap:submission"] = submission.clone();
-                }
-                body["accounts"][d.id.to_string()] = json!({"name":d.email,"isPersonal":false,"isReadOnly":!has("full_access"),"accountCapabilities":caps});
+        let Ok(delegated) = crate::session::delegated(tx, &read_cap).await else {
+            return problem(500, "serverFail", "internal error", ctx, &id);
+        };
+        for d in delegated {
+            let has = |grant: &str| d.grants.iter().any(|g| g == grant);
+            let mut caps = json!({"urn:ietf:params:jmap:mail":{},(vendor):{"delegateGrants":d.grants,"sendAsAliases":d.aliases}});
+            if has("send_as") || has("send_on_behalf") || has("full_access") {
+                caps["urn:ietf:params:jmap:submission"] = submission.clone();
             }
+            body["accounts"][d.id.to_string()] = json!({"name":d.email,"isPersonal":false,"isReadOnly":!has("full_access"),"accountCapabilities":caps});
         }
         if enabled("dengbao.sod_mode") {
-            if let Ok(class) = crate::session::sod_class(tx, &user).await {
-                body["dengbao"] = json!({"sodMode":true,"sodClass":class});
-            }
+            let Ok(class) = crate::session::sod_class(tx, &user).await else {
+                return problem(500, "serverFail", "internal error", ctx, &id);
+            };
+            body["dengbao"] = json!({"sodMode":true,"sodClass":class});
         }
         if !s.help_email.is_empty() {
             body["helpEmail"] = json!(s.help_email);
         }
         let serialized = body.to_string();
-        let body = reply::go_compact(&serialized).unwrap_or(serialized) + "\n";
+        let body = reply::compact_json(&serialized).unwrap_or(serialized) + "\n";
         let mut response = reply::response(body, ctx.identity.proto, id);
         response.headers_mut().insert(
             hyper::header::HeaderName::from_static("x-setjoin-sync-wakeup"),

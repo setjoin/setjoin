@@ -1,7 +1,7 @@
 //! `Email/get` served by Rust (#315, #356): Go's `emailGet`.
 //!
 //! [`classify_call`] accepts `Email/get` with Go struct arguments (`accountId`,
-//! `ids`, `properties`, case-folded ASCII keys, extra keys ignored): `ids` may
+//! `ids`, `properties`, exact keys, extra keys ignored): `ids` may
 //! be absent, `null`, `[]`, or any length (`> 256` returns `requestTooLarge`
 //! natively after `resolve_account`). Invalid field types return
 //! `invalidArguments`.
@@ -16,7 +16,7 @@ use std::collections::BTreeMap;
 use serde_json::value::RawValue;
 use serde_json::Value;
 
-use super::envelope::{go_string_array_field, go_string_field, struct_arguments};
+use super::envelope::{string_array_field, string_field, struct_arguments};
 
 pub const MAX_IDS: usize = 256;
 
@@ -45,7 +45,7 @@ pub fn classify_call(raw_args: &str, client_id: &str) -> Option<GetRequest> {
     let fields = struct_arguments(raw_args, &["accountId", "ids", "properties"])?;
     let raw_account_id = match fields.get("accountId") {
         None => String::new(),
-        Some(raw) => match go_string_field(raw.get()) {
+        Some(raw) => match string_field(raw.get()) {
             Ok(opt) => opt.unwrap_or_default(),
             Err(detail) => {
                 return Some(GetRequest {
@@ -57,7 +57,7 @@ pub fn classify_call(raw_args: &str, client_id: &str) -> Option<GetRequest> {
     };
     let raw_ids = match fields.get("ids") {
         None => None,
-        Some(raw) => match go_string_array_field(raw.get()) {
+        Some(raw) => match string_array_field(raw.get()) {
             Ok(opt) => opt,
             Err(detail) => {
                 return Some(GetRequest {
@@ -69,7 +69,7 @@ pub fn classify_call(raw_args: &str, client_id: &str) -> Option<GetRequest> {
     };
     let properties = match fields.get("properties") {
         None => None,
-        Some(raw) => match go_string_array_field(raw.get()) {
+        Some(raw) => match string_array_field(raw.get()) {
             Ok(opt) => opt,
             Err(detail) => {
                 return Some(GetRequest {
@@ -140,7 +140,7 @@ mod tests {
     #[test]
     fn widened_get_handles_empty_null_extra_and_over_256() {
         let r = classify_call(
-            r#"{"ACCOUNTID":"0012","ids":["5","+6","x","0","-3"],"properties":["subject"],"extra":1}"#,
+            r#"{"accountId":"0012","ids":["5","+6","x","0","-3"],"properties":["subject"],"extra":1}"#,
             "c1",
         )
         .unwrap();
@@ -193,12 +193,12 @@ mod tests {
     }
 
     #[test]
-    fn not_found_is_re_marshalled_like_go() {
+    fn not_found_preserves_literal_text() {
         let raw = r#"{"list": [], "state": "3", "notFound": null, "accountId": "12"}"#;
         assert_eq!(add_not_found(raw, &[]).as_deref(), Some(raw));
         assert_eq!(
             add_not_found(raw, &["a<b".to_owned()]).as_deref(),
-            Some(r#"{"accountId":"12","list":[],"notFound":["a\u003cb"],"state":"3"}"#)
+            Some(r#"{"accountId":"12","list":[],"notFound":["a<b"],"state":"3"}"#)
         );
         let raw = r#"{"list": [], "state": "3", "notFound": ["9"], "accountId": "12"}"#;
         assert_eq!(

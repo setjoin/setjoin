@@ -14,7 +14,7 @@ Frozen-Go transaction map (qualification is tracked in the route catalog):
 | App passwords (GET, POST, DELETE) | Owned list; one owned INSERT of a SHA-256 token hash; one owned soft-delete UPDATE. Raw random `mail-ap-` token is returned once. No audit, notify or state bump. |
 | Org chart (GET) | Optional target requires live `users.read`; actor/target domain check precedes existing chart reducers and profile read. |
 | MailTips (GET) | Advisory audience/external/OOO/send-as reads; OOO uses the existing mailbox-scoped reducer. |
-| DLP check (POST) | Feature OFF short-circuits before decode; existing `dlp_evaluate_draft` is a read-only, mailbox-scoped advisory. Errors project clean. |
+| DLP check (POST) | Feature OFF short-circuits before decode; existing `dlp_evaluate_draft` is a read-only, mailbox-scoped advisory. Failed policy reads return 503. |
 | Read receipt (POST) | Existing mailbox-scoped `send_read_receipt` owns consent policy, outbound enqueue and receipt deduplication atomically. |
 | Own S/MIME certificates (GET, POST, DELETE, default POST) | Owned reads and encrypted-key upsert. Delete/promote and default selection are multi-statement transactions requiring parity reducers. |
 | Recipient S/MIME certificates (GET, POST, DELETE) | Owned reads, deduplicated single-statement upsert and one owned DELETE. Only metadata leaves the list endpoint. |
@@ -62,8 +62,7 @@ Org-chart optional targets use the verified token's users.read projection
 (live governed grants for admin tokens), then a same-domain actor/target gate.
 Each profile/reducer read retains that actor/domain reach. Go's decimal-prefix
 scanner and independently swallowed chart/profile errors are preserved. Nested
-RawMessage JSON keeps PostgreSQL key order while Go compaction/HTML escaping is
-applied. Manager/report fixtures restore the peer's original domain before
+JSON keeps PostgreSQL key order and ordinary string escapes. Manager/report fixtures restore the peer's original domain before
 deleting either account, so their temporary shared-domain reach leaves no rows.
 
 MailTips uses the dedicated worker credential only for delegate-side rows,
@@ -85,9 +84,8 @@ and policy replays validate real queued MIME and matching receipt timestamps
 before masking the transaction clock. Unknown COMMIT never reports success.
 
 The webhook list selects only the verified actor's subscriptions, newest first,
-without returning plaintext, sealed or previous signing secrets. It preserves
-Go's ignored deferred row errors and event-types decoding (non-arrays become
-null; non-string array elements keep their zero value). Request identity fields
+without returning plaintext, sealed or previous signing secrets. Query and row
+errors are failures. Preserve the stored event-type projection. Request identity fields
 and an unused malformed body do not change list ownership.
 
 Webhook creation validates self scope, the existing event catalog (including
@@ -96,10 +94,8 @@ composes the existing webhook codec; the identity crate receives only the sealed
 bytes and binds user_id from AuthContext in one receipted INSERT. A confirmed
 COMMIT releases the one-time secret; Unknown returns only the operation id.
 
-Go's ignored Rows.Err also turns a SELECT permission failure into an empty
-webhook list. The local driver may surface42501 before row metadata, so this
-list alone projects that code to the recorded200[]; infrastructure failures
-retain the database-error response. The fault fixture restores the exact grant.
+A failed webhook query, including permission refusal, returns an error.
+Only a successful empty result produces an empty list.
 
 Webhook deletion binds subscription id and verified actor in the same DELETE.
 It preserves Go's ignored ParseInt errors (including positive saturation) and
@@ -113,10 +109,8 @@ public fields, excludes private_key_enc, and derives optional dates from the
 first PEM certificate through the existing parser. Empty results are certs:null;
 invalid stored PEM keeps the row and omits its dates.
 
-Own-certificate list permission errors are also deferred by pgx and swallowed
-by Go; the recorded42501 case is200 with certs:null. The local reader retains
-that projection. Long-label framing is already handled by the shared gateway
-and replays unchanged; no extra transport implementation is needed here.
+Own-certificate selection and decoding failures return an error. Only a
+successful empty list projects to `certs: null`.
 
 Own S/MIME upload bounds the full multipart body to5MiB, gives query labels
 precedence, and parses certificate/key independently through existing PEM/X.509
@@ -144,9 +138,7 @@ It derives isEncryptCapable from the parsed certificate, while dates/fingerprint
 come from stored metadata. The response excludes cert_pem and private material;
 empty labels and zero/null dates are omitted. Empty results remain certs:null.
 
-Recipient list also preserves Go's ignored deferred42501 as200 certs:null;
-other database failures retain the database-error projection. The real grant
-fault capture and native replay verify this compatibility boundary.
+Recipient list query and scan errors fail without returning a partial list.
 
 Recipient import bounds multipart to2MiB, parses the first certificate, rejects
 expiry/missing SAN email/non-RSA or non-enciphering usage, and normalizes the first
@@ -162,9 +154,12 @@ audit, notification or state bump is added. Cross-user effects stay unchanged.
 
 Migration status selects the actor's newest job whose status is not completed;
 failed/cancelled jobs remain visible and newer completed jobs are excluded. It
-returns stored progress/error JSON with Go RawMessage compaction/order, optional
-dates and metadata only, excluding source_config_enc. Any query/scan failure
-maps to200 status:none, matching frozen Go. The gateway adapter is identity_migration.rs.
+returns compact progress/error JSON, optional dates and metadata, excluding
+`source_config_enc`. Query and scan failures return an error. Only a
+successful empty read returns the absent status. Start accepts the explicit
+web client names `source_type`, `conflict_strategy`, `imap_config` and
+`ews_config` alongside existing `sourceType`, `conflictStrategy`, `imapConfig`
+and `config`. Do not combine alternate names or credential shapes.
 
 Migration history deletion uses one user-owned DELETE for completed/cancelled/
 failed jobs; active/paused jobs and foreign jobs remain. Foreign keys cascade

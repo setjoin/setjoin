@@ -1,107 +1,151 @@
-//! Go-compatible request JSON and field matching.
+//! Bounded HTTP JSON requests with exact field names.
 
 use bytes::Bytes;
 use http_body_util::BodyExt;
 use hyper::{body::Body, Request};
+use serde::de::{Deserialize, Deserializer, Error, MapAccess, SeqAccess, Visitor};
+use std::collections::HashSet;
 
-use crate::go_utf8;
+// RawValue, ignored properties and maps can otherwise skip malformed Unicode
+// or silently discard duplicate keys. Check the entire document before a DTO
+// can consume it. Retain only the keys of the objects currently being read.
+struct Document;
+impl<'de> Deserialize<'de> for Document {
+    fn deserialize<D: Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
+        decoder.deserialize_any(Document)
+    }
+}
 
-/// Replace isolated UTF-16 escape sequences inside JSON strings. Preserve paired
-/// surrogates, escaped backslashes and malformed syntax for the JSON decoder.
-pub fn go_json_text(input: &[u8]) -> String {
-    let text = go_utf8(input);
-    let bytes = text.as_bytes();
-    let code_unit = |at: usize| -> Option<u16> {
-        if bytes.get(at..at + 2)? != b"\\u" {
-            return None;
-        }
-        let digits = bytes.get(at + 2..at + 6)?;
-        u16::from_str_radix(std::str::from_utf8(digits).ok()?, 16).ok()
-    };
-    let mut out = String::new();
-    let (mut i, mut start, mut quoted) = (0, 0, false);
-    while i < bytes.len() {
-        match bytes[i] {
-            b'"' => quoted = !quoted,
-            b'\\' if quoted => {
-                if let Some(unit) = code_unit(i) {
-                    if (0xd800..=0xdbff).contains(&unit)
-                        && code_unit(i + 6).is_some_and(|next| (0xdc00..=0xdfff).contains(&next))
-                    {
-                        i += 12;
-                        continue;
-                    }
-                    if (0xd800..=0xdfff).contains(&unit) {
-                        out.push_str(&text[start..i]);
-                        out.push_str("\\ufffd");
-                        i += 6;
-                        start = i;
-                        continue;
-                    }
-                }
-                i += 2;
-                continue;
+impl<'de> Visitor<'de> for Document {
+    type Value = Document;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("one JSON document with unique object keys")
+    }
+    fn visit_unit<E>(self) -> Result<Document, E> {
+        Ok(self)
+    }
+    fn visit_bool<E>(self, _: bool) -> Result<Document, E> {
+        Ok(self)
+    }
+    fn visit_i64<E>(self, _: i64) -> Result<Document, E> {
+        Ok(self)
+    }
+    fn visit_u64<E>(self, _: u64) -> Result<Document, E> {
+        Ok(self)
+    }
+    fn visit_f64<E>(self, _: f64) -> Result<Document, E> {
+        Ok(self)
+    }
+    fn visit_str<E>(self, _: &str) -> Result<Document, E> {
+        Ok(self)
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Document, A::Error> {
+        while seq.next_element::<Document>()?.is_some() {}
+        Ok(self)
+    }
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Document, A::Error> {
+        let mut keys = HashSet::new();
+        while let Some(key) = map.next_key::<String>()? {
+            if !keys.insert(key) {
+                return Err(A::Error::custom("duplicate object key"));
             }
-            _ => {}
+            map.next_value::<Document>()?;
         }
-        i += 1;
-    }
-    if start == 0 {
-        text
-    } else {
-        out.push_str(&text[start..]);
-        out
+        Ok(self)
     }
 }
 
-pub fn go_json_bytes(input: &[u8]) -> Vec<u8> {
-    go_json_text(input).into_bytes()
+/// Validate all text, including keys, ignored fields and embedded raw values.
+pub fn json_text(input: &[u8]) -> serde_json::Result<&str> {
+    let text =
+        std::str::from_utf8(input).map_err(|_| serde_json::Error::custom("invalid UTF-8"))?;
+    serde_json::from_str::<Document>(text)?;
+    Ok(text)
 }
 
-async fn bounded_json_text(
+/// Decode a single request document without rewriting string or numeric literals.
+pub fn parse_json<'de, T: Deserialize<'de>>(input: &'de [u8]) -> serde_json::Result<T> {
+    serde_json::from_str(json_text(input)?)
+}
+
+/// Require named object fields. Derived structs otherwise accept a positional
+/// JSON array as well, even for commands with required named properties.
+#[derive(Default)]
+pub struct Object<T>(pub T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
+    fn deserialize<D: Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
+        struct Named<T>(std::marker::PhantomData<T>);
+        impl<'de, T: Deserialize<'de>> Visitor<'de> for Named<T> {
+            type Value = Object<T>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON object")
+            }
+            fn visit_map<M: MapAccess<'de>>(self, fields: M) -> Result<Self::Value, M::Error> {
+                T::deserialize(serde::de::value::MapAccessDeserializer::new(fields)).map(Object)
+            }
+        }
+        decoder.deserialize_map(Named(std::marker::PhantomData))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum JsonBodyError {
+    Invalid,
+    TooLarge,
+    Trailing,
+}
+
+/// Read one complete document. Some endpoints distinguish a size violation or
+/// a second value from a malformed body in their public error contract.
+pub async fn read_bounded_json<T: serde::de::DeserializeOwned>(
     request: &mut Request<impl Body<Data = Bytes> + Unpin>,
     cap: usize,
-) -> Result<String, ()> {
-    let bytes = read_body(request, cap).await.map_err(|_| ())?;
-    Ok(go_json_text(&bytes))
+) -> Result<T, JsonBodyError> {
+    use JsonBodyError::{Invalid, TooLarge, Trailing};
+    let bytes =
+        read_body(request, cap).await.map_err(
+            |status| {
+                if status == 413 {
+                    TooLarge
+                } else {
+                    Invalid
+                }
+            },
+        )?;
+    let mut decoder = serde_json::Deserializer::from_slice(&bytes);
+    Document::deserialize(&mut decoder).map_err(|_| Invalid)?;
+    decoder.end().map_err(|_| Trailing)?;
+    serde_json::from_slice(&bytes).map_err(|_| Invalid)
 }
 
-/// Read one complete JSON document. Trailing non-whitespace is invalid.
 #[expect(
     clippy::result_unit_err,
-    reason = "Gateway callers expose a single invalid-body result for transport, size and JSON failures."
+    reason = "These callers expose the same invalid-body response for size, framing and JSON errors."
 )]
 pub async fn read_json_body<T: serde::de::DeserializeOwned>(
     request: &mut Request<impl Body<Data = Bytes> + Unpin>,
     cap: usize,
 ) -> Result<T, ()> {
-    serde_json::from_str(&bounded_json_text(request, cap).await?).map_err(|_| ())
+    read_bounded_json(request, cap).await.map_err(|_| ())
 }
 
-/// Read and bound the entire transport body, then decode only its first JSON value.
+/// Read a command with named fields. Use `read_json_body` for endpoints
+/// whose API explicitly takes a list or a scalar.
 #[expect(
     clippy::result_unit_err,
-    reason = "The admin decoders expose a single invalid-body result for transport, size and first-value failures."
+    reason = "These handlers report a single invalid request body response."
 )]
-pub async fn read_first_json<T: serde::de::DeserializeOwned>(
+pub async fn read_json_object<T: serde::de::DeserializeOwned>(
     request: &mut Request<impl Body<Data = Bytes> + Unpin>,
     cap: usize,
 ) -> Result<T, ()> {
-    first_json(&bounded_json_text(request, cap).await?)
+    read_json_body::<Object<T>>(request, cap).await.map(|o| o.0)
 }
 
-fn first_json<T: serde::de::DeserializeOwned>(text: &str) -> Result<T, ()> {
-    serde_json::Deserializer::from_str(text)
-        .into_iter::<T>()
-        .next()
-        .ok_or(())?
-        .map_err(|_| ())
-}
-
-/// Compact a valid raw JSON document with Go escaping and preserve numeric literals.
-pub fn go_compact(raw: &str) -> Option<String> {
-    // Go compacts RawMessage lexically; valid PostgreSQL numeric values may
-    // exceed every machine-number range. Validate without materializing them.
+/// Compact JSON without rounding large PostgreSQL numbers or rewriting strings.
+pub fn compact_json(raw: &str) -> Option<String> {
     serde_json::from_str::<&serde_json::value::RawValue>(raw).ok()?;
     let (mut out, mut in_str, mut esc) = (String::with_capacity(raw.len()), false, false);
     for ch in raw.chars() {
@@ -128,36 +172,14 @@ pub fn go_compact(raw: &str) -> Option<String> {
                 in_str = false;
                 out.push(ch);
             }
-            '<' => out.push_str("\\u003c"),
-            '>' => out.push_str("\\u003e"),
-            '&' => out.push_str("\\u0026"),
-            '\u{2028}' => out.push_str("\\u2028"),
-            '\u{2029}' => out.push_str("\\u2029"),
             _ => out.push(ch),
         }
     }
     Some(out)
 }
 
-/// Fold a struct field against its ASCII names using Go's case equivalences.
-pub fn fold(s: &str) -> String {
-    s.chars()
-        .map(|c| match c {
-            'ſ' => 's',
-            'K' => 'k',
-            _ => c.to_ascii_lowercase(),
-        })
-        .collect()
-}
-
 pub mod time;
 
-pub fn lower(value: &str) -> String {
-    value
-        .chars()
-        .map(|c| c.to_lowercase().next().unwrap_or(c))
-        .collect()
-}
 pub fn domain(value: &str) -> Result<(), &'static str> {
     if value.is_empty() {
         return Err("domain must not be empty");
@@ -217,7 +239,8 @@ pub fn header_text<B>(request: &Request<B>, name: &str) -> String {
     request
         .headers()
         .get(name)
-        .map(|value| String::from_utf8_lossy(value.as_bytes()).into_owned())
+        .and_then(|value| std::str::from_utf8(value.as_bytes()).ok())
+        .map(str::to_owned)
         .unwrap_or_default()
 }
 
@@ -253,20 +276,6 @@ pub async fn read_capped(
     Ok((bytes, over))
 }
 
-/// Decode one value from a limited reader. Legacy endpoints using Go's
-/// `io.LimitReader` stop at the cap even when additional frames follow.
-#[expect(
-    clippy::result_unit_err,
-    reason = "Legacy handlers report malformed and interrupted first values identically."
-)]
-pub async fn read_prefix_json<T: serde::de::DeserializeOwned>(
-    request: &mut Request<impl Body<Data = Bytes> + Unpin>,
-    cap: usize,
-) -> Result<T, ()> {
-    let bytes = read_prefix(request, cap).await?;
-    first_json(&go_json_text(&bytes))
-}
-
 /// Parse a bounded multipart form after validating its declared boundary.
 #[cfg(feature = "multipart")]
 #[expect(
@@ -291,7 +300,7 @@ pub async fn read_multipart(
     Ok(multer::Multipart::new(stream, boundary))
 }
 
-/// A Go JSON object keeps repeated keys in input order and accepts null as empty.
+/// An object of exact, unique field names in input order with raw JSON values.
 pub struct Fields(pub Vec<(String, Box<serde_json::value::RawValue>)>);
 impl<'de> serde::Deserialize<'de> for Fields {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
@@ -299,17 +308,18 @@ impl<'de> serde::Deserialize<'de> for Fields {
         impl<'de> serde::de::Visitor<'de> for Object {
             type Value = Fields;
             fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("an object or null")
-            }
-            fn visit_unit<E: serde::de::Error>(self) -> Result<Fields, E> {
-                Ok(Fields(Vec::new()))
+                f.write_str("an object")
             }
             fn visit_map<M: serde::de::MapAccess<'de>>(
                 self,
                 mut map: M,
             ) -> Result<Fields, M::Error> {
                 let mut fields = Vec::new();
+                let mut seen = HashSet::new();
                 while let Some(k) = map.next_key::<String>()? {
+                    if !seen.insert(k.clone()) {
+                        return Err(M::Error::custom("duplicate object key"));
+                    }
                     fields.push((k, map.next_value()?));
                 }
                 Ok(Fields(fields))
@@ -319,22 +329,12 @@ impl<'de> serde::Deserialize<'de> for Fields {
     }
 }
 
-/// Uppercase spelling for receivers using Go's folded field names as map keys.
-pub fn fold_upper(key: &str) -> String {
-    let mut folded = fold(key);
-    folded.make_ascii_uppercase();
-    folded
-}
-
-/// Non-null scalar updates are applied in input order, including type checks.
+/// An omitted scalar uses the endpoint default. Explicit null is a type error.
 fn scalar<T: serde::de::DeserializeOwned + Default>(fields: &Fields, key: &str) -> Result<T, ()> {
-    let mut value = T::default();
-    for (k, v) in &fields.0 {
-        if fold_upper(k) == key && v.get() != "null" {
-            value = serde_json::from_str(v.get()).map_err(|_| ())?;
-        }
+    match fields.0.iter().find(|(name, _)| name == key) {
+        Some((_, value)) => serde_json::from_str(value.get()).map_err(|_| ()),
+        None => Ok(T::default()),
     }
-    Ok(value)
 }
 
 #[expect(

@@ -45,9 +45,9 @@ on the explicit worker credential. Both reducers commit data and audit atomicall
 and propagate UPDATE/audit failures (rolling back and returning 500, #218).
 Unknown commit outcomes return 503 with `X-Operation-ID`, per the foundation rail.
 
-Body decoding uses the gateway's Go-compatible first-value/field-occurrence
-helpers: folded keys, trailing input ignored, string null as a no-op, pointer
-null as a reset, null integer-slice elements as zero. Case edits may target a
+Read one complete UTF-8 object within 1 MiB. Duplicate properties, malformed
+strings and trailing input fail before mutation. Match names exactly.
+Case edits may target a
 closed case; search association may target a closed case.
 
 ## Search results
