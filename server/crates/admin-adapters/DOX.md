@@ -21,12 +21,14 @@ and [DLP rules](../domains/mail-security/slices/dlp.md) require explicit lists.
 [Approval mutations](../domains/approvals/DOX.md#inputs-and-links) use
 separate request types for submission, decisions and policy operations.
 
-
 [Device management](../domains/devices/DOX.md) accepts an omitted body for
 enrollment transitions. Supplied bodies follow the same strict object rules.
 Policy validation and wipe conflicts use the shared problem response with
 `invalid-params`. A failed device query returns 500.
 
-[Conditional access policies](../domains/conditional-access/DOX.md) validate
-Webmail's grant summary against the grant document and preserve the promotion
-preview in the HTTP 409 problem. Refuse malformed impact summaries.
+[Conditional access](../domains/conditional-access/DOX.md) checks Webmail's
+grant summary against the grant document and preserves the promotion
+preview in the HTTP 409 problem. Reject malformed impact summaries and
+require typed lists for policy comparison and import. Risk reports and
+resets pass the admin proof to the domain for per-user SQL checks. Return
+the same 404 problem for an absent or unreachable risk record.

@@ -909,8 +909,8 @@ pub const USER_RISK_LIST: SqlContract = SqlContract {
     domain: "conditional-access",
     sql: "SELECT r.user_id, COALESCE(u.email, ''), r.score::int, r.level, r.signals::text, r.updated_at::text \
           FROM user_risk r JOIN users u ON u.id = r.user_id \
-          WHERE r.level != 'none' ORDER BY r.score DESC LIMIT $1",
-    params: &[Type::INT8],
+          WHERE r.level != 'none' AND admin_can_reach_perm($2, r.user_id, '{access.policy_read}'::text[]) ORDER BY r.score DESC, r.user_id LIMIT $1",
+    params: &[Type::INT8, Type::INT8],
     columns: &[
         ColumnSpec::named("user_id", Type::INT8),
         ColumnSpec::unnamed(Type::TEXT),
@@ -928,8 +928,8 @@ pub const USER_RISK_RESET: SqlContract = SqlContract {
     id: "conditional_access.user_risk_reset",
     domain: "conditional-access",
     sql: "UPDATE user_risk SET score=0, level='none', signals='[]'::jsonb, \
-          remediated_at=now(), updated_at=now() WHERE user_id=$1 RETURNING user_id",
-    params: &[Type::INT8],
+          remediated_at=now(), updated_at=now() WHERE user_id=$1 AND admin_can_reach_perm($2, user_id, '{access.policy_write}'::text[]) RETURNING user_id",
+    params: &[Type::INT8, Type::INT8],
     columns: &[ColumnSpec::named("user_id", Type::INT8)],
     scope: SqlScope::AdminWrite,
     rls_check: RlsCheck::PrepareAndExplain,

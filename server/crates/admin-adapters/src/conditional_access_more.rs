@@ -1,18 +1,16 @@
-//! F03 Conditional access, slice `remaining` (#314): everything but the policy lifecycle routes
-//! of `conditional_access.rs`. Handlers answer in Go's order of checks (path id, body decode,
-//! required fields, then the database) and render Go's bytes. The simulator (#405)
-//! loads a fresh snapshot and uses `setjoin_conditional_access::policy::eval`.
+//! Reports, configuration, user risk and simulation for the conditional access console.
+//! The simulator uses the same evaluator as live authorization with a fresh snapshot.
 use crate::admin_identity_input::{first, query};
 use crate::mailboxes::unknown_outcome;
 use crate::{Body, RequestContext};
 use hyper::{Method, Request, Response};
-use serde::de::{MapAccess, Visitor};
+use serde::Deserialize;
 use serde_json::value::RawValue;
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory};
 use setjoin_conditional_access as ca;
 use setjoin_conditional_access::policies::{project, project_rejection, Projected};
+use setjoin_http_wire::input::Object;
 use setjoin_pg::{AppPool, CommandOutcome, WorkerPool};
-use std::fmt;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum More {
@@ -46,7 +44,7 @@ pub(crate) enum More {
 }
 
 impl More {
-    /// Go gates these with `requireCAPolicyRead` (diff is a POST but a read).
+    /// The simulator and document comparison are read-only POST requests.
     pub(crate) fn reads(self) -> bool {
         use More::*;
         matches!(
@@ -161,26 +159,14 @@ pub(crate) struct Ctx<'a> {
 }
 
 impl Ctx<'_> {
-    /// `httputil.WriteJSON`: `Cache-Control: no-store` and the JSON content type.
     fn json(&self, body: String, status: u16) -> Response<Body> {
-        // net/http buffers 2 KiB of a handler's output; a larger single write is flushed
-        // before the handler returns and sent chunked.
-        let chunked = body.len() > 2048 && !self.head;
-        let mut response =
-            crate::jmap::reply::response(body, self.c.identity.proto, self.id.to_owned());
-        *response.status_mut() = hyper::StatusCode::from_u16(status).expect("status");
-        if chunked {
-            response.headers_mut().insert(
-                "transfer-encoding",
-                hyper::header::HeaderValue::from_static("chunked"),
-            );
-        }
-        response
-    }
-    /// A handler that sets only the content type and writes the bytes itself.
-    fn raw(&self, body: String, status: u16) -> Response<Body> {
-        // Go's middleware still adds `Cache-Control: no-store` to these.
-        self.json(body, status)
+        setjoin_http_wire::response::chunked_json_response(
+            body,
+            status,
+            self.head,
+            self.c.identity.proto,
+            self.id,
+        )
     }
     fn no_content(&self) -> Response<Body> {
         setjoin_http_wire::response::no_content(self.c.identity.proto, self.id)
@@ -196,201 +182,105 @@ impl Ctx<'_> {
     }
 }
 
-/// `[]string`: `null` is empty, a `null` element is the empty string.
-#[derive(Default)]
-struct Strings(Vec<String>);
-impl<'de> serde::Deserialize<'de> for Strings {
-    fn deserialize<D: serde::Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
-        let list = Option::<Vec<Option<String>>>::deserialize(decoder)?;
-        Ok(Strings(
-            list.unwrap_or_default()
-                .into_iter()
-                .map(Option::unwrap_or_default)
-                .collect(),
-        ))
-    }
-}
-
-#[derive(Default, serde::Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct LocationBody {
     name: String,
     description: String,
-    cidrs: Strings,
-    countries: Strings,
-    #[serde(rename = "is_trusted")]
-    trusted: bool,
+    cidrs: Vec<String>,
+    countries: Vec<String>,
+    is_trusted: bool,
 }
 
-/// `authStrengthRequest`: `combinations` is a `json.RawMessage`, so a literal `null` stays text.
-#[derive(Default)]
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 struct StrengthBody {
     slug: String,
     name: String,
-    combinations: Option<Box<RawValue>>,
+    #[serde(deserialize_with = "combinations")]
+    combinations: Option<String>,
     min_acr: String,
 }
-impl<'de> serde::Deserialize<'de> for StrengthBody {
-    fn deserialize<D: serde::Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
-        struct Fields;
-        impl<'de> Visitor<'de> for Fields {
-            type Value = StrengthBody;
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a JSON object")
-            }
-            fn visit_unit<E: serde::de::Error>(self) -> Result<StrengthBody, E> {
-                Ok(StrengthBody::default())
-            }
-            fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<StrengthBody, M::Error> {
-                let mut body = StrengthBody::default();
-                while let Some(key) = map.next_key::<String>()? {
-                    match key.as_str() {
-                        "slug" => {
-                            if let Some(v) = map.next_value::<Option<String>>()? {
-                                body.slug = v;
-                            }
-                        }
-                        "name" => {
-                            if let Some(v) = map.next_value::<Option<String>>()? {
-                                body.name = v;
-                            }
-                        }
-                        "min_acr" => {
-                            if let Some(v) = map.next_value::<Option<String>>()? {
-                                body.min_acr = v;
-                            }
-                        }
-                        "combinations" => body.combinations = Some(map.next_value()?),
-                        _ => {
-                            let _: serde::de::IgnoredAny = map.next_value()?;
-                        }
-                    }
-                }
-                Ok(body)
-            }
-        }
-        decoder.deserialize_any(Fields)
-    }
+// In this API explicit null clears the combinations. Omitting the field
+// preserves the policy on an update. Every non-null item must be a method list.
+fn combinations<'de, D: serde::Deserializer<'de>>(decoder: D) -> Result<Option<String>, D::Error> {
+    let values = Option::<Vec<Vec<String>>>::deserialize(decoder)?;
+    serde_json::to_string(&values)
+        .map(Some)
+        .map_err(serde::de::Error::custom)
 }
 
-#[derive(serde::Deserialize)]
-struct Ids(Vec<i64>);
+// Retain raw embedded documents for PostgreSQL numeric precision. They must
+// be objects, even if the comparison only accesses the policy name.
+fn policy_object<'de, D: serde::Deserializer<'de>>(
+    decoder: D,
+) -> Result<Option<Box<RawValue>>, D::Error> {
+    let raw = Box::<RawValue>::deserialize(decoder)?;
+    if !raw.get().starts_with('{') {
+        return Err(serde::de::Error::custom("expected a policy object"));
+    }
+    Ok(Some(raw))
+}
 
-/// Go's `importDoc` as `diff` decodes it: the types of every declared field are checked.
-#[derive(Default)]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct DocPolicy {
     name: String,
+    #[serde(default, deserialize_with = "policy_object")]
     conditions: Option<Box<RawValue>>,
+    #[serde(default, deserialize_with = "policy_object")]
     actions: Option<Box<RawValue>>,
-}
-impl<'de> serde::Deserialize<'de> for DocPolicy {
-    fn deserialize<D: serde::Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
-        struct Fields;
-        impl<'de> Visitor<'de> for Fields {
-            type Value = DocPolicy;
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a JSON object")
-            }
-            fn visit_unit<E: serde::de::Error>(self) -> Result<DocPolicy, E> {
-                Ok(DocPolicy::default())
-            }
-            fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<DocPolicy, M::Error> {
-                let mut body = DocPolicy::default();
-                while let Some(key) = map.next_key::<String>()? {
-                    match key.as_str() {
-                        "name" => {
-                            if let Some(v) = map.next_value::<Option<String>>()? {
-                                body.name = v;
-                            }
-                        }
-                        "description" | "scope_type" | "scope_target" => {
-                            let _ = map.next_value::<Option<String>>()?;
-                        }
-                        "priority" => {
-                            let _ = map.next_value::<Option<i64>>()?;
-                        }
-                        "conditions" => body.conditions = Some(map.next_value()?),
-                        "actions" => body.actions = Some(map.next_value()?),
-                        _ => {
-                            let _: serde::de::IgnoredAny = map.next_value()?;
-                        }
-                    }
-                }
-                Ok(body)
-            }
-        }
-        decoder.deserialize_any(Fields)
-    }
-}
-/// `[]importDocPolicy`: `null` is empty and a `null` element a zero policy.
-struct DocPolicies(Vec<DocPolicy>);
-impl<'de> serde::Deserialize<'de> for DocPolicies {
-    fn deserialize<D: serde::Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
-        let list = Option::<Vec<Option<DocPolicy>>>::deserialize(decoder)?;
-        Ok(DocPolicies(
-            list.unwrap_or_default()
-                .into_iter()
-                .map(Option::unwrap_or_default)
-                .collect(),
-        ))
-    }
-}
-/// A declared array field whose elements Diff never reads (`[]json.RawMessage`).
-struct AnyArray;
-impl<'de> serde::Deserialize<'de> for AnyArray {
-    fn deserialize<D: serde::Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
-        Option::<Vec<serde::de::IgnoredAny>>::deserialize(decoder).map(|_| AnyArray)
-    }
-}
-#[derive(Default)]
-struct Doc {
-    policies: Vec<DocPolicy>,
-}
-impl<'de> serde::Deserialize<'de> for Doc {
-    fn deserialize<D: serde::Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
-        struct Fields;
-        impl<'de> Visitor<'de> for Fields {
-            type Value = Doc;
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a JSON object")
-            }
-            fn visit_unit<E: serde::de::Error>(self) -> Result<Doc, E> {
-                Ok(Doc::default())
-            }
-            fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Doc, M::Error> {
-                let mut body = Doc::default();
-                while let Some(key) = map.next_key::<String>()? {
-                    match key.as_str() {
-                        "schemaVersion" => {
-                            let _ = map.next_value::<Option<i64>>()?;
-                        }
-                        "generatedBy" => {
-                            let _ = map.next_value::<Option<String>>()?;
-                        }
-                        "policies" => {
-                            body.policies = map.next_value::<DocPolicies>()?.0;
-                        }
-                        "named_locations" | "auth_strengths" => {
-                            let _ = map.next_value::<AnyArray>()?;
-                        }
-                        _ => {
-                            let _: serde::de::IgnoredAny = map.next_value()?;
-                        }
-                    }
-                }
-                Ok(body)
-            }
-        }
-        decoder.deserialize_any(Fields)
-    }
+    #[serde(default, rename = "description")]
+    _description: String,
+    #[serde(default, rename = "scope_type")]
+    _scope_type: String,
+    #[serde(default, rename = "scope_target")]
+    _scope_target: String,
+    #[serde(default, rename = "priority")]
+    _priority: i32,
+    #[serde(default, rename = "exclude_users")]
+    _exclude_users: Vec<i64>,
+    #[serde(default, rename = "exclude_groups")]
+    _exclude_groups: Vec<i64>,
+    #[serde(default, rename = "location_slug")]
+    _location_slug: String,
+    #[serde(default, rename = "strength_slug")]
+    _strength_slug: String,
 }
 
-/// The whole first value as raw text (`json.RawMessage` target); any JSON value decodes.
-struct Whole(Box<RawValue>);
-impl<'de> serde::Deserialize<'de> for Whole {
-    fn deserialize<D: serde::Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
-        Box::<RawValue>::deserialize(decoder).map(Whole)
-    }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Doc {
+    policies: Vec<Object<DocPolicy>>,
+    #[serde(default, rename = "schemaVersion")]
+    _schema_version: i32,
+    #[serde(default, rename = "generatedBy")]
+    _generator: String,
+    #[serde(default, rename = "named_locations")]
+    _locations: Vec<Object<serde::de::IgnoredAny>>,
+    #[serde(default, rename = "auth_strengths")]
+    _strengths: Vec<Object<serde::de::IgnoredAny>>,
+}
+
+fn rejection(what: More, error: &setjoin_pg::Rejection<setjoin_pg::StatementFailure>) -> Projected {
+    use setjoin_pg::Rejection;
+    use More::*;
+    let mut failure = project_rejection(error);
+    let (Rejection::Statement(e) | Rejection::Body(e)) = error else {
+        return failure;
+    };
+    let detail = match (what, e.sqlstate.as_deref().unwrap_or_default()) {
+        (LocationCreate | LocationUpdate, "BZ085") => {
+            "cidrs must contain valid CIDR ranges (e.g. 10.0.0.0/8)"
+        }
+        (LocationRestore | LocationDelete | LocationUpdate, "BZ081") => "location not found",
+        (StrengthUpdate | StrengthDelete, "BZ081") => "authentication strength not found",
+        (StrengthUpdate, "BZ094") => "built-in auth strengths cannot be modified",
+        (StrengthDelete, "BZ094") => "built-in auth strengths cannot be deleted",
+        _ => return failure,
+    };
+    failure.detail = detail.to_owned();
+    failure
 }
 
 fn parse_ids(text: &str) -> Vec<i64> {
@@ -407,7 +297,7 @@ fn some_ids(list: Vec<String>) -> Option<Vec<String>> {
     }
 }
 
-/// Go's `strconv.Atoi` with the error ignored.
+/// Default missing or invalid optional integer query arguments to zero.
 fn atoi(text: &str) -> i64 {
     crate::admin_identity_input::atoi(text)
 }
@@ -419,13 +309,13 @@ pub(crate) async fn serve(what: More, r: &mut Request<Body>, x: &Ctx<'_>) -> Res
     let path_id = |index: usize| seg(index).parse::<i64>().ok();
     // Owner-approved security fix 2026-11-05 (#467, #510): organization-wide CA objects (named
     // locations, auth strengths, break-glass) and the analysis reads over every policy need an
-    // organization-wide access.policy grant; frozen Go gave them to any domain-scoped holder.
+    // organization-wide access.policy grant.
     let org_wide = match what {
         LocationCreate | LocationUpdate | LocationDelete | LocationRestore | StrengthCreate
         | StrengthUpdate | StrengthDelete | BreakGlassSet => Some(false),
         Simulate | Why | Coverage | BreakGlassGet => Some(true),
         // #529: the object lists, the doctor report and principal resolution answer for every
-        // organization-wide CA object / user; frozen Go gave them to any domain-scoped holder.
+        // organization-wide CA object / user.
         LocationList | StrengthList | TemplatesList | Doctor | Principals
             if !setjoin_contracts::mutants::on("ca-list-reads-any-grant") =>
         {
@@ -463,17 +353,17 @@ pub(crate) async fn serve(what: More, r: &mut Request<Body>, x: &Ctx<'_>) -> Res
             if body.name.is_empty() {
                 return x.c.problem(400, "name is required", x.id);
             }
-            let (cidrs, countries) = (some_ids(body.cidrs.0), some_ids(body.countries.0));
+            let (cidrs, countries) = (some_ids(body.cidrs), some_ids(body.countries));
             let location = ca::locations::Location {
                 name: &body.name,
                 description: &body.description,
                 cidrs: cidrs.as_deref(),
                 countries: countries.as_deref(),
-                trusted: body.trusted,
+                trusted: body.is_trusted,
             };
             match ca::locations::save(factory, admin, ip, id, &location, operation).await {
                 CommandOutcome::Committed(id) => x.json(ca::done(format!("{{\"id\":{id}}}")), 200),
-                CommandOutcome::RolledBack(e) => x.failed(project_rejection(&e)),
+                CommandOutcome::RolledBack(e) => x.failed(rejection(what, &e)),
                 CommandOutcome::Unknown { operation } => x.unknown(operation),
             }
         }
@@ -483,7 +373,7 @@ pub(crate) async fn serve(what: More, r: &mut Request<Body>, x: &Ctx<'_>) -> Res
             };
             match ca::locations::soft_delete(factory, admin, ip, id, operation).await {
                 CommandOutcome::Committed(()) => x.no_content(),
-                CommandOutcome::RolledBack(e) => x.failed(project_rejection(&e)),
+                CommandOutcome::RolledBack(e) => x.failed(rejection(what, &e)),
                 CommandOutcome::Unknown { operation } => x.unknown(operation),
             }
         }
@@ -493,7 +383,7 @@ pub(crate) async fn serve(what: More, r: &mut Request<Body>, x: &Ctx<'_>) -> Res
             };
             match ca::locations::restore(factory, admin, ip, id, operation).await {
                 CommandOutcome::Committed(id) => x.json(ca::done(format!("{{\"id\":{id}}}")), 200),
-                CommandOutcome::RolledBack(e) => x.failed(project_rejection(&e)),
+                CommandOutcome::RolledBack(e) => x.failed(rejection(what, &e)),
                 CommandOutcome::Unknown { operation } => x.unknown(operation),
             }
         }
@@ -525,12 +415,12 @@ pub(crate) async fn serve(what: More, r: &mut Request<Body>, x: &Ctx<'_>) -> Res
             let strength = ca::strengths::Strength {
                 slug: &body.slug,
                 name: &body.name,
-                combinations: body.combinations.as_deref().map(RawValue::get),
+                combinations: body.combinations.as_deref(),
                 min_acr: &body.min_acr,
             };
             match ca::strengths::save(factory, admin, ip, id, &strength, operation).await {
                 CommandOutcome::Committed(id) => x.json(ca::done(format!("{{\"id\":{id}}}")), 200),
-                CommandOutcome::RolledBack(e) => x.failed(project_rejection(&e)),
+                CommandOutcome::RolledBack(e) => x.failed(rejection(what, &e)),
                 CommandOutcome::Unknown { operation } => x.unknown(operation),
             }
         }
@@ -540,7 +430,7 @@ pub(crate) async fn serve(what: More, r: &mut Request<Body>, x: &Ctx<'_>) -> Res
             };
             match ca::strengths::delete(factory, admin, ip, id, operation).await {
                 CommandOutcome::Committed(()) => x.no_content(),
-                CommandOutcome::RolledBack(e) => x.failed(project_rejection(&e)),
+                CommandOutcome::RolledBack(e) => x.failed(rejection(what, &e)),
                 CommandOutcome::Unknown { operation } => x.unknown(operation),
             }
         }
@@ -561,17 +451,18 @@ pub(crate) async fn serve(what: More, r: &mut Request<Body>, x: &Ctx<'_>) -> Res
             Err(_) => x.database(),
         },
         BreakGlassSet => {
-            let Ok(ids) = setjoin_http_wire::input::read_json_body::<Ids>(r, 1 << 16).await else {
+            let Ok(ids) = setjoin_http_wire::input::read_json_body::<Vec<i64>>(r, 1 << 16).await
+            else {
                 return x
                     .c
                     .problem(400, "invalid JSON: expected array of user IDs", x.id);
             };
-            if ids.0.is_empty() {
+            if ids.is_empty() {
                 return x.c.problem(400, "at least one user ID required", x.id);
             }
-            match ca::console::set_break_glass(factory, admin, ip, &ids.0, operation).await {
+            match ca::console::set_break_glass(factory, admin, ip, &ids, operation).await {
                 CommandOutcome::Committed(()) => x.no_content(),
-                CommandOutcome::RolledBack(e) => x.failed(project_rejection(&e)),
+                CommandOutcome::RolledBack(e) => x.failed(rejection(what, &e)),
                 CommandOutcome::Unknown { operation } => x.unknown(operation),
             }
         }
@@ -636,7 +527,7 @@ pub(crate) async fn serve(what: More, r: &mut Request<Body>, x: &Ctx<'_>) -> Res
                 CommandOutcome::Committed(id) => {
                     x.json(ca::done(format!("{{\"revocation_id\":{id}}}")), 200)
                 }
-                CommandOutcome::RolledBack(e) => x.failed(project_rejection(&e)),
+                CommandOutcome::RolledBack(e) => x.failed(rejection(what, &e)),
                 CommandOutcome::Unknown { operation } => x.unknown(operation),
             }
         }
@@ -659,11 +550,11 @@ pub(crate) async fn serve(what: More, r: &mut Request<Body>, x: &Ctx<'_>) -> Res
             match ca::console::instantiate(factory, admin, &slug, operation).await {
                 CommandOutcome::Committed(id) => {
                     match ca::console::instantiated(factory, admin, id).await {
-                        Ok(body) => x.raw(body, 201),
+                        Ok(body) => x.json(body, 201),
                         Err(_) => x.c.problem(500, "policy created but read failed", x.id),
                     }
                 }
-                CommandOutcome::RolledBack(e) => x.failed(project_rejection(&e)),
+                CommandOutcome::RolledBack(e) => x.failed(rejection(what, &e)),
                 CommandOutcome::Unknown { operation } => x.unknown(operation),
             }
         }
@@ -681,7 +572,7 @@ pub(crate) async fn serve(what: More, r: &mut Request<Body>, x: &Ctx<'_>) -> Res
                 _ => return x.c.problem(400, "since must be one of: 24h, 7d, 30d", x.id),
             };
             match ca::console::why(factory, admin, &user, &corr, seconds).await {
-                Ok(ca::console::Why::NotFound) => x.json(ca::done("{\"found\":false}".into()), 404),
+                Ok(ca::console::Why::NotFound) => x.c.problem(404, "user not found", x.id),
                 Ok(ca::console::Why::Found(body)) => x.json(body, 200),
                 Err(_) => x.database(),
             }
@@ -701,7 +592,7 @@ pub(crate) async fn serve(what: More, r: &mut Request<Body>, x: &Ctx<'_>) -> Res
                 Err(_) => return x.database(),
             }
             match ca::console::impact(factory, admin, policy, &window, list.as_deref()).await {
-                Ok(body) => x.raw(body, 200),
+                Ok(body) => x.json(body, 200),
                 Err(e) => {
                     // 22023 (bad window or list) is a 400 whose detail is the generic text.
                     if e.sqlstate.as_deref() == Some("22023") {
@@ -713,11 +604,11 @@ pub(crate) async fn serve(what: More, r: &mut Request<Body>, x: &Ctx<'_>) -> Res
             }
         }
         Coverage => match ca::console::coverage(factory, admin).await {
-            Ok(body) => x.raw(body, 200),
+            Ok(body) => x.json(body, 200),
             Err(_) => x.database(),
         },
         Doctor => match ca::console::doctor(factory, admin).await {
-            Ok(body) => x.raw(body, 200),
+            Ok(body) => x.json(body, 200),
             Err(_) => x.database(),
         },
         Export => {
@@ -730,19 +621,23 @@ pub(crate) async fn serve(what: More, r: &mut Request<Body>, x: &Ctx<'_>) -> Res
             }
         }
         Import => {
-            let Ok(document) = setjoin_http_wire::input::read_json_body::<Whole>(r, 4 << 20).await
+            let Ok(document) =
+                setjoin_http_wire::input::read_json_body::<Box<RawValue>>(r, 4 << 20).await
             else {
                 return x.c.problem(400, "invalid JSON", x.id);
             };
+            if serde_json::from_str::<Object<Doc>>(document.get()).is_err() {
+                return x.c.problem(400, "invalid JSON", x.id);
+            }
             if let Some(refused) = org_wide_only(x, false).await {
                 return refused;
             }
             let mode = query(r.uri(), "mode")
                 .filter(|m| !m.is_empty())
                 .unwrap_or("merge".into());
-            match ca::console::import(factory, admin, document.0.get(), &mode, operation).await {
-                CommandOutcome::Committed(body) => x.raw(body, 200),
-                CommandOutcome::RolledBack(e) => x.failed(project_rejection(&e)),
+            match ca::console::import(factory, admin, document.get(), &mode, operation).await {
+                CommandOutcome::Committed(body) => x.json(body, 200),
+                CommandOutcome::RolledBack(e) => x.failed(rejection(what, &e)),
                 CommandOutcome::Unknown { operation } => x.unknown(operation),
             }
         }
@@ -756,7 +651,7 @@ pub(crate) async fn serve(what: More, r: &mut Request<Body>, x: &Ctx<'_>) -> Res
             let policies: Vec<ca::exchange::DocPolicy> = doc
                 .policies
                 .into_iter()
-                .map(|p| ca::exchange::DocPolicy {
+                .map(|Object(p)| ca::exchange::DocPolicy {
                     name: p.name,
                     conditions: p.conditions.map(|c| c.get().to_owned()),
                     actions: p.actions.map(|a| a.get().to_owned()),
@@ -794,7 +689,8 @@ pub(crate) async fn serve(what: More, r: &mut Request<Body>, x: &Ctx<'_>) -> Res
     }
 }
 
-#[derive(Default)]
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 struct SimulateBody {
     from_signin: Option<i64>,
     user_id: Option<i64>,
@@ -807,50 +703,6 @@ struct SimulateBody {
     auth_method: String,
     device_trust: String,
     user_agent: String,
-}
-impl<'de> serde::Deserialize<'de> for SimulateBody {
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        struct Fields;
-        impl<'de> Visitor<'de> for Fields {
-            type Value = SimulateBody;
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a JSON object")
-            }
-            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
-                Ok(SimulateBody::default())
-            }
-            fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
-                let mut b = SimulateBody::default();
-                while let Some(key) = map.next_key::<String>()? {
-                    macro_rules! text {
-                        ($field:ident) => {
-                            if let Some(v) = map.next_value::<Option<String>>()? {
-                                b.$field = v;
-                            }
-                        };
-                    }
-                    match key.as_str() {
-                        "from_signin" => b.from_signin = map.next_value()?,
-                        "user_id" => b.user_id = map.next_value()?,
-                        "is_guest" => b.is_guest = map.next_value()?,
-                        "ip" => text!(ip),
-                        "client_type" => text!(client_type),
-                        "protocol" => text!(protocol),
-                        "country" => text!(country),
-                        "device_fp" => text!(device_fp),
-                        "auth_method" => text!(auth_method),
-                        "device_trust" => text!(device_trust),
-                        "user_agent" => text!(user_agent),
-                        _ => {
-                            let _: serde::de::IgnoredAny = map.next_value()?;
-                        }
-                    }
-                }
-                Ok(b)
-            }
-        }
-        d.deserialize_any(Fields)
-    }
 }
 async fn simulate(r: &mut Request<Body>, x: &Ctx<'_>) -> Response<Body> {
     use ca::policy::{
