@@ -408,7 +408,7 @@ fn refused(
     let Some(refusal) = refusal else {
         return problem(500, "recovery control operation failed", c, id);
     };
-    let path = crate::guests_input::go_utf8(&crate::inventory::unescape(
+    let path = crate::guests_input::go_utf8(&crate::routes::unescape(
         r.uri()
             .path()
             .strip_prefix("/api")

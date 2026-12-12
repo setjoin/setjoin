@@ -498,8 +498,7 @@ async fn map_dav_denial(
                 r.headers().get("x-request-id"),
                 crate::jmap::random().unwrap_or([0; 16]),
             );
-            let instance =
-                crate::guests_input::go_utf8(&crate::inventory::unescape(r.uri().path()));
+            let instance = crate::guests_input::go_utf8(&crate::routes::unescape(r.uri().path()));
             let body = crate::problem::Problem::new(
                 403,
                 "Access to this application is not permitted for your account.",
@@ -761,7 +760,6 @@ mod tests {
                 client_ip: "127.0.0.1".parse().unwrap(),
                 proto: "https",
             },
-            upstream: crate::proxy::Upstream::disabled(),
         };
         let req = Request::get("/dav/cal")
             .header(hyper::header::AUTHORIZATION, "Basic dXNlcjpzZWNyZXQ=")

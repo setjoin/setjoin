@@ -6,6 +6,7 @@ pub struct Probe<K: KeySource + 'static> {
     pub inner: GuestsRoute<K>,
     pub changed_status: bool,
     pub unfiltered: bool,
+    pub fallback: Option<std::net::SocketAddr>,
 }
 impl<K: KeySource + 'static> Intercept for Probe<K> {
     fn matches(&self, r: &Request<Body>) -> bool {
@@ -20,6 +21,7 @@ impl<K: KeySource + 'static> Intercept for Probe<K> {
             let worker = self.inner.worker.clone();
             let keys = self.inner.keys.clone();
             let issuer = self.inner.issuer.clone();
+            let fallback = self.fallback;
             return Box::pin(async move {
                 let Some(auth) = setjoin_authz::authorize_request(
                     &exec,
@@ -30,7 +32,10 @@ impl<K: KeySource + 'static> Intercept for Probe<K> {
                 )
                 .await
                 else {
-                    return c.upstream.forward(r, &c.identity).await;
+                    let client = fallback
+                        .map(crate::common::replay_client)
+                        .unwrap_or_else(setjoin_gateway::Upstream::disabled);
+                    return client.forward(r, &c.identity).await;
                 };
                 let user = auth.context().user_id();
                 let source = setjoin_guests::sql::GUEST_LIST.sql;

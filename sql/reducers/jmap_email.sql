@@ -663,6 +663,7 @@ BEGIN
           v_tag_id      BIGINT;
           v_add_group   TEXT;
           v_want_tags   BIGINT[] := '{}'::BIGINT[];
+          v_inbox_id    BIGINT;
           v_return_to_inbox BOOLEAN;
         BEGIN
           IF v_patch ? 'mailboxIds' THEN
@@ -717,9 +718,15 @@ BEGIN
             END LOOP;
           END IF;
 
-          -- Whole map and patch returns both replace a removed primary.
+          SELECT id INTO v_inbox_id FROM public.tags
+           WHERE mailbox_id = p_mailbox_id AND name = 'Inbox'
+             AND exclusive_group = 'location' AND id = ANY(v_want_tags);
           IF v_old_folder IS NOT NULL AND v_old_folder = ANY(v_want_tags) THEN
             v_new_primary := v_old_folder;
+          ELSIF v_patch ? 'mailboxIds' THEN
+            -- A return from Trash needs a new primary. Preserve the existing
+            -- whole-map behavior for label-only moves and other destinations.
+            v_new_primary := COALESCE(v_inbox_id, v_old_folder, v_want_tags[1]);
           ELSE
             SELECT u.t INTO v_new_primary
             FROM unnest(v_want_tags) WITH ORDINALITY AS u(t, ord)
@@ -748,15 +755,8 @@ BEGIN
             -- Relabeling rewrites every membership, even an unchanged Inbox.
             -- Observe the old membership before deletion. rule_rescue verifies
             -- the final persisted Inbox after the exclusive-group trigger.
-            SELECT EXISTS (
-              SELECT 1 FROM public.tags t
-               WHERE t.mailbox_id = p_mailbox_id AND t.name = 'Inbox'
-                 AND t.exclusive_group = 'location' AND t.id = ANY(v_want_tags)
-                 AND NOT EXISTS (
-                   SELECT 1 FROM public.message_tags mt
-                    WHERE mt.message_id = v_id AND mt.received_at = v_msg_received_at
-                      AND mt.tag_id = t.id)
-            ) INTO v_return_to_inbox;
+            v_return_to_inbox := v_inbox_id IS NOT NULL
+              AND NOT public.rule_message_in_inbox(p_mailbox_id, v_id, v_msg_received_at);
 
             -- Remove all current tags (counters handled by trigger)
             DELETE FROM message_tags

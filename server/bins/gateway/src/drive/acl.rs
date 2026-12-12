@@ -31,7 +31,7 @@ enum Op {
 
 fn op(r: &Request<Body>) -> Option<Op> {
     let p = r.uri().path();
-    let is = |pattern: &str| crate::inventory::path_score(pattern, p).is_some();
+    let is = |pattern: &str| crate::routes::path_score(pattern, p).is_some();
     Some(match r.method().as_str() {
         "GET" | "HEAD" => {
             if is("/api/drive/nodes/{id}/access") {
@@ -101,7 +101,7 @@ pub(super) fn matches(r: &Request<Body>) -> bool {
 }
 
 fn segment(r: &Request<Body>, index: usize) -> String {
-    go_utf8(&crate::inventory::unescape(
+    go_utf8(&crate::routes::unescape(
         r.uri().path().split('/').nth(index).unwrap_or(""),
     ))
 }
@@ -289,7 +289,7 @@ pub(super) async fn handle<K: KeySource + 'static>(
         return problem(503, "service unavailable", None, &c, id);
     };
     let id = crate::jmap::reply::request_id(r.headers().get("x-request-id"), random);
-    let path = String::from_utf8_lossy(&crate::inventory::unescape(r.uri().path()))
+    let path = String::from_utf8_lossy(&crate::routes::unescape(r.uri().path()))
         .strip_prefix("/api")
         .unwrap_or("")
         .to_owned();

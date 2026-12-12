@@ -28,7 +28,7 @@ pub struct ContactsRoute<K: KeySource + 'static> {
 const CAP: usize = 10 << 20;
 
 fn external(path: &str) -> String {
-    crate::guests_input::go_utf8(&crate::inventory::unescape(
+    crate::guests_input::go_utf8(&crate::routes::unescape(
         path.strip_prefix("/api").unwrap_or(path),
     ))
 }

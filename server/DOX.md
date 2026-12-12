@@ -8,47 +8,29 @@ contracts live in [AGENTS.md](AGENTS.md).
 
 ## Rate limits and threat
 
-The front door counts booking writes, admin and auth requests across Rust and Go
-in separate per-IP, epoch-aligned buckets. `BOOKING_WRITE_RATE_LIMIT` defaults to
-5 per 15 minutes, `ADMIN_RATE_LIMIT` to 60 per minute and `AUTH_RATE_LIMIT` to
-20 per 15 minutes, matching `mailserverd`. Route matching uses the Go middleware
-inventory, honors literal `/api` routes and the API mount, and excludes unpinned
-bare paths; unguarded routes override a limited subtree.
-Root pin checks use Go's decoded URL path, so an escaped spelling such as
-`/s%65tup/status` cannot evade the `/setup/status` bucket. Route selection still
-matches escaped segments independently, as Go's ServeMux does. The executable
-enforces these route budgets even when the JMAP pilot is not installed; this covers
-direct auth traffic that no longer passes through Go mailserver. A spent bucket
-uses the recorded Go 429; the gateway kill switch bypasses the limiter.
+The front door shares per-IP, epoch-aligned budgets across local and delegated
+requests. `BOOKING_WRITE_RATE_LIMIT` defaults to 5 per 15 minutes,
+`ADMIN_RATE_LIMIT` to 60 per minute and `AUTH_RATE_LIMIT` to 20 per 15 minutes.
+[Edge registrations](crates/edge-contract/DOX.md) declare the middleware,
+including explicit routes without a limiter that shadow limited subtrees.
+The literal `/api/` mount preserves escaped segment boundaries. Root pin checks
+use decoded paths so `/s%65tup/status` shares the `/setup/status` bucket.
+Unpinned bare paths reach an API redirect or the SPA.
 Additional buckets mirror Go's booking read (60/min), guest meeting read
 (120/min) and write (20/15 min per IP plus decoded meeting slug), setup
 (60/min), recovery upload (2400/min), telemetry (30/min), and link protection
 (60/min). Their `*_RATE_LIMIT` environment overrides use Go's names.
-When `SCIM_ENABLED` is set true, SCIM's registered routes use the separate
-`SCIM_RATE_LIMIT` bucket (120/min by default). Go also permits SCIM to be
-enabled through its config file; that source is not yet mirrored here, so
-disabled or unresolved SCIM requests defer to Go even if inventory says ON.
-The gateway starts its buckets cold and does not write `rate_limit_counters`.
-In the pinned Go build, a disposable-DB probe found that warm-up also starts
-cold: scanning the timestamp column into Go's integer variable fails. Go
-still periodically writes counters, an effect not yet reproduced by Rust.
+When `SCIM_ENABLED` is true, SCIM registrations use the separate
+`SCIM_RATE_LIMIT` bucket (120/min by default). Disabled SCIM requests reach
+the root mux. The gateway starts its buckets cold and does not write
+`rate_limit_counters`.
 
-Scope follows [#258's clarification](https://github.com/setjoin/setjoin/issues/258#issuecomment-6539052545):
-front-door budgets belong here; guest fallback, SCIM file configuration and
-other handler-level limits move with their families. Login/post-auth threat
-decisions move with Identity; no independent threat interceptor wraps Go's
-outer mailserver mux.
-
-The native CSRF and guest gates precede route-specific buckets (#406).
-JWT-bearing requests spend the route budget after guest containment; invalid
-credentials then get the native RequireAuth response. Neither condition hands
-the completed shape back to Go. See [terminal admission](bins/gateway/DOX.md#terminal-shared-admission-406). The executable
-also sends ON Rust-auth entries to Go auth until Identity ports its threat
-interceptor. The forwarding test `unmirrored_threat_pipeline_defers_rust_auth_to_go`
-covers the recorded feed-block, IP-block and allow outcomes. The captured Go
-responses and their reproduction method are in
-`bins/gateway/tests/golden/THREAT_RECORDING.md`; these are forwarding evidence,
-not local Rust threat-policy parity.
+Global CSRF checks precede the core budget. Guest containment runs before the
+route budget, followed by required session checks. A spent bucket returns 429.
+See [terminal admission](bins/gateway/DOX.md#terminal-shared-admission-406).
+The Rust auth authority owns login threat checks. The gateway test
+`proxy::qualified_auth_process_owns_threat_admission` checks delegated feed-block,
+IP-block and allow outcomes against [recorded responses](bins/gateway/tests/golden/THREAT_RECORDING.md).
 
 ## Database verification prerequisites
 
@@ -820,7 +802,7 @@ See `retired-docs:verification/2026-08-10-mail-platform-modernization.md`.
 3. GeoIP DB download (fail-open)
 4. Config atomic pointer + SIGHUP hot-reload goroutine
 5. PgBouncer pool (`DB_DSN`) + database-schema-version guard: refuse to start if `MAX(schema_migrations.version)` is behind the version the binary ships. Expected version is **derived** from the embedded `V<NNN>__*.sql` in `sql/dbschema/` (`dbschema.ExpectedVersion()`) — no constant to bump. The loud error names the pending files + `mailctl schema apply`.
-5a. Worker + owner pools (native-RLS W1b, INERT): `DB_WORKER_DSN` → `setjoin_worker` (BYPASSRLS) pool for cross-tenant carve-outs (the cron worker today), `DB_OWNER_DSN` → `setjoin_owner` pool for partition DDL. Both **default to `DB_DSN`** when unset — and when equal/unset they ALIAS the main pool (no second connection opened, no extra `defer Close`), so connection count is identical to today. Never `SET ROLE` on a shared pool.
+5a. The [boot preflight](crates/boot/DOX.md#wave-19-release-n1-fail-closed-posture-547) requires a separate `DB_WORKER_DSN` for cross-tenant work. Partition DDL uses the optional `DB_OWNER_DSN` and is skipped on runtime units without that credential. Never `SET ROLE` on a shared pool.
 6. Direct connection (`DB_DIRECT_DSN`) — LISTEN/NOTIFY only
 7. MinIO/SeaweedFS client init
 8. Monthly partition creation (`startup.EnsureMonthlyPartitions`, on the owner pool — new partitions are owner-owned; a thin `SELECT create_monthly_partitions(1)` — the catalog-derived reducer is the ONE owner of the month-partitioned table set, shared with the cron 25th task)
@@ -1731,7 +1713,7 @@ Moved verbatim from `server/AGENTS.md` to keep the hot rail concise while preser
 - `bins/updater` (`setjoin-updater`, #358–#359) — privileged updater/recovery process; [contract](bins/updater/DOX.md), [security divergences](bins/updater/SECURITY.md).
 - `crates/threat` (`setjoin-threat`, #202) — shared auth runtime, protocol admission and fallible HTTP IP-rule lookup; [contract](crates/threat/DOX.md).
 - `crates/http-wire` (`setjoin-http-wire`, #681) — shared HTTP response framing, Problem bodies, Go JSON encoding and bounded request decoding, query handling and HTML escaping. [Contract](crates/http-wire/DOX.md).
-- `crates/boot` (`setjoin-boot`, #415) — pre-listener startup checks; [contract](crates/boot/DOX.md).
+  - `crates/boot` (`setjoin-boot`, #415/#681) — host configuration, private auth paths, pre-listener checks and notification drain. See the [boot contract](crates/boot/DOX.md).
 - Shared mailbox mail-read grants (#419): [authz contract](crates/authz/DOX.md#mailbox-mail-read-grants-419).
 - Mailserver-local F21 self-service (#494): [identity contract](crates/domains/identity/SELF_SERVICE.md).
 - Shared Go UUID identifiers (#455): [contracts](crates/contracts/DOX.md#go-uuid-identifiers-455).

@@ -201,7 +201,7 @@ impl<K: KeySource> RecoveryCommands<K> {
                 request_id,
             );
         };
-        let item = String::from_utf8(crate::inventory::unescape(raw_item)).unwrap_or_default();
+        let item = String::from_utf8(crate::routes::unescape(raw_item)).unwrap_or_default();
         let failed = || {
             problem(
                 400,
@@ -457,7 +457,7 @@ impl<K: KeySource> RecoveryCommands<K> {
                 request_id,
             );
         };
-        let item = String::from_utf8(crate::inventory::unescape(raw_item)).unwrap_or_default();
+        let item = String::from_utf8(crate::routes::unescape(raw_item)).unwrap_or_default();
         let failed = || {
             problem(
                 400,
@@ -973,7 +973,7 @@ fn chunk_target(path: &str) -> Option<(&str, &str)> {
         .then_some((session, item))
 }
 fn decoded_uuid(raw: &str) -> Option<String> {
-    setjoin_blobs::recovery_uuid(&String::from_utf8(crate::inventory::unescape(raw)).ok()?)
+    setjoin_blobs::recovery_uuid(&String::from_utf8(crate::routes::unescape(raw)).ok()?)
 }
 fn empty_204(ctx: &RequestContext, request_id: String) -> Response<Body> {
     setjoin_http_wire::response::no_content(ctx.identity.proto, &request_id)

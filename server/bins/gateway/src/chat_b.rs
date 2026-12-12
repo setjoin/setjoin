@@ -20,40 +20,38 @@ impl<K: KeySource + 'static> Intercept for ChatBRoute<K> {
     }
     fn matches(&self, r: &Request<Body>) -> bool {
         if matches!(*r.method(), Method::GET | Method::HEAD)
-            && crate::inventory::path_score("/api/chat/unfurl/image/{sha256}", r.uri().path())
+            && crate::routes::path_score("/api/chat/unfurl/image/{sha256}", r.uri().path())
                 .is_some()
         {
             return true;
         }
 
         if matches!(*r.method(), Method::GET | Method::HEAD)
-            && crate::inventory::path_score("/api/chat/polls/{id}/results", r.uri().path())
-                .is_some()
+            && crate::routes::path_score("/api/chat/polls/{id}/results", r.uri().path()).is_some()
         {
             return true;
         }
 
         if r.method() == Method::POST
-            && crate::inventory::path_score("/api/chat/polls/{id}/close", r.uri().path()).is_some()
+            && crate::routes::path_score("/api/chat/polls/{id}/close", r.uri().path()).is_some()
         {
             return true;
         }
 
         if r.method() == Method::POST
-            && crate::inventory::path_score("/api/chat/polls/{id}/vote", r.uri().path()).is_some()
+            && crate::routes::path_score("/api/chat/polls/{id}/vote", r.uri().path()).is_some()
         {
             return true;
         }
 
         if r.method() == Method::DELETE
-            && crate::inventory::path_score("/api/chat/scheduled/{actionId}", r.uri().path())
-                .is_some()
+            && crate::routes::path_score("/api/chat/scheduled/{actionId}", r.uri().path()).is_some()
         {
             return true;
         }
 
         if matches!(*r.method(), Method::GET | Method::HEAD)
-            && crate::inventory::path_score("/api/chat/scheduled", r.uri().path()).is_some()
+            && crate::routes::path_score("/api/chat/scheduled", r.uri().path()).is_some()
         {
             return true;
         }
@@ -65,23 +63,22 @@ impl<K: KeySource + 'static> Intercept for ChatBRoute<K> {
                 "/api/chat/messages/{id}/translate",
             ]
             .iter()
-            .any(|p| crate::inventory::path_score(p, r.uri().path()).is_some())
+            .any(|p| crate::routes::path_score(p, r.uri().path()).is_some())
         {
             return true;
         }
 
         (matches!(*r.method(), Method::GET | Method::HEAD)
-            && (crate::inventory::path_score("/api/chat/search", r.uri().path()).is_some()
-                || crate::inventory::path_score("/api/chat/my-threads", r.uri().path()).is_some()
-                || crate::inventory::path_score("/api/chat/saves", r.uri().path()).is_some()
-                || crate::inventory::path_score("/api/chat/messages/{id}/thread", r.uri().path())
+            && (crate::routes::path_score("/api/chat/search", r.uri().path()).is_some()
+                || crate::routes::path_score("/api/chat/my-threads", r.uri().path()).is_some()
+                || crate::routes::path_score("/api/chat/saves", r.uri().path()).is_some()
+                || crate::routes::path_score("/api/chat/messages/{id}/thread", r.uri().path())
                     .is_some()))
             || (r.method() == Method::POST
-                && crate::inventory::path_score("/api/chat/messages/{id}/save", r.uri().path())
+                && crate::routes::path_score("/api/chat/messages/{id}/save", r.uri().path())
                     .is_some())
             || (matches!(*r.method(), Method::PATCH | Method::DELETE)
-                && crate::inventory::path_score("/api/chat/messages/{id}", r.uri().path())
-                    .is_some())
+                && crate::routes::path_score("/api/chat/messages/{id}", r.uri().path()).is_some())
     }
     fn admits_member(&self, h: hyper::HeaderMap, s: &'static str) -> BoxFuture<bool> {
         let (exec, keys, issuer) = (self.exec.clone(), self.keys.clone(), self.issuer.clone());
@@ -121,7 +118,7 @@ impl<K: KeySource + 'static> Intercept for ChatBRoute<K> {
                 );
                 return response;
             }
-            let decoded = crate::chat::go_utf8(&crate::inventory::unescape(r.uri().path()));
+            let decoded = crate::chat::go_utf8(&crate::routes::unescape(r.uri().path()));
             let instance = decoded.strip_prefix("/api").unwrap_or(&decoded).to_owned();
 
             let verdict =
@@ -165,7 +162,7 @@ impl<K: KeySource + 'static> Intercept for ChatBRoute<K> {
             }
 
             if r.method() == Method::POST
-                && crate::inventory::path_score("/api/chat/messages/{id}/translate", r.uri().path())
+                && crate::routes::path_score("/api/chat/messages/{id}/translate", r.uri().path())
                     .is_some()
             {
                 let language = crate::chat_channels::problem_language(r.headers());
@@ -183,7 +180,7 @@ impl<K: KeySource + 'static> Intercept for ChatBRoute<K> {
                 .await;
             }
             if r.method() == Method::POST
-                && crate::inventory::path_score("/api/chat/messages/{id}/reactions", r.uri().path())
+                && crate::routes::path_score("/api/chat/messages/{id}/reactions", r.uri().path())
                     .is_some()
             {
                 let path = instance.as_str();
@@ -219,7 +216,7 @@ impl<K: KeySource + 'static> Intercept for ChatBRoute<K> {
                 };
             }
             if r.method() == Method::POST
-                && crate::inventory::path_score("/api/chat/messages/{id}/pin", r.uri().path())
+                && crate::routes::path_score("/api/chat/messages/{id}/pin", r.uri().path())
                     .is_some()
             {
                 let path = instance.as_str();
@@ -242,7 +239,7 @@ impl<K: KeySource + 'static> Intercept for ChatBRoute<K> {
                     }
                 };
             }
-            if crate::inventory::path_score("/api/chat/scheduled", r.uri().path()).is_some() {
+            if crate::routes::path_score("/api/chat/scheduled", r.uri().path()).is_some() {
                 let path = instance.as_str();
                 return match setjoin_chat::members::scheduled(&factory, &user).await {
                     Ok(value) => read_reply(&value, instance.as_str(), &c, id),
@@ -250,12 +247,11 @@ impl<K: KeySource + 'static> Intercept for ChatBRoute<K> {
                 };
             }
             if r.method() == Method::POST
-                && crate::inventory::path_score("/api/chat/polls/{id}/vote", r.uri().path())
-                    .is_some()
+                && crate::routes::path_score("/api/chat/polls/{id}/vote", r.uri().path()).is_some()
             {
                 let path = instance.as_str();
                 let Some(poll) = r.uri().path().split('/').nth(4).and_then(|s| {
-                    String::from_utf8(crate::inventory::unescape(s))
+                    String::from_utf8(crate::routes::unescape(s))
                         .ok()?
                         .parse::<i64>()
                         .ok()
@@ -285,12 +281,11 @@ impl<K: KeySource + 'static> Intercept for ChatBRoute<K> {
                 };
             }
             if r.method() == Method::POST
-                && crate::inventory::path_score("/api/chat/polls/{id}/close", r.uri().path())
-                    .is_some()
+                && crate::routes::path_score("/api/chat/polls/{id}/close", r.uri().path()).is_some()
             {
                 let path = instance.as_str();
                 let Some(poll) = r.uri().path().split('/').nth(4).and_then(|s| {
-                    String::from_utf8(crate::inventory::unescape(s))
+                    String::from_utf8(crate::routes::unescape(s))
                         .ok()?
                         .parse::<i64>()
                         .ok()
@@ -307,12 +302,10 @@ impl<K: KeySource + 'static> Intercept for ChatBRoute<K> {
                     }
                 };
             }
-            if crate::inventory::path_score("/api/chat/polls/{id}/results", r.uri().path())
-                .is_some()
-            {
+            if crate::routes::path_score("/api/chat/polls/{id}/results", r.uri().path()).is_some() {
                 let path = instance.as_str();
                 let Some(poll) = r.uri().path().split('/').nth(4).and_then(|s| {
-                    String::from_utf8(crate::inventory::unescape(s))
+                    String::from_utf8(crate::routes::unescape(s))
                         .ok()?
                         .parse::<i64>()
                         .ok()
@@ -324,7 +317,7 @@ impl<K: KeySource + 'static> Intercept for ChatBRoute<K> {
                     Err(ref error) => failure(error, path, &c, id),
                 };
             }
-            if crate::inventory::path_score("/api/chat/unfurl/image/{sha256}", r.uri().path())
+            if crate::routes::path_score("/api/chat/unfurl/image/{sha256}", r.uri().path())
                 .is_some()
             {
                 let raw = r
@@ -332,7 +325,7 @@ impl<K: KeySource + 'static> Intercept for ChatBRoute<K> {
                     .path()
                     .split('/')
                     .nth(5)
-                    .map(crate::inventory::unescape)
+                    .map(crate::routes::unescape)
                     .unwrap_or_default();
                 let Some(store) = store else {
                     return opaque_not_found(&c, id);
@@ -391,7 +384,7 @@ impl<K: KeySource + 'static> Intercept for ChatBRoute<K> {
                 return response;
             }
             if r.method() == Method::DELETE
-                && crate::inventory::path_score("/api/chat/scheduled/{actionId}", r.uri().path())
+                && crate::routes::path_score("/api/chat/scheduled/{actionId}", r.uri().path())
                     .is_some()
             {
                 let path = instance.as_str();
@@ -400,7 +393,7 @@ impl<K: KeySource + 'static> Intercept for ChatBRoute<K> {
                     .path()
                     .split('/')
                     .nth(4)
-                    .map(crate::inventory::unescape)
+                    .map(crate::routes::unescape)
                     .unwrap_or_default();
                 let Some(action) = uuid(&raw) else {
                     return super::chat::problem(400, "invalid actionId", path, &c, id);
@@ -494,7 +487,7 @@ impl<K: KeySource + 'static> Intercept for ChatBRoute<K> {
                     }
                 };
             }
-            if crate::inventory::path_score("/api/chat/search", r.uri().path()).is_some() {
+            if crate::routes::path_score("/api/chat/search", r.uri().path()).is_some() {
                 let path = instance.as_str();
                 let query = super::chat::query_bytes(&r, "q").unwrap_or_default();
                 if query.is_empty() {
@@ -552,7 +545,7 @@ impl<K: KeySource + 'static> Intercept for ChatBRoute<K> {
                     Err(ref error) => failure(error, path, &c, id),
                 };
             }
-            if crate::inventory::path_score("/api/chat/my-threads", r.uri().path()).is_some() {
+            if crate::routes::path_score("/api/chat/my-threads", r.uri().path()).is_some() {
                 let path = instance.as_str();
                 let limit = super::chat::query(&r, "limit")
                     .filter(|s| !s.is_empty())
@@ -597,14 +590,14 @@ impl<K: KeySource + 'static> Intercept for ChatBRoute<K> {
 fn message_id(path: &str, suffix: &str) -> Option<String> {
     let p: Vec<_> = path.split('/').collect();
     if p.len() != (if suffix.is_empty() { 5 } else { 6 })
-        || crate::inventory::unescape(p[1]) != b"api"
-        || crate::inventory::unescape(p[2]) != b"chat"
-        || crate::inventory::unescape(p[3]) != b"messages"
-        || (!suffix.is_empty() && crate::inventory::unescape(p[5]) != suffix.as_bytes())
+        || crate::routes::unescape(p[1]) != b"api"
+        || crate::routes::unescape(p[2]) != b"chat"
+        || crate::routes::unescape(p[3]) != b"messages"
+        || (!suffix.is_empty() && crate::routes::unescape(p[5]) != suffix.as_bytes())
     {
         return None;
     }
-    Some(String::from_utf8_lossy(&crate::inventory::unescape(p[4])).into_owned())
+    Some(String::from_utf8_lossy(&crate::routes::unescape(p[4])).into_owned())
 }
 
 fn failure(

@@ -47,6 +47,11 @@ pub struct Upstream {
 impl Upstream {
     /// `base` must be an absolute `http://host:port` URI with no path.
     pub fn new(base: Uri) -> Result<Self, String> {
+        Self::validate_base(&base)?;
+        Ok(Self::with_base(Some(base)))
+    }
+
+    pub(crate) fn validate_base(base: &Uri) -> Result<(), String> {
         if base.scheme_str() != Some("http") || base.authority().is_none() {
             return Err(format!("upstream must be http://host:port, got {base}"));
         }
@@ -55,7 +60,7 @@ impl Upstream {
                 "upstream must not carry a path or query, got {base}"
             ));
         }
-        Ok(Self::with_base(Some(base)))
+        Ok(())
     }
 
     /// An offline recording has no destination and returns 502 on forwarding.

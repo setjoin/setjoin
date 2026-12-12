@@ -64,7 +64,7 @@ pub(crate) fn allowed(method: &hyper::Method, path: &str) -> bool {
             })
             .collect()
     });
-    let decoded = String::from_utf8_lossy(&crate::inventory::unescape(path)).into_owned();
+    let decoded = String::from_utf8_lossy(&crate::routes::unescape(path)).into_owned();
     let p = if decoded.starts_with("/api/") {
         &decoded[4..]
     } else {

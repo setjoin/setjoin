@@ -512,6 +512,13 @@ async fn mutant_database(
                 "v_new_state := bump_email_state(p_mailbox_id);",
                 "v_new_state := bump_email_state(p_mailbox_id); PERFORM bump_email_state(p_mailbox_id);")?;
         } else {
+            // V322 pins the reducer search path. Include the fixture schema
+            // only in this isolated copy and keep the exact message timestamp.
+            replace_mutant_once(
+                &mut definition,
+                "SET search_path TO 'pg_catalog', 'public', 'pg_temp'",
+                &format!("SET search_path TO 'pg_catalog', '{schema}', 'public', 'pg_temp'"),
+            )?;
             // Expose an owner-backed view only in this disposable mutant schema
             // so the application predicate is tested independently of RLS.
             sql.push_str(&format!(
@@ -524,8 +531,8 @@ async fn mutant_database(
                 "FROM messages WHERE id = v_id FOR UPDATE;",
             )?;
             replace_mutant_once(&mut definition,
-                "WHERE id = v_id AND mailbox_id = p_mailbox_id\n          RETURNING is_read INTO v_new_read;",
-                "WHERE id = v_id\n          RETURNING is_read INTO v_new_read;")?;
+                "WHERE id = v_id AND received_at = v_msg_received_at AND mailbox_id = p_mailbox_id\n          RETURNING is_read INTO v_new_read;",
+                "WHERE id = v_id AND received_at = v_msg_received_at\n          RETURNING is_read INTO v_new_read;")?;
         }
         sql.push_str(&definition);
         sql.push_str("; ");

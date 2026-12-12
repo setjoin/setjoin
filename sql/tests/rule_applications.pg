@@ -1,6 +1,6 @@
 -- #767. Use actual delivery and the leased, cursor-based sweep entry points.
 BEGIN;
-SELECT plan(40);
+SELECT plan(41);
 SELECT mk_account('rule-owner') AS mb, mk_account('rule-neighbor') AS other_mb \gset
 SELECT user_id AS actor, email AS addr FROM mailboxes WHERE id = :mb \gset
 
@@ -260,6 +260,17 @@ SELECT deliver('raw-response','<incoming-response@shop.test>','outside@shop.test
     'body',NULL,100,FALSE,now(),'pass','pass','pass',0.0,NULL);
 SELECT is(rule_was_rescued(:other_mb,:automatic,now(),NULL),false,
     'incoming replies from correspondents do not count as user submissions');
+
+SET LOCAL ROLE setjoin_app;
+SET LOCAL app.current_mailbox_id = :'mb';
+SET LOCAL app.current_user_id = :'actor';
+SELECT jmap_email_set_update(:mb, jsonb_build_object(:'unrelated',
+    jsonb_build_object('mailboxIds',jsonb_build_object(:'label',true))));
+SELECT ok(EXISTS (SELECT 1 FROM message_tags WHERE message_id=:unrelated
+                   AND received_at=now() AND tag_id=:label AND NOT is_primary)
+    AND (SELECT folder_id=:inbox FROM messages WHERE mailbox_id=:mb AND id=:unrelated),
+    'a full map replacing Inbox with a label keeps legacy label-only membership and folder behavior');
+RESET ROLE;
 
 SELECT * FROM finish();
 ROLLBACK;

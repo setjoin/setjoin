@@ -5,12 +5,16 @@ use setjoin_pg::rls_preflight::{inspect_rls_posture_app_pool, DsnRoleSummary, Po
 pub use setjoin_pg::rls_preflight::{BootPosture, EnforcementMode};
 use setjoin_pg::{boot::MonthlyPartitions, AppPool, WorkerPool};
 pub mod geoip;
+mod host_config;
+mod internal_path;
 pub mod notify_drain;
 mod secrets;
 mod storage;
 pub mod subsystems;
 mod upgrade;
 
+pub use host_config::HostConfig;
+pub use internal_path::{AuthPath, INTERNAL_ONLY_AUTH_PATHS};
 pub use subsystems::Subsystems;
 
 /// A refused boot always exits non-zero (exit 1 after #297). Keeps the process

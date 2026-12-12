@@ -33,7 +33,6 @@ negotiate-auth = "=0.4.0"
 setjoin-threat = { path = "../../crates/threat" }
 setjoin-boot = { path = "../../crates/boot" }
 setjoin-tls = { path = "../../crates/tls" }
-serde-saphyr = { version = "=2.0.0", default-features = false, features = ["deserialize"] }
 setjoin-mime = { path = "../../crates/mime" }
 scraper = { version = "=0.29.0", default-features = false, features = ["deterministic"] }
 html-escape = "=0.3.0"

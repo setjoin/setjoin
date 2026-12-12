@@ -822,7 +822,6 @@ mod tests {
                 client_ip: "127.0.0.1".parse().unwrap(),
                 proto: "http",
             },
-            upstream: crate::proxy::Upstream::disabled(),
         };
         let response = route.handle(request, context).await;
         assert_eq!(response.status(), 200);

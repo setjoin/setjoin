@@ -205,6 +205,11 @@ pub fn full(bytes: impl Into<Bytes>) -> TestBody {
         .boxed()
 }
 
+/// A transport belongs to the recording adapter that requested it.
+pub fn replay_client(addr: SocketAddr) -> setjoin_gateway::Upstream {
+    setjoin_gateway::Upstream::new(format!("http://{addr}").parse().unwrap()).unwrap()
+}
+
 /// Starts a fake upstream that answers every request with `handler`.
 pub async fn fake_upstream<F, Fut>(handler: F) -> SocketAddr
 where

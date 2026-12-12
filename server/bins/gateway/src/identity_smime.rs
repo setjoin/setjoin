@@ -10,18 +10,18 @@ use setjoin_pg::{CommandOutcome, Rejection};
 
 pub(crate) fn matches(r: &Request<Body>) -> bool {
     (*r.method() == Method::DELETE
-        && crate::inventory::path_score("/auth/me/smime/recipient-certs/{id}", r.uri().path())
+        && crate::routes::path_score("/auth/me/smime/recipient-certs/{id}", r.uri().path())
             .is_some())
         || (matches!(*r.method(), Method::GET | Method::HEAD | Method::POST)
-            && crate::inventory::path_score("/auth/me/smime/recipient-certs", r.uri().path())
+            && crate::routes::path_score("/auth/me/smime/recipient-certs", r.uri().path())
                 .is_some())
         || (*r.method() == Method::POST
-            && crate::inventory::path_score("/auth/me/smime/certs/{id}/default", r.uri().path())
+            && crate::routes::path_score("/auth/me/smime/certs/{id}/default", r.uri().path())
                 .is_some())
         || (matches!(*r.method(), Method::GET | Method::HEAD | Method::POST)
-            && crate::inventory::path_score("/auth/me/smime/certs", r.uri().path()).is_some())
+            && crate::routes::path_score("/auth/me/smime/certs", r.uri().path()).is_some())
         || (*r.method() == Method::DELETE
-            && crate::inventory::path_score("/auth/me/smime/certs/{id}", r.uri().path()).is_some())
+            && crate::routes::path_score("/auth/me/smime/certs/{id}", r.uri().path()).is_some())
 }
 
 struct Form {
