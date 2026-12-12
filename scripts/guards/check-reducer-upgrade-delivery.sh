@@ -45,7 +45,8 @@ if not reducers:
     print("reducer-upgrade-delivery: PASS (no changed reducer files)")
     sys.exit(0)
 
-# Ignore comments and SQL strings/bodies so mentions of a definition are not delivery.
+# Mask comments and string/dollar-quoted literals with equal-length spaces so
+# character offsets stay aligned with the raw SQL while keeping identifiers intact.
 tokens = re.compile(
     r"--[^\n]*|/\*|\$(?P<tag>[a-zA-Z_][a-zA-Z_0-9]*|)\$.*?\$(?P=tag)\$"
     r"|\b[Ee]'(?:\\.|''|[^'\\])*'|'(?:''|[^'])*'|(?P<identifier>\"(?:\"\"|[^\"])*\")",
@@ -60,11 +61,12 @@ ddl = re.compile(
 )
 
 
-def code(sql):
+def mask_preserving_offsets(sql):
     pieces = []
     pos = 0
     while token := tokens.search(sql, pos):
         pieces.append(sql[pos:token.start()])
+        start = token.start()
         pos = token.end()
         if token[0] == "/*":
             depth = 1
@@ -75,8 +77,13 @@ def code(sql):
                     break
             else:
                 sys.exit("reducer-upgrade-delivery: unterminated block comment")
+            pieces.append(" " * (pos - start))
+            continue
         name = token["identifier"]
-        pieces.append(name if name and re.fullmatch(identifier, name, re.IGNORECASE) else " ")
+        if name and re.fullmatch(identifier, name, re.IGNORECASE):
+            pieces.append(name)
+        else:
+            pieces.append(" " * (pos - start))
     pieces.append(sql[pos:])
     return "".join(pieces)
 
@@ -103,37 +110,62 @@ def param_arity(masked_sql, open_paren_index):
         pos += 1
     if depth != 0:
         sys.exit("reducer-upgrade-delivery: unterminated function parameter list")
-    return params
+    return params, pos
 
 
-def extract_signatures(sql):
-    masked = code(sql)
-    sigs = set()
+def extract_definitions(sql):
+    masked = mask_preserving_offsets(sql)
+    defs = {}
     for match in ddl.finditer(masked):
         schema = (match["schema"] or "public").strip('"').lower()
-        if schema in {"public", "auth"}:
-            arity = param_arity(masked, match.end() - 1)
-            sigs.add((schema, match["name"].strip('"').lower(), arity))
-    return sigs
+        if schema not in {"public", "auth"}:
+            continue
+        arity, after_params = param_arity(masked, match.end() - 1)
+        semi = masked.find(";", after_params)
+        end = semi + 1 if semi != -1 else len(sql)
+        sig = (schema, match["name"].strip('"').lower(), arity)
+        defs.setdefault(sig, []).append(sql[match.start():end].strip())
+    return defs
 
+
+def show_optional(ref, path):
+    proc = subprocess.run(
+        ["git", "-C", repo, "show", f"{ref}:{path}"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+    )
+    if proc.returncode != 0:
+        return None
+    return proc.stdout.decode("utf-8")
+
+
+merge_base = git("merge-base", base, "HEAD").decode("utf-8").strip()
 
 delivered = {
     sig
     for path in paths
     if re.fullmatch(r"sql/dbschema/V(?!0*1__)[0-9]+__[^/]+\.sql", path)
-    for sig in extract_signatures(git("show", f"HEAD:{path}").decode("utf-8"))
+    for sig in extract_definitions(git("show", f"HEAD:{path}").decode("utf-8"))
 }
-missing = [
-    f"{path}: {schema}.{name}/{arity}"
-    for path in reducers
-    for schema, name, arity in sorted(
-        extract_signatures(git("show", f"HEAD:{path}").decode("utf-8")) - delivered
-    )
-]
+
+missing = []
+for path in reducers:
+    head_defs = extract_definitions(git("show", f"HEAD:{path}").decode("utf-8"))
+    base_sql = show_optional(merge_base, path)
+    base_defs = extract_definitions(base_sql) if base_sql is not None else {}
+    changed_sigs = {
+        sig for sig, bodies in head_defs.items() if base_defs.get(sig) != bodies
+    }
+    for schema, name, arity in sorted(changed_sigs - delivered):
+        missing.append(f"{path}: {schema}.{name}/{arity}")
+
 if missing:
     for item in missing:
-        print(f"reducer-upgrade-delivery: {item} needs CREATE FUNCTION or CREATE OR REPLACE FUNCTION "
-              "with matching arity in a changed forward sql/dbschema/V*.sql migration", file=sys.stderr)
+        print(
+            f"reducer-upgrade-delivery: {item} needs CREATE FUNCTION or CREATE OR REPLACE FUNCTION "
+            "with matching arity in a changed forward sql/dbschema/V*.sql migration",
+            file=sys.stderr,
+        )
     sys.exit(1)
 
 print("reducer-upgrade-delivery: PASS (changed reducers have matching migration definitions)")
@@ -161,7 +193,9 @@ if [[ "${1:-}" == "--self-test" ]]; then
   mkdir -p "$tmp/sql/reducers" "$tmp/sql/dbschema"
   reducer="$tmp/sql/reducers/sample.sql"
   migration="$tmp/sql/dbschema/V999__sample.sql"
-  printf '%s\n' 'CREATE FUNCTION sample_fn(p_a int) RETURNS int LANGUAGE sql AS $$ SELECT p_a $$;' >"$reducer"
+  printf '%s\n%s\n' \
+    'CREATE FUNCTION sample_fn(p_a int) RETURNS int LANGUAGE sql AS $$ SELECT p_a $$;' \
+    'CREATE FUNCTION untouched_fn() RETURNS int LANGUAGE sql AS $$ SELECT 42 $$;' >"$reducer"
   git -C "$tmp" add sql
   commit_fixture() {
     git -C "$tmp" -c user.name=Guard -c user.email=guard@example.invalid \
@@ -172,7 +206,9 @@ if [[ "${1:-}" == "--self-test" ]]; then
   REDUCER_UPGRADE_BASE="$(git -C "$tmp" rev-parse HEAD)"
   check_delivery "$tmp"
 
-  printf '%s\n' 'CREATE /* probe */ FUNCTION sample_fn(p_a int, p_b int DEFAULT 1) RETURNS int LANGUAGE sql AS $$ SELECT p_a + p_b $$;' >"$reducer"
+  printf '%s\n%s\n' \
+    'CREATE /* probe */ FUNCTION sample_fn(p_a int, p_b int DEFAULT 1) RETURNS int LANGUAGE sql AS $$ SELECT p_a + p_b $$;' \
+    'CREATE FUNCTION untouched_fn() RETURNS int LANGUAGE sql AS $$ SELECT 42 $$;' >"$reducer"
   git -C "$tmp" add sql
   commit_fixture 'change reducer only'
   if output="$(check_delivery "$tmp" 2>&1)" || [[ "$output" != *'sample.sql: public.sample_fn/2 needs'* ]]; then
@@ -199,6 +235,7 @@ if [[ "${1:-}" == "--self-test" ]]; then
     exit 1
   fi
 
+  # Delivering ONLY the changed sample_fn/2 (not untouched_fn/0) MUST pass.
   rm -f "$tmp/sql/dbschema/V001__baseline.sql"
   printf '%s\n' 'CREATE OR REPLACE FUNCTION public.sample_fn(p_a int, p_b int DEFAULT 1) RETURNS int LANGUAGE sql AS $$ SELECT p_a + p_b $$;' >"$migration"
   git -C "$tmp" add -A sql
