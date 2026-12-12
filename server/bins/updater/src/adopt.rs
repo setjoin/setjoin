@@ -1,6 +1,6 @@
 //! Initial immutable adoption of one complete unified release.
 use crate::{files::*, stage};
-#[cfg(not(feature = "oracle-mutants"))]
+
 use anyhow::Context;
 use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};
@@ -67,12 +67,12 @@ pub fn execute(mut flags: BTreeMap<String, String>) -> Result<()> {
             let id = stage::active(&root, "current")?;
             let dir = root.join("releases").join(&id);
             let has_manifest = entry_exists(&dir.join("manifest.json"))?;
-            #[cfg(not(feature = "oracle-mutants"))]
+
             ensure!(
                 !(has_manifest && entry_exists(&dir.join("adoption.json"))?),
                 "current release carries both adoption.json and manifest.json; refusing to adopt"
             );
-            let adopted_path = if has_manifest && cfg!(not(feature = "oracle-mutants")) {
+            let adopted_path = if has_manifest {
                 dir.join("no-adoption-for-managed")
             } else {
                 dir.join("adoption.json")
@@ -89,11 +89,11 @@ pub fn execute(mut flags: BTreeMap<String, String>) -> Result<()> {
                     // activation: manifest.digest, canonical identity and the
                     // installed.evidence.json content digest. A tampered managed
                     // `current` must remain untouched.
-                    #[cfg(not(feature = "oracle-mutants"))]
+
                     stage::validate_managed(&root, &id).context(
                         "managed current release failed content verification; refusing to adopt",
                     )?;
-                    #[cfg(not(feature = "oracle-mutants"))]
+
                     stage::verify_authentic(&dir, &id, &roots)
                         .context("managed current release is not authenticated by the signed manifest; refusing to adopt")?;
                     let m = setjoin_release_format::Manifest::parse(&read(

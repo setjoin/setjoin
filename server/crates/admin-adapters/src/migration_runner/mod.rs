@@ -140,10 +140,7 @@ pub struct Batch {
 /// administrator-created never runs in clear. This covers an omitted mode that inherited the
 /// administrator's `none` and jobs created before the self-service routes refused it.
 fn refuse_plaintext(cfg: &ImapConfig, admin_job: bool) -> Result<(), String> {
-    if !admin_job
-        && cfg.tls_mode == "none"
-        && !setjoin_contracts::mutants::on("self-service-runs-plaintext-imap")
-    {
+    if !admin_job && cfg.tls_mode == "none" {
         return Err("plaintext IMAP (tls_mode none) is not allowed for a self-service job".into());
     }
     Ok(())
@@ -1207,9 +1204,7 @@ impl Inner {
             // caller's. Frozen Go inherited it for every job, letting a user reach any internal
             // host the admin had allowlisted.
             let admin_job = job.get("self_service").and_then(Value::as_bool) == Some(false);
-            if !admin_job
-                && !setjoin_contracts::mutants::on("self-service-inherits-private-allowlist")
-            {
+            if !admin_job {
                 cfg.private_hosts.clear();
                 cfg.private_cidrs.clear();
             }
@@ -1318,16 +1313,7 @@ impl Inner {
                 }
             };
             let result = self
-                .handle_batch(
-                    db,
-                    id,
-                    mailbox,
-                    js,
-                    batch,
-                    &mut progress,
-                    true,
-                    generation,
-                )
+                .handle_batch(db, id, mailbox, js, batch, &mut progress, true, generation)
                 .await;
             if let Err(stop) = result {
                 self.update_progress(db, id, "connector", progress.json())

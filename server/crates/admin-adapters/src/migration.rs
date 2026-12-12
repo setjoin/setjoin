@@ -41,21 +41,9 @@ pub fn public_host_usable(host: &str) -> bool {
 /// query-escaped and `redirect_uri` is built from the configured public host, never from the
 /// client-supplied `Host` header (frozen Go concatenated the stored client id unescaped and
 /// trusted the Host header, so a poisoned Host steered the consent to an attacker's host).
-pub fn consent_url(
-    auth_base: &str,
-    client_id: &str,
-    public_host: &str,
-    request_host: &str,
-    token: &str,
-) -> String {
-    let restored = setjoin_contracts::mutants::on("m365-consent-untrusted");
-    let host = if restored { request_host } else { public_host };
-    let client = if restored {
-        client_id.to_owned()
-    } else {
-        query_escape(client_id)
-    };
-    let redirect = format!("https://{host}/admin/migration/m365/callback");
+pub fn consent_url(auth_base: &str, client_id: &str, public_host: &str, token: &str) -> String {
+    let client = query_escape(client_id);
+    let redirect = format!("https://{public_host}/admin/migration/m365/callback");
     format!(
         "{auth_base}/organizations/adminconsent?client_id={client}&redirect_uri={}&state={}",
         query_escape(&redirect),
@@ -801,9 +789,7 @@ impl<K: KeySource + 'static> Intercept for MigrationRoute<K> {
                     // Owner-approved security fix #531 (2026-11-06): with HOSTNAME unset, empty or
                     // "localhost" the consent redirect would be https://localhost (frozen Go
                     // trusted the request Host instead); refuse rather than steer the consent.
-                    if !public_host_usable(&public_host)
-                        && !setjoin_contracts::mutants::on("m365-connect-localhost")
-                    {
+                    if !public_host_usable(&public_host) {
                         return text_error(503, "public hostname is not configured", &c, &id);
                     }
                     let cloud = match query(r.uri(), "cloud").unwrap_or_default().as_str() {
@@ -848,15 +834,7 @@ impl<K: KeySource + 'static> Intercept for MigrationRoute<K> {
                         .chain(b.iter())
                         .map(|x| format!("{x:02x}"))
                         .collect();
-                    let host = r
-                        .headers()
-                        .get("host")
-                        .and_then(|v| v.to_str().ok())
-                        .map(str::to_owned)
-                        .or_else(|| r.uri().authority().map(|a| a.to_string()))
-                        .unwrap_or_default();
-                    let consent =
-                        consent_url(auth_base, &cfg.client_id, &public_host, &host, &token);
+                    let consent = consent_url(auth_base, &cfg.client_id, &public_host, &token);
                     // hexEscapeNonASCII
                     let mut location = String::new();
                     for b in consent.bytes() {

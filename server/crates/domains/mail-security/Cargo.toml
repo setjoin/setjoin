@@ -8,7 +8,6 @@ autotests = false
 
 [features]
 # Test-only: restores the frozen-Go S/MIME trust cache defects (SETJOIN_MAILSEC_MUTANT).
-oracle-mutants = ["setjoin-contracts/oracle-mutants", "setjoin-certificates/oracle-mutants"]
 
 [dependencies]
 setjoin-authz = { path = "../../authz" }

@@ -371,7 +371,7 @@ impl RuleRequest {
         };
         let grants = authority::resolve(&self.tx, user, auth.context())
             .await
-            .unwrap_or_else(|_| authority::lookup_failed(auth.context()));
+            .unwrap_or_else(|_| authority::lookup_failed());
         let admin = self.tx.mint_admin_from_authorized(auth, ip).await.ok();
         let forwarding_write = self.r.method() == Method::PATCH
             || (path == "/admin/rules"

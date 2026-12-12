@@ -405,13 +405,6 @@ async fn activate(
 /// #506: a real terminal, not merely a character device. `/dev/null`, `/dev/zero`
 /// and other non-tty character devices (systemd, cron, `ssh -n`) are refused.
 fn stdin_is_terminal() -> bool {
-    #[cfg(feature = "oracle-mutants")]
-    {
-        // Restored Go bug: any character device on fd 0 counts.
-        use std::os::unix::fs::FileTypeExt;
-        std::fs::metadata("/proc/self/fd/0").is_ok_and(|m| m.file_type().is_char_device())
-    }
-    #[cfg(not(feature = "oracle-mutants"))]
     {
         // SAFETY: isatty only inspects descriptor 0 and has no memory effects.
         unsafe { libc::isatty(0) == 1 }

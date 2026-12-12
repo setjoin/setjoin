@@ -222,18 +222,13 @@ pub async fn sync_log(
     Ok(format!("[{}]", out.join(",")) + "\n")
 }
 
-/// Test-only (feature `oracle-mutants`, mutant `dirsync-conflicts-unscoped`).
-fn conflicts_unscoped() -> bool {
-    setjoin_contracts::mutants::on("dirsync-conflicts-unscoped")
-}
-
 /// Owner-approved security fix 2026-11-05 (#510): only the conflicts of users the caller reaches.
 pub async fn conflicts(
     factory: &TxFactory,
     admin: &AdminPermissionProof,
 ) -> Result<String, StatementFailure> {
     let actor_id = admin.actor().get();
-    let unscoped = conflicts_unscoped();
+    let unscoped = false;
     let rows = factory
         .run_admin_read_contract(admin, &sql::CONFLICTS_LIST, &[&actor_id, &unscoped])
         .await?;
@@ -276,7 +271,7 @@ pub async fn resolve_conflict(
     operation: [u8; 16],
 ) -> CommandOutcome<i64, StatementFailure> {
     let actor_id = admin.actor().get();
-    let unscoped = conflicts_unscoped();
+    let unscoped = false;
     let env = envelope(
         user.user(),
         user.generation(),
@@ -304,7 +299,7 @@ pub async fn resolve_all(
     operation: [u8; 16],
 ) -> CommandOutcome<i64, StatementFailure> {
     let actor_id = admin.actor().get();
-    let unscoped = conflicts_unscoped();
+    let unscoped = false;
     let env = envelope(
         user.user(),
         user.generation(),
@@ -331,13 +326,7 @@ pub async fn field_policy(
     user: i64,
 ) -> Result<String, StatementFailure> {
     let actor_id = admin.actor().get();
-    let contract = if setjoin_contracts::mutants::on("fieldpolicy-get-foreign") {
-        &sql::FIELD_POLICY_GET_FOREIGN
-    } else if setjoin_contracts::mutants::on("fieldpolicy-any-grant") {
-        &sql::FIELD_POLICY_GET_ANY_GRANT
-    } else {
-        &sql::FIELD_POLICY_GET_PERM
-    };
+    let contract = &sql::FIELD_POLICY_GET_PERM;
     let rows = factory
         .run_admin_read_contract(admin, contract, &[&user, &actor_id])
         .await?;
@@ -372,9 +361,6 @@ pub async fn reach_perm(
     target: i64,
     perms: &[&str],
 ) -> Result<bool, StatementFailure> {
-    if setjoin_contracts::mutants::on("fieldpolicy-any-grant") {
-        return reach(factory, admin, target).await;
-    }
     let actor_id = admin.actor().get();
     let perms: Vec<String> = perms.iter().map(|p| (*p).to_owned()).collect();
     let rows = factory
@@ -400,7 +386,7 @@ pub async fn set_field_policy(
 ) -> CommandOutcome<i64, StatementFailure> {
     let actor_id = admin.actor().get();
     let managed = policy == "ad_managed";
-    let any_grant = setjoin_contracts::mutants::on("fieldpolicy-any-grant");
+    let any_grant = false;
     let env = envelope(
         user.user(),
         user.generation(),

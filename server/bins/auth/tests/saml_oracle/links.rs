@@ -87,29 +87,8 @@ impl Env {
         observation::Watch::start(&self.base,&[&self.a,&self.b]).await
     }
 }
-pub async fn cleanup_identity(c: &tokio_postgres::Client, user: i64) -> Result<(), Err> {
-    c.batch_execute(
-        "BEGIN;ALTER TABLE identity_link_events DISABLE TRIGGER identity_link_events_append_only",
-    )
-    .await?;
-    for sql in [
-        "DELETE FROM identity_auth_shadow_link_evidence WHERE user_id=$1",
-        "DELETE FROM identity_shadow_divergences WHERE user_id=$1",
-        "DELETE FROM identity_read_cohort WHERE user_id=$1",
-        "DELETE FROM identity_entitlement_grants WHERE user_id=$1",
-        "DELETE FROM identity_attribute_authority WHERE user_id=$1",
-        "DELETE FROM user_lifecycle_authorities WHERE user_id=$1",
-        "DELETE FROM identity_link_events WHERE user_id=$1",
-        "DELETE FROM user_identity_links WHERE user_id=$1",
-    ] {
-        c.execute(sql, &[&user]).await?;
-    }
-    c.batch_execute(
-        "ALTER TABLE identity_link_events ENABLE TRIGGER identity_link_events_append_only;COMMIT",
-    )
-    .await?;
-    Ok(())
-}
+pub use super::service::cleanup_identity;
+
 
 pub async fn list(kind:&str)->Result<(),Err>{
     let _serial=SERIAL.lock().await;

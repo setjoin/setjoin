@@ -37,20 +37,13 @@ pub async fn enabled(
     Ok("{\"enabled\":true}\n".to_owned())
 }
 
-/// The approval queue. Owner-approved security fix 2026-11-05 (#440): confined to the
-/// devices of users inside the caller's `mam.read` reach (`rust_offline_devices_pending`);
-/// frozen Go listed every domain's devices. The restored-bug mutant
-/// (`offline-foreign-device`, test builds only) calls Go's unscoped reducer.
+/// Devices within the approving administrator's `mam.read` scope (#440).
 pub async fn pending(
     factory: &TxFactory,
     proof: &AdminPermissionProof,
 ) -> Result<String, StatementFailure> {
     let user = proof.actor().get();
-    let contract = if setjoin_contracts::mutants::on("offline-foreign-device") {
-        &sql::OFFLINE_PENDING_MUTANT
-    } else {
-        &sql::OFFLINE_PENDING
-    };
+    let contract = &sql::OFFLINE_PENDING;
     let rows = factory
         .run_admin_read_contract(proof, contract, &[&user])
         .await?;
@@ -155,11 +148,7 @@ pub async fn admin_command(
     operation: [u8; 16],
 ) -> CommandOutcome<String, StatementFailure> {
     let payload = payload.to_string();
-    let contract = if setjoin_contracts::mutants::on("offline-foreign-device") {
-        &sql::OFFLINE_COMMAND_ADMIN_MUTANT
-    } else {
-        &sql::OFFLINE_COMMAND_ADMIN
-    };
+    let contract = &sql::OFFLINE_COMMAND_ADMIN;
     let env = super::envelope(
         proof.actor(),
         proof.generation(),
@@ -197,11 +186,7 @@ pub async fn command(
 ) -> CommandOutcome<String, StatementFailure> {
     let actor = user.user().get();
     let payload = payload.to_string();
-    let contract = if setjoin_contracts::mutants::on("offline-foreign-device") {
-        &sql::OFFLINE_COMMAND_MUTANT
-    } else {
-        &sql::OFFLINE_COMMAND
-    };
+    let contract = &sql::OFFLINE_COMMAND;
     let env = super::envelope(
         user.user(),
         user.generation(),

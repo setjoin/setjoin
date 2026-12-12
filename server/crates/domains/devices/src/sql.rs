@@ -106,34 +106,6 @@ pub const LOCKDOWN_QUEUE: SqlContract = SqlContract {
     audit: SqlAuditPosture::Standard,
 };
 
-pub const LOCKDOWN_QUEUE_MUTANT: SqlContract = SqlContract {
-    id: "devices.lockdown_queue_mutant",
-    domain: "devices",
-    sql: concat!(
-        "SELECT d.id, d.user_id, COALESCE(u.email,''), COALESCE(u.display_name,''), ",
-        "COALESCE(d.device_name,''), COALESCE(d.platform,''), d.enroll_state, ",
-        "d.enrolled_by, eb.email, d.approved_by, ab.email, ",
-        pg_rfc3339!("d.approved_at"),
-        ", ",
-        pg_rfc3339!("(SELECT MAX(created_at) FROM device_enroll_events e WHERE e.device_id = d.id)"),
-        ", ",
-        pg_rfc3339!("(SELECT MIN(created_at) FROM device_enroll_events e WHERE e.device_id = d.id AND e.to_state = d.enroll_state)"),
-        ", ",
-        pg_rfc3339!("d.revoked_at"),
-        " FROM devices d JOIN users u ON u.id = d.user_id ",
-        "LEFT JOIN users eb ON eb.id = d.enrolled_by LEFT JOIN users ab ON ab.id = d.approved_by ",
-        "WHERE d.enroll_state = $1::text AND ($2::text = '%%' OR u.email ILIKE $2::text OR u.display_name ILIKE $2::text) ",
-        "AND ($4::bigint > 0 OR true) ",
-        "ORDER BY (SELECT MIN(created_at) FROM device_enroll_events e WHERE e.device_id = d.id AND e.to_state = d.enroll_state) DESC NULLS LAST, d.id DESC ",
-        "LIMIT $3::bigint"
-    ),
-    params: &[Type::TEXT, Type::TEXT, Type::INT8, Type::INT8],
-    columns: LOCKDOWN_QUEUE_COLUMNS,
-    scope: SqlScope::AdminRead,
-    rls_check: RlsCheck::PrepareAndExplain,
-    audit: SqlAuditPosture::Standard,
-};
-
 const LOCKDOWN_DEVICES_COLUMNS: &[ColumnSpec] = &[
     ColumnSpec::named("id", Type::INT8),
     ColumnSpec::named("user_id", Type::INT8),
@@ -158,21 +130,6 @@ pub const LOCKDOWN_DEVICES_OF: SqlContract = SqlContract {
     audit: SqlAuditPosture::Standard,
 };
 
-pub const LOCKDOWN_DEVICES_OF_MUTANT: SqlContract = SqlContract {
-    id: "devices.lockdown_devices_of_mutant",
-    domain: "devices",
-    sql: concat!(
-        "SELECT id, user_id, COALESCE(device_name,''), COALESCE(platform,''), enroll_state, ",
-        pg_rfc3339!("revoked_at"),
-        " FROM devices WHERE user_id = $1 AND ($2::bigint > 0 OR true) ORDER BY id"
-    ),
-    params: &[Type::INT8, Type::INT8],
-    columns: LOCKDOWN_DEVICES_COLUMNS,
-    scope: SqlScope::AdminRead,
-    rls_check: RlsCheck::PrepareAndExplain,
-    audit: SqlAuditPosture::Standard,
-};
-
 pub const LOCKDOWN_TRANSITION: SqlContract = SqlContract {
     id: "devices.lockdown_transition",
     domain: "devices",
@@ -184,32 +141,10 @@ pub const LOCKDOWN_TRANSITION: SqlContract = SqlContract {
     audit: SqlAuditPosture::Standard,
 };
 
-pub const LOCKDOWN_TRANSITION_MUTANT: SqlContract = SqlContract {
-    id: "devices.lockdown_transition_mutant",
-    domain: "devices",
-    sql: "SELECT rust_device_enroll_transition($1::bigint, $2::bigint, $3::text, $4::text, true)::text",
-    params: &[Type::INT8, Type::INT8, Type::TEXT, Type::TEXT],
-    columns: &[ColumnSpec::unnamed(Type::TEXT)],
-    scope: SqlScope::UserScoped,
-    rls_check: RlsCheck::PrepareAndExplain,
-    audit: SqlAuditPosture::Standard,
-};
-
 pub const LOCKDOWN_TRANSITION_ADMIN: SqlContract = SqlContract {
     id: "devices.lockdown_transition_admin",
     domain: "devices",
     sql: "SELECT rust_device_enroll_transition_admin($1::bigint, $2::bigint, $3::text, $4::text)::text",
-    params: &[Type::INT8, Type::INT8, Type::TEXT, Type::TEXT],
-    columns: &[ColumnSpec::unnamed(Type::TEXT)],
-    scope: SqlScope::AdminWrite,
-    rls_check: RlsCheck::PrepareAndExplain,
-    audit: SqlAuditPosture::ReducerWritesCoreAudit,
-};
-
-pub const LOCKDOWN_TRANSITION_ADMIN_MUTANT: SqlContract = SqlContract {
-    id: "devices.lockdown_transition_admin_mutant",
-    domain: "devices",
-    sql: "SELECT rust_device_enroll_transition($1::bigint, $2::bigint, $3::text, $4::text, true)::text",
     params: &[Type::INT8, Type::INT8, Type::TEXT, Type::TEXT],
     columns: &[ColumnSpec::unnamed(Type::TEXT)],
     scope: SqlScope::AdminWrite,
@@ -603,17 +538,6 @@ pub const OFFLINE_PENDING: SqlContract = SqlContract {
     audit: SqlAuditPosture::Standard,
 };
 
-pub const OFFLINE_PENDING_MUTANT: SqlContract = SqlContract {
-    id: "devices.offline_pending_mutant",
-    domain: "devices",
-    sql: "SELECT offline_devices_pending()::text WHERE $1::bigint > 0",
-    params: &[Type::INT8],
-    columns: &[ColumnSpec::unnamed(Type::TEXT)],
-    scope: SqlScope::AdminRead,
-    rls_check: RlsCheck::PrepareAndExplain,
-    audit: SqlAuditPosture::Standard,
-};
-
 pub const OFFLINE_COMMAND: SqlContract = SqlContract {
     id: "devices.offline_command",
     domain: "devices",
@@ -627,32 +551,10 @@ pub const OFFLINE_COMMAND: SqlContract = SqlContract {
     audit: SqlAuditPosture::Standard,
 };
 
-pub const OFFLINE_COMMAND_MUTANT: SqlContract = SqlContract {
-    id: "devices.offline_command_mutant",
-    domain: "devices",
-    sql: "SELECT rust_offline_command($1,$2,$3,$4::text::jsonb,true)",
-    params: &[Type::INT8, Type::INT8, Type::TEXT, Type::TEXT],
-    columns: &[ColumnSpec::unnamed(Type::TEXT)],
-    scope: SqlScope::UserScoped,
-    rls_check: RlsCheck::PrepareAndExplain,
-    audit: SqlAuditPosture::Standard,
-};
-
 pub const OFFLINE_COMMAND_ADMIN: SqlContract = SqlContract {
     id: "devices.offline_command_admin",
     domain: "devices",
     sql: "SELECT rust_offline_command_admin($1,$2,$3,$4::text::jsonb)",
-    params: &[Type::INT8, Type::INT8, Type::TEXT, Type::TEXT],
-    columns: &[ColumnSpec::unnamed(Type::TEXT)],
-    scope: SqlScope::AdminWrite,
-    rls_check: RlsCheck::PrepareAndExplain,
-    audit: SqlAuditPosture::ReducerWritesCoreAudit,
-};
-
-pub const OFFLINE_COMMAND_ADMIN_MUTANT: SqlContract = SqlContract {
-    id: "devices.offline_command_admin_mutant",
-    domain: "devices",
-    sql: "SELECT rust_offline_command($1,$2,$3,$4::text::jsonb,true)",
     params: &[Type::INT8, Type::INT8, Type::TEXT, Type::TEXT],
     columns: &[ColumnSpec::unnamed(Type::TEXT)],
     scope: SqlScope::AdminWrite,
@@ -712,13 +614,9 @@ pub const OFFLINE_SIZE: SqlContract = SqlContract {
 pub const SQL_CONTRACTS: &[SqlContract] = &[
     CONSOLE_DENIED,
     LOCKDOWN_QUEUE,
-    LOCKDOWN_QUEUE_MUTANT,
     LOCKDOWN_DEVICES_OF,
-    LOCKDOWN_DEVICES_OF_MUTANT,
     LOCKDOWN_TRANSITION,
-    LOCKDOWN_TRANSITION_MUTANT,
     LOCKDOWN_TRANSITION_ADMIN,
-    LOCKDOWN_TRANSITION_ADMIN_MUTANT,
     MAM_LIST_POLICIES,
     MAM_SET_GLOBAL,
     MAM_NOTIFY,
@@ -741,11 +639,8 @@ pub const SQL_CONTRACTS: &[SqlContract] = &[
     OFFLINE_POLICIES,
     OFFLINE_POLICY,
     OFFLINE_PENDING,
-    OFFLINE_PENDING_MUTANT,
     OFFLINE_COMMAND,
-    OFFLINE_COMMAND_MUTANT,
     OFFLINE_COMMAND_ADMIN,
-    OFFLINE_COMMAND_ADMIN_MUTANT,
     OFFLINE_PREVIEW,
     OFFLINE_SIZE,
 ];

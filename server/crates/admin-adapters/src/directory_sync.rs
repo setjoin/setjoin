@@ -292,7 +292,7 @@ impl<K: KeySource + 'static> Intercept for DirectorySyncRoute<K> {
                     };
                     // Owner-approved security fix 2026-11-05 (#376): the target must be
                     // within the caller's administrative scope, as for the write.
-                    if !setjoin_contracts::mutants::on("fieldpolicy-get-foreign") {
+                    {
                         match setjoin_directory_sync::reach_perm(
                             &factory,
                             &admin,

@@ -1477,7 +1477,6 @@ async fn surface_matrix_enforces_revocation_lockdown_guest_entitlement_and_lifec
         GateCredential::Password {
             email: &member_email,
             secret: pw,
-            run_dummy_hash: true,
         },
         None,
     );
@@ -1638,7 +1637,6 @@ async fn surface_matrix_enforces_revocation_lockdown_guest_entitlement_and_lifec
             GateCredential::Password {
                 email: &member_email,
                 secret: app_pw,
-                run_dummy_hash: true,
             },
             None,
         ))
@@ -1650,7 +1648,6 @@ async fn surface_matrix_enforces_revocation_lockdown_guest_entitlement_and_lifec
             GateCredential::Password {
                 email: &member_email,
                 secret: pw,
-                run_dummy_hash: true,
             },
             None,
         ))
@@ -1664,7 +1661,6 @@ async fn surface_matrix_enforces_revocation_lockdown_guest_entitlement_and_lifec
             GateCredential::Password {
                 email: &guest_email,
                 secret: app_pw,
-                run_dummy_hash: true,
             },
             None,
         ))
@@ -1772,7 +1768,6 @@ async fn surface_matrix_enforces_revocation_lockdown_guest_entitlement_and_lifec
                 GateCredential::Password {
                     email: &guest_email,
                     secret: app_pw,
-                    run_dummy_hash: true,
                 },
                 None,
             ))
@@ -1824,7 +1819,6 @@ async fn surface_matrix_enforces_revocation_lockdown_guest_entitlement_and_lifec
                 GateCredential::Password {
                     email: &member_email,
                     secret: pw,
-                    run_dummy_hash: true,
                 },
                 None,
             ))
@@ -1854,7 +1848,6 @@ async fn surface_matrix_enforces_revocation_lockdown_guest_entitlement_and_lifec
                 GateCredential::Password {
                     email: &member_email,
                     secret: app_pw,
-                    run_dummy_hash: true,
                 },
                 None,
             ))
@@ -1870,7 +1863,6 @@ async fn surface_matrix_enforces_revocation_lockdown_guest_entitlement_and_lifec
                 GateCredential::Password {
                     email: &member_email,
                     secret: app_pw,
-                    run_dummy_hash: true,
                 },
                 None,
             ))
@@ -1888,7 +1880,6 @@ async fn surface_matrix_enforces_revocation_lockdown_guest_entitlement_and_lifec
                 GateCredential::Password {
                     email: &member_email,
                     secret: pw,
-                    run_dummy_hash: true,
                 },
                 None,
             ))
@@ -1918,7 +1909,6 @@ async fn surface_matrix_enforces_revocation_lockdown_guest_entitlement_and_lifec
                 GateCredential::Password {
                     email: &member_email,
                     secret: pw,
-                    run_dummy_hash: true,
                 },
                 None,
             ))
@@ -1972,7 +1962,6 @@ async fn surface_matrix_enforces_revocation_lockdown_guest_entitlement_and_lifec
                     GateCredential::Password {
                         email: &member_email,
                         secret: pw,
-                        run_dummy_hash: true,
                     },
                     None,
                 ))
@@ -2015,7 +2004,6 @@ async fn surface_matrix_enforces_revocation_lockdown_guest_entitlement_and_lifec
             GateCredential::Password {
                 email: &member_email,
                 secret: pw,
-                run_dummy_hash: true,
             }
         };
         assert_eq!(
@@ -2059,7 +2047,6 @@ async fn surface_matrix_enforces_revocation_lockdown_guest_entitlement_and_lifec
                 GateCredential::Password {
                     email: &member_email,
                     secret: pw,
-                    run_dummy_hash: true,
                 },
                 None,
             ))
@@ -2124,7 +2111,6 @@ async fn surface_matrix_enforces_revocation_lockdown_guest_entitlement_and_lifec
                 GateCredential::Password {
                     email: &member_email,
                     secret: pw,
-                    run_dummy_hash: true,
                 },
                 None,
             ))
@@ -4611,7 +4597,6 @@ async fn policy_gate_dav_negotiate_protocol_name_tarpit_and_ws_sse_revalidation_
                 GateCredential::Password {
                     email: &member_email,
                     secret: app_pw,
-                    run_dummy_hash: true,
                 },
                 None,
             ),
@@ -4621,7 +4606,6 @@ async fn policy_gate_dav_negotiate_protocol_name_tarpit_and_ws_sse_revalidation_
                     GateCredential::Password {
                         email: &member_email,
                         secret: app_pw,
-                        run_dummy_hash: true,
                     },
                     Some(&ok_hdrs),
                 );
@@ -4634,7 +4618,6 @@ async fn policy_gate_dav_negotiate_protocol_name_tarpit_and_ws_sse_revalidation_
                     GateCredential::Password {
                         email: &member_email,
                         secret: pw,
-                        run_dummy_hash: true,
                     },
                     None,
                 )
@@ -5364,7 +5347,6 @@ async fn slice1_t679_optional_guest_belt_dav_device_bound_and_ws_guest_mailbox()
         GateCredential::Password {
             email: &alice_email,
             secret: app_pw,
-            run_dummy_hash: false,
         },
         Some(&dav_dev_hdrs),
     );
@@ -5387,7 +5369,6 @@ async fn slice1_t679_optional_guest_belt_dav_device_bound_and_ws_guest_mailbox()
         GateCredential::Password {
             email: &alice_email,
             secret: app_pw,
-            run_dummy_hash: false,
         },
         Some(&empty_hdrs),
     );
@@ -6212,7 +6193,6 @@ async fn policy_gate_guest_threat_and_kerberos_branches_db() {
         credential: GateCredential::Password {
             email: &alice_email,
             secret: pw,
-            run_dummy_hash: true,
         },
         headers: None,
         path: "/imap",

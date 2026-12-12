@@ -1,11 +1,6 @@
-//! Owner-approved security fixes of 2026-11-05 (#511): Exchange replacement group domain
-//! scope (#434), device lockdown (#435), offline devices (#440), quarantine (#448). Each
-//! test drives the real Rust command or read with three actors: a domain-scoped admin on a
-//! foreign object (refused exactly like a missing one), on its own domain's object
-//! (allowed) and an organization-wide admin (allowed). The mutants (feature
-//! `oracle-mutants`, `SETJOIN_SECFIX3_MUTANT`, scripts/dev/test-secfix5-mutants.py) restore
-//! frozen Go's behaviour and must make these tests fail. The device-credential re-seal
-//! test (#513 item 1) lives in crates/authz/tests/device_credential.rs.
+//! Exercise scoped, out-of-scope and organization-wide access for groups, devices
+//! and quarantine (#511). Device credential changes have separate coverage
+//! in crates/authz/tests/device_credential.rs (#513).
 use crate::common;
 use common::BoxError;
 use serde_json::json;

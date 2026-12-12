@@ -1,26 +1,26 @@
-//! Original frozen-Go presence floors, now replayed natively with Go unset (#418).
+//! Live chat presence with a real listener, isolated users and storage receipts.
 use crate::common;
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 use common::BoxError;
 use http_body_util::BodyExt;
 use hyper::{Request, Response};
 use serde_json::{json, Value};
-use setjoin_conformance::harness::Db;
+use setjoin_conformance::{check, harness::Db};
 use setjoin_http_adapters::TrustedProxies;
 use setjoind::{Config, Gateway, RouteTable};
 #[tokio::test]
 async fn presence_success_is_native() -> Result<(), BoxError> {
-    run("presence", "success").await
+    run("success").await
 }
 #[tokio::test]
 async fn presence_foreign_is_native() -> Result<(), BoxError> {
-    run("presence", "foreign").await
+    run("foreign").await
 }
 #[tokio::test]
 async fn presence_invalid_is_native() -> Result<(), BoxError> {
-    run("presence", "invalid").await
+    run("invalid").await
 }
-async fn run(route: &str, case: &str) -> Result<(), BoxError> {
+async fn run(case: &str) -> Result<(), BoxError> {
     let _serial = SERIAL.lock().await;
     let Some(db) = Db::for_case("chat3-deferred") else {
         return Ok(());
@@ -55,14 +55,24 @@ async fn run(route: &str, case: &str) -> Result<(), BoxError> {
     let c = owner.clone();
     let user = actor.user;
     let provider=common::fake_upstream(move|request|{let seen=seen.clone();let c=c.clone();async move{
-  let uri=request.uri().to_string();let method=request.method().to_string();let bytes=request.into_body().collect().await.unwrap().to_bytes();let body:Value=serde_json::from_slice(&bytes).unwrap();
-  let audited:bool=c.query_one("SELECT EXISTS(SELECT 1 FROM chat_audit_log WHERE channel_id=$1 AND user_id=$2 AND action='translate.egress')",&[&channel,&user]).await.unwrap().get(0);
-  seen.lock().unwrap().push(json!({"uri":uri,"method":method,"body":body,"auditedBeforeEgress":audited}));
-  Response::builder().header("content-type","application/json").body(common::full(r#"{"choices":[{"message":{"content":"Chat3 translated"}}]}"#)).unwrap()
- }}).await;
+        let uri = request.uri().to_string();
+        let method = request.method().to_string();
+        let bytes = request.into_body().collect().await.unwrap().to_bytes();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        let audited:bool=c.query_one("SELECT EXISTS(SELECT 1 FROM chat_audit_log WHERE channel_id=$1 AND user_id=$2 AND action='translate.egress')",&[&channel,&user]).await.unwrap().get(0);
+        seen.lock()
+            .unwrap()
+            .push(json!({"uri":uri,"method":method,"body":body,"auditedBeforeEgress":audited}));
+        Response::builder()
+            .header("content-type", "application/json")
+            .body(common::full(
+                r#"{"choices":[{"message":{"content":"Chat3 translated"}}]}"#,
+            ))
+            .unwrap()
+    }}).await;
     let config = [
         ("assist.provider_url", format!("http://{provider}/v1")),
-        ("assist.model", "chat3-oracle".into()),
+        ("assist.model", "presence-fixture".into()),
     ];
     let mut old_config = Vec::new();
     for (key, value) in &config {
@@ -76,40 +86,122 @@ async fn run(route: &str, case: &str) -> Result<(), BoxError> {
     }
     let before = deferred_state(&owner, channel, message).await?;
     let mut notifications = db.listen(&format!("chat:{}", actor.user)).await?;
-    let result=async{
-  let registration=if route=="presence"{"GET /chat/presence"}else{"POST /chat/messages/{id}/translate"};let method=if route=="presence"{"GET"}else{"POST"};
-  let uri=if route=="presence"{if case=="invalid"{"/api/chat/presence?userIds=bad".into()}else{format!("/api/chat/presence?userIds={},{}",actor.user,foreign.user)}}else{format!("/api/chat/messages/{message}/translate")};
-  let body=if route=="translate"{if case=="invalid"{"{"}else{r#"{"targetLocale":"fr","userId":0}"#}}else{""};
-  let path=std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../tests/conformance/chat-b/goldens/deferred-{route}-{case}.json"));
-  let recording=std::env::var_os("GOFREE_RECORD_GO_BINARY").is_some();
-  let expected=if recording{None}else{Some(serde_json::from_slice::<Value>(&std::fs::read(&path)?)?)};
-  let s3=common::fake_upstream(|_|async{Response::builder().header("content-type","application/xml").body(common::full("<ListMultipartUploadsResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Bucket>mailblobs</Bucket><IsTruncated>false</IsTruncated></ListMultipartUploadsResult>")).unwrap()}).await;
-  let oracle=common::go_oracle::start_named(&db,s3,None,"gofree-chat3-deferred").await?;
-  let routes=if oracle.is_some(){RouteTable::default()}else{
-   let denylist = common::loaded_denylist(&db).await?;
-   let commands=std::sync::Arc::new({ let __tx_app = common::patient_exec(db.app.as_deref().unwrap_or(&db.dsn),2)?; setjoin_http_adapters::jmap::JmapCommands { tx_factory: crate::common::tx_factory_with(&__tx_app, &None::<setjoin_pg::WorkerPool>),services:None,worker:None,exec: __tx_app,keys:common::recovery_keys(),issuer:"mailserver".into(),denylist:Some(denylist)} });
-   RouteTable::default().with(setjoin_http_adapters::jmap::presence::PresenceRoute::new(commands,setjoin_jmap::connections::ConnectionRegistry::default()))
-  };
-  let gateway=Gateway::new(Config{trusted_proxies:TrustedProxies::parse("")?,upstream_header_timeout:setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,edge_limit:None},routes)?;
-  let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await?;let address=listener.local_addr()?;let task=tokio::spawn(gateway.serve(listener));
-  let response=common::send(address,Request::builder().method(method).uri(&uri).header("host","mail.test").header("origin","http://mail.test").header("content-type","application/json").header("x-request-id","chat3-deferred").header("authorization",format!("Bearer {}",token(if case=="foreign"{foreign.user}else{actor.user}))).body(common::full(body))?).await;
-  let status=response.status().as_u16();let headers=response.headers().iter().filter(|(k,_)|!matches!(k.as_str(),"date"|"content-length"|"transfer-encoding")).map(|(k,v)|Ok((k.as_str().to_owned(),Value::String(v.to_str()?.to_owned())))).collect::<Result<serde_json::Map<_,_>,BoxError>>()?;
-  let mut body_value:Value=serde_json::from_slice(&common::body_bytes(response).await)?; // checks Go problem bytes before parsing native responses
-  if route=="presence"{if let Some(map)=body_value.as_object_mut(){for(id,alias)in[(actor.user,"<actor>"),(foreign.user,"<foreign>")]{if let Some(value)=map.remove(&id.to_string()){map.insert(alias.into(),value);}}}}
-  if let Some(instance)=body_value.get_mut("instance"){if instance.as_str()==Some(&format!("/chat/messages/{message}/translate")){*instance="/chat/messages/{id}/translate".into();}}
-  if !recording{let response=common::send(address,Request::builder().uri("/_gateway/metrics").body(common::full(""))?).await;let metrics=String::from_utf8(common::body_bytes(response).await.to_vec())?;assert!(setjoin_conformance::active_metrics(&metrics));}
-  task.abort();let _=task.await;drop(oracle);
-  let after=deferred_state(&owner,channel,message).await?;
-  let audit=owner.query("SELECT jsonb_build_object('action',action,'after',after_state-'_checksum'-'_prev_checksum','targetType',target_type)::text FROM chat_audit_log WHERE channel_id=$1 ORDER BY id",&[&channel]).await?.into_iter().map(|r|serde_json::from_str::<Value>(r.get::<_,&str>(0))).collect::<Result<Vec<_>,_>>()?;
-  let notify=notifications.drain(&owner).await?;
-  let observed=json!({"effects":{"before":before,"after":after},"audit":audit,"notify":notify,"request":{"method":method,"path":registration.split_once(' ').unwrap().1},"response":{"status":status,"headers":headers,"body":body_value},"provider":provider_seen.lock().unwrap().clone()});
-  if recording{
-   let expected_status=if case=="invalid"{400}else if route=="translate"&&case=="foreign"{422}else{200};if status!=expected_status{return Err(format!("unexpected deferred Go response: {observed}").into());}
-   if route=="translate"&&case=="success"&&observed["provider"].as_array().unwrap().len()!=1{return Err("missing real provider exchange".into());}
-   setjoin_conformance::golden::record(&path,&json!({"format":1,"route":registration,"case":format!("deferred-{route}-{case}"),"go_source":std::env::var("GOFREE_GO_SOURCE")?,"observation":observed}))?;
-  }else{setjoin_conformance::golden::compare(&expected.as_ref().unwrap()["observation"]["response"],&observed["response"])?;}
-  Ok::<_,BoxError>(())
- }.await;
+    let result = async {
+        let uri = match case {
+            "success" => format!("/api/chat/presence?userIds={},{}", actor.user, foreign.user),
+            "foreign" => format!("/api/chat/presence?userIds={},{}", foreign.user, actor.user),
+            "invalid" => "/api/chat/presence?userIds=bad".to_owned(),
+            _ => return Err("unknown presence case".into()),
+        };
+        let routes = {
+            let denylist = common::loaded_denylist(&db).await?;
+            let commands = std::sync::Arc::new({
+                let __tx_app = common::patient_exec(db.app.as_deref().unwrap_or(&db.dsn), 2)?;
+                setjoin_http_adapters::jmap::JmapCommands {
+                    tx_factory: crate::common::tx_factory_with(
+                        &__tx_app,
+                        &None::<setjoin_pg::WorkerPool>,
+                    ),
+                    services: None,
+                    worker: None,
+                    exec: __tx_app,
+                    keys: common::recovery_keys(),
+                    issuer: "mailserver".into(),
+                    denylist: Some(denylist),
+                }
+            });
+            RouteTable::default().with(setjoin_http_adapters::jmap::presence::PresenceRoute::new(
+                commands,
+                setjoin_jmap::connections::ConnectionRegistry::default(),
+            ))
+        };
+        let gateway = Gateway::new(
+            Config {
+                trusted_proxies: TrustedProxies::parse("")?,
+                upstream_header_timeout: setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,
+                edge_limit: None,
+            },
+            routes,
+        )?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let task = tokio::spawn(gateway.serve(listener));
+        let response = common::send(
+            address,
+            Request::builder()
+                .method("GET")
+                .uri(&uri)
+                .header("host", "mail.test")
+                .header("origin", "http://mail.test")
+                .header("content-type", "application/json")
+                .header("x-request-id", "chat3-deferred")
+                .header(
+                    "authorization",
+                    format!(
+                        "Bearer {}",
+                        token(if case == "foreign" {
+                            foreign.user
+                        } else {
+                            actor.user
+                        })
+                    ),
+                )
+                .body(common::full(""))?,
+        )
+        .await;
+        let (status, want) = if case == "invalid" {
+            (
+                400,
+                check::problem(400, "/chat/presence", "invalid userIds"),
+            )
+        } else {
+            // Neither user has an online connection.
+            (
+                200,
+                json!({(actor.user.to_string()):false,(foreign.user.to_string()):false}),
+            )
+        };
+        if response.status().as_u16() != status {
+            return Err(format!("presence {case} returned {}", response.status()).into());
+        }
+        let headers = response.headers().clone();
+        let language = &[("content-language", "en")];
+        check::api_headers(
+            &headers,
+            "chat3-deferred",
+            if status == 400 { language } else { &[] },
+        )?;
+        let mime = if status == 400 {
+            "application/problem+json"
+        } else {
+            "application/json"
+        };
+        check::header(&headers, "content-type", Some(mime))?;
+        let bytes = common::body_bytes(response).await;
+        check::header(&headers, "content-length", Some(&bytes.len().to_string()))?;
+        check::same("presence", &want, &serde_json::from_slice(&bytes)?)?;
+        let response = common::send(
+            address,
+            Request::builder()
+                .uri("/_gateway/metrics")
+                .body(common::full(""))?,
+        )
+        .await;
+        let metrics = String::from_utf8(common::body_bytes(response).await.to_vec())?;
+        if !setjoin_conformance::active_metrics(&metrics) {
+            return Err("presence metrics unavailable".into());
+        }
+        task.abort();
+        let _ = task.await;
+        let after = deferred_state(&owner, channel, message).await?;
+        let audit=owner.query("SELECT jsonb_build_object('action',action,'after',after_state-'_checksum'-'_prev_checksum','targetType',target_type)::text FROM chat_audit_log WHERE channel_id=$1 ORDER BY id",&[&channel]).await?.into_iter().map(|r|serde_json::from_str::<Value>(r.get::<_,&str>(0))).collect::<Result<Vec<_>,_>>()?;
+        let notify = notifications.drain(&owner).await?;
+        check::same("unchanged chat state", &before, &after)?;
+        if !audit.is_empty() || !notify.is_empty() || !provider_seen.lock().unwrap().is_empty() {
+            return Err("presence emitted a side effect".into());
+        }
+        Ok::<_, BoxError>(())
+    }.await;
     for ((key, _), previous) in config.iter().zip(old_config) {
         if let Some(v) = previous {
             owner

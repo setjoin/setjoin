@@ -6,9 +6,6 @@ rust-version.workspace = true
 publish.workspace = true
 autotests = false
 
-[features]
-oracle-mutants = ["setjoin-contracts/oracle-mutants"]
-
 [dependencies]
 setjoin-pg-mint = { path = "../pg-mint" }
 maxminddb = "=0.32.0"

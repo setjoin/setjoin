@@ -219,7 +219,7 @@ impl World {
     async fn start(normalized: bool, groups: bool) -> World {
         let env = flows::Env::start(false).await.unwrap();
         let c = &env.c;
-        // A failed assertion (for example under a restored-bug mutant) skips `finish`: drop what
+        // A failed assertion skips `finish`: drop what
         // an earlier run left on the fixture mailboxes before the shared leftover cleanup.
         c.batch_execute(
             "DELETE FROM sso_distribution_group_provenance WHERE mailbox_id IN (SELECT m.id FROM mailboxes m JOIN users u ON u.id=m.user_id WHERE u.username LIKE 'idfed2-%@oracle-%'); \

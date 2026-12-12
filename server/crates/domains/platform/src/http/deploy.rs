@@ -1,9 +1,9 @@
 //! Bounded deployment request decoder and lifecycle adapter.
-use setjoin_http_wire::response::status_problem;
 use super::{Body, RequestContext};
 use crate::deploy::{Node, Wizard};
 use hyper::{Request, Response};
 use setjoin_http_wire::input::{parse_json, Object};
+use setjoin_http_wire::response::status_problem;
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -40,7 +40,11 @@ pub async fn serve(
         );
     }
     // #542: hostnames/IP literals and POSIX user names only; nothing else reaches a command.
-    let nodes = body.nodes.into_iter().map(|Object(node)| node).collect::<Vec<_>>();
+    let nodes = body
+        .nodes
+        .into_iter()
+        .map(|Object(node)| node)
+        .collect::<Vec<_>>();
     if let Err(detail) = crate::deploy::validate(&nodes) {
         return status_problem(400, detail, c.scheme, id);
     }
@@ -67,10 +71,6 @@ const BODY_CAP: usize = 1 << 20;
 /// The whole request body, or `None` when it exceeds [`BODY_CAP`] or fails to arrive.
 async fn read_capped(r: &mut Request<Body>) -> Option<Vec<u8>> {
     // Test-only bug restoration (deploy-body-uncapped): no size bound.
-    let cap = if setjoin_contracts::mutants::on("deploy-body-uncapped") {
-        usize::MAX
-    } else {
-        BODY_CAP
-    };
+    let cap = BODY_CAP;
     setjoin_http_wire::input::read_body(r, cap).await.ok()
 }

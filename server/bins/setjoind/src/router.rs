@@ -443,10 +443,7 @@ async fn handle(
     // before the over-budget branch. An over-budget request that is not answered
     // here used to skip it entirely (and the later gate only runs without an edge
     // limiter), so a cross-site mutation reached the routes unchecked.
-    if shared.edge_limit.is_some()
-        && !auth_listener
-        && !setjoin_contracts::mutants::on("csrf-after-over-budget")
-    {
+    if shared.edge_limit.is_some() && !auth_listener {
         if let Some(response) = csrf_denial(&req, &identity) {
             return response;
         }
@@ -462,12 +459,7 @@ async fn handle(
         } else {
             // Go mailserver's global CSRF gate runs before route-specific buckets.
             // Rejections are final before any route bucket or authentication.
-            if !auth_listener && setjoin_contracts::mutants::on("csrf-after-over-budget") {
-                if let Some(response) = csrf_denial(&req, &identity) {
-                    return response;
-                }
-                csrf_verified = true;
-            }
+
             // Go's net/http request-line unescape and ServeMux canonicalization precede buildRootDispatch's belt.
             if route.is_some_and(|r| r.target == Target::LocalRust) && matched.is_some() {
                 let ctx = request_context(identity.clone());

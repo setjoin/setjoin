@@ -33,11 +33,7 @@ impl AuthServer {
     pub(super) async fn rp_login(&self, req: Request<Body>) -> Response<Body> {
         // Lax (#548): the IdP's redirect to the callback is a cross-site top-level GET, which a
         // browser does not send SameSite=Strict cookies on. State, nonce and PKCE bind the callback.
-        let site = if setjoin_identity::mutants::on("oidc-login-cookies-strict") {
-            "Strict"
-        } else {
-            "Lax"
-        };
+        let site = "Lax";
         self.rp_login_site(req, site).await
     }
     /// `site` is the flow cookies' SameSite. An explicit link uses `Lax` (#547): the IdP's
@@ -233,7 +229,7 @@ impl AuthServer {
             // A request that does carry the session (same-site IdP) completes directly.
             let strict_session =
                 cookie_value(req.headers(), "access_token").is_some_and(|s| !s.is_empty());
-            if !strict_session && !setjoin_identity::mutants::on("oidc-link-needs-strict-cookies") {
+            if !strict_session {
                 let reply =
                     boxed(|| self.rp_link_hold(&req, &assertion, &provider, &name, &flow)).await;
                 return self.rp_clear(reply, &req, true);
@@ -370,11 +366,7 @@ impl AuthServer {
         // Clear with the same SameSite attribute the flow cookies were set with (Lax, #548).
         // Browsers do store cookies of any SameSite value on a top-level navigation response,
         // so this is consistency, not a requirement.
-        let site = if setjoin_identity::mutants::on("oidc-clear-cookies-strict") {
-            "Strict"
-        } else {
-            "Lax"
-        };
+        let site = "Lax";
         let secure = if self.totp_secure(req) {
             "; Secure"
         } else {
@@ -664,15 +656,7 @@ impl AuthServer {
             )
             .await;
         }
-        let mut reply = self.mfa_response(tokens, self.totp_secure(req));
-        // Frozen deferredTokenResponse.flushTo replaced Set-Cookie wholesale,
-        // dropping the callback's four clears on a normalized successful mint, so
-        // the single-use flow cookies stayed live for up to 10 minutes. Owner-
-        // approved security fix #530: the clears are always sent.
-        if resolution.normalized() && setjoin_identity::mutants::on("rp-keeps-flow-cookies") {
-            reply.extensions_mut().insert(ReplaceFlowHeaders);
-        }
-        reply
+        self.mfa_response(tokens, self.totp_secure(req))
     }
 }
 
@@ -747,11 +731,7 @@ impl AuthServer {
             Ok(s) => s,
             Err(_) => return Self::failure(500, "identity link flow could not start", ""),
         };
-        let site = if setjoin_identity::mutants::on("oidc-link-cookies-strict") {
-            "Strict"
-        } else {
-            "Lax"
-        };
+        let site = "Lax";
         let value = format!(
             "identity_link_flow={sealed}; Path=/; Max-Age=600; HttpOnly{}; SameSite={site}",
             if self.totp_secure(&req) {

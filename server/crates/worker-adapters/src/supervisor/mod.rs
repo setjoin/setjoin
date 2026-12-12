@@ -239,16 +239,12 @@ impl WorkerSupervisor {
                 pool.with_audit_keys(config.encryption_key.clone(), config.audit_hmac_key.clone());
         }
 
-        let verified_role = if setjoin_contracts::mutants::on("blob-cleanup-no-bypass-check") {
-            "mutant-unchecked".to_owned()
-        } else {
-            pool.verify_bypassrls().await.map_err(|err| {
+        let verified_role = pool.verify_bypassrls().await.map_err(|err| {
                 format!(
                     "worker supervisor refusing startup: {} (remediation: mailctl schema provision-roles --write-dsns)",
                     err.message
                 )
-            })?
-        };
+            })?;
 
         let owner_pool = match &config.owner_dsn {
             Some(dsn) => {

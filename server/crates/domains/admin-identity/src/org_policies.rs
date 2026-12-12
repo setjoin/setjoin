@@ -188,9 +188,6 @@ pub fn parse_department_mut(rows: &[Row]) -> Result<(), StatementFailure> {
 /// Owner-approved security fix 2026-11-05 (#510, #402 review): email-address policies are
 /// organization-wide, so their writes need a live organization-wide `identity.write` grant.
 pub async fn org_wide(factory: &TxFactory, admin: &AdminPermissionProof) -> bool {
-    if setjoin_contracts::mutants::on("eap-foreign") {
-        return true;
-    }
     let user = admin.actor().get();
     factory
         .run_admin_read_contract(admin, &sql::ORG_WIDE_IDENTITY_WRITE, &[&user])

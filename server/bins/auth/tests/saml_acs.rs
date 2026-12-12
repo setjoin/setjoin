@@ -1,15 +1,19 @@
 //! Verified SAML ACS over HTTP (#546): SP-initiated login and link end to end through
 //! the real handler against the disposable database, replay, IdP-initiated policy,
 //! RelayState allow-list, provisioning, audit rows and the metadata fetch policy.
-//! Mutants (`SETJOIN_SAMLACS_MUTANT`, feature `oracle-mutants`) are driven by
-//! `scripts/dev/test-samlacs-mutants.py`. Synthetic keys only.
-#![allow(dead_code, unused_imports)]
-mod common;
-include!("saml_oracle/harness.rs");
-#[path = "saml_oracle/flows.rs"]
+
+pub mod common;
+#[path = "saml_oracle/service.rs"]
 mod flows;
-#[path = "saml_oracle/links.rs"]
-mod links;
+use common::listener::{auth_server, Server};
+use flows::{request, Err};
+use serde_json::{json, Value};
+use setjoin_auth::AuthServer;
+use setjoin_conformance::harness::Db;
+use std::sync::Arc;
+use tokio::net::TcpListener;
+
+static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 #[path = "../../../crates/domains/identity/tests/saml_acs/support.rs"]
 mod support;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
@@ -58,7 +62,7 @@ async fn cleanup_sources(c: &tokio_postgres::Client) -> Result<(), Err> {
     {
         let user: i64 = row.get(0);
         cleanup_user_matches(c, user).await?;
-        links::cleanup_identity(c, user).await?;
+        flows::cleanup_identity(c, user).await?;
     }
     c.batch_execute(
         "BEGIN; ALTER TABLE identity_match_decisions DISABLE TRIGGER identity_match_decisions_append_only",
@@ -90,7 +94,6 @@ async fn cleanup_sources(c: &tokio_postgres::Client) -> Result<(), Err> {
 struct Opts {
     jit: bool,
     idp_initiated: bool,
-    normalized: bool,
     cert: String,
     metadata: String,
 }
@@ -99,7 +102,6 @@ impl Default for Opts {
         Self {
             jit: false,
             idp_initiated: false,
-            normalized: false,
             cert: rsa_idp().cert_pem.clone(),
             metadata: setjoin_conformance::identity::metadata("Redirect")
                 .replace("https://idp.idfed3.test", "https://idp.example.test"),
@@ -165,12 +167,12 @@ impl World {
         .await?;
         let mut config = flows::config()?;
         config.issuer = "mailserver".into();
-        let exec = setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).unwrap();
+        let exec = setjoin_pg::AppPool::from_dsn(db.app_dsn(), 4).unwrap();
         let native = Arc::new(match http {
             Some(http) => AuthServer::load_with_rp_http(exec, config, http).await?,
             None => AuthServer::load(exec, config).await?,
         });
-        let srv = auth_server(native, false).await;
+        let srv = auth_server(native).await;
         let audit_base: i64 = c
             .query_one("SELECT coalesce(max(id),0) FROM admin_audit_log", &[])
             .await?
@@ -218,7 +220,7 @@ impl World {
                 .execute("DELETE FROM sessions WHERE user_id=$1", &[&a.user])
                 .await?;
             cleanup_user_matches(&self.c, a.user).await?;
-            links::cleanup_identity(&self.c, a.user).await?;
+            flows::cleanup_identity(&self.c, a.user).await?;
             self.c
                 .execute(
                     "DELETE FROM identity_auth_link_elevations WHERE user_id=$1",
@@ -445,12 +447,7 @@ async fn sp_initiated_login_mints_a_session_and_is_audited() {
 #[tokio::test]
 async fn sp_initiated_login_works_on_the_normalized_identity_model() {
     let _serial = SERIAL.lock().await;
-    let mut w = World::start(Opts {
-        normalized: true,
-        ..Opts::default()
-    })
-    .await
-    .unwrap();
+    let mut w = World::start(Opts { ..Opts::default() }).await.unwrap();
     let result = async {
         let user = w.account("samlacs-norm").await?;
         w.link_normalized(user.user, "norm-subject").await?;
@@ -820,7 +817,6 @@ async fn jit_follows_the_oidc_policy_and_creates_one_linked_user() {
     let _serial = SERIAL.lock().await;
     let mut w = World::start(Opts {
         jit: true,
-        normalized: true,
         ..Opts::default()
     })
     .await
@@ -846,7 +842,7 @@ async fn jit_follows_the_oidc_policy_and_creates_one_linked_user() {
         assert_eq!(w.sessions(created).await?, 1);
         w.c.execute("DELETE FROM sessions WHERE user_id=$1", &[&created]).await?;
         w.c.execute("DELETE FROM oauth_tokens WHERE user_id=$1", &[&created]).await?;
-        links::cleanup_identity(&w.c, created).await?;
+        flows::cleanup_identity(&w.c, created).await?;
         // The JIT user and its mailbox, the way fixture::remove clears a fixture account.
         w.c.batch_execute(&format!("BEGIN; SET LOCAL session_replication_role=replica; DELETE FROM mailbox_audit_log WHERE mailbox_id IN (SELECT id FROM mailboxes WHERE user_id={created}); COMMIT;")).await?;
         w.c.batch_execute(&format!("DELETE FROM message_trace WHERE details->>'mailbox_id' IN (SELECT id::text FROM mailboxes WHERE user_id={created})")).await?;
@@ -861,12 +857,7 @@ async fn jit_follows_the_oidc_policy_and_creates_one_linked_user() {
 #[tokio::test]
 async fn an_authenticated_user_links_a_nameid_through_the_acs() {
     let _serial = SERIAL.lock().await;
-    let mut w = World::start(Opts {
-        normalized: true,
-        ..Opts::default()
-    })
-    .await
-    .unwrap();
+    let mut w = World::start(Opts { ..Opts::default() }).await.unwrap();
     let result = async {
         let user = w.account("samlacs-link").await?;
         let token = flows::access(&w.c, user.user, "aal2", "gofree-samlacs-session").await?;
@@ -1122,7 +1113,6 @@ async fn a_link_purpose_acs_without_the_strict_cookies_links_and_never_logs_in()
     let _serial = SERIAL.lock().await;
     // JIT is ON: a login-shaped ACS would provision and sign in this unlinked NameID.
     let mut w = World::start(Opts {
-        normalized: true,
         jit: true,
         ..Opts::default()
     })
@@ -1172,12 +1162,7 @@ async fn a_link_purpose_acs_without_the_strict_cookies_links_and_never_logs_in()
 #[tokio::test]
 async fn a_login_purpose_answer_never_completes_a_link() {
     let _serial = SERIAL.lock().await;
-    let mut w = World::start(Opts {
-        normalized: true,
-        ..Opts::default()
-    })
-    .await
-    .unwrap();
+    let mut w = World::start(Opts { ..Opts::default() }).await.unwrap();
     let result = async {
         let user = w.account("samlacs-purpose").await?;
         // The browser holds a live link flow (Strict cookies) while an ordinary login answers.
@@ -1221,7 +1206,6 @@ async fn a_login_purpose_answer_never_completes_a_link() {
 async fn saml_jit_refuses_an_address_another_user_already_holds() {
     let _serial = SERIAL.lock().await;
     let mut w = World::start(Opts {
-        normalized: true,
         jit: true,
         ..Opts::default()
     })
@@ -1270,7 +1254,7 @@ async fn saml_jit_refuses_an_address_another_user_already_holds() {
 async fn metadata_hostnames_that_resolve_to_private_addresses_are_refused_by_the_client() {
     let _serial = SERIAL.lock().await;
     // `localhost` is a name, not a literal: only the shared post-DNS resolver can refuse it.
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let counter = accepted.clone();

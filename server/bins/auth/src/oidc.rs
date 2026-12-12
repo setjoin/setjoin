@@ -77,9 +77,7 @@ impl AuthServer {
     /// RFC 6749 §5.1 (owner-approved security fix 2026-11-05, #523): token
     /// responses, errors included, must never be cached.
     fn oidc_finish(&self, req: &Request<Body>, mut reply: Response<Body>) -> Response<Body> {
-        if req.uri().path() == "/oauth/token"
-            && !setjoin_identity::mutants::on("oidc-token-cacheable")
-        {
+        if req.uri().path() == "/oauth/token" {
             reply.headers_mut().insert(
                 "cache-control",
                 hyper::header::HeaderValue::from_static("no-store"),
@@ -132,10 +130,10 @@ impl AuthServer {
                         &format!(
                         "ErrorType=invalid_request Description=cannot parse form Parent={error}"
                     ),
-                ),
-                "/end_session" => Self::oidc_plain(
-                    500,
-                    &format!(
+                    ),
+                    "/end_session" => Self::oidc_plain(
+                        500,
+                        &format!(
                         "ErrorType=invalid_request Description=error parsing form Parent={error}"
                     ),
                     ),
@@ -382,29 +380,22 @@ impl AuthServer {
             Ok(staged) => staged,
             Err(reply) => return reply,
         };
-        let bypass = (staged.method() == &Method::OPTIONS
-            && setjoin_identity::mutants::on("oidc-callback-options-bypass"))
-            || setjoin_identity::mutants::on("oidc-callback-anonymous");
         let (req, admitted) = match self.threat_admit(staged).await {
             Ok(v) => v,
             Err(reply) => return reply,
         };
-        let reply = boxed(|| self.oidc_callback_admitted(req, bypass)).await;
+        let reply = boxed(|| self.oidc_callback_admitted(req)).await;
         self.threat_tail(admitted, reply).await
     }
-    async fn oidc_callback_admitted(&self, req: Request<Body>, bypass: bool) -> Response<Body> {
+    async fn oidc_callback_admitted(&self, req: Request<Body>) -> Response<Body> {
         // Owner-approved security fix 2026-11-05 (#523): the callback mints the
         // code for the browser session that completed the request, never for an
         // anonymous or foreign caller holding only the request id.
         // Only a real CORS preflight (answered above) is sessionless; any other
         // method, OPTIONS included, must present the bound user's session.
-        let session = if bypass {
-            None
-        } else {
-            match self.totp_session(&req) {
-                Ok(s) => Some(s),
-                Err(r) => return r,
-            }
+        let session = match self.totp_session(&req) {
+            Ok(s) => s,
+            Err(r) => return r,
         };
         let Ok(fields) = form(req.uri().query().unwrap_or("").as_bytes()) else {
             return self.oidc_cors(
@@ -420,7 +411,7 @@ impl AuthServer {
                 Ok(None)=>return Self::oidc_plain(400,"auth request not found"),
                 Err(_)=>return Self::oidc_plain(400,"auth request not found"),
             };
-            if let Some(session)=&session{if request.user()!=Some(session.user()){return Self::oidc_plain(400,"auth request not found");}}
+            if request.user()!=Some(session.user()){return Self::oidc_plain(400,"auth request not found");}
             if !request.done(){return Self::oidc_callback_error(req.method(),&request,"interaction_required","Unfortunately, the user may be not logged in and/or additional interaction is required.");}
             if let Err(error)=oidc::client(&self.auth_db,request.client()).await{return Self::oidc_callback_error(req.method(),&request,"server_error",&error);}
             let Some(cipher) = self.oidc_cipher.as_ref() else {
@@ -532,9 +523,7 @@ impl AuthServer {
             if id.is_empty() || id.len() > 256 {
                 return invalid();
             }
-            if setjoin_identity::mutants::on("oidc-complete-get-bind") {
-                return self.oidc_bind(&method, &session, id).await;
-            }
+
             let pending = match oidc::request(&self.auth_db, id).await {
                 Ok(Some(r)) if r.user().is_none() && !r.done() => r,
                 _ => return invalid(),
@@ -567,9 +556,9 @@ impl AuthServer {
                 }),
             );
         }
-        let skip = setjoin_identity::mutants::on("oidc-complete-no-csrf");
+
         let (headers, scheme) = Self::csrf_context(&req);
-        if !skip && !setjoin_authz::csrf::allows(&headers, scheme) {
+        if !setjoin_authz::csrf::allows(&headers, scheme) {
             return finish_response(
                 Response::builder()
                     .status(403)
@@ -599,7 +588,7 @@ impl AuthServer {
             return invalid();
         }
         let token = form.get("csrf").map(String::as_str).unwrap_or("");
-        if !skip && !cipher.csrf_valid(&binding(id), token) {
+        if !cipher.csrf_valid(&binding(id), token) {
             return finish_response(
                 Response::builder()
                     .status(403)
@@ -767,7 +756,7 @@ impl AuthServer {
                 return Self::oidc_redirect(&method,&oidc::query_response(get("redirect_uri"),&[("error",kind),("error_description",description),("state",get("state"))],get("response_mode")=="fragment" || (get("response_mode").is_empty() && matches!(get("response_type"),"id_token"|"id_token token"))));
             }
             // OAuth 2.1 (#523): a confidential client without a PKCE challenge would only get an unredeemable code.
-            if !client.public&&get("code_challenge").is_empty()&&!setjoin_identity::mutants::on("oidc-confidential-authorize-no-pkce"){return fail("invalid_request","code_challenge is required: PKCE must be used by every client");}
+            if !client.public&&get("code_challenge").is_empty(){return fail("invalid_request","code_challenge is required: PKCE must be used by every client");}
             if !get("id_token_hint").is_empty()&&!self.oidc_key.as_ref().and_then(|k|k.verify(get("id_token_hint"))).is_some_and(|c|c["iss"]==format!("https://{}",self.config.oidc_hostname)){return fail("login_required","The id_token_hint is invalid. If you have any questions, you may contact the administrator of the application.");}
             if !get("request").is_empty(){return fail("request_not_supported","");}
             // #306: prompt=none must never redirect to an interactive login/consent handoff.

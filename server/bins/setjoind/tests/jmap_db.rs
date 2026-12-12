@@ -888,32 +888,23 @@ db_case!(unconfigured_legacy_keys_forward_whole_requests, |e| {
     assert!(!e.is_read(e.a.inbox_only).await);
 });
 
-db_case!(recorded_go_auth_responses_survive_deferral, |e| {
-    let goldens: Value =
-        serde_json::from_str(include_str!("golden/go-auth-responses.json")).unwrap();
+db_case!(auth_failures_have_no_jmap_effects, |e| {
+    use setjoin_conformance::check;
+    const REQUEST: &str = "jmap-auth-contract";
     let guest = e.active_guest().await;
     let before = fixture::snapshot(&e.owner, e.a.mailbox).await.unwrap();
     let audit_before = e.audit_rows(e.a.mailbox).await;
-    let db = Db::for_case("auth_golden_notify").expect("db gate already passed");
+    let db = Db::for_case("auth_denials_notify").expect("db gate already passed");
     let mut notifications = db.listen(&format!("tag:{}", e.a.mailbox)).await.unwrap();
     assert!(notifications.drain(&e.owner).await.unwrap().is_empty());
     let calls = Arc::new(AtomicUsize::new(0));
     let counter = calls.clone();
-    let recorded = goldens.clone();
-    let upstream = common::fake_upstream(move |req| {
-        let name = req.headers()["x-golden-case"].to_str().unwrap().to_owned();
-        let golden = recorded[&name].clone();
+    let upstream = common::fake_upstream(move |_| {
         counter.fetch_add(1, Ordering::SeqCst);
-        async move {
-            let mut response =
-                hyper::Response::builder().status(golden["status"].as_u64().unwrap() as u16);
-            for (name, values) in golden["headers"].as_object().unwrap() {
-                for value in values.as_array().unwrap() {
-                    response = response.header(name.as_str(), value.as_str().unwrap());
-                }
-            }
-            response
-                .body(full(golden["body"].as_str().unwrap().to_owned()))
+        async {
+            hyper::Response::builder()
+                .status(502)
+                .body(full("unexpected upstream request"))
                 .unwrap()
         }
     })
@@ -940,7 +931,7 @@ db_case!(recorded_go_auth_responses_survive_deferral, |e| {
     let gateway = common::gateway(upstream, "", RouteTable::default().with(route)).await;
     e.owner.query_typed(
         "INSERT INTO session_revocations (user_id, scope, jti, not_before, reason, expires_at) \
-         VALUES ($1, 'jti', $2, now(), 'golden', now()+interval '1 hour')",
+         VALUES ($1, 'jti', $2, now(), 'test', now()+interval '1 hour')",
         &[(&e.a.user, Type::INT8), (&format!("jti-{}", e.a.user), Type::TEXT)],
     ).await.unwrap();
     let cases = [
@@ -967,74 +958,48 @@ db_case!(recorded_go_auth_responses_survive_deferral, |e| {
             .header("origin", "http://mail.test")
             .header("authorization", format!("Bearer {token}"))
             .header("content-type", "application/json")
-            .header("x-request-id", "gofree-t5-golden")
-            .header("x-golden-case", name)
+            .header("x-request-id", REQUEST)
             .body(full(seen_body(e.a.mailbox, e.a.inbox_only, SEEN)))
             .unwrap();
         let response = common::send(gateway, request).await;
-        let golden = &goldens[name];
-        assert_eq!(
-            golden["effects"],
-            json!({
-                "mailbox_unchanged": true,
-                "audit_delta": 0,
-                "notifications": [],
-            }),
-            "{name}: Go effects"
-        );
         assert_eq!(calls.load(Ordering::SeqCst), 0, "{name} upstream count");
-        assert_eq!(
-            response.status().as_u16(),
-            golden["status"].as_u64().unwrap() as u16,
-            "{name}"
-        );
-        for (header, expected) in golden["headers"].as_object().unwrap() {
-            let actual: Vec<_> = response
-                .headers()
-                .get_all(header.as_str())
-                .iter()
-                .map(|value| value.to_str().unwrap())
-                .collect();
-            let expected: Vec<_> = expected
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|value| value.as_str().unwrap())
-                .collect();
-            assert_eq!(actual, expected, "{name}: {header}");
+        let mut extra = Vec::new();
+        let (status, expected) = match name {
+            "guest" => (404, None),
+            "denylisted" => (
+                401,
+                Some(json!({"type":"about:blank","status":401,
+                "title":"session_revoked","detail":"Session has been revoked. Sign in again.","instance":""})),
+            ),
+            "wrong_audience" | "expired" => {
+                extra.push((
+                    "www-authenticate",
+                    r#"Negotiate, Bearer realm="mailserver""#,
+                ));
+                (401, Some(check::problem(401, "", "Unauthorized")))
+            }
+            _ => unreachable!("unknown scenario"),
+        };
+        assert_eq!(response.status().as_u16(), status, "{name}");
+        let mime = if expected.is_some() {
+            "application/problem+json"
+        } else {
+            "text/plain; charset=utf-8"
+        };
+        let headers = response.headers().clone();
+        check::api_headers(&headers, REQUEST, &extra).unwrap();
+        check::header(&headers, "content-type", Some(mime)).unwrap();
+        let data = common::body_bytes(response).await;
+        check::header(&headers, "content-length", Some(&data.len().to_string())).unwrap();
+        if let Some(want) = expected {
+            assert_eq!(
+                serde_json::from_slice::<Value>(&data).unwrap(),
+                want,
+                "{name}"
+            );
+        } else {
+            assert_eq!(data.as_ref(), b"404 page not found\n");
         }
-        let observed: std::collections::BTreeSet<_> = response
-            .headers()
-            .keys()
-            .map(|name| name.as_str())
-            .filter(|name| {
-                !matches!(
-                    *name,
-                    "date"
-                        | "connection"
-                        | "transfer-encoding"
-                        | "keep-alive"
-                        | "proxy-authenticate"
-                        | "proxy-authorization"
-                        | "te"
-                        | "trailer"
-                        | "upgrade"
-                )
-            })
-            .collect();
-        let expected: std::collections::BTreeSet<_> = golden["headers"]
-            .as_object()
-            .unwrap()
-            .keys()
-            .map(String::as_str)
-            .collect();
-        assert_eq!(observed, expected, "{name}: response header names");
-        assert_eq!(
-            // Go authserver bytes replayed by the fake upstream, not Rust-written.
-            common::body_bytes_unchecked(response).await.as_ref(),
-            golden["body"].as_str().unwrap().as_bytes(),
-            "{name}"
-        );
     }
     assert_eq!(
         fixture::snapshot(&e.owner, e.a.mailbox).await.unwrap(),
@@ -1200,7 +1165,7 @@ db_case!(runtime_security_gates_answer_natively_before_jmap, |e| {
         assert_eq!((status, hit), (expected, false), "{gate}");
         e.toggle(gate, false).await;
     }
-    // Cross-site browser request: Go's CSRF check would refuse it.
+    // Reject a cross-site request before JMAP processing.
     let req = Request::post("/jmap")
         .header("host", "mail.test")
         .header("origin", "http://evil.test")
@@ -1210,7 +1175,16 @@ db_case!(runtime_security_gates_answer_natively_before_jmap, |e| {
     let before = e.upstream_hits.load(Ordering::SeqCst);
     let resp = common::send(e.gateway, req).await;
     assert_eq!(resp.status().as_u16(), 403);
-    assert_eq!(common::body_bytes(resp).await, "{\"detail\":\"CSRF validation failed\",\"status\":403,\"title\":\"csrf_failed\",\"type\":\"about:blank\"}\n");
+    setjoin_conformance::check::header(
+        resp.headers(),
+        "content-type",
+        Some("application/problem+json"),
+    )
+    .unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&common::body_bytes(resp).await).unwrap(),
+        json!({"type":"about:blank","status":403,"title":"csrf_failed","detail":"CSRF validation failed","instance":""})
+    );
     assert_eq!(e.upstream_hits.load(Ordering::SeqCst), before);
     assert!(!e.is_read(e.a.inbox_only).await);
 });

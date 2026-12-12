@@ -47,17 +47,6 @@ impl TrustPool {
     }
 }
 
-/// Test-only: restores the frozen-Go defect named by `SETJOIN_MAILSEC_MUTANT`
-/// (owner-approved security fix 2026-11-05, #465).
-#[cfg(feature = "oracle-mutants")]
-fn mutant(id: &str) -> bool {
-    std::env::var("SETJOIN_MAILSEC_MUTANT").is_ok_and(|v| v == id)
-}
-#[cfg(not(feature = "oracle-mutants"))]
-fn mutant(_: &str) -> bool {
-    false
-}
-
 #[derive(Default)]
 pub struct TrustCache {
     pools: RwLock<HashMap<i64, Arc<TrustPool>>>,
@@ -98,7 +87,7 @@ impl TrustCache {
         domain: i64,
         rows: impl std::future::Future<Output = Vec<(String, String)>>,
     ) -> Arc<TrustPool> {
-        let uncached = self.uncached.load(Ordering::SeqCst) && !mutant("smime-cache-while-deaf");
+        let uncached = self.uncached.load(Ordering::SeqCst);
         if !uncached {
             if let Some(pool) = self.pools.read().expect("trust cache").get(&domain) {
                 return pool.clone();

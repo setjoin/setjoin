@@ -437,7 +437,6 @@ fn parse_session_controls(raw: &str) -> (Option<i64>, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use setjoin_authz::groups::NOTIFY_CHANNEL;
 
     #[test]
     fn auth_method_maps_completed_factors_like_go() {

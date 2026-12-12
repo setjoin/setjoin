@@ -19,17 +19,17 @@ pub const EXC: &str = "http://www.w3.org/2001/10/xml-exc-c14n#";
 /// Parse with the caps. A DTD is refused by roxmltree (`allow_dtd: false`), so no
 /// entity is ever declared or expanded.
 pub fn parse(text: &str) -> Result<Document<'_>, Fail> {
-    if text.len() > MAX_XML && !crate::mutants::on("saml-xml-uncapped") {
+    if text.len() > MAX_XML {
         return Err(Fail::new("oversize", "XML exceeds the size cap"));
     }
     let options = ParsingOptions {
-        allow_dtd: crate::mutants::on("saml-dtd-allowed"),
+        allow_dtd: false,
         nodes_limit: MAX_NODES,
         entity_resolver: None,
     };
     let doc = Document::parse_with_options(text, options)
         .map_err(|_| Fail::new("malformed", "XML is not well-formed or declares a DTD"))?;
-    if !crate::mutants::on("saml-depth-uncapped") && depth(&doc) > MAX_DEPTH {
+    if depth(&doc) > MAX_DEPTH {
         return Err(Fail::new("malformed", "XML nests too deeply"));
     }
     Ok(doc)
@@ -49,9 +49,6 @@ fn depth(doc: &Document<'_>) -> usize {
 /// splits a text node, so first-text-node readers truncate the NameID). The consumed
 /// bytes are canonical and comment-free regardless; this refuses the shape outright.
 pub fn refuse_comments(doc: &Document<'_>) -> Result<(), Fail> {
-    if crate::mutants::on("saml-comment-truncation") {
-        return Ok(());
-    }
     if doc
         .descendants()
         .any(|n| matches!(n.node_type(), NodeType::Comment | NodeType::PI))
@@ -73,7 +70,7 @@ pub fn ids<'a, 'i>(doc: &'a Document<'i>) -> Result<HashMap<&'a str, Node<'a, 'i
         for attribute in node.attributes() {
             if attribute.namespace().is_none() && ID_ATTRS.contains(&attribute.name()) {
                 let previous = map.insert(attribute.value(), node);
-                if previous.is_some() && !crate::mutants::on("saml-duplicate-ids") {
+                if previous.is_some() {
                     return Err(Fail::new("structure", "duplicate ID"));
                 }
             }
@@ -96,9 +93,6 @@ pub fn child_els<'a, 'i>(
 
 /// All element text, concatenated: never the first text node alone.
 pub fn text_of(node: Node<'_, '_>) -> String {
-    if crate::mutants::on("saml-comment-truncation") {
-        return node.text().unwrap_or("").to_owned();
-    }
     node.children()
         .filter(|c| c.is_text())
         .filter_map(|c| c.text())

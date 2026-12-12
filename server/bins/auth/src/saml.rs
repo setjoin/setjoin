@@ -562,16 +562,12 @@ impl AuthServer {
             Some(t) => &t.uri,
             None => &relay,
         });
-        let unbound = setjoin_identity::mutants::on("saml-purpose-unbound");
+
         // A link-purpose answer (SP-signed into the tracking cookie) never mints a session and
         // never provisions: it is held for the same session's same-site completion request,
         // because the IdP's cross-site POST carries no SameSite=Strict cookie.
-        let link_purpose = if unbound {
-            link_flow.is_some()
-        } else {
-            tracking.as_ref().is_some_and(|t| t.purpose == "link")
-        };
-        if link_purpose && !unbound && !setjoin_identity::mutants::on("saml-link-purpose-mints") {
+        let link_purpose = tracking.as_ref().is_some_and(|t| t.purpose == "link");
+        if link_purpose {
             let held = match tracking.as_ref().and_then(|t| t.flow.as_deref()) {
                 Some(flow) => reg.hold_link(worker, flow, &claims.name_id, &groups).await,
                 None => None,
@@ -611,32 +607,12 @@ impl AuthServer {
         }
         let assertion = reg.assertion(&claims, groups);
         let req = Request::from_parts(parts, body(raw.clone()));
-        let linking = unbound && link_flow.is_some();
-        let (mut reply, actor) = if let (true, Some(flow)) = (linking, link_flow) {
-            let (mut reply, actor) =
-                boxed(|| self.saml_link_callback(&req, Some(&assertion), None, &reg, &flow)).await;
-            append_header(
-                reply.headers_mut(),
-                "set-cookie",
-                &format!(
-                    "identity_link_flow=; Path=/; Max-Age=0; HttpOnly{}; SameSite=Strict",
-                    if secure { "; Secure" } else { "" }
-                ),
-            );
-            (reply, actor)
-        } else {
-            boxed(|| self.saml_login(&req, &raw, &assertion, &reg, &claims, &target)).await
-        };
+
+        let (mut reply, actor) =
+            boxed(|| self.saml_login(&req, &raw, &assertion, &reg, &claims, &target)).await;
         if reply.status().is_redirection() {
-            setjoin_identity::saml::audit(
-                &self.auth_db,
-                reg.id(),
-                "success",
-                actor,
-                &ip,
-                if linking { "link" } else { "login" },
-            )
-            .await;
+            setjoin_identity::saml::audit(&self.auth_db, reg.id(), "success", actor, &ip, "login")
+                .await;
         } else {
             setjoin_identity::saml::audit(
                 &self.auth_db,
@@ -687,9 +663,7 @@ impl AuthServer {
             Ok(setjoin_identity::rp::Lookup::Existing(resolution)) => resolution,
             Ok(setjoin_identity::rp::Lookup::Missing(miss)) => {
                 // The OIDC RP's provisioning policy, unchanged (#546).
-                if !(reg.jit() || self.config.jit_enabled)
-                    && !setjoin_identity::mutants::on("saml-jit-always")
-                {
+                if !(reg.jit() || self.config.jit_enabled) {
                     return (Self::failure(401, "user not found", path), None);
                 }
                 let Some(email) = reg.email(claims) else {
@@ -716,7 +690,7 @@ impl AuthServer {
                         .and_then(|row| row.try_get::<_, bool>(0).ok())
                         .unwrap_or(true)
                 });
-                if taken.unwrap_or(true) && !setjoin_identity::mutants::on("saml-jit-collision") {
+                if taken.unwrap_or(true) {
                     return (
                         Self::failure(409, "explicit account linking is required", path),
                         None,

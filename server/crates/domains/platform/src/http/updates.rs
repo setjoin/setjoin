@@ -1,5 +1,4 @@
 //! F08 updates, deploy wizard, air-gapped bundles, recovery admin, and server upgrades (#684).
-use setjoin_http_wire::response::status_problem;
 use super::{
     airgap, deploy, language,
     recovery_admin::{self, Kind as RecoveryKind, RecoveryAdminStore},
@@ -13,6 +12,7 @@ use serde::de::{MapAccess, Visitor};
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory, UserPrincipal};
 use setjoin_authz::Authorized;
 use setjoin_http_wire::problem::Problem;
+use setjoin_http_wire::response::status_problem;
 use setjoin_pg::{CommandOutcome, StatementFailure};
 use std::sync::Arc;
 
@@ -217,26 +217,17 @@ pub async fn handle_authorized(
     go_path: &str,
 ) -> Response<Body> {
     let ip = c.client_ip.to_string();
-    let org_wide_route = match what {
-        Action::DeployStart => Some("deploy-start"),
-        Action::DeployCancel => Some("deploy-cancel"),
-        Action::DeployStatus => Some("deploy-status"),
-        Action::AirgapUpload => Some("airgap-upload"),
-        _ => None,
-    };
-    if let Some(route) = org_wide_route {
-        if !matches!(
-            crate::upgrade_org_wide(factory, admin, route).await,
-            Ok(true)
-        ) {
-            let detail = format!(
-                "{} (organization-wide grant required)",
-                gate(what).join("|")
-            );
-            let _ =
-                crate::console_denied(factory, user_principal, go_path, &detail, operation).await;
-            return status_problem(403, "Forbidden", c.scheme, id);
-        }
+    if matches!(
+        what,
+        Action::DeployStart | Action::DeployCancel | Action::DeployStatus | Action::AirgapUpload
+    ) && !matches!(crate::upgrade_org_wide(factory, admin).await, Ok(true))
+    {
+        let detail = format!(
+            "{} (organization-wide grant required)",
+            gate(what).join("|")
+        );
+        let _ = crate::console_denied(factory, user_principal, go_path, &detail, operation).await;
+        return status_problem(403, "Forbidden", c.scheme, id);
     }
     if matches!(what, Action::DeployStart | Action::DeployCancel) {
         let Some(wizard) = deploy_wizard else {

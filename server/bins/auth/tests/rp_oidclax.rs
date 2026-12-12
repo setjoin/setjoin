@@ -24,7 +24,7 @@ fn browser_cookies(set: &[String]) -> String {
 async fn a_cross_site_idp_redirect_carrying_only_lax_cookies_completes_the_login() {
     let _serial = SERIAL.lock().await;
     let env = flows::Env::start(false).await.unwrap();
-    // A failed assertion (a restored-bug mutant) skips the cleanup below: clear what it left.
+    // A failed assertion skips the cleanup below: clear what it left.
     settlement::cleanup_leftovers(&env.c).await.unwrap();
     let a = fx::account(&env.c, "idfed2-actor").await.unwrap();
     let result = async {

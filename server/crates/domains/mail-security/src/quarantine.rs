@@ -13,10 +13,6 @@ use setjoin_authz::principals::{
 };
 use setjoin_pg::{CommandOutcome, Row, StatementFailure};
 
-fn unscoped_mutant() -> bool {
-    setjoin_contracts::mutants::on("quarantine-admin-unscoped")
-}
-
 /// `GET /quarantine`: paginated list of the authenticated user's quarantined messages (#230).
 pub async fn user_list(
     factory: &TxFactory,
@@ -90,11 +86,7 @@ pub async fn admin_list(
     offset: i64,
 ) -> Result<String, StatementFailure> {
     let user = admin.actor().get();
-    let contract = if unscoped_mutant() {
-        &sql::QUARANTINE_ADMIN_LIST_MUTANT
-    } else {
-        &sql::QUARANTINE_ADMIN_LIST
-    };
+    let contract = &sql::QUARANTINE_ADMIN_LIST;
     let rows = factory
         .run_admin_read_contract(admin, contract, &[&user, &status, &q, &limit, &offset])
         .await?;
@@ -160,11 +152,7 @@ pub async fn admin_stats(
     admin: &AdminPermissionProof,
 ) -> Result<String, StatementFailure> {
     let user = admin.actor().get();
-    let contract = if unscoped_mutant() {
-        &sql::QUARANTINE_ADMIN_STATS_MUTANT
-    } else {
-        &sql::QUARANTINE_ADMIN_STATS
-    };
+    let contract = &sql::QUARANTINE_ADMIN_STATS;
     let count = |bucket: &'static str| async move {
         let rows = factory
             .run_admin_read_contract(admin, contract, &[&user, &bucket])
@@ -186,11 +174,7 @@ pub async fn admin_preview(
     id: i64,
 ) -> Result<Option<String>, StatementFailure> {
     let user = admin.actor().get();
-    let contract = if unscoped_mutant() {
-        &sql::QUARANTINE_ADMIN_PREVIEW_MUTANT
-    } else {
-        &sql::QUARANTINE_ADMIN_PREVIEW
-    };
+    let contract = &sql::QUARANTINE_ADMIN_PREVIEW;
     let rows = factory
         .run_admin_read_contract(admin, contract, &[&id, &user])
         .await?;

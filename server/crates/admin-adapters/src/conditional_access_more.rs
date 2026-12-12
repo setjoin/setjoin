@@ -316,11 +316,7 @@ pub(crate) async fn serve(what: More, r: &mut Request<Body>, x: &Ctx<'_>) -> Res
         Simulate | Why | Coverage | BreakGlassGet => Some(true),
         // #529: the object lists, the doctor report and principal resolution answer for every
         // organization-wide CA object / user.
-        LocationList | StrengthList | TemplatesList | Doctor | Principals
-            if !setjoin_contracts::mutants::on("ca-list-reads-any-grant") =>
-        {
-            Some(true)
-        }
+        LocationList | StrengthList | TemplatesList | Doctor | Principals => Some(true),
         _ => None,
     };
     if let Some(read) = org_wide {

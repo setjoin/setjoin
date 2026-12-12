@@ -54,12 +54,7 @@ impl ReplayCache {
             return false;
         }
         if cache.0.len() >= self.capacity {
-            if !setjoin_contracts::mutants::on("dpop-replay-evicts-live") {
-                return false;
-            }
-            if let Some(first) = cache.1.pop_front() {
-                cache.0.remove(&first);
-            }
+            return false;
         }
         cache.0.insert(jti.into(), now);
         cache.1.push_back(jti.into());
@@ -177,9 +172,7 @@ fn checked(
         return None;
     }
     if let Some(access_token) = access_token {
-        if !setjoin_contracts::mutants::on("dpop-without-ath")
-            && claims["ath"].as_str() != Some(access_token_hash(access_token).as_str())
-        {
+        if claims["ath"].as_str() != Some(access_token_hash(access_token).as_str()) {
             return None;
         }
     }

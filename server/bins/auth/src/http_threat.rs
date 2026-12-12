@@ -77,13 +77,6 @@ enum Stage {
 /// Admission ran (`Some`) or was not mounted (`None`) for the handled request.
 pub(super) struct Admitted(Option<(Arc<Gate>, Box<setjoin_threat::ConnectionMeta>)>);
 
-impl Staged {
-    /// Request method, for preflight routing decisions.
-    pub(super) fn method(&self) -> &Method {
-        &self.parts.method
-    }
-}
-
 impl AuthServer {
     /// Stage 1 (Go Middleware through extractMeta): mount, OPTIONS, the 1 MiB body
     /// read and the request meta. No gate means 503: a server without a gate never

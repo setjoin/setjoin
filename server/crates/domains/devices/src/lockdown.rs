@@ -1,7 +1,7 @@
 //! Device enrollment, approval and revocation in the administrative console.
 use super::{command, deadline, done, envelope, invalid, opt, s, sql, StatementFailure};
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory, UserPrincipal};
-use setjoin_contracts::mutants;
+
 use setjoin_pg::{CommandOutcome, Rejection};
 
 /// `GET /admin/devices/queue`.
@@ -16,11 +16,7 @@ pub async fn queue(
     let limit = if limit <= 0 { 100 } else { limit.min(500) };
     let like = format!("%{query}%");
     let user = proof.actor().get();
-    let contract = if mutants::on("lockdown-foreign-target") {
-        &sql::LOCKDOWN_QUEUE_MUTANT
-    } else {
-        &sql::LOCKDOWN_QUEUE
-    };
+    let contract = &sql::LOCKDOWN_QUEUE;
     let rows = factory
         .run_admin_read_contract(proof, contract, &[&state, &like, &limit, &user])
         .await?;
@@ -76,11 +72,7 @@ pub async fn devices_of(
     user: i64,
 ) -> Result<String, StatementFailure> {
     let actor = proof.actor().get();
-    let contract = if mutants::on("lockdown-foreign-target") {
-        &sql::LOCKDOWN_DEVICES_OF_MUTANT
-    } else {
-        &sql::LOCKDOWN_DEVICES_OF
-    };
+    let contract = &sql::LOCKDOWN_DEVICES_OF;
     let rows = factory
         .run_admin_read_contract(proof, contract, &[&user, &actor])
         .await?;
@@ -140,11 +132,7 @@ pub async fn transition_admin(
     reason: &str,
     operation: [u8; 16],
 ) -> CommandOutcome<(), StatementFailure> {
-    let contract = if mutants::on("lockdown-foreign-target") {
-        &sql::LOCKDOWN_TRANSITION_ADMIN_MUTANT
-    } else {
-        &sql::LOCKDOWN_TRANSITION_ADMIN
-    };
+    let contract = &sql::LOCKDOWN_TRANSITION_ADMIN;
     let env = envelope(
         proof.actor(),
         proof.generation(),
@@ -181,11 +169,7 @@ pub async fn transition(
     operation: [u8; 16],
 ) -> CommandOutcome<(), StatementFailure> {
     let actor = user.user().get();
-    let contract = if mutants::on("lockdown-foreign-target") {
-        &sql::LOCKDOWN_TRANSITION_MUTANT
-    } else {
-        &sql::LOCKDOWN_TRANSITION
-    };
+    let contract = &sql::LOCKDOWN_TRANSITION;
     let env = envelope(
         user.user(),
         user.generation(),

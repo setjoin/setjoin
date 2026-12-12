@@ -8,13 +8,8 @@ pub struct TimezoneCache {
     values: RwLock<HashMap<(i64, String), String>>,
 }
 
-/// The cache key. The mutant `caldav-tz-global-key` restores frozen Go's TZID-only key.
+/// A TZID identifies a timezone within one calendar.
 fn key(calendar: i64, tzid: &str) -> (i64, String) {
-    let calendar = if setjoin_contracts::mutants::on("caldav-tz-global-key") {
-        0
-    } else {
-        calendar
-    };
     (calendar, tzid.to_owned())
 }
 

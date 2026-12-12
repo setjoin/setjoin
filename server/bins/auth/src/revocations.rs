@@ -50,9 +50,7 @@ impl Revocations {
     }
     /// Same projection for sealed claims that did not come from a `Session`.
     pub fn contains_claims(&self, claims: &serde_json::Map<String, serde_json::Value>) -> bool {
-        if !self.loaded.load(Ordering::Acquire)
-            && !setjoin_contracts::mutants::on("revocations-fail-open")
-        {
+        if !self.loaded.load(Ordering::Acquire) {
             return true;
         }
         let text = |key: &str| {

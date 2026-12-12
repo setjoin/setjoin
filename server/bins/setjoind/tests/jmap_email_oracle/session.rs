@@ -108,6 +108,9 @@ impl Step<'_> {
                 .and_then(|r| r["enabled"].as_bool());
             apps[name] = json!(flag(switch, true) && grant.unwrap_or(true));
         }
+        // None of these accounts has personal requests or pending assignments.
+        // Administrator permissions alone do not grant access to the inbox.
+        apps["approvals"] = json!(false);
         let guests = flag("feature.guest_accounts", false);
         let mut result = json!({"apps":apps,"features":{"guest_accounts":guests,"guest_invite":guests&&flag("approval.guest_invite",false),
             "device_lockdown":false,"external_labels":flag("feature.external_sender_warn",true),"agent_access":flag("feature.agent_access",false)}});

@@ -209,9 +209,7 @@ impl JmapCommands {
                 .await
                 .unwrap_or_else(|_| {
                     // Owner-approved security fix 2026-11-05 (#484): fail closed.
-                    if setjoin_contracts::mutants::on("authority-lookup-keeps-signed-grants") {
-                        actor.signed_permissions().to_vec()
-                    } else {
+                    {
                         Vec::new()
                     }
                 })

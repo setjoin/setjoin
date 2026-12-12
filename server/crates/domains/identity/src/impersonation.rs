@@ -139,10 +139,7 @@ pub async fn authorize(
     let row = rows.first().ok_or_else(|| denied(404, "user not found"))?;
     let target_error = || denied(500, "account type resolution failed");
     let target_domain: Option<i64> = row.try_get(3).map_err(|_| target_error())?;
-    if !global_grant
-        && !target_domain.is_some_and(|d| granted_domains.contains(&d))
-        && !setjoin_contracts::mutants::on("impersonate-foreign-domain")
-    {
+    if !global_grant && !target_domain.is_some_and(|d| granted_domains.contains(&d)) {
         audit(
             exec,
             actor,

@@ -172,14 +172,9 @@ pub fn load_reloading_tls_config(
 ) -> Result<tokio_rustls::TlsAcceptor, String> {
     load_reloading_tls_config_with_pqc(cert_path, key_path, setjoin_tls::pqc_enabled())
 }
-/// Request-body cap shared by every JSON route (the mutant restores Go's none for
-/// the owner-approved #491 fix test).
+/// Shared request limit for all JSON routes (#491).
 fn body_cap() -> usize {
-    if setjoin_contracts::mutants::on("unbounded-request-bodies") {
-        usize::MAX
-    } else {
-        1 << 20
-    }
+    1 << 20
 }
 /// Shared `KeySource` combining `setjoin-auth`'s rotating ES256 [`KeySet`] with
 /// optional SM2 profile keys for [`setjoin_authz::policy_runtime::PolicyRuntime`].
@@ -2844,12 +2839,20 @@ mod unit_tests {
         )
         .unwrap();
         let secret = b"unit-test-secret-at-least-32-bytes!";
-        let enc = setjoin_config_secret::seal_column(der.as_ref(), secret, CryptoProfile::Standard).unwrap();
+        let enc = setjoin_config_secret::seal_column(der.as_ref(), secret, CryptoProfile::Standard)
+            .unwrap();
         let ks = setjoin_authz::signing_keys::KeySet::from_sealed("k-test", &enc, secret).unwrap();
-        let aks = AuthKeySource { keys: Arc::new(ks), profile: None };
+        let aks = AuthKeySource {
+            keys: Arc::new(ks),
+            profile: None,
+        };
         assert!(setjoin_authz::token::KeySource::profile_keys(&aks).is_none());
-        assert!(setjoin_authz::token::KeySource::key(&aks, "k-test").await.is_some());
-        assert!(setjoin_authz::token::KeySource::key(&aks, "missing").await.is_none());
+        assert!(setjoin_authz::token::KeySource::key(&aks, "k-test")
+            .await
+            .is_some());
+        assert!(setjoin_authz::token::KeySource::key(&aks, "missing")
+            .await
+            .is_none());
     }
 }
 

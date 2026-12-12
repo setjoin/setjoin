@@ -119,11 +119,7 @@ pub(crate) fn invalid() -> StatementFailure {
 pub async fn storage_org_wide(
     factory: &TxFactory,
     admin: &AdminPermissionProof,
-    route: &str,
 ) -> Result<bool, StatementFailure> {
-    if setjoin_contracts::mutants::on(&format!("storage-scoped-grant-{route}")) {
-        return Ok(true);
-    }
     org_wide(factory, admin, &["system.config"]).await
 }
 
@@ -131,11 +127,7 @@ pub async fn storage_org_wide(
 pub async fn upgrade_org_wide(
     factory: &TxFactory,
     admin: &AdminPermissionProof,
-    route: &str,
 ) -> Result<bool, StatementFailure> {
-    if setjoin_contracts::mutants::on(&format!("upgrade-scoped-grant-{route}")) {
-        return Ok(true);
-    }
     org_wide(factory, admin, &SYSTEM_UPGRADE).await
 }
 
@@ -144,11 +136,7 @@ pub async fn upgrade_org_wide(
 pub async fn storage_read_org_wide(
     factory: &TxFactory,
     admin: &AdminPermissionProof,
-    route: &str,
 ) -> Result<bool, StatementFailure> {
-    if setjoin_contracts::mutants::on(&format!("storage-read-scoped-{route}")) {
-        return Ok(true);
-    }
     org_wide(factory, admin, &MAIL_CONSOLE).await
 }
 

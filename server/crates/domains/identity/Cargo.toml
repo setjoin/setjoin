@@ -8,7 +8,6 @@ autotests = false
 
 [features]
 in-process-authority = []
-oracle-mutants = ["dep:aes", "dep:cfb-mode", "setjoin-contracts/oracle-mutants"]
 
 [dependencies]
 base64 = "=0.22.1"
@@ -47,8 +46,6 @@ x509-parser = {version="=0.18.1",default-features=false}
 webpki = {package="rustls-webpki",version="=0.103.16",default-features=false,features=["std","aws-lc-rs"]}
 
 # Test-only restoration of the removed legacy CFB token acceptance (#523).
-aes = { version = "=0.8.4", optional = true }
-cfb-mode = { version = "=0.8.2", optional = true }
 
 # Existing Go RSA key profiles unsupported by ring, never a Go transport.
 openssl = {version="=0.10.82",features=["vendored"]}

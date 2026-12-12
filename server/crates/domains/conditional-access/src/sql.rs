@@ -307,17 +307,6 @@ pub const POLICY_REORDER: SqlContract = SqlContract {
     audit: SqlAuditPosture::ReducerWritesCoreAudit,
 };
 
-pub const POLICY_REORDER_MUTANT: SqlContract = SqlContract {
-    id: "conditional_access.policy_reorder_mutant",
-    domain: "conditional-access",
-    sql: "SELECT ca_policy_reorder($1,$2::text::inet,$3)",
-    params: &[Type::INT8, Type::TEXT, Type::INT8_ARRAY],
-    columns: &[ColumnSpec::unnamed(Type::VOID)],
-    scope: SqlScope::AdminWrite,
-    rls_check: RlsCheck::PrepareAndExplain,
-    audit: SqlAuditPosture::ReducerWritesCoreAudit,
-};
-
 pub const POLICY_IMPACT_7D: SqlContract = SqlContract {
     id: "conditional_access.policy_impact_7d",
     domain: "conditional-access",
@@ -958,7 +947,6 @@ pub const SQL_CONTRACTS: &[SqlContract] = &[
     POLICY_RESTORE_FROM_AUDIT,
     POLICY_REORDER_CHECK,
     POLICY_REORDER,
-    POLICY_REORDER_MUTANT,
     POLICY_IMPACT_7D,
     POLICY_PROMOTE,
     LOCATIONS_LIST,

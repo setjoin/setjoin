@@ -6,9 +6,6 @@ rust-version.workspace = true
 publish.workspace = true
 autotests = false
 
-[features]
-oracle-mutants = ["setjoin-contracts/oracle-mutants", "setjoin-authz/oracle-mutants"]
-
 [dependencies]
 setjoin-http-wire = { path = "../../http-wire" }
 setjoin-authz = { path = "../../authz" }

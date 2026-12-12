@@ -412,7 +412,7 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityRoute<K> {
                             {
                                 return full(403, "alias address is outside the mailbox's domain");
                             }
-                            let enforce_domain = setjoin_admin_identity::alias_enforce_domain();
+                            let enforce_domain = true;
                             let Some(worker_exec) = worker.as_ref() else {
                                 return db();
                             };

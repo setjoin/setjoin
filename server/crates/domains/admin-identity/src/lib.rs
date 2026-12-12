@@ -107,12 +107,6 @@ pub fn parse_alias_id(rows: &[Row]) -> Result<Option<i64>, StatementFailure> {
     }
 }
 
-/// Whether `USER_ALIAS_ADD` enforces that a domain-scoped admin binds only
-/// addresses of the mailbox's own domain (#373).
-pub fn alias_enforce_domain() -> bool {
-    !setjoin_contracts::mutants::on("alias-foreign-domain")
-}
-
 /// Go writes the same durable console-denial audit row, best effort.
 pub async fn console_denied(
     factory: &TxFactory,
@@ -543,7 +537,7 @@ pub async fn alias_domain_allowed(
     mailbox: i64,
     email: &str,
 ) -> bool {
-    if domain_scope <= 0 || setjoin_contracts::mutants::on("alias-foreign-domain") {
+    if domain_scope <= 0 {
         return true;
     }
     factory

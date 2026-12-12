@@ -56,11 +56,7 @@ pub(super) struct Capture(pub(super) Vec<u8>);
 impl Capture {
     pub(super) fn push(&mut self, data: &[u8]) {
         // Test-only bug restoration (deploy-ssh-output-unbounded).
-        let cap = if setjoin_contracts::mutants::on("deploy-ssh-output-unbounded") {
-            usize::MAX
-        } else {
-            OUTPUT_CAP
-        };
+        let cap = OUTPUT_CAP;
         let room = cap.saturating_sub(self.0.len());
         self.0.extend_from_slice(&data[..data.len().min(room)]);
     }
@@ -176,8 +172,6 @@ pub(super) async fn call(
     // "no key found" failure a missing file always did, and the gateway reads nothing.
     let raw = if super::inline(path) {
         path.to_owned()
-    } else if setjoin_contracts::mutants::on("deploy-ssh-key-path") {
-        String::from_utf8_lossy(&std::fs::read(path).unwrap_or_default()).into_owned()
     } else {
         String::new()
     };

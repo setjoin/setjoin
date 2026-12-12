@@ -14,8 +14,8 @@ enum Mode {
     Shadow,
 }
 
-/// What an earlier run left behind (a failed assertion, for example under a restored-bug
-/// mutant, skips `finish`): the users a JIT login created, the review candidates a blocked
+/// What an earlier run left behind after an interrupted test:
+/// the users a JIT login created, the review candidates a blocked
 /// attempt records against the fixture users, then the shared fixture leftovers.
 async fn purge(c: &tokio_postgres::Client) {
     for row in c

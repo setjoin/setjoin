@@ -179,7 +179,7 @@ impl Store {
         paths.sort();
         let mut state = store.state.write().expect("airgap store");
         // Test-only bug restoration (airgap-floor-sidecar-only): ignore the persisted floor.
-        if !setjoin_contracts::mutants::on("airgap-floor-sidecar-only") {
+        {
             state.floor = read_floor(&store.dir)
                 .map_err(|e| format!("updates: read anti-rollback floor: {e}"))?;
         }
@@ -443,7 +443,7 @@ impl Store {
         write_floor(&self.dir, &raised).map_err(internal)?;
         // The disk floor is already raised: keep memory in step even if publishing fails below.
         // Test-only bug restoration (airgap-floor-memory-lags): memory only follows a publish.
-        if !setjoin_contracts::mutants::on("airgap-floor-memory-lags") {
+        {
             state.floor = raised;
         }
         let previous = state.bundles.get(&slug).map(|b| b.bundle.filename.clone());

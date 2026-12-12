@@ -47,7 +47,7 @@ fn flags(args: &[String]) -> Result<BTreeMap<String, String>> {
 /// #507: `--minimum-threshold` is raise-only. Release builds clamp it to the built-in
 /// floor; only test builds (where fixtures have one signer) may go lower.
 pub(crate) fn effective_threshold(requested: usize, may_lower: bool) -> usize {
-    if may_lower || cfg!(feature = "oracle-mutants") {
+    if may_lower {
         requested
     } else {
         requested.max(MIN_VERIFICATION_THRESHOLD)

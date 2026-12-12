@@ -246,8 +246,6 @@ pub async fn check(mut f: BTreeMap<String, String>) -> Result<()> {
 
 /// #506: the wrapper never derives the updater from `$0` (a symlink or copy placed
 /// elsewhere could redirect the root recovery entrypoint to another binary).
-#[cfg(not(feature = "oracle-mutants"))]
+
 pub const RECOVERY_WRAPPER: &[u8] =
     b"#!/bin/sh\nexec /usr/libexec/setjoin-updater recover \"$@\"\n";
-#[cfg(feature = "oracle-mutants")]
-pub const RECOVERY_WRAPPER: &[u8] = b"#!/bin/sh\nexec \"${0%/*}/setjoin-updater\" recover \"$@\"\n";

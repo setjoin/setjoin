@@ -342,7 +342,6 @@ impl DavBasicAuth {
                 credential: GateCredential::Password {
                     email: &email,
                     secret: &secret,
-                    run_dummy_hash: true,
                 },
                 client_ip: c.identity.client_ip,
                 user_agent: &ua,

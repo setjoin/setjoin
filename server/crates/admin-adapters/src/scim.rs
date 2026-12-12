@@ -127,7 +127,6 @@ impl<K: KeySource + 'static> Intercept for ScimRoute<K> {
     }
     fn handle(&self, r: Request<Body>, c: RequestContext) -> BoxFuture<Response<Body>> {
         let route = Handler {
-            exec: self.exec.clone(),
             worker: self.worker.clone(),
             authserver_url: self.authserver_url.clone(),
             internal_key: self.internal_key.clone(),
@@ -138,7 +137,6 @@ impl<K: KeySource + 'static> Intercept for ScimRoute<K> {
 }
 
 struct Handler {
-    exec: AppPool,
     worker: WorkerPool,
     authserver_url: String,
     internal_key: String,
@@ -647,10 +645,7 @@ impl Handler {
     /// `user_identity_links`, so they run on the worker credential (frozen Go ran them on the
     /// request pool, which fails under the RLS-bound application role).
     fn member_pool(&self) -> Result<&WorkerPool, ()> {
-        if setjoin_contracts::mutants::on("scim-members-request-pool") {
-            let _ = &self.exec;
-            Err(())
-        } else {
+        {
             Ok(&self.worker)
         }
     }

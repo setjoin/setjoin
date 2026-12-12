@@ -2,9 +2,7 @@
 //! (#373 alias, #376 AD field policy, #384 scope sets, #393 JIT activation policy, #402
 //! departments, #467 conditional-access policies). Each test drives the real Rust command
 //! or read with three actors: a domain-scoped admin on a foreign object (refused), on its
-//! own domain's object (allowed) and an organization-wide admin (allowed). The mutants
-//! (feature `oracle-mutants`, `SETJOIN_SECFIX3_MUTANT`, scripts/dev/test-secfix4-mutants.py)
-//! restore frozen Go's behaviour and must make these tests fail.
+//! own domain's object (allowed) and an organization-wide admin (allowed).
 use crate::common;
 use common::BoxError;
 use serde_json::json;
@@ -96,7 +94,7 @@ async fn cleanup_roles(owner: &Client) -> Result<(), BoxError> {
 }
 
 /// A failed assertion skips the test's own cleanup (it panics), so every test starts by removing
-/// whatever an earlier failing run (for example a mutant run) left behind.
+/// whatever an earlier failing run left behind.
 async fn purge_leftovers(owner: &Client) -> Result<(), BoxError> {
     owner.batch_execute(
         "BEGIN; SET LOCAL session_replication_role=replica; \
@@ -278,7 +276,7 @@ async fn alias_must_belong_to_the_mailbox_domain_for_a_scoped_admin() -> Result<
             setjoin_admin_identity::primary_mailbox(&factory, &scoped_admin, w.a.domain, w.a.user)
                 .await
                 .ok_or("primary mailbox")?;
-        let enforce_domain = setjoin_admin_identity::alias_enforce_domain();
+        let enforce_domain = true;
         async fn add_alias(
             w: &World,
             proof: &AdminPermissionProof,

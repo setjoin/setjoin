@@ -78,16 +78,6 @@ pub fn compact(text: &str) -> String {
     out
 }
 
-/// Test-only: restores frozen Go's missing tenant filter (feature `oracle-mutants`).
-pub(crate) fn open() -> bool {
-    setjoin_contracts::mutants::on("ca-policy-foreign")
-}
-
-/// Test-only: restores the missing priority floor (a scoped admin ahead of org-wide policies).
-fn ahead() -> bool {
-    setjoin_contracts::mutants::on("ca-priority-ahead")
-}
-
 /// Owner decision 2026-11-06 (#467, #510): whether the caller may give a policy `priority` (or
 /// rebuild the `audit` snapshot's priority).
 pub async fn priority_allowed(
@@ -97,7 +87,7 @@ pub async fn priority_allowed(
     audit: Option<i64>,
 ) -> Result<bool, StatementFailure> {
     let user = admin.actor().get();
-    let ahead_flag = ahead();
+    let ahead_flag = false;
     let rows = factory
         .run_admin_read_contract(
             admin,
@@ -131,7 +121,7 @@ pub async fn gate(
     read: bool,
 ) -> Result<Gate, StatementFailure> {
     let user = admin.actor().get();
-    let open_flag = open();
+    let open_flag = false;
     let (scope_type, scope_target) = scope.map_or((None, None), |(a, b)| (Some(a), Some(b)));
     let contract = if read {
         &sql::POLICY_GATE_READ
@@ -171,9 +161,6 @@ pub async fn user_in_reach(
     admin: &AdminPermissionProof,
     user: i64,
 ) -> Result<bool, StatementFailure> {
-    if open() {
-        return Ok(true);
-    }
     let actor_id = admin.actor().get();
     let rows = factory
         .run_admin_read_contract(admin, &sql::USER_IN_REACH, &[&actor_id, &user])
@@ -190,9 +177,6 @@ pub async fn org_wide(
     admin: &AdminPermissionProof,
     read: bool,
 ) -> Result<bool, StatementFailure> {
-    if open() {
-        return Ok(true);
-    }
     let user = admin.actor().get();
     let contract = if read {
         &sql::ORG_WIDE_READ
@@ -215,7 +199,7 @@ pub async fn list(
     include_deleted: bool,
 ) -> Result<String, StatementFailure> {
     let user = admin.actor().get();
-    let open_flag = open();
+    let open_flag = false;
     let rows = factory
         .run_admin_read_contract(
             admin,
@@ -316,8 +300,8 @@ pub async fn save(
     let actions = compact(policy.actions.unwrap_or(DEFAULT_ACTIONS));
     let session = policy.session_control.map(compact);
     let scope_type = first_non_empty(policy.scope_type, "global");
-    let open_flag = open();
-    let ahead_flag = ahead();
+    let open_flag = false;
+    let ahead_flag = false;
     run_checked_audited(
         factory,
         admin,
@@ -354,7 +338,7 @@ pub async fn soft_delete(
     operation: [u8; 16],
 ) -> CommandOutcome<(), StatementFailure> {
     let actor_id = admin.actor().get();
-    let open_flag = open();
+    let open_flag = false;
     run_checked_audited(
         factory,
         admin,
@@ -378,7 +362,7 @@ pub async fn restore(
     operation: [u8; 16],
 ) -> CommandOutcome<(), StatementFailure> {
     let actor_id = admin.actor().get();
-    let open_flag = open();
+    let open_flag = false;
     run_checked_audited(
         factory,
         admin,
@@ -403,8 +387,8 @@ pub async fn restore_from_audit(
     operation: [u8; 16],
 ) -> CommandOutcome<i64, StatementFailure> {
     let actor_id = admin.actor().get();
-    let open_flag = open();
-    let ahead_flag = ahead();
+    let open_flag = false;
+    let ahead_flag = false;
     run_checked_audited(
         factory,
         admin,
@@ -430,12 +414,8 @@ pub async fn reorder(
     operation: [u8; 16],
 ) -> CommandOutcome<(), StatementFailure> {
     let actor_id = admin.actor().get();
-    let open_flag = open();
-    let write_contract = if ahead() {
-        &sql::POLICY_REORDER_MUTANT
-    } else {
-        &sql::POLICY_REORDER
-    };
+    let open_flag = false;
+    let write_contract = &sql::POLICY_REORDER;
     run_checked_audited(
         factory,
         admin,
@@ -460,7 +440,7 @@ pub async fn impact(
     list: Option<&str>,
 ) -> Result<String, StatementFailure> {
     let user = admin.actor().get();
-    let open_flag = open();
+    let open_flag = false;
     let rows = factory
         .run_admin_read_contract(
             admin,
@@ -479,7 +459,7 @@ pub async fn promote(
     operation: [u8; 16],
 ) -> CommandOutcome<String, StatementFailure> {
     let actor_id = admin.actor().get();
-    let open_flag = open();
+    let open_flag = false;
     run_checked_audited(
         factory,
         admin,

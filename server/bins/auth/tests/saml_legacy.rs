@@ -6,8 +6,8 @@ async fn existing_legacy_rsa_key_keeps_working(){
     let _serial=SERIAL.lock().await;
     let env=flows::Env::start(false).await.unwrap();
     let mut cfg=flows::config().unwrap();
-    cfg.saml_cert_file=corpus().join("legacy-sp-cert.pem").display().to_string();
-    cfg.saml_key_file=corpus().join("legacy-sp-key.pem").display().to_string();
+    cfg.saml_cert_file=service::corpus().join("legacy-sp-cert.pem").display().to_string();
+    cfg.saml_key_file=service::corpus().join("legacy-sp-key.pem").display().to_string();
     let db=Db::for_case("IDFED3-legacy").expect("assigned DB required");
     let exec=setjoin_pg::AppPool::from_dsn(db.app_dsn(),4).unwrap();
     let auth=auth_server(Arc::new(AuthServer::load(exec,cfg).await.unwrap())).await;

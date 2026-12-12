@@ -227,7 +227,7 @@ impl M365Connector {
     ) -> Result<(), String> {
         for (scope, link) in legacy {
             if !link.is_empty() {
-                self.pinned(link, true).map_err(|e| {
+                self.pinned(link).map_err(|e| {
                     format!(
                         "restore M365 checkpoint {}: {e}",
                         super::imap::go_quote(scope)
@@ -250,7 +250,7 @@ impl M365Connector {
                     super::imap::go_quote(scope)
                 )
             })?;
-            self.pinned(value, true).map_err(|e| {
+            self.pinned(value).map_err(|e| {
                 format!(
                     "restore M365 checkpoint {}: {e}",
                     super::imap::go_quote(scope)
@@ -263,14 +263,7 @@ impl M365Connector {
     /// #536 (owner-approved divergence from frozen Go, which sent the bearer token to any
     /// `@odata.nextLink`): every Graph request, continuation and restored delta link must be
     /// https, on the Graph host of the configured cloud, on the default port, without userinfo.
-    fn pinned(&self, link: &str, restoring: bool) -> Result<(), String> {
-        if setjoin_contracts::mutants::on(if restoring {
-            "m365-restore-any-origin"
-        } else {
-            "m365-bearer-any-origin"
-        }) {
-            return Ok(());
-        }
+    fn pinned(&self, link: &str) -> Result<(), String> {
         let base = url::Url::parse(self.graph_base()).map_err(|e| e.to_string())?;
         let refuse = |why: &str| {
             Err(format!(
@@ -284,13 +277,8 @@ impl M365Connector {
         if parsed.scheme() != "https" {
             return refuse("scheme is not https");
         }
-        // Mutant `m365-cross-cloud`: accept either cloud's Graph host.
-        let other_cloud = setjoin_contracts::mutants::on("m365-cross-cloud")
-            && matches!(
-                parsed.host_str(),
-                Some("graph.microsoft.com" | "microsoftgraph.chinacloudapi.cn")
-            );
-        if parsed.host_str() != base.host_str() && !other_cloud {
+
+        if parsed.host_str() != base.host_str() {
             return refuse("host is not the Graph host");
         }
         if parsed.port().is_some() {
@@ -302,7 +290,7 @@ impl M365Connector {
         Ok(())
     }
     async fn get(&mut self, url: &str, accept: &str, immutable: bool) -> Result<Vec<u8>, String> {
-        self.pinned(url, false)?;
+        self.pinned(url)?;
         for attempt in 0..5 {
             let token = self
                 .access_token()
@@ -526,7 +514,7 @@ impl M365Connector {
         let next = s(&page, "@odata.nextLink");
         let delta = s(&page, "@odata.deltaLink");
         for link in [next, delta].into_iter().filter(|l| !l.is_empty()) {
-            self.pinned(link, false)
+            self.pinned(link)
                 .map_err(|e| format!("delta response: {e}"))?;
         }
         let ordinary = next.is_empty()

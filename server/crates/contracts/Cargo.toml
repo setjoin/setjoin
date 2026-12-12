@@ -14,7 +14,6 @@ path = "src/lib.rs"
 
 [features]
 json = ["dep:serde", "dep:serde_json"]
-oracle-mutants = []
 
 [dependencies]
 serde = { version = "=1.0.230", optional = true }

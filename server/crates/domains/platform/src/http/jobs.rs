@@ -144,15 +144,15 @@ pub async fn handle_authorized(
     // Storage maintenance and its read models cover all tenants. A scoped
     // console grant alone must never admit a job or reveal the catalog.
     let allowed = match what {
-        Action::DrScanStart => crate::storage_org_wide(factory, admin, "scan").await,
-        Action::DrReconcile => crate::storage_org_wide(factory, admin, "reconcile").await,
-        Action::MigrateStart => crate::storage_org_wide(factory, admin, "migrate").await,
-        Action::MigrateCancel => crate::storage_org_wide(factory, admin, "cancel").await,
-        Action::StorageStatus => crate::storage_read_org_wide(factory, admin, "status").await,
-        Action::DrScanList => crate::storage_read_org_wide(factory, admin, "scan-list").await,
-        Action::DrScanGet => crate::storage_read_org_wide(factory, admin, "scan-get").await,
-        Action::MigrateList => crate::storage_read_org_wide(factory, admin, "migrate-list").await,
-        Action::MigrateStatus => crate::storage_read_org_wide(factory, admin, "migrate-get").await,
+        Action::DrScanStart
+        | Action::DrReconcile
+        | Action::MigrateStart
+        | Action::MigrateCancel => crate::storage_org_wide(factory, admin).await,
+        Action::StorageStatus
+        | Action::DrScanList
+        | Action::DrScanGet
+        | Action::MigrateList
+        | Action::MigrateStatus => crate::storage_read_org_wide(factory, admin).await,
         Action::JobSummary
         | Action::JobList
         | Action::JournalRetry

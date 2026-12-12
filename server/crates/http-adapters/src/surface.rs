@@ -454,13 +454,7 @@ impl<K: KeySource + 'static> SurfaceRoute<K> {
                     // Frozen Go chain.go:482 retained signed permissions on a live
                     // authority read error; owner-approved security fix 2026-11-05
                     // (#484): the failed lookup drops them and the request is denied.
-                    _ => {
-                        setjoin_contracts::mutants::on("authority-lookup-keeps-signed-grants")
-                            && actor
-                                .signed_permissions()
-                                .iter()
-                                .any(|p| p == "system.config")
-                    }
+                    _ => false,
                 };
                 if !allowed {
                     let Ok(_actor_id) = setjoin_contracts::ids::ActorId::new(actor.user_id())

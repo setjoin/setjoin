@@ -4,54 +4,8 @@ use base64::{
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
     Engine,
 };
-pub const ENC: &str = "idfed3-test-encryption-key-at-least-32-bytes";
+pub use super::service::{ENC,config,access,access_age,fixture};
 pub const ENTITY: &str = "idfed3";
-pub fn fixture() -> Value {
-    serde_json::from_str(include_str!(
-        "../../../../tests/conformance/identity-login/keys.json"
-    ))
-    .unwrap()
-}
-pub fn config() -> Result<Config, Err> {
-    let path = corpus();
-    let fields = vec![
-        ("SETJOIN_CONFIG", None),
-        (
-            "JWT_SECRET",
-            Some(fixture()["secret"].as_str().unwrap().to_owned()),
-        ),
-        ("JWT_SIGNING_ALG", Some("ES256".into())),
-        ("CRYPTO_ALGORITHM_PROFILE", Some("standard".into())),
-        ("SAML_ENABLED", Some("true".into())),
-        (
-            "SAML_CERT_FILE",
-            Some(path.join("sp-cert.pem").display().to_string()),
-        ),
-        (
-            "SAML_KEY_FILE",
-            Some(path.join("sp-key.pem").display().to_string()),
-        ),
-        ("DB_ENCRYPTION_KEY", Some(ENC.into())),
-    ];
-    let before: Vec<_> = fields
-        .iter()
-        .map(|(k, _)| (*k, std::env::var_os(k)))
-        .collect();
-    for (k, v) in &fields {
-        match v {
-            Some(v) => std::env::set_var(k, v),
-            None => std::env::remove_var(k),
-        }
-    }
-    let result = Config::from_env();
-    for (k, v) in before {
-        match v {
-            Some(v) => std::env::set_var(k, v),
-            None => std::env::remove_var(k),
-        }
-    }
-    result.map_err(Into::into)
-}
 pub struct Env {
     pub c: tokio_postgres::Client,
     pub gw: Server,
@@ -175,39 +129,6 @@ pub fn sp_session(audience: &str) -> Result<String, Err> {
     )
     .map_err(|_| "fixture SP signature")?;
     Ok(format!("{input}.{}", URL_SAFE_NO_PAD.encode(signature)))
-}
-
-pub async fn access_age(
-    c: &tokio_postgres::Client,
-    user: i64,
-    acr: &str,
-    jti: &str,
-    age: u64,
-) -> Result<String, Err> {
-    let email: String = c
-        .query_one("SELECT email FROM users WHERE id=$1", &[&user])
-        .await?
-        .get(0);
-    let exec = setjoin_pg::AppPool::from_dsn(&std::env::var("DB_APP_DSN")?, 4).unwrap();
-    let keys = setjoin_authz::signing_keys::KeySet::load(
-        &exec,
-        fixture()["secret"].as_str().unwrap().as_bytes(),
-        setjoin_config_secret::CryptoProfile::Standard,
-    )
-    .await?;
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)?
-        .as_secs();
-    keys.sign(&json!({"uid":user,"email":email,"typ":"access","iss":"mailserver","aud":["mailserver-gateway"],"iat":now-age,"nbf":now-age,"exp":now+3600,"jti":jti,"fam":"idfed3-family","acr":acr,"amr":["pwd","otp"]}).to_string()).map_err(Into::into)
-}
-
-pub async fn access(
-    c: &tokio_postgres::Client,
-    user: i64,
-    acr: &str,
-    jti: &str,
-) -> Result<String, Err> {
-    access_age(c, user, acr, jti, 60).await
 }
 
 pub const LOGIN:&str="/auth/saml/idfed3/login";

@@ -414,37 +414,6 @@ pub const QUARANTINE_ADMIN_LIST: SqlContract = SqlContract {
     audit: SqlAuditPosture::Standard,
 };
 
-pub const QUARANTINE_ADMIN_LIST_MUTANT: SqlContract = SqlContract {
-    id: "mail_security.quarantine_admin_list_mutant",
-    domain: "mail-security",
-    sql: concat!(
-        "SELECT qm.id, qm.message_id, qm.mailbox_id, COALESCE(m.subject, ''), COALESCE(m.from_addr, ''), ",
-        "qm.original_tag, qm.reason, qm.reason_type, qm.virus_name, qm.preview_token, ",
-        pg_rfc3339!("qm.quarantined_at"),
-        ", ",
-        pg_rfc3339!("qm.released_at"),
-        ", qm.released_by, ",
-        pg_rfc3339!("qm.rejected_at"),
-        ", qm.rejected_by, ",
-        "COALESCE(m.size_bytes, 0), COALESCE(mb.email, '') as recipient ",
-        "FROM quarantined_messages qm ",
-        "JOIN messages m ON m.id = qm.message_id ",
-        "JOIN mailboxes mb ON mb.id = qm.mailbox_id ",
-        "WHERE (($2::text = 'released' AND qm.released_at IS NOT NULL) ",
-        "       OR ($2::text = 'rejected' AND qm.rejected_at IS NOT NULL) ",
-        "       OR ($2::text = 'active' AND qm.released_at IS NULL AND qm.rejected_at IS NULL) ",
-        "       OR ($2::text NOT IN ('released', 'rejected', 'active'))) ",
-        "  AND ($1::bigint IS NOT NULL) ",
-        "  AND ($3::text = '' OR m.from_addr ILIKE '%' || $3::text || '%' OR m.subject ILIKE '%' || $3::text || '%') ",
-        "ORDER BY qm.quarantined_at DESC, qm.id DESC LIMIT $4 OFFSET $5"
-    ),
-    params: &[Type::INT8, Type::TEXT, Type::TEXT, Type::INT8, Type::INT8],
-    columns: QUARANTINE_ADMIN_LIST_COLUMNS,
-    scope: SqlScope::AdminRead,
-    rls_check: RlsCheck::PrepareAndExplain,
-    audit: SqlAuditPosture::Standard,
-};
-
 pub const QUARANTINE_ADMIN_STATS: SqlContract = SqlContract {
     id: "mail_security.quarantine_admin_stats",
     domain: "mail-security",
@@ -453,21 +422,6 @@ pub const QUARANTINE_ADMIN_STATS: SqlContract = SqlContract {
                  OR ($2::text = 'released' AND qm.released_at IS NOT NULL) \
                  OR ($2::text = 'rejected' AND qm.rejected_at IS NOT NULL)) \
             AND admin_can_reach_perm($1::bigint, (SELECT mb.user_id FROM mailboxes mb WHERE mb.id = qm.mailbox_id), ARRAY['domains.read','queue.read','reports.read','mail.pipeline','mail.security'])",
-    params: &[Type::INT8, Type::TEXT],
-    columns: &[ColumnSpec::unnamed(Type::INT8)],
-    scope: SqlScope::AdminRead,
-    rls_check: RlsCheck::PrepareAndExplain,
-    audit: SqlAuditPosture::Standard,
-};
-
-pub const QUARANTINE_ADMIN_STATS_MUTANT: SqlContract = SqlContract {
-    id: "mail_security.quarantine_admin_stats_mutant",
-    domain: "mail-security",
-    sql: "SELECT COUNT(*)::bigint FROM quarantined_messages qm \
-          WHERE (($2::text = 'active' AND qm.released_at IS NULL AND qm.rejected_at IS NULL) \
-                 OR ($2::text = 'released' AND qm.released_at IS NOT NULL) \
-                 OR ($2::text = 'rejected' AND qm.rejected_at IS NOT NULL)) \
-            AND ($1::bigint IS NOT NULL)",
     params: &[Type::INT8, Type::TEXT],
     columns: &[ColumnSpec::unnamed(Type::INT8)],
     scope: SqlScope::AdminRead,
@@ -490,20 +444,6 @@ pub const QUARANTINE_ADMIN_PREVIEW: SqlContract = SqlContract {
           FROM quarantined_messages qm JOIN messages m ON m.id = qm.message_id \
           WHERE qm.id = $1 \
             AND admin_can_reach_perm($2::bigint, (SELECT mb.user_id FROM mailboxes mb WHERE mb.id = qm.mailbox_id), ARRAY['mail.export'])",
-    params: &[Type::INT8, Type::INT8],
-    columns: QUARANTINE_ADMIN_PREVIEW_COLUMNS,
-    scope: SqlScope::AdminRead,
-    rls_check: RlsCheck::PrepareAndExplain,
-    audit: SqlAuditPosture::Standard,
-};
-
-pub const QUARANTINE_ADMIN_PREVIEW_MUTANT: SqlContract = SqlContract {
-    id: "mail_security.quarantine_admin_preview_mutant",
-    domain: "mail-security",
-    sql: "SELECT COALESCE(m.body_html,''), COALESCE(m.subject,''), COALESCE(m.from_addr,''), \
-          to_char(qm.quarantined_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') \
-          FROM quarantined_messages qm JOIN messages m ON m.id = qm.message_id \
-          WHERE qm.id = $1 AND ($2::bigint IS NOT NULL)",
     params: &[Type::INT8, Type::INT8],
     columns: QUARANTINE_ADMIN_PREVIEW_COLUMNS,
     scope: SqlScope::AdminRead,
@@ -1739,11 +1679,8 @@ pub const SQL_CONTRACTS: &[SqlContract] = &[
     QUARANTINE_ADMIN_RELEASE,
     QUARANTINE_ADMIN_REJECT,
     QUARANTINE_ADMIN_LIST,
-    QUARANTINE_ADMIN_LIST_MUTANT,
     QUARANTINE_ADMIN_STATS,
-    QUARANTINE_ADMIN_STATS_MUTANT,
     QUARANTINE_ADMIN_PREVIEW,
-    QUARANTINE_ADMIN_PREVIEW_MUTANT,
     QUEUE_SUMMARY,
     QUEUE_LIST_ALL,
     QUEUE_LIST_FAILED,

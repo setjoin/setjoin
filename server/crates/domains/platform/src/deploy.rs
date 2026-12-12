@@ -117,9 +117,7 @@ pub struct Wizard {
 /// `$`, backticks) is refused before any command is built.
 pub fn valid_host(host: &str) -> bool {
     // Test-only bug restoration (deploy-node-unvalidated).
-    if setjoin_contracts::mutants::on("deploy-node-unvalidated") {
-        return true;
-    }
+
     let (name, port) = match host.rsplit_once(':') {
         Some((name, port)) if !name.ends_with(']') && !name.contains(':') => (name, Some(port)),
         Some((name, port)) if name.ends_with(']') => (name, Some(port)),
@@ -151,9 +149,6 @@ pub fn valid_host(host: &str) -> bool {
 }
 /// Strict POSIX-style SSH user name.
 pub fn valid_user(user: &str) -> bool {
-    if setjoin_contracts::mutants::on("deploy-node-unvalidated") {
-        return true;
-    }
     let mut chars = user.chars();
     chars
         .next()
@@ -215,9 +210,6 @@ fn verify_output(kind: commands::VerifyKind, output: &[u8]) -> Result<(), String
 /// POSIX shell single-quoting. Strings made only of shell-safe characters stay as they are, so
 /// every ordinary command keeps its reviewed bytes.
 pub(crate) fn sh_quote(text: &str) -> String {
-    if setjoin_contracts::mutants::on("deploy-host-unquoted") {
-        return text.to_owned();
-    }
     if !text.is_empty()
         && text.bytes().all(|b| {
             b.is_ascii_alphanumeric()
@@ -340,7 +332,7 @@ impl Wizard {
         }
         // #542 (owner-approved security fix 2026-11-05): the unresolved remote-command fence is
         // durable. Test-only bug restoration (deploy-fence-memory-only): ignore the row.
-        if !setjoin_contracts::mutants::on("deploy-fence-memory-only") {
+        {
             match factory
                 .run_public_read_contract(&crate::sql::DEPLOY_FENCE_COUNT, &[])
                 .await
@@ -512,9 +504,6 @@ impl Inner {
             == Some(0)
     }
     async fn persist_fence(&self, user: &UserPrincipal) -> bool {
-        if setjoin_contracts::mutants::on("deploy-fence-memory-only") {
-            return false;
-        }
         let mut operation = [0; 16];
         if getrandom::getrandom(&mut operation).is_err() {
             return false;

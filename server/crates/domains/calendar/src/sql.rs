@@ -233,17 +233,6 @@ pub const SUBSCRIPTION_COUNT: SqlContract = SqlContract {
     audit: SqlAuditPosture::Standard,
 };
 
-pub const SUBSCRIPTION_COUNT_UNSCOPED_MUTANT: SqlContract = SqlContract {
-    id: "calendar.subscription_count_unscoped_mutant",
-    domain: "calendar",
-    sql: "SELECT count(*) FROM calendar_subscriptions WHERE user_id = $1",
-    params: &[Type::INT8],
-    columns: &[ColumnSpec::unnamed(Type::INT8)],
-    scope: SqlScope::AuthPreScope,
-    rls_check: RlsCheck::PrepareAndExplain,
-    audit: SqlAuditPosture::Standard,
-};
-
 pub const SUBSCRIBE: SqlContract = SqlContract {
     id: "calendar.subscribe",
     domain: "calendar",
@@ -763,17 +752,6 @@ pub const CARDDAV_GAL_USERS: SqlContract = SqlContract {
     audit: SqlAuditPosture::Standard,
 };
 
-pub const CARDDAV_GAL_USERS_MUTANT: SqlContract = SqlContract {
-    id: "calendar.carddav.gal_users_mutant",
-    domain: "calendar",
-    sql: "SELECT (to_jsonb(v)||jsonb_build_object('manager_name',mgr.display_name,'updated_micros',(extract(epoch FROM u.updated_at)*1000000)::bigint,'rev',to_char(u.updated_at AT TIME ZONE 'UTC','YYYYMMDD\"T\"HH24MISS\"Z\"')))::text FROM mailboxes caller CROSS JOIN LATERAL directory_visible_users(caller.id) v JOIN users u ON u.id=v.id LEFT JOIN users mgr ON mgr.id=u.manager_id AND mgr.enabled WHERE caller.user_id=$1 AND caller.is_primary AND ($2::bigint IS NULL OR v.id=$2) AND ($3='' OR v.display_name ILIKE $4 OR v.address_blob ILIKE $4) ORDER BY v.display_name LIMIT $5",
-    params: &[Type::INT8, Type::INT8, Type::TEXT, Type::TEXT, Type::INT8],
-    columns: &[ColumnSpec::unnamed(Type::TEXT)],
-    scope: SqlScope::WorkerBypass,
-    rls_check: RlsCheck::PrepareAndExplain,
-    audit: SqlAuditPosture::Standard,
-};
-
 pub const CARDDAV_GAL_RECORD: SqlContract = SqlContract {
     id: "calendar.carddav.gal_record",
     domain: "calendar",
@@ -872,7 +850,6 @@ pub const SQL_CONTRACTS: &[SqlContract] = &[
     FREE_BUSY_MULTI,
     SUBSCRIPTIONS_LIST,
     SUBSCRIPTION_COUNT,
-    SUBSCRIPTION_COUNT_UNSCOPED_MUTANT,
     SUBSCRIBE,
     UNSUBSCRIBE,
     OWNED_MAILBOX_FOR_BOOK,
@@ -911,7 +888,6 @@ pub const SQL_CONTRACTS: &[SqlContract] = &[
     CARDDAV_UPDATE,
     CARDDAV_DELETE,
     CARDDAV_GAL_USERS,
-    CARDDAV_GAL_USERS_MUTANT,
     CARDDAV_GAL_RECORD,
     CARDDAV_GAL_SYNC,
     CARDDAV_PRIMARY_MAILBOX,

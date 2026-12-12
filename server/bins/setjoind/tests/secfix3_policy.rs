@@ -1,6 +1,4 @@
-//! Owner-approved security fixes of 2026-11-05 (#499 items 2-4). Each test breaks
-//! one table through a shadowing view, so the engine's read fails at runtime; the
-//! mutant script (`scripts/dev/test-secfix3-mutants.py`) restores each frozen-Go defect.
+//! Shadow a table with a test view to exercise the policy engine on a failed read.
 use setjoin_conditional_access::policy::eval::{Context, Engine};
 use setjoin_conformance::{
     fixture,

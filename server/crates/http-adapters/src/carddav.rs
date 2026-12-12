@@ -25,11 +25,7 @@ impl CardDavGalPort for GatewayCardDavGal {
         Box::pin(async move {
             let uid = user.user().get();
             let pattern = format!("%{text}%");
-            let contract = if setjoin_contracts::mutants::on("gal-manager-disclosed") {
-                &cal_sql::CARDDAV_GAL_USERS_MUTANT
-            } else {
-                &cal_sql::CARDDAV_GAL_USERS
-            };
+            let contract = &cal_sql::CARDDAV_GAL_USERS;
             let Ok(mut tx) = self.0.begin_repeatable_read_only().await else {
                 return Vec::new();
             };

@@ -28,14 +28,14 @@ pub const MAX_BYTES: u64 = 1 << 30;
 /// (`.`, `..`) replaced so no entry resolves to the extraction directory or its parent.
 pub fn entry_name(filename: &str) -> String {
     let name = sanitize_filename(filename);
-    if matches!(name.as_str(), "." | "..") && !setjoin_contracts::mutants::on("zip-dot-names") {
+    if matches!(name.as_str(), "." | "..") {
         return "attachment".into();
     }
     name
 }
 
 pub fn entries_allowed(count: usize) -> bool {
-    count <= MAX_ENTRIES || setjoin_contracts::mutants::on("zip-unbounded")
+    count <= MAX_ENTRIES
 }
 
 /// The whole archive in memory, for tests (production streams through `response`).
@@ -134,7 +134,7 @@ async fn archive(
     let mut seen = HashMap::new();
     let mut total: u64 = 0;
     for (sha, filename) in source.entries {
-        if total >= MAX_BYTES && !setjoin_contracts::mutants::on("zip-unbounded") {
+        if total >= MAX_BYTES {
             break;
         }
         let name = dedupe(&mut seen, entry_name(&filename));
@@ -147,7 +147,7 @@ async fn archive(
                 while let Ok(Some(chunk)) = object.chunk().await {
                     total += chunk.len() as u64;
                     entry.write_all(&chunk).await.map_err(|e| e.to_string())?;
-                    if total >= MAX_BYTES && !setjoin_contracts::mutants::on("zip-unbounded") {
+                    if total >= MAX_BYTES {
                         break;
                     }
                 }

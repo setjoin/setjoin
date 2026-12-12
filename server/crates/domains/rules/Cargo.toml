@@ -5,9 +5,6 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
-[features]
-oracle-mutants = ["setjoin-contracts/oracle-mutants"]
-
 [dependencies]
 setjoin-edge-contract = { path = "../../edge-contract" }
 setjoin-authz = { path = "../../authz" }

@@ -1,7 +1,4 @@
-//! Owner-approved security fix 2026-11-05 (#491): the global CSRF gate runs before
-//! the over-budget branch. With the budget exhausted and the limiter's flag read
-//! OFF, the request used to skip the gate (the only other gate runs without an
-//! edge limiter) and reach the routes. Mutant: `csrf-after-over-budget`.
+//! CSRF runs before the budget check even when edge rate limiting is disabled (#491).
 use crate::common;
 use common::{body_bytes, full, send};
 use hyper::{Request, Response, StatusCode};

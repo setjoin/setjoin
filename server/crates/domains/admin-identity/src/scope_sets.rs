@@ -52,15 +52,9 @@ pub async fn list(
     admin: &AdminPermissionProof,
 ) -> Result<String, StatementFailure> {
     let user = admin.actor().get();
-    let rows = if setjoin_contracts::mutants::on("scopeset-unscoped") {
-        factory
-            .run_admin_read_contract(admin, &sql::SCOPE_SETS_LIST_UNSCOPED, &[])
-            .await?
-    } else {
-        factory
-            .run_admin_read_contract(admin, &sql::SCOPE_SETS_LIST, &[&user])
-            .await?
-    };
+    let rows = factory
+        .run_admin_read_contract(admin, &sql::SCOPE_SETS_LIST, &[&user])
+        .await?;
     let out = rows.iter().map(set_json).collect::<Result<Vec<_>, _>>()?;
     Ok(done(format!("[{}]", out.join(","))))
 }
@@ -72,15 +66,9 @@ pub async fn get(
     id: i64,
 ) -> Result<Option<String>, StatementFailure> {
     let user = admin.actor().get();
-    let rows = if setjoin_contracts::mutants::on("scopeset-unscoped") {
-        factory
-            .run_admin_read_contract(admin, &sql::SCOPE_SET_GET_UNSCOPED, &[&id])
-            .await?
-    } else {
-        factory
-            .run_admin_read_contract(admin, &sql::SCOPE_SET_GET, &[&user, &id])
-            .await?
-    };
+    let rows = factory
+        .run_admin_read_contract(admin, &sql::SCOPE_SET_GET, &[&user, &id])
+        .await?;
     let Some(row) = rows.first() else {
         return Ok(None);
     };

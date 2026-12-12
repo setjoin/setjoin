@@ -114,7 +114,7 @@ impl Transport {
         let sent = self.0.send(request);
         Box::pin(async move {
             let response = sent.await?;
-            if response.body().len() > MAX_IDP_BODY && !crate::mutants::on("rp-body-uncapped") {
+            if response.body().len() > MAX_IDP_BODY {
                 return Err(too_large());
             }
             Ok(response)
@@ -635,18 +635,12 @@ impl Registry {
                 {
                     return Err("invalid OIDC authorization endpoint".into());
                 }
-                let require_https = !crate::mutants::on("rp-http-endpoints");
+
                 if [&discovery.token_endpoint, &discovery.jwks_uri]
                     .iter()
                     .any(|u| {
-                        !url::Url::parse(u).is_ok_and(|u| {
-                            u.host_str().is_some()
-                                && if require_https {
-                                    u.scheme() == "https"
-                                } else {
-                                    matches!(u.scheme(), "http" | "https")
-                                }
-                        })
+                        !url::Url::parse(u)
+                            .is_ok_and(|u| u.host_str().is_some() && u.scheme() == "https")
                     })
                 {
                     return Err("OIDC discovery endpoints require https".into());
@@ -748,8 +742,7 @@ impl VerifiedClaims {
     pub fn nonce_matches(&self, cookie: Option<&str>) -> bool {
         // An empty cookie against a nonce-less token used to agree (security fix #530).
         let claim = self.raw["nonce"].as_str().unwrap_or("");
-        crate::mutants::on("rp-empty-nonce") && cookie == Some(claim)
-            || cookie.is_some_and(|cookie| !cookie.is_empty() && cookie == claim)
+        cookie.is_some_and(|cookie| !cookie.is_empty() && cookie == claim)
     }
     pub fn email_verified(&self) -> bool {
         self.email_verified
@@ -821,7 +814,7 @@ fn parse_and_precheck_id_token(
         .and_then(Value::as_str)
         .ok_or("invalid ID token algorithm")?;
     let alg = Alg::parse(alg_name).ok_or("unsupported ID token algorithm")?;
-    if !crate::mutants::on("rp-alg-unpinned") && !algs.contains(&alg) {
+    if !algs.contains(&alg) {
         return Err("unpinned ID token algorithm".into());
     }
 

@@ -285,11 +285,7 @@ pub async fn gal_users(
 ) -> Result<Vec<String>, StatementFailure> {
     let uid = user.user().get();
     let pattern = format!("%{text}%");
-    let contract = if setjoin_contracts::mutants::on("gal-manager-disclosed") {
-        &crate::sql::CARDDAV_GAL_USERS_MUTANT
-    } else {
-        &crate::sql::CARDDAV_GAL_USERS
-    };
+    let contract = &crate::sql::CARDDAV_GAL_USERS;
     let rows = tx_factory
         .run_user_read_contract(user, contract, &[&uid, &id, &text, &pattern, &limit])
         .await?;
