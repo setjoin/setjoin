@@ -12,6 +12,10 @@ The reducer adapter retains typed business codes. Preserve optional
 explicit false. Unknown commits use HTTP 503 with an operation ID. Never
 project database messages, hints, tokens or private input into error text.
 
+A typed response may flatten the shared problem into a fixed extension
+schema. Keep the standard fields intact. The [conditional access preview](../domains/conditional-access/DOX.md)
+adds impact counts and users to the promotion conflict for Webmail.
+
 JMAP request errors carry their registered URN, status and optional detail.
 Method errors, OAuth, DAV and other protocols retain their own formats.
 Challenge, Allow and retry headers survive body replacement. Replacing a

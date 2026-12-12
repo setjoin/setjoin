@@ -4,72 +4,56 @@
 `pg`) and no other family crate. The gateway adapter `crates/admin-adapters/src/conditional_access.rs`
 translates HTTP (one `Intercept`, a method/pattern `action()` table, one `gate()`); business
 authority stays in reducers. The actor comes from the sealed auth context; path ids, query
-strings and bodies name targets and never grant authority. Frozen Go is authoritative
-(ARCH-029/030). Later slices add modules and arms; they reuse `authority`, `console_denied`,
-`scope`, `envelope`, `command`, `done`, `nano` and the permission sets in `lib.rs`.
+strings and bodies name targets and never grant authority.
 
-## Slice map (all 35 F03 inventory entries, exactly one slice each)
-
-Guard: `inventory_guard::conditional_access_slice_ownership_is_exhaustive_and_disjoint`.
+## Route ownership
 
 | Slice | Routes | State |
 | --- | --- | --- |
 | `policies` (#313, `src/policies.rs`) | 8: `GET|POST /admin/conditional-access/policies`, `PUT|DELETE .../policies/{id}`, `POST .../policies/{id}/restore|promote`, `POST .../policies/restore-from-audit|reorder` | ON |
 | `remaining` (#314; `locations`, `strengths`, `console`, `exchange`, `risk`, `cmd`) | 27: resolve-principals, break-glass, signin-log, sessions (revoke, log), named-locations (5), auth-strengths (4), templates (2), why-lookup, `policies/{id}/impact`, simulate, coverage, doctor, export/import/diff, `/admin/user-risk` (2); plus the user-risk cron | 27 ON |
 
-Every route mounts at `/api` (`inventory.rs` lists family 3). Admin gates mirror Go's
-`RequirePermAudited`: reads need `access.policy_read`, writes `access.policy_write`; a refusal
-writes the durable `console.denied` row and answers the bare 403. Neither permission is
-org-wide-only, so a domain-scoped admin is served (policies have no tenant column).
+Every route mounts at `/api`. Reads need `access.policy_read` and writes
+need `access.policy_write`. Record denied requests in `console.denied` and
+return 403. Always constrain the resource by the authenticated actor's
+reach. Reject creation outside scope. Missing and unreachable policy
+targets have the same 404 response.
 
-## Policy model (`src/policy.rs`)
+## Policy model
 
-The Rust twin of `shared/threat/policyschema.go`: `validate_document(conditions, actions)` and the
-allow-lists (`allowed_condition_keys`, `allowed_action_names`, `allowed_operator_names`,
-`allowed_client_type_values`, `grant_discriminator`). Errors render Go's text byte for byte
-(`SchemaError`). `policy::eval` (#405) evaluates ordered policy snapshots at the public engine
-seam, with condition traces, scope/exclusions, grant combination, AAL and remediation.
-`policy::grants` consumes this module's grant discriminator and action vocabulary. Keep the SQL mirror
-`ca_validate_policy_document()` in lockstep with `CONDITIONS`/`ACTIONS`.
+`src/policy.rs` re-exports the shared schema and evaluator from `setjoin-authz`.
+Keep the condition and grant vocabulary in sync with
+`ca_validate_policy_document()`. Conditions use exact snake_case keys.
+The public policy engine evaluates ordered snapshots with scope, exclusions,
+grant combination, AAL and remediation.
 
-## Slice `policies`
+## Policy operations (#313, #760)
 
-- Reads: `GET .../policies` repeats Go's query (`::text` timestamps and documents, documents
-  compacted like a `json.RawMessage`, `deleted_at` null for live rows). `?include_deleted=1`
-  includes tombstones. Always an array.
-- Create and update require one bounded object with exact keys. Duplicate
-  keys and invalid types fail with 400. Require a non-empty name,
-  parse `conditions`/`actions` as objects
-  (`conditions: invalid JSON object`) and run `validate_document` BEFORE the reducer
-  (400, Go's message). Update parses the path id first (`invalid policy ID`).
-- Writes: create/update call `rust_ca_policy_save` (new; Go's upsert plus optional
-  `set_session_control` in one transaction; BZ098 rolls the upsert back); delete, restore,
-  restore-from-audit, reorder and promote call Go's own `ca_policy_soft_delete|restore|
-  restore_from_audit|reorder|promote` inside one receipted command (the reducers already commit
-  data, audit and `ca_notify_policy_change` together, so effects are identical). Create answers
-  201 and update 200 with the reducer's jsonb text verbatim (no newline); delete, restore and
-  reorder answer 204; restore-from-audit answers `{"id":n}`.
-- Errors are `WriteError(caErrorStatus, caErrorDetail)`: bare problems; CA reducer codes map to
-  their class status with the HINT (else message) as detail (`policies::project`); 23514 is
-  400; anything else is 500 `request failed`.
-- Promote: reads `ca_policy_impact(id,'7d',NULL)` first, then without `confirm` NEVER mutates
-  (409 blast-radius body when `would_block>0`, else 200 zeroed body), and with `confirm:true`
-  calls `ca_policy_promote`.
-
-## Post-Go fixes (#249) & recorded behavior
-
-- Domain-scoped admins are confined by `#467`/`#510`/`#529` (see security sections below).
-- Explicit `"conditions": null` / `"actions": null` and `priority` outside `i32` are rejected
-  with 400 (`conditions|actions: invalid JSON object`, `priority must be a 32-bit integer`);
-  duplicate active policy priority (`23505`) maps to 409 `another active policy already uses this priority`
-  (pinned in `divergences.json` under `post-Go fix 2026-11-28`).
-- Condition keys remain exact snake_case (enforced by SQL `ca_validate_policy_document()` CHECK);
-  `serde_json::Map` (`BTreeMap`) guarantees deterministic multi-fault reporting order.
-- `ca_policy_impact` is read before `confirm` is looked at, so promote with `confirm:true` on a
-  missing id is the reducer's BZ081 404, while a preview of a missing id is the zeroed 200.
-- Oracle: `tests/ca_policies_oracle/mod.rs`, target `ca_policies` (105 cases incl. status mutants
-  and the family faults no-audit/no-notify/double-bump on create and the observational
-  no-tenant-filter on list); seeded policies are set aside and restored per case.
+- List by priority, applying reach before returning rows. Include tombstones
+  only on `include_deleted=1`. Create and update require a nonempty name
+  and accept one bounded JSON object. Reject unknown or repeated fields,
+  non-integral priorities, null lists or list elements, and malformed policy
+  documents before calling the reducer. Webmail's optional `action` summary
+  must match the first grant in `actions`.
+- New policies default to off. The V326 compatibility flag default leaves
+  off inserts disabled. Existing rows retain their state. Enforce the
+  organization-wide priority floor for scoped grants.
+- `rust_ca_policy_save` upserts and optionally updates session control in
+  one transaction. It returns the upsert snapshot. Session control has its
+  own audit row and change notification. A failed session update rolls the
+  transaction back. Soft deletion, restore, restore from audit, reordering
+  and promotion also use reducers.
+- Promotion reads seven days of impact before deciding. Without confirmation
+  the operation is read-only. Return a zero-impact 200 or a 409
+  `policy_impact` problem carrying the typed counts, user lists, window and
+  caller lockout flag at the top level for Webmail. Reject incomplete impact
+  data. A missing target previews with zero impact, and confirming it returns
+  404. Enforce only on explicit `confirm: true`.
+- Map recognized failures to public messages. A duplicate active priority
+  gives 409. Keep SQL diagnostics and raw reducer hints internal.
+- Test via `suite_admin` group `ca_policies::` and the `ca_*` pgTAP tests.
+  Verify both requests of repeated actions, policy snapshots, the ordered
+  audit rows and each `conditional_access` notification.
 
 ## Slice `remaining` (#314)
 

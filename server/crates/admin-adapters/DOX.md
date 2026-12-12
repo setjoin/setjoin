@@ -26,3 +26,7 @@ separate request types for submission, decisions and policy operations.
 enrollment transitions. Supplied bodies follow the same strict object rules.
 Policy validation and wipe conflicts use the shared problem response with
 `invalid-params`. A failed device query returns 500.
+
+[Conditional access policies](../domains/conditional-access/DOX.md) validate
+Webmail's grant summary against the grant document and preserve the promotion
+preview in the HTTP 409 problem. Refuse malformed impact summaries.

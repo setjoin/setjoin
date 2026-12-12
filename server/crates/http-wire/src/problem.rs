@@ -12,6 +12,8 @@ pub fn title(status: u16) -> &'static str {
 }
 
 /// An HTTP problem and its status come from the same Edge payload.
+#[derive(serde::Serialize)]
+#[serde(transparent)]
 pub struct Problem(ProblemDetails);
 
 impl Problem {

@@ -1,38 +1,12 @@
-//! F03 slice `policies` frozen-Go oracle: HTTP wire, committed rows, audit and notifications.
-//! Record mode runs the covered Go binary behind the front door; replay mode serves the same
-//! requests from Rust with no Go upstream.
+use crate::admin_cases as admin;
 use crate::common::{self, BoxError};
-use hyper::{Request, Response};
+use hyper::Request;
 use serde_json::{json, Value};
 use setjoin_admin_adapters::conditional_access::ConditionalAccessRoute;
-use setjoin_conformance::{fixture, golden, harness::Db};
-use setjoin_http_adapters::{Body, BoxFuture, Intercept, RequestContext, TrustedProxies};
+use setjoin_conformance::{check, fixture, harness::Db};
+use setjoin_http_adapters::TrustedProxies;
 use setjoind::{Config, Gateway, RouteTable};
 use std::sync::Arc;
-
-struct Probe {
-    inner: ConditionalAccessRoute<setjoin_http_adapters::jmap::jwks::Jwks>,
-    changed_status: bool,
-}
-impl Intercept for Probe {
-    fn matches(&self, r: &Request<Body>) -> bool {
-        self.inner.matches(r)
-    }
-    fn admits_member(&self, h: hyper::HeaderMap, s: &'static str) -> BoxFuture<bool> {
-        self.inner.admits_member(h, s)
-    }
-    fn handle(&self, r: Request<Body>, c: RequestContext) -> BoxFuture<Response<Body>> {
-        let future = self.inner.handle(r, c);
-        let changed = self.changed_status;
-        Box::pin(async move {
-            let mut response = future.await;
-            if changed {
-                *response.status_mut() = hyper::StatusCode::IM_A_TEAPOT;
-            }
-            response
-        })
-    }
-}
 
 fn admin_token(user: i64) -> String {
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
@@ -70,7 +44,6 @@ fn route(action: &str) -> (&'static str, &'static str) {
     }
 }
 
-// Fixed ids keep the goldens free of run-specific numbers.
 const ALPHA: i64 = 940001; // off, global, allow
 const BETA: i64 = 940002; // report_only, user scope, block (has would-block sign-ins)
 const GAMMA: i64 = 940003; // tombstone, off
@@ -81,94 +54,6 @@ const ETA: i64 = 940007; // report_only, user scope, block, no sign-ins
 const MISSING: i64 = 99999999;
 const SOURCE: i64 = 940100; // policy snapshotted in the audit fixture row
 
-fn timestamp_like(s: &str) -> bool {
-    let b = s.as_bytes();
-    s.len() >= 19
-        && b[4] == b'-'
-        && b[7] == b'-'
-        && (b[10] == b'T' || b[10] == b' ')
-        && b[13] == b':'
-}
-
-/// Mask run-specific identities by the key that names them.
-fn mask(v: &mut Value, users: &[(i64, &str)], new_policies: &[i64]) {
-    match v {
-        Value::Object(map) => {
-            for (k, x) in map.iter_mut() {
-                if let Some(n) = x.as_i64() {
-                    let user = matches!(k.as_str(), "user_id" | "actor_id" | "actor");
-                    let policy = matches!(k.as_str(), "id" | "target_id" | "policy_id")
-                        && new_policies.contains(&n);
-                    if user {
-                        if let Some((_, name)) = users.iter().find(|(i, _)| *i == n) {
-                            *x = json!(name);
-                        }
-                    } else if policy {
-                        *x = json!("<new-policy>");
-                    }
-                } else {
-                    mask(x, users, new_policies);
-                }
-            }
-        }
-        Value::Array(xs) => xs.iter_mut().for_each(|x| mask(x, users, new_policies)),
-        Value::String(s) => {
-            if timestamp_like(s) && !s.starts_with("2026-10-01") {
-                *s = "<timestamp>".into();
-            }
-        }
-        _ => {}
-    }
-}
-fn masked(
-    mut v: Value,
-    users: &[(i64, &str)],
-    new_policies: &[i64],
-    names: &dyn Fn(&str) -> String,
-) -> Result<Value, BoxError> {
-    v = serde_json::from_str(&names(&v.to_string()))?;
-    mask(&mut v, users, new_policies);
-    Ok(v)
-}
-
-/// Quoted timestamp strings that are not fixture times become `<timestamp>`; a response body
-/// is otherwise kept byte for byte.
-fn scrub_timestamps(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(start) = rest.find('"') {
-        out.push_str(&rest[..=start]);
-        rest = &rest[start + 1..];
-        let mut end = 0;
-        let bytes = rest.as_bytes();
-        while end < bytes.len() {
-            if bytes[end] == b'\\' {
-                end += 2;
-                continue;
-            }
-            if bytes[end] == b'"' {
-                break;
-            }
-            end += 1;
-        }
-        let end = end.min(bytes.len());
-        let inner = &rest[..end];
-        if timestamp_like(inner) && !inner.starts_with("2026-10-01") {
-            out.push_str("<timestamp>");
-        } else {
-            out.push_str(inner);
-        }
-        if end < rest.len() {
-            out.push('"');
-            rest = &rest[end + 1..];
-        } else {
-            rest = "";
-        }
-    }
-    out.push_str(rest);
-    out
-}
-
 async fn rows(c: &tokio_postgres::Client, sql: &str) -> Result<Vec<Value>, BoxError> {
     c.query(sql, &[])
         .await?
@@ -178,55 +63,21 @@ async fn rows(c: &tokio_postgres::Client, sql: &str) -> Result<Vec<Value>, BoxEr
 }
 async fn snapshot(c: &tokio_postgres::Client) -> Result<Value, BoxError> {
     Ok(json!({
-        "policies": rows(c, "SELECT (to_jsonb(p) - 'enabled')::text FROM conditional_access_policies p ORDER BY priority, name, id").await?,
+        "policies": rows(c, "SELECT (to_jsonb(p) - 'enabled')::text FROM conditional_access_policies p ORDER BY id").await?,
     }))
 }
 
 /// Cases share fixed fixture keys and global windows (audit id, receipts), so they run one at a time.
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-pub async fn run(action: &str, kind: &str, fault: Option<&str>) -> Result<(), BoxError> {
+mod expected;
+pub async fn run(action: &str, label: &str) -> Result<(), BoxError> {
     let _serial = SERIAL.lock().await;
-    run_inner(action, kind, fault).await
+    run_inner(action, label).await
 }
 
-fn wanted(action: &str, label: &str) -> u16 {
-    match (action, label) {
-        (_, "denied") => 403,
-        ("list", _) => 200,
-        (
-            "create",
-            "success" | "foreign" | "repeat" | "priority" | "session" | "folded" | "default-state",
-        ) => 201,
-        ("create", "lockout") => 409,
-        ("create", "dup-on" | "big-priority" | "null-docs") => 500,
-        ("create", _) => 400,
-        ("update", "success" | "foreign" | "repeat" | "session" | "folded") => 200,
-        ("update", "missing") => 404,
-        ("update", "lockout") => 409,
-        ("update", "big-priority") => 500,
-        ("update", _) => 400,
-        ("delete" | "restore", "success" | "foreign" | "repeat") => 204,
-        ("restore", "conflict") => 409,
-        ("delete" | "restore", "missing") => 404,
-        ("delete" | "restore", _) => 400,
-        ("promote", "preview-blocked" | "lockout") => 409,
-        ("promote", "missing-confirm") => 404,
-        ("promote", "invalid" | "bad-json" | "empty-body") => 400,
-        ("promote", _) => 200,
-        ("restore-from-audit", "missing-audit") => 404,
-        ("restore-from-audit", "invalid" | "required" | "bad-type") => 400,
-        ("restore-from-audit", _) => 200,
-        ("reorder", "success" | "foreign" | "repeat" | "missing-ids" | "null-element") => 204,
-        ("reorder", _) => 400,
-        _ => 200,
-    }
-}
-
-async fn run_inner(action: &str, kind: &str, fault: Option<&str>) -> Result<(), BoxError> {
-    let mutant = kind.ends_with("-status-mutant");
-    let label = kind.strip_suffix("-status-mutant").unwrap_or(kind);
-    let Some(db) = Db::for_case("ca1-http") else {
+async fn run_inner(action: &str, label: &str) -> Result<(), BoxError> {
+    let Some(db) = Db::for_case("conditional-access-policies") else {
         return Ok(());
     };
     let owner = db.connect().await?;
@@ -244,19 +95,7 @@ async fn run_inner(action: &str, kind: &str, fault: Option<&str>) -> Result<(), 
             )
         }
     };
-    let emails = [
-        (email_of(a.user).await?, "admin@host-a.test"),
-        (email_of(b.user).await?, "other@host-b.test"),
-        (email_of(t.user).await?, "target@host-t.test"),
-    ];
-    let names = |text: &str| {
-        let mut out = text.to_owned();
-        for (email, name) in &emails {
-            out = out.replace(email.as_str(), name);
-        }
-        out
-    };
-    // Grant shapes: global admin, scoped to the other domain, or no permission.
+    // Test global, scoped and unprivileged callers.
     let (permissions, scope): (Vec<&str>, Option<i64>) = match label {
         "denied" => (vec!["users.read"], None),
         "foreign" => (
@@ -422,6 +261,7 @@ async fn run_inner(action: &str, kind: &str, fault: Option<&str>) -> Result<(), 
         .query_one("SELECT COALESCE(max(id),0) FROM admin_audit_log", &[])
         .await?
         .get(0);
+    let audited = json!({"id":SOURCE,"priority":9498,"name":"ca1-audited","description":"from <audit>","state":"off","scope_type":"global","scope_target":"","conditions":{"client_type":"web"},"actions":{"action":"allow"},"exclude_users":[],"exclude_groups":[],"created_from_template":""});
     // A hard-deleted policy's audit snapshot, for restore-from-audit.
     owner
         .execute(
@@ -429,7 +269,7 @@ async fn run_inner(action: &str, kind: &str, fault: Option<&str>) -> Result<(), 
             &[
                 &a.user,
                 &SOURCE,
-                &json!({"id":SOURCE,"priority":9498,"name":"ca1-audited","description":"from <audit>","state":"off","scope_type":"global","scope_target":"","conditions":{"client_type":"web"},"actions":{"action":"allow"},"exclude_users":[],"exclude_groups":[],"created_from_template":""}).to_string(),
+            &audited.to_string(),
             ],
         )
         .await?;
@@ -449,53 +289,20 @@ async fn run_inner(action: &str, kind: &str, fault: Option<&str>) -> Result<(), 
         .iter()
         .map(|r| r.get::<_, String>(0))
         .collect::<Vec<_>>();
-    // Faults run real mutated database objects against the unchanged expectation.
-    let schema = format!("gofree_ca1_fault_{}", a.user);
-    let mut notify_def: Option<String> = None;
-    match fault {
-        Some("no-audit") => {
-            owner.batch_execute(&format!("CREATE SCHEMA {schema};CREATE FUNCTION {schema}.fault() RETURNS trigger LANGUAGE plpgsql AS $fault$ BEGIN IF NEW.user_id={} AND NEW.action LIKE 'ca_policy_%' THEN RETURN NULL; END IF; RETURN NEW; END $fault$;CREATE TRIGGER {schema} BEFORE INSERT ON admin_audit_log FOR EACH ROW EXECUTE FUNCTION {schema}.fault();", a.user)).await?;
-        }
-        Some("no-tenant-filter") => {
-            // Observational: an unfiltered read would surface this extra live policy.
-            owner.execute("INSERT INTO conditional_access_policies(id,priority,name,enabled,state,created_at,updated_at) VALUES(940090,9490,'ca1-foreign',false,'off','2026-10-01T12:00:00Z','2026-10-01T12:00:00Z')", &[]).await?;
-        }
-        Some("no-notify") => {
-            notify_def = Some(
-                owner
-                    .query_one(
-                        "SELECT pg_get_functiondef('ca_notify_policy_change(text)'::regprocedure)",
-                        &[],
-                    )
-                    .await?
-                    .get(0),
-            );
-            owner.batch_execute("CREATE OR REPLACE FUNCTION ca_notify_policy_change(p_reason text) RETURNS void LANGUAGE sql AS 'SELECT'").await?;
-        }
-        Some("double-bump") => {
-            owner.batch_execute(&format!("CREATE SCHEMA {schema};CREATE FUNCTION {schema}.fault() RETURNS trigger LANGUAGE plpgsql AS $fault$ BEGIN IF pg_trigger_depth()=1 THEN UPDATE conditional_access_policies SET description=description||'!' WHERE id=NEW.id; END IF; RETURN NULL; END $fault$;CREATE TRIGGER {schema} AFTER INSERT OR UPDATE ON conditional_access_policies FOR EACH ROW EXECUTE FUNCTION {schema}.fault();")).await?;
-        }
-        _ => {}
-    }
-    let users: Vec<(i64, &str)> = vec![
-        (t.user, "<target>"),
-        (a.user, "<admin>"),
-        (b.user, "<other>"),
-    ];
+
     let result = async {
-        let s3 = common::fake_upstream(|_| async { Response::new(common::full("")) }).await;
-        let go = common::go_oracle::start_named(&db, s3, None, "gofree-ca1-http").await?;
-        let recording = go.is_some();
-        let exec = setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4)
+        let exec = setjoin_pg::AppPool::from_dsn(db.app_dsn(), 4)
             .map_err(|e| e.0)?
             .with_audit_keys("22".repeat(32), String::new());
-        let worker_dsn = std::env::var("DB_WORKER_DSN").unwrap_or_else(|_| db.dsn.clone());
-        let worker = setjoin_pg::WorkerPool::from_dsn(&worker_dsn, 4)
+        let worker = setjoin_pg::WorkerPool::from_dsn(db.worker_dsn(), 4)
             .map_err(|e| e.0)?
             .with_audit_keys("22".repeat(32), String::new());
-        let adapter = Probe {
-            inner: ConditionalAccessRoute { tx_factory: crate::common::tx_factory_with(&exec, &Some(&worker)), exec, worker: Some(worker), keys: Arc::new(common::recovery_keys()), issuer: "mailserver".into() },
-            changed_status: mutant,
+        let adapter = ConditionalAccessRoute {
+            tx_factory: crate::common::tx_factory_with(&exec, &Some(&worker)),
+            exec,
+            worker: Some(worker),
+            keys: Arc::new(common::recovery_keys()),
+            issuer: "mailserver".into(),
         };
 
         let gateway = Gateway::new(
@@ -512,7 +319,14 @@ async fn run_inner(action: &str, kind: &str, fault: Option<&str>) -> Result<(), 
         let (method, pattern) = route(action);
         // The policy a case targets (path id); `{id}` routes only.
         let target: String = match (action, label) {
-            (_, "invalid") if action != "restore-from-audit" && action != "create" && action != "reorder" && action != "list" => "bad".into(),
+            (_, "invalid")
+                if action != "restore-from-audit"
+                    && action != "create"
+                    && action != "reorder"
+                    && action != "list" =>
+            {
+                "bad".into()
+            }
             (_, "missing" | "missing-confirm") => MISSING.to_string(),
             ("update", _) => ALPHA.to_string(),
             ("delete", _) => ALPHA.to_string(),
@@ -534,190 +348,173 @@ async fn run_inner(action: &str, kind: &str, fault: Option<&str>) -> Result<(), 
                 _ => {}
             }
         }
-        let same = |text: &str| (text.to_string(), text.to_string());
         let audit_text = source_audit.to_string();
-        let (body, recorded_body): (String, String) = match (action, label) {
-            ("create" | "update", l) => match l {
-                "invalid" | "bad-json" => same("{\"name\":"),
-                "empty" | "empty-name" => same(if action == "update" { "{}" } else { "{\"name\":\"\"}" }),
-                "bad-key" => same("{\"name\":\"ca1-x\",\"conditions\":{\"auth_strength\":\"x\"}}"),
-                "bad-enum" => same("{\"name\":\"ca1-x\",\"conditions\":{\"client_type\":\"browser\"}}"),
-                "bad-int" => same("{\"name\":\"ca1-x\",\"conditions\":{\"user_group\":1.5}}"),
-                "bad-time" => same("{\"name\":\"ca1-x\",\"conditions\":{\"time_of_day\":{\"start\":\"9am\",\"end\":\"10:00\"}}}"),
-                "bad-grant" => same("{\"name\":\"ca1-x\",\"actions\":{\"action\":\"nope\"}}"),
-                "bad-conditions" => same("{\"name\":\"ca1-x\",\"conditions\":[]}"),
-                "bad-actions" => same("{\"name\":\"ca1-x\",\"actions\":\"x\"}"),
-                "bad-priority" => same("{\"name\":\"ca1-x\",\"priority\":\"high\"}"),
-                "big-priority" => same("{\"name\":\"ca1-x\",\"priority\":99999999999}"),
-                "lockout" => same("{\"name\":\"ca1-lock\",\"state\":\"on\",\"scope_type\":\"global\",\"actions\":{\"action\":\"block\"}}"),
-                "session" => same("{\"name\":\"ca1-session\",\"session_control\":{\"cae\":\"enabled\"}}"),
-                "bad-session" => same("{\"name\":\"ca1-session\",\"session_control\":{\"bogus\":1}}"),
-                "bad-scope" => same("{\"name\":\"ca1-x\",\"scope_type\":\"bogus\"}"),
-                "bad-state" => same("{\"name\":\"ca1-x\",\"state\":\"bogus\"}"),
-                "dup-on" => same("{\"name\":\"ca1-dup\",\"state\":\"on\",\"priority\":9404}"),
-                "null-docs" => same("{\"name\":\"ca1-null\",\"conditions\":null,\"actions\":null}"),
-                "folded" => same("{\"NAME\":\"ca1-folded\",\"Description\":null,\"STATE\":\"off\",\"Conditions\":{\"client_type\":\"web\"}} trailing"),
-                "default-state" => same("{\"name\":\"ca1-default\"}"),
-                "priority" => same("{\"name\":\"ca1-prio\",\"priority\":9500,\"state\":\"report_only\"}"),
-                _ => same("{\"name\":\"ca1-new\",\"description\":\"made <here> & now\",\"state\":\"report_only\",\"scope_type\":\"global\",\"conditions\":{\"client_type\":\"web\"},\"actions\":{\"operator\":\"all\",\"grants\":[{\"type\":\"allow\"}]},\"exclude_users\":[],\"exclude_groups\":[]}"),
-            },
-            ("promote", l) => match l {
-                "bad-json" => same("{"),
-                "empty-body" => same(""),
-                "success" | "repeat" | "lockout" | "already-on" | "missing-confirm" | "foreign" => same("{\"confirm\":true}"),
-                "folded" => same("{\"CONFIRM\":true} trailing"),
-                _ => same("{}"),
-            },
-            ("restore-from-audit", l) => match l {
-                "invalid" => same("{\"audit_id\":"),
-                "required" => same("{}"),
-                "bad-type" => same("{\"audit_id\":\"x\"}"),
-                "missing-audit" => same("{\"audit_id\":99999999}"),
-                "folded" => (format!("{{\"AUDIT_ID\":{audit_text}}} trailing"), "{\"AUDIT_ID\":\"<source-audit>\"} trailing".to_string()),
-                _ => (format!("{{\"audit_id\":{audit_text}}}"), "{\"audit_id\":\"<source-audit>\"}".to_string()),
-            },
-            ("reorder", l) => match l {
-                "invalid" => same("{}"),
-                "bad-element" => same("[\"x\"]"),
-                "empty" => same("[]"),
-                "null" => same("null"),
-                "missing-ids" => same("[99999999]"),
-                "null-element" => same(&format!("[null,{ALPHA}]")),
-                _ => same(&format!("[{DELTA},{ALPHA},{BETA}]")),
-            },
-            _ => (String::new(), String::new()),
-        };
+        let body: String = match (action, label) {
+                ("create" | "update", l) => match l {
+    "webmail"=>r#"{"name":"ca1-new","description":"made <here> & now","state":"report_only","scope_type":"global","scope_target":"","action":"allow","conditions":{"client_type":"web"},"actions":{"operator":"all","grants":[{"type":"allow"}]},"exclude_users":[],"exclude_groups":[]}"#.into(),
+    "mismatch"=>r#"{"name":"mismatch","action":"block","actions":{"operator":"all","grants":[{"type":"allow"}]}}"#.into(),
+    "explicit-off"=>r#"{"name":"ca1-default","state":"off"}"#.into(),
+    "unknown"=>r#"{"name":"extra","unrecognized":true}"#.into(),
+    "wrapper"=>r#"[{"name":"nested"}]"#.into(),
+    "null-name"=>r#"{"name":null}"#.into(),
+    "duplicate"=>r#"{"name":"extra","conditions":{"country_in":[],"country_in":[]}}"#.into(),
+    "bad-exclusion"=>r#"{"name":"bad list","exclude_users":[null]}"#.into(),
+    "bad-group"=>r#"{"name":"bad list","exclude_groups":"abc"}"#.into(),
+                    "invalid" | "bad-json" => String::from("{\"name\":"),
+                    "empty" | "empty-name" => String::from(if action == "update" { "{}" } else { "{\"name\":\"\"}" }),
+                    "bad-key" => String::from("{\"name\":\"ca1-x\",\"conditions\":{\"auth_strength\":\"x\"}}"),
+                    "bad-enum" => String::from("{\"name\":\"ca1-x\",\"conditions\":{\"client_type\":\"browser\"}}"),
+                    "bad-int" => String::from("{\"name\":\"ca1-x\",\"conditions\":{\"user_group\":1.5}}"),
+                    "bad-time" => String::from("{\"name\":\"ca1-x\",\"conditions\":{\"time_of_day\":{\"start\":\"9am\",\"end\":\"10:00\"}}}"),
+                    "bad-grant" => String::from("{\"name\":\"ca1-x\",\"actions\":{\"action\":\"nope\"}}"),
+                    "bad-conditions" => String::from("{\"name\":\"ca1-x\",\"conditions\":[]}"),
+                    "bad-actions" => String::from("{\"name\":\"ca1-x\",\"actions\":\"x\"}"),
+                    "bad-priority" => String::from("{\"name\":\"ca1-x\",\"priority\":\"high\"}"),
+                    "big-priority" => String::from("{\"name\":\"ca1-x\",\"priority\":99999999999}"),
+                    "lockout" => String::from("{\"name\":\"ca1-lock\",\"state\":\"on\",\"scope_type\":\"global\",\"actions\":{\"action\":\"block\"}}"),
+                    "session" => String::from("{\"name\":\"ca1-session\",\"session_control\":{\"cae\":\"enabled\"}}"),
+                    "bad-session" => String::from("{\"name\":\"ca1-session\",\"session_control\":{\"bogus\":1}}"),
+                    "bad-scope" => String::from("{\"name\":\"ca1-x\",\"scope_type\":\"bogus\"}"),
+                    "bad-state" => String::from("{\"name\":\"ca1-x\",\"state\":\"bogus\"}"),
+                    "dup-on" => String::from("{\"name\":\"ca1-dup\",\"state\":\"on\",\"priority\":9404}"),
+                    "null-docs" => String::from("{\"name\":\"ca1-null\",\"conditions\":null,\"actions\":null}"),
+                    "folded" => String::from("{\"NAME\":\"ca1-folded\",\"Description\":null,\"STATE\":\"off\",\"Conditions\":{\"client_type\":\"web\"}} trailing"),
+                    "default-state" => String::from("{\"name\":\"ca1-default\"}"),
+                    "priority" => String::from("{\"name\":\"ca1-prio\",\"priority\":9500,\"state\":\"report_only\"}"),
+                    _ => String::from("{\"name\":\"ca1-new\",\"description\":\"made <here> & now\",\"state\":\"report_only\",\"scope_type\":\"global\",\"conditions\":{\"client_type\":\"web\"},\"actions\":{\"operator\":\"all\",\"grants\":[{\"type\":\"allow\"}]},\"exclude_users\":[],\"exclude_groups\":[]}"),
+                },
+                ("promote", l) => match l {
+    "unknown"=>r#"{"Confirm":true}"#.into(),
+    "null-confirm"=>r#"{"confirm":null}"#.into(),
+                    "bad-json" => String::from("{"),
+                    "empty-body" => String::from(""),
+                    "success" | "repeat" | "lockout" | "already-on" | "missing-confirm" | "foreign" => String::from("{\"confirm\":true}"),
+                    "folded" => String::from("{\"CONFIRM\":true} trailing"),
+                    _ => String::from("{}"),
+                },
+                ("restore-from-audit", l) => match l {
+    "unknown"=>format!(r#"{{"audit_id":{audit_text},"extra":"yes"}}"#),
+                    "invalid" => String::from("{\"audit_id\":"),
+                    "required" => String::from("{}"),
+                    "bad-type" => String::from("{\"audit_id\":\"x\"}"),
+                    "missing-audit" => String::from("{\"audit_id\":99999999}"),
+                    "folded" => format!("{{\"AUDIT_ID\":{audit_text}}} trailing"),
+                    _ => format!("{{\"audit_id\":{audit_text}}}"),
+                },
+                ("reorder", l) => match l {
+                    "invalid" => String::from("{}"),
+                    "bad-element" => String::from("[\"x\"]"),
+                    "empty" => String::from("[]"),
+                    "null" => String::from("null"),
+                    "missing-ids" => String::from("[99999999]"),
+                    "null-element" => format!("[null,{ALPHA}]"),
+                    _ => format!("[{DELTA},{ALPHA},{BETA}]"),
+                },
+                _ => String::new(),
+            };
         let send = |body: String| {
             let uri = format!("/api{path}");
             let token = admin_token(a.user);
             async move {
-                let request = Request::builder().method(method).uri(uri).header("host", "mail.test").header("origin", "http://mail.test").header("content-type", "application/json").header("x-request-id", "gofree-ca1-oracle").header("authorization", format!("Bearer {token}"));
+                let request = Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .header("host", "mail.test")
+                    .header("origin", "http://mail.test")
+                    .header("content-type", "application/json")
+                    .header("x-request-id", admin::REQUEST)
+                    .header("authorization", format!("Bearer {token}"));
                 Ok::<_, BoxError>(common::send(address, request.body(common::full(body))?).await)
             }
         };
-        if label == "repeat" {
-            let first = send(body.clone()).await?;
-            let status = first.status().as_u16();
-            let data = common::body_bytes(first).await;
-            if recording && !matches!(status, 200 | 201 | 204) {
-                return Err(format!("initial {action}: {status} {data:?}").into());
+
+        for _ in 0..if label == "repeat" { 2 } else { 1 } {
+            let window = admin::Window::open(&db, &owner).await?;
+            let mut before = snapshot(&owner).await?;
+            let mut changes = db.listen("conditional_access").await?;
+            let reply = admin::Reply::read(send(body.clone()).await?).await?;
+            let window = window.collect().await?;
+            let after = snapshot(&owner).await?;
+            let mut audits = vec![];
+            let mut reasons = vec![];
+            let (status, wanted) = if let Some(error) = expected::rejection(action, label) {
+                if label == "denied" {
+                    audits.push(admin::denied(
+                        &path,
+                        if action == "list" {
+                            "access.policy_read"
+                        } else {
+                            "access.policy_write"
+                        },
+                    ));
+                }
+                (
+                    u16::try_from(error["status"].as_u64().ok_or("problem status")?)?,
+                    error,
+                )
+            } else if action == "list" {
+                (200, expected::list(&before["policies"], label)?)
+            } else if action == "promote" && label == "preview-blocked" {
+                (
+                    409,
+                    expected::preview(
+                        a.user,
+                        email_of(a.user).await?,
+                        t.user,
+                        email_of(t.user).await?,
+                    ),
+                )
+            } else if action == "promote" && matches!(label, "preview-clean" | "missing") {
+                (
+                    200,
+                    json!({"would_block_users":0,"would_block_admins":0,"self_locked_out":false,"blocked_users":[],"admin_users":[],"shown":0,"total":0,"window":"7d"}),
+                )
+            } else {
+                let change = expected::Change {
+                    action,
+                    label,
+                    user: a.user,
+                    source: source_audit,
+                    audited: &audited,
+                    after: &after["policies"],
+                    window: &window,
+                };
+                change
+                    .apply(&mut before["policies"], &mut audits, &mut reasons)
+                    .await?
+            };
+            reply.expect(status, &wanted)?;
+            check::same("policies", &before, &after)?;
+            window.verify(&audits, &[])?;
+            let messages = changes.drain(&owner).await?;
+            if messages.len() != reasons.len() {
+                return Err(format!(
+                    "wanted {} policy events, got {}",
+                    reasons.len(),
+                    messages.len()
+                )
+                .into());
+            }
+            for (notification, why) in messages.iter().zip(reasons) {
+                let event = serde_json::from_str::<Value>(notification)?;
+                let at = window.timestamp(&event["at"]).await?;
+                check::same("policy change", &json!({"reason":why,"at":at}), &event)?;
             }
         }
-        let before = snapshot(&owner).await?;
-        let last: i64 = owner.query_one("SELECT COALESCE(max(id),0) FROM admin_audit_log", &[]).await?.get(0);
-        let mut changes = db.listen("conditional_access").await?;
-        let response = send(body.clone()).await?;
-        let status = response.status().as_u16();
-        let mut headers = serde_json::Map::new();
-        for name in response.headers().keys() {
-            headers.insert(name.to_string(), json!(response.headers().get_all(name).iter().map(|v| v.to_str().unwrap().to_owned()).collect::<Vec<_>>()));
-        }
-        let raw = String::from_utf8(common::body_bytes(response).await.to_vec())?;
-        let after = snapshot(&owner).await?;
-        let new_policies: Vec<i64> = owner.query("SELECT id FROM conditional_access_policies WHERE id NOT BETWEEN 940001 AND 940099", &[]).await?.iter().map(|r| r.get(0)).collect();
-        let mut audit: Vec<Value> = owner.query("SELECT to_jsonb(a)::text FROM admin_audit_log a WHERE id>$1 ORDER BY id", &[&last]).await?.iter().map(|r| serde_json::from_str(&r.get::<_, String>(0))).collect::<Result<_, _>>()?;
-        let source_text = format!("audit_log id {source_audit}");
-        let audit_names = |text: &str| names(text).replace(&source_text, "audit_log id <source-audit>");
-        for row in &mut audit {
-            if row["id"].as_i64().is_none_or(|n| n <= 0) { return Err("invalid audit id".into()); }
-            row["id"] = json!("<audit>");
-            for key in ["checksum", "prev_checksum"] {
-                if row[key].as_str().is_some_and(|s| !s.is_empty()) { row[key] = json!("<checksum>"); }
-            }
-            *row = masked(row.clone(), &users, &new_policies, &audit_names)?;
-        }
-        let mut notify = vec![];
-        for event in changes.drain(&owner).await? {
-            let payload: Value = serde_json::from_str(&event)?;
-            notify.push(json!({"channel":"conditional_access","payload":masked(payload, &users, &new_policies, &names)?}));
-        }
-        let expected = wanted(action, label);
-        if recording && status != expected {
-            return Err(format!("Go {action}/{label}: expected {expected}, got {status}: {raw}").into());
-        }
-        // Normalize identities and times that differ per run; fixtures are otherwise deterministic.
-        let mut text = scrub_timestamps(&names(&raw));
-        for n in &new_policies {
-            text = text.replace(&format!("\"id\": {n},"), "\"id\": \"<new-policy>\",").replace(&format!("{{\"id\":{n}}}"), "{\"id\":\"<new-policy>\"}");
-        }
-        for (id, name) in &users {
-            let name = name.trim_matches(['<', '>']);
-            for end in [",", "}"] {
-                text = text.replace(&format!("\"id\":{id}{end}"), &format!("\"id\":\"{name}\"{end}"));
-            }
-        }
-        if let Some(date) = headers.get_mut("date") { *date = json!(["<timestamp>"]); }
-        if let Some(length) = headers.get_mut("content-length") {
-            if length[0] != raw.len().to_string() { return Err("bad wire length".into()); }
-            *length = json!([text.len().to_string()]);
-        }
-        let (before, after) = (masked(before, &users, &new_policies, &names)?, masked(after, &users, &new_policies, &names)?);
-        let effects = json!([{"table":"conditional_access_policies","before":before,"after":after}]);
-        let mut request = json!({"method":method,"path":pattern,"external_path":format!("/api{pattern}")});
-        if !recorded_body.is_empty() { request["body"] = json!(names(&recorded_body)); }
-        let observation = json!({"request":request,"response":{"status":status,"headers":headers,"body":text},"effects":effects,"audit":audit,"notify":notify});
-        if !recording {
-            let metrics = common::send(address, Request::get("/_gateway/metrics").body(common::full(""))?).await;
-            let metrics = String::from_utf8(common::body_bytes(metrics).await.to_vec())?;
-            if !setjoin_conformance::active_metrics(&metrics) {
-                return Err(format!("invalid host metrics {metrics}").into());
-            }
+
+        let metrics = common::send(
+            address,
+            Request::get("/_gateway/metrics").body(common::full(""))?,
+        )
+        .await;
+        let text = String::from_utf8(common::body_bytes(metrics).await.to_vec())?;
+        if !setjoin_conformance::active_metrics(&text) {
+            return Err("invalid host metrics".into());
         }
         server.abort();
-        let name = format!("{action}-{label}");
-        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/conformance/conditional-access/goldens");
-        std::fs::create_dir_all(&dir)?;
-        let file = dir.join(format!("policies-{name}.json"));
-        let row_file = dir.join(format!("policies-{name}-row-effects.json"));
-        let route_name = format!("{method} {pattern}");
-        if recording {
-            let source = std::env::var("GOFREE_GO_SOURCE")?;
-            record(&file, &json!({"format":1,"route":route_name,"case":label,"go_source":source,"observation":observation}))?;
-            record(&row_file, &json!({"format":1,"route":route_name,"case":format!("{label}-row-effects"),"go_source":source,"effects":observation["effects"]}))?;
-        } else {
-            let expected: Value = common::golden_doc(&file, "observation", &observation);
-            let compared = golden::compare(&expected["observation"], &observation);
-            if mutant {
-                let error = compared.err().ok_or("planted status mutant survived")?;
-                if !error.contains("/response/status") { return Err(format!("mutant failed outside response status: {error}").into()); }
-                eprintln!("MUTANT-REJECTED: {route_name} :: changed-status");
-                return Ok(());
-            }
-            if let Some(fault) = fault {
-                eprintln!("FAULT-OBSERVED {fault}: {status} {}", observation["response"]["body"]);
-                compared.err().ok_or("planted family fault survived")?;
-                eprintln!("MUTANT-REJECTED: {route_name} :: {fault}");
-                return Ok(());
-            }
-            compared?;
-            let expected: Value = common::golden_doc(&row_file, "effects", &observation["effects"]);
-            golden::compare(&expected["effects"], &observation["effects"])?;
-            eprintln!("GOLDEN-REPLAY: {route_name} :: {label}");
-        }
         Ok::<_, BoxError>(())
     }
     .await;
-    // Cleanup runs on every path and touches only this case's rows.
-    if fault == Some("no-audit") {
-        owner
-            .batch_execute(&format!("DROP TRIGGER {schema} ON admin_audit_log"))
-            .await?;
-    }
-    if fault == Some("double-bump") {
-        owner
-            .batch_execute(&format!(
-                "DROP TRIGGER {schema} ON conditional_access_policies"
-            ))
-            .await?;
-    }
-    if matches!(fault, Some("no-audit" | "double-bump")) {
-        owner
-            .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
-            .await?;
-    }
-    if let Some(definition) = notify_def {
-        owner.batch_execute(&definition).await?;
-    }
     owner.execute("DELETE FROM rust_operation_receipts WHERE family='F03' AND operation_id::text<>ALL($1)", &[&receipts]).await?;
     owner
         .execute("DELETE FROM conditional_access_policies", &[])
@@ -746,15 +543,4 @@ async fn run_inner(action: &str, kind: &str, fault: Option<&str>) -> Result<(), 
     }
     owner.batch_execute(&format!("BEGIN; SET LOCAL session_replication_role=replica; DELETE FROM admin_audit_log WHERE id>{audit_start}; COMMIT;")).await?;
     result
-}
-
-/// Verification mode compares immutable Go observations instead of rewriting them.
-fn record(path: &std::path::Path, value: &Value) -> Result<(), BoxError> {
-    if std::env::var_os("GOFREE_VERIFY_GO").is_some() {
-        let expected: Value = serde_json::from_slice(&std::fs::read(path)?)?;
-        golden::compare(&expected, value)?;
-        Ok(())
-    } else {
-        golden::record(path, value).map_err(Into::into)
-    }
 }

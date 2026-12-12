@@ -57,6 +57,42 @@ pub fn check(status: u16, raw: &[u8]) -> Result<(), String> {
             return Err(format!("unexpected title for HTTP {status}"));
         }
     }
+
+    // The promotion conflict adds the dialog's typed preview. Only this code and
+    // status may carry these fields. The route checks each value against fixtures.
+    if doc["code"] == "policy_impact" {
+        if status != 409 {
+            return Err("unexpected impact status".into());
+        }
+        let map = doc.as_object_mut().ok_or("problem object")?;
+        for field in ["would_block_users", "would_block_admins", "shown", "total"] {
+            if !map.remove(field).is_some_and(|v| v.is_u64()) {
+                return Err(format!("invalid {field}"));
+            }
+        }
+        if !map
+            .remove("self_locked_out")
+            .is_some_and(|v| v.is_boolean())
+            || !map
+                .remove("window")
+                .is_some_and(|v| v.as_str().is_some_and(|s| !s.is_empty()))
+        {
+            return Err("invalid lockout or window".into());
+        }
+        for field in ["blocked_users", "admin_users"] {
+            let users = map.remove(field).ok_or("missing impact user list")?;
+            let expected = if field == "blocked_users" { 3 } else { 2 };
+            for user in users.as_array().ok_or("impact user list")? {
+                if user.as_object().is_none_or(|v| v.len() != expected)
+                    || user["id"].as_i64().is_none_or(|id| id <= 0)
+                    || user["address"].as_str().is_none_or(str::is_empty)
+                    || (expected == 3 && !user["is_admin"].is_boolean())
+                {
+                    return Err("invalid impact user".into());
+                }
+            }
+        }
+    }
     if let Some(fields) = doc.as_object_mut().and_then(|v| v.remove("invalid-params")) {
         let params = fields.as_array().ok_or("invalid-params must be an array")?;
         if params.is_empty()
