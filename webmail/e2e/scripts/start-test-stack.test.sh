@@ -51,7 +51,7 @@ run_host_fixture() (
   local GATEWAY_LIVEKIT_API_KEY= GATEWAY_LIVEKIT_API_SECRET= GATEWAY_LIVEKIT_URL=
   export DB_OWNER_DSN=owner DB_DIRECT_OWNER_DSN=owner PGPASSWORD=owner
   export JWT_SECRET=ambient SM2_PRIVATE_KEY_FILE=ambient
-  cat > "$GATEWAY_BIN" <<'HOST'
+  cat >"$GATEWAY_BIN" <<'HOST'
 #!/usr/bin/env bash
 set -eu
 [[ "$#" == 1 && "$1" = "--subsystems=$EXPECTED_SELECTION" ]]

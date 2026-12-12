@@ -3,13 +3,12 @@
 #
 # Prevents regressions back to Release N advisory/permissive behavior:
 #   1. Zero `EnforcementMode::WarnReleaseN` in `server/crates/boot/src/`
-#      or any `server/bins/*/src/` production binary (including future
-#      `setjoind`).
+#      or any `server/bins/*/src/` production entry point or library.
 #   2. `BootPosture::bare()` in `rls_preflight.rs` stays on
 #      `EnforcementMode::FailClosedReleaseNPlus1`.
 #   3. `install.sh` refuses `--permissive-dsn` / `PERMISSIVE_DSN=1` and has no
 #      exit-2 advisory branch for `mailctl schema preflight`.
-#   4. `upgrade.sh` has a pre-stop `schema preflight` gate before Step 1 and no
+#   4. `upgrade.sh` has a pre-stop `schema preflight` gate on refresh and no
 #      exit-2 advisory branch for `mailctl schema preflight`.
 #   5. `scripts/ci/server-rust-parallel-lane.sh` exports both `DB_APP_DSN` and
 #      `DB_WORKER_DSN`.
@@ -101,10 +100,18 @@ else
   if grep -Eq '_preflight_rc"?[[:space:]]*-eq[[:space:]]*2' "$UPGRADE_SH"; then
     report "upgrade.sh still treats mailctl schema preflight exit 2 as advisory"
   fi
-  prestop_line="$(grep -n 'run_rls_preflight_gate' "$UPGRADE_SH" | grep -Ev '^[0-9]+:[[:space:]]*#' | grep -v 'run_rls_preflight_gate()' | head -1 | cut -d: -f1 || true)"
-  stop_line="$(grep -n '1\. Stopping services' "$UPGRADE_SH" | head -1 | cut -d: -f1 || true)"
-  if [ -z "$prestop_line" ] || [ -z "$stop_line" ] || [ "$prestop_line" -ge "$stop_line" ]; then
-    report "upgrade.sh lacks a pre-stop run_rls_preflight_gate call before Step 1"
+  # Inspect the refresh path only. Restoring a saved receipt is a separate
+  # operation and must remain available after an interrupted refresh.
+  if ! awk '
+    /^preflight\(\) \{$/ { in_fn=1 }
+    in_fn && /^[[:space:]]*"\$RUNTIME_DIR\/mailctl" schema preflight$/ { cli=1 }
+    /^}/ { in_fn=0 }
+    /^stage_refresh / { refresh=NR }
+    /^preflight$/ { gate=NR }
+    /^close_listeners$/ && !stop { stop=NR }
+    END { exit !(cli && refresh && refresh < gate && gate < stop) }
+  ' "$UPGRADE_SH"; then
+    report "upgrade.sh must run schema preflight before closing listeners on refresh"
   fi
 fi
 

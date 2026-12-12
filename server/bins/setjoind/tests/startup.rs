@@ -57,22 +57,25 @@ async fn executable_serves_compiled_routes_with_both_selector_forms() {
         let reserved = setjoin_conformance::ports::listener().await;
         let addr = reserved.local_addr().unwrap();
         drop(reserved);
+        // HTTP-only startup has no database fixture to own the notify socket.
+        let tmp = tempfile::tempdir().unwrap();
+        let (notify_path, notify_sock) = crate::host_fixture::bind_notify_socket(tmp.path());
         let mut command = Command::new(env!("CARGO_BIN_EXE_setjoind"));
         command
             .args(args)
             .env_clear()
+            .env("NOTIFY_SOCKET", notify_path)
             .env("GATEWAY_LISTEN", addr.to_string());
         if empty_override {
             command.env("GATEWAY_ROUTE_INVENTORY", "");
         }
-        let mut process = Process(
-            command
-                .stdout(Stdio::null())
-                .stderr(Stdio::piped())
-                .spawn_boot()
-                .unwrap(),
+        let mut process = crate::host_fixture::OwnedChild::spawn(&mut command);
+        crate::host_fixture::wait_notify(
+            &notify_sock,
+            &mut process,
+            "READY=1",
+            std::time::Duration::from_secs(30),
         );
-        process.0.expect_ready().await.unwrap();
         let response = send(
             addr,
             Request::get("/_gateway/healthz").body(full("")).unwrap(),

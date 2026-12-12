@@ -43,7 +43,7 @@ reject() {
   local example="$1" reason="$2" output
   shift 2
   if output="$(bash "$GUARD" --catalog "$tmp/$example.rs" "$@" 2>&1)" ||
-      ! grep -Fq "$reason" <<<"$output"; then
+    ! grep -Fq "$reason" <<<"$output"; then
     printf 'SELF-TEST FAIL: %s expected %s, got %s\n' "$example" "$reason" "$output" >&2
     exit 1
   fi
