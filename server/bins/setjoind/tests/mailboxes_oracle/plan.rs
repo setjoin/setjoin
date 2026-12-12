@@ -281,6 +281,14 @@ impl Fx {
 
     /// The database state a lifecycle case starts from (seeded the way an operator would).
     pub async fn seed(&mut self, c: &Client, action: &str, label: &str) -> Result<(), BoxError> {
+        if matches!(action, "list" | "get") || label == "rename-held" {
+            c.execute(
+                "UPDATE mailboxes SET litigation_hold=TRUE, deleted_purge_days=60, spam_purge_days=0 \
+                 WHERE id=$1 AND domain_id=$2",
+                &[&self.s, &self.a.domain],
+            )
+            .await?;
+        }
         if !is_lifecycle(action) {
             return Ok(());
         }
@@ -543,12 +551,18 @@ fn plan_inner(
                 "display-email" => {
                     r#"{"userId":<t>,"email":"mbox1-new@<a-domain>","quotaBytes":5}"#
                 }
+                "quoted-display" => {
+                    r#"{"userId":<t>,"email":"\"(Team)\" <mbox1-new@<a-domain>>","quotaBytes":5}"#
+                }
                 "zero-quota" => r#"{"userId":<t>,"email":"mbox1-new@<a-domain>","quotaBytes":0}"#,
                 "foreign" => r#"{"userId":<ub>,"email":"mbox1-new@<a-domain>","quotaBytes":1000}"#,
                 "invalid" => r#"{"userId":0,"email":""}"#,
                 "bad-json" => r#"{"userId":"#,
                 "typed" => r#"{"userId":"1","email":"x@y.test"}"#,
                 "bad-email" => r#"{"userId":<t>,"email":"not-an-email","quotaBytes":1}"#,
+                "leading-comment" => {
+                    r#"{"userId":<t>,"email":" (c)mbox1-new@<a-domain>","quotaBytes":1}"#
+                }
                 "dots" => r#"{"userId":<t>,"email":"a..b@example.test","quotaBytes":1}"#,
                 "leading-dot" => r#"{"userId":<t>,"email":".ab@example.test","quotaBytes":1}"#,
                 "no-dot-domain" => r#"{"userId":<t>,"email":"ab@localhost","quotaBytes":1}"#,
@@ -595,6 +609,9 @@ fn plan_inner(
                     r#"{"displayName":"Renamed","quotaBytes":2048,"enabled":false,"litigationHold":true,"deletedPurgeDays":30,"spamPurgeDays":7}"#
                 }
                 "partial" => r#"{"displayName":"Only Name"}"#,
+                "rename-held" => {
+                    r#"{"displayName":"Renamed","deletedPurgeDays":60,"spamPurgeDays":0}"#
+                }
                 "empty" => r#"{}"#,
                 "bad-json" => r#"{"displayName":"#,
                 "typed" => r#"{"enabled":"yes"}"#,

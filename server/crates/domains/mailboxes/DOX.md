@@ -29,8 +29,14 @@ F05 covers `mailboxes` (19 routes), `migration` (16 routes),
   parent ID returns 400. A missing mailbox returns 404 for both global and
   domain-scoped administrators. The paired tag statement is best effort.
 - `setjoin_mime::parse_address` handles dot-atoms, quoted local parts, groups,
-  comments, RFC 2047 words and bracketed IP literals. Invalid addresses return 400.
-- Update sets both purge-day columns to NULL when absent. Folder update and
+  comments, RFC 2047 words and bracketed IP literals. The Admin create endpoint
+  rejects leading comments and invalid addresses with 400. Parentheses in
+  quoted names or local parts and trailing comments remain valid.
+- List and detail include `displayName`, `litigationHold` and both nullable
+  fields `deletedPurgeDays` and `spamPurgeDays`. PUT resets an omitted purge
+  field to NULL. The [Admin editor](../../../../webmail/DOX.md#admin-console-srcroutesadmin)
+  returns both fields when renaming and preserves explicit zero values.
+  Omitted hold, quota and enabled fields keep their previous values. Folder update and
   delete return 204 for a missing folder. The tests cover integer boundaries.
 - The eight lifecycle console routes each use one reducer call on the worker
   credential (`mailbox_lifecycle_*`, `mailbox_retained_list`, `mailbox_purge_*`).

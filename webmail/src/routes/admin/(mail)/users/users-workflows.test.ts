@@ -75,9 +75,8 @@ describe('admin users workflows', () => {
 		await fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
 		let dialog = screen.getByRole('dialog');
 		await fireEvent.input(within(dialog).getByLabelText('Display name'), { target: { value: 'Alice Updated' } });
-		await fireEvent.change(within(dialog).getByLabelText('Department'), { target: { value: '1' } });
 		await fireEvent.click(within(dialog).getByRole('button', { name: 'Save' }));
-		await waitFor(() => expect(api.update).toHaveBeenCalledWith(5, { displayName: 'Alice Updated', departmentId: 1 }));
+		await waitFor(() => expect(api.update).toHaveBeenCalledWith(5, { displayName: 'Alice Updated' }));
 
 		await fireEvent.click(screen.getByRole('button', { name: 'Password' }));
 		dialog = screen.getByRole('dialog');

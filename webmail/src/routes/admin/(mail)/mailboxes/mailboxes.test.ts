@@ -28,7 +28,8 @@ vi.mock('$lib/utils/downloadBlob', () => ({ downloadBlob }));
 import Page from './+page.svelte';
 
 const mailbox = {
-	id: 7, userId: 3, userEmail: 'alice@example.test', name: 'Primary', role: 'inbox',
+	id: 7, userId: 3, userEmail: 'alice@example.test', displayName: 'Primary', type: 'personal',
+	email: 'alice@example.test', domainName: 'example.test', createdAt: '2026-01-01T00:00:00Z',
 	quotaBytes: 1024, usedBytes: 512, enabled: true, isPrimary: true,
 	deletedPurgeDays: 30, spamPurgeDays: 14, litigationHold: false
 };
@@ -79,16 +80,20 @@ describe('admin mailboxes workflows', () => {
 		await fireEvent.click(screen.getByRole('button', { name: 'New mailbox' }));
 		await fireEvent.change(screen.getByLabelText('User'), { target: { value: '3' } });
 		await fireEvent.input(screen.getByLabelText('Name'), { target: { value: ' Project ' } });
-		await fireEvent.input(screen.getByLabelText('Role'), { target: { value: 'shared' } });
+		await fireEvent.input(screen.getByLabelText('Email address'), { target: { value: 'project@example.test' } });
 		await fireEvent.input(screen.getByLabelText('Quota (bytes)'), { target: { value: '2048' } });
 		await fireEvent.click(screen.getByRole('button', { name: 'Create' }));
-		await waitFor(() => expect(api.create).toHaveBeenCalledWith({ userId: 3, name: 'Project', role: 'shared', quotaBytes: 2048 }));
+		await waitFor(() => expect(api.create).toHaveBeenCalledWith({
+			userId: 3, displayName: 'Project', email: 'project@example.test', type: 'personal', quotaBytes: 2048
+		}));
 
 		await fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
 		const names = screen.getAllByLabelText('Name');
 		await fireEvent.input(names.at(-1)!, { target: { value: 'Renamed' } });
 		await fireEvent.click(screen.getByRole('button', { name: 'Save' }));
-		await waitFor(() => expect(api.update).toHaveBeenCalledWith(7, expect.objectContaining({ name: 'Renamed', quotaBytes: 1024, enabled: true })));
+		await waitFor(() => expect(api.update).toHaveBeenCalledWith(7, {
+			displayName: 'Renamed', deletedPurgeDays: 30, spamPurgeDays: 14
+		}));
 	});
 
 	it('manages folders and requires confirmation before deletion', async () => {

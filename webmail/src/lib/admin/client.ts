@@ -363,7 +363,7 @@ export interface AdminUser {
   displayName: string;
   enabled: boolean;
   isLocalAdmin: boolean;
-  departmentId?: number;
+  departmentId?: number | null;
   createdAt: string;
   mailboxId?: number;
   /** True when the caller has sufficient authority to manage this user. Only set by the List endpoint. */
@@ -405,13 +405,12 @@ export async function adminUserCreate(data: {
 
 export async function adminUserUpdate(
   id: number,
-  patch: Partial<
-    Pick<AdminUser, "displayName" | "enabled" | "isLocalAdmin" | "departmentId">
-  >,
+  patch: Partial<Pick<AdminUser, "displayName" | "enabled" | "isLocalAdmin">>,
 ): Promise<void> {
   await adminFetch(`/admin/users/${id}`, {
     method: "PUT",
     body: JSON.stringify(patch),
+    onError: problemDetail,
   });
 }
 
@@ -917,6 +916,7 @@ export async function adminDeptAssignUser(
   await adminFetch("/admin/departments/assign-user", {
     method: "POST",
     body: JSON.stringify({ userId, departmentId }),
+    onError: problemDetail,
   });
 }
 
@@ -1079,17 +1079,19 @@ export async function adminAlertUnsuppress(checkName: string): Promise<void> {
 
 export interface AdminMailbox {
   id: number;
-  userId: number;
+  userId: number | null;
   userEmail: string;
-  name: string;
+  email: string;
+  displayName: string;
+  domainName: string;
   isPrimary: boolean;
-  role: string;
+  type: string;
   quotaBytes: number;
   usedBytes: number;
   enabled: boolean;
-  deletedPurgeDays?: number | null;
-  spamPurgeDays?: number | null;
-  litigationHold?: boolean;
+  deletedPurgeDays: number | null;
+  spamPurgeDays: number | null;
+  litigationHold: boolean;
   createdAt: string;
 }
 
@@ -1116,34 +1118,29 @@ export async function adminMailboxList(
 
 export async function adminMailboxCreate(data: {
   userId: number;
-  name: string;
-  role?: string;
+  email: string;
+  displayName: string;
+  type: "personal";
   quotaBytes?: number;
 }): Promise<{ id: number }> {
   const res = await adminFetch("/admin/mailboxes", {
     method: "POST",
     body: JSON.stringify(data),
+    onError: problemDetail,
   });
   return (await res.json()) as { id: number };
 }
 
 export async function adminMailboxUpdate(
   id: number,
-  patch: Partial<
-    Pick<
-      AdminMailbox,
-      | "name"
-      | "quotaBytes"
-      | "enabled"
-      | "deletedPurgeDays"
-      | "spamPurgeDays"
-      | "litigationHold"
-    >
-  >,
+  // PUT resets either missing purge value to the global default.
+  patch: Pick<AdminMailbox, "deletedPurgeDays" | "spamPurgeDays"> &
+    Partial<Pick<AdminMailbox, "displayName" | "quotaBytes" | "enabled" | "litigationHold">>,
 ): Promise<void> {
   await adminFetch(`/admin/mailboxes/${id}`, {
     method: "PUT",
     body: JSON.stringify(patch),
+    onError: problemDetail,
   });
 }
 
