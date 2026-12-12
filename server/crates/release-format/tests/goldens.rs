@@ -1,17 +1,15 @@
+use crate::fixtures;
 use base64::{engine::general_purpose::STANDARD_NO_PAD, Engine};
 use ring::signature::Ed25519KeyPair;
 use serde_json::Value;
 use setjoin_release_format::{Manifest, Purpose, TrustStore, TrustedKey, VerifyOptions};
 
 fn vectors() -> Value {
-    serde_json::from_str(include_str!(
-        "../../../tests/conformance/shared-vectors/goldens/release.json"
-    ))
-    .unwrap()
+    fixtures::vectors()
 }
 
 #[test]
-fn rust_signs_byte_identically_to_frozen_go() {
+fn signs_the_expected_canonical_bytes() {
     let vectors = vectors();
     let case = vectors["cases"]
         .as_array()
@@ -35,7 +33,7 @@ fn rust_signs_byte_identically_to_frozen_go() {
 }
 
 #[test]
-fn go_release_vectors_verify_and_reject() {
+fn unified_release_vectors_verify_and_reject() {
     for case in vectors()["cases"].as_array().unwrap() {
         let input = &case["input"];
         if input["operation"] != "verify_manifest" {
@@ -81,7 +79,7 @@ fn go_release_vectors_verify_and_reject() {
 #[test]
 fn updater_fixture_manifests_verify_and_resign_byte_for_byte() {
     let fixtures: Value =
-        serde_json::from_str(include_str!("goldens/updater-fixtures.json")).unwrap();
+        serde_json::from_str(include_str!("fixtures/updater-manifests.json")).unwrap();
     for sample in fixtures["samples"].as_array().unwrap() {
         let bytes = serde_json::to_vec(&sample["manifest"]).unwrap();
         let mut manifest = Manifest::parse(&bytes).unwrap();
@@ -133,7 +131,7 @@ fn updater_fixture_manifests_verify_and_resign_byte_for_byte() {
 }
 
 #[test]
-fn artifact_size_and_digest_rejections_match_go_vectors() {
+fn artifact_size_and_digest_rejections() {
     for case in vectors()["cases"].as_array().unwrap() {
         let input = &case["input"];
         if input["operation"] != "verify_artifact" {
@@ -167,29 +165,38 @@ fn artifact_size_and_digest_rejections_match_go_vectors() {
 }
 
 #[test]
-fn json_parsing_matches_recorded_go_edge_cases() {
-    let corpus: Value = serde_json::from_str(include_str!("goldens/edge-cases.json")).unwrap();
-    for edge in corpus["edges"].as_array().unwrap() {
-        let input = STANDARD_NO_PAD
-            .decode(edge["input_base64"].as_str().unwrap())
-            .unwrap();
-        let result = Manifest::parse(&input);
-        let name = edge["name"].as_str().unwrap();
-        // #279: post-Go deletion (#142), unknown artifact classes are rejected
-        // fail-closed instead of mirroring Go's missing-map-key empty-target bug.
-        let expected_accepted = if name == "unknown-class-empty-target" {
-            false
-        } else {
-            edge["accepted"].as_bool().unwrap()
-        };
-        assert_eq!(result.is_ok(), expected_accepted, "{name}: {result:?}");
-        if let Ok(m) = result {
-            assert_eq!(
-                String::from_utf8(m.canonical().unwrap()).unwrap(),
-                edge["canonical"],
-                "{name}"
-            );
-        }
+fn manifest_decoding_preserves_canonical_fields_and_rejects_invalid_input() {
+    let fixture: Value =
+        serde_json::from_str(include_str!("fixtures/updater-manifests.json")).unwrap();
+    let raw = fixture["samples"][0]["canonical"].as_str().unwrap();
+    for valid in [
+        raw.replace("\"release_id\"", "\"RELEASE_ID\""),
+        raw.replace("\"schema_version\"", "\"\u{017f}chema_version\""),
+        raw.replace(
+            "\"downtime_minimum_seconds\":0",
+            "\"downtime_minimum_seconds\":null",
+        ),
+        raw.replace(
+            "\"metadata_version\":1",
+            "\"metadata_version\":0,\"METADATA_VERSION\":1",
+        ),
+    ] {
+        assert_ne!(valid, raw);
+        let m = Manifest::parse(valid.as_bytes()).unwrap();
+        assert_eq!(m.canonical().unwrap(), raw.as_bytes());
+    }
+    for invalid in [
+        raw.replace(
+            "\"metadata_version\":1",
+            "\"metadata_version\":1,\"metadata_version\":0",
+        ),
+        raw.replacen('{', "{\"unknown\":true,", 1),
+        raw.replace("\"metadata_version\":1", "\"metadata_version\":1.0"),
+        raw.replace("\"class\":\"setjoind\"", "\"class\":\"unknown\"")
+            .replace("\"target\":\"core_setjoind\"", "\"target\":\"\""),
+    ] {
+        assert_ne!(invalid, raw);
+        assert!(Manifest::parse(invalid.as_bytes()).is_err());
     }
 }
 

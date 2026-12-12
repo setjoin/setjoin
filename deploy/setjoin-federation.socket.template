@@ -1,11 +1,11 @@
 [Unit]
 Description=Setjoin native federation listener
-ConditionPathExists={{RUNTIME_DIR}}/setjoin-server
+ConditionPathExists={{RUNTIME_DIR}}/setjoind
 
 [Socket]
 ListenStream={{FEDERATION_LISTEN}}
 FileDescriptorName=federation
-Service=setjoin-gateway.service
+Service=setjoind.service
 Accept=no
 NoDelay=true
 Backlog=4096

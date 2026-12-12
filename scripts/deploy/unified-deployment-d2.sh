@@ -95,12 +95,12 @@ BACKUP_SECRET_KEY=$SECRET_KEY
 EOF
 chmod 0600 "\$tmp"
 mv "\$tmp" "\$cfg"
-systemctl restart setjoin-gateway
+bash /root/setjoin/deploy/scripts/upgrade.sh refresh-setjoind-env
 for _ in \$(seq 1 30); do
   curl -skf --max-time 3 https://127.0.0.1/ready >/dev/null && exit 0
   sleep 1
 done
-journalctl -u setjoin-gateway --no-pager -n 120 >&2
+journalctl -u setjoind --no-pager -n 120 >&2
 exit 1
 INNER
 }
@@ -110,6 +110,7 @@ seed_a() {
   docker exec -i "$A" bash -s <<INNER
 set -Eeuo pipefail
 source /etc/setjoin/config.env
+source /etc/setjoin/db-credentials.d/db-credentials.env
 psql "\$DB_DIRECT_OWNER_DSN" -v ON_ERROR_STOP=1 <<'SQL'
 DO \$\$
 DECLARE
@@ -225,6 +226,7 @@ role_and_rls_proof() {
   docker exec -i "$A" bash -s >"$EVIDENCE_DIR/native-rls.txt" <<'INNER'
 set -Eeuo pipefail
 source /etc/setjoin/config.env
+source /etc/setjoin/db-credentials.d/db-credentials.env
 printf 'operator_current_user='
 psql "$DB_DIRECT_OWNER_DSN" -Atc 'SELECT current_user'
 printf 'app_current_user='
@@ -266,6 +268,7 @@ enqueue_blob_backup() {
   docker exec -i "$A" bash -s >"$EVIDENCE_DIR/blob-backup.txt" <<'INNER'
 set -Eeuo pipefail
 source /etc/setjoin/config.env
+source /etc/setjoin/db-credentials.d/db-credentials.env
 run_id="$(psql "$DB_DIRECT_OWNER_DSN" -Atc \
   "INSERT INTO backup_runs(status) VALUES ('pending') RETURNING id" | head -1)"
 printf 'backup_run_id=%s\n' "$run_id"
@@ -304,6 +307,7 @@ set -Eeuo pipefail
 cd /root/setjoin
 set -a
 source /etc/setjoin/config.env
+source /etc/setjoin/db-credentials.d/db-credentials.env
 set +a
 printf 'resolved_operator_user='
 psql "\$DB_DIRECT_OWNER_DSN" -Atc 'SELECT current_user'
@@ -348,6 +352,7 @@ snapshot() {
   docker exec -i "$target" bash -s >"$out" <<INNER
 set -Eeuo pipefail
 source /etc/setjoin/config.env
+source /etc/setjoin/db-credentials.d/db-credentials.env
 psql "\$DB_DIRECT_OWNER_DSN" -At -v fixture_hash='$FIXTURE_HASH' <<'SQL'
 SELECT jsonb_pretty(jsonb_build_object(
   'schemaVersion',(SELECT max(version) FROM schema_migrations),
@@ -390,7 +395,8 @@ reset_b_to_setup_mode() {
 set -Eeuo pipefail
 cd /root/setjoin
 source /etc/setjoin/config.env
-systemctl stop setjoin-gateway setjoin-auth
+source /etc/setjoin/db-credentials.d/db-credentials.env
+/usr/local/sbin/setjoinctl stop
 su postgres -c 'dropdb --if-exists --force mailserver'
 su postgres -c 'createdb -O mail mailserver'
 
@@ -421,7 +427,8 @@ cp /etc/setjoin/tls/server.pem /usr/local/share/ca-certificates/setjoin-d2-b.crt
 update-ca-certificates >/dev/null
 grep -qE '(^|[[:space:]])mail[.]example[.]com([[:space:]]|$)' /etc/hosts ||
   printf '127.0.0.1 mail.example.com\n' >>/etc/hosts
-systemctl start setjoin-auth setjoin-gateway
+bash /root/setjoin/deploy/scripts/upgrade.sh refresh-setjoind-env
+/usr/local/sbin/setjoinctl start
 for _ in $(seq 1 30); do
   curl -sf --max-time 3 https://mail.example.com/ready >/dev/null && break
   sleep 1
@@ -475,6 +482,7 @@ verify_restore() {
   docker exec -i "$B" bash -s >"$EVIDENCE_DIR/restored-ownership.txt" <<'INNER'
 set -Eeuo pipefail
 source /etc/setjoin/config.env
+source /etc/setjoin/db-credentials.d/db-credentials.env
 psql "$DB_DIRECT_OWNER_DSN" -AtF '|' <<'SQL'
 SELECT 'app_owned_force_rls_tables',count(*)
   FROM pg_class c JOIN pg_roles r ON r.oid=c.relowner
@@ -521,7 +529,7 @@ INNER
   docker exec -i "$B" bash -s >"$EVIDENCE_DIR/restored-runtime.txt" <<'INNER'
 set -Eeuo pipefail
 started_at="$(date -u '+%Y-%m-%d %H:%M:%S UTC')"
-systemctl restart setjoin-auth setjoin-gateway
+bash /root/setjoin/deploy/scripts/upgrade.sh refresh-setjoind-env
 for _ in $(seq 1 30); do
   curl -skf --max-time 3 https://127.0.0.1/ready >/dev/null && break
   sleep 1
@@ -533,7 +541,7 @@ login_resp="$(curl -sk --max-time 10 -X POST https://127.0.0.1/auth/login \
 printf '%s' "$login_resp" |
   grep -Eq '"access_token":"|"status":"mfa_enrollment_required"|"mfa_required":true'
 sleep 6
-if journalctl -u setjoin-gateway -u setjoin-auth --since "$started_at" --no-pager |
+if journalctl -u setjoind --since "$started_at" --no-pager |
    grep -Eq 'permission denied for (function|materialized view)|decryption failed'; then
   echo "restored runtime emitted a worker-ownership or secret-decryption error" >&2
   exit 1
@@ -553,7 +561,7 @@ orig=/etc/setjoin/config.env.pre-d2-rls-rollback
 cp -a "$cfg" "$orig"
 restore() {
   cp -a "$orig" "$cfg"
-  systemctl restart setjoin-gateway
+  bash /root/setjoin/deploy/scripts/upgrade.sh refresh-setjoind-env
   for _ in $(seq 1 30); do
     curl -skf --max-time 3 https://127.0.0.1/ready >/dev/null && return 0
     sleep 1
@@ -572,19 +580,18 @@ awk -v owner="$owner" '
 ' "$cfg" >"$tmp"
 chmod 0600 "$tmp"
 mv "$tmp" "$cfg"
-started_at="$(date -u '+%Y-%m-%d %H:%M:%S UTC')"
-if systemctl restart setjoin-gateway 2>/dev/null; then
-  sleep 2
-  if curl -skf --max-time 3 https://127.0.0.1/ready >/dev/null 2>&1; then
-    echo "FAIL: setjoin-gateway accepted privileged DB_DSN instead of refusing fail-closed" >&2
-    exit 1
-  fi
+previous_pid=$(systemctl show setjoind.service -p MainPID --value)
+if output=$(bash /root/setjoin/deploy/scripts/upgrade.sh refresh-setjoind-env 2>&1); then
+  echo "FAIL: refresh accepted privileged DB_DSN" >&2
+  exit 1
 fi
-journalctl -u setjoin-gateway --since "$started_at" --no-pager |
-  grep -Fq 'native-RLS boot check FAILED' || {
-    echo "FAIL: expected fail-closed native-RLS refusal in journalctl" >&2
-    exit 1
-  }
+grep -Fq 'FAILURES (Release N+1 fail-closed' <<<"$output" || {
+  echo "FAIL: expected fail-closed native-RLS preflight refusal" >&2
+  exit 1
+}
+test "$previous_pid" -gt 0
+test "$(systemctl show setjoind.service -p MainPID --value)" = "$previous_pid"
+curl -skf --max-time 3 https://127.0.0.1/ready >/dev/null
 printf 'privileged_dsn_refused=PASS\n'
 restore
 trap - EXIT

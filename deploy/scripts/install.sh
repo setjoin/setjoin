@@ -5,69 +5,10 @@
 # Scope: a single host serving <100 users. For 100+ users or HA (zero SPOF,
 # automatic failover) use the 3-node guide: docs/guides/HA_OVERVIEW.md.
 #
-# Adapted from scripts/ci/setup-test-env.sh (the working dev reference). Unlike
-# that script this targets a REAL config dir (/etc/setjoin), generates and
-# PERSISTS production secrets, installs the systemd units (gateway + auth
-# server), provisions the first admin, and health-checks — and it is IDEMPOTENT: re-running never overwrites
-# an existing secret or config without an explicit --force confirmation.
-#
-# What it does (the 10 steps mirrored in SINGLE_NODE_SETUP.md):
-#   1. Preconditions: root, required tools, a reachable Postgres.
-#   2. Build setjoin-server + setjoin-auth + mailctl + the gated setjoin-updater
-#      observer if the binaries are missing; download +
-#      checksum-verify the pinned livekit-server v1.13.5 SFU binary (Meet B1
-#      Task 14 — deploy/scripts/lib-livekit.sh); verify valkey-server
-#      is installed, detect the container runtime (podman/docker), and pull the
-#      digest-pinned Egress image (Meet B2 Task 9 — recording sidecar). Prompts
-#      for the OPTIONAL Meet captions leg (MEET_CAPTIONS_ENABLED, default
-#      false — Meet B3 Task 16): if enabled, pulls the digest-pinned FunASR
-#      image and downloads + sha256-verifies the pinned streaming ASR model.
-#   3. Prompt for the 5-8 core settings (hostname/domain, admin email+password,
-#      listen addr, DB DSN, S3 endpoint) — skipped for any already in config.env.
-#   4. GENERATE + persist secrets: DB_ENCRYPTION_KEY, JWT_SECRET,
-#      INTERNAL_API_KEY, S3 access/secret keys, LIVEKIT_API_SECRET, VALKEY_PASSWORD.
-#   5. Generate a self-signed TLS cert (with an ACME / real-cert note).
-#   6. Verify/install the pgtap extension package for the target Postgres
-#      (V001__baseline.sql does CREATE EXTENSION pgtap — fail loud, not at
-#      schema-load time, if it can't be installed), then create the database
-#      and load V001__baseline.sql + forward migrations + reducers (all as the
-#      OWNER identity), and give the constrained runtime roles (setjoin_app /
-#      setjoin_worker) generated LOGIN passwords.
-#   7. Write /etc/setjoin/config.env (mode 0600) — the runtime APP-role DSN
-#      (DB_DSN; docs/guides/NATIVE_RLS_FLIP_RUNBOOK.md), an explicit
-#      AUTHSERVER_URL, and LIVEKIT_API_KEY/LIVEKIT_API_SECRET/LIVEKIT_URL/
-#      MEET_EGRESS_ENABLED/VALKEY_PASSWORD (the SAME LIVEKIT_API_SECRET +
-#      VALKEY_PASSWORD rendered into /etc/setjoin/livekit.yaml, valkey.conf,
-#      and egress.yaml in this same step — one secret, one generation step,
-#      never two prompts) — plus auth.env; install binaries + webmail. The
-#      updater DSN is isolated in a separate root-only 0600 credential file,
-#      never config.env. The PRIVILEGED DB tiers (DB_WORKER_DSN /
-#      DB_OWNER_DSN / DB_DIRECT_OWNER_DSN) are likewise split OUT of
-#      config.env into /etc/setjoin/db-credentials.d/db-credentials.env
-#      (0600 root:root below the root-owned config dir; DEPLOY-004): config.env
-#      is chown'ed to — and EnvironmentFile-injected into — the account running
-#      BOTH internet-facing services, so it must never carry the owner or
-#      BYPASSRLS-worker credentials. One-way exactly-once migration with a
-#      timestamped config.env backup handles installs rendered by older
-#      installers.
-#   8. Install + enable the five runtime services plus the no-listener U1
-#      updater observer. Start valkey/SFU/egress/auth/gateway in dependency
-#      order, then the updater; host mutation remains gated until U2.
-#   9. Provision the first admin through the local mailctl/database authority.
-#  10. Health-check (GET /health + the SFU signal port + Valkey PING + the
-#      Egress container) and print next steps, including firewall/TURN
-#      guidance for the SFU (Meet B1 Task 14) and recording sizing (Meet B2
-#      Task 9, docs/guides/SINGLE_NODE_SETUP.md).
-#
-# Optional (Pillar C1 Task 9): FEDERATION_ENABLED=1 (or answer "yes" to the
-# interactive prompt) generates an org CA + s2s leaf cert under
-# /etc/setjoin/federation/ and wires FEDERATION_LOCAL_DOMAIN/_LISTEN_ADDR/
-# _CERT/_KEY into config.env — no systemd unit, no sidecar: federation.Service
-# runs INSIDE mailserverd (cmd/mailserverd/main.go), gated only on all three
-# of those being set. feature.federation (DB toggle, seeded OFF) and the
-# admin allow-list console (federation.manage) separately gate actual
-# cross-org peering — this leg only wires the box to be ABLE to federate.
-#
+# Builds or consumes the matching unified release, migrates the schema with the
+# owner credential, then installs a single socket-activated setjoind.service.
+# The updater observer is gated. Meet sidecars are opt-in (MEET_ENABLED=true).
+# Federation and captions must be provisioned before enabling their product gates.
 # Usage:
 #   sudo bash install.sh                 # interactive, idempotent
 #   sudo bash install.sh --force         # re-prompt + rotate secrets (asks first)
@@ -128,7 +69,7 @@ DB_CRED_DIR="$CONFIG_DIR/db-credentials.d"
 DB_CRED_FILE="$DB_CRED_DIR/db-credentials.env"
 # The unit renderers substitute this token (lib-livekit.sh); keep the shell
 # variable in lockstep with DB_CRED_FILE.
-# shellcheck disable=SC2034  # consumed by render_mailserver_unit/render_authserver_unit in lib-livekit.sh
+# shellcheck disable=SC2034  # consumed by render_mailserver_unit/render_setjoind_unit in lib-livekit.sh
 DB_CREDENTIALS_FILE="$DB_CRED_FILE"
 BACKUP_SIGNING_KEY_FILE="$CONFIG_DIR/backup-signing-key"
 INSTALL_DIR="${INSTALL_DIR:-/opt/setjoin}"
@@ -413,6 +354,9 @@ render_runtime_units() {
   local unit feature template destination renderer
   for unit in "${SETJOIN_ALL_UNITS[@]}"; do
     feature="${SETJOIN_UNIT_FEATURE[$unit]}"
+    if [ "$feature" = "meet" ] && [ "${MEET_ENABLED:-false}" != true ]; then
+      continue
+    fi
     if [ "$feature" = "captions" ] && [ "${MEET_CAPTIONS_ENABLED:-false}" != "true" ]; then
       continue
     fi
@@ -431,7 +375,7 @@ render_runtime_units() {
 #   validation demanded a root-owned ANCESTOR before the migration that
 #   CREATES the credential chain, the ownership conversion only ran in the
 #   late posture block, and the migration's unit re-render fired while
-#   renderer inputs (AUTH_ENV) were still unassigned — the real renderer
+#   renderer inputs (SETJOIND_AUTH_ENV) were still unassigned — the real renderer
 #   refuses that state. The ordering here is:
 #     1. Entry validation. A credential chain that ALREADY exists must carry
 #        the full root-controlled posture (validate-or-restore). A chain that
@@ -443,7 +387,7 @@ render_runtime_units() {
 #        so the credential file is born inside a directory the runtime
 #        account cannot rename/replace.
 #     3. Only then the one-way credential migration; its $rerender hook fires
-#        with every renderer input already assigned by the caller (AUTH_ENV
+#        with every renderer input already assigned by the caller (SETJOIND_AUTH_ENV
 #        included — see the entry block).
 #   The production literals (root/root/setjoin) live at the call sites; like
 #   the guard functions above, the parameters keep this executable by the
@@ -495,38 +439,49 @@ say "setjoin single-node install (scope: <100 users; 100+/HA → docs/guides/HA_
 
 [ "$(id -u)" = "0" ] || die "must run as root (sudo). It installs to $INSTALL_DIR and writes a systemd unit."
 
-for tool in psql openssl curl python3; do
+for tool in psql openssl curl python3 flock systemctl; do
   command -v "$tool" >/dev/null 2>&1 || die "'$tool' not found — install it first (see docs/guides/SINGLE_NODE_SETUP.md prereqs)."
 done
+
+# Validation precedes credential migration, config rendering and database writes.
+check_setjoind_layout /etc/systemd/system "$INSTALL_DIR" || die "refusing incompatible service or release layout"
+check_setjoind_layout "$ROOT/deploy" "$ROOT/server" || die "refusing obsolete server inputs"
+if [ -e /etc/systemd/system/setjoind.service ] || [ -e /etc/systemd/system/setjoind.socket ]; then
+  check_setjoind_registration /etc/systemd/system "$INSTALL_DIR/current" || die "invalid setjoind registration"
+fi
+check_no_retired_acme_config "$CONFIG_ENV" || die "retired built-in ACME configuration detected"
+[ -s "$ROOT/webmail/build/index.html" ] || die "build webmail before installing"
+command -v systemctl >/dev/null || die "systemd is required for socket activation"
+exec 9>/run/lock/setjoin-install.lock
+flock -n 9 || die "another install or refresh is running"
+[ ! -e "$INSTALL_DIR/.refresh-pending" ] || die "finish interrupted refresh with upgrade.sh recover"
 
 # Source an existing config so re-runs preserve settings/secrets.
 if [ -f "$CONFIG_ENV" ]; then
   info "Found existing $CONFIG_ENV — preserving its settings and secrets (use --force to change)."
 fi
 
-# ── Privileged-DSN namespace + one-way split migration (DEPLOY-004) ──────────
-# The REAL legacy-migration ordering (Astra L2-C8 HOLD fix): a PRE-SPLIT
-# install owns CONFIG_DIR setjoin:setjoin — that state IS the migration input,
-# so entry validation accepts it, the privileged-dir conversion runs FIRST,
-# and only then does the migration write the credential file, inside an
-# already root-controlled ancestor. The migration's unit re-render fires with
-# every renderer input assigned: AUTH_ENV (a pure path constant, assigned
-# here) and CONTAINER_BIN (detected here — the egress sidecar is
-# unconditional, so every install needs it) both exist BEFORE
-# render_runtime_units runs; the old ordering re-rendered while AUTH_ENV was
-# still unassigned and the real renderer refused that state. Everything here
-# still runs before ANY consumer read (prompt defaults, worker-password
-# recovery) can trust the credential file, and before the fresh-install render
-# below. The production posture literals live here and at the posture block.
-AUTH_ENV="$CONFIG_DIR/auth.env"
-# The Rust front door's own env file (#264) — a render_gateway_unit input, so
-# it is assigned before the entry migration re-renders the units.
-GATEWAY_ENV="$CONFIG_DIR/gateway.env"
+# Every possible migration-time renderer input is assigned before credentials move.
+SETJOIND_AUTH_ENV="$CONFIG_DIR/setjoind-auth.env"
+SETJOIND_ENV="$CONFIG_DIR/setjoind.env"
+MEET_ENABLED="${MEET_ENABLED:-$(get_env MEET_ENABLED)}"
+MEET_ENABLED="${MEET_ENABLED:-false}"
+MEET_CAPTIONS_ENABLED="${MEET_CAPTIONS_ENABLED:-$(get_env MEET_CAPTIONS_ENABLED)}"
+MEET_CAPTIONS_ENABLED="${MEET_CAPTIONS_ENABLED:-false}"
+case "$MEET_ENABLED:$MEET_CAPTIONS_ENABLED" in
+  true:true|true:false|false:false) ;;
+  *) die "Meet settings must be true or false and captions require MEET_ENABLED=true." ;;
+esac
+if [ "$MEET_ENABLED" != true ] && [ -e /etc/systemd/system/setjoin-sfu.service ]; then
+  die "Meet units already installed. Preserve MEET_ENABLED=true or unregister the existing installation before removing sidecars."
+fi
 FEDERATION_ENV="$CONFIG_DIR/federation.env"
 STORAGE_ENV="$CONFIG_DIR/storage.env"
 TLS_ENV="$CONFIG_DIR/tls.env"
 SMTP_ENV="$CONFIG_DIR/smtp.env"
-CONTAINER_BIN="$(detect_container_runtime)"
+if [ "$MEET_ENABLED" = true ]; then
+  CONTAINER_BIN="$(detect_container_runtime)"
+fi
 if ! prepare_credential_migration "$CONFIG_DIR" "$DB_CRED_DIR" "$DB_CRED_FILE" "$CONFIG_ENV" render_runtime_units root root setjoin; then
   die "privileged-credential entry posture/migration failed — refusing to continue (reason above). Restore the real $DB_CRED_DIR (see the .old repair convention printed above) or apply the printed split repair, then re-run."
 fi
@@ -590,21 +545,7 @@ ask S3_ENDPOINT   "S3 / SeaweedFS endpoint"       "$DEF_S3"
 # on a variable that exists only as text inside DSN_BLOCK.
 DB_DIRECT_OWNER_DSN="$DB_DIRECT_DSN"
 
-# Auth server upstream: loopback-only, standardized on authserverd's stock
-# port 8443 (also the gateway's compiled default — but written EXPLICITLY into
-# config.env below: explicit beats compiled default, and the 2026-07-06 real
-# :443 deploy 502'd on every /auth/login exactly because nothing pinned the
-# gateway upstream and the auth listen port together). The dev reference
-# (scripts/deploy/deploy-and-test.sh) runs auth on 8444 only because ITS gateway
-# squats 8443 — do not copy that port here.
-AUTHSERVER_URL="$(get_env AUTHSERVER_URL)"; AUTHSERVER_URL="${AUTHSERVER_URL:-http://127.0.0.1:8443}"
-AUTH_LISTEN="${AUTHSERVER_URL#http://}"; AUTH_LISTEN="${AUTH_LISTEN#https://}"; AUTH_LISTEN="${AUTH_LISTEN%%/*}"
-# setjoin-auth trusts its peer only as exactly 127.0.0.1 (TRUSTED_PROXY_IP):
-# localhost or [::1] would collapse every client onto one loopback IP.
-[[ "$AUTH_LISTEN" =~ ^127\.0\.0\.1:[0-9]{1,5}$ ]] || die "AUTHSERVER_URL must be http://127.0.0.1:<port> (got $AUTHSERVER_URL)"
-# AUTH_ENV itself is assigned at the entry block above (a pure path constant
-# and a required renderer input — the migration's unit re-render fires before
-# this point and render_authserver_unit refuses an unassigned AUTH_ENV).
+
 
 ADMIN_EMAIL="$(get_env SETJOIN_ADMIN_EMAIL)"
 if [ -z "$ADMIN_EMAIL" ]; then
@@ -682,25 +623,19 @@ fi
 # Refuse before schema/runtime changes. Final install repeats this under both locks.
 "$UPDATER_SOURCE" check-swap --state-dir "$UPDATER_DATA_DIR/journal" --dsn-file "$UPDATER_DSN_FILE" \
   || die "updater swap refused: finish or recover the in-progress update with the installed updater first."
-# Release N unified server + compiled ELF shims (#544): a release archive stages
-# server/setjoind alongside setjoin-server and setjoin-auth shims; a source
-# checkout builds all three from package setjoind. Split units remain unchanged.
 SETJOIND_SOURCE="$ROOT/server/setjoind"
-SERVER_SOURCE="$ROOT/server/setjoin-server"
-AUTH_SOURCE="$ROOT/server/setjoin-auth"
-if [ ! -x "$SERVER_SOURCE" ] || [ ! -x "$AUTH_SOURCE" ]; then
-  command -v cargo >/dev/null 2>&1 || die "setjoin-server/setjoin-auth missing ($SERVER_SOURCE / $AUTH_SOURCE) and 'cargo' not found — use a release archive or install the Rust toolchain."
-  info "Building setjoind and compatibility shims (cargo build --release)…"
-  ( cd "$ROOT/server" && CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/server/target}" cargo build --release --locked -p setjoind )
+if [ ! -x "$SETJOIND_SOURCE" ]; then
+  command -v cargo >/dev/null 2>&1 || die "setjoind missing: use a release archive or install cargo"
+  ( cd "$ROOT/server" && cargo build --release --locked -p setjoind )
   install -m 0755 "${CARGO_TARGET_DIR:-$ROOT/server/target}/release/setjoind" "$SETJOIND_SOURCE"
-  install -m 0755 "${CARGO_TARGET_DIR:-$ROOT/server/target}/release/setjoin-server-shim" "$SERVER_SOURCE"
-  install -m 0755 "${CARGO_TARGET_DIR:-$ROOT/server/target}/release/setjoin-auth-shim" "$AUTH_SOURCE"
-elif { grep -aq 'SETJOIND_SHIM_V1' "$SERVER_SOURCE" 2>/dev/null ||
-       grep -aq 'SETJOIND_SHIM_V1' "$AUTH_SOURCE" 2>/dev/null; } &&
-     [ ! -x "$SETJOIND_SOURCE" ]; then
-  die "pre-staged Release N shim ($SERVER_SOURCE / $AUTH_SOURCE) requires executable $SETJOIND_SOURCE — refusing incomplete cohort."
 fi
-
+if [ -L "$INSTALL_DIR/current" ]; then
+  cmp -s "$RUNTIME_DIR/setjoind" "$SETJOIND_SOURCE" &&
+    cmp -s "$RUNTIME_DIR/mailctl" "$ROOT/server/mailctl" &&
+    diff -qr "$RUNTIME_DIR/webmail" "$ROOT/webmail/build" >/dev/null ||
+    die "reinstall requires the active release. Use a verified whole-release upgrade to replace it."
+fi
+if [ "$MEET_ENABLED" = true ]; then
 # setjoin-sfu (LiveKit) — pinned v1.13.5 release binary, sha256-verified
 # against the hard-coded checksums in lib-livekit.sh (Meet B1 Task 14 / spike
 # §6.1-§6.2). Re-run safe: skipped once the version stamp matches.
@@ -740,13 +675,9 @@ else
     fi
   fi
 fi
+fi
 
-# Meet B3 (Task 16): live captions (setjoin-asr-bot + setjoin-funasr) —
-# UNLIKE the SFU/Valkey/Egress trio above, this leg is OPTIONAL and NOT
-# provisioned by default: it downloads a ~840MB pinned model + pulls a
-# ~1GB pinned container image, for a feature that (like recording) ships
-# behind feature.meet_captions seeded OFF. --force does not re-prompt this
-# (it is not a secret); re-run with a different answer to change it.
+# Captions are optional even on installations with Meet enabled.
 # Hardcoded to match setjoin-funasr.service.template's own mount source
 # EXACTLY (that template does not parameterize it — the plan's own file
 # spec hardcodes it too) — deliberately NOT "$DATA_DIR/funasr-models": a
@@ -754,8 +685,9 @@ fi
 # unparameterized bind mount, downloading models to one path while the
 # container reads from another.
 FUNASR_MODELS_DIR="/var/lib/setjoin/funasr-models"
-MEET_CAPTIONS_ENABLED="$(get_env MEET_CAPTIONS_ENABLED)"; MEET_CAPTIONS_ENABLED="${MEET_CAPTIONS_ENABLED:-false}"
-ask MEET_CAPTIONS_ENABLED "Enable Meet live captions (setjoin-asr-bot + setjoin-funasr — downloads a pinned ASR model + container image; feature.meet_captions still separately gates actual use)?" "$MEET_CAPTIONS_ENABLED"
+if [ "$MEET_ENABLED" = true ]; then
+  ask MEET_CAPTIONS_ENABLED "Enable Meet live captions (additional pinned model and runtime)?" "$MEET_CAPTIONS_ENABLED"
+fi
 if [ "$MEET_CAPTIONS_ENABLED" = "true" ]; then
   case "$FUNASR_IMAGE" in
     ""|*CHANGEME*) die "FUNASR_IMAGE is unpinned (CHANGEME-pin-at-deploy sentinel) in lib-livekit.sh — refusing to enable Meet captions. Pin it first, or re-run and answer 'false' to this prompt (MEET_CAPTIONS_ENABLED=false)." ;;
@@ -851,12 +783,8 @@ fi
   cat > "$DB_CRED_FILE" <<ENV
 # setjoin privileged DB credential tier — generated $(date -u +%Y-%m-%dT%H:%M:%SZ) by deploy/scripts/install.sh.
 # Mode 0600 root:root below the root-owned $DB_CRED_DIR — NEVER merged back
-# into config.env (the runtime-account-readable config surface). Consumers:
-#   - EnvironmentFile= of setjoin.service (systemd parses EnvironmentFile
-#     manager-side, as root)
-#   - setjoin-auth.service never loads this file: render_auth_env copies only
-#     DB_WORKER_DSN into the root-only auth.env (#359b least privilege)
-#   - upgrade.sh's schema-apply DSN probe (owner keys preferred)
+# into config.env. Renderers copy only the worker DSN into the runtime
+# projections. Schema changes and reinstallation read owner credentials here.
 #   - install.sh re-runs (owner/worker DSN + password recovery)
 DB_WORKER_DSN=$RUNTIME_WORKER_DSN
 DB_OWNER_DSN=$DB_DSN
@@ -906,17 +834,18 @@ JSON
 )
 chmod 600 "$S3_IAM_FILE"
 info "S3 identity config: $S3_IAM_FILE (0600) — point the SeaweedFS container's -s3.config at it (SINGLE_NODE_SETUP.md step 3)."
-# Meet B1 (Task 14): the ONE secret, ONE generation step (spike §2 finding
-# 3) — this SAME value is rendered into BOTH config.env's LIVEKIT_API_SECRET
-# (below) and /etc/setjoin/livekit.yaml's keys.setjoin (render_livekit_yaml,
-# further down) in this single install run. Never prompted, never generated
-# twice. LIVEKIT_API_KEY is a constant key ID ("setjoin"), not a secret.
-gen_or_keep LIVEKIT_API_SECRET "openssl rand -hex 32"
-LIVEKIT_API_KEY="setjoin"
-LIVEKIT_URL="ws://127.0.0.1:7880"
-# Meet B2 (Task 9, law 3): ONE Valkey password, generated once, written into
-# valkey.conf, livekit.yaml's redis: block, AND egress.yaml in this same run.
-gen_or_keep VALKEY_PASSWORD "openssl rand -hex 32"
+MEET_BLOCK=""
+if [ "$MEET_ENABLED" = true ]; then
+  gen_or_keep LIVEKIT_API_SECRET "openssl rand -hex 32"
+  LIVEKIT_API_KEY="setjoin"
+  LIVEKIT_URL="ws://127.0.0.1:7880"
+  gen_or_keep VALKEY_PASSWORD "openssl rand -hex 32"
+  MEET_BLOCK="LIVEKIT_API_KEY=$LIVEKIT_API_KEY
+LIVEKIT_API_SECRET=$LIVEKIT_API_SECRET
+LIVEKIT_URL=$LIVEKIT_URL
+MEET_EGRESS_ENABLED=true
+VALKEY_PASSWORD=$VALKEY_PASSWORD"
+fi
 # Meet B3 (Task 18 pipeline-review finding 1, law 3): the asrbot control-API
 # bearer secret — ONE value, generated once, written into BOTH config.env's
 # ASR_TOKEN (below) and asrbot.env's ASR_TOKEN (render_asrbot_env, further
@@ -958,6 +887,7 @@ info "For a PUBLICLY-TRUSTED cert: terminate TLS/ACME at an edge proxy (Caddy or
 info "and export PEM files via deploy/scripts/export-edge-pem.sh into /etc/mail/tls"
 info "(see docs/guides/EDGE_TLS_ACME_MIGRATION.md), or drop a real cert at $TLS_CERT / $TLS_KEY."
 
+if [ "$MEET_ENABLED" = true ]; then
 # Self-signed trust for ON-BOX sidecars (Meet B1/B2): livekit-server delivers
 # every webhook to https://$HOSTNAME/api/meet/webhook and verifies the cert
 # against the SYSTEM trust store — an untrusted self-signed gateway cert
@@ -971,28 +901,21 @@ _iss="$(openssl x509 -in "$TLS_CERT" -noout -issuer 2>/dev/null)"
 _sub="$(openssl x509 -in "$TLS_CERT" -noout -subject 2>/dev/null)"
 if [ -n "$_sub" ] && [ "${_iss#issuer=}" = "${_sub#subject=}" ]; then
   if command -v update-ca-certificates >/dev/null 2>&1; then
-    install -m 0644 "$TLS_CERT" /usr/local/share/ca-certificates/setjoin-gateway.crt
+    install -m 0644 "$TLS_CERT" /usr/local/share/ca-certificates/setjoind.crt
     update-ca-certificates >/dev/null 2>&1 || true
     info "Self-signed gateway cert anchored in the system trust store (the SFU's webhook sender verifies against it)."
   elif command -v update-ca-trust >/dev/null 2>&1; then
-    install -m 0644 "$TLS_CERT" /etc/pki/ca-trust/source/anchors/setjoin-gateway.crt
+    install -m 0644 "$TLS_CERT" /etc/pki/ca-trust/source/anchors/setjoind.crt
     update-ca-trust extract >/dev/null 2>&1 || true
     info "Self-signed gateway cert anchored in the system trust store (the SFU's webhook sender verifies against it)."
   else
     info "WARN: no update-ca-certificates/update-ca-trust found — the SFU cannot verify the self-signed cert and Meet webhooks WILL fail (meetings never flip live) until the cert is trusted system-wide."
   fi
 fi
+fi
 
 # ── Federation (optional, Pillar C1 Task 9 — DM federation) ─────────────────
-# UNLIKE every sidecar above, cross-org s2s federation is a Go SERVICE INSIDE
-# mailserverd (federation.Service, cmd/mailserverd/main.go) — no systemd
-# unit, no container, no binary download. This leg's only job is optional
-# s2s cert material + config.env wiring. FEDERATION_ENABLED is NOT a runtime
-# config key (mailserverd's static gate is FEDERATION_LOCAL_DOMAIN/_CERT/
-# _KEY all non-empty, the meetCfg.Configured() precedent) — it is purely
-# this installer's own prompt-once/re-run-memory flag, the
-# MEET_CAPTIONS_ENABLED pattern. Off by default: a fresh install never grows
-# an s2s attack surface nobody asked for.
+# A configured peer listener belongs to setjoind. Peering remains gated.
 say "Federation (Pillar C1 DM federation, optional)"
 FEDERATION_ENABLED="$(get_env FEDERATION_ENABLED)"; FEDERATION_ENABLED="${FEDERATION_ENABLED:-false}"
 ask FEDERATION_ENABLED "Enable Pillar C1 DM federation (generates s2s cert material + wires config.env — feature.federation and the admin allow-list console still separately gate actual peering)?" "$FEDERATION_ENABLED"
@@ -1280,9 +1203,11 @@ DB_DIRECT_OWNER_DSN="$DB_DIRECT_DSN" DB_OWNER_DSN="$DB_DSN" \
   "$ROOT/server/mailctl" schema provision-roles --yes >/dev/null \
   || die "mailctl schema provision-roles failed — inspect role/grant posture and re-run."
 _preflight_rc=0
-DB_DIRECT_OWNER_DSN="$DB_DIRECT_DSN" DB_OWNER_DSN="$DB_DSN" \
+_preflight_owner_dsn="$DB_DSN"
+DB_DIRECT_OWNER_DSN="$DB_DIRECT_DSN" DB_OWNER_DSN="$_preflight_owner_dsn" \
   DB_DSN="$RUNTIME_DB_DSN" DB_WORKER_DSN="$RUNTIME_WORKER_DSN" \
   "$ROOT/server/mailctl" schema preflight || _preflight_rc=$?
+unset _preflight_owner_dsn
 if [ "$_preflight_rc" -ne 0 ]; then
   die "mailctl schema preflight failed (exit $_preflight_rc) — refusing to continue."
 fi
@@ -1301,7 +1226,7 @@ ALTER ROLE setjoin_worker WITH LOGIN PASSWORD '$WORKER_PW';
 SQL
 
 # The root-owned updater gets its own NOBYPASSRLS credential. It is never
-# written to config.env (which mailserverd reads); the updater receives only
+# written to config.env. The updater receives only
 # its fixed root-only credential-file path. Re-runs preserve the password.
 UPDATER_PW=""
 mkdir -p "$UPDATER_CONFIG_DIR"
@@ -1381,8 +1306,7 @@ fi
 chown root:setjoin "$CONTINUITY_SIGNING_KEY_FILE"
 chmod 0640 "$CONTINUITY_SIGNING_KEY_FILE"
 
-# Guest invitation links must use the externally reachable gateway origin, not
-# AUTHSERVER_URL (which is deliberately loopback-only). Seed the known public
+# Invitation links always use the external HTTPS origin.
 # hostname on first install and preserve any explicit operator override on
 # re-runs. Without this row Guest provisioning commits nothing and returns 500
 # at the invite-preparation boundary.
@@ -1419,20 +1343,18 @@ install -o root -g root -m 0755 \
 install -o root -g root -m 0644 \
   "$ROOT/deploy/generated/unit-catalog.sh" /usr/local/lib/setjoin/unit-catalog.sh
 install -m 0755 "$ROOT/server/mailctl" "$INSTALL_DIR/mailctl"
-install -m 0755 "$SERVER_SOURCE" "$INSTALL_DIR/setjoin-server"
-install -m 0755 "$AUTH_SOURCE" "$INSTALL_DIR/setjoin-auth"
-if [ -x "$SETJOIND_SOURCE" ]; then
-  # Keep setjoind root-owned so adopt-current-layout's trusted_owner check accepts it.
-  install -o root -g root -m 0755 "$SETJOIND_SOURCE" "$INSTALL_DIR/setjoind"
-fi
+install -o root -g root -m 0755 "$SETJOIND_SOURCE" "$INSTALL_DIR/setjoind"
 if [ "$MEET_CAPTIONS_ENABLED" = "true" ]; then
   mkdir -p "$INSTALL_DIR/bin"
   install -m 0755 "$ROOT/server/asrbotd" "$INSTALL_DIR/bin/asrbotd"
 fi
-if [ -d "$ROOT/webmail/build" ]; then
-  rm -rf "$INSTALL_DIR/webmail"; cp -r "$ROOT/webmail/build" "$INSTALL_DIR/webmail"
-else
-  info "WARN: webmail build not found ($ROOT/webmail/build) — build it with 'cd webmail && npm run build'."
+if [ ! -L "$INSTALL_DIR/current" ]; then
+  [ ! -L "$INSTALL_DIR/webmail" ] || die "webmail staging path must not be a symlink"
+  if [ -e "$INSTALL_DIR/webmail" ]; then
+    diff -qr "$INSTALL_DIR/webmail" "$ROOT/webmail/build" >/dev/null || die "webmail staging directory contains a different build"
+  else
+    cp -R "$ROOT/webmail/build" "$INSTALL_DIR/webmail"
+  fi
 fi
 
 # ASR block for config.env: ASR_URL is written ONLY when the (optional)
@@ -1466,7 +1388,7 @@ if [ "$FEDERATION_ENABLED" = "true" ]; then
 # setjoin Pillar C1 DM federation (feature.federation DB toggle, seeded OFF,
 # gates actual peering; the admin allow-list console gates per-peer — this
 # just wires the box to be ABLE to federate). FEDERATION_LOCAL_DOMAIN/_CERT/
-# _KEY are cmd/mailserverd/main.go's static gate: all three non-empty
+# _KEY gate the native federation listener. All three non-empty
 # constructs+starts federation.Service, absent means no Service at all.
 FEDERATION_LOCAL_DOMAIN=$FEDERATION_LOCAL_DOMAIN
 FEDERATION_LISTEN_ADDR=$FEDERATION_LISTEN_ADDR
@@ -1504,27 +1426,22 @@ case "$USE_EXTERNAL_IP" in
   *) die "USE_EXTERNAL_IP must be true or false (got '$USE_EXTERNAL_IP')." ;;
 esac
 
-# Transfer shared backup effects to Rust; preserve every other worker switch.
-GO_WORKERS_OFF="${GO_WORKERS_OFF:-$(get_env GO_WORKERS_OFF)}"
-case ",$GO_WORKERS_OFF," in
-  *,backup-engine,*) ;;
-  *) GO_WORKERS_OFF="${GO_WORKERS_OFF:+$GO_WORKERS_OFF,}backup-engine" ;;
-esac
-
-# Federation listener/dialers swap whole; residue reaps independently of the product gate.
-for _fed_worker in federation-service federation-residue-reap; do
-  case ",$GO_WORKERS_OFF," in
-    *,"$_fed_worker",*) ;;
-    *) GO_WORKERS_OFF="${GO_WORKERS_OFF:+$GO_WORKERS_OFF,}$_fed_worker" ;;
-  esac
-done
+# The federation reaper runs independently of the peering gate.
 RUST_WORKERS_ON="${RUST_WORKERS_ON:-$(get_env RUST_WORKERS_ON)}"
 case ",$RUST_WORKERS_ON," in
   *,federation-residue-reap,*) ;;
   *) RUST_WORKERS_ON="${RUST_WORKERS_ON:+$RUST_WORKERS_ON,}federation-residue-reap" ;;
 esac
 
-check_no_retired_acme_config "$CONFIG_ENV" || die "retired built-in ACME configuration detected (see error above)"
+# Preserve configured loopback and trusted-proxy settings on reinstall.
+GATEWAY_LISTEN="${GATEWAY_LISTEN:-$(get_env GATEWAY_LISTEN)}"
+GATEWAY_LISTEN="${GATEWAY_LISTEN:-$(get_env_from "$SETJOIND_ENV" GATEWAY_LISTEN)}"
+GATEWAY_LISTEN="${GATEWAY_LISTEN:-127.0.0.1:8090}"
+GATEWAY_TRUSTED_PROXIES="${GATEWAY_TRUSTED_PROXIES:-$(get_env GATEWAY_TRUSTED_PROXIES)}"
+GATEWAY_TRUSTED_PROXIES="${GATEWAY_TRUSTED_PROXIES:-$(get_env_from "$SETJOIND_ENV" GATEWAY_TRUSTED_PROXIES)}"
+GATEWAY_TRUSTED_PROXIES="${GATEWAY_TRUSTED_PROXIES:-127.0.0.1}"
+GATEWAY_HTTPS_LISTEN="${GATEWAY_HTTPS_LISTEN:-$(get_env GATEWAY_HTTPS_LISTEN)}"
+GATEWAY_HTTPS_LISTEN="${GATEWAY_HTTPS_LISTEN:-$LISTEN_ADDR}"
 _TLS_PRESERVED=$(tls_front_preserve_settings "$CONFIG_ENV") || die "invalid managed TLS setting"
 _INSTALL_UMASK="$(umask)"
 umask 077
@@ -1534,16 +1451,14 @@ cat > "$CONFIG_ENV" <<ENV
 # the privileged DB tiers live separately in $DB_CRED_FILE (0600 root:root).
 HOSTNAME=$HOSTNAME
 LISTEN_ADDR=$LISTEN_ADDR
+GATEWAY_LISTEN=$GATEWAY_LISTEN
+GATEWAY_TRUSTED_PROXIES=$GATEWAY_TRUSTED_PROXIES
 TLS_CERT=$TLS_CERT
 TLS_KEY=$TLS_KEY
-# Rust front door (#264, ARCH-027 shape): clients reach setjoin-gateway through
-# native HTTPS socket; Go retains the existing plain upstream on :80 for
-# unported shapes (restrict tcp/80 to this host) and trusts the gateway's
-# address for X-Forwarded-*. Rollback restores the complete previous release.
-HTTP_MODE=proxy
+
 TRUSTED_PROXY_IP=127.0.0.1
 SETJOIN_CONTROL_SOCKET=/run/setjoin/control.sock
-GO_WORKERS_OFF=$GO_WORKERS_OFF
+
 RUST_WORKERS_ON=$RUST_WORKERS_ON
 
 $DSN_BLOCK
@@ -1551,10 +1466,6 @@ DB_MAX_CONNS=10
 DB_ENCRYPTION_KEY=$DB_ENCRYPTION_KEY
 CRYPTO_ALGORITHM_PROFILE=standard
 
-# Gateway → auth server upstream (explicit: must match setjoin-auth's listen
-# address in $AUTH_ENV — the compiled default happens to agree today, but a
-# fresh install must never depend on that).
-AUTHSERVER_URL=$AUTHSERVER_URL
 
 S3_ENDPOINT=$S3_ENDPOINT
 S3_ACCESS_KEY=$S3_ACCESS_KEY
@@ -1569,7 +1480,7 @@ JWT_ISSUER=mailserver
 JWT_EXPIRY=1h
 INTERNAL_API_KEY=$INTERNAL_API_KEY
 
-# One-time setup token (owner decision A3) — mailserverd requires it (as the
+# One-time setup token (owner decision A3) — setjoind requires it (as the
 # X-Setup-Token header) on every setup call to the local control socket.
 SETJOIN_SETUP_TOKEN=$SETJOIN_SETUP_TOKEN
 
@@ -1577,29 +1488,17 @@ WEBAUTHN_RP_ID=$HOSTNAME
 WEBAUTHN_RP_NAME=setjoin
 WEBAUTHN_RP_ORIGIN=https://$HOSTNAME
 
-# setjoin Meet B1 (feature.meet ships seeded OFF — this just wires the
-# sidecar; flip the toggle per-org when ready). The SAME LIVEKIT_API_SECRET
-# is rendered into /etc/setjoin/livekit.yaml's keys.setjoin in this same
-# install run (Meet B1 Task 14, spike §2 finding 3 — never two prompts).
-LIVEKIT_API_KEY=$LIVEKIT_API_KEY
-LIVEKIT_API_SECRET=$LIVEKIT_API_SECRET
-LIVEKIT_URL=$LIVEKIT_URL
+MEET_ENABLED=$MEET_ENABLED
+$MEET_BLOCK
 RTC_PORT_START=$RTC_PORT_START
 RTC_PORT_END=$RTC_PORT_END
 USE_EXTERNAL_IP=$USE_EXTERNAL_IP
 
-# setjoin Meet B2 (recording — Egress + the Valkey message bus). Provisioned
-# unconditionally alongside the SFU (feature.meet_recording itself ships
-# seeded OFF, gating only the start route). VALKEY_PASSWORD is the SAME
-# value law 3 also writes into /etc/setjoin/valkey.conf and
-# /etc/setjoin/egress.yaml, and into livekit.yaml's redis: block, in this
-# same run.
-MEET_EGRESS_ENABLED=true
-VALKEY_PASSWORD=$VALKEY_PASSWORD
+
 $ASR_BLOCK
 $FEDERATION_BLOCK
 
-# Re-run memory only (not read by mailserverd/authserverd) — lets a re-run's
+# Installer-only settings let a re-run's
 # \`ask MEET_CAPTIONS_ENABLED\`/\`ask FEDERATION_ENABLED\` default to the
 # prior answer instead of re-prompting "false" every time.
 MEET_CAPTIONS_ENABLED=$MEET_CAPTIONS_ENABLED
@@ -1613,32 +1512,17 @@ SETJOIN_ADMIN_EMAIL=$ADMIN_EMAIL
 ENV
 chmod 600 "$CONFIG_ENV"
 
-# auth.env — read by setjoin-auth.service (Rust) AFTER config.env. Root-only
-# 0600 (systemd reads it manager-side): carries LISTEN_ADDR, empty TLS_*,
-# TRUSTED_PROXY_IP=127.0.0.1, and DB_WORKER_DSN without exposing owner tiers
-# (#359b least privilege). Built in a fresh 0600 temp file and renamed into place.
-render_auth_env "$AUTH_ENV" "$CONFIG_ENV" "$DB_CRED_FILE" \
-  || die "failed to render $AUTH_ENV — see the error above."
-
-# gateway.env — the Rust front door's own settings (no secrets): Go's internal
-# plain listener as its upstream, authserverd for /auth/*, and the local TLS
-# terminator as its only trusted proxy. Re-runs keep an operator's listener
-# and trusted-proxy choices.
-GATEWAY_LISTEN="${GATEWAY_LISTEN:-$(get_env_from "$GATEWAY_ENV" GATEWAY_LISTEN)}"
-GATEWAY_LISTEN="${GATEWAY_LISTEN:-127.0.0.1:8090}"
-GATEWAY_TRUSTED_PROXIES="${GATEWAY_TRUSTED_PROXIES:-$(get_env_from "$GATEWAY_ENV" GATEWAY_TRUSTED_PROXIES)}"
-GATEWAY_TRUSTED_PROXIES="${GATEWAY_TRUSTED_PROXIES:-127.0.0.1}"
 printf '%s\n' "$_TLS_PRESERVED" >> "$CONFIG_ENV"
 unset _TLS_PRESERVED
 configure_tls_front "$CONFIG_ENV" || die "failed to transfer native TLS ownership"
-configure_imap_front "$CONFIG_ENV" || die "failed to transfer native IMAP ownership"
+render_setjoind_auth_env "$SETJOIND_AUTH_ENV" "$CONFIG_ENV" "$DB_CRED_FILE" || die "private settings projection failed"
 configure_smtp_front "$CONFIG_ENV" || die "failed to transfer native SMTP ownership"
 render_tls_front_env "$TLS_ENV" "$CONFIG_ENV" || die "failed to render TLS settings"
 chown root:setjoin "$TLS_ENV"
 _tls_cache=$(tls_import_cache_dir "$CONFIG_ENV")
 validate_tls_cache_target "$_tls_cache" || die "invalid TLS cache directory: $_tls_cache"
 ensure_tls_cache_dir "$_tls_cache" || die "failed to prepare TLS cache directory: $_tls_cache"
-render_gateway_env "$GATEWAY_ENV" || die "failed to render $GATEWAY_ENV — see the error above."
+render_setjoind_env "$SETJOIND_ENV" || die "failed to render $SETJOIND_ENV — see the error above."
 render_federation_env "$FEDERATION_ENV" "$CONFIG_ENV" "$DB_CRED_FILE" \
   || die "failed to render $FEDERATION_ENV — see the error above."
 chown root:setjoin "$FEDERATION_ENV"
@@ -1649,6 +1533,7 @@ render_smtp_env "$SMTP_ENV" "$CONFIG_ENV" "$DB_CRED_FILE" \
   || die "failed to render $SMTP_ENV — see the error above."
 chown root:setjoin "$SMTP_ENV"
 
+if [ "$MEET_ENABLED" = true ]; then
 # livekit.yaml — the SFU's own config file (Meet B1 Task 14). Rendered from
 # the same LIVEKIT_API_SECRET just written into $CONFIG_ENV above; TURN is
 # enabled only if a cert pair already exists at TURN_CERT/TURN_KEY (defaults
@@ -1674,6 +1559,7 @@ EGRESS_YAML="$CONFIG_DIR/egress.yaml"
 render_egress_yaml "$ROOT/deploy/egress.yaml.template" "$EGRESS_YAML" \
   || die "failed to render $EGRESS_YAML — see the error above."
 chmod 600 "$EGRESS_YAML"
+fi
 
 # asrbot.env — Meet B3 (Task 16), OPTIONAL leg only. LIVEKIT_URL is the SAME
 # value just written into $CONFIG_ENV above (the SFU URL every sidecar
@@ -1707,8 +1593,8 @@ chown root:root "$INSTALL_DIR"
 chown setjoin:setjoin "$DATA_DIR"
 chown -R setjoin:setjoin "$DATA_DIR"
 install -d -o setjoin -g setjoin -m 0750 /run/setjoin
-for managed_path in mailctl setjoin-auth setjoin-server webmail bin; do
-  [ ! -e "$INSTALL_DIR/$managed_path" ] || chown -R setjoin:setjoin "$INSTALL_DIR/$managed_path"
+for managed_path in mailctl setjoind webmail bin; do
+  [ ! -e "$INSTALL_DIR/$managed_path" ] || chown -R root:root "$INSTALL_DIR/$managed_path"
 done
 # CONFIG_DIR itself is the root-controlled ANCESTOR of the privileged DB
 # credential namespace (it defaults to /etc/setjoin — r3 binding). The
@@ -1727,12 +1613,12 @@ done
 # (0755/0750) and nothing more.
 chown root:root "$CONFIG_DIR"
 chmod 0755 "$CONFIG_DIR"
-# config.env and the other runtime-readable secret files stay with the runtime
-# account — only their containing directory changed hands.
-chown setjoin:setjoin "$CONFIG_ENV" "$LIVEKIT_YAML" "$VALKEY_CONF" "$BACKUP_SIGNING_KEY_FILE"
-# auth.env carries DB_WORKER_DSN: root-only 0600, read by systemd manager-side (#359b).
-chown root:root "$AUTH_ENV"
-chmod 600 "$AUTH_ENV"
+chown root:root "$CONFIG_ENV" "$SETJOIND_AUTH_ENV"
+chmod 0600 "$SETJOIND_AUTH_ENV"
+chown setjoin:setjoin "$BACKUP_SIGNING_KEY_FILE"
+if [ "$MEET_ENABLED" = true ]; then
+  chown setjoin:setjoin "$LIVEKIT_YAML" "$VALKEY_CONF"
+fi
 # The privileged credential namespace: directory 0750 root:setjoin (traverse/
 # list for the runtime group, no write — mirroring the updater credential
 # tree's root-only reasoning), file 0600 root:root (systemd parses
@@ -1778,23 +1664,24 @@ install_release_roots "$ROOT/server/release-roots.json" "$CONFIG_DIR/release-roo
 /usr/libexec/setjoin-updater adopt-current-layout \
   --trust-roots "$CONFIG_DIR/release-roots.json" \
   --install-root "$INSTALL_DIR" \
-  --config-file "$CONFIG_ENV" \
-  --quarantine-dir "$UPDATER_DATA_DIR/legacy-prev" >/dev/null \
-  || die "could not adopt the immutable release layout; a complete setjoin-server/setjoin-auth/mailctl/webmail cohort is required."
-[ -x "$RUNTIME_DIR/setjoin-server" ] || die "the active release ($RUNTIME_DIR) has no setjoin-server; stage a release with setjoin-server before starting setjoin-gateway.service."
-[ -x "$RUNTIME_DIR/setjoin-auth" ] || die "the active release ($RUNTIME_DIR) has no setjoin-auth; stage a release with setjoin-auth before switching setjoin-auth.service."
+  --config-file "$CONFIG_ENV" >/dev/null \
+  || die "failed to adopt setjoind, mailctl and webmail as one immutable release"
+check_setjoind_layout /etc/systemd/system "$INSTALL_DIR" || die "incomplete active release"
+[ -x "$RUNTIME_DIR/setjoind" ] || die "no active setjoind"
 # Repair installations created by the short-lived U2 preview whose restrictive
 # config umask made this root 0700. Release cohorts remain immutable 0555; only
 # the namespace root is traversable by the setjoin runtime account.
 chmod 0755 "$INSTALL_DIR/releases"
 info "Immutable runtime layout ready at $RUNTIME_DIR."
-chown -R setjoin:setjoin "$CERT_DIR" "$CONFIG_DIR/certs"
+chown -R setjoin:setjoin "$CERT_DIR"
+if [ "$MEET_ENABLED" = true ]; then chown -R setjoin:setjoin "$CONFIG_DIR/certs"; fi
 if [ "$MEET_CAPTIONS_ENABLED" = "true" ]; then
   chown setjoin:setjoin "$ASRBOT_ENV"
 fi
 if [ "$FEDERATION_ENABLED" = "true" ]; then
   chown -R setjoin:setjoin "$FEDERATION_DIR"
 fi
+if [ "$MEET_ENABLED" = true ]; then
 # egress.yaml is read INSIDE the pinned egress container, which runs as
 # uid 1001 gid 0 (USER egress) — setjoin:setjoin 0600 is unreadable there and
 # the unit exits at boot ("open /etc/egress.yaml: permission denied"; running
@@ -1804,39 +1691,21 @@ fi
 # Live-proven on the B2 linux-ci-host gate run (2026-07-16).
 chown root:0 "$EGRESS_YAML"
 chmod 640 "$EGRESS_YAML"
-info "Wrote $CONFIG_ENV + $AUTH_ENV + $LIVEKIT_YAML + $VALKEY_CONF (0600) + $EGRESS_YAML (0640 root:0 — container-readable) and installed binaries to $INSTALL_DIR."
-
-# ── 7. systemd units (valkey + sfu + egress + auth + gateway + updater) ─────
-# Six base services: setjoin-valkey (the bus) and setjoin-sfu (the LiveKit SFU)
-# come up first, then setjoin-egress (recording, Wants=setjoin-valkey), then
-# setjoin-auth (authserverd), then setjoin — the gateway proxies every
-# /auth/* route to authserverd (the 2026-07-06 real deploy 502'd every login
-# without that ordering) and /rtc to the SFU (Meet B1 Task 14).
+fi
+info "Installed immutable release at $RUNTIME_DIR."
 say "systemd"
-# Arch review #A11: all seven units now render off the SAME tested
-# {{TOKEN}} seam (deploy/scripts/lib-livekit.sh) — the bespoke
-# `sed` rewrites this block used to run against the 4 static units (0
-# tests, fail-OPEN on a stale pattern) and the asr-bot render-then-sed
-# two-pass hybrid are both gone. The compiled unit catalog is sourced near the
-# top of this script (the privileged-DSN migration re-renders units before
-# this step); render_runtime_units owns the loop, and this step adds the
-# daemon-reload/enable/start actions on top of a fresh render.
 if command -v systemctl >/dev/null 2>&1; then
   render_runtime_units
   systemctl daemon-reload
-  if [ "$FEDERATION_ENABLED" = true ]; then
-    systemctl enable setjoin-federation.socket
-  fi
-  for _tls_socket in setjoin-https.socket setjoin-imap.socket setjoin-imaps.socket setjoin-smtp.socket setjoin-smtps.socket setjoin-submission.socket; do
-    if [ -f "/etc/systemd/system/$_tls_socket" ]; then systemctl enable "$_tls_socket"; fi
+  for _socket in "${SETJOIN_SOCKETS[@]}"; do
+    if [ -f "/etc/systemd/system/$_socket" ]; then systemctl enable "$_socket"; fi
   done
-  systemctl enable "${SETJOIN_DEFAULT_ENABLE[@]}" >/dev/null 2>&1 || true
+  for _service in "${SETJOIN_OPTIONAL_START_ORDER[@]}"; do
+    if [ -f "/etc/systemd/system/$_service.service" ]; then systemctl enable "$_service"; fi
+  done
+  systemctl enable "${SETJOIN_DEFAULT_ENABLE[@]}"
   /usr/local/sbin/setjoinctl restart
-  info "Services 'setjoin-valkey', 'setjoin-sfu', 'setjoin-egress', 'setjoin-auth', 'setjoin-gateway' (setjoin-server), and the gated 'setjoin-updater' observer enabled and (re)started."
-  if [ "$MEET_CAPTIONS_ENABLED" = "true" ]; then
-    systemctl enable "${SETJOIN_OPTIONAL_START_ORDER[@]}" >/dev/null 2>&1 || true
-    info "Services 'setjoin-funasr' and 'setjoin-asr-bot' enabled and (re)started."
-  fi
+if [ "$MEET_ENABLED" = true ]; then
   # A mis-keyed/dead SFU must fail the INSTALL, not the first meeting (spike
   # §6.8) — checked before the gateway's own health check further down.
   sfu_ok=0
@@ -1870,6 +1739,7 @@ if command -v systemctl >/dev/null 2>&1; then
   done
   [ "$egress_ok" = "1" ] || die "setjoin-egress container is not running — check: journalctl -u setjoin-egress -n 50 && $CONTAINER_BIN ps -a"
   info "Meet Egress container healthy ($CONTAINER_BIN ps: setjoin-egress running)."
+fi
   # A transient `systemctl restart` success is not evidence that the no-listener
   # updater observer survived startup. Require one stable PID across a bounded
   # interval; this catches credential/path and sandbox failures before install
@@ -1908,50 +1778,13 @@ if command -v systemctl >/dev/null 2>&1; then
     [ "$asrbot_ok" = "1" ] || die "setjoin-asr-bot did not answer http://127.0.0.1:7890/healthz — check: journalctl -u setjoin-asr-bot -n 50"
     info "Captions bot healthy at http://127.0.0.1:7890/healthz (loopback-only)."
   fi
-  # Auth answers /health on loopback before we let the gateway steps proceed —
-  # a dead auth process here means every login will 502, so fail LOUD now.
-  auth_ok=0
-  for _ in $(seq 1 15); do
-    curl -sf --max-time 3 "http://$AUTH_LISTEN/health" >/dev/null 2>&1 && { auth_ok=1; break; }
-    sleep 2
-  done
-  [ "$auth_ok" = "1" ] || die "auth server did not answer http://$AUTH_LISTEN/health — check: journalctl -u setjoin-auth -n 50"
-  info "Auth server healthy at http://$AUTH_LISTEN/health"
-  # Front door ON (#264): the socket-activated gateway must answer its own
-  # liveness probe before the install reports success.
-  gateway_ok=0
-  for _ in $(seq 1 15); do
-    [ "$(curl -sf --max-time 3 "http://$GATEWAY_LISTEN/_gateway/healthz" 2>/dev/null)" = ok ] && { gateway_ok=1; break; }
-    sleep 2
-  done
-  [ "$gateway_ok" = "1" ] || die "setjoin-gateway did not answer http://$GATEWAY_LISTEN/_gateway/healthz — check: journalctl -u setjoin-gateway -n 50"
-  if tls_front_enabled "$CONFIG_ENV"; then
-    _tls_probe=$(tls_front_probe_url "$CONFIG_ENV")
-    curl -skf --max-time 5 "$_tls_probe" >/dev/null || die "native HTTPS front door did not answer $_tls_probe"
-  fi
-  info "Rust front door healthy (native HTTPS and loopback HTTP)."
+  verify_setjoind_readiness "$CONFIG_ENV" "$GATEWAY_LISTEN" || die "setjoind readiness or JWKS failed"
+  info "Unified HTTP and auth ready."
 else
-  info "systemd not available — start manually (valkey + SFU + egress + auth first):"
-  info "  sudo -u setjoin valkey-server $CONFIG_DIR/valkey.conf"
-  info "  sudo -u setjoin $INSTALL_DIR/bin/livekit-server --config $LIVEKIT_YAML"
-  info "  sudo $CONTAINER_BIN run --rm --name setjoin-egress --network=host --cap-add=SYS_ADMIN -v $EGRESS_YAML:/etc/egress.yaml:ro -e EGRESS_CONFIG_FILE=/etc/egress.yaml ${EGRESS_IMAGE_REF:-$EGRESS_IMAGE}"
-  if [ "$MEET_CAPTIONS_ENABLED" = "true" ]; then
-    # Direct-exec, NOT `bash run_server_2pass.sh` — the wrapper backgrounds
-    # the server and exits, killing the container (B3 live gate 2026-07-16);
-    # keep this in lockstep with setjoin-funasr.service.template's ExecStart.
-    info "  sudo $CONTAINER_BIN run --rm --name setjoin-funasr -p 127.0.0.1:10096:10095 -v $FUNASR_MODELS_DIR:/workspace/models:ro -e GLOG_minloglevel=2 ${FUNASR_IMAGE_REF:-$FUNASR_IMAGE} bash -c 'exec /workspace/FunASR/runtime/websocket/build/bin/funasr-wss-server-2pass --download-model-dir /workspace/models --model-dir damo/speech_paraformer-large-vad-punc_asr_nat-zh-cn-16k-common-vocab8404-onnx --online-model-dir damo/speech_paraformer-large_asr_nat-zh-cn-16k-common-vocab8404-online-onnx --vad-dir damo/speech_fsmn_vad_zh-cn-16k-common-vocab8404-onnx --punc-dir damo/punc_ct-transformer_zh-cn-common-vocab272727-onnx --itn-dir thuduj12/fst_itn_zh --lm-dir \"\" --decoder-thread-num \$(nproc) --io-thread-num 1 --model-thread-num 1 --port 10095 --certfile \"\" --keyfile \"\" --hotword /workspace/FunASR/runtime/websocket/hotwords.txt'"
-    info "  sudo -u setjoin bash -c 'set -a; . $CONFIG_DIR/asrbot.env; exec $INSTALL_DIR/bin/asrbotd'"
-  fi
-  # Secrets stay OUT of argv: `env $(grep -v '^#' file | xargs)` would put every
-  # config.env value into /proc/<pid>/cmdline — world-readable for the process
-  # lifetime, the exact exposure the argv-secrets rule (see the systemd section
-  # above, B3 Task 18 / REDISCLI_AUTH precedent) forbids. Sourcing the file with
-  # `set -a` passes the values through the environment, which the kernel scopes
-  # to the process owner (same as a systemd EnvironmentFile).
-  info "  sudo bash -c 'set -a; . $CONFIG_ENV; . $AUTH_ENV; exec setpriv --reuid=setjoin --regid=setjoin --init-groups $INSTALL_DIR/setjoin-auth'"
-  info "  sudo -u setjoin bash -c 'set -a; . $GATEWAY_ENV; exec $INSTALL_DIR/setjoin-server'"
+  die "systemd is required for socket activation"
 fi
 
+if [ "$MEET_ENABLED" = true ]; then
 # ── Firewall + TURN guidance (Meet B1 Task 14, spike §6.5-§6.7) ─────────────
 # 7880 (signal) is loopback-only by design and must never be opened. The rest
 # is a fallback ladder: direct UDP is best; ICE/TCP 7881 and TURN/UDP 3478
@@ -1967,6 +1800,7 @@ if grep -q '^  enabled: true' "$LIVEKIT_YAML" 2>/dev/null; then
 else
   info "TURN is DISABLED — no cert pair at $TURN_CERT / $TURN_KEY yet."
   info "For TURN, point DNS turn.$HOSTNAME at this host and drop a cert there (the gateway cert works if its SAN covers turn.$HOSTNAME), then re-run this installer."
+fi
 fi
 
 # ── 8. Provision the first admin through the local database authority ───────
@@ -1989,14 +1823,14 @@ fi
 
 # ── 9. Health check + summary ────────────────────────────────────────────────
 say "Health check"
-# Loopback base URL the installer probes (LISTEN_ADDR is like ":443").
-LOCAL_BASE="https://127.0.0.1${LISTEN_ADDR}"
-health_body="$(curl -sk --max-time 5 "$LOCAL_BASE/health" || true)"
+LOCAL_BASE="http://$GATEWAY_LISTEN"
+health_body="$(curl --noproxy '*' -sf --max-time 5 "$LOCAL_BASE/health" || true)"
 if printf '%s' "$health_body" | grep -q .; then
   info "Server healthy at $LOCAL_BASE/health"
 else
-  info "WARN: health check did not respond yet — check: journalctl -u setjoin-gateway -f"
+  info "WARN: health check did not respond yet — check: journalctl -u setjoind -f"
 fi
+if [ "$MEET_ENABLED" = true ]; then
 # Confirm the server actually picked up the LIVEKIT_* env (a wiring check,
 # not a feature-toggle check — feature.meet ships seeded OFF, so this only
 # proves the sidecar config took, not that it's in active use). Meet B1 Task
@@ -2004,13 +1838,13 @@ fi
 if printf '%s' "$health_body" | grep -q '"sfu"'; then
   info "Server /health reports the sfu component — LIVEKIT_* config was picked up."
 else
-  info "WARN: server /health has no 'sfu' component — restart if this persists: systemctl restart setjoin-gateway"
+  info "WARN: server /health has no 'sfu' component — restart if this persists: systemctl restart setjoind"
 fi
 # Meet B2: same wiring check for the egress component.
 if printf '%s' "$health_body" | grep -q '"egress"'; then
   info "Server /health reports the egress component — MEET_EGRESS_ENABLED config was picked up."
 else
-  info "WARN: server /health has no 'egress' component — restart if this persists: systemctl restart setjoin-gateway"
+  info "WARN: server /health has no 'egress' component — restart if this persists: systemctl restart setjoind"
 fi
 # Meet B3 (Task 16): same wiring check for the asr component, and ONLY when
 # this OPTIONAL leg was actually enabled — an unconditional check here would
@@ -2019,13 +1853,15 @@ if [ "$MEET_CAPTIONS_ENABLED" = "true" ]; then
   if printf '%s' "$health_body" | grep -q '"asr"'; then
     info "Server /health reports the asr component — ASR_URL config was picked up."
   else
-    info "WARN: server /health has no 'asr' component — restart if this persists: systemctl restart setjoin-gateway"
+    info "WARN: server /health has no 'asr' component — restart if this persists: systemctl restart setjoind"
   fi
 fi
+fi
 
-# Meet B3 (Task 16): the two captions summary lines, computed once here
-# (rather than an inline conditional command substitution inside the
-# heredoc below — plainer to read, same result either way).
+MEET_SUMMARY_LINE="  Meet sidecars disabled (MEET_ENABLED=false)."
+if [ "$MEET_ENABLED" = true ]; then
+  MEET_SUMMARY_LINE="  Meet SFU, bus and recording: systemctl status setjoin-sfu setjoin-valkey setjoin-egress"
+fi
 CAPTIONS_SUMMARY_LINE="  Meet Captions: not enabled (re-run and answer yes to the MEET_CAPTIONS_ENABLED prompt to add it)"
 CAPTIONS_LOG_LINES=""
 if [ "$MEET_CAPTIONS_ENABLED" = "true" ]; then
@@ -2035,7 +1871,7 @@ if [ "$MEET_CAPTIONS_ENABLED" = "true" ]; then
 fi
 
 # Pillar C1 Task 9: same one-line summary genre, no unit/log line — federation
-# runs inside the setjoin-gateway server process itself (journalctl -u setjoin-gateway
+# runs inside the setjoind server process itself (journalctl -u setjoind
 # already covers it).
 FEDERATION_SUMMARY_LINE="  Federation:  not enabled (re-run and answer yes to the FEDERATION_ENABLED prompt to add it)"
 if [ "$FEDERATION_ENABLED" = "true" ]; then
@@ -2058,30 +1894,18 @@ cat <<DONE
 
   Web UI:    https://$HOSTNAME/
   Setup:     local only — mailctl bootstrap-admin --email <address>
-  Setup token: $SETJOIN_SETUP_TOKEN
-             (one-time setup API token — stored in $CONFIG_ENV as
-              SETJOIN_SETUP_TOKEN; pass it as the X-Setup-Token header on
-              control-socket setup calls, e.g.:
-              curl --unix-socket /run/setjoin/control.sock \\
-                -H "X-Setup-Token: <token>" http://setjoin-control/setup/preflight …)
+  Setup token: stored in $CONFIG_ENV. Use X-Setup-Token on the local control socket only.
   Health:    https://$HOSTNAME/health
-  Front door: setjoin-server (unit setjoin-gateway.service) terminates HTTPS on :443;
-             loopback HTTP is $GATEWAY_LISTEN.
-             Settings: $GATEWAY_ENV and $TLS_ENV. Recovery restores a complete release.
+  Front door: setjoind.service and setjoind.socket (HTTP $GATEWAY_LISTEN).
+             Settings: $SETJOIND_ENV and $TLS_ENV. Recovery restores a complete release.
   Config:    $CONFIG_ENV   (mode 0600 — back this up; it holds your app-tier secrets)
   DB creds:  $DB_CRED_FILE (mode 0600 root:root — privileged DB tiers; back this up too)
   S3 IAM:    $S3_IAM_FILE (mode 0600 — the SeaweedFS -s3.config admin identity)
-  Meet SFU:  $LIVEKIT_YAML (mode 0600); systemctl status setjoin-sfu
-  Meet Bus:  $VALKEY_CONF (mode 0600); systemctl status setjoin-valkey
-  Meet Egress: $EGRESS_YAML (mode 0640 root:0 — the egress container reads it as uid 1001/gid 0); systemctl status setjoin-egress
+$MEET_SUMMARY_LINE
 $CAPTIONS_SUMMARY_LINE
 $FEDERATION_SUMMARY_LINE
 $PGPOOL_SUMMARY_LINE
-  Logs:      journalctl -u setjoin-gateway -f  (Rust server — setjoin-server)
-             journalctl -u setjoin-auth -f     (auth server — login/MFA/SSO)
-             journalctl -u setjoin-sfu -f      (Meet SFU — LiveKit)
-             journalctl -u setjoin-valkey -f   (Meet bus — SFU<->Egress)
-             journalctl -u setjoin-egress -f   (Meet Egress — recording)
+  Logs:      journalctl -u setjoind -f
 $CAPTIONS_LOG_LINES
   Users:     mailctl login https://$HOSTNAME  →  mailctl user create ...
 

@@ -1,4 +1,4 @@
-//! Operator recovery at the standalone process boundary. Journal formats remain distinct.
+//! Operator recovery at the standalone process boundary. Only the native journal is admissible.
 use crate::{files::*, host, journal::Journal, stage};
 use anyhow::{ensure, Result};
 use serde::Serialize;
@@ -64,7 +64,7 @@ async fn evidence(
 ) -> Result<PathBuf> {
     secure_dir(dir, 0o700)?;
     let mut units = BTreeMap::new();
-    for unit in host::evidence_units_in(Path::new("/etc/systemd/system")) {
+    for unit in ["setjoind", "setjoin-updater"] {
         let state = if let Ok(exe) = host::executable("systemctl") {
             match tokio::process::Command::new(exe)
                 .args(["is-active", unit])
@@ -368,13 +368,12 @@ async fn activate(
         } else {
             &s.current
         };
-        host::require_unit_binaries(&root.join("releases").join(target_release))?;
+        host::require_unit_binaries(&root.join("releases").join(target_release)).await?;
         host::stop().await?;
         if s.current == failed {
             stage::previous(root, &failed)?;
         }
-        host::start().await?;
-        host::readiness().await?;
+        host::restart_and_verify(root).await?;
         let after = status(root, &journal)?;
         let path = evidence(dir, "verified_previous", reason, force, &after).await?;
         if s.recovery_required {

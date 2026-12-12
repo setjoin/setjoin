@@ -1,5 +1,5 @@
 {
-  "go_source": "57ef845202c6ba93d2edf7224b1fae34f53c1cce",
+  "contract": "unified setjoind installation and native journal",
   "observed": {
     "status": {
       "current": "old",
@@ -19,9 +19,8 @@
         "database_reconciliation_required": false
       },
       "units": {
-        "setjoin-auth": "active",
-        "setjoin-gateway": "active",
-        "setjoin-updater": "active"
+        "setjoin-updater": "active",
+        "setjoind": "active"
       }
     }
   }

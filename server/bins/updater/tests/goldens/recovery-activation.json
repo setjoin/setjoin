@@ -1,5 +1,5 @@
 {
-  "go_source": "57ef845202c6ba93d2edf7224b1fae34f53c1cce",
+  "contract": "unified setjoind installation and native journal",
   "observed": {
     "current": "old",
     "previous": "new",
@@ -17,9 +17,8 @@
           "database_reconciliation_required": false
         },
         "units": {
-          "setjoin-auth": "active",
-          "setjoin-gateway": "active",
-          "setjoin-updater": "active"
+          "setjoin-updater": "active",
+          "setjoind": "active"
         }
       },
       {
@@ -35,21 +34,18 @@
           "database_reconciliation_required": false
         },
         "units": {
-          "setjoin-auth": "active",
-          "setjoin-gateway": "active",
-          "setjoin-updater": "active"
+          "setjoin-updater": "active",
+          "setjoind": "active"
         }
       }
     ],
     "host": [
-      "is-active setjoin-auth",
-      "is-active setjoin-gateway",
+      "is-active setjoind",
       "is-active setjoin-updater",
       "stop setjoin-updater",
-      "stop setjoin-gateway setjoin-auth",
-      "start setjoin-auth setjoin-gateway",
-      "is-active setjoin-auth",
-      "is-active setjoin-gateway",
+      "stop setjoind.service",
+      "restart setjoind.service",
+      "is-active setjoind",
       "is-active setjoin-updater",
       "start setjoin-updater"
     ]

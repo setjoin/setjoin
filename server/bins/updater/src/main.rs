@@ -5,7 +5,6 @@ mod files;
 mod host;
 mod install;
 mod journal;
-mod legacy;
 mod migration;
 mod mirrors;
 mod office;

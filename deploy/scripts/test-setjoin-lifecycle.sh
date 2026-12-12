@@ -18,16 +18,32 @@ esac
 EOF
 chmod 0755 "$tmp/bin/systemctl"
 
-base=(setjoin-valkey setjoin-sfu setjoin-egress setjoin-auth setjoin-gateway setjoin-updater)
+base=(setjoin-valkey setjoin-sfu setjoin-egress setjoind setjoin-updater)
 optional=(setjoin-funasr setjoin-asr-bot)
 for unit in "${base[@]}" "${optional[@]}"; do
   : > "$tmp/systemd/$unit.service"
 done
-: > "$tmp/systemd/setjoin-gateway.socket"
-: > "$tmp/systemd/setjoin-federation.socket"
-: > "$tmp/systemd/setjoin-https.socket"
-: > "$tmp/systemd/setjoin-imap.socket"
-: > "$tmp/systemd/setjoin-imaps.socket"
+cat > "$tmp/systemd/setjoind.service" <<EOF
+[Unit]
+Requires=setjoind.socket
+ConditionPathExists=/opt/setjoin/current/setjoind
+[Service]
+Type=notify
+ExecStart=/opt/setjoin/current/setjoind --subsystems=all
+EOF
+for fd in http https imap imaps smtp smtps submission federation; do
+  socket="setjoin-$fd.socket"
+  if [ "$fd" = http ]; then socket=setjoind.socket; fi
+  cat > "$tmp/systemd/$socket" <<EOF
+[Unit]
+ConditionPathExists=/opt/setjoin/current/setjoind
+[Socket]
+Service=setjoind.service
+FileDescriptorName=$fd
+ListenStream=127.0.0.1:8090
+EOF
+done
+cp "$tmp/systemd"/setjoind.{service,socket} "$tmp/etc/"
 printf '{"version":1,"enabled":false}\n' > "$tmp/etc/execution.json"
 
 run_lifecycle() {
@@ -41,20 +57,45 @@ run_lifecycle() {
 }
 
 run_lifecycle start
-expected_start=$'start setjoin-valkey\nstart setjoin-sfu\nstart setjoin-egress\nstart setjoin-funasr\nstart setjoin-asr-bot\nstart setjoin-auth\nstart setjoin-gateway\nstart setjoin-updater'
+expected_start=$'start setjoin-valkey\nstart setjoin-sfu\nstart setjoin-egress\nstart setjoin-funasr\nstart setjoin-asr-bot\nstart setjoind\nstart setjoin-updater'
 [ "$(cat "$log")" = "$expected_start" ] || {
   echo "unexpected start order" >&2; cat "$log" >&2; exit 1;
 }
 
 : > "$log"
 run_lifecycle restart
-expected_stop=$'stop setjoin-updater\nstop setjoin-gateway\nstop setjoin-auth\nstop setjoin-asr-bot\nstop setjoin-funasr\nstop setjoin-egress\nstop setjoin-sfu\nstop setjoin-valkey'
-[ "$(sed -n '1,8p' "$log")" = "$expected_stop" ] || {
-  echo "unexpected stop order" >&2; cat "$log" >&2; exit 1;
-}
-[ "$(sed -n '9,16p' "$log")" = "$expected_start" ] || {
+expected_restart=$'stop setjoin-updater\nrestart setjoin-valkey\nrestart setjoin-sfu\nrestart setjoin-egress\nrestart setjoin-funasr\nrestart setjoin-asr-bot\nrestart setjoind\nstart setjoin-updater'
+[ "$(cat "$log")" = "$expected_restart" ] || {
   echo "unexpected restart order" >&2; cat "$log" >&2; exit 1;
 }
+
+for conflict in setjoin-auth.service setjoin-gateway.service setjoin.service setjoin-gateway.socket; do
+  : > "$log"
+  : > "$tmp/systemd/$conflict"
+  if run_lifecycle restart >/dev/null 2>&1; then echo "accepted $conflict" >&2; exit 1; fi
+  test ! -s "$log"
+  rm "$tmp/systemd/$conflict"
+done
+for bad in 'ExecStart=/old/server' 'Type=simple' 'EnvironmentFile=/etc/setjoin/config.env'; do
+  : > "$log"
+  cp "$tmp/systemd/setjoind.service" "$tmp/prior"
+  echo "$bad" >> "$tmp/systemd/setjoind.service"
+  if run_lifecycle restart >/dev/null 2>&1; then echo "accepted $bad" >&2; exit 1; fi
+  test ! -s "$log"
+  mv "$tmp/prior" "$tmp/systemd/setjoind.service"
+done
+cp "$tmp/systemd/setjoind.socket" "$tmp/prior"
+echo FileDescriptorName=auth >> "$tmp/systemd/setjoind.socket"
+if run_lifecycle start >/dev/null 2>&1; then echo "accepted duplicate socket FD" >&2; exit 1; fi
+test ! -s "$log"
+mv "$tmp/prior" "$tmp/systemd/setjoind.socket"
+for missing in setjoind.service setjoin-updater.service setjoind.socket; do
+  : > "$log"
+  mv "$tmp/systemd/$missing" "$tmp/$missing"
+  if run_lifecycle restart >/dev/null 2>&1; then echo "accepted missing $missing" >&2; exit 1; fi
+  test ! -s "$log"
+  mv "$tmp/$missing" "$tmp/systemd/$missing"
+done
 
 printf '{"version":1,"enabled":true}\n' > "$tmp/etc/execution.json"
 if run_lifecycle stop >/dev/null 2>&1; then
@@ -66,16 +107,16 @@ run_lifecycle stop --allow-updater-stop >/dev/null
 # A stopped front door must not be reactivated by its still-listening socket.
 : > "$log"
 run_lifecycle stop --allow-updater-stop >/dev/null
-for socket in setjoin-https.socket setjoin-imap.socket setjoin-imaps.socket; do
+for socket in setjoin-smtp.socket setjoin-smtps.socket setjoin-submission.socket setjoin-https.socket setjoin-imap.socket setjoin-imaps.socket; do
   grep -qx "stop $socket" "$log" || { echo "stop retained $socket" >&2; exit 1; }
-  [ "$(grep -n "^stop $socket$" "$log" | cut -d: -f1)" -lt "$(grep -n '^stop setjoin-gateway$' "$log" | cut -d: -f1)" ] || exit 1
+  [ "$(grep -n "^stop $socket$" "$log" | cut -d: -f1)" -lt "$(grep -n '^stop setjoind$' "$log" | cut -d: -f1)" ] || exit 1
 done
 grep -qx 'stop setjoin-federation.socket' "$log" || { echo 'stop retained federation socket' >&2; exit 1; }
-grep -qx 'stop setjoin-gateway.socket' "$log" || {
+grep -qx 'stop setjoind.socket' "$log" || {
   echo "stop retained the activating front-door socket" >&2; exit 1;
 }
-[ "$(grep -n '^stop setjoin-gateway.socket$' "$log" | cut -d: -f1)" -lt \
-  "$(grep -n '^stop setjoin-gateway$' "$log" | cut -d: -f1)" ] || {
+[ "$(grep -n '^stop setjoind.socket$' "$log" | cut -d: -f1)" -lt \
+  "$(grep -n '^stop setjoind$' "$log" | cut -d: -f1)" ] || {
   echo "front-door socket stopped after its service" >&2; exit 1;
 }
 
@@ -85,11 +126,13 @@ if run_lifecycle uninstall --allow-updater-stop >/dev/null 2>&1; then
 fi
 preserved="$tmp/data/mail-object"
 : > "$preserved"
+: > "$tmp/systemd/setjoin-valkey.socket"
 run_lifecycle uninstall --allow-updater-stop --confirm-preserve-data >/dev/null
+test -f "$tmp/systemd/setjoin-valkey.socket"
 [ -f "$preserved" ] || { echo "uninstall removed preserved data" >&2; exit 1; }
 [ ! -e "$tmp/systemd/setjoin-federation.socket" ] || { echo "uninstall retained federation socket" >&2; exit 1; }
-[ ! -e "$tmp/systemd/setjoin-gateway.socket" ] || { echo "uninstall retained the front-door socket" >&2; exit 1; }
-for socket in setjoin-https.socket setjoin-imap.socket setjoin-imaps.socket; do
+[ ! -e "$tmp/systemd/setjoind.socket" ] || { echo "uninstall retained the front-door socket" >&2; exit 1; }
+for socket in setjoin-smtp.socket setjoin-smtps.socket setjoin-submission.socket setjoin-https.socket setjoin-imap.socket setjoin-imaps.socket; do
   [ ! -e "$tmp/systemd/$socket" ] || { echo "uninstall retained $socket" >&2; exit 1; }
 done
 for unit in "${base[@]}" "${optional[@]}"; do
@@ -103,61 +146,10 @@ if run_lifecycle start >/dev/null 2>&1; then
   exit 1
 fi
 
-# Unified setjoind topology (#544): start/stop/restart/uninstall + mixed refusal.
-uni_base=(setjoin-valkey setjoin-sfu setjoin-egress setjoind setjoin-updater)
-for unit in "${uni_base[@]}"; do
-  : >"$tmp/systemd/$unit.service"
-done
-for sock in setjoin-gateway.socket setjoin-federation.socket setjoin-https.socket \
-  setjoin-imap.socket setjoin-imaps.socket \
-  setjoin-smtp.socket setjoin-smtps.socket setjoin-submission.socket; do
-  : >"$tmp/systemd/$sock"
-done
-
-# Mixed topology (setjoind.service + setjoin-gateway.service) MUST fail closed.
-: >"$tmp/systemd/setjoin-gateway.service"
-if run_lifecycle start >/dev/null 2>&1; then
-  echo "mixed topology was accepted by setjoinctl start" >&2
-  exit 1
-fi
-rm -f "$tmp/systemd/setjoin-gateway.service"
-
-: >"$log"
+# Without Meet, only the server and observer are required.
+cp "$tmp/etc"/setjoind.{service,socket} "$tmp/systemd/"
+: > "$tmp/systemd/setjoin-updater.service"
+: > "$log"
 run_lifecycle start
-expected_uni_start=$'start setjoin-valkey\nstart setjoin-sfu\nstart setjoin-egress\nstart setjoind\nstart setjoin-updater'
-[ "$(cat "$log")" = "$expected_uni_start" ] || {
-  echo "unexpected unified start order" >&2
-  cat "$log" >&2
-  exit 1
-}
-
-: >"$log"
-run_lifecycle stop --allow-updater-stop >/dev/null
-for sock in setjoin-gateway.socket setjoin-federation.socket setjoin-https.socket \
-  setjoin-imap.socket setjoin-imaps.socket \
-  setjoin-smtp.socket setjoin-smtps.socket setjoin-submission.socket; do
-  grep -qx "stop $sock" "$log" || {
-    echo "unified stop retained $sock" >&2
-    exit 1
-  }
-  [ "$(grep -n "^stop $sock$" "$log" | cut -d: -f1)" -lt "$(grep -n '^stop setjoind$' "$log" | cut -d: -f1)" ] || {
-    echo "unified stop closed $sock after setjoind" >&2
-    exit 1
-  }
-done
-
-run_lifecycle uninstall --allow-updater-stop --confirm-preserve-data >/dev/null
-for sock in setjoin-gateway.socket setjoin-federation.socket setjoin-https.socket \
-  setjoin-imap.socket setjoin-imaps.socket \
-  setjoin-smtp.socket setjoin-smtps.socket setjoin-submission.socket; do
-  [ ! -e "$tmp/systemd/$sock" ] || {
-    echo "unified uninstall retained $sock" >&2
-    exit 1
-  }
-done
-[ ! -e "$tmp/systemd/setjoind.service" ] || {
-  echo "unified uninstall retained setjoind.service" >&2
-  exit 1
-}
-
+[ "$(cat "$log")" = $'start setjoind\nstart setjoin-updater' ] || exit 1
 echo "setjoin lifecycle: PASS"

@@ -1,5 +1,5 @@
-//! Inactive-only Go → Rust journal and executable handover.
-use crate::{control::Connection, files::*, host, journal, legacy};
+//! Admit only idle native installations and atomically replace each fixed file.
+use crate::{control::Connection, files::*, host, journal};
 use anyhow::{ensure, Context, Result};
 use std::{
     collections::BTreeMap,
@@ -9,21 +9,42 @@ use std::{
     time::Duration,
 };
 
-fn local_inactive(state: &Path) -> Result<Option<legacy::Event>> {
-    if legacy::present(state)? {
-        ensure!(
-            !entry_exists(&state.join("rust-tip.json"))?
-                && !entry_exists(&state.join("rust-events.jsonl"))?,
-            "mixed Go/Rust journals; repair the interrupted handover before installation"
-        );
-        return legacy::inactive(state);
-    }
+fn inactive(state: &str) -> bool {
+    matches!(
+        state,
+        "verified" | "rolled_back" | "failed" | "cancelled" | "expired"
+    )
+}
+fn local_inactive(state: &Path) -> Result<Option<journal::Event>> {
     let journal = journal::Journal::inspect(state)?;
     if let Some(last) = journal.events.last() {
-        ensure!(legacy::inactive_state(&last.state) && journal.reconciled,
-            "update is in progress (Rust journal state={}, reconciliation required); finish or recover it before swapping", last.state);
+        ensure!(inactive(&last.state) && journal.reconciled,
+            "update is in progress (native journal state={}, reconciliation required); finish or recover it before swapping", last.state);
     }
-    Ok(None)
+    Ok(journal.events.into_iter().last())
+}
+
+async fn check_remote(c: &Connection, local: Option<&journal::Event>) -> Result<()> {
+    if let Some(remote) = c.latest().await? {
+        ensure!(
+            inactive(&remote.state),
+            "update is in progress (database state={}); finish or recover it before swapping",
+            remote.state
+        );
+        if let Some(local) = local {
+            ensure!(
+                remote.id == local.intent_id
+                    && remote.release_id == local.release_id
+                    && remote.manifest_digest == local.manifest_digest
+                    && remote.generation == local.generation
+                    && remote.state == local.state,
+                "journal and DB differ; reconcile before swapping"
+            );
+        }
+    } else {
+        ensure!(local.is_none(), "journal has no matching DB transaction");
+    }
+    Ok(())
 }
 fn option(f: &mut BTreeMap<String, String>, key: &str, default: &str) -> PathBuf {
     PathBuf::from(f.remove(key).unwrap_or_else(|| default.into()))
@@ -42,24 +63,6 @@ fn atomic_mode(path: &Path, raw: &[u8], mode: u32) -> Result<()> {
     }
     result
 }
-fn replace(path: &Path, raw: &[u8], mode: u32) -> Result<()> {
-    if path.try_exists()? {
-        let prior = read(path, 1 << 30, false)?;
-        if prior == raw {
-            return Ok(());
-        }
-        let previous = path.with_file_name(format!(
-            "{}.prev",
-            path.file_name().unwrap().to_string_lossy()
-        ));
-        atomic_mode(
-            &previous,
-            &prior,
-            fs::symlink_metadata(path)?.permissions().mode() & 0o777,
-        )?;
-    }
-    atomic_mode(path, raw, mode)
-}
 struct Replacement<'a> {
     path: PathBuf,
     raw: &'a [u8],
@@ -73,17 +76,6 @@ impl<'a> Replacement<'a> {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return Err(e.into()),
         };
-        let previous = path.with_file_name(format!(
-            "{}.prev",
-            path.file_name().unwrap().to_string_lossy()
-        ));
-        match fs::symlink_metadata(&previous) {
-            Ok(_) => {
-                read(&previous, 1 << 30, false)?;
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
-            Err(e) => return Err(e.into()),
-        }
         Ok(Self {
             path,
             raw,
@@ -99,7 +91,7 @@ impl<'a> Replacement<'a> {
             Ok(_) => {
                 ensure!(
                     read(&self.path, 1 << 30, false)? == self.raw,
-                    "partial installation changed unexpectedly; restore matching *.prev manually"
+                    "partial installation changed unexpectedly; restore the complete matching release"
                 );
                 fs::remove_file(&self.path)?;
                 sync_dir(self.path.parent().unwrap())?;
@@ -132,7 +124,7 @@ pub async fn execute(mut f: BTreeMap<String, String>) -> Result<()> {
     );
     let state = option(&mut f, "--state-dir", "/var/lib/setjoin-updater/journal");
     let lock = journal::local_lock(&state)?;
-    local_inactive(&state)?;
+    let local = local_inactive(&state)?;
     let binary = option(&mut f, "--binary", "");
     let libexec = option(&mut f, "--libexec-dir", "/usr/libexec");
     let units = option(&mut f, "--systemd-dir", "/etc/systemd/system");
@@ -172,64 +164,50 @@ pub async fn execute(mut f: BTreeMap<String, String>) -> Result<()> {
         &unit_raw,
         0o644,
     )?);
-    let mut replacements_started = false;
+    let mut replacements_started = 0;
     let mut db_guard = None;
     let was_active = installed.try_exists()? && active().await?;
     if was_active {
         host::fixed("systemctl", &["stop", "setjoin-updater"]).await?;
     }
     let result = async {
-        let legacy_last = local_inactive(&state)?;
-        // A first-ever install has neither an updater nor a control credential.
-        // Every re-run needs the restricted DB credential, even with an empty log.
-        let control = if installed.try_exists()? || dsn_path.try_exists()? || legacy_last.is_some() {
-            let c = Connection::connect(&credential(&dsn_path).context("cannot establish inactive DB state; updater credential required")?).await?;
+        // Require a restricted DB credential even for a re-run with an empty log.
+        if entry_exists(&installed)? || entry_exists(&dsn_path)? || local.is_some() {
+            let c = Connection::connect(
+                &credential(&dsn_path)
+                    .context("cannot establish inactive DB state; updater credential required")?,
+            )
+            .await?;
             c.lock().await?;
-            if let Some(remote) = c.latest().await? {
-                ensure!(legacy::inactive_state(&remote.state), "update is in progress (database state={}); finish or recover it before swapping journal formats", remote.state);
-                if let Some(local) = &legacy_last {
-                    ensure!(remote.id.to_string() == local.intent_id && remote.release_id == local.release_id
-                        && remote.manifest_digest == local.manifest_digest && remote.generation == local.state_generation
-                        && remote.state == local.state, "Go journal and DB differ; reconcile with the installed updater before swapping");
-                }
-            } else { ensure!(legacy_last.is_none(), "Go journal has no matching DB transaction"); }
-            Some(c)
-        } else { None };
-        db_guard = control; // Hold through replacement and any rollback.
-        if legacy::present(&state)? {
-            let archive = state.join("go-terminal");
-            secure_dir(&archive, 0o700)?;
-            for name in ["events.jsonl", "snapshot.json", "last-terminal.json"] {
-                let source = state.join(name);
-                if entry_exists(&source)? {
-                    let raw = read(&source, 64 << 20, true)?;
-                    let destination = archive.join(name);
-                    if destination.try_exists()? { ensure!(read(&destination, 64 << 20, true)? == raw, "prior Go archive differs"); }
-                    else { write_new(&destination, &raw, 0o600)?; }
-                }
-            }
-            sync_dir(&archive)?;
-            // Copy+fsync the complete archive before unlinking any old journal file.
-            for name in ["events.jsonl", "snapshot.json", "last-terminal.json"] {
-                if entry_exists(&state.join(name))? { fs::remove_file(state.join(name))?; }
-            }
-            sync_dir(&state)?;
+            check_remote(&c, local.as_ref()).await?;
+            db_guard = Some(c);
         }
-        replacements_started=true;
-        for r in &replacements { replace(&r.path,r.raw,r.mode)?; }
+        for (index, r) in replacements.iter().enumerate() {
+            if r.prior
+                .as_ref()
+                .is_some_and(|(bytes, mode)| bytes == r.raw && *mode == r.mode)
+            {
+                continue;
+            }
+            // Rename may succeed before a directory sync fails. Include this
+            // destination in rollback even when atomic_mode returns an error.
+            replacements_started = index + 1;
+            atomic_mode(&r.path, r.raw, r.mode)?;
+        }
         Ok::<_, anyhow::Error>(())
-    }.await;
+    }
+    .await;
     if let Err(cause) = &result {
-        if replacements_started {
+        if replacements_started > 0 {
             let mut errors = Vec::new();
-            for r in replacements.iter().rev() {
+            for r in replacements[..replacements_started].iter().rev() {
                 if let Err(e) = r.restore() {
                     errors.push(format!("{}: {e:#}", r.path.display()));
                 }
             }
             ensure!(
                 errors.is_empty(),
-                "installation failed: {}; restore matching *.prev manually; rollback errors: {}",
+                "installation failed: {}; restore the complete matching release; rollback errors: {}",
                 cause,
                 errors.join("; ")
             );
@@ -243,7 +221,7 @@ pub async fn execute(mut f: BTreeMap<String, String>) -> Result<()> {
             .context("restart updater after refused installation")?;
     }
     result?;
-    println!("Rust updater/recovery installed; prior executables and unit preserved as *.prev; updater remains stopped for installer restart");
+    println!("Rust updater/recovery installed; updater remains stopped for installer restart");
     Ok(())
 }
 
@@ -253,16 +231,14 @@ pub async fn check(mut f: BTreeMap<String, String>) -> Result<()> {
     ensure!(f.is_empty(), "unknown swap-check options");
     let _lock = journal::local_lock(&state)?;
     let last = local_inactive(&state)?;
-    if dsn.try_exists()?
-        || Path::new("/usr/libexec/setjoin-updater").try_exists()?
+    if entry_exists(&dsn)?
+        || entry_exists(Path::new("/usr/libexec/setjoin-updater"))?
         || last.is_some()
     {
         let c =
             Connection::connect(&credential(&dsn).context("cannot establish inactive DB state")?)
                 .await?;
-        if let Some(remote) = c.latest().await? {
-            ensure!(legacy::inactive_state(&remote.state), "update is in progress (database state={}); finish or recover it before swapping journal formats",remote.state);
-        }
+        check_remote(&c, last.as_ref()).await?;
     }
     println!("updater swap preflight: inactive");
     Ok(())

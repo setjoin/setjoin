@@ -49,8 +49,7 @@ FUNASR_UNIT_TMPL="$SCRIPT_DIR/../setjoin-funasr.service.template"
 ASRBOT_ENV_TMPL="$SCRIPT_DIR/../asrbot.env.template"
 # Arch review #A11: the 4 units that used to be bespoke-sed-rewritten by
 # install.sh, now on the same render seam as everything else above.
-GATEWAY_UNIT_TMPL="$SCRIPT_DIR/../setjoin-gateway.service.template"
-AUTHSERVER_UNIT_TMPL="$SCRIPT_DIR/../authserver.service.template"
+SERVER_UNIT_TMPL="$SCRIPT_DIR/../setjoind.service.template"
 SFU_UNIT_TMPL="$SCRIPT_DIR/../setjoin-sfu.service.template"
 VALKEY_UNIT_TMPL="$SCRIPT_DIR/../setjoin-valkey.service.template"
 INSTALL_SCRIPT="$SCRIPT_DIR/install.sh"
@@ -226,7 +225,7 @@ export VALKEY_PASSWORD="valkeypw0123456789abcdef0123456789abcdef0123456789abcdef
 # (the original form of this helper) silently under-covers a unit whose
 # [Unit] block has a long comment preamble before StartLimitBurst — found
 # by extending this script to mailserver.service.template/
-# authserver.service.template/setjoin-sfu.service.template (arch review
+# setjoind.service.template/setjoin-sfu.service.template (arch review
 # #A11), which all have longer [Unit] comment blocks than the -A10 window
 # covered; this section-bounded form is correct for any block length.
 unit_section() { # <file> <header>
@@ -370,82 +369,50 @@ else
   printf 'ok   - %s\n' "setjoin-asr-bot.service: no dead StartLimitBurst under [Service]"
 fi
 
-# ── Case 13: render_gateway_unit (Rust setjoin-server, unit setjoin-gateway.service) ──
+# ── Case 13: render_setjoind_unit (Rust setjoind, unit setjoind.service) ──
 export INSTALL_DIR="/opt/setjoin"
 export DATA_DIR="/var/lib/setjoin"
 export CONFIG_ENV="/etc/setjoin/config.env"
-export GATEWAY_ENV="/etc/setjoin/gateway.env"
-render_gateway_unit "$GATEWAY_UNIT_TMPL" "$WORK/setjoin-gateway.service"
-assert_contains "$WORK/setjoin-gateway.service" "ExecStart=/opt/setjoin/current/setjoin-server" "gateway unit runs Rust setjoin-server from immutable current"
-assert_contains "$WORK/setjoin-gateway.service" "ConditionPathExists=/opt/setjoin/current/setjoin-server" "gateway unit guards on setjoin-server"
-assert_contains "$WORK/setjoin-gateway.socket" "ConditionPathExists=/opt/setjoin/current/setjoin-server" "gateway socket guards on setjoin-server"
-assert_contains "$WORK/setjoin-gateway.service" "EnvironmentFile=/etc/setjoin/gateway.env" "gateway unit substitutes GATEWAY_ENV"
-if grep -Eq '^EnvironmentFile=.*(config\.env|db-credentials\.env)$' "$WORK/setjoin-gateway.service"; then
+export SETJOIND_AUTH_ENV=/etc/setjoin/setjoind-auth.env
+export SETJOIND_ENV="/etc/setjoin/setjoind.env"
+render_setjoind_unit "$SERVER_UNIT_TMPL" "$WORK/setjoind.service"
+assert_contains "$WORK/setjoind.service" "ExecStart=/opt/setjoin/current/setjoind --subsystems=all" "gateway unit runs Rust setjoind from immutable current"
+assert_contains "$WORK/setjoind.service" "ConditionPathExists=/opt/setjoin/current/setjoind" "gateway unit guards on setjoind"
+assert_contains "$WORK/setjoind.socket" "ConditionPathExists=/opt/setjoin/current/setjoind" "gateway socket guards on setjoind"
+assert_contains "$WORK/setjoind.service" "EnvironmentFile=/etc/setjoin/setjoind.env" "gateway unit substitutes SETJOIND_ENV"
+if grep -Eq '^EnvironmentFile=.*(config\.env|db-credentials\.env)$' "$WORK/setjoind.service"; then
   printf 'FAIL - %s\n' "gateway unit must never load broad config.env or db-credentials.env"
   fail=1
 else
   printf 'ok   - %s\n' "gateway unit never loads broad config.env or db-credentials.env"
 fi
-assert_not_contains "$WORK/setjoin-gateway.service" "setjoin.service" "gateway unit does not depend on retired Go setjoin.service"
-assert_contains "$WORK/setjoin-gateway.service" "User=setjoin" "gateway unit defaults USER to setjoin"
-assert_contains "$WORK/setjoin-gateway.service" "Group=setjoin" "gateway unit defaults GROUP to setjoin"
-assert_not_contains "$WORK/setjoin-gateway.service" "{{" "no leftover {{...}} placeholders (setjoin-gateway.service)"
-assert_unit_section_has_startlimit "$WORK/setjoin-gateway.service" "setjoin-gateway.service: StartLimit* lives in [Unit] (rendered)"
+assert_not_contains "$WORK/setjoind.service" "setjoin.service" "gateway unit does not depend on retired Go setjoin.service"
+assert_contains "$WORK/setjoind.service" "User=setjoin" "gateway unit defaults USER to setjoin"
+assert_contains "$WORK/setjoind.service" "Group=setjoin" "gateway unit defaults GROUP to setjoin"
+assert_not_contains "$WORK/setjoind.service" "{{" "no leftover {{...}} placeholders (setjoind.service)"
+assert_unit_section_has_startlimit "$WORK/setjoind.service" "setjoind.service: StartLimit* lives in [Unit] (rendered)"
 
-for _var in INSTALL_DIR GATEWAY_ENV; do
+for _var in INSTALL_DIR SETJOIND_ENV SETJOIND_AUTH_ENV CONFIG_ENV; do
   _saved="$(eval "echo \${$_var}")"
   unset "$_var"
-  if render_gateway_unit "$GATEWAY_UNIT_TMPL" "$WORK/should-not-exist-11-$_var.service" 2>"$WORK/err11-$_var.txt"; then
-    printf 'FAIL - %s\n' "render_gateway_unit must fail when $_var is unset"
+  if render_setjoind_unit "$SERVER_UNIT_TMPL" "$WORK/should-not-exist-11-$_var.service" 2>"$WORK/err11-$_var.txt"; then
+    printf 'FAIL - %s\n' "render_setjoind_unit must fail when $_var is unset"
     fail=1
   else
-    printf 'ok   - %s\n' "render_gateway_unit fails loud on missing $_var"
+    printf 'ok   - %s\n' "render_setjoind_unit fails loud on missing $_var"
   fi
   export "$_var=$_saved"
 done
 
-# ── Case 14: render_authserver_unit — Rust setjoin-auth (#359b) ──
-export AUTH_ENV="/etc/setjoin/auth.env"
-render_authserver_unit "$AUTHSERVER_UNIT_TMPL" "$WORK/authserver.service"
-assert_contains "$WORK/authserver.service" "WorkingDirectory=/opt/setjoin/current" "auth unit points at immutable current (WorkingDirectory)"
-assert_contains "$WORK/authserver.service" "ExecStart=/opt/setjoin/current/setjoin-auth" "auth unit runs the Rust setjoin-auth from immutable current"
-assert_contains "$WORK/authserver.service" "ReadWritePaths=/tmp" "auth unit cannot write the immutable release"
-assert_contains "$WORK/authserver.service" "EnvironmentFile=/etc/setjoin/config.env" "auth unit substitutes CONFIG_ENV"
-assert_contains "$WORK/authserver.service" "EnvironmentFile=/etc/setjoin/auth.env" "auth unit substitutes AUTH_ENV"
-assert_not_contains "$WORK/authserver.service" "db-credentials" "Rust auth unit never loads the privileged credential file"
-assert_not_contains "$WORK/authserver.service" "setjoin-authserverd" "Rust auth unit has zero Go authserverd chaining"
-assert_not_contains "$WORK/authserver.service" "AUTHSERVER_GO_UPSTREAM" "Rust auth unit has no Go upstream reference"
-assert_contains "$WORK/authserver.service" 'http://${LISTEN_ADDR}/health' "readiness checks setjoin-auth /health directly"
-assert_not_contains "$WORK/authserver.service" "auth/login" "readiness sends no credential request"
-assert_contains "$WORK/authserver.service" "User=setjoin" "auth unit defaults USER to setjoin"
-assert_contains "$WORK/authserver.service" "Group=setjoin" "auth unit defaults GROUP to setjoin"
-assert_not_contains "$WORK/authserver.service" "{{" "no leftover {{...}} placeholders (authserver.service)"
-assert_unit_section_has_startlimit "$WORK/authserver.service" "authserver.service: StartLimit* lives in [Unit] (rendered)"
-_cfg_line="$(grep -n '^EnvironmentFile=/etc/setjoin/config.env$' "$WORK/authserver.service" | cut -d: -f1)"
-_auth_line="$(grep -n '^EnvironmentFile=/etc/setjoin/auth.env$' "$WORK/authserver.service" | cut -d: -f1)"
-if [ -n "$_cfg_line" ] && [ -n "$_auth_line" ] && [ "$_cfg_line" -lt "$_auth_line" ]; then
-  printf 'ok   - %s\n' "auth unit: config.env < auth.env EnvironmentFile order (later wins)"
-else
-  printf 'FAIL - %s (cfg_line=%s auth_line=%s)\n' "auth unit: config.env < auth.env EnvironmentFile order" "$_cfg_line" "$_auth_line"
-  fail=1
-fi
-
-for _var in INSTALL_DIR CONFIG_ENV AUTH_ENV; do
-  _saved="$(eval "echo \${$_var}")"
-  unset "$_var"
-  if render_authserver_unit "$AUTHSERVER_UNIT_TMPL" "$WORK/should-not-exist-12-$_var.service" 2>"$WORK/err12-$_var.txt"; then
-    printf 'FAIL - %s\n' "render_authserver_unit must fail when $_var is unset"
-    fail=1
-  else
-    printf 'ok   - %s\n' "render_authserver_unit fails loud on missing $_var"
-  fi
-  export "$_var=$_saved"
-done
-
-# ── Case 14b: render_auth_env — root-0600 temp-renamed auth.env (#359b) ──
+# Case 14: Private projection and inherited auth configuration
+assert_contains "$WORK/setjoind.service" "WorkingDirectory=/opt/setjoin/current" "immutable working directory"
+assert_contains "$WORK/setjoind.service" "EnvironmentFile=/etc/setjoin/setjoind-auth.env" "private settings"
+assert_contains "$WORK/setjoind.service" "Environment=CONFIG_PATH=/etc/setjoin/setjoind-auth.env" "private bootstrap path"
+assert_not_contains "$WORK/setjoind.service" "db-credentials" "schema credentials excluded"
+assert_not_contains "$WORK/setjoind.service" "auth/login" "readiness sends no credential request"
 mkdir -p "$WORK/auth-env-test"
 cat > "$WORK/auth-env-test/config.env" <<'ENV'
-AUTHSERVER_URL=http://127.0.0.1:8443
+JWT_SECRET=fixture-auth-secret
 DB_DSN=postgres://setjoin_app:apppw@127.0.0.1:5432/mailserver
 ENV
 cat > "$WORK/auth-env-test/db-credentials.env" <<'ENV'
@@ -454,36 +421,34 @@ DB_OWNER_DSN=postgres://mail:ownerpw@127.0.0.1:5432/mailserver
 DB_DIRECT_OWNER_DSN=postgres://mail:ownerpw@127.0.0.1:5432/mailserver
 ENV
 chmod 0600 "$WORK/auth-env-test/db-credentials.env"
-AUTH_LISTEN="" AUTHSERVER_URL="" render_auth_env "$WORK/auth-env-test/auth.env" "$WORK/auth-env-test/config.env" "$WORK/auth-env-test/db-credentials.env"
-assert_contains "$WORK/auth-env-test/auth.env" "LISTEN_ADDR=127.0.0.1:8443" "auth.env sets LISTEN_ADDR from AUTHSERVER_URL"
-assert_contains "$WORK/auth-env-test/auth.env" "TLS_CERT=" "auth.env clears TLS_CERT"
-assert_contains "$WORK/auth-env-test/auth.env" "TLS_KEY=" "auth.env clears TLS_KEY"
-assert_contains "$WORK/auth-env-test/auth.env" "TRUSTED_PROXY_IP=127.0.0.1" "auth.env pins TRUSTED_PROXY_IP=127.0.0.1"
+render_setjoind_auth_env "$WORK/auth-env-test/auth.env" "$WORK/auth-env-test/config.env" "$WORK/auth-env-test/db-credentials.env"
+assert_not_contains "$WORK/auth-env-test/auth.env" "LISTEN_ADDR=" "no standalone auth listener"
+assert_contains "$WORK/auth-env-test/auth.env" "JWT_SECRET=fixture-auth-secret" "private signing settings"
 assert_contains "$WORK/auth-env-test/auth.env" "DB_WORKER_DSN=postgres://setjoin_worker:workerpw@127.0.0.1:5432/mailserver" "auth.env extracts DB_WORKER_DSN from split credential file"
 assert_not_contains "$WORK/auth-env-test/auth.env" "DB_OWNER_DSN" "auth.env never exposes DB_OWNER_DSN"
 assert_not_contains "$WORK/auth-env-test/auth.env" "DB_DIRECT_OWNER_DSN" "auth.env never exposes DB_DIRECT_OWNER_DSN"
 assert_not_contains "$WORK/auth-env-test/auth.env" "AUTHSERVER_GO_UPSTREAM" "auth.env never emits AUTHSERVER_GO_UPSTREAM"
-_auth_mode="$(stat -f %Lp "$WORK/auth-env-test/auth.env" 2>/dev/null || stat -c %a "$WORK/auth-env-test/auth.env")"
+_auth_mode="$(stat -c %a "$WORK/auth-env-test/auth.env")"
 if [ "$_auth_mode" = "600" ]; then
   printf 'ok   - %s\n' "auth.env mode is 0600"
 else
   printf 'FAIL - %s (got %s)\n' "auth.env mode is 0600" "$_auth_mode"
   fail=1
 fi
-for _bad_listen in "localhost:8443" "[::1]:8443" "0.0.0.0:8443"; do
-  if AUTH_LISTEN="$_bad_listen" render_auth_env "$WORK/auth-env-test/bad.env" "$WORK/auth-env-test/config.env" "$WORK/auth-env-test/db-credentials.env" 2>/dev/null; then
-    printf 'FAIL - %s\n' "render_auth_env must refuse non-127.0.0.1 listen $_bad_listen"
+for _bad_listen in "localhost:8443" "[::]:8443" "0.0.0.0:8443" "127.0.0.1:65536" "127.0.0.1"; do
+  if GATEWAY_LISTEN="$_bad_listen" render_setjoind_unit "$SERVER_UNIT_TMPL" "$WORK/bad.service" 2>/dev/null; then
+    printf 'FAIL - %s\n' "render_setjoind_unit must refuse invalid listen $_bad_listen"
     fail=1
   else
-    printf 'ok   - %s\n' "render_auth_env refuses $_bad_listen"
+    printf 'ok   - %s\n' "render_setjoind_unit refuses $_bad_listen"
   fi
 done
 ln -s "$WORK/auth-env-test/db-credentials.env" "$WORK/auth-env-test/cred.link"
-if AUTH_LISTEN="127.0.0.1:8443" render_auth_env "$WORK/auth-env-test/bad-link.env" "$WORK/auth-env-test/config.env" "$WORK/auth-env-test/cred.link" 2>/dev/null; then
-  printf 'FAIL - %s\n' "render_auth_env must refuse symlinked credential file"
+if render_setjoind_auth_env "$WORK/auth-env-test/bad-link.env" "$WORK/auth-env-test/config.env" "$WORK/auth-env-test/cred.link" 2>/dev/null; then
+  printf 'FAIL - %s\n' "render_setjoind_auth_env must refuse symlinked credential file"
   fail=1
 else
-  printf 'ok   - %s\n' "render_auth_env refuses symlinked credential file"
+  printf 'ok   - %s\n' "render_setjoind_auth_env refuses symlinked credential file"
 fi
 
 # ── Case 15: render_sfu_unit — INSTALL_DIR + LIVEKIT_YAML (default + override) ──

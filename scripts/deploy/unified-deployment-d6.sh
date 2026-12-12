@@ -44,6 +44,7 @@ psql_env() {
 set -Eeuo pipefail
 sql="$1"
 source /etc/setjoin/config.env
+source /etc/setjoin/db-credentials.d/db-credentials.env
 psql "$DB_DIRECT_OWNER_DSN" -X -v ON_ERROR_STOP=1 -tAc "$sql"
 INNER
 }

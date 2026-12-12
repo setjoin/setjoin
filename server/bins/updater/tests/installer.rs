@@ -1,7 +1,7 @@
 use std::{path::Path, process::Command};
 
 #[test]
-fn installer_update_rejections_crash_and_rollback_match_go() {
+fn installer_update_rejections_crash_and_unified_rollback() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .ancestors()
         .nth(3)

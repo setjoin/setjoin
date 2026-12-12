@@ -1,6 +1,6 @@
 use std::process::Command;
 #[test]
-fn immutable_layout_adoption_matches_recorded_go() {
+fn immutable_layout_adoption_requires_exact_unified_inventory() {
     let output = Command::new("python3")
         .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/adoption.py"))
         .arg(env!("CARGO_BIN_EXE_setjoin-updater"))
@@ -14,9 +14,7 @@ fn immutable_layout_adoption_matches_recorded_go() {
     );
 }
 
-/// #506: Go's managed-adoption gap is closed; the tampered tree is refused and the
-/// install aborts before any `*.prev` is quarantined. The frozen-Go recording of the
-/// gap was removed with the behaviour it recorded.
+/// Managed adoption must authenticate the already-installed content.
 #[test]
 fn existing_managed_adoption_refuses_tampered_content() {
     let output = Command::new("python3")
@@ -87,8 +85,12 @@ mod managed {
         Keys(
             (0..n)
                 .map(|i| {
-                    let doc = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();
-                    (format!("fixture-key-{i}"), Ed25519KeyPair::from_pkcs8(doc.as_ref()).unwrap())
+                    let doc =
+                        Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();
+                    (
+                        format!("fixture-key-{i}"),
+                        Ed25519KeyPair::from_pkcs8(doc.as_ref()).unwrap(),
+                    )
                 })
                 .collect(),
         )
@@ -107,22 +109,23 @@ mod managed {
         release: std::path::PathBuf,
         config: std::path::PathBuf,
         roots: std::path::PathBuf,
-        quarantine: std::path::PathBuf,
         keys: Keys,
     }
-    const FILES: [(&str, &str, u32); 7] = [
-        ("mailserverd", "core_mailserverd", 0o555),
-        ("authserverd", "core_authserverd", 0o555),
+    const FILES: [(&str, &str, u32); 5] = [
+        ("setjoind", "core_setjoind", 0o555),
         ("mailctl", "core_mailctl", 0o555),
-        ("setjoin-gateway", "core_setjoin_gateway", 0o555),
         ("share/docs/UPGRADE_RECOVERY.md", "recovery_guide", 0o444),
         ("share/evidence/sbom.json", "release_sbom", 0o444),
-        ("share/evidence/provenance.json", "release_provenance", 0o444),
+        (
+            "share/evidence/provenance.json",
+            "release_provenance",
+            0o444,
+        ),
     ];
     /// Sign `release/manifest.json` content for the artifacts as installed now.
     fn signed_manifest(release: &Path, id: &str, k: &Keys, threshold: i64) -> (Vec<u8>, String) {
         let doc: Value = serde_json::from_str(include_str!(
-            "../../../crates/release-format/tests/goldens/updater-fixtures.json"
+            "../../../crates/release-format/tests/fixtures/updater-manifests.json"
         ))
         .unwrap();
         let value = doc["samples"][0]["manifest"].clone();
@@ -145,7 +148,8 @@ mod managed {
         }
         m.signatures = None;
         for (kid, pair) in &k.0 {
-            m.sign_with(kid, |msg| Ok(pair.sign(msg).as_ref().to_vec())).unwrap();
+            m.sign_with(kid, |msg| Ok(pair.sign(msg).as_ref().to_vec()))
+                .unwrap();
         }
         let digest = sha256(&m.canonical().unwrap());
         (m.marshal().unwrap(), digest)
@@ -153,10 +157,18 @@ mod managed {
     /// Rewrite digest/evidence so every local self-consistency check passes.
     fn reseal(release: &Path, id: &str, manifest: &[u8], digest: &str) {
         write(&release.join("manifest.json"), manifest, 0o444);
-        write(&release.join("manifest.digest"), format!("{digest}\n").as_bytes(), 0o444);
+        write(
+            &release.join("manifest.digest"),
+            format!("{digest}\n").as_bytes(),
+            0o444,
+        );
         let evidence = serde_json::json!({"schema_version":1,"release_id":id,
             "manifest_sha256":digest,"content_sha256":digest_tree(release)});
-        write(&release.join("installed.evidence.json"), evidence.to_string().as_bytes(), 0o444);
+        write(
+            &release.join("installed.evidence.json"),
+            evidence.to_string().as_bytes(),
+            0o444,
+        );
     }
     fn fixture() -> Fixture {
         let tmp = tempfile::tempdir().unwrap();
@@ -164,21 +176,29 @@ mod managed {
         let id = "managed-fixture";
         let release = install.join("releases").join(id);
         for (rel, _, mode) in FILES {
-            write(&release.join(rel), format!("content of {rel}").as_bytes(), mode);
+            write(
+                &release.join(rel),
+                format!("content of {rel}").as_bytes(),
+                mode,
+            );
         }
         write(&release.join("webmail/index.html"), b"webmail", 0o444);
         let k = keys(2);
         let (manifest, digest) = signed_manifest(&release, id, &k, 2);
         reseal(&release, id, &manifest, &digest);
         std::os::unix::fs::symlink(format!("releases/{id}"), install.join("current")).unwrap();
-        for n in ["mailserverd", "authserverd", "mailctl"] {
-            write(&install.join(format!("{n}.prev")), b"prior", 0o755);
-        }
         let config = tmp.path().join("config.env");
         write(&config, b"SECRET=fixture\n", 0o600);
         let roots = tmp.path().join("release-roots.json");
         write(&roots, roots_doc(&k).as_bytes(), 0o644);
-        let f = Fixture { quarantine: tmp.path().join("quarantine"), install, release, config, roots, keys: k, _tmp: tmp };
+        let f = Fixture {
+            install,
+            release,
+            config,
+            roots,
+            keys: k,
+            _tmp: tmp,
+        };
         lock(&f);
         f
     }
@@ -214,8 +234,6 @@ mod managed {
             .arg(&f.install)
             .arg("--config-file")
             .arg(&f.config)
-            .arg("--quarantine-dir")
-            .arg(&f.quarantine)
             .arg("--trust-roots")
             .arg(&f.roots)
             .output()
@@ -229,26 +247,26 @@ mod managed {
             err.contains("refusing to adopt") && err.contains(why),
             "tampered release was adopted or refused for the wrong reason: {err}"
         );
-        assert!(f.install.join("mailserverd.prev").exists(), "aborted install must not quarantine");
-        assert!(!f.quarantine.exists());
     }
     fn id() -> &'static str {
         "managed-fixture"
     }
 
     #[test]
-    fn signed_verified_managed_release_is_adopted_and_prev_files_quarantined() {
+    fn signed_unified_release_is_adopted() {
         let f = fixture();
         let out = adopt(&f);
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-        assert!(!f.install.join("mailserverd.prev").exists());
-        assert!(f.quarantine.join("mailserverd.prev").exists());
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
     #[test]
     fn changed_artifact_is_refused() {
         let f = fixture();
         unlock(&f);
-        write(&f.release.join("mailserverd"), b"tampered", 0o555);
+        write(&f.release.join("setjoind"), b"tampered", 0o555);
         refused(&f, "installed content evidence differs");
     }
     #[test]
@@ -270,9 +288,14 @@ mod managed {
         let f = fixture();
         unlock(&f);
         let mut e: Value =
-            serde_json::from_slice(&fs::read(f.release.join("installed.evidence.json")).unwrap()).unwrap();
+            serde_json::from_slice(&fs::read(f.release.join("installed.evidence.json")).unwrap())
+                .unwrap();
         e["content_sha256"] = "0".repeat(64).into();
-        write(&f.release.join("installed.evidence.json"), e.to_string().as_bytes(), 0o444);
+        write(
+            &f.release.join("installed.evidence.json"),
+            e.to_string().as_bytes(),
+            0o444,
+        );
         refused(&f, "installed content evidence differs");
     }
     #[test]
@@ -280,7 +303,7 @@ mod managed {
         // The attacker replaces a binary and recomputes digest and evidence locally.
         let f = fixture();
         unlock(&f);
-        write(&f.release.join("mailserverd"), b"backdoored", 0o555);
+        write(&f.release.join("setjoind"), b"backdoored", 0o555);
         let manifest = fs::read(f.release.join("manifest.json")).unwrap();
         let digest = sha256(&Manifest::parse(&manifest).unwrap().canonical().unwrap());
         reseal(&f.release, id(), &manifest, &digest);
@@ -291,7 +314,7 @@ mod managed {
         // A fully self-consistent release signed with the attacker's own keys.
         let f = fixture();
         unlock(&f);
-        write(&f.release.join("mailserverd"), b"backdoored", 0o555);
+        write(&f.release.join("setjoind"), b"backdoored", 0o555);
         let attacker = keys(2);
         let (manifest, digest) = signed_manifest(&f.release, id(), &attacker, 2);
         reseal(&f.release, id(), &manifest, &digest);
@@ -328,19 +351,27 @@ mod managed {
     fn stray_adoption_json_cannot_divert_to_the_self_hashed_path() {
         let f = fixture();
         unlock(&f);
-        write(&f.release.join("mailserverd"), b"backdoored", 0o555);
+        write(&f.release.join("setjoind"), b"backdoored", 0o555);
         let manifest = fs::read(f.release.join("manifest.json")).unwrap();
         let digest = sha256(&Manifest::parse(&manifest).unwrap().canonical().unwrap());
         reseal(&f.release, id(), &manifest, &digest);
         let mut artifacts = serde_json::Map::new();
-        for n in ["mailserverd", "authserverd", "mailctl"] {
-            artifacts.insert(n.into(), hash_artifact(fs::File::open(f.release.join(n)).unwrap()).unwrap().1.into());
+        for n in ["setjoind", "mailctl"] {
+            artifacts.insert(
+                n.into(),
+                hash_artifact(fs::File::open(f.release.join(n)).unwrap())
+                    .unwrap()
+                    .1
+                    .into(),
+            );
         }
         artifacts.insert("webmail".into(), "0".repeat(64).into());
         write(
             &f.release.join("adoption.json"),
             serde_json::json!({"schema_version":1,"release_id":id(),"database_schema":178,
-                "config_sha256":"a".repeat(64),"artifacts":artifacts}).to_string().as_bytes(),
+                "config_sha256":"a".repeat(64),"artifacts":artifacts})
+            .to_string()
+            .as_bytes(),
             0o444,
         );
         refused(&f, "carries both adoption.json and manifest.json");
@@ -348,7 +379,7 @@ mod managed {
     #[test]
     fn file_or_directory_owned_by_another_user_is_refused() {
         assert_eq!(unsafe { libc::geteuid() }, 0, "tests run as root");
-        for rel in ["mailserverd", "webmail"] {
+        for rel in ["setjoind", "webmail"] {
             let f = fixture();
             std::os::unix::fs::lchown(f.release.join(rel), Some(65534), Some(65534)).unwrap();
             refused(&f, "owner must be root");
@@ -363,8 +394,10 @@ mod managed {
         );
         Command::new("bash")
             .arg("-c")
-            .arg(r#"die() { echo "die: $*" >&2; exit 1; }; info() { echo "$*"; }
-                    source "$1"; install_release_roots "$2" "$3" "$4""#)
+            .arg(
+                r#"die() { echo "die: $*" >&2; exit 1; }; info() { echo "$*"; }
+                    source "$1"; install_release_roots "$2" "$3" "$4""#,
+            )
             .arg("_")
             .arg(lib)
             .arg(src)
@@ -381,7 +414,11 @@ mod managed {
             let config_dir = f.roots.parent().unwrap().join("etc-setjoin");
             let dest = config_dir.join("release-roots.json");
             let out = helper(&f.roots, &dest, &f.install);
-            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
             let meta = fs::metadata(&dest).unwrap();
             assert_eq!(meta.permissions().mode() & 0o777, 0o644);
             assert_eq!(std::os::unix::fs::MetadataExt::uid(&meta), 0);
@@ -389,32 +426,51 @@ mod managed {
             f.roots = dest;
             if tamper {
                 unlock(&f);
-                write(&f.release.join("mailserverd"), b"backdoored", 0o555);
+                write(&f.release.join("setjoind"), b"backdoored", 0o555);
                 let manifest = fs::read(f.release.join("manifest.json")).unwrap();
                 let digest = sha256(&Manifest::parse(&manifest).unwrap().canonical().unwrap());
                 reseal(&f.release, id(), &manifest, &digest);
                 refused(&f, "differs from the signed manifest");
             } else {
                 let out = adopt(&f);
-                assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+                assert!(
+                    out.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
             }
         }
     }
     #[test]
     fn installer_fails_clearly_without_roots_on_a_managed_install_only() {
         let f = fixture();
-        let dest = f.roots.parent().unwrap().join("etc-setjoin/release-roots.json");
+        let dest = f
+            .roots
+            .parent()
+            .unwrap()
+            .join("etc-setjoin/release-roots.json");
         let missing = f.roots.parent().unwrap().join("no-package-copy.json");
         let out = helper(&missing, &dest, &f.install);
         let err = String::from_utf8_lossy(&out.stderr);
         assert!(!out.status.success());
-        assert!(err.contains("release-roots.json") && err.contains("SETJOIN_RELEASE_TRUST_ROOTS"), "{err}");
+        assert!(
+            err.contains("release-roots.json") && err.contains("SETJOIN_RELEASE_TRUST_ROOTS"),
+            "{err}"
+        );
         // A flat first install (no `current`) needs no roots.
         let empty = tempfile::tempdir().unwrap();
         let out = helper(&missing, &dest, empty.path());
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         // Operator-provisioned roots are accepted in place.
         let out = helper(&missing, &f.roots, &f.install);
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 }

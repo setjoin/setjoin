@@ -90,6 +90,7 @@ psql_env() {
 set -Eeuo pipefail
 sql="$1"
 source /etc/setjoin/config.env
+source /etc/setjoin/db-credentials.d/db-credentials.env
 psql "$DB_DIRECT_OWNER_DSN" -X -v ON_ERROR_STOP=1 -tAc "$sql"
 INNER
 }
@@ -101,25 +102,21 @@ expect_status() {
 }
 
 stage_current_build() {
-  say "Install current worktree build on disposable A"
+  say "Verify current immutable build on disposable A"
   docker exec -i "$A" bash -s <<'INNER'
 set -Eeuo pipefail
-cp -a /mnt/repo-src/. /root/setjoin/
-rm -rf /root/setjoin/.git
-cd /root/setjoin/webmail
-npm run build
-cd /root/setjoin/server
-cargo build --release --locked -p setjoind -p setjoin-mailctl
-install -m 0755 target/release/setjoin-server-shim /tmp/setjoin-server.d3
-install -m 0755 target/release/setjoin-auth-shim /tmp/setjoin-auth.d3
-install -m 0755 target/release/setjoind /tmp/setjoind.d3
-install -m 0755 target/release/mailctl /tmp/mailctl.d3
 cd /root/setjoin
-bash deploy/scripts/upgrade.sh /tmp/setjoin-server.d3 /tmp/mailctl.d3 \
-  /root/setjoin/webmail/build /tmp/setjoin-auth.d3 /tmp/setjoind.d3
+# Provisioning staged this checkout. A changed source requires a fresh stack.
+for path in server/{Cargo.toml,Cargo.lock,bins,crates} webmail/src; do
+  diff -qr "/mnt/repo-src/$path" "$path"
+done
+cmp server/setjoind /opt/setjoin/current/setjoind
+cmp server/mailctl /opt/setjoin/current/mailctl
+diff -qr webmail/build /opt/setjoin/current/webmail
+bash deploy/scripts/upgrade.sh refresh-setjoind-env
 curl -skf --max-time 5 https://127.0.0.1/ready >/dev/null
 INNER
-  printf 'current_build_upgrade=PASS\n' | tee "$EVIDENCE_DIR/build.txt"
+  printf 'current_build_verified=PASS\n' | tee "$EVIDENCE_DIR/build.txt"
 }
 
 start_sink_and_private_mx() {
@@ -154,7 +151,7 @@ grep -Ev '^DNSSEC_ENABLED=' "$cfg" >"$tmp"
 printf '%s\n' 'DNSSEC_ENABLED=false' >>"$tmp"
 chmod 0600 "$tmp"
 mv "$tmp" "$cfg"
-systemctl restart setjoin
+bash /root/setjoin/deploy/scripts/upgrade.sh refresh-setjoind-env
 for _ in $(seq 1 30); do
   curl -skf --max-time 3 https://127.0.0.1/ready >/dev/null && exit 0
   sleep 1
@@ -194,8 +191,8 @@ enroll_admin_and_issue_token() {
     DELETE FROM oauth_tokens
      WHERE user_id=(SELECT id FROM users WHERE lower(email)=lower('$ADMIN_EMAIL'));
   " >/dev/null
-  systemctl_status="$(docker exec "$A" systemctl is-active setjoin-auth)"
-  [ "$systemctl_status" = "active" ] || die "authserver inactive before enrollment"
+  systemctl_status="$(docker exec "$A" systemctl is-active setjoind)"
+  [ "$systemctl_status" = "active" ] || die "setjoind inactive before enrollment"
 
   status="$(api_call POST /auth/login \
     "{\"email\":\"$ADMIN_EMAIL\",\"password\":\"$ADMIN_PASSWORD\"}" "" "$response")"
@@ -453,7 +450,7 @@ supersede_action() {
   # First let startup recovery settle any send interrupted by a prior harness
   # retry, then clear Mailpit through its API without removing the live MX.
   # Removing the sink while SMTP is connected can strand a row in `sending`.
-  docker exec "$A" systemctl restart setjoin
+  docker exec "$A" systemctl restart setjoind
   for _ in $(seq 1 60); do
     docker exec "$A" curl -skf --max-time 3 https://127.0.0.1/ready >/dev/null 2>&1 && break
     sleep 1

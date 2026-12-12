@@ -12,6 +12,34 @@ REWIND_REHEARSAL="$ROOT/scripts/deploy/transactional-continuity-rewind.sh"
 CONTINUITY_VERIFICATION="${CONTINUITY_VERIFICATION:-$ROOT/docs/verification/2026-08-02-transactional-continuity-u5-u8.md}"
 REHEARSAL_CHARACTERIZATION="${REHEARSAL_CHARACTERIZATION:-$ROOT/docs/audit/architecture-r2-rehearsal-characterization.md}"
 
+check_units() {
+  local dir="$1" unit="$1/setjoind.service.template" name fd path
+  for name in authserver.service setjoin.service setjoin-auth.service setjoin-gateway.service setjoin-gateway.socket; do
+    [ ! -e "$dir/$name.template" ] && [ ! -L "$dir/$name.template" ] || {
+      echo "[upgrade-contract] obsolete unit $name" >&2; return 1;
+    }
+  done
+  for name in 'ExecStart={{RUNTIME_DIR}}/setjoind --subsystems=all' 'Requires=setjoind.socket' \
+    'Type=notify' 'EnvironmentFile={{SETJOIND_AUTH_ENV}}' 'Environment=WEBSITE_DIR={{RUNTIME_DIR}}/webmail' \
+    'CapabilityBoundingSet=' 'AmbientCapabilities='; do
+    grep -Fxq "$name" "$unit" || { echo "[upgrade-contract] missing $name" >&2; return 1; }
+  done
+  if grep -Ev '^[[:space:]]*#' "$unit" |
+    grep -E 'DB_(DIRECT_)?OWNER_DSN|UPDATER_DSN|DB_CREDENTIALS_FILE|db-credentials\.env|CONFIG_ENV|/config\.env|/auth\.env|\{\{AUTH_ENV\}\}|auth/login' >/dev/null; then
+    echo "[upgrade-contract] broad configuration, owner credential or login probe in $unit" >&2
+    return 1
+  fi
+  for fd in http https imap imaps smtp smtps submission federation; do
+    path="$dir/setjoin-$fd.socket.template"
+    if [ "$fd" = http ]; then path="$dir/setjoind.socket.template"; fi
+    [ "$(grep '^Service=' "$path")" = 'Service=setjoind.service' ] &&
+      [ "$(grep '^FileDescriptorName=' "$path")" = "FileDescriptorName=$fd" ] &&
+      [ "$(grep '^ConditionPathExists=' "$path")" = 'ConditionPathExists={{RUNTIME_DIR}}/setjoind' ] || {
+      echo "[upgrade-contract] invalid $fd socket template" >&2; return 1;
+    }
+  done
+}
+
 check_guide() {
   local guide="$1"
   local failed=0
@@ -66,8 +94,8 @@ check_recovery_guide() {
     "Never restore PostgreSQL"
     "recovery_required"
     "Application recovery is a separate, destructive incident"
-    "snapshots are optional"
-    "/var/lib/setjoin-updater/journal/events.jsonl"
+    "rust-tip.json"
+    "/var/lib/setjoin-updater/journal/rust-events.jsonl"
     "/opt/setjoin/current/share/docs/UPGRADE_RECOVERY.md"
     "/usr/libexec/setjoin-recovery activate-previous"
     "upgrade_intent_recover"
@@ -139,6 +167,16 @@ fi
 if [ "${1:-}" = "--self-test" ]; then
   tmp="$(mktemp -d)"
   trap 'rm -rf "$tmp"' EXIT
+  cp "$ROOT"/deploy/*.socket.template "$ROOT/deploy/setjoind.service.template" "$tmp/"
+  check_units "$tmp"
+  touch "$tmp/setjoin-gateway.service.template"
+  if check_units "$tmp" 2>/dev/null; then echo 'accepted obsolete service' >&2; exit 1; fi
+  rm "$tmp/setjoin-gateway.service.template"
+  printf '\nFileDescriptorName=auth\n' >> "$tmp/setjoind.socket.template"
+  if check_units "$tmp" 2>/dev/null; then echo 'accepted duplicate HTTP descriptor' >&2; exit 1; fi
+  cp "$ROOT/deploy/setjoind.socket.template" "$tmp/"
+  printf '\nEnvironmentFile=/etc/setjoin/config.env\n' >> "$tmp/setjoind.service.template"
+  if check_units "$tmp" 2>/dev/null; then echo 'accepted broad configuration' >&2; exit 1; fi
   printf '%s\n' '# deliberately incomplete upgrade guide' > "$tmp/UPGRADE.md"
   printf '%s\n' '# deliberately incomplete recovery guide' > "$tmp/UPGRADE_RECOVERY.md"
   printf '%s\n' '# deliberately incomplete restore guide' > "$tmp/RESTORE_REHEARSAL.md"
@@ -347,22 +385,28 @@ fi
 deploy_test_tmp="$(mktemp -d)"
 trap 'rm -rf "$deploy_test_tmp"' EXIT
 deploy_test_names=(
-  test-updater-render.sh
-  test-setjoin-lifecycle.sh
-  test-upgrade-rollback.sh
-  test-install-front-door.sh
+  test-deploy-hardening.sh
+  test-edge-tls-export.sh
+  test-failover-render.sh
+  test-federation-socket.sh
+  test-federation-upgrade.sh
   test-imap-sockets.sh
+  test-install-front-door.sh
+  test-install-provision-render.sh
+  test-livekit-render.sh
+  test-setjoin-lifecycle.sh
+  test-smtp-sockets.sh
+  test-smtp-upgrade.sh
   test-tls-front-socket.sh
   test-tls-front-upgrade.sh
+  test-updater-render.sh
+  test-upgrade-rollback.sh
 )
+python3 "$ROOT/scripts/deploy/test-systemd-render.py"
 deploy_test_pids=()
 for idx in "${!deploy_test_names[@]}"; do
   script_name="${deploy_test_names[$idx]}"
-  if [ "$script_name" = "test-install-front-door.sh" ]; then
-    SKIP_UPGRADE_ROLLBACK_TEST=1 bash "$ROOT/deploy/scripts/$script_name" >"$deploy_test_tmp/$idx.log" 2>&1 &
-  else
-    bash "$ROOT/deploy/scripts/$script_name" >"$deploy_test_tmp/$idx.log" 2>&1 &
-  fi
+  bash "$ROOT/deploy/scripts/$script_name" >"$deploy_test_tmp/$idx.log" 2>&1 &
   deploy_test_pids+=("$!")
 done
 deploy_test_failed=0
@@ -405,17 +449,9 @@ if grep -Eq '^\| Physical (iOS|Android) device \| OPEN \|' "$continuity_verifica
     }
 fi
 check_rehearsal_u8_eligibility || true
-grep -Fq 'ExecStart={{RUNTIME_DIR}}/setjoin-server' "$ROOT/deploy/setjoin-gateway.service.template" || {
-  echo "[upgrade-contract] gateway unit does not execute setjoin-server in immutable current" >&2; exit 1;
-}
-grep -Fq 'ExecStart={{RUNTIME_DIR}}/setjoin-auth' "$ROOT/deploy/authserver.service.template" || {
-  echo "[upgrade-contract] auth unit does not execute the Rust setjoin-auth in immutable current" >&2; exit 1;
-}
-! grep -Eq '^EnvironmentFile=\{\{DB_CREDENTIALS_FILE\}\}' "$ROOT/deploy/authserver.service.template" || {
-  echo "[upgrade-contract] the Rust auth unit must not load the privileged credential file" >&2; exit 1;
-}
-! grep -Eq 'auth/login' "$ROOT/deploy/authserver.service.template" || {
-  echo "[upgrade-contract] auth readiness must not send credential requests (captcha/tarpit lockout)" >&2; exit 1;
+check_units "$ROOT/deploy"
+grep -Fq 'for c in ["setjoind", "mailctl", "webmail"]' "$ROOT/server/crates/release-format/src/validation.rs" || {
+  echo "[upgrade-contract] release must require all three unified core artifacts" >&2; exit 1;
 }
 grep -Fq 'for c in ["sbom", "provenance", "recovery_guide"]' "$ROOT/server/crates/release-format/src/validation.rs" && \
 grep -Fq 'release must contain exactly one {c} artifact' "$ROOT/server/crates/release-format/src/validation.rs" || {
@@ -427,32 +463,8 @@ grep -Fq 'adopt-current-layout' "$ROOT/deploy/scripts/install.sh" || {
 grep -Fq 'install_release_roots' "$ROOT/deploy/scripts/install.sh" || {
   echo "[upgrade-contract] installer does not deliver release trust roots before adoption" >&2; exit 1;
 }
-grep -Fq 'positional artifact-copy upgrades are disabled' "$ROOT/deploy/scripts/upgrade.sh" || {
-  echo "[upgrade-contract] adopted layout can still enter legacy artifact copy" >&2; exit 1;
-}
+bash "$ROOT/scripts/guards/check-unified-deployment-contracts.sh"
 grep -Fq 'setjoin-updater' "$ROOT/scripts/ci/build.sh" || {
   echo "[upgrade-contract] build front door does not build setjoin-updater" >&2; exit 1;
 }
-for unit_template in \
-  "$ROOT/deploy/setjoin-gateway.service.template" \
-  "$ROOT/deploy/authserver.service.template" \
-  "$ROOT/deploy/setjoind.service.template"; do
-  # Exposure means an ACTIVE unit line carrying a privileged DSN (an
-  # Environment= assignment or a rendered/interpolated credential) — not a
-  # comment naming the variables. The DEPLOY-004 split (b07736bdd) documents
-  # its root-owned 0600 DB_CREDENTIALS_FILE design in template comments;
-  # owner/worker DSN values reach the unit only through that EnvironmentFile,
-  # which is the isolation this contract exists to enforce.
-  if grep -Ev '^[[:space:]]*#' "$unit_template" | \
-      grep -Eq 'DB_OWNER_DSN|DB_UPDATER_DSN|UPDATER_DSN'; then
-    echo "[upgrade-contract] gateway/auth/setjoind unit exposes owner or updater DSN: $unit_template" >&2
-    exit 1
-  fi
-done
-setjoind_template="$ROOT/deploy/setjoind.service.template"
-if grep -Ev '^[[:space:]]*#' "$setjoind_template" | \
-    grep -Eq 'db-credentials\.env|DB_CREDENTIALS_FILE|(/|\{\{)auth\.env|\{\{AUTH_ENV\}\}'; then
-  echo "[upgrade-contract] setjoind unit must never source db-credentials.env or auth.env: $setjoind_template" >&2
-  exit 1
-fi
 echo "upgrade contracts: U-1 through deterministic U7 plus U8 OFF/hardware gates, routes, lifecycle, guides, immutable layout, and units passed"

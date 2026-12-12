@@ -2,7 +2,7 @@
 
 Owns systemd unit/socket/path templates, single-node installer (`scripts/install.sh`), upgrader (`scripts/upgrade.sh`), lifecycle controller (`scripts/setjoin-lifecycle.sh` → `/usr/local/sbin/setjoinctl`), sidecar templates (LiveKit SFU, Valkey, Egress, FunASR, ASR bot), HAProxy/PgBouncer/Pgpool templates, and monitoring dashboards (`grafana/`, `zabbix/`).
 
-Root `AGENTS.md` rules apply unchanged. Preserve credential-separated allowlist env files (`gateway.env`, `federation.env`, `storage.env`, `smtp.env`, `tls.env`; never inject `config.env` or `DB_OWNER_DSN` into internet-facing units), migration-before-reducer ordering (`mailctl schema apply --yes` before reducer reload), and atomic `*.prev` / cohort rollback guarantees.
+Root `AGENTS.md` rules apply unchanged. Preserve credential-separated allowlist env files (`setjoind.env`, `setjoind-auth.env`, `federation.env`, `storage.env`, `smtp.env`, `tls.env`) for `setjoind --subsystems=all`. Keep broad config and schema credentials out of the server. Preserve migration-before-reducer ordering (`mailctl schema apply --yes` before reducer reload), and rollback to a complete prior unified release or configuration. The primary HTTP socket is `setjoind.socket`. Optional listener names and descriptors are fixed by the catalog.
 
 ## DOX sections
 
@@ -21,6 +21,8 @@ Root `AGENTS.md` rules apply unchanged. Preserve credential-separated allowlist 
 - `bash scripts/guards/check-upgrade-contracts.sh`
 - `bash scripts/guards/check-installer-migration-order.sh`
 - `bash deploy/scripts/test-livekit-render.sh`
+- `python3 scripts/deploy/test-systemd-render.py`
+- [Disposable guest verification](DOX.md#disposable-guest-verification)
 
 ## Child DOX Index
 

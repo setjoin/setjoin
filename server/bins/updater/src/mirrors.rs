@@ -792,7 +792,7 @@ mod tests {
         not_after: Option<&str>,
     ) -> (Vec<u8>, Manifest, TrustStore, BTreeMap<String, Vec<u8>>) {
         let doc: Value = serde_json::from_str(include_str!(
-            "../../../crates/release-format/tests/goldens/updater-fixtures.json"
+            "../../../crates/release-format/tests/fixtures/updater-manifests.json"
         ))
         .unwrap();
         let mut mv = doc["samples"][0]["manifest"].clone();

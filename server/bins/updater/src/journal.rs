@@ -74,10 +74,14 @@ impl Journal {
         } else {
             None
         };
-        ensure!(
-            !crate::legacy::present(dir)?,
-            "Go journal present: swap requires no update in progress (#359)"
-        );
+        // Treat even empty files and dangling links as foreign evidence.
+        // Never decode, move or rewrite another executor's journal.
+        for name in ["events.jsonl", "snapshot.json", "last-terminal.json"] {
+            ensure!(
+                !entry_exists(&dir.join(name))?,
+                "foreign journal {name} present; keep the installation unchanged and reconcile with its original executor"
+            );
+        }
         let mut j = Self {
             dir: dir.into(),
             events: Vec::new(),

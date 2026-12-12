@@ -1,11 +1,10 @@
+#[path = "../../../crates/release-format/tests/fixtures/mod.rs"]
+mod fixtures;
 use serde_json::Value;
 use std::{fs, process::Command};
 
 fn vector() -> Value {
-    let v: Value = serde_json::from_str(include_str!(
-        "../../../tests/conformance/shared-vectors/goldens/release.json"
-    ))
-    .unwrap();
+    let v: Value = fixtures::vectors();
     v["cases"]
         .as_array()
         .unwrap()
@@ -15,7 +14,7 @@ fn vector() -> Value {
         .clone()
 }
 #[test]
-fn signer_helper_receives_go_canonical_bytes_and_outputs_identical_manifest() {
+fn signer_helper_receives_canonical_bytes_and_outputs_identical_manifest() {
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::Builder::new()
         .prefix("gofree-rel1-sign-")
@@ -63,7 +62,7 @@ fn signer_helper_receives_go_canonical_bytes_and_outputs_identical_manifest() {
 }
 
 #[test]
-fn build_hashes_inventory_and_migration_identically_to_go() {
+fn build_hashes_unified_inventory_and_migration() {
     let dir = tempfile::Builder::new()
         .prefix("gofree-rel1-build-")
         .tempdir()
@@ -95,7 +94,7 @@ fn build_hashes_inventory_and_migration_identically_to_go() {
     );
     assert_eq!(
         fs::read(dir.path().join("built")).unwrap(),
-        include_bytes!("goldens/go-built.json")
+        include_bytes!("../../../crates/release-format/tests/fixtures/built.json")
     );
 }
 
@@ -106,7 +105,10 @@ fn build_rejects_symlinked_artifact_and_preserves_output() {
         .prefix("gofree-rel1-symlink-")
         .tempdir()
         .unwrap();
-    let manifest: Value = serde_json::from_slice(include_bytes!("goldens/go-built.json")).unwrap();
+    let manifest: Value = serde_json::from_slice(include_bytes!(
+        "../../../crates/release-format/tests/fixtures/built.json"
+    ))
+    .unwrap();
     for a in manifest["artifacts"].as_array().unwrap() {
         fs::write(dir.path().join(a["id"].as_str().unwrap()), b"abc").unwrap();
     }
@@ -116,7 +118,7 @@ fn build_rejects_symlinked_artifact_and_preserves_output() {
     )
     .unwrap();
     fs::write(dir.path().join("published"), b"previous published bytes").unwrap();
-    let artifact = dir.path().join("mailserverd");
+    let artifact = dir.path().join("setjoind");
     fs::rename(&artifact, dir.path().join("outside-inventory")).unwrap();
     symlink("outside-inventory", &artifact).unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_setjoin-release"))
@@ -145,8 +147,10 @@ fn offline_verify_enforces_dual_control_and_artifact_bytes() {
         .unwrap();
     let key1 = Ed25519KeyPair::from_seed_unchecked(&[17; 32]).unwrap();
     let key2 = Ed25519KeyPair::from_seed_unchecked(&[29; 32]).unwrap();
-    let mut manifest =
-        setjoin_release_format::Manifest::parse(include_bytes!("goldens/go-built.json")).unwrap();
+    let mut manifest = setjoin_release_format::Manifest::parse(include_bytes!(
+        "../../../crates/release-format/tests/fixtures/built.json"
+    ))
+    .unwrap();
     let now = jiff::Timestamp::now();
     let fmt = |t: jiff::Timestamp| {
         t.to_zoned(jiff::tz::TimeZone::UTC)
@@ -199,9 +203,9 @@ fn offline_verify_enforces_dual_control_and_artifact_bytes() {
             setjoin_release_format::sha256(&manifest.canonical().unwrap())
         )
     );
-    fs::write(dir.path().join("mailserverd"), b"abd").unwrap();
+    fs::write(dir.path().join("setjoind"), b"abd").unwrap();
     assert!(!verify().status.success());
-    fs::write(dir.path().join("mailserverd"), b"abc").unwrap();
+    fs::write(dir.path().join("setjoind"), b"abc").unwrap();
     manifest.signatures.as_mut().unwrap().pop();
     fs::write(dir.path().join("manifest"), manifest.marshal().unwrap()).unwrap();
     let output = verify();
@@ -210,14 +214,14 @@ fn offline_verify_enforces_dual_control_and_artifact_bytes() {
 }
 
 #[test]
-fn inspect_matches_go_operator_output() {
+fn inspect_shows_unified_inventory() {
     let dir = tempfile::Builder::new()
         .prefix("gofree-rel1-inspect-")
         .tempdir()
         .unwrap();
     fs::write(
         dir.path().join("manifest"),
-        include_bytes!("goldens/go-built.json"),
+        include_bytes!("../../../crates/release-format/tests/fixtures/built.json"),
     )
     .unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_setjoin-release"))
@@ -230,7 +234,7 @@ fn inspect_matches_go_operator_output() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert_eq!(output.stdout, b"{\n  \"releaseId\": \"release-2.1.0\",\n  \"version\": \"2.1.0\",\n  \"channel\": \"community\",\n  \"metadataVersion\": 7,\n  \"schemaFrom\": 177,\n  \"schemaTo\": 178,\n  \"artifactCount\": 8,\n  \"signatureKeyIds\": []\n}\n");
+    assert_eq!(output.stdout, b"{\n  \"releaseId\": \"release-2.1.0\",\n  \"version\": \"2.1.0\",\n  \"channel\": \"community\",\n  \"metadataVersion\": 7,\n  \"schemaFrom\": 177,\n  \"schemaTo\": 178,\n  \"artifactCount\": 7,\n  \"signatureKeyIds\": []\n}\n");
 }
 
 #[test]
@@ -243,7 +247,10 @@ fn signing_pipeline_runs_rust_build_sign_verify_before_publishing_manifest() {
         .tempdir()
         .unwrap();
     let root = dir.path();
-    let mut m: Value = serde_json::from_slice(include_bytes!("goldens/go-built.json")).unwrap();
+    let mut m: Value = serde_json::from_slice(include_bytes!(
+        "../../../crates/release-format/tests/fixtures/built.json"
+    ))
+    .unwrap();
     let now = jiff::Timestamp::now();
     let fmt = |t: jiff::Timestamp| {
         t.to_zoned(jiff::tz::TimeZone::UTC)
@@ -538,4 +545,22 @@ fn build_supports_not_after_and_expiry_days_and_rejects_invalid_expiry() {
             .unwrap();
         assert!(!out.status.success(), "expected {bad} to fail");
     }
+}
+
+#[test]
+fn rehearsal_stages_only_signed_unified_generations() {
+    let test = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../updater/tests/setjoind_rehearsal.py");
+    let out = Command::new("python3")
+        .arg(test)
+        .arg("--self-test")
+        .arg("--publisher")
+        .arg(env!("CARGO_BIN_EXE_setjoin-release"))
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }

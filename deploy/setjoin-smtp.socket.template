@@ -1,11 +1,11 @@
 [Unit]
-Description=Setjoin native SMTP inbound MTA (STARTTLS-less, as frozen Go) listener (#501)
-ConditionPathExists={{RUNTIME_DIR}}/setjoin-server
+Description=Setjoin native SMTP inbound MTA listener (#501)
+ConditionPathExists={{RUNTIME_DIR}}/setjoind
 
 [Socket]
 ListenStream={{SMTP_LISTEN}}
 FileDescriptorName=smtp
-Service=setjoin-gateway.service
+Service=setjoind.service
 Accept=no
 NoDelay=true
 Backlog=4096

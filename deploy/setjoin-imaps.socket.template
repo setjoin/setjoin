@@ -1,10 +1,11 @@
 [Unit]
 Description=Setjoin native implicit TLS IMAP listener
+ConditionPathExists={{RUNTIME_DIR}}/setjoind
 
 [Socket]
 ListenStream={{IMAP_LISTEN}}
 FileDescriptorName=imaps
-Service=setjoin-gateway.service
+Service=setjoind.service
 Accept=no
 NoDelay=true
 Backlog=4096

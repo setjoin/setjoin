@@ -1,74 +1,10 @@
 #!/usr/bin/env bash
-# ──────────────────────────────────────────────────────────────────────────
-# ga-fresh-install-smoke.sh — GA gap G0-002: fully-automated fresh-install
-# smoke (retired-docs:superpowers/plans/archive/2026-07-04-ga-readiness-program-index.md, G1).
-#
-# WHAT THIS IS. From a completely clean throwaway Docker container, drives
-# the REAL operator path with no human in the loop: build → provision DB →
-# deploy/scripts/install.sh → assert /ready → rebuild →
-# deploy/scripts/upgrade.sh → assert /ready → a genuine rollback
-# exercise (a broken binary forces upgrade.sh's rollback path, then health is
-# re-asserted). It does NOT reimplement install/upgrade logic — it drives the
-# real scripts, same as an operator would (ponytail: the installer already
-# exists; this just proves it works end to end by machine).
-#
-# SYSTEMD-VS-DIRECT (read this before changing the container setup). The
-# installer registers a systemd unit (`setjoin.service`) and G1's manual
-# fresh-container run already found THREE systemd-unit-file bugs that a
-# direct-daemon smoke would never have caught (missing
-# `Environment=CONFIG_PATH`, wrong `ReadWritePaths`, a MinIO-only
-# `ExecStartPre` that blocked forever under SeaweedFS — see
-# deploy/mailserver.service history). So this script uses a
-# SYSTEMD-CAPABLE base image (`ubuntu:24.04` + `systemd`/`systemd-sysv`,
-# `CMD ["/sbin/init"]`) run `--privileged` with the host cgroup mounted —
-# proven to boot systemd cleanly on this box (cgroup v2, Docker 29). That is
-# the ONLY way to exercise the actual `systemctl start/stop setjoin` path the
-# installer and upgrade script use. If your Docker host can't run privileged/
-# systemd containers (rootless Docker, gVisor sandboxes, some hosted CI), this
-# script will NOT work as-is — install.sh itself has a documented direct-
-# daemon fallback (its "systemd" step prints the manual `mailserverd` command
-# when `systemctl` is absent), but this script's health/rollback assertions
-# are written against the systemd-managed service, so a direct-daemon mode is
-# NOT implemented here. Add one only if a real CI runner needs it (YAGNI).
-#
-# COVERAGE — what this DOES prove:
-#   - The whole SINGLE_NODE_SETUP.md path actually runs on a byte-for-byte
-#     fresh install target: schema create + baseline + forward migrations +
-#     reducers + native-RLS role provisioning (constrained three-role runtime
-#     DSN shape — the install default), public Guest-invite origin seeding,
-#     config.env generation, BOTH systemd units (setjoin-auth + setjoin),
-#     governed first-admin creation, and a REAL /ready
-#     probe (the real HTTPS listener with a :80 fallback — never trusting a
-#     bare :80 301, the exact false-green class the G1 upgrade.sh fix closed).
-#   - A REAL admin login round-trip through the gateway (POST /auth/login →
-#     verified-credential response: access_token, or the fresh-install default
-#     MFA policy's mfa_enrollment_required — both only exist after password
-#     verification inside authserverd): proves the auth unit is up, the
-#     gateway's AUTHSERVER_URL points at it, and the constrained setjoin_app
-#     credential can actually serve auth — the 2026-07-06 real deploy 502'd
-#     every login while this smoke's ancestor (/ready-only) stayed green;
-#     this assertion closes that mask for good.
-#   - upgrade.sh's binary-swap + schema-check/apply + health re-probe.
-#   - upgrade.sh's ROLLBACK path for real: a deliberately broken "new binary"
-#     is fed to upgrade.sh, which must fail health, roll back, and leave the
-#     service healthy again on the previous binary — this script asserts all
-#     three, not just that rollback files exist on disk.
-#
-# COVERAGE CEILING — what this does NOT prove (say so, don't fake green):
-#   - No genuine CROSS-VERSION schema migration: there is only one checked-out
-#     commit here, so the "upgrade" rebuilds the SAME commit's binary. A real
-#     forward-migration apply between two different schema versions is not
-#     exercised (same honest scope as the earlier manual G1 upgrade smoke).
-#   - A privileged Docker container is not a real VM/bare-metal host: it
-#     shares the host kernel, and Docker's systemd support (cgroup delegation,
-#     etc.) can behave subtly differently from a real machine. This is the
-#     closest thing achievable in CI, not a substitute for the periodic real-
-#     VM smoke SINGLE_NODE_SETUP.md's own doc still recommends.
-#   - Single distro (Ubuntu 24.04, host arch) — not the full OS support
-#     matrix. No TLS/public-DNS, no HA/multi-node, no backup.sh, no SCIM/
-#     mailctl user provisioning, no browser/webmail UI interaction beyond the
-#     webmail build succeeding. Login is asserted via the JSON API, not a
-#     browser session (no MFA/SSO flows).
+# Verify a fresh single-node installation in a privileged, disposable systemd
+# container. Require the constrained DB roles, real application readiness,
+# published keys, first admin login, immutable current and socket ownership.
+# Force an occupied required HTTP bind during configuration refresh and prove
+# automatic recovery of the previously working generation, including its PID 1
+# registrations. Signed cross-version upgrades use transactional-updater-rehearsal.sh.
 #
 # USAGE.
 #   Local (on a Linux host with Docker, e.g. the self-hosted CI runner):
@@ -100,14 +36,14 @@
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
-IMG_TAG="setjoin-ga-smoke-base:v9" # bump the tag whenever the Dockerfile below changes
+IMG_TAG="setjoin-ga-smoke-base:v10" # bump the tag whenever the Dockerfile below changes
 SMOKE_PREFIX="${SMOKE_PREFIX:-ga-fresh-install-smoke}"
 C="$SMOKE_PREFIX"
 C_MINIO="${SMOKE_PREFIX}-minio"
 KEEP_ON_FAIL="${KEEP_ON_FAIL:-0}"
 KEEP_ON_SUCCESS="${KEEP_ON_SUCCESS:-0}"
 REBUILD_BASE="${REBUILD_BASE:-0}"
-PRELOAD_HOST_EGRESS="${PRELOAD_HOST_EGRESS:-1}"
+PRELOAD_HOST_EGRESS="${PRELOAD_HOST_EGRESS:-0}"
 REPLACE_EXISTING="${REPLACE_EXISTING:-0}"
 RESUME_PREINSTALL="${RESUME_PREINSTALL:-0}"
 RESUME_INSTALL="${RESUME_INSTALL:-0}"
@@ -186,11 +122,11 @@ if [ "$container_exists" = "1" ] || [ "$minio_exists" = "1" ]; then
       die "resume requires a running $C_MINIO"
     if [ "$RESUME_PREINSTALL" = "1" ]; then
       if docker exec "$C" sh -c \
-        'test -e /opt/setjoin/mailserverd || test -e /etc/systemd/system/setjoin.service'; then
+        'test -e /opt/setjoin/current || test -e /etc/systemd/system/setjoind.service'; then
         die "RESUME_PREINSTALL refuses a partially or fully installed environment"
       fi
     elif ! docker exec "$C" sh -c \
-      'test -f /etc/setjoin/config.env && test -L /opt/setjoin/current && test -e /etc/systemd/system/setjoin.service'; then
+      'test -f /etc/setjoin/config.env && test -L /opt/setjoin/current && test -x /opt/setjoin/current/setjoind && test -f /etc/systemd/system/setjoind.service && test -f /etc/systemd/system/setjoind.socket'; then
       die "RESUME_INSTALL requires the exact install/config/unit boundary"
     fi
   elif [ "$REPLACE_EXISTING" != "1" ]; then
@@ -206,19 +142,20 @@ if [ -n "$SMOKE_NETWORK" ]; then
     die "SMOKE_NETWORK does not exist: $SMOKE_NETWORK"
 fi
 
-# ── 1. Base: systemd + Postgres 18 (+pgtap) + Valkey + Podman + Go + Node ──
+# ── 1. Base: systemd + Postgres 18 (+pgtap) + Valkey + Podman + Rust + Node ──
 # No COPY/ADD in this Dockerfile — the repo is bind-mounted at container-run
 # time (below), so the base image build has no repo dependency and is cached
 # across runs (only rebuilt when this script's embedded Dockerfile changes).
 say "Base image ($IMG_TAG)"
 if [ "$REBUILD_BASE" = "1" ] || ! docker image inspect "$IMG_TAG" >/dev/null 2>&1; then
   docker build -t "$IMG_TAG" - <<'DOCKERFILE' || die "base image build"
+FROM rust:1.97.1-bookworm AS toolchain
 FROM ubuntu:24.04
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
     systemd systemd-sysv \
     curl ca-certificates gnupg lsb-release \
-    build-essential git openssl \
+    build-essential git openssl python3 pkg-config libssl-dev cmake clang util-linux \
   && rm -rf /var/lib/apt/lists/*
 # PostgreSQL 18 via the PGDG apt repo (Ubuntu 24.04 "noble" default apt only
 # ships PG16). postgresql-18 itself bundles pg_stat_statements/pg_trgm/
@@ -253,12 +190,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends valkey-server p
 # three small containers.
 RUN mkdir -p /etc/containers \
   && printf '[storage]\ndriver = "vfs"\nrunroot = "/run/containers/storage"\ngraphroot = "/var/lib/containers/storage"\n' > /etc/containers/storage.conf
-# Go (matches the retired .github/workflows/xinchuang-ci.yml (removed; see webmail.yml, rust-floor.yml)'s go-version). Arch-detected
-# so the smoke also runs on arm64 Docker hosts (Apple-silicon dev boxes), not
-# just the amd64 CI runner (dpkg arch names == Go tarball arch names here).
-RUN curl -fsSL "https://go.dev/dl/go1.26.6.linux-$(dpkg --print-architecture).tar.gz" -o /tmp/go.tgz \
-  && tar -C /usr/local -xzf /tmp/go.tgz && rm /tmp/go.tgz
-ENV PATH="/usr/local/go/bin:/root/go/bin:${PATH}"
+COPY --from=toolchain /usr/local/rustup /usr/local/rustup
+COPY --from=toolchain /usr/local/cargo /usr/local/cargo
+ENV PATH="/usr/local/cargo/bin:${PATH}" RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/usr/local/cargo
+RUN rustc --version && cargo --version
 # Node (webmail build): 26.x matches the xinchuang-ci.yml webmail steps
 # (actions/setup-node node-version: '26'). Older npm re-resolves transitive
 # ranges (e.g. picomatch ^3 || ^4) differently and fails `npm ci` against the
@@ -338,12 +273,7 @@ done
 # artifacts, /etc/setjoin, /opt/setjoin) stays inside the throwaway container,
 # never leaking root-owned files back onto the host checkout.
 say "Staging repo into the container"
-# Drop .git from the in-container copy: Go 1.24+ stamps VCS info by default, and
-# a repo whose .git is owned by the host runner user (CI checkout) but built as
-# container-root trips git's dubious-ownership guard → `cargo build` fails with
-# "error obtaining VCS status: exit status 128". A throwaway build copy needs no
-# git history; removing it makes buildvcs=auto skip stamping. (Matches the manual
-# rsync --exclude .git path that already passed.)
+# Fixture builds use a private source tree without checkout metadata.
 docker exec "$C" bash -c 'rm -rf /root/setjoin && cp -a /mnt/repo-src /root/setjoin && rm -rf /root/setjoin/.git' ||
   die "repo stage"
 
@@ -391,11 +321,10 @@ docker exec -e RESUME_INSTALL="$RESUME_INSTALL" \
 set -euo pipefail
 cd /root/setjoin
 
-echo ">> build mailserverd + authserverd"
+echo ">> build setjoind, matching mailctl, updater and webmail"
+( cd webmail && npm ci --no-audit --no-fund )
 bash scripts/ci/build.sh
-
-echo ">> build webmail"
-( cd webmail && npm ci --no-audit --no-fund && npm run build )
+test -s webmail/build/index.html
 
 echo ">> start postgres, provision the password-authenticated 'mail' superuser role"
 service postgresql start
@@ -439,20 +368,16 @@ export S3_ACCESS_KEY="$SMOKE_S3_USER"
 export S3_SECRET_KEY="$SMOKE_S3_PASS"
 bash deploy/scripts/install.sh
 
-echo ">> assert /ready — real HTTPS listener first, :80 fallback (never trust"
-echo "   a bare :80 301 as healthy — the exact class the G1 upgrade.sh fix closed)"
-ready=0
-for _ in $(seq 1 15); do
-  if curl -skf --max-time 3 https://127.0.0.1/ready >/dev/null; then ready=1; echo "READY via https:443"; break; fi
-  if curl -sf --max-time 3 -o /dev/null -w "%{http_code}" http://127.0.0.1:80/ready 2>/dev/null | grep -q "^200$"; then ready=1; echo "READY via http:80 fallback"; break; fi
-  sleep 2
-done
-if [ "$ready" != "1" ]; then
-  echo "READY probe FAILED"
-  systemctl status setjoin --no-pager || true
-  journalctl -u setjoin --no-pager -n 100 || true
-  exit 1
-fi
+source deploy/scripts/lib-livekit.sh
+systemctl is-active --quiet setjoind.service
+systemctl is-active --quiet setjoind.socket
+test -L /opt/setjoin/current
+cmp server/setjoind /opt/setjoin/current/setjoind
+cmp server/mailctl /opt/setjoin/current/mailctl
+http=$(config_env_value /etc/setjoin/setjoind.env GATEWAY_LISTEN)
+verify_setjoind_readiness /etc/setjoin/config.env "$http"
+curl -skf --max-time 5 https://127.0.0.1/ready >/dev/null
+curl -skf --max-time 5 https://127.0.0.1/ | cmp - /opt/setjoin/current/webmail/index.html
 
 echo ">> assert the constrained native-RLS DSN shape shipped (install default)"
 # dsn-split contract (install.sh header): config.env carries only the
@@ -460,7 +385,7 @@ echo ">> assert the constrained native-RLS DSN shape shipped (install default)"
 # root only) and must not leak back into the runtime-account-readable file.
 grep -q '^DB_DSN=postgres://setjoin_app:' /etc/setjoin/config.env
 grep -q '^USE_EXTERNAL_IP=true$'          /etc/setjoin/config.env
-! grep -qE '^DB_(WORKER|OWNER|DIRECT_OWNER)_DSN=' /etc/setjoin/config.env
+if grep -qE '^DB_(WORKER|OWNER|DIRECT_OWNER)_DSN=' /etc/setjoin/config.env; then exit 1; fi
 CRED_ENV=/etc/setjoin/db-credentials.d/db-credentials.env
 [ -f "$CRED_ENV" ]
 grep -q '^DB_WORKER_DSN=postgres://setjoin_worker:' "$CRED_ENV"
@@ -487,17 +412,7 @@ psql "$DB_DIRECT_OWNER_DSN" -X -v ON_ERROR_STOP=1 -tAc "
 " | grep -qx 'https://mail.example.com'
 echo "bootstrap authority + Guest public origin: OK"
 
-echo ">> assert setjoin-auth is running + a REAL login round-trip through the"
-echo "   gateway (POST /auth/login with the installer-seeded admin). This is the"
-echo "   assertion that was missing when the 2026-07-06 real deploy shipped with"
-echo "   a dead login path and a green /ready-only smoke."
-systemctl is-active setjoin-auth
-# Success = the auth round-trip completed with VERIFIED credentials: either a
-# token was issued, or the fresh-install default MFA policy answered
-# mfa_enrollment_required (feature.require_mfa=true + mfa_enforcement_mode=
-# required in the baseline; authserver only emits that status AFTER the
-# password verified — a wrong password is a plain 401, a dead auth upstream
-# is a 502, and neither matches).
+echo ">> verify admin credentials through setjoind"
 login_ok=0
 for _ in $(seq 1 10); do
   login_resp="$(curl -sk --max-time 10 -X POST https://127.0.0.1/auth/login \
@@ -507,135 +422,67 @@ for _ in $(seq 1 10); do
   sleep 2
 done
 if [ "$login_ok" != "1" ]; then
-  echo "LOGIN round-trip FAILED — last response: ${login_resp:-<empty>}"
-  systemctl status setjoin-auth --no-pager || true
-  journalctl -u setjoin-auth --no-pager -n 100 || true
-  journalctl -u setjoin --no-pager -n 50 || true
+  echo "LOGIN round-trip FAILED"
+  systemctl status setjoind --no-pager || true
+  journalctl -u setjoind --no-pager -n 100 || true
   exit 1
 fi
-echo "LOGIN round-trip: OK — credentials verified through gateway → authserver"
-echo "   (token issued, or default MFA policy demanded enrollment: $(printf '%s' "$login_resp" | head -c 120))"
+echo "LOGIN round-trip verified"
 echo "INSTALL_SMOKE_PASS"
 INNER
 rc=$?
 [ "$rc" -eq 0 ] || die "install smoke (build / DB provision / install.sh / ready-probe / auth login round-trip)"
 
-# ── 5. UPGRADE smoke: rebuild → upgrade.sh → assert /ready ──────────────────
-say "Upgrade smoke"
+say "Configuration refresh and rollback"
 docker exec -i "$C" bash -s <<'INNER'
 set -euo pipefail
 cd /root/setjoin
-
-echo ">> build fresh setjoin-server + setjoin-auth + setjoind + mailctl (same commit — see header's honest scope note)"
-(
-  cd server
-  cargo build --release --locked -p setjoind -p setjoin-mailctl
-  install -m 0755 target/release/setjoin-server-shim /tmp/setjoin-server.new
-  install -m 0755 target/release/setjoin-auth-shim /tmp/setjoin-auth.new
-  install -m 0755 target/release/setjoind /tmp/setjoind.new
-  install -m 0755 target/release/mailctl /tmp/mailctl.new
-)
-
-echo ">> run upgrade.sh"
-if [ -L /opt/setjoin/current ]; then
-  before="$(readlink /opt/setjoin/current)"
-  if output="$(bash deploy/scripts/upgrade.sh /tmp/setjoin-server.new /tmp/mailctl.new \
-      /root/setjoin/webmail/build /tmp/setjoin-auth.new /tmp/setjoind.new 2>&1)"; then
-    echo "IMMUTABLE_LAYOUT_FAIL — retired positional upgrade unexpectedly succeeded"
-    exit 1
-  fi
-  printf '%s\n' "$output" | grep -Fq 'transactional immutable layout' || {
-    echo "IMMUTABLE_LAYOUT_FAIL — refusal did not name the transactional immutable layout"
-    exit 1
-  }
-  [ "$(readlink /opt/setjoin/current)" = "$before" ] || {
-    echo "IMMUTABLE_LAYOUT_FAIL — rejected legacy upgrade changed current"
-    exit 1
-  }
-  printf '%s\n' "$before" > /tmp/setjoin-immutable-current
-  echo "Retired positional upgrade refused without changing current: OK"
-else
-bash deploy/scripts/upgrade.sh /tmp/setjoin-server.new /tmp/mailctl.new \
-  /root/setjoin/webmail/build /tmp/setjoin-auth.new /tmp/setjoind.new
-fi
-
-echo ">> assert /ready after upgrade"
-ready=0
-for _ in $(seq 1 15); do
-  if curl -skf --max-time 3 https://127.0.0.1/ready >/dev/null; then ready=1; echo "READY via https:443"; break; fi
-  if curl -sf --max-time 3 -o /dev/null -w "%{http_code}" http://127.0.0.1:80/ready 2>/dev/null | grep -q "^200$"; then ready=1; echo "READY via http:80 fallback"; break; fi
-  sleep 2
-done
-if [ "$ready" != "1" ]; then
-  echo "READY probe FAILED after upgrade"
-  systemctl status setjoin --no-pager || true
-  journalctl -u setjoin --no-pager -n 100 || true
+before=$(readlink /opt/setjoin/current)
+if bash deploy/scripts/upgrade.sh /opt/setjoin/current/setjoind; then
+  echo 'Retired positional upgrade unexpectedly passed' >&2
   exit 1
 fi
+test "$(readlink /opt/setjoin/current)" = "$before"
+bash deploy/scripts/upgrade.sh refresh-setjoind-env
 echo "UPGRADE_SMOKE_PASS"
-INNER
-rc=$?
-[ "$rc" -eq 0 ] || die "upgrade smoke (rebuild / upgrade.sh / ready-probe)"
 
-# ── 6. ROLLBACK exercise: force upgrade.sh's failure path for real ─────────
-say "Rollback exercise"
-if docker exec "$C" test -L /opt/setjoin/current; then
-  docker exec -i "$C" bash -s <<'INNER'
-set -euo pipefail
-test "$(readlink /opt/setjoin/current)" = "$(cat /tmp/setjoin-immutable-current)"
-systemctl is-active setjoin-auth setjoin
-curl -skf --max-time 3 https://127.0.0.1/ready >/dev/null
-echo "IMMUTABLE_ROLLBACK_DEFERRED_PASS — legacy mutation is fenced; signed success/rollback is exercised by transactional-updater-rehearsal.sh"
-INNER
-  rc=$?
-  [ "$rc" -eq 0 ] || die "immutable-layout legacy fence / ready-probe"
-else
-  docker exec -i "$C" bash -s <<'INNER'
-set -euo pipefail
-cd /root/setjoin
+# Keep the replacement HTTP listener occupied until the real refresh fails.
+# The original HTTP listener must become ready again without operator action.
+python3 - <<'PY'
+from pathlib import Path
+import socket
+import subprocess
 
-echo ">> install a deliberately broken 'new binary' (exits 1 immediately)"
-printf '#!/bin/sh\nexit 1\n' > /tmp/mailserverd.broken
-chmod +x /tmp/mailserverd.broken
-rm -rf /tmp/webmail.broken
-cp -a /root/setjoin/webmail/build /tmp/webmail.broken
-printf 'must-be-rolled-back\n' > /tmp/webmail.broken/rollback-probe.txt
-
-echo ">> run upgrade.sh with the broken binary — it MUST fail and roll back"
-if bash deploy/scripts/upgrade.sh /tmp/mailserverd.broken "" /tmp/webmail.broken; then
-  echo "ROLLBACK_EXERCISE_FAIL — upgrade.sh reported success with a broken binary (should have failed + rolled back)"
-  exit 1
-fi
-echo "upgrade.sh correctly reported failure (non-zero exit) on the broken binary."
-
-echo ">> assert the service is healthy again on the ROLLED-BACK (previous, working) binary"
-ready=0
-for _ in $(seq 1 15); do
-  if curl -skf --max-time 3 https://127.0.0.1/ready >/dev/null; then ready=1; echo "READY via https:443 (post-rollback)"; break; fi
-  if curl -sf --max-time 3 -o /dev/null -w "%{http_code}" http://127.0.0.1:80/ready 2>/dev/null | grep -q "^200$"; then ready=1; echo "READY via http:80 fallback (post-rollback)"; break; fi
-  sleep 2
-done
-if [ "$ready" != "1" ]; then
-  echo "READY probe FAILED after rollback — service did not recover"
-  systemctl status setjoin --no-pager || true
-  journalctl -u setjoin --no-pager -n 100 || true
-  exit 1
-fi
-[ -f /opt/setjoin/mailserverd.prev ] && echo "rollback artifact present: /opt/setjoin/mailserverd.prev"
-[ ! -e /opt/setjoin/webmail/rollback-probe.txt ] ||
-  { echo "ROLLBACK_EXERCISE_FAIL — broken Webmail build survived rollback"; exit 1; }
-echo "webmail rollback: OK"
+cfg = Path("/etc/setjoin/config.env")
+source = cfg.read_bytes()
+paths = [Path("/etc/setjoin") / f"{name}.env" for name in ("setjoind", "setjoind-auth", "smtp", "federation", "storage", "tls")]
+paths += [Path("/etc/systemd/system") / f"setjoind.{suffix}" for suffix in ("service", "socket")]
+before = {path: (path.read_bytes(), path.stat().st_mode) for path in paths}
+with socket.socket() as occupied:
+    occupied.bind(("127.0.0.1", 0))
+    occupied.listen()
+    try:
+        cfg.write_bytes(source + f"\nGATEWAY_LISTEN=127.0.0.1:{occupied.getsockname()[1]}\n".encode())
+        result = subprocess.run(["bash", "deploy/scripts/upgrade.sh", "refresh-setjoind-env"], capture_output=True)
+        if result.returncode == 0 or b"Restored previous unified configuration." not in result.stdout:
+            raise RuntimeError("refresh did not prove automatic rollback after the occupied listener")
+    finally:
+        cfg.write_bytes(source)
+if any((path.read_bytes(), path.stat().st_mode) != expected for path, expected in before.items()):
+    raise RuntimeError("rollback left a changed projection or unit")
+PY
+test "$(readlink /opt/setjoin/current)" = "$before"
+test ! -e /opt/setjoin/.refresh-pending
+systemctl is-active --quiet setjoind.service
+systemctl is-active --quiet setjoind.socket
+source deploy/scripts/lib-livekit.sh
+http=$(config_env_value /etc/setjoin/setjoind.env GATEWAY_LISTEN)
+verify_setjoind_readiness /etc/setjoin/config.env "$http"
+curl -skf --max-time 5 https://127.0.0.1/ready >/dev/null
 echo "ROLLBACK_SMOKE_PASS"
 INNER
-  rc=$?
-  [ "$rc" -eq 0 ] || die "rollback exercise (broken-binary upgrade / rollback / post-rollback ready-probe)"
-fi
-
+rc=$?
+[ "$rc" -eq 0 ] || die "immutable-layout refresh and automatic rollback"
 say "RESULT: PASS"
-echo "Install (incl. a real admin login through the gateway → authserver, on the"
-echo "constrained native-RLS DSN shape) and the applicable upgrade boundary asserted healthy."
-echo "Immutable installs prove the retired positional path is fenced here; the signed"
-echo "success and rollback mutations run in transactional-updater-rehearsal.sh."
-echo "Coverage ceiling: same-commit upgrade only (no cross-schema-version migration"
-echo "exercised); privileged container, not a real VM — see this script's header."
-exit 0
+echo "Fresh install, constrained login, configuration refresh and rollback verified."
+echo "Signed cross-version upgrades are exercised by transactional-updater-rehearsal.sh."

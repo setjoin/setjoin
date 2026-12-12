@@ -533,10 +533,8 @@ async fn step(
             } else {
                 migration::registry(&a.owner, &m, root, "current", "preflight").await?
             };
-            host::preflight().await?;
-            let unit_dsn_roles = host::inspect_gateway_db_dsn_roles(Path::new(
-                "/etc/systemd/system/setjoin-gateway.service",
-            ));
+            let primary_unit = host::preflight(root).await?;
+            let unit_dsn_roles = host::inspect_gateway_db_dsn_roles(&primary_unit);
             let rls_report = setjoin_pg::rls_preflight::inspect_rls_posture_client(
                 &a.owner.client,
                 setjoin_pg::rls_preflight::PostureContext::OperatorOwner,
@@ -590,7 +588,7 @@ async fn step(
         }
         "stage_release" => {
             let staged = stage::stage(store, root, &e.release_id, &e.manifest_digest)?;
-            host::require_unit_binaries(&staged)?;
+            host::require_unit_binaries(&staged).await?;
             Ok(json!({"release_id":e.release_id,"installed_path":e.release_id}))
         }
         "stop_core" => {
@@ -607,8 +605,7 @@ async fn step(
             Ok(json!({"current_release":e.release_id}))
         }
         "start_and_readiness" => {
-            host::start().await?;
-            host::readiness().await?;
+            host::restart_and_verify(root).await?;
             Ok(json!({"core_readiness":"passed"}))
         }
         "commit_checks" => {
@@ -635,12 +632,11 @@ async fn rollback(
     if stage::active(root, "current")? == e.release_id {
         let old = stage::active(root, "previous")?;
         if old != e.release_id {
-            host::require_unit_binaries(&root.join("releases").join(&old))?;
+            host::require_unit_binaries(&root.join("releases").join(&old)).await?;
         }
         stage::previous(root, &e.release_id)?;
     }
-    host::start().await?;
-    host::readiness().await?;
+    host::restart_and_verify(root).await?;
     a.probe.data_contract().await?;
     a.probe.post_commit().await?;
     let target = migration::installed_manifest(root, "current")?;

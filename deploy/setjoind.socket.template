@@ -1,0 +1,14 @@
+[Unit]
+Description=Setjoin loopback HTTP socket
+ConditionPathExists={{RUNTIME_DIR}}/setjoind
+
+[Socket]
+Service=setjoind.service
+FileDescriptorName=http
+ListenStream={{GATEWAY_LISTEN}}
+Accept=no
+NoDelay=true
+Backlog=4096
+
+[Install]
+WantedBy=sockets.target

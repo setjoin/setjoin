@@ -16,8 +16,8 @@ Never enable the feature in a shipped build.
   root-owned) with at least the built-in two-signature floor and the manifest's own
   threshold, judged at the manifest's `published_at` (adoption does not re-judge
   freshness); (3) every installed non-webmail artifact (binaries, recovery guide,
-  SBOM, provenance) must match the signed size and SHA-256. Failure is "refusing to
-  adopt" before any `*.prev` is quarantined; `current` is untouched.
+  SBOM, provenance) must match the signed size and SHA-256. A refusal leaves
+  `current` and the existing release tree untouched.
 - Not covered: the webmail tree (the signed tarball is not kept; it is bound only
   by the local evidence digest) and config.env content.
 - Without a trust-roots file adoption of a managed release is refused. Operator
@@ -27,8 +27,8 @@ Never enable the feature in a shipped build.
 - A release carrying both `adoption.json` and `manifest.json` is refused (in adoption
   and in activation/rollback validation): a stray `adoption.json` cannot divert a
   managed release onto the self-hashed path.
-- A release with only `adoption.json` is a legacy cohort adopted from a flat install;
-  it is self-hashed by design and carries no signed claim.
+- A release with only `adoption.json` is a complete self-hashed unified first
+  installation. It carries no signed claim.
 - Every file, directory and tree entry the updater trusts must be owned by root (or
   the euid, which is root in production): `files::open`, tree walk and `secure_dir`.
 

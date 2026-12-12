@@ -104,6 +104,7 @@ psql_a() {
 set -Eeuo pipefail
 sql="$1"
 source /etc/setjoin/config.env
+source /etc/setjoin/db-credentials.d/db-credentials.env
 psql "$DB_DIRECT_OWNER_DSN" -X -v ON_ERROR_STOP=1 -tAc "$sql"
 INNER
 }
@@ -183,7 +184,7 @@ fresh_token() {
 wait_stack() {
   local ready=0
   for _ in $(seq 1 90); do
-    if docker exec "$A" systemctl is-active --quiet postgresql setjoin-auth setjoin &&
+    if docker exec "$A" systemctl is-active --quiet postgresql setjoind.socket setjoind.service &&
        docker exec "$A" curl -skf --max-time 3 https://127.0.0.1/ready >/dev/null 2>&1 &&
        docker run --rm --network "container:$A" --entrypoint /bin/sh minio/mc \
          -c 'mc alias set local http://127.0.0.1:9000 "$1" "$2" >/dev/null && mc ready local >/dev/null' \
@@ -195,14 +196,14 @@ wait_stack() {
   done
   [ "$ready" = "1" ] || {
     docker logs "$MINIO" >&2 || true
-    docker exec "$A" systemctl --no-pager --full status postgresql setjoin-auth setjoin >&2 || true
+    docker exec "$A" systemctl --no-pager --full status postgresql setjoind.socket setjoind.service >&2 || true
     die "restored A stack did not become ready"
   }
 }
 
 set_recovery_flags() {
   # Continuity recovery capabilities are unconditionally enabled in V311; keep A healthy across restarts.
-  docker exec "$A" systemctl restart setjoin
+  docker exec "$A" systemctl restart setjoind
   for _ in $(seq 1 30); do
     if docker exec "$A" curl -skf --max-time 3 https://127.0.0.1/ready >/dev/null 2>&1; then
       return
@@ -254,12 +255,12 @@ grep -Ev '^CLAMAV_ADDR=' "$cfg" >"$tmp"
 printf 'CLAMAV_ADDR=127.0.0.1:3310\n' >>"$tmp"
 chmod 0600 "$tmp"
 mv "$tmp" "$cfg"
-systemctl restart setjoin
+bash /root/setjoin/deploy/scripts/upgrade.sh refresh-setjoind-env
 for _ in $(seq 1 30); do
   curl -skf --max-time 3 https://127.0.0.1/ready >/dev/null && exit 0
   sleep 1
 done
-journalctl -u setjoin --no-pager -n 120 >&2
+journalctl -u setjoind --no-pager -n 120 >&2
 exit 1
 INNER
   set_recovery_flags false
@@ -269,6 +270,7 @@ db_digest() {
   docker exec -i "$A" bash -s <<'INNER'
 set -Eeuo pipefail
 source /etc/setjoin/config.env
+source /etc/setjoin/db-credentials.d/db-credentials.env
 exclude_args=()
 while IFS= read -r relation; do
   [ -n "$relation" ] && exclude_args+=(--exclude-table-data="$relation")
@@ -293,6 +295,7 @@ threat_feed_digest() {
   docker exec -i "$A" bash -s <<'INNER'
 set -Eeuo pipefail
 source /etc/setjoin/config.env
+source /etc/setjoin/db-credentials.d/db-credentials.env
 psql "$DB_DIRECT_OWNER_DSN" -X -v ON_ERROR_STOP=1 -tAqc \
   "COPY (SELECT cidr::text, source FROM threat_feed_blocks ORDER BY cidr::text, source) TO STDOUT" |
   sha256sum | awk '{print $1}'
@@ -415,8 +418,8 @@ snapshot_machine() {
   local minio_image rootfs="$SNAPSHOT_DIR/machine-rootfs.tar"
   minio_image="$(docker inspect -f '{{.Image}}' "$MINIO")"
   printf '%s\n' "$minio_image" >"$EVIDENCE_DIR/minio-image-id.txt"
-  docker exec "$A" systemctl stop \
-    setjoin setjoin-auth setjoin-updater setjoin-sfu setjoin-valkey clamav-daemon postgresql
+  docker exec "$A" /usr/local/sbin/setjoinctl stop --allow-updater-stop
+  docker exec "$A" systemctl stop clamav-daemon postgresql
   docker stop --time 30 "$MINIO" >/dev/null
   docker exec "$A" tar --one-file-system --xattrs --acls --numeric-owner \
     --exclude=./dev --exclude=./mnt --exclude=./proc --exclude=./run \
@@ -470,6 +473,7 @@ set -Eeuo pipefail
 raw="$1"
 prefix="$2"
 source /etc/setjoin/config.env
+source /etc/setjoin/db-credentials.d/db-credentials.env
 psql "$DB_DIRECT_OWNER_DSN" -X -v ON_ERROR_STOP=1 -tA \
   -v raw="$raw" -v header="<setjoin-u8-rewind@${prefix}.test>" <<'SQL'
 SELECT deliver(

@@ -1,11 +1,14 @@
 [Unit]
 Description=Setjoin native HTTPS socket
+ConditionPathExists={{RUNTIME_DIR}}/setjoind
 
 [Socket]
 ListenStream={{HTTPS_LISTEN}}
 FileDescriptorName=https
-Service=setjoin-gateway.service
+Service=setjoind.service
+Accept=no
 NoDelay=true
+Backlog=4096
 
 [Install]
 WantedBy=sockets.target

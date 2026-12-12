@@ -120,6 +120,7 @@ psql_env() {
 set -Eeuo pipefail
 sql="$1"
 source /etc/setjoin/config.env
+source /etc/setjoin/db-credentials.d/db-credentials.env
 psql "$DB_DIRECT_OWNER_DSN" -X -v ON_ERROR_STOP=1 -tAc "$sql"
 INNER
 }
@@ -203,6 +204,7 @@ end="# ${prefix}-d5-federation-end"
 sed -i "/^${begin}$/,/^${end}$/d" /etc/setjoin/config.env
 cat >>/etc/setjoin/config.env <<EOF
 $begin
+FEDERATION_ENABLED=true
 FEDERATION_LOCAL_DOMAIN=$domain
 FEDERATION_LISTEN_ADDR=:7443
 FEDERATION_CERT=$dir/leaf.crt
@@ -224,8 +226,8 @@ INNER
 
 restart_and_wait() {
   local env="$1"
-  docker exec "${CONTAINER[$env]}" systemctl reset-failed setjoin
-  docker exec "${CONTAINER[$env]}" systemctl restart setjoin
+  docker exec "${CONTAINER[$env]}" systemctl reset-failed setjoind
+  docker exec "${CONTAINER[$env]}" bash /root/setjoin/deploy/scripts/upgrade.sh refresh-setjoind-env
   local _
   for _ in $(seq 1 45); do
     if docker exec "${CONTAINER[$env]}" \
@@ -265,7 +267,7 @@ enabled="$2"
 if ! grep -Eq '^[[:space:]]*127\.0\.0\.1[[:space:]].*([[:space:]]|^)mail\.example\.com([[:space:]]|$)' /etc/hosts; then
   printf '127.0.0.1 mail.example.com # %s-d5-mailctl\n' "$prefix" >>/etc/hosts
 fi
-exec /opt/setjoin/mailctl feature set feature.federation "$enabled" --yes
+exec /opt/setjoin/current/mailctl feature set feature.federation "$enabled" --yes
 INNER
 }
 
@@ -295,14 +297,14 @@ assert_srv() {
 journal_cursor() {
   local env="$1"
   docker exec "${CONTAINER[$env]}" \
-    journalctl -u setjoin -n 0 --show-cursor --no-pager |
+    journalctl -u setjoind -n 0 --show-cursor --no-pager |
     sed -n 's/^-- cursor: //p'
 }
 
 journal_after_cursor() {
   local env="$1" cursor="$2" out="$3"
   docker exec "${CONTAINER[$env]}" \
-    journalctl -u setjoin --after-cursor="$cursor" --no-pager >"$out"
+    journalctl -u setjoind --after-cursor="$cursor" --no-pager >"$out"
 }
 
 ensure_dns_srv() {
@@ -417,7 +419,7 @@ prepare_action() {
   upsert_peer a c "$EVIDENCE_DIR/public-anchors/${DOMAIN[c]}.ca.crt" room true
   upsert_peer c a "$EVIDENCE_DIR/public-anchors/${DOMAIN[a]}.ca.crt" room true
   for _ in $(seq 1 30); do
-    docker exec "${CONTAINER[a]}" journalctl -u setjoin --since "5 minutes ago" --no-pager \
+    docker exec "${CONTAINER[a]}" journalctl -u setjoind --since "5 minutes ago" --no-pager \
       >"$EVIDENCE_DIR/hub-streams-a.log"
     if grep -Eq 'msg="federation: dialed peer".*peer=org-b\.test' \
          "$EVIDENCE_DIR/hub-streams-a.log" &&
@@ -982,7 +984,7 @@ set -Eeuo pipefail
 prefix="$1"
 sed -i "/^# ${prefix}-d5-federation-begin$/,/^# ${prefix}-d5-federation-end$/d" \
   /etc/setjoin/config.env
-systemctl restart setjoin
+bash /root/setjoin/deploy/scripts/upgrade.sh refresh-setjoind-env
 INNER
   done
   printf 'D5_CLEANUP_PASS\n'

@@ -16,16 +16,13 @@ export TEST_DB_DSN=postgres://postgres:gofree@127.0.0.1:55452/$DB_NAME
 bash scripts/load-test-schema.sh >"$PGDATA_FIXTURE/schema.log" 2>&1 || { tail -50 "$PGDATA_FIXTURE/schema.log"; exit 1; }
 # Password/role setup is confined to this container's new cluster.
 psql -h 127.0.0.1 -p 55452 -U postgres -d "$DB_NAME" -v ON_ERROR_STOP=1 -qc "ALTER ROLE setjoin_updater PASSWORD 'updater_e2e'"
-fixture_cases="apply interrupted tampered-artifact nested-comment rollback"
+fixture_cases="apply interrupted tampered-artifact nested-comment rollback legacy-class"
 if [ -n "${REL3_RECOVERY_CASE:-}" ]; then fixture_cases=apply; fi
 for fixture_case in $fixture_cases; do
   REL2_INSTALLER_CASE="$fixture_case" python3 server/bins/updater/tests/installer.py "$@"
 done
 
-if [ "${REL3_RECORD_ALL_RECOVERY:-}" = 1 ]; then
-  REL3_RECOVERY_CASE=response-loss REL2_INSTALLER_CASE=apply python3 server/bins/updater/tests/installer.py "$@"
-fi
-if [ "${REL3_RECOVERY_CASE:-}" = authored ] && [ "${2:-}" != --go ]; then
+if [ "${REL3_RECOVERY_CASE:-}" = authored ]; then
   REL3_RECOVERY_CASE=response-loss REL2_INSTALLER_CASE=apply python3 server/bins/updater/tests/installer.py "$@"
   REL3_RECOVERY_CASE='' REL3_SWAP_ONLY=1 REL2_INSTALLER_CASE=apply python3 server/bins/updater/tests/installer.py "$@"
 fi

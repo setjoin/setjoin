@@ -102,16 +102,7 @@ pub(crate) fn verify_tree_at(
 }
 fn target(a: &Artifact) -> Result<PathBuf> {
     Ok(match a.target.as_str() {
-        "core_mailserverd" => "mailserverd".into(),
-        "core_authserverd" => "authserverd".into(),
         "core_mailctl" => "mailctl".into(),
-        "core_setjoin_gateway" => "setjoin-gateway".into(),
-        "core_setjoin_server" => "setjoin-server".into(),
-        // #359b: optional in legacy manifests; required in post-#142 Rust-only cohorts
-        // and wherever a core unit runs it (host::require_unit_binaries).
-        "core_setjoin_auth" => "setjoin-auth".into(),
-        // #544: unified daemon present in Release N (expand, with both shims) and
-        // Release N+1 (contract, setjoind-only).
         "core_setjoind" => "setjoind".into(),
         "core_migrations" => {
             ensure!(
@@ -148,67 +139,14 @@ pub fn stage(store: &Path, root: &Path, id: &str, digest_value: &str) -> Result<
         .flatten()
         .filter(|a| a.platform == platform && a.architecture == arch)
         .collect();
-    let has_setjoind = selected.iter().any(|a| a.target == "core_setjoind");
-    let has_server = selected.iter().any(|a| a.target == "core_setjoin_server");
-    let has_auth = selected.iter().any(|a| a.target == "core_setjoin_auth");
-    let rust_only = has_server || has_setjoind;
-    if rust_only {
-        ensure!(
-            !selected.iter().any(|a| matches!(
-                a.target.as_str(),
-                "core_setjoin_gateway" | "core_mailserverd" | "core_authserverd"
-            )),
-            "release mixes post-#142 Rust binaries with legacy artifacts"
-        );
-    }
-    if has_setjoind {
-        ensure!(
-            has_server == has_auth,
-            "release with core_setjoind must include both shims or neither"
-        );
-    }
-    let required_targets: &[&str] = if has_setjoind && has_server {
-        &[
-            "core_setjoind",
-            "core_setjoin_server",
-            "core_setjoin_auth",
-            "core_mailctl",
-            "core_webmail",
-            "recovery_guide",
-            "release_sbom",
-            "release_provenance",
-        ]
-    } else if has_setjoind {
-        &[
-            "core_setjoind",
-            "core_mailctl",
-            "core_webmail",
-            "recovery_guide",
-            "release_sbom",
-            "release_provenance",
-        ]
-    } else if has_server {
-        &[
-            "core_setjoin_server",
-            "core_setjoin_auth",
-            "core_mailctl",
-            "core_webmail",
-            "recovery_guide",
-            "release_sbom",
-            "release_provenance",
-        ]
-    } else {
-        &[
-            "core_mailserverd",
-            "core_authserverd",
-            "core_mailctl",
-            "core_webmail",
-            "recovery_guide",
-            "release_sbom",
-            "release_provenance",
-            "core_setjoin_gateway",
-        ]
-    };
+    let required_targets: &[&str] = &[
+        "core_setjoind",
+        "core_mailctl",
+        "core_webmail",
+        "recovery_guide",
+        "release_sbom",
+        "release_provenance",
+    ];
     for required in required_targets {
         ensure!(
             selected.iter().filter(|a| a.target == *required).count() == 1,
@@ -279,14 +217,7 @@ pub fn stage(store: &Path, root: &Path, id: &str, digest_value: &str) -> Result<
                 }
                 let executable = matches!(
                     a.target.as_str(),
-                    "core_mailserverd"
-                        | "core_authserverd"
-                        | "core_mailctl"
-                        | "core_setjoin_gateway"
-                        | "core_setjoin_server"
-                        | "core_setjoin_auth"
-                        | "core_setjoind"
-                        | "compatible_sidecar"
+                    "core_mailctl" | "core_setjoind" | "compatible_sidecar"
                 );
                 let mut out = std::fs::OpenOptions::new()
                     .write(true)
@@ -377,6 +308,41 @@ fn extract_webmail(file: fs::File, dest: &Path, a: &Artifact) -> Result<()> {
     ensure!(dest.join("index.html").exists(), "webmail lacks index.html");
     Ok(())
 }
+pub(crate) fn reject_obsolete(dir: &Path) -> Result<()> {
+    for name in [
+        "setjoin-server",
+        "setjoin-auth",
+        "setjoin-gateway",
+        "mailserverd",
+        "authserverd",
+    ] {
+        ensure!(
+            !entry_exists(&dir.join(name))?,
+            "obsolete executable {name} in release"
+        );
+    }
+    Ok(())
+}
+
+pub(crate) fn require_unified(dir: &Path) -> Result<()> {
+    reject_obsolete(dir)?;
+    for name in ["setjoind", "mailctl"] {
+        let metadata = open(&dir.join(name), false)?.metadata()?;
+        ensure!(
+            metadata.mode() & 0o111 != 0 && metadata.len() != 0,
+            "missing executable {name}"
+        );
+    }
+    ensure!(
+        open(&dir.join("webmail/index.html"), false)?
+            .metadata()?
+            .len()
+            != 0,
+        "empty webmail entry point"
+    );
+    Ok(())
+}
+
 pub fn verify_installed(dir: &Path, id: &str, digest_value: &str) -> Result<()> {
     existing_dir(dir)?;
     ensure!(
@@ -388,72 +354,8 @@ pub fn verify_installed(dir: &Path, id: &str, digest_value: &str) -> Result<()> 
         m.release_id == id && sha256(&m.canonical()?) == digest_value,
         "installed manifest identity differs"
     );
-    let has_setjoind = m
-        .artifacts
-        .iter()
-        .flatten()
-        .any(|a| a.target == "core_setjoind");
-    let has_server = m
-        .artifacts
-        .iter()
-        .flatten()
-        .any(|a| a.target == "core_setjoin_server");
-    let has_auth = m
-        .artifacts
-        .iter()
-        .flatten()
-        .any(|a| a.target == "core_setjoin_auth");
-    if has_setjoind || has_server {
-        ensure!(
-            !m.artifacts.iter().flatten().any(|a| matches!(
-                a.target.as_str(),
-                "core_setjoin_gateway" | "core_mailserverd" | "core_authserverd"
-            )),
-            "installed release mixes post-#142 Rust binaries with legacy artifacts"
-        );
-    }
-    if has_setjoind {
-        ensure!(
-            has_server == has_auth,
-            "installed release with core_setjoind must include both shims or neither"
-        );
-    }
-    let required_files: &[&str] = if has_setjoind && has_server {
-        &[
-            "setjoind",
-            "setjoin-server",
-            "setjoin-auth",
-            "mailctl",
-            "webmail/index.html",
-            "share/docs/UPGRADE_RECOVERY.md",
-        ]
-    } else if has_setjoind {
-        &[
-            "setjoind",
-            "mailctl",
-            "webmail/index.html",
-            "share/docs/UPGRADE_RECOVERY.md",
-        ]
-    } else if has_server {
-        &[
-            "setjoin-server",
-            "setjoin-auth",
-            "mailctl",
-            "webmail/index.html",
-            "share/docs/UPGRADE_RECOVERY.md",
-        ]
-    } else {
-        &[
-            "mailserverd",
-            "authserverd",
-            "mailctl",
-            "webmail/index.html",
-            "share/docs/UPGRADE_RECOVERY.md",
-        ]
-    };
-    for name in required_files {
-        open(&dir.join(name), false)?;
-    }
+    require_unified(dir)?;
+    open(&dir.join("share/docs/UPGRADE_RECOVERY.md"), false)?;
     let e: serde_json::Value =
         serde_json::from_slice(&read(&dir.join("installed.evidence.json"), 1 << 20, false)?)?;
     ensure!(
@@ -489,12 +391,12 @@ fn switch(root: &Path, name: &str, id: &str) -> Result<()> {
     sync_dir(root)
 }
 pub fn validate_managed(root: &Path, id: &str) -> Result<()> {
-    validate_cohort(root, id, true)
+    validate_cohort(root, id)
 }
 pub fn validate_adopted(root: &Path, id: &str) -> Result<()> {
-    validate_cohort(root, id, false)
+    validate_cohort(root, id)
 }
-fn validate_cohort(root: &Path, id: &str, require_index: bool) -> Result<()> {
+fn validate_cohort(root: &Path, id: &str) -> Result<()> {
     let dir = root.join("releases").join(id);
     existing_dir(&dir)?;
     let adopted = entry_exists(&dir.join("adoption.json"))?;
@@ -519,75 +421,25 @@ fn validate_cohort(root: &Path, id: &str, require_index: bool) -> Result<()> {
         let map = e["artifacts"]
             .as_object()
             .ok_or_else(|| anyhow::anyhow!("missing adoption artifacts"))?;
-        let has_setjoind = map.contains_key("setjoind");
-        let has_server = map.contains_key("setjoin-server");
-        let has_auth = map.contains_key("setjoin-auth");
-        let size_range = if has_setjoind { 3..=6 } else { 4..=6 };
         ensure!(
-            size_range.contains(&map.len()),
+            map.len() == 3
+                && ["setjoind", "mailctl", "webmail"]
+                    .iter()
+                    .all(|name| map.contains_key(*name)),
             "invalid adoption inventory"
         );
         ensure!(
             fs::read_dir(&dir)?.count() == map.len() + 1,
             "adoption inventory differs"
         );
-        let rust_only = has_server || has_setjoind;
-        if rust_only {
-            ensure!(
-                !map.contains_key("setjoin-gateway")
-                    && !map.contains_key("mailserverd")
-                    && !map.contains_key("authserverd"),
-                "adoption mixes post-#142 Rust binaries with legacy artifacts"
-            );
-        }
-        if has_setjoind {
-            ensure!(
-                has_server == has_auth,
-                "adoption with setjoind must include both shims or neither"
-            );
-        }
-        let required: &[&str] = if has_setjoind && has_server {
-            &[
-                "setjoind",
-                "setjoin-server",
-                "setjoin-auth",
-                "mailctl",
-                "webmail",
-            ]
-        } else if has_setjoind {
-            &["setjoind", "mailctl", "webmail"]
-        } else if has_server {
-            &["setjoin-server", "setjoin-auth", "mailctl", "webmail"]
-        } else {
-            &["mailserverd", "authserverd", "mailctl", "webmail"]
-        };
-        for name in required {
-            ensure!(map.contains_key(*name), "adoption missing {name}");
-        }
+        require_unified(&dir)?;
         for (name, hash) in map {
-            ensure!(
-                matches!(
-                    name.as_str(),
-                    "mailserverd"
-                        | "authserverd"
-                        | "mailctl"
-                        | "setjoin-auth"
-                        | "setjoin-gateway"
-                        | "setjoin-server"
-                        | "setjoind"
-                        | "webmail"
-                ),
-                "unknown adoption artifact"
-            );
             let actual = if name == "webmail" {
                 tree_digest(&dir.join(name), "")?
             } else {
                 setjoin_release_format::hash_artifact(open(&dir.join(name), false)?)?.1
             };
             ensure!(hash == &actual, "adoption content differs");
-        }
-        if require_index {
-            open(&dir.join("webmail/index.html"), false)?;
         }
         return Ok(());
     }
@@ -653,6 +505,7 @@ pub fn activate(root: &Path, id: &str) -> Result<()> {
     if current == id {
         return Ok(());
     }
+    validate_managed(root, &current)?;
     switch(root, "previous", &current)?;
     switch(root, "current", id)
 }
@@ -688,351 +541,30 @@ mod tests {
     }
 
     #[test]
-    fn post_142_rust_only_target_verify_installed_and_adopted_cohort() {
-        let tmp = tempfile::tempdir().unwrap();
-        fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o755)).unwrap();
-
-        // 1. target() maps core_setjoin_server -> setjoin-server
-        let dummy = Artifact {
-            id: "setjoin-server".into(),
-            class: "setjoin-server".into(),
+    fn staged_release_rejects_obsolete_targets_before_installation() {
+        let mut artifact = Artifact {
+            id: "setjoind".into(),
+            class: "setjoind".into(),
             platform: "linux".into(),
             architecture: "amd64".into(),
             size: 3,
             sha256: "a".repeat(64),
             media_type: "application/octet-stream".into(),
             cohort: "core".into(),
-            target: "core_setjoin_server".into(),
-            compatible_with_core: String::new(),
-            organization_repack: false,
-        };
-        assert_eq!(target(&dummy).unwrap(), PathBuf::from("setjoin-server"));
-
-        // 2. validate_adopted accepts post-#142 Rust-only cohort and rejects mixed cohort
-        let root = tmp.path().join("install");
-        let id = "post142-adopted";
-        let rel = root.join("releases").join(id);
-        let mut artifacts = serde_json::Map::new();
-        for (name, body) in [
-            ("mailctl", b"mailctl".as_slice()),
-            ("setjoin-auth", b"auth".as_slice()),
-            ("setjoin-server", b"server".as_slice()),
-        ] {
-            write_file(&rel.join(name), body, 0o500);
-            artifacts.insert(
-                name.into(),
-                setjoin_release_format::hash_artifact(open(&rel.join(name), false).unwrap())
-                    .unwrap()
-                    .1
-                    .into(),
-            );
-        }
-        write_file(&rel.join("webmail/index.html"), b"<html></html>", 0o400);
-        artifacts.insert(
-            "webmail".into(),
-            tree_digest(&rel.join("webmail"), "").unwrap().into(),
-        );
-        let adoption = json!({
-            "schema_version": 1,
-            "release_id": id,
-            "database_schema": 275,
-            "config_sha256": "a".repeat(64),
-            "artifacts": artifacts,
-        });
-        write_file(
-            &rel.join("adoption.json"),
-            serde_json::to_vec(&adoption).unwrap().as_slice(),
-            0o400,
-        );
-        validate_adopted(&root, id).expect("post-#142 adopted cohort valid");
-        validate_managed(&root, id).expect("post-#142 managed check valid");
-
-        // Mixed adoption (adding setjoin-gateway alongside setjoin-server) is rejected
-        let mixed_id = "mixed-adopted";
-        let mixed_rel = root.join("releases").join(mixed_id);
-        let mut mixed_artifacts = artifacts.clone();
-        for (name, body) in [
-            ("mailctl", b"mailctl".as_slice()),
-            ("setjoin-auth", b"auth".as_slice()),
-            ("setjoin-server", b"server".as_slice()),
-            ("setjoin-gateway", b"gateway".as_slice()),
-        ] {
-            write_file(&mixed_rel.join(name), body, 0o500);
-        }
-        write_file(
-            &mixed_rel.join("webmail/index.html"),
-            b"<html></html>",
-            0o400,
-        );
-        mixed_artifacts.insert(
-            "setjoin-gateway".into(),
-            setjoin_release_format::hash_artifact(
-                open(&mixed_rel.join("setjoin-gateway"), false).unwrap(),
-            )
-            .unwrap()
-            .1
-            .into(),
-        );
-        let mixed_doc = json!({
-            "schema_version": 1,
-            "release_id": mixed_id,
-            "database_schema": 275,
-            "config_sha256": "a".repeat(64),
-            "artifacts": mixed_artifacts,
-        });
-        write_file(
-            &mixed_rel.join("adoption.json"),
-            serde_json::to_vec(&mixed_doc).unwrap().as_slice(),
-            0o400,
-        );
-        let err = validate_adopted(&root, mixed_id).unwrap_err().to_string();
-        assert!(err.contains("mixes post-#142"), "{err}");
-
-        // 3. verify_installed accepts post-#142 Rust-only managed release
-        let managed_id = "post142-managed";
-        let mdir = root.join("releases").join(managed_id);
-        write_file(&mdir.join("setjoin-server"), b"server", 0o500);
-        write_file(&mdir.join("setjoin-auth"), b"auth", 0o500);
-        write_file(&mdir.join("mailctl"), b"mailctl", 0o500);
-        write_file(&mdir.join("webmail/index.html"), b"webmail", 0o400);
-        write_file(
-            &mdir.join("share/docs/UPGRADE_RECOVERY.md"),
-            b"guide",
-            0o400,
-        );
-        let doc: serde_json::Value = serde_json::from_str(include_str!(
-            "../../../crates/release-format/tests/goldens/updater-fixtures.json"
-        ))
-        .unwrap();
-        let mut mv = doc["samples"][0]["manifest"].clone();
-        mv["release_id"] = managed_id.into();
-        let template = mv["artifacts"][0].clone();
-        let make_art = |id: &str, class: &str, target: &str| {
-            let mut a = template.clone();
-            a["id"] = id.into();
-            a["class"] = class.into();
-            a["target"] = target.into();
-            a["cohort"] = "core".into();
-            a["media_type"] = "application/octet-stream".into();
-            a
-        };
-        let mut arts: Vec<serde_json::Value> = mv["artifacts"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|a| {
-                !matches!(
-                    a["class"].as_str(),
-                    Some("mailserverd" | "authserverd" | "setjoin-gateway")
-                )
-            })
-            .cloned()
-            .collect();
-        arts.push(make_art(
-            "setjoin-auth",
-            "setjoin-auth",
-            "core_setjoin_auth",
-        ));
-        arts.push(make_art(
-            "setjoin-server",
-            "setjoin-server",
-            "core_setjoin_server",
-        ));
-        arts.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
-        mv["artifacts"] = serde_json::Value::Array(arts);
-        let raw_manifest = serde_json::to_vec(&mv).unwrap();
-        let parsed = Manifest::parse(&raw_manifest).unwrap();
-        let dig = sha256(&parsed.canonical().unwrap());
-        write_file(&mdir.join("manifest.json"), &raw_manifest, 0o444);
-        write_file(
-            &mdir.join("manifest.digest"),
-            format!("{dig}\n").as_bytes(),
-            0o400,
-        );
-        let evidence = json!({
-            "schema_version": 1,
-            "release_id": managed_id,
-            "manifest_sha256": dig,
-            "content_sha256": tree_digest(&mdir, "installed.evidence.json").unwrap(),
-        });
-        write_file(
-            &mdir.join("installed.evidence.json"),
-            &serde_json::to_vec(&evidence).unwrap(),
-            0o400,
-        );
-        verify_installed(&mdir, managed_id, &dig).expect("post-#142 verify_installed passes");
-    }
-
-    #[test]
-    fn setjoind_expand_and_contract_cohorts_stage_verify_and_adopt() {
-        let tmp = tempfile::tempdir().unwrap();
-        fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o755)).unwrap();
-
-        let dummy = Artifact {
-            id: "setjoind".into(),
-            class: "setjoind".into(),
-            platform: "linux".into(),
-            architecture: "amd64".into(),
-            size: 8,
-            sha256: "b".repeat(64),
-            media_type: "application/octet-stream".into(),
-            cohort: "core".into(),
             target: "core_setjoind".into(),
             compatible_with_core: String::new(),
             organization_repack: false,
         };
-        assert_eq!(target(&dummy).unwrap(), PathBuf::from("setjoind"));
-
-        let root = tmp.path().join("install");
-        let make_adopted = |id: &str, bins: &[(&str, &[u8])]| {
-            let rel = root.join("releases").join(id);
-            let mut artifacts = serde_json::Map::new();
-            for (name, body) in bins {
-                write_file(&rel.join(name), body, 0o500);
-                artifacts.insert(
-                    (*name).into(),
-                    setjoin_release_format::hash_artifact(open(&rel.join(name), false).unwrap())
-                        .unwrap()
-                        .1
-                        .into(),
-                );
-            }
-            write_file(&rel.join("webmail/index.html"), b"<html></html>", 0o400);
-            artifacts.insert(
-                "webmail".into(),
-                tree_digest(&rel.join("webmail"), "").unwrap().into(),
-            );
-            let adoption = json!({
-                "schema_version": 1,
-                "release_id": id,
-                "database_schema": 275,
-                "config_sha256": "a".repeat(64),
-                "artifacts": artifacts,
-            });
-            write_file(
-                &rel.join("adoption.json"),
-                serde_json::to_vec(&adoption).unwrap().as_slice(),
-                0o400,
-            );
-        };
-
-        // Release N expand adoption (5 entries)
-        make_adopted(
-            "rel-n-expand",
-            &[
-                ("setjoind", b"setjoind"),
-                ("setjoin-server", b"shim-server"),
-                ("setjoin-auth", b"shim-auth"),
-                ("mailctl", b"mailctl"),
-            ],
-        );
-        validate_adopted(&root, "rel-n-expand").expect("Release N expand adoption valid");
-
-        // Release N+1 unified contract adoption (3 entries)
-        make_adopted(
-            "rel-n1-unified",
-            &[("setjoind", b"setjoind"), ("mailctl", b"mailctl")],
-        );
-        validate_adopted(&root, "rel-n1-unified").expect("Release N+1 unified adoption valid");
-        validate_managed(&root, "rel-n1-unified").expect("Release N+1 managed check valid");
-
-        // Half-shim adoption MUST fail closed
-        make_adopted(
-            "rel-half-shim",
-            &[
-                ("setjoind", b"setjoind"),
-                ("setjoin-server", b"shim-server"),
-                ("mailctl", b"mailctl"),
-            ],
-        );
-        let err = validate_adopted(&root, "rel-half-shim")
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("both shims or neither"), "{err}");
-
-        // verify_installed on Release N expand and Release N+1 unified managed releases
-        let doc: serde_json::Value = serde_json::from_str(include_str!(
-            "../../../crates/release-format/tests/goldens/updater-fixtures.json"
-        ))
-        .unwrap();
-        let base_mv = &doc["samples"][0]["manifest"];
-        let template = base_mv["artifacts"][0].clone();
-        let make_art = |id: &str, class: &str, target: &str| {
-            let mut a = template.clone();
-            a["id"] = id.into();
-            a["class"] = class.into();
-            a["target"] = target.into();
-            a["cohort"] = "core".into();
-            a["media_type"] = "application/octet-stream".into();
-            a
-        };
-
-        for (managed_id, bins) in [
-            (
-                "rel-n-managed",
-                vec![
-                    ("setjoind", "setjoind", "core_setjoind"),
-                    ("setjoin-server", "setjoin-server", "core_setjoin_server"),
-                    ("setjoin-auth", "setjoin-auth", "core_setjoin_auth"),
-                ],
-            ),
-            (
-                "rel-n1-managed",
-                vec![("setjoind", "setjoind", "core_setjoind")],
-            ),
+        assert_eq!(target(&artifact).unwrap(), PathBuf::from("setjoind"));
+        for retired in [
+            "core_setjoin_auth",
+            "core_setjoin_server",
+            "core_setjoin_gateway",
+            "core_mailserverd",
+            "core_authserverd",
         ] {
-            let mdir = root.join("releases").join(managed_id);
-            for (name, _, _) in &bins {
-                write_file(&mdir.join(name), name.as_bytes(), 0o500);
-            }
-            write_file(&mdir.join("mailctl"), b"mailctl", 0o500);
-            write_file(&mdir.join("webmail/index.html"), b"webmail", 0o400);
-            write_file(
-                &mdir.join("share/docs/UPGRADE_RECOVERY.md"),
-                b"guide",
-                0o400,
-            );
-
-            let mut mv = base_mv.clone();
-            mv["release_id"] = managed_id.into();
-            let mut arts: Vec<serde_json::Value> = mv["artifacts"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .filter(|a| {
-                    !matches!(
-                        a["class"].as_str(),
-                        Some("mailserverd" | "authserverd" | "setjoin-gateway")
-                    )
-                })
-                .cloned()
-                .collect();
-            for (id, class, target) in bins {
-                arts.push(make_art(id, class, target));
-            }
-            arts.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
-            mv["artifacts"] = serde_json::Value::Array(arts);
-            let raw_manifest = serde_json::to_vec(&mv).unwrap();
-            let parsed = Manifest::parse(&raw_manifest).unwrap();
-            let dig = sha256(&parsed.canonical().unwrap());
-            write_file(&mdir.join("manifest.json"), &raw_manifest, 0o444);
-            write_file(
-                &mdir.join("manifest.digest"),
-                format!("{dig}\n").as_bytes(),
-                0o400,
-            );
-            let evidence = json!({
-                "schema_version": 1,
-                "release_id": managed_id,
-                "manifest_sha256": dig,
-                "content_sha256": tree_digest(&mdir, "installed.evidence.json").unwrap(),
-            });
-            write_file(
-                &mdir.join("installed.evidence.json"),
-                &serde_json::to_vec(&evidence).unwrap(),
-                0o400,
-            );
-            verify_installed(&mdir, managed_id, &dig).expect("setjoind verify_installed passes");
+            artifact.target = retired.into();
+            assert!(target(&artifact).is_err());
         }
     }
 
@@ -1046,7 +578,7 @@ mod tests {
         fs::set_permissions(&store, fs::Permissions::from_mode(0o755)).unwrap();
 
         let doc: serde_json::Value = serde_json::from_str(include_str!(
-            "../../../crates/release-format/tests/goldens/updater-fixtures.json"
+            "../../../crates/release-format/tests/fixtures/updater-manifests.json"
         ))
         .unwrap();
         let base_mv = &doc["samples"][0]["manifest"];
@@ -1061,8 +593,7 @@ mod tests {
         // Install a managed current release v2.2.0 and an older previous release v2.1.0.
         let write_managed = |id: &str, ver: &str, pub_at: Timestamp, not_after: Timestamp| {
             let dir = root.join("releases").join(id);
-            write_file(&dir.join("mailserverd"), b"mailserverd", 0o500);
-            write_file(&dir.join("authserverd"), b"authserverd", 0o500);
+            write_file(&dir.join("setjoind"), b"setjoind", 0o500);
             write_file(&dir.join("mailctl"), b"mailctl", 0o500);
             write_file(&dir.join("webmail/index.html"), b"webmail", 0o400);
             write_file(&dir.join("share/docs/UPGRADE_RECOVERY.md"), b"guide", 0o400);

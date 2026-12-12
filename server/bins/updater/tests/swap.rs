@@ -1,59 +1,41 @@
-use serde_json::Value;
 use std::{fs, process::Command};
 
 #[test]
-fn installer_refuses_active_go_journal_without_changing_executables() {
-    let corpus: Value = serde_json::from_str(
-        &fs::read_to_string(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/goldens/legacy-journals.json"
-        ))
-        .unwrap(),
-    )
-    .unwrap();
-    for name in ["active", "recovery-required"] {
-        let tmp = tempfile::tempdir().unwrap();
-        let state = tmp.path().join("journal");
-        fs::create_dir(&state).unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
-        for (key, file) in [("events", "events.jsonl"), ("snapshot", "snapshot.json")] {
-            if corpus["cases"][name][key] == "" {
-                continue;
-            }
-            fs::write(
-                state.join(file),
-                corpus["cases"][name][key].as_str().unwrap(),
-            )
-            .unwrap();
-            fs::set_permissions(state.join(file), fs::Permissions::from_mode(0o600)).unwrap();
+fn foreign_journals_are_refused_without_parsing_or_mutation() {
+    use std::os::unix::fs::PermissionsExt;
+    for file in ["events.jsonl", "snapshot.json", "last-terminal.json"] {
+        for bytes in [
+            b"".as_slice(),
+            b"foreign state\n",
+            b"{\"reconciled\":true}\n",
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let state = tmp.path().join("journal");
+            fs::create_dir(&state).unwrap();
+            fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+            fs::write(state.join(file), bytes).unwrap();
+            let installed = tmp.path().join("libexec");
+            fs::create_dir(&installed).unwrap();
+            fs::write(installed.join("setjoin-updater"), "installed updater").unwrap();
+            let output = Command::new(env!("CARGO_BIN_EXE_setjoin-updater"))
+                .args(["check-swap", "--state-dir"])
+                .arg(&state)
+                .arg("--dsn-file")
+                .arg(tmp.path().join("absent-credential"))
+                .output()
+                .unwrap();
+            let reason = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                !output.status.success() && reason.contains("foreign journal"),
+                "{reason}"
+            );
+            assert_eq!(fs::read(state.join(file)).unwrap(), bytes);
+            assert_eq!(
+                fs::read(installed.join("setjoin-updater")).unwrap(),
+                b"installed updater"
+            );
+            assert!(!state.join("go-terminal").exists());
         }
-        let installed = tmp.path().join("libexec");
-        fs::create_dir(&installed).unwrap();
-        fs::write(installed.join("setjoin-updater"), "old Go updater").unwrap();
-        let output = Command::new(env!("CARGO_BIN_EXE_setjoin-updater"))
-            .args(["install", "--state-dir"])
-            .arg(&state)
-            .arg("--binary")
-            .arg(env!("CARGO_BIN_EXE_setjoin-updater"))
-            .arg("--libexec-dir")
-            .arg(&installed)
-            .arg("--dsn-file")
-            .arg(tmp.path().join("absent-credential"))
-            .output()
-            .unwrap();
-        assert!(!output.status.success());
-        assert!(
-            String::from_utf8_lossy(&output.stderr).contains("update is in progress"),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert_eq!(
-            fs::read(installed.join("setjoin-updater")).unwrap(),
-            b"old Go updater"
-        );
-        assert!(!installed.join("setjoin-updater.prev").exists());
-        assert!(state.join("events.jsonl").exists());
     }
 }
 
@@ -198,7 +180,7 @@ fn installer_rejects_invalid_unit_destination_before_replacing_any_binary() {
 }
 
 #[test]
-fn swap_preflight_refuses_a_dangling_go_journal() {
+fn swap_preflight_refuses_a_dangling_foreign_journal() {
     let tmp = tempfile::tempdir().unwrap();
     use std::os::unix::fs::PermissionsExt;
     fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o700)).unwrap();

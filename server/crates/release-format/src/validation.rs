@@ -404,7 +404,6 @@ impl Manifest {
         );
         let mut seen = HashSet::new();
         let mut fixed = HashSet::new();
-        let mut classes = HashSet::new();
         let mut core = HashSet::new();
         let mut previous = "";
         for a in artifacts {
@@ -428,8 +427,6 @@ impl Manifest {
                 "artifact platform or architecture is undeclared"
             );
             let Some(target) = (match a.class.as_str() {
-                "mailserverd" => Some("core_mailserverd"),
-                "authserverd" => Some("core_authserverd"),
                 "mailctl" => Some("core_mailctl"),
                 "webmail" => Some("core_webmail"),
                 "migration" => Some("core_migrations"),
@@ -437,16 +434,13 @@ impl Manifest {
                 "sbom" => Some("release_sbom"),
                 "provenance" => Some("release_provenance"),
                 "sidecar" => Some("compatible_sidecar"),
-                "setjoin-gateway" => Some("core_setjoin_gateway"),
-                "setjoin-server" => Some("core_setjoin_server"),
-                "setjoin-auth" => Some("core_setjoin_auth"),
+
                 "setjoind" => Some("core_setjoind"),
                 _ => None,
             }) else {
                 anyhow::bail!("unknown artifact class {:?}", a.class);
             };
             ensure!(a.target == target, "artifact has invalid class/target pair");
-            classes.insert(a.class.as_str());
             if a.target != "core_migrations" && a.target != "compatible_sidecar" {
                 ensure!(fixed.insert(&a.target), "artifacts share fixed target");
             }
@@ -463,49 +457,8 @@ impl Manifest {
                 "sidecar artifact must declare core compatibility"
             );
         }
-        ensure!(
-            !(classes.contains("setjoin-server") && classes.contains("setjoin-gateway")),
-            "release mixes setjoin-gateway and setjoin-server"
-        );
-        ensure!(
-            !(classes.contains("setjoin-server")
-                && (classes.contains("mailserverd") || classes.contains("authserverd"))),
-            "release mixes setjoin-server with legacy Go binaries"
-        );
-        ensure!(
-            !(classes.contains("setjoind")
-                && (classes.contains("mailserverd")
-                    || classes.contains("authserverd")
-                    || classes.contains("setjoin-gateway"))),
-            "release mixes setjoind with legacy Go binaries"
-        );
-        if classes.contains("setjoind") {
-            ensure!(
-                classes.contains("setjoin-server") == classes.contains("setjoin-auth"),
-                "release with setjoind must include both shims or neither"
-            );
-        }
-        if !core.is_empty() {
-            let required: &[&str] = if core.contains("setjoind") {
-                if core.contains("setjoin-server") || core.contains("setjoin-auth") {
-                    &[
-                        "setjoind",
-                        "setjoin-server",
-                        "setjoin-auth",
-                        "mailctl",
-                        "webmail",
-                    ]
-                } else {
-                    &["setjoind", "mailctl", "webmail"]
-                }
-            } else if core.contains("setjoin-server") {
-                &["setjoin-server", "setjoin-auth", "mailctl", "webmail"]
-            } else {
-                &["mailserverd", "authserverd", "mailctl", "webmail"]
-            };
-            for c in required {
-                ensure!(core.contains(c), "core cohort is missing {c}");
-            }
+        for c in ["setjoind", "mailctl", "webmail"] {
+            ensure!(core.contains(c), "core cohort is missing {c}");
         }
         for c in ["sbom", "provenance", "recovery_guide"] {
             ensure!(
@@ -674,7 +627,7 @@ mod tests {
 
     fn base_manifest() -> Value {
         let doc: Value =
-            serde_json::from_str(include_str!("../tests/goldens/updater-fixtures.json")).unwrap();
+            serde_json::from_str(include_str!("../tests/fixtures/updater-manifests.json")).unwrap();
         doc["samples"][0]["manifest"].clone()
     }
 
@@ -688,82 +641,32 @@ mod tests {
         a
     }
 
-    fn build_rust_manifest(extra: &[(&str, &str, &str)]) -> Manifest {
-        let mut mv = base_manifest();
-        let template = mv["artifacts"][0].clone();
-        let mut arts: Vec<Value> = mv["artifacts"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|a| {
-                !matches!(
-                    a["class"].as_str(),
-                    Some("mailserverd" | "authserverd" | "setjoin-gateway")
-                )
-            })
-            .cloned()
-            .collect();
-        for (id, class, target) in extra {
-            arts.push(make_artifact(&template, id, class, target));
-        }
-        arts.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
-        mv["artifacts"] = Value::Array(arts);
-        Manifest::parse(&serde_json::to_vec(&mv).unwrap()).unwrap_or_else(|e| {
-            // Return invalid manifest by parsing draft so validate() can be asserted directly.
-            let m: Manifest = serde_json::from_value(mv).unwrap();
-            let _ = e;
-            m
-        })
-    }
-
     #[test]
-    fn four_cohorts_validate_and_invalid_mixes_or_half_shims_fail_closed() {
-        // 1. Release N-1 split
-        let split = build_rust_manifest(&[
-            ("setjoin-auth", "setjoin-auth", "core_setjoin_auth"),
-            ("setjoin-server", "setjoin-server", "core_setjoin_server"),
-        ]);
-        split.validate().expect("Release N-1 split valid");
-
-        // 2. Release N expand (setjoind + both shims)
-        let expand = build_rust_manifest(&[
-            ("setjoind", "setjoind", "core_setjoind"),
-            ("setjoin-auth", "setjoin-auth", "core_setjoin_auth"),
-            ("setjoin-server", "setjoin-server", "core_setjoin_server"),
-        ]);
-        expand.validate().expect("Release N expand valid");
-
-        // 3. Release N+1 contract (setjoind-only)
-        let unified = build_rust_manifest(&[("setjoind", "setjoind", "core_setjoind")]);
-        unified.validate().expect("Release N+1 unified valid");
-
-        // 4. Half-shim cohorts MUST fail closed
-        let half_server = build_rust_manifest(&[
-            ("setjoind", "setjoind", "core_setjoind"),
-            ("setjoin-server", "setjoin-server", "core_setjoin_server"),
-        ]);
-        let err = half_server.validate().unwrap_err().to_string();
-        assert!(err.contains("both shims or neither"), "{err}");
-
-        let half_auth = build_rust_manifest(&[
-            ("setjoind", "setjoind", "core_setjoind"),
-            ("setjoin-auth", "setjoin-auth", "core_setjoin_auth"),
-        ]);
-        let err = half_auth.validate().unwrap_err().to_string();
-        assert!(err.contains("both shims or neither"), "{err}");
-
-        // 5. Mixing setjoind with ANY legacy Go binary MUST fail closed
-        for (id, class, target) in [
-            ("mailserverd", "mailserverd", "core_mailserverd"),
-            ("authserverd", "authserverd", "core_authserverd"),
-            ("setjoin-gateway", "setjoin-gateway", "core_setjoin_gateway"),
-        ] {
-            let mixed = build_rust_manifest(&[
-                ("setjoind", "setjoind", "core_setjoind"),
-                (id, class, target),
-            ]);
-            let err = mixed.validate().unwrap_err().to_string();
-            assert!(err.contains("mixes setjoind with legacy Go"), "{err}");
+    fn mixed_split_and_half_shims_fail_closed() {
+        for include_setjoind in [true, false] {
+            for names in [
+                &["setjoin-auth", "setjoin-server"][..],
+                &["setjoin-auth"][..],
+                &["setjoin-server"][..],
+                &["mailserverd"][..],
+                &["authserverd"][..],
+                &["setjoin-gateway"][..],
+                &["mailserverd", "authserverd", "setjoin-gateway"][..],
+            ] {
+                let mut mv = base_manifest();
+                let arts = mv["artifacts"].as_array_mut().unwrap();
+                let template = arts[0].clone();
+                if !include_setjoind {
+                    arts.retain(|a| a["class"] != "setjoind");
+                }
+                for name in names {
+                    let target = format!("core_{}", name.replace('-', "_"));
+                    arts.push(make_artifact(&template, name, name, &target));
+                }
+                arts.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+                let err = Manifest::parse(&serde_json::to_vec(&mv).unwrap()).unwrap_err();
+                assert!(err.to_string().contains("unknown artifact class"), "{err}");
+            }
         }
     }
 

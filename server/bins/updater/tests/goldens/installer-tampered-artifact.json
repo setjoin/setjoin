@@ -1,5 +1,5 @@
 {
-  "go_source": "e6af2a7f075f5d6b86d33fdb3dbedd794e3158ec",
+  "contract": "unified setjoind installation and native journal",
   "observed": {
     "states": [
       "claimed",
@@ -8,19 +8,18 @@
       "failed"
     ],
     "host": [
-      "is-enabled setjoin-gateway setjoin setjoin-auth"
+      "is-enabled setjoind.service",
+      "is-enabled setjoind.socket"
     ],
     "result": {
       "step": "stage_release",
-      "summary": "artifact \"mailserverd\" digest mismatch",
+      "summary": "artifact \"setjoind\" digest mismatch",
       "category": "step_failed"
     },
     "files": [
       "adoption.json",
-      "authserverd",
       "mailctl",
-      "mailserverd",
-      "setjoin-gateway",
+      "setjoind",
       "webmail/index.html"
     ]
   }

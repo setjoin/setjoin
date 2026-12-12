@@ -1,7 +1,7 @@
 use std::{path::Path, process::Command};
 
 #[test]
-fn authored_recovery_reconciles_previous_and_repeats_like_go() {
+fn authored_recovery_reconciles_previous_and_repeats() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .ancestors()
         .nth(3)

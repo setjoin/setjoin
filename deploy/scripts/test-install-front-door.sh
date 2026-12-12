@@ -1,33 +1,10 @@
 #!/usr/bin/env bash
-# Installer proof for the Rust front door (#264, ARCH-027 deployment shape).
-#
-#   bash test-install-front-door.sh [built-setjoin-gateway]
-#
-# Proves, against the REAL compiled unit catalog, the REAL renderers and the
-# REAL install.sh/upgrade.sh text:
-#   1. unit names are unchanged: every pre-#264 unit keeps its name and
-#      destination; the front door is one added unit (setjoin-gateway) plus
-#      its socket;
-#   2. the gateway is rendered, enabled and started by default (front door ON)
-#      through the same render_runtime_units + setjoinctl path as every unit,
-#      after the Go gateway it proxies to;
-#   3. the ARCH-027 shape: the gateway serves plaintext HTTP on a
-#      systemd-owned loopback socket for the existing TLS terminator, holds no
-#      capabilities, and forwards to Go's internal plain listener
-#      (HTTP_MODE=proxy, Go trusting exactly the gateway's address);
-#   4. *.prev rollback covers the Go and Rust binaries (test-upgrade-rollback.sh)
-#      and the immutable layout adopts and quarantines the gateway too.
-# With a built gateway it also runs the rendered configuration: the gateway
-# answers its health probe and forwards to a stand-in Go upstream with the
-# client identity headers it owns. With root and systemd (REQUIRE_SYSTEMD=1
-# makes it mandatory) the rendered socket+service run under a disposable
-# gofree-t13-* name with only the account and paths substituted.
+# Test the public installer rendering path and, with a built setjoind, native HTTP.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 INSTALL="$ROOT/deploy/scripts/install.sh"
-UPGRADE="$ROOT/deploy/scripts/upgrade.sh"
-GATEWAY_BIN="${1:-${GATEWAY_BIN:-}}"
+SETJOIND_BIN="${1:-${SETJOIND_BIN:-}}"
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/gofree-t13-front-door.XXXXXX")"
 pids=()
 cleanup() {
@@ -49,25 +26,48 @@ require_text() { # require_text <desc> <pattern> <file>
   grep -Fq -- "$2" "$3" || fail "missing ($1): $2 in $3"
 }
 
-# ── 1. Unchanged unit names ──────────────────────────────────────────────────
-# shellcheck source=../generated/unit-catalog.sh
 source "$ROOT/deploy/generated/unit-catalog.sh"
-for unit in setjoin-valkey setjoin-sfu setjoin-egress setjoin-funasr setjoin-asr-bot setjoin-auth setjoin-gateway setjoin-updater; do
+source "$ROOT/deploy/scripts/lib-livekit.sh"
+for unit in setjoin-valkey setjoin-sfu setjoin-egress setjoin-funasr setjoin-asr-bot setjoind setjoin-updater; do
   [ "${SETJOIN_UNIT_DESTINATION[$unit]:-}" = "/etc/systemd/system/$unit.service" ] ||
     fail "unit $unit lost its name or destination"
 done
-[ "${#SETJOIN_ALL_UNITS[@]}" = 8 ] || fail "unit inventory is ${#SETJOIN_ALL_UNITS[@]} units, want the 8 Rust-only units"
-[ -z "${SETJOIN_UNIT_DESTINATION["setjoin"]:-}" ] || fail "retired Go unit setjoin.service is still in the compiled catalog"
-[ "${SETJOIN_UNIT_DESTINATION["setjoin-gateway"]:-}" = /etc/systemd/system/setjoin-gateway.service ] ||
-  fail "setjoin-gateway is not in the compiled catalog"
-[ "${SETJOIN_UNIT_REQUIRED["setjoin-gateway"]}" = true ] || fail "front door is not a required (default ON) unit"
-case " ${SETJOIN_DEFAULT_ENABLE[*]} " in *" setjoin-gateway "*) ;; *) fail "front door is not enabled by default" ;; esac
-order=" ${SETJOIN_REQUIRED_START_ORDER[*]} "
-case "$order" in *" setjoin-auth setjoin-gateway "*) ;; *) fail "server must start right after setjoin-auth: $order" ;; esac
-stop=" ${SETJOIN_STOP_ORDER[*]} "
-case "$stop" in *" setjoin-gateway setjoin-auth "*) ;; *) fail "server must stop before setjoin-auth: $stop" ;; esac
+[ "${#SETJOIN_ALL_UNITS[@]}" = 7 ] || fail "unexpected service count"
+[ "${SETJOIN_DEFAULT_ENABLE[*]}" = "setjoind setjoin-updater" ] || fail "default install must be sidecar free"
+[ "${SETJOIN_REQUIRED_START_ORDER[*]}" = "setjoind setjoin-updater" ] || fail "incorrect dependency order"
+[ "${SETJOIN_STOP_ORDER[0]} ${SETJOIN_STOP_ORDER[1]}" = "setjoin-updater setjoind" ] || fail "stop updater before the core"
 
-# ── 2. Rendered through the real installer path ──────────────────────────────
+cat >"$tmp/config.env" <<'ENV'
+DB_DSN=postgres://app@example/db
+DB_DIRECT_DSN=postgres://listener@example/db
+DB_ENCRYPTION_KEY=enc-key
+AUDIT_HMAC_KEY=audit-key
+JWT_SECRET="auth secret"
+JWT_MAIL_ATTACHMENT_SECRET=mail-key
+JWT_MAIL_ATTACHMENT_PREVIOUS_SECRET=rotation-key
+METRICS_TOKEN=metrics-key
+DNSSEC_ENABLED=false
+AD_SYNC_ENABLED=false
+KERBEROS_ENABLED=false
+SM2_PRIVATE_KEY_FILE=/etc/setjoin/keys/sm2.pem
+BACKUP_SECRET_KEY=backup-key
+SETJOIN_SETUP_TOKEN=setup-key
+WEBAUTHN_RP_ID=mail.test
+LIVEKIT_API_SECRET=must-not-leak
+DB_DIRECT_OWNER_DSN=must-not-leak
+UPDATER_DSN=must-not-leak
+ENV
+printf '%s\n' DB_OWNER_DSN=must-not-leak DB_WORKER_DSN=postgres://worker@example/db >"$tmp/credentials"
+render_setjoind_auth_env "$tmp/private" "$tmp/config.env" "$tmp/credentials"
+for key in DB_ENCRYPTION_KEY AUDIT_HMAC_KEY JWT_SECRET JWT_MAIL_ATTACHMENT_SECRET JWT_MAIL_ATTACHMENT_PREVIOUS_SECRET METRICS_TOKEN SM2_PRIVATE_KEY_FILE BACKUP_SECRET_KEY SETJOIN_SETUP_TOKEN WEBAUTHN_RP_ID DB_WORKER_DSN; do
+  grep -q "^$key=" "$tmp/private" || fail "missing private setting $key"
+done
+if grep -q 'must-not-leak' "$tmp/private"; then fail "unexpected privileged or unrelated credential"; fi
+[ "$(stat -c %a "$tmp/private" 2>/dev/null || stat -f %Lp "$tmp/private")" = 600 ] || fail "private projection mode"
+ln -s "$tmp/credentials" "$tmp/linked"
+if render_setjoind_auth_env "$tmp/rejected" "$tmp/config.env" "$tmp/linked" 2>/dev/null; then fail "accepted linked credentials"; fi
+[ ! -e "$tmp/rejected" ] || fail "credential rejection mutated destination"
+
 FX="$tmp/fx"
 mkdir -p "$FX/units"
 sed "s#/etc/systemd/system#$FX/units#g" "$ROOT/deploy/generated/unit-catalog.sh" >"$tmp/catalog.sh"
@@ -87,8 +87,8 @@ INSTALL_DIR='$FX/opt'
 RUNTIME_DIR='$FX/opt/current'
 DATA_DIR='$FX/var'
 CONFIG_ENV='$FX/etc/config.env'
-AUTH_ENV='$FX/etc/auth.env'
-GATEWAY_ENV='$FX/etc/gateway.env'
+SETJOIND_AUTH_ENV='$FX/etc/setjoind-auth.env'
+SETJOIND_ENV='$FX/etc/setjoind.env'
 DB_CREDENTIALS_FILE='$FX/etc/db-credentials.d/db-credentials.env'
 UPDATER_DATA_DIR='$FX/updater'
 UPDATER_DSN_FILE='$FX/u/dsn'
@@ -102,36 +102,42 @@ UPDATER_APP_WORKER_DSN_FILE='$FX/u/aw'
 OFFICE_APP_MANIFEST='$FX/u/office.json'
 OFFICE_APP_STATE_DIR='$FX/u/office'
 CONTAINER_BIN=/bin/echo
-AUTHSERVER_URL=http://127.0.0.1:8443
 mkdir -p '$FX/etc'
+cp '$tmp/config.env' '$FX/etc/config.env'
 render_runtime_units
-render_gateway_env '$FX/etc/gateway.env'
+render_setjoind_env '$FX/etc/setjoind.env'
 HARNESS
-bash "$tmp/harness.sh" || fail "render_runtime_units/render_gateway_env failed"
+bash "$tmp/harness.sh" || fail "render_runtime_units/render_setjoind_env failed"
 
 for unit in "${SETJOIN_REQUIRED_START_ORDER[@]}"; do
   [ -s "$FX/units/$unit.service" ] || fail "required unit $unit was not rendered"
 done
-svc="$FX/units/setjoin-gateway.service"
-sock="$FX/units/setjoin-gateway.socket"
+for optional in "${SETJOIN_OPTIONAL_START_ORDER[@]}"; do
+  [ ! -e "$FX/units/$optional.service" ] || fail "sidecar installed by default: $optional"
+done
+svc="$FX/units/setjoind.service"
+sock="$FX/units/setjoind.socket"
 [ -s "$sock" ] || fail "the front-door socket was not rendered beside its service"
-require_text 'runs the active release' "ExecStart=$FX/opt/current/setjoin-server" "$svc"
-require_text 'reads its own env overrides' "EnvironmentFile=$FX/etc/gateway.env" "$svc"
+require_text 'runs the active release' "ExecStart=$FX/opt/current/setjoind" "$svc"
+require_text 'reads its own env overrides' "EnvironmentFile=$FX/etc/setjoind.env" "$svc"
 ! grep -Eq '^EnvironmentFile=.*(config.env|db-credentials.env)$' "$svc" || fail "gateway received the broad secret files"
 require_text 'dedicated federation credentials' "EnvironmentFile=-$FX/etc/federation.env" "$svc"
-require_text 'socket activated' 'Requires=setjoin-gateway.socket' "$svc"
-require_text 'enable pulls the socket' 'Also=setjoin-gateway.socket' "$svc"
+require_text 'socket activated' 'Requires=setjoind.socket' "$svc"
+require_text 'enable pulls the socket' 'Also=setjoind.socket' "$svc"
 require_text 'unprivileged account' 'User=setjoin' "$svc"
 require_text 'empty bounding set' 'CapabilityBoundingSet=' "$svc"
 grep -Eq '^CapabilityBoundingSet=$' "$svc" || fail "gateway bounding set is not empty"
 grep -Eq '^AmbientCapabilities=$' "$svc" || fail "gateway ambient set is not empty"
 ! grep -q 'CAP_' "$svc" || fail "gateway unit names a capability"
-require_text 'starts after setjoin-auth' 'After=network.target setjoin-gateway.socket setjoin-auth.service' "$svc"
-! grep -q 'setjoin\.service' "$svc" || fail "gateway unit still references retired Go setjoin.service"
+require_text 'notify service' 'Type=notify' "$svc"
+require_text 'private bootstrap file' "Environment=CONFIG_PATH=$FX/etc/setjoind-auth.env" "$svc"
+require_text 'UI from immutable release' "Environment=WEBSITE_DIR=$FX/opt/current/webmail" "$svc"
+require_text 'service identity' 'Service=setjoind.service' "$sock"
+require_text 'descriptor identity' 'FileDescriptorName=http' "$sock"
 require_text 'loopback plaintext listener' 'ListenStream=127.0.0.1:8090' "$sock"
 require_text 'one shared listener' 'Accept=no' "$sock"
 for unit_file in "$svc" "$sock"; do
-  require_text 'inactive until a release carries the binary' "ConditionPathExists=$FX/opt/current/setjoin-server" "$unit_file"
+  require_text 'inactive until a release carries the binary' "ConditionPathExists=$FX/opt/current/setjoind" "$unit_file"
   ! grep -q '{{' "$unit_file" || fail "unresolved placeholder in $unit_file"
 done
 if command -v systemd-analyze >/dev/null 2>&1; then
@@ -142,47 +148,27 @@ if command -v systemd-analyze >/dev/null 2>&1; then
   fi
 fi
 
-gw_env="$FX/etc/gateway.env"
-require_text 'Rust authserver upstream' 'GATEWAY_RUST_AUTH_UPSTREAM=http://127.0.0.1:8443' "$gw_env"
-! grep -q '^GATEWAY_UPSTREAM=' "$gw_env" || fail "gateway.env still emits retired GATEWAY_UPSTREAM"
-! grep -q '^GATEWAY_AUTH_UPSTREAM=' "$gw_env" || fail "gateway.env still emits retired GATEWAY_AUTH_UPSTREAM"
+gw_env="$FX/etc/setjoind.env"
+if grep -Eq '^(GO_.*_OFF|GATEWAY_.*UPSTREAM|GATEWAY_ENABLED)=' "$gw_env"; then fail "retired settings emitted"; fi
 require_text 'trusts only the local TLS terminator' 'GATEWAY_TRUSTED_PROXIES=127.0.0.1' "$gw_env"
-require_text 'front door ON' 'GATEWAY_ENABLED=true' "$gw_env"
-au_svc="$FX/units/setjoin-auth.service"
-require_text 'auth unit runs Rust setjoin-auth' "ExecStart=$FX/opt/current/setjoin-auth" "$au_svc"
-require_text 'auth unit checks /health directly' 'http://${LISTEN_ADDR}/health' "$au_svc"
-! grep -q 'db-credentials' "$au_svc" || fail "Rust auth unit loads the privileged credential file"
-! grep -q 'auth/login' "$au_svc" || fail "auth readiness sends a credential request"
-! grep -q 'setjoin-authserverd' "$au_svc" || fail "Rust auth unit chains to Go authserverd"
-# Only literal http://127.0.0.1:<port> is accepted so TRUSTED_PROXY_IP=127.0.0.1 matches.
-for bad in http://10.0.0.5:8443 http://localhost:8443 'http://[::1]:8443'; do
-  if (
-    source "$ROOT/deploy/scripts/lib-livekit.sh"
-    AUTHSERVER_URL="$bad" render_gateway_env "$tmp/bad.env"
-  ) 2>/dev/null; then
-    fail "render_gateway_env accepted non-127.0.0.1 AUTHSERVER_URL $bad"
+require_text 'WORM explicitly disabled' 'WORM_MODE=' "$gw_env"
+for key in DNSSEC_ENABLED AD_SYNC_ENABLED KERBEROS_ENABLED; do
+  require_text "$key projected" "$key=false" "$gw_env"
+done
+if grep -Eq 'metrics-key|mail-key|rotation-key|auth secret|must-not-leak' "$gw_env"; then fail "private settings in public projection"; fi
+for bad in 10.0.0.5:8443 localhost:8443 '[::2]:8443' 127.0.0.1:0 127.0.0.1:65536 127.0.0.1:1x; do
+  if INSTALL_DIR="$FX/opt" SETJOIND_ENV="$gw_env" SETJOIND_AUTH_ENV="$tmp/private" CONFIG_ENV="$tmp/config.env" \
+    GATEWAY_LISTEN="$bad" render_setjoind_unit "$ROOT/deploy/setjoind.service.template" "$tmp/bad.service" 2>/dev/null; then
+    fail "accepted invalid listener $bad"
   fi
-  [ ! -e "$tmp/bad.env" ] || fail "a refused gateway env was left on disk"
+  test ! -e "$tmp/bad.service"
 done
 
-# install.sh: Rust auth + front door join the flat cohort the immutable layout adopts.
-require_text 'Go plain listener for the gateway' 'HTTP_MODE=proxy' "$INSTALL"
-require_text 'Go trusts exactly the gateway address' 'TRUSTED_PROXY_IP=127.0.0.1' "$INSTALL"
-require_text 'gateway env renders in the config step' 'render_gateway_env "$GATEWAY_ENV"' "$INSTALL"
-require_text 'auth env renders via helper' 'render_auth_env "$AUTH_ENV" "$CONFIG_ENV" "$DB_CRED_FILE"' "$INSTALL"
-require_text 'auth env is root-owned' 'chown root:root "$AUTH_ENV"' "$INSTALL"
-require_text 'installer pins setjoin-auth to 127.0.0.1' '[[ "$AUTH_LISTEN" =~ ^127\.0\.0\.1:[0-9]{1,5}$ ]]' "$INSTALL"
-require_text 'server binary joins the flat cohort' 'install -m 0755 "$SERVER_SOURCE" "$INSTALL_DIR/setjoin-server"' "$INSTALL"
-require_text 'setjoin-auth joins the flat cohort' 'install -m 0755 "$AUTH_SOURCE" "$INSTALL_DIR/setjoin-auth"' "$INSTALL"
-! grep -Eq 'curl .*-X POST.*auth/login' "$INSTALL" || fail "installer probes with a credential request"
-require_text 'renderer input assigned before the entry migration' 'GATEWAY_ENV="$CONFIG_DIR/gateway.env"' "$INSTALL"
-require_text 'install health-checks the front door' '/_gateway/healthz' "$INSTALL"
-[ "$(grep -n 'GATEWAY_ENV="$CONFIG_DIR/gateway.env"' "$INSTALL" | head -1 | cut -d: -f1)" -lt \
-  "$(grep -n 'prepare_credential_migration "$CONFIG_DIR"' "$INSTALL" | head -1 | cut -d: -f1)" ] ||
-  fail "GATEWAY_ENV must be assigned before the entry migration re-renders units"
-
-# Default start: the installer enables SETJOIN_DEFAULT_ENABLE and runs
-# setjoinctl restart; drive the real lifecycle script over the rendered units.
+require_text 'runtime settings' 'render_setjoind_env "$SETJOIND_ENV"' "$INSTALL"
+require_text 'private settings' 'render_setjoind_auth_env "$SETJOIND_AUTH_ENV" "$CONFIG_ENV" "$DB_CRED_FILE"' "$INSTALL"
+require_text 'server adopted' 'install -o root -g root -m 0755 "$SETJOIND_SOURCE" "$INSTALL_DIR/setjoind"' "$INSTALL"
+if grep -Eq 'curl .*-X POST.*auth/login' "$INSTALL"; then fail "installer probes with credentials"; fi
+require_text 'installer checks readiness' 'verify_setjoind_readiness' "$INSTALL"
 require_text 'installer enables the default set' 'systemctl enable "${SETJOIN_DEFAULT_ENABLE[@]}"' "$INSTALL"
 require_text 'installer starts through setjoinctl' '/usr/local/sbin/setjoinctl restart' "$INSTALL"
 mkdir -p "$tmp/bin"
@@ -196,123 +182,23 @@ SETJOINCTL_ALLOW_NON_ROOT=1 FRONT_DOOR_LOG="$tmp/systemctl.log" SYSTEMCTL_BIN="$
   SYSTEMD_DIR="$FX/units" SETJOIN_UNIT_CATALOG="$ROOT/deploy/generated/unit-catalog.sh" \
   UPDATER_EXECUTION_CONFIG="$tmp/execution.json" \
   bash "$ROOT/deploy/scripts/setjoin-lifecycle.sh" restart >/dev/null
-grep -qx 'start setjoin-gateway' "$tmp/systemctl.log" || fail "setjoinctl restart did not start the server"
-[ "$(grep -n '^start setjoin-auth$' "$tmp/systemctl.log" | cut -d: -f1)" -lt \
-  "$(grep -n '^start setjoin-gateway$' "$tmp/systemctl.log" | cut -d: -f1)" ] || fail "server started before setjoin-auth"
-
-# ── 4. *.prev rollback covers Rust + pre-#142 cutover ────────────────────────
-if [ "${SKIP_UPGRADE_ROLLBACK_TEST:-0}" != 1 ]; then
-  bash "$ROOT/deploy/scripts/test-upgrade-rollback.sh" >/dev/null ||
-    fail "flat *.prev rollback failed"
-fi
-bash "$ROOT/deploy/scripts/test-federation-upgrade.sh" >/dev/null ||
-  fail "native federation upgrade/whole-release rollback failed"
-require_text 'upgrade keeps the previous Rust binary' 'setjoin-server.prev' "$UPGRADE"
-
-# ── Executable front door with the rendered configuration ────────────────────
-if [ -z "$GATEWAY_BIN" ]; then
-  echo "install front door: PASS (static/render/lifecycle/rollback; no gateway binary given, executable arms not run)"
-  exit 0
-fi
-[ -x "$GATEWAY_BIN" ] || fail "gateway binary is not executable: $GATEWAY_BIN"
-port() { python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()'; }
-go_port="$(port)"
-cat >"$tmp/gofree-t13-upstream.py" <<'PY'
-import http.server, json, sys
-class H(http.server.BaseHTTPRequestHandler):
-    def do_GET(self):
-        body = json.dumps({"path": self.path, "xff": self.headers.get("X-Forwarded-For"),
-                           "proto": self.headers.get("X-Forwarded-Proto")}).encode()
-        self.send_response(200); self.send_header("Content-Length", str(len(body))); self.end_headers()
-        self.wfile.write(body)
-    def log_message(self, *args): pass
-http.server.HTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
-PY
-python3 -I "$tmp/gofree-t13-upstream.py" "$go_port" &
-pids+=("$!")
-for _ in $(seq 1 100); do
-  (exec 3<>"/dev/tcp/127.0.0.1/$go_port") 2>/dev/null && break
-  sleep 0.1
-done
-
-run_front_door() { # run_front_door <address> — exercise a listening front door
-  local address="$1" body
+grep -qx 'restart setjoind' "$tmp/systemctl.log" || fail "restart did not preserve socket handover"
+if grep -q '\.socket$' "$tmp/systemctl.log"; then fail "restart interrupted sockets"; fi
+if [ -n "$SETJOIND_BIN" ]; then
+  [ -x "$SETJOIND_BIN" ] || fail "server is not executable"
+  port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')
+  env -i PATH="$PATH" GATEWAY_LISTEN="127.0.0.1:$port" GATEWAY_TRUSTED_PROXIES="$(config_env_value "$gw_env" GATEWAY_TRUSTED_PROXIES)" \
+    WORM_MODE= LLVM_PROFILE_FILE="$tmp/door-%p.profraw" "$SETJOIND_BIN" --subsystems=http >"$tmp/server.log" 2>&1 &
+  pids+=("$!")
   for _ in $(seq 1 100); do
-    curl -sf "http://$address/_gateway/healthz" >/dev/null 2>&1 && break
+    curl -fs --max-time 2 "http://127.0.0.1:$port/_gateway/healthz" >/dev/null && break
     sleep 0.1
   done
-  [ "$(curl -sf "http://$address/_gateway/healthz")" = ok ] || fail "front door at $address did not answer its health probe"
-  # The local TLS terminator (trusted) reports the client; a spoofed chain
-  # entry is ignored and https survives because the peer is trusted.
-  body="$(curl -sS -f -H 'X-Forwarded-For: 6.6.6.6, 203.0.113.9' -H 'X-Forwarded-Proto: https' "http://$address/health?probe=1" 2>&1)" ||
-    fail "front door did not forward to Go: $body $(cat "$tmp/gateway.log" 2>/dev/null)"
-  python3 -I -c 'import json,sys; d=json.loads(sys.argv[1]); assert d=={"path":"/health?probe=1","xff":"203.0.113.9","proto":"https"}, d' "$body" ||
-    fail "forwarded request lost its path or identity headers: $body"
-}
-
-# Direct run with the rendered env (only the upstream port differs: the
-# stand-in Go is not on :80).
-gw_port="$(port)"
-(
-  set -a
-  # shellcheck disable=SC1090
-  source "$gw_env"
-  set +a
-  export GATEWAY_UPSTREAM="http://127.0.0.1:$go_port" GATEWAY_LISTEN="127.0.0.1:$gw_port"
-  export LLVM_PROFILE_FILE="$tmp/gofree-t13-%p.profraw"
-  exec "$GATEWAY_BIN"
-) >"$tmp/gateway.log" 2>&1 &
-pids+=("$!")
-run_front_door "127.0.0.1:$gw_port"
-echo "install front door: rendered configuration serves and forwards (direct run)"
-
-if [ "$(id -u)" != 0 ] || ! systemctl show --property=Version --value >/dev/null 2>&1; then
-  [ "${REQUIRE_SYSTEMD:-0}" != 1 ] || fail "REQUIRE_SYSTEMD=1 but root/systemd is unavailable"
-  echo "install front door: PASS (systemd arm NOT run: needs root and a systemd manager)"
-  exit 0
+  [ "$(curl -fs --max-time 2 "http://127.0.0.1:$port/_gateway/healthz")" = ok ] || fail "health failed"
+  [ "$(curl -sS -o /dev/null -w '%{http_code}' --max-time 2 "http://127.0.0.1:$port/not-a-route")" = 404 ] || fail "unknown path forwarded"
 fi
-
-# Real systemd: the rendered units under a disposable name. Only the account
-# (nobody: no setjoin user here), binary path and env path are substituted.
-name="gofree-t13-front-door-$$"
-sd="/run/systemd/system"
-# Not below /tmp: the rendered unit has PrivateTmp=true.
-bin_dir="$(mktemp -d /run/gofree-t13-front-door-bin.XXXXXX)"
-chmod 0755 "$bin_dir"
-install -m 0755 "$GATEWAY_BIN" "$bin_dir/setjoin-server"
-sd_port="$(port)"
-sed -e "s#^GATEWAY_UPSTREAM=.*#GATEWAY_UPSTREAM=http://127.0.0.1:$go_port#" "$gw_env" >"$bin_dir/gateway.env"
-chmod 0644 "$bin_dir/gateway.env"
-echo 'LLVM_PROFILE_FILE=/tmp/gofree-t13-%p.profraw' >>"$bin_dir/gateway.env"
-echo "Owned resources: $bin_dir, $sd/$name.socket, $sd/$name.service (removed on exit)"
-systemd_cleanup() {
-  systemctl stop "$name.socket" "$name.service" >/dev/null 2>&1 || true
-  rm -f "$sd/$name.socket" "$sd/$name.service"
-  systemctl daemon-reload || true
-  systemctl reset-failed "$name.service" "$name.socket" >/dev/null 2>&1 || true
-  rm -rf "$bin_dir"
-  cleanup
-}
-trap systemd_cleanup EXIT
-sed -e "s#$FX/opt/current/setjoin-server#$bin_dir/setjoin-server#g" \
-  -e "s#$FX/etc/gateway.env#$bin_dir/gateway.env#g" \
-  -e 's#^User=setjoin$#User=nobody#' -e 's#^Group=setjoin$#Group=nogroup#' \
-  -e "s#setjoin-gateway.socket#$name.socket#g" \
-  -e '/^After=/s# setjoin-auth.service##' -e '/^Wants=/d' \
-  "$svc" >"$sd/$name.service"
-getent group nogroup >/dev/null || sed -i 's#^Group=nogroup$#Group=nobody#' "$sd/$name.service"
-sed -e "s#$FX/opt/current/setjoin-server#$bin_dir/setjoin-server#g" \
-  -e "s#^ListenStream=.*#ListenStream=127.0.0.1:$sd_port#" \
-  -e "/^\[Socket\]/a Service=$name.service" \
-  "$sock" >"$sd/$name.socket"
-systemctl daemon-reload
-systemctl start "$name.socket"
-run_front_door "127.0.0.1:$sd_port"
-pid="$(systemctl show "$name.service" -p MainPID --value)"
-[ "${pid:-0}" -gt 0 ] || fail "socket activation did not start the rendered service"
-for field in CapInh CapPrm CapEff CapBnd CapAmb; do
-  value="$(awk -v f="$field:" '$1==f {print $2}' "/proc/$pid/status")"
-  [ "$((16#$value))" = 0 ] || fail "rendered service holds $field=$value"
-done
-[ "$(awk '$1=="Uid:" {print $2}' "/proc/$pid/status")" != 0 ] || fail "rendered service runs as root"
-echo "install front door: PASS (rendered socket+service under systemd: activation, empty capabilities, forwarding)"
+if [ "${REQUIRE_SYSTEMD:-0}" = 1 ]; then
+  [ -n "$SETJOIND_BIN" ] || fail "REQUIRE_SYSTEMD=1 needs setjoind"
+  python3 "$ROOT/scripts/deploy/test-gateway-systemd.py" "$SETJOIND_BIN"
+fi
+echo "install front door: PASS"

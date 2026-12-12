@@ -1,12 +1,10 @@
+use crate::fixtures;
 use base64::{engine::general_purpose::STANDARD_NO_PAD, Engine};
 use serde_json::Value;
 use setjoin_release_format::{Manifest, Purpose, TrustStore, TrustedKey, VerifyOptions};
 
 fn fixture() -> (Vec<u8>, TrustedKey, VerifyOptions) {
-    let v: Value = serde_json::from_str(include_str!(
-        "../../../tests/conformance/shared-vectors/goldens/release.json"
-    ))
-    .unwrap();
+    let v: Value = fixtures::vectors();
     let c = v["cases"]
         .as_array()
         .unwrap()
@@ -140,7 +138,7 @@ fn canonical_timestamps_reject_leap_seconds_like_go() {
 }
 
 #[test]
-fn rust_only_core_cohort_is_accepted_and_mixed_cohorts_are_rejected() {
+fn only_complete_unified_core_is_accepted() {
     let (bytes, _, _) = fixture();
     let original: Value = serde_json::from_slice(&bytes).unwrap();
     let sample_artifact = original["artifacts"][0].clone();
@@ -168,57 +166,57 @@ fn rust_only_core_cohort_is_accepted_and_mixed_cohorts_are_rejected() {
         m
     };
 
-    // Valid post-#142 Rust-only cohort: setjoin-server + setjoin-auth + mailctl + webmail.
-    let rust_only = rebuild(
-        vec![
-            make_core("setjoin-auth", "setjoin-auth", "core_setjoin_auth"),
-            make_core("setjoin-server", "setjoin-server", "core_setjoin_server"),
-        ],
-        &["mailserverd", "authserverd", "setjoin-gateway"],
-    );
-    Manifest::parse(&serde_json::to_vec(&rust_only).unwrap()).expect("rust-only cohort valid");
-
-    // Missing setjoin-auth in Rust-only cohort is rejected.
-    let missing_auth = rebuild(
-        vec![make_core(
-            "setjoin-server",
-            "setjoin-server",
-            "core_setjoin_server",
-        )],
-        &["mailserverd", "authserverd", "setjoin-gateway"],
-    );
-    let err = Manifest::parse(&serde_json::to_vec(&missing_auth).unwrap())
-        .unwrap_err()
-        .to_string();
-    assert!(err.contains("core cohort is missing setjoin-auth"), "{err}");
-
-    // Mixed setjoin-gateway + setjoin-server is rejected.
-    let mixed_gateway = rebuild(
-        vec![
-            make_core("setjoin-auth", "setjoin-auth", "core_setjoin_auth"),
-            make_core("setjoin-gateway", "setjoin-gateway", "core_setjoin_gateway"),
-            make_core("setjoin-server", "setjoin-server", "core_setjoin_server"),
-        ],
-        &["mailserverd", "authserverd"],
-    );
-    let err = Manifest::parse(&serde_json::to_vec(&mixed_gateway).unwrap())
-        .unwrap_err()
-        .to_string();
-    assert!(
-        err.contains("mixes setjoin-gateway and setjoin-server"),
-        "{err}"
-    );
-
-    // Mixed setjoin-server + legacy Go mailserverd / authserverd is rejected.
-    let mixed_go = rebuild(
-        vec![
-            make_core("setjoin-auth", "setjoin-auth", "core_setjoin_auth"),
-            make_core("setjoin-server", "setjoin-server", "core_setjoin_server"),
-        ],
-        &["authserverd"],
-    );
-    let err = Manifest::parse(&serde_json::to_vec(&mixed_go).unwrap())
-        .unwrap_err()
-        .to_string();
-    assert!(err.contains("mixes setjoin-server with legacy Go"), "{err}");
+    let retired = [
+        ("mailserverd", "core_mailserverd"),
+        ("authserverd", "core_authserverd"),
+        ("setjoin-gateway", "core_setjoin_gateway"),
+        ("setjoin-server", "core_setjoin_server"),
+        ("setjoin-auth", "core_setjoin_auth"),
+    ];
+    let names = ["mailserverd", "authserverd", "setjoin-gateway", "setjoind"];
+    let unified = make_core("setjoind", "setjoind", "core_setjoind");
+    let good = rebuild(vec![unified.clone()], &names);
+    Manifest::parse(&serde_json::to_vec(&good).unwrap()).unwrap();
+    for (class, target) in retired {
+        let mixed = rebuild(
+            vec![unified.clone(), make_core(class, class, target)],
+            &names,
+        );
+        assert!(
+            Manifest::parse(&serde_json::to_vec(&mixed).unwrap()).is_err(),
+            "{class}"
+        );
+    }
+    for pair in [[retired[3], retired[4]], [retired[0], retired[1]]] {
+        for include_unified in [false, true] {
+            let mut artifacts: Vec<_> = pair
+                .iter()
+                .map(|(class, target)| make_core(class, class, target))
+                .collect();
+            if include_unified {
+                artifacts.push(unified.clone());
+            }
+            let mixed = rebuild(artifacts, &names);
+            assert!(
+                Manifest::parse(&serde_json::to_vec(&mixed).unwrap()).is_err(),
+                "{pair:?}"
+            );
+        }
+    }
+    for required in ["setjoind", "mailctl", "webmail"] {
+        let mut incomplete = good.clone();
+        incomplete["artifacts"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|artifact| artifact["class"] != required);
+        assert!(
+            Manifest::parse(&serde_json::to_vec(&incomplete).unwrap()).is_err(),
+            "{required}"
+        );
+    }
+    let mut misplaced = good;
+    for a in misplaced["artifacts"].as_array_mut().unwrap() {
+        a["cohort"] = "alternate".into();
+    }
+    assert!(Manifest::parse(&serde_json::to_vec(&misplaced).unwrap()).is_err());
 }

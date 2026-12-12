@@ -121,21 +121,31 @@ fi
 
 if [ -f "$UPGRADE_SCRIPT" ]; then
   bash -n "$UPGRADE_SCRIPT" || report "upgrade.sh is not valid Bash"
-  grep -Fq 'NEW_AUTH="${4:-}"' "$UPGRADE_SCRIPT" ||
-    report "upgrade.sh does not accept a matching setjoin-auth"
-  grep -Fq 'systemctl stop setjoin-auth' "$UPGRADE_SCRIPT" ||
-    report "upgrade.sh does not stop setjoin-auth for a supplied binary"
-  grep -Fq 'setjoin-auth.prev' "$UPGRADE_SCRIPT" ||
-    report "upgrade.sh does not retain a setjoin-auth rollback binary"
-  grep -Fq 'setjoin-server.prev' "$UPGRADE_SCRIPT" ||
-    report "upgrade.sh does not retain a setjoin-server rollback binary"
-  grep -Fq 'AUTH_HEALTHY=0' "$UPGRADE_SCRIPT" ||
-    report "upgrade.sh does not fail closed on authserver health"
-  grep -Fq 'for attempt in $(seq 1 30)' "$UPGRADE_SCRIPT" ||
-    report "upgrade.sh does not use a bounded readiness retry"
+  for contract in \
+    'refresh-setjoind-env' 'verify_setjoind_readiness' 'check_setjoind_layout' \
+    'check_journal' 'validate_receipt' 'restore_tls_cache_meta' 'schema preflight' \
+    'systemctl start setjoind.service' 'flock -n 9'; do
+    grep -Fq "$contract" "$UPGRADE_SCRIPT" || report "upgrade.sh is missing $contract"
+  done
+  if grep -Eq 'setjoin-(server|auth|gateway)|\.prev\b|refresh-gateway-env|migrate-to-setjoind|rollback-to-split-units' "$UPGRADE_SCRIPT"; then
+    report "upgrade.sh retains an obsolete deployment path"
+  fi
 else
   report "missing upgrade script: $UPGRADE_SCRIPT"
 fi
+
+for name in "${required[@]}" ga-fresh-install-smoke.sh; do
+  path="$DEPLOYMENT_SCRIPTS_DIR/$name"
+  [ -f "$path" ] || continue
+  if grep -Ev '^[[:space:]]*#' "$path" |
+    grep -E 'setjoin-(server|auth|gateway)(\.service|\.socket|-shim|[[:space:]]|$)|(^|[[:space:]])(journalctl -u|systemctl (restart|start|stop|status|is-active)) setjoin([[:space:]]|$)|setjoin\.service([^a-zA-Z]|$)' >/dev/null; then
+    report "$name still targets a retired server"
+  fi
+done
+for name in unified-deployment-d{2,3,4,5}.sh ga-fresh-install-smoke.sh; do
+  grep -Fq 'upgrade.sh refresh-setjoind-env' "$DEPLOYMENT_SCRIPTS_DIR/$name" ||
+    report "$name does not refresh setjoind projections"
+done
 
 d5="$DEPLOYMENT_SCRIPTS_DIR/unified-deployment-d5.sh"
 if [ -f "$d5" ]; then

@@ -4,7 +4,7 @@
 # (GA-readiness G1, retired-docs:superpowers/plans/archive/2026-07-04-ga-readiness-program-index.md).
 #
 # WHY. The G0 readiness sweep found upgrade.sh pointing `systemctl stop
-# mailserver` at a unit install.sh never creates (it creates `setjoin.service`)
+# mailserver` at a unit install.sh never creates (it creates `setjoind.service`)
 # — every real upgrade would have failed at step 1. The same G1 pass then
 # found upgrade.sh/backup.sh hardcoding `/opt/mailserver` + `chown
 # mailserver:mailserver` while install.sh actually installs to `/opt/setjoin`
@@ -17,7 +17,7 @@
 #
 # WHAT IT SCANS. `docs/guides/*.md` (auto-globbed — a new guide is covered for
 # free) + the operator-facing install surface under `deploy/`:
-# `deploy/scripts/*.sh`, `deploy/mailserver.service`, `deploy/config.env.sample`.
+# `deploy/scripts/*.sh`, `deploy/setjoind.service.template`, `deploy/config.env.sample`.
 # Deliberately OUT of scope: `deploy/docker/**` (dev/test fixtures),
 # `deploy/grafana/*.json` + `deploy/zabbix/*` (monitoring dashboards, not the
 # install/upgrade doc flow), `deploy/*.template` (HA templates the operator
@@ -50,7 +50,7 @@
 #      commonly write paths shorthand relative to `mailserver/`).
 #
 #   3. Systemd units — every `systemctl <verb> <unit>` / `journalctl -u <unit>`
-#      must name either `setjoin` (the actual unit install.sh installs) or a
+#      must name either `setjoind` (the actual unit install.sh installs) or a
 #      known third-party dependency the box also runs (postgresql, minio,
 #      clamav@scan, pgpool, pgbouncer) — anything else is a dead unit
 #      reference (this is the exact G0-001 bug class).
@@ -70,14 +70,8 @@ set +e  # every fallible step below is checked explicitly
 DOCS_DIR="${DOCS_DIR:-$ROOT/docs/guides}"
 DEPLOY_SCRIPTS_DIR="${DEPLOY_SCRIPTS_DIR:-$ROOT/deploy/scripts}"
 CONFIG_ENV_SAMPLE="${CONFIG_ENV_SAMPLE:-$ROOT/deploy/config.env.sample}"
-# Arch review #A11 (2026-07-16): mailserver.service converged onto the
-# {{TOKEN}} render seam and was renamed mailserver.service.template
-# alongside authserver/setjoin-sfu/setjoin-valkey — this constant follows it
-# so check 2 (script/doc paths) keeps scanning its content, not silently
-# losing coverage because the old filename stopped resolving.
-SERVICE_FILE="${SERVICE_FILE:-$ROOT/deploy/setjoin-gateway.service.template}"
+SERVICE_FILE="${SERVICE_FILE:-$ROOT/deploy/setjoind.service.template}"
 CONFIG_RUST_FILES=(
-  "$ROOT/server/bins/setjoind/src/bin/setjoin-server.rs"
   "$ROOT/server/bins/setjoind/src/main.rs"
   "$ROOT/server/bins/setjoind/src/router.rs"
   "$ROOT/server/bins/setjoind/src/runtime/mod.rs"
@@ -178,29 +172,16 @@ declare -A DOCUMENTED_SYMBOL_SOURCE=(
   [TLS_EDGE_PROXY]="$ROOT/deploy/scripts/lib-livekit.sh"
 )
 
-# ── third-party systemd units the box also runs, not ours + OUR OWN units
-#    (install.sh has installed setjoin-auth.service since the auth split,
-#    setjoin-sfu.service since Meet B1 Task 14, setjoin-valkey.service /
-#    setjoin-egress.service since Meet B2 Task 9 (recording), and
-#    setjoin-funasr.service / setjoin-asr-bot.service since Meet B3 Task 16
-#    (captions, MEET_CAPTIONS_ENABLED-conditional); the exact-match-only-
-#    "setjoin" check below predates all six and was silently failing on
-#    every setjoin-auth reference already in the repo — a pre-existing gap,
-#    not something any of these builds introduced, fixed here alongside the
-#    first one to trip it).
-# shellcheck source=../deploy/generated/unit-catalog.sh
+# The installed catalog owns the service and socket allowlist.
 source "$ROOT/deploy/generated/unit-catalog.sh"
 declare -A OUR_UNIT_ALLOW=()
 for unit in "${SETJOIN_ALL_UNITS[@]}"; do
   OUR_UNIT_ALLOW["$unit"]=1
+  OUR_UNIT_ALLOW["$unit.service"]=1
 done
-if [ -f "$ROOT/deploy/setjoind.service.template" ]; then
-  OUR_UNIT_ALLOW["setjoind"]=1
-  OUR_UNIT_ALLOW["setjoind.service"]=1
-fi
-for socket_tmpl in "$ROOT"/deploy/*.socket.template; do
-  [ -e "$socket_tmpl" ] || continue
-  OUR_UNIT_ALLOW["$(basename "$socket_tmpl" .template)"]=1
+for socket in "${SETJOIN_SOCKETS[@]}"; do
+  [[ -f "$ROOT/deploy/$socket.template" ]] || { echo "missing socket template for $socket" >&2; exit 1; }
+  OUR_UNIT_ALLOW["$socket"]=1
 done
 for path_tmpl in "$ROOT"/deploy/*.path.template; do
   [ -e "$path_tmpl" ] || continue
@@ -212,12 +193,12 @@ if [ -f "$ROOT/deploy/setjoin-tls-export.service.template" ]; then
 fi
 declare -A INFRA_UNIT_ALLOW=(
   [postgresql]=1 [minio]=1 ["clamav@scan"]=1 [pgpool]=1 [pgbouncer]=1
-  [caddy]=1 [angie]=1 [certbot.timer]=1 [certbot.service]=1
+  [caddy]=1 [angie]=1 ["certbot.timer"]=1 ["certbot.service"]=1
 )
 # Retired units that migration docs/scripts may explicitly `stop` or `disable`
 # during upgrade cleanup (#560), but never `enable` or `start`.
 declare -A RETIRED_CLEANUP_UNIT_ALLOW=(
-  [setjoin-acme.socket]=1
+  ["setjoin-acme.socket"]=1
 )
 
 # env_to_koanf_key NAME — mirrors shared/config/koanf.go's makeEnvTransform:

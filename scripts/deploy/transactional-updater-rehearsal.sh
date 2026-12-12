@@ -86,6 +86,7 @@ psql_a() {
 set -Eeuo pipefail
 sql="$1"
 source /etc/setjoin/config.env
+source /etc/setjoin/db-credentials.d/db-credentials.env
 psql "$DB_DIRECT_OWNER_DSN" -X -v ON_ERROR_STOP=1 -tAc "$sql"
 INNER
 }
@@ -197,12 +198,12 @@ BACKUP_SECRET_KEY=$SECRET_KEY
 EOF
 chmod 0600 "\$tmp"
 mv "\$tmp" "\$cfg"
-systemctl restart setjoin
+bash /root/setjoin/deploy/scripts/upgrade.sh refresh-setjoind-env
 for _ in \$(seq 1 30); do
   curl -skf --max-time 3 https://127.0.0.1/ready >/dev/null && exit 0
   sleep 1
 done
-journalctl -u setjoin --no-pager -n 120 >&2
+journalctl -u setjoind --no-pager -n 120 >&2
 exit 1
 INNER
 }
@@ -219,6 +220,7 @@ set -Eeuo pipefail
 trap 'rm -f /run/setjoin-updater-rehearsal.token' EXIT
 token="$(cat /run/setjoin-updater-rehearsal.token)"
 source /etc/setjoin/config.env
+source /etc/setjoin/db-credentials.d/db-credentials.env
 MAILCTL_SERVER=https://mail.example.com MAILCTL_TOKEN="$token" \
   /opt/setjoin/current/mailctl backup create --pre-upgrade \
     --dsn "$DB_DIRECT_OWNER_DSN" \
@@ -296,29 +298,37 @@ prove_isolated_restore() {
 }
 
 build_release_fixtures() {
-  local schema success rollback
+  local schema registry success rollback release_id
   success="${RUN_PREFIX}-${SUCCESS_RELEASE_SUFFIX}"
   rollback="${RUN_PREFIX}-${ROLLBACK_RELEASE_SUFFIX}"
   schema="$(psql_a 'SELECT max(version) FROM schema_migrations')"
   [[ "$schema" =~ ^[1-9][0-9]*$ ]] || die "invalid current schema version"
+  registry="$(psql_a 'SELECT registry_digest FROM feature_toggle_registry_state WHERE singleton')"
+  [[ "$registry" =~ ^[a-f0-9]{64}$ ]] || die "invalid feature registry digest"
   say "Build signed, root-owned disposable release cohorts"
-  docker exec -i "$A" bash -s -- "$success" "$rollback" "$schema" <<'INNER'
+  docker exec -i "$A" bash -s -- "$success" "$rollback" "$schema" "$registry" <<'INNER'
 set -Eeuo pipefail
-success="$1"; rollback="$2"; schema="$3"
+success="$1"; rollback="$2"; schema="$3"; registry="$4"
 cd /root/setjoin/server
-source_runtime=/run/setjoin-updater-source-runtime
-install -d -m 0700 "$source_runtime"
-find "$source_runtime" -mindepth 1 -delete
-cp -a /opt/setjoin/current/. "$source_runtime/"
-chmod -R u+rwX "$source_runtime"
-cargo build --release --locked -p setjoind -p setjoin-mailctl -p setjoin-asrbot -p setjoin-updater -p setjoin-release
-install -m 0755 target/release/setjoind "$source_runtime/setjoind"
-install -m 0755 target/release/setjoin-server-shim "$source_runtime/setjoin-server"
-install -m 0755 target/release/setjoin-auth-shim "$source_runtime/setjoin-auth"
-install -m 0755 target/release/mailctl "$source_runtime/mailctl"
-install -m 0755 target/release/asrbotd "$source_runtime/asrbotd"
-install -m 0755 target/release/setjoin-updater "$source_runtime/setjoin-updater"
+store=/var/lib/setjoin-updater/releases
+install -d -m 0755 "$store"
+work=$(mktemp -d "$store/.fixture.XXXXXXXX")
+trap 'rm -rf -- "$work"' EXIT
 for release_id in "$success" "$rollback"; do
+  for path in "$store/$release_id" "/run/setjoin-updater-fixture-$release_id.json"; do
+    [ ! -e "$path" ] && [ ! -L "$path" ] || { echo 'refusing to overwrite release fixture' >&2; exit 1; }
+  done
+done
+cargo build --release --locked -p setjoind -p setjoin-mailctl -p setjoin-release
+install -d -m 0700 "$work/source"
+install -m 0755 target/release/setjoind target/release/mailctl "$work/source/"
+cp -a /opt/setjoin/current/webmail "$work/source/"
+python3 bins/updater/tests/setjoind_rehearsal.py \
+  --publisher "$PWD/target/release/setjoin-release" --source "$work/source" --stage "$work/pair" \
+  --success "$success" --rollback "$rollback" --schema "$schema" --registry-digest "$registry"
+for release_id in "$success" "$rollback"; do
+  mv -T "$work/pair/$release_id" "$store/$release_id"
+  install -m 0600 "$work/pair/$release_id.json" "/run/setjoin-updater-fixture-$release_id.json"
   test -d "/var/lib/setjoin-updater/releases/$release_id"
   test -s "/var/lib/setjoin-updater/releases/$release_id/manifest.json"
   test -s "/run/setjoin-updater-fixture-$release_id.json"
@@ -342,6 +352,7 @@ seed_release() {
 set -Eeuo pipefail
 release_id="$1"; source_version="$2"
 source /etc/setjoin/config.env
+source /etc/setjoin/db-credentials.d/db-credentials.env
 manifest_path="/var/lib/setjoin-updater/releases/$release_id/manifest.json"
 fixture_path="/run/setjoin-updater-fixture-$release_id.json"
 mapfile -t fixture_fields < <(python3 - "$fixture_path" "$manifest_path" "$release_id" <<'PY'
@@ -459,6 +470,7 @@ wait_for_state() {
   docker exec -i "$A" bash -s -- "$intent_id" >"$EVIDENCE_DIR/intent-$intent_id-db.json" <<'INNER'
 set -Eeuo pipefail
 source /etc/setjoin/config.env
+source /etc/setjoin/db-credentials.d/db-credentials.env
 psql "$DB_DIRECT_OWNER_DSN" -X -Atc "SELECT upgrade_intent_read($1::bigint)"
 INNER
 }

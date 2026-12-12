@@ -1,12 +1,11 @@
+#[path = "../../../crates/release-format/tests/fixtures/mod.rs"]
+mod fixtures;
 use serde_json::{json, Value};
 use std::{fs, process::Command};
 
 #[test]
-fn updater_accepts_and_rejects_recorded_go_manifests() {
-    let corpus: Value = serde_json::from_str(include_str!(
-        "../../../tests/conformance/shared-vectors/goldens/release.json"
-    ))
-    .unwrap();
+fn updater_accepts_and_rejects_signed_manifests() {
+    let corpus: Value = fixtures::vectors();
     let temp = tempfile::tempdir().unwrap();
     for case in corpus["cases"].as_array().unwrap() {
         let i = &case["input"];
@@ -67,42 +66,96 @@ fn updater_accepts_and_rejects_recorded_go_manifests() {
 }
 
 #[test]
-fn updater_manifest_policy_matches_frozen_go_wrong_keys_and_rollback() {
-    let corpus: Value = serde_json::from_str(include_str!("goldens/manifest-policy.json")).unwrap();
+fn updater_manifest_policy_rejects_wrong_keys_tampering_and_rollback() {
+    let doc: Value = serde_json::from_str(include_str!(
+        "../../../crates/release-format/tests/fixtures/updater-manifests.json"
+    ))
+    .unwrap();
+    let sample = &doc["samples"][0];
     let temp = tempfile::tempdir().unwrap();
-    for case in corpus["cases"].as_array().unwrap() {
-        fs::write(
-            temp.path().join("manifest.json"),
-            case["manifest"].to_string(),
-        )
-        .unwrap();
-        fs::write(temp.path().join("roots.json"), case["roots"].to_string()).unwrap();
-        let mut command = Command::new(env!("CARGO_BIN_EXE_setjoin-updater"));
-        command
+    const SIGNATURE: &str = "release signature threshold not met";
+    let digest = "f".repeat(64);
+    for (name, args, error) in [
+        ("fixture-success", vec![], None),
+        ("wrong-key-id", vec![], Some(SIGNATURE)),
+        ("wrong-public-key", vec![], Some(SIGNATURE)),
+        ("tampered-manifest", vec![], Some(SIGNATURE)),
+        (
+            "metadata-rollback",
+            vec!["--last-metadata-version", "2"],
+            Some("release metadata rollback detected"),
+        ),
+        (
+            "metadata-equivocation",
+            vec![
+                "--last-metadata-version",
+                "1",
+                "--last-metadata-digest",
+                &digest,
+            ],
+            Some("release metadata equivocation detected"),
+        ),
+        (
+            "wrong-channel",
+            vec!["--channel", "enterprise"],
+            Some("wrong release channel"),
+        ),
+        (
+            "wrong-architecture",
+            vec!["--architecture", "arm64"],
+            Some("wrong architecture"),
+        ),
+        ("production-threshold", vec![], Some(SIGNATURE)),
+    ] {
+        let mut manifest = sample["manifest"].clone();
+        let mut roots = json!({"schema_version":1,"purpose":"release","keys":[{
+            "id":sample["key_id"],"algorithm":"ed25519","public_key":sample["public_key"],"test_only":true
+        }]});
+        let mut threshold = "1";
+        match name {
+            "wrong-key-id" => roots["keys"][0]["id"] = "wrong-key".into(),
+            "wrong-public-key" => {
+                roots["keys"][0]["public_key"] =
+                    "yFOtDwzSthmuqSzuxP1Wok1kmdWEznklfkXP2BObYKc".into()
+            }
+            "tampered-manifest" => manifest["version"] = "9.9.9".into(),
+            "production-threshold" => threshold = "2",
+            _ => {}
+        }
+        fs::write(temp.path().join("manifest.json"), manifest.to_string()).unwrap();
+        fs::write(temp.path().join("roots.json"), roots.to_string()).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_setjoin-updater"))
             .args(["verify", "--manifest"])
             .arg(temp.path().join("manifest.json"))
             .arg("--trust-roots")
-            .arg(temp.path().join("roots.json"));
-        for flag in case["flags"].as_array().unwrap() {
-            command.arg(flag.as_str().unwrap());
-        }
-        let output = command.output().unwrap();
+            .arg(temp.path().join("roots.json"))
+            .args([
+                "--allow-test-roots",
+                "--now",
+                "2026-11-05T00:00:00Z",
+                "--minimum-threshold",
+                threshold,
+            ])
+            .args(args)
+            .output()
+            .unwrap();
         assert_eq!(
             output.status.success(),
-            case["output"]["accepted"].as_bool().unwrap(),
-            "{}: {}",
-            case["name"],
+            error.is_none(),
+            "{name}: {}",
             String::from_utf8_lossy(&output.stderr)
         );
-        if output.status.success() {
-            let result: Value = serde_json::from_slice(&output.stdout).unwrap();
-            assert_eq!(result, case["output"], "{}", case["name"]);
-        } else {
+        if let Some(error) = error {
             assert_eq!(
                 String::from_utf8(output.stderr).unwrap().trim(),
-                case["output"]["error"].as_str().unwrap(),
-                "{}",
-                case["name"]
+                error,
+                "{name}"
+            );
+        } else {
+            let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(
+                result,
+                json!({"accepted":true, "sha256":"6272b694e69c19e99089f5c1de9d93eedf79f657926a2e3700c2301138db0710", "canonical":sample["canonical"],"signer_key_ids":[sample["key_id"]]})
             );
         }
     }
@@ -116,7 +169,7 @@ fn updater_verify_enforces_not_after_and_anti_replay_with_rollback_exemption() {
 
     let temp = tempfile::tempdir().unwrap();
     let doc: Value = serde_json::from_str(include_str!(
-        "../../../crates/release-format/tests/goldens/updater-fixtures.json"
+        "../../../crates/release-format/tests/fixtures/updater-manifests.json"
     ))
     .unwrap();
     let mut mv = doc["samples"][0]["manifest"].clone();
@@ -272,7 +325,7 @@ fn updater_fetch_cli_supports_execution_config_and_mirror_precedence() {
     let rid = "rel-exec-cfg-2.2.0";
     let temp = tempfile::tempdir().unwrap();
     let doc: Value = serde_json::from_str(include_str!(
-        "../../../crates/release-format/tests/goldens/updater-fixtures.json"
+        "../../../crates/release-format/tests/fixtures/updater-manifests.json"
     ))
     .unwrap();
     let mut mv = doc["samples"][0]["manifest"].clone();

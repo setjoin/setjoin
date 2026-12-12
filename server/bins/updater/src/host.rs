@@ -17,92 +17,83 @@ use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader},
     net::TcpStream,
 };
-const CORE_START: [&str; 2] = ["setjoin-auth", "setjoin-gateway"];
-const CORE_STOP: [&str; 2] = ["setjoin-gateway", "setjoin-auth"];
-const LEGACY_UNIT: &str = "setjoin";
-const UNIFIED_UNIT: &str = "setjoind";
 
-/// Installed core systemd unit topology (#544).
-///
-/// Mixed topologies (where `setjoind.service` coexists with `setjoin-gateway.service`,
-/// `setjoin-auth.service`, or `setjoin.service`) fail closed via `Err` everywhere
-/// except non-destructive `recovery::evidence()` capture.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum UnitTopology {
-    LegacyGo,
-    Split,
-    Unified,
+const SERVICE: &str = "setjoind.service";
+const HTTP_SOCKET: &str = "setjoind.socket";
+
+fn unit_file(units: &Path, name: &str) -> Result<String> {
+    let path = units.join(name);
+    let metadata = std::fs::symlink_metadata(&path)
+        .with_context(|| format!("required unit unavailable: {name}"))?;
+    ensure!(metadata.is_file(), "{name} is not a regular file");
+    Ok(std::fs::read_to_string(path)?)
 }
 
-fn unit_exists(units: &Path, unit: &str) -> bool {
-    std::fs::symlink_metadata(units.join(format!("{unit}.service"))).is_ok()
+fn directive<'a>(body: &'a str, key: &str) -> Result<&'a str> {
+    let mut values = body
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix(key));
+    let value = values.next().with_context(|| format!("missing {key}"))?;
+    ensure!(
+        !value.is_empty() && values.next().is_none(),
+        "invalid {key}"
+    );
+    Ok(value)
 }
 
-pub fn detect_topology_in(units: &Path) -> Result<UnitTopology> {
-    let has_unified = unit_exists(units, UNIFIED_UNIT);
-    let has_gateway = unit_exists(units, "setjoin-gateway");
-    let has_auth = unit_exists(units, "setjoin-auth");
-    let has_legacy = unit_exists(units, LEGACY_UNIT);
-    if has_unified {
+/// Require the same service, executable and socket used by the installer.
+/// Inspect registrations without following dangling or obsolete aliases.
+fn check_required_units_in(units: &Path) -> Result<std::net::SocketAddr> {
+    for name in [
+        "setjoin.service",
+        "setjoin-auth.service",
+        "authserver.service",
+        "setjoin-gateway.service",
+        "setjoin-gateway.socket",
+        "setjoin-acme.socket",
+    ] {
         ensure!(
-            !has_gateway && !has_auth && !has_legacy,
-            "mixed unit topology: setjoind.service coexists with split/legacy units in {}",
-            units.display()
+            std::fs::symlink_metadata(units.join(name))
+                .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound),
+            "conflicting service registration: {name}"
         );
-        return Ok(UnitTopology::Unified);
     }
-    if has_legacy {
-        return Ok(UnitTopology::LegacyGo);
+    let service = unit_file(units, SERVICE)?;
+    let program = directive(&service, "ConditionPathExists=")?;
+    ensure!(
+        program.starts_with('/')
+            && program.ends_with("/current/setjoind")
+            && directive(&service, "ExecStart=")? == format!("{program} --subsystems=all")
+            && directive(&service, "Type=")? == "notify"
+            && directive(&service, "Requires=")? == HTTP_SOCKET,
+        "incompatible setjoind.service"
+    );
+    for file in service
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("EnvironmentFile="))
+    {
+        let name = file.trim_matches(['"', '\'']).rsplit('/').next();
+        ensure!(
+            !matches!(
+                name,
+                Some("config.env" | "db-credentials.env" | "gateway.env" | "auth.env")
+            ),
+            "unsupported setjoind EnvironmentFile"
+        );
     }
-    Ok(UnitTopology::Split)
-}
-
-/// Primary server unit path for environment/WORM/RLS preflight inspection.
-pub fn primary_server_unit(units: &Path) -> Result<PathBuf> {
-    match detect_topology_in(units)? {
-        UnitTopology::Unified => Ok(units.join("setjoind.service")),
-        UnitTopology::Split | UnitTopology::LegacyGo => Ok(units.join("setjoin-gateway.service")),
-    }
-}
-
-/// Non-destructive unit list for `recovery::evidence()`.
-///
-/// Preserves the byte-identical 3-unit list in `Split`/`LegacyGo`, observes
-/// `setjoind` + `setjoin-updater` in `Unified`, and observes all 4 units in a
-/// `Mixed` topology without aborting evidence capture.
-pub(crate) fn evidence_units_in(units: &Path) -> Vec<&'static str> {
-    let has_unified = unit_exists(units, UNIFIED_UNIT);
-    let has_split_or_legacy = unit_exists(units, "setjoin-gateway")
-        || unit_exists(units, "setjoin-auth")
-        || unit_exists(units, LEGACY_UNIT);
-    if has_unified && has_split_or_legacy {
-        vec![
-            UNIFIED_UNIT,
-            "setjoin-auth",
-            "setjoin-gateway",
-            "setjoin-updater",
-        ]
-    } else if has_unified {
-        vec![UNIFIED_UNIT, "setjoin-updater"]
-    } else {
-        vec!["setjoin-auth", "setjoin-gateway", "setjoin-updater"]
-    }
-}
-
-fn start_units_in(units: &Path) -> Result<Vec<&'static str>> {
-    match detect_topology_in(units)? {
-        UnitTopology::LegacyGo => Ok(vec!["setjoin-auth", LEGACY_UNIT, "setjoin-gateway"]),
-        UnitTopology::Split => Ok(CORE_START.to_vec()),
-        UnitTopology::Unified => Ok(vec![UNIFIED_UNIT]),
-    }
-}
-
-fn stop_units_in(units: &Path) -> Result<Vec<&'static str>> {
-    match detect_topology_in(units)? {
-        UnitTopology::LegacyGo => Ok(vec!["setjoin-gateway", LEGACY_UNIT, "setjoin-auth"]),
-        UnitTopology::Split => Ok(CORE_STOP.to_vec()),
-        UnitTopology::Unified => Ok(vec![UNIFIED_UNIT]),
-    }
+    let socket = unit_file(units, HTTP_SOCKET)?;
+    ensure!(
+        directive(&socket, "Service=")? == SERVICE
+            && directive(&socket, "ConditionPathExists=")? == program
+            && directive(&socket, "FileDescriptorName=")? == "http",
+        "incompatible setjoind.socket"
+    );
+    let address = directive(&socket, "ListenStream=")?.parse::<std::net::SocketAddr>()?;
+    ensure!(
+        address.ip().is_loopback() && address.port() != 0,
+        "expected loopback HTTP listener"
+    );
+    Ok(address)
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -372,8 +363,7 @@ async fn tls(tcp: TcpStream) -> Result<tokio_rustls::client::TlsStream<TcpStream
         .await?)
 }
 pub fn executable(name: &str) -> Result<PathBuf> {
-    // Go's exec.Command resolves against the parent's PATH before replacing the
-    // child's environment. Preserve that operator-controlled process boundary.
+    // Resolve against the operator-controlled PATH before clearing the child environment.
     for dir in std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()) {
         let path = dir.join(name);
         if path.is_file() {
@@ -382,7 +372,7 @@ pub fn executable(name: &str) -> Result<PathBuf> {
     }
     bail!("required executable {name} is unavailable")
 }
-pub async fn fixed(name: &str, args: &[&str]) -> Result<()> {
+async fn fixed_output(name: &str, args: &[&str]) -> Result<Vec<u8>> {
     let mut c = tokio::process::Command::new(executable(name)?);
     c.args(args)
         .env_clear()
@@ -395,68 +385,81 @@ pub async fn fixed(name: &str, args: &[&str]) -> Result<()> {
         "{name} failed: {}",
         String::from_utf8_lossy(&output.stderr[..output.stderr.len().min(4096)])
     );
-    Ok(())
+    Ok(output.stdout)
 }
-/// #359b: before any stop, migration, or rollback switch, every executable a
-/// fixed core unit (`START`) runs from `<install>/current/` must exist in the
-/// target release, so a release without `setjoin-auth` is refused before any
-/// effect. Units without such an `ExecStart=` line (the recorded oracle
-/// fixtures) impose nothing.
-pub fn require_unit_binaries(release: &Path) -> Result<()> {
-    require_unit_binaries_in(Path::new("/etc/systemd/system"), release)
+pub async fn fixed(name: &str, args: &[&str]) -> Result<()> {
+    fixed_output(name, args).await.map(|_| ())
+}
+
+/// Resolve both active registrations. A stale template in another directory
+/// must not be mistaken for the unit that systemd actually controls.
+async fn installed_units() -> Result<PathBuf> {
+    async fn fragment(unit: &str) -> Result<PathBuf> {
+        let raw = fixed_output(
+            "systemctl",
+            &["show", "--property=FragmentPath", "--value", unit],
+        )
+        .await?;
+        let text = std::str::from_utf8(&raw)?.trim_end();
+        let path = Path::new(text);
+        ensure!(
+            path.is_absolute() && !text.contains(['\n', '\r']) && path.ends_with(unit),
+            "unexpected systemd fragment path for {unit}"
+        );
+        Ok(path.to_owned())
+    }
+    let service = fragment(SERVICE).await?;
+    let units = service
+        .parent()
+        .context("registered service has no directory")?;
+    ensure!(
+        fragment(HTTP_SOCKET).await? == units.join(HTTP_SOCKET),
+        "inconsistent setjoind socket registration"
+    );
+    Ok(units.to_owned())
+}
+
+/// Validate the target and installed registration before migration or rollback.
+pub async fn require_unit_binaries(release: &Path) -> Result<()> {
+    let units = installed_units().await?;
+    let root = release
+        .parent()
+        .and_then(Path::parent)
+        .context("invalid release path")?;
+    check_install_root(&units, root)?;
+    require_unit_binaries_in(&units, release)
 }
 pub(crate) fn require_unit_binaries_in(units: &Path, release: &Path) -> Result<()> {
-    for unit in start_units_in(units)? {
-        let text = match std::fs::read_to_string(units.join(format!("{unit}.service"))) {
-            Ok(text) => text,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(e.into()),
-        };
-        for line in text.lines() {
-            let Some(command) = line.trim().strip_prefix("ExecStart=") else {
-                continue;
-            };
-            let program = command.split_whitespace().next().unwrap_or("");
-            let Some((_, name)) = program.rsplit_once("/current/") else {
-                continue;
-            };
-            ensure!(
-                !name.is_empty()
-                    && !name
-                        .split('/')
-                        .any(|p| p.is_empty() || p == "." || p == ".."),
-                "{unit}.service runs an invalid release path"
-            );
-            ensure!(
-                release.join(name).is_file(),
-                "staged release lacks {name}, which {unit}.service runs; refusing before stop and migration"
-            );
-        }
-    }
+    check_required_units_in(units)?;
+    crate::stage::require_unified(release)
+}
+fn check_install_root(units: &Path, root: &Path) -> Result<()> {
+    let service = unit_file(units, SERVICE)?;
+    let program = Path::new(directive(&service, "ConditionPathExists=")?);
+    ensure!(
+        program == root.join("current/setjoind"),
+        "setjoind registration points at another installation"
+    );
     Ok(())
 }
-fn check_required_units_in(units: &Path) -> Result<Vec<&'static str>> {
-    for unit in start_units_in(units)? {
-        let m = std::fs::symlink_metadata(units.join(format!("{unit}.service")))?;
-        ensure!(m.is_file(), "required unit unavailable");
+
+pub async fn preflight(root: &Path) -> Result<PathBuf> {
+    let units = installed_units().await?;
+    check_required_units_in(&units)?;
+    check_install_root(&units, root)?;
+    for unit in [SERVICE, HTTP_SOCKET] {
+        fixed("systemctl", &["is-enabled", unit]).await?;
     }
-    stop_units_in(units)
-}
-pub async fn preflight() -> Result<()> {
-    let units = Path::new("/etc/systemd/system");
-    let stop_units = check_required_units_in(units)?;
-    let mut args = vec!["is-enabled"];
-    args.extend(stop_units);
-    fixed("systemctl", &args).await?;
     let explicit_cfg = std::env::var_os("SETJOIN_CONFIG_DIR")
         .filter(|v| !v.is_empty())
         .map(|d| std::path::PathBuf::from(d).join("config.env"));
-    let primary_unit = primary_server_unit(units)?;
+    let primary_unit = units.join(SERVICE);
     check_worm_gateway_ready(
         &primary_unit,
         explicit_cfg.as_deref(),
         Path::new("/etc/setjoin/config.env"),
-    )
+    )?;
+    Ok(primary_unit)
 }
 
 fn parse_env_assignments(src: &str) -> Vec<(String, String)> {
@@ -2402,7 +2405,7 @@ fn expand_systemd_specifiers(raw: &str, unit_name: &str, directive_key: &str) ->
         }
         let Some(spec) = chars.next() else {
             bail!(
-                "unsupported trailing systemd specifier in {directive_key}= directive; resolve explicitly or run upgrade.sh refresh-gateway-env"
+                "unsupported trailing systemd specifier in {directive_key}= directive; resolve explicitly or run upgrade.sh refresh-setjoind-env"
             );
         };
         match spec {
@@ -2431,7 +2434,7 @@ fn expand_systemd_specifiers(raw: &str, unit_name: &str, directive_key: &str) ->
             'C' => out.push_str("/var/cache"),
             'L' => out.push_str("/var/log"),
             _ => bail!(
-                "unsupported systemd specifier %{spec} in {directive_key}= directive; resolve explicitly or run upgrade.sh refresh-gateway-env"
+                "unsupported systemd specifier %{spec} in {directive_key}= directive; resolve explicitly or run upgrade.sh refresh-setjoind-env"
             ),
         }
     }
@@ -2866,12 +2869,8 @@ fn load_effective_gateway_env(spec: &UnitEnvSpec) -> Result<EffectiveGatewayEnv>
         p.file_name().and_then(|n| n.to_str()) == Some("storage.env")
             && std::fs::metadata(p).is_ok_and(|m| m.is_file())
     });
-    let is_primary_env = |p: &Path| {
-        matches!(
-            p.file_name().and_then(|n| n.to_str()),
-            Some("gateway.env" | "setjoind.env")
-        )
-    };
+    let is_primary_env =
+        |p: &Path| matches!(p.file_name().and_then(|n| n.to_str()), Some("setjoind.env"));
     let gateway_env_path = expanded_files
         .iter()
         .rfind(|(p, _)| is_primary_env(p) && std::fs::metadata(p).is_ok_and(|m| m.is_file()))
@@ -2980,22 +2979,22 @@ fn check_db_gateway_startup_prereqs(gw: &EffectiveGatewayEnv) -> Result<()> {
     let effective_worm = env_lookup_precedence(&gw.pairs, &["WORM__MODE", "WORM_MODE"]);
     if !has_gateway_worm || effective_worm.is_none() {
         bail!(
-            "DB-backed setjoin-gateway unit/gateway.env must set explicit WORM_MODE (empty when disabled); run upgrade.sh refresh-gateway-env before activating"
+            "DB-backed setjoind unit/setjoind.env must set explicit WORM_MODE (empty when disabled); run upgrade.sh refresh-setjoind-env before activating"
         );
     }
     if effective_worm.as_deref().is_some_and(|v| !v.is_empty()) {
         if !gw.has_storage_file || !has_storage_env_setting(&gw.pairs) {
             bail!(
-                "DB-backed setjoin-gateway enables WORM_MODE, but lacks storage.env and S3_*/MINIO_* settings; run upgrade.sh refresh-gateway-env before activating"
+                "DB-backed setjoind enables WORM_MODE, but lacks storage.env and S3_*/MINIO_* settings; run upgrade.sh refresh-setjoind-env before activating"
             );
         }
         if let Some(raw_ret) = env_lookup_precedence(&gw.pairs, &["WORM_RETENTION_DAYS"]) {
             let days = parse_koanf_env_retention_days(&raw_ret).map_err(|reason| {
-                anyhow::anyhow!("{reason}; run upgrade.sh refresh-gateway-env")
+                anyhow::anyhow!("{reason}; run upgrade.sh refresh-setjoind-env")
             })?;
             if days.to_string() != raw_ret.trim() {
                 bail!(
-                    "DB-backed setjoin-gateway unit/gateway.env WORM_RETENTION_DAYS must be canonical integer days (got {raw_ret:?}); run upgrade.sh refresh-gateway-env"
+                    "DB-backed setjoind unit/setjoind.env WORM_RETENTION_DAYS must be canonical integer days (got {raw_ret:?}); run upgrade.sh refresh-setjoind-env"
                 );
             }
         } else if let Some(yaml_path) =
@@ -3013,7 +3012,7 @@ fn check_db_gateway_startup_prereqs(gw: &EffectiveGatewayEnv) -> Result<()> {
             })?;
             if let Some(raw_ret) = parsed.retention_days {
                 parse_koanf_env_retention_days(&raw_ret).map_err(|reason| {
-                    anyhow::anyhow!("{reason}; run upgrade.sh refresh-gateway-env")
+                    anyhow::anyhow!("{reason}; run upgrade.sh refresh-setjoind-env")
                 })?;
             }
         }
@@ -3060,7 +3059,7 @@ pub(crate) fn check_worm_gateway_ready(
                 Ok(yaml) => {
                     let parsed = yaml_worm_settings(&yaml).map_err(|reason| {
                         anyhow::anyhow!(
-                            "cannot inspect SETJOIN_CONFIG ({yaml_path}) while verifying WORM gateway readiness ({reason}); set WORM_MODE explicitly or run upgrade.sh refresh-gateway-env"
+                            "cannot inspect SETJOIN_CONFIG ({yaml_path}) while verifying WORM gateway readiness ({reason}); set WORM_MODE explicitly or run upgrade.sh refresh-setjoind-env"
                         )
                     })?;
                     cached_yaml = Some((yaml_path.clone(), yaml));
@@ -3094,7 +3093,7 @@ pub(crate) fn check_worm_gateway_ready(
                 parse_koanf_env_retention_days(raw)
                     .map(|days| days.to_string())
                     .map_err(|reason| {
-                        anyhow::anyhow!("{reason}; run upgrade.sh refresh-gateway-env")
+                        anyhow::anyhow!("{reason}; run upgrade.sh refresh-setjoind-env")
                     })
             })
             .transpose()?;
@@ -3110,7 +3109,7 @@ pub(crate) fn check_worm_gateway_ready(
                 };
                 Some(yaml_s3_settings(&yaml).map_err(|reason| {
                     anyhow::anyhow!(
-                        "cannot inspect SETJOIN_CONFIG ({yaml_path}) while verifying S3 storage readiness ({reason}); run upgrade.sh refresh-gateway-env"
+                        "cannot inspect SETJOIN_CONFIG ({yaml_path}) while verifying S3 storage readiness ({reason}); run upgrade.sh refresh-setjoind-env"
                     )
                 })?)
             }
@@ -3132,7 +3131,7 @@ pub(crate) fn check_worm_gateway_ready(
                 })?;
                 Some(yaml_s3_settings(&yaml).map_err(|reason| {
                     anyhow::anyhow!(
-                        "cannot inspect gateway SETJOIN_CONFIG ({yaml_path}) while verifying S3 storage readiness ({reason}); run upgrade.sh refresh-gateway-env"
+                        "cannot inspect gateway SETJOIN_CONFIG ({yaml_path}) while verifying S3 storage readiness ({reason}); run upgrade.sh refresh-setjoind-env"
                     )
                 })?)
             }
@@ -3152,7 +3151,7 @@ pub(crate) fn check_worm_gateway_ready(
             &gw_s3,
         ) {
             bail!(
-                "WORM is enabled in host configuration, but setjoin-gateway unit/gateway.env lacks matching storage.env and WORM_MODE; run upgrade.sh refresh-gateway-env before activating"
+                "WORM is enabled in host configuration, but setjoind unit/setjoind.env lacks matching storage.env and WORM_MODE; run upgrade.sh refresh-setjoind-env before activating"
             );
         }
     } else {
@@ -3163,7 +3162,7 @@ pub(crate) fn check_worm_gateway_ready(
             env_lookup_precedence(&gw.pairs, &["WORM__MODE", "WORM_MODE"]).as_deref() == Some("");
         if is_db_backed && (!gateway_has_empty_worm || !effective_worm_empty) {
             bail!(
-                "DB-backed setjoin-gateway unit/gateway.env must set explicit empty WORM_MODE=; run upgrade.sh refresh-gateway-env before activating"
+                "DB-backed setjoind unit/setjoind.env must set explicit empty WORM_MODE=; run upgrade.sh refresh-setjoind-env before activating"
             );
         }
     }
@@ -3178,7 +3177,7 @@ pub(crate) fn check_worm_gateway_ready(
             || env_lookup(&gw.pairs, "LIVEKIT_URL").as_deref() != Some(lk_url.as_str())
         {
             bail!(
-                "LiveKit is configured in host configuration, but setjoin-gateway unit/federation.env lacks matching LIVEKIT_* settings; run upgrade.sh refresh-gateway-env before activating"
+                "LiveKit is configured in host configuration, but setjoind unit/federation.env lacks matching LIVEKIT_* settings; run upgrade.sh refresh-setjoind-env before activating"
             );
         }
     }
@@ -3186,7 +3185,7 @@ pub(crate) fn check_worm_gateway_ready(
 }
 
 /// Derive redacted `DB_DSN` / `DB_WORKER_DSN` / `DB_OWNER_DSN` role usernames
-/// (never passwords or raw DSNs) from `setjoin-gateway.service`'s unit spec and
+/// (never passwords or raw DSNs) from `setjoind.service`'s unit spec and
 /// root-readable `EnvironmentFile`s, gracefully degrading on `EACCES` when
 /// reading `0600 setjoin:setjoin` `config.env` under the zero-capability sandbox.
 pub(crate) fn inspect_gateway_db_dsn_roles(
@@ -3257,15 +3256,42 @@ pub(crate) fn inspect_gateway_db_dsn_roles_in(
 }
 
 pub async fn stop() -> Result<()> {
-    let mut args = vec!["stop"];
-    args.extend(stop_units_in(Path::new("/etc/systemd/system"))?);
-    fixed("systemctl", &args).await
+    check_required_units_in(&installed_units().await?)?;
+    fixed("systemctl", &["stop", SERVICE]).await
 }
-pub async fn start() -> Result<()> {
-    let mut args = vec!["start"];
-    args.extend(start_units_in(Path::new("/etc/systemd/system"))?);
-    fixed("systemctl", &args).await
+async fn main_pid() -> Result<u32> {
+    let pid = fixed_output(
+        "systemctl",
+        &["show", "--property=MainPID", "--value", SERVICE],
+    )
+    .await?;
+    Ok(std::str::from_utf8(&pid)?.trim().parse()?)
 }
+
+/// A plain start may be a no-op after an automatic activation or a failed
+/// post-switch probe. Restart through the validated Type=notify registration
+/// and require one fresh process throughout both readiness checks.
+pub async fn restart_and_verify(root: &Path) -> Result<()> {
+    let units = installed_units().await?;
+    let address = check_required_units_in(&units)?;
+    check_install_root(&units, root)?;
+    let program = root.join("current/setjoind");
+    let target = std::fs::canonicalize(&program)?;
+    let prior = main_pid().await?;
+    fixed("systemctl", &["restart", SERVICE]).await?;
+    let active = main_pid().await?;
+    ensure!(
+        active != 0 && active != prior,
+        "setjoind process identity did not change"
+    );
+    readiness(address).await?;
+    ensure!(
+        main_pid().await? == active && std::fs::canonicalize(program)? == target,
+        "setjoind process identity or active release changed during readiness"
+    );
+    Ok(())
+}
+
 async fn probe_unified_once(ready_url: &str, jwks_url: &str) -> Result<()> {
     setjoin_tls::install_default_provider();
     let client = reqwest::Client::builder()
@@ -3312,70 +3338,27 @@ async fn probe_unified_once(ready_url: &str, jwks_url: &str) -> Result<()> {
     }
     let parsed: Value = serde_json::from_slice(&raw)?;
     ensure!(
-        parsed.get("keys").and_then(Value::as_array).is_some(),
-        "unified JWKS response lacks keys array"
+        parsed
+            .get("keys")
+            .and_then(Value::as_array)
+            .is_some_and(|keys| !keys.is_empty()),
+        "unified JWKS response lacks public keys"
     );
     Ok(())
 }
-pub async fn readiness() -> Result<()> {
-    let topology = detect_topology_in(Path::new("/etc/systemd/system"))?;
+async fn readiness(address: std::net::SocketAddr) -> Result<()> {
+    let ready = format!("http://{address}/ready");
+    let jwks = format!("http://{address}/.well-known/jwks.json");
     let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
-    match topology {
-        UnitTopology::Unified => loop {
-            if probe_unified_once(
-                "https://127.0.0.1/ready",
-                "https://127.0.0.1/.well-known/jwks.json",
-            )
-            .await
-            .is_ok()
-            {
-                return Ok(());
-            }
-            ensure!(
-                tokio::time::Instant::now() < deadline,
-                "fixed core readiness probes timed out"
-            );
-            tokio::time::sleep(Duration::from_secs(2)).await;
-        },
-        UnitTopology::Split | UnitTopology::LegacyGo => loop {
-            let gateway = fixed(
-                "curl",
-                &[
-                    "--insecure",
-                    "--fail",
-                    "--silent",
-                    "--show-error",
-                    "--max-time",
-                    "3",
-                    "--max-filesize",
-                    "65536",
-                    "https://127.0.0.1/ready",
-                ],
-            )
-            .await;
-            let auth = fixed(
-                "curl",
-                &[
-                    "--fail",
-                    "--silent",
-                    "--show-error",
-                    "--max-time",
-                    "3",
-                    "--max-filesize",
-                    "65536",
-                    "http://127.0.0.1:8443/health",
-                ],
-            )
-            .await;
-            if gateway.is_ok() && auth.is_ok() {
-                return Ok(());
-            }
-            ensure!(
-                tokio::time::Instant::now() < deadline,
-                "fixed core readiness probes timed out"
-            );
-            tokio::time::sleep(Duration::from_secs(2)).await;
-        },
+    loop {
+        if probe_unified_once(&ready, &jwks).await.is_ok() {
+            return Ok(());
+        }
+        ensure!(
+            tokio::time::Instant::now() < deadline,
+            "fixed core readiness probes timed out"
+        );
+        tokio::time::sleep(Duration::from_secs(2)).await;
     }
 }
 
@@ -3391,12 +3374,12 @@ mod tests {
     #[test]
     fn worm_gateway_ready_checks_unit_and_env() {
         let dir = tempfile::tempdir().unwrap();
-        let unit = dir.path().join("setjoin-gateway.service");
+        let unit = dir.path().join("setjoind.service");
         let cfg = dir.path().join("config.env");
         let stale_default = dir.path().join("default/config.env");
         std::fs::create_dir_all(stale_default.parent().unwrap()).unwrap();
         std::fs::write(&stale_default, "HOSTNAME=stale.test\n").unwrap();
-        let gw = dir.path().join("gateway.env");
+        let gw = dir.path().join("setjoind.env");
         let storage = dir.path().join("storage.env");
         let yaml = dir.path().join("setjoin.yaml");
 
@@ -3407,14 +3390,14 @@ mod tests {
             format!("[Service]\nEnvironmentFile={}\n", gw.display()),
         )
         .unwrap();
-        std::fs::write(&gw, "GATEWAY_ENABLED=true\n").unwrap();
+        std::fs::write(&gw, "GATEWAY_LISTEN=127.0.0.1:8090\n").unwrap();
         assert!(check_worm_gateway_ready(&unit, None, &stale_default).is_ok());
 
         // Unit-derived custom config.env takes precedence over an existing default config.env
         std::fs::write(&cfg, "WORM_MODE=compliance\n").unwrap();
         assert!(check_worm_gateway_ready(&unit, None, &stale_default).is_err());
 
-        // Unit lacking EnvironmentFile=gateway.env fails even when gw exists on disk
+        // Unit lacking EnvironmentFile=setjoind.env fails even when gw exists on disk
         let no_gw_unit = dir.path().join("no-gw.service");
         std::fs::write(
             &no_gw_unit,
@@ -3422,10 +3405,10 @@ mod tests {
         )
         .unwrap();
         std::fs::write(&storage, "S3_BUCKET=mailblobs\n").unwrap();
-        std::fs::write(&gw, "GATEWAY_ENABLED=true\nWORM_MODE=compliance\n").unwrap();
+        std::fs::write(&gw, "GATEWAY_LISTEN=127.0.0.1:8090\nWORM_MODE=compliance\n").unwrap();
         assert!(check_worm_gateway_ready(&no_gw_unit, Some(&cfg), &stale_default).is_err());
 
-        // Unit references storage.env, gateway.env has WORM_MODE, but storage.env file is absent on disk -> Err
+        // Unit references storage.env, setjoind.env has WORM_MODE, but storage.env file is absent on disk -> Err
         std::fs::remove_file(&storage).unwrap();
         std::fs::write(
             &unit,
@@ -3453,7 +3436,7 @@ mod tests {
         assert!(check_worm_gateway_ready(&unit, Some(&cfg), &stale_default).is_err());
         std::fs::write(
             &gw,
-            "GATEWAY_ENABLED=true\nWORM_MODE=compliance\nWORM_LEGAL_HOLD_ENABLED=false\n",
+            "GATEWAY_LISTEN=127.0.0.1:8090\nWORM_MODE=compliance\nWORM_LEGAL_HOLD_ENABLED=false\n",
         )
         .unwrap();
         assert!(check_worm_gateway_ready(&unit, Some(&cfg), &stale_default).is_ok());
@@ -3478,11 +3461,11 @@ mod tests {
         )
         .unwrap();
         std::fs::write(&cfg, format!("SETJOIN_CONFIG={}\n", yaml.display())).unwrap();
-        std::fs::write(&gw, "GATEWAY_ENABLED=true\nWORM_MODE=compliance\n").unwrap();
+        std::fs::write(&gw, "GATEWAY_LISTEN=127.0.0.1:8090\nWORM_MODE=compliance\n").unwrap();
         assert!(check_worm_gateway_ready(&unit, None, &stale_default).is_err());
         std::fs::write(
             &gw,
-            "GATEWAY_ENABLED=true\nWORM_MODE=compliance\nWORM_RETENTION_DAYS=3650\n",
+            "GATEWAY_LISTEN=127.0.0.1:8090\nWORM_MODE=compliance\nWORM_RETENTION_DAYS=3650\n",
         )
         .unwrap();
         assert!(check_worm_gateway_ready(&unit, None, &stale_default).is_ok());
@@ -3495,16 +3478,16 @@ mod tests {
         assert!(check_worm_gateway_ready(&unit, None, &stale_default).is_ok());
         std::fs::write(
             &gw,
-            "GATEWAY_ENABLED=true\nWORM_MODE=compliance\nWORM_RETENTION_DAYS=2557\n",
+            "GATEWAY_LISTEN=127.0.0.1:8090\nWORM_MODE=compliance\nWORM_RETENTION_DAYS=2557\n",
         )
         .unwrap();
         assert!(check_worm_gateway_ready(&unit, None, &stale_default).is_err());
 
         // Top-level flow YAML -> Err when mismatched or S3 bucket differs, Ok when both match
         std::fs::write(&yaml, "{ s3: { bucket: a }, worm: { mode: compliance } }\n").unwrap();
-        std::fs::write(&gw, "GATEWAY_ENABLED=true\n").unwrap();
+        std::fs::write(&gw, "GATEWAY_LISTEN=127.0.0.1:8090\n").unwrap();
         assert!(check_worm_gateway_ready(&unit, None, &stale_default).is_err());
-        std::fs::write(&gw, "GATEWAY_ENABLED=true\nWORM_MODE=compliance\n").unwrap();
+        std::fs::write(&gw, "GATEWAY_LISTEN=127.0.0.1:8090\nWORM_MODE=compliance\n").unwrap();
         assert!(check_worm_gateway_ready(&unit, None, &stale_default).is_err());
         std::fs::write(&storage, "S3_BUCKET=a\n").unwrap();
         assert!(check_worm_gateway_ready(&unit, None, &stale_default).is_ok());
@@ -3525,9 +3508,9 @@ mod tests {
         // Indented YAML root mapping -> detected
         std::fs::write(&yaml, "  worm:\n    mode: compliance\n").unwrap();
         std::fs::write(&cfg, format!("SETJOIN_CONFIG={}\n", yaml.display())).unwrap();
-        std::fs::write(&gw, "GATEWAY_ENABLED=true\n").unwrap();
+        std::fs::write(&gw, "GATEWAY_LISTEN=127.0.0.1:8090\n").unwrap();
         assert!(check_worm_gateway_ready(&unit, None, &stale_default).is_err());
-        std::fs::write(&gw, "GATEWAY_ENABLED=true\nWORM_MODE=compliance\n").unwrap();
+        std::fs::write(&gw, "GATEWAY_LISTEN=127.0.0.1:8090\nWORM_MODE=compliance\n").unwrap();
         assert!(check_worm_gateway_ready(&unit, None, &stale_default).is_ok());
 
         // Empty EnvironmentFile= (including whitespace around =) clears earlier directives in systemd
@@ -3563,7 +3546,7 @@ mod tests {
         .unwrap();
         assert!(check_worm_gateway_ready(&cleared_unit, Some(&cfg), &stale_default).is_ok());
 
-        // DB-backed non-WORM host requires explicit empty WORM_MODE= in gateway.env and empty effective value
+        // DB-backed non-WORM host requires explicit empty WORM_MODE= in setjoind.env and empty effective value
         let fed = dir.path().join("federation.env");
         let override_env = dir.path().join("override.env");
         std::fs::write(&fed, "DB_DSN=postgres://app@localhost/mail\n").unwrap();
@@ -3577,17 +3560,17 @@ mod tests {
         )
         .unwrap();
         std::fs::write(&cfg, "HOSTNAME=mail.test\n").unwrap();
-        std::fs::write(&gw, "GATEWAY_ENABLED=true\n").unwrap();
+        std::fs::write(&gw, "GATEWAY_LISTEN=127.0.0.1:8090\n").unwrap();
         assert!(check_worm_gateway_ready(&unit, None, &stale_default).is_err());
-        // Stale non-empty WORM_MODE in gateway.env is rejected when host disables WORM
-        std::fs::write(&gw, "GATEWAY_ENABLED=true\nWORM_MODE=compliance\n").unwrap();
+        // Stale non-empty WORM_MODE in setjoind.env is rejected when host disables WORM
+        std::fs::write(&gw, "GATEWAY_LISTEN=127.0.0.1:8090\nWORM_MODE=compliance\n").unwrap();
         assert!(check_worm_gateway_ready(&unit, None, &stale_default).is_err());
-        // Empty WORM_MODE= in another env file does not satisfy gateway.env requirement
+        // Empty WORM_MODE= in another env file does not satisfy setjoind.env requirement
         std::fs::write(&fed, "DB_DSN=postgres://app@localhost/mail\nWORM_MODE=\n").unwrap();
-        std::fs::write(&gw, "GATEWAY_ENABLED=true\n").unwrap();
+        std::fs::write(&gw, "GATEWAY_LISTEN=127.0.0.1:8090\n").unwrap();
         assert!(check_worm_gateway_ready(&unit, None, &stale_default).is_err());
-        // Explicit WORM_MODE= in gateway.env succeeds when effective value stays empty
-        std::fs::write(&gw, "GATEWAY_ENABLED=true\nWORM_MODE=\n").unwrap();
+        // Explicit WORM_MODE= in setjoind.env succeeds when effective value stays empty
+        std::fs::write(&gw, "GATEWAY_LISTEN=127.0.0.1:8090\nWORM_MODE=\n").unwrap();
         assert!(check_worm_gateway_ready(&unit, None, &stale_default).is_ok());
         // Later EnvironmentFile overriding WORM_MODE to non-empty is rejected
         std::fs::write(&override_env, "WORM_MODE=compliance\n").unwrap();
@@ -3603,10 +3586,10 @@ mod tests {
         .unwrap();
         assert!(check_worm_gateway_ready(&unit, None, &stale_default).is_err());
 
-        // Systemd drop-in appending WORM_MODE=compliance after gateway.env clears it fails preflight
-        let dropin_dir = dir.path().join("setjoin-gateway.service.d");
+        // Systemd drop-in appending WORM_MODE=compliance after setjoind.env clears it fails preflight
+        let dropin_dir = dir.path().join("setjoind.service.d");
         std::fs::create_dir_all(&dropin_dir).unwrap();
-        let dropin_unit = dir.path().join("setjoin-gateway.service");
+        let dropin_unit = dir.path().join("setjoind.service");
         std::fs::write(
             &dropin_unit,
             format!(
@@ -3632,7 +3615,7 @@ mod tests {
         )
         .unwrap();
         std::fs::write(&cfg, format!("SETJOIN_CONFIG={}\n", yaml.display())).unwrap();
-        std::fs::write(&gw, "GATEWAY_ENABLED=true\nWORM_MODE=\n").unwrap();
+        std::fs::write(&gw, "GATEWAY_LISTEN=127.0.0.1:8090\nWORM_MODE=\n").unwrap();
         assert!(check_worm_gateway_ready(&unit, Some(&cfg), &stale_default).is_err());
         std::fs::write(
             &unit,
@@ -3643,7 +3626,7 @@ mod tests {
             ),
         )
         .unwrap();
-        std::fs::write(&gw, "GATEWAY_ENABLED=true\nWORM_MODE=compliance\n").unwrap();
+        std::fs::write(&gw, "GATEWAY_LISTEN=127.0.0.1:8090\nWORM_MODE=compliance\n").unwrap();
         std::fs::write(&storage, "# empty storage env\n").unwrap();
         assert!(check_worm_gateway_ready(&unit, Some(&cfg), &stale_default).is_err());
         std::fs::write(&storage, "S3_BUCKET=mailblobs\n").unwrap();
@@ -3678,14 +3661,14 @@ mod tests {
         std::fs::create_dir_all(&lk_dir).unwrap();
         let lk_cfg = lk_dir.join("config.env");
         let lk_fed = lk_dir.join("federation.env");
-        let lk_gw = lk_dir.join("gateway.env");
+        let lk_gw = lk_dir.join("setjoind.env");
         let lk_unit = lk_dir.join("gw.service");
         std::fs::write(
             &lk_cfg,
             "LIVEKIT_API_KEY=setjoin\nLIVEKIT_API_SECRET=sec\nLIVEKIT_URL=ws://127.0.0.1:7880\n",
         )
         .unwrap();
-        std::fs::write(&lk_gw, "GATEWAY_ENABLED=true\nWORM_MODE=\n").unwrap();
+        std::fs::write(&lk_gw, "GATEWAY_LISTEN=127.0.0.1:8090\nWORM_MODE=\n").unwrap();
         std::fs::write(&lk_fed, "DB_DSN=postgres://app@localhost/mail\n").unwrap();
         std::fs::write(
             &lk_unit,
@@ -3706,13 +3689,13 @@ mod tests {
 
         // Multi-tier drop-in precedence: /run tier applies under /etc base unit, /etc overrides same name
         let tier_root = dir.path().join("tiers");
-        let tier_lib = tier_root.join("usr-lib/setjoin-gateway.service.d");
-        let tier_run = tier_root.join("run/setjoin-gateway.service.d");
-        let tier_etc = tier_root.join("etc/setjoin-gateway.service.d");
+        let tier_lib = tier_root.join("usr-lib/setjoind.service.d");
+        let tier_run = tier_root.join("run/setjoind.service.d");
+        let tier_etc = tier_root.join("etc/setjoind.service.d");
         std::fs::create_dir_all(&tier_lib).unwrap();
         std::fs::create_dir_all(&tier_run).unwrap();
         std::fs::create_dir_all(&tier_etc).unwrap();
-        let tier_unit = tier_root.join("etc/setjoin-gateway.service");
+        let tier_unit = tier_root.join("etc/setjoind.service");
         let f1 = dir.path().join("tier1.env");
         let f2 = dir.path().join("tier2.env");
         let f3 = dir.path().join("tier3.env");
@@ -3736,13 +3719,12 @@ mod tests {
             format!("[Service]\nEnvironmentFile={}\n", f2.display()),
         )
         .unwrap();
-        let tier_dirs =
-            default_dropin_dirs(Path::new("/etc/systemd/system/setjoin-gateway.service"));
+        let tier_dirs = default_dropin_dirs(Path::new("/etc/systemd/system/setjoind.service"));
+        assert!(
+            tier_dirs.contains(&Path::new("/run/systemd/system/setjoind.service.d").to_path_buf())
+        );
         assert!(tier_dirs
-            .contains(&Path::new("/run/systemd/system/setjoin-gateway.service.d").to_path_buf()));
-        assert!(tier_dirs.contains(
-            &Path::new("/usr/lib/systemd/system/setjoin-gateway.service.d").to_path_buf()
-        ));
+            .contains(&Path::new("/usr/lib/systemd/system/setjoind.service.d").to_path_buf()));
         let merged = load_unit_env_files_with_dirs(
             &tier_unit,
             &[tier_lib, tier_run.clone(), tier_etc.clone()],
@@ -3763,7 +3745,7 @@ mod tests {
 
         // Missing required EnvironmentFile= fails preflight even when host has no config.env
         let missing_req_unit = dir.path().join("missing-req.service");
-        let missing_gw = dir.path().join("does-not-exist-gateway.env");
+        let missing_gw = dir.path().join("does-not-exist-setjoind.env");
         let missing_default = dir.path().join("no-such-dir/config.env");
         std::fs::write(
             &missing_req_unit,
@@ -3817,7 +3799,7 @@ mod tests {
             "WORM_MODE=compliance\nS3_ENDPOINT=https://s3.new.test\nS3_BUCKET=new-blobs\nS3_SECRET_KEY=new-secret\n",
         )
         .unwrap();
-        std::fs::write(&gw, "GATEWAY_ENABLED=true\nWORM_MODE=compliance\n").unwrap();
+        std::fs::write(&gw, "GATEWAY_LISTEN=127.0.0.1:8090\nWORM_MODE=compliance\n").unwrap();
         std::fs::write(
             &storage,
             "S3_ENDPOINT=https://s3.old.test\nS3_BUCKET=new-blobs\nS3_SECRET_KEY=new-secret\n",
@@ -3837,11 +3819,11 @@ mod tests {
         let nocfg_dir = dir.path().join("no-cfg-db");
         std::fs::create_dir_all(&nocfg_dir).unwrap();
         let nocfg_fed = nocfg_dir.join("federation.env");
-        let nocfg_gw = nocfg_dir.join("gateway.env");
+        let nocfg_gw = nocfg_dir.join("setjoind.env");
         let nocfg_storage = nocfg_dir.join("storage.env");
         let nocfg_unit = nocfg_dir.join("nocfg.service");
         std::fs::write(&nocfg_fed, "DB_DSN=postgres://app@localhost/mail\n").unwrap();
-        std::fs::write(&nocfg_gw, "GATEWAY_ENABLED=true\n").unwrap();
+        std::fs::write(&nocfg_gw, "GATEWAY_LISTEN=127.0.0.1:8090\n").unwrap();
         std::fs::write(
             &nocfg_unit,
             format!(
@@ -3858,28 +3840,32 @@ mod tests {
             check_worm_gateway_ready(&nocfg_unit, Some(&missing_default), &missing_default)
                 .unwrap_err();
         assert!(err_nocfg_explicit.to_string().contains("WORM_MODE"));
-        std::fs::write(&nocfg_gw, "GATEWAY_ENABLED=true\nWORM_MODE=compliance\n").unwrap();
+        std::fs::write(
+            &nocfg_gw,
+            "GATEWAY_LISTEN=127.0.0.1:8090\nWORM_MODE=compliance\n",
+        )
+        .unwrap();
         assert!(check_worm_gateway_ready(&nocfg_unit, None, &missing_default).is_err());
         std::fs::write(&nocfg_storage, "S3_BUCKET=mailblobs\n").unwrap();
         assert!(check_worm_gateway_ready(&nocfg_unit, None, &missing_default).is_ok());
-        std::fs::write(&nocfg_gw, "GATEWAY_ENABLED=true\nWORM_MODE=\n").unwrap();
+        std::fs::write(&nocfg_gw, "GATEWAY_LISTEN=127.0.0.1:8090\nWORM_MODE=\n").unwrap();
         assert!(check_worm_gateway_ready(&nocfg_unit, None, &missing_default).is_ok());
 
         // Drop-in section filtering, even/odd trailing backslashes, and prefix/type drop-ins
         let db_unset_dir = dir.path().join("db-unset");
         let db_unset_type = db_unset_dir.join("service.d");
         let db_unset_prefix = db_unset_dir.join("setjoin-.service.d");
-        let db_unset_dropin = db_unset_dir.join("setjoin-gateway.service.d");
+        let db_unset_dropin = db_unset_dir.join("setjoind.service.d");
         std::fs::create_dir_all(&db_unset_type).unwrap();
         std::fs::create_dir_all(&db_unset_prefix).unwrap();
         std::fs::create_dir_all(&db_unset_dropin).unwrap();
         let db_unset_cfg = db_unset_dir.join("config.env");
         let db_unset_fed = db_unset_dir.join("federation.env");
-        let db_unset_gw = db_unset_dir.join("gateway.env");
-        let db_unset_unit = db_unset_dir.join("setjoin-gateway.service");
+        let db_unset_gw = db_unset_dir.join("setjoind.env");
+        let db_unset_unit = db_unset_dir.join("setjoind.service");
         std::fs::write(&db_unset_cfg, "HOSTNAME=mail.test\n").unwrap();
         std::fs::write(&db_unset_fed, "DB_DSN=postgres://app@localhost/mail\n").unwrap();
-        std::fs::write(&db_unset_gw, "GATEWAY_ENABLED=true\nWORM_MODE=\n").unwrap();
+        std::fs::write(&db_unset_gw, "GATEWAY_LISTEN=127.0.0.1:8090\nWORM_MODE=\n").unwrap();
         std::fs::write(
             &db_unset_unit,
             format!(
@@ -3909,8 +3895,11 @@ mod tests {
             "[Service]\nUnsetEnvironment=WORM_MODE\n",
         )
         .unwrap();
-        let err_prefix =
-            check_worm_gateway_ready(&db_unset_unit, None, &stale_default).unwrap_err();
+        // A dash prefix applies only to a hyphenated service, never setjoind.
+        assert!(check_worm_gateway_ready(&db_unset_unit, None, &stale_default).is_ok());
+        let hyphenated = db_unset_dir.join("setjoin-test.service");
+        std::fs::copy(&db_unset_unit, &hyphenated).unwrap();
+        let err_prefix = check_worm_gateway_ready(&hyphenated, None, &stale_default).unwrap_err();
         assert!(err_prefix.to_string().contains("WORM_MODE"));
         std::fs::remove_file(db_unset_prefix.join("15-prefix.conf")).unwrap();
         std::fs::write(
@@ -3921,15 +3910,14 @@ mod tests {
         let unset_worm_err =
             check_worm_gateway_ready(&db_unset_unit, None, &stale_default).unwrap_err();
         assert!(unset_worm_err.to_string().contains("WORM_MODE"));
-        let sys_dirs =
-            default_dropin_dirs(Path::new("/etc/systemd/system/setjoin-gateway.service"));
+        let sys_dirs = default_dropin_dirs(Path::new("/etc/systemd/system/setjoin-test.service"));
         let etc_type_pos = sys_dirs
             .iter()
             .position(|p| p == Path::new("/etc/systemd/system/service.d"))
             .unwrap();
         let lib_unit_pos = sys_dirs
             .iter()
-            .position(|p| p == Path::new("/usr/lib/systemd/system/setjoin-gateway.service.d"))
+            .position(|p| p == Path::new("/usr/lib/systemd/system/setjoin-test.service.d"))
             .unwrap();
         let etc_prefix_pos = sys_dirs
             .iter()
@@ -3937,7 +3925,7 @@ mod tests {
             .unwrap();
         let etc_unit_pos = sys_dirs
             .iter()
-            .position(|p| p == Path::new("/etc/systemd/system/setjoin-gateway.service.d"))
+            .position(|p| p == Path::new("/etc/systemd/system/setjoin-test.service.d"))
             .unwrap();
         assert!(etc_type_pos < lib_unit_pos);
         assert!(lib_unit_pos < etc_prefix_pos);
@@ -3946,7 +3934,7 @@ mod tests {
 
         // Cross-tier precedence:
         // 1) unit-specific /usr/lib/<unit>.d overrides same-named /etc/service.d
-        // 2) /etc/setjoin-.service.d overrides same-named /usr/lib/setjoin-gateway.service.d
+        // 2) /etc/setjoin-.service.d overrides same-named /usr/lib/setjoin-test.service.d
         let xtier = dir.path().join("xtier");
         let x_etc_type = xtier.join("etc-service.d");
         let x_lib_unit = xtier.join("lib-unit.d");
@@ -3954,7 +3942,7 @@ mod tests {
         std::fs::create_dir_all(&x_etc_type).unwrap();
         std::fs::create_dir_all(&x_lib_unit).unwrap();
         std::fs::create_dir_all(&x_etc_prefix).unwrap();
-        let x_unit = xtier.join("setjoin-gateway.service");
+        let x_unit = xtier.join("setjoin-test.service");
         std::fs::write(&x_unit, "[Service]\n").unwrap();
         std::fs::write(
             x_etc_type.join("40-worm.conf"),
@@ -3982,9 +3970,9 @@ mod tests {
         let inline_dir = dir.path().join("inline-env");
         let inline_dropin = inline_dir.join("inline.service.d");
         std::fs::create_dir_all(&inline_dropin).unwrap();
-        let inline_gw = inline_dir.join("gateway.env");
+        let inline_gw = inline_dir.join("setjoind.env");
         let inline_unit = inline_dir.join("inline.service");
-        std::fs::write(&inline_gw, "GATEWAY_ENABLED=true\n").unwrap();
+        std::fs::write(&inline_gw, "GATEWAY_LISTEN=127.0.0.1:8090\n").unwrap();
         std::fs::write(
             &inline_unit,
             format!(
@@ -4008,11 +3996,15 @@ mod tests {
         let esc_dropin = esc_dir.join("esc.service.d");
         std::fs::create_dir_all(&esc_dropin).unwrap();
         let esc_cfg = esc_dir.join("config.env");
-        let esc_gw = esc_dir.join("gateway.env");
+        let esc_gw = esc_dir.join("setjoind.env");
         let esc_storage = esc_dir.join("storage.env");
         let esc_unit = esc_dir.join("esc.service");
         std::fs::write(&esc_cfg, "WORM_MODE=compliance\n").unwrap();
-        std::fs::write(&esc_gw, "GATEWAY_ENABLED=true\nWORM_MODE=compliance\n").unwrap();
+        std::fs::write(
+            &esc_gw,
+            "GATEWAY_LISTEN=127.0.0.1:8090\nWORM_MODE=compliance\n",
+        )
+        .unwrap();
         std::fs::write(&esc_storage, "S3_BUCKET=mailblobs\n").unwrap();
         std::fs::write(
             &esc_unit,
@@ -4041,14 +4033,14 @@ mod tests {
         let glob_dir = dir.path().join("glob-env");
         std::fs::create_dir_all(&glob_dir).unwrap();
         let glob_cfg = glob_dir.join("config.env");
-        let glob_gw = glob_dir.join("gateway.env");
+        let glob_gw = glob_dir.join("setjoind.env");
         let glob_extra_10 = glob_dir.join("10-extra.env");
         let glob_extra_20 = glob_dir.join("20-extra.env");
         let glob_unit = glob_dir.join("glob.service");
         std::fs::write(&glob_cfg, "HOSTNAME=mail.test\n").unwrap();
         std::fs::write(
             &glob_gw,
-            "GATEWAY_ENABLED=true\nDB_DSN=postgres://app@localhost/mail\nWORM_MODE=\n",
+            "GATEWAY_LISTEN=127.0.0.1:8090\nDB_DSN=postgres://app@localhost/mail\nWORM_MODE=\n",
         )
         .unwrap();
         std::fs::write(&glob_extra_10, "WORM_MODE=governance\n").unwrap();
@@ -4057,7 +4049,7 @@ mod tests {
             &glob_unit,
             format!(
                 "[Service]\nEnvironmentFile={}\nEnvironmentFile=-{}\n",
-                glob_dir.join("gate*.env").display(),
+                glob_dir.join("setjoin*.env").display(),
                 glob_dir.join("*-extra.env").display()
             ),
         )
@@ -4080,22 +4072,22 @@ mod tests {
             &glob_unit,
             format!(
                 "[Service]\nEnvironmentFile={}\nEnvironmentFile={}\nEnvironmentFile=-{}\n",
-                glob_dir.join("gate*.env").display(),
+                glob_dir.join("setjoin*.env").display(),
                 profiles_dir.join("*").join("storage.env").display(),
                 glob_dir.join("*-extra.env").display()
             ),
         )
         .unwrap();
         assert!(check_worm_gateway_ready(&glob_unit, None, &stale_default).is_ok());
-        // Trailing missing optional gateway.env must not shadow the preceding existing gateway.env when inferring config.env
+        // Trailing missing optional setjoind.env must not shadow the preceding existing setjoind.env when inferring config.env
         std::fs::write(
             &glob_unit,
             format!(
                 "[Service]\nEnvironmentFile={}\nEnvironmentFile={}\nEnvironmentFile=-{}\nEnvironmentFile=-{}\n",
-                glob_dir.join("gate*.env").display(),
+                glob_dir.join("setjoin*.env").display(),
                 profiles_dir.join("*").join("storage.env").display(),
                 glob_dir.join("*-extra.env").display(),
-                glob_dir.join("missing").join("gateway.env").display()
+                glob_dir.join("missing").join("setjoind.env").display()
             ),
         )
         .unwrap();
@@ -4117,9 +4109,13 @@ mod tests {
         // Multi-byte UTF-8 \xC3\xA9 and octal \303\251 C-escapes decode as 'é', and unknown/truncated escapes fail closed
         let utf8_esc_dir = dir.path().join("utf8-esc");
         std::fs::create_dir_all(&utf8_esc_dir).unwrap();
-        let utf8_gw = utf8_esc_dir.join("gateway.env");
+        let utf8_gw = utf8_esc_dir.join("setjoind.env");
         let utf8_unit = utf8_esc_dir.join("utf8.service");
-        std::fs::write(&utf8_gw, "GATEWAY_ENABLED=true\nWORM_MODE=compliance\n").unwrap();
+        std::fs::write(
+            &utf8_gw,
+            "GATEWAY_LISTEN=127.0.0.1:8090\nWORM_MODE=compliance\n",
+        )
+        .unwrap();
         std::fs::write(
             &utf8_unit,
             format!(
@@ -4149,7 +4145,7 @@ mod tests {
         )
         .unwrap();
         std::fs::write(&cfg, format!("SETJOIN_CONFIG={}\n", yaml.display())).unwrap();
-        std::fs::write(&gw, "GATEWAY_ENABLED=true\nWORM_MODE=compliance\n").unwrap();
+        std::fs::write(&gw, "GATEWAY_LISTEN=127.0.0.1:8090\nWORM_MODE=compliance\n").unwrap();
         std::fs::write(&storage, "S3_BUCKET=null\n").unwrap();
         assert!(check_worm_gateway_ready(&unit, Some(&cfg), &stale_default).is_err());
         std::fs::write(
@@ -4172,7 +4168,7 @@ mod tests {
         .unwrap();
         std::fs::write(
             &gw,
-            "GATEWAY_ENABLED=true\nWORM_MODE=compliance\nWORM_RETENTION_DAYS=1000\n",
+            "GATEWAY_LISTEN=127.0.0.1:8090\nWORM_MODE=compliance\nWORM_RETENTION_DAYS=1000\n",
         )
         .unwrap();
         assert!(check_worm_gateway_ready(&unit, Some(&cfg), &stale_default).is_ok());
@@ -4181,7 +4177,7 @@ mod tests {
             "s3:\n  bucket: mailblobs\n  secure: !!float 1_0e-1\nworm:\n  mode: compliance\n",
         )
         .unwrap();
-        std::fs::write(&gw, "GATEWAY_ENABLED=true\nWORM_MODE=compliance\n").unwrap();
+        std::fs::write(&gw, "GATEWAY_LISTEN=127.0.0.1:8090\nWORM_MODE=compliance\n").unwrap();
         assert!(check_worm_gateway_ready(&unit, Some(&cfg), &stale_default).is_ok());
         std::fs::write(
             &yaml,
@@ -4223,9 +4219,9 @@ mod tests {
             "WORM__MODE=\nWORM_MODE=compliance\nWORM__LEGAL_HOLD_ENABLED=false\nS3__BUCKET=ignored\nS3_BUCKET=mailblobs\n",
         )
         .unwrap();
-        std::fs::write(&gw, "GATEWAY_ENABLED=true\nWORM_MODE=governance\n").unwrap();
+        std::fs::write(&gw, "GATEWAY_LISTEN=127.0.0.1:8090\nWORM_MODE=governance\n").unwrap();
         assert!(check_worm_gateway_ready(&unit, Some(&cfg), &stale_default).is_err());
-        std::fs::write(&gw, "GATEWAY_ENABLED=true\nWORM_MODE=compliance\n").unwrap();
+        std::fs::write(&gw, "GATEWAY_LISTEN=127.0.0.1:8090\nWORM_MODE=compliance\n").unwrap();
         assert!(check_worm_gateway_ready(&unit, Some(&cfg), &stale_default).is_ok());
         // In-place systemd strv_env_merge updates existing keys at their first-seen slot; the later slot wins across aliases
         std::fs::write(
@@ -4241,17 +4237,17 @@ mod tests {
         .unwrap();
         assert!(check_worm_gateway_ready(&unit, Some(&cfg), &stale_default).is_ok());
 
-        // WORM_RETENTION_DAYS float/underscored values normalize to canonical integer days; non-canonical gateway.env or invalid values fail closed
+        // WORM_RETENTION_DAYS float/underscored values normalize to canonical integer days; non-canonical setjoind.env or invalid values fail closed
         std::fs::write(&cfg, "WORM_MODE=compliance\nWORM_RETENTION_DAYS=3650.0\n").unwrap();
         std::fs::write(
             &gw,
-            "GATEWAY_ENABLED=true\nWORM_MODE=compliance\nWORM_RETENTION_DAYS=3650.0\n",
+            "GATEWAY_LISTEN=127.0.0.1:8090\nWORM_MODE=compliance\nWORM_RETENTION_DAYS=3650.0\n",
         )
         .unwrap();
         assert!(check_worm_gateway_ready(&unit, Some(&cfg), &stale_default).is_err());
         std::fs::write(
             &gw,
-            "GATEWAY_ENABLED=true\nWORM_MODE=compliance\nWORM_RETENTION_DAYS=3650\n",
+            "GATEWAY_LISTEN=127.0.0.1:8090\nWORM_MODE=compliance\nWORM_RETENTION_DAYS=3650\n",
         )
         .unwrap();
         assert!(check_worm_gateway_ready(&unit, Some(&cfg), &stale_default).is_ok());
@@ -4261,28 +4257,28 @@ mod tests {
         assert!(check_worm_gateway_ready(&unit, Some(&cfg), &stale_default).is_err());
         // Explicit empty WORM_RETENTION_DAYS= and quoted/unexponented "0x10" fail closed while 0x1p+4 normalizes to 16
         std::fs::write(&cfg, "WORM_MODE=compliance\nWORM_RETENTION_DAYS=\n").unwrap();
-        std::fs::write(&gw, "GATEWAY_ENABLED=true\nWORM_MODE=compliance\n").unwrap();
+        std::fs::write(&gw, "GATEWAY_LISTEN=127.0.0.1:8090\nWORM_MODE=compliance\n").unwrap();
         assert!(check_worm_gateway_ready(&unit, Some(&cfg), &stale_default).is_err());
         std::fs::write(&cfg, "WORM_MODE=compliance\nWORM_RETENTION_DAYS=0x10\n").unwrap();
         assert!(check_worm_gateway_ready(&unit, Some(&cfg), &stale_default).is_err());
         std::fs::write(&cfg, "WORM_MODE=compliance\nWORM_RETENTION_DAYS=0x1p+4\n").unwrap();
         std::fs::write(
             &gw,
-            "GATEWAY_ENABLED=true\nWORM_MODE=compliance\nWORM_RETENTION_DAYS=16\n",
+            "GATEWAY_LISTEN=127.0.0.1:8090\nWORM_MODE=compliance\nWORM_RETENTION_DAYS=16\n",
         )
         .unwrap();
         assert!(check_worm_gateway_ready(&unit, Some(&cfg), &stale_default).is_ok());
-        // DB__DSN, YAML db.dsn, and missing-host-config malformed retention in gateway.env fail closed
+        // DB__DSN, YAML db.dsn, and missing-host-config malformed retention in setjoind.env fail closed
         let db_missing_cfg = dir.path().join("absent-host.env");
         let db_unit = dir.path().join("db-variant.service");
-        let db_gw = dir.path().join("db-sub").join("gateway.env");
+        let db_gw = dir.path().join("db-sub").join("setjoind.env");
         let db_storage = dir.path().join("db-sub").join("storage.env");
         let db_yaml = dir.path().join("db-variant.yaml");
         std::fs::create_dir_all(db_gw.parent().unwrap()).unwrap();
         std::fs::write(&db_storage, "S3_BUCKET=mailblobs\n").unwrap();
         std::fs::write(
             &db_gw,
-            "GATEWAY_ENABLED=true\nDB__DSN=postgres://app@localhost/mail\n",
+            "GATEWAY_LISTEN=127.0.0.1:8090\nDB__DSN=postgres://app@localhost/mail\n",
         )
         .unwrap();
         std::fs::write(
@@ -4297,7 +4293,7 @@ mod tests {
         assert!(check_worm_gateway_ready(&db_unit, Some(&db_missing_cfg), &stale_default).is_err());
         std::fs::write(
             &db_gw,
-            "GATEWAY_ENABLED=true\nDB__DSN=postgres://app@localhost/mail\nWORM_MODE=compliance\nWORM_RETENTION_DAYS=bad\n",
+            "GATEWAY_LISTEN=127.0.0.1:8090\nDB__DSN=postgres://app@localhost/mail\nWORM_MODE=compliance\nWORM_RETENTION_DAYS=bad\n",
         )
         .unwrap();
         assert!(check_worm_gateway_ready(&db_unit, Some(&db_missing_cfg), &stale_default).is_err());
@@ -4309,7 +4305,7 @@ mod tests {
         std::fs::write(
             &db_gw,
             format!(
-                "GATEWAY_ENABLED=true\nSETJOIN_CONFIG={}\n",
+                "GATEWAY_LISTEN=127.0.0.1:8090\nSETJOIN_CONFIG={}\n",
                 db_yaml.display()
             ),
         )
@@ -4318,7 +4314,7 @@ mod tests {
         std::fs::write(
             &db_gw,
             format!(
-                "GATEWAY_ENABLED=true\nSETJOIN_CONFIG={}\nWORM_MODE=\n",
+                "GATEWAY_LISTEN=127.0.0.1:8090\nSETJOIN_CONFIG={}\nWORM_MODE=\n",
                 db_yaml.display()
             ),
         )
@@ -4327,7 +4323,7 @@ mod tests {
 
         // Case-insensitive koanf env keys (worm_mode / s3_bucket) match Go os.Environ() transform
         std::fs::write(&cfg, "worm_mode=compliance\ns3_bucket=custom-ci\n").unwrap();
-        std::fs::write(&gw, "GATEWAY_ENABLED=true\nWORM_MODE=compliance\n").unwrap();
+        std::fs::write(&gw, "GATEWAY_LISTEN=127.0.0.1:8090\nWORM_MODE=compliance\n").unwrap();
         std::fs::write(&storage, "S3_BUCKET=mailblobs\n").unwrap();
         assert!(check_worm_gateway_ready(&unit, Some(&cfg), &stale_default).is_err());
         std::fs::write(&storage, "S3_BUCKET=custom-ci\n").unwrap();
@@ -4342,14 +4338,14 @@ mod tests {
         let spec_unit = spec_dir.join("spec.service");
         std::fs::write(spec_lit_dir.join("storage.env"), "S3_BUCKET=mailblobs\n").unwrap();
         std::fs::write(
-            spec_name_dir.join("gateway.env"),
-            "GATEWAY_ENABLED=true\nDB_DSN=postgres://app@localhost/mail\nWORM_MODE=compliance\nLIVEKIT_API_KEY=lk\nLIVEKIT_API_SECRET=abc%def\nLIVEKIT_URL=http://127.0.0.1:7880\n",
+            spec_name_dir.join("setjoind.env"),
+            "GATEWAY_LISTEN=127.0.0.1:8090\nDB_DSN=postgres://app@localhost/mail\nWORM_MODE=compliance\nLIVEKIT_API_KEY=lk\nLIVEKIT_API_SECRET=abc%def\nLIVEKIT_URL=http://127.0.0.1:7880\n",
         )
         .unwrap();
         std::fs::write(
             &spec_unit,
             format!(
-                "[Service]\nEnvironmentFile={}/%%lit/storage.env\nEnvironmentFile={}/%N/gateway.env\n",
+                "[Service]\nEnvironmentFile={}/%%lit/storage.env\nEnvironmentFile={}/%N/setjoind.env\n",
                 spec_dir.display(),
                 spec_dir.display()
             ),
@@ -4361,7 +4357,7 @@ mod tests {
         std::fs::write(
             &spec_unit,
             format!(
-                "[Service]\nEnvironmentFile={}/%%lit/storage.env\nEnvironmentFile={}/%N/gateway.env\nUnsetEnvironment=LIVEKIT_API_SECRET=abc%%def\n",
+                "[Service]\nEnvironmentFile={}/%%lit/storage.env\nEnvironmentFile={}/%N/setjoind.env\nUnsetEnvironment=LIVEKIT_API_SECRET=abc%%def\n",
                 spec_dir.display(),
                 spec_dir.display()
             ),
@@ -4370,7 +4366,7 @@ mod tests {
         assert!(check_worm_gateway_ready(&spec_unit, Some(&cfg), &stale_default).is_err());
         std::fs::write(
             &spec_unit,
-            "[Service]\nEnvironmentFile=\"/etc/setjoin/gateway.env\"\n",
+            "[Service]\nEnvironmentFile=\"/etc/setjoin/setjoind.env\"\n",
         )
         .unwrap();
         assert!(load_unit_env_files_with_dirs(&spec_unit, &[])
@@ -4387,15 +4383,15 @@ mod tests {
         let c_name_dir = spec_dir.join("c-unescape");
         std::fs::create_dir_all(&c_name_dir).unwrap();
         std::fs::write(
-            c_name_dir.join("gateway.env"),
-            "GATEWAY_ENABLED=true\nDB_DSN=postgres://app@localhost/mail\nWORM_MODE=compliance\n",
+            c_name_dir.join("setjoind.env"),
+            "GATEWAY_LISTEN=127.0.0.1:8090\nDB_DSN=postgres://app@localhost/mail\nWORM_MODE=compliance\n",
         )
         .unwrap();
         let c_unit = spec_dir.join("c-unescape.service");
         std::fs::write(
             &c_unit,
             format!(
-                "[Service]\nEnvironmentFile={}/%%lit/storage.env\nEnvironmentFile={}/%N/gateway.env\nEnvironment=SETJOIN_CONFIG=\\x25E/setjoin.yml\n",
+                "[Service]\nEnvironmentFile={}/%%lit/storage.env\nEnvironmentFile={}/%N/setjoind.env\nEnvironment=SETJOIN_CONFIG=\\x25E/setjoin.yml\n",
                 spec_dir.display(),
                 spec_dir.display()
             ),
@@ -4446,7 +4442,7 @@ mod tests {
             std::fs::write(
                 &db_gw,
                 format!(
-                    "GATEWAY_ENABLED=true\nSETJOIN_CONFIG={}\nWORM_MODE=compliance\n",
+                    "GATEWAY_LISTEN=127.0.0.1:8090\nSETJOIN_CONFIG={}\nWORM_MODE=compliance\n",
                     db_yaml.display()
                 ),
             )
@@ -4501,7 +4497,7 @@ mod tests {
 
 #[cfg(test)]
 mod unit_binaries {
-    use super::{check_required_units_in, require_unit_binaries_in, start_units_in, stop_units_in};
+    use super::{check_required_units_in, require_unit_binaries_in};
     fn dir(tag: &str) -> std::path::PathBuf {
         let d = std::env::temp_dir().join(format!(
             "setjoin-unit-binaries-{tag}-{}",
@@ -4512,270 +4508,67 @@ mod unit_binaries {
         d
     }
     #[test]
-    fn staged_release_must_carry_every_current_executable() {
-        let (units, release) = (dir("units"), dir("release"));
-        std::fs::write(
-            units.join("setjoin-auth.service"),
-            "[Service]\nExecStart=/opt/setjoin/current/setjoin-auth\n",
-        )
-        .unwrap();
-        std::fs::write(
-            units.join("setjoin.service"),
-            "[Unit]\nDescription=fixture\n",
-        )
-        .unwrap();
-        let error = require_unit_binaries_in(&units, &release)
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("lacks setjoin-auth"), "{error}");
-        std::fs::write(release.join("setjoin-auth"), b"x").unwrap();
-        require_unit_binaries_in(&units, &release).unwrap();
-        std::fs::write(
-            units.join("setjoin-gateway.service"),
-            "[Service]\nExecStart=/opt/setjoin/current/../x\n",
-        )
-        .unwrap();
-        assert!(require_unit_binaries_in(&units, &release).is_err());
-        let _ = std::fs::remove_dir_all(&units);
-        let _ = std::fs::remove_dir_all(&release);
-    }
+    fn incomplete_mixed_or_misdirected_core_is_rejected_before_activation() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
 
-    #[test]
-    fn cross_rename_boundary_refuses_mismatched_gateway_and_server_binaries() {
-        let (units, post_release, pre_release) = (
-            dir("boundary-units"),
-            dir("boundary-post"),
-            dir("boundary-pre"),
-        );
-        std::fs::write(
-            units.join("setjoin-auth.service"),
-            "[Service]\nExecStart=/opt/setjoin/current/setjoin-auth\n",
-        )
-        .unwrap();
-        std::fs::write(post_release.join("setjoin-auth"), b"auth").unwrap();
-        std::fs::write(post_release.join("setjoin-server"), b"server").unwrap();
-        std::fs::write(pre_release.join("setjoin-auth"), b"auth").unwrap();
-        std::fs::write(pre_release.join("setjoin-gateway"), b"gateway").unwrap();
-
-        // Pre-#142 unit (ExecStart=setjoin-gateway) refuses post-#142 release (setjoin-server only).
-        std::fs::write(
-            units.join("setjoin-gateway.service"),
-            "[Service]\nExecStart=/opt/setjoin/current/setjoin-gateway\n",
-        )
-        .unwrap();
-        let err = require_unit_binaries_in(&units, &post_release)
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("lacks setjoin-gateway"), "{err}");
-        require_unit_binaries_in(&units, &pre_release).unwrap();
-
-        // Post-#142 unit (ExecStart=setjoin-server) refuses pre-#142 release (setjoin-gateway only).
-        std::fs::write(
-            units.join("setjoin-gateway.service"),
-            "[Service]\nExecStart=/opt/setjoin/current/setjoin-server\n",
-        )
-        .unwrap();
-        let err = require_unit_binaries_in(&units, &pre_release)
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("lacks setjoin-server"), "{err}");
-        require_unit_binaries_in(&units, &post_release).unwrap();
-
-        let _ = std::fs::remove_dir_all(&units);
-        let _ = std::fs::remove_dir_all(&post_release);
-        let _ = std::fs::remove_dir_all(&pre_release);
-    }
-
-    #[test]
-    fn post_142_preflight_does_not_require_legacy_setjoin_unit() {
-        let units = dir("preflight-post142");
-        std::fs::write(
-            units.join("setjoin-auth.service"),
-            "[Service]\nExecStart=/opt/setjoin/current/setjoin-auth\n",
-        )
-        .unwrap();
-        std::fs::write(
-            units.join("setjoin-gateway.service"),
-            "[Service]\nExecStart=/opt/setjoin/current/setjoin-server\n",
-        )
-        .unwrap();
-        assert_eq!(
-            start_units_in(&units).unwrap(),
-            vec!["setjoin-auth", "setjoin-gateway"]
-        );
-        assert_eq!(
-            stop_units_in(&units).unwrap(),
-            vec!["setjoin-gateway", "setjoin-auth"]
-        );
-        assert_eq!(
-            check_required_units_in(&units).unwrap(),
-            vec!["setjoin-gateway", "setjoin-auth"]
-        );
-
-        // Legacy setjoin.service is still included when present on a pre-cutover host.
-        std::fs::write(
-            units.join("setjoin.service"),
-            "[Unit]\nDescription=legacy\n",
-        )
-        .unwrap();
-        assert_eq!(
-            start_units_in(&units).unwrap(),
-            vec!["setjoin-auth", "setjoin", "setjoin-gateway"]
-        );
-        assert_eq!(
-            check_required_units_in(&units).unwrap(),
-            vec!["setjoin-gateway", "setjoin", "setjoin-auth"]
-        );
-
-        // Missing core setjoin-gateway.service still fails preflight.
-        std::fs::remove_file(units.join("setjoin-gateway.service")).unwrap();
-        assert!(check_required_units_in(&units).is_err());
-
-        let _ = std::fs::remove_dir_all(&units);
-    }
-
-    #[test]
-    fn setjoind_topology_matrix_env_and_evidence_contracts() {
-        use super::{
-            check_worm_gateway_ready, detect_topology_in, evidence_units_in, primary_server_unit,
-            UnitTopology,
-        };
-
-        let units_split = dir("topo-split");
-        let units_unified = dir("topo-unified");
-        let units_mixed = dir("topo-mixed");
-        let rel_n_minus_1 = dir("rel-n-minus-1");
-        let rel_n_expand = dir("rel-n-expand");
-        let rel_n_plus_1 = dir("rel-n-plus-1");
-
-        std::fs::write(
-            units_split.join("setjoin-auth.service"),
-            "[Service]\nExecStart=/opt/setjoin/current/setjoin-auth\n",
-        )
-        .unwrap();
-        std::fs::write(
-            units_split.join("setjoin-gateway.service"),
-            "[Service]\nExecStart=/opt/setjoin/current/setjoin-server\n",
-        )
-        .unwrap();
-
-        std::fs::write(
-            units_unified.join("setjoind.service"),
-            "[Service]\nExecStart=/opt/setjoin/current/setjoind --subsystems=all\n",
-        )
-        .unwrap();
-
-        std::fs::write(
-            units_mixed.join("setjoind.service"),
-            "[Service]\nExecStart=/opt/setjoin/current/setjoind --subsystems=all\n",
-        )
-        .unwrap();
-        std::fs::write(
-            units_mixed.join("setjoin-gateway.service"),
-            "[Service]\nExecStart=/opt/setjoin/current/setjoin-server\n",
-        )
-        .unwrap();
-
-        // Cohorts: N-1 (split), N (expand), N+1 (unified)
-        std::fs::write(rel_n_minus_1.join("setjoin-server"), b"s").unwrap();
-        std::fs::write(rel_n_minus_1.join("setjoin-auth"), b"a").unwrap();
-
-        std::fs::write(rel_n_expand.join("setjoind"), b"d").unwrap();
-        std::fs::write(rel_n_expand.join("setjoin-server"), b"s").unwrap();
-        std::fs::write(rel_n_expand.join("setjoin-auth"), b"a").unwrap();
-
-        std::fs::write(rel_n_plus_1.join("setjoind"), b"d").unwrap();
-
-        // Topology detection & primary_server_unit
-        assert_eq!(
-            detect_topology_in(&units_split).unwrap(),
-            UnitTopology::Split
-        );
-        assert_eq!(
-            primary_server_unit(&units_split).unwrap(),
-            units_split.join("setjoin-gateway.service")
-        );
-        assert_eq!(
-            evidence_units_in(&units_split),
-            vec!["setjoin-auth", "setjoin-gateway", "setjoin-updater"]
-        );
-
-        assert_eq!(
-            detect_topology_in(&units_unified).unwrap(),
-            UnitTopology::Unified
-        );
-        assert_eq!(
-            primary_server_unit(&units_unified).unwrap(),
-            units_unified.join("setjoind.service")
-        );
-        assert_eq!(start_units_in(&units_unified).unwrap(), vec!["setjoind"]);
-        assert_eq!(stop_units_in(&units_unified).unwrap(), vec!["setjoind"]);
-        assert_eq!(
-            evidence_units_in(&units_unified),
-            vec!["setjoind", "setjoin-updater"]
-        );
-
-        // Mixed topology fails closed everywhere except non-destructive evidence_units_in
-        assert!(detect_topology_in(&units_mixed).is_err());
-        assert!(primary_server_unit(&units_mixed).is_err());
-        assert!(check_required_units_in(&units_mixed).is_err());
-        assert_eq!(
-            evidence_units_in(&units_mixed),
-            vec![
-                "setjoind",
-                "setjoin-auth",
-                "setjoin-gateway",
-                "setjoin-updater"
-            ]
-        );
-
-        // Full topology x cohort matrix in require_unit_binaries_in
-        require_unit_binaries_in(&units_split, &rel_n_minus_1).unwrap();
-        require_unit_binaries_in(&units_split, &rel_n_expand).unwrap();
-        assert!(require_unit_binaries_in(&units_split, &rel_n_plus_1).is_err());
-
-        assert!(require_unit_binaries_in(&units_unified, &rel_n_minus_1).is_err());
-        require_unit_binaries_in(&units_unified, &rel_n_expand).unwrap();
-        require_unit_binaries_in(&units_unified, &rel_n_plus_1).unwrap();
-
-        assert!(require_unit_binaries_in(&units_mixed, &rel_n_minus_1).is_err());
-        assert!(require_unit_binaries_in(&units_mixed, &rel_n_expand).is_err());
-        assert!(require_unit_binaries_in(&units_mixed, &rel_n_plus_1).is_err());
-
-        // load_effective_gateway_env recognizes setjoind.env on unified setjoind.service
-        let env_dir = dir("setjoind-env");
-        let cfg_env = env_dir.join("config.env");
-        let setjoind_env = env_dir.join("setjoind.env");
-        let unified_unit = env_dir.join("setjoind.service");
-        std::fs::write(&cfg_env, "DB_DSN=postgres://app@127.0.0.1/mail\n").unwrap();
-        std::fs::write(
-            &setjoind_env,
-            "GATEWAY_ENABLED=true\nLISTEN_ADDR=127.0.0.1:0\nWORM_MODE=\n",
-        )
-        .unwrap();
-        std::fs::write(
-            &unified_unit,
-            format!(
-                "[Service]\nEnvironmentFile={}\nEnvironmentFile={}\n",
-                cfg_env.display(),
-                setjoind_env.display()
-            ),
-        )
-        .unwrap();
-        check_worm_gateway_ready(&unified_unit, Some(&cfg_env), &cfg_env)
-            .expect("unified setjoind.service with setjoind.env WORM_MODE= passes preflight");
-
-        for d in [
-            units_split,
-            units_unified,
-            units_mixed,
-            rel_n_minus_1,
-            rel_n_expand,
-            rel_n_plus_1,
-            env_dir,
+        let units = tempfile::tempdir().unwrap();
+        let release = tempfile::tempdir().unwrap();
+        let (units, release) = (units.path(), release.path());
+        let service = units.join("setjoind.service");
+        let socket = units.join("setjoind.socket");
+        let service_body = "[Unit]\nRequires=setjoind.socket\nConditionPathExists=/opt/setjoin/current/setjoind\n[Service]\nType=notify\nExecStart=/opt/setjoin/current/setjoind --subsystems=all\n";
+        let socket_body = "[Unit]\nConditionPathExists=/opt/setjoin/current/setjoind\n[Socket]\nListenStream=127.0.0.1:18090\nFileDescriptorName=http\nService=setjoind.service\n";
+        assert!(check_required_units_in(units).is_err());
+        std::fs::write(&service, service_body).unwrap();
+        assert!(check_required_units_in(units).is_err());
+        std::fs::write(&socket, socket_body).unwrap();
+        check_required_units_in(units).unwrap();
+        for bad in [
+            socket_body.replace("http", "auth"),
+            socket_body.replace("setjoind.service", "other.service"),
+            socket_body.replace("127.0.0.1", "0.0.0.0"),
+            format!("{socket_body}ListenStream=127.0.0.1:18091\n"),
         ] {
-            let _ = std::fs::remove_dir_all(d);
+            std::fs::write(&socket, bad).unwrap();
+            assert!(check_required_units_in(units).is_err());
         }
+        std::fs::write(&socket, socket_body).unwrap();
+        for bad in [
+            service_body.replace("all", "auth"),
+            service_body.replace("/current/setjoind", "/current/setjoin-server"),
+            service_body.replace("Type=notify", "Type=simple"),
+            format!("{service_body}EnvironmentFile=/etc/setjoin/config.env\n"),
+        ] {
+            std::fs::write(&service, bad).unwrap();
+            assert!(check_required_units_in(units).is_err());
+        }
+        std::fs::write(&service, service_body).unwrap();
+        for name in [
+            "setjoin.service",
+            "setjoin-auth.service",
+            "authserver.service",
+            "setjoin-gateway.service",
+            "setjoin-gateway.socket",
+            "setjoin-acme.socket",
+        ] {
+            symlink("missing", units.join(name)).unwrap();
+            assert!(check_required_units_in(units).is_err());
+            assert!(require_unit_binaries_in(units, release).is_err());
+            std::fs::remove_file(units.join(name)).unwrap();
+        }
+        for name in ["setjoind", "mailctl"] {
+            assert!(require_unit_binaries_in(units, release).is_err());
+            std::fs::write(release.join(name), b"executable").unwrap();
+            assert!(require_unit_binaries_in(units, release).is_err());
+            std::fs::set_permissions(release.join(name), std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+        }
+        assert!(require_unit_binaries_in(units, release).is_err());
+        std::fs::create_dir(release.join("webmail")).unwrap();
+        std::fs::write(release.join("webmail/index.html"), b"webmail").unwrap();
+        require_unit_binaries_in(units, release).unwrap();
+        symlink("setjoind", release.join("setjoin-auth")).unwrap();
+        assert!(require_unit_binaries_in(units, release).is_err());
     }
 
     #[tokio::test]
@@ -4848,6 +4641,14 @@ mod unit_binaries {
         .await
         .is_err());
 
+        let empty_keys = spawn_mock("200 OK", "200 OK", "application/json", r#"{"keys":[]}"#).await;
+        assert!(super::probe_unified_once(
+            &format!("http://{empty_keys}/ready"),
+            &format!("http://{empty_keys}/.well-known/jwks.json"),
+        )
+        .await
+        .is_err());
+
         let bad_ready = spawn_mock(
             "503 Service Unavailable",
             "200 OK",
@@ -4867,7 +4668,7 @@ mod unit_binaries {
     fn gateway_db_dsn_role_inspection_degrades_on_eacces_and_never_leaks_passwords() {
         use std::os::unix::fs::PermissionsExt;
         let root = dir("rls-eacces");
-        let unit = root.join("setjoin-gateway.service");
+        let unit = root.join("setjoind.service");
         let cfg = root.join("config.env");
         let fed = root.join("federation.env");
         std::fs::write(

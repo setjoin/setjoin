@@ -35,7 +35,7 @@ set -euo pipefail
 #          input), the privileged-dir conversion runs FIRST, and the
 #          migration re-renders the units through the REAL render_runtime_units
 #          (real renderers, real templates, sandboxed destinations) with
-#          AUTH_ENV assigned — no success stub;
+#          SETJOIND_AUTH_ENV assigned — no success stub;
 #        - the credential file is UNCONDITIONAL across postures: a fresh
 #          --permissive-dsn install renders it too (content differs: owner
 #          tiers only, never a worker key);
@@ -324,12 +324,8 @@ arm_dsn_split_posture() {
   fi
   # Consumer sync: templates + upgrade.sh + get_env re-run reads address the
   # new path (r3-2: ALL consumers follow the relocation).
-  if grep -q 'DB_CREDENTIALS_FILE' "$ROOT/deploy/setjoin-gateway.service.template"; then
-    echo "install provision render: setjoin-gateway.service.template must not load the privileged credential file" >&2
-    exit 1
-  fi
-  if grep -q 'DB_CREDENTIALS_FILE' "$ROOT/deploy/authserver.service.template"; then
-    echo "install provision render: the Rust auth unit must not load the privileged credential file (#359b)" >&2
+  if grep -Eq '^EnvironmentFile=.*(DB_CREDENTIALS_FILE|CONFIG_ENV)' "$ROOT/deploy/setjoind.service.template"; then
+    echo "runtime must never source config.env or the privileged credential file" >&2
     exit 1
   fi
   require_in "$UPGRADE" 'upgrade.sh consumes the relocated credential file' 'DB_CRED_FILE="${SETJOIN_CONFIG_DIR:-/etc/setjoin}/db-credentials.d/db-credentials.env"'
@@ -338,25 +334,15 @@ arm_dsn_split_posture() {
   require_in "$UPGRADE" 'selection runtime group default pinned to setjoin' 'runtime_group="${5:-setjoin}"'
   require_in "$target" 're-run owner-DSN recovery reads the credential file' 'get_cred_env DB_OWNER_DSN'
   require_in "$target" 're-run worker-DSN recovery reads the credential file' 'get_cred_env DB_WORKER_DSN'
-  local cfg auth
-  cfg="$(grep -n '^EnvironmentFile={{CONFIG_ENV}}$' "$ROOT/deploy/authserver.service.template" | cut -d: -f1)"
-  auth="$(grep -n '^EnvironmentFile={{AUTH_ENV}}$' "$ROOT/deploy/authserver.service.template" | cut -d: -f1)"
-  if [ -z "$cfg" ] || [ -z "$auth" ] || [ "$cfg" -ge "$auth" ]; then
-    echo "install provision render: authserver.service.template — config.env must precede auth.env's (auth.env's override stays last)" >&2
-    exit 1
-  fi
-  # The REAL legacy ordering (Astra L2-C8 HOLD): every renderer input the
-  # migration's unit re-render needs — AUTH_ENV (render_authserver_unit
-  # refuses it unassigned) and the egress unit's CONTAINER_BIN — must be
-  # assigned BEFORE the entry migration call.
+  require_in "$ROOT/deploy/setjoind.service.template" 'private auth projection' 'EnvironmentFile={{SETJOIND_AUTH_ENV}}'
   line_of() { grep -nF -- "$1" "$target" | head -1 | cut -d: -f1; }
   local auth_env_line container_line prepare_line
-  auth_env_line="$(line_of 'AUTH_ENV="$CONFIG_DIR/auth.env"')"
+  auth_env_line="$(line_of 'SETJOIND_AUTH_ENV="$CONFIG_DIR/setjoind-auth.env"')"
   container_line="$(line_of 'CONTAINER_BIN="$(detect_container_runtime)"')"
   prepare_line="$(line_of 'prepare_credential_migration "$CONFIG_DIR"')"
   if [ -z "$auth_env_line" ] || [ -z "$container_line" ] || [ -z "$prepare_line" ] ||
     [ "$auth_env_line" -ge "$prepare_line" ] || [ "$container_line" -ge "$prepare_line" ]; then
-    echo "install provision render: the entry migration must run AFTER its renderer inputs are assigned (AUTH_ENV, CONTAINER_BIN) — the real unit renderer refuses a migration-time re-render without them" >&2
+    echo "install provision render: the entry migration must run AFTER its renderer inputs are assigned (SETJOIND_AUTH_ENV, CONTAINER_BIN) — the real unit renderer refuses a migration-time re-render without them" >&2
     exit 1
   fi
   # Release N+1 (#547): single-DSN permissive mode is retired — install.sh must
@@ -614,17 +600,17 @@ echo "install provision render: namespace guard functional arms PASS"
 # re-render is the REAL render_runtime_units over the REAL templates (only
 # the catalog destinations are sandboxed): no success stub. The renderer
 # inputs the installer assigns before the entry migration call are assigned
-# here FIRST; the no-AUTH_ENV arm proves the real renderer refuses the state
+# here FIRST; the no-SETJOIND_AUTH_ENV arm proves the real renderer refuses the state
 # the old ordering produced.
 : >"$tmp/case.sh"
 cat >>"$tmp/case.sh" <<CASE
 # Renderer inputs — assigned BEFORE any migrate call, exactly as the
-# installer's entry block does (AUTH_ENV and CONTAINER_BIN included).
+# installer's entry block does (SETJOIND_AUTH_ENV and CONTAINER_BIN included).
 INSTALL_DIR="\$MG/opt"
 DATA_DIR="\$MG/var"
 CONFIG_ENV="\$MG/config.env"
-AUTH_ENV="\$MG/auth.env"
-GATEWAY_ENV="\$MG/gateway.env"
+SETJOIND_AUTH_ENV="\$MG/setjoind-auth.env"
+SETJOIND_ENV="\$MG/setjoind.env"
 DB_CREDENTIALS_FILE="\$MG/cred.d/db-credentials.env"
 UPDATER_DATA_DIR="\$MG/updater-data"
 UPDATER_DSN_FILE="\$MG/updater-dsn"
@@ -637,6 +623,7 @@ UPDATER_PROBE_CREDENTIAL_FILE="\$MG/probe.json"
 UPDATER_APP_WORKER_DSN_FILE="\$MG/app-worker-dsn"
 OFFICE_APP_MANIFEST="\$MG/office-manifest.json"
 OFFICE_APP_STATE_DIR="\$MG/office-state"
+MEET_ENABLED=true
 CONTAINER_BIN="/bin/echo"
 mkdir -p "\$FX/units"
 
@@ -665,21 +652,15 @@ prepare_credential_migration "\$MG" "\$MG/cred.d" "\$DB_CREDENTIALS_FILE" "\$CON
   || { echo "migration returned non-zero on the old-layout fixture" >&2; exit 1; }
 cred="\$MG/cred.d/db-credentials.env"
 # The REAL renderer ran: every base unit exists at the sandboxed destination.
-for u in setjoin-valkey setjoin-sfu setjoin-egress setjoin-auth setjoin-gateway setjoin-updater; do
+for u in setjoin-valkey setjoin-sfu setjoin-egress setjoind setjoin-updater; do
   fn_assert "real render_runtime_units produced \$u.service" test -f "\$FX/units/\$u.service"
 done
 # The rendered server unit never loads broad config.env or db-credentials.env.
-gw="\$FX/units/setjoin-gateway.service"
+gw="\$FX/units/setjoind.service"
 fn_assert "rendered server unit carries no privileged credential file" test -z "\$(grep -F "\$DB_CREDENTIALS_FILE" "\$gw" || true)"
 fn_assert "rendered server unit carries no broad config.env" test -z "\$(grep -F "\$CONFIG_ENV" "\$gw" || true)"
-au="\$FX/units/setjoin-auth.service"
-cfg_line="\$(grep -n '^EnvironmentFile=' "\$au" | grep -F "\$CONFIG_ENV" | cut -d: -f1)"
-auth_line="\$(grep -n '^EnvironmentFile=' "\$au" | grep -F "\$AUTH_ENV" | cut -d: -f1)"
-if [ -z "\$cfg_line" ] || [ -z "\$auth_line" ]; then
-  echo "rendered auth unit does not reference both env files" >&2; exit 1
-fi
-fn_assert "rendered auth unit keeps config.env before auth.env" test "\$cfg_line" -lt "\$auth_line"
-fn_assert "rendered Rust auth unit carries no privileged credential file" test -z "\$(grep -F "\$DB_CREDENTIALS_FILE" "\$au" || true)"
+fn_assert "rendered server unit uses a dedicated auth projection" grep -Fxq "EnvironmentFile=\$SETJOIND_AUTH_ENV" "\$gw"
+fn_assert "rendered server unit uses a dedicated public projection" grep -Fxq "EnvironmentFile=\$SETJOIND_ENV" "\$gw"
 # The privileged-dir conversion ran FIRST: the ancestor is at the
 # root-controlled posture, and only then was the credential file born in it.
 fn_assert "entry conversion pinned the ancestor 0755" test "\$(port_stat "\$MG" | awk '{print \$3}')" = "755"
@@ -731,8 +712,8 @@ case "\$out" in
 esac
 
 # The regression the old success stub masked: a migration-time re-render
-# WITHOUT AUTH_ENV assigned must fail loud in the REAL renderer — which is
-# why the installer assigns AUTH_ENV (and CONTAINER_BIN) before it invokes
+# WITHOUT SETJOIND_AUTH_ENV assigned must fail loud in the REAL renderer — which is
+# why the installer assigns SETJOIND_AUTH_ENV (and CONTAINER_BIN) before it invokes
 # the migration.
 renderer_rejects_unassigned_auth_env() {
   local mg2="\$FX/noauth"
@@ -740,7 +721,7 @@ renderer_rejects_unassigned_auth_env() {
   INSTALL_DIR="\$mg2/opt"
   DATA_DIR="\$mg2/var"
   CONFIG_ENV="\$mg2/config.env"
-  AUTH_ENV=""
+  SETJOIND_AUTH_ENV=""
   DB_CREDENTIALS_FILE="\$mg2/cred.d/db-credentials.env"
   UPDATER_DATA_DIR="\$mg2/ud"; UPDATER_DSN_FILE="\$mg2/dsn"
   UPDATER_EXECUTION_CONFIG="\$mg2/exec"; UPDATER_OWNER_DSN_FILE="\$mg2/odsn"
@@ -748,12 +729,13 @@ renderer_rejects_unassigned_auth_env() {
   UPDATER_RECOVERY_HMAC_FILE="\$mg2/rh"; UPDATER_PROBE_CREDENTIAL_FILE="\$mg2/pc"
   UPDATER_APP_WORKER_DSN_FILE="\$mg2/aw"; OFFICE_APP_MANIFEST="\$mg2/m.json"
   OFFICE_APP_STATE_DIR="\$mg2/os"
-  CONTAINER_BIN="/bin/echo"
+  MEET_ENABLED=true
+CONTAINER_BIN="/bin/echo"
   printf 'DB_OWNER_DSN=postgres://mail:ownerpw@h/db\n' > "\$CONFIG_ENV"
   local out
   out="\$(prepare_credential_migration "\$mg2" "\$mg2/cred.d" "\$DB_CREDENTIALS_FILE" "\$CONFIG_ENV" render_runtime_units "\$OWNER" "\$GROUP" "\$GROUP" 2>&1)" && return 1
   case "\$out" in
-    *AUTH_ENV*) : ;;
+    *SETJOIND_AUTH_ENV*) : ;;
     *) printf '%s\n' "\$out" >&2; return 1 ;;
   esac
 }
@@ -818,15 +800,16 @@ out="\$(resolve_schema_dsn /nonexistent/config.env "\$FX/split-ok/anc/db-credent
 }
 case "\$out" in *whole-directory*) : ;; *) printf '%s\n' "\$out" >&2; echo "substitute refusal does not name whole-directory replacement" >&2; exit 1 ;; esac
 
-# Pre-split/legacy selection still resolves owner keys from config.env, and
-# the permissive/pre-flip fallback (DB_DSN IS the owner) is unchanged.
+# The runtime app tier can never stand in for the missing owner credential.
 mkdir -p "\$FX/legacy"
 printf 'DB_DSN=postgres://mail:owner@h/db\n' > "\$FX/legacy/config.env"
-resolve_schema_dsn "\$FX/legacy/config.env" "\$FX/legacy/absent-cred" "\$OWNER" "\$GROUP" "\$GROUP" > "\$FX/schema-dsn3.txt" \\
-  || { echo "resolve_schema_dsn refused a legacy layout" >&2; exit 1; }
-fn_assert "legacy fallback resolves DB_DSN (pre-flip owner)" grep -Fx 'postgres://mail:owner@h/db' "\$FX/schema-dsn3.txt"
+if resolve_schema_dsn "\$FX/legacy/config.env" "\$FX/legacy/absent-cred" "\$OWNER" "\$GROUP" "\$GROUP" > "\$FX/schema-dsn3.txt" 2>/dev/null; then
+  echo 'resolve_schema_dsn trusted an app credential for schema operations' >&2
+  exit 1
+fi
+[ ! -s "\$FX/schema-dsn3.txt" ] || exit 1
 CASE
-fn_case "real-ordering migration: legacy accept + convert-first + real render / second run / partial state / no-AUTH_ENV refuse / upgrade selection / consumer-refuse / legacy fallback" "$tmp/case.sh"
+fn_case "real-ordering migration: convert-first + real render / second run / partial state / no-SETJOIND_AUTH_ENV refuse / upgrade selection / reject missing owner" "$tmp/case.sh"
 
 echo "install provision render: migration + selection functional arms PASS"
 

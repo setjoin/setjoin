@@ -19,6 +19,11 @@ RETIRED_MEMBERS = {
     "authserver/authserverd",
     "mailctl/mailctl",
     "server/setjoin-gateway",
+    "server/setjoin-server",
+    "server/setjoin-auth",
+    "deploy/authserver.service.template",
+    "deploy/setjoin-gateway.service.template",
+    "deploy/setjoin-gateway.socket.template",
 }
 
 
@@ -35,8 +40,7 @@ class ServerRelease(unittest.TestCase):
     def test_each_architecture_archive_contains_rust_and_installer_inputs(self):
         with tempfile.TemporaryDirectory(prefix="gofree-t13-package-") as directory:
             root = Path(directory)
-            server = root / "setjoin-server"
-            rustauth = root / "setjoin-auth"
+            server = root / "setjoind"
             mailctl = root / "mailctl"
             asrbotd = root / "asrbotd"
             updater = root / "setjoin-updater"
@@ -46,13 +50,11 @@ class ServerRelease(unittest.TestCase):
             for arch in ("amd64", "arm64", "loong64"):
                 with self.subTest(arch=arch):
                     server.write_bytes(elf(arch, "rust:server"))
-                    rustauth.write_bytes(elf(arch, "rust:auth"))
                     mailctl.write_bytes(elf(arch, "rust:mailctl"))
                     asrbotd.write_bytes(elf(arch, "rust:asrbotd"))
                     updater.write_bytes(elf(arch, "rust:updater"))
                     expected = {
-                        "server/setjoin-server": elf(arch, "rust:server"),
-                        "server/setjoin-auth": elf(arch, "rust:auth"),
+                        "server/setjoind": elf(arch, "rust:server"),
                         "server/mailctl": elf(arch, "rust:mailctl"),
                         "server/setjoin-updater": elf(arch, "rust:updater"),
                         "server/asrbotd": elf(arch, "rust:asrbotd"),
@@ -65,7 +67,6 @@ class ServerRelease(unittest.TestCase):
                             str(ROOT / "scripts/deploy/package-server-release.sh"),
                             arch,
                             str(server),
-                            str(rustauth),
                             str(mailctl),
                             str(asrbotd),
                             str(updater),
@@ -91,25 +92,29 @@ class ServerRelease(unittest.TestCase):
                                     archive.extractfile(member).read(),
                                     member.mode,
                                 )
-                            elif name == "deploy/scripts/install.sh":
+                            elif name in (
+                                "deploy/scripts/install.sh",
+                                "deploy/setjoind.service.template",
+                                "deploy/setjoind.socket.template",
+                            ):
                                 found[name] = (None, member.mode)
                     for name, content in expected.items():
                         self.assertIn(name, found)
                         self.assertEqual(found[name][0], content)
                     for bin_name in (
-                        "server/setjoin-server",
-                        "server/setjoin-auth",
+                        "server/setjoind",
                         "server/mailctl",
                         "server/setjoin-updater",
                         "server/asrbotd",
                     ):
                         self.assertTrue(found[bin_name][1] & 0o111, bin_name)
                     self.assertIn("deploy/scripts/install.sh", found)
+                    self.assertIn("deploy/setjoind.service.template", found)
+                    self.assertIn("deploy/setjoind.socket.template", found)
 
     def _package(self, root, roots_env):
         for name in (
-            "setjoin-server",
-            "setjoin-auth",
+            "setjoind",
             "mailctl",
             "asrbotd",
             "setjoin-updater",
@@ -120,9 +125,7 @@ class ServerRelease(unittest.TestCase):
         (webmail / "index.html").write_text("webmail")
         out = root / "out.tar.gz"
         env = {
-            k: v
-            for k, v in os.environ.items()
-            if k != "SETJOIN_RELEASE_TRUST_ROOTS"
+            k: v for k, v in os.environ.items() if k != "SETJOIN_RELEASE_TRUST_ROOTS"
         }
         env.update(roots_env)
         result = subprocess.run(
@@ -130,8 +133,7 @@ class ServerRelease(unittest.TestCase):
                 "bash",
                 str(ROOT / "scripts/deploy/package-server-release.sh"),
                 "amd64",
-                str(root / "setjoin-server"),
-                str(root / "setjoin-auth"),
+                str(root / "setjoind"),
                 str(root / "mailctl"),
                 str(root / "asrbotd"),
                 str(root / "setjoin-updater"),
@@ -189,13 +191,11 @@ class ServerRelease(unittest.TestCase):
     def test_rejects_a_mixed_architecture_cohort(self):
         with tempfile.TemporaryDirectory(prefix="gofree-t13-package-") as directory:
             root = Path(directory)
-            server = root / "setjoin-server"
-            rustauth = root / "setjoin-auth"
+            server = root / "setjoind"
             mailctl = root / "mailctl"
             asrbotd = root / "asrbotd"
             updater = root / "setjoin-updater"
             server.write_bytes(elf("amd64", "rust:server"))
-            rustauth.write_bytes(elf("amd64", "rust:auth"))
             mailctl.write_bytes(elf("amd64", "rust:mailctl"))
             asrbotd.write_bytes(elf("amd64", "rust:asrbotd"))
             updater.write_bytes(elf("amd64", "rust:updater"))
@@ -203,7 +203,8 @@ class ServerRelease(unittest.TestCase):
             webmail.mkdir()
             (webmail / "index.html").write_text("webmail")
             output = root / "release.tar.gz"
-            for binary in (server, rustauth, mailctl, asrbotd, updater):
+            output.write_bytes(b"prior release")
+            for binary in (server, mailctl, asrbotd, updater):
                 with self.subTest(binary=binary.name):
                     original = binary.read_bytes()
                     binary.write_bytes(elf("arm64", "wrong architecture"))
@@ -213,7 +214,6 @@ class ServerRelease(unittest.TestCase):
                             str(ROOT / "scripts/deploy/package-server-release.sh"),
                             "amd64",
                             str(server),
-                            str(rustauth),
                             str(mailctl),
                             str(asrbotd),
                             str(updater),
@@ -225,118 +225,24 @@ class ServerRelease(unittest.TestCase):
                         check=False,
                     )
                     self.assertNotEqual(result.returncode, 0)
-                    self.assertFalse(output.exists())
+                    self.assertEqual(output.read_bytes(), b"prior release")
                     binary.write_bytes(original)
 
-    def test_expand_and_unified_cohorts_stage_setjoind_and_validate_elf(self):
-        with tempfile.TemporaryDirectory(prefix="setjoind-pkg-") as directory:
-            root = Path(directory)
-            setjoind = root / "setjoind"
-            server = root / "setjoin-server"
-            rustauth = root / "setjoin-auth"
-            mailctl = root / "mailctl"
-            asrbotd = root / "asrbotd"
-            updater = root / "setjoin-updater"
-            webmail = root / "webmail"
-            webmail.mkdir()
-            (webmail / "index.html").write_text("webmail")
-
-            for arch in ("amd64", "arm64", "loong64"):
-                with self.subTest(arch=arch):
-                    setjoind.write_bytes(elf(arch, "rust:setjoind"))
-                    server.write_bytes(elf(arch, "rust:server-shim"))
-                    rustauth.write_bytes(elf(arch, "rust:auth-shim"))
-                    mailctl.write_bytes(elf(arch, "rust:mailctl"))
-                    asrbotd.write_bytes(elf(arch, "rust:asrbotd"))
-                    updater.write_bytes(elf(arch, "rust:updater"))
-
-                    expand_out = root / f"{arch}-expand.tar.gz"
-                    res = subprocess.run(
-                        [
-                            "bash",
-                            str(ROOT / "scripts/deploy/package-server-release.sh"),
-                            "--setjoind",
-                            str(setjoind),
-                            arch,
-                            str(server),
-                            str(rustauth),
-                            str(mailctl),
-                            str(asrbotd),
-                            str(updater),
-                            str(webmail),
-                            str(expand_out),
-                        ],
-                        capture_output=True,
-                        text=True,
-                        check=False,
-                    )
-                    self.assertEqual(res.returncode, 0, res.stderr)
-                    with tarfile.open(expand_out, mode="r|gz") as archive:
-                        names = {m.name.removeprefix("./") for m in archive}
-                    for req in (
-                        "server/setjoind",
-                        "server/setjoin-server",
-                        "server/setjoin-auth",
-                        "server/mailctl",
-                        "server/setjoin-updater",
-                    ):
-                        self.assertIn(req, names)
-
-                    unified_out = root / f"{arch}-unified.tar.gz"
-                    res = subprocess.run(
-                        [
-                            "bash",
-                            str(ROOT / "scripts/deploy/package-server-release.sh"),
-                            "--cohort=unified",
-                            "--setjoind",
-                            str(setjoind),
-                            arch,
-                            str(mailctl),
-                            str(asrbotd),
-                            str(updater),
-                            str(webmail),
-                            str(unified_out),
-                        ],
-                        capture_output=True,
-                        text=True,
-                        check=False,
-                    )
-                    self.assertEqual(res.returncode, 0, res.stderr)
-                    with tarfile.open(unified_out, mode="r|gz") as archive:
-                        names = {m.name.removeprefix("./") for m in archive}
-                    self.assertIn("server/setjoind", names)
-                    self.assertNotIn("server/setjoin-server", names)
-                    self.assertNotIn("server/setjoin-auth", names)
-
-            # Wrong ELF arch on setjoind MUST be rejected.
-            setjoind.write_bytes(elf("arm64", "wrong-arch"))
-            server.write_bytes(elf("amd64", "rust:server-shim"))
-            rustauth.write_bytes(elf("amd64", "rust:auth-shim"))
-            mailctl.write_bytes(elf("amd64", "rust:mailctl"))
-            asrbotd.write_bytes(elf("amd64", "rust:asrbotd"))
-            updater.write_bytes(elf("amd64", "rust:updater"))
-            bad_out = root / "bad.tar.gz"
-            res = subprocess.run(
-                [
-                    "bash",
-                    str(ROOT / "scripts/deploy/package-server-release.sh"),
-                    "--setjoind",
-                    str(setjoind),
-                    "amd64",
-                    str(server),
-                    str(rustauth),
-                    str(mailctl),
-                    str(asrbotd),
-                    str(updater),
-                    str(webmail),
-                    str(bad_out),
-                ],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            self.assertNotEqual(res.returncode, 0)
-            self.assertFalse(bad_out.exists())
+    def test_split_argument_list_and_retired_options_refused(self):
+        for args in (["amd64"] + ["ignored"] * 7, ["--cohort=expand"], ["--setjoind"]):
+            with self.subTest(args=args):
+                result = subprocess.run(
+                    [
+                        "bash",
+                        str(ROOT / "scripts/deploy/package-server-release.sh"),
+                        *args,
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("usage:", result.stderr)
 
 
 if __name__ == "__main__":

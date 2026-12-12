@@ -49,75 +49,13 @@ unit_installed() {
   [ -f "$(unit_file "$1")" ]
 }
 
-# Active topology resolution (#544): detect split (setjoin-auth + setjoin-gateway)
-# vs unified (setjoind), failing closed on mixed or missing core units.
-ACTIVE_TOPOLOGY=""
-ACTIVE_REQUIRED_START_ORDER=()
-ACTIVE_STOP_ORDER=()
-ACTIVE_ALL_UNITS=()
-declare -A ACTIVE_UNIT_REQUIRED=()
-
-ALL_SERVER_SOCKETS=(
-  setjoin-gateway.socket setjoin-federation.socket setjoin-https.socket setjoin-acme.socket
-  setjoin-imap.socket setjoin-imaps.socket setjoin-smtp.socket setjoin-smtps.socket setjoin-submission.socket
-)
-
-resolve_topology() {
-  local has_unified=0 has_split=0 unit
-  if unit_installed setjoind; then has_unified=1; fi
-  if unit_installed setjoin-gateway || unit_installed setjoin-auth; then has_split=1; fi
-  if [ "$has_unified" = 1 ] && [ "$has_split" = 1 ]; then
-    die "mixed unit topology: setjoind.service coexists with setjoin-gateway.service or setjoin-auth.service"
-  fi
-  ACTIVE_REQUIRED_START_ORDER=()
-  ACTIVE_STOP_ORDER=()
-  ACTIVE_ALL_UNITS=()
-  ACTIVE_UNIT_REQUIRED=()
-  if [ "$has_unified" = 1 ]; then
-    ACTIVE_TOPOLOGY="unified"
-    for unit in "${SETJOIN_REQUIRED_START_ORDER[@]}"; do
-      case "$unit" in
-        setjoin-auth) ACTIVE_REQUIRED_START_ORDER+=(setjoind) ;;
-        setjoin-gateway) ;;
-        *) ACTIVE_REQUIRED_START_ORDER+=("$unit") ;;
-      esac
-    done
-    for unit in "${SETJOIN_STOP_ORDER[@]}"; do
-      case "$unit" in
-        setjoin-gateway) ACTIVE_STOP_ORDER+=(setjoind) ;;
-        setjoin-auth) ;;
-        *) ACTIVE_STOP_ORDER+=("$unit") ;;
-      esac
-    done
-    for unit in "${SETJOIN_ALL_UNITS[@]}"; do
-      case "$unit" in
-        setjoin-auth)
-          ACTIVE_ALL_UNITS+=(setjoind)
-          ACTIVE_UNIT_REQUIRED[setjoind]="true"
-          ;;
-        setjoin-gateway) ;;
-        *)
-          ACTIVE_ALL_UNITS+=("$unit")
-          ACTIVE_UNIT_REQUIRED["$unit"]="${SETJOIN_UNIT_REQUIRED[$unit]}"
-          ;;
-      esac
-    done
-  else
-    ACTIVE_TOPOLOGY="split"
-    ACTIVE_REQUIRED_START_ORDER=("${SETJOIN_REQUIRED_START_ORDER[@]}")
-    ACTIVE_STOP_ORDER=("${SETJOIN_STOP_ORDER[@]}")
-    ACTIVE_ALL_UNITS=("${SETJOIN_ALL_UNITS[@]}")
-    for unit in "${SETJOIN_ALL_UNITS[@]}"; do
-      ACTIVE_UNIT_REQUIRED["$unit"]="${SETJOIN_UNIT_REQUIRED[$unit]}"
-    done
-  fi
-}
-
 require_base_units() {
   local unit
-  for unit in "${ACTIVE_REQUIRED_START_ORDER[@]}"; do
+  check_setjoind_layout "$SYSTEMD_DIR" || die "incompatible service registrations"
+  for unit in "${SETJOIN_REQUIRED_START_ORDER[@]}"; do
     unit_installed "$unit" || die "required unit $(unit_file "$unit") is missing"
   done
+  check_setjoind_registration "$SYSTEMD_DIR" || die "invalid setjoind registration"
 }
 
 updater_execution_enabled() {
@@ -134,28 +72,32 @@ require_updater_stop_confirmation() {
 
 start_or_restart() {
   local verb="$1" unit
-  resolve_topology
   require_base_units
-  for unit in "${ACTIVE_ALL_UNITS[@]}"; do
-    if [ "${ACTIVE_UNIT_REQUIRED[$unit]}" = "true" ] || unit_installed "$unit"; then
-      "$SYSTEMCTL_BIN" "$verb" "$unit"
+  if [ "$verb" = restart ]; then
+    "$SYSTEMCTL_BIN" stop setjoin-updater
+  fi
+  for unit in "${SETJOIN_ALL_UNITS[@]}"; do
+    if unit_installed "$unit"; then
+      if [ "$unit" = setjoin-updater ]; then
+        "$SYSTEMCTL_BIN" start "$unit"
+      else
+        "$SYSTEMCTL_BIN" "$verb" "$unit"
+      fi
     fi
   done
 }
 
 stop_all() {
   local unit socket
-  resolve_topology
-  for unit in "${ACTIVE_STOP_ORDER[@]}"; do
+  require_base_units
+  for unit in "${SETJOIN_STOP_ORDER[@]}"; do
     if unit_installed "$unit"; then
-      # Keep listeners open across restart so new connections queue. A full
-      # stop/uninstall must close all sockets first to prevent reactivation.
-      if [ "${1:-}" != restart ] && { [ "$unit" = setjoin-gateway ] || [ "$unit" = setjoind ]; }; then
-        for socket in "${ALL_SERVER_SOCKETS[@]}"; do
+      # Stopping the required HTTP socket also stops its service. Close the
+      # optional sockets first so none can reactivate a stopped server.
+      if [ "$unit" = setjoind ]; then
+        for socket in "${SETJOIN_SOCKETS[@]:1}" setjoind.socket; do
           if [ -f "$SYSTEMD_DIR/$socket" ]; then "$SYSTEMCTL_BIN" stop "$socket"; fi
         done
-      elif [ "${1:-}" != restart ] && [ -f "$SYSTEMD_DIR/$unit.socket" ]; then
-        "$SYSTEMCTL_BIN" stop "$unit.socket"
       fi
       "$SYSTEMCTL_BIN" stop "$unit"
     fi
@@ -164,11 +106,8 @@ stop_all() {
 
 status_all() {
   local unit failed=0
-  resolve_topology
-  if [ "$ACTIVE_TOPOLOGY" = "split" ] && ! unit_installed setjoin-gateway && ! unit_installed setjoin-auth; then
-    die "no core Setjoin units installed in $SYSTEMD_DIR"
-  fi
-  for unit in "${ACTIVE_ALL_UNITS[@]}"; do
+  require_base_units
+  for unit in "${SETJOIN_ALL_UNITS[@]}"; do
     if unit_installed "$unit"; then
       "$SYSTEMCTL_BIN" is-active "$unit" || failed=1
     fi
@@ -177,29 +116,15 @@ status_all() {
 }
 
 uninstall_units() {
-  local unit path socket
+  local unit
   stop_all
-  for unit in "${ACTIVE_ALL_UNITS[@]}"; do
-    if unit_installed "$unit"; then
-      "$SYSTEMCTL_BIN" disable "$unit" >/dev/null 2>&1 || true
-      if [ "$unit" = setjoin-gateway ] || [ "$unit" = setjoind ]; then
-        for socket in "${ALL_SERVER_SOCKETS[@]}"; do
-          if [ -f "$SYSTEMD_DIR/$socket" ]; then
-            "$SYSTEMCTL_BIN" disable "$socket" >/dev/null 2>&1 || true
-            rm -f -- "$SYSTEMD_DIR/$socket"
-          fi
-        done
-      fi
-      path="$(unit_file "$unit")"
-      rm -f -- "$path"
-      if [ -f "${path%.service}.socket" ]; then
-        "$SYSTEMCTL_BIN" disable "$unit.socket" >/dev/null 2>&1 || true
-        rm -f -- "${path%.service}.socket"
-      fi
+  for unit in "${SETJOIN_ALL_UNITS[@]/%/.service}" "${SETJOIN_SOCKETS[@]}"; do
+    if [ -f "$SYSTEMD_DIR/$unit" ]; then
+      "$SYSTEMCTL_BIN" disable "$unit"
+      rm -f -- "$SYSTEMD_DIR/$unit"
     fi
   done
   "$SYSTEMCTL_BIN" daemon-reload
-  "$SYSTEMCTL_BIN" reset-failed >/dev/null 2>&1 || true
   cat <<'EOF'
 Setjoin service registrations were removed.
 Preserved: /etc/setjoin, /etc/setjoin-updater, /var/lib/setjoin,
@@ -246,8 +171,7 @@ main() {
     restart)
       [ "$confirm_preserve_data" = "0" ] || die "--confirm-preserve-data is only valid with uninstall"
       require_updater_stop_confirmation "$allow_updater_stop"
-      stop_all restart
-      start_or_restart start
+      start_or_restart restart
       ;;
     status)
       [ "$allow_updater_stop" = "0" ] && [ "$confirm_preserve_data" = "0" ] ||

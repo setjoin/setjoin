@@ -229,11 +229,11 @@ provision_one() {
      docker container inspect "${name}-minio" >/dev/null 2>&1; then
     if grep -q '^=== RESULT: PASS ===$' "$EVIDENCE_DIR/provision-${env}.log" 2>/dev/null; then
       echo "existing environment has exact PASS evidence; verifying instead of rerunning"
-      docker exec "$name" systemctl is-active postgresql setjoin-auth setjoin
+      for unit in postgresql setjoind.socket setjoind.service; do docker exec "$name" systemctl is-active "$unit"; done
       return
     fi
     if docker exec "$name" sh -c \
-        'test -f /etc/setjoin/config.env && test -L /opt/setjoin/current && test -e /etc/systemd/system/setjoin.service'; then
+        'test -f /etc/setjoin/config.env && test -L /opt/setjoin/current && test -f /etc/systemd/system/setjoind.service && test -f /etc/systemd/system/setjoind.socket'; then
       resume_install=1
     else
       resume_preinstall=1
@@ -257,8 +257,7 @@ provision_one() {
   REBUILD_BASE=0
   docker exec "$name" getent hosts "org-${env}.test" |
     tee "$EVIDENCE_DIR/dns-${env}.txt"
-  docker exec "$name" systemctl is-active \
-    postgresql setjoin-auth setjoin |
+  for unit in postgresql setjoind.socket setjoind.service; do docker exec "$name" systemctl is-active "$unit"; done |
     tee "$EVIDENCE_DIR/services-${env}.txt"
 }
 
