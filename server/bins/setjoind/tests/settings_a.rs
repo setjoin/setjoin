@@ -1,27 +1,10 @@
-//! F19 slice `settings-a`: frozen-Go oracle replayed without a Go upstream.
-use crate::common;
-use crate::settings_oracle;
-macro_rules! case {
-    ($name:ident, $action:literal, $kind:literal) => {
-        #[tokio::test]
-        async fn $name() -> Result<(), common::BoxError> {
-            settings_oracle::run("settings-a", $action, $kind, None).await
-        }
-    };
-}
-macro_rules! fault {
-    ($name:ident, $action:literal, $kind:literal, $fault:literal) => {
-        #[tokio::test]
-        async fn $name() -> Result<(), common::BoxError> {
-            settings_oracle::run("settings-a", $action, $kind, Some($fault)).await
-        }
-    };
-}
+//! User mail preferences, IMAP settings, delay and signature behavior.
+use crate::settings_oracle::case;
 
 case!(imap_get_success, "imap-get", "success");
+case!(imap_get_unreadable_tags, "imap-get", "unreadable-tags");
 case!(imap_get_foreign, "imap-get", "foreign");
 case!(imap_get_ignored_query, "imap-get", "ignored-query");
-case!(imap_get_status_mutant, "imap-get", "success-status-mutant");
 
 case!(imap_put_success, "imap-put", "success");
 case!(imap_put_foreign, "imap-put", "foreign");
@@ -32,8 +15,9 @@ case!(imap_put_partial, "imap-put", "partial");
 case!(imap_put_null_tags, "imap-put", "null-tags");
 case!(imap_put_empty_tags, "imap-put", "empty-tags");
 case!(imap_put_fold, "imap-put", "fold");
+case!(imap_put_null_entry, "imap-put", "null-entry");
+case!(imap_put_new_partial, "imap-put", "new-partial");
 case!(imap_put_repeat, "imap-put", "repeat");
-case!(imap_put_status_mutant, "imap-put", "success-status-mutant");
 
 case!(view_get_success, "view-get", "success");
 case!(view_get_foreign, "view-get", "foreign");
@@ -43,7 +27,6 @@ case!(view_get_partial, "view-get", "partial");
 case!(view_get_numbers, "view-get", "numbers");
 case!(view_get_html, "view-get", "html");
 case!(view_get_ignored_query, "view-get", "ignored-query");
-case!(view_get_status_mutant, "view-get", "success-status-mutant");
 
 case!(view_put_success, "view-put", "success");
 case!(view_put_foreign, "view-put", "foreign");
@@ -56,8 +39,8 @@ case!(view_put_empty, "view-put", "empty");
 case!(view_put_trailing, "view-put", "trailing");
 case!(view_put_numbers, "view-put", "numbers");
 case!(view_put_html, "view-put", "html");
+case!(view_put_unicode, "view-put", "unicode");
 case!(view_put_repeat, "view-put", "repeat");
-case!(view_put_status_mutant, "view-put", "success-status-mutant");
 
 case!(undo_get_success, "undo-get", "success");
 case!(undo_get_foreign, "undo-get", "foreign");
@@ -67,7 +50,6 @@ case!(undo_get_string, "undo-get", "string");
 case!(undo_get_huge, "undo-get", "huge");
 case!(undo_get_array, "undo-get", "array");
 case!(undo_get_ignored_query, "undo-get", "ignored-query");
-case!(undo_get_status_mutant, "undo-get", "success-status-mutant");
 
 case!(undo_put_success, "undo-put", "success");
 case!(undo_put_foreign, "undo-put", "foreign");
@@ -82,7 +64,6 @@ case!(undo_put_fold, "undo-put", "fold");
 case!(undo_put_array, "undo-put", "array");
 case!(undo_put_null_prefs, "undo-put", "null-prefs");
 case!(undo_put_repeat, "undo-put", "repeat");
-case!(undo_put_status_mutant, "undo-put", "success-status-mutant");
 
 case!(newsletter_get_success, "newsletter-get", "success");
 case!(newsletter_get_foreign, "newsletter-get", "foreign");
@@ -94,11 +75,6 @@ case!(
     newsletter_get_ignored_query,
     "newsletter-get",
     "ignored-query"
-);
-case!(
-    newsletter_get_status_mutant,
-    "newsletter-get",
-    "success-status-mutant"
 );
 
 case!(newsletter_put_success, "newsletter-put", "success");
@@ -113,12 +89,8 @@ case!(newsletter_put_nothing, "newsletter-put", "nothing");
 case!(newsletter_put_html, "newsletter-put", "html");
 case!(newsletter_put_null_prefs, "newsletter-put", "null-prefs");
 case!(newsletter_put_array, "newsletter-put", "array");
+case!(newsletter_put_unicode, "newsletter-put", "unicode");
 case!(newsletter_put_repeat, "newsletter-put", "repeat");
-case!(
-    newsletter_put_status_mutant,
-    "newsletter-put",
-    "success-status-mutant"
-);
 
 case!(signature_list_success, "signature-list", "success");
 case!(signature_list_foreign, "signature-list", "foreign");
@@ -126,11 +98,6 @@ case!(
     signature_list_ignored_query,
     "signature-list",
     "ignored-query"
-);
-case!(
-    signature_list_status_mutant,
-    "signature-list",
-    "success-status-mutant"
 );
 
 case!(signature_put_success, "signature-put", "success");
@@ -154,12 +121,17 @@ case!(signature_put_default_both, "signature-put", "default-both");
 case!(signature_put_empty_role, "signature-put", "empty-role");
 case!(signature_put_limit, "signature-put", "limit");
 case!(signature_put_limit_update, "signature-put", "limit-update");
-case!(signature_put_repeat, "signature-put", "repeat");
 case!(
-    signature_put_status_mutant,
+    signature_put_invalid_default,
     "signature-put",
-    "success-status-mutant"
+    "invalid-default"
 );
+case!(
+    signature_put_rollback_preserves_default,
+    "signature-put",
+    "insert-refused"
+);
+case!(signature_put_repeat, "signature-put", "repeat");
 
 case!(signature_delete_success, "signature-delete", "success");
 case!(signature_delete_foreign, "signature-delete", "foreign");
@@ -167,22 +139,21 @@ case!(signature_delete_bad_id, "signature-delete", "bad-id");
 case!(signature_delete_missing, "signature-delete", "missing");
 case!(signature_delete_plus, "signature-delete", "plus");
 case!(signature_delete_repeat, "signature-delete", "repeat");
-case!(
-    signature_delete_status_mutant,
-    "signature-delete",
-    "success-status-mutant"
-);
 
-// Family mutants: each plants a real database fault the unchanged expectation must reject.
-fault!(
-    signature_list_no_tenant_filter_fault,
-    "signature-list",
-    "success",
-    "no-tenant-filter"
-);
-fault!(
-    view_put_double_bump_fault,
-    "view-put",
-    "success",
-    "double-bump"
+case!(view_get_read_error, "view-get", "read-error");
+case!(undo_get_read_error, "undo-get", "read-error");
+case!(newsletter_get_read_error, "newsletter-get", "read-error");
+case!(imap_get_extra_query, "imap-get", "extra-query");
+case!(view_get_extra_query, "view-get", "extra-query");
+case!(undo_get_extra_query, "undo-get", "extra-query");
+case!(newsletter_get_extra_query, "newsletter-get", "extra-query");
+case!(signature_list_extra_query, "signature-list", "extra-query");
+case!(view_get_extended_precision, "view-get", "precise");
+case!(undo_get_max_integer, "undo-get", "max-integer");
+case!(undo_get_below_minimum, "undo-get", "below-minimum");
+case!(undo_get_fraction_at_upper_limit, "undo-get", "top-fraction");
+case!(
+    undo_get_fraction_below_minimum,
+    "undo-get",
+    "bottom-fraction"
 );

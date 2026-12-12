@@ -1,6 +1,6 @@
 //! `PUT /user/offline/sync-preferences` (#307).
 use super::{command, deadline, invalid, mailbox_envelope};
-use serde_json::{json, Value};
+use serde_json::Value;
 use setjoin_authz::principals::{MutateCapability, ReadCapability, TxFactory, UserPrincipal};
 use setjoin_pg::{CommandOutcome, StatementFailure};
 
@@ -38,43 +38,24 @@ pub async fn unlock_methods(factory: &TxFactory) -> Result<[bool; 2], StatementF
     Ok([get(0)?, get(1)?])
 }
 
-pub async fn primary_mailbox(factory: &TxFactory, user: &UserPrincipal) -> Option<i64> {
-    let uid = user.user().get();
-    factory
-        .run_user_read_contract(user, &crate::sql::PRIMARY_MAILBOX, &[&uid])
-        .await
-        .ok()?
-        .first()?
-        .try_get(0)
-        .ok()
-}
-
-pub async fn device(factory: &TxFactory, user: &UserPrincipal, fingerprint: &str) -> Option<i64> {
+pub async fn device(
+    factory: &TxFactory,
+    user: &UserPrincipal,
+    fingerprint: &str,
+) -> Result<Option<i64>, StatementFailure> {
     if fingerprint.is_empty() {
-        return None;
+        return Ok(None);
     }
     let uid = user.user().get();
     let bytes = fingerprint.as_bytes();
-    let id: i64 = factory
+    let rows = factory
         .run_user_read_contract(user, &crate::sql::SYNC_DEVICE, &[&uid, &bytes])
-        .await
-        .ok()?
-        .first()?
-        .try_get(0)
-        .ok()?;
-    (id > 0).then_some(id)
-}
-
-fn default_capabilities() -> Value {
-    json!({
-        "apps": {"mail": false, "calendar": false, "contacts": false, "tasks": false,
-                 "approvals": false, "drive": false, "chat": false, "meet": false},
-        "features": {"external_labels": false, "guest_accounts": false,
-                     "guest_invite": false, "agent_access": false},
-        "offline": {"allowed": false, "approvalState": "pending", "maxOfflineDays": 0,
-                    "wipeOnLogout": "admin_default", "requireApproval": true,
-                    "biometricUnlock": false, "windowsSsoUnlock": false}
-    })
+        .await?;
+    let id = rows
+        .first()
+        .map(|r| r.try_get::<_, i64>(0).map_err(|_| invalid()))
+        .transpose()?;
+    Ok(id.filter(|id| *id > 0))
 }
 
 pub async fn capabilities(
@@ -82,25 +63,24 @@ pub async fn capabilities(
     cap: &ReadCapability,
     device: i64,
     unlock: [bool; 2],
-) -> Value {
+) -> Result<Value, StatementFailure> {
     let mailbox = cap.mailbox().get();
     let rows = factory
         .run_mailbox_read_contract(cap, &crate::sql::SYNC_CAPABILITIES, &[&mailbox, &device])
-        .await;
-    let parsed = rows
-        .ok()
-        .and_then(|r| r.first().and_then(|row| row.try_get::<_, String>(0).ok()))
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok());
-    match parsed {
-        Some(Value::Object(mut map)) => {
-            if let Some(Value::Object(offline)) = map.get_mut("offline") {
-                offline.insert("biometricUnlock".into(), unlock[0].into());
-                offline.insert("windowsSsoUnlock".into(), unlock[1].into());
-            }
-            Value::Object(map)
-        }
-        _ => default_capabilities(),
-    }
+        .await?;
+    let text: String = rows
+        .first()
+        .ok_or_else(invalid)?
+        .try_get(0)
+        .map_err(|_| invalid())?;
+    let mut caps: Value = serde_json::from_str(&text).map_err(|_| invalid())?;
+    let offline = caps
+        .get_mut("offline")
+        .and_then(Value::as_object_mut)
+        .ok_or_else(invalid)?;
+    offline.insert("biometricUnlock".into(), unlock[0].into());
+    offline.insert("windowsSsoUnlock".into(), unlock[1].into());
+    Ok(caps)
 }
 
 pub async fn put(

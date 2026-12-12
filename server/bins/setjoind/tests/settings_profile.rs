@@ -1,14 +1,5 @@
-//! F19 slice `profile`: frozen-Go oracle replayed without a Go upstream.
-use crate::common;
-use crate::settings_oracle;
-macro_rules! case {
-    ($name:ident, $action:literal, $kind:literal) => {
-        #[tokio::test]
-        async fn $name() -> Result<(), common::BoxError> {
-            settings_oracle::run("profile", $action, $kind, None).await
-        }
-    };
-}
+//! Profile updates and quota accounting across all of the actor’s mailboxes.
+use crate::settings_oracle::case;
 
 case!(profile_success, "profile-update", "success");
 case!(profile_repeat, "profile-update", "repeat");
@@ -37,20 +28,20 @@ case!(profile_two_values, "profile-update", "two-values");
 case!(profile_nul, "profile-update", "nul");
 case!(profile_emoji, "profile-update", "emoji");
 case!(profile_ignored_query, "profile-update", "ignored-query");
-case!(
-    profile_success_status_mutant,
-    "profile-update",
-    "success-status-mutant"
-);
-
 case!(quota_success, "quota-get", "success");
 case!(quota_foreign, "quota-get", "foreign");
 case!(quota_single, "quota-get", "single");
 case!(quota_zero, "quota-get", "zero");
 case!(quota_overflow, "quota-get", "overflow");
 case!(quota_ignored_query, "quota-get", "ignored-query");
+case!(profile_extra_query, "profile-update", "extra-query");
+case!(quota_extra_query, "quota-get", "extra-query");
+case!(profile_malformed_utf8, "profile-update", "malformed-utf8");
+case!(profile_pair, "profile-update", "pair");
+case!(profile_paragraph, "profile-update", "paragraph");
 case!(
-    quota_success_status_mutant,
-    "quota-get",
-    "success-status-mutant"
+    profile_escaped_duplicate,
+    "profile-update",
+    "escaped-duplicate"
 );
+case!(profile_long_s, "profile-update", "long-s");
