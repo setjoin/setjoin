@@ -27,7 +27,7 @@
 -- jmap_changes_journal (journal_op.pg); messages (rls_smtp_delivery.pg);
 -- ca_signin_log (ca_signin_log.pg).
 BEGIN;
-SELECT plan(48);
+SELECT plan(52);
 
 -- ══════════════════════════════════════════════════════════════════════════
 -- Group 1: mail-core (message_tags, jmap_entity_state, saved_searches) —
@@ -342,6 +342,21 @@ SELECT lives_ok(
   'chat_poll_vote: a member votes under setjoin_app (chat_poll_votes ALLOW)');
 SELECT is((SELECT count(*) FROM chat_poll_votes WHERE poll_id = :bafpollid AND user_id = :u6)::int, 1,
   'the vote row is readable back by the voter GUC');
+RESET ROLE;
+
+-- Group 10: exercise both device_registry write paths as the non-admin member.
+SET LOCAL ROLE setjoin_app;
+SELECT set_config('app.current_user_id', :u6::text, true);
+SELECT is((rust_threat_device(:u6, 'baf-device', 'pgTAP', '192.0.2', 'US')->>'new')::boolean, true,
+  'rust_threat_device: first sign-in records a new device under setjoin_app');
+SELECT is((SELECT auth_count::int FROM device_registry
+            WHERE user_id = :u6 AND device_hash = 'baf-device'), 1,
+  'rust_threat_device: owner reads back the inserted device_registry row');
+SELECT is((rust_threat_device(:u6, 'baf-device', 'pgTAP', '192.0.2', 'CA')->>'changed')::boolean, true,
+  'rust_threat_device: repeat sign-in detects the country change');
+SELECT is((SELECT auth_count::int FROM device_registry
+            WHERE user_id = :u6 AND device_hash = 'baf-device' AND country = 'CA'), 2,
+  'rust_threat_device: owner reads back the updated device_registry row');
 RESET ROLE;
 
 SELECT * FROM finish();

@@ -4,7 +4,7 @@ The counted path from a fresh clone to a green test suite. Follow it top to
 bottom; each step names the exact command and the expected output.
 
 > **Architecture in one line:** business logic lives in PL/pgSQL reducers
-> (`sql/reducers/`, `sql/auth/reducers/`); the canonical Rust
+> under `sql/reducers/`. The canonical Rust
 > server (`server/`: `setjoind`, `mailctl`, `asrbotd`,
 > `setjoin-updater`) translates protocols and orchestrates requests (Go deleted in
 > `#142`, [`ARCH-031`](docs/adr/ARCH-031-go-is-deleted.md)).
@@ -58,7 +58,7 @@ services separately).
 
 ### Expected result
 
-The mailserver/authserver pgTAP, Rust server (`server/`), and webmail Vitest lanes
+The SQL pgTAP, Rust server (`server/`), and webmail Vitest lanes
 must all pass. Exact test counts are intentionally emitted by the runners instead of
 copied into this guide, so a new required case cannot make the documentation stale.
 Missing, skipped, failed, ambiguous, malformed, or flaky-after-retry named cases fail
@@ -212,8 +212,7 @@ npm test           # Vitest
 | SQL schema, reducers & pgTAP | [`sql/AGENTS.md`](sql/AGENTS.md) |
 | Webmail SvelteKit SPA | [`webmail/AGENTS.md`](webmail/AGENTS.md) |
 | Deployment templates & scripts | [`deploy/AGENTS.md`](deploy/AGENTS.md) |
-| Reducers / schema / tests | [`sql/AGENTS.md`](sql/AGENTS.md) |
-| Auth/threat SQL reducers & pgTAP tests | [`sql/auth/AGENTS.md`](sql/auth/AGENTS.md) |
+| Auth/threat SQL reducers & pgTAP tests | [SQL ownership](sql/DOX.md#authentication-and-threat-reducers) |
 | Admin CLI (`mailctl`) | [`server/bins/mailctl/DOX.md`](server/bins/mailctl/DOX.md) |
 | Integration (curl flows) | [`docs/guides/INTEGRATION_EXAMPLES.md`](docs/guides/INTEGRATION_EXAMPLES.md) |
 | Single-node prod | [`docs/guides/SINGLE_NODE_SETUP.md`](docs/guides/SINGLE_NODE_SETUP.md) |

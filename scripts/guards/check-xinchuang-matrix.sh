@@ -61,9 +61,7 @@ export LC_ALL=C
 
 ROOT="${XINCHUANG_ROOT:-$(cd "$(dirname "$0")/../.." && pwd)}"
 GEN="$ROOT/scripts/dev/gen-xinchuang-doc.sh"
-REDUCERS_DIR_OVERRIDE="${XINCHUANG_REDUCERS_DIR+1}"
 REDUCERS_DIR="${XINCHUANG_REDUCERS_DIR:-$ROOT/sql/reducers}"
-AUTH_REDUCERS_DIR="${XINCHUANG_AUTH_REDUCERS_DIR:-$ROOT/sql/auth/reducers}"
 MATRIX_CSV="${XINCHUANG_MATRIX_CSV:-$ROOT/sql/xinchuang/compatibility_matrix.csv}"
 CAPS_CSV="${XINCHUANG_CAPS_CSV:-$ROOT/sql/xinchuang/engine_capabilities.csv}"
 README="${XINCHUANG_README:-$ROOT/sql/xinchuang/README.md}"
@@ -332,11 +330,6 @@ extract_universe() {
   for f in "$REDUCERS_DIR"/*.sql; do
     [ -f "$f" ] && files+=("$f")
   done
-  if { [ -z "$REDUCERS_DIR_OVERRIDE" ] || [ -n "${XINCHUANG_AUTH_REDUCERS_DIR:-}" ]; } && [ -d "$AUTH_REDUCERS_DIR" ]; then
-    for f in "$AUTH_REDUCERS_DIR"/*.sql; do
-      [ -f "$f" ] && files+=("$f")
-    done
-  fi
   if [ "${#files[@]}" -eq 0 ]; then
     echo "  ✗ reducer extraction found zero .sql files under $REDUCERS_DIR — refusing a vacuous matrix check." >&2
     return 1
@@ -604,16 +597,11 @@ run_guard() {
   sort -u -o "$WORK/csv_names.uniq" "$WORK/csv_names.txt"
   # ── on-demand render (fixture mode = pure render; the checks below own
   #    every rejection so the mutation proof is attributable) ────────────────
-  local gen_auth_dir=""
-  if { [ -z "$REDUCERS_DIR_OVERRIDE" ] || [ -n "${XINCHUANG_AUTH_REDUCERS_DIR:-}" ]; } && [ -d "$AUTH_REDUCERS_DIR" ]; then
-    gen_auth_dir="$AUTH_REDUCERS_DIR"
-  fi
   if ! XINCHUANG_MATRIX_FIXTURES=1 \
     XINCHUANG_MATRIX_CSV="$MATRIX_CSV" \
     XINCHUANG_CAPS_CSV="$CAPS_CSV" \
     XINCHUANG_README="$README" \
     XINCHUANG_REDUCERS_DIR="$REDUCERS_DIR" \
-    XINCHUANG_AUTH_REDUCERS_DIR="$gen_auth_dir" \
     bash "$GEN" --check "$WORK/out" >"$WORK/gen.log" 2>&1; then
     sed 's/^/    /' "$WORK/gen.log" >&2
     echo "  ✗ matrix regeneration failed while rendering (see generator output above)." >&2

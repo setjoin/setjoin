@@ -19,10 +19,8 @@
 #   (B) guard fires:
 #       (B1) archive file without the sentinel → fails, names the file.
 #       (B2) a shell loader line `psql -f …/_archive/…` → fails, names it.
-#       (B3) a `//go:embed _archive/…` directive whose pattern matches real
-#            archive SQL beneath the embed dir — an archive-provenanced
-#            V<pk>__*.sql carrying the live embed contract's rename-gate name
-#            (^V(\d+)__.+\.sql$, dbschema.go:39/:42) → fails, names it.
+#       (B3) a standalone auth SQL tree would escape the canonical loaders
+#            and checks → fails, names it.
 #   (C) the acceptance case — loaders REFUSE archive-provenanced inputs with
 #       the refusal message ("refusing to execute archived SQL"), an ARCH-007
 #       reference, and the offending path named, with ZERO psql invocations:
@@ -93,8 +91,7 @@ else
   exit 1
 fi
 
-# Synthetic mini-repo: everything the guard's contract pins (archive trees,
-# loader inputs, the dbschema.go embed contract) plus a benign loader.
+# Synthetic mini-repo with the unified archive, loader inputs and a benign loader.
 build_minirepo() {
   rm -rf "$WORK"
   mkdir -p "$WORK"
@@ -105,9 +102,8 @@ build_minirepo() {
     "$WORK/sql/reducers" \
     "$WORK/sql/_archive/schema" \
     "$WORK/sql/_archive/migrations" \
-    "$WORK/sql/auth/reducers" \
-    "$WORK/sql/auth/_archive/schema" \
-    "$WORK/sql/auth/_archive/migrations"
+    "$WORK/sql/_archive/auth/schema" \
+    "$WORK/sql/_archive/auth/migrations"
   cat >"$WORK/scripts/provision-roles.sql" <<'SQL'
 CREATE ROLE setjoin_app NOLOGIN;
 SQL
@@ -119,15 +115,15 @@ SH
   printf 'CREATE TABLE baseline_probe(id int);\n' >"$WORK/sql/dbschema/V001__baseline.sql"
   printf 'CREATE TABLE fwd_probe(id int);\n' >"$WORK/sql/dbschema/V002__forward_probe.sql"
   printf '\\dt\n' >"$WORK/sql/tests/_fixtures.sql"
+  printf 'SELECT plan(1); SELECT pass(); SELECT * FROM finish();\n' >"$WORK/sql/tests/probe.pg"
   printf 'CREATE OR REPLACE FUNCTION probe_fn() RETURNS void LANGUAGE sql AS $$ SELECT 1 $$;\n' \
     >"$WORK/sql/reducers/001_probe.sql"
-  cp "$WORK/sql/reducers/001_probe.sql" "$WORK/sql/auth/reducers/001_probe.sql"
   local rel
   for rel in \
     "sql/_archive/schema/024_client_versions.sql" \
     "sql/_archive/migrations/V003__probe.sql" \
-    "sql/auth/_archive/schema/020_orphan.sql" \
-    "sql/auth/_archive/migrations/V009__probe.sql"; do
+    "sql/_archive/auth/schema/020_orphan.sql" \
+    "sql/_archive/auth/migrations/V009__probe.sql"; do
     {
       printf '%s\n' "$SENTINEL"
       printf 'CREATE TABLE archived_probe(id int);\n'
@@ -199,8 +195,8 @@ fi
 
 echo "(B1) guard vs archive file missing its sentinel"
 build_minirepo
-tail -n +2 "$WORK/sql/auth/_archive/schema/020_orphan.sql" >"$WORK/strip.tmp"
-mv "$WORK/strip.tmp" "$WORK/sql/auth/_archive/schema/020_orphan.sql"
+tail -n +2 "$WORK/sql/_archive/auth/schema/020_orphan.sql" >"$WORK/strip.tmp"
+mv "$WORK/strip.tmp" "$WORK/sql/_archive/auth/schema/020_orphan.sql"
 run_guard
 if [ "$rc" -ne 0 ]; then
   ok "(B1) sentinel-stripped archive file fails the guard"
@@ -230,6 +226,42 @@ if printf '%s' "$out" | grep -qF "rogue_loader.sh"; then
 else
   bad "(B2) did not name the violating file:"$'\n'"$out"
 fi
+
+echo "(B3) guard vs reintroduced standalone SQL tree"
+build_minirepo
+mkdir -p "$WORK/sql/auth/reducers"
+cp "$WORK/sql/reducers/001_probe.sql" "$WORK/sql/auth/reducers/001_probe.sql"
+run_guard
+if [ "$rc" -ne 0 ] && grep -qF 'sql/auth' <<<"$out"; then
+  ok "(B3) guard rejects a separate auth SQL tree"
+else
+  bad "(B3) guard did not reject and name the separate auth SQL tree"
+fi
+
+# An obsolete checkout may leave files behind. Neither loader may discover
+# them, even during input validation. The same symlink in the live tree must
+# be rejected before any database contact (C3, C4b, C4c).
+ln -s "$WORK/sql/_archive/auth/schema/020_orphan.sql" "$WORK/sql/auth/reducers/stale.sql"
+for loader in "$RELOAD_REDUCERS" "$LOAD_TEST_SCHEMA"; do
+  reset_calls
+  if PATH="$FAKE_BIN:$PATH" REDUCERS_ROOT="$WORK" bash "$loader" --preflight-only >/dev/null 2>&1 && [ ! -s "$FAKE_CALLS" ]; then
+    ok "(B4) $(basename "$loader") limits discovery to sql/reducers"
+  else
+    bad "(B4) $(basename "$loader") inspected a retired path or contacted the database"
+  fi
+done
+
+rm "$WORK/sql/reducers/001_probe.sql"
+for loader in "$RELOAD_REDUCERS" "$LOAD_TEST_SCHEMA"; do
+  reset_calls
+  rc=0
+  out="$(PATH="$FAKE_BIN:$PATH" REDUCERS_ROOT="$WORK" bash "$loader" 2>&1)" || rc=$?
+  if [ "$rc" -ne 0 ] && grep -qF 'no *.sql files found' <<<"$out" && [ ! -s "$FAKE_CALLS" ]; then
+    ok "(B5) $(basename "$loader") rejects an empty reducer directory before database contact"
+  else
+    bad "(B5) $(basename "$loader") did not stop on an empty reducer directory"
+  fi
+done
 
 echo "(C1) load-test-schema.sh vs baseline whose resolved path is in _archive"
 build_minirepo
@@ -271,9 +303,9 @@ build_minirepo
   printf '%s\n' "$SENTINEL"
   printf 'CREATE OR REPLACE FUNCTION archived_fn() RETURNS void LANGUAGE sql AS $$ SELECT 1 $$;\n'
 } \
-  >"$WORK/sql/auth/_archive/schema/099_probe_reducer.sql"
-ln -sfn "$WORK/sql/auth/_archive/schema/099_probe_reducer.sql" \
-  "$WORK/sql/auth/reducers/099_probe_reducer.sql"
+  >"$WORK/sql/_archive/auth/schema/099_probe_reducer.sql"
+ln -sfn "$WORK/sql/_archive/auth/schema/099_probe_reducer.sql" \
+  "$WORK/sql/reducers/099_probe_reducer.sql"
 reset_calls
 rc=0
 out="$(PATH="$FAKE_BIN:$PATH" REDUCERS_ROOT="$WORK" bash "$RELOAD_REDUCERS" 2>&1)" || rc=$?
@@ -284,6 +316,11 @@ reset_calls
 rc=0
 out="$(PATH="$FAKE_BIN:$PATH" REDUCERS_ROOT="$WORK" bash "$RELOAD_REDUCERS" --preflight-only 2>&1)" || rc=$?
 assert_refusal "(C4b) preflight-only refuses planted reducer tree" "099_probe_reducer.sql"
+
+reset_calls
+rc=0
+out="$(PATH="$FAKE_BIN:$PATH" REDUCERS_ROOT="$WORK" bash "$LOAD_TEST_SCHEMA" 2>&1)" || rc=$?
+assert_refusal "(C4c) test loader refuses the same reducer before database recreation" "099_probe_reducer.sql"
 
 echo "(D) real tree green — exercised through the preflight only"
 rc=0

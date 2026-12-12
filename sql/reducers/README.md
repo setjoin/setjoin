@@ -400,6 +400,23 @@ Wires the pre-existing baseline `email_templates` table (no migration). `body_ht
 | `email_template_set` | email_templates.sql | Create / upsert-by-name a template (ON CONFLICT (mailbox_id,name) replaces subject+body_html; body_html verbatim); validates non-empty name | p_mailbox_id, p_name, p_subject, p_body_html | none (config table) — `BZ040` (empty name) |
 | `email_template_delete` | email_templates.sql | Delete a template (R3 ownership in WHERE; foreign id is a no-op → `{deleted:false}`) | p_mailbox_id, p_id | none |
 
+### Authentication and threat reducers
+
+These functions share [the SQL ownership and verification contract](../DOX.md#authentication-and-threat-reducers).
+
+| Function | File | Purpose | Key parameters | State and notifications |
+|---|---|---|---|---|
+| `detect_spray` | detect_spray.sql | Check recent failures across distinct usernames | source IP, window, threshold | Read only |
+| `lockout_check`, `lockout_clear`, `lockout_arm`, `lockout_list`, `lockout_count` | lockout_accessors.sql | Check and manage account and IP lockouts | keys, duration, filter, paging | Clear or arm a lockout |
+| `lockout_escalate` | lockout_escalate.sql | Record a failure and escalate at the threshold | lockout key, threshold | Arming or rearming inserts an audit row and triggers notification in the same transaction |
+| `prune_old_lockouts` | prune_lockouts.sql | Expire stale lockout records | threshold, retention hours | Deletes eligible rows |
+| `prune_used_password_reset_tokens` | prune_used_password_reset_tokens.sql | Prune consumed password-reset tokens | age | Deletes eligible rows |
+| `push_lockout_acquire`, `push_lockout_record`, `push_lockout_count_locked` | push_lockout_accessors.sql | Serialize push-MFA decisions | user, failure count, expiry | Worker-only lock and counter writes |
+| `recovery_budget_acquire`, `recovery_budget_record` | recovery_budget_accessors.sql | Serialize recovery budget decisions | user, attempt count, window | Worker-only lock and counter writes |
+| `rust_threat_device` | rust_threat_device.sql | Track a device for a verified principal | user, device hash, agent, prefix, country | Upserts device history |
+| `rust_threat_feed_replace` | rust_threat_feed_replace.sql | Replace the global feed if valid entries exist | CIDRs | Worker-only replacement |
+| `rust_threat_signin` | rust_threat_signin.sql | Record an authentication event | user, result, protocol, method, IP, country | Inserts a login event |
+
 ### Auth Policy
 
 | Function | File | Purpose | Key Parameters | Notifies/State Bumps |
@@ -817,15 +834,12 @@ See `docs/reducer-error-codes.md` for the full error code registry.
 ## Audit Commands
 
 ```bash
-# Find DELETEs without ownership check (expected: zero results)
-grep -rn 'DELETE FROM' mailserver/sql/reducers/ | grep -v 'user_id\|mailbox_id\|account_id\|p_account'
-
-# Find SELECTs potentially missing ownership filter
-grep -rn 'WHERE.*=.*\$' --include="*.go" mailserver/gateway/internal/ authserver/internal/ \
-  | grep -v 'user_id\|mailbox_id\|account_id\|domain_id'
+# Verify mailbox scoping and audit coverage for all reducers.
+bash scripts/guards/check-account-scope.sh
+bash scripts/guards/check-audit-coverage.sh
 
 # Count reducer functions (exclude README itself)
-grep -rn 'CREATE OR REPLACE FUNCTION' mailserver/sql/reducers/ --include='*.sql' | wc -l
+grep -rn 'CREATE OR REPLACE FUNCTION' sql/reducers/ --include='*.sql' | wc -l
 ```
 
 ## Related Documentation

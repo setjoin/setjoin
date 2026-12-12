@@ -7,19 +7,13 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 DOC="${BZ_DOC:-$ROOT/docs/reducer-error-codes.md}"
 REDUCERS_DIR="${BZ_REDUCERS_DIR:-$ROOT/sql/reducers}"
-AUTH_REDUCERS_DIR="${BZ_AUTH_REDUCERS_DIR:-$ROOT/sql/auth/reducers}"
 
 run_check() {
-  local doc_file="$1" rdir="$2" adir="$3"
+  local doc_file="$1" rdir="$2"
   local files=() f used doc missing
   for f in "$rdir"/*.sql; do
     [ -f "$f" ] && files+=("$f")
   done
-  if [ -n "$adir" ] && [ -d "$adir" ]; then
-    for f in "$adir"/*.sql; do
-      [ -f "$f" ] && files+=("$f")
-    done
-  fi
   if [ "${#files[@]}" -eq 0 ]; then
     echo "==> BZ error-code guard: no reducer .sql files found under $rdir" >&2
     return 1
@@ -62,14 +56,14 @@ SQL
   printf '| **BZ001** | `test` | documented |\n' >"$tmp/doc.md"
   out=""
   rc=0
-  out="$(run_check "$tmp/doc.md" "$tmp/reducers" "" 2>&1)" || rc=$?
+  out="$(run_check "$tmp/doc.md" "$tmp/reducers" 2>&1)" || rc=$?
   if [ "$rc" -eq 0 ] || ! grep -qF 'BZ999' <<<"$out"; then
     echo "check-bz-codes self-test FAILED: undocumented BZ999 was not caught (rc=$rc):" >&2
     printf '%s\n' "$out" >&2
     exit 1
   fi
   printf '| **BZ999** | `test` | documented |\n' >>"$tmp/doc.md"
-  if ! run_check "$tmp/doc.md" "$tmp/reducers" "" >/dev/null 2>&1; then
+  if ! run_check "$tmp/doc.md" "$tmp/reducers" >/dev/null 2>&1; then
     echo "check-bz-codes self-test FAILED: documented fixture was rejected" >&2
     exit 1
   fi
@@ -77,4 +71,4 @@ SQL
   exit 0
 fi
 
-run_check "$DOC" "$REDUCERS_DIR" "$AUTH_REDUCERS_DIR"
+run_check "$DOC" "$REDUCERS_DIR"

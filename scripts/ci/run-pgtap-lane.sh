@@ -19,7 +19,10 @@ while IFS= read -r line; do
   line="${line%%#*}"
   line="${line//[[:space:]]/}"
   [[ -z "$line" ]] && continue
-  [[ -f "$ROOT/$line" ]] || { echo "pgtap-known-red: unknown suite $line (not a file; delete the stale entry)" >&2; exit 2; }
+  [[ "$line" =~ ^sql/tests/[^/]+\.pg$ && -f "$ROOT/$line" ]] || {
+    echo "pgtap-known-red: unknown suite $line (expected a file in sql/tests; delete the stale entry)" >&2
+    exit 2
+  }
   red+=("$line")
 done <"$ROOT/$known_red_file"
 
@@ -29,19 +32,17 @@ is_red() {
   return 1
 }
 
-required_for() { # required_for DIR → suites under DIR/sql/tests not on the known-red list
-  local f
-  for f in "$ROOT/$1"/tests/*.pg; do
-    f="${f#"$ROOT"/}"
-    is_red "$f" || printf '%s\n' "$f"
-  done
-}
-
 cd "$ROOT"
-mapfile -t mail_suites < <(required_for sql)
-mapfile -t auth_suites < <(required_for sql/auth)
-bash scripts/ci/run-pgtap-evidence.sh test-results/pgtap/mailserver.tap --ext .pg "$@" "${mail_suites[@]}"
-bash scripts/ci/run-pgtap-evidence.sh test-results/pgtap/authserver.tap --ext .pg "$@" "${auth_suites[@]}"
+suites=()
+for suite in sql/tests/*.pg; do
+  [[ -f "$suite" ]] || { echo "pgtap: missing suite $suite" >&2; exit 2; }
+  is_red "$suite" || suites+=("$suite")
+done
+if [[ ${#suites[@]} -eq 0 ]]; then
+  echo "pgtap: no required suites in sql/tests" >&2
+  exit 2
+fi
+bash scripts/ci/run-pgtap-evidence.sh test-results/pgtap/sql.tap --ext .pg "$@" "${suites[@]}"
 
 stale=()
 warned=()

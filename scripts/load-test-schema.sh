@@ -1,26 +1,27 @@
 #!/usr/bin/env bash
 # ──────────────────────────────────────────────────────────────────────────
-# load-test-schema.sh — build the COMPLETE combined schema (authserver +
-# mailserver) into a freshly recreated database for pgTAP.
+# load-test-schema.sh — build the complete Setjoin schema in a freshly
+# recreated database for pgTAP.
 #
-# POST-COLLAPSE (ARCH-007): the schema is now ONE baseline, not a replayed
-# migration chain. Load order:
+# POST-COLLAPSE (ARCH-007): provision roles, then load in this order:
 #   1. V001__baseline.sql   — the whole combined schema (tables + types +
 #                             sequences + indexes + constraints + triggers +
 #                             trigger functions + the 123 deferred ADD-FK),
 #                             reducers STRIPPED, plus the SEED DATA (system_config,
 #                             feature_toggles, admin_permissions, … ) and the
-#                             schema_migrations baseline row (version=1).
-#   2. reducers (fixed-point) — mailserver then authserver, each loaded to a
-#                             fixed point (reload-reducers.sh retries any file
+#                             schema_migrations baseline row (version=1),
+#                             followed by forward migrations from sql/dbschema/.
+#   2. reducers (fixed-point) — all sql/reducers/*.sql in a single fixed
+#                             point (reload-reducers.sh retries any file
 #                             that fails until an iteration adds zero new
 #                             successes — resolves forward refs of any depth
 #                             in one call). Reducers stay the canonical
 #                             CREATE OR REPLACE source in reducers/.
 #   3. _fixtures.sql         — pgTAP fixture helpers (test DB only).
+#   4. provision-roles.sql   — reapply grants to all loaded objects.
 #
 # The pre-collapse dual-source tree (authserver V000–V009 + schema/, mailserver
-# V002..V092 + schema/) is ARCHIVED under {mailserver,authserver}/sql/_archive/
+# V002..V092 + schema/) is ARCHIVED under sql/_archive/
 # (non-executed, provenance only) — its end-state structure + seed lives in the
 # baseline. See docs/adr/ARCH-007-schema-baseline-collapse.md.
 #
@@ -34,7 +35,7 @@
 #     pg_prove -h 127.0.0.1 -p 5432 -U mail -d mailserver_test sql/tests/*.pg
 #
 # Test-only input-root overrides (self-test case C): MIGRATIONS_ROOT relocates
-# the dbschema migration inputs, REDUCERS_ROOT the reducer trees (mirrors
+# the dbschema migration inputs, REDUCERS_ROOT the reducer tree (mirrors
 # reload-reducers.sh). Unset → the repo ROOT.
 # ──────────────────────────────────────────────────────────────────────────
 set -uo pipefail
@@ -69,7 +70,7 @@ REDUCERS_ROOT="${REDUCERS_ROOT:-$ROOT}"
 # This script's first SQL side effect is the destructive recreate block below
 # (DROP DATABASE … WITH (FORCE)). The preflight enumerates EVERY SQL file
 # input — the baseline, every forward migration, _fixtures.sql,
-# provision-roles.sql, and both reducer trees (re-checked here ahead of
+# provision-roles.sql, and the reducer tree (re-checked here ahead of
 # reload-reducers.sh's own preflight) — and refuses, naming the offending
 # file, BEFORE the recreate block, so an accidentally archive-redirected input
 # can never reach a database. Both the literal path and its symlink-resolved
@@ -95,7 +96,7 @@ archive_guard_check_one() {
 }
 
 archive_preflight() {
-  local dir f
+  local f
   # Direct `-f` inputs: provision-roles (pre+post pass), baseline, fixtures.
   for f in \
     "$ROOT/scripts/provision-roles.sql" \
@@ -110,17 +111,17 @@ archive_preflight() {
     [ -n "$f" ] || continue
     archive_guard_check_one "$f"
   done < <(LC_ALL=C ls "$MIGRATIONS_ROOT/sql/dbschema"/V[0-9]*__*.sql 2>/dev/null | LC_ALL=C sort)
-  # Reducer inputs (the reload-reducers.sh selection).
-  for dir in \
-    "$REDUCERS_ROOT/sql/reducers" \
-    "$REDUCERS_ROOT/sql/auth/reducers"; do
-    # Mirrors reload-reducers.sh's load_reducer_set selection.
-    # shellcheck disable=SC2012,SC2035
-    while IFS= read -r f; do
-      [ -n "$f" ] || continue
-      archive_guard_check_one "$dir/$f"
-    done < <(cd "$dir" 2>/dev/null && LC_ALL=C ls *.sql 2>/dev/null | LC_ALL=C sort)
+  # Keep the preflight selection for the post-load manifest check.
+  REDUCER_MANIFEST_FILES=()
+  for f in "$REDUCERS_ROOT/sql/reducers/"*.sql; do
+    [[ -e "$f" || -L "$f" ]] || continue
+    archive_guard_check_one "$f"
+    REDUCER_MANIFEST_FILES+=("$f")
   done
+  if [ "${#REDUCER_MANIFEST_FILES[@]}" -eq 0 ]; then
+    echo "    ✗ no *.sql files found in $REDUCERS_ROOT/sql/reducers — refusing an empty load" >&2
+    exit 1
+  fi
 }
 
 # Self-test entry: run ONLY the preflight (pure; no psql, not even the
@@ -180,7 +181,7 @@ echo "==> Recreating database: $DB_NAME"
 # (:"db_name" / :'db_name') — the repository rule forbids concatenating input
 # into SQL, and the shell-side name guard (where a lane wires one) is defense
 # in depth, not the rule's satisfaction.
-if ! psql $PG_OPTS -d postgres -v ON_ERROR_STOP=1 -v db_name="$DB_NAME" -v db_user="$DB_USER" </dev/null <<'SQL' >/dev/null; then
+if ! psql $PG_OPTS -d postgres -v ON_ERROR_STOP=1 -v db_name="$DB_NAME" -v db_user="$DB_USER" <<'SQL' >/dev/null; then
 DROP DATABASE IF EXISTS :"db_name" WITH (FORCE);
 CREATE DATABASE :"db_name" OWNER :"db_user" TEMPLATE template0;
 SQL
@@ -311,10 +312,6 @@ SQL
 # if the exit-code propagation from reload-reducers.sh is ever defeated (defense
 # in depth — the canary adjust_folder_counters lives in this set automatically).
 echo "==> Verifying loaded reducer manifest (expected-set ⊆ actual)"
-REDUCER_MANIFEST_FILES=("$REDUCERS_ROOT/sql/reducers/"*.sql)
-if [[ -d "$REDUCERS_ROOT/sql/auth/reducers" ]]; then
-  REDUCER_MANIFEST_FILES+=("$REDUCERS_ROOT/sql/auth/reducers/"*.sql)
-fi
 EXPECTED_FUNCS="$(grep -rhoE '^[[:space:]]*CREATE( OR REPLACE)? FUNCTION "?(public\.)?"?[a-zA-Z_][a-zA-Z0-9_]*"?' \
   "${REDUCER_MANIFEST_FILES[@]}" |
   sed -E 's/^[[:space:]]*CREATE( OR REPLACE)? FUNCTION //; s/"//g; s/^public\.//' | LC_ALL=C sort -u)"

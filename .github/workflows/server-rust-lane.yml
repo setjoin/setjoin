@@ -34,7 +34,7 @@ name: server-rust lane
 #   plan            decides debug, full, cache, skip or gone, and the shard list
 #   build           one instrumented nextest archive of every workspace test binary + the expected test list
 #   roots           static guards, cargo-deny, doc tests, bench-mark-read
-#   pgtap           reducer pgTAP suites (mailserver + authserver) on the lane Postgres
+#   pgtap           all sql/tests/*.pg suites on the lane Postgres
 #   guards          every scripts/check-*.sh structural/security guard via run-guards.sh, self-tests first
 #   shard 1..N      route-aligned shard k/N (lane-shard-plan.py): nextest tests + JUnit replay/mutant verification
 #                   + single-pass coverage profile capture & llvm-cov verification, each shard its own VM and Postgres
@@ -282,8 +282,7 @@ jobs:
           retention-days: 14
 
   pgtap:
-    # The reducer pgTAP suites (mailserver + authserver). The retired Go lane was the only CI that ran them.
-    # Same procedure as the old unit-tests job: load the schema once, run pg_prove verbosely, verify the TAP evidence.
+    # Load the unified schema once and collect verbose TAP for all sql/tests/*.pg.
     needs: plan
     if: needs.plan.outputs.debug != 'true' && needs.plan.outputs.mode == 'full'
     runs-on: ubuntu-latest
