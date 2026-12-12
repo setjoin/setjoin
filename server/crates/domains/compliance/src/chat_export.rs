@@ -87,12 +87,23 @@ pub struct Member {
 pub struct Interval {
     pub from: String,
     pub to: Option<String>,
-    pub reason: String,
+    pub reason: GapReason,
 }
-#[derive(Deserialize, Default)]
-#[serde(default, rename_all = "camelCase")]
+
+/// V140 records a gap whenever a member stops receiving room events.
+/// Only the end of the gap is optional.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Epoch {
-    pub parked_at: Option<String>,
+    pub parked_at: String,
     pub resumed_at: Option<String>,
-    pub reason: Option<String>,
+    pub reason: GapReason,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GapReason {
+    Backpressure,
+    Removed,
+    Revoked,
 }

@@ -85,6 +85,11 @@ abort. A repeated abort retains the first audit and terminal state.
 
 ## Read paths
 
+[Chat preview images](../chat/DOX.md) use `S3Store::unfurl_image` after
+the global preview-cache check. Each GET or HEAD fetches the complete object.
+Missing objects and interrupted reads return an error to the Chat adapter
+before it sends HTTP headers. See `suite_chat` tests under `chat_messages::image_`.
+
 Blob GET uses Go's actor-owned attachment/mailbox join and HR receipt requester,
 approver, governed-role and super-admin arms. Unowned and malformed hashes are
 404; Go performs no GET hash syntax validation. Cold objects smaller than 10 MiB

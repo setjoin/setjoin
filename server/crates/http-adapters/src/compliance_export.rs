@@ -1,4 +1,4 @@
-//! Go's 2 KiB response buffer with bounded, cancellation-aware MBOX streaming.
+//! Bounded, cancellation-aware responses for MBOX and chat evidence archives.
 use crate::{recovery_worker::S3Store, Body, RequestContext};
 use bytes::Bytes;
 use http_body_util::BodyExt;
@@ -7,6 +7,7 @@ use setjoin_authz::principals::{AdminPermissionProof, TxFactory};
 use setjoin_http_wire::artifact::{self, Ready, Writer};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
+
 pub(crate) struct Selection {
     pub head: bool,
     pub case: i64,
@@ -14,6 +15,7 @@ pub(crate) struct Selection {
     pub original: Vec<String>,
     pub raw: Vec<u8>,
 }
+
 pub(crate) async fn response(
     factory: TxFactory,
     admin: AdminPermissionProof,
@@ -38,9 +40,26 @@ pub(crate) async fn response(
         "attachment; filename=ediscovery-{}.mbox",
         now.strftime("%Y%m%d-%H%M%S")
     );
-    let (ready,stream)=artifact::produce(head,move |mut w| async move {
+    stream(
+        head,
+        "application/mbox",
+        disposition,
+        c,
+        request_id,
+        move |mut w| async move {
             let digest = Sha256::digest(&raw);
-            let mut header=format!("From custody-chain@mailserver {}\r\nX-Custody-Case-ID: {case}\r\nX-Custody-Message-Count: {}\r\nX-Custody-Checksum: sha256:{digest:x}\r\nX-Custody-Requested-At: {}\r\nX-Custody-Message-IDs: ",now.strftime("%a %b %d %H:%M:%S %Y"),original.len(),now.strftime("%Y-%m-%dT%H:%M:%SZ")).into_bytes();
+            let from_date = now.strftime("%a %b %d %H:%M:%S %Y");
+            let requested = now.strftime("%Y-%m-%dT%H:%M:%SZ");
+            let count = original.len();
+            let mut header = format!(
+                "From custody-chain@mailserver {from_date}\r\n\
+                 X-Custody-Case-ID: {case}\r\n\
+                 X-Custody-Message-Count: {count}\r\n\
+                 X-Custody-Checksum: sha256:{digest:x}\r\n\
+                 X-Custody-Requested-At: {requested}\r\n\
+                 X-Custody-Message-IDs: "
+            )
+            .into_bytes();
             header.extend_from_slice(&raw);
             header.extend_from_slice(b"\r\n\r\n");
             if w.write(Bytes::from(header)).await.is_err() {
@@ -83,60 +102,20 @@ pub(crate) async fn response(
                 }
             }
             w.finish();
-    }).await;
-    match ready {
-        Ok(Ready::Full(bytes)) => {
-            let mut r = crate::jmap::reply::response(String::new(), c.identity.proto, request_id);
-            *r.body_mut() = http_body_util::Full::new(Bytes::from(bytes))
-                .map_err(|never| match never {})
-                .boxed();
-            r.headers_mut().insert(
-                "content-type",
-                hyper::header::HeaderValue::from_static("application/mbox"),
-            );
-            if let Ok(value) = disposition.parse() {
-                r.headers_mut().insert("content-disposition", value);
-            }
-            r
-        }
-        Ok(Ready::Stream) => {
-            let mut r = crate::jmap::reply::response(String::new(), c.identity.proto, request_id);
-            *r.body_mut() = stream.boxed();
-            r.headers_mut().insert(
-                "transfer-encoding",
-                hyper::header::HeaderValue::from_static("chunked"),
-            );
-            r.headers_mut().insert(
-                "content-type",
-                hyper::header::HeaderValue::from_static("application/mbox"),
-            );
-            if let Ok(value) = disposition.parse() {
-                r.headers_mut().insert("content-disposition", value);
-            }
-            r
-        }
-        Ok(Ready::Error(err)) => {
-            eprintln!(
-                "{}",
-                serde_json::json!({
-                    "level": "WARN",
-                    "msg": "ediscovery export failed",
-                    "error": err,
-                })
-            );
-            crate::compliance::problem(500, "failed to export message blob", c, &request_id)
-        }
-        Err(_) => crate::compliance::problem(500, "failed to export message blob", c, &request_id),
-    }
+        },
+        |id| crate::compliance::problem(500, "failed to export message blob", c, &id),
+    )
+    .await
 }
 
-/// Go Query().Get semantics, retaining invalid UTF-8 for the custody digest.
+/// The MBOX custody digest uses the original query bytes after percent decoding.
 pub(crate) fn query_bytes(uri: &hyper::Uri, name: &str) -> Option<Vec<u8>> {
     setjoin_http_wire::query::query_param_bytes(uri.query()?, name)
 }
 
-/// Shared Go 2 KiB framing for bounded artifact producers. Cancellation drops
-/// the producer future (and its snapshot/socket); HEAD still drains the work.
+/// Buffer up to 2 KiB so an early error can still return a problem response.
+/// Once the headers have been sent a stream error terminates the transfer.
+/// HEAD drains the same producer and advertises a size only for small outputs.
 pub(crate) async fn stream<F, Fut>(
     head: bool,
     kind: &'static str,
@@ -144,10 +123,41 @@ pub(crate) async fn stream<F, Fut>(
     c: &RequestContext,
     id: String,
     produce: F,
+    failed: impl FnOnce(String) -> Response<Body>,
 ) -> Response<Body>
 where
     F: FnOnce(Writer) -> Fut + Send + 'static,
     Fut: std::future::Future<Output = ()> + Send + 'static,
 {
-    artifact::stream(head, kind, disposition, c.identity.proto, id, produce).await
+    let (ready, stream) = artifact::produce(head, produce).await;
+    let mut response = crate::jmap::reply::response(String::new(), c.identity.proto, id.clone());
+    match ready {
+        Ok(Ready::Full(bytes)) => {
+            *response.body_mut() = http_body_util::Full::new(Bytes::from(bytes))
+                .map_err(|never| match never {})
+                .boxed();
+        }
+        Ok(Ready::Stream) => {
+            *response.body_mut() = stream.boxed();
+            response.headers_mut().insert(
+                "transfer-encoding",
+                hyper::header::HeaderValue::from_static("chunked"),
+            );
+        }
+        Ok(Ready::Error(_)) | Err(_) => {
+            eprintln!(
+                "{}",
+                serde_json::json!({"level":"WARN","msg":"ediscovery export failed","type":kind})
+            );
+            return failed(id);
+        }
+    }
+    response.headers_mut().insert(
+        "content-type",
+        hyper::header::HeaderValue::from_static(kind),
+    );
+    if let Ok(value) = disposition.parse() {
+        response.headers_mut().insert("content-disposition", value);
+    }
+    response
 }
