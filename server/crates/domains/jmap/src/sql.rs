@@ -314,10 +314,7 @@ pub const EMAIL_SET_OWNED_BLOBS: SqlContract = SqlContract {
     domain: "jmap",
     sql: "SELECT q.sha \
           FROM unnest($1::text[]) AS q(sha) \
-          WHERE EXISTS ( \
-              SELECT 1 FROM blob_user_charges bc \
-              WHERE bc.blob_sha256 = q.sha AND bc.user_id = $2 \
-          ) OR EXISTS ( \
+          WHERE blob_uploaded_by($2, q.sha) OR EXISTS ( \
               SELECT 1 FROM message_attachments ma \
               JOIN messages m ON m.id = ma.message_id \
               JOIN mailboxes mb ON mb.id = m.mailbox_id \

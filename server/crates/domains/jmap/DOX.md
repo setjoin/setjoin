@@ -95,7 +95,7 @@ and `email_decrypt_read` auditing post-read. Contract: `src/email_get.rs`.
 `jmap_email_query` in a `READ ONLY` read; `email_set` runs single-phase update/destroy through `TxFactory::run_mailbox_write_contract_pipelined`,
 while `email_set_batch` runs present `[create, ordinary update, destroy]` in one `TxFactory::run_mailbox_locked_tx`
 plus one `email_set` audit row (`details.operation`), `owned_blob_set` gates attachment `blobId`s
-on `BYPASSRLS` worker (`blob_user_charges` OR owned `message_attachments`), and `snooze_message`
+on `BYPASSRLS` worker (`blob_uploaded_by` covers first and deduplicated uploads, and owned `message_attachments` allow reuse), and `snooze_message`
 calls `message_snooze` per snooze entry; `failure::classify` is Go's `mapReducerErr` for deterministic database answers.
 
 `email_batch` (#315, #252): `Email/recover`/`Email/purge` as one reducer call each in
