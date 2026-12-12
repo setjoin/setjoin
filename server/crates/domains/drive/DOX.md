@@ -59,7 +59,10 @@ invalid-input and repeat recordings. These include complete fixture mailbox
 and calendar rows, JMAP entity state/journals, all sharing rows, verified core
 audits and both notification channels. Early immutable tracers remain useful
 regressions. Recorded query-setup, deferred-row, partial-wire-row and audit
-rollback cases preserve Go's error handling. No accepted divergences.
+rollback cases cover failed reads and writes. A failed read COMMIT discards all
+rows, including the partial-wire overview case. That case now expects the
+complete HTTP 500 problem and verifies the fixture actually sent a row before
+the failure (ARCH-041). A successful partial list would misrepresent grants.
 
 The executable installs `DriveRoute` with request and explicit worker DSNs.
 All ten registrations are mounted at `/api`; inventory OFF overrides retain

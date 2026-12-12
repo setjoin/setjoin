@@ -344,11 +344,15 @@ async fn is_job_terminal(queue: &WorkQueue, table: &'static str, job_id: i64) ->
             return false;
         }
     };
-    let _ = tx.commit().await;
-    match rows.first().and_then(|r| r.try_get::<_, String>(0).ok()) {
-        // Missing row or terminal status -> complete the WorkQueue trigger.
+    if tx.commit().await.is_err() {
+        return false;
+    }
+    // A missing row is terminal. An unreadable status must leave work retryable.
+    match rows.first() {
         None => true,
-        Some(status) => matches!(status.as_str(), "done" | "error"),
+        Some(row) => row
+            .try_get::<_, String>(0)
+            .is_ok_and(|status| matches!(status.as_str(), "done" | "error")),
     }
 }
 

@@ -6,4 +6,6 @@ Derive actor and mailbox scope from verified credentials. Retain the host's memb
 
 Session admission follows the EdgeContract mount. A literal root pattern such as `/api/openapi.full.json` keeps its leading segment. Mounted API patterns receive the inner path.
 
+Drive sharing returns results only after the read transaction commits. Missing ownership and a database failure lead to different outcomes.
+
 Verify listener behavior through `setjoind` integration suites, including `suite_misc`, `suite_serial_mailsec_jmap` and `suite_calendar_mail`. Run the family-isolation guard and the library tests with their assigned database wrappers.

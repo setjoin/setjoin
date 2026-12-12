@@ -479,8 +479,10 @@ pub(super) async fn work_queue_worker(
                     &[],
                 )
                 .await;
-            let _ = tx.commit().await;
-            res.ok()
+            tx.commit()
+                .await
+                .and(res)
+                .ok()
                 .and_then(|rows| rows.first().and_then(|r| r.try_get::<_, bool>(0).ok()))
                 .unwrap_or(false)
         }
