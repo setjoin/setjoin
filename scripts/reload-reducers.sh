@@ -12,7 +12,7 @@
 #            validation only: refuses archived SQL before ANY psql invocation
 #            (used by check-archive-exclusion-selftest.sh; never touches a DB).
 #
-# REDUCERS_ROOT (test-only): relocates both reducer-tree inputs (preflight AND
+# REDUCERS_ROOT (test-only): relocates the reducer tree (preflight AND
 # load) to a synthetic scratch root; unset means the repo ROOT.
 #
 # FAIL-LOUD CONTRACT (do not weaken):
@@ -32,7 +32,7 @@
 # There is no separate "sort" step and no `-- deps:` header vocabulary to
 # maintain: file order no longer matters for correctness (fixed-point
 # convergence tolerates ANY dependency depth), only for determinism, which a
-# plain `LC_ALL=C sort` on the path gives for free. This is what killed the
+# plain `LC_ALL=C` glob on the path gives for free. This is what killed the
 # self-cycle bug class: a malformed/prose-leaking header can no longer affect
 # the load, because nothing reads header comments anymore.
 #
@@ -121,34 +121,20 @@ apply_reducer() {
 }
 
 # ── Load a set of reducer files to a fixed point ────────────────────────
-# Args: <dir> <label-prefix> (label-prefix is prepended to each filename in
-# progress output / the final failure report, e.g. "authserver/").
-#
-# Loads every *.sql in `dir`, deterministic LC_ALL=C path order. Anything
+# Loads the files checked by archive_preflight in LC_ALL=C path order. Anything
 # that fails is retried next iteration; the loop stops the instant an
 # iteration adds zero new successes (a fixed point — nothing left pending can
 # ever resolve, since resolving would require a file not-yet-loaded that
 # itself isn't stuck, and there is none). Whatever is still pending at that
 # point is fatal: appended to FAILED_FILES with its own last-seen reason.
 load_reducer_set() {
-  local dir="$1" prefix="$2"
+  local f
   local -A why_by_file=()
   local -A out_by_file=()
-  local -a pending=()
-  while IFS= read -r f; do
-    [ -n "$f" ] && pending+=("$f")
-  done < <(cd "$dir" 2>/dev/null && LC_ALL=C ls *.sql 2>/dev/null | LC_ALL=C sort)
+  local -a pending=("${REDUCER_FILES[@]}")
 
   local total=${#pending[@]}
   local loaded=0 iteration=0
-
-  if [ "$total" -eq 0 ]; then
-    # Zero files is never a valid reducer tree — a wrong dir or a broken
-    # glob must not read as a clean load (fail-loud posture).
-    echo "    ✗ no *.sql files found in $dir — refusing a silent empty load" >&2
-    FAILED_FILES+=("${prefix}(none) — no *.sql files found in $dir")
-    return
-  fi
 
   while [ "${#pending[@]}" -gt 0 ]; do
     iteration=$((iteration + 1))
@@ -156,7 +142,7 @@ load_reducer_set() {
     local progressed=0
     for f in "${pending[@]}"; do
       echo "    $f"
-      if apply_reducer "$dir/$f" "${prefix}${f}"; then
+      if apply_reducer "$REDUCERS_ROOT/sql/reducers/$f" "$f"; then
         loaded=$((loaded + 1))
         progressed=1
       else
@@ -176,11 +162,11 @@ load_reducer_set() {
   if [ "${#pending[@]}" -gt 0 ]; then
     echo "    ==> fixed point reached after $iteration iteration(s) — ${#pending[@]} reducer(s) never loaded clean:" >&2
     for f in "${pending[@]}"; do
-      echo "    ✗ ${prefix}${f}: ${why_by_file[$f]}" >&2
+      echo "    ✗ $f: ${why_by_file[$f]}" >&2
       if [ -n "${out_by_file[$f]:-}" ]; then
         printf '%s\n' "${out_by_file[$f]}" | sed 's/^/        /' >&2
       fi
-      FAILED_FILES+=("${prefix}${f} — ${why_by_file[$f]}")
+      FAILED_FILES+=("$f — ${why_by_file[$f]}")
     done
   fi
 
@@ -188,7 +174,7 @@ load_reducer_set() {
 }
 
 # ── ARCHIVE PREFLIGHT (ARCH-007) — pure input validation, zero DB contact ──
-# The fixed-point load below feeds every *.sql in both reducer trees to psql.
+# The fixed-point load below feeds every sql/reducers/*.sql to psql.
 # This preflight enumerates that EXACT selection first and refuses — loudly,
 # naming the offending file — BEFORE the first psql invocation, so an
 # accidentally-redirected loader can never execute archived provenance SQL.
@@ -214,17 +200,17 @@ archive_guard_check_one() {
 }
 
 archive_preflight() {
-  local dir f
-  for dir in \
-    "$REDUCERS_ROOT/sql/reducers" \
-    "$REDUCERS_ROOT/sql/auth/reducers"; do
-    # Same enumeration idiom as load_reducer_set below.
-    # shellcheck disable=SC2012,SC2035
-    while IFS= read -r f; do
-      [ -n "$f" ] || continue
-      archive_guard_check_one "$dir/$f"
-    done < <(cd "$dir" 2>/dev/null && LC_ALL=C ls *.sql 2>/dev/null | LC_ALL=C sort)
+  local LC_ALL=C f
+  REDUCER_FILES=()
+  for f in "$REDUCERS_ROOT/sql/reducers/"*.sql; do
+    [[ -e "$f" || -L "$f" ]] || continue
+    archive_guard_check_one "$f"
+    REDUCER_FILES+=("${f##*/}")
   done
+  if [ "${#REDUCER_FILES[@]}" -eq 0 ]; then
+    echo "    ✗ no *.sql files found in $REDUCERS_ROOT/sql/reducers — refusing a silent empty load" >&2
+    exit 1
+  fi
 }
 
 # Self-test entry: run ONLY the preflight (pure; no psql is ever invoked) and exit.
@@ -234,17 +220,10 @@ if [ "${1:-}" = "--preflight-only" ]; then
   exit 0
 fi
 
-# ── Apply both reducer trees ─────────────────────────────────────────────
-
 archive_preflight # ARCH-007: refuse archived SQL before any psql runs (see above)
 
-echo "==> Reloading mailserver reducers (fixed-point order)..."
-load_reducer_set "$REDUCERS_ROOT/sql/reducers" ""
-
-if [ -d "$REDUCERS_ROOT/sql/auth/reducers" ]; then
-  echo "==> Reloading authserver reducers (fixed-point order)..."
-  load_reducer_set "$REDUCERS_ROOT/sql/auth/reducers" "authserver/"
-fi
+echo "==> Reloading reducers (fixed-point order)..."
+load_reducer_set
 
 # ── Loud, propagated verdict ───────────────────────────────────────────
 if [ ${#RETRIED_NOTES[@]} -gt 0 ]; then

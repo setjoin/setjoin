@@ -121,7 +121,11 @@ send_as, send_on_behalf and full_access admit the exact selected shared mailbox,
 while manage_calendar alone does not. Each request rechecks grants, so revocation
 denies the next range or conditional read before any bytes or 304. Own attachments
 remain readable across the actor's mailboxes even with another account selector,
-as Go does. Normal `/api/blobs` retains its separate owner/HR receipt predicate.
+as Go does. Normal `/api/blobs` accepts an owned mail attachment, an authorized HR
+receipt or an avatar linked through the user's personal address book and
+verified by `blob_uploaded_by`. An upload alone gives no download authority.
+Deduplicated uploads record each additional uploader without a second quota
+charge. Only the linked contact is a GC root for its photo.
 JMAP HTTP upload/download/recovery reuse the same foundation read gate.
 The standard verifier never accepts this narrow token on ordinary routes.
 

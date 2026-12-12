@@ -68,6 +68,20 @@ want_prev="$(printf 'link-protect-v2: link-protect token hmac key' | python3 -c 
 grep -qx "SMTP_LINK_PROTECT_KEY=$want_key" "$SMTP_ENV"
 grep -qx "SMTP_LINK_PROTECT_KEY_PREVIOUS=$want_prev" "$SMTP_ENV"
 grep -qx 'SMTP_LINK_PROTECT_VERSION=3' "$SMTP_ENV"
+render_setjoind_auth_env "$SETJOIND_AUTH_ENV" "$CONFIG_ENV" "$tmp/db-credentials.env"
+grep -qx 'JWT_LINK_PROTECT_TOKEN_VERSION=3' "$SETJOIND_AUTH_ENV"
+grep -qx 'JWT_LINK_PROTECT_TOKEN_PREVIOUS_SECRET=smtp6-previous-canary' "$SETJOIND_AUTH_ENV"
+# A different binding or socket set requires a staged refresh.
+source "$ROOT/deploy/generated/unit-catalog.sh"
+# Re-registering after uninstall --confirm-preserve-data has no live unit set.
+mkdir "$tmp/removed"
+check_reinstall_listeners "$tmp/removed" "$CONFIG_ENV" "$ROOT/deploy/setjoind.service.template"
+cp "$tmp/setjoin-smtp.socket" "$tmp/removed/"
+if check_reinstall_listeners "$tmp/removed" "$CONFIG_ENV" "$ROOT/deploy/setjoind.service.template"; then exit 1; fi
+cp "$tmp"/*.socket "$tmp/removed/"
+if check_reinstall_listeners "$tmp/removed" "$CONFIG_ENV" "$ROOT/deploy/setjoind.service.template"; then exit 1; fi
+check_reinstall_listeners "$tmp" "$CONFIG_ENV" "$ROOT/deploy/setjoind.service.template"
+if GATEWAY_LISTEN=127.0.0.1:28184 check_reinstall_listeners "$tmp" "$CONFIG_ENV" "$ROOT/deploy/setjoind.service.template"; then exit 1; fi
 # A stale smtp.env holding the master secret is replaced, not merged.
 printf 'JWT_SECRET=stale-master\n' > "$SMTP_ENV"
 render_smtp_env "$SMTP_ENV" "$CONFIG_ENV" "$tmp/db-credentials.env"
@@ -88,6 +102,8 @@ grep -qx 'THREAT_RATE_LIMIT_PER_MIN=17' "$SETJOIND_ENV"
 ! grep -q 'OWNER' "$SETJOIND_ENV"
 # An explicit empty address disables that listener and survives a reinstall.
 printf 'SMTP_INBOUND_TLS_ADDR=\n' >> "$CONFIG_ENV"
+if check_reinstall_listeners "$tmp" "$CONFIG_ENV" "$ROOT/deploy/setjoind.service.template"; then exit 1; fi
+test -f "$tmp/setjoin-smtps.socket"
 rm -f "$tmp"/setjoin-smtp*.socket "$tmp/setjoin-submission.socket"
 render_setjoind_unit "$ROOT/deploy/setjoind.service.template" "$tmp/setjoind.service"
 test -s "$tmp/setjoin-smtp.socket"
@@ -96,6 +112,8 @@ test ! -f "$tmp/setjoin-smtps.socket"
 tls_front_preserve_settings "$CONFIG_ENV" > "$tmp/preserved.env"
 grep -qx 'SMTP_INBOUND_TLS_ADDR=' "$tmp/preserved.env"
 grep -qx 'SMTP_FRONT_ENABLED=true' "$tmp/preserved.env"
+grep -qx 'JWT_LINK_PROTECT_TOKEN_VERSION=3' "$tmp/preserved.env"
+grep -qx 'JWT_LINK_PROTECT_TOKEN_PREVIOUS_SECRET=smtp6-previous-canary' "$tmp/preserved.env"
 # Inbound only leaves submission disabled.
 printf 'SMTP_SUBMISSION_ADDR=\n' >> "$CONFIG_ENV"
 mkdir -p "$tmp/inbound"

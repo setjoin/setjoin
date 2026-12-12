@@ -171,6 +171,11 @@
       "rls_scope_column": "mailbox_id",
       "read_contracts": [
         {
+          "consumer": "blobs",
+          "mode": "read_only",
+          "reason": "An avatar download binds the address book to its owner through mailbox_id."
+        },
+        {
           "consumer": "jmap",
           "mode": "read_only",
           "reason": "Addressbook metadata lookup."
@@ -619,6 +624,13 @@
         }
       ]
     },
+    "blob_dedup_uploads": {
+      "owner": "blobs",
+      "security_class": "user_scoped",
+      "rls_posture": "enforced",
+      "rls_scope_column": "user_id",
+      "read_contracts": []
+    },
     "blob_user_charges": {
       "owner": "blobs",
       "security_class": "user_scoped",
@@ -1017,7 +1029,13 @@
       "security_class": "mailbox_scoped",
       "rls_posture": "enforced",
       "rls_scope_column": "addressbook_id -> addressbooks.mailbox_id",
-      "read_contracts": []
+      "read_contracts": [
+        {
+          "consumer": "blobs",
+          "mode": "read_only",
+          "reason": "A personal contact must still refer to the requested avatar."
+        }
+      ]
     },
     "continuity_client_witnesses": {
       "owner": "foundation",

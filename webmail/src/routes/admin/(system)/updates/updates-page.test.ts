@@ -43,6 +43,17 @@ describe('client updates page', () => {
 		expect(await screen.findByText('No devices registered.')).toBeInTheDocument();
 	});
 
+	it('renders the empty client summary when both API distributions are null', async () => {
+		api.fetch.mockImplementation(async (path: string) => path.endsWith('/summary')
+			? response({ total_devices: 0, up_to_date: 0, outdated: 0, critical: 0, by_version: null, by_platform: null })
+			: response({ devices: [], offset: 0, limit: 50 }));
+		await renderAsUser(Page, {}, { isAdmin: true });
+		expect(await screen.findByText('No devices registered.')).toBeInTheDocument();
+		expect(screen.getByText('Total devices')).toBeInTheDocument();
+		expect(screen.queryByText('Version Distribution')).not.toBeInTheDocument();
+		expect(screen.queryByText('Platform Distribution')).not.toBeInTheDocument();
+	});
+
 	it('surfaces load failures', async () => {
 		api.fetch.mockRejectedValue(new Error('offline'));
 		await renderAsUser(Page, {}, { isAdmin: true });

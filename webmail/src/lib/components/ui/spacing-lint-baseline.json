@@ -225,7 +225,6 @@
 		"gap: 8px",
 		"gap: 8px",
 		"gap: 8px",
-		"gap: 8px",
 		"height: 26px",
 		"height: 28px",
 		"inset: 8px",
@@ -1151,10 +1150,8 @@
 	],
 	"lib/components/drive/DriveTree.svelte": [
 		"gap: 0.35rem",
-		"height: 20px",
 		"max-height: 116px",
 		"padding: 0.2rem 0.5rem",
-		"width: 20px",
 		"width: 220px"
 	],
 	"lib/components/drive/FileList.svelte": [
@@ -2562,7 +2559,6 @@
 		"gap: 12px",
 		"gap: 12px",
 		"gap: 12px",
-		"gap: 4px",
 		"gap: 6px",
 		"gap: 8px",
 		"margin-bottom: 12px",

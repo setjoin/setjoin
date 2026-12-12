@@ -113,6 +113,18 @@ describe('InboxStore.loadEmails — standard Email/query path', () => {
 		expect(s.loading).toBe(false);
 	});
 
+	it('keeps Email/query order when Email/get returns a different order or a message has disappeared', async () => {
+		emailQuery.mockResolvedValue({ ids: ['e3', 'e2', 'e1'], total: 4, position: 0 });
+		emailGet.mockResolvedValue([em('e1'), em('e3')]);
+		const store = new InboxStore();
+		store.mailboxes = MAILBOXES;
+		await store.loadEmails();
+
+		expect(store.emails.map(email => email.id)).toEqual(['e3', 'e1']);
+		expect(store.currentPosition).toBe(3);
+		expect(store.hasMore).toBe(true);
+	});
+
 	it('AND-merges a from: search fragment into the query filter', async () => {
 		const s = new InboxStore();
 		s.mailboxes = MAILBOXES;

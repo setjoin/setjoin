@@ -88,6 +88,8 @@
   --text-tertiary: var(--gray-500);
   --text-disabled: var(--gray-400);
   --text-inverse: var(--gray-0);
+  /* Tag-dot avatars need darker ink than gray-950 on light purple. */
+  --avatar-initials: #0A0B10;
   --text-accent: var(--indigo-600);
 
   /* ——— Links ——— */
@@ -205,6 +207,7 @@
   --text-tertiary: #7E8395;
   --text-disabled: #565B6C;
   --text-inverse: #FFFFFF;
+  --avatar-initials: #0A0B10;
   --text-accent: var(--indigo-300);
 
   /* Links */

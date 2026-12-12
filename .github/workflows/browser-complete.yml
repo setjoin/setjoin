@@ -105,18 +105,28 @@ jobs:
 
       - name: Start disposable PostgreSQL 17 and bootstrap E2E DB guard
         env:
+          GHCR_TOKEN: ${{ github.token }}
           PGPASSWORD: mail
           E2E_PGHOST: 127.0.0.1
           E2E_PGPORT: '5432'
           E2E_PGUSER: mail
         run: |
           set -euo pipefail
+          # The frozen schema baseline requires pgTAP, supplied by the lane image.
+          pg_image="$(sed -n 's/^setjoin-lane-pg:17=//p' .github/ci/images.lock)"
+          (
+            export DOCKER_CONFIG
+            DOCKER_CONFIG="$(mktemp -d)"
+            trap 'rm -rf "$DOCKER_CONFIG"' EXIT
+            printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+            docker pull "${pg_image:?missing setjoin-lane-pg:17 pin}"
+          )
           docker run -d --name setjoin-e2e-pg17 \
             -e POSTGRES_USER=mail \
             -e POSTGRES_PASSWORD=mail \
             -e POSTGRES_DB=postgres \
             -p 127.0.0.1:5432:5432 \
-            postgres:17 \
+            "$pg_image" \
             -c fsync=off -c synchronous_commit=off -c full_page_writes=off
           for _ in $(seq 1 60); do
             if pg_isready -h 127.0.0.1 -p 5432 -U mail >/dev/null 2>&1; then

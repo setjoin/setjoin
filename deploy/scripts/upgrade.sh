@@ -227,6 +227,18 @@ check_units() {
     check_setjoind_registration "$1" "$RUNTIME_DIR" || die 'invalid setjoind registration'
 }
 
+# Recreate the file list as well as its checksums, so a missing or added
+# activation marker cannot silently change rollback. The TLS cache journal
+# records a newly created inode separately during publication.
+receipt_manifest() (
+    cd "$1"
+    export LC_ALL=C
+    shopt -s nullglob
+    local entries=(release units/* config/* *.active *.enabled)
+    stat -c '%n %a %u:%g' "${entries[@]}"
+    sha256sum "${entries[@]}"
+)
+
 record_state() {
     local destination="$1" name state rc
     mkdir "$destination/units" "$destination/config"
@@ -253,13 +265,26 @@ record_state() {
         [ -f "$CONFIG_DIR/$name" ] && [ ! -L "$CONFIG_DIR/$name" ] || die "invalid $name"
         cp -p "$CONFIG_DIR/$name" "$destination/config/"
     done
+    if [ "${2:-}" = verify ]; then
+        receipt_manifest "$destination" > "$destination/receipt"
+        return
+    fi
     if [ -d "$cache" ]; then
         printf 'path=%s\nexists=1\n' "$cache" > "$destination/tls-cache.meta"
         stat -c $'mode=%a\nowner=%u:%g\ndevino=%d:%i' "$cache" >> "$destination/tls-cache.meta"
     else
         printf 'path=%s\nexists=0\n' "$cache" > "$destination/tls-cache.meta"
     fi
-    (cd "$destination" && sha256sum release units/* config/* > receipt)
+    if [ -f "$destination/setjoind.service.active" ]; then
+        # Starting the service activates every Wanted socket, regardless
+        # of enablement. An incomplete active set cannot be restored.
+        for name in "${SETJOIN_SOCKETS[@]}"; do
+            if [ -f "$destination/units/$name" ] && [ ! -f "$destination/$name.active" ]; then
+                die "cannot restore active setjoind with inactive $name. Start the socket or stop the service before refresh."
+            fi
+        done
+    fi
+    receipt_manifest "$destination" > "$destination/receipt"
 }
 
 stage_refresh() {
@@ -325,7 +350,7 @@ apply_files() {
 # lifecycle restarts keep sockets open. Never disable a service with Also= here.
 close_listeners() {
     local name
-    for name in "${SETJOIN_SOCKETS[@]}"; do
+    for name in "${SETJOIN_SOCKETS[@]:1}" setjoind.socket; do
         [ -f "$SYSTEMD_DIR/$name" ] || continue
         systemctl stop "$name"
         systemctl disable "$name"
@@ -337,8 +362,30 @@ validate_receipt() {
     local receipt="$1"
     [ -d "$receipt" ] && [ ! -L "$receipt" ] && [ -f "$receipt/receipt" ] || die 'no complete refresh receipt'
     [ "$(cat "$receipt/release")" = "$(readlink -f "$RUNTIME_DIR")" ] || die 'refresh receipt belongs to another release'
-    (cd "$receipt" && sha256sum -c --quiet receipt)
+    receipt_manifest "$receipt" | cmp -s - "$receipt/receipt" || die 'invalid refresh receipt contents or activation state'
     check_units "$receipt/units"
+}
+
+# Restore service enablement first. Its Also= directives can update linked
+# sockets. Reconcile their individual settings only after the service.
+restore_enablement() {
+    local name="$1" actual wanted=disabled
+    [ -f "$PENDING/units/$name" ] || return 0
+    if [ -f "$PENDING/$name.enabled" ]; then wanted=$(cat "$PENDING/$name.enabled"); fi
+    actual=$(systemctl is-enabled "$name") || [ "$actual" = disabled ] || die "cannot read enablement for $name"
+    [ "$actual" != "$wanted" ] || return 0
+    case "$actual" in
+        enabled) systemctl disable "$name";;
+        enabled-runtime) systemctl disable --runtime "$name";;
+        disabled) ;;
+        *) die "unsupported enablement for $name";;
+    esac
+    case "$wanted" in
+        enabled-runtime) systemctl enable --runtime "$name";;
+        enabled) systemctl enable "$name";;
+        disabled) ;;
+        *) die "invalid recorded enablement for $name";;
+    esac
 }
 
 restore() {
@@ -347,17 +394,15 @@ restore() {
     close_listeners
     apply_files "$PENDING"
     restore_tls_cache_meta
+    restore_enablement setjoind.service
     for name in "${SETJOIN_SOCKETS[@]}"; do
-        if [ -f "$PENDING/$name.enabled" ]; then
-            if [ "$(cat "$PENDING/$name.enabled")" = enabled-runtime ]; then
-                systemctl enable --runtime "$name"
-            else
-                systemctl enable "$name"
-            fi
-        fi
+        restore_enablement "$name"
         if [ -f "$PENDING/$name.active" ]; then systemctl start "$name"; fi
     done
     if [ -f "$PENDING/setjoind.service.active" ]; then systemctl start setjoind.service; fi
+    mkdir "$scratch/observed"
+    record_state "$scratch/observed" verify
+    cmp -s "$PENDING/receipt" "$scratch/observed/receipt" || die 'restored configuration or activation state differs from receipt'
     mv -T "$PENDING" "$scratch/restored"
     echo 'Restored previous unified configuration.'
 }

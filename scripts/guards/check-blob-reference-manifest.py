@@ -50,6 +50,9 @@ CANDIDATE_TYPE_RE = re.compile(
 # Tables under blobs_internal that legitimately hold an FK to public.blobs(sha256)
 # without being a live retention root (bookkeeping / GC state / legacy queue).
 BLOBS_INTERNAL_FK_ALLOWED: Set[Tuple[str, str]] = {
+    # Verified dedup uploads cascade with the object, just like quota charges.
+    # sql/tests/jmap_contact_photo.pg proves neither record retains a blob.
+    ("blob_dedup_uploads", "blob_sha256"),
     ("blob_user_charges", "blob_sha256"),
     ("blob_gc_state", "blob_sha256"),
 }

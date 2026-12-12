@@ -1,8 +1,9 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, fireEvent, waitFor } from '@testing-library/svelte/svelte5';
 import ContactsApp from './ContactsApp.svelte';
+import { uploadBlob } from '$lib/jmap/client';
 import { directoryTree } from '$lib/stores/directory';
-import { galResults, isGAL, findDuplicates, merge, selectedAddressBookId } from '$lib/stores/contacts';
+import { contacts, updateContact, deleteContact, galResults, isGAL, findDuplicates, merge, selectedAddressBookId } from '$lib/stores/contacts';
 import type { ContactCard } from '$lib/types/jmap';
 
 function mockStore<T>(initial: T) {
@@ -99,6 +100,96 @@ describe('ContactsApp', () => {
 		await waitFor(() => {
 			expect(container.textContent).toContain('Engineering');
 			expect(container.textContent).not.toContain('Marketing');
+		});
+	});
+
+	describe('contact photo previews', () => {
+		const create = vi.fn();
+		const revoke = vi.fn();
+		beforeEach(() => {
+			localStorage.setItem('directoryMode', 'false');
+			vi.stubGlobal('URL', class extends URL {
+				static createObjectURL = create;
+				static revokeObjectURL = revoke;
+			});
+		});
+		afterEach(() => {
+			vi.unstubAllGlobals();
+			localStorage.removeItem('directoryMode');
+		});
+
+		it.each(['older', { blobId: 'older' }])('keeps a rejected draft open, omits an unchanged photo and closes on retry (%j)', async (avatar) => {
+			contacts.set([{ id: '4', displayName: 'Dara', avatar }]);
+			vi.mocked(updateContact).mockRejectedValueOnce(new Error('Save failed')).mockResolvedValueOnce(undefined);
+			const { getByText, getByRole, findByRole, queryByRole, getByLabelText } = render(ContactsApp);
+			await fireEvent.click(getByText('Dara'));
+			await fireEvent.click(getByRole('button', { name: 'Edit' }));
+			const name = getByLabelText(/Display Name/);
+			await fireEvent.input(name, { target: { value: 'Dara Liu' } });
+			await fireEvent.click(getByRole('button', { name: 'Save' }));
+			const alert = await findByRole('alert');
+			expect(getByRole('dialog')).toContainElement(alert);
+			expect(alert).toHaveTextContent('Save failed');
+			expect(name).toHaveValue('Dara Liu');
+			expect(vi.mocked(updateContact).mock.lastCall?.[1]).not.toHaveProperty('avatar');
+			await fireEvent.click(getByRole('button', { name: 'Save' }));
+			await waitFor(() => expect(queryByRole('dialog')).toBeNull());
+			expect(updateContact).toHaveBeenLastCalledWith('4', expect.objectContaining({ displayName: 'Dara Liu' }));
+			contacts.set([]);
+		});
+
+		it('shows a rejected deletion inside the details dialog', async () => {
+			contacts.set([{ id: '5', displayName: 'Ida' }]);
+			vi.mocked(deleteContact).mockRejectedValueOnce(new Error('Delete failed'));
+			const { getByText, getByRole, findByRole } = render(ContactsApp);
+			await fireEvent.click(getByText('Ida'));
+			await fireEvent.click(getByRole('button', { name: 'Delete' }));
+			const alert = await findByRole('alert');
+			expect(getByRole('dialog')).toContainElement(alert);
+			expect(alert).toHaveTextContent('Delete failed');
+			contacts.set([]);
+		});
+
+		it('previews the selected file locally and releases it when replaced, cancelled or unmounted', async () => {
+			const { getByRole, getByLabelText, findByRole, unmount } = render(ContactsApp);
+			const choose = async (name: string) => {
+				const file = new File([name], name, { type: 'image/png' });
+				create.mockReturnValueOnce(`blob:${name}`);
+				vi.mocked(uploadBlob).mockResolvedValueOnce({ blobId: 'uploaded', size: file.size });
+				await fireEvent.change(getByLabelText('Photo'), { target: { files: [file] } });
+				expect(await findByRole('img', { name: 'preview' })).toHaveAttribute('src', `blob:${name}`);
+				expect(create).toHaveBeenLastCalledWith(file);
+			};
+
+			await fireEvent.click(getByRole('button', { name: 'New contact' }));
+			await choose('first.png');
+			await choose('second.png');
+			expect(revoke).toHaveBeenCalledWith('blob:first.png');
+			await fireEvent.click(getByRole('button', { name: 'Cancel' }));
+			expect(revoke).toHaveBeenCalledWith('blob:second.png');
+			await fireEvent.click(getByRole('button', { name: 'New contact' }));
+			await choose('third.png');
+			unmount();
+			expect(revoke).toHaveBeenCalledWith('blob:third.png');
+			expect(revoke).toHaveBeenCalledTimes(3);
+		});
+
+		it('blocks saving an in-flight upload and discards its result if the dialog was cancelled', async () => {
+			let finish!: (value: { blobId: string; size: number }) => void;
+			const upload = new Promise<{ blobId: string; size: number }>((resolve) => { finish = resolve; });
+			vi.mocked(uploadBlob).mockReturnValueOnce(upload);
+			const { getByRole, getByLabelText, queryByRole } = render(ContactsApp);
+			await fireEvent.click(getByRole('button', { name: 'New contact' }));
+			const file = new File(['test'], 'late.png', { type: 'image/png' });
+			await fireEvent.change(getByLabelText('Photo'), { target: { files: [file] } });
+			expect(getByRole('button', { name: 'Create' })).toBeDisabled();
+			await fireEvent.click(getByRole('button', { name: 'Cancel' }));
+			await fireEvent.click(getByRole('button', { name: 'New contact' }));
+			expect(getByLabelText('Photo')).toBeEnabled();
+			finish({ blobId: 'late', size: file.size });
+			await upload;
+			expect(create).not.toHaveBeenCalled();
+			expect(queryByRole('img', { name: 'preview' })).toBeNull();
 		});
 	});
 

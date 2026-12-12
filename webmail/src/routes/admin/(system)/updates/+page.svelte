@@ -22,7 +22,13 @@
 				adminFetch('/admin/updates/summary'),
 				adminFetch('/admin/updates/devices?limit=50'),
 			]);
-			summary = await sumRes.json();
+			const data = await sumRes.json();
+			// An empty fleet can have null distributions on the initial read.
+			summary = {
+				...data,
+				by_version: data.by_version ?? [],
+				by_platform: data.by_platform ?? [],
+			};
 			const devData = await devRes.json();
 			devices = devData.devices || [];
 		} catch {

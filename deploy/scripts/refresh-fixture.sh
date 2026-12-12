@@ -15,6 +15,9 @@ export FX A S
 mkdir -p "$U" "$C/db-credentials.d" "$I/releases/a/webmail" "$B" "$S/journal"
 ln -s releases/a "$I/current"
 printf '<html>previous</html>\n' >"$I/current/webmail/index.html"
+mkdir -p "$I/current/webmail/_app"
+echo '{"schemaVersion":1,"buildId":"suite","assets":[]}' >"$I/current/webmail/static-representations.v1.json"
+echo '{"version":"suite"}' >"$I/current/webmail/_app/version.json"
 printf '#!/bin/bash\nexit 33\n' >"$I/current/setjoind"
 cat >"$I/current/mailctl" <<'SH'
 #!/usr/bin/env bash
@@ -45,6 +48,7 @@ case "$1" in
   is-enabled) if [ -f "$S/$name.enabled" ]; then cat "$S/$name.enabled"; else echo disabled; exit 1; fi; exit 0;;
 esac
 echo "$*" >> "$A"
+if [ "${IGNORE_AT:-}" = "$*" ]; then exit 0; fi
 if [ "${KILL_AT:-}" = "$*" ]; then
   kill -KILL "$PPID"
   exit 66
@@ -55,7 +59,13 @@ if [ "${FAIL_AT:-}" = "$*" ] && [ ! -f "$S/once" ]; then
 fi
 case "$1" in
   stop) rm -f "$S/$name.active";;
-  start|restart) touch "$S/$name.active";;
+  start|restart)
+    touch "$S/$name.active"
+    if [ "$name" = setjoind.service ]; then
+      while IFS= read -r socket; do
+        touch "$S/$socket.active"
+      done < <(sed -n 's/^\(Wants\|Requires\)=\(setjoin[^ ]*\.socket\)$/\2/p' "$FX/units/setjoind.service")
+    fi;;
   enable) if [[ "$*" = *--runtime* ]]; then echo enabled-runtime; else echo enabled; fi > "$S/$name.enabled";;
   disable) rm -f "$S/$name.enabled";;
   daemon-reload) ;;

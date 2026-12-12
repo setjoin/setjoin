@@ -1,0 +1,48 @@
+-- Task/get resolves other people's labels through the caller's directory.
+BEGIN;
+SELECT plan(8);
+
+SELECT mk_account('task-reader') AS reader, mk_account('task-colleague') AS colleague,
+       mk_account('task-hidden') AS hidden, mk_account('task-disabled') AS disabled \gset
+SELECT user_id AS reader_id FROM mailboxes WHERE id = :reader \gset
+SELECT user_id AS colleague_id, email AS colleague_email FROM mailboxes WHERE id = :colleague \gset
+UPDATE mailboxes SET hidden_from_gal = TRUE WHERE id = :hidden RETURNING user_id AS hidden_id \gset
+UPDATE users SET enabled = FALSE WHERE id = (SELECT user_id FROM mailboxes WHERE id = :disabled)
+  RETURNING id AS disabled_id \gset
+INSERT INTO tasks (mailbox_id, assignee_user_id, title)
+  VALUES (:reader, :colleague_id, 'Assigned') RETURNING id AS assigned_task \gset
+INSERT INTO tasks (mailbox_id, assignee_user_id, title)
+  VALUES (:reader, :hidden_id, 'Hidden') RETURNING id AS hidden_task \gset
+INSERT INTO tasks (mailbox_id, assignee_user_id, title)
+  VALUES (:reader, :disabled_id, 'Disabled') RETURNING id AS disabled_task \gset
+INSERT INTO tasks (mailbox_id, title)
+  VALUES (:reader, 'Unassigned') RETURNING id AS unassigned_task \gset
+INSERT INTO tasks (mailbox_id, assignee_user_id, title)
+  VALUES (:colleague, :reader_id, 'Other mailbox') RETURNING id AS other_task \gset
+
+SET LOCAL ROLE setjoin_app;
+SELECT set_config('app.current_user_id', :reader_id::text, true);
+SELECT set_config('app.current_mailbox_id', :reader::text, true);
+SELECT is((SELECT count(*) FROM users WHERE id = :colleague_id), 0::bigint,
+  'application user has no direct read of a colleague');
+SELECT is(jmap_task_get(:reader, ARRAY[:assigned_task]) #>> '{list,0,assigneeEmail}', :'colleague_email',
+  'explicit lookup includes the directory email');
+SELECT is(jmap_task_get(:reader, ARRAY[:assigned_task]) #>> '{list,0,assigneeName}', 'task-colleague',
+  'explicit lookup includes the directory name');
+SELECT is(jsonb_array_length(jmap_task_get(:reader) -> 'list'), 4, 'personal list preserves task cardinality');
+SELECT ok((jmap_task_get(:reader) -> 'list') @> jsonb_build_array(jsonb_build_object(
+  'id', :assigned_task::text, 'assigneeEmail', :'colleague_email', 'assigneeName', 'task-colleague')),
+  'personal list resolves the same label');
+SELECT ok((jmap_task_get(:reader) -> 'list') @> jsonb_build_array(
+    jsonb_build_object('id', :hidden_task::text, 'assigneeEmail', NULL, 'assigneeName', NULL),
+    jsonb_build_object('id', :disabled_task::text, 'assigneeEmail', NULL, 'assigneeName', NULL)),
+  'directory-hidden and disabled users have no labels');
+SELECT ok((jmap_task_get(:reader, ARRAY[:unassigned_task]) -> 'list') @>
+  '[{"assigneeUserId":null,"assigneeName":null,"assigneeEmail":null}]'::jsonb,
+  'unassigned tasks stay unassigned');
+SELECT is(jmap_task_get(:reader, ARRAY[:other_task]) -> 'list', '[]'::jsonb,
+  'an explicit ID never adds tasks owned by another mailbox');
+
+RESET ROLE;
+SELECT * FROM finish();
+ROLLBACK;

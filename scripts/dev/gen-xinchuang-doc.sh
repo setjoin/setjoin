@@ -66,9 +66,7 @@ export LC_ALL=C
 
 ROOT="${XINCHUANG_ROOT:-$(cd "$(dirname "$0")/../.." && pwd)}"
 XDIR="$ROOT/sql/xinchuang"
-REDUCERS_DIR_OVERRIDE="${XINCHUANG_REDUCERS_DIR+1}"
 REDUCERS_DIR="${XINCHUANG_REDUCERS_DIR:-$ROOT/sql/reducers}"
-AUTH_REDUCERS_DIR="${XINCHUANG_AUTH_REDUCERS_DIR:-$ROOT/sql/auth/reducers}"
 MATRIX_CSV="${XINCHUANG_MATRIX_CSV:-$XDIR/compatibility_matrix.csv}"
 CAPS_CSV="${XINCHUANG_CAPS_CSV:-$XDIR/engine_capabilities.csv}"
 README="${XINCHUANG_README:-$XDIR/README.md}"
@@ -115,11 +113,6 @@ collect_reducer_files() {
   for f in "$REDUCERS_DIR"/*.sql; do
     [ -f "$f" ] && REDUCER_FILES+=("$f")
   done
-  if { [ -z "$REDUCERS_DIR_OVERRIDE" ] || [ -n "${XINCHUANG_AUTH_REDUCERS_DIR:-}" ]; } && [ -d "$AUTH_REDUCERS_DIR" ]; then
-    for f in "$AUTH_REDUCERS_DIR"/*.sql; do
-      [ -f "$f" ] && REDUCER_FILES+=("$f")
-    done
-  fi
 }
 
 extract_universe() {

@@ -93,7 +93,8 @@ run_check() {
   require_literal "$ARCHITECTURE_R2" "src/routes/admin/(system)/features/features.test.ts" 'Architecture R2 registry UI reconciliation gate' || failed=1
   require_literal "$ARCHITECTURE_R2_METRICS" 'node "$METRICS" validate "$aggregate"' 'Architecture R2 local metrics consumer' || failed=1
   require_literal "$TEST_SH" 'bash "$ROOT/scripts/load-test-schema.sh"' 'scripts/test.sh schema reload' || failed=1
-  require_literal "$TEST_SH" 'run-pgtap-evidence.sh" test-results/pgtap/mailserver.tap' 'scripts/test.sh pgTAP evidence' || failed=1
+  require_literal "$TEST_SH" 'run-pgtap-evidence.sh" test-results/pgtap/sql.tap' 'scripts/test.sh pgTAP evidence' || failed=1
+  require_literal "$TEST_SH" '"$ROOT/sql/tests/"*.pg' 'scripts/test.sh complete pgTAP selection' || failed=1
   require_literal "$TEST_SH" 'report-changed-coverage.mjs" --mode enforce' 'scripts/test.sh changed-coverage enforcement' || failed=1
   require_literal "$VERIFY_ALL" 'bash "$ROOT/scripts/test.sh"' 'scripts/verify-all.sh canonical core gate' || failed=1
   require_literal "$VERIFY_ALL" 'bash "$ROOT/scripts/ci/playwright-supported.sh" -- npm run test:e2e' 'scripts/verify-all.sh supported browser runner' || failed=1
@@ -107,8 +108,8 @@ run_check() {
   require_job_literal "$WORKFLOW" 'webmail-tests' 'fetch-depth: 0' 'Webmail merge-base checkout history' || failed=1
   require_literal "$WORKFLOW" 'run: node scripts/ci/report-changed-coverage.mjs --mode enforce' 'Webmail changed-coverage enforcement' || failed=1
   require_job_literal "$LANE_WORKFLOW" 'pgtap' 'bash scripts/ci/run-pgtap-lane.sh scripts/pgtap-known-red.txt' 'server-rust lane pgTAP execution through the known-red runner' || failed=1
-  require_literal "$ROOT/scripts/ci/run-pgtap-lane.sh" 'scripts/ci/run-pgtap-evidence.sh test-results/pgtap/mailserver.tap' 'pgTAP lane runner mailserver evidence' || failed=1
-  require_literal "$ROOT/scripts/ci/run-pgtap-lane.sh" 'scripts/ci/run-pgtap-evidence.sh test-results/pgtap/authserver.tap' 'pgTAP lane runner authserver evidence' || failed=1
+  require_literal "$ROOT/scripts/ci/run-pgtap-lane.sh" 'for suite in sql/tests/*.pg' 'pgTAP lane complete selection' || failed=1
+  require_literal "$ROOT/scripts/ci/run-pgtap-lane.sh" 'scripts/ci/run-pgtap-evidence.sh test-results/pgtap/sql.tap' 'pgTAP lane unified evidence' || failed=1
   require_literal "$ROOT/scripts/ci/run-pgtap-lane.sh" 'STALE known-red pgTAP' 'pgTAP known-red ratchet' || failed=1
   require_literal "$LANE_WORKFLOW" 'needs: [plan, debug, build, roots, pgtap, guards,' 'server-rust lane aggregate gates on pgTAP and guards' || failed=1
   require_literal "$LANE_WORKFLOW" 'shard, queue]' 'server-rust lane aggregate gates on the merge-queue decision (queue appended last)' || failed=1

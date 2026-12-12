@@ -50,4 +50,4 @@ Owns SvelteKit presentation, routes/stores/clients/i18n/tokens; reducers/gateway
 - [5. Work Guidance](DOX.md#5-work-guidance)
   - [Architecture review (2026-06-19) — decisions & deferred candidates](DOX.md#architecture-review-2026-06-19--decisions--deferred-candidates)
 - [6. Verification](DOX.md#6-verification)
-- [7. Child DOX Index](DOX.md#7-child-dox-index)
+- [7. Child DOX Index](DOX.md#7-child-dox-index) — keyboard regions and browser evidence

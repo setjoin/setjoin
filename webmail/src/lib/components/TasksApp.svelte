@@ -1461,7 +1461,7 @@
 		padding: 0.75rem 1rem 0.25rem;
 		font-size: var(--text-xs);
 		font-weight: var(--weight-semibold);
-		color: var(--text-tertiary);
+		color: var(--text-caption);
 		text-transform: uppercase;
 		letter-spacing: 0.05em;
 	}
@@ -1469,7 +1469,7 @@
 	.task-view-empty {
 		padding: 0.25rem 1rem 0.5rem;
 		font-size: var(--text-xs);
-		color: var(--text-tertiary);
+		color: var(--text-caption);
 	}
 
 	.list-color-dot {

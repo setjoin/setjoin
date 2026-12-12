@@ -58,6 +58,7 @@
 <style>
 	.sbitem {
 		display: flex;
+		flex-shrink: 0;
 		align-items: center;
 		gap: var(--space-2);
 		width: 100%;

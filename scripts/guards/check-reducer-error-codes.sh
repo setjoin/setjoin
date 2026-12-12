@@ -6,29 +6,18 @@ set -euo pipefail
 
 ROOT="${ROOT:-$(cd "$(dirname "$0")/../.." && pwd)}"
 REDUCERS="${REDUCERS:-$ROOT/sql/reducers}"
-AUTH_REDUCERS="${AUTH_REDUCERS:-$ROOT/sql/auth/reducers}"
 REGISTRY="${REGISTRY:-$ROOT/docs/reducer-error-codes.md}"
 CONTRACT="${CONTRACT:-$ROOT/server/crates/domains/jmap/src/http/family/reducer_error.rs}"
 
 collect_reducer_files() {
   REDUCER_FILES=()
-  local f primary=0
-  if [ -d "$REDUCERS" ]; then
-    for f in "$REDUCERS"/*.sql; do
-      [ -f "$f" ] && {
-        REDUCER_FILES+=("$f")
-        primary=$((primary + 1))
-      }
-    done
-  fi
-  if [ "$primary" -eq 0 ]; then
+  local f
+  for f in "$REDUCERS"/*.sql; do
+    [ -f "$f" ] && REDUCER_FILES+=("$f")
+  done
+  if [ "${#REDUCER_FILES[@]}" -eq 0 ]; then
     echo "reducer error-code guard: no .sql reducer files found under $REDUCERS" >&2
     return 1
-  fi
-  if { [ "$REDUCERS" = "$ROOT/sql/reducers" ] || [ -n "${AUTH_REDUCERS:-}" ]; } && [ -d "$AUTH_REDUCERS" ]; then
-    for f in "$AUTH_REDUCERS"/*.sql; do
-      [ -f "$f" ] && REDUCER_FILES+=("$f")
-    done
   fi
 }
 
@@ -65,7 +54,6 @@ if [[ "${1:-}" == "--self-test" ]]; then
   tmp="$(mktemp -d)"
   trap 'rm -rf "$tmp"' EXIT
   REDUCERS="$tmp/reducers"
-  AUTH_REDUCERS=""
   REGISTRY="$tmp/registry.md"
   CONTRACT="$tmp/reducer_error.rs"
   mkdir -p "$REDUCERS"
@@ -75,7 +63,7 @@ if [[ "${1:-}" == "--self-test" ]]; then
   [[ "$(missing_from registered_codes)" == "BZ999" ]]
   [[ "$(missing_from classified_codes)" == "BZ999" ]]
   mkdir -p "$tmp/empty-reducers"
-  if REDUCERS="$tmp/empty-reducers" AUTH_REDUCERS="" REGISTRY="$REGISTRY" CONTRACT="$CONTRACT" bash "$0" >/dev/null 2>&1; then
+  if REDUCERS="$tmp/empty-reducers" REGISTRY="$REGISTRY" CONTRACT="$CONTRACT" bash "$0" >/dev/null 2>&1; then
     echo "reducer error-code guard self-test FAILED: empty primary reducers dir was accepted" >&2
     exit 1
   fi

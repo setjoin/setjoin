@@ -94,6 +94,7 @@ class ServerRelease(unittest.TestCase):
                                 )
                             elif name in (
                                 "deploy/scripts/install.sh",
+                                "deploy/scripts/upgrade.sh",
                                 "deploy/setjoind.service.template",
                                 "deploy/setjoind.socket.template",
                             ):
@@ -108,7 +109,9 @@ class ServerRelease(unittest.TestCase):
                         "server/asrbotd",
                     ):
                         self.assertTrue(found[bin_name][1] & 0o111, bin_name)
-                    self.assertIn("deploy/scripts/install.sh", found)
+                    for script in ("deploy/scripts/install.sh", "deploy/scripts/upgrade.sh"):
+                        self.assertIn(script, found)
+                        self.assertTrue(found[script][1] & 0o111, script)
                     self.assertIn("deploy/setjoind.service.template", found)
                     self.assertIn("deploy/setjoind.socket.template", found)
 

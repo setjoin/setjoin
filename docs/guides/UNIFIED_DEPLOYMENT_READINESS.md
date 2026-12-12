@@ -226,11 +226,10 @@ safety control, not permission to bypass the version check.
 
 In a rehearsal container the candidate source may be mounted read-only at
 `/mnt/repo-src`. Build web assets from a writable temporary copy, and run the
-upgrade helper from the first existing location:
-`/opt/setjoin/deploy/scripts/upgrade.sh` for an installed release or
-`/mnt/repo-src/deploy/scripts/upgrade.sh` for this retained-source
-layout. Do not copy a new binary over the running installation before the
-schema step merely because the installed helper is absent.
+upgrade helper from the retained release tree at
+`/mnt/repo-src/deploy/scripts/upgrade.sh`. For an extracted archive, use
+`./deploy/scripts/upgrade.sh` from the matching archive root. Apply the schema
+before activating a new binary.
 
 The gateway must also log `gateway stopped cleanly` during a normal restart.
 A restart that waits for `TimeoutStopSec` indicates an overseer/listener

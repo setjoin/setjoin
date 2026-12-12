@@ -71,6 +71,6 @@ pg_prove -h "$PG_HOST" -p "$PG_PORT" -U "$PG_USER" -d "$SMOKE_DB" \
   "$ROOT/sql/tests/health_check.pg" \
   "$ROOT/sql/tests/rls_policies.pg" \
   "$ROOT/sql/tests/send.pg" \
-  "$ROOT/sql/auth/tests/backup_codes.pg"
+  "$ROOT/sql/tests/backup_codes.pg"
 
 say "POST-UPGRADE SMOKE: ALL GREEN"

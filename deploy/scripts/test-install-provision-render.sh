@@ -55,6 +55,34 @@ trap 'rm -rf "$tmp"' EXIT
 bash -n "$INSTALL"
 bash -n "$UPGRADE"
 
+# Fresh Meet-off installs do not stage a sidecar under the installation
+# root. Generating the backup key must leave the caller's umask intact.
+(
+  BACKUP_SIGNING_KEY_FILE="$tmp/backup-key"
+  INSTALL_DIR="$tmp/fresh-install"
+  info() { :; }
+  sed -n '/^if \[ ! -f "\$BACKUP_SIGNING_KEY_FILE" \]; then$/,/^chmod 600 "\$BACKUP_SIGNING_KEY_FILE"$/p' "$INSTALL" >"$tmp/backup-step"
+  for mask in 022 077; do
+    umask "$mask"
+    before="$(umask)"
+    rm -f "$BACKUP_SIGNING_KEY_FILE"
+    # shellcheck source=/dev/null
+    source "$tmp/backup-step"
+    if [ ! -s "$BACKUP_SIGNING_KEY_FILE" ] || [ "$(umask)" != "$before" ]; then
+      echo 'install provision render: backup key missing or private umask leaked' >&2
+      exit 1
+    fi
+    test "$(stat -c '%a' "$BACKUP_SIGNING_KEY_FILE" 2>/dev/null || stat -f '%Lp' "$BACKUP_SIGNING_KEY_FILE")" = 600
+    # Substitute only the owner and group for the unprivileged runner.
+    grep -Fx 'install -d -o root -g root -m 0755 "$INSTALL_DIR"' "$INSTALL" |
+      sed 's/ -o root -g root//' >"$tmp/root-step"
+    # shellcheck source=/dev/null
+    source "$tmp/root-step"
+    test "$(stat -c '%a' "$INSTALL_DIR" 2>/dev/null || stat -f '%Lp' "$INSTALL_DIR")" = 755
+    chmod 0700 "$INSTALL_DIR"
+  done
+)
+
 # shellcheck source=lib-s3-identity.sh
 source "$S3_LIB"
 
@@ -647,6 +675,17 @@ KEEP_ME=untouched
 CFG
 }
 build_old_layout
+# A fresh preseed must survive interruption after migration and before
+# adoption, without publishing units tied to a nonexistent release.
+prepare_credential_migration "\$MG" "\$MG/cred.d" "\$DB_CREDENTIALS_FILE" "\$CONFIG_ENV" render_runtime_units "\$OWNER" "\$GROUP" "\$GROUP"
+fn_assert_not "preseed migration did not publish a unit" test -e "\$FX/units/setjoind.service"
+fn_assert "preseed leaves retryable layout" check_setjoind_layout "\$FX/units" "\$INSTALL_DIR"
+fn_assert "migration pins credentials at creation" verify_db_credentials_namespace "\$MG" "\$MG/cred.d" "\$DB_CREDENTIALS_FILE" "\$OWNER" "\$GROUP" "\$GROUP"
+prepare_credential_migration "\$MG" "\$MG/cred.d" "\$DB_CREDENTIALS_FILE" "\$CONFIG_ENV" render_runtime_units "\$OWNER" "\$GROUP" "\$GROUP"
+fn_assert_not "retry did not publish a unit" test -e "\$FX/units/setjoind.service"
+build_old_layout
+mkdir -p "\$INSTALL_DIR/releases/a"
+ln -s releases/a "\$INSTALL_DIR/current"
 cp "\$MG/config.env" "\$MG/config.env.original"
 prepare_credential_migration "\$MG" "\$MG/cred.d" "\$DB_CREDENTIALS_FILE" "\$CONFIG_ENV" render_runtime_units "\$OWNER" "\$GROUP" "\$GROUP" \\
   || { echo "migration returned non-zero on the old-layout fixture" >&2; exit 1; }
@@ -719,6 +758,8 @@ renderer_rejects_unassigned_auth_env() {
   local mg2="\$FX/noauth"
   rm -rf "\$mg2"; mkdir -p "\$mg2"
   INSTALL_DIR="\$mg2/opt"
+  mkdir -p "\$INSTALL_DIR/releases/b"
+  ln -s releases/b "\$INSTALL_DIR/current"
   DATA_DIR="\$mg2/var"
   CONFIG_ENV="\$mg2/config.env"
   SETJOIND_AUTH_ENV=""

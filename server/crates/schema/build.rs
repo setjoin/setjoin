@@ -2,10 +2,11 @@ use std::{env, fs, path::PathBuf};
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
-    let dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap())
-        .join("../../../sql/dbschema")
+    let root = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap())
+        .join("../../..")
         .canonicalize()
         .unwrap();
+    let dir = root.join("sql/dbschema");
     println!("cargo:rerun-if-changed={}", dir.display());
     let mut migrations = Vec::new();
     for entry in fs::read_dir(&dir).unwrap() {
@@ -13,6 +14,12 @@ fn main() {
         let name = path.file_name().unwrap().to_str().unwrap();
         if name.starts_with('V') && name.ends_with(".sql") {
             if let Some((version, _)) = name[1..].split_once("__") {
+                // A link into archived SQL must never ship in mailctl.
+                assert!(
+                    path.is_file() && path.canonicalize().is_ok_and(|resolved| resolved == path),
+                    "migration must be a regular file in sql/dbschema: {}",
+                    path.display()
+                );
                 migrations.push((version.parse::<i32>().unwrap(), name.to_owned(), path));
             }
         }

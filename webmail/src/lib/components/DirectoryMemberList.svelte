@@ -150,7 +150,7 @@
 		gap: 0.25rem;
 	}
 	.loading-text, .empty-text {
-		color: var(--text-tertiary);
+		color: var(--text-caption);
 		font-size: var(--text-sm);
 		padding: 1rem;
 	}

@@ -3,6 +3,7 @@
 # It deliberately has no caller-supplied unit or path arguments.
 set -euo pipefail
 
+INSTALL_DIR="${INSTALL_DIR:-/opt/setjoin}"
 SYSTEMCTL_BIN="${SYSTEMCTL_BIN:-systemctl}"
 SYSTEMD_DIR="${SYSTEMD_DIR:-/etc/systemd/system}"
 UPDATER_EXECUTION_CONFIG="${UPDATER_EXECUTION_CONFIG:-/etc/setjoin-updater/execution.json}"
@@ -50,12 +51,18 @@ unit_installed() {
 }
 
 require_base_units() {
-  local unit
-  check_setjoind_layout "$SYSTEMD_DIR" || die "incompatible service registrations"
+  local unit root="$1" runtime=""
+  if [ -n "$root" ]; then
+    runtime="$root/current"
+    [ -L "$runtime" ] || die "immutable current release required"
+    [ ! -e "$root/.refresh-pending" ] && [ ! -L "$root/.refresh-pending" ] ||
+      die "finish the interrupted configuration refresh with upgrade.sh recover"
+  fi
+  check_setjoind_layout "$SYSTEMD_DIR" "$root" || die "incompatible service registration or release"
   for unit in "${SETJOIN_REQUIRED_START_ORDER[@]}"; do
     unit_installed "$unit" || die "required unit $(unit_file "$unit") is missing"
   done
-  check_setjoind_registration "$SYSTEMD_DIR" || die "invalid setjoind registration"
+  check_setjoind_registration "$SYSTEMD_DIR" "$runtime" || die "invalid setjoind registration"
 }
 
 updater_execution_enabled() {
@@ -72,7 +79,7 @@ require_updater_stop_confirmation() {
 
 start_or_restart() {
   local verb="$1" unit
-  require_base_units
+  require_base_units "$INSTALL_DIR"
   if [ "$verb" = restart ]; then
     "$SYSTEMCTL_BIN" stop setjoin-updater
   fi
@@ -89,7 +96,7 @@ start_or_restart() {
 
 stop_all() {
   local unit socket
-  require_base_units
+  require_base_units ""
   for unit in "${SETJOIN_STOP_ORDER[@]}"; do
     if unit_installed "$unit"; then
       # Stopping the required HTTP socket also stops its service. Close the
@@ -106,7 +113,7 @@ stop_all() {
 
 status_all() {
   local unit failed=0
-  require_base_units
+  require_base_units ""
   for unit in "${SETJOIN_ALL_UNITS[@]}"; do
     if unit_installed "$unit"; then
       "$SYSTEMCTL_BIN" is-active "$unit" || failed=1

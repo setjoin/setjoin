@@ -53,7 +53,7 @@ Reports and logs live under `webmail/test-results/browser-complete/`.
 | Calendar          | color/show-as/private, work week/hours, dual timezone, attendee role, counterproposal, reminder, print, ICS/webcal success/failure                                                                                                                                                                                     |
 | Contacts/tasks    | vCard/photo, start date, assignee/recurrence/subtask persistence, email-to-task                                                                                                                                                                                                                                        |
 | Booking           | owner create/edit/reload/delete, numeric and weekly availability options, required questions, live/disabled state, unauthenticated 401 and cross-owner denial, public unknown/disabled parity, slot selection, required-answer UX, honeypot, success, stale-slot 409, confirmation/cancellation/reload, invalid tokens |
-| Drive/Office/guest | secure-original/export/office fallback; Office/History OFF and mixed-toggle states; web/electron choice projection; viewer denial; WOPI info/get/lock/conflict/save/idempotent replay/stale branch; signed history pagination/tamper rejection; provider ready/draining/removed fencing with Drive bytes/history preserved; guest exclusion, member grant/revoke, invite disclosure/lifecycle |
+| Drive/Office/guest | managed-delivery OFF in Admin and the Apps API. Run the pinned Docker install separately with `bash scripts/dev/e2e-office-managed-install.sh`. Only that command proves managed installation. Also covers secure-original/export/office fallback; Office/History OFF and mixed-toggle states; web/electron choice projection; viewer denial; WOPI info/get/lock/conflict/save/idempotent replay/stale branch; signed history pagination/tamper rejection; provider ready/draining/removed fencing with Drive bytes/history preserved; guest exclusion, member grant/revoke, invite disclosure/lifecycle |
 | MAM admin         | real `device_registry` + `mdm_device_state` list wire (platform/name/compliance/last check-in), registry-only fallback, platform/compliance filters, detail projection                                                                                                                                                 |
 | Admin             | Drive switch updates the live Webmail rail and Drive API admission, domain/user sad path, approval CRUD/decisions, policy apply job, LDAP network/redaction, identity/updater durable states                                                                                                                                                                                               |
 | Layout/a11y       | login structure, app routes, tour focus/Escape/replay, EN/ZH × light/dark × 360/768/1024/1440, narrow sheets, `forced-colors: active` high-contrast axe checks (`a11y.spec.ts`), and mocked Design System pattern checks (`design-system-patterns.spec.ts`: compact density/44px touch floor, `forced-colors`, 3-tier collapse + `Drawer`/`Dialog` Escape stack, batch `Table`, `FilterBar`/`FilterDrawer`, `CommandBar`/`SplitButton`) |
@@ -61,8 +61,9 @@ Reports and logs live under `webmail/test-results/browser-complete/`.
 | Network resilience | `network-resilience.spec.ts` (`@user-parallel`): mid-save `internetdisconnected` drop + input preservation + retry/reload persistence, slow-network deferred-Promise duplicate-submit locking (single POST), mid-compose `401` session expiration redirect + same-user `sj-401-draft-recovery` restore + cross-user purge |
 
 `admin-route-matrix.spec.ts` derives its cases from the canonical admin console
-catalog and opens every registered admin route (52 at the current catalog
-version). Each case requires a visible heading, the canonical URL, no unexpected
+catalog and opens every registered admin route. DMARC, MAM, Terms, Drive
+and System require HTTP 200 and rendered data or an explicit empty state.
+Each case requires a visible heading, the canonical URL, no unexpected
 HTTP failure, and no unexpected console error. Default-stack dependencies and
 OFF-gated surfaces are accepted only through an exact endpoint/status/visible-
 state ledger in that spec; a generic 404/503 allow-list is not sufficient. This
@@ -104,6 +105,8 @@ the native-app requirement without device cache controls.
 
 `offline-mail.spec.ts` runs browser-negative checks for absence of native controls.
 Its active sync/draft/drain/relock/conflict journey requires
-`SETJOIN_NATIVE_E2E` and a real native bridge. The aggregate verifier permits
-only that file as an unresolved browser skip; client/mobile release evidence
-must close it.
+`SETJOIN_NATIVE_E2E` and a real native bridge. Client and mobile release
+evidence must cover those native cases. A separate Docker run of
+`bash scripts/dev/e2e-office-managed-install.sh` must cover the managed
+Collabora installer. The browser matrix checks the default-off state and
+accepts only the explicitly listed installer continuation as an external gate.

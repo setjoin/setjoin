@@ -1535,12 +1535,9 @@
 		z-index: 1;
 	}
 
-	:global(.sj-inbox__search-input) {
+	.sj-inbox__search-wrap :global(input.sj-inbox__search-input) {
 		width: 100%;
-	}
-
-	:global(.sj-inbox__search-input input) {
-		padding-left: 30px !important;
+		padding-inline-start: var(--space-8);
 	}
 
 	.sj-inbox__vip-chip {

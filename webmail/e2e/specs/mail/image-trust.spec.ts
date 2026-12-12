@@ -1,5 +1,6 @@
 import { test, expect } from '../../fixtures/test';
-import { loginAsUser, psql, reloadAfterServiceWorkerControl } from '../../helpers';
+import { fileURLToPath } from 'node:url';
+import { loginAsUser, psql, reloadAfterServiceWorkerControl, sandboxedSnapshot } from '../../helpers';
 
 /**
  * Per-sender remote-image trust (WAVE-5 #5, V091 user_image_allow). Full journey:
@@ -10,8 +11,20 @@ import { loginAsUser, psql, reloadAfterServiceWorkerControl } from '../../helper
  * default render mode — see MessageCard's `{#if htmlMode && remoteImagesBlocked}`),
  * so each open explicitly switches to "Show HTML" first.
  */
+// Playwright's registration blocker reads navigator.serviceWorker in
+// every frame, including opaque sandboxed email. Use the real worker here.
+test.use({ serviceWorkers: 'allow' });
+
 test.describe('Remote-image per-sender trust @user', () => {
-  test('banner → always load → survives reload → removable from Settings → banner returns', async ({ page }) => {
+  test('banner → always load → survives reload → removable from Settings → banner returns', async ({ page, allowExpectedErrors }, testInfo) => {
+    if (testInfo.project.use.trace && testInfo.project.use.trace !== 'off') allowExpectedErrors(sandboxedSnapshot);
+    const remoteImage = 'https://example.test/pixel.png';
+    const png = fileURLToPath(new URL('../../fixtures/inline-image.png', import.meta.url));
+    let loads = 0;
+    await page.context().route(remoteImage, (route) => {
+      loads++;
+      return route.fulfill({ path: png, contentType: 'image/png' });
+    });
     const ts = Date.now();
     const sender = `imgtrust-${ts}@partner.test`;
     const subject = `E2E image trust ${ts}`;
@@ -20,7 +33,7 @@ test.describe('Remote-image per-sender trust @user', () => {
       `SELECT deliver('imgtrust-${ts}', '<imgtrust-${ts}@test.local>', '${sender}', 'Img Trust', ` +
       `'alice@test.local', '[]'::jsonb, '[]'::jsonb, '[]'::jsonb, '${subject}', NULL, NULL, ` +
       `'Plain fallback for the image-trust check.', ` +
-      `'<p>Hello</p><img src="https://example.test/pixel.png">', 300, FALSE, now(), ` +
+      `'<p>Hello</p><img src="${remoteImage}">', 300, FALSE, now(), ` +
       `'pass', 'pass', 'pass', 0.0, NULL)`
     );
 
@@ -32,6 +45,7 @@ test.describe('Remote-image per-sender trust @user', () => {
       await page.getByRole('button', { name: new RegExp(subject) }).click();
       await expect(page.getByText(subject, { exact: false }).first()).toBeVisible({ timeout: 10000 });
       await page.getByRole('button', { name: 'Show HTML' }).click();
+      await expect(page.getByTitle('Email HTML content')).toHaveAttribute('sandbox', '');
     }
 
     await openInHTMLMode();
@@ -39,12 +53,14 @@ test.describe('Remote-image per-sender trust @user', () => {
       timeout: 10000,
     });
 
+    expect(loads).toBe(0);
     const addAck = page.waitForResponse(
       (r) => r.url().includes('/api/settings/trusted-senders') && r.request().method() === 'POST',
       { timeout: 10000 }
     );
     await page.getByRole('button', { name: 'Always load images from this sender' }).click();
-    await addAck;
+    expect((await addAck).ok()).toBe(true);
+    await expect.poll(() => loads).toBeGreaterThan(0);
     // The toast text is duplicated (visual + a11y live-region echo) — .first() is enough.
     await expect(page.getByText(`Images from ${sender} will always load`).first()).toBeVisible({
       timeout: 10000,
@@ -54,12 +70,14 @@ test.describe('Remote-image per-sender trust @user', () => {
 
     // Fresh load → a new imageTrust store instance must fetch the server list and
     // auto-allow. Persistence, not the optimistic client state from the click above.
+    const beforeReload = loads;
     page = await reloadAfterServiceWorkerControl(page);
     await openInHTMLMode();
     await expect(page.getByText('Remote images were blocked to protect your privacy.')).not.toBeVisible({
       timeout: 10000,
     });
 
+    await expect.poll(() => loads).toBeGreaterThan(beforeReload);
     // The durable undo surface (design pin: a one-way door otherwise).
     await page.goto('/settings/privacy');
     await expect(page.getByText('Trusted senders', { exact: true })).toBeVisible({ timeout: 15000 });
@@ -72,7 +90,8 @@ test.describe('Remote-image per-sender trust @user', () => {
       { timeout: 10000 }
     );
     await page.getByRole('button', { name: `Remove ${sender}` }).click();
-    await removeAck;
+    expect((await removeAck).ok()).toBe(true);
+    const afterRemoval = loads;
     await expect(page.getByText(sender)).not.toBeVisible({ timeout: 10000 });
 
     // Back in Mail: removal un-trusts the sender again (no reload needed — the
@@ -82,5 +101,6 @@ test.describe('Remote-image per-sender trust @user', () => {
     await expect(page.getByText('Remote images were blocked to protect your privacy.')).toBeVisible({
       timeout: 10000,
     });
+    expect(loads).toBe(afterRemoval);
   });
 });

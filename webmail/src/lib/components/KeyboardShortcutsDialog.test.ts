@@ -22,6 +22,15 @@ describe('KeyboardShortcutsDialog', () => {
 		expect(screen.queryByRole('dialog')).toBeNull();
 	});
 
+	it('makes the read-only shortcuts list reachable for keyboard scrolling', () => {
+		render(KeyboardShortcutsDialog, { open: true });
+		const list = screen.getByRole('region', { name: 'Keyboard shortcuts' });
+		expect(list.tabIndex).toBe(0);
+		list.focus();
+		expect(list).toHaveFocus();
+		expect(list).toContainElement(screen.getByText('Compose new message'));
+	});
+
 	it('renders accessible dialog with Global, Mail, and Meet shortcut sections from registry', () => {
 		render(KeyboardShortcutsDialog, { open: true });
 		const dialog = screen.getByRole('dialog');

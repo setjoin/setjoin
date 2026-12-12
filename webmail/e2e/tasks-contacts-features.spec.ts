@@ -1,13 +1,12 @@
-import { test, expect } from './fixtures/test';
+import { test, expect, type APIRequestContext } from './fixtures/test';
 import { fileURLToPath } from 'node:url';
-import { loginAs, psql } from './helpers';
+import { loginAs, psql, reloadAfterServiceWorkerControl } from './helpers';
 
 /**
- * WAVE-5 tail smoke specs (tasks + contacts). ONE cheap "surface renders /
- * happy action acks" assertion per previously-unspecced feature — assign/
- * recurring/subtasks (tasks) and vCard import (contacts) already have full
- * coverage (tasks-crud.spec.ts, contacts-vcard-import.spec.ts), so they're
- * skipped here. See retired-docs:superpowers/plans/archive/2026-07-03-wave5-tail-program.md (W4).
+ * WAVE-5 tail smoke specs cover task start dates and contact photos.
+ * tasks-crud.spec.ts covers assignment, recurrence and subtasks.
+ * contacts-vcard-import.spec.ts covers vCard import.
+ * See retired-docs:superpowers/plans/archive/2026-07-03-wave5-tail-program.md (W4).
  */
 
 // e2e/fixtures/inline-image.png — reused from inline-image.spec.ts (a tiny real
@@ -46,6 +45,27 @@ test.describe('Tasks features smoke @user-parallel', () => {
 });
 
 test.describe('Contacts features smoke @user-parallel', () => {
+  let created: { accountId: string; id: string } | undefined;
+
+  async function deleteCreatedContact(request: APIRequestContext) {
+    if (!created) return;
+    const { accountId, id } = created;
+    const removed = await request.post('/jmap', {
+      data: {
+        using: ['urn:ietf:params:jmap:core', 'urn:ietf:params:jmap:contacts'],
+        methodCalls: [['ContactCard/set', { accountId, destroy: [id] }, '0']],
+      },
+    });
+    expect(removed.status()).toBe(200);
+    const { methodResponses } = await removed.json();
+    expect(methodResponses[0][0]).toBe('ContactCard/set');
+    // Contact creation returns a string id and deletion returns numeric ids.
+    expect(methodResponses[0][1].destroyed.map(String)).toEqual([id]);
+    created = undefined;
+  }
+
+  test.afterEach(async ({ request }) => deleteCreatedContact(request));
+
   // The seed provisions no addressbook for worker users (same arrangement as
   // contacts-vcard-import.spec.ts).
   test.beforeEach(({ workerUser }) => {
@@ -55,7 +75,7 @@ test.describe('Contacts features smoke @user-parallel', () => {
             AND NOT EXISTS (SELECT 1 FROM addressbooks ab WHERE ab.mailbox_id = m.id)`);
   });
 
-  test('photo: uploading an image renders the avatar preview', async ({ page, workerUser }) => {
+  test('photo: uploading an image renders the avatar preview', async ({ page, request, workerUser }) => {
     await loginAs(page, workerUser.email, workerUser.password);
     // ContactsApp defaults to the Directory tab; "New contact" lives on the
     // personal Contacts tab (same flag contacts-vcard-import.spec.ts sets).
@@ -69,8 +89,71 @@ test.describe('Contacts features smoke @user-parallel', () => {
 
     const uploadAck = page.waitForResponse((r) => /\/api\/blobs\//.test(r.url()) && r.request().method() === 'PUT');
     await dialog.locator('#contact-photo').setInputFiles(INLINE_PNG);
-    await uploadAck;
+    const upload = await uploadAck;
+    expect(upload.ok()).toBe(true);
 
-    await expect(dialog.locator('img.preview')).toBeVisible({ timeout: 10000 });
+    const preview = dialog.locator('img.preview');
+    await expect(preview).toBeVisible({ timeout: 10000 });
+    await expect(preview).toHaveAttribute('src', /^blob:/);
+    await preview.evaluate((img: HTMLImageElement) => img.decode());
+
+    const name = `E2E photo ${Date.now()}`;
+    await dialog.getByLabel('Address Book').selectOption({ label: 'Contacts' });
+    await dialog.getByLabel('Display Name').fill(name);
+    const committed = page.waitForResponse(
+      (res) => res.url().includes('/jmap') && res.request().method() === 'POST' &&
+        (res.request().postData() ?? '').includes('ContactCard/set')
+    );
+    await dialog.getByRole('button', { name: 'Create', exact: true }).click();
+    const response = await committed;
+    expect(response.status()).toBe(200);
+    const { methodResponses } = await response.json();
+    expect(methodResponses[0][0]).toBe('ContactCard/set');
+    const result = methodResponses[0][1];
+    const id = result.created?.k1?.id;
+    expect(id).toMatch(/^\d+$/);
+    expect(result.accountId).toMatch(/^\d+$/);
+    created = { id, accountId: result.accountId };
+    await expect(dialog).toBeHidden({ timeout: 10000 });
+
+    page = await reloadAfterServiceWorkerControl(page);
+    const photo = page.getByRole('img', { name, exact: true });
+    await expect(photo).toBeVisible({ timeout: 15000 });
+    await expect(photo).toHaveAttribute('src', new URL(upload.url()).pathname);
+    await photo.evaluate((img: HTMLImageElement) => img.decode());
+
+    const editor = page.getByRole('dialog', { name: 'Edit contact' });
+    const draft = editor.getByLabel('Display Name');
+    const save = async () => {
+      const ack = page.waitForResponse((res) => res.url().endsWith('/jmap') &&
+        res.request().method() === 'POST' && (res.request().postData() ?? '').includes('ContactCard/set'));
+      await editor.getByRole('button', { name: 'Save', exact: true }).click();
+      const response = await ack;
+      expect(response.status()).toBe(200);
+      const edit = response.request().postDataJSON().methodCalls.find(([method]: [string]) => method === 'ContactCard/set');
+      expect(edit[1].update[id]).not.toHaveProperty('avatar');
+      const { methodResponses } = await response.json();
+      expect(methodResponses[0][0]).toBe('ContactCard/set');
+      return methodResponses[0][1];
+    };
+    const edit = async (current: string, next: string) => {
+      await page.getByText(current, { exact: true }).click();
+      await page.getByRole('dialog').getByRole('button', { name: 'Edit', exact: true }).click();
+      await draft.fill(next);
+    };
+
+    await edit(name, name + ' edited');
+    expect((await save()).updated.map(String)).toEqual([id]);
+    await expect(editor).toBeHidden();
+    await expect(page.getByRole('img', { name: name + ' edited', exact: true })).toHaveAttribute('src', new URL(upload.url()).pathname);
+
+    // Another client removes this card while the draft is open. HTTP still
+    // succeeds, and only the per-item rejection distinguishes this from a save.
+    await edit(name + ' edited', name + ' pending');
+    await deleteCreatedContact(request);
+    expect((await save()).notUpdated[id].type).toBe('notFound');
+    await expect(editor.getByRole('alert')).toContainText('no longer exists');
+    await expect(draft).toHaveValue(name + ' pending');
+    await editor.getByRole('button', { name: 'Cancel' }).click();
   });
 });

@@ -29,7 +29,18 @@
 	// rejection out of onMount/polling (same shape as the retention page).
 	// Each loader writes only its own slot above (never a sibling's).
 	async function loadAll() { await Promise.all([loadLive(), loadFailures(), loadTrend()]); }
-	async function loadLive() { try { const res = await adminFetch('/admin/dmarc/live'); if (res.ok) stats = await res.json(); liveError = ''; } catch (e) { liveError = e instanceof Error ? e.message : 'Failed to load DMARC stats'; } }
+	async function loadLive() {
+		try {
+			const res = await adminFetch('/admin/dmarc/live');
+			if (res.ok) {
+				const live = await res.json();
+				stats = { ...live, byDomain: live.byDomain ?? [] };
+			}
+			liveError = '';
+		} catch (e) {
+			liveError = e instanceof Error ? e.message : 'Failed to load DMARC stats';
+		}
+	}
 	async function loadFailures() { try { const res = await adminFetch('/admin/dmarc/failures?limit=100'); if (res.ok) failures = (await res.json()).failures || []; failuresError = ''; } catch (e) { failuresError = e instanceof Error ? e.message : 'Failed to load DMARC failures'; } }
 	async function loadTrend() { try { const res = await adminFetch('/admin/dmarc/trend'); if (res.ok) trend = (await res.json()).days || []; trendError = ''; } catch (e) { trendError = e instanceof Error ? e.message : 'Failed to load DMARC trend'; } }
 

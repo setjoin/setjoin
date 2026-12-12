@@ -1134,7 +1134,12 @@ wave1_case!(wave2a_email_set_multiphase_and_ownership_gate, |e| {
     // Seed an owned blob (via blob_user_charges for user A) and a foreign blob (user B).
     let own_sha = "a1".repeat(32);
     let foreign_sha = "b2".repeat(32);
-    for (sha, user) in [(&own_sha, e.a.user), (&foreign_sha, e.b.user)] {
+    let duplicate_sha = "c3".repeat(32);
+    for (sha, user) in [
+        (&own_sha, e.a.user),
+        (&foreign_sha, e.b.user),
+        (&duplicate_sha, e.b.user),
+    ] {
         e.owner
             .query_typed(
                 "INSERT INTO blobs(sha256, minio_ref, size_bytes, content_type) \
@@ -1153,7 +1158,20 @@ wave1_case!(wave2a_email_set_multiphase_and_ownership_gate, |e| {
             .unwrap();
     }
 
-    // 1. Create with owned + foreign attachments -> owned succeeds + createdIds, foreign forbidden.
+    // A also uploaded one of B's files. Deduplication leaves the charge
+    // with B while recording A's verified upload separately.
+    let upload = e
+        .owner
+        .query_typed(
+            "SELECT blob_upload_account($1, $2, 'blobs/' || $2, 5, 'text/plain', 60, 0, \
+                'tmp/blob-upload/0123456789abcdef0123456789abcdef')->>'result'",
+            &[(&e.a.user, Type::INT8), (&duplicate_sha, Type::TEXT)],
+        )
+        .await
+        .unwrap();
+    assert_eq!(upload[0].get::<_, String>(0), "dedup");
+
+    // 1. Both personal uploads succeed. The foreign-only attachment is forbidden.
     let audit0 = e.audit_rows(e.a.mailbox).await;
     let create_req = json!({
         "using": ["urn:ietf:params:jmap:mail"],
@@ -1168,6 +1186,12 @@ wave1_case!(wave2a_email_set_multiphase_and_ownership_gate, |e| {
                         "subject": "Owned attach",
                         "bodyValues": { "text": { "value": "hi" } },
                         "attachments": [{ "blobId": own_sha, "type": "text/plain", "size": 5 }]
+                    },
+                    "c_duplicate": {
+                        "mailboxIds": { inbox_tag.clone(): true },
+                        "subject": "Uploaded again",
+                        "bodyValues": { "text": { "value": "hi" } },
+                        "attachments": [{ "blobId": duplicate_sha, "type": "text/plain", "size": 5 }]
                     },
                     "c_foreign": {
                         "mailboxIds": { inbox_tag.clone(): true },
@@ -1188,6 +1212,11 @@ wave1_case!(wave2a_email_set_multiphase_and_ownership_gate, |e| {
     assert!(res["created"]["c_own"]["id"].as_str().is_some(), "{doc}");
     assert_eq!(res["notCreated"]["c_foreign"]["type"], "forbidden", "{doc}");
     assert!(doc["createdIds"]["c_own"].is_string(), "{doc}");
+    assert!(res["created"]["c_duplicate"]["id"].is_string(), "{doc}");
+    assert_eq!(
+        doc["createdIds"]["c_duplicate"], res["created"]["c_duplicate"]["id"],
+        "{doc}"
+    );
     assert_eq!(e.audit_rows(e.a.mailbox).await, audit0 + 1);
 
     // 2. All-stripped create STILL executes jmap_email_set_create("{}") and writes audit row.

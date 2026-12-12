@@ -1,0 +1,70 @@
+-- Signed-in ContactCard writes bind the photo to a verified personal upload.
+BEGIN;
+SELECT plan(21);
+SELECT mk_account('card-avatar') AS m, mk_account('card-dedup') AS n,
+       repeat('be',32) AS photo, repeat('4d',32) AS other \gset
+SELECT user_id AS u FROM mailboxes WHERE id = :m \gset
+SELECT user_id AS v FROM mailboxes WHERE id = :n \gset
+INSERT INTO addressbooks(mailbox_id,name,is_default) VALUES (:m,'A',true),(:n,'B',true);
+
+SELECT blob_upload_account(:u, :'photo', 'blobs/'||:'photo', 83, 'image/png', 60, 0);
+SELECT blob_upload_account(:v, :'other', 'blobs/'||:'other', 94, 'image/jpeg', 60, 0);
+SET LOCAL ROLE setjoin_app;
+SELECT set_config('app.current_user_id', :u::text, true);
+SELECT set_config('app.current_mailbox_id', :m::text, true);
+SELECT jmap_contact_set_create(:m, jsonb_build_object(
+  'a',jsonb_build_object('displayName','My photo','avatar',:'photo','categories',jsonb_build_array('Team')),
+  'b',jsonb_build_object('displayName','No photo','avatar',''),
+  'c',jsonb_build_object('displayName','Unavailable photo','avatar',:'other')
+)) AS created \gset
+SELECT ok(:'created'::jsonb #>> '{created,a,id}' IS NOT NULL, 'create accepts a verified photo');
+SELECT ok(:'created'::jsonb #>> '{created,b,id}' IS NOT NULL, 'empty photo means no avatar');
+SELECT is(:'created'::jsonb #>> '{notCreated,c,type}', 'invalidArguments',
+  'a hash without a personal upload cannot be assigned');
+SELECT (:'created'::jsonb #>> '{created,a,id}')::bigint AS card \gset
+SELECT is(jmap_contact_get(:m,ARRAY[:card]) #>> '{list,0,avatar,blobId}', :'photo', 'avatar survives reload');
+SELECT is(jmap_contact_set_update(:m,jsonb_build_object(:card::text,
+  jsonb_build_object('avatar',:'other','displayName','Rejected edit'))) #>> ARRAY['notUpdated',:card::text,'type'],
+  'invalidArguments','update applies the same ownership rule');
+SELECT is(jmap_contact_get(:m,ARRAY[:card]) #>> '{list,0,displayName}', 'My photo', 'failed edit is atomic');
+SELECT is(jmap_contact_set_update(:m,jsonb_build_object(:card::text,
+  jsonb_build_object('avatar',''))) -> 'updated', jsonb_build_array(:card), 'clear photo');
+SELECT is(jmap_contact_get(:m,ARRAY[:card]) #> '{list,0,avatar}', 'null'::jsonb, 'clearing persists on reload');
+SELECT is(jmap_contact_get(:m,ARRAY[:card]) #> '{list,0,categories}', '["Team"]'::jsonb, 'clearing preserves categories');
+SELECT is(jmap_contact_set_destroy(:m,ARRAY[:card]) -> 'destroyed', jsonb_build_array(:card), 'destroy own card');
+
+RESET ROLE;
+SELECT is(blob_upload_account(:v, :'photo', 'blobs/'||:'photo', 83, 'image/png', 60, 0) ->> 'result',
+  'dedup', 'uploading identical bytes incurs no new charge');
+SELECT is(blob_has_live_reference(:'photo'), false, 'charge and dedup records alone do not pin a blob');
+SET LOCAL ROLE setjoin_app;
+SELECT set_config('app.current_user_id', :v::text, true);
+SELECT set_config('app.current_mailbox_id', :n::text, true);
+SELECT ok(jmap_contact_set_create(:n, jsonb_build_object('d',jsonb_build_object(
+  'displayName','Same bytes','avatar',:'photo'))) #>> '{created,d,id}' IS NOT NULL,
+  'a second verified upload is usable by its uploader');
+SELECT is((SELECT count(*) FROM blob_dedup_uploads WHERE blob_sha256 = :'photo'), 1::bigint,
+  'uploader sees one deduplicated upload');
+SELECT is((SELECT charged_bytes FROM blob_user_usage WHERE user_id = :v), 94::bigint,
+  'dedup leaves the second user charged only for their first upload');
+SELECT set_config('app.current_user_id', :u::text, true);
+SELECT set_config('app.current_mailbox_id', :m::text, true);
+SELECT is((SELECT count(*) FROM blob_dedup_uploads WHERE blob_sha256 = :'photo'), 0::bigint,
+  'the original uploader sees only their own accounting');
+SELECT set_config('app.current_user_id', '', true);
+SELECT set_config('app.current_mailbox_id', '', true);
+SELECT is((SELECT count(*) FROM blob_dedup_uploads), 0::bigint, 'no scope yields no uploads');
+RESET ROLE;
+SELECT ok((SELECT relrowsecurity AND relforcerowsecurity FROM pg_class
+  WHERE oid = 'public.blob_dedup_uploads'::regclass), 'upload ownership has forced row security');
+SELECT is(blob_has_live_reference(:'photo'), true, 'a saved contact pins the photo');
+SELECT ok(EXISTS (SELECT 1 FROM pg_constraint
+  WHERE conrelid = 'public.blob_dedup_uploads'::regclass
+    AND confrelid = 'public.blobs'::regclass AND confdeltype = 'c'),
+  'GC deletion cascades to dedup bookkeeping');
+DELETE FROM mailboxes WHERE id = :n AND user_id = :v;
+DELETE FROM users WHERE id = :v;
+SELECT is((SELECT count(*) FROM blob_dedup_uploads WHERE user_id = :v), 0::bigint,
+  'account deletion clears its dedup bookkeeping');
+SELECT * FROM finish();
+ROLLBACK;

@@ -146,6 +146,17 @@ test.describe("@user Welcome tour responsive visual matrix", () => {
             theme === "dark" ? "dark" : null,
           );
 
+          const search = page.locator('[data-tour="search"]');
+          const icon = search.locator('[aria-hidden="true"]').first();
+          const field = search.getByRole("textbox", { name: "Search mail" });
+          await expect(field).toBeVisible();
+          const iconBox = await icon.boundingBox();
+          expect(iconBox).not.toBeNull();
+          const textStart = await field.evaluate((input) =>
+            input.getBoundingClientRect().left + parseFloat(getComputedStyle(input).paddingLeft),
+          );
+          expect(textStart).toBeGreaterThan(iconBox!.x + iconBox!.width);
+
           for (const [index, step] of STEPS.entries()) {
             await expect(tour(page)).toHaveAttribute("data-tour-step", step);
             await expect(
@@ -163,6 +174,8 @@ test.describe("@user Welcome tour responsive visual matrix", () => {
             );
 
             if (canonical) {
+              // Park the pointer away from the row under the previous Next button.
+              await page.mouse.move(0, 0);
               await expect(page).toHaveScreenshot(
                 `welcome-tour-${width}-${locale}-${theme}-${step}.png`,
                 {

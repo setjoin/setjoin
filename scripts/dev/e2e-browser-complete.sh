@@ -55,6 +55,22 @@ case "${1:-}" in
   *) echo "usage: $0 [--verify-existing]" >&2; exit 2 ;;
 esac
 
+# Keep the browser helpers on the same disposable database as the stack.
+# The stack validates its configured identity before it starts the gateway.
+# Pass libpq the password via its environment, never on the psql command line.
+export PGPASSWORD="${E2E_PGPASSWORD:-mail}"
+export E2E_DB_DSN="user=${E2E_PGUSER:-mail} host=${E2E_PGHOST:-127.0.0.1} port=${E2E_PGPORT:-5432} dbname=${DB_NAME} sslmode=disable"
+
+# A missing report from this run must never inherit a previous success.
+for phase in main user-parallel ca csp onboarding meet verdict; do
+  rm -f -- "$RESULTS/$phase.json"
+done
+failed=0
+record_failure() {
+  echo "complete-browser-e2e: $1 failed" >&2
+  failed=1
+}
+
 stop_stack() {
   if [ -z "$STACK_PID" ]; then return; fi
   kill -TERM "$STACK_PID" 2>/dev/null || true
@@ -74,10 +90,10 @@ start_stack() {
   local mode="$1" log="$RESULTS/stack-${1}.log"
   if [ "$mode" = "meet" ]; then
     E2E_SERVER="$BASE" E2E_GATEWAY_PORT="$GATEWAY_PORT" E2E_DB_NAME="$DB_NAME" \
-      E2E_SKIP_WEBMAIL_BUILD=1 E2E_MEET_LIVE=1 bash "$STACK" >"$log" 2>&1 &
+      E2E_SKIP_WEBMAIL_BUILD=1 E2E_BROWSER_COMPLETE=0 E2E_MEET_LIVE=1 bash "$STACK" >"$log" 2>&1 &
   else
     E2E_SERVER="$BASE" E2E_GATEWAY_PORT="$GATEWAY_PORT" E2E_DB_NAME="$DB_NAME" \
-      E2E_MEET_LIVE=0 bash "$STACK" >"$log" 2>&1 &
+      E2E_BROWSER_COMPLETE=1 E2E_MEET_LIVE=0 bash "$STACK" >"$log" 2>&1 &
   fi
   STACK_PID=$!
   for _ in $(seq 1 240); do
@@ -100,17 +116,19 @@ run_pw() {
 
 echo "==> [browser-complete] ordinary stack + default matrix"
 start_stack ordinary
+# Playwright clears its output directory at startup. Isolate phases so a later
+# run cannot discard an earlier failure trace, screenshot or video.
 E2E_SERVER="$BASE" E2E_CSP_REQUIRE_GATEWAY_HEADER=1 PLAYWRIGHT_JSON_OUTPUT_FILE="$RESULTS/main.json" \
-  run_pw npx playwright test --workers=1 --project=chromium --project=admin-chromium
+  run_pw npx playwright test --output="$RESULTS/artifacts/main" --workers=1 --project=chromium --project=admin-chromium || record_failure main
 
 echo "==> [browser-complete] worker-isolated parallel user matrix"
 E2E_SERVER="$BASE" E2E_CSP_REQUIRE_GATEWAY_HEADER=1 PLAYWRIGHT_JSON_OUTPUT_FILE="$RESULTS/user-parallel.json" \
-  run_pw npx playwright test --workers="${E2E_PARALLEL_WORKERS:-3}" --project=user-parallel
+  run_pw npx playwright test --output="$RESULTS/artifacts/user-parallel" --workers="${E2E_PARALLEL_WORKERS:-3}" --project=user-parallel || record_failure user-parallel
 
 echo "==> [browser-complete] conditional-access/device live matrix"
 E2E_SERVER="$BASE" E2E_CA_LIVE=1 MAILCTL_BIN="$MAILCTL_BIN" \
 PLAYWRIGHT_JSON_OUTPUT_FILE="$RESULTS/ca.json" \
-  run_pw npx playwright test \
+  run_pw npx playwright test --output="$RESULTS/artifacts/ca" \
     e2e/cert-status.spec.ts \
     e2e/conditional-access-quickstart.spec.ts \
     e2e/device-lockdown.spec.ts \
@@ -118,26 +136,27 @@ PLAYWRIGHT_JSON_OUTPUT_FILE="$RESULTS/ca.json" \
     e2e/risk-remediation.spec.ts \
     e2e/signin-activity-enduser.spec.ts \
     e2e/terms-of-use.spec.ts \
-    --project=chromium
+    --project=chromium || record_failure ca
 
 echo "==> [browser-complete] strict static CSP"
 (cd "$WEBMAIL" && \
   E2E_CSP_PORT="$CSP_PORT" E2E_CSP_REQUIRE_GATEWAY_HEADER=0 \
   PLAYWRIGHT_JSON_OUTPUT_FILE="$RESULTS/csp.json" \
-  bash "$ROOT/scripts/ci/playwright-supported.sh" -- npm run test:e2e:csp)
+  bash "$ROOT/scripts/ci/playwright-supported.sh" -- npm run test:e2e:csp) || record_failure csp
 stop_stack
 
 echo "==> [browser-complete] uninitialized first boot"
 PLAYWRIGHT_JSON_OUTPUT_FILE="$RESULTS/onboarding.json" E2E_SKIP_WEBMAIL_BUILD=1 \
-  bash "$ROOT/scripts/dev/e2e-onboarding.sh"
+  bash "$ROOT/scripts/dev/e2e-onboarding.sh" || record_failure onboarding
 
 echo "==> [browser-complete] real LiveKit meeting"
 start_stack meet
 MEET_LIVE_UI=1 MEET_LIVE_UI_BASE="$BASE" \
-MEET_LIVE_UI_DSN="postgres://mail:mail@127.0.0.1:5432/${DB_NAME}?sslmode=disable" \
+MEET_LIVE_UI_DSN="$E2E_DB_DSN" \
 PLAYWRIGHT_JSON_OUTPUT_FILE="$RESULTS/meet.json" \
-  run_pw npx playwright test e2e/meet-live-ui.spec.ts --project=chromium
+  run_pw npx playwright test --output="$RESULTS/artifacts/meet" e2e/meet-live-ui.spec.ts --project=chromium || record_failure meet
 stop_stack
 
-verify_reports
+verify_reports || record_failure evidence
+if (( failed )); then exit 1; fi
 echo "==> [browser-complete] PASS — $RESULTS/verdict.json"

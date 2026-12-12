@@ -55,7 +55,9 @@ check_guide() {
     "root-owned execution config all permit it"
     "installations seed those gates OFF"
     "retired System-page binary-path handler"
-    "sudo /opt/setjoin/deploy/scripts/upgrade.sh"
+    "sudo ./deploy/scripts/upgrade.sh refresh-setjoind-env"
+    "sudo ./deploy/scripts/upgrade.sh status"
+    "sudo ./deploy/scripts/upgrade.sh activate-previous"
   )
 
   for phrase in "${required[@]}"; do

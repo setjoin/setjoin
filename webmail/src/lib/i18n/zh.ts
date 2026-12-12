@@ -101,6 +101,8 @@ const zh: Record<string, string> = {
   "inbox.delete": "删除",
   "inbox.mark_read": "标记已读",
   "inbox.mark_unread": "标记未读",
+  "inbox.row.read": "来自 {sender} 的邮件：{subject}",
+  "inbox.row.unread": "未读，来自 {sender} 的邮件：{subject}",
   "inbox.flag": "标记",
   "inbox.view.starred": "星标",
   "inbox.filter_chip.group": "快速筛选",
@@ -606,6 +608,8 @@ const zh: Record<string, string> = {
   "calendar.scheduling.to": "到",
   "calendar.scheduling.duration": "时长（分钟）",
   "calendar.scheduling.working_hours": "工作时间",
+  "calendar.scheduling.work_start": "工作开始时间",
+  "calendar.scheduling.work_end": "工作结束时间",
   "calendar.scheduling.find": "查找时段",
   "calendar.scheduling.searching": "搜索中...",
   "calendar.scheduling.available": "可用时段 ({n})",
@@ -1407,6 +1411,8 @@ const zh: Record<string, string> = {
   "admin.users.form.role": "角色",
   "admin.users.form.quota": "配额 (MB)",
   "admin.users.form.is_admin": "管理员",
+  "admin.users.account_enabled": "启用 {email} 的账户",
+  "admin.users.local_admin": "{email} 的本地管理员权限",
   "admin.users.form.admin_role": "管理员角色",
   "admin.users.role.super_admin": "超级管理员",
   "admin.users.role.user_admin": "用户管理员",
@@ -1959,6 +1965,11 @@ const zh: Record<string, string> = {
   "admin.system.ha_err_key": "请输入 SSH 私钥或密钥路径。",
   "admin.system.ha_submit": "开始部署",
   "admin.system.ha_deploy_failed": "启动高可用部署失败",
+  "admin.system.network.title": "网络设置",
+  "admin.system.network.listen": "监听地址",
+  "admin.system.network.http_mode": "HTTP 端口模式",
+  "admin.system.network.hint": "此处只读显示已保存的设置或服务器默认值。实际监听配置可能不同。如需修改网络设置，请更新服务器配置。",
+  "admin.system.network.failed": "无法加载网络设置。",
 
   // admin.updates.server
   "admin.updates.server.title": "服务器更新",
@@ -2132,6 +2143,7 @@ const zh: Record<string, string> = {
   "settings.migration.running.title": "迁移进行中",
   "settings.migration.complete.title": "迁移完成",
   "settings.migration.m365.checking": "正在检查配置…",
+  "settings.migration.m365.contact_admin": "请联系管理员启动 Microsoft 365 迁移。",
   "settings.migration.m365.configured":
     "您的管理员已配置 Microsoft 365 迁移。请联系他们开始迁移。",
   "settings.migration.m365.not_configured":

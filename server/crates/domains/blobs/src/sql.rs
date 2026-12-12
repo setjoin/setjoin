@@ -91,6 +91,10 @@ pub const BLOB_OWNED: SqlContract = SqlContract {
          JOIN messages m ON m.id=ma.message_id AND m.received_at=ma.received_at \
          JOIN mailboxes mb ON mb.id=m.mailbox_id \
          WHERE ma.blob_sha256=$1 AND mb.user_id=$2) \
+         OR EXISTS (SELECT 1 FROM contacts c \
+         JOIN addressbooks ab ON ab.id=c.addressbook_id \
+         JOIN mailboxes mb ON mb.id=ab.mailbox_id \
+         WHERE c.avatar_sha256=$1 AND mb.user_id=$2 AND blob_uploaded_by($2,$1)) \
          OR EXISTS (SELECT 1 FROM hr_expense_receipts her \
          JOIN approval_requests ar ON ar.id=her.approval_request_id \
          WHERE her.blob_sha256=$1 AND (ar.requester_user_id=$2 \

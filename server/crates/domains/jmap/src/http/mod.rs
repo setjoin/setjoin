@@ -1649,6 +1649,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn each_family_method_reaches_its_registered_handler() {
+        for method in family::registered() {
+            assert!(
+                matches!(
+                    claim_call(method.name, "{}", "c", None),
+                    Some(Claimed::Family(call)) if call.method.name == method.name
+                ),
+                "{} is shadowed by another classifier",
+                method.name
+            );
+        }
+    }
+
+    #[test]
     fn random_bytes_produces_unique_tokens() {
         let a = random_bytes().expect("getrandom");
         let b = random_bytes().expect("getrandom");

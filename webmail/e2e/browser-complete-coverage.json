@@ -137,6 +137,23 @@
   ],
   "externalGates": [
     {
+      "id": "office-managed-install",
+      "command": "bash scripts/dev/e2e-office-managed-install.sh",
+      "requires": [
+        "E2E_MANAGED_OFFICE=1",
+        "Docker",
+        "Collabora CODE image pinned in config/office-managed-app-v1.json"
+      ],
+      "includedIn": [],
+      "reason": "The installer starts a pinned Collabora runtime on a dedicated Docker host. Ordinary browsers verify the disabled delivery state.",
+      "browserCase": {
+        "file": "office-managed-install.spec.ts",
+        "title": "admin card installs the pinned image through reducer queue and updater runner",
+        "project": "admin-chromium",
+        "skipReason": "set E2E_MANAGED_OFFICE=1 for the real Docker installation lane"
+      }
+    },
+    {
       "id": "link-protect-http",
       "command": "bash scripts/dev/e2e.sh link-protect",
       "requires": ["SAFEBROWSING_API_KEY", "TEST_ADMIN_TOKEN", "TEST_GATEWAY_URL"],

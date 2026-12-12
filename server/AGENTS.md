@@ -2,7 +2,7 @@
 
 ## Purpose
 
-Canonical Rust server workspace for Setjoin (Go-free spec `#25` completed; Go server deleted in `#142`, [ARCH-031](../docs/adr/ARCH-031-go-is-deleted.md), closing the migration phase of [ARCH-028](../docs/adr/ARCH-028-rust-replaces-go-reducers-stay.md)). PL/pgSQL reducers (`sql/reducers/`, `sql/auth/reducers/`) remain business authority; each request has one writer. The [setjoind host](bins/setjoind/DOX.md) composes the HTTP, auth, protocol and worker subsystems. JMAP ignores its retired pilot flags; see the [family contract](crates/domains/jmap/DOX.md).
+Canonical Rust server workspace for Setjoin (Go-free spec `#25` completed; Go server deleted in `#142`, [ARCH-031](../docs/adr/ARCH-031-go-is-deleted.md), closing the migration phase of [ARCH-028](../docs/adr/ARCH-028-rust-replaces-go-reducers-stay.md)). PL/pgSQL reducers (`sql/reducers/`) remain business authority; each request has one writer. The [setjoind host](bins/setjoind/DOX.md) composes the HTTP, auth, protocol and worker subsystems. JMAP ignores its retired pilot flags; see the [family contract](crates/domains/jmap/DOX.md).
 [DOX.md](DOX.md) is the detailed provenance, startup/protocol contract, and qualification reference for the workspace (deployment/installer contracts live in [`deploy/AGENTS.md`](../deploy/AGENTS.md)).
 
 ## Layout and ownership
@@ -12,6 +12,7 @@ Canonical Rust server workspace for Setjoin (Go-free spec `#25` completed; Go se
   - [HTTP wire](crates/http-wire/DOX.md) validates complete, bounded JSON and builds RFC 9457 responses using [Edge](crates/edge-contract/DOX.md) types. Use [strict JSON decoding](crates/contracts/DOX.md#json-documents-760) and [strict UUID parsing](crates/contracts/DOX.md#uuid-identifiers-760). [Transactional reads](crates/pg/DOX.md#complete-query-results-760) must finish before a success response.
   - [HTTP adapters](crates/http-adapters/DOX.md) bind requests to domain interfaces. [Administration](crates/admin-adapters/DOX.md) supplies account, directory and platform handlers. [Workers](crates/worker-adapters/DOX.md) bind leased jobs and worker stores. Keep route order and process lifetime in `bins/setjoind`.
   - `crates/` (foundations `authz`, `contracts`, `http-wire`, `db`, `pg`, `pg-mint`, `schema`, `sql-catalog`, `config-secret`, `boot`, `threat`, `tls`, `push`, `backup`, `workqueue`, `search`, `edge-contract`, `release-format`, `mime`, `spam`, `certificates`, `calendar-format`; `domains/*`; `protocols/*`).
+  - [Schema](crates/schema/DOX.md) embeds the canonical migration catalog for mailctl and setjoind.
   - [Blobs](crates/domains/blobs/DOX.md) owns HTTP, S3, recovery and GC. [Meet](crates/domains/meet/DOX.md) owns HTTP, RTC, LiveKit and reconciliation. The host binds verified identities, worker credentials and supervision.
   - [Conformance](tests/conformance/DOX.md) and `tests/sql-contracts` — HTTP and database assertions and the disposable PostgreSQL verifier (`DOX.md#conformance-harness-contract`).
 - `fuzz/` — standalone libFuzzer parser harness (excluded from main workspace); see [fuzz/README.md](fuzz/README.md).

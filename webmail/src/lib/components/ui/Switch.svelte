@@ -9,6 +9,8 @@
 		checked?: boolean;
 		disabled?: boolean;
 		label?: string;
+		/** Accessible name when the visible context is provided by a table row. */
+		'aria-label'?: string;
 		/** Secondary line under the label (e.g. resource impact). */
 		description?: string;
 		id?: string;
@@ -20,6 +22,7 @@
 		checked = $bindable(false),
 		disabled = false,
 		label,
+		'aria-label': ariaLabel,
 		description,
 		id,
 		class: className = '',
@@ -50,6 +53,7 @@
 		type="checkbox"
 		role="switch"
 		aria-checked={checked}
+		aria-label={ariaLabel}
 		{checked}
 		{disabled}
 		onclick={handleClick}
@@ -140,8 +144,8 @@
 		overflow-wrap: anywhere;
 	}
 	.sj-switch__desc {
-		color: var(--text-tertiary);
-		font-size: var(--text-xs);
+		color: var(--text-caption);
+		font-size: var(--text-sm);
 	}
 
 	@media (forced-colors: active) {

@@ -145,9 +145,13 @@
 	}
 	.chevron,
 	.chevron-placeholder {
-		width: 20px;
-		height: 20px;
 		flex-shrink: 0;
+	}
+	.chevron,
+	.chevron-placeholder,
+	.tree-label {
+		min-width: var(--space-6);
+		min-height: var(--space-6);
 	}
 	.chevron {
 		border: none;
@@ -189,6 +193,15 @@
 		box-shadow: var(--focus-ring);
 	}
 
+	@media (max-width: 767px), (pointer: coarse) {
+		.chevron,
+		.chevron-placeholder,
+		.tree-label {
+			min-width: var(--touch-target-min);
+			min-height: var(--touch-target-min);
+		}
+	}
+
 	@media (max-width: 767px) {
 		.drive-tree {
 			width: 100%;
@@ -196,6 +209,15 @@
 			border-right: 0;
 			border-bottom: 1px solid var(--border-default);
 			flex-shrink: 0;
+		}
+	}
+
+	@media (forced-colors: active) {
+		.tree-row:focus-visible,
+		.chevron:focus-visible,
+		.tree-label:focus-visible {
+			outline: 2px solid Highlight;
+			outline-offset: -2px;
 		}
 	}
 </style>

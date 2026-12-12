@@ -314,10 +314,7 @@ pub const EMAIL_SET_OWNED_BLOBS: SqlContract = SqlContract {
     domain: "jmap",
     sql: "SELECT q.sha \
           FROM unnest($1::text[]) AS q(sha) \
-          WHERE EXISTS ( \
-              SELECT 1 FROM blob_user_charges bc \
-              WHERE bc.blob_sha256 = q.sha AND bc.user_id = $2 \
-          ) OR EXISTS ( \
+          WHERE blob_uploaded_by($2, q.sha) OR EXISTS ( \
               SELECT 1 FROM message_attachments ma \
               JOIN messages m ON m.id = ma.message_id \
               JOIN mailboxes mb ON mb.id = m.mailbox_id \
@@ -1104,8 +1101,7 @@ pub const FAMILY_CONTINUITY_CLIENT_WITNESS_RECORD: SqlContract = SqlContract {
     audit: SqlAuditPosture::Standard,
 };
 
-// JMAP HTTP and family calls. ContactCard/set's three historical missing
-// reducers stay in the schema-negative test until their migration exists.
+// JMAP HTTP and family calls.
 pub const ACCOUNT_PRIMARY_MAILBOX: SqlContract = SqlContract {
     id: "jmap.account.primary_mailbox",
     domain: "jmap",
@@ -1652,10 +1648,10 @@ pub const FAMILY_JMAP_CONTACT_CHANGES: SqlContract = SqlContract {
     audit: SqlAuditPosture::Standard,
 };
 
-pub const FAMILY_JMAP_CONTACTCARD_SET_CREATE: SqlContract = SqlContract {
-    id: "jmap.family.jmap_contactcard_set_create",
+pub const FAMILY_JMAP_CONTACT_SET_CREATE: SqlContract = SqlContract {
+    id: "jmap.family.jmap_contact_set_create",
     domain: "jmap",
-    sql: "SELECT jmap_contactcard_set_create($1,$3::text::jsonb)::text WHERE $2::bigint>0",
+    sql: "SELECT jmap_contact_set_create($1,$3::text::jsonb)::text WHERE $2::bigint>0",
     params: &[Type::INT8, Type::INT8, Type::TEXT],
     columns: &[ColumnSpec::unnamed(Type::TEXT)],
     scope: SqlScope::MailboxReadWrite,
@@ -1663,10 +1659,10 @@ pub const FAMILY_JMAP_CONTACTCARD_SET_CREATE: SqlContract = SqlContract {
     audit: SqlAuditPosture::Standard,
 };
 
-pub const FAMILY_JMAP_CONTACTCARD_SET_UPDATE: SqlContract = SqlContract {
-    id: "jmap.family.jmap_contactcard_set_update",
+pub const FAMILY_JMAP_CONTACT_SET_UPDATE: SqlContract = SqlContract {
+    id: "jmap.family.jmap_contact_set_update",
     domain: "jmap",
-    sql: "SELECT jmap_contactcard_set_update($1,$3::text::jsonb)::text WHERE $2::bigint>0",
+    sql: "SELECT jmap_contact_set_update($1,$3::text::jsonb)::text WHERE $2::bigint>0",
     params: &[Type::INT8, Type::INT8, Type::TEXT],
     columns: &[ColumnSpec::unnamed(Type::TEXT)],
     scope: SqlScope::MailboxReadWrite,
@@ -1674,10 +1670,10 @@ pub const FAMILY_JMAP_CONTACTCARD_SET_UPDATE: SqlContract = SqlContract {
     audit: SqlAuditPosture::Standard,
 };
 
-pub const FAMILY_JMAP_CONTACTCARD_SET_DESTROY: SqlContract = SqlContract {
-    id: "jmap.family.jmap_contactcard_set_destroy",
+pub const FAMILY_JMAP_CONTACT_SET_DESTROY: SqlContract = SqlContract {
+    id: "jmap.family.jmap_contact_set_destroy",
     domain: "jmap",
-    sql: "SELECT jmap_contactcard_set_destroy($1,$3::bigint[])::text WHERE $2::bigint>0",
+    sql: "SELECT jmap_contact_set_destroy($1,$3::bigint[])::text WHERE $2::bigint>0",
     params: &[Type::INT8, Type::INT8, Type::INT8_ARRAY],
     columns: &[ColumnSpec::unnamed(Type::TEXT)],
     scope: SqlScope::MailboxReadWrite,
@@ -2576,6 +2572,9 @@ pub const SQL_CONTRACTS: &[SqlContract] = &[
     FAMILY_JMAP_CONTACT_GET,
     FAMILY_JMAP_CONTACT_QUERY,
     FAMILY_JMAP_CONTACT_CHANGES,
+    FAMILY_JMAP_CONTACT_SET_CREATE,
+    FAMILY_JMAP_CONTACT_SET_UPDATE,
+    FAMILY_JMAP_CONTACT_SET_DESTROY,
     FAMILY_CONTACT_FIND_DUPLICATES,
     FAMILY_CONTACT_MERGE,
     FAMILY_GAL_SEARCH,
@@ -2837,16 +2836,16 @@ pub(crate) const FAMILY_CONTRACTS: &[(&str, &SqlContract)] = &[
     ("FAMILY_JMAP_CONTACT_QUERY", &FAMILY_JMAP_CONTACT_QUERY),
     ("FAMILY_JMAP_CONTACT_CHANGES", &FAMILY_JMAP_CONTACT_CHANGES),
     (
-        "FAMILY_JMAP_CONTACTCARD_SET_CREATE",
-        &FAMILY_JMAP_CONTACTCARD_SET_CREATE,
+        "FAMILY_JMAP_CONTACT_SET_CREATE",
+        &FAMILY_JMAP_CONTACT_SET_CREATE,
     ),
     (
-        "FAMILY_JMAP_CONTACTCARD_SET_UPDATE",
-        &FAMILY_JMAP_CONTACTCARD_SET_UPDATE,
+        "FAMILY_JMAP_CONTACT_SET_UPDATE",
+        &FAMILY_JMAP_CONTACT_SET_UPDATE,
     ),
     (
-        "FAMILY_JMAP_CONTACTCARD_SET_DESTROY",
-        &FAMILY_JMAP_CONTACTCARD_SET_DESTROY,
+        "FAMILY_JMAP_CONTACT_SET_DESTROY",
+        &FAMILY_JMAP_CONTACT_SET_DESTROY,
     ),
     (
         "FAMILY_CONTACT_FIND_DUPLICATES",

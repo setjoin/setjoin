@@ -49,6 +49,7 @@ export interface WebSocketHub {
 	subscribeReconnect(handler: () => void): () => void;
 	subscribeConnectionState(handler: (connected: boolean) => void): () => void;
 	isConnected(): boolean;
+	setSessionReady(ready: boolean): void;
 	setAttachedScopes(scopes: readonly ScopeKey[]): void;
 	handleRawMessage(raw: string): void;
 	disconnect(): void;
@@ -90,6 +91,7 @@ export function createWebSocketHub(options: WebSocketHubOptions = {}): WebSocket
 	const connectionStateListeners = new Set<(connected: boolean) => void>();
 	const attachedScopes = new Map<string, ScopeKey>();
 	let connected = false;
+	let sessionReady = true;
 
 	function ensureOpen(): void {
 		if (browser && !ws && reconnectTimer === null) {
@@ -296,7 +298,7 @@ export function createWebSocketHub(options: WebSocketHubOptions = {}): WebSocket
 	}
 
 	function open(): void {
-		if (!browser || typeof location === 'undefined' || typeof WebSocket === 'undefined') return;
+		if (!sessionReady || !browser || typeof location === 'undefined' || typeof WebSocket === 'undefined') return;
 		if (ws) return;
 		if (reconnectTimer !== null) {
 			clearTimeout(reconnectTimer);
@@ -386,30 +388,47 @@ export function createWebSocketHub(options: WebSocketHubOptions = {}): WebSocket
 		};
 	}
 
-	// disconnect tears the socket down explicitly (e.g. logout) and clears the
-	// registry. Not called on last-unsubscribe — the hub is always-on, not
-	// ref-counted.
-	function disconnect(): void {
+	function stopSocket(): void {
 		if (reconnectTimer !== null) {
 			clearTimeout(reconnectTimer);
 			reconnectTimer = null;
 		}
-		listeners.clear();
-		controlHandlers.clear();
-		atTypeHandlers.clear();
-		reconnectListeners.clear();
-		notifyConnectionState(false);
-		connectionStateListeners.clear();
-		attachedScopes.clear();
-		everOpened = false;
-		backoff.reset();
 		if (ws) {
-			// Clear `ws` before closing so a synchronous `onclose` inside close()
-			// does not schedule a zombie reconnect after explicit teardown.
+			// Clear the reference before a synchronous onclose can schedule a retry.
 			const current = ws;
 			ws = null;
 			current.close();
 		}
+		notifyConnectionState(false);
+	}
+
+	// Subscriptions can mount while JMAP is still loading or requires
+	// remediation. Preserve their scopes and resume only live subscriptions.
+	function setSessionReady(ready: boolean): void {
+		if (sessionReady === ready) return;
+		sessionReady = ready;
+		if (!ready) {
+			stopSocket();
+			return;
+		}
+		if (listeners.size || reconnectListeners.size ||
+			[...controlHandlers.values(), ...atTypeHandlers.values()].some(set => set.size)) {
+			ensureOpen();
+		}
+	}
+
+	// Explicit logout also forgets listeners and scopes. Ordinary unsubscribe
+	// keeps the session socket alive.
+	function disconnect(): void {
+		listeners.clear();
+		controlHandlers.clear();
+		atTypeHandlers.clear();
+		reconnectListeners.clear();
+		stopSocket();
+		connectionStateListeners.clear();
+		attachedScopes.clear();
+		everOpened = false;
+		backoff.reset();
 	}
 
 	return {
@@ -420,6 +439,7 @@ export function createWebSocketHub(options: WebSocketHubOptions = {}): WebSocket
 		subscribeReconnect,
 		subscribeConnectionState,
 		isConnected,
+		setSessionReady,
 		setAttachedScopes,
 		handleRawMessage,
 		disconnect,
@@ -427,6 +447,10 @@ export function createWebSocketHub(options: WebSocketHubOptions = {}): WebSocket
 }
 
 const defaultHub = createWebSocketHub();
+
+export function setPushSessionReady(ready: boolean): void {
+	defaultHub.setSessionReady(ready);
+}
 
 export function subscribeControl(type: string, handler: ControlHandler): () => void {
 	return defaultHub.subscribeControl(type, handler);

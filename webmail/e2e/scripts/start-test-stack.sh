@@ -46,6 +46,11 @@ MAILCTL_BIN="${INSTANCE_DIR}/mailctl"
 UPDATER_BIN="${INSTANCE_DIR}/setjoin-updater"
 LIVEKIT_CONTAINER="setjoin-e2e-livekit-${GATEWAY_PORT}"
 LIVEKIT_MODE="${E2E_MEET_LIVE:-0}"
+if [ "${E2E_BROWSER_COMPLETE:-0}" = "1" ]; then
+    # The ordinary matrix exercises the Meet page with its feature switch
+    # enabled only by the owning test. Guest admission stays off.
+    LIVEKIT_MODE=1
+fi
 GATEWAY_LIVEKIT_API_KEY=""
 GATEWAY_LIVEKIT_API_SECRET=""
 GATEWAY_LIVEKIT_URL=""
@@ -96,8 +101,11 @@ fi
 # After signalling, POLL each port until the OS actually releases it rather than
 # guessing with a fixed sleep — and fail loud if a NON-e2e process squats the port.
 if [ "$LIVEKIT_MODE" = "1" ]; then
-    command -v docker >/dev/null 2>&1 || { echo "ERROR: E2E_MEET_LIVE=1 requires Docker"; exit 1; }
-    docker stop "$LIVEKIT_CONTAINER" >/dev/null 2>&1 || true
+    command -v docker >/dev/null 2>&1 || { echo "ERROR: The complete browser and live Meet stacks require Docker"; exit 1; }
+    if docker container inspect "$LIVEKIT_CONTAINER" >/dev/null 2>&1; then
+        echo "ERROR: LiveKit container name already in use: $LIVEKIT_CONTAINER" >&2
+        exit 1
+    fi
 fi
 
 PORTS=("$GATEWAY_PORT" "$S3_PORT" "$S3_MASTER_PORT" "$S3_VOLUME_PORT" "$S3_FILER_PORT" "$SMTP_INBOUND_PORT" "$SMTP_SUBMISSION_PORT" "$IMAP_PORT")
@@ -173,14 +181,14 @@ WEED_DIR="$(mktemp -d /tmp/e2e-weed.XXXXXX)"
 WEED_PID=""
 AUTH_PID=""
 GW_PID=""
-LIVEKIT_STARTED=0
+LIVEKIT_ID=""
 
 # Install cleanup before starting the first child. LiveKit/Docker or binary
 # build failures must not strand SeaweedFS and poison the next isolated run.
 cleanup() {
     echo "[e2e] Shutting down services..."
-    if [ "$LIVEKIT_STARTED" = "1" ]; then
-        docker stop "$LIVEKIT_CONTAINER" >/dev/null 2>&1 || true
+    if [ -n "$LIVEKIT_ID" ]; then
+        docker stop "$LIVEKIT_ID" >/dev/null 2>&1 || true
     fi
     for pid in "$GW_PID" "$AUTH_PID" "$WEED_PID"; do
         [ -z "$pid" ] || kill "$pid" 2>/dev/null || true
@@ -254,10 +262,22 @@ else
     psql -d "$DB_NAME" -v ON_ERROR_STOP=1 -f "$E2E_DIR/fixtures/seed.sql" >/dev/null
     echo "[e2e] Seed: OK"
 fi
-if [ "$LIVEKIT_MODE" = "1" ]; then
-    psql -d "$DB_NAME" -v ON_ERROR_STOP=1 -q -c \
-        "UPDATE feature_toggles SET enabled=TRUE WHERE key='feature.meet'"
-    echo "[e2e] Meet feature: ON (explicit live-SFU mode)"
+if [ "${E2E_MEET_LIVE:-0}" = "1" ]; then
+    # Only the disposable live-SFU fixture exercises public guest admission.
+    psql -d "$DB_NAME" -v ON_ERROR_STOP=1 -q <<'SQL'
+DO $$
+DECLARE
+    updated integer;
+BEGIN
+    UPDATE feature_toggles SET enabled=TRUE WHERE key IN ('feature.meet', 'meet.guest_access');
+    GET DIAGNOSTICS updated = ROW_COUNT;
+    IF updated <> 2 THEN
+        RAISE EXCEPTION 'Expected both Meet and guest admission fixture switches';
+    END IF;
+END;
+$$;
+SQL
+    echo "[e2e] Meet and guest admission: ON (explicit live-SFU fixture)"
 fi
 # The baseline keeps the default origin readable, while an isolated-port run
 # must issue links/cookies for the browser-visible gateway selected above.
@@ -293,16 +313,15 @@ echo "[e2e] SeaweedFS PID: $WEED_PID"
 
 if [ "$LIVEKIT_MODE" = "1" ]; then
     echo "[e2e] Starting LiveKit SFU on :${LIVEKIT_PORT}..."
-    docker run --rm -d --name "$LIVEKIT_CONTAINER" \
+    LIVEKIT_ID="$(docker run --rm -d --name "$LIVEKIT_CONTAINER" \
         -p "127.0.0.1:${LIVEKIT_PORT}:7880" \
         -p "127.0.0.1:${LIVEKIT_TCP_PORT}:7881" \
         -p "127.0.0.1:${LIVEKIT_RTC_PORT_START}-${LIVEKIT_RTC_PORT_END}:50000-50010/udp" \
         -v "$E2E_DIR/fixtures/livekit.e2e.yaml:/livekit.yaml:ro" \
-        livekit/livekit-server:v1.13.5 --config /livekit.yaml >/dev/null
-    LIVEKIT_STARTED=1
+        livekit/livekit-server:v1.13.5 --config /livekit.yaml)"
     for _ in $(seq 1 60); do
         curl -fsS "http://127.0.0.1:${LIVEKIT_PORT}" >/dev/null 2>&1 && break
-        docker inspect "$LIVEKIT_CONTAINER" >/dev/null 2>&1 || {
+        docker inspect "$LIVEKIT_ID" >/dev/null 2>&1 || {
             echo "ERROR: LiveKit container exited during startup"; exit 1;
         }
         sleep 1
@@ -380,6 +399,9 @@ run_host() {
         export S3_BUCKET="mailblobs"
         export S3_SECURE="false"
         export SETJOIN_CONTROL_SOCKET="$CONTROL_SOCKET"
+        if [ "${E2E_BROWSER_COMPLETE:-0}" = "1" ]; then
+            export RUST_WORKERS_ON=email-address-policy-jobs,migration-runner,calendar-subscription-sync
+        fi
         export GATEWAY_LISTEN="127.0.0.1:${GATEWAY_PORT}"
         export GATEWAY_TRUSTED_PROXIES="127.0.0.1"
         export LISTEN_ADDR=":${GATEWAY_PORT}"

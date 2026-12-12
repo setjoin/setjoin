@@ -17,6 +17,9 @@ vi.mock('$lib/jmap/client', () => ({
 }));
 
 import {
+	createContact,
+	updateContact,
+	deleteContact,
 	duplicates,
 	duplicateContacts,
 	selectedAddressBookId,
@@ -25,6 +28,46 @@ import {
 	reset
 } from './contacts';
 import * as client from '$lib/jmap/client';
+
+describe('contact changes', () => {
+	const respond = (response: unknown) =>
+		vi.mocked(client.contactSet).mockResolvedValueOnce(response as Awaited<ReturnType<typeof client.contactSet>>);
+	const rejected = { type: 'invalidArguments', description: 'avatar unavailable' };
+
+	it('requires a created ID for the submitted key and normalizes numeric IDs', async () => {
+		for (const result of [
+			{}, { created: { k2: { id: '4' } } }, { created: { k1: { id: '' } } },
+			{ created: { k1: { id: '4' } }, notCreated: { k1: rejected } }
+		]) {
+			respond(result);
+			await expect(createContact({ displayName: 'Amy' })).rejects.toThrow();
+		}
+		respond({ created: { k1: { id: 4 } } });
+		await expect(createContact({ displayName: 'Amy' })).resolves.toBe('4');
+	});
+
+	it('keeps an edit pending without an explicit acknowledgement for that contact', async () => {
+		for (const result of [{}, { updated: [5] }, { updated: { '5': null } }, { updated: { '4': false } }]) {
+			respond(result);
+			await expect(updateContact('4', {})).rejects.toThrow();
+		}
+		respond({ notUpdated: { '4': rejected }, updated: [4] });
+		await expect(updateContact('4', {})).rejects.toThrow(/photo/i);
+		for (const updated of [[4], ['4'], { '4': null }, { '4': { etag: 'latest' } }]) {
+			respond({ updated });
+			await expect(updateContact('4', {})).resolves.toBeUndefined();
+		}
+	});
+
+	it('checks the destroyed list and gives a matching rejection precedence', async () => {
+		for (const result of [{}, { destroyed: ['40'] }, { destroyed: [4], notDestroyed: { '4': { type: 'notFound' } } }]) {
+			respond(result);
+			await expect(deleteContact('4')).rejects.toThrow();
+		}
+		respond({ destroyed: [4] });
+		await expect(deleteContact('4')).resolves.toBeUndefined();
+	});
+});
 
 describe('contacts store — find & merge duplicates', () => {
 	beforeEach(() => {

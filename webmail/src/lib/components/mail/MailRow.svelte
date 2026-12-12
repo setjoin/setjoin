@@ -38,7 +38,7 @@
 		onSnooze?: (date: Date) => void;
 		/** Reducer-authored shared-mailbox work state for this thread. */
 		workStatus?: MailWorkStatus;
-		/** Tabindex for the row root (MessageList drives roving tabindex; standalone defaults to 0). */
+		/** Tabindex for opening the message (MessageList owns the roving tab stop). */
 		rowTabIndex?: number;
 	}
 
@@ -82,10 +82,7 @@
 	// Only render the first 2 tags
 	const visibleTags = $derived(tags.slice(0, 2));
 
-	function handleRowClick(e: MouseEvent) {
-		// Don't open when clicking the hover cluster buttons
-		const target = e.target as HTMLElement;
-		if (target.closest('.sj-mailrow__cluster')) return;
+	function handleRowClick() {
 		// Tapping an already-revealed row (swipe tray open) snaps it back instead
 		// of opening the message — matches iOS reveal-buttons behavior.
 		if (revealed) {
@@ -98,7 +95,7 @@
 	function handleKeyDown(e: KeyboardEvent) {
 		if (e.key === 'Enter' || e.key === ' ') {
 			e.preventDefault();
-			onOpen();
+			handleRowClick();
 		}
 	}
 
@@ -265,11 +262,7 @@
 <div
 	class="sj-mailrow"
 	class:sj-mailrow--selected={selected}
-	role="button"
-	tabindex={rowTabIndex}
-	aria-label={`${unread ? 'Unread, ' : ''}message from ${senderName}: ${subject}${timestamp ? `, ${timestamp}` : ''}`}
-	onclick={handleRowClick}
-	onkeydown={handleKeyDown}
+	role="group"
 	onpointerdown={handlePointerDown}
 	onpointermove={handlePointerMove}
 	onpointerup={handlePointerUp}
@@ -354,7 +347,15 @@
 	</div>
 
 	<!-- Line 2: subject (search-highlighted when a snippet is present) -->
-	<div class="sj-mailrow__subject" data-unread={unread ? 'true' : 'false'}>
+	<button
+		type="button"
+		class="sj-mailrow__subject"
+		data-unread={unread ? 'true' : 'false'}
+		tabindex={rowTabIndex}
+		aria-label={t(unread ? 'inbox.row.unread' : 'inbox.row.read', { sender: senderName, subject }) + (timestamp ? `, ${timestamp}` : '')}
+		onclick={handleRowClick}
+		onkeydown={handleKeyDown}
+	>
 		{#if email.searchSubject}
 			<!-- @html is safe: sanitizeSnippet escapes everything, re-allows only <mark> -->
 			<!-- eslint-disable-next-line svelte/no-at-html-tags -->
@@ -362,7 +363,7 @@
 		{:else}
 			{subject}
 		{/if}
-	</div>
+	</button>
 
 	<!-- Line 3: snippet + tag chips + hover cluster -->
 	<div class="sj-mailrow__line3">
@@ -464,7 +465,7 @@
 		background: var(--surface-selected);
 	}
 
-	.sj-mailrow:focus-visible {
+	.sj-mailrow:has(.sj-mailrow__subject:focus-visible) {
 		outline: none;
 		box-shadow: var(--focus-ring);
 	}
@@ -473,6 +474,7 @@
 	   tray sitting behind it. Same background as the row so it fully occludes
 	   the tray when not revealed. */
 	.sj-mailrow__inner {
+		position: relative;
 		display: flex;
 		flex-direction: column;
 		gap: 3px;
@@ -560,6 +562,24 @@
 		font-weight: 600;
 	}
 
+	.sj-mailrow__sender :global(.sj-person-card__trigger) {
+		position: relative;
+		z-index: 1;
+		min-width: var(--space-6);
+		min-height: var(--space-6);
+		max-width: 100%;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		vertical-align: middle;
+	}
+
+	@media (max-width: 767px), (pointer: coarse) {
+		.sj-mailrow__sender :global(.sj-person-card__trigger) {
+			min-width: var(--touch-target-min);
+			min-height: var(--touch-target-min);
+		}
+	}
+
 	.sj-mailrow__time-row {
 		display: flex;
 		align-items: center;
@@ -592,6 +612,13 @@
 
 	/* Line 2 */
 	.sj-mailrow__subject {
+		border: 0;
+		padding: 0;
+		background: transparent;
+		font: inherit;
+		text-align: left;
+		cursor: pointer;
+		min-height: var(--space-6);
 		padding-left: 15px; /* aligns past 7px dot + 8px gap */
 		font-size: var(--text-sm);
 		font-weight: 400;
@@ -603,6 +630,25 @@
 
 	.sj-mailrow__subject[data-unread='true'] {
 		font-weight: 600;
+	}
+
+	/* Stretch the open target across the row. The sender and quick actions
+	   sit above it and are independent keyboard and pointer targets. */
+	.sj-mailrow__subject::after {
+		content: '';
+		position: absolute;
+		inset: calc(-1 * var(--list-item-py)) calc(-1 * var(--space-3));
+	}
+
+	.sj-mailrow__subject:focus-visible {
+		outline: none;
+	}
+
+	@media (forced-colors: active) {
+		.sj-mailrow__subject:focus-visible {
+			outline: 2px solid Highlight;
+			outline-offset: -2px;
+		}
 	}
 
 	/* Line 3 */
@@ -686,6 +732,7 @@
 	/* Hover action cluster */
 	.sj-mailrow__cluster {
 		position: absolute;
+		z-index: 1;
 		right: 8px;
 		bottom: 6px;
 		display: none;

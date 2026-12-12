@@ -113,6 +113,8 @@ const de: Record<string, string> = {
   "inbox.delete": "Löschen",
   "inbox.mark_read": "Als gelesen",
   "inbox.mark_unread": "Als ungelesen",
+  "inbox.row.read": "Nachricht von {sender}: {subject}",
+  "inbox.row.unread": "Ungelesen, Nachricht von {sender}: {subject}",
   "inbox.flag": "Markieren",
   "inbox.view.starred": "Markiert",
   "inbox.filter_chip.group": "Schnellfilter",
@@ -664,6 +666,8 @@ const de: Record<string, string> = {
   "calendar.scheduling.to": "Bis",
   "calendar.scheduling.duration": "Dauer (Min.)",
   "calendar.scheduling.working_hours": "Arbeitszeiten",
+  "calendar.scheduling.work_start": "Beginn der Arbeitszeit",
+  "calendar.scheduling.work_end": "Ende der Arbeitszeit",
   "calendar.scheduling.find": "Zeitfenster suchen",
   "calendar.scheduling.searching": "Suche...",
   "calendar.scheduling.available": "Verfügbare Zeitfenster ({n})",
@@ -1509,6 +1513,8 @@ const de: Record<string, string> = {
   "admin.users.form.role": "Rolle",
   "admin.users.form.quota": "Kontingent (MB)",
   "admin.users.form.is_admin": "Administrator",
+  "admin.users.account_enabled": "Konto für {email} aktiviert",
+  "admin.users.local_admin": "Lokale Administratorrechte für {email}",
   "admin.users.form.admin_role": "Admin-Rolle",
   "admin.users.role.super_admin": "Super-Admin",
   "admin.users.role.user_admin": "Benutzer-Admin",
@@ -2087,6 +2093,11 @@ const de: Record<string, string> = {
   "admin.system.ha_err_key": "Bitte den privaten SSH-Schlüssel oder Pfad eingeben.",
   "admin.system.ha_submit": "Bereitstellung starten",
   "admin.system.ha_deploy_failed": "Start der Hochverfügbarkeits-Bereitstellung fehlgeschlagen",
+  "admin.system.network.title": "Netzwerkeinstellungen",
+  "admin.system.network.listen": "Lauschadresse",
+  "admin.system.network.http_mode": "HTTP-Portmodus",
+  "admin.system.network.hint": "Diese schreibgeschützten Werte zeigen gespeicherte Einstellungen oder Serverstandards. Die aktive Konfiguration kann abweichen. Ändern Sie die Netzwerkeinstellungen in der Serverkonfiguration.",
+  "admin.system.network.failed": "Netzwerkeinstellungen konnten nicht geladen werden.",
 
   // admin.updates.server
   "admin.updates.server.title": "Server-Updates",
@@ -2273,6 +2284,7 @@ const de: Record<string, string> = {
   "settings.migration.running.title": "Migration läuft",
   "settings.migration.complete.title": "Migration abgeschlossen",
   "settings.migration.m365.checking": "Konfiguration wird geprüft…",
+  "settings.migration.m365.contact_admin": "Wenden Sie sich an Ihre IT-Administration, um die Microsoft 365-Migration zu starten.",
   "settings.migration.m365.configured":
     "Ihr Administrator hat die Microsoft 365-Migration konfiguriert. Wenden Sie sich an ihn, um eine Migration zu starten.",
   "settings.migration.m365.not_configured":

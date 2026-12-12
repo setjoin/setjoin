@@ -38,9 +38,13 @@ if base is None:
     print("reducer-upgrade-delivery: PASS (no comparison base)")
     sys.exit(0)
 
-paths = git("diff", "--name-only", "--diff-filter=AM", "--no-renames", "-z", f"{base}...HEAD", "--")
-paths = [os.fsdecode(path) for path in paths.split(b"\0") if path]
-reducers = [path for path in paths if re.fullmatch(r"sql/(?:auth/)?reducers/[^/]+\.sql", path)]
+diff = git("diff", "--name-status", "--diff-filter=ADM", "--no-renames", "-z", f"{base}...HEAD", "--", "sql")
+fields = iter(diff.split(b"\0")[:-1])
+changes = {os.fsdecode(path): status for status, path in zip(fields, fields)}
+paths = [path for path, status in changes.items() if status != b"D"]
+if any(path.startswith("sql/auth/") for path in paths):
+    sys.exit("reducer-upgrade-delivery: the standalone auth SQL tree is retired")
+reducers = [path for path in paths if re.fullmatch(r"sql/reducers/[^/]+\.sql", path)]
 if not reducers:
     print("reducer-upgrade-delivery: PASS (no changed reducer files)")
     sys.exit(0)
@@ -150,7 +154,14 @@ delivered = {
 
 missing = []
 for path in reducers:
-    head_defs = extract_definitions(git("show", f"HEAD:{path}").decode("utf-8"))
+    sql = git("show", f"HEAD:{path}")
+    # #780 is a same-name move from the retired tree. A copy, replacement
+    # or edited body still needs normal upgrade delivery.
+    retired = "sql/auth/reducers/" + os.path.basename(path)
+    if (changes[path] == b"A" and changes.get(retired) == b"D"
+            and git("show", f"{merge_base}:{retired}") == sql):
+        continue
+    head_defs = extract_definitions(sql.decode("utf-8"))
     base_sql = show_optional(merge_base, path)
     base_defs = extract_definitions(base_sql) if base_sql is not None else {}
     changed_sigs = {
@@ -241,6 +252,34 @@ if [[ "${1:-}" == "--self-test" ]]; then
   git -C "$tmp" add -A sql
   commit_fixture 'deliver reducer with matching arity migration'
   check_delivery "$tmp"
+
+  # Unifying SQL changes the path of existing reducers, never their definitions.
+  mkdir -p "$tmp/sql/auth/reducers"
+  old="$tmp/sql/auth/reducers/identity.sql"
+  new="$tmp/sql/reducers/identity.sql"
+  printf '%s\n' 'CREATE FUNCTION identity_fn() RETURNS int LANGUAGE sql AS $$ SELECT 1 $$;' >"$old"
+  git -C "$tmp" add sql
+  commit_fixture 'legacy auth reducer'
+  REDUCER_UPGRADE_BASE="$(git -C "$tmp" rev-parse HEAD)"
+  mv "$old" "$new"
+  git -C "$tmp" add -A sql
+  commit_fixture 'relocate auth reducer verbatim'
+  check_delivery "$tmp"
+  expect_undelivered_identity() {
+    if output="$(check_delivery "$tmp" 2>&1)" || [[ "$output" != *'identity.sql: public.identity_fn/0 needs'* ]]; then
+      echo "reducer-upgrade-delivery self-test: expected missing identity migration for $1: $output" >&2
+      exit 1
+    fi
+  }
+  cp "$new" "$old"
+  git -C "$tmp" add sql
+  commit_fixture 'copy without removing source'
+  expect_undelivered_identity "a copy"
+  rm "$old"
+  printf '%s\n' 'CREATE FUNCTION identity_fn() RETURNS int LANGUAGE sql AS $$ SELECT 2 $$;' >"$new"
+  git -C "$tmp" add -A sql
+  commit_fixture 'relocate auth reducer with an edited body'
+  expect_undelivered_identity "an edited move"
   echo "reducer-upgrade-delivery self-test: PASS"
   exit 0
 fi

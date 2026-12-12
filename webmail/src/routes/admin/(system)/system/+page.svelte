@@ -5,7 +5,7 @@
 	import { adminFetch } from '$lib/admin/client';
 	import { createResponseStatusError, getUnavailableStatus, isUnavailableError } from '$lib/admin/unavailable';
 	import AdminUnavailableState from '$lib/components/admin/AdminUnavailableState.svelte';
-	import { adminPermissions, hasPermission } from '$lib/stores/auth';
+	import { adminConsoles, adminPermissions, hasPermission } from '$lib/stores/auth';
 	import { downloadBlob } from '$lib/utils/downloadBlob';
 	import { Card, Button, Badge, Table, EmptyState, Input, Select, Dialog, showToast } from '$lib/components/ui';
 	import type { TableColumn } from '$lib/components/ui';
@@ -22,9 +22,8 @@
 	let importResult = $state('');
 
 	let listenAddr = $state('');
-	let listenAddrSaving = $state(false);
-	let listenAddrChanged = $state(false);
-	let httpMode = $state('redirect');
+	let httpMode = $state('');
+	let networkError = $state(false);
 
 	let replicaProvider = $state('');
 	let replicaEndpoint = $state('');
@@ -46,6 +45,7 @@
 	let haErrors = $state<{ primary?: string; standby?: string; user?: string; key?: string }>({});
 	let haPoll: ReturnType<typeof setInterval> | null = null;
 
+	const canReadBranding = $derived($adminConsoles.includes('mail'));
 	let brandName = $state('SetJoin');
 	let savedBrandName = $state('SetJoin');
 	let brandLogoUrl = $state('');
@@ -53,10 +53,13 @@
 	let brandSaving = $state(false);
 
 	const unsavedGuard = useUnsavedGuard(
-		() => listenAddrChanged || brandName !== savedBrandName || brandLogoFile !== null
+		() => brandName !== savedBrandName || brandLogoFile !== null
 	);
 
-	onMount(() => { loadAll(); loadBranding(); });
+	onMount(() => { void loadAll(); });
+	$effect(() => {
+		if (canReadBranding) void loadBranding();
+	});
 	onDestroy(() => {
 		haSshKey = '';
 		haErrors = {};
@@ -135,28 +138,34 @@
 		} catch { /* schema_migrations table may not exist yet */ }
 	}
 
-	async function loadConfig() {
+	// The server allows prefix reads, but neither network key is writable.
+	// A missing override is normal. Only an exact key can replace a boot default.
+	async function networkSetting(key: string, fallback: string): Promise<string> {
 		try {
-			const addrRes = await adminFetch('/admin/system/config/get?key=listen.addr');
-			if (addrRes.ok) {
-				const data = await addrRes.json();
-				listenAddr = data.value || ':443';
-			} else if (addrRes.status === 503 && !unavailableError) {
-				unavailableError = createResponseStatusError(addrRes);
-			}
+			const res = await adminFetch(`/admin/system/config?prefix=${encodeURIComponent(key)}`);
+			if (!res.ok) throw createResponseStatusError(res);
+			const settings: { key: string; value: unknown }[] = await res.json();
+			const entry = settings.find((setting) => setting.key === key);
+			return typeof entry?.value === 'string' && entry.value ? entry.value : fallback;
 		} catch (e) {
-			if (getUnavailableStatus(e) === 503 && !unavailableError) unavailableError = e;
+			if (getUnavailableStatus(e) === 404) return fallback;
+			throw e;
 		}
+	}
+
+	async function loadConfig() {
+		networkError = false;
 		try {
-			const modeRes = await adminFetch('/admin/system/config/get?key=http.mode');
-			if (modeRes.ok) {
-				const data = await modeRes.json();
-				httpMode = data.value || 'redirect';
-			} else if (modeRes.status === 503 && !unavailableError) {
-				unavailableError = createResponseStatusError(modeRes);
-			}
+			[listenAddr, httpMode] = await Promise.all([
+				networkSetting('listen.addr', ':80'),
+				networkSetting('http.mode', 'redirect'),
+			]);
 		} catch (e) {
-			if (getUnavailableStatus(e) === 503 && !unavailableError) unavailableError = e;
+			if (getUnavailableStatus(e) === 503) {
+				unavailableError ??= e;
+			} else {
+				networkError = true;
+			}
 		}
 	}
 
@@ -308,32 +317,6 @@
 		}
 	}
 
-	async function saveListenAddr() {
-		listenAddrSaving = true;
-		try {
-			await adminFetch('/admin/system/config/set', {
-				method: 'POST',
-				headers: { 'Content-Type': 'application/json' },
-				body: JSON.stringify({ key: 'listen.addr', value: listenAddr }),
-			});
-			listenAddrChanged = false;
-			await adminFetch('/admin/reload', { method: 'POST' });
-		} catch (e) {
-			console.error('Failed to save listen address', e);
-		} finally {
-			listenAddrSaving = false;
-		}
-	}
-
-	async function saveHTTPMode() {
-		await adminFetch('/admin/system/config/set', {
-			method: 'POST',
-			headers: { 'Content-Type': 'application/json' },
-			body: JSON.stringify({ key: 'http.mode', value: httpMode }),
-		});
-	}
-
-
 	function healthVariant(s: string): 'success' | 'danger' | 'neutral' {
 		if (s === 'ok') return 'success';
 		if (s === 'error') return 'danger';
@@ -345,11 +328,6 @@
 		{ value: 'b2', label: 'Backblaze B2' },
 		{ value: 'oss', label: 'Aliyun OSS' },
 		{ value: 'generic', label: 'Other S3-compatible' },
-	];
-
-	const HTTP_MODE_OPTIONS = [
-		{ value: 'redirect', label: 'Redirect :80 to :443' },
-		{ value: 'serve', label: 'Serve content on :80' },
 	];
 
 	const BACKUP_COLUMNS: TableColumn[] = [
@@ -511,57 +489,55 @@
 		{/snippet}
 	</Card>
 
-	<h2 class="sj-section-head">Network Settings</h2>
+	<h2 class="sj-section-head">{t('admin.system.network.title')}</h2>
 	<Card>
 		{#snippet children()}
-			<div class="sj-form-group">
-				<label class="sj-field-label" for="listen-addr">Listen address</label>
+			{#if networkError}
+				<p role="alert">{t('admin.system.network.failed')}</p>
+				<Button variant="secondary" size="sm" onclick={loadConfig}>{t('common.retry')}</Button>
+			{:else}
 				<div class="sj-input-row">
-					<Input id="listen-addr" type="text" placeholder=":443" value={listenAddr} oninput={(e) => { listenAddr = (e.target as HTMLInputElement).value; listenAddrChanged = true; }} />
-					<Button variant="primary" size="sm" onclick={saveListenAddr} disabled={listenAddrSaving || !hasPermission($adminPermissions, 'system.config')}>
-						{listenAddrSaving ? 'Reloading...' : 'Apply & Reload'}
-					</Button>
+					<Input label={t('admin.system.network.listen')} value={listenAddr} readonly />
+					<Input label={t('admin.system.network.http_mode')} value={httpMode} readonly />
 				</div>
-				<p class="sj-hint">Default: :443. Change triggers graceful reload — zero downtime.</p>
-			</div>
-			<div class="sj-form-group">
-				<Select label="HTTP port mode" options={HTTP_MODE_OPTIONS} value={httpMode} onchange={(e) => { httpMode = (e.target as HTMLSelectElement).value; saveHTTPMode(); }} />
-				<p class="sj-hint">"Redirect" sends :80 visitors to HTTPS. "Serve" delivers content on :80 directly (works standalone or behind nginx/cloudflare/reverse proxy).</p>
-			</div>
+				<p class="sj-hint">{t('admin.system.network.hint')}</p>
+			{/if}
 		{/snippet}
 	</Card>
 
-	<h2 class="sj-section-head">Branding</h2>
-	<Card>
-		{#snippet children()}
-			<div class="sj-form-group">
-				<Input label="Brand name" type="text" placeholder="SetJoin" value={brandName} oninput={(e) => brandName = (e.target as HTMLInputElement).value} />
-				<p class="sj-hint">Displayed on the login page, toolbar, and app launcher.</p>
-			</div>
-			<div class="sj-form-group">
-				<label class="sj-field-label" for="brand-logo">Logo</label>
-				<input class="sj-file-input" id="brand-logo" type="file" accept="image/png,image/svg+xml,image/jpeg"
-					onchange={(e) => brandLogoFile = (e.target as HTMLInputElement).files?.[0] || null} />
-				<p class="sj-hint">PNG, SVG, or JPEG. Recommended 64x64px.</p>
-			</div>
-			{#if brandLogoUrl || brandLogoFile}
+	{#if canReadBranding}
+		<h2 class="sj-section-head">Branding</h2>
+		<Card>
+			{#snippet children()}
 				<div class="sj-form-group">
-					<span class="sj-hint">Preview:</span>
-					<div class="sj-brand-preview">
-						{#if brandLogoFile}
-							<img src={URL.createObjectURL(brandLogoFile)} alt="Logo preview" class="sj-brand-logo" />
-						{:else if brandLogoUrl}
-							<img src={brandLogoUrl} alt="Logo preview" class="sj-brand-logo" />
-						{/if}
-						<span>{brandName}</span>
-					</div>
+					<Input label="Brand name" type="text" placeholder="SetJoin" value={brandName} oninput={(e) => brandName = (e.target as HTMLInputElement).value} />
+					<p class="sj-hint">Displayed on the login page, toolbar, and app launcher.</p>
 				</div>
-			{/if}
-			<Button variant="primary" size="sm" onclick={saveBranding} disabled={brandSaving || !hasPermission($adminPermissions, 'mail.pipeline')}>
-				{brandSaving ? 'Saving...' : 'Save Branding'}
-			</Button>
-		{/snippet}
-	</Card>
+				<div class="sj-form-group">
+					<label class="sj-field-label" for="brand-logo">Logo</label>
+					<input class="sj-file-input" id="brand-logo" type="file" accept="image/png,image/svg+xml,image/jpeg"
+						onchange={(e) => brandLogoFile = (e.target as HTMLInputElement).files?.[0] || null} />
+					<p class="sj-hint">PNG, SVG, or JPEG. Recommended 64x64px.</p>
+				</div>
+				{#if brandLogoUrl || brandLogoFile}
+					<div class="sj-form-group">
+						<span class="sj-hint">Preview:</span>
+						<div class="sj-brand-preview">
+							{#if brandLogoFile}
+								<img src={URL.createObjectURL(brandLogoFile)} alt="Logo preview" class="sj-brand-logo" />
+							{:else if brandLogoUrl}
+								<img src={brandLogoUrl} alt="Logo preview" class="sj-brand-logo" />
+							{/if}
+							<span>{brandName}</span>
+						</div>
+					</div>
+				{/if}
+				<Button variant="primary" size="sm" onclick={saveBranding} disabled={brandSaving || !hasPermission($adminPermissions, 'mail.pipeline')}>
+					{brandSaving ? 'Saving...' : 'Save Branding'}
+				</Button>
+			{/snippet}
+		</Card>
+	{/if}
 
 	<h2 class="sj-section-head">Server updates</h2>
 	<Card>
@@ -741,7 +717,7 @@
 		margin-bottom: 4px;
 	}
 	.sj-input-row { display: flex; gap: 8px; align-items: center; }
-	.sj-input-row :global(.sj-select-wrap) { flex: 1; }
+	.sj-input-row :global(.sj-field) { flex: 1; min-width: 0; }
 	.sj-hint { font-size: var(--text-xs); color: var(--text-tertiary); margin: 4px 0 0; }
 	.sj-file-input { font-size: var(--text-sm); }
 

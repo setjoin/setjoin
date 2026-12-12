@@ -143,6 +143,46 @@ describe('websocket hub', () => {
 		vi.unstubAllGlobals();
 	});
 
+	it('waits for the member session before opening control and data subscriptions', () => {
+		const hub = createWebSocketHub();
+		hub.setSessionReady(false);
+		const email = vi.fn();
+		hub.subscribeControl('offline.wipe', vi.fn());
+		hub.subscribe(['Email'], email);
+		hub.subscribeReconnect(vi.fn());
+		hub.subscribeType('ChatEvent', vi.fn());
+		expect(instances).toHaveLength(0);
+
+		hub.setSessionReady(true);
+		hub.setSessionReady(true);
+		expect(instances).toHaveLength(1);
+		current().onopen?.();
+		expect(lastPushEnable(current()).dataTypes).toContain('Email');
+		current().onmessage?.(stateChange({ Email: '42' }));
+		expect(email).toHaveBeenCalledOnce();
+
+		current().close();
+		hub.setSessionReady(false);
+		vi.runAllTimers();
+		expect(instances).toHaveLength(1);
+		hub.setSessionReady(true);
+		expect(instances).toHaveLength(2);
+		hub.setSessionReady(false);
+		expect(current().readyState).toBe(FakeWebSocket.CLOSED);
+		hub.disconnect();
+		hub.setSessionReady(true);
+		expect(instances).toHaveLength(2);
+	});
+
+	it('does not open a socket for a listener removed while waiting', () => {
+		const hub = createWebSocketHub();
+		hub.setSessionReady(false);
+		const cancel = hub.subscribeControl('offline.wipe', vi.fn());
+		cancel();
+		hub.setSessionReady(true);
+		expect(instances).toHaveLength(0);
+	});
+
 	it('self-arms on first subscribe and fans out to two disjoint-type listeners on the right StateChange', () => {
 		const emailHits: Record<string, unknown>[] = [];
 		const calHits: Record<string, unknown>[] = [];

@@ -1,0 +1,22 @@
+[
+  {
+    "route": "POST /jmap ContactCard/set",
+    "case": "contact-card-set-repeat",
+    "field": "/response/body",
+    "from": "{\"sessionState\":\"0-0-0-0-0-0-0-<timestamp>\",\"methodResponses\":[[\"error\",{\"type\":\"urn:ietf:params:jmap:error:serverFail\",\"status\":500,\"detail\":\"database error\"},\"c1\"]]}\n",
+    "to": "{\"sessionState\":\"0-0-0-0-0-0-0-<timestamp>\",\"methodResponses\":[[\"ContactCard/set\",{\"accountId\":\"<a.mailbox>\",\"created\":{},\"newState\":\"0\",\"notCreated\":{\"k1\":{\"type\":\"invalidArguments\",\"description\":\"no addressbook specified and no default exists\"}},\"oldState\":\"0\"},\"c1\"]]}\n",
+    "reason": "#797 restores the ContactCard reducers. Without an address book the reducer rejects k1 without changing contact state. The live test requires this response and a new receipt on each call.",
+    "reviewer": "Codex W0 contract review for #797",
+    "reviewed": true
+  },
+  {
+    "route": "POST /jmap ContactCard/set",
+    "case": "contact-card-set-repeat",
+    "field": "/repeat/body",
+    "from": "{\"sessionState\":\"0-0-0-0-0-0-0-<timestamp>\",\"methodResponses\":[[\"error\",{\"type\":\"urn:ietf:params:jmap:error:serverFail\",\"status\":500,\"detail\":\"database error\"},\"c1\"]]}\n",
+    "to": "{\"sessionState\":\"0-0-0-0-0-0-0-<timestamp>\",\"methodResponses\":[[\"ContactCard/set\",{\"accountId\":\"<a.mailbox>\",\"created\":{},\"newState\":\"0\",\"notCreated\":{\"k1\":{\"type\":\"invalidArguments\",\"description\":\"no addressbook specified and no default exists\"}},\"oldState\":\"0\"},\"c1\"]]}\n",
+    "reason": "#797 restores the ContactCard reducers. Without an address book the reducer rejects k1 without changing contact state. The live test requires this response and a new receipt on each call.",
+    "reviewer": "Codex W0 contract review for #797",
+    "reviewed": true
+  }
+]

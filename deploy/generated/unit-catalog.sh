@@ -85,6 +85,42 @@ declare -Ar SETJOIN_RENDITION_ARTIFACT_EVIDENCE_REF=(
   ['pdfium:renderer:darwin/arm64']='docs/verification/2026-09-20-meet-renderer-qualification.md'
 )
 
+# Startup requires a matching static representation manifest and build.
+# The server verifies the individual representations when it opens the site.
+check_setjoind_webmail() {
+  python3 - "$1" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+index = root / "index.html"
+manifest = root / "static-representations.v1.json"
+version = root / "_app" / "version.json"
+if root.is_symlink() or version.parent.is_symlink() or any(
+    f.is_symlink() or not f.is_file() or not f.stat().st_size
+    for f in (index, manifest, version)
+):
+    sys.exit("incomplete webmail build")
+try:
+    assets = json.loads(manifest.read_bytes())
+    build = json.loads(version.read_bytes())
+except (OSError, ValueError):
+    sys.exit("unreadable webmail build metadata")
+if not (
+    isinstance(assets, dict)
+    and type(assets.get("schemaVersion")) is int
+    and assets["schemaVersion"] == 1
+    and isinstance(assets.get("buildId"), str)
+    and assets["buildId"]
+    and isinstance(assets.get("assets"), list)
+    and isinstance(build, dict)
+    and build.get("version") == assets["buildId"]
+):
+    sys.exit("static representation manifest does not match the webmail build")
+PY
+}
+
 # Refuse incompatible layouts before touching any file or service. This is
 # shared by the installer, refresh and fixed-scope lifecycle controller.
 check_setjoind_layout() {
@@ -115,8 +151,7 @@ check_setjoind_layout() {
       [ -f "$root/current/setjoind" ] && [ -x "$root/current/setjoind" ] &&
       [ ! -L "$root/current/setjoind" ] && [ -f "$root/current/mailctl" ] &&
       [ -x "$root/current/mailctl" ] && [ ! -L "$root/current/mailctl" ] &&
-      [ ! -L "$root/current/webmail" ] && [ ! -L "$root/current/webmail/index.html" ] &&
-      [ -f "$root/current/webmail/index.html" ] && [ -s "$root/current/webmail/index.html" ] || {
+      check_setjoind_webmail "$root/current/webmail" || {
       echo "incomplete current release at $root" >&2
       return 1
     }

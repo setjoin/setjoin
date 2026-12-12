@@ -50,6 +50,7 @@ import {
 	type ScalabilityMode,
 	type VideoCodec,
 } from 'livekit-client';
+import { SvelteMap } from 'svelte/reactivity';
 import type { MeetCodec } from './codecProbe';
 import { isBlurAvailable, setBlur } from './blur';
 // MEET plan M0: the frozen `t:'presentation'` family contract — validation,
@@ -280,6 +281,13 @@ export class MeetRoom {
 
 	connectionState = $state<MeetConnectionState>('disconnected');
 	participants = $state<RemoteParticipant[]>([]);
+	// Media disconnect and the roster event travel independently. Remember
+	// member labels for this room only, without retaining participant objects.
+	#memberNames = new SvelteMap<string, string>();
+
+	memberName(identity: string): string | undefined {
+		return this.participants.find((p) => p.identity === identity)?.name || this.#memberNames.get(identity);
+	}
 	localMuted = $state(true); // design #11: mic/camera default MUTED
 	localCameraOff = $state(true);
 	screenSharing = $state(false);
@@ -373,6 +381,7 @@ export class MeetRoom {
 				this.connectionState = 'disconnected';
 				this.disconnectReason = reason != null ? String(reason) : null;
 				this.participants = [];
+				this.#memberNames.clear();
 			})
 			.on(RoomEvent.ParticipantConnected, () => this.#syncParticipants())
 			.on(RoomEvent.ParticipantDisconnected, () => this.#syncParticipants())
@@ -401,6 +410,9 @@ export class MeetRoom {
 		this.participants = Array.from(this.room.remoteParticipants.values()).filter(
 			(p) => !p.identity.startsWith('cc:'),
 		);
+		for (const p of this.participants) {
+			if (p.identity.startsWith('u:') && p.name) this.#memberNames.set(p.identity, p.name);
+		}
 	}
 
 	#handleData(payload: Uint8Array, participant?: RemoteParticipant): void {
@@ -599,6 +611,7 @@ export class MeetRoom {
 	#teardownRoom(): Promise<void> {
 		for (const timer of this.#reactionTimers.values()) clearTimeout(timer);
 		this.#reactionTimers.clear();
+		this.#memberNames.clear();
 		return this.room.disconnect();
 	}
 

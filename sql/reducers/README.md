@@ -104,6 +104,7 @@ All business logic for the mail server lives in these PostgreSQL stored procedur
 
 | Function | File | Purpose | Key Parameters | Notifies/State Bumps |
 |----------|------|---------|----------------|----------------------|
+| `blob_uploaded_by` | blob_upload_account.sql | Check a verified upload against the caller's original charge or dedup record. Both are bookkeeping and cascade on blob deletion. Email/set also accepts a verified upload. Avatar reads additionally require an owned live reference. | p_user_id, p_blob_sha256 | Read only |
 | `blob_upload_account` | blob_upload_account.sql | User-scoped blob upload accounting — the reducer-authoritative admission+charge+GC-reactivation transition. Called by the blob gateway AFTER hash-verified streaming to `tmp/blob-upload/*`, BEFORE the temp→canonical promote. ONE transaction lands: content-addressed `blobs` INSERT (a sha256 conflict is a DEDUP — no new bytes, nothing charged), the measured-byte charge to the uploading user (`blob_user_charges` → `blob_user_usage`, V235 ref triggers; measured from the streamed body so chunked uploads pay real bytes), the quota bound (`blob_user_usage` read `FOR UPDATE` serializes simultaneous uploads per user; over-bound raises BZ001 `over_quota`, aborting the whole write — no `blobs` row, no charge, no staging work item), Mark-and-Sweep GC reactivation (`blob_gc_reactivate_v2` — atomically enqueueing delayed `blob.promote_verify` if previously `purging`), and durable `blob.promote_recover` WorkQueue enqueue when `p_staging_key` is supplied (`blob_cleanup_queue` & `blobs.ref_count` retired in V293). BZ040 `invalidArguments` defense-in-depth validation. Install record: `dbschema/V243__blob_upload_account.sql` (updated in `V292`/`V293`; the reducer file stays the live `CREATE OR REPLACE` source). | p_user_id (auth claims — R2), p_blob_sha256, p_minio_ref, p_size_bytes (measured), p_content_type, p_grace_minutes, p_quota_bytes (≤0 = OFF), p_staging_key (DEFAULT NULL) | none |
 
 ### MDM admin wipe arming (med-shard3-014)
@@ -241,6 +242,10 @@ external approval hold. See [reply handoff](../DOX.md#rule-attribution-and-rescu
 
 ### JMAP Contacts
 
+`jmap_contact_set_create` and `jmap_contact_set_update` require personal upload
+provenance for a nonempty avatar. Empty or null clears it, omission on an edit
+keeps it. The address book is always bound to the caller's mailbox.
+
 | Function | File | Purpose | Key Parameters | Notifies/State Bumps |
 |----------|------|---------|----------------|----------------------|
 | `jmap_addressbook_get` | jmap_contact.sql | Return AddressBook objects with contact counts | p_mailbox_id, p_ids | Reads addressbooks.jmap_state |
@@ -266,7 +271,7 @@ external approval hold. See [reply handoff](../DOX.md#rule-attribution-and-rescu
 
 | Function | File | Purpose | Key Parameters | Notifies/State Bumps |
 |----------|------|---------|----------------|----------------------|
-| `jmap_task_get` | jmap_task.sql | Return Task objects with assignee info, linked message/event IDs. **Personal/shared split (Phase 1):** the unfiltered listing excludes list-owned tasks (`AND list_id IS NULL`, unless `p_ids` is given — an explicit-id deep link still resolves a list task on the caller's own mailbox) | p_mailbox_id, p_ids | Reads tasks.jmap_state |
+| `jmap_task_get` | jmap_task.sql | Return Task objects with linked message/event IDs. Resolve assignee labels through `directory_visible_users(p_mailbox_id)` for both explicit and unfiltered reads. Preserve the task and its assignment even when directory visibility hides the name and email. **Personal/shared split (Phase 1):** the unfiltered listing excludes list-owned tasks (`AND list_id IS NULL`, unless `p_ids` is given — an explicit-id deep link still resolves a list task on the caller's own mailbox) | p_mailbox_id, p_ids | Reads tasks.jmap_state |
 | `jmap_task_query` | jmap_task.sql | Search tasks by status, assignee, due date, text, parent with sort/pagination. **Personal/shared split (Phase 1):** always excludes list-owned tasks (`AND list_id IS NULL`) — Task/query has no explicit-id concept, so a list task never surfaces here | p_mailbox_id, p_filter, p_sort, p_position, p_limit | Reads tasks.jmap_state |
 | `jmap_task_changes` | jmap_task.sql | Return task IDs changed since state token | p_mailbox_id, p_since_state | Reads tasks.jmap_state |
 | `jmap_task_set_create` | jmap_task.sql | Create task with all link fields (linkedMessageId, linkedEventId, categories, recurrence). **Assignment authz:** the client sends `assigneeEmail` (a string), resolved to an INTERNAL `users.id` in-reducer via `resolve_identity` (enabled, address-aware); a present-but-unresolvable email fails loud (BZ040 → notCreated), absent/blank = unassigned. The raw `assigneeUserId` is IGNORED (closes the cross-tenant email/name enumeration oracle jmap_task_get exposed). **Assignment notification:** when the resolved assignee differs from the mailbox owner, `notify_task_assignee` best-effort-delivers a one-off message into the assignee's own mailbox (closes the prior silent no-op); a self-assign is not notified; a delivery failure is swallowed (does not fail the create). | p_mailbox_id, p_creates | per-row tasks.jmap_state bump + `notify_task_state('task_created')` push on `task:{mailbox}` (D2); assignment (if to someone other than the owner) also `deliver()`s into the assignee's mailbox |
@@ -400,6 +405,23 @@ Wires the pre-existing baseline `email_templates` table (no migration). `body_ht
 | `email_template_set` | email_templates.sql | Create / upsert-by-name a template (ON CONFLICT (mailbox_id,name) replaces subject+body_html; body_html verbatim); validates non-empty name | p_mailbox_id, p_name, p_subject, p_body_html | none (config table) — `BZ040` (empty name) |
 | `email_template_delete` | email_templates.sql | Delete a template (R3 ownership in WHERE; foreign id is a no-op → `{deleted:false}`) | p_mailbox_id, p_id | none |
 
+### Authentication and threat reducers
+
+These functions share [the SQL ownership and verification contract](../DOX.md#authentication-and-threat-reducers).
+
+| Function | File | Purpose | Key parameters | State and notifications |
+|---|---|---|---|---|
+| `detect_spray` | detect_spray.sql | Check recent failures across distinct usernames | source IP, window, threshold | Read only |
+| `lockout_check`, `lockout_clear`, `lockout_arm`, `lockout_list`, `lockout_count` | lockout_accessors.sql | Check and manage account and IP lockouts | keys, duration, filter, paging | Clear or arm a lockout |
+| `lockout_escalate` | lockout_escalate.sql | Record a failure and escalate at the threshold | lockout key, threshold | Arming or rearming inserts an audit row and triggers notification in the same transaction |
+| `prune_old_lockouts` | prune_lockouts.sql | Expire stale lockout records | threshold, retention hours | Deletes eligible rows |
+| `prune_used_password_reset_tokens` | prune_used_password_reset_tokens.sql | Prune consumed password-reset tokens | age | Deletes eligible rows |
+| `push_lockout_acquire`, `push_lockout_record`, `push_lockout_count_locked` | push_lockout_accessors.sql | Serialize push-MFA decisions | user, failure count, expiry | Worker-only lock and counter writes |
+| `recovery_budget_acquire`, `recovery_budget_record` | recovery_budget_accessors.sql | Serialize recovery budget decisions | user, attempt count, window | Worker-only lock and counter writes |
+| `rust_threat_device` | rust_threat_device.sql | Track a device for a verified principal | user, device hash, agent, prefix, country | Upserts device history |
+| `rust_threat_feed_replace` | rust_threat_feed_replace.sql | Replace the global feed if valid entries exist | CIDRs | Worker-only replacement |
+| `rust_threat_signin` | rust_threat_signin.sql | Record an authentication event | user, result, protocol, method, IP, country | Inserts a login event |
+
 ### Auth Policy
 
 | Function | File | Purpose | Key Parameters | Notifies/State Bumps |
@@ -510,7 +532,7 @@ Records which directory members each caller's primary mailbox has been DISCLOSED
 
 | Function | File | Purpose | Key Parameters | Notifies/State Bumps |
 |----------|------|---------|----------------|----------------------|
-| `effective_capabilities` | effective_capabilities.sql | Compute per-account effective app entitlements + feature flags for `/jmap/session`. Its seven app flags delegate to the user entitlement authority; member absent rows remain allowed. | `p_mailbox_id BIGINT` | none — STABLE, no notify |
+| `effective_capabilities` | effective_capabilities.sql | Compute per-account effective app entitlements + feature flags for `/jmap/session`. Seven apps use `check_user_app_entitlement`. Approvals reflects personal requests and pending assignments for members. | `p_mailbox_id BIGINT` | none — STABLE, no notify |
 | `check_user_app_entitlement` | check_user_app_entitlement.sql | User-id entitlement authority for members and mailbox-less guests. Effective access is the app toggle intersected with an explicit row; absent member rows allow, absent guest rows deny, unknown/missing users deny. Worker-owned SECURITY DEFINER with pinned search path. | `p_user_id BIGINT, p_app TEXT` | none — STABLE, no notify |
 | `check_app_entitlement` | check_app_entitlement.sql | Mailbox-keyed compatibility wrapper: resolves the owner through `account_scope()` and delegates to `check_user_app_entitlement`; missing mailboxes deny. | `p_mailbox_id BIGINT, p_app TEXT` | none — STABLE, no notify |
 | `set_app_entitlement` | set_app_entitlement.sql | Admin CRUD for member entitlements with one audit row per call. Missing users raise BZ033; guest targets raise BZ226 because guest rows are profile-derived. | `p_target_user_id BIGINT, p_app TEXT, p_enabled BOOLEAN, p_admin_user_id BIGINT` | Inserts admin_audit_log |
@@ -817,15 +839,12 @@ See `docs/reducer-error-codes.md` for the full error code registry.
 ## Audit Commands
 
 ```bash
-# Find DELETEs without ownership check (expected: zero results)
-grep -rn 'DELETE FROM' mailserver/sql/reducers/ | grep -v 'user_id\|mailbox_id\|account_id\|p_account'
-
-# Find SELECTs potentially missing ownership filter
-grep -rn 'WHERE.*=.*\$' --include="*.go" mailserver/gateway/internal/ authserver/internal/ \
-  | grep -v 'user_id\|mailbox_id\|account_id\|domain_id'
+# Verify mailbox scoping and audit coverage for all reducers.
+bash scripts/guards/check-account-scope.sh
+bash scripts/guards/check-audit-coverage.sh
 
 # Count reducer functions (exclude README itself)
-grep -rn 'CREATE OR REPLACE FUNCTION' mailserver/sql/reducers/ --include='*.sql' | wc -l
+grep -rn 'CREATE OR REPLACE FUNCTION' sql/reducers/ --include='*.sql' | wc -l
 ```
 
 ## Related Documentation

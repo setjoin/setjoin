@@ -36,10 +36,6 @@ node "$ROOT/scripts/ci/report-changed-coverage.mjs" --mode enforce
 echo "==> Reloading clean schema before pgTAP"
 bash "$ROOT/scripts/load-test-schema.sh"
 
-echo "==> Testing PL/pgSQL reducers — mailserver (pgTAP)"
-bash "$ROOT/scripts/ci/run-pgtap-evidence.sh" test-results/pgtap/mailserver.tap \
+echo "==> Testing PL/pgSQL reducers (pgTAP)"
+bash "$ROOT/scripts/ci/run-pgtap-evidence.sh" test-results/pgtap/sql.tap \
   -d mailserver_test "$ROOT/sql/tests/"*.pg
-
-echo "==> Testing PL/pgSQL reducers — authserver (pgTAP)"
-bash "$ROOT/scripts/ci/run-pgtap-evidence.sh" test-results/pgtap/authserver.tap \
-  -d mailserver_test "$ROOT/sql/auth/tests/"*.pg
