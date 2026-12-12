@@ -585,7 +585,7 @@ impl Inner {
                     output: String::new(),
                     error: String::default(),
                 });
-                state.log.push(format!("[{name}] {description}").into());
+                state.log.push(format!("[{name}] {description}"));
             }
             let result = async {
                 let jobs =
@@ -649,7 +649,7 @@ impl Inner {
             state.log.push(if let Some(error) = &failed {
                 format!("[{name}] FAILED: {error}")
             } else {
-                format!("[{name}] OK").into()
+                format!("[{name}] OK")
             });
             if failed.is_some() {
                 state.status = "failed".into();

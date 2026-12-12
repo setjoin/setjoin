@@ -15,7 +15,9 @@ shared SQLSTATE mapping, JSON bytes and 503 receipt header.
 
 `src/discovery.rs`, `src/acme.rs`, `src/secevents.rs`, `src/health_alerts.rs`
 and `src/telemetry.rs` hold discovery, retired ACME preflight and event
-processing. The gateway manages connections and supervised task lifetimes.
+processing. Telemetry requires a numeric `device_id` and accepts optional
+measurements under their declared field names. Unknown fields, duplicate keys
+and trailing input fail decoding. The gateway manages connections and supervised task lifetimes.
 `cargo test -p setjoin-platform --test domain_seams` checks the public
 interfaces. `suite_serial_platform` and `suite_serial_drain` in
 `setjoind` replay the recorded HTTP and worker effects.
@@ -49,41 +51,37 @@ stay at the root); `inventory.rs` mounts family 8's `/admin/` entries accordingl
 
 ### Group `system`
 
-- Gates mirror Go: every read and the two 501 stubs `requireSystemPerm` (any of
-  `system.config|system.upgrade|backup.read|mail.offline_policy`), enqueue and delete
-  `requireBackupWrite`. A refusal writes Go's durable `console.denied` row and answers the
-  bare 403; none of these permissions is org-wide-only, so a domain-scoped admin is served.
-- `status` and `health` report the Rust process itself (pid, uptime, alive tokio tasks as
-  `goroutines`, resident MiB as `memory_mb`, local-time `started_at`). The oracle checks their
-  shape and masks their values; Go's own numbers are never comparable.
-- `schema-version` reads `MAX(version)` of `schema_migrations` (0 on SQLSTATE 42P01) and
-  compares with the compiled `setjoin_schema::MIGRATIONS`; a body over 2 KiB is sent chunked
-  as net/http does.
-- Backup enqueue is Go's whole transaction (one `INSERT` whose trigger notifies the worker),
-  so it is one receipted statement. The list renders Go's nullable counts and `time.Time`
-  strings; download and delete remain intentional 501 stubs (`backup_runs` has no local archive
-  path column; backup artifacts live in external storage managed by `mailctl backup`, #226).
+- Reads require a System console permission. Backup enqueue and delete require
+  `backup.write`. The adapter persists `console.denied` before returning 403.
+- Status and health expose process metrics. The HTTP tests check the process ID,
+  counters and start time against live measurements. Schema version reports
+  applied and compiled migrations and surfaces database errors.
+- Backup enqueue accepts an empty body or an empty JSON object. A single
+  receipted statement queues the job and notifies its worker. List returns
+  nullable counts and timestamps. Download and delete remain 501 responses.
 
 ### Group `config`
 
-- Reads need `requireSystemPerm`; put and import need `system.config`. Secret rows (the
-  `encrypted` column, a `_enc` suffix, `assist.api_key`) answer `[ENCRYPTED]` on every path.
-  List and get re-render the stored value as Go does after decoding into `any` (float64
-  numbers with Go's exponent thresholds, sorted object keys); export writes the value
-  verbatim, compacted.
-- Put is Go's whole transaction (one `INSERT .. ON CONFLICT`; the table trigger raises
-  `config_changed`): one receipted statement. The allowlist in `src/config.rs`
-  has 17 keys. `worm_legal_hold_enabled` accepts a JSON boolean or the
-  strings `1`, `0`, `true` and `false` without regard to case. Omitting
-  `value` for this key returns 400 before any write. For the other 16
-  writable keys, a missing `value` binds NULL and returns 500.
-- Import streams like Go's `json.Decoder` over a 4 MiB `MaxBytesReader` and applies items one
-  transaction each, so earlier items persist when a later one fails. A disallowed key is a 403
-  with Go's `%q` quoting; skipped items (redacted placeholder, non-string value/description, or
-  DB rejection) log structured warnings without secret values (#226). An unknown commit outcome
-  answers 503 (Go has none).
-- Post-Go fix (#226): a stored `jsonb` value beyond `f64` range (e.g. `1e400`) logs a warning
-  and returns its compacted raw JSON text instead of silently decoding to `null`.
+- Reads require System console access. Writes require `system.config`.
+  Reads and exports return `[ENCRYPTED]` for encrypted data, names ending in
+  `_enc` and `assist.api_key`. Values retain PostgreSQL numeric precision.
+- PUT requires `value`, accepts an optional boolean `encrypted` and rejects
+  bodies larger than 1 MiB. `worm_legal_hold_enabled` accepts booleans and
+  the strings `1`, `0`, `true` and `false` without regard to case.
+- Import validates the complete document before any write. The limits are
+  4 MiB and 512 objects. Only the 17 keys in `config::WRITABLE` may change.
+  Direct import accepts values encoded as JSON inside a string and rejects
+  non-writable keys with 403. Webmail sends `?format=export` for files from
+  the export endpoint. This mode preserves typed JSON values and counts
+  read-only settings as skipped. Both modes skip redacted placeholders.
+  Invalid fields, duplicate keys, trailing input and malformed UTF-8 fail
+  before applying any item. Each accepted item has its own transaction and
+  receipt. A later database failure returns an error and leaves earlier
+  commits in place. Unknown commit outcomes return 503.
+- The live HTTP tests check exact headers, response fields, settings, job state,
+  audit history, receipts and notifications after each request and repeat.
+  Feature and SoD writes also check registry and toggle changes. A rejected
+  SoD transition uses the Edge `Admin.SodModeConflictBody` JSON contract.
 
 ## Slice `terms-remaining` groups
 
@@ -178,6 +176,9 @@ private, metadata, or `localhost` targets, #240).
   secret lookup or delivery. Malformed batches roll back. If confirmation
   fails, a committed lease follows normal retry and expiry rules. The
   gateway supplies SQL, sealed-secret decoding and the outbound HTTP client.
+- Webhook payloads keep JSON numbers and string content intact. Delivery
+  previews store up to 1024 bytes of UTF-8. They drop a partial character
+  at the byte limit and use `[non-text response]` for malformed or NUL data.
 - Oracle: `tests/platform_webhooks.rs` (`platform_webhooks_oracle/`), goldens
   `webhooks-<action>-<case>.json`; every stored envelope is opened and classified
   (`<returned>`, `<seed:old>`, ...) so Go-sealed rows are opened by Rust.

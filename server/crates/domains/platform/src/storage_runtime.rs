@@ -287,7 +287,7 @@ impl StorageRuntime {
             "topology": if topology.is_empty() { Value::Null } else { json!(topology) },
             "volumes": if volumes.is_empty() { Value::Null } else { json!(volumes) },
         });
-        Ok(format!("{}\n", crate::config::go_any(&response)))
+        Ok(format!("{}\n", response))
     }
 
     pub async fn reconcile(

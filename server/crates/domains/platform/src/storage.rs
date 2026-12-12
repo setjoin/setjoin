@@ -1,7 +1,6 @@
 //! Platform slice `jobs-storage`, group `storage`: the DR scan and migration read models
 //! (`/admin/storage/dr-scan*`, `/admin/storage/migrate*`).
 use super::{done, invalid, s, sql};
-use crate::config::go_any;
 use serde_json::Value;
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory, UserPrincipal};
 use setjoin_pg::{CommandOutcome, StatementFailure};
@@ -84,7 +83,7 @@ pub async fn dr_scan_get(
                 items
                     .iter()
                     .map(|item| if item.is_object() {
-                        go_any(item)
+                        item.to_string()
                     } else {
                         "null".to_owned()
                     })
@@ -110,7 +109,7 @@ pub async fn dr_scan_get(
 }
 
 fn progress(migrated: i64, total: i64) -> String {
-    go_any(&serde_json::json!(migrated as f64 * 100.0 / total as f64))
+    serde_json::json!(migrated as f64 * 100.0 / total as f64).to_string()
 }
 
 /// `GET /admin/storage/migrate`: the 20 newest migrations.

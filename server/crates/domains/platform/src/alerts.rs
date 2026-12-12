@@ -138,7 +138,7 @@ pub async fn set_config(
 ) -> CommandOutcome<(), StatementFailure> {
     let items: Vec<String> = values
         .iter()
-        .map(|(k, v)| format!("{}:{}", s(k), super::config::go_any(v)))
+        .map(|(k, v)| format!("{}:{}", s(k), v))
         .collect();
     let document = format!("{{{}}}", items.join(","));
     let env = envelope(user.user(), user.generation(), operation, &document);

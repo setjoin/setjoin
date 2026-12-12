@@ -1289,7 +1289,7 @@ fn order_review(observation: &mut Value) -> Result<(), BoxError> {
         .as_str()
         .ok_or("missing status body")?;
     let mut body: Value = serde_json::from_str(raw)?;
-    if format!("{}\n", setjoin_platform::config::go_any(&body)) != raw {
+    if format!("{}\n", body) != raw {
         return Err("status JSON encoding changed beyond array ordering".into());
     }
     let topology = body["topology"]
@@ -1306,7 +1306,6 @@ fn order_review(observation: &mut Value) -> Result<(), BoxError> {
         .as_array_mut()
         .ok_or("missing volumes")?
         .sort_by_key(Value::to_string);
-    observation["response"]["body"] =
-        json!(format!("{}\n", setjoin_platform::config::go_any(&body)));
+    observation["response"]["body"] = json!(format!("{}\n", body));
     Ok(())
 }

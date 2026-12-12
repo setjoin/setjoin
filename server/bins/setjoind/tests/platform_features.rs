@@ -1,11 +1,11 @@
-//! F08 slice `system-features`, group `features` (health, registry, sod-mode): frozen-Go oracle replayed without a Go upstream.
+//! Platform administration through the HTTP host and PostgreSQL.
 use crate::common;
 use crate::platform_oracle;
 macro_rules! case {
     ($name:ident, $action:literal, $kind:literal) => {
         #[tokio::test]
         async fn $name() -> Result<(), common::BoxError> {
-            platform_oracle::run($action, $kind, None).await
+            platform_oracle::run($action, $kind).await
         }
     };
 }
@@ -17,22 +17,12 @@ case!(health_empty, "admin-health", "empty");
 case!(health_denied, "admin-health", "denied");
 case!(health_scoped, "admin-health", "scoped");
 case!(health_ignored_query, "admin-health", "ignored-query");
-case!(
-    health_status_mutant,
-    "admin-health",
-    "success-status-mutant"
-);
 
 case!(flist_success, "features-list", "success");
 case!(flist_enforce, "features-list", "enforce");
 case!(flist_denied, "features-list", "denied");
 case!(flist_scoped, "features-list", "scoped");
 case!(flist_ignored_query, "features-list", "ignored-query");
-case!(
-    flist_status_mutant,
-    "features-list",
-    "success-status-mutant"
-);
 
 case!(fset_success, "features-set", "success");
 case!(fset_repeat, "features-set", "repeat");
@@ -56,7 +46,6 @@ case!(fset_array, "features-set", "array");
 case!(fset_oversize, "features-set", "oversize");
 case!(fset_denied, "features-set", "denied");
 case!(fset_scoped, "features-set", "scoped");
-case!(fset_status_mutant, "features-set", "success-status-mutant");
 
 case!(fdel_success, "features-delete", "success");
 case!(fdel_repeat, "features-delete", "repeat");
@@ -66,11 +55,6 @@ case!(fdel_invalid_key, "features-delete", "invalid-key");
 case!(fdel_no_reason, "features-delete", "no-reason");
 case!(fdel_denied, "features-delete", "denied");
 case!(fdel_scoped, "features-delete", "scoped");
-case!(
-    fdel_status_mutant,
-    "features-delete",
-    "success-status-mutant"
-);
 
 case!(fmode_success, "features-mode", "success");
 case!(fmode_repeat, "features-mode", "repeat");
@@ -84,11 +68,6 @@ case!(fmode_unknown_field, "features-mode", "unknown-field");
 case!(fmode_no_reason, "features-mode", "no-reason");
 case!(fmode_denied, "features-mode", "denied");
 case!(fmode_scoped, "features-mode", "scoped");
-case!(
-    fmode_status_mutant,
-    "features-mode",
-    "success-status-mutant"
-);
 
 case!(sodget_success, "sod-get", "success");
 case!(sodget_clean, "sod-get", "clean");
@@ -96,7 +75,6 @@ case!(sodget_on, "sod-get", "on");
 case!(sodget_denied, "sod-get", "denied");
 case!(sodget_scoped, "sod-get", "scoped");
 case!(sodget_ignored_query, "sod-get", "ignored-query");
-case!(sodget_status_mutant, "sod-get", "success-status-mutant");
 
 case!(sodset_success, "sod-set", "success");
 case!(sodset_repeat, "sod-set", "repeat");
@@ -109,7 +87,6 @@ case!(sodset_empty_object, "sod-set", "empty-object");
 case!(sodset_folded, "sod-set", "folded");
 case!(sodset_denied, "sod-set", "denied");
 case!(sodset_scoped, "sod-set", "scoped");
-case!(sodset_status_mutant, "sod-set", "success-status-mutant");
 
 #[test]
 fn typed_feature_registry_covers_all_metadata_and_variants() {
@@ -199,7 +176,7 @@ async fn admin_switches_list_and_update_cover_registry() -> Result<(), common::B
                     dnssec: false,
                     ..Default::default()
                 });
-        let s3 = common::fake_upstream(|_| async { hyper::Response::new(common::full("")) }).await;
+
         let gateway = Gateway::new(
             Config {
                 trusted_proxies: TrustedProxies::parse("")?,

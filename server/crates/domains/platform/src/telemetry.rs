@@ -40,29 +40,26 @@ pub trait TelemetryStore: Send + Sync {
     reason = "The public telemetry endpoint has one rejection for any malformed report."
 )]
 pub fn decode_report(bytes: &[u8]) -> Result<(i64, TelemetryReport), ()> {
-    let fields: setjoin_http_wire::input::Fields =
-        setjoin_http_wire::input::parse_json(bytes).map_err(|_| ())?;
-    let mut usage = BTreeMap::new();
-    for (key, raw) in &fields.0 {
-        if key != "feature_usage" {
-            continue;
-        }
-        if raw.get() == "null" {
-            usage.clear();
-            continue;
-        }
-        let values: BTreeMap<String, Option<i64>> =
-            serde_json::from_str(raw.get()).map_err(|_| ())?;
-        usage.extend(values.into_iter().map(|(k, v)| (k, v.unwrap_or(0))));
+    #[derive(Default, serde::Deserialize)]
+    #[serde(default, deny_unknown_fields)]
+    struct Report {
+        device_id: i64,
+        app_version: String,
+        os_version: String,
+        crash_count: i64,
+        uptime_hours: i64,
+        feature_usage: Option<BTreeMap<String, i64>>,
     }
+    use setjoin_http_wire::input::{parse_json, Object};
+    let Object(r) = parse_json::<Object<Report>>(bytes).map_err(|_| ())?;
     Ok((
-        setjoin_http_wire::input::number_field(&fields, "device_id")?,
+        r.device_id,
         TelemetryReport {
-            app_version: setjoin_http_wire::input::text_field(&fields, "app_version")?,
-            os_version: setjoin_http_wire::input::text_field(&fields, "os_version")?,
-            crash_count: setjoin_http_wire::input::number_field(&fields, "crash_count")?,
-            uptime_hours: setjoin_http_wire::input::number_field(&fields, "uptime_hours")?,
-            feature_usage: usage,
+            app_version: r.app_version,
+            os_version: r.os_version,
+            crash_count: r.crash_count,
+            uptime_hours: r.uptime_hours,
+            feature_usage: r.feature_usage.unwrap_or_default(),
         },
     ))
 }

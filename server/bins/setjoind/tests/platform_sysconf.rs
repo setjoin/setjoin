@@ -1,11 +1,11 @@
-//! F08 slice `system-features`, group `sysconf` (welcome-email, jit-defaults, auth-methods): frozen-Go oracle replayed without a Go upstream.
+//! Platform administration through the HTTP host and PostgreSQL.
 use crate::common;
 use crate::platform_oracle;
 macro_rules! case {
     ($name:ident, $action:literal, $kind:literal) => {
         #[tokio::test]
         async fn $name() -> Result<(), common::BoxError> {
-            platform_oracle::run($action, $kind, None).await
+            platform_oracle::run($action, $kind).await
         }
     };
 }
@@ -15,7 +15,6 @@ case!(wget_shell, "welcome-get", "shell");
 case!(wget_denied, "welcome-get", "denied");
 case!(wget_scoped, "welcome-get", "scoped");
 case!(wget_ignored_query, "welcome-get", "ignored-query");
-case!(wget_status_mutant, "welcome-get", "success-status-mutant");
 
 case!(wput_success, "welcome-put", "success");
 case!(wput_repeat, "welcome-put", "repeat");
@@ -33,7 +32,6 @@ case!(wput_typed, "welcome-put", "typed");
 case!(wput_oversize, "welcome-put", "oversize");
 case!(wput_denied, "welcome-put", "denied");
 case!(wput_scoped, "welcome-put", "scoped");
-case!(wput_status_mutant, "welcome-put", "success-status-mutant");
 
 case!(wtest_success, "welcome-test", "success");
 case!(wtest_repeat, "welcome-test", "repeat");
@@ -46,14 +44,12 @@ case!(wtest_typed, "welcome-test", "typed");
 case!(wtest_oversize, "welcome-test", "oversize");
 case!(wtest_denied, "welcome-test", "denied");
 case!(wtest_scoped, "welcome-test", "scoped");
-case!(wtest_status_mutant, "welcome-test", "success-status-mutant");
 
 case!(jget_success, "jit-get", "success");
 case!(jget_defaults, "jit-get", "defaults");
 case!(jget_denied, "jit-get", "denied");
 case!(jget_scoped, "jit-get", "scoped");
 case!(jget_ignored_query, "jit-get", "ignored-query");
-case!(jget_status_mutant, "jit-get", "success-status-mutant");
 
 case!(jput_success, "jit-put", "success");
 case!(jput_repeat, "jit-put", "repeat");
@@ -68,13 +64,11 @@ case!(jput_float, "jit-put", "float");
 case!(jput_oversize, "jit-put", "oversize");
 case!(jput_denied, "jit-put", "denied");
 case!(jput_scoped, "jit-put", "scoped");
-case!(jput_status_mutant, "jit-put", "success-status-mutant");
 
 case!(alist_success, "auth-list", "success");
 case!(alist_denied, "auth-list", "denied");
 case!(alist_scoped, "auth-list", "scoped");
 case!(alist_ignored_query, "auth-list", "ignored-query");
-case!(alist_status_mutant, "auth-list", "success-status-mutant");
 
 case!(aupd_success, "auth-update", "success");
 case!(aupd_repeat, "auth-update", "repeat");
@@ -92,4 +86,5 @@ case!(aupd_float, "auth-update", "float");
 case!(aupd_missing_slug, "auth-update", "missing-slug");
 case!(aupd_denied, "auth-update", "denied");
 case!(aupd_scoped, "auth-update", "scoped");
-case!(aupd_status_mutant, "auth-update", "success-status-mutant");
+case!(wput_localized, "welcome-put", "localized");
+case!(aupd_nested_duplicate, "auth-update", "duplicate-config");

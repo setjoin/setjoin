@@ -137,7 +137,7 @@ pub trait WebhookStore: Send + Sync {
     fn prune_publications(&self) -> BoxFuture<'_, Result<(), String>>;
 }
 
-/// A CloudEvents 1.0 envelope, preserving the original Go field order.
+/// CloudEvents 1.0 envelope with a stable field order for delivery signatures.
 pub struct CloudEvent {
     pub id: String,
     pub source: String,
@@ -186,7 +186,7 @@ impl CloudEvent {
         }
     }
 
-    /// `json.Marshal`: struct field order, map keys sorted, HTML-escaped strings.
+    /// Preserve JSON text and the precision of raw publication payloads.
     pub fn marshal(&self) -> String {
         format!(
             "{{\"specversion\":\"1.0\",\"id\":{},\"source\":{},\"type\":{},\"time\":{},\"datacontenttype\":\"application/json\",\"data\":{}}}",
@@ -196,47 +196,10 @@ impl CloudEvent {
             json_string(&self.time),
             match &self.raw_data {
                 Some(raw) => setjoin_http_wire::input::compact_json(raw).unwrap_or_else(|| "null".into()),
-                None => go_value(&self.data),
+                None => self.data.to_string(),
             },
         )
     }
-}
-
-fn go_value(value: &Value) -> String {
-    match value {
-        Value::Null => "null".into(),
-        Value::Bool(b) => b.to_string(),
-        Value::Number(n) if n.is_f64() => go_f64(n.as_f64().unwrap_or_default()),
-        Value::Number(n) => n.to_string(),
-        Value::String(s) => json_string(s),
-        Value::Array(items) => format!(
-            "[{}]",
-            items.iter().map(go_value).collect::<Vec<_>>().join(",")
-        ),
-        Value::Object(map) => {
-            let mut keys: Vec<&String> = map.keys().collect();
-            keys.sort();
-            format!(
-                "{{{}}}",
-                keys.iter()
-                    .map(|k| format!("{}:{}", json_string(k), go_value(&map[*k])))
-                    .collect::<Vec<_>>()
-                    .join(",")
-            )
-        }
-    }
-}
-
-fn go_f64(f: f64) -> String {
-    let abs = f.abs();
-    if abs != 0.0 && (abs < 1e-6 || abs >= 1e21) {
-        let text = format!("{f:e}");
-        let (mantissa, exponent) = text.split_once('e').unwrap_or((&text, "0"));
-        let exponent: i32 = exponent.parse().unwrap_or(0);
-        let sign = if exponent < 0 { '-' } else { '+' };
-        return format!("{mantissa}e{sign}{}", exponent.abs());
-    }
-    format!("{f}")
 }
 
 #[derive(Default)]
@@ -839,7 +802,7 @@ impl DispatcherRunner {
                         _ => break,
                     }
                 }
-                body = String::from_utf8_lossy(&buf).into_owned();
+                body = response_preview(buf);
                 if code >= 500 || code == 429 {
                     status = "failed";
                 } else if code >= 400 {
@@ -1046,9 +1009,37 @@ impl PublicationWorkerRunner {
     }
 }
 
+fn response_preview(bytes: Vec<u8>) -> String {
+    if bytes.contains(&0) {
+        return "[non-text response]".into();
+    }
+    match String::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(e) if e.as_bytes().len() == 1024 && e.utf8_error().error_len().is_none() => {
+            let end = e.utf8_error().valid_up_to();
+            let mut bytes = e.into_bytes();
+            bytes.truncate(end);
+            String::from_utf8(bytes).unwrap_or_default()
+        }
+        Err(_) => "[non-text response]".into(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn response_preview_preserves_text_and_never_invents_replacement_characters() {
+        assert_eq!(
+            response_preview("Hello 朋友".as_bytes().to_vec()),
+            "Hello 朋友"
+        );
+        assert_eq!(response_preview(vec![0xff]), "[non-text response]");
+        assert_eq!(response_preview(vec![0]), "[non-text response]");
+        let mut prefix = vec![b'x'; 1023];
+        prefix.push(0xe2);
+        assert_eq!(response_preview(prefix), "x".repeat(1023));
+    }
 
     #[test]
     fn breaker_opens_after_ten_failures_and_a_success_closes_it() {
@@ -1090,7 +1081,7 @@ mod tests {
     }
 
     #[test]
-    fn event_ids_and_worker_ids_have_go_shapes() {
+    fn event_and_worker_ids_meet_delivery_contract() {
         let event = CloudEvent::new("s", "t", Value::Null);
         assert_eq!(event.id.len(), 17);
         assert!(event.id[4..]

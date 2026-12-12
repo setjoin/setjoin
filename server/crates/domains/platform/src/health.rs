@@ -6,7 +6,7 @@
 //! are shared with `/health` via `setjoin_static::health::HealthGate` (#295). The ok-to-error
 //! alert is raised through an optional [`Alerts`] observer (the gateway's webhook dispatcher),
 //! which receives every checked row.
-use super::{config::go_f64, done, s, sql};
+use super::{done, s, sql};
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory};
 use setjoin_pg::rls_preflight::BootPosture;
 use std::future::Future;
@@ -106,6 +106,9 @@ pub async fn evaluate_with_boot_posture(
             }
             return Verdict::Internal;
         };
+        if value.is_some_and(|v| !v.is_finite()) || threshold.is_some_and(|v| !v.is_finite()) {
+            return Verdict::Internal;
+        }
         let details = details.unwrap_or_default();
         checked.push((name.clone(), status.clone()));
         if status == "error" {
@@ -115,10 +118,10 @@ pub async fn evaluate_with_boot_posture(
         }
         let mut item = format!("{{\"check_name\":{},\"status\":{}", s(&name), s(&status));
         if let Some(v) = value {
-            item += &format!(",\"value\":{}", go_f64(v));
+            item += &format!(",\"value\":{}", v);
         }
         if let Some(v) = threshold {
-            item += &format!(",\"threshold\":{}", go_f64(v));
+            item += &format!(",\"threshold\":{}", v);
         }
         item += &format!(",\"details\":{},\"checked_at\":{}}}", s(&details), s(&at));
         results.push(item);

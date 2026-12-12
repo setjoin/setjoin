@@ -1,11 +1,11 @@
-//! F08 slice `system-features`, group `config`: frozen-Go oracle replayed without a Go upstream.
+//! Platform administration through the HTTP host and PostgreSQL.
 use crate::common;
 use crate::platform_oracle;
 macro_rules! case {
     ($name:ident, $action:literal, $kind:literal) => {
         #[tokio::test]
         async fn $name() -> Result<(), common::BoxError> {
-            platform_oracle::run($action, $kind, None).await
+            platform_oracle::run($action, $kind).await
         }
     };
 }
@@ -17,7 +17,6 @@ case!(list_none, "config-list", "none");
 case!(list_denied, "config-list", "denied");
 case!(list_scoped, "config-list", "scoped");
 case!(list_ignored_query, "config-list", "ignored-query");
-case!(list_status_mutant, "config-list", "success-status-mutant");
 
 case!(get_success, "config-get", "success");
 case!(get_string, "config-get", "string");
@@ -29,7 +28,6 @@ case!(get_null, "config-get", "null");
 case!(get_missing, "config-get", "missing");
 case!(get_denied, "config-get", "denied");
 case!(get_scoped, "config-get", "scoped");
-case!(get_status_mutant, "config-get", "success-status-mutant");
 
 case!(set_success, "config-set", "success");
 case!(set_repeat, "config-set", "repeat");
@@ -49,17 +47,11 @@ case!(set_no_bool, "config-set", "no-bool");
 case!(set_no_value, "config-set", "no-value");
 case!(set_oversize, "config-set", "oversize");
 case!(set_typed_encrypted, "config-set", "typed-encrypted");
-case!(set_status_mutant, "config-set", "success-status-mutant");
 
 case!(export_success, "config-export", "success");
 case!(export_denied, "config-export", "denied");
 case!(export_scoped, "config-export", "scoped");
 case!(export_ignored_query, "config-export", "ignored-query");
-case!(
-    export_status_mutant,
-    "config-export",
-    "success-status-mutant"
-);
 
 case!(import_success, "config-import", "success");
 case!(import_repeat, "config-import", "repeat");
@@ -80,8 +72,21 @@ case!(import_null_only, "config-import", "null-only");
 case!(import_empty_array, "config-import", "empty-array");
 case!(import_trailing_data, "config-import", "trailing-data");
 case!(import_description_null, "config-import", "description-null");
-case!(
-    import_status_mutant,
-    "config-import",
-    "success-status-mutant"
-);
+
+case!(set_unknown_field, "config-set", "unknown");
+case!(set_duplicate_nested, "config-set", "duplicate");
+case!(set_missing_required, "config-set", "missing-required");
+case!(set_nonfinite, "config-set", "out-of-range");
+case!(set_preserves_integer, "config-set", "large");
+case!(get_stored_large, "config-get", "large");
+case!(get_query_failure, "config-get", "db-failure");
+case!(import_duplicate_nested, "config-import", "nested");
+case!(import_unknown_item, "config-import", "unknown");
+case!(import_typed_description, "config-import", "bad-description");
+case!(import_unexpected_tail, "config-import", "unexpected-tail");
+case!(import_mixed_input, "config-import", "mixed");
+case!(import_invalid_key, "config-import", "bad-key");
+case!(import_exported_values, "config-import", "exported");
+case!(import_unrecognized_format, "config-import", "wrong-format");
+case!(import_redacted, "config-import", "redacted");
+case!(import_rollback_error, "config-import", "db-failure");

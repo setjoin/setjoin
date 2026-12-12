@@ -673,6 +673,12 @@ and `src/routes/settings/rules/replay.test.ts` to verify the behavior.
 
 ### Admin console (`src/routes/admin/`)
 
+System configuration import sends the original export file text to
+`/admin/system/config/import?format=export` after a local syntax check.
+This preserves integers beyond JavaScript's safe range and lets the server
+reject duplicate fields. The result shows the imported and skipped counts.
+Read-only and redacted settings stay unchanged.
+
 The Mail Rules page uses `$lib/admin/policy-replay.ts` for typed previews of
 new and edited drafts. Transport admins may use the guided form or retain a
 complete JSON program. New rules start disabled. Existing programs are saved

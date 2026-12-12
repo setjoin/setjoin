@@ -41,7 +41,7 @@ pub(crate) struct Sod {
 #[serde(deny_unknown_fields)]
 pub(crate) struct Jit {
     #[serde(rename = "defaultMaxDurationMinutes")]
-    pub minutes: i64,
+    pub minutes: i32,
     #[serde(rename = "defaultRequireJustification")]
     pub required: bool,
 }
@@ -83,7 +83,7 @@ fn raw_config<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, 
 #[serde(deny_unknown_fields)]
 pub(crate) struct AuthPatch {
     pub enabled: Option<bool>,
-    pub priority: Option<i64>,
+    pub priority: Option<i32>,
     #[serde(default, deserialize_with = "raw_config")]
     pub config: Option<String>,
 }
