@@ -116,6 +116,19 @@ describe('Settings → Rules live preview', () => {
 		]));
 	});
 
+	it('warns on mixed sweeps without offering a conditions edit the server rejects', async () => {
+		const { previews, writes } = openRules([{ ...rule, actions: [
+			{ type: 'add_header', params: { value: 'X-Filed: yes' } }, { type: 'archive' }
+		] }]);
+		await click('Apply to existing mail');
+		expect(await screen.findByText('1 protected message would be hidden.')).toBeVisible();
+		expect(previews).toEqual([{ conditions: rule.conditions, actions: [{ type: 'archive' }] }]);
+		expect(screen.queryByRole('button', { name: 'Exclude protected' })).not.toBeInTheDocument();
+		expect(screen.getByText(/This sweep only organizes mail/)).toBeVisible();
+		expect(screen.getByRole('button', { name: 'Apply now' })).toBeEnabled();
+		expect(writes).toEqual([]);
+	});
+
 	it('previews the saved sweep and narrows a deep program without applying or flattening it', async () => {
 		let nested: unknown = { field: 'spam_score', op: 'gt', value: 3.5 };
 		for (const operator of ['AND', 'OR', 'NOT', 'AND', 'OR', 'AND', 'NOT', 'OR']) {

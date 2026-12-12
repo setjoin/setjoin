@@ -4386,6 +4386,8 @@ const zh: Record<string, string> = {
   "rules.updated": "规则已保存",
   "rules.deleted": "规则已删除",
   "rules.restored": "规则已恢复",
+  "rules.undoBusy": "请先完成当前更改，再尝试撤销。",
+  "rules.preview.organizeOnly": "本次操作只整理邮件。包含投递操作的规则无法在此处编辑。",
   "rules.needName": "请输入名称。",
   "rules.needAction": "请至少添加一项操作。",
   "rules.and": "且",

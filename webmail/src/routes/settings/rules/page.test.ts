@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/svelte/svelte5';
-import { toasts, clearToasts } from '$lib/components/ui';
+import { Toast, toasts, clearToasts } from '$lib/components/ui';
 
 const api = vi.hoisted(() => ({
 	listRules: vi.fn(),
@@ -91,11 +91,56 @@ describe('/settings/rules', () => {
 		render(RulesPage);
 		await screen.findByText(sampleRule.name);
 		expect(screen.queryByRole('button', { name: 'Edit rule' })).not.toBeInTheDocument();
+		expect(screen.queryByRole('button', { name: 'Apply to existing mail' })).not.toBeInTheDocument();
 		await fireEvent.click(screen.getByRole('switch'));
 		await waitFor(() => expect(api.updateRule).toHaveBeenCalledWith(7, { enabled: false }));
 		await fireEvent.click(screen.getByRole('button', { name: 'Delete rule' }));
 		await waitFor(() => expect(api.deleteRule).toHaveBeenCalledWith(7));
 		expect(toasts.find(item => item.message === 'Rule deleted')?.actionLabel).toBeUndefined();
+	});
+
+	it('previews and sweeps only organizer actions without editing a mixed rule', async () => {
+		const actions = [
+			{ type: 'add_header', params: { value: 'X-Filed: yes' } },
+			{ type: 'archive' },
+			{ type: 'bcc', params: { address: 'archive@example.test' } },
+			{ type: 'mark_read' }
+		];
+		api.listRules.mockResolvedValue([{ ...sampleRule, actions }]);
+		api.applyRuleRetro.mockResolvedValue({ actionId: 'mixed', status: 'queued' });
+		api.getApplyStatus.mockResolvedValue({ status: 'done', processed: 2 });
+		render(RulesPage);
+		await screen.findByText(sampleRule.name);
+		expect(screen.queryByRole('button', { name: 'Edit rule' })).not.toBeInTheDocument();
+		await fireEvent.click(screen.getByRole('button', { name: 'Apply to existing mail' }));
+		const apply = screen.getByRole('button', { name: 'Apply now' });
+		await waitFor(() => expect(apply).toBeEnabled());
+		expect(api.replayRule).toHaveBeenCalledWith({
+			conditions: sampleRule.conditions, actions: [{ type: 'archive' }, { type: 'mark_read' }]
+		}, expect.any(AbortSignal));
+		await fireEvent.click(apply);
+		expect(api.applyRuleRetro).toHaveBeenCalledWith(7, '90d', expect.any(AbortSignal));
+		expect(await screen.findByText('Applied to 2 message(s).')).toBeVisible();
+		expect(api.updateRule).not.toHaveBeenCalled();
+	});
+
+	it('keeps Undo available while an unsaved draft is open and retries after closing it', async () => {
+		api.listRules.mockResolvedValueOnce([sampleRule]).mockResolvedValueOnce([]);
+		render(RulesPage);
+		render(Toast);
+		await fireEvent.click(await screen.findByRole('button', { name: 'Delete rule' }));
+		const undo = await screen.findByRole('button', { name: 'Undo' });
+		await fireEvent.click(screen.getByRole('button', { name: 'New rule' }));
+		const name = screen.getByRole('textbox', { name: 'Name' });
+		await fireEvent.input(name, { target: { value: 'Draft in progress' } });
+		await fireEvent.click(undo);
+		expect(await screen.findByRole('alert')).toHaveTextContent('Finish the current change, then try Undo again.');
+		expect(name).toHaveValue('Draft in progress');
+		expect(api.createRule).not.toHaveBeenCalled();
+		await fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+		await fireEvent.click(screen.getByRole('button', { name: 'Undo' }));
+		expect(await screen.findByText('Rule restored')).toBeVisible();
+		expect(api.createRule).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ name: sampleRule.name }));
 	});
 
 	it('shows and restores a nested rule without flattening it into editor rows', async () => {
