@@ -2,9 +2,12 @@
 -- messages must exist in a tagged folder for an unsaved draft to match.
 BEGIN;
 SELECT plan(22);
-SELECT count(*) AS baseline FROM public.messages
- WHERE received_at BETWEEN now() - interval '90 days' AND now()
-   AND NOT is_deleted AND NOT is_draft \gset
+-- Measure the existing sample at the public boundary. An undone copy can
+-- retain a cleared $draft keyword and still be ineligible for replay.
+SET LOCAL ROLE setjoin_worker;
+SELECT (public.admin_transport_replay('{"field":"subject","op":"equals","value":"Sample A"}',
+    '[{"type":"archive"}]')->>'totalScanned')::int AS baseline \gset
+RESET ROLE;
 SELECT mk_account('policy-replay') AS mb, mk_account('other-replay') AS other_mb \gset
 SELECT user_id AS actor FROM public.account_scope(:mb) \gset
 SELECT user_id AS other_actor FROM public.account_scope(:other_mb) \gset

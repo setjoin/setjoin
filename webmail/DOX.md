@@ -655,6 +655,10 @@ complete JSON program. New rules start disabled. Existing programs are saved
 only on explicit submission. The DLP editor maps severity to the enforcement
 action and labels keyword, confidence, extension and size inputs as preview-only.
 Its existing save persists the pattern name, regex, severity and enabled state.
+Preserve significant whitespace in both previewed and saved regexes. The API
+replaces the whole list. Load it successfully before enabling edits, allow
+one change at a time through the confirming refresh, and invalidate the edit
+index on tab changes. A failed read or ambiguous write requires a reload.
 
 The shared panel aborts pending previews and clears results on candidate changes,
 errors or dismissal. HURT warnings are advisory. DLP shows counts only and

@@ -4344,6 +4344,7 @@ const zh: Record<string, string> = {
   "policyReplay.attachment_size": "附件大小",
   "policyReplay.byReason": "匹配 {count} · HURT {hurt}",
   "policyReplay.dlpFailed": "无法保存模式。请检查草稿并重试。",
+  "policyReplay.dlpLoadFailed": "无法确认已保存的模式。请关闭已打开的草稿，然后重试以重新加载列表。",
   "policyReplay.editProgram": "编辑 JSON",
   "rules.forwardIncoming": "转发新邮件",
   "rules.forwardEdit": "编辑转发规则",

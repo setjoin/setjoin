@@ -1522,7 +1522,7 @@ BEGIN
         body_text, body_html,
         size_bytes, has_attachments,
         thread_id, raw_ref, sent_at,
-        is_read, is_draft, imap_uid,
+        is_read, is_draft, submission_handed_off, imap_uid,
         priority, sensitivity, read_receipt_requested, delivery_receipt_requested,
         vote_options, scheduled_at,
         held, received_at
@@ -1536,7 +1536,7 @@ BEGIN
         COALESCE(v_parent.thread_id,
           compute_thread_id(v_message_id, v_obj->>'inReplyTo', v_obj->>'references', p_mailbox_id)),
         v_raw_msg, COALESCE(v_scheduled_at, v_now),
-        FALSE, TRUE, next_imap_uid_for_tag(v_first_tag_id),
+        FALSE, TRUE, FALSE, next_imap_uid_for_tag(v_first_tag_id),
         v_priority, v_sensitivity, v_read_rr, v_deliver_rr,
         v_vote_options, v_scheduled_at,
         FALSE, v_now

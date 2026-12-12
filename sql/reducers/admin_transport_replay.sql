@@ -18,7 +18,8 @@ BEGIN
                m.cc_addrs, m.spam_score, m.size_bytes, m.has_attachments
           FROM public.messages m
          WHERE m.received_at BETWEEN now() - interval '90 days' AND now()
-           AND NOT m.is_deleted AND NOT m.is_draft
+           AND NOT m.is_deleted
+           AND public.rule_replay_eligible(m.mailbox_id, m.id, m.received_at, m.is_draft, m.scheduled_at, m.submission_handed_off)
          ORDER BY m.received_at DESC, m.id DESC LIMIT 1000
     ), matched AS MATERIALIZED (
         SELECT m.id, m.mailbox_id, m.received_at, m.thread_id, m.from_addr,

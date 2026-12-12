@@ -1,6 +1,6 @@
 -- #767. Exact reply identity across creation, submission and deferred handoff.
 BEGIN;
-SELECT plan(49);
+SELECT plan(53);
 SELECT mk_account('reply-owner') AS mb, mk_account('reply-other') AS other_mb \gset
 SELECT user_id AS actor, email AS addr FROM mailboxes WHERE id=:mb \gset
 
@@ -78,6 +78,33 @@ UPDATE outbound_queue SET next_attempt_at=now() WHERE mailbox_id=:mb AND message
 SELECT drain_outbound_queue(true);
 SELECT is(rule_was_rescued(:mb, :undo_parent, now(), NULL), true,
     'releasing an undoable reply records its exact parent');
+RESET ROLE;
+
+-- ForceRetry is also a first release, even before the undo timer expires.
+SELECT pg_temp.receive(:mb, '<early@shop.test>') AS early_parent \gset
+SET LOCAL ROLE setjoin_app;
+SELECT pg_temp.draft(:mb, :'addr', to_jsonb(:'early_parent'::text)) AS early_draft \gset
+SET LOCAL ROLE setjoin_worker;
+SELECT (pg_temp.submit(:mb, :actor, :early_draft, '{"onSendUndoWindowSeconds":60}')
+        #>>'{created,sub,id}')::bigint AS early_sent \gset
+SELECT id AS queue_id FROM outbound_queue WHERE mailbox_id=:mb AND message_pk=:early_sent
+    AND status='deferred' AND attempt_count=0 AND next_attempt_at>now() \gset
+SELECT rescue_count AS before_retry FROM rules WHERE mailbox_id=:mb AND id=:rule_id \gset
+SELECT is(rust_mailsec_queue_retry(:queue_id),true,'the worker releases a deferred first attempt early');
+SELECT throws_ok(format('SELECT public.undo_send(%s,%s)',:mb,:early_sent),
+    'BZ022','Undo window has expired','a forced release closes undo immediately');
+SELECT ok(rule_was_rescued(:mb,:early_parent,now(),NULL)
+    AND (SELECT rescue_count=:before_retry+1 FROM rules WHERE mailbox_id=:mb AND id=:rule_id),
+    'early release rescues the exact parent immediately');
+UPDATE outbound_queue SET status='deferred',attempt_count=1,next_attempt_at=now()+interval '1 hour'
+ WHERE mailbox_id=:mb AND message_pk=:early_sent;
+SELECT rust_mailsec_queue_retry(:queue_id);
+DELETE FROM outbound_queue WHERE mailbox_id=:mb AND message_pk=:early_sent;
+SET LOCAL ROLE setjoin_app;
+SELECT ok((SELECT rule_replay_eligible(m.mailbox_id,m.id,m.received_at,m.is_draft,m.scheduled_at,m.submission_handed_off)
+    FROM messages m WHERE m.mailbox_id=:mb AND m.id=:early_sent)
+    AND (SELECT rescue_count=:before_retry+1 FROM rules WHERE mailbox_id=:mb AND id=:rule_id),
+    'early release stays eligible after queue cleanup and retry never rescues twice');
 RESET ROLE;
 
 SELECT pg_temp.receive(:mb, '<smtp@shop.test>') AS smtp_parent \gset
@@ -201,11 +228,14 @@ SELECT is((message_cancel(:mb, :cancel_draft)->>'cancelled')::boolean,true,'pend
 SELECT is(rule_was_rescued(:mb,:cancel_parent,now(),NULL),false,'cancelled scheduled reply never counts');
 
 SELECT pg_temp.submit(:mb,:actor,:cancel_draft,jsonb_build_object('sendAt',now()+interval '2 hours'));
+UPDATE scheduled_actions SET fire_at=now() WHERE mailbox_id=:mb AND action_kind='send'
+    AND status='pending' AND payload->>'message_id'=:'cancel_draft';
 DELETE FROM messages WHERE mailbox_id=:mb AND id=:cancel_draft;
-SELECT is((SELECT scheduled_action_send(a)->>'status' FROM scheduled_actions a
+SELECT is((SELECT scheduled_action_send(a) FROM scheduled_actions a
             WHERE a.mailbox_id=:mb AND a.action_kind='send' AND a.status='pending'
               AND a.payload->>'message_id'=:'cancel_draft'),
-    'permanent_fail', 'missing scheduled draft cannot be submitted');
+    '{"status":"permanent_fail","note":"scheduled message not found"}'::jsonb,
+    'a due action fails specifically because the scheduled draft disappeared');
 SELECT is(rule_was_rescued(:mb,:cancel_parent,now(),NULL),false,'failed scheduled reply never counts');
 RESET ROLE;
 

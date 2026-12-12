@@ -61,9 +61,13 @@ BEGIN
       END IF;
 
       -- R1: load the draft AND verify ownership in the same statement.
-      SELECT * INTO v_msg
-      FROM messages
-      WHERE id = v_email_id AND mailbox_id = p_mailbox_id;
+      SELECT m.* INTO v_msg
+      FROM messages m
+      WHERE m.id = v_email_id AND m.mailbox_id = p_mailbox_id
+        AND m.received_at = (
+          SELECT min(c.received_at) FROM public.messages c
+          WHERE c.mailbox_id = p_mailbox_id AND c.id = v_email_id HAVING count(*) = 1
+        );
 
       IF v_msg.id IS NULL THEN
         v_notCreated := v_notCreated || jsonb_build_object(v_creation_id,
@@ -100,7 +104,8 @@ BEGIN
       IF v_processed_ref IS NOT NULL AND v_processed_ref IS DISTINCT FROM v_msg.raw_ref THEN
         -- lock the draft row for the swap (closes the concurrent-submission TOCTOU)
         SELECT raw_ref INTO v_old_raw_ref
-          FROM messages WHERE id = v_email_id AND mailbox_id = p_mailbox_id FOR UPDATE;
+          FROM messages WHERE id = v_email_id AND mailbox_id = p_mailbox_id
+            AND received_at = v_msg.received_at FOR UPDATE;
         -- orphan the old (unprocessed) blob if no other message references it (raw_ref
         -- is NOT ref-counted; messages is partitioned by received_at so dedup keys on both).
         SELECT COUNT(*) INTO v_shared FROM messages
@@ -109,7 +114,8 @@ BEGIN
           INSERT INTO orphaned_message_blobs(raw_ref) VALUES (v_old_raw_ref) ON CONFLICT DO NOTHING;
         END IF;
         -- swap (R3: ownership in the same WHERE)
-        UPDATE messages SET raw_ref = v_processed_ref WHERE id = v_email_id AND mailbox_id = p_mailbox_id;
+        UPDATE messages SET raw_ref = v_processed_ref WHERE id = v_email_id AND mailbox_id = p_mailbox_id
+          AND received_at = v_msg.received_at;
         v_msg.raw_ref := v_processed_ref;  -- REQUIRED: the immediate send() below passes the snapshot
       END IF;
 
@@ -141,7 +147,7 @@ BEGIN
       -- copy renders blank. Same flag (v_is_enc) that nulls the body.
       IF v_is_enc THEN
         UPDATE messages SET body_text = NULL, body_html = NULL, crypto_type = 'smime-encrypted'
-          WHERE id = v_email_id AND mailbox_id = p_mailbox_id;
+          WHERE id = v_email_id AND mailbox_id = p_mailbox_id AND received_at = v_msg.received_at;
       END IF;
 
       -- Recipients: explicit envelope wins, else message headers.
@@ -257,6 +263,15 @@ BEGIN
             v_patch_val   JSONB;
             v_norm        JSONB := '{}'::JSONB;
           BEGIN
+            -- The retained source is distinct from the newly submitted copy.
+            -- Mark old drafts before a success patch can clear their $draft flag.
+            IF v_msg.is_draft AND v_msg.submission_handed_off IS NULL THEN
+              UPDATE public.messages m SET submission_handed_off = false
+               WHERE m.mailbox_id = p_mailbox_id AND m.id = v_email_id
+                 AND m.received_at = v_msg.received_at AND m.submission_handed_off IS NULL
+                 AND NOT public.rule_replay_eligible(m.mailbox_id,m.id,m.received_at,
+                     m.is_draft,m.scheduled_at,m.submission_handed_off,true);
+            END IF;
             -- The patch map is keyed by an Email id or a "#creationId" back-ref.
             -- We re-key every patch onto the actual draft id (v_email_id) and
             -- delegate to jmap_email_set_update, which enforces p_mailbox_id (R1/R3).

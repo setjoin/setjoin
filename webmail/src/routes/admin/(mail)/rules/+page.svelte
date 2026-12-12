@@ -89,9 +89,13 @@
 	let tab = $state<'rules' | 'dlp'>('rules');
 	let dlpPatterns = $state<DlpPattern[]>([]);
 	let dlpLoading = $state(false);
+	let dlpLoaded = $state(false);
+	let dlpSaving = $state(false);
 	let dlpError = $state('');
 	const canEditDlp = $derived(hasPermission($adminPermissions, 'mail.security'));
 	let editingPattern = $state<number>();
+	const canWriteDlp = $derived(canEditDlp && dlpLoaded && !dlpLoading && !dlpSaving);
+	const canStartDlpEdit = $derived(canWriteDlp && editingPattern === undefined);
 	let dlpTestText = $state('');
 	let dlpTestResults = $state<string[]>([]);
 
@@ -137,51 +141,67 @@
 	}
 
 	async function loadDLP() {
+		if (dlpLoading) return;
+		// PUT replaces the entire list. A failed or partial read must never
+		// become the empty starting point for a new write.
 		dlpLoading = true;
+		dlpLoaded = false;
 		dlpError = '';
+		dlpTestResults = [];
 		try {
 			const res = await adminFetch('/admin/dlp/patterns');
-			dlpPatterns = await res.json();
-		} catch (e) {
-			dlpError = parseError(e).message;
+			if (!res.ok) throw new Error();
+			const list: unknown = await res.json();
+			if (!Array.isArray(list) || !list.every(p => p && typeof p.name === 'string'
+				&& typeof p.regex === 'string' && typeof p.enabled === 'boolean'
+				&& ['critical', 'high', 'medium', 'low'].includes(p.severity))) throw new Error();
+			dlpPatterns = list;
+			dlpLoaded = true;
+		} catch {
+			dlpPatterns = [];
+			dlpError = t('policyReplay.dlpLoadFailed');
 		} finally {
 			dlpLoading = false;
 		}
 	}
 
-	async function saveDLP() {
-		if (dlpLoading) return;
-		dlpLoading = true;
+	async function replacePatterns(rows: DlpPattern[]): Promise<boolean> {
+		if (!canWriteDlp) return false;
+		dlpSaving = true;
 		try {
-			await adminFetch('/admin/dlp/patterns', {
+			const res = await adminFetch('/admin/dlp/patterns', {
 				method: 'PUT',
-				body: JSON.stringify(dlpPatterns)
+				body: JSON.stringify(rows)
 			});
+			if (!res.ok) throw new Error();
 			await loadDLP();
-		} catch (e) {
-			dlpError = parseError(e).message;
+			return true;
+		} catch {
+			// A lost response leaves the replacement outcome unknown.
+			dlpLoaded = false;
+			dlpError = t('policyReplay.dlpLoadFailed');
+			return false;
 		} finally {
-			dlpLoading = false;
+			dlpSaving = false;
 		}
 	}
 
 	function toggleDlpPattern(idx: number) {
-		dlpPatterns[idx].enabled = !dlpPatterns[idx].enabled;
-		saveDLP();
+		if (!canStartDlpEdit || !dlpPatterns[idx]) return;
+		void replacePatterns(dlpPatterns.map((row, i) => i === idx ? { ...row, enabled: !row.enabled } : row));
 	}
 
 	function removeDlpPattern(idx: number) {
-		dlpPatterns.splice(idx, 1);
-		saveDLP();
+		if (!canStartDlpEdit || !dlpPatterns[idx]) return;
+		void replacePatterns(dlpPatterns.filter((_, i) => i !== idx));
 	}
 
 	async function savePattern(index: number, pattern: DlpPattern) {
+		if (index !== editingPattern || (index !== -1 && !dlpPatterns[index])) throw new Error();
 		const rows = [...dlpPatterns];
-		if (index < 0) rows.push(pattern);
+		if (index === -1) rows.push(pattern);
 		else rows[index] = pattern;
-		const res = await adminFetch('/admin/dlp/patterns', { method: 'PUT', body: JSON.stringify(rows) });
-		if (!res.ok) throw new Error('Pattern update failed');
-		await loadDLP();
+		if (!await replacePatterns(rows)) throw new Error();
 	}
 
 	function testDlpPattern() {
@@ -207,7 +227,12 @@
 		}
 	}
 
-	$effect(() => { if (tab === 'dlp') loadDLP(); });
+	function selectTab(id: string) {
+		if (id === tab || (id !== 'rules' && id !== 'dlp')) return;
+		editingPattern = undefined;
+		tab = id;
+		if (tab === 'dlp' && !dlpSaving) void loadDLP();
+	}
 
 	async function toggleRule(r: AdminRule) {
 		if (toggling.has(r.id)) return;
@@ -255,7 +280,7 @@
 </header>
 
 <h2 class="sr-only">{tab === 'rules' ? 'Mailbox and transport rules' : 'Data-loss-prevention patterns'}</h2>
-<Tabs items={TAB_ITEMS} active={tab} onChange={(id: string) => (tab = id as 'rules' | 'dlp')} />
+<Tabs items={TAB_ITEMS} active={tab} onChange={selectTab} />
 
 {#if error}
 	<p class="rules-error" role="alert">{error}</p>
@@ -338,11 +363,13 @@
 {:else}
 	{#if dlpError}
 		<p class="rules-error" role="alert">{dlpError}</p>
+		<Button variant="secondary" size="sm" disabled={dlpSaving || dlpLoading || editingPattern !== undefined}
+			onclick={loadDLP}>{t('common.retry')}</Button>
 	{/if}
 
 	<Card title="DLP patterns">
 		{#snippet actions()}
-			<Button variant="secondary" size="sm" disabled={!canEditDlp || dlpLoading} onclick={() => (editingPattern = -1)}>
+			<Button variant="secondary" size="sm" disabled={!canStartDlpEdit} onclick={() => (editingPattern = -1)}>
 				<Icon name="Plus" size={14} strokeWidth={1.75} />
 				{t('policyReplay.addPattern')}
 			</Button>
@@ -351,15 +378,15 @@
 			{#if editingPattern !== undefined && canEditDlp}
 				{@const index = editingPattern}
 				{#key index}
-					<DlpEditor pattern={dlpPatterns[index]} save={row => savePattern(index, row)} close={() => (editingPattern = undefined)} />
+					<DlpEditor pattern={dlpPatterns[index]} canSave={canWriteDlp} save={row => savePattern(index, row)} close={() => (editingPattern = undefined)} />
 				{/key}
 			{/if}
 
 			{#if dlpLoading}
 				<ListSkeleton rows={4} variant="table" label="Loading patterns…" />
-			{:else if dlpPatterns.length === 0}
+			{:else if dlpLoaded && dlpPatterns.length === 0}
 				<EmptyState title="No DLP patterns configured." />
-			{:else}
+			{:else if dlpLoaded}
 				<Table columns={DLP_COLUMNS} rows={dlpRows}>
 					{#snippet cell(row, col)}
 						{@const p = row as unknown as DlpPattern}
@@ -371,14 +398,14 @@
 						{:else if col.key === 'severity'}
 							<Badge variant={severityVariant(p.severity)} label={p.severity} />
 						{:else if col.key === 'enabled'}
-							<Switch checked={p.enabled} onchange={() => toggleDlpPattern(idx)} disabled={!canEditDlp || editingPattern !== undefined} />
+							<Switch checked={p.enabled} onchange={() => toggleDlpPattern(idx)} disabled={!canStartDlpEdit} />
 						{:else if col.key === 'actions'}
 							{#if canEditDlp}
-								<IconButton label={t('policyReplay.editPattern')} variant="ghost" size="sm" onclick={() => (editingPattern = idx)}>
+								<IconButton label={t('policyReplay.editPattern')} variant="ghost" size="sm" disabled={!canStartDlpEdit} onclick={() => (editingPattern = idx)}>
 									<Icon name="Pencil" size={14} strokeWidth={1.75} />
 								</IconButton>
 							{/if}
-							<IconButton label="Remove pattern" variant="ghost" size="sm" disabled={!canEditDlp || editingPattern !== undefined} onclick={() => removeDlpPattern(idx)}>
+							<IconButton label="Remove pattern" variant="ghost" size="sm" disabled={!canStartDlpEdit} onclick={() => removeDlpPattern(idx)}>
 								<Icon name="Trash2" size={14} strokeWidth={1.75} />
 							</IconButton>
 						{/if}
@@ -390,7 +417,7 @@
 				<h3 class="dlp-test-head">Test patterns</h3>
 				<div class="dlp-test">
 					<div class="dlp-test-field"><Input type="text" placeholder="Paste sample text to test…" bind:value={dlpTestText} /></div>
-					<Button variant="secondary" size="md" onclick={testDlpPattern}>Check</Button>
+					<Button variant="secondary" size="md" disabled={!dlpLoaded || dlpSaving} onclick={testDlpPattern}>Check</Button>
 				</div>
 				{#if dlpTestResults.length > 0}
 					<div class="dlp-results">

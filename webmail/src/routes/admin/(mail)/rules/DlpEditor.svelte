@@ -9,8 +9,9 @@
 	import type { DlpDraft, DlpPattern } from '$lib/admin/policy-replay';
 	import PolicyPreview from './PolicyPreview.svelte';
 
-	let { pattern, save, close }: {
+	let { pattern, canSave, save, close }: {
 		pattern?: DlpPattern;
+		canSave: boolean;
 		save: (draft: DlpPattern) => Promise<void>;
 		close: () => void;
 	} = $props();
@@ -37,7 +38,7 @@
 
 	const draft = $derived.by((): DlpDraft | null => {
 		const blockedFileTypes = terms(extensions).map(ext => ext.replace(/^\./, ''));
-		const regexPatterns = regex.trim() ? [regex.trim()] : [];
+		const regexPatterns = regex.trim() ? [regex] : [];
 		const words = terms(keywords);
 		const maxAttachmentSize = Number(size);
 		const minConfidence = Number(confidence) / 100;
@@ -49,11 +50,11 @@
 
 	async function submit(event: SubmitEvent) {
 		event.preventDefault();
-		if (saving || !name.trim() || !regex.trim()) return;
+		if (!canSave || saving || !name.trim() || !regex.trim()) return;
 		saving = true;
 		failed = false;
 		try {
-			await save({ name: name.trim(), regex: regex.trim(), severity, enabled });
+			await save({ name: name.trim(), regex, severity, enabled });
 			dirty = false;
 			close();
 		} catch {
@@ -66,24 +67,24 @@
 
 <form onsubmit={submit} oninput={() => { dirty = true; failed = false; }}>
 	<div class="fields">
-		<Input type="text" label={t('policyReplay.patternName')} placeholder={t('policyReplay.patternName')} bind:value={name} />
-		<Input type="text" label={t('policyReplay.patternRegex')} placeholder={t('policyReplay.patternRegex')} mono bind:value={regex} />
-		<Select label={t('policyReplay.severity')} bind:value={severity}
+		<Input type="text" label={t('policyReplay.patternName')} placeholder={t('policyReplay.patternName')} disabled={saving} bind:value={name} />
+		<Input type="text" label={t('policyReplay.patternRegex')} placeholder={t('policyReplay.patternRegex')} disabled={saving} mono bind:value={regex} />
+		<Select label={t('policyReplay.severity')} disabled={saving} bind:value={severity}
 			options={Object.keys(actions).map(key => ({ value: key, label: t('policyReplay.' + key) }))} />
-		<Switch checked={enabled} label={t('admin.common.enabled')} onchange={() => { dirty = true; enabled = !enabled; }} />
+		<Switch checked={enabled} disabled={saving} label={t('admin.common.enabled')} onchange={() => { dirty = true; enabled = !enabled; }} />
 	</div>
 	<strong>{t('policyReplay.advanced')}</strong>
 	<p>{t('policyReplay.hint')}</p>
 	<div class="fields">
-		<Input type="text" label={t('policyReplay.keywords')} bind:value={keywords} />
-		<Input type="number" min="0" max="100" label={t('policyReplay.confidence')} bind:value={confidence} />
-		<Input type="text" label={t('policyReplay.extensions')} bind:value={extensions} />
-		<Input type="number" min="0" label={t('policyReplay.size')} bind:value={size} />
+		<Input type="text" label={t('policyReplay.keywords')} disabled={saving} bind:value={keywords} />
+		<Input type="number" min="0" max="100" label={t('policyReplay.confidence')} disabled={saving} bind:value={confidence} />
+		<Input type="text" label={t('policyReplay.extensions')} disabled={saving} bind:value={extensions} />
+		<Input type="number" min="0" label={t('policyReplay.size')} disabled={saving} bind:value={size} />
 	</div>
 	<PolicyPreview {draft} />
-	{#if failed}<p role="alert">{t('policyReplay.dlpFailed')}</p>{/if}
+	{#if failed && canSave}<p role="alert">{t('policyReplay.dlpFailed')}</p>{/if}
 	<div>
-		<Button type="submit" size="sm" disabled={saving || !name.trim() || !regex.trim()}>{t('common.save')}</Button>
+		<Button type="submit" size="sm" disabled={!canSave || saving || !name.trim() || !regex.trim()}>{t('common.save')}</Button>
 		<Button type="button" variant="ghost" size="sm" disabled={saving} onclick={close}>{t('common.cancel')}</Button>
 	</div>
 </form>

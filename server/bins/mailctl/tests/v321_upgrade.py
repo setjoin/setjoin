@@ -53,19 +53,21 @@ def check_result(result, failure=None):
 
 
 def assert_source_parity():
-    """Pin V321 history and verify every current reducer against its last delivery."""
-    require(HEAD >= 322 and sorted(MIGRATIONS) == list(range(319, HEAD + 1)))
-    # V322 replaces three full V321 blocks. Keep immutable historical bytes
-    # covered too, including the retired versions of those three reducers.
-    require(hashlib.sha256(MIGRATIONS[321].read_bytes()).hexdigest()
-            == "32fab452d8cdc8ea3f9a09e2ffb0ad2fbdbdda8ce25b58c909f56abe73eb6455")
+    """Pin superseded history and verify every current reducer against its last delivery."""
+    require(HEAD >= 323 and sorted(MIGRATIONS) == list(range(319, HEAD + 1)))
+    # V322 replaces V321 rule bodies. V323 supersedes V322 submission writers.
+    for version, digest in {
+        321: "32fab452d8cdc8ea3f9a09e2ffb0ad2fbdbdda8ce25b58c909f56abe73eb6455",
+        322: "d62ca5a8ab5fe4709418f1721780587e0161247ea1c653abd7824225052053e7",
+    }.items():
+        require(hashlib.sha256(MIGRATIONS[version].read_bytes()).hexdigest() == digest, version)
     marker = re.compile(rb"^-- Source: (sql/reducers/\w+\.sql)(?: \((\w+)\))?\n", re.M)
     latest = {}
     for version in range(321, HEAD + 1):
         migration = MIGRATIONS[version].read_bytes()
         blocks = list(marker.finditer(migration))
-        if version in (321, 322):
-            require(len(blocks) == {321: 16, 322: 20}[version], version)
+        if version in (321, 322, 323):
+            require(len(blocks) == {321: 16, 322: 20, 323: 12}[version], version)
             require(len({m.groups() for m in blocks}) == len(blocks), version)
         for match in blocks:
             latest[match.groups()] = (migration, match.end())
@@ -353,6 +355,139 @@ class Rehearsal:
             f"WHERE mailbox_id={mailbox} ORDER BY priority", role=APP
         ) == "missing|0|0\narchive|1|1")
 
+    def seed_pre_upgrade_submissions(self):
+        """The historical schedule moved the draft in place. Undo had no durable marker."""
+        mailbox, actor = self.account("v323-legacy")
+        self.sql(
+            f"""
+            WITH old_messages AS (
+                INSERT INTO public.messages(mailbox_id,folder_id,message_id,subject,from_addr,
+                    thread_id,raw_ref,received_at,is_draft,scheduled_at,sent_at,in_reply_to)
+                SELECT {mailbox}, public.get_tag_id('Sent',{mailbox}), '<'||name||'@old.test>', name,
+                       'me@old.test', name, 'raw', now(), draft,
+                       CASE WHEN NOT draft THEN now()-interval '1 hour' END, now(), '<old-parent>'
+                  FROM (VALUES ('v323-legacy-sent',true),('v323-legacy-undone',false)) c(name,draft)
+                RETURNING mailbox_id,id,received_at,is_draft
+            ), completed AS (
+                INSERT INTO public.scheduled_actions(mailbox_id,action_kind,fire_at,status,payload)
+                SELECT mailbox_id,'send',now(),'done',jsonb_build_object('message_id',id,'received_at',received_at)
+                  FROM old_messages WHERE is_draft
+                RETURNING id
+            )
+            INSERT INTO public.scheduled_action_log(action_id,from_status,to_status,outcome,note)
+            SELECT id,'processing','done','done','sent' FROM completed
+            """,
+            role=WORKER,
+        )
+        # A stale timestamp must not claim the withdrawn copy, and an additional
+        # live schedule must not erase the completed copy's worker receipt.
+        self.sql(
+            f"""
+            INSERT INTO public.scheduled_actions(mailbox_id,action_kind,fire_at,payload)
+            SELECT mailbox_id,'send',now()+interval '1 hour',jsonb_build_object(
+                'message_id',id,'received_at',CASE WHEN is_draft THEN received_at
+                                                   ELSE received_at-interval '1 month' END)
+            FROM public.messages WHERE mailbox_id={mailbox}
+            """,
+            role=WORKER,
+        )
+        return mailbox, actor
+
+    def verify_pre_upgrade_submissions(self, mailbox, actor):
+        scope = f"SET app.current_user_id='{actor}'; SET app.current_mailbox_id='{mailbox}';"
+        require(self.sql(
+            f"{scope} SELECT count(*), bool_and(submission_handed_off IS NULL), "
+            "string_agg(subject,',') FILTER (WHERE public.rule_replay_eligible("
+            "mailbox_id,id,received_at,is_draft,scheduled_at,submission_handed_off)) "
+            f"FROM public.messages WHERE mailbox_id={mailbox}", role=APP
+        ) == "2|t|v323-legacy-sent")
+        result = json.loads(self.sql(
+            """SELECT public.admin_transport_replay(
+                '{"field":"subject","op":"starts_with","value":"v323-legacy-"}',
+                '[{"type":"archive"}]')""", role=WORKER
+        ))
+        require(result["matchCount"] == 1 and result["hurtCount"] == 1, result)
+        require(result["hurtBreakdown"]["replied"] == 1 and result["hurtBreakdown"]["rescued"] == 0, result)
+
+    def seed_pre_upgrade_drafts(self):
+        """Exercise the old in-place scheduler and both sides of the keyword change."""
+        mailbox, actor = self.account("v323-pending")
+        scope = f"SET app.current_user_id='{actor}'; SET app.current_mailbox_id='{mailbox}';"
+        drafts_tag, address = self.sql(
+            f"{scope} SELECT public.get_tag_id('Drafts',{mailbox}),email FROM public.mailboxes "
+            f"WHERE id={mailbox} AND user_id={actor}", role=APP
+        ).split("|")
+        payload = {
+            label: {
+                "mailboxIds": {drafts_tag: True},
+                "from": [{"email": address}],
+                "to": [{"email": "customer@shop.test"}],
+                "subject": f"v323-draft-{label}",
+                "bodyValues": {"text": {"value": "Reply", "partId": "text"}},
+            }
+            for label in ("before", "after", "retained")
+        }
+        created = json.loads(self.sql(
+            f"{scope} SELECT public.jmap_email_set_create({mailbox},'{json.dumps(payload)}')", role=APP
+        ))
+        require(set(created["created"]) == set(payload), created)
+        ids = {key: int(item["id"]) for key, item in created["created"].items()}
+        for label in ("before", "after"):
+            submission = json.loads(self.sql(
+                f"SELECT public.jmap_email_submission_set({mailbox},{actor},jsonb_build_object("
+                f"'send',jsonb_build_object('emailId','{ids[label]}','sendAt',now()+interval '1 hour')))",
+                role=WORKER,
+            ))
+            require(submission["created"]["send"]["undoStatus"] == "pending", submission)
+        self.clear_draft_keyword(mailbox, actor, ids["before"])
+        require(self.sql(
+            f"{scope} SELECT count(*),count(*) FILTER (WHERE is_draft) FROM public.messages "
+            f"WHERE mailbox_id={mailbox} AND scheduled_at IS NULL", role=APP
+        ) == "3|2")
+        return mailbox, actor, ids
+
+    def clear_draft_keyword(self, mailbox, actor, draft):
+        scope = f"SET app.current_user_id='{actor}'; SET app.current_mailbox_id='{mailbox}';"
+        patch = json.dumps({str(draft): {"keywords/$draft": False}})
+        result = json.loads(self.sql(
+            f"{scope} SELECT public.jmap_email_set_update({mailbox},'{patch}')", role=APP
+        ))
+        require(str(draft) in result["updated"], result)
+
+    def submit_old_draft(self, mailbox, actor, ids):
+        self.clear_draft_keyword(mailbox, actor, ids["after"])
+        patch = {"emailId": str(ids["retained"]), "onSuccessUpdateEmail": {"#draft": {"keywords/$draft": False}}}
+        submission = json.loads(self.sql(
+            f"SELECT public.jmap_email_submission_set({mailbox},{actor},'{json.dumps({'send': patch})}')",
+            role=WORKER,
+        ))
+        sent = int(submission["created"]["send"]["id"])
+        require(sent not in ids.values(), submission)
+        return sent
+
+    def verify_old_drafts(self, mailbox, actor, ids, sent):
+        scope = f"SET app.current_user_id='{actor}'; SET app.current_mailbox_id='{mailbox}';"
+        result = self.sql(
+            f"{scope} SELECT count(*),count(*) FILTER (WHERE is_draft),"
+            "count(*) FILTER (WHERE submission_handed_off IS FALSE),"
+            "string_agg(id::text,',') FILTER (WHERE public.rule_replay_eligible("
+            "mailbox_id,id,received_at,is_draft,scheduled_at,submission_handed_off)) "
+            f"FROM public.messages WHERE mailbox_id={mailbox}", role=APP
+        )
+        require(result == f"4|0|3|{sent}", result)
+        pending = json.loads(self.sql(
+            f"{scope} SELECT public.jmap_email_submission_get({mailbox})", role=APP
+        ))
+        require({int(item["emailId"]) for item in pending["list"]} == {ids["before"], ids["after"]}, pending)
+        for query in (
+            """SELECT public.admin_transport_replay(
+                '{"field":"subject","op":"starts_with","value":"v323-draft-"}',
+                '[{"type":"archive"}]')""",
+            """SELECT public.admin_dlp_replay('{}',ARRAY['v323-draft-'],1::real,'{}',0,'block')""",
+        ):
+            result = json.loads(self.sql(query, role=WORKER))
+            require(result["matchCount"] == 1, result)
+
     def run(self):
         ledger = self.ledger()
         require(len(ledger) == 1 and ledger[0].startswith("318|"), ledger)
@@ -371,6 +506,8 @@ class Rehearsal:
         self.v320_failures(mailbox, actor, other_actor)
         if self.superuser_dsn:
             self.v320_worker_drift(mailbox, other_actor)
+        historical = self.seed_pre_upgrade_submissions()
+        drafts = self.seed_pre_upgrade_drafts()
         upgrade_out = self.apply()
         require(f"database schema is now at version {HEAD}" in upgrade_out, upgrade_out)
         applied = self.ledger()
@@ -391,6 +528,9 @@ class Rehearsal:
             == "setjoin_worker|t"
         )
         require(self.sql("SELECT has_schema_privilege('setjoin_worker','public','CREATE')") == "f")
+        self.verify_pre_upgrade_submissions(*historical)
+        sent = self.submit_old_draft(*drafts)
+        self.verify_old_drafts(*drafts, sent)
         self.execute_first_chunk(mailbox, actor)
         self.verify_rule_action_outcomes()
         self.v319_tampered_replay()
@@ -400,6 +540,8 @@ class Rehearsal:
         replay_out = self.apply()
         require(replay_out == f"database schema is up to date (version {HEAD})", replay_out)
         require(self.ledger() == applied)
+        self.verify_pre_upgrade_submissions(*historical)
+        self.verify_old_drafts(*drafts, sent)
         require(self.sql("SELECT has_schema_privilege('setjoin_worker','public','CREATE')") == "f")
         print(f"PASS V318 → V{HEAD} owner upgrade, rollback, replay, sweep, return and sender protection")
 

@@ -4592,6 +4592,7 @@ const en: Record<string, string> = {
   "policyReplay.attachment_size": "Attachment size",
   "policyReplay.byReason": "Matches {count} · HURT {hurt}",
   "policyReplay.dlpFailed": "The pattern could not be saved. Check the draft and try again.",
+  "policyReplay.dlpLoadFailed": "Couldn’t confirm the saved patterns. Close any open draft and retry to reload the list.",
   "policyReplay.editProgram": "Edit as JSON",
   "rules.forwardIncoming": "Forward incoming mail",
   "rules.forwardEdit": "Edit forwarding",

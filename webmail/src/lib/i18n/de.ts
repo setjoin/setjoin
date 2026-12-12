@@ -4742,6 +4742,7 @@ const de: Record<string, string> = {
   "policyReplay.attachment_size": "Anhangsgröße",
   "policyReplay.byReason": "Treffer {count} · HURT {hurt}",
   "policyReplay.dlpFailed": "Muster konnte nicht gespeichert werden. Entwurf prüfen und erneut versuchen.",
+  "policyReplay.dlpLoadFailed": "Die gespeicherten Muster konnten nicht bestätigt werden. Schließen Sie offene Entwürfe und laden Sie die Liste erneut.",
   "policyReplay.editProgram": "Als JSON bearbeiten",
   "rules.forwardIncoming": "Eingehende E-Mails weiterleiten",
   "rules.forwardEdit": "Weiterleitung bearbeiten",

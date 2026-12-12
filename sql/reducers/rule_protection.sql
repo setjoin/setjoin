@@ -66,13 +66,12 @@ BEGIN
     RETURN QUERY SELECT EXISTS (
         SELECT 1 FROM public.messages r
          WHERE r.mailbox_id = p_mailbox_id AND r.thread_id = NULLIF(p_thread_id, '')
-           AND NOT r.is_deleted AND NOT r.is_draft
-           AND (r.is_answered OR (r.in_reply_to IS NOT NULL AND r.sent_at <= now()
-                AND (r.reply_parent_id IS NOT NULL OR EXISTS (
-                    SELECT 1 FROM public.message_tags mt
-                    JOIN public.tags t ON t.id = mt.tag_id AND t.mailbox_id = p_mailbox_id
-                     WHERE mt.message_id = r.id AND mt.received_at = r.received_at AND t.name = 'Sent'
-                ))))
+           AND NOT r.is_deleted
+           AND (r.is_answered OR (r.in_reply_to IS NOT NULL
+                AND (r.submission_handed_off OR r.is_draft OR r.scheduled_at IS NOT NULL OR r.sent_at <= now())))
+           -- Without a local parent, a header alone can be an inbound reply.
+           AND public.rule_replay_eligible(r.mailbox_id, r.id, r.received_at, r.is_draft,
+                   r.scheduled_at, r.submission_handed_off, NOT r.is_answered AND r.reply_parent_id IS NULL)
     ),
     COALESCE(p_is_flagged, false) OR p_pinned_at IS NOT NULL,
     COALESCE(p_trusted, false),

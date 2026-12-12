@@ -63,6 +63,11 @@ pub async fn run_case(kind: &str) -> Result<(), BoxError> {
    if !rows.is_empty()||(skipped&&attempt>=5){break}tokio::time::sleep(std::time::Duration::from_millis(50)).await;
   }
   let mut messages=vec![];for row in rows{let mut message:Value=super::legacy_message_row(&row.get::<_,String>(1))?;let msg=row.get::<_,i64>(0);
+   // An approval notification arrives in the recipient's mailbox.
+   // It never records a user submission.
+   if message.as_object_mut().and_then(|row| row.remove("submission_handed_off")) != Some(Value::Null) {
+       return Err("approval notice must have an explicit null submission outcome".into());
+   }
    if message["imap_modseq"]!=expected_modseq{return Err("notification modseq did not advance once".into())} message["imap_modseq"]=json!("<modseq>");
    let message_id=message["message_id"].as_str().ok_or("message id")?.to_string();if !message_id.starts_with(&format!("approval-{id}-{}-",b.user))||!message_id.ends_with("@setjoin"){return Err("unbound notification message ID".into())}
    let text=message["body_text"].as_str().ok_or("text")?.to_string();let html=message["body_html"].as_str().ok_or("html")?.to_string();if message["size_bytes"]!=((text.len()+html.len())as i64){return Err("incorrect notification size".into())}
