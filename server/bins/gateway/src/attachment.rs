@@ -89,7 +89,7 @@ impl AttachmentCommands {
             );
             res
         };
-        let Some(hash) = String::from_utf8(crate::inventory::unescape(target))
+        let Some(hash) = String::from_utf8(crate::routes::unescape(target))
             .ok()
             .filter(|h| Some(h.as_str()) == claim["sha256"].as_str())
         else {

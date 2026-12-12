@@ -151,7 +151,7 @@ pub fn run_cli() -> ExitCode {
     // Capture and scrub NOTIFY_SOCKET immediately so child processes never inherit it.
     let sd_notify = SdNotify::from_env_and_scrub();
 
-    if let Some(error) = setjoin_gateway::inventory::override_error_from_env() {
+    if let Some(error) = setjoin_gateway::routes::override_error_from_env() {
         eprintln!("setjoind: {error}");
         return ExitCode::FAILURE;
     }

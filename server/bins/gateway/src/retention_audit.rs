@@ -473,7 +473,7 @@ impl<K: KeySource + 'static> Intercept for RetentionAuditRoute<K> {
             }
             if delete {
                 let target =
-                    crate::inventory::unescape(r.uri().path().rsplit('/').next().unwrap_or(""));
+                    crate::routes::unescape(r.uri().path().rsplit('/').next().unwrap_or(""));
                 let Some(target) = std::str::from_utf8(&target)
                     .ok()
                     .and_then(|s| s.parse::<i64>().ok())
@@ -507,7 +507,7 @@ impl<K: KeySource + 'static> Intercept for RetentionAuditRoute<K> {
             if update {
                 use crate::compliance::pointer;
                 let target =
-                    crate::inventory::unescape(r.uri().path().rsplit('/').next().unwrap_or(""));
+                    crate::routes::unescape(r.uri().path().rsplit('/').next().unwrap_or(""));
                 let Some(target) = std::str::from_utf8(&target)
                     .ok()
                     .and_then(|s| s.parse::<i64>().ok())

@@ -147,7 +147,7 @@ enum Kind {
 }
 
 fn kind(method: &Method, path: &str) -> Option<Kind> {
-    use crate::inventory::path_score as hit;
+    use crate::routes::path_score as hit;
     let get = matches!(*method, Method::GET | Method::HEAD);
     let post = *method == Method::POST;
     let delete = *method == Method::DELETE;
@@ -202,7 +202,7 @@ fn kind(method: &Method, path: &str) -> Option<Kind> {
 
 /// The #288 sub-router-c routes (the catch-alls and asrbot stay with Go).
 fn kind_c(get: bool, post: bool, path: &str) -> Option<Kind> {
-    use crate::inventory::path_score as hit;
+    use crate::routes::path_score as hit;
     if post && hit("/api/meet/{id}/local/lease", path).is_some() {
         Some(Kind::LocalLease)
     } else if post && hit("/api/meet/{id}/local/{rid}/heartbeat", path).is_some() {
@@ -224,7 +224,7 @@ fn kind_c(get: bool, post: bool, path: &str) -> Option<Kind> {
 
 /// The #287 sub-router-b routes.
 fn kind_b(get: bool, post: bool, delete: bool, path: &str) -> Option<Kind> {
-    use crate::inventory::path_score as hit;
+    use crate::routes::path_score as hit;
     let verb = |name: &str| {
         post && hit(
             &format!("/api/meet/{{id}}/presentation/{{pid}}/{name}"),
@@ -343,8 +343,8 @@ impl<K: KeySource + 'static> Intercept for MeetRoute<K> {
             if kind == Kind::AdminRecordings {
                 // Go mounts this under adminLimit and drive.view only: no
                 // feature.meet, entitlement or LiveKit gate.
-                let decoded = String::from_utf8_lossy(&crate::inventory::unescape(r.uri().path()))
-                    .into_owned();
+                let decoded =
+                    String::from_utf8_lossy(&crate::routes::unescape(r.uri().path())).into_owned();
                 let path = decoded.strip_prefix("/api").unwrap_or(&decoded).to_owned();
                 return c::registry(&factory, &auth, &client_ip, &r, &c, id, &language, &path)
                     .await;
@@ -358,7 +358,7 @@ impl<K: KeySource + 'static> Intercept for MeetRoute<K> {
                 }
             }
             let decoded =
-                String::from_utf8_lossy(&crate::inventory::unescape(r.uri().path())).into_owned();
+                String::from_utf8_lossy(&crate::routes::unescape(r.uri().path())).into_owned();
             let path = decoded.strip_prefix("/api").unwrap_or(&decoded).to_owned();
             let Ok(user) = factory.mint_user_from_authorized(&auth, &client_ip).await else {
                 return plain(500, "internal error", &c, id);
@@ -390,7 +390,7 @@ impl<K: KeySource + 'static> Intercept for MeetRoute<K> {
             }
             let segments: Vec<&str> = r.uri().path().split('/').collect();
             let unescaped = |i: usize| {
-                String::from_utf8_lossy(&crate::inventory::unescape(segments[i])).into_owned()
+                String::from_utf8_lossy(&crate::routes::unescape(segments[i])).into_owned()
             };
             match kind {
                 Kind::List => read(
@@ -1292,13 +1292,13 @@ async fn public(
         Ok(true) => {}
         Ok(false) | Err(_) => return plain(404, "not found", c, id),
     }
-    let decoded = String::from_utf8_lossy(&crate::inventory::unescape(r.uri().path())).into_owned();
+    let decoded = String::from_utf8_lossy(&crate::routes::unescape(r.uri().path())).into_owned();
     let path = decoded.strip_prefix("/api").unwrap_or(&decoded).to_owned();
     let segments: Vec<String> = r
         .uri()
         .path()
         .split('/')
-        .map(|s| String::from_utf8_lossy(&crate::inventory::unescape(s)).into_owned())
+        .map(|s| String::from_utf8_lossy(&crate::routes::unescape(s)).into_owned())
         .collect();
     let slug = segments[4].clone();
     if kind == Kind::PublicCreate {

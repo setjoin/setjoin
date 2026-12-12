@@ -2030,7 +2030,6 @@ async fn oracle_gateway(upstream: std::net::SocketAddr) -> Result<std::net::Sock
         },
         RouteTable::proxy_all(),
     )?
-    .with_auth_upstream(uri.clone())?
     .with_rust_auth_upstream(uri)?;
     tokio::spawn(gateway.serve(listener));
     Ok(address)

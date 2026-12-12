@@ -143,9 +143,8 @@ pub(super) async fn run(what: Action, mut r: Request<Body>, e: &Env<'_>) -> Resp
         .unwrap_or("")
         .to_owned();
     let mut segments = r.uri().path().split('/');
-    let app =
-        crate::guests_input::go_utf8(&crate::inventory::unescape(segments.nth(4).unwrap_or("")));
-    let operation_id = crate::guests_input::go_utf8(&crate::inventory::unescape(
+    let app = crate::guests_input::go_utf8(&crate::routes::unescape(segments.nth(4).unwrap_or("")));
+    let operation_id = crate::guests_input::go_utf8(&crate::routes::unescape(
         r.uri().path().split('/').nth(6).unwrap_or(""),
     ));
     let finish = |outcome| match crate::office::command_result(outcome, &e.raw_path, e.c, e.id) {

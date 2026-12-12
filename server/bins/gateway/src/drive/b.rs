@@ -5,12 +5,12 @@ pub(super) fn matches(r: &Request<Body>) -> bool {
     super::content::matches(r)
         || simple_match(r)
         || (r.method() == hyper::Method::POST
-            && crate::inventory::path_score("/api/drive/files/{id}/branches", r.uri().path())
+            && crate::routes::path_score("/api/drive/files/{id}/branches", r.uri().path())
                 .is_some())
         || matches!(r.method().as_str(), "GET" | "HEAD")
             && ["/api/drive/spaces/{id}/activity", "/api/drive/search"]
                 .iter()
-                .any(|p| crate::inventory::path_score(p, r.uri().path()).is_some())
+                .any(|p| crate::routes::path_score(p, r.uri().path()).is_some())
 }
 pub(super) async fn handle<K: KeySource + 'static>(
     mut r: Request<Body>,
@@ -23,8 +23,7 @@ pub(super) async fn handle<K: KeySource + 'static>(
     store: Option<Arc<crate::recovery_worker::S3Store>>,
 ) -> Response<Body> {
     let scope = if *r.method() == hyper::Method::GET
-        && crate::inventory::path_score("/api/drive/versions/{id}/content", r.uri().path())
-            .is_some()
+        && crate::routes::path_score("/api/drive/versions/{id}/content", r.uri().path()).is_some()
     {
         crate::deny::Scope::DriveUser
     } else {
@@ -40,7 +39,7 @@ pub(super) async fn handle<K: KeySource + 'static>(
         return problem(503, "service unavailable", None, &c, id);
     };
     let id = crate::jmap::reply::request_id(r.headers().get("x-request-id"), random);
-    let path = String::from_utf8_lossy(&crate::inventory::unescape(r.uri().path()))
+    let path = String::from_utf8_lossy(&crate::routes::unescape(r.uri().path()))
         .strip_prefix("/api")
         .unwrap_or("")
         .to_owned();
@@ -532,7 +531,7 @@ fn simple_spec(r: &Request<Body>) -> Option<&'static Simple> {
     SIMPLE.iter().find(|s| {
         (r.method().as_str() == s.method
             || (r.method() == hyper::Method::HEAD && s.method == "GET"))
-            && crate::inventory::path_score(s.path, r.uri().path()).is_some()
+            && crate::routes::path_score(s.path, r.uri().path()).is_some()
     })
 }
 fn simple_match(r: &Request<Body>) -> bool {
@@ -584,7 +583,7 @@ async fn simple(
         );
     }
     if spec.name == "remove_label"
-        && std::str::from_utf8(&crate::inventory::unescape(
+        && std::str::from_utf8(&crate::routes::unescape(
             r.uri().path().rsplit('/').next().unwrap_or(""),
         ))
         .is_err()
@@ -593,7 +592,7 @@ async fn simple(
     }
     let restore_source = if spec.name == "restore_version" {
         let raw = r.uri().path().split('/').nth(6).unwrap_or("");
-        let raw = go_utf8(&crate::inventory::unescape(raw));
+        let raw = go_utf8(&crate::routes::unescape(raw));
         let source = match raw.parse::<i64>() {
             Ok(v) => v,
             Err(_) => return problem(400, "invalid version id", Some(path), c, id),
@@ -661,7 +660,7 @@ async fn simple(
             }
         }
     } else {
-        json!({"label":go_utf8(&crate::inventory::unescape(r.uri().path().rsplit('/').next().unwrap_or(""))),"space":query(&r,"space"),"all":query(&r,"all").as_deref()==Some("1")})
+        json!({"label":go_utf8(&crate::routes::unescape(r.uri().path().rsplit('/').next().unwrap_or(""))),"space":query(&r,"space"),"all":query(&r,"all").as_deref()==Some("1")})
     };
     if spec.name == "history" {
         let limit = match query(&r, "limit").filter(|s| !s.is_empty()) {
@@ -705,7 +704,7 @@ async fn simple(
         body["sourceVersionId"] = json!(source);
     }
     if spec.name == "office_revoke" {
-        let raw = go_utf8(&crate::inventory::unescape(
+        let raw = go_utf8(&crate::routes::unescape(
             r.uri().path().rsplit('/').next().unwrap_or(""),
         ));
         let Some(uuid) = launch_uuid(&raw) else {
@@ -1133,7 +1132,7 @@ fn sign_history_cursor(next: &Value) -> String {
 }
 
 fn path_value(r: &Request<Body>, index: usize) -> String {
-    go_utf8(&crate::inventory::unescape(
+    go_utf8(&crate::routes::unescape(
         r.uri().path().split('/').nth(index).unwrap_or(""),
     ))
 }

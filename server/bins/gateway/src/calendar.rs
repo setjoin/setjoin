@@ -90,13 +90,13 @@ fn action(method: &Method, path: &str) -> Option<Action> {
     ];
     table
         .iter()
-        .filter(|(ok, pattern, _)| *ok && crate::inventory::path_score(pattern, path).is_some())
-        .max_by_key(|(_, pattern, _)| crate::inventory::path_score(pattern, path))
+        .filter(|(ok, pattern, _)| *ok && crate::routes::path_score(pattern, path).is_some())
+        .max_by_key(|(_, pattern, _)| crate::routes::path_score(pattern, path))
         .map(|(_, _, action)| *action)
 }
 
 fn decode(segment: &str) -> String {
-    crate::guests_input::go_utf8(&crate::inventory::unescape(segment))
+    crate::guests_input::go_utf8(&crate::routes::unescape(segment))
 }
 
 /// Go's `r.URL.Query().Get(name)`: first match; a pair with a bad escape or a

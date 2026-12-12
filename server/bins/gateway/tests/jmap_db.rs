@@ -385,6 +385,7 @@ impl<F: std::future::Future> std::future::Future for CatchUnwind<F> {
 // A second, test-only family exercises the shared authorization boundary
 // through the real front door without using the JMAP adapter's internals.
 struct AuthContextProbe {
+    fallback: setjoin_gateway::Upstream,
     exec: AppPool,
     keys: Arc<Jwks>,
 }
@@ -401,6 +402,7 @@ impl setjoin_gateway::Intercept for AuthContextProbe {
     ) -> setjoin_gateway::BoxFuture<hyper::Response<setjoin_gateway::Body>> {
         let exec = self.exec.clone();
         let keys = self.keys.clone();
+        let fallback = self.fallback.clone();
         Box::pin(async move {
             let Some(auth) = setjoin_authz::authorize(
                 &exec,
@@ -412,7 +414,7 @@ impl setjoin_gateway::Intercept for AuthContextProbe {
             )
             .await
             else {
-                return ctx.upstream.forward(req, &ctx.identity).await;
+                return fallback.forward(req, &ctx.identity).await;
             };
             let identity = auth.context();
             let body = json!({
@@ -445,6 +447,7 @@ db_case!(
             upstream,
             "",
             RouteTable::proxy_all().with(AuthContextProbe {
+                fallback: common::replay_client(upstream),
                 exec: e.exec.clone(),
                 keys,
             }),
@@ -507,6 +510,7 @@ db_case!(shared_auth_context_tracks_live_role_revocation, |e| {
         upstream,
         "",
         RouteTable::proxy_all().with(AuthContextProbe {
+            fallback: common::replay_client(upstream),
             exec: e.exec.clone(),
             keys,
         }),
@@ -570,6 +574,7 @@ db_case!(live_roles_honor_expiry_and_jit_activation, |e| {
         upstream,
         "",
         RouteTable::proxy_all().with(AuthContextProbe {
+            fallback: common::replay_client(upstream),
             exec: e.exec.clone(),
             keys,
         }),

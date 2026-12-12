@@ -62,14 +62,14 @@ fn action(method: &Method, path: &str) -> Option<Action> {
     ];
     table
         .iter()
-        .filter(|(ok, pattern, _)| *ok && crate::inventory::path_score(pattern, path).is_some())
-        .max_by_key(|(_, pattern, _)| crate::inventory::path_score(pattern, path))
+        .filter(|(ok, pattern, _)| *ok && crate::routes::path_score(pattern, path).is_some())
+        .max_by_key(|(_, pattern, _)| crate::routes::path_score(pattern, path))
         .map(|(_, _, action)| *action)
 }
 
 /// Go's `r.PathValue`: the percent-decoded segment at `index` of the full path.
 fn segment(path: &str, index: usize) -> String {
-    crate::guests_input::go_utf8(&crate::inventory::unescape(
+    crate::guests_input::go_utf8(&crate::routes::unescape(
         path.split('/').nth(index).unwrap_or(""),
     ))
 }
@@ -414,7 +414,7 @@ impl<K: KeySource + 'static> Intercept for AdminScopeSetsRoute<K> {
 
 /// Go sees the `/api`-stripped request path, decoded.
 fn segment_path(path: &str) -> String {
-    crate::guests_input::go_utf8(&crate::inventory::unescape(
+    crate::guests_input::go_utf8(&crate::routes::unescape(
         path.strip_prefix("/api").unwrap_or(path),
     ))
 }

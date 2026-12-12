@@ -60,10 +60,18 @@ async fn bare_spa_subtree_paths_never_reach_a_loosely_matching_adapter() {
     ] {
         let response = common::send(
             address,
-            Request::builder().method(method).uri(path).body(common::full("")).unwrap(),
+            Request::builder()
+                .method(method)
+                .uri(path)
+                .body(common::full(""))
+                .unwrap(),
         )
         .await;
-        assert_eq!(response.status().as_u16(), 404, "{method} {path} reached the adapter");
+        assert_eq!(
+            response.status().as_u16(),
+            404,
+            "{method} {path} reached the adapter"
+        );
         assert_eq!(
             common::body_bytes(response).await,
             "404 page not found\n",
@@ -104,7 +112,10 @@ async fn rolled_back_f15_f16_requests_count_under_their_owning_family() {
     )
     .unwrap()
     .with_inventory(&inventory.to_string());
-    assert!(rejected.is_err(), "OFF/go-mail F15/F16 inventory must be rejected");
+    assert!(
+        rejected.is_err(),
+        "OFF/go-mail F15/F16 inventory must be rejected"
+    );
 
     let address = boot(&bundled(), RouteTable::proxy_all()).await;
     for path in [
@@ -113,15 +124,32 @@ async fn rolled_back_f15_f16_requests_count_under_their_owning_family() {
         "/api/office/wopi/files/1",
         "/api/admin/office",
     ] {
-        let response = common::send(address, Request::get(path).body(common::full("")).unwrap()).await;
+        let response =
+            common::send(address, Request::get(path).body(common::full("")).unwrap()).await;
         assert_eq!(response.status().as_u16(), 404, "{path}");
-        assert_eq!(common::body_bytes(response).await, "404 page not found\n", "{path}");
+        assert_eq!(
+            common::body_bytes(response).await,
+            "404 page not found\n",
+            "{path}"
+        );
     }
-    let metrics = common::send(address, Request::get("/_gateway/metrics").body(common::full("")).unwrap()).await;
+    let metrics = common::send(
+        address,
+        Request::get("/_gateway/metrics")
+            .body(common::full(""))
+            .unwrap(),
+    )
+    .await;
     let text = String::from_utf8(common::body_bytes(metrics).await.to_vec()).unwrap();
-    assert!(text.contains("setjoin_gateway_proxied_to_go_total 0\n"), "{text}");
+    assert!(
+        text.contains("setjoin_gateway_proxied_to_go_total 0\n"),
+        "{text}"
+    );
     assert!(text.contains("family=\"F22\"} 0\n"), "{text}");
-    assert!(text.contains("family=\"F16\"} 0\n") && text.contains("family=\"F15\"} 0\n"), "{text}");
+    assert!(
+        text.contains("family=\"F16\"} 0\n") && text.contains("family=\"F15\"} 0\n"),
+        "{text}"
+    );
 }
 
 /// Exercise the normal constructor and HTTP listener without a custom route inventory.
@@ -165,6 +193,13 @@ async fn native_owners_keep_methods_and_special_paths_in_order() {
             "rust",
         ),
         ("HEAD", "/api/chat/channels/7/changes", 200, "", ""),
+        (
+            "GET",
+            "/a%70i/chat/channels/7/changes",
+            404,
+            "",
+            "404 page not found\n",
+        ),
         ("GET", "/healthz", 200, "", "ok\n"),
         ("POST", "/_gateway/healthz", 405, "", "method not allowed\n"),
         ("HEAD", "/_gateway/metrics", 200, "", ""),
@@ -205,5 +240,118 @@ async fn native_owners_keep_methods_and_special_paths_in_order() {
             "{method} {path}"
         );
         assert_eq!(common::body_bytes(response).await, body, "{method} {path}");
+    }
+}
+
+#[tokio::test]
+async fn listener_ownership_precedes_generic_adapters_and_method_errors() {
+    let auth = common::fake_upstream(|req| async move {
+        Response::new(common::full(format!("auth {}", req.uri())))
+    })
+    .await;
+    for direct in [false, true] {
+        let mut routes = RouteTable::default().with(Loose);
+        if !direct {
+            routes = routes.with_catchall(setjoin_gateway::catchall::CatchallRoute::new());
+        }
+        let mut gateway = Gateway::new(
+            Config {
+                upstream: None,
+                trusted_proxies: TrustedProxies::parse("").unwrap(),
+                upstream_header_timeout: setjoin_gateway::proxy::DEFAULT_HEADER_TIMEOUT,
+                edge_limit: None,
+            },
+            routes,
+        )
+        .unwrap()
+        .with_rust_auth_upstream(format!("http://{auth}").parse().unwrap())
+        .unwrap();
+        if direct {
+            let mut records = bundled();
+            records["routes"]
+                .as_array_mut()
+                .unwrap()
+                .retain(|r| r["listener"] == "auth");
+            gateway = gateway.with_inventory(&records.to_string()).unwrap();
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(gateway.serve(listener));
+        let cases: &[_] = if direct {
+            &[
+                ("POST", "/admin/reload", 200, None, "auth /admin/reload"),
+                ("GET", "/health", 200, None, "auth /health"),
+                ("GET", "/terms/pending", 200, None, "auth /terms/pending"),
+                (
+                    "GET",
+                    "/api/terms/pending",
+                    404,
+                    None,
+                    "404 page not found\n",
+                ),
+                (
+                    "OPTIONS",
+                    "/api/admin/rules/42",
+                    404,
+                    None,
+                    "404 page not found\n",
+                ),
+            ]
+        } else {
+            &[
+                ("POST", "/api/admin/reload", 200, None, "rust"),
+                ("GET", "/health", 200, None, "rust"),
+                (
+                    "GET",
+                    "/api/terms/pending?k=%2F",
+                    200,
+                    None,
+                    "auth /terms/pending?k=%2F",
+                ),
+                (
+                    "GET",
+                    "/a%70i/terms/pending",
+                    404,
+                    None,
+                    "404 page not found\n",
+                ),
+                (
+                    "OPTIONS",
+                    "/api/admin/rules/42",
+                    405,
+                    Some("DELETE, GET, HEAD, PATCH, PUT"),
+                    "Method Not Allowed\n",
+                ),
+                (
+                    "GET",
+                    "/api/chat%2Fchannels/7/changes",
+                    404,
+                    None,
+                    "404 page not found\n",
+                ),
+                ("GET", "/api/chat/channels/%FF/changes", 200, None, "rust"),
+            ]
+        };
+        for &(method, path, status, allow, body) in cases {
+            let response = common::send(
+                address,
+                Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .body(common::full(""))
+                    .unwrap(),
+            )
+            .await;
+            let case = format!("{method} {path} direct={direct}");
+            assert_eq!(response.status().as_u16(), status, "{case}");
+            assert_eq!(
+                response.headers().get("allow").map(|v| v.to_str().unwrap()),
+                allow,
+                "{case}"
+            );
+            assert_eq!(common::body_bytes(response).await, body, "{case}");
+        }
+        server.abort();
+        let _ = server.await;
     }
 }

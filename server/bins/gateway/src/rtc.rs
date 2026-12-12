@@ -185,7 +185,7 @@ fn is_rtc(path: &str) -> bool {
         return false;
     };
     let first = rest.split('/').next().unwrap_or("");
-    crate::inventory::unescape(first) == b"rtc"
+    crate::routes::unescape(first) == b"rtc"
 }
 
 /// Go's `net/http` request-line `url.ParseRequestURI` bad-escape rejection

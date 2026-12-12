@@ -16,10 +16,10 @@ impl<K: KeySource + 'static> Intercept for CoreRoute<K> {
         (r.uri().path() == "/api/drive/spaces"
             && matches!(r.method().as_str(), "GET" | "HEAD" | "POST"))
             || (matches!(r.method().as_str(), "GET" | "HEAD" | "POST")
-                && crate::inventory::path_score("/api/drive/spaces/{id}/members", r.uri().path())
+                && crate::routes::path_score("/api/drive/spaces/{id}/members", r.uri().path())
                     .is_some())
             || (matches!(r.method().as_str(), "GET" | "HEAD")
-                && crate::inventory::path_score("/api/drive/spaces/{id}/tree", r.uri().path())
+                && crate::routes::path_score("/api/drive/spaces/{id}/tree", r.uri().path())
                     .is_some())
             || (matches!(r.method().as_str(), "GET" | "HEAD" | "POST")
                 && r.uri().path() == "/api/drive/nodes")
@@ -30,28 +30,28 @@ impl<K: KeySource + 'static> Intercept for CoreRoute<K> {
             || (matches!(r.method().as_str(), "GET" | "HEAD")
                 && r.uri().path() == "/api/drive/visibility-snapshot")
             || (r.method() == hyper::Method::DELETE
-                && crate::inventory::path_score(
+                && crate::routes::path_score(
                     "/api/drive/spaces/{id}/members/{userId}",
                     r.uri().path(),
                 )
                 .is_some())
             || (r.method() == hyper::Method::PATCH
-                && crate::inventory::path_score("/api/drive/spaces/{id}", r.uri().path()).is_some())
+                && crate::routes::path_score("/api/drive/spaces/{id}", r.uri().path()).is_some())
             || (r.method() == hyper::Method::PATCH
-                && crate::inventory::path_score("/api/drive/nodes/{id}", r.uri().path()).is_some())
+                && crate::routes::path_score("/api/drive/nodes/{id}", r.uri().path()).is_some())
             || (r.method() == hyper::Method::POST
-                && crate::inventory::path_score("/api/drive/nodes/{id}/trash", r.uri().path())
+                && crate::routes::path_score("/api/drive/nodes/{id}/trash", r.uri().path())
                     .is_some())
             || (r.method() == hyper::Method::POST
-                && crate::inventory::path_score("/api/drive/nodes/{id}/restore", r.uri().path())
+                && crate::routes::path_score("/api/drive/nodes/{id}/restore", r.uri().path())
                     .is_some())
             || (r.method() == hyper::Method::DELETE
-                && crate::inventory::path_score("/api/drive/nodes/{id}", r.uri().path()).is_some())
+                && crate::routes::path_score("/api/drive/nodes/{id}", r.uri().path()).is_some())
             || (matches!(r.method().as_str(), "HEAD" | "PUT")
-                && crate::inventory::path_score("/api/drive/chunks/{sha256}", r.uri().path())
+                && crate::routes::path_score("/api/drive/chunks/{sha256}", r.uri().path())
                     .is_some())
             || (matches!(r.method().as_str(), "GET" | "HEAD")
-                && crate::inventory::path_score("/api/drive/versions/{id}/preview", r.uri().path())
+                && crate::routes::path_score("/api/drive/versions/{id}/preview", r.uri().path())
                     .is_some())
     }
     fn admits_member(&self, h: hyper::HeaderMap, s: &'static str) -> BoxFuture<bool> {
@@ -92,7 +92,7 @@ impl<K: KeySource + 'static> Intercept for CoreRoute<K> {
             let Ok(user_principal) = factory.mint_user_from_authorized(&auth, &client_ip).await else {
                 return problem(500, "database error", None, &c, id);
             };
-            let decoded = go_utf8(&crate::inventory::unescape(r.uri().path()));
+            let decoded = go_utf8(&crate::routes::unescape(r.uri().path()));
             let path = decoded.strip_prefix("/api").unwrap_or(&decoded).to_owned();
             if path.starts_with("/drive/versions/") {
                 let Some(version) = segment(&r,3).and_then(|s|s.parse::<i64>().ok())
@@ -1290,7 +1290,7 @@ fn problem(
 
 fn segment(r: &Request<Body>, index: usize) -> Option<String> {
     let raw = r.uri().path().strip_prefix("/api")?.split('/').nth(index)?;
-    String::from_utf8(crate::inventory::unescape(raw)).ok()
+    String::from_utf8(crate::routes::unescape(raw)).ok()
 }
 
 #[cfg(test)]

@@ -125,7 +125,7 @@ impl<K: KeySource + 'static> Intercept for AssistRoute<K> {
         *r.method() == Method::POST
             && ["/api/assist/complete", "/api/assist/stream"]
                 .iter()
-                .any(|p| crate::inventory::path_score(p, r.uri().path()).is_some())
+                .any(|p| crate::routes::path_score(p, r.uri().path()).is_some())
     }
 
     fn admits_member(&self, h: hyper::HeaderMap, s: &'static str) -> BoxFuture<bool> {
@@ -174,7 +174,7 @@ impl<K: KeySource + 'static> Intercept for AssistRoute<K> {
                 );
                 return response;
             }
-            let decoded = crate::chat::go_utf8(&crate::inventory::unescape(r.uri().path()));
+            let decoded = crate::chat::go_utf8(&crate::routes::unescape(r.uri().path()));
             let instance = decoded.strip_prefix("/api").unwrap_or(&decoded).to_owned();
             let verdict =
                 crate::deny::admit(&exec, &*keys, &issuer, &r, crate::deny::Scope::Member).await;

@@ -228,7 +228,7 @@ impl<K: KeySource + 'static> Intercept for AgentRoute<K> {
             ("POST", "/api/v1/agent/oauth/register"),
         ]
         .iter()
-        .any(|(m, p)| method == *m && crate::inventory::path_score(p, path).is_some())
+        .any(|(m, p)| method == *m && crate::routes::path_score(p, path).is_some())
     }
 
     fn admits_member(&self, headers: hyper::HeaderMap, scheme: &'static str) -> BoxFuture<bool> {
@@ -2108,7 +2108,6 @@ mod tests {
                 client_ip: "127.0.0.1".parse().unwrap(),
                 proto: "https",
             },
-            upstream: crate::proxy::Upstream::disabled(),
         };
         // /api/v1/agent/confirm/act-1 without GateAdmission fails closed with 401
         let req_confirm = Request::post("/api/v1/agent/confirm/act-1")
@@ -2153,7 +2152,6 @@ mod tests {
                 client_ip: "127.0.0.1".parse().unwrap(),
                 proto: "https",
             },
-            upstream: crate::proxy::Upstream::disabled(),
         };
         let req_conf = Request::builder()
             .method(Method::GET)

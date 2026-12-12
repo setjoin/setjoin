@@ -6,11 +6,12 @@ Parent: [server/AGENTS.md](../../AGENTS.md). Canonical Rust server binary `setjo
 
 Historical front-door and per-family qualification details below document how each surface transferred into `bins/gateway/`:
 
-The gateway chooses local Rust adapters or the Rust auth authority using the
-[compiled HTTP registrations](../../crates/edge-contract/DOX.md). The public
-listener preserves method, path and mount precedence. The final catchall owns
-SPA and subtree fallbacks. The `recorded-routes` Cargo feature exposes historical subsets to conformance tests. Production builds use compiled registrations. Request admission retains the adapter's active
-PolicyGate, session and credential requirements. Only recording adapters receive the historical mail upstream in their request context. The direct Rust auth proxy
+The gateway's `RouteTable` resolves ownership, mounts and methods through the
+[compiled Edge registrations](../../crates/edge-contract/DOX.md). Ordered local
+adapters retain their PolicyGate, session and credential requirements. The final
+catchall owns SPA and subtree fallbacks. The `recorded-routes` feature restricts
+fixtures to conformance tests. Explicit transport adapters own their clients.
+`RequestContext` carries the resolved client identity alone. The direct Rust auth proxy
 supports streamed bodies, upgrades and server-sent events. It replaces
 client-supplied forwarding headers using its configured trusted proxies.
 See [socket activation](../../DOX.md#socket-activation).
@@ -61,36 +62,26 @@ see [HTTPS runtime](#https-runtime-413) and the [transport contract](../../crate
 `GATEWAY_ENABLED` defaults to true. An explicit false value fails startup.
 `--version` prints the Cargo package version without starting the server.
 Split deployments route identity traffic to the configured Rust auth upstream.
-Qualified `/auth/*` entries reach the Rust identity process; unported and
-unknown/invalid method requests keep the same proxy identity/streaming rules.
-Exclusive authserver paths outside `/auth/` also dispatch directly;
-overlapping public paths (health, discovery, admin reload) keep gateway
-ownership. Auth's real `/auth/` registrations override proxy stubs.
-`GATEWAY_RUST_AUTH_UPSTREAM` configures the Rust identity process. Qualified
-auth routes fail closed with 503 when that upstream is absent. Proxy tests
-assert native refresh/version dispatch and no Go-counter contribution;
-unported SAML (#341) preserves the separate Go-auth transport check. Native RP
-login/callback/link and its mixed namespace are ON (#340); the gateway GET-link
-alias retains the auth server's POST-only405. Gateway `GET /terms/pending` and
-`POST /terms/accept` are ON -> `rust-auth` (#363); `inventory.rs` `PINNED_AND_MOUNTED`
-mounts `/setup/status`, `/terms/pending`, `/terms/accept`, `/auth/admin/`, and
-`/auth/admin/users/{id}/impersonate` on both root and `/api/...` (stripping `/api` on
-`Target::RustAuth` forward), so `POST /api/auth/admin/users/{id}/impersonate` outscores
+The Rust identity process handles registered `/auth/*` operations and exclusive
+auth paths. Gateway registrations own shared probes, discovery and public
+reload. Unknown auth paths on the public listener use the root mux.
+`GATEWAY_RUST_AUTH_UPSTREAM` selects the separate Rust identity process.
+A delegated request without an available authority returns 503.
+`GET /terms/pending` and `POST /terms/accept` use Rust auth (#363).
+Edge dual registrations serve these paths, `/setup/status`, `/rtc`, `/rtc/`,
+`/auth/admin/` and `/auth/admin/users/{id}/impersonate` at the root and
+literal `/api/` mount. Delegated dual paths lose the literal mount before
+forwarding and preserve their query. The exact impersonation POST outranks
 the wildcard subtree. `src/auth_admin.rs` (#365) owns `gateway * /auth/admin/`
 (`local-rust` ON, zero `.forward(` calls): bare `/auth/admin` and `/api/auth/admin` redirect
 `307` -> `/auth/admin/` before auth; subtree requests authenticate as `Scope::Member` via
 `deny::admit` + `deny::native_or_unauthorized`, require live `IDENTITY_WRITE` via
 `setjoin_platform::authority` (writing durable `console.denied` on 403), and return
-Go's bare `404 page not found\n` when authorized. The standalone and unified executables reject a nonempty `GATEWAY_ROUTE_INVENTORY` before startup. Unset it to use the compiled routes. The conformance harness can still construct explicit registration subsets for isolated replays.
-`GET /_gateway/metrics` exports Prometheus
-`setjoin_gateway_proxied_to_go_total` and
-`setjoin_gateway_proxied_to_go_by_family_total{family="F01"…"F22"}`
-(F00 unclassified): count attempted Go forwards, including failed dials
-and adapter declines, once at the proxy boundary. Rust replies and
-probes/scrapes add nothing. Counters reset on process restart; with the
-kill switch OFF the scrape path also forwards to Go.
-With `GATEWAY_UPSTREAM` unset, locally served requests work and any Go
-mailserver fallback gets 502, enabling Go-free replay.
+Go's bare `404 page not found\n` when authorized. The standalone and unified executables
+reject a nonempty `GATEWAY_ROUTE_INVENTORY` before startup. Only conformance tests
+can construct a subset of historical registrations. The compatibility metrics
+at `GET /_gateway/metrics` keep both `setjoin_gateway_proxied_to_go_total`
+and `setjoin_gateway_proxied_to_go_by_family_total` at zero.
 
 JMAP (`src/jmap/`, #215/#216/#315): `POST /jmap` serves the qualified Email
 commands natively regardless of `feature.rust_mark_read` and
@@ -106,7 +97,7 @@ attachment preprocessing natively (`src/jmap/smime_decrypt.rs`,
 forwarding before writes. See the JMAP1 details below and
 [family contract](../../crates/domains/jmap/DOX.md).
 
-F05 (#292): every registration is an `/admin` console route, so the inventory matcher mounts the
+F05 (#292): every registration is an `/admin` console route, so the Edge catalog mounts the
 family at `/api` like F01; the mailboxes slice is served by `src/mailboxes.rs` (contract:
 [Mailboxes DOX](../../crates/domains/mailboxes/DOX.md)). Import/export (#425) and all migration
 shapes (#446) are native; [Microsoft provider contract](../../crates/domains/mailboxes/MICROSOFT.md)
@@ -235,8 +226,7 @@ Record: `GOFREE_RECORD_DRAIN=all GOFREE_GO_SOURCE=<sha>`.
   via `PolicyGateHttpAdapter` (`RtcRoute::without_guest_belt`, replacing `SessionAdmission` in `#679`), while standalone `RtcRoute` runs
   `PolicyGate::check_optional_guest_belt` (active guests follow `guest_allowlist`; disallowed or off-program
   guests answer 404, inactive guests 401, unavailable state 503; unauthenticated or invalid JWTs
-  proxy to the SFU for LiveKit token validation). Kill switch: inventory OFF or `GATEWAY_ENABLED=false`. `/meet`, `/meet/` catch-alls stay on Go with the generic
-  ones (#416).
+  proxy to the SFU for LiveKit token validation). The gateway catchall owns the `/meet` and `/meet/` fallbacks (#416).
 - **`meet-reconcile`** (`src/meet_worker.rs`): `RUST_WORKERS_ON=meet-reconcile` with
   `GO_WORKERS_OFF=meet-reconcile` (startup refuses otherwise); worker credential, 60 s tick.
   Legs and gates are Go's (`mailserver/internal/meet/worker*.go`): unconditional drains
@@ -528,7 +518,7 @@ See the [family contract](../../crates/domains/jmap/DOX.md) and HTTP oracle
 `tests/jmap_submission.rs`.
 
 F18 submission REST (#317): `src/jmap/submission_actions.rs` serves the mounted
-`/api/messages/{id}/undo|recall` actions. The inventory mounts F18 `/messages/*`
+`/api/messages/{id}/undo|recall` actions. The Edge catalog mounts F18 `/messages/*`
 registrations at `/api`, preserving pinned `/jmap` paths. `src/jmap/submission_input.rs`
 mirrors Go's folded submission request structs, and `src/jmap/smime_outbound.rs`
 handles native Wave 2b (#328/#356) attachment `multipart/mixed` assembly,
@@ -617,8 +607,8 @@ runtime/CA components remain #405/#420 and guest program admission #406; no
 completed-shape return-to-Go switch is introduced. Drive adapters use actual-path
 scoped admission; non-Drive surfaces continue to reject mirrors.
 The front door answers mailserver global CSRF denials before route budgets
-(#406), including requests sent to either auth upstream. Only an auth-only
-inventory (auth rows present, no gateway rows) models the direct auth listener
+(#406), including requests delegated to Rust auth. An auth-only
+replay (auth rows present, no gateway rows) models the direct auth listener
 and retains authserver's per-route CSRF ordering and response headers (#516).
 `tests/proxy.rs::auth_csrf_is_scoped_to_the_listener` pins cross-origin TOTP
 verify and WebAuthn login finish through both listeners and both auth targets,
@@ -642,8 +632,7 @@ The link-protect oracle accepts GOFREE_LINKPROTECT_DNS_IP (loopback only;
 default 127.0.0.66), so independent workers can own different UDP53 fixtures.
 GOFREE_RESOURCE_PREFIX namespaces and removes its temporary resolver file.
 DNS responses and all golden assertions remain identical.
-Inventory dispatch keeps F06's public `/link-protect` pinned at the root even
-when LocalRust is ON; the generic local-route API mount rule cannot override it.
+Edge mounts F06's public `/link-protect` at the root.
 The link-protect HTTP corpus verifies the actual dispatch and parser together.
 
 ## HTTPS runtime (#413)
@@ -848,9 +837,7 @@ remain LISTEN-only.
 The HTTP report is `{"status":"reloaded"}`. Static boot route registration (SCIM,
 website assets, AD enablement) retains startup configuration; `config.env` changes
 need a process restart. The public bare reload path remains the 308 API alias; auth's
-same-named internal route belongs only to its direct listener. An auth-only inventory
-used by the recording/replay front door selects that listener's `/admin/reload`;
-including gateway listener entries retains the public alias (#516).
+same-named internal route belongs only to its direct listener. The conformance harness checks both listener modes (#516).
 Reload uses Go's `system.config` gate,
 including signed scoped grants, and the existing durable console-denial audit.
 The oracle includes raw responses, audits, repeat/invalid loads, native zero-Go
@@ -956,7 +943,14 @@ F17 CalDAV HTTP method transfer (#426): [Calendar contract](../../crates/domains
 
 ## Owner-approved security fixes (SECFIX3, #509, 2026-11-05)
 
-The global CSRF gate runs before the over-budget branch (#491). Every over-budget request (core and route buckets) is answered with Go's 429; nothing defers to Go (#357). An `/auth/*` spelling no inventory row claims (matched on decoded first segment, excluding `%2F`) bypasses guest admission when unclaimed and gets the root mux's answer (decoded-segment slash redirect to an F21 subtree row, else `CatchallRoute` SPA/404) (#357, #378, src/unmatched.rs). (Persisted Go TLS ticket keys `#503` were retired alongside `tls-ticket-keys` in `#560` in favor of rustls's in-memory `aws-lc-rs` `Ticketer`.)
+The global CSRF gate runs before the over-budget branch (#491). A spent
+core or route bucket returns 429. A bare auth subtree path is subject to
+guest admission and budgets before a trailing slash redirect. Genuinely
+unclaimed auth spellings use the root SPA or 404. Matching decodes the
+first segment without treating `%2F` as a separator (#357, #378, `src/unmatched.rs`).
+Persisted Go TLS ticket keys #503 were retired alongside `tls-ticket-keys` in
+#560 in favor of rustls's in-memory `aws-lc-rs` `Ticketer`.
+
 Failed live authority lookups fail closed in rules, `system.config` and the JMAP session (#484).
 Tests: `secfix3_csrf`, `secfix3_rules`; divergences in `tests/golden/secfix3-divergences.json`.
 OIDC OP public namespace closure (#339): `oidc_namespace::Namespace` is installed
@@ -1085,13 +1079,14 @@ the runner (`migration_runner::imap_config`) never lets a job that is not admini
 host override cannot reach an allowlisted internal host (an admin who wants users to reach a
 private IMAP server migrates them through the admin API).
 
-## Subtree rows and Go-proxy attribution (#472)
+## Structural fallback routing (#472, #682)
 
-The wildcard-method rows `/`, `/api/` (F22), `/chat/` (F12), `/drive/` (F14), `/meet` and `/meet/` (F13) are
-served by the catch-all alone (`Inventory::is_subtree_row`): a request only they claim never reaches a
-concrete adapter that merely matches it. A rolled-back F15/F16 request arrives under `/api` and is claimed
-only by the F22 `/api/` row; `Inventory::proxy_family` counts its Go forward under the owning family
-(F15/F16), not F22. Tests: `tests/subtree_dispatch.rs`.
+Only the catchall can serve the wildcard rows `/`, `/api/`, `/chat/`,
+`/drive/`, `/meet` and `/meet/`. Concrete GET and POST registrations
+at `/api/meet` retain their own adapters. The selected Edge router computes
+the sorted Allow header for a 405, including implicit HEAD for GET. App
+routers expose their own methods only after the app checks. An unknown
+path returns 404 without an Allow header. See `tests/subtree_dispatch.rs`.
 
 ## JMAP families (#369-#377)
 
