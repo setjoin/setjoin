@@ -16,11 +16,6 @@
       "expect": 1,
       "panic": 0
     },
-    "server/bins/auth/src/main.rs": {
-      "unwrap": 0,
-      "expect": 1,
-      "panic": 0
-    },
     "server/bins/mailctl/src/backup.rs": {
       "unwrap": 1,
       "expect": 0,
@@ -132,17 +127,12 @@
       "panic": 0
     },
     "server/bins/updater/src/install.rs": {
-      "unwrap": 4,
+      "unwrap": 2,
       "expect": 0,
       "panic": 0
     },
     "server/bins/updater/src/journal.rs": {
       "unwrap": 1,
-      "expect": 0,
-      "panic": 0
-    },
-    "server/bins/updater/src/legacy.rs": {
-      "unwrap": 2,
       "expect": 0,
       "panic": 0
     },

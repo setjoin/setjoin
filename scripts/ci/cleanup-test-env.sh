@@ -26,7 +26,10 @@ for arg in "$@"; do
   case "$arg" in
     --keep-db) KEEP_DB=true ;;
     --keep-dir) KEEP_DIR=true ;;
-    *) echo "unknown cleanup option" >&2; exit 2 ;;
+    *)
+      echo "unknown cleanup option" >&2
+      exit 2
+      ;;
   esac
 done
 
