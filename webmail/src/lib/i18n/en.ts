@@ -2076,6 +2076,11 @@ const en: Record<string, string> = {
   "admin.system.ha_err_key": "Enter the SSH private key or key path.",
   "admin.system.ha_submit": "Start deployment",
   "admin.system.ha_deploy_failed": "Failed to start HA deployment",
+  "admin.system.network.title": "Network settings",
+  "admin.system.network.listen": "Listen address",
+  "admin.system.network.http_mode": "HTTP port mode",
+  "admin.system.network.hint": "These read-only values show saved settings or server defaults. The active listener can differ. Change network settings in the server configuration.",
+  "admin.system.network.failed": "Could not load network settings.",
 
   // admin.updates.server
   "admin.updates.server.title": "Server updates",
@@ -2256,6 +2261,7 @@ const en: Record<string, string> = {
   "settings.migration.running.title": "Migration in progress",
   "settings.migration.complete.title": "Migration complete",
   "settings.migration.m365.checking": "Checking configuration…",
+  "settings.migration.m365.contact_admin": "Contact your administrator to start a Microsoft 365 migration.",
   "settings.migration.m365.configured":
     "Your administrator has configured Microsoft 365 migration. Contact them to start a migration.",
   "settings.migration.m365.not_configured":

@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
-import { render, screen } from '@testing-library/svelte';
+import { fireEvent, render, screen } from '@testing-library/svelte';
 import Page from './+page.svelte';
 import { reset, user } from '$lib/stores/auth';
 
@@ -34,6 +34,16 @@ describe('Migration Settings Page', () => {
 		expect(screen.getByLabelText('IMAP server')).toBeTruthy();
 		expect(screen.getByLabelText('Username / Email')).toBeTruthy();
 		expect(screen.getByLabelText('Password')).toBeTruthy();
+	});
+
+	it('offers self-service sources without requesting administrator configuration', async () => {
+		render(Page);
+		expect(screen.getByLabelText('IMAP server')).toHaveValue('');
+		await fireEvent.click(screen.getByRole('button', { name: 'Exchange EWS' }));
+		expect(screen.getByLabelText('Server URL')).toHaveValue('');
+		await fireEvent.click(screen.getByRole('button', { name: 'Microsoft 365' }));
+		expect(vi.mocked(fetch).mock.calls.map(([url]) => url)).toEqual(['/auth/me/migration']);
+		expect(screen.getByText('Contact your administrator to start a Microsoft 365 migration.')).toBeVisible();
 	});
 
 	it('disables Next button until test connection succeeds', () => {

@@ -75,8 +75,13 @@ test.describe('Approve-by-email confirmation page @admin', () => {
     expect(statusFor(id)).toBe('applied');
   });
 
-  test('an invalid token shows the error page', async ({ page }) => {
-    await page.goto('/approvals/email/not-a-valid-token.deadbeef');
+  test('an invalid token shows the error page', async ({ page, allowExpectedErrors }) => {
+    allowExpectedErrors({
+      reason: 'The invalid approval link must return the bad-request page.',
+      http: { method: 'GET', status: 400, url: /\/approvals\/email\/not-a-valid-token\.deadbeef$/ },
+    });
+    const response = await page.goto('/approvals/email/not-a-valid-token.deadbeef');
+    expect(response?.status()).toBe(400);
     await expect(page.getByText(/invalid or expired/i)).toBeVisible({ timeout: 10000 });
   });
 });

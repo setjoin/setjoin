@@ -24,13 +24,6 @@ const EXPECTED_HTTP_FAILURES: Record<string, ExpectedHTTPFailure[]> = {
       visible: /Source Configuration/,
     },
   ],
-  "/admin/system": [
-    {
-      status: 404,
-      url: /\/api\/admin\/system\/config\/get\?key=listen\.addr$/,
-      visible: /Default: :443/,
-    },
-  ],
   "/admin/logs": [
     {
       status: 404,
@@ -74,12 +67,22 @@ const EXPECTED_HTTP_FAILURES: Record<string, ExpectedHTTPFailure[]> = {
       visible: /Feature disabled|功能已关闭/,
     },
   ],
-  "/admin/drive": [
-    {
-      status: 404,
-      url: /\/api\/drive\/spaces\?admin=1$/,
-      visible: /Feature disabled|功能已关闭/,
-    },
+};
+
+// The heading can render before a response replaces the page with its error
+// boundary. Require the real initial reads and a usable view after settlement.
+const REQUIRED_GETS: Record<string, string[]> = {
+  "/admin/dmarc": [
+    "/api/admin/dmarc/live",
+    "/api/admin/dmarc/failures?limit=100",
+    "/api/admin/dmarc/trend",
+  ],
+  "/admin/mam/policies": ["/api/admin/mam/policies"],
+  "/admin/terms-of-use": ["/api/admin/terms-of-use"],
+  "/admin/drive": ["/api/drive/spaces?admin=1"],
+  "/admin/system": [
+    "/api/admin/system/config?prefix=listen.addr",
+    "/api/admin/system/config?prefix=http.mode",
   ],
 };
 
@@ -105,7 +108,7 @@ test.describe("Canonical admin route matrix @admin", () => {
         allowExpectedErrors(
           ...expectedFailures.map((expected) => ({
             reason: `${item.path} expects default-stack HTTP ${expected.status} for ${expected.url}`,
-            http: { status: expected.status, url: expected.url },
+            http: { method: "GET", status: expected.status, url: expected.url },
           })),
         );
       }
@@ -140,17 +143,22 @@ test.describe("Canonical admin route matrix @admin", () => {
         }
       });
 
-      const response = await page.goto(item.path, {
-        waitUntil: "domcontentloaded",
-      });
+      const reads = (REQUIRED_GETS[item.path] ?? []).map((path) =>
+        page.waitForResponse((response) => {
+          const url = new URL(response.url());
+          return response.request().method() === "GET" && url.pathname + url.search === path;
+        }),
+      );
+      const [response, ...loaded] = await Promise.all([
+        page.goto(item.path, { waitUntil: "domcontentloaded" }),
+        ...reads,
+      ]);
       expect(response?.status(), `${item.path} document status`).toBeLessThan(
         400,
       );
-      await expect(
-        page
-          .locator('main h1, main [role="heading"][aria-level="1"], h1')
-          .first(),
-      ).toBeVisible();
+      for (const read of loaded) expect(read.status(), read.url()).toBe(200);
+      const heading = page.locator('main h1, main [role="heading"][aria-level="1"], h1').first();
+      await expect(heading).toBeVisible();
       await page.waitForFunction(async () => {
         const trackedWindow = window as typeof window & {
           __setjoinPendingFetches?: number;
@@ -162,10 +170,28 @@ test.describe("Canonical admin route matrix @admin", () => {
         return (trackedWindow.__setjoinPendingFetches ?? 0) === 0;
       });
 
+      await expect(heading).toBeVisible();
+      if (item.path === "/admin/drive") {
+        const spaces = await loaded[0].json();
+        expect(Array.isArray(spaces)).toBe(true);
+        await expect(page.getByText(spaces.length ? "Active checkouts" : "No spaces found.", { exact: true })).toBeVisible();
+      } else if (item.path === "/admin/system") {
+        await expect(page.getByLabel("Listen address")).toHaveValue(":80");
+        await expect(page.getByLabel("HTTP port mode")).toHaveValue("redirect");
+      } else if (item.path === "/admin/terms-of-use") {
+        await expect(page.getByRole("row", { name: /E2E Acceptable Use/ })).toBeVisible();
+      } else if (item.path === "/admin/mam/policies") {
+        await expect(page.getByText("Global Policies", { exact: true })).toBeVisible();
+        await expect(page.getByText("Group Policies", { exact: true })).toBeVisible();
+      } else if (item.path === "/admin/dmarc") {
+        await expect(page.getByRole("columnheader", { name: "Domain", exact: true })).toBeVisible();
+      }
+
       const unexpectedFailures = httpFailures.filter(
         (failure) =>
           !expectedFailures.some(
             (expected) =>
+              failure.method === "GET" &&
               expected.status === failure.status &&
               expected.url.test(failure.url),
           ),
@@ -178,6 +204,7 @@ test.describe("Canonical admin route matrix @admin", () => {
         expect(
           httpFailures.some(
             (failure) =>
+              failure.method === "GET" &&
               expectedFailure.status === failure.status &&
               expectedFailure.url.test(failure.url),
           ),
