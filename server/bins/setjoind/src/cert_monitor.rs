@@ -21,7 +21,7 @@ impl CertMonitor {
         Self { database }
     }
 
-    /// Go checks immediately, then on a ticker created at startup. The source
+    /// Check immediately, then on a ticker created at startup. The source
     /// is evaluated each time so renewal is observed without a restart.
     pub async fn run_until<F, S>(&self, source: F, interval: Duration, shutdown: S)
     where
@@ -55,7 +55,7 @@ fn describe(certs: &[Certificate], now: jiff::Timestamp) -> (&'static str, i32, 
     let Some(cert) = certs.iter().min_by_key(|cert| cert.not_after) else {
         return ("error", 0, "no TLS certificates loaded".into());
     };
-    // Go's int conversion truncates towards zero, including expired certs.
+    // Report whole days, truncating toward zero for expired certificates too.
     let days = (cert.not_after.duration_since(now).as_secs() / 86_400) as i32;
     let subject = if cert.common_name.is_empty() {
         cert.dns_names.first().map_or("", String::as_str)

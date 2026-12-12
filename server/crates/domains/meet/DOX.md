@@ -205,4 +205,7 @@ upgrades. Either end closing terminates the tunnel.
 Run `cargo test --locked -p setjoin-meet` for injected reconciliation, signed
 webhooks and adapter tests. The gateway checks `suite_meet`, the four Meet
 dispatch binaries, `suite_serial_rtc` and `suite_misc` worker cases on
-disposable PG17 databases.
+disposable PG17 databases. The [reconciliation tests](../../../bins/setjoind/tests/meet_worker_recorded.rs)
+use the worker login and local LiveKit, ASR and S3 peers. They check signed
+room grants, per-user notifications, precise state transitions, actual object
+bytes and the resulting Drive version and chunk manifest.

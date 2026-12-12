@@ -10,7 +10,7 @@ setjoin-pg = { path = "../../pg" }
 setjoin-sql-catalog = { path = "../../sql-catalog" }
 setjoin-authz = { path = "../../authz" }
 serde_json = "=1.0.157"
-setjoin-contracts = { path = "../../contracts" }
+setjoin-contracts = { path = "../../contracts", features = ["json"] }
 setjoin-db = { path = "../../db" }
 sha2 = "=0.10.9"
 tokio = { version = "=1.54.1", features = ["rt", "time", "macros", "sync"] }

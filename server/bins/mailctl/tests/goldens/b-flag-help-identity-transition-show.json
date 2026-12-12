@@ -1,6 +1,0 @@
-{
-  "requests": [],
-  "stdout": "",
-  "stderr": "Usage of identity transition show:\n  -json\n    \tJSON output\n  -quiet\n    \tSuppress output\nError: flag: help requested\n",
-  "exit": 1
-}

@@ -1,42 +1,40 @@
 use jiff::{SignedDuration, Timestamp};
-use serde_json::Value;
-use setjoind::cert_monitor::{CertMonitor, Certificate};
 use setjoin_pg::cert_monitor::CertMonitorDatabase;
+use setjoind::cert_monitor::{CertMonitor, Certificate};
 use std::sync::Arc;
 use std::time::Duration as StdDuration;
 
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[tokio::test]
-async fn cert_monitor_matches_frozen_go_health_rows() {
+async fn cert_monitor_records_earliest_expiry_and_renewal_thresholds() {
     let _serial = SERIAL.lock().await;
-    let Some(db) =
-        setjoin_conformance::harness::Db::for_case("cert_monitor_matches_frozen_go_health_rows")
-    else {
+    let Some(db) = setjoin_conformance::harness::Db::for_case(
+        "cert_monitor_records_earliest_expiry_and_renewal_thresholds",
+    ) else {
         return;
     };
-    let dsn = db.dsn;
-    let (client, connection) = tokio_postgres::connect(&dsn, tokio_postgres::NoTls)
+    let (client, connection) = tokio_postgres::connect(&db.dsn, tokio_postgres::NoTls)
         .await
         .unwrap();
     let driver = tokio::spawn(connection);
-    let monitor = Arc::new(CertMonitor::new(CertMonitorDatabase::new(&dsn).unwrap()));
-    let golden: Vec<Value> = serde_json::from_slice(
-        &std::fs::read(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/golden/go-cert-monitor.json"
-        ))
-        .unwrap(),
-    )
-    .unwrap();
-    for (name, days, no_cert, dns_only) in [
-        ("none", 0, true, false),
-        ("expired", -2, false, false),
-        ("seven", 7, false, false),
-        ("fourteen", 14, false, true),
-        ("thirty", 30, false, false),
-        ("healthy", 31, false, false),
+    let monitor = Arc::new(CertMonitor::new(
+        CertMonitorDatabase::new(db.worker_dsn()).unwrap(),
+    ));
+    for (name, days, status) in [
+        ("none", 0, "error"),
+        ("expired", -2, "error"),
+        ("less-than-day", 0, "error"),
+        ("tomorrow", 1, "error"),
+        ("seven", 7, "error"),
+        ("eight", 8, "warn"),
+        ("fourteen", 14, "warn"),
+        ("fifteen", 15, "warn"),
+        ("thirty", 30, "warn"),
+        ("healthy", 31, "ok"),
     ] {
+        let no_cert = name == "none";
+        let dns_only = name == "fourteen";
         let before: i64 = client
             .query_one("SELECT COALESCE(max(id),0) FROM health_history", &[])
             .await
@@ -62,7 +60,11 @@ async fn cert_monitor_matches_frozen_go_health_rows() {
                     } else {
                         subject.clone()
                     },
-                    dns_names: vec![subject.clone()],
+                    dns_names: vec![if dns_only {
+                        subject.clone()
+                    } else {
+                        "alternative.invalid".into()
+                    }],
                 },
             ]
         };
@@ -119,17 +121,26 @@ async fn cert_monitor_matches_frozen_go_health_rows() {
         let row = observed
             .expect("worker did not record health")
             .expect("database observation failed");
-        let details: String = row.get(5);
-        let normalized = details.replace(&subject, "SUBJECT").replace(
-            &not_after
-                .to_zoned(jiff::tz::TimeZone::UTC)
-                .strftime("%Y-%m-%d")
-                .to_string(),
-            "DATE",
-        );
-        let got = serde_json::json!({"case": name, "check_name": row.get::<_,String>(1), "status": row.get::<_,String>(2), "value": row.get::<_,i32>(3), "threshold": row.get::<_,i32>(4), "details": normalized});
-        let want = golden.iter().find(|value| value["case"] == name).unwrap();
-        assert_eq!(&got, want, "{name}");
+        let date = not_after.to_string();
+        let day = &date[..10];
+        let expected_days = if name == "expired" { -1 } else { days as i32 };
+        let expiry = format!("TLS certificate for {subject} expires in {days} days ({day}).");
+        let expected = match name {
+            "none" => "no TLS certificates loaded".to_owned(),
+            "expired" | "less-than-day" => format!(
+                "TLS certificate for {subject} has EXPIRED ({day}). Mail delivery impaired."
+            ),
+            "seven" | "tomorrow" => format!("{expiry} Immediate action required."),
+            "eight" | "fourteen" => format!("{expiry} Prepare renewal."),
+            "fifteen" | "thirty" => expiry,
+            "healthy" => format!("TLS certificate for {subject} valid until {day} ({days} days)."),
+            _ => unreachable!(),
+        };
+        assert_eq!(row.get::<_, &str>(1), "tls_cert");
+        assert_eq!(row.get::<_, &str>(2), status, "{name}");
+        assert_eq!(row.get::<_, i32>(3), expected_days, "{name}");
+        assert_eq!(row.get::<_, i32>(4), 30);
+        assert_eq!(row.get::<_, &str>(5), expected);
     }
     drop(client);
     driver.await.unwrap().unwrap();
@@ -153,7 +164,9 @@ async fn shutdown_cancels_in_flight_health_record() {
         .batch_execute("BEGIN; LOCK TABLE health_history IN SHARE MODE")
         .await
         .unwrap();
-    let monitor = Arc::new(CertMonitor::new(CertMonitorDatabase::new(&db.dsn).unwrap()));
+    let monitor = Arc::new(CertMonitor::new(
+        CertMonitorDatabase::new(db.worker_dsn()).unwrap(),
+    ));
     let subject = "gofree-t10-pending-cert.invalid";
     let (shutdown, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
     let mut worker = tokio::spawn(async move {

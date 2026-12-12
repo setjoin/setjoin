@@ -1,6 +1,0 @@
-{
-  "requests": [],
-  "stdout": "Usage: mailctl auto-update status | enable | disable\n\nFlags (all subcommands): --json, --quiet, --yes/-y\n",
-  "stderr": "",
-  "exit": 0
-}

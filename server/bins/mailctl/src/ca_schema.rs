@@ -1,5 +1,5 @@
-//! Frozen-Go conditional-access document validation used by the CLI's offline seam.
-use crate::client::{go_value, Failure};
+//! Conditional-access document validation used by the CLI's offline seam.
+use crate::client::{display_value, Failure};
 use serde_json::Value;
 const CONDITIONS: &[&str] = &[
     "auth_method",
@@ -76,7 +76,10 @@ fn condition(key: &str, v: &Value) -> Result<(), String> {
             if n.fract() != 0.0 {
                 return bad(
                     "",
-                    &format!("want an integer, got non-integral float64 {}", go_value(v)),
+                    &format!(
+                        "want an integer, got non-integral float64 {}",
+                        display_value(v)
+                    ),
                 );
             }
         }
@@ -214,13 +217,13 @@ pub fn validate(doc: &Value) -> Result<Vec<String>, Failure> {
         } else {
             "number"
         };
-        return Err(format!("BZ085: invalid JSON: json: cannot unmarshal {ty} into Go value of type map[string]interface {{}}").into());
+        return Err(format!("BZ085: invalid JSON: expected a JSON object, got {ty}").into());
     }
     if let Some(v) = doc.get("schemaVersion") {
         if v.as_f64().unwrap_or(0.0) as i64 != 1 {
             return Err(format!(
                 "BZ085: schemaVersion {} is not supported; want 1",
-                go_value(v)
+                display_value(v)
             )
             .into());
         }

@@ -1,32 +1,22 @@
-//! #304: seed-plus-one-tick oracle for `security-event-delivery`. Frozen Go's
-//! real `secevents.Worker.Run` (overlay `tests/conformance/drain/
-//! secevents_tick_test.go.txt`) runs its immediate first drain over a seeded
-//! `security_event_outbox`; the Rust worker's drain must leave the same rows
-//! and hand the same events to the sink in the same order.
-//!
-//! `nil-sink` is Go's production posture: nothing may change. The other cases
-//! inject a sink that answers by event type (the production binary never does).
-//!
-//! Record: `GOFREE_RECORD_DRAIN=all|case,case` (+ `GOFREE_GO_SOURCE`); delete a
-//! golden to re-record it. Replay needs no Go.
-use crate::drain_oracle;
-use drain_oracle::{settle, BoxError, GoTick};
-use serde_json::{json, Value};
+//! Exercise one drain pass through the worker credential against the real
+//! outbox. The receiving sink can block, refuse, or simulate a newer claimant.
+use crate::common::BoxError;
 use setjoin_conformance::harness::Db;
-use setjoin_worker_adapters::secevents::{Event, SecurityEventDelivery, Sink, SinkFuture};
 use setjoin_pg::WorkerPool;
+use setjoin_worker_adapters::secevents::{Event, SecurityEventDelivery, Sink, SinkFuture};
+use std::collections::BTreeMap;
 use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
-use tokio_postgres::{Client, SimpleQueryMessage};
+use tokio_postgres::Client;
 
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[derive(Default)]
 struct Case {
     name: &'static str,
-    /// Go's production nil sink when false.
+    /// A missing sink leaves every row untouched.
     sink: bool,
     deadline_ms: u64,
     batch: usize,
@@ -59,8 +49,7 @@ fn pending(label: &str, ty: &str, attempts: i32, next: i64) -> String {
 }
 
 fn cases() -> Vec<Case> {
-    // The drain batch is shrunk to 20 (Go: the unexported `drainBatch`) so the
-    // bound is reachable inside the overlay's single drain.
+    // Five extra due events exercise the single-pass batch limit.
     let batch = vec![
         "INSERT INTO security_event_outbox(event_type,payload,next_attempt_at) \
          SELECT 'sec.ok', json_build_object('label','n'||lpad(g::text,3,'0'))::jsonb, now() - interval '1 hour' \
@@ -176,17 +165,15 @@ fn cases() -> Vec<Case> {
     ]
 }
 
-/// Answers by event type like the Go overlay's sink.
+/// Record deliveries before returning the configured response.
 struct TestSink {
-    log: Mutex<Vec<Value>>,
+    log: Mutex<Vec<Event>>,
     dsn: String,
 }
 
 impl Sink for TestSink {
     fn deliver(&self, event: Event) -> SinkFuture<'_> {
-        self.log.lock().unwrap().push(
-            json!({"type": event.event_type, "payload": event.payload, "attempts": event.attempts}),
-        );
+        self.log.lock().unwrap().push(event.clone());
         let dsn = self.dsn.clone();
         Box::pin(async move {
             if event.event_type.starts_with("sec.fail") {
@@ -219,37 +206,19 @@ async fn secevents_seed_plus_one_tick() -> Result<(), BoxError> {
         return Ok(());
     };
     let owner = db.connect().await?;
-    let record = std::env::var("GOFREE_RECORD_DRAIN").ok();
-    let only = std::env::var("GOFREE_DRAIN_ONLY").ok();
-    let listed = |filter: &Option<String>, name: &str| {
-        filter
-            .as_deref()
-            .is_none_or(|f| f == "all" || f.split(',').any(|t| t == name))
-    };
-    let mut failures = Vec::new();
-    let mut ran = 0;
-    for case in cases() {
-        let recording = record.is_some() && listed(&record, case.name);
-        if record.is_some() && !recording || !listed(&only, case.name) {
-            continue;
-        }
-        ran += 1;
-        let result = run_case(&db, &owner, &case, recording).await;
-        let _ = owner
-            .batch_execute(
-                "DELETE FROM security_event_outbox; DELETE FROM system_config WHERE key='security_event_outbox_retain_days'",
-            )
-            .await;
-        if let Err(error) = result {
-            failures.push(format!("{}: {error}", case.name));
-        }
+    let cases = cases();
+    assert_eq!(cases.len(), 10);
+    for case in cases {
+        let result = run_case(&db, &owner, &case).await;
+        owner.batch_execute(
+            "DELETE FROM security_event_outbox; DELETE FROM system_config WHERE key='security_event_outbox_retain_days'",
+        ).await?;
+        result.map_err(|e| format!("{}: {e}", case.name))?;
     }
-    assert!(failures.is_empty(), "{}", failures.join("\n"));
-    assert!(ran > 0, "no case selected");
     Ok(())
 }
 
-async fn run_case(db: &Db, owner: &Client, case: &Case, recording: bool) -> Result<(), BoxError> {
+async fn run_case(db: &Db, owner: &Client, case: &Case) -> Result<(), BoxError> {
     owner
         .batch_execute(
             "DELETE FROM security_event_outbox; DELETE FROM system_config WHERE key='security_event_outbox_retain_days'",
@@ -264,123 +233,169 @@ async fn run_case(db: &Db, owner: &Client, case: &Case, recording: bool) -> Resu
         holder.batch_execute("BEGIN").await?;
         holder.batch_execute(sql).await?;
     }
-    let deliveries: Vec<Value> = if recording {
-        let log = drain_oracle::repo_root()?.join(format!("test-results/gofree-{}.log", case.name));
-        let _ = std::fs::remove_file(&log);
-        let mut env = vec![
-            ("GOFREE_SECEVENTS_DSN".to_string(), db.dsn.clone()),
-            (
-                "GOFREE_SECEVENTS_SINK".into(),
-                if case.sink { "test" } else { "none" }.into(),
-            ),
-            (
-                "GOFREE_SECEVENTS_LOG".into(),
-                format!("/src/test-results/gofree-{}.log", case.name),
-            ),
-        ];
-        if case.batch > 0 {
-            env.push(("GOFREE_SECEVENTS_BATCH".into(), case.batch.to_string()));
-        }
-        if case.deadline_ms > 0 {
-            env.push((
-                "GOFREE_SECEVENTS_DEADLINE_MS".into(),
-                case.deadline_ms.to_string(),
-            ));
-        }
-        GoTick {
-            package: "internal/secevents",
-            overlay: "secevents_tick_test.go.txt",
-            test: "TestGoFreeSecEventsTick",
-            file: "gofree_secevents_tick_test.go",
-            env,
-            docker: vec![],
-        }
-        .run()?;
-        let text = std::fs::read_to_string(&log).unwrap_or_default();
-        text.lines()
-            .map(serde_json::from_str)
-            .collect::<Result<_, _>>()?
-    } else {
-        let sink = Arc::new(TestSink {
-            log: Mutex::default(),
-            dsn: db.dsn.clone(),
-        });
-        let mut worker = SecurityEventDelivery::new(
-            WorkerPool::from_dsn(&db.dsn, 2)?,
-            case.sink.then(|| sink.clone() as Arc<dyn Sink>),
-        );
-        if case.deadline_ms > 0 {
-            worker = worker.with_deliver_deadline(Duration::from_millis(case.deadline_ms));
-        }
-        if case.batch > 0 {
-            worker = worker.with_drain_batch(case.batch);
-        }
-        worker.drain_once().await;
-        let log = sink.log.lock().unwrap().clone();
-        log
-    };
+    let start = clock(owner).await?;
+    let sink = Arc::new(TestSink {
+        log: Mutex::default(),
+        dsn: db.dsn.clone(),
+    });
+    let mut worker = SecurityEventDelivery::new(
+        WorkerPool::from_dsn(db.worker_dsn(), 2)?,
+        case.sink.then(|| sink.clone() as Arc<dyn Sink>),
+    );
+    if case.deadline_ms > 0 {
+        worker = worker.with_deliver_deadline(Duration::from_millis(case.deadline_ms));
+    }
+    if case.batch > 0 {
+        worker = worker.with_drain_batch(case.batch);
+    }
+    worker.drain_once().await;
+    let finish = clock(owner).await?;
     if case.lock.is_some() {
         holder.batch_execute("ROLLBACK").await?;
     }
-    let mut rows = observe_rows(owner).await?;
-    // The Go run compiles after the seed, so a seeded timestamp drifts by
-    // minutes; only rows the drain rewrote carry a meaningful offset.
-    for row in rows.as_array_mut().unwrap() {
-        let seeded = before
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|b| b["label"] == row["label"]);
-        if seeded.is_some_and(|b| b["next_raw"] == row["next_raw"]) {
-            row["next_attempt_s"] = json!("unchanged");
+    let after = observe_rows(owner).await?;
+    let log = sink.log.lock().unwrap();
+    let order = match case.name {
+        "secevents-nil-sink" | "secevents-retention-default" | "secevents-retention-configured" => {
+            vec![]
         }
-        row.as_object_mut().unwrap().remove("next_raw");
+        "secevents-deliver-order-and-sweep" => vec!["b-earlier", "a-later", "g-reclaim"],
+        "secevents-failure-backoff-and-cap" => vec![
+            "first-fail",
+            "third-fail",
+            "fourth-fail",
+            "cap-fail",
+            "long-error",
+            "ok-beside",
+        ],
+        "secevents-skip-locked" => vec!["free"],
+        "secevents-delivery-deadline" => vec!["blocks", "after"],
+        "secevents-stale-settlement" => vec!["stolen-ok", "stolen-late"],
+        "secevents-retention-bad-config" => vec!["due"],
+        "secevents-batch-bound" => {
+            assert_eq!(before.len(), 25);
+            before.values().take(20).map(|r| r.label.as_str()).collect()
+        }
+        _ => unreachable!(),
+    };
+    assert_eq!(log.len(), order.len(), "{}: deliveries", case.name);
+    for (event, label) in log.iter().zip(&order) {
+        let previous = &before[&event.id];
+        assert_eq!(previous.label, *label);
+        assert_eq!(event.event_type, previous.event.event_type);
+        assert_eq!(event.payload, previous.event.payload);
+        assert_eq!(event.attempts, previous.event.attempts + 1);
     }
-    if recording && case.sink && rows.as_array() == strip(&before).as_array() {
-        return Err(format!("Go's drain changed nothing: {rows}").into());
+    let prune = match case.name {
+        "secevents-retention-default" => Some("done-100d"),
+        "secevents-retention-configured" => Some("done-10d"),
+        _ => None,
+    };
+    assert_eq!(after.len(), before.len() - usize::from(prune.is_some()));
+    for (id, row) in &before {
+        let label = row.label.as_str();
+        if Some(label) == prune {
+            assert!(!after.contains_key(id));
+            continue;
+        }
+        let next = &after[id];
+        let exhausted = label == "d-exhausted";
+        if !order.contains(&label) && !exhausted {
+            assert_eq!(next, row, "{}: unexpected change to {label}", case.name);
+            continue;
+        }
+        assert_eq!(next.event.payload, row.event.payload);
+        assert_eq!(next.event.event_type, row.event.event_type);
+        let attempts = row.event.attempts + i32::from(!exhausted);
+        assert_eq!(next.event.attempts, attempts);
+        let error = match row.event.event_type.as_str() {
+            "sec.fail" => Some("sink refused sec.fail".to_owned()),
+            "sec.long" => Some("x".repeat(2048)),
+            "sec.block" => Some(format!(
+                "delivery deadline exceeded ({}ms): context deadline exceeded",
+                case.deadline_ms
+            )),
+            _ if exhausted => {
+                Some("delivery attempts exhausted without settlement (5 attempts)".to_owned())
+            }
+            _ => None,
+        };
+        assert_eq!(next.error, error, "{label}");
+        let (status, generation, delay) = if row.event.event_type == "sec.steal" {
+            // A subsequent claimant owns the lease even at the attempt cap.
+            ("pending", row.generation + 2, 120)
+        } else if error.is_none() {
+            ("done", 0, 0)
+        } else if attempts >= 5 {
+            ("failed", 0, 0)
+        } else {
+            ("pending", row.generation + 1, 60_i64 << attempts)
+        };
+        assert_eq!(next.status, status, "{label}");
+        assert_eq!(next.generation, generation, "{label}");
+        assert_eq!(next.delivered.is_some(), status == "done");
+        if let Some(when) = next.delivered {
+            assert!((start..=finish).contains(&when));
+        }
+        let scheduled = next.next_attempt - delay * 1_000_000;
+        assert!(
+            (start..=finish).contains(&scheduled),
+            "{label}: expected delay {delay}s"
+        );
     }
-    settle(
-        case.name,
-        json!({"rows": rows, "deliveries": deliveries}),
-        recording,
-    )
+    Ok(())
 }
 
-/// Rows keyed by their label; ids differ between runs, `next_attempt_at` is
-/// bucketed to 30 s from now.
-async fn observe_rows(owner: &Client) -> Result<Value, BoxError> {
-    let mut rows = Vec::new();
-    for message in owner
-        .simple_query(
-            "SELECT payload->>'label', status, attempts::text, claim_generation::text, \
-                    coalesce(last_error,'<null>'), (delivered_at IS NOT NULL)::text, \
-                    (round(extract(epoch FROM next_attempt_at - now())/30)*30)::bigint::text, \
-                    next_attempt_at::text \
-               FROM security_event_outbox ORDER BY payload->>'label'",
+#[derive(Debug, PartialEq, Eq)]
+struct Outbox {
+    event: Event,
+    label: String,
+    status: String,
+    generation: i32,
+    error: Option<String>,
+    delivered: Option<i64>,
+    next_attempt: i64,
+}
+
+async fn clock(owner: &Client) -> Result<i64, BoxError> {
+    Ok(owner
+        .query_one(
+            "SELECT (extract(epoch FROM clock_timestamp())*1000000)::bigint",
+            &[],
         )
         .await?
-    {
-        if let SimpleQueryMessage::Row(row) = message {
-            rows.push(json!({
-                "label": row.get(0), "status": row.get(1), "attempts": row.get(2),
-                "claim_generation": row.get(3), "last_error": row.get(4),
-                "delivered": row.get(5), "next_attempt_s": row.get(6),
-                "next_raw": row.get(7),
-            }));
-        }
-    }
-    Ok(Value::Array(rows))
+        .get(0))
 }
 
-/// `rows` without the seed-only fields, to tell whether the drain changed anything.
-fn strip(rows: &Value) -> Value {
-    let mut rows = rows.clone();
-    for row in rows.as_array_mut().unwrap() {
-        let row = row.as_object_mut().unwrap();
-        row.remove("next_raw");
-        row.insert("next_attempt_s".into(), json!("unchanged"));
-    }
-    rows
+async fn observe_rows(owner: &Client) -> Result<BTreeMap<i64, Outbox>, BoxError> {
+    let rows=owner.query(
+        "SELECT id,event_type,payload::text,attempts,payload->>'label',status,claim_generation,last_error,
+                (extract(epoch FROM delivered_at)*1000000)::bigint,
+                (extract(epoch FROM next_attempt_at)*1000000)::bigint FROM security_event_outbox", &[],
+    ).await?;
+    Ok(rows
+        .into_iter()
+        .map(|r| {
+            let event = Event {
+                id: r.get(0),
+                event_type: r.get(1),
+                payload: r.get(2),
+                attempts: r.get(3),
+            };
+            (
+                event.id,
+                Outbox {
+                    event,
+                    label: r.get(4),
+                    status: r.get(5),
+                    generation: r.get(6),
+                    error: r.get(7),
+                    delivered: r.get(8),
+                    next_attempt: r.get(9),
+                },
+            )
+        })
+        .collect())
 }
 
 async fn tokio_connect(dsn: &str) -> Result<Client, tokio_postgres::Error> {

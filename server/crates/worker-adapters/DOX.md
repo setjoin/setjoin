@@ -6,4 +6,16 @@ Use only the verified worker pool for cross-tenant work. The schedule runner ren
 
 Complete a legacy trigger only after a committed read confirms the job is absent or terminal. A failed commit or an unreadable status leaves the trigger retryable.
 
+The push worker sends compact UTF-8 JSON for mail and chat. A chat payload contains routing metadata and omits the private message body. Guest digests use quoted excerpts in plain text, with controls escaped as JSON strings before MIME encoding. Signatures and content-addressed object keys cover the actual transmitted bytes. The [worker integration tests](../../bins/setjoind/tests/push_drain_recorded.rs) use local providers, the shared mailctl checks and a local object store.
+
+New mail-work webhooks preserve integer mailbox IDs and generations through durable enqueue, including values above the exact binary64 range. The worker copies only the five approved fields. The delivery worker signs and sends the stored bytes, including existing deliveries already queued under prior formatting. [Mail worker tests](../../bins/setjoind/tests/mail_workers_recorded.rs) verify exact large integers, fractional generations, timestamps, audience and signatures.
+
+Admin jobs claim queued work with the worker credential. A running bulk role or address policy job can belong to a peer. Never reset those rows at startup. Identity diagnostics store a compact manifest and sanitized evidence in a ZIP with a digest and an audit record. The [admin job tests](../../bins/setjoind/tests/admin_job_workers_recorded.rs) check durable rows, queue recovery, notices, artifacts and LiveKit effects.
+
+Scheduled maintenance uses the [cron catalog](src/cron_catalog.rs) and
+[task specifications](src/workers.rs). Only monthly partition creation needs
+the schema owner. Request and worker processes run without the owner login.
+Worker tests verify schedule registration, the exact credential for each task,
+the lease fence, transaction rollback and callback effects.
+
 Verify `suite_serial_drain`, `worker_supervisor` and worker lifecycle cases in `setjoind` against disposable PostgreSQL. Run `check-worker-supervisor.sh` and `check-rust-family-isolation.py` after changing these bindings.

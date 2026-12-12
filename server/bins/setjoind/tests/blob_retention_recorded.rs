@@ -1,10 +1,8 @@
 //! Seed + real PUT + cleanup ticks: WORM producer/consumer handoff at S3/DB seams.
 use crate::common;
-use crate::drain_oracle;
 use http_body_util::BodyExt;
 use hyper::{Method, Request, Response};
 use serde::Deserialize;
-use serde_json::{json, Value};
 use setjoin_conformance::{fixture, harness::Db};
 use setjoin_http_adapters::{
     blobs::{BlobCommands, BlobRoute},
@@ -21,15 +19,22 @@ use std::{
 };
 
 const PAYLOAD: &str = "blobs3 retry payload";
-const CASE: &str = "worm-retention-retry-worker";
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+#[derive(Debug, PartialEq)]
+enum Operation {
+    Stage,
+    Promote,
+    Cleanup,
+    Retain(u16),
+}
+use Operation::*;
 
 #[derive(Default)]
 struct Peer {
     objects: BTreeMap<String, bool>,
-    operations: Vec<Value>,
+    operations: Vec<Operation>,
     retention_calls: usize,
-    accept_all: bool,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
@@ -63,19 +68,6 @@ impl Drop for Env {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn worm_put_retry_is_drained_by_blob_cleanup() -> Result<(), common::BoxError> {
-    run_case(false).await
-}
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn worm_retry_oracle_rejects_a_missing_cleanup_tick() -> Result<(), common::BoxError> {
-    let error = run_case(true)
-        .await
-        .expect_err("missing cleanup must differ");
-    assert!(error.to_string().contains("/objects"), "{error}");
-    eprintln!("MUTANT-REJECTED: blob-cleanup :: missing-retention-tick");
-    Ok(())
-}
-
-async fn run_case(skip_ticks: bool) -> Result<(), common::BoxError> {
     let _serial = SERIAL.lock().await;
     let _env = Env::worm();
     let Some(db) = Db::for_case("blobs3-retention") else {
@@ -102,6 +94,7 @@ async fn run_case(skip_ticks: bool) -> Result<(), common::BoxError> {
                 return Response::builder().status(status).body(common::full("")).unwrap();
             }
             let signed=common::s3::observe(&request,&body).expect("independent SigV4 verification");
+            assert_eq!(signed["signature_valid"],true);
             let key=request.uri().path().strip_prefix("/mailblobs/").unwrap();
             let mut peer=state.lock().unwrap();
             if request.method()==Method::GET&&request.uri().query()==Some("retention="){
@@ -114,8 +107,10 @@ async fn run_case(skip_ticks: bool) -> Result<(), common::BoxError> {
                 let seconds=until.duration_since(jiff::Timestamp::now()).as_secs();
                 assert!((30*86400-300..=30*86400+300).contains(&seconds));
                 peer.retention_calls+=1;
-                let status=if peer.accept_all||peer.retention_calls>2{200}else{403};
-                peer.operations.push(json!({"operation":"retention","key":"<hash>","mode":retention.mode,"retain_days":30,"bypass_governance":request.headers().contains_key("x-amz-bypass-governance-retention"),"signature_valid":signed["signature_valid"],"status":status}));
+                let status=if peer.retention_calls>2{200}else{403};
+                assert_eq!(retention.mode,"GOVERNANCE");
+                assert!(!request.headers().contains_key("x-amz-bypass-governance-retention"));
+                peer.operations.push(Retain(status));
                 if status==403{return Response::builder().status(403).header("content-type","application/xml").body(common::full("<Error><Code>AccessDenied</Code><Message>retention refused</Message></Error>")).unwrap();}
                 return Response::new(common::full(""));
             }
@@ -124,7 +119,7 @@ async fn run_case(skip_ticks: bool) -> Result<(), common::BoxError> {
                 assert_eq!(signed["body"]["sha256"],hash);assert_eq!(signed["body"]["length"],PAYLOAD.len());
                 assert_eq!(request.headers()["content-type"],"text/plain");
                 peer.objects.insert(key.to_owned(),true);
-                peer.operations.push(json!({"operation":"put-temp","sha256":"<hash>","length":PAYLOAD.len(),"content_type":"text/plain","signature_valid":true}));
+                peer.operations.push(Stage);
                 return Response::builder().header("etag","\"temp-etag\"").body(common::full("")).unwrap();
             }
             if request.method()==Method::PUT&&key==hash&&request.headers().contains_key("x-amz-copy-source"){
@@ -132,12 +127,12 @@ async fn run_case(skip_ticks: bool) -> Result<(), common::BoxError> {
                 let source=request.headers()["x-amz-copy-source"].to_str().unwrap().trim_start_matches('/').strip_prefix("mailblobs/").unwrap();
                 assert!(peer.objects.contains_key(source));
                 peer.objects.insert(key.to_owned(),true);
-                peer.operations.push(json!({"operation":"promote","signature_valid":true}));
+                peer.operations.push(Promote);
                 return Response::builder().header("content-type","application/xml").body(common::full("<CopyObjectResult><LastModified>2026-10-31T00:00:00Z</LastModified><ETag>\"canonical\"</ETag></CopyObjectResult>")).unwrap();
             }
             if request.method()==Method::DELETE&&key.starts_with("tmp/blob-upload/"){
                 assert!(peer.objects.remove(key).is_some());
-                peer.operations.push(json!({"operation":"delete-temp","signature_valid":true}));
+                peer.operations.push(Cleanup);
                 return Response::builder().status(204).body(common::full("")).unwrap();
             }
             panic!("unexpected fake S3 operation {} {}",request.method(),request.uri());
@@ -149,25 +144,22 @@ async fn run_case(skip_ticks: bool) -> Result<(), common::BoxError> {
         "test-access",
         "test-secret",
     )?);
-    let work_queue = WorkQueue::new(WorkerPool::from_dsn(&db.dsn, 4).map_err(|e| e.0)?);
+    let worker = WorkerPool::from_dsn(db.worker_dsn(), 4)?;
+    let work_queue = WorkQueue::new(worker.clone());
     let worm_consumer = WormArmConsumer::new(store.clone());
-    let recording = std::env::var_os("GOFREE_RECORD_BLOBS3_RETENTION").is_some();
     let result=async{
         let audit_before: i64=owner.query_one("SELECT count(*) FROM admin_audit_log WHERE user_id=$1",&[&account.user]).await?.get(0);
         let mut notify=db.listen(&format!("tag:{}",account.mailbox)).await?;
-        let put=if recording{
-            let relative=format!("test-results/gofree-drainw/blobs3-put-{}.json",account.user);
-            let output=drain_oracle::repo_root()?.join(&relative);
-            if let Ok(ledger)=std::env::var("GOFREE_RESOURCE_LEDGER"){
-                use std::io::Write;
-                writeln!(std::fs::OpenOptions::new().append(true).open(ledger)?,"Planned WORM PUT recording {} (temporary, assigned fixture actor)",output.display())?;
-            }
-            drain_oracle::GoTick{package:"internal/blob",overlay:"blobs3_retention_tick_test.go.txt",test:"TestGoFreeBlobs3RetentionTicks",file:"gofree_blobs3_retention_tick_test.go",env:vec![
-                ("GOFREE_DRAIN_DSN".into(),db.dsn.clone()),("GOFREE_DRAIN_S3".into(),endpoint.to_string()),("GOFREE_DRAIN_USER".into(),account.user.to_string()),("GOFREE_DRAIN_OUTPUT".into(),format!("/src/{relative}")),
-            ],docker:vec![]}.run()?;
-            let put:Value=serde_json::from_slice(&std::fs::read(&output)?)?;std::fs::remove_file(output)?;put
-        }else{
-            let route=BlobRoute(Arc::new({ let __tx_app = setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn),4).map_err(|e|e.0)?; let __tx_worker = setjoin_pg::WorkerPool::from_dsn(&db.dsn,4).map_err(|e|e.0)?; BlobCommands { tx_factory: crate::common::tx_factory_with(&__tx_app, &__tx_worker),exec: __tx_app,worker_exec: __tx_worker,keys:common::recovery_keys(),issuer:"mailserver".into(),store:store.clone()} }));
+
+        let app = setjoin_pg::AppPool::from_dsn(db.app_dsn(), 4)?;
+        let route = BlobRoute(Arc::new(BlobCommands {
+            tx_factory: common::tx_factory_with(&app, &worker),
+            exec: app,
+            worker_exec: worker,
+            keys: common::recovery_keys(),
+            issuer: "mailserver".into(),
+            store: store.clone(),
+        }));
             let gateway=Gateway::new(Config{trusted_proxies:TrustedProxies::parse("")?,upstream_header_timeout:setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,edge_limit:None},RouteTable::default().with(route))?;
             let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await?;let address=listener.local_addr()?;let task=tokio::spawn(gateway.serve(listener));
             let response=common::send(address,Request::put(format!("/api/blobs/{hash}")).header("host","mail.test").header("origin","http://mail.test").header("content-type","text/plain").header("authorization",format!("Bearer {}",common::recovery_token(account.user))).body(common::full(PAYLOAD))?).await;
@@ -176,47 +168,49 @@ async fn run_case(skip_ticks: bool) -> Result<(), common::BoxError> {
             let metrics=String::from_utf8(common::body_bytes(metrics).await.to_vec())?;
             task.abort();let _=task.await;
             if !setjoin_conformance::active_metrics(&metrics){return Err(format!("invalid host metrics {metrics}").into());}
-            if !skip_ticks{for _ in 0..4{let _ = worm_consumer.drain_once(&work_queue, "worm-recorded", Some(std::time::Duration::ZERO)).await?;}}
-            json!({"status":status,"body":body})
-        };
-        let mut effects=vec![];
-        for (table,predicate) in [("blobs","sha256=$1"),("blob_user_charges","blob_sha256=$1"),("blob_user_usage","user_id=$2 AND $1::text IS NOT NULL")]{
-            for row in owner.query(&format!("SELECT to_jsonb(t)::text FROM {table} t WHERE {predicate} AND $2::bigint IS NOT NULL"),&[&hash,&account.user]).await?{
-                let mut value:Value=serde_json::from_str(&row.get::<_,String>(0))?;
-                for (key,value) in value.as_object_mut().unwrap(){
-                    if key=="user_id"{assert_eq!(value.as_i64(),Some(account.user));*value=json!("<actor>");}
-                    else if matches!(key.as_str(),"sha256"|"blob_sha256"){assert_eq!(value.as_str(),Some(hash.as_str()));*value=json!("<hash>");}
-                    else if key=="minio_ref"{assert_eq!(value.as_str(),Some(format!("mailblobs/{hash}").as_str()));*value=json!("mailblobs/<hash>");}
-                    else if key.ends_with("_at")&&!value.is_null(){value.as_str().ok_or("timestamp type")?.parse::<jiff::Timestamp>()?;*value=json!("<timestamp>");}
-                }
-                effects.push(json!({"table":table,"after":value}));
-            }
+
+        assert_eq!(status, 201);
+        assert!(body.is_empty());
+        assert_eq!(peer.lock().unwrap().operations, [Stage, Promote, Cleanup, Retain(403)]);
+        // The inline attempt failed. The first worker pass fails once more,
+        // the second succeeds, and later passes must find no duplicate work.
+        for expected in [1,1,0,0] {
+            let claimed = worm_consumer.drain_once(&work_queue, "worm-retry", Some(std::time::Duration::ZERO)).await?;
+            assert_eq!(claimed, expected);
         }
-        if !recording && !skip_ticks {
-            let worm_recorded: bool = owner.query_one("SELECT worm_locked_until IS NOT NULL FROM public.blob_gc_state WHERE blob_sha256=$1", &[&hash]).await?.get(0);
-            assert!(worm_recorded, "WormArmConsumer must persist worm_locked_until in blob_gc_state");
+        let ledger = owner.query_one(
+            "SELECT b.content_type,b.minio_ref,b.size_bytes::bigint,c.size_bytes,u.charged_bytes,
+                    b.created_at IS NOT NULL AND c.charged_at IS NOT NULL AND u.updated_at IS NOT NULL,
+                    g.worm_locked_until BETWEEN now()+interval '30 days - 5 minutes' AND now()+interval '30 days 5 minutes'
+             FROM blobs b JOIN blob_user_charges c ON c.blob_sha256=b.sha256
+             JOIN blob_user_usage u ON u.user_id=c.user_id
+             JOIN blob_gc_state g ON g.blob_sha256=b.sha256
+             WHERE b.sha256=$1 AND c.user_id=$2", &[&hash,&account.user],
+        ).await?;
+        assert_eq!(ledger.get::<_,&str>(0),"text/plain");
+        assert_eq!(ledger.get::<_,&str>(1),format!("mailblobs/{hash}"));
+        for column in 2..=4 {
+            assert_eq!(ledger.get::<_,i64>(column), PAYLOAD.len() as i64);
+        }
+        assert!(ledger.get::<_,bool>(5));
+        assert!(ledger.get::<_,bool>(6), "lock horizon must match S3");
+        for table in ["work_items","work_dead_letters"] {
+            let sql=format!("SELECT 1 FROM {table} WHERE kind='blob.worm_arm'");
+            assert!(owner.query(&sql,&[]).await?.is_empty(), "unexpected row in {table}");
         }
         let state:i64=owner.query_one("SELECT jmap_email_state FROM mailboxes WHERE id=$1 AND user_id=$2",&[&account.mailbox,&account.user]).await?.get(0);
         let audit_after:i64=owner.query_one("SELECT count(*) FROM admin_audit_log WHERE user_id=$1",&[&account.user]).await?.get(0);
         if audit_before!=audit_after{return Err("WORM PUT/ticks unexpectedly wrote audit".into());}
         let notifications=notify.drain(&owner).await?;
         let peer=peer.lock().unwrap();
-        let keys=peer.objects.keys().map(|key|if key==&hash{"<hash>".to_owned()}else{key.clone()}).collect::<Vec<_>>();
-        let observation=json!({"put":put,"effects":effects,"email_state":state,"objects":peer.operations,"keys":keys,"audit":[],"notify":notifications});
-        Ok::<_,common::BoxError>(observation)
+
+        assert_eq!(state,0);
+        assert!(notifications.is_empty());
+        assert_eq!(peer.operations,[Stage,Promote,Cleanup,Retain(403),Retain(403),Retain(200)]);
+        assert_eq!(peer.objects.len(),1);
+        assert!(peer.objects.contains_key(&hash));
+        Ok(())
     }.await;
-    // Remove an intentionally undrained mutant ledger through the real public
-    // tick, after observing it. No private retry-state hooks are used.
-    peer.lock().unwrap().accept_all = true;
-    if !recording {
-        let _ = worm_consumer
-            .drain_once(
-                &work_queue,
-                "worm-recorded-cleanup",
-                Some(std::time::Duration::ZERO),
-            )
-            .await;
-    }
     owner
         .batch_execute("DELETE FROM work_items WHERE kind='blob.worm_arm'; DELETE FROM work_dead_letters WHERE kind='blob.worm_arm'")
         .await?;
@@ -224,55 +218,5 @@ async fn run_case(skip_ticks: bool) -> Result<(), common::BoxError> {
         .execute("DELETE FROM blobs WHERE sha256=$1", &[&hash])
         .await?;
     common::remove_blob_account(&owner, &account).await?;
-    let observation = result?;
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join(format!("../../tests/conformance/blobs/goldens/{CASE}.json"));
-    if recording {
-        let retention = observation["objects"]
-            .as_array()
-            .ok_or("missing S3 observations")?
-            .iter()
-            .filter(|o| o["operation"] == "retention")
-            .collect::<Vec<_>>();
-        if retention
-            .iter()
-            .map(|r| r["status"].as_u64())
-            .collect::<Vec<_>>()
-            != vec![Some(403), Some(403), Some(200)]
-            || observation["keys"] != json!(["<hash>"])
-            || observation["effects"]
-                .as_array()
-                .is_none_or(|r| r.len() != 4)
-        {
-            return Err(format!(
-                "Go recorder did not exercise successful retry/drain: {observation}"
-            )
-            .into());
-        }
-        if skip_ticks {
-            return Err("mutants never record".into());
-        }
-        let document = json!({"format":1,"worker":"blob-cleanup","case":CASE,"go_source":std::env::var("GOFREE_GO_SOURCE")?,"normalization":["fixture actor/hash and random temp key","validated database timestamps and 30-day retain-until","retention Content-Type differs by SDK and is not compared; signatures are independently verified"],"observation":observation});
-        if path.exists() {
-            let expected: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
-            setjoin_conformance::golden::compare(&expected, &document)?;
-        } else {
-            setjoin_conformance::golden::record(&path, &document)?;
-        }
-    } else {
-        let mut expected: Value = serde_json::from_slice(&std::fs::read(path)?)?;
-        if let Some(arr) = expected["observation"]["effects"].as_array_mut() {
-            arr.retain(|e| e["table"] != "blob_cleanup_queue");
-            for e in arr.iter_mut() {
-                if e["table"] == "blobs" {
-                    if let Some(obj) = e["after"].as_object_mut() {
-                        obj.remove("ref_count");
-                    }
-                }
-            }
-        }
-        setjoin_conformance::golden::compare(&expected["observation"], &observation)?;
-        eprintln!("GOLDEN-REPLAY: blob-cleanup :: {CASE}");
-    }
-    Ok(())
+    result
 }

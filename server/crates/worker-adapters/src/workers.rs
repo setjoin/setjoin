@@ -6,7 +6,7 @@ enum Schedule {
     Cron([Option<u32>; 5]),
 }
 
-/// Go's frozen schedule and timeout (seconds) for a cron task name.
+/// Schedule and timeout in seconds for a named cron task.
 fn task_spec(name: &str) -> Option<(Schedule, u64)> {
     let every = |seconds| Schedule::Every(Duration::from_secs(seconds));
     let cron =
@@ -45,9 +45,8 @@ fn task_spec(name: &str) -> Option<(Schedule, u64)> {
     Some((schedule, seconds))
 }
 
-/// Go's registry entry for `name` as `(schedule text, timeout seconds)`,
-/// rendered the way `tasks.go` spells it (`@every 2s`, `5 2 * * *`).
-pub fn go_task_spec(name: &str) -> Option<(String, u64)> {
+/// Render a schedule for the registry and return its timeout in seconds.
+pub fn cron_task_spec(name: &str) -> Option<(String, u64)> {
     let (schedule, seconds) = task_spec(name)?;
     let text = match schedule {
         Schedule::Every(d) if d.as_secs() % 3600 == 0 => format!("@every {}h", d.as_secs() / 3600),

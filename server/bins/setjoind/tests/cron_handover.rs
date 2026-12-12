@@ -3,7 +3,7 @@ use crate::common;
 use crate::common::boot::CommandBootExt;
 use common::BoxError;
 use setjoin_conformance::harness::Db;
-use setjoin_worker_adapters::workers::go_task_spec;
+use setjoin_worker_adapters::workers::cron_task_spec;
 use std::io::Read;
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -13,9 +13,9 @@ const TASK: &str = "chat-purge-expired";
 
 #[test]
 fn cron_specs_require_exact_task_names() {
-    assert_eq!(go_task_spec(TASK), Some(("50 2 * * *".to_owned(), 300)));
+    assert_eq!(cron_task_spec(TASK), Some(("50 2 * * *".to_owned(), 300)));
     assert_eq!(
-        go_task_spec("chat-chain-anchor"),
+        cron_task_spec("chat-chain-anchor"),
         Some(("40 2 * * *".to_owned(), 120))
     );
     for unknown in [
@@ -25,7 +25,7 @@ fn cron_specs_require_exact_task_names() {
         "chat-purge-expired ",
         "",
     ] {
-        assert!(go_task_spec(unknown).is_none(), "{unknown}");
+        assert!(cron_task_spec(unknown).is_none(), "{unknown}");
     }
 }
 
@@ -49,6 +49,9 @@ fn gateway(db: &Db, rust_on: &str) -> std::io::Result<crate::common::boot::Child
         ("SETJOIN_AUTHZ_PRECHECK_TIMEOUT_MS", "15000"),
     ] {
         command.env(k, v);
+    }
+    if let Some(path) = std::env::var_os("LLVM_PROFILE_FILE") {
+        command.env("LLVM_PROFILE_FILE", path);
     }
     command.spawn_boot()
 }
@@ -90,8 +93,7 @@ async fn executable_registers_selected_tasks_and_releases_locks() -> Result<(), 
         return Ok(());
     };
     let mut c = db.connect().await?;
-    // Verify ScheduleRunner registers the requested tasks in public.worker_schedules
-    // (rather than holding legacy per-task session advisory locks or Go's scheduler lock).
+    // Both schedules must be visible without a long-lived global or per-task lock.
     c.execute(
         "DELETE FROM public.worker_schedules WHERE task_name IN ('chat-purge-expired', 'chat-chain-anchor')",
         &[],
@@ -132,7 +134,7 @@ async fn executable_registers_selected_tasks_and_releases_locks() -> Result<(), 
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     let tx = c.transaction().await?;
-    let go_lock_free: bool = tx
+    let scheduler_lock_free: bool = tx
         .query_one(
             "SELECT pg_try_advisory_xact_lock(hashtextextended('cron:scheduler-single-flight', 0))",
             &[],
@@ -164,8 +166,8 @@ async fn executable_registers_selected_tasks_and_releases_locks() -> Result<(), 
         "both schedules registered by ScheduleRunner (purge={held}, anchor={anchor_held}, gateway {status}, exited before shutdown={exited_before_shutdown})\ngateway stderr:\n{stderr}"
     );
     assert!(
-        go_lock_free && purge_lock.is_ok(),
-        "live gateway must release both keys (Go lock free={go_lock_free}, purge lock={purge_lock:?}, gateway {status})\ngateway stderr:\n{stderr}"
+        scheduler_lock_free && purge_lock.is_ok(),
+        "live gateway must release both keys (scheduler lock free={scheduler_lock_free}, purge lock={purge_lock:?}, gateway {status})\ngateway stderr:\n{stderr}"
     );
     Ok(())
 }

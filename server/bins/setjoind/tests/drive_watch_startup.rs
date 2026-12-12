@@ -34,6 +34,9 @@ fn gateway(db: &Db, padded: bool) -> std::io::Result<crate::common::boot::Child>
     ] {
         command.env(k, v);
     }
+    if let Some(path) = std::env::var_os("LLVM_PROFILE_FILE") {
+        command.env("LLVM_PROFILE_FILE", path);
+    }
     command.spawn_boot()
 }
 
@@ -65,7 +68,6 @@ async fn listens_with_explicit_selection() -> Result<(), BoxError> {
     if !listening {
         return Err("drive-watch did not LISTEN".into());
     }
-    println!("GOLDEN-REPLAY: worker drive-watch :: listens-with-explicit-selection");
     Ok(())
 }
 

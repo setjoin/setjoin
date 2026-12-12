@@ -250,17 +250,21 @@ BZ252/BZ253/BZ254/BZ256 map to 400/403/409 with class detail and no slug.
 `feature.drive_access_governance` is read per request.
 
 Oracle: `cargo test -p setjoind --test suite_drive -- drive_c_recorded::` (112 tests: V1 goldens in
-`tests/conformance/drive-c/goldens`, one status mutant per route) and
-`--test suite_misc drive_watch::` (seed-plus-one-tick worker goldens). Identities and
+`tests/conformance/drive-c/goldens`, one status mutant per route). Identities and
 timestamps are canonicalized, `_checksum` is stripped after the audit chain
 verifies. Recording: see the shared notes `drive4-oracle.md`.
 
-`setjoin_drive::watch::DriveWatch` is the Rust `drive-watch` worker: LISTEN
-`drive`, resolve the change/lock node, fan out to `drive-watch:<uid>` for every
-watcher up the ancestor chain whose ops admit the event and who still holds
-`read_metadata` and a process-local 60-second deduplication window.
-Select `RUST_WORKERS_ON=drive-watch` with `DB_DIRECT_DSN` for LISTEN
-and `DB_WORKER_DSN` for cross-tenant operations.
+The `drive-watch` worker listens on `drive` with `DB_DIRECT_DSN`. Its two
+notification shapes are a change with `spaceId` and `seq` or a lock with
+`spaceId`, `kind` set to `lock` and `nodeId`. The worker requires integer IDs,
+exact field names and one complete JSON object. It drops extra, ambiguous
+and malformed fields before any lookup.
+
+Select `RUST_WORKERS_ON=drive-watch` and use `DB_WORKER_DSN` to resolve
+the change and its ancestors. Only current watchers with `read_metadata`
+and matching operations receive events on `drive-watch:<uid>`. A process
+suppresses repeats for the same user, node and operation for 60 seconds.
+Verify `drive_watch::` and `drive_watch_startup::` in `setjoind --test suite_misc`.
 
 ## Mailbox-less guest admission (#188)
 

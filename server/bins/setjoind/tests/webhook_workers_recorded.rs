@@ -1,30 +1,21 @@
-//! #302: seed-plus-one-tick oracle for `webhook-retry` and `webhook-publications`.
-//! Frozen Go's real workers (overlays in `tests/conformance/drain/`) run one tick over a
-//! seeded database against in-process fake receivers; the Rust workers' `tick()` must
-//! leave the same delivery, subscription and publication rows and send the same requests
-//! (path, method, content type, a signature that verifies under the subscription secret,
-//! the exact body bytes). The loopback receivers need the unguarded clients (Go: the
-//! overlay's client; Rust: `Dispatcher::unguarded_for_tests`); the dial-time SSRF guard
-//! is checked separately in `webhook_dispatch.rs`.
-//!
-//! Record: `GOFREE_RECORD_DRAIN=all|case,case` (+ `GOFREE_GO_SOURCE`); replay needs no Go.
-use crate::common;
-use crate::drain_oracle;
-use drain_oracle::{settle, BoxError, GoTick};
+//! Exercise retry and publication workers through PostgreSQL and loopback receivers.
+//! Check leases, exact signed bytes, duplicate suppression, fanout and backoff.
+use crate::{common, common::BoxError};
 use hyper::Response;
 use serde_json::{json, Value};
 use setjoin_config_secret::{seal_column, CryptoProfile};
 use setjoin_conformance::{fixture, harness::Db};
-use setjoin_worker_adapters::webhook::{Dispatcher, PublicationWorker, RetryWorker};
 use setjoin_platform::webhook_secret::SecretCodec;
+use setjoin_worker_adapters::webhook::{Dispatcher, PublicationWorker, RetryWorker};
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
+use tokio_postgres::{Client, Row};
 
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-const MASTER: &str = "gofree-webhook-oracle-master";
+const MASTER: &str = "webhook-worker-test-master";
 const S1: &str = "1111111111111111111111111111111111111111111111111111111111111111";
 const S2: &str = "2222222222222222222222222222222222222222222222222222222222222222";
 const S3: &str = "3333333333333333333333333333333333333333333333333333333333333333";
-const SECRETS: [(&str, &str); 3] = [("s1", S1), ("s2", S2), ("s3", S3)];
 
 #[derive(Clone, Copy)]
 enum Secret {
@@ -123,7 +114,7 @@ macro_rules! subs { ($($e:expr),* $(,)?) => { &[$($e),*] }; }
 
 const CASES: &[Case] = &[
     Case {
-        name: "webhook-retry-legacy-secret-lazy-seal",
+        name: "webhook-retry-refuses-legacy-secret",
         worker: "retry",
         subs: subs![Sub {
             secret: Secret::LegacyWithPrev(S1, S3),
@@ -182,7 +173,7 @@ const CASES: &[Case] = &[
         pubs: &[],
     },
     Case {
-        name: "webhook-retry-short-secret-exhausted",
+        name: "webhook-retry-refuses-short-legacy-secret",
         worker: "retry",
         subs: subs![Sub {
             secret: Secret::Legacy("short"),
@@ -451,30 +442,36 @@ const CASES: &[Case] = &[
     },
 ];
 
-type Seen = Arc<Mutex<Vec<Value>>>;
+#[derive(Debug)]
+struct Request {
+    path: String,
+    method: String,
+    content_type: String,
+    signature: String,
+    body: String,
+}
 
-fn signature_label(header: &str, body: &str) -> String {
+type Seen = Arc<Mutex<Vec<Request>>>;
+
+fn verify_request(request: Request, path: &str, body: &str, secret: &str) {
     use hmac::{Hmac, Mac};
-    let Some(rest) = header.strip_prefix("v1,t=") else {
-        return "<missing-or-malformed>".into();
-    };
-    let Some((t, sig)) = rest.split_once(",sig=") else {
-        return "<malformed>".into();
-    };
-    for (label, secret) in SECRETS {
-        let mut mac = Hmac::<sha2::Sha256>::new_from_slice(secret.as_bytes()).unwrap();
-        mac.update(format!("{t}.{body}").as_bytes());
-        let expected: String = mac
-            .finalize()
-            .into_bytes()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
-        if expected == sig {
-            return format!("<valid:{label}>");
-        }
-    }
-    "<invalid>".into()
+    assert_eq!(request.path, path);
+    assert_eq!(request.method, "POST");
+    assert_eq!(request.content_type, "application/json");
+    assert_eq!(
+        request.body, body,
+        "dispatch must sign and send the stored bytes"
+    );
+    let (time, signature) = request
+        .signature
+        .strip_prefix("v1,t=")
+        .unwrap()
+        .split_once(",sig=")
+        .unwrap();
+    assert!(time.parse::<i64>().unwrap() > 0);
+    let mut mac = Hmac::<sha2::Sha256>::new_from_slice(secret.as_bytes()).unwrap();
+    mac.update(format!("{time}.{body}").as_bytes());
+    assert_eq!(format!("{:x}", mac.finalize().into_bytes()), signature);
 }
 
 async fn receiver(seen: Seen) -> std::net::SocketAddr {
@@ -503,10 +500,13 @@ async fn receiver(seen: Seen) -> std::net::SocketAddr {
                     .to_vec(),
             )
             .unwrap();
-            seen.lock().unwrap().push(json!({
-                "path": path, "method": method, "content_type": content_type,
-                "signature": signature_label(&signature, &body), "body": body,
-            }));
+            seen.lock().unwrap().push(Request {
+                path: path.clone(),
+                method,
+                content_type,
+                signature,
+                body,
+            });
             let reply = |status: u16, text: String| {
                 Response::builder()
                     .status(status)
@@ -532,90 +532,269 @@ async fn receiver(seen: Seen) -> std::net::SocketAddr {
     .await
 }
 
-fn norm_error(text: &str) -> String {
-    if text.starts_with("Post ") && text.contains("onnect") {
-        return "<transport:refused>".into();
-    }
-    // `subscription 12 holds no usable signing secret`: the id is run-specific.
-    let mut out = String::new();
-    let mut rest = text;
-    while let Some(i) = rest.find("subscription ") {
-        let (head, tail) = rest.split_at(i + "subscription ".len());
-        out.push_str(head);
-        let digits = tail.chars().take_while(char::is_ascii_digit).count();
-        if digits > 0 {
-            out.push_str("<id>");
-        }
-        rest = &tail[digits..];
-    }
-    out.push_str(rest);
-    out
+type DeliveryKey = (i64, String);
+
+/// Retain original row contents to prove that filtered, delayed and terminal work
+/// and subscription key material are untouched, including generated identifiers.
+struct Seed {
+    subscriptions: Vec<String>,
+    deliveries: BTreeMap<DeliveryKey, String>,
+    publications: BTreeMap<String, String>,
 }
 
-async fn observe(
-    owner: &tokio_postgres::Client,
-    seen: &Seen,
-    ids: &[(i64, &str)],
-) -> Result<Value, BoxError> {
-    let label_of = |id: i64| {
-        ids.iter()
-            .find(|(i, _)| *i == id)
-            .map_or("<unknown>".to_string(), |(_, l)| l.to_string())
-    };
-    let mut deliveries = Vec::new();
-    for row in owner
+async fn snapshot(owner: &Client) -> Result<Seed, BoxError> {
+    let subscriptions = owner
         .query(
-            "SELECT subscription_id,event_id,event_type,request_body::text,response_code,response_body,latency_ms,attempt,status,error_message,\
-             lease_owner IS NOT NULL,completed_at IS NOT NULL,\
-             CASE WHEN status<>'failed' OR completed_at IS NULL THEN NULL ELSE round(extract(epoch FROM next_attempt_at-completed_at)*1000)::bigint END, \
-             next_attempt_at>now()+interval '5 minutes' FROM webhook_deliveries ORDER BY subscription_id,event_id",
+            "SELECT to_jsonb(s)::text FROM webhook_subscriptions s ORDER BY id",
             &[],
         )
         .await?
-    {
-        let error: Option<String> = row.get(9);
-        deliveries.push(json!({
-            "subscription": label_of(row.get(0)), "event_id": row.get::<_, String>(1), "event_type": row.get::<_, String>(2),
-            "request_body": row.get::<_, String>(3), "response_code": row.get::<_, Option<i32>>(4),
-            "response_body": row.get::<_, Option<String>>(5), "latency_recorded": row.get::<_, Option<i32>>(6).is_some(),
-            "attempt": row.get::<_, i32>(7), "status": row.get::<_, String>(8), "error": error.map(|e| norm_error(&e)),
-            "leased": row.get::<_, bool>(10), "completed": row.get::<_, bool>(11),
-            "backoff_ms": row.get::<_, Option<i64>>(12), "due_far_future": row.get::<_, bool>(13),
-        }));
-    }
-    let mut subscriptions = Vec::new();
-    for row in owner
-        .query("SELECT id,secret IS NOT NULL,prev_secret IS NOT NULL,secret_enc IS NOT NULL,secret_key_id,prev_secret_enc IS NOT NULL,prev_secret_key_id FROM webhook_subscriptions ORDER BY id", &[])
-        .await?
-    {
-        subscriptions.push(json!({
-            "label": label_of(row.get(0)), "legacy_secret": row.get::<_, bool>(1), "legacy_prev": row.get::<_, bool>(2),
-            "sealed": row.get::<_, bool>(3), "key_id": row.get::<_, Option<String>>(4),
-            "sealed_prev": row.get::<_, bool>(5), "prev_key_id": row.get::<_, Option<String>>(6),
-        }));
-    }
-    let mut publications = Vec::new();
-    for row in owner
-        .query("SELECT event_id,state,attempt_count,last_error,completed_at IS NOT NULL,lease_owner IS NOT NULL FROM webhook_publications ORDER BY event_id", &[])
-        .await?
-    {
-        publications.push(json!({
-            "event_id": row.get::<_, String>(0), "state": row.get::<_, String>(1), "attempts": row.get::<_, i32>(2),
-            "last_error": row.get::<_, Option<String>>(3), "completed": row.get::<_, bool>(4), "leased": row.get::<_, bool>(5),
-        }));
-    }
-    let mut requests: Vec<Value> = seen.lock().unwrap().clone();
-    requests.sort_by_key(|r| {
-        (
-            r["path"].as_str().unwrap().to_owned(),
-            r["body"].as_str().unwrap().to_owned(),
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    let deliveries = owner
+        .query(
+            "SELECT subscription_id,event_id,to_jsonb(d)::text FROM webhook_deliveries d",
+            &[],
         )
-    });
-    Ok(
-        json!({"deliveries":deliveries,"subscriptions":subscriptions,"publications":publications,"requests":requests}),
-    )
+        .await?
+        .iter()
+        .map(|row| ((row.get(0), row.get(1)), row.get(2)))
+        .collect();
+    let publications = owner
+        .query(
+            "SELECT event_id,to_jsonb(p)::text FROM webhook_publications p",
+            &[],
+        )
+        .await?
+        .iter()
+        .map(|row| (row.get(0), row.get(1)))
+        .collect();
+    Ok(Seed {
+        subscriptions,
+        deliveries,
+        publications,
+    })
 }
 
+async fn check_publications(
+    owner: &Client,
+    case: &Case,
+    seed: &Seed,
+    after: &Seed,
+) -> Result<(), BoxError> {
+    let mut retained = 0;
+    for p in case.pubs {
+        if p.done_days.is_some_and(|days| days > 30) {
+            assert!(!after.publications.contains_key(p.event));
+            continue;
+        }
+        retained += 1;
+        if p.done_days.is_some() || p.due > 0 {
+            assert_eq!(after.publications[p.event], seed.publications[p.event]);
+            continue;
+        }
+        let row = owner
+            .query_one(
+                "SELECT state, attempt_count, last_error, completed_at IS NOT NULL, \
+                lease_owner IS NULL AND lease_expires_at IS NULL \
+             FROM webhook_publications WHERE event_id=$1",
+                &[&p.event],
+            )
+            .await?;
+        let (state, attempts, error) = if p.attempts >= 12 {
+            ("exhausted", p.attempts, Some("maximum attempts exhausted"))
+        } else {
+            ("delivered", p.attempts + 1, None)
+        };
+        assert_eq!(row.get::<_, &str>(0), state);
+        assert_eq!(row.get::<_, i32>(1), attempts);
+        assert_eq!(row.get::<_, Option<&str>>(2), error);
+        assert!(row.get::<_, bool>(3) && row.get::<_, bool>(4));
+    }
+    assert_eq!(after.publications.len(), retained);
+    Ok(())
+}
+
+fn expected_deliveries(case: &Case, sub: Sub) -> Vec<Del> {
+    let mut deliveries: Vec<_> = case
+        .dels
+        .iter()
+        .copied()
+        .filter(|d| d.sub == sub.label)
+        .collect();
+    for p in case.pubs {
+        // The subject is a's user or a's mailbox. Neither may go to b.
+        let types: Vec<String> = serde_json::from_str(sub.types).unwrap();
+        if p.done_days.is_none()
+            && p.attempts < 12
+            && p.due <= 0
+            && sub.active
+            && matches!(sub.owner, "org" | "a")
+            && types.iter().any(|ty| ty == p.kind)
+            && !deliveries.iter().any(|d| d.event == p.event)
+        {
+            deliveries.push(del(sub.label, p.event));
+        }
+    }
+    deliveries
+}
+
+fn check_dispatch(
+    row: &Row,
+    requests: &mut Vec<Request>,
+    sub: Sub,
+    id: i64,
+    body: &str,
+) -> &'static str {
+    let error = row.get::<_, Option<&str>>("error_message");
+    let failure = match sub.secret {
+        Secret::Sealed(_, Some("v1")) => None,
+        Secret::Sealed(_, Some(key)) => Some(format!(
+            "signing secret requires unavailable key version {key:?}"
+        )),
+        Secret::Sealed(_, None) => Some("signing secret envelope missing key id".into()),
+        _ => Some(format!("subscription {id} holds no usable signing secret")),
+    };
+    let (status, code, response) = if let Some(failure) = failure {
+        assert_eq!(
+            error.unwrap(),
+            format!("signing secret unavailable: webhook: {failure}")
+        );
+        ("failed", 0, String::new())
+    } else if sub.path == "refused" {
+        assert!(
+            error.unwrap().to_lowercase().contains("connect"),
+            "{error:?}"
+        );
+        ("failed", 0, String::new())
+    } else {
+        let index = requests
+            .iter()
+            .position(|r| r.path == sub.path && r.body == body)
+            .unwrap_or_else(|| panic!("missing signed request for {} {body}", sub.path));
+        verify_request(requests.remove(index), sub.path, body, S2);
+        let (code, response) = match sub.path {
+            "/created" => (201, "created".into()),
+            "/five" => (500, "boom".into()),
+            "/busy" => (503, "busy".into()),
+            "/limit" => (429, "slow down".into()),
+            "/missing" => (404, "nope".into()),
+            "/moved" => (302, String::new()),
+            "/big" => (200, "x".repeat(1024)),
+            "/ok" | "/org" | "/self-a" => (200, "ok".into()),
+            path => panic!("unexpected delivery to {path}"),
+        };
+        let status = if code < 400 {
+            "success"
+        } else if sub.retry && (code == 429 || code >= 500) {
+            "failed"
+        } else {
+            "exhausted"
+        };
+        assert_eq!(error, (status != "success").then_some(""));
+        (status, code, response)
+    };
+    assert_eq!(row.get::<_, i32>("response_code"), code);
+    assert_eq!(row.get::<_, &str>("response_body"), response);
+    assert!(row.get::<_, i32>("latency_ms") >= 0);
+    status
+}
+
+async fn check_delivery(
+    owner: &Client,
+    requests: &mut Vec<Request>,
+    sub: Sub,
+    id: i64,
+    d: Del,
+    publication: bool,
+) -> Result<(), BoxError> {
+    let row=owner.query_one(
+        "SELECT event_type, request_body::text, response_code, response_body, latency_ms, attempt, status, error_message, \
+        lease_owner IS NULL AND lease_expires_at IS NULL AS unleased, completed_at IS NOT NULL AS completed, \
+        round(extract(epoch FROM next_attempt_at-completed_at)*1000)::bigint AS delay, \
+        hashtextextended(event_id,0) AS hash, next_attempt_at<=now()+interval '5 minutes' AS due \
+        FROM webhook_deliveries WHERE subscription_id=$1 AND event_id=$2", &[&id,&d.event]).await?;
+    assert_eq!(row.get::<_, &str>("event_type"), "user.updated");
+    let body = row.get::<_, &str>("request_body");
+    let mut event =
+        json!({"id":d.event,"source":"mailserver/test","type":"user.updated","specversion":"1.0"});
+    if publication {
+        event["time"] = json!("2026-10-01T10:00:00+00:00");
+        event["data"] = json!({"user_id":7,"note":"café <b>"});
+    } else {
+        event["time"] = json!("2026-10-01T10:00:00Z");
+        event["datacontenttype"] = json!("application/json");
+        event["data"] = json!({"user_id":7,"note":"café <b> & more"});
+    }
+    assert_eq!(serde_json::from_str::<Value>(body)?, event);
+    assert!(row.get::<_, bool>("completed") && row.get::<_, bool>("unleased"));
+    assert!(row.get::<_, bool>("due"));
+    if d.lease.is_some() && !sub.retry {
+        assert_eq!(row.get::<_, i32>("attempt"), d.attempt);
+        assert_eq!(row.get::<_, &str>("status"), "exhausted");
+        assert_eq!(
+            row.get::<_, &str>("error_message"),
+            "delivery lease expired"
+        );
+        assert_eq!(row.get::<_, Option<i32>>("response_code"), None);
+        assert_eq!(row.get::<_, Option<&str>>("response_body"), None);
+        assert_eq!(row.get::<_, Option<i32>>("latency_ms"), None);
+        return Ok(());
+    }
+    assert_eq!(row.get::<_, i32>("attempt"), d.attempt + 1);
+    let status = check_dispatch(&row, requests, sub, id, body);
+    assert_eq!(row.get::<_, &str>("status"), status);
+    if status == "failed" {
+        let jitter = (row.get::<_, i64>("hash") & i64::MAX) % 51;
+        let delay = (750 + 10 * jitter) * (1_i64 << d.attempt.min(10));
+        assert_eq!(row.get::<_, i64>("delay"), delay);
+    }
+    Ok(())
+}
+
+async fn check_tick(
+    owner: &Client,
+    case: &Case,
+    ids: &[(i64, &str)],
+    seed: Seed,
+    mut requests: Vec<Request>,
+) -> Result<(), BoxError> {
+    let after = snapshot(owner).await?;
+    assert_eq!(seed.subscriptions, after.subscriptions);
+    check_publications(owner, case, &seed, &after).await?;
+    let mut count = 0;
+    for (&sub, &(id, label)) in case.subs.iter().zip(ids) {
+        assert_eq!(label, sub.label);
+        for d in expected_deliveries(case, sub) {
+            count += 1;
+            let key = (id, d.event.to_owned());
+            if !sub.active
+                || d.due > 0
+                || d.status == "success"
+                || (d.status == "failed" && (!sub.retry || d.attempt >= sub.max))
+            {
+                assert_eq!(seed.deliveries[&key], after.deliveries[&key]);
+            } else {
+                check_delivery(
+                    owner,
+                    &mut requests,
+                    sub,
+                    id,
+                    d,
+                    case.worker == "publication",
+                )
+                .await?;
+            }
+        }
+    }
+    assert_eq!(count, after.deliveries.len());
+    assert!(
+        requests.is_empty(),
+        "unexpected receiver requests {requests:?}"
+    );
+    Ok(())
+}
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn webhook_workers_seed_plus_one_tick() -> Result<(), BoxError> {
     let _serial = SERIAL.lock().await;
@@ -623,33 +802,17 @@ async fn webhook_workers_seed_plus_one_tick() -> Result<(), BoxError> {
         return Ok(());
     };
     let owner = db.connect().await?;
-    let record = std::env::var("GOFREE_RECORD_DRAIN").ok();
-    let only = std::env::var("GOFREE_DRAIN_ONLY").ok();
-    let listed = |filter: &Option<String>, name: &str| {
-        filter
-            .as_deref()
-            .is_none_or(|f| f == "all" || f.split(',').any(|t| t == name))
-    };
     let a = fixture::account(&owner, "plat4w-a").await?;
     let b = fixture::account(&owner, "plat4w-b").await?;
-    let (mut failures, mut ran) = (Vec::new(), 0);
+    assert_eq!(CASES.len(), 30);
     for case in CASES {
-        let recording = record.is_some() && listed(&record, case.name);
-        if record.is_some() && !recording || !listed(&only, case.name) {
-            continue;
-        }
-        ran += 1;
-        let result = run_case(&db, &owner, case, &a, &b, recording).await;
-        let _ = owner.batch_execute("DELETE FROM webhook_deliveries; DELETE FROM webhook_subscriptions; DELETE FROM webhook_publications").await;
-        if let Err(error) = result {
-            failures.push(format!("{}: {error}", case.name));
-        }
+        eprintln!("checking {}", case.name);
+        run_case(&db, &owner, case, &a, &b).await?;
+        owner.batch_execute("DELETE FROM webhook_deliveries; DELETE FROM webhook_subscriptions; DELETE FROM webhook_publications").await?;
     }
     for account in [&a, &b] {
         common::remove_blob_account(&owner, account).await?;
     }
-    assert!(failures.is_empty(), "{}", failures.join("\n"));
-    assert!(ran > 0, "no case selected");
     Ok(())
 }
 
@@ -659,7 +822,6 @@ async fn run_case(
     case: &Case,
     a: &fixture::Account,
     b: &fixture::Account,
-    recording: bool,
 ) -> Result<(), BoxError> {
     owner.batch_execute("DELETE FROM webhook_deliveries; DELETE FROM webhook_subscriptions; DELETE FROM webhook_publications").await?;
     let seen: Seen = Arc::default();
@@ -681,12 +843,7 @@ async fn run_case(
             "b" => Some(b.user),
             _ => None,
         };
-        let (legacy, prev_legacy, enc, key): (
-            Option<&str>,
-            Option<&str>,
-            Option<Vec<u8>>,
-            Option<&str>,
-        ) = match s.secret {
+        let (legacy, prev_legacy, enc, key) = match s.secret {
             Secret::Legacy(v) => (Some(v), None, None, None),
             Secret::LegacyWithPrev(v, p) => (Some(v), Some(p), None, None),
             Secret::Sealed(v, key) => (
@@ -742,61 +899,21 @@ async fn run_case(
             )
             .await?;
     }
-    if recording {
-        let (test, overlay, file) = if case.worker == "retry" {
-            (
-                "TestGoFreeWebhookRetryTick",
-                "webhook_retry_tick_test.go.txt",
-                "gofree_webhook_retry_tick_test.go",
-            )
-        } else {
-            (
-                "TestGoFreeWebhookPublicationTick",
-                "webhook_publication_tick_test.go.txt",
-                "gofree_webhook_publication_tick_test.go",
-            )
-        };
-        GoTick {
-            package: "internal/webhook",
-            overlay,
-            test,
-            file,
-            env: vec![
-                ("GOFREE_DRAIN_DSN".into(), db.dsn.clone()),
-                ("GOFREE_WEBHOOK_MASTER".into(), MASTER.into()),
-            ],
-            docker: vec![],
-        }
-        .run()?;
+    let seed = snapshot(owner).await?;
+    let dispatcher = Dispatcher::unguarded_for_tests(
+        setjoin_pg::WorkerPool::from_dsn_with(
+            db.worker_dsn(),
+            8,
+            setjoin_worker_adapters::webhook::pool_timeouts(),
+        )?,
+        Some(SecretCodec::new(MASTER.as_bytes(), CryptoProfile::Standard)),
+    );
+    if case.worker == "retry" {
+        RetryWorker::new(dispatcher.clone()).tick().await;
     } else {
-        let dispatcher = Dispatcher::unguarded_for_tests(
-            setjoin_pg::WorkerPool::from_dsn_with(
-                &db.dsn,
-                8,
-                setjoin_worker_adapters::webhook::pool_timeouts(),
-            )?,
-            Some(SecretCodec::new(MASTER.as_bytes(), CryptoProfile::Standard)),
-        );
-        if case.worker == "retry" {
-            RetryWorker::new(dispatcher.clone()).tick().await;
-        } else {
-            PublicationWorker::new(dispatcher.clone()).tick().await;
-        }
-        dispatcher.shutdown().await;
+        PublicationWorker::new(dispatcher.clone()).tick().await;
     }
-    let observation = observe(owner, &seen, &ids).await?;
-    if !recording
-        && matches!(
-            case.name,
-            "webhook-retry-legacy-secret-lazy-seal" | "webhook-retry-short-secret-exhausted"
-        )
-    {
-        assert!(observation["requests"].as_array().unwrap().is_empty());
-        assert_eq!(observation["subscriptions"][0]["legacy_secret"], true);
-        assert_eq!(observation["subscriptions"][0]["sealed"], false);
-        assert_eq!(observation["deliveries"][0]["status"], "failed");
-        assert!(observation["deliveries"][0]["error"].as_str().is_some());
-        return Ok(());
-    }
-    settle(case.name, observation, recording)
+    dispatcher.shutdown().await;
+    let requests = std::mem::take(&mut *seen.lock().unwrap());
+    check_tick(owner, case, &ids, seed, requests).await
 }

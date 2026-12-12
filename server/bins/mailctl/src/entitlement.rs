@@ -71,7 +71,7 @@ fn path() -> String {
 fn read(path: &str, max: u64) -> Result<Vec<u8>, String> {
     let mut raw = vec![];
     std::fs::File::open(path)
-        .map_err(|e| format!("open {path}: {}", crate::flags::go_io_error(&e)))?
+        .map_err(|e| format!("open {path}: {}", crate::flags::io_error(&e)))?
         .take(max + 1)
         .read_to_end(&mut raw)
         .map_err(|e| e.to_string())?;
@@ -95,7 +95,7 @@ fn bounded_text(path: &str) -> Result<String, String> {
     }
     Ok(v)
 }
-fn json<T: Serialize>(v: &T) -> String {
+fn signed_document<T: Serialize>(v: &T) -> String {
     serde_json::to_string(v)
         .unwrap()
         .replace('<', "\\u003c")
@@ -306,7 +306,7 @@ pub fn run(action: &str, args: &[String]) -> Result<(), Failure> {
         return Err("entitlement channel scope mismatch".into());
     }
     let signatures = e.signatures.take().unwrap();
-    let canonical = json(&e);
+    let canonical = signed_document(&e);
     e.signatures = Some(signatures);
     let key = keys
         .iter()
@@ -349,7 +349,10 @@ pub fn run(action: &str, args: &[String]) -> Result<(), Failure> {
         digest: crate::offline::digest(canonical.as_bytes()),
     };
     if json_out {
-        println!("{}", crate::part_b::ordered_pretty(&json(&output)));
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&output).map_err(|e| e.to_string())?
+        );
     } else {
         println!("Entitlement {}: {}\nInstallation:        {}\nChannel:             {}\nState:               {}\nValid until:         {}\nGrace until:         {}\nDocument SHA-256:    {}",if action=="import"{"imported"}else{"installed"},e.entitlement_id,e.installation_id,e.channels.as_deref().unwrap_or_default().join(","),state,e.valid_until,e.grace_until,output.digest);
     }

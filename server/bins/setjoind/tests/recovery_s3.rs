@@ -58,7 +58,7 @@ async fn deletes_the_exact_object_using_the_bucket_region() {
     server.abort();
     let requests = seen.lock().unwrap();
     assert_eq!(requests.len(), 2);
-    // minio-go bucket-cache.go sets location="" with url.Values.Encode.
+    // An empty location parameter requests region discovery.
     assert_eq!(
         (&requests[0].0[..], &requests[0].1[..]),
         ("GET", "/mailblobs/?location=")
@@ -132,7 +132,7 @@ fn refuses_plaintext_for_non_loopback_object_stores() {
 
 #[tokio::test]
 async fn trusts_private_ca_from_the_system_certificate_file() {
-    const CHILD: &str = "GOFREE_BLOBS1_TLS_TEST_CHILD";
+    const CHILD: &str = "SETJOIN_RECOVERY_TLS_TEST_CHILD";
     if std::env::var_os(CHILD).is_none() {
         use std::os::unix::process::CommandExt;
         let cert_file = concat!(
@@ -146,13 +146,13 @@ async fn trusts_private_ca_from_the_system_certificate_file() {
             .env("SSL_CERT_DIR", "/nonexistent-gofree-blobs1")
             .args([
                 "--exact",
-                "trusts_private_ca_from_the_system_certificate_file",
+                "recovery_s3::trusts_private_ca_from_the_system_certificate_file",
                 "--nocapture",
             ])
             .output()
             .unwrap();
         assert!(
-            output.status.success(),
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
             "{}\n{}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
@@ -213,7 +213,7 @@ async fn trusts_private_ca_from_the_system_certificate_file() {
 }
 
 #[tokio::test]
-async fn missing_or_partial_credentials_match_gos_anonymous_requests() {
+async fn missing_or_partial_credentials_send_anonymous_requests() {
     use http_body_util::BodyExt;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
@@ -228,7 +228,14 @@ async fn missing_or_partial_credentials_match_gos_anonymous_requests() {
                     let observed = observed.clone();
                     async move {
                         let body = request.body_mut().collect().await.unwrap().to_bytes();
-                        observed.lock().unwrap().push(serde_json::json!({"method":request.method().as_str(),"uri":request.uri().to_string(),"body":std::str::from_utf8(&body).unwrap(),"authorization":request.headers().contains_key("authorization"),"date":request.headers().contains_key("x-amz-date"),"sha256":request.headers().contains_key("x-amz-content-sha256")}));
+                        assert!(body.is_empty());
+                        for name in ["authorization", "x-amz-date", "x-amz-content-sha256"] {
+                            assert!(!request.headers().contains_key(name), "{name}");
+                        }
+                        observed
+                            .lock()
+                            .unwrap()
+                            .push((request.method().clone(), request.uri().to_string()));
                         let response = if request.uri().query() == Some("location=") {
                             Response::new(Full::new(Bytes::from(
                                 "<LocationConstraint>eu-central-1</LocationConstraint>",
@@ -250,11 +257,19 @@ async fn missing_or_partial_credentials_match_gos_anonymous_requests() {
     });
     for (access, secret) in [("", ""), ("test-access", ""), ("", "test-secret")] {
         let store = S3Store::new(&endpoint, "mailblobs", access, secret)
-            .expect("Go accepts anonymous credentials");
+            .expect("incomplete credentials select anonymous access");
         store.remove("recovery-quarantine/a/b").await.unwrap();
+        let observed = std::mem::take(&mut *requests.lock().unwrap());
+        assert_eq!(
+            observed,
+            [
+                (hyper::Method::GET, "/mailblobs/?location=".to_owned()),
+                (
+                    hyper::Method::DELETE,
+                    "/mailblobs/recovery-quarantine/a/b".to_owned()
+                ),
+            ]
+        );
     }
     server.abort();
-    let expected: serde_json::Value =
-        serde_json::from_str(include_str!("golden/go-recovery-anonymous-http.json")).unwrap();
-    assert_eq!(serde_json::json!(*requests.lock().unwrap()), expected);
 }

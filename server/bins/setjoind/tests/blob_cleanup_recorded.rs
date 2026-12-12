@@ -1,23 +1,13 @@
-//! #411 / Wave 2.4 (#551): seed-plus-tick verification for the `blob-cleanup`
-//! worker after cutover from retired `blob_cleanup_queue`/`blobs.ref_count` to
-//! Mark-and-Sweep GC (`V292`/`V293`).
-//!
-//! - Immutable frozen-Go goldens (`blob-orphans`, `blob-idle`) are replayed in
-//!   memory without modifying any golden JSON file (filtering out Mark-and-Sweep
-//!   read-only list probes such as `GET ?versions` / `tmp/blob-upload/`).
-//! - Wave 2.4 Mark-and-Sweep reclamation, grace/cooldown fencing, flaky S3
-//!   retries, and bare-64-hex orphan protection are verified directly via
-//!   `BlobCleanup::tick()`.
-use crate::drain_oracle;
+//! Exercise orphan deletion and mark-and-sweep reclamation against a local object store.
+//! Check each attempted mutation, including retries, with the real keys sent on the wire.
+use crate::common::BoxError;
 use crate::fake_s3;
-use drain_oracle::BoxError;
 use fake_s3::DriveS3;
-use serde_json::{json, Value};
 use setjoin_conformance::harness::Db;
-use setjoin_worker_adapters::{blob_cleanup::BlobCleanup, recovery_worker::S3Store};
 use setjoin_pg::WorkerPool;
+use setjoin_worker_adapters::{blob_cleanup::BlobCleanup, recovery_worker::S3Store};
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, sync::Arc};
+use std::sync::Arc;
 use tokio_postgres::Client;
 
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -31,18 +21,6 @@ struct Fixture {
     user: i64,
     domain: i64,
     mailbox: i64,
-}
-
-fn render(fixture: &Fixture, text: &str, labels: &mut BTreeMap<String, String>) -> String {
-    let mut out = text.replace("{mb}", &fixture.mailbox.to_string());
-    while let Some(start) = out.find("{sha:") {
-        let end = start + out[start..].find('}').expect("sha placeholder");
-        let label = out[start + 5..end].to_owned();
-        let hash = sha(&label);
-        labels.insert(hash.clone(), format!("<{label}>"));
-        out.replace_range(start..=end, &hash);
-    }
-    out
 }
 
 fn db_text(e: tokio_postgres::Error) -> String {
@@ -100,25 +78,34 @@ async fn column(owner: &Client, sql: &str) -> Result<Vec<String>, BoxError> {
         .collect())
 }
 
-/// Normalize digest placeholders and compare only mutating S3 DELETE calls
-/// against the immutable frozen-Go orphan/idle goldens (filtering out the
-/// read-only Wave 2.4 version-list and staging-sweep GET probes).
-fn normalize_for_golden(value: Value, labels: &BTreeMap<String, String>) -> Value {
-    let mut text = value.to_string();
-    for (hash, label) in labels {
-        text = text.replace(hash, label);
+fn expect_deletes(s3: &DriveS3, mut expected: Vec<String>) {
+    let mut actual = vec![];
+    let mut probes = std::collections::BTreeMap::<String, Vec<String>>::new();
+    for request in s3.take_log() {
+        if request["method"] == "GET" {
+            // Version and staging listings are read-only.
+            continue;
+        }
+        let path = request["path"].as_str().unwrap();
+        if path.starts_with("/mailblobs/tmp/blob-upload/.cond-delete-probe-") {
+            probes
+                .entry(path.to_owned())
+                .or_default()
+                .push(request["method"].as_str().unwrap().to_owned());
+            continue;
+        }
+        assert_eq!(request["method"], "DELETE");
+        assert!(request.get("query").is_none());
+        actual.push(path.strip_prefix("/mailblobs/").unwrap().to_owned());
     }
-    let mut value: Value = serde_json::from_str(&text).unwrap();
-    if let Some(requests) = value["s3"]["requests"].as_array_mut() {
-        requests.retain(|r| {
-            r["method"] == "DELETE"
-                && !r["path"]
-                    .as_str()
-                    .is_some_and(|p| p.starts_with("/mailblobs/tmp/blob-upload/"))
-        });
-        requests.sort_by_key(|r| r.to_string());
+    // The backend ignores If-Match and reports success on the conditional
+    // probe. Its final cleanup is idempotent and scoped to the same key.
+    for operations in probes.values() {
+        assert_eq!(operations, &["PUT", "DELETE", "DELETE"]);
     }
-    value
+    actual.sort();
+    expected.sort();
+    assert_eq!(actual, expected);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -136,71 +123,70 @@ async fn blob_cleanup_seed_plus_one_tick() -> Result<(), BoxError> {
         "test-access",
         "test-secret",
     )?);
-    let worker = BlobCleanup::new(WorkerPool::from_dsn(&db.dsn, 4).map_err(|e| e.0)?, store);
+    let worker = BlobCleanup::new(WorkerPool::from_dsn(db.worker_dsn(), 4)?, store);
 
     let result: Result<(), BoxError> = async {
-        // 1. Replay immutable frozen-Go `blob-idle` golden.
+        // An empty queue must not create work or issue a delete.
         reset(&owner).await?;
         s3.reset();
         worker.tick().await;
-        let idle_obs = json!({
-            "blobs": column(&owner, "SELECT sha256||'|'||minio_ref FROM blobs WHERE minio_ref LIKE 'gofree-b2/%' ORDER BY 1").await?,
-            "queue": Vec::<String>::new(),
-            "orphans": column(&owner, "SELECT raw_ref FROM orphaned_message_blobs ORDER BY 1").await?,
-            "s3": {"requests": s3.take_log(), "keys": s3.keys()},
-        });
-        drain_oracle::settle("blob-idle", normalize_for_golden(idle_obs, &BTreeMap::new()), false)?;
+        let orphans = "SELECT raw_ref FROM orphaned_message_blobs ORDER BY 1";
+        let blobs = "SELECT sha256 FROM blobs WHERE minio_ref LIKE 'gofree-b2/%' ORDER BY 1";
+        assert!(column(&owner,orphans).await?.is_empty());
+        assert!(column(&owner,blobs).await?.is_empty());
+        assert!(s3.keys().is_empty());
+        expect_deletes(&s3, vec![]);
 
-        // 2. Replay immutable frozen-Go `blob-orphans` golden (prefixed + legacy bare 64-hex
-        //    not in `blobs` + inline text + referenced protection + refused/flaky retry).
-        reset(&owner).await?;
-        s3.reset();
-        let mut labels = BTreeMap::new();
-        for key in [
-            "inbound/{sha:in}",
-            "blobs/{sha:out}",
-            "{sha:bare}",
-            "dmarc/{sha:report}.eml",
-            "system:welcome:42",
-            "dsn/7/8",
-            "weird key+plus/é",
-            "inbound/{sha:refused}",
-            "{sha:flaky}",
-            "inbound/{sha:referenced}",
-            "inbound/{sha:no-object}",
-        ] {
-            let rendered = render(&fx, key, &mut labels);
-            owner
-                .execute("INSERT INTO orphaned_message_blobs(raw_ref) VALUES ($1)", &[&rendered])
-                .await?;
-            if !key.contains("no-object") {
-                s3.put(&rendered, b"x", HOUR);
+        // The first pass should try every unreferenced object, including
+        // a missing key. Inline messages and referenced objects must never
+        // reach DELETE. Only failures may be retried on the second pass.
+        let refused = format!("inbound/{}", sha("refused"));
+        let flaky = sha("flaky");
+        let missing = format!("inbound/{}", sha("no-object"));
+        let referenced_ref = format!("inbound/{}", sha("referenced"));
+        let candidates = vec![
+            format!("inbound/{}",sha("in")),
+            format!("blobs/{}",sha("out")),
+            sha("bare"),
+            format!("dmarc/{}.eml",sha("report")),
+            "system:welcome:42".into(),
+            "dsn/7/8".into(),
+            "weird key+plus/é".into(),
+            refused.clone(),flaky.clone(),missing.clone(),
+        ];
+        for key in candidates.iter().chain([&referenced_ref]) {
+            owner.execute("INSERT INTO orphaned_message_blobs(raw_ref) VALUES ($1)", &[key]).await?;
+            if key != &missing {
+                s3.put(key, b"x", HOUR);
             }
         }
         owner
             .batch_execute("INSERT INTO orphaned_message_blobs(raw_ref) VALUES (E'Message-ID: <inline@x.test>\\r\\nSubject: draft\\r\\n\\r\\nbody'), (E'single\\nbreak')")
             .await?;
-        let referenced_ref = render(&fx, "inbound/{sha:referenced}", &mut labels);
         owner
             .execute(
                 "INSERT INTO messages(mailbox_id,folder_id,message_id,from_addr,thread_id,raw_ref,size_bytes) VALUES ($1,1,'gofree-blobs2-ref','a@x.test','t',$2,1)",
                 &[&fx.mailbox, &referenced_ref],
             )
             .await?;
-        s3.reject_delete(&render(&fx, "inbound/{sha:refused}", &mut labels));
-        s3.flaky_delete(&render(&fx, "{sha:flaky}", &mut labels), 1);
-
+        s3.reject_delete(&refused);
+        s3.flaky_delete(&flaky, 1);
         worker.tick().await;
+        expect_deletes(&s3, candidates);
+        let mut retry = vec![refused.clone(), flaky.clone()];
+        retry.sort();
+        let mut pending = column(&owner,orphans).await?;
+        pending.sort();
+        assert_eq!(pending, retry);
         worker.tick().await;
-        let orphans_obs = json!({
-            "blobs": column(&owner, "SELECT sha256||'|'||minio_ref FROM blobs WHERE minio_ref LIKE 'gofree-b2/%' ORDER BY 1").await?,
-            "queue": Vec::<String>::new(),
-            "orphans": column(&owner, "SELECT raw_ref FROM orphaned_message_blobs ORDER BY 1").await?,
-            "s3": {"requests": s3.take_log(), "keys": s3.keys()},
-        });
-        drain_oracle::settle("blob-orphans", normalize_for_golden(orphans_obs, &labels), false)?;
+        expect_deletes(&s3,retry);
+        assert_eq!(column(&owner, orphans).await?.as_slice(), std::slice::from_ref(&refused));
+        assert!(column(&owner,blobs).await?.is_empty());
+        let mut retained = vec![refused, referenced_ref];
+        retained.sort();
+        assert_eq!(s3.keys(), retained);
 
-        // 3. Wave 2.4 Mark-and-Sweep live tick semantics via BlobCleanup::tick():
+        // Mark-and-sweep uses the canonical digest and two grace periods.
         //    - young unreferenced (<24h) stays active
         //    - live referenced (>48h, avatar_sha256) stays active
         //    - unreferenced >48h + past cooldown purges from DB & S3
@@ -278,6 +264,10 @@ async fn blob_cleanup_seed_plus_one_tick() -> Result<(), BoxError> {
         assert!(keys_t2.contains(&sha_young), "young blob must remain intact");
         assert!(keys_t2.contains(&sha_live), "live avatar blob must remain intact");
 
+        let mut survivors = vec![sha_young,sha_live];
+        survivors.sort();
+        assert_eq!(column(&owner,blobs).await?, survivors);
+        assert!(column(&owner,orphans).await?.is_empty());
         owner
             .execute("UPDATE public.users SET avatar_sha256 = NULL WHERE id = $1", &[&fx.user])
             .await?;
@@ -286,5 +276,84 @@ async fn blob_cleanup_seed_plus_one_tick() -> Result<(), BoxError> {
     .await;
 
     teardown(&owner, &fx).await;
+    result
+}
+
+/// The retired reference-count queue and its replacement share the same
+/// observable obligations for due objects, cooldown, duplicate keys and retries.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn canonical_batches_and_retries_include_shared_orphans() -> Result<(), BoxError> {
+    let _serial = SERIAL.lock().await;
+    let Some(db) = Db::for_case("blob-batches") else {
+        return Ok(());
+    };
+    let owner = db.connect().await?;
+    let s3 = DriveS3::start().await;
+    let store = Arc::new(S3Store::new(
+        &format!("http://127.0.0.1:{}", s3.addr.port()),
+        "mailblobs",
+        "test-access",
+        "test-secret",
+    )?);
+    let worker = BlobCleanup::new(WorkerPool::from_dsn(db.worker_dsn(), 4)?, store);
+    reset(&owner).await?;
+    let result=async{
+        let missing=sha("no-object");
+        let shared=sha("shared");
+        let raw=format!("inbound/{}",sha("raw"));
+        let once=sha("flaky-once");
+        let twice=sha("flaky-twice");
+        let stuck=sha("stuck");
+        let cooling=sha("not-due");
+        let newly_marked=sha("unqueued");
+        let mut due=vec![sha("due"),sha("grace-over"),sha("alone"),sha("fine"),
+            missing.clone(),shared.clone(),once.clone(),twice.clone(),stuck.clone()];
+        due.extend((0..6).map(|n|sha(&format!("many-{n}"))));
+        for key in due.iter().chain([&cooling,&newly_marked]){
+            owner.execute(
+                "INSERT INTO blobs(sha256,minio_ref,size_bytes,created_at)
+                 VALUES($1,'gofree-b2/'||$1,1,now()-interval '72 hours')",&[key],
+            ).await?;
+            if key!=&newly_marked{
+                let hours=if key==&cooling {1_i32} else {25};
+                owner.execute(
+                    "INSERT INTO blob_gc_state(blob_sha256,gc_state,reclaim_eligible_at,last_touched_at)
+                     VALUES ($1,'reclaim_eligible',now()-make_interval(hours=>$2),now()-interval '72 hours')",
+                    &[key,&hours],
+                ).await?;
+            }
+            if key!=&missing{s3.put(key,b"x",HOUR);}
+        }
+        owner.execute("INSERT INTO orphaned_message_blobs(raw_ref) VALUES ($1),($2)", &[&shared,&raw]).await?;
+        s3.put(&raw,b"x",HOUR);
+        s3.flaky_delete(&once,1);
+        s3.flaky_delete(&twice,2);
+        s3.reject_delete(&stuck);
+
+        // A canonical key which is also a raw orphan passes the canonical
+        // sweep first. The later orphan DELETE is safe on an absent object.
+        due.extend([shared,raw]);
+        for (attempts,pending) in [
+            (due,vec![once.clone(),twice.clone(),stuck.clone()]),
+            (vec![once,twice.clone(),stuck.clone()],vec![twice.clone(),stuck.clone()]),
+            (vec![twice,stuck.clone()],vec![stuck.clone()]),
+            (vec![stuck.clone()],vec![stuck]),
+        ]{
+            worker.tick().await;
+            expect_deletes(&s3,attempts);
+            let mut keys=pending.clone();
+            keys.extend([cooling.clone(),newly_marked.clone()]);
+            keys.sort();
+            assert_eq!(s3.keys(),keys);
+            assert_eq!(column(&owner,"SELECT sha256 FROM blobs WHERE minio_ref LIKE 'gofree-b2/%' ORDER BY 1").await?,keys);
+            assert!(column(&owner,"SELECT raw_ref FROM orphaned_message_blobs").await?.is_empty());
+            for key in keys {
+                let row=owner.query_one("SELECT gc_state FROM blob_gc_state WHERE blob_sha256=$1",&[&key]).await?;
+                assert_eq!(row.get::<_,&str>(0),if pending.contains(&key){"purging"}else{"reclaim_eligible"});
+            }
+        }
+        Ok(())
+    }.await;
+    reset(&owner).await?;
     result
 }

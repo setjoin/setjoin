@@ -3062,7 +3062,7 @@
     ]
   },
   {
-    "name": "json-html-escapes",
+    "name": "json-literal-unicode",
     "args": [
       "health",
       "check",
@@ -3077,7 +3077,7 @@
     ]
   },
   {
-    "name": "ignore-tail-json",
+    "name": "reject-trailing-json",
     "args": [
       "health",
       "check"

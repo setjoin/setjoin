@@ -29,6 +29,9 @@ fn gateway(
     {
         command.env(k, v);
     }
+    if let Some(path) = std::env::var_os("LLVM_PROFILE_FILE") {
+        command.env("LLVM_PROFILE_FILE", path);
+    }
     command.spawn_boot()
 }
 
@@ -54,13 +57,11 @@ async fn starts_with_explicit_selection() -> Result<(), BoxError> {
         let running = child.try_wait()?.is_none();
         stop(&mut child);
         assert!(running, "{name} must start");
-        println!("GOLDEN-REPLAY: worker {name} :: starts-with-explicit-selection");
     }
     Ok(())
 }
 
-/// The executable starts, and a worker credential that cannot
-/// connect does not stop it (the tick fails and logs, as Go's per-step errors).
+/// Both selectors accept surrounding whitespace and stop on SIGTERM.
 #[tokio::test]
 async fn starts_with_padded_selection_and_stops_on_sigterm() -> Result<(), BoxError> {
     let Some(db) = Db::for_case("drive-workers-startup") else {
@@ -70,21 +71,17 @@ async fn starts_with_padded_selection_and_stops_on_sigterm() -> Result<(), BoxEr
         ("S3_ENDPOINT", "http://127.0.0.1:1"),
         ("S3_BUCKET", "mailblobs"),
     ];
-    for (name, extra) in [("drive-maintenance", &s3[..]), ("drive-preview", &s3[..])] {
-        let mut child = gateway(db.app_dsn(), db.worker_dsn(), name, extra)?;
+    for name in [" drive-maintenance ", " drive-preview "] {
+        let mut child = gateway(db.app_dsn(), db.worker_dsn(), name, &s3)?;
         child.expect_ready().await?;
         let running = child.try_wait()?.is_none();
         stop(&mut child);
         assert!(running, "{name} did not stay up with padded selection");
     }
-    println!(
-        "GOLDEN-REPLAY: worker drive-maintenance+drive-preview :: starts-with-padded-selection"
-    );
     Ok(())
 }
 
-/// The maintenance worker needs the object store, as Go does: a malformed
-/// endpoint is a startup error, never a silently inert worker.
+/// A malformed object store endpoint must fail at startup.
 #[tokio::test]
 async fn boot_refuses_invalid_object_store_before_workers() -> Result<(), BoxError> {
     let Some(db) = Db::for_case("drive-workers-startup") else {
@@ -114,8 +111,7 @@ async fn boot_refuses_invalid_object_store_before_workers() -> Result<(), BoxErr
 }
 
 /// Boot opens the restricted request credential. The separately configured
-/// worker credential retains cross-tenant authority; the recorded oracle proves
-/// its tick because the five-minute schedule is too long for this startup test.
+/// worker credential runs maintenance. The drain tests exercise each tick.
 #[tokio::test]
 async fn runs_with_restricted_request_credential() -> Result<(), BoxError> {
     let Some(db) = Db::for_case("drive-workers-startup") else {

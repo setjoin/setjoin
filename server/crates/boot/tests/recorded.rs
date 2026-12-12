@@ -1,7 +1,7 @@
-//! Public seed + one-boot process seam. Replay never invokes Go.
+//! Public boot checks through a child process, PostgreSQL and loopback storage.
 use std::process::Command;
 
-/// The tests share one database and the oracle's fixture tables: libtest runs them on parallel
+/// The tests share one database and the private fixture tables: libtest runs them on parallel
 /// threads, so each takes this lock first (a poisoned lock only means an earlier test failed).
 static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 fn serial() -> std::sync::MutexGuard<'static, ()> {
@@ -13,6 +13,27 @@ fn serial() -> std::sync::MutexGuard<'static, ()> {
 #[test]
 fn boot_probe_process() {
     if std::env::var("BOOT_PROBE_CHILD").as_deref() != Ok("1") {
+        let result = Command::new(std::env::current_exe().unwrap())
+            .env_clear()
+            .envs(std::env::vars_os().filter(|(key, _)| key == "LLVM_PROFILE_FILE"))
+            .env("BOOT_PROBE_CHILD", "1")
+            .env("BOOT_PRINT_POSTURE", "1")
+            .args(["--exact", "boot_probe_process", "--nocapture"])
+            .output()
+            .unwrap();
+        assert!(result.status.success());
+        let stdout = String::from_utf8(result.stdout).unwrap();
+        let posture: serde_json::Value = serde_json::from_str(
+            stdout
+                .lines()
+                .find_map(|l| l.strip_prefix("BOOT_POSTURE "))
+                .expect("bare posture"),
+        )
+        .unwrap();
+        assert_eq!(
+            posture,
+            serde_json::json!({"mode":"fail_closed_release_n_plus1","overall_status":"ok","report":null,"checks":[]})
+        );
         return;
     }
     let runtime = tokio::runtime::Runtime::new().unwrap();
@@ -80,11 +101,11 @@ fn policy_table_with_rls_disabled_refuses_boot() {
     let code = r#"
 import importlib.util,sys
 from pathlib import Path
-p=Path(sys.argv[1]);spec=importlib.util.spec_from_file_location('oracle',p);o=importlib.util.module_from_spec(spec);spec.loader.exec_module(o)
+p=Path(sys.argv[1]);spec=importlib.util.spec_from_file_location('boot_process',p);o=importlib.util.module_from_spec(spec);spec.loader.exec_module(o)
 case={'id':'rls-disabled','request_app':True,
 'before':'CREATE TABLE boot_rls_probe(id int); CREATE POLICY boot_policy ON boot_rls_probe USING (true)',
 'after':'DROP TABLE boot_rls_probe'}
-r=o.observe(case,sys.argv[2],False)
+r=o.observe(case,sys.argv[2])
 assert r['exit']==1 and ['ERROR','native-RLS boot check FAILED — refusing to start'] in r['events'],r
 assert r['storage']==[],r
 "#;
@@ -94,7 +115,7 @@ assert r['storage']==[],r
         .arg(code)
         .arg(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/tests/oracle/oracle.py"
+            "/tests/boot/process.py"
         ))
         .arg(std::env::current_exe().unwrap())
         .output()
@@ -107,14 +128,14 @@ assert r['storage']==[],r
 }
 
 fn observe(case: serde_json::Value) -> serde_json::Value {
-    let code = "import importlib.util,json,sys; s=importlib.util.spec_from_file_location('oracle',sys.argv[1]);o=importlib.util.module_from_spec(s);s.loader.exec_module(o);print(json.dumps(o.observe(json.loads(sys.argv[3]),sys.argv[2],False)))";
+    let code = "import importlib.util,json,sys; s=importlib.util.spec_from_file_location('boot_process',sys.argv[1]);o=importlib.util.module_from_spec(s);s.loader.exec_module(o);print(json.dumps(o.observe(json.loads(sys.argv[3]),sys.argv[2])))";
     let result = Command::new("python3")
         .env("PYTHONDONTWRITEBYTECODE", "1")
         .arg("-c")
         .arg(code)
         .arg(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/tests/oracle/oracle.py"
+            "/tests/boot/process.py"
         ))
         .arg(std::env::current_exe().unwrap())
         .arg(case.to_string())
@@ -248,19 +269,18 @@ fn recovery_report_reaches_first_admin_mailbox() {
 }
 
 #[test]
-fn replay_frozen_go_boot() {
+fn startup_checks_enforce_each_refusal_warning_and_repair() {
     let _serial = serial();
     assert!(
         std::env::var("TEST_DB_DSN").is_ok(),
-        "TEST_DB_DSN is required for the boot oracle"
+        "TEST_DB_DSN is required for boot tests"
     );
     let result = Command::new("python3")
         .env("PYTHONDONTWRITEBYTECODE", "1")
         .arg(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/tests/oracle/oracle.py"
+            "/tests/boot/process.py"
         ))
-        .arg("replay")
         .arg(std::env::current_exe().unwrap())
         .output()
         .unwrap();
@@ -330,7 +350,7 @@ fn wave19_fail_closed_refuses_superuser_bypassrls_owned_unforced_rls_and_drifted
     assert_refused("superuser", &r_super, "connects as superuser");
 
     // 3. Non-superuser BYPASSRLS role (DB_WORKER_DSN as DB_DSN) refuses boot.
-    if std::env::var("DB_WORKER_DSN").is_ok() {
+    {
         let r_bypass = observe(serde_json::json!({
             "id": "wave19-bypassrls-refused",
             "worker_app": true
@@ -391,7 +411,7 @@ fn wave19_fail_closed_refuses_superuser_bypassrls_owned_unforced_rls_and_drifted
         "DB_DSN and DB_WORKER_DSN share role",
     );
 
-    // 8. Companion proof for `partition-ddl-denied-go-warns`: a distinct
+    // 8. Companion proof for `shared-owner-refused`: a distinct
     //    unprivileged non-setjoin_app DB_OWNER_DSN passes Wave 1.9 RLS
     //    preflight (not rejected as a shared app/owner role), and under #297
     //    refuses boot when a required monthly partition is missing and DDL is

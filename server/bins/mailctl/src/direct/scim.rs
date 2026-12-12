@@ -91,7 +91,7 @@ pub async fn execute(action: &str, args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-// Go duration grammar: signed sequences of decimal values with unit suffixes.
+// Operator duration grammar: signed sequences of decimal values with unit suffixes.
 fn parse_duration(raw: &str) -> Result<i64, ()> {
     if raw.is_empty() || matches!(raw, "0" | "+0" | "-0") {
         return Ok(0);

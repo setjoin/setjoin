@@ -1,11 +1,7 @@
-//! #465 (owner-approved security fix 2026-11-05): a removed S/MIME trust anchor must stop
-//! being trusted across a LISTEN reconnect. Frozen Go never repaired a `smime_trust_changed`
-//! notification lost while its subscription was down. The cache serves no pool while the
-//! listener is disconnected and is cleared when the subscription is back.
-//! Mutant: `scripts/dev/test-smtp-secfix-mutants.py` (feature `oracle-mutants`,
-//! `SETJOIN_MAILSEC_MUTANT=smime-no-reconnect-reload|smime-cache-while-deaf`).
-use setjoin_conformance::harness::Db;
+//! #465 requires the listener to repair any missed change on reconnect.
+//! The cache serves no pool while disconnected and clears on resubscription.
 use setjoin_admin_adapters::smime_trust::SmimeTrustListener;
+use setjoin_conformance::harness::Db;
 use setjoin_mail_security::smime::{parse_chain, trust::TrustCache};
 use std::{sync::Arc, time::Duration};
 

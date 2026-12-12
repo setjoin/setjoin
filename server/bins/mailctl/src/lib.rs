@@ -1,4 +1,4 @@
-//! Frozen-Go operator CLI. The process boundary is the compatibility contract.
+//! Operator CLI. Commands are verified at the process boundary.
 mod backup;
 mod ca_schema;
 mod client;
@@ -14,7 +14,7 @@ mod models;
 mod offline;
 mod part_b;
 mod wire_b;
-use client::{go_json_generic, go_value, Api};
+use client::{display_value, json_text, Api};
 use serde_json::Value;
 
 pub fn run(args: Vec<String>) -> i32 {
@@ -145,7 +145,7 @@ fn execute(
         if options.json {
             options.output(&v);
         } else {
-            println!("Domain {name} added (id {}).", go_value(&v["id"]));
+            println!("Domain {name} added (id {}).", display_value(&v["id"]));
         }
         return Ok(());
     }
@@ -253,7 +253,7 @@ fn execute(
         if options.json {
             options.output(&v);
         } else {
-            println!("User {email} created (id {}).", go_value(&v["id"]));
+            println!("User {email} created (id {}).", display_value(&v["id"]));
         }
         return Ok(());
     }
@@ -322,16 +322,7 @@ fn execute(
             let bytes = args
                 .get(2)
                 .ok_or("usage: mailctl user quota set <email> <bytes>")?;
-            let n = bytes.parse::<i64>().map_err(|_| {
-                format!(
-                    "invalid bytes {bytes:?}: strconv.ParseInt: parsing {bytes:?}: {}",
-                    if bytes.parse::<i128>().is_ok() {
-                        "value out of range"
-                    } else {
-                        "invalid syntax"
-                    }
-                )
-            })?;
+            let n = flags::decimal(bytes, "bytes")?;
             if n <= 0 {
                 return Err("quota bytes must be positive; the server ignores non-positive values (a quota cannot be zeroed this way)".into());
             }
@@ -355,7 +346,7 @@ fn execute(
             .first()
             .ok_or("usage: mailctl user bulk-create <file.csv>")?;
         let data = std::fs::read(path)
-            .map_err(|e| format!("read {path}: open {path}: {}", flags::go_io_error(&e)))?;
+            .map_err(|e| format!("read {path}: open {path}: {}", flags::io_error(&e)))?;
         let mut reader = csv::ReaderBuilder::new().from_reader(data.as_slice());
         let headers = reader
             .headers()
@@ -436,7 +427,7 @@ fn execute(
         if options.json {
             options.output(&v);
         } else {
-            println!("Webhook created (id {}).\n\n  Signing secret (save now — cannot be recovered):\n  {}", go_value(&v["id"]), v["secret"].as_str().unwrap_or(""));
+            println!("Webhook created (id {}).\n\n  Signing secret (save now — cannot be recovered):\n  {}", display_value(&v["id"]), v["secret"].as_str().unwrap_or(""));
         }
         return Ok(());
     }
@@ -480,7 +471,7 @@ fn execute(
                     "memory_mb" => " MB",
                     _ => "",
                 };
-                println!("{label}{}{suffix}", go_value(&v[key]));
+                println!("{label}{}{suffix}", display_value(&v[key]));
             }
         }
         return Ok(());
@@ -503,8 +494,8 @@ fn execute(
         } else {
             println!(
                 "Restarting: {} (mode: {})",
-                go_value(&v["status"]),
-                go_value(&v["mode"])
+                display_value(&v["status"]),
+                display_value(&v["mode"])
             );
         }
         return Ok(());
@@ -520,7 +511,7 @@ fn execute(
         if options.json {
             options.output(&v);
         } else {
-            println!("Stopping: {}", go_value(&v["status"]));
+            println!("Stopping: {}", display_value(&v["status"]));
         }
         return Ok(());
     }
@@ -535,7 +526,7 @@ fn execute(
                 ("Interval:      ", "check_interval"),
                 ("Auto-apply:    ", "auto_apply_safe"),
             ] {
-                println!("{label}{}", go_value(&v[key]));
+                println!("{label}{}", display_value(&v[key]));
             }
         }
         return Ok(());
@@ -856,7 +847,7 @@ impl Options {
         rows.extend(items.iter().map(|item| {
             headers
                 .iter()
-                .map(|h| go_value(&item[h]))
+                .map(|h| display_value(&item[h]))
                 .collect::<Vec<_>>()
         }));
         let widths: Vec<usize> = (0..headers.len())
@@ -880,23 +871,16 @@ impl Options {
             return;
         }
         let s = serde_json::to_string_pretty(value).unwrap();
-        println!(
-            "{}",
-            s.replace('<', "\\u003c")
-                .replace('>', "\\u003e")
-                .replace('&', "\\u0026")
-                .replace('\u{2028}', "\\u2028")
-                .replace('\u{2029}', "\\u2029")
-        );
+        println!("{s}");
     }
     fn output(&self, value: &Value) {
         if self.quiet {
             return;
         }
         if self.json {
-            println!("{}", go_json_generic(value, true));
+            println!("{}", json_text(value, true));
         } else {
-            println!("{}", go_value(value));
+            println!("{}", display_value(value));
         }
     }
     fn confirm(&self, action: &str) -> Result<(), String> {

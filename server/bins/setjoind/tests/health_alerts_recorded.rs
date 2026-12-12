@@ -1,27 +1,18 @@
-//! #457: `system.health_alert` on the ok-to-error transition of a health check. Frozen Go's
-//! real `health.Handler` and Dispatcher (overlay `tests/conformance/drain/health_alert_tick_test.go.txt`)
-//! and the Rust public (`/health`) and admin (`/admin/health`) evaluations, sharing one
-//! `HealthAlerts` tracker, run the same steps over the same seeded `health_history`; the
-//! fake receiver must see the same alerts (exact signed bodies) and no repeat for a
-//! persistent error. Record: `GOFREE_RECORD_DRAIN=all GOFREE_GO_SOURCE=<sha>`.
+//! Test health-history transitions through both the public HTTP route and the
+//! admin evaluation, with one shared alert tracker and a signed webhook receiver.
 use crate::common;
-use crate::drain_oracle;
+use crate::common::BoxError;
+use crate::delivered::{self, Event};
 use common::webhook_receiver::{self as hooks, Seen};
-use drain_oracle::{settle, BoxError, GoTick};
 use serde_json::json;
 use setjoin_conformance::harness::Db;
 use setjoin_static::health::HealthGate;
 use setjoin_worker_adapters::health_alerts::HealthAlerts;
 
-fn insert(rows: &[(&str, &str)]) -> String {
-    let values: Vec<String> = rows
-        .iter()
-        .map(|(c, s)| format!("('wh457_{c}','{s}','oracle')"))
-        .collect();
-    format!(
-        "sql:INSERT INTO health_history(check_name,status,details) VALUES {}",
-        values.join(",")
-    )
+enum Step {
+    History(&'static [(&'static str, &'static str)]),
+    Public,
+    Admin,
 }
 
 /// Both cases rewrite the global `health_history` table: libtest's threads must take turns.
@@ -34,28 +25,33 @@ async fn health_alerts_on_ok_to_error_transitions() -> Result<(), BoxError> {
         return Ok(());
     };
     let owner = db.connect().await?;
-    let recording = std::env::var_os("GOFREE_RECORD_DRAIN").is_some();
+    use Step::*;
     let seen: Seen = Seen::default();
     let hook = hooks::receiver(seen.clone()).await;
-    let steps = [
-        insert(&[
-            ("disk", "ok"),
-            ("queue", "error"),
-            ("cert", "warn"),
-            ("zeta", "error"),
-        ]),
-        "public".into(),
-        "public".into(),
-        "admin".into(),
-        insert(&[("zeta", "ok"), ("disk", "error")]),
-        "admin".into(),
-        insert(&[("zeta", "error")]),
-        "public".into(),
-        insert(&[("queue", "warn")]),
-        "public".into(),
-        insert(&[("queue", "error")]),
-        "admin".into(),
-        "public".into(),
+    // Expected alerts are listed on the evaluation that crosses a boundary.
+    // Publishing the same persistent failure on either endpoint is a duplicate.
+    let steps: [(Step, &[&str]); 13] = [
+        (
+            History(&[
+                ("disk", "ok"),
+                ("queue", "error"),
+                ("cert", "warn"),
+                ("zeta", "error"),
+            ]),
+            &[],
+        ),
+        (Public, &["queue", "zeta"]),
+        (Public, &[]),
+        (Admin, &[]),
+        (History(&[("zeta", "ok"), ("disk", "error")]), &[]),
+        (Admin, &["disk"]),
+        (History(&[("zeta", "error")]), &[]),
+        (Public, &["zeta"]),
+        (History(&[("queue", "warn")]), &[]),
+        (Public, &[]),
+        (History(&[("queue", "error")]), &[]),
+        (Admin, &["queue"]),
+        (Public, &[]),
     ];
     let result = async {
         owner.batch_execute("DELETE FROM health_history").await?;
@@ -70,30 +66,14 @@ async fn health_alerts_on_ok_to_error_transitions() -> Result<(), BoxError> {
             hooks::subscribe(&owner, account.user, hook, path, types, scope, active).await?;
         }
         let outcome = async {
-            if recording {
-                GoTick {
-                    package: "internal/health",
-                    overlay: "health_alert_tick_test.go.txt",
-                    test: "TestGoFreeHealthAlerts",
-                    file: "gofree_health_alert_test.go",
-                    env: vec![
-                        ("GOFREE_DRAIN_DSN".into(), db.dsn.clone()),
-                        ("GOFREE_WEBHOOK_MASTER".into(), hooks::MASTER.into()),
-                        ("GOFREE_HEALTH_STEPS".into(), steps.join(";")),
-                    ],
-                    docker: vec![],
-                }
-                .run_with(&[("internal/webhook", "gofree_unguarded_export.go", "webhook_unguarded_export.go.txt")])?;
-            } else {
-                let dispatcher = hooks::unguarded(&db.dsn)?;
-                let alerts = HealthAlerts::new(dispatcher.clone());
-                let observer = alerts.observer();
-                let exec = setjoin_pg::AppPool::from_dsn(&db.dsn, 4).map_err(|e| e.0)?;
-                for step in &steps {
-                    match step.as_str() {
-                        "public" => {
-                            // Seed-plus-one-request seam: the public route drives the real
-                            // tracker and signed dispatcher with Go absent.
+            let dispatcher = hooks::unguarded(db.worker_dsn())?;
+            let alerts = HealthAlerts::new(dispatcher.clone());
+            let observer = alerts.observer();
+            let exec = setjoin_pg::AppPool::from_dsn(db.app_dsn(), 4)?;
+            let mut expected = vec![];
+            for (step, newly_failed) in steps {
+                match step {
+                    Public => {
                             let table = setjoind::RouteTable::default().with({ let __tx_app = exec.clone(); setjoin_http_adapters::surface::SurfaceRoute { tx_factory: crate::common::tx_factory_with(&__tx_app, &None::<setjoin_pg::WorkerPool>),
                                 exec: __tx_app, worker: None, keys: std::sync::Arc::new(common::recovery_keys()),
                                 issuer: "mailserver".into(), config: std::sync::Arc::new(setjoin_http_adapters::surface::SurfaceConfig::from_env()),
@@ -108,13 +88,13 @@ async fn health_alerts_on_ok_to_error_transitions() -> Result<(), BoxError> {
                             let task = tokio::spawn(gateway.serve(listener));
                             let response = common::send(address, hyper::Request::builder().uri("/health").body(common::full(""))?).await;
                             assert_eq!(response.status(), hyper::StatusCode::SERVICE_UNAVAILABLE);
-                            assert_eq!(common::body_bytes(response).await.as_ref(), b"{\"status\":\"error\"}\n");
+                            assert_eq!(serde_json::from_slice::<serde_json::Value>(&common::body_bytes(response).await)?,json!({"status":"error"}));
                             let metrics = common::send(address, hyper::Request::builder().uri("/_gateway/metrics").body(common::full(""))?).await;
                             let metrics = String::from_utf8(common::body_bytes(metrics).await.to_vec())?;
                             task.abort(); let _ = task.await;
                             assert!(setjoin_conformance::active_metrics(&metrics));
                         }
-                        "admin" => {
+                        Admin => {
                             let role: i64 = owner
                                 .query_one(
                                     "INSERT INTO admin_role_groups(name,permissions) VALUES('wh457-health-admin',ARRAY['domains.read']) \
@@ -129,7 +109,7 @@ async fn health_alerts_on_ok_to_error_transitions() -> Result<(), BoxError> {
                                     &[&account.user, &role],
                                 )
                                 .await?;
-                            let alert_worker = common::patient_worker(&db.dsn, 2)?;
+                            let alert_worker = common::patient_worker(db.worker_dsn(), 2)?;
                             let factory = common::tx_factory(&exec, Some(&alert_worker));
                             let token = common::recovery_token_with(account.user, json!({"admin": true}));
                             let mut headers = hyper::HeaderMap::new();
@@ -159,19 +139,26 @@ async fn health_alerts_on_ok_to_error_transitions() -> Result<(), BoxError> {
                                 .execute("DELETE FROM admin_role_groups WHERE id=$1", &[&role])
                                 .await;
                         }
-                        sql => {
-                            owner.batch_execute(sql.strip_prefix("sql:").ok_or("step")?).await?;
+                    History(changes) => {
+                        for (check,status) in changes {
+                            owner.execute(
+                                "INSERT INTO health_history(check_name,status,details) VALUES($1,$2,'fixture')",
+                                &[&format!("wh457_{check}"),status],
+                            ).await?;
                         }
                     }
-                    dispatcher.quiesce().await;
                 }
-                dispatcher.shutdown().await;
+                dispatcher.quiesce().await;
+                expected.extend_from_slice(newly_failed);
+                let alerts = expected.iter().map(|check| Event {
+                    id:None,source:"mailserver/gateway",kind:"system.health_alert",
+                    data:json!({"check":format!("wh457_{check}"),"status":"failed"}),
+                    paths:&["/alert"],
+                }).collect();
+                delivered::check(&owner,&seen,alerts).await?;
             }
-            settle(
-                "health-alerts",
-                json!({"deliveries": hooks::deliveries(&owner).await?, "requests": hooks::requests(&seen)}),
-                recording,
-            )
+            dispatcher.shutdown().await;
+            Ok(())
         }
         .await;
         setjoin_conformance::fixture::remove(&owner, &account).await?;
@@ -185,10 +172,8 @@ async fn health_alerts_on_ok_to_error_transitions() -> Result<(), BoxError> {
     result
 }
 
-/// Go registers the live probes (`sfu`, `egress`, `asr`) on the handler: a failed probe makes
-/// the public verdict `error` (503) but is never an alert, because only `health_history`
-/// rows pass through the transition tracker. A gate with probes configured and no runner
-/// still leaves the request to Go.
+/// A failed live probe changes the public verdict. Only persisted checks
+/// feed the tracker. A probe gate without a runner defers evaluation.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failed_live_probe_is_an_error_verdict_but_not_an_alert() -> Result<(), BoxError> {
     let _serial = SERIAL.lock().await;
@@ -199,10 +184,9 @@ async fn a_failed_live_probe_is_an_error_verdict_but_not_an_alert() -> Result<()
     };
     let owner = db.connect().await?;
     owner.batch_execute("DELETE FROM health_history").await?;
-    owner.batch_execute("INSERT INTO health_history(check_name,status,details) VALUES ('wh457_probe_base','ok','oracle')").await?;
-    let factory = setjoin_authz::principals::TxFactory::new(
-        setjoin_pg::AppPool::from_dsn(&db.dsn, 2).map_err(|e| e.0)?,
-    );
+    owner.batch_execute("INSERT INTO health_history(check_name,status,details) VALUES ('wh457_probe_base','ok','fixture')").await?;
+    let factory =
+        setjoin_authz::principals::TxFactory::new(setjoin_pg::AppPool::from_dsn(db.app_dsn(), 2)?);
     let rows: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
     let observer: setjoin_static::health::Alerts = {
         let rows = rows.clone();
@@ -239,6 +223,7 @@ async fn a_failed_live_probe_is_an_error_verdict_but_not_an_alert() -> Result<()
         }
     );
     assert_eq!(deferred, Outcome::Defer);
+    assert_eq!(rows.lock().unwrap().len(), 2);
     assert!(rows
         .lock()
         .unwrap()

@@ -86,18 +86,14 @@ Unpaged callers retain their existing array and high-water response.
 
 ## Part B worker ownership (#268)
 
-`chat-unfurl-reap` runs hourly without an immediate startup tick. Frozen Go's
-one DELETE evicts previews older than 14 days; existing triggers own blob
-reference changes. It runs even when unfurl is disabled. The foundation cron
-catalog owns scheduling/singleton lifetime for `chat-chain-anchor` (02:40,
-120-second timeout, `chat_chain_anchor()`) and `chat-purge-expired` (02:50,
-300-second timeout, `chat_purge_run()`). Their reducers enforce the compliance
-toggle. Transfer requires a recorded one-tick effects oracle and explicit
-executable registration; catalog presence alone transfers nothing. The TTL task now has that qualification and an executable runtime key
-`chat-unfurl-reap`. Both cron tasks have native callbacks
-(gateway `chat_workers::chain_anchor`, `purge_expired`: exactly Go's one reducer statement)
-qualified by `chat_cron_recorded` and run via `RUST_WORKERS_ON=cron:<task>`
-with per-task locks (#365). Presence is process-local.
+The `chat-unfurl-reap` worker waits a full hour before the first tick and
+deletes previews older than 14 days even when unfurl is disabled. Database
+triggers maintain blob references. The cron catalog schedules
+`chat-chain-anchor` at 02:40 (120-second timeout) and `chat-purge-expired`
+at 02:50 (300-second timeout). Each runs under its own task lock when selected
+through `RUST_WORKERS_ON=cron:<task>`. The `chat_workers` callbacks invoke
+`chat_chain_anchor()` and `chat_purge_run()` respectively. Both reducers
+enforce the compliance toggle. Presence is process-local.
 
 ## Part B adapters
 
@@ -218,7 +214,7 @@ are in `tests/conformance/static1/goldens/translate-*` (provider exchange and
 pre-egress `chat_access_audit` observed). `members::translate_egress` is the one
 receipted call; a sealed provider key forwards to Go.
 
-Part B worker effects and clock/build contracts: [worker oracle](../../../tests/conformance/chat-b/WORKERS.md).
+See [worker checks](../../../tests/conformance/chat-b/WORKERS.md) for preview, TTL and cron tests.
 
 ## URL send enrichment (#418)
 

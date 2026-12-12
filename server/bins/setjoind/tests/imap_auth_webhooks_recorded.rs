@@ -1,21 +1,14 @@
-//! #457: `auth.login` / `auth.login_failed` from the Rust IMAP server. Frozen Go's real IMAP
-//! server and Dispatcher (overlay `tests/conformance/drain/imap_auth_webhooks_tick_test.go.txt`)
-//! play recorded corpus sessions against fake receivers; the Rust server, wired through the
-//! gateway's `AuthEvents` sink, plays the same sessions and must deliver the same requests
-//! (path, signature, exact body) and leave the same delivery rows. The session scripts and
-//! seed are the #343 corpus (`crates/protocols/imap/oracle`).
-//! Record: `GOFREE_RECORD_DRAIN=all GOFREE_GO_SOURCE=<sha>`; replay needs no Go.
-use crate::common;
-use crate::drain_oracle;
-use common::webhook_receiver::{self as hooks, Seen};
-use drain_oracle::{settle, BoxError, GoTick};
+//! Auth attempts reach the audit log and eligible subscribers in the gateway.
+use crate::common::webhook_receiver::{self as hooks, Seen};
+use crate::common::BoxError;
+use crate::delivered::{self, Event};
 use serde_json::{json, Value};
 use setjoin_conformance::harness::Db;
-use setjoind::imap_runtime::AuthEvents;
 use setjoin_imap::{Server, ThreatPolicy, WebhookPolicy};
+use setjoind::imap_runtime::AuthEvents;
 use std::{sync::Arc, time::Duration};
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     net::TcpStream,
     sync::watch,
 };
@@ -23,56 +16,197 @@ use tokio::{
 const SESSIONS: [&str; 8] = [
     "login-failures",
     "login-success-forms",
-    "login-argument-quirks",
+    "login-argument-validation",
     "login-denials",
     "app-passwords",
     "app-password-authenticate",
     "authenticate-forms",
     "authenticate-authzid-ignored",
 ];
-const ORACLE: &str = "../../crates/protocols/imap/oracle";
 
-/// Plays one recorded session's requests against the Rust server and drains its responses.
-async fn play(server: Server, session: &Value) -> Result<(), BoxError> {
+struct Attempt {
+    local: &'static str,
+    user: Option<i64>,
+    provider: &'static str,
+}
+impl Attempt {
+    fn email(&self) -> String {
+        format!("{}@imap1.test", self.local)
+    }
+    fn event(&self) -> Event {
+        let success = self.user.is_some();
+        Event {
+            id: None,
+            source: "mailserver/auth",
+            kind: if success {
+                "auth.login"
+            } else {
+                "auth.login_failed"
+            },
+            data: json!({"ip":"127.0.0.1","email":self.email(),"provider":self.provider}),
+            paths: if success {
+                &["/auth"]
+            } else {
+                &["/auth", "/failed"]
+            },
+        }
+    }
+}
+
+/// Authentication success precedes mailbox eligibility. A refused mailbox
+/// can still have a successful password event. Syntax errors have no event.
+fn expectations(name: &str) -> (&'static str, Vec<Attempt>) {
+    let failed = |local| Attempt {
+        local,
+        user: None,
+        provider: "bcrypt",
+    };
+    let accepted = |local, id| Attempt {
+        local,
+        user: Some(id),
+        provider: "bcrypt",
+    };
+    let app = |local, id| Attempt {
+        local,
+        user: Some(id),
+        provider: "app_password",
+    };
+    match name {
+        "login-failures" => (
+            "BAD BAD NO NO NO NO NO NO BAD BAD",
+            vec![
+                failed("alice"),
+                failed("nobody"),
+                failed("Alice"),
+                failed("dave"),
+                failed("ivan"),
+                accepted("erin", 9343015),
+            ],
+        ),
+        "login-success-forms" => ("OK NO OK OK BAD", vec![accepted("alice", 9343011)]),
+        // Unsupported literal arguments are rejected before authentication.
+        // Repeated spaces inside Jack's quoted password must survive parsing.
+        "login-argument-validation" => ("BAD OK BAD BAD OK", vec![accepted("jack", 9343019)]),
+        "login-denials" => (
+            "NO NO NO OK OK",
+            vec![
+                accepted("bob", 9343012),
+                accepted("carol", 9343013),
+                accepted("gina", 9343016),
+            ],
+        ),
+        "app-passwords" => (
+            "NO NO NO NO NO OK OK",
+            vec![
+                failed("alice"),
+                failed("alice"),
+                failed("alice"),
+                app("bob", 9343012),
+                failed("ivan"),
+                app("ALICE", 9343011),
+            ],
+        ),
+        "app-password-authenticate" => ("+ OK OK", vec![app("alice", 9343011)]),
+        "authenticate-forms" => (
+            "BAD NO + BAD + BAD + BAD + NO + OK BAD NO",
+            vec![failed("alice"), accepted("alice", 9343011)],
+        ),
+        "authenticate-authzid-ignored" => ("+ OK", vec![accepted("alice", 9343011)]),
+        _ => panic!("missing session contract {name}"),
+    }
+}
+
+async fn check_audit(owner: &tokio_postgres::Client, attempts: &[Attempt]) -> Result<(), BoxError> {
+    let rows = owner
+        .query(
+            "SELECT user_id,event,provider,email,host(ip_address) FROM auth_event_log
+        WHERE user_id BETWEEN 9343011 AND 9343019 OR email LIKE '%@imap1.test' ORDER BY id",
+            &[],
+        )
+        .await?;
+    assert_eq!(rows.len(), attempts.len(), "audit count");
+    for (row, attempt) in rows.iter().zip(attempts) {
+        assert_eq!(row.get::<_, Option<i64>>(0), attempt.user);
+        assert_eq!(
+            row.get::<_, &str>(1),
+            if attempt.user.is_some() {
+                "login"
+            } else {
+                "login_failed"
+            }
+        );
+        assert_eq!(row.get::<_, &str>(2), attempt.provider);
+        assert_eq!(row.get::<_, &str>(3), attempt.email());
+        assert_eq!(
+            row.get::<_, Option<&str>>(4),
+            (attempt.provider == "bcrypt").then_some("127.0.0.1")
+        );
+    }
+    Ok(())
+}
+
+async fn play(server: Server, session: &Value, status: &str) -> Result<(), BoxError> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
     let (stop, rx) = watch::channel(false);
     let task = tokio::spawn(Arc::new(server).serve(listener, rx));
-    let mut conns: Vec<Option<TcpStream>> = Vec::new();
-    for step in session["steps"].as_array().ok_or("steps")? {
-        if let Some(ms) = step["sleep_ms"].as_u64() {
-            tokio::time::sleep(Duration::from_millis(ms)).await;
-        }
-        let idx = step["conn"].as_u64().unwrap_or(0) as usize;
-        while conns.len() <= idx {
-            conns.push(None);
-        }
-        if conns[idx].is_none() {
-            conns[idx] = Some(TcpStream::connect(addr).await?);
-        }
-        let stream = conns[idx].as_mut().unwrap();
-        let request = step["request"].as_str().unwrap_or_default();
-        if !request.is_empty() {
-            let _ = stream.write_all(request.as_bytes()).await;
-        }
-        let want = step["response"].as_str().unwrap_or_default().len();
-        let wait = match step["until"].as_str().unwrap_or_default() {
-            "eof" | "none" => Duration::from_millis(1500),
-            _ => Duration::from_secs(5),
-        };
-        let deadline = tokio::time::Instant::now() + wait;
-        let (mut got, mut chunk) = (0, [0u8; 8192]);
-        while got < want {
-            match tokio::time::timeout_at(deadline, stream.read(&mut chunk)).await {
-                Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
-                Ok(Ok(n)) => got += n,
+    let mut stream = BufReader::new(TcpStream::connect(addr).await?);
+    let mut greeting = String::new();
+    tokio::time::timeout(Duration::from_secs(5), stream.read_line(&mut greeting)).await??;
+    assert!(greeting.starts_with("* OK [CAPABILITY "));
+    let steps = session["steps"].as_array().ok_or("missing session steps")?;
+    assert_eq!(steps.len(), status.split_whitespace().count());
+    for (index, (step, expected)) in steps.iter().zip(status.split_whitespace()).enumerate() {
+        let request = step["request"].as_str().ok_or("missing request")?;
+        stream.get_mut().write_all(request.as_bytes()).await?;
+        let until = step["until"].as_str().ok_or("missing response tag")?;
+        let after_login = session["name"] == "login-argument-validation";
+        tokio::time::timeout(Duration::from_secs(6), async {
+            loop {
+                let mut reply = String::new();
+                let n = stream.read_line(&mut reply).await?;
+                assert!(
+                    n > 0 && reply.ends_with("\r\n"),
+                    "missing complete IMAP reply"
+                );
+                if expected == "+" {
+                    assert_eq!(reply, "+ \r\n");
+                    break;
+                }
+                // AUTHENTICATE on an authenticated connection has no challenge.
+                // The supplied continuation becomes an independent bad command.
+                if after_login && index == 3 {
+                    assert!(reply.contains(" BAD "));
+                    break;
+                }
+                if reply.starts_with("* ") {
+                    continue;
+                }
+                let mut pieces = reply.split_whitespace();
+                assert_eq!(
+                    pieces.next(),
+                    Some(if after_login && index == 2 {
+                        "a3"
+                    } else {
+                        until
+                    })
+                );
+                assert_eq!(
+                    pieces.next(),
+                    Some(expected),
+                    "{} step {}",
+                    session["name"],
+                    index + 1
+                );
+                break;
             }
-        }
+            Ok::<(), std::io::Error>(())
+        })
+        .await??;
     }
-    drop(conns);
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    let _ = stop.send(true);
-    let _ = task.await;
+    drop(stream);
+    stop.send(true)?;
+    tokio::time::timeout(Duration::from_secs(5), task).await???;
     Ok(())
 }
 
@@ -82,17 +216,17 @@ async fn imap_auth_webhooks() -> Result<(), BoxError> {
         return Ok(());
     };
     let owner = db.connect().await?;
-    let oracle = |name: &str| format!("{}/{ORACLE}/{name}", env!("CARGO_MANIFEST_DIR"));
-    let read = |name: &str| std::fs::read_to_string(oracle(name));
-    let recording = std::env::var_os("GOFREE_RECORD_DRAIN").is_some();
+    let inputs =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../crates/protocols/imap/oracle");
+    let read = |name: &str| std::fs::read_to_string(inputs.join(name));
     owner.batch_execute(&read("cleanup.sql")?).await?;
     owner.batch_execute(&read("seed.sql")?).await?;
-    let corpus: Value = serde_json::from_str(&read("go-sessions.json")?)?;
+    let corpus: Value = serde_json::from_str(&read("requests.json")?)?;
     let hashes: Value = serde_json::from_str(&read("password-hashes.json")?)?;
     let seen: Seen = Seen::default();
     let hook = hooks::receiver(seen.clone()).await;
     let result = async {
-        let mut observation = serde_json::Map::new();
+
         for name in SESSIONS {
             let session = corpus
                 .as_array()
@@ -120,26 +254,10 @@ async fn imap_auth_webhooks() -> Result<(), BoxError> {
                 hooks::subscribe(&owner, 9343011, hook, path, types, scope, active).await?;
             }
             seen.lock().unwrap().clear();
-            let dispatcher = hooks::unguarded(&db.dsn)?;
-            if recording {
-                GoTick {
-                    package: "internal/imap",
-                    overlay: "imap_auth_webhooks_tick_test.go.txt",
-                    test: "TestGoFreeIMAPAuthWebhooks",
-                    file: "gofree_imap_auth_webhooks_test.go",
-                    env: vec![
-                        ("GOFREE_DRAIN_DSN".into(), db.dsn.clone()),
-                        ("DB_APP_DSN".into(), db.app.clone().unwrap_or_else(|| db.dsn.clone())),
-                        ("GOFREE_WEBHOOK_MASTER".into(), hooks::MASTER.into()),
-                        ("GOFREE_IMAP_SESSION".into(), name.into()),
-                        ("IMAP_ORACLE_DIR".into(), "/src/server/crates/protocols/imap/oracle".into()),
-                    ],
-                    docker: vec![],
-                }
-                .run_with(&[("internal/webhook", "gofree_unguarded_export.go", "webhook_unguarded_export.go.txt")])?;
-            } else {
+            let dispatcher=hooks::unguarded(db.worker_dsn())?;
+            let (status,attempts)=expectations(name);
                 let app_pool = setjoin_pg::AppPool::from_dsn(
-                    db.app.as_deref().unwrap_or(&db.dsn),
+                    db.app_dsn(),
                     4,
                 )
                 .map_err(|e| e.to_string())?;
@@ -155,65 +273,14 @@ async fn imap_auth_webhooks() -> Result<(), BoxError> {
                     WebhookPolicy::Wired(Arc::new(AuthEvents(dispatcher.clone()))),
                 );
                 assert!(server.webhooks_wired());
-                play(server, session).await?;
-            }
-            dispatcher.shutdown().await;
-            let mut deliveries = hooks::deliveries(&owner).await?;
-            let mut requests = hooks::requests(&seen);
-            if name == "login-argument-quirks" && !recording {
-                // Wave 5A (#224): `a2 LOGIN "jack@imap1.test" "IMAP1 spaced  password"`
-                // preserves repeated spaces inside quoted arguments and now succeeds
-                // directly, eliminating frozen Go's spurious `auth.login_failed` for
-                // `jack@imap1.test` (and its `/auth` + `/failed` webhook deliveries).
-                // Assert the exact 3 post-#224 deliveries & requests, then project back
-                // to the immutable frozen-Go golden shape before `settle`.
-                let d = deliveries.as_array_mut().unwrap();
-                let r = requests.as_array_mut().unwrap();
-                assert_eq!(d.len(), 3, "post-#224 login-argument-quirks deliveries");
-                assert_eq!(r.len(), 3, "post-#224 login-argument-quirks requests");
-                assert_eq!(d[0][1], "auth.login");
-                assert!(d[0][2].as_str().unwrap_or("").contains("jack@imap1.test"));
-                assert_eq!(d[1][0], "/auth");
-                assert_eq!(d[1][1], "auth.login_failed");
-                assert!(d[1][2].as_str().unwrap_or("").contains("{11+}"));
-                assert_eq!(d[2][0], "/failed");
-                assert_eq!(d[2][1], "auth.login_failed");
-                assert!(d[2][2].as_str().unwrap_or("").contains("{11+}"));
-                let jack_failed_deliv = |path: &str| {
-                    json!([
-                        path,
-                        "auth.login_failed",
-                        "{\"id\": \"<id>\", \"data\": {\"ip\": \"127.0.0.1\", \"email\": \"jack@imap1.test\", \"provider\": \"bcrypt\"}, \"time\": \"<time>\", \"type\": \"auth.login_failed\", \"source\": \"mailserver/auth\", \"specversion\": \"1.0\", \"datacontenttype\": \"application/json\"}",
-                        "success",
-                        1,
-                        200,
-                        "",
-                        "<id>"
-                    ])
-                };
-                let jack_failed_req = |path: &str| {
-                    json!({
-                        "body": "{\"specversion\":\"1.0\",\"id\":\"<id>\",\"source\":\"mailserver/auth\",\"type\":\"auth.login_failed\",\"time\":\"<time>\",\"datacontenttype\":\"application/json\",\"data\":{\"email\":\"jack@imap1.test\",\"ip\":\"127.0.0.1\",\"provider\":\"bcrypt\"}}",
-                        "content_type": "application/json",
-                        "method": "POST",
-                        "path": path,
-                        "signature": "<valid>"
-                    })
-                };
-                d.insert(1, jack_failed_deliv("/auth"));
-                d.insert(3, jack_failed_deliv("/failed"));
-                r.insert(1, jack_failed_req("/auth"));
-                r.insert(3, jack_failed_req("/failed"));
-            }
-            observation.insert(name.into(), json!({
-                "deliveries": deliveries,
-                "requests": requests,
-            }));
+                play(server,session,status).await?;
+                dispatcher.shutdown().await;
+                check_audit(&owner,&attempts).await?;
+                delivered::check(&owner,&seen,attempts.iter().map(Attempt::event).collect()).await?;
         }
-        settle("imap-auth-webhooks", Value::Object(observation), recording)
-    }
-    .await;
-    let _ = hooks::clear(&owner).await;
+        Ok::<(),BoxError>(())
+    }.await;
+    hooks::clear(&owner).await?;
     owner.batch_execute(&read("cleanup.sql")?).await?;
     result
 }

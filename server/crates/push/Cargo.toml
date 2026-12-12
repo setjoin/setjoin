@@ -18,8 +18,8 @@ tokio = { version = "1.54", features = ["net"] }
 url = "=2.5.9"
 
 [features]
-# Enabled only by mailctl's dev dependency for process-oracle loopback peers.
-oracle-loopback = []
+# Only CLI and worker dev dependencies enable the loopback test peers.
+test-loopback = []
 
 [lints]
 workspace = true

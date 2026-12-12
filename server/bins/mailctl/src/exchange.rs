@@ -1,5 +1,5 @@
 //! Frozen Exchange assessment package, available without a server.
-use crate::client::{go_json, Failure};
+use crate::client::{json_text, Failure};
 use serde_json::{json, Value};
 const PHASE: &str = "V1A assessment only — replacement readiness not established";
 const REGISTRY: &[u8] = include_bytes!("exchange_registry_v1.json");
@@ -43,7 +43,7 @@ pub fn run(action: &str, args: &[String]) -> Result<(), Failure> {
         if f.boolean("json") {
             println!(
                 "{}",
-                go_json(
+                json_text(
                     &json!({"schemaVersion":"setjoin.exchange.preflight/v1","phase":PHASE,"offline":f.boolean("offline"),"complete":true,"checks":checks}),
                     true
                 )
@@ -109,7 +109,7 @@ pub fn run(action: &str, args: &[String]) -> Result<(), Failure> {
         if f.boolean("json") {
             println!(
                 "{}",
-                go_json(
+                json_text(
                     &json!({"output":f.get("output"),"originDigest":b.origin_digest,"complete":true}),
                     true
                 )
@@ -140,7 +140,7 @@ pub fn run(action: &str, args: &[String]) -> Result<(), Failure> {
         if f.boolean("json") {
             println!(
                 "{}",
-                go_json(
+                json_text(
                     &json!({"phase":b.phase,"importable":b.importable,"originDigest":b.origin_digest,"supportCellId":b.support_cell_id,"collectorVersion":b.collector_version,"counts":counts,"excludedByDefault":["credentials","tokens","message content","raw identities","customer documents"]}),
                     true
                 )
@@ -201,7 +201,7 @@ pub fn run(action: &str, args: &[String]) -> Result<(), Failure> {
         let support = json!({"schemaVersion":"setjoin.exchange.support/v1","originDigest":b.origin_digest,"versions":{"registry":b.registry_version,"catalog":b.catalog_version,"collector":b.collector_version},"diagnosticCounts":counts,"redaction":"raw facts, identities, credentials and documents excluded"});
         crate::offline::private_new(
             f.get("output"),
-            format!("{}\n", go_json(&support, true)).as_bytes(),
+            format!("{}\n", json_text(&support, true)).as_bytes(),
         )?;
         return Ok(());
     }
@@ -339,7 +339,7 @@ pub fn run(action: &str, args: &[String]) -> Result<(), Failure> {
         if f.boolean("json") {
             println!(
                 "{}",
-                go_json(
+                json_text(
                     &json!({"id":id,"generation":generation,"artifact":artifact,"originDigest":b.origin_digest,"importDigestMatch":true}),
                     true
                 )
@@ -360,7 +360,7 @@ struct Probe {
     #[serde(skip_serializing_if = "String::is_empty")]
     diagnostic_id: String,
     #[serde(skip_serializing_if = "empty_facts")]
-    #[serde(serialize_with = "go_facts")]
+    #[serde(serialize_with = "bundle_facts")]
     safe_facts: Option<std::collections::BTreeMap<String, Value>>,
 }
 fn empty_facts(v: &Option<std::collections::BTreeMap<String, Value>>) -> bool {
@@ -382,15 +382,60 @@ struct Bundle {
     origin_digest: String,
     probes: Option<Vec<Probe>>,
 }
-fn go_facts<S: serde::Serializer>(
+// Exchange V1 origin digests bind safe facts as IEEE-754 numbers. Keep
+// this canonicalization local to the persisted bundle format.
+struct CanonicalFact<'a> {
+    value: &'a Value,
+}
+impl serde::Serialize for CanonicalFact<'_> {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::{SerializeMap, SerializeSeq};
+        match self.value {
+            Value::Null => s.serialize_none(),
+            Value::Bool(v) => s.serialize_bool(*v),
+            Value::String(v) => s.serialize_str(v),
+            Value::Array(values) => {
+                let mut seq = s.serialize_seq(Some(values.len()))?;
+                for value in values {
+                    seq.serialize_element(&CanonicalFact { value })?;
+                }
+                seq.end()
+            }
+            Value::Object(values) => {
+                let mut map = s.serialize_map(Some(values.len()))?;
+                for (k, value) in values {
+                    map.serialize_entry(k, &CanonicalFact { value })?;
+                }
+                map.end()
+            }
+            Value::Number(n) => {
+                let f = n
+                    .as_f64()
+                    .ok_or_else(|| serde::ser::Error::custom("invalid Exchange number"))?;
+                let number = if f != 0.0 && (f.abs() < 1e-6 || f.abs() >= 1e21) {
+                    let raw = format!("{f:e}");
+                    let (m, e) = raw
+                        .split_once('e')
+                        .ok_or_else(|| serde::ser::Error::custom("invalid exponent"))?;
+                    let e = e.parse::<i32>().map_err(serde::ser::Error::custom)?;
+                    format!("{m}e{}{e}", if e >= 0 { "+" } else { "" })
+                } else {
+                    f.to_string()
+                };
+                serde_json::value::RawValue::from_string(number)
+                    .map_err(serde::ser::Error::custom)?
+                    .serialize(s)
+            }
+        }
+    }
+}
+
+fn bundle_facts<S: serde::Serializer>(
     facts: &Option<std::collections::BTreeMap<String, Value>>,
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
     let value = serde_json::to_value(facts).map_err(serde::ser::Error::custom)?;
-    let raw =
-        serde_json::value::RawValue::from_string(crate::client::go_json_generic(&value, false))
-            .map_err(serde::ser::Error::custom)?;
-    serde::Serialize::serialize(&raw, serializer)
+    serde::Serialize::serialize(&CanonicalFact { value: &value }, serializer)
 }
 fn serialized<T: serde::Serialize>(v: &T) -> String {
     serde_json::to_string(v)
@@ -424,7 +469,7 @@ fn reports(dir: &str, b: &Bundle, r: &Value) -> Result<(), Failure> {
     ] {
         crate::offline::private_new(
             &format!("{dir}/{name}"),
-            format!("{}\n", go_json(&v, true)).as_bytes(),
+            format!("{}\n", json_text(&v, true)).as_bytes(),
         )?;
     }
     let mut html=String::from("<!doctype html><html lang=\"zh-CN\"><meta charset=\"utf-8\"><title>Exchange replacement assessment</title><style>body{font:16px system-ui;max-width:1100px;margin:40px auto;padding:0 20px;color:#172033}table{width:100%;border-collapse:collapse}th,td{padding:10px;border-bottom:1px solid #ccd3dd;text-align:left}.warning{padding:16px;background:#fff4d6;border-left:4px solid #ad6b00}</style><h1>Exchange 替代评估 / Exchange replacement assessment</h1><p class=\"warning\">");
@@ -456,9 +501,7 @@ fn mkdir(path: &str) -> Result<(), Failure> {
     std::fs::DirBuilder::new()
         .mode(0o700)
         .create(path)
-        .map_err(|e| {
-            Failure::from(format!("mkdir {path}: {}", crate::flags::go_io_error(&e))).exit(2)
-        })
+        .map_err(|e| Failure::from(format!("mkdir {path}: {}", crate::flags::io_error(&e))).exit(2))
 }
 fn read_bundle(path: &str) -> Result<(Bundle, Vec<u8>), Failure> {
     let raw = crate::offline::bounded(path, 64 << 20)

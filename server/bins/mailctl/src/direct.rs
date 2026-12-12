@@ -1,4 +1,4 @@
-//! Local operator CLI: credential authority and frozen-Go process behaviour.
+//! Local operator CLI: database authorities and process behavior.
 use setjoin_pg::operator::OperatorConnection;
 use std::collections::BTreeMap;
 mod bootstrap;

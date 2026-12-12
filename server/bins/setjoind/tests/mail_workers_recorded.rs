@@ -1,57 +1,166 @@
-//! Frozen-Go seed-plus-one-tick oracle for #295. No Go process during replay.
-use crate::common;
-use crate::drain_oracle;
+//! Mail work and mailbox lifecycle exercise live workers and reducer side effects.
+use crate::common::{self, BoxError};
 use crate::meet_peripherals;
 use common::webhook_receiver::{self as hooks, unguarded, Seen};
-use drain_oracle::{BoxError, GoTick};
-use serde_json::json;
+use serde_json::{json, Value};
 use setjoin_conformance::{fixture, harness::Db};
-use setjoin_worker_adapters::mail_workers::{MailWork, MailboxLifecycle};
 use setjoin_pg::WorkerPool;
+use setjoin_worker_adapters::mail_workers::{MailWork, MailboxLifecycle};
+use tokio_postgres::Client;
+
 const HMAC: &str = "gofree-mbox4-audit-hmac";
-fn worker_db(dsn: &str) -> Result<WorkerPool, BoxError> {
-    Ok(WorkerPool::from_dsn(dsn, 2)?.with_audit_keys(String::new(), HMAC.into()))
-}
-fn settle(name: &str, observation: serde_json::Value, recording: bool) -> Result<(), BoxError> {
-    if recording {
-        setjoin_conformance::golden::record(
-            &drain_oracle::golden_path(name),
-            &json!({"format":1,"case":name,"go_source":std::env::var("GOFREE_GO_SOURCE")?,"observation":observation}),
-        )?;
-        Ok(())
-    } else {
-        drain_oracle::settle(name, observation, false)
-    }
-}
+const MISSING_PAYLOAD: &str = "mailbox lifecycle webhook payload is missing";
+const NO_DISPATCHER: &str = "webhook dispatcher is not configured";
+const WORK_DISPATCHER: &str = "mail-work webhook dispatcher unavailable";
+const UNAPPROVED: &str = "mail-work webhook event is not approved";
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-async fn observation(
-    owner: &tokio_postgres::Client,
-    queries: Vec<(&str, String)>,
-) -> Result<serde_json::Map<String, serde_json::Value>, BoxError> {
-    let mut obs = serde_json::Map::new();
-    for (name, sql) in queries {
-        let rows = owner
-            .query(
-                &format!("SELECT v::text FROM ({sql}) AS observation(v)"),
-                &[],
-            )
-            .await?;
-        let values = rows
-            .iter()
-            .map(|r| serde_json::from_str::<serde_json::Value>(&r.get::<_, String>(0)))
-            .collect::<Result<Vec<_>, _>>()?;
-        obs.insert(name.into(), json!(values));
-    }
-    Ok(obs)
+fn worker_db(db: &Db) -> Result<WorkerPool, BoxError> {
+    Ok(WorkerPool::from_dsn(db.worker_dsn(), 2)?.with_audit_keys(String::new(), HMAC.into()))
 }
 
+fn work_tag(mailbox: i64, id: &str, state: i64) -> Value {
+    json!({"op":"updated","type":"MailWorkEvent","state":state.to_string(),"objectId":id,"accountId":mailbox.to_string(),"objectKind":"work"})
+}
+
+fn parse_notices(items: Vec<String>) -> Vec<Value> {
+    items
+        .iter()
+        .map(|text| serde_json::from_str(text).expect("notification JSON"))
+        .collect()
+}
+
+struct Work {
+    id: i64,
+    event: String,
+    key: String,
+    consumer: String,
+    state: String,
+    attempts: i32,
+    error: Option<String>,
+    receipt: Option<Value>,
+    leased: Option<bool>,
+    done: bool,
+}
+
+impl Work {
+    fn check(&self, state: &str, attempts: i32, error: Option<&str>, receipt: Option<Value>) {
+        assert_eq!(self.state, state, "{}", self.key);
+        assert_eq!(self.attempts, attempts, "{}", self.key);
+        assert_eq!(self.error.as_deref(), error, "{}", self.key);
+        assert_eq!(self.receipt, receipt, "{}", self.key);
+        assert_eq!(
+            self.leased,
+            (state == "claimed").then_some(true),
+            "{}",
+            self.key
+        );
+        assert_eq!(
+            self.done,
+            matches!(state, "completed" | "failed"),
+            "{}",
+            self.key
+        );
+    }
+
+    fn projected(&self) {
+        self.check("completed",1,None,Some(json!({"outboxId":self.id.to_string(),"eventId":self.event,"outcome":"projected","replayed":false})));
+    }
+
+    fn webhook(&self, approved: bool) {
+        assert_eq!(self.consumer, "webhook");
+        if approved {
+            self.check(
+                "completed",
+                1,
+                None,
+                Some(json!({"outboxId":self.id,"eventId":self.event,"outcome":"enqueued"})),
+            );
+        } else {
+            self.check("pending", 1, Some(UNAPPROVED), None);
+        }
+    }
+}
+
+async fn work(owner: &Client, mailbox: i64) -> Result<Vec<Work>, BoxError> {
+    let rows=owner.query(
+        "SELECT id,event_id::text,dedupe_key,consumer_kind,state,attempts,last_error,receipt::text,lease_until>now(),completed_at IS NOT NULL
+         FROM mail_work_outbox WHERE event_id IN (SELECT id FROM mail_thread_work_events WHERE mailbox_id=$1)
+         ORDER BY dedupe_key", &[&mailbox]).await?;
+    Ok(rows
+        .iter()
+        .map(|row| Work {
+            id: row.get(0),
+            event: row.get(1),
+            key: row.get(2),
+            consumer: row.get(3),
+            state: row.get(4),
+            attempts: row.get(5),
+            error: row.get(6),
+            receipt: row
+                .get::<_, Option<&str>>(7)
+                .map(|s| serde_json::from_str(s).unwrap()),
+            leased: row.get(8),
+            done: row.get(9),
+        })
+        .collect())
+}
+
+async fn tick_twice(db: &Db) -> Result<(), BoxError> {
+    let worker = MailWork::new(worker_db(db)?);
+    worker.tick().await;
+    worker.tick().await;
+    Ok(())
+}
+
+async fn dispatch(db: &Db) -> Result<(), BoxError> {
+    let dispatcher = unguarded(db.worker_dsn())?;
+    MailWork::new(worker_db(db)?)
+        .with_dispatcher(dispatcher.clone())
+        .tick()
+        .await;
+    MailboxLifecycle::new(worker_db(db)?)
+        .with_dispatcher(dispatcher.clone())
+        .tick()
+        .await;
+    dispatcher.shutdown().await;
+    Ok(())
+}
+
+async fn lifecycle_attempts(
+    owner: &Client,
+    mailbox: i64,
+    operations: &[(String, bool)],
+) -> Result<(), BoxError> {
+    let rows=owner.query("SELECT e.operation_id::text,e.state,e.attempts,e.last_error,e.completed_at IS NOT NULL,
+        o.state,o.attempts,o.last_error,o.completed_at IS NOT NULL
+        FROM mailbox_lifecycle_effects e LEFT JOIN mailbox_lifecycle_outbox o USING(operation_id)
+        WHERE e.mailbox_id=$1 AND e.effect_kind='lifecycle_webhook' ORDER BY e.operation_id", &[&mailbox]).await?;
+    assert_eq!(rows.len(), operations.len());
+    for (row, (id, present)) in rows.iter().zip(operations) {
+        assert_eq!(row.get::<_, &str>(0), id);
+        assert_eq!(
+            row.get::<_, &str>(1),
+            if *present { "completed" } else { "failed" }
+        );
+        assert_eq!(row.get::<_, i32>(2), 1);
+        assert_eq!(
+            row.get::<_, Option<&str>>(3),
+            (!*present).then_some(MISSING_PAYLOAD)
+        );
+        assert_eq!(row.get::<_, bool>(4), *present);
+        assert_eq!(
+            row.get::<_, Option<&str>>(5),
+            present.then_some("completed")
+        );
+        assert_eq!(row.get::<_, Option<i32>>(6), present.then_some(1));
+        assert_eq!(row.get::<_, Option<&str>>(7), None);
+        assert_eq!(row.get::<_, bool>(8), *present);
+    }
+    Ok(())
+}
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mailbox_lifecycle_effects_tick() -> Result<(), BoxError> {
-    lifecycle_effects_case(false).await
-}
-
-async fn lifecycle_effects_case(omit_tick: bool) -> Result<(), BoxError> {
     let _serial = SERIAL.lock().await;
     let Some(db) = Db::for_case("mailbox-lifecycle-effects") else {
         return Ok(());
@@ -81,20 +190,64 @@ async fn lifecycle_effects_case(omit_tick: bool) -> Result<(), BoxError> {
                 _=>{}
             }
         }
-        let recording=std::env::var_os("GOFREE_RECORD_DRAIN").is_some() && !omit_tick;
-        if recording {GoTick{package:"internal/mailboxlifecycle",overlay:"mailbox_lifecycle_tick_test.go.txt",test:"TestGoFreeMailboxLifecycleTick",file:"gofree_mailbox_lifecycle_tick_test.go",env:vec![("GOFREE_DRAIN_DSN".into(),db.dsn.clone())],docker:vec![]}.run()?;}
-        else if !omit_tick {MailboxLifecycle::new(worker_db(&db.dsn)?).tick().await;}
-        let mut obs=observation(&owner,vec![
-          ("effects",format!("SELECT jsonb_build_array(operation_id,effect_kind,state,attempts,claimed_by IS NOT NULL,lease_until>now(),last_error,completed_at IS NOT NULL) FROM mailbox_lifecycle_effects WHERE mailbox_id={} ORDER BY operation_id,effect_kind",a.mailbox)),
-          ("outbox",format!("SELECT jsonb_build_array(state,attempts,last_error,completed_at IS NOT NULL) FROM mailbox_lifecycle_outbox WHERE dedupe_key='mbox4-lifecycle'")),
-          ("delegates",format!("SELECT jsonb_build_array(mailbox_id={},count(*)) FROM mailbox_delegates WHERE mailbox_id IN ({},{}) GROUP BY mailbox_id ORDER BY mailbox_id",a.mailbox,a.mailbox,b.mailbox)),
-          ("revocations",format!("SELECT jsonb_build_array(user_id={},scope,reason) FROM session_revocations WHERE user_id IN ({},{}) ORDER BY id",a.user,a.user,b.user)),
-          ("audit",format!("SELECT jsonb_build_array(action,target_type,target_id={}) FROM admin_audit_log WHERE id>{audit} ORDER BY id",a.user))
-        ]).await?;
-        let mut notices=Vec::new();for text in notice.drain(&owner).await? {let mut v:serde_json::Value=serde_json::from_str(&text)?;v["mailbox_id"]=json!("<mailbox>");notices.push(v);}
-        let mut revs=Vec::new();for text in revocations.drain(&owner).await? {let mut v:serde_json::Value=serde_json::from_str(&text)?;v["user_id"]=json!("<actor>");v["not_before"]=json!("<time>");v["expires_at"]=json!("<time>");revs.push(v);}
-        obs.insert("notifies".into(),json!(notices));obs.insert("session_notifies".into(),json!(revs));
-        settle("mailbox-lifecycle-effects",serde_json::Value::Object(obs),recording)
+        let effects_sql="SELECT operation_id::text,effect_kind,state,attempts,claimed_by,lease_until>now(),last_error,completed_at IS NOT NULL FROM mailbox_lifecycle_effects WHERE mailbox_id=$1 ORDER BY operation_id,effect_kind";
+        let audit_sql="SELECT action,target_type,target_id FROM admin_audit_log WHERE id>$1 ORDER BY id";
+        // Contrast the unprocessed queue with the actual worker transitions.
+        let pending=owner.query(effects_sql,&[&a.mailbox]).await?;
+        assert_eq!(pending.len(),11);
+        assert!(pending.iter().all(|r|!r.get::<_,bool>(7)));
+        assert!(owner.query(audit_sql,&[&audit]).await?.is_empty());
+        assert!(notice.drain(&owner).await?.is_empty());
+        assert!(revocations.drain(&owner).await?.is_empty());
+        MailboxLifecycle::new(worker_db(&db)?).tick().await;
+        let effects=owner.query(effects_sql,&[&a.mailbox]).await?;
+        assert_eq!(effects.len(),pending.len());
+        for (before,row) in pending.iter().zip(&effects){
+            let op=row.get::<_,&str>(0);
+            let kind=row.get::<_,&str>(1);
+            assert_eq!(before.get::<_,&str>(0),op);
+            assert_eq!(before.get::<_,&str>(1),kind);
+            let n=op.rsplit('-').next().unwrap().parse::<i32>()?;
+            let (state,attempts,error)=match (n,kind) {
+                (1,"lifecycle_webhook")=>("failed",1,Some(NO_DISPATCHER)),
+                (1,"evict_media"|"notify_clients"|"revoke_delegates"|"revoke_sessions")=>("completed",1,None),
+                (2,"evict_media")=>("failed",1,Some("LiveKit is not configured")),
+                (3,"notify_clients")=>("claimed",1,None),
+                (4,"notify_clients")=>("pending",20,None),
+                (5|6,"notify_clients")=>("completed",4,None),
+                (7,"lifecycle_webhook")=>("failed",1,Some(MISSING_PAYLOAD)),
+                _=>panic!("unexpected lifecycle operation {op} {kind}"),
+            };
+            assert_eq!(row.get::<_,&str>(2),state);
+            assert_eq!(row.get::<_,i32>(3),attempts);
+            assert_eq!(row.get::<_,Option<&str>>(4),(state=="claimed").then_some("other"));
+            assert_eq!(row.get::<_,Option<bool>>(5),matches!(state,"claimed"|"failed").then_some(true));
+            assert_eq!(row.get::<_,Option<&str>>(6),error);
+            assert_eq!(row.get::<_,bool>(7),state=="completed");
+        }
+        let outbox=owner.query_one("SELECT state,attempts,last_error,completed_at IS NULL FROM mailbox_lifecycle_outbox WHERE dedupe_key='mbox4-lifecycle'",&[]).await?;
+        assert_eq!(outbox.get::<_,&str>(0),"failed");
+        assert_eq!(outbox.get::<_,i32>(1),1);
+        assert_eq!(outbox.get::<_,&str>(2),NO_DISPATCHER);
+        assert!(outbox.get::<_,bool>(3));
+        let delegate=owner.query_one("SELECT mailbox_id,user_id,permission FROM mailbox_delegates WHERE mailbox_id IN ($1,$2)",&[&a.mailbox,&b.mailbox]).await?;
+        assert_eq!(delegate.get::<_,i64>(0),b.mailbox);
+        assert_eq!(delegate.get::<_,i64>(1),a.user);
+        assert_eq!(delegate.get::<_,&str>(2),"read");
+        let audit_row=owner.query_one(audit_sql,&[&audit]).await?;
+        assert_eq!(audit_row.get::<_,&str>(0),"revoke_user_sessions");
+        assert_eq!(audit_row.get::<_,&str>(1),"user");
+        assert_eq!(audit_row.get::<_,i64>(2),a.user);
+        let revocation=owner.query_one("SELECT user_id,scope,reason,to_jsonb(not_before)::text,to_jsonb(expires_at)::text FROM session_revocations WHERE user_id IN ($1,$2)",&[&a.user,&b.user]).await?;
+        assert_eq!(revocation.get::<_,i64>(0),a.user);
+        assert_eq!(revocation.get::<_,&str>(1),"all");
+        assert_eq!(revocation.get::<_,&str>(2),"mailbox_lifecycle.suspend");
+        let notices=parse_notices(notice.drain(&owner).await?);
+        assert_eq!(notices,[1,5,6].map(|i|json!({"operation_id":format!("29510000-0000-4000-8000-{i:012}"),"action":"suspend","mailbox_id":a.mailbox})));
+        let revs=parse_notices(revocations.drain(&owner).await?);
+        let time=|i:usize|serde_json::from_str::<Value>(revocation.get(i+3)).unwrap();
+        assert_eq!(revs,[json!({"user_id":a.user,"scope":"all","jti":null,"family_id":null,"not_before":time(0),"expires_at":time(1)})]);
+        Ok(())
     }.await;
     owner
         .execute(
@@ -110,10 +263,6 @@ async fn lifecycle_effects_case(omit_tick: bool) -> Result<(), BoxError> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mail_work_metric_tick() -> Result<(), BoxError> {
-    metric_case(false).await
-}
-
-async fn metric_case(omit_tick: bool) -> Result<(), BoxError> {
     let _serial = SERIAL.lock().await;
     let Some(db) = Db::for_case("mail-work-metric") else {
         return Ok(());
@@ -121,18 +270,22 @@ async fn metric_case(omit_tick: bool) -> Result<(), BoxError> {
     let owner = db.connect().await?;
     let a = fixture::account(&owner, "mbox4-metric").await?;
     let result = async {
-        owner.batch_execute(&format!("INSERT INTO mail_thread_work_events(id,mailbox_id,thread_id,generation,event_type,actor_user_id,actor_display_snapshot,before_state,after_state,reason,occurred_at) VALUES ('29500000-0000-4000-8000-000000000001',{},'metric-thread',1,'completed',{},'Actor','{{}}','{{}}','oracle','2026-01-02T12:00:00Z'); INSERT INTO mail_work_outbox(event_id,consumer_kind,dedupe_key,payload) VALUES ('29500000-0000-4000-8000-000000000001','metric','mbox4-metric','{{}}')", a.mailbox, a.user)).await?;
-        let recording = std::env::var_os("GOFREE_RECORD_DRAIN").is_some() && !omit_tick;
-        if recording {
-            GoTick { package: "internal/mailwork", overlay: "mail_work_tick_test.go.txt", test: "TestGoFreeMailWorkTick", file: "gofree_mail_work_tick_test.go", env: vec![("GOFREE_DRAIN_DSN".into(), db.dsn.clone())], docker: vec![] }.run()?;
-        } else if !omit_tick {
-            MailWork::new(worker_db(&db.dsn)?).tick().await;
-        }
-        let rows = owner.query("SELECT consumer_kind,state,attempts,last_error,receipt->>'outcome' FROM mail_work_outbox WHERE dedupe_key='mbox4-metric'", &[]).await?;
-        let row = &rows[0];
-        let metrics = owner.query("SELECT conversation_count,completed_count,actor_cohort_count FROM mail_work_metric_daily WHERE mailbox_id=$1", &[&a.mailbox]).await?;
-        let observation = json!({"outbox": [row.get::<_,String>(0),row.get::<_,String>(1),row.get::<_,i32>(2).to_string(),row.get::<_,Option<String>>(3).unwrap_or_default(),row.get::<_,Option<String>>(4).unwrap_or_default()], "metrics":metrics.iter().map(|r| vec![r.get::<_,i32>(0),r.get::<_,i32>(1),r.get::<_,i32>(2)]).collect::<Vec<_>>()});
-        settle("mail-work-metric", observation, recording)
+        owner.batch_execute(&format!("INSERT INTO mail_thread_work_events(id,mailbox_id,thread_id,generation,event_type,actor_user_id,actor_display_snapshot,before_state,after_state,reason,occurred_at) VALUES ('29500000-0000-4000-8000-000000000001',{},'metric-thread',1,'completed',{},'Actor','{{}}','{{}}','worker test','2026-01-02T12:00:00Z'); INSERT INTO mail_work_outbox(event_id,consumer_kind,dedupe_key,payload) VALUES ('29500000-0000-4000-8000-000000000001','metric','mbox4-metric','{{}}')", a.mailbox, a.user)).await?;
+        let metrics="SELECT conversation_count,completed_count,actor_cohort_count FROM mail_work_metric_daily WHERE mailbox_id=$1";
+        let pending=work(&owner,a.mailbox).await?;
+        assert_eq!(pending.len(),1);
+        pending[0].check("pending",0,None,None);
+        assert!(owner.query(metrics,&[&a.mailbox]).await?.is_empty());
+        MailWork::new(worker_db(&db)?).tick().await;
+        let after=work(&owner,a.mailbox).await?;
+        assert_eq!(after.len(),1);
+        assert_eq!(after[0].id,pending[0].id);
+        assert_eq!(after[0].consumer,"metric");
+        assert_eq!(after[0].key,"mbox4-metric");
+        after[0].projected();
+        let row=owner.query_one(metrics,&[&a.mailbox]).await?;
+        assert_eq!([0,1,2].map(|i|row.get::<_,i32>(i)),[1,1,1]);
+        Ok(())
     }.await;
     fixture::remove(&owner, &a).await?;
     result
@@ -153,31 +306,47 @@ async fn mail_work_scan_and_digest_tick() -> Result<(), BoxError> {
         INSERT INTO mail_thread_work(mailbox_id,thread_id,status,assignee_user_id,due_at,first_activity_at) VALUES ({},'due-thread','owned',{},'2000-01-01','1999-01-01');
         INSERT INTO mail_work_notification_preferences(mailbox_id,user_id,category,delivery) VALUES ({},{},'assignment','digest');
         INSERT INTO mail_work_digest_ledger(mailbox_id,user_id,category,window_start,dedupe_key,deliver_after) VALUES ({},{},'assignment','2000-01-01','mbox4-due-digest','2000-01-02');", a.mailbox,a.user,a.mailbox,a.user,a.mailbox,a.user)).await?;
-        let recording = std::env::var_os("GOFREE_RECORD_DRAIN").is_some();
-        if recording {
-            GoTick { package:"internal/mailwork", overlay:"mail_work_tick_test.go.txt", test:"TestGoFreeMailWorkTick", file:"gofree_mail_work_tick_test.go", env:vec![("GOFREE_DRAIN_DSN".into(),db.dsn.clone()),("GOFREE_MAIL_TICKS".into(),"2".into())],docker:vec![] }.run()?;
-        } else {
-            let worker=MailWork::new(worker_db(&db.dsn)?);
-            worker.tick().await; worker.tick().await;
+        tick_twice(&db).await?;
+        let summary=owner.query_one("SELECT thread_id,generation::bigint,sla_breached_at IS NOT NULL,last_event_id::text,(SELECT jmap_mailwork_state::bigint FROM mailboxes WHERE id=$1) FROM mail_thread_work WHERE mailbox_id=$1",&[&a.mailbox]).await?;
+        let event=summary.get::<_,&str>(3);
+        assert_eq!(summary.get::<_,&str>(0),"due-thread");
+        assert_eq!(summary.get::<_,i64>(1),2);
+        assert!(summary.get::<_,bool>(2));
+        assert_eq!(summary.get::<_,i64>(4),1);
+        let rows=work(&owner,a.mailbox).await?;
+        assert_eq!(rows.len(),4);
+        for (row,kind) in rows.iter().zip(["digest","metric","push","webhook"]){
+            assert_eq!(row.key,format!("{event}:{kind}"));
+            assert_eq!(row.event,event);
+            assert_eq!(row.consumer,kind);
+            match kind {
+                "metric"=>row.projected(),
+                "webhook"=>row.check("pending",2,Some(WORK_DISPATCHER),None),
+                _=>row.check("completed",1,None,Some(json!({"outboxId":row.id.to_string(),"eventId":event,
+                    "delivered":0,"queued":u32::from(kind=="digest"),"suppressed":u32::from(kind=="push"),"replayed":false}))),
+            }
         }
-        let mut notices=Vec::new();
-        for text in notice.drain(&owner).await? { let mut v:serde_json::Value=serde_json::from_str(&text)?; if v.get("eventId").is_some(){v["eventId"]=json!("<event>");} v["mailboxId"]=json!("<mailbox>"); notices.push(v); }
-        let mut tags=Vec::new();
-        for text in tag.drain(&owner).await? { let mut v:serde_json::Value=serde_json::from_str(&text)?; v["accountId"]=json!("<mailbox>"); tags.push(v); }
-        let mut obs=serde_json::Map::new();
-        for (name,sql) in [
-          ("work","SELECT jsonb_build_array(thread_id,generation,sla_breached_at IS NOT NULL) FROM mail_thread_work WHERE mailbox_id=$1 ORDER BY thread_id"),
-          ("outbox","SELECT jsonb_build_array(consumer_kind,state,attempts,last_error,receipt-'outboxId'-'eventId') FROM mail_work_outbox WHERE event_id IN (SELECT id FROM mail_thread_work_events WHERE mailbox_id=$1) AND consumer_kind<>'webhook' ORDER BY consumer_kind"),
-          ("digest","SELECT jsonb_build_array(category,delivered_at IS NOT NULL) FROM mail_work_digest_ledger WHERE mailbox_id=$1 ORDER BY category"),
-          ("deliveries","SELECT jsonb_build_array(category,channel,outcome,why) FROM mail_work_notification_deliveries WHERE event_id IN (SELECT id FROM mail_thread_work_events WHERE mailbox_id=$1) ORDER BY category,channel"),
-          ("state","SELECT to_jsonb(jmap_mailwork_state) FROM mailboxes WHERE id=$1"),
-          ("metrics","SELECT jsonb_build_array(conversation_count,breached_count,actor_cohort_count) FROM mail_work_metric_daily WHERE mailbox_id=$1")
-        ] { let rows=owner.query(&format!("SELECT v::text FROM ({sql}) AS observation(v)"),&[&a.mailbox]).await?; let values=rows.iter().map(|r|serde_json::from_str::<serde_json::Value>(&r.get::<_,String>(0))).collect::<Result<Vec<_>,_>>()?; obs.insert(name.into(),json!(values)); }
-        obs.insert("notices".into(),json!(notices)); obs.insert("tags".into(),json!(tags));
-        let webhook_outbox = owner.query("SELECT state,attempts,last_error FROM mail_work_outbox WHERE event_id IN (SELECT id FROM mail_thread_work_events WHERE mailbox_id=$1) AND consumer_kind='webhook'", &[&a.mailbox]).await?;
-        assert_eq!(webhook_outbox.len(), 1, "retired feature.shared_mail_integrations unconditionally enqueues webhook outbox");
-        assert_eq!(webhook_outbox[0].get::<_, String>(0), "pending");
-        settle("mail-work-scan-digest",serde_json::Value::Object(obs),recording)
+        let deliveries=owner.query("SELECT category,channel,outcome,why,user_id FROM mail_work_notification_deliveries WHERE event_id=$1::text::uuid ORDER BY channel",&[&event]).await?;
+        assert_eq!(deliveries.len(),2);
+        for (row,expected) in deliveries.iter().zip([["digest","queued","digest_preference"],["realtime","suppressed","preference_digest"]]){
+            assert_eq!(row.get::<_,&str>(0),"breach");
+            assert_eq!([1,2,3].map(|i|row.get::<_,&str>(i)),expected);
+            assert_eq!(row.get::<_,i64>(4),a.user);
+        }
+        let ledger=owner.query("SELECT category,user_id,delivered_at IS NOT NULL FROM mail_work_digest_ledger WHERE mailbox_id=$1 ORDER BY category",&[&a.mailbox]).await?;
+        assert_eq!(ledger.len(),2);
+        for (row,category) in ledger.iter().zip(["assignment","breach"]){
+            assert_eq!(row.get::<_,&str>(0),category);
+            assert_eq!(row.get::<_,i64>(1),a.user);
+            assert_eq!(row.get::<_,bool>(2),category=="assignment");
+        }
+        let metrics=owner.query_one("SELECT conversation_count,breached_count,actor_cohort_count FROM mail_work_metric_daily WHERE mailbox_id=$1",&[&a.mailbox]).await?;
+        assert_eq!([0,1,2].map(|i|metrics.get::<_,i32>(i)),[1,1,0]);
+        let expected=json!({"type":"mailWorkDailyReset","why":"scheduled_digest","mailboxId":a.mailbox.to_string(),
+            "reasons":{"assignment":1},"counts":{"breached":1,"mine":1,"dueSoon":0,"priorityUnread":0,"unassigned":0}});
+        assert_eq!(parse_notices(notice.drain(&owner).await?),[expected]);
+        assert_eq!(parse_notices(tag.drain(&owner).await?),[work_tag(a.mailbox,"due-thread",1)]);
+        Ok(())
     }.await;
     owner
         .execute(
@@ -220,27 +389,51 @@ async fn mail_work_internal_actions_tick() -> Result<(), BoxError> {
         owner.batch_execute(&format!("INSERT INTO mailbox_delegates(mailbox_id,user_id,permission,granted_by) VALUES ({shared},{},'full_access',{}); INSERT INTO chat_channel_members(channel_id,user_id,role) VALUES ({channel},{},'owner'); INSERT INTO messages(mailbox_id,folder_id,message_id,from_addr,thread_id,raw_ref,size_bytes,subject) VALUES ({shared},1,'mbox4-action-source','a@x.test','actions','inline',1,'Internal & <sample>'); INSERT INTO mail_thread_work(mailbox_id,thread_id) VALUES ({shared},'actions');",a.user,a.user,a.user)).await?;
         for (i,kind,target,authorized) in [(1,"task",None,true),(2,"chat",Some(channel),true),(3,"drive",Some(node),true),(4,"task",None,false),(5,"chat",Some(channel),false),(6,"drive",Some(node),false)] {
             let event=format!("29500000-0000-4000-8000-{i:012}");
-            owner.execute("INSERT INTO mail_thread_work_events(id,mailbox_id,thread_id,generation,event_type,actor_user_id,actor_display_snapshot,before_state,after_state,reason) VALUES ($1::text::uuid,$2,'actions',1,'action_requested',$3,'Actor','{}','{}','oracle')",&[&event,&shared,&a.user]).await?;
+            owner.execute("INSERT INTO mail_thread_work_events(id,mailbox_id,thread_id,generation,event_type,actor_user_id,actor_display_snapshot,before_state,after_state,reason) VALUES ($1::text::uuid,$2,'actions',1,'action_requested',$3,'Actor','{}','{}','worker test')",&[&event,&shared,&a.user]).await?;
             let payload=json!({"actorUserId":if authorized {Some(a.user.to_string())} else {None},"targetId":target.map(|id|id.to_string())}).to_string();
             owner.execute("INSERT INTO mail_work_outbox(event_id,consumer_kind,dedupe_key,payload) VALUES ($1::text::uuid,$2,$3,$4::text::jsonb)",&[&event,&kind,&format!("mbox4-action-{i}"),&payload]).await?;
         }
-        let recording=std::env::var_os("GOFREE_RECORD_DRAIN").is_some();
-        if recording {GoTick{package:"internal/mailwork",overlay:"mail_work_tick_test.go.txt",test:"TestGoFreeMailWorkTick",file:"gofree_mail_work_tick_test.go",env:vec![("GOFREE_DRAIN_DSN".into(),db.dsn.clone()),("GOFREE_MAIL_TICKS".into(),"2".into())],docker:vec![]}.run()?;}
-        else {let worker=MailWork::new(worker_db(&db.dsn)?);worker.tick().await;worker.tick().await;}
-        let mut obs=serde_json::Map::new();
-        for (name,sql) in [
-            ("outbox",format!("SELECT jsonb_build_array(consumer_kind,state,attempts,last_error,receipt->>'actionKind',receipt->>'outcome') FROM mail_work_outbox WHERE dedupe_key LIKE 'mbox4-action-%' ORDER BY dedupe_key")),
-            ("links",format!("SELECT jsonb_build_array(action_kind,target_id IS NULL,result_id IS NOT NULL) FROM mail_work_action_links WHERE mailbox_id={shared} ORDER BY action_kind")),
-            ("tasks",format!("SELECT jsonb_build_array(title,categories,status) FROM tasks WHERE mailbox_id={} ORDER BY id",a.mailbox)),
-            ("chat",format!("SELECT jsonb_build_array(body,msg_type) FROM chat_messages WHERE channel_id={channel} ORDER BY id")),
-            ("state",format!("SELECT jsonb_build_array(generation,(SELECT jmap_mailwork_state FROM mailboxes WHERE id={shared})) FROM mail_thread_work WHERE mailbox_id={shared}")),
-            ("audit",format!("SELECT jsonb_build_array(action,target_type) FROM admin_audit_log WHERE id>{audit_base} ORDER BY id"))
-        ] {let rows=owner.query(&format!("SELECT v::text FROM ({sql}) AS observation(v)"),&[]).await?;let values=rows.iter().map(|r|serde_json::from_str::<serde_json::Value>(&r.get::<_,String>(0))).collect::<Result<Vec<_>,_>>()?;obs.insert(name.into(),json!(values));}
-        obs.insert("notify".into(),json!(tag.drain(&owner).await?));
-        // The only generated identifier present in these public projections is
-        // the seeded shared mailbox in the chat link and notification accountId.
-        let text=serde_json::Value::Object(obs).to_string().replace(&format!("accountId={shared}&"),"accountId=<shared>&").replace(&format!("\\\"accountId\\\": \\\"{shared}\\\""),"\\\"accountId\\\": \\\"<shared>\\\"");
-        settle("mail-work-internal",serde_json::from_str(&text)?,recording)
+        tick_twice(&db).await?;
+        let rows=work(&owner,shared).await?;
+        assert_eq!(rows.len(),6);
+        let task=owner.query_one("SELECT id,title,to_jsonb(categories)::text,status FROM tasks WHERE mailbox_id=$1",&[&a.mailbox]).await?;
+        assert_eq!(task.get::<_,&str>(1),"Internal & <sample>");
+        assert_eq!(serde_json::from_str::<Value>(task.get(2))?,json!(["shared-mail"]));
+        assert_eq!(task.get::<_,&str>(3),"needs-action");
+        let chat=owner.query_one("SELECT id,body,msg_type FROM chat_messages WHERE channel_id=$1",&[&channel]).await?;
+        assert_eq!(chat.get::<_,&str>(1),format!("Shared mailbox work: /inbox?accountId={shared}&threadId=actions"));
+        assert_eq!(chat.get::<_,&str>(2),"text");
+        let links=owner.query("SELECT action_kind,target_id,result_id,event_id::text,created_by FROM mail_work_action_links WHERE mailbox_id=$1 ORDER BY event_id",&[&shared]).await?;
+        assert_eq!(links.len(),3);
+        let kinds=["task","chat","drive"];
+        for (i,row) in rows.iter().enumerate(){
+            let kind=kinds[i%3];
+            assert_eq!(row.consumer,kind);
+            assert_eq!(row.key,format!("mbox4-action-{}",i+1));
+            assert_eq!(row.event,format!("29500000-0000-4000-8000-{:012}",i+1));
+            if i>=3 {
+                row.check("pending",2,Some("ERROR: mail-work internal action authority is unavailable (SQLSTATE BZ005)"),None);
+                continue;
+            }
+            let link=&links[i];
+            let target=[None,Some(channel),Some(node)][i];
+            let dest=[task.get::<_,i64>(0),chat.get::<_,i64>(0),node][i];
+            assert_eq!(link.get::<_,&str>(0),kind);
+            assert_eq!(link.get::<_,Option<i64>>(1),target);
+            assert_eq!(link.get::<_,i64>(2),dest);
+            assert_eq!(link.get::<_,&str>(3),row.event);
+            assert_eq!(link.get::<_,i64>(4),a.user);
+            let completion=owner.query_one("SELECT id::text FROM mail_thread_work_events WHERE mailbox_id=$1 AND thread_id='actions' AND event_type='action_completed' AND after_state->>'actionKind'=$2",&[&shared,&kind]).await?;
+            row.check("completed",1,None,Some(json!({"actionKind":kind,"eventId":row.event,"outboxId":row.id.to_string(),
+                "completionEventId":completion.get::<_,&str>(0),"targetId":target.map(|id|id.to_string()),
+                "resultId":dest.to_string(),"outcome":"completed","replayed":false})));
+        }
+        let state=owner.query_one("SELECT generation::bigint,(SELECT jmap_mailwork_state::bigint FROM mailboxes WHERE id=$1) FROM mail_thread_work WHERE mailbox_id=$1",&[&shared]).await?;
+        assert_eq!(state.get::<_,i64>(0),4);
+        assert_eq!(state.get::<_,i64>(1),3);
+        assert!(owner.query("SELECT id FROM admin_audit_log WHERE id>$1",&[&audit_base]).await?.is_empty());
+        assert_eq!(parse_notices(tag.drain(&owner).await?),[1,2,3].map(|state|work_tag(shared,"actions",state)));
+        Ok(())
     }.await;
     owner.batch_execute(&format!("BEGIN; SET LOCAL session_replication_role=replica; DELETE FROM admin_audit_log WHERE id>{audit_base}; COMMIT;")).await?;
     owner
@@ -298,21 +491,71 @@ async fn mailbox_lifecycle_purges_tick() -> Result<(), BoxError> {
             }
         }
         let audit:i64=owner.query_one("SELECT coalesce(max(id),0) FROM admin_audit_log",&[]).await?.get(0);
-        let recording=std::env::var_os("GOFREE_RECORD_DRAIN").is_some();
-        if recording {GoTick{package:"internal/mailboxlifecycle",overlay:"mailbox_lifecycle_tick_test.go.txt",test:"TestGoFreeMailboxLifecycleTick",file:"gofree_mailbox_lifecycle_tick_test.go",env:vec![("GOFREE_DRAIN_DSN".into(),db.dsn.clone())],docker:vec![]}.run()?;}
-        else {MailboxLifecycle::new(worker_db(&db.dsn)?).tick().await;}
-        let obs=observation(&owner,vec![
-            ("purges",format!("SELECT jsonb_build_array(id,state,attempts,claimed_by IS NOT NULL,lease_until>now(),blocker_snapshot) FROM mailbox_purge_requests WHERE requested_by={} ORDER BY id",a.user)),
-            ("tombstones",format!("SELECT jsonb_build_array(purge_request_id,message_count,blob_count,purged_by={}) FROM mailbox_tombstones WHERE purged_by={} ORDER BY purge_request_id",a.user,a.user)),
-            ("operations",format!("SELECT jsonb_build_array(action,result-'mailboxId'-'evidenceDigest') FROM mailbox_lifecycle_operations WHERE actor_user_id={} ORDER BY operation_id",a.user)),
-            ("effects",format!("SELECT jsonb_build_array(effect_kind,state,attempts) FROM mailbox_lifecycle_effects WHERE operation_id IN (SELECT operation_id FROM mailbox_lifecycle_operations WHERE actor_user_id={}) ORDER BY operation_id",a.user)),
-            ("audit",format!("SELECT jsonb_build_array(action,target_type) FROM admin_audit_log WHERE id>{audit} ORDER BY id")),
-            ("remaining",format!("SELECT jsonb_build_array(email,EXISTS(SELECT 1 FROM mailbox_lifecycle l WHERE l.mailbox_id=m.id)) FROM mailboxes m WHERE id=ANY(ARRAY[{}]::bigint[]) ORDER BY email",boxes.iter().map(ToString::to_string).collect::<Vec<_>>().join(",")))
-        ]).await?;
-        let mut value=serde_json::Value::Object(obs);
-        // Fixture ids occur in email only; leave all request ids and business fields intact.
-        for row in value["remaining"].as_array_mut().unwrap(){row[0]=json!(row[0].as_str().unwrap().replace(&format!("-{}@",a.domain),"-<domain>@"));}
-        settle("mailbox-lifecycle-purges",value,recording)
+        MailboxLifecycle::new(worker_db(&db)?).tick().await;
+        let purges=owner.query("SELECT id::text,mailbox_id,state,attempts,claimed_by,lease_until>now(),blocker_snapshot::text FROM mailbox_purge_requests WHERE requested_by=$1 ORDER BY id",&[&a.user]).await?;
+        assert_eq!(purges.len(),boxes.len());
+        for (index,(row,mailbox)) in purges.iter().zip(&boxes).enumerate(){
+            let n=index+1;
+            assert_eq!(row.get::<_,&str>(0),format!("29520000-0000-4000-8000-{n:012}"));
+            assert_eq!(row.get::<_,i64>(1),*mailbox);
+            let (state,attempts)=match n{
+                1=>("completed",2),
+                2=>("blocked",1),
+                3=>("failed",1),
+                4=>("approved",0),
+                5=>("claimed",1),
+                6=>("approved",20),
+                7=>("completed",4),
+                _=>unreachable!(),
+            };
+            assert_eq!(row.get::<_,&str>(2),state);
+            assert_eq!(row.get::<_,i32>(3),attempts);
+            assert_eq!(row.get::<_,Option<&str>>(4),(n==5).then_some("other"));
+            assert_eq!(row.get::<_,Option<bool>>(5),matches!(n,3|5).then_some(true));
+            let blockers=serde_json::from_str::<Value>(row.get(6))?;
+            match n {
+                2=>assert_eq!(blockers,json!([{"count":1,"domain":"core","kind":"legal_hold","until":null}])),
+                3=>assert_eq!(blockers,json!([{"code":"transient_failure","detail":"ERROR: purge lifecycle generation is stale (SQLSTATE BZ304)","domain":"worker"}])),
+                _=>assert_eq!(blockers,json!([])),
+            }
+            let live=owner.query_opt("SELECT email,EXISTS(SELECT 1 FROM mailbox_lifecycle WHERE mailbox_id=$1) FROM mailboxes WHERE id=$1",&[mailbox]).await?;
+            if state=="completed" {assert!(live.is_none());}
+            else {
+                let live=live.expect("retained mailbox");
+                assert_eq!(live.get::<_,&str>(0),format!("purge-{n}-{}@mbox4.test",a.domain));
+                assert!(live.get::<_,bool>(1));
+            }
+        }
+        let tombstones=owner.query("SELECT mailbox_id,purge_request_id::text,message_count::bigint,blob_count::bigint,evidence_digest FROM mailbox_tombstones WHERE purged_by=$1 ORDER BY purge_request_id",&[&a.user]).await?;
+        let operations=owner.query("SELECT operation_id::text,action,result::text FROM mailbox_lifecycle_operations WHERE actor_user_id=$1 ORDER BY operation_id",&[&a.user]).await?;
+        let effects=owner.query("SELECT operation_id::text,effect_kind,state,attempts FROM mailbox_lifecycle_effects WHERE operation_id IN (SELECT operation_id FROM mailbox_lifecycle_operations WHERE actor_user_id=$1) ORDER BY operation_id",&[&a.user]).await?;
+        let audits=owner.query("SELECT action,target_type,target_id FROM admin_audit_log WHERE id>$1 ORDER BY id",&[&audit]).await?;
+        assert_eq!([tombstones.len(),operations.len(),effects.len(),audits.len()],[2;4]);
+        for (i,n) in [1,7].into_iter().enumerate(){
+            let mailbox=boxes[n-1];
+            let request=format!("29520000-0000-4000-8000-{n:012}");
+            let execute=format!("29521000-0000-4000-8000-{n:012}");
+            let tomb=&tombstones[i];
+            assert_eq!(tomb.get::<_,i64>(0),mailbox);
+            assert_eq!(tomb.get::<_,&str>(1),request);
+            assert_eq!(tomb.get::<_,i64>(2),0);
+            assert_eq!(tomb.get::<_,i64>(3),0);
+            let digest=tomb.get::<_,&str>(4);
+            assert_eq!(digest.len(),64);
+            assert!(digest.bytes().all(|b|b.is_ascii_hexdigit()));
+            assert_eq!(operations[i].get::<_,&str>(0),execute);
+            assert_eq!(operations[i].get::<_,&str>(1),"purge_execute");
+            let result=serde_json::from_str::<Value>(operations[i].get(2))?;
+            assert_eq!(result,json!({"mailboxId":mailbox.to_string(),"evidenceDigest":digest,"purgeRequestId":request,"state":"completed","messageCount":0,"blobCount":0,"replayed":false}));
+            assert_eq!(effects[i].get::<_,&str>(0),execute);
+            assert_eq!(effects[i].get::<_,&str>(1),"lifecycle_webhook");
+            assert_eq!(effects[i].get::<_,&str>(2),"pending");
+            assert_eq!(effects[i].get::<_,i32>(3),0);
+            assert_eq!(audits[i].get::<_,&str>(0),"mailbox_purged");
+            assert_eq!(audits[i].get::<_,&str>(1),"mailbox");
+            assert_eq!(audits[i].get::<_,i64>(2),mailbox);
+        }
+        Ok(())
     }.await;
     owner
         .execute(
@@ -374,23 +617,50 @@ async fn lifecycle_media(mode: &str) -> Result<(), BoxError> {
         owner.execute("INSERT INTO mailbox_lifecycle_effects(operation_id,mailbox_id,effect_kind) VALUES ($1::text::uuid,$2,'evict_media')",&[&op,&a.mailbox]).await?;
         owner.execute("INSERT INTO mailbox_lifecycle_effect_targets(operation_id,room_name,identity,evict_until,completed_at) VALUES ($1::text::uuid,'a-room','u:one',NULL,NULL),($1::text::uuid,'z-room','u:two','2000-01-01',NULL),($1::text::uuid,'completed-room','u:gone',NULL,now())",&[&op]).await?;
         if mode=="complete-fault" {owner.batch_execute("CREATE OR REPLACE FUNCTION mbox4_refuse_complete() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.state='completed' AND NEW.effect_kind='evict_media' THEN RAISE EXCEPTION 'mbox4 completion refused' USING ERRCODE='55000'; END IF; RETURN NEW; END $$; CREATE TRIGGER mbox4_refuse_complete BEFORE UPDATE ON mailbox_lifecycle_effects FOR EACH ROW EXECUTE FUNCTION mbox4_refuse_complete();").await?;}
-        let recording=std::env::var_os("GOFREE_RECORD_DRAIN").is_some();
         // Bound without listen: refuses TCP while preventing ephemeral port reuse.
         let refused=tokio::net::TcpSocket::new_v4()?;
         refused.bind("127.0.0.1:0".parse()?)?;
         let addr=if mode=="transport" {refused.local_addr()?}else{fake.addr};
         let url=format!("http://{addr}");
-        if recording {GoTick{package:"internal/mailboxlifecycle",overlay:"mailbox_lifecycle_tick_test.go.txt",test:"TestGoFreeMailboxLifecycleTick",file:"gofree_mailbox_lifecycle_tick_test.go",env:vec![("GOFREE_DRAIN_DSN".into(),db.dsn.clone()),("GOFREE_MAIL_LK_URL".into(),url.clone()),("GOFREE_MAIL_HORIZON".into(),if mode.contains("horizon") {"1"}else{"0"}.into())],docker:vec![]}.run()?;}
-        else {
             if mode.contains("horizon") {owner.execute("UPDATE mailbox_lifecycle_effect_targets SET evict_until=now()+interval '2 seconds' WHERE operation_id=$1::text::uuid AND room_name='a-room'",&[&op]).await?;}
-            MailboxLifecycle::new(worker_db(&db.dsn)?).with_media(&url,meet_peripherals::KEY,meet_peripherals::SECRET).tick().await;}
-        let mut obs=observation(&owner,vec![
-            ("effects",format!("SELECT jsonb_build_array(state,attempts,last_error,completed_at IS NOT NULL) FROM mailbox_lifecycle_effects WHERE mailbox_id={}",a.mailbox)),
-            ("targets",format!("SELECT jsonb_build_array(room_name,identity,completed_at IS NOT NULL) FROM mailbox_lifecycle_effect_targets WHERE operation_id='{op}' ORDER BY room_name"))
-        ]).await?;
-        for row in obs.get_mut("effects").unwrap().as_array_mut().unwrap() {if let Some(error)=row[2].as_str() {row[2]=json!(error.replace(&url,"<livekit>").replace(&addr.to_string(),"<livekit-address>"));}}
-        obs.insert("calls".into(),json!(fake.drain()));
-        settle(&name,serde_json::Value::Object(obs),recording)
+            MailboxLifecycle::new(worker_db(&db)?).with_media(&url,meet_peripherals::KEY,meet_peripherals::SECRET).tick().await;
+        let row=owner.query_one("SELECT state,attempts,last_error,completed_at IS NOT NULL FROM mailbox_lifecycle_effects WHERE mailbox_id=$1",&[&a.mailbox]).await?;
+        let fail=matches!(mode,"error"|"malformed"|"transport");
+        let status=if fail{"failed"}else if mode=="complete-fault"{"claimed"}else{"completed"};
+        assert_eq!(row.get::<_,&str>(0),status,"{mode}");
+        assert_eq!(row.get::<_,i32>(1),1);
+        assert_eq!(row.get::<_,bool>(3),status=="completed");
+        let error=row.get::<_,Option<&str>>(2);
+        match mode {
+            "error"=>assert_eq!(error,Some("twirp error permission_denied: injected")),
+            "malformed"=>{
+                let error=error.unwrap();
+                assert!(error.contains("unmarshal proto response")&&error.contains("invalid wire-format data"),"{error}");
+            }
+            "transport"=>{
+                let error=error.unwrap();
+                assert!(error.contains("RemoveParticipant") && error.contains(&addr.to_string()) && error.contains("connection refused"),"{error}");
+            }
+            _=>assert_eq!(error,None),
+        }
+        let targets=owner.query("SELECT room_name,identity,completed_at IS NOT NULL FROM mailbox_lifecycle_effect_targets WHERE operation_id=$1::text::uuid ORDER BY room_name",&[&op]).await?;
+        let seeded=[("a-room","u:one"),("completed-room","u:gone"),("z-room","u:two")];
+        assert_eq!(targets.len(),seeded.len());
+        for (row,(room,user)) in targets.iter().zip(seeded){
+            assert_eq!(row.get::<_,&str>(0),room);
+            assert_eq!(row.get::<_,&str>(1),user);
+            assert_eq!(row.get::<_,bool>(2),room=="completed-room"||!fail);
+        }
+        let mut calls=Vec::new();
+        if mode!="transport" {calls.push(seeded[0]);}
+        if mode.contains("horizon"){calls.push(seeded[0]);}
+        if !fail {calls.push(seeded[2]);}
+        let actual=fake.drain();
+        assert_eq!(actual.len(),calls.len(),"{mode}");
+        for (call,(room,user)) in actual.iter().zip(calls){
+            assert_eq!(call,&json!({"body":{"room":room,"identity":user},"grant":{"room":room,"roomAdmin":true},"service":"livekit.RoomService","method":"RemoveParticipant"}));
+        }
+        Ok(())
     }.await;
     if mode == "complete-fault" {
         owner.batch_execute("DROP TRIGGER IF EXISTS mbox4_refuse_complete ON mailbox_lifecycle_effects; DROP FUNCTION IF EXISTS mbox4_refuse_complete();").await?;
@@ -436,17 +706,29 @@ async fn mail_work_retry_tick() -> Result<(), BoxError> {
     let a = fixture::account(&owner, "mbox4-retry").await?;
     let result=async {
         let event="29540000-0000-4000-8000-000000000001";
-        owner.execute("INSERT INTO mail_thread_work_events(id,mailbox_id,thread_id,generation,event_type,actor_user_id,actor_display_snapshot,before_state,after_state,reason,occurred_at) VALUES ($1::text::uuid,$2,'retry',1,'completed',$3,'Actor','{}','{}','oracle','2026-01-02T12:00:00Z')",&[&event,&a.mailbox,&a.user]).await?;
+        owner.execute("INSERT INTO mail_thread_work_events(id,mailbox_id,thread_id,generation,event_type,actor_user_id,actor_display_snapshot,before_state,after_state,reason,occurred_at) VALUES ($1::text::uuid,$2,'retry',1,'completed',$3,'Actor','{}','{}','worker test','2026-01-02T12:00:00Z')",&[&event,&a.mailbox,&a.user]).await?;
         for (i,attempts) in [(1i32,0i32),(2,9),(3,99),(4,1),(5,1)] {
             let key=format!("mbox4-retry-{i}");
             owner.execute("INSERT INTO mail_work_outbox(event_id,consumer_kind,dedupe_key,payload,attempts) VALUES ($1::text::uuid,'webhook',$2,'{\"eventType\":\"completed\"}',$3)",&[&event,&key,&attempts]).await?;
             if i==4 || i==5 {owner.execute("UPDATE mail_work_outbox SET state='claimed',lease_until=now()+CASE WHEN $2 THEN interval '1 hour' ELSE interval '-1 hour' END WHERE dedupe_key=$1",&[&key,&(i==4)]).await?;}
         }
-        let recording=std::env::var_os("GOFREE_RECORD_DRAIN").is_some();
-        if recording {GoTick{package:"internal/mailwork",overlay:"mail_work_tick_test.go.txt",test:"TestGoFreeMailWorkTick",file:"gofree_mail_work_tick_test.go",env:vec![("GOFREE_DRAIN_DSN".into(),db.dsn.clone()),("GOFREE_MAIL_TICKS".into(),"2".into())],docker:vec![]}.run()?;}
-        else {let worker=MailWork::new(worker_db(&db.dsn)?);worker.tick().await;worker.tick().await;}
-        let obs=observation(&owner,vec![("outbox",format!("SELECT jsonb_build_array(dedupe_key,state,attempts,last_error,receipt,lease_until>now(),completed_at IS NOT NULL) FROM mail_work_outbox WHERE event_id='{event}' ORDER BY dedupe_key"))]).await?;
-        settle("mail-work-retry",serde_json::Value::Object(obs),recording)
+        tick_twice(&db).await?;
+        let rows=work(&owner,a.mailbox).await?;
+        assert_eq!(rows.len(),5);
+        for (row,index) in rows.iter().zip(1..=5){
+            assert_eq!(row.key,format!("mbox4-retry-{index}"));
+            assert_eq!(row.event,event);
+            assert_eq!(row.consumer,"webhook");
+            match index{
+                1=>row.check("pending",2,Some(WORK_DISPATCHER),None),
+                2=>row.check("failed",10,Some(WORK_DISPATCHER),None),
+                3=>row.check("failed",100,Some(WORK_DISPATCHER),None),
+                4=>row.check("claimed",1,None,None),
+                5=>row.check("pending",3,Some(WORK_DISPATCHER),None),
+                _=>unreachable!(),
+            }
+        }
+        Ok(())
     }.await;
     fixture::remove(&owner, &a).await?;
     result
@@ -463,7 +745,7 @@ async fn mail_workers_empty_webhook_dispatcher_tick() -> Result<(), BoxError> {
     let result=async {
         owner.execute("INSERT INTO webhook_subscriptions(user_id,url,secret,event_types,scope) VALUES ($1,'http://127.0.0.1:1','test-secret-only','[\"message.received\"]','organization'),($1,'http://127.0.0.1:1','test-secret-only','[\"mailwork.completed\",\"mailbox.suspended\"]','self')",&[&a.user]).await?;
         let event="29550000-0000-4000-8000-000000000001";
-        owner.execute("INSERT INTO mail_thread_work_events(id,mailbox_id,thread_id,generation,event_type,actor_user_id,actor_display_snapshot,before_state,after_state,reason,occurred_at) VALUES ($1::text::uuid,$2,'webhooks',1,'completed',$3,'Actor','{}','{}','oracle','2026-01-02T12:00:00Z')",&[&event,&a.mailbox,&a.user]).await?;
+        owner.execute("INSERT INTO mail_thread_work_events(id,mailbox_id,thread_id,generation,event_type,actor_user_id,actor_display_snapshot,before_state,after_state,reason,occurred_at) VALUES ($1::text::uuid,$2,'webhooks',1,'completed',$3,'Actor','{}','{}','worker test','2026-01-02T12:00:00Z')",&[&event,&a.mailbox,&a.user]).await?;
         for (i,kind) in ["claimed","assigned","reassigned","handed_off","completed","sla_breached","unapproved"].iter().enumerate() {
             let payload=json!({"eventType":kind,"mailboxId":a.mailbox,"threadId":"webhooks","generation":1}).to_string();
             owner.execute("INSERT INTO mail_work_outbox(event_id,consumer_kind,dedupe_key,payload) VALUES ($1::text::uuid,'webhook',$2,$3::text::jsonb)",&[&event,&format!("mbox4-empty-{i}"),&payload]).await?;
@@ -472,24 +754,17 @@ async fn mail_workers_empty_webhook_dispatcher_tick() -> Result<(), BoxError> {
         owner.execute("INSERT INTO mailbox_lifecycle_operations(operation_id,mailbox_id,action,actor_user_id,expected_generation,request_digest,before_digest,after_digest,result) VALUES ($1::text::uuid,$2,'suspend',$3,1,repeat('a',64),repeat('b',64),repeat('c',64),'{}')",&[&op,&a.mailbox,&a.user]).await?;
         owner.execute("INSERT INTO mailbox_lifecycle_effects(operation_id,mailbox_id,effect_kind) VALUES ($1::text::uuid,$2,'lifecycle_webhook')",&[&op,&a.mailbox]).await?;
         owner.execute("INSERT INTO mailbox_lifecycle_outbox(operation_id,event_kind,dedupe_key,payload) VALUES ($1::text::uuid,'mailbox.suspended','mbox4-empty-lifecycle','{\"safe\":true}')",&[&op]).await?;
-        let recording=std::env::var_os("GOFREE_RECORD_DRAIN").is_some();
-        if recording {
-            for (package,overlay,test,file) in [("internal/mailwork","mail_work_tick_test.go.txt","TestGoFreeMailWorkTick","gofree_mail_work_tick_test.go"),("internal/mailboxlifecycle","mailbox_lifecycle_tick_test.go.txt","TestGoFreeMailboxLifecycleTick","gofree_mailbox_lifecycle_tick_test.go")] {
-                GoTick{package,overlay,test,file,env:vec![("GOFREE_DRAIN_DSN".into(),db.dsn.clone()),("GOFREE_MAIL_WEBHOOKS".into(),"empty".into())],docker:vec![]}.run()?;
-            }
-        } else {
-            let dispatcher = unguarded(&db.dsn)?;
-            MailWork::new(worker_db(&db.dsn)?).with_dispatcher(dispatcher.clone()).tick().await;
-            MailboxLifecycle::new(worker_db(&db.dsn)?).with_dispatcher(dispatcher.clone()).tick().await;
-            dispatcher.shutdown().await;
+        dispatch(&db).await?;
+        let rows=work(&owner,a.mailbox).await?;
+        assert_eq!(rows.len(),7);
+        for (i,row) in rows.iter().enumerate(){
+            assert_eq!(row.event,event);
+            assert_eq!(row.key,format!("mbox4-empty-{i}"));
+            row.webhook(i<6);
         }
-        let obs=observation(&owner,vec![
-            ("work",format!("SELECT jsonb_build_array(dedupe_key,state,attempts,last_error,receipt-'outboxId') FROM mail_work_outbox WHERE event_id='{event}' ORDER BY dedupe_key")),
-            ("lifecycle",format!("SELECT jsonb_build_array(state,attempts,last_error,completed_at IS NOT NULL) FROM mailbox_lifecycle_effects WHERE mailbox_id={}",a.mailbox)),
-            ("lifecycle-outbox",format!("SELECT jsonb_build_array(state,attempts,last_error,completed_at IS NOT NULL) FROM mailbox_lifecycle_outbox WHERE operation_id='{op}'")),
-            ("deliveries",format!("SELECT to_jsonb(count(*)) FROM webhook_deliveries WHERE subscription_id IN (SELECT id FROM webhook_subscriptions WHERE user_id={})",a.user))
-        ]).await?;
-        settle("mail-workers-empty-webhooks",serde_json::Value::Object(obs),recording)
+        lifecycle_attempts(&owner,a.mailbox,&[(op.to_owned(),true)]).await?;
+        assert!(owner.query("SELECT id FROM webhook_deliveries",&[]).await?.is_empty());
+        Ok(())
     }.await;
     owner
         .execute(
@@ -499,35 +774,6 @@ async fn mail_workers_empty_webhook_dispatcher_tick() -> Result<(), BoxError> {
         .await?;
     fixture::remove(&owner, &a).await?;
     result
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn mail_work_oracle_rejects_omitted_tick() -> Result<(), BoxError> {
-    match metric_case(true).await {
-        Err(error)
-            if error.to_string().contains("/outbox") && error.to_string().contains("/metrics") =>
-        {
-            println!("MUTANT-REJECTED: mail-work :: omitted tick (queue and metric effects)");
-            Ok(())
-        }
-        Err(error) => Err(error),
-        Ok(()) => Err("mail-work oracle accepted an omitted tick".into()),
-    }
-}
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn lifecycle_oracle_rejects_omitted_tick() -> Result<(), BoxError> {
-    match lifecycle_effects_case(true).await {
-        Err(error)
-            if error.to_string().contains("/effects")
-                && error.to_string().contains("/notifies")
-                && error.to_string().contains("/audit") =>
-        {
-            println!("MUTANT-REJECTED: mailbox-lifecycle :: omitted tick (effects, audit and notifications)");
-            Ok(())
-        }
-        Err(error) => Err(error),
-        Ok(()) => Err("mailbox-lifecycle oracle accepted an omitted tick".into()),
-    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -569,7 +815,7 @@ async fn mail_workers_webhook_delivery_tick() -> Result<(), BoxError> {
         ];
         for (i, payload) in kinds.iter().enumerate() {
             let event = format!("29590000-0000-4000-8000-{:012}", i + 1);
-            owner.execute("INSERT INTO mail_thread_work_events(id,mailbox_id,thread_id,generation,event_type,actor_user_id,actor_display_snapshot,before_state,after_state,reason,occurred_at) VALUES ($1::text::uuid,$2,$3,1,'completed',$4,'Actor','{}','{}','oracle','2026-01-02T12:00:00Z')",&[&event,&a.mailbox,&format!("wh{i}"),&a.user]).await?;
+            owner.execute("INSERT INTO mail_thread_work_events(id,mailbox_id,thread_id,generation,event_type,actor_user_id,actor_display_snapshot,before_state,after_state,reason,occurred_at) VALUES ($1::text::uuid,$2,$3,1,'completed',$4,'Actor','{}','{}','worker test','2026-01-02T12:00:00Z')",&[&event,&a.mailbox,&format!("wh{i}"),&a.user]).await?;
             owner.execute("INSERT INTO mail_work_outbox(event_id,consumer_kind,dedupe_key,payload) VALUES ($1::text::uuid,'webhook',$2,$3::text::jsonb)",&[&event,&format!("mbox-wh-{i}"),&payload.to_string()]).await?;
         }
         let lifecycle = [
@@ -588,31 +834,36 @@ async fn mail_workers_webhook_delivery_tick() -> Result<(), BoxError> {
                 owner.execute("INSERT INTO mailbox_lifecycle_outbox(operation_id,event_kind,dedupe_key,payload,created_at) VALUES ($1::text::uuid,$2,$3,$4::text::jsonb,$5::text::timestamptz)",&[&op,kind,&format!("mbox-wh-lc-{i}"),payload,created]).await?;
             }
         }
-        let recording = std::env::var_os("GOFREE_RECORD_DRAIN").is_some();
-        if recording {
-            for (package, overlay, test, file) in [("internal/mailwork","mail_work_tick_test.go.txt","TestGoFreeMailWorkTick","gofree_mail_work_tick_test.go"),("internal/mailboxlifecycle","mailbox_lifecycle_tick_test.go.txt","TestGoFreeMailboxLifecycleTick","gofree_mailbox_lifecycle_tick_test.go")] {
-                GoTick{package,overlay,test,file,env:vec![("GOFREE_DRAIN_DSN".into(),db.dsn.clone()),("GOFREE_MAIL_WEBHOOKS".into(),"deliver".into()),("GOFREE_WEBHOOK_MASTER".into(),hooks::MASTER.into())],docker:vec![]}
-                    .run_with(&[("internal/webhook","gofree_unguarded_export.go","webhook_unguarded_export.go.txt")])?;
+        dispatch(&db).await?;
+        let operations:Vec<_>=lifecycle.iter().enumerate().map(|(i,(_,_,data,_))|
+            (format!("29591000-0000-4000-8000-{:012}",i+1),data.is_some())).collect();
+        lifecycle_attempts(&owner,a.mailbox,&operations).await?;
+        let rows=work(&owner,a.mailbox).await?;
+        assert_eq!(rows.len(),kinds.len());
+        let approved=["mailwork.claimed","mailwork.assigned","mailwork.assigned","mailwork.handed_off","mailwork.completed","mailwork.sla_breached"];
+        let mut events=Vec::new();
+        for (i,(row,payload)) in rows.iter().zip(&kinds).enumerate(){
+            let event=format!("29590000-0000-4000-8000-{:012}",i+1);
+            assert_eq!(row.key,format!("mbox-wh-{i}"));
+            assert_eq!(row.event,event);
+            row.webhook(i<approved.len());
+            if let Some(&kind)=approved.get(i){
+                let data=json!({"mailboxId":a.mailbox,"threadId":payload["threadId"],"eventId":event,
+                    "eventType":payload["eventType"],"generation":payload["generation"]});
+                let paths:&'static [&'static str]=if kind=="mailwork.completed"{&["/all","/completed"]}else{&["/all"]};
+                events.push(crate::delivered::Event{id:Some(event),source:"urn:setjoin:mailwork",kind,data,paths});
             }
-        } else {
-            let dispatcher = unguarded(&db.dsn)?;
-            MailWork::new(worker_db(&db.dsn)?).with_dispatcher(dispatcher.clone()).tick().await;
-            MailboxLifecycle::new(worker_db(&db.dsn)?).with_dispatcher(dispatcher.clone()).tick().await;
-            dispatcher.shutdown().await;
         }
-        let mut obs = observation(&owner, vec![
-            ("work", "SELECT jsonb_build_array(dedupe_key,state,attempts,last_error,receipt-'outboxId') FROM mail_work_outbox WHERE event_id::text LIKE '29590000%' ORDER BY dedupe_key".to_string()),
-            ("lifecycle", format!("SELECT jsonb_build_array(operation_id::text,state,attempts,last_error,completed_at IS NOT NULL) FROM mailbox_lifecycle_effects WHERE mailbox_id={} ORDER BY operation_id", a.mailbox)),
-            ("lifecycle-outbox", "SELECT jsonb_build_array(operation_id::text,state,attempts,last_error,completed_at IS NOT NULL) FROM mailbox_lifecycle_outbox WHERE dedupe_key LIKE 'mbox-wh-lc-%' ORDER BY operation_id".to_string()),
-        ]).await?;
-        // The mailbox id is run-specific: name it in every body that carries it.
-        let mailbox = |value: serde_json::Value| {
-            let text = value.to_string().replace(&format!("\\\"mailboxId\\\": {}", a.mailbox), "\\\"mailboxId\\\": <mailbox>");
-            serde_json::from_str::<serde_json::Value>(&text).unwrap()
-        };
-        obs.insert("deliveries".into(), mailbox(hooks::deliveries(&owner).await?));
-        obs.insert("requests".into(), mailbox(hooks::requests(&seen)));
-        settle("mail-workers-webhook-delivery", serde_json::Value::Object(obs), recording)
+        for ((id,_),(_,kind,data,created)) in operations.iter().zip(lifecycle){
+            let Some(data)=data else{continue};
+            let row=owner.query_one("SELECT request_body->>'time' FROM webhook_deliveries WHERE event_id=$1",&[id]).await?;
+            assert_eq!(row.get::<_,&str>(0),created.parse::<jiff::Timestamp>()?.to_string());
+            events.push(crate::delivered::Event{id:Some(id.clone()),source:"mailserver/lifecycle",kind,
+                data:serde_json::from_str(data)?,paths:&["/all"]});
+        }
+        let full_generation=owner.query_one("SELECT request_body#>>'{data,generation}' FROM webhook_deliveries WHERE event_id='29590000-0000-4000-8000-000000000003'",&[]).await?;
+        assert_eq!(full_generation.get::<_,&str>(0),"12345678901234567890","mail-work must preserve u64 generation");
+        crate::delivered::check(&owner,&seen,events).await
     }.await;
     let _ = hooks::clear(&owner).await;
     owner

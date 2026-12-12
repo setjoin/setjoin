@@ -61,7 +61,7 @@ fn password(fs: &BTreeMap<String, String>) -> Result<String, String> {
         let info = std::fs::symlink_metadata(path).map_err(|e| {
             format!(
                 "inspect password file: lstat {path}: {}",
-                crate::flags::go_io_error(&e)
+                crate::flags::io_error(&e)
             )
         })?;
         #[cfg(unix)]
@@ -77,7 +77,7 @@ fn password(fs: &BTreeMap<String, String>) -> Result<String, String> {
         let bytes = std::fs::read(path).map_err(|e| {
             format!(
                 "read password file: open {path}: {}",
-                crate::flags::go_io_error(&e)
+                crate::flags::io_error(&e)
             )
         })?;
         return Ok(String::from_utf8_lossy(&bytes)

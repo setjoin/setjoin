@@ -243,4 +243,4 @@ Security (#390, owner-approved 2026-11-05): SCIM group member writes (`scim_appl
 ## Security fix: field policy uses the route permission (#529, owner-approved 2026-11-06)
 `GET /admin/ad/field-policy` reaches the target through `admin_can_reach_perm` over the Auth-console read list, `PUT` over `identity.write` (`reach_perm`, and the same function inside `field_policy_{upsert,delete}.sql`), not any grant. Mutant `fieldpolicy-any-grant`; test `field_policy_reach_uses_the_route_permission`.
 
-Catalog runtime (#400): [CATALOG.md](CATALOG.md).
+See [catalog worker lifecycle and verification](CATALOG.md) for identity sources (#400).

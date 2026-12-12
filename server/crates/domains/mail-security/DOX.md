@@ -214,9 +214,9 @@ An organization-wide grant keeps Go's behaviour. Reviewed record: `divergences.j
 
 ## Spam trainer (#451)
 
-Native per-user SPM1/FTR2 model, collector, save fence and named-worker handover:
-[model and worker contract](slices/spam-trainer.md). The immutable oracle compares
-whole model bytes, rows and signed S3 requests without a weight tolerance.
+The [model and worker contract](slices/spam-trainer.md) covers the per-user
+SPM1/FTR2 model, collector, concurrent-save checks and worker activation.
+Native tests check every persisted byte, database rows and signed S3 requests.
 
 ## Delivery batch gauges (#468)
 

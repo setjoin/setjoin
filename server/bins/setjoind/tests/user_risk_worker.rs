@@ -1,39 +1,13 @@
-//! User-risk worker (#314): seed plus one tick against frozen Go's real `computeUserRiskTick`
-//! (overlay `tests/conformance/conditional-access/user_risk_tick_test.go.txt`), compared on the
-//! committed `user_risk` and `session_revocations` rows and the `session_revoke` notifications,
-//! with the feature toggle off (no-op) and on. Record with `GOFREE_RECORD_RISK=1` and
-//! `GOFREE_GO_SOURCE=<sha>`; replay runs one tick of the Rust worker.
+//! The scheduled scoring worker processes active accounts only when enabled.
+//! A transition into high risk sends one session notification.
 mod common;
 use common::BoxError;
 use serde_json::{json, Value};
 use setjoin_conformance::{fixture, harness::Db};
-use setjoin_worker_adapters::user_risk_worker::UserRisk;
 use setjoin_pg::WorkerPool;
+use setjoin_worker_adapters::user_risk_worker::UserRisk;
 
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-async fn observe(owner: &tokio_postgres::Client, users: &[(i64, &str)]) -> Result<Value, BoxError> {
-    let ids: Vec<i64> = users.iter().map(|u| u.0).collect();
-    let mut risk = vec![];
-    for r in owner
-        .query("SELECT user_id, score::int, level, signals::text, remediated_at IS NOT NULL FROM user_risk WHERE user_id=ANY($1) ORDER BY user_id", &[&ids])
-        .await?
-    {
-        let id: i64 = r.get(0);
-        let name = users.iter().find(|u| u.0 == id).map(|u| u.1).unwrap_or("?");
-        risk.push(json!({"user":name,"score":r.get::<_,i32>(1),"level":r.get::<_,String>(2),"signals":r.get::<_,String>(3),"remediated":r.get::<_,bool>(4)}));
-    }
-    let mut revocations = vec![];
-    for r in owner
-        .query("SELECT user_id, scope, reason FROM session_revocations WHERE user_id=ANY($1) ORDER BY user_id, id", &[&ids])
-        .await?
-    {
-        let id: i64 = r.get(0);
-        let name = users.iter().find(|u| u.0 == id).map(|u| u.1).unwrap_or("?");
-        revocations.push(format!("{name}:{}:{}", r.get::<_, String>(1), r.get::<_, String>(2)));
-    }
-    Ok(json!({"user_risk": risk, "revocations": revocations}))
-}
 
 #[tokio::test]
 async fn user_risk_seed_plus_one_tick() -> Result<(), BoxError> {
@@ -75,12 +49,11 @@ async fn user_risk_seed_plus_one_tick() -> Result<(), BoxError> {
         }
         out
     };
-    let mut seed = |email: &str, outcome: &str, country: Option<&str>, age: &str| {
-        let sql = format!(
+    let seed = |email: &str, outcome: &str, country: Option<&str>, age: &str| {
+        format!(
             "INSERT INTO auth_attempts(source_ip,target_username,outcome,geo_country,occurred_at) VALUES('203.0.113.5','{email}','{outcome}',{},now()-interval '{age}')",
             country.map_or("NULL".to_string(), |c| format!("'{c}'"))
-        );
-        sql
+        )
     };
     let mut statements = vec![];
     for n in 0..6 {
@@ -119,48 +92,51 @@ async fn user_risk_seed_plus_one_tick() -> Result<(), BoxError> {
             &[&users.iter().map(|u| u.0).collect::<Vec<i64>>()],
         )
         .await?;
-    let recording = std::env::var_os("GOFREE_RECORD_RISK").is_some();
-    let result = async {
-        let mut phases = vec![];
-        for (phase, on) in [("toggle-off", false), ("toggle-on", true)] {
-            owner
-                .execute(
-                    "INSERT INTO feature_toggles(key,enabled) VALUES('feature.user_risk',$1) ON CONFLICT (key) DO UPDATE SET enabled=EXCLUDED.enabled",
-                    &[&on],
-                )
-                .await?;
-            let before = observe(&owner, &users).await?;
-            if recording {
-                record_go_tick(&db)?;
-            } else {
-                UserRisk::new(WorkerPool::from_dsn(&db.dsn, 2)?).tick().await?;
+    let ids: Vec<_> = users.iter().map(|u| u.0).collect();
+    let mut notices = db.listen("session_revoke").await?;
+    let result=async {
+        let worker=UserRisk::new(WorkerPool::from_dsn(db.worker_dsn(),2)?);
+        for phase in 0..3{
+            let enabled=phase!=0;
+            owner.execute("INSERT INTO feature_toggles(key,enabled) VALUES('feature.user_risk',$1) ON CONFLICT(key) DO UPDATE SET enabled=EXCLUDED.enabled",&[&enabled]).await?;
+            worker.tick().await?;
+            let rows=owner.query("SELECT user_id,score::int,level,signals::text,remediated_at IS NULL,to_jsonb(updated_at)::text FROM user_risk WHERE user_id=ANY($1)",&[&ids]).await?;
+            assert!(owner.query("SELECT id FROM session_revocations WHERE user_id=ANY($1)",&[&ids]).await?.is_empty());
+            let notifications=notices.drain(&owner).await?;
+            if !enabled{
+                assert!(rows.is_empty() && notifications.is_empty());
+                continue;
             }
-            let after = observe(&owner, &users).await?;
-            phases.push(json!({"phase":phase,"before":before,"after":after}));
+            assert_eq!(rows.len(),4);
+            for (user,label) in &users{
+                let row=rows.iter().find(|row|row.get::<_,i64>(0)==*user);
+                if *label=="risk-old"{
+                    assert!(row.is_none());
+                    continue;
+                }
+                let row=row.expect("active account must be scored");
+                let (score,level,signals)=match *label{
+                    "risk-velocity"=>(50,"low",json!(["failed_auth_velocity"])),
+                    "risk-travel"=>(60,"medium",json!(["impossible_travel"])),
+                    "risk-high"=>(100,"high",json!(["failed_auth_velocity","impossible_travel"])),
+                    "risk-quiet"=>(0,"none",json!([])),
+                    _=>unreachable!(),
+                };
+                assert_eq!(row.get::<_,i32>(1),score);
+                assert_eq!(row.get::<_,&str>(2),level);
+                assert_eq!(serde_json::from_str::<Value>(row.get(3))?,signals);
+                assert!(row.get::<_,bool>(4));
+                if *label=="risk-high" && phase==1 {
+                    assert_eq!(notifications.len(),1);
+                    let sent=serde_json::from_str::<Value>(&notifications[0])?;
+                    let at=serde_json::from_str::<Value>(row.get(5))?;
+                    assert_eq!(sent,json!({"user_id":user,"scope":"all","not_before":at,"reason":"risk_spike"}));
+                }
+            }
+            if phase==2 {assert!(notifications.is_empty(),"unchanged risk must not re-notify");}
         }
-        if phases[0]["before"] != phases[0]["after"] {
-            return Err("a tick with the toggle off changed state".into());
-        }
-        if phases[1]["before"] == phases[1]["after"] {
-            return Err("a tick with the toggle on changed nothing".into());
-        }
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../tests/conformance/conditional-access/goldens/worker-user-risk.json");
-        if recording {
-            let _ = std::fs::remove_file(&path);
-            setjoin_conformance::golden::record(
-                &path,
-                &json!({"format":1,"case":"user-risk","go_source":std::env::var("GOFREE_GO_SOURCE")?,"observation":phases}),
-            )?;
-        } else {
-            let golden: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
-            setjoin_conformance::golden::compare(&golden["observation"], &Value::Array(phases))?;
-            println!("GOLDEN-REPLAY: worker user-risk :: seed-plus-one-tick");
-        }
-        Ok::<_, BoxError>(())
-    }
-    .await;
-    let ids: Vec<i64> = users.iter().map(|u| u.0).collect();
+        Ok::<_,BoxError>(())
+    }.await;
     owner
         .execute("DELETE FROM user_risk WHERE user_id=ANY($1)", &[&ids])
         .await?;
@@ -197,81 +173,4 @@ async fn user_risk_seed_plus_one_tick() -> Result<(), BoxError> {
         common::remove_blob_account(&owner, account).await?;
     }
     result
-}
-
-fn record_go_tick(db: &Db) -> Result<(), BoxError> {
-    use std::io::Write;
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../..")
-        .canonicalize()?;
-    let folder = root.join("test-results/gofree-ca2");
-    std::fs::create_dir_all(&folder)?;
-    std::fs::write(
-        folder.join("overlay.json"),
-        serde_json::to_vec(&json!({"Replace":{
-            "/src/mailserver/internal/cron/gofree_risk_test.go":"/src/server/tests/conformance/conditional-access/user_risk_tick_test.go.txt"
-        }}))?,
-    )?;
-    let name = format!("gofree-ca2-risk-{}", std::process::id());
-    if let Ok(ledger) = std::env::var("GOFREE_RESOURCE_LEDGER") {
-        writeln!(
-            std::fs::OpenOptions::new().append(true).open(ledger)?,
-            "Planned {name}, local Docker, go cache {}/go-cache; assigned DB only; --rm",
-            folder.display()
-        )?;
-    }
-    let output = std::process::Command::new("docker")
-        .args(["run", "--rm", "--name", &name, "--network", "host", "-v"])
-        .arg(format!("{}:/src", root.display()))
-        .args(["-v", &gofree_go_mod_mount(), "-w", "/src/mailserver", "-e"])
-        .arg(format!("GOFREE_RISK_DSN={}", db.dsn))
-        .args([
-            "-e",
-            "GOFREE_RISK_HMAC=",
-            "-e",
-            "GOMAXPROCS=1",
-            "-e",
-            "GOGC=50",
-            "-e",
-            "GOMEMLIMIT=768MiB",
-        ])
-        .args(["-e", "GOCACHE=/src/test-results/gofree-ca2/go-cache"])
-        .args([
-            "setjoin-ci-linux-tc:local-amd64",
-            "go",
-            "test",
-            "-p=1",
-            "-vet=off",
-            "-overlay=/src/test-results/gofree-ca2/overlay.json",
-            "./internal/cron",
-            "-run",
-            "^TestGoFreeUserRiskTick$",
-            "-count=1",
-        ])
-        .output()?;
-    if !output.status.success() {
-        return Err(format!(
-            "frozen Go user-risk tick failed: {}",
-            String::from_utf8_lossy(&output.stdout)
-                .lines()
-                .rev()
-                .take(8)
-                .collect::<Vec<_>>()
-                .join(" | ")
-        )
-        .into());
-    }
-    Ok(())
-}
-
-/// Host Go module cache for the Go recorder container (GOFREE_GO_MOD_CACHE, default $HOME/go/pkg/mod).
-#[allow(dead_code)]
-fn gofree_go_mod_mount() -> String {
-    let host = std::env::var("GOFREE_GO_MOD_CACHE").unwrap_or_else(|_| {
-        format!(
-            "{}/go/pkg/mod",
-            std::env::var("HOME").unwrap_or_else(|_| "/root".into())
-        )
-    });
-    format!("{host}:/root/go/pkg/mod")
 }
