@@ -1,17 +1,14 @@
 //! Frozen-Go recorder and replayer for root-mux answers (#357, #378).
 //!
-//! Recording (`GOFREE_RECORD_GO_BINARY` set): the gateway forwards every request to
-//! the covered mailserverd (`with_enabled(false)`); the answer is written exclusively.
-//! Replay: no Go process and no upstream; the case's route table answers and
-//! `setjoin_gateway_proxied_to_go_total` must stay 0. With `website`, both sides serve
-//! the deterministic operator build from `catchall_oracle/assets.rs`.
+//! Exercise the selected route table and check the active host metrics.
+//! Website cases serve the deterministic build in `catchall_oracle/assets.rs`.
 use super::BoxError;
 use futures_util::FutureExt;
 use hyper::Request;
 use serde_json::{json, Value};
 use setjoin_conformance::{golden, harness::Db};
-use setjoind::{Config, Gateway, RouteTable};
 use setjoin_http_adapters::TrustedProxies;
+use setjoind::{Config, Gateway, RouteTable};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -93,25 +90,17 @@ async fn observe(
     };
     let gateway = Gateway::new(
         Config {
-            upstream: go
-                .as_ref()
-                .map(|g| format!("http://{}", g.address).parse())
-                .transpose()?,
             trusted_proxies: TrustedProxies::parse("")?,
             upstream_header_timeout: setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,
             edge_limit: None,
         },
         if go.is_some() {
-            RouteTable::proxy_all()
+            RouteTable::default()
         } else {
             table(exec, website)
         },
     )?;
-    let gateway = if go.is_some() {
-        gateway.with_enabled(false)
-    } else {
-        gateway
-    };
+    assert!(go.is_none(), "host fixtures use only native routes");
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
     let server = tokio::spawn(gateway.serve(listener));
@@ -145,10 +134,7 @@ async fn observe(
         )
         .await;
         let metrics = String::from_utf8(super::body_bytes(metrics).await.to_vec())?;
-        if !metrics
-            .lines()
-            .any(|l| l == "setjoin_gateway_proxied_to_go_total 0")
-        {
+        if !setjoin_conformance::active_metrics(&metrics) {
             server.abort();
             return Err(format!("{}: Go hop: {metrics}", case.name).into());
         }

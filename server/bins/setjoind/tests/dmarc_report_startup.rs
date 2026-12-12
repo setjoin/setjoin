@@ -1,13 +1,13 @@
-//! #324: the executable takes `dmarc-report` only once Go's copy is switched off
-//! (`GO_WORKERS_OFF=dmarc-report`), and then keeps running until stopped.
-use crate::common::boot::CommandBootExt;
+//! Worker startup, readiness and shutdown for dmarc-report.
 use crate::common;
+use crate::common::boot::CommandBootExt;
 use common::BoxError;
 use setjoin_conformance::harness::Db;
 use std::process::{Command, Stdio};
 
-fn gateway(db: &Db, rust_on: &str, go_off: &str) -> std::io::Result<crate::common::boot::Child> {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_setjoin-server"));
+fn gateway(db: &Db, rust_on: &str) -> std::io::Result<crate::common::boot::Child> {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_setjoind"));
+    command.arg("--subsystems=workers");
     command
         .env_clear()
         .stdout(Stdio::null())
@@ -18,11 +18,10 @@ fn gateway(db: &Db, rust_on: &str, go_off: &str) -> std::io::Result<crate::commo
         // Use the restricted app role so boot cannot borrow worker authority.
         ("DB_DSN", db.app_dsn()),
         ("DB_WORKER_DSN", db.worker_dsn()),
-        ("DB_DIRECT_DSN", db.dsn.as_str()),
+        ("DB_DIRECT_DSN", db.direct.as_str()),
         ("S3_ENDPOINT", "http://127.0.0.1:1"),
         ("S3_BUCKET", "mailblobs"),
         ("RUST_WORKERS_ON", rust_on),
-        ("GO_WORKERS_OFF", go_off),
     ] {
         command.env(k, v);
     }
@@ -33,30 +32,30 @@ fn stop(child: &mut crate::common::boot::Child) {
     unsafe {
         libc::kill(child.id() as i32, libc::SIGTERM);
     }
-    let _ = child.wait();
+    assert!(child.wait().expect("setjoind shutdown").success());
 }
 
 #[tokio::test]
-async fn starts_without_go_off() -> Result<(), BoxError> {
+async fn starts_with_explicit_selection() -> Result<(), BoxError> {
     let Some(db) = Db::for_case("dmarc-report-startup") else {
         return Ok(());
     };
-    let mut child = gateway(&db, "dmarc-report", "")?;
-    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+    let mut child = gateway(&db, "dmarc-report")?;
+    child.expect_ready().await?;
     let running = child.try_wait()?.is_none();
     stop(&mut child);
-    assert!(running, "dmarc-report must start without GO_WORKERS_OFF");
-    println!("GOLDEN-REPLAY: worker dmarc-report :: starts-without-go-off");
+    assert!(running, "dmarc-report must start");
+    println!("GOLDEN-REPLAY: worker dmarc-report :: starts-with-explicit-selection");
     Ok(())
 }
 
 #[tokio::test]
-async fn starts_with_go_off_and_stops_on_signal() -> Result<(), BoxError> {
+async fn starts_with_padded_selection_and_stops_on_signal() -> Result<(), BoxError> {
     let Some(db) = Db::for_case("dmarc-report-startup") else {
         return Ok(());
     };
-    let mut child = gateway(&db, "dmarc-report", "dmarc-report")?;
-    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+    let mut child = gateway(&db, " dmarc-report ")?;
+    child.expect_ready().await?;
     let running = child.try_wait()?.is_none();
     stop(&mut child);
     assert!(

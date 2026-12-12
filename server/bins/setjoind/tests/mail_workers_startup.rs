@@ -1,7 +1,7 @@
-//! #295 worker transfer through the real executable, with Go absent.
-use crate::common::boot::CommandBootExt;
-use crate::common::boot::Child;
+//! Host startup and worker selection for mail workers.
 use crate::common;
+use crate::common::boot::Child;
+use crate::common::boot::CommandBootExt;
 use crate::meet_peripherals;
 use common::BoxError;
 use setjoin_conformance::harness::Db;
@@ -24,10 +24,10 @@ impl Process {
         request: &str,
         worker: &str,
         on: &str,
-        off: &str,
         extra: &[(&str, &str)],
     ) -> Result<Self, BoxError> {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_setjoin-server"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_setjoind"));
+        command.arg("--subsystems=http,workers");
         command
             .arg0("gofree-mbox4-gateway")
             .env_clear()
@@ -37,9 +37,8 @@ impl Process {
             ("GATEWAY_LISTEN", "127.0.0.1:0"),
             ("DB_DSN", request),
             ("DB_WORKER_DSN", worker),
-            ("DB_DIRECT_DSN", worker),
+            ("DB_DIRECT_DSN", request),
             ("RUST_WORKERS_ON", on),
-            ("GO_WORKERS_OFF", off),
             ("AUDIT_HMAC_KEY", "gofree-mbox4-audit-hmac"),
         ]
         .into_iter()
@@ -91,7 +90,7 @@ impl Process {
 }
 
 #[tokio::test]
-async fn starts_shared_effects_without_go_off() -> Result<(), BoxError> {
+async fn starts_shared_effects_with_explicit_selection() -> Result<(), BoxError> {
     let _serial = SERIAL.lock().await;
     let Some(db) = Db::for_case("mail-worker-startup") else {
         return Ok(());
@@ -104,21 +103,19 @@ async fn starts_shared_effects_without_go_off() -> Result<(), BoxError> {
             db.app_dsn(),
             db.worker_dsn(),
             name,
-            "",
             &[("GATEWAY_LISTEN", &addr)],
         )?;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
         loop {
             if let Some(_status) = process.0.try_wait()? {
-                panic!(
-                    "{name} exited without GO_WORKERS_OFF: {}",
-                    process.stderr()?
-                );
+                panic!("{name} exited: {}", process.stderr()?);
             }
             if let Ok(mut stream) = tokio::net::TcpStream::connect(&addr).await {
                 use tokio::io::{AsyncReadExt, AsyncWriteExt};
                 let _ = stream
-                    .write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                    .write_all(
+                        b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                    )
                     .await;
                 let mut buf = [0u8; 32];
                 if stream.read(&mut buf).await.unwrap_or(0) > 0 {
@@ -127,7 +124,7 @@ async fn starts_shared_effects_without_go_off() -> Result<(), BoxError> {
             }
             assert!(
                 tokio::time::Instant::now() < deadline,
-                "{name} did not become ready without GO_WORKERS_OFF: {}",
+                "{name} did not become ready: {}",
                 process.stderr()?
             );
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -153,7 +150,7 @@ async fn activates_both_workers_on_worker_credential_and_stops() -> Result<(), B
         owner.batch_execute("INSERT INTO mail_work_outbox(event_id,consumer_kind,dedupe_key,payload) VALUES ('29560000-0000-4000-8000-000000000001','metric','mbox4-startup','{}')").await?;
         owner.execute("INSERT INTO mailbox_lifecycle_operations(operation_id,mailbox_id,action,actor_user_id,expected_generation,request_digest,before_digest,after_digest,result) VALUES ('29561000-0000-4000-8000-000000000001',$1,'suspend',$2,1,repeat('a',64),repeat('b',64),repeat('c',64),'{}')",&[&a.mailbox,&a.user]).await?;
         owner.execute("INSERT INTO mailbox_lifecycle_effects(operation_id,mailbox_id,effect_kind) VALUES ('29561000-0000-4000-8000-000000000001',$1,'notify_clients')",&[&a.mailbox]).await?;
-        let mut process=Process::start(db.app.as_deref().expect("restricted boot request role"),&db.dsn," mail-work , mailbox-lifecycle "," mailbox-lifecycle, mail-work ",&[])?;
+        let mut process=Process::start(db.app.as_deref().expect("restricted boot request role"), db.worker_dsn(), " mail-work , mailbox-lifecycle ", &[])?;
         let deadline=tokio::time::Instant::now()+Duration::from_secs(10);
         loop {
             if process.0.try_wait()?.is_some() {return Err(format!("worker startup failed: {}",process.stderr()?).into())}
@@ -212,7 +209,7 @@ async fn delivers_webhook_subscribed_events_through_the_dispatcher() -> Result<(
         owner.execute("INSERT INTO mailbox_lifecycle_operations(operation_id,mailbox_id,action,actor_user_id,expected_generation,request_digest,before_digest,after_digest,result) VALUES ('29562100-0000-4000-8000-000000000001',$1,'suspend',$2,1,repeat('a',64),repeat('b',64),repeat('c',64),'{}')",&[&a.mailbox,&a.user]).await?;
         owner.execute("INSERT INTO mailbox_lifecycle_effects(operation_id,mailbox_id,effect_kind) VALUES ('29562100-0000-4000-8000-000000000001',$1,'lifecycle_webhook')",&[&a.mailbox]).await?;
         owner.execute("INSERT INTO mailbox_lifecycle_outbox(operation_id,event_kind,dedupe_key,payload) VALUES ('29562100-0000-4000-8000-000000000001','mailbox.suspended','mbox4-startup-webhook-lc','{\"event\":\"mailbox.suspended\"}')",&[]).await?;
-        let mut process=Process::start(db.app_dsn(),db.worker_dsn(),"mail-work,mailbox-lifecycle","mail-work,mailbox-lifecycle",&[("JWT_SECRET",master)])?;
+        let mut process=Process::start(db.app_dsn(), db.worker_dsn(), " mail-work,mailbox-lifecycle ", &[("JWT_SECRET",master)])?;
         let deadline=tokio::time::Instant::now()+Duration::from_secs(15);
         loop {
             if process.0.try_wait()?.is_some() {return Err(format!("workers refused a subscribed deployment: {}",process.stderr()?).into())}
@@ -228,14 +225,21 @@ async fn delivers_webhook_subscribed_events_through_the_dispatcher() -> Result<(
         }
         process.stop().await
     }.await;
-    let _ = owner.batch_execute("DELETE FROM webhook_deliveries; DELETE FROM webhook_subscriptions").await;
-    owner.execute("DELETE FROM mailbox_lifecycle_operations WHERE actor_user_id=$1",&[&a.user]).await?;
+    let _ = owner
+        .batch_execute("DELETE FROM webhook_deliveries; DELETE FROM webhook_subscriptions")
+        .await;
+    owner
+        .execute(
+            "DELETE FROM mailbox_lifecycle_operations WHERE actor_user_id=$1",
+            &[&a.user],
+        )
+        .await?;
     setjoin_conformance::fixture::remove(&owner, &a).await?;
     result
 }
 
 #[tokio::test]
-async fn unrequested_workers_leave_queues_for_go() -> Result<(), BoxError> {
+async fn unrequested_workers_leave_queues_untouched() -> Result<(), BoxError> {
     let _serial = SERIAL.lock().await;
     let Some(db) = Db::for_case("mail-worker-rollback") else {
         return Ok(());
@@ -248,7 +252,7 @@ async fn unrequested_workers_leave_queues_for_go() -> Result<(), BoxError> {
         owner.execute("INSERT INTO mailbox_lifecycle_operations(operation_id,mailbox_id,action,actor_user_id,expected_generation,request_digest,before_digest,after_digest,result) VALUES ('29571000-0000-4000-8000-000000000001',$1,'suspend',$2,1,repeat('a',64),repeat('b',64),repeat('c',64),'{}')",&[&a.mailbox,&a.user]).await?;
         owner.execute("INSERT INTO mailbox_lifecycle_effects(operation_id,mailbox_id,effect_kind) VALUES ('29571000-0000-4000-8000-000000000001',$1,'notify_clients')",&[&a.mailbox]).await?;
         owner.execute("INSERT INTO webhook_subscriptions(user_id,url,event_types,scope) VALUES ($1,'http://127.0.0.1:1','[\"mailwork.completed\",\"mailbox.suspended\"]','organization')",&[&a.user]).await?;
-        let mut process=Process::start(db.app.as_deref().expect("restricted boot request role"),&db.dsn,"","mail-work,mailbox-lifecycle",&[])?;
+        let mut process=Process::start(db.app.as_deref().expect("restricted boot request role"), db.worker_dsn(), "", &[])?;
         tokio::time::sleep(Duration::from_secs(6)).await;
         if process.0.try_wait()?.is_some() {return Err(format!("unrequested workers affected startup: {}",process.stderr()?).into())}
         let work=owner.query_one("SELECT state,attempts FROM mail_work_outbox WHERE dedupe_key='mbox4-rollback'",&[]).await?;
@@ -280,7 +284,7 @@ async fn shutdown_cancels_an_established_media_horizon() -> Result<(), BoxError>
         owner.execute("INSERT INTO mailbox_lifecycle_effects(operation_id,mailbox_id,effect_kind) VALUES ('29580000-0000-4000-8000-000000000001',$1,'evict_media')",&[&a.mailbox]).await?;
         owner.batch_execute("INSERT INTO mailbox_lifecycle_effect_targets(operation_id,room_name,identity,evict_until) VALUES ('29580000-0000-4000-8000-000000000001','cancel-room','u:cancel',now()+interval '1 hour')").await?;
         let url=format!("http://{}",fake.addr);
-        let mut process=Process::start(db.app.as_deref().expect("restricted boot request role"),&db.dsn,"mailbox-lifecycle","mailbox-lifecycle",&[("LIVEKIT_URL",&url),("LIVEKIT_API_KEY",meet_peripherals::KEY),("LIVEKIT_API_SECRET",meet_peripherals::SECRET)])?;
+        let mut process=Process::start(db.app.as_deref().expect("restricted boot request role"), db.worker_dsn(), " mailbox-lifecycle ", &[("LIVEKIT_URL",&url),("LIVEKIT_API_KEY",meet_peripherals::KEY),("LIVEKIT_API_SECRET",meet_peripherals::SECRET)])?;
         let deadline=tokio::time::Instant::now()+Duration::from_secs(10);
         loop {
             let calls=fake.drain();

@@ -20,11 +20,11 @@ pub mod trace;
 use crate::common::{self, BoxError};
 use hyper::{Request, Response};
 use serde_json::{json, Value};
-use setjoin_conformance::{fixture, golden, harness::Db};
 use setjoin_admin_adapters::mail_security::MailSecurityRoute;
+use setjoin_conformance::{fixture, golden, harness::Db};
 use setjoin_http_adapters::{Body, BoxFuture, Intercept, RequestContext, TrustedProxies};
-use setjoind::{Config, Gateway, RouteTable};
 use setjoin_pg::AppPool;
+use setjoind::{Config, Gateway, RouteTable};
 use std::sync::Arc;
 
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -330,7 +330,11 @@ async fn run_inner(
 ) -> Result<(), BoxError> {
     let mutant = kind.ends_with("-status-mutant");
     let label = kind.strip_suffix("-status-mutant").unwrap_or(kind);
-    let native_contract = if slice == "spam" { spam::native_kind(action, label) } else { None };
+    let native_contract = if slice == "spam" {
+        spam::native_kind(action, label)
+    } else {
+        None
+    };
     if native_contract.is_some() && std::env::var_os("GOFREE_RECORD_GO_BINARY").is_some() {
         return Err("post-V311 contract cases cannot record a Go golden".into());
     }
@@ -566,24 +570,15 @@ async fn run_inner(
             route = route.with_trace(trace_cfg);
         }
         let adapter = Probe { inner: route, changed_status: mutant };
-        let mut inventory: Value = serde_json::from_str(include_str!("../../route-inventory.json"))?;
-        for r in inventory["routes"].as_array_mut().ok_or("routes")? {
-            if r["family"] == "F06" && r["slice"] == slice {
-                r["state"] = json!(if recording { "OFF" } else { "ON" });
-                r["upstream"] = json!(if recording { "go-mail" } else { "local-rust" });
-                r["oracle_commands"] = json!([""]);
-            }
-        }
+
         let gateway = Gateway::new(
             Config {
-                upstream: go.as_ref().map(|g| format!("http://{}", g.address).parse()).transpose()?,
                 trusted_proxies: TrustedProxies::parse("")?,
                 upstream_header_timeout: setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,
                 edge_limit: None,
             },
-            RouteTable::proxy_all().with(adapter),
-        )?
-        .with_inventory(&inventory.to_string())?;
+            RouteTable::default().with(adapter),
+        )?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
         let server = tokio::spawn(gateway.serve(listener));
@@ -725,8 +720,8 @@ async fn run_inner(
         if !recording {
             let metrics = common::send(address, Request::get("/_gateway/metrics").body(common::full(""))?).await;
             let metrics = String::from_utf8(common::body_bytes(metrics).await.to_vec())?;
-            if !metrics.lines().any(|l| l == "setjoin_gateway_proxied_to_go_by_family_total{family=\"F06\"} 0") {
-                return Err(format!("F06 replay forwarded to Go: {metrics}").into());
+            if !setjoin_conformance::active_metrics(&metrics) {
+                return Err(format!("invalid host metrics {metrics}").into());
             }
         }
         server.abort();

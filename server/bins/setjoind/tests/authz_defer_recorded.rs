@@ -5,8 +5,8 @@ use crate::common::boot::CommandBootExt;
 use common::{body_bytes, full, send};
 use hyper::Request;
 use setjoin_http_adapters::jmap::limit::{EdgeLimit, Limiter};
-use setjoind::{Config, Gateway, RouteTable};
 use setjoin_http_adapters::TrustedProxies;
+use setjoind::{Config, Gateway, RouteTable};
 use std::time::Duration;
 use tokio::net::TcpListener;
 
@@ -20,12 +20,11 @@ async fn csrf_failure_is_a_native_problem_without_go() {
     let address = listener.local_addr().unwrap();
     let gateway = Gateway::new(
         Config {
-            upstream: None,
             upstream_header_timeout: Duration::from_secs(2),
             trusted_proxies: TrustedProxies::parse("").unwrap(),
             edge_limit: Some(EdgeLimit::for_front_door(Limiter::new(600, 60))),
         },
-        RouteTable::proxy_all(),
+        RouteTable::default(),
     )
     .unwrap();
     let task = tokio::spawn(gateway.serve(listener));
@@ -114,21 +113,20 @@ impl Process {
                 log.display()
             )?;
         }
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_setjoin-server"));
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_setjoind"));
+        cmd.arg("--subsystems=http");
         cmd.arg0("gofree-authzdefer-gateway").env_clear();
         for (key, value) in [
             ("GATEWAY_LISTEN", address.to_string()),
-            ("GATEWAY_AUTH_UPSTREAM", "http://127.0.0.1:1".into()),
+            ("AUTHSERVER_URL", "http://127.0.0.1:1".into()),
             ("DB_DSN", db.app_dsn().into()),
             ("DB_WORKER_DSN", db.worker_dsn().to_owned()),
-            ("DB_OWNER_DSN", db.dsn.clone()),
             ("DB_DIRECT_DSN", db.direct.clone()),
             ("DB_ENCRYPTION_KEY", "22".repeat(32)),
             (
                 "AUTHSERVER_JWKS_URL",
                 format!("http://{jwks}/.well-known/jwks.json"),
             ),
-            ("JWT_SECRET", SECRET.into()),
             ("CORE_RATE_LIMIT", "100000".into()),
             ("S3_ENDPOINT", "http://127.0.0.1:1".into()),
             ("S3_ACCESS_KEY", "test-access".into()),
@@ -259,10 +257,7 @@ async fn assert_zero_proxy(address: std::net::SocketAddr) -> Result<(), BoxError
     )
     .await;
     let text = String::from_utf8(body_bytes(metrics).await.to_vec())?;
-    assert!(
-        text.contains("setjoin_gateway_proxied_to_go_total 0\n"),
-        "{text}"
-    );
+    assert!(setjoin_conformance::active_metrics(&text), "{text}");
     Ok(())
 }
 
@@ -279,9 +274,9 @@ async fn invalid_tokens_match_frozen_go_across_merged_families() -> Result<(), B
         Some(Process::start(&db).await?)
     };
     // Recording still traverses the actual Rust front door, configured as a
-    // transparent transport; native replay has GATEWAY_UPSTREAM unset.
+    // transparent transport. Native replay exercises the compiled routes.
     let address = if let Some(go) = &go {
-        common::gateway(go.address, "", RouteTable::proxy_all()).await
+        common::gateway(go.address, "", RouteTable::default()).await
     } else {
         native.as_ref().unwrap().address
     };
@@ -348,10 +343,7 @@ async fn invalid_tokens_match_frozen_go_across_merged_families() -> Result<(), B
         )
         .await;
         let metrics = String::from_utf8(body_bytes(metrics).await.to_vec())?;
-        assert!(
-            metrics.contains("setjoin_gateway_proxied_to_go_total 0\n"),
-            "{metrics}"
-        );
+        assert!(setjoin_conformance::active_metrics(&metrics), "{metrics}");
     }
     Ok(())
 }
@@ -369,7 +361,7 @@ async fn guest_claim_without_satellite_matches_go_across_families() -> Result<()
         Some(Process::start(&db).await?)
     };
     let address = if let Some(go) = &go {
-        common::gateway(go.address, "", RouteTable::proxy_all()).await
+        common::gateway(go.address, "", RouteTable::default()).await
     } else {
         native.as_ref().unwrap().address
     };
@@ -483,7 +475,7 @@ async fn active_guests_are_hidden_on_every_family_when_program_is_off() -> Resul
             Some(Process::start(&db).await?)
         };
         let address = if let Some(go) = &go {
-            common::gateway(go.address, "", RouteTable::proxy_all()).await
+            common::gateway(go.address, "", RouteTable::default()).await
         } else {
             native.as_ref().unwrap().address
         };
@@ -582,7 +574,7 @@ async fn active_guests_follow_the_go_allowlist_when_program_is_on() -> Result<()
             Some(Process::start(&db).await?)
         };
         let address = if let Some(go) = &go {
-            common::gateway(go.address, "", RouteTable::proxy_all()).await
+            common::gateway(go.address, "", RouteTable::default()).await
         } else {
             native.as_ref().unwrap().address
         };
@@ -679,7 +671,7 @@ async fn guest_jmap_session_never_resolves_a_mailbox() -> Result<(), BoxError> {
             Some(Process::start(&db).await?)
         };
         let address = if let Some(go) = &go {
-            common::gateway(go.address, "", RouteTable::proxy_all()).await
+            common::gateway(go.address, "", RouteTable::default()).await
         } else {
             native.as_ref().unwrap().address
         };
@@ -785,7 +777,7 @@ async fn guest_user_domains_do_not_invent_mailbox_authority() -> Result<(), BoxE
             Some(Process::start_with(&db, &livekit).await?)
         };
         let address = if let Some(go) = &go {
-            common::gateway(go.address, "", RouteTable::proxy_all()).await
+            common::gateway(go.address, "", RouteTable::default()).await
         } else {
             native.as_ref().unwrap().address
         };
@@ -914,7 +906,7 @@ async fn full_spec_uses_live_grants_and_records_go_console_denials() -> Result<(
         let s3=common::fake_upstream(|_|async{hyper::Response::new(full(""))}).await;
         let go=common::go_oracle::start_named(&db,s3,None,"gofree-authzdefer-oracle").await?;
         let native=if record{None}else{Some(Process::start(&db).await?)};
-        let address=if let Some(go)=&go{common::gateway(go.address,"",RouteTable::proxy_all()).await}else{native.as_ref().unwrap().address};
+        let address=if let Some(go)=&go{common::gateway(go.address,"",RouteTable::default()).await}else{native.as_ref().unwrap().address};
         let path=std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/conformance/authz-defer/full-spec.json");
         let expected=if record{json!({})}else{serde_json::from_slice::<serde_json::Value>(&std::fs::read(&path)?)?["cases"].clone()};
         let mut observed=serde_json::Map::new();let mut mismatches=Vec::new();
@@ -1009,7 +1001,7 @@ async fn meet_entitlement_denials_write_go_app_blocked_audits() -> Result<(), Bo
         let s3=common::fake_upstream(|_|async{hyper::Response::new(full(""))}).await;
         let go=common::go_oracle::start_named(&db,s3,None,"gofree-authzdefer-oracle").await?;
         let native=if record{None}else{Some(Process::start(&db).await?)};
-        let address=if let Some(go)=&go{common::gateway(go.address,"",RouteTable::proxy_all()).await}else{native.as_ref().unwrap().address};
+        let address=if let Some(go)=&go{common::gateway(go.address,"",RouteTable::default()).await}else{native.as_ref().unwrap().address};
         let path=std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/conformance/authz-defer/meet-denial.json");
         let expected=if record{json!({})}else{serde_json::from_slice::<serde_json::Value>(&std::fs::read(&path)?)?["cases"].clone()};
         let token=member_token(actor.user,false,&[],None);
@@ -1069,13 +1061,15 @@ async fn invalid_jwt_spends_route_budget_after_the_guest_belt() -> Result<(), Bo
         Some(Process::start_with(&db, &extra).await?)
     };
     let address = if let Some(go) = &go {
-        common::gateway(go.address, "", RouteTable::proxy_all()).await
+        common::gateway(go.address, "", RouteTable::default()).await
     } else {
         native.as_ref().unwrap().address
     };
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/conformance/authz-defer/jwt-route-budget.json");
-    let token = common::sign_test_es256(&json!({"uid":1,"typ":"access","iss":"mailserver","aud":["mailserver-gateway"],"iat":1,"exp":2}));
+    let token = common::sign_test_es256(
+        &json!({"uid":1,"typ":"access","iss":"mailserver","aud":["mailserver-gateway"],"iat":1,"exp":2}),
+    );
     // Three requests must share Go's epoch-minute bucket even on a busy host.
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
@@ -1138,7 +1132,7 @@ async fn denylisted_sessions_match_go_across_families() -> Result<(), BoxError> 
             Some(Process::start(&db).await?)
         };
         let address = if let Some(go) = &go {
-            common::gateway(go.address, "", RouteTable::proxy_all()).await
+            common::gateway(go.address, "", RouteTable::default()).await
         } else {
             native.as_ref().unwrap().address
         };
@@ -1247,7 +1241,10 @@ fn check_corpus(
                 .collect();
             for k in hs256_keys {
                 if k.ends_with("-member") {
-                    assert_eq!(expected["cases"][&k]["status"], 200, "frozen Go expected 200 for {k}");
+                    assert_eq!(
+                        expected["cases"][&k]["status"], 200,
+                        "frozen Go expected 200 for {k}"
+                    );
                 }
                 expected["cases"][&k] = unauthorized_hs256.clone();
             }
@@ -1280,7 +1277,7 @@ async fn slow_guest_probe_answers_go_503_and_recovers() -> Result<(), BoxError> 
         Some(Process::start_with(&db, &extra).await?)
     };
     let address = if let Some(go) = &go {
-        common::gateway(go.address, "", RouteTable::proxy_all()).await
+        common::gateway(go.address, "", RouteTable::default()).await
     } else {
         native.as_ref().unwrap().address
     };
@@ -1353,7 +1350,8 @@ async fn slow_guest_probe_answers_go_503_and_recovers() -> Result<(), BoxError> 
 
 struct SecretFile(std::path::PathBuf);
 impl SecretFile {
-    fn sm2() -> Result<Self, BoxError> {
+    fn sm2(public_only: bool) -> Result<Self, BoxError> {
+        use sm2::pkcs8::{DecodePrivateKey, EncodePublicKey, LineEnding};
         use std::io::Write;
         use std::os::unix::fs::OpenOptionsExt;
         let path = std::env::temp_dir().join(format!(
@@ -1378,8 +1376,23 @@ impl SecretFile {
             .write(true)
             .mode(0o600)
             .open(&path)?;
-        file.write_all(fixture["sm2_pem"].as_str().unwrap().as_bytes())?;
-        Ok(Self(path))
+        let key_file = Self(path);
+        let private_pem = fixture["sm2_pem"].as_str().unwrap();
+        if public_only {
+            let key = if private_pem.contains("BEGIN EC PRIVATE KEY") {
+                sm2::SecretKey::from_sec1_pem(private_pem).unwrap()
+            } else {
+                sm2::SecretKey::from_pkcs8_pem(private_pem).unwrap()
+            };
+            file.write_all(
+                key.public_key()
+                    .to_public_key_pem(LineEnding::LF)?
+                    .as_bytes(),
+            )?;
+        } else {
+            file.write_all(private_pem.as_bytes())?;
+        }
+        Ok(key_file)
     }
 }
 impl Drop for SecretFile {
@@ -1398,16 +1411,18 @@ async fn hs256_and_sm2_profiles_match_go_across_families() -> Result<(), BoxErro
     let actor = fixture::account(&c, "authzdefer-profiles").await?;
     let result=std::panic::AssertUnwindSafe(async{
         let record=std::env::var_os("GOFREE_RECORD_GO_BINARY").is_some();
-        let key=SecretFile::sm2()?;let pem=std::fs::read_to_string(&key.0)?;
+        let key = SecretFile::sm2(false)?;
+        let public_key = SecretFile::sm2(true)?;
+        let pem = std::fs::read_to_string(&key.0)?;
         let mut cases=serde_json::Map::new();
         for profile in ["standard","hybrid","smx"]{
             let s3=common::fake_upstream(|_|async{hyper::Response::new(full(""))}).await;
             let go_extra=vec![("CRYPTO_ALGORITHM_PROFILE",profile.into()),("SM2_PRIVATE_KEY_FILE","/run/authzdefer-sm2.pem".into()),
                 ("--volume",format!("{}:/run/authzdefer-sm2.pem:ro",key.0.display()))];
             let go=common::go_oracle::start_named_with_env(&db,s3,"gofree-authzdefer-oracle",&go_extra).await?;
-            let native_extra=vec![("CRYPTO_ALGORITHM_PROFILE",profile.into()),("SM2_PRIVATE_KEY_FILE",key.0.to_string_lossy().into_owned())];
+            let native_extra=vec![("CRYPTO_ALGORITHM_PROFILE",profile.into()),("SM2_PUBLIC_KEY_FILE",public_key.0.to_string_lossy().into_owned())];
             let native=if record{None}else{Some(Process::start_with(&db,&native_extra).await?)};
-            let address=if let Some(go)=&go{common::gateway(go.address,"",RouteTable::proxy_all()).await}else{native.as_ref().unwrap().address};
+            let address=if let Some(go)=&go{common::gateway(go.address,"",RouteTable::default()).await}else{native.as_ref().unwrap().address};
             for alg in ["hs256","sm2"]{
                 let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs();
                 let mut claims=json!({"uid":9000000000i64,"acct":"guest","typ":"access","iss":"mailserver","aud":["mailserver-gateway"],"iat":now-10,"exp":now+600});
@@ -1464,7 +1479,7 @@ async fn jwks_down_matches_go_without_an_upstream() -> Result<(), BoxError> {
         Some(Process::start_with(&db, &extra).await?)
     };
     let address = if let Some(go) = &go {
-        common::gateway(go.address, "", RouteTable::proxy_all()).await
+        common::gateway(go.address, "", RouteTable::default()).await
     } else {
         native.as_ref().unwrap().address
     };
@@ -1581,7 +1596,9 @@ async fn assert_cold_denylist_boot_refusal(db: &Db, extra: &[(&str, String)]) {
         "expected exit status 1 on cold denylist boot refusal, got: {msg}"
     );
     assert!(
-        msg.contains("load initial session revocations: permission denied for table session_revocations"),
+        msg.contains(
+            "load initial session revocations: permission denied for table session_revocations"
+        ),
         "expected initial session_revocations permission error, got: {msg}"
     );
 }
@@ -1632,7 +1649,7 @@ async fn cold_denylist_with_cae_refuses_boot() -> Result<(), BoxError> {
             )
             .await?
             .expect("go oracle required when GOFREE_RECORD_GO_BINARY is set");
-            let address = common::gateway(go.address, "", RouteTable::proxy_all()).await;
+            let address = common::gateway(go.address, "", RouteTable::default()).await;
             let token = member_token(actor.user, false, &[], None);
             let mut cases = serde_json::Map::new();
             for (family, method, uri) in FAMILIES {
@@ -1772,7 +1789,7 @@ async fn csrf_ordering_and_origin_shapes_match_go() -> Result<(), BoxError> {
         let s3=common::fake_upstream(|_|async{hyper::Response::new(full(""))}).await;
         let go=common::go_oracle::start_named(&db,s3,None,"gofree-authzdefer-oracle").await?;
         let native=if record{None}else{Some(Process::start(&db).await?)};
-        let address=if let Some(go)=&go{common::gateway(go.address,"",RouteTable::proxy_all()).await}else{native.as_ref().unwrap().address};
+        let address=if let Some(go)=&go{common::gateway(go.address,"",RouteTable::default()).await}else{native.as_ref().unwrap().address};
         let expired=common::sign_test_es256(&json!({"uid":1,"typ":"access","iss":"mailserver","aud":["mailserver-gateway"],"iat":1,"exp":2}));
         let mut cases=serde_json::Map::new();
         for (family,_,uri) in FAMILIES{
@@ -1840,7 +1857,7 @@ async fn authority_read_failure_preserves_go_signed_permission_behavior() -> Res
             Some(Process::start(&db).await?)
         };
         let address = if let Some(go) = &go {
-            common::gateway(go.address, "", RouteTable::proxy_all()).await
+            common::gateway(go.address, "", RouteTable::default()).await
         } else {
             native.as_ref().unwrap().address
         };
@@ -1924,10 +1941,23 @@ async fn smx_requires_an_sm2_key_at_startup_as_go_does() -> Result<(), BoxError>
                 .ok_or("missing oracle error log")?,
         )?
     } else {
-        match Process::start_with(&db, &extra).await {
-            Err(e) => e.to_string(),
-            Ok(_) => panic!("native gateway served smx without an SM2 key"),
-        }
+        let mut auth = Command::new(env!("CARGO_BIN_EXE_setjoind"))
+            .env_clear()
+            .arg("--subsystems=auth")
+            .env(
+                "LISTEN_ADDR",
+                setjoin_conformance::ports::address().to_string(),
+            )
+            .env("DB_DSN", db.app_dsn())
+            .env("DB_DIRECT_DSN", db.app_dsn())
+            .env("DB_WORKER_DSN", db.worker_dsn())
+            .env("JWT_SECRET", SECRET)
+            .env("JWT_SIGNING_ALG", "ES256")
+            .env("CRYPTO_ALGORITHM_PROFILE", "smx")
+            .stderr(Stdio::piped())
+            .spawn_boot()?;
+        auth.expect_refusal("SM2_PRIVATE_KEY_FILE is required")
+            .await?
     };
     assert!(
         message.to_ascii_lowercase().contains("sm2"),
@@ -2024,12 +2054,11 @@ async fn oracle_gateway(upstream: std::net::SocketAddr) -> Result<std::net::Sock
     let uri: hyper::Uri = format!("http://{upstream}").parse()?;
     let gateway = Gateway::new(
         Config {
-            upstream: Some(uri.clone()),
             upstream_header_timeout: Duration::from_secs(10),
             trusted_proxies: TrustedProxies::parse("")?,
             edge_limit: None,
         },
-        RouteTable::proxy_all(),
+        RouteTable::default(),
     )?
     .with_rust_auth_upstream(uri)?;
     tokio::spawn(gateway.serve(listener));

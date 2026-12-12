@@ -122,14 +122,7 @@ async fn run_at(
         let s3=common::fake_upstream(|_| async {Response::new(common::full(""))}).await;
         let go=if record_address.is_none(){common::go_oracle::start_named(&db,s3,None,"gofree-rules1-http").await?}else{None};
         let recording=go.is_some()||record_address.is_some();
-        let mut inventory:Value=serde_json::from_str(include_str!("../../route-inventory.json"))?;
-        for r in inventory["routes"].as_array_mut().ok_or("routes")? {
-            if r["family"]=="F09" {
-                r["state"]=json!(if recording {"OFF"} else {"ON"});
-                r["upstream"]=json!(if recording {"go-mail"} else {"local-rust"});
-                r["oracle_commands"]=json!([""]);
-            }
-        }
+
         let no_tenant_filter = fault == Some("no-tenant-filter");
         let mut request_dsn = if no_tenant_filter {
             db.app
@@ -152,7 +145,7 @@ async fn run_at(
             let (dsn,task)=common::commit::commit_cut_proxy(if worker{&worker_dsn}else{&request_dsn},cut).await;
             if worker{worker_dsn=dsn}else{request_dsn=dsn};cut_task=Some(task);
         }
-        let gateway=Gateway::new(Config{upstream:record_address.or_else(||go.as_ref().map(|g|g.address)).map(|a|format!("http://{a}").parse()).transpose()?,trusted_proxies:TrustedProxies::parse("")?,upstream_header_timeout:setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,edge_limit:None},RouteTable::proxy_all().with(Probe{fault:fault.map(str::to_owned),inner:{ let __tx_app = common::patient_exec(&request_dsn,1)?.with_audit_keys("22".repeat(32),String::new()); let __tx_worker = common::patient_worker(&worker_dsn,1)?.with_audit_keys("22".repeat(32),String::new()); setjoin_admin_adapters::rules::RulesRoute { tx_factory: crate::common::tx_factory_with(&__tx_app, &__tx_worker),exec: __tx_app,worker: __tx_worker,keys:Arc::new(common::recovery_keys()),issuer:"mailserver".into()} }}))?.with_inventory(&inventory.to_string())?;
+        let gateway=Gateway::new(Config{trusted_proxies:TrustedProxies::parse("")?,upstream_header_timeout:setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,edge_limit:None},RouteTable::default().with(Probe{fault:fault.map(str::to_owned),inner:{ let __tx_app = common::patient_exec(&request_dsn,1)?.with_audit_keys("22".repeat(32),String::new()); let __tx_worker = common::patient_worker(&worker_dsn,1)?.with_audit_keys("22".repeat(32),String::new()); setjoin_admin_adapters::rules::RulesRoute { tx_factory: crate::common::tx_factory_with(&__tx_app, &__tx_worker),exec: __tx_app,worker: __tx_worker,keys:Arc::new(common::recovery_keys()),issuer:"mailserver".into()} }}))?;
         let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let address=listener.local_addr()?;
         let server=tokio::spawn(gateway.serve(listener));
@@ -199,7 +192,7 @@ async fn run_at(
         if !recording {
             let metrics=common::send(address,Request::get("/_gateway/metrics").body(common::full(""))?).await;
             let metrics=String::from_utf8(common::body_bytes(metrics).await.to_vec())?;
-            if !metrics.lines().any(|l|l=="setjoin_gateway_proxied_to_go_total 0")||!metrics.lines().any(|l|l=="setjoin_gateway_proxied_to_go_by_family_total{family=\"F09\"} 0"){return Err(format!("replay attempted Go: {metrics}").into());}
+            if !setjoin_conformance::active_metrics(&metrics){return Err(format!("invalid host metrics {metrics}").into());}
         }
         server.abort(); let _=server.await;
         let ids=vec![("MAILBOXID",a.mailbox,"<mailbox-actor>".into()),("MAILBOXID",b.mailbox,"<mailbox-other>".into()),("mailboxId",a.mailbox,"<mailbox-actor>".into()),("mailboxId",b.mailbox,"<mailbox-other>".into()),("mailbox_id",a.mailbox,"<mailbox-actor>".into()),("mailbox_id",b.mailbox,"<mailbox-other>".into()),("user_id",a.user,"<actor>".into()),("actor_id",a.user,"<actor>".into()),("userId",a.user,"<actor>".into()),("user_id",b.user,"<other>".into()),("userId",a.user,"<actor>".into()),("userId",b.user,"<other>".into())];

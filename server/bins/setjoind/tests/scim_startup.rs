@@ -1,9 +1,9 @@
 //! Bundled F02 SCIM admission through the executable: native when SCIM is enabled in
-//! the environment, and every kill switch (gateway off, slice OFF, SCIM disabled)
+
 //! returns the twelve routes to Go.
-use crate::common::boot::CommandBootExt;
-use crate::common::boot::Child;
 use crate::common;
+use crate::common::boot::Child;
+use crate::common::boot::CommandBootExt;
 use common::{body_bytes, full, send, BoxError};
 use hyper::{Request, Response};
 use setjoin_conformance::harness::Db;
@@ -38,7 +38,7 @@ const ROUTES: [(&str, &str); 12] = [
 ];
 
 #[tokio::test]
-async fn bundled_scim_is_native_and_every_kill_switch_forwards() -> Result<(), BoxError> {
+async fn bundled_scim_is_native_and_invalid_http_settings_are_refused() -> Result<(), BoxError> {
     let Some(db) = Db::for_case("scim-executable") else {
         return Ok(());
     };
@@ -64,7 +64,12 @@ async fn bundled_scim_is_native_and_every_kill_switch_forwards() -> Result<(), B
             .unwrap()
     })
     .await;
-    for mode in ["native", "scim-disabled", "all-go", "routes-off"] {
+    for mode in [
+        "native",
+        "scim-disabled",
+        "invalid-capacity",
+        "invalid-proxy",
+    ] {
         let socket = setjoin_conformance::ports::listener().await;
         let address = socket.local_addr()?;
         drop(socket);
@@ -76,23 +81,16 @@ async fn bundled_scim_is_native_and_every_kill_switch_forwards() -> Result<(), B
             )?;
         }
         let mut process = Process(
-            Command::new(env!("CARGO_BIN_EXE_setjoin-server"))
+            Command::new(env!("CARGO_BIN_EXE_setjoind"))
+                .arg("--subsystems=http")
                 .arg0(format!("gofree-dirsync3-gateway-{mode}"))
                 .env_clear()
                 .env("GATEWAY_LISTEN", address.to_string())
-                .env("GATEWAY_UPSTREAM", format!("http://{go}"))
-                .env("GATEWAY_AUTH_UPSTREAM", format!("http://{go}"))
-                .env(
-                    "GATEWAY_ENABLED",
-                    if mode == "all-go" { "false" } else { "true" },
-                )
-                .env(
-                    "GATEWAY_ROUTE_INVENTORY",
-                    if mode == "routes-off" {
-                        "retired.json"
-                    } else {
-                        ""
-                    },
+                .env("AUTHSERVER_URL", format!("http://{go}"))
+                .envs((mode == "invalid-capacity").then_some(("GATEWAY_MAX_CONNECTIONS", "0")))
+                .envs(
+                    (mode == "invalid-proxy")
+                        .then_some(("GATEWAY_TRUSTED_PROXIES", "127.0.0.1/33")),
                 )
                 .env(
                     "SCIM_ENABLED",
@@ -105,7 +103,7 @@ async fn bundled_scim_is_native_and_every_kill_switch_forwards() -> Result<(), B
                 .env("SCIM_RATE_LIMIT", "100000")
                 .env("DB_DSN", db.app_dsn())
                 .env("DB_WORKER_DSN", db.worker_dsn())
-                .env("DB_DIRECT_DSN", &db.dsn)
+                .env("DB_DIRECT_DSN", &db.direct)
                 .env("DB_ENCRYPTION_KEY", "22".repeat(32))
                 .env("JWT_SECRET", "blobs1-test-jwt-secret-for-recording")
                 .env(
@@ -115,24 +113,20 @@ async fn bundled_scim_is_native_and_every_kill_switch_forwards() -> Result<(), B
                 .env("CORE_RATE_LIMIT", "100000")
                 .env("ADMIN_RATE_LIMIT", "100000")
                 .stdout(Stdio::null())
-                .stderr(Stdio::null())
+                .stderr(Stdio::piped())
                 .spawn_boot()?,
         );
-        if matches!(mode, "all-go" | "routes-off") {
-            let mut exited = None;
-            for _ in 0..500 {
-                if let Some(status) = process.0.try_wait()? {
-                    exited = Some(status);
-                    break;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-            if !exited.is_some_and(|s| !s.success()) {
-                return Err(format!("gateway {mode} should have been rejected: {exited:?}").into());
-            }
-            drop(process);
+        if matches!(mode, "invalid-capacity" | "invalid-proxy") {
+            let diagnostic = if mode == "invalid-capacity" {
+                "GATEWAY_MAX_CONNECTIONS"
+            } else {
+                "invalid trusted proxy prefix"
+            };
+            process.0.expect_refusal(diagnostic).await?;
+            assert_eq!(go_count.load(Ordering::SeqCst), 0);
             continue;
         }
+        process.0.expect_ready().await?;
         let mut ready = false;
         for _ in 0..6000 {
             if tokio::net::TcpStream::connect(address).await.is_ok() {
@@ -149,7 +143,6 @@ async fn bundled_scim_is_native_and_every_kill_switch_forwards() -> Result<(), B
         }
         let before = go_count.load(Ordering::SeqCst);
         for (method, path) in ROUTES {
-            let native = matches!(mode, "native" | "scim-disabled");
             let response = send(
                 address,
                 Request::builder()
@@ -173,10 +166,12 @@ async fn bundled_scim_is_native_and_every_kill_switch_forwards() -> Result<(), B
                 .to_owned();
             let bytes = body_bytes(response).await;
             // Enabled: Go's SCIM 401. Disabled: the unregistered root-mux 404.
-            if mode == "scim-disabled" { assert_eq!(bytes, "404 page not found\n"); }
-            let expected = match mode { "native" => 401, "scim-disabled" => 404, _ => 218 };
+            if mode == "scim-disabled" {
+                assert_eq!(bytes, "404 page not found\n");
+            }
+            let expected = if mode == "scim-disabled" { 404 } else { 401 };
             let scim = content_type == "application/scim+json";
-            if status != expected || marker == native || scim != (mode == "native") {
+            if status != expected || marker || scim != (mode == "native") {
                 return Err(format!(
                     "{mode}: {method} {path}: {status} {content_type}, expected {expected}: {bytes:?}"
                 )
@@ -184,24 +179,11 @@ async fn bundled_scim_is_native_and_every_kill_switch_forwards() -> Result<(), B
             }
         }
         let forwarded = go_count.load(Ordering::SeqCst) - before;
-        let expected = if matches!(mode, "native" | "scim-disabled") { 0 } else { ROUTES.len() };
-        if forwarded != expected {
-            return Err(format!("wrong Go forwarding count in {mode}: {forwarded}").into());
-        }
+        assert_eq!(forwarded, 0, "unexpected auth forwarding in {mode}");
         let response = send(address, Request::get("/_gateway/metrics").body(full(""))?).await;
+        assert_eq!(response.status(), 200);
         let metrics = String::from_utf8(body_bytes(response).await.to_vec())?;
-        let wanted = match mode {
-            "native" | "scim-disabled" => Some(0),
-            "routes-off" => Some(ROUTES.len()),
-            _ => None,
-        };
-        if let Some(wanted) = wanted {
-            let line =
-                format!("setjoin_gateway_proxied_to_go_by_family_total{{family=\"F02\"}} {wanted}");
-            if !metrics.contains(&line) {
-                return Err(format!("{mode} counter: {metrics}").into());
-            }
-        }
+        assert!(setjoin_conformance::active_metrics(&metrics), "{metrics}");
         unsafe {
             libc::kill(process.0.id() as i32, libc::SIGTERM);
         }

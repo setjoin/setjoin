@@ -1,10 +1,5 @@
-//! #358 DELETE gate, gateway half: the real executable with zero Go upstreams configured.
-//! A Go hop is a rise in setjoin_gateway_proxied_to_go_total. Every (cell, shape)
-//! has a reviewed outcome, `Native(status)` or `Hop(owner)`, reviewed against
-//! caldav.rs:71-94, carddav.rs:58-81, drive_native.rs:96-128 (#355a native Basic
-//! auth + #355b Kerberos/Negotiate forwarding).
-//! Member bearer controls prove each route is served natively. A mismatch is a finding:
-//! never copy observed output into EXPECT. The guard pins the Hop cells.
+//! #358 DAV and Drive deletion matrix. A fake remote auth service counts
+//! any unexpected forwarding. Every cell checks both status and transport.
 use crate::common;
 use crate::common::boot::Child;
 use crate::common::boot::CommandBootExt;
@@ -15,9 +10,13 @@ use serde_json::json;
 use setjoin_conformance::{fixture, harness::Db};
 use std::collections::BTreeMap;
 use std::process::{Command, Stdio};
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc,
+};
 use std::time::Duration;
 
-const SECRET: &str = "delete-gate-gateway-jwt-secret-0123456789";
+const SECRET: &str = "delete-gate-native-token-secret-0123456789";
 const PASSWORD: &str = "Password1!";
 // SPNEGO cannot be minted without a KDC (#355 adds the fixture): a well-formed header shape.
 const NEGOTIATE: &str =
@@ -75,7 +74,7 @@ const DT_ON: &[&str] = &["device-trust"];
 /// Reviewed outcomes. Hop cells only shrink (guard: MATRIX_HOPS = 0 — absolute ban).
 /// `#355a` + `#355b` let DAV/Drive Basic & Negotiate pass through
 /// `PolicyGate` in all cells: Basic (app-password-only) and Negotiate
-/// (Kerberos/SPNEGO via libgssapi) are both rejected natively (`401`) with zero Go hops.
+/// (Kerberos/SPNEGO via libgssapi) are both rejected natively (`401`) without delegation.
 const EXPECT: &[(&[&str], &str, Outcome)] = &[
     (ALL, "caldav-basic", Native(401)),
     (ALL, "caldav-negotiate", Native(401)),
@@ -96,6 +95,7 @@ struct Process {
     child: Child,
     address: std::net::SocketAddr,
     log: std::path::PathBuf,
+    forwarded: Arc<AtomicUsize>,
 }
 impl Drop for Process {
     fn drop(&mut self) {
@@ -129,6 +129,13 @@ impl Process {
         let listener = setjoin_conformance::ports::listener().await;
         let address = listener.local_addr()?;
         drop(listener);
+        let forwarded = Arc::new(AtomicUsize::new(0));
+        let count = forwarded.clone();
+        let auth = common::fake_upstream(move |_| {
+            count.fetch_add(1, Ordering::SeqCst);
+            async { hyper::Response::new(full("unexpected delegated request")) }
+        })
+        .await;
         let jwks = common::fake_upstream(|_| async {
             hyper::Response::builder()
                 .header("content-type", "application/json")
@@ -140,20 +147,21 @@ impl Process {
         .await;
         let log =
             std::env::temp_dir().join(format!("gofree-delete-gate-gateway-{}.log", address.port()));
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_setjoin-server"));
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_setjoind"));
+        cmd.arg("--subsystems=http");
         cmd.arg0("gofree-delete-gate-gateway").env_clear();
         for (key, value) in [
             ("GATEWAY_LISTEN", address.to_string()),
             ("DB_DSN", db.app_dsn().into()),
             ("DB_WORKER_DSN", db.worker_dsn().to_owned()),
-            ("DB_OWNER_DSN", db.dsn.clone()),
             ("DB_DIRECT_DSN", db.direct.clone()),
             ("DB_ENCRYPTION_KEY", "22".repeat(32)),
             (
                 "AUTHSERVER_JWKS_URL",
                 format!("http://{jwks}/.well-known/jwks.json"),
             ),
-            ("JWT_SECRET", SECRET.into()),
+            ("AUTHSERVER_URL", format!("http://{auth}")),
+            ("DRIVE_NATIVE_TOKEN_SECRET", SECRET.into()),
             ("CORE_RATE_LIMIT", "100000".into()),
             ("ADMIN_RATE_LIMIT", "100000".into()),
             ("S3_ENDPOINT", "http://127.0.0.1:1".into()),
@@ -180,6 +188,7 @@ impl Process {
             child,
             address,
             log,
+            forwarded,
         };
         let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
         loop {
@@ -200,7 +209,7 @@ impl Process {
         }
     }
 }
-async fn go_hops(address: std::net::SocketAddr) -> Result<u64, BoxError> {
+async fn check_metrics(address: std::net::SocketAddr) -> Result<(), BoxError> {
     let r = send(
         address,
         Request::builder()
@@ -210,13 +219,10 @@ async fn go_hops(address: std::net::SocketAddr) -> Result<u64, BoxError> {
     )
     .await;
     let text = String::from_utf8(body_bytes(r).await.to_vec())?;
-    Ok(text
-        .lines()
-        .find_map(|l| l.strip_prefix("setjoin_gateway_proxied_to_go_total "))
-        .ok_or("proxied_to_go_total missing")?
-        .trim()
-        .parse()?)
+    assert!(setjoin_conformance::active_metrics(&text), "{text}");
+    Ok(())
 }
+
 /// Shaped like tests/drive_native_token.rs:344 (jti, fam, nbf, amr, acr).
 fn token(user: i64, email: &str, guest: bool) -> String {
     let now = std::time::SystemTime::now()
@@ -354,7 +360,8 @@ async fn gateway_matrix_matches_reviewed_outcomes() -> Result<(), BoxError> {
                     other => return Err(format!("unknown shape {other}").into()),
                 };
                 let want = expect[&(*cell, shape)];
-                let before = go_hops(process.address).await?;
+                check_metrics(process.address).await?;
+                let before = process.forwarded.load(Ordering::SeqCst);
                 let mut request = Request::builder()
                     .method(hyper::Method::from_bytes(method.as_bytes()).unwrap())
                     .uri(path)
@@ -369,14 +376,15 @@ async fn gateway_matrix_matches_reviewed_outcomes() -> Result<(), BoxError> {
                 let response = send(process.address, request.body(full(payload)).unwrap()).await;
                 let status = response.status().as_u16();
                 let raw = String::from_utf8_lossy(&body_bytes(response).await).into_owned();
-                let hops = go_hops(process.address).await? - before;
+                let hops = process.forwarded.load(Ordering::SeqCst) - before;
+                check_metrics(process.address).await?;
                 let ok = match want {
                     Hop(_) => hops == 1,
                     Native(code) => hops == 0 && status == code,
                 };
                 if !ok {
                     problems.push(format!(
-                        "cell {cell} shape {shape}: expected {want:?}, got status {status} with {hops} Go hop(s): {}",
+                        "cell {cell} shape {shape}: expected {want:?}, got status {status} with {hops} forwarded request(s): {}",
                         raw.chars().take(200).collect::<String>()
                     ));
                 }

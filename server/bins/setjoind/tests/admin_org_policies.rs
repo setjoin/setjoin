@@ -340,8 +340,8 @@ fault!(
 #[tokio::test]
 async fn wave7c_184_match_count_validation_and_deep_tree_order() -> Result<(), common::BoxError> {
     use hyper::{Method, Request};
-    use setjoin_conformance::{fixture, harness::Db};
     use setjoin_admin_adapters::admin_org_policies::AdminOrgPoliciesRoute;
+    use setjoin_conformance::{fixture, harness::Db};
     use setjoind::RouteTable;
     use std::sync::Arc;
 
@@ -398,7 +398,7 @@ async fn wave7c_184_match_count_validation_and_deep_tree_order() -> Result<(), c
         .with_audit_keys("22".repeat(32), String::new());
     let worker =
         common::patient_worker(&db.dsn, 4)?.with_audit_keys("22".repeat(32), String::new());
-    let routes = RouteTable::proxy_all().with(AdminOrgPoliciesRoute {
+    let routes = RouteTable::default().with(AdminOrgPoliciesRoute {
         tx_factory: crate::common::tx_factory_with(&exec, &Some(&worker)),
         exec,
         worker: Some(worker),

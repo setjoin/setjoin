@@ -3,8 +3,8 @@ use bytes::Bytes;
 use http_body_util::{BodyExt, Empty};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use serde_json::{json, Value};
-use setjoind::{Config, Gateway, RouteTable};
 use setjoin_http_adapters::TrustedProxies;
+use setjoind::{Config, Gateway, RouteTable};
 use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
@@ -287,12 +287,11 @@ async fn replay(work: &Work, a: &Value, c: &Value, aes: bool) -> Value {
     prepare(work, a);
     let gateway = Gateway::new(
         Config {
-            upstream: None,
             upstream_header_timeout: Duration::from_secs(5),
             trusted_proxies: TrustedProxies::default(),
             edge_limit: None,
         },
-        RouteTable::proxy_all(),
+        RouteTable::default(),
     )
     .unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

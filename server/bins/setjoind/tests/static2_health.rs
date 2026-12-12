@@ -5,8 +5,8 @@ use http_body_util::BodyExt;
 use hyper::{Request, Response};
 use serde_json::{json, Value};
 use setjoin_conformance::{fixture, golden, harness::Db};
-use setjoind::{Config, Gateway, RouteTable};
 use setjoin_http_adapters::TrustedProxies;
+use setjoind::{Config, Gateway, RouteTable};
 use std::{
     path::PathBuf,
     sync::{Arc, Mutex},
@@ -98,7 +98,7 @@ async fn observe(db: &Db, failed: &'static str, record: bool) -> Result<(), BoxE
         None
     };
     let table = if record {
-        RouteTable::proxy_all()
+        RouteTable::default()
     } else {
         let livekit = setjoin_http_adapters::meet_livekit::LiveKit::new(
             "static2-key",
@@ -110,9 +110,11 @@ async fn observe(db: &Db, failed: &'static str, record: bool) -> Result<(), BoxE
         .with_asr(&format!("http://{peer}"), "static2-asr");
         let probes: setjoin_static::health::Probes = Arc::new(move || {
             let livekit = livekit.clone();
-            Box::pin(async move { setjoin_admin_adapters::platform::any_probe_failed(&livekit).await })
+            Box::pin(
+                async move { setjoin_admin_adapters::platform::any_probe_failed(&livekit).await },
+            )
         });
-        RouteTable::proxy_all().with({
+        RouteTable::default().with({
             let __tx_app = common::patient_exec(db.app.as_deref().unwrap_or(&db.dsn), 2)?;
             setjoin_http_adapters::surface::SurfaceRoute {
                 tx_factory: crate::common::tx_factory_with(
@@ -132,10 +134,6 @@ async fn observe(db: &Db, failed: &'static str, record: bool) -> Result<(), BoxE
     };
     let gateway = Gateway::new(
         Config {
-            upstream: oracle
-                .as_ref()
-                .map(|g| format!("http://{}", g.address).parse())
-                .transpose()?,
             trusted_proxies: TrustedProxies::parse("")?,
             upstream_header_timeout: setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,
             edge_limit: None,
@@ -191,9 +189,7 @@ async fn observe(db: &Db, failed: &'static str, record: bool) -> Result<(), BoxE
     } else {
         let expected: Value = serde_json::from_slice(&std::fs::read(path)?)?;
         golden::compare(&expected["observation"], &observation)?;
-        assert!(metrics
-            .lines()
-            .any(|l| l == "setjoin_gateway_proxied_to_go_total 0"));
+        assert!(setjoin_conformance::active_metrics(&metrics));
         println!("GOLDEN-REPLAY: GET /health :: {failed}");
     }
     Ok(())
@@ -294,7 +290,9 @@ async fn shared_health_gate_shares_verdict_between_admin_and_public_295() -> Res
     let gate = Arc::new(
         setjoin_static::health::HealthGate::new(true).with_probes(Arc::new(move || {
             let probe_lk = probe_lk.clone();
-            Box::pin(async move { setjoin_admin_adapters::platform::any_probe_failed(&probe_lk).await })
+            Box::pin(
+                async move { setjoin_admin_adapters::platform::any_probe_failed(&probe_lk).await },
+            )
         })),
     );
     let exec = common::patient_exec(db.app.as_deref().unwrap_or(&db.dsn), 2)?;
@@ -321,12 +319,11 @@ async fn shared_health_gate_shares_verdict_between_admin_and_public_295() -> Res
     };
     let gateway = Gateway::new(
         Config {
-            upstream: None,
             trusted_proxies: TrustedProxies::parse("")?,
             upstream_header_timeout: setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,
             edge_limit: None,
         },
-        RouteTable::proxy_all().with(platform).with(surface),
+        RouteTable::default().with(platform).with(surface),
     )?;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;

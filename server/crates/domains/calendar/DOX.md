@@ -69,12 +69,12 @@ operation-ID generation fails, before starting a command.
   transaction. The fetch is SSRF-safe: a resolver that returns public addresses
   only, a literal-address check per hop, no proxy, every failure the one text
   `couldn't reach that URL`. Starts only with `RUST_WORKERS_ON=calendar-subscription-sync`
-  and `GO_WORKERS_OFF=calendar-subscription-sync`. Zones come from the host
+  with the workers subsystem selected. Zones come from the host
   zoneinfo through `tz-rs`, like Go without embedded tzdata. Divergence: no
   `Accept-Encoding: gzip` is sent.
 - The `booking-expiry` worker (`src/worker/booking_expiry.rs`) runs Go's one statement
   `SELECT booking_expire_due()` every ten minutes on the worker credential; it
-  starts only with `RUST_WORKERS_ON=booking-expiry` and `GO_WORKERS_OFF=booking-expiry`.
+  starts only with `RUST_WORKERS_ON=booking-expiry`.
 
 ## Contacts slice (`contacts`, #297)
 

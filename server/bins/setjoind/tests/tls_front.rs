@@ -4,19 +4,18 @@ use bytes::Bytes;
 use http_body_util::{BodyExt, Empty};
 use hyper::{Request, Version};
 use hyper_util::rt::{TokioExecutor, TokioIo};
-use setjoind::{Config, Gateway, RouteTable};
 use setjoin_http_adapters::TrustedProxies;
+use setjoind::{Config, Gateway, RouteTable};
 use std::time::Duration;
 
 fn gateway() -> Gateway {
     Gateway::new(
         Config {
-            upstream: None,
             upstream_header_timeout: Duration::from_secs(5),
             trusted_proxies: TrustedProxies::default(),
             edge_limit: None,
         },
-        RouteTable::proxy_all(),
+        RouteTable::default(),
     )
     .unwrap()
 }
@@ -228,12 +227,11 @@ async fn direct_tls_is_authoritative_and_http2_authority_is_preserved() {
     let files = TlsFixture::new("identity");
     let gateway = Gateway::new(
         Config {
-            upstream: None,
             upstream_header_timeout: Duration::from_secs(5),
             trusted_proxies: TrustedProxies::parse("127.0.0.1").unwrap(),
             edge_limit: None,
         },
-        RouteTable::proxy_all().with_catchall(IdentityProbe),
+        RouteTable::default().with_catchall(IdentityProbe),
     )
     .unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -532,12 +530,11 @@ async fn slow_h1_request_body_is_closed_on_public_tls_and_loopback() {
         let (stop, stopped) = tokio::sync::oneshot::channel();
         let gateway = Gateway::new(
             Config {
-                upstream: None,
                 upstream_header_timeout: Duration::from_secs(5),
                 trusted_proxies: TrustedProxies::default(),
                 edge_limit: None,
             },
-            RouteTable::proxy_all().with(ConsumeBody),
+            RouteTable::default().with(ConsumeBody),
         )
         .unwrap()
         .with_http_limits(short_limits())
@@ -609,12 +606,11 @@ async fn response_write_deadline_covers_pending_handlers_on_h1_h2_tls_and_loopba
             let (stop, stopped) = tokio::sync::oneshot::channel();
             let gateway = Gateway::new(
                 Config {
-                    upstream: None,
                     upstream_header_timeout: Duration::from_secs(5),
                     trusted_proxies: TrustedProxies::default(),
                     edge_limit: None,
                 },
-                RouteTable::proxy_all().with(PendingResponse),
+                RouteTable::default().with(PendingResponse),
             )
             .unwrap()
             .with_http_limits(short_limits())
@@ -830,12 +826,11 @@ async fn blocked_h1_response_keeps_write_budget_then_closes_even_after_body_was_
             };
             let gateway = Gateway::new(
                 Config {
-                    upstream: None,
                     upstream_header_timeout: Duration::from_secs(5),
                     trusted_proxies: TrustedProxies::default(),
                     edge_limit: None,
                 },
-                RouteTable::proxy_all().with(LargeResponse),
+                RouteTable::default().with(LargeResponse),
             )
             .unwrap()
             .with_http_limits(limits)
@@ -1004,12 +999,11 @@ async fn slow_h2_request_body_uses_total_read_budget_on_tls_and_loopback() {
         let (stop, stopped) = tokio::sync::oneshot::channel();
         let gateway = Gateway::new(
             Config {
-                upstream: None,
                 upstream_header_timeout: Duration::from_secs(5),
                 trusted_proxies: TrustedProxies::default(),
                 edge_limit: None,
             },
-            RouteTable::proxy_all().with(ConsumeBody),
+            RouteTable::default().with(ConsumeBody),
         )
         .unwrap()
         .with_http_limits(short_limits())
@@ -1126,12 +1120,11 @@ async fn blocked_h2_response_retains_write_deadline_through_flow_control() {
             };
             let gateway = Gateway::new(
                 Config {
-                    upstream: None,
                     upstream_header_timeout: Duration::from_secs(5),
                     trusted_proxies: TrustedProxies::default(),
                     edge_limit: None,
                 },
-                RouteTable::proxy_all().with(LargeResponse),
+                RouteTable::default().with(LargeResponse),
             )
             .unwrap()
             .with_http_limits(limits)
@@ -1288,12 +1281,11 @@ async fn gateway_https_negotiates_pqc_and_enforces_mtls_and_no_client_roots() {
 
     let gw = Gateway::new(
         Config {
-            upstream: None,
             upstream_header_timeout: Duration::from_secs(5),
             trusted_proxies: TrustedProxies::default(),
             edge_limit: None,
         },
-        RouteTable::proxy_all().with_catchall(PeerProbe),
+        RouteTable::default().with_catchall(PeerProbe),
     )
     .unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1395,9 +1387,7 @@ async fn gateway_https_negotiates_pqc_and_enforces_mtls_and_no_client_roots() {
     //    while allowing unauthenticated requests.
     let no_roots_verifier = {
         let _guard = EmptyNativeRoots::install(&files.0);
-        setjoind::tls_runtime::client_verifier(None)
-            .await
-            .unwrap()
+        setjoind::tls_runtime::client_verifier(None).await.unwrap()
     };
     let no_roots_frontend = setjoin_tls::Frontend::from_env_with_client_verifier(
         &|name| match name {

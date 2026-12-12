@@ -807,6 +807,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/chat/channels/{id}/changes": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** @description Page through visible changes in sequence order. A stale cursor requires a fresh channel snapshot. */
+        get: operations["ChatApi_changes"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/drive/acl-grants/{id}": {
         parameters: {
             query?: never;
@@ -2630,6 +2647,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/auth/oidc/op/complete": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** @description Submit the signed-in user's confirmation and continue at the authorization callback. The encoded form is limited to 8192 bytes. */
+        post: operations["AuthApi_completeOidcAuthorization"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/auth/password-policy": {
         parameters: {
             query?: never;
@@ -4252,6 +4286,12 @@ export interface components {
             /** Format: int64 */
             expires_in: number;
         };
+        "Auth.OidcCompletionForm": {
+            /** @description Pending authorization request ID, up to 256 UTF-8 bytes. */
+            id: string;
+            /** @description Token from the confirmation form, bound to this request and browser session. */
+            csrf: string;
+        };
         "Auth.PasskeyCredential": {
             id: string;
             device_name: string;
@@ -4395,6 +4435,31 @@ export interface components {
             type: string;
             response: components["schemas"]["Auth.WebAuthnAttestationPayload"];
             reauth_token?: string;
+        };
+        "Chat.ChannelChange": {
+            /** Format: int64 */
+            seq: number;
+            op: components["schemas"]["Chat.ChannelChangeKind"];
+            messageId: number | null;
+            /** @description Visible message projection. Absent when the message has been removed. */
+            message?: {
+                [key: string]: unknown;
+            };
+        };
+        /** @enum {string} */
+        "Chat.ChannelChangeKind": "created" | "updated" | "destroyed" | "pinned" | "unpinned" | "resync";
+        "Chat.ChannelChanges": {
+            /** Format: int64 */
+            channelId: number;
+            oldState: string;
+            newState: string;
+            hasMoreChanges: boolean;
+            changes: components["schemas"]["Chat.ChannelChange"][];
+            tombstoneFloorExceeded: boolean;
+        };
+        "Chat.ChannelResync": {
+            /** @enum {string} */
+            type: "cannotCalculateChanges";
         };
         /** @description Shared cursor pagination envelope metadata. */
         "Common.CursorPageMeta": {
@@ -10696,6 +10761,105 @@ export interface operations {
             };
             /** @description Server error */
             500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+        };
+    };
+    ChatApi_changes: {
+        parameters: {
+            query?: {
+                /** @description Last seen sequence, default zero. */
+                since?: number;
+                /** @description Page size, default 200. The server caps it at 1000. */
+                limit?: number;
+            };
+            header?: never;
+            path: {
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The request has succeeded. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Chat.ChannelChanges"];
+                };
+            };
+            /** @description The server could not understand the request due to invalid syntax. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Access is unauthorized. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Access is forbidden. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description The server cannot find the requested resource. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description The request conflicts with the current state of the server. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Chat.ChannelResync"];
+                };
+            };
+            /** @description Client error */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Service unavailable. */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -20543,6 +20707,92 @@ export interface operations {
             503: {
                 headers: {
                     "X-Operation-ID"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+        };
+    };
+    AuthApi_completeOidcAuthorization: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/x-www-form-urlencoded": components["schemas"]["Auth.OidcCompletionForm"];
+            };
+        };
+        responses: {
+            /** @description Redirection */
+            302: {
+                headers: {
+                    Location: string;
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The server could not understand the request due to invalid syntax. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Access is unauthorized. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Access is forbidden. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description The server cannot find the requested resource. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain": string;
+                };
+            };
+            /** @description Client error */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Service unavailable. */
+            503: {
+                headers: {
                     [name: string]: unknown;
                 };
                 content: {

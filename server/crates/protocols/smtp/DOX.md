@@ -247,8 +247,8 @@ Inbound `Server` gained `with_tls_files` (Go cipher/curve policy, backed by
 fallback, #559) and `with_flags` (greylisting, SPF/DKIM/DMARC/ARC and the delivery GUCs follow
 live `feature_toggles` per session). Plain :25 has no STARTTLS, as in Go.
 
-Gateway activation, GO_LISTENERS_OFF names (`smtp` covers :25 and the implicit-TLS
-socket, `submission` covers :587) and the installer/upgrade/rollback contract live in
+Host activation, socket names (`smtp` for port 25, `smtps` for implicit TLS,
+`submission` for port 587) and the installation and upgrade contract live in
 the gateway and mailserver DOX. STILL NOT QUALIFIED for default-ON: the enabled
 inbound pipeline's remaining link-protect and iMIP qualification is tracked
 in the inbound contract below. The original SMTP1 corpora retain their disabled

@@ -7,6 +7,7 @@ import "./modules/delivery.tsp";
 import "./modules/offline.tsp";
 import "./modules/admin.tsp";
 import "./modules/auth.tsp";
+import "./modules/chat.tsp";
 import "./modules/drive.tsp";
 import "./modules/sharing.tsp";
 import "./modules/agent.tsp";

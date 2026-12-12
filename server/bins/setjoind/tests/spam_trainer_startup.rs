@@ -1,4 +1,4 @@
-//! Executable handover and direct-LISTEN -> worker-credential write, with Go unset.
+//! Worker startup, readiness and shutdown for spam-trainer.
 use crate::common;
 use common::{boot::CommandBootExt, BoxError};
 use setjoin_conformance::{fixture, harness::Db};
@@ -8,8 +8,9 @@ use std::{
     time::Duration,
 };
 
-fn gateway(db: &Db, off: &str, direct: &str) -> Result<common::boot::Child, BoxError> {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_setjoin-server"));
+fn gateway(db: &Db, direct: &str) -> Result<common::boot::Child, BoxError> {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_setjoind"));
+    cmd.arg("--subsystems=workers");
     cmd.arg0("gofree-mailsec3b-gateway");
     cmd.env_clear().stdout(Stdio::null()).stderr(Stdio::piped());
     for (key, value) in [
@@ -21,7 +22,6 @@ fn gateway(db: &Db, off: &str, direct: &str) -> Result<common::boot::Child, BoxE
         ),
         ("DB_DIRECT_DSN", direct),
         ("RUST_WORKERS_ON", "spam-trainer"),
-        ("GO_WORKERS_OFF", off),
     ] {
         cmd.env(key, value);
     }
@@ -87,18 +87,18 @@ async fn train_one(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn starts_without_go_off() -> Result<(), BoxError> {
+async fn starts_with_explicit_selection() -> Result<(), BoxError> {
     let Some(db) = Db::for_case("spam-trainer-guard") else {
         return Ok(());
     };
-    let mut child = gateway(&db, "", &db.direct)?;
-    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let mut child = gateway(&db, &db.direct)?;
+    child.expect_ready().await?;
     let running = child.try_wait()?.is_none();
     unsafe {
         libc::kill(child.id() as i32, libc::SIGTERM);
     }
-    let _ = child.wait();
-    assert!(running, "spam-trainer must start without GO_WORKERS_OFF");
+    assert!(child.wait().expect("setjoind shutdown").success());
+    assert!(running, "spam-trainer must start");
     Ok(())
 }
 
@@ -134,7 +134,8 @@ async fn direct_notification_trains_on_worker_credential_and_shutdown_joins() ->
             "{}{separator}application_name=gofree-mailsec3b-trainer-listener",
             db.direct
         );
-        let mut child = gateway(&db, "spam-trainer", &direct)?;
+        let mut child = gateway(&db, &direct)?;
+        child.expect_ready().await?;
         let previous: i32 = listener_pid(&owner, &mut child, None::<i32>).await?;
         train_one(&owner, &mut child, a.user, a.two_labels).await?;
         let same_pid: Option<i32> = owner

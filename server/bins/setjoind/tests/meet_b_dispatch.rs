@@ -1,9 +1,6 @@
-//! Executable F13 sub-router-b registration: the lobby, webhook and room routes
-//! answer natively with Go out of the path, and both rollback switches return
-//! the unchanged request to Go. LiveKit is configured but unreachable: the
-//! native `join` answers Go's 502, which only the Rust handler can produce.
-use crate::common::boot::Child;
+//! Exercise the compiled routes and fail closed on invalid listener settings.
 use crate::common::boot::CommandBootExt;
+use crate::common::boot::{Child, HttpStartup};
 mod common;
 #[path = "common/meet_fixture.rs"]
 mod meet_fixture;
@@ -27,15 +24,15 @@ static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[tokio::test]
 async fn executable_serves_sub_router_b_without_go() -> Result<(), BoxError> {
-    run(false, false).await
+    run(HttpStartup::Native).await
 }
 #[tokio::test]
-async fn executable_global_kill_preserves_sub_router_b_requests() -> Result<(), BoxError> {
-    run(true, false).await
+async fn invalid_connection_capacity_refuses_startup() -> Result<(), BoxError> {
+    run(HttpStartup::BadCapacity).await
 }
 #[tokio::test]
-async fn executable_inventory_rollback_preserves_sub_router_b_requests() -> Result<(), BoxError> {
-    run(false, true).await
+async fn invalid_proxy_configuration_refuses_startup() -> Result<(), BoxError> {
+    run(HttpStartup::BadProxy).await
 }
 
 struct Owned(Child);
@@ -64,7 +61,7 @@ impl Drop for Owned {
 
 const PROBED: usize = 6;
 
-async fn run(kill: bool, rollback: bool) -> Result<(), BoxError> {
+async fn run(startup: HttpStartup) -> Result<(), BoxError> {
     use std::os::unix::process::CommandExt;
     let _serial = SERIAL.lock().await;
     let Some(db) = Db::for_case("meet3-executable") else {
@@ -119,16 +116,15 @@ async fn run(kill: bool, rollback: bool) -> Result<(), BoxError> {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../../test-results/gofree-meet3");
         std::fs::create_dir_all(&dir)?;
-        let log = std::fs::File::create(dir.join(format!(
-            "gofree-meet3-exec-{}-{kill}-{rollback}.log",
-            a.user
-        )))?;
-        let mut command = Command::new(env!("CARGO_BIN_EXE_setjoin-server"));
+        let log = std::fs::File::create(
+            dir.join(format!("gofree-meet3-exec-{}-{startup:?}.log", a.user)),
+        )?;
+        let mut command = Command::new(env!("CARGO_BIN_EXE_setjoind"));
+        command.arg("--subsystems=http");
         command.arg0("gofree-meet3-gateway").env_clear();
         for (key, value) in [
             ("GATEWAY_LISTEN", address.to_string()),
-            ("GATEWAY_ENABLED", (!kill).to_string()),
-            ("GATEWAY_AUTH_UPSTREAM", format!("http://{jwks}")),
+            ("AUTHSERVER_URL", format!("http://{go}")),
             ("DB_DSN", db.app_dsn().to_owned()),
             ("DB_WORKER_DSN", db.worker_dsn().to_owned()),
             ("DB_DIRECT_DSN", db.direct.clone()),
@@ -148,21 +144,8 @@ async fn run(kill: bool, rollback: bool) -> Result<(), BoxError> {
         ] {
             command.env(key, value);
         }
-        if kill || rollback {
-            command.env("GATEWAY_UPSTREAM", format!("http://{go}"));
-        }
-        let rollback_file = dir.join(format!("gofree-meet3-rollback-{}.json", a.user));
-        if rollback {
-            let mut inventory: Value = serde_json::from_str(setjoind::inventory::BUNDLED)?;
-            for row in inventory["routes"].as_array_mut().unwrap() {
-                if row["family"] == "F13" && row["slice"] == "sub-router-b" {
-                    row["state"] = "OFF".into();
-                    row["upstream"] = "go-mail".into();
-                }
-            }
-            std::fs::write(&rollback_file, inventory.to_string())?;
-            command.env("GATEWAY_ROUTE_INVENTORY", &rollback_file);
-        }
+        let invalid = startup.configure(&mut command);
+
         if let Ok(path) = std::env::var("LLVM_PROFILE_FILE") {
             command.env("LLVM_PROFILE_FILE", path);
         }
@@ -172,39 +155,29 @@ async fn run(kill: bool, rollback: bool) -> Result<(), BoxError> {
         let mut child = Owned(
             command
                 .stdout(Stdio::from(log.try_clone()?))
-                .stderr(Stdio::from(log))
+                .stderr(if invalid.is_some() {
+                    Stdio::piped()
+                } else {
+                    Stdio::from(log)
+                })
                 .spawn_boot()?,
         );
         ledger(&format!(
             "Started gofree-meet3-gateway PID {}",
             child.0.id()
         ))?;
-        if kill || rollback {
-            let mut exited = None;
-            for _ in 0..500 {
-                if let Some(status) = child.0.try_wait()? {
-                    exited = Some(status);
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-            if !exited.is_some_and(|s| !s.success()) {
-                return Err(format!(
-                    "gateway kill={kill} rollback={rollback} should have been rejected: {exited:?}"
-                )
-                .into());
-            }
+        if let Some(diagnostic) = invalid {
+            child.0.expect_refusal(diagnostic).await?;
             let pid = child.0.id();
             drop(child);
             ledger(&format!("Stopped/reaped gofree-meet3-gateway PID {pid}"))?;
-            if rollback && rollback_file.exists() {
-                std::fs::remove_file(&rollback_file)?;
-            }
+
             if hits.load(Ordering::SeqCst) != 0 {
-                return Err("unexpected Go request count".into());
+                return Err("unexpected auth forwarding".into());
             }
             return Ok::<_, BoxError>(());
         }
+        child.0.expect_ready().await?;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
         loop {
             if let Some(status) = child.0.try_wait()? {
@@ -310,44 +283,24 @@ async fn run(kill: bool, rollback: bool) -> Result<(), BoxError> {
                 expect,
             ));
         }
-        let forwarding = kill || rollback;
-        for (index, (uri, status, bytes, method, body, expect)) in seen.iter().enumerate() {
-            if forwarding {
-                if *status != 218 {
-                    return Err(format!("rollback {uri}: {status}").into());
-                }
-                let echoed: Value = serde_json::from_slice(bytes)?;
-                if echoed
-                    != json!({"method":method,"uri":uri,"body":body,"probe":index.to_string()})
-                {
-                    return Err(format!("changed rollback request: {echoed}").into());
-                }
-            } else if status != expect {
+
+        for (uri, status, bytes, _, _, expect) in &seen {
+            if status != expect {
                 return Err(
                     format!("native {uri}: {status} {}", String::from_utf8_lossy(bytes)).into(),
                 );
             }
         }
-        if !kill {
-            let response = common::send(
-                address,
-                Request::builder()
-                    .uri("/_gateway/metrics")
-                    .body(common::full(""))?,
-            )
-            .await;
-            let text = String::from_utf8(common::body_bytes(response).await.to_vec())?;
-            let n = if rollback { PROBED } else { 0 };
-            if !text.contains(&format!("setjoin_gateway_proxied_to_go_total {n}\n"))
-                || !text.contains(&format!(
-                    "setjoin_gateway_proxied_to_go_by_family_total{{family=\"F13\"}} {n}\n"
-                ))
-            {
-                return Err(format!("proxy counters: {text}").into());
-            }
-        }
-        if hits.load(Ordering::SeqCst) != if forwarding { PROBED } else { 0 } {
-            return Err("unexpected Go request count".into());
+        let response = common::send(
+            address,
+            Request::get("/_gateway/metrics").body(common::full(""))?,
+        )
+        .await;
+        assert_eq!(response.status(), 200);
+        let metrics = String::from_utf8(common::body_bytes(response).await.to_vec())?;
+        assert!(setjoin_conformance::active_metrics(&metrics), "{metrics}");
+        if hits.load(Ordering::SeqCst) != 0 {
+            return Err("unexpected auth forwarding".into());
         }
         let pid = child.0.id();
         drop(child);

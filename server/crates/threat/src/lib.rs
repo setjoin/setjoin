@@ -129,10 +129,6 @@ impl RuntimeTasks {
     }
 }
 
-/// Shared auth runtime tasks are opt-in via `RUST_WORKERS_ON=auth-runtime`.
-pub fn admit_runtime(rust_on: &str, _go_off: &str) -> Result<bool, String> {
-    Ok(rust_on.split(',').any(|v| v.trim() == "auth-runtime"))
-}
 impl RuntimeTasks {
     pub async fn run(&self) {
         self.run_until(std::future::pending()).await

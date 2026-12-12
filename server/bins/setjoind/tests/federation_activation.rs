@@ -32,14 +32,14 @@ async fn activated_gateway_refuses_retired_acme_socket_fail_closed() {
     let mut command = Command::new("bash");
     command
         .env_clear()
-        .env("GATEWAY_AUTH_UPSTREAM", "http://127.0.0.1:9")
+        .env("AUTHSERVER_URL", "http://127.0.0.1:9")
         .env("NOTIFY_SOCKET", &notify_path)
         .env("LISTEN_FDNAMES", "http:acme")
         .env("LISTEN_FDS", "2")
         .arg("-c")
-        .arg("export LISTEN_PID=$$; exec \"$1\"")
+        .arg("export LISTEN_PID=$$; exec \"$1\" --subsystems=http,protocols,workers")
         .arg("gofree-fed2-acme-refuse")
-        .arg(env!("CARGO_BIN_EXE_setjoin-server"))
+        .arg(env!("CARGO_BIN_EXE_setjoind"))
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
     unsafe {
@@ -68,7 +68,7 @@ async fn activated_gateway_refuses_retired_acme_socket_fail_closed() {
     .await
     .expect("gateway must refuse retired acme socket promptly")
     .expect("join")
-    .expect("spawn setjoin-server");
+    .expect("spawn setjoind");
 
     assert!(
         !output.status.success(),
@@ -139,17 +139,12 @@ fn assert_running(process: &mut Process, reason: &str) {
         panic!("{reason}: {status}; {stderr}");
     }
 }
-fn launch(
-    db: &setjoin_conformance::harness::Db,
-    off: &str,
-    worker: &str,
-) -> (Process, std::net::SocketAddr) {
-    let (process, federation, _) = launch_configured(db, off, worker, &db.direct, true, &db.dsn);
+fn launch(db: &setjoin_conformance::harness::Db, worker: &str) -> (Process, std::net::SocketAddr) {
+    let (process, federation, _) = launch_configured(db, worker, &db.direct, true, db.worker_dsn());
     (process, federation)
 }
 fn launch_configured(
     db: &setjoin_conformance::harness::Db,
-    off: &str,
     worker: &str,
     direct: &str,
     with_federation: bool,
@@ -165,12 +160,11 @@ fn launch_configured(
     let mut command = Command::new("bash");
     command
         .env_clear()
-        .env("GATEWAY_AUTH_UPSTREAM", "http://127.0.0.1:9")
+        .env("AUTHSERVER_URL", "http://127.0.0.1:9")
         .env("DB_DSN", db.app_dsn())
         .env("DB_WORKER_DSN", worker_dsn)
         .env("DB_DIRECT_DSN", direct)
         .env("WORM_MODE", "")
-        .env("GO_WORKERS_OFF", off)
         .env("RUST_WORKERS_ON", worker)
         .env("FEDERATION_LOCAL_DOMAIN", "zulu.test")
         .env("FEDERATION_CERT", oracle().join("certs/zulu.crt"))
@@ -185,9 +179,9 @@ fn launch_configured(
         )
         .env("LISTEN_FDS", count.to_string())
         .arg("-c")
-        .arg("export LISTEN_PID=$$; exec -a \"$2-gateway\" \"$1\"")
+        .arg("export LISTEN_PID=$$; exec -a \"$2-gateway\" \"$1\" --subsystems=http,protocols,workers")
         .arg("gofree-fed2-launcher")
-        .arg(env!("CARGO_BIN_EXE_setjoin-server"))
+        .arg(env!("CARGO_BIN_EXE_setjoind"))
         .arg(resource_prefix())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
@@ -237,7 +231,7 @@ async fn executable_uses_inherited_socket_for_recorded_delivery_and_graceful_shu
         .await
         .unwrap();
     owner.execute("INSERT INTO federation_allowlist(peer_domain,peer_anchor,enabled) VALUES('alpha.test',$1,true)",&[&anchor("alpha")]).await.unwrap();
-    let (mut process, address) = launch(&db, "federation-service", "");
+    let (mut process, address) = launch(&db, "");
     let ctx = CancellationToken::new();
     let outcome = std::panic::AssertUnwindSafe(async {
         let endpoint = PeerEndpoint {
@@ -334,18 +328,15 @@ async fn executable_uses_inherited_socket_for_recorded_delivery_and_graceful_shu
 }
 
 #[tokio::test]
-async fn executable_starts_federation_service_and_reaper_without_go_workers_off() {
+async fn executable_starts_federation_service_and_reaper_with_optional_reaper() {
     let _serial = SERIAL.lock().await;
     let Some(db) = setjoin_conformance::harness::Db::for_case("federation-startup-guards") else {
         return;
     };
-    for (off, worker) in [("", ""), ("", "federation-residue-reap")] {
-        let (mut child, _) = launch(&db, off, worker);
+    for worker in ["", "federation-residue-reap"] {
+        let (mut child, _) = launch(&db, worker);
         tokio::time::sleep(Duration::from_millis(1200)).await;
-        assert_running(
-            &mut child,
-            "federation service and reaper must start without GO_WORKERS_OFF",
-        );
+        assert_running(&mut child, "federation service and reaper must start");
         unsafe {
             libc::kill(child.0.id() as i32, libc::SIGTERM);
         }
@@ -358,8 +349,8 @@ use crate::common;
 async fn admitted_http_typing_crosses_native_peer_once_and_denies_foreign_users(
 ) -> Result<(), common::BoxError> {
     let _serial = SERIAL.lock().await;
-    use setjoind::{Config, Gateway, RouteTable};
     use setjoin_http_adapters::TrustedProxies;
+    use setjoind::{Config, Gateway, RouteTable};
     use std::sync::Arc;
     let Some(db) = setjoin_conformance::harness::Db::for_case("federation-http-typing") else {
         return Ok(());
@@ -403,7 +394,6 @@ async fn admitted_http_typing_crosses_native_peer_once_and_denies_foreign_users(
         "FEDERATION_KEY" => Some(key.to_str().unwrap().into()),
         "DB_WORKER_DSN" => Some(db.worker_dsn().into()),
         "DB_DIRECT_DSN" => Some(db.direct.clone()),
-        "GO_WORKERS_OFF" => Some("federation-service".into()),
         _ => None,
     };
     let runtime = setjoin_federation::runtime::Runtime::prepare(Some(listener), &get)?.unwrap();
@@ -422,12 +412,11 @@ async fn admitted_http_typing_crosses_native_peer_once_and_denies_foreign_users(
     };
     let gateway = Gateway::new(
         Config {
-            upstream: None,
             trusted_proxies: TrustedProxies::parse("")?,
             upstream_header_timeout: Duration::from_secs(10),
             edge_limit: None,
         },
-        RouteTable::proxy_all().with(adapter),
+        RouteTable::default().with(adapter),
     )?;
     let http = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let http_addr = http.local_addr()?;
@@ -551,17 +540,16 @@ async fn residue_worker_runs_without_peering_configuration_and_matches_go_effect
     let mut command = Command::new("bash");
     command
         .env_clear()
-        .env("GATEWAY_AUTH_UPSTREAM", "http://127.0.0.1:9")
+        .env("AUTHSERVER_URL", "http://127.0.0.1:9")
         .env("GATEWAY_LISTEN", "127.0.0.1:0")
-        .env("DB_DIRECT_DSN", db.app_dsn())
+        .env("DB_DIRECT_DSN", &db.direct)
         .env("DB_DSN", db.app_dsn())
         .env("DB_WORKER_DSN", db.worker_dsn())
         .env("RUST_WORKERS_ON", "federation-residue-reap")
-        .env("GO_WORKERS_OFF", "federation-residue-reap")
         .arg("-c")
-        .arg("exec -a \"$2-reaper\" \"$1\"")
+        .arg("exec -a \"$2-reaper\" \"$1\" --subsystems=workers")
         .arg("gofree-fed2-launcher")
-        .arg(env!("CARGO_BIN_EXE_setjoin-server"))
+        .arg(env!("CARGO_BIN_EXE_setjoind"))
         .arg(resource_prefix())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
@@ -628,11 +616,10 @@ async fn initial_notification_outage_serves_http_and_starts_dormant_federation_w
     };
     let (mut process, federation, http) = launch_configured(
         &db,
-        "federation-service",
         "",
         "postgres://nobody@127.0.0.1:9/none",
         true,
-        &db.dsn,
+        db.worker_dsn(),
     );
     assert_http_healthy(&mut process, http).await;
     // The feature is OFF until an authoritative post-LISTEN snapshot exists.
@@ -706,8 +693,7 @@ async fn missing_federation_socket_keeps_http_available_and_logs_the_disabled_le
     let Some(db) = setjoin_conformance::harness::Db::for_case("fed2-missing-socket") else {
         return;
     };
-    let (mut process, _, http) =
-        launch_configured(&db, "federation-service", "", &db.direct, false, &db.dsn);
+    let (mut process, _, http) = launch_configured(&db, "", &db.direct, false, db.worker_dsn());
     assert_http_healthy(&mut process, http).await;
     let stderr = stop_and_read_logs(&mut process);
     assert!(
@@ -747,18 +733,21 @@ async fn delayed_first_feature_snapshot_starts_outbound_reconcile_without_waitin
     let schema = format!("gofree_chat4_delayed_{}", std::process::id());
     let gate = 418_347_020_001i64;
     eprintln!("owned delayed-snapshot schema {schema}, advisory gate {gate}; assigned DB only");
-    owner.batch_execute(&format!("CREATE SCHEMA {schema}; CREATE VIEW {schema}.feature_toggles AS SELECT f.* FROM public.feature_toggles f CROSS JOIN pg_advisory_xact_lock({gate}) AS held")).await.unwrap();
+    owner.batch_execute(&format!("CREATE SCHEMA {schema}; CREATE VIEW {schema}.feature_toggles AS SELECT f.* FROM public.feature_toggles f CROSS JOIN pg_advisory_xact_lock({gate}) AS held; GRANT USAGE ON SCHEMA {schema} TO setjoin_worker; GRANT SELECT ON {schema}.feature_toggles TO setjoin_worker")).await.unwrap();
     owner
         .query_one("SELECT pg_advisory_lock($1)", &[&gate])
         .await
         .unwrap();
-    let separator = if db.dsn.contains('?') { '&' } else { '?' };
+    let separator = if db.worker_dsn().contains('?') {
+        '&'
+    } else {
+        '?'
+    };
     let worker_dsn = format!(
         "{}{separator}options=-csearch_path%3D{schema}%2Cpublic",
-        db.dsn
+        db.worker_dsn()
     );
-    let (mut process, _, http) =
-        launch_configured(&db, "federation-service", "", &db.direct, true, &worker_dsn);
+    let (mut process, _, http) = launch_configured(&db, "", &db.direct, true, &worker_dsn);
     use futures_util::FutureExt;
     let result = std::panic::AssertUnwindSafe(async {
         assert_http_healthy(&mut process, http).await;
@@ -825,17 +814,17 @@ async fn activated_db_gateway_refuses_unrefreshed_worm_environment() {
         (
             "http",
             None,
-            "systemd-activated gateway requires explicit WORM_MODE (empty when disabled) in gateway.env; run upgrade.sh refresh-gateway-env before activating",
+            "socket activation requires explicit WORM_MODE (empty when disabled)",
         ),
         (
             "federation",
             None,
-            "systemd-activated gateway requires explicit WORM_MODE (empty when disabled) in gateway.env; run upgrade.sh refresh-gateway-env before activating",
+            "socket activation requires explicit WORM_MODE (empty when disabled)",
         ),
         (
             "http",
             Some("compliance"),
-            "WORM_MODE is enabled in gateway settings, but no S3_*/MINIO_* storage settings were loaded; run upgrade.sh refresh-gateway-env before activating",
+            "WORM_MODE requires explicit S3_*/MINIO_* storage settings",
         ),
     ] {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -843,16 +832,16 @@ async fn activated_db_gateway_refuses_unrefreshed_worm_environment() {
         let mut command = Command::new("bash");
         command
             .env_clear()
-            .env("GATEWAY_AUTH_UPSTREAM", "http://127.0.0.1:9")
+            .env("AUTHSERVER_URL", "http://127.0.0.1:9")
             .env("DB_DSN", db.app_dsn())
             .env("DB_WORKER_DSN", db.worker_dsn())
-            .env("DB_DIRECT_DSN", db.app_dsn())
+            .env("DB_DIRECT_DSN", &db.direct)
             .env("LISTEN_FDNAMES", fdnames)
             .env("LISTEN_FDS", "1")
             .arg("-c")
-            .arg("export LISTEN_PID=$$; exec -a \"$2-gateway\" \"$1\"")
+            .arg("export LISTEN_PID=$$; exec -a \"$2-gateway\" \"$1\" --subsystems=http,protocols,workers")
             .arg("gofree-fed2-worm-guard")
-            .arg(env!("CARGO_BIN_EXE_setjoin-server"))
+            .arg(env!("CARGO_BIN_EXE_setjoind"))
             .arg(resource_prefix())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
@@ -882,7 +871,7 @@ async fn activated_db_gateway_refuses_unrefreshed_worm_environment() {
         .await
         .expect("gateway must refuse unrefreshed WORM environment at startup");
         assert!(
-            !status.success(),
+            status.code() == Some(1),
             "expected failure for fdnames={fdnames} worm_val={worm_val:?}"
         );
         use std::io::Read;

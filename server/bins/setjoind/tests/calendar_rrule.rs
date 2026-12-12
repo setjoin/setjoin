@@ -8,7 +8,11 @@ use futures_util::FutureExt;
 use hyper::Request;
 use serde_json::{json, Value};
 use setjoin_conformance::{fixture, harness::Db};
-use setjoin_http_adapters::{calendar::CalendarRoute, jmap::{JmapCommands, JmapRoute}, TrustedProxies};
+use setjoin_http_adapters::{
+    calendar::CalendarRoute,
+    jmap::{JmapCommands, JmapRoute},
+    TrustedProxies,
+};
 use setjoind::{Config, Gateway, RouteTable};
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -87,10 +91,9 @@ where
         kick: None,
     };
 
-    let routes = RouteTable::proxy_all().with(jmap_route).with(cal_route);
+    let routes = RouteTable::default().with(jmap_route).with(cal_route);
     let gateway = Gateway::new(
         Config {
-            upstream: None,
             trusted_proxies: TrustedProxies::parse("")?,
             upstream_header_timeout: setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,
             edge_limit: None,

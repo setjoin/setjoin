@@ -1,14 +1,13 @@
-//! #304: the executable takes `security-event-delivery` only once Go's copy is
-//! switched off, and with no production sink admitted (Go's posture) it stays
-//! inert: seeded outbox rows and their attempts are left untouched.
-use crate::common::boot::CommandBootExt;
+//! Worker startup, readiness and shutdown for secevents.
 use crate::common;
+use crate::common::boot::CommandBootExt;
 use common::BoxError;
 use setjoin_conformance::harness::Db;
 use std::process::{Command, Stdio};
 
-fn gateway(db: &Db, rust_on: &str, go_off: &str) -> std::io::Result<crate::common::boot::Child> {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_setjoin-server"));
+fn gateway(db: &Db, rust_on: &str) -> std::io::Result<crate::common::boot::Child> {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_setjoind"));
+    command.arg("--subsystems=workers");
     command
         .env_clear()
         .stdout(Stdio::null())
@@ -19,9 +18,8 @@ fn gateway(db: &Db, rust_on: &str, go_off: &str) -> std::io::Result<crate::commo
         // Use the restricted app role so boot cannot borrow worker authority.
         ("DB_DSN", db.app_dsn()),
         ("DB_WORKER_DSN", db.worker_dsn()),
-        ("DB_DIRECT_DSN", db.dsn.as_str()),
+        ("DB_DIRECT_DSN", db.direct.as_str()),
         ("RUST_WORKERS_ON", rust_on),
-        ("GO_WORKERS_OFF", go_off),
     ] {
         command.env(k, v);
     }
@@ -32,23 +30,20 @@ fn stop(child: &mut crate::common::boot::Child) {
     unsafe {
         libc::kill(child.id() as i32, libc::SIGTERM);
     }
-    let _ = child.wait();
+    assert!(child.wait().expect("setjoind shutdown").success());
 }
 
 #[tokio::test]
-async fn starts_without_go_off() -> Result<(), BoxError> {
+async fn starts_with_explicit_selection() -> Result<(), BoxError> {
     let Some(db) = Db::for_case("secevents-startup") else {
         return Ok(());
     };
-    let mut child = gateway(&db, "security-event-delivery", "")?;
-    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+    let mut child = gateway(&db, "security-event-delivery")?;
+    child.expect_ready().await?;
     let running = child.try_wait()?.is_none();
     stop(&mut child);
-    assert!(
-        running,
-        "security-event-delivery must start without GO_WORKERS_OFF"
-    );
-    println!("GOLDEN-REPLAY: worker security-event-delivery :: starts-without-go-off");
+    assert!(running, "security-event-delivery must start");
+    println!("GOLDEN-REPLAY: worker security-event-delivery :: starts-with-explicit-selection");
     Ok(())
 }
 
@@ -71,7 +66,8 @@ async fn nil_sink_leaves_the_outbox_untouched() -> Result<(), BoxError> {
         .await?;
     let snapshot = "SELECT string_agg(concat_ws('|',payload->>'label',status,attempts,claim_generation,coalesce(last_error,'-')), ';' ORDER BY id) FROM security_event_outbox";
     let before: String = owner.query_one(snapshot, &[]).await?.get(0);
-    let mut child = gateway(&db, "security-event-delivery", "security-event-delivery")?;
+    let mut child = gateway(&db, " security-event-delivery ")?;
+    child.expect_ready().await?;
     tokio::time::sleep(std::time::Duration::from_millis(4500)).await;
     let running = child.try_wait()?.is_none();
     stop(&mut child);

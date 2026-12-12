@@ -330,7 +330,7 @@ calls `rust_identity_recovery_budget` under the shared account row lock: begin
 and verify share thirty attempts per fixed fifteen-minute window. Refusal does
 not extend the window; only its first occurrence writes the independent audit.
 The request pool never acquires worker-only accessor privileges. These are
-request effects, with no new background worker or GO_WORKERS_OFF entry.
+request effects and require no new background worker.
 
 `recovery::ResetProof` is constructed only after committed factor acceptance;
 its claims retain the request's credential email and the existing five-minute
@@ -434,9 +434,9 @@ revocation and end-session, including their front-door aliases.
 `federation-rp` (#340) owns OIDC login/callback/link and the mixed front-door
 `/auth/oidc/` subtree; a more specific completion registration selects the OP.
 `federation-saml` (#341) owns SAML metadata/login/ACS/link and the shared
-identity-link list/delete at its closing audit. Unported shapes retain these
-named owners. `scripts/dev/test-identity-federation-slices.py` verifies the complete
-public inventory; the inventory guard checks the source-derived assignments.
+identity-link list/delete. The `route_ownership` module of `setjoind`'s
+`suite_misc` checks all 39 federation registrations on the public and auth
+listeners, including GET and POST completion.
 
 OIDC OP profile and key custody (#339): [OIDC.md](OIDC.md).
 

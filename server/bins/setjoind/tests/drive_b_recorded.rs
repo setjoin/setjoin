@@ -28,8 +28,8 @@ use futures_util::FutureExt;
 use hyper::{Request, Response};
 use serde_json::{json, Value};
 use setjoin_conformance::harness::Db;
-use setjoind::{Config, Gateway, RouteTable};
 use setjoin_http_adapters::TrustedProxies;
+use setjoind::{Config, Gateway, RouteTable};
 
 #[tokio::test]
 async fn activity_success() -> Result<(), BoxError> {
@@ -1655,8 +1655,8 @@ async fn run_variant(
             store:Some(std::sync::Arc::new(setjoin_worker_adapters::recovery_worker::S3Store::new(&format!("http://{endpoint}"),"mailblobs","test-access","test-secret")?)),
             keys:std::sync::Arc::new(common::recovery_keys()),issuer:"mailserver".into()
         } };
-        let routes=if recording {RouteTable::proxy_all()} else if mutant{RouteTable::proxy_all().with(ChangedStatus(adapter))}else{RouteTable::proxy_all().with(adapter)};
-        let gateway=Gateway::new(Config{upstream:oracle.as_ref().map(|o|format!("http://{}",o.address).parse()).transpose()?,trusted_proxies:TrustedProxies::parse("")?,upstream_header_timeout:setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,edge_limit:None},routes)?;
+        let routes=if recording {RouteTable::default()} else if mutant{RouteTable::default().with(ChangedStatus(adapter))}else{RouteTable::default().with(adapter)};
+        let gateway=Gateway::new(Config{trusted_proxies:TrustedProxies::parse("")?,upstream_header_timeout:setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,edge_limit:None},routes)?;
         let gateway=gateway;
         let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await?;let addr=listener.local_addr()?;
         let task=tokio::spawn(gateway.serve(listener));
@@ -1680,7 +1680,7 @@ async fn run_variant(
         let mut observation=json!({"request":{"method":method,"path":canonical},"response":response,"before":before.normalized_rows()?,"effects":rows,"audit":rows["drive_audit"],"notify":notify});
         if let Some(mut pages)=pages{for page in &mut pages{effects.normalize_response(&mut page["body"],path.strip_prefix("/api").unwrap().split('?').next().unwrap(),canonical)?;}observation["pages"]=json!(pages);}
         if let Some(mut first)=first{effects.normalize_response(&mut first["body"],path.strip_prefix("/api").unwrap().split('?').next().unwrap(),canonical)?;observation["first"]=first;}
-        if !recording{let metrics=common::send(addr,Request::builder().uri("/_gateway/metrics").body(common::full(""))?).await;let metrics=String::from_utf8(common::body_bytes(metrics).await.to_vec())?;if !metrics.contains("setjoin_gateway_proxied_to_go_total 0\n")||!metrics.contains("setjoin_gateway_proxied_to_go_by_family_total{family=\"F14\"} 0\n"){return Err("unexpected Go proxy traffic".into())}}
+        if !recording{let metrics=common::send(addr,Request::builder().uri("/_gateway/metrics").body(common::full(""))?).await;let metrics=String::from_utf8(common::body_bytes(metrics).await.to_vec())?;if !setjoin_conformance::active_metrics(&metrics){return Err("invalid host metrics".into())}}
         task.abort();let _=task.await;
         if !mutant&&case=="success"&&status!=status_success {return Err(format!("{route}-{case}: expected status {status_success}, got {status}").into())}
         let golden=std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../tests/conformance/drive-b/goldens/{route}-{case}-v5.json"));
@@ -1839,7 +1839,9 @@ async fn capture(
 struct ChangedStatus<K: setjoin_authz::token::KeySource + 'static>(
     setjoin_http_adapters::drive::DriveRoute<K>,
 );
-impl<K: setjoin_authz::token::KeySource + 'static> setjoin_http_adapters::Intercept for ChangedStatus<K> {
+impl<K: setjoin_authz::token::KeySource + 'static> setjoin_http_adapters::Intercept
+    for ChangedStatus<K>
+{
     fn matches(&self, r: &Request<setjoin_http_adapters::Body>) -> bool {
         self.0.matches(r)
     }

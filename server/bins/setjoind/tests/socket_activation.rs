@@ -71,7 +71,7 @@ async fn sigterm_during_schedule_registration_cannot_start_the_host() {
             ("DB_DSN", &app),
             ("DB_DIRECT_DSN", &app),
             ("DB_WORKER_DSN", &worker),
-            ("DB_OWNER_DSN", &owner),
+            ("WORM_MODE", ""),
             ("CONFIG_PATH", config.to_str().unwrap()),
             ("NOTIFY_SOCKET", notify_path.to_str().unwrap()),
             ("JWT_SECRET", JWT_SECRET),
@@ -126,7 +126,7 @@ async fn failed_http_bind_preserves_the_activated_auth_queue_for_restart() {
     use std::io::{Read, Write};
     use tokio::io::{AsyncBufReadExt, BufReader};
 
-    let owner = common::test_db_dsn();
+    common::test_db_dsn();
     let app = common::app_db_dsn();
     let worker = common::worker_db_dsn();
     let tmp = tempfile::tempdir().unwrap();
@@ -154,7 +154,7 @@ async fn failed_http_bind_preserves_the_activated_auth_queue_for_restart() {
                 ("DB_DSN", &app),
                 ("DB_DIRECT_DSN", &app),
                 ("DB_WORKER_DSN", &worker),
-                ("DB_OWNER_DSN", &owner),
+                ("WORM_MODE", ""),
                 ("CONFIG_PATH", config.to_str().unwrap()),
                 ("NOTIFY_SOCKET", notify_path.to_str().unwrap()),
                 ("GATEWAY_LISTEN", http),
@@ -220,7 +220,6 @@ async fn failed_http_bind_preserves_the_activated_auth_queue_for_restart() {
 
 #[tokio::test]
 async fn socket_activation_http_and_auth_slots_emit_ready_and_stopping() {
-    let owner_dsn = common::test_db_dsn();
     let app_dsn = common::app_db_dsn();
     let worker_dsn = common::worker_db_dsn();
 
@@ -241,7 +240,7 @@ async fn socket_activation_http_and_auth_slots_emit_ready_and_stopping() {
             &[
                 ("DB_DSN", &app_dsn),
                 ("DB_WORKER_DSN", &worker_dsn),
-                ("DB_OWNER_DSN", &owner_dsn),
+                ("WORM_MODE", ""),
                 ("DB_DIRECT_DSN", &app_dsn),
                 ("CONFIG_PATH", cfg_str),
                 ("NOTIFY_SOCKET", notify_str),
@@ -293,7 +292,7 @@ async fn socket_activation_http_and_auth_slots_emit_ready_and_stopping() {
             &[
                 ("DB_DSN", &app_dsn),
                 ("DB_WORKER_DSN", &worker_dsn),
-                ("DB_OWNER_DSN", &owner_dsn),
+                ("WORM_MODE", ""),
                 ("DB_DIRECT_DSN", &app_dsn),
                 ("CONFIG_PATH", cfg_str),
                 ("NOTIFY_SOCKET", notify_str),
@@ -332,7 +331,6 @@ async fn socket_activation_http_and_auth_slots_emit_ready_and_stopping() {
 
 #[test]
 fn socket_activation_refuses_unexpected_and_unknown_fd_slots() {
-    let owner_dsn = common::test_db_dsn();
     let app_dsn = common::app_db_dsn();
     let worker_dsn = common::worker_db_dsn();
 
@@ -350,7 +348,7 @@ fn socket_activation_refuses_unexpected_and_unknown_fd_slots() {
             &[
                 ("DB_DSN", &app_dsn),
                 ("DB_WORKER_DSN", &worker_dsn),
-                ("DB_OWNER_DSN", &owner_dsn),
+                ("WORM_MODE", ""),
                 ("DB_DIRECT_DSN", &app_dsn),
                 ("NOTIFY_SOCKET", notify_str),
             ],
@@ -391,7 +389,7 @@ fn socket_activation_refuses_unexpected_and_unknown_fd_slots() {
             &[
                 ("DB_DSN", &app_dsn),
                 ("DB_WORKER_DSN", &worker_dsn),
-                ("DB_OWNER_DSN", &owner_dsn),
+                ("WORM_MODE", ""),
                 ("DB_DIRECT_DSN", &app_dsn),
                 ("NOTIFY_SOCKET", notify_str),
                 ("JWT_SECRET", JWT_SECRET),

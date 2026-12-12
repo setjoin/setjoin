@@ -13,12 +13,12 @@ use futures_util::FutureExt;
 use hyper::{Method, Request, StatusCode};
 use serde_json::Value;
 use setjoin_conformance::{fixture, harness::Db};
+use setjoin_http_adapters::TrustedProxies;
 use setjoin_worker_adapters::supervisor::schedule::{
     wave2_maintenance_tasks, ScheduleRunner, ScheduleRunnerConfig,
 };
-use setjoind::{Config, Gateway, RouteTable};
-use setjoin_http_adapters::TrustedProxies;
 use setjoin_workqueue::ScheduleStore;
+use setjoind::{Config, Gateway, RouteTable};
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use tokio::net::TcpListener;
@@ -93,12 +93,11 @@ async fn chat_changes_http_delta_resync_tombstone_and_schedule_registration() ->
     };
     let gateway = Gateway::new(
         Config {
-            upstream: None,
             trusted_proxies: TrustedProxies::parse("")?,
             upstream_header_timeout: setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,
             edge_limit: None,
         },
-        RouteTable::proxy_all().with(adapter),
+        RouteTable::default().with(adapter),
     )?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;

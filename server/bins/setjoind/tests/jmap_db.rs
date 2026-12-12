@@ -142,7 +142,7 @@ async fn env_with_denylist(
             issuer: "mailserver".into(),
         }
     }));
-    let mut routes = RouteTable::proxy_all().with(route);
+    let mut routes = RouteTable::default().with(route);
     let gate = Arc::new(
         setjoin_authz::policy_gate::PolicyGate::from_tx_factory(
             setjoin_authz::principals::TxFactory::without_listener(exec.clone(), Some(worker.admin_pool())),
@@ -446,7 +446,7 @@ db_case!(
         let gateway = common::gateway(
             upstream,
             "",
-            RouteTable::proxy_all().with(AuthContextProbe {
+            RouteTable::default().with(AuthContextProbe {
                 fallback: common::replay_client(upstream),
                 exec: e.exec.clone(),
                 keys,
@@ -509,7 +509,7 @@ db_case!(shared_auth_context_tracks_live_role_revocation, |e| {
     let gateway = common::gateway(
         upstream,
         "",
-        RouteTable::proxy_all().with(AuthContextProbe {
+        RouteTable::default().with(AuthContextProbe {
             fallback: common::replay_client(upstream),
             exec: e.exec.clone(),
             keys,
@@ -573,7 +573,7 @@ db_case!(live_roles_honor_expiry_and_jit_activation, |e| {
     let gateway = common::gateway(
         upstream,
         "",
-        RouteTable::proxy_all().with(AuthContextProbe {
+        RouteTable::default().with(AuthContextProbe {
             fallback: common::replay_client(upstream),
             exec: e.exec.clone(),
             keys,
@@ -863,7 +863,7 @@ db_case!(unconfigured_legacy_keys_forward_whole_requests, |e| {
             issuer: "mailserver".into(),
         }
     }));
-    let gateway = common::gateway(upstream, "", RouteTable::proxy_all().with(route)).await;
+    let gateway = common::gateway(upstream, "", RouteTable::default().with(route)).await;
     // Go-minted, Go-verified tokens, not ES256 signatures with a changed alg.
     let vectors: Value =
         serde_json::from_str(include_str!("golden/go-unsupported-tokens.json")).unwrap();
@@ -957,7 +957,7 @@ db_case!(recorded_go_auth_responses_survive_deferral, |e| {
             issuer: "mailserver".into(),
         }
     }));
-    let gateway = common::gateway(upstream, "", RouteTable::proxy_all().with(route)).await;
+    let gateway = common::gateway(upstream, "", RouteTable::default().with(route)).await;
     e.owner.query_typed(
         "INSERT INTO session_revocations (user_id, scope, jti, not_before, reason, expires_at) \
          VALUES ($1, 'jti', $2, now(), 'golden', now()+interval '1 hour')",
@@ -1207,7 +1207,7 @@ db_case!(
         .await;
         let gw = common::gateway_limited(
             upstream,
-            RouteTable::proxy_all(),
+            RouteTable::default(),
             EdgeLimit::for_front_door(Limiter::new(0, 60)),
         )
         .await;
@@ -1744,7 +1744,7 @@ async fn jmap_route_admit_http_enforces_denylist_directly() -> Result<(), BoxErr
                 }));
                 let gw = common::gateway_limited(
                     upstream,
-                    RouteTable::proxy_all().with(route),
+                    RouteTable::default().with(route),
                     EdgeLimit::for_front_door(Limiter::new(600, 60)),
                 ).await;
                 let req = Request::builder()

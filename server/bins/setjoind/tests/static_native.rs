@@ -3,8 +3,8 @@
 use crate::common;
 use common::BoxError;
 use hyper::{Request, Response};
-use setjoind::{Config, Gateway, RouteTable};
 use setjoin_http_adapters::TrustedProxies;
+use setjoind::{Config, Gateway, RouteTable};
 use std::sync::{Arc, Mutex};
 
 fn config(
@@ -62,13 +62,13 @@ async fn call(
     };
     let gateway = Gateway::new(
         Config {
-            upstream: Some(format!("http://{go}").parse()?),
             trusted_proxies: TrustedProxies::parse("")?,
             upstream_header_timeout: setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,
             edge_limit: None,
         },
-        RouteTable::proxy_all().with(surface),
+        RouteTable::default().with(surface),
     )?;
+    let gateway = crate::common::with_auth_probe(gateway, Some(go));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;
     let task = tokio::spawn(gateway.serve(listener));
@@ -167,39 +167,17 @@ async fn metrics_fail_closed_without_a_token_and_never_reach_go() -> Result<(), 
 /// Every entry this slice turned ON returns to Go through both rollback
 /// switches, with the request intact, and the proxy counters see it by family.
 #[tokio::test]
-async fn both_kill_switches_return_every_route_to_go() -> Result<(), BoxError> {
-    use serde_json::Value;
-    let bundled: Value = serde_json::from_str(include_str!("../route-inventory.json"))?;
-    let mut slice = Vec::new();
-    for row in bundled["routes"].as_array().unwrap() {
-        let on = row["state"] == "ON" && row["listener"] == "gateway";
-        let ours = matches!(row["family"].as_str(), Some("F20" | "F22"))
-            || row["path"] == "/chat/messages/{id}/translate";
-        // The `/` and `/api/` catch-alls belong to the catch-all slice (#416), which
-        // owns their kill-switch coverage in `catchall_startup`.
-        let catch_all = row["path"] == "/" || row["path"] == "/api/";
-        // Post-Go rust-native routes have no Go predecessor to roll back to.
-        let rust_native = row.get("origin").and_then(Value::as_str) == Some("rust-native");
-        if on && ours && !catch_all && !rust_native {
-            slice.push(row.clone());
-        }
-    }
-    assert_eq!(slice.len(), 26, "the slice's ON entries");
-    for mode in ["inventory", "global"] {
-        let mut inventory = bundled.clone();
-        if mode == "inventory" {
-            for row in inventory["routes"].as_array_mut().unwrap() {
-                if slice
-                    .iter()
-                    .any(|s| s["method"] == row["method"] && s["path"] == row["path"])
-                {
-                    row["state"] = "OFF".into();
-                    row["upstream"] = "go-mail".into();
-                    row.as_object_mut().unwrap().remove("oracle_commands");
-                    row.as_object_mut().unwrap().remove("oracle_mutators");
-                }
-            }
-        }
+async fn every_static_route_stays_local_and_invalid_auth_is_refused() -> Result<(), BoxError> {
+    use setjoin_edge_contract::routes::{edge_routes, Scope, Target};
+    let slice = edge_routes()
+        .filter(|route| {
+            (route.scope == Scope::Outer && matches!(route.family, 20 | 22))
+                || route.path == "/chat/messages/{id}/translate"
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(slice.len(), 26, "static and assist registrations");
+    assert!(slice.iter().all(|route| route.target == Target::LocalRust));
+    for mode in ["invalid-auth", "native"] {
         let seen = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
         let counted = seen.clone();
         let go = common::fake_upstream(move |request| {
@@ -244,34 +222,28 @@ async fn both_kill_switches_return_every_route_to_go() -> Result<(), BoxError> {
         };
         let gateway = Gateway::new(
             Config {
-                upstream: Some(format!("http://{go}").parse()?),
                 trusted_proxies: TrustedProxies::parse("")?,
                 upstream_header_timeout: setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,
                 edge_limit: None,
             },
-            RouteTable::proxy_all().with(surface).with(assist),
+            RouteTable::default().with(surface).with(assist),
         )?;
-        let gateway = if mode == "inventory" {
-            assert!(
-                gateway.with_inventory(&inventory.to_string()).is_err(),
-                "OFF/go-mail F20/F22 inventory must be rejected"
-            );
+        if mode == "invalid-auth" {
+            assert!(gateway
+                .with_rust_auth_upstream(format!("http://{go}/health").parse()?)
+                .is_err());
             assert!(seen.lock().unwrap().is_empty());
             continue;
-        } else {
-            gateway
-                .with_inventory(&inventory.to_string())?
-                .with_enabled(false)
-        };
+        }
+        let gateway = gateway.with_rust_auth_upstream(format!("http://{go}").parse()?)?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
         let task = tokio::spawn(gateway.serve(listener));
         let check = async {
             for row in &slice {
-                let template = row["path"].as_str().unwrap();
-                let mounted = row["family"] == "F20"
-                    || template == "/telemetry"
-                    || template.starts_with("/chat/");
+                let template = row.path;
+                let mounted =
+                    row.family == 20 || template == "/telemetry" || template.starts_with("/chat/");
                 let mut path = template
                     .replace("{platform}", "linux-x86_64")
                     .replace("{asset}", "x.deb")
@@ -279,7 +251,7 @@ async fn both_kill_switches_return_every_route_to_go() -> Result<(), BoxError> {
                 if mounted {
                     path = format!("/api{path}");
                 }
-                let method = row["method"].as_str().unwrap();
+                let method = row.method;
                 let response = common::send(
                     address,
                     Request::builder()
@@ -299,13 +271,7 @@ async fn both_kill_switches_return_every_route_to_go() -> Result<(), BoxError> {
             )
             .await;
             let metrics = String::from_utf8(common::body_bytes(response).await.to_vec())?;
-            for line in [
-                "setjoin_gateway_proxied_to_go_total 0",
-                "setjoin_gateway_proxied_to_go_by_family_total{family=\"F20\"} 0",
-                "setjoin_gateway_proxied_to_go_by_family_total{family=\"F22\"} 0",
-            ] {
-                assert!(metrics.lines().any(|l| l == line), "{line}\n{metrics}");
-            }
+            assert!(setjoin_conformance::active_metrics(&metrics), "{metrics}");
             assert!(seen.lock().unwrap().is_empty(), "{mode}");
             Ok::<_, BoxError>(())
         }

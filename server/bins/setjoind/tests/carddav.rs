@@ -414,9 +414,11 @@ mod basic_tests {
     use futures_util::FutureExt;
     use hyper::{Request, Response};
     use setjoin_conformance::{fixture, harness::Db};
-    use setjoin_http_adapters::{carddav::CardDavRoute, dav_auth::DavBasicAuth, Intercept, TrustedProxies};
-    use setjoind::{Config, Gateway, RouteTable};
+    use setjoin_http_adapters::{
+        carddav::CardDavRoute, dav_auth::DavBasicAuth, Intercept, TrustedProxies,
+    };
     use setjoin_threat::{ConnectionMeta, ThreatAction, ThreatGate};
+    use setjoind::{Config, Gateway, RouteTable};
     use sha2::{Digest, Sha256};
     use std::sync::{
         atomic::{AtomicUsize, Ordering},
@@ -574,20 +576,18 @@ mod basic_tests {
         upstream: Option<std::net::SocketAddr>,
         route: CardDavRoute<setjoin_authz::jwks::Jwks>,
     ) -> Result<(std::net::SocketAddr, tokio::task::JoinHandle<()>), BoxError> {
-        let table = RouteTable::proxy_all()
+        let table = RouteTable::default()
             .with(route)
             .with_catchall(setjoin_http_adapters::catchall::CatchallRoute::new());
         let gateway = Gateway::new(
             Config {
-                upstream: upstream
-                    .map(|a| format!("http://{a}").parse())
-                    .transpose()?,
                 trusted_proxies: TrustedProxies::parse("")?,
                 upstream_header_timeout: setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,
                 edge_limit: None,
             },
             table,
         )?;
+        let gateway = crate::common::with_auth_probe(gateway, upstream);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
         let task = tokio::spawn(gateway.serve(listener));
@@ -682,7 +682,7 @@ mod basic_tests {
                 .await
                 .to_vec(),
             )?;
-            assert!(metrics.lines().any(|l| l == "setjoin_gateway_proxied_to_go_total 0"));
+            assert!(setjoin_conformance::active_metrics(&metrics));
             server.abort();
             let _ = server.await;
             Ok(())

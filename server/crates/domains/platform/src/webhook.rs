@@ -13,8 +13,7 @@
 //! non-public addresses at dial time (the guard that also defeats DNS rebinding) and
 //! never follows redirects.
 //!
-//! The workers are cross-tenant and use the worker credential only. They are not
-//! process-local: Go's copy must be off (`GO_WORKERS_OFF`) before Rust runs one.
+//! The workers are cross-tenant and use the worker credential only.
 use crate::webhook_secret::sign;
 use serde::Deserialize;
 use serde_json::{value::RawValue, Value};

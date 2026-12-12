@@ -6,7 +6,7 @@
 //! native-RLS flip) with the deployment audit keys set per session, as Go's
 //! `workerPool`; every state change is a reducer or one of Go's own statements.
 //! `tick` is the unit the oracle drives (one Go `Run` iteration); `run_until` adds
-//! Go's timing. Go's copy must be off first (`GO_WORKERS_OFF=<name>`, #259).
+//! the polling interval.
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use setjoin_pg::{Param, Row, StatementFailure, Type, WorkerPool, WorkerTx};
@@ -1240,7 +1240,6 @@ fn is_uuid(text: &str) -> bool {
         })
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1261,7 +1260,10 @@ mod tests {
         assert!(bulk.reclaim().await.is_err());
         assert!(bulk.process_job_by_id(1).await.is_err());
         assert!(bulk.process_once().await.is_err());
-        assert!(bulk.process_once_bounded(Duration::from_millis(20)).await.is_err());
+        assert!(bulk
+            .process_once_bounded(Duration::from_millis(20))
+            .await
+            .is_err());
         let _ = bulk.tick().await;
 
         let eap = EapJobs::new(fast.clone());

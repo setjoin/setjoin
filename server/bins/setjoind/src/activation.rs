@@ -4,7 +4,7 @@
 //! The server takes ownership only of listening TCP stream sockets systemd
 //! passes to it. One unnamed descriptor is the HTTP front door. With names
 //! (`FileDescriptorName=`), `http` (plus systemd's default unit names
-//! `setjoind` / `setjoin-server` / `setjoind`), `https`, `auth`, `imap`,
+//! `setjoind` / `setjoind.socket`), `https`, `auth`, `imap`,
 //! `imaps`, `federation`, `smtp`, `smtps`, and `submission` are
 //! mapped explicitly; any unknown descriptor name (including the retired `acme`
 //! socket unit, #560) or duplicate slot is refused fail-closed.
@@ -120,10 +120,8 @@ pub enum Slot {
 /// Map descriptor count and `LISTEN_FDNAMES` to one slot per descriptor.
 ///
 /// Wildcard fallback is strictly restricted to single-FD unnamed activation.
-/// Known systemd default unit names (`setjoind`, `setjoin-server`,
-/// `setjoind`, and their `.socket` forms) map to [`Slot::Http`]; `auth` /
-/// `setjoin-auth` map to [`Slot::Auth`]; any unknown name (e.g. `"authh"`) is
-/// refused fail-closed.
+/// Only the current service's default unit names map to the HTTP listener.
+/// Explicit names must identify a supported slot.
 pub fn plan(count: usize, names: Option<&str>) -> Result<Vec<Slot>, String> {
     if count == 0 || count > MAX_LISTEN_FDS {
         return Err(format!(
@@ -145,15 +143,9 @@ pub fn plan(count: usize, names: Option<&str>) -> Result<Vec<Slot>, String> {
     let mut slots = Vec::with_capacity(count);
     for name in names {
         let slot = match name {
-            "http"
-            | "setjoin-gateway"
-            | "setjoin-gateway.socket"
-            | "setjoin-server"
-            | "setjoin-server.socket"
-            | "setjoind"
-            | "setjoind.socket" => Slot::Http,
+            "http" | "setjoind" | "setjoind.socket" => Slot::Http,
             "https" => Slot::Https,
-            "auth" | "setjoin-auth" | "setjoin-auth.socket" => Slot::Auth,
+            "auth" => Slot::Auth,
             "imap" => Slot::Imap,
             "imaps" => Slot::Imaps,
             "acme" => {
@@ -288,6 +280,11 @@ pub struct CapturedActivation {
 }
 
 impl CapturedActivation {
+    /// True after systemd has transferred at least one validated listener.
+    pub(crate) fn is_active(&self) -> bool {
+        !self.listeners.is_empty()
+    }
+
     /// Refuse any inherited listener whose owning subsystem is disabled.
     /// Dropping `self` on error closes every inherited FD with zero `accept()`
     /// calls.
@@ -511,10 +508,12 @@ mod tests {
     #[test]
     fn names_select_all_nine_slots_and_default_unit_names_map_to_http() {
         assert_eq!(
-            plan(3, Some("setjoin-gateway:imap:imaps")).unwrap(),
+            plan(3, Some("http:imap:imaps")).unwrap(),
             vec![Slot::Http, Slot::Imap, Slot::Imaps]
         );
-        assert_eq!(plan(1, Some("setjoin-server")).unwrap(), vec![Slot::Http]);
+        for retired in ["setjoin-server", "setjoin-gateway", "setjoin-auth"] {
+            assert!(plan(1, Some(retired)).is_err(), "{retired}");
+        }
         assert_eq!(plan(1, Some("setjoind")).unwrap(), vec![Slot::Http]);
         assert_eq!(plan(1, Some("imaps")).unwrap(), vec![Slot::Imaps]);
         assert_eq!(plan(1, Some("auth")).unwrap(), vec![Slot::Auth]);

@@ -1,11 +1,11 @@
 //! HR creation at HTTP + committed rows/audit/notification seams.
 use super::{body_bytes, full, send, BoxError};
 use serde_json::{json, Value};
-use setjoin_conformance::{fixture, golden, harness::Db};
 use setjoin_admin_adapters::approvals::ApprovalsRoute;
-use setjoind::{Config, Gateway, RouteTable};
+use setjoin_conformance::{fixture, golden, harness::Db};
 use setjoin_http_adapters::TrustedProxies;
 use setjoin_pg::{AppPool, WorkerPool};
+use setjoind::{Config, Gateway, RouteTable};
 use std::sync::Arc;
 pub async fn run(kind: &str) -> Result<(), BoxError> {
     probe(kind, false).await
@@ -64,8 +64,8 @@ pub async fn probe(kind: &str, mutant: bool) -> Result<(), BoxError> {
   let worker_exec=WorkerPool::from_dsn(&db.dsn,4).map_err(|e|e.0)?.with_audit_keys("22".repeat(32),String::new());
   let tx_factory=super::tx_factory(&exec,Some(&worker_exec));
   let route=ApprovalsRoute{exec,worker_exec,keys:Arc::new(super::recovery_keys()),issuer:"mailserver".into(),secret:b"blobs1-test-jwt-secret-for-recording".to_vec(),tx_factory};
-  let mut inventory:Value=serde_json::from_str(include_str!("../../route-inventory.json"))?;for r in inventory["routes"].as_array_mut().ok_or("routes")?{if r["family"]=="F10"{r["state"]=json!(if recording{"OFF"}else{"ON"});r["upstream"]=json!(if recording{"go-mail"}else{"local-rust"});r["oracle_commands"]=json!([""]);}}
-  let g=Gateway::new(Config{upstream:oracle.as_ref().map(|o|format!("http://{}",o.address).parse()).transpose()?,trusted_proxies:TrustedProxies::parse("")?,upstream_header_timeout:setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,edge_limit:None},RouteTable::proxy_all().with(super::approval_probe::Probe{inner:route,changed_status:mutant}))?.with_inventory(&inventory.to_string())?;
+
+  let g=Gateway::new(Config{trusted_proxies:TrustedProxies::parse("")?,upstream_header_timeout:setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,edge_limit:None},RouteTable::default().with(super::approval_probe::Probe{inner:route,changed_status:mutant}))?;
   let socket=tokio::net::TcpListener::bind("127.0.0.1:0").await?;let addr=socket.local_addr()?;let server=tokio::spawn(g.serve(socket));
   if kind=="repeat" {
    let response=send(addr,hyper::Request::post("/api/me/approvals/hr").header("host","mail.test").header("origin","http://mail.test").header("authorization",format!("Bearer {}",super::recovery_token(caller.user))).header("x-request-id","gofree-appr1-oracle").body(full(body.clone()))?).await;let status=response.status();let data=body_bytes(response).await;if status!=201{return Err(format!("initial HR submission {status}: {data:?}").into())}

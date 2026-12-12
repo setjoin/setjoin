@@ -142,11 +142,11 @@ async fn admin_switches_list_and_update_cover_registry() -> Result<(), common::B
     use http_body_util::BodyExt;
     use hyper::Request;
     use serde_json::Value;
-    use setjoin_conformance::{fixture, harness::Db};
     use setjoin_admin_adapters::platform::PlatformRoute;
-    use setjoind::{Config, Gateway, RouteTable};
+    use setjoin_conformance::{fixture, harness::Db};
     use setjoin_http_adapters::TrustedProxies;
     use setjoin_pg::{AppPool, WorkerPool};
+    use setjoind::{Config, Gateway, RouteTable};
     use std::sync::Arc;
 
     let _serial = platform_oracle::SERIAL.lock().await;
@@ -202,12 +202,11 @@ async fn admin_switches_list_and_update_cover_registry() -> Result<(), common::B
         let s3 = common::fake_upstream(|_| async { hyper::Response::new(common::full("")) }).await;
         let gateway = Gateway::new(
             Config {
-                upstream: Some(format!("http://{s3}").parse()?),
                 trusted_proxies: TrustedProxies::parse("")?,
                 upstream_header_timeout: setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,
                 edge_limit: None,
             },
-            RouteTable::proxy_all().with(route),
+            RouteTable::default().with(route),
         )?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;

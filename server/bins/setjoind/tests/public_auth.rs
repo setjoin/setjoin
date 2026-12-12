@@ -22,7 +22,6 @@ async fn public_listener_keeps_private_auth_routes_off_both_transports() {
         let base = format!("http://{auth}");
         let gateway = Gateway::new(
             Config {
-                upstream: None,
                 trusted_proxies: TrustedProxies::parse("").unwrap(),
                 upstream_header_timeout: setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,
                 edge_limit: Some(edge(600)),

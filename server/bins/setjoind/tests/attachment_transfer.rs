@@ -4,7 +4,10 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use hyper::{Request, Response};
 use serde_json::{json, Value};
 use setjoin_conformance::{fixture, harness::Db};
-use setjoin_http_adapters::{attachment::{AttachmentCommands, AttachmentRoute}, TrustedProxies};
+use setjoin_http_adapters::{
+    attachment::{AttachmentCommands, AttachmentRoute},
+    TrustedProxies,
+};
 use setjoin_worker_adapters::recovery_worker::S3Store;
 use setjoind::{Config, Gateway, RouteTable};
 use sha2::{Digest, Sha256};
@@ -96,7 +99,7 @@ async fn run_case(case: &str, mutant: bool) -> Result<(), common::BoxError> {
  }else{common::go_oracle::start(&db,endpoint).await?};let recording=oracle.is_some();
  let shared_store=Arc::new(S3Store::new(&format!("http://{endpoint}"),"mailblobs","test-access","test-secret")?);
  let route=AttachmentRoute(Arc::new(AttachmentCommands{exec:setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn),4).map_err(|e|e.0)?,worker_exec:setjoin_pg::WorkerPool::from_dsn(&db.dsn,4).map_err(|e|e.0)?,issuer:"mailserver".into(),secret:if case=="gate-allow-previous"{b"rotated-attachment-secret-for-recording".to_vec()}else{b"blobs1-test-jwt-secret-for-recording".to_vec()},previous_secret:(case=="gate-allow-previous").then(||b"blobs1-test-jwt-secret-for-recording".to_vec()),store:shared_store.clone()}));
- let mut inv:Value=serde_json::from_str(include_str!("../route-inventory.json"))?;let entry=inv["routes"].as_array_mut().unwrap().iter_mut().find(|r|r["path"]=="/mail-attachment/{sha256}").unwrap();entry["state"]=json!("ON");entry["upstream"]=json!("local-rust");
+ crate::common::assert_native_route(16, "GET", "/mail-attachment/{sha256}");
  let secret = b"blobs1-test-jwt-secret-for-recording".to_vec();
  let rotated = case == "gate-allow-previous";
  let current = if rotated { b"rotated-attachment-secret-for-recording".to_vec() } else { secret.clone() };
@@ -108,11 +111,11 @@ async fn run_case(case: &str, mutant: bool) -> Result<(), common::BoxError> {
  let (stop, shutdown) = tokio::sync::watch::channel(false);
  let runtime = setjoin_authz::policy_runtime::PolicyRuntime::build(policy_config, Arc::new(common::recovery_keys()), None, shutdown).await?;
  let rt_adapter = setjoin_http_adapters::http_gate::PolicyGateHttpAdapter::from_runtime(runtime, stop);
- let table=if recording {RouteTable::proxy_all()} else if mutant {RouteTable::proxy_all().with(ChangedStatus(route)).with_policy_gate(rt_adapter)} else if skip_gate {RouteTable::proxy_all().with(route)} else {RouteTable::proxy_all().with(route).with_policy_gate(rt_adapter)};
+ let table=if recording {RouteTable::default()} else if mutant {RouteTable::default().with(ChangedStatus(route)).with_policy_gate(rt_adapter)} else if skip_gate {RouteTable::default().with(route)} else {RouteTable::default().with(route).with_policy_gate(rt_adapter)};
  let table=if recording {table}else{table.with(setjoin_http_adapters::blobs::BlobRoute(Arc::new({ let __tx_app = setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn),4).map_err(|e|e.0)?; let __tx_worker = setjoin_pg::WorkerPool::from_dsn(&db.dsn,4).map_err(|e|e.0)?; setjoin_http_adapters::blobs::BlobCommands { tx_factory: crate::common::tx_factory_with(&__tx_app, &__tx_worker),
    exec: __tx_app,worker_exec: __tx_worker,keys:common::recovery_keys(),issuer:"mailserver".into(),store:shared_store,
  } })))};
- let g=Gateway::new(Config{upstream:oracle.as_ref().map(|o|format!("http://{}",o.address).parse()).transpose()?,trusted_proxies:TrustedProxies::parse("")?,upstream_header_timeout:setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,edge_limit:None},table)?.with_inventory(&inv.to_string())?;
+ let g=Gateway::new(Config{trusted_proxies:TrustedProxies::parse("")?,upstream_header_timeout:setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,edge_limit:None},table)?;
  let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await?;let address=listener.local_addr()?;let server=tokio::spawn(g.serve(listener));
  let audit_start:i64=owner.query_one("SELECT COALESCE(max(id),0) FROM admin_audit_log",&[]).await?.get(0);
  if case=="warm-then-attachment"{
@@ -139,7 +142,7 @@ async fn run_case(case: &str, mutant: bool) -> Result<(), common::BoxError> {
    String::from_utf8(common::body_bytes(response).await.to_vec())?
  }else{String::new()};
  server.abort();let _=server.await;
- if !recording && !metrics.lines().any(|l|l=="setjoin_gateway_proxied_to_go_total 0") {return Err(format!("attachment replay forwarded: {metrics}").into());}
+ if !recording && !setjoin_conformance::active_metrics(&metrics) {return Err(format!("invalid host metrics {metrics}").into());}
  if gated {
    let audit:i64=owner.query_one("SELECT count(*) FROM admin_audit_log WHERE id>$1",&[&audit_start]).await?.get(0);
    if audit!=0 {return Err(format!("unexpected gate audit rows: {audit}").into());}

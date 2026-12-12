@@ -2,7 +2,10 @@
 use crate::common;
 use hyper::{Request, Response};
 use setjoin_conformance::{fixture, harness::Db};
-use setjoin_http_adapters::{recovery::{RecoveryCommands, RecoveryRoute}, TrustedProxies};
+use setjoin_http_adapters::{
+    recovery::{RecoveryCommands, RecoveryRoute},
+    TrustedProxies,
+};
 use setjoind::{Config, Gateway, RouteTable};
 use std::sync::Arc;
 
@@ -30,7 +33,9 @@ async fn fork_request_uses_gos_last_case_insensitive_field_value() -> Result<(),
 }
 
 struct ChangedStatus<K: setjoin_authz::token::KeySource + 'static>(RecoveryRoute<K>);
-impl<K: setjoin_authz::token::KeySource + 'static> setjoin_http_adapters::Intercept for ChangedStatus<K> {
+impl<K: setjoin_authz::token::KeySource + 'static> setjoin_http_adapters::Intercept
+    for ChangedStatus<K>
+{
     fn matches(&self, r: &Request<setjoin_http_adapters::Body>) -> bool {
         self.0.matches(r)
     }
@@ -88,14 +93,11 @@ async fn run_case(case: &str, mutant: bool) -> Result<(), common::BoxError> {
             keys:common::recovery_keys(),issuer:"mailserver".into(),denylist:Some(denylist),control_plane_ready:true,
             store:Some(Arc::new(setjoin_worker_adapters::recovery_worker::S3Store::new(&format!("http://{endpoint}"),"mailblobs","test-access","test-secret")?)),
         } }));
-        let mut inventory:serde_json::Value=serde_json::from_str(include_str!("../route-inventory.json"))?;
-        let entry=inventory["routes"].as_array_mut().unwrap().iter_mut().find(|e|e["method"]=="POST" && e["path"]=="/recovery/artifacts/{id}/fork-consent").unwrap();
-        entry["state"]="ON".into();entry["upstream"]="local-rust".into();
-        let routes=if recording {RouteTable::proxy_all()} else if mutant {RouteTable::proxy_all().with(ChangedStatus(route))} else {RouteTable::proxy_all().with(route)};
+        crate::common::assert_native_route(16, "POST", "/recovery/artifacts/{id}/fork-consent");
+        let routes=if recording {RouteTable::default()} else if mutant {RouteTable::default().with(ChangedStatus(route))} else {RouteTable::default().with(route)};
         let gateway=Gateway::new(Config {
-            upstream:oracle.as_ref().map(|o|format!("http://{}",o.address).parse()).transpose()?,
             trusted_proxies:TrustedProxies::parse("")?,upstream_header_timeout:setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,edge_limit:None,
-        },routes)?.with_inventory(&inventory.to_string())?;
+        },routes)?;
         let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await?;let address=listener.local_addr()?;
         let server=tokio::spawn(gateway.serve(listener));
         let caller=if case=="foreign" {foreign.user} else {account.user};

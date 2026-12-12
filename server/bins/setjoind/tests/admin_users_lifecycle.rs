@@ -168,8 +168,8 @@ fault!(secure_no_notify_mutant, "secure", "success", "no-notify");
 async fn wave7c_177_nul_password_csv_canonical_and_app_password_db_error(
 ) -> Result<(), common::BoxError> {
     use hyper::{Method, Request};
-    use setjoin_conformance::{fixture, harness::Db};
     use setjoin_admin_adapters::admin_users_lifecycle::AdminUsersLifecycleRoute;
+    use setjoin_conformance::{fixture, harness::Db};
     use setjoind::RouteTable;
     use std::sync::Arc;
 
@@ -217,7 +217,7 @@ async fn wave7c_177_nul_password_csv_canonical_and_app_password_db_error(
         setjoin_pg::WorkerPool::from_dsn(&db.dsn, 4)?,
         None,
     );
-    let routes = RouteTable::proxy_all().with(AdminUsersLifecycleRoute {
+    let routes = RouteTable::default().with(AdminUsersLifecycleRoute {
         tx_factory: crate::common::tx_factory_with(&exec, &worker),
         exec,
         worker,

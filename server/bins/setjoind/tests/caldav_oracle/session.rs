@@ -321,11 +321,8 @@ pub async fn drive(
         )
         .await;
         let body = String::from_utf8(common::body_bytes(response).await.to_vec())?;
-        if !body
-            .lines()
-            .any(|l| l == "setjoin_gateway_proxied_to_go_total 0")
-        {
-            return Err(format!("real client forwarded requests: {body}").into());
+        if !setjoin_conformance::active_metrics(&body) {
+            return Err(format!("invalid host metrics {body}").into());
         }
         eprintln!("GOLDEN-REPLAY: * /caldav/ client-session :: python-caldav (two real recorded sessions)");
     }
@@ -345,11 +342,12 @@ pub(super) async fn executable(
         )))
     })
     .await;
-    let mut command = Command::new(env!("CARGO_BIN_EXE_setjoin-server"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_setjoind"));
+    command.arg("--subsystems=http");
     command
         .env_clear()
         .env("GATEWAY_LISTEN", address.to_string())
-        .env("GATEWAY_AUTH_UPSTREAM", "http://127.0.0.1:1")
+        .env("AUTHSERVER_URL", "http://127.0.0.1:1")
         .env("AUTHSERVER_JWKS_URL", format!("http://{jwks}/jwks"))
         .env("DB_DSN", app)
         .env("DB_DIRECT_DSN", std::env::var("DB_DIRECT_DSN")?)

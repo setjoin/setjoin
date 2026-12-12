@@ -101,7 +101,7 @@ impl Default for Opts {
             idp_initiated: false,
             normalized: false,
             cert: rsa_idp().cert_pem.clone(),
-            metadata: flows::metadata("Redirect")
+            metadata: setjoin_conformance::identity::metadata("Redirect")
                 .replace("https://idp.idfed3.test", "https://idp.example.test"),
         }
     }
@@ -1007,7 +1007,7 @@ async fn metadata_registered(url: &str, body: Vec<u8>) -> (bool, Vec<String>) {
 
 #[tokio::test]
 async fn metadata_is_fetched_over_https_only() {
-    let xml = flows::metadata("Redirect").into_bytes();
+    let xml = setjoin_conformance::identity::metadata("Redirect").into_bytes();
     let (ok, calls) = metadata_registered("https://idp.example.test/metadata", xml.clone()).await;
     assert!(ok && calls.len() == 1, "{calls:?}");
     let (ok, calls) = metadata_registered("http://idp.example.test/metadata", xml).await;
@@ -1019,7 +1019,7 @@ async fn metadata_is_fetched_over_https_only() {
 }
 #[tokio::test]
 async fn metadata_fetch_refuses_private_literals_before_any_transport() {
-    let xml = flows::metadata("Redirect").into_bytes();
+    let xml = setjoin_conformance::identity::metadata("Redirect").into_bytes();
     for url in [
         "https://127.0.0.1/md",
         "https://[::1]/md",
@@ -1035,7 +1035,7 @@ async fn metadata_fetch_refuses_private_literals_before_any_transport() {
 }
 #[tokio::test]
 async fn metadata_response_over_one_mebibyte_is_refused() {
-    let mut big = flows::metadata("Redirect");
+    let mut big = setjoin_conformance::identity::metadata("Redirect");
     big.push_str(&" ".repeat((1 << 20) + 1));
     let (ok, calls) = metadata_registered("https://idp.example.test/big", big.into_bytes()).await;
     assert_eq!(calls.len(), 1);

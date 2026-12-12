@@ -21,7 +21,7 @@ async fn over_budget_cross_site_mutation_is_denied_by_csrf() {
     })
     .await;
     // A zero budget makes every request over budget; CSRF still answers first (#491).
-    let gw = common::gateway_limited(upstream, RouteTable::proxy_all(), common::edge(0)).await;
+    let gw = common::gateway_limited(upstream, RouteTable::default(), common::edge(0)).await;
     let cross = Request::builder()
         .method("POST")
         .uri("/api/settings")
@@ -34,5 +34,9 @@ async fn over_budget_cross_site_mutation_is_denied_by_csrf() {
     let text = String::from_utf8_lossy(&body_bytes(resp).await).into_owned();
     assert_eq!(status, StatusCode::FORBIDDEN, "{text}");
     assert!(text.contains("csrf_failed"), "{text}");
-    assert_eq!(hits.load(Ordering::SeqCst), 0, "the cross-site request reached the routes");
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        0,
+        "the cross-site request reached the routes"
+    );
 }

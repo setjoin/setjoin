@@ -1,4 +1,4 @@
-//! Worker builders extracted from `bins/setjoind/src/bin/setjoin-server.rs` (#543).
+//! Worker construction and selection for the workers subsystem.
 
 use std::sync::Arc;
 
@@ -17,16 +17,14 @@ pub(super) fn worker_pool(size: usize) -> Result<WorkerPool, String> {
     WorkerPool::from_dsn(&dsn, size).map_err(|e| format!("DB_WORKER_DSN: {e}"))
 }
 
-pub(super) fn listed(var: &str, name: &str) -> bool {
+pub(crate) fn listed(var: &str, name: &str) -> bool {
     std::env::var(var)
         .unwrap_or_default()
         .split(',')
         .any(|s| s.trim() == name)
 }
 
-/// The LDAP runtime (#380): routes and the optional `ldap-sync` worker share
-/// it. `RUST_WORKERS_ON=ldap-sync` requires `GO_WORKERS_OFF=ldap-sync` first, so
-/// two copies never sync one directory.
+/// LDAP routes and the optional ldap-sync worker share one runtime (#380).
 pub(super) fn ldap_runtime(
 ) -> Result<Option<Arc<crate::directory_sync_workers::LdapRuntime>>, String> {
     if std::env::var("DB_DSN").unwrap_or_default().is_empty() {
@@ -41,8 +39,7 @@ pub(super) fn ldap_runtime(
     )))
 }
 
-/// Scoped `WEBHOOK_SECRET_KEY`, falling back to `JWT_SECRET` in co-located /
-/// legacy deployments (Go's `sharedwebhook.NewSecretCodec`).
+/// Use WEBHOOK_SECRET_KEY, falling back to JWT_SECRET on installations that provide it.
 pub(super) fn webhook_codec() -> setjoin_platform::webhook_secret::SecretCodec {
     let secret = std::env::var("WEBHOOK_SECRET_KEY")
         .ok()
@@ -57,10 +54,9 @@ pub(super) fn webhook_codec() -> setjoin_platform::webhook_secret::SecretCodec {
     )
 }
 
-/// The AD runtime (#381): the four AD runtime routes and the optional
-/// `ad-sync` worker share it. The resolved boot YAML/env pins Go's enable
-/// value. Disabled handlers still exist and answer their native auth/config
-/// outcomes; only shared-effect workers require the enable value to be true.
+/// The AD routes and optional ad-sync worker share one runtime (#381). The boot
+/// configuration determines whether sync can start. Disabled handlers still enforce their
+/// auth and configuration checks.
 pub(super) fn ad_runtime() -> Result<Option<Arc<crate::directory_sync_workers::AdRuntime>>, String>
 {
     let wanted = ["ad-sync", "ad-toggle-observer"]
@@ -92,7 +88,7 @@ pub(super) struct IdentityWorkers {
     pub(super) runtime: Option<Arc<crate::directory_sync_workers::IdentitySourceRuntime>>,
 }
 
-/// Go's `DecodeIdentitySourceRuntime`, owned by the identity-admin family.
+/// Decode the identity source runtime settings owned by identity-admin.
 pub(super) fn decode_source(
     codec: Option<&setjoin_config_secret::ConfigSecretCodec>,
     key: &str,
@@ -103,8 +99,7 @@ pub(super) fn decode_source(
         .map(crate::directory_sync::source_config)
 }
 
-/// `identity-source-runtime` (#400): Rust starts the catalog manager only with
-/// Go's copy off (`GO_WORKERS_OFF`), on the worker credential (`DB_WORKER_DSN`).
+/// The identity-source-runtime catalog manager uses DB_WORKER_DSN (#400).
 pub(super) fn identity_source_runtime(
 ) -> Result<Option<Arc<crate::directory_sync_workers::IdentitySourceRuntime>>, String> {
     if !listed("RUST_WORKERS_ON", "identity-source-runtime") {
@@ -116,11 +111,9 @@ pub(super) fn identity_source_runtime(
     )))
 }
 
-/// The Admin identity job workers Rust runs (#412): each needs `RUST_WORKERS_ON=<name>`
-/// and Go's copy off (`GO_WORKERS_OFF=<name>`), on the worker credential with the
-/// deployment audit keys. `identity-transitions` also takes Go's LiveKit settings
-/// (`LIVEKIT_API_KEY`, `LIVEKIT_API_SECRET`, `LIVEKIT_URL`); without all three it runs
-/// with no SFU, as Go's nil `meetRooms`.
+/// Admin identity jobs are selected independently with RUST_WORKERS_ON and use the worker
+/// credential and deployment audit keys (#412). Identity transitions use LiveKit only when
+/// LIVEKIT_API_KEY, LIVEKIT_API_SECRET and LIVEKIT_URL are all configured.
 pub(super) struct AdminJobs {
     pub(super) bulk: Option<Arc<crate::admin_job_workers::BulkRoleJobs>>,
     pub(super) eap: Option<Arc<crate::admin_job_workers::EapJobs>>,
@@ -179,8 +172,7 @@ pub(super) fn identity_workers() -> Result<IdentityWorkers, String> {
         return Err("DB_DIRECT_DSN is required for the toggle observers".into());
     }
     let runtime = identity_source_runtime()?;
-    // The observer wakes the manager when Rust runs it; otherwise the signal
-    // has no consumer and only Go's own manager (30 s poll) reconciles.
+    // The observer wakes a local manager only when one was selected.
     let trigger = runtime
         .as_ref()
         .map(|r| r.trigger.clone())
@@ -192,7 +184,7 @@ pub(super) fn identity_workers() -> Result<IdentityWorkers, String> {
     })
 }
 
-pub(super) fn session_worker() -> Result<Option<(Arc<SessionDenylist>, String)>, String> {
+pub(super) fn session_worker(auth: bool) -> Result<Option<(Arc<SessionDenylist>, String)>, String> {
     let configured = std::env::var("RUST_WORKERS_ON").unwrap_or_default();
     let names: Vec<_> = configured
         .split(',')
@@ -200,7 +192,8 @@ pub(super) fn session_worker() -> Result<Option<(Arc<SessionDenylist>, String)>,
         .filter(|name| !name.is_empty())
         .collect();
     if names.iter().any(|name| {
-        !name.starts_with("cron:")
+        !(auth && *name == "auth-runtime")
+            && !name.starts_with("cron:")
             && !matches!(
                 *name,
                 "session-denylist-refresh"
@@ -256,7 +249,7 @@ pub(super) fn session_worker() -> Result<Option<(Arc<SessionDenylist>, String)>,
     }
     if names.contains(&"tls-ticket-keys") {
         eprintln!(
-            "setjoin-gateway: RUST_WORKERS_ON contains retired worker `tls-ticket-keys` (#560); ignoring (rustls now manages TLS session tickets in-process; run upgrade.sh refresh-gateway-env to clean config.env)"
+            "setjoind: RUST_WORKERS_ON contains retired worker `tls-ticket-keys` (#560); ignoring (rustls now manages TLS session tickets in-process; remove tls-ticket-keys from RUST_WORKERS_ON)"
         );
     }
     let Some(_) = std::env::var("DB_DSN").ok().filter(|dsn| !dsn.is_empty()) else {
@@ -340,8 +333,7 @@ pub(super) fn guest_lifecycle() -> Result<Option<Arc<crate::guest_worker::GuestL
     })))
 }
 
-/// `RUST_WORKERS_ON=booking-expiry` takes Go's booking sweeper; two sweeps
-/// would race on the same rows, so Go must be off first.
+/// Run the booking expiry sweep only when booking-expiry is selected.
 pub(super) fn booking_expiry() -> Result<Option<crate::booking_worker::BookingExpiry>, String> {
     if !listed("RUST_WORKERS_ON", "booking-expiry") {
         return Ok(None);
@@ -353,8 +345,7 @@ pub(super) fn booking_expiry() -> Result<Option<crate::booking_worker::BookingEx
     Ok(Some(crate::booking_worker::BookingExpiry::new(pool)))
 }
 
-/// `RUST_WORKERS_ON=user-risk` takes Go's user-risk cron (#314); two scorers would run the
-/// same reducer per user, so Go must be off first (`GO_WORKERS_OFF=user-risk`).
+/// The user-risk worker runs the scoring reducer for each user (#314).
 pub(super) fn user_risk_worker() -> Result<Option<crate::user_risk_worker::UserRisk>, String> {
     if !listed("RUST_WORKERS_ON", "user-risk") {
         return Ok(None);
@@ -385,9 +376,8 @@ pub(super) fn webhook_dispatcher() -> Result<Option<crate::webhook::Dispatcher>,
     )))
 }
 
-/// `RUST_WORKERS_ON=webhook-publications` and `=webhook-retry` take Go's two durable
-/// webhook workers. Both write rows and send HTTP, so a second copy would double every
-/// delivery attempt: Go must be off first (leases bound the damage but not the noise).
+/// The webhook-publications and webhook-retry workers both write rows and send HTTP
+/// requests. Delivery leases bound retries.
 #[allow(clippy::type_complexity)]
 pub(super) fn webhook_workers(
     dispatcher: Option<&crate::webhook::Dispatcher>,
@@ -413,17 +403,10 @@ pub(super) fn webhook_workers(
     ))
 }
 
-/// `notify-intent-drain` (#408, Wave 2.1 #548): runs unconditionally in
-/// `setjoind` (`always_on = true`) whenever `DB_DSN` is present, and in legacy
-/// `setjoin-server` when `RUST_WORKERS_ON` lists `notify-intent-drain`.
-pub(super) fn notify_drain_worker(
-    always_on: bool,
-) -> Result<Option<crate::notify_drain::NotifyIntentDrain>, String> {
-    use crate::notify_drain::NAME;
-    let explicit = listed("RUST_WORKERS_ON", NAME);
-    if !explicit && !always_on {
-        return Ok(None);
-    }
+/// Worker-bearing nodes always deliver notification intents once configured.
+pub(super) fn notify_drain_worker() -> Result<Option<crate::notify_drain::NotifyIntentDrain>, String>
+{
+    let explicit = listed("RUST_WORKERS_ON", crate::notify_drain::NAME);
     if std::env::var("DB_DSN").unwrap_or_default().is_empty() {
         if explicit {
             return Err("DB_DSN is required for notify-intent-drain".into());
@@ -436,18 +419,16 @@ pub(super) fn notify_drain_worker(
 
 /// Durable WorkQueue consumer (`work-queue`, Wave 2.1 #548): promotes due
 /// `scheduled_actions` to `'enqueued'` and executes `scheduled_action.*` items
-/// atomically in one `WorkerTx`. Gated on `RUST_WORKERS_ON=work-queue` or
-/// `always_on` (`setjoind` with `subsystems.workers`).
+/// atomically in one `WorkerTx`. Selected by `RUST_WORKERS_ON=work-queue`.
 ///
 /// Verifies that the pool role holds `rolbypassrls OR rolsuper` before
 /// activating so constrained-DSN setups never suppress legacy
 /// `dispatch-scheduled-actions` without a working WorkQueue consumer.
 pub(super) async fn work_queue_worker(
-    always_on: bool,
     listen_hub: Option<setjoin_pg::ListenHub>,
 ) -> Result<Option<setjoin_workqueue::WorkScheduledActionConsumer>, String> {
     let explicit = listed("RUST_WORKERS_ON", "work-queue");
-    if !explicit && !always_on {
+    if !explicit {
         return Ok(None);
     }
     if std::env::var("DB_DSN").unwrap_or_default().is_empty() {
@@ -479,8 +460,10 @@ pub(super) async fn work_queue_worker(
                     &[],
                 )
                 .await;
-            let _ = tx.commit().await;
-            res.ok()
+            tx.commit()
+                .await
+                .and(res)
+                .ok()
                 .and_then(|rows| rows.first().and_then(|r| r.try_get::<_, bool>(0).ok()))
                 .unwrap_or(false)
         }
@@ -505,11 +488,8 @@ pub(super) async fn work_queue_worker(
     )))
 }
 
-/// `RUST_WORKERS_ON=security-event-delivery` takes Go's `security-event-delivery`
-/// (#304). Go runs it with a nil sink, which is fully inert, and so does this
-/// worker: no production sink is admitted. It still refuses to start unless Go's
-/// copy is off, so the day a sink is admitted two drainers cannot race. The
-/// outbox is FORCE-RLS deny-all: worker credential only.
+/// The security-event-delivery worker has no production sink and leaves the outbox untouched
+/// (#304). Its deny-all FORCE RLS policy requires the worker credential.
 pub(super) fn secevents_worker() -> Result<Option<crate::secevents::SecurityEventDelivery>, String>
 {
     use crate::secevents::NAME;
@@ -522,10 +502,8 @@ pub(super) fn secevents_worker() -> Result<Option<crate::secevents::SecurityEven
     )))
 }
 
-/// `RUST_WORKERS_ON=tls-rpt-report` takes Go's `tls-rpt-report` (#323): the daily TLS-RPT
-/// report POSTs to remote reporting endpoints and deletes the sent sessions, so two copies
-/// would double both: Go must be off first. The organisation name is Go's `cfg.Hostname`
-/// (the `HOSTNAME` environment; a config-file `hostname` cannot be read here).
+/// The daily tls-rpt-report worker sends TLS reports by HTTP and deletes the sent sessions
+/// (#323). It gets the organisation name from HOSTNAME.
 pub(super) fn tls_rpt_worker() -> Result<Option<Arc<crate::tls_rpt::TlsRptReport>>, String> {
     use crate::tls_rpt::NAME;
     if !listed("RUST_WORKERS_ON", NAME) {
@@ -564,11 +542,9 @@ pub(super) fn meet_reconcile_store() -> Result<Option<crate::recovery_worker::S3
         .transpose()
 }
 
-/// `RUST_WORKERS_ON=dmarc-report` takes Go's `dmarc-report` (#324): the daily DMARC aggregate
-/// report enqueue. It writes `outbound_queue` and deletes `dmarc_reports`, so two copies would
-/// send every report twice: Go must be off first. Go starts the worker only while
-/// `feature.dmarc_reporting` is on (default on), read once at start; so does this, and a
-/// disabled toggle leaves Rust's worker off as well. Worker credential, cross-tenant by design.
+/// The daily dmarc-report worker queues aggregate reports and deletes sent rows (#324). It
+/// checks feature.dmarc_reporting once at startup (default on) and uses the worker
+/// credential for cross-tenant access.
 pub(super) async fn dmarc_report_worker() -> Result<Option<crate::dmarc_report::DmarcReport>, String>
 {
     use crate::dmarc_report::{DmarcReport, NAME};
@@ -611,13 +587,9 @@ pub(super) async fn dmarc_report_worker() -> Result<Option<crate::dmarc_report::
     Ok(Some(DmarcReport::new(pool, hostname)))
 }
 
-/// `RUST_WORKERS_ON=push-intent-drain` takes Go's `push-intent-drain` (#408):
-/// mail push, chat push and the guest digest. A second drainer would
-/// double-dispatch to devices (the claim lease is per row, not per worker
-/// kind), so Go must be off first. Worker credential, because the queues and
-/// `push_devices` are cross-tenant; the audit keys give the session
-/// `app.encryption_key` that `push_decrypt_token` needs. Go refuses to boot
-/// without an object store, and so does this: the digest stores its message there.
+/// The push-intent-drain worker handles mail push, chat push and guest digest (#408). Queues
+/// and push_devices require the worker credential. Audit keys supply the session encryption
+/// key required by push_decrypt_token. The digest stores the message in object storage.
 pub(super) fn push_drain_worker() -> Result<Option<crate::push_drain::PushIntentDrain>, String> {
     use crate::push_drain::{GuestDigest, PushIntentDrain, NAME};
     if !listed("RUST_WORKERS_ON", NAME) {
@@ -660,14 +632,10 @@ pub(super) fn push_drain_worker() -> Result<Option<crate::push_drain::PushIntent
     )))
 }
 
-/// Worker credential for the Drive workers: the sweep, chunk queue and render
-/// queue are cross-tenant by design (Go runs them on `workerPool`).
+/// Drive sweeps, chunk queues and render queues use the cross-tenant worker credential.
 
-/// `RUST_WORKERS_ON=drive-maintenance` takes Go's 5-minute Drive sweep, chunk GC,
-/// orphan reaper and WORM retry (#409). Both would delete the same rows and
-/// objects, so Go must be off first. Go also needs the object store, and so
-/// does this; the retention handle is always present (Go leaves it nil only
-/// when its own retention driver fails to build).
+/// The drive-maintenance worker requires storage and retention for its five-minute sweep,
+/// chunk GC, orphan reap and WORM retry (#409).
 pub(super) fn drive_maintenance_worker(
 ) -> Result<Option<crate::drive_workers::DriveMaintenance>, String> {
     use crate::drive_workers::{DriveMaintenance, MAINTENANCE};
@@ -680,9 +648,7 @@ pub(super) fn drive_maintenance_worker(
     Ok(Some(DriveMaintenance::new(pool, Arc::new(store), true)))
 }
 
-/// `RUST_WORKERS_ON=drive-preview` takes Go's rendition worker (#409). Inert
-/// without `DRIVE_PREVIEW_CMD`, exactly as Go (it still needs Go off, so the
-/// Rust copy cannot run beside a Go one once a command appears).
+/// The drive-preview worker stays idle unless DRIVE_PREVIEW_CMD is configured (#409).
 pub(super) fn drive_preview_worker() -> Result<Option<crate::drive_workers::DrivePreview>, String> {
     use crate::drive_workers::{DrivePreview, PREVIEW};
     if !listed("RUST_WORKERS_ON", PREVIEW) {
@@ -716,9 +682,8 @@ pub(super) fn blob_cleanup_store() -> Result<Option<Arc<crate::recovery_worker::
     Ok(Some(Arc::new(store)))
 }
 
-/// `RUST_WORKERS_ON=calendar-subscription-sync` takes Go's webcal refresh loop (and
-/// the subscribe route's detached first fetch); two sweeps would race on the same
-/// rows, so Go must be off first.
+/// The calendar-subscription-sync worker runs the webcal refresh loop and the subscribe
+/// route's detached first fetch.
 pub(super) fn subscription_sync(
 ) -> Result<Option<Arc<crate::subscription_sync::SubscriptionSync>>, String> {
     if !listed("RUST_WORKERS_ON", "calendar-subscription-sync") {
@@ -733,8 +698,7 @@ pub(super) fn subscription_sync(
     )))
 }
 
-/// `RUST_WORKERS_ON=drive-watch` takes the Go `drive-watch` fan-out; both would
-/// push to the same `drive-watch:<uid>` channels, so Go must be off first.
+/// The drive-watch worker fans out updates to per-user channels.
 pub(super) fn drive_watch_worker(
 ) -> Result<Option<(setjoin_drive::watch::DriveWatch, String)>, String> {
     let listed = |var: &str| {
@@ -761,7 +725,7 @@ pub(super) fn drive_watch_worker(
     )))
 }
 
-/// #295: shared-effect workers transfer independently by their frozen Go names.
+/// Select shared-effect workers individually by name (#295).
 pub(super) async fn mail_worker_adapters(
     dispatcher: Option<&crate::webhook::Dispatcher>,
 ) -> Result<
@@ -795,11 +759,8 @@ pub(super) async fn mail_worker_adapters(
     Ok((mail_work, mailbox_lifecycle))
 }
 
-/// The migration job runner (#431): Rust runs jobs and serves the routes that drive
-/// them only with `RUST_WORKERS_ON=migration-runner`, which needs
-/// `GO_WORKERS_OFF=migration-runner` (the operator's attestation that Go's runner
-/// serves no start/retry/resume route). Jobs a restart left running are failed here,
-/// as Go's `RecoverStuckJobs` does at its own start.
+/// Selecting migration-runner enables both the job runner and its control routes (#431).
+/// Startup marks jobs interrupted by restart as failed.
 pub(super) async fn migration_runner(
     dispatcher: Option<&crate::webhook::Dispatcher>,
 ) -> Result<Option<crate::migration::Runner>, String> {
@@ -844,7 +805,7 @@ pub(super) async fn migration_runner(
     }))
 }
 
-/// Shared DB/S3 effects: explicit per-worker Go-off prerequisite.
+/// Each database and storage worker requires independent selection.
 pub(super) fn exchange_deletion_worker(
 ) -> Result<Option<crate::exchange_deletion::DeletionWorker>, String> {
     use crate::exchange_deletion::{DeletionWorker, NAME};
@@ -861,7 +822,7 @@ pub(super) fn exchange_deletion_worker(
         .ok_or("exchange-assessment-deletion needs the continuity signing key")?;
     Ok(Some(DeletionWorker::new(pool, Arc::new(store), signer)))
 }
-/// Shared DB effects: Go's trainer must be stopped before Rust can subscribe.
+/// Subscribe only when the spam trainer is selected.
 pub(super) fn spam_trainer_worker(
 ) -> Result<Option<(crate::spam_trainer::SpamTrainer, String)>, String> {
     use crate::spam_trainer::{SpamTrainer, NAME};
@@ -964,11 +925,11 @@ mod tests {
         assert!(subscription_sync().is_ok());
         assert!(meet_reconcile_store().unwrap().is_some());
         assert!(push_drain_worker().is_ok());
-        let _ = notify_drain_worker(false);
+        let _ = notify_drain_worker();
         let _ = drive_maintenance_worker();
         let _ = drive_preview_worker();
         let _ = drive_watch_worker();
-        let _ = session_worker();
+        let _ = session_worker(false);
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -978,7 +939,7 @@ mod tests {
             let _ = webhook_workers(disp.as_ref());
             let _ = mail_worker_adapters(disp.as_ref()).await;
             let _ = migration_runner(disp.as_ref()).await;
-            let _ = work_queue_worker(false, None).await;
+            let _ = work_queue_worker(None).await;
         });
 
         unsafe {
@@ -994,14 +955,14 @@ mod tests {
         let _ = blob_cleanup_enabled();
         let _ = blob_cleanup_store();
         let _ = drive_watch_worker();
-        let _ = session_worker();
+        let _ = session_worker(false);
         rt.block_on(async {
             let disp = webhook_dispatcher().unwrap();
             let _ = webhook_workers(disp.as_ref());
             let _ = mail_worker_adapters(disp.as_ref()).await;
             let _ = migration_runner(disp.as_ref()).await;
             let _ = dmarc_report_worker().await;
-            let _ = work_queue_worker(false, None).await;
+            let _ = work_queue_worker(None).await;
         });
 
         for (k, v) in saved_extra {

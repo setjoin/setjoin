@@ -8,8 +8,8 @@ use hyper::Request;
 use serde_json::{json, Value};
 use setjoin_auth::{body, AuthServer, Config};
 use setjoin_conformance::{fixture, golden, harness::Db};
-use setjoind::{Gateway, RouteTable};
 use setjoin_http_adapters::TrustedProxies;
+use setjoind::{Gateway, RouteTable};
 use sha2::{Digest, Sha256};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
@@ -188,37 +188,27 @@ async fn auth_server(server: Arc<AuthServer>, mutant: bool) -> Server {
 }
 
 async fn gateway(auth: SocketAddr, record: Option<String>) -> Server {
-    let mut inventory: Value = serde_json::from_str(setjoind::inventory::BUNDLED).unwrap();
-    inventory["routes"]
-        .as_array_mut()
-        .unwrap()
-        .retain(|r| r["listener"] == "auth" || r["path"] == PATH);
-    for r in inventory["routes"].as_array_mut().unwrap().iter_mut() {
-        if record.is_some() {
-            r["state"] = json!("OFF");
-            r["upstream"] = json!("go-auth");
-        }
-    }
+    assert!(
+        record.is_none(),
+        "auth fixtures exercise the compiled routes"
+    );
     let gw = Gateway::new(
         setjoind::Config {
-            upstream: record.as_ref().map(|u| u.parse().unwrap()),
             upstream_header_timeout: Duration::from_secs(30),
             trusted_proxies: TrustedProxies::parse("").unwrap(),
-            edge_limit: Some(setjoin_http_adapters::jmap::limit::EdgeLimit::for_front_door(
-                setjoin_http_adapters::jmap::limit::Limiter::new(60000, 60),
-            )),
+            edge_limit: Some(
+                setjoin_http_adapters::jmap::limit::EdgeLimit::for_front_door(
+                    setjoin_http_adapters::jmap::limit::Limiter::new(60000, 60),
+                ),
+            ),
         },
-        RouteTable::proxy_all(),
+        RouteTable::default(),
     )
-    .unwrap()
-    .with_inventory(&inventory.to_string())
     .unwrap();
-    let gw = if let Some(url) = record {
-        gw.with_auth_upstream(url.parse().unwrap()).unwrap()
-    } else {
-        gw.with_rust_auth_upstream(format!("http://{auth}").parse().unwrap())
-            .unwrap()
-    };
+    let gw = gw.with_edge_routes(|route| !route.scope.gateway() || matches!(route.path, PATH));
+    let gw = gw
+        .with_rust_auth_upstream(format!("http://{auth}").parse().unwrap())
+        .unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (tx, rx) = oneshot::channel();
@@ -302,28 +292,6 @@ async fn request(
         body: raw,
         elapsed: started.elapsed(),
     })
-}
-
-async fn assert_go_recording(addr: SocketAddr, recording: bool) -> Result<(), Err> {
-    if recording {
-        let metrics = request(
-            addr,
-            Ipv4Addr::LOCALHOST,
-            "GET",
-            "/_gateway/metrics",
-            Vec::new(),
-            &[],
-        )
-        .await?
-        .body;
-        let hops = metrics
-            .lines()
-            .find_map(|line| line.strip_prefix("setjoin_gateway_proxied_to_go_total "))
-            .ok_or("Go-hop metric missing")?
-            .parse::<u64>()?;
-        assert!(hops > 0, "a Go golden must traverse the frozen Go upstream");
-    }
-    Ok(())
 }
 
 fn corpus() -> std::path::PathBuf {
@@ -984,7 +952,7 @@ async fn run_in(
             &[],
         )
         .await
-        .map(|r| r.body.contains("setjoin_gateway_proxied_to_go_total 0"))
+        .map(|r| setjoin_conformance::active_metrics(&r.body))
     } else {
         Ok(true)
     };
@@ -1209,22 +1177,7 @@ async fn exercise(
     // (scripts/gofree-record.sh), so they have no golden; they assert the strict
     // 500 response, unchanged rows, audit and receipts, and zero failure attempts (#458).
     let native_fault = kind.starts_with("fault-");
-    if recording && kind != "gateway-cross-site-origin" && !native_fault {
-        let source = std::env::var("GOFREE_GO_SOURCE")
-            .map_err(|_| "GOFREE_GO_SOURCE (the checked-out HEAD) is required to record")?;
-        if source.len() != 40 || !source.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err("GOFREE_GO_SOURCE must be a 40-hex commit".into());
-        }
-        assert_go_recording(gw, true).await?;
-        actual["go_source"] = json!(source);
-        effects["go_source"] = json!(source);
-        for (path, doc) in [(&file, &actual), (&rowfile, &effects)] {
-            if !path.exists() {
-                std::fs::create_dir_all(path.parent().ok_or("corpus path")?)?;
-                golden::record(path, doc)?;
-            }
-        }
-    }
+    assert!(!recording, "the host supports native auth replay only");
     if kind == "gateway-cross-site-origin" {
         // Native gateway answer (#491): no Go golden exists; pin the contract.
         return phase1(name, method, kind, reply.status, &body, mutant);
@@ -1531,35 +1484,6 @@ cases! {
     guest_post_gateway_cross_site_origin => "POST", "gateway-cross-site-origin";
     guest_post_gateway_guest_bearer => "POST", "gateway-guest-bearer";
     guest_post_gateway_spoofed_xff => "POST", "gateway-spoofed-xff";
-}
-
-/// Regression: all four guest-invite registrations (auth and gateway listener,
-/// GET and POST) are ON/rust-auth in the bundled inventory (#342).
-#[test]
-fn guest_invite_bundled_registrations_stay_off_go_auth() {
-    let inventory: Value = serde_json::from_str(setjoind::inventory::BUNDLED).unwrap();
-    let mut seen: Vec<(String, String)> = Vec::new();
-    for r in inventory["routes"].as_array().unwrap() {
-        if r["path"] == PATH {
-            assert_eq!(r["state"], "ON", "{r}");
-            assert_eq!(r["upstream"], "rust-auth", "{r}");
-            seen.push((
-                r["listener"].as_str().unwrap().to_owned(),
-                r["method"].as_str().unwrap().to_owned(),
-            ));
-        }
-    }
-    seen.sort();
-    let want: Vec<(String, String)> = [
-        ("auth", "GET"),
-        ("auth", "POST"),
-        ("gateway", "GET"),
-        ("gateway", "POST"),
-    ]
-    .iter()
-    .map(|(a, b)| ((*a).to_owned(), (*b).to_owned()))
-    .collect();
-    assert_eq!(seen, want, "the four bundled guest-invite registrations");
 }
 
 #[tokio::test]

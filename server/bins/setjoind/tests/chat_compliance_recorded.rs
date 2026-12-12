@@ -250,8 +250,8 @@ commit_fault!(commit_export_before, "export", "commit-before");
 commit_fault!(commit_export_after, "export", "commit-after");
 
 #[tokio::test]
-async fn kill_switch() -> Result<(), common::BoxError> {
-    chat_compliance_oracle::qualification::kill_switch().await
+async fn native_auth_rejection() -> Result<(), common::BoxError> {
+    chat_compliance_oracle::qualification::native_auth_rejection().await
 }
 
 case!(create_bad_json, "create", "bad-json");

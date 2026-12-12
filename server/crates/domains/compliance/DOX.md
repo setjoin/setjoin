@@ -61,8 +61,7 @@ Stored mailbox IDs follow Go's float64-to-int64 conversion.
 ## Search jobs and KQL
 
 SearchStart commits its one INSERT before launching a process-local, bounded
-2-hour worker job. The request's routing decision chooses its writer; there is
-no shared cron/singleton to disable through GO_WORKERS_OFF. Running/failed
+2-hour worker job. The request selects its writer. Running and failed
 transitions are individual statements with creator predicates. Completion calls
 `rust_compliance_search_complete` (joining `mailboxes mb` so KQL `mailbox:`
 predicates work, #218) for count, persisted result replacement and complete

@@ -105,20 +105,16 @@ def observe(binary, dsn, recording, variant="worker", preserve=True):
                 "S3_ACCESS_KEY": ACCESS,
                 "S3_SECRET_KEY": SECRET,
                 "S3_SECURE": "false",
-                "GATEWAY_LISTEN": "127.0.0.1:0",
-                "GATEWAY_AUTH_UPSTREAM": "http://127.0.0.1:1",
                 "RUST_WORKERS_ON": "backup-engine",
-                "GO_WORKERS_OFF": "backup-engine",
             }
             if not recording:
                 app_dsn = os.environ["DB_APP_DSN"]
                 env["DB_DSN"] = app_dsn
                 env["DB_DIRECT_DSN"] = app_dsn
-                env["DB_WORKER_DSN"] = os.environ.get("DB_WORKER_DSN", dsn)
-                env["DB_OWNER_DSN"] = dsn
+                env["DB_WORKER_DSN"] = os.environ["DB_WORKER_DSN"]
+                env.pop("DB_OWNER_DSN", None)
             if not recording and os.environ.get("MAILCTL_WORKER_WITH_RECOVERY") == "1":
                 env["RUST_WORKERS_ON"] = "backup-engine,mail-recovery-cleanup"
-                env["GO_WORKERS_OFF"] = "backup-engine,mail-recovery-cleanup"
             if variant == "worker-no-spool":
                 env["TMPDIR"] = str(root / "unavailable")
             if variant == "worker-replica":
@@ -162,7 +158,7 @@ def observe(binary, dsn, recording, variant="worker", preserve=True):
             command = (
                 [binary, "-test.run=^TestMCTL4RecordBackupTick$", "-test.v"]
                 if recording
-                else [binary]
+                else [binary, "--subsystems=workers"]
             )
             log = root / "process.log"
             with log.open("w") as output:

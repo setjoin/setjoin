@@ -33,7 +33,8 @@ async fn unbaselined_database_refuses_boot_before_listening() {
         .unwrap();
     let output = tokio::time::timeout(
         std::time::Duration::from_secs(15),
-        tokio::process::Command::new(env!("CARGO_BIN_EXE_setjoin-server"))
+        tokio::process::Command::new(env!("CARGO_BIN_EXE_setjoind"))
+            .arg("--subsystems=http")
             .env_clear()
             .env("DB_DSN", &dsn)
             .env("GATEWAY_LISTEN", "127.0.0.1:0")
@@ -75,7 +76,8 @@ async fn wave19_gateway_refuses_privileged_and_drifted_rls_and_boots_cleanly_on_
         let db_worker = db_worker.map(str::to_owned);
         let expected_err = expected_err.to_owned();
         async move {
-            let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_setjoin-server"));
+            let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_setjoind"));
+            cmd.arg("--subsystems=http");
             cmd.env_clear()
                 .env("DB_DSN", &db_dsn)
                 .env("DB_DIRECT_DSN", &db_dsn)
@@ -266,7 +268,8 @@ async fn wave19_gateway_refuses_privileged_and_drifted_rls_and_boots_cleanly_on_
     let reserve = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let listen_addr = reserve.local_addr().unwrap();
     drop(reserve);
-    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_setjoin-server"))
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_setjoind"))
+        .arg("--subsystems=http")
         .env_clear()
         .env("DB_DSN", &app_dsn)
         .env("DB_DIRECT_DSN", &app_dsn)

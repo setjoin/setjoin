@@ -1,5 +1,5 @@
 //! The wildcard subtree rows (`/chat/`, `/drive/`, `/meet`, `/meet/`) belong to the
-//! catch-all alone, and a rolled-back F15/F16 request is counted under its owning family (#472).
+//! catch-all alone, and F15/F16 registrations remain local (#472).
 use crate::common;
 
 use hyper::{Request, Response};
@@ -18,13 +18,11 @@ impl Intercept for Loose {
     }
 }
 
-async fn boot(inventory: &serde_json::Value, routes: RouteTable) -> std::net::SocketAddr {
+async fn boot(routes: RouteTable) -> std::net::SocketAddr {
     let upstream =
-        common::fake_upstream(|_| async { panic!("legacy Go upstream must never be reached") })
-            .await;
+        common::fake_upstream(|_| async { panic!("unhandled routes must stay local") }).await;
     let gateway = Gateway::new(
         Config {
-            upstream: Some(format!("http://{upstream}").parse().unwrap()),
             trusted_proxies: TrustedProxies::parse("").unwrap(),
             upstream_header_timeout: setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,
             edge_limit: None,
@@ -32,7 +30,7 @@ async fn boot(inventory: &serde_json::Value, routes: RouteTable) -> std::net::So
         routes,
     )
     .unwrap()
-    .with_inventory(&inventory.to_string())
+    .with_rust_auth_upstream(format!("http://{upstream}").parse().unwrap())
     .unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -40,13 +38,9 @@ async fn boot(inventory: &serde_json::Value, routes: RouteTable) -> std::net::So
     address
 }
 
-fn bundled() -> serde_json::Value {
-    serde_json::from_str(include_str!("../route-inventory.json")).unwrap()
-}
-
 #[tokio::test]
 async fn bare_spa_subtree_paths_never_reach_a_loosely_matching_adapter() {
-    let address = boot(&bundled(), RouteTable::proxy_all().with(Loose)).await;
+    let address = boot(RouteTable::default().with(Loose)).await;
     for (method, path) in [
         ("GET", "/chat/x"),
         ("GET", "/drive/x"),
@@ -82,7 +76,7 @@ async fn bare_spa_subtree_paths_never_reach_a_loosely_matching_adapter() {
 #[tokio::test]
 async fn concrete_rows_beside_a_subtree_row_keep_their_adapter() {
     // `GET /api/meet` is the concrete F13 row (not the `/meet` subtree row) and stays native.
-    let address = boot(&bundled(), RouteTable::proxy_all().with(Loose)).await;
+    let address = boot(RouteTable::default().with(Loose)).await;
     let response = common::send(
         address,
         Request::get("/api/meet").body(common::full("")).unwrap(),
@@ -92,31 +86,17 @@ async fn concrete_rows_beside_a_subtree_row_keep_their_adapter() {
 }
 
 #[tokio::test]
-async fn rolled_back_f15_f16_requests_count_under_their_owning_family() {
-    let mut inventory = bundled();
-    for row in inventory["routes"].as_array_mut().unwrap() {
-        if row["family"] == "F16" || row["family"] == "F15" {
-            row["state"] = "OFF".into();
-            row["upstream"] = "go-mail".into();
-        }
+async fn unhandled_office_and_blob_routes_preserve_family_and_fail_locally() {
+    for family in [15, 16, 22] {
+        let rows = setjoin_edge_contract::routes::edge_routes()
+            .filter(|r| r.family == family && r.scope.gateway())
+            .collect::<Vec<_>>();
+        assert!(!rows.is_empty());
+        assert!(rows
+            .iter()
+            .all(|r| r.target == setjoin_edge_contract::routes::Target::LocalRust));
     }
-    let rejected = Gateway::new(
-        Config {
-            upstream: None,
-            trusted_proxies: TrustedProxies::parse("").unwrap(),
-            upstream_header_timeout: setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,
-            edge_limit: None,
-        },
-        RouteTable::proxy_all(),
-    )
-    .unwrap()
-    .with_inventory(&inventory.to_string());
-    assert!(
-        rejected.is_err(),
-        "OFF/go-mail F15/F16 inventory must be rejected"
-    );
-
-    let address = boot(&bundled(), RouteTable::proxy_all()).await;
+    let address = boot(RouteTable::default()).await;
     for path in [
         "/api/blobs/abc",
         "/api/recovery/incidents",
@@ -140,15 +120,7 @@ async fn rolled_back_f15_f16_requests_count_under_their_owning_family() {
     )
     .await;
     let text = String::from_utf8(common::body_bytes(metrics).await.to_vec()).unwrap();
-    assert!(
-        text.contains("setjoin_gateway_proxied_to_go_total 0\n"),
-        "{text}"
-    );
-    assert!(text.contains("family=\"F22\"} 0\n"), "{text}");
-    assert!(
-        text.contains("family=\"F16\"} 0\n") && text.contains("family=\"F15\"} 0\n"),
-        "{text}"
-    );
+    assert!(setjoin_conformance::active_metrics(&text), "{text}");
 }
 
 /// Exercise the normal constructor and HTTP listener without a custom route inventory.
@@ -158,12 +130,11 @@ async fn native_owners_keep_methods_and_special_paths_in_order() {
         Response::new(common::full(format!("{} {}", req.method(), req.uri())))
     })
     .await;
-    let routes = RouteTable::proxy_all()
+    let routes = RouteTable::default()
         .with(Loose)
         .with_catchall(setjoin_http_adapters::catchall::CatchallRoute::new());
     let gateway = Gateway::new(
         Config {
-            upstream: None,
             trusted_proxies: TrustedProxies::parse("").unwrap(),
             upstream_header_timeout: setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,
             edge_limit: None,
@@ -255,7 +226,6 @@ async fn listener_ownership_precedes_generic_adapters_and_method_errors() {
         }
         let mut gateway = Gateway::new(
             Config {
-                upstream: None,
                 trusted_proxies: TrustedProxies::parse("").unwrap(),
                 upstream_header_timeout: setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,
                 edge_limit: None,
@@ -266,12 +236,7 @@ async fn listener_ownership_precedes_generic_adapters_and_method_errors() {
         .with_rust_auth_upstream(format!("http://{auth}").parse().unwrap())
         .unwrap();
         if direct {
-            let mut records = bundled();
-            records["routes"]
-                .as_array_mut()
-                .unwrap()
-                .retain(|r| r["listener"] == "auth");
-            gateway = gateway.with_inventory(&records.to_string()).unwrap();
+            gateway = gateway.with_auth_routes();
         }
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();

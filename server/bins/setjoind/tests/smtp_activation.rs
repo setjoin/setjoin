@@ -54,7 +54,6 @@ async fn activated_sockets_are_served_by_the_runtime_on_the_shared_gate() {
     let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/conformance/directory-sync/ldap-fixture");
     let map: HashMap<String, String> = [
-        ("GO_LISTENERS_OFF", "smtp,submission"),
         ("DB_DSN", db.app_dsn()),
         ("DB_WORKER_DSN", db.worker_dsn()),
         ("S3_ACCESS_KEY", "fixture"),
@@ -151,7 +150,6 @@ async fn disabled_admin_toggles_close_the_listeners() {
         .unwrap();
     let gate = gate.unwrap();
     let map: HashMap<String, String> = [
-        ("GO_LISTENERS_OFF", "smtp,submission"),
         ("DB_DSN", db.app_dsn()),
         ("DB_WORKER_DSN", db.worker_dsn()),
         ("S3_ACCESS_KEY", "fixture"),
@@ -284,7 +282,6 @@ async fn live_config_changed_reloads_inbound_and_submission_switches() {
         .with_root_certificates(roots)
         .with_no_client_auth();
     let map: HashMap<String, String> = [
-        ("GO_LISTENERS_OFF", "smtp,submission"),
         ("DB_DSN", db.app_dsn()),
         ("DB_WORKER_DSN", db.worker_dsn()),
         ("DB_DIRECT_DSN", &direct),

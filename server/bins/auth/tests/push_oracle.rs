@@ -7,8 +7,8 @@ use hyper::Request;
 use serde_json::{json, Value};
 use setjoin_auth::{body, AuthServer, Config};
 use setjoin_conformance::{fixture, golden, harness::Db};
-use setjoind::{Gateway, RouteTable};
 use setjoin_http_adapters::TrustedProxies;
+use setjoind::{Gateway, RouteTable};
 use std::sync::Arc;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
@@ -68,43 +68,29 @@ async fn auth_server(server: Arc<AuthServer>, mutant: bool) -> Server {
     }
 }
 async fn gateway(auth: std::net::SocketAddr, record: Option<String>) -> Server {
-    let mut inventory: Value = serde_json::from_str(setjoind::inventory::BUNDLED).unwrap();
-    inventory["routes"].as_array_mut().unwrap().retain(|r| {
-        r["listener"] == "auth" || r["path"] == "/auth/push/" || r["path"] == "/auth/backup-codes/"
-    });
-    for r in inventory["routes"]
-        .as_array_mut()
-        .unwrap()
-        .iter_mut()
-        .filter(|_| record.is_some())
-    {
-        r["state"] = json!(if record.is_some() { "OFF" } else { "ON" });
-        r["upstream"] = json!(if record.is_some() {
-            "go-auth"
-        } else {
-            "rust-auth"
-        });
-    }
+    assert!(
+        record.is_none(),
+        "auth fixtures exercise the compiled routes"
+    );
     let gw = Gateway::new(
         setjoind::Config {
-            upstream: record.as_ref().map(|u| u.parse().unwrap()),
             upstream_header_timeout: std::time::Duration::from_secs(30),
             trusted_proxies: TrustedProxies::parse("").unwrap(),
-            edge_limit: Some(setjoin_http_adapters::jmap::limit::EdgeLimit::for_front_door(
-                setjoin_http_adapters::jmap::limit::Limiter::new(60000, 60),
-            )),
+            edge_limit: Some(
+                setjoin_http_adapters::jmap::limit::EdgeLimit::for_front_door(
+                    setjoin_http_adapters::jmap::limit::Limiter::new(60000, 60),
+                ),
+            ),
         },
-        RouteTable::proxy_all(),
+        RouteTable::default(),
     )
-    .unwrap()
-    .with_inventory(&inventory.to_string())
     .unwrap();
-    let gw = if let Some(url) = record {
-        gw.with_auth_upstream(url.parse().unwrap()).unwrap()
-    } else {
-        gw.with_rust_auth_upstream(format!("http://{auth}").parse().unwrap())
-            .unwrap()
-    };
+    let gw = gw.with_edge_routes(|route| {
+        !route.scope.gateway() || matches!(route.path, "/auth/push/" | "/auth/backup-codes/")
+    });
+    let gw = gw
+        .with_rust_auth_upstream(format!("http://{auth}").parse().unwrap())
+        .unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (tx, rx) = oneshot::channel();
@@ -252,7 +238,7 @@ async fn run(route: &str, kind: &str, mutant: bool) -> Result<(), Err> {
     };
     let response = request(gw.addr, method, path, payload.into(), &headers).await?;
     let actual = json!({"format":1,"go_source":SOURCE,"route":registration,"case":format!("{route}-{kind}"),"observation":{"request":{"method":method,"path":path,"body":payload},"response":{"status":response.0,"headers":response.1,"body":response.2},"audit":[],"notify":[],"effects":[]}});
-    assert_go_recording(gw.addr, record.is_some()).await?;
+    assert!(record.is_none(), "only native replay is supported");
     let file = corpus().join(format!("{route}-{kind}.json"));
     let canonical = route.ends_with("-subtree") || method == "HEAD";
     let qualified = corpus()
@@ -294,7 +280,7 @@ async fn run(route: &str, kind: &str, mutant: bool) -> Result<(), Err> {
     if record.is_none() {
         let (_, _, metrics) =
             request(gw.addr, "GET", "/_gateway/metrics", String::new(), &[]).await?;
-        assert!(metrics.contains("setjoin_gateway_proxied_to_go_total 0"));
+        assert!(setjoin_conformance::active_metrics(&metrics));
     }
     gw.close().await;
     server.close().await;
@@ -423,7 +409,7 @@ async fn run_grant(kind: &str, mutant: bool) -> Result<(), Err> {
   let mut actual=json!({"format":1,"go_source":SOURCE,"route":format!("POST {path}"),"case":format!("reauth-{kind}"),"observation":{"request":{"method":"POST","path":path,"body":payload.replace(&b.user.to_string(),"<foreign>")},"response":{"status":status,"headers":headers,"body":raw},"effects":after,"audit":after["audit"],"notify":notifications}});
   if let Some(repeat)=repeat{actual["observation"]["repeat_response"]=repeat;}
   let effects=json!({"format":1,"go_source":SOURCE,"route":format!("POST {path}"),"case":format!("reauth-{kind}-row-effects"),"effects":[{"table":"possession","before":before,"after":after}]});
-  assert_go_recording(gw.addr,record.is_some()).await?;
+  assert!(record.is_none(), "only native replay is supported");
   let file=corpus().join(format!("reauth-{kind}.json"));let rowfile=corpus().join(format!("reauth-{kind}-rows.json"));
   if record.is_some()&&!file.exists(){golden::record(&file,&actual)?;let mut tracer=effects.clone();tracer["case"]=json!(format!("reauth-{kind}-rows"));golden::record(&rowfile,&tracer)?;}
   let qualified=corpus().parent().unwrap().join("qualified").join(format!("reauth-{kind}-rows.json"));
@@ -433,7 +419,7 @@ async fn run_grant(kind: &str, mutant: bool) -> Result<(), Err> {
   let mut tracer=effects.clone();tracer["case"]=json!(format!("reauth-{kind}-rows"));
   golden::compare(&old,&tracer)?;
   golden::compare(&serde_json::from_str::<Value>(&std::fs::read_to_string(qualified)?)?,&effects)?;}
-  if record.is_none(){let (_,_,metrics)=request(gw.addr,"GET","/_gateway/metrics",String::new(),&[]).await?;assert!(metrics.contains("setjoin_gateway_proxied_to_go_total 0"));}else{let (_,_,metrics)=request(gw.addr,"GET","/_gateway/metrics",String::new(),&[]).await?;let hops=metrics.lines().find_map(|line|line.strip_prefix("setjoin_gateway_proxied_to_go_total ")).ok_or("Go-hop metric missing")?.parse::<u64>()?;assert!(hops>0,"recordings must traverse frozen Go");}
+  if record.is_none(){let (_,_,metrics)=request(gw.addr,"GET","/_gateway/metrics",String::new(),&[]).await?;assert!(setjoin_conformance::active_metrics(&metrics));}else{return Err("the host does not support forwarding for recording".into());}
   oracle_receipt(&actual,mutant);
   Ok::<(),Err>(())
  }.await;
@@ -588,7 +574,7 @@ async fn run_totp_grant(kind: &str, mutant: bool) -> Result<(), Err> {
   let mut actual=json!({"format":1,"go_source":SOURCE,"route":format!("POST {path}"),"case":format!("possession-totp-{kind}"),"observation":{"request":{"method":"POST","path":path,"body":payload.replace(&code,"<totp-code>").replace(&b.user.to_string(),"<foreign>")},"response":{"status":status,"headers":headers,"body":raw},"effects":after,"audit":after["audit"],"notify":notifications}});
   if let Some(repeat)=repeat{actual["observation"]["repeat_response"]=repeat;}
   let effects=json!({"format":1,"go_source":SOURCE,"route":format!("POST {path}"),"case":format!("possession-totp-{kind}-row-effects"),"effects":[{"table":"possession","before":before,"after":after}]});
-  assert_go_recording(gw.addr,record.is_some()).await?;
+  assert!(record.is_none(), "only native replay is supported");
   let file=corpus().join(format!("possession-totp-{kind}.json"));let rowfile=corpus().join(format!("possession-totp-{kind}-rows.json"));
   if record.is_some()&&!file.exists(){golden::record(&file,&actual)?;let mut tracer=effects.clone();tracer["case"]=json!(format!("possession-totp-{kind}-rows"));golden::record(&rowfile,&tracer)?;}
   let qualified=corpus().parent().unwrap().join("qualified").join(format!("possession-totp-{kind}-rows.json"));
@@ -598,7 +584,7 @@ async fn run_totp_grant(kind: &str, mutant: bool) -> Result<(), Err> {
   let mut tracer=effects.clone();tracer["case"]=json!(format!("possession-totp-{kind}-rows"));
   golden::compare(&old,&tracer)?;
   golden::compare(&serde_json::from_str::<Value>(&std::fs::read_to_string(qualified)?)?,&effects)?;}
-  if record.is_none(){let (_,_,metrics)=request(gw.addr,"GET","/_gateway/metrics",String::new(),&[]).await?;assert!(metrics.contains("setjoin_gateway_proxied_to_go_total 0"));}else{let (_,_,metrics)=request(gw.addr,"GET","/_gateway/metrics",String::new(),&[]).await?;let hops=metrics.lines().find_map(|line|line.strip_prefix("setjoin_gateway_proxied_to_go_total ")).ok_or("Go-hop metric missing")?.parse::<u64>()?;assert!(hops>0,"recordings must traverse frozen Go");}
+  if record.is_none(){let (_,_,metrics)=request(gw.addr,"GET","/_gateway/metrics",String::new(),&[]).await?;assert!(setjoin_conformance::active_metrics(&metrics));}else{return Err("the host does not support forwarding for recording".into());}
   oracle_receipt(&actual,mutant);
   Ok::<(),Err>(())
  }.await;
@@ -775,7 +761,7 @@ async fn run_generate(kind: &str, mutant: bool) -> Result<(), Err> {
   let mut actual=json!({"format":1,"go_source":SOURCE,"route":format!("POST {path}"),"case":format!("backup-generate-{kind}"),"observation":{"request":{"method":"POST","path":path,"body":payload.replace(&b.user.to_string(),"<foreign>")},"response":{"status":status,"headers":headers,"body":raw},"effects":after,"audit":after["audit"],"notify":notifications}});
   if let Some(repeat)=repeat{actual["observation"]["repeat_response"]=repeat;}
   let effects=json!({"format":1,"go_source":SOURCE,"route":format!("POST {path}"),"case":format!("backup-generate-{kind}-row-effects"),"effects":[{"table":"possession","before":before,"after":after}]});
-  assert_go_recording(gw.addr,record.is_some()).await?;
+  assert!(record.is_none(), "only native replay is supported");
   let file=corpus().join(format!("backup-generate-{kind}.json"));let rowfile=corpus().join(format!("backup-generate-{kind}-rows.json"));
   if record.is_some()&&!file.exists(){golden::record(&file,&actual)?;let mut tracer=effects.clone();tracer["case"]=json!(format!("backup-generate-{kind}-rows"));golden::record(&rowfile,&tracer)?;}
   let qualified=corpus().parent().unwrap().join("qualified").join(format!("backup-generate-{kind}-rows.json"));
@@ -785,7 +771,7 @@ async fn run_generate(kind: &str, mutant: bool) -> Result<(), Err> {
   let mut tracer=effects.clone();tracer["case"]=json!(format!("backup-generate-{kind}-rows"));
   golden::compare(&old,&tracer)?;
   golden::compare(&serde_json::from_str::<Value>(&std::fs::read_to_string(qualified)?)?,&effects)?;}
-  if record.is_none(){let (_,_,metrics)=request(gw.addr,"GET","/_gateway/metrics",String::new(),&[]).await?;assert!(metrics.contains("setjoin_gateway_proxied_to_go_total 0"));}else{let (_,_,metrics)=request(gw.addr,"GET","/_gateway/metrics",String::new(),&[]).await?;let hops=metrics.lines().find_map(|line|line.strip_prefix("setjoin_gateway_proxied_to_go_total ")).ok_or("Go-hop metric missing")?.parse::<u64>()?;assert!(hops>0,"recordings must traverse frozen Go");}
+  if record.is_none(){let (_,_,metrics)=request(gw.addr,"GET","/_gateway/metrics",String::new(),&[]).await?;assert!(setjoin_conformance::active_metrics(&metrics));}else{return Err("the host does not support forwarding for recording".into());}
   oracle_receipt(&actual,mutant);
   Ok::<(),Err>(())
  }.await;
@@ -1149,7 +1135,7 @@ async fn run_backup_verify(kind: &str, mutant: bool) -> Result<(), Err> {
   if let Some(issued)=issued{actual["observation"]["issued_claims"]=issued;}
   if let Some(repeat)=repeat{actual["observation"]["repeat_response"]=repeat;}
   let effects=json!({"format":1,"go_source":SOURCE,"route":format!("POST {path}"),"case":format!("backup-verify-{kind}-row-effects"),"effects":[{"table":"possession","before":before,"after":after}]});
-  assert_go_recording(gw.addr,record.is_some()).await?;
+  assert!(record.is_none(), "only native replay is supported");
   let file=corpus().join(format!("backup-verify-{kind}.json"));let rowfile=corpus().join(format!("backup-verify-{kind}-rows.json"));
   if record.is_some()&&!file.exists(){golden::record(&file,&actual)?;let mut tracer=effects.clone();tracer["case"]=json!(format!("backup-verify-{kind}-rows"));golden::record(&rowfile,&tracer)?;}
   let qualified=corpus().parent().unwrap().join("qualified").join(format!("backup-verify-{kind}-rows.json"));
@@ -1159,7 +1145,7 @@ async fn run_backup_verify(kind: &str, mutant: bool) -> Result<(), Err> {
   let mut tracer=effects.clone();tracer["case"]=json!(format!("backup-verify-{kind}-rows"));
   golden::compare(&old,&tracer)?;
   golden::compare(&serde_json::from_str::<Value>(&std::fs::read_to_string(qualified)?)?,&effects)?;}
-  if record.is_none(){let (_,_,metrics)=request(gw.addr,"GET","/_gateway/metrics",String::new(),&[]).await?;assert!(metrics.contains("setjoin_gateway_proxied_to_go_total 0"));}else{let (_,_,metrics)=request(gw.addr,"GET","/_gateway/metrics",String::new(),&[]).await?;let hops=metrics.lines().find_map(|line|line.strip_prefix("setjoin_gateway_proxied_to_go_total ")).ok_or("Go-hop metric missing")?.parse::<u64>()?;assert!(hops>0,"recordings must traverse frozen Go");}
+  if record.is_none(){let (_,_,metrics)=request(gw.addr,"GET","/_gateway/metrics",String::new(),&[]).await?;assert!(setjoin_conformance::active_metrics(&metrics));}else{return Err("the host does not support forwarding for recording".into());}
   oracle_receipt(&actual,mutant);
   Ok::<(),Err>(())
  }.await;
@@ -1329,7 +1315,7 @@ async fn run_native_register(kind: &str, mutant: bool) -> Result<(), Err> {
   let mut actual=json!({"format":1,"go_source":SOURCE,"route":format!("POST {path}"),"case":format!("native-register-{kind}"),"observation":{"request":{"method":"POST","path":path,"body":payload.replace(&b.user.to_string(),"<foreign>")},"response":{"status":status,"headers":headers,"body":raw},"effects":after,"audit":after["audit"],"notify":notifications}});
   if let Some(repeat)=repeat{actual["observation"]["repeat_response"]=repeat;}
   let effects=json!({"format":1,"go_source":SOURCE,"route":format!("POST {path}"),"case":format!("native-register-{kind}-row-effects"),"effects":[{"table":"possession","before":before,"after":after}]});
-  assert_go_recording(gw.addr,record.is_some()).await?;
+  assert!(record.is_none(), "only native replay is supported");
   let file=corpus().join(format!("native-register-{kind}.json"));let rowfile=corpus().join(format!("native-register-{kind}-rows.json"));
   if record.is_some()&&!file.exists(){golden::record(&file,&actual)?;let mut tracer=effects.clone();tracer["case"]=json!(format!("native-register-{kind}-rows"));golden::record(&rowfile,&tracer)?;}
   let qualified=corpus().parent().unwrap().join("qualified").join(format!("native-register-{kind}-rows.json"));
@@ -1339,7 +1325,7 @@ async fn run_native_register(kind: &str, mutant: bool) -> Result<(), Err> {
   let mut tracer=effects.clone();tracer["case"]=json!(format!("native-register-{kind}-rows"));
   golden::compare(&old,&tracer)?;
   golden::compare(&serde_json::from_str::<Value>(&std::fs::read_to_string(qualified)?)?,&effects)?;}
-  if record.is_none(){let (_,_,metrics)=request(gw.addr,"GET","/_gateway/metrics",String::new(),&[]).await?;assert!(metrics.contains("setjoin_gateway_proxied_to_go_total 0"));}else{let (_,_,metrics)=request(gw.addr,"GET","/_gateway/metrics",String::new(),&[]).await?;let hops=metrics.lines().find_map(|line|line.strip_prefix("setjoin_gateway_proxied_to_go_total ")).ok_or("Go-hop metric missing")?.parse::<u64>()?;assert!(hops>0,"recordings must traverse frozen Go");}
+  if record.is_none(){let (_,_,metrics)=request(gw.addr,"GET","/_gateway/metrics",String::new(),&[]).await?;assert!(setjoin_conformance::active_metrics(&metrics));}else{return Err("the host does not support forwarding for recording".into());}
   oracle_receipt(&actual,mutant);
   Ok::<(),Err>(())
  }.await;
@@ -1377,19 +1363,6 @@ async fn run_native_register(kind: &str, mutant: bool) -> Result<(), Err> {
 #[tokio::test]
 async fn native_register_success() {
     run_native_register("success", false).await.unwrap();
-}
-
-async fn assert_go_recording(addr: std::net::SocketAddr, recording: bool) -> Result<(), Err> {
-    if recording {
-        let (_, _, metrics) = request(addr, "GET", "/_gateway/metrics", String::new(), &[]).await?;
-        let hops = metrics
-            .lines()
-            .find_map(|line| line.strip_prefix("setjoin_gateway_proxied_to_go_total "))
-            .ok_or("Go-hop metric missing")?
-            .parse::<u64>()?;
-        assert!(hops > 0, "a Go golden must traverse the frozen Go upstream");
-    }
-    Ok(())
 }
 
 #[tokio::test]
@@ -1518,7 +1491,7 @@ async fn run_push_verify(kind: &str, mutant: bool) -> Result<(), Err> {
   let mut actual=json!({"format":1,"go_source":SOURCE,"route":format!("POST {path}"),"case":format!("push-verify-{kind}"),"observation":{"request":{"method":"POST","path":path,"body":payload.replace(bearer.strip_prefix("Bearer ").unwrap(),"<mfa-token>").replace(&b.user.to_string(),"<foreign>")},"response":{"status":status,"headers":headers,"body":raw},"effects":after,"audit":after["audit"],"notify":notifications}});
   if let Some(repeat)=repeat{actual["observation"]["repeat_response"]=repeat;}
   let effects=json!({"format":1,"go_source":SOURCE,"route":format!("POST {path}"),"case":format!("push-verify-{kind}-row-effects"),"effects":[{"table":"possession","before":before,"after":after}]});
-  assert_go_recording(gw.addr,record.is_some()).await?;
+  assert!(record.is_none(), "only native replay is supported");
   let file=corpus().join(format!("push-verify-{kind}.json"));let rowfile=corpus().join(format!("push-verify-{kind}-rows.json"));
   if record.is_some()&&!file.exists(){golden::record(&file,&actual)?;let mut tracer=effects.clone();tracer["case"]=json!(format!("push-verify-{kind}-rows"));golden::record(&rowfile,&tracer)?;}
   let qualified=corpus().parent().unwrap().join("qualified").join(format!("push-verify-{kind}-rows.json"));
@@ -1528,7 +1501,7 @@ async fn run_push_verify(kind: &str, mutant: bool) -> Result<(), Err> {
   let mut tracer=effects.clone();tracer["case"]=json!(format!("push-verify-{kind}-rows"));
   golden::compare(&old,&tracer)?;
   golden::compare(&serde_json::from_str::<Value>(&std::fs::read_to_string(qualified)?)?,&effects)?;}
-  if record.is_none(){let (_,_,metrics)=request(gw.addr,"GET","/_gateway/metrics",String::new(),&[]).await?;assert!(metrics.contains("setjoin_gateway_proxied_to_go_total 0"));}else{let (_,_,metrics)=request(gw.addr,"GET","/_gateway/metrics",String::new(),&[]).await?;let hops=metrics.lines().find_map(|line|line.strip_prefix("setjoin_gateway_proxied_to_go_total ")).ok_or("Go-hop metric missing")?.parse::<u64>()?;assert!(hops>0,"recordings must traverse frozen Go");}
+  if record.is_none(){let (_,_,metrics)=request(gw.addr,"GET","/_gateway/metrics",String::new(),&[]).await?;assert!(setjoin_conformance::active_metrics(&metrics));}else{return Err("the host does not support forwarding for recording".into());}
   oracle_receipt(&actual,mutant);
   Ok::<(),Err>(())
  }.await;
@@ -1702,7 +1675,7 @@ async fn run_push_status(kind: &str, mutant: bool) -> Result<(), Err> {
   if let Some(issued)=issued{actual["observation"]["issued_claims"]=issued;}
   if let Some(repeat)=repeat{actual["observation"]["repeat_response"]=repeat;}
   let effects=json!({"format":1,"go_source":SOURCE,"route":format!("POST {path}"),"case":format!("push-status-{kind}-row-effects"),"effects":[{"table":"possession","before":before,"after":after}]});
-  assert_go_recording(gw.addr,record.is_some()).await?;
+  assert!(record.is_none(), "only native replay is supported");
   let file=corpus().join(format!("push-status-{kind}.json"));let rowfile=corpus().join(format!("push-status-{kind}-rows.json"));
   if record.is_some()&&!file.exists(){golden::record(&file,&actual)?;let mut tracer=effects.clone();tracer["case"]=json!(format!("push-status-{kind}-rows"));golden::record(&rowfile,&tracer)?;}
   let qualified=corpus().parent().unwrap().join("qualified").join(format!("push-status-{kind}-rows.json"));
@@ -1712,7 +1685,7 @@ async fn run_push_status(kind: &str, mutant: bool) -> Result<(), Err> {
   let mut tracer=effects.clone();tracer["case"]=json!(format!("push-status-{kind}-rows"));
   golden::compare(&old,&tracer)?;
   golden::compare(&serde_json::from_str::<Value>(&std::fs::read_to_string(qualified)?)?,&effects)?;}
-  if record.is_none(){let (_,_,metrics)=request(gw.addr,"GET","/_gateway/metrics",String::new(),&[]).await?;assert!(metrics.contains("setjoin_gateway_proxied_to_go_total 0"));}else{let (_,_,metrics)=request(gw.addr,"GET","/_gateway/metrics",String::new(),&[]).await?;let hops=metrics.lines().find_map(|line|line.strip_prefix("setjoin_gateway_proxied_to_go_total ")).ok_or("Go-hop metric missing")?.parse::<u64>()?;assert!(hops>0,"recordings must traverse frozen Go");}
+  if record.is_none(){let (_,_,metrics)=request(gw.addr,"GET","/_gateway/metrics",String::new(),&[]).await?;assert!(setjoin_conformance::active_metrics(&metrics));}else{return Err("the host does not support forwarding for recording".into());}
   oracle_receipt(&actual,mutant);
   Ok::<(),Err>(())
  }.await;
@@ -1906,7 +1879,7 @@ async fn run_push_approve(kind: &str, mutant: bool) -> Result<(), Err> {
   let mut actual=json!({"format":1,"go_source":SOURCE,"route":format!("POST {path}"),"case":format!("push-approve-{kind}"),"observation":{"request":{"method":"POST","path":path,"body":observed.to_string()},"response":{"status":status,"headers":headers,"body":raw},"effects":after,"audit":after["audit"],"notify":notifications}});
   if let Some(repeat)=repeat{actual["observation"]["repeat_response"]=repeat;}
   let effects=json!({"format":1,"go_source":SOURCE,"route":format!("POST {path}"),"case":format!("push-approve-{kind}-row-effects"),"effects":[{"table":"possession","before":before,"after":after}]});
-  assert_go_recording(gw.addr,record.is_some()).await?;
+  assert!(record.is_none(), "only native replay is supported");
   let file=corpus().join(format!("push-approve-{kind}.json"));let rowfile=corpus().join(format!("push-approve-{kind}-rows.json"));
   if record.is_some()&&!file.exists(){golden::record(&file,&actual)?;let mut tracer=effects.clone();tracer["case"]=json!(format!("push-approve-{kind}-rows"));golden::record(&rowfile,&tracer)?;}
   let qualified=corpus().parent().unwrap().join("qualified").join(format!("push-approve-{kind}-rows.json"));
@@ -1916,7 +1889,7 @@ async fn run_push_approve(kind: &str, mutant: bool) -> Result<(), Err> {
   let mut tracer=effects.clone();tracer["case"]=json!(format!("push-approve-{kind}-rows"));
   golden::compare(&old,&tracer)?;
   golden::compare(&serde_json::from_str::<Value>(&std::fs::read_to_string(qualified)?)?,&effects)?;}
-  if record.is_none(){let (_,_,metrics)=request(gw.addr,"GET","/_gateway/metrics",String::new(),&[]).await?;assert!(metrics.contains("setjoin_gateway_proxied_to_go_total 0"));}else{let (_,_,metrics)=request(gw.addr,"GET","/_gateway/metrics",String::new(),&[]).await?;let hops=metrics.lines().find_map(|line|line.strip_prefix("setjoin_gateway_proxied_to_go_total ")).ok_or("Go-hop metric missing")?.parse::<u64>()?;assert!(hops>0,"recordings must traverse frozen Go");}
+  if record.is_none(){let (_,_,metrics)=request(gw.addr,"GET","/_gateway/metrics",String::new(),&[]).await?;assert!(setjoin_conformance::active_metrics(&metrics));}else{return Err("the host does not support forwarding for recording".into());}
   oracle_receipt(&actual,mutant);
   Ok::<(),Err>(())
  }.await;
@@ -2169,7 +2142,7 @@ async fn run_push_send(kind: &str, mutant: bool) -> Result<(), Err> {
   let mut actual=json!({"format":1,"go_source":SOURCE,"route":format!("POST {path}"),"case":format!("push-send-{kind}"),"observation":{"request":{"method":"POST","path":path,"body":payload.replace(bearer.strip_prefix("Bearer ").unwrap(),"<mfa-token>").replace(&b.user.to_string(),"<foreign>").replace(&a.user.to_string(),"<actor>")},"response":{"status":status,"headers":headers,"body":raw},"effects":after,"audit":after["audit"],"notify":notifications}});
   if let Some(repeat)=repeat{actual["observation"]["repeat_response"]=repeat;}
   let effects=json!({"format":1,"go_source":SOURCE,"route":format!("POST {path}"),"case":format!("push-send-{kind}-row-effects"),"effects":[{"table":"possession","before":before,"after":after}]});
-  assert_go_recording(gw.addr,record.is_some()).await?;
+  assert!(record.is_none(), "only native replay is supported");
   let file=corpus().join(format!("push-send-{kind}.json"));let rowfile=corpus().join(format!("push-send-{kind}-rows.json"));
   if record.is_some()&&!file.exists(){golden::record(&file,&actual)?;let mut tracer=effects.clone();tracer["case"]=json!(format!("push-send-{kind}-rows"));golden::record(&rowfile,&tracer)?;}
   let qualified=corpus().parent().unwrap().join("qualified").join(format!("push-send-{kind}-rows.json"));
@@ -2179,7 +2152,7 @@ async fn run_push_send(kind: &str, mutant: bool) -> Result<(), Err> {
   let mut tracer=effects.clone();tracer["case"]=json!(format!("push-send-{kind}-rows"));
   golden::compare(&old,&tracer)?;
   golden::compare(&serde_json::from_str::<Value>(&std::fs::read_to_string(qualified)?)?,&effects)?;}
-  if record.is_none(){let (_,_,metrics)=request(gw.addr,"GET","/_gateway/metrics",String::new(),&[]).await?;assert!(metrics.contains("setjoin_gateway_proxied_to_go_total 0"));}else{let (_,_,metrics)=request(gw.addr,"GET","/_gateway/metrics",String::new(),&[]).await?;let hops=metrics.lines().find_map(|line|line.strip_prefix("setjoin_gateway_proxied_to_go_total ")).ok_or("Go-hop metric missing")?.parse::<u64>()?;assert!(hops>0,"recordings must traverse frozen Go");}
+  if record.is_none(){let (_,_,metrics)=request(gw.addr,"GET","/_gateway/metrics",String::new(),&[]).await?;assert!(setjoin_conformance::active_metrics(&metrics));}else{return Err("the host does not support forwarding for recording".into());}
   oracle_receipt(&actual,mutant);
   Ok::<(),Err>(())
  }.await;
@@ -2352,7 +2325,7 @@ async fn run_push_login(kind: &str, mutant: bool) -> Result<(), Err> {
   let mut actual=json!({"format":1,"go_source":SOURCE,"route":format!("POST {path}"),"case":format!("push-login-{kind}"),"observation":{"request":{"method":"POST","path":path,"body":payload.replace(&actor_email,"actor@idmfa3.test").replace(&foreign_email,"foreign@idmfa3.test").replace(&b.user.to_string(),"<foreign>")},"response":{"status":status,"headers":headers,"body":raw},"effects":after,"audit":after["audit"],"notify":notifications}});
   if let Some(challenge)=challenge{actual["observation"]["pending_claims"]=challenge;}
   let effects=json!({"format":1,"go_source":SOURCE,"route":format!("POST {path}"),"case":format!("push-login-{kind}-row-effects"),"effects":[{"table":"possession","before":before,"after":after}]});
-  assert_go_recording(gw.addr,record.is_some()).await?;
+  assert!(record.is_none(), "only native replay is supported");
   let file=corpus().join(format!("push-login-{kind}.json"));let rowfile=corpus().join(format!("push-login-{kind}-rows.json"));
   if record.is_some()&&!file.exists(){golden::record(&file,&actual)?;let mut tracer=effects.clone();tracer["case"]=json!(format!("push-login-{kind}-rows"));golden::record(&rowfile,&tracer)?;}
   let qualified=corpus().parent().unwrap().join("qualified").join(format!("push-login-{kind}-rows.json"));
@@ -2362,7 +2335,7 @@ async fn run_push_login(kind: &str, mutant: bool) -> Result<(), Err> {
   let mut tracer=effects.clone();tracer["case"]=json!(format!("push-login-{kind}-rows"));
   golden::compare(&old,&tracer)?;
   golden::compare(&serde_json::from_str::<Value>(&std::fs::read_to_string(qualified)?)?,&effects)?;}
-  if record.is_none(){let (_,_,metrics)=request(gw.addr,"GET","/_gateway/metrics",String::new(),&[]).await?;assert!(metrics.contains("setjoin_gateway_proxied_to_go_total 0"));}else{let (_,_,metrics)=request(gw.addr,"GET","/_gateway/metrics",String::new(),&[]).await?;let hops=metrics.lines().find_map(|line|line.strip_prefix("setjoin_gateway_proxied_to_go_total ")).ok_or("Go-hop metric missing")?.parse::<u64>()?;assert!(hops>0,"recordings must traverse frozen Go");}
+  if record.is_none(){let (_,_,metrics)=request(gw.addr,"GET","/_gateway/metrics",String::new(),&[]).await?;assert!(setjoin_conformance::active_metrics(&metrics));}else{return Err("the host does not support forwarding for recording".into());}
   oracle_receipt(&actual,mutant);
   Ok::<(),Err>(())
  }.await;
@@ -2425,9 +2398,8 @@ async fn login_challenge(
     let v: Value = serde_json::from_str(raw)?;
     let token = v["mfa_token"].as_str().ok_or("missing challenge")?;
     let _ = fixture;
-    let proof =
-        setjoin_identity::session::Session::verify(token, Some(keys), None, "mailserver")
-            .ok_or("invalid challenge signature")?;
+    let proof = setjoin_identity::session::Session::verify(token, Some(keys), None, "mailserver")
+        .ok_or("invalid challenge signature")?;
     assert_eq!(proof.user(), a.user);
     assert_eq!(proof.text("typ"), "mfa_pending");
     assert_eq!(proof.text("jti").len(), 32);
@@ -2748,7 +2720,7 @@ async fn run_recovery(kind: &str, verify: bool, mutant: bool) -> Result<(), Err>
   if let Some(repeat)=repeat{actual["observation"]["repeat_response"]=repeat;}
   if let Some(issued)=issued{actual["observation"]["issued"]=issued;}
   let effects=json!({"format":1,"go_source":SOURCE,"route":format!("POST {path}"),"case":format!("{prefix}-{kind}-row-effects"),"effects":[{"table":"possession","before":before,"after":after}]});
-  assert_go_recording(gw.addr,record.is_some()).await?;
+  assert!(record.is_none(), "only native replay is supported");
   let file=corpus().join(format!("{prefix}-{kind}.json"));let rowfile=corpus().join(format!("{prefix}-{kind}-rows.json"));
   if record.is_some()&&!file.exists(){golden::record(&file,&actual)?;let mut tracer=effects.clone();tracer["case"]=json!(format!("{prefix}-{kind}-rows"));golden::record(&rowfile,&tracer)?;}
   let qualified=corpus().parent().unwrap().join("qualified").join(format!("{prefix}-{kind}-rows.json"));
@@ -2758,7 +2730,7 @@ async fn run_recovery(kind: &str, verify: bool, mutant: bool) -> Result<(), Err>
   let mut tracer=effects.clone();tracer["case"]=json!(format!("{prefix}-{kind}-rows"));
   golden::compare(&old,&tracer)?;
   golden::compare(&serde_json::from_str::<Value>(&std::fs::read_to_string(qualified)?)?,&effects)?;}
-  if record.is_none(){let (_,_,metrics)=request(gw.addr,"GET","/_gateway/metrics",String::new(),&[]).await?;assert!(metrics.contains("setjoin_gateway_proxied_to_go_total 0"));}else{let (_,_,metrics)=request(gw.addr,"GET","/_gateway/metrics",String::new(),&[]).await?;let hops=metrics.lines().find_map(|line|line.strip_prefix("setjoin_gateway_proxied_to_go_total ")).ok_or("Go-hop metric missing")?.parse::<u64>()?;assert!(hops>0,"recordings must traverse frozen Go");}
+  if record.is_none(){let (_,_,metrics)=request(gw.addr,"GET","/_gateway/metrics",String::new(),&[]).await?;assert!(setjoin_conformance::active_metrics(&metrics));}else{return Err("the host does not support forwarding for recording".into());}
   oracle_receipt(&actual,mutant);
   Ok::<(),Err>(())
  }.await;
@@ -3131,13 +3103,13 @@ async fn run_webauthn_possession(kind: &str, finish: bool, mutant: bool) -> Resu
   let mut actual=json!({"format":1,"go_source":SOURCE,"route":format!("POST {path}"),"case":format!("{prefix}-{kind}"),"observation":{"request":{"method":"POST","path":path,"body":payload.replace(&pending_token,"<pending-token>").replace(&b.user.to_string(),"<foreign>").replace(&a.user.to_string(),"<actor>")},"response":{"status":status,"headers":headers,"body":raw},"effects":after,"audit":after["audit"],"notify":notify}});
       if let Some(repeat)=repeat{actual["observation"]["repeat_response"]=repeat;}
       let effects=json!({"format":1,"go_source":SOURCE,"route":format!("POST {path}"),"case":format!("{prefix}-{kind}-row-effects"),"effects":[{"table":"possession","before":before,"after":after}]});
-      if kind=="csrf"{assert_eq!(status,403);assert_go_recording(gw.addr,false).await?;}else{assert_go_recording(gw.addr,record.is_some()).await?;}
+      if kind=="csrf"{assert_eq!(status,403);} assert!(record.is_none(), "only native replay is supported");
       let file=corpus().join(format!("{prefix}-{kind}.json"));let rowfile=corpus().join(format!("{prefix}-{kind}-rows.json"));let qualified=corpus().parent().unwrap().join("qualified").join(format!("{prefix}-{kind}-rows.json"));
       if record.is_some()&&!file.exists(){golden::record(&file,&actual)?;let mut old=effects.clone();old["case"]=json!(format!("{prefix}-{kind}-rows"));golden::record(&rowfile,&old)?;}
       if record.is_some()&&!qualified.exists(){golden::record(&qualified,&effects)?;}
       let expected:Value=serde_json::from_str(&std::fs::read_to_string(&file)?)?;
       if mutant{assert!(golden::compare(&expected,&actual).unwrap_err().contains("/observation/response/status"),"management begin mutant must detect the status change");}else{golden::compare(&expected,&actual)?;golden::compare(&serde_json::from_str::<Value>(&std::fs::read_to_string(qualified)?)?,&effects)?;}
-      if record.is_none(){let (_,_,metrics)=request(gw.addr,"GET","/_gateway/metrics",String::new(),&[]).await?;assert!(metrics.contains("setjoin_gateway_proxied_to_go_total 0"));}
+      if record.is_none(){let (_,_,metrics)=request(gw.addr,"GET","/_gateway/metrics",String::new(),&[]).await?;assert!(setjoin_conformance::active_metrics(&metrics));}
       oracle_receipt(&actual,mutant);
   Ok::<(),Err>(())
     }.await;
@@ -3510,8 +3482,8 @@ async fn fault_probe(
             commit::CommitCut::AfterCommit
         }
     );
-    let exec = setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 2)
-        .map_err(|e| e.0)?;
+    let exec =
+        setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 2).map_err(|e| e.0)?;
     let keyset = crate::common::fixture_keyset();
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?

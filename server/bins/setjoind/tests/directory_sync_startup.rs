@@ -47,7 +47,8 @@ const AD_RUNTIME: [(&str, &str); 4] = [
 ];
 
 #[tokio::test]
-async fn bundled_directory_sync_is_native_and_both_kill_switches_forward() -> Result<(), BoxError> {
+async fn bundled_directory_sync_is_native_and_invalid_http_settings_are_refused(
+) -> Result<(), BoxError> {
     let Some(db) = Db::for_case("dirsync-executable") else {
         return Ok(());
     };
@@ -89,7 +90,7 @@ async fn bundled_directory_sync_is_native_and_both_kill_switches_forward() -> Re
                 .unwrap()
         })
         .await;
-        for mode in ["native", "all-go", "routes-off", "ad-disabled"] {
+        for mode in ["native", "invalid-capacity", "invalid-proxy", "ad-disabled"] {
             let socket = setjoin_conformance::ports::listener().await;
             let address = socket.local_addr()?;
             drop(socket);
@@ -101,28 +102,21 @@ async fn bundled_directory_sync_is_native_and_both_kill_switches_forward() -> Re
                 )?;
             }
             let mut process = Process(
-                Command::new(env!("CARGO_BIN_EXE_setjoin-server"))
+                Command::new(env!("CARGO_BIN_EXE_setjoind"))
+                    .arg("--subsystems=http")
                     .arg0(format!("gofree-dirsync1-gateway-{mode}"))
                     .env_clear()
                     .env("GATEWAY_LISTEN", address.to_string())
-                    .env("GATEWAY_UPSTREAM", format!("http://{go}"))
-                    .env("GATEWAY_AUTH_UPSTREAM", format!("http://{go}"))
-                    .env(
-                        "GATEWAY_ENABLED",
-                        if mode == "all-go" { "false" } else { "true" },
-                    )
-                    .env(
-                        "GATEWAY_ROUTE_INVENTORY",
-                        if mode == "routes-off" {
-                            "retired.json"
-                        } else {
-                            ""
-                        },
+                    .env("AUTHSERVER_URL", format!("http://{go}"))
+                    .envs((mode == "invalid-capacity").then_some(("GATEWAY_MAX_CONNECTIONS", "0")))
+                    .envs(
+                        (mode == "invalid-proxy")
+                            .then_some(("GATEWAY_TRUSTED_PROXIES", "127.0.0.1/33")),
                     )
                     .envs((mode != "ad-disabled").then_some(("AD_SYNC_ENABLED", "true")))
                     .env("DB_DSN", db.app_dsn())
                     .env("DB_WORKER_DSN", db.worker_dsn())
-                    .env("DB_DIRECT_DSN", &db.dsn)
+                    .env("DB_DIRECT_DSN", &db.direct)
                     .env("DB_ENCRYPTION_KEY", "22".repeat(32))
                     .env("JWT_SECRET", "blobs1-test-jwt-secret-for-recording")
                     .env(
@@ -133,26 +127,20 @@ async fn bundled_directory_sync_is_native_and_both_kill_switches_forward() -> Re
                     .env("CORE_RATE_LIMIT", "100000")
                     .env("ADMIN_RATE_LIMIT", "100000")
                     .stdout(Stdio::null())
-                    .stderr(Stdio::null())
+                    .stderr(Stdio::piped())
                     .spawn_boot()?,
             );
-            if matches!(mode, "all-go" | "routes-off") {
-                let mut exited = None;
-                for _ in 0..500 {
-                    if let Some(status) = process.0.try_wait()? {
-                        exited = Some(status);
-                        break;
-                    }
-                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-                }
-                if !exited.is_some_and(|s| !s.success()) {
-                    return Err(
-                        format!("gateway {mode} should have been rejected: {exited:?}").into(),
-                    );
-                }
-                drop(process);
+            if matches!(mode, "invalid-capacity" | "invalid-proxy") {
+                let diagnostic = if mode == "invalid-capacity" {
+                    "GATEWAY_MAX_CONNECTIONS"
+                } else {
+                    "invalid trusted proxy prefix"
+                };
+                process.0.expect_refusal(diagnostic).await?;
+                assert_eq!(go_count.load(Ordering::SeqCst), 0);
                 continue;
             }
+            process.0.expect_ready().await?;
             let mut ready = false;
             let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
             while tokio::time::Instant::now() < deadline {
@@ -170,11 +158,6 @@ async fn bundled_directory_sync_is_native_and_both_kill_switches_forward() -> Re
             }
             let before = go_count.load(Ordering::SeqCst);
             for (method, path) in NATIVE.iter().chain(AD_RUNTIME.iter()) {
-                let native = (mode == "native" && NATIVE.contains(&(method, path)))
-                    || (mode == "native" && AD_RUNTIME.contains(&(method, path)))
-                    || (mode == "ad-disabled"
-                        && (NATIVE.contains(&(method, path))
-                            || AD_RUNTIME.contains(&(method, path))));
                 let response = send(
                     address,
                     Request::builder()
@@ -194,8 +177,8 @@ async fn bundled_directory_sync_is_native_and_both_kill_switches_forward() -> Re
                 let marker = response.headers().contains_key("x-gofree-dirsync1-go");
                 let bytes = body_bytes(response).await;
                 // A member without an admin grant is denied natively with Go's 403.
-                let expected = if native { 403 } else { 218 };
-                if status != expected || marker == native {
+                let expected = 403;
+                if status != expected || marker {
                     return Err(format!(
                         "{mode}: {method} {path}: {status}, expected {expected}: {bytes:?}"
                     )
@@ -203,33 +186,11 @@ async fn bundled_directory_sync_is_native_and_both_kill_switches_forward() -> Re
                 }
             }
             let forwarded = go_count.load(Ordering::SeqCst) - before;
-            let expected = match mode {
-                "native" => 0,
-                "ad-disabled" => 0,
-                _ => NATIVE.len() + AD_RUNTIME.len(),
-            };
-            if forwarded != expected {
-                return Err(format!("wrong Go forwarding count in {mode}: {forwarded}").into());
-            }
+            assert_eq!(forwarded, 0, "unexpected auth forwarding in {mode}");
             let response = send(address, Request::get("/_gateway/metrics").body(full(""))?).await;
+            assert_eq!(response.status(), 200);
             let metrics = String::from_utf8(body_bytes(response).await.to_vec())?;
-            // The ldap route is F02 as well; every forwarded F02 request is counted, native ones never.
-            let wanted = match mode {
-                "native" => {
-                    "setjoin_gateway_proxied_to_go_by_family_total{family=\"F02\"} 0".to_owned()
-                }
-                "ad-disabled" => {
-                    "setjoin_gateway_proxied_to_go_by_family_total{family=\"F02\"} 0".to_owned()
-                }
-                "routes-off" => format!(
-                    "setjoin_gateway_proxied_to_go_by_family_total{{family=\"F02\"}} {}",
-                    NATIVE.len() + AD_RUNTIME.len()
-                ),
-                _ => String::new(),
-            };
-            if mode != "all-go" && !metrics.contains(&wanted) {
-                return Err(format!("{mode} counter: {metrics}").into());
-            }
+            assert!(setjoin_conformance::active_metrics(&metrics), "{metrics}");
             unsafe {
                 libc::kill(process.0.id() as i32, libc::SIGTERM);
             }

@@ -6,7 +6,9 @@ use crate::common::{self, BoxError};
 use hyper::{Request, Response};
 use serde_json::{json, Map, Value};
 use setjoin_conformance::{fixture, golden, harness::Db};
-use setjoin_http_adapters::{contacts::ContactsRoute, Body, BoxFuture, Intercept, RequestContext, TrustedProxies};
+use setjoin_http_adapters::{
+    contacts::ContactsRoute, Body, BoxFuture, Intercept, RequestContext, TrustedProxies,
+};
 use setjoind::{Config, Gateway, RouteTable};
 use std::sync::Arc;
 
@@ -546,23 +548,15 @@ async fn run_inner(route: &str, label: &str, mutant: bool) -> Result<(), BoxErro
             inner: ContactsRoute { tx_factory: crate::common::tx_factory_with(&exec, &None::<setjoin_pg::WorkerPool>), exec, keys: Arc::new(common::recovery_keys()), issuer: "mailserver".into() },
             changed_status: mutant,
         };
-        let mut inventory: Value = serde_json::from_str(include_str!("../../route-inventory.json"))?;
-        for r in inventory["routes"].as_array_mut().ok_or("routes")? {
-            if r["family"] == "F17" && r["slice"] == "contacts" {
-                r["state"] = json!(if recording { "OFF" } else { "ON" });
-                r["upstream"] = json!(if recording { "go-mail" } else { "local-rust" });
-            }
-        }
+
         let gateway = Gateway::new(
             Config {
-                upstream: go.as_ref().map(|g| format!("http://{}", g.address).parse()).transpose()?,
                 trusted_proxies: TrustedProxies::parse("")?,
                 upstream_header_timeout: setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,
                 edge_limit: None,
             },
-            RouteTable::proxy_all().with(adapter),
-        )?
-        .with_inventory(&inventory.to_string())?;
+            RouteTable::default().with(adapter),
+        )?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
         let server = tokio::spawn(gateway.serve(listener));
@@ -669,8 +663,8 @@ async fn run_inner(route: &str, label: &str, mutant: bool) -> Result<(), BoxErro
         if !recording {
             let metrics = common::send(address, Request::get("/_gateway/metrics").body(common::full(""))?).await;
             let metrics = String::from_utf8(common::body_bytes(metrics).await.to_vec())?;
-            if !metrics.lines().any(|l| l == "setjoin_gateway_proxied_to_go_by_family_total{family=\"F17\"} 0") {
-                return Err(format!("F17 replay forwarded to Go: {metrics}").into());
+            if !setjoin_conformance::active_metrics(&metrics) {
+                return Err(format!("invalid host metrics {metrics}").into());
             }
         }
         server.abort();

@@ -6,8 +6,8 @@ use http_body_util::BodyExt;
 use hyper::{Request, Response};
 use serde_json::{json, Value};
 use setjoin_conformance::harness::Db;
-use setjoind::{Config, Gateway, RouteTable};
 use setjoin_http_adapters::TrustedProxies;
+use setjoind::{Config, Gateway, RouteTable};
 #[tokio::test]
 async fn presence_success_is_native() -> Result<(), BoxError> {
     run("presence", "success").await
@@ -85,19 +85,19 @@ async fn run(route: &str, case: &str) -> Result<(), BoxError> {
   let expected=if recording{None}else{Some(serde_json::from_slice::<Value>(&std::fs::read(&path)?)?)};
   let s3=common::fake_upstream(|_|async{Response::builder().header("content-type","application/xml").body(common::full("<ListMultipartUploadsResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Bucket>mailblobs</Bucket><IsTruncated>false</IsTruncated></ListMultipartUploadsResult>")).unwrap()}).await;
   let oracle=common::go_oracle::start_named(&db,s3,None,"gofree-chat3-deferred").await?;
-  let routes=if oracle.is_some(){RouteTable::proxy_all()}else{
+  let routes=if oracle.is_some(){RouteTable::default()}else{
    let denylist = common::loaded_denylist(&db).await?;
    let commands=std::sync::Arc::new({ let __tx_app = common::patient_exec(db.app.as_deref().unwrap_or(&db.dsn),2)?; setjoin_http_adapters::jmap::JmapCommands { tx_factory: crate::common::tx_factory_with(&__tx_app, &None::<setjoin_pg::WorkerPool>),services:None,worker:None,exec: __tx_app,keys:common::recovery_keys(),issuer:"mailserver".into(),denylist:Some(denylist)} });
-   RouteTable::proxy_all().with(setjoin_http_adapters::jmap::presence::PresenceRoute::new(commands,setjoin_jmap::connections::ConnectionRegistry::default()))
+   RouteTable::default().with(setjoin_http_adapters::jmap::presence::PresenceRoute::new(commands,setjoin_jmap::connections::ConnectionRegistry::default()))
   };
-  let gateway=Gateway::new(Config{upstream:oracle.as_ref().map(|o|format!("http://{}",o.address).parse()).transpose()?,trusted_proxies:TrustedProxies::parse("")?,upstream_header_timeout:setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,edge_limit:None},routes)?;
+  let gateway=Gateway::new(Config{trusted_proxies:TrustedProxies::parse("")?,upstream_header_timeout:setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,edge_limit:None},routes)?;
   let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await?;let address=listener.local_addr()?;let task=tokio::spawn(gateway.serve(listener));
   let response=common::send(address,Request::builder().method(method).uri(&uri).header("host","mail.test").header("origin","http://mail.test").header("content-type","application/json").header("x-request-id","chat3-deferred").header("authorization",format!("Bearer {}",token(if case=="foreign"{foreign.user}else{actor.user}))).body(common::full(body))?).await;
   let status=response.status().as_u16();let headers=response.headers().iter().filter(|(k,_)|!matches!(k.as_str(),"date"|"content-length"|"transfer-encoding")).map(|(k,v)|Ok((k.as_str().to_owned(),Value::String(v.to_str()?.to_owned())))).collect::<Result<serde_json::Map<_,_>,BoxError>>()?;
   let mut body_value:Value=serde_json::from_slice(&common::body_bytes(response).await)?; // checks Go problem bytes before parsing native responses
   if route=="presence"{if let Some(map)=body_value.as_object_mut(){for(id,alias)in[(actor.user,"<actor>"),(foreign.user,"<foreign>")]{if let Some(value)=map.remove(&id.to_string()){map.insert(alias.into(),value);}}}}
   if let Some(instance)=body_value.get_mut("instance"){if instance.as_str()==Some(&format!("/chat/messages/{message}/translate")){*instance="/chat/messages/{id}/translate".into();}}
-  if !recording{let response=common::send(address,Request::builder().uri("/_gateway/metrics").body(common::full(""))?).await;let metrics=String::from_utf8(common::body_bytes(response).await.to_vec())?;assert!(metrics.lines().any(|s|s=="setjoin_gateway_proxied_to_go_total 0"));assert!(metrics.lines().any(|s|s=="setjoin_gateway_proxied_to_go_by_family_total{family=\"F12\"} 0"));}
+  if !recording{let response=common::send(address,Request::builder().uri("/_gateway/metrics").body(common::full(""))?).await;let metrics=String::from_utf8(common::body_bytes(response).await.to_vec())?;assert!(setjoin_conformance::active_metrics(&metrics));}
   task.abort();let _=task.await;drop(oracle);
   let after=deferred_state(&owner,channel,message).await?;
   let audit=owner.query("SELECT jsonb_build_object('action',action,'after',after_state-'_checksum'-'_prev_checksum','targetType',target_type)::text FROM chat_audit_log WHERE channel_id=$1 ORDER BY id",&[&channel]).await?.into_iter().map(|r|serde_json::from_str::<Value>(r.get::<_,&str>(0))).collect::<Result<Vec<_>,_>>()?;

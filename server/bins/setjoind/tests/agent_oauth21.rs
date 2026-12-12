@@ -98,7 +98,6 @@ async fn agent_oauth21_end_to_end() {
         .arg("--subsystems=all")
         .env("DB_DSN", &app_dsn)
         .env("DB_WORKER_DSN", &worker_dsn)
-        .env("DB_OWNER_DSN", &owner_dsn)
         .env("DB_DIRECT_DSN", &app_dsn)
         .env("CONFIG_PATH", &cfg_path)
         .env("NOTIFY_SOCKET", &notify_path)

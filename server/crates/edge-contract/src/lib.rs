@@ -269,6 +269,20 @@ mod tests {
 
     #[test]
     fn route_catalog_registrations_are_covered() {
-        assert!(crate::routes::registrations().count() > 0);
+        for (method, external, pattern) in [
+            (
+                "GET",
+                "/api/chat/channels/{id}/changes",
+                "/chat/channels/{id}/changes",
+            ),
+            ("POST", "/auth/oidc/op/complete", "/auth/oidc/op/complete"),
+        ] {
+            assert!(CONTRACTED_OPERATIONS.contains(&(method, external)));
+            assert!(crate::routes::edge_routes().any(|route| {
+                route.method == method
+                    && route.path == pattern
+                    && route.mount.api_primary() == external.starts_with("/api/")
+            }));
+        }
     }
 }

@@ -1,9 +1,7 @@
-//! The catalog identity-source runtime through the executable (#400):
-//! `RUST_WORKERS_ON=identity-source-runtime` starts only when Go's copy is off
-//! (`GO_WORKERS_OFF`), alone or with the identity toggle observer that wakes it.
-use crate::common::boot::CommandBootExt;
-use crate::common::boot::Child;
+//! Host startup and worker selection for identity source.
 use crate::common;
+use crate::common::boot::Child;
+use crate::common::boot::CommandBootExt;
 use common::BoxError;
 use hyper::Response;
 use setjoin_conformance::harness::Db;
@@ -27,17 +25,16 @@ fn spawn(
     db: &Db,
     workers: &[(&str, &str)],
 ) -> Result<Process, BoxError> {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_setjoin-server"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_setjoind"));
+    command.arg("--subsystems=http,workers");
     command
         .arg0(format!("gofree-dirsync7-gateway-{label}"))
         .env_clear()
         .env("GATEWAY_LISTEN", address.to_string())
-        .env("GATEWAY_UPSTREAM", format!("http://{go}"))
-        .env("GATEWAY_AUTH_UPSTREAM", format!("http://{go}"))
-        .env("GATEWAY_ENABLED", "true")
+        .env("AUTHSERVER_URL", format!("http://{go}"))
         .env("DB_DSN", db.app_dsn())
         .env("DB_WORKER_DSN", db.worker_dsn())
-        .env("DB_DIRECT_DSN", &db.dsn)
+        .env("DB_DIRECT_DSN", &db.direct)
         .env("DB_ENCRYPTION_KEY", "22".repeat(32))
         .env("JWT_SECRET", "blobs1-test-jwt-secret-for-recording")
         .env(
@@ -55,30 +52,28 @@ fn spawn(
 }
 
 #[tokio::test]
-async fn identity_source_runtime_starts_without_go_workers_off() -> Result<(), BoxError> {
+async fn identity_source_runtime_starts_with_explicit_selection() -> Result<(), BoxError> {
     let Some(db) = Db::for_case("identity-source-startup-guard") else {
         return Ok(());
     };
     let go = common::fake_upstream(|_| async { Response::new(common::full("go")) }).await;
     let keys = common::fake_upstream(|_| async { Response::new(common::full("{}")) }).await;
     let cases = [
-        ("no-go-off", "identity-source-runtime", ""),
+        ("single", "identity-source-runtime"),
         (
-            "with-observer-no-go-off",
+            "with-observer",
             "identity-source-runtime,identity-toggle-observer",
-            "",
         ),
         (
-            "with-observer-go-off",
-            "identity-source-runtime,identity-toggle-observer",
-            "identity-source-runtime,identity-toggle-observer",
+            "observer-first",
+            "identity-toggle-observer, identity-source-runtime",
         ),
     ];
-    for (label, rust_on, go_off) in cases {
+    for (label, rust_on) in cases {
         let socket = setjoin_conformance::ports::listener().await;
         let address = socket.local_addr()?;
         drop(socket);
-        let env = vec![("RUST_WORKERS_ON", rust_on), ("GO_WORKERS_OFF", go_off)];
+        let env = vec![("RUST_WORKERS_ON", rust_on)];
         let mut process = spawn(label, address, go, keys, &db, &env)?;
         let mut bound = false;
         let mut exited = None;
@@ -94,10 +89,7 @@ async fn identity_source_runtime_starts_without_go_workers_off() -> Result<(), B
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
-        assert!(
-            bound && exited.is_none(),
-            "{label}: gateway must run without GO_WORKERS_OFF"
-        );
+        assert!(bound && exited.is_none(), "{label}: gateway must run");
     }
     Ok(())
 }

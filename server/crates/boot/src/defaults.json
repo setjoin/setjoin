@@ -52,6 +52,7 @@
   "imap.max_conns": 500,
   "imap.per_user_max_conns": 10,
   "imap.tls_addr": ":993",
+  "internal.api_key": "",
   "internal.domains": "localhost",
   "jwt.expiry": "1h",
   "jwt.issuer": "mailserver",

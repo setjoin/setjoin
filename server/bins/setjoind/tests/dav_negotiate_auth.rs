@@ -20,13 +20,20 @@ use setjoin_authz::{
 };
 use setjoin_config_secret::CryptoProfile;
 use setjoin_conformance::{fixture, harness::Db};
-use setjoin_http_adapters::{caldav::CalDavRoute, carddav::CardDavRoute, dav_auth::{DavBasicAuth, ThreatBridge}, drive_native::NativeTokenRoute, http_gate::{GatewayGuestAllowlist, PolicyGateHttpAdapter}, TrustedProxies};
-use setjoind::{Config, Gateway, RouteTable};
+use setjoin_http_adapters::{
+    caldav::CalDavRoute,
+    carddav::CardDavRoute,
+    dav_auth::{DavBasicAuth, ThreatBridge},
+    drive_native::NativeTokenRoute,
+    http_gate::{GatewayGuestAllowlist, PolicyGateHttpAdapter},
+    TrustedProxies,
+};
 use setjoin_pg::AppPool;
 use setjoin_threat::{
     Config as ThreatConfig, ConnectionMeta, Gate as ThreatGateImpl, ThreatAction, ThreatGate,
     WorkerPools,
 };
+use setjoind::{Config, Gateway, RouteTable};
 use sha1::Sha1;
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -486,7 +493,7 @@ async fn spawn_dav_gateway(
     threat: Arc<dyn ThreatGate>,
     kerberos: Option<Arc<dyn KerberosValidator>>,
     drive_secret: &str,
-    go_upstream: Option<SocketAddr>,
+    auth_upstream: Option<SocketAddr>,
 ) -> Result<RunningServer, BoxError> {
     let worker_exec = setjoin_pg::WorkerPool::from_dsn(&db.dsn, 4).map_err(|e| e.0)?;
     let tx_factory = common::tx_factory(exec, Some(&worker_exec));
@@ -541,23 +548,26 @@ async fn spawn_dav_gateway(
         .with_basic_auth(basic)
         .with_policy_gate(gate.clone());
 
-    let routes = RouteTable::proxy_all()
+    let routes = RouteTable::default()
         .with(caldav)
         .with(carddav)
         .with(drive)
         .with_policy_gate(PolicyGateHttpAdapter::new(gate));
-    let upstream = go_upstream
+    let upstream = auth_upstream
         .map(|a| format!("http://{a}").parse())
         .transpose()?;
     let gw = Gateway::new(
         Config {
-            upstream,
             trusted_proxies: TrustedProxies::parse("")?,
             upstream_header_timeout: Duration::from_secs(5),
             edge_limit: None,
         },
         routes,
     )?;
+    let gw = match upstream {
+        Some(uri) => gw.with_rust_auth_upstream(uri)?,
+        None => gw,
+    };
     let listener = setjoin_conformance::ports::listener().await;
     let addr = listener.local_addr()?;
     let (tx, rx) = tokio::sync::oneshot::channel();
@@ -718,7 +728,7 @@ async fn dav_and_drive_negotiate_native_auth_threat_and_runtime_gates() -> Resul
         set_runtime_flags(&owner, &[]).await?;
         let go_hits = Arc::new(AtomicUsize::new(0));
         let hits_clone = go_hits.clone();
-        let go_upstream = common::fake_upstream(move |_| {
+        let auth_upstream = common::fake_upstream(move |_| {
             let hits = hits_clone.clone();
             async move {
                 hits.fetch_add(1, Ordering::SeqCst);
@@ -740,7 +750,7 @@ async fn dav_and_drive_negotiate_native_auth_threat_and_runtime_gates() -> Resul
             threat_none.clone(),
             Some(verifier.clone()),
             drive_secret,
-            Some(go_upstream),
+            Some(auth_upstream),
         )
         .await?;
         let tok = minter.negotiate_header(&format!("neg-member-{}", member.user), realm);
@@ -789,7 +799,7 @@ async fn dav_and_drive_negotiate_native_auth_threat_and_runtime_gates() -> Resul
             threat.clone(),
             Some(verifier.clone()),
             drive_secret,
-            Some(go_upstream),
+            Some(auth_upstream),
         )
         .await?;
 
@@ -1018,7 +1028,7 @@ async fn dav_and_drive_negotiate_native_auth_threat_and_runtime_gates() -> Resul
             threat.clone(),
             Some(verifier.clone()),
             drive_secret,
-            Some(go_upstream),
+            Some(auth_upstream),
         )
         .await?;
         let tok_ca1 = minter.negotiate_header(&format!("neg-member-{}", member.user), realm);
@@ -1042,7 +1052,7 @@ async fn dav_and_drive_negotiate_native_auth_threat_and_runtime_gates() -> Resul
             threat.clone(),
             Some(verifier.clone()),
             drive_secret,
-            Some(go_upstream),
+            Some(auth_upstream),
         )
         .await?;
         let tok_ca2 = minter.negotiate_header(&format!("neg-member-{}", member.user), realm);
@@ -1086,7 +1096,7 @@ async fn dav_and_drive_negotiate_native_auth_threat_and_runtime_gates() -> Resul
             threat.clone(),
             Some(verifier.clone()),
             drive_secret,
-            Some(go_upstream),
+            Some(auth_upstream),
         )
         .await?;
         let tok_ld = minter.negotiate_header(&format!("neg-member-{}", member.user), realm);
@@ -1133,7 +1143,7 @@ async fn dav_and_drive_negotiate_native_auth_threat_and_runtime_gates() -> Resul
             threat.clone(),
             Some(verifier.clone()),
             drive_secret,
-            Some(go_upstream),
+            Some(auth_upstream),
         )
         .await?;
         let tok_cae = minter.negotiate_header(&format!("neg-member-{}", member.user), realm);
@@ -1188,7 +1198,7 @@ async fn dav_and_drive_negotiate_native_auth_threat_and_runtime_gates() -> Resul
             real_gate,
             Some(verifier.clone()),
             drive_secret,
-            Some(go_upstream),
+            Some(auth_upstream),
         )
         .await?;
         let tok_rl = minter.negotiate_header(&format!("neg-member-{}", member.user), realm);

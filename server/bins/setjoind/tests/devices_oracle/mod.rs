@@ -6,8 +6,8 @@
 use crate::common::{self, BoxError};
 use hyper::{Request, Response};
 use serde_json::{json, Value};
-use setjoin_conformance::{golden, harness::Db};
 use setjoin_admin_adapters::devices::DevicesRoute;
+use setjoin_conformance::{golden, harness::Db};
 use setjoin_http_adapters::{Body, BoxFuture, Intercept, RequestContext, TrustedProxies};
 use setjoind::{Config, Gateway, RouteTable};
 use std::sync::Arc;
@@ -214,24 +214,15 @@ async fn run_inner(action: &str, kind: &str, fault: Option<&str>) -> Result<(), 
             } },
             changed_status: mutant,
         };
-        let mut inventory: Value = serde_json::from_str(include_str!("../../route-inventory.json"))?;
-        for r in inventory["routes"].as_array_mut().ok_or("routes")? {
-            if r["family"] == "F07" && r["slice"] == "mdm" {
-                r["state"] = json!(if recording { "OFF" } else { "ON" });
-                r["upstream"] = json!(if recording { "go-mail" } else { "local-rust" });
-                r["oracle_commands"] = json!([""]);
-            }
-        }
+
         let gateway = Gateway::new(
             Config {
-                upstream: go.as_ref().map(|g| format!("http://{}", g.address).parse()).transpose()?,
                 trusted_proxies: TrustedProxies::parse("")?,
                 upstream_header_timeout: setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,
                 edge_limit: None,
             },
-            RouteTable::proxy_all().with(adapter),
-        )?
-        .with_inventory(&inventory.to_string())?;
+            RouteTable::default().with(adapter),
+        )?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
         let server = tokio::spawn(gateway.serve(listener));
@@ -347,8 +338,8 @@ async fn run_inner(action: &str, kind: &str, fault: Option<&str>) -> Result<(), 
         if !recording {
             let metrics = common::send(address, Request::get("/_gateway/metrics").body(common::full(""))?).await;
             let metrics = String::from_utf8(common::body_bytes(metrics).await.to_vec())?;
-            if !metrics.lines().any(|l| l == "setjoin_gateway_proxied_to_go_by_family_total{family=\"F07\"} 0") {
-                return Err(format!("F07 replay forwarded to Go: {metrics}").into());
+            if !setjoin_conformance::active_metrics(&metrics) {
+                return Err(format!("invalid host metrics {metrics}").into());
             }
         }
         server.abort();
@@ -534,9 +525,11 @@ fn normalize_wave4b_devices_effects(action: &str, label: &str, effects: &mut Val
 
 // Same seeded device, initial state, permission and command as the frozen successful revoke.
 fn transition_rls_reference() -> Value {
-    let reference = include_str!("../../../../tests/conformance/devices/goldens/transition-revoke.json");
-    let doc: Value = serde_json::from_str(&reference.replace("lost <phone> & stolen", "row security"))
-        .expect("valid frozen transition-revoke observation");
+    let reference =
+        include_str!("../../../../tests/conformance/devices/goldens/transition-revoke.json");
+    let doc: Value =
+        serde_json::from_str(&reference.replace("lost <phone> & stolen", "row security"))
+            .expect("valid frozen transition-revoke observation");
     doc["observation"].clone()
 }
 
@@ -562,25 +555,15 @@ pub async fn mdm_devices_filters_query() -> Result<(), BoxError> {
                 issuer: "mailserver".into(),
             }
         };
-        let mut inventory: Value =
-            serde_json::from_str(include_str!("../../route-inventory.json"))?;
-        for r in inventory["routes"].as_array_mut().ok_or("routes")? {
-            if r["family"] == "F07" && r["slice"] == "mdm" {
-                r["state"] = json!("ON");
-                r["upstream"] = json!("local-rust");
-                r["oracle_commands"] = json!([""]);
-            }
-        }
+
         let gateway = Gateway::new(
             Config {
-                upstream: None,
                 trusted_proxies: TrustedProxies::parse("")?,
                 upstream_header_timeout: setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,
                 edge_limit: None,
             },
-            RouteTable::proxy_all().with(adapter),
-        )?
-        .with_inventory(&inventory.to_string())?;
+            RouteTable::default().with(adapter),
+        )?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
         let server = tokio::spawn(gateway.serve(listener));

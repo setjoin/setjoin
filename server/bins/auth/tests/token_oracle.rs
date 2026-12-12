@@ -13,8 +13,8 @@ use hyper::Request;
 use serde_json::{json, Value};
 use setjoin_auth::{body, AuthServer, Config};
 use setjoin_conformance::{fixture, golden, harness::Db};
-use setjoind::{Gateway, RouteTable};
 use setjoin_http_adapters::TrustedProxies;
+use setjoind::{Gateway, RouteTable};
 use std::sync::Arc;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
@@ -38,7 +38,17 @@ impl Drop for Server {
         self.task.abort();
     }
 }
+type AuthRequests = Arc<std::sync::Mutex<Vec<(String, String)>>>;
+
 async fn auth_server(server: Arc<AuthServer>, mutant: bool) -> Server {
+    observed_auth_server(server, mutant, None).await
+}
+
+async fn observed_auth_server(
+    server: Arc<AuthServer>,
+    mutant: bool,
+    observed: Option<AuthRequests>,
+) -> Server {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (tx, rx) = oneshot::channel();
@@ -49,9 +59,12 @@ async fn auth_server(server: Arc<AuthServer>, mutant: bool) -> Server {
             tokio::select! {
              _=&mut rx=>break,
              accepted=listener.accept()=>{
-              let (stream,peer)=accepted.unwrap();let server=server.clone();
+              let (stream,peer)=accepted.unwrap();let server=server.clone();let observed=observed.clone();
               connections.spawn(async move {
                let service=hyper::service::service_fn(move |mut req:Request<hyper::body::Incoming>|{
+                if let Some(seen) = &observed {
+                    seen.lock().unwrap().push((req.method().to_string(), req.uri().path().to_owned()));
+                }
                 let server=server.clone();req.extensions_mut().insert(setjoin_auth::ConnectionMeta{peer,tls:false});
                 async move {
                  let mut response=server.handle(req.map(|b|b.map_err(std::io::Error::other).boxed())).await;
@@ -74,39 +87,27 @@ async fn auth_server(server: Arc<AuthServer>, mutant: bool) -> Server {
     }
 }
 async fn gateway(auth: std::net::SocketAddr, record: Option<String>) -> Server {
-    let mut inventory: Value = serde_json::from_str(setjoind::inventory::BUNDLED).unwrap();
-    inventory["routes"]
-        .as_array_mut()
-        .unwrap()
-        .retain(|r| r["listener"] == "auth");
-    for r in inventory["routes"].as_array_mut().unwrap() {
-        r["state"] = json!(if record.is_some() { "OFF" } else { "ON" });
-        r["upstream"] = json!(if record.is_some() {
-            "go-auth"
-        } else {
-            "rust-auth"
-        });
-    }
+    assert!(
+        record.is_none(),
+        "auth fixtures exercise the compiled routes"
+    );
     let gw = Gateway::new(
         setjoind::Config {
-            upstream: record.as_ref().map(|u| u.parse().unwrap()),
             upstream_header_timeout: std::time::Duration::from_secs(30),
             trusted_proxies: TrustedProxies::parse("").unwrap(),
-            edge_limit: Some(setjoin_http_adapters::jmap::limit::EdgeLimit::for_front_door(
-                setjoin_http_adapters::jmap::limit::Limiter::new(60000, 60),
-            )),
+            edge_limit: Some(
+                setjoin_http_adapters::jmap::limit::EdgeLimit::for_front_door(
+                    setjoin_http_adapters::jmap::limit::Limiter::new(60000, 60),
+                ),
+            ),
         },
-        RouteTable::proxy_all(),
+        RouteTable::default(),
     )
-    .unwrap()
-    .with_inventory(&inventory.to_string())
     .unwrap();
-    let gw = if let Some(url) = record {
-        gw.with_auth_upstream(url.parse().unwrap()).unwrap()
-    } else {
-        gw.with_rust_auth_upstream(format!("http://{auth}").parse().unwrap())
-            .unwrap()
-    };
+    let gw = gw.with_auth_routes();
+    let gw = gw
+        .with_rust_auth_upstream(format!("http://{auth}").parse().unwrap())
+        .unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (tx, rx) = oneshot::channel();
@@ -970,7 +971,7 @@ async fn run_mode(route: &str, kind: &str, mutation: Option<&str>) -> Result<(),
   }else{golden::compare(&expected,&actual)?;println!("GOLDEN-REPLAY: {method} {path} :: {route}-{kind}");}
   if record.is_none(){
    let (_,_,metrics)=request(gw.addr,"GET","/_gateway/metrics",String::new(),&[]).await?;
-   if !metrics.contains("setjoin_gateway_proxied_to_go_total 0"){return Err(format!("unexpected Go hop: {metrics}").into());}
+   if !setjoin_conformance::active_metrics(&metrics){return Err(format!("invalid host metrics {metrics}").into());}
   }
   Ok::<(),Err>(())
  }.await;
@@ -1697,7 +1698,6 @@ async fn bootstrap_unicode_surrogate() {
 
 async fn gateway_front_door(
     auth: std::net::SocketAddr,
-    go_upstream: Option<std::net::SocketAddr>,
     exec: setjoin_pg::AppPool,
     secret: &str,
 ) -> Server {
@@ -1713,32 +1713,28 @@ async fn gateway_front_door(
     }));
     let gate = Arc::new(
         setjoin_authz::policy_gate::PolicyGate::new(exec.clone(), Arc::new(keys), "mailserver")
-            .with_guest_allowlist(Arc::new(setjoin_http_adapters::http_gate::GatewayGuestAllowlist)),
+            .with_guest_allowlist(Arc::new(
+                setjoin_http_adapters::http_gate::GatewayGuestAllowlist,
+            )),
     );
-    let table = RouteTable::proxy_all()
+    let table = RouteTable::default()
         .with_policy_gate(setjoin_http_adapters::http_gate::PolicyGateHttpAdapter::new(gate));
     let gw = Gateway::new(
         setjoind::Config {
-            upstream: go_upstream.map(|addr| format!("http://{addr}").parse().unwrap()),
             upstream_header_timeout: std::time::Duration::from_secs(30),
             trusted_proxies: TrustedProxies::parse("").unwrap(),
-            edge_limit: Some(setjoin_http_adapters::jmap::limit::EdgeLimit::for_front_door(
-                setjoin_http_adapters::jmap::limit::Limiter::new(60000, 60),
-            )),
+            edge_limit: Some(
+                setjoin_http_adapters::jmap::limit::EdgeLimit::for_front_door(
+                    setjoin_http_adapters::jmap::limit::Limiter::new(60000, 60),
+                ),
+            ),
         },
         table,
     )
     .unwrap()
-    .with_inventory(setjoind::inventory::BUNDLED)
-    .unwrap()
     .with_rust_auth_upstream(format!("http://{auth}").parse().unwrap())
     .unwrap();
-    let gw = if let Some(addr) = go_upstream {
-        gw.with_auth_upstream(format!("http://{addr}").parse().unwrap())
-            .unwrap()
-    } else {
-        gw
-    };
+
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (tx, rx) = oneshot::channel();
@@ -1786,7 +1782,7 @@ fn sign_member_token(
 async fn setup_terms_gateway_fixture(
     c: &tokio_postgres::Client,
     db: &Db,
-    go_auth: Option<std::net::SocketAddr>,
+    observed: Option<AuthRequests>,
 ) -> Result<(String, Seed, i64, Server, Server, Vec<String>), Err> {
     c.query_one(
         "SELECT pg_advisory_lock(hashtextextended('gofree-idlogin1-oracle',0))",
@@ -1811,8 +1807,13 @@ async fn setup_terms_gateway_fixture(
     let cfg = Config::for_secret(secret.clone());
     let exec =
         setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).map_err(|e| e.0)?;
-    let auth = auth_server(Arc::new(AuthServer::load(exec.clone(), cfg).await?), false).await;
-    let gw = gateway_front_door(auth.addr, go_auth, exec, &secret).await;
+    let auth = observed_auth_server(
+        Arc::new(AuthServer::load(exec.clone(), cfg).await?),
+        false,
+        observed,
+    )
+    .await;
+    let gw = gateway_front_door(auth.addr, exec, &secret).await;
     Ok((secret, seed, tou, auth, gw, receipts))
 }
 
@@ -1831,10 +1832,10 @@ async fn cleanup_terms_gateway(
     Ok(())
 }
 
-async fn assert_zero_go_hops(addr: std::net::SocketAddr) -> Result<(), Err> {
+async fn assert_native_metrics(addr: std::net::SocketAddr) -> Result<(), Err> {
     let (_, _, metrics) = request(addr, "GET", "/_gateway/metrics", String::new(), &[]).await?;
-    if !metrics.contains("setjoin_gateway_proxied_to_go_total 0") {
-        return Err(format!("unexpected Go hop: {metrics}").into());
+    if !setjoin_conformance::active_metrics(&metrics) {
+        return Err(format!("invalid host metrics {metrics}").into());
     }
     Ok(())
 }
@@ -1901,7 +1902,7 @@ async fn terms_gateway_pending_and_api_alias() -> Result<(), Err> {
                 assert_eq!(st, want, "{path} {label}: {body}");
             }
         }
-        assert_zero_go_hops(gw.addr).await?;
+        assert_native_metrics(gw.addr).await?;
         Ok::<(), Err>(())
     }
     .await;
@@ -2006,7 +2007,7 @@ async fn terms_gateway_accept_and_api_alias() -> Result<(), Err> {
         .await?;
         assert_eq!(st_disabled, 409);
 
-        assert_zero_go_hops(gw.addr).await?;
+        assert_native_metrics(gw.addr).await?;
         Ok::<(), Err>(())
     }
     .await;
@@ -2055,7 +2056,7 @@ async fn terms_gateway_outer_csrf() -> Result<(), Err> {
             .await?
             .get(0);
         assert_eq!(rows, 0, "outer CSRF must block before authserverd runs");
-        assert_zero_go_hops(gw.addr).await?;
+        assert_native_metrics(gw.addr).await?;
         Ok::<(), Err>(())
     }
     .await;
@@ -2127,7 +2128,7 @@ async fn terms_gateway_rate_limit() -> Result<(), Err> {
             st_accept, 429,
             "shared authLimit bucket must 429: {accept_body}"
         );
-        assert_zero_go_hops(gw.addr).await?;
+        assert_native_metrics(gw.addr).await?;
         Ok::<(), Err>(())
     }
     .await;
@@ -2213,7 +2214,7 @@ async fn terms_gateway_guest_admission() -> Result<(), Err> {
             .await?;
             assert_eq!(st, 404, "active guest {method} {path}: {raw}");
         }
-        assert_zero_go_hops(gw.addr).await?;
+        assert_native_metrics(gw.addr).await?;
         Ok::<(), Err>(())
     }
     .await;
@@ -2249,49 +2250,8 @@ async fn terms_gateway_dpop_bound_handled_natively() -> Result<(), Err> {
     let c = db.connect().await?;
 
     let seen = Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let mock_addr = listener.local_addr()?;
-    let (stop_tx, stop_rx) = oneshot::channel();
-    let seen_srv = seen.clone();
-    let mock_task = tokio::spawn(async move {
-        let mut conns = tokio::task::JoinSet::new();
-        tokio::pin!(stop_rx);
-        loop {
-            tokio::select! {
-                _ = &mut stop_rx => break,
-                accepted = listener.accept() => {
-                    let (stream, _) = accepted.unwrap();
-                    let seen_conn = seen_srv.clone();
-                    conns.spawn(async move {
-                        let service = hyper::service::service_fn(move |req: Request<hyper::body::Incoming>| {
-                            let seen_req = seen_conn.clone();
-                            async move {
-                                let method = req.method().as_str().to_owned();
-                                let uri = req.uri().path_and_query().map(|pq| pq.as_str()).unwrap_or("").to_owned();
-                                seen_req.lock().unwrap().push((method, uri));
-                                Ok::<_, std::convert::Infallible>(
-                                    hyper::Response::builder().status(599).body(body("")).unwrap()
-                                )
-                            }
-                        });
-                        let _ = hyper_util::server::conn::auto::Builder::new(hyper_util::rt::TokioExecutor::new())
-                            .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
-                            .await;
-                    });
-                }
-            }
-        }
-        conns.abort_all();
-        while conns.join_next().await.is_some() {}
-    });
-    let mock_go = Server {
-        stop: Some(stop_tx),
-        task: mock_task,
-        addr: mock_addr,
-    };
-
     let (secret, seed, tou, auth, gw, receipts) =
-        setup_terms_gateway_fixture(&c, &db, Some(mock_go.addr)).await?;
+        setup_terms_gateway_fixture(&c, &db, Some(seen.clone())).await?;
     let key = common::dpop::key(71);
     let (_, jkt) = common::dpop::jwk_and_jkt(&key);
     let bound = sign_member_token(
@@ -2336,9 +2296,13 @@ async fn terms_gateway_dpop_bound_handled_natively() -> Result<(), Err> {
                 hs.get("www-authenticate").and_then(|v| v.as_str()),
                 &raw,
             );
-            assert!(
-                seen.lock().unwrap().is_empty(),
-                "{method} {path} without DPoP proof must fail natively without forwarding to Go"
+            let requests = std::mem::take(&mut *seen.lock().unwrap());
+            // The public /api mount is removed before dispatch to the auth listener.
+            let auth_path = path.strip_prefix("/api").unwrap_or(path);
+            assert_eq!(
+                requests,
+                [(method.to_owned(), auth_path.to_owned())],
+                "{method} {path}"
             );
         }
 
@@ -2385,18 +2349,20 @@ async fn terms_gateway_dpop_bound_handled_natively() -> Result<(), Err> {
         )
         .await?;
         assert_eq!(st, 204, "POST /terms/accept with valid DPoP: {raw}");
-        assert!(
-            seen.lock().unwrap().is_empty(),
-            "DPoP terms routes must execute natively with zero Go hops"
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [
+                ("GET".into(), "/terms/pending".into()),
+                ("POST".into(), "/terms/accept".into())
+            ]
         );
-        assert_zero_go_hops(gw.addr).await?;
+        assert_native_metrics(gw.addr).await?;
         Ok::<(), Err>(())
     }
     .await;
 
     gw.close().await;
     auth.close().await;
-    mock_go.close().await;
     cleanup_terms_gateway(&c, &seed, &receipts).await?;
     res
 }

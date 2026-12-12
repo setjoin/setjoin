@@ -252,23 +252,15 @@ async fn put_admin_offline_enabled_returns_410_retired() -> Result<(), common::B
         keys: std::sync::Arc::new(common::recovery_keys()),
         issuer: "mailserver".into(),
     };
-    let mut inv: serde_json::Value = serde_json::from_str(include_str!("../route-inventory.json"))?;
-    for r in inv["routes"].as_array_mut().unwrap() {
-        if r["method"] == "PUT" && r["path"] == "/admin/offline/enabled" {
-            r["state"] = serde_json::json!("ON");
-            r["upstream"] = serde_json::json!("local-rust");
-        }
-    }
+
     let gateway = setjoind::Gateway::new(
         setjoind::Config {
-            upstream: None,
             trusted_proxies: setjoin_http_adapters::TrustedProxies::parse("")?,
             upstream_header_timeout: setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,
             edge_limit: None,
         },
-        setjoind::RouteTable::proxy_all().with(route),
-    )?
-    .with_inventory(&inv.to_string())?;
+        setjoind::RouteTable::default().with(route),
+    )?;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;
     let server = tokio::spawn(gateway.serve(listener));

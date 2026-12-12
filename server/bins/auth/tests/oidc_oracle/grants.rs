@@ -156,8 +156,8 @@ impl Env {
         common::restore_receipts(&self.c, &self.receipts).await;
         fixture::remove(&self.c, &self.a).await?;
         fixture::remove(&self.c, &self.b).await?;
-        if !self.recording && !metrics?.2.contains("setjoin_gateway_proxied_to_go_total 0") {
-            return Err("native OP used a Go upstream".into());
+        if !self.recording && !setjoin_conformance::active_metrics(&metrics?.2) {
+            return Err("invalid host metrics".into());
         }
         Ok(())
     }

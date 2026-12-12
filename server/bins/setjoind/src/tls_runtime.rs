@@ -10,11 +10,6 @@ fn listed(get: &dyn Fn(&str) -> Option<String>, key: &str, name: &str) -> bool {
         .any(|part| part.trim() == name)
 }
 
-/// Retained for caller compatibility; Go-free cutover (#359) no longer requires `GO_WORKERS_OFF`.
-pub fn guard(_get: &dyn Fn(&str) -> Option<String>) -> Result<(), String> {
-    Ok(())
-}
-
 use crate::cert_monitor::{CertMonitor, Certificate};
 use setjoin_pg::cert_monitor::CertMonitorDatabase;
 use std::{sync::Arc, time::Duration};
@@ -77,7 +72,6 @@ pub async fn start(
     frontend: Arc<setjoin_tls::Frontend>,
     get: &dyn Fn(&str) -> Option<String>,
 ) -> Result<Running, String> {
-    guard(get)?;
     let mut running = Running {
         stop: CancellationToken::new(),
         tasks: Vec::new(),
@@ -153,15 +147,11 @@ pub fn guard_activation(
     get: &dyn Fn(&str) -> Option<String>,
     has_https: bool,
 ) -> Result<(), String> {
-    guard(get)?;
     if has_https && !listed(get, "RUST_WORKERS_ON", HTTP_TLS) {
         return Err("the https descriptor requires RUST_WORKERS_ON=http-tls".into());
     }
     if listed(get, "RUST_WORKERS_ON", HTTP_TLS) && !has_https {
         return Err("http-tls requires the socket-activated descriptor named `https`".into());
-    }
-    if has_https && matches!(get("GATEWAY_ENABLED").as_deref(), Some("false" | "0")) {
-        return Err("the native https listener requires the Rust front door".into());
     }
     if !has_https && listed(get, "RUST_WORKERS_ON", CERT_MONITOR) {
         return Err("TLS workers require the activated https listener".into());

@@ -1,4 +1,4 @@
-//! HTTP route table builder extracted from `bins/setjoind/src/bin/setjoin-server.rs` (#543).
+//! HTTP route table construction for setjoind.
 
 use std::sync::Arc;
 
@@ -46,8 +46,8 @@ pub struct RouteDeps {
 ///
 /// When `deps.auth_authority` is `Some`, token verification uses
 /// [`AuthKeySource`] directly (never loading `JWT_SECRET` or
-/// `SM2_PRIVATE_KEY_FILE` on non-`auth` nodes). Otherwise falls back to legacy
-/// `setjoin-server` `Jwks` + env key loading.
+/// `SM2_PRIVATE_KEY_FILE` on non-`auth` nodes). Otherwise it builds a JWKS verifier
+/// from the selected subsystem configuration.
 pub async fn build(
     settings: &crate::configuration::Settings,
     deps: RouteDeps,
@@ -647,7 +647,7 @@ async fn build_with_keys<K: KeySource + 'static>(
         issuer: issuer.clone(),
         authserver_url: env("SCIM_AUTHSERVER_URL")
             .unwrap_or_else(|| "http://localhost:8443".into()),
-        internal_key: env("INTERNAL_API_KEY").unwrap_or_default(),
+        internal_key: settings.string("internal.api_key"),
         authority: auth_authority.clone(),
         dispatcher: webhook.ok_or("DB_DSN is required for the webhook dispatcher")?,
         tx_factory: tx_factory.clone(),
@@ -736,7 +736,7 @@ async fn build_with_keys<K: KeySource + 'static>(
         issuer: issuer.clone(),
         authserver_url: env("SCIM_AUTHSERVER_URL")
             .unwrap_or_else(|| "http://localhost:8443".into()),
-        internal_key: env("INTERNAL_API_KEY").unwrap_or_default(),
+        internal_key: settings.string("internal.api_key"),
         authority: auth_authority.clone(),
     };
     let mut drive_native = crate::drive_native::NativeTokenRoute::new(
@@ -825,7 +825,8 @@ async fn build_with_keys<K: KeySource + 'static>(
         push.allowed_host = hostname;
     }
     let event_source = crate::jmap::sse::EventSourceRoute::new(&push);
-    let presence = crate::jmap::presence::PresenceRoute::new(commands.clone(),push.registry.clone());
+    let presence =
+        crate::jmap::presence::PresenceRoute::new(commands.clone(), push.registry.clone());
     let agent = crate::agent::AgentRoute {
         exec: exec.clone(),
         tx_factory: tx_factory.clone(),

@@ -4,7 +4,7 @@
 //!
 //! Both run on the worker credential: the sweep, the zero-ref chunk queue and
 //! the render queue are cross-tenant by design. Both have shared effects (row
-//! deletes, S3 deletes and puts), so Go's copy must be off first. The chunk GC
+//! deletes, S3 deletes and puts). The chunk GC
 //! and the canonical-orphan reaper keep Go's two-transaction shape with the
 //! per-key advisory lock held across the storage delete (ARCH-028 exception:
 //! the unit spans an S3 call, so no reducer can own it).
@@ -881,8 +881,10 @@ mod tests {
 
     #[tokio::test]
     async fn drive_workers_unreachable_pool_paths() {
-        assert!(parse_canonical_chunk_key(&format!("drive/chunks/{}", "a".repeat(64))).is_some()
-            || parse_canonical_chunk_key("bad").is_none());
+        assert!(
+            parse_canonical_chunk_key(&format!("drive/chunks/{}", "a".repeat(64))).is_some()
+                || parse_canonical_chunk_key("bad").is_none()
+        );
         let fast = WorkerPool::from_dsn_with(
             "postgres://u:p@127.0.0.1:1/db",
             1,

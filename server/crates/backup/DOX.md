@@ -11,10 +11,10 @@ field while signing. Every object key has its own authenticated sidecar.
 
 `worker::Engine` runs under setjoind when BACKUP_PROVIDER/BACKUP_BUCKET are
 configured and the private hex Ed25519 seed is valid. Startup requires
-`GO_WORKERS_OFF` to contain `backup-engine`, `DB_DIRECT_DSN` for backup_run LISTEN,
-and DB_DSN (DB_WORKER_DSN takes precedence for global inventory/bookkeeping).
-`RUST_BACKUP_ENGINE_ENABLED=false` disables Rust; rollback must also remove the
-Go off-switch. Invalid signing keys disable backups as Go does. Process-local
+`DB_DIRECT_DSN` for backup_run LISTEN, `DB_DSN` for requests and
+`DB_WORKER_DSN` for global inventory and bookkeeping.
+`RUST_BACKUP_ENGINE_ENABLED=false` disables backups. Invalid signing keys
+also disable backups. Process-local
 session workers retain their independent ownership.
 
 Startup reclaims stranded running rows and drains pending runs. Each notification
@@ -91,8 +91,8 @@ and the process-oracle flock coordinates only these Python harnesses, not the
 workspace's other DB fixtures. Do not overlap an ad hoc replay with the Rust gate.
 
 The gateway process replay `backup_keeps_go_parity_with_recovery_cleanup_enabled`
-sets both backup-engine and mail-recovery-cleanup in the Rust worker list and
-Go off-switch. It requires the same frozen backup tick effects and clean shutdown
+checks the backup engine while mail-recovery-cleanup runs. It requires the
+same frozen backup tick effects and clean shutdown
 while the Blobs cleanup task runs independently. Select this combination manually
 with MAILCTL_WORKER_WITH_RECOVERY=1 and MAILCTL_WORKER_CASE=worker in backup_worker.py.
 

@@ -4,9 +4,8 @@
 s2s transport: the wire codec, the mutual-certificate handshake (dial and
 accept), the bounded accept loop, the per-peer Receiver/Sender pair, federated
 typing, SRV discovery and the reconcile-driven `Service`. The gateway now owns the whole listener through the inherited
-`federation` socket (#347), with Go's complete `federation-service` disabled
-through `GO_WORKERS_OFF`. No authority lives here: sequencing, dedup, allow-list and apply are reducer calls
-on the worker credential (`DB_WORKER_DSN`, else `DB_DSN`), so federation tables
+`federation` socket (#347). Sequencing, deduplication, allow-list and apply
+use reducers on the worker credential (`DB_WORKER_DSN`), so federation tables
 (FORCE RLS deny-all to the request role) are reachable only through it.
 
 ## Parity contract (ARCH-029)
@@ -132,10 +131,8 @@ With all of `FEDERATION_LOCAL_DOMAIN` (trimmed/lowercase), `FEDERATION_CERT`
 and `FEDERATION_KEY` configured it is ON without a Rust routing flag. Missing
 static configuration or invalid leaf material stays inert, matching Go. Without
 an inherited socket it logs an error and leaves federation inert while HTTP keeps
-serving. With the socket, complete configuration requires
-`GO_WORKERS_OFF=federation-service`, `DB_DSN` and `DB_DIRECT_DSN`;
-`DB_WORKER_DSN` selects the separate federation worker pool.
-The Go switch disables both accepting and dialing; no TCP proxy exists.
+serving. With the socket, complete configuration requires `DB_WORKER_DSN`
+for the federation worker pool and `DB_DIRECT_DSN` for notifications.
 
 The process-local feature snapshot subscribes to `config_changed` before its
 initial/reconnect read. Notifications are reload hints only, including malformed
@@ -164,9 +161,8 @@ startup guards, foreign-user refusal and admitted/debounced HTTP typing over TLS
 It also proves HTTP remains healthy with an absent federation FD or an initial
 notification outage, and verifies dormant TLS admission plus logged retries.
 
-`runtime::reaper_from_env` starts the independent reaper only with both
-`RUST_WORKERS_ON=federation-residue-reap` and
-`GO_WORKERS_OFF=federation-residue-reap`, and requires a database credential.
+`runtime::reaper_from_env` starts the independent reaper when
+`RUST_WORKERS_ON=federation-residue-reap` is selected and requires `DB_WORKER_DSN`.
 Run all protocol targets with supplied DSNs and `REQUIRE_DB=1`:
 `cargo test --locked -p setjoin-federation -- --test-threads=1`.
 Gateway activation: `cargo test --locked -p setjoind --test suite_misc -- federation_activation:: --test-threads=1`; Chat regression: `cargo test --locked -p setjoind --test suite_chat chat_channels_recorded::typing -- --test-threads=1`.

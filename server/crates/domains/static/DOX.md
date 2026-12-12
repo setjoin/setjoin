@@ -92,9 +92,8 @@ Rust RSS for memory, task count for goroutines) and Go's mail-protocol families
 are absent; the recordings blur only those process counters. (2) caldav/carddav
 redirects follow the toggle at request time, Go at its startup. No other
 divergence is recorded; HEAD answers, 405s, redirects and Go's `ServeMux` path
-cleaning are covered by recordings. Rollback: `GATEWAY_ENABLED=false` or an
-inventory entry set OFF returns every route (`static_native`
-`both_kill_switches_return_every_route_to_go`, with per-family proxy counters).
+cleaning are covered by recordings. `static_native` checks the compiled routes
+and verifies that static requests never reach a remote identity service.
 
 ## Oracle
 
@@ -136,9 +135,9 @@ prove remain with Go until #112–#114; entitlement denials retain Go's existing
 audit behavior. Neither case is silently answered with an invented denial.
 
 The six structural entries are ON, with inventory and global rollback.
-`catchall_recorded` replays frozen-Go HTTP responses without a Go upstream and
-checks the proxy counter is zero; `catchall_startup` proves executable wiring,
-both rollback paths, valid-build serving and invalid-build refusal. Recording,
+`catchall_recorded` replays archived HTTP responses and checks native metrics.
+`catchall_startup` verifies executable wiring, listener settings, valid-build
+serving and invalid-build refusal. Recording,
 normalization and catalog regeneration: [catch-all oracle](../../../tests/conformance/catchall/README.md).
 
 Full-spec parity (#188): `authz-defer/full-spec.json` records raw denied problems,

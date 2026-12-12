@@ -1,5 +1,5 @@
 //! #305: recorded Go sessions of the unix setup control socket. Frozen Go (a real mailserverd
-//! process, `GO_WORKERS_OFF` as the other oracles) answers each request on its control socket
+//! process) answers each request on its control socket
 //! against a fake S3 and the disposable database; the Rust control server must answer the same
 //! status, headers, body, restore-job rows, restored configuration and primary-store objects.
 //!
@@ -556,9 +556,9 @@ async fn control_socket_matches_recorded_go() -> Result<(), BoxError> {
     std::env::set_var("S3_ENDPOINT", s3.to_string());
     let control = Arc::new(Control {
         pool: WorkerPool::from_dsn(&db.dsn, 2)?,
-        primary: Some(setjoin_http_adapters::setup_control::primary_from_env(&|n| {
-            std::env::var(n).ok()
-        })?),
+        primary: Some(setjoin_http_adapters::setup_control::primary_from_env(
+            &|n| std::env::var(n).ok(),
+        )?),
         token: TOKEN.into(),
     });
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();

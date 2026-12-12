@@ -86,12 +86,13 @@ async fn start_configured(
     let file = dir.join("config.yaml");
     // Fixture paths are selected by this operator-owned configuration only.
     std::fs::write(&file, yaml)?;
-    let mut command = Command::new(env!("CARGO_BIN_EXE_setjoin-server"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_setjoind"));
+    command.arg("--subsystems=http");
     command
         .arg0("gofree-gwconfig-gateway")
         .env_clear()
         .env("GATEWAY_LISTEN", address.to_string())
-        .env("GATEWAY_AUTH_UPSTREAM", "http://127.0.0.1:1")
+        .env("AUTHSERVER_URL", "http://127.0.0.1:1")
         .env("SETJOIN_CONFIG", &file)
         .env("DB_DSN", db.app_dsn())
         .env("DB_WORKER_DSN", db.worker_dsn())
@@ -143,11 +144,7 @@ async fn no_go(address: std::net::SocketAddr) -> Result<(), BoxError> {
     )
     .await;
     let text = String::from_utf8(common::body_bytes(response).await.to_vec())?;
-    assert!(
-        text.lines()
-            .any(|l| l == "setjoin_gateway_proxied_to_go_total 0"),
-        "{text}"
-    );
+    assert!(setjoin_conformance::active_metrics(&text), "{text}");
     Ok(())
 }
 #[tokio::test]
@@ -294,7 +291,7 @@ async fn f7_case(scim: bool) -> Result<(), BoxError> {
         common::gateway(
             oracle.as_ref().unwrap().address,
             "",
-            setjoind::RouteTable::proxy_all(),
+            setjoind::RouteTable::default(),
         )
         .await
     } else {
@@ -446,7 +443,7 @@ async fn reload_http_case(receipt: &str) -> Result<(), BoxError> {
             common::gateway(
                 oracle.as_ref().unwrap().address,
                 "127.0.0.1",
-                setjoind::RouteTable::proxy_all(),
+                setjoind::RouteTable::default(),
             )
             .await,
             file,
@@ -729,7 +726,7 @@ async fn proxy_reload_input(signal: bool, case: &str, trust: &str) -> Result<(),
             common::gateway(
                 oracle.as_ref().unwrap().address,
                 "127.0.0.1",
-                setjoind::RouteTable::proxy_all(),
+                setjoind::RouteTable::default(),
             )
             .await,
             file,
@@ -936,13 +933,12 @@ async fn reload_status_mutant_is_rejected() -> Result<(), BoxError> {
         .with_worker(worker.clone())
         .with_configuration(runtime.clone());
         let routes = if changed {
-            RouteTable::proxy_all().with(Changed(route))
+            RouteTable::default().with(Changed(route))
         } else {
-            RouteTable::proxy_all().with(route)
+            RouteTable::default().with(route)
         };
         let gateway = Gateway::new(
             Config {
-                upstream: None,
                 trusted_proxies: TrustedProxies::default(),
                 upstream_header_timeout: setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,
                 edge_limit: None,

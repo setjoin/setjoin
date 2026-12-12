@@ -59,7 +59,7 @@ pub async fn run() {
                  )
                  INSERT INTO saml_sp_registrations(id,idp_entity_id,idp_metadata_url,idp_sso_url,idp_cert_enc,sp_entity_id,sp_acs_url,group_mappings)
                  SELECT 34102,'idfed3-sentinel',$2,idp_sso_url,idp_cert_enc,sp_entity_id,sp_acs_url,group_mappings FROM changed",
-                &[&format!("https://{host}:{port}/metadata"), &flows::metadata("Redirect")],
+                &[&format!("https://{host}:{port}/metadata"), &setjoin_conformance::identity::metadata("Redirect")],
             ).await?;
             let response = if env.recording {
                 wait(&env, sentinel, 302).await?;

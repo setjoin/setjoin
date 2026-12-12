@@ -1,9 +1,7 @@
-//! Bundled LDAP runtime admission through the executable (#380): the routes are native,
-//! every kill switch returns them to Go, and `RUST_WORKERS_ON=ldap-sync` refuses to start
-//! unless Go's copy of the worker is off.
-use crate::common::boot::CommandBootExt;
-use crate::common::boot::Child;
+//! Host startup and worker selection for ldap.
 use crate::common;
+use crate::common::boot::Child;
+use crate::common::boot::CommandBootExt;
 use common::{body_bytes, full, send, BoxError};
 use hyper::{Request, Response};
 use serde_json::{json, Value};
@@ -46,28 +44,20 @@ fn spawn(
     go: std::net::SocketAddr,
     keys: std::net::SocketAddr,
     db: &Db,
-    enabled: bool,
     workers: &[(&str, &str)],
 ) -> Result<Process, BoxError> {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_setjoin-server"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_setjoind"));
+    command.arg("--subsystems=http,workers");
     command
         .arg0(format!("gofree-dirsync5-gateway-{name}"))
         .env_clear()
         .env("GATEWAY_LISTEN", address.to_string())
-        .env("GATEWAY_UPSTREAM", format!("http://{go}"))
-        .env("GATEWAY_AUTH_UPSTREAM", format!("http://{go}"))
-        .env("GATEWAY_ENABLED", if enabled { "true" } else { "false" })
-        .env(
-            "GATEWAY_ROUTE_INVENTORY",
-            if name == "routes-off" {
-                "retired.json"
-            } else {
-                ""
-            },
-        )
+        .env("AUTHSERVER_URL", format!("http://{go}"))
+        .envs((name == "invalid-capacity").then_some(("GATEWAY_MAX_CONNECTIONS", "0")))
+        .envs((name == "invalid-proxy").then_some(("GATEWAY_TRUSTED_PROXIES", "127.0.0.1/33")))
         .env("DB_DSN", db.app_dsn())
         .env("DB_WORKER_DSN", db.worker_dsn())
-        .env("DB_DIRECT_DSN", &db.dsn)
+        .env("DB_DIRECT_DSN", &db.direct)
         .env("DB_ENCRYPTION_KEY", "22".repeat(32))
         .env("JWT_SECRET", "blobs1-test-jwt-secret-for-recording")
         .env(
@@ -77,7 +67,7 @@ fn spawn(
         .env("CORE_RATE_LIMIT", "100000")
         .env("ADMIN_RATE_LIMIT", "100000")
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
     for (key, value) in workers {
         command.env(key, value);
     }
@@ -85,13 +75,13 @@ fn spawn(
 }
 
 #[tokio::test]
-async fn ldap_worker_starts_without_go_workers_off() -> Result<(), BoxError> {
+async fn ldap_worker_starts_with_explicit_selection() -> Result<(), BoxError> {
     let Some(db) = Db::for_case("ldap-startup-guard") else {
         return Ok(());
     };
     let go = common::fake_upstream(|_| async { Response::new(full("go")) }).await;
     let keys = common::fake_upstream(|_| async { Response::new(full("{}")) }).await;
-    for (label, go_off) in [("no-go-off", ""), ("go-off", "ldap-sync")] {
+    for (label, selection) in [("exact", "ldap-sync"), ("padded", " ldap-sync ")] {
         let socket = setjoin_conformance::ports::listener().await;
         let address = socket.local_addr()?;
         drop(socket);
@@ -101,8 +91,7 @@ async fn ldap_worker_starts_without_go_workers_off() -> Result<(), BoxError> {
             go,
             keys,
             &db,
-            true,
-            &[("RUST_WORKERS_ON", "ldap-sync"), ("GO_WORKERS_OFF", go_off)],
+            &[("RUST_WORKERS_ON", selection)],
         )?;
         let mut bound = false;
         let mut exited = None;
@@ -118,16 +107,14 @@ async fn ldap_worker_starts_without_go_workers_off() -> Result<(), BoxError> {
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
-        assert!(
-            bound && exited.is_none(),
-            "{label}: gateway must run without GO_WORKERS_OFF"
-        );
+        assert!(bound && exited.is_none(), "{label}: gateway must run");
     }
     Ok(())
 }
 
 #[tokio::test]
-async fn bundled_ldap_routes_are_native_and_every_kill_switch_forwards() -> Result<(), BoxError> {
+async fn bundled_ldap_routes_are_native_and_invalid_http_settings_are_refused(
+) -> Result<(), BoxError> {
     let Some(db) = Db::for_case("ldap-executable") else {
         return Ok(());
     };
@@ -181,26 +168,22 @@ async fn bundled_ldap_routes_are_native_and_every_kill_switch_forwards() -> Resu
     })
     .await;
     let result = async {
-        for mode in ["native", "all-go", "routes-off"] {
+        for mode in ["native", "invalid-capacity", "invalid-proxy"] {
             let socket = setjoin_conformance::ports::listener().await;
             let address = socket.local_addr()?;
             drop(socket);
-            let mut process = spawn(mode, address, go, keys, &db, mode != "all-go", &[])?;
-            if mode != "native" {
-                let mut exited = None;
-                for _ in 0..500 {
-                    if let Some(status) = process.0.try_wait()? {
-                        exited = Some(status);
-                        break;
-                    }
-                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-                }
-                assert!(
-                    exited.is_some_and(|s| !s.success()),
-                    "gateway {mode} should have been rejected: {exited:?}"
-                );
+            let mut process = spawn(mode, address, go, keys, &db, &[])?;
+            if matches!(mode, "invalid-capacity" | "invalid-proxy") {
+                let diagnostic = if mode == "invalid-capacity" {
+                    "GATEWAY_MAX_CONNECTIONS"
+                } else {
+                    "invalid trusted proxy prefix"
+                };
+                process.0.expect_refusal(diagnostic).await?;
+                assert_eq!(go_count.load(Ordering::SeqCst), 0);
                 continue;
             }
+            process.0.expect_ready().await?;
             let mut ready = false;
             for _ in 0..6000 {
                 if tokio::net::TcpStream::connect(address).await.is_ok() {
@@ -240,7 +223,11 @@ async fn bundled_ldap_routes_are_native_and_every_kill_switch_forwards() -> Resu
                 let status = response.status().as_u16();
                 let _ = body_bytes(response).await;
                 assert!(!forwarded, "{mode} {method} {path}: status {status}");
-                assert_eq!(go_count.load(Ordering::SeqCst) - before, 0, "{mode} {method} {path}");
+                assert_eq!(
+                    go_count.load(Ordering::SeqCst) - before,
+                    0,
+                    "{mode} {method} {path}"
+                );
             }
         }
         Ok::<_, BoxError>(())

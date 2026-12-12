@@ -115,7 +115,7 @@ DELETE FROM messages WHERE id = v_id AND mailbox_id = p_mailbox_id;
 > **both** in application code (`p_mailbox_id` / `ScopedTx` / `PolicyGate`
 > predicates guarded in CI) **and** by **unconditional fail-closed PostgreSQL
 > `ENABLE` + `FORCE ROW LEVEL SECURITY`**. Starting in Release N+1 (`#547`),
-> `setjoin-server` and `setjoin-auth` unconditionally refuse to start (exit `1`)
+> `setjoind` unconditionally refuses to start (exit `1`)
 > if `DB_DSN` connects as a superuser, a `BYPASSRLS` role, or any role that owns
 > (directly or via `pg_has_role(..., 'MEMBER')`) a `FORCE RLS` table; if
 > `DB_WORKER_DSN` is omitted or shares a role with `DB_DSN`; if an explicitly
@@ -228,7 +228,7 @@ is the **mandatory fail-closed runtime control**. `scripts/provision-roles.sql` 
 NOBYPASSRLS`, owns nothing), `setjoin_worker` (`BYPASSRLS`, cross-tenant workers),
 `setjoin_owner` (DDL/migrations), and `setjoin_updater` roles.
 
-`setjoin-server`, `setjoin-auth`, `mailctl schema preflight`, `setjoin-updater`,
+`setjoind`, `mailctl schema preflight`, `setjoin-updater`,
 `install.sh`, and `upgrade.sh` all enforce Release N+1 (`FailClosedReleaseNPlus1`)
 unconditionally with zero production bypass flags (guarded by
 `scripts/guards/check-rls-fail-closed.sh`). Single-DSN permissive installs and

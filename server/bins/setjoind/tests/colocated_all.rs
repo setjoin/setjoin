@@ -1,7 +1,7 @@
 //! Suite 1: Unified `--subsystems=all` with `InProcessAuthAuthority` (#543).
 //!
 //! Proves:
-//! - Zero `GATEWAY_RUST_AUTH_UPSTREAM` / `AUTHSERVER_URL` / `AUTHSERVER_JWKS_URL`.
+//! - Zero `AUTHSERVER_URL` / `AUTHSERVER_URL` / `AUTHSERVER_JWKS_URL`.
 //! - Auth does NOT bind a separate standalone TCP listener (and skips standalone
 //!   non-loopback `LISTEN_ADDR` TLS refusal because `http` owns the listener).
 //! - Real `POST /auth/login` -> ES256 JWT -> `GET /auth/me` + `GET /jmap/session`
@@ -38,7 +38,6 @@ async fn unified_all_serves_in_process_auth_jmap_jwks_and_blocks_internal_routes
         .arg("--subsystems=all")
         .env("DB_DSN", &app_dsn)
         .env("DB_WORKER_DSN", &worker_dsn)
-        .env("DB_OWNER_DSN", &owner_dsn)
         .env("DB_DIRECT_DSN", &app_dsn)
         .env("CONFIG_PATH", &cfg_path)
         .env("NOTIFY_SOCKET", &notify_path)
@@ -71,7 +70,7 @@ async fn unified_all_serves_in_process_auth_jmap_jwks_and_blocks_internal_routes
     assert!(!keys.is_empty(), "expected at least one ES256 JWK: {jwks}");
     assert_eq!(keys[0]["alg"], "ES256");
 
-    // 2. Real login via InProcessAuthAuthority (zero GATEWAY_RUST_AUTH_UPSTREAM).
+    // 2. Real login via InProcessAuthAuthority (zero AUTHSERVER_URL).
     let login_resp = client
         .post(format!("http://{http_addr}/auth/login"))
         .header("content-type", "application/json")

@@ -135,6 +135,7 @@ async fn relay(
                 cw.write_u32(error.len() as u32 + 4).await?;
                 cw.write_all(error).await?;
                 cw.flush().await?;
+                armed.store(false, Ordering::SeqCst);
                 return Ok(());
             }
             if tag == b'Z' {

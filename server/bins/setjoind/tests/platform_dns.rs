@@ -86,8 +86,8 @@ case!(verify_status_mutant, "dns-verify", "success-status-mutant");
 async fn dkim_selectors_listed_and_verified_from_domain_signing_keys(
 ) -> Result<(), common::BoxError> {
     use hyper::Request;
-    use setjoin_conformance::{fixture, harness::Db};
     use setjoin_admin_adapters::platform_terms::PlatformTermsRoute;
+    use setjoin_conformance::{fixture, harness::Db};
     use setjoind::RouteTable;
     use std::collections::HashMap;
     use std::sync::Arc;
@@ -232,7 +232,7 @@ async fn dkim_selectors_listed_and_verified_from_domain_signing_keys(
                 .unwrap()
         })
         .await;
-        let gw = common::gateway(upstream, "", RouteTable::proxy_all().with(route)).await;
+        let gw = common::gateway(upstream, "", RouteTable::default().with(route)).await;
         let token = platform_oracle::admin_token(admin.user);
 
         // 1. /admin/dns/records lists active selectors (case-insensitive domain match), omitting inactive.

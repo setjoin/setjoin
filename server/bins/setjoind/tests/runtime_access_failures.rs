@@ -4,7 +4,10 @@ use futures_util::FutureExt;
 use hyper::{Request, Response};
 use serde_json::json;
 use setjoin_conformance::{fixture, harness::Db};
-use setjoin_http_adapters::{http_gate::{GatewayGuestAllowlist, PolicyGateHttpAdapter}, Body, BoxFuture, Intercept, RequestContext, TrustedProxies};
+use setjoin_http_adapters::{
+    http_gate::{GatewayGuestAllowlist, PolicyGateHttpAdapter},
+    Body, BoxFuture, Intercept, RequestContext, TrustedProxies,
+};
 use setjoind::{Config, Gateway, RouteTable};
 use std::sync::Arc;
 
@@ -159,12 +162,11 @@ async fn run_fault(fault: &str, flag: &str) -> Result<(), common::BoxError> {
         gate = gate.with_denylist(common::loaded_denylist(&db).await?);
         let gateway = Gateway::new(
             Config {
-                upstream: None,
                 trusted_proxies: TrustedProxies::parse("")?,
                 upstream_header_timeout: setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,
                 edge_limit: None,
             },
-            RouteTable::proxy_all()
+            RouteTable::default()
                 .with(HealthyAdapter)
                 .with_policy_gate(PolicyGateHttpAdapter::new(Arc::new(gate))),
         )?;
@@ -259,11 +261,8 @@ async fn run_fault(fault: &str, flag: &str) -> Result<(), common::BoxError> {
             return Err("lockdown refusal is missing code BZ095".into());
         }
     }
-    if !metrics
-        .lines()
-        .any(|l| l == "setjoin_gateway_proxied_to_go_total 0")
-    {
-        return Err(format!("{fault}/{flag} admission forwarded to Go").into());
+    if !setjoin_conformance::active_metrics(&metrics) {
+        return Err(format!("invalid host metrics {fault} {flag}").into());
     }
     Ok(())
 }
@@ -374,12 +373,11 @@ async fn lockdown_preserves_bound_device_for_conditional_access_and_verifies_ext
         gate.engine().initialize().await;
         let gateway = Gateway::new(
             Config {
-                upstream: None,
                 trusted_proxies: TrustedProxies::parse("")?,
                 upstream_header_timeout: setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,
                 edge_limit: None,
             },
-            RouteTable::proxy_all()
+            RouteTable::default()
                 .with(HealthyAdapter)
                 .with_policy_gate(PolicyGateHttpAdapter::new(gate)),
         )?;
@@ -603,12 +601,11 @@ async fn conditional_access_limited_web_projects_extension_and_invokes_hook(
         );
         let gateway = Gateway::new(
             Config {
-                upstream: None,
                 trusted_proxies: TrustedProxies::parse("")?,
                 upstream_header_timeout: setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,
                 edge_limit: None,
             },
-            RouteTable::proxy_all()
+            RouteTable::default()
                 .with(LimitedWebProbe)
                 .with_policy_gate(adapter),
         )?;

@@ -11,8 +11,8 @@ use http_body_util::BodyExt;
 use hyper::{Request, Response};
 use serde_json::{json, Value};
 use setjoin_conformance::harness::Db;
-use setjoind::{Config, Gateway, RouteTable};
 use setjoin_http_adapters::TrustedProxies;
+use setjoind::{Config, Gateway, RouteTable};
 use sha2::{Digest, Sha256};
 use std::sync::{Arc, Mutex};
 
@@ -766,7 +766,7 @@ async fn observe_and_compare(
         )
     };
     let table = if record {
-        RouteTable::proxy_all()
+        RouteTable::default()
     } else {
         let surface = || {
             let __tx_app = exec().unwrap();
@@ -811,26 +811,26 @@ async fn observe_and_compare(
             }
         };
         match mutant {
-            Mutant::None => RouteTable::proxy_all()
+            Mutant::None => RouteTable::default()
                 .with(surface())
                 .with(assist())
                 .with(chat_route()),
             Mutant::Status => {
-                let table = RouteTable::proxy_all();
+                let table = RouteTable::default();
                 match route_path {
                     p if p.starts_with("/assist/") => table.with(ChangedStatus(assist())),
                     p if p.starts_with("/chat/") => table.with(ChangedStatus(chat_route())),
                     _ => table.with(ChangedStatus(surface())),
                 }
             }
-            Mutant::DoubleReport => RouteTable::proxy_all().with(DoubleReport {
+            Mutant::DoubleReport => RouteTable::default().with(DoubleReport {
                 inner: Arc::new(surface()),
                 db: setjoin_pg::WorkerPool::from_dsn(&db.dsn, 2).map_err(|e| e.0)?,
             }),
-            Mutant::NoDeviceProof => RouteTable::proxy_all().with(NoDeviceProof {
+            Mutant::NoDeviceProof => RouteTable::default().with(NoDeviceProof {
                 db: setjoin_pg::WorkerPool::from_dsn(&db.dsn, 2).map_err(|e| e.0)?,
             }),
-            Mutant::NoFilter => RouteTable::proxy_all().with(NoFilter {
+            Mutant::NoFilter => RouteTable::default().with(NoFilter {
                 autoconfig: route_path.contains("autoconfig"),
             }),
         }
@@ -843,7 +843,9 @@ async fn observe_and_compare(
                 "mailserver",
             )
             .with_denylist(common::loaded_denylist(&db).await?)
-            .with_guest_allowlist(Arc::new(setjoin_http_adapters::http_gate::GatewayGuestAllowlist)),
+            .with_guest_allowlist(Arc::new(
+                setjoin_http_adapters::http_gate::GatewayGuestAllowlist,
+            )),
         );
         table.with_policy_gate(setjoin_http_adapters::http_gate::PolicyGateHttpAdapter::new(gate))
     } else {
@@ -851,17 +853,13 @@ async fn observe_and_compare(
     };
     let gateway = Gateway::new(
         Config {
-            upstream: if record || case.forwarded || case.contract {
-                Some(format!("http://{upstream}").parse()?)
-            } else {
-                None
-            },
             trusted_proxies: TrustedProxies::parse("")?,
             upstream_header_timeout: setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,
             edge_limit: None,
         },
         table,
     )?;
+    let gateway = crate::common::with_auth_probe(gateway, Some(upstream));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;
     let task = tokio::spawn(gateway.serve(listener));

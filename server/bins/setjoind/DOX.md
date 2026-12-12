@@ -10,7 +10,7 @@
 
 ## Contract
 
-- **Subsystem selection:** `--subsystems=all|http,auth,protocols,workers` (also `--subsystems <val>`), fallback `SETJOIND_SUBSYSTEMS`, fallback `argv[0]` basename (`setjoin-server` or the former name `/usr/bin/setjoin-gateway` → `http,protocols,workers`; `setjoin-auth` → `auth`; `setjoind` → `all`). Duplicate/conflicting flags or unknown names fail closed with exit code `2`.
+- `--subsystems=all` or `--subsystems <list>` selects `http`, `auth`, `protocols` and `workers`. The explicit selector takes precedence over `SETJOIND_SUBSYSTEMS`, then the default is all. The executable name has no effect. Invalid arguments exit 2. Startup refusals exit 1. `--version` and `-V` work alone and print `setjoind <version>`.
 - **`AuthAuthority` seam:**
   - When `auth` is enabled, `setjoind` constructs `InProcessAuthAuthority` (gated on the `in-process-authority` Cargo feature, allowlisted exclusively to `setjoin-auth` and `setjoind`) backed by `AuthServer` with shared `DB_DSN`/`DB_WORKER_DSN` pools and the shared `ThreatGate`. Public HTTP requests to `/auth/*` and `/.well-known/*` dispatch directly in-process with zero loopback hop. The [shared boot guard](../../crates/boot/DOX.md#private-auth-paths) blocks `/auth/scim/disable`, `/auth/agent/token` and auth's private `/admin/reload` on both co-located and split public listeners.
   - When `auth` is disabled (`--subsystems=http,protocols,workers`), `setjoind` never loads `JWT_SECRET` or `SM2_PRIVATE_KEY_FILE`, authenticating via `RemoteAuthAuthority` (`Jwks` + optional `SM2_PUBLIC_KEY_FILE` / `DRIVE_NATIVE_TOKEN_SECRET`).
@@ -22,8 +22,9 @@
 - **Interrupted startup** leaves normal process termination in effect while asynchronous preflight may block. The host installs shutdown handlers after that work and before launching peers. A root token cancelled before or during preflight stops startup without announcing readiness.
 - **Shutdown** handles `SIGINT` and `SIGTERM` from the moment readiness is announced. Auth-only and combined hosts each have one 30-second deadline. `RuntimeOptions::extra_tasks` holds futures until preflight succeeds. The runtime starts them in the same `JoinSet` as its other background tasks so a timeout cannot detach a listener. Worker settlement proceeds concurrently and reports errors through the exit status.
 - **Socket activation & `sd_notify`:** Inherited `LISTEN_FDS` are atomically wrapped in `OwnedFd` with `FD_CLOEXEC`, validated against active subsystems (`Slot::Auth`, `http`, `https`, `imap`, `imaps`, `smtp`, `smtps`, `submission`, `federation`; retired `acme` socket is refused fail-closed per `#560`), and closed on any refusal. `NOTIFY_SOCKET` is scrubbed at startup; `READY=1` is sent only after all active listeners bind, and `STOPPING=1` is sent when the unified 30-second concurrent graceful drain begins.
-- **Retired inventory override:** a nonempty `GATEWAY_ROUTE_INVENTORY` is rejected at startup in both `setjoind` and the standalone `setjoin-server` shim. Unset or empty selects the native route catalog.
-- **Release N compiled ELF compatibility shims (#544):** `setjoin-server-shim` (packaged as `setjoin-server`, fixed `http,protocols,workers`) and `setjoin-auth-shim` (packaged as `setjoin-auth`, fixed `auth`) are `std`-only compiled ELF binaries (plus `libc` on Linux for `O_RDONLY | O_NOFOLLOW | O_CLOEXEC` + `fstat` + `execveat(AT_EMPTY_PATH)` / `fexecve`). They answer `--version`/`-V` as `setjoin-server <ver>` / `setjoin-auth <ver>` for `smoke-rust-floor.sh`, fail closed (exit `2`) on conflicting `--subsystems` or `SETJOIND_SUBSYSTEMS`, normalize `SETJOIND_SUBSYSTEMS`, verify single-link regular non-writable sibling `setjoind` via `current_exe()`, and preserve PID plus inherited FDs `3..11` with zero leaked non-`CLOEXEC` FDs.
+- A nonempty `GATEWAY_ROUTE_INVENTORY` fails startup. Compiled Edge registrations select the routes.
+- Socket-activated database-backed HTTP, protocol or worker hosts require explicit `WORM_MODE`. An empty value disables retention. Enabling it requires explicit storage configuration. The host validates this before asynchronous startup.
+- The HTTP subsystem owns the `http` and `https` descriptors. A single unnamed HTTP descriptor or `setjoind.socket` works too. Auth-only hosts use `auth`.
 
 ## Verification
 
@@ -51,7 +52,8 @@ the outbound queue. Refusal and failed storage leave the queue empty.
 A stored request and its cancellation each enqueue once for the attendee.
 
 - `cargo test --manifest-path server/Cargo.toml -p setjoind -- --test-threads=1`
-- `cargo test --manifest-path server/Cargo.toml -p setjoind --test suite_misc -- shims:: --test-threads=1`
+- `cargo test --manifest-path server/Cargo.toml -p setjoind --test suite_misc -- host_launch:: cli_and_guards:: --test-threads=1`
+- `cargo test --manifest-path server/Cargo.toml -p setjoind --test auth_process -- --test-threads=1`
 - `python3 scripts/guards/check-rust-family-isolation.py`
 
 ## HTTP and worker contracts
@@ -72,7 +74,7 @@ Historical front-door and per-family qualification details below document how ea
 The host's `RouteTable` resolves ownership, mounts and methods through the
 [compiled Edge registrations](../../crates/edge-contract/DOX.md). Ordered local
 adapters retain their PolicyGate, session and credential requirements. The final
-catchall owns SPA and subtree fallbacks. The `recorded-routes` feature restricts
+catchall owns SPA and subtree fallbacks. The `route-tests` feature restricts
 fixtures to conformance tests. Explicit transport adapters own their clients.
 `RequestContext` carries the resolved client identity alone. The direct Rust auth proxy
 supports streamed bodies, upgrades and server-sent events. It replaces
@@ -129,13 +131,12 @@ The HTTP listener accepts HTTP/1.1 (including upgrades) and HTTP/2 prior knowled
 stops acceptance and drains active requests for up to 30 s.
 Native TLS and the live certificate/ticket consumers are wired in #413;
 see [HTTPS runtime](#https-runtime-413) and the [transport contract](../../crates/tls/DOX.md).
-`GATEWAY_ENABLED` defaults to true. An explicit false value fails startup.
 `--version` prints the Cargo package version without starting the server.
 Split deployments route identity traffic to the configured Rust auth upstream.
 The Rust identity process handles registered `/auth/*` operations and exclusive
 auth paths. Gateway registrations own shared probes, discovery and public
 reload. Unknown auth paths on the public listener use the root mux.
-`GATEWAY_RUST_AUTH_UPSTREAM` selects the separate Rust identity process.
+`AUTHSERVER_URL` selects the remote authority. `AUTHSERVER_JWKS_URL` may override its public key endpoint.
 A delegated request without an available authority returns 503.
 `GET /terms/pending` and `POST /terms/accept` use Rust auth (#363).
 Edge dual registrations serve these paths, `/setup/status`, `/rtc`, `/rtc/`,
@@ -147,11 +148,9 @@ the wildcard subtree. `../../crates/admin-adapters/src/auth_admin.rs` (#365) own
 `307` -> `/auth/admin/` before auth; subtree requests authenticate as `Scope::Member` via
 `deny::admit` + `deny::native_or_unauthorized`, require live `IDENTITY_WRITE` via
 `setjoin_platform::authority` (writing durable `console.denied` on 403), and return
-Go's bare `404 page not found\n` when authorized. The standalone and unified executables
-reject a nonempty `GATEWAY_ROUTE_INVENTORY` before startup. Only conformance tests
-can construct a subset of historical registrations. The compatibility metrics
-at `GET /_gateway/metrics` keep both `setjoin_gateway_proxied_to_go_total`
-and `setjoin_gateway_proxied_to_go_by_family_total` at zero.
+the bare `404 page not found\n` when authorized. Only conformance tests select a
+subset of compiled registrations. `GET /_gateway/metrics` reports active worker
+and storage metrics. Route tests assert responses and observed delegate requests.
 
 JMAP (`../../crates/domains/jmap/src/http/`, #215/#216/#315): `POST /jmap` serves the qualified Email
 commands natively regardless of `feature.rust_mark_read` and
@@ -173,8 +172,7 @@ family at `/api` like F01; the mailboxes slice is served by `../../crates/http-a
 shapes (#446) are native; [Microsoft provider contract](../../crates/domains/mailboxes/MICROSOFT.md)
 and [provider oracle](../../tests/conformance/migration/README.md).
 F05 worker slice (#295): [worker contract](../../crates/domains/mailboxes/DOX.md#worker-slice-295).
-`mail-work` and `mailbox-lifecycle` require named Go-off handover; their webhook events
-go through the shared dispatcher (#457).
+`mail-work` and `mailbox-lifecycle` send webhook events through the shared dispatcher (#457).
 
 F07 (#310): the `/admin` consoles of the family (`/admin/mdm/*`, `/admin/devices*`) mount at `/api`; the
 `mdm` slice is served by `../../crates/admin-adapters/src/devices.rs` (contract: [Devices DOX](../../crates/domains/devices/DOX.md)).
@@ -182,15 +180,13 @@ The MAM slice (#311) also defaults ON through this adapter after its recorded or
 
 ## Drain workers (#408)
 
-With a database configured, legacy `setjoin-server` enables `notify-intent-drain` by default, including when `RUST_WORKERS_ON` is unset. It stays idle only when `RUST_WORKERS_ON` is explicitly empty and `GO_WORKERS_OFF` lists `notify-intent-drain`. The unified worker subsystem also enables notification delivery. Gateway and unified hosts use the [shared boot drain](../../crates/boot/DOX.md#notification-intent-drain) on `DB_WORKER_DSN`, delay the first poll by 50 ms, and retain periodic stale-row pruning.
+A database-backed host starts a single [notification intent drain](../../crates/boot/DOX.md#notification-intent-drain) by default. Explicit `RUST_WORKERS_ON=notify-intent-drain` selects the same worker. The auth-only process polls immediately without pruning. Combined mode avoids duplicate drainers.
 
 `RUST_WORKERS_ON=push-intent-drain` selects the push delivery worker in `../../crates/worker-adapters/src/push_drain.rs`.
 
-`RUST_WORKERS_ON=security-event-delivery` (#304, `setjoin_platform::secevents` with `../../crates/worker-adapters/src/secevents.rs`) takes Go's
-`secevents.Worker` the same way (refuses without `GO_WORKERS_OFF=security-event-delivery`,
-worker credential only: the outbox is FORCE-RLS deny-all). Go builds it with a **nil
-sink** (no production sink is admitted), which is fully inert, and so does the
-executable: no connection, claim, sweep or retention. The full drain is ported
+`RUST_WORKERS_ON=security-event-delivery` (#304) uses the worker credential for the
+FORCE-RLS deny-all outbox. Without a production sink it opens no connection
+and performs no claim, sweep or retention. The full drain is available
 behind the `Sink` trait (claim, generation-fenced settlements, backoff, 5-attempt
 cap, exhausted sweep, `security_event_outbox_prune()` reducer, 200-row batch, 90 s
 deadline) and oracle-tested with an injected test sink (`tests/secevents_recorded.rs`,
@@ -212,8 +208,7 @@ Tests: `tests/tls_rpt_recorded.rs`, `tests/tls_rpt_startup.rs`.
 `smime-trust-listener` (#328/#526, `setjoin_mail_security::worker::smime_trust` with `../../crates/admin-adapters/src/smime_trust.rs`) observes
 `smime_trust_changed` in each process owning a trust cache. Native inbound SMTP
 starts it automatically; `RUST_WORKERS_ON=smime-trust-listener` also starts it
-without SMTP. Go retains its own process-local subscription until Go is deleted;
-no `GO_WORKERS_OFF` transfer is required. Native SMTP and this listener share the
+without SMTP. Native SMTP and this listener share the
 same `setjoin-certificates::trust::TrustCache` (F06 keeps its public re-export).
 Needs only `DB_DIRECT_DSN` (LISTEN), reads and writes nothing; unlike Go it also
 clears on every (re)connect (divergence record). `smtp_inbound_trust` proves actual
@@ -270,14 +265,12 @@ COMMIT. If confirmation times out, any committed lease remains subject to
 normal expiry and retry limits, including the last attempt. Go has no
 claim timeout. Workers: `RUST_WORKERS_ON=webhook-retry` (claim at start,
 then every 60 s) and `=webhook-publications` (drain at start, then every 5 s, prune every 12 h);
-each refuses to start unless `GO_WORKERS_OFF` lists the same name, uses the worker credential
+each uses the worker credential
 and is not process-local. Callers (#457): mail-work and mailbox-lifecycle (`enqueue_durable`), the
 migration runner's terminal events (`dispatch_for_mailbox`/`dispatch_for_user`), IMAP
 `auth.login`/`auth.login_failed` (`imap_runtime::AuthEvents`, `dispatch`) and `system.health_alert`
 (`setjoin_platform::health_alerts`, one transition tracker for `/health` and `/admin/health`) all use the
-process's one `Dispatcher`; no Rust path drops or forwards a webhook event to Go. Caveat: Go's
-handlers that still dispatch (SMTP) drop events once Go's `webhook-retry` is off, because Go's
-executor only starts with that worker; flip it only when their callers are Rust or accept the loss.
+process's one `Dispatcher`.
 Producer oracles share `tests/common/webhook_receiver.rs` (fake receiver, masked ids/times) and Go's
 real Dispatcher through the `webhook_unguarded_export.go.txt` overlay file (`GoTick::run_with`):
 `mail_workers_recorded.rs`, `migration_terminal_recorded.rs`, `imap_auth_webhooks_recorded.rs`,
@@ -315,8 +308,7 @@ verified factory and implementations of the public database operations.
   composer is nil in Go, so claimed exports complete failed with Go's reason. The breakout
   absence grace map is process-local. Oracle: `tests/meet_worker_recorded.rs` (frozen Go with
   only this worker on, first tick 60 s after launch, so each recording takes ~75 s).
-- **`dmarc-report`** (`setjoin_mail_security::worker::dmarc_report` with `../../crates/worker-adapters/src/dmarc_report.rs`, #324, #245): `RUST_WORKERS_ON=dmarc-report` with
-  `GO_WORKERS_OFF=dmarc-report` (startup refuses otherwise) and only while
+- **`dmarc-report`** (`setjoin_mail_security::worker::dmarc_report` with `../../crates/worker-adapters/src/dmarc_report.rs`, #324, #245): `RUST_WORKERS_ON=dmarc-report` only while
   `feature.dmarc_reporting` is on (read once at start, absent row = on). Worker credential;
   first pass 5 min after start, then 24 h after each finished pass. Per
   `(report_uri, domain)` older than 1 h it resolves real `source_ip` from `message_trace` when
@@ -327,7 +319,7 @@ verified factory and implementations of the public database operations.
   pinned in `tests/conformance/drain/divergences.json`) and `tests/dmarc_report_startup.rs`.
 
 Verification after integration changes: replay `rtc_recorded`, `rtc_dispatch`,
-`meet_worker_recorded`, `meet_worker_startup`, then `inventory_guard` serially
+`meet_worker_recorded`, `meet_worker_startup`, then `route_ownership` serially
 with `REQUIRE_DB=1` and `--test-threads=1`. Reload the assigned disposable database
 from this worktree before each target; clear `GOFREE_RECORD_GO_BINARY` so replay
 cannot overwrite the frozen-Go goldens. `rtc_dispatch` needs loopback port 7880;
@@ -338,9 +330,9 @@ conflicts.
 ## Drive workers (#409)
 
 `RUST_WORKERS_ON=drive-maintenance` and `RUST_WORKERS_ON=drive-preview`
-(`../../crates/worker-adapters/src/drive_workers.rs`) take Go's two Drive loops. Each refuses to start unless
-`GO_WORKERS_OFF` lists the same name, uses `DB_WORKER_DSN` for each cross-tenant step and needs the object store (`S3_*`), as Go does. They
-have shared effects (row deletes, S3 deletes and puts): never leave both copies on.
+(`../../crates/worker-adapters/src/drive_workers.rs`) select the maintenance and
+rendition loops independently. Each uses `DB_WORKER_DSN` for cross-tenant steps
+and requires the object store (`S3_*`).
 
 - **drive-maintenance** (5 min): per tick, error-isolated, in Go's order:
   `drive_maintenance_sweep()` (its queue enqueue feeds the GC of the same tick),
@@ -420,15 +412,14 @@ when `WORM_MODE` is non-empty and `WORM_LEGAL_HOLD_ENABLED` is unset or parses t
 under Go `strconv.ParseBool` (`1`, `t`, `T`, `true`, `TRUE`, `True`); any other value
 skips S3 calls while still counting attached blobs like Go `SetLegalHold`.
 F16 PutObjectRetention is qualified by #301/#419. A quoted-NUL KQL is refused locally (400)
-(owner-approved security fix 2026-11-05, #436; frozen Go's parser hung). Both inventory OFF and the global switch
-restore Go ownership. The retention/audit (#290) and chat compliance (#291) slices are ON.
+(owner-approved security fix 2026-11-05, #436). The retention and audit (#290)
+and chat compliance (#291) slices are enabled.
 
 ## Exchange replacement (#294)
 
 F05 Exchange HTTP dispatch and recorded oracle: [family contract](../../crates/domains/mailboxes/DOX.md#exchange-replacement-294).
 
-`exchange-assessment-deletion` is an explicit shared-effect worker transfer;
-its startup requires the same name in `RUST_WORKERS_ON` and `GO_WORKERS_OFF`,
+`exchange-assessment-deletion` needs explicit selection in `RUST_WORKERS_ON`,
 a worker database, S3 and the continuity signing key. The Exchange HTTP artifact
 routes and deletion task share the [mailboxes Exchange contract](../../crates/domains/mailboxes/DOX.md#exchange-replacement-294).
 
@@ -455,7 +446,7 @@ F04 retention/audit/content-search adapter and its scoped reducers (#290):
 `main.rs` registers `retention_audit.rs` with the request executor and a clone of
 the configured Compliance worker executor. All 14 entries are ON after 150 Go
 recordings, route/effect mutants, seven write-shape commit cuts and both switches.
-`tests/retention_audit_recorded.rs` requires bundled ON decisions and no Go upstream.
+`tests/retention_audit_recorded.rs` checks native route selection.
 A NUL in content-search KQL is a local 400 (#436, owner-approved security fix 2026-11-05).
 `tests/conformance/retention-audit/catalog.py` creates only Go-derived projections
 and the slice's qualification metadata; other slice records remain unchanged.
@@ -468,8 +459,7 @@ this gateway boundary. More-specific family handlers retain their authority.
 
 `RouteTable::with_catchall` installs the last adapter and enables the root mux's
 clean-path redirects before concrete dispatch. The six structural registrations
-are ON unconditionally (#359; Go forwarding and `GATEWAY_ENABLED=false` are
-retired, and `REHEARSAL-FORWARD-SITES = 0`). API unknowns have Go's outer guest
+are always active. API unknowns use the outer guest
 belt; Chat/Drive/Meet additionally require authentication (`deny::admit` with
 `Scope::DriveUser` for `/drive/` and `Scope::User` for `/chat/`, `/meet`,
 `/meet/`), live feature state, and app entitlement before their inner 404/405.
@@ -480,18 +470,18 @@ bodies use shared gateway helpers.
 `WEBSITE_DIR` build validation, streamed representations, cache/validator rules
 and the public bootstrap predicate: [static contract](../../crates/domains/static/DOX.md#webmail-representations-and-catch-all-416).
 `SETJOIN_CONFIG` root pages use the resolved startup configuration (#414);
-the executable serves them without a Go upstream.
+the executable serves them locally.
 
 ## ACME retirement (#560) and the setup control socket (#305)
 
 Built-in ACME (`crates/acme`, `setjoin-acme.socket`, `acme-renewal` worker, HTTP-01 / TLS-ALPN-01 / DNS-01 issuance) and Go TLS session-ticket DB rotation (`tls-ticket-keys`) were retired in Release N+1 (`#560`).
 
-- **Fail-closed startup guard (`setjoin_platform::acme`):** `acme::retirement_error_from_env` (invoked via `vars_os()` before `std::env::vars()`, boot, DB pools, or listener binds in both `setjoin-server` and `setjoind`) refuses startup whenever any non-empty `ACME_*`, `TLS_DNS_*`, or `TLS_AUTOCERT_*` variable (exempting `TLS_AUTOCERT_CACHE_DIR` for `POST /admin/tls/import-cert`, and preserving Go/Rust bool parity on `TLS_AUTOCERT_ROLLOUT`), or `RUST_WORKERS_ON=acme-renewal`, is set — logging sorted trigger names only (never secret or non-Unicode values) and pointing operators to `docs/guides/EDGE_TLS_ACME_MIGRATION.md` and `TLS_CERT`/`TLS_KEY` (`TLS_CERT_FILE`/`TLS_KEY_FILE`). `activation::plan` also refuses the retired `acme` socket descriptor fail-closed.
+- **Fail-closed startup guard (`setjoin_platform::acme`):** `acme::retirement_error_from_env` (invoked via `vars_os()` before `std::env::vars()`, boot, DB pools, or listener binds in `setjoind`) refuses startup whenever any non-empty `ACME_*`, `TLS_DNS_*`, or `TLS_AUTOCERT_*` variable (exempting `TLS_AUTOCERT_CACHE_DIR` for `POST /admin/tls/import-cert`, and preserving Go/Rust bool parity on `TLS_AUTOCERT_ROLLOUT`), or `RUST_WORKERS_ON=acme-renewal`, is set — logging sorted trigger names only (never secret or non-Unicode values) and pointing operators to `docs/guides/EDGE_TLS_ACME_MIGRATION.md` and `TLS_CERT`/`TLS_KEY` (`TLS_CERT_FILE`/`TLS_KEY_FILE`). `activation::plan` also refuses the retired `acme` socket descriptor fail-closed.
 - **Certificate monitoring (`src/tls_runtime.rs`):** `cert-monitor` remains active with `ReloadingPem`-backed `setjoin_tls::Frontend::served_chain()`.
 - **Setup control socket (`../../crates/http-adapters/src/setup_control.rs` and `setjoin_platform::setup_control`):** `RUST_WORKERS_ON=setup-control` serves the local setup/restore Unix socket (`setup_control_recorded.rs`). Contract: [Platform DOX](../../crates/domains/platform/DOX.md#slice-acme-control-305).
 
 JMAP1 (#315): `Email/changes` is served by `../../crates/domains/jmap/src/http/changes.rs` with no feature
-toggle (`authorize_request`; the inventory entry is the switch). Order as Go:
+toggle. The request checks run in order, starting with the
 account (own mailbox; a mailbox with no delegate grant is `accountNotFound`,
 delegated accounts forward), malformed `sinceState` (`cannotCalculateChanges`),
 reducer. Goldens: `email-changes*` in `tests/conformance/jmap/goldens`.
@@ -579,7 +569,7 @@ The unflagged `POST /jmap` adapter also serves Mailbox/get, query, changes,
 queryChanges and set. The [family contract](../../crates/domains/jmap/DOX.md#mailbox-methods-316-jmap2)
 owns phase atomicity, receipt recovery and frozen-Go input defaults.
 `tests/jmap_other.rs` replays Go-recorded response bytes, rows and notifications
-without a Go upstream, including per-method changed-status mutants.
+locally, including per-method changed-status mutants.
 
 JMAP2 HTTP discovery/upload/download use `JmapServices` for the explicit worker
 pool, public hostname/upload bounds and existing S3 client. Session GET may
@@ -642,10 +632,7 @@ without arithmetic overflow (#264). The SSE inventory row is ON; the
 [family contract](../../crates/domains/jmap/DOX.md) and
 [recorded oracle](../../tests/conformance/jmap/sse/README.md) define lifetime,
 query, wire and ES256/SM2 (#356a/#758) parity (post-parity diffs pinned in
-`tests/conformance/jmap/divergences.json`). No shared-effect worker or
-Go-off setting changes. The executable test leaves the Go mail upstream unset;
-its required auth-upstream setting is an unreachable #331 endpoint and receives
-no request.
+`tests/conformance/jmap/divergences.json`). The executable test requires no remote identity call.
 
 SMTP post-commit webhook adapter (#348): `smtp_events::DeliveryEvents` implements
 `setjoin_smtp::DeliveryEvents` using the process-wide `webhook::Dispatcher` and
@@ -660,7 +647,7 @@ F21 profile JWT verification (#331/#758): the existing shared JWKS source carrie
 [authz contract](../../crates/authz/DOX.md#first-party-key-custody-and-legacy-jwts-331).
 The gateway and standalone auth process share `setjoin_http_wire::problem`, including the distinct
 sorted-map CSRF response used by Go's shared middleware.
-Qualified `rust-auth` entries now reach setjoin-auth under the front-door rate
+Qualified `rust-auth` entries now reach the identity service under the front-door rate
 budget. The retired blanket Go-auth deferral no longer bypasses that process;
 its own handler owns #420/#405/#406/MFA handoff before effects.
 
@@ -670,8 +657,8 @@ XML error behavior. An explicit `S3Store::with_region` matches a configured
 MinIO region; unspecified regions keep discovery. Worker and oracle detail:
 [outbound contract](../../crates/protocols/smtp/src/outbound/DOX.md).
 
-SMTP outbound task handover (#350) is selected only by the two worker-name
-lists, uses `DB_WORKER_DSN`, and is joined at shutdown. It emits no mail.sent
+Select outbound SMTP with `RUST_WORKERS_ON=outbound-mail` (#350).
+It uses `DB_WORKER_DSN` and is joined at shutdown. It emits no mail.sent
 publication: that event belongs to committed submission, as in Go. Forward
 preparation uses the existing LinkProtect token verifier and runs before DKIM;
 [protocol contract](../../crates/protocols/smtp/src/outbound/DOX.md). #351 wires
@@ -692,9 +679,8 @@ This lets authserver admission reuse the foundation without importing a binary.
 
 #333: Native Drive token issuance is a separate adapter before the Drive router.
 It verifies the source, guest/revocation/CSRF policy, then delegates the narrow
-mint to identity. Both Go upstreams may be unset for native shapes. Shared
-runtime/CA components remain #405/#420 and guest program admission #406; no
-completed-shape return-to-Go switch is introduced. Drive adapters use actual-path
+mint to identity. Shared runtime and conditional access follow #405 and #420,
+with guest admission under #406. Drive adapters use actual-path
 scoped admission; non-Drive surfaces continue to reject mirrors.
 The front door answers mailserver global CSRF denials before route budgets
 (#406), including requests delegated to Rust auth. An auth-only
@@ -704,8 +690,7 @@ and retains authserver's per-route CSRF ordering and response headers (#516).
 verify and WebAuthn login finish through both listeners and both auth targets,
 with/without edge limiting; same-origin requests still reach the handler.
 NativeTokenRoute retains a method-aware check when used directly.
-The recorded csrf cases check wire bodies/headers and zero Go counters with the
-upstream unset.
+The recorded CSRF cases check response bodies, headers and native metrics.
 
 The process-local auth-chain listener (#333) starts when the enabled gateway has
 DB_DSN and DB_DIRECT_DSN, reads configuration through the request credential and
@@ -727,15 +712,14 @@ The link-protect HTTP corpus verifies the actual dispatch and parser together.
 
 ## HTTPS runtime (#413)
 
-The socket-activated descriptor named `https` is a native TLS 1.2/1.3 listener, selected by
-`RUST_WORKERS_ON=http-tls`. Startup requires `GO_WORKERS_OFF=http-tls,http-h2c`, a configured
-certificate source, and the enabled Rust front door. It never becomes a plaintext listener or
-an all-Go proxy. Plain HTTP/h2c and HTTPS share route dispatch, limits, metrics and a 30s drain;
+The socket-activated `https` descriptor uses TLS 1.2 or 1.3. It requires the HTTP
+subsystem, `RUST_WORKERS_ON=http-tls` and a configured certificate source.
+HTTP/h2c and HTTPS share dispatch, limits, metrics and a 30-second drain.
 ALPN selects the HTTP engine. Direct TLS overrides a trusted plaintext scheme header, and
 HTTP/2 `:authority` becomes Host before forwarding. TLS handshakes have a single 30s budget.
 
-`tls_runtime` starts `cert-monitor` only when explicitly selected, its Go copy is off,
-and the HTTPS listener is present. It uses `DB_WORKER_DSN`, never an
+`tls_runtime` starts `cert-monitor` when explicitly selected with the HTTPS
+listener present. It uses `DB_WORKER_DSN`, never an
 owner credential, probes the actual `ReloadingPem` served chain immediately then every 24h
 (picking up atomic PEM swaps on the next check), and cancels/drains on shutdown. TLS
 session resumption uses `rustls`'s built-in in-process `Ticketer` (`tls-ticket-keys` and
@@ -760,8 +744,8 @@ resolver. Routes constructed without a subscribed factory read memberships on
 each request.
 
 
-The global CSRF rejection is native before route budgets/authentication, including
-when `GATEWAY_UPSTREAM` is unset. It uses `problem::middleware` (Go's sorted-map
+Global CSRF rejection runs before route budgets and authentication.
+It uses `problem::middleware` (Go's sorted-map
 wire format), retaining the security headers and request ID. Safe methods bypass
 CSRF. `tests/authz_defer_recorded.rs` exercises the front-door HTTP seam.
 
@@ -778,8 +762,8 @@ approval email capabilities, public Meet/webhooks, SCIM, Office callbacks, attac
 capabilities, static public documents and push handshakes retain their distinct
 seams. The executable oracle records expired/wrong-audience credentials on one
 protected route in each of F01–F20 and F22, compares raw response bytes and headers,
-and requires the total Go proxy counter to remain zero. F21 is the standalone
-identity process. Corpus: `tests/conformance/authz-defer/invalid.json`.
+and checks active metrics. F21 uses the direct auth listener.
+Corpus in `tests/conformance/authz-defer/invalid.json`.
 
 A signature-valid session is also checked against `guest_account_status` on the
 actor-bound request pool before any native adapter or route budget. A claimed guest
@@ -891,19 +875,15 @@ as 403 `about:blank` `"mailbox access is suspended"`; `Unavailable` as 503.
 mailbox-less members (with per-handler Go parity across JMAP, messages, offline,
 calendar, and rules), and suspended mailboxes (enforced on JMAP only).
 `native_or_unauthorized` stays strictly fail-closed (`401`/`503`) for DAV and
-AuthAdmin surfaces. `main.rs` resolves `GATEWAY_RUST_AUTH_UPSTREAM` (falling
-back to legacy `GATEWAY_AUTH_UPSTREAM` with a deprecation warning on pre-#359
-upgraded hosts), ignores stale `GATEWAY_UPSTREAM`, rejects
-`GATEWAY_ENABLED=false`, and starts Rust workers/listeners without requiring
-`GO_WORKERS_OFF`/`GO_LISTENERS_OFF`. The five approved divergences are
+AuthAdmin surfaces. Split HTTP hosts use `AUTHSERVER_URL`. The five approved divergences are
 registered in `tests/conformance/authz-deny/divergences.json`.
 
 ## Gateway configuration (#414)
 
-`inventory_guard::platform_slice_ownership_is_exhaustive_and_disjoint` pins
-`POST /admin/reload` as F08's sole ON `configuration` entry. The ON `admin-switches` slice owns
-`GET /admin/switches` and `PUT /admin/switches/{key}`. The standalone gateway validates
-an HTTP route-inventory override before starting workers or probing sidecars.
+The `route_ownership` suite checks that `POST /admin/reload` resolves to the
+platform adapter and that `GET /admin/switches` and `PUT /admin/switches/{key}`
+resolve to the platform endpoints. The host rejects retired configuration
+overrides before starting workers or probing sidecars.
 
 `src/configuration` exposes [boot's HostConfig](../../crates/boot/DOX.md#host-configuration)
 as `Settings`. The loader applies frozen Go's defaults,
@@ -1054,12 +1034,11 @@ mount remains an OP namespace with its own CORS/threat tail; those are distinct
 recorded contracts. Unknown children never reach the SPA or an auth upstream.
 F17 CardDAV HTTP transfer and family closure (#427): [Calendar contract](../../crates/domains/calendar/DOX.md#carddav-http-slice-427). Post-Go Wave 5C (#210, #304): contacts CSV/vCard import runs under tenant mailbox context so `jmap_changes_journal` records imported contacts, partial CSV mapping defaults omitted fields to `-1`, vCard parses case-insensitively and renders canonical/legacy JSONB keys without duplicate `ROLE`/`NOTE`; CardDAV preserves supplied `FN`, uses mounted `/carddav/` hrefs, serves `/carddav/principals/{user}/`, emits `<resourcetype>` markers + well-formed `supported-report-set`, scopes `addressbook-multiget` by collection, enforces strict GAL `u<id>.vcf` member names, and rejects future GAL sync tokens with 403.
 
-SMTP listener swap (#501): `smtp_runtime.rs` serves inbound `smtp`/`smtps` and `submission`
-from named systemd FDs (`activation.rs`), refuses to start unless `GO_LISTENERS_OFF` lists
-`smtp` / `submission`, the webhook dispatcher and the shared gate (`imap_runtime::load_security`
-bootstrapped once in `main.rs` before routing so DAV/Drive Basic auth and IMAP/SMTP share one
-gate/watchers pair; `shared_security` still enforces `GO_LISTENERS_OFF` when IMAP starts directly) are wired. Flags are the gate's live `feature_toggles`
-snapshot; `smtp.env` carries the allow-listed settings (`SMTP_INBOUND_MAX_CONNS`,
+`smtp_runtime.rs` serves inbound `smtp`/`smtps` and `submission` on named
+systemd sockets. Submission requires the webhook dispatcher and the shared
+threat gate. `imap_runtime::load_security` creates one gate and watcher pair for
+DAV, Drive Basic auth, IMAP and SMTP. Policies use its live `feature_toggles`
+snapshot. Configure `SMTP_INBOUND_MAX_CONNS`,
 `SMTP_SUBMISSION_MAX_CONNS`, `SMTP_PER_USER_MAX_CONNS`, `SMTP_INBOUND_TLS_ENFORCE`,
 `SMTP_TLS_CERT_FILE`/`SMTP_TLS_KEY_FILE` or TLS_CERT/TLS_KEY, and the derived link-protect keys; no master secret, so HS256 auth/device/attachment secrets stay unset and the /link-protect click route and forward un-rewrite use the derived keys). Submission revocation reuses `SessionDenylist::attach_protocol`.
 Contract: [SMTP crate](../../crates/protocols/smtp/DOX.md#submission-and-the-listener-swap-501).
@@ -1094,7 +1073,7 @@ F08 deployment wizard lifecycle (#455): [Platform deploy contract](../../crates/
 flush. `../../crates/worker-adapters/src/spam_trainer.rs` supplies object reads and the worker credential,
 with a per-user model-byte CAS and message ownership join. The complete
 model and seed/tick oracle contract lives in [F06](../../crates/domains/mail-security/slices/spam-trainer.md#trainer-flush-451).
-`RUST_WORKERS_ON=spam-trainer` requires the exact Go-off token, worker DSN for
+`RUST_WORKERS_ON=spam-trainer` requires the worker DSN for
 model writes and direct DSN for `spam_train`. It schedules the first flush at
 30 s, bounds the event queue at 1000, reconnects LISTEN and cancels/joins on
 shutdown. Executable proof: `tests/spam_trainer_startup.rs`.

@@ -72,8 +72,8 @@ case!(
 async fn threats_live_reports_nonzero_auth_failures_and_rbl_blocks() -> Result<(), common::BoxError>
 {
     use hyper::Request;
-    use setjoin_conformance::{fixture, harness::Db};
     use setjoin_admin_adapters::platform_terms::PlatformTermsRoute;
+    use setjoin_conformance::{fixture, harness::Db};
     use setjoind::RouteTable;
     use std::sync::Arc;
 
@@ -141,7 +141,7 @@ async fn threats_live_reports_nonzero_auth_failures_and_rbl_blocks() -> Result<(
                 .unwrap()
         })
         .await;
-        let gw = common::gateway(upstream, "", RouteTable::proxy_all().with(route)).await;
+        let gw = common::gateway(upstream, "", RouteTable::default().with(route)).await;
         let token = platform_oracle::admin_token(admin.user);
 
         let req = Request::builder()

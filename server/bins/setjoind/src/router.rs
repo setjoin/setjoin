@@ -1,11 +1,10 @@
 //! Own HTTP transports and ordered dispatch. Concrete handlers live in the adapter crates.
 
 use crate::{http_limits, unmatched, RouteTable};
-#[cfg(any(test, feature = "recorded-routes"))]
-use crate::inventory;
 use setjoin_http_adapters::{
     catchall, configuration, forwarded, http_gate, jmap, metrics, problem, proxy, rtc,
-    search_facade, served_stats, surface, Body, ClientIdentity, RequestContext, TrustedProxies, Upstream,
+    search_facade, served_stats, surface, Body, ClientIdentity, RequestContext, TrustedProxies,
+    Upstream,
 };
 use std::future::Future;
 use std::net::SocketAddr;
@@ -21,19 +20,15 @@ use hyper_util::server::conn::auto;
 use setjoin_edge_contract::routes::{is_auth_path, match_mux, Scope, Target};
 use tokio::net::TcpListener;
 
-/// Gateway-local liveness path; outside every Go route prefix.
+/// Gateway-local liveness path; outside the registered route prefixes.
 pub const HEALTH_PATH: &str = "/_gateway/healthz";
 /// Public liveness alias contracted by `contracts/edge/modules/health.tsp` (#561).
 pub const PUBLIC_HEALTHZ_PATH: &str = "/healthz";
 
-/// Go gives active HTTP requests 30 seconds to finish on shutdown.
+/// Allow active HTTP requests 30 seconds to finish on shutdown.
 const HTTP_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub struct Config {
-    /// Historical configuration accepted for fixture validation only.
-    /// Test adapters own their transports and choose their own destinations.
-    #[cfg(any(test, feature = "recorded-routes"))]
-    pub upstream: Option<Uri>,
     /// How long the auth upstream may take to send response headers before the client
     /// gets `504` ([`proxy::DEFAULT_HEADER_TIMEOUT`] by default). Bodies
     /// (SSE, downloads) are not bounded once headers arrived.
@@ -47,7 +42,6 @@ pub struct Config {
 struct Shared {
     rust_auth_upstream: Option<Upstream>,
     auth_authority: Option<Arc<dyn setjoin_authz::auth_authority::AuthAuthority>>,
-    go_proxies: Arc<metrics::GoProxies>,
     upstream_header_timeout: Duration,
     trusted: configuration::ProxyRules,
     routes: RouteTable,
@@ -64,17 +58,31 @@ pub struct Gateway {
 }
 
 impl Gateway {
+    /// Exercise the direct auth listener, including its private reload route.
+    #[cfg(any(test, feature = "route-tests"))]
+    pub fn with_auth_routes(self) -> Self {
+        self.with_edge_routes(|route| !route.scope.gateway())
+    }
+
+    /// Select a subset from the actual registration table in a host fixture.
+    #[cfg(any(test, feature = "route-tests"))]
+    pub fn with_edge_routes(
+        mut self,
+        include: impl Fn(setjoin_edge_contract::routes::EdgeRoute<'static>) -> bool,
+    ) -> Self {
+        let routes = &mut Arc::get_mut(&mut self.shared)
+            .expect("new gateway is unshared")
+            .routes;
+        *routes = std::mem::take(routes).with_edge_routes(include);
+        self
+    }
+
     pub fn new(config: Config, routes: RouteTable) -> Result<Self, String> {
         setjoin_tls::install_default_provider();
-        #[cfg(any(test, feature = "recorded-routes"))]
-        if let Some(uri) = &config.upstream {
-            Upstream::validate_base(uri)?;
-        }
         Ok(Self {
             shared: Arc::new(Shared {
                 rust_auth_upstream: None,
                 auth_authority: None,
-                go_proxies: Arc::new(metrics::GoProxies::default()),
                 upstream_header_timeout: config.upstream_header_timeout,
                 trusted: configuration::ProxyRules::new(config.trusted_proxies),
                 routes,
@@ -130,14 +138,6 @@ impl Gateway {
         self
     }
 
-    /// Older auth recording fixtures still supply a secondary address.
-    /// Validate its shape without installing a forwarding target.
-    #[cfg(any(test, feature = "recorded-routes"))]
-    pub fn with_auth_upstream(self, uri: Uri) -> Result<Self, String> {
-        Upstream::validate_base(&uri)?;
-        Ok(self)
-    }
-
     /// Separate Rust identity process for delegated registrations.
     pub fn with_rust_auth_upstream(mut self, uri: Uri) -> Result<Self, String> {
         let shared = Arc::get_mut(&mut self.shared).expect("new gateway is unshared");
@@ -154,23 +154,6 @@ impl Gateway {
         Arc::get_mut(&mut self.shared)
             .expect("new gateway is unshared")
             .auth_authority = Some(authority);
-        self
-    }
-
-    /// Install a legacy registration subset for recording and conformance harnesses.
-    #[cfg(any(test, feature = "recorded-routes"))]
-    pub fn with_inventory(mut self, json: &str) -> Result<Self, String> {
-        let recorded = inventory::RecordedRoutes::parse(json)?;
-        Arc::get_mut(&mut self.shared)
-            .expect("new gateway is unshared")
-            .routes
-            .recorded = Some(Arc::new(recorded));
-        Ok(self)
-    }
-
-    /// Deprecated no-op: legacy Go proxy-all kill switch has been retired (#359).
-    #[cfg(any(test, feature = "recorded-routes"))]
-    pub fn with_enabled(self, _enabled: bool) -> Self {
         self
     }
 
@@ -409,7 +392,7 @@ async fn handle(
     }
     if req.uri().path() == metrics::PATH {
         return match *req.method() {
-            Method::GET | Method::HEAD => shared.go_proxies.response(req.method() == Method::HEAD),
+            Method::GET | Method::HEAD => metrics::response(req.method() == Method::HEAD),
             _ => proxy::status(StatusCode::METHOD_NOT_ALLOWED, "method not allowed\n"),
         };
     }
@@ -613,7 +596,7 @@ async fn handle(
         },
         |r| r.target,
     );
-    // Qualified auth routes reach the configured AuthAuthority or setjoin-auth upstream.
+    // Qualified auth routes reach the configured AuthAuthority or remote auth endpoint.
     match target {
         Target::RustAuth => {
             if route.is_some_and(|r| r.target == Target::RustAuth && r.mount.dual()) {
@@ -641,7 +624,10 @@ async fn handle(
                     Err(_) => proxy::status(StatusCode::BAD_GATEWAY, "auth authority error\n"),
                 };
                 if !auth_listener && route.is_some_and(|r| r.mount.dual()) {
-                    setjoin_http_wire::response::security_headers(response.headers_mut(), identity.proto);
+                    setjoin_http_wire::response::security_headers(
+                        response.headers_mut(),
+                        identity.proto,
+                    );
                     response
                         .headers_mut()
                         .entry(hyper::header::CACHE_CONTROL)
@@ -653,7 +639,10 @@ async fn handle(
                 Some(upstream) => {
                     let mut response = upstream.forward(req, &identity).await;
                     if !auth_listener && route.is_some_and(|r| r.mount.dual()) {
-                        setjoin_http_wire::response::security_headers(response.headers_mut(), identity.proto);
+                        setjoin_http_wire::response::security_headers(
+                            response.headers_mut(),
+                            identity.proto,
+                        );
                         response
                             .headers_mut()
                             .entry(hyper::header::CACHE_CONTROL)

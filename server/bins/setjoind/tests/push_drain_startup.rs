@@ -1,9 +1,6 @@
-//! #408: the executable takes `push-intent-drain` only once Go's copy is
-//! switched off, drains the cross-tenant queue on the worker credential
-//! (never the request DSN) and decrypts device tokens under the deployment
-//! encryption key.
-use crate::common::boot::CommandBootExt;
+//! Worker startup, readiness and shutdown for push-drain.
 use crate::common;
+use crate::common::boot::CommandBootExt;
 use common::BoxError;
 use setjoin_conformance::harness::Db;
 use std::process::{Command, Stdio};
@@ -12,9 +9,9 @@ fn gateway(
     request_dsn: &str,
     worker_dsn: &str,
     rust_on: &str,
-    go_off: &str,
 ) -> std::io::Result<crate::common::boot::Child> {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_setjoin-server"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_setjoind"));
+    command.arg("--subsystems=workers");
     command
         .env_clear()
         .stdout(Stdio::null())
@@ -23,10 +20,9 @@ fn gateway(
         ("GATEWAY_LISTEN", "127.0.0.1:0"),
         ("DB_DSN", request_dsn),
         ("DB_WORKER_DSN", worker_dsn),
-        ("DB_DIRECT_DSN", worker_dsn),
+        ("DB_DIRECT_DSN", request_dsn),
         ("DB_ENCRYPTION_KEY", "gofree-drain-startup-key"),
         ("RUST_WORKERS_ON", rust_on),
-        ("GO_WORKERS_OFF", go_off),
     ] {
         command.env(k, v);
     }
@@ -40,23 +36,20 @@ fn stop(child: &mut crate::common::boot::Child) {
     unsafe {
         libc::kill(child.id() as i32, libc::SIGTERM);
     }
-    let _ = child.wait();
+    assert!(child.wait().expect("setjoind shutdown").success());
 }
 
 #[tokio::test]
-async fn starts_without_go_off() -> Result<(), BoxError> {
+async fn starts_with_explicit_selection() -> Result<(), BoxError> {
     let Some(db) = Db::for_case("push-drain-startup") else {
         return Ok(());
     };
-    let mut child = gateway(db.app_dsn(), db.worker_dsn(), "push-intent-drain", "")?;
-    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+    let mut child = gateway(db.app_dsn(), db.worker_dsn(), "push-intent-drain")?;
+    child.expect_ready().await?;
     let running = child.try_wait()?.is_none();
     stop(&mut child);
-    assert!(
-        running,
-        "push-intent-drain must start without GO_WORKERS_OFF"
-    );
-    println!("GOLDEN-REPLAY: worker push-intent-drain :: starts-without-go-off");
+    assert!(running, "push-intent-drain must start");
+    println!("GOLDEN-REPLAY: worker push-intent-drain :: starts-with-explicit-selection");
     Ok(())
 }
 
@@ -94,10 +87,10 @@ async fn drains_on_the_worker_credential() -> Result<(), BoxError> {
         .await?;
     let mut child = gateway(
         db.app.as_deref().expect("restricted boot request role"),
-        &db.dsn,
-        "push-intent-drain",
-        "push-intent-drain",
+        db.worker_dsn(),
+        " push-intent-drain ",
     )?;
+    child.expect_ready().await?;
     let mut state = String::new();
     for _ in 0..80 {
         state = owner

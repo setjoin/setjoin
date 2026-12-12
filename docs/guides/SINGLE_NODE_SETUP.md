@@ -20,21 +20,15 @@ installer is **idempotent**: re-running it preserves your existing
 |-------------|---------------------------------------------------|----------------------|
 | PostgreSQL  | All data + business logic (PL/pgSQL reducers)     | `127.0.0.1:5432`     |
 | SeaweedFS   | Content-addressed blob (attachment) storage (S3)  | `127.0.0.1:9000`     |
-| `mailserverd` | The Go gateway (HTTP/JMAP/SMTP/IMAP/CalDAV/CardDAV) — systemd unit `setjoin` | `:443`             |
-| `authserverd` | Auth server (login, MFA, SSO) — fronted by the gateway; systemd unit `setjoin-auth` | `127.0.0.1:8443` (loopback only) |
+| `setjoind` | `setjoind.service` runs HTTP, auth, mail protocols and workers. Systemd owns the listener sockets. | Configured HTTPS origin and enabled protocol ports |
 | `livekit-server` | setjoin Meet's SFU sidecar (WebRTC conferencing, `feature.meet`) — systemd unit `setjoin-sfu`; the gateway reverse-proxies `/rtc` to it | `127.0.0.1:7880` (loopback only — never exposed) |
 | `valkey-server` | setjoin Meet's message bus (SFU↔Egress, recording, `feature.meet_recording`) — systemd unit `setjoin-valkey` | `127.0.0.1:6390` (loopback only, password-protected) |
 | `livekit/egress` (container) | setjoin Meet's recording sidecar (headless Chromium + GStreamer) — systemd unit `setjoin-egress`, podman/docker, digest-pinned | host network (loopback services only; no port of its own) |
 | webmail     | SvelteKit SPA, served by the gateway              | `https://<host>/`    |
 
-> **Auth port standard: `8443`** — authserverd's stock listen port (which also
-> happens to be the gateway's compiled default upstream). The installer still
-> writes `AUTHSERVER_URL=http://127.0.0.1:8443` **explicitly** into
-> `config.env` and `LISTEN_ADDR=127.0.0.1:8443` into `auth.env` so the pair
-> can never drift apart (a 2026-07-06 real deploy 502'd every login because
-> nothing pinned them together). The dev reference
-> `scripts/deploy/deploy-and-test.sh` runs auth on `8444` only because *its* gateway
-> occupies `8443` — do not copy that port into a production config.
+The installed service runs `setjoind --subsystems=all`. Login, MFA and SSO use
+the same HTTPS origin as Webmail. No separate auth port is needed. The
+`setjoind.socket` listener can queue requests during a service restart.
 
 > **setjoin Meet's SFU is provisioned unconditionally, even with `feature.meet`
 > OFF.** The installer downloads the pinned, checksum-verified
@@ -111,7 +105,7 @@ installer is **idempotent**: re-running it preserves your existing
 Hardware floor for < 100 users: 4 CPU / 8 GB RAM / SSD (add 2–4 dedicated
 cores if you enable Meet recording — see "Recording sizing & concurrency"
 below). Run on Linux with systemd (the installer writes the
-`setjoin.service` + `setjoin-auth.service` + `setjoin-sfu.service` +
+`setjoind.socket` + `setjoind.service` + `setjoin-sfu.service` +
 `setjoin-valkey.service` + `setjoin-egress.service` units).
 
 ---
@@ -122,7 +116,7 @@ below). Run on Linux with systemd (the installer writes the
 
 ```bash
 git clone https://github.com/setjoin/setjoin.git && cd setjoin
-bash scripts/ci/build.sh                       # → mailserver/mailserverd, authserver/authserverd
+bash scripts/ci/build.sh
 cd webmail && npm ci && npm run build && cd ../..
 ```
 
@@ -191,7 +185,7 @@ sudo bash deploy/scripts/install.sh
 
 It prompts for the **core settings** — hostname/mail domain, HTTPS listen
 address, the **owner/admin DB DSN** (the schema-owner credential from step 2;
-it loads and migrates the schema, and stays in `config.env` as `DB_OWNER_DSN`
+it loads and migrates the schema and stays in the private database credential file
 — the *runtime* connects as the constrained roles, see step 7), S3 endpoint,
 and the **initial admin email + password**. In `NONINTERACTIVE=1` mode it
 takes the defaults / existing `config.env` values. Steps 5–10 below are what
@@ -242,50 +236,41 @@ re-runs the role script so its per-table GRANTs land. If the
 schema is already at version ≥ 1 it skips the baseline so a re-run never wipes
 data. All loading runs as the **owner** DSN you entered.
 
-It then gives the constrained runtime roles generated LOGIN passwords and
-writes the **three-role DSN shape** into `config.env` (the default since
-2026-07-03 — see [`NATIVE_RLS_FLIP_RUNBOOK.md`](NATIVE_RLS_FLIP_RUNBOOK.md)):
+The installer provisions three database identities. The application DSNs
+live in `config.env`. Worker and schema-owner DSNs live in
+`/etc/setjoin/db-credentials.d/db-credentials.env`. Systemd receives only
+the projections needed by the service. See [native RLS](NATIVE_RLS_FLIP_RUNBOOK.md).
 
 - `DB_DSN` / `DB_DIRECT_DSN` → `setjoin_app` (tenant traffic, constrained by
   FORCE'd RLS),
 - `DB_WORKER_DSN` → `setjoin_worker` (cross-tenant background jobs,
   `BYPASSRLS`),
 - `DB_OWNER_DSN` (+ `DB_DIRECT_OWNER_DSN`) → the owner credential you entered
-  (migrations / partition DDL only — `upgrade.sh` and re-runs of the installer
-  use it; the running gateway never does).
+  for migrations and partition DDL. Never load the owner file into a runtime unit.
 
 **Fail-closed baseline (Release N+1 `#547`):** Single-DSN permissive mode is
 retired (`--permissive-dsn` and `PERMISSIVE_DSN=1` are refused by `install.sh`).
-Both `setjoin-server` and `setjoin-auth` unconditionally refuse to start if
+`setjoind` unconditionally refuses to start if
 `DB_DSN` connects as a superuser/owner/BYPASSRLS role, if `DB_WORKER_DSN` is
 missing or shares a role with `DB_DSN`, or if PostgreSQL is older than `17.11`
 (or in `18.0–18.5`). Run `mailctl schema preflight` to inspect host readiness.
 
-### 8. Write config + install the services
+### 8. Write configuration and install services
 
-`config.env` (all shared settings + an explicit
-`AUTHSERVER_URL=http://127.0.0.1:8443` + `LIVEKIT_API_KEY`/
-`LIVEKIT_API_SECRET`/`LIVEKIT_URL`/`MEET_EGRESS_ENABLED`/`VALKEY_PASSWORD`),
-`auth.env` (auth's loopback `LISTEN_ADDR` + empty `TLS_CERT`/`TLS_KEY` — the
-gateway terminates TLS), `livekit.yaml` (the SFU's own config, rendered from
-the checked-in `livekit.yaml.template` — `turn.enabled` is computed from
-whether a cert pair already exists at
-`/etc/setjoin/certs/{fullchain,privkey}.pem`, never hand-set; its `redis:`
-block points at the loopback Valkey), `valkey.conf` (loopback-only,
-password-protected, no persistence — `deploy/scripts/lib-livekit.sh`'s
-`provision_valkey_conf`), and `egress.yaml` (rendered from
-`egress.yaml.template`; the same `VALKEY_PASSWORD` + `LIVEKIT_API_SECRET`
-as above) are written to `/etc/setjoin/`. Binaries land in `/opt/setjoin/`
-(including the pinned `livekit-server` binary downloaded in step 4), the
-webmail bundle is copied alongside, and **all five** systemd units are
-installed, enabled, and started in order: `setjoin-valkey.service` and
-`setjoin-sfu.service` first, then `setjoin-egress.service`
-(`Wants=setjoin-valkey.service`), then `setjoin-auth.service`, then
-`setjoin.service` — the gateway proxies every `/auth/*` route to
-authserverd and `/rtc` to the SFU, so the installer fails loud if
-`http://127.0.0.1:7880/` (the SFU signal port), Valkey's `PING` on
-`127.0.0.1:6390`, the `setjoin-egress` container's running status, or
-`http://127.0.0.1:8443/health` doesn't answer.
+The installer renders `setjoind.env`, the private `setjoind-auth.env` and
+the configured protocol, storage and TLS settings. The service runs the
+`setjoind` executable and Webmail assets from the same release under
+`/opt/setjoin/current`. Its authentication settings file is root-owned and
+mode `0600`. Systemd reads the explicit projections. Keep the broad
+configuration and owner credentials out of the unit.
+
+The installer also renders `livekit.yaml`, `valkey.conf` and Egress settings.
+It derives TURN from the available certificate pair, keeps Valkey on
+loopback and sends `/rtc` to the SFU. Verify sidecar status with
+`sudo setjoinctl status`. Check `/health` over the configured server origin
+and verify that authentication discovery returns `/.well-known/jwks.json`.
+See [the upgrade runbook](UPGRADE.md#refresh-installed-settings) for
+configuration updates.
 
 ### 9. Provision the first admin
 
@@ -336,8 +321,7 @@ setjoinctl status                       # every installed Setjoin unit
 setjoinctl restart                      # dependency-safe stop/start order
 setjoinctl stop                         # updater first, then public/core services
 setjoinctl start                        # dependencies before auth/gateway/updater
-journalctl -u setjoin-gateway -f        # server/gateway logs
-journalctl -u setjoin-auth -f           # auth server logs (login/MFA/SSO)
+journalctl -u setjoind.service -f     # HTTP, login, protocol and worker logs
 journalctl -u setjoin-sfu -f            # Meet SFU logs (LiveKit)
 journalctl -u setjoin-valkey -f         # Meet bus logs (Valkey — SFU<->Egress)
 journalctl -u setjoin-egress -f         # Meet Egress logs (recording, in-container)
@@ -458,7 +442,7 @@ What the installer does when enabled:
   environment variables — those are used as-is and nothing is generated.
 - Writes `FEDERATION_LOCAL_DOMAIN`/`FEDERATION_LISTEN_ADDR` (default
   `:7443`)/`FEDERATION_CERT`/`FEDERATION_KEY` into `config.env` — all three
-  of `_LOCAL_DOMAIN`/`_CERT`/`_KEY` being non-empty is `cmd/mailserverd`'s
+  of `_LOCAL_DOMAIN`/`_CERT`/`_KEY` being non-empty is `setjoind`'s
   static gate to construct+start `federation.Service` at boot (absent env
   means no Service at all, never a half-started one).
 

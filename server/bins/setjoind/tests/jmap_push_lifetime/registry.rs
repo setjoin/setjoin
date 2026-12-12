@@ -62,23 +62,13 @@ async fn routes(
     let ws = WebSocketRoute::new(commands.clone(), db.direct.clone());
     let registry = ws.registry.clone();
     Ok((
-        RouteTable::proxy_all()
-            .with(ws)
-            .with(setjoin_http_adapters::jmap::presence::PresenceRoute::new(commands,registry.clone())),
+        RouteTable::default().with(ws).with(
+            setjoin_http_adapters::jmap::presence::PresenceRoute::new(commands, registry.clone()),
+        ),
         registry,
     ))
 }
-fn inventory() -> String {
-    let value: Value = serde_json::from_str(include_str!("../../route-inventory.json")).unwrap();
-    for path in ["/jmap/ws", "/chat/presence"] {
-        assert!(value["routes"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|r| r["path"] == path && r["state"] == "ON" && r["upstream"] == "local-rust"));
-    }
-    value.to_string()
-}
+
 #[tokio::test]
 async fn deferred_batch_forwards_whole_before_any_native_write() -> Result<(), BoxError> {
     let _serial = SERIAL.lock().await;
@@ -90,7 +80,9 @@ async fn deferred_batch_forwards_whole_before_any_native_write() -> Result<(), B
     let result=async {
         let batch=json!({"@type":"Request","id":"deferred","using":["urn:ietf:params:jmap:core","urn:ietf:params:jmap:mail","urn:ietf:params:jmap:submission"],"methodCalls":[["Email/set",{"accountId":a.mailbox.to_string(),"update":{a.two_labels.to_string():{"keywords":{"$seen":true}}}},"write"],["EmailSubmission/set",{"accountId":a.mailbox.to_string(),"#create":{"resultOf":"write","name":"Email/set","path":"/created"}},"later"]]}).to_string();
         let (routes,_)=routes(&db).await?;
-        let gateway=Gateway::new(Config{upstream:None,trusted_proxies:TrustedProxies::parse("")?,upstream_header_timeout:Duration::from_secs(10),edge_limit:None},routes)?.with_inventory(&inventory())?;
+        crate::common::assert_native_route(18, "GET", "/jmap/ws");
+        crate::common::assert_native_route(12, "GET", "/chat/presence");
+        let gateway=Gateway::new(Config{trusted_proxies:TrustedProxies::parse("")?,upstream_header_timeout:Duration::from_secs(10),edge_limit:None},routes)?;
         let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await?;let address=listener.local_addr()?;
         let (stop,stopped)=tokio::sync::oneshot::channel();let server=tokio::spawn(gateway.serve_until(listener,async{let _=stopped.await;}));
         let result=async {
@@ -105,7 +97,7 @@ async fn deferred_batch_forwards_whole_before_any_native_write() -> Result<(), B
             ready(&mut socket).await?;
             let response=common::send(address,hyper::Request::builder().uri(format!("http://{address}/_gateway/metrics")).body(common::full(""))?).await;
             let metrics=String::from_utf8(response.into_body().collect().await?.to_bytes().to_vec())?;
-            if !metrics.contains("setjoin_gateway_proxied_to_go_total 0\n"){return Err(format!("native WS batch unexpectedly proxied to Go: {metrics}").into())}
+            if !setjoin_conformance::active_metrics(&metrics){return Err(format!("invalid host metrics {metrics}").into())}
             socket.close(None).await?;Ok::<_,BoxError>(())
         }.await;
         let _=stop.send(());server.await?;
@@ -124,12 +116,13 @@ async fn merged_mailbox_and_submission_batch_keeps_created_ids() -> Result<(), B
     let a = fixture::account(&owner, "jmap4-merged-methods").await?;
     let result = async {
         let (routes, _) = routes(&db).await?;
+        crate::common::assert_native_route(18, "GET", "/jmap/ws");
+        crate::common::assert_native_route(12, "GET", "/chat/presence");
         let gateway = Gateway::new(Config {
-            upstream: None,
             trusted_proxies: TrustedProxies::parse("")?,
             upstream_header_timeout: Duration::from_secs(10),
             edge_limit: None,
-        }, routes)?.with_inventory(&inventory())?;
+        }, routes)?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
         let (stop, stopped) = tokio::sync::oneshot::channel();
@@ -171,8 +164,8 @@ async fn merged_mailbox_and_submission_batch_keeps_created_ids() -> Result<(), B
             let metrics = common::send(address, hyper::Request::builder()
                 .uri(format!("http://{address}/_gateway/metrics")).body(common::full(""))?).await;
             let metrics = String::from_utf8(metrics.into_body().collect().await?.to_bytes().to_vec())?;
-            if !metrics.contains("setjoin_gateway_proxied_to_go_total 0\n") {
-                return Err(format!("merged native methods attempted Go: {metrics}").into());
+            if !setjoin_conformance::active_metrics(&metrics) {
+                return Err(format!("invalid host metrics {metrics}").into());
             }
             socket.close(None).await?;
             Ok::<_, BoxError>(())
@@ -197,16 +190,16 @@ async fn shared_registry_evicts_only_matching_sockets_and_shutdown_closes_all(
     let b = fixture::account(&owner, "jmap4-registry-other").await?;
     let result = async {
         let (routes, registry) = routes(&db).await?;
+        crate::common::assert_native_route(18, "GET", "/jmap/ws");
+        crate::common::assert_native_route(12, "GET", "/chat/presence");
         let gateway = Gateway::new(
             Config {
-                upstream: None,
                 trusted_proxies: TrustedProxies::parse("")?,
                 upstream_header_timeout: Duration::from_secs(10),
                 edge_limit: None,
             },
             routes,
-        )?
-        .with_inventory(&inventory())?;
+        )?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
         let (stop, stopped) = tokio::sync::oneshot::channel();
@@ -272,16 +265,17 @@ async fn legacy_algorithm_shapes_are_verified_natively_never_forwarded() -> Resu
     })
     .await;
     let (routes, _) = routes(&db).await?;
+    crate::common::assert_native_route(18, "GET", "/jmap/ws");
+    crate::common::assert_native_route(12, "GET", "/chat/presence");
     let gateway = Gateway::new(
         Config {
-            upstream: Some(format!("http://{marker}").parse()?),
             trusted_proxies: TrustedProxies::parse("")?,
             upstream_header_timeout: Duration::from_secs(10),
             edge_limit: None,
         },
         routes,
-    )?
-    .with_inventory(&inventory())?;
+    )?;
+    let gateway = crate::common::with_auth_probe(gateway, Some(marker));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;
     let server = tokio::spawn(gateway.serve(listener));
@@ -329,8 +323,8 @@ async fn legacy_algorithm_shapes_are_verified_natively_never_forwarded() -> Resu
         )
         .await;
         let metrics = String::from_utf8(common::body_bytes(response).await.to_vec())?;
-        if !metrics.contains("setjoin_gateway_proxied_to_go_total 0\n") {
-            return Err(format!("legacy shape reached Go: {metrics}").into());
+        if !setjoin_conformance::active_metrics(&metrics) {
+            return Err(format!("invalid host metrics {metrics}").into());
         }
         Ok::<_, BoxError>(())
     }
@@ -371,9 +365,10 @@ async fn executable_installs_native_push_and_the_same_presence_registry() -> Res
             use std::io::Write;
             writeln!(std::fs::OpenOptions::new().create(true).append(true).open(path)?,"Planned owned gofree-jmap4-gateway-test process, address {address}, assigned DB only; Drop kills/reaps")?;
         }
-        let mut command=std::process::Command::new(env!("CARGO_BIN_EXE_setjoin-server"));
+        let mut command=std::process::Command::new(env!("CARGO_BIN_EXE_setjoind"));
+    command.arg("--subsystems=http");
         command.arg0("gofree-jmap4-gateway-test").env_clear()
-            .env("GATEWAY_LISTEN",address.to_string()).env("GATEWAY_AUTH_UPSTREAM",format!("http://{keys}"))
+            .env("GATEWAY_LISTEN",address.to_string()).env("AUTHSERVER_URL",format!("http://{keys}"))
             .env("AUTHSERVER_JWKS_URL",format!("http://{keys}/jwks")).env("DB_DSN", db.app_dsn())
             .env("DB_WORKER_DSN", db.worker_dsn()).env("DB_DIRECT_DSN",&db.direct).env("JWT_ISSUER","mailserver")
             .env("CORE_RATE_LIMIT","10000").env("SETJOIN_AUTHZ_PRECHECK_TIMEOUT_MS","15000").env("SETJOIN_PG_DEADLINE_MS","30000")
@@ -390,7 +385,7 @@ async fn executable_installs_native_push_and_the_same_presence_registry() -> Res
         if !super::presence(address,a.user).await?{return Err("executable presence did not share the websocket registry".into())}
         let response=common::send(address,hyper::Request::builder().uri(format!("http://{address}/_gateway/metrics")).body(common::full(""))?).await;
         let metrics=String::from_utf8(common::body_bytes(response).await.to_vec())?;
-        if !metrics.contains("setjoin_gateway_proxied_to_go_total 0\n"){return Err(format!("executable forwarded native routes {metrics}").into())}
+        if !setjoin_conformance::active_metrics(&metrics){return Err(format!("invalid host metrics {metrics}").into())}
         socket.close(None).await?;
         Ok::<_,BoxError>(())
     }.await;
@@ -428,17 +423,17 @@ async fn per_frame_revocation_closes_websocket_with_policy_instead_of_dropping(
         });
         // Direct table INSERT does not send `session_revoke` NOTIFY, isolating per-frame revocation.
         let ws = WebSocketRoute::new(commands, db.direct.clone()).without_sync_hub();
-        let routes = RouteTable::proxy_all().with(ws);
+        let routes = RouteTable::default().with(ws);
+        crate::common::assert_native_route(18, "GET", "/jmap/ws");
+        crate::common::assert_native_route(12, "GET", "/chat/presence");
         let gateway = Gateway::new(
             Config {
-                upstream: None,
                 trusted_proxies: TrustedProxies::parse("")?,
                 upstream_header_timeout: Duration::from_secs(10),
                 edge_limit: None,
             },
             routes,
-        )?
-        .with_inventory(&inventory())?;
+        )?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
         let server = tokio::spawn(gateway.serve(listener));
@@ -518,16 +513,16 @@ async fn non_guest_chat_entitlement_denial_blocks_ws_presence() -> Result<(), Bo
             )
             .await?;
         let (routes, _registry) = routes(&db).await?;
+        crate::common::assert_native_route(18, "GET", "/jmap/ws");
+        crate::common::assert_native_route(12, "GET", "/chat/presence");
         let gateway = Gateway::new(
             Config {
-                upstream: None,
                 trusted_proxies: TrustedProxies::parse("")?,
                 upstream_header_timeout: Duration::from_secs(10),
                 edge_limit: None,
             },
             routes,
-        )?
-        .with_inventory(&inventory())?;
+        )?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
         let server = tokio::spawn(gateway.serve(listener));

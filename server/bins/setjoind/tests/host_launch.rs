@@ -1,41 +1,15 @@
-//! Release N compiled ELF shims, 9-FD (including FD 10 & 11) socket activation,
-//! `--version` compatibility, fail-closed subsystem immutability, and unified
-//! `setjoind --subsystems=all` static-TLS & ACME smoke tests (#544).
+//! Direct host activation with FD 10, split auth and co-located TLS.
 
 use crate::host_fixture as common;
 
 use std::net::TcpListener;
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
 use common::{TEST_DB_ENC_KEY, TEST_INTERNAL_KEY, TEST_JWT_SECRET};
-
-fn server_shim_bin() -> &'static str {
-    env!("CARGO_BIN_EXE_setjoin-server-shim")
-}
-
-fn auth_shim_bin() -> &'static str {
-    env!("CARGO_BIN_EXE_setjoin-auth-shim")
-}
-
-/// Stage a packaged Release N directory containing `setjoind`, `setjoin-server`,
-/// and `setjoin-auth` as regular single-link 0755 executables.
-fn stage_release_n_dir(dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
-    let setjoind = dir.join("setjoind");
-    let server = dir.join("setjoin-server");
-    let auth = dir.join("setjoin-auth");
-    std::fs::copy(common::setjoind_bin(), &setjoind).expect("copy setjoind");
-    std::fs::copy(server_shim_bin(), &server).expect("copy setjoin-server-shim");
-    std::fs::copy(auth_shim_bin(), &auth).expect("copy setjoin-auth-shim");
-    for p in [&setjoind, &server, &auth] {
-        std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).expect("chmod 0755");
-    }
-    (setjoind, server, auth)
-}
 
 fn generate_self_signed_cert(dir: &Path) -> (PathBuf, PathBuf) {
     let cert = dir.join("cert.pem");
@@ -119,103 +93,11 @@ fn spawn_with_activated_fds(
     common::OwnedChild::spawn(&mut cmd)
 }
 
-#[test]
-fn shim_version_flag_matches_smoke_rust_floor_contract() {
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let (_, server, auth) = stage_release_n_dir(tmp.path());
-    let expected_ver = env!("CARGO_PKG_VERSION");
-
-    for (bin, name) in [(&server, "setjoin-server"), (&auth, "setjoin-auth")] {
-        for flag in ["--version", "-V"] {
-            let out = Command::new(bin)
-                .env_clear()
-                .arg(flag)
-                .output()
-                .expect("run shim --version");
-            assert!(
-                out.status.success(),
-                "{name} {flag} failed: {}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-            assert_eq!(
-                String::from_utf8_lossy(&out.stdout),
-                format!("{name} {expected_ver}\n")
-            );
-        }
-    }
-}
-
-#[test]
-fn shim_refuses_conflicting_subsystems_and_symlinked_setjoind_fail_closed() {
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let (_, server, auth) = stage_release_n_dir(tmp.path());
-
-    // Conflicting CLI flags and env vars MUST exit 2.
-    for (bin, args, env_val) in [
-        (&server, vec!["--subsystems=all"], None),
-        (&server, vec!["--subsystems", "auth"], None),
-        (
-            &server,
-            vec![
-                "--subsystems=http,protocols,workers",
-                "--subsystems=http,protocols,workers",
-            ],
-            None,
-        ),
-        (&server, vec![], Some("all")),
-        (&server, vec![], Some("auth")),
-        (&auth, vec!["--subsystems=all"], None),
-        (&auth, vec!["--subsystems", "http"], None),
-        (&auth, vec![], Some("http,protocols,workers")),
-    ] {
-        let mut cmd = Command::new(bin);
-        cmd.env_clear().args(&args);
-        if let Some(v) = env_val {
-            cmd.env("SETJOIND_SUBSYSTEMS", v);
-        }
-        let out = cmd.output().expect("run shim refusal case");
-        assert_eq!(
-            out.status.code(),
-            Some(2),
-            "expected exit 2 for {:?} {:?} env={:?}, stderr={}",
-            bin.file_name(),
-            args,
-            env_val,
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
-
-    // Symlinked sibling setjoind MUST be refused.
-    let sym_dir = tempfile::tempdir().expect("symlink tempdir");
-    let real_target = sym_dir.path().join("real-setjoind");
-    std::fs::copy(common::setjoind_bin(), &real_target).expect("copy real setjoind");
-    std::os::unix::fs::symlink(&real_target, sym_dir.path().join("setjoind"))
-        .expect("symlink setjoind");
-    let sym_server = sym_dir.path().join("setjoin-server");
-    std::fs::copy(server_shim_bin(), &sym_server).expect("copy shim");
-    std::fs::set_permissions(&sym_server, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-    let out = Command::new(&sym_server)
-        .env_clear()
-        .output()
-        .expect("run shim against symlinked setjoind");
-    assert!(!out.status.success(), "symlinked setjoind must be refused");
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        stderr.contains("symlink")
-            || stderr.contains("regular file")
-            || stderr.contains("Too many levels"),
-        "unexpected stderr: {stderr}"
-    );
-}
-
 #[tokio::test]
-async fn server_shim_inherits_eight_fds_including_fd_10_without_jwt_secret() {
-    let owner_dsn = common::test_db_dsn();
+async fn edge_host_inherits_eight_fds_including_fd_10_without_jwt_secret() {
     let app_dsn = common::app_db_dsn();
     let worker_dsn = common::worker_db_dsn();
     let tmp = tempfile::tempdir().expect("tempdir");
-    let (_, server_shim, _) = stage_release_n_dir(tmp.path());
     let cfg_path = common::temp_config_file(tmp.path());
     let (cert_path, key_path) = generate_self_signed_cert(tmp.path());
     let (notify_path, notify_sock) = common::bind_notify_socket(tmp.path());
@@ -223,7 +105,7 @@ async fn server_shim_inherits_eight_fds_including_fd_10_without_jwt_secret() {
     // Bind 8 loopback TCP listeners mapped onto FDs 3..=10 (explicitly exercising FD 10;
     // the retired `acme` socket slot was removed in #560).
     let slot_names = [
-        "setjoin-gateway.socket",
+        "setjoind.socket",
         "https",
         "federation",
         "imap",
@@ -244,17 +126,17 @@ async fn server_shim_inherits_eight_fds_including_fd_10_without_jwt_secret() {
     let key_str = key_path.to_str().unwrap();
     let notify_str = notify_path.to_str().unwrap();
 
-    // Deliberately omit JWT_SECRET and SM2_PRIVATE_KEY_FILE: setjoin-server-shim
+    // Deliberately omit JWT_SECRET and SM2_PRIVATE_KEY_FILE: the edge
     // must run http,protocols,workers (no auth) and reach READY=1.
     let mut proc = spawn_with_activated_fds(
-        &server_shim,
-        &[],
+        Path::new(common::setjoind_bin()),
+        &["--subsystems=http,protocols,workers"],
         &listeners,
         &fd_names,
         &[
             ("DB_DSN", &app_dsn),
+            ("WORM_MODE", ""),
             ("DB_WORKER_DSN", &worker_dsn),
-            ("DB_OWNER_DSN", &owner_dsn),
             ("DB_DIRECT_DSN", &app_dsn),
             ("CONFIG_PATH", cfg_str),
             ("NOTIFY_SOCKET", notify_str),
@@ -264,8 +146,7 @@ async fn server_shim_inherits_eight_fds_including_fd_10_without_jwt_secret() {
             ("FEDERATION_CERT", cert_str),
             ("FEDERATION_KEY", key_str),
             ("RUST_WORKERS_ON", "http-tls,http-h2c"),
-            ("GO_LISTENERS_OFF", "imap,smtp,submission"),
-            ("GATEWAY_RUST_AUTH_UPSTREAM", "http://127.0.0.1:9"),
+            ("AUTHSERVER_URL", "http://127.0.0.1:9"),
             ("DB_ENCRYPTION_KEY", TEST_DB_ENC_KEY),
             ("INTERNAL_API_KEY", TEST_INTERNAL_KEY),
         ],
@@ -299,7 +180,7 @@ async fn server_shim_inherits_eight_fds_including_fd_10_without_jwt_secret() {
     let _ = ready.bytes().await;
     drop(client);
 
-    // Verify no leaked non-CLOEXEC execveat FD pointing to sibling `setjoind` on Linux.
+    // Verify that the host does not inherit an open executable.
     #[cfg(target_os = "linux")]
     {
         let fd_dir = format!("/proc/{}/fd", proc.pid());
@@ -308,7 +189,7 @@ async fn server_shim_inherits_eight_fds_including_fd_10_without_jwt_secret() {
             if let Ok(target) = std::fs::read_link(entry.path()) {
                 assert!(
                     !target.to_string_lossy().ends_with("/setjoind"),
-                    "leaked execveat FD {:?} -> {}",
+                    "leaked executable FD {:?} -> {}",
                     entry.file_name(),
                     target.display()
                 );
@@ -328,26 +209,24 @@ async fn server_shim_inherits_eight_fds_including_fd_10_without_jwt_secret() {
 }
 
 #[tokio::test]
-async fn auth_shim_serves_health_and_jwks_and_unified_mode_supports_static_tls_and_proxy() {
-    let owner_dsn = common::test_db_dsn();
+async fn auth_host_serves_health_and_jwks_and_unified_mode_supports_static_tls_and_proxy() {
     let app_dsn = common::app_db_dsn();
     let worker_dsn = common::worker_db_dsn();
 
-    // 1. Real setjoin-auth-shim with config.env + auth.env semantics.
+    // 1. Standalone auth owns its listener.
     {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let (_, _, auth_shim) = stage_release_n_dir(tmp.path());
         let cfg_path = common::temp_config_file(tmp.path());
         let (notify_path, notify_sock) = common::bind_notify_socket(tmp.path());
         let auth_addr = common::free_addr();
         let listen_str = auth_addr.to_string();
 
-        let mut cmd = Command::new(&auth_shim);
+        let mut cmd = Command::new(common::setjoind_bin());
         cmd.env_clear()
+            .env("SETJOIND_SUBSYSTEMS", "auth")
             .env("DB_DSN", &app_dsn)
             .env("DB_DIRECT_DSN", &app_dsn)
             .env("DB_WORKER_DSN", &worker_dsn)
-            .env("DB_OWNER_DSN", &owner_dsn)
             .env("CONFIG_PATH", &cfg_path)
             .env("NOTIFY_SOCKET", &notify_path)
             .env("LISTEN_ADDR", &listen_str)
@@ -395,25 +274,24 @@ async fn auth_shim_serves_health_and_jwks_and_unified_mode_supports_static_tls_a
         assert!(status.success(), "expected clean auth exit, got {status}");
     }
 
-    // 2. Unified `setjoind --subsystems=all` under static-TLS AND proxy (empty TLS_CERT=) envs.
+    // Static TLS exercises the all-subsystems default. In proxy mode the
+    // explicit selector overrides a conflicting environment selection.
     for is_proxy in [false, true] {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let (setjoind_exe, _, _) = stage_release_n_dir(tmp.path());
         let cfg_path = common::temp_config_file(tmp.path());
         let (notify_path, notify_sock) = common::bind_notify_socket(tmp.path());
         let http_addr = common::free_addr();
         let http_str = http_addr.to_string();
 
-        let mut cmd = Command::new(&setjoind_exe);
+        let mut cmd = Command::new(common::setjoind_bin());
         cmd.env_clear()
-            .arg("--subsystems=all")
+            .arg0("setjoind-test-host")
+            .env("RUST_WORKERS_ON", "auth-runtime")
             .env("DB_DSN", &app_dsn)
             .env("DB_DIRECT_DSN", &app_dsn)
             .env("DB_WORKER_DSN", &worker_dsn)
-            .env("DB_OWNER_DSN", &owner_dsn)
             .env("CONFIG_PATH", &cfg_path)
             .env("NOTIFY_SOCKET", &notify_path)
-            .env("GATEWAY_ENABLED", "true")
             .env("GATEWAY_LISTEN", &http_str)
             .env("LISTEN_ADDR", "127.0.0.1:0")
             .env("JWT_SECRET", TEST_JWT_SECRET)
@@ -422,7 +300,9 @@ async fn auth_shim_serves_health_and_jwks_and_unified_mode_supports_static_tls_a
             .env("INTERNAL_API_KEY", TEST_INTERNAL_KEY);
 
         if is_proxy {
-            cmd.env("TLS_CERT", "")
+            cmd.arg("--subsystems=all")
+                .env("SETJOIND_SUBSYSTEMS", "auth")
+                .env("TLS_CERT", "")
                 .env("TLS_KEY", "")
                 .env("HTTP_MODE", "proxy");
         } else {
@@ -472,5 +352,6 @@ async fn auth_shim_serves_health_and_jwks_and_unified_mode_supports_static_tls_a
             status.success(),
             "unified (proxy={is_proxy}) exit failed: {status}"
         );
+        assert!(proc.read_stderr().contains("auth-runtime armed"));
     }
 }

@@ -59,5 +59,5 @@ Once first GA activates `EDGE_CONTRACT_ENFORCE_COMPAT_WINDOW=1`, all contracted 
 
 ## Coverage Ratchet & Proc-Macro Ban
 
-- `scripts/guards/check-edge-contract-ratchet.sh` + `config/edge-contract-ratchet.json` enforce a monotonic coverage ratchet over non-JMAP/non-DAV HTTP routes in `server/bins/setjoind/route-inventory.json`: no new contractable route may land without an `EdgeContract` entry, and covered routes can never regress.
+- `scripts/guards/check-edge-contract-ratchet.sh` + `config/edge-contract-ratchet.json` enforce a monotonic coverage ratchet over non-JMAP/non-DAV HTTP routes in `server/crates/edge-contract/src/route_catalog.rs`: no new contractable route may land without an `EdgeContract` entry, and covered routes can never regress. The guard uses `rustc` to enumerate the same typed registrations as the server, including concrete paths at both mounts. Supply a reachable Git base to compare changes in admission and ownership.
 - `scripts/guards/check-openapi-proc-macro-ban.sh` enforces that OpenAPI proc-macro crates (`utoipa`, `aide`, `poem-openapi`, `schemars`, etc.) never enter `server/crates/domains/*`, `server/crates/contracts/*`, or `server/crates/pg/*`.

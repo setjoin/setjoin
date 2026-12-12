@@ -49,12 +49,11 @@ async fn shutdown_stops_accepting_and_drains_an_active_request() {
     let addr = listener.local_addr().unwrap();
     let gateway = Gateway::new(
         Config {
-            upstream: None,
             upstream_header_timeout: std::time::Duration::from_secs(10),
             trusted_proxies: TrustedProxies::parse("").unwrap(),
             edge_limit: None,
         },
-        RouteTable::proxy_all().with_catchall(HoldRoute {
+        RouteTable::default().with_catchall(HoldRoute {
             started: started.clone(),
             release: Some(release.clone()),
         }),
@@ -99,14 +98,13 @@ async fn shutdown_bounds_an_unfinished_request_to_go_thirty_second_budget() {
     let addr = listener.local_addr().unwrap();
     let gateway = Gateway::new(
         Config {
-            upstream: None,
             // Ensure the shutdown budget, rather than any upstream timeout,
             // ends this request.
             upstream_header_timeout: Duration::from_secs(120),
             trusted_proxies: TrustedProxies::parse("").unwrap(),
             edge_limit: None,
         },
-        RouteTable::proxy_all().with_catchall(HoldRoute {
+        RouteTable::default().with_catchall(HoldRoute {
             started: started.clone(),
             release: None,
         }),

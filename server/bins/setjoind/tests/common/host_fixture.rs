@@ -108,21 +108,21 @@ pub fn test_db_dsn() -> String {
     dsn
 }
 
-/// Constrained runtime app DSN (`DB_APP_DSN` when set, else [`test_db_dsn`]).
+/// Constrained runtime app DSN.
 /// Required under Wave 1.9 (`#547`) fail-closed `FORCE RLS` startup enforcement.
 pub fn app_db_dsn() -> String {
     std::env::var("DB_APP_DSN")
         .ok()
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(test_db_dsn)
+        .expect("DB_APP_DSN required for process tests")
 }
 
-/// Cross-tenant worker DSN (`DB_WORKER_DSN` when set, else [`test_db_dsn`]).
+/// Cross-tenant worker DSN.
 pub fn worker_db_dsn() -> String {
     std::env::var("DB_WORKER_DSN")
         .ok()
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(test_db_dsn)
+        .expect("DB_WORKER_DSN required for process tests")
 }
 
 /// Reserve a free loopback port and drop the listener immediately.

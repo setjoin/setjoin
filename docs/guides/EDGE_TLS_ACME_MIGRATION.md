@@ -5,7 +5,7 @@
 > `TLS_AUTOCERT_EMAIL`, `TLS_AUTOCERT_KEY_FILE`, `TLS_DNS_PROVIDER`,
 > `TLS_DNS_CONFIG`, `TLS_AUTOCERT_ROLLOUT`, and `ACME_*` variables) was
 > deprecated in Release N (`#559`) and **removed in Release N+1 (`#560`)**.
-> `setjoind` and `setjoin-server` now **refuse to start fail-closed** if any
+> `setjoind` now **refuses to start fail-closed** if any
 > retired ACME variable or socket descriptor is present, directing operators to
 > this guide and `TLS_CERT` / `TLS_KEY` (`TLS_CERT_FILE` / `TLS_KEY_FILE`).
 

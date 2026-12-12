@@ -1,8 +1,7 @@
-//! Startup guards of the four Admin identity job workers (#412): each refuses to start
-//! under `RUST_WORKERS_ON=<name>` unless `GO_WORKERS_OFF` lists that exact name.
-use crate::common::boot::CommandBootExt;
-use crate::common::boot::Child;
+//! Host startup and worker selection for admin job workers.
 use crate::common;
+use crate::common::boot::Child;
+use crate::common::boot::CommandBootExt;
 use common::{full, BoxError};
 use hyper::Response;
 use setjoin_conformance::harness::Db;
@@ -24,20 +23,18 @@ fn spawn(
     go: std::net::SocketAddr,
     keys: std::net::SocketAddr,
     db: &Db,
-    enabled: bool,
     workers: &[(&str, &str)],
 ) -> Result<Process, BoxError> {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_setjoin-server"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_setjoind"));
+    command.arg("--subsystems=http,workers");
     command
         .arg0(format!("gofree-admin11-gateway-{name}"))
         .env_clear()
         .env("GATEWAY_LISTEN", address.to_string())
-        .env("GATEWAY_UPSTREAM", format!("http://{go}"))
-        .env("GATEWAY_AUTH_UPSTREAM", format!("http://{go}"))
-        .env("GATEWAY_ENABLED", if enabled { "true" } else { "false" })
+        .env("AUTHSERVER_URL", format!("http://{go}"))
         .env("DB_DSN", db.app_dsn())
         .env("DB_WORKER_DSN", db.worker_dsn())
-        .env("DB_DIRECT_DSN", &db.dsn)
+        .env("DB_DIRECT_DSN", &db.direct)
         .env("DB_ENCRYPTION_KEY", "22".repeat(32))
         .env("JWT_SECRET", "blobs1-test-jwt-secret-for-recording")
         .env(
@@ -55,7 +52,7 @@ fn spawn(
 }
 
 #[tokio::test]
-async fn admin_job_workers_start_without_go_workers_off() -> Result<(), BoxError> {
+async fn admin_job_workers_start_with_explicit_selection() -> Result<(), BoxError> {
     let Some(db) = Db::for_case("admin-job-workers-startup-guard") else {
         return Ok(());
     };
@@ -67,10 +64,7 @@ async fn admin_job_workers_start_without_go_workers_off() -> Result<(), BoxError
         "identity-transitions",
         "email-address-policy-jobs",
     ] {
-        for (label, go_off) in [
-            ("no-go-off", String::new()),
-            ("go-off", format!("other, {name}")),
-        ] {
+        for (label, selection) in [("exact", name.to_string()), ("padded", format!(" {name} "))] {
             let socket = setjoin_conformance::ports::listener().await;
             let address = socket.local_addr()?;
             drop(socket);
@@ -80,8 +74,7 @@ async fn admin_job_workers_start_without_go_workers_off() -> Result<(), BoxError
                 go,
                 keys,
                 &db,
-                true,
-                &[("RUST_WORKERS_ON", name), ("GO_WORKERS_OFF", &go_off)],
+                &[("RUST_WORKERS_ON", &selection)],
             )?;
             let mut bound = false;
             let mut exited = None;
@@ -97,10 +90,7 @@ async fn admin_job_workers_start_without_go_workers_off() -> Result<(), BoxError
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
-            assert!(
-                bound && exited.is_none(),
-                "{name}/{label}: must run without GO_WORKERS_OFF"
-            );
+            assert!(bound && exited.is_none(), "{name}/{label}: must run");
         }
     }
     Ok(())

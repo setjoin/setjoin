@@ -11,8 +11,8 @@ use serde_json::json;
 use setjoin_conformance::{fixture, golden, harness::Db};
 use setjoin_http_adapters::jmap::jwks::{jwk, Jwks};
 use setjoin_http_adapters::recovery::{RecoveryCommands, RecoveryRoute};
-use setjoind::{Config, Gateway, RouteTable};
 use setjoin_http_adapters::TrustedProxies;
+use setjoind::{Config, Gateway, RouteTable};
 use tokio_postgres::types::Type;
 
 /// The gateway's verifying key for a RustCrypto test signer (production
@@ -68,7 +68,9 @@ async fn guest_token_still_forwards_before_the_recovery_route_budget(
 }
 
 struct ChangedStatus<K: setjoin_authz::token::KeySource + 'static>(RecoveryRoute<K>);
-impl<K: setjoin_authz::token::KeySource + 'static> setjoin_http_adapters::Intercept for ChangedStatus<K> {
+impl<K: setjoin_authz::token::KeySource + 'static> setjoin_http_adapters::Intercept
+    for ChangedStatus<K>
+{
     fn matches(&self, r: &hyper::Request<setjoin_http_adapters::Body>) -> bool {
         self.0.matches(r)
     }
@@ -151,12 +153,7 @@ async fn run_case(case: Case) -> Result<(), common::BoxError> {
             control_plane_ready: true,
             store: None,
         } }));
-        let mut inventory: serde_json::Value = serde_json::from_str(include_str!("../route-inventory.json"))?;
-        let entry = inventory["routes"].as_array_mut().unwrap().iter_mut().find(|row|
-            row["listener"] == "gateway" && row["method"] == "GET" && row["path"] == "/recovery/incidents"
-        ).ok_or("recovery incidents inventory entry is absent")?;
-        entry["state"] = "ON".into();
-        entry["upstream"] = "local-rust".into();
+        crate::common::assert_native_route(16, "GET", "/recovery/incidents");
         let oracle=if std::env::var_os("GOFREE_RECORD_GO_BINARY").is_some() && !matches!(case,Case::Guest|Case::Mutant) {
             let endpoint=common::fake_upstream(|request|async move {
                 if request.uri().query()==Some("location=") {hyper::Response::new(common::full("<LocationConstraint>us-east-1</LocationConstraint>"))}
@@ -168,20 +165,23 @@ async fn run_case(case: Case) -> Result<(), common::BoxError> {
         let upstream = if matches!(case, Case::Guest) {
             let address = common::fake_upstream(|request| async move {
                 assert!(request.headers().get("authorization").is_some());
-                hyper::Response::builder().status(418).body(common::full("go guest decision")).unwrap()
+                hyper::Response::builder().status(418).body(common::full("unexpected auth dispatch")).unwrap()
             }).await;
             Some(format!("http://{address}").parse()?)
-        } else { recording.as_deref().map(str::parse).transpose()? };
-        let routes = if recording.is_some() { RouteTable::proxy_all() } else if matches!(case,Case::Mutant) {RouteTable::proxy_all().with(ChangedStatus(route))} else { RouteTable::proxy_all().with(route) };
+        } else { None };
+        let routes = if recording.is_some() { RouteTable::default() } else if matches!(case,Case::Mutant) {RouteTable::default().with(ChangedStatus(route))} else { RouteTable::default().with(route) };
         let gateway = Gateway::new(Config {
-            upstream,
             trusted_proxies: TrustedProxies::parse("")?,
             upstream_header_timeout: setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,
             edge_limit: if matches!(case, Case::EdgeBudget | Case::Guest) {
                 Some(setjoin_http_adapters::jmap::limit::EdgeLimit::for_front_door(
                     setjoin_http_adapters::jmap::limit::Limiter::new(600, 60)))
             } else { None },
-        }, routes)?.with_inventory(&inventory.to_string())?;
+        }, routes)?;
+        let gateway = match upstream {
+            Some(uri) => gateway.with_rust_auth_upstream(uri)?,
+            None => gateway,
+        };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
         let server = tokio::spawn(gateway.serve(listener));

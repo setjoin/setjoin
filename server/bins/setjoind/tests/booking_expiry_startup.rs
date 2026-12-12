@@ -1,12 +1,13 @@
-//! #296: the executable takes `booking-expiry` only once Go's copy is switched off.
-use crate::common::boot::CommandBootExt;
+//! Worker startup, readiness and shutdown for booking-expiry.
 use crate::common;
+use crate::common::boot::CommandBootExt;
 use common::BoxError;
 use setjoin_conformance::harness::Db;
 use std::process::{Command, Stdio};
 
-fn gateway(db: &Db, go_off: bool) -> std::io::Result<crate::common::boot::Child> {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_setjoin-server"));
+fn gateway(db: &Db, padded: bool) -> std::io::Result<crate::common::boot::Child> {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_setjoind"));
+    command.arg("--subsystems=workers");
     command
         .env_clear()
         .stdout(Stdio::null())
@@ -16,46 +17,50 @@ fn gateway(db: &Db, go_off: bool) -> std::io::Result<crate::common::boot::Child>
         ("DB_DSN", db.app_dsn()),
         ("DB_DIRECT_DSN", db.app_dsn()),
         ("DB_WORKER_DSN", db.worker_dsn()),
-        ("RUST_WORKERS_ON", "booking-expiry"),
+        (
+            "RUST_WORKERS_ON",
+            if padded {
+                "  booking-expiry  "
+            } else {
+                "booking-expiry"
+            },
+        ),
     ] {
         command.env(k, v);
-    }
-    if go_off {
-        command.env("GO_WORKERS_OFF", "booking-expiry");
     }
     command.spawn_boot()
 }
 
 #[tokio::test]
-async fn starts_without_go_off() -> Result<(), BoxError> {
+async fn starts_with_explicit_selection() -> Result<(), BoxError> {
     let Some(db) = Db::for_case("booking-expiry-startup") else {
         return Ok(());
     };
     let mut child = gateway(&db, false)?;
-    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+    child.expect_ready().await?;
     let alive = child.try_wait()?.is_none();
     let _ = child.kill();
     let out = tokio::task::spawn_blocking(move || child.wait_with_output()).await??;
     if !alive {
         return Err(format!("gateway exited: {}", String::from_utf8_lossy(&out.stderr)).into());
     }
-    println!("GOLDEN-REPLAY: worker booking-expiry :: starts-without-go-off");
+    println!("GOLDEN-REPLAY: worker booking-expiry :: starts-with-explicit-selection");
     Ok(())
 }
 
 #[tokio::test]
-async fn runs_once_go_is_off() -> Result<(), BoxError> {
+async fn runs_with_padded_selection() -> Result<(), BoxError> {
     let Some(db) = Db::for_case("booking-expiry-startup") else {
         return Ok(());
     };
     let mut child = gateway(&db, true)?;
-    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    child.expect_ready().await?;
     let alive = child.try_wait()?.is_none();
     let _ = child.kill();
     let out = tokio::task::spawn_blocking(move || child.wait_with_output()).await??;
     if !alive {
         return Err(format!("gateway exited: {}", String::from_utf8_lossy(&out.stderr)).into());
     }
-    println!("GOLDEN-REPLAY: worker booking-expiry :: runs-once-go-is-off");
+    println!("GOLDEN-REPLAY: worker booking-expiry :: runs-with-padded-selection");
     Ok(())
 }

@@ -1,11 +1,11 @@
-//! Executable F14 registration, both rollback switches and proxy metrics.
-use crate::common::boot::Child;
+//! Exercise the compiled routes and fail closed on invalid listener settings.
 use crate::common::boot::CommandBootExt;
+use crate::common::boot::{Child, HttpStartup};
 mod common;
 use common::BoxError;
 use http_body_util::BodyExt;
 use hyper::{Request, Response};
-use serde_json::{json, Value};
+use serde_json::json;
 use setjoin_conformance::{fixture, harness::Db};
 use std::{
     process::{Command, Stdio},
@@ -18,15 +18,15 @@ use std::{
 
 #[tokio::test]
 async fn executable_serves_all_ten_sharing_routes_without_go() -> Result<(), BoxError> {
-    run(false, false).await
+    run(HttpStartup::Native).await
 }
 #[tokio::test]
-async fn executable_global_kill_preserves_all_ten_requests() -> Result<(), BoxError> {
-    run(true, false).await
+async fn invalid_connection_capacity_refuses_startup() -> Result<(), BoxError> {
+    run(HttpStartup::BadCapacity).await
 }
 #[tokio::test]
-async fn executable_inventory_rollback_preserves_all_ten_requests() -> Result<(), BoxError> {
-    run(false, true).await
+async fn invalid_proxy_configuration_refuses_startup() -> Result<(), BoxError> {
+    run(HttpStartup::BadProxy).await
 }
 
 struct Owned(Child);
@@ -52,7 +52,7 @@ impl Drop for Owned {
         let _ = self.0.wait();
     }
 }
-async fn run(kill: bool, rollback: bool) -> Result<(), BoxError> {
+async fn run(startup: HttpStartup) -> Result<(), BoxError> {
     use std::os::unix::process::CommandExt;
     let Some(db) = Db::for_case("drive1-executable") else {
         return Ok(());
@@ -75,27 +75,27 @@ async fn run(kill: bool, rollback: bool) -> Result<(), BoxError> {
         let jwks=common::fake_upstream(|_|async{Response::builder().header("content-type","application/json").body(common::full(include_bytes!("../../../tests/conformance/jmap/test-jwks.json").as_slice())).unwrap()}).await;
         let reserved = setjoin_conformance::ports::listener().await;let address=reserved.local_addr()?;drop(reserved);
         let dir=std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../test-results/gofree-drive1");std::fs::create_dir_all(&dir)?;
-        let log=std::fs::File::create(dir.join(format!("gofree-drive1-exec-{}-{kill}-{rollback}.log",a.user)))?;
-        let mut command=Command::new(env!("CARGO_BIN_EXE_setjoin-server"));command.arg0("gofree-drive1-gateway").env_clear();
+        let log=std::fs::File::create(dir.join(format!("gofree-drive1-exec-{}-{startup:?}.log",a.user)))?;
+        let mut command=Command::new(env!("CARGO_BIN_EXE_setjoind"));
+    command.arg("--subsystems=http");command.arg0("gofree-drive1-gateway").env_clear();
         for(key,value)in[
-            ("GATEWAY_LISTEN",address.to_string()),("GATEWAY_ENABLED",(!kill).to_string()),("GATEWAY_AUTH_UPSTREAM",format!("http://{jwks}")),
+            ("GATEWAY_LISTEN",address.to_string()),("AUTHSERVER_URL",format!("http://{go}")),
             ("DB_DSN", db.app_dsn().to_owned()),("DB_WORKER_DSN", db.worker_dsn().to_owned()),("DB_DIRECT_DSN",db.direct.clone()),
             ("DB_ENCRYPTION_KEY","22".repeat(32)),("AUTHSERVER_JWKS_URL",format!("http://{jwks}/.well-known/jwks.json")),("CORE_RATE_LIMIT","100000".into()),("ADMIN_RATE_LIMIT","100000".into()),
         ]{command.env(key,value);}
-        if kill||rollback{command.env("GATEWAY_UPSTREAM",format!("http://{go}"));}
-        let rollback_file=dir.join(format!("gofree-drive1-rollback-{}.json",a.user));
-        if rollback{let mut inventory:Value=serde_json::from_str(setjoind::inventory::BUNDLED)?;for row in inventory["routes"].as_array_mut().unwrap(){if row["family"]=="F14"&&row["slice"]=="golden-routes"{row["state"]="OFF".into();row["upstream"]="go-mail".into();}}std::fs::write(&rollback_file,inventory.to_string())?;command.env("GATEWAY_ROUTE_INVENTORY",&rollback_file);}
+        let invalid = startup.configure(&mut command);
+
         if let Ok(path)=std::env::var("LLVM_PROFILE_FILE"){command.env("LLVM_PROFILE_FILE",path);}
         ledger(&format!("Plan gofree-drive1-gateway executable at {address}, assigned DB only"))?;
-        let mut child=Owned(command.stdout(Stdio::from(log.try_clone()?)).stderr(Stdio::from(log)).spawn_boot()?);ledger(&format!("Started gofree-drive1-gateway PID {}",child.0.id()))?;
-        if kill||rollback{
-            let mut exited=None;for _ in 0..500{if let Some(status)=child.0.try_wait()?{exited=Some(status);break}tokio::time::sleep(Duration::from_millis(10)).await;}
-            if !exited.is_some_and(|s|!s.success()){return Err(format!("gateway kill={kill} rollback={rollback} should have been rejected: {exited:?}").into())}
+        let mut child=Owned(command.stdout(Stdio::from(log.try_clone()?)).stderr(if invalid.is_some() { Stdio::piped() } else { Stdio::from(log) }).spawn_boot()?);ledger(&format!("Started gofree-drive1-gateway PID {}",child.0.id()))?;
+        if let Some(diagnostic) = invalid {
+            child.0.expect_refusal(diagnostic).await?;
             let pid=child.0.id();drop(child);ledger(&format!("Stopped/reaped gofree-drive1-gateway PID {pid}"))?;
-            if rollback&&rollback_file.exists(){std::fs::remove_file(rollback_file)?;}
-            if hits.load(Ordering::SeqCst)!=0{return Err("unexpected Go request count".into())}
+
+            if hits.load(Ordering::SeqCst)!=0{return Err("unexpected auth forwarding".into())}
             return Ok::<_,BoxError>(());
         }
+        child.0.expect_ready().await?;
         let deadline=tokio::time::Instant::now()+Duration::from_secs(60);
         loop{if let Some(status)=child.0.try_wait()?{return Err(format!("gateway exited: {status}").into())}if tokio::net::TcpStream::connect(address).await.is_ok(){break}if tokio::time::Instant::now()>deadline{return Err("gateway startup timeout".into())}tokio::time::sleep(Duration::from_millis(20)).await;}
         let requests=vec![
@@ -114,13 +114,15 @@ async fn run(kill: bool, rollback: bool) -> Result<(), BoxError> {
             let uri=format!("{path}{}probe={index}",if path.contains('?'){"&"}else{"?"});
             let response=common::send(address,Request::builder().method(*method).uri(&uri).header("host","mail.test").header("origin","http://mail.test").header("authorization",format!("Bearer {}",token(a.user))).header("x-drive-probe",index.to_string()).header("x-audit-reason","executable fixture").header("content-type","application/json").body(common::full(body.clone()))?).await;
             let got=response.status().as_u16();let headers=response.headers().clone();let bytes=common::body_bytes(response).await;
-            if kill||rollback{if got!=218{return Err(format!("rollback {uri}: {got}").into())}let observed:Value=serde_json::from_slice(&bytes)?;if observed!=json!({"method":method,"uri":uri,"body":body,"probe":index.to_string()}){return Err(format!("changed rollback request: {observed}").into())}}
-            else if got!=*status{return Err(format!("native {uri}: {got} {} headers={:?} gateway log: {}",String::from_utf8_lossy(&bytes),headers,std::fs::read_to_string(dir.join(format!("gofree-drive1-exec-{}-{kill}-{rollback}.log",a.user))).unwrap_or_default()).into())}
+            if got!=*status{return Err(format!("native {uri}: {got} {} headers={:?} gateway log: {}",String::from_utf8_lossy(&bytes),headers,std::fs::read_to_string(dir.join(format!("gofree-drive1-exec-{}-{startup:?}.log",a.user))).unwrap_or_default()).into())}
         }
-        if !kill{let response=common::send(address,Request::builder().uri("/_gateway/metrics").body(common::full(""))?).await;let text=String::from_utf8(common::body_bytes(response).await.to_vec())?;let n=if rollback{10}else{0};if !text.contains(&format!("setjoin_gateway_proxied_to_go_total {n}\n"))||!text.contains(&format!("setjoin_gateway_proxied_to_go_by_family_total{{family=\"F14\"}} {n}\n")){return Err(format!("proxy counters: {text}").into())}}
-        if hits.load(Ordering::SeqCst)!=if kill||rollback{10}else{0}{return Err("unexpected Go request count".into())}
+        let response = common::send(address, Request::get("/_gateway/metrics").body(common::full(""))?).await;
+        assert_eq!(response.status(), 200);
+        let metrics = String::from_utf8(common::body_bytes(response).await.to_vec())?;
+        assert!(setjoin_conformance::active_metrics(&metrics), "{metrics}");
+        if hits.load(Ordering::SeqCst)!=0{return Err("unexpected auth forwarding".into())}
         let state:i64=c.query_one("SELECT jmap_state FROM calendars WHERE id=$1 AND mailbox_id=$2",&[&calendar,&a.mailbox]).await?.get(0);
-        if state!=if kill||rollback{0}else{2}{return Err("rollback wrote calendar state or native writes missing".into())}
+        if state!=2{return Err("native calendar writes missing".into())}
         let pid=child.0.id();drop(child);ledger(&format!("Stopped/reaped gofree-drive1-gateway PID {pid}"))?;Ok::<_,BoxError>(())
     }).catch_unwind().await;
     c.execute(

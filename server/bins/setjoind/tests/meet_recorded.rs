@@ -12,8 +12,8 @@ use meet_fixture::{
 };
 use serde_json::{json, Value};
 use setjoin_conformance::{fixture, harness::Db};
-use setjoind::{Config, Gateway, RouteTable};
 use setjoin_http_adapters::TrustedProxies;
+use setjoind::{Config, Gateway, RouteTable};
 use std::collections::BTreeMap;
 
 macro_rules! cases {
@@ -152,12 +152,11 @@ async fn oversize_body_returns_413() -> Result<(), BoxError> {
         );
         let gateway = Gateway::new(
             Config {
-                upstream: None,
                 trusted_proxies: TrustedProxies::parse("")?,
                 upstream_header_timeout: setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,
                 edge_limit: None,
             },
-            RouteTable::proxy_all().with(adapter),
+            RouteTable::default().with(adapter),
         )?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
@@ -291,7 +290,9 @@ async fn reject_effect(kind: &str) -> Result<(), BoxError> {
 struct ChangedStatus<K: setjoin_authz::token::KeySource + 'static>(
     setjoin_http_adapters::meet::MeetRoute<K>,
 );
-impl<K: setjoin_authz::token::KeySource + 'static> setjoin_http_adapters::Intercept for ChangedStatus<K> {
+impl<K: setjoin_authz::token::KeySource + 'static> setjoin_http_adapters::Intercept
+    for ChangedStatus<K>
+{
     fn matches(&self, r: &Request<setjoin_http_adapters::Body>) -> bool {
         self.0.matches(r)
     }
@@ -512,18 +513,14 @@ async fn run_inner(
             },
         );
         let routes = if recording {
-            RouteTable::proxy_all()
+            RouteTable::default()
         } else if mutant {
-            RouteTable::proxy_all().with(ChangedStatus(adapter))
+            RouteTable::default().with(ChangedStatus(adapter))
         } else {
-            RouteTable::proxy_all().with(adapter)
+            RouteTable::default().with(adapter)
         };
         let gateway = Gateway::new(
             Config {
-                upstream: oracle
-                    .as_ref()
-                    .map(|o| format!("http://{}", o.address).parse())
-                    .transpose()?,
                 trusted_proxies: TrustedProxies::parse("")?,
                 upstream_header_timeout: setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,
                 edge_limit: None,
@@ -629,10 +626,9 @@ async fn run_inner(
             .await;
             let metrics = String::from_utf8(common::body_bytes(metrics).await.to_vec())?;
             if !mutant
-                && (!metrics.contains("setjoin_gateway_proxied_to_go_total 0")
-                    || !metrics.contains("setjoin_gateway_proxied_to_go_by_family_total{family=\"F13\"} 0"))
+                && (!setjoin_conformance::active_metrics(&metrics))
             {
-                return Err(format!("native Go proxy counters: {metrics}").into());
+                return Err(format!("invalid host metrics {metrics}").into());
             }
         }
         server.abort();

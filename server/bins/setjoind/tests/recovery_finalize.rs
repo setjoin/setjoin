@@ -4,7 +4,11 @@ use common::BoxError;
 use hyper::{Request, Response};
 use serde_json::{json, Value};
 use setjoin_conformance::{fixture, harness::Db};
-use setjoin_http_adapters::{recovery::RecoveryCommands, recovery_finalize::{ClamAV, FinalizeRoute}, TrustedProxies};
+use setjoin_http_adapters::{
+    recovery::RecoveryCommands,
+    recovery_finalize::{ClamAV, FinalizeRoute},
+    TrustedProxies,
+};
 use setjoind::{Config, Gateway, RouteTable};
 use sha2::{Digest, Sha256};
 use std::sync::{Arc, Mutex};
@@ -69,8 +73,8 @@ async fn run_case(case: &str, mutant: bool) -> Result<(), BoxError> {
  let denylist=common::loaded_denylist(&db).await?;
  let commands=Arc::new({ let __tx_app = setjoin_pg::AppPool::from_dsn(&exec_dsn,4).map_err(|e|e.0)?; let __tx_worker = setjoin_pg::WorkerPool::from_dsn(&worker_dsn,4).map_err(|e|e.0)?; RecoveryCommands { tx_factory: crate::common::tx_factory_with(&__tx_app, &__tx_worker),exec: __tx_app,worker_exec: __tx_worker,keys:common::recovery_keys(),issuer:"mailserver".into(),denylist:Some(denylist),control_plane_ready:true,store:Some(Arc::new(setjoin_worker_adapters::recovery_worker::S3Store::new(&format!("http://{endpoint}"),"mailblobs","test-access","test-secret")?))} });
  let route=FinalizeRoute(commands,Some(Arc::new(ClamAV::new(clamd_address.to_string()))));
- let mut inv:Value=serde_json::from_str(include_str!("../route-inventory.json"))?;let r=inv["routes"].as_array_mut().unwrap().iter_mut().find(|r|r["path"]=="/recovery/uploads/{sessionId}/finalize").unwrap();r["state"]=json!("ON");r["upstream"]=json!("local-rust");
- let gateway=Gateway::new(Config{upstream:oracle.as_ref().map(|o|format!("http://{}",o.address).parse()).transpose()?,trusted_proxies:TrustedProxies::parse("")?,upstream_header_timeout:setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,edge_limit:None},if recording{RouteTable::proxy_all()}else if mutant{RouteTable::proxy_all().with(ChangedStatus(route))}else{RouteTable::proxy_all().with(route)})?.with_inventory(&inv.to_string())?;
+ crate::common::assert_native_route(16, "POST", "/recovery/uploads/{sessionId}/finalize");
+ let gateway=Gateway::new(Config{trusted_proxies:TrustedProxies::parse("")?,upstream_header_timeout:setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,edge_limit:None},if recording{RouteTable::default()}else if mutant{RouteTable::default().with(ChangedStatus(route))}else{RouteTable::default().with(route)})?;
  let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await?;let address=listener.local_addr()?;let server=tokio::spawn(gateway.serve(listener));
  let before=common::recovery::rows(&owner,&session,a.mailbox).await?;let mut notify=db.listen("mail_recovery_incident_changed").await?;
  if case=="repeat" {
@@ -141,7 +145,9 @@ async fn repeated_finalize_reuses_artifact_without_scan_or_audit() -> Result<(),
 }
 
 struct ChangedStatus<K: setjoin_authz::token::KeySource + 'static>(FinalizeRoute<K>);
-impl<K: setjoin_authz::token::KeySource + 'static> setjoin_http_adapters::Intercept for ChangedStatus<K> {
+impl<K: setjoin_authz::token::KeySource + 'static> setjoin_http_adapters::Intercept
+    for ChangedStatus<K>
+{
     fn matches(&self, r: &Request<setjoin_http_adapters::Body>) -> bool {
         self.0.matches(r)
     }

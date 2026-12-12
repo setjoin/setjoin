@@ -17,7 +17,7 @@ fn table(exec: setjoin_pg::AppPool, website: Website) -> RouteTable {
     let mut catchall =
         CatchallRoute::new().with_auth(exec.clone(), keys.clone(), "mailserver".into());
     catchall.website = website;
-    RouteTable::proxy_all()
+    RouteTable::default()
         .with(
             RtcRoute::new(
                 exec,
@@ -82,7 +82,7 @@ async fn without_a_fallback_unconfigured_rtc_answers_404_natively() -> Result<()
         false,
         SFU_SIGNAL.parse()?,
     );
-    let gw = common::gateway(upstream, "", RouteTable::proxy_all().with(rtc)).await;
+    let gw = common::gateway(upstream, "", RouteTable::default().with(rtc)).await;
     let response = common::send(
         gw,
         Request::get("/rtc")

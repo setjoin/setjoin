@@ -29,7 +29,9 @@ async fn cleanup(
 fn adapter(
     db: &Db,
 ) -> Result<
-    setjoin_http_adapters::retention_audit::RetentionAuditRoute<setjoin_http_adapters::jmap::jwks::Jwks>,
+    setjoin_http_adapters::retention_audit::RetentionAuditRoute<
+        setjoin_http_adapters::jmap::jwks::Jwks,
+    >,
     BoxError,
 > {
     Ok({
@@ -58,7 +60,7 @@ pub async fn switches() -> Result<(), BoxError> {
     let (db, owner, a, role) = setup().await?;
     let result = async {
         let before = state(&owner, &a).await?;
-        for global in [false, true] {
+        for valid in [false, true] {
             let calls = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
             let capture = calls.clone();
             let upstream = common::fake_upstream(move |r| {
@@ -81,48 +83,24 @@ pub async fn switches() -> Result<(), BoxError> {
                 }
             })
             .await;
-            let mut inventory: Value =
-                serde_json::from_str(include_str!("../../route-inventory.json"))?;
-            let mut routes = Vec::new();
-            for r in inventory["routes"].as_array_mut().unwrap() {
-                if r["family"] == "F04" && r["slice"] == "retention-audit" {
-                    routes.push((
-                        r["method"].as_str().unwrap().to_owned(),
-                        format!(
-                            "/api{}?probe=%2b",
-                            r["path"].as_str().unwrap().replace("{id}", "bad")
-                        ),
-                    ));
-                    r["state"] = json!(if global { "ON" } else { "OFF" });
-                    r["upstream"] = json!(if global { "local-rust" } else { "go-mail" });
-                    r["oracle_commands"] = json!([""]);
-                }
-            }
-            if routes.len() != 14 {
+            let routes = crate::common::admin_routes(4, &["/admin/audit", "/admin/content-search", "/admin/retention"]).into_iter().map(|r| (r.method.to_owned(), format!("/api{}?probe=%2b", r.path.replace("{id}", "bad")))).collect::<Vec<_>>();
+        if routes.len() != 14 {
                 return Err("expected fourteen switch routes".into());
             }
             let gateway = Gateway::new(
                 Config {
-                    upstream: Some(format!("http://{upstream}").parse()?),
                     trusted_proxies: TrustedProxies::parse("")?,
                     upstream_header_timeout: setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,
                     edge_limit: None,
                 },
-                RouteTable::proxy_all().with(adapter(&db)?),
+                RouteTable::default().with(adapter(&db)?),
             )?;
-            if !global {
-                if gateway.with_inventory(&inventory.to_string()).is_ok() {
-                    return Err(
-                        "OFF/go-mail F04 retention-audit inventory should have been rejected"
-                            .into(),
-                    );
-                }
+            if !valid {
+                assert!(gateway.with_rust_auth_upstream(format!("http://{upstream}/admin").parse()?).is_err());
                 golden::compare(&json!([]), &json!(*calls.lock().unwrap()))?;
                 continue;
             }
-            let gateway = gateway
-                .with_inventory(&inventory.to_string())?
-                .with_enabled(false);
+            let gateway = gateway.with_rust_auth_upstream(format!("http://{upstream}").parse()?)?;
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
             let addr = listener.local_addr()?;
             let server = tokio::spawn(gateway.serve(listener));
@@ -144,7 +122,7 @@ pub async fn switches() -> Result<(), BoxError> {
                     .await;
                     if response.status().as_u16() == 299 {
                         return Err(format!(
-                            "legacy with_enabled(false) forwarded {method} {uri} to Go"
+                            "delegated {method} {uri} to Go"
                         )
                         .into());
                     }
@@ -157,12 +135,7 @@ pub async fn switches() -> Result<(), BoxError> {
                 let status = response.status().as_u16();
                 let text = String::from_utf8(common::body_bytes(response).await.to_vec())?;
                 if status != 200
-                    || !text
-                        .lines()
-                        .any(|l| l == "setjoin_gateway_proxied_to_go_total 0")
-                    || !text.lines().any(|l| {
-                        l == "setjoin_gateway_proxied_to_go_by_family_total{family=\"F04\"} 0"
-                    })
+                    || !setjoin_conformance::active_metrics(&text)
                 {
                     return Err(format!("wrong switch metrics: {status} {text}").into());
                 }
@@ -176,7 +149,7 @@ pub async fn switches() -> Result<(), BoxError> {
         }
         golden::compare(&before, &state(&owner, &a).await?)?;
         eprintln!(
-            "SWITCHES: inventory OFF rejected and legacy global OFF kept all fourteen routes native"
+            "SWITCHES: invalid auth base rejected and compiled routing kept all fourteen routes native"
         );
         Ok::<_, BoxError>(())
     }
@@ -210,25 +183,16 @@ pub async fn forwarding() -> Result<(), BoxError> {
             }
         })
         .await;
-        let mut inventory: Value =
-            serde_json::from_str(include_str!("../../route-inventory.json"))?;
-        for r in inventory["routes"].as_array_mut().unwrap() {
-            if r["family"] == "F04" && r["slice"] == "retention-audit" {
-                r["state"] = json!("ON");
-                r["upstream"] = json!("local-rust");
-                r["oracle_commands"] = json!([""]);
-            }
-        }
+
         let gateway = Gateway::new(
             Config {
-                upstream: Some(format!("http://{upstream}").parse()?),
                 trusted_proxies: TrustedProxies::parse("")?,
                 upstream_header_timeout: setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,
                 edge_limit: None,
             },
-            RouteTable::proxy_all().with(adapter(&db)?),
-        )?
-        .with_inventory(&inventory.to_string())?;
+            RouteTable::default().with(adapter(&db)?),
+        )?;
+        let gateway = crate::common::with_auth_probe(gateway, Some(upstream));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
         let server = tokio::spawn(gateway.serve(listener));

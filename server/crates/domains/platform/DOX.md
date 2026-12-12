@@ -456,7 +456,7 @@ observations. Go recordings include full success, malformed key/nodes, scope and
 and cancel during an active command, idle cancel, ignored body and fenced restart.
 All three deployment routes are ON. The 46-case `platform_qualification` target names
 success, scoped/cross-tenant and invalid-input floors for all thirteen #455 routes, plus
-repeated mutators. Replays use no Go upstream and assert the F08 proxy counter is zero.
+repeated mutators. Replays check responses and native metrics.
 Each route also has a changed-status mutant; recovery open/close/accept plant real
 notification suppression and prove that the immutable effect oracle rejects it.
 

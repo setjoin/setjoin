@@ -5,7 +5,10 @@ use super::{common, mailboxless, rows, BoxError, Frames, SERIAL};
 use hyper::{Request, Response};
 use serde_json::{json, Value};
 use setjoin_conformance::{fixture, golden, harness::Db};
-use setjoin_http_adapters::{jmap::{push::WebSocketRoute, sse::EventSourceRoute, JmapCommands}, TrustedProxies};
+use setjoin_http_adapters::{
+    jmap::{push::WebSocketRoute, sse::EventSourceRoute, JmapCommands},
+    TrustedProxies,
+};
 use setjoind::{Config, Gateway, RouteTable};
 use std::{sync::Arc, time::Duration};
 
@@ -41,7 +44,7 @@ pub async fn run() -> Result<(), BoxError> {
   let unused=common::fake_upstream(|_|async{Response::new(common::full("unused"))}).await;
   let oracle=common::go_oracle::start_named(&db,unused,None,"gofree-jmap5").await?;
   let recording=oracle.is_some();
-  let routes=if recording {RouteTable::proxy_all()}else{
+  let routes=if recording {RouteTable::default()}else{
    let denylist=common::loaded_denylist(&db).await?;
    let commands=Arc::new({ let __tx_app = common::patient_exec(db.app.as_deref().unwrap_or(&db.dsn),4)?; JmapCommands { tx_factory: crate::common::tx_factory_with(&__tx_app, &None::<setjoin_pg::WorkerPool>),services:None,exec: __tx_app,worker:None,keys:common::recovery_keys(),issuer:"mailserver".into(),denylist:Some(denylist)} });
    let ws=WebSocketRoute::new(commands,db.direct.clone());
@@ -51,11 +54,10 @@ pub async fn run() -> Result<(), BoxError> {
    let sse=EventSourceRoute::new(&ws)
        .with_keepalive_interval(None)
        .with_stream_write_deadline(Some(Duration::from_secs(120)));
-   RouteTable::proxy_all().with(sse).with(presence)
+   RouteTable::default().with(sse).with(presence)
   };
-  let inventory:Value=serde_json::from_str(include_str!("../../route-inventory.json"))?;
-  if !recording&&!inventory["routes"].as_array().unwrap().iter().any(|r|r["path"]=="/jmap/eventsource"&&r["state"]=="ON"&&r["upstream"]=="local-rust"){return Err("bundled SSE route is not ON".into())}
-  let gateway=Gateway::new(Config{upstream:oracle.as_ref().map(|o|format!("http://{}",o.address).parse().unwrap()),trusted_proxies:TrustedProxies::parse("")?,upstream_header_timeout:Duration::from_secs(30),edge_limit:None},routes)?.with_inventory(&inventory.to_string())?;
+  crate::common::assert_native_route(18, "GET", "/jmap/eventsource");
+        let gateway=Gateway::new(Config{trusted_proxies:TrustedProxies::parse("")?,upstream_header_timeout:Duration::from_secs(30),edge_limit:None},routes)?;
   let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await?;let address=listener.local_addr()?;
   let server=tokio::spawn(gateway.serve(listener));
   let observed=async {
@@ -88,7 +90,7 @@ pub async fn run() -> Result<(), BoxError> {
    if !recording {
     let metrics=common::send(address,Request::builder().uri(format!("http://{address}/_gateway/metrics")).body(common::full(""))?).await;
     let metrics=String::from_utf8(common::body_bytes(metrics).await.to_vec())?;
-    if !metrics.contains("setjoin_gateway_proxied_to_go_total 0\n"){return Err("revalidation used Go".into())}
+    if !setjoin_conformance::active_metrics(&metrics){return Err("invalid host metrics".into())}
    }
    Ok::<_,BoxError>(json!({"request":{"method":"GET","path":"/jmap/eventsource"},"response":{"status":200,"frames":frames,"closed":terminal},"effects":{},"audit":[],"notify":[]}))
   }.await;

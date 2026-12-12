@@ -13,14 +13,6 @@
       "reason": "Machine-generated EdgeContract serde DTOs emitted by contracts/edge/scripts/gen-rust-dtos.mjs from contracts/edge/openapi/edge.v1.yaml"
     },
     {
-      "pattern": "server/bins/setjoind/src/shim_exec.rs",
-      "reason": "Release N compatibility execveat/process-replacement shim invoked only as standalone binaries and verified by bins/setjoind/tests/shims.rs"
-    },
-    {
-      "pattern": "server/bins/setjoind/src/bin/setjoin-*-shim.rs",
-      "reason": "Thin process-exec entrypoints delegating directly to shim_exec::run_shim for Release N compatibility"
-    },
-    {
       "pattern": "server/**/tests/**",
       "reason": "Integration test targets and shared test harnesses"
     },

@@ -5,12 +5,9 @@ use futures_util::FutureExt;
 use hyper::{Request, Response};
 use serde_json::{json, Value};
 use setjoin_conformance::{golden, harness::Db};
-use setjoind::{Config, Gateway, RouteTable};
 use setjoin_http_adapters::TrustedProxies;
-use std::{
-    path::PathBuf,
-    sync::{Arc, Mutex},
-};
+use setjoind::{Config, Gateway, RouteTable};
+use std::{path::PathBuf, sync::Arc};
 #[path = "catchall_oracle/assets.rs"]
 mod assets;
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -554,26 +551,19 @@ async fn observe(
         catchall.website = Some(Arc::new(setjoin_static::website::Website::load(&site.0)?));
     }
     let table = if mutant {
-        RouteTable::proxy_all().with_catchall(ChangeStatus(catchall))
+        RouteTable::default().with_catchall(ChangeStatus(catchall))
     } else {
-        RouteTable::proxy_all().with_catchall(catchall)
+        RouteTable::default().with_catchall(catchall)
     };
     let gateway = Gateway::new(
         Config {
-            upstream: go
-                .as_ref()
-                .map(|g| format!("http://{}", g.address).parse().unwrap()),
             upstream_header_timeout: setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,
             trusted_proxies: TrustedProxies::parse("").unwrap(),
             edge_limit: None,
         },
         table,
     )?;
-    let gateway = if go.is_some() {
-        gateway.with_enabled(false)
-    } else {
-        gateway
-    };
+    assert!(go.is_none(), "host fixtures use only native routes");
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
     let (stop, stopped) = tokio::sync::oneshot::channel();
@@ -658,12 +648,7 @@ async fn observe(
         )
         .await;
         let metrics = String::from_utf8(common::body_bytes(response).await.to_vec())?;
-        assert!(
-            metrics
-                .lines()
-                .any(|line| line == "setjoin_gateway_proxied_to_go_total 0"),
-            "{metrics}"
-        );
+        assert!(setjoin_conformance::active_metrics(&metrics), "{metrics}");
     }
     let _ = stop.send(());
     task.await?;
@@ -961,12 +946,11 @@ async fn catchall_answers_credentials_natively_without_go() -> Result<(), BoxErr
         catchall.meet_configured = true;
         let gateway = Gateway::new(
             Config {
-                upstream: None,
                 upstream_header_timeout: setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,
                 trusted_proxies: TrustedProxies::parse("").unwrap(),
                 edge_limit: None,
             },
-            RouteTable::proxy_all().with_catchall(catchall),
+            RouteTable::default().with_catchall(catchall),
         )?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
@@ -1069,11 +1053,7 @@ async fn catchall_answers_credentials_natively_without_go() -> Result<(), BoxErr
         )
         .await;
         let text = String::from_utf8(common::body_bytes(metrics).await.to_vec())?;
-        assert!(
-            text.lines()
-                .any(|l| l == "setjoin_gateway_proxied_to_go_total 0"),
-            "{text}"
-        );
+        assert!(setjoin_conformance::active_metrics(&text), "{text}");
         let _ = stop.send(());
         task.await?;
         Ok::<_, BoxError>(())

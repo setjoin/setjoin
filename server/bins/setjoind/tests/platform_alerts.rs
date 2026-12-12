@@ -242,8 +242,8 @@ case!(
 async fn oversize_bodies_rejected_for_ack_unsuppress_and_set_config() -> Result<(), common::BoxError>
 {
     use hyper::Request;
-    use setjoin_conformance::{fixture, harness::Db};
     use setjoin_admin_adapters::platform_terms::PlatformTermsRoute;
+    use setjoin_conformance::{fixture, harness::Db};
     use setjoind::RouteTable;
     use std::sync::Arc;
 
@@ -282,7 +282,7 @@ async fn oversize_bodies_rejected_for_ack_unsuppress_and_set_config() -> Result<
                 .unwrap()
         })
         .await;
-        let gw = common::gateway(upstream, "", RouteTable::proxy_all().with(route)).await;
+        let gw = common::gateway(upstream, "", RouteTable::default().with(route)).await;
         let token = platform_oracle::admin_token(admin.user);
 
         let big_action = format!("{{\"checkName\":\"{}\"}}", "x".repeat((64 << 10) + 64));

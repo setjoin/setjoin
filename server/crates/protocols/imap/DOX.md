@@ -146,9 +146,8 @@ never sends unsolicited IDLE data and ends the session on disconnect.
 
 Whole-listener swap in the gateway (`bins/setjoind/src/imap_runtime.rs`,
 `activation.rs`): systemd holds the sockets (`FileDescriptorName=imap` for 143 with STARTTLS,
-`imaps` for 993 implicit TLS; the HTTP descriptor keeps working unnamed or under its unit
-name) and Go's listeners are switched off with `GO_LISTENERS_OFF=imap` (Go: `listenerEnabled`
-in `mailserver/cmd/mailserverd`). Production TLS is `src/tls.rs` (`production_tls`): TLS 1.2 floor,
+`imaps` for 993 implicit TLS). HTTP descriptors are validated separately.
+Production TLS is `src/tls.rs` (`production_tls`) with a TLS 1.2 floor,
 Go's four ECDHE-GCM suites and centralized `setjoin-tls` key exchange (`X25519MLKEM768` preferred with `X25519`/`P-256` fallback; `TLS_PQC=0` disables PQC) on top of `aws-lc-rs` (`#748`/`#750`); both implicit IMAPS and
 STARTTLS are backed by `setjoin_tls::ReloadingPem` (#559) so atomic PEM rotations take effect
 on new handshakes without restarting while corrupt writes retain the last-known-good certificate. Limits: `IMAP_MAX_CONNS` (500) and

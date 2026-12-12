@@ -1027,8 +1027,8 @@ async fn cut_authority_proxy(
 async fn sources_plan_and_apply_answer_surrogates_and_huge_numbers_natively(
 ) -> Result<(), common::BoxError> {
     use hyper::{Request, Response};
-    use setjoin_conformance::{fixture, harness::Db};
     use setjoin_admin_adapters::admin_identity_v2::{AdminIdentityV2Route, SourceSecrets};
+    use setjoin_conformance::{fixture, harness::Db};
     use setjoind::RouteTable;
     use std::sync::{
         atomic::{AtomicUsize, Ordering},
@@ -1087,7 +1087,7 @@ async fn sources_plan_and_apply_answer_surrogates_and_huge_numbers_natively(
             async { Response::builder().status(500).body(common::full("go-called")).unwrap() }
         })
         .await;
-        let gw = common::gateway(upstream, "", RouteTable::proxy_all().with(route)).await;
+        let gw = common::gateway(upstream, "", RouteTable::default().with(route)).await;
         let token = signed_admin_token(a.user, &["identity.write"]);
 
         let send_post = |path: &str, body: String, extra: &[(&str, &str)]| {
@@ -1182,10 +1182,8 @@ async fn sources_plan_and_apply_answer_surrogates_and_huge_numbers_natively(
         .await;
         let metrics_body = String::from_utf8(common::body_bytes(metrics).await.to_vec())?;
         assert!(
-            metrics_body
-                .lines()
-                .any(|l| l == "setjoin_gateway_proxied_to_go_by_family_total{family=\"F01\"} 0"),
-            "unexpected F01 proxy metric: {metrics_body}"
+            setjoin_conformance::active_metrics(&metrics_body),
+            "invalid host metrics {metrics_body}"
         );
         Ok::<_, common::BoxError>(())
     }
@@ -1226,8 +1224,8 @@ async fn sources_plan_and_apply_answer_surrogates_and_huge_numbers_natively(
 #[tokio::test]
 async fn dry_run_without_source_probe_returns_503_natively() -> Result<(), common::BoxError> {
     use hyper::{Request, Response};
-    use setjoin_conformance::{fixture, harness::Db};
     use setjoin_admin_adapters::admin_identity_v2::{AdminIdentityV2Route, SourceSecrets};
+    use setjoin_conformance::{fixture, harness::Db};
     use setjoind::RouteTable;
     use std::sync::{
         atomic::{AtomicUsize, Ordering},
@@ -1316,7 +1314,7 @@ async fn dry_run_without_source_probe_returns_503_natively() -> Result<(), commo
             }
         })
         .await;
-        let gw = common::gateway(upstream, "", RouteTable::proxy_all().with(route)).await;
+        let gw = common::gateway(upstream, "", RouteTable::default().with(route)).await;
         let token = signed_admin_token(a.user, &["identity.write"]);
         let idem = "95300000-0000-4000-8000-000000000196";
         let req = Request::builder()
@@ -1352,10 +1350,8 @@ async fn dry_run_without_source_probe_returns_503_natively() -> Result<(), commo
         .await;
         let metrics_body = String::from_utf8(common::body_bytes(metrics).await.to_vec())?;
         assert!(
-            metrics_body
-                .lines()
-                .any(|l| l == "setjoin_gateway_proxied_to_go_by_family_total{family=\"F01\"} 0"),
-            "unexpected F01 proxy metric: {metrics_body}"
+            setjoin_conformance::active_metrics(&metrics_body),
+            "invalid host metrics {metrics_body}"
         );
         Ok::<_, common::BoxError>(())
     }
@@ -1397,8 +1393,8 @@ async fn dry_run_without_source_probe_returns_503_natively() -> Result<(), commo
 async fn authority_lookup_failure_fails_closed_without_forwarding() -> Result<(), common::BoxError>
 {
     use hyper::{Request, Response};
-    use setjoin_conformance::{fixture, harness::Db};
     use setjoin_admin_adapters::admin_identity_v2::{AdminIdentityV2Route, SourceSecrets};
+    use setjoin_conformance::{fixture, harness::Db};
     use setjoind::RouteTable;
     use std::sync::{
         atomic::{AtomicUsize, Ordering},
@@ -1467,7 +1463,7 @@ async fn authority_lookup_failure_fails_closed_without_forwarding() -> Result<()
             }
         })
         .await;
-        let gw = common::gateway(upstream, "", RouteTable::proxy_all().with(route)).await;
+        let gw = common::gateway(upstream, "", RouteTable::default().with(route)).await;
         let token = signed_admin_token(a.user, &["users.read"]);
         let req = Request::builder()
             .method("GET")
@@ -1493,10 +1489,8 @@ async fn authority_lookup_failure_fails_closed_without_forwarding() -> Result<()
         .await;
         let metrics_body = String::from_utf8(common::body_bytes(metrics).await.to_vec())?;
         assert!(
-            metrics_body
-                .lines()
-                .any(|l| l == "setjoin_gateway_proxied_to_go_by_family_total{family=\"F01\"} 0"),
-            "unexpected F01 proxy metric: {metrics_body}"
+            setjoin_conformance::active_metrics(&metrics_body),
+            "invalid host metrics {metrics_body}"
         );
         Ok::<_, common::BoxError>(())
     }
@@ -1531,8 +1525,8 @@ async fn authority_lookup_failure_fails_closed_without_forwarding() -> Result<()
 async fn wave2b_185_transition_report_stable_etag_304_and_nil_uuid() -> Result<(), common::BoxError>
 {
     use hyper::Request;
-    use setjoin_conformance::{fixture, harness::Db};
     use setjoin_admin_adapters::admin_identity_v2::{AdminIdentityV2Route, SourceSecrets};
+    use setjoin_conformance::{fixture, harness::Db};
     use setjoind::RouteTable;
     use std::sync::Arc;
 
@@ -1630,7 +1624,7 @@ async fn wave2b_185_transition_report_stable_etag_304_and_nil_uuid() -> Result<(
                 .unwrap()
         })
         .await;
-        let gw = common::gateway(upstream, "", RouteTable::proxy_all().with(route)).await;
+        let gw = common::gateway(upstream, "", RouteTable::default().with(route)).await;
         let token = signed_admin_token(a.user, &["users.read", "audit.export"]);
 
         // 1. Nil UUID is rejected with 400 consistently with read.
@@ -1787,8 +1781,8 @@ async fn wave2b_185_transition_report_stable_etag_304_and_nil_uuid() -> Result<(
 async fn wave7c_180_dry_run_key_secret_reason_and_conflict_no_304() -> Result<(), common::BoxError>
 {
     use hyper::{Method, Request};
-    use setjoin_conformance::{fixture, harness::Db};
     use setjoin_admin_adapters::admin_identity_v2::{AdminIdentityV2Route, SourceSecrets};
+    use setjoin_conformance::{fixture, harness::Db};
     use setjoind::RouteTable;
     use std::sync::Arc;
 
@@ -1861,7 +1855,7 @@ async fn wave7c_180_dry_run_key_secret_reason_and_conflict_no_304() -> Result<()
         .with_audit_keys("22".repeat(32), String::new());
     let worker =
         common::patient_worker(&db.dsn, 4)?.with_audit_keys("22".repeat(32), String::new());
-    let routes = RouteTable::proxy_all().with(AdminIdentityV2Route {
+    let routes = RouteTable::default().with(AdminIdentityV2Route {
         tx_factory: crate::common::tx_factory_with(&exec, &worker),
         exec,
         worker,

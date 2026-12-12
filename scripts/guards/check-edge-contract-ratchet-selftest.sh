@@ -12,7 +12,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 GUARD="$ROOT/scripts/guards/check-edge-contract-ratchet.sh"
-INV="$ROOT/server/bins/setjoind/route-inventory.json"
+CATALOG="$ROOT/server/crates/edge-contract/src/route_catalog.rs"
 SPEC="$ROOT/contracts/edge/openapi/edge.v1.yaml"
 RATCHET="$ROOT/config/edge-contract-ratchet.json"
 WEBMAIL_SRC="$ROOT/webmail/src"
@@ -20,86 +20,99 @@ WEBMAIL_SRC="$ROOT/webmail/src"
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/edge-ratchet-selftest.XXXXXX")"
 trap 'rm -rf "$tmp"' EXIT
 
-# Compare against the actual base contents across the package move, then
-# against a base already using the new path. A new file has no exemptions.
-python3 - "$ROOT" <<'PY'
+# Exercise the same compiled registrations as setjoind. Each negative case
+# requires the intended diagnostic so a build error cannot satisfy it.
+python3 - "$CATALOG" "$tmp" <<'PY'
 from pathlib import Path
-import runpy
 import sys
-from unittest.mock import patch
+source = Path(sys.argv[1]).read_text()
+out = Path(sys.argv[2])
+anchor = '("GET", "/user/quota"),'
+assert source.count(anchor) == 1
+for case, addition in {
+    "added": '("POST", "/settings/brand-new-uncovered-route"),',
+    "prefix": '("GET", "/david/profile"), ("POST", "/jmap-admin"),',
+    "protocol": '("POST", "/jmap/example"), ("GET", "/dav/contacts"),',
+    "duplicate": anchor,
+    "removed": "",
+}.items():
+    (out / (case + ".rs")).write_text(source.replace(anchor, (anchor if addition else "") + addition))
+PY
 
-root = Path(sys.argv[1])
-diff = runpy.run_path(str(root / "scripts/guards/check-edge-contract-ratchet.py"))["diff_inventory_against_git"]
-current = "server/bins/setjoind/route-inventory.json"
-previous = "server/bins/gateway/route-inventory.json"
-base = '{"routes":[{"listener":"gateway","method":"GET","path":"/settings/old"}]}'
-routes = {"routes": [{"listener":"gateway", "method":"GET", "path":"/settings/old"},
-                     {"listener":"gateway", "method":"POST", "path":"/settings/new"}]}
-for files, expected in [
-    ({previous: base}, {"POST /settings/new"}),
-    ({previous: '{"routes":[]}', current: base}, {"POST /settings/new"}),
-    ({}, {"GET /settings/old", "POST /settings/new"}),
+reject() {
+  local example="$1" reason="$2" output
+  shift 2
+  if output="$(bash "$GUARD" --catalog "$tmp/$example.rs" "$@" 2>&1)" ||
+      ! grep -Fq "$reason" <<<"$output"; then
+    printf 'SELF-TEST FAIL: %s expected %s, got %s\n' "$example" "$reason" "$output" >&2
+    exit 1
+  fi
+}
+
+reject added 'entry: POST /settings/brand-new-uncovered-route'
+reject prefix 'entry: GET /david/profile'
+reject prefix 'entry: POST /jmap-admin'
+reject duplicate 'duplicate registration'
+reject removed 'GET /user/quota'
+bash "$GUARD" --catalog "$tmp/protocol.rs" >/dev/null
+
+# A pre-existing uncovered route still needs a contract if the only change is
+# its owner or admission policy. Use an isolated Git base so this remains a
+# live test after all currently uncovered production routes have migrated.
+(
+  unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
+  base="$tmp/base"
+  git init -q "$base"
+  export GIT_DIR="$base/.git" GIT_WORK_TREE="$base"
+  export GIT_AUTHOR_NAME='Fixture' GIT_AUTHOR_EMAIL='fixture@example.invalid'
+  export GIT_COMMITTER_NAME="$GIT_AUTHOR_NAME" GIT_COMMITTER_EMAIL="$GIT_AUTHOR_EMAIL"
+  empty="$(git commit-tree "$(git mktree </dev/null)" -m empty)"
+  reject protocol 'cannot read server/crates/edge-contract/src/route_catalog.rs' --diff-base "$empty"
+  python3 - "$CATALOG" "$RATCHET" "$tmp" <<'PY'
+import json
+from pathlib import Path
+import sys
+
+catalog, ratchet, out = map(Path, sys.argv[1:])
+marker = "pub static ROUTE_GROUPS: &[RouteGroup] = &["
+source = catalog.read_text()
+assert source.count(marker) == 1
+group = """
+    RouteGroup {
+        scope: Scope::Outer,
+        family: 2,
+        target: Target::LocalRust,
+        mount: Mount::Api,
+        middleware: Some(Middleware { session: true, limiter: Some(RouteLimit::Admin) }),
+        registrations: &[("GET", "/selftest/ownership")],
+    },"""
+for name, before, after in [
+    ("original", "", ""),
+    ("owner", "family: 2", "family: 3"),
+    ("admission", "session: true", "session: false"),
+    ("budget", "RouteLimit::Admin", "RouteLimit::Auth"),
+    ("mount", "Mount::Api", "Mount::Root"),
+    ("scope", "Scope::Outer", "Scope::Endpoint"),
+    ("target", "Target::LocalRust", "Target::RustAuth"),
 ]:
-    with patch.dict(diff.__globals__, git_show_optional=lambda repo, ref, path: files.get(path)):
-        if diff(root, current, routes, "base") != expected:
-            raise SystemExit("SELF-TEST FAIL: missed a contract change across the setjoind move")
+    changed = group.replace(before, after)
+    assert changed != group or name == "original"
+    (out / (name + ".rs")).write_text(source.replace(marker, marker + changed))
+policy = json.loads(ratchet.read_text())
+policy["legacy_uncovered_routes"].append("GET /selftest/ownership")
+(out / "policy.json").write_text(json.dumps(policy))
 PY
-
-python3 - "$INV" "$tmp/inv_uncovered.json" "$tmp/inv_prefix_trap.json" "$tmp/inv_jmap_ok.json" <<'PY'
-import copy, json, pathlib, sys
-data = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
-
-bad = copy.deepcopy(data)
-bad["routes"].append({
-    "listener": "gateway",
-    "method": "POST",
-    "path": "/settings/brand-new-uncovered-route",
-    "family": "F19",
-    "slice": "settings-a",
-    "upstream": "local-rust",
-    "state": "ON",
-})
-pathlib.Path(sys.argv[2]).write_text(json.dumps(bad), encoding="utf-8")
-
-trap_prefix = copy.deepcopy(data)
-trap_prefix["routes"].append({
-    "listener": "gateway",
-    "method": "GET",
-    "path": "/david/profile",
-    "family": "F19",
-    "slice": "profile",
-    "upstream": "local-rust",
-    "state": "ON",
-})
-pathlib.Path(sys.argv[3]).write_text(json.dumps(trap_prefix), encoding="utf-8")
-
-ok = copy.deepcopy(data)
-ok["routes"].append({
-    "listener": "gateway",
-    "method": "POST",
-    "path": "/jmap/custom-protocol-endpoint",
-    "family": "F18",
-    "slice": "jmap",
-    "upstream": "local-rust",
-    "state": "ON",
-})
-pathlib.Path(sys.argv[4]).write_text(json.dumps(ok), encoding="utf-8")
-PY
-
-if bash "$GUARD" --inventory "$tmp/inv_uncovered.json" --openapi "$SPEC" --webmail-src "$WEBMAIL_SRC" --ratchet "$RATCHET" >/dev/null 2>&1; then
-  echo "SELF-TEST FAIL: adding an uncovered non-JMAP route was NOT caught" >&2
-  exit 1
-fi
-
-if bash "$GUARD" --inventory "$tmp/inv_prefix_trap.json" --openapi "$SPEC" --webmail-src "$WEBMAIL_SRC" --ratchet "$RATCHET" >/dev/null 2>&1; then
-  echo "SELF-TEST FAIL: /david/profile was falsely excluded by /dav prefix check" >&2
-  exit 1
-fi
-
-if ! bash "$GUARD" --inventory "$tmp/inv_jmap_ok.json" --openapi "$SPEC" --webmail-src "$WEBMAIL_SRC" --ratchet "$RATCHET" >/dev/null 2>&1; then
-  echo "SELF-TEST FAIL: excluded JMAP route was unexpectedly rejected" >&2
-  exit 1
-fi
+  cd "$base"
+  mkdir -p server/crates/edge-contract/src config
+  cp "$tmp/original.rs" server/crates/edge-contract/src/route_catalog.rs
+  cp "$tmp/policy.json" config/edge-contract-ratchet.json
+  git add -- server/crates/edge-contract/src/route_catalog.rs config/edge-contract-ratchet.json
+  revision="$(git commit-tree "$(git write-tree)" -m registrations)"
+  bash "$GUARD" --catalog "$tmp/original.rs" --ratchet "$tmp/policy.json" --diff-base "$revision" >/dev/null
+  for example in owner admission budget mount scope target; do
+    reject "$example" 'entry: GET /selftest/ownership' --ratchet "$tmp/policy.json" --diff-base "$revision"
+  done
+)
 
 # Drop a covered route from a copy of edge.v1.yaml
 python3 - "$SPEC" "$tmp/spec_dropped.json" "$ROOT/scripts/guards/check-edge-contract-breaking.py" <<'PY'
@@ -112,7 +125,7 @@ del doc["paths"]["/api/user/quota"]
 pathlib.Path(sys.argv[2]).write_text(json.dumps(doc), encoding="utf-8")
 PY
 
-if bash "$GUARD" --inventory "$INV" --openapi "$tmp/spec_dropped.json" --webmail-src "$WEBMAIL_SRC" --ratchet "$RATCHET" >/dev/null 2>&1; then
+if bash "$GUARD" --openapi "$tmp/spec_dropped.json" --webmail-src "$WEBMAIL_SRC" --ratchet "$RATCHET" >/dev/null 2>&1; then
   echo "SELF-TEST FAIL: dropping a covered route was NOT caught" >&2
   exit 1
 fi
@@ -147,7 +160,7 @@ PY
 
 # Sanity: clean isolated webmail fixture with all bound files MUST PASS
 setup_bound_webmail "$tmp/webmail_clean"
-if ! bash "$GUARD" --inventory "$INV" --openapi "$SPEC" --webmail-src "$tmp/webmail_clean" --ratchet "$RATCHET" >/dev/null 2>&1; then
+if ! bash "$GUARD" --openapi "$SPEC" --webmail-src "$tmp/webmail_clean" --ratchet "$RATCHET" >/dev/null 2>&1; then
   echo "SELF-TEST FAIL: clean isolated webmail fixture with all current bindings failed" >&2
   exit 1
 fi
@@ -162,7 +175,7 @@ async function bad() {
 </script>
 EOF
 
-out_raw_svelte="$(bash "$GUARD" --inventory "$INV" --openapi "$SPEC" --webmail-src "$tmp/webmail_raw_svelte" --ratchet "$RATCHET" 2>&1 || true)"
+out_raw_svelte="$(bash "$GUARD" --openapi "$SPEC" --webmail-src "$tmp/webmail_raw_svelte" --ratchet "$RATCHET" 2>&1 || true)"
 if ! grep -q "raw fetch/httpRequest/typedFetch call to contracted path \`/api/settings/view\`" <<<"$out_raw_svelte"; then
   echo "SELF-TEST FAIL: raw fetch() in .svelte route did not trigger raw-fetch violation: $out_raw_svelte" >&2
   exit 1
@@ -178,14 +191,14 @@ async function badTemplate(id: string) {
 </script>
 EOF
 
-out_raw_tpl="$(bash "$GUARD" --inventory "$INV" --openapi "$SPEC" --webmail-src "$tmp/webmail_raw_tpl" --ratchet "$RATCHET" 2>&1 || true)"
+out_raw_tpl="$(bash "$GUARD" --openapi "$SPEC" --webmail-src "$tmp/webmail_raw_tpl" --ratchet "$RATCHET" 2>&1 || true)"
 if ! grep -q "raw fetch/httpRequest/typedFetch call to contracted path \`/api/messages/\${id}/trace\`" <<<"$out_raw_tpl"; then
   echo "SELF-TEST FAIL: interpolated template-literal raw fetch was NOT caught: $out_raw_tpl" >&2
   exit 1
 fi
 
 # Invalid --diff-base MUST fail closed
-if bash "$GUARD" --inventory "$INV" --openapi "$SPEC" --webmail-src "$WEBMAIL_SRC" --ratchet "$RATCHET" --diff-base "nonexistent-ref-selftest-561" >/dev/null 2>&1; then
+if bash "$GUARD" --openapi "$SPEC" --webmail-src "$WEBMAIL_SRC" --ratchet "$RATCHET" --diff-base "nonexistent-ref-selftest-561" >/dev/null 2>&1; then
   echo "SELF-TEST FAIL: invalid --diff-base did not fail closed" >&2
   exit 1
 fi
@@ -202,7 +215,7 @@ data = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
 data["webmail_bound_routes_floor"] = 1
 pathlib.Path(sys.argv[2]).write_text(json.dumps(data), encoding="utf-8")
 PY
-if ! bash "$GUARD" --inventory "$INV" --openapi "$SPEC" --webmail-src "$tmp/webmail_admin_preset" --ratchet "$tmp/ratchet_one.json" >/dev/null 2>&1; then
+if ! bash "$GUARD" --openapi "$SPEC" --webmail-src "$tmp/webmail_admin_preset" --ratchet "$tmp/ratchet_one.json" >/dev/null 2>&1; then
   echo "SELF-TEST FAIL: adminEdgeClient preset binding was NOT recognized" >&2
   exit 1
 fi

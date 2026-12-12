@@ -6,8 +6,8 @@ use common::BoxError;
 use hyper::{Request, Response};
 use serde_json::{json, Value};
 use setjoin_conformance::harness::Db;
-use setjoind::{Config, Gateway, RouteTable};
 use setjoin_http_adapters::TrustedProxies;
+use setjoind::{Config, Gateway, RouteTable};
 
 #[tokio::test]
 async fn saves_success() -> Result<(), BoxError> {
@@ -515,8 +515,8 @@ async fn run_inner(route: &str, case: &str, mutant: bool) -> Result<(), BoxError
  let mut sync_listener=db.listen("sync").await?;
  let before=if writes{Some(snapshot(&owner,channel,message,reply,account.user,foreign.user,route).await?)}else{None};
  let adapter={ let __tx_app = setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn),1).map_err(|e|e.0)?.with_audit_keys("22".repeat(32),String::new()); setjoin_http_adapters::chat_b::ChatBRoute { tx_factory: crate::common::tx_factory_with(&__tx_app, &None::<setjoin_pg::WorkerPool>),exec: __tx_app,keys:std::sync::Arc::new(common::recovery_keys()),issuer:"mailserver".into(),store:if route=="image"{Some(std::sync::Arc::new(setjoin_worker_adapters::recovery_worker::S3Store::new(&format!("http://{endpoint}"),"mailblobs","test-access","test-secret")?))}else{None}} };
- let table=if recording{RouteTable::proxy_all()}else if mutant{RouteTable::proxy_all().with(ChangedStatus(adapter))}else{RouteTable::proxy_all().with(adapter)};
- let gateway=Gateway::new(Config{upstream:oracle.as_ref().map(|o|format!("http://{}",o.address).parse()).transpose()?,trusted_proxies:TrustedProxies::parse("")?,upstream_header_timeout:setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,edge_limit:None},table)?;
+ let table=if recording{RouteTable::default()}else if mutant{RouteTable::default().with(ChangedStatus(adapter))}else{RouteTable::default().with(adapter)};
+ let gateway=Gateway::new(Config{trusted_proxies:TrustedProxies::parse("")?,upstream_header_timeout:setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,edge_limit:None},table)?;
 
  let listen=tokio::net::TcpListener::bind("127.0.0.1:0").await?;let address=listen.local_addr()?;let server=tokio::spawn(gateway.serve(listen));
  let (method,path)=match route {"image"=>(if matches!(case,"head"|"head_large"){"HEAD"}else{"GET"},format!("/api/chat/unfurl/image/{image_hash}")),"poll_results"=>("GET",format!("/api/chat/polls/{}/results",poll.unwrap())),"poll_close"=>("POST",format!("/api/chat/polls/{}/close",poll.unwrap())),"poll_vote"=>("POST",format!("/api/chat/polls/{}/vote",poll.unwrap())),"cancel"=>("DELETE",format!("/api/chat/scheduled/{}",action.as_ref().unwrap())),"scheduled"=>("GET","/api/chat/scheduled".into()),"pin"=>("POST",format!("/api/chat/messages/{message}/pin")),"reaction"=>("POST",format!("/api/chat/messages/{message}/reactions")),"saves"=>("GET","/api/chat/saves".to_string()),"save"=>("POST",format!("/api/chat/messages/{message}/save")),"edit"=>("PATCH",format!("/api/chat/messages/{message}")),"delete"=>("DELETE",format!("/api/chat/messages/{message}")),"thread"=>("GET",format!("/api/chat/messages/{message}/thread")),"my-threads"=>("GET","/api/chat/my-threads?limit=5".to_string()),"search"=>("GET",if matches!(case,"han"|"han-contract"){"/api/chat/search?q=%E8%81%8A%E5%A4%A9".to_string()}else{format!("/api/chat/search?q=root&in={channel}&from={}",account.user)}),_=>return Err("unknown Chat route".into())};
@@ -540,7 +540,7 @@ async fn run_inner(route: &str, case: &str, mutant: bool) -> Result<(), BoxError
  if !recording {
  let metrics=common::send(address,Request::builder().uri("/_gateway/metrics").body(common::full(""))?).await;
  let metrics=String::from_utf8(common::body_bytes(metrics).await.to_vec())?;
- if !metrics.lines().any(|s|s=="setjoin_gateway_proxied_to_go_total 0")||!metrics.lines().any(|s|s=="setjoin_gateway_proxied_to_go_by_family_total{family=\"F12\"} 0"){server.abort();let _=server.await;return Err(format!("native Chat forwarded to Go: {metrics}").into());}
+ if !setjoin_conformance::active_metrics(&metrics){server.abort();let _=server.await;return Err(format!("native Chat forwarded to Go: {metrics}").into());}
  }
  server.abort();let _=server.await;
  if !recording && !mutant && status!=expected_status(route,case) {return Err(format!("native Chat response differs, got {status}: {}",String::from_utf8_lossy(&bytes)).into());}
@@ -1160,7 +1160,9 @@ fn normalize_poll(value: &mut Value, poll: i64, options: &[i64], actor: i64, for
 struct ChangedStatus<K: setjoin_authz::token::KeySource + 'static>(
     setjoin_http_adapters::chat_b::ChatBRoute<K>,
 );
-impl<K: setjoin_authz::token::KeySource + 'static> setjoin_http_adapters::Intercept for ChangedStatus<K> {
+impl<K: setjoin_authz::token::KeySource + 'static> setjoin_http_adapters::Intercept
+    for ChangedStatus<K>
+{
     fn matches(&self, r: &Request<setjoin_http_adapters::Body>) -> bool {
         setjoin_http_adapters::Intercept::matches(&self.0, r)
     }
@@ -1261,7 +1263,7 @@ async fn image_rejects_status() -> Result<(), BoxError> {
 }
 
 #[tokio::test]
-async fn part_b_rollbacks_and_deferred_routes_preserve_requests() -> Result<(), BoxError> {
+async fn part_b_routes_and_deferred_paths_do_not_delegate() -> Result<(), BoxError> {
     use http_body_util::BodyExt;
     if std::env::var_os("GOFREE_RECORD_GO_BINARY").is_some() {
         return Err("rollback cases never record".into());
@@ -1276,28 +1278,16 @@ async fn part_b_rollbacks_and_deferred_routes_preserve_requests() -> Result<(), 
   let method=request.method().to_string();let uri=request.uri().to_string();let trace=request.headers()["x-chat3-trace"].to_str().unwrap().to_owned();let bytes=request.into_body().collect().await.unwrap().to_bytes();
   Response::builder().status(418).header("x-chat3-go","yes").body(common::full(json!({"method":method,"uri":uri,"body":String::from_utf8_lossy(&bytes),"trace":trace}).to_string())).unwrap()
  }}).await;
-    for mode in ["inventory", "global", "deferred"] {
-        let mut inventory: Value = serde_json::from_str(include_str!("../route-inventory.json"))?;
-        let routes = inventory["routes"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|r| {
-                r["family"] == "F12"
-                    && r["slice"] == "sub-router-b"
-                    && ((r["path"] == "/chat/") == (mode == "deferred"))
-            })
-            .cloned()
-            .collect::<Vec<_>>();
+    for mode in ["invalid-base", "native", "deferred"] {
+        let routes = if mode == "deferred" {
+            crate::common::assert_native_route(12, "*", "/chat/");
+            setjoin_edge_contract::routes::edge_routes()
+                .filter(|r| r.scope.gateway() && r.path == "/chat/" && r.method == "*")
+                .collect::<Vec<_>>()
+        } else {
+            crate::common::chat_routes(false)
+        };
         assert_eq!(routes.len(), if mode == "deferred" { 1 } else { 17 });
-        if mode == "inventory" {
-            for row in inventory["routes"].as_array_mut().unwrap() {
-                if row["family"] == "F12" && row["slice"] == "sub-router-b" {
-                    row["state"] = "OFF".into();
-                    row["upstream"] = "go-mail".into();
-                }
-            }
-        }
         let adapter = {
             let __tx_app = setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 1)
                 .map_err(|e| e.0)?;
@@ -1314,40 +1304,34 @@ async fn part_b_rollbacks_and_deferred_routes_preserve_requests() -> Result<(), 
         };
         let gateway = Gateway::new(
             Config {
-                upstream: Some(format!("http://{endpoint}").parse()?),
                 trusted_proxies: TrustedProxies::parse("")?,
                 upstream_header_timeout: setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,
                 edge_limit: None,
             },
-            RouteTable::proxy_all().with(adapter),
+            RouteTable::default().with(adapter),
         )?;
-        let gateway = if mode == "inventory" {
-            assert!(
-                gateway.with_inventory(&inventory.to_string()).is_err(),
-                "OFF/go-mail F12 sub-router-b inventory must be rejected"
-            );
+        if mode == "invalid-base" {
+            assert!(gateway
+                .with_rust_auth_upstream(format!("http://{endpoint}/chat/").parse()?)
+                .is_err());
             assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
             continue;
-        } else {
-            gateway
-                .with_inventory(&inventory.to_string())?
-                .with_enabled(mode != "global")
-        };
+        }
+        let gateway = gateway.with_rust_auth_upstream(format!("http://{endpoint}").parse()?)?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
         let task = tokio::spawn(gateway.serve(listener));
         let check = async {
             for route in &routes {
-                let method = if route["method"] == "*" {
+                let method = if route.method == "*" {
                     "PATCH"
                 } else {
-                    route["method"].as_str().unwrap()
+                    route.method
                 };
                 let path = format!(
                     "/api{}?rollback=on&x=%2F",
-                    route["path"]
-                        .as_str()
-                        .unwrap()
+                    route
+                        .path
                         .replace("{id}", "991")
                         .replace("{actionId}", "00000000-0000-4000-8000-000000000001")
                         .replace("{sha256}", &"a".repeat(64))
@@ -1383,17 +1367,8 @@ async fn part_b_rollbacks_and_deferred_routes_preserve_requests() -> Result<(), 
             )
             .await;
             let metrics = String::from_utf8(common::body_bytes(response).await.to_vec())?;
-            assert!(
-                metrics
-                    .lines()
-                    .any(|line| line == "setjoin_gateway_proxied_to_go_total 0"),
-                "{metrics}"
-            );
-            assert!(
-                metrics.lines().any(|line| line
-                    == "setjoin_gateway_proxied_to_go_by_family_total{family=\"F12\"} 0"),
-                "{metrics}"
-            );
+            assert!(setjoin_conformance::active_metrics(&metrics), "{metrics}");
+            assert!(setjoin_conformance::active_metrics(&metrics), "{metrics}");
             assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
             Ok::<_, BoxError>(())
         }

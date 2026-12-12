@@ -135,8 +135,7 @@ statement (`F02`/`ldap_config_set`), reloads and wakes the loop once (coalesced 
 and stops at the sample limit instead of paging the full directory (#179). Search failures are
 classified distinctly (`ConnClass::Search`) from network errors (#179).
 
-Worker: `RUST_WORKERS_ON=ldap-sync` requires `GO_WORKERS_OFF=ldap-sync` (startup refuses
-otherwise). Credential is `DB_WORKER_DSN` falling back to `DB_DSN` (BYPASSRLS under FORCE RLS, #179).
+`RUST_WORKERS_ON=ldap-sync` starts LDAP sync on `DB_WORKER_DSN`.
 Process-local state is derived from the
 database, so routes work with or without the Rust worker; run routes and worker together.
 
@@ -199,9 +198,9 @@ handlers native; their worker is absent, as in Go.
 Config write: the shared `ldap::admin::put_config` with `Kind::Ad` (description `AD sync
 config`, receipt `F02`/`ad_config_set`); health is `health_for(.., "ad")`.
 
-Workers: `RUST_WORKERS_ON` accepts `ad-sync`, `ad-toggle-observer`, `identity-toggle-observer`,
-`identity-metrics`; each requires the same name in `GO_WORKERS_OFF` (startup refuses
-otherwise), and `ad-sync`/`ad-toggle-observer` also need `AD_SYNC_ENABLED=true` and `DB_DSN`.
+`RUST_WORKERS_ON` accepts `ad-sync`, `ad-toggle-observer`, `identity-toggle-observer`
+and `identity-metrics`. AD sync and its toggle observer need `AD_SYNC_ENABLED=true`
+and `DB_DSN`.
 `ad-sync` runs `AdRuntime::run_until` (reload, cycle, wait the interval, wake on config
 save or observer). The observers listen on `config_changed` over `DB_DIRECT_DSN`
 (`observers::run_observer`; Go's keys: reload hints, `feature.ad_sync`,

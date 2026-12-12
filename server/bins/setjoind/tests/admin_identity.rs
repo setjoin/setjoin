@@ -291,8 +291,8 @@ async fn cut_authority_proxy(
 async fn authority_lookup_failure_fails_closed_without_forwarding() -> Result<(), common::BoxError>
 {
     use hyper::{Request, Response};
-    use setjoin_conformance::{fixture, harness::Db};
     use setjoin_admin_adapters::admin_identity::AdminIdentityRoute;
+    use setjoin_conformance::{fixture, harness::Db};
     use setjoind::RouteTable;
     use std::sync::{
         atomic::{AtomicUsize, Ordering},
@@ -356,7 +356,7 @@ async fn authority_lookup_failure_fails_closed_without_forwarding() -> Result<()
             }
         })
         .await;
-        let gw = common::gateway(upstream, "", RouteTable::proxy_all().with(route)).await;
+        let gw = common::gateway(upstream, "", RouteTable::default().with(route)).await;
         let token = signed_admin_token(a.user, &["users.read"]);
         let req = Request::builder()
             .method("GET")
@@ -382,10 +382,8 @@ async fn authority_lookup_failure_fails_closed_without_forwarding() -> Result<()
         .await;
         let metrics_body = String::from_utf8(common::body_bytes(metrics).await.to_vec())?;
         assert!(
-            metrics_body
-                .lines()
-                .any(|l| l == "setjoin_gateway_proxied_to_go_by_family_total{family=\"F01\"} 0"),
-            "unexpected F01 proxy metric: {metrics_body}"
+            setjoin_conformance::active_metrics(&metrics_body),
+            "invalid host metrics {metrics_body}"
         );
         Ok::<_, common::BoxError>(())
     }
@@ -419,8 +417,8 @@ async fn authority_lookup_failure_fails_closed_without_forwarding() -> Result<()
 #[tokio::test]
 async fn wave2b_155_sessions_quota_and_like_escape() -> Result<(), common::BoxError> {
     use hyper::Request;
-    use setjoin_conformance::{fixture, harness::Db};
     use setjoin_admin_adapters::admin_identity::AdminIdentityRoute;
+    use setjoin_conformance::{fixture, harness::Db};
     use setjoind::RouteTable;
     use std::sync::Arc;
 
@@ -514,7 +512,7 @@ async fn wave2b_155_sessions_quota_and_like_escape() -> Result<(), common::BoxEr
                 .unwrap()
         })
         .await;
-        let gw = common::gateway(upstream, "", RouteTable::proxy_all().with(route)).await;
+        let gw = common::gateway(upstream, "", RouteTable::default().with(route)).await;
 
         let tok_scoped = signed_admin_token(a_scoped.user, &["users.read"]);
         let tok_audit = signed_admin_token(a_audit_only.user, &["audit.read"]);
@@ -662,7 +660,7 @@ async fn wave2b_155_sessions_quota_and_like_escape() -> Result<(), common::BoxEr
         let gw_cut = common::gateway(
             upstream,
             "",
-            RouteTable::proxy_all().with(AdminIdentityRoute {
+            RouteTable::default().with(AdminIdentityRoute {
                 tx_factory: crate::common::tx_factory_with(
                     &exec_cut,
                     &None::<setjoin_pg::WorkerPool>,

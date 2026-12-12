@@ -2,7 +2,8 @@
 use std::process::{Command, Stdio};
 
 fn base() -> Command {
-    let mut c = Command::new(env!("CARGO_BIN_EXE_setjoin-server"));
+    let mut c = Command::new(env!("CARGO_BIN_EXE_setjoind"));
+    c.arg("--subsystems=http");
     c.env_clear().env("GATEWAY_LISTEN", "127.0.0.1:0");
     c
 }
@@ -116,8 +117,6 @@ async fn check_https(rust_workers_on: &str, expect_ticket_deprecation: bool) {
         recorded["public_test_key_pem"].as_str().unwrap(),
     )
     .unwrap();
-    let executable = files.0.join(format!("{prefix}-gateway"));
-    std::fs::hard_link(env!("CARGO_BIN_EXE_setjoin-server"), &executable).unwrap();
     let http = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let https = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = https.local_addr().unwrap();
@@ -125,18 +124,17 @@ async fn check_https(rust_workers_on: &str, expect_ticket_deprecation: bool) {
     let mut command = Command::new("bash");
     command
         .env_clear()
-        .env("GATEWAY_AUTH_UPSTREAM", "http://127.0.0.1:1")
+        .env("AUTHSERVER_URL", "http://127.0.0.1:1")
         .env("RUST_WORKERS_ON", rust_workers_on)
-        .env("GO_WORKERS_OFF", "http-tls,http-h2c")
         .env("TLS_CERT_FILE", files.0.join("cert.pem"))
         .env("TLS_KEY_FILE", files.0.join("key.pem"));
     command
         .args([
             "-c",
-            "export LISTEN_PID=$$ LISTEN_FDS=2 LISTEN_FDNAMES=http:https; exec \"$1\"",
+            "export LISTEN_PID=$$ LISTEN_FDS=2 LISTEN_FDNAMES=http:https; exec \"$1\" --subsystems=http",
             "gofree-tlsfront-launcher",
         ])
-        .arg(&executable);
+        .arg(env!("CARGO_BIN_EXE_setjoind"));
     unsafe {
         command.pre_exec(move || {
             let mut saved = [0; 2];
@@ -244,11 +242,12 @@ async fn check_https(rust_workers_on: &str, expect_ticket_deprecation: bool) {
 #[tokio::test]
 async fn invalid_connection_capacity_refuses_startup() {
     for value in ["0", "-1", "many", "18446744073709551615"] {
-        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_setjoin-server"));
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_setjoind"));
+        command.arg("--subsystems=http");
         command
             .env_clear()
             .env("GATEWAY_LISTEN", "127.0.0.1:0")
-            .env("GATEWAY_AUTH_UPSTREAM", "http://127.0.0.1:1")
+            .env("AUTHSERVER_URL", "http://127.0.0.1:1")
             .env("GATEWAY_MAX_CONNECTIONS", value)
             .kill_on_drop(true);
         let output = tokio::time::timeout(std::time::Duration::from_secs(5), command.output())

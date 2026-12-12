@@ -95,7 +95,7 @@ async fn a_stalled_database_forwards_to_go_within_the_bound() {
         })),
         issuer: "mailserver".into(),
     }));
-    let gw = common::gateway(upstream, "", RouteTable::proxy_all().with(route)).await;
+    let gw = common::gateway(upstream, "", RouteTable::default().with(route)).await;
 
     // Unauthenticated POST /jmap denies natively with 401 before hitting the DB or Go.
     let t = Instant::now();

@@ -5,7 +5,10 @@ use http_body_util::BodyExt;
 use hyper::{Request, Response};
 use serde_json::{json, Value};
 use setjoin_conformance::{fixture, harness::Db};
-use setjoin_http_adapters::{blobs::{BlobCommands, BlobRoute}, TrustedProxies};
+use setjoin_http_adapters::{
+    blobs::{BlobCommands, BlobRoute},
+    TrustedProxies,
+};
 use setjoin_worker_adapters::recovery_worker::S3Store;
 use setjoind::{Config, Gateway, RouteTable};
 use sha2::{Digest, Sha256};
@@ -67,8 +70,8 @@ async fn run_case(case: &str, mutant: bool) -> Result<(), BoxError> {
  let oracle=if worm {common::go_oracle::start_named_with_env(&db,endpoint,"gofree-plat3-worm",&worm_env).await?} else {common::go_oracle::start(&db,endpoint).await?};let recording=oracle.is_some();
  if worm&&!recording {for (k,v) in &worm_env {std::env::set_var(k,v);}}
  let adapter=BlobRoute(Arc::new({ let __tx_app = setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn),4).map_err(|e|e.0)?; let __tx_worker = setjoin_pg::WorkerPool::from_dsn(&db.dsn,4).map_err(|e|e.0)?; BlobCommands { tx_factory: crate::common::tx_factory_with(&__tx_app, &__tx_worker),exec: __tx_app,worker_exec: __tx_worker,keys:common::recovery_keys(),issuer:"mailserver".into(),store:Arc::new(S3Store::new(&format!("http://{endpoint}"),"mailblobs","test-access","test-secret")?)} }));
- let mut inventory:Value=serde_json::from_str(include_str!("../route-inventory.json"))?;let route=inventory["routes"].as_array_mut().unwrap().iter_mut().find(|r|r["method"]=="PUT" && r["path"]=="/blobs/{sha256}").unwrap();route["state"]="ON".into();route["upstream"]="local-rust".into();
- let gateway=Gateway::new(Config{upstream:oracle.as_ref().map(|o|format!("http://{}",o.address).parse()).transpose()?,trusted_proxies:TrustedProxies::parse("")?,upstream_header_timeout:setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,edge_limit:None},if recording{RouteTable::proxy_all()}else if mutant{RouteTable::proxy_all().with(ChangedStatus(adapter))}else{RouteTable::proxy_all().with(adapter)})?.with_inventory(&inventory.to_string())?;
+ crate::common::assert_native_route(16, "PUT", "/blobs/{sha256}");
+ let gateway=Gateway::new(Config{trusted_proxies:TrustedProxies::parse("")?,upstream_header_timeout:setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,edge_limit:None},if recording{RouteTable::default()}else if mutant{RouteTable::default().with(ChangedStatus(adapter))}else{RouteTable::default().with(adapter)})?;
  let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await?;let address=listener.local_addr()?;let task=tokio::spawn(gateway.serve(listener));
  let audit_before=owner.query("SELECT to_jsonb(a)::text FROM admin_audit_log a WHERE user_id=ANY($1) ORDER BY id",&[&vec![account.user,foreign.user]]).await?.iter().map(|r|r.get::<_,String>(0)).collect::<Vec<_>>();
  let mut notify=db.listen(&format!("tag:{}",account.mailbox)).await?;
@@ -157,7 +160,9 @@ async fn invalid_hash_does_not_upload_or_charge() -> Result<(), BoxError> {
 }
 
 struct ChangedStatus<K: setjoin_authz::token::KeySource + 'static>(BlobRoute<K>);
-impl<K: setjoin_authz::token::KeySource + 'static> setjoin_http_adapters::Intercept for ChangedStatus<K> {
+impl<K: setjoin_authz::token::KeySource + 'static> setjoin_http_adapters::Intercept
+    for ChangedStatus<K>
+{
     fn matches(&self, r: &Request<setjoin_http_adapters::Body>) -> bool {
         self.0.matches(r)
     }

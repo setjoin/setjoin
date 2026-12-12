@@ -282,8 +282,8 @@ async fn m365_connect_needs_a_real_public_host() -> Result<(), BoxError> {
     let _serial = SERIAL.lock().await;
     use hyper::Request;
     use setjoin_admin_adapters::migration::MigrationRoute;
-    use setjoind::{Config, Gateway, RouteTable};
     use setjoin_http_adapters::TrustedProxies;
+    use setjoind::{Config, Gateway, RouteTable};
     let Some(w) = world("secfix8-m365").await? else {
         return Ok(());
     };
@@ -305,25 +305,15 @@ async fn m365_connect_needs_a_real_public_host() -> Result<(), BoxError> {
                     runner: None,
                 }
             };
-            let mut inventory: serde_json::Value =
-                serde_json::from_str(include_str!("../route-inventory.json"))?;
-            for r in inventory["routes"].as_array_mut().ok_or("routes")? {
-                if r["family"] == "F05" && r["slice"] == "migration" {
-                    r["state"] = json!("ON");
-                    r["upstream"] = json!("local-rust");
-                    r["oracle_commands"] = json!([""]);
-                }
-            }
+
             let gateway = Gateway::new(
                 Config {
-                    upstream: None,
                     trusted_proxies: TrustedProxies::parse("")?,
                     upstream_header_timeout: setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,
                     edge_limit: None,
                 },
-                RouteTable::proxy_all().with(route),
-            )?
-            .with_inventory(&inventory.to_string())?;
+                RouteTable::default().with(route),
+            )?;
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
             let address = listener.local_addr()?;
             let server = tokio::spawn(gateway.serve(listener));

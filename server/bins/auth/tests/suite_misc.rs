@@ -47,10 +47,10 @@ mod oidc_secfix7;
 mod oidc_swap;
 #[path = "policy_runtime.rs"]
 mod policy_runtime;
+#[path = "policy_runtime_db.rs"]
+mod policy_runtime_db;
 #[path = "push_delivery.rs"]
 mod push_delivery;
-#[path = "reload_process.rs"]
-mod reload_process;
 #[path = "rp_secrets.rs"]
 mod rp_secrets;
 #[path = "saml_faults.rs"]
@@ -73,5 +73,3 @@ mod token_recorded;
 mod wave5b_auth_identity;
 #[path = "webauthn_faults.rs"]
 mod webauthn_faults;
-#[path = "policy_runtime_db.rs"]
-mod policy_runtime_db;

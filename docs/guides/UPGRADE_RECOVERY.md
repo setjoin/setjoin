@@ -15,8 +15,8 @@ remaining disposable-Ubuntu and U3 recovery-point gates pass.
 
 Do not delete, truncate, edit, or copy over these paths:
 
-- `/var/lib/setjoin-updater/journal/events.jsonl`
-- `/var/lib/setjoin-updater/journal/snapshot.json`
+- `/var/lib/setjoin-updater/journal/rust-events.jsonl`
+- `/var/lib/setjoin-updater/journal/rust-tip.json`
 - `/var/lib/setjoin-updater/releases/<release-id>/manifest.json`
 - `/opt/setjoin/releases/<release-id>/{manifest.json,manifest.digest,installed.evidence.json,adoption.json}`
 - `/var/lib/setjoin-updater/recovery-evidence/*.json`

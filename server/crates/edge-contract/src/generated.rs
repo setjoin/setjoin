@@ -2207,6 +2207,55 @@ pub struct ChangePasswordRequest {
     pub new_password: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ChannelChange {
+    pub seq: i64,
+    pub op: ChannelChangeKind,
+    #[serde(
+        rename = "messageId",
+        deserialize_with = "deserialize_required_nullable"
+    )]
+    pub message_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<BTreeMap<String, serde_json::Value>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ChannelChangeKind {
+    #[serde(rename = "created")]
+    Created,
+    #[serde(rename = "updated")]
+    Updated,
+    #[serde(rename = "destroyed")]
+    Destroyed,
+    #[serde(rename = "pinned")]
+    Pinned,
+    #[serde(rename = "unpinned")]
+    Unpinned,
+    #[serde(rename = "resync")]
+    Resync,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ChannelChanges {
+    #[serde(rename = "channelId")]
+    pub channel_id: i64,
+    #[serde(rename = "oldState")]
+    pub old_state: String,
+    #[serde(rename = "newState")]
+    pub new_state: String,
+    #[serde(rename = "hasMoreChanges")]
+    pub has_more_changes: bool,
+    pub changes: Vec<ChannelChange>,
+    #[serde(rename = "tombstoneFloorExceeded")]
+    pub tombstone_floor_exceeded: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChannelResync {
+    pub r#type: String,
+}
+
 /// Request to mint a new personal AgentGrant (defaults to read-only scopes; requires fresh interactive step-up).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreateAgentGrantRequest {
@@ -4424,6 +4473,12 @@ pub struct OffsetPaginationQuery {
     pub offset: Option<i32>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OidcCompletionForm {
+    pub id: String,
+    pub csrf: String,
+}
+
 /// Generic acknowledgement payload.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OkStatus {
@@ -5701,6 +5756,7 @@ pub const CONTRACTED_OPERATIONS: &[(&str, &str)] = &[
     ("GET", "/api/admin/switches"),
     ("PUT", "/api/admin/switches/{key}"),
     ("GET", "/api/admin/users/{id}/effective-permissions"),
+    ("GET", "/api/chat/channels/{id}/changes"),
     ("DELETE", "/api/drive/acl-grants/{id}"),
     ("GET", "/api/drive/acl-subjects"),
     ("GET", "/api/drive/audit"),
@@ -5826,6 +5882,7 @@ pub const CONTRACTED_OPERATIONS: &[(&str, &str)] = &[
     ("POST", "/auth/mfa/possession/webauthn/begin"),
     ("POST", "/auth/mfa/possession/webauthn/finish"),
     ("POST", "/auth/mfa/reauth"),
+    ("POST", "/auth/oidc/op/complete"),
     ("GET", "/auth/password-policy"),
     ("POST", "/auth/push/status"),
     ("POST", "/auth/refresh"),

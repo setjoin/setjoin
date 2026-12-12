@@ -18,8 +18,8 @@ use serde_json::{json, Value};
 use setjoin_conformance::fixture;
 use setjoin_conformance::harness::{BoxError, Db};
 use setjoin_http_adapters::jmap::{JmapCommands, JmapRoute, JmapServices};
-use setjoind::{Config, Gateway, RouteTable};
 use setjoin_http_adapters::TrustedProxies;
+use setjoind::{Config, Gateway, RouteTable};
 use tokio::net::TcpListener;
 
 const MAIL_CAPS: &str = r#"["urn:ietf:params:jmap:core","urn:ietf:params:jmap:mail"]"#;
@@ -884,10 +884,7 @@ async fn continuity_without_signer_returns_forbidden_natively() -> Result<(), Bo
         .map_err(|_| -> BoxError { "timed out waiting for gateway HTTP response".into() })?
     }
 
-    async fn assert_go_forwards(
-        address: std::net::SocketAddr,
-        expected: usize,
-    ) -> Result<(), BoxError> {
+    async fn assert_metrics(address: std::net::SocketAddr) -> Result<(), BoxError> {
         let req = Request::builder()
             .method("GET")
             .uri("/_gateway/metrics")
@@ -897,10 +894,7 @@ async fn continuity_without_signer_returns_forbidden_natively() -> Result<(), Bo
         if status != 200 {
             return Err(format!("metrics status {status}").into());
         }
-        let target = format!("setjoin_gateway_proxied_to_go_total {expected}");
-        if !metrics.lines().any(|line| line == target) {
-            return Err(format!("expected `{target}` in metrics:\n{metrics}").into());
-        }
+        assert!(setjoin_conformance::active_metrics(&metrics), "{metrics}");
         Ok(())
     }
 
@@ -930,12 +924,11 @@ async fn continuity_without_signer_returns_forbidden_natively() -> Result<(), Bo
         } });
         let gateway = Gateway::new(
             Config {
-                upstream: None,
                 trusted_proxies: TrustedProxies::parse("")?,
                 upstream_header_timeout: std::time::Duration::from_secs(5),
                 edge_limit: None,
             },
-            RouteTable::proxy_all().with(JmapRoute::new(commands)),
+            RouteTable::default().with(JmapRoute::new(commands)),
         )?;
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
@@ -960,7 +953,7 @@ async fn continuity_without_signer_returns_forbidden_natively() -> Result<(), Bo
             )
             .into());
         }
-        assert_go_forwards(address, 0).await?;
+        assert_metrics(address).await?;
 
         let token = common::recovery_token(a.user);
         let echo_body = json!({
@@ -983,7 +976,7 @@ async fn continuity_without_signer_returns_forbidden_natively() -> Result<(), Bo
             )
             .into());
         }
-        assert_go_forwards(address, 0).await?;
+        assert_metrics(address).await?;
 
         for method in ["Continuity/get", "Continuity/present"] {
             let body = json!({
@@ -1020,7 +1013,7 @@ async fn continuity_without_signer_returns_forbidden_natively() -> Result<(), Bo
             }
         }
 
-        assert_go_forwards(address, 0).await?;
+        assert_metrics(address).await?;
         Ok::<_, BoxError>(())
     })
     .catch_unwind()

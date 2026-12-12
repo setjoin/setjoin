@@ -268,11 +268,8 @@ pub async fn drive(
         )
         .await;
         let metrics = String::from_utf8(common::body_bytes(metrics).await.to_vec())?;
-        if !metrics
-            .lines()
-            .any(|l| l == "setjoin_gateway_proxied_to_go_total 0")
-        {
-            return Err(format!("client session forwarded: {metrics}").into());
+        if !setjoin_conformance::active_metrics(&metrics) {
+            return Err(format!("invalid host metrics {metrics}").into());
         }
         eprintln!("GOLDEN-REPLAY: * /carddav/ client-session :: vdirsyncer (actual discovery, vCard3/4 CRUD and GAL)");
     }
@@ -293,12 +290,13 @@ pub(super) async fn executable(
         )))
     })
     .await;
-    let mut command = Command::new(env!("CARGO_BIN_EXE_setjoin-server"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_setjoind"));
+    command.arg("--subsystems=http");
     command
         .arg0("gofree-cal5-gateway")
         .env_clear()
         .env("GATEWAY_LISTEN", address.to_string())
-        .env("GATEWAY_AUTH_UPSTREAM", "http://127.0.0.1:1")
+        .env("AUTHSERVER_URL", "http://127.0.0.1:1")
         .env("AUTHSERVER_JWKS_URL", format!("http://{jwks}/jwks"))
         .env("DB_DSN", app)
         .env("DB_DIRECT_DSN", std::env::var("DB_DIRECT_DSN")?)

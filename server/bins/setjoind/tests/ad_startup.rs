@@ -1,10 +1,7 @@
-//! AD workers through the executable (#381): `RUST_WORKERS_ON` takes `ad-sync`,
-//! `ad-toggle-observer`, `identity-toggle-observer` and `identity-metrics` only when Go's
-//! copy of the same worker is off, and the AD ones need `AD_SYNC_ENABLED=true` because
-//! the gateway cannot read Go's config file.
-use crate::common::boot::CommandBootExt;
-use crate::common::boot::Child;
+//! Host startup and worker selection for ad.
 use crate::common;
+use crate::common::boot::Child;
+use crate::common::boot::CommandBootExt;
 use common::BoxError;
 use hyper::Response;
 use setjoin_conformance::harness::Db;
@@ -28,17 +25,16 @@ fn spawn(
     db: &Db,
     workers: &[(&str, &str)],
 ) -> Result<Process, BoxError> {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_setjoin-server"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_setjoind"));
+    command.arg("--subsystems=http,workers");
     command
         .arg0(format!("gofree-dirsync6-gateway-{label}"))
         .env_clear()
         .env("GATEWAY_LISTEN", address.to_string())
-        .env("GATEWAY_UPSTREAM", format!("http://{go}"))
-        .env("GATEWAY_AUTH_UPSTREAM", format!("http://{go}"))
-        .env("GATEWAY_ENABLED", "true")
+        .env("AUTHSERVER_URL", format!("http://{go}"))
         .env("DB_DSN", db.app_dsn())
         .env("DB_WORKER_DSN", db.worker_dsn())
-        .env("DB_DIRECT_DSN", &db.dsn)
+        .env("DB_DIRECT_DSN", &db.direct)
         .env("DB_ENCRYPTION_KEY", "22".repeat(32))
         .env("JWT_SECRET", "blobs1-test-jwt-secret-for-recording")
         .env(
@@ -56,51 +52,33 @@ fn spawn(
 }
 
 #[tokio::test]
-async fn ad_workers_start_without_go_off_and_still_require_ad_sync_enabled() -> Result<(), BoxError> {
+async fn ad_workers_start_with_explicit_selection_and_still_require_ad_sync_enabled(
+) -> Result<(), BoxError> {
     let Some(db) = Db::for_case("ad-startup-guard") else {
         return Ok(());
     };
     let go = common::fake_upstream(|_| async { Response::new(common::full("go")) }).await;
     let keys = common::fake_upstream(|_| async { Response::new(common::full("{}")) }).await;
-    // (label, RUST_WORKERS_ON, GO_WORKERS_OFF, AD_SYNC_ENABLED, must run)
+    // (label, RUST_WORKERS_ON, AD_SYNC_ENABLED, must run)
     let cases = [
-        ("ad-no-go-off", "ad-sync", "", "true", true),
-        ("ad-env-off", "ad-sync", "ad-sync", "", false),
+        ("ad", "ad-sync", "true", true),
+        ("ad-env-off", "ad-sync", "", false),
+        ("ad-observer", "ad-toggle-observer", "true", true),
+        ("ad-observer-env-off", "ad-toggle-observer", "", false),
+        ("identity-observer", "identity-toggle-observer", "", true),
+        ("metrics", "identity-metrics", "", true),
         (
-            "ad-observer-no-go-off",
-            "ad-toggle-observer",
-            "",
-            "true",
-            true,
-        ),
-        (
-            "ad-observer-env-off",
-            "ad-toggle-observer",
-            "ad-toggle-observer",
-            "",
-            false,
-        ),
-        (
-            "identity-observer-no-go-off",
-            "identity-toggle-observer",
-            "",
-            "",
-            true,
-        ),
-        ("metrics-no-go-off", "identity-metrics", "", "", true),
-        (
-            "all-no-go-off",
+            "all",
             "ad-sync,ad-toggle-observer,identity-toggle-observer,identity-metrics",
-            "",
             "true",
             true,
         ),
     ];
-    for (label, rust_on, go_off, ad_enabled, must_run) in cases {
+    for (label, rust_on, ad_enabled, must_run) in cases {
         let socket = setjoin_conformance::ports::listener().await;
         let address = socket.local_addr()?;
         drop(socket);
-        let mut env = vec![("RUST_WORKERS_ON", rust_on), ("GO_WORKERS_OFF", go_off)];
+        let mut env = vec![("RUST_WORKERS_ON", rust_on)];
         if !ad_enabled.is_empty() {
             env.push(("AD_SYNC_ENABLED", ad_enabled));
         }
@@ -125,7 +103,12 @@ async fn ad_workers_start_without_go_off_and_still_require_ad_sync_enabled() -> 
                 let _ = process.0.kill();
                 let _ = process.0.wait();
                 use std::io::Read;
-                process.0.stderr.as_mut().unwrap().read_to_string(&mut logs)?;
+                process
+                    .0
+                    .stderr
+                    .as_mut()
+                    .unwrap()
+                    .read_to_string(&mut logs)?;
             }
             assert!(
                 bound && exited.is_none(),

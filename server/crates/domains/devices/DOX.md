@@ -115,9 +115,9 @@ The gateway starts its cancellable process-local MDM observer task (`mdm_notify:
 which subscribes to PostgreSQL `LISTEN device_policy` via the shared `ListenHub`
 (or a dedicated `ListenHub` when `DB_DIRECT_DSN` is configured standalone) and logs
 committed `device_policy` JSON changes and malformed payloads cleanly until shutdown (#222).
-`RUST_WORKERS_ON=mdm-notify` remains an accepted handover catalog name.
+`RUST_WORKERS_ON=mdm-notify` remains an accepted worker name.
 
-`tests/mdm_notify_recorded.rs` launches `setjoin-server` with `DB_DIRECT_DSN`, publishes
+`tests/mdm_notify_recorded.rs` launches `setjoind` with `DB_DIRECT_DSN`, publishes
 valid and malformed `device_policy` notifications, and verifies subscription activation,
 per-event logs, unchanged rows/audit, zero outbound requests, and clean SIGTERM drain.
 

@@ -4,7 +4,11 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use hyper::{Request, Response};
 use serde_json::{json, Value};
 use setjoin_conformance::{fixture, harness::Db};
-use setjoin_http_adapters::{recovery::RecoveryCommands, recovery_begin::{BeginRoute, ReceiptKeys}, TrustedProxies};
+use setjoin_http_adapters::{
+    recovery::RecoveryCommands,
+    recovery_begin::{BeginRoute, ReceiptKeys},
+    TrustedProxies,
+};
 use setjoind::{Config, Gateway, RouteTable};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
@@ -44,8 +48,8 @@ async fn run_case(case: &str, mutant: bool) -> Result<(), common::BoxError> {
  use ring::signature::KeyPair;
  let denylist = common::loaded_denylist(&db).await?;
  let route=BeginRoute(Arc::new({ let __tx_app = setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn),4).map_err(|e|e.0)?; let __tx_worker = setjoin_pg::WorkerPool::from_dsn(&db.dsn,4).map_err(|e|e.0)?; RecoveryCommands { tx_factory: crate::common::tx_factory_with(&__tx_app, &__tx_worker),exec: __tx_app,worker_exec: __tx_worker,keys:common::recovery_keys(),issuer:"mailserver".into(),denylist:Some(denylist),control_plane_ready:true,store:Some(Arc::new(setjoin_worker_adapters::recovery_worker::S3Store::new(&format!("http://{endpoint}"),"mailblobs","test-access","test-secret")?))} }),Some(Arc::new(ReceiptKeys::single("blobs1-test-continuity",key.public_key().as_ref().to_vec()))));
- let mut inv:Value=serde_json::from_str(include_str!("../route-inventory.json"))?;let r=inv["routes"].as_array_mut().unwrap().iter_mut().find(|r|r["method"]=="POST"&&r["path"]=="/recovery/uploads").unwrap();r["state"]=json!("ON");r["upstream"]=json!("local-rust");
- let gateway=Gateway::new(Config{upstream:oracle.as_ref().map(|o|format!("http://{}",o.address).parse()).transpose()?,trusted_proxies:TrustedProxies::parse("")?,upstream_header_timeout:setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,edge_limit:None},if recording{RouteTable::proxy_all()}else if mutant{RouteTable::proxy_all().with(ChangedStatus(route))}else{RouteTable::proxy_all().with(route)})?.with_inventory(&inv.to_string())?;
+ crate::common::assert_native_route(16, "POST", "/recovery/uploads");
+ let gateway=Gateway::new(Config{trusted_proxies:TrustedProxies::parse("")?,upstream_header_timeout:setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,edge_limit:None},if recording{RouteTable::default()}else if mutant{RouteTable::default().with(ChangedStatus(route))}else{RouteTable::default().with(route)})?;
  let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await?;let address=listener.local_addr()?;let server=tokio::spawn(gateway.serve(listener));
  let mut notify=db.listen("mail_recovery_incident_changed").await?;
  if case=="repeat" {
@@ -99,7 +103,9 @@ async fn repeated_offer_reuses_the_reservation_without_second_audit() -> Result<
 }
 
 struct ChangedStatus<K: setjoin_authz::token::KeySource + 'static>(BeginRoute<K>);
-impl<K: setjoin_authz::token::KeySource + 'static> setjoin_http_adapters::Intercept for ChangedStatus<K> {
+impl<K: setjoin_authz::token::KeySource + 'static> setjoin_http_adapters::Intercept
+    for ChangedStatus<K>
+{
     fn matches(&self, r: &Request<setjoin_http_adapters::Body>) -> bool {
         self.0.matches(r)
     }
@@ -145,23 +151,15 @@ async fn recovery_fails_closed_when_denylist_missing_or_unloaded() -> Result<(),
     };
     let owner = db.connect().await?;
     let a = fixture::account(&owner, "rec-deny-762").await?;
-    let mut inv: Value = serde_json::from_str(include_str!("../route-inventory.json"))?;
-    let r = inv["routes"]
-        .as_array_mut()
-        .unwrap()
-        .iter_mut()
-        .find(|r| r["method"] == "POST" && r["path"] == "/recovery/uploads")
-        .unwrap();
-    r["state"] = json!("ON");
-    r["upstream"] = json!("local-rust");
+    crate::common::assert_native_route(16, "POST", "/recovery/uploads");
 
     let app = setjoin_pg::AppPool::from_dsn(db.app_dsn(), 4)?;
     let worker = setjoin_pg::WorkerPool::from_dsn(db.worker_dsn(), 4)?;
     for denylist in [
         None,
-        Some(Arc::new(setjoin_authz::session_denylist::SessionDenylist::new(
-            worker.admin_pool(),
-        ))),
+        Some(Arc::new(
+            setjoin_authz::session_denylist::SessionDenylist::new(worker.admin_pool()),
+        )),
     ] {
         let route = BeginRoute(
             Arc::new(RecoveryCommands {
@@ -178,14 +176,12 @@ async fn recovery_fails_closed_when_denylist_missing_or_unloaded() -> Result<(),
         );
         let gateway = Gateway::new(
             Config {
-                upstream: None,
                 trusted_proxies: TrustedProxies::parse("")?,
                 upstream_header_timeout: setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,
                 edge_limit: None,
             },
-            RouteTable::proxy_all().with(route),
-        )?
-        .with_inventory(&inv.to_string())?;
+            RouteTable::default().with(route),
+        )?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
         let server = tokio::spawn(gateway.serve(listener));

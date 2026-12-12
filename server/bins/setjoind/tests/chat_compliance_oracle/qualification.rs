@@ -132,7 +132,7 @@ impl Drop for Wire {
     }
 }
 
-pub async fn kill_switch() -> Result<(), BoxError> {
+pub async fn native_auth_rejection() -> Result<(), BoxError> {
     use http_body_util::BodyExt;
     let _serial = SERIAL.lock().await;
     let db = Db::for_case("compl3-switch").ok_or("DB required")?;
@@ -140,39 +140,38 @@ pub async fn kill_switch() -> Result<(), BoxError> {
     let actor = fixture::account(&owner, "compl3-switch").await?;
     let result=async {
  let before=snapshot(&owner,actor.mailbox,true).await?;
- for mode in ["global","inventory","auth"]{
-  let global=mode=="global";let off=mode=="inventory";
+ for mode in ["compiled","invalid-auth-endpoint","family"]{
   let calls=std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));let capture=calls.clone();
   let upstream=common::fake_upstream(move |r|{let capture=capture.clone();async move{
    let(method,uri,headers)=(r.method().to_string(),r.uri().to_string(),r.headers().clone());let body=r.into_body().collect().await.unwrap().to_bytes();
    capture.lock().unwrap().push(json!({"method":method,"uri":uri,"content-type":headers.get("content-type").and_then(|v|v.to_str().ok()),"authorization":headers.get("authorization").and_then(|v|v.to_str().ok()),"request-id":headers.get("x-request-id").and_then(|v|v.to_str().ok()),"body":body.as_ref()}));
    Response::builder().status(299).body(common::full("switch\n")).unwrap()
   }}).await;
-  let mut inventory:Value=serde_json::from_str(include_str!("../../route-inventory.json"))?;let mut routes=Vec::new();
-  for row in inventory["routes"].as_array_mut().unwrap(){if row["family"]=="F04" && row["slice"]=="chat-compliance"{routes.push((row["method"].as_str().unwrap().to_owned(),format!("/api{}?sentinel=%FF&caseId=970001",row["path"].as_str().unwrap().replace("{id}","961001"))));row["state"]=json!(if off{"OFF"}else{"ON"});row["upstream"]=json!(if off{"go-mail"}else{"local-rust"});}}
-  if routes.len()!=13{return Err("switch route coverage changed".into());}
+  let routes = crate::common::admin_routes(4, &["/admin/chat-compliance", "/admin/chat-ediscovery", "/admin/chat-purge", "/admin/chat-retention-policies"]).into_iter().map(|r| (r.method.to_owned(), format!("/api{}?sentinel=%FF&caseId=970001", r.path.replace("{id}", "961001")))).collect::<Vec<_>>();
+        if routes.len()!=13{return Err("switch route coverage changed".into());}
   let adapter={ let __tx_app = setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn),1).map_err(|e|e.0)?; let __tx_worker = setjoin_pg::WorkerPool::from_dsn(db.worker_dsn(),1).map_err(|e|e.0)?; setjoin_http_adapters::chat_compliance::ChatComplianceRoute { tx_factory: crate::common::tx_factory_with(&__tx_app, &__tx_worker),exec: __tx_app,worker: __tx_worker,database:setjoin_pg::WorkerPool::from_dsn(db.worker_dsn(), 4)?,store:None,keys:std::sync::Arc::new(common::recovery_keys()),issuer:"mailserver".into()} };
-  let gateway=Gateway::new(Config{upstream:Some(format!("http://{upstream}").parse()?),trusted_proxies:TrustedProxies::parse("")?,upstream_header_timeout:setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,edge_limit:None},RouteTable::proxy_all().with(adapter))?;
-  if off {
-   if gateway.with_inventory(&inventory.to_string()).is_ok(){return Err("OFF/go-mail F04 chat-compliance inventory should have been rejected".into());}
-   if !calls.lock().unwrap().is_empty(){return Err("rejected inventory reached Go".into());}
+  let gateway=Gateway::new(Config{trusted_proxies:TrustedProxies::parse("")?,upstream_header_timeout:setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,edge_limit:None},RouteTable::default().with(adapter))?;
+  if mode == "invalid-auth-endpoint" {
+            assert!(gateway.with_rust_auth_upstream(format!("http://{upstream}/admin").parse()?).is_err());
+            if !calls.lock().unwrap().is_empty(){return Err("request sent to an invalid auth endpoint".into());}
    golden::compare(&before,&snapshot(&owner,actor.mailbox,true).await?)?;
    continue;
   }
-  let gateway=gateway.with_inventory(&inventory.to_string())?.with_enabled(!global);
+  let gateway = gateway.with_rust_auth_upstream(format!("http://{upstream}").parse()?)?;
+        let gateway = if mode == "family" { gateway.with_edge_routes(|r| r.family == 4 && r.scope.gateway()) } else { gateway };
   let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await?;let address=listener.local_addr()?;let server=tokio::spawn(gateway.serve(listener));
   let bytes=b"{\n\"original\":true,\"opaque\":\"\xff\"\n}".to_vec();
   let go:Value=serde_json::from_str(include_str!("../golden/go-auth-responses.json"))?;
   for(method,uri)in &routes{
    let reply=common::send(address,Request::builder().method(method.as_str()).uri(uri).header("host","mail.test").header("origin","http://mail.test").header("content-type","application/json; original=yes").header("authorization","Bearer original.invalid.token").header("x-request-id","compl3-switch-original").body(common::full(bytes.clone()))?).await;
-   // Post-#359: Rust holds authority even with legacy with_enabled(false); invalid token gets native 401, never Go.
+   // Post-#359: Rust holds authority even with configured remote auth; invalid token gets native 401, never Go.
    let status=reply.status().as_u16();let challenge=reply.headers().get("www-authenticate").and_then(|v|v.to_str().ok()).map(str::to_owned);
    let body=common::body_bytes(reply).await;
    if status!=401 || body.as_ref()!=go["expired"]["body"].as_str().unwrap().as_bytes() || challenge.as_deref()!=Some("Negotiate, Bearer realm=\"mailserver\""){server.abort();return Err(format!("invalid token did not get native 401 ({mode}): {status} {challenge:?} {}",String::from_utf8_lossy(&body)).into());}
   }
-  if !calls.lock().unwrap().is_empty(){server.abort();return Err("invalid token reached Go".into());}
+  if !calls.lock().unwrap().is_empty(){server.abort();return Err("invalid token reached the remote auth endpoint".into());}
   let reply=common::send(address,Request::get("/_gateway/metrics").body(common::full(""))?).await;let metrics=String::from_utf8(common::body_bytes(reply).await.to_vec())?;
-  for expected in ["setjoin_gateway_proxied_to_go_total 0","setjoin_gateway_proxied_to_go_by_family_total{family=\"F04\"} 0"]{if !metrics.lines().any(|line|line==expected){server.abort();return Err(format!("switch counter mismatch: {metrics}").into());}}
+  assert!(setjoin_conformance::active_metrics(&metrics), "{metrics}");
   server.abort();let _=server.await;golden::compare(&before,&snapshot(&owner,actor.mailbox,true).await?)?;
  }
  Ok::<_,BoxError>(())}.await;

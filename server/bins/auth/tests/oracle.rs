@@ -6,8 +6,8 @@ use hyper::Request;
 use serde_json::{json, Value};
 use setjoin_auth::{body, AuthServer, Config};
 use setjoin_conformance::{fixture, golden, harness::Db};
-use setjoind::{Gateway, RouteTable};
 use setjoin_http_adapters::TrustedProxies;
+use setjoind::{Gateway, RouteTable};
 use std::sync::Arc;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
@@ -96,46 +96,28 @@ async fn auth_server(server: Arc<AuthServer>) -> Server {
         addr,
     }
 }
-async fn gateway(
-    auth: std::net::SocketAddr,
-    record: Option<String>,
-    default_inventory: bool,
-) -> Server {
-    let mut inventory: Value = serde_json::from_str(setjoind::inventory::BUNDLED).unwrap();
-    if record.is_some() || !default_inventory {
-        inventory["routes"]
-            .as_array_mut()
-            .unwrap()
-            .retain(|r| r["listener"] == "auth");
-        for r in inventory["routes"].as_array_mut().unwrap() {
-            r["state"] = json!(if record.is_some() { "OFF" } else { "ON" });
-            r["upstream"] = json!(if record.is_some() {
-                "go-auth"
-            } else {
-                "rust-auth"
-            });
-        }
-    }
+async fn gateway(auth: std::net::SocketAddr, record: Option<String>, public: bool) -> Server {
+    assert!(
+        record.is_none(),
+        "auth fixtures exercise the compiled routes"
+    );
     let gw = Gateway::new(
         setjoind::Config {
-            upstream: record.as_ref().map(|u| u.parse().unwrap()),
             upstream_header_timeout: std::time::Duration::from_secs(30),
             trusted_proxies: TrustedProxies::parse("").unwrap(),
-            edge_limit: Some(setjoin_http_adapters::jmap::limit::EdgeLimit::for_front_door(
-                setjoin_http_adapters::jmap::limit::Limiter::new(60000, 60),
-            )),
+            edge_limit: Some(
+                setjoin_http_adapters::jmap::limit::EdgeLimit::for_front_door(
+                    setjoin_http_adapters::jmap::limit::Limiter::new(60000, 60),
+                ),
+            ),
         },
-        RouteTable::proxy_all(),
+        RouteTable::default(),
     )
-    .unwrap()
-    .with_inventory(&inventory.to_string())
     .unwrap();
-    let gw = if let Some(url) = record {
-        gw.with_auth_upstream(url.parse().unwrap()).unwrap()
-    } else {
-        gw.with_rust_auth_upstream(format!("http://{auth}").parse().unwrap())
-            .unwrap()
-    };
+    let gw = if public { gw } else { gw.with_auth_routes() };
+    let gw = gw
+        .with_rust_auth_upstream(format!("http://{auth}").parse().unwrap())
+        .unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (tx, rx) = oneshot::channel();
@@ -855,7 +837,12 @@ async fn run_case(
     let mut tokens = Vec::new();
     let es256_keys = common::fixture_keyset();
     let sm2_keys = (id == "login-hybrid")
-        .then(|| setjoin_authz::profile_jwt::ProfileKeys::from_pem(Some(f["sm2_pem"].as_str().unwrap()), None))
+        .then(|| {
+            setjoin_authz::profile_jwt::ProfileKeys::from_pem(
+                Some(f["sm2_pem"].as_str().unwrap()),
+                None,
+            )
+        })
         .transpose()
         .map_err(|e| -> Err { e.into() })?;
     for (field, token) in presented_tokens {
@@ -868,7 +855,9 @@ async fn run_case(
                 0.0
             };
         let claims = match sm2_keys.as_ref() {
-            Some(profile) => profile.validate(&token, "mailserver", "mailserver-gateway", now, false),
+            Some(profile) => {
+                profile.validate(&token, "mailserver", "mailserver-gateway", now, false)
+            }
             None => es256_keys.validate(&token, "mailserver", now),
         }
         .ok_or("invalid fixture token")?;
@@ -1014,7 +1003,9 @@ async fn run_case(
                         }
                     }
                     let claims = match sm2_keys.as_ref() {
-                        Some(profile) => profile.validate(token, "mailserver", "mailserver-gateway", now, false),
+                        Some(profile) => {
+                            profile.validate(token, "mailserver", "mailserver-gateway", now, false)
+                        }
                         None => es256_keys.validate(token, "mailserver", now),
                     }
                     .ok_or("unverifiable token")?;
@@ -1069,12 +1060,8 @@ async fn run_case(
             &[],
         )
         .await?;
-        if status != 200
-            || !metrics
-                .lines()
-                .any(|l| l == "setjoin_gateway_proxied_to_go_total 0")
-        {
-            return Err("native replay attempted a Go hop".into());
+        if status != 200 || !setjoin_conformance::active_metrics(&metrics) {
+            return Err("invalid host metrics".into());
         }
     }
     gw.close().await;

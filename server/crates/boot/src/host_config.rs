@@ -215,6 +215,11 @@ impl HostConfig {
     /// once, BEFORE constructing the async runtime or starting any tasks.
     pub fn install_startup_environment(&self) {
         for key in &self.file_keys {
+            // Publishing the YAML value as an environment override here would
+            // permanently shadow changes to this reloadable key on SIGHUP.
+            if key == "internal.api_key" {
+                continue;
+            }
             let name = key.replace('.', "_").to_ascii_uppercase();
             let env_value = if key == "s3.secure"
                 && matches!(
@@ -604,15 +609,8 @@ impl HostConfig {
         self.validate_for(crate::Subsystems::ALL)
     }
 
-    /// Subsystem-gated configuration validation.
-    ///
-    /// Non-`auth` nodes do not require `JWT_SECRET` or `SM2_PRIVATE_KEY_FILE`;
-    /// `auth`-only / `protocols`-only nodes do not require S3/MinIO storage
-    /// credentials; non-`protocols` nodes do not require SMTP/IMAP listeners.
-    pub fn validate_for(&self, subsystems: crate::Subsystems) -> Result<(), String> {
-        if subsystems.is_empty() {
-            return Err("at least one subsystem must be enabled".into());
-        }
+    /// Check credentials before a boot operation attempts to use them.
+    pub fn validate_credentials(&self, auth: bool) -> Result<usize, String> {
         let get = |key| self.string(key);
         let profile = get("crypto.algorithm_profile");
         if get("db.dsn").is_empty() {
@@ -622,7 +620,7 @@ impl HostConfig {
             return Err("CRYPTO_ALGORITHM_PROFILE must be standard, smx, or hybrid".into());
         }
         let floor = if profile == "smx" { 16 } else { 32 };
-        if subsystems.auth && get("jwt.secret").len() < floor {
+        if auth && get("jwt.secret").len() < floor {
             return Err(format!(
                 "JWT_SECRET must be at least {floor} characters for profile {profile}"
             ));
@@ -636,9 +634,24 @@ impl HostConfig {
             }
             .into());
         }
-        if subsystems.auth && profile == "smx" && get("sm2.private_key_file").is_empty() {
+        if auth && profile == "smx" && get("sm2.private_key_file").is_empty() {
             return Err("SM2_PRIVATE_KEY_FILE is required for profile smx".into());
         }
+        Ok(floor)
+    }
+
+    /// Subsystem-gated configuration validation.
+    ///
+    /// Non-`auth` nodes do not require `JWT_SECRET` or `SM2_PRIVATE_KEY_FILE`;
+    /// `auth`-only / `protocols`-only nodes do not require S3/MinIO storage
+    /// credentials; non-`protocols` nodes do not require SMTP/IMAP listeners.
+    pub fn validate_for(&self, subsystems: crate::Subsystems) -> Result<(), String> {
+        if subsystems.is_empty() {
+            return Err("at least one subsystem must be enabled".into());
+        }
+        let floor = self.validate_credentials(subsystems.auth)?;
+        let get = |key| self.string(key);
+        let profile = get("crypto.algorithm_profile");
         if get("tls.cert").is_empty() != get("tls.key").is_empty() {
             return Err("TLS_CERT and TLS_KEY must both be set or both empty".into());
         }

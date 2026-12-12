@@ -5,8 +5,8 @@ use crate::common;
 use crate::common::boot::CommandBootExt;
 
 use futures_util::future::BoxFuture;
-use setjoind::imap_runtime;
 use setjoin_imap::{ConnectionMeta, ThreatAction, ThreatGate};
+use setjoind::imap_runtime;
 use std::{
     collections::HashMap,
     os::unix::process::CommandExt,
@@ -96,15 +96,9 @@ async fn activation_is_refused_without_the_threat_gate() {
         .err()
         .unwrap();
     assert!(err.contains("beyond loopback"), "{err}");
-    let err = imap_runtime::start(
-        Some(listener().await),
-        None,
-        &env(&[("GO_LISTENERS_OFF", "imap")]),
-        gate(),
-        hooks(),
-    )
-    .err()
-    .unwrap();
+    let err = imap_runtime::start(Some(listener().await), None, &env(&[]), gate(), hooks())
+        .err()
+        .unwrap();
     assert!(err.contains("DB_DSN"), "{err}");
     let err = imap_runtime::start(
         Some(listener().await),
@@ -112,7 +106,6 @@ async fn activation_is_refused_without_the_threat_gate() {
         &env(&[
             ("DB_DSN", dsn),
             ("DB_WORKER_DSN", worker_dsn),
-            ("GO_LISTENERS_OFF", "imap"),
             ("IMAP_TLS_CERT_FILE", "/x"),
         ]),
         gate(),
@@ -123,14 +116,25 @@ async fn activation_is_refused_without_the_threat_gate() {
     assert!(err.contains("both a certificate and a key"), "{err}");
 }
 
-/// The executable, given the three named descriptors, refuses to start while the
-/// policy subscription is unavailable or Go's copy is on; neither can serve auth.
-#[test]
-fn executable_refuses_imap_sockets_without_live_admission() {
+/// Check independent preflight failures for live notifications and TLS.
+#[tokio::test]
+async fn executable_refuses_imap_sockets_without_live_admission() {
     use std::os::fd::AsRawFd;
-    let needle = "setjoin-gateway: error connecting to server";
-    {
-        let sockets: Vec<std::net::TcpListener> = (0..3)
+    let direct = std::env::var("DB_DIRECT_DSN").expect("disposable direct database");
+    for (names, direct, needle) in [
+        (
+            "http:imap",
+            "postgres://nobody@127.0.0.1:9/none",
+            "IMAP requires a live DB_DIRECT_DSN",
+        ),
+        (
+            "http:imap:imaps",
+            direct.as_str(),
+            "imaps socket is activated but no TLS certificate pair is configured",
+        ),
+    ] {
+        let count = names.split(':').count() as i32;
+        let sockets: Vec<std::net::TcpListener> = (0..count)
             .map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
             .collect();
         let fds: Vec<i32> = sockets.iter().map(|s| s.as_raw_fd()).collect();
@@ -144,12 +148,13 @@ fn executable_refuses_imap_sockets_without_live_admission() {
             .env("WORM_MODE", "")
             // BOOT needs a live request database. The independent direct
             // connection must still refuse IMAP without policy notifications.
-            .env("DB_DIRECT_DSN", "postgres://nobody@127.0.0.1:9/none")
-            .env("LISTEN_FDNAMES", "http:imap:imaps")
+            .env("DB_DIRECT_DSN", direct)
+            .env("LISTEN_FDNAMES", names)
+            .env("LISTEN_FDS", count.to_string())
             .arg("-c")
-            .arg("export LISTEN_PID=$$ LISTEN_FDS=3; exec -a gofree-authrt-gateway \"$1\"")
+            .arg("export LISTEN_PID=$$; exec -a gofree-authrt-gateway \"$1\" --subsystems=http,protocols,workers")
             .arg("gofree-authrt-launcher")
-            .arg(env!("CARGO_BIN_EXE_setjoin-server"))
+            .arg(env!("CARGO_BIN_EXE_setjoind"))
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
         unsafe {
@@ -165,7 +170,7 @@ fn executable_refuses_imap_sockets_without_live_admission() {
                         return Err(std::io::Error::last_os_error());
                     }
                 }
-                for i in 0..3 {
+                for i in 0..count {
                     if dup2(100 + i, 3 + i) < 0 {
                         return Err(std::io::Error::last_os_error());
                     }
@@ -173,14 +178,9 @@ fn executable_refuses_imap_sockets_without_live_admission() {
                 Ok(())
             });
         }
-        let output = command.output_boot().unwrap();
-        assert!(
-            !output.status.success(),
-            "IMAP started without live admission"
-        );
-        let stderr = String::from_utf8_lossy(&output.stderr);
+        let mut process = command.spawn_boot().unwrap();
+        let stderr = process.expect_refusal(needle).await.unwrap();
         assert!(stderr.contains("server boot checks completed"), "{stderr}");
-        assert!(stderr.contains(needle), "{stderr}");
     }
 }
 
@@ -201,7 +201,7 @@ async fn gateway_wiring_serves_logins_on_the_request_role_and_enforces_limits() 
     for sql in [fixture("session-cleanup.sql"), fixture("session-seed.sql")] {
         owner.batch_execute(&sql).await.unwrap();
     }
-    let dsn = db.app.clone().unwrap_or_else(|| db.dsn.clone());
+    let dsn = db.app_dsn().to_owned();
     let plain = listener().await;
     let addr = plain.local_addr().unwrap();
     let runtime = imap_runtime::start(
@@ -210,7 +210,6 @@ async fn gateway_wiring_serves_logins_on_the_request_role_and_enforces_limits() 
         &env(&[
             ("DB_DSN", &dsn),
             ("DB_WORKER_DSN", db.worker_dsn()),
-            ("GO_LISTENERS_OFF", "imap"),
             ("IMAP_MAX_CONNS", "2"),
             ("IMAP_PER_USER_MAX_CONNS", "1"),
         ]),
@@ -290,11 +289,11 @@ async fn http_descriptor_named_after_its_unit_is_still_served() {
     let mut command = Command::new("bash");
     command
         .env_clear()
-        .env("LISTEN_FDNAMES", "setjoin-gateway")
+        .env("LISTEN_FDNAMES", "setjoind")
         .arg("-c")
-        .arg("export LISTEN_PID=$$ LISTEN_FDS=1; exec -a gofree-authrt-gateway \"$1\"")
+        .arg("export LISTEN_PID=$$ LISTEN_FDS=1; exec -a gofree-authrt-gateway \"$1\" --subsystems=http,protocols,workers")
         .arg("gofree-authrt-launcher")
-        .arg(env!("CARGO_BIN_EXE_setjoin-server"))
+        .arg(env!("CARGO_BIN_EXE_setjoind"))
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     unsafe {
@@ -346,8 +345,8 @@ async fn runtime_revocation_feed_closes_only_the_revoked_imap_principal() {
         .unwrap();
     let direct = format!(
         "{}{}application_name=gofree-authrt-imap-revocations",
-        db.dsn,
-        if db.dsn.contains('?') { "&" } else { "?" }
+        db.direct,
+        if db.direct.contains('?') { "&" } else { "?" }
     );
     let listener = listener().await;
     let addr = listener.local_addr().unwrap();
@@ -358,7 +357,6 @@ async fn runtime_revocation_feed_closes_only_the_revoked_imap_principal() {
             ("DB_DSN", db.app_dsn()),
             ("DB_WORKER_DSN", db.worker_dsn()),
             ("DB_DIRECT_DSN", &direct),
-            ("GO_LISTENERS_OFF", "imap"),
         ]),
         gate(),
         hooks(),
@@ -403,8 +401,12 @@ async fn runtime_waits_for_first_successful_revocation_snapshot() {
         .unwrap();
     let worker = format!(
         "{}{}options=-c%20statement_timeout%3D100",
-        db.dsn,
-        if db.dsn.contains('?') { "&" } else { "?" }
+        db.worker_dsn(),
+        if db.worker_dsn().contains('?') {
+            "&"
+        } else {
+            "?"
+        }
     );
     let listener = listener().await;
     let addr = listener.local_addr().unwrap();
@@ -414,8 +416,7 @@ async fn runtime_waits_for_first_successful_revocation_snapshot() {
         &env(&[
             ("DB_DSN", db.app_dsn()),
             ("DB_WORKER_DSN", &worker),
-            ("DB_DIRECT_DSN", &db.dsn),
-            ("GO_LISTENERS_OFF", "imap"),
+            ("DB_DIRECT_DSN", &db.direct),
         ]),
         gate(),
         hooks(),
@@ -452,8 +453,12 @@ async fn cold_snapshot_retries_and_shutdown_leave_no_blocked_database_drivers() 
         .unwrap();
     let worker = format!(
         "{}{}application_name=gofree-authrt-cold-snapshot",
-        db.dsn,
-        if db.dsn.contains('?') { "&" } else { "?" }
+        db.worker_dsn(),
+        if db.worker_dsn().contains('?') {
+            "&"
+        } else {
+            "?"
+        }
     );
     let runtime = imap_runtime::start(
         Some(listener().await),
@@ -461,8 +466,7 @@ async fn cold_snapshot_retries_and_shutdown_leave_no_blocked_database_drivers() 
         &env(&[
             ("DB_DSN", db.app_dsn()),
             ("DB_WORKER_DSN", &worker),
-            ("DB_DIRECT_DSN", &db.dsn),
-            ("GO_LISTENERS_OFF", "imap"),
+            ("DB_DIRECT_DSN", &db.direct),
         ]),
         gate(),
         hooks(),
@@ -556,7 +560,6 @@ async fn live_config_changed_reloads_feature_imap_and_evicts() {
             ("DB_DSN", db.app_dsn()),
             ("DB_WORKER_DSN", db.worker_dsn()),
             ("DB_DIRECT_DSN", &direct),
-            ("GO_LISTENERS_OFF", "imap"),
         ]),
         gate(),
         hooks(),

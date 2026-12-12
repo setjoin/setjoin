@@ -452,14 +452,8 @@ pub async fn run(route: &str, label: &str, mutant: Option<&'static str>) -> Resu
             }
         }
         let adapter=Probe {inner,mutant};
-        let mut inventory:Value=serde_json::from_str(include_str!("../../route-inventory.json"))?;
-        for row in inventory["routes"].as_array_mut().ok_or("routes")? {
-            if row["path"]=="/caldav/" {
-                row["state"]=json!(if recording {"OFF"} else {"ON"});
-                row["upstream"]=json!(if recording {"go-mail"} else {"local-rust"});
-            }
-        }
-        let gateway=Gateway::new(Config {upstream:go.as_ref().map(|g|format!("http://{}",g.address).parse()).transpose()?,trusted_proxies:TrustedProxies::parse("")?,upstream_header_timeout:setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,edge_limit:None},RouteTable::proxy_all().with(adapter).with_catchall(setjoin_http_adapters::catchall::CatchallRoute::new()))?.with_inventory(&inventory.to_string())?;
+
+        let gateway=Gateway::new(Config {trusted_proxies:TrustedProxies::parse("")?,upstream_header_timeout:setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,edge_limit:None},RouteTable::default().with(adapter).with_catchall(setjoin_http_adapters::catchall::CatchallRoute::new()))?;
         let listener = setjoin_conformance::ports::listener().await;
         let address=listener.local_addr()?;
         let (executable,server)=if route=="executable" {drop(listener);(Some(session::executable(address,app).await?),None)} else {(None,Some(tokio::spawn(gateway.serve(listener))))};
@@ -590,7 +584,7 @@ pub async fn run(route: &str, label: &str, mutant: Option<&'static str>) -> Resu
         if !recording {
             let metrics=common::send(address,Request::get("/_gateway/metrics").body(common::full(""))?).await;
             let metrics=String::from_utf8(common::body_bytes(metrics).await.to_vec())?;
-            assert!(metrics.lines().any(|l|l=="setjoin_gateway_proxied_to_go_by_family_total{family=\"F17\"} 0"),"forwarded: {metrics}");
+            assert!(setjoin_conformance::active_metrics(&metrics),"invalid host metrics {metrics}");
         }
         if let Some(server)=server {server.abort(); let _=server.await;}
         let dir=std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/conformance/caldav/goldens");

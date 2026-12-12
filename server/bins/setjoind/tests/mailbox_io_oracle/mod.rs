@@ -7,10 +7,10 @@
 use crate::common::{self, BoxError};
 use hyper::{Request, Response};
 use serde_json::{json, Value};
-use setjoin_conformance::{golden, harness::Db};
 use setjoin_admin_adapters::mailbox_io::MailboxIoRoute;
-use setjoin_worker_adapters::recovery_worker::S3Store;
+use setjoin_conformance::{golden, harness::Db};
 use setjoin_http_adapters::{Body, BoxFuture, Intercept, RequestContext, TrustedProxies};
+use setjoin_worker_adapters::recovery_worker::S3Store;
 use setjoind::{Config, Gateway, RouteTable};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
@@ -276,28 +276,15 @@ async fn exercise(
         },
         changed_status: mutant,
     };
-    let mut inventory: Value = serde_json::from_str(include_str!("../../route-inventory.json"))?;
-    for r in inventory["routes"].as_array_mut().ok_or("routes")? {
-        let io = r["family"] == "F05" && (r["path"] == p.pattern);
-        if io {
-            r["state"] = json!(if recording { "OFF" } else { "ON" });
-            r["upstream"] = json!(if recording { "go-mail" } else { "local-rust" });
-            r["oracle_commands"] = json!([""]);
-        }
-    }
+
     let gateway = Gateway::new(
         Config {
-            upstream: go
-                .as_ref()
-                .map(|g| format!("http://{}", g.address).parse())
-                .transpose()?,
             trusted_proxies: TrustedProxies::parse("")?,
             upstream_header_timeout: setjoin_http_adapters::proxy::DEFAULT_HEADER_TIMEOUT,
             edge_limit: None,
         },
-        RouteTable::proxy_all().with(adapter),
-    )?
-    .with_inventory(&inventory.to_string())?;
+        RouteTable::default().with(adapter),
+    )?;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;
     let server = tokio::spawn(gateway.serve(listener));
@@ -481,11 +468,8 @@ async fn exercise(
         )
         .await;
         let metrics = String::from_utf8(common::body_bytes(metrics).await.to_vec())?;
-        if !metrics
-            .lines()
-            .any(|l| l == "setjoin_gateway_proxied_to_go_by_family_total{family=\"F05\"} 0")
-        {
-            return Err(format!("F05 replay forwarded to Go: {metrics}").into());
+        if !setjoin_conformance::active_metrics(&metrics) {
+            return Err(format!("invalid host metrics {metrics}").into());
         }
     }
     server.abort();
